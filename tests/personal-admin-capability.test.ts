@@ -1,19 +1,20 @@
 import { expect, test } from "bun:test";
 import { inProcess } from "@aerie/agent-core";
-import { chatControlNamespaces, chatControlTools } from "../src/control/catalog.ts";
+import { chatControlNamespaces, chatControlTools, chatOperatorTools } from "../src/control/catalog.ts";
 import { LinkError } from "../src/executor/link-protocol.ts";
 import type { AdminOutcome } from "../src/accounts/personal-tools/admin-protocol.ts";
 import { ADMIN_INSTRUCTION, ADMIN_PROVIDER_ID, adminBindingForDispatch, createAdminCapabilityProviders, type AdminCapabilityRun } from "../src/executor/admin-capability.ts";
 
 const clientId = "voxloom:admin-request";
-const binding = adminBindingForDispatch({ enabled: true, personal: {}, clientRequestId: clientId, instructionRevision: 3 })!;
+const binding = adminBindingForDispatch({ enabled: true, operator: false, personal: {}, clientRequestId: clientId, instructionRevision: 3 })!;
+const operatorBinding = adminBindingForDispatch({ enabled: true, operator: true, personal: {}, clientRequestId: clientId, instructionRevision: 3 })!;
 const context = (extra: Partial<inProcess.HostCapabilityInvocationContext> = {}): inProcess.HostCapabilityInvocationContext => ({
   provider_id: ADMIN_PROVIDER_ID, subject_id: binding.subject_id, subject_revision: 3,
   session_id: "session", run_id: "runtime-run", client_request_id: clientId, origin_client_request_id: clientId,
   call_id: "admin-call", signal: new AbortController().signal, ...extra,
 });
 const run = (extra: Partial<AdminCapabilityRun> = {}): AdminCapabilityRun => ({
-  runRef: "opaque-run-ref", personal: {}, adminEnabled: true, deadlineAt: Date.now() + 30_000, final: false, cancelled: false, adminBinding: binding, ...extra,
+  runRef: "opaque-run-ref", personal: {}, adminEnabled: true, deadlineAt: Date.now() + 30_000, final: false, cancelled: false, adminBinding: binding, adminOperatorEnabled: false, ...extra,
 });
 const providers = (invoke: (name: string, args: Record<string, unknown>) => Promise<AdminOutcome>, record: AdminCapabilityRun | null = run()) =>
   createAdminCapabilityProviders({ runForClientRequestId: id => id === clientId ? record ?? undefined : undefined, invoke: (_ref, name, args) => invoke(name, args) });
@@ -23,7 +24,7 @@ const provider = (invoke: (name: string, args: Record<string, unknown>) => Promi
 test("one provider per chat namespace; operations, grants and binding derive from the catalog", () => {
   const all = providers(async () => ({ ok: true, payload: {} }));
   const groups = chatControlNamespaces();
-  expect(all.map(p => [p.namespace, p.provider_id])).toEqual([["voxloom_admin", "voxloom.admin"], ["voxloom_knowledge", "voxloom.knowledge"]]);
+  expect(all.map(p => [p.namespace, p.provider_id])).toEqual([["voxloom_admin", "voxloom.admin"], ["voxloom_knowledge", "voxloom.knowledge"], ["voxloom_operator", "voxloom.operator"]]);
   expect(ADMIN_PROVIDER_ID).toBe("voxloom.admin");
   all.forEach((p, i) => {
     expect(Object.keys(p.operations)).toEqual(groups[i]!.tools.map(t => t.name));
@@ -32,15 +33,20 @@ test("one provider per chat namespace; operations, grants and binding derive fro
   expect(Object.keys(all[0]!.operations)).toHaveLength(20);
   expect(Object.keys(all[1]!.operations)).toHaveLength(15);
   expect(Object.keys(all[1]!.operations)).toContain("create_knowledge_base");
-  expect(binding.grants).toEqual(groups.map(g => ({ provider_id: g.providerId, operations: g.tools.map(t => t.name) })));
+  expect(Object.keys(all[2]!.operations)).toHaveLength(17);
+  // Without the operator flag the platform namespace is not granted at all; with it, it is a third grant.
+  expect(binding.grants).toEqual(groups.slice(0, 2).map(g => ({ provider_id: g.providerId, operations: g.tools.map(t => t.name) })));
   expect(binding.grants).toHaveLength(2);
   expect(binding.grants.flatMap(g => g.operations).sort()).toEqual(chatControlTools().map(t => t.name).sort());
+  expect(operatorBinding.grants).toEqual(groups.map(g => ({ provider_id: g.providerId, operations: g.tools.map(t => t.name) })));
+  expect(operatorBinding.grants).toHaveLength(3);
+  expect(operatorBinding.grants.flatMap(g => g.operations).sort()).toEqual([...chatControlTools(), ...chatOperatorTools()].map(t => t.name).sort());
   expect(binding.subject_id).toBe(`voxloom.personal:${clientId}`);
   expect(ADMIN_INSTRUCTION).toContain("voxloom_admin");
   expect(ADMIN_INSTRUCTION).toContain("voxloom_knowledge");
-  expect(adminBindingForDispatch({ enabled: false, personal: {}, clientRequestId: clientId, instructionRevision: 3 })).toBeNull();
-  expect(adminBindingForDispatch({ enabled: true, personal: null, clientRequestId: clientId, instructionRevision: 3 })).toBeNull();
-  expect(adminBindingForDispatch({ enabled: true, personal: {}, clientRequestId: clientId, instructionRevision: 0 })).toBeNull();
+  expect(adminBindingForDispatch({ enabled: false, operator: false, personal: {}, clientRequestId: clientId, instructionRevision: 3 })).toBeNull();
+  expect(adminBindingForDispatch({ enabled: true, operator: false, personal: null, clientRequestId: clientId, instructionRevision: 3 })).toBeNull();
+  expect(adminBindingForDispatch({ enabled: true, operator: false, personal: {}, clientRequestId: clientId, instructionRevision: 0 })).toBeNull();
 });
 
 test("each namespace provider serves its own tools and refuses another namespace's operation or provider id", async () => {
@@ -55,6 +61,20 @@ test("each namespace provider serves its own tools and refuses another namespace
   // A provider invoked under the other provider's id.
   expect(await code(knowledge!.invoke(context(), "list_knowledge_jobs", {}))).toBe("admin_unavailable");
   expect(calls).toEqual(["list_knowledge_jobs", "list_agents"]);
+});
+
+test("the operator provider refuses a run whose binding did not grant it, and serves one that did", async () => {
+  const code = (promise: Promise<unknown>) => promise.then(() => "ok", (error: { code?: string }) => error.code);
+  const operatorContext = (b: typeof binding) => context({ provider_id: "voxloom.operator", subject_id: b.subject_id });
+  const calls: string[] = [];
+  const invoke = async (name: string): Promise<AdminOutcome> => { calls.push(name); return { ok: true, payload: {} }; };
+  const denied = providers(invoke)[2]!;
+  expect(await code(denied.invoke(operatorContext(binding), "list_users", {}))).toBe("admin_unavailable");
+  const granted = providers(invoke, run({ adminBinding: operatorBinding, adminOperatorEnabled: true }))[2]!;
+  expect(await code(granted.invoke(operatorContext(operatorBinding), "list_users", {}))).toBe("ok");
+  // The account provider does not carry operator tools even for an operator run.
+  expect(await code(providers(invoke, run({ adminBinding: operatorBinding, adminOperatorEnabled: true }))[0]!.invoke(context(), "list_users", {}))).toBe("admin_unavailable");
+  expect(calls).toEqual(["list_users"]);
 });
 
 test("an ok outcome passes its payload through, also from a Runtime continuation", async () => {

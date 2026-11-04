@@ -4,7 +4,7 @@
  * chat surface, routes Agent-definition tools to the tenant and the rest to the control executor, and turns a
  * capability-widening update into an owner approval. It never throws.
  */
-import { chatControlTools, parseAgentRef, TENANT_AGENT_TOOLS, type ControlPrincipal, type ToolOutcome } from "../../control/catalog.ts";
+import { chatControlTools, chatOperatorTools, parseAgentRef, TENANT_AGENT_TOOLS, type ControlPrincipal, type ToolOutcome } from "../../control/catalog.ts";
 import { executeControlTool, type ControlContext, type ControlProposal } from "../../control/execute.ts";
 import { MEMORY_TOOLS } from "../../control/memory-tools.ts";
 import type { TenantToolClient } from "../../control/tenant-client.ts";
@@ -46,11 +46,13 @@ function proposalOf(value: unknown, tool: string): ControlProposal | null {
 }
 
 export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
-  const specs = new Map(chatControlTools().map(spec => [spec.name, spec] as const));
+  const specs = new Map([...chatControlTools(), ...chatOperatorTools()].map(spec => [spec.name, spec] as const));
 
   const run = async (name: string, rawArgs: Record<string, unknown>, signal: AbortSignal): Promise<AdminOutcome> => {
     const spec = specs.get(name);
     if (spec === undefined) return fail("unknown_tool", "未知的账号管理工具。");
+    // Platform tools exist only for an operator account's run; the executor repeats the check against a fresh read of the setting.
+    if (spec.scope === "operator" && deps.principal.operator !== true) return fail("operator_required", "本账号不是平台 operator，不能使用平台管理。");
     // Personal memory addresses the Agent that is answering unless the model names another one of the account's Agents.
     let args = MEMORY_TOOLS.has(name) && rawArgs.agentId === undefined ? { ...rawArgs, agentId: deps.currentAgent.agentId } : rawArgs;
     if ((name === "set_conversation_state" || name === "set_conversation_mode") && rawArgs.installationId === undefined && deps.currentInstallation != null) {

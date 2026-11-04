@@ -8,6 +8,8 @@ export interface ControlPrincipal {
   anonymous?: true;
   /** A recoverable anonymous task session, admitted only through an entry's explicit anonymous execution grant. */
   guest?: true;
+  /** Host-set only: the account is listed in the platform `operatorAccounts` setting. Never read from a request or from tool arguments. */
+  operator?: true;
   /** Where the call entered; absent means "mcp". */
   channel?: "mcp" | "chat";
 }

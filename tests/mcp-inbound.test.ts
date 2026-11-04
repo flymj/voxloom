@@ -12,6 +12,7 @@ import { startAdminConsole } from "../src/admin/console-server.ts";
 import type { PersonalHostOptions, PersonalRuntimePort } from "../src/accounts/personal-tools/service.ts";
 import { writeProvisionsStateRoot, writeSharedProvisionsRoot } from "../src/config/provisions.ts";
 import { resolvePaths } from "../src/config/paths.ts";
+import { writeSettings } from "../src/config/settings.ts";
 import { RuntimeHost } from "../src/runtime/runtime-host.ts";
 import { Registry } from "../src/storage/registry.ts";
 import { ensureWorkbenchConnection } from "../src/channels/workbench/ensure.ts";
@@ -266,6 +267,30 @@ test("revoking the MCP credential during worker startup prevents the pending wri
   expect(response.status).toBe(401);
   const renewed = await f.mcpToken(f.alice);
   expect((await f.call(renewed, "list_agents", {})).payload.agents).toEqual([]);
+});
+
+test("operator tools work for an account listed in the platform operatorAccounts, are refused for others, and read the setting fresh", async () => {
+  const f = await fixture();
+  const aliceId = f.alice.user.userId, bobId = f.bob.user.userId;
+  const aliceToken = await f.mcpToken(f.alice), bobToken = await f.mcpToken(f.bob);
+  // Nobody is an operator by default.
+  expect((await f.call(aliceToken, "list_users", {})).payload.code).toBe("operator_required");
+  writeSettings(f.paths, { operatorAccounts: [aliceId] });
+  const listed = await f.call(aliceToken, "list_users", {});
+  expect(listed.isError).toBe(false);
+  expect(listed.payload.users.map((user: { userId: string }) => user.userId).sort()).toEqual([aliceId, bobId].sort());
+  const denied = await f.call(bobToken, "list_users", {});
+  expect(denied).toMatchObject({ isError: true, payload: { code: "operator_required" } });
+  expect((await f.call(bobToken, "set_user_enabled", { userId: aliceId, enabled: false })).payload.code).toBe("operator_required");
+  expect((await f.call(aliceToken, "get_platform_settings", {})).payload).toMatchObject({ operatorAccounts: [aliceId] });
+  // Disabling needs the operator's confirmation; over MCP nothing is executed.
+  const disable = await f.call(aliceToken, "set_user_enabled", { userId: bobId, enabled: false });
+  expect(disable).toMatchObject({ isError: true, payload: { code: "confirmation_required", details: { proposal: { tool: "set_user_enabled", args: { userId: bobId, enabled: false } } } } });
+  expect(disable.payload.details.proposal.summary).toBe("停用账号 bobby");
+  expect(f.accounts.getUser(bobId)?.enabled).toBe(true);
+  // Removing the operator takes effect on the next call without a new token.
+  writeSettings(f.paths, { operatorAccounts: [] });
+  expect((await f.call(aliceToken, "list_users", {})).payload.code).toBe("operator_required");
 });
 
 test("a usage-preset credential can execute and read tasks but cannot alter Agent definitions or publications", async () => {

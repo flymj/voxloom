@@ -408,6 +408,9 @@ const settingsSchema = z
     /** Global agent_call limits (per task); a team policy can only tighten them. Hard ceilings live in agent-call-limits.ts. */
     agentCallLimits: agentCallLimitsSchema.default({ maxChildrenPerTask: 6, maxDepth: 2 }),
     dingtalkAutoProvision: dingtalkAutoProvisionSchema.default({ enabled: true, maxAccountsPerCorp: null }),
+    /** Account ids that may use the platform-scope operator tools (`voxloom_operator`) in chat and over MCP. Platform root only; replaced as a whole. */
+    operatorAccounts: z.array(z.string().min(1).max(128)).max(64).default([])
+      .refine((items) => new Set(items).size === items.length, "operator accounts must be unique"),
   })
   .strict();
 
@@ -537,6 +540,8 @@ export function writeSettings(
     agentCallLimits?: { maxChildrenPerTask?: number | undefined; maxDepth?: number | undefined } | undefined;
     /** Partial: only the named field changes; `maxAccountsPerCorp: null` removes the cap. */
     dingtalkAutoProvision?: { enabled?: boolean | undefined; maxAccountsPerCorp?: number | null | undefined } | undefined;
+    /** Replaces the whole list. */
+    operatorAccounts?: string[] | undefined;
   },
   options: SkillRootValidationOptions = {},
 ): VoxLoomSettings {
@@ -600,6 +605,9 @@ export function writeSettings(
       ...current.dingtalkAutoProvision,
       ...Object.fromEntries(Object.entries(patch.dingtalkAutoProvision).filter(([, value]) => value !== undefined)),
     });
+  }
+  if (patch.operatorAccounts !== undefined) {
+    next.operatorAccounts = z.array(z.string().min(1).max(128)).max(64).parse(patch.operatorAccounts);
   }
   if (patch.skillRoots !== undefined) {
     // Replaces the whole list. Throws SkillRootError (code + row index) before anything is written.

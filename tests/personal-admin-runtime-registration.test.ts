@@ -12,7 +12,7 @@ import { createSelfCapabilityProvider, selfBindingForDispatch } from "../src/exe
 
 // The same registration the executor performs at start: a provider the Runtime refuses makes every run end with link_closed.
 const stub = { runForClientRequestId: () => undefined, invoke: async () => ({}) } as never;
-const binding = { enabled: true, personal: {}, clientRequestId: "voxloom:registration", instructionRevision: 1 };
+const binding = { enabled: true, operator: false, personal: {}, clientRequestId: "voxloom:registration", instructionRevision: 1 };
 
 test("the Runtime accepts every provider the executor registers", () => {
   const providers = [
@@ -23,12 +23,16 @@ test("the Runtime accepts every provider the executor registers", () => {
   for (const provider of providers) expect(Object.keys(provider.operations).length).toBeLessThanOrEqual(MAX_HOST_CAPABILITY_OPERATIONS);
 });
 
-test("the merged binding of a fully enabled run stays within the Runtime's grant limit", () => {
-  const bindings = [machineBindingForDispatch, selfBindingForDispatch, adminBindingForDispatch, agentCallBindingForDispatch,
-    agentArtifactBindingForDispatch, agentLoopBindingForDispatch].map(make => make(binding)!);
-  const grants = bindings.flatMap(entry => entry.grants);
-  expect(grants.length).toBeLessThanOrEqual(MAX_HOST_CAPABILITY_GRANTS);
-  expect(new Set(grants.map(grant => grant.provider_id)).size).toBe(grants.length);
+test("the merged binding of a fully enabled run stays within the Runtime's grant limit: 8 grants for an operator run, 7 otherwise", () => {
+  for (const [operator, expected] of [[false, 7], [true, 8]] as const) {
+    const bindings = [machineBindingForDispatch, selfBindingForDispatch, adminBindingForDispatch, agentCallBindingForDispatch,
+      agentArtifactBindingForDispatch, agentLoopBindingForDispatch].map(make => make({ ...binding, operator })!);
+    const grants = bindings.flatMap(entry => entry.grants);
+    expect(grants).toHaveLength(expected);
+    expect(grants.length).toBeLessThanOrEqual(MAX_HOST_CAPABILITY_GRANTS);
+    expect(new Set(grants.map(grant => grant.provider_id)).size).toBe(grants.length);
+    expect(grants.some(grant => grant.provider_id === "voxloom.operator")).toBe(operator);
+  }
 });
 
 test("the catalog's mirrored Runtime limits match the Runtime", () => {

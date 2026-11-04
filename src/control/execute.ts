@@ -5,7 +5,7 @@ import { readSettings } from "../config/settings.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import type { AgentDefinition } from "../domain.ts";
 import {
-  agentPayload, entryPayload, MANAGEMENT_MCP_TOOLS, ownedAgentPayload, publishedAgentPayload, McpToolError, ok, optionalBoolean, optionalInteger, optionalString, parseAgentRef, requireRevision, requireString,
+  agentPayload, entryPayload, MANAGEMENT_MCP_TOOLS, OPERATOR_TOOLS, ownedAgentPayload, publishedAgentPayload, McpToolError, ok, optionalBoolean, optionalInteger, optionalString, parseAgentRef, requireRevision, requireString,
   taskPayload, teamPayload, toolError, type McpPrincipal, type ToolOutcome,
 } from "./catalog.ts";
 import type { McpEntryInput } from "../accounts/personal-tools/mcp-entry-store.ts";
@@ -13,6 +13,7 @@ import type { AgentTeam } from "../domain.ts";
 import { featureEnabled } from "../config/features.ts";
 import { executeMemoryTool, MEMORY_TOOLS } from "./memory-tools.ts";
 import type { PersonalMemoryService } from "../knowledge/personal-memory-service.ts";
+import { executeOperatorTool, type PlatformPort } from "./operator-tools.ts";
 import { executeKnowledgeJobTool, KNOWLEDGE_JOB_TOOLS, type KnowledgeJobDeps } from "./knowledge-jobs.ts";
 
 /** A structured request for the owner's confirmation, rendered by the host (never model text). */
@@ -28,6 +29,8 @@ export interface ControlContext {
   principal: McpPrincipal;
   /** Host-only: the owner approved exactly this call in the channel. Never derived from tool arguments. */
   ownerConfirmed?: true;
+  /** Platform port (accounts, groups, channels, settings). Wired by the root process for operator principals only. */
+  platform?: PlatformPort;
   agents: {
     list(userId: string): PersonalAgentView[];
     get(userId: string, ref: { ownerAccountId: string; agentId: string }): PersonalAgentView | null;
@@ -466,6 +469,10 @@ export async function executeControlTool(name: string, args: Record<string, unkn
         throw new McpToolError("invalid_arguments", "action must be begin, check or revoke.");
       }
       default:
+        if (OPERATOR_TOOLS.has(name)) {
+          if (principal.guest === true) return toolError("auth_required", "Operator tools require a personal mcp-scoped token.");
+          return await executeOperatorTool(name, args, principal, context.platform, context.ownerConfirmed === true ? { ownerConfirmed: true } : {});
+        }
         if (MEMORY_TOOLS.has(name)) return executeMemoryTool(name, args, context);
         if (KNOWLEDGE_JOB_TOOLS.has(name)) {
           if (principal.guest === true) return toolError("auth_required", "Knowledge jobs require a personal mcp-scoped token.");

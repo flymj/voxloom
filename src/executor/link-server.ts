@@ -140,6 +140,8 @@ export const linkSchemas = {
     self: z.boolean().optional(),
     /** Presence grants voxloom_admin; the parent retains the actual port. */
     admin: z.boolean().optional(),
+    /** Presence adds the voxloom_operator grant to voxloom_admin; set only for an operator account's run. */
+    adminOperator: z.boolean().optional(),
     /** Presence grants agent_call; the parent retains the actual port. */
     agents: z.boolean().optional(),
     /** Presence grants agent_artifacts; the parent retains the actual port. */
@@ -462,6 +464,8 @@ export interface ExecutorLinkServer {
     self?: SelfExecutionPort;
     /** Host-only voxloom_admin port bound to the tracked task. Never serialized to the executor. */
     admin?: AdminExecutionPort;
+    /** The run's account is a platform operator: the executor also grants voxloom_operator. Meaningful only with `admin`. */
+    adminOperator?: true;
     /** Host-only agent_call port bound to the tracked task. Never serialized to the executor. */
     agents?: AgentCallExecutionPort;
     /** Host-only agent_artifacts port bound to the tracked task. Never serialized to the executor. */
@@ -1096,7 +1100,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
     async dispatchRun(args) {
       let dispatchSent = false;
       try {
-      const { plugins, input, nativeCliGuidance, personal, privateModel, trace, events, machines, self, admin, agents, artifacts, skills, loop, workspace, session: privateSession, knowledge, mcp, skillPackages }=args;
+      const { plugins, input, nativeCliGuidance, personal, privateModel, trace, events, machines, self, admin, adminOperator, agents, artifacts, skills, loop, workspace, session: privateSession, knowledge, mcp, skillPackages }=args;
       if ((machines !== undefined || self !== undefined || admin !== undefined || agents !== undefined || artifacts !== undefined || skills !== undefined || loop !== undefined) && personal === null) throw new ExecutorLinkError("executor_call_failed");
       const parsedKnowledge = knowledge == null ? null : personalKnowledgeGrantSchema.safeParse(knowledge);
       if (parsedKnowledge !== null && (personal === null || !parsedKnowledge.success)) throw new ExecutorLinkError("executor_call_failed");
@@ -1147,6 +1151,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
           ...(machines === undefined ? {} : { machines: true }),
           ...(self === undefined ? {} : { self: true }),
           ...(admin === undefined ? {} : { admin: true }),
+          ...(admin === undefined || adminOperator !== true ? {} : { adminOperator: true }),
           ...(agents === undefined ? {} : { agents: true }),
           ...(artifacts === undefined ? {} : { artifacts: true }),
           ...(skills === undefined ? {} : { skills: true }),

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { CHAT_NAMESPACE_MAX_OPERATIONS, CHAT_RESERVED_NAMESPACES, chatControlNamespaces, chatControlTools, chatNamespaceOf, CONTROL_TOOLS, MANAGEMENT_MCP_TOOLS, MCP_TOOLS, TENANT_AGENT_TOOLS, TENANT_TOOLS } from "../src/control/catalog.ts";
+import { CHAT_NAMESPACE_MAX_OPERATIONS, CHAT_RESERVED_NAMESPACES, chatControlNamespaces, chatControlTools, chatNamespaceOf, chatOperatorTools, CONTROL_TOOLS, MANAGEMENT_MCP_TOOLS, MCP_TOOLS, TENANT_AGENT_TOOLS, TENANT_TOOLS } from "../src/control/catalog.ts";
 import { MCP_TOOLS as SHIM_TOOLS } from "../src/mcp/inbound/tools.ts";
 
 const MCP_ONLY = ["server_info", "submit_task", "list_teams", "get_task", "list_tasks", "task_events", "list_task_artifacts",
@@ -8,7 +8,7 @@ const MCP_ONLY = ["server_info", "submit_task", "list_teams", "get_task", "list_
 test("every control tool is annotated and names are unique", () => {
   expect(new Set(CONTROL_TOOLS.map(tool => tool.name)).size).toBe(CONTROL_TOOLS.length);
   for (const tool of CONTROL_TOOLS) {
-    expect(tool.scope).toBe("account");
+    expect(["account", "operator"]).toContain(tool.scope);
     expect(["read", "write", "widening"]).toContain(tool.effect);
     expect(tool.surfaces.size).toBeGreaterThan(0);
   }
@@ -34,8 +34,8 @@ test("every chat tool is in exactly one chat namespace, within the Runtime's pro
   const groups = chatControlNamespaces();
   const owners = new Map<string, string[]>();
   for (const group of groups) for (const tool of group.tools) owners.set(tool.name, [...(owners.get(tool.name) ?? []), group.namespace]);
-  for (const tool of chatControlTools()) expect(owners.get(tool.name)).toEqual([chatNamespaceOf(tool.name)!]);
-  expect([...owners.keys()].sort()).toEqual(chatControlTools().map(tool => tool.name).sort());
+  for (const tool of [...chatControlTools(), ...chatOperatorTools()]) expect(owners.get(tool.name)).toEqual([chatNamespaceOf(tool.name)!]);
+  expect([...owners.keys()].sort()).toEqual([...chatControlTools(), ...chatOperatorTools()].map(tool => tool.name).sort());
   expect(chatNamespaceOf("submit_task")).toBeNull();
   for (const group of groups) {
     expect(group.tools.length).toBeLessThanOrEqual(CHAT_NAMESPACE_MAX_OPERATIONS);
@@ -66,4 +66,26 @@ test("tenant tools are the Agent writes plus the four conversation tools, and th
   expect(byName.get("connect_account")).toMatchObject({ effect: "write", scope: "account" });
   for (const name of [...TENANT_TOOLS, "connect_account"]) expect(chatNamespaceOf(name)).toBe("voxloom_admin");
   for (const group of chatControlNamespaces()) expect(group.tools.length).toBeLessThanOrEqual(32);
+});
+
+const OPERATOR_NAMES = ["bind_installation", "create_group", "delete_group", "get_platform_settings", "list_channels", "list_groups", "list_installations", "list_users",
+  "set_channel_default_agent", "set_channel_enabled", "set_channel_task_permission", "set_default_model", "set_installation_mode", "set_installation_state",
+  "set_operator_accounts", "set_user_enabled", "update_group"];
+
+test("voxloom_operator carries exactly the 17 platform tools, all operator-scope, management-only and surfaced to both", () => {
+  const operator = chatControlNamespaces()[2]!;
+  expect(operator).toMatchObject({ namespace: "voxloom_operator", providerId: "voxloom.operator" });
+  expect(operator.tools.map(tool => tool.name).sort()).toEqual(OPERATOR_NAMES);
+  expect(operator.tools.length).toBeLessThanOrEqual(CHAT_NAMESPACE_MAX_OPERATIONS);
+  expect(chatOperatorTools().map(tool => tool.name).sort()).toEqual(OPERATOR_NAMES);
+  for (const tool of operator.tools) {
+    expect(tool.scope).toBe("operator");
+    expect(tool.domain).toBe("platform");
+    expect([...tool.surfaces].sort()).toEqual(["chat", "mcp"]);
+    expect(MANAGEMENT_MCP_TOOLS.has(tool.name)).toBe(true);
+  }
+  expect(chatControlTools().some(tool => OPERATOR_NAMES.includes(tool.name))).toBe(false);
+  expect(CONTROL_TOOLS.filter(tool => tool.scope === "operator" && tool.effect === "read").map(tool => tool.name).sort())
+    .toEqual(["get_platform_settings", "list_channels", "list_groups", "list_installations", "list_users"]);
+  expect(MCP_TOOLS.some(tool => tool.name === "list_users")).toBe(true);
 });

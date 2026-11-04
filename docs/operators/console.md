@@ -178,6 +178,20 @@ is disabled. Both settings are read at process start, so restart serve and the
 Console after saving. See `docs/operators/dingtalk.md` for what each mode
 requires.
 
+### Operator accounts for conversational administration
+
+`operatorAccounts` in the platform `settings.json` lists the account ids that may
+use the platform-scope tools (`voxloom_operator.*`: accounts, account groups,
+channels, platform conversations, default model) from a DingTalk or Workbench
+conversation, or over MCP with their own management-preset token. It defaults to
+empty, is changed only through the Console token (`PATCH /api/admin/v1/settings`,
+refused with 403 in account workers), and is read on every call, so removing an
+account takes effect on its next call and on already running conversations.
+Risky changes (disabling an account, deleting a group, binding or unbinding a
+conversation, the default model, the operator list itself) always wait for the
+person's confirmation in the channel. The Console and CLI keep full operator
+access through the Console token and are not affected by this list.
+
 ## Proactive announcements
 
 Open **主动广播** when an Agent should publish one message to selected active

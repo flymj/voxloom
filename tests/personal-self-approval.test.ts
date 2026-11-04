@@ -382,4 +382,39 @@ describe("control_tool approvals through the service", () => {
     expect(published).toEqual([]);
     expect((await f.service.task(A, id)).selfApprovals![0]).toMatchObject({ state: "rejected" });
   });
+  test("an operator's platform proposal becomes an approval and re-runs as the operator; a non-operator never reaches the tool", async () => {
+    const f = fixture();
+    const deleted: string[] = [];
+    const platform = { accounts: { getGroup: (id: string) => ({ groupId: id, name: "研发", memberCount: 3 }), deleteGroup: (id: string) => { deleted.push(id); return true; } }, onGroupMembersChanged: () => {} };
+    let operator = true;
+    f.service.setAdmin({ tenant: null, isOperator: () => operator,
+      context: principal => ({ principal, ownedAgents: () => [], service: {}, ...(principal.operator === true ? { platform } : {}) }) as never });
+    const { id } = await f.start();
+    const admin = f.stubState.admin;
+    expect(admin).not.toBeNull();
+    const out = await admin!.invoke("delete_group", { groupId: "g1" }, ctx());
+    expect(out).toMatchObject({ ok: true, payload: { status: "awaiting_user_approval", needsApproval: ["账号组 研发"] } });
+    expect(deleted).toEqual([]);
+    const approval = (await f.service.task(A, id)).selfApprovals![0]!;
+    expect(approval).toMatchObject({ kind: "control_tool", state: "pending" });
+    await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "approve");
+    expect(deleted).toEqual(["g1"]);
+    expect((await f.service.task(A, id)).selfApprovals![0]).toMatchObject({ state: "applied" });
+  });
+
+  test("an approval of an operator proposal fails closed once the account is no longer an operator", async () => {
+    const f = fixture();
+    const deleted: string[] = [];
+    const platform = { accounts: { getGroup: (id: string) => ({ groupId: id, name: "研发", memberCount: 3 }), deleteGroup: (id: string) => { deleted.push(id); return true; } }, onGroupMembersChanged: () => {} };
+    let operator = true;
+    f.service.setAdmin({ tenant: null, isOperator: () => operator,
+      context: principal => ({ principal, ownedAgents: () => [], service: {}, ...(principal.operator === true ? { platform } : {}) }) as never });
+    const { id } = await f.start();
+    await f.stubState.admin!.invoke("delete_group", { groupId: "g1" }, ctx());
+    const approval = (await f.service.task(A, id)).selfApprovals![0]!;
+    operator = false;
+    await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "approve");
+    expect(deleted).toEqual([]);
+    expect((await f.service.task(A, id)).selfApprovals![0]).toMatchObject({ state: "failed" });
+  });
 });

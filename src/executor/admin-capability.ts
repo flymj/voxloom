@@ -3,12 +3,14 @@ import { chatControlNamespaces } from "../control/catalog.ts";
 import { ADMIN_LINK_CODES, adminOutcomeSchema, type AdminOutcome } from "../accounts/personal-tools/admin-protocol.ts";
 
 export const ADMIN_PROVIDER_ID: string = chatControlNamespaces()[0]!.providerId;
-export const ADMIN_INSTRUCTION = "voxloom_admin.*（Agent、模型、MCP 服务、持续任务）与 voxloom_knowledge.*（知识库与建库任务）以你的使用者本人账号执行，工具名与参数同 VoxLoom MCP；先读「关于你自己」里的账号管理一行确认可用范围。写操作前先向用户确认意图。需要本人确认的变更（awaiting_user_approval 或 confirmation_required）不要声称已生效，也不要重复提交。";
+export const ADMIN_INSTRUCTION = "voxloom_admin.*（Agent、模型、MCP 服务、持续任务）与 voxloom_knowledge.*（知识库与建库任务）以你的使用者本人账号执行，工具名与参数同 VoxLoom MCP；先读「关于你自己」里的账号管理一行确认可用范围。voxloom_operator.*（平台账号、账号组、渠道、平台会话与默认模型）只有平台 operator 账号的运行才有，同样先读「关于你自己」里的平台管理一行。写操作前先向用户确认意图。需要本人确认的变更（awaiting_user_approval 或 confirmation_required）不要声称已生效，也不要重复提交。";
 
 export interface AdminCapabilityRun {
   runRef: string;
   personal: unknown | null;
   adminEnabled: boolean;
+  /** The run's account is a platform operator (decided by the parent at dispatch); grants voxloom_operator too. */
+  adminOperatorEnabled: boolean;
   deadlineAt: number | null;
   final: boolean;
   cancelled: boolean;
@@ -27,13 +29,15 @@ const messages: Record<(typeof ADMIN_LINK_CODES)[number], string> = {
 const refusal = (code: keyof typeof messages) => new inProcess.HostCapabilityError(code, messages[code]);
 
 export function adminBindingForDispatch(input: {
-  enabled: boolean; personal: unknown | null; clientRequestId: string; instructionRevision: number;
+  enabled: boolean; operator: boolean; personal: unknown | null; clientRequestId: string; instructionRevision: number;
 }): inProcess.HostCapabilityBinding | null {
   if (!input.enabled || input.personal === null || !Number.isSafeInteger(input.instructionRevision) || input.instructionRevision < 1) return null;
   return {
     schema_version: "flyclaw.runtime.host-capability-binding.v1",
     subject_id: `voxloom.personal:${input.clientRequestId}`, subject_revision: input.instructionRevision,
-    grants: chatControlNamespaces().map(group => ({ provider_id: group.providerId, operations: group.tools.map(tool => tool.name) })),
+    grants: chatControlNamespaces()
+      .map(group => ({ provider_id: group.providerId, operations: group.tools.filter(tool => tool.scope === "account" || input.operator).map(tool => tool.name) }))
+      .filter(grant => grant.operations.length > 0),
   };
 }
 

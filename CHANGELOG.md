@@ -8,6 +8,10 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+### Operator scope (conversational administration phase 2, C3)
+
+- New platform setting `operatorAccounts` (account ids; Console token only, refused in account workers; read fresh on every call). An account listed there gets the `voxloom_operator.*` namespace in its own interactive chat runs and over MCP with a management-preset token: `list_users`, `set_user_enabled`, `set_channel_task_permission`, `list_groups`, `create_group`, `update_group`, `delete_group`, `list_channels`, `set_channel_enabled`, `set_channel_default_agent`, `list_installations`, `bind_installation`, `set_installation_state`, `set_installation_mode`, `get_platform_settings`, `set_default_model`, `set_operator_accounts`. Everyone else gets `operator_required` (MCP) or `admin_not_operator` in 「关于你自己」 and no grant. The root process executes them with the same side effects as the Console (disabling an account revokes its model proxy token and reconciles knowledge; group member changes reconcile knowledge). Disabling an account, deleting a group, binding/rebinding/unbinding a conversation, changing the default model and changing the operator list (never removing yourself) return a host-built proposal that becomes an in-channel approval. An operator run now carries 8 executor grants (7 otherwise); `describe` allows up to 128 operations.
+
 ### Conversations and account connection (conversational administration phase 2, C2)
 
 - `voxloom_admin` gains `list_conversations`, `open_conversation`, `set_conversation_state`, `set_conversation_mode` (the account's own Workbench threads and tenant installations; executed in the account worker or in-process, same path as Agent writes) and `connect_account` (begin/check/revoke DWS, A1 or GitHub; `begin` returns the verification step to relay verbatim). DingTalk groups and DMs stay platform conversations managed by the operator. In a same-account hosted chat `installationId` defaults to the current installation. The Workbench thread opening is shared as `openWorkbenchAgentInstallation`.
