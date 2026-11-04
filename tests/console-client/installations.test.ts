@@ -748,3 +748,25 @@ test("a stale ingress policy keeps the draft and does not patch the Agent", asyn
   expect(writes(h)).toHaveLength(1);
   expect(writes(h)[0]!.path).toBe("/installations/i1/run-policy");
 });
+
+// K2: knowledge in the share config. Default none; typed ids are a pending request; confirmed grants are echoed back by shareId.
+test("knowledge: a typed KB id is sent as a pending request; a confirmed grant is echoed by shareId and can be removed", async () => {
+  const h = await sharedSetup({ kind: "group", readOnly: false }); await openEditor(h);
+  tick(h, "share-source-enabled"); h.input("share-source-account", "acc1", "change");
+  expect(h.page.node.textContent).toContain("默认不共享知识库");
+  h.input("share-source-kb-ids", "kb_a, kb_b", "change");
+  expect(h.page.node.textContent).toContain("申请知识库 kb_a、kb_b");
+  tick(h, "share-source-ack"); h.button("保存共享来源").click(); await flush();
+  expect(put(h)[0]!.options.body.shareSource.knowledge).toEqual([{ kbIds: ["kb_a", "kb_b"] }]);
+  h.dispose();
+
+  const saved = { accountId: "acc1", plugins: [], mcp: [], confirmations: [], knowledge: [{ kbIds: ["kb_ok"], requestedAt: 1, shareId: "sh-1", confirmedAt: 2 }, { kbIds: ["kb_wait"], requestedAt: 3 }] };
+  const g = await sharedSetup({ kind: "group", readOnly: false, shareSource: saved }); await openEditor(g);
+  expect(g.page.node.textContent).toContain("已由来源帐号确认"); expect(g.page.node.textContent).toContain("待来源帐号确认");
+  expect(g.button("保存共享来源").disabled).toBe(true);
+  (g.page.node.querySelectorAll("button") as TestNode[]).find(b => b.textContent === "移除")!.click(); await flush();
+  expect(g.button("保存共享来源").disabled).toBe(false);
+  g.button("保存共享来源").click(); await flush();
+  expect(put(g)[0]!.options.body.shareSource.knowledge).toEqual([{ kbIds: ["kb_wait"] }]);
+  g.dispose();
+});

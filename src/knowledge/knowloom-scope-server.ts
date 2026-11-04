@@ -32,6 +32,8 @@ export interface KnowLoomScopeSource {
   kbIds: readonly string[] | null;
   /** Per-source file/generation identity, never forwarded. */
   version?: string;
+  /** K2: a share lent to one group installation. A grant for any other installation (or none) never sees this source. */
+  audienceInstallationId?: string;
 }
 export interface KnowLoomScopeSources {
   self: KnowLoomScopeConnection | null;
@@ -250,12 +252,12 @@ export async function startKnowloomScopeServer(options: KnowLoomScopeServerOptio
   // These epochs invalidate in-flight requests, not durable tokens or later requests.
   const grantEpochs = new Map<string, number>();
   // Per-source epochs: a request is fenced only by the sources it actually touches.
-  interface Upstream { url: string; token: string | null; version: string | undefined; kbIds: readonly string[] | null; label: string }
+  interface Upstream { url: string; token: string | null; version: string | undefined; kbIds: readonly string[] | null; label: string; audience?: string }
   let globalEpoch = 0;
   const sourceEpochs = new Map<string, number>();
   const observed = new Map<string, Upstream>();
   const sameUpstream = (a: Upstream, b: Upstream) => a.url === b.url && a.token === b.token && a.version === b.version
-    && a.label === b.label && (a.kbIds === null ? b.kbIds === null : b.kbIds !== null && a.kbIds.join("\n") === b.kbIds.join("\n"));
+    && a.label === b.label && a.audience === b.audience && (a.kbIds === null ? b.kbIds === null : b.kbIds !== null && a.kbIds.join("\n") === b.kbIds.join("\n"));
   const readSources = (): Map<string, Upstream> => {
     const result = new Map<string, Upstream>();
     if (options.sources) {
@@ -266,7 +268,8 @@ export async function startKnowloomScopeServer(options: KnowLoomScopeServerOptio
       for (const [key, source] of resolved.sources) {
         if (!parseKbRef(`${key}/x`) || key === "self") throw new Error("invalid source key");
         result.set(key, { url: source.url, token: source.token, version: source.version ?? resolved.version,
-          kbIds: source.kbIds === null ? null : [...source.kbIds], label: source.label });
+          kbIds: source.kbIds === null ? null : [...source.kbIds], label: source.label,
+          ...(source.audienceInstallationId === undefined ? {} : { audience: source.audienceInstallationId }) });
       }
     } else {
       const source = options.connection!();
@@ -369,6 +372,8 @@ export async function startKnowloomScopeServer(options: KnowLoomScopeServerOptio
               const entry = parsedRef === null ? undefined : sources.get(parsedRef.sourceId);
               if (parsedRef === null || entry === undefined) continue;
               if (entry.kbIds !== null && !entry.kbIds.includes(parsedRef.kbId)) continue;
+              // K2: the installation comes from the grant (issued by the host from its run record), never from the request.
+              if (entry.audience !== undefined && entry.audience !== grant!.installationId) continue;
               allowed.add(ref);
             }
             if (allowed.size === 0 || required.some((ref) => !allowed.has(ref))) return denyScope();

@@ -965,7 +965,7 @@ export class AppHost {
       knowledgeScopes = await startRunKnowledgeScopes({
         root: paths.root,
         registry,
-        sources: () => resolveKnowLoomScopeSources(paths, credentials),
+        sources: () => resolveKnowLoomScopeSources(paths, credentials, { allInstallationShares: true }),
       });
       runtime = await RuntimeHost.start({
         rootProcessRole:"serve",
@@ -974,9 +974,9 @@ export class AppHost {
         localExecutionDisabled,
         gitCredentialPolicy: true,
         knowledgeScopes,
-        knowloomKbCatalog: (kbIds) => describeBoundKnowloomKbs({ paths, credentials }, kbIds),
+        knowloomKbCatalog: (kbIds, context) => describeBoundKnowloomKbs({ paths, credentials }, kbIds, context),
         // QA lane: the host answers from the bound bases itself (every source, answer mode) and the model gets facts, not tools.
-        knowloomKbAnswer: (kbIds, question) => answerFromBoundKnowloomKbs({ paths, credentials }, kbIds, question),
+        knowloomKbAnswer: (kbIds, question, context) => answerFromBoundKnowloomKbs({ paths, credentials }, kbIds, question, context),
         // M6: group_memory reads and writes the same workspace connections as the dispatcher.
         // `knowloomConnection` is deliberately not passed: the coordinator above is
         // built with the scoped connection resolver, and the account-wide endpoint

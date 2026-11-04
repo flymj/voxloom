@@ -127,6 +127,9 @@ function fileStamp(path: string): string[] | null {
 export interface KnowLoomScopeSourceOptions {
   /** Also include shares whose audience is this group installation (platform-audience shares are always included). */
   installationId?: string;
+  /** Include every installation-audience share, each marked with its installation. For a scope server, which then admits it
+   * only to grants whose own `installationId` matches. Direct callers (briefs, answers) pass `installationId` instead. */
+  allInstallationShares?: boolean;
 }
 
 /** K1: one `s:<shareId>` source per active KnowledgeShare held in this process's CredentialStore. Only the platform
@@ -136,12 +139,13 @@ export interface KnowLoomScopeSourceOptions {
  * its version (credentials file + owner endpoint stamps) changes. */
 function shareSources(paths: VoxLoomPaths, credentials: CredentialStore, options: KnowLoomScopeSourceOptions, sources: Map<string, KnowLoomScopeSource>): void {
   for (const [shareId, share] of credentials.listKnowledgeShares()) {
-    if (share.audience.kind === "installation" && share.audience.installationId !== options.installationId) continue;
+    if (share.audience.kind === "installation" && share.audience.installationId !== options.installationId && options.allInstallationShares !== true) continue;
     const ownerRoot = join(paths.root, "users", share.ownerAccountId);
     const endpoint = readTenantKnowLoomEndpoint(ownerRoot);
     if (endpoint.url === "") continue;
     sources.set(`s:${shareId}`, {
       kind: "shared", label: share.label === "" ? shareId : share.label, url: endpoint.url, token: share.token, kbIds: [...share.kbIds],
+      ...(share.audience.kind === "installation" ? { audienceInstallationId: share.audience.installationId } : {}),
       version: JSON.stringify([fileStamp(paths.credentialsFile), fileStamp(join(ownerRoot, "knowloom", "endpoint.json")), share.kbIds]),
     });
   }

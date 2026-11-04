@@ -469,6 +469,8 @@ export interface PersonalToolsServiceOptions {
    * Called with the installation recorded at admission; never derived from model input or message text.
    */
   installationTextGuards?: (installationId: string, hostAccountId: string) => InstallationTextGuards | null;
+  /** K2: `s:<shareId>/<kbId>` refs the source account lent to a platform group installation (trusted record); read/search only. */
+  installationKnowledgeRefs?: (installationId: string, hostAccountId: string) => readonly string[];
   /** Personal memory (feature "personal-memory"): opens the owner x agent store. Absent: private tasks neither learn nor inject. */
   personalMemory?: MemoryStores;
   /** P1-1: cheap-model completion used to extract atomic facts after a completed personal run. Absent = episode fallback only. */
@@ -675,6 +677,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #admissionFactsOf: PersonalToolsServiceOptions["admissionFacts"];
   readonly #skillSharing: PersonalToolsServiceOptions["skillSharing"];
   readonly #installationTextGuards: PersonalToolsServiceOptions["installationTextGuards"];
+  readonly #installationKnowledgeRefs: PersonalToolsServiceOptions["installationKnowledgeRefs"];
   readonly #personalMemory: PersonalToolsServiceOptions["personalMemory"];
   readonly #factExtractor: FactExtractorPort | null;
   readonly #memoryModelFor: PersonalToolsServiceOptions["memoryModelFor"];
@@ -790,6 +793,7 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#admissionFactsOf = options.admissionFacts;
     this.#skillSharing = options.skillSharing;
     this.#installationTextGuards = options.installationTextGuards;
+    this.#installationKnowledgeRefs = options.installationKnowledgeRefs;
     this.#personalMemory = options.personalMemory;
     this.#factExtractor = options.factExtractor ?? null;
     this.#memoryModelFor = options.memoryModelFor;
@@ -2939,7 +2943,14 @@ export class PersonalToolsService implements PersonalHttpService {
       || request.agent.ownerAccountId === PLATFORM_OWNER_ACCOUNT_ID && tracked.sharedPlugins.hostAccountId === PLATFORM_OWNER_ACCOUNT_ID;
     if (!allowBoundKnowledge) wire.knowloomKbs = [];
     // The entry's declaration is the ceiling: a task may never broaden it to another publisher KB.
-    const requestedKbIds: readonly string[] = entryKnowledge === null ? (input.knowloomKbs ?? [])
+    // K2: a platform Agent's task started in a group installation also reads what the source account lent that group.
+    let lentKbIds: readonly string[] = [];
+    if (allowBoundKnowledge && entryKnowledge === null && tracked.installationRef !== null && this.#installationKnowledgeRefs !== undefined
+      && tracked.installationRef.hostAccountId === PLATFORM_OWNER_ACCOUNT_ID && request.agent.ownerAccountId === PLATFORM_OWNER_ACCOUNT_ID) {
+      try { lentKbIds = this.#installationKnowledgeRefs(tracked.installationRef.installationId, tracked.installationRef.hostAccountId); } catch { lentKbIds = []; }
+    }
+    const boundKbIds: readonly string[] = [...(input.knowloomKbs ?? []), ...lentKbIds.filter(id => !(input.knowloomKbs ?? []).includes(id))];
+    const requestedKbIds: readonly string[] = entryKnowledge === null ? boundKbIds
       : (input.knowloomKbs ?? []).filter(id => entryKnowledge.kbIds.includes(id));
     if (entryKnowledge !== null && requestedKbIds.length !== (input.knowloomKbs?.length ?? 0)) throw new Error("personal_knowledge_scope_mismatch");
     // A declared entry lease must actually be requested; otherwise the Agent would silently run without the shared KB.
@@ -2962,7 +2973,7 @@ export class PersonalToolsService implements PersonalHttpService {
               if (!this.#channelPublisher?.protectKnowledge) throw new Error("personal_knowledge_visibility_unavailable");
               // Only a group installation's own bound knowledge bases are group-authorized; an access that cannot be
               // attributed to them (kbIds null) is treated as private.
-              const bound = new Set(input.knowloomKbs ?? []);
+              const bound = new Set(boundKbIds);
               const groupAuthorized = tracked.installationRef !== null && access.kbIds !== null && access.kbIds.length > 0 && access.kbIds.every(id => bound.has(id));
               this.#channelPublisher.protectKnowledge(principalAccountId(tracked.authority), tracked.requestId, groupAuthorized ? { groupAuthorized: true } : undefined);
             }

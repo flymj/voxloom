@@ -12,6 +12,7 @@ import { listVisibleKnowledge } from "./knowledge-visible-api.ts";
 
 export const MAX_SHARE_KBS = 64;
 const MAX_LABEL = 200;
+const ORPHAN_GRACE_MS = 10 * 60 * 1000;
 
 export class KnowledgeShareError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) { super(message); }
@@ -38,7 +39,7 @@ export interface KnowledgeShareSupervise {
 }
 
 export interface KnowledgeShareServiceOptions {
-  registry: Pick<Registry, "knowledgeShares" | "accounts" | "getInstallation" | "getDiscovered">;
+  registry: Pick<Registry, "knowledgeShares" | "accounts" | "getInstallation" | "getDiscovered" | "pruneInactiveKnowledgeEntries">;
   paths: VoxLoomPaths;
   supervise: KnowledgeShareSupervise;
   /** The ROOT credential store (the only one that holds `knowledge-share:*`). */
@@ -119,7 +120,9 @@ export class KnowledgeShareService {
   async withdraw(ownerAccountId: string, shareId: string): Promise<KnowledgeShareView | null> {
     const share = this.#registry.knowledgeShares().get(shareId);
     if (share === null || share.ownerAccountId !== ownerAccountId) return null;
-    return this.#view(await this.#withdraw(share));
+    const view = this.#view(await this.#withdraw(share));
+    this.#pruneEntries();
+    return view;
   }
 
   /** Retries pending token deletions and withdraws shares whose owner was disabled. Safe to call on every tick. */
@@ -134,13 +137,25 @@ export class KnowledgeShareService {
     const store = this.#registry.knowledgeShares();
     const users = this.#registry.accounts();
     for (const share of store.listActive()) {
-      if (users.getUser(share.ownerAccountId)?.enabled !== true) await this.#withdraw(share);
+      if (users.getUser(share.ownerAccountId)?.enabled !== true) { await this.#withdraw(share); continue; }
+      // K2: a group share whose installation no longer lists it (operator changed or cleared the source) has no reader left.
+      // The grace window keeps a share that was just created, and not yet recorded by its confirm, alive.
+      if (share.audience.kind === "installation" && this.#now() - share.createdAt > ORPHAN_GRACE_MS) {
+        const entries = this.#registry.getInstallation(share.audience.installationId)?.shareSource?.knowledge ?? [];
+        if (!entries.some((entry) => entry.shareId === share.shareId)) await this.#withdraw(share);
+      }
     }
+    this.#pruneEntries();
     for (const share of store.listPendingTokenRevocations()) await this.#revoke(share);
     // A credential without an active share would still be a live source: drop it.
     for (const shareId of this.#credentials.listKnowledgeShares().keys()) {
       if (store.get(shareId)?.state !== "active") this.#credentials.deleteKnowledgeShare(shareId);
     }
+  }
+
+  /** K2: confirmed group knowledge entries follow their share's state (withdrawn, owner disabled, gone): one rule for every path. */
+  #pruneEntries(): void {
+    try { this.#registry.pruneInactiveKnowledgeEntries(); } catch { warn("share-source prune failed"); }
   }
 
   async #withdraw(share: KnowledgeShare): Promise<KnowledgeShare> {

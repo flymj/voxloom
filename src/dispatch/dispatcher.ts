@@ -8,6 +8,7 @@ import { PLATFORM_OWNER_ACCOUNT_ID } from "../accounts/personal-tools/channel-le
 import { traceFailure } from "../trace/run-trace.ts";
 import { groupSkillInstallAccount } from "../skills/group-skill-install.ts";
 import type { SharedMcpPrompt } from "./shared-mcp-confirm.ts";
+import { installationKnowledgeRefs } from "../share-source.ts";
 import type { RunAuthority } from "../accounts/run-authority.ts";
 import type { GrantResolver } from "../grants/resolver.ts";
 import { builtinSkillIndex } from "../skills/host-skills.ts";
@@ -1044,6 +1045,10 @@ export class Dispatcher {
         await this.#handlePrivateTaskInbox(inbox, installation, agent, now, trace);
         return;
       }
+      // K2: knowledge bases the source account lent to this group (read/search only) join the Agent's own for this run. The refs come
+      // from the trusted installation record; the scope coordinator and the scope server re-check them live (and the chat provider has none).
+      const groupKbs = event.provider === "chat" ? agent.knowloomKbs
+        : [...agent.knowloomKbs, ...installationKnowledgeRefs(installation.shareSource).filter((ref) => !agent.knowloomKbs.includes(ref))];
       const workspace = installationStore;
       // Memory lives in `memoryStore`; the installation workspace keeps the conversation (session continuity, replay).
       const memoryStore = personalStore ?? workspace;
@@ -1513,7 +1518,7 @@ export class Dispatcher {
       // RuntimeHost injects). The host's own account-wide pre-search would duplicate that retrieval and, when it fails or cannot
       // resolve a provisioned/user-source ref, inject "暂不可用" next to tools that say to retrieve. Only the tool-free Chat
       // completion still needs the host to search KnowLoom; local workspace bundles are searched on every path.
-      const hostSearchedKbs = event.provider === "chat" && chatPushIntent === null ? agent.knowloomKbs : [];
+      const hostSearchedKbs = event.provider === "chat" && chatPushIntent === null ? groupKbs : [];
       if (run === null || run.status === "running") {
         try {
           if (workspace !== undefined && roomPrompt === null) {
@@ -1727,7 +1732,7 @@ export class Dispatcher {
           ...(answerOnly ? { answer_only: true } : {}),
           shared_skill_refs: skillLayers?.extraSkillScope?.refs.length ?? 0,
           mcp_servers: sharedRun?.serverIds ?? [],
-          knowloom_kbs: chatPushIntent === null ? agent.knowloomKbs.length : 0,
+          knowloom_kbs: chatPushIntent === null ? groupKbs.length : 0,
         });
         // Shared MCP is configured for this group but could not be mounted (credentials gone, source unreachable, mount failure): say so
         // instead of answering as if the tools never existed.
@@ -1835,7 +1840,8 @@ export class Dispatcher {
                     ? {}
                     : { attachments: foregroundAttachments }),
                   ...(savedFiles !== null && savedFiles.length > 0 ? { files: savedFiles } : {}),
-                  knowloomKbs: chatPushIntent === null ? agent.knowloomKbs : [],
+                  knowloomKbs: chatPushIntent === null ? groupKbs : [],
+                  knowledgeInstallationId: installation.installationId,
                   webAccessEnabled: webAccess.effective,
                   ...(sharedRun === null ? {} : { externalMcp: sharedRun.grant }),
                   ...(foreground.memory === null ? {} : { memory: foreground.memory }),
@@ -1864,10 +1870,10 @@ export class Dispatcher {
               // KnowLoom answers; the model may escalate, and then the same message takes the general run below.
               const laneDecision = decideAnswerLane({
                 provider: event.provider, pushIntent: chatPushIntent !== null, roomPrompt: roomPrompt !== null,
-                knowloomKbs: agent.knowloomKbs, text: event.text, pendingQuestion: hasPendingForegroundQuestion, files: savedFiles?.length ?? 0,
+                knowloomKbs: groupKbs, text: event.text, pendingQuestion: hasPendingForegroundQuestion, files: savedFiles?.length ?? 0,
                 laneDisabled: normalizeRunPolicy(installation.runPolicy).qaLane === "never",
               });
-              if (assembly === 0) runTrace.step("lane.decided", "已选择回答通道", { lane: laneDecision.lane, ...(laneDecision.lane === "general" ? { reason: laneDecision.reason } : {}), knowloom_kbs: agent.knowloomKbs.length });
+              if (assembly === 0) runTrace.step("lane.decided", "已选择回答通道", { lane: laneDecision.lane, ...(laneDecision.lane === "general" ? { reason: laneDecision.reason } : {}), knowloom_kbs: groupKbs.length });
               if (laneDecision.lane === "qa") {
                 try {
                   result = await this.#runtime.run(answerLaneInput(runInput(), {

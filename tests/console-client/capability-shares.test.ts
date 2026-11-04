@@ -165,3 +165,24 @@ test("a source account can see and withdraw its shared-only group", async () => 
   expect(posted).toEqual([`${PATH}/i-mcp/withdraw`]);
   expect(h.page.node.textContent).not.toContain("销售群"); h.dispose();
 });
+
+// K2: a group asking for a knowledge base of this account; read-only wording, no write acknowledgement.
+test("a pending knowledge request is its own row; 同意 posts the item at read level with no write acknowledgement", async () => {
+  const posted: Array<[string, any]> = [];
+  let rows: any[] = [{ installationId: "i-k", conversationName: "产品群", agentName: "产品助手", mode: "mcp", pluginIds: [], sharedMcp: [], plugins: [],
+    knowledge: [{ kbIds: ["kb_docs"], shareId: null, requestedAt: 1, confirmedAt: null }], pending: [{ item: "knowledge:kb_docs", level: "read", confirmedLevel: "read" }], confirmations: [], lastChange: null, recentUse: [] }];
+  const h = await featureHarness("./features/capability-shares/index.ts", "createCapabilitySharesPage", async (path, options) => {
+    if (options?.method === "POST") { posted.push([path, options.body]); rows = []; return {}; }
+    if (path === PATH) return { shares: rows };
+    throw new Error("unexpected " + path);
+  });
+  await h.page.refresh(); await flush();
+  const row = h.page.node.querySelectorAll("tr").find((tr: any) => tr.textContent.includes("产品群"));
+  for (const part of ["群知识库", "知识库 kb_docs", "待你确认"]) expect(row.textContent).toContain(part);
+  row.click(); await flush();
+  expect(h.page.node.textContent).toContain("只能检索这些知识库");
+  expect(h.page.node.textContent).not.toContain("不会再逐次询问你");
+  h.button("同意").click(); await flush(); dialogButton(h, "同意").click(); await flush();
+  expect(posted).toEqual([[`${PATH}/i-k/confirm`, { items: [{ item: "knowledge:kb_docs", level: "read" }], acknowledged: [] }]]);
+  h.dispose();
+});

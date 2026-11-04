@@ -1,6 +1,7 @@
 import type {
   GroupShareMode,
   InstallationShareSource,
+  InstallationSharedKnowledge,
   InstallationSharedMcpServer,
   ShareConfirmation,
   ShareLevel,
@@ -14,6 +15,25 @@ export const minShareLevel = (a: ShareLevel, b: ShareLevel): ShareLevel => (RANK
 
 export const mcpShareItem = (serverId: string, tool: string): string => `mcp:${serverId}/${tool}`;
 export const pluginShareItem = (pluginId: string): string => `plugin:${pluginId}`;
+
+/** K2: a pending knowledge request is one item per KB (`knowledge:<kbId>`), always at level `read`. */
+export const knowledgeShareItem = (kbId: string): string => `knowledge:${kbId}`;
+export const isKnowledgeShareItem = (item: string): boolean => item.startsWith("knowledge:");
+
+export const shareKnowledgeOf = (source: InstallationShareSource | null): InstallationSharedKnowledge[] => source?.knowledge ?? [];
+
+/** The `s:<shareId>/<kbId>` refs an installation's confirmed knowledge grants add to its runs (trusted record only). */
+export function installationKnowledgeRefs(source: InstallationShareSource | null): string[] {
+  const refs: string[] = [];
+  for (const entry of shareKnowledgeOf(source)) {
+    if (entry.shareId === undefined) continue;
+    for (const kbId of entry.kbIds) {
+      const ref = `s:${entry.shareId}/${kbId}`;
+      if (!refs.includes(ref)) refs.push(ref);
+    }
+  }
+  return refs;
+}
 
 export function isShareLevel(value: unknown): value is ShareLevel {
   return value === "read" || value === "write" || value === "high";
@@ -119,13 +139,24 @@ export function parseShareSource(raw: string | null | undefined): InstallationSh
       if (kind !== "account" && kind !== "operator") continue;
       confirmations.push({ item: c.item, level: c.level, confirmedBy: { kind, ...(typeof c.confirmedBy?.id === "string" ? { id: c.confirmedBy.id } : {}) }, confirmedAt: c.confirmedAt, fingerprint: c.fingerprint });
     }
-    return { accountId, plugins, mcp, confirmations, ...(value.sharedOnly === true ? { sharedOnly: true } : {}) };
+    const knowledge: InstallationSharedKnowledge[] = [];
+    for (const item of Array.isArray(value.knowledge) ? value.knowledge : []) {
+      const k = item as { kbIds?: unknown; requestedAt?: unknown; shareId?: unknown; confirmedAt?: unknown } | null;
+      if (!Array.isArray(k?.kbIds) || typeof k!.requestedAt !== "number") continue;
+      const kbIds = (k!.kbIds as unknown[]).filter((id): id is string => typeof id === "string");
+      if (kbIds.length === 0) continue;
+      knowledge.push({
+        kbIds, requestedAt: k!.requestedAt,
+        ...(typeof k!.shareId === "string" && typeof k!.confirmedAt === "number" ? { shareId: k!.shareId, confirmedAt: k!.confirmedAt } : {}),
+      });
+    }
+    return { accountId, plugins, mcp, confirmations, ...(knowledge.length > 0 ? { knowledge } : {}), ...(value.sharedOnly === true ? { sharedOnly: true } : {}) };
   } catch {
     return null;
   }
 }
 
-export interface PendingShareItem { item: string; level: ShareLevel; confirmedLevel: ShareLevel; serverId?: string; tool?: string; pluginId?: string }
+export interface PendingShareItem { item: string; level: ShareLevel; confirmedLevel: ShareLevel; serverId?: string; tool?: string; pluginId?: string; kbId?: string }
 
 /** Items whose requested level exceeds the confirmed one: waiting for the source account. */
 export function pendingShareItems(source: InstallationShareSource | null): PendingShareItem[] {
@@ -141,6 +172,13 @@ export function pendingShareItems(source: InstallationShareSource | null): Pendi
       if (RANK[tool.requestedLevel] > RANK[tool.confirmedLevel]) {
         pending.push({ item: mcpShareItem(entry.serverId, tool.name), level: tool.requestedLevel, confirmedLevel: tool.confirmedLevel, serverId: entry.serverId, tool: tool.name });
       }
+    }
+  }
+  for (const entry of shareKnowledgeOf(source)) {
+    if (entry.shareId !== undefined) continue;
+    for (const kbId of entry.kbIds) {
+      const item = knowledgeShareItem(kbId);
+      if (!pending.some((candidate) => candidate.item === item)) pending.push({ item, level: "read", confirmedLevel: "read", kbId });
     }
   }
   return pending;

@@ -2337,15 +2337,17 @@ async function installationCommand(
       for (const entry of source.mcp) for (const tool of entry.tools) {
         lines.push(`mcp ${entry.serverId}/${tool.name}: judged ${tool.level} requested ${tool.requestedLevel} confirmed ${tool.confirmedLevel}${tool.requestedLevel !== tool.confirmedLevel ? " (pending source confirmation)" : ""}`);
       }
+      for (const entry of source.knowledge ?? []) lines.push(`knowledge ${entry.kbIds.join(",")}: ${entry.shareId === undefined ? "pending owner confirmation" : `confirmed (share ${entry.shareId})`}`);
       return success(lines.join("\n"), false);
     }
     if (sub !== "set" && sub !== "clear") throw new Error("installation share-source requires set, clear or show");
-    const options = parseOptions(args.slice(2), sub === "set" ? ["--installation", "--share-source", "--source", "--plugin", "--expected-revision"] : ["--installation", "--expected-revision"], ["--ack", "--ack-write", "--ack-high"]);
+    const options = parseOptions(args.slice(2), sub === "set" ? ["--installation", "--share-source", "--source", "--plugin", "--knowledge", "--expected-revision"] : ["--installation", "--expected-revision"], ["--ack", "--ack-write", "--ack-high"]);
     let shareSource: unknown = null;
     if (sub === "set") {
       const rawJson = options.values.get("--share-source");
       const rawPlugins = options.values.get("--plugin");
-      if (rawJson === undefined && rawPlugins === undefined) throw new Error("pass --share-source JSON and/or --plugin");
+      const rawKnowledge = options.values.get("--knowledge");
+      if (rawJson === undefined && rawPlugins === undefined && rawKnowledge === undefined) throw new Error("pass --share-source JSON and/or --plugin and/or --knowledge");
       let base: Record<string, unknown>;
       if (rawJson !== undefined) {
         try { base = JSON.parse(rawJson) as Record<string, unknown>; } catch { throw new Error("--share-source must be valid JSON"); }
@@ -2359,6 +2361,13 @@ async function installationCommand(
       const source = options.values.get("--source");
       if (source !== undefined) base.accountId = source === "" ? null : source;
       if (rawPlugins !== undefined) base.plugins = parsePluginSpecs(rawPlugins);
+      if (rawKnowledge !== undefined) {
+        // Ask the source account for these KBs (read/search only, pending its confirmation); confirmed entries stay as they are.
+        const current = admin.installation(required(options, "--installation")).shareSource;
+        const kept = (current?.accountId === (base.accountId ?? null) ? current?.knowledge ?? [] : []).filter((entry) => entry.shareId !== undefined).map((entry) => ({ shareId: entry.shareId, kbIds: entry.kbIds }));
+        const kbIds = rawKnowledge.split(",").map((id) => id.trim()).filter((id) => id !== "");
+        base.knowledge = [...kept, ...(kbIds.length === 0 ? [] : [{ kbIds }])];
+      }
       shareSource = base;
     }
     try {

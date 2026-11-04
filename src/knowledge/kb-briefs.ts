@@ -162,12 +162,14 @@ async function readCatalog(url: string, token: string | null, fetchFn?: FetchLik
 export async function describeBoundKnowloomKbs(
   ctx: { paths: VoxLoomPaths; credentials: CredentialStore; fetchFn?: FetchLike },
   kbIds: readonly string[],
+  /** The group installation the run belongs to (trusted run record): admits that installation's `s:` shares. */
+  scope: { installationId?: string } = {},
 ): Promise<KnowloomKbBrief[]> {
   const wanted = [...new Set(kbIds.map((id) => id.trim()).filter((id) => id !== ""))];
   if (wanted.length === 0) return [];
   let resolved;
   try {
-    resolved = resolveKnowLoomScopeSources(ctx.paths, ctx.credentials);
+    resolved = resolveKnowLoomScopeSources(ctx.paths, ctx.credentials, scope.installationId === undefined ? {} : { installationId: scope.installationId });
   } catch {
     return [];
   }

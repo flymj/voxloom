@@ -544,9 +544,9 @@ export interface RuntimeHostOptions {
    * only refs that belong to this run. Absent, a scoped executor grant is read
    * instead; chat without either source gets no invented catalog text.
    */
-  knowloomKbCatalog?: (kbIds: readonly string[]) => Promise<readonly KnowloomKbBrief[]>;
+  knowloomKbCatalog?: (kbIds: readonly string[], context?: { installationId?: string }) => Promise<readonly KnowloomKbBrief[]>;
   /** QA lane: synthesised answers from the bound knowledge bases for one question. Absent, the lane answers from the Agent instructions and conversation only and says the facts are unavailable. */
-  knowloomKbAnswer?: (kbIds: readonly string[], question: string) => Promise<KnowloomKbAnswers>;
+  knowloomKbAnswer?: (kbIds: readonly string[], question: string, context?: { installationId?: string }) => Promise<KnowloomKbAnswers>;
   webAccess?: () => WebAccessBinding | null;
   /** Credential values that must never leave in a robot push (robot_push dry-run checks). */
   knownSecrets?: () => readonly string[];
@@ -971,6 +971,7 @@ export class RuntimeHost implements CodingRuntimePort {
   async #knowloomBriefs(
     kbIds: readonly string[] | undefined,
     grant?: GenericRunInput["externalKnowledge"],
+    installationId?: string,
   ): Promise<KnowloomKbBrief[]> {
     const ids = normalizeKnowloomKbIds(kbIds);
     if (ids.length === 0) return [];
@@ -978,7 +979,7 @@ export class RuntimeHost implements CodingRuntimePort {
     let rows: readonly KnowloomKbBrief[] = [];
     try {
       if (grant !== undefined) rows = await briefsFromKnowledgeGrant(grant, ids);
-      else if (this.#kbCatalog !== undefined) rows = await this.#kbCatalog(ids);
+      else if (this.#kbCatalog !== undefined) rows = await this.#kbCatalog(ids, installationId === undefined ? undefined : { installationId });
     } catch {
       return [];
     }
@@ -1778,7 +1779,7 @@ export class RuntimeHost implements CodingRuntimePort {
         if (!state.cancelled && completion.answer === null && storedDeltas().length === 0) {
           generated = true;
           const productTurn = lane === undefined && isVoxloomProductTurn(input.message);
-          const kbBrief = renderKnowloomKbBriefs(await this.#knowloomBriefs(input.knowloomKbs));
+          const kbBrief = renderKnowloomKbBriefs(await this.#knowloomBriefs(input.knowloomKbs, undefined, input.knowledgeInstallationId ?? input.hostGrant?.installationId));
           const facts = lane === undefined ? null : await this.#answerLaneFacts(input, lane);
           const answer = await completeBuiltinChat({
             systemPrompt: [
@@ -1870,7 +1871,8 @@ export class RuntimeHost implements CodingRuntimePort {
     let result: KnowloomKbAnswers = { answers: [], failed: [], unresolved: ids };
     if (ids.length > 0 && this.#kbAnswer !== undefined) {
       const question = retrievalQuestionWithContext(input.message, lane.recentTurns);
-      try { result = await this.#kbAnswer(ids, question); } catch { result = { answers: [], failed: ids, unresolved: [] }; }
+      const installationId = input.knowledgeInstallationId ?? input.hostGrant?.installationId;
+      try { result = await this.#kbAnswer(ids, question, installationId === undefined ? undefined : { installationId }); } catch { result = { answers: [], failed: ids, unresolved: [] }; }
     }
     const allowed = new Set(ids);
     const answers = result.answers.filter((answer) => allowed.has(answer.ref) && answer.text.trim() !== "").map((answer) => answer.text);
@@ -2606,7 +2608,7 @@ export class RuntimeHost implements CodingRuntimePort {
       ...inboundFileInstructions(input.files).map(text => ({ name: "inbound_files", text })),
     ];
     const beforeKnowloom = [...input.instructions, ...hostBlocks.map(block => block.text)];
-    const kbBrief = renderKnowloomKbBriefs(await this.#knowloomBriefs(knowledge.kbIds, input.externalKnowledge));
+    const kbBrief = renderKnowloomKbBriefs(await this.#knowloomBriefs(knowledge.kbIds, input.externalKnowledge, input.knowledgeInstallationId ?? input.hostGrant?.installationId));
     const withKnowloom = appendKnowloomInstruction(beforeKnowloom, knowledge.kbIds, kbBrief);
     if (withKnowloom.length > beforeKnowloom.length) hostBlocks.push({ name: "knowloom", text: withKnowloom[withKnowloom.length - 1]! });
     const webConfig = this.#runWebAccess(input) ? this.#webAccessConfig() : null;

@@ -123,7 +123,7 @@ import { CapabilityShares } from "../accounts/capability-shares.ts";
 import { KnowledgeShareService } from "../knowledge/knowledge-shares.ts";
 import { KnowledgeSharesHttp } from "../knowledge/knowledge-shares-http.ts";
 import { createShareNotice, staffIdentitiesOf } from "../accounts/share-notice.ts";
-import { pendingShareItems } from "../share-source.ts";
+import { installationKnowledgeRefs, pendingShareItems } from "../share-source.ts";
 import { createGrantAdminHandler, GrantAccountHttp, GrantAdminService, skillGrantLevelsAt } from "../grants/http.ts";
 import { GrantStore } from "../grants/store.ts";
 import { GrantResolver } from "../grants/resolver.ts";
@@ -1047,6 +1047,10 @@ export async function startAdminConsole(options: {
             if (request.source.provider !== "dingtalk" && !request.source.schedule) return null;
             const intake = channelLedger?.findKnowledgeIntake(request.source, request.agent);
             if (!intake || intake.conversationKind !== "group" || intake.hostAccountId !== PLATFORM_OWNER_ACCOUNT_ID) return null;
+        installationKnowledgeRefs: (installationId, hostAccountId) => {
+          if (hostAccountId !== PLATFORM_OWNER_ACCOUNT_ID) return [];
+          return installationKnowledgeRefs(registry.getInstallation(installationId)?.shareSource ?? null);
+        },
             const installation = registry.getInstallation(intake.installationId);
             const connection = registry.getConnection(intake.connectionId);
             if (!installation || !installation.enabled || installation.state !== "active" || installation.agentId !== request.agent.agentId
@@ -1373,6 +1377,7 @@ export async function startAdminConsole(options: {
           return {
             label: config.label,
             credential: {
+        ...(knowledgeShares === null ? {} : { knowledgeShares }),
               state: view.state,
               bearer: view.bearer === null ? null : { last4: view.bearer.last4, updatedAt: view.bearer.updatedAt },
               headers: view.headers.filter((header) => header.configured).map(({ name, last4, updatedAt }) => ({ name, last4, updatedAt })),

@@ -593,6 +593,20 @@ export interface InstallationShareSource {
     tools: Array<{ name: string; level: ShareLevel; requestedLevel: ShareLevel; confirmedLevel: ShareLevel }>;
   }>;
   confirmations: ShareConfirmation[];
+  /**
+   * K2: knowledge bases of the source account this group asked to read. An entry without `shareId` is a pending request (the KB owner
+   * has not confirmed); a confirmed entry names the installation-audience KnowledgeShare that carries the read token. Absent means none (legacy rows,
+   * and an empty list is never stored); read it through `shareKnowledgeOf`.
+   */
+  knowledge?: InstallationSharedKnowledge[];
+}
+
+/** One request/grant of source-account KBs (bare ids of the owner's own source) to a group; read/search only. */
+export interface InstallationSharedKnowledge {
+  kbIds: string[];
+  requestedAt: number;
+  shareId?: string;
+  confirmedAt?: number;
 }
 
 /** Per-installation opt-in for Runtime text-wording guards (all off by default). Host-set from the trusted record only. */
