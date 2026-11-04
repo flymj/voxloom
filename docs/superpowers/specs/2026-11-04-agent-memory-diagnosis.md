@@ -1,6 +1,6 @@
 # Agent 记忆系统诊断与改进方向
 
-日期：2026-11-04 · 状态：诊断 → P0 已实现（2026-11-04，见 `2026-11-04-outcome-memory-and-memory-p0-design.md`）；P1/P2 待做 · 基线：origin/main `ce69f052`
+日期：2026-11-04 · 状态：P0、P1 已实现；P2 已实现（P2-2 为只读适配器、未接入 RuntimeHost）（2026-11-04，见 `2026-11-04-memory-p1-p2-design.md`）· 基线：origin/main `ce69f052`
 依据：对 `src/knowledge`、`src/dream`、`src/dispatch`、`src/accounts/personal-tools`、`src/runtime` 与 Runtime `agent-core/src/memory-port` 的代码阅读；前序文档 `2026-10-18-openclaw-hermes-voxloom-memory-deep-dive.md`、`2026-10-18-unified-harness-memory-design-final.md`（§5.3、§15）、`plans/2026-10-18-unified-harness-memory-implementation.md`（当前状态表）。
 
 ## 0. 一句话
@@ -136,3 +136,22 @@ P0-1 → P0-5 → P0-2/P0-3 → P0-4/P0-7 → P0-6 → P1-4（先有尺子）→
 | B6 | 仅 Workbench 使用的个人库永不 Dream | `src/knowledge/personal-memory.ts:116-133` |
 | B7 | public-read / answer_only 群会话的记忆注入与候选写入无测试 | `src/dispatch/dispatcher.ts:1615,1919` |
 | B8 | `memory-eval` MEM-02/03/05/10 仍为 todo；M0-d 协议未冻结 | `tests/memory-eval.test.ts:198-202`、`docs/verification/2026-09-28-memory-eval-protocol.md` |
+
+
+## 7. 实现状态（2026-11-04）
+
+| 项 | 状态 | 提交 / 说明 |
+|---|---|---|
+| P0 全部 | 已实现 | 见 `2026-11-04-outcome-memory-and-memory-p0-design.md` |
+| P1-4 尺子 | 已实现 | 协议冻结；MEM-02/03/05/10、MEM-09 上限、14 个个人线夹具（无 todo）；`memory_metrics` 与「我的记忆」顶部指标 |
+| P1-1 原子事实 | 已实现（个人线） | schema 29；完成后便宜模型抽取 ≤3 条；转写块降级为 episode 兜底 |
+| P1-3 检索 | 已实现 | 每轮小预算 + 提问放大；Han bigram + 词表；recency / use_count / confidence；向量仅留 TODO |
+| P1-2 整合 | 已实现 | Dream 用 Runtime `clusterLiveRecords` + 合并解析；profile 行不被合并 |
+| P1-5 密钥 / 敏感 | 已实现 | Runtime `scanForSecrets` 写入前置；`sensitive` 仅本人私聊 / Workbench 注入 |
+| P2-1 MemoryService | 已实现 | `src/memory/memory-service.ts`；个人 / person 路径走它；群路径为 installation scope 策略，未重写 |
+| P2-2 memoryPort | 部分实现 | 只读 `createVoxloomMemoryPort`（Runtime 接口）；**未接入 RuntimeHost**：启用 Runtime 记忆工具会按 Runtime 身份键记忆、绕开 owner×agent 治理；Runtime 合约套件需写入，只跑了只读子集 |
+| P2-3 person scope | 已实现 | 每账号 `_person` 库；非敏感本人偏好 + 身份类事实跨 Agent |
+| P2-4 过程→技能 | 已实现 | Dream 生成 SKILL.md 草稿（schema 30），本人采纳进账号技能库，不自动启用 |
+| P2-5 群记忆默认 | 已实现 | `group-memory-basic` 主线默认开（档案 + 记住）；observer / Dream / 工具 / 候选在 `group-memory` |
+
+未做：KnowLoom 向量召回（按决策本轮不做）；群线原子事实（按决策只改个人线）；memoryPort 接入 RuntimeHost（需 Runtime 支持宿主治理的只读端口）。
