@@ -1,5 +1,6 @@
 import { OwnerMessageHost } from "./owner-message.ts";
 import { createPersonalMemoryService, type PersonalMemoryService } from "../../knowledge/personal-memory-service.ts";
+import type { MemoryStores } from "../../memory/memory-service.ts";
 import { loopConversationKey } from "../../loops/channel-steering.ts";
 import { createLoopExecutionPort, loopView } from "../../loops/execution-port.ts";
 import { allowsTrustedTwinHostExecution } from "./digital-twin/execution-policy.ts";
@@ -22,10 +23,8 @@ import { DynamicKnowledgeService } from "../../knowledge/dynamic-service.ts";
 import { extractFacts, recordExtractedFacts, type FactExtractorPort } from "../../knowledge/fact-extractor.ts";
 import { knowledgeSignalKind } from "../../knowledge/conversation-observer.ts";
 import { isKnowledgeQuestion } from "../../knowledge/intent.ts";
-import { ForegroundMemoryInjection, planForegroundMemory } from "../../knowledge/memory-profile.ts";
 import { OutcomeMemory } from "../../knowledge/outcome-memory.ts";
 import { RunOutcomeCollector } from "../../knowledge/outcome-observer.ts";
-import { KnowledgeRetriever } from "../../knowledge/retriever.ts";
 import type { WorkspaceStore } from "../../workspaces/workspace-store.ts";
 import { tenantRegistryFile } from "../../chat/directory.ts";
 import { Registry } from "../../storage/registry.ts";
@@ -470,7 +469,7 @@ export interface PersonalToolsServiceOptions {
    */
   installationTextGuards?: (installationId: string, hostAccountId: string) => InstallationTextGuards | null;
   /** Personal memory (feature "personal-memory"): opens the owner x agent store. Absent: private tasks neither learn nor inject. */
-  personalMemory?: { open(scope: { accountId: string; agentId: string }): WorkspaceStore };
+  personalMemory?: MemoryStores;
   /** P1-1: cheap-model completion used to extract atomic facts after a completed personal run. Absent = episode fallback only. */
   factExtractor?: FactExtractorPort;
   /** The Agent's memory model (`memoryModelId ?? modelId`, resolved), or null for the platform default. */
@@ -2542,18 +2541,17 @@ export class PersonalToolsService implements PersonalHttpService {
         store.retainInboundMessage({ inboxId: request.requestId, messageType: "text", actorId: userId, actorDisplayName: userId, text: message,
           occurredAt: now, recordedAt: now, actorKind: "human" });
       } catch { /* a replayed start already retained it */ }
-      let retrieval: NonNullable<ReturnType<ReturnType<WorkspaceStore["memory"]>["get"]>>[] = [];
       // P1-3: a personal run always retrieves; a knowledge question widens the budget from the small every-turn one.
-      const retrievalMode = isKnowledgeQuestion(message) ? "large" : "small";
-      try {
-        const memory = store.memory();
-        retrieval = new KnowledgeRetriever(store, { sources: "dynamic" }).search(message, { inboxId: request.requestId, trace: false, mode: retrievalMode }).hits
-          .map(hit => memory.get(hit.segmentId)).filter(entry => entry !== null);
-      } catch { retrieval = []; }
-      const outcomes = featureEnabled("outcome-memory") ? new OutcomeMemory(store).activeFailures(now) : [];
-      // The owner's own private run (group-sourced runs returned above): sensitive entries may be injected.
-      const plan = planForegroundMemory({ entries: store.memory().listVisible(now, ["active"]), retrieval, outcomes, senderId: userId, now, allowSensitive: true, retrievalMode });
-      const port = new ForegroundMemoryInjection(store.memoryInjections(), plan);
+      // P2-1/P2-3: the plan comes from the MemoryService: the Agent layer first, the account's cross-Agent person layer appended
+      // (never sensitive, and only here: group-sourced runs returned above). The owner's own private run may see sensitive Agent entries.
+      const memoryService = this.personalMemoryService()!.memory;
+      const planned = memoryService.plan({
+        scopes: [{ kind: "personal", accountId: userId, agentId: request.agent.agentId }, { kind: "person", accountId: userId }],
+        query: message, mode: isKnowledgeQuestion(message) ? "large" : "small", allowSensitive: true, senderId: userId, now,
+        inboxId: request.requestId, outcomes: featureEnabled("outcome-memory"),
+      });
+      const plan = planned.plan;
+      const port = planned.port();
       const seq = port.freeze({ inboxId: request.requestId, runtimeSessionId: `personal:${request.requestId}`, sourceForgetEpoch });
       const rechecked = port.recheck(request.requestId, seq);
       tracked.personal = { store, accountId: userId, agentOwnerId: request.agent.ownerAccountId, agentId: request.agent.agentId, question: message, seq, candidateIds: rechecked.candidateIds, learned: false, sourceForgetEpoch };
@@ -2561,6 +2559,7 @@ export class PersonalToolsService implements PersonalHttpService {
         profile: plan.selection.filter(item => item.channel === "profile").length,
         retrieval: plan.selection.filter(item => item.channel === "retrieval").length,
         outcomes: plan.selection.filter(item => item.channel === "outcome").length,
+        person: (plan.person ?? []).length,
         truncated: plan.profileTruncated, injected: rechecked.candidateIds.length,
       });
       if (rechecked.sections.length === 0) return input;
@@ -2654,6 +2653,7 @@ export class PersonalToolsService implements PersonalHttpService {
       const facts = await extractFacts({ question: personal.question, answer: text, port: this.#factExtractor!, modelId, ownerAccountId: personal.agentOwnerId });
       const recorded = recordExtractedFacts(personal.store.memory(), facts, {
         sourceRuntimeRunId: runId, sourceForgetEpoch: epoch, createdByAgentId: personal.agentId, now: Date.now(),
+        ...(this.#personalMemory?.openPerson === undefined ? {} : { openPerson: () => this.#personalMemory!.openPerson!(personal.accountId).memory() }),
       });
       this.#note(tracked, "memory.extract.recorded", "个人记忆已提取事实", { ...recorded });
     } catch (error) {

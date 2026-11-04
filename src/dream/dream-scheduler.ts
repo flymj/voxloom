@@ -22,7 +22,11 @@ export interface DreamSchedulerOptions {
    * S5b-2b: with feature `personal-memory`, the personal stores of bound owners' DM installations get their own Dream
    * (and those installations' own workspaces no longer do).
    */
-  personalMemory?: { stores(): Array<PersonalMemoryKey & { installationIds: string[] }>; open(key: PersonalMemoryKey): WorkspaceStore };
+  personalMemory?: {
+    stores(): Array<PersonalMemoryKey & { installationIds: string[] }>; open(key: PersonalMemoryKey): WorkspaceStore;
+    /** P2-3: accounts with a person (cross-Agent) store; their stores consolidate only. */
+    personStores?(): Array<{ accountId: string }>; openPerson?(accountId: string): WorkspaceStore;
+  };
   /**
    * M3: the live owner check for a store that has no usable DM installation (Workbench-only): the Agent when the account is enabled
    * and the Agent exists, is enabled and has this id in the account's tenant; null otherwise. Absent: such stores do not dream.
@@ -156,6 +160,7 @@ export class DreamScheduler {
         if (this.#stopping) return;
         await this.#dreamPersonal(entry, day, now);
       }
+      await this.#consolidatePersonStores(personal, day, now);
     } finally {
       this.#running = false;
     }
@@ -189,6 +194,26 @@ export class DreamScheduler {
     try { agent = this.#resolveOwnerAgent?.(entry) ?? null; } catch { agent = null; }
     if (agent === null || agent.agentId !== entry.agentId) return;
     await this.#runPersonal(entry, null, agent, effectivePersonalDreamTime(agent), day, now);
+  }
+
+  /**
+   * P2-3: each account's person store consolidates once a day under the model of one of that account's Agents (the first whose live
+   * owner check passes and whose Dream time has come). No Agent of the account that can run: the store waits.
+   */
+  async #consolidatePersonStores(personal: Array<PersonalMemoryKey & { installationIds: string[] }>, day: string, now: number): Promise<void> {
+    let persons: Array<{ accountId: string }> = [];
+    try { persons = this.#personal?.personStores?.() ?? []; } catch { persons = []; }
+    for (const person of persons) {
+      if (this.#stopping) return;
+      for (const entry of personal.filter(item => item.accountId === person.accountId)) {
+        let agent: AgentDefinition | null = null;
+        try { agent = this.#resolveOwnerAgent?.(entry) ?? null; } catch { agent = null; }
+        if (agent === null || agent.agentId !== entry.agentId) continue;
+        if (now < dailyScheduleAt(now, effectivePersonalDreamTime(agent))) continue;
+        try { await this.#service.consolidatePerson(this.#personal!.openPerson!(person.accountId), agent, day); } catch { /* the next tick retries */ }
+        break;
+      }
+    }
   }
 
   /** An installation that exists for this Agent but failed the owner check keeps its skip semantics: no fallback dream. */

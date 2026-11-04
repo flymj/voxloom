@@ -1461,6 +1461,18 @@ export class MemoryLifecycleService {
     this.#db.query("UPDATE dream_journal SET summary='',summary_redacted=1 WHERE summary<>'' OR summary_redacted=0").run();
   }
 
+  /**
+   * P2-3: an entry forgotten in the account's person store was injected into runs of every Agent store of that account. Those stores
+   * advance their forget epoch (no entry is touched), so the Runtime host stops reusing a session that carries the erased text.
+   */
+  rotateForgetEpoch(now = this.#now()): number {
+    return this.#db.transaction(() => {
+      const epoch = this.#bumpEpoch(now);
+      this.#audit("person.forget_rotated", "applied", { detail: { forgetEpoch: epoch } });
+      return epoch;
+    }).immediate();
+  }
+
   #bumpEpoch(now: number): number {
     this.#db.query(`INSERT INTO dream_state(singleton,updated_at,forget_epoch) VALUES(1,?,1)
       ON CONFLICT(singleton) DO UPDATE SET forget_epoch=forget_epoch+1,updated_at=excluded.updated_at`).run(now);

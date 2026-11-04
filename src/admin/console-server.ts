@@ -2158,9 +2158,14 @@ export function disabledRouteFeature(path: string): Feature | null {
     [/^\/api\/admin\/v1\/(coding|nodes|workspace-pools|jobs|leases)(\/|$)/u, "coding-pipeline"],
     [/^\/api\/auth\/v1\/teams(\/|$)/u, "teams"],
     // R13: group memory = candidates, digests, forget and stewards (the CLI-only parts have no HTTP route) plus the Dream journal.
-    [/^\/api\/admin\/v1\/installations\/[^/]+\/(knowledge\/(candidates|digests?|forget|stewards?)|dream-journal|memory)(\/|$)/u, "group-memory"],
+    // `memory/profile` (the read-only 群档案 and its retire) is group-memory-basic; everything else under memory stays full.
+    [/^\/api\/admin\/v1\/installations\/[^/]+\/(knowledge\/(candidates|digests?|forget|stewards?)|dream-journal|memory(?!\/profile(\/|$)))(\/|$)/u, "group-memory"],
+    [/^\/api\/admin\/v1\/installations\/[^/]+\/memory\/profile(\/|$)/u, "group-memory-basic"],
   ];
-  for (const [pattern, feature] of rules) if (pattern.test(path) && !featureEnabled(feature)) return feature;
+  for (const [pattern, feature] of rules) {
+    if (!pattern.test(path)) continue;
+    if (!featureEnabled(feature)) return feature;
+  }
   return null;
 }
 
@@ -3249,6 +3254,14 @@ async function routeRequest(
     return jsonResponse(200, admin.installationKnowledge(
       decodeURIComponent(knowledgeMatch[1]!),
     ));
+  }
+  const groupProfileMatch = path.match(/^\/api\/admin\/v1\/installations\/([^/]+)\/memory\/profile$/u);
+  if (groupProfileMatch !== null && request.method === "GET") {
+    return jsonResponse(200, admin.groupProfile(decodeURIComponent(groupProfileMatch[1]!)));
+  }
+  const groupProfileRetire = path.match(/^\/api\/admin\/v1\/installations\/([^/]+)\/memory\/profile\/([^/]+)\/retire$/u);
+  if (groupProfileRetire !== null && request.method === "POST") {
+    return jsonResponse(200, admin.retireGroupProfileEntry(decodeURIComponent(groupProfileRetire[1]!), decodeURIComponent(groupProfileRetire[2]!)));
   }
   const dreamJournalMatch = path.match(
     /^\/api\/admin\/v1\/installations\/([^/]+)\/dream-journal$/u,

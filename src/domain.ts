@@ -644,7 +644,7 @@ const PREFIX_BLOCK_ORDER = [
   "plugin_aliases", "mcp_mount", "machines", "agent_self", "voxloom_admin", "agent_call", "agent_artifacts", "native_cli_guidance",
 ] as const;
 const SUFFIX_BLOCK_ORDER = [
-  "sender_identity", "recent_conversation", "coding_context", "unanswered_requests", "memory_sections_slot", "memory_profile", "memory_retrieval", "memory_outcomes",
+  "sender_identity", "recent_conversation", "coding_context", "unanswered_requests", "memory_sections_slot", "memory_profile", "memory_retrieval", "memory_outcomes", "memory_person",
   "member_settings", "foreground_attachments_note", "inbound_files",
 ] as const;
 

@@ -117,3 +117,26 @@ test("without a memory service the routes answer 503", async () => {
   const f = await fixture({ memory: false });
   expect((await call(f, f.alice, `${base}?agentId=helper`)).status).toBe(503);
 });
+
+test("the _person pseudo Agent addresses the cross-Agent layer; scope person remembers into it; secrets and unfit texts have their own statuses", async () => {
+  const f = await fixture();
+  const made = await call(f, f.alice, `${base}/_person/remember`, "POST", { text: "请叫我小罗", scope: "person" });
+  expect(made.status).toBe(201);
+  const id = made.json.candidateId as string;
+  expect((await call(f, f.alice, `${base}?agentId=helper&status=all`)).json.entries).toEqual([]);
+  expect((await call(f, f.alice, `${base}?agentId=_person&status=all`)).json.entries).toMatchObject([{ candidateId: id }]);
+  expect((await call(f, f.alice, `${base}/helper/${id}`)).json).toMatchObject({ content: "请叫我小罗" });
+  expect((await call(f, f.alice, `${base}/_person/metrics`)).status).toBe(200);
+  const unfit = await call(f, f.alice, `${base}/_person/remember`, "POST", { text: "我们用 pnpm", scope: "person" });
+  expect(unfit.status).toBe(422);
+  expect(unfit.json.code).toBe("person_scope_refused");
+  const secret = await call(f, f.alice, `${base}/helper/remember`, "POST", { text: "接入串 sk-abcdefghijklmnopqrstuvwx1234" });
+  expect(secret.status).toBe(422);
+  expect(secret.json.code).toBe("secret_detected");
+  expect((await call(f, f.alice, `${base}/helper/remember`, "POST", { text: "x", scope: "everyone" })).status).toBe(400);
+  // Another account sees an empty layer and cannot reach the entry; no Agent check is needed for the layer itself.
+  expect((await call(f, f.bob, `${base}?agentId=_person&status=all`)).json.entries).toEqual([]);
+  expect((await call(f, f.bob, `${base}/_person/${id}`)).status).toBe(404);
+  expect((await call(f, f.alice, `${base}/_person/${id}/retire`, "POST", { expectedRevision: 1 })).json).toMatchObject({ status: "retired" });
+  expect((await call(f, f.alice, `${base}/_person/${id}/forget`, "POST", { expectedRevision: 2 })).json).toMatchObject({ forgotten: 1 });
+});

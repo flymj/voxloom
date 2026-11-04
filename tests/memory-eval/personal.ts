@@ -13,6 +13,8 @@ import { OutcomeMemory } from "../../src/knowledge/outcome-memory.ts";
 import { outcomeTargetKey } from "../../src/knowledge/outcome-observer.ts";
 import { PersonalMemoryManager } from "../../src/knowledge/personal-memory.ts";
 import { createPersonalMemoryService, PersonalMemoryError } from "../../src/knowledge/personal-memory-service.ts";
+import { recordExtractedFacts } from "../../src/knowledge/fact-extractor.ts";
+import { MemoryService } from "../../src/memory/memory-service.ts";
 import { KnowledgeRetriever } from "../../src/knowledge/retriever.ts";
 import { WorkspaceStore } from "../../src/workspaces/workspace-store.ts";
 
@@ -22,8 +24,11 @@ import { WorkspaceStore } from "../../src/workspaces/workspace-store.ts";
  */
 const ref = z.string().min(1);
 const stepSchema = z.discriminatedUnion("op", [
-  z.object({ op: z.literal("remember"), text: z.string(), as: ref.optional() }),
-  z.object({ op: z.literal("remember_refused"), text: z.string(), code: z.string() }),
+  /** `scope: "person"` writes the cross-Agent layer; `agent` / `account` pick another Agent or account (default helper / owner-1). */
+  z.object({ op: z.literal("remember"), text: z.string(), as: ref.optional(), scope: z.enum(["agent", "person"]).optional(), agent: z.string().optional(), account: z.string().optional() }),
+  z.object({ op: z.literal("remember_refused"), text: z.string(), code: z.string(), scope: z.enum(["agent", "person"]).optional() }),
+  /** An extractor result routed by the real `recordExtractedFacts` (person-qualifying facts go to the person store). */
+  z.object({ op: z.literal("extract"), facts: z.array(z.object({ type: z.enum(["fact", "preference", "procedure", "episode", "decision"]), statement: z.string() })), agent: z.string().optional() }),
   z.object({ op: z.literal("observe"), text: z.string(), as: ref.optional() }),
   z.object({ op: z.literal("supersede"), ref, text: z.string(), as: ref.optional() }),
   z.object({ op: z.literal("retire"), ref }),
@@ -36,7 +41,9 @@ const stepSchema = z.discriminatedUnion("op", [
     /** Needles that must appear in this order in the injected text (ranking assertion). */
     order: z.array(z.string()).default([]),
     /** P1-5: sensitive entries are injected only in the owner's own private run (default true); false models any other channel. */
-    ownDm: z.boolean().default(true) }),
+    ownDm: z.boolean().default(true),
+    /** Plan under another Agent / account of the harness (default helper / owner-1). */
+    agent: z.string().optional(), account: z.string().optional() }),
   /** A group-governed workspace plans with its own rows only: nothing of the personal store can appear. */
   z.object({ op: z.literal("group_plan"), query: z.string(), absent: z.array(z.string()) }),
   z.object({ op: z.literal("recall_absent"), query: z.string(), text: z.string() }),
@@ -79,35 +86,45 @@ export function replayPersonal(fixture: PersonalFixture): PersonalReplay {
     };
     let runs = 0;
     const injectedTexts: string[] = [];
-    const plan = (target: WorkspaceStore, query: string, accountId: string, ownDm: boolean): string => {
+    const memoryService = new MemoryService({ manager, now: () => clock });
+    const render = (target: WorkspaceStore, planned: ReturnType<typeof planForegroundMemory>, person: WorkspaceStore | null): string => {
       const memory = target.memory();
-      // P1-3: a personal run retrieves every turn; a knowledge question widens the small budget.
-      const retrievalMode = isKnowledgeQuestion(query) ? "large" : "small";
-      const retrieval = new KnowledgeRetriever(target, { sources: "dynamic", now: () => clock }).search(query, { trace: false, mode: retrievalMode }).hits
-        .map(hit => memory.get(hit.docId)).filter((item): item is MemoryEntry => item !== null);
-      const outcomes = new OutcomeMemory(target).activeFailures(clock);
-      const planned = planForegroundMemory({ entries: memory.listVisible(clock, ["active"]), retrieval, outcomes, senderId: accountId, now: clock, allowSensitive: ownDm, retrievalMode });
-      const port = new ForegroundMemoryInjection(target.memoryInjections(), planned);
+      const port = new ForegroundMemoryInjection(target.memoryInjections(), planned, person, () => clock);
       runs += 1;
       const inbox = `eval-${fixture.id}-${runs}`;
       const seq = port.freeze({ inboxId: inbox, runtimeSessionId: `eval:${inbox}`, sourceForgetEpoch: memory.forgetEpoch() });
       const rechecked = port.recheck(inbox, seq);
       port.bind(inbox, seq, rechecked.candidateIds, `run-${runs}`);
       lastChannels = new Set(planned.selection.map(item => item.channel));
+      if ((planned.person?.length ?? 0) > 0) lastChannels.add("person");
       return rechecked.sections.join("\n");
+    };
+    /** The group-governed workspace keeps its own planner; personal runs plan through the MemoryService (Agent layer + person layer). */
+    const plan = (target: WorkspaceStore, query: string, accountId: string, ownDm: boolean, agentId?: string): string => {
+      const retrievalMode = isKnowledgeQuestion(query) ? "large" : "small";
+      if (agentId !== undefined) {
+        const planned = memoryService.plan({ scopes: [{ kind: "personal", accountId, agentId }, { kind: "person", accountId }], query, mode: retrievalMode, allowSensitive: ownDm, senderId: accountId, now: clock, outcomes: true });
+        return render(planned.store, planned.plan, planned.personStore);
+      }
+      const memory = target.memory();
+      const retrieval = new KnowledgeRetriever(target, { sources: "dynamic", now: () => clock }).search(query, { trace: false, mode: retrievalMode }).hits
+        .map(hit => memory.get(hit.docId)).filter((item): item is MemoryEntry => item !== null);
+      const outcomes = new OutcomeMemory(target).activeFailures(clock);
+      return render(target, planForegroundMemory({ entries: memory.listVisible(clock, ["active"]), retrieval, outcomes, senderId: accountId, now: clock, allowSensitive: ownDm, retrievalMode }), null);
     };
     let lastChannels = new Set<string>();
 
     for (const step of fixture.steps) {
       switch (step.op) {
         case "remember": {
-          const result = service.remember(scope, { text: step.text, idempotencyKey: `${fixture.id}:${refs.size}:${clock}` });
+          const target = { accountId: step.account ?? ACCOUNT, agentId: step.agent ?? AGENT };
+          const result = service.remember(target, { text: step.text, idempotencyKey: `${fixture.id}:${refs.size}:${clock}`, ...(step.scope === undefined ? {} : { scope: step.scope }) });
           if (result.kind !== "entry") throw new Error(`${fixture.id}: remember did not create an entry`);
           if (step.as !== undefined) refs.set(step.as, result.candidateId);
           break;
         }
         case "remember_refused": {
-          try { service.remember(scope, { text: step.text, idempotencyKey: `${fixture.id}:r:${clock}` }); }
+          try { service.remember(scope, { text: step.text, idempotencyKey: `${fixture.id}:r:${clock}`, ...(step.scope === undefined ? {} : { scope: step.scope }) }); }
           catch (error) {
             if (error instanceof PersonalMemoryError && error.code === step.code) break;
             throw error;
@@ -141,8 +158,16 @@ export function replayPersonal(fixture: PersonalFixture): PersonalReplay {
           break;
         }
         case "advance": clock += step.hours * 3_600_000; break;
+        case "extract": {
+          const target = manager.open({ accountId: ACCOUNT, agentId: step.agent ?? AGENT });
+          recordExtractedFacts(target.memory(), step.facts.map(fact => ({ type: fact.type, statement: fact.statement, confidence: 0.8 })), {
+            sourceRuntimeRunId: `eval:${fixture.id}:${clock}:${refs.size}`, sourceForgetEpoch: target.memory().forgetEpoch(), createdByAgentId: step.agent ?? AGENT, now: clock,
+            openPerson: () => manager.openPerson(ACCOUNT).memory(),
+          });
+          break;
+        }
         case "plan": {
-          const text = plan(store, step.query, ACCOUNT, step.ownDm);
+          const text = plan(store, step.query, step.account ?? ACCOUNT, step.ownDm, step.agent ?? AGENT);
           injectedTexts.push(text);
           for (const needle of step.present) if (!text.includes(needle)) throw new Error(`${fixture.id}: planned memory lacks "${needle}"\n${text}`);
           for (const needle of step.absent) if (text.includes(needle)) throw new Error(`${fixture.id}: planned memory unexpectedly has "${needle}"`);

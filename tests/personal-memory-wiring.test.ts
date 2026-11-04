@@ -284,3 +284,50 @@ test("a sensitive fact is stored flagged and injected in the owner's own run, bu
   await w.settle(second.request.requestId, A);
   expect(memoryBlock(w.runs[1]!) ?? "").toContain(sensitive);
 });
+
+const PERSON_FACT = "用户希望被称呼为小罗";
+const personJson = JSON.stringify({ facts: [{ type: "preference", statement: PERSON_FACT, confidence: 0.9 }, { type: "procedure", statement: "用户发布前总是先跑冒烟脚本 smoke-all", confidence: 0.8 }] });
+
+test("P2-3: a preference learned under Agent 1 goes to the person store and is injected into Agent 2's run, not another account's", async () => {
+  const w = await world(true, { factExtractor: extractorReturning(personJson) });
+  const first = await w.ask(A, w.agent1, ASK);
+  const agentStore = w.manager.open({ accountId: A, agentId: w.agent1.agentId });
+  await until(() => agentStore.memory().list().length > 0 && w.manager.hasPerson(A));
+  await w.settle(first.request.requestId, A);
+  expect(w.manager.openPerson(A).memory().list().map(e => e.content)).toEqual([PERSON_FACT]);
+  expect(agentStore.memory().list().map(e => e.content)).toEqual(["用户发布前总是先跑冒烟脚本 smoke-all"]);
+
+  const other = await w.ask(A, w.agent2, "你好，今天有什么安排");
+  const steps = await w.settle(other.request.requestId, A);
+  const block = memoryBlock(w.runs[1]!)!;
+  expect(block).toContain("MEMORY_PERSON");
+  expect(block).toContain(PERSON_FACT);
+  expect(block).not.toContain("smoke-all");
+  expect(steps).toContain("memory.personal.injected");
+  expect(steps).not.toContain(PERSON_FACT);
+  expect(w.runs[1]!.instructionBlocks.some((b: any) => b.name === "memory_person" && b.stability === "suffix")).toBe(true);
+
+  const stranger = await w.ask(B, w.agent2, "你好，今天有什么安排");
+  await w.settle(stranger.request.requestId, B);
+  expect(memoryBlock(w.runs[2]!) ?? "").not.toContain(PERSON_FACT);
+});
+
+test("P2-3: a group-sourced task never receives the person layer, and a forget there removes it from the next run", async () => {
+  const w = await world(true, { factExtractor: extractorReturning(personJson) });
+  const first = await w.ask(A, w.agent1, ASK);
+  await until(() => w.manager.hasPerson(A));
+  await w.settle(first.request.requestId, A);
+  const group = await w.ask(A, w.agent2, "你好，今天有什么安排", {
+    installation: { installationId: "inst-1", hostAccountId: "platform" },
+    requester: { kind: "account", accountId: A },
+    source: { provider: "dingtalk", connectionScope: "dingtalk:app:corp", conversationId: "g1", messageId: randomUUID() },
+  });
+  await w.settle(group.request.requestId, A);
+  expect(memoryBlock(w.runs[1]!)).toBeUndefined();
+
+  const id = w.manager.openPerson(A).memory().list()[0]!.candidateId;
+  w.service.personalMemoryService()!.forget({ accountId: A, agentId: w.agent1.agentId }, id);
+  const after = await w.ask(A, w.agent2, "你好，今天有什么安排");
+  await w.settle(after.request.requestId, A);
+  expect(memoryBlock(w.runs[2]!) ?? "").not.toContain(PERSON_FACT);
+});

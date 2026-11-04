@@ -22,13 +22,14 @@ afterEach(() => {
 });
 
 describe("feature registry", () => {
-  test("lists the fifteen optional features and the personal-memory main line", () => {
-    expect(FEATURES).toHaveLength(15);
+  test("lists the sixteen optional features and the personal-memory main line", () => {
+    expect(FEATURES).toHaveLength(16);
     expect(FEATURES).toContain("coding-pipeline");
     expect(FEATURES).toContain("group-memory");
     expect(FEATURES).toContain("personal-memory");
     expect(FEATURES).toContain("outcome-memory");
-    expect(MAIN_LINE).toEqual(["personal-memory", "outcome-memory"]);
+    expect(FEATURES).toContain("group-memory-basic");
+    expect(MAIN_LINE).toEqual(["personal-memory", "outcome-memory", "group-memory-basic"]);
     expect([...ALL].sort()).toEqual([...FEATURES].sort());
   });
 
@@ -50,10 +51,19 @@ describe("feature registry", () => {
   test("outside a test run the default is the main line, personal memory included", () => {
     delete process.env["VOXLOOM_FEATURES"];
     process.env["NODE_ENV"] = "production";
-    expect(enabledFeatures()).toEqual(["outcome-memory", "personal-memory"]);
+    expect(enabledFeatures()).toEqual(["group-memory-basic", "outcome-memory", "personal-memory"]);
     expect(featureEnabled("personal-memory")).toBe(true);
+    expect(featureEnabled("group-memory")).toBe(false);
     expect(featureEnabled("a2a")).toBe(false);
-    expect(describeFeatures()).toBe("outcome-memory, personal-memory (source: default)");
+    expect(describeFeatures()).toBe("group-memory-basic, outcome-memory, personal-memory (source: default)");
+  });
+
+  test("full group-memory implies group-memory-basic", () => {
+    withFeatures(["group-memory"], () => {
+      expect(featureEnabled("group-memory-basic")).toBe(true);
+      expect(enabledFeatures()).toContain("group-memory-basic");
+    });
+    withFeatures(["group-memory-basic"], () => expect(featureEnabled("group-memory")).toBe(false));
   });
 
   test("the environment overrides the default, and an empty value means none", () => {

@@ -3024,6 +3024,8 @@ function cliCommandFeature(command: string, args: readonly string[]): Feature | 
   }
   if (command === "announcement") return "announcements";
   // R13: candidates, forget, digests, actions and member settings are the group-memory feature; KB search/import/sources are not.
+  // group-memory-basic keeps `knowledge candidate list` (profile entries), `knowledge forget` and `forget-report` for the operator.
+  if (command === "knowledge" && (args[0] === "forget" || args[0] === "forget-report" || (args[0] === "candidate" && args[1] === "list"))) return "group-memory-basic";
   if (command === "knowledge" && ["candidate", "forget", "forget-report", "member-setting", "action", "digest"].includes(args[0] ?? "")) return "group-memory";
   if ((command === "conversation" || command === "group") && (args[0] === "memory-steward" || args[0] === "memory-prompts")) return "group-memory";
   if (command === "my" && args[0] === "team") return "teams";

@@ -6,7 +6,7 @@ import type { AgentDefinition, ConversationInstallation } from "../domain.ts";
 import { consolidationMessages, parseConsolidationAnswer } from "../../node_modules/@aerie/agent-core/src/rpc-server/memory-consolidate.ts";
 import { applyConsolidation, CONSOLIDATION_CLUSTERS_PER_DAY, CONSOLIDATION_FACT_TYPES, planPersonalConsolidation } from "../knowledge/memory-consolidation.ts";
 import { DynamicKnowledgeService } from "../knowledge/dynamic-service.ts";
-import { personalMemoryIdentity, personalMemoryMarker } from "../knowledge/personal-memory.ts";
+import { personalMemoryIdentity, personalMemoryMarker, personMemoryIdentity } from "../knowledge/personal-memory.ts";
 import { validateDreamEntry, type DreamHandle, type InstallationKind } from "../knowledge/memory-policy.ts";
 import type {
   GenericRunInput,
@@ -324,6 +324,20 @@ export class DreamService {
     }
     ledger.rebuild(day,this.#now());
     return store.getDreamJournal(day)!;
+  }
+
+  /**
+   * P2-3: the account's person store only consolidates (no transcript, so no chunk extraction): near-duplicate preferences and
+   * identity facts are merged under the same per-day cluster cap. Once per store and day; the model is the given Agent's.
+   */
+  async consolidatePerson(store: WorkspaceStore, agent: AgentDefinition, day: string): Promise<void> {
+    const marker = personalMemoryMarker(store);
+    if (marker === null || marker.scope !== "person") throw new Error("person consolidation requires a person memory store");
+    const memory = store.memory();
+    if (memory.audits().some(a => a.action === "dream.person_day" && a.detail.day === day)) return;
+    const identity = personMemoryIdentity(marker.accountId);
+    try { await this.#consolidate(memory, agent, `person-memory:${identity.workspaceId}`, identity, day); }
+    finally { memory.recordAudit("dream.person_day", { day }); }
   }
 
   /** At most CONSOLIDATION_CLUSTERS_PER_DAY model calls per store per day (audited), none after a forget lands mid-phase. */

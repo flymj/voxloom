@@ -1,7 +1,7 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
 import { button, el, input, note, status } from "../../ui/dom.ts";
 import { describeError, emptyState, errorBar, pageShell, relativeTime } from "../../ui/index.ts";
-import { actionPath, GROUPS, group, listPath, metricsLine, metricsPath, parseAgents, parseEntries, parseMetrics, rememberPath, type MemoryAgent, type MemoryEntry, type MemoryMetrics } from "./model.ts";
+import { actionPath, GROUPS, group, listPath, metricsLine, PERSON_AGENT, metricsPath, parseAgents, parseEntries, parseMetrics, rememberPath, type MemoryAgent, type MemoryEntry, type MemoryMetrics } from "./model.ts";
 
 const agentsPath = "/api/auth/v1/agents";
 const generic = describeError(null).message;
@@ -33,7 +33,10 @@ export function createPersonalMemoryPage(ctx: FeatureContext): FeaturePage {
   const add = button("记住", () => { void remember(); }, "button primary");
   text.addEventListener("keydown", (event: KeyboardEvent) => { if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); void remember(); } });
   picker.append(select);
-  form.append(text, add);
+  // P2-3: ticked, the text is stored in the cross-Agent layer (refused by the server unless it is a name / language / time zone / role / team fact).
+  const person = el("input") as HTMLInputElement; person.type = "checkbox"; person.id = "pm-person";
+  const personLabel = el("label", "muted", "对所有 Agent 生效"); personLabel.setAttribute("for", "pm-person");
+  form.append(text, personLabel, person, add);
 
   function setBusy(value: boolean) { acting = value; for (const control of node.querySelectorAll("button")) (control as HTMLButtonElement).disabled = value; }
   function fail(error: unknown, fallback: string) { errorHost.replaceChildren(errorBar({ message: failText(error, fallback) })); }
@@ -43,7 +46,7 @@ export function createPersonalMemoryPage(ctx: FeatureContext): FeaturePage {
     setBusy(true); errorHost.replaceChildren(); message.textContent = "";
     try {
       const payload = action === "restore" ? {} : { expectedRevision: candidate.revision };
-      await ctx.request(actionPath(agentId, candidate.candidateId, action), { method: "POST", body: payload });
+      await ctx.request(actionPath(candidate.person === true ? PERSON_AGENT : agentId, candidate.candidateId, action), { method: "POST", body: payload });
       if (!current()) return;
       arming = null; message.textContent = done;
       await load(true);
@@ -56,11 +59,11 @@ export function createPersonalMemoryPage(ctx: FeatureContext): FeaturePage {
     if (!current() || acting || value === "" || agentId === "") return;
     setBusy(true); errorHost.replaceChildren(); message.textContent = "";
     try {
-      const result = await ctx.request(rememberPath(agentId), { method: "POST", body: { text: value, idempotencyKey: crypto.randomUUID() } });
+      const result = await ctx.request(rememberPath(person.checked ? PERSON_AGENT : agentId), { method: "POST", body: { text: value, idempotencyKey: crypto.randomUUID(), ...(person.checked ? { scope: "person" } : {}) } });
       if (!current()) return;
       const reply = result as { kind?: string; shortCode?: string } | null;
       message.textContent = reply?.kind === "setting" ? "已记为回复语言设置。" : `已记下${reply?.shortCode ? `（${reply.shortCode}）` : ""}。`;
-      text.value = "";
+      text.value = ""; person.checked = false;
       await load(true);
     } catch (error) { if (current()) fail(error, "没有记下，请稍后重试。"); }
     finally { if (current()) { setBusy(false); paint(); } }
@@ -68,6 +71,7 @@ export function createPersonalMemoryPage(ctx: FeatureContext): FeaturePage {
 
   function row(entry: MemoryEntry): HTMLElement {
     const item = el("article", "pm-entry"); item.dataset.candidate = entry.candidateId;
+    if (entry.person === true) item.dataset.layer = "person";
     const head = el("div", "pm-entry-head");
     head.append(el("strong", "", entry.title), el("span", "muted mono", entry.shortCode));
     if (entry.use === "profile" && entry.tier === "confirmed") head.append(el("span", "badge", "常驻"));
@@ -106,10 +110,11 @@ export function createPersonalMemoryPage(ctx: FeatureContext): FeaturePage {
     const sections: HTMLElement[] = [];
     for (const [key, label] of GROUPS) {
       const list = grouped.get(key) ?? [];
-      if (list.length === 0 && key !== "profile") continue;
+      if (list.length === 0 && key !== "profile" && key !== "person") continue;
       const section = el("section", "pm-group"); section.dataset.group = key;
       section.append(el("h2", "", `${label}（${list.length}）`));
-      if (list.length === 0) section.append(note("还没有。对助手说「记住……」，或用上面的输入框。"));
+      if (key === "person") section.append(note("对所有 Agent 都生效的称呼、语言、时区、角色、团队等非敏感信息。"));
+      if (list.length === 0) section.append(note(key === "person" ? "还没有。" : "还没有。对助手说「记住……」，或用上面的输入框。"));
       else section.append(...list.map(row));
       sections.push(section);
     }
@@ -124,7 +129,10 @@ export function createPersonalMemoryPage(ctx: FeatureContext): FeaturePage {
     try {
       const result = await ctx.request(listPath(agentId));
       if (mine !== epoch || !current()) return;
-      entries = parseEntries(result); updatedAt = Date.now();
+      // P2-3: the cross-Agent layer is read through the pseudo Agent; an unreadable layer just hides its entries.
+      const person = await ctx.request(listPath(PERSON_AGENT)).then(value => parseEntries(value).map((entry): MemoryEntry => ({ ...entry, person: true })), () => [] as MemoryEntry[]);
+      if (mine !== epoch || !current()) return;
+      entries = [...parseEntries(result), ...person]; updatedAt = Date.now();
       // The metrics line is informational: a failed read just hides it.
       metrics = await ctx.request(metricsPath(agentId)).then(parseMetrics, () => null);
       if (mine !== epoch || !current()) return;

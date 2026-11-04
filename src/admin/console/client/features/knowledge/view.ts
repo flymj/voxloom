@@ -1,5 +1,6 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
 import { ApiError } from "../../core/errors.ts";
+import { featureOn } from "../../core/features.ts";
 import { button as domButton, el, field, note, sectionHeading, select, status, tableScroll } from "../../ui/dom.ts";
 import { createFeatureForm } from "../../ui/feature-form.ts";
 import { isConflict, parseBundle, parseCandidate, parseInstallations, parseKbs, parseKnowledge, parseReachable, parseReleases, safeText, validReleasePath, type Bundle, type Candidate, type Installation, type Kb, type Knowledge } from "./model.ts";
@@ -101,6 +102,8 @@ function buildKnowledge(ctx: FeatureContext, scope?: ConversationScope): Feature
       const card = el("article", "panel"); card.append(el("h4", "", safeText(item.label)), note(item.status + " · 修订 " + item.revision + " · " + item.segmentCount + " 个片段"), note("Build " + safeText(item.buildId) + " · " + safeText(item.releaseDigest)), note("导入于 " + new Date(item.importedAt).toISOString()));
       if (active() && item.active) card.append(action("停用 " + safeText(item.label), () => { void command("bundle", item, "disable", stamp); })); records.append(card);
     }
+    // group-memory-basic has no candidate review: the 动态经验 section only exists with the full feature (群档案 lives on the session detail).
+    if (!featureOn("group-memory")) return;
     records.append(sectionHeading("动态经验")); if (!data.dynamicCandidates.length) records.append(note("没有动态候选。"));
     for (const item of data.dynamicCandidates) {
       const card = el("article", "panel"); card.append(el("h4", "", safeText(item.title)), el("pre", "", safeText(item.content)), note(item.status + " · " + item.kind + " · 修订 " + item.revision), note("来源消息 " + item.sourceMessageIds.length + " 条 · 分析运行 " + safeText(item.sourceRuntimeRunId) + " · " + new Date(item.createdAt).toISOString()));

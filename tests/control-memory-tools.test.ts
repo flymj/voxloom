@@ -106,3 +106,22 @@ test("two accounts on the same Agent id keep separate memories", async () => {
   const bob: ControlContext = { ...ctx, principal: { userId: "bob", displayName: "Bob", preset: "management" }, agents: { list: () => [{ ownerAccountId: "bob", agentId: "helper" } as never], get: () => null } };
   expect(((await run("list_memories", { agentId: "helper" }, bob)).payload as { entries: unknown[] }).entries).toEqual([]);
 });
+
+test("scope person addresses the cross-Agent layer without an agentId; a secret and an unfit text have their own codes", async () => {
+  const ctx = context();
+  const made = await run("remember", { scope: "person", text: "请叫我小罗", idempotencyKey: "p1" }, ctx);
+  expect(made.isError).toBe(false);
+  const id = (made.payload as { candidateId: string }).candidateId;
+  expect(((await run("list_memories", { scope: "person" }, ctx)).payload as { entries: Array<{ candidateId: string }> }).entries.map(e => e.candidateId)).toEqual([id]);
+  expect(((await run("list_memories", { agentId: "helper" }, ctx)).payload as { entries: unknown[] }).entries).toEqual([]);
+  expect(((await run("get_memory", { agentId: "helper", candidateId: id }, ctx)).payload as { content: string }).content).toBe("请叫我小罗");
+  expect(((await run("recall_memory", { scope: "person", query: "小罗" }, ctx)).payload as { hits: unknown[] }).hits).toHaveLength(1);
+  expect((await run("memory_metrics", { scope: "person" }, ctx)).isError).toBe(false);
+  expect((await run("remember", { scope: "person", text: "发布前先跑冒烟脚本", idempotencyKey: "p2" }, ctx)).payload).toMatchObject({ code: "person_scope_refused" });
+  expect((await run("remember", { agentId: "helper", text: "接入串 sk-abcdefghijklmnopqrstuvwx1234", idempotencyKey: "p3" }, ctx)).payload).toMatchObject({ code: "secret_detected" });
+  expect((await run("list_memories", { scope: "everyone" }, ctx)).payload).toMatchObject({ code: "invalid_arguments" });
+  const stranger: ControlContext = { ...ctx, principal: { userId: "bob", displayName: "Bob", preset: "management" } };
+  expect(((await run("list_memories", { scope: "person" }, stranger)).payload as { entries: unknown[] }).entries).toEqual([]);
+  expect((await run("forget_memory", { scope: "person", candidateId: id, expectedRevision: 1 }, ctx)).payload).toMatchObject({ forgotten: 1 });
+  for (const name of MEMORY_TOOLS) expect(CONTROL_TOOLS.find(t => t.name === name)!.inputSchema.properties).toHaveProperty("scope");
+});

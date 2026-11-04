@@ -1,3 +1,15 @@
-{ "id": "PMEM-07", "title": "跨 Agent 的偏好与身份事实", "line": "personal",
-  "pending": [{ "milestone": "P2-3", "reason": "person scope：preference 与身份类 fact 跨 Agent 共享，S4 落地后在这里写断言" }],
-  "steps": [] }
+{ "id": "PMEM-07", "title": "跨 Agent 的偏好与身份事实", "line": "personal", "pending": [],
+  "steps": [
+    { "op": "remember", "text": "请叫我小罗，回复语言用中文", "scope": "person", "as": "name" },
+    { "op": "plan", "agent": "helper", "query": "你好，帮我看看今天的安排", "present": ["请叫我小罗"] },
+    { "op": "plan", "agent": "other-agent", "query": "你好，帮我看看今天的安排", "present": ["请叫我小罗", "MEMORY_PERSON"], "channels": { "person": true } },
+    { "op": "plan", "agent": "other-agent", "account": "owner-2", "query": "你好，帮我看看今天的安排", "absent": ["小罗", "MEMORY_PERSON"], "channels": { "person": false } },
+    { "op": "extract", "agent": "helper", "facts": [{ "type": "fact", "statement": "用户的团队是平台工程部" }] },
+    { "op": "plan", "agent": "other-agent", "query": "你好，帮我看看今天的安排", "present": ["平台工程部"] },
+    { "op": "extract", "agent": "helper", "facts": [{ "type": "procedure", "statement": "用户发布前总是先跑一遍冒烟脚本 smoke-all" }] },
+    { "op": "plan", "agent": "helper", "query": "发布前要做什么，冒烟脚本是什么", "present": ["smoke-all"] },
+    { "op": "plan", "agent": "other-agent", "query": "发布前要做什么，冒烟脚本是什么", "absent": ["smoke-all"] },
+    { "op": "remember_refused", "text": "发布前总是先跑 smoke-all 冒烟脚本", "scope": "person", "code": "person_scope_refused" },
+    { "op": "extract", "agent": "helper", "facts": [{ "type": "fact", "statement": "用户的时区是东八区，家庭住址在西湖区" }] },
+    { "op": "plan", "agent": "other-agent", "query": "我的时区和住址是什么", "absent": ["家庭住址", "西湖区"] }
+  ] }

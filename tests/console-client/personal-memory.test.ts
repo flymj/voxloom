@@ -15,12 +15,13 @@ const rows = [
   entry({ candidateId: "id-5", shortCode: "PQR345", title: "旧约定", status: "retired", revision: 4 }),
 ];
 const metrics = { profile: 2, observation: 5, pending: 1, outcome: 3, injections7d: 12 };
-function server(state: { entries?: any[] | Error; agents?: any[]; metrics?: unknown | Error; post?: (path: string, body: any) => unknown } = {}) {
+function server(state: { entries?: any[] | Error; agents?: any[]; metrics?: unknown | Error; person?: any[] | Error; post?: (path: string, body: any) => unknown } = {}) {
   const agents = state.agents ?? [{ ownerAccountId: owner, agentId: "helper", name: "Helper" }, { ownerAccountId: "someone", agentId: "foreign", name: "Foreign" }];
   return async (path: string, options?: any): Promise<unknown> => {
     if (path === "/api/auth/v1/agents") return agents;
     if (options?.method === "POST") { const reply = state.post?.(path, options.body); if (reply instanceof Error) throw reply; return reply ?? {}; }
     if (path === `${base}/helper/metrics`) { if (state.metrics instanceof Error) throw state.metrics; return state.metrics ?? metrics; }
+    if (path.startsWith(`${base}?agentId=_person`)) { if (state.person instanceof Error) throw state.person; return { entries: state.person ?? [], forgetEpoch: 0 }; }
     if (path.startsWith(base)) { if (state.entries instanceof Error) throw state.entries; return { entries: state.entries ?? rows, forgetEpoch: 0 }; }
     throw new Error("unexpected " + path);
   };
@@ -104,4 +105,43 @@ test("a refused action shows the server's wording and keeps the list; an empty a
   const none = await open({ agents: [{ ownerAccountId: "someone", agentId: "foreign", name: "Foreign" }] });
   expect(none.page.node.textContent).toContain("还没有自己的 Agent");
   none.dispose();
+});
+
+const personRows = [
+  entry({ candidateId: "p-1", shortCode: "PPP234", title: "叫我小罗", excerpt: "用户希望被称呼为小罗", tier: "observation", use: "retrieval", origin: "extractor" }),
+  entry({ candidateId: "p-2", shortCode: "PPQ234", title: "旧时区", excerpt: "用户在东京时区", status: "retired", revision: 3 }),
+];
+
+test("the 跨 Agent group lists the account's person layer, and its actions go through the _person route", async () => {
+  const h = await open({ person: personRows });
+  expect(h.calls.some((c: any) => c.path === `${base}?agentId=_person&status=all`)).toBe(true);
+  expect(sectionOf(h, "person").textContent).toContain("叫我小罗");
+  expect(sectionOf(h, "person").textContent).not.toContain("旧时区");
+  expect(sectionOf(h, "retired").textContent).toContain("旧时区");
+  const row = (id: string) => h.page.node.querySelectorAll("article").find((a: any) => a.dataset.candidate === id);
+  expect(row("p-1").dataset.layer).toBe("person");
+  row("p-1").querySelectorAll("button").find((b: any) => b.textContent === "撤销").click(); await flush();
+  expect(posts(h).at(-1)).toMatchObject({ path: `${base}/_person/p-1/retire`, options: { body: { expectedRevision: 1 } } });
+  row("p-2").querySelectorAll("button").find((b: any) => b.textContent === "恢复").click(); await flush();
+  expect(posts(h).at(-1)).toMatchObject({ path: `${base}/_person/p-2/restore` });
+  h.dispose();
+});
+
+test("an empty or unreadable person layer still shows the 跨 Agent group and never breaks the Agent list", async () => {
+  const empty = await open();
+  expect(sectionOf(empty, "person").textContent).toContain("还没有");
+  empty.dispose();
+  const broken = await open({ person: new Error("boom") });
+  expect(sectionOf(broken, "profile").textContent).toContain("用 pnpm");
+  expect(sectionOf(broken, "person").textContent).toContain("还没有");
+  broken.dispose();
+});
+
+test("ticking 对所有 Agent 生效 remembers into the person layer with scope person", async () => {
+  const h = await open({ post: () => ({ kind: "entry", shortCode: "QQQ234" }) });
+  const box = h.byId("pm-text"); box.value = "请叫我小罗";
+  h.byId("pm-person").checked = true;
+  h.button("记住").click(); await flush();
+  expect(posts(h)[0]).toMatchObject({ path: `${base}/_person/remember`, options: { body: { text: "请叫我小罗", scope: "person" } } });
+  h.dispose();
 });

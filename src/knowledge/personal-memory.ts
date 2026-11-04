@@ -33,6 +33,18 @@ function uuidV5(name: string, namespace: string): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
+/** P2-3: directory (and marker agent id) of an account's cross-Agent store. Not a valid Agent id segment, so no Agent can collide with it. */
+export const PERSON_STORE_DIR = "_person";
+
+/** Deterministic store identity of an account's person store. */
+export function personMemoryIdentity(accountId: string): PersonalMemoryIdentity {
+  requireSegment(accountId, "account id");
+  return {
+    workspaceId: uuidV5(`person-memory:${accountId}`, PERSONAL_MEMORY_NAMESPACE),
+    installationId: uuidV5(`person-memory-installation:${accountId}`, PERSONAL_MEMORY_NAMESPACE),
+  };
+}
+
 /** Opens an installation's own store, or null when it cannot be (gone, not yet created). The caller closes nothing it did not open. */
 export type InstallationStoreOpener = (installationId: string) => WorkspaceStore | null;
 
@@ -107,6 +119,57 @@ export class PersonalMemoryManager {
       this.#registered.add(installationId);
     }
     return store;
+  }
+
+  /**
+   * P2-3: the account's person store (`<root>/<account>/_person/`), created on first use. Its marker carries `scope: "person"`, so a
+   * person x agent lookup can never open it and it can never be mistaken for another account's store.
+   */
+  openPerson(accountId: string): WorkspaceStore {
+    const id = personMemoryIdentity(accountId);
+    const cacheKey = `${accountId}\u0000${PERSON_STORE_DIR}`;
+    const existing = this.#stores.get(cacheKey);
+    if (existing !== undefined) return existing;
+    const store = WorkspaceStore.open({
+      workspacesDir: join(this.#root, accountId, PERSON_STORE_DIR),
+      workspaceId: id.workspaceId,
+      installationId: id.installationId,
+      now: this.#now,
+    });
+    try {
+      if (store.identity().installationId !== id.installationId) throw new WorkspaceIdentityMismatchError("person memory store belongs to another installation");
+      const marker = readPersonalMarker(store.paths.root);
+      if (marker === null) writePersonalMarker(store.paths.root, { accountId, agentId: PERSON_STORE_DIR, createdAt: this.#now(), scope: "person" });
+      else if (marker.scope !== "person" || marker.accountId !== accountId || marker.agentId !== PERSON_STORE_DIR) {
+        throw new WorkspaceIdentityMismatchError("person memory store belongs to another person");
+      }
+    } catch (error) {
+      store.close();
+      throw error;
+    }
+    this.#stores.set(cacheKey, store);
+    return store;
+  }
+
+  /** Whether the account already has a person store on disk (no store is created by asking). */
+  hasPerson(accountId: string): boolean {
+    try {
+      const marker = readPersonalMarker(join(this.#root, accountId, PERSON_STORE_DIR, personMemoryIdentity(accountId).workspaceId));
+      return marker !== null && marker.scope === "person" && marker.accountId === accountId;
+    } catch { return false; }
+  }
+
+  /** Accounts that have a person store on disk (marker present and matching its path). Hygiene and Dream go by this list. */
+  personStores(): Array<{ accountId: string }> {
+    const found: Array<{ accountId: string }> = [];
+    if (!existsSync(this.#root)) return found;
+    for (const account of readdirSync(this.#root)) {
+      try {
+        const marker = readPersonalMarker(join(this.#root, account, PERSON_STORE_DIR, personMemoryIdentity(account).workspaceId));
+        if (marker !== null && marker.scope === "person" && marker.accountId === account) found.push({ accountId: account });
+      } catch { /* not a person store of this layout */ }
+    }
+    return found;
   }
 
   /**

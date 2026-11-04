@@ -7,6 +7,9 @@ export const MEMORY_TOOLS: ReadonlySet<string> = new Set([
   "list_memories", "get_memory", "remember", "recall_memory", "retire_memory", "restore_memory", "forget_memory", "memory_metrics",
 ]);
 
+/** The person layer ignores the Agent; the scope type still carries one. */
+const PERSON_AGENT_PLACEHOLDER = "-";
+
 /** Stable codes of the service map one to one onto the tool contract. */
 export function mapMemoryError(error: unknown): ToolOutcome {
   if (error instanceof McpToolError) return toolError(error.code, error.message);
@@ -27,9 +30,12 @@ export function executeMemoryTool(name: string, args: Record<string, unknown>, c
       return toolError("auth_required", "An authenticated principal is required.");
     }
     // Validate before availability so malformed calls are diagnosed the same everywhere.
-    const agentId = requireString(args.agentId, "agentId", 1, 128);
+    // P2-3: scope "person" addresses the account's cross-Agent layer; agentId is then not needed.
+    if (args.scope !== undefined && args.scope !== "agent" && args.scope !== "person") throw new McpToolError("invalid_arguments", "scope must be agent or person.");
+    const person = args.scope === "person";
+    const agentId = person && args.agentId === undefined ? "" : requireString(args.agentId, "agentId", 1, 128);
     const candidateId = (): string => requireString(args.candidateId, "candidateId", 1, 128);
-    let run: (service: PersonalMemoryService, scope: { accountId: string; agentId: string }) => unknown;
+    let run: (service: PersonalMemoryService, scope: { accountId: string; agentId: string; layer?: "agent" | "person" }) => unknown;
     switch (name) {
       case "list_memories": {
         const status = args.status === undefined ? undefined : args.status;
@@ -43,7 +49,7 @@ export function executeMemoryTool(name: string, args: Record<string, unknown>, c
       case "remember": {
         const text = requireString(args.text, "text", 1, 4000);
         const key = requireString(args.idempotencyKey, "idempotencyKey", 1, 200);
-        run = (service, scope) => service.remember(scope, { text, idempotencyKey: key });
+        run = (service, scope) => service.remember(scope, { text, idempotencyKey: key, ...(person ? { scope: "person" as const } : {}) });
         break;
       }
       case "recall_memory": {
@@ -59,8 +65,8 @@ export function executeMemoryTool(name: string, args: Record<string, unknown>, c
     }
     const service = context.personalMemory;
     if (service === undefined) return toolError("unavailable", "Personal memory is unavailable in this deployment.");
-    if (!agentVisible(context, agentId)) return toolError("not_found", "Agent not found for this principal.");
-    return ok(run(service, { accountId: principal.userId, agentId }));
+    if (!person && !agentVisible(context, agentId)) return toolError("not_found", "Agent not found for this principal.");
+    return ok(run(service, { accountId: principal.userId, agentId: person && agentId === "" ? PERSON_AGENT_PLACEHOLDER : agentId, ...(person ? { layer: "person" as const } : {}) }));
   } catch (error) {
     return mapMemoryError(error);
   }
