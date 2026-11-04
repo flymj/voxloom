@@ -73,7 +73,7 @@ async function world(withMemory: boolean) {
   };
   return { root, registry, service, runs, state, agent1, agent2, manager, ask, settle };
 }
-const memoryBlock = (run: Record<string, any>): string | undefined => (run.instructions as string[]).find(text => text.startsWith("personal_memory"));
+const memoryBlock = (run: Record<string, any>): string | undefined => (run.instructions as string[]).filter(text => text.startsWith("MEMORY_")).join("\n\n") || undefined;
 
 test("feature off: no store is opened and the instructions are unchanged", () => withFeatures([], async () => {
   const w = await world(true);
@@ -202,4 +202,24 @@ test('a scheduled group occurrence neither reads existing personal memory nor re
   expect(store.listConversationMessages()).toHaveLength(beforeMessages);
   expect(store.memory().list()).toHaveLength(beforeMemory);
   expect(view.request.source).toMatchObject({ provider: 'routine' });
+});
+
+test("memory goes into suffix instructionBlocks; the original instructions stay prefix blocks, in order", async () => {
+  const w = await world(true);
+  await w.settle((await w.ask(A, w.agent1, ASK)).request.requestId, A);
+  await w.settle((await w.ask(A, w.agent1, "杭州的发布流水线用的什么部署方式？")).request.requestId, A);
+  const run = w.runs[1]!;
+  const blocks = run.instructionBlocks as Array<{ name: string; text: string; stability: string }>;
+  expect(Array.isArray(blocks)).toBe(true);
+  expect(run.instructions).toEqual(blocks.map(block => block.text));
+  const memory = blocks.filter(block => block.name.startsWith("memory_"));
+  expect(memory.length).toBeGreaterThan(0);
+  expect(memory.every(block => block.stability === "suffix" && block.text.startsWith(block.name.toUpperCase()))).toBe(true);
+  expect(memory.map(block => block.name)).toContain("memory_retrieval");
+  const rest = blocks.filter(block => !block.name.startsWith("memory_"));
+  expect(rest.every(block => block.stability === "prefix")).toBe(true);
+  // Memory blocks come after every prefix block.
+  expect(blocks.slice(0, rest.length).map(block => block.name)).toEqual(rest.map(block => block.name));
+  // No memory: the first run carries no memory blocks.
+  expect((w.runs[0]!.instructionBlocks ?? []).some((block: { name: string }) => block.name.startsWith("memory_"))).toBe(false);
 });
