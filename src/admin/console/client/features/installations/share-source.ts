@@ -43,8 +43,13 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
   /** serverId -> tool -> {level: judged, requested: chosen share level}. */
   const draft = new Map<string, Map<string, Draft>>();
   for (const m of saved?.mcp ?? []) draft.set(m.serverId, new Map(m.tools.map(t => [t.name, { level: t.level, requested: t.requestedLevel }] as const)));
+  /** K2: confirmed knowledge grants (shareId -> KBs; kept unless removed here) and the KB ids still being asked for (pending the source account). */
+  const savedConfirmedKb = (saved?.knowledge ?? []).filter(k => k.shareId !== undefined);
+  const confirmedKb = new Map<string, string[]>(savedConfirmedKb.map(k => [k.shareId!, k.kbIds] as const));
+  let pendingKb: string[] = (saved?.knowledge ?? []).filter(k => k.shareId === undefined).flatMap(k => k.kbIds);
+  const savedPendingKb = pendingKb.slice();
   const labels = new Map<string, string>();
-  const section = el("div", "form-section"), head = el("div"), sourceBox = el("div"), pluginBox = el("div"), tableBox = el("div"), adder = el("div"), review = el("div"), msg = status(), statusLine = el("p", "hint");
+  const section = el("div", "form-section"), head = el("div"), sourceBox = el("div"), pluginBox = el("div"), knowledgeBox = el("div"), tableBox = el("div"), adder = el("div"), review = el("div"), msg = status(), statusLine = el("p", "hint");
   section.dataset.section = "share-source";
   let candidates: Candidate[] | null = null, servers: ServerChoice[] | null = null, tools: ToolChoice[] | null = null, toolsReadOnly = true, picked = "";
   let busy = false, preview = "", ack = false;
@@ -55,14 +60,15 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
   const savedPlugin = (id: string): ShareLevel | null => { const p = saved?.plugins.find(x => x.pluginId === id); return p === undefined ? null : p.requestedLevel ?? p.confirmedLevel; };
   const rows = () => [...draft].flatMap(([id, map]) => [...map].map(([name, d]) => ({ id, name, ...d })));
   /** Anything newer or stronger than what is saved needs the acknowledgement. */
-  const expands = () => enabled && (saved === null || source !== saved.accountId || [...plugins].some(([id, lv]) => { const before = savedPlugin(id); return before === null || rank[lv] > rank[before]; })
+  const newKb = () => pendingKb.filter(id => !savedPendingKb.includes(id));
+  const expands = () => enabled && (saved === null || source !== saved.accountId || newKb().length > 0 || [...plugins].some(([id, lv]) => { const before = savedPlugin(id); return before === null || rank[lv] > rank[before]; })
     || rows().some(r => { const before = savedRequested(r.id, r.name); return before === null || rank[r.requested] > rank[before]; }));
   const raisesWrite = () => rows().some(r => { const before = savedRequested(r.id, r.name); return r.requested !== "read" && (before === null || rank[r.requested] > rank[before]); })
     || [...plugins].some(([id, lv]) => { const before = savedPlugin(id); return lv !== "read" && (before === null || rank[lv] > rank[before]); });
   const raisesHigh = () => rows().some(r => r.requested === "high" && savedRequested(r.id, r.name) !== "high") || [...plugins].some(([id, lv]) => lv === "high" && savedPlugin(id) !== "high");
-  const canon = () => JSON.stringify([enabled, enabled && sharedOnly, enabled ? source : null, [...plugins].sort(), rows().map(r => [r.id, r.name, r.requested]).sort()]);
+  const canon = () => JSON.stringify([enabled, enabled && sharedOnly, enabled ? source : null, [...plugins].sort(), rows().map(r => [r.id, r.name, r.requested]).sort(), enabled ? [...confirmedKb.keys()].sort() : [], enabled ? [...pendingKb].sort() : []]);
   const savedCanon = () => JSON.stringify([saved !== null, saved?.sharedOnly === true, saved?.accountId ?? null, (saved?.plugins.map(p => [p.pluginId, p.requestedLevel ?? p.confirmedLevel] as const) ?? []).sort(),
-    (saved?.mcp.flatMap(m => m.tools.map(t => [m.serverId, t.name, t.requestedLevel])) ?? []).sort()]);
+    (saved?.mcp.flatMap(m => m.tools.map(t => [m.serverId, t.name, t.requestedLevel])) ?? []).sort(), savedConfirmedKb.map(k => k.shareId!).sort(), [...savedPendingKb].sort()]);
   const dirty = () => canon() !== savedCanon();
   let saveButton: HTMLButtonElement, stopButton: HTMLButtonElement;
 
@@ -76,6 +82,7 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
     head.replaceChildren(check("share-source-enabled", "共享能力给本群", enabled, on => { if (busy || !o.writable()) return; enabled = on; preview = ""; ack = false; renderAll(); }));
     sourceBox.replaceChildren(); pluginBox.replaceChildren();
     sourceBox.hidden = pluginBox.hidden = !enabled;
+    knowledgeBox.replaceChildren(); knowledgeBox.hidden = !enabled || source === null;
     if (!enabled) return;
     const list = candidates ?? [];
     const choices: Array<[string, string]> = [["", "仅主机范围"]];
@@ -83,7 +90,7 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
     const pick = select("share-source-account", choices, source ?? "");
     pick.addEventListener("change", () => {
       if (busy || !o.writable()) return;
-      source = pick.value === "" ? null : pick.value; plugins.clear(); draft.clear(); tools = null; servers = null; picked = ""; preview = ""; ack = false; renderAll();
+      source = pick.value === "" ? null : pick.value; plugins.clear(); draft.clear(); confirmedKb.clear(); pendingKb = []; tools = null; servers = null; picked = ""; preview = ""; ack = false; renderAll();
     });
     sourceBox.append(field("共享来源", pick, "「仅主机范围」使用平台配置的 MCP 服务；选择账号则使用该账号自己的 MCP 服务与凭据，写操作需该账号本人确认。账号会在其 Console 看到这项共享，并可随时撤回。"));
     const sharedOnlyPick = check("share-source-shared-only", "群消息仅使用共享 MCP 能力", sharedOnly, on => {
@@ -109,6 +116,25 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
         for (const id of plugins.keys()) { const row = el("div", "check-row"); row.append(el("span", "", id), pluginLevel(id), pluginStatus(id)); pluginBox.append(row); }
       }
     }
+  }
+  /** K2: knowledge bases of the source account. Default none; only the account owner's own confirmation turns a request on. */
+  function renderKnowledge() {
+    if (!enabled || source === null) return;
+    knowledgeBox.append(el("h4", "", "知识库（只读检索）"));
+    for (const [shareId, kbIds] of confirmedKb) {
+      const row = el("div", "check-row");
+      row.dataset.knowledge = shareId;
+      row.append(el("span", "", kbIds.join("、")), el("span", "tag", "已由来源帐号确认"),
+        button("移除", () => { if (busy || !o.writable()) return; confirmedKb.delete(shareId); preview = ""; ack = false; renderAll(); }, "button small"));
+      knowledgeBox.append(row);
+    }
+    const text = input("share-source-kb-ids", pendingKb.join(","), "text");
+    text.addEventListener("change", () => {
+      if (busy || !o.writable()) return;
+      pendingKb = [...new Set(text.value.split(/[,，\s]+/).filter(Boolean))]; preview = ""; ack = false; renderAll();
+    });
+    knowledgeBox.append(field("申请的知识库 ID（逗号分隔）", text, "默认不共享知识库。此处无法读取来源账号的知识库列表，请填写它自己的知识库 ID；申请在来源账号于「共享能力」页逐个确认前不会生效，且只授予读取与检索，不含 MCP 或凭据。"));
+    for (const id of pendingKb) { const row = el("div", "check-row"); row.dataset.knowledgePending = id; row.append(el("span", "", id), el("span", "hint", savedPendingKb.includes(id) ? "待来源帐号确认" : "待保存")); knowledgeBox.append(row); }
   }
   /** The level a plugin is shared at: the ceiling for every action of it (read-only, writes, high-risk). Same confirmation flow as MCP tools. */
   function pluginLevel(id: string): HTMLSelectElement {
@@ -173,12 +199,13 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
     const lines = [
       source === null ? "本群成员 @机器人 时可以使用平台配置的所选 MCP 工具。" : `本群成员 @机器人 时可以使用「${candidates?.find(c => c.accountId === source)?.displayName ?? source}」的所选能力；结果公开在本群。`,
       ...(plugins.size > 0 ? ["成员本人没有连接所选插件时，其只读操作经「来源帐号」的连接执行；写操作默认只用成员本人的身份。"] : []),
+      ...(newKb().length > 0 ? [`向「${candidates?.find(c => c.accountId === source)?.displayName ?? source}」申请知识库 ${newKb().join("、")}：只读检索，需该帐号本人在「共享能力」页确认后才生效。`] : []),
       ...(raisesWrite() ? [SHARE_WRITE_WORDING + "。" + (source === null ? "" : "这些写操作在来源帐号本人确认之前仍为只读。")] : []),
     ];
     review.append(el("pre", "hint", preview || lines.join("\n")));
     review.append(check("share-source-ack", "我已了解", ack, v => { ack = v; sync(); }));
   }
-  function renderAll() { renderStatus(); renderSource(); renderTable(); renderAdder(); renderReview(); sync(); }
+  function renderAll() { renderStatus(); renderSource(); renderKnowledge(); renderTable(); renderAdder(); renderReview(); sync(); }
   function sync() {
     const disabled = busy || !o.writable();
     saveButton.disabled = disabled || !dirty() || (enabled && source === null && plugins.size > 0) || ((expands() || preview !== "") && enabled && !ack);
@@ -262,6 +289,10 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
     ...(sharedOnly ? { sharedOnly: true } : {}),
     plugins: [...plugins].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([pluginId, requestedLevel]) => ({ pluginId, requestedLevel })),
     mcp: [...draft].map(([serverId, map]) => ({ serverId, tools: [...map].map(([name, d]) => ({ name, requestedLevel: d.requested })).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0) })),
+    // Confirmed grants are echoed by shareId (leaving one out removes it); the typed ids are a new request.
+    // Omitted while the group has none and never had any, so older servers and saved bodies stay unchanged.
+    ...(confirmedKb.size > 0 || pendingKb.length > 0 || (saved?.knowledge.length ?? 0) > 0
+      ? { knowledge: [...[...confirmedKb].map(([shareId, kbIds]) => ({ shareId, kbIds })), ...(pendingKb.length > 0 ? [{ kbIds: pendingKb }] : [])] } : {}),
   } : null;
   const receipt = (value: unknown) => {
     const r = value as Record<string, unknown>;
@@ -297,7 +328,7 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
   stopButton = button("停止共享", () => { void stop(); }, "button");
   section.append(el("h3", "", "共享来源"),
     note("选择本群借用谁的能力：仅主机范围，或某个账号的插件与 MCP 工具。读工具直接可用；写 / 高危工具需要来源帐号本人确认一次，之后群里任何成员都能以该帐号身份执行。来源账号会在其 Console 看到并可随时撤回。"),
-    statusLine, head, sourceBox, pluginBox, tableBox, adder, review, saveButton, stopButton, msg);
+    statusLine, head, sourceBox, pluginBox, knowledgeBox, tableBox, adder, review, saveButton, stopButton, msg);
   renderAll();
   void loadCandidates();
   return section;

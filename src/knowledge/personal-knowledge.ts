@@ -9,6 +9,7 @@ import type { VoxLoomPaths } from "../config/paths.ts";
 import { PROVISIONS_FILE, readProvisionsRoot, type KnowledgeProvision, type SharedKnowledgeProvision } from "../config/provisions.ts";
 import { CredentialStore } from "../secrets/credential-store.ts";
 import { Registry } from "../storage/registry.ts";
+import { installationKnowledgeRefs } from "../share-source.ts";
 import { resolveKnowLoomScopeSources } from "./endpoint.ts";
 import { KNOWLEDGE_STATE_FILE } from "./knowledge-provisioner.ts";
 import { parseKbRef } from "./kb-ref.ts";
@@ -102,6 +103,7 @@ export async function preparePersonalKnowledge(options: PersonalKnowledgeOptions
         const captured = owner.getAgentRevision(agent.agentId, agent.revision), live = owner.getAgent(agent.agentId);
         if (captured === null || live === null || !captured.enabled || !live.enabled || captured.kind !== "local" || live.kind !== "local") return deny("personal_knowledge_agent_unavailable");
         let channelVersion: unknown = null;
+        let lent = new Set<string>(), lentInstallationId: string | undefined;
         if (platformAgent) {
           const channel = options.platformChannel?.();
           if (!channel) return deny("personal_knowledge_agent_unavailable");
@@ -110,16 +112,19 @@ export async function preparePersonalKnowledge(options: PersonalKnowledgeOptions
             || installation.provider !== "dingtalk" || installation.connectionId !== channel.connectionId || installation.conversationId !== channel.conversationId
             || installation.agentId !== agent.agentId) return deny("personal_knowledge_agent_unavailable");
           const installed = owner.resolveInstallationAgent(installation);
-          if (!installed?.enabled || installed.revision !== agent.revision || requested.some(ref => !installed.knowloomKbs.includes(ref))) return deny("personal_knowledge_binding_changed");
+          // K2: refs the source account lent to this group are bound by the installation record, not by the Agent definition.
+          lent = new Set(installationKnowledgeRefs(installation.shareSource));
+          lentInstallationId = installation.installationId;
+          if (!installed?.enabled || installed.revision !== agent.revision || requested.some(ref => !installed.knowloomKbs.includes(ref) && !lent.has(ref))) return deny("personal_knowledge_binding_changed");
           channelVersion = [installation.installationId, installation.revision, installation.bindingEpoch, connection.revision, connection.secretGeneration];
         }
-        if (requested.some(ref => !captured.knowloomKbs.includes(ref) || !live.knowloomKbs.includes(ref))) return deny("personal_knowledge_binding_changed");
+        if (requested.some(ref => !lent.has(ref) && (!captured.knowloomKbs.includes(ref) || !live.knowloomKbs.includes(ref)))) return deny("personal_knowledge_binding_changed");
         const groups = new Set(accounts.groupsOf(userId).map(group => group.groupId));
         const provisions = readProvisionsRoot(platformPaths.root).knowledge.filter(entry =>
           entry.groupIds.some(id => groups.has(id)) && accounts.getUser(entry.source.accountId)?.enabled === true);
         if (stamps() !== version || accounts.authorizationVersion() !== authorizationVersion
           || owner.getAgent(agent.agentId)?.revision !== live.revision) return deny();
-        return { version: JSON.stringify([version, authorizationVersion, live.revision, channelVersion]), fileVersion: version, provisions };
+        return { version: JSON.stringify([version, authorizationVersion, live.revision, channelVersion]), fileVersion: version, provisions, lent, installationId: lentInstallationId };
       } finally { owner?.close(); platform?.close(); }
     };
     authority();
@@ -131,7 +136,7 @@ export async function preparePersonalKnowledge(options: PersonalKnowledgeOptions
     const credentials = CredentialStore.open(sourcePaths.credentialsFile);
     const readSources = (): KnowLoomScopeSources => {
       let resolved: KnowLoomScopeSources;
-      try { resolved = resolveKnowLoomScopeSources(sourcePaths, credentials); } catch { return deny("personal_knowledge_source_unavailable"); }
+      try { resolved = resolveKnowLoomScopeSources(sourcePaths, credentials, { allInstallationShares: true }); } catch { return deny("personal_knowledge_source_unavailable"); }
       if (platformAgent || !options.entitlements) return resolved;
       const sources = new Map([...resolved.sources].filter(([id]) => !id.startsWith("p:")));
       for (const entry of options.entitlements(userId)) sources.set(`p:${entry.knowledgeId}`, {
@@ -178,6 +183,13 @@ export async function preparePersonalKnowledge(options: PersonalKnowledgeOptions
         if (!source || source.kind !== "user") return deny("personal_knowledge_source_unavailable");
         return { original, ref: original, sourceId, kbId: parsed.kbId, url: source.url, token: source.token };
       }
+      if (sourceId.startsWith("s:")) {
+        // Only a platform Agent in its verified channel installation may read a lent share, and only the refs that installation lists.
+        const source = initialSources.sources.get(sourceId);
+        if (!platformAgent || !initial.lent.has(original) || !source || source.kind !== "shared" || source.audienceInstallationId !== initial.installationId
+          || !source.kbIds?.includes(parsed.kbId)) return deny("personal_knowledge_not_entitled");
+        return { original, ref: original, sourceId, kbId: parsed.kbId, url: source.url, token: source.token };
+      }
       const { entry, source } = provision(sourceId, parsed.kbId, initial, initialSources);
       return { original, ref: `${sourceId}/${parsed.kbId}`, sourceId, kbId: parsed.kbId, sourceAccountId: entry.source.accountId, url: source.url, token: source.token };
     });
@@ -193,6 +205,10 @@ export async function preparePersonalKnowledge(options: PersonalKnowledgeOptions
           if (binding.sourceId.startsWith("p:")) {
             const { entry } = provision(binding.sourceId, binding.kbId, live, resolved);
             if (entry.source.accountId !== binding.sourceAccountId) return deny("personal_knowledge_source_changed");
+          }
+          if (binding.sourceId.startsWith("s:")) {
+            const shared = source as KnowLoomScopeSource;
+            if (!live.lent.has(binding.original) || shared.kind !== "shared" || shared.audienceInstallationId !== live.installationId) return deny("personal_knowledge_not_entitled");
           }
           if (binding.sourceId === "self") self = { ...source };
           else {
@@ -218,7 +234,8 @@ export async function preparePersonalKnowledge(options: PersonalKnowledgeOptions
       },
     });
     current();
-    const issued = server.issueScope({ scopeId: randomUUID(), agentId: agent.agentId, revision: agent.revision, kbIds });
+    const issued = server.issueScope({ scopeId: randomUUID(), agentId: agent.agentId, revision: agent.revision, kbIds,
+      ...(initial.installationId === undefined ? {} : { installationId: initial.installationId }) });
     const listener = server, storeRoot = root;
     let closing: Promise<void> | undefined;
     return {

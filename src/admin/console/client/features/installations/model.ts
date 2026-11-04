@@ -26,6 +26,8 @@ export interface ShareSourceModel {
   plugins: Array<{ pluginId: string; confirmedLevel: ShareLevel; requestedLevel?: ShareLevel }>;
   mcp: Array<{ serverId: string; tools: ShareSourceTool[] }>;
   confirmations: ShareSourceConfirmation[];
+  /** Knowledge bases of the source account asked for (no `shareId`: waiting for its owner) or already confirmed (read/search only). */
+  knowledge: Array<{ kbIds: string[]; shareId?: string; requestedAt: number; confirmedAt?: number }>;
 }
 const level = (v: unknown): ShareLevel | null => v === "read" || v === "write" || v === "high" ? v : null;
 /** Tolerant read: anything malformed is dropped; null = nothing shared. */
@@ -49,7 +51,12 @@ export function parseShareSource(value: unknown): ShareSourceModel | null {
     return c && typeof c.item === "string" && lv && typeof c.confirmedAt === "number" && (by?.kind === "account" || by?.kind === "operator")
       ? [{ item: c.item, level: lv, by: by.kind, ...(typeof by.id === "string" ? { byId: by.id } : {}), at: c.confirmedAt }] : [];
   });
-  return { accountId: r.accountId as string | null, plugins, mcp, confirmations, ...(r.sharedOnly === true ? { sharedOnly: true } : {}) };
+  const knowledge = (Array.isArray(r.knowledge) ? r.knowledge : []).flatMap((k: Record<string, unknown>) => {
+    const kbIds = Array.isArray(k?.kbIds) ? k.kbIds.filter((id): id is string => typeof id === "string") : [];
+    return k && kbIds.length > 0 && typeof k.requestedAt === "number"
+      ? [{ kbIds, requestedAt: k.requestedAt, ...(typeof k.shareId === "string" ? { shareId: k.shareId } : {}), ...(typeof k.confirmedAt === "number" ? { confirmedAt: k.confirmedAt } : {}) }] : [];
+  });
+  return { accountId: r.accountId as string | null, plugins, mcp, confirmations, knowledge, ...(r.sharedOnly === true ? { sharedOnly: true } : {}) };
 }
 export type SharingStatus = "active" | "inactive_source_disabled" | "inactive_no_plugins" | "withdrawn" | "none";
 export const SHARING_STATUS_LABELS: Record<SharingStatus, string> = { active: "生效", inactive_source_disabled: "来源账号已停用", inactive_no_plugins: "未选择插件", withdrawn: "已被来源账号撤回", none: "未共享" };

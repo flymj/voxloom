@@ -21,6 +21,7 @@ import {
   type GroupShareMode,
   type InstallationSharedMcpServer,
   type InstallationShareSource,
+  type InstallationSharedKnowledge,
   type Provider,
   type ShareLevel,
 } from "../domain.ts";
@@ -129,7 +130,7 @@ import {
   type KnowLoomStatus,
 } from "../knowledge/knowloom-bridge.ts";
 import { resolveKnowLoomEndpoint, resolveKnowLoomScopeSources } from "../knowledge/endpoint.ts";
-import { parseKbRef } from "../knowledge/kb-ref.ts";
+import { isBareKbId, parseKbRef } from "../knowledge/kb-ref.ts";
 import { KnowledgeRetriever } from "../knowledge/retriever.ts";
 import { CodingTelemetryProjection } from "../coding/coding-telemetry.ts";
 import { codingEventProjector } from "../coding/coding-projection.ts";
@@ -2112,7 +2113,7 @@ export class AdminService {
         () => this.installation(installationId).revision,
       ));
     }
-    const body = input.shareSource as { accountId?: unknown; plugins?: unknown; mcp?: unknown; sharedOnly?: unknown } | undefined;
+    const body = input.shareSource as { accountId?: unknown; plugins?: unknown; mcp?: unknown; sharedOnly?: unknown; knowledge?: unknown } | undefined;
     if (typeof body !== "object" || body === null || Array.isArray(body)) throw new SharedMcpError("group_share_invalid", "shareSource must be an object or null.");
     if (body.sharedOnly !== undefined && typeof body.sharedOnly !== "boolean") throw new SharedMcpError("group_share_invalid", "sharedOnly must be a boolean.");
     const accountId = body.accountId === undefined || body.accountId === null || body.accountId === "" ? null : body.accountId;
@@ -2133,6 +2134,7 @@ export class AdminService {
     if (!Array.isArray(mcpRaw)) throw new SharedMcpError("group_share_invalid", "mcp must be an array.");
     if (body.sharedOnly === true && plugins.length > 0) throw new SharedMcpError("group_share_invalid", "Shared-only groups use MCP tools, not personal plugins.");
     const mode = body.sharedOnly === true ? "mcp_shared_only" : plugins.length > 0 ? "account" : "mcp";
+    const knowledge = this.#planKnowledgeRequest(installation, accountId, body.knowledge);
     const plan = await this.#planGroupSharing(installation, mode, { sourceAccountId: accountId, pluginIds: plugins.map((plugin) => plugin.pluginId), acknowledged });
     const servers = (mcpRaw as unknown[]).map((item) => {
       const entry = item as { serverId?: unknown; tools?: unknown } | null;
@@ -2157,11 +2159,44 @@ export class AdminService {
         tools: entry.tools.map((tool) => ({ name: tool.name, level: tool.level, requestedLevel: tool.access, confirmedLevel: "read" as ShareLevel })),
       })),
       confirmations: [],
+      ...(knowledge.length > 0 ? { knowledge } : {}),
     };
     return this.#notifyPending(installation, revisionChecked(
       () => this.#registry.setInstallationShareSource(installationId, next, input.expectedRevision, options),
       () => this.installation(installationId).revision,
     ));
+  }
+
+  /**
+   * K2: the knowledge part of a share-source write. `undefined` keeps what the installation has today. Otherwise each entry is either a
+   * bare-id request (`{kbIds}`, pending until the KB owner confirms) or a confirmed entry echoed by `shareId` (the writer keeps it only if
+   * it is already stored; leaving it out removes it, and its share is withdrawn on the next reconcile). A KB is never shared here.
+   */
+  #planKnowledgeRequest(installation: ConversationInstallation, accountId: string | null, raw: unknown): InstallationSharedKnowledge[] {
+    const current = installation.shareSource?.accountId === accountId ? (installation.shareSource?.knowledge ?? []) : [];
+    if (raw === undefined) return current.map((entry) => ({ ...entry, kbIds: [...entry.kbIds] }));
+    if (!Array.isArray(raw)) throw new SharedMcpError("group_share_invalid", "knowledge must be an array.");
+    if (raw.length > 0 && accountId === null) throw new SharedMcpError("group_share_invalid", "Knowledge can only be requested from an account.");
+    const entries: InstallationSharedKnowledge[] = [];
+    for (const item of raw as unknown[]) {
+      const entry = (Array.isArray(item) ? { kbIds: item } : item) as { kbIds?: unknown; shareId?: unknown } | null;
+      if (typeof entry?.shareId === "string") {
+        const old = current.find((candidate) => candidate.shareId === entry.shareId);
+        if (old !== undefined) entries.push({ ...old, kbIds: [...old.kbIds] });
+        continue;
+      }
+      if (!Array.isArray(entry?.kbIds) || entry!.kbIds.length === 0 || entry!.kbIds.length > 64 || !entry!.kbIds.every(isBareKbId)) {
+        throw new SharedMcpError("group_share_invalid", "knowledge entries need 1 to 64 knowledge base ids.");
+      }
+      entries.push({ kbIds: [...new Set(entry!.kbIds as string[])], requestedAt: Date.now() });
+    }
+    if (entries.some((entry) => entry.shareId === undefined)) {
+      if (installation.provider === "chat") throw new SharedMcpError("group_share_invalid", "Knowledge cannot be shared into a chat conversation.");
+      const kind = this.#registry.getDiscovered(installation.connectionId, installation.conversationId)?.conversationKind
+        ?? this.#registry.latestConversationInbox(installation.connectionId, installation.conversationId)?.event.conversationKind;
+      if (kind === "direct") throw new SharedMcpError("group_share_invalid", "Knowledge can only be shared into group conversations.");
+    }
+    return entries;
   }
 
   /**

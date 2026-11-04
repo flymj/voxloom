@@ -10,6 +10,7 @@ import type { AgentDefinition } from "../../domain.ts";
 import type { RuntimeImageAttachment } from "../../intake/intake-model.ts";
 import { WorkspaceKnowledgeContext, type KnowloomSearcher } from "../../knowledge/context.ts";
 import { resolveKnowLoomScopeSources } from "../../knowledge/endpoint.ts";
+import { installationKnowledgeRefs } from "../../share-source.ts";
 import { KnowLoomBridge } from "../../knowledge/knowloom-bridge.ts";
 import { startup, type RunKnowledgeScopeCoordinator } from "../../knowledge/run-knowledge-scope.ts";
 import { isScopeKbId } from "../../knowledge/scope-grants.ts";
@@ -105,7 +106,9 @@ export function createChannelGuestAnswer(options: ChannelGuestOptions): (input: 
         const agent = registry!.resolveInstallationAgent(installation);
         if (!current?.enabled || current.kind !== "local"
           || !agent?.enabled || agent.kind !== "local" || agent.revision !== intake.agentRevision) return deny();
-        const kbIds = agent.knowloomKbs.filter(id => isScopeKbId(id) && current.knowloomKbs.includes(id));
+        // K2: plus the knowledge the source account lent to this group (trusted installation record, read/search only).
+        const own = agent.knowloomKbs.filter(id => isScopeKbId(id) && current.knowloomKbs.includes(id));
+        const kbIds = [...own, ...installationKnowledgeRefs(installation.shareSource).filter(id => !own.includes(id))];
         return { agent, installation, kbIds, version: JSON.stringify([connection.clientId, connection.robotCode, connection.revision,
           connection.secretGeneration, installation.revision, installation.bindingEpoch, current.revision, agent.revision, kbIds]) };
       };
@@ -125,10 +128,10 @@ export function createChannelGuestAnswer(options: ChannelGuestOptions): (input: 
         try { if (lstatSync(ownerPaths.credentialsFile).isSymbolicLink()) return deny(); }
         catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
         const credentials = CredentialStore.open(ownerPaths.credentialsFile);
-        const sourceVersion = resolveKnowLoomScopeSources(ownerPaths, credentials).version;
+        const sourceVersion = resolveKnowLoomScopeSources(ownerPaths, credentials, { allInstallationShares: true }).version;
         const sources = () => {
           assertAuthority();
-          const resolved = resolveKnowLoomScopeSources(ownerPaths, credentials);
+          const resolved = resolveKnowLoomScopeSources(ownerPaths, credentials, { allInstallationShares: true });
           if (resolved.version !== sourceVersion) return deny();
           return resolved;
         };

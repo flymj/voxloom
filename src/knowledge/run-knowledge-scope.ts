@@ -6,6 +6,7 @@ import type { Registry } from "../storage/registry.ts";
 import { WEB_ACCESS_SERVER_NAME } from "../web/access-config.ts";
 import { KNOWLOOM_SERVER_NAME, knowloomMcpServerConfig, warnKnowloomMcpBounded } from "./knowloom-runtime.ts";
 import { startKnowloomScopeServer, type KnowLoomScopeConnection, type KnowLoomScopeServerHandle, type KnowLoomScopeSources } from "./knowloom-scope-server.ts";
+import { installationKnowledgeRefs } from "../share-source.ts";
 import { isScopeKbId, isScopeServerId, type ScopeGrant } from "./scope-grants.ts";
 
 export interface RunKnowledgeScopeIdentity {
@@ -164,6 +165,8 @@ export async function startup(options: RunKnowledgeScopeOptions): Promise<RunKno
       // Also detects a closed Registry for a chat with no Agent identity.
       const current = options.registry.getAgent(identity.agentId ?? "");
       let installationKbs: readonly string[] | null = null;
+      // K2: refs the source account lent to this group; they come from the installation record, not from the Agent definition.
+      let lentKbs: readonly string[] = [];
       let installationRevision: number | null = null;
       if (identity.installationId !== undefined) {
         const installation = options.registry.getInstallation(identity.installationId);
@@ -183,7 +186,8 @@ export async function startup(options: RunKnowledgeScopeOptions): Promise<RunKno
           if (!installedAgent || !installedAgent.enabled || installedAgent.kind !== "local") {
             installationKbs = [];
           } else {
-            installationKbs = installedAgent.knowloomKbs;
+            lentKbs = installationKnowledgeRefs(installation.shareSource);
+            installationKbs = [...installedAgent.knowloomKbs, ...lentKbs];
             installationRevision = installation.revision;
           }
         }
@@ -192,8 +196,8 @@ export async function startup(options: RunKnowledgeScopeOptions): Promise<RunKno
       const snapshot = options.registry.getAgentRevision(identity.agentId, identity.revision!);
       if (!current || !current.enabled || current.kind !== "local" || !snapshot || snapshot.kind !== "local") return null;
       return {
-        kbIds: snapshot.knowloomKbs.filter(id => isScopeKbId(id) && current.knowloomKbs.includes(id)
-          && (installationKbs === null || installationKbs.includes(id))),
+        kbIds: [...snapshot.knowloomKbs.filter(id => isScopeKbId(id) && current.knowloomKbs.includes(id)
+          && (installationKbs === null || installationKbs.includes(id))), ...lentKbs.filter(id => !snapshot.knowloomKbs.includes(id))],
         // Monotonic live revisions fence ABA only within a proxy HTTP request.
         // They are not persisted or compared to the frozen task revision.
         version: JSON.stringify([current.revision, installationRevision]),
