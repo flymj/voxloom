@@ -356,3 +356,32 @@ test("ingestDistilled activates once and suppresses replay without changing the 
   expect(store.listDynamicCandidates()[0]?.candidateId).toBe(first?.candidateId);
   expect(store.listDynamicCandidates()).toHaveLength(1);
 });
+
+// M3 (B1): Dream resolves the configured model like a dispatch; the platform-default sentinel never reaches the Runtime.
+test("a platform:default Agent dreams with the resolved model id, and without a resolver the sentinel is refused", async () => {
+  const fixture = makeDispatchFixture();
+  const installation = fixture.bind("g1", "Dreamer", "你是助手。", { dreamTime: "03:00" });
+  const base = fixture.registry.resolveInstallationAgent(installation)!;
+  const agent = { ...base, modelId: "platform:default", memoryModelId: null };
+  const store = fixture.workspaceManager.open(installation);
+  say(store, "1", "生产部署端口改成 9443 了", 100);
+  const runtime = new DreamRuntime(() => dreamJson("摘要。", []));
+  const resolved = new DreamService({
+    registry: fixture.registry, workspaces: fixture.workspaceManager, runtime, now: () => 5_000,
+    resolveModelId: (_agent, id) => (id === "platform:default" ? "shared.gpt-a" : id),
+  });
+  await resolved.dream(installation, agent, "2026-09-01");
+  expect(runtime.calls).toHaveLength(1);
+  expect(runtime.calls[0]!.modelId).toBe("shared.gpt-a");
+
+  const other = makeDispatchFixture();
+  const inst2 = other.bind("g2", "Dreamer", "你是助手。", { dreamTime: "03:00" });
+  const agent2 = { ...other.registry.resolveInstallationAgent(inst2)!, modelId: "platform:default", memoryModelId: null };
+  say(other.workspaceManager.open(inst2), "1", "生产部署端口改成 9443 了", 100);
+  const runtime2 = new DreamRuntime(() => dreamJson("摘要。", []));
+  const journal = await new DreamService({ registry: other.registry, workspaces: other.workspaceManager, runtime: runtime2, now: () => 5_000 })
+    .dream(inst2, agent2, "2026-09-01");
+  expect(runtime2.calls).toHaveLength(0);
+  expect(journal.status).toBe("failed");
+  expect(journal.errorText).toContain("personal_model_unavailable");
+});

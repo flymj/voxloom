@@ -141,6 +141,13 @@ export class DreamLedger {
       this.rebuild(day,now);
     }).immediate();
   }
+  /** D16: the day's chunk cap was reached; the chunk stays planned for the next day and the journal's error text says why. */
+  defer(key: string, day: string, reason: string, now: number): void {
+    this.db.transaction(() => {
+      this.db.query("UPDATE dream_chunk_days SET error_text=? WHERE day=? AND chunk_key=?").run(reason,day,key);
+      this.rebuild(day,now);
+    }).immediate();
+  }
   private assertNext(chunk: DreamChunk): void {
     if (this.db.query("SELECT 1 FROM dream_chunks WHERE seq<? AND status NOT IN ('committed','expired') LIMIT 1").get(chunk.seq) !== null) throw new Error("dream cursor cannot skip an unresolved chunk");
   }

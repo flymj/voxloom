@@ -1,5 +1,5 @@
 import { M4_PRE_SESSION_INVALIDATION_MARKER, type Registry } from "../storage/registry.ts";
-import type { ConversationInstallation } from "../domain.ts";
+import type { AgentDefinition, ConversationInstallation } from "../domain.ts";
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import { MemoryDigestService } from "../knowledge/memory-digest.ts";
 import type { PersonalMemoryKey } from "../knowledge/personal-memory.ts";
@@ -8,6 +8,7 @@ import {
   dailyScheduleAt,
   DreamService,
   effectiveDreamTime,
+  effectivePersonalDreamTime,
   localDayKey,
 } from "./dream-service.ts";
 
@@ -21,7 +22,12 @@ export interface DreamSchedulerOptions {
    * S5b-2b: with feature `personal-memory`, the personal stores of bound owners' DM installations get their own Dream
    * (and those installations' own workspaces no longer do).
    */
-  personalMemory?: { directStores(): Array<PersonalMemoryKey & { installationIds: string[] }>; open(key: PersonalMemoryKey): WorkspaceStore };
+  personalMemory?: { stores(): Array<PersonalMemoryKey & { installationIds: string[] }>; open(key: PersonalMemoryKey): WorkspaceStore };
+  /**
+   * M3: the live owner check for a store that has no usable DM installation (Workbench-only): the Agent when the account is enabled
+   * and the Agent exists, is enabled and has this id in the account's tenant; null otherwise. Absent: such stores do not dream.
+   */
+  resolveOwnerAgent?: (key: PersonalMemoryKey) => AgentDefinition | null;
   /**
    * M5: the account the DM installation is bound to NOW (null: unknown or unbound). A personal store's migration marker is history, not
    * authority: its Dream runs only while this equals the store's account. Absent: personal Dreams do not run (fail closed).
@@ -46,6 +52,7 @@ export class DreamScheduler {
   readonly #installations: boolean;
   readonly #resolveOwner: DreamSchedulerOptions["resolveInstallationOwner"];
   readonly #onSkipped: DreamSchedulerOptions["onPersonalSkipped"];
+  readonly #resolveOwnerAgent: DreamSchedulerOptions["resolveOwnerAgent"];
   #timer: ReturnType<typeof setInterval> | null = null;
   #pending: Promise<void> = Promise.resolve();
   #running = false;
@@ -65,6 +72,7 @@ export class DreamScheduler {
     this.#installations = options.installations ?? true;
     this.#resolveOwner = options.resolveInstallationOwner;
     this.#onSkipped = options.onPersonalSkipped;
+    this.#resolveOwnerAgent = options.resolveOwnerAgent;
     this.#digests = new MemoryDigestService(options.registry, options.workspaces);
   }
 
@@ -96,8 +104,8 @@ export class DreamScheduler {
       // mode A outbox of every workspace, on every tick.
       if (this.#installations) this.#digests.tick(now);
       const day = localDayKey(now);
-      let personal: ReturnType<NonNullable<DreamSchedulerOptions["personalMemory"]>["directStores"]> = [];
-      try { personal = this.#personal?.directStores() ?? []; } catch { personal = []; }
+      let personal: ReturnType<NonNullable<DreamSchedulerOptions["personalMemory"]>["stores"]> = [];
+      try { personal = this.#personal?.stores() ?? []; } catch { personal = []; }
       const personalInstallationIds = new Set(personal.flatMap(item => item.installationIds));
       for (const installation of this.#installations ? this.#registry.listInstallations() : []) {
         if (this.#stopping) return;
@@ -153,7 +161,11 @@ export class DreamScheduler {
     }
   }
 
-  /** One Dream per personal store, run with the first of its DM installations that is still active and uses the same Agent. */
+  /**
+   * One Dream per personal store. A store served by a still-active DM installation of the same Agent is dreamed under that
+   * installation's owner check; any other store (Workbench-only, or its installations gone) under the live owner check of
+   * `resolveOwnerAgent`. A personal store without a configured time dreams at DEFAULT_PERSONAL_DREAM_TIME.
+   */
   async #dreamPersonal(entry: PersonalMemoryKey & { installationIds: string[] }, day: string, now: number): Promise<void> {
     for (const installationId of entry.installationIds) {
       const installation = this.#registry.getInstallation(installationId);
@@ -166,26 +178,50 @@ export class DreamScheduler {
         try { this.#onSkipped?.({ accountId: entry.accountId, agentId: entry.agentId, installationId, reason: owner === null ? "owner_unresolved" : "owner_changed" }); } catch { /* observer only */ }
         continue;
       }
-      const dreamTime = effectiveDreamTime(installation, agent);
-      if (dreamTime === null || now < dailyScheduleAt(now, dreamTime)) return;
-      let store: WorkspaceStore;
-      try { store = this.#personal!.open(entry); } catch { return; }
-      if (store.getDreamState().lastDreamDay >= day) return;
-      try {
-        await this.#service.dream(installation, agent, day, store);
-      } catch (error) {
-        try {
-          store.recordDreamOutcome({
-            journal: {
-              dreamDay: day, status: "failed", rangeStartAt: 0, rangeEndAt: 0, messageCount: 0, chunkCount: 0, summary: "", entryCount: 0,
-              runtimeRunIds: [], errorText: error instanceof Error ? error.message : String(error),
-            },
-            cursor: null,
-            now: this.#now(),
-          });
-        } catch { /* the next tick retries */ }
-      }
+      const dreamTime = installation.dreamTimeOverride === "none" ? null
+        : installation.dreamTimeOverride !== null ? installation.dreamTimeOverride : effectivePersonalDreamTime(agent);
+      await this.#runPersonal(entry, installation, agent, dreamTime, day, now);
       return;
+    }
+    // No usable DM installation: the store is its own subject.
+    if (entry.installationIds.length > 0 && this.#hasActiveSameAgentInstallation(entry)) return;
+    let agent: AgentDefinition | null = null;
+    try { agent = this.#resolveOwnerAgent?.(entry) ?? null; } catch { agent = null; }
+    if (agent === null || agent.agentId !== entry.agentId) return;
+    await this.#runPersonal(entry, null, agent, effectivePersonalDreamTime(agent), day, now);
+  }
+
+  /** An installation that exists for this Agent but failed the owner check keeps its skip semantics: no fallback dream. */
+  #hasActiveSameAgentInstallation(entry: PersonalMemoryKey & { installationIds: string[] }): boolean {
+    for (const installationId of entry.installationIds) {
+      const installation = this.#registry.getInstallation(installationId);
+      if (installation === null || !installation.enabled || installation.state !== "active") continue;
+      if (this.#registry.resolveInstallationAgent(installation)?.agentId === entry.agentId) return true;
+    }
+    return false;
+  }
+
+  async #runPersonal(
+    entry: PersonalMemoryKey, installation: ConversationInstallation | null, agent: AgentDefinition,
+    dreamTime: string | null, day: string, now: number,
+  ): Promise<void> {
+    if (dreamTime === null || now < dailyScheduleAt(now, dreamTime)) return;
+    let store: WorkspaceStore;
+    try { store = this.#personal!.open(entry); } catch { return; }
+    if (store.getDreamState().lastDreamDay >= day) return;
+    try {
+      await this.#service.dream(installation, agent, day, store);
+    } catch (error) {
+      try {
+        store.recordDreamOutcome({
+          journal: {
+            dreamDay: day, status: "failed", rangeStartAt: 0, rangeEndAt: 0, messageCount: 0, chunkCount: 0, summary: "", entryCount: 0,
+            runtimeRunIds: [], errorText: error instanceof Error ? error.message : String(error),
+          },
+          cursor: null,
+          now: this.#now(),
+        });
+      } catch { /* the next tick retries */ }
     }
   }
 

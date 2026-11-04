@@ -444,8 +444,9 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   const access = select("field-pzoneAccess", [["off", "仅自己可调用"], ["registered", "已登录用户可调用"], ["public", "匿名访客也可调用"]], draft.pzoneAccess);
   access.addEventListener("change", () => change({ pzoneAccess: access.value === "public" ? "public" : access.value === "registered" ? "registered" : "off" }));
   const dream = input("field-dreamTime", draft.dreamTime ?? "", "time"); dream.addEventListener("input", () => change({ dreamTime: dream.value || null }));
-  // R13: the dream time belongs to the `group-memory` feature; the stored value is kept but not offered without it.
-  if (featureOn("group-memory")) advGrid.append(field("经验整理默认时间", dream));
+  // R13/M3: the dream time belongs to the memory features (`group-memory`, or `personal-memory` whose default is 03:30); the stored value is kept but not offered without them.
+  const dreamOffered = featureOn("group-memory") || featureOn("personal-memory");
+  if (dreamOffered) advGrid.append(field("经验整理默认时间", dream));
   if (operator && (featureOn("channel:pzone") || draft.pzoneAccess !== "off")) operatorBlock.append(field("聊天访问范围", access));
   // Read-only: where this Agent is used. Teams are edited on their own page, so these are plain hash links.
   const teamLine = el("div", "field"), teamCtx = actions.skills ?? actions.kbs;
@@ -455,7 +456,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   advancedFold.body.append(advGrid);
   if (operator) operatorBlock.append(note("聊天访问范围：仅自己所有者仍可调用；已登录用户可创建并调用单聊；匿名访客无需登录。均消耗所有者的模型额度，共享单聊不提供文件、命令、项目或仓库、知识库、MCP 和后台任务能力，开放匿名调用须再次确认；QCA 不能接待会话。"));
   // The other (limit) notes stay for everyone.
-  advancedFold.body.append(note((featureOn("group-memory") ? "经验整理时间格式 HH:mm，可留空，不是定时运行 Agent。" : "") + "单任务执行上限留空表示不设整轮时限。"));
+  advancedFold.body.append(note((dreamOffered ? "经验整理时间格式 HH:mm；个人记忆留空时默认每天 03:30，不是定时运行 Agent。" : "") + "单任务执行上限留空表示不设整轮时限。"));
   if (operator) advancedFold.body.append(operatorBlock);
   advanced.append(advancedFold.el);
   if (operator && featureOn("teams") && teamCtx && state.objectId) {

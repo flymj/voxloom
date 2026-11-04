@@ -35,6 +35,10 @@ import {
 
 const DAY_MS = 24 * 60 * 60 * 1_000;
 export const UNCONFIRMED_TTL_MS = 30 * DAY_MS;
+/** M3 (P0-7): an observation learned in a personal store lives this long, renewed by every injection or tool read. */
+export const PERSONAL_OBSERVATION_TTL_MS = 90 * DAY_MS;
+/** M3 (P0-4): active entries a personal store keeps; over it the oldest observations are retired. */
+export const PERSONAL_MAX_ACTIVE = 2_000;
 export const JOURNAL_SUMMARY_RETENTION_MS = 30 * DAY_MS;
 const SHORT_TEXT = 4;
 
@@ -400,6 +404,7 @@ export class MemoryLifecycleService {
   readonly #installationId: string;
   readonly #now: () => number;
   readonly #shortCode: (db: Database) => string;
+  readonly #personal: () => boolean;
   /** Test seam: observes the arguments of every L7 gate evaluation (all instances). */
   /**
    * Forget propagation (M4): a personal store registers a hook (by its installation id) that is called after a committed forget with
@@ -410,7 +415,8 @@ export class MemoryLifecycleService {
   static readonly sourceForgetPropagators = new Map<string, Map<string, (candidateIds: readonly string[]) => void>>();
   static onLearningGate: ((sourceForgetEpoch: number | null, currentEpoch: number) => void) | undefined;
 
-  constructor(db: Database, installationId: string, now: () => number, shortCode: (db: Database) => string) {
+  constructor(db: Database, installationId: string, now: () => number, shortCode: (db: Database) => string, personal: () => boolean = () => false) {
+    this.#personal = personal;
     this.#db = db;
     this.#installationId = installationId;
     this.#now = now;
@@ -870,7 +876,9 @@ export class MemoryLifecycleService {
       }
       if (!human) {
         const normalized = normalizeMemoryText(content);
-        const live = this.#db.query("SELECT content FROM dynamic_candidates WHERE status<>'forgotten'").all() as { content: string }[];
+        this.#backfillNormDigests();
+        const live = this.#db.query("SELECT content FROM dynamic_candidates WHERE norm_digest=? AND status<>'forgotten'")
+          .all(memoryDigest(content)) as { content: string }[];
         if (live.some(row => normalizeMemoryText(row.content) === normalized)) {
           this.#audit("create", "rejected", { reason: "duplicate", detail: { origin: input.origin } });
           return { outcome: "suppressed", reason: "duplicate" };
@@ -911,15 +919,19 @@ export class MemoryLifecycleService {
       const claimedBy = humanActors[0] ?? null;
       const verified = humanActors.length >= 2 ? "multi_source" : null;
       const status: MemoryStatus = activate === undefined ? "pending" : "active";
-      const expiresAt = activate?.tier === "confirmed" ? null : earliest ?? input.createdAt + UNCONFIRMED_TTL_MS;
+      // P0-7: a personal observation lives 90 days (renewed by use); pending and group rows keep the source/30-day rule.
+      const personalObservation = activate?.tier === "observation" && input.origin !== HOST_OUTCOME_ORIGIN && this.#personal();
+      const expiresAt = activate?.tier === "confirmed" ? null
+        : personalObservation ? input.createdAt + PERSONAL_OBSERVATION_TTL_MS
+        : earliest ?? input.createdAt + UNCONFIRMED_TTL_MS;
       const candidateId = crypto.randomUUID();
       const confirmer = activate?.tier === "confirmed" ? activate.actor ?? null : null;
       this.#db.query(`INSERT INTO dynamic_candidates(
           candidate_id,short_code,source_runtime_run_id,kind,source_message_ids_json,title,content,content_digest,
           title_digest,content_form,status,tier,use,scope,subject_actor_id,origin,proposer_actor_id,
           confirmed_by_actor_id,confirmed_via,created_by_agent_id,restored_from,source_refs_json,expires_at,revision,
-          created_at,updated_at,activated_at,claimed_by,verified)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'group',NULL,?,?,?,?,?,?,?,?,1,?,?,?,?,?)`)
+          created_at,updated_at,activated_at,claimed_by,verified,norm_digest)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'group',NULL,?,?,?,?,?,?,?,?,1,?,?,?,?,?,?)`)
         .run(candidateId, this.#shortCode(this.#db), input.sourceRuntimeRunId, kind,
           JSON.stringify(refs.map(ref => ref.message_id)), title, content, rawDigest(content), memoryDigest(title),
           input.contentForm ?? "summary", status, activate?.tier ?? null,
@@ -927,7 +939,7 @@ export class MemoryLifecycleService {
           activate?.tier === "confirmed" ? activate.use ?? "retrieval" : "retrieval", input.origin,
           input.proposerActorId ?? null, confirmer?.actorId ?? null, confirmer?.via ?? null,
           input.createdByAgentId ?? null, restoredFrom, JSON.stringify(refs), expiresAt,
-          input.createdAt, input.createdAt, activate === undefined ? null : input.createdAt, claimedBy, verified);
+          input.createdAt, input.createdAt, activate === undefined ? null : input.createdAt, claimedBy, verified, memoryDigest(content));
       if (activate !== undefined) this.#insertTerms(candidateId, title, content);
       if (confirmer !== null) this.#freezeConfirmerRole(candidateId, confirmer);
       this.#audit("create", "applied", {
@@ -1022,8 +1034,8 @@ export class MemoryLifecycleService {
         throw new MemoryLifecycleError("revision_conflict", `dynamic candidate ${candidateId} revision conflict`);
       }
       this.#db.query(`UPDATE dynamic_candidates SET title=?,content=?,content_digest=?,title_digest=?,content_form='summary',
-          revision=revision+1,updated_at=? WHERE candidate_id=?`)
-        .run(title, content, rawDigest(content), memoryDigest(title), now, candidateId);
+          norm_digest=?,revision=revision+1,updated_at=? WHERE candidate_id=?`)
+        .run(title, content, rawDigest(content), memoryDigest(title), memoryDigest(content), now, candidateId);
       this.#audit("edit_pending", "applied", { candidateId, actor });
       return this.get(candidateId)!;
     }).immediate();
@@ -1203,8 +1215,8 @@ export class MemoryLifecycleService {
       // later Dream that reproduces it is dropped.
       this.#writeTombstone(row, "edited", actor);
       this.#db.query(`UPDATE dynamic_candidates SET title=?,content=?,content_digest=?,title_digest=?,content_form='summary',
-          revision=revision+1,content_revised_at=?,updated_at=? WHERE candidate_id=?`)
-        .run(nextTitle, nextContent, rawDigest(nextContent), memoryDigest(nextTitle), now, now, candidateId);
+          norm_digest=?,revision=revision+1,content_revised_at=?,updated_at=? WHERE candidate_id=?`)
+        .run(nextTitle, nextContent, rawDigest(nextContent), memoryDigest(nextTitle), memoryDigest(nextContent), now, now, candidateId);
       this.#insertTerms(candidateId, nextTitle, nextContent);
       this.#audit("edit", "applied", { candidateId, actor });
       return this.get(candidateId)!;
@@ -1626,6 +1638,51 @@ export class MemoryLifecycleService {
       // Observer passes only matter while their window's messages are retained.
       this.#db.query("DELETE FROM observer_passes WHERE updated_at<=?").run(cutoff);
       return { expired: rows.length, summariesCleared: Number(journal.changes) + Number(chunks.changes) };
+    }).immediate();
+  }
+
+  /** Fills `norm_digest` for rows written before the column existed (or by paths that do not set it); a no-op once all are set. */
+  #backfillNormDigests(): void {
+    const rows = this.#db.query("SELECT candidate_id,content FROM dynamic_candidates WHERE norm_digest IS NULL AND status<>'forgotten'")
+      .all() as { candidate_id: string; content: string }[];
+    if (rows.length === 0) return;
+    const update = this.#db.query("UPDATE dynamic_candidates SET norm_digest=? WHERE candidate_id=?");
+    for (const row of rows) update.run(memoryDigest(row.content), row.candidate_id);
+  }
+
+  /**
+   * P0-7: use renews an observation. Personal governance only; extends `expires_at` of active, non-host-outcome observations to
+   * now + 90 days (never shortens, never touches confirmed, pending or outcome rows). Returns how many rows were renewed.
+   */
+  renewObservations(candidateIds: readonly string[], now = this.#now()): number {
+    if (!this.#personal() || candidateIds.length === 0) return 0;
+    const target = now + PERSONAL_OBSERVATION_TTL_MS;
+    const update = this.#db.query(`UPDATE dynamic_candidates SET expires_at=? WHERE candidate_id=? AND status='active' AND tier='observation'
+      AND origin<>? AND expires_at IS NOT NULL AND expires_at>? AND expires_at<?`);
+    return this.#db.transaction(() => {
+      let renewed = 0;
+      for (const id of new Set(candidateIds)) renewed += Number(update.run(target, id, HOST_OUTCOME_ORIGIN, now, target).changes);
+      return renewed;
+    }).immediate();
+  }
+
+  /**
+   * P0-4: keeps at most `maxActive` active entries. Over the cap the oldest active observations are retired (audited, no tombstone);
+   * confirmed, profile, legacy and outcome rows are never touched, so a store full of those simply stays over the cap.
+   */
+  enforceCaps(options: { maxActive: number }, now = this.#now()): { retired: number } {
+    return this.#db.transaction(() => {
+      const active = Number((this.#db.query("SELECT COUNT(*) AS n FROM dynamic_candidates WHERE status='active'").get() as { n: number }).n);
+      const excess = active - options.maxActive;
+      if (excess <= 0) return { retired: 0 };
+      const rows = this.#db.query(`SELECT candidate_id FROM dynamic_candidates WHERE status='active' AND tier='observation' AND origin<>?
+        ORDER BY COALESCE(activated_at,created_at),candidate_id LIMIT ?`).all(HOST_OUTCOME_ORIGIN, excess) as { candidate_id: string }[];
+      for (const row of rows) {
+        this.#db.query("UPDATE dynamic_candidates SET status='retired',deactivated_at=?,revision=revision+1,updated_at=? WHERE candidate_id=?").run(now, now, row.candidate_id);
+        this.#db.query("DELETE FROM dynamic_terms WHERE candidate_id=?").run(row.candidate_id);
+        this.#audit("retire", "applied", { candidateId: row.candidate_id, reason: "cap_enforced", detail: { max_active: options.maxActive } });
+      }
+      return { retired: rows.length };
     }).immediate();
   }
 

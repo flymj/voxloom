@@ -361,6 +361,19 @@ way. Expiry is checked on every read, before the hourly cleanup runs; the
 cleanup then marks expired unconfirmed entries forgotten and removes their text,
 and clears Dream journal summaries older than 30 days. The cleanup covers paused
 and `unbound_retained` installations too. Confirmed entries do not expire.
+Personal stores (feature `personal-memory`) follow their own rules. Each store
+(account x Agent, including Workbench-only ones with no DM installation) gets a
+Dream every day at the Agent's dream time, or at 03:30 server-local time when the
+Agent has none (the Console shows the dream-time field whenever `personal-memory`
+or `group-memory` is on). A Dream runs at most 6 model chunks per store per day;
+the rest wait for the next day and the journal day shows `partial` with a
+"daily chunk cap" note. A Dream resolves `platform:default` to the owner's current
+default model like a dispatch does. A personal observation lives 90 days and every
+injection or tool read renews it; pending entries keep 30 days and confirmed
+entries never expire. The hourly cleanup also covers personal stores: expired
+entries, the outcome index bound, the memory outbox, and a cap of 2,000 active
+entries (the oldest observations are retired first, never confirmed ones).
+
 Runtime session/submission history has no VoxLoom lifetime. Rebinding
 invalidates reuse; it is not physical deletion of Runtime history.
 
