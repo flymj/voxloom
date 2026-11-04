@@ -73,3 +73,15 @@ run.error              executor_run_failed
 ## 清理
 
 已撤销 3 个 MCP 令牌；已删除注入的 `account_sessions` 行；`operatorAccounts` 还原为 `[]`；box-helper 已 unpublish、disable、unbind 会话并 delete；两条 pnpm 记忆均已 forget；flymj-runner 安装 taskMode 还原为 conversation（revision 由 2 变为 4）；Workbench 对话记录里保留了本次测试的消息。服务已全部停止。
+
+## 复验（C6）
+
+修复：`6f8b5bd4`（executor 追加指令时同步 instructionBlocks，新增 `src/runtime/instruction-blocks.ts`）、`16c2dbdf`（Workbench 卡片只在自身 `expiresAt` 过期，不再随任务结果过期）。二进制由 `bun run build` 重新构建，其余步骤同上（box 数据已是新库，无需迁移）。
+
+| # | 检查 | 结果 |
+|---|---|---|
+| c | 对话「记住：我们用 pnpm …」，下一条「我们项目用什么管理依赖？只回答工具名」 | ✅ 记忆注入后任务正常完成，回答 `pnpm`（发现 1 已修复，不再出现 `executor_run_failed`） |
+| e | 对话「忘掉关于 pnpm 的记忆」 | ✅ 任务完成，助手报告已永久忘掉；随后列出全部状态记忆时 pnpm 条目不存在。注意：本次模型收到明确的忘记指令后直接执行，没有再追问一次确认（确认交互取决于模型，未由宿主强制） |
+| d | 对话「发布给已注册用户」 | ✅ Workbench 出现 `control_tool` 审批卡，任务结果投递后卡片仍为 `pending`（发现 3 已修复）；经 Workbench 决策路由 `POST …/private-tasks/<requestId>/approvals/<approvalId>`（`approve`，revision 1）返回 202，卡片变 `approved`，`list_agent_entries` 显示 audience `registered` |
+
+清理：对话取消发布（入口 enabled=false，revision 2）；对话 forget 全部记忆（含测试期间产生的两条待确认记录），回读为 0 条；flymj-runner 安装 taskMode 还原为 conversation（revision 5 → 6）；已删除注入的 `account_sessions` 行；console、executor、serve 均已停止。Workbench 对话记录保留了本次测试消息。
