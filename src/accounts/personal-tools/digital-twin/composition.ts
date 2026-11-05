@@ -19,6 +19,7 @@ import { createTwinInstanceHttpHost } from './instance-host.ts';
 import { TwinCardStore } from './card-store.ts';
 import { cardAwareSender, ensureTwinCard, failTwinCard, refreshTwinCards } from './card-runtime.ts';
 import type { TwinCardDwsPort } from './card-port.ts';
+import { PersonalTraceStore } from '../../../trace/trace-store.ts';
 
 /** Probe causes map to distinct transport codes so the console can point at the real blocker. */
 const PROBE_FAILURES = {
@@ -55,6 +56,7 @@ export class TwinHost implements TwinHttpPort {
   private readonly resourceFence: TwinResourceFence;
   private readonly cards: TwinCardStore | null;
   private readonly cardPort: TwinCardDwsPort;
+  private readonly traces: PersonalTraceStore;
   private readonly accountFences = new Map<string, { count: number; generation: number; revoked: boolean }>();
   private readonly jobs = new Set<Promise<unknown>>();
   private readonly ownerJobs = new Map<string, Promise<void>>();
@@ -71,6 +73,7 @@ export class TwinHost implements TwinHttpPort {
     this.resourceFence = new TwinResourceFence(control.plugins().platformRoot);
     try { this.cards = TwinCardStore.open(control.plugins().platformRoot); } catch { this.cards = null; }
     this.cardPort = new ManagedTwinDwsPort(control, this.managed);
+    this.traces = new PersonalTraceStore(control.plugins().platformRoot, { readonly: true });
     const snapshot = (owner: string, id: string) => {
       const store = this.control.digitalTwins(), config = store.getConfig(owner), group = store.listGroups(owner).find(item => item.id === id);
       if (!config || !group || JSON.stringify(config.identity) !== JSON.stringify(group.identity) || JSON.stringify(config.identity) !== JSON.stringify(this.identity(owner))) fail("CONFLICT");
@@ -427,8 +430,10 @@ export class TwinHost implements TwinHttpPort {
   private async refreshCards(owner: string): Promise<void> {
     const cards = this.cards;
     const state = this.owners.get(owner);
-    if (cards === null || !state || this.service.taskEventsPage === undefined) return;
-    await refreshTwinCards({ cards, port: this.cardPort, identity: state.identity, owner, taskEventsPage: this.service.taskEventsPage });
+    if (cards === null || !state) return;
+    await refreshTwinCards({ cards, port: this.cardPort, identity: state.identity, owner,
+      taskTracePage: (userId, taskId, after, limit) => this.traces.read(userId, taskId, { after, limit }),
+      ...(this.service.taskEventsPage === undefined ? {} : { taskEventsPage: this.service.taskEventsPage }) });
   }
 
   private async failCard(taskId: string, reason: string): Promise<void> {

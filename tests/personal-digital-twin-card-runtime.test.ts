@@ -82,6 +82,24 @@ test('progress is throttled by time and by an unchanged projection', async () =>
   } finally { cards.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
+test('host trace supplies the card with human progress', async () => {
+  const { root, cards } = freshStore(); const port = new Port(); let now = 1_000;
+  const steps = [
+    { seq: 1, kind: 'task.admitted', title: '任务已接收' },
+    { seq: 2, kind: 'model.tool.request.completed', title: '工具请求', detail: { projected_tool_name: 'web_search', arguments: { query: 'CUDA EGM' } } },
+  ] as never;
+  try {
+    await ensureTwinCard({ cards, port, identity, now: () => now }, accepted);
+    now = 4_000;
+    await refreshTwinCards({ cards, port, identity, owner, taskTracePage: () => ({ steps }), taskEventsPage: () => ({ events: [] }), now: () => now });
+    expect(port.updates).toHaveLength(1);
+    expect(port.updates[0]!.content).toContain('已收到任务，准备处理');
+    expect(port.updates[0]!.content).toContain('正在搜索：CUDA EGM');
+    expect(port.updates[0]!.flowStatus).toBe(4);
+    expect(cards.forTask('task-1')).toMatchObject({ lastEventSeq: 2 });
+  } finally { cards.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
 test('a failed task collapses the card to the safe failure line', async () => {
   const { root, cards } = freshStore(); const port = new Port();
   try {

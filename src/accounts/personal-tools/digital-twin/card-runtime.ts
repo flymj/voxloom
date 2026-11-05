@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import type { LoggedEvent } from "../run-events/model.ts";
+import type { TraceStep } from "../../../trace/run-trace.ts";
 import type { TwinIdentity } from "./model.ts";
 import type { TwinSendInput, TwinSendReceipt } from "./dws-port.ts";
-import { projectTwinCard } from "./card-projection.ts";
+import { projectTwinCard, projectTwinTrace } from "./card-projection.ts";
 import type { TwinCardStore } from "./card-store.ts";
 import type { TwinCardDwsPort } from "./card-port.ts";
 
@@ -27,6 +28,7 @@ export interface TwinCardEvents {
 
 export interface TwinCardRefreshDeps extends TwinCardDeps {
   owner: string;
+  taskTracePage?: (userId: string, taskId: string, after: number, limit: number) => { steps: readonly TraceStep[] };
   taskEventsPage?: (userId: string, taskId: string, after: number, limit: number) => TwinCardEvents;
   throttleMs?: number;
 }
@@ -56,16 +58,22 @@ export async function ensureTwinCard(deps: TwinCardDeps, accepted: TwinCardAccep
 
 /** Push at most one progress update per throttle window; an unchanged projection is not sent. */
 export async function refreshTwinCards(deps: TwinCardRefreshDeps): Promise<void> {
-  const page = deps.taskEventsPage;
-  if (page === undefined) return;
+  const tracePage = deps.taskTracePage;
+  const eventPage = deps.taskEventsPage;
+  if (tracePage === undefined && eventPage === undefined) return;
   const now = clock(deps);
   const throttle = deps.throttleMs ?? 2_000;
   for (const card of deps.cards.active(deps.owner)) {
     if (card.state !== "active" || card.bizId === null) continue;
     if (now() - card.updatedAt < throttle) continue;
-    let events: readonly LoggedEvent[];
-    try { events = page(deps.owner, card.taskId, 0, 1_000).events; } catch { continue; }
-    const snapshot = projectTwinCard({ events, lastSeq: 0, finalText: null, failed: false });
+    let snapshot;
+    try {
+      // The host trace carries tool names and short human titles; it is the primary progress source.
+      const trace = tracePage?.(deps.owner, card.taskId, 0, 1_000);
+      if (trace && trace.steps.length > 0) snapshot = projectTwinTrace({ steps: trace.steps, lastSeq: 0 });
+      else if (eventPage !== undefined) snapshot = projectTwinCard({ events: eventPage(deps.owner, card.taskId, 0, 1_000).events, lastSeq: 0, finalText: null, failed: false });
+      else continue;
+    } catch { continue; }
     const contentDigest = digest(snapshot.content);
     if (snapshot.lastSeq === card.lastEventSeq && contentDigest === card.contentDigest) continue;
     try {
