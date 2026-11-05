@@ -179,7 +179,8 @@ export function createPlatformModelsPanel(ctx: FeatureContext): FeaturePage {
       const lostShares = p.sharedModels.filter(m => removed.includes(m));
       const replacements = required().map(row => ({ fromModelId: row.usage.modelId, toModelId: plan.replacements.get(row.key)!, ...(row.agent ? { agentId: row.agent.agentId } : {}) }));
       if (replacements.some(item => !item.toModelId) || blockers().length || conflictingAgents().length) return;
-      if (!await confirm(`同步 ${p.label}：登记 ${plan.selected.size} 个模型。${removed.length ? "移除：" + removed.join("、") + "。" : "保留全部旧模型。"}${replacements.length ? "替换引用：" + replacements.map(item => (item.agentId ? plan.usages.flatMap(u => u.agents).find(a => a.agentId === item.agentId)?.displayName + " · " : "") + item.fromModelId + " → " + item.toModelId).join("；") + "。" : ""}${lostShares.length ? "同时收回授权：" + lostShares.join("、") + "。" : "保留已有授权范围。"}`)) return;
+      const primaryChanged = required().some(row => row.agent?.fields.includes("modelId") || !row.agent && row.usage.globalDefault);
+      if (!await confirm(`同步 ${p.label}：登记 ${plan.selected.size} 个模型。${removed.length ? "移除：" + removed.join("、") + "。" : "保留全部旧模型。"}${replacements.length ? "替换引用：" + replacements.map(item => (item.agentId ? plan.usages.flatMap(u => u.agents).find(a => a.agentId === item.agentId)?.displayName + " · " : "") + item.fromModelId + " → " + item.toModelId).join("；") + "。" : ""}${primaryChanged ? "更换主模型时恢复模型默认思考等级（自动档保留）。" : ""}${lostShares.length ? "同时收回授权：" + lostShares.join("、") + "。" : "保留已有授权范围。"}`)) return;
       guard(); await write(path(p.providerId, "sync"), { revision: plan.revision, models: [...plan.selected], syncToken: plan.syncToken, replacements });
       guard(); clearPreview(); await load(); message.textContent = "模型同步完成。新增模型默认未授权。";
     }, false); }, "button primary");
