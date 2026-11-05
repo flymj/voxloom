@@ -12,6 +12,7 @@ import { PersonalTraceStore } from "../trace/trace-store.ts";
 import { FEATURE_DISABLED_MESSAGE, enabledFeatures, featureEnabled, type Feature } from "../config/features.ts";
 import { createMcpAuditSink } from "../mcp/audit-sink.ts";
 import { readPlatformModelReferences, readPlatformModelSyncStatus, syncPlatformModels } from "../config/platform-model-sync.ts";
+import { previewPlatformProviderModels, syncPlatformProviderModels } from "./platform-provider-models.ts";
 import { timingSafeEqual } from "node:crypto";
 import {
   chmodSync,
@@ -393,6 +394,7 @@ const integrationsPatchSchema = z.object({
   braveApiKey: z.string().max(8192).optional(),
 }).strict();
 const provisionProviderSchema = z.object({
+  revision: z.number().int().nonnegative().optional(),
   providerId: z.string().trim().min(1).max(200),
   label: z.string().trim().min(1).max(200),
   baseUrl: z.string().trim().max(2_000).default(""),
@@ -403,6 +405,7 @@ const provisionProviderSchema = z.object({
 }).strict();
 
 const provisionShareSchema = z.object({
+  revision: z.number().int().nonnegative().optional(),
   models: z.array(z.string().trim().min(1).max(200)).max(128).default([]),
 }).strict();
 const provisionChannelSchema = z.object({
@@ -2611,6 +2614,7 @@ async function routeRequest(
   if (request.method === "POST" && path === "/api/admin/v1/provisions/providers") {
     const body = provisionProviderSchema.parse(await requestBody(request));
     const result = await mutateProvisionsRoot(provisionsRoot, (current) => {
+      if (body.revision !== undefined && current.revision !== body.revision) return { status: 409 as const, failure: { code: "revision_conflict", message: "配置已变化，请重新读取。" } };
       const existing = current.providers.find((provider) => provider.providerId === body.providerId);
       const apiKey = body.apiKey?.trim() ?? "";
       const models = body.models;
@@ -2656,6 +2660,7 @@ async function routeRequest(
     const body = provisionShareSchema.parse(await requestBody(request));
     const providerId = decodeURIComponent(provisionShare[1]!);
     const result = await mutateProvisionsRoot(provisionsRoot, (current) => {
+      if (body.revision !== undefined && body.revision !== current.revision) return { status: 409 as const, failure: { code: "revision_conflict", message: "配置已变化，请重新读取。" } };
       const existing = current.providers.find((provider) => provider.providerId === providerId);
       if (existing === undefined) {
         return {
@@ -2699,6 +2704,7 @@ async function routeRequest(
   }
   if (request.method === "POST" && path === "/api/admin/v1/provisions/default-model") {
     const body = z.object({
+      revision: z.number().int().nonnegative().optional(),
       providerId: z.string().trim().min(1).max(128).optional(),
       model: z.string().trim().min(1).max(200).optional(),
     }).strict().parse(await requestBody(request));
@@ -2706,6 +2712,7 @@ async function routeRequest(
       return jsonResponse(400, { code: "invalid_request", message: "providerId and model must be given together, or both omitted to clear." });
     }
     const result = await mutateProvisionsRoot(provisionsRoot, (current) => {
+      if (body.revision !== undefined && body.revision !== current.revision) return { status: 409 as const, failure: { code: "revision_conflict", message: "配置已变化，请重新读取。" } };
       try {
         return {
           status: 200 as const,
@@ -2759,13 +2766,25 @@ async function routeRequest(
     if (!("payload" in result)) return jsonResponse(result.status, result.failure);
     return jsonResponse(200, { ...presentProvisions(result.payload), modelSync: readPlatformModelSyncStatus(provisionsRoot) });
   }
+  const provisionProviderModels = path.match(/^\/api\/admin\/v1\/provisions\/providers\/([^/]+)\/(discover|sync)$/u);
+  if (provisionProviderModels !== null && request.method === "POST") {
+    const providerId = decodeURIComponent(provisionProviderModels[1]!);
+    const body = await requestBody(request);
+    if (provisionProviderModels[2] === "discover") z.object({}).strict().parse(body);
+    const result = provisionProviderModels[2] === "discover"
+      ? await previewPlatformProviderModels(provisionsRoot, providerId, () => admin.discoverProviderModels(providerId))
+      : await syncPlatformProviderModels(provisionsRoot, providerId, body);
+    return jsonResponse(result.status, result.body);
+  }
   const provisionProviderDelete = path.match(/^\/api\/admin\/v1\/provisions\/providers\/([^/]+)\/delete$/u);
   if (provisionProviderDelete !== null && request.method === "POST") {
     const providerId = decodeURIComponent(provisionProviderDelete[1]!);
-    const result = await mutateProvisionsRoot(provisionsRoot, (current) => ({
-      status: 200 as const,
-      payload: withoutProviderProvision(current, providerId),
-    }));
+    const body = z.object({ revision: z.number().int().nonnegative().optional() }).strict().parse(await requestBody(request));
+    const result = await mutateProvisionsRoot(provisionsRoot, (current) => {
+      if (body.revision !== undefined && current.revision !== body.revision) return { status: 409 as const, failure: { code: "revision_conflict" } };
+      if (!current.providers.some(p => p.providerId === providerId)) return { status: 404 as const, failure: { code: "not_found" } };
+      return { status: 200 as const, payload: withoutProviderProvision(current, providerId) };
+    });
     if (!("payload" in result)) return jsonResponse(result.status, result.failure);
     return jsonResponse(200, { ...presentProvisions(result.payload), modelSync: readPlatformModelSyncStatus(provisionsRoot) });
   }

@@ -1,5 +1,5 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
-import { button, el, note, status, tableScroll } from "../../ui/dom.ts";
+import { button, el, note, status, tableScroll, select, field } from "../../ui/dom.ts";
 import { createFeatureForm, type FeatureFormDefinition, type FormValues } from "../../ui/feature-form.ts";
 import { ApiError } from "../../core/errors.ts";
 
@@ -20,6 +20,8 @@ export function createProvisionsPage(ctx: FeatureContext): FeaturePage {
   let disposed = false, loading = false, acting = false, switching = false, loaded = false, locked = false;
   let loadEpoch = 0, actionEpoch = 0, editorEpoch = 0, revision = 0;
   let modelSync: {state:string;desiredRevision:string;appliedRevision:string|null;processAdoption?:{state:string}} | undefined;
+  let defaultModel: { providerId: string; model: string } | null = null;
+  const managed = () => !!modelSync && modelSync.state !== "unmanaged";
   let providers: Provider[] = [], channels: Channel[] = [], knowledge: Knowledge[] = [], users: User[] = [], groups: Group[] = [], form: ReturnType<typeof createFeatureForm> | undefined;
   const identity = ctx.session.user?.userId, operator = ctx.session.operator;
   function dispose() { disposed = true; loadEpoch++; actionEpoch++; clearForm(); providers = []; channels = []; knowledge = []; users = []; groups = []; node.replaceChildren(); }
@@ -40,7 +42,7 @@ export function createProvisionsPage(ctx: FeatureContext): FeaturePage {
   async function load() {
     if (!current()) return; const ticket = ++loadEpoch; loading = true;
     try {
-      const value = await ctx.request("/provisions") as { revision: number; providers: Provider[]; channels: Channel[]; knowledge?: Knowledge[]; modelSync?: {state:string;desiredRevision:string;appliedRevision:string|null;processAdoption?:{state:string}} };
+      const value = await ctx.request("/provisions") as { revision: number; providers: Provider[]; channels: Channel[]; knowledge?: Knowledge[]; defaultModel?: { providerId: string; model: string } | null; modelSync?: {state:string;desiredRevision:string;appliedRevision:string|null;processAdoption?:{state:string}} };
       if (!current() || ticket !== loadEpoch) return;
       if (!Array.isArray(value.providers) || !Array.isArray(value.channels)) throw new Error("Invalid response");
       const entries = Array.isArray(value.knowledge) ? value.knowledge : [];
@@ -50,6 +52,7 @@ export function createProvisionsPage(ctx: FeatureContext): FeaturePage {
       users = (Array.isArray(names[0]) ? names[0] : []) as User[]; groups = (Array.isArray(names[1]) ? names[1] : []) as Group[];
       knowledge = entries.map(k => ({ knowledgeId: k.knowledgeId, label: k.label, sourceAccountId: k.sourceAccountId, kbIds: [...k.kbIds], groupIds: [...k.groupIds], distributedAccounts: k.distributedAccounts ?? 0 }));
       revision = value.revision; modelSync = value.modelSync;
+      defaultModel = value.defaultModel ?? null;
       providers = value.providers.map(p => ({ providerId: p.providerId, label: p.label, baseUrl: p.baseUrl, apiFormat: p.apiFormat, apiKeyConfigured: p.apiKeyConfigured, models: [...p.models], sharedModels: [...p.sharedModels] }));
       channels = value.channels.map(c => ({ key: c.key, displayName: c.displayName, clientId: c.clientId, robotCode: c.robotCode, clientSecretConfigured: c.clientSecretConfigured }));
       loaded = true; locked = false; message.textContent = ""; render();
@@ -124,10 +127,12 @@ export function createProvisionsPage(ctx: FeatureContext): FeaturePage {
     } });
   }
   function shareForm(p: Provider) {
-    const epoch = editorEpoch;
-    open({ id: "provision-share", title: "授权分享 · " + p.providerId, fields: p.models.map((m, i) => ({ key: "model" + i, label: m, kind: "checkbox" })), initial: Object.fromEntries(p.models.map((m, i) => ["model" + i, p.sharedModels.includes(m)])), async submit(v) {
+    const epoch = editorEpoch, expectedRevision = revision;
+    open({ id: "provision-share", title: "模型授权 · " + p.label,
+      sections: { models: { title: "允许账号使用的模型", hint: "勾选即授权，取消勾选即收回。连接配置在设置页维护。", filterable: true } },
+      fields: p.models.map((m, i) => ({ key: "model" + i, label: m, kind: "checkbox", section: "models" })), initial: Object.fromEntries(p.models.map((m, i) => ["model" + i, p.sharedModels.includes(m)])), async submit(v) {
       const selected = p.models.filter((_m, i) => v["model" + i] === true);
-      await write("/provisions/providers/" + encodeURIComponent(p.providerId) + "/share", { models: selected }, `调整 ${p.providerId} 的授权分享为：${selected.join("、") || "无（收回全部分享）"}？账户租户将只能使用勾选的模型，取消勾选即收回。`, epoch);
+      await write("/provisions/providers/" + encodeURIComponent(p.providerId) + "/share", { models: selected, ...(managed() ? { revision: expectedRevision } : {}) }, `调整 ${p.providerId} 的模型授权为：${selected.join("、") || "无（收回全部授权）"}？账号将只能使用勾选的模型，取消勾选即收回。`, epoch);
     } });
     if (!p.models.length) editor.append(note("尚无登记模型；保存可收回全部分享。"));
   }
@@ -227,16 +232,39 @@ export function createProvisionsPage(ctx: FeatureContext): FeaturePage {
   }
   function render() {
     list.replaceChildren();
+    connectionAction.textContent = managed() ? "模型连接" : "添加平台供应商";
     const providersPanel = el("section", "panel"), providersTitle = el("div", "panel-title");
-    providersTitle.append(el("h2", "", "平台供应商"), el("span", "", "修订 " + revision + "；密钥仅显示配置状态。")); providersPanel.append(providersTitle);
+    providersTitle.append(el("h2", "", managed() ? "模型授权" : "平台供应商"), el("span", "", managed() ? "只管理账号能否使用这些模型。" : "修订 " + revision + "；密钥仅显示配置状态。")); providersPanel.append(providersTitle);
     if(modelSync && modelSync.state!=="unmanaged") providersPanel.append(note(modelSync.state==="applied" && modelSync.appliedRevision===modelSync.desiredRevision ? (modelSync.processAdoption?.state==="verified"?"模型配置已生效":"模型配置已发布，正在核对服务读取状态。") : "模型配置尚未生效，请重新读取核对。"));
-    const table = el("table", "agents-table fluid"), head = el("tr"); for (const label of ["供应商", "地址 / 格式", "凭据", "模型 / 分享", "操作"]) head.append(el("th", "", label)); table.append(head);
+    const table = el("table", managed() ? "agents-table fluid supply-model-grants" : "agents-table fluid"), head = el("tr"); for (const label of managed() ? ["供应商", "授权状态", "操作"] : ["供应商", "地址 / 格式", "凭据", "模型 / 分享", "操作"]) head.append(el("th", "", label)); table.append(head);
     for (const p of providers) {
       const id = p.providerId;
+      if (managed()) {
+        const row = el("tr"), name = el("td"), state = el("td"), actions = el("td");
+        name.append(el("strong", "", p.label), note(p.providerId, "mono"));
+        state.append(el("span", "provider-badge " + (p.sharedModels.length ? "ready" : ""), p.sharedModels.length ? `已授权 ${p.sharedModels.length} / ${p.models.length} 个模型` : "未授权"));
+        const manage = button("管理授权", () => openExisting("share", id)); manage.setAttribute("aria-label", "管理授权 " + p.label); actions.append(manage);
+        row.append(name, state, actions); table.append(row); continue;
+      }
       const row = el("tr"), actions = el("td"); actions.append(button("编辑平台供应商 " + id, () => openExisting("provider", id)), button("授权分享 " + id, () => openExisting("share", id)), button("删除平台供应商 " + id, () => { void remove("providers", id); }));
       row.append(el("td", "", p.label + " · " + p.providerId), el("td", "mono", p.baseUrl + " · " + p.apiFormat), el("td", "", p.apiKeyConfigured ? "API Key 已配置" : "未配置 API Key"), el("td", "", "登记：" + (p.models.join("、") || "无") + "；分享：" + (p.sharedModels.join("、") || "无")), actions); table.append(row);
     }
     providersPanel.append(tableScroll(table)); if (!providers.length) providersPanel.append(note("尚无平台供应商。"));
+    if (managed()) {
+      const choices: Array<[string, string]> = [["", "不指定默认模型"]];
+      for (const p of providers) for (const model of p.sharedModels) choices.push([JSON.stringify([p.providerId, model]), p.label + " / " + model]);
+      const picker = select("supply-default-model", choices, defaultModel ? JSON.stringify([defaultModel.providerId, defaultModel.model]) : "");
+      const defaults = el("div", "supply-default-model");
+      defaults.append(field("默认模型", picker, "新建 Agent 未指定模型时使用；只能选择已授权模型。"), button("保存默认模型", () => { void transition(async () => {
+        const epoch = editorEpoch, expectedRevision = revision; acting = true;
+        try {
+          const choice: string[] = picker.value ? JSON.parse(picker.value) : [];
+          await write("/provisions/default-model", { revision: expectedRevision, ...(choice.length ? { providerId: choice[0], model: choice[1] } : {}) }, "确认调整默认模型？", epoch);
+          guard(epoch); await load();
+        } catch (error) { if (current()) message.textContent = error instanceof ApiError ? error.message : "默认模型保存未确认，请重新读取。"; }
+        finally { acting = false; }
+      }); })); providersPanel.append(defaults);
+    }
     const channelsPanel = el("section", "panel"), channelsTitle = el("div", "panel-title");
     channelsTitle.append(el("h2", "", "平台钉钉渠道")); channelsPanel.append(channelsTitle);
     const channelsTable = el("table", "agents-table fluid"), titles = el("tr"); for (const label of ["渠道", "Client ID / Robot Code", "凭据", "操作"]) titles.append(el("th", "", label)); channelsTable.append(titles);
@@ -260,11 +288,15 @@ export function createProvisionsPage(ctx: FeatureContext): FeaturePage {
   async function refresh() { if (!current()) return; await transition(async () => { try { await load(); } catch { /* Read failure is shown locally. */ } }); }
   const titleWrap = el("div"), titleLine = el("div", "title-line");
   titleLine.append(el("h1", "", "平台分发"));
-  titleWrap.append(titleLine, note("平台级模型与钉钉渠道分发；仅授权分享的模型可供账户租户通过平台代理使用。个人凭据请在个人设置维护。"));
+  titleWrap.append(titleLine, note("选择允许账号使用的模型，管理渠道与知识库供给。"));
   header.append(titleWrap);
+  const connectionAction = button("添加平台供应商", () => {
+    if (!loaded || busy()) return;
+    if (managed()) { void transition(() => ctx.navigate("#config")); } else void transition(() => providerForm());
+  });
   if (ctx.session.operator) {
     const headActions = el("div", "buttons");
-    headActions.append(button("重新读取", () => { void refresh(); }), button("添加平台供应商", () => { if (loaded) void transition(() => providerForm()); }, "button primary"), button("添加平台渠道", () => { if (loaded) void transition(() => channelForm()); }), button("新增知识库供给", () => { if (loaded) void transition(() => knowledgeForm()); }));
+    headActions.append(button("重新读取", () => { void refresh(); }), connectionAction, button("添加平台渠道", () => { if (loaded) void transition(() => channelForm()); }), button("新增知识库供给", () => { if (loaded) void transition(() => knowledgeForm()); }));
     header.append(headActions);
     node.append(header, message, list, editor);
   } else node.append(header, note("仅平台操作者可管理平台分发。"));

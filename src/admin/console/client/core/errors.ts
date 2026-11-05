@@ -19,6 +19,9 @@ export function staleScope(): DOMException {
 const messages = Object.freeze({
   platform_models_managed_by_provisions: "请在平台模型供给中管理该配置。",
   platform_models_pending: "模型配置尚未生效，请重新读取核对。",
+  provider_discovery_failed: "无法读取上游模型列表，请检查地址、凭据及模型列表接口；现有模型未改变。",
+  provider_discovery_empty: "上游未返回可识别的模型；现有模型未改变，可手动添加。",
+  invalid_default_model: "默认模型不可用，请选择已授权的模型。",
   unauthorized: "登录已失效，请重新登录。",
   account_changed: "帐号已在其他窗口切换，请重新登录。",
   agent_delete_enabled: "请先停用 Agent，再删除。",

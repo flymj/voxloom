@@ -501,13 +501,13 @@ describe("正式设置页", () => {
     expect(() => h.button("导入模型 shared")).toThrow(); expect(() => h.button("发现模型 shared")).toThrow();
     expect(() => h.button("个人集成")).toThrow(); expect(h.calls.some(c => c.path === "/integrations")).toBe(false); h.dispose();
   });
-  test("managed platform models route provider creation to platform provisions", async () => {
-    const h = await harness(p => p === "/models" ? { ...catalog(), modelSync: { state: "applied", desiredRevision: "sha256:managed", appliedRevision: "sha256:managed" } } : undefined, true);
+  test("managed platform models expose the source editor instead of blocked legacy actions", async () => {
+    const h = await harness(p => p === "/models" ? { ...catalog(), modelSync: { state: "applied", desiredRevision: "sha256:managed", appliedRevision: "sha256:managed" } } : p === "/provisions" ? { revision: 1, providers: [] } : undefined, true);
     await h.page.refresh();
-    expect(h.page.node.textContent).toContain("模型供应商已由平台供给统一管理");
-    expect(() => h.button("添加供应商")).toThrow();
-    await click(h, "前往平台供给");
-    expect(h.navigations).toEqual(["#supply/offer"]);
+    expect(h.page.node.querySelector(".provider-workspace")).toBeTruthy();
+    await click(h, "添加供应商");
+    expect(h.document.body.textContent).toContain("上游地址");
+    expect(h.navigations).toEqual([]);
     expect(drawerOf(h)).toBeNull();
     expect(writes(h)).toHaveLength(0);
     h.dispose();

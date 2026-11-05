@@ -5,6 +5,21 @@ async function harness(extra?: (p: string, o: any) => unknown, operator = true) 
 async function click(h: any, text: string) { h.button(text).click(); await flush(); }
 const writes = (h: any) => h.calls.filter((c: any) => c.options?.method);
 describe("正式平台分发", () => {
+  test("managed supply only exposes model authorization and links connection editing to settings", async () => {
+    const h = await harness(() => ({ ...data(), modelSync: { state: "applied", desiredRevision: "r", appliedRevision: "r", processAdoption: { state: "verified" } } }));
+    await h.page.refresh();
+    expect(h.page.node.textContent).toContain("模型授权");
+    expect(h.page.node.textContent).not.toContain("https://platform.test");
+    expect(h.page.node.textContent).not.toContain("API Key");
+    expect(h.page.node.textContent).not.toContain("编辑平台供应商");
+    expect(h.page.node.textContent).not.toContain("删除平台供应商");
+    await click(h, "模型连接"); expect(h.navigations).toEqual(["#config"]);
+    await click(h, "管理授权");
+    expect(h.byId("provision-share-model0").checked).toBe(true);
+    h.byId("provision-share-model0").checked = false; h.byId("provision-share-model0").dispatch("change");
+    await click(h, "保存"); await click(h, "确认");
+    expect(writes(h).at(-1)).toMatchObject({ path: "/provisions/providers/platform/share", options: { body: { models: [], revision: 9 } } }); h.dispose();
+  });
   // Legacy account-ui:171,214: keyless endpoints remain valid provisioning
   // targets, and a missing optional key is not a degraded credential reference.
   test("keyless platform provider is not degraded and a label edit preserves its absent key", async () => {
