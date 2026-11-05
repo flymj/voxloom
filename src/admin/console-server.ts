@@ -12,7 +12,6 @@ import { PersonalTraceStore } from "../trace/trace-store.ts";
 import { FEATURE_DISABLED_MESSAGE, enabledFeatures, featureEnabled, type Feature } from "../config/features.ts";
 import { createMcpAuditSink } from "../mcp/audit-sink.ts";
 import { readPlatformModelReferences, readPlatformModelSyncStatus, syncPlatformModels } from "../config/platform-model-sync.ts";
-import { previewPlatformProviderModels, syncPlatformProviderModels } from "./platform-provider-models.ts";
 import { timingSafeEqual } from "node:crypto";
 import {
   chmodSync,
@@ -2772,8 +2771,8 @@ async function routeRequest(
     const body = await requestBody(request);
     if (provisionProviderModels[2] === "discover") z.object({}).strict().parse(body);
     const result = provisionProviderModels[2] === "discover"
-      ? await previewPlatformProviderModels(provisionsRoot, providerId, () => admin.discoverProviderModels(providerId))
-      : await syncPlatformProviderModels(provisionsRoot, providerId, body);
+      ? await admin.previewProviderSynchronization(provisionsRoot, providerId)
+      : await admin.applyProviderSynchronization(provisionsRoot, providerId, body);
     return jsonResponse(result.status, result.body);
   }
   const provisionProviderDelete = path.match(/^\/api\/admin\/v1\/provisions\/providers\/([^/]+)\/delete$/u);

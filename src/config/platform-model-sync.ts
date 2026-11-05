@@ -4,6 +4,7 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
+  lstatSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -18,6 +19,31 @@ import {
   type ModelReference,
 } from "./platform-model-plan.ts";
 import { readProvisionsRoot, type VoxLoomProvisions } from "./provisions.ts";
+import { tenantRegistryFile } from "../chat/directory.ts";
+import { resolvePaths } from "./paths.ts";
+import { readManagedModelBindings } from "../accounts/provision-connection.ts";
+import { Registry } from "../storage/registry.ts";
+
+function tenantRegistryPaths(root:string, initialize=false):string[]{
+  const path=join(root,"registry.sqlite");
+  if(!existsSync(path))return [];
+  const db=new Database(path,{readonly:true});
+  try{
+    if(!db.query("SELECT name FROM sqlite_master WHERE name='app_users'").get())return [];
+    return (db.query("SELECT user_id FROM app_users").all() as {user_id:string}[]).flatMap(row=>{
+      if(tenantRegistryFile(resolvePaths(root),row.user_id)===path)return [];
+      if(initialize && /^[a-f0-9-]{36}$/u.test(row.user_id)){
+        const users=join(root,"users"),tenant=join(users,row.user_id),candidate=join(tenant,"registry.sqlite");
+        if(!existsSync(candidate)){
+          for(const directory of [users,tenant])if(existsSync(directory)&&lstatSync(directory).isSymbolicLink())throw Error("platform_model_tenant_path_unsafe");
+          Registry.open(candidate).close();
+        }
+      }
+      const file=tenantRegistryFile(resolvePaths(root),row.user_id);
+      return file && file!==path ? [file] : [];
+    });
+  }finally{db.close();}
+}
 export type RuntimeConfigDispatch = (
   method: string,
   params?: Record<string, unknown>,
@@ -174,17 +200,25 @@ export async function withPlatformModelLock<T>(
 export async function acquirePlatformReferenceFence(
   root: string,
 ): Promise<() => void> {
+  const releases: Array<() => void> = [];
+  try {
+  const registryPath=join(root,"registry.sqlite");
+  if(existsSync(registryPath))releases.push(await acquireSqliteLease(registryPath));
   const paths = [
-    join(root, "registry.sqlite"),
     join(root, "runtime/coding/coding.sqlite3"),
   ];
+  for(const registry of tenantRegistryPaths(root,true)){
+    paths.push(registry);
+    const tenantRoot=join(registry,"..");
+    paths.push(join(tenantRoot,"runtime/coding/coding.sqlite3"));
+    const workspaces=join(tenantRoot,"workspaces");
+    if(existsSync(workspaces))for(const entry of readdirSync(workspaces,{withFileTypes:true}))if(entry.isDirectory())paths.push(join(workspaces,entry.name,"workspace.sqlite"));
+  }
   const workspaces = join(root, "workspaces");
   if (existsSync(workspaces))
     for (const entry of readdirSync(workspaces, { withFileTypes: true }))
       if (entry.isDirectory())
         paths.push(join(workspaces, entry.name, "workspace.sqlite"));
-  const releases: Array<() => void> = [];
-  try {
     for (const path of paths.filter(existsSync).sort())
       releases.push(await acquireSqliteLease(path));
   } catch (error) {
@@ -218,11 +252,24 @@ export function readPlatformModelReferences(root: string): ModelReference[] {
           )
           .all() as Record<string, string>[]) {
           for (const modelId of [
-            Number(r.enabled) === 1 && (!kind || r.kind === "local") ? r.model_id : null,
-            Number(r.enabled) === 1 ? r.memory_model_id : null,
+            (!kind || r.kind === "local") && r.model_id !== "platform:default" ? r.model_id : null,
+            r.memory_model_id,
             r.backup_model_id,
           ])
             if (modelId) refs.push({ modelId, kind: "agent", id: r.agent_id! });
+          if(r.model_id==="platform:default" && r.backup_model_id)refs.push({modelId:r.backup_model_id,kind:"agent",id:r.agent_id!,defaultFollowerBackup:true});
+        }
+      }
+      if(table("installations") && table("agent_revisions")) {
+        const cols = db.query("PRAGMA table_info(installations)").all() as {name:string}[];
+        if(cols.some(c=>c.name==="pinned_agent_revision")) {
+          const revisions=db.query("SELECT i.installation_id,r.* FROM installations i JOIN agent_revisions r ON r.agent_id=i.agent_id AND r.revision=i.pinned_agent_revision WHERE i.agent_revision_policy='pinned'").all() as Record<string,unknown>[];
+          for(const revision of revisions)for(const field of ["model_id","memory_model_id","backup_model_id"]){
+            if(field==="model_id" && revision.kind!==undefined && revision.kind!=="local")continue;
+            const modelId=revision[field];
+            if(typeof modelId==="string" && modelId!=="platform:default")refs.push({modelId,kind:"pinned_agent_revision",id:String(revision.installation_id)});
+            if(field==="backup_model_id" && typeof modelId==="string" && revision.model_id==="platform:default")refs.push({modelId,kind:"pinned_agent_revision",id:String(revision.installation_id),defaultFollowerBackup:true});
+          }
         }
       }
     } finally {
@@ -247,6 +294,7 @@ export function readPlatformModelReferences(root: string): ModelReference[] {
             .all() as { task_id: string; agent_snapshot_json: string }[]) {
             const snapshot = JSON.parse(r.agent_snapshot_json);
             if (typeof snapshot.backupModelId === "string") refs.push({ modelId: snapshot.backupModelId, kind: "queued_attempt", id: r.task_id });
+            if (typeof snapshot.memoryModelId === "string") refs.push({ modelId: snapshot.memoryModelId, kind: "queued_attempt", id: r.task_id });
             if (!snapshot.modelId)
               throw Error("platform_model_reference_missing");
             refs.push({
@@ -297,6 +345,7 @@ export function readPlatformModelReferences(root: string): ModelReference[] {
               kind: "session",
               id: r.session_id,
             });
+          if(s.default_model_id && s.owner!=="local-single-user")refs.push({modelId:s.default_model_id,kind:"queued_attempt",id:`session-owner:${r.session_id}`});
         }
       if (
         db
@@ -326,8 +375,45 @@ export function readPlatformModelReferences(root: string): ModelReference[] {
           }
         }
       }
+      if(db.query("SELECT name FROM sqlite_master WHERE name='journal_projections'").get()){
+        for(const row of db.query("SELECT kind,entity_id,payload FROM journal_projections WHERE kind IN ('session_loop','session_loop_v2')").all() as {kind:string;entity_id:string;payload:string}[]){
+          const loop=JSON.parse(row.payload), status=loop.status??loop.state?.status;
+          if(!["active","paused"].includes(status) && !(row.kind==="session_loop_v2"&&status==="failed"))continue;
+          const template=loop.run_template;
+          const ids=[template?.request?.model_id,template?.request?.backup_model_id,template?.model_id];
+          // V2 retains host execution selections only in memory. Its owning host must stop
+          // or rebuild the Loop before a catalog removal can safely change its defaults.
+          if(row.kind==="session_loop_v2"){
+            const config=JSON.parse(readFileSync(join(root,"runtime/runtime-models.json"),"utf8"));
+            ids.push(...Object.keys(config.catalog??{}));
+          }
+          for(const modelId of new Set(ids))if(typeof modelId==="string"&&modelId)refs.push({modelId,kind:"queued_attempt",id:row.entity_id});
+        }
+      }
     } finally {
       db.close();
+    }
+  }
+  const tenantPaths=tenantRegistryPaths(root);
+  if(tenantPaths.length && existsSync(join(root,"runtime/runtime-models.json"))){
+    const source=readProvisionsRoot(root);
+    const config=JSON.parse(readFileSync(join(root,"runtime/runtime-models.json"),"utf8"));
+    const catalog=config.catalog??{};
+    for(const path of tenantPaths){
+      const tenantRoot=join(path,".."),managed=readManagedModelBindings(tenantRoot);
+      const aliases=new Map<string,string>();
+      for(const entry of managed){
+        const binding=Object.keys(catalog).find(key=>catalog[key].provider===entry.providerId&&(catalog[key].model??catalog[key].upstream_model)===entry.upstreamModel);
+        if(binding)aliases.set(entry.modelId,binding);
+      }
+      for(const ref of readPlatformModelReferences(tenantRoot)){
+        const mapped=aliases.get(ref.modelId);
+        if(!mapped)continue;
+        const entry=catalog[mapped];
+        if(entry && source.providers.some(p=>p.providerId===entry.provider&&p.models.includes(entry.model??entry.upstream_model)))refs.push({modelId:mapped,kind:"tenant_agent",id:`${tenantRoot.split("/").pop()}/${ref.kind}/${ref.id}`,...(ref.defaultFollowerBackup?{defaultFollowerBackup:true}:{})});
+      }
+      // A platform:default follower has no fixed model binding. The reviewed
+      // global-default selection moves it without editing its owner definition.
     }
   }
   return refs;
@@ -410,7 +496,14 @@ export function validatePlatformModelMutation(
   payload: VoxLoomProvisions,
   references: ModelReference[],
 ) {
+  validatePlatformDefaultBackupSelection(root,payload,references);
   if (readState(root)) build(root, payload, references);
+}
+export function validatePlatformDefaultBackupSelection(root:string,payload:VoxLoomProvisions,references:ModelReference[]){
+  if(payload.defaultModel===null)return;
+  const catalog=JSON.parse(readFileSync(join(root,"runtime/runtime-models.json"),"utf8")).catalog??{};
+  const selection=payload.defaultModel;
+  if(references.some(ref=>ref.defaultFollowerBackup&&catalog[ref.modelId]?.provider===selection.providerId&&(catalog[ref.modelId]?.model??catalog[ref.modelId]?.upstream_model)===selection.model))throw Error("platform_default_backup_collision");
 }
 export const localPlatformRuntimeConfig =
   (root: string): RuntimeConfigDispatch =>

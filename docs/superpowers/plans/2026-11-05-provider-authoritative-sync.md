@@ -19,7 +19,7 @@
 
 **Files:** `src/admin/platform-provider-models.ts`, a focused provider replacement helper, `src/admin/admin-service.ts`, `src/admin/console-server.ts`, relevant model reference helper, `tests/platform-provisions-api.test.ts` and a dedicated replacement test file.
 
-**Interfaces:** `previewPlatformProviderModels` returns existing provider/revision/models/missingModels plus `syncToken` and `usages: Array<{modelId,upstreamModel,agents:Array<{agentId,displayName,fields:string[]}>}>`. Apply accepts `{revision,models,syncToken,replacements:Array<{fromModelId,toModelId}>}`. The token binds upstream and affected reference state. Existing manual add/delete requests without a token retain their explicit behavior.
+**Interfaces:** `previewPlatformProviderModels` returns existing provider/revision/models/missingModels plus `syncToken` and `usages: Array<{modelId,upstreamModel,globalDefault?,needsDefaultReplacement?,agents:Array<{agentId,displayName,fields:string[]}>}>`. Apply accepts `{revision,models,syncToken,replacements:Array<{fromModelId,toModelId,agentId?:string}>}`. Scoped choices replace that Agent's explicit fields; unscoped choices cover session/platform defaults. The token binds upstream and affected reference state. Existing manual add/delete requests without a token retain their explicit behavior.
 
 - [ ] RED: exercise an old primary, backup and memory reference; applying without a selection is rejected without writes, applying an explicit surviving selection updates references and deletes the old source and Runtime catalog entry.
 - [ ] RED: stale Agent revisions, invalid/deleted replacement, primary/backup alias collision, active Run reference, disabled Agent and failed discovery leave the catalog intact.

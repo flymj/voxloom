@@ -384,10 +384,11 @@ export async function mutateProvisionsRoot<T>(
   root: string,
   mutate: (current: VoxLoomProvisions) => ProvisionMutation<T>,
   references?: import("./platform-model-plan.ts").ModelReference[],
+  options?: { locked?: boolean },
 ): Promise<ProvisionMutation<T | { code: string; references: import("./platform-model-plan.ts").ModelReference[] }>> {
   const sync = await import("./platform-model-sync.ts");
   if (sync.readPlatformModelSyncStatus(root).state === "unmanaged") return mutateProvisionsRootUncoordinated(root, mutate);
-  return sync.withPlatformModelLock(root, async () => {
+  const operation = async () => {
     if (existsSync(join(root,"runtime/platform-model-migration.pending.json"))) throw new Error("platform_models_pending");
     let release:()=>void=()=>{};
     let refs:import("./platform-model-plan.ts").ModelReference[]=[];
@@ -397,13 +398,14 @@ export async function mutateProvisionsRoot<T>(
       refs=[...(references??[]),...sync.readPlatformModelReferences(root)];
       const change=mutate(current);
       if("payload" in change)try{sync.validatePlatformModelMutation(root,change.payload,refs);}
-      catch{return {status:409,failure:{code:"platform_model_in_use",references:refs}};}
+      catch(error){return {status:409,failure:{code:error instanceof Error&&error.message==="platform_default_backup_collision"?"platform_default_backup_collision":"platform_model_in_use",references:refs}};}
       return change;
     });
     if("payload" in result)await sync.syncPlatformModels({root,references:refs,locked:true,fenced:true});
     return result;
     }finally{release();}
-  });
+  };
+  return options?.locked ? operation() : sync.withPlatformModelLock(root, operation);
 }
 
 export function isSharedProvider(provider: ProviderProvision | SharedProviderProvision): boolean {

@@ -4,8 +4,9 @@ import type { VoxLoomProvisions } from "./provisions.ts";
 
 export interface ModelReference {
   modelId: string;
-  kind: "agent" | "queued_attempt" | "session";
+  kind: "agent" | "queued_attempt" | "session" | "pinned_agent_revision" | "tenant_agent";
   id: string;
+  defaultFollowerBackup?: boolean;
 }
 export interface PlatformModelBinding {
   modelId: string;

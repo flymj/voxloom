@@ -5,6 +5,7 @@ const provision = () => ({ revision: 3, providers: [
   { providerId: "alpha", label: "Alpha", baseUrl: "https://alpha.test/v1", apiFormat: "openai", apiKeyConfigured: true, models: ["old"], sharedModels: ["old"] },
   { providerId: "beta", label: "Beta", baseUrl: "https://beta.test/v1", apiFormat: "anthropic", apiKeyConfigured: false, models: ["other"], sharedModels: [] },
 ] });
+const discovery = (extra: object = {}) => ({ providerId: "alpha", revision: 3, models: ["new"], missingModels: ["old"], syncToken: "a".repeat(64), usages: [], ...extra });
 async function harness(extra?: (p: string, o: any) => unknown) {
   return featureHarness("./features/settings/platform-models.ts", "createPlatformModelsPanel", async (p, o) => {
     const value = extra?.(p, o); if (value !== undefined) return value;
@@ -24,14 +25,111 @@ test("provider sidebar filters model detail without repeating provider action na
   expect(h.page.node.querySelector(".provider-detail")!.textContent).not.toContain("old");
   expect(h.page.node.textContent).not.toContain("刷新模型列表"); h.dispose();
 });
-test("model synchronization previews before applying through provisions and keeps missing models", async () => {
-  const h = await harness(p => p.endsWith("/discover") ? { providerId: "alpha", revision: 3, models: ["new"], missingModels: ["old"] } : undefined);
+test("model synchronization previews upstream-missing models as removals before applying", async () => {
+  const h = await harness(p => p.endsWith("/discover") ? discovery() : undefined);
   await h.page.refresh(); await click(h, "同步模型");
   expect(h.page.node.textContent).toContain("同步预览");
   expect(h.calls.filter(c => c.path.endsWith("/sync"))).toHaveLength(0);
   await click(h, "应用同步"); await click(h, "确认");
-  expect(h.calls.find(c => c.path.endsWith("/sync"))).toMatchObject({ path: "/provisions/providers/alpha/sync", options: { body: { revision: 3, models: ["old", "new"] } } });
+  expect(h.page.node.textContent).not.toContain("保留旧模型");
+  expect(h.calls.find(c => c.path.endsWith("/sync"))).toMatchObject({ path: "/provisions/providers/alpha/sync", options: { body: { revision: 3, models: ["new"], syncToken: "a".repeat(64), replacements: [] } } });
   expect(h.calls.some(c => c.path.startsWith("/models/providers"))).toBe(false); h.dispose();
+});
+
+test("sync requires an explicit surviving replacement and shows affected Agent roles", async () => {
+  const h = await harness(p => p.endsWith("/discover") ? discovery({ usages: [{ modelId: "alpha:old", upstreamModel: "old", agents: [{ agentId: "agent-a", displayName: "Holmes", fields: ["modelId", "memoryModelId"], modelId: "alpha:old", backupModelId: null }] }] })
+    : p === "/models" ? { catalog: { "alpha:old": { provider: "alpha", model: "old" }, "beta:other": { provider: "beta", upstream_model: "other", label: "Other model" } } } : undefined);
+  await h.page.refresh(); await click(h, "同步模型");
+  expect(h.page.node.textContent).toContain("Holmes");
+  expect(h.page.node.textContent).toContain("主模型");
+  expect(h.page.node.textContent).toContain("记忆模型");
+  expect(h.button("应用同步").disabled).toBe(true);
+  const selector = h.byId("sync-replacement-0");
+  expect(selector.children.some(option => option.value === "alpha:old")).toBe(false);
+  expect(selector.children.some(option => option.value === "beta:other")).toBe(true);
+  h.input("sync-replacement-0", "beta:other", "change");
+  expect(h.button("应用同步").disabled).toBe(false);
+  await click(h, "应用同步");
+  expect(h.document.body.textContent).toContain("beta:other");
+  await click(h, "确认");
+  expect(h.calls.find(c => c.path.endsWith("/sync"))?.options.body).toMatchObject({ models: ["new"], replacements: [{ fromModelId: "alpha:old", toModelId: "beta:other", agentId: "agent-a" }] });
+  h.dispose();
+});
+
+test("cancelled replacement preview writes nothing", async () => {
+  const h = await harness(p => p.endsWith("/discover") ? discovery() : undefined);
+  await h.page.refresh(); await click(h, "同步模型"); await click(h, "取消同步");
+  expect(h.calls.some(c => c.path.endsWith("/sync"))).toBe(false); h.dispose();
+});
+
+test("default model replacement only offers shared models and active references block removal", async () => {
+  const state = provision(); state.providers[1]!.models.push("shared"); state.providers[1]!.sharedModels.push("shared");
+  const h = await harness(p => p === "/provisions" ? state : p.endsWith("/discover") ? discovery({
+    usages: [{ modelId: "alpha:old", upstreamModel: "old", globalDefault: true, needsDefaultReplacement: true, agents: [] }],
+    blockers: [{ modelId: "alpha:old", upstreamModel: "old", kind: "queued_attempt", id: "running-task" }],
+  }) : p === "/models" ? { catalog: { "beta:other": { provider: "beta", model: "other" }, "beta:shared": { provider: "beta", model: "shared" } } } : undefined);
+  await h.page.refresh(); await click(h, "同步模型");
+  const options = h.byId("sync-replacement-0").children;
+  expect(options.some(option => option.value === "beta:other")).toBe(false);
+  expect(options.some(option => option.value === "beta:shared")).toBe(true);
+  h.input("sync-replacement-0", "beta:shared", "change");
+  expect(h.button("应用同步").disabled).toBe(true);
+  expect(h.page.node.textContent).toContain("running-task");
+  expect(h.page.node.textContent).toContain("平台默认模型");
+  h.dispose();
+});
+
+test("Agents sharing a removed model can choose independent replacements", async () => {
+  const state = provision(); state.providers[1]!.models.push("extra");
+  const h = await harness(p => p === "/provisions" ? state : p.endsWith("/discover") ? discovery({ usages: [{ modelId: "alpha:old", upstreamModel: "old", agents: [
+    { agentId: "a", displayName: "Main", fields: ["modelId"], modelId: "alpha:old", backupModelId: null }, { agentId: "b", displayName: "Backup", fields: ["backupModelId"], modelId: "beta:other", backupModelId: "alpha:old" },
+  ] }] }) : p === "/models" ? { catalog: { "beta:other": { provider: "beta", model: "other" }, "beta:extra": { provider: "beta", model: "extra" } } } : undefined);
+  await h.page.refresh(); await click(h, "同步模型");
+  h.input("sync-replacement-0", "beta:other", "change");
+  expect(h.button("应用同步").disabled).toBe(true);
+  h.input("sync-replacement-1", "beta:extra", "change");
+  await click(h, "应用同步"); await click(h, "确认");
+  expect(h.calls.find(c => c.path.endsWith("/sync"))?.options.body.replacements).toEqual([
+    { fromModelId: "alpha:old", toModelId: "beta:other", agentId: "a" }, { fromModelId: "alpha:old", toModelId: "beta:extra", agentId: "b" },
+  ]); h.dispose();
+});
+
+test("other account references explain ownership and cannot be bypassed by selecting a replacement", async () => {
+  const h = await harness(p => p.endsWith("/discover") ? discovery({ blockers: [{ modelId: "alpha:old", upstreamModel: "old", kind: "tenant_agent", id: "other-account/agent/a" }] }) : undefined);
+  await h.page.refresh(); await click(h, "同步模型");
+  expect(h.page.node.textContent).toContain("所属账号");
+  expect(h.button("应用同步").disabled).toBe(true);
+  expect(h.calls.some(c => c.path.endsWith("/sync"))).toBe(false); h.dispose();
+});
+
+test("same-upstream aliases cannot become both the new primary and backup", async () => {
+  const state = provision(); state.providers[0]!.models = ["main", "spare"]; state.providers[0]!.sharedModels = []; state.providers[1]!.models.push("extra");
+  const agent = { agentId: "a", displayName: "Holmes", modelId: "alpha:main", backupModelId: "alpha:spare" };
+  const h = await harness(p => p === "/provisions" ? state : p.endsWith("/discover") ? discovery({ missingModels: ["main", "spare"], usages: [
+    { modelId: "alpha:main", upstreamModel: "main", agents: [{ ...agent, fields: ["modelId"] }] },
+    { modelId: "alpha:spare", upstreamModel: "spare", agents: [{ ...agent, fields: ["backupModelId"] }] },
+  ] }) : p === "/models" ? { catalog: { "beta:other": { provider: "beta", model: "other" }, "beta:alias": { provider: "beta", model: "other" }, "beta:extra": { provider: "beta", model: "extra" } } } : undefined);
+  await h.page.refresh(); await click(h, "同步模型");
+  h.input("sync-replacement-0", "beta:other", "change"); h.input("sync-replacement-1", "beta:alias", "change");
+  expect(h.button("应用同步").disabled).toBe(true);
+  expect(h.page.node.textContent).toContain("主模型与备用模型不能相同");
+  h.input("sync-replacement-1", "beta:extra", "change");
+  expect(h.button("应用同步").disabled).toBe(false); h.dispose();
+});
+
+test("replacement cannot collide with the unaffected backup", async () => {
+  const h = await harness(p => p.endsWith("/discover") ? discovery({ usages: [{ modelId: "alpha:old", upstreamModel: "old", agents: [
+    { agentId: "a", displayName: "Holmes", fields: ["modelId"], modelId: "alpha:old", backupModelId: "beta:other" },
+  ] }] }) : p === "/models" ? { catalog: { "beta:other": { provider: "beta", model: "other" } } } : undefined);
+  await h.page.refresh(); await click(h, "同步模型"); h.input("sync-replacement-0", "beta:other", "change");
+  expect(h.button("应用同步").disabled).toBe(true); h.dispose();
+});
+
+test("a default follower conflict explains how to resolve the backup collision", async () => {
+  let h!: Awaited<ReturnType<typeof harness>>;
+  h = await harness(p => p.endsWith("/discover") ? discovery() : p.endsWith("/sync") ? Promise.reject(new h.window.testApiError(409, "platform_default_backup_collision", "")) : undefined);
+  await h.page.refresh(); await click(h, "同步模型"); await click(h, "应用同步"); await click(h, "确认");
+  expect(h.page.node.textContent).toContain("默认模型与已有备用模型冲突"); h.dispose();
 });
 test("provider deletion uses provisions and displays blocking references", async () => {
   let h!: Awaited<ReturnType<typeof harness>>;
@@ -44,7 +142,7 @@ test("provider deletion uses provisions and displays blocking references", async
 test("late discovery cannot recreate a disposed preview", async () => {
   const gate = deferred(); const h = await harness(p => p.endsWith("/discover") ? gate.promise : undefined);
   await h.page.refresh(); await click(h, "同步模型"); h.dispose();
-  gate.resolve({ providerId: "alpha", revision: 3, models: ["new"], missingModels: ["old"] }); await flush();
+  gate.resolve(discovery()); await flush();
   expect(h.page.node.textContent).toBe("");
 });
 
