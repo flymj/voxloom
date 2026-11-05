@@ -59,8 +59,8 @@ export function projectTwinCard(input: TwinCardProjectionInput): TwinCardSnapsho
       }
     }
   }
-  const [head, ...tail] = trace;
-  let content = renderTrace(head, tail.slice(-(MAX_TRACE_LINES - 1)));
+  const head = trace[0] ?? TRACE_HEADER;
+  let content = renderTrace(head, trace.slice(1).slice(-(MAX_TRACE_LINES - 1)));
   while (Buffer.byteLength(content, "utf8") > MAX_BYTES) content = content.slice(0, -1);
   return { title: "思考中", content, flowStatus, lastSeq };
 }
