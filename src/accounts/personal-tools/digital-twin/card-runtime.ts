@@ -93,23 +93,38 @@ export function cardAwareSender(deps: {
   text: { send(identity: TwinIdentity, input: TwinSendInput, signal: AbortSignal): Promise<TwinSendReceipt> };
   draftFor(idempotencyKey: string): { taskId: string } | null;
   now?: () => number;
+  retry?: { attempts?: number; delayMs?: number; sleep?: (ms: number) => Promise<void> };
 }): { send(identity: TwinIdentity, input: TwinSendInput, signal: AbortSignal): Promise<TwinSendReceipt> } {
   const now = clock(deps);
+  const attempts = Math.max(1, Math.min(3, deps.retry?.attempts ?? 3));
+  const delay = deps.retry?.delayMs ?? 400;
+  const sleep = deps.retry?.sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
+  const transient = (reason: string) => reason === "twin_card_unavailable" || reason === "CONFLICT" || reason === "twin_dws_busy" || reason === "UNAVAILABLE";
   return { send: async (identity, input, signal) => {
     const draft = deps.draftFor(input.idempotencyKey);
     if (draft !== null) {
       const card = deps.cards.forTask(draft.taskId);
       if (card?.state === "active" && card.bizId !== null) {
-        try {
-          const updated = await deps.port.updateCard(identity, { twinId: card.twinId, conversationId: input.conversationId, triggerMessageId: input.replyToMessageId, idempotencyKey: input.idempotencyKey, bizId: card.bizId, content: input.text, flowStatus: 3 }, signal);
-          if (updated.status === "updated") {
-            deps.cards.finish(card.taskId, "final", null, now());
-            return { status: "sent" as const };
-          }
-          deps.cards.fallback(card.taskId, updated.reason, now());
-        } catch {
-          deps.cards.fallback(card.taskId, "card_update_unconfirmed", now());
+        let reason = "card_update_unconfirmed";
+        for (let attempt = 1; attempt <= attempts; attempt++) {
+          try {
+            const updated = await deps.port.updateCard(identity, { twinId: card.twinId, conversationId: input.conversationId, triggerMessageId: input.replyToMessageId, idempotencyKey: input.idempotencyKey, bizId: card.bizId, content: input.text, flowStatus: 3 }, signal);
+            if (updated.status === "updated") {
+              deps.cards.finish(card.taskId, "final", null, now());
+              return { status: "sent" as const };
+            }
+            reason = updated.reason;
+            // An unconfirmed update already may have applied; retrying could double-apply.
+            if (updated.status === "unknown") break;
+          } catch { reason = "card_update_unconfirmed"; break; }
+          if (attempt < attempts && transient(reason)) await sleep(delay * attempt);
+          else break;
         }
+        deps.cards.fallback(card.taskId, reason, now());
+        // Stop the original card's activity even when the answer must go out as text.
+        try {
+          await deps.port.updateCard(identity, { twinId: card.twinId, conversationId: card.conversationId, triggerMessageId: card.triggerMessageId, idempotencyKey: `card:${card.taskId}`, bizId: card.bizId, content: "本次回复已通过文字消息发送。", flowStatus: 3 }, signal);
+        } catch { /* The text reply below is still the fallback. */ }
       }
     }
     return deps.text.send(identity, input, signal);

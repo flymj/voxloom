@@ -28,7 +28,7 @@ case "$*" in
 *' event consume --help') echo 'Usage: dws event consume --flatten --group' ;;
 *' event stop --help') echo 'Usage: dws event stop [subscribe_id] --yes' ;;
 *' chat +messages-send-card --group room --content hello --flow-status 1 -f json --yes') echo '{"ok":true,"bizId":"transformer_card_test","updateAccepted":true}' ;;
-*' chat +messages-update-card --biz-id transformer_card_test --content done --flow-status 3 -f json --yes') echo '{"success":true}' ;;
+*'messages-update-card'*'--yes'*) echo '{"success":true}' ;;
 *'messages-send-card'*|*'messages-update-card'*) exit 9 ;;
 *) exit 8 ;;
 esac
@@ -60,7 +60,7 @@ test('the host, not the caller, adds the card confirmation and profile', async (
     try {
       const created = await port.createCard(identity, { twinId: twin.id, conversationId: 'room', triggerMessageId: 'trigger', idempotencyKey: 'card:1', content: 'hello', flowStatus: 1 }, new AbortController().signal);
       expect(created).toEqual({ status: 'created', bizId: 'transformer_card_test' });
-      const updated = await port.updateCard(identity, { twinId: twin.id, conversationId: 'room', triggerMessageId: 'trigger', idempotencyKey: 'card:1', bizId: 'transformer_card_test', content: 'done', flowStatus: 3 }, new AbortController().signal);
+      const updated = await port.updateCard(identity, { twinId: twin.id, conversationId: 'room', triggerMessageId: 'trigger', idempotencyKey: 'card:1', bizId: 'transformer_card_test', content: 'line one\nline two', flowStatus: 3 }, new AbortController().signal);
       expect(updated).toEqual({ status: 'updated' });
     } finally { await managed.host.shutdown(); }
   } finally {

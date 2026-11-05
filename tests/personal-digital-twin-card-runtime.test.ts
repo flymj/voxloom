@@ -108,6 +108,20 @@ test('a final answer replaces the trace on the same card without a text reply', 
   } finally { cards.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
+test('a transient claim failure is retried before any text fallback', async () => {
+  const { root, cards } = freshStore(); let attempts = 0, sent = 0;
+  const port = new Port(undefined, () => { attempts++; return attempts === 1 ? { status: 'failed', reason: 'twin_card_unavailable' } : { status: 'updated' }; });
+  const text = { send: async (): Promise<TwinSendReceipt> => { sent++; return { status: 'sent' }; } };
+  try {
+    await ensureTwinCard({ cards, port, identity, now: () => 1 }, accepted);
+    const receipt = await cardAwareSender({ cards, port, text, draftFor: () => ({ taskId: 'task-1' }), retry: { attempts: 3, delayMs: 0, sleep: async () => {} } }).send(identity, { conversationId: 'room', replyToMessageId: 'trigger', expectedSenderId: 'self', text: '最终答案', idempotencyKey: 'd1' }, new AbortController().signal);
+    expect(receipt.status).toBe('sent');
+    expect(attempts).toBe(2);
+    expect(sent).toBe(0);
+    expect(cards.forTask('task-1')).toMatchObject({ state: 'final' });
+  } finally { cards.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
 test('a failed or thrown card update falls back to exactly one text reply', async () => {
   const { root, cards } = freshStore();
   const inputs: string[] = [];
@@ -119,6 +133,7 @@ test('a failed or thrown card update falls back to exactly one text reply', asyn
     expect(first.status).toBe('sent');
     expect(inputs).toEqual(['答案一']);
     expect(cards.forTask('task-1')).toMatchObject({ state: 'fallback', reason: 'card_update_failed' });
+    expect(rejected.updates.map(update => update.content)).toEqual(['答案一', '本次回复已通过文字消息发送。']);
     await ensureTwinCard({ cards, port: rejected, identity, now: () => 5 }, accepted);
     expect(rejected.creates).toHaveLength(1);
     const thrown = new Port(() => ({ status: 'created', bizId: 'biz-2' }), () => { throw Error('network'); });
