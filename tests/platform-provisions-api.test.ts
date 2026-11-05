@@ -9,6 +9,7 @@ import {
   emptyProvisions,
   writeProvisionsRoot,
   withProviderProvision,
+  readProvisionsRoot,
 } from "../src/config/provisions.ts";
 import {
   enablePlatformModelProjection,
@@ -18,6 +19,50 @@ import { Database } from "bun:sqlite";
 const cleanups: Array<() => unknown> = [];
 afterEach(async () => {
   for (const f of cleanups.splice(0).reverse()) await f();
+});
+
+test("managed provider discovery previews and revision-checked sync preserves sharing", async () => {
+  const root = mkdtempSync(join(tmpdir(), "provider-sync-api-"));
+  cleanups.push(() => removeAccountTestRoot(root));
+  writeProvisionsRoot(root, withProviderProvision(emptyProvisions(), {
+    providerId: "p", label: "P", baseUrl: "https://private.invalid", apiKey: "private-key",
+    apiFormat: "openai", models: ["old", "shared"], sharedModels: ["shared"],
+  }));
+  enablePlatformModelProjection(root, { providers: {}, catalog: {} });
+  await syncPlatformModels({ root, references: [] });
+  let unavailable = false;
+  const host = await startAdminConsole({ paths: resolvePaths(root), port: 0, token: "test-console-token",
+    runtimeConfig: async (method) => {
+      if (method === "runtime.config.discover_provider_models") {
+        if (unavailable) throw new Error("upstream private-key failure");
+        return { provider_id: "p", models: [{ upstream_model: "shared", label: "Shared" }, { upstream_model: "new", label: "New" }] };
+      }
+      return { config: {} };
+    },
+  });
+  cleanups.push(host.stop);
+  const headers = { origin: host.origin, authorization: "Bearer test-console-token", "content-type": "application/json" };
+  const post = (action: string, body: object) => fetch(host.origin + "/api/admin/v1/provisions/providers/p/" + action, { method: "POST", headers, body: JSON.stringify(body) });
+  const revision = readProvisionsRoot(root).revision;
+  const preview = await post("discover", {});
+  expect(preview.status).toBe(200);
+  expect(await preview.json()).toMatchObject({ providerId: "p", revision, models: ["shared", "new"], missingModels: ["old"] });
+  expect(readProvisionsRoot(root).providers[0]!.models).toEqual(["old", "shared"]);
+  const stale = await post("sync", { revision: revision - 1, models: ["new"] });
+  expect(stale.status).toBe(409);
+  expect(await stale.json()).toMatchObject({ code: "revision_conflict" });
+  const synced = await post("sync", { revision, models: ["old", "shared", "new"] });
+  expect(synced.status).toBe(200);
+  expect(JSON.stringify(await synced.json())).not.toContain("private-key");
+  expect(readProvisionsRoot(root).providers[0]).toMatchObject({ models: ["old", "shared", "new"], sharedModels: ["shared"], apiKey: "private-key" });
+  unavailable = true;
+  const failed = await post("discover", {});
+  expect(failed.status).toBe(502);
+  expect(JSON.stringify(await failed.json())).not.toContain("private-key");
+  expect(readProvisionsRoot(root).providers[0]!.models).toEqual(["old", "shared", "new"]);
+  const deletion = await post("delete", { revision: readProvisionsRoot(root).revision });
+  expect(deletion.status).toBe(200);
+  expect(readProvisionsRoot(root).providers).toEqual([]);
 });
 test("provisions API reports applied revisions and rejects referenced deletion", async () => {
   const root = mkdtempSync(join(tmpdir(), "platform-provision-api-"));
@@ -80,4 +125,10 @@ test("provisions API reports applied revisions and rejects referenced deletion",
     code: "platform_model_in_use",
     references: [{ modelId: "p:m", kind: "agent", id: "a" }],
   });
+  const removedModel = await fetch(host.origin + "/api/admin/v1/provisions/providers/p/sync", {
+    method: "POST", headers, body: JSON.stringify({ revision: readProvisionsRoot(root).revision, models: [] }),
+  });
+  expect(removedModel.status).toBe(409);
+  expect(await removedModel.json()).toMatchObject({ code: "platform_model_in_use" });
+  expect(readProvisionsRoot(root).providers[0]!.models).toEqual(["m"]);
 });

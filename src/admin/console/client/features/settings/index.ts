@@ -6,6 +6,7 @@ import { ApiError } from "../../core/errors.ts";
 import { providerLabel } from "../../ui/provider-label.ts";
 import { describeError, drawer, pageShell, statusBadge, type Drawer } from "../../ui/index.ts";
 import { secretRow, secretState, type SecretState } from "./secret-row.ts";
+import { createPlatformModelsPanel } from "./platform-models.ts";
 
 type Provider = { label: string; base_url: string; api_format: string; credential_status: string; shared: boolean };
 type Model = { provider: string; model: string; label: string; api_format: string; capabilities?: string[]; coding_ready: boolean; shared: boolean; capability_checks: RecordValue };
@@ -52,16 +53,17 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
   let importPlan: ImportPlan | undefined;
   let providers: Record<string, Provider> = {}, catalog: Record<string, Model> = {}, settings: RecordValue = {}, knowloom: RecordValue = {}, integrations: RecordValue = {};
   let modelsManaged = false;
+  let platformModels: FeaturePage | undefined;
   let panel: Drawer | undefined;
   let form: ReturnType<typeof createFeatureForm> | undefined;
   const identity = ctx.session.user?.userId, operator = ctx.session.operator;
-  function dispose() { disposed = true; loadEpoch++; actionEpoch++; clearForm(); clearReport(); providers = {}; catalog = {}; settings = {}; knowloom = {}; integrations = {}; modelsManaged = false; testResults.clear(); shell.dispose(); node.replaceChildren(); }
+  function dispose() { disposed = true; loadEpoch++; actionEpoch++; platformModels?.dispose(); platformModels = undefined; clearForm(); clearReport(); providers = {}; catalog = {}; settings = {}; knowloom = {}; integrations = {}; modelsManaged = false; testResults.clear(); shell.dispose(); node.replaceChildren(); }
   function current() {
     if (disposed) return false;
     if (!ctx.isCurrent() || identity !== ctx.session.user?.userId || operator !== ctx.session.operator) { dispose(); return false; }
     return true;
   }
-  const busy = () => loading || acting || switching || !!form?.isBusy();
+  const busy = () => loading || acting || switching || !!form?.isBusy() || (category === "models" && !!platformModels?.isBusy?.());
   function guard(epoch?: number) { ctx.guard(); if (!current() || (epoch !== undefined && epoch !== editorEpoch)) throw new DOMException("页面已失效", "AbortError"); }
   function clearForm() { editorEpoch++; const old = panel; panel = undefined; form?.dispose(); form = undefined; editor.replaceChildren(); formHost.replaceChildren(); old?.close(); }
   function clearReport() {
@@ -70,7 +72,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
     importPlan = undefined; report.replaceChildren(); report.hidden = true;
   }
   async function leaveForm() {
-    try { return !form || await form.beforeLeave(); }
+    try { if (category === "models" && platformModels?.beforeLeave && !await platformModels.beforeLeave()) return false; return !form || await form.beforeLeave(); }
     catch (error) {
       // Session reset rejects the host's pending scoped dialog. A dead page
       // has no draft left to protect and must not reject into navigation.
@@ -120,6 +122,11 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
         if (!current() || ticket !== loadEpoch || target !== category) return;
         const syncState = string(record(data.modelSync).state);
         modelsManaged = syncState !== "" && syncState !== "unmanaged";
+        if (operator && modelsManaged) {
+          platformModels ??= createPlatformModelsPanel({ ...ctx, isCurrent: () => current() && category === "models" });
+          await platformModels.refresh();
+          if (!current() || ticket !== loadEpoch || target !== category) return;
+        }
         providers = Object.fromEntries(Object.entries(record(data.providers)).map(([id, value]) => { const p = record(value); return [id, { label: string(p.label), base_url: p.shared === true ? "" : string(p.base_url), api_format: string(p.api_format), credential_status: string(p.credential_status), shared: p.shared === true }]; }));
         catalog = Object.fromEntries(Object.entries(record(data.catalog)).map(([id, value]) => { const m = record(value); return [id, { provider: string(m.provider), model: string(m.model), label: string(m.label), api_format: string(m.api_format), ...(Array.isArray(m.capabilities) ? { capabilities: strings(m.capabilities) } : {}), capability_checks: record(m.capability_checks), coding_ready: m.coding_ready === true, shared: m.shared === true || providers[string(m.provider)]?.shared === true }]; }));
       } else {
@@ -548,6 +555,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
   function render() {
     content.replaceChildren();
     if (category === "models") {
+      if (operator && modelsManaged && platformModels) { content.append(platformModels.node); return; }
       const toolbar = el("div", "table-toolbar");
       if (modelsManaged) toolbar.append(button("前往平台供给", () => { if (current()) ctx.navigate("#supply/offer"); }, "button primary"));
       else toolbar.append(button("添加供应商", () => { void transition(() => providerForm()); }, "button primary"));
@@ -596,7 +604,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
     const tab = button(label, () => { void choose(key); }, "vs-tab"); tab.setAttribute("role", "tab"); tab.dataset.tab = key; tabButtons.set(key, tab); tabs.append(tab);
   }
   paintTabs();
-  return { node, isBusy: busy, isDirty: () => !!form?.isDirty(), refresh,
+  return { node, isBusy: busy, isDirty: () => !!form?.isDirty() || !!platformModels?.isDirty?.(), refresh,
     async beforeLeave() {
       if (!current()) return true; if (busy()) return false;
       switching = true; const ticket = ++actionEpoch;
