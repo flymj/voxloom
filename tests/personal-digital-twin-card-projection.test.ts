@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { projectTwinCard } from "../src/accounts/personal-tools/digital-twin/card-projection.ts";
+import { projectTwinCard, projectTwinTrace } from "../src/accounts/personal-tools/digital-twin/card-projection.ts";
 
 test("completed final replaces trace with the final answer", () => {
   const events = [
@@ -35,4 +35,44 @@ test("failed task collapses to a safe failure line", () => {
   const result = projectTwinCard({ events: [], lastSeq: 0, finalText: null, failed: true });
   expect(result).toMatchObject({ flowStatus: 5, title: "任务未完成" });
   expect(result.content).toBe("本次任务未完成，详情可在 Console 查看。");
+});
+
+test("host trace becomes short human steps without raw identifiers", () => {
+  const steps = [
+    { seq: 1, kind: "task.admitted", title: "任务已接收，准备执行" },
+    { seq: 2, kind: "run.started", title: "运行开始" },
+    { seq: 3, kind: "model.tool.request.completed", title: "工具请求", detail: { projected_tool_name: "mcp_x__web_search_deadbeef", arguments: { query: "NVIDIA CUDA 13.1 EGM" } } },
+    { seq: 4, kind: "model.tool.request.completed", title: "工具请求", detail: { projected_tool_name: "mcp_x__web_fetch_deadbeef", arguments: { url: "https://docs.nvidia.com/cuda/programming-guide/secret-path?q=1" } } },
+    { seq: 5, kind: "model.tool.request.completed", title: "工具请求", detail: { projected_tool_name: "read_artifact", arguments: { handle: "artifact://agent-run/run-1/hash" } } },
+    { seq: 6, kind: "model.tool.request.completed", title: "工具请求", detail: { projected_tool_name: "read_file", arguments: { path: "/Users/owner/private/report.md" } } },
+    { seq: 7, kind: "run.completed", title: "运行完成" },
+  ] as never;
+  const result = projectTwinTrace({ steps, lastSeq: 0 });
+  expect(result.flowStatus).toBe(2);
+  expect(result.lastSeq).toBe(7);
+  expect(result.content.split("\n")).toEqual([
+    "已收到，正在处理…",
+    "已收到任务，准备处理",
+    "开始执行",
+    "正在搜索：NVIDIA CUDA 13.1 EGM",
+    "正在阅读：docs.nvidia.com",
+    "正在读取工具返回的内容",
+    "正在查看文件：report.md",
+    "正在整理最终答案",
+  ]);
+  expect(result.content).not.toContain("artifact://");
+  expect(result.content).not.toContain("/Users/owner");
+  expect(result.content).not.toContain("secret-path");
+});
+
+test("trace progress deduplicates consecutive lines, redacts secrets and stays bounded", () => {
+  const query = Array.from({ length: 12 }, (_, i) => ({ seq: i + 1, kind: "model.tool.request.completed", title: "工具请求", detail: { projected_tool_name: "web_search", arguments: { query: i % 2 === 0 ? "同一个问题" : `问题 password=abcdefghijklmnop ${i}` } } })) as never;
+  const result = projectTwinTrace({ steps: query, lastSeq: 0 });
+  const lines = result.content.split("\n");
+  expect(lines[0]).toBe("已收到，正在处理…");
+  expect(lines).toHaveLength(8);
+  expect(result.content).toContain("正在搜索：同一个问题");
+  expect(result.content).toContain("password=[REDACTED]");
+  expect(result.content).not.toContain("abcdefghijklmnop");
+  expect(result.flowStatus).toBe(4);
 });
