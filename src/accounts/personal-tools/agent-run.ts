@@ -137,6 +137,7 @@ export interface PersonalAgentRun {
   input: GenericRunInput;
   maxWallSeconds: number | null;
   privateRoute?: PrivateModelRoute | null;
+  backupPrivateRoute?: PrivateModelRoute | null;
   /** R11: what the Runtime capability request was derived from (traced on run.prepared). */
   workspace: { dirs: number; write: boolean };
 }
@@ -211,6 +212,27 @@ export function resolveAgentRuntimeModel(
   return resolveDispatchModel(paths, owner, configuredModelId).modelId;
 }
 
+/** Resolve both models before dispatch; aliases to the same upstream are not a backup. */
+export function resolveAgentBackupModel(paths: VoxLoomPaths, agent: { ownerAccountId?: string; agentId: string; modelId: string; backupModelId?: string | null }): { modelId: string; privateRoute: PrivateModelRoute | null } | null {
+  if (agent.backupModelId == null) return null;
+  const owner = agent.ownerAccountId ?? /[/\\]users[/\\]([0-9a-f-]{36})$/iu.exec(paths.root)?.[1];
+  const file = owner === undefined ? null : tenantRegistryFile(paths, owner) ?? (paths.root.endsWith(join("users", owner)) ? paths.registryDb : null);
+  const root = file === null ? paths.root : dirname(file);
+  let config: { catalog?: Record<string, { provider?: string; model?: string; upstream_model?: string }>; providers?: Record<string, unknown> };
+  try { config = JSON.parse(readFileSync(join(root, "runtime", "runtime-models.json"), "utf8")); } catch { throw new Error("personal_model_unavailable"); }
+  // The owner must have both selections in their own applied catalog. A platform catalog row alone grants no access.
+  const backup = config.catalog?.[agent.backupModelId];
+  const primaryId = agent.modelId === PLATFORM_DEFAULT_MODEL_ID ? resolveDefaultModel(root, config.catalog ?? {})?.modelId : agent.modelId;
+  if (!primaryId) throw new Error("personal_model_unavailable");
+  const primary = config.catalog?.[primaryId];
+  if (primary === undefined || !primary.provider || !Object.hasOwn(config.providers ?? {}, primary.provider)) throw new Error("personal_model_unavailable");
+  if (backup === undefined || !backup.provider || !Object.hasOwn(config.providers ?? {}, backup.provider)) throw new Error("personal_model_unavailable");
+  const resolved = owner === undefined ? { modelId: agent.backupModelId, privateRoute: null } : resolveDispatchModel(paths, owner, agent.backupModelId);
+  const main = owner === undefined ? { modelId: primaryId } : resolveDispatchModel(paths, owner, agent.modelId);
+  if (main.modelId === resolved.modelId || primary !== undefined && primary.provider === backup.provider && (primary.model ?? primary.upstream_model ?? agent.modelId) === (backup.model ?? backup.upstream_model ?? agent.backupModelId)) throw new Error("backup_model_same_as_primary");
+  return resolved;
+}
+
 /** Throws a fixed-code Error (never a path or definition text) when the admitted revision is not runnable. */
 export function buildPersonalAgentRun(options: {
   paths: VoxLoomPaths;
@@ -252,6 +274,7 @@ export function buildPersonalAgentRun(options: {
   if (options.adminWorkspace === false || definition.modelId === PLATFORM_DEFAULT_MODEL_ID) {
     ({ modelId, privateRoute } = resolveDispatchModel(options.paths, options.agent.ownerAccountId, definition.modelId));
   }
+  const backup = resolveAgentBackupModel(options.paths, { ...definition, ownerAccountId: options.agent.ownerAccountId });
   let self: SelfContextInput | undefined;
   if (options.self !== undefined) {
     const sourceProvider = options.source?.provider ?? "web";
@@ -278,6 +301,7 @@ export function buildPersonalAgentRun(options: {
   return {
     maxWallSeconds,
     privateRoute,
+    backupPrivateRoute: options.adminWorkspace === false ? backup?.privateRoute ?? null : null,
     workspace: { dirs: definition.workspaceDirectories.length, write: requestedCapabilities.length === 2 },
     ...(self === undefined ? {} : { self }),
     input: {
@@ -295,6 +319,7 @@ export function buildPersonalAgentRun(options: {
         ...(options.source && publicConversationInstruction(options.source, options.agent) ? [publicConversationInstruction(options.source, options.agent)!] : []),
         ...(options.team === undefined ? [] : [renderTeamInstruction(options.team)])],
       modelId,
+      ...(backup === null ? {} : { backupModelId: options.adminWorkspace === false ? backup.modelId : definition.backupModelId }),
       thinkingEffort: definition.thinkingEffort,
       knowloomKbs: definition.knowloomKbs,
       mcpServers: definition.mcpServers,

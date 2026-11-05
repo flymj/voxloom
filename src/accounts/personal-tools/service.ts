@@ -391,6 +391,7 @@ interface Tracked {
   /** Executor mode, channel tasks: the opaque private-session key sent with the first dispatch only. Never traced. */
   sessionKey: string | null;
   privateRoute: PrivateModelRoute | null;
+  backupPrivateRoute: PrivateModelRoute | null;
   /** Inputs of the injected self-context; ownership and source are re-derived from the live request on every describe. */
   self: SelfContextInput | null;
   /** Newest Agent revision this run wrote through update_config; the run itself stays on the pinned revision. */
@@ -2406,7 +2407,7 @@ export class PersonalToolsService implements PersonalHttpService {
       maxWallSeconds: null, runtimeRunId: null, ref: null, hook: null, runRef: null, dispatching: null, bound: false, retired: false, final: null,
       input: null, deadlineAt: null, waitingForInput: false, question: null, questionInteraction: null, result: null, finalBody: null, diagnosticReason: null, modelFailures: new ModelFailureTracker(), outcomes: new RunOutcomeCollector(), streamLost: false, finishing: null, replies: 0,
       rehearsalWrite: this.#rehearsal && this.#inProcess === null && verified,
-      sessionKey: session?.key ?? null, privateRoute: null, self: null, latestRevision: null, groupSkillInstall: null, projector: new RunTraceProjector(this.#traceMasks),
+      sessionKey: session?.key ?? null, privateRoute: null, backupPrivateRoute: null, self: null, latestRevision: null, groupSkillInstall: null, projector: new RunTraceProjector(this.#traceMasks),
       deadlineCapAt: options?.deadlineCapAt ?? null,
       runRound: 0, producer: null, sink: null, teamEnvelope: null,
     };
@@ -2504,7 +2505,7 @@ export class PersonalToolsService implements PersonalHttpService {
         // A child never outlives the chain it belongs to: its own wall clock is the smaller of its definition and the chain's remainder.
         tracked.maxWallSeconds = Math.max(5, Math.min(tracked.maxWallSeconds ?? Infinity, Math.floor((tracked.deadlineCapAt - Date.now()) / 1000)));
         input = { ...input, limits: { ...input.limits, max_wall_seconds: tracked.maxWallSeconds } };
-      } tracked.input = input; tracked.privateRoute = built.privateRoute ?? null; tracked.self = built.self === undefined ? null : delegation === null && request.source.provider !== "digital_twin" ? built.self : { ...built.self, knowledgeBaseCount: 0, mcpServerIds: [] };
+      } tracked.input = input; tracked.privateRoute = built.privateRoute ?? null; tracked.backupPrivateRoute = built.backupPrivateRoute ?? null; tracked.self = built.self === undefined ? null : delegation === null && request.source.provider !== "digital_twin" ? built.self : { ...built.self, knowledgeBaseCount: 0, mcpServerIds: [] };
       if (delegation !== null && tracked.self !== null) {
         input = { ...input, instructions: input.instructions.map(section => section.startsWith("关于你自己\n") ? selfContextSection(tracked.self!) : section) };
         tracked.input = input;
@@ -3373,6 +3374,11 @@ export class PersonalToolsService implements PersonalHttpService {
           apiFormat: tracked.privateRoute.apiFormat,
           entry: tracked.privateRoute.entry,
         } : null,
+        ...(tracked.backupPrivateRoute === null ? {} : { backupPrivateModel: {
+          route: tracked.backupPrivateRoute,
+          apiFormat: tracked.backupPrivateRoute.apiFormat,
+          entry: tracked.backupPrivateRoute.entry,
+        } }),
       });
       tracked.dispatching = dispatch.then(() => undefined, () => undefined);
       let started: Awaited<typeof dispatch>;

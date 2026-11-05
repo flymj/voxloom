@@ -3,7 +3,7 @@ import type { UserRunEvent } from "./model.ts";
 export const RESET_REASON_CODES = [
   "tool_turn", "tool_protocol", "cancelled", "provider_error", "incomplete_turn", "wrong_language", "empty_delivery", "incomplete_output", "empty_output",
   "missing_capability", "repeated_output", "completion_rejected", "attestation_rejected", "stop_hook_continued", "missing_evidence", "tool_budget",
-  "model_budget_exhausted", "completion_verification_rejected",
+  "model_budget_exhausted", "completion_verification_rejected", "model_failover",
 ] as const;
 export type ResetReasonCode = typeof RESET_REASON_CODES[number] | "unknown";
 export function mapResetReason(raw: string): ResetReasonCode {
@@ -37,6 +37,7 @@ const ENVELOPE_STAGES: ReadonlyArray<[string, UserRunEvent]> = [
 export function projectRunEnvelope(envelope: Record<string, unknown>): UserRunEvent[] {
   const type = envelope.type;
   if (typeof type !== "string") return [];
+  if (type === "model.failover") return [{ kind: "body.commit", outputId: "model-failover", text: "主模型暂时无法继续，已切换备用模型接力。", purpose: "progress" }];
   if (type === "run.output.progress") {
     const data = envelope.data;
     if (data === null || typeof data !== "object" || Array.isArray(data)) return [];

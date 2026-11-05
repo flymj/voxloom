@@ -206,13 +206,13 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
       control.value = draft[key];
     }
   }
-  type ExecutionDraft = Pick<AgentDraft, "modelId" | "thinkingEffort" | "skills" | "qcaAgentId" | "qcaEnvironmentId" | "continuousTask">;
-  const executionDraft = (value: AgentDraft): ExecutionDraft => structuredClone({ modelId: value.modelId, thinkingEffort: value.thinkingEffort, skills: value.skills, continuousTask: value.continuousTask ?? { enabled: false }, qcaAgentId: value.qcaAgentId, qcaEnvironmentId: value.qcaEnvironmentId });
+  type ExecutionDraft = Pick<AgentDraft, "modelId" | "backupModelId" | "thinkingEffort" | "skills" | "qcaAgentId" | "qcaEnvironmentId" | "continuousTask">;
+  const executionDraft = (value: AgentDraft): ExecutionDraft => structuredClone({ modelId: value.modelId, backupModelId: value.backupModelId ?? null, thinkingEffort: value.thinkingEffort, skills: value.skills, continuousTask: value.continuousTask ?? { enabled: false }, qcaAgentId: value.qcaAgentId, qcaEnvironmentId: value.qcaEnvironmentId });
   let localDraft = executionDraft(draft.kind === "local" ? draft : state.original?.kind === "local" ? state.original : emptyAgentDraft());
   let a2aStash: Pick<AgentDraft, "a2aCardUrl" | "a2aAuth" | "a2aSkills"> = { a2aCardUrl: "", a2aAuth: "none", a2aSkills: [] };
   const remoteDrafts: Record<"qca" | "a2a", ExecutionDraft> = {
-    qca: draft.kind === "qca" ? executionDraft(draft) : { continuousTask: { enabled: false }, modelId: "qca:remote", thinkingEffort: null, skills: [], qcaAgentId: "", qcaEnvironmentId: "" },
-    a2a: draft.kind === "a2a" ? executionDraft(draft) : { continuousTask: { enabled: false }, modelId: "a2a:remote", thinkingEffort: null, skills: [], qcaAgentId: "", qcaEnvironmentId: "" },
+    qca: draft.kind === "qca" ? executionDraft(draft) : { continuousTask: { enabled: false }, modelId: "qca:remote", backupModelId: null, thinkingEffort: null, skills: [], qcaAgentId: "", qcaEnvironmentId: "" },
+    a2a: draft.kind === "a2a" ? executionDraft(draft) : { continuousTask: { enabled: false }, modelId: "a2a:remote", backupModelId: null, thinkingEffort: null, skills: [], qcaAgentId: "", qcaEnvironmentId: "" },
   };
   kind.addEventListener("change", () => {
     const next = kind.value === "qca" ? "qca" : kind.value === "a2a" ? "a2a" : "local";
@@ -242,6 +242,19 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     return choices;
   }
   const model = select("field-modelId", modelChoices(), draft.modelId); model.required = true;
+  const backup = select("field-backupModelId", [], draft.backupModelId ?? "");
+  backup.addEventListener("change", () => { if (draft.kind === "local") change({ backupModelId: backup.value || null }); });
+  const backupField = field("备用模型（可选）", backup, "主模型调用失败时，自动切换一次并继续同一任务。不会重新执行已完成的操作。");
+  function refreshBackup() {
+    backup.replaceChildren();
+    const choices: Array<[string, string]> = [["", "不使用备用模型"]];
+    if (draft.backupModelId && !catalog.options.some(option => option.id === draft.backupModelId)) choices.push([draft.backupModelId, draft.backupModelId + "（当前备用模型不可用）"]);
+    choices.push(...catalog.options.filter(option => option.id !== draft.modelId).map(option => [option.id, option.label] as [string, string]));
+    for (const [value, label] of choices) { const option = el("option", "", label); option.value = value; backup.append(option); }
+    backup.value = draft.backupModelId ?? "";
+    backup.disabled = draft.kind !== "local";
+    backupField.hidden = draft.kind !== "local";
+  }
   const manualModel = input("field-modelId-manual", draft.modelId);
   const manualField = field("手动填写模型标识", manualModel, "目录为空或不可用时，可明确填写 provider:model 标识；不会自动选择或调用模型。");
   const effortHost = el("div");
@@ -273,6 +286,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     manualModel.disabled = draft.kind !== "local"; model.disabled = draft.kind !== "local";
   }
   function refreshModels() {
+    refreshBackup();
     model.replaceChildren();
     for (const [value, label] of modelChoices()) { const option = el("option", "", label); option.value = value; model.append(option); }
     model.value = draft.modelId; manualModel.value = draft.modelId; updateCatalogNote(); renderEffort();
@@ -280,7 +294,8 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
 
   const avatarRow = field("头像", portrait); avatarRow.append(portraitPreview);
   const wide = (node: HTMLElement) => { node.className += " va-span"; return node; };
-  grid.append(field("Agent 名称", name), ...(operator ? [avatarRow] : []), field("使用的模型", model), effortHost, manualField);
+  refreshBackup();
+  grid.append(field("Agent 名称", name), ...(operator ? [avatarRow] : []), field("使用的模型", model), backupField, effortHost, manualField);
   basic.append(grid, wide(catalogNote), button("重新读取模型目录", actions.reloadModels, "button small"));
   // 「仅问答」 is a conversation setting (installation task mode answer_only), not an Agent role: the former read-only flag has no control here.
   basic.append(note("只回答、不执行任务，是会话的设置：在「会话」详情的任务模式里选择「仅问答」。同一个 Agent 可以在一个群里改代码、在另一个群里只答问题。"));

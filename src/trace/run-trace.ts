@@ -234,6 +234,7 @@ function describe(type: string, data: Record<string, unknown>): { level: TraceLe
   switch (type) {
     case "run.started": return { level: "info", title: `运行开始（模型 ${label(data.model_binding, "?")}）`, detail: runStartedDetail(data) };
     case "model.requested": return { level: "info", title: `第 ${label(data.turn, "?")} 轮：请求模型`, detail };
+    case "model.failover": return { level: "warn", title: "切换备用模型继续", detail };
     case "model.tool.request.completed": return { level: "info", title: `模型调用工具 ${label(data.name, "?")}`, detail: { name: data.name, call_id: data.call_id, arguments: parsedArguments(data.arguments) } };
     case "model.usage": return { level: "info", title: "模型用量", detail };
     case "model.stop": return { level: "info", title: `模型本轮结束（${label(data.reason, "?")}）`, detail };

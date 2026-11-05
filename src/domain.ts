@@ -205,6 +205,7 @@ export const agentCreateObjectSchema = z
     // Group memory M5 cost control: observer and Dream prefer this model and
     // fall back to modelId when it is null. Carried by agent_revisions.
     memoryModelId: z.string().trim().min(1).max(200).nullable().default(null),
+    backupModelId: z.string().trim().min(1).max(200).nullable().default(null),
     thinkingEffort: thinkingEffortSchema.nullable().default(null),
     limits: agentLimitsSchema,
     continuousTask: z.object({ enabled: z.boolean().default(false) }).strict().default({ enabled: false }),
@@ -249,6 +250,7 @@ function validateAgentKindIdentity(
   value: {
     kind: "local" | "qca" | "a2a";
     modelId: string;
+    backupModelId: string | null;
     qcaAgentId: string;
     qcaEnvironmentId: string;
     a2aCardUrl: string;
@@ -263,6 +265,9 @@ function validateAgentKindIdentity(
   },
   ctx: z.RefinementCtx,
 ): void {
+  if (value.backupModelId !== null && (value.kind !== "local" || value.backupModelId === value.modelId)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["backupModelId"], message: "backup requires a different model on a local Agent" });
+  }
   if (value.continuousTask.enabled && value.kind !== "local") {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["continuousTask"], message: "continuous tasks require a local Agent" });
   }

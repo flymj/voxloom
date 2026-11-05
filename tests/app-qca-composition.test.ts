@@ -115,6 +115,7 @@ function agent(overriding: {
     instructions: "fixture",
     modelId: overriding.modelId ?? "fixture:model",
     memoryModelId: null,
+    backupModelId: null,
     a2aCardUrl: "",
     a2aAuth: "none" as const,
     a2aSkills: [],

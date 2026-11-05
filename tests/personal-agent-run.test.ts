@@ -29,6 +29,26 @@ function fixture() {
   return { root, paths, agent, build };
 }
 
+test("pins the backup from the admitted revision and rejects missing or equivalent models", () => {
+  const f = fixture(), tenant = join(f.root, "users", OWNER);
+  const configFile = join(tenant, "runtime", "runtime-models.json");
+  const config = JSON.parse(readFileSync(configFile, "utf8"));
+  config.catalog["fixture:backup"] = { provider: "fixture-provider", model: "backup", api_format: "openai" };
+  writeFileSync(configFile, JSON.stringify(config));
+  const registry = Registry.open(join(tenant, "registry.sqlite"));
+  const agent = registry.updateAgent(f.agent.agentId, 1, { backupModelId: "fixture:backup" });
+  registry.close();
+  const built = f.build(agent.revision);
+  expect(built.input.backupModelId).toBe("fixture:backup");
+  expect(built.input.modelId).toBe("fixture:model");
+  delete config.catalog["fixture:backup"];
+  writeFileSync(configFile, JSON.stringify(config));
+  expect(() => f.build(agent.revision, "missing-backup")).toThrow("personal_model_unavailable");
+  config.catalog["fixture:backup"] = { provider: "fixture-provider", model: "model", api_format: "openai" };
+  writeFileSync(configFile, JSON.stringify(config));
+  expect(() => f.build(agent.revision, "same-upstream")).toThrow("backup_model_same_as_primary");
+});
+
 test("a parent provider bundle never claims that a separate executor has the same documentation", () => {
   const f = fixture();
   seedDefaultProviderSkills(f.paths.root);

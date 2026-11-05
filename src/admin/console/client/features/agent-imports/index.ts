@@ -82,6 +82,9 @@ export function createAgentImportsPage(ctx: FeatureContext): FeaturePage {
     const handle = drawer({ title: `导入 Agent · ${row.displayName}`, width: 640, onClose: () => { if (panel === handle) panel = undefined; } });
     panel = handle;
     const text = status(), nameInput = el("input"), modelSelect = el("select");
+    const backupSelect = el("select"); backupSelect.id = "import-backup-model";
+    const keepBackup = el("option", "", row.backupModel ? `沿用备用模型（${row.backupModel.modelId}）` : "不使用备用模型"); keepBackup.value = ""; backupSelect.append(keepBackup);
+    const noBackup = el("option", "", "关闭备用模型"); noBackup.value = "__none__"; backupSelect.append(noBackup);
     nameInput.id = "import-name"; nameInput.name = "import-name"; nameInput.value = row.displayName; nameInput.maxLength = 120;
     modelSelect.id = "import-model"; modelSelect.name = "import-model";
     const modelMissing = row.model?.resolved.kind === "model_missing";
@@ -93,6 +96,8 @@ export function createAgentImportsPage(ctx: FeatureContext): FeaturePage {
     const nameLabel = el("label", "field-label", "平台 Agent 名称"); nameLabel.setAttribute("for", nameInput.id);
     const modelLabel = el("label", "field-label", modelMissing ? "选择平台模型（必选）" : "平台模型"); modelLabel.setAttribute("for", modelSelect.id);
     block("基本", nameLabel, nameInput, modelNote, modelLabel, modelSelect);
+    const backupLabel = el("label", "field-label", "备用模型"); backupLabel.setAttribute("for", backupSelect.id);
+    block("备用模型", backupLabel, backupSelect, row.backupModel?.resolved.kind === "model_missing" ? "原备用模型为私有模型，请另选平台模型或明确关闭。" : "备用模型在主模型失败后继续同一任务。");
     block(`技能（${row.skills.length}）`, ...(row.skills.length ? [Object.assign(el("ul", "export-list"), {})] : ["（无）"]));
     if (row.skills.length) { const ul = sections[sections.length - 1]!.querySelector("ul")!; for (const s of row.skills) ul.append(el("li", "", `${s.name} · ${s.digest.slice(0, 8)}${s.archived ? "" : " · 缺技能包"}`)); }
     const mcpList = el("ul", "export-list"); for (const s of row.mcp) mcpList.append(mcpLine(s));
@@ -109,6 +114,7 @@ export function createAgentImportsPage(ctx: FeatureContext): FeaturePage {
         if (!modelMissing) { const keep = el("option", "", row.model?.resolved.kind === "model_missing" || row.model === null ? "" : `沿用导出模型（${row.model.resolved.modelId}）`); keep.value = ""; modelSelect.append(keep); }
         else { const pick = el("option", "", "请选择…"); pick.value = ""; modelSelect.append(pick); }
         for (const id of models) { const option = el("option", "", id); option.value = id; modelSelect.append(option); }
+        for (const id of models) { const option = el("option", "", id); option.value = id; backupSelect.append(option); }
       } catch (error) { if (live()) text.textContent = exportError(error); }
     })();
     const submit = button("导入为平台 Agent", () => { void run(); }, "button primary");
@@ -117,10 +123,12 @@ export function createAgentImportsPage(ctx: FeatureContext): FeaturePage {
       if (!live() || acting) return;
       const modelId = modelSelect.value;
       if (modelMissing && modelId === "") { text.textContent = "这个 Agent 用的是私有模型，请先选一个平台模型。"; return; }
+      if (row.backupModel?.resolved.kind === "model_missing" && backupSelect.value === "") { text.textContent = "请选择平台备用模型，或明确关闭备用模型。"; return; }
       acting = true; handle.setBusy(true); text.textContent = "正在导入…";
       try {
         const value = await ctx.request(`${API}/${encodeURIComponent(row.exportId)}/import`, { method: "POST", body: {
           ...(modelId ? { modelId } : {}), ...(nameInput.value.trim() && nameInput.value.trim() !== row.displayName ? { displayName: nameInput.value.trim() } : {}),
+          ...(backupSelect.value ? { backupModelId: backupSelect.value === "__none__" ? null : backupSelect.value } : {}),
         } });
         if (!live()) return;
         const result = parseResult(value);

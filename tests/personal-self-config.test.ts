@@ -20,6 +20,10 @@ const until = async (check: () => boolean | Promise<boolean>) => { for (let i = 
 const ctx = () => ({ signal: new AbortController().signal, deadlineAt: Date.now() + 30_000 });
 
 describe("updateAgentConfig gates", () => {
+  test("backup edits are valid configuration patches", () => {
+    expect(selfUpdateConfigArgsSchema.safeParse({ expected_revision: 1, patch: { backupModelId: "backup" } }).success).toBe(true);
+    expect(selfUpdateConfigArgsSchema.safeParse({ expected_revision: 1, patch: { backupModelId: null } }).success).toBe(true);
+  });
   const request = (provider: "web" | "dingtalk" | "routine" = "web", owner = A) => ({
     source: { provider, connectionScope: "s", conversationId: "c", messageId: "m" }, agent: { ownerAccountId: owner, agentId: "agent-1", revision: 1 },
   });

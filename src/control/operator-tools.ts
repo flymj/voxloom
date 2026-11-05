@@ -44,7 +44,7 @@ export interface PlatformPort {
     list(state?: AgentExportState): AgentExportView[];
     get(exportId: string): AgentExportView | null;
     platformModels(): string[];
-    import(exportId: string, input: { modelId?: string; displayName?: string }): AgentImportResult;
+    import(exportId: string, input: { modelId?: string; backupModelId?: string | null; displayName?: string }): AgentImportResult;
     reject(exportId: string, reason?: string): Promise<AgentExportView>;
   };
 }
@@ -330,6 +330,7 @@ export async function executeOperatorTool(
         if (platform.agentExports === undefined) return toolError("unavailable", "Agent export is unavailable in this deployment.");
         const exportId = requireString(args.exportId, "exportId", 1, 64);
         const modelId = optionalString(args.modelId, "modelId", 1, 200);
+        const backupModelId = args.backupModelId === null ? null : optionalString(args.backupModelId, "backupModelId", 1, 200);
         const displayName = optionalString(args.displayName, "displayName", 1, 120);
         const found = platform.agentExports.get(exportId);
         if (found === null) return toolError("not_found", "Agent export not found.");
@@ -342,7 +343,7 @@ export async function executeOperatorTool(
           ];
           return proposal(name, args, `导入账号 ${found.ownerName ?? found.ownerAccountId} 导出的 Agent ${found.displayName} 为平台 Agent`, items);
         }
-        return ok(platform.agentExports.import(exportId, { ...(modelId === undefined ? {} : { modelId }), ...(displayName === undefined ? {} : { displayName }) }));
+        return ok(platform.agentExports.import(exportId, { ...(modelId === undefined ? {} : { modelId }), ...(backupModelId === undefined ? {} : { backupModelId }), ...(displayName === undefined ? {} : { displayName }) }));
       }
       case "reject_agent_export": {
         if (platform.agentExports === undefined) return toolError("unavailable", "Agent export is unavailable in this deployment.");

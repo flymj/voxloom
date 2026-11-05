@@ -210,15 +210,17 @@ export function readPlatformModelReferences(root: string): ModelReference[] {
           name: string;
         }[];
         const memory = cols.some((c) => c.name === "memory_model_id");
+        const backup = cols.some((c) => c.name === "backup_model_id");
         const kind = cols.some((c) => c.name === "kind");
         for (const r of db
           .query(
-            `SELECT agent_id,model_id${kind ? ",kind" : ""}${memory ? ",memory_model_id" : ""} FROM agents WHERE enabled=1`,
+            `SELECT agent_id,model_id,enabled${kind ? ",kind" : ""}${memory ? ",memory_model_id" : ""}${backup ? ",backup_model_id" : ""} FROM agents`,
           )
           .all() as Record<string, string>[]) {
           for (const modelId of [
-            !kind || r.kind === "local" ? r.model_id : null,
-            r.memory_model_id,
+            Number(r.enabled) === 1 && (!kind || r.kind === "local") ? r.model_id : null,
+            Number(r.enabled) === 1 ? r.memory_model_id : null,
+            r.backup_model_id,
           ])
             if (modelId) refs.push({ modelId, kind: "agent", id: r.agent_id! });
         }
@@ -244,6 +246,7 @@ export function readPlatformModelReferences(root: string): ModelReference[] {
             )
             .all() as { task_id: string; agent_snapshot_json: string }[]) {
             const snapshot = JSON.parse(r.agent_snapshot_json);
+            if (typeof snapshot.backupModelId === "string") refs.push({ modelId: snapshot.backupModelId, kind: "queued_attempt", id: r.task_id });
             if (!snapshot.modelId)
               throw Error("platform_model_reference_missing");
             refs.push({
@@ -313,12 +316,14 @@ export function readPlatformModelReferences(root: string): ModelReference[] {
               "interrupted",
             ].includes(run.status) &&
             run.model_id
-          )
+          ) {
             refs.push({
               modelId: run.model_id,
               kind: "queued_attempt",
               id: row.run_id,
             });
+            if (typeof run.backup_model_id === "string") refs.push({ modelId: run.backup_model_id, kind: "queued_attempt", id: row.run_id });
+          }
         }
       }
     } finally {

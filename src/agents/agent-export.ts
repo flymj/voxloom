@@ -76,6 +76,14 @@ const snapshotSchema = z.object({
     ]),
   }).strict(),
   thinkingEffort: z.string().nullable(),
+  backupModel: z.object({
+    modelId: z.string().min(1).max(200),
+    resolved: z.discriminatedUnion("kind", [
+      z.object({ kind: z.literal("platform-default"), modelId: z.string() }).strict(),
+      z.object({ kind: z.literal("catalog"), modelId: z.string() }).strict(),
+      z.object({ kind: z.literal("model_missing") }).strict(),
+    ]),
+  }).strict().nullable().default(null),
   limits: agentLimitsSchema,
   skills: z.array(z.object({
     name: agentSkillRefSchema.shape.name, digest: agentSkillRefSchema.shape.digest,
@@ -108,6 +116,7 @@ export interface AgentExportView {
   platformAgentId: string | null;
   knowledgeShareId: string | null;
   model: AgentExportSnapshot["model"] | null;
+  backupModel: AgentExportSnapshot["backupModel"];
   skills: Array<{ name: string; digest: string; archived: boolean }>;
   mcp: Array<{ serverId: string; label: string; url: string; authKind: string; readOnly: boolean; credentialState: string }>;
   knowledge: AgentExportSnapshot["knowledge"];
@@ -122,6 +131,7 @@ export interface AgentExportPreview {
   instructions: string;
   serviceProfile: AgentExportSnapshot["serviceProfile"];
   model: AgentExportSnapshot["model"];
+  backupModel: AgentExportSnapshot["backupModel"];
   thinkingEffort: string | null;
   limits: AgentExportSnapshot["limits"];
   skills: Array<{ name: string; digest: string; available: boolean }>;
@@ -234,6 +244,7 @@ function mcpEntry(server: McpServerConfig): AgentExportSnapshot["mcp"][number] {
 function missingOf(snapshot: AgentExportSnapshot): AgentExportMissing[] {
   return [
     ...(snapshot.model.resolved.kind === "model_missing" ? [{ kind: "model" as const, id: snapshot.model.modelId }] : []),
+    ...(snapshot.backupModel?.resolved.kind === "model_missing" ? [{ kind: "model" as const, id: snapshot.backupModel.modelId }] : []),
     ...snapshot.mcp.filter(server => server.credentialState === "credential_missing").map(server => ({ kind: "credential" as const, id: server.serverId })),
     ...snapshot.skills.filter(skill => skill.archive === null).map(skill => ({ kind: "skill" as const, id: skill.name })),
   ];
@@ -277,12 +288,14 @@ export class AgentExportService {
     try { knowledgeBases = await this.#listOwnKbs(ownerAccountId); } catch { knowledgeAvailable = false; }
     const missing: AgentExportMissing[] = [
       ...(assembly.model.resolved.kind === "model_missing" ? [{ kind: "model" as const, id: assembly.model.modelId }] : []),
+      ...(assembly.backupModel?.resolved.kind === "model_missing" ? [{ kind: "model" as const, id: assembly.backupModel.modelId }] : []),
       ...assembly.mcp.filter(server => server.credentialState === "credential_missing").map(server => ({ kind: "credential" as const, id: server.serverId })),
       ...assembly.skills.filter(skill => skill.directory === null).map(skill => ({ kind: "skill" as const, id: skill.name })),
     ];
     return {
       agentId: assembly.agent.agentId, displayName: assembly.agent.displayName, instructions: assembly.agent.instructions,
       serviceProfile: assembly.agent.serviceProfile, model: assembly.model, thinkingEffort: assembly.agent.thinkingEffort,
+      backupModel: assembly.backupModel,
       limits: assembly.agent.limits, skills: assembly.skills.map(skill => ({ name: skill.name, digest: skill.digest, available: skill.directory !== null })),
       mcp: assembly.mcp, missing, knowledgeBases, knowledgeAvailable,
     };
@@ -325,6 +338,7 @@ export class AgentExportService {
         schema: AGENT_EXPORT_SCHEMA_ID, exportId, sourceAgentId: assembly.agent.agentId, sourceRevision: assembly.agent.revision,
         displayName: assembly.agent.displayName, createdAt, note, instructions: assembly.agent.instructions,
         serviceProfile: assembly.agent.serviceProfile, model: assembly.model,
+        backupModel: assembly.backupModel,
         thinkingEffort: assembly.agent.thinkingEffort, limits: assembly.agent.limits, skills, mcp: assembly.mcp, knowledge,
       };
       snapshotSchema.parse(snapshot);
@@ -395,13 +409,15 @@ export class AgentExportService {
    * Imports a submitted export as a platform Agent. Synchronous on purpose: nothing interleaves between the state check
    * and the state change. Every step that fails removes what the earlier steps created.
    */
-  import(exportId: string, input: { modelId?: string | undefined; displayName?: string | undefined } = {}): AgentImportResult {
+  import(exportId: string, input: { modelId?: string | undefined; backupModelId?: string | null | undefined; displayName?: string | undefined } = {}): AgentImportResult {
     const store = this.#options.registry.agentExports();
     const record = store.get(exportId);
     if (record === null) throw new AgentExportError(404, "not_found", "Agent export not found.");
     if (record.state !== "submitted") throw new AgentExportError(409, "invalid_state", `The export is ${record.state}; only a submitted export can be imported.`);
     const snapshot = this.#readSnapshot(record);
     const modelId = this.#chooseModel(snapshot, input.modelId);
+    const backupModelId = this.#chooseBackup(snapshot, input.backupModelId);
+    if (backupModelId !== null && backupModelId === modelId) throw new AgentExportError(400, "backup_model_invalid", "The backup must differ from the primary model.");
     const displayName = (input.displayName ?? snapshot.displayName).trim();
     if (displayName === "" || displayName.length > 120) throw new AgentExportError(400, "invalid_request", "displayName must be 1-120 characters.");
     if (snapshot.skills.some(skill => skill.archive === null)) throw new AgentExportError(409, "skill_missing", "The export lacks a skill package; ask the owner to export again.");
@@ -437,6 +453,7 @@ export class AgentExportService {
       }
       const agent = this.#options.admin.createAgent({
         displayName, serviceProfile: snapshot.serviceProfile, instructions: snapshot.instructions, modelId,
+        backupModelId,
         thinkingEffort: snapshot.thinkingEffort as never, limits: snapshot.limits,
         knowloomKbs: snapshot.knowledge.map(entry => entry.ref), mcpServers: mcp.map(item => item.platformServerId),
       });
@@ -498,6 +515,18 @@ export class AgentExportService {
     return resolved.modelId;
   }
 
+  #chooseBackup(snapshot: AgentExportSnapshot, override: string | null | undefined): string | null {
+    if (override === null) return null;
+    if (override !== undefined) {
+      if (!this.platformModels().includes(override)) throw new AgentExportError(400, "backup_model_invalid", "Choose an available platform backup model.");
+      return override;
+    }
+    const backup = snapshot.backupModel;
+    if (backup === null) return null;
+    if (backup.resolved.kind === "model_missing" || !this.platformModels().includes(backup.resolved.modelId)) throw new AgentExportError(400, "backup_model_required", "Choose a platform backup model or explicitly disable the backup.");
+    return backup.resolved.modelId;
+  }
+
   async #withdrawShare(record: AgentExportRecord): Promise<void> {
     if (record.knowledgeShareId === null) return;
     try { await this.#options.knowledgeShares.withdraw(record.ownerAccountId, record.knowledgeShareId); }
@@ -540,7 +569,8 @@ export class AgentExportService {
       const server = configured.find(item => item.serverId === id);
       return server === undefined ? [] : [mcpEntry(server)];
     });
-    return { agent, model: { modelId: agent.modelId, resolved }, skills, mcp };
+    const backupModel = agent.backupModelId === null ? null : { modelId: agent.backupModelId, resolved: (this.#options.resolveModel ?? ((owner, model) => defaultResolveModel(this.#options.paths, owner, model)))(ownerAccountId, agent.backupModelId) };
+    return { agent, model: { modelId: agent.modelId, resolved }, backupModel, skills, mcp };
   }
 
   /** `agent-exports/` under the canonical data root, a real directory; the id is validated before it becomes a path component. */
@@ -585,6 +615,7 @@ export class AgentExportService {
       sourceAgentId: record.sourceAgentId, displayName: record.displayName, state: record.state, note: record.note, reason: record.reason,
       createdAt: record.createdAt, updatedAt: record.updatedAt, platformAgentId: record.platformAgentId, knowledgeShareId: record.knowledgeShareId,
       model: snapshot?.model ?? null,
+      backupModel: snapshot?.backupModel ?? null,
       skills: snapshot?.skills.map(skill => ({ name: skill.name, digest: skill.digest, archived: skill.archive !== null })) ?? [],
       mcp: snapshot?.mcp.map(server => ({ serverId: server.serverId, label: server.label, url: server.url, authKind: server.authKind, readOnly: server.readOnly, credentialState: server.credentialState })) ?? [],
       knowledge: snapshot?.knowledge ?? [], missing: snapshot === null ? [] : missingOf(snapshot), readable: snapshot !== null,

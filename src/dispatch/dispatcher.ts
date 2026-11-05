@@ -1,6 +1,6 @@
 import { filterRunSkills, normalizeRunPolicy, runPolicyInstruction, INGRESS_WEB_OFF_INSTRUCTION } from "../conversations/run-policy.ts";
 import { ModelFailureTracker } from "../runtime/model-failure-reason.ts";
-import { resolveAgentRuntimeModel } from "../accounts/personal-tools/agent-run.ts";
+import { resolveAgentRuntimeModel, resolveAgentBackupModel } from "../accounts/personal-tools/agent-run.ts";
 import { resolveWebAccess, type WebAccessResolution } from "../web/resolve-web-access.ts";
 import { GroupRunTrace, type GroupTraceSink } from "./group-run-trace.ts";
 import { authorityDetail } from "../accounts/run-authority.ts";
@@ -477,6 +477,9 @@ export class Dispatcher {
   /** Resolves the platform-default sentinel at the point a channel run actually dispatches. */
   #agentModelId(agent: Pick<AgentDefinition, "agentId" | "modelId"> & { ownerAccountId?: string }): string {
     return this.#paths === undefined ? agent.modelId : resolveAgentRuntimeModel(this.#paths, agent, agent.modelId);
+  }
+  #agentBackupModelId(agent: AgentDefinition & { ownerAccountId?: string }): string | null {
+    return this.#paths === undefined ? agent.backupModelId : resolveAgentBackupModel(this.#paths, agent)?.modelId ?? null;
   }
   readonly #webAccessDefault: (() => boolean) | undefined;
   readonly #traceSink: GroupTraceSink | undefined;
@@ -1833,6 +1836,7 @@ export class Dispatcher {
                   askerSubjectId: event.senderId,
                   recentConversation: { blockName: "recent_conversation", full: recentConversationInstruction, deduped: foreground.recentDeduped },
                   modelId: this.#agentModelId(agent),
+                  backupModelId: this.#agentBackupModelId(agent),
                   thinkingEffort: agent.thinkingEffort,
                   message: roomPrompt?.message ?? event.text,
                   allowQuestionReply: true,
@@ -2454,6 +2458,7 @@ export class Dispatcher {
           workbenchTeamRouteInstruction(input.agent, teammates),
         ],
         modelId: this.#agentModelId(input.agent),
+        backupModelId: this.#agentBackupModelId(input.agent),
         message: input.event.text,
         intentMode: "fast",
       });

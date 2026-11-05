@@ -90,7 +90,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 86;
+export const REGISTRY_SCHEMA_VERSION = 87;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -1183,6 +1183,7 @@ interface AgentRow {
   agent_id: string;
   /** M5; absent on rows read before the v50 step runs. */
   memory_model_id?: string | null;
+  backup_model_id?: string | null;
   pzone_access: AgentDefinition["pzoneAccess"];
   display_name: string;
   service_profile_json?: string;
@@ -1577,6 +1578,7 @@ function agentFromRow(row: AgentRow): AgentDefinition {
     instructions: row.instructions,
     modelId: row.model_id,
     memoryModelId: row.memory_model_id ?? null,
+    backupModelId: row.backup_model_id ?? null,
     thinkingEffort: row.thinking_effort,
     limits: JSON.parse(row.limits_json),
     knowloomKbs: parsePersistedKnowloomKbs(row.knowloom_kbs, row.knowloom_kb),
@@ -3415,6 +3417,11 @@ export class Registry {
           // E1: agent_exports is created by AGENT_EXPORT_SCHEMA (CREATE TABLE IF NOT EXISTS); no data to move.
           current = 86;
         }
+        if (current === 86) {
+          addColumnIfMissing(db, "agents", "backup_model_id", "TEXT DEFAULT NULL");
+          addColumnIfMissing(db, "agent_revisions", "backup_model_id", "TEXT DEFAULT NULL");
+          current = 87;
+        }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
         }
@@ -3580,6 +3587,7 @@ export class Registry {
           now,
           now,
         );
+      this.db.query("UPDATE agents SET backup_model_id=? WHERE agent_id=?").run(parsed.backupModelId, agentId);
       this.#recordCurrentAgentRevision(agentId, now);
     }).immediate();
     return this.getAgent(agentId)!;
@@ -3709,6 +3717,7 @@ export class Registry {
         instructions: patch.instructions ?? current.instructions,
         modelId: patch.modelId ?? current.modelId,
         memoryModelId: patch.memoryModelId === undefined ? current.memoryModelId : patch.memoryModelId,
+        backupModelId: patch.backupModelId === undefined ? current.backupModelId : patch.backupModelId,
         thinkingEffort: patch.thinkingEffort === undefined ? current.thinkingEffort : patch.thinkingEffort,
         limits:
           patch.limits === undefined
@@ -3744,7 +3753,7 @@ export class Registry {
       const changed = this.db
         .query(
           `UPDATE agents
-           SET display_name=?,instructions=?,model_id=?,memory_model_id=?,thinking_effort=?,limits_json=?,
+           SET display_name=?,instructions=?,model_id=?,memory_model_id=?,backup_model_id=?,thinking_effort=?,limits_json=?,
                knowloom_kb=?,knowloom_kbs=?,dream_time=?,kind=?,qca_agent_id=?,qca_environment_id=?,a2a_card_url=?,a2a_auth=?,a2a_skills_json=?,a2a_published=?,
                disclose_knowledge_sources=?,disclose_code_paths=?,skills_json=?,pzone_access=?,service_profile_json=?,workspace_directories_json=?,mcp_servers_json=?,continuous_task_enabled=?,read_only=?,
                revision=revision+1,updated_at=?
@@ -3755,6 +3764,7 @@ export class Registry {
           parsed.instructions,
           parsed.modelId,
           parsed.memoryModelId,
+          parsed.backupModelId,
           parsed.thinkingEffort,
           JSON.stringify(parsed.limits),
           parsed.knowloomKbs[0] ?? null,
@@ -3877,12 +3887,12 @@ export class Registry {
     this.db
       .query(
         `INSERT INTO agent_revisions(
-           agent_id,revision,display_name,instructions,model_id,memory_model_id,thinking_effort,
+           agent_id,revision,display_name,instructions,model_id,memory_model_id,backup_model_id,thinking_effort,
            capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,
            kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,a2a_published,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,workspace_directories_json,mcp_servers_json,continuous_task_enabled,read_only,
            enabled,created_at
          )
-         SELECT agent_id,revision,display_name,instructions,model_id,memory_model_id,thinking_effort,
+         SELECT agent_id,revision,display_name,instructions,model_id,memory_model_id,backup_model_id,thinking_effort,
                 capability_packs,coding_execution_mode,limits_json,knowloom_kb,knowloom_kbs,dream_time,
                 kind,qca_agent_id,qca_environment_id,a2a_card_url,a2a_auth,a2a_skills_json,a2a_published,disclose_knowledge_sources,disclose_code_paths,skills_json,pzone_access,service_profile_json,workspace_directories_json,mcp_servers_json,continuous_task_enabled,read_only,
                 enabled,?

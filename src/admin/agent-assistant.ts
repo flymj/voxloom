@@ -64,7 +64,7 @@ patch 可用字段（${ASSISTANT_FIELDS.join("、")}）：
 - serviceProfile: {portrait: "engineering"|"project"|"research"|"panda"|"fox"|"cat"|"robot", specialty: string≤60, tagline: string≤100, intro: string≤600, example: string≤250}，必须给出完整对象，纯文本不含 HTML
 - instructions: string，1-64000 字符，必须是修改后的完整指令全文（不是片段）
 - dreamTime: "HH:mm" 或 null
-- modelId / memoryModelId: 只能取 context.availableModels 中的 id（memoryModelId 也可为 null）
+- modelId / memoryModelId / backupModelId: 只能取 context.availableModels 中的 id（memoryModelId / backupModelId 也可为 null）；备用模型必须与主模型不同
 - thinkingEffort: "auto"|"none"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max"|"ultra" 或 null
 - limits: 对象，可含 maxConcurrentTasks、maxChildAgentsPerTask、maxTaskRuntimeSeconds、maxChildRuntimeSeconds、maxToolCallsPerTask，值为正整数或 null（不限）；只写要变化的项
 - skills: [{name, digest}]，完整的目标列表，只能取 context.installedSkills 中已安装的 name 与 digest（最多 64 个）
@@ -184,7 +184,7 @@ export function interpretAssistantOutput(raw: string, context: AssistantContext)
     const value = checked.data as Record<string, unknown>;
     for (const key of Object.keys(candidate)) candidate[key] = value[key];
     const models = new Set(context.models.map(model => model.id));
-    for (const field of ["modelId", "memoryModelId"] as const) {
+    for (const field of ["modelId", "memoryModelId", "backupModelId"] as const) {
       const id = candidate[field];
       if (typeof id === "string" && !models.has(id)) invalid.add(field);
     }

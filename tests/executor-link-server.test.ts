@@ -141,6 +141,19 @@ const CTX = { runtimeRunId: "rt-1", executionRunId: "task-1", callId: "c1", dead
 function bytesOf(chunks: Uint8Array[]): string { return Buffer.concat(chunks).toString("utf8"); }
 
 describe("private model request profile", () => {
+  test("backup has an independently scoped grant that is revoked with the run", async () => {
+    const grants: unknown[] = [], revoked: string[] = [];
+    const { server, dir } = await startServer({ grantPrivateModel: grant => { grants.push(grant); return `grant-${grants.length}`; }, revokePrivateModel: id => { revoked.push(id); } });
+    const executor = await connectReady(server, dir, { dispatchParams: linkSchemas.dispatchParams });
+    const primary = { route: { tenantRoot: "/owner", modelId: "primary", providerId: "p", model: "m", requestProfile: "standard" as const }, apiFormat: "openai" as const, entry: {} };
+    const backup = { ...primary, route: { ...primary.route, modelId: "backup", model: "backup" } };
+    const started = await server.dispatchRun({ ...dispatchArgs(), privateModel: primary, backupPrivateModel: backup });
+    expect(grants).toHaveLength(2);
+    expect(executor.dispatches[0]).toMatchObject({ privateModel: { grantId: "grant-1" }, backupPrivateModel: { grantId: "grant-2", modelId: "backup" } });
+    expect(JSON.stringify(executor.dispatches[0])).not.toContain("/owner");
+    server.releaseRun(started.runRef);
+    expect(revoked.sort()).toEqual(["grant-1", "grant-2"]);
+  });
   test("dispatch carries the owner's profile through the strict schema without upstream details", async () => {
     const grants: unknown[] = [];
     const { server, dir } = await startServer({ grantPrivateModel: (grant) => { grants.push(grant); return "test-grant"; } });

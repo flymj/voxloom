@@ -103,3 +103,13 @@ test.each([
   const events = projectRunEnvelope(envelope);
   expect(events).toEqual([{ kind: "stage", code: envelope.type === "run.started" ? "run_started" : "tool_batch_done" }]);
 });
+test("model failover projects meaningful progress without provider error details", () => {
+  const events = projectRunEnvelope({ type: "model.failover", data: { from_model_id: "private:primary", to_model_id: "private:backup", reason: "private provider payload" } });
+  expect(events).toEqual([
+    { kind: "body.commit", outputId: "model-failover", text: "主模型暂时无法继续，已切换备用模型接力。", purpose: "progress" },
+  ]);
+  expect(JSON.stringify(events)).not.toContain("private");
+  expect(projectOutputEvent({ kind: "discarded", outputId: "primary", reasonCode: "model_failover", sequence: 2, occurredAt: 1 })).toEqual([
+    { kind: "body.reset", outputId: "primary", reasonCode: "model_failover" },
+  ]);
+});

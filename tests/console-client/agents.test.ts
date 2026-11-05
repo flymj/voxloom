@@ -167,6 +167,33 @@ test("same-named models remain distinguishable by provider through selection and
   expect(h.document.body.textContent).not.toContain("private.invalid");
 });
 
+test("backup selection survives model refresh and local/remote draft switches", async () => {
+  const catalog = { options: [{ id: "primary", label: "P" }, { id: "backup", label: "B" }], efforts: {}, qca: qcaReady };
+  const h = await editorHarness({ modelId: "primary" }, catalog);
+  h.input("field-backupModelId", "backup", "change");
+  expect(h.draft().backupModelId).toBe("backup");
+  h.ui.updateModels(catalog, "");
+  expect(h.byId("field-backupModelId").value).toBe("backup");
+  h.input("field-kind", "qca", "change");
+  expect(h.draft().backupModelId).toBeNull();
+  h.input("field-kind", "local", "change");
+  expect(h.draft().backupModelId).toBe("backup");
+});
+
+test("backup model creates, changes and clears through the real Console API", async () => {
+  const m = await model(), f = await fixture();
+  await mkdir(join(f.root, "runtime"), { recursive: true });
+  await writeFile(join(f.root, "runtime/runtime-models.json"), JSON.stringify({ providers: { fixture: { base_url: "https://example.invalid/v1", api_format: "openai" } }, catalog: { "fixture:model": { provider: "fixture", model: "primary" }, "fixture:backup": { provider: "fixture", model: "backup" } } }));
+  const draft = { ...m.emptyAgentDraft(), displayName: "Backup API", modelId: "fixture:model", backupModelId: "fixture:backup" };
+  const created = await m.saveAgent(f.request, null, draft);
+  expect(created.backupModelId).toBe("fixture:backup");
+  await expect(m.saveAgent(f.request, null, { ...draft, modelId: "missing-primary" })).rejects.toMatchObject({ status: 400 });
+  await expect(m.saveAgent(f.request, created, { ...m.agentDraft(created), backupModelId: "not-authorized" })).rejects.toMatchObject({ status: 400 });
+  const cleared = await m.saveAgent(f.request, created, { ...m.agentDraft(created), backupModelId: null });
+  expect(cleared.backupModelId).toBeNull();
+  expect((await m.loadAgents(f.request))[0]?.backupModelId).toBeNull();
+});
+
 test("QCA catalog uses the actual server report and remote creation needs no local model", async () => {
   const m = await model(), f = await fixture(true);
   const choices = await m.loadModels(f.request);

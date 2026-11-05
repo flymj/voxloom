@@ -131,6 +131,14 @@ test("account worker cannot opt into or apply root projection", async () => {
     else process.env.VOXLOOM_ACCOUNT_WORKER = previous;
   }
 });
+test("disabled Agents retain configured backup model references", async () => {
+  const { Registry } = await import("../src/storage/registry.ts"), { readPlatformModelReferences } = await import("../src/config/platform-model-sync.ts");
+  const root = fixture(), registry = Registry.open(join(root, "registry.sqlite"));
+  const agent = registry.createAgent({ displayName: "A", modelId: "old", backupModelId: "backup" });
+  registry.setAgentEnabled(agent.agentId, false, agent.revision); registry.close();
+  expect(readPlatformModelReferences(root)).toContainEqual({ modelId: "backup", kind: "agent", id: agent.agentId });
+});
+
 test("external agents do not create Runtime model references", async () => {
   const { Database } = await import("bun:sqlite"),
     { readPlatformModelReferences } = await import(

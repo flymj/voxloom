@@ -50,6 +50,7 @@ export interface AgentDraft {
 
   continuousTask?: { enabled: boolean };
   displayName: string; instructions: string; modelId: string; thinkingEffort: Effort | null;
+  backupModelId?: string | null;
   limits: AgentLimits; knowloomKbs: string[]; mcpServers: string[]; discloseKnowledgeSources: boolean; discloseCodePaths: boolean;
   dreamTime: string | null; kind: "local" | "qca" | "a2a"; qcaAgentId: string; qcaEnvironmentId: string;
   a2aCardUrl: string; a2aAuth: "none" | "bearer"; a2aSkills: string[];
@@ -82,6 +83,10 @@ export type AgentRequest = (path: string, options?: ApiOptions) => Promise<unkno
 // Also used by controller validation, including save-and-leave. Only persisted
 // remote IDs are grandfathered; a vanished unsaved choice is not an archive.
 export function validateAgentSelection(draft: AgentDraft, catalog: ModelChoices, original: AgentDraft | null): string | null {
+  if (draft.backupModelId != null) {
+    if (draft.kind !== "local" || draft.backupModelId === draft.modelId) return "备用模型必须是与主模型不同的本地模型。";
+    if (!catalog.options.some(model => model.id === draft.backupModelId)) return "备用模型已不可用，请重新选择或关闭备用模型。";
+  }
   if (draft.kind === "a2a") {
     if (original?.kind !== "a2a" && draft.modelId !== "a2a:remote") return "转换为外部 A2A Agent 必须明确使用远端模型 a2a:remote。";
     return draft.pzoneAccess !== "off" ? "外部 A2A Agent 不能接待会话，请明确将 PZone 可见范围设为不开放。" : null;
@@ -98,7 +103,7 @@ export function validateAgentSelection(draft: AgentDraft, catalog: ModelChoices,
 }
 
 export function emptyAgentDraft(): AgentDraft {
-  return { continuousTask: { enabled: false }, serviceProfile: emptyServiceProfile(), displayName: "", instructions: "", modelId: "", thinkingEffort: null,
+  return { continuousTask: { enabled: false }, serviceProfile: emptyServiceProfile(), displayName: "", instructions: "", modelId: "", backupModelId: null, thinkingEffort: null,
     limits: { maxConcurrentTasks: null, maxChildAgentsPerTask: null, maxTaskRuntimeSeconds: null, maxChildRuntimeSeconds: null, maxToolCallsPerTask: null },
     knowloomKbs: [], mcpServers: [], discloseKnowledgeSources: false, discloseCodePaths: false, dreamTime: null,
     kind: "local", qcaAgentId: "", qcaEnvironmentId: "", a2aCardUrl: "", a2aAuth: "none", a2aSkills: [], a2aPublished: false, pzoneAccess: "off", skills: [], workspaceDirectories: defaultWorkspaceDirectories(), readOnly: false };
@@ -137,6 +142,7 @@ export function validateAgentDraft(value: AgentDraft, isNew: boolean): string | 
   if (skillError) return skillError;
   if (!bounded(value.displayName, 1, 120)) return "请填写名称（最多 120 个字符）。";
   if (!bounded(value.modelId, 1, 200)) return "请选择模型。";
+  if (value.backupModelId != null && (!bounded(value.backupModelId, 1, 200) || value.backupModelId === value.modelId || value.kind !== "local")) return "备用模型必须是与主模型不同的本地模型。";
   if (!bounded(value.instructions, isNew ? 0 : 1, 64_000)) return "请检查指令内容（最多 64000 个字符）。";
   if (!["local", "qca", "a2a"].includes(value.kind) || !["off", "registered", "public"].includes(value.pzoneAccess)) return "Agent 类型或可见范围无效。";
   if (value.thinkingEffort !== null && !effortValues.includes(value.thinkingEffort)) return "思考强度无效。";
@@ -194,7 +200,7 @@ export function agentDraft(agent: AgentRecord | AgentDraft): AgentDraft {
   // A persisted-field allowlist also excludes editor state from untyped callers.
   const draft = emptyAgentDraft();
   for (const key of Object.keys(draft) as Array<keyof AgentDraft>) {
-    if (agent[key] === undefined && key.startsWith("a2a")) continue;
+    if (agent[key] === undefined && (key.startsWith("a2a") || key === "backupModelId")) continue;
     (draft as unknown as Record<string, unknown>)[key] = structuredClone(key === "continuousTask" && agent[key] === undefined ? { enabled: false } : key === "serviceProfile" && agent[key] === undefined ? emptyServiceProfile() : key === "mcpServers" && agent[key] === undefined ? [] : key === "workspaceDirectories" && agent[key] === undefined ? defaultWorkspaceDirectories() : agent[key]);
   }
   return draft;
@@ -369,6 +375,7 @@ export function changedFieldLabels(draft: AgentDraft, original: AgentDraft | nul
   const checks: Array<[string, boolean]> = [
     ["名称", draft.displayName !== original.displayName], ["模型", draft.modelId !== original.modelId || draft.kind !== original.kind], ["思考强度", draft.thinkingEffort !== original.thinkingEffort],
     ["指令", draft.instructions !== original.instructions], ["Skill", !same(draft.skills, original.skills)],
+    ["备用模型", (draft.backupModelId ?? null) !== (original.backupModelId ?? null)],
     ["持续任务", !same(draft.continuousTask ?? { enabled: false }, original.continuousTask ?? { enabled: false })],
     ["MCP", !same(draft.mcpServers ?? [], original.mcpServers ?? [])], ["知识库", !same(draft.knowloomKbs, original.knowloomKbs)], ["工作目录", !same(draft.workspaceDirectories, original.workspaceDirectories)],
     ["介绍", !same(draft.serviceProfile, original.serviceProfile)], ["高级", !same(draft.limits, original.limits) || draft.pzoneAccess !== original.pzoneAccess || draft.dreamTime !== original.dreamTime],

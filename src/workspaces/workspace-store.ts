@@ -3707,7 +3707,7 @@ export class WorkspaceStore {
       lineage.bindingEpoch ?? null,
     ];
     return this.#database.transaction(() => {
-      assertManagedModelSelection(dirname(dirname(this.paths.root)),{modelId:record.agentSnapshot.modelId});
+      assertManagedModelSelection(dirname(dirname(this.paths.root)),{modelId:record.agentSnapshot.modelId, ...(record.agentSnapshot.backupModelId === undefined ? {} : { backupModelId: record.agentSnapshot.backupModelId })});
       const placeholders = values.map(() => "?").join(",");
       this.#database
         .query(

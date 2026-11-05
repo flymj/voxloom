@@ -395,6 +395,9 @@ export class CodingTaskService {
     if (this.executor.executorKind === "aerie" && agent.skills.length > 0) {
       throw new Error("Agent-owned skills require the embedded Runtime executor; Aerie CLI does not support this scope yet");
     }
+    if (this.executor.executorKind === "aerie" && agent.backupModelId != null) {
+      throw new Error("备用模型接力需要内嵌 Runtime；外部 Aerie CLI 执行器暂不支持，请使用内嵌 Runtime 或关闭该 Agent 的备用模型。");
+    }
     const selectedRepositories = this.#resolveAdmissionRepositories({
       installation,
       codingWorkspace,
@@ -413,6 +416,7 @@ export class CodingTaskService {
       displayName: agent.displayName,
       instructions: agent.instructions,
       modelId: agent.modelId,
+      backupModelId: agent.backupModelId,
       ...(agent.thinkingEffort == null ? {} : { thinkingEffort: agent.thinkingEffort }),
       limits: { ...agent.limits },
       discloseCodePaths: agent.discloseCodePaths,
@@ -643,6 +647,7 @@ export class CodingTaskService {
       displayName: agent.displayName,
       instructions: agent.instructions,
       modelId: agent.modelId,
+      backupModelId: agent.backupModelId,
       ...(agent.thinkingEffort == null ? {} : { thinkingEffort: agent.thinkingEffort }),
       limits: { ...agent.limits },
       // A delegate runs on a machine VoxLoom cannot enumerate, so there is no

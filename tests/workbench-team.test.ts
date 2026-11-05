@@ -43,6 +43,7 @@ function agent(name: string, id = crypto.randomUUID()): AgentDefinition {
     instructions: `${name} 负责自己的事。`,
     modelId: "fixture:model",
     memoryModelId: null,
+    backupModelId: null,
     a2aCardUrl: "",
     a2aAuth: "none" as const,
     a2aSkills: [],

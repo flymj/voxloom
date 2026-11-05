@@ -38,9 +38,9 @@ export const ownerMessageArgsSchema = z.object({ text: z.string().min(1).max(160
 export const ownerMessageResultSchema = z.object({ status: z.enum(["accepted", "unknown", "failed"]), reason: z.string().max(128).optional() }).strict();
 export const selfDescribeArgsSchema = z.object({}).strict();
 /** Only these Agent fields may be changed by the Agent itself; every other key is rejected. */
-export const SELF_CONFIG_KEYS = ["displayName", "serviceProfile", "instructions", "modelId", "thinkingEffort", "knowloomKbs", "mcpServers"] as const;
+export const SELF_CONFIG_KEYS = ["displayName", "serviceProfile", "instructions", "modelId", "backupModelId", "thinkingEffort", "knowloomKbs", "mcpServers"] as const;
 export const selfConfigPatchSchema = agentCreateObjectSchema
-  .pick({ displayName: true, serviceProfile: true, instructions: true, modelId: true, thinkingEffort: true, knowloomKbs: true, mcpServers: true })
+  .pick({ displayName: true, serviceProfile: true, instructions: true, modelId: true, backupModelId: true, thinkingEffort: true, knowloomKbs: true, mcpServers: true })
   .partial().strict()
   .refine(value => Object.values(value).some(entry => entry !== undefined), "empty_patch");
 export const selfUpdateConfigArgsSchema = z.object({

@@ -49,8 +49,9 @@ export async function updateAgentConfig(input: {
   const parsed = selfUpdateConfigArgsSchema.safeParse(input.args);
   if (!parsed.success) throw new SelfExecutionError("self_invalid_input");
   const patch = Object.fromEntries(Object.entries(parsed.data.patch).filter(([, value]) => value !== undefined));
-  if (typeof patch.modelId === "string") {
-    try { input.resolveModel(request.agent.ownerAccountId, patch.modelId); }
+  for (const model of [patch.modelId, patch.backupModelId]) {
+    if (typeof model !== "string") continue;
+    try { input.resolveModel(request.agent.ownerAccountId, model); }
     catch { throw new SelfExecutionError("self_model_unavailable"); }
   }
   if (input.updateAgent === undefined) throw new SelfExecutionError("self_unavailable");
