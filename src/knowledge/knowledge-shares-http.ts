@@ -2,12 +2,15 @@ import { accountFailure, accountJson, AccountHttpError, readAccountJson } from "
 import type { AccountUser } from "../accounts/store.ts";
 import { KnowledgeShareError, type KnowledgeShareService } from "./knowledge-shares.ts";
 
+import type { KnowledgeOfferService } from "./knowledge-offers.ts";
+
 const PREFIX = "/api/auth/v1/knowledge-shares";
 
 export interface KnowledgeSharesHttpOptions {
   auth: { user(request: Request): AccountUser | null };
   service: Pick<KnowledgeShareService, "list" | "create" | "withdraw">;
   origin: string;
+  offers?: Pick<KnowledgeOfferService, "list" | "set">;
 }
 
 /** Owner API of KnowledgeShares (cookie session). Creation is reachable only for the export and group flows that
@@ -25,10 +28,16 @@ export class KnowledgeSharesHttp {
       if (expected !== null && expected !== user.userId) {
         throw new AccountHttpError(409, "account_changed", "The active account changed. Reload before continuing.");
       }
+      if (request.method === "GET" && path === `${PREFIX}/offers` && this.options.offers) return accountJson(200, { kbs: await this.options.offers.list(user.userId) });
       if (request.method === "GET" && path === PREFIX) return accountJson(200, { shares: this.options.service.list(user.userId) });
       if (request.method === "POST") {
         if (request.headers.get("origin") !== this.options.origin) {
           throw new AccountHttpError(403, "origin_rejected", "Request origin was rejected.");
+        }
+        if (path === `${PREFIX}/offers` && this.options.offers) {
+          const body = await readAccountJson(request) as { kbId?: unknown; discoverable?: unknown } | null;
+          if (typeof body?.kbId !== "string" || typeof body?.discoverable !== "boolean") throw new AccountHttpError(400, "invalid_request", "kbId and discoverable are invalid.");
+          return accountJson(200, { kb: await this.options.offers.set(user.userId, body.kbId, body.discoverable) });
         }
         if (path === PREFIX) {
           const body = await readAccountJson(request) as { kbIds?: unknown; audience?: unknown; label?: unknown } | null;

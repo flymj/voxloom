@@ -442,7 +442,7 @@ test("service-contract fixture keeps the pin until an explicit upgrade and has n
 
 // 共享来源 section (R6-1): one source, plugins, MCP tools with a judged level, a chosen level and a per-tool status.
 const tools = [{ name: "get_quote", tier: "read", share: "read", description: "Quote" }, { name: "submit_order", tier: "write", share: "write", description: "Order" }, { name: "list_items", tier: "read", share: "read", description: "" }, { name: "drop_all", tier: "write", share: "denied", description: "" }];
-const candidates = [{ accountId: "acc1", displayName: "Alice", plugins: [{ id: "calendar", label: "Calendar" }, { id: "mail", label: "Mail" }], mcpServers: [{ serverId: "alice-crm", label: "Alice CRM" }] }];
+const candidates = [{ accountId: "acc1", displayName: "Alice", plugins: [{ id: "calendar", label: "Calendar" }, { id: "mail", label: "Mail" }], knowledgeBases: [{ kbId: "kb_a", name: "Handbook" }, { kbId: "kb_b", name: "Guide" }], mcpServers: [{ serverId: "alice-crm", label: "Alice CRM" }] }];
 const sourceOf = (over: Record<string, unknown> = {}) => ({ accountId: null, plugins: [], mcp: [], confirmations: [], ...over });
 const quotesShare = (toolRows: Array<Record<string, unknown>>, confirmations: unknown[] = []) => sourceOf({ mcp: [{ serverId: "quotes", tools: toolRows }], confirmations });
 async function sharedSetup(opts: { kind?: string; shareSource?: unknown; shared?: any[]; extra?: Record<string, unknown>; readOnly?: boolean; cands?: any[]; put?: (path: string, options: any) => Promise<unknown> } = {}) {
@@ -750,11 +750,13 @@ test("a stale ingress policy keeps the draft and does not patch the Agent", asyn
 });
 
 // K2: knowledge in the share config. Default none; typed ids are a pending request; confirmed grants are echoed back by shareId.
-test("knowledge: a typed KB id is sent as a pending request; a confirmed grant is echoed by shareId and can be removed", async () => {
+test("knowledge: offered KB checkboxes are sent as a pending request; a confirmed grant is echoed by shareId and can be removed", async () => {
   const h = await sharedSetup({ kind: "group", readOnly: false }); await openEditor(h);
   tick(h, "share-source-enabled"); h.input("share-source-account", "acc1", "change");
   expect(h.page.node.textContent).toContain("默认不共享知识库");
-  h.input("share-source-kb-ids", "kb_a, kb_b", "change");
+  expect(h.page.node.querySelector("#share-source-kb-ids")).toBe(null);
+  expect(h.page.node.textContent).toContain("Handbook");
+  tick(h, "share-source-kb-kb_a"); tick(h, "share-source-kb-kb_b");
   expect(h.page.node.textContent).toContain("申请知识库 kb_a、kb_b");
   tick(h, "share-source-ack"); h.button("保存共享来源").click(); await flush();
   expect(put(h)[0]!.options.body.shareSource.knowledge).toEqual([{ kbIds: ["kb_a", "kb_b"] }]);
@@ -762,11 +764,38 @@ test("knowledge: a typed KB id is sent as a pending request; a confirmed grant i
 
   const saved = { accountId: "acc1", plugins: [], mcp: [], confirmations: [], knowledge: [{ kbIds: ["kb_ok"], requestedAt: 1, shareId: "sh-1", confirmedAt: 2 }, { kbIds: ["kb_wait"], requestedAt: 3 }] };
   const g = await sharedSetup({ kind: "group", readOnly: false, shareSource: saved }); await openEditor(g);
-  expect(g.page.node.textContent).toContain("已由来源帐号确认"); expect(g.page.node.textContent).toContain("待来源帐号确认");
+  expect(g.page.node.textContent).toContain("已由来源帐号确认"); expect(g.page.node.textContent).toContain("不再接受申请");
   expect(g.button("保存共享来源").disabled).toBe(true);
   (g.page.node.querySelectorAll("button") as TestNode[]).find(b => b.textContent === "移除")!.click(); await flush();
+  expect(g.button("保存共享来源").disabled).toBe(true);
+  (g.page.node.querySelectorAll("button") as TestNode[]).find(b => b.textContent === "移除申请")!.click();
   expect(g.button("保存共享来源").disabled).toBe(false);
   g.button("保存共享来源").click(); await flush();
-  expect(put(g)[0]!.options.body.shareSource.knowledge).toEqual([{ kbIds: ["kb_wait"] }]);
+  expect(put(g)[0]!.options.body.shareSource.knowledge).toEqual([]);
   g.dispose();
+});
+
+test("knowledge choices reset on source switch and detached choices cannot restore old KBs", async () => {
+  const h = await sharedSetup({cands: [...candidates, {accountId:"acc2", displayName:"Bob", plugins:[], mcpServers:[], knowledgeBases:[]}]}); await openEditor(h);
+  tick(h,"share-source-enabled"); h.input("share-source-account","acc1","change");
+  const stale = h.byId("share-source-kb-kb_a"); tick(h,"share-source-kb-kb_a");
+  h.input("share-source-account","acc2","change"); stale.checked = true; stale.dispatch("change");
+  expect(h.page.node.textContent).not.toContain("Handbook"); expect(h.page.node.textContent).not.toContain("申请知识库 kb_a");
+  expect(h.page.node.querySelector("#share-source-kb-ids")).toBe(null); h.dispose();
+});
+
+test("detached pending removal cannot remove the current source's request", async () => {
+  const h = await sharedSetup({cands: [...candidates, {accountId:"acc2", displayName:"Bob", plugins:[], mcpServers:[], knowledgeBases:[{kbId:"kb_a", name:"Bob handbook"}]}]}); await openEditor(h);
+  tick(h,"share-source-enabled"); h.input("share-source-account","acc1","change"); tick(h,"share-source-kb-kb_a");
+  const stale = h.button("移除申请");
+  h.input("share-source-account","acc2","change"); tick(h,"share-source-kb-kb_a"); stale.click();
+  expect(h.page.node.textContent).toContain("申请知识库 kb_a"); h.dispose();
+});
+
+test("knowledge offer withdrawn after selection shows actionable Chinese feedback", async () => {
+  const h = await sharedSetup({put: async () => { throw {status: 409, code: "group_share_knowledge_unavailable", message: "Knowledge offer unavailable"}; }}); await openEditor(h);
+  tick(h,"share-source-enabled"); h.input("share-source-account","acc1","change"); tick(h,"share-source-kb-kb_a"); tick(h,"share-source-ack");
+  h.button("保存共享来源").click(); await flush();
+  expect(h.page.node.textContent).toContain("所选知识库已不再接受申请或暂时无法读取，请重新读取共享目录后选择。");
+  expect(h.page.node.textContent).not.toContain("Knowledge offer unavailable"); h.dispose();
 });

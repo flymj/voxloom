@@ -1,4 +1,5 @@
 import {join} from "node:path";
+import { KnowledgeOfferService, listOwnerKnowledge } from "./knowledge/knowledge-offers.ts";
 import {readPlatformModelSyncStatus,syncPlatformModels,readPlatformModelReferences} from "./config/platform-model-sync.ts";
 import { readMaskedSecret } from "./cli/prompt.ts";
 import {
@@ -3350,6 +3351,9 @@ export async function runCli(
           const store = openPluginDocumentStore(invocation.paths.root, (userId) => registry.accounts().getUser(userId)?.enabled === true);
           try { return store.installed(id).map(({ pluginId }) => ({ id: pluginId, label: pluginId })); } finally { store.close(); }
         },
+        knowledgeBases: (id) => new KnowledgeOfferService({ registry, listOwnKbs: owner => listOwnerKnowledge(invocation.paths, owner) }).discover(id),
+        knowledgeRequestAllowed: (id, kbIds) => registry.accounts().getUser(id)?.enabled === true
+          && kbIds.every(kbId => registry.knowledgeOffers().isDiscoverable(id, kbId)),
         listCandidates: () => registry.accounts().listUsers().filter((user) => user.enabled).map((user) => ({ accountId: user.userId, displayName: user.displayName })),
         mcpServers: () => [],
       },

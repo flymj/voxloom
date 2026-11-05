@@ -91,7 +91,7 @@ const file = (name = "notes.md", text = "abc") => ({ name, size: text.length, ar
 const writes = (h: Harness) => h.calls.filter(c => c.options?.method && c.options.method !== "GET");
 
 test("managed page is lazy, personal-only, and unavailable is not an empty catalog", async () => {
-  const h = await setup(); expect(h.calls).toHaveLength(0); await h.page.refresh(); expect(selectedKb(h)).toBe(""); expect(h.calls.every(c => c.path === P + "/capabilities" || c.path === P + "/kbs" || c.path.startsWith("/knowledge/s") || c.path === "/knowledge/visible" || c.path === "/agents" || c.path === "/knowledge/create-jobs")).toBe(true); h.dispose();
+  const h = await setup(); expect(h.calls).toHaveLength(0); await h.page.refresh(); expect(selectedKb(h)).toBe(""); expect(h.calls.every(c => c.path === "/api/auth/v1/knowledge-shares/offers" || c.path === P + "/capabilities" || c.path === P + "/kbs" || c.path.startsWith("/knowledge/s") || c.path === "/knowledge/visible" || c.path === "/agents" || c.path === "/knowledge/create-jobs")).toBe(true); h.dispose();
   const op = await setup(undefined, true); await op.page.refresh(); expect(op.calls).toHaveLength(0); expect(op.page.node.textContent).toContain("个人账号"); op.dispose();
   const bad = await setup(async () => { throw { status: 503, message: "SECRET" }; }); await bad.page.refresh(); expect(bad.page.node.textContent).toContain("不可用"); expect(bad.page.node.textContent).not.toContain("暂无知识库"); expect(bad.page.node.textContent).not.toContain("SECRET"); bad.dispose();
 });
@@ -574,4 +574,31 @@ test("the managed build flow is a stepper inside the detail pane showing only th
   expect(later.document.body.querySelectorAll("button").some((x: any) => x.textContent === "提交构建任务" && !x.hidden && !x.ancestors().some((p: any) => p.hidden))).toBe(true);
   expect(rowOf(later, "kb:" + kbId).querySelectorAll("td")[2].textContent).toBe("构建中");
   later.dispose();
+});
+
+ test("own managed KB offers default off and save an explicit discovery choice", async () => {
+ const f = fixture(); const h = await setup(async (path, options) => path === "/api/auth/v1/knowledge-shares/offers" ? options?.method === "POST" ? { kb: { kbId, name: kb.name, discoverable: options.body.discoverable } } : { kbs: [{ kbId, name: kb.name, discoverable: false }] } : f.handler(path, options));
+ await h.page.refresh(); await choose(h);
+ const box = h.byId("knowledge-offer-" + kbId); expect(box.checked).toBe(false); box.checked = true; box.dispatch("change"); await flush();
+ expect(writes(h).at(-1)).toMatchObject({path: "/api/auth/v1/knowledge-shares/offers", options: {body: {kbId, discoverable:true}}});
+ expect(h.page.node.textContent).toContain("仍需你逐群确认"); h.dispose();
+ });
+
+test("offer load cannot apply after account changes and disposal", async () => {
+  for (const dispose of [false, true]) {
+    const wait = deferred<any>(), f = fixture();
+    const h = await setup(async (path, options) => path === "/api/auth/v1/knowledge-shares/offers" ? wait.promise : f.handler(path, options));
+    await h.page.refresh(); await choose(h);
+    if (dispose) h.dispose(); else h.context.session.user = { ...h.context.session.user, userId: "other-account" };
+    wait.resolve({ kbs: [{ kbId, name: kb.name, discoverable: true }] }); await flush();
+    expect(h.page.node.querySelector("#knowledge-offer-" + kbId)).toBe(null);
+    if (!dispose) h.dispose();
+  }
+});
+
+test("failed offers fail closed and never show controls for unavailable own resources", async () => {
+  const f = fixture(), h = await setup(async (path, options) => { if (path === "/api/auth/v1/knowledge-shares/offers") throw new Error("private failure"); return f.handler(path, options); });
+  await h.page.refresh(); await choose(h);
+  expect(h.page.node.querySelector("#knowledge-offer-" + kbId)).toBe(null);
+  expect(h.page.node.textContent).toContain("共享意愿暂时无法读取"); expect(h.page.node.textContent).not.toContain("private failure"); h.dispose();
 });
