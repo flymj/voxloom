@@ -14,7 +14,7 @@ test('a1 and github work without dws configuration and builtin bootstrap preserv
         const registry = new PluginRegistry(store.plugins());
         for (const id of ['a1', 'github', 'dws', 'gerrit', 'gitlab']) {
             const captured = registry.capture(id);
-            expect(captured?.selection.ref.version).toBe(id === 'gerrit' ? '0.1.1' : '0.1.0');
+            expect(captured?.selection.ref.version).toBe(id === 'gerrit' ? '0.1.2' : '0.1.1');
             expect(captured?.commandsReady).toBe(false);
             const pkg = await registry.resolve(captured!.selection.ref);
             expect(pkg.definition.skills.map(s => s.name)).toContain('usage');
@@ -52,7 +52,7 @@ test('history-suppressed bootstrap restores hidden cleanup resources even with n
         builtins.bootstrapBuiltinPlugins(store, {});
         expect(registry.capture('dws')).toBe(null);
         const capture = store.bindingPluginResources(user, 'dws', candidate.generation)!;
-        expect(capture.selection.ref.version).toBe('0.1.0');
+        expect(capture.selection.ref.version).toBe('0.1.1');
         expect(capture.selection.dependencyBindingRef).toBe(null);
         expect(capture.commandsReady).toBe(false);
         expect(await new PluginReferences(store.plugins()).collectUnreferencedPluginPackages()).toEqual([]);
@@ -82,11 +82,11 @@ test('supplement import requires an explicit new version and verified source dig
     writeFileSync(join(bundle, 'a1', 'SKILL.md'), '# Synthetic pinned A1 usage\n');
     try {
         const digest = supplements.supplementalSourceDigest(bundle, ['a1']);
-        await expect(supplements.buildSupplementalBuiltinPackage({ pluginId: 'a1', version: '0.1.0', bundleRoot: bundle, expectedDigest: digest, outputRoot: join(root, 'out') })).rejects.toThrow();
-        await expect(supplements.buildSupplementalBuiltinPackage({ pluginId: 'a1', version: '0.1.1', bundleRoot: bundle, expectedDigest: '0'.repeat(64), outputRoot: join(root, 'out') })).rejects.toThrow();
-        const pkg = await supplements.buildSupplementalBuiltinPackage({ pluginId: 'a1', version: '0.1.1', bundleRoot: bundle, expectedDigest: digest, outputRoot: join(root, 'out') });
+        await expect(supplements.buildSupplementalBuiltinPackage({ pluginId: 'a1', version: '0.1.1', bundleRoot: bundle, expectedDigest: digest, outputRoot: join(root, 'out') })).rejects.toThrow();
+        await expect(supplements.buildSupplementalBuiltinPackage({ pluginId: 'a1', version: '0.1.2', bundleRoot: bundle, expectedDigest: '0'.repeat(64), outputRoot: join(root, 'out') })).rejects.toThrow();
+        const pkg = await supplements.buildSupplementalBuiltinPackage({ pluginId: 'a1', version: '0.1.2', bundleRoot: bundle, expectedDigest: digest, outputRoot: join(root, 'out') });
         expect(pkg.definition.skills.map(s => s.name)).toEqual(['usage', 'a1']);
-        expect(pkg.ref.version).toBe('0.1.1');
+        expect(pkg.ref.version).toBe('0.1.2');
     }
     finally {
         removeBuiltinFixture(root);
