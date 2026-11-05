@@ -31,13 +31,13 @@ export function projectTwinCard(input: TwinCardProjectionInput): TwinCardSnapsho
     return { title: "任务已完成", content: input.finalText, flowStatus: 3, lastSeq };
   }
   const trace: string[] = ["已收到，正在处理…"];
-  let flowStatus: 1 | 2 | 4 = 1;
+  let flowStatus: 1 | 2 = 1;
   for (const logged of fresh) {
     const event = logged.event;
     if (event.kind === "stage") {
       if (event.code === "tool_batch") {
         trace.push("正在执行下一步…");
-        flowStatus = 4;
+        flowStatus = 2;
       } else if (event.code === "reply_started") {
         trace.push("正在生成回复…");
         flowStatus = 2;
@@ -49,7 +49,7 @@ export function projectTwinCard(input: TwinCardProjectionInput): TwinCardSnapsho
         .slice(0, MAX_LINE_CHARS);
       if (line !== "") {
         trace.push(line);
-        flowStatus = 4;
+        flowStatus = 2;
       }
     }
   }
@@ -121,14 +121,13 @@ export function projectTwinTrace(input: { steps: readonly TraceStep[]; lastSeq: 
   const fresh = input.steps.filter(step => step.seq > input.lastSeq);
   const lastSeq = fresh.reduce((max, step) => Math.max(max, step.seq), input.lastSeq);
   const lines: string[] = [];
-  let flowStatus: 1 | 2 | 4 = 1;
+  let flowStatus: 1 | 2 = 1;
   for (const step of fresh) {
     const line = step.kind === "model.tool.request.completed" ? toolLine(step) : TRACE_STEPS[step.kind] ?? null;
     if (line === null || line === "") continue;
     if (lines.at(-1) === line) continue;
     lines.push(line);
-    if (step.kind === "run.completed") flowStatus = 2;
-    else if (step.kind === "model.tool.request.completed") flowStatus = 4;
+    flowStatus = 2;
   }
   let content = [TRACE_HEADER, ...lines.slice(-(MAX_TRACE_LINES - 1))].join("\n");
   while (Buffer.byteLength(content, "utf8") > MAX_BYTES) content = content.slice(0, -1);

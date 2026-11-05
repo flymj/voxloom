@@ -25,7 +25,7 @@ test("running trace is bounded and redacted", () => {
     event: { kind: "body.commit", outputId: `p${i}`, purpose: "progress", text: `步骤 ${i} password=secret` },
   })) as never;
   const result = projectTwinCard({ events, lastSeq: 0, finalText: null, failed: false });
-  expect(result.flowStatus).toBe(4);
+  expect(result.flowStatus).toBe(2);
   expect(result.content.split("\n").length).toBeLessThanOrEqual(9);
   expect(result.content).toContain("已收到，正在处理");
   expect(result.content).not.toContain("secret");
@@ -74,5 +74,5 @@ test("trace progress deduplicates consecutive lines, redacts secrets and stays b
   expect(result.content).toContain("正在搜索：同一个问题");
   expect(result.content).toContain("password=[REDACTED]");
   expect(result.content).not.toContain("abcdefghijklmnop");
-  expect(result.flowStatus).toBe(4);
+  expect(result.flowStatus).toBe(2);
 });

@@ -64,7 +64,7 @@ test('progress is throttled by time and by an unchanged projection', async () =>
     now = 4_000;
     await refreshTwinCards({ cards, port, identity, owner, taskEventsPage: () => ({ events }), now: () => now });
     expect(port.updates).toHaveLength(1);
-    expect(port.updates[0]).toMatchObject({ flowStatus: 4 });
+    expect(port.updates[0]).toMatchObject({ flowStatus: 2 });
     expect(port.updates[0]!.content).toContain('正在执行下一步');
     expect(cards.forTask('task-1')).toMatchObject({ lastEventSeq: 1, updatedAt: 4_000 });
     now = 4_500;
@@ -95,7 +95,7 @@ test('host trace supplies the card with human progress', async () => {
     expect(port.updates).toHaveLength(1);
     expect(port.updates[0]!.content).toContain('已收到任务，准备处理');
     expect(port.updates[0]!.content).toContain('正在搜索：CUDA EGM');
-    expect(port.updates[0]!.flowStatus).toBe(4);
+    expect(port.updates[0]!.flowStatus).toBe(2);
     expect(cards.forTask('task-1')).toMatchObject({ lastEventSeq: 2 });
   } finally { cards.close(); rmSync(root, { recursive: true, force: true }); }
 });
