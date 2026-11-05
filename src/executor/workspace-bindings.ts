@@ -57,6 +57,11 @@ export class ExecutorWorkspaceBindings {
     this.#assertDirectory(path);
     return this.#bind(id, path, "allocated");
   }
+  /** Existing binding for a scope, without allocating one. Parent-only seeding reads a run's own workspace here. */
+  lookup(scope: ExecutorWorkspaceScope): string | null {
+    const row = this.#row(identity(scope));
+    return row === null ? null : row.physical_path;
+  }
   /** Stops unresolved migrations before any empty directory can be created. */
   block(scope: ExecutorWorkspaceScope, reason = "workspace_migration_required"): void {
     if (!/^[a-z][a-z0-9_]{0,63}$/.test(reason)) throw Error("workspace_binding_invalid");

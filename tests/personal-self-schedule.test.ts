@@ -135,9 +135,11 @@ describe("runScheduleOperation gates", () => {
 });
 
 function stub() {
-  const state = { self: null as SelfExecutionPort | null, await: Promise.withResolvers<{ status: string }>() };
+  const state = { self: null as SelfExecutionPort | null, await: Promise.withResolvers<{ status: string }>(),
+    seed: null as { from: { contextKey: string }; to: { contextKey: string }; files: string[] } | null, seedCalls: 0 };
   const link: PersonalExecutorLink = {
     isLive: () => true,
+    seedWorkspace: async (input) => { state.seed = input; state.seedCalls += 1; return { workspaceId: "workspace-v1-test", copied: [...input.files] }; },
     dispatchRun: async (a) => { state.self = a.self ?? null; return { runRef: "ref-1", runtimeRunId: "rt-1", taskId: "task-1" }; },
     resumeRun: async () => ({ runtimeRunId: "rt-1", taskId: "task-1" }),
     runStatus: async () => ({ status: "completed" }), cancelRun: async () => {}, awaitRun: () => state.await.promise, releaseRun: () => {},
@@ -169,7 +171,7 @@ function fixture(owner = A) {
     return { id, port: s.state.self! };
   };
   const notes = async (id: string) => (await service.trace(A, id, { after: 0, limit: 200 })).steps.filter(step => step.kind === "task.self_management");
-  return { service, start, notes, agent };
+  return { service, start, notes, agent, state: s.state };
 }
 
 test('robot tool uses the tracked caller and refuses web, cancelled, expired and forged invocations', async () => {
@@ -218,6 +220,16 @@ describe("schedule_* through the service port", () => {
     expect(JSON.stringify(notes)).not.toContain("very secret");
     const view = await port.invoke("describe", {}, ctx()) as { available_operations: string[] };
     expect(view.available_operations).toEqual(expect.arrayContaining(["schedule_create", "schedule_list", "schedule_history"]));
+  });
+  test("creating a schedule seeds its own workspace from the creating run", async () => {
+    const f = fixture();
+    const { port } = await f.start();
+    await port.invoke("schedule_create" as never, { message: "m", schedule: daily }, ctx());
+    expect(f.state.seedCalls).toBe(1);
+    expect(f.state.seed?.files).toEqual(["sail_sync/SPEC.md", "SPEC.md"]);
+    expect(f.state.seed?.from.contextKey).toMatch(/^[a-f0-9]{64}$/u);
+    expect(f.state.seed?.to.contextKey).toMatch(/^[a-f0-9]{64}$/u);
+    expect(f.state.seed?.to.contextKey).not.toBe(f.state.seed?.from.contextKey);
   });
   test("refusals are recorded for mutating operations", async () => {
     const f = fixture();

@@ -1,6 +1,7 @@
 import { inProcess } from "@aerie/agent-core";
 import { agentLoopBindingForDispatch, createAgentLoopCapabilityProvider, type AgentLoopCapabilityRun } from "./agent-loop-capability.ts";
 import { ExecutorWorkspaceBindings, type ExecutorWorkspaceScope } from "./workspace-bindings.ts";
+import { seedWorkspaceFiles } from "./workspace-seed.ts";
 import { preparePluginResources, validatePluginPreparationReceipts, type PreparedPluginRunResources } from "./plugin-resources.ts";
 import { parseTextGuards } from "../domain.ts";
 import { pluginSupportParamsSchema, pluginSupportResultSchema, pluginPrepareParamsSchema, pluginPrepareResultSchema, pluginCommandResultSchema, type PluginRunSnapshot } from "./plugin-contract.ts";
@@ -826,6 +827,17 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
             if(ctx.signal.aborted || created.isClosed)throw Error("plugin_preparation_invalid");
             preparations.set(p.preparationId,{...result,transfers:p.packages});return result.receipts;
           }catch(error){throw Error(error instanceof Error&&error.message==="plugin_skill_conflict"?"plugin_namespace_conflict":"plugin_preparation_invalid");}
+        },
+      });
+      created.register(EXECUTOR_METHODS.seedWorkspace, {
+        params: linkSchemas.workspaceSeedParams, result: linkSchemas.workspaceSeedResult, codes,
+        handler(p) {
+          if (workspaceBindings === null) throw new Error("run_failed");
+          // `from` must already be bound (the creating run); `to` is allocated here so the schedule starts with a dir.
+          const source = workspaceBindings.lookup(p.from);
+          if (source === null) return { workspaceId: null, copied: [] };
+          const binding = workspaceBindings.resolve(p.to);
+          return { workspaceId: binding.workspaceId, copied: seedWorkspaceFiles({ sourceDir: source, targetDir: binding.path, files: p.files }) };
         },
       });
       created.register(EXECUTOR_METHODS.dispatch, {

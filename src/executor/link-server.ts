@@ -64,6 +64,7 @@ import { joinedArgvBytes, NATIVE_CLI_MAX_ARG_BYTES, NATIVE_CLI_MAX_ARGV_COUNT, N
 export const EXECUTOR_METHODS = Object.freeze({
   dispatch: "run.dispatch", resume: "run.resume", status: "run.status", cancel: "run.cancel", await: "run.await",
   eventSupport: "run.eventSupport", pluginSupport: "plugins.support", pluginPrepare: "plugins.prepare",
+  seedWorkspace: "workspace.seed",
 } as const);
 export const PARENT_METHODS = Object.freeze({
   bindRun: "personal.bindRun", authorize: "personal.authorize", execute: "personal.execute",
@@ -169,6 +170,12 @@ export const linkSchemas = {
     /** Trusted skill refs (Agent-selected + shared library) the executor may fetch with `skills.fetch`; no paths. */
     skillScope: skillScopeWireSchema.optional(),
   }).strict(),
+  workspaceSeedParams: z.object({
+    from: executorWorkspaceScopeSchema,
+    to: executorWorkspaceScopeSchema,
+    files: z.array(z.string().min(1).max(512)).min(1).max(16),
+  }).strict(),
+  workspaceSeedResult: z.object({ workspaceId: z.string().min(1).max(128).nullable(), copied: z.array(z.string().min(1).max(512)).max(16) }).strict(),
   resumeParams: z.object({ runRef, input: jsonObject }).strict(),
   runRefParams: z.object({ runRef }).strict(),
   machineParams: z.discriminatedUnion("operation", [
@@ -436,6 +443,11 @@ export interface ExecutorLinkServer {
   eventSupport(): boolean | null;
   pluginSupport(): boolean | null;
   probePluginSupport(): Promise<boolean>;
+  /**
+   * Copy a small whitelist of relative files from one run workspace (`from`, must already be bound) into a schedule
+   * workspace (`to`, allocated on demand). Never overwrites existing files. Older executors lack this method.
+   */
+  seedWorkspace(input: { from: ExecutorWorkspaceScope; to: ExecutorWorkspaceScope; files: string[] }): Promise<{ workspaceId: string | null; copied: string[] }>;
   /** `personal` null: an ordinary run, every personal call from the executor for it is refused. */
   dispatchRun(input: {
     plugins?: PluginDispatch;
@@ -1099,6 +1111,10 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
     eventSupport: () => current !== null && current.live && !current.ended ? current.eventSupport : null,
     pluginSupport:()=>current!==null&&current.live&&!current.ended?current.pluginSupported??null:null,
     probePluginSupport:()=>probePluginSupport(liveSession()),
+    async seedWorkspace(input) {
+      // Best effort by contract: callers keep the schedule usable when the executor is old or offline.
+      return await rpc(liveSession(), EXECUTOR_METHODS.seedWorkspace, input, linkSchemas.workspaceSeedResult);
+    },
     async dispatchRun(args) {
       let dispatchSent = false;
       try {
