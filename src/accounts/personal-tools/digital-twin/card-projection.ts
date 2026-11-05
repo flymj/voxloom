@@ -20,6 +20,12 @@ const MAX_TRACE_LINES = 8;
 const MAX_BYTES = 6 * 1024;
 const MAX_LINE_CHARS = 240;
 
+/** Markdown list items keep one step per line; a single newline would be a soft wrap in the card. */
+function renderTrace(header: string, lines: readonly string[]): string {
+  const body = lines.map(line => `- ${line}`).join("\n");
+  return body === "" ? header : `${header}\n\n${body}`;
+}
+
 /** Pure projection from public run events to one DWS streaming-card value. */
 export function projectTwinCard(input: TwinCardProjectionInput): TwinCardSnapshot {
   const fresh = input.events.filter(event => event.readSeq > input.lastSeq);
@@ -54,7 +60,7 @@ export function projectTwinCard(input: TwinCardProjectionInput): TwinCardSnapsho
     }
   }
   const [head, ...tail] = trace;
-  let content = [head, ...tail.slice(-(MAX_TRACE_LINES - 1))].join("\n");
+  let content = renderTrace(head, tail.slice(-(MAX_TRACE_LINES - 1)));
   while (Buffer.byteLength(content, "utf8") > MAX_BYTES) content = content.slice(0, -1);
   return { title: "思考中", content, flowStatus, lastSeq };
 }
@@ -129,7 +135,7 @@ export function projectTwinTrace(input: { steps: readonly TraceStep[]; lastSeq: 
     lines.push(line);
     flowStatus = 2;
   }
-  let content = [TRACE_HEADER, ...lines.slice(-(MAX_TRACE_LINES - 1))].join("\n");
+  let content = renderTrace(TRACE_HEADER, lines.slice(-(MAX_TRACE_LINES - 1)));
   while (Buffer.byteLength(content, "utf8") > MAX_BYTES) content = content.slice(0, -1);
   return { title: "思考中", content, flowStatus, lastSeq };
 }
