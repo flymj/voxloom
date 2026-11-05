@@ -52,13 +52,14 @@ test("host trace becomes short human steps without raw identifiers", () => {
   expect(result.lastSeq).toBe(7);
   expect(result.content.split("\n")).toEqual([
     "已收到，正在处理…",
-    "已收到任务，准备处理",
-    "开始执行",
-    "正在搜索：NVIDIA CUDA 13.1 EGM",
-    "正在阅读：docs.nvidia.com",
-    "正在读取工具返回的内容",
-    "正在查看文件：report.md",
-    "正在整理最终答案",
+    "",
+    "- 已收到任务，准备处理",
+    "- 开始执行",
+    "- 正在搜索：NVIDIA CUDA 13.1 EGM",
+    "- 正在阅读：docs.nvidia.com",
+    "- 正在读取工具返回的内容",
+    "- 正在查看文件：report.md",
+    "- 正在整理最终答案",
   ]);
   expect(result.content).not.toContain("artifact://");
   expect(result.content).not.toContain("/Users/owner");
@@ -70,8 +71,9 @@ test("trace progress deduplicates consecutive lines, redacts secrets and stays b
   const result = projectTwinTrace({ steps: query, lastSeq: 0 });
   const lines = result.content.split("\n");
   expect(lines[0]).toBe("已收到，正在处理…");
-  expect(lines).toHaveLength(8);
-  expect(result.content).toContain("正在搜索：同一个问题");
+  expect(lines).toHaveLength(9);
+  expect(lines[1]).toBe("");
+  expect(result.content).toContain("- 正在搜索：同一个问题");
   expect(result.content).toContain("password=[REDACTED]");
   expect(result.content).not.toContain("abcdefghijklmnop");
   expect(result.flowStatus).toBe(2);
