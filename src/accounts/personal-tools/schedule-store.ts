@@ -109,8 +109,11 @@ export function isoWithZone(instant: number, timezone: string): string {
 export function describeSchedule(record: ScheduleRecord): string { return summarizeRoutineSchedule(record.schedule); }
 
 /** A one-shot that has fired and has nothing pending: it no longer counts toward the quota nor shows in active lists. */
-const FINISHED_ONE_SHOT = `json_extract(s.schedule_json,'$.kind')='once' AND s.next_run_at IS NULL AND s.last_fired_at IS NOT NULL
-  AND NOT EXISTS (SELECT 1 FROM personal_schedule_runs r WHERE r.schedule_id=s.schedule_id AND (r.outcome='pending' OR r.delivery_outcome='pending'))`;
+function finishedOneShot(db: Database): string {
+  const deliveryOutcome = db.query<{ name: string }, []>("PRAGMA table_info(personal_schedule_runs)").all().some(column => column.name === "delivery_outcome");
+  return `json_extract(s.schedule_json,'$.kind')='once' AND s.next_run_at IS NULL AND s.last_fired_at IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM personal_schedule_runs r WHERE r.schedule_id=s.schedule_id AND (r.outcome='pending'${deliveryOutcome ? " OR r.delivery_outcome='pending'" : ""}))`;
+}
 
 export class PersonalScheduleStore {
   readonly #db: Database;
@@ -138,7 +141,7 @@ export class PersonalScheduleStore {
     if (!parsedSource.success || (parsedSource.data?.kind === "conversation" && (parsedSource.data.agentId !== input.agentId || parsedSource.data.ownerAccountId !== input.userId))) return fail("invalid_input");
     const userId = text(input.userId), owner = text(input.ownerAccountId), agentId = text(input.agentId), requestId = text(input.createdFromRequestId);
     return this.#db.transaction(() => {
-      const live = this.#db.query<{ n: number }, [string]>(`SELECT COUNT(*) AS n FROM personal_schedules s WHERE s.user_id=? AND s.deleted_at IS NULL AND NOT (${FINISHED_ONE_SHOT})`).get(userId)!.n;
+      const live = this.#db.query<{ n: number }, [string]>(`SELECT COUNT(*) AS n FROM personal_schedules s WHERE s.user_id=? AND s.deleted_at IS NULL AND NOT (${finishedOneShot(this.#db)})`).get(userId)!.n;
       if (live >= SCHEDULE_LIMIT) return fail("schedule_limit");
       const scheduleId = randomUUID();
       const next = nextRoutineOccurrence(schedule, input.now);
@@ -181,7 +184,7 @@ export class PersonalScheduleStore {
       .run(JSON.stringify(source), schedule.scheduleId, schedule.userId, schedule.revision).changes === 1;
   }
   list(userId: string, options?: { includeFinished?: boolean }): ScheduleRecord[] {
-    const filter = options?.includeFinished === true ? "" : ` AND NOT (${FINISHED_ONE_SHOT})`;
+    const filter = options?.includeFinished === true ? "" : ` AND NOT (${finishedOneShot(this.#db)})`;
     return this.#db.query<Row, [string]>(`SELECT * FROM personal_schedules s WHERE s.user_id=? AND s.deleted_at IS NULL${filter} ORDER BY s.created_at,s.schedule_id`).all(userId).map(record);
   }
   update(userId: string, scheduleId: string, expectedRevision: number, patch: { message?: unknown; schedule?: unknown; destination?: unknown }, now: number): ScheduleRecord {
