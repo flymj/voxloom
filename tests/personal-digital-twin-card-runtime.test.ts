@@ -1,0 +1,130 @@
+import { expect, test } from 'bun:test';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { TwinCardStore } from '../src/accounts/personal-tools/digital-twin/card-store.ts';
+import { cardAwareSender, ensureTwinCard, failTwinCard, refreshTwinCards } from '../src/accounts/personal-tools/digital-twin/card-runtime.ts';
+import type { TwinCardCreateReceipt, TwinCardDwsPort, TwinCardUpdateReceipt } from '../src/accounts/personal-tools/digital-twin/card-port.ts';
+import type { LoggedEvent } from '../src/accounts/personal-tools/run-events/model.ts';
+import type { TwinSendReceipt } from '../src/accounts/personal-tools/digital-twin/dws-port.ts';
+
+const owner = '11111111-1111-4111-8111-111111111111';
+const identity = { ownerAccountId: owner, organizationId: 'org', subjectId: 'person', generation: 1 };
+const accepted = { taskId: 'task-1', twinId: 'twin-1', conversationId: 'room', messageId: 'message-1' };
+const event = (readSeq: number, value: LoggedEvent['event']): LoggedEvent => ({ readSeq, source: { taskId: 'task-1', runRound: 0, sourceSeq: readSeq }, event: value, at: 0 });
+
+class Port implements TwinCardDwsPort {
+  creates: Array<{ content: string; flowStatus: number }> = [];
+  updates: Array<{ content: string; flowStatus: number; bizId: string }> = [];
+  private seq = 0;
+  constructor(private readonly create?: () => TwinCardCreateReceipt, private readonly update: () => TwinCardUpdateReceipt = () => ({ status: 'updated' })) {}
+  async createCard() { const receipt = this.create ? this.create() : { status: 'created' as const, bizId: `biz-${++this.seq}` }; if (receipt.status === 'created') this.creates.push({ content: '', flowStatus: 0 }); return receipt; }
+  async updateCard(_identity: unknown, input: { bizId: string; content: string; flowStatus: number }) { this.updates.push({ bizId: input.bizId, content: input.content, flowStatus: input.flowStatus }); return this.update(); }
+}
+
+function freshStore(): { root: string; cards: TwinCardStore } {
+  const root = mkdtempSync(join(tmpdir(), 'twin-card-runtime-'));
+  mkdirSync(join(root, 'control'), { mode: 0o700 });
+  return { root, cards: TwinCardStore.open(root) };
+}
+
+test('a card is created once per admitted task and never recreated', async () => {
+  const { root, cards } = freshStore(); const port = new Port(); let now = 1_000;
+  try {
+    await ensureTwinCard({ cards, port, identity, now: () => now }, accepted);
+    expect(port.creates).toHaveLength(1);
+    expect(cards.forTask('task-1')).toMatchObject({ state: 'active', bizId: 'biz-1', lastEventSeq: 0, updatedAt: 1_000 });
+    now = 5_000;
+    await ensureTwinCard({ cards, port, identity, now: () => now }, accepted);
+    expect(port.creates).toHaveLength(1);
+  } finally { cards.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('definitive and ambiguous creation failures are terminal for the card', async () => {
+  const { root, cards } = freshStore();
+  try {
+    const failed = new Port(() => ({ status: 'failed', reason: 'denied' }));
+    await ensureTwinCard({ cards, port: failed, identity, now: () => 1 }, { ...accepted, taskId: 'failed' });
+    expect(cards.forTask('failed')).toMatchObject({ state: 'fallback', reason: 'denied' });
+    await ensureTwinCard({ cards, port: failed, identity, now: () => 2 }, { ...accepted, taskId: 'failed' });
+    expect(failed.creates).toHaveLength(0);
+    const unknown = new Port(() => ({ status: 'unknown', reason: 'timeout' }));
+    await ensureTwinCard({ cards, port: unknown, identity, now: () => 3 }, { ...accepted, taskId: 'unknown' });
+    expect(cards.forTask('unknown')).toMatchObject({ state: 'unknown', reason: 'timeout' });
+    await ensureTwinCard({ cards, port: unknown, identity, now: () => 4 }, { ...accepted, taskId: 'unknown' });
+    expect(unknown.creates).toHaveLength(0);
+  } finally { cards.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('progress is throttled by time and by an unchanged projection', async () => {
+  const { root, cards } = freshStore(); const port = new Port(); let now = 1_000;
+  let events: LoggedEvent[] = [event(1, { kind: 'stage', code: 'tool_batch' })];
+  try {
+    await ensureTwinCard({ cards, port, identity, now: () => now }, accepted);
+    now = 4_000;
+    await refreshTwinCards({ cards, port, identity, owner, taskEventsPage: () => ({ events }), now: () => now });
+    expect(port.updates).toHaveLength(1);
+    expect(port.updates[0]).toMatchObject({ flowStatus: 4 });
+    expect(port.updates[0]!.content).toContain('正在执行下一步');
+    expect(cards.forTask('task-1')).toMatchObject({ lastEventSeq: 1, updatedAt: 4_000 });
+    now = 4_500;
+    await refreshTwinCards({ cards, port, identity, owner, taskEventsPage: () => ({ events }), now: () => now });
+    expect(port.updates).toHaveLength(1);
+    now = 7_000;
+    await refreshTwinCards({ cards, port, identity, owner, taskEventsPage: () => ({ events }), now: () => now });
+    expect(port.updates).toHaveLength(1);
+    events = [...events, event(2, { kind: 'body.commit', outputId: 'o', text: '正在读取提交记录', purpose: 'progress' })];
+    now = 10_000;
+    await refreshTwinCards({ cards, port, identity, owner, taskEventsPage: () => ({ events }), now: () => now });
+    expect(port.updates).toHaveLength(2);
+    expect(port.updates[1]!.content).toContain('正在读取提交记录');
+    expect(cards.forTask('task-1')).toMatchObject({ lastEventSeq: 2 });
+  } finally { cards.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a failed task collapses the card to the safe failure line', async () => {
+  const { root, cards } = freshStore(); const port = new Port();
+  try {
+    await ensureTwinCard({ cards, port, identity, now: () => 1 }, accepted);
+    await failTwinCard({ cards, port, identity, now: () => 2 }, 'task-1', 'executor_disconnected');
+    expect(port.updates).toHaveLength(1);
+    expect(port.updates[0]).toMatchObject({ flowStatus: 5, content: '本次任务未完成，详情可在 Console 查看。' });
+    expect(cards.forTask('task-1')).toMatchObject({ state: 'failed', reason: 'executor_disconnected' });
+  } finally { cards.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a final answer replaces the trace on the same card without a text reply', async () => {
+  const { root, cards } = freshStore(); const port = new Port(); let sent = 0;
+  const text = { send: async (): Promise<TwinSendReceipt> => { sent++; return { status: 'sent' }; } };
+  try {
+    await ensureTwinCard({ cards, port, identity, now: () => 1 }, accepted);
+    const sender = cardAwareSender({ cards, port, text, draftFor: () => ({ taskId: 'task-1' }), now: () => 2 });
+    const receipt = await sender.send(identity, { conversationId: 'room', replyToMessageId: 'trigger', expectedSenderId: 'self', text: '最终答案', idempotencyKey: 'delivery-1' }, new AbortController().signal);
+    expect(receipt.status).toBe('sent');
+    expect(sent).toBe(0);
+    expect(port.updates).toHaveLength(1);
+    expect(port.updates[0]).toMatchObject({ bizId: 'biz-1', flowStatus: 3, content: '最终答案' });
+    expect(cards.forTask('task-1')).toMatchObject({ state: 'final' });
+  } finally { cards.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a failed or thrown card update falls back to exactly one text reply', async () => {
+  const { root, cards } = freshStore();
+  const inputs: string[] = [];
+  const text = { send: async (_identity: unknown, input: { text: string }): Promise<TwinSendReceipt> => { inputs.push(input.text); return { status: 'sent' }; } };
+  try {
+    const rejected = new Port(undefined, () => ({ status: 'failed', reason: 'card_update_failed' }));
+    await ensureTwinCard({ cards, port: rejected, identity, now: () => 1 }, accepted);
+    const first = await cardAwareSender({ cards, port: rejected, text, draftFor: () => ({ taskId: 'task-1' }) }).send(identity, { conversationId: 'room', replyToMessageId: 'trigger', expectedSenderId: 'self', text: '答案一', idempotencyKey: 'd1' }, new AbortController().signal);
+    expect(first.status).toBe('sent');
+    expect(inputs).toEqual(['答案一']);
+    expect(cards.forTask('task-1')).toMatchObject({ state: 'fallback', reason: 'card_update_failed' });
+    await ensureTwinCard({ cards, port: rejected, identity, now: () => 5 }, accepted);
+    expect(rejected.creates).toHaveLength(1);
+    const thrown = new Port(() => ({ status: 'created', bizId: 'biz-2' }), () => { throw Error('network'); });
+    await ensureTwinCard({ cards, port: thrown, identity, now: () => 6 }, { ...accepted, taskId: 'task-2' });
+    await cardAwareSender({ cards, port: thrown, text, draftFor: () => ({ taskId: 'task-2' }) }).send(identity, { conversationId: 'room', replyToMessageId: 'trigger', expectedSenderId: 'self', text: '答案二', idempotencyKey: 'd2' }, new AbortController().signal);
+    expect(inputs).toEqual(['答案一', '答案二']);
+    expect(cards.forTask('task-2')).toMatchObject({ state: 'fallback', reason: 'card_update_unconfirmed' });
+  } finally { cards.close(); rmSync(root, { recursive: true, force: true }); }
+});

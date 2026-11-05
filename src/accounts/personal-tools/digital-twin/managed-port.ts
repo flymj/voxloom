@@ -3,6 +3,7 @@ import type {TwinCatchupWindow} from './catchup-store.ts';
 import { log } from "../../../observability/logger.ts";
 import { TwinSendBusyError, type PersonalControlStore } from "../control-store.ts";
 import { DwsEventDecoder, matchesDwsEventSlot, parseDwsGroupSearch, classifyDwsStreamFailure, type TwinDwsPort, type TwinTransportRecord, type TwinSendReceipt, type TwinSendInput } from "./dws-port.ts";
+import { parseTwinCardCreate, parseTwinCardUpdate, twinCardCreateArgv, twinCardUpdateArgv, type TwinCardCreateCommand, type TwinCardCreateReceipt, type TwinCardDwsPort, type TwinCardUpdateCommand, type TwinCardUpdateReceipt } from "./card-port.ts";
 import type { TwinIdentity } from "./model.ts";
 import type { createManagedDwsContractHost, TwinProbeFailure } from "./managed-contract.ts";
 import { TwinListener } from "./listener.ts";
@@ -25,7 +26,7 @@ export function isTwinContractUnavailable(error:unknown):boolean {
   return typeof error === "object" && error !== null && Object.getPrototypeOf(error) === Error.prototype && (error as Error).message === "twin_contract_unavailable";
 }
 /** Host-private adapter for the captured DWS account. */
-export class ManagedTwinDwsPort implements TwinDwsPort {
+export class ManagedTwinDwsPort implements TwinDwsPort, TwinCardDwsPort {
   constructor(private readonly store:PersonalControlStore, private readonly managed:ReturnType<typeof createManagedDwsContractHost>,
     private readonly sendPermits?:TwinSendPermitSource, private readonly assertSelfSelection?:(identity:TwinIdentity,selection:PluginResourceSelection)=>boolean,
     private readonly options:{windowMs?:number}={}) {
@@ -159,6 +160,47 @@ export class ManagedTwinDwsPort implements TwinDwsPort {
       }
       try {this.store.releaseTwinStream(pair);} catch { throw Error("cleanup_pending"); }
     }
+  }
+  async createCard(identity:TwinIdentity,input:TwinCardCreateCommand,signal:AbortSignal):Promise<TwinCardCreateReceipt> {
+    const argv=twinCardCreateArgv(input);
+    const outcome=await this.#runCard(identity,input.twinId,input.conversationId,argv,signal);
+    if(!outcome.ok) return outcome.stdout.length>0 ? parseTwinCardCreate(outcome.stdout) : {status:"failed",reason:outcome.reason};
+    return parseTwinCardCreate(outcome.stdout);
+  }
+  async updateCard(identity:TwinIdentity,input:TwinCardUpdateCommand,signal:AbortSignal):Promise<TwinCardUpdateReceipt> {
+    const argv=twinCardUpdateArgv(input);
+    const outcome=await this.#runCard(identity,input.twinId,input.conversationId,argv,signal);
+    if(!outcome.ok) return outcome.stdout.length>0 ? parseTwinCardUpdate(outcome.stdout) : {status:"failed",reason:outcome.reason};
+    return parseTwinCardUpdate(outcome.stdout);
+  }
+  async #runCard(identity:TwinIdentity,twinId:string,conversationId:string,argv:string[],signal:AbortSignal):Promise<{ok:true;stdout:string}|{ok:false;stdout:string;reason:string}> {
+    let claim:ReturnType<PersonalControlStore["claimProvider"]>|undefined;
+    let stage="binding";
+    const failed=(reason:string,stdout=""):{ok:false;stdout:string;reason:string}=>{log("warn","digital-twin","card_unavailable",{stage,reason,code:"returned"});return {ok:false,stdout,reason};};
+    try {
+      const account=this.store.currentBinding(identity.ownerAccountId,"dws",identity.generation);
+      if(!account.identity || account.identity.organizationId!==identity.organizationId || account.identity.subjectId!==identity.subjectId) return failed("twin_identity_invalid");
+      const group=this.store.twinInstances().listGroups(identity.ownerAccountId,twinId).find(item=>item.enabled && item.conversationId===conversationId && JSON.stringify(item.identity)===JSON.stringify(identity));
+      if(!group) return failed("twin_card_group_unavailable");
+      stage="probe";
+      if(!await this.managed.probe(identity,signal,{reportBusy:true})) return failed("twin_contract_unavailable");
+      stage="claim";
+      claim=this.store.claimTwinCard(identity.ownerAccountId,identity.generation,twinId,argv);
+      stage="capture";
+      const capture=this.store.claimPluginResources(claim); if(!capture?.commandsReady) return failed("twin_contract_unavailable");
+      stage="prepare";
+      const launch=await this.managed.host.prepare({userId:identity.ownerAccountId,pluginId:"dws",generation:identity.generation,claim,selection:capture.selection,config:{...capture.config},identity:account.identity,purpose:"twin_card",signal,deadline:Date.now()+30_000,argv});
+      stage="run";
+      const result=await this.managed.host.runPrepared(launch,()=>this.store.armTwinSearch(claim!,identity.generation),undefined,1_048_576);
+      if(result.cleanup!=="confirmed" || result.authority!=="valid" || result.truncated || result.processStatus!=="completed") return failed("twin_card_unconfirmed",result.stdout);
+      if(result.returncode!==0) return failed("twin_card_command_failed",result.stdout);
+      return {ok:true,stdout:result.stdout};
+    } catch (error) {
+      if(error instanceof TwinSendBusyError) return {ok:false,stdout:"",reason:"twin_dws_busy"};
+      const code=error instanceof Error && /^(?:CONFLICT|INVALID_INPUT|NOT_READY|CANCELLED|cleanup_pending|twin_card_[a-z_]+)$/.test(error.message)?error.message:"twin_card_unavailable";
+      log("warn","digital-twin","card_unavailable",{stage,reason:code,code:error instanceof Error && /^[a-z0-9_]{1,64}$/i.test(error.message)?error.message:"unclassified"});
+      return {ok:false,stdout:"",reason:code};
+    } finally { if(claim) try{this.store.releaseClaim(claim);}catch{/* Uncertain closure remains occupied. */} }
   }
   async send(identity:TwinIdentity,input:TwinSendInput,signal:AbortSignal):Promise<TwinSendReceipt> {
     const frozen=Object.freeze({identity:Object.freeze({...identity}),input:Object.freeze({...input})});

@@ -504,7 +504,7 @@ interface RuntimeOwner {
 const runtimeConnections = new WeakSet<object>();
 interface ClaimOwner {
   ticket: string; userId: string; provider: PersonalProvider; fence: number; purpose: PersonalProviderPurpose;
-  kind?: "twin_stream"; streamSlot?: string; twinSearchArgvHash?: string; twinSearchKind?: "search" | "self"; twinSearchTwinId?:string; twinHistory?: { window: TwinCatchupWindow; argv: string[]; identityJson: string; instance?:boolean };
+  kind?: "twin_stream"; streamSlot?: string; twinSearchArgvHash?: string; twinSearchKind?: "search" | "self" | "card"; twinSearchTwinId?:string; twinHistory?: { window: TwinCatchupWindow; argv: string[]; identityJson: string; instance?:boolean };
   cleanupOnly?: boolean;
   recoveredOwnerNonce?:string;
   ownerMessage?: { generation:number; identityJson:string; argv:string[]; scope:PersonalRunScope; requestId:string; authorize:()=>boolean };
@@ -783,7 +783,7 @@ export class PersonalControlStore {
   readonly #ownerNonce = randomUUID();
   readonly #claims = new WeakMap<PersonalProviderClaim, ClaimOwner>();
   readonly #twinStreams = new WeakMap<object, readonly PersonalProviderClaim[]>();
-  readonly #twinSearches = new WeakMap<PersonalProviderClaim, {generation:number; argv:string[]; configHash:string; identityJson:string;kind:"search"|"self";twinId?:string}>();
+  readonly #twinSearches = new WeakMap<PersonalProviderClaim, {generation:number; argv:string[]; configHash:string; identityJson:string;kind:"search"|"self"|"card";twinId?:string}>();
   readonly #twinRecoveryOwners = new Set<string>();
   readonly #intents = new WeakMap<PersonalProcessIntent, IntentOwner>();
   readonly #runtimeClaims = new WeakMap<PersonalRuntimeClaim, RuntimeOwner>();
@@ -1506,6 +1506,17 @@ export class PersonalControlStore {
       const argv=["chat","+chat-search","--query",query,"--page-all","--page-limit","10","-f","json"];
       this.#claimOwner(claim).twinSearchArgvHash=snapshotHash(argv);this.#claimOwner(claim).twinSearchKind="search";if(twinId!==undefined)this.#claimOwner(claim).twinSearchTwinId=twinId;
       this.#twinSearches.set(claim,{generation,configHash:config.hash,identityJson:config.identityJson,argv,kind:"search",...(twinId===undefined?{}:{twinId})});
+      return claim;
+    });
+  }
+  /** Host-only card operation: exact argv is frozen here, never supplied by a model or HTTP caller. */
+  claimTwinCard(userId:string,generation:number,twinId:string,argv:readonly string[]):PersonalProviderClaim {
+    if(typeof twinId!=="string" || !twinId || twinId.length>128 || !Array.isArray(argv) || argv.length<2 || argv.some(value=>typeof value!=="string" || value.length>32768 || /[\x00-\x1f\x7f]/.test(value)) || argv[0]!=="chat" || (argv[1]!=="+messages-send-card" && argv[1]!=="+messages-update-card")) fail("INVALID_INPUT");
+    return this.#decision(userId,undefined,()=>{
+      this.#binding(userId,"dws",generation); const config=this.#twinSearchConfiguration(userId,generation,twinId);
+      const claim=this.claimProvider(userId,"dws","operation");
+      const frozen=[...argv];this.#claimOwner(claim).twinSearchArgvHash=snapshotHash(frozen);this.#claimOwner(claim).twinSearchKind="card";this.#claimOwner(claim).twinSearchTwinId=twinId;
+      this.#twinSearches.set(claim,{generation,configHash:config.hash,identityJson:config.identityJson,argv:frozen,kind:"card",twinId});
       return claim;
     });
   }

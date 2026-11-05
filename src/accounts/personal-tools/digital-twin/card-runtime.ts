@@ -1,0 +1,117 @@
+import { createHash } from "node:crypto";
+import type { LoggedEvent } from "../run-events/model.ts";
+import type { TwinIdentity } from "./model.ts";
+import type { TwinSendInput, TwinSendReceipt } from "./dws-port.ts";
+import { projectTwinCard } from "./card-projection.ts";
+import type { TwinCardStore } from "./card-store.ts";
+import type { TwinCardDwsPort } from "./card-port.ts";
+
+/** The admitted task fields a card is bound to; supplied by the host, never by a model. */
+export interface TwinCardAccepted {
+  taskId: string;
+  twinId: string;
+  conversationId: string;
+  messageId: string;
+}
+
+export interface TwinCardDeps {
+  cards: TwinCardStore;
+  port: TwinCardDwsPort;
+  identity: TwinIdentity;
+  now?: () => number;
+}
+
+export interface TwinCardEvents {
+  events: readonly LoggedEvent[];
+}
+
+export interface TwinCardRefreshDeps extends TwinCardDeps {
+  owner: string;
+  taskEventsPage?: (userId: string, taskId: string, after: number, limit: number) => TwinCardEvents;
+  throttleMs?: number;
+}
+
+const digest = (content: string) => createHash("sha256").update(content, "utf8").digest("hex");
+const clock = (deps: { now?: () => number }) => deps.now ?? Date.now;
+
+/** Create the immediate card once per admitted task; an ambiguous creation is never retried. */
+export async function ensureTwinCard(deps: TwinCardDeps, accepted: TwinCardAccepted): Promise<void> {
+  const now = clock(deps);
+  let card;
+  try {
+    card = deps.cards.begin({ taskId: accepted.taskId, owner: deps.identity.ownerAccountId, twinId: accepted.twinId, identity: deps.identity, conversationId: accepted.conversationId, triggerMessageId: accepted.messageId }, now());
+  } catch { return; }
+  if (card.state !== "creating") return;
+  const initial = projectTwinCard({ events: [], lastSeq: 0, finalText: null, failed: false });
+  const receipt = await deps.port.createCard(deps.identity, {
+    twinId: accepted.twinId, conversationId: accepted.conversationId, triggerMessageId: accepted.messageId,
+    idempotencyKey: `card:${accepted.taskId}`, content: initial.content, flowStatus: initial.flowStatus,
+  }, AbortSignal.timeout(30_000));
+  try {
+    if (receipt.status === "created") deps.cards.created(accepted.taskId, receipt.bizId, digest(initial.content), initial.lastSeq, now());
+    else if (receipt.status === "unknown") deps.cards.unknown(accepted.taskId, receipt.reason, now());
+    else deps.cards.fallback(accepted.taskId, receipt.reason, now());
+  } catch { /* The ledger keeps its previous state; final delivery falls back to text. */ }
+}
+
+/** Push at most one progress update per throttle window; an unchanged projection is not sent. */
+export async function refreshTwinCards(deps: TwinCardRefreshDeps): Promise<void> {
+  const page = deps.taskEventsPage;
+  if (page === undefined) return;
+  const now = clock(deps);
+  const throttle = deps.throttleMs ?? 2_000;
+  for (const card of deps.cards.active(deps.owner)) {
+    if (card.state !== "active" || card.bizId === null) continue;
+    if (now() - card.updatedAt < throttle) continue;
+    let events: readonly LoggedEvent[];
+    try { events = page(deps.owner, card.taskId, 0, 1_000).events; } catch { continue; }
+    const snapshot = projectTwinCard({ events, lastSeq: 0, finalText: null, failed: false });
+    const contentDigest = digest(snapshot.content);
+    if (snapshot.lastSeq === card.lastEventSeq && contentDigest === card.contentDigest) continue;
+    try {
+      const receipt = await deps.port.updateCard(deps.identity, { twinId: card.twinId, conversationId: card.conversationId, triggerMessageId: card.triggerMessageId, idempotencyKey: `card:${card.taskId}`, bizId: card.bizId, content: snapshot.content, flowStatus: snapshot.flowStatus }, AbortSignal.timeout(30_000));
+      if (receipt.status === "updated") deps.cards.progress(card.taskId, contentDigest, snapshot.lastSeq, now());
+    } catch { /* A final delivery retries the same card or falls back to text. */ }
+  }
+}
+
+/** A failed or cancelled task collapses its card to the safe failure line. */
+export async function failTwinCard(deps: TwinCardDeps, taskId: string, reason: string): Promise<void> {
+  const card = deps.cards.forTask(taskId);
+  if (!card || card.state !== "active" || card.bizId === null) return;
+  const snapshot = projectTwinCard({ events: [], lastSeq: card.lastEventSeq, finalText: null, failed: true });
+  try {
+    const receipt = await deps.port.updateCard(deps.identity, { twinId: card.twinId, conversationId: card.conversationId, triggerMessageId: card.triggerMessageId, idempotencyKey: `card:${card.taskId}`, bizId: card.bizId, content: snapshot.content, flowStatus: 5 }, AbortSignal.timeout(30_000));
+    if (receipt.status === "updated") deps.cards.finish(taskId, "failed", reason, clock(deps)());
+  } catch { /* Preserve the active record for a bounded retry or text fallback. */ }
+}
+
+/** Final delivery replaces the trace with the answer on the same card, else uses the text sender. */
+export function cardAwareSender(deps: {
+  cards: TwinCardStore;
+  port: TwinCardDwsPort;
+  text: { send(identity: TwinIdentity, input: TwinSendInput, signal: AbortSignal): Promise<TwinSendReceipt> };
+  draftFor(idempotencyKey: string): { taskId: string } | null;
+  now?: () => number;
+}): { send(identity: TwinIdentity, input: TwinSendInput, signal: AbortSignal): Promise<TwinSendReceipt> } {
+  const now = clock(deps);
+  return { send: async (identity, input, signal) => {
+    const draft = deps.draftFor(input.idempotencyKey);
+    if (draft !== null) {
+      const card = deps.cards.forTask(draft.taskId);
+      if (card?.state === "active" && card.bizId !== null) {
+        try {
+          const updated = await deps.port.updateCard(identity, { twinId: card.twinId, conversationId: input.conversationId, triggerMessageId: input.replyToMessageId, idempotencyKey: input.idempotencyKey, bizId: card.bizId, content: input.text, flowStatus: 3 }, signal);
+          if (updated.status === "updated") {
+            deps.cards.finish(card.taskId, "final", null, now());
+            return { status: "sent" as const };
+          }
+          deps.cards.fallback(card.taskId, updated.reason, now());
+        } catch {
+          deps.cards.fallback(card.taskId, "card_update_unconfirmed", now());
+        }
+      }
+    }
+    return deps.text.send(identity, input, signal);
+  } };
+}

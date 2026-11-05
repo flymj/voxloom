@@ -149,9 +149,9 @@ export class TwinReceipts {
    this.db.query('DELETE FROM twin_instance_triggers WHERE twin_id=? AND identity_json=? AND conversation_id=? AND message_id=?').run(twinId,row.identity_json,row.conversation_id,row.message_id);return draft;
   }).immediate();
  }
- active(owner:string,twinId:string):Array<{taskId:string;identity:TwinIdentity;conversationId:string;messageId:string;senderId:string;groupId:string}> {
+ active(owner:string,twinId:string):Array<{taskId:string;identity:TwinIdentity;conversationId:string;messageId:string;senderId:string;groupId:string;revoked:boolean}> {
   if(!this.isUserEnabled(owner))return [];
-  return this.db.query<{task_id:string;identity_json:string;conversation_id:string;message_id:string;sender_id:string;group_id:string},[string,string]>("SELECT a.task_id,a.identity_json,a.conversation_id,a.message_id,json_extract(r.requester_json,'$.subject_id') AS sender_id,json_extract(r.source_json,'$.digitalTwin.groupId') AS group_id FROM twin_instance_active a JOIN twin_instances i ON i.id=a.twin_id JOIN personal_requests r ON r.request_id=a.task_id WHERE i.owner=? AND a.twin_id=? ORDER BY a.task_id").all(owner,twinId).map(row=>({taskId:row.task_id,identity:JSON.parse(row.identity_json),conversationId:row.conversation_id,messageId:row.message_id,senderId:row.sender_id,groupId:row.group_id}));
+  return this.db.query<{task_id:string;identity_json:string;conversation_id:string;message_id:string;sender_id:string;group_id:string;revoked_at:number|null},[string,string]>("SELECT a.task_id,a.identity_json,a.conversation_id,a.message_id,json_extract(r.requester_json,'$.subject_id') AS sender_id,json_extract(r.source_json,'$.digitalTwin.groupId') AS group_id,r.revoked_at FROM twin_instance_active a JOIN twin_instances i ON i.id=a.twin_id JOIN personal_requests r ON r.request_id=a.task_id WHERE i.owner=? AND a.twin_id=? ORDER BY a.task_id").all(owner,twinId).map(row=>({taskId:row.task_id,identity:JSON.parse(row.identity_json),conversationId:row.conversation_id,messageId:row.message_id,senderId:row.sender_id,groupId:row.group_id,revoked:row.revoked_at!==null}));
  }
  context(owner:string,twinId:string,identity:TwinIdentity,conversationId:string):TwinMessage[] {
   if(owner!==identity.ownerAccountId || !this.isUserEnabled(owner))return [];
