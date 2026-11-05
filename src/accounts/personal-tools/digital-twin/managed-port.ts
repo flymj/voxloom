@@ -197,8 +197,11 @@ export class ManagedTwinDwsPort implements TwinDwsPort, TwinCardDwsPort {
       return {ok:true,stdout:result.stdout};
     } catch (error) {
       if(error instanceof TwinSendBusyError) return {ok:false,stdout:"",reason:"twin_dws_busy"};
-      const code=error instanceof Error && /^(?:CONFLICT|INVALID_INPUT|NOT_READY|CANCELLED|cleanup_pending|twin_card_[a-z_]+)$/.test(error.message)?error.message:"twin_card_unavailable";
-      log("warn","digital-twin","card_unavailable",{stage,reason:code,code:error instanceof Error && /^[a-z0-9_]{1,64}$/i.test(error.message)?error.message:"unclassified"});
+      // PersonalControlError keeps its machine code in `code`; its message is human text.
+      const raw=error instanceof Error?((error as unknown as {code?:unknown}).code ?? error.message):"";
+      const candidate=typeof raw==="string"?raw:"";
+      const code=/^(?:CONFLICT|INVALID_INPUT|NOT_READY|CANCELLED|cleanup_pending|twin_card_[a-z_]+)$/.test(candidate)?candidate:"twin_card_unavailable";
+      log("warn","digital-twin","card_unavailable",{stage,reason:code,code:/^[a-z0-9_]{1,64}$/i.test(candidate)?candidate:"unclassified"});
       return {ok:false,stdout:"",reason:code};
     } finally { if(claim) try{this.store.releaseClaim(claim);}catch{/* Uncertain closure remains occupied. */} }
   }

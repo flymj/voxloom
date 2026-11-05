@@ -1511,7 +1511,7 @@ export class PersonalControlStore {
   }
   /** Host-only card operation: exact argv is frozen here, never supplied by a model or HTTP caller. */
   claimTwinCard(userId:string,generation:number,twinId:string,argv:readonly string[]):PersonalProviderClaim {
-    if(typeof twinId!=="string" || !twinId || twinId.length>128 || !Array.isArray(argv) || argv.length<2 || argv.some(value=>typeof value!=="string" || value.length>32768 || /[\x00-\x1f\x7f]/.test(value)) || argv[0]!=="chat" || (argv[1]!=="+messages-send-card" && argv[1]!=="+messages-update-card")) fail("INVALID_INPUT");
+    if(typeof twinId!=="string" || !twinId || twinId.length>128 || !Array.isArray(argv) || argv.length<2 || argv.some(value=>typeof value!=="string" || value.length>32768 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(value)) || argv[0]!=="chat" || (argv[1]!=="+messages-send-card" && argv[1]!=="+messages-update-card")) fail("INVALID_INPUT");
     return this.#decision(userId,undefined,()=>{
       this.#binding(userId,"dws",generation); const config=this.#twinSearchConfiguration(userId,generation,twinId);
       const claim=this.claimProvider(userId,"dws","operation");
