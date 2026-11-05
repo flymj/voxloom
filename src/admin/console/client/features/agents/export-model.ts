@@ -7,12 +7,14 @@ export interface ExportView {
   exportId: string; ownerName: string | null; sourceAgentId: string; displayName: string; state: ExportState; note: string; reason: string;
   createdAt: number; platformAgentId: string | null; knowledgeShareId: string | null;
   model: { modelId: string; resolved: ModelResolution } | null;
+  backupModel?: { modelId: string; resolved: ModelResolution } | null;
   skills: Array<{ name: string; digest: string; archived: boolean }>; mcp: ExportMcp[]; knowledge: Array<{ kbId: string; ref: string }>;
   missing: ExportMissing[]; readable: boolean;
 }
 export interface ExportPreview {
   agentId: string; displayName: string; instructions: string; serviceProfile: Record<string, string>;
   model: { modelId: string; resolved: ModelResolution }; thinkingEffort: string | null; limits: Record<string, number | null>;
+  backupModel?: { modelId: string; resolved: ModelResolution } | null;
   skills: Array<{ name: string; digest: string; available: boolean }>; mcp: ExportMcp[]; missing: ExportMissing[];
   knowledgeBases: Array<{ kbId: string; name: string }>; knowledgeAvailable: boolean;
 }
@@ -49,6 +51,7 @@ export function parseExport(raw: unknown): ExportView | null {
     state: row.state as ExportState, note: text(row.note), reason: text(row.reason), createdAt: typeof row.createdAt === "number" ? row.createdAt : 0,
     platformAgentId: typeof row.platformAgentId === "string" ? row.platformAgentId : null, knowledgeShareId: typeof row.knowledgeShareId === "string" ? row.knowledgeShareId : null,
     model: model(row.model),
+    backupModel: model(row.backupModel),
     skills: list(row.skills).flatMap(item => { const s = rec(item); return typeof s.name === "string" ? [{ name: s.name, digest: text(s.digest), archived: s.archived !== false }] : []; }),
     mcp: mcp(row.mcp),
     knowledge: list(row.knowledge).flatMap(item => { const k = rec(item); return typeof k.kbId === "string" && typeof k.ref === "string" ? [{ kbId: k.kbId, ref: k.ref }] : []; }),
@@ -63,6 +66,7 @@ export function parsePreview(value: unknown): ExportPreview | null {
   if (typeof row.agentId !== "string" || resolved === null) return null;
   return {
     agentId: row.agentId, displayName: text(row.displayName), instructions: text(row.instructions),
+    backupModel: model(row.backupModel),
     serviceProfile: Object.fromEntries(Object.entries(rec(row.serviceProfile)).filter(([, v]) => typeof v === "string")) as Record<string, string>,
     model: resolved, thinkingEffort: typeof row.thinkingEffort === "string" ? row.thinkingEffort : null,
     limits: Object.fromEntries(Object.entries(rec(row.limits)).filter(([, v]) => typeof v === "number" || v === null)) as Record<string, number | null>,

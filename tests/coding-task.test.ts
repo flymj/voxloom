@@ -263,6 +263,22 @@ test("rejects selected Agent Skills before admitting an external Aerie coding ta
   expect(value.workspaces.open(value.installation).getCodingTask(taskId)).toBeNull();
 });
 
+test("a configured backup requires embedded Runtime instead of the external Aerie CLI", () => {
+  const value = fixture("backup-external");
+  const agent = value.registry.updateAgent(value.agent.agentId, value.agent.revision, { backupModelId: "fixture:backup" });
+  const service = new CodingTaskService(value.registry, value.workspaces, { executorKind: "aerie", executorIdentity: "external-aerie" });
+  expect(() => service.admit({ installation: value.installation, inbox: value.inbox, agent, codingWorkspace: value.codingWorkspace, admittedAt: 20 })).toThrow(/备用模型.*内嵌 Runtime/u);
+  expect(value.registry.getCodingTaskSchedule(codingTaskIdForInbox(value.inbox.inboxId))).toBeNull();
+});
+
+test("embedded coding tasks pin the backup in their Agent snapshot", () => {
+  const value = fixture("backup-runtime");
+  const agent = value.registry.updateAgent(value.agent.agentId, value.agent.revision, { backupModelId: "fixture:backup" });
+  const task = new CodingTaskService(value.registry, value.workspaces).admit({ installation: value.installation, inbox: value.inbox, agent, codingWorkspace: value.codingWorkspace, admittedAt: 20 });
+  value.registry.updateAgent(agent.agentId, agent.revision, { backupModelId: null });
+  expect(value.workspaces.open(value.installation).getCodingTask(task.taskId)?.agentSnapshot.backupModelId).toBe("fixture:backup");
+});
+
 test("rejects explicit repository scope before persistence when the executor lacks support", () => {
   const value = fixture("group-multi-unsupported");
   const secondaryRoot = mkdtempSync(join(tmpdir(), "voxloom-coding-repo-secondary-"));

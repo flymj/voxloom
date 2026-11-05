@@ -60,6 +60,7 @@ const agentConfigurationProperties = {
   discloseKnowledgeSources: { type: "boolean" }, discloseCodePaths: { type: "boolean" },
   thinkingEffort: { type: ["string", "null"], enum: ["auto", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", null] },
   memoryModelId: { type: ["string", "null"], maxLength: 200 },
+  backupModelId: { type: ["string", "null"], maxLength: 200 },
 };
 const skillsProperty = { type: "array", maxItems: 64, items: { type: "object", properties: {
   name: { type: "string", minLength: 1, maxLength: 128 }, digest: { type: "string", pattern: "^[0-9a-f]{64}$" },
@@ -259,6 +260,7 @@ const TOOL_SPECS: McpToolSpec[] = [
   }, additionalProperties: false } },
   { name: "import_agent_export", description: "Operator only. Import a submitted Agent export as a platform Agent: creates the Agent, installs its skills (digest verified), creates missing platform MCP servers (without credentials: authenticate them on the MCP page) and binds the shared knowledge refs. When the source model is private (`model_missing`) pass a platform modelId. Needs the operator's confirmation.", inputSchema: { type: "object", properties: {
     exportId: exportIdProperty, modelId: { type: "string", minLength: 1, maxLength: 200 }, displayName: { type: "string", minLength: 1, maxLength: 120 },
+    backupModelId: { type: ["string", "null"], minLength: 1, maxLength: 200 },
   }, required: ["exportId"], additionalProperties: false } },
   { name: "reject_agent_export", description: "Operator only. Reject a submitted Agent export (its knowledge share is withdrawn). The reason is shown to the owner.", inputSchema: { type: "object", properties: {
     exportId: exportIdProperty, reason: { type: "string", maxLength: 1000 },
@@ -550,7 +552,7 @@ export function ownedAgentPayload(ownerAccountId: string, agent: AgentDefinition
       skills: agent.skills, knowloomKbs: agent.knowloomKbs, mcpServers: agent.mcpServers,
       workspaceDirectories: agent.workspaceDirectories, limits: agent.limits, continuousTask: agent.continuousTask,
       discloseKnowledgeSources: agent.discloseKnowledgeSources, discloseCodePaths: agent.discloseCodePaths,
-      thinkingEffort: agent.thinkingEffort, memoryModelId: agent.memoryModelId,
+      thinkingEffort: agent.thinkingEffort, memoryModelId: agent.memoryModelId, backupModelId: agent.backupModelId,
       a2aPublished: agent.a2aPublished,
     } } : {}),
   };

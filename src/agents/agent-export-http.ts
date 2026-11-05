@@ -91,12 +91,14 @@ export function createAgentExportAdminHandler(
           return accountJson(200, { export: view });
         }
         if (action === "import" && request.method === "POST") {
-          const body = await readAccountJson(request) as { modelId?: unknown; displayName?: unknown } | null;
+          const body = await readAccountJson(request) as { modelId?: unknown; backupModelId?: unknown; displayName?: unknown } | null;
+          if (body?.backupModelId !== undefined && body.backupModelId !== null && typeof body.backupModelId !== "string") throw new AccountHttpError(400, "invalid_request", "backupModelId must be a model id or null.");
           if ((body?.modelId !== undefined && typeof body.modelId !== "string") || (body?.displayName !== undefined && typeof body.displayName !== "string")) {
             throw new AccountHttpError(400, "invalid_request", "modelId and displayName must be strings.");
           }
           return accountJson(200, service.import(id!, {
             ...(body?.modelId === undefined ? {} : { modelId: body.modelId as string }),
+            ...(body?.backupModelId === undefined ? {} : { backupModelId: body.backupModelId as string | null }),
             ...(body?.displayName === undefined ? {} : { displayName: body.displayName as string }),
           }));
         }

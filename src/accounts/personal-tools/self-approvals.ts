@@ -83,7 +83,7 @@ export class SelfApprovalError extends Error {
 }
 
 const LABELS: Record<string, string> = {
-  displayName: "显示名称", serviceProfile: "服务简介", instructions: "指令", modelId: "模型", memoryModelId: "记忆模型",
+  displayName: "显示名称", serviceProfile: "服务简介", instructions: "指令", modelId: "模型", memoryModelId: "记忆模型", backupModelId: "备用模型",
   thinkingEffort: "思考强度", knowloomKbs: "知识库", skills: "技能", mcpServers: "MCP 服务", limits: "额度", pzoneAccess: "P-Zone 访问",
 };
 const OUTCOMES: Record<Exclude<SelfApprovalState, "pending" | "approved">, string> = {

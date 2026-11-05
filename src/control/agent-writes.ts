@@ -31,7 +31,7 @@ export async function executeTenantAgentTool(name: string, args: Record<string, 
 
 const AGENT_CONFIGURATION_KEYS = [
   "serviceProfile", "knowloomKbs", "mcpServers", "workspaceDirectories", "limits", "continuousTask",
-  "discloseKnowledgeSources", "discloseCodePaths", "thinkingEffort", "memoryModelId",
+  "discloseKnowledgeSources", "discloseCodePaths", "thinkingEffort", "memoryModelId", "backupModelId",
 ] as const;
 function agentConfiguration(args: Record<string, unknown>, includeSkills: boolean): Record<string, unknown> {
   const patch: Record<string, unknown> = {};

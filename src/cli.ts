@@ -127,6 +127,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] agent add --name NAME --model MODEL [--preset kb|general] [--instructions TEXT] [--thinking-effort auto|none|minimal|low|medium|high|xhigh|max|ultra|default] [--knowloom-kb KB[,KB...]] [--mcp-server ID[,ID...]|none] [--dream-time HH:mm|none] [--memory-model MODEL|none] [--disclose-knowledge-sources true|false] [--disclose-code-paths true|false] [--continuous-task true|false] [limits] [--json]
   voxloom [--data-dir PATH] agent add|update ... [--read-only|--no-read-only]  # DEPRECATED and ignored (accepted for one release): 「仅问答」 is the conversation's task mode, see installation task-mode --mode answer_only. --preset kb = the 「知识库问答」 instruction template (use with --knowloom-kb); knowledge questions are answered on the QA lane
   voxloom [--data-dir PATH] agent list|show|update|enable|disable [options] [--skills NAME[,NAME...]] [--json]
+  voxloom [--data-dir PATH] agent add|update ... [--backup-model MODEL|none]  # optional once-only model continuation; enabling or changing needs --ack backupModelId on update
   voxloom [--data-dir PATH] agent update --agent ID --expected-revision N [config options] [--ack KEY ...] [--dry-run] [--json]  # changes that widen capabilities (new KB/skill/MCP server, wider PZone, a2a publish, model, higher effort/limits, ...) need each key acknowledged with --ack; without it a preview is printed with the exact --ack flags, nothing is written, exit 3; --dry-run only previews (exit 0)
   voxloom [--data-dir PATH] agent revisions ID [--limit N] [--json]  # revision history, newest first: revision, time, source (CLI/console/assistant/restore), changed keys
   voxloom [--data-dir PATH] agent revision ID REV [--json]  # the stored definition of one revision
@@ -353,6 +354,7 @@ const AGENT_CONFIG_OPTIONS = [
   "--name",
   "--model",
   "--memory-model",
+  "--backup-model",
   "--instructions",
   "--capabilities",
   "--coding-execution-mode",
@@ -455,6 +457,12 @@ function agentMemoryModel(options: ParsedOptions): string | null | undefined {
   if (raw === undefined) return undefined;
   const value = raw.trim();
   if (value === "") throw new Error("--memory-model must be a model ID or none");
+  return value === "none" ? null : value;
+}
+
+function agentBackupModel(options: ParsedOptions): string | null | undefined {
+  const value = options.values.get("--backup-model")?.trim();
+  if (value === "") throw new Error("--backup-model must be a model ID or none");
   return value === "none" ? null : value;
 }
 
@@ -665,6 +673,8 @@ async function agentCommand(
     if (instructions !== undefined) input.instructions = instructions;
     const memoryModelId = agentMemoryModel(options);
     if (memoryModelId !== undefined) input.memoryModelId = memoryModelId;
+    const backupModelId = agentBackupModel(options);
+    if (backupModelId !== undefined) input.backupModelId = backupModelId;
     if (thinkingEffort !== undefined) input.thinkingEffort = thinkingEffort;
     if (limits !== undefined) input.limits = limits;
     if (knowloomKbs !== undefined) input.knowloomKbs = knowloomKbs;
@@ -730,6 +740,8 @@ async function agentCommand(
     if (modelId !== undefined) patch.modelId = modelId;
     const memoryModelId = agentMemoryModel(options);
     if (memoryModelId !== undefined) patch.memoryModelId = memoryModelId;
+    const backupModelId = agentBackupModel(options);
+    if (backupModelId !== undefined) patch.backupModelId = backupModelId;
     if (instructions !== undefined) patch.instructions = instructions;
     if (thinkingEffort !== undefined) patch.thinkingEffort = thinkingEffort;
     if (limits !== undefined) patch.limits = limits;

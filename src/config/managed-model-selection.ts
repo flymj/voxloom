@@ -15,6 +15,7 @@ export function assertManagedModelSelection(
     kind?: string;
     modelId?: string | null;
     memoryModelId?: string | null;
+    backupModelId?: string | null;
   },
 ) {
   if (!existsSync(join(root, "runtime/platform-model-projection.json"))) return;
@@ -33,6 +34,7 @@ export function assertManagedModelSelection(
         ? selection.modelId === PLATFORM_DEFAULT_MODEL_ID ? null : selection.modelId
         : null,
       selection.memoryModelId,
+      selection.backupModelId,
     ]) {
       if (!id) continue;
       const model = config.catalog?.[id];

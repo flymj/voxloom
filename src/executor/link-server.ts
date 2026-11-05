@@ -128,6 +128,13 @@ const personalAction = z.object({ actionId: z.string().regex(/^[A-Za-z0-9._-]{1,
 const callId = z.string().regex(/^[A-Za-z0-9_:.-]{1,256}$/);
 const authContext = { runRef, runtimeRunId: id256, executionRunId: id256, callId, deadlineAt };
 
+const privateModelWireSchema = z.object({
+  grantId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
+  modelId: z.string().min(1).max(128), providerId: z.string().min(1).max(128),
+  apiFormat, requestProfile: z.enum(["standard", "opencode-zen", "opencode-go"]).optional(),
+  model: z.string().min(1).max(200), label: z.string().min(1).max(420).optional(), entry: boundedRecord(64, z.unknown()),
+}).strict();
+
 export const linkSchemas = {
   dispatchParams: z.object({
     runRef, input: jsonObject,
@@ -161,6 +168,7 @@ export const linkSchemas = {
       label: z.string().min(1).max(420).optional(),
       entry: boundedRecord(64, z.unknown()),
     }).strict().nullable().optional(),
+    backupPrivateModel: privateModelWireSchema.nullable().optional(),
     /** Durable private session (personal runs only): the parent-generated opaque key selects the executor's workspace and Runtime session. */
     session: z.object({ key: z.string().regex(/^[a-f0-9]{32,64}$/) }).strict().nullable().optional(),
     /** A parent-issued proxy grant, captured separately from model-controlled run input. */
@@ -513,6 +521,11 @@ export interface ExecutorLinkServer {
       apiFormat: PrivateModelApiFormat;
       entry: Record<string, unknown>;
     } | null;
+    backupPrivateModel?: {
+      route: Pick<PrivateModelRoute, "tenantRoot" | "modelId" | "providerId" | "model"> & Partial<Pick<PrivateModelRoute, "requestProfile">>;
+      apiFormat: PrivateModelApiFormat;
+      entry: Record<string, unknown>;
+    } | null;
   }): Promise<{ runRef: string; runtimeRunId: string; taskId: string }>;
   /** Continue a parked run (same runRef/admission). */
   resumeRun(runRef: string, input: Record<string, unknown>, deadlineAt?: number | null): Promise<{ runtimeRunId: string; taskId: string }>;
@@ -536,6 +549,7 @@ interface RunEntry {
   /** The parent's own deadline for this run (personal runs); the executor's deadlineAt is clamped to it. null: no personal deadline. */
   deadlineAt: number | null;
   grantId: string | null;
+  backupGrantId: string | null;
   trace: ((steps: TraceWireStep[]) => void) | null;
   events: ((batch: { runRound: number; batchSeq: number; events: unknown[] }) => Promise<void> | void) | null;
   machines: MachineExecutionPort | null;
@@ -602,6 +616,10 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
       if (tombstones.size > MAX_TOMBSTONES) tombstones.delete(tombstones.keys().next().value!);
       entry.refused = true;
       entry.machineAbort.abort();
+      if (entry.backupGrantId !== null) {
+        try { options.revokePrivateModel?.(entry.backupGrantId); } catch { /* best effort */ }
+        entry.backupGrantId = null;
+      }
       if (entry.grantId !== null) {
         try { options.revokePrivateModel?.(entry.grantId); } catch { /* best effort */ }
         entry.grantId = null;
@@ -1118,7 +1136,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
     async dispatchRun(args) {
       let dispatchSent = false;
       try {
-      const { plugins, input, nativeCliGuidance, personal, privateModel, trace, events, machines, self, admin, adminOperator, agents, artifacts, skills, loop, workspace, session: privateSession, knowledge, mcp, skillPackages }=args;
+      const { plugins, input, nativeCliGuidance, personal, privateModel, backupPrivateModel, trace, events, machines, self, admin, adminOperator, agents, artifacts, skills, loop, workspace, session: privateSession, knowledge, mcp, skillPackages }=args;
       if ((machines !== undefined || self !== undefined || admin !== undefined || agents !== undefined || artifacts !== undefined || skills !== undefined || loop !== undefined) && personal === null) throw new ExecutorLinkError("executor_call_failed");
       const parsedKnowledge = knowledge == null ? null : personalKnowledgeGrantSchema.safeParse(knowledge);
       if (parsedKnowledge !== null && (personal === null || !parsedKnowledge.success)) throw new ExecutorLinkError("executor_call_failed");
@@ -1138,11 +1156,18 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
       const session = liveSession();
       const ref = randomBytes(24).toString("base64url");
       let grantId: string | null = null;
+      let backupGrantId: string | null = null;
       if (privateModel !== undefined && privateModel !== null) {
         if (!options.grantPrivateModel) throw new Error("private_model_unavailable");
         grantId = options.grantPrivateModel({ principal: "agent-executor", route: privateModel.route });
       }
-      const entry: RunEntry = { plugins: null, bind: personal?.bind ?? null, binding: null, bound: null, refused: false, deadlineAt: personal?.deadlineAt ?? null, grantId, trace: trace ?? null, events: events ?? null, machines: machines ?? null, self: self ?? null, admin: admin ?? null, agents: agents ?? null, artifacts: artifacts ?? null, skills: skills ?? null, loop: loop ?? null, skillSources, machineAbort: new AbortController() };
+      try {
+        if (backupPrivateModel != null) {
+          if (!options.grantPrivateModel) throw new Error("private_model_unavailable");
+          backupGrantId = options.grantPrivateModel({ principal: "agent-executor", route: backupPrivateModel.route });
+        }
+      } catch (error) { if (grantId !== null) options.revokePrivateModel?.(grantId); throw error; }
+      const entry: RunEntry = { plugins: null, bind: personal?.bind ?? null, binding: null, bound: null, refused: false, deadlineAt: personal?.deadlineAt ?? null, grantId, backupGrantId, trace: trace ?? null, events: events ?? null, machines: machines ?? null, self: self ?? null, admin: admin ?? null, agents: agents ?? null, artifacts: artifacts ?? null, skills: skills ?? null, loop: loop ?? null, skillSources, machineAbort: new AbortController() };
       session.runs.set(ref, entry);
       try {
         let pluginFields: {pluginPreparationId:string;pluginSnapshot:PluginRunSnapshot} | undefined;
@@ -1179,6 +1204,12 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
           ...(parsedKnowledge?.success === true ? { knowledge: parsedKnowledge.data } : {}),
           ...(parsedMcp?.success === true ? { mcp: parsedMcp.data } : {}),
           ...(parsedSkillScope?.success === true && (parsedSkillScope.data.agent.length > 0 || parsedSkillScope.data.extra.length > 0) ? { skillScope: parsedSkillScope.data } : {}),
+          ...(backupGrantId === null || backupPrivateModel == null ? {} : { backupPrivateModel: {
+            grantId: backupGrantId, modelId: backupPrivateModel.route.modelId, providerId: backupPrivateModel.route.providerId,
+            apiFormat: backupPrivateModel.apiFormat,
+            requestProfile: backupPrivateModel.route.requestProfile ?? resolvePrivateModelUpstream(backupPrivateModel.route).requestProfile,
+            model: backupPrivateModel.route.model, entry: backupPrivateModel.entry,
+          } }),
           privateModel: grantId === null || privateModel === undefined || privateModel === null ? null : {
             grantId,
             modelId: privateModel.route.modelId,
@@ -1201,6 +1232,10 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
       } catch (error) {
         if (!dispatchSent && typeof error === "object" && error !== null) dispatchNotSent.add(error);
         entry.machineAbort.abort();
+        if (entry.backupGrantId !== null) {
+          try { options.revokePrivateModel?.(entry.backupGrantId); } catch { /* best effort */ }
+          entry.backupGrantId = null;
+        }
         if (entry.grantId !== null) {
           try { options.revokePrivateModel?.(entry.grantId); } catch { /* best effort */ }
           entry.grantId = null;
@@ -1242,6 +1277,10 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
     releaseRun(ref) {
       const entry = current?.runs.get(ref);
       entry?.machineAbort.abort();
+      if (entry?.backupGrantId) {
+        try { options.revokePrivateModel?.(entry.backupGrantId); } catch { /* best effort */ }
+        entry.backupGrantId = null;
+      }
       if (entry?.grantId) {
         try { options.revokePrivateModel?.(entry.grantId); } catch { /* best effort */ }
         entry.grantId = null;

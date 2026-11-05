@@ -305,6 +305,7 @@ export interface GenericRunInput {
   defaultRepositoryId?: string;
   instructions: string[];
   modelId: string;
+  backupModelId?: string | null;
   thinkingEffort?: AgentDefinition["thinkingEffort"];
   message: string;
   attachments?: ReadonlyArray<RuntimeImageAttachment>;
@@ -836,6 +837,14 @@ function rpcError(response: RpcResponse, method: string): RuntimeHostError {
 
 function digest(value: string): string {
   return `sha256:${createHash("sha256").update(value, "utf8").digest("hex")}`;
+}
+
+function isolatedChatInputDigest(input: GenericRunInput): string {
+  return digest(JSON.stringify([
+    input.modelId, input.instructionRevision, input.message, input.attachments ?? [],
+    ...(input.thinkingEffort == null ? [] : [input.thinkingEffort]),
+    ...(input.backupModelId == null ? [] : [{ backupModelId: input.backupModelId }]),
+  ]));
 }
 
 function requestedCapabilities(
@@ -1437,6 +1446,7 @@ export class RuntimeHost implements CodingRuntimePort {
     if (this.#closed) throw new Error("VoxLoom RuntimeHost is closed");
     if (this.#localExecutionDisabled && input.requestedCapabilities.includes("write")) this.#refuseLocalExecution();
     if (input.chatIsolation === true || input.answerLane !== undefined) return await this.#runIsolatedChat(input, options);
+    input = this.#continueConsumedQaBackup(input);
     const registry = this.#sessionStore instanceof Registry ? this.#sessionStore : null;
     const foregroundEpoch = FOREGROUND_SCOPE.test(input.sessionScopeId) ? input.forgetEpoch : undefined;
     const memory = registry !== null && FOREGROUND_SCOPE.test(input.sessionScopeId) ? input.memory : undefined;
@@ -1684,6 +1694,17 @@ export class RuntimeHost implements CodingRuntimePort {
     };
   }
 
+  /** QA and general are two lanes of one admitted task: escalation must not renew its failover budget. */
+  #continueConsumedQaBackup(input: GenericRunInput): GenericRunInput {
+    if (!existsSync(join(this.#paths.runtimeDataDir, "chat-completions.sqlite"))) return input;
+    const qaRunId = `qa-run:${digest(JSON.stringify([input.sessionScopeId, input.correlationId])).slice(7)}`;
+    const saved = this.#chatCompletionStore().query(`SELECT f.to_model_id,c.input_digest FROM chat_completion_failovers f
+      JOIN chat_completions c USING(runtime_run_id) WHERE f.runtime_run_id=? AND f.escalated=1`).get(qaRunId) as { to_model_id: string; input_digest: string } | null;
+    if (saved === null) return input;
+    if (saved.input_digest !== isolatedChatInputDigest(input)) throw new Error("Chat completion received different input for an existing run");
+    return { ...input, modelId: saved.to_model_id, backupModelId: null, thinkingEffort: null };
+  }
+
   async #runIsolatedChat(input: GenericRunInput, options: RuntimeRunOptions): Promise<RuntimeRunResult> {
     const afterSequence = options.afterSequence ?? 0;
     if (!Number.isInteger(afterSequence) || afterSequence < 0) {
@@ -1727,10 +1748,7 @@ export class RuntimeHost implements CodingRuntimePort {
     // Generated context can grow after a retry, but the admitted human input,
     // Agent revision, model, and explicit thinking effort are immutable for
     // this stable run identity. Null retains the pre-effort digest for replay.
-    const inputDigest = digest(JSON.stringify([
-      input.modelId, input.instructionRevision, input.message, input.attachments ?? [],
-      ...(input.thinkingEffort == null ? [] : [input.thinkingEffort]),
-    ]));
+    const inputDigest = isolatedChatInputDigest(input);
     db.query(`INSERT OR IGNORE INTO chat_completions(runtime_run_id,input_digest,started_at)
       VALUES(?,?,?)`).run(runtimeRunId, inputDigest, Date.now());
     const load = () => db.query("SELECT * FROM chat_completions WHERE runtime_run_id=?").get(runtimeRunId) as {
@@ -1760,7 +1778,17 @@ export class RuntimeHost implements CodingRuntimePort {
         `SELECT sequence, delta, occurred_at FROM chat_completion_deltas
          WHERE runtime_run_id=? ORDER BY sequence`,
       ).all(runtimeRunId) as { sequence: number; delta: string; occurred_at: number }[];
-      let sequence = storedDeltas().at(-1)?.sequence ?? 1;
+      type ChatFailover = { from_model_id: string; to_model_id: string; reason: string; sequence: number; occurred_at: number; request_id?: string; terminal_error?: string | null; escalated?: number };
+      let failover = db.query("SELECT * FROM chat_completion_failovers WHERE runtime_run_id=?").get(runtimeRunId) as ChatFailover | null;
+      let sequence = Math.max(storedDeltas().at(-1)?.sequence ?? 1, failover?.sequence ?? 1);
+      const announceFailover = async (saved: ChatFailover) => {
+        await ensureStarted();
+        await emit({ kind: "discarded", reasonCode: "model_failover", sequence: saved.sequence - 1, outputId, occurredAt: saved.occurred_at });
+        if (saved.sequence > afterSequence) try { options.onEvent?.({ type: "model.failover", sequence: saved.sequence, run_id: runtimeRunId, occurred_at: saved.occurred_at, data: { from_model_id: saved.from_model_id, to_model_id: saved.to_model_id, reason: saved.reason, request_id: saved.request_id ?? runtimeRunId } }); } catch { /* observation only */ }
+      };
+      if (failover !== null) await announceFailover(failover);
+      if (failover?.terminal_error) throw new RuntimeHostError("chat_backup_failed", "The primary and backup models could not complete this task", false);
+      if (failover?.escalated === 1) throw new AnswerLaneEscalated("继续处理原任务");
       const deltaTail = { current: Promise.resolve() };
       let deliveryError: unknown;
       const remember = (delta: string) => {
@@ -1796,20 +1824,43 @@ export class RuntimeHost implements CodingRuntimePort {
             read:(name,path="SKILL.md",signal)=>name.includes(":") ? pluginDocuments===null?null:readRunPluginResource(pluginDocuments,name,path,signal===undefined?{}:{signal}) : readBuiltinSkill(name,path),
             onDelta: remember, cancelled: () => state.cancelled || this.#closed,
             complete: async ({ systemPrompt, round, onDelta }) => {
-              const requestId = round === 0 ? runtimeRunId : `${runtimeRunId}:builtin:${round}`;
-              const unsubscribe = rpcServer.subscribeCompletePromptDeltas(requestId, onDelta);
-              try {
-                return await this.completePrompt({
+              const primaryRequestId = round === 0 ? runtimeRunId : `${runtimeRunId}:builtin:${round}`;
+              const complete = async () => {
+                const requestId = failover === null ? primaryRequestId : `${primaryRequestId}:backup`;
+                const unsubscribe = rpcServer.subscribeCompletePromptDeltas(requestId, onDelta);
+                try {
+                  const answer = await this.completePrompt({
                   signal: state.controller.signal,
                   requestId,
                   telemetry: { source: lane === undefined ? "chat" : "conversation", agentRevision: input.instructionRevision, correlationId: input.correlationId,
                     ...(input.agentId === undefined ? {} : { agentId: input.agentId }),
                     ...(input.telemetry?.installationId === undefined ? {} : { installationId: input.telemetry.installationId }) },
-                  modelId: input.modelId, thinkingEffort: input.thinkingEffort ?? null,
+                  modelId: failover?.to_model_id ?? input.modelId, thinkingEffort: failover === null ? input.thinkingEffort ?? null : null,
+                  requireComplete: input.backupModelId != null,
                   systemPrompt, message: input.message,
                   ...(input.attachments === undefined ? {} : { attachments: input.attachments }),
-                });
-              } finally { unsubscribe(); }
+                  });
+                  if (answer.trim() === "") throw new RuntimeHostError("model_empty_response", "The model returned no answer", true);
+                  return answer;
+                } finally { unsubscribe(); }
+              };
+              try { return await complete(); }
+              catch (error) {
+                const detail = error instanceof Error ? `${"code" in error ? error.code : error.name} ${error.message}` : "provider_request_failed";
+                if (failover !== null || input.backupModelId == null || input.backupModelId === input.modelId || state.cancelled || state.controller.signal.aborted || this.#closed || /cancel|budget|deadline|approval|permission|authority|security|content_filter|refusal|safety/iu.test(detail) || error instanceof RuntimeHostError && (NON_RETRYABLE_RUNTIME_RPC_CODES.has(error.code) || error.code === "runtime_contract_invalid")) throw error;
+                await deltaTail.current;
+                if (deliveryError) throw deliveryError;
+                if (state.cancelled || state.controller.signal.aborted || this.#closed) throw error;
+                const reason = /timeout|timed_out/iu.test(detail) ? "provider_timeout" : /rate[_-]?limit|quota|throttl/iu.test(detail) ? "provider_rate_limited" : /model_incomplete/iu.test(detail) ? "model_incomplete" : /model_empty_response/iu.test(detail) ? "model_empty_response" : "provider_request_failed";
+                failover = { from_model_id: input.modelId, to_model_id: input.backupModelId, reason, request_id: primaryRequestId, sequence: sequence + 2, occurred_at: Date.now() };
+                db.transaction(() => {
+                  db.query("INSERT INTO chat_completion_failovers(runtime_run_id,from_model_id,to_model_id,reason,sequence,occurred_at,request_id) VALUES(?,?,?,?,?,?,?)").run(runtimeRunId, failover!.from_model_id, failover!.to_model_id, failover!.reason, failover!.sequence, failover!.occurred_at, primaryRequestId);
+                  db.query("DELETE FROM chat_completion_deltas WHERE runtime_run_id=?").run(runtimeRunId);
+                }).immediate();
+                sequence = failover.sequence;
+                await announceFailover(failover);
+                return await complete();
+              }
             },
           });
           if (answer !== null && !state.cancelled && !this.#closed) {
@@ -1821,9 +1872,14 @@ export class RuntimeHost implements CodingRuntimePort {
           await deltaTail.current;
         }
       } catch (error) {
+        if (input.backupModelId != null) {
+          db.query("DELETE FROM chat_completion_deltas WHERE runtime_run_id=?").run(runtimeRunId);
+          if (failover !== null && !(error instanceof AnswerLaneEscalated)) db.query("UPDATE chat_completion_failovers SET terminal_error='chat_backup_failed' WHERE runtime_run_id=?").run(runtimeRunId);
+        }
         // The gate held the marker, so nothing reached the card; forget the attempt so a replay decides the lane again.
         if (error instanceof AnswerLaneEscalated) {
-          db.query("DELETE FROM chat_completions WHERE runtime_run_id=? AND answer IS NULL").run(runtimeRunId);
+          if (failover !== null) db.query("UPDATE chat_completion_failovers SET escalated=1 WHERE runtime_run_id=?").run(runtimeRunId);
+          else db.query("DELETE FROM chat_completions WHERE runtime_run_id=? AND answer IS NULL").run(runtimeRunId);
           if (laneMemory !== undefined && memoryBatch !== null) laneMemory.dropBatch(input.correlationId, memoryBatch.admissionSeq, "rebound");
         }
         throw error;
@@ -1895,6 +1951,11 @@ export class RuntimeHost implements CodingRuntimePort {
       CREATE TABLE IF NOT EXISTS chat_completion_deltas (
         runtime_run_id TEXT NOT NULL, sequence INTEGER NOT NULL, delta TEXT NOT NULL,
         occurred_at INTEGER NOT NULL, PRIMARY KEY (runtime_run_id, sequence)
+      );
+      CREATE TABLE IF NOT EXISTS chat_completion_failovers (
+        runtime_run_id TEXT PRIMARY KEY, from_model_id TEXT NOT NULL, to_model_id TEXT NOT NULL,
+        reason TEXT NOT NULL, sequence INTEGER NOT NULL, occurred_at INTEGER NOT NULL, terminal_error TEXT,
+        escalated INTEGER NOT NULL DEFAULT 0, request_id TEXT
       )`);
     this.#chatCompletionDb = db;
     return db;
@@ -1910,6 +1971,8 @@ export class RuntimeHost implements CodingRuntimePort {
     modelId: string;
     thinkingEffort?: AgentDefinition["thinkingEffort"];
     systemPrompt: string;
+    /** Configured-backup chat only: preserve authoritative stops as recoverable failures. */
+    requireComplete?: boolean;
     message: string;
     attachments?: ReadonlyArray<RuntimeImageAttachment>;
   }): Promise<string> {
@@ -1953,6 +2016,10 @@ export class RuntimeHost implements CodingRuntimePort {
     }, input.signal === undefined ? undefined : {completionSignal: input.signal});
     if (typeof result.content !== "string") {
       throw runtimeContractError("Runtime returned invalid model completion content");
+    }
+    if (input.requireComplete === true && typeof result.stop_reason === "string") {
+      if (["content_filter", "refusal", "safety", "blocked"].includes(result.stop_reason)) throw new RuntimeHostError("model_refusal", "The model refused this completion", false);
+      if (["length", "max_tokens", "max_output_tokens", "incomplete", "error", "failed"].includes(result.stop_reason)) throw new RuntimeHostError("model_incomplete", "The model stopped before completion", true);
     }
     return result.content;
   }
@@ -2075,6 +2142,7 @@ export class RuntimeHost implements CodingRuntimePort {
       ...(input.defaultRepositoryId === undefined ? {} : { defaultRepositoryId: input.defaultRepositoryId }),
       instructions: [...input.instructions],
       modelId: input.modelId,
+      backupModelId: input.backupModelId ?? null,
       thinkingEffort: input.thinkingEffort ?? null,
       message: waitingReply?.content ?? input.message,
       ...(waitingReply === undefined ? {} : { allowQuestionReply: true }),
@@ -2629,6 +2697,7 @@ export class RuntimeHost implements CodingRuntimePort {
       message: input.message,
       model_id: input.modelId,
       ...(input.thinkingEffort == null ? {} : { model_options: input.thinkingEffort === "auto" ? { thinking: "auto" } : { reasoning_effort: input.thinkingEffort } }),
+      ...(input.backupModelId == null ? {} : { backup_model_id: input.backupModelId }),
       client_request_id: clientRequestId,
       host_id: "voxloom",
       requested_mode: input.codingTask === true

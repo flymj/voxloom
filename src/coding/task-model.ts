@@ -108,6 +108,7 @@ export interface CodingTaskRecord {
     displayName: string;
     instructions: string;
     modelId: string;
+    backupModelId?: string | null;
     // Older durable snapshots omit this key; null is the execution fallback.
     thinkingEffort?: AgentDefinition["thinkingEffort"];
     // R11: no longer written; durable snapshots of earlier tasks still carry them.

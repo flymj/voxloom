@@ -16,7 +16,7 @@ export interface AgentChangeClassification {
 }
 
 export const ASSISTANT_FIELDS = [
-  "displayName", "serviceProfile", "instructions", "dreamTime", "modelId", "memoryModelId",
+  "displayName", "serviceProfile", "instructions", "dreamTime", "modelId", "memoryModelId", "backupModelId",
   "thinkingEffort", "limits", "skills", "knowloomKbs",
   "discloseKnowledgeSources", "discloseCodePaths", "pzoneAccess", "a2aPublished",
   "workspaceDirectories", "mcpServers", "readOnly", "continuousTask",
@@ -93,6 +93,9 @@ export function classifyAgentChange(before: AgentLike, after: AgentLike): AgentC
   }
   for (const field of ["modelId", "memoryModelId"] as const) {
     if (before[field] !== after[field]) push(field, field, "confirm", before[field], after[field]);
+  }
+  if ((before.backupModelId ?? null) !== (after.backupModelId ?? null)) {
+    push("backupModelId", "backupModelId", after.backupModelId == null ? "direct" : "confirm", before.backupModelId ?? null, after.backupModelId ?? null);
   }
   if (before.thinkingEffort !== after.thinkingEffort) {
     push("thinkingEffort", "thinkingEffort",

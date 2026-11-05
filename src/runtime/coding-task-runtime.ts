@@ -85,6 +85,7 @@ export interface CodingRuntimeTaskInput {
   defaultRepositoryId?: string;
   instructions: string[];
   modelId: string;
+  backupModelId?: string | null;
   thinkingEffort?: AgentDefinition["thinkingEffort"];
   message: string;
   attachments?: ReadonlyArray<RuntimeImageAttachment>;

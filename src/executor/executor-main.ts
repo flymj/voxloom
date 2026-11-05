@@ -227,6 +227,7 @@ interface RunRecord extends MachineCapabilityRun, Omit<AgentLoopCapabilityRun, "
   currentVersion: number;
   policy: GeneralPersonalToolsRequest["policy"] | null;
   privateModel: PrivateModelWire | null;
+  backupPrivateModel: PrivateModelWire | null;
   /** Durable private session key (personal runs only); set by the dispatch, never by run input. */
   sessionKey: string | null;
   workspace: ExecutorWorkspaceScope | null;
@@ -635,6 +636,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       if (record.privateModel !== null) {
         base.modelId = `private:${record.runRef}`;
       }
+      if (record.backupPrivateModel !== null) base.backupModelId = `private:${record.runRef}:backup`;
       // Write is granted only to a personal run dispatched through the link (the parent decided it at dispatch time and
       // asks for exactly read+write); everything else, including every general run, is forced read-only. A write
       // Runtime session cannot use an assistant allocation root, so the executor-owned per-run directory becomes the
@@ -781,6 +783,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
 
     /** Forget a run that reached a final state, so `runs` and `byClient` stay bounded by live runs. */
     const prune = (record: RunRecord): void => {
+      if (record.backupPrivateModel !== null) unregisterPrivateModel(paths, `${record.runRef}:backup`);
       if (record.privateModel !== null) {
         unregisterPrivateModel(paths, record.runRef);
       }
@@ -795,6 +798,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     const cancelAll = async (): Promise<void> => {
       for (const record of runs.values()) {
         record.cancelled = true;
+        if (record.backupPrivateModel !== null) unregisterPrivateModel(paths, `${record.runRef}:backup`);
         if (record.privateModel !== null) unregisterPrivateModel(paths, record.runRef);
       }
       const runtime = host;
@@ -876,7 +880,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
             personal: p.personal === null ? null : { policyInput: p.personal.policyInput, durationMs: p.personal.deadlineAt === null ? null : Math.max(1, p.personal.deadlineAt - now) },
             deadlineAt: p.personal?.deadlineAt ?? null, clientRequestIds: new Set(), runtimeRunId: null, taskId: null,
             hookSeen: Promise.withResolvers<void>(), current: null, executionVersion:0, currentVersion:0, policy: null,
-            privateModel: p.privateModel ?? null, sessionKey, workspace: p.workspace ?? null, knowledge, mcp, skillScope: p.personal === null ? null : p.skillScope ?? null, skillRoots: null, final: false, tracer,
+            privateModel: p.privateModel ?? null, backupPrivateModel: p.backupPrivateModel ?? null, sessionKey, workspace: p.workspace ?? null, knowledge, mcp, skillScope: p.personal === null ? null : p.skillScope ?? null, skillRoots: null, final: false, tracer,
             nativeCliGuidance: typeof p.nativeCliGuidance === "string" ? p.nativeCliGuidance : null,
             machinesEnabled: p.machines === true && p.personal !== null, machineBinding: null, cancelled: false,
             selfEnabled: p.self === true && p.personal !== null, selfBinding: null, adminEnabled: p.admin === true && p.personal !== null, adminOperatorEnabled: p.admin === true && p.adminOperator === true && p.personal !== null, adminBinding: null, agentsEnabled: p.agents === true && p.personal !== null, agentsBinding: null, artifactsEnabled: p.artifacts === true && p.personal !== null, artifactsBinding: null, workspaceDir: null, workspaceWrite: false, workspaceActive: false, skillsEnabled: p.skills === true && p.personal !== null, loopEnabled: p.loop === true && p.personal !== null, loopBinding: null,
@@ -887,6 +891,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
           }
           runs.set(p.runRef, record);
           try {
+            if (record.backupPrivateModel !== null) registerPrivateModel(paths, `${record.runRef}:backup`, record.backupPrivateModel);
             if (record.privateModel !== null) {
               registerPrivateModel(paths, record.runRef, record.privateModel);
             }
@@ -909,7 +914,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
                   return;
                 }
                 try { if (host !== null) await releaseScoped(host, record); }
-                finally { if(record.privateModel!==null)unregisterPrivateModel(paths,record.runRef);pruneSoon(record); }
+                finally { if(record.privateModel!==null)unregisterPrivateModel(paths,record.runRef);if(record.backupPrivateModel!==null)unregisterPrivateModel(paths,`${record.runRef}:backup`);pruneSoon(record); }
               })().catch(() => {});
             }
             throw error;

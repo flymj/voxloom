@@ -84,6 +84,18 @@ const codeOf = async (promise: Promise<unknown> | (() => unknown)) => {
 const filesUnder = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap(entry =>
   entry.isDirectory() ? filesUnder(join(dir, entry.name)) : [join(dir, entry.name)]);
 
+test("backup export preserves its resolution and private backups require explicit import mapping or removal", async () => {
+  const f = await fixture();
+  const ownerRegistry = Registry.open(join(f.tenant.root, "registry.sqlite"));
+  ownerRegistry.updateAgent(f.source.agentId, f.source.revision, { backupModelId: "private-backup" }); ownerRegistry.close();
+  const view = await f.service.create(f.owner, { agentId: f.source.agentId });
+  expect(view.backupModel).toEqual({ modelId: "private-backup", resolved: { kind: "model_missing" } });
+  expect(view.missing).toContainEqual({ kind: "model", id: "private-backup" });
+  expect(await codeOf(() => f.service.import(view.exportId, { modelId: "fixture:model" }))).toBe("backup_model_required");
+  const result = f.service.import(view.exportId, { modelId: "fixture:model", backupModelId: null });
+  expect(f.registry.getAgent(result.agent.agentId)?.backupModelId).toBeNull();
+});
+
 test("registry v85 upgrades and creates agent_exports", () => {
   const root = mkdtempSync(join(tmpdir(), "voxloom-ae-migrate-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));

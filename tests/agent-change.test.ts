@@ -6,7 +6,7 @@ import {
 const digest = "a".repeat(64);
 const base: AgentLike = {
   displayName: "A", serviceProfile: { portrait: "engineering", specialty: "", tagline: "", intro: "", example: "" },
-  instructions: "do", dreamTime: null, modelId: "m:1", memoryModelId: null, thinkingEffort: "medium",
+  instructions: "do", dreamTime: null, modelId: "m:1", memoryModelId: null, backupModelId: null, thinkingEffort: "medium",
   limits: { maxConcurrentTasks: 4, maxChildAgentsPerTask: null, maxTaskRuntimeSeconds: 600, maxChildRuntimeSeconds: null, maxToolCallsPerTask: 50 },
   skills: [{ name: "alpha", digest }], knowloomKbs: ["kb1"], discloseKnowledgeSources: false, discloseCodePaths: false, pzoneAccess: "registered",
   a2aPublished: false,

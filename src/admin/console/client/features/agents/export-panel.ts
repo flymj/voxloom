@@ -34,6 +34,7 @@ export function createAgentExportPanel(ctx: FeatureContext, agentId: string, hoo
   function modelLine(p: ExportPreview): HTMLElement {
     const row = el("p"), resolved = p.model.resolved;
     row.append(`${p.model.modelId} `);
+    if (p.backupModel) row.append(`备用模型：${p.backupModel.modelId}（${p.backupModel.resolved.kind === "model_missing" ? "需另选平台模型" : "随快照导出"}） `);
     row.append(resolved.kind === "model_missing" ? statusBadge("warn", "私有模型，不随导出") : resolved.kind === "platform-default" ? statusBadge("ok", "平台默认模型") : statusBadge("ok", `平台模型 ${resolved.modelId}`));
     return row;
   }

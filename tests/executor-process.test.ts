@@ -27,7 +27,7 @@ const tmp = (prefix: string) => { const dir = realpathSync(mkdtempSync(join(tmpd
 type Step = { tool: "personal" | "ask" | "named"; args: Record<string, unknown>; name?: string };
 /** `bySession`: scripts keyed by a marker in the latest user message; a step is chosen by the tool results after that message (a continued conversation carries older tool results). */
 type SessionScripts = Record<string, Step[]>;
-function fakeLlm(script: Step[], accept: () => string, bySession?: SessionScripts, slow?: { hold: boolean }) {
+function fakeLlm(script: Step[], accept: () => string, bySession?: SessionScripts, slow?: { hold: boolean }, failPrimary = false) {
   const log = { auth: [] as string[], requests: 0, unauthorized: 0, seen: [] as string[][], bodies: [] as Array<Array<{ role: string; content?: unknown }>> };
   const server = Bun.serve({
     hostname: "127.0.0.1", port: 0,
@@ -38,7 +38,8 @@ function fakeLlm(script: Step[], accept: () => string, bySession?: SessionScript
       log.auth.push(auth);
       if (auth !== `Bearer ${accept()}`) { log.unauthorized += 1; return Response.json({ error: { message: "bad token" } }, { status: 401 }); }
       log.requests += 1;
-      const body = await request.json() as { messages: Array<{ role: string }>; tools?: Array<{ function?: { name?: string } }>; stream?: boolean };
+      const body = await request.json() as { model?: string; messages: Array<{ role: string }>; tools?: Array<{ function?: { name?: string } }>; stream?: boolean };
+      if (failPrimary && body.model === "model") return Response.json({ error: { message: "fixture primary unavailable" } }, { status: 503 });
       const messages = body.messages as Array<{ role: string; content?: unknown }>;
       // The independent completion examiner must not overwrite the conversation observation.
       let confirmation: Record<string, unknown> | null = null;
@@ -98,13 +99,13 @@ function fakePort() {
   return { port, log, state };
 }
 
-async function fixture(options: { script: Step[]; modelTokens?: string[]; deadUrlFirst?: boolean; accept?: () => string; env?: Record<string, string>; skipSpawn?: boolean; bySession?: SessionScripts; slow?: { hold: boolean }; delayStarted?: boolean } = { script: [] }) {
+async function fixture(options: { script: Step[]; modelTokens?: string[]; deadUrlFirst?: boolean; accept?: () => string; env?: Record<string, string>; skipSpawn?: boolean; bySession?: SessionScripts; slow?: { hold: boolean }; delayStarted?: boolean; failPrimary?: boolean } = { script: [] }) {
   const linkDir = tmp("exe-link-"); chmodSync(linkDir, 0o750);
   const root = tmp("exe-root-"); chmodSync(root, 0o700);
   const secretFile = join(tmp("exe-sec-"), "secret"); writeFileSync(secretFile, SECRET, { mode: 0o400 });
   const tokens = options.modelTokens ?? ["proxy-token-AbCdEf123456"];
   let tokenCalls = 0;
-  const llm = fakeLlm(options.script, options.accept ?? (() => tokens[tokens.length - 1]!), options.bySession, options.slow);
+  const llm = fakeLlm(options.script, options.accept ?? (() => tokens[tokens.length - 1]!), options.bySession, options.slow, options.failPrimary);
   const fp = fakePort();
   const ended: string[] = [];
   const startLinkServer = () => startExecutorLinkServer({
@@ -691,6 +692,31 @@ test("a parked question releases its workspace lease and resume reacquires it", 
   expect(resumed.runtimeRunId).toBe(first.runtimeRunId);
   expect((await finalOf(f, first.runRef)).status).toBe("completed");
 }, 240_000);
+
+test("a shared primary provider failure continues through the independently routed private backup", async () => {
+  const f = await fixture({ script: [], failPrimary: true });
+  const events: unknown[] = [];
+  const started = await f.server.dispatchRun({ input: f.input({ backupModelId: "owner:backup" }), personal: f.personal(), events: batch => { events.push(...batch.events); }, backupPrivateModel: { route: { tenantRoot: f.root, modelId: "owner:backup", providerId: "fixture", model: "backup", requestProfile: "standard" }, apiFormat: "openai", entry: {} } });
+  const final = await finalOf(f, started.runRef);
+  expect(final.status).toBe("completed");
+  expect(final.resultText).toContain("Done.");
+  expect(events).toContainEqual(expect.objectContaining({ kind: "body.commit", outputId: "model-failover", purpose: "progress" }));
+}, 120_000);
+
+test("a private backup is registered under its own scoped model and removed after completion", async () => {
+  const slow = { hold: true }, f = await fixture({ script: [], slow });
+  const route = { tenantRoot: f.root, modelId: "owner:backup", providerId: "fixture", model: "backup", requestProfile: "standard" as const };
+  const started = await f.server.dispatchRun({ input: f.input({ backupModelId: "owner:backup" }), personal: f.personal(), backupPrivateModel: { route, apiFormat: "openai", entry: {} } });
+  try {
+    await until(() => f.llm.log.requests > 0);
+    const config = JSON.parse(readFileSync(join(f.root, "runtime/runtime-models.json"), "utf8"));
+    expect(config.catalog[`private:${started.runRef}:backup`]).toMatchObject({ model: "backup", provider: `private:${started.runRef}:backup` });
+    expect(config.catalog[`private:${started.runRef}`]).toBeUndefined();
+    slow.hold = false;
+    expect((await finalOf(f, started.runRef)).status).toBe("completed");
+    await until(() => !JSON.parse(readFileSync(join(f.root, "runtime/runtime-models.json"), "utf8")).catalog[`private:${started.runRef}:backup`], 45_000);
+  } finally { slow.hold = false; }
+}, 120_000);
 
 test("a delayed Runtime start retains its workspace lease after dispatch timeout until actual settlement", async () => {
   const slow = { hold: true };

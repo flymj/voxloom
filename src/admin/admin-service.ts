@@ -1,4 +1,5 @@
 import { persistedCodingStore } from "../coding/historical-workspace.ts";
+import { resolveAgentBackupModel } from "../accounts/personal-tools/agent-run.ts";
 import { installationSkillChoices } from "../conversations/skill-choices.ts";
 import { normalizeRunPolicy, type InstallationRunPolicy } from "../conversations/run-policy.ts";
 import type { InstallationWebAccess } from "../web/resolve-web-access.ts";
@@ -783,6 +784,7 @@ export class AdminService {
 
   createAgent(input: AgentCreateInput): AgentDefinition {
     assertAgentFeatures(input, null);
+    this.#assertBackupModelSelection({ agentId: "new", modelId: input.modelId, backupModelId: input.backupModelId ?? null });
     if ((input.skills?.length ?? 0) > 0) {
       throw new Error("Create the Agent before installing and selecting its skills");
     }
@@ -847,6 +849,8 @@ export class AdminService {
     audit?: { action: "agent.update" | "agent.restore"; detail: Record<string, unknown> },
   ): AgentDefinition {
     assertAgentFeatures(patch, this.agent(agentId));
+    const current = this.agent(agentId);
+    if (patch.backupModelId !== undefined || patch.modelId !== undefined) this.#assertBackupModelSelection({ agentId, modelId: patch.modelId ?? current.modelId, backupModelId: patch.backupModelId === undefined ? current.backupModelId : patch.backupModelId });
     if (patch.skills !== undefined && patch.skills.length > 0) {
       this.agent(agentId);
       new AgentSkillStore(this.#requirePaths().root).scope(agentId, patch.skills);
@@ -879,6 +883,15 @@ export class AdminService {
   agentRevision(agentId: string, revision: number): AgentDefinition {
     this.agent(agentId);
     return this.#registry.getAgentRevision(agentId, revision) ?? notFound("Agent revision");
+  }
+
+  #assertBackupModelSelection(agent: { agentId: string; modelId: string; backupModelId?: string | null }): void {
+    if (agent.backupModelId == null || this.#paths === null) return;
+    try {
+      resolveAgentBackupModel(this.#paths, { ...agent, ...(this.#accountHost ? { ownerAccountId: this.#ownerAccountId } : {}) });
+    } catch {
+      throw new z.ZodError([{ code: "custom", path: ["backupModelId"], message: "请选择已授权且与主模型不同的可用备用模型。" }]);
+    }
   }
 
   /** Newest first. `source` comes only from audit rows written by assistant/restore; other writers leave no audit, so they stay "unknown". */
@@ -3231,6 +3244,11 @@ export class AdminService {
   }
 
   async deleteModelProvider(providerId: string): Promise<Record<string, unknown>> {
+    const backups = this.#registry.listAgents().flatMap(agent => agent.backupModelId == null ? [] : [agent.backupModelId]);
+    if (backups.length > 0) {
+      const catalog = (await this.modelConfig()).catalog as Record<string, { provider?: string }>;
+      if (backups.some(id => catalog[id]?.provider === providerId)) throw new z.ZodError([{ code: "custom", path: ["providerId"], message: "模型供给仍被 Agent 的备用模型引用。" }]);
+    }
     return await this.#requireRuntimeConfig()("runtime.config.delete_provider", {
       provider_id: providerId,
     });
@@ -3248,6 +3266,7 @@ export class AdminService {
     refresh: boolean,
     decision?: { syncToken: string; deleteModelIds: string[] },
   ): Promise<Record<string, unknown>> {
+    if (decision?.deleteModelIds.some(modelId => this.#registry.listAgents().some(agent => agent.backupModelId === modelId))) throw new z.ZodError([{ code: "custom", path: ["deleteModelIds"], message: "模型仍被 Agent 的备用模型引用。" }]);
     return await this.#requireRuntimeConfig()(
       "runtime.config.import_provider_models",
       { provider_id: providerId, refresh, ...(decision === undefined ? {} : { sync_token: decision.syncToken, delete_model_ids: decision.deleteModelIds }) },
@@ -3273,6 +3292,7 @@ export class AdminService {
   }
 
   async deleteModel(modelId: string): Promise<Record<string, unknown>> {
+    if (this.#registry.listAgents().some(agent => agent.backupModelId === modelId)) throw new z.ZodError([{ code: "custom", path: ["modelId"], message: "模型仍被 Agent 的备用模型引用。" }]);
     return await this.#requireRuntimeConfig()("runtime.config.delete_model", {
       model_id: modelId,
     });

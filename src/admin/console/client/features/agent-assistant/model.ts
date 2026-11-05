@@ -16,12 +16,12 @@ const invalid = (): Error => new Error("配置助手响应格式异常，请重�
 const limitLabels: Record<string, string> = { maxConcurrentTasks: "并发任务数", maxChildAgentsPerTask: "每任务子 Agent 数", maxTaskRuntimeSeconds: "单任务执行上限（秒）", maxChildRuntimeSeconds: "子 Agent 执行上限（秒）", maxToolCallsPerTask: "每任务工具调用次数" };
 const fieldLabels: Record<string, string> = {
   displayName: "Agent 名称", serviceProfile: "服务介绍", instructions: "Agent 指令", dreamTime: "经验整理默认时间",
-  modelId: "使用的模型", memoryModelId: "经验整理模型", thinkingEffort: "思考强度", limits: "权限与限制",
+  modelId: "使用的模型", memoryModelId: "经验整理模型", backupModelId: "备用模型", thinkingEffort: "思考强度", limits: "权限与限制",
   skills: "技能", knowloomKbs: "知识库", discloseKnowledgeSources: "展示知识来源",
   discloseCodePaths: "展示代码路径", pzoneAccess: "聊天访问范围", a2aPublished: "对外发布（A2A）", readOnly: "只读问答",
   kind: "类型", qcaAgentId: "远端 Agent 标识", qcaEnvironmentId: "远端环境标识", a2aCardUrl: "Agent Card 地址", a2aAuth: "认证", a2aSkills: "外部技能", enabled: "状态",
 };
-export const definitionFields = ["displayName", "serviceProfile", "instructions", "dreamTime", "modelId", "memoryModelId", "thinkingEffort", "limits", "skills", "knowloomKbs", "discloseKnowledgeSources", "discloseCodePaths", "pzoneAccess", "a2aPublished", "readOnly", "kind", "enabled"] as const;
+export const definitionFields = ["displayName", "serviceProfile", "instructions", "dreamTime", "modelId", "memoryModelId", "backupModelId", "thinkingEffort", "limits", "skills", "knowloomKbs", "discloseKnowledgeSources", "discloseCodePaths", "pzoneAccess", "a2aPublished", "readOnly", "kind", "enabled"] as const;
 export const fieldLabel = (field: string): string => fieldLabels[field] ?? field;
 /** `limits.maxTaskRuntimeSeconds` -> the limit's own label; set keys (`knowloomKbs+:x`) -> the field label. */
 export function keyLabel(key: string): string {
@@ -73,6 +73,7 @@ export function confirmText(item: ChangeItem): string {
   switch (item.field) {
     case "modelId": return `我确认将使用的模型由 ${from} 改为 ${to}`;
     case "memoryModelId": return `我确认将经验整理模型由 ${from} 改为 ${to}`;
+    case "backupModelId": return `我确认将备用模型由 ${from} 改为 ${to}`;
     case "thinkingEffort": return `我确认将思考强度由 ${from} 提高为 ${to}`;
     case "pzoneAccess": return `我确认放宽聊天访问范围：${from} → ${to}`;
     case "a2aPublished": return "我确认对外发布此 Agent（A2A）";
