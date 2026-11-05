@@ -83,6 +83,8 @@ async function applyPlatformProviderModelsLocked(root: string, providerId: strin
       const resolvedPrimary=primary==="platform:default" ? choices.get(snapshot.defaultId??"")??snapshot.defaultId : primary;
       const main=snapshot.catalog[resolvedPrimary??""], spare=snapshot.catalog[backup??""];
       if(backup && (backup===resolvedPrimary || main && spare && main.provider===spare.provider && (main.model??main.upstream_model)===(spare.model??spare.upstream_model))) return failure("provider_sync_invalid_replacement");
+      const currentPrimary=agent.modelId==="platform:default" ? snapshot.defaultId : agent.modelId;
+      if(agent.kind==="local" && currentPrimary!==resolvedPrimary && agent.thinkingEffort!==null && agent.thinkingEffort!=="auto")patch.thinkingEffort=null;
       if(Object.keys(patch).length)changes.push({agentId:agent.agentId,revision:agent.revision,patch});
     }
     if(snapshot.defaultId && choices.has(snapshot.defaultId)){const target=snapshot.catalog[choices.get(snapshot.defaultId)!]!;nextDefault={providerId:target.provider,model:target.model??target.upstream_model!};}

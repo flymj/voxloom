@@ -275,3 +275,20 @@ test("tenant pinned default follower backup stays protected after current backup
   const result=await mutateProvisionsRoot(f.root,current=>({status:200,payload:withDefaultModel(current,{providerId:"p",model:"keep"})}));
   expect(result).toMatchObject({status:409,failure:{code:"platform_default_backup_collision"}});
 });
+test("primary replacement resets fixed thinking effort while backup-only, auto and immutable revisions retain it",async()=>{
+  const f=await fixture(),source=readProvisionsRoot(f.root);source.providers[0]!.sharedModels.push("old");writeProvisionsRoot(f.root,withDefaultModel(source,{providerId:"p",model:"old"}));
+  f.registry.updateAgent(f.agent.agentId,1,{thinkingEffort:"high"});
+  f.registry.updateAgent(f.disabled.agentId,2,{thinkingEffort:"high"});
+  const automatic=f.registry.createAgent({displayName:"Automatic primary",modelId:"p:old",thinkingEffort:"auto"});
+  const follower=f.registry.createAgent({displayName:"Default follower",modelId:"platform:default",thinkingEffort:"high"});
+  const memory=f.registry.createAgent({displayName:"Memory only",modelId:"p:backup",memoryModelId:"p:old",thinkingEffort:"high"});
+  const plan=(await previewPlatformProviderModels(f.root,"p",f.discover)).body as any;
+  expect((await syncPlatformProviderModels(f.root,"p",{revision:plan.revision,models:plan.models,syncToken:plan.syncToken,replacements:[{fromModelId:"p:old",toModelId:"p:keep"}]})).status).toBe(200);
+  expect(f.registry.getAgent(f.agent.agentId)?.thinkingEffort).toBeNull();
+  expect(f.registry.getAgent(follower.agentId)?.thinkingEffort).toBeNull();
+  expect(f.registry.getAgent(f.disabled.agentId)?.thinkingEffort).toBe("high");
+  expect(f.registry.getAgent(memory.agentId)?.thinkingEffort).toBe("high");
+  expect(f.registry.getAgent(automatic.agentId)?.thinkingEffort).toBe("auto");
+  expect(f.registry.getAgentRevision(f.agent.agentId,2)?.thinkingEffort).toBe("high");
+  expect(f.registry.getAgentRevision(follower.agentId,1)?.thinkingEffort).toBe("high");
+});

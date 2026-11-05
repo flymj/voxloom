@@ -51,6 +51,7 @@ test("sync requires an explicit surviving replacement and shows affected Agent r
   expect(h.button("应用同步").disabled).toBe(false);
   await click(h, "应用同步");
   expect(h.document.body.textContent).toContain("beta:other");
+  expect(h.document.body.textContent).toContain("默认思考等级");
   await click(h, "确认");
   expect(h.calls.find(c => c.path.endsWith("/sync"))?.options.body).toMatchObject({ models: ["new"], replacements: [{ fromModelId: "alpha:old", toModelId: "beta:other", agentId: "agent-a" }] });
   h.dispose();
