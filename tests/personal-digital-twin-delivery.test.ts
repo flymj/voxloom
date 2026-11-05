@@ -335,6 +335,23 @@ test("real consumer releases the group only after a durable terminal cancellatio
   } finally {f.close();}
 });
 
+for (const status of ["unknown", "cancelling"] as const) test(`a revoked ${status} task releases the group lock without sending`, async () => {
+  const f=fixture();let active=true,sends=0;const acks:string[]=[];
+  const consumer={
+    recoverActive:()=>active?[{identity:f.identity,conversationId:"room",messageId:"question",senderId:"sender",taskId:"task",revoked:true}]:[],
+    result:async()=>({status,text:null,reason:status==="unknown"?"revoked_unclosed":"authority_changed"}),
+    complete:async(_conversation:string,_task:string,ack:"completed"|"failed"|"cancelled")=>{acks.push(ack);active=false;},
+  };
+  const delivery=new TwinDelivery(f.store,consumer,{snapshot:()=>f.snapshot,isCurrent:()=>false,isResultCurrent:()=>false},()=>({send:async()=>{sends++;return {status:"accepted"};}}));
+  try {
+    expect(await delivery.reconcileTask("task")).toBeNull();
+    expect({acks,sends,active,facts:f.store.deliveryResultFacts("task").map(fact=>({status:fact.status,reason:fact.reason}))}).toEqual({
+      acks:["cancelled"],sends:0,active:false,facts:[{status:"cancelled",reason:status==="unknown"?"revoked_unclosed":"authority_changed"}],
+    });
+    await delivery.drain();
+  } finally {f.close();}
+});
+
 test("a completed task with no final text is recorded and releases the real consumer lock", async () => {
   const f=fixture(),now=Date.now();const event={conversationId:"room",messageId:"question",senderId:"sender",text:"question"};
   f.store.ingest(f.identity,{type:"message",...event},"self",now,1);f.store.ingest(f.identity,{type:"mention",...event},"self",now,1);

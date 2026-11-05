@@ -9,7 +9,7 @@ import type { TwinStore } from "./store.ts";
 import { isTwinSilentResult } from "./response-policy.ts";
 
 type Terminal = "completed" | "failed" | "cancelled";
-type Active = { identity:TwinIdentity; conversationId:string; messageId:string; senderId:string; taskId:string };
+type Active = { identity:TwinIdentity; conversationId:string; messageId:string; senderId:string; taskId:string; revoked?:boolean };
 export interface TwinDeliveryConsumer {
   recoverActive(): Active[];
   result(taskId:string): Promise<TwinTaskResult>;
@@ -129,6 +129,12 @@ export class TwinDelivery {
     return this.track(async()=>{
       const active=this.consumer.recoverActive().find(item=>item.taskId===taskId); if(!active) return this.store.deliveryForTask(taskId);
       const result=await this.consumer.result(taskId);
+      if(active.revoked===true && (result.status==="unknown" || result.status==="cancelling")) {
+        this.cancelPending(taskId);
+        this.store.recordTwinResult(taskId,"cancelled",result.reason ?? "authority_changed",this.now());
+        await this.consumer.complete(active.conversationId,taskId,"cancelled");
+        return this.store.deliveryForTask(taskId);
+      }
       if(result.status==="cancelling" || result.status==="cancelled" || result.status==="failed") this.cancelPending(taskId);
       if(result.status==="completed" && result.text!==null) return this.processResult(taskId,result);
       if(result.status==="completed") this.cancelPending(taskId);

@@ -1,5 +1,6 @@
 import type {TwinCatchupWindow,TwinCatchupMessage} from './catchup-store.ts';
 import {planHistoryBatch,memberCoveredThrough,baselineFullyCovered,type TwinHistoryBatch} from './history-batch.ts';
+import {log} from '../../../observability/logger.ts';
 export interface SharedTwinCatchupPort {
  /** Pure authorization/configuration read. No probe, claim or process spawn. */
  eligible(owner:string):boolean;
@@ -83,7 +84,7 @@ export class SharedTwinCatchupRunner {
       }else if(memberCoveredThrough(w,batch.from,batch.to)!==null)this.port.commitMessages(w,batch,result.records,result.self,this.now());
      }catch{this.report(w,'catchup_commit_conflict');}
     }
-   }catch{if(!signal.aborted&&!this.stopped)for(const w of batch.members)this.report(w,'catchup_unavailable');}
+   }catch(error){if(!signal.aborted&&!this.stopped){log('warn','digital-twin','catchup_cycle_failed',{reason:error instanceof Error&&/^[a-z0-9_]{1,64}$/i.test(error.message)?error.message:'unclassified'});for(const w of batch.members)this.report(w,'catchup_unavailable');}}
   }
   if(!this.eligible())this.clearTimer();
  }
