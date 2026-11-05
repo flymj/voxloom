@@ -74,3 +74,12 @@ test("blocked migration persists without creating directories, explicit adoption
   expect(() => store.adopt(scope({ accountId: "other" }), join(legacy, "nested"))).toThrow("workspace_binding_conflict");
   store.close();
 });
+
+test("lookup reports only existing bindings and never allocates a directory", () => {
+  const dir = root(); const store = new ExecutorWorkspaceBindings(dir);
+  expect(store.lookup(scope())).toBeNull();
+  expect(existsSync(join(dir, "workspaces", "accounts"))).toBe(false);
+  const bound = store.resolve(scope());
+  expect(store.lookup(scope())).toBe(bound.path);
+  expect(store.lookup(scope({ contextKey: "e".repeat(64) }))).toBeNull(); store.close();
+});

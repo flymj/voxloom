@@ -160,7 +160,7 @@ export interface PersonalRuntimePort {
 }
 /** The parent end of the executor link, as far as the service needs it. */
 export type PersonalExecutorLink = Pick<ExecutorLinkServer,
-  "isLive" | "dispatchRun" | "resumeRun" | "runStatus" | "cancelRun" | "awaitRun" | "releaseRun"> & Partial<Pick<ExecutorLinkServer, "eventSupport" | "pluginSupport" | "probePluginSupport">>;
+  "isLive" | "dispatchRun" | "resumeRun" | "runStatus" | "cancelRun" | "awaitRun" | "releaseRun"> & Partial<Pick<ExecutorLinkServer, "eventSupport" | "pluginSupport" | "probePluginSupport" | "seedWorkspace">>;
 /**
  * E6 seam. Resolves true only when the stored boundary verification report for THIS installation passed.
  * The default is false: until E6 supplies a verifier no installation is reported ready.
@@ -244,6 +244,11 @@ type Final = "completed" | "failed" | "cancelled";
 // Runtime-authored guard reasons only: a failed task may carry bounded evidence,
 // while ordinary failures and completion-gate rejections never publish a body.
 const PARTIAL_FINAL_REASONS = new Set(["no_effective_progress", "run_work_budget_exhausted", "forced_final_synthesis_missing_evidence"]);
+/**
+ * Task-contract files a creating conversation may have produced. Creating a schedule copies whichever exist into the
+ * schedule's own workspace, so a scheduled run reads the same spec instead of falling back to "spec missing".
+ */
+const SCHEDULE_WORKSPACE_SPEC_FILES = ["sail_sync/SPEC.md", "SPEC.md"] as const;
 /** One finished-or-parked Runtime execution, whichever path ran it. */
 interface ExecutionOutcome {
   runtimeRunId: string; status: string; resultText: string;
@@ -2880,6 +2885,14 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** File state follows the original admitted scene, not the occurrence's fresh Runtime conversation. */
   #workspaceForRequest(tracked: Tracked, request: PersonalAdmittedRequest) {
+    return this.#workspaceScope(tracked, request, request.source.schedule?.scheduleId);
+  }
+
+  /**
+   * The stable file identity for a request. A schedule id appends the schedule row's own partition, so creation can
+   * address the task's workspace before its first run.
+   */
+  #workspaceScope(tracked: Tracked, request: PersonalAdmittedRequest, scheduleId: string | undefined) {
     const accountId = principalAccountId(tracked.authority);
     let contextSource = request.source;
     let installation = tracked.installationRef;
@@ -2905,7 +2918,26 @@ export class PersonalToolsService implements PersonalHttpService {
     const partition = installation?.conversationKind === "group" ? this.channelSessionPartition(accountId, installation) : null;
     return personalWorkspaceScope({ accountId, agent: request.agent, source: request.source, contextSource, installation,
       bindingEpoch: tracked.ingressContext?.bindingEpoch ?? contextSource.ingressContext?.bindingEpoch ?? 0, partition,
-      ...(origin === undefined ? {} : { scheduleId: origin.scheduleId }) });
+      ...(scheduleId === undefined ? {} : { scheduleId }) });
+  }
+
+  /**
+   * Creating a schedule provisions its own workspace and copies the spec files the creating conversation produced. Best
+   * effort: an offline or older executor leaves the task runnable, only without a pre-seeded spec.
+   */
+  async #seedScheduleWorkspace(tracked: Tracked, request: PersonalAdmittedRequest, scheduleId: string): Promise<void> {
+    const link = this.#executor?.link() ?? null;
+    if (link === null || link.seedWorkspace === undefined) return;
+    try {
+      const seeded = await link.seedWorkspace({
+        from: this.#workspaceScope(tracked, request, undefined),
+        to: this.#workspaceScope(tracked, request, scheduleId),
+        files: [...SCHEDULE_WORKSPACE_SPEC_FILES],
+      });
+      if (seeded.copied.length > 0) this.#note(tracked, "task.schedule_seed", "已把任务规范复制到定时任务工作区", { schedule_id: scheduleId, files: seeded.copied });
+    } catch {
+      this.#note(tracked, "task.schedule_seed", "定时任务工作区未能预置任务规范", { schedule_id: scheduleId }, "warn");
+    }
   }
 
   /** The loop is bound solely from the trusted, already-admitted channel run. */
@@ -3204,6 +3236,10 @@ export class PersonalToolsService implements PersonalHttpService {
               if (!(await usable()) || tracked.self === null) throw new SelfExecutionError("self_unavailable");
               const result = await runScheduleOperation({ store: this.#store.schedules(), ...(this.#scheduleConversations ? { conversations: this.#scheduleConversations } : {}), request: live(), userId: principalAccountId(tracked.authority), requestId: tracked.requestId, operation: operation as never, args, now: Date.now() });
               if (mutating) this.#note(tracked, "task.self_management", "定时任务已更新", detail(result));
+              // A new task owns its workspace from the moment it exists; seed the spec the creating run produced.
+              if ((operation === "schedule_create" || operation === "run_in_background") && typeof (result as { schedule_id?: unknown }).schedule_id === "string") {
+                await this.#seedScheduleWorkspace(tracked, live(), (result as { schedule_id: string }).schedule_id);
+              }
               return result as never;
             } catch (error) {
               const code = error instanceof SelfExecutionError ? error.code : "self_failed";
