@@ -180,6 +180,17 @@ test("backup selection survives model refresh and local/remote draft switches", 
   expect(h.draft().backupModelId).toBe("backup");
 });
 
+test("changing the primary to the selected backup keeps the conflict visible and lets the user clear it", async () => {
+  const catalog = { options: [{ id: "primary", label: "P" }, { id: "backup", label: "B" }], efforts: {}, qca: qcaReady };
+  const h = await editorHarness({ modelId: "primary", backupModelId: "backup" }, catalog);
+  h.input("field-modelId", "backup", "change");
+  expect(h.byId("field-backupModelId").children.find(option => option.value === "backup")?.textContent).toContain("与主模型相同");
+  expect(h.byId("field-backupModelId").value).toBe("backup");
+  expect(h.draft().backupModelId).toBe("backup");
+  h.input("field-backupModelId", "", "change");
+  expect(h.draft().backupModelId).toBeNull();
+});
+
 test("backup model creates, changes and clears through the real Console API", async () => {
   const m = await model(), f = await fixture();
   await mkdir(join(f.root, "runtime"), { recursive: true });

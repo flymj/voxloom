@@ -248,7 +248,8 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   function refreshBackup() {
     backup.replaceChildren();
     const choices: Array<[string, string]> = [["", "不使用备用模型"]];
-    if (draft.backupModelId && !catalog.options.some(option => option.id === draft.backupModelId)) choices.push([draft.backupModelId, draft.backupModelId + "（当前备用模型不可用）"]);
+    if (draft.backupModelId && draft.backupModelId === draft.modelId) choices.push([draft.backupModelId, (catalog.options.find(option => option.id === draft.backupModelId)?.label ?? draft.backupModelId) + "（与主模型相同，请重选）"]);
+    else if (draft.backupModelId && !catalog.options.some(option => option.id === draft.backupModelId)) choices.push([draft.backupModelId, draft.backupModelId + "（当前备用模型不可用）"]);
     choices.push(...catalog.options.filter(option => option.id !== draft.modelId).map(option => [option.id, option.label] as [string, string]));
     for (const [value, label] of choices) { const option = el("option", "", label); option.value = value; backup.append(option); }
     backup.value = draft.backupModelId ?? "";
