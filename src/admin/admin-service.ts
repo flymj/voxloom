@@ -1,5 +1,7 @@
 import { persistedCodingStore } from "../coding/historical-workspace.ts";
 import { resolveAgentBackupModel } from "../accounts/personal-tools/agent-run.ts";
+import { previewPlatformProviderModels, syncPlatformProviderModels } from "./platform-provider-models.ts";
+import { assertManagedModelSelection } from "../config/managed-model-selection.ts";
 import { installationSkillChoices } from "../conversations/skill-choices.ts";
 import { normalizeRunPolicy, type InstallationRunPolicy } from "../conversations/run-policy.ts";
 import type { InstallationWebAccess } from "../web/resolve-web-access.ts";
@@ -840,6 +842,23 @@ export class AdminService {
     patch: Partial<AgentCreateInput>,
   ): AgentDefinition {
     return this.#updateAgentChecked(agentId, expectedRevision, patch);
+  }
+
+  previewProviderSynchronization(root: string, providerId: string) {
+    return previewPlatformProviderModels(root,providerId,()=>this.discoverProviderModels(providerId));
+  }
+
+  applyProviderSynchronization(root: string, providerId: string, body: unknown) {
+    if(root!==this.#requirePaths().root || this.#accountHost)throw Error("platform_root_required");
+    return syncPlatformProviderModels(root,providerId,body,(_root,changes)=>{
+      this.#registry.atomic(()=>{
+        for(const change of changes){
+          const current=this.agent(change.agentId);
+          assertManagedModelSelection(root,{kind:change.patch.kind??current.kind,modelId:change.patch.modelId??current.modelId,memoryModelId:change.patch.memoryModelId===undefined?current.memoryModelId:change.patch.memoryModelId,backupModelId:change.patch.backupModelId===undefined?current.backupModelId:change.patch.backupModelId});
+          this.#updateAgentChecked(change.agentId,change.revision,change.patch);
+        }
+      });
+    });
   }
 
   #updateAgentChecked(

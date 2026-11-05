@@ -1,13 +1,15 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
-import { button, check, el, field, icon, input, note, status, tableScroll } from "../../ui/dom.ts";
+import { button, check, el, field, icon, input, note, select, status, tableScroll } from "../../ui/dom.ts";
 import { createFeatureForm, type FormValues } from "../../ui/feature-form.ts";
 import { ApiError } from "../../core/errors.ts";
 import { describeError } from "../../ui/index.ts";
 
 type Provider = { providerId: string; label: string; baseUrl: string; apiFormat: string; apiKeyConfigured: boolean; models: string[]; sharedModels: string[] };
 type Provision = { revision: number; providers: Provider[]; defaultModel?: { providerId: string; model: string } | null; modelSync?: { state?: string } };
-type Model = { provider: string; model: string; label?: string; capabilities?: string[]; capability_checks?: Record<string, string> };
-type Preview = { providerId: string; revision: number; models: string[]; missingModels: string[]; selected: Set<string> };
+type Model = { provider: string; model?: string; upstream_model?: string; label?: string; capabilities?: string[]; capability_checks?: Record<string, string> };
+const upstream = (model: Model) => model.model ?? model.upstream_model ?? "";
+type Usage = { modelId: string; upstreamModel: string; globalDefault?: boolean; needsDefaultReplacement?: boolean; agents: Array<{ agentId: string; displayName: string; fields: string[]; modelId: string; backupModelId: string | null }> };
+type Preview = { providerId: string; revision: number; models: string[]; missingModels: string[]; syncToken: string; usages: Usage[]; blockers?: Array<{ modelId: string; upstreamModel: string; kind: string; id: string }>; selected: Set<string>; replacements: Map<string, string> };
 const text = (v: FormValues, key: string) => String(v[key] ?? "").trim();
 const labels: Record<string, string> = { text_generation: "文本", streaming: "流式", tool_use: "工具", parallel_tools: "并行工具", reasoning: "推理", image_input: "图片", image_generation: "生图", audio_input: "音频输入", audio_output: "音频输出", structured_output: "结构化", pdf_input: "PDF" };
 const formats: Array<[string, string]> = [["openai", "OpenAI 兼容"], ["openai-responses", "OpenAI Responses"], ["anthropic", "Anthropic"]];
@@ -42,6 +44,11 @@ export function createPlatformModelsPanel(ctx: FeatureContext): FeaturePage {
       }
       if (error.code === "provider_discovery_failed") return "无法读取上游模型列表。请检查上游地址、API Key 及模型列表接口；现有模型未改变，也可手动添加。";
       if (error.code === "provider_discovery_empty") return "上游没有返回可识别的模型，现有模型未改变；可手动添加。";
+      if (error.code === "provider_sync_stale") return "同步预览已失效，请重新读取上游列表，核对 Agent 配置后再应用。";
+      if (error.code === "provider_sync_replacement_required") return "请为所有受影响的模型选择替代模型。";
+      if (error.code === "provider_sync_invalid_replacement") return "替代模型不可用，或与 Agent 的主模型、备用模型冲突，请重新选择。";
+      if (error.code === "platform_default_backup_collision") return "新的平台默认模型与已有备用模型冲突。请选择其他模型，或先由所属账号调整备用模型、核对会话使用的 Agent 版本，再重新同步。";
+      if (error.code === "provider_sync_partial") return "Agent 引用已切换，但旧模型删除尚未完成。请重新读取核对后再同步。";
       return describeError(error).message;
     }
     return "操作结果未确认，请重新读取后核对；不会自动重发。";
@@ -53,7 +60,7 @@ export function createPlatformModelsPanel(ctx: FeatureContext): FeaturePage {
     guard(); if (locked) throw new ApiError(0, "reload_required", "请先重新读取。");
     try { return await ctx.request(url, { method: "POST", body }); }
     catch (error) {
-      if (!(error instanceof ApiError) || error.status === 0 || error.status >= 500) locked = true;
+      if (!(error instanceof ApiError) || error.status === 0 || error.status >= 500 || error.code === "provider_sync_partial") locked = true;
       throw error;
     }
   }
@@ -129,36 +136,96 @@ export function createPlatformModelsPanel(ctx: FeatureContext): FeaturePage {
       const latest = data.providers.find(item => item.providerId === p.providerId); if (!latest) throw new ApiError(404, "not_found", "供应商已不存在。"); p = latest;
       if (locked) { message.textContent = "请先重新读取，核对上次操作结果。"; return; }
       clearPreview(); message.textContent = "正在读取上游模型列表…";
-      const result = await ctx.request(path(p.providerId, "discover"), { method: "POST", body: {} }) as Omit<Preview, "selected">;
+      const result = await ctx.request(path(p.providerId, "discover"), { method: "POST", body: {} }) as Omit<Preview, "selected" | "replacements">;
       guard();
-      if (result.providerId !== p.providerId || result.revision !== data.revision || !Array.isArray(result.models) || result.models.some(m => typeof m !== "string") || !Array.isArray(result.missingModels)) throw new ApiError(409, "revision_conflict", "目录已变化，请重新读取。");
-      const chosen = new Set(p.models);
+      if (result.providerId !== p.providerId || result.revision !== data.revision || !Array.isArray(result.models) || result.models.some(m => typeof m !== "string") || !Array.isArray(result.missingModels)
+        || typeof result.syncToken !== "string" || !/^[a-f0-9]{64}$/u.test(result.syncToken) || !Array.isArray(result.usages)
+        || result.usages.some(u => !u || typeof u.modelId !== "string" || typeof u.upstreamModel !== "string" || !Array.isArray(u.agents)
+          || u.agents.some(a => !a || typeof a.agentId !== "string" || typeof a.displayName !== "string" || typeof a.modelId !== "string" || (a.backupModelId !== null && typeof a.backupModelId !== "string") || !Array.isArray(a.fields) || a.fields.some(f => typeof f !== "string")))) throw new ApiError(409, "revision_conflict", "目录已变化，请重新读取。");
+      const chosen = new Set(p.models.filter(model => result.models.includes(model)));
       for (const model of result.models) if (chosen.size < 128) chosen.add(model);
-      preview = { ...result, selected: chosen }; message.textContent = ""; renderPreview();
+      preview = { ...result, selected: chosen, replacements: new Map() }; message.textContent = ""; renderPreview();
     });
   }
   function renderPreview() {
     previewHost.replaceChildren(); const plan = preview, p = provider(); if (!plan || !p) return;
-    const list = el("div", "provider-sync-options"), count = note("", "provider-preview-count");
+    const list = el("div", "provider-sync-options"), count = note("", "provider-preview-count"), replacementsHost = el("div", "provider-sync-replacements"), pairWarning = note("", "hint warning");
+    const required = () => plan.usages.filter(usage => !plan.selected.has(usage.upstreamModel)).flatMap(usage => {
+      const rows: Array<{ key: string; usage: Usage; agent?: Usage["agents"][number] }> = usage.agents.filter(agent => agent.fields.some(f => f !== "defaultModel"))
+        .map(agent => ({ key: usage.modelId + "\0" + agent.agentId, usage, agent }));
+      if (usage.needsDefaultReplacement || usage.globalDefault || !usage.agents.length) rows.push({ key: usage.modelId + "\0default", usage });
+      return rows;
+    });
+    const blockers = () => (plan.blockers ?? []).filter(usage => !plan.selected.has(usage.upstreamModel));
+    const conflictingAgents = () => {
+      const defaultId = Object.keys(catalog).find(id => catalog[id]!.provider === data.defaultModel?.providerId && upstream(catalog[id]!) === data.defaultModel?.model);
+      const changed = (id: string, agentId?: string) => {
+        const usage = plan.usages.find(u => u.modelId === id && !plan.selected.has(u.upstreamModel));
+        return usage ? plan.replacements.get(id + "\0" + (agentId ?? "default")) : id;
+      };
+      const same = (a: string, b: string) => a === b || catalog[a] && catalog[b] && catalog[a]!.provider === catalog[b]!.provider && upstream(catalog[a]!) === upstream(catalog[b]!);
+      const agents = new Map(plan.usages.flatMap(u => u.agents).map(agent => [agent.agentId, agent]));
+      return [...agents.values()].filter(agent => {
+        const primary = agent.modelId === "platform:default" ? defaultId ? changed(defaultId) : undefined : changed(agent.modelId, agent.agentId);
+        const backup = agent.backupModelId ? changed(agent.backupModelId, agent.agentId) : undefined;
+        return primary && backup && same(primary, backup);
+      });
+    };
+    const candidates = () => Object.entries(catalog).filter(([, model]) => data.providers.some(source => source.providerId === model.provider && source.models.includes(upstream(model)))
+      && (model.provider !== plan.providerId || plan.selected.has(upstream(model))));
     const apply = button("应用同步", () => { void run(async () => {
       if (preview !== plan || plan.providerId !== selected || plan.revision !== data.revision) return;
       const removed = p.models.filter(m => !plan.selected.has(m));
       const lostShares = p.sharedModels.filter(m => removed.includes(m));
-      if (!await confirm(`同步 ${p.label}：登记 ${plan.selected.size} 个模型。${removed.length ? "移除：" + removed.join("、") + "。" : "保留全部旧模型。"}${lostShares.length ? "同时收回授权：" + lostShares.join("、") + "。" : "保留已有授权范围。"}`)) return;
-      guard(); await write(path(p.providerId, "sync"), { revision: plan.revision, models: [...plan.selected] });
+      const replacements = required().map(row => ({ fromModelId: row.usage.modelId, toModelId: plan.replacements.get(row.key)!, ...(row.agent ? { agentId: row.agent.agentId } : {}) }));
+      if (replacements.some(item => !item.toModelId) || blockers().length || conflictingAgents().length) return;
+      if (!await confirm(`同步 ${p.label}：登记 ${plan.selected.size} 个模型。${removed.length ? "移除：" + removed.join("、") + "。" : "保留全部旧模型。"}${replacements.length ? "替换引用：" + replacements.map(item => (item.agentId ? plan.usages.flatMap(u => u.agents).find(a => a.agentId === item.agentId)?.displayName + " · " : "") + item.fromModelId + " → " + item.toModelId).join("；") + "。" : ""}${lostShares.length ? "同时收回授权：" + lostShares.join("、") + "。" : "保留已有授权范围。"}`)) return;
+      guard(); await write(path(p.providerId, "sync"), { revision: plan.revision, models: [...plan.selected], syncToken: plan.syncToken, replacements });
       guard(); clearPreview(); await load(); message.textContent = "模型同步完成。新增模型默认未授权。";
     }, false); }, "button primary");
-    const update = () => { count.textContent = `已选 ${plan.selected.size} / 128 · 上游返回 ${plan.models.length} 个`; apply.disabled = working || plan.selected.size > 128 || locked; };
-    previewHost.append(el("h3", "", "同步预览"), note("勾选要登记的模型。上游已缺失的旧模型默认保留；新增模型不会自动扩大授权范围。"));
-    for (const model of [...new Set([...p.models, ...plan.models])]) {
-      const existing = p.models.includes(model), missing = !plan.models.includes(model);
-      list.append(check("sync-model-" + list.children.length, model + (missing ? " · 上游已缺失，保留旧模型" : existing ? " · 已登记" : " · 新增"), plan.selected.has(model), value => {
+    const update = () => { count.textContent = `已选 ${plan.selected.size} / 128 · 上游返回 ${plan.models.length} 个 · 移除 ${p.models.filter(m => !plan.selected.has(m)).length} 个`;
+      const conflicts = conflictingAgents(); pairWarning.hidden = !conflicts.length;
+      pairWarning.textContent = conflicts.length ? "主模型与备用模型不能相同，请为以下 Agent 重新选择：" + conflicts.map(a => a.displayName).join("、") : "";
+      apply.disabled = working || plan.selected.size > 128 || locked || blockers().length > 0 || conflicts.length > 0 || required().some(row => !plan.replacements.get(row.key)); };
+    const renderReplacements = () => {
+      replacementsHost.replaceChildren();
+      const rows = required(), available = candidates();
+      const roles: Record<string, string> = { modelId: "主模型", backupModelId: "备用模型", memoryModelId: "记忆模型", defaultModel: "平台默认模型" };
+      if (rows.length) replacementsHost.append(el("h4", "", "选择替代模型"), note("先切换以下引用，再删除旧模型。新发现但尚未登记的模型不能作为本次替代项。"));
+      rows.forEach(({ key, usage, agent }, index) => {
+        const options = usage.globalDefault && !agent ? available.filter(([, model]) => data.providers.some(source => source.providerId === model.provider && source.sharedModels.includes(upstream(model)))) : available;
+        const selected = plan.replacements.get(key);
+        if (selected && !options.some(([id]) => id === selected)) plan.replacements.delete(key);
+        const control = select("sync-replacement-" + index, [["", "请选择替代模型"], ...options.map(([id, model]) => [id, (model.label || upstream(model)) + " · " + model.provider] as [string, string])], plan.replacements.get(key) ?? "");
+        control.disabled = working || locked;
+        control.addEventListener("change", () => {
+          if (!current() || working || preview !== plan) return;
+          if (options.some(([id]) => id === control.value)) plan.replacements.set(key, control.value); else plan.replacements.delete(key);
+          update();
+        });
+        const affected = agent ? agent.fields.filter(f => f !== "defaultModel").map(f => roles[f] ?? f).join("、")
+          : usage.globalDefault ? "平台默认模型；" + usage.agents.filter(a => a.fields.includes("defaultModel")).map(a => a.displayName).join("、") : "会话默认模型";
+        replacementsHost.append(field((agent ? agent.displayName + " · " : "") + usage.modelId + " →", control, affected));
+        if (!options.length) replacementsHost.append(note(usage.globalDefault && !agent ? "暂无可用的已授权平台默认模型，请先配置模型授权，再重新同步。" : "暂无可用替代模型，请先登记其他模型，再重新同步。", "hint warning"));
+      });
+      for (const blocked of blockers()) {
+        const hint = blocked.kind === "queued_attempt" ? "任务或持续任务仍在使用旧模型，结束或取消后请重新同步："
+          : blocked.kind === "tenant_agent" ? "其他账号的 Agent 仍在使用旧模型，请由所属账号切换后重新同步："
+          : "固定版本的会话仍引用旧模型，请调整会话配置后重新同步：";
+        replacementsHost.append(note(hint + blocked.id, "hint warning"));
+      }
+    };
+    previewHost.append(el("h3", "", "同步预览"), note("远端已不存在的模型将从本地移除；被 Agent 使用的模型须先选择替代项。新增模型不会自动扩大授权范围。"));
+    for (const model of p.models.filter(model => !plan.models.includes(model))) list.append(note(model + " · 远端已不存在，将移除", "hint warning"));
+    for (const model of plan.models) {
+      const existing = p.models.includes(model);
+      list.append(check("sync-model-" + list.children.length, model + (existing ? " · 已登记" : " · 新增"), plan.selected.has(model), value => {
         if (!current() || preview !== plan || working) return;
-        if (value) plan.selected.add(model); else plan.selected.delete(model); update();
+        if (value) plan.selected.add(model); else plan.selected.delete(model); renderReplacements(); update();
       }));
     }
     const actions = el("div", "provider-actions"); actions.append(count, button("取消同步", () => { if (!busy()) clearPreview(); }), apply);
-    previewHost.append(list, actions); update();
+    previewHost.append(list, replacementsHost, pairWarning, actions); renderReplacements(); update();
   }
   function removeProvider(p: Provider) {
     void run(async () => {
@@ -229,7 +296,7 @@ export function createPlatformModelsPanel(ctx: FeatureContext): FeaturePage {
       for (const name of ["模型", "能力 / 测试", "授权", "操作"]) header.append(el("th", "", name)); head.append(header); table.append(head);
       const body = el("tbody");
       for (const model of p.models) {
-        const found = Object.entries(catalog).find(([, m]) => m.provider === p.providerId && m.model === model);
+        const found = Object.entries(catalog).find(([, m]) => m.provider === p.providerId && upstream(m) === model);
         const row = el("tr"); row.dataset.modelId = found?.[0] ?? model;
         const name = el("td", "provider-model-name"); name.append(el("strong", "", found?.[1].label || model)); if (found?.[1].label && found[1].label !== model) name.append(note(model, "mono"));
         const capabilities = el("td", "provider-model-capabilities");

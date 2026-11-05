@@ -75,6 +75,10 @@
 .provider-sync-options { max-height: 320px; overflow: auto; margin: 14px 0; }
 .provider-sync-options .check-row { padding: 9px 4px; margin: 0; border-bottom: 1px solid #e6eeee; font-size: 12px; overflow-wrap: anywhere; }
 .provider-preview-count { margin-right: auto; color: var(--muted); font-size: 11px; }
+.provider-sync-replacements { display: grid; gap: 12px; margin: 16px 0; min-width: 0; overflow-wrap: anywhere; }
+.provider-sync-replacements:empty { display: none; }
+.provider-sync-replacements h4, .provider-sync-replacements p { margin: 0; }
+.provider-sync-replacements select { width: 100%; min-width: 0; }
 .provider-empty-models { padding: 30px 8px; }
 .supply-model-grants td { padding-top: 16px; padding-bottom: 16px; }
 .supply-model-grants td p { margin: 3px 0 0; color: var(--muted); }

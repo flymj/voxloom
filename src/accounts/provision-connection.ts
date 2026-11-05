@@ -24,6 +24,31 @@ export function isPlatformProxyBinding(baseUrl: string, providerId: string): boo
   }
 }
 
+/** Identity of previously applied platform aliases, including retired shared provisions.
+ * Both the managed marker and the actual catalog/provider route must still agree. */
+export function readManagedModelBindings(root: string): Array<{modelId:string;providerId:string;upstreamModel:string}> {
+  try {
+    const state=readProvisionsStateRoot(root);
+    if(state===null)return [];
+    const config=JSON.parse(readFileSync(join(root,"runtime/runtime-models.json"),"utf8"));
+    const bindings:Array<{modelId:string;providerId:string;upstreamModel:string}>=[];
+    for(const [providerId,managed] of Object.entries(state.providers)){
+      const runtimeId=managed.runtimeProviderId??providerId;
+      const baseUrl=config.providers?.[runtimeId]?.base_url;
+      if(typeof baseUrl!=="string"||!isPlatformProxyBinding(baseUrl,providerId))continue;
+      const aliases=managed.modelIds??Object.fromEntries(Object.entries(config.catalog??{}).flatMap(([id,raw])=>{
+        const row=raw as {provider?:string;model?:string;upstream_model?:string},upstream=row.model??row.upstream_model;
+        return row.provider===runtimeId&&upstream&&managed.models.includes(upstream)?[[upstream,id]]:[];
+      }));
+      for(const [upstreamModel,modelId] of Object.entries(aliases)){
+        const row=config.catalog?.[modelId];
+        if(row?.provider===runtimeId&&(row.model??row.upstream_model)===upstreamModel)bindings.push({modelId,providerId,upstreamModel});
+      }
+    }
+    return bindings;
+  }catch{return [];}
+}
+
 /** Only previously applied, still shared providers belong to the platform. */
 export function readManagedProviderProvisions(root: string): ManagedProviderProvision[] {
   try {

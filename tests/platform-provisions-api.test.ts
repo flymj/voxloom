@@ -46,7 +46,12 @@ test("managed provider discovery previews and revision-checked sync preserves sh
   const revision = readProvisionsRoot(root).revision;
   const preview = await post("discover", {});
   expect(preview.status).toBe(200);
-  expect(await preview.json()).toMatchObject({ providerId: "p", revision, models: ["shared", "new"], missingModels: ["old"] });
+  const previewBody=await preview.json() as any;
+  expect(previewBody).toMatchObject({ providerId: "p", revision, models: ["shared", "new"], missingModels: ["old"], usages:[] });
+  expect(previewBody.syncToken).toBeString();
+  const invalidReviewed=await post("sync",{revision,models:["old","shared"],syncToken:previewBody.syncToken,replacements:[]});
+  expect(invalidReviewed.status).toBe(409);
+  expect(await invalidReviewed.json()).toMatchObject({code:"provider_sync_invalid_replacement"});
   expect(readProvisionsRoot(root).providers[0]!.models).toEqual(["old", "shared"]);
   const stale = await post("sync", { revision: revision - 1, models: ["new"] });
   expect(stale.status).toBe(409);

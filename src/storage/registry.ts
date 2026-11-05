@@ -3742,7 +3742,7 @@ export class Registry {
         continuousTask: patch.continuousTask ?? current.continuousTask,
         readOnly: patch.readOnly ?? current.readOnly,
       });
-      if(current.enabled) assertManagedModelSelection(dirname(this.filePath),parsed);
+      if(current.enabled || patch.modelId!==undefined || patch.memoryModelId!==undefined || patch.backupModelId!==undefined || patch.kind!==undefined) assertManagedModelSelection(dirname(this.filePath),parsed);
       if (parsed.pzoneAccess !== "off" && !canFrontConversation(parsed)) {
         throw new Error("only Agents that can front a conversation may publish chat access");
       }
