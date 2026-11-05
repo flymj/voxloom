@@ -120,6 +120,7 @@ import { KnowledgeProvisioner } from "../knowledge/knowledge-provisioner.ts";
 import { preparePersonalKnowledge } from "../knowledge/personal-knowledge.ts";
 import { createMcpHttpHandler } from "../mcp/servers-http.ts";
 import { CapabilityShares } from "../accounts/capability-shares.ts";
+import { KnowledgeOfferService, listOwnerKnowledge } from "../knowledge/knowledge-offers.ts";
 import { KnowledgeShareService } from "../knowledge/knowledge-shares.ts";
 import { KnowledgeSharesHttp } from "../knowledge/knowledge-shares-http.ts";
 import { AgentExportService } from "../agents/agent-export.ts";
@@ -757,6 +758,7 @@ export async function startAdminConsole(options: {
       return `${publicOrigin}/login/link/${issued.token}`;
     },
   });
+  const knowledgeOffers = options.accountWorker === true ? null : new KnowledgeOfferService({ registry, listOwnKbs: owner => listOwnerKnowledge(options.paths, owner) });
   const admin = new AdminService({
     registry,
     workspaces,
@@ -780,6 +782,9 @@ export async function startAdminConsole(options: {
         installedPlugins: async (id: string) => ((await personalService?.plugins().catalog(id)) ?? [])
           .filter((item) => item.installation.installed)
           .map((item) => ({ id: item.id, label: item.display.name })),
+        knowledgeBases: (id: string) => knowledgeOffers!.discover(id),
+        knowledgeRequestAllowed: (id: string, kbIds: readonly string[]) => registry.accounts().getUser(id)?.enabled === true
+          && kbIds.every(kbId => registry.knowledgeOffers().isDiscoverable(id, kbId)),
         listCandidates: () => registry.accounts().listUsers().filter((user) => user.enabled).map((user) => ({ accountId: user.userId, displayName: user.displayName })),
         mcpServers: (id: string) => mcpMount.list(id).map(({ serverId, label }) => ({ serverId, label })),
       },
@@ -1377,7 +1382,7 @@ export async function startAdminConsole(options: {
       const dwsExport = personalService?.dwsExport() ?? null;
       accountContext.kbCreate = new KbCreateService({ ...(dwsExport === null ? {} : { collector: new DwsDingTalkCollector({ runner: dwsExport }) }), ...options.kbCreate, dataRoot: options.paths.root });
       accountContext.kbCreate.start();
-      accountContext.knowledgeShares = new KnowledgeSharesHttp({ auth: accountContext.auth, service: knowledgeShares!, origin });
+      accountContext.knowledgeShares = new KnowledgeSharesHttp({ auth: accountContext.auth, service: knowledgeShares!, offers: knowledgeOffers!, origin });
       accountContext.agentExports = new AgentExportsHttp({ auth: accountContext.auth, service: agentExports!, origin });
       accountContext.agentExportAdmin = createAgentExportAdminHandler(agentExports!);
       accountContext.capabilityShares = new CapabilityShares({ auth: accountContext.auth, registry, origin,

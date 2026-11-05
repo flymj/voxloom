@@ -1,3 +1,4 @@
+import { createKnowledgeOffersController } from "./offers.ts";
 import type { FeatureContext, FeaturePage } from "../types.ts";
 import { ApiError } from "../../core/errors.ts";
 import type { ApiOptions, ConsoleBinaryResponse } from "../../core/api.ts";
@@ -85,6 +86,7 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext, options
   let form: ReturnType<typeof createFeatureForm> | null = null;
   const personal = () => ctx.session.status === "ready" && !ctx.session.operator && !!ctx.session.user;
   const current = () => !disposed && ctx.isCurrent() && personal() && node.isConnected;
+  const offers = createKnowledgeOffersController(ctx, current, () => paintPane());
   const has = (feature: string) => features.has(feature);
   function clear(host: HTMLElement) { for (const n of Array.from(host.querySelectorAll("*")).reverse()) { if ("value" in n) (n as HTMLInputElement).value = ""; n.textContent = ""; } host.replaceChildren(); }
   function guard(test: () => boolean = () => true): () => void { const scope = epoch; return () => { ctx.guard(); if (!current() || epoch !== scope || !test()) throw new DOMException("Stale managed knowledge scope", "AbortError"); }; }
@@ -652,7 +654,7 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext, options
     const row = rowList.find(r => r.id === rowId) ?? null;
     placeholder.hidden = row !== null; managedPane.hidden = row?.kind !== "kb"; otherPane.hidden = row === null || row.kind === "kb";
     if (!row) return;
-    if (row.kind === "kb") headHost.replaceChildren(head(row), dingtalkEntry(row), usedSection(row), deleteSection(row)); else renderOther(row);
+    if (row.kind === "kb") headHost.replaceChildren(head(row), offers.render(row.kbId!), dingtalkEntry(row), usedSection(row), deleteSection(row)); else renderOther(row);
   }
   /** The step the data says we are at; clicking a step only changes what is shown, never the progress. */
   function autoStep(): number {
@@ -728,7 +730,7 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext, options
       message.textContent = "个人知识库需要个人账号登录。平台操作者不能访问个人管理网关；请退出操作者会话，在登录页选择「帐号登录」以个人帐号进入本控制台后再管理。"; return;
     }
     md.el.hidden = false; shell.el.querySelectorAll(".vl-page-actions").forEach(actions => { (actions as HTMLElement).hidden = false; });
-    void sources.load(); void loadAgents(); void loadCreateJobs();
+    void offers.load(); void sources.load(); void loadAgents(); void loadCreateJobs();
     if (busy || uploading || form?.isBusy()) return;
     if (pending || form?.isDirty()) { message.textContent = "已保留草稿或结果未知的原操作；请先处理，不会重建载荷。"; return; }
     const token = ++catalogEpoch, check = guard(() => token === catalogEpoch);
@@ -742,8 +744,9 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext, options
       try { check(); available = false; managedDown = true; managedCode = describeError(error).code; updatedAt = Date.now(); shell.tick(); paintError(); paintRows(); paintPane(); renderStage(); renderReview(); renderBinding(); } catch {}
     }
   }
-  return { node, refresh, isBusy: () => busy || uploading || !!form?.isBusy() || sources.isBusy() || !!wizard?.isBusy() || !!jobPanel?.isBusy(), isDirty: () => sources.isDirty() || !!wizard?.isDirty() || !!pending || !!form?.isDirty() || queue.some(q => !!q.file) || !!selectedAgent || recoveryDraft.size > 0,
+  return { node, refresh, isBusy: () => busy || offers.isBusy() || uploading || !!form?.isBusy() || sources.isBusy() || !!wizard?.isBusy() || !!jobPanel?.isBusy(), isDirty: () => sources.isDirty() || !!wizard?.isDirty() || !!pending || !!form?.isDirty() || queue.some(q => !!q.file) || !!selectedAgent || recoveryDraft.size > 0,
     beforeLeave: async () => {
+      if (offers.isBusy()) return false;
       if (wizard?.isBusy() || jobPanel?.isBusy()) {
         let leave = "stay";
         try { leave = await ctx.dialogs.ask("离开知识库页", "正在上传或关联，离开会中断。上传可稍后在列表里「重新选择文件继续」。", [["stay", "留在此页"], ["leave", "离开"]] as const, "stay"); } catch { /* stay */ }
@@ -751,6 +754,6 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext, options
       }
       return (await discardDraft()) && (await sources.beforeLeave());
     },
-    dispose() { disposed = true; if (jobsTimer !== null) clearTimeout(jobsTimer); createJobsEpoch++; wizard?.dispose(); jobPanel?.dispose(); wizard = null; jobPanel = null; picked.clear(); sources.dispose(); md.dispose(); shell.dispose(); createPanel?.close(); createPanel = null; resetScope(); catalogEpoch++; pending = null; pins.clear(); form?.dispose(); form = null; kbs = null; features.clear(); selected = ""; kb = null; clear(node); },
+    dispose() { offers.dispose(); disposed = true; if (jobsTimer !== null) clearTimeout(jobsTimer); createJobsEpoch++; wizard?.dispose(); jobPanel?.dispose(); wizard = null; jobPanel = null; picked.clear(); sources.dispose(); md.dispose(); shell.dispose(); createPanel?.close(); createPanel = null; resetScope(); catalogEpoch++; pending = null; pins.clear(); form?.dispose(); form = null; kbs = null; features.clear(); selected = ""; kb = null; clear(node); },
   };
 }

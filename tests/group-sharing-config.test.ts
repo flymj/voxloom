@@ -53,7 +53,10 @@ function setup(options: { worker?: string; notice?: import("../src/accounts/shar
   const sharedMcpTools: SharedMcpToolsSource = { ownerAccountId: PLATFORM_OWNER_ACCOUNT_ID, list: (o) => host.list(o), tools: (o, s) => host.tools(o, s) };
   const enabled = new Set([X]);
   const plugins = new Map<string, { id: string; label: string }[]>([[X, [{ id: "a1", label: "Alpha" }, { id: "dws", label: "钉钉" }]]]);
+  const offers = new Map<string, {kbId:string;name:string}[]>([[X,[{kbId:"offered",name:"Offered"}]]]);
   const groupSharing: GroupSharingPort = {
+    knowledgeBases: async id => offers.get(id) ?? [],
+    knowledgeRequestAllowed: (id, kbIds) => enabled.has(id) && kbIds.every(kbId => offers.get(id)?.some(kb => kb.kbId === kbId) === true),
     accountEnabled: (id) => enabled.has(id),
     displayName: (id) => (id === X ? "小王" : null),
     installedPlugins: async (id) => plugins.get(id) ?? [],
@@ -69,7 +72,7 @@ function setup(options: { worker?: string; notice?: import("../src/accounts/shar
   registry.createConnection({ connectionId: "c1", displayName: "Chat", clientId: "app", robotCode: "robot", secretRef: "unused", secretGeneration: 1 });
   registry.discover({ provider: "dingtalk", connectionId: "c1", conversationId: "g1", conversationKind: "group", displayName: "g1", seenAt: 1 });
   const installation = registry.bindGroup("c1", "g1", agent.agentId, null);
-  return { paths, registry, admin, agent, installation, id: installation.installationId, enabled, plugins, platformMock, sourceMock, tenantX };
+  return { paths, registry, admin, agent, installation, id: installation.installationId, enabled, plugins, offers, groupSharing, platformMock, sourceMock, tenantX };
 }
 
 const rev = (f: ReturnType<typeof setup>) => f.admin.installation(f.id).revision;
@@ -192,7 +195,7 @@ test("shared-mcp validation and fingerprint come from the source's scope, not th
 test("candidates and view statuses on the platform host", async () => {
   const f = setup();
   const candidates = await f.admin.groupSharingCandidates(f.id);
-  expect(candidates).toEqual([{ accountId: X, displayName: "小王", plugins: [{ id: "a1", label: "Alpha" }, { id: "dws", label: "钉钉" }], mcpServers: [{ serverId: "quotes", label: "QUOTES" }, { serverId: "xonly", label: "XONLY" }] }]);
+  expect(candidates).toEqual([{ accountId: X, displayName: "小王", plugins: [{ id: "a1", label: "Alpha" }, { id: "dws", label: "钉钉" }], knowledgeBases: [{kbId:"offered",name:"Offered"}], mcpServers: [{ serverId: "quotes", label: "QUOTES" }, { serverId: "xonly", label: "XONLY" }] }]);
   expect((await f.admin.installationView(f.admin.installation(f.id))).sharingStatus).toBe("none");
   const account = await f.admin.setInstallationGroupSharing(f.id, { mode: "account", sourceAccountId: X, pluginIds: ["a1"], expectedRevision: rev(f), acknowledged: ["account_share"] });
   expect(await f.admin.installationView(account)).toMatchObject({ sharingStatus: "active", shareSourceAccountId: X, shareSourceDisplayName: "小王", sharedPluginIds: ["a1"] });
@@ -447,4 +450,58 @@ test("canonical shared-only input is validated and survives reload", async () =>
   const result = await f.admin.setInstallationShareSource(f.id, { shareSource: { accountId: null, sharedOnly: true }, expectedRevision: rev(f) });
   expect(result.shareSource).toMatchObject({ sharedOnly: true });
   expect(f.registry.getInstallation(f.id)!.groupShareMode).toBe("mcp_shared_only");
+});
+
+
+test("knowledge requests reject private and stale offers and allow removal", async () => {
+ const f = setup();
+ const save = (knowledge: unknown) => f.admin.setInstallationShareSource(f.id,{shareSource:{accountId:X,knowledge},expectedRevision:rev(f),acknowledged:["account_share"]});
+ await expect(save([{kbIds:["private"]}])).rejects.toMatchObject({code:"group_share_knowledge_unavailable"});
+ await save([{kbIds:["offered"]}]);
+ expect(f.admin.installation(f.id).shareSource?.knowledge?.[0]?.shareId).toBeUndefined();
+ f.offers.set(X,[]);
+ await expect(save([{kbIds:["offered"]}])).rejects.toMatchObject({code:"group_share_knowledge_unavailable"});
+ await expect(f.admin.setInstallationShareSource(f.id,{shareSource:{accountId:X},expectedRevision:rev(f)})).rejects.toMatchObject({code:"group_share_knowledge_unavailable"});
+ await save([]);
+ expect(f.admin.installation(f.id).shareSource?.knowledge ?? []).toEqual([]);
+});
+
+
+test("unavailable offer catalogs fail closed; existing confirmed grants can be kept and removed", async () => {
+ const f = setup();
+ const save = (knowledge: unknown) => f.admin.setInstallationShareSource(f.id,{shareSource:{accountId:X,knowledge},expectedRevision:rev(f),acknowledged:["account_share"]});
+ await save([{kbIds:["offered"]}]);
+ f.registry.knowledgeShares().create({shareId:"existing",ownerAccountId:X,kbIds:["offered"],audience:{kind:"installation",installationId:f.id},label:"",now:1});
+ f.registry.recordKnowledgeShareConfirmed(f.id,X,{kbIds:["offered"],shareId:"existing"});
+ f.groupSharing.knowledgeBases = async () => { throw new Error("offline secret"); };
+ expect((await f.admin.groupSharingCandidates(f.id))[0]?.knowledgeBases).toEqual([]);
+ await expect(save([{kbIds:["forged"]}])).rejects.toMatchObject({code:"group_share_knowledge_unavailable"});
+ await save([{shareId:"existing"}]);
+ expect(f.admin.installation(f.id).shareSource?.knowledge?.[0]?.shareId).toBe("existing");
+ expect(f.registry.knowledgeShares().get("existing")?.state).toBe("active");
+ await save([]);
+ expect(f.admin.installation(f.id).shareSource?.knowledge ?? []).toEqual([]);
+});
+
+test("account workers cannot request knowledge without an authoritative offer source", async () => {
+ const f = setup({worker:X});
+ expect((await f.admin.groupSharingCandidates(f.id))[0]?.knowledgeBases).toEqual([]);
+ await expect(f.admin.setInstallationShareSource(f.id,{shareSource:{accountId:X,knowledge:[{kbIds:["forged"]}]},expectedRevision:rev(f),acknowledged:["account_share"]})).rejects.toMatchObject({code:"group_share_knowledge_unavailable"});
+});
+
+test("owner disabling an offer during plugin planning prevents the pending request commit", async () => {
+ const f = setup();
+ let reached!: () => void;
+ let resume!: () => void;
+ const paused = new Promise<void>(resolve => { reached = resolve; });
+ const release = new Promise<void>(resolve => { resume = resolve; });
+ f.groupSharing.installedPlugins = async () => { reached(); await release; return [{id:"a1",label:"Alpha"}]; };
+ const before = rev(f);
+ const writing = f.admin.setInstallationShareSource(f.id,{shareSource:{accountId:X,plugins:["a1"],knowledge:[{kbIds:["offered"]}]},expectedRevision:before,acknowledged:["account_share"]});
+ await paused;
+ f.offers.set(X,[]);
+ resume();
+ await expect(writing).rejects.toMatchObject({code:"group_share_knowledge_unavailable"});
+ expect(rev(f)).toBe(before);
+ expect(f.admin.installation(f.id).shareSource).toBeNull();
 });

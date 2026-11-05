@@ -55,6 +55,7 @@ import { TaskGrantStore, type TaskGrantAuthority } from "../ops/task-grant.ts";
 import { TASK_GRANT_TABLES_DDL } from "../ops/task-grant-schema.ts";
 import { RobotSubscriptionStore, ROBOT_SUBSCRIPTION_TABLES_DDL } from "../ops/robot-subscription.ts";
 import { RobotOutboxStore, ROBOT_OUTBOX_TABLES_DDL } from "../ops/robot-outbox.ts";
+import { KNOWLEDGE_OFFER_SCHEMA, KnowledgeOfferStore } from "../knowledge/knowledge-offer-store.ts";
 import { KNOWLEDGE_SHARE_SCHEMA, KnowledgeShareStore } from "../knowledge/knowledge-share-store.ts";
 import { AGENT_EXPORT_SCHEMA, AgentExportStore } from "../agents/agent-export-store.ts";
 import { ACCOUNT_SCHEMA, AccountStore, upgradeAccountAccessTokensTable, upgradeAppUsersTable } from "../accounts/store.ts";
@@ -245,6 +246,7 @@ ${ADMISSION_SCHEMA}
 
 ${ACCOUNT_SCHEMA}
 ${KNOWLEDGE_SHARE_SCHEMA}
+${KNOWLEDGE_OFFER_SCHEMA}
 ${AGENT_EXPORT_SCHEMA}
 ${ROUTINE_CONTROL_SCHEMA}
 CREATE TABLE IF NOT EXISTS schema_meta(
@@ -3520,6 +3522,8 @@ export class Registry {
   accounts(): AccountStore {
     return new AccountStore(this.db);
   }
+
+  knowledgeOffers(): KnowledgeOfferStore { return new KnowledgeOfferStore(this.db); }
 
   knowledgeShares(): KnowledgeShareStore {
     return new KnowledgeShareStore(this.db);

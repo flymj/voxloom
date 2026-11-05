@@ -9,7 +9,7 @@ const failure = (error: unknown): Failure | null => {
 };
 interface ServerChoice { serverId: string; label: string }
 interface ToolChoice { name: string; description: string; share: "read" | "write"; level: ShareLevel }
-interface Candidate { accountId: string; displayName: string; plugins: Array<{ id: string; label: string }>; mcpServers: ServerChoice[] }
+interface Candidate { accountId: string; displayName: string; plugins: Array<{ id: string; label: string }>; mcpServers: ServerChoice[]; knowledgeBases: Array<{kbId: string; name: string}> }
 interface Draft { level: ShareLevel; requested: ShareLevel }
 export interface ShareSourceSectionOptions {
   item: Installation; conversation?: Conversation | undefined;
@@ -69,6 +69,7 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
   const canon = () => JSON.stringify([enabled, enabled && sharedOnly, enabled ? source : null, [...plugins].sort(), rows().map(r => [r.id, r.name, r.requested]).sort(), enabled ? [...confirmedKb.keys()].sort() : [], enabled ? [...pendingKb].sort() : []]);
   const savedCanon = () => JSON.stringify([saved !== null, saved?.sharedOnly === true, saved?.accountId ?? null, (saved?.plugins.map(p => [p.pluginId, p.requestedLevel ?? p.confirmedLevel] as const) ?? []).sort(),
     (saved?.mcp.flatMap(m => m.tools.map(t => [m.serverId, t.name, t.requestedLevel])) ?? []).sort(), savedConfirmedKb.map(k => k.shareId!).sort(), [...savedPendingKb].sort()]);
+  const unavailablePending = () => enabled && pendingKb.some(id => !candidates?.find(c => c.accountId === source)?.knowledgeBases.some(k => k.kbId === id));
   const dirty = () => canon() !== savedCanon();
   let saveButton: HTMLButtonElement, stopButton: HTMLButtonElement;
 
@@ -128,13 +129,20 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
         button("移除", () => { if (busy || !o.writable()) return; confirmedKb.delete(shareId); preview = ""; ack = false; renderAll(); }, "button small"));
       knowledgeBox.append(row);
     }
-    const text = input("share-source-kb-ids", pendingKb.join(","), "text");
-    text.addEventListener("change", () => {
-      if (busy || !o.writable()) return;
-      pendingKb = [...new Set(text.value.split(/[,，\s]+/).filter(Boolean))]; preview = ""; ack = false; renderAll();
-    });
-    knowledgeBox.append(field("申请的知识库 ID（逗号分隔）", text, "默认不共享知识库。此处无法读取来源账号的知识库列表，请填写它自己的知识库 ID；申请在来源账号于「共享能力」页逐个确认前不会生效，且只授予读取与检索，不含 MCP 或凭据。"));
-    for (const id of pendingKb) { const row = el("div", "check-row"); row.dataset.knowledgePending = id; row.append(el("span", "", id), el("span", "hint", savedPendingKb.includes(id) ? "待来源帐号确认" : "待保存")); knowledgeBox.append(row); }
+    const available = candidates?.find(c => c.accountId === source)?.knowledgeBases ?? [];
+    knowledgeBox.append(note("默认不共享知识库。勾选仅申请只读检索，仍需来源帐号逐群确认；不含 MCP 或凭据。"));
+    if (!available.length) knowledgeBox.append(note(candidates === null ? "正在读取愿意共享的知识库…" : "该来源当前没有愿意共享的知识库，或暂时无法读取。"));
+    const knowledgeSource = source;
+    for (const kb of available) { const row = check("share-source-kb-" + kb.kbId, kb.name + "（" + kb.kbId + "）", pendingKb.includes(kb.kbId), on => {
+      if (!alive() || busy || !o.writable() || source !== knowledgeSource || !row.isConnected) return;
+      pendingKb = on ? [...new Set([...pendingKb, kb.kbId])] : pendingKb.filter(id => id !== kb.kbId); preview = ""; ack = false; renderAll();
+    }); knowledgeBox.append(row); }
+    for (const id of pendingKb) {
+      const offered = available.some(k => k.kbId === id), row = el("div", "check-row"); row.dataset.knowledgePending = id;
+      row.append(el("span", "", id), el("span", "hint", offered ? "待来源帐号确认" : "不再接受申请，请移除后保存"), button("移除申请", () => {
+        if (!alive() || busy || !o.writable() || source !== knowledgeSource || !row.isConnected) return; pendingKb = pendingKb.filter(k => k !== id); preview = ""; ack = false; renderAll();
+      }, "button small")); knowledgeBox.append(row);
+    }
   }
   /** The level a plugin is shared at: the ceiling for every action of it (read-only, writes, high-risk). Same confirmation flow as MCP tools. */
   function pluginLevel(id: string): HTMLSelectElement {
@@ -208,7 +216,7 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
   function renderAll() { renderStatus(); renderSource(); renderKnowledge(); renderTable(); renderAdder(); renderReview(); sync(); }
   function sync() {
     const disabled = busy || !o.writable();
-    saveButton.disabled = disabled || !dirty() || (enabled && source === null && plugins.size > 0) || ((expands() || preview !== "") && enabled && !ack);
+    saveButton.disabled = disabled || unavailablePending() || !dirty() || (enabled && source === null && plugins.size > 0) || ((expands() || preview !== "") && enabled && !ack);
     stopButton.hidden = saved === null; stopButton.disabled = disabled;
     for (const c of section.querySelectorAll<HTMLInputElement>("input,select,button")) if (c !== saveButton && c !== stopButton) c.disabled = disabled || c.dataset.locked === "1";
   }
@@ -219,6 +227,7 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
       candidates = (Array.isArray(raw) ? raw : []).flatMap((c: Record<string, unknown>): Candidate[] => c && typeof c.accountId === "string" ? [{
         accountId: c.accountId, displayName: typeof c.displayName === "string" && c.displayName ? c.displayName : c.accountId,
         plugins: (Array.isArray(c.plugins) ? c.plugins : []).flatMap((p: Record<string, unknown>) => p && typeof p.id === "string" ? [{ id: p.id, label: typeof p.label === "string" && p.label ? p.label : p.id }] : []),
+        knowledgeBases: (Array.isArray(c.knowledgeBases) ? c.knowledgeBases : []).flatMap((k: Record<string, unknown>) => k && typeof k.kbId === "string" && typeof k.name === "string" ? [{kbId: k.kbId, name: k.name}] : []),
         mcpServers: (Array.isArray(c.mcpServers) ? c.mcpServers : []).flatMap((s: Record<string, unknown>) => s && typeof s.serverId === "string" ? [{ serverId: s.serverId, label: typeof s.label === "string" && s.label ? s.label : s.serverId }] : []),
       }] : []);
     } catch { if (alive()) candidates = []; }
@@ -300,7 +309,7 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
     return value as Installation;
   };
   async function save() {
-    if (busy || !o.writable() || !dirty() || ((expands() || preview !== "") && enabled && !ack)) return;
+    if (!alive() || busy || unavailablePending() || !o.writable() || !dirty() || ((expands() || preview !== "") && enabled && !ack)) return;
     busy = true; sync(); msg.textContent = "";
     const acknowledged = expands() ? ["account_share", "group_share", ...(raisesWrite() ? ["group_share_write"] : []), ...(raisesHigh() ? ["group_share_high"] : [])] : [];
     try {
@@ -312,6 +321,7 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
       if (e?.status === 409 && e.code === "confirmation_required" && typeof e.extra?.preview === "string") {
         preview = e.extra.preview; ack = false; msg.textContent = "保存前需要确认群共享的影响。";
       } else if (e?.code === "revision_conflict" || e?.code === "conflict") msg.textContent = "内容已变化，请关闭后重新读取最新版本再修改。";
+      else if (e?.code === "group_share_knowledge_unavailable") msg.textContent = "所选知识库已不再接受申请或暂时无法读取，请重新读取共享目录后选择。";
       else fail(error, "保存失败，请重新读取后重试。");
     } finally { busy = false; if (alive()) renderAll(); }
   }
