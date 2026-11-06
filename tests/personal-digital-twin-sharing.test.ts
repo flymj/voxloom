@@ -24,7 +24,7 @@ import { TwinDelivery, deliveryAuthorityFromAdmission } from "../src/accounts/pe
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
-test('fresh service resumes an admitted batch with its complete immutable attachment',async()=>{
+for(const rewritten of [false,true])test(rewritten?'fresh service refuses a rewritten batch snapshot manifest before reserving execution':'fresh service resumes an admitted batch with its complete immutable attachment',async()=>{
  const world=await sharedPluginWorld(cleanups),dispatches:Array<Parameters<PersonalExecutorLink['dispatchRun']>[0]>=[];
  const link:PersonalExecutorLink={isLive:()=>true,dispatchRun:async args=>{dispatches.push(args);return {runRef:'ref',runtimeRunId:'rt',taskId:'execution'};},resumeRun:async()=>({runtimeRunId:'rt',taskId:'execution'}),runStatus:async()=>({status:'running'}),cancelRun:async()=>{},awaitRun:()=>new Promise(()=>{}),releaseRun:()=>{}};
  const build=()=>new PersonalToolsService({platformRoot:world.root,isUserEnabled:id=>world.enabled.has(id),nativeCliOwner:()=>SOURCE,resolveAgent:()=>({revision:world.agent.revision,catalogRevision:1,actionIds:['dws.doc.search']}),execution:{paths:world.paths,loadAgent:(_paths,ref)=>world.registry.getAgent(ref.agentId),executor:{mode:'local',link:()=>link,boundaryVerified:()=>true}}});
@@ -37,13 +37,22 @@ test('fresh service resumes an admitted batch with its complete immutable attach
  receipts.ingest(identity,{type:'message',conversationId:'batch-room',messageId:'one',senderId:'member',text},'self',now-3000);
  const claim=receipts.claimBatch(SOURCE,twin.id,now)!;
  const {buildTwinBatchInput}=await import('../src/accounts/personal-tools/digital-twin/batch-input.ts'),{taskFilesIdentity}=await import('../src/accounts/personal-tools/task-files.ts');
- const payload=buildTwinBatchInput(claim.records,[]),key='batch-crash-recovery',writer=build();
+ const payload=buildTwinBatchInput(claim.records,[]),key=createHash('sha256').update(JSON.stringify([twin.id,identity,'batch-room','one',SOURCE,world.agent.agentId])).digest('hex'),writer=build();
  const files=writer.storeTaskFiles(SOURCE,key,[{filename:'group-batch.json',mime:'application/json',bytes:payload.attachment!}]);
  const inbox=createHash('sha256').update(key).update('\0files\0').update(JSON.stringify(taskFilesIdentity(files))).digest('hex');
  const request=control.admitRequest(SOURCE,{agent:{ownerAccountId:SOURCE,agentId:world.agent.agentId,revision:world.agent.revision},input:payload.input,idempotencyKey:key,policy:{revision:1,catalogRevision:1,actionIds:['dws.doc.search']},source:{provider:'digital_twin',connectionScope:'twin:'+createHash('sha256').update(JSON.stringify([twin.id,identity])).digest('hex'),conversationId:'batch-room',messageId:'one'}},undefined,{requester:{kind:'twin_member',organization_id:identity.organizationId,subject_id:'member'},digitalTwin:{version:2,twinId:twin.id,identity,configRevision:twin.revision,groupId:group.id,groupRevision:group.revision,replyMode:group.replyMode,agentId:world.agent.agentId,scopeFingerprint:group.shareScope.fingerprint,batchMessageIds:['one'],batchFilesInboxId:inbox},twinInstanceClaim:{token:claim.token,agentRevision:()=>world.agent.revision}});
  expect(control.runtimeSlotPhase(SOURCE,request.requestId)).toBeNull();writer.close();
+ if(rewritten){
+  const replacement=new TextDecoder().decode(payload.attachment!).replaceAll('完整请求','替换内容');
+  writeFileSync(files[0]!.path,replacement);
+  const {personalInboundFilesDirectory}=await import('../src/media/inbound-file-store.ts');
+  const manifestPath=join(personalInboundFilesDirectory(world.root,SOURCE,inbox),'.inbound-files',createHash('sha256').update(inbox).digest('hex')+'.json');
+  const manifest=JSON.parse(readFileSync(manifestPath,'utf8'));manifest.files[0].sha256=createHash('sha256').update(replacement).digest('hex');
+  writeFileSync(manifestPath,JSON.stringify(manifest));
+ }
  const service=build();cleanups.push(()=>service.close());service.executorCallbacks();
  await service.twinAdmissionPort(SOURCE,{list:()=>[{ownerAccountId:SOURCE,agentId:world.agent.agentId,revision:world.agent.revision}]}).resume!(request.requestId);
+ if(rewritten){expect(dispatches).toHaveLength(0);expect(control.runtimeSlotPhase(SOURCE,request.requestId)).toBeNull();return;}
  await world.until(()=>dispatches.length===1);
  expect(JSON.parse(dispatches[0]!.input.message as string).requests[0].text).toBe(text);
  expect(dispatches[0]!.input.files).toBeUndefined();

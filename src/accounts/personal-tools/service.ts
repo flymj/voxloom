@@ -2394,6 +2394,9 @@ export class PersonalToolsService implements PersonalHttpService {
         if(inbox){
           const files=readPersonalInboundFiles(execution.paths.root,userId,inbox);
           if(files?.length!==1 || files[0]!.filename!=='group-batch.json')throw new Error("digital_twin_batch_files_unavailable");
+          const twin=request.source.digitalTwin!;
+          const key=createHash('sha256').update(JSON.stringify([twin.twinId,twin.identity,request.source.conversationId,request.source.messageId,request.agent.ownerAccountId,request.agent.agentId])).digest('hex');
+          if(mcpTaskMessageId(key,files)!==inbox)throw new Error('digital_twin_batch_files_changed');
           message=readTwinBatchInput(files[0]!);
         }
       }
