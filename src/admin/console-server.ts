@@ -26,7 +26,7 @@ import { basename, join } from "node:path";
 import { z } from "zod";
 import { handleOpsAdminRequest, isOpsAdminPath } from "./ops-admin-api.ts";
 import MarkdownIt from "markdown-it";
-import { reportSigningKey, verifyReportSignature } from "./report-link.ts";
+import { reportSigningKey, verifyArtifactSignature, verifyReportSignature } from "./report-link.ts";
 import { RunLogStore } from "../runtime/run-log-store.ts";
 import { OpsRuntimeServices } from "../ops/runtime-services.ts";
 import { OpsTaskWorker } from "../ops/task-worker.ts";
@@ -1907,10 +1907,10 @@ function escapeReportText(text: string): string {
   return text.replace(/[&<>"']/gu, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]!));
 }
 
-function renderReportPage(body: string, taskId: string, rawUrl: string): string {
+function renderReportPage(body: string, heading: string, rawUrl: string): string {
   return `<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>任务报告 ${escapeReportText(taskId.slice(0, 8))}</title>
+<title>${escapeReportText(heading)}</title>
 <style>
 :root{color-scheme:light;--ink:#1f2d3a;--muted:#5d7080;--line:#dfe7ed;--accent:#166f75;--code:#f4f7f9}
 *{box-sizing:border-box}
@@ -1933,7 +1933,7 @@ blockquote{margin:12px 0;padding:6px 14px;border-left:3px solid var(--line);colo
 hr{border:0;border-top:1px solid var(--line);margin:22px 0}
 img{max-width:100%}
 </style></head>
-<body><main><header><h1>任务报告</h1><a href="${escapeReportText(rawUrl)}">Markdown 原文</a></header>
+<body><main><header><h1>${escapeReportText(heading)}</h1><a href="${escapeReportText(rawUrl)}">Markdown 原文</a></header>
 <article>${reportMarkdown.render(body)}</article>
 </main></body></html>`;
 }
@@ -1959,7 +1959,43 @@ async function handleReportRequest(url: URL, dataRoot: string): Promise<Response
     return new Response(body, { headers: { ...headers, "content-type": "text/plain; charset=utf-8" } });
   }
   const rawUrl = `/reports/${encodeURIComponent(taskId)}?key=${encodeURIComponent(given)}&raw=1`;
-  return new Response(renderReportPage(body, taskId, rawUrl), { headers: { ...headers, "content-type": "text/html; charset=utf-8" } });
+  return new Response(renderReportPage(body, `任务报告 ${taskId.slice(0, 8)}`, rawUrl), { headers: { ...headers, "content-type": "text/html; charset=utf-8" } });
+}
+
+const ARTIFACT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+const ARTIFACT_MAX_BYTES = 4 * 1024 * 1024;
+
+async function handleArtifactRequest(url: URL, dataRoot: string): Promise<Response | null> {
+  if (!url.pathname.startsWith("/artifacts/")) return null;
+  const match = /^\/artifacts\/([^/]+)\/([^/]+)$/u.exec(url.pathname);
+  if (match === null) return new Response("Not found", { status: 404 });
+  const userId = decodeURIComponent(match[1]!);
+  const revisionId = decodeURIComponent(match[2]!);
+  if (!ARTIFACT_ID.test(userId) || !ARTIFACT_ID.test(revisionId)) return new Response("Not found", { status: 404 });
+  const given = url.searchParams.get("key") ?? "";
+  let valid = false;
+  try { valid = verifyArtifactSignature(reportSigningKey(dataRoot), userId, revisionId, given); } catch { valid = false; }
+  if (!valid) return new Response("Not found", { status: 404 });
+  const path = join(dataRoot, "artifacts", userId, revisionId);
+  let bytes: Buffer;
+  try {
+    const stat = lstatSync(path);
+    if (!stat.isFile() || stat.size <= 0 || stat.size > ARTIFACT_MAX_BYTES) return new Response("Not found", { status: 404 });
+    bytes = readFileSync(path);
+  } catch { return new Response("Not found", { status: 404 }); }
+  let text: string;
+  try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { return new Response("Unsupported artifact", { status: 415 }); }
+  if (text.includes("\u0000")) return new Response("Unsupported artifact", { status: 415 });
+  const headers = {
+    "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; img-src https: data:",
+    "x-content-type-options": "nosniff",
+    "cache-control": "private, no-store",
+  };
+  if (url.searchParams.get("raw") === "1") {
+    return new Response(text, { headers: { ...headers, "content-type": "text/plain; charset=utf-8" } });
+  }
+  const rawUrl = `/artifacts/${encodeURIComponent(userId)}/${encodeURIComponent(revisionId)}?key=${encodeURIComponent(given)}&raw=1`;
+  return new Response(renderReportPage(text, `产物报告 ${revisionId.slice(0, 8)}`, rawUrl), { headers: { ...headers, "content-type": "text/html; charset=utf-8" } });
 }
 
 function publicErrorMessage(error: unknown): string {
@@ -1995,6 +2031,8 @@ async function handleRequest(
   if (request.method === "GET") {
     const report = await handleReportRequest(url, dataRoot);
     if (report !== null) return report;
+    const artifact = await handleArtifactRequest(url, dataRoot);
+    if (artifact !== null) return artifact;
   }
   const mcpInbound = await accounts.mcpInbound?.handle(request);
   if (mcpInbound != null) return mcpInbound;
