@@ -18,6 +18,7 @@ import type {
   ChannelCapabilities,
   FinalizedSend,
   MessageTarget,
+  OutboundFileSend,
   SendReceipt,
   StreamStart,
   StreamUpdate,
@@ -25,6 +26,8 @@ import type {
 import { replyPathPolicy } from "../presentation/public-path-policy.ts";
 import { channelDeliveryCode } from "./private-task-delivery.ts";
 import { CHANNEL_OUTBOX_BODY_MAX_CHARS } from "../accounts/personal-tools/channel-ledger.ts";
+import { GROUP_ANSWER_MAX_CHARS, GROUP_ANSWER_SUMMARY_CHARS } from "../channels/delivery-limits.ts";
+export { GROUP_ANSWER_MAX_CHARS, GROUP_ANSWER_SUMMARY_CHARS };
 
 export const PROGRESS_UNAVAILABLE_TEXT = "进度暂不可用，任务状态与结果仍会送达。";
 
@@ -33,6 +36,20 @@ const DEFAULT_THROTTLE_MS = 1000;
 const DEFAULT_UPDATE_TIMEOUT_MS = 5000;
 export const GROUP_PROGRESS_LIMIT = 5;
 export const GROUP_PROGRESS_ITEM_CHARS = 120;
+
+/** A short, deterministic extractive summary: whole paragraphs, never a raw tail. */
+export function groupAnswerSummary(text: string, maxChars = GROUP_ANSWER_SUMMARY_CHARS): string {
+  const paragraphs = text.split(/\n{2,}/u).map(part => part.trim()).filter(Boolean);
+  let summary = "";
+  for (const paragraph of paragraphs) {
+    const next = summary === "" ? paragraph : `${summary}\n\n${paragraph}`;
+    if (summary !== "" && next.length > maxChars) break;
+    summary = next.length > maxChars ? `${next.slice(0, maxChars - 1)}…` : next;
+    if (summary.length >= maxChars) break;
+  }
+  if (summary === "") summary = text.trim().slice(0, maxChars);
+  return summary.length < text.trim().length ? `${summary}\n\n…` : summary;
+}
 
 /** Split progress commits on newlines, keep the newest five non-empty lines, and cap each line. */
 export function groupProgressLines(texts: readonly string[]): string[] {
@@ -71,6 +88,8 @@ export interface StreamSendPort {
   startStream(input: StreamStart): Promise<SendReceipt | void>;
   updateStream(input: StreamUpdate): Promise<SendReceipt | void>;
   sendFinalized(input: FinalizedSend): Promise<SendReceipt>;
+  /** Deliver the full long answer as a file after the summary card settled. */
+  sendFile?(streamId: string, input: OutboundFileSend): Promise<SendReceipt | void>;
 }
 
 export interface StreamLedgerPort {
@@ -179,6 +198,7 @@ export class StreamDeliveryPump {
   readonly #fallbackSent = new Set<string>();
   readonly #fallbackInflight = new Set<string>();
   readonly #fallbackReceipts = new Map<string, SendReceipt & { publicReply?: string }>();
+  readonly #pendingAnswerFiles = new Map<string, { filename: string; content: string }>();
   readonly #bodyHeld = new Set<string>();
   readonly #known = new Set<string>();
   #unsubscribe: (() => void) | null = null;
@@ -224,6 +244,7 @@ export class StreamDeliveryPump {
       clearInterval(this.#timer);
       this.#timer = null;
     }
+    this.#pendingAnswerFiles.clear();
   }
 
   #rotated(): string[] {
@@ -383,6 +404,33 @@ export class StreamDeliveryPump {
     })();
   }
 
+  async #sendAnswerFile(streamId: string, record: StreamRecordView): Promise<void> {
+    const file = this.#pendingAnswerFiles.get(streamId);
+    if (file === undefined) return;
+    this.#pendingAnswerFiles.delete(streamId);
+    const sendFile = this.#send.sendFile;
+    if (sendFile === undefined) return;
+    try {
+      await sendFile.call(this.#send, streamId, {
+        target: this.#target(record),
+        filename: file.filename,
+        contentType: "text/markdown; charset=utf-8",
+        data: new TextEncoder().encode(file.content),
+      });
+      this.#trace({ kind: "channel.answer_file_sent", title: "长答案已作为 Markdown 文件投递", detail: { stream_id: streamId }, level: "info" });
+    } catch (error) {
+      this.#trace({ kind: "channel.answer_file_failed", title: "长答案 Markdown 文件投递失败", detail: { stream_id: streamId, error_code: channelDeliveryCode(error) ?? "send_rejected" }, level: "warn" });
+      try {
+        await this.#send.sendFinalized({
+          target: this.#target(record),
+          idempotencyKey: `${streamId}:answer-file-failed`,
+          replyToMessageId: record.intakeId,
+          presentation: { kind: "text", format: "markdown", text: `完整答案附件投递失败。${this.#historyLink(record)}` },
+        });
+      } catch { /* The summary card still points at the Console task page. */ }
+    }
+  }
+
   async #deliver(
     streamId: string,
     claim: StreamClaimView,
@@ -407,6 +455,7 @@ export class StreamDeliveryPump {
       if (status === "created") this.#created.add(streamId);
       if (hasReply) this.#notifyReplyStarted(record);
       if (claim.terminal) this.#markTerminal(streamId, claim.version);
+      if (claim.terminal) void this.#sendAnswerFile(streamId, record);
     } catch (error) {
       if (this.#generation.get(streamId) !== gen) return;
       const code = channelDeliveryCode(error);
@@ -657,6 +706,7 @@ export class StreamDeliveryPump {
   }
 
   #cardContent(record: StreamRecordView, claim: StreamClaimView, facts: VisibilityFacts, blocked: boolean, maxChars?: number): { text: string; hasReply: boolean; publicReply?: string; waitingForInput: boolean; questionInteraction?: StreamStart["questionInteraction"]; progress?: readonly string[] } {
+    let terminalAnswer: string | null = null;
     const loop = this.#ledger.loopStreamState?.(record.streamId);
     if (loop && ((!claim.terminal && ["waiting", "paused", "pausing", "stopping", "blocked"].includes(loop.status)) || (claim.terminal && loop.status === "stopped"))) {
       const labels: Record<string,string> = {waiting:"等待下次检查",paused:"持续任务已暂停",pausing:"正在暂停",stopping:"正在停止",stopped:"持续任务已停止",blocked:"持续任务需要处理，请查看 Console"};
@@ -682,7 +732,7 @@ export class StreamDeliveryPump {
     if (claim.terminal) {
       if (record.conversationKind === "group" && page.events.some(e => e.event.kind === "terminal")) question = null;
       const final = this.#cardFinalBody(record);
-      if (final !== null && final.trim() !== "") committed.push(final);
+      if (final !== null && final.trim() !== "") { terminalAnswer = final; committed.push(final); }
     } else {
       for (const logged of page.events) {
         const event = logged.event;
@@ -733,6 +783,15 @@ export class StreamDeliveryPump {
     });
     const history = record.conversationKind === "group" && claim.terminal ? this.#historyLink(record) : "";
     let clean = replyPathPolicy().sanitize(payload) + history;
+    // Very long group answers become a readable summary plus the full Markdown file.
+    // The card client accepted long bodies but did not render them; the file is the
+    // durable, copyable copy of the answer.
+    if (record.conversationKind === "group" && claim.terminal && terminalAnswer !== null && terminalAnswer.length > GROUP_ANSWER_MAX_CHARS && this.#send.sendFile !== undefined) {
+      clean = replyPathPolicy().sanitize(`${groupAnswerSummary(terminalAnswer)}\n\n完整答案见 Markdown 附件。`) + history;
+      const filename = `answer-${record.streamId.slice(0, 8)}.md`;
+      this.#pendingAnswerFiles.set(record.streamId, { filename, content: terminalAnswer });
+      while (this.#pendingAnswerFiles.size > 128) this.#pendingAnswerFiles.delete(this.#pendingAnswerFiles.keys().next().value!);
+    }
     // Private task pages enforce the owner's access. Keep the full durable answer there,
     // and update this same card with its entry point instead of exceeding a verified limit.
     // Group answers retain their existing audience/delivery behavior.

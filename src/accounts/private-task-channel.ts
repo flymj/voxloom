@@ -13,7 +13,7 @@ import { lstatSync, realpathSync, type Stats } from "node:fs";
 import { isAbsolute, join, parse, resolve } from "node:path";
 import { z } from "zod";
 import {
-  ChannelSendError, type ChannelCapabilities, type FinalizedSend, type MessageTarget, type SendReceipt,
+  ChannelSendError, type ChannelCapabilities, type FinalizedSend, type MessageTarget, type OutboundFileSend, type SendReceipt,
   type StreamStart, type StreamUpdate, type QuestionCardActionEvent, type AcceptQuestionAction,
 } from "../channels/contracts.ts";
 import type { OutboundMessage } from "../domain.ts";
@@ -527,6 +527,7 @@ export interface PrivateTaskStreamSendPort {
   startStream(input: StreamStart): Promise<void>;
   updateStream(input: StreamUpdate): Promise<void>;
   sendFinalized(input: FinalizedSend): Promise<SendReceipt>;
+  sendFile?(streamId: string, input: OutboundFileSend): Promise<SendReceipt>;
 }
 
 /** A stream answer that failed with a whitelisted code; `send_failed` is the generic, retryable bucket. */
