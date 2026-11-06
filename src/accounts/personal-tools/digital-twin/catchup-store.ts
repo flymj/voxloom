@@ -10,7 +10,7 @@ export interface TwinCatchupWindow { kind: 'baseline' | 'messages'; identity: Tw
 interface Row { group_id: string; owner: string; identity_json: string; epoch: string; enabled_at: number; through_ms: number; revision: number; reason: string | null; state: 'initializing' | 'active'; baseline_ids: string; }
 export class TwinCatchupStore {
  constructor(private readonly db: Database, private readonly store: TwinStore) {}
- eligible(owner: string) { const config = this.store.getConfig(owner); return config?.enabled ? this.store.listCurrentGroups(owner).filter(g => g.enabled && g.selfTriggerEnabled && g.hostExecutionAuthorized && JSON.stringify(g.identity) === JSON.stringify(config.identity)) : []; }
+ eligible(owner: string) { const config = this.store.getConfig(owner); return config?.enabled ? this.store.listCurrentGroups(owner).filter(g => g.enabled && g.hostExecutionAuthorized && JSON.stringify(g.identity) === JSON.stringify(config.identity)) : []; }
  private row(groupId: string) { return this.db.query<Row, [string]>('SELECT * FROM twin_self_catchup WHERE group_id=?').get(groupId); }
  /** Ordinary revisions preserve the epoch; actual disable or identity replacement destroys it. */
  sync(owner: string, now = Date.now()): void {
@@ -51,7 +51,7 @@ export class TwinCatchupStore {
   text(self); integer(agentRevision, 1); integer(now); if (w.kind !== 'messages' || !Array.isArray(records) || records.length > 300) fail('INVALID_INPUT');
   this.db.transaction(() => {
    this.assertCurrent(w, now); const baseline = new Set<string>(JSON.parse(this.row(w.groupId)!.baseline_ids));
-   for (const event of records) { if (event.type !== 'message' || event.conversationId !== w.conversationId || event.senderId !== self) fail('CONFLICT'); if (!baseline.has(event.messageId)) this.store.ingest(w.identity, event, self, now, agentRevision); }
+   for (const event of records) { if (event.type !== 'message' || event.conversationId !== w.conversationId || !event.senderId) fail('CONFLICT'); if (!baseline.has(event.messageId)) this.store.ingest(w.identity, event, self, now, agentRevision); }
    const changed = this.db.query('UPDATE twin_self_catchup SET through_ms=?,revision=revision+1,reason=NULL WHERE group_id=? AND epoch=? AND revision=?').run(w.to, w.groupId, w.epoch, w.cursorRevision).changes; if (changed !== 1) fail('CONFLICT');
   }).immediate();
  }

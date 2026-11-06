@@ -17,7 +17,7 @@ function timeMatches(value:unknown,expected:number):boolean {
 }
 function nonempty(value:unknown):boolean {return value!==undefined&&value!==null&&(!Array.isArray(value)||value.length!==0);}
 /** Accept only a complete fixed-CLI ledger. Display createTime has second precision and is never a cursor. */
-export function parseTwinHistory(stdout:string,returncode:number,w:TwinHistoryRange,self:string):{records:Message[];selfMessageIds:string[]}{
+export function parseTwinHistory(stdout:string,returncode:number,w:TwinHistoryRange,self:string):{records:Message[];messageIds:string[]}{
  validateRange(w);
  if(!id(self)||typeof stdout!=='string'||Buffer.byteLength(stdout)>1048576||returncode!==0)unsupported();
  let result:unknown;try{result=JSON.parse(stdout);}catch{unsupported();}
@@ -25,15 +25,14 @@ export function parseTwinHistory(stdout:string,returncode:number,w:TwinHistoryRa
  const r=result;
  if(r.contractVersion!=='im.message-list.v1'||['complete','hasMore','partial','truncated','truncatedByPageLimit','truncatedByResultLimit'].some(k=>typeof r[k]!=='boolean')||r.paginationKnown!==true||r.failedCount!==0||!Array.isArray(r.failures)||r.failures.length!==0||!Array.isArray(r.messages)||r.messages.length>300||r.count!==r.messages.length||!Number.isSafeInteger(r.pagesFetched)||(r.pagesFetched as number)<1||(r.pagesFetched as number)>3)unsupported();
  if(!object(r.queryRange)||r.queryRange.order!=='asc'||r.queryRange.semantics!=='[start,end)'||!timeMatches(r.queryRange.startTime,w.from)||!timeMatches(r.queryRange.endTime,w.to))unsupported();
- const seen=new Set<string>(),records:Message[]=[],selfMessageIds:string[]=[];
+ const seen=new Set<string>(),records:Message[]=[],messageIds:string[]=[];
  for(const m of r.messages){
   if(!object(m)||m.conversationId!==w.conversationId||!id(m.messageId)||!id(m.senderId)||seen.has(m.messageId))unsupported();
   seen.add(m.messageId);
-  if(m.senderId!==self)continue;
-  selfMessageIds.push(m.messageId);
-  // Keep all self IDs for activation baselines, but never turn rich projections or AI echoes into commands.
+  messageIds.push(m.messageId);
+  // Baseline every member's IDs; never turn rich projections or AI echoes into commands.
   if(m.messageAiSendFlag==='DWS'||typeof m.text!=='string'||m.text.length>262144||!m.text.trim()||(m.messageType!==undefined&&m.messageType!=='text')||['forwarded','resourceRefs','resources','card','cards'].some(k=>nonempty(m[k])))continue;
-  const message:Message={type:'message',conversationId:w.conversationId,messageId:m.messageId,senderId:self,text:m.text};
+  const message:Message={type:'message',conversationId:w.conversationId,messageId:m.messageId,senderId:m.senderId,text:m.text};
   if(m.quotedMessage!==undefined){
    if(!object(m.quotedMessage)||m.quotedMessage.conversationId!==w.conversationId||!id(m.quotedMessage.messageId))continue;
    message.replyToMessageId=m.quotedMessage.messageId;
@@ -41,7 +40,7 @@ export function parseTwinHistory(stdout:string,returncode:number,w:TwinHistoryRa
   records.push(message);
  }
  if(r.complete!==true||r.hasMore||r.partial||r.truncated||r.truncatedByPageLimit||r.truncatedByResultLimit)throw Error('dws_history_incomplete');
- return {records,selfMessageIds};
+ return {records,messageIds};
 }
 /** Verify only the public surface this bounded read actually uses. */
 export function acceptsHistorySchema(stdout:string):boolean {
