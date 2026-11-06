@@ -37,8 +37,8 @@
 
 - [x] Enable batching for the live instance consumer. Keep incoming messages available while the current batch runs and preserve cross-group parallelism.
 - [x] Document the collection delay, requester boundaries and next-batch behavior.
-- [ ] Run scoped tests, typecheck, default/all builds, compiled smoke, and the repository verify command. Record existing baseline failures accurately.
-- [ ] Submit both history lines with explicit refspecs, back up and update the local services, then verify source revision, listener and catchup health.
+- [x] Run scoped tests, typecheck, default/all builds, compiled smoke, and the repository verify command. Record existing baseline failures accurately.
+- [x] Submit both history lines with explicit refspecs, back up and update the local services, then verify source revision, listener and catchup health.
 
 ## Execution notes
 
@@ -54,3 +54,11 @@
 - Frozen install, all four typecheck targets, default/all-feature compilation and compiled smoke passed for the initial clean release. The 43-file related suite passed 427 tests; 15 root/end-to-end cases passed. Failed-dispatch closure and unavailable-executor original-group notices also passed targeted reruns after their stream-only fixtures supplied completed history coverage.
 - The full `bun run verify` attempt finished with 12,651 passed, 25 skipped, 4 failed and 1 associated error across 842 files. Its two old stream-only timing/coverage expectations were fixed and individually rerun successfully. The 64 MiB scanner timed out and then touched its closed fixture DB; its isolated rerun passed in 424 ms. The account-worker Agent-create test still returns authorization denied (400 instead of 201), exactly as reproduced on the pre-change baseline. No unrelated authorization or scanner behavior was changed.
 - Final review strengthened snapshot immutability: recompute the canonical twin task key and bind the snapshot's file identity to the trusted inbox ID before reading bytes or reserving a runtime slot. A regression rewrites both blob and manifest SHA: it failed before the guard and now stays unreserved. The four-file focused suite passed 60 tests, typecheck passed, and independent review reran the two fresh-service cases successfully.
+- After that guard, the related 43-file suite passed 428 tests. Default compilation, compiled smoke (including fresh-process durable recovery), and all-feature compilation passed again. Together with the 15 end-to-end cases and the two targeted closure/unavailable-executor cases, 445 relevant checks passed; the full-attempt baseline limitations above remain explicit.
+
+## Local release evidence
+
+- Product revision: GitLab `b14e4cc3bffdaa7f9dd9b59d4fb9f935a5c67d70`; public-history equivalent `50551a8826cc949c4136eeab8c09ad654f74bd54`. All 16 changed files have matching content across the independent histories; both remote heads were verified after explicit-refspec pushes.
+- Installed binary: `~/.local/bin/voxloom`, byte-identical to the validated default build, SHA-256 `f04bf5eed08375b4b096d5f5bc06bbf268b7cf73a3c96d89fd74ef643f026d93`. Doctor reports the product revision above and clean Runtime `ce8b50afb9f35cf3620e73f7496facab72adacb0`.
+- Consistent backup: `~/.voxloom/backups/group-batch-20261106-094550`. The first installation attempt rolled back safely while launchd was still unloading; the installer now waits and retries bootstrap. Final console/serve/executor jobs have live PIDs, both HTTP surfaces return 200, two real stream subscriptions are live, and the active catchup cursor advanced without a recorded error. No active group task was interrupted and schema remains 36.
+- This closing record changes documentation only; the installed product binary remains the clean, verified product revision above. KnowLoom and the remote server deployment were outside this local batching change.
