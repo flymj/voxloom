@@ -28,6 +28,7 @@ import { ensureWorkbenchConnection } from "./channels/workbench/ensure.ts";
 import { ChannelRouter } from "./channels/router.ts";
 import { ChannelSupervisor } from "./channels/supervisor.ts";
 import { personalMemoryDir, type VoxLoomPaths } from "./config/paths.ts";
+import { reportSigningKey, reportUrl } from "./admin/report-link.ts";
 import { PersonalMemoryManager } from "./knowledge/personal-memory.ts";
 import { effectiveRepoCache } from "./config/git-hosts.ts";
 import { pruneRepoCaches } from "./workspaces/repo-cache.ts";
@@ -215,6 +216,9 @@ export function createAppStreamDeliveryPump(options: Omit<StreamDeliveryPumpPort
       const taskId = intake?.requestId ?? record?.intakeId ?? streamId;
       return `${options.consoleUrl ?? "/"}#tasks/${encodeURIComponent(taskId)}`;
     },
+    ...(options.consoleUrl === undefined ? {} : {
+      reportUrl: (taskId: string) => reportUrl(options.consoleUrl!, reportSigningKey(options.dataRoot), taskId),
+    }),
     trace: (step) => {
       const diagnostic = diagnostics[step.kind];
       const streamId = step.detail?.stream_id;
