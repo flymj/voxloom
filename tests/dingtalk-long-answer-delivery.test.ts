@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
 import { RunEventLog } from "../src/accounts/personal-tools/run-events/log-store.ts";
-import { StreamDeliveryPump } from "../src/dispatch/stream-pump.ts";
+import { cardSafeMarkdown, StreamDeliveryPump } from "../src/dispatch/stream-pump.ts";
 import { dingtalkTaskCardAdapter } from "./helpers/dingtalk-task-card-fixture.ts";
 
 test.each([0, 2000])("a shared group answer exceeding 3000 characters finishes the same card with %d ms per request", async (requestMs) => {
@@ -94,4 +94,12 @@ test("a group answer above 16K becomes a summary plus one Markdown file", async 
     expect(ledger.publicReply(intakeId)?.body).toContain("完整答案见 Markdown 附件");
     expect(ledger.streamRecord(intakeId)).toMatchObject({ ackedVersion: 2, fallbackState: "none", degraded: false });
   } finally { pump.stop(); await adapter.disconnect("c"); ledger.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+
+test("markdown table rows become readable card bullets", () => {
+  const text = "## 证据\n\n| 命令 | 结果 |\n|---|---|\n| a1 ci run get | 认证失败 |\n| a1 repo list | 认证失败 |\n\n结论：需要重新授权。";
+  expect(cardSafeMarkdown(text)).toBe("## 证据\n\n- 命令：a1 ci run get；结果：认证失败\n- 命令：a1 repo list；结果：认证失败\n\n结论：需要重新授权。");
+  const fenced = "```\n| a | b |\n|---|---|\n| c | d |\n```";
+  expect(cardSafeMarkdown(fenced)).toBe(fenced);
 });

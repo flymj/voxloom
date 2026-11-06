@@ -37,6 +37,35 @@ const DEFAULT_UPDATE_TIMEOUT_MS = 5000;
 export const GROUP_PROGRESS_LIMIT = 5;
 export const GROUP_PROGRESS_ITEM_CHARS = 120;
 
+/** Markdown tables are not rendered by the task card client; turn each row into a readable bullet. */
+export function cardSafeMarkdown(text: string): string {
+  const lines = text.split("\n");
+  const output: string[] = [];
+  let fenced = false;
+  const cells = (line: string): string[] => line.trim().replace(/^\|/u, "").replace(/\|$/u, "").split("|").map(cell => cell.trim());
+  const separator = (line: string): boolean => {
+    if (!line.includes("|")) return false;
+    const parts = cells(line);
+    return parts.length > 0 && parts.every(part => /^:?-{3,}:?$/u.test(part));
+  };
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]!;
+    if (/^\s*```/u.test(line)) { fenced = !fenced; output.push(line); continue; }
+    if (!fenced && line.includes("|") && index + 1 < lines.length && separator(lines[index + 1]!)) {
+      const header = cells(line);
+      index += 1;
+      while (index + 1 < lines.length && lines[index + 1]!.includes("|") && lines[index + 1]!.trim() !== "" && !separator(lines[index + 1]!)) {
+        index += 1;
+        const values = cells(lines[index]!);
+        const parts = values.map((value, column) => header[column] ? `${header[column]}：${value}` : value).filter(Boolean);
+        if (parts.length > 0) output.push(`- ${parts.join("；")}`);
+      }
+      continue;
+    }
+    output.push(line);
+  }
+  return output.join("\n");
+}
 /** A short, deterministic extractive summary: whole paragraphs, never a raw tail. */
 export function groupAnswerSummary(text: string, maxChars = GROUP_ANSWER_SUMMARY_CHARS): string {
   const paragraphs = text.split(/\n{2,}/u).map(part => part.trim()).filter(Boolean);
@@ -568,7 +597,8 @@ export class StreamDeliveryPump {
       });
     }
     const finalBody = this.#cardFinalBody(record);
-    const body = [bodyAllowed ? finalBody : record.conversationKind === "group" && finalBody?.trim() ? "结果仅向发起人提供，请查看私聊或控制台。" : null, questionAllowed && question?.kind === "question" ? question.text : null].filter(Boolean).join("\n");
+    const safeFinalBody = record.conversationKind === "group" && finalBody !== null ? cardSafeMarkdown(finalBody) : finalBody;
+    const body = [bodyAllowed ? safeFinalBody : record.conversationKind === "group" && finalBody?.trim() ? "结果仅向发起人提供，请查看私聊或控制台。" : null, questionAllowed && question?.kind === "question" ? question.text : null].filter(Boolean).join("\n");
     const clean = replyPathPolicy().sanitize(`${this.#terminalText(record)}\n${body === null || body.trim() === "" ? record.conversationKind === "group" && record.terminalVersion !== null ? "请在 Console 查看执行轨迹。" : PROGRESS_UNAVAILABLE_TEXT : body}`) + (record.conversationKind === "group" && record.terminalVersion !== null ? this.#historyLink(record) : "");
     const text = clean;
     try {
@@ -732,7 +762,7 @@ export class StreamDeliveryPump {
     if (claim.terminal) {
       if (record.conversationKind === "group" && page.events.some(e => e.event.kind === "terminal")) question = null;
       const final = this.#cardFinalBody(record);
-      if (final !== null && final.trim() !== "") { terminalAnswer = final; committed.push(final); }
+      if (final !== null && final.trim() !== "") { terminalAnswer = final; committed.push(record.conversationKind === "group" ? cardSafeMarkdown(final) : final); }
     } else {
       for (const logged of page.events) {
         const event = logged.event;
@@ -787,7 +817,7 @@ export class StreamDeliveryPump {
     // The card client accepted long bodies but did not render them; the file is the
     // durable, copyable copy of the answer.
     if (record.conversationKind === "group" && claim.terminal && terminalAnswer !== null && terminalAnswer.length > GROUP_ANSWER_MAX_CHARS && this.#send.sendFile !== undefined) {
-      clean = replyPathPolicy().sanitize(`${groupAnswerSummary(terminalAnswer)}\n\n完整答案见 Markdown 附件。`) + history;
+      clean = replyPathPolicy().sanitize(`${cardSafeMarkdown(groupAnswerSummary(terminalAnswer))}\n\n完整答案见 Markdown 附件。`) + history;
       const filename = `answer-${record.streamId.slice(0, 8)}.md`;
       this.#pendingAnswerFiles.set(record.streamId, { filename, content: terminalAnswer });
       while (this.#pendingAnswerFiles.size > 128) this.#pendingAnswerFiles.delete(this.#pendingAnswerFiles.keys().next().value!);
