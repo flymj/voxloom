@@ -1219,6 +1219,12 @@ export class DingTalkAdapter implements ChannelAdapter {
     return await this.#sendSampleMessage(target, state, message);
   }
 
+  async sendPlain(target: MessageTarget, message: OutboundMessage): Promise<SendReceipt> {
+    const state = this.#activeState(target.connectionId);
+    this.#assertExpectedBot(target, state);
+    return await this.#sendSampleMessage(target, state, message);
+  }
+
   async sendFinalized(input: FinalizedSend): Promise<SendReceipt> {
     const state = this.#activeState(input.target.connectionId);
     this.#assertExpectedBot(input.target, state);

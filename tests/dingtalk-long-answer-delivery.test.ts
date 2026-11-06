@@ -49,7 +49,7 @@ test.each([0, 2000])("a shared group answer exceeding 3000 characters finishes t
   } finally { pump.stop(); await adapter.disconnect("c"); ledger.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
-test("a group answer above the old 16K threshold stays complete in the same card with no file", async () => {
+test("a group answer above the card client limit keeps one card and sends the tail as messages", async () => {
   const root = mkdtempSync(join(tmpdir(), "vox-long-group-file-"));
   const ledger = ChannelTaskLedger.open(root), log = new RunEventLog(root);
   let time = 1000;
@@ -66,6 +66,7 @@ test("a group answer above the old 16K threshold stays complete in the same card
   const pump = new StreamDeliveryPump({ ledger, log, now, consoleUrl: "https://console.example.test/", send: {
     capabilities: id => ({ ...adapter.capabilities(id), isolatesStaleUpdates: false }),
     startStream: input => adapter.startStream(input), updateStream: input => adapter.updateStream(input), sendFinalized: input => adapter.sendFinalized(input),
+    sendPlain: (_streamId, target, text) => adapter.sendPlain(target, { format: "markdown", text }),
   }, visibility: () => ({ conversationKind: "group", publicGroupResult: true, tainted: false, epoch: 1, approvalActive: true, recipientAddressable: false }) });
   async function tick() { time += 1000; for (const listener of listeners) listener(); await Bun.sleep(0); }
   try {
@@ -79,21 +80,70 @@ test("a group answer above the old 16K threshold stays complete in the same card
       { source: { taskId: intakeId, runRound: 1, sourceSeq: 3 }, event: { kind: "terminal", code: "completed", resultOutputId: "result" } },
     ]);
     ledger.publishStreamVersion(intakeId, 2, "final"); ledger.markStreamTerminal(intakeId, 2);
-    await tick(); await tick(); await Bun.sleep(10);
+    await tick(); await tick(); await Bun.sleep(20);
     expect(api.createdCards).toHaveLength(1);
-    const rendered = api.updates.reduce((body, update) => update.full ? update.content : body + update.content, "");
-    expect(rendered).toContain(answer);
-    expect(rendered).not.toContain("完整答案见 Markdown 附件");
+    const card = String(api.terminalPatches.at(-1)?.content ?? "");
+    expect(card).toContain("BEGIN");
+    expect(card).toContain("后续内容见下方消息");
+    expect(card).not.toContain("END");
+    expect(card.length).toBeLessThan(11_000);
+    expect(card).toContain("[查看完整执行过程]");
     expect(api.updates.at(-1)).toMatchObject({ full: true, final: true });
-    expect(api.terminalPatches.at(-1)?.content).toContain(answer);
-    expect(api.terminalPatches.at(-1)?.content).toContain("[查看完整执行过程]");
-    // The ledger keeps a bounded audit prefix; the card itself carries the full body.
-    expect(ledger.publicReply(intakeId)?.body.startsWith("BEGIN")).toBe(true);
+    const tail = api.plainMessages.map(message => message.text).join("\n");
+    expect(tail).toContain("（接上文");
+    expect(tail).toContain("END");
+    expect(api.plainMessages.every(message => message.msgKey === "sampleMarkdown")).toBe(true);
     expect(ledger.streamRecord(intakeId)).toMatchObject({ ackedVersion: 2, fallbackState: "none", degraded: false });
   } finally { pump.stop(); await adapter.disconnect("c"); ledger.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
-test.each([2169, 4096, 8192, 16384])("a %d-character group answer keeps its table and completes the same card", async length => {
+test("a rejected terminal card keeps one card and delivers the answer as plain messages", async () => {
+  const root = mkdtempSync(join(tmpdir(), "vox-long-group-fallback-"));
+  const ledger = ChannelTaskLedger.open(root), log = new RunEventLog(root);
+  let time = 1000;
+  const listeners = new Set<() => void>();
+  const now = Object.assign(() => time, { subscribe: (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn); }; } });
+  const { adapter, api } = dingtalkTaskCardAdapter({ now, beforeUpdate: () => { time += 1000; for (const listener of listeners) listener(); }, taskCardVerdict: { verifiedAt: 1, connectionId: "c", templateId: "tpl",
+    createIdempotent: true, resumeUpdateByStreamId: true, terminalRetryOk: true, isolatesStaleUpdates: false, maxUpdateChars: 32768, minUpdateIntervalMs: 1000, notes: "synthetic" } });
+  api.rejectFinalUpdates = true;
+  const userId = crypto.randomUUID();
+  const { intakeId } = ledger.submitIntake({ provider: "dingtalk", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "c",
+    installationId: "inst", conversationId: "group", conversationKind: "group", messageId: "question", sender: { clientId: "app", corpId: "corp", subjectKind: "staff", subjectId: "staff", displayName: "Test" },
+    agentOwnerId: userId, agentId: "agent", agentRevision: 1, text: "Analyze" });
+  ledger.ensureStreamRecord({ streamId: intakeId, intakeId, targetKind: "conversation", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID,
+    connectionId: "c", conversationId: "group", conversationKind: "group", recipient: null, mode: "streaming" });
+  const pump = new StreamDeliveryPump({ ledger, log, now, consoleUrl: "https://console.example.test/", send: {
+    capabilities: id => ({ ...adapter.capabilities(id), isolatesStaleUpdates: false }),
+    startStream: input => adapter.startStream(input), updateStream: input => adapter.updateStream(input), sendFinalized: input => adapter.sendFinalized(input),
+    sendPlain: (_streamId, target, text) => adapter.sendPlain(target, { format: "markdown", text }),
+  }, visibility: () => ({ conversationKind: "group", publicGroupResult: true, tainted: false, epoch: 1, approvalActive: true, recipientAddressable: false }) });
+  async function tick() { time += 1000; for (const listener of listeners) listener(); await Bun.sleep(0); }
+  try {
+    log.appendBatch(intakeId, userId, false, [{ source: { taskId: intakeId, runRound: 1, sourceSeq: 1 }, event: { kind: "body.commit", outputId: "draft", text: "Starting answer" } }]);
+    ledger.publishStreamVersion(intakeId, 1, "draft");
+    pump.start(); await tick();
+    const answer = "BEGIN\n" + "答".repeat(1200) + "END";
+    log.appendBatch(intakeId, userId, true, [
+      { source: { taskId: intakeId, runRound: 1, sourceSeq: 2 }, event: { kind: "body.commit", outputId: "result", text: answer } },
+      { source: { taskId: intakeId, runRound: 1, sourceSeq: 3 }, event: { kind: "terminal", code: "completed", resultOutputId: "result" } },
+    ]);
+    ledger.publishStreamVersion(intakeId, 2, "final"); ledger.markStreamTerminal(intakeId, 2);
+    for (let attempt = 0; attempt < 14; attempt += 1) {
+      time += 31_000;
+      for (const listener of listeners) listener();
+      await Bun.sleep(2);
+    }
+    await Bun.sleep(20);
+    expect(api.createdCards).toHaveLength(1);
+    const delivered = api.plainMessages.map(message => message.text).join("\n");
+    expect(delivered).toContain("BEGIN");
+    expect(delivered).toContain("END");
+    expect(delivered).toContain("（完整回答");
+    expect(ledger.streamRecord(intakeId)).toMatchObject({ fallbackState: "sent" });
+  } finally { pump.stop(); await adapter.disconnect("c"); ledger.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test.each([2169, 4096, 8192])("a %d-character group answer keeps its table and completes the same card", async length => {
   const root = mkdtempSync(join(tmpdir(), "vox-card-body-limit-"));
   const ledger = ChannelTaskLedger.open(root), log = new RunEventLog(root);
   let time = 1000;
@@ -110,6 +160,7 @@ test.each([2169, 4096, 8192, 16384])("a %d-character group answer keeps its tabl
   const pump = new StreamDeliveryPump({ ledger, log, now, consoleUrl: "https://console.example.test/", send: {
     capabilities: id => ({ ...adapter.capabilities(id), isolatesStaleUpdates: false }),
     startStream: input => adapter.startStream(input), updateStream: input => adapter.updateStream(input), sendFinalized: input => adapter.sendFinalized(input),
+    sendPlain: (_streamId, target, text) => adapter.sendPlain(target, { format: "markdown", text }),
   }, visibility: () => ({ conversationKind: "group", publicGroupResult: true, tainted: false, epoch: 1, approvalActive: true, recipientAddressable: false }) });
   async function tick() { time += 1000; for (const listener of listeners) listener(); await Bun.sleep(0); }
   try {

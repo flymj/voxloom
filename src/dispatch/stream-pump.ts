@@ -25,6 +25,7 @@ import type {
 import { replyPathPolicy } from "../presentation/public-path-policy.ts";
 import { channelDeliveryCode } from "./private-task-delivery.ts";
 import { CHANNEL_OUTBOX_BODY_MAX_CHARS } from "../accounts/personal-tools/channel-ledger.ts";
+import { ANSWER_MESSAGE_CHARS, splitAnswerMessages, splitCardBody } from "../channels/delivery-limits.ts";
 
 export const PROGRESS_UNAVAILABLE_TEXT = "进度暂不可用，任务状态与结果仍会送达。";
 
@@ -71,6 +72,8 @@ export interface StreamSendPort {
   startStream(input: StreamStart): Promise<SendReceipt | void>;
   updateStream(input: StreamUpdate): Promise<SendReceipt | void>;
   sendFinalized(input: FinalizedSend): Promise<SendReceipt>;
+  /** A plain markdown conversation message for content the card cannot render. */
+  sendPlain?(streamId: string, target: MessageTarget, text: string): Promise<SendReceipt | void>;
 }
 
 export interface StreamLedgerPort {
@@ -179,6 +182,7 @@ export class StreamDeliveryPump {
   readonly #fallbackSent = new Set<string>();
   readonly #fallbackInflight = new Set<string>();
   readonly #fallbackReceipts = new Map<string, SendReceipt & { publicReply?: string }>();
+  readonly #pendingAnswerMessages = new Map<string, string>();
   readonly #bodyHeld = new Set<string>();
   readonly #known = new Set<string>();
   #unsubscribe: (() => void) | null = null;
@@ -224,6 +228,7 @@ export class StreamDeliveryPump {
       clearInterval(this.#timer);
       this.#timer = null;
     }
+    this.#pendingAnswerMessages.clear();
   }
 
   #rotated(): string[] {
@@ -407,6 +412,7 @@ export class StreamDeliveryPump {
       if (status === "created") this.#created.add(streamId);
       if (hasReply) this.#notifyReplyStarted(record);
       if (claim.terminal) this.#markTerminal(streamId, claim.version);
+      if (claim.terminal) void this.#sendAnswerMessages(streamId, record);
     } catch (error) {
       if (this.#generation.get(streamId) !== gen) return;
       const code = channelDeliveryCode(error);
@@ -497,6 +503,29 @@ export class StreamDeliveryPump {
     return `\n\n[查看完整执行过程](${url})`;
   }
 
+  /** Deliver the card's tail as plain messages; the task keeps one card. */
+  async #sendAnswerMessages(streamId: string, record: StreamRecordView): Promise<void> {
+    const answer = this.#pendingAnswerMessages.get(streamId);
+    if (answer === undefined) return;
+    this.#pendingAnswerMessages.delete(streamId);
+    const sendPlain = this.#send.sendPlain;
+    if (sendPlain === undefined) {
+      this.#trace({ kind: "channel.answer_messages_unavailable", title: "通道不支持长答案后续消息", detail: { stream_id: streamId }, level: "warn" });
+      return;
+    }
+    const chunks = splitAnswerMessages(answer, ANSWER_MESSAGE_CHARS);
+    for (let index = 0; index < chunks.length; index += 1) {
+      const prefix = chunks.length === 1 ? "（接上文）\n\n" : `（接上文 ${index + 1}/${chunks.length}）\n\n`;
+      try {
+        await sendPlain.call(this.#send, streamId, this.#target(record), prefix + chunks[index]!);
+      } catch (error) {
+        this.#trace({ kind: "channel.answer_message_failed", title: "长答案后续消息投递失败", detail: { stream_id: streamId, index, error_code: channelDeliveryCode(error) ?? "send_rejected" }, level: "warn" });
+        return;
+      }
+    }
+    this.#trace({ kind: "channel.answer_messages_sent", title: "长答案后续内容已作为消息投递", detail: { stream_id: streamId, count: chunks.length }, level: "info" });
+  }
+
   async #fallback(streamId: string): Promise<(SendReceipt & { publicReply?: string }) | null> {
     const record = this.#ledger.streamRecord(streamId);
     if (record === null) return null;
@@ -522,6 +551,31 @@ export class StreamDeliveryPump {
     const body = [bodyAllowed ? finalBody : record.conversationKind === "group" && finalBody?.trim() ? "结果仅向发起人提供，请查看私聊或控制台。" : null, questionAllowed && question?.kind === "question" ? question.text : null].filter(Boolean).join("\n");
     const clean = replyPathPolicy().sanitize(`${this.#terminalText(record)}\n${body === null || body.trim() === "" ? record.conversationKind === "group" && record.terminalVersion !== null ? "请在 Console 查看执行轨迹。" : PROGRESS_UNAVAILABLE_TEXT : body}`) + (record.conversationKind === "group" && record.terminalVersion !== null ? this.#historyLink(record) : "");
     const text = clean;
+    const publicReply = record.conversationKind === "group" && bodyAllowed && finalBody?.trim() && page.events.some(e => e.event.kind === "terminal" && e.event.code === "completed") ? { publicReply: clean } : {};
+    // The card already exists and can no longer be updated. A finalized card
+    // here would be a second card for the same task; deliver plain messages
+    // instead and keep the original card as the task's only card.
+    const cardExists = record.createState === "created" || this.#created.has(streamId);
+    if (cardExists && this.#send.sendPlain !== undefined && text.trim() !== "") {
+      try {
+        const chunks = splitAnswerMessages(text, ANSWER_MESSAGE_CHARS);
+        let providerMessageId = `${streamId}:plain`;
+        for (let index = 0; index < chunks.length; index += 1) {
+          const prefix = chunks.length === 1 ? "（完整回答）\n\n" : `（完整回答 ${index + 1}/${chunks.length}）\n\n`;
+          const receipt = await this.#send.sendPlain(streamId, this.#target(record), prefix + chunks[index]!);
+          if (index === 0 && typeof receipt === "object" && receipt !== null) providerMessageId = receipt.providerMessageId;
+        }
+        return { providerMessageId, mode: "proactive", ...publicReply };
+      } catch (error) {
+        this.#trace({
+          kind: "channel.stream_fallback_failed",
+          title: "流式通道回退消息失败",
+          detail: { stream_id: streamId, error_code: channelDeliveryCode(error) ?? "unknown" },
+          level: "error",
+        });
+        return null;
+      }
+    }
     try {
       const receipt = await this.#send.sendFinalized({
         target: this.#target(record),
@@ -529,7 +583,7 @@ export class StreamDeliveryPump {
         replyToMessageId: record.intakeId,
         presentation: { kind: "text", text, format: "markdown" },
       });
-      return { ...receipt, ...(record.conversationKind === "group" && bodyAllowed && finalBody?.trim() && page.events.some(e => e.event.kind === "terminal" && e.event.code === "completed") ? { publicReply: clean } : {}) };
+      return { ...receipt, ...publicReply };
     } catch (error) {
       this.#trace({
         kind: "channel.stream_fallback_failed",
@@ -682,7 +736,14 @@ export class StreamDeliveryPump {
     if (claim.terminal) {
       if (record.conversationKind === "group" && page.events.some(e => e.event.kind === "terminal")) question = null;
       const final = this.#cardFinalBody(record);
-      if (final !== null && final.trim() !== "") committed.push(final);
+      if (final !== null && final.trim() !== "") {
+        // The card client renders a bounded body. Keep the card inside that
+        // bound and deliver the tail as plain messages in the same
+        // conversation; never replace the answer with a file or a new card.
+        const { head, tail } = record.targetKind === "conversation" ? splitCardBody(final) : { head: final, tail: "" };
+        committed.push(tail === "" ? final : `${head}\n\n…（全文较长，后续内容见下方消息）`);
+        if (tail !== "") this.#pendingAnswerMessages.set(record.streamId, tail);
+      }
     } else {
       for (const logged of page.events) {
         const event = logged.event;

@@ -22,8 +22,10 @@ export interface TaskCardUpdate {
 export interface TaskCardApi {
   readonly createdCards: CreatedTaskCard[];
   readonly terminalPatches: Record<string, unknown>[];
+  readonly plainMessages: Array<{ msgKey: string; text: string }>;
   failNextUpdate: boolean;
   failNextFinalizePatch: boolean;
+  rejectFinalUpdates: boolean;
   readonly updates: TaskCardUpdate[];
   otoRequests: number;
   otoRejected: boolean;
@@ -70,7 +72,14 @@ function createTransport(api: TaskCardApi, cards: Map<string, string>, delivered
       if (api.otoRejected) {
         return json(400, { code: "chatbotId.notAllow.sendOTO", message: "oto not allowed" });
       }
+      const param = JSON.parse(String(body.msgParam ?? "{}")) as { text?: string; content?: string };
+      api.plainMessages.push({ msgKey: String(body.msgKey ?? ""), text: String(param.text ?? param.content ?? "") });
       return json(200, { processQueryKey: "oto-1" });
+    }
+    if (path === "/v1.0/robot/groupMessages/send") {
+      const param = JSON.parse(String(body.msgParam ?? "{}")) as { text?: string; content?: string };
+      api.plainMessages.push({ msgKey: String(body.msgKey ?? ""), text: String(param.text ?? param.content ?? "") });
+      return json(200, { processQueryKey: "plain-1" });
     }
     if (path === "/v1.0/card/instances" && method === "POST" && body.cardTemplateId !== undefined) {
       const outTrackId = String(body.outTrackId ?? "");
@@ -108,6 +117,9 @@ function createTransport(api: TaskCardApi, cards: Map<string, string>, delivered
         api.failNextUpdate = false;
         return json(500, { message: "ambiguous provider update failure" });
       }
+      if (api.rejectFinalUpdates && body.isFinalize === true) {
+        return json(500, { code: "system.busy", message: "system.busy" });
+      }
       return json(200, { success: true, result: true });
     }
     if (path === "/v1.0/card/instances" && method === "PUT") {
@@ -128,8 +140,10 @@ export function dingtalkTaskCardAdapter(options: { otoRejected?: boolean; stream
   const api: TaskCardApi = {
     createdCards: [],
     terminalPatches: [],
+    plainMessages: [],
     failNextUpdate: false,
     failNextFinalizePatch: false,
+    rejectFinalUpdates: false,
     updates: [],
     otoRequests: 0,
     otoRejected: options.otoRejected ?? false,
