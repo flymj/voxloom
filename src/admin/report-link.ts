@@ -35,3 +35,20 @@ export function reportUrl(origin: string, key: Buffer, taskId: string): string {
   const base = origin.replace(/\/+$/u, "");
   return `${base}/reports/${encodeURIComponent(taskId)}?key=${reportSignature(key, taskId)}`;
 }
+
+/** Artifact links bind one user revision; the page renders the stored report directly. */
+export function artifactSignature(key: Buffer, userId: string, revisionId: string): string {
+  return createHmac("sha256", key).update(`${userId}/${revisionId}`).digest("hex").slice(0, 32);
+}
+
+export function verifyArtifactSignature(key: Buffer, userId: string, revisionId: string, given: string): boolean {
+  if (!/^[0-9a-f]{32}$/u.test(given)) return false;
+  const expected = Buffer.from(artifactSignature(key, userId, revisionId), "hex");
+  const actual = Buffer.from(given, "hex");
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+export function artifactUrl(origin: string, key: Buffer, userId: string, revisionId: string): string {
+  const base = origin.replace(/\/+$/u, "");
+  return `${base}/artifacts/${encodeURIComponent(userId)}/${encodeURIComponent(revisionId)}?key=${artifactSignature(key, userId, revisionId)}`;
+}
