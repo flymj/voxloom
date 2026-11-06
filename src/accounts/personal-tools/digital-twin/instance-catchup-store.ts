@@ -16,14 +16,14 @@ export class TwinInstanceCatchupStore {
   const account=this.db.query<{state:string;generation:number;identity_json:string|null},[string]>("SELECT state,generation,identity_json FROM personal_accounts WHERE user_id=? AND provider='dws'").get(owner);
   if(account?.state!=='connected'||!account.identity_json)return [];
   let pin:{organizationId:string;subjectId:string};try{pin=JSON.parse(account.identity_json);}catch{return [];}if(!pin||typeof pin.organizationId!=='string'||typeof pin.subjectId!=='string')return [];
-  return this.db.query<Binding,[string]>(`SELECT g.*,i.revision AS config_revision FROM twin_groups g JOIN twin_instances i ON i.id=g.twin_id AND i.owner=g.owner AND i.identity_json=g.identity_json WHERE g.owner=? AND i.enabled=1 AND i.archived_at IS NULL AND g.enabled=1 AND g.self_trigger_enabled=1 AND g.host_execution_authorized=1`).all(owner).filter(g=>{const id=JSON.parse(g.identity_json) as TwinIdentity;return id.ownerAccountId===owner&&id.generation===account.generation&&id.organizationId===pin.organizationId&&id.subjectId===pin.subjectId;});
+  return this.db.query<Binding,[string]>(`SELECT g.*,i.revision AS config_revision FROM twin_groups g JOIN twin_instances i ON i.id=g.twin_id AND i.owner=g.owner AND i.identity_json=g.identity_json WHERE g.owner=? AND i.enabled=1 AND i.archived_at IS NULL AND g.enabled=1 AND g.host_execution_authorized=1`).all(owner).filter(g=>{const id=JSON.parse(g.identity_json) as TwinIdentity;return id.ownerAccountId===owner&&id.generation===account.generation&&id.organizationId===pin.organizationId&&id.subjectId===pin.subjectId;});
  }
  private row(groupId: string) { return this.db.query<Row, [string]>('SELECT * FROM twin_instance_catchup WHERE group_id=?').get(groupId); }
  /** Ordinary revisions preserve the epoch; actual disable or identity replacement destroys it. */
  sync(owner: string, now = Date.now()): void {
   integer(now); const groups = this.eligible(owner);
   const rows=this.db.query<Row,[string]>('SELECT * FROM twin_instance_catchup WHERE owner=?').all(owner);
-  for(const r of rows)if(!this.db.query(`SELECT 1 FROM twin_groups g JOIN twin_instances i ON i.id=g.twin_id AND i.owner=g.owner AND i.identity_json=g.identity_json WHERE g.id=? AND g.owner=? AND g.twin_id=? AND g.identity_json=? AND g.context_epoch=? AND g.enabled=1 AND g.self_trigger_enabled=1 AND g.host_execution_authorized=1 AND i.enabled=1 AND i.archived_at IS NULL`).get(r.group_id,owner,r.twin_id,r.identity_json,r.binding_epoch))this.db.query('DELETE FROM twin_instance_catchup WHERE group_id=?').run(r.group_id);
+  for(const r of rows)if(!this.db.query(`SELECT 1 FROM twin_groups g JOIN twin_instances i ON i.id=g.twin_id AND i.owner=g.owner AND i.identity_json=g.identity_json WHERE g.id=? AND g.owner=? AND g.twin_id=? AND g.identity_json=? AND g.context_epoch=? AND g.enabled=1 AND g.host_execution_authorized=1 AND i.enabled=1 AND i.archived_at IS NULL`).get(r.group_id,owner,r.twin_id,r.identity_json,r.binding_epoch))this.db.query('DELETE FROM twin_instance_catchup WHERE group_id=?').run(r.group_id);
   for(const g of groups)this.db.query("INSERT OR IGNORE INTO twin_instance_catchup VALUES(?,?,?,?,?,?,?,?,1,NULL,'initializing','[]')").run(g.id,g.twin_id,owner,g.identity_json,g.context_epoch,randomUUID(),now,now);
  }
  status(owner:string,twinId?:string) {if(!this.isUserEnabled(owner))fail('NOT_FOUND');return this.db.query<Row,[string]>(`SELECT c.* FROM twin_instance_catchup c JOIN twin_groups g ON g.id=c.group_id AND g.twin_id=c.twin_id AND g.owner=c.owner JOIN twin_instances i ON i.id=c.twin_id AND i.owner=c.owner WHERE c.owner=? ORDER BY c.group_id`).all(owner).filter(r=>twinId===undefined||r.twin_id===twinId).map(r=>({twinId:r.twin_id,groupId:r.group_id,epoch:r.epoch,enabledAt:r.enabled_at,through:r.through_ms,reason:r.reason,state:r.state})); }
@@ -62,7 +62,7 @@ export class TwinInstanceCatchupStore {
   if(through===null||batch.from<w.from||batch.to>w.to||batch.to-batch.from>300000||JSON.stringify(batch.identity)!==JSON.stringify(w.identity)||batch.conversationId!==w.conversationId||!batch.members.some(m=>JSON.stringify(m)===JSON.stringify(w)))fail('CONFLICT');
   this.db.transaction(()=>{
    this.assertCurrent(w,now);const baseline=new Set<string>(JSON.parse(this.row(w.groupId)!.baseline_ids));
-   for(const event of records){if(event.type!=='message'||event.conversationId!==w.conversationId||event.senderId!==self)fail('CONFLICT');text(event.messageId,4096);if(!baseline.has(event.messageId))this.ingestMember!(w as TwinInstanceCatchupWindow,event,self,now);}
+   for(const event of records){if(event.type!=='message'||event.conversationId!==w.conversationId||!event.senderId)fail('CONFLICT');text(event.messageId,4096);if(!baseline.has(event.messageId))this.ingestMember!(w as TwinInstanceCatchupWindow,event,self,now);}
    this.assertCurrent(w,now);
    if(this.db.query('UPDATE twin_instance_catchup SET through_ms=?,revision=revision+1,reason=NULL WHERE group_id=? AND epoch=? AND revision=?').run(through,w.groupId,w.epoch,w.cursorRevision).changes!==1)fail('CONFLICT');
   }).immediate();

@@ -7,7 +7,7 @@ export interface SharedTwinCatchupPort {
  windows(owner:string,now:number):TwinCatchupWindow[];
  /** Must own exact-range ongoing authority, abort and confirmed child cleanup.
   * Returning complete only means every page for the frozen range was verified. */
- read(batch:TwinHistoryBatch,signal:AbortSignal):Promise<{records:TwinCatchupMessage[];selfMessageIds:string[];self:string;complete:boolean}>;
+ read(batch:TwinHistoryBatch,signal:AbortSignal):Promise<{records:TwinCatchupMessage[];messageIds:string[];self:string;complete:boolean}>;
  current(window:TwinCatchupWindow):boolean;
  commitBaseline(window:TwinCatchupWindow,ids:string[],now:number):void;
  commitMessages(window:TwinCatchupWindow,batch:TwinHistoryBatch,records:TwinCatchupMessage[],self:string,now:number):void;
@@ -73,14 +73,14 @@ export class SharedTwinCatchupRunner {
     const result=await this.port.read(batch,signal);
     if(signal.aborted||this.stopped||!this.eligible())break;
     if(result.complete!==true){for(const w of batch.members)this.report(w,'catchup_incomplete');continue;}
-    if(!Array.isArray(result.records)||!Array.isArray(result.selfMessageIds)||typeof result.self!=='string'||!result.self)throw Error('catchup_unavailable');
+    if(!Array.isArray(result.records)||!Array.isArray(result.messageIds)||typeof result.self!=='string'||!result.self)throw Error('catchup_unavailable');
     if(!batch.members.some(w=>this.current(w)&&covers(w,batch))){for(const w of batch.members)this.report(w,'catchup_unavailable');continue;}
     for(const w of batch.members){
      if(signal.aborted||this.stopped||!this.eligible())break;
      if(!this.current(w)||!covers(w,batch))continue;
      try{
       if(w.kind==='baseline'){
-       if(w.from===batch.from&&w.to===batch.to&&baselineFullyCovered(w,batch.from,batch.to))this.port.commitBaseline(w,result.selfMessageIds,this.now());
+       if(w.from===batch.from&&w.to===batch.to&&baselineFullyCovered(w,batch.from,batch.to))this.port.commitBaseline(w,result.messageIds,this.now());
       }else if(memberCoveredThrough(w,batch.from,batch.to)!==null)this.port.commitMessages(w,batch,result.records,result.self,this.now());
      }catch{this.report(w,'catchup_commit_conflict');}
     }

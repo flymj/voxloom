@@ -152,11 +152,16 @@ export class ManagedTwinDwsPort implements TwinDwsPort, TwinCardDwsPort {
         try {this.store.recordTwinSubscription(item.slot.claim,item.record.subscriptionId);item.slot.id=item.record.subscriptionId;} catch { /* Fail closed below. */ }
       }
       for(const slot of slots) if(slot.id) {
-        try {
-          const capture=this.store.claimPluginResources(slot.claim); if(!capture) continue;
-          const launch=await this.managed.host.prepare({userId:identity.ownerAccountId,pluginId:"dws",generation:identity.generation,claim:slot.claim,selection:capture.selection,config:{...capture.config},identity:principal,purpose:"twin_stop",signal:new AbortController().signal,deadline:Date.now()+5000,argv:["event","stop",slot.id]});
-          await this.managed.host.runPrepared(launch,()=>this.store.armTwinStop(slot.claim,identity.generation));
-        } catch { /* Unverified cleanup retains ownership. */ }
+        for(let attempt=1;attempt<=3;attempt++) {
+          try {
+            const capture=this.store.claimPluginResources(slot.claim); if(!capture) break;
+            const launch=await this.managed.host.prepare({userId:identity.ownerAccountId,pluginId:"dws",generation:identity.generation,claim:slot.claim,selection:capture.selection,config:{...capture.config},identity:principal,purpose:"twin_stop",signal:new AbortController().signal,deadline:Date.now()+5000,argv:["event","stop",slot.id]});
+            const result=await this.managed.host.runPrepared(launch,()=>this.store.armTwinStop(slot.claim,identity.generation));
+            if(result.cleanup==="confirmed")break;
+          } catch { /* The store still fences an unclosed helper or revoked authority. */ }
+          log("warn","digital-twin","stream_stop_retry",{event_key:slot.key,attempt});
+          if(attempt<3)await new Promise<void>(resolve=>setTimeout(resolve,100*attempt));
+        }
       }
       try {this.store.releaseTwinStream(pair);} catch { throw Error("cleanup_pending"); }
     }

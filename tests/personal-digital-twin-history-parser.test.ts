@@ -6,12 +6,12 @@ const sample=()=>structuredClone(fixture) as any;
 const parse=(value:unknown,code=0)=>parseTwinHistory(JSON.stringify(value),code,window,'self');
 test('history preserves original human ID and excludes real DWS reply shapes, including missing quote',()=>{
  const value=sample();delete value.messages[2].quotedMessage;
- expect(parse(value)).toEqual({records:[{type:'message',conversationId:'room',messageId:'human',senderId:'self',text:'@kafe test'}],selfMessageIds:['human','reply','second-reply']});
+ expect(parse(value)).toEqual({records:[{type:'message',conversationId:'room',messageId:'human',senderId:'self',text:'@kafe test'}],messageIds:['human','reply','second-reply']});
 });
-test('only exact self and top-level plain text are eligible; valid manual quote survives',()=>{
+test('all members top-level plain text are eligible; valid manual quote survives',()=>{
  const value=sample(),base=value.messages[0];value.messages=[{...base,messageId:'other',senderId:'other',sender:'self'}, {...base,messageId:'forward',forwarded:[{text:'@kafe nested'}]}, {...base,messageId:'resource',resourceRefs:[{}]}, {...base,messageId:'card',messageType:'card'}, {...base,messageId:'manual',quotedMessage:{conversationId:'room',messageId:'original',text:'ignored @kafe'}}];value.count=value.messages.length;
- expect(parse(value).records).toEqual([{type:'message',conversationId:'room',messageId:'manual',senderId:'self',text:'@kafe test',replyToMessageId:'original'}]);
- expect(parse(value).selfMessageIds).toEqual(['forward','resource','card','manual']);
+ expect(parse(value).records).toEqual([{type:'message',conversationId:'room',messageId:'other',senderId:'other',text:'@kafe test'},{type:'message',conversationId:'room',messageId:'manual',senderId:'self',text:'@kafe test',replyToMessageId:'original'}]);
+ expect(parse(value).messageIds).toEqual(['other','forward','resource','card','manual']);
 });
 test('unverifiable reply references and unsupported structured content never become commands',()=>{
  for(const extra of [{quotedMessage:{}},{quotedMessage:{messageId:'x',conversationId:'elsewhere'}},{quotedMessage:'x'},{messageType:2},{text:null},{forwarded:{}},{card:{}},{resources:[{}]}]){const value=sample();value.messages=[{...value.messages[0],...extra}];value.count=1;expect(parse(value).records).toEqual([]);}
@@ -33,7 +33,7 @@ test('history argv freezes one exact bounded read without sender search or downl
  for(const patch of [{conversationId:''},{from:NaN},{to:window.from},{to:window.from+300001}])expect(()=>historyArgv({...window,...patch})).toThrow();
 });
 test('complete empty pages advance safely while missing integrity metadata cannot',()=>{
- const value=sample();value.messages=[];value.count=0;expect(parse(value)).toEqual({records:[],selfMessageIds:[]});
+ const value=sample();value.messages=[];value.count=0;expect(parse(value)).toEqual({records:[],messageIds:[]});
  for(const field of ['complete','paginationKnown','truncatedByResultLimit','pagesFetched','queryRange']){const bad=sample();delete bad[field];expect(()=>parse(bad)).toThrow();}
  expect(()=>parseTwinHistory('{',0,window,'self')).toThrow();expect(()=>parseTwinHistory('null',0,window,'self')).toThrow();
 });

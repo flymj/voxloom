@@ -1,6 +1,6 @@
 import type {TwinStore} from './store.ts';
 import type {TwinCatchupWindow,TwinCatchupMessage} from './catchup-store.ts';
-export interface TwinHistoryPort {history(window:TwinCatchupWindow,signal:AbortSignal):Promise<{records:TwinCatchupMessage[];selfMessageIds:string[];self:string}>;agentRevision():number|null;}
+export interface TwinHistoryPort {history(window:TwinCatchupWindow,signal:AbortSignal):Promise<{records:TwinCatchupMessage[];messageIds:string[];self:string}>;agentRevision():number|null;}
 /** One owner, one timer and one in-flight managed read. Disabled owners do no work. */
 export class TwinCatchupRunner {
  private timer:ReturnType<typeof setInterval>|undefined;
@@ -33,7 +33,7 @@ export class TwinCatchupRunner {
    for(let attempt=0;attempt<10&&!signal.aborted;attempt++){
     try{
      cursors.assertCurrent(window);const result=await this.port.history(window,signal);if(signal.aborted||this.stopped)break;
-     if(window.kind==='baseline')cursors.commitBaseline(window,result.selfMessageIds);
+     if(window.kind==='baseline')cursors.commitBaseline(window,result.messageIds);
      else {const revision=this.port.agentRevision();if(revision===null)throw Error('catchup_agent_unavailable');cursors.commit(window,result.records,result.self,revision);}
      break;
     }catch(error){

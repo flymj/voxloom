@@ -19,7 +19,7 @@ import { createDwsProviderRuntime } from "../src/accounts/personal-tools/provide
 import { createNativeCliHost } from "../src/accounts/personal-tools/native-cli-host.ts";
 import { pluginRunScope } from "./helpers/plugin-run.ts";
 
-test.each(["normal", "revoked", "live-revoke", "startup-drain", "unsupported"] as const)("managed verifier and recovery: %s", async mode => {
+test.each(["normal", "revoked", "live-revoke", "startup-drain", "unsupported", "transient-stop"] as const)("managed verifier and recovery: %s", async mode => {
   const supported=mode!=="unsupported";
   const root=realpathSync(mkdtempSync(join(tmpdir(),"twin-contract-"))), binary=join(root,"dws");
   const fields={type:{type:"string"},conversation_id:{type:"string",format:"open_conversation_id"},message_id:{type:"string",format:"open_message_id"},sender_open_dingtalk_id:{type:"string",format:"open_dingtalk_id"},content:{type:"string"}};
@@ -97,11 +97,19 @@ test.each(["normal", "revoked", "live-revoke", "startup-drain", "unsupported"] a
         expect((await pollSend).status).toBe("unknown");await pollDelivery.drain();
         unlinkSync(join(dirs.home,"slowreply"));unlinkSync(join(dirs.home,"replystarted"));
       }
+      if(mode==="transient-stop") {
+        const prepare=managed.host.prepare.bind(managed.host);let failures=1;
+        managed.host.prepare=async request=>{
+          if(request.purpose==="twin_stop" && failures-->0)throw Error('temporary cleanup preparation failure');
+          return prepare(request);
+        };
+      }
       const records=[];
       for await(const record of new ManagedTwinDwsPort(store,managed).listen(identity,["room"],new AbortController().signal)) records.push(record);
       expect(records).toContainEqual({type:"error",reason:"coverage_uncertain_stream_closed"});
       // Immediate child exit cannot lose the ready ID and strand an otherwise clean owner.
       const next=store.claimTwinStream(user,generation); store.releaseTwinStream(next);
+      if(mode==="transient-stop")return;
       const listener=createManagedTwinListener(store,managed,user,async (_identity,_conversation,message)=>message==="known",{agents:{list:()=>[{ownerAccountId:user,agentId:"agent",revision:1}]}});
       await listener.reconcile();
       const until=Date.now()+3000;
