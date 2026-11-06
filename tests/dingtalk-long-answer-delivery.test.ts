@@ -74,7 +74,8 @@ test("a group answer above the card body limit becomes a summary plus one Markdo
     log.appendBatch(intakeId, userId, false, [{ source: { taskId: intakeId, runRound: 1, sourceSeq: 1 }, event: { kind: "body.commit", outputId: "draft", text: "Starting answer" } }]);
     ledger.publishStreamVersion(intakeId, 1, "draft");
     pump.start(); await tick();
-    const answer = "BEGIN\n" + "完整的流水失败分析🙂\n".repeat(3000) + "END";
+    const answer = "BEGIN\n" + "文".repeat(16385 - "BEGIN\n".length - "END".length) + "END";
+    expect(answer.length).toBe(16385);
     log.appendBatch(intakeId, userId, true, [
       { source: { taskId: intakeId, runRound: 1, sourceSeq: 2 }, event: { kind: "body.commit", outputId: "result", text: answer } },
       { source: { taskId: intakeId, runRound: 1, sourceSeq: 3 }, event: { kind: "terminal", code: "completed", resultOutputId: "result" } },
@@ -90,13 +91,13 @@ test("a group answer above the card body limit becomes a summary plus one Markdo
     expect(files).toHaveLength(1);
     expect(files[0]).toMatchObject({ streamId: intakeId, contentType: "text/markdown; charset=utf-8" });
     expect(files[0]!.filename.endsWith(".md")).toBe(true);
-    expect(new TextDecoder().decode(files[0]!.data)).toContain(answer);
+    expect(new TextDecoder().decode(files[0]!.data)).toBe(answer);
     expect(ledger.publicReply(intakeId)?.body).toContain("完整答案见 Markdown 附件");
     expect(ledger.streamRecord(intakeId)).toMatchObject({ ackedVersion: 2, fallbackState: "none", degraded: false });
   } finally { pump.stop(); await adapter.disconnect("c"); ledger.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
-test("a group answer within the card body limit keeps its table on the card", async () => {
+test.each([2169, 4096, 8192, 16384])("a %d-character group answer keeps its table and completes the same card", async length => {
   const root = mkdtempSync(join(tmpdir(), "vox-card-body-limit-"));
   const ledger = ChannelTaskLedger.open(root), log = new RunEventLog(root);
   let time = 1000;
@@ -121,16 +122,27 @@ test("a group answer within the card body limit keeps its table on the card", as
     log.appendBatch(intakeId, userId, false, [{ source: { taskId: intakeId, runRound: 1, sourceSeq: 1 }, event: { kind: "body.commit", outputId: "draft", text: "Starting answer" } }]);
     ledger.publishStreamVersion(intakeId, 1, "draft");
     pump.start(); await tick();
-    const answer = "## 证据\n\n| 命令 | 结果 |\n|---|---|\n| a1 ci run get | 认证失败 |\n| a1 repo list | 认证失败 |\n\n结论：需要重新授权。";
-    log.appendBatch(intakeId, userId, true, [
-      { source: { taskId: intakeId, runRound: 1, sourceSeq: 2 }, event: { kind: "body.commit", outputId: "result", text: answer } },
-      { source: { taskId: intakeId, runRound: 1, sourceSeq: 3 }, event: { kind: "terminal", code: "completed", resultOutputId: "result" } },
+    const table = "## 证据\n\n| 命令 | 结果 |\n|---|---|\n| a1 ci run get | 认证失败 |\n| a1 repo list | 认证失败 |\n\n结论：需要重新授权。";
+    const answer = table + "文".repeat(length - table.length);
+    // Match the failing producer sequence: the model commits the body in one
+    // delivery tick; the host's accepted result and terminal arrive later.
+    log.appendBatch(intakeId, userId, false, [
+      { source: { taskId: intakeId, runRound: 1, sourceSeq: 2 }, event: { kind: "body.commit", outputId: "model-turn-36", text: answer } },
     ]);
-    ledger.publishStreamVersion(intakeId, 2, "final"); ledger.markStreamTerminal(intakeId, 2);
+    ledger.publishStreamVersion(intakeId, 2, "body");
+    await tick(); await tick();
+    log.appendBatch(intakeId, userId, true, [
+      { source: { taskId: intakeId, runRound: 0, sourceSeq: 0 }, event: { kind: "body.commit", outputId: "result", text: answer } },
+      { source: { taskId: intakeId, runRound: 0, sourceSeq: 0 }, event: { kind: "terminal", code: "completed", resultOutputId: "result" } },
+    ]);
+    ledger.publishStreamVersion(intakeId, 3, "final"); ledger.markStreamTerminal(intakeId, 3);
     await tick(); await tick(); await Bun.sleep(10);
-    const rendered = api.updates.reduce((body, update) => update.full ? update.content : body + update.content, "");
-    expect(rendered).toContain("| 命令 | 结果 |");
-    expect(rendered).not.toContain("完整答案见 Markdown 附件");
+    expect(api.createdCards).toHaveLength(1);
+    expect(api.updates.at(-1)?.content).toContain(answer);
+    expect(api.updates.at(-1)).toMatchObject({ full: true, final: true });
+    expect(api.terminalPatches.at(-1)?.content).toContain(answer);
+    expect(api.terminalPatches.at(-1)?.content).toContain("[查看完整执行过程]");
     expect(files).toHaveLength(0);
+    expect(ledger.streamRecord(intakeId)).toMatchObject({ ackedVersion: 3, terminalVersion: 3, degraded: false, fallbackState: "none" });
   } finally { pump.stop(); await adapter.disconnect("c"); ledger.close(); rmSync(root, { recursive: true, force: true }); }
 });
