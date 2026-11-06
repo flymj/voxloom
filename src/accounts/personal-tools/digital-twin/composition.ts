@@ -139,7 +139,7 @@ export class TwinHost implements TwinHttpPort {
         if(error instanceof TwinAdmissionInvalidError && (error.reason==='resource_changed'||error.reason==='resource_unavailable'))queue.refuseUnauthorized(owner,instance.id,Date.now(),input.claim.token,error.reason);
         throw error;
       }
-    }});
+    }},Date.now,{batch:true});
   }
   async instanceChanged(owner:string,twinId:string):Promise<void> {
     return this.track(()=>this.serialize(owner,async()=>{

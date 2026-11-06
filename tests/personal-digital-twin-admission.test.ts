@@ -631,12 +631,45 @@ test("changing group reply mode cancels pending work instead of silently changin
   } finally { control.close(); rmSync(path, { recursive: true, force: true }); }
 });
 
+test('instance batch preserves full requests, durable attachments and immutable replay',async()=>{
+ const path=realpathSync(mkdtempSync(join(tmpdir(),'twin-batch-admit-'))),identity={ownerAccountId:'11111111-1111-4111-8111-111111111111',organizationId:'org',subjectId:'person',generation:1};
+ const control=PersonalControlStore.open(path,{isUserEnabled:()=>true});const service=new PersonalToolsService({platformRoot:path,isUserEnabled:()=>true,nativeCliOwner:()=>identity.ownerAccountId,resolveAgent:()=>({revision:1,catalogRevision:1,actionIds:['dws.doc.search']}),execution:{paths:resolvePaths(path),executor:{mode:'local',link:()=>({isLive:()=>true} as never),boundaryVerified:()=>true}}});
+ try{
+  connectTwin(control,identity);const instances=control.twinInstances(()=>true),twin=instances.create(identity.ownerAccountId,{name:'A',agentId:'agent',identity,defaultAliases:['a']});
+  const [candidate]=instances.saveCandidates(identity.ownerAccountId,twin.id,[{conversationId:'room',name:'Room'}],1);const [group]=instances.selectGroups(identity.ownerAccountId,twin.id,[candidate!.id],2);
+  instances.updateGroupRouting(identity.ownerAccountId,twin.id,group!.id,1,{enabled:true,hostExecutionAuthorized:true});instances.update(identity.ownerAccountId,twin.id,1,{enabled:true});
+  const receipts=control.twinReceipts(()=>1),now=Date.now(),text='@a '+ '全文'.repeat(30000);
+  for(const [id,body] of [['one',text],['two',text],['three','@a second question']])receipts.ingest(identity,{type:'message',conversationId:'room',messageId:id!,senderId:'member',text:body!},'self',now-3000);
+  const claim=receipts.claimBatch(identity.ownerAccountId,twin.id,now)!;
+  const agent={ownerAccountId:identity.ownerAccountId,agentId:'agent',revision:1};
+  // Caller-supplied records cannot replace the durable source texts.
+  const first=await service.admitDigitalTwinInstanceTask({twinId:twin.id,claim:{...claim,records:[{...claim.record,text:'tampered'}]},agent});
+  const stored=control.authoritativeRequest(identity.ownerAccountId,first.request.requestId),body=JSON.parse(stored.input);
+  expect(body.collection).toEqual({messageCount:3,requestGroupCount:2});expect(body.sourceFile).toBe('group-batch.json');
+  expect(stored.source.digitalTwin?.batchMessageIds).toEqual(['one','two','three']);
+  const {readPersonalInboundFiles}=await import('../src/media/inbound-file-store.ts');
+  const inbox=stored.source.digitalTwin?.batchFilesInboxId;
+  expect(inbox).toBeString();const files=readPersonalInboundFiles(path,identity.ownerAccountId,inbox!)!;
+  expect(files).toHaveLength(1);const full=JSON.parse(await Bun.file(files[0]!.path).text());
+  expect(full.requests[0]).toMatchObject({messageIds:['one','two'],text});expect(full.requests[1].text).toBe('@a second question');
+  receipts.ingest(identity,{type:'message',conversationId:'room',messageId:'later',senderId:'member',text:'@a later'},'self',Date.now());
+  const replay=await service.admitDigitalTwinInstanceTask({twinId:twin.id,claim,agent});
+  expect(replay.request.requestId).toBe(first.request.requestId);expect(replay.input).toBe(stored.input);
+  expect(receipts.claimBatch(identity.ownerAccountId,twin.id,Date.now()+3000)).toBeNull();
+ }finally{service.close();control.close();removeBuiltinFixture(path);}
+});
+
 test('same message and reusable Agent admit separate instance tasks with scoped context',async()=>{
  const path=realpathSync(mkdtempSync(join(tmpdir(),'twin-multi-admit-'))),identity={ownerAccountId:'11111111-1111-4111-8111-111111111111',organizationId:'org',subjectId:'person',generation:1};
  const control=PersonalControlStore.open(path,{isUserEnabled:()=>true});const service=new PersonalToolsService({platformRoot:path,isUserEnabled:()=>true,nativeCliOwner:()=>identity.ownerAccountId,resolveAgent:()=>({revision:1,catalogRevision:1,actionIds:['dws.doc.search']}),execution:{paths:resolvePaths(path),executor:{mode:'local',link:()=>({isLive:()=>true} as never),boundaryVerified:()=>true}}});
  try{connectTwin(control,identity);const instances=control.twinInstances(()=>true),a=instances.create(identity.ownerAccountId,{name:'A',agentId:'agent',identity,defaultAliases:['a']}),b=instances.create(identity.ownerAccountId,{name:'B',agentId:'agent',identity,defaultAliases:['b']});
   for(const twin of [a,b]){const [candidate]=instances.saveCandidates(identity.ownerAccountId,twin.id,[{conversationId:'room',name:'Room'}],1);const [group]=instances.selectGroups(identity.ownerAccountId,twin.id,[candidate!.id],2);instances.updateGroupRouting(identity.ownerAccountId,twin.id,group!.id,1,{enabled:true,hostExecutionAuthorized:true});instances.update(identity.ownerAccountId,twin.id,1,{enabled:true});}
   const receipts=control.twinReceipts(()=>1),event={type:'message' as const,conversationId:'room',messageId:'m',senderId:'member',text:'@a @b task'};receipts.ingest(identity,event,'self',Date.now());const ca=receipts.claimNext(identity.ownerAccountId,a.id,Date.now())!,cb=receipts.claimNext(identity.ownerAccountId,b.id,Date.now())!;
-  const agent={ownerAccountId:identity.ownerAccountId,agentId:'agent',revision:1};const first=await (service as any).admitDigitalTwinInstanceTask({twinId:a.id,claim:ca,agent});receipts.ingest(identity,{type:'message',conversationId:'room',messageId:'later',senderId:'member',text:'additional context'},'self',Date.now());const replay=await (service as any).admitDigitalTwinInstanceTask({twinId:a.id,claim:ca,agent});expect(replay.request.requestId).toBe(first.request.requestId);const second=await (service as any).admitDigitalTwinInstanceTask({twinId:b.id,claim:cb,agent});expect(first.request.requestId).not.toBe(second.request.requestId);expect(control.readRequest(identity.ownerAccountId,first.request.requestId).source.digitalTwin?.twinId).toBe(a.id);expect(control.readRequest(identity.ownerAccountId,second.request.requestId).source.digitalTwin?.twinId).toBe(b.id);const port=service.twinAdmissionPort(identity.ownerAccountId,{list:()=>[{ownerAccountId:identity.ownerAccountId,agentId:'agent',revision:1}]});expect(port.isCurrent!(first.request.requestId)).toBe(true);expect(port.isCurrent!(second.request.requestId)).toBe(true);const raw=new Database(join(path,'control/personal-tools.sqlite'));const source=control.readRequest(identity.ownerAccountId,second.request.requestId).source;raw.query('UPDATE personal_requests SET source_json=? WHERE request_id=?').run(JSON.stringify({...source,digitalTwin:{...source.digitalTwin,version:3}}),second.request.requestId);expect(port.isCurrent!(second.request.requestId)).toBe(false);raw.close();
+  const agent={ownerAccountId:identity.ownerAccountId,agentId:'agent',revision:1};const first=await (service as any).admitDigitalTwinInstanceTask({twinId:a.id,claim:ca,agent});
+  // Pre-batch releases persisted no batchMessageIds; replay must keep their original input.
+  const compatibilityDb=new Database(join(path,'control/personal-tools.sqlite')),compatibilitySource=control.readRequest(identity.ownerAccountId,first.request.requestId).source;
+  delete compatibilitySource.digitalTwin!.batchMessageIds;
+  compatibilityDb.query('UPDATE personal_requests SET source_json=? WHERE request_id=?').run(JSON.stringify(compatibilitySource),first.request.requestId);compatibilityDb.close();
+  receipts.ingest(identity,{type:'message',conversationId:'room',messageId:'later',senderId:'member',text:'additional context'},'self',Date.now());const replay=await (service as any).admitDigitalTwinInstanceTask({twinId:a.id,claim:ca,agent});expect(replay.request.requestId).toBe(first.request.requestId);const second=await (service as any).admitDigitalTwinInstanceTask({twinId:b.id,claim:cb,agent});expect(first.request.requestId).not.toBe(second.request.requestId);expect(control.readRequest(identity.ownerAccountId,first.request.requestId).source.digitalTwin?.twinId).toBe(a.id);expect(control.readRequest(identity.ownerAccountId,second.request.requestId).source.digitalTwin?.twinId).toBe(b.id);const port=service.twinAdmissionPort(identity.ownerAccountId,{list:()=>[{ownerAccountId:identity.ownerAccountId,agentId:'agent',revision:1}]});expect(port.isCurrent!(first.request.requestId)).toBe(true);expect(port.isCurrent!(second.request.requestId)).toBe(true);const raw=new Database(join(path,'control/personal-tools.sqlite'));const source=control.readRequest(identity.ownerAccountId,second.request.requestId).source;raw.query('UPDATE personal_requests SET source_json=? WHERE request_id=?').run(JSON.stringify({...source,digitalTwin:{...source.digitalTwin,version:3}}),second.request.requestId);expect(port.isCurrent!(second.request.requestId)).toBe(false);raw.close();
  }finally{service.close();control.close();removeBuiltinFixture(path);}
 });

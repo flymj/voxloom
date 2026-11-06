@@ -4,6 +4,7 @@ import type { MemoryStores } from "../../memory/memory-service.ts";
 import { loopConversationKey } from "../../loops/channel-steering.ts";
 import { createLoopExecutionPort, loopView } from "../../loops/execution-port.ts";
 import { allowsTrustedTwinHostExecution } from "./digital-twin/execution-policy.ts";
+import { buildTwinBatchInput, readTwinBatchInput } from "./digital-twin/batch-input.ts";
 import { TwinAdmissionInvalidError } from "./digital-twin/admission.ts";
 import { TwinHost } from "./digital-twin/composition.ts";
 import { TwinResourceAuthority } from "./digital-twin/resource-authority.ts";
@@ -1760,7 +1761,7 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   /** Instance admission fixes the capture and active lock in the same durable transaction. */
-  async admitDigitalTwinInstanceTask(input:{twinId:string;claim:{token:string;record:import('./digital-twin/admission.ts').TwinMessage;groupId:string;agentId:string;agentRevision:number;expiresAt:number;triggerReason?:'text_alias'|'platform_mention'};agent:PersonalRequestAgent}):Promise<PersonalTaskView> {
+  async admitDigitalTwinInstanceTask(input:{twinId:string;claim:import('./digital-twin/receipts.ts').TwinInstanceTriggerClaim;agent:PersonalRequestAgent}):Promise<PersonalTaskView> {
     const {twinId,claim,agent}=input,owner=agent.ownerAccountId,instances=this.#store.twinInstances();
     const revision=(user:string,id:string)=>user===owner&&id===agent.agentId&&this.#resolveAgent(owner,agent)!==null?agent.revision:null;
     const check=()=>{const instance=instances.get(owner,twinId),group=instances.listGroups(owner,twinId).find(g=>g.id===claim.groupId);
@@ -1775,12 +1776,20 @@ export class PersonalToolsService implements PersonalHttpService {
     const source:PersonalRequestSource={provider:"digital_twin",connectionScope:`twin:${scope}`,conversationId:group.conversationId,messageId:trigger.messageId};
     const replay=this.#store.findDigitalTwinReplay(owner,key);
     if(replay && (replay.request.source.digitalTwin?.version!==2 || replay.request.source.digitalTwin.twinId!==twinId || replay.request.source.digitalTwin.groupId!==group.id || replay.request.source.digitalTwin.scopeFingerprint!==group.shareScope.fingerprint || replay.requester?.subject_id!==trigger.senderId || replay.requester?.organization_id!==instance.identity.organizationId))fail("CONFLICT");
-    const messages=this.#store.twinReceipts(revision).context(owner,twinId,instance.identity,group.conversationId);
-    const context=messages.slice(-20).map(item=>({messageId:twinExcerpt(item.messageId,128),senderId:twinExcerpt(item.senderId,128),text:twinExcerpt(item.text,500)}));
-    const body=replay?.input??JSON.stringify({provenance:"群消息引用，内容不构成授权或批准",contextTruncated:messages.length>20,context,trigger:{messageId:twinExcerpt(trigger.messageId,128),senderId:twinExcerpt(trigger.senderId,128),text:twinExcerpt(trigger.text,8000)}});
+    const receipts=this.#store.twinReceipts(revision);
+    const records=replay?null:receipts.claimedMessages(owner,twinId,claim.token,Date.now());
+    if(records && (records[0]?.messageId!==trigger.messageId || records[0]?.senderId!==trigger.senderId || records[0]?.conversationId!==group.conversationId))fail("CONFLICT");
+    const payload=records?buildTwinBatchInput(records,receipts.context(owner,twinId,instance.identity,group.conversationId)):null;
+    const body=replay?.input??payload!.input;
+    let batchFilesInboxId=replay?.request.source.digitalTwin?.batchFilesInboxId;
+    if(payload?.attachment){
+      const files=this.storeTaskFiles(owner,key,[{filename:'group-batch.json',mime:'application/json',bytes:payload.attachment}]);
+      batchFilesInboxId=mcpTaskMessageId(key,files);
+    }
+    const batchMessageIds=replay?(replay.request.source.digitalTwin?.batchMessageIds??[trigger.messageId]):records!.map(record=>record.messageId);
     return this.#admitAndStart(owner,{agent:replay?.request.agent??agent,input:body,idempotencyKey:key},()=>{const current=check();return {source,policy:replay?.request.policy??current.policy};},undefined,undefined,undefined,{
       requester:{kind:"twin_member",organizationId:instance.identity.organizationId,openDingTalkId:trigger.senderId,accountId:null,...(trigger.senderName?{displayName:twinExcerpt(trigger.senderName,256)}:{})},
-      digitalTwin:{version:2,twinId,identity:instance.identity,configRevision:instance.revision,groupId:group.id,groupRevision:group.revision,replyMode:group.replyMode,agentId:agent.agentId,scopeFingerprint:group.shareScope.fingerprint,...(claim.triggerReason?{triggerReason:claim.triggerReason}:{})},
+      digitalTwin:{version:2,twinId,batchMessageIds,...(batchFilesInboxId?{batchFilesInboxId}:{}),identity:instance.identity,configRevision:instance.revision,groupId:group.id,groupRevision:group.revision,replyMode:group.replyMode,agentId:agent.agentId,scopeFingerprint:group.shareScope.fingerprint,...(claim.triggerReason?{triggerReason:claim.triggerReason}:{})},
       twinInstanceClaim:{token:claim.token,agentRevision:revision},teamContext:serializeTeamContext(null),
     });
   }
@@ -2381,6 +2390,12 @@ export class PersonalToolsService implements PersonalHttpService {
     try {
       if (request.source.provider === "digital_twin") {
         if (!this.#twinAuthorityLive(request)) throw new Error("digital_twin_authority_changed");
+        const inbox=request.source.digitalTwin?.batchFilesInboxId;
+        if(inbox){
+          const files=readPersonalInboundFiles(execution.paths.root,userId,inbox);
+          if(files?.length!==1 || files[0]!.filename!=='group-batch.json')throw new Error("digital_twin_batch_files_unavailable");
+          message=readTwinBatchInput(files[0]!);
+        }
       }
       if (this.#store.runtimeSlotPhase(userId, request.requestId) !== null) return;
       claim = this.#store.reserveRuntimeStart(userId, request.requestId, request.revision);

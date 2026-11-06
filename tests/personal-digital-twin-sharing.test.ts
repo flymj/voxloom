@@ -24,6 +24,32 @@ import { TwinDelivery, deliveryAuthorityFromAdmission } from "../src/accounts/pe
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
+test('fresh service resumes an admitted batch with its complete immutable attachment',async()=>{
+ const world=await sharedPluginWorld(cleanups),dispatches:Array<Parameters<PersonalExecutorLink['dispatchRun']>[0]>=[];
+ const link:PersonalExecutorLink={isLive:()=>true,dispatchRun:async args=>{dispatches.push(args);return {runRef:'ref',runtimeRunId:'rt',taskId:'execution'};},resumeRun:async()=>({runtimeRunId:'rt',taskId:'execution'}),runStatus:async()=>({status:'running'}),cancelRun:async()=>{},awaitRun:()=>new Promise(()=>{}),releaseRun:()=>{}};
+ const build=()=>new PersonalToolsService({platformRoot:world.root,isUserEnabled:id=>world.enabled.has(id),nativeCliOwner:()=>SOURCE,resolveAgent:()=>({revision:world.agent.revision,catalogRevision:1,actionIds:['dws.doc.search']}),execution:{paths:world.paths,loadAgent:(_paths,ref)=>world.registry.getAgent(ref.agentId),executor:{mode:'local',link:()=>link,boundaryVerified:()=>true}}});
+ const control=PersonalControlStore.open(world.root,{isUserEnabled:()=>true});cleanups.push(()=>control.close());
+ const dws=control.accounts(SOURCE).find(a=>a.provider==='dws')!,identity={ownerAccountId:SOURCE,organizationId:dws.identity!.organizationId!,subjectId:dws.identity!.subjectId,generation:dws.generation};
+ const instances=control.twinInstances(()=>true),created=instances.create(SOURCE,{name:'Batch',agentId:world.agent.agentId,identity,defaultAliases:['batch']});
+ const [candidate]=instances.saveCandidates(SOURCE,created.id,[{conversationId:'batch-room',name:'Room'}],1);const [selected]=instances.selectGroups(SOURCE,created.id,[candidate!.id],2);
+ const group=instances.updateGroupRouting(SOURCE,created.id,selected!.id,1,{enabled:true,hostExecutionAuthorized:true}),twin=instances.update(SOURCE,created.id,1,{enabled:true});
+ const receipts=control.twinReceipts(()=>world.agent.revision),text='@batch '+ '完整请求'.repeat(20000),now=Date.now();
+ receipts.ingest(identity,{type:'message',conversationId:'batch-room',messageId:'one',senderId:'member',text},'self',now-3000);
+ const claim=receipts.claimBatch(SOURCE,twin.id,now)!;
+ const {buildTwinBatchInput}=await import('../src/accounts/personal-tools/digital-twin/batch-input.ts'),{taskFilesIdentity}=await import('../src/accounts/personal-tools/task-files.ts');
+ const payload=buildTwinBatchInput(claim.records,[]),key='batch-crash-recovery',writer=build();
+ const files=writer.storeTaskFiles(SOURCE,key,[{filename:'group-batch.json',mime:'application/json',bytes:payload.attachment!}]);
+ const inbox=createHash('sha256').update(key).update('\0files\0').update(JSON.stringify(taskFilesIdentity(files))).digest('hex');
+ const request=control.admitRequest(SOURCE,{agent:{ownerAccountId:SOURCE,agentId:world.agent.agentId,revision:world.agent.revision},input:payload.input,idempotencyKey:key,policy:{revision:1,catalogRevision:1,actionIds:['dws.doc.search']},source:{provider:'digital_twin',connectionScope:'twin:'+createHash('sha256').update(JSON.stringify([twin.id,identity])).digest('hex'),conversationId:'batch-room',messageId:'one'}},undefined,{requester:{kind:'twin_member',organization_id:identity.organizationId,subject_id:'member'},digitalTwin:{version:2,twinId:twin.id,identity,configRevision:twin.revision,groupId:group.id,groupRevision:group.revision,replyMode:group.replyMode,agentId:world.agent.agentId,scopeFingerprint:group.shareScope.fingerprint,batchMessageIds:['one'],batchFilesInboxId:inbox},twinInstanceClaim:{token:claim.token,agentRevision:()=>world.agent.revision}});
+ expect(control.runtimeSlotPhase(SOURCE,request.requestId)).toBeNull();writer.close();
+ const service=build();cleanups.push(()=>service.close());service.executorCallbacks();
+ await service.twinAdmissionPort(SOURCE,{list:()=>[{ownerAccountId:SOURCE,agentId:world.agent.agentId,revision:world.agent.revision}]}).resume!(request.requestId);
+ await world.until(()=>dispatches.length===1);
+ expect(JSON.parse(dispatches[0]!.input.message as string).requests[0].text).toBe(text);
+ expect(dispatches[0]!.input.files).toBeUndefined();
+ await service.twinAdmissionPort(SOURCE,{list:()=>[]}).resume!(request.requestId);expect(dispatches).toHaveLength(1);
+});
+
 for (const tamper of [false, true]) test(tamper ? "changed shared skill prevents a completed twin result from sending" : "real completed twin run retains its result proof and approval across a service restart", async () => {
   const world=await sharedPluginWorld(cleanups),dispatches:Array<Parameters<PersonalExecutorLink["dispatchRun"]>[0]>=[];
   const skillSource = mkdtempSync(join(tmpdir(), "twin-completed-skill-")); cleanups.push(() => rmSync(skillSource, { recursive: true, force: true }));
