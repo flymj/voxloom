@@ -143,6 +143,9 @@ test("root composition refuses a controlled group trigger with an original-group
     expect((await f.call(f.a, base + "/config", "PATCH", { agentId: f.agent.agentId, enabled: true, expectedRevision: 1 })).status).toBe(200);
     let ready = false, tasks: unknown[] = [], drafts: Array<{ kind: string; status: string; text: string; groupName: string }> = [];
     for (let n = 0; n < 200 && (!ready || !drafts.length); n++) {
+      // Stream-only fixture: supply successful history coverage before batching.
+      const coverage=new Database(join(f.root,"control","personal-tools.sqlite"));
+      try{coverage.query("UPDATE twin_instance_catchup SET state='active',reason=NULL,through_ms=?").run(Date.now());}finally{coverage.close();}
       const status = await (await f.call(f.a, base + "/status")).json() as { state: string }; ready ||= status.state === "ready";
       tasks = await (await f.call(f.a, "personal-tasks")).json() as unknown[];
       drafts = await (await f.call(f.a, base + "/drafts")).json() as typeof drafts;
