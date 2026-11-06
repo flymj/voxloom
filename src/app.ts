@@ -122,7 +122,7 @@ export function trustedConsoleOrigin(value: string | undefined): string | undefi
 }
 
 export async function createAppStreamSendPort(options: {
-  adapter: Pick<ChannelRouter, "capabilities" | "startStream" | "updateStream" | "sendFinalized">;
+  adapter: Pick<ChannelRouter, "capabilities" | "startStream" | "updateStream" | "sendFinalized" | "sendPlain">;
   getConnection(connectionId: string): ChannelConnection | null;
   verdictPath: string;
 }) {
@@ -161,6 +161,7 @@ export async function createAppStreamSendPort(options: {
     startStream: (input: Parameters<StreamSendPort["startStream"]>[0]) => cached.startStream(input),
     updateStream: (input: Parameters<StreamSendPort["updateStream"]>[0]) => cached.updateStream(input),
     sendFinalized: (input: Parameters<StreamSendPort["sendFinalized"]>[0]) => cached.sendFinalized(input),
+    sendPlain: (...args: Parameters<NonNullable<StreamSendPort["sendPlain"]>>) => options.adapter.sendPlain(args[1], { format: "markdown", text: args[2] }),
   };
 }
 

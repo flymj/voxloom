@@ -169,6 +169,12 @@ export interface ChannelAdapter extends StreamedMessagePort {
   connect(connection: ChannelConnection): Promise<void>;
   disconnect(connectionId: string): Promise<void>;
   send(target: MessageTarget, message: OutboundMessage): Promise<SendReceipt>;
+  /**
+   * A plain conversation message that never becomes a card. Used for the tail
+   * of an answer the card cannot render and for a stream whose existing card
+   * can no longer be updated: creating another card would duplicate the task.
+   */
+  sendPlain?(target: MessageTarget, message: OutboundMessage): Promise<SendReceipt>;
   sendFinalized(input: FinalizedSend): Promise<SendReceipt>;
   health(connectionId: string): ChannelHealth;
   // Resolves an inbound attachment reference (for example a DingTalk
