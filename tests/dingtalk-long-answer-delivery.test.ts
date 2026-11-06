@@ -137,7 +137,7 @@ test("a long group answer keeps a key answer and one openable report link", asyn
     expect(card).toContain(`https://console.example.test/reports/${intakeId}?key=signed`);
     expect(card).toContain("以上为重点结论");
     expect(card).not.toContain("END");
-    expect(card.length).toBeLessThan(4000);
+    expect(card.length).toBeLessThan(1600);
     expect(api.updates.at(-1)).toMatchObject({ full: true, final: true });
     expect(api.plainMessages).toHaveLength(0);
     expect(ledger.streamRecord(intakeId)).toMatchObject({ ackedVersion: 2, fallbackState: "none", degraded: false });
@@ -159,7 +159,7 @@ test("a short answer that references an artifact adds an openable report link", 
   ledger.ensureStreamRecord({ streamId: intakeId, intakeId, targetKind: "conversation", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID,
     connectionId: "c", conversationId: "group", conversationKind: "group", recipient: null, mode: "streaming" });
   const pump = new StreamDeliveryPump({ ledger, log, now, consoleUrl: "https://console.example.test/",
-    artifactLinks: () => [{ label: "打开产物 report_torch211_v4.md", url: "https://console.example.test/artifacts/u/8373918d?key=signed" }],
+    artifactLinks: () => [{ label: "打开产物 report_torch211_v4.md", url: "https://console.example.test/artifacts/u/8373918d?key=signed", report: true }],
     send: {
       capabilities: id => ({ ...adapter.capabilities(id), isolatesStaleUpdates: false }),
       startStream: input => adapter.startStream(input), updateStream: input => adapter.updateStream(input), sendFinalized: input => adapter.sendFinalized(input),
@@ -170,7 +170,7 @@ test("a short answer that references an artifact adds an openable report link", 
     log.appendBatch(intakeId, userId, false, [{ source: { taskId: intakeId, runRound: 1, sourceSeq: 1 }, event: { kind: "body.commit", outputId: "draft", text: "Starting answer" } }]);
     ledger.publishStreamVersion(intakeId, 1, "draft");
     pump.start(); await tick();
-    const answer = "完整报告已登记为产物（revision `8373918d-5819-4739-9c62-edd661706701`）。见产物 `report_torch211_v4.md`。";
+    const answer = "结论：需要修复 A。\n\n" + "详细证据。".repeat(300) + "\nTAIL-MARKER\n\n完整报告已登记为产物（revision `8373918d-5819-4739-9c62-edd661706701`）。见产物 `report_torch211_v4.md`。";
     log.appendBatch(intakeId, userId, true, [
       { source: { taskId: intakeId, runRound: 1, sourceSeq: 2 }, event: { kind: "body.commit", outputId: "result", text: answer } },
       { source: { taskId: intakeId, runRound: 1, sourceSeq: 3 }, event: { kind: "terminal", code: "completed", resultOutputId: "result" } },
@@ -179,10 +179,13 @@ test("a short answer that references an artifact adds an openable report link", 
     await tick(); await tick(); await Bun.sleep(20);
     expect(api.createdCards).toHaveLength(1);
     const card = String(api.terminalPatches.at(-1)?.content ?? "");
-    expect(card).toContain(answer);
+    expect(card).toContain("结论：需要修复 A。");
+    expect(card).toContain("重点摘要，完整报告见下方产物");
     expect(card).toContain("产物报告");
     expect(card).toContain("打开产物 report_torch211_v4.md");
     expect(card).toContain("https://console.example.test/artifacts/u/8373918d?key=signed");
+    expect(card).not.toContain("TAIL-MARKER");
+    expect(card.length).toBeLessThan(1400);
     expect(api.plainMessages).toHaveLength(0);
   } finally { pump.stop(); await adapter.disconnect("c"); ledger.close(); rmSync(root, { recursive: true, force: true }); }
 });

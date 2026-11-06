@@ -227,14 +227,14 @@ export function createAppStreamDeliveryPump(options: Omit<StreamDeliveryPumpPort
       if (userId === null) return [];
       const key = reportSigningKey(options.dataRoot);
       const name = /`([^`\n]{1,120}\.(?:md|markdown|txt|csv|json))`/u.exec(body)?.[1] ?? null;
-      const links: Array<{ label: string; url: string }> = [];
+      const links: Array<{ label: string; url: string; report?: boolean }> = [];
       const seen = new Set<string>();
       for (const match of body.matchAll(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/giu)) {
         const revision = match[0].toLowerCase();
         if (seen.has(revision)) continue;
         seen.add(revision);
         if (!existsSync(join(options.dataRoot, "artifacts", userId, revision))) continue;
-        links.push({ label: name === null ? `打开产物报告（${revision.slice(0, 8)}）` : `打开产物 ${name}`, url: artifactUrl(options.consoleUrl, key, userId, revision) });
+        links.push({ label: name === null ? `打开产物报告（${revision.slice(0, 8)}）` : `打开产物 ${name}`, url: artifactUrl(options.consoleUrl, key, userId, revision), ...(name !== null && /\.(?:md|markdown|txt)$/iu.test(name) ? { report: true } : {}) });
         if (links.length >= 3) break;
       }
       return links;

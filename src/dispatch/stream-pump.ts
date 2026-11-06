@@ -114,7 +114,7 @@ export interface StreamDeliveryPumpPorts {
   /** Signed, directly openable report page for a task's full answer. */
   reportUrl?: (taskId: string) => string | null;
   /** Signed artifact reports referenced by the final answer. */
-  artifactLinks?: (streamId: string, body: string) => Array<{ label: string; url: string }>;
+  artifactLinks?: (streamId: string, body: string) => Array<{ label: string; url: string; report?: boolean }>;
   taskId?: (streamId: string) => string | null;
   trace?: (step: StreamTraceStep) => void;
   /**
@@ -754,19 +754,23 @@ export class StreamDeliveryPump {
         if (record.targetKind === "conversation" && final.length > GROUP_CARD_BODY_MAX_CHARS) {
           try { report = this.#reportUrl?.(taskId) ?? null; } catch { report = null; }
         }
+        // Artifact reports (for example a generated .md) are stored outside
+        // the answer body; link them so they open in the browser, not a download.
+        let links: Array<{ label: string; url: string; report?: boolean }> = [];
+        try { links = this.#artifactLinks?.(record.streamId, final) ?? []; } catch { links = []; }
+        const reportArtifact = links.some(link => link.report === true);
+        const keyAnswer = splitCardBody(final, GROUP_CARD_KEY_ANSWER_CHARS).head;
         let display: string;
         if (report !== null) {
-          const key = splitCardBody(final, GROUP_CARD_KEY_ANSWER_CHARS).head;
-          display = `${key}\n\n…（全文 ${final.length} 字，以上为重点结论）\n\n**[打开完整报告](${report})**`;
+          display = `${keyAnswer}\n\n…（全文 ${final.length} 字，以上为重点结论）\n\n**[打开完整报告](${report})**`;
+        } else if (reportArtifact && final.length > GROUP_CARD_KEY_ANSWER_CHARS) {
+          // A detailed report is linked, so the card only needs the key answer.
+          display = `${keyAnswer}\n\n…（重点摘要，完整报告见下方产物）`;
         } else {
           const { head, tail } = record.targetKind === "conversation" ? splitCardBody(final) : { head: final, tail: "" };
           display = tail === "" ? final : `${head}\n\n…（全文较长，后续内容见下方消息）`;
           if (tail !== "") this.#pendingAnswerMessages.set(record.streamId, tail);
         }
-        // Artifact reports (for example a generated .md) are stored outside
-        // the answer body; link them so they open in the browser, not a download.
-        let links: Array<{ label: string; url: string }> = [];
-        try { links = this.#artifactLinks?.(record.streamId, final) ?? []; } catch { links = []; }
         if (links.length > 0) display += `\n\n**产物报告：**\n${links.map(link => `- [${link.label}](${link.url})`).join("\n")}`;
         committed.push(display);
       }
