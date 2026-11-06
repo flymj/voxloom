@@ -527,6 +527,8 @@ export interface PrivateTaskStreamSendPort {
   startStream(input: StreamStart): Promise<void>;
   updateStream(input: StreamUpdate): Promise<void>;
   sendFinalized(input: FinalizedSend): Promise<SendReceipt>;
+  /** Plain markdown message for answer content the card cannot render. */
+  sendPlain?(streamId: string, target: MessageTarget, text: string): Promise<SendReceipt>;
 }
 
 /** A stream answer that failed with a whitelisted code; `send_failed` is the generic, retryable bucket. */

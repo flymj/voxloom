@@ -32,7 +32,7 @@ test("production async and sync capability ports bind isolation to the actual co
   ]);
   const port = await app.createAppStreamSendPort({
     verdictPath, getConnection: id => connections.get(id) ?? null,
-    adapter: { capabilities: () => ({...caps,structuredProgress:true}), startStream: async () => {}, updateStream: async () => {}, sendFinalized: async () => ({ providerMessageId: "result", mode: "proactive" as const }) },
+    adapter: { capabilities: () => ({...caps,structuredProgress:true}), startStream: async () => {}, updateStream: async () => {}, sendFinalized: async () => ({ providerMessageId: "result", mode: "proactive" as const }), sendPlain: async () => ({ providerMessageId: "plain", mode: "proactive" as const }) },
   });
   await port.prefetch(["verified", "other"]);
   expect(port.capabilities("verified").isolatesStaleUpdates).toBe(true);
