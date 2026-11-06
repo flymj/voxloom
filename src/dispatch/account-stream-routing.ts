@@ -25,5 +25,10 @@ export function createAccountStreamSendPort(options: {
       const streamId = input.idempotencyKey.slice(0, -':finalized'.length);
       return (await route(streamId, input.target.connectionId)).sendFinalized(input);
     },
+    sendFile: async (streamId, input) => {
+      const port = await route(streamId, input.target.connectionId);
+      if (port.sendFile === undefined) throw new Error('answer_file_unavailable');
+      return port.sendFile(streamId, input);
+    },
   };
 }
