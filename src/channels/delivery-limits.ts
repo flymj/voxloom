@@ -4,6 +4,8 @@
  * Keep headroom so the card always ends at a readable point.
  */
 export const GROUP_CARD_BODY_MAX_CHARS = 10_000;
+/** Key answer shown in the card when the full report opens from a signed link. */
+export const GROUP_CARD_KEY_ANSWER_CHARS = 2_500;
 /**
  * Robot markdown messages are bounded (msgParam ≤ 15000 bytes, markdown often
  * recommended ≤ 5000 chars). Stay well below and split on line boundaries.

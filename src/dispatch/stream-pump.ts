@@ -25,7 +25,7 @@ import type {
 import { replyPathPolicy } from "../presentation/public-path-policy.ts";
 import { channelDeliveryCode } from "./private-task-delivery.ts";
 import { CHANNEL_OUTBOX_BODY_MAX_CHARS } from "../accounts/personal-tools/channel-ledger.ts";
-import { ANSWER_MESSAGE_CHARS, splitAnswerMessages, splitCardBody } from "../channels/delivery-limits.ts";
+import { ANSWER_MESSAGE_CHARS, GROUP_CARD_BODY_MAX_CHARS, GROUP_CARD_KEY_ANSWER_CHARS, splitAnswerMessages, splitCardBody } from "../channels/delivery-limits.ts";
 
 export const PROGRESS_UNAVAILABLE_TEXT = "进度暂不可用，任务状态与结果仍会送达。";
 
@@ -111,6 +111,8 @@ export interface StreamDeliveryPumpPorts {
   updateTimeoutMs?: number;
   consoleUrl?: string;
   taskUrl?: (streamId: string) => string;
+  /** Signed, directly openable report page for a task's full answer. */
+  reportUrl?: (taskId: string) => string | null;
   taskId?: (streamId: string) => string | null;
   trace?: (step: StreamTraceStep) => void;
   /**
@@ -165,6 +167,7 @@ export class StreamDeliveryPump {
   readonly #updateTimeoutMs: number;
   readonly #consoleUrl: string;
   readonly #taskUrl: ((streamId: string) => string) | undefined;
+  readonly #reportUrl: ((taskId: string) => string | null) | undefined;
   readonly #taskId: StreamDeliveryPumpPorts["taskId"];
   readonly #tracePort: ((step: StreamTraceStep) => void) | undefined;
   readonly #preview: ((record: StreamRecordView) => boolean) | undefined;
@@ -200,6 +203,7 @@ export class StreamDeliveryPump {
     this.#updateTimeoutMs = ports.updateTimeoutMs ?? DEFAULT_UPDATE_TIMEOUT_MS;
     this.#consoleUrl = ports.consoleUrl ?? "/";
     this.#taskUrl = ports.taskUrl;
+    this.#reportUrl = ports.reportUrl;
     this.#taskId = ports.taskId;
     this.#tracePort = ports.trace;
     this.#preview = ports.preview;
@@ -737,12 +741,23 @@ export class StreamDeliveryPump {
       if (record.conversationKind === "group" && page.events.some(e => e.event.kind === "terminal")) question = null;
       const final = this.#cardFinalBody(record);
       if (final !== null && final.trim() !== "") {
-        // The card client renders a bounded body. Keep the card inside that
-        // bound and deliver the tail as plain messages in the same
-        // conversation; never replace the answer with a file or a new card.
-        const { head, tail } = record.targetKind === "conversation" ? splitCardBody(final) : { head: final, tail: "" };
-        committed.push(tail === "" ? final : `${head}\n\n…（全文较长，后续内容见下方消息）`);
-        if (tail !== "") this.#pendingAnswerMessages.set(record.streamId, tail);
+        // The card client renders a bounded body. If a signed report page is
+        // available, keep a readable key answer in the card and link the full
+        // report (opens in the browser, no download). Otherwise keep the body
+        // inside the render bound and continue the tail as plain messages.
+        const taskId = this.#taskId?.(record.streamId) ?? record.intakeId;
+        let report: string | null = null;
+        if (record.targetKind === "conversation" && final.length > GROUP_CARD_BODY_MAX_CHARS) {
+          try { report = this.#reportUrl?.(taskId) ?? null; } catch { report = null; }
+        }
+        if (report !== null) {
+          const key = splitCardBody(final, GROUP_CARD_KEY_ANSWER_CHARS).head;
+          committed.push(`${key}\n\n…（全文 ${final.length} 字，以上为重点结论）\n\n**[打开完整报告](${report})**`);
+        } else {
+          const { head, tail } = record.targetKind === "conversation" ? splitCardBody(final) : { head: final, tail: "" };
+          committed.push(tail === "" ? final : `${head}\n\n…（全文较长，后续内容见下方消息）`);
+          if (tail !== "") this.#pendingAnswerMessages.set(record.streamId, tail);
+        }
       }
     } else {
       for (const logged of page.events) {
