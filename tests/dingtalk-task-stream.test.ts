@@ -75,13 +75,16 @@ test("a growing group answer crosses the verified limit with append updates and 
     expect(api.updates.map(({ content, full, final }) => ({ content, full, final }))).toEqual([
       { content: "abcdefghij", full: false, final: false },
       { content: "klmnopqrst", full: false, final: false },
-      { content: "uvwxyz012345", full: false, final: false },
-      { content: "6789", full: false, final: true },
-      { content: "6789", full: false, final: true },
+      { content: "abcdefghijkl", full: true, final: false },
+      { content: "mnopqrstuvwx", full: false, final: false },
+      { content: "yz0123456789", full: false, final: true },
+      { content: "yz0123456789", full: false, final: true },
     ]);
     expect(api.updates[2]!.operationId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-8[0-9a-f]{3}-[0-9a-f]{12}$/u);
     expect(api.updates[2]!.operationId).not.toBe(api.updates[3]!.operationId);
-    expect(api.updates[3]!.operationId).toBe(api.updates[4]!.operationId);
+    expect(api.updates[3]!.operationId).not.toBe(api.updates[4]!.operationId);
+    expect(api.updates[4]!.operationId).toBe(api.updates[5]!.operationId);
+    expect(api.terminalPatches.at(-1)).toMatchObject({ content: answer, flowStatus: "3" });
   } finally { await adapter.disconnect("c"); }
 });
 
@@ -117,13 +120,14 @@ test("DingTalk streaming request carries the full long answer on the same group 
     for (const final of [false, true]) await adapter.updateStream({ connectionId: "c", streamId: "long", operationId: `long-${final}`, contentKey: "content", content: answer, full: true, final, error: false });
     expect(api.createdCards).toHaveLength(1);
     expect(api.createdCards[0]?.space).toBe("dtv1.card//IM_GROUP.cv");
-    expect(api.updates.map(update => update.content)).toEqual([answer, ""]);
+    expect(api.updates.map(update => update.content)).toEqual([answer, answer]);
+    expect(api.terminalPatches.at(-1)?.content).toBe(answer);
     expect(api.updates.at(-1)?.final).toBe(true);
   } finally { await adapter.disconnect("c"); }
 });
 
 
-test("task snapshots append new progress, replace only a rolling window, and finalize without replay", async () => {
+test("task snapshots append live progress and finalize with the complete answer",  async () => {
   const { adapter, api } = dingtalkTaskCardAdapter();
   const start = { target: { connectionId: "c", conversationId: "cv", inboundTransportEventId: "l", conversationKind: "group" as const, senderId: "u1", replyToMessageId: null }, streamId: "rolling", templateId: "tpl", contentKey: "content", content: "思考中\n\n进展\n- 第1条", title: "思考中", feedbackEnabled: false };
   const update = (content: string, operationId: string, final = false) => adapter.updateStream({ connectionId: "c", streamId: "rolling", operationId, contentKey: "content", content, full: true, final, error: false });
@@ -142,9 +146,9 @@ test("task snapshots append new progress, replace only a rolling window, and fin
       {content:"思考中\n\n进展\n- 第2条\n- 第3条\n- 第4条\n- 第5条\n- 第6条",full:true,final:false},
       {content:"最终结论",full:true,final:false},
       {content:"：适用",full:false,final:false},
-      {content:"",full:false,final:true},
+      {content:"最终结论：适用",full:true,final:true},
     ]);
-    expect(api.terminalPatches.at(-1)?.content).toBeUndefined();
+    expect(api.terminalPatches.at(-1)?.content).toBe("最终结论：适用");
     expect(api.terminalPatches.at(-1)?.flowStatus).toBe("3");
   } finally { await adapter.disconnect("c"); }
 });
@@ -179,13 +183,13 @@ test("throttled snapshot updates append all coalesced entries before final metad
     expect(api.updates.map(({content,full,final}) => ({content,full,final}))).toEqual([
       {content:"二",full:false,final:false},
       {content:"三四",full:false,final:false},
-      {content:"",full:false,final:true},
+      {content:"一二三四",full:true,final:true},
     ]);
   } finally { await adapter.disconnect("c"); }
 });
 
 
-test("a metadata failure retries the identical terminal delta and never replays the answer", async () => {
+test("a metadata failure retries the identical full terminal snapshot",  async () => {
   const { adapter, api } = dingtalkTaskCardAdapter();
   const final = { connectionId: "c", streamId: "metadata-retry", operationId: "final", contentKey: "content", content: "结论：适用", full: true, final: true, error: false };
   try {
@@ -194,11 +198,12 @@ test("a metadata failure retries the identical terminal delta and never replays 
     await expect(adapter.updateStream(final)).rejects.toThrow();
     await adapter.updateStream(final);
     expect(api.updates.map(({content,full,final}) => ({content,full,final}))).toEqual([
-      {content:"",full:false,final:true},
-      {content:"",full:false,final:true},
+      {content:final.content,full:true,final:true},
+      {content:final.content,full:true,final:true},
     ]);
+    expect(api.updates[0]!.operationId).toBe(api.updates[1]!.operationId);
     expect(api.terminalPatches).toHaveLength(2);
-    expect(api.terminalPatches.every(patch => patch.content === undefined && patch.flowStatus === "3")).toBe(true);
+    expect(api.terminalPatches.every(patch => patch.content === final.content && patch.flowStatus === "3")).toBe(true);
   } finally { await adapter.disconnect("c"); }
 });
 
@@ -227,8 +232,7 @@ test("a waiting question finalizes its card segment with waiting metadata", asyn
   try {
     await adapter.startStream({ target: { connectionId: "c", conversationId: "cv", inboundTransportEventId: "l", conversationKind: "group", senderId: "u1", replyToMessageId: null }, streamId: "waiting-question", templateId: "tpl", contentKey: "content", content: "确认创建？", title: "等你回复", feedbackEnabled: false, waitingForInput: true });
     await adapter.updateStream({ connectionId: "c", streamId: "waiting-question", operationId: "question-final", contentKey: "content", content: "确认创建？", full: true, final: true, error: false, waitingForInput: true });
-    expect(api.terminalPatches.at(-1)).toMatchObject({ title: "等你回复", flowStatus: "3" });
-    expect(api.terminalPatches.at(-1)?.content).toBeUndefined();
+    expect(api.terminalPatches.at(-1)).toMatchObject({ title: "等你回复", flowStatus: "3", content: "确认创建？" });
   } finally { await adapter.disconnect("c"); }
 });
 
@@ -265,7 +269,8 @@ test("native progress-only rolling updates never replay the streaming answer bod
     now += 1000;
     await adapter.updateStream({connectionId:"c",streamId:"rows",operationId:"answer",contentKey:"content",content:"最终答复",progress:["二","三","四","五","六"],full:true,final:false,error:false});
     await adapter.updateStream({connectionId:"c",streamId:"rows",operationId:"end",contentKey:"content",content:"最终答复",progress:[],full:true,final:true,error:false});
-    expect(api.updates.map(x=>({content:x.content,full:x.full,final:x.final}))).toEqual([{content:"最终答复",full:false,final:false},{content:"",full:false,final:true}]);
+    expect(api.updates.map(x=>({content:x.content,full:x.full,final:x.final}))).toEqual([{content:"最终答复",full:false,final:false},{content:"最终答复",full:true,final:true}]);
+    expect(api.terminalPatches.at(-1)?.content).toBe("最终答复");
   } finally {await adapter.disconnect("c");}
 });
 
@@ -279,6 +284,55 @@ test.each(["", "private answer"])("revoked delivery never patches native progres
   await expect(adapter.updateStream({connectionId:"c",streamId:"fenced",operationId:"blocked",contentKey:"content",content,progress:["private progress"],full:true,final:false,error:false})).rejects.toThrow();
   expect(api.terminalPatches).toHaveLength(0);expect(api.updates).toHaveLength(0);
  }finally{await adapter.disconnect("c");}
+});
+
+test.each([1198, 1255, 2169, 4096, 8192, 16384])("a delayed terminal persists the full %d-character answer and history link", async length => {
+  const { adapter, api } = dingtalkTaskCardAdapter({ taskCardVerdict: { ...verdict, maxUpdateChars: 32768, structuredProgress: true } });
+  const table = "## Evidence\n\n| Check | Result |\n|---|---|\n| body | retained |\n\n";
+  const answer = table + "文".repeat(length - table.length);
+  const history = "\n\n[查看完整执行过程](https://console.example.test/#tasks/task)";
+  const update = (content: string, final: boolean) => adapter.updateStream({ connectionId: "c", streamId: "delayed-terminal", operationId: final ? "terminal" : "body", contentKey: "content", content, full: true, final, error: false, progress: [] });
+  try {
+    await adapter.startStream({ target: { connectionId: "c", conversationId: "cv", inboundTransportEventId: "intake", conversationKind: "group", senderId: "u1", replyToMessageId: null }, streamId: "delayed-terminal", templateId: "tpl", contentKey: "content", content: "思考中", title: "思考中", feedbackEnabled: false, progress: [] });
+    await update(answer, false);
+    await update(answer + history, true);
+    expect(api.createdCards).toHaveLength(1);
+    // Assert the actual HTTP bodies produced by the real OpenAPI implementation,
+    // not a simulated renderer that assumes all append requests are accumulated.
+    expect(api.updates.at(-1)).toMatchObject({ content: answer + history, full: true, final: true });
+    expect(api.terminalPatches.at(-1)).toMatchObject({ content: answer + history, flowStatus: "3" });
+    const updateCount = api.updates.length, patchCount = api.terminalPatches.length;
+    // A completed operation is a local idempotent no-op, not a network retry.
+    await update(answer + history, true);
+    expect(api.updates).toHaveLength(updateCount);
+    expect(api.terminalPatches).toHaveLength(patchCount);
+    expect(api.terminalPatches.at(-1)?.content).toBe(answer + history);
+  } finally { await adapter.disconnect("c"); }
+});
+
+test.each([16384, 40000])("chunked %d-character terminal propagates metadata rejection and retries the same final request", async length => {
+  const { adapter, api } = dingtalkTaskCardAdapter({ taskCardVerdict: { ...verdict, maxUpdateChars: 3000 } });
+  const answer = "文".repeat(length);
+  const history = "\n\n[查看完整执行过程](https://console.example.test/#tasks/task)";
+  const snapshot = answer + history;
+  const terminal = { connectionId: "c", streamId: "chunked-final", operationId: "final", contentKey: "content", content: snapshot, full: true, final: true, error: false };
+  try {
+    await adapter.startStream({ target: { connectionId: "c", conversationId: "cv", inboundTransportEventId: "intake", conversationKind: "group", senderId: "u1", replyToMessageId: null }, streamId: "chunked-final", templateId: "tpl", contentKey: "content", content: "思考中", title: "思考中", feedbackEnabled: false });
+    await adapter.updateStream({ ...terminal, operationId: "body", content: answer, final: false });
+    api.failNextFinalizePatch = true;
+    const before = api.updates.length;
+    await expect(adapter.updateStream(terminal)).rejects.toThrow("terminal metadata failed");
+    const firstAttempt = api.updates.slice(before), rejectedFinal = firstAttempt.at(-1)!;
+    expect(firstAttempt[0]?.full).toBe(true);
+    expect(firstAttempt.every(chunk => chunk.content.length <= 3000)).toBe(true);
+    expect(firstAttempt.map(chunk => chunk.content).join("")).toBe(snapshot);
+    expect(api.terminalPatches.at(-1)?.content).toBe(snapshot);
+    const failedCount = api.updates.length;
+    await adapter.updateStream(terminal);
+    expect(api.updates).toHaveLength(failedCount + 1);
+    expect(api.updates.at(-1)).toEqual(rejectedFinal);
+    expect(api.terminalPatches.at(-1)).toMatchObject({ content: snapshot, flowStatus: "3" });
+  } finally { await adapter.disconnect("c"); }
 });
 
 test("terminal update clears previously acknowledged native rows without relying on current capability",async()=>{
