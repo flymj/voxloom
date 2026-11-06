@@ -119,10 +119,10 @@ test("group settings expose the owner self-trigger opt-in and send it on save", 
   expect(saved?.options?.body).toMatchObject({ expectedRevision: 1, selfTriggerEnabled: true });
   h.dispose();
 });
-test('local subscription readiness does not claim cloud delivery and opted-in groups show catchup progress',async()=>{
+test('local subscription readiness does not claim cloud delivery and group catchup remains visible with self triggering disabled',async()=>{
  const id='aaaaaaaa-1111-4111-8111-111111111111';const h=await featureHarness('./features/personal-account/digital-twin.ts','createDigitalTwin',async path=>{
- if(path==='/api/auth/v1/agents'||path===base+'/drafts')return[];if(path===base+'/config')return{agentId:'own',enabled:true,revision:1};if(path===base+'/groups')return[{id,name:'团队',enabled:true,replyMode:'approval',hostExecutionAuthorized:true,selfTriggerEnabled:true,triggerAliases:[],revision:1,share:{skills:[],plugins:[],mcp:[]}}];if(path===base+'/status')return{state:'ready',reason:null,coverage:'uncertain',history:[],resourceIssues:[],catchup:[{groupId:id,state:'active',reason:null,through:1793420000000}],lastEventAt:null};throw Error('unexpected');});
- await h.page.refresh();await flush();expect(h.page.node.textContent).toContain('本地订阅就绪');h.button('日志与诊断').click();expect(h.page.node.textContent).toContain('云端消息投递尚未确认');expect(h.page.node.textContent).toContain('补收水位');h.button('运行配置').click();expect(h.page.node.textContent).toContain('开启后每30秒检查本群的本人新消息；关闭即停止');h.dispose();
+ if(path==='/api/auth/v1/agents'||path===base+'/drafts')return[];if(path===base+'/config')return{agentId:'own',enabled:true,revision:1};if(path===base+'/groups')return[{id,name:'团队',enabled:true,replyMode:'approval',hostExecutionAuthorized:true,selfTriggerEnabled:false,triggerAliases:[],revision:1,share:{skills:[],plugins:[],mcp:[]}}];if(path===base+'/status')return{state:'ready',reason:null,coverage:'uncertain',history:[],resourceIssues:[],catchup:[{groupId:id,state:'active',reason:null,through:1793420000000}],lastEventAt:null};throw Error('unexpected');});
+ await h.page.refresh();await flush();expect(h.page.node.textContent).toContain('本地订阅就绪');h.button('日志与诊断').click();expect(h.page.node.textContent).toContain('云端消息投递尚未确认');expect(h.page.node.textContent).toContain('补收水位');h.button('运行配置').click();expect(h.page.node.textContent).toContain('群内全部成员文本每30秒补收；此开关仅控制本人带触发名的消息是否执行，不影响其他成员');h.dispose();
 });
 test('multiline delivered drafts do not invalidate real catchup status',async()=>{
  const id='aaaaaaaa-1111-4111-8111-111111111111';const h=await featureHarness('./features/personal-account/digital-twin.ts','createDigitalTwin',async path=>{
