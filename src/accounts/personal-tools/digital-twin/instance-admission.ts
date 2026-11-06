@@ -15,7 +15,7 @@ export interface TwinInstanceAdmissionPort {
   * effect may start before that commit. The consumer must not mark it again. */
  admit(input:TwinInstanceAdmissionInput):Promise<{taskId:string}>;
 }
-export type TwinInstanceQueuePort=Pick<TwinReceipts,'claimNext'|'context'|'releaseClaim'|'complete'>;
+export type TwinInstanceQueuePort=Pick<TwinReceipts,'claimNext'|'context'|'releaseClaim'|'complete'> & Partial<Pick<TwinReceipts,'claimBatch'>>;
 export interface TwinInstanceAcceptedTask {
  twinId:string;conversationId:string;messageId:string;senderId:string;taskId:string;
 }
@@ -26,7 +26,7 @@ export class TwinInstanceTriggerConsumer {
  private stopping=false;
  private readonly inFlight=new Set<Promise<unknown>>();
  private readonly identity:TwinIdentity;
- constructor(private readonly owner:string,private readonly twinId:string,identity:TwinIdentity,private readonly queue:TwinInstanceQueuePort,private readonly admission:TwinInstanceAdmissionPort,private readonly clock:()=>number=Date.now){
+ constructor(private readonly owner:string,private readonly twinId:string,identity:TwinIdentity,private readonly queue:TwinInstanceQueuePort,private readonly admission:TwinInstanceAdmissionPort,private readonly clock:()=>number=Date.now,private readonly options:{batch?:boolean}={}){
   if(identity.ownerAccountId!==owner)throw Error('twin_consumer_identity_mismatch');
   this.identity=Object.freeze({...identity});
  }
@@ -39,7 +39,8 @@ export class TwinInstanceTriggerConsumer {
  }
  async consumeNext():Promise<TwinInstanceAcceptedTask|null>{
   return this.run(async()=>{
-   const claim=this.queue.claimNext(this.owner,this.twinId,this.clock());
+   if(this.options.batch && !this.queue.claimBatch)throw Error('twin_batch_queue_unavailable');
+   const claim=this.options.batch?this.queue.claimBatch!(this.owner,this.twinId,this.clock()):this.queue.claimNext(this.owner,this.twinId,this.clock());
    if(!claim)return null;
    try{
     const context=this.queue.context(this.owner,this.twinId,this.identity,claim.record.conversationId);

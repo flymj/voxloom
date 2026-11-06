@@ -136,9 +136,16 @@ test.each([
       expect((await f.call(f.b, base + "/config", "PATCH", { agentId: f.agent2.agentId, enabled: true, expectedRevision: 1 })).status).toBe(200);
     }
     expect((await f.call(f.a, base + "/config", "PATCH", { agentId: f.agent.agentId, enabled: true, expectedRevision: 1 })).status).toBe(200);
+    // This controlled stream fixture does not implement history. Supply its completed
+    // coverage fact; real history completeness/authority are exercised in catchup tests.
+    const advanceHistoryCoverage=()=>{
+      const coverage=new Database(join(f!.root,"control","personal-tools.sqlite"));
+      try{coverage.query("UPDATE twin_instance_catchup SET state='active',reason=NULL,through_ms=?").run(Date.now());}finally{coverage.close();}
+    };
     let ready = false, tasks: unknown[] = [];
     const preAdmission = change === "before" || change === "busy_before";
     for (let n = 0; n < 200 && (!ready || (!preAdmission && !tasks.length)); n++) {
+      advanceHistoryCoverage();
       const status = await (await f.call(f.a, base + "/status")).json() as { state: string }; ready ||= status.state === "ready";
       tasks = await (await f.call(f.a, "personal-tasks")).json() as unknown[];
       if (!ready || (!preAdmission && !tasks.length)) await Bun.sleep(50);
@@ -166,6 +173,7 @@ test.each([
     }
     let drafts: Array<{ id: string; revision: number; digest: string; status: string; text: string; kind: string; taskId: string | null }> = [];
     for (let n = 0; n < 400 && !drafts.length; n++) {
+      advanceHistoryCoverage();
       drafts = await (await f.call(f.a, base + "/drafts")).json() as typeof drafts;
       if (!drafts.length) await Bun.sleep(50);
     }
