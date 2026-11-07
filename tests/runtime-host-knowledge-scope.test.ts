@@ -196,6 +196,7 @@ test.each([false, true])("streamed generic reply negotiates final delivery only 
   const result = await f.host.run(f.input({ knowloomKbs: [] }), { onOutput: async event => { if (event.kind === "delta") output.push(event.delta); } });
   const submission = f.calls.find(call => call.method === "runtime.coding.submit_run")!;
   expect((submission.params.negotiated_protocol_capabilities as string[]).includes("runtime.irrevocable-final-delivery.v1")).toBe(!legacy);
+  expect(submission.params.final_delivery_policy).toBe(legacy ? undefined : "irrevocable_v1");
   expect(result.status).toBe("completed");
   expect(output.join("")).toBe(legacy ? "Checked task answer." : "最终交付正文。");
   expect(f.requests.filter(request => request.purpose === "final_delivery")).toHaveLength(legacy ? 0 : 1);
