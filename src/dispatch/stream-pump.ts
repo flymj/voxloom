@@ -800,8 +800,11 @@ export class StreamDeliveryPump {
     }
     if (claim.terminal) {
       if (record.conversationKind === "group" && page.events.some(e => e.event.kind === "terminal")) question = null;
-      const final = this.#cardFinalBody(record);
-      if (final !== null && final.trim() !== "") {
+      const rawFinal = this.#cardFinalBody(record);
+      if (rawFinal !== null && rawFinal.trim() !== "") {
+        // Sanitize before splitting: a credential label can end in the card
+        // while its value starts the continuation and loses its redaction context.
+        const final = replyPathPolicy().sanitize(rawFinal);
         // The card client renders a bounded body. If a signed report page is
         // available, keep a readable key answer in the card and link the full
         // report (opens in the browser, no download). Otherwise keep the body
@@ -814,7 +817,7 @@ export class StreamDeliveryPump {
         // Artifact reports (for example a generated .md) are stored outside
         // the answer body; link them so they open in the browser, not a download.
         let links: Array<{ label: string; url: string; report?: boolean }> = [];
-        try { links = this.#artifactLinks?.(record.streamId, final) ?? []; } catch { links = []; }
+        try { links = this.#artifactLinks?.(record.streamId, rawFinal) ?? []; } catch { links = []; }
         const reportArtifact = links.some(link => link.report === true);
         const keyAnswer = splitCardBody(final, GROUP_CARD_KEY_ANSWER_CHARS).head;
         let display: string;
@@ -826,7 +829,7 @@ export class StreamDeliveryPump {
         } else {
           const { head, tail } = record.targetKind === "conversation" ? splitCardBody(final) : { head: final, tail: "" };
           display = tail === "" ? final : `${head}\n\n…（全文较长，后续内容见下方消息）`;
-          if (tail !== "" && allowsCommitted) this.#pendingAnswerMessages.set(record.streamId, replyPathPolicy().sanitize(tail));
+          if (tail !== "" && allowsCommitted) this.#pendingAnswerMessages.set(record.streamId, tail);
         }
         if (links.length > 0) display += `\n\n**产物报告：**\n${links.map(link => `- [${link.label}](${link.url})`).join("\n")}`;
         committed.push(record.conversationKind === "group" ? cardSafeMarkdown(display) : display);

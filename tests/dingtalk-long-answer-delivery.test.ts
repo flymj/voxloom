@@ -49,7 +49,7 @@ test.each([0, 2000])("a shared group answer exceeding 3000 characters finishes t
   } finally { pump.stop(); await adapter.disconnect("c"); ledger.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
-test.each([false, true])("a group answer above the card client limit keeps one card and sends a safe tail (sensitive suffix: %s)", async (sensitiveSuffix) => {
+test.each(["none", "suffix", "split-boundary"] as const)("a group answer above the card client limit keeps one card and sends a safe tail (credential: %s)", async (credential) => {
   const root = mkdtempSync(join(tmpdir(), "vox-long-group-file-"));
   const ledger = ChannelTaskLedger.open(root), log = new RunEventLog(root);
   let time = 1000;
@@ -74,7 +74,10 @@ test.each([false, true])("a group answer above the card client limit keeps one c
     ledger.publishStreamVersion(intakeId, 1, "draft");
     pump.start(); await tick();
     const publicAnswer = "BEGIN\n" + "文".repeat(16385 - "BEGIN\n".length - "END".length) + "END";
-    const answer = publicAnswer + (sensitiveSuffix ? "\nAuthorization: Bearer abcdefghijklmnop" : "");
+    const credentialLabel = " Authorization: Bearer ";
+    const answer = credential === "split-boundary"
+      ? "BEGIN\n" + "文".repeat(10000 - "BEGIN\n".length - credentialLabel.length) + credentialLabel + "abcdefghijklmnop\n" + " 文".repeat(4000) + "END"
+      : publicAnswer + (credential === "suffix" ? "\nAuthorization: Bearer abcdefghijklmnop" : "");
     expect(publicAnswer.length).toBe(16385);
     log.appendBatch(intakeId, userId, true, [
       { source: { taskId: intakeId, runRound: 1, sourceSeq: 2 }, event: { kind: "body.commit", outputId: "result", text: answer } },
@@ -84,16 +87,16 @@ test.each([false, true])("a group answer above the card client limit keeps one c
     await tick(); await tick(); await Bun.sleep(20);
     expect(api.createdCards).toHaveLength(1);
     const card = String(api.terminalPatches.at(-1)?.content ?? "");
+    const tail = api.plainMessages.map(message => message.text).join("\n");
+    expect(tail.includes("abcdefghijklmnop")).toBe(false);
     expect(card).toContain("BEGIN");
-    expect(card).toContain("后续内容见下方消息");
+    if (credential !== "split-boundary") expect(card).toContain("后续内容见下方消息");
     expect(card).not.toContain("END");
     expect(card.length).toBeLessThan(11_000);
     expect(card).toContain("[查看完整执行过程]");
     expect(api.updates.at(-1)).toMatchObject({ full: true, final: true });
-    const tail = api.plainMessages.map(message => message.text).join("\n");
     expect(tail).toContain("（接上文");
     expect(tail).toContain("END");
-    expect(tail.includes("abcdefghijklmnop")).toBe(false);
     expect(api.plainMessages.every(message => message.msgKey === "sampleMarkdown")).toBe(true);
     expect(ledger.streamRecord(intakeId)).toMatchObject({ ackedVersion: 2, fallbackState: "none", degraded: false });
   } finally { pump.stop(); await adapter.disconnect("c"); ledger.close(); rmSync(root, { recursive: true, force: true }); }
