@@ -144,7 +144,7 @@ function deliveryFor(f: ReturnType<typeof fixture>, admitted: NonNullable<Awaite
   return delivery(f, admitted, resultText, ownerStatus);
 }
 
-test("PersonalToolsService admits monitor claims with trusted authority", async () => {
+test("PersonalToolsService admits alias and monitor claims with isolated trusted authority", async () => {
   const cleanups: Array<() => void | Promise<void>> = [];
   try {
     const world = await sharedPluginWorld(cleanups), control = PersonalControlStore.open(world.root, { isUserEnabled: () => true });
@@ -157,20 +157,49 @@ test("PersonalToolsService admits monitor claims with trusted authority", async 
     const [selected] = instances.selectGroups(SOURCE, created.id, [candidate!.id], 2);
     const group = instances.updateGroupRouting(SOURCE, created.id, selected!.id, 1, { enabled: true, hostExecutionAuthorized: true, instructions: "关注事故和发布", monitorEnabled: true, monitorAction: "owner" });
     const twin = instances.update(SOURCE, created.id, 1, { enabled: true });
-    const receipts = control.twinReceipts(() => world.agent.revision), event = { type: "message" as const, conversationId: "room", messageId: "service-monitor", senderId: "member", text: "生产事故" };
-    const routed = receipts.ingest(identity, event, "self", Date.now());
-    const runner = new TwinMonitorRunner(control.twinMonitorStore().db, { identity, evaluator: actEvaluator, maxConcurrentInbox: 1, now: Date.now });
-    runner.observe(identity, event, routed, "self"); await runner.drain(); await runner.stop();
-    const claim = receipts.claimBatch(SOURCE, twin.id, Date.now() + 3_000)!;
-    expect(claim.triggerReason).toBe("content_monitor");
+    const receipts = control.twinReceipts(() => world.agent.revision);
+    const alias = { type: "message" as const, conversationId: "room", messageId: "service-alias", senderId: "member", text: "@helper please answer" };
+    const ordinary = { ...alias, messageId: "service-monitor", text: "生产事故" };
+    const aliasRouted = receipts.ingest(identity, alias, "self", Date.now());
+    const ordinaryRouted = receipts.ingest(identity, ordinary, "self", Date.now());
+    let evaluations = 0;
+    const runner = new TwinMonitorRunner(control.twinMonitorStore().db, { identity, evaluator: { evaluate: async () => { evaluations++; return { decision: "act" as const, reason: "release incident" }; } }, maxConcurrentInbox: 1, now: Date.now });
+    runner.observe(identity, alias, aliasRouted, "self"); runner.observe(identity, ordinary, ordinaryRouted, "self"); await runner.drain();
     const link: PersonalExecutorLink = { isLive: () => true, dispatchRun: async () => ({ runRef: "ref", runtimeRunId: "rt", taskId: "execution" }), resumeRun: async () => ({ runtimeRunId: "rt", taskId: "execution" }), runStatus: async () => ({ status: "running" }), cancelRun: async () => {}, awaitRun: () => new Promise(() => {}), releaseRun: () => {} };
     const service = new PersonalToolsService({ platformRoot: world.root, isUserEnabled: id => world.enabled.has(id), nativeCliOwner: () => SOURCE,
       resolveAgent: () => ({ revision: world.agent.revision, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
       execution: { paths: world.paths, loadAgent: (_paths, ref) => world.registry.getAgent(ref.agentId), executor: { mode: "local", link: () => link, boundaryVerified: () => true } } });
     cleanups.push(() => service.close());
-    const result = await service.admitDigitalTwinInstanceTask({ twinId: twin.id, claim, agent: { ownerAccountId: SOURCE, agentId: world.agent.agentId, revision: world.agent.revision } });
-    expect(control.twinCleanupState(SOURCE, result.request.requestId).request.source.digitalTwin).toMatchObject({ triggerReason: "content_monitor", monitorAction: "owner", evaluationId: claim.evaluationId, groupId: group.id, groupRevision: group.revision });
-    expect(result.input).toContain(group.instructions);
+    const agent = { ownerAccountId: SOURCE, agentId: world.agent.agentId, revision: world.agent.revision };
+
+    const aliasClaim = receipts.claimBatch(SOURCE, twin.id, Date.now() + 3_000)!;
+    expect(aliasClaim.triggerReason).toBe("text_alias");
+    expect(aliasClaim.records.map(record => record.messageId)).toEqual(["service-alias"]);
+    const aliasResult = await service.admitDigitalTwinInstanceTask({ twinId: twin.id, claim: aliasClaim, agent });
+    const aliasAuthority = control.twinCleanupState(SOURCE, aliasResult.request.requestId).request.source.digitalTwin;
+    expect(aliasAuthority).toMatchObject({ triggerReason: "text_alias", batchMessageIds: ["service-alias"], groupId: group.id, groupRevision: group.revision });
+    expect(aliasAuthority?.monitorAction).toBeUndefined(); expect(aliasAuthority?.evaluationId).toBeUndefined();
+    control.digitalTwins().recordTwinResult(aliasResult.request.requestId, "completed", null, Date.now());
+    expect(control.digitalTwins().deliveryResultFacts(aliasResult.request.requestId)).toHaveLength(1);
+    receipts.complete(SOURCE, twin.id, aliasResult.request.requestId);
+
+    const monitorClaim = receipts.claimBatch(SOURCE, twin.id, Date.now() + 4_000)!;
+    expect(monitorClaim.triggerReason).toBe("content_monitor");
+    expect(monitorClaim.records.map(record => record.messageId)).toEqual(["service-monitor"]);
+    const monitorResult = await service.admitDigitalTwinInstanceTask({ twinId: twin.id, claim: monitorClaim, agent });
+    expect(control.twinCleanupState(SOURCE, monitorResult.request.requestId).request.source.digitalTwin).toMatchObject({ triggerReason: "content_monitor", monitorAction: "owner", evaluationId: monitorClaim.evaluationId, batchMessageIds: ["service-monitor"], groupId: group.id, groupRevision: group.revision });
+    expect(monitorResult.input).toContain(group.instructions);
+    expect(evaluations).toBe(1);
+    await runner.stop();
+  } finally { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); }
+});
+
+test("PersonalToolsService resolves monitor models from the real enabled Agent definition", async () => {
+  const cleanups: Array<() => void | Promise<void>> = [];
+  try {
+    const world = await sharedPluginWorld(cleanups);
+    const agent = world.registry.updateAgent(world.agent.agentId, world.agent.revision, { thinkingEffort: "high" });
+    expect(world.service.twinMonitorModel(SOURCE, agent.agentId)).toEqual({ agentId: agent.agentId, modelId: "fixture.model", agentRevision: agent.revision, thinkingEffort: "high" });
   } finally { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); }
 });
 

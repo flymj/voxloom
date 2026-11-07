@@ -167,7 +167,7 @@ export class TwinHost implements TwinHttpPort {
       if(!this.started)return;
       const state=this.owners.get(owner);
       if(!state || !state.shared) {await this.reconfigure(owner);return;}
-      await state.shared.stop();await state.catchup.stop();await state.monitor?.stop();state.monitor=undefined;
+      await state.monitor?.stop();state.monitor=undefined;
       this.control.twinMonitorStore().markIdentityStale(state.identity,Date.now());
       await state.delivery.drainInstance(twinId);
       const instances=this.control.twinInstances().list(owner);

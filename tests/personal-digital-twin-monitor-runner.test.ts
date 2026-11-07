@@ -168,3 +168,44 @@ test("stop aborts without consuming an attempt and restart recovers the pending 
   expect(f.db.query("SELECT state FROM twin_monitor_evaluations").get()).toEqual({ state: "queued" });
   await second.stop(); f.close();
 });
+
+test("identity change retires retryable old work without pumping the old identity", async () => {
+  const f = monitorFixture(), store = new (await import("../src/accounts/personal-tools/digital-twin/monitor-store.ts")).TwinMonitorStore(f.db, () => 1);
+  const event = (messageId: string) => ({ ...f.event, messageId });
+  const context = (twinId: string, identity: typeof f.identity, value: ReturnType<typeof event>) => f.db.query("INSERT INTO twin_instance_context(twin_id,identity_json,conversation_id,message_id,message_json,context_epoch) VALUES(?,?,?,?,?,?)")
+    .run(twinId, JSON.stringify(identity), "room", value.messageId, JSON.stringify(value), "");
+  const failedEvent = event("old-failed"); context(f.instance.id, f.identity, failedEvent);
+  const failed = store.enqueue(f.group, failedEvent, 1_000);
+  for (const [attempt, now] of [1_000, 31_000, 151_000].entries()) {
+    const lease = store.claimNext(f.instance.id, f.group.id, now, `worker-${attempt}`, 5_000)!;
+    expect(lease.evaluationId).toBe(failed.evaluationId);
+    store.recordFailure(failed.evaluationId, lease.leaseOwner!, "monitor_completion_failed", now);
+  }
+  expect(store.get(failed.evaluationId)).toMatchObject({ state: "failed", attempts: 3 });
+  const pendingEvent = event("old-pending"); context(f.instance.id, f.identity, pendingEvent);
+  const pending = store.enqueue(f.group, pendingEvent, 200_000);
+  const overflowEvent = event("old-overflow"); context(f.instance.id, f.identity, overflowEvent);
+  const overflow = store.enqueue(f.group, overflowEvent, 200_000);
+  store.skip(f.group, overflowEvent, "overflow", "evaluation_overflow", 200_000);
+
+  const currentIdentity = { ...f.identity, generation: 2 };
+  const currentTwin = f.instances.create(f.identity.ownerAccountId, { name: "Current", agentId: "agent", identity: currentIdentity, defaultAliases: ["current"] });
+  const [candidate] = f.instances.saveCandidates(f.identity.ownerAccountId, currentTwin.id, [{ conversationId: "room", name: "Current" }], 200_000);
+  const [selected] = f.instances.selectGroups(f.identity.ownerAccountId, currentTwin.id, [candidate!.id], 200_001);
+  const currentGroup = f.instances.updateGroupRouting(f.identity.ownerAccountId, currentTwin.id, selected!.id, 1, { instructions: "current monitor", monitorEnabled: true, monitorAction: "prompt" });
+  f.db.query("UPDATE twin_instances SET enabled=1 WHERE id=?").run(currentTwin.id);
+  f.db.query("UPDATE twin_groups SET enabled=1,host_execution_authorized=1 WHERE id=?").run(currentGroup.id);
+  const currentEvent = event("current-pending"); context(currentTwin.id, currentIdentity, currentEvent);
+  const current = store.enqueue(currentGroup, currentEvent, 200_002);
+
+  store.markIdentityStale(currentIdentity, 200_003);
+  expect(store.get(failed.evaluationId)).toMatchObject({ state: "skipped_stale" });
+  expect(store.get(pending.evaluationId)).toMatchObject({ state: "skipped_stale" });
+  expect(store.get(overflow.evaluationId)).toMatchObject({ state: "skipped_stale" });
+  expect(store.get(current.evaluationId)).toMatchObject({ state: "pending" });
+  let calls = 0;
+  const oldRunner = new TwinMonitorRunner(f.db, { identity: f.identity, evaluator: { evaluate: async () => { calls++; return { decision: "act" as const, reason: "must not run" }; } }, maxConcurrentInbox: 1, now: () => 200_004 });
+  await oldRunner.drain();
+  expect(calls).toBe(0);
+  await oldRunner.stop(); f.close();
+});

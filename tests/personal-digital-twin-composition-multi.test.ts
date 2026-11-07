@@ -1,5 +1,5 @@
 import {expect,test} from 'bun:test';
-import {mkdtempSync,realpathSync} from 'node:fs';
+import {mkdtempSync,realpathSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -51,4 +51,24 @@ test('host shutdown aborts and joins in-flight self discovery',async()=>{
   (host as any).managed.resolveSelf=async(_identity:unknown,signal:AbortSignal)=>new Promise<string|null>(resolve=>{release=resolve;signal.addEventListener('abort',()=>{seenAbort=true;},{once:true});entered();});
   const starting=host.start();await begun;let stopped=false;const stopping=host.stop().then(()=>{stopped=true;});await Bun.sleep(20);expect(seenAbort).toBe(true);expect(stopped).toBe(false);release(null);await starting;await stopping;expect(stopped).toBe(true);
  }finally{host.close();control.close();removeBuiltinFixture(path);}
+});
+
+test('host retry rejects a same-owner evaluation from another twin without mutation',async()=>{
+ const path=realpathSync(mkdtempSync(join(tmpdir(),'twin-host-retry-scope-'))),owner='11111111-1111-4111-8111-111111111111';
+ const identity={ownerAccountId:owner,organizationId:'org',subjectId:'person',generation:1},control=PersonalControlStore.open(path,{isUserEnabled:()=>true});
+ const agents={list:()=>[{ownerAccountId:owner,agentId:'agent',revision:1,kind:'local'}]};
+ const host=new TwinHost(control,{twinAdmissionPort:()=>({admit:async()=>{throw Error('unused');},cancel:async()=>{},result:async()=>({status:'running',text:null})})},agents,undefined,{complete:async()=>'{"decision":"ignore","reason":"ordinary"}'});
+ const original=ManagedTwinDwsPort.prototype.listen;
+ try{
+  installBuiltinFixture(control,owner,'dws');const claim=control.claimProvider(owner,'dws','auth'),attempt=randomUUID(),candidate=control.beginCandidate(claim,attempt);control.activateCandidate(claim,attempt,candidate.generation,{subjectId:'person',organizationId:'org',displayName:'Owner'},[{id:'dws',ready:true,reason:null}]);control.releaseClaim(claim);
+  const instances=control.twinInstances(()=>true),ids:string[]=[],groups=[];
+  for(const alias of ['a','b']){const twin=instances.create(owner,{name:alias,agentId:'agent',identity,defaultAliases:[alias]});ids.push(twin.id);const [c]=instances.saveCandidates(owner,twin.id,[{conversationId:'room',name:'Room'}],Date.now());const [selected]=instances.selectGroups(owner,twin.id,[c!.id],Date.now());const group=instances.updateGroupRouting(owner,twin.id,selected!.id,1,{enabled:true,hostExecutionAuthorized:true,instructions:`${alias} monitor`,monitorEnabled:true,monitorAction:'prompt'});groups.push(group);instances.update(owner,twin.id,1,{enabled:true});}
+  (host as any).managed.resolveSelf=async()=> 'self';
+  ManagedTwinDwsPort.prototype.listen=async function*(_identity,_groups,signal){yield {type:'ready' as const};await new Promise<void>(resolve=>signal.addEventListener('abort',()=>resolve(),{once:true}));};
+  await host.start();
+  const store=control.twinMonitorStore(()=>1),event={type:'message' as const,conversationId:'room',messageId:'other-twin-overflow',senderId:'member',text:'incident'};
+  const evaluation=store.enqueue(groups[1]!,event,Date.now());store.skip(groups[1]!,event,'overflow','evaluation_overflow',Date.now());
+  await expect(host.instanceMonitorRetry(owner,ids[0]!,evaluation.evaluationId)).rejects.toThrow();
+  expect(store.get(evaluation.evaluationId)).toMatchObject({state:'overflow',attempts:0,twinId:ids[1]});
+ }finally{await host.stop();host.close();control.close();ManagedTwinDwsPort.prototype.listen=original;removeBuiltinFixture(path);rmSync(path,{recursive:true,force:true});}
 });
