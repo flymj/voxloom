@@ -1895,9 +1895,11 @@ export class PersonalToolsService implements PersonalHttpService {
         const outcome = await this.channelTaskOutcome(owner, taskId);
         if (!this.#twinAuthorityLive(requestOf(taskId))) return { status: "cancelling", text: null, reason: "authority_changed" };
         const phase = this.#store.runtimeSlotPhase(owner, taskId);
-        // A failed/cancelled task is terminal even while its runtime cleanup is still settling; holding the
-        // result at "closing" would leave the group and its card open forever when cleanup can never finish.
-        if (outcome.status === "completed" && phase !== null && phase !== "closed") return { status: "closing", text: null, reason: "runtime_closing" };
+        // Collapse failed/cancelled cards immediately, but retain the admission lock until
+        // the executor proves closure so the next batch cannot overlap unfinished work.
+        if ((outcome.status === "completed" || outcome.status === "failed" || outcome.status === "cancelled") && phase !== null && phase !== "closed") {
+          return { status: "closing", terminalStatus: outcome.status, text: null, reason: outcome.status === "completed" ? "runtime_closing" : outcome.reason ?? outcome.status };
+        }
         return { status: outcome.status, text: outcome.status === "completed" ? outcome.resultText : null, reason: outcome.reason };
       },
     };

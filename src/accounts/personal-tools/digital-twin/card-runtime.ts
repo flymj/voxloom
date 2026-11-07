@@ -97,9 +97,10 @@ export async function failTwinCard(deps: TwinCardDeps, taskId: string, reason: s
 }
 
 /** A card must stop spinning as soon as the task can no longer finish. `cancelling` is already terminal for the card. */
-export function twinCardFailureReason(result: { status: string; reason?: string | null }, revoked = false): string | null {
-  if (result.status === "failed") return result.reason ?? "failed";
-  if (result.status === "cancelled" || result.status === "cancelling" || revoked) return result.reason ?? "cancelled";
+export function twinCardFailureReason(result: { status: string; reason?: string | null; terminalStatus?: "completed" | "failed" | "cancelled" }, revoked = false): string | null {
+  const status = result.status === "closing" ? result.terminalStatus : result.status;
+  if (status === "failed") return result.reason ?? "failed";
+  if (status === "cancelled" || status === "cancelling" || revoked) return result.reason ?? "cancelled";
   return null;
 }
 
