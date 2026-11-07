@@ -119,7 +119,7 @@ export async function settleTwinCards(deps: {
   }
 }
 
-/** Final delivery replaces the trace with the answer on the same card and keeps a plain-text copy readable; else uses the text sender. */
+/** Final delivery replaces the trace with the answer on the same card; text is the fallback. */
 export function cardAwareSender(deps: {
   cards: TwinCardStore;
   port: TwinCardDwsPort;
@@ -144,8 +144,6 @@ export function cardAwareSender(deps: {
             const updated = await deps.port.updateCard(identity, { twinId: card.twinId, conversationId: input.conversationId, triggerMessageId: input.replyToMessageId, idempotencyKey: input.idempotencyKey, bizId: card.bizId, content: input.text, flowStatus: 3 }, signal);
             if (updated.status === "updated") {
               deps.cards.finish(card.taskId, "final", null, now());
-              // A completed streaming card collapses in the client; keep a plain-text copy readable in the group.
-              try { await deps.text.send(identity, input, signal); } catch { /* the card still carries the answer */ }
               // Host-owned card delivery has no text-send permit; mark it explicitly so the ledger accepts it.
               return { status: "sent" as const, via: "card" as const };
             }

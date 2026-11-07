@@ -149,7 +149,7 @@ test("a long group answer keeps a key answer and one openable report link", asyn
   } finally { pump.stop(); await adapter.disconnect("c"); ledger.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
-test("a short answer that references an artifact adds an openable report link", async () => {
+test.each([false, true])("an artifact answer keeps analysis and one openable report link (existing reference: %s)", async (existingReference) => {
   const root = mkdtempSync(join(tmpdir(), "vox-group-artifact-"));
   const ledger = ChannelTaskLedger.open(root), log = new RunEventLog(root);
   let time = 1000;
@@ -164,7 +164,7 @@ test("a short answer that references an artifact adds an openable report link", 
   ledger.ensureStreamRecord({ streamId: intakeId, intakeId, targetKind: "conversation", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID,
     connectionId: "c", conversationId: "group", conversationKind: "group", recipient: null, mode: "streaming" });
   const pump = new StreamDeliveryPump({ ledger, log, now, consoleUrl: "https://console.example.test/",
-    artifactLinks: () => [{ label: "打开产物 report_torch211_v4.md", url: "https://console.example.test/artifacts/u/8373918d?key=signed", report: true }],
+    artifactLinks: () => [{ label: "打开产物 report_torch211_v4.md", url: "https://console.example.test/artifacts/u/8373918d-5819-4739-9c62-edd661706701?key=signed", report: !existingReference }],
     send: {
       capabilities: id => ({ ...adapter.capabilities(id), isolatesStaleUpdates: false }),
       startStream: input => adapter.startStream(input), updateStream: input => adapter.updateStream(input), sendFinalized: input => adapter.sendFinalized(input),
@@ -175,7 +175,10 @@ test("a short answer that references an artifact adds an openable report link", 
     log.appendBatch(intakeId, userId, false, [{ source: { taskId: intakeId, runRound: 1, sourceSeq: 1 }, event: { kind: "body.commit", outputId: "draft", text: "Starting answer" } }]);
     ledger.publishStreamVersion(intakeId, 1, "draft");
     pump.start(); await tick();
-    const answer = "结论：需要修复 A。\n\n" + "详细证据。".repeat(300) + "\nTAIL-MARKER\n\n完整报告已登记为产物（revision `8373918d-5819-4739-9c62-edd661706701`）。见产物 `report_torch211_v4.md`。";
+    const reportSection = "## 产物报告\n\n[打开产物报告（8373918d）](artifact://8373918d-5819-4739-9c62-edd661706701)";
+    const answer = existingReference
+      ? "结论：需要修复 A。\n\n分析：保留完整证据与建议。\n\n相同事实。\n\n相同事实。\n\n" + reportSection
+      : "结论：需要修复 A。\n\n" + "详细证据。".repeat(300) + "\nTAIL-MARKER\n\n完整报告已登记为产物（revision `8373918d-5819-4739-9c62-edd661706701`）。见产物 `report_torch211_v4.md`。";
     log.appendBatch(intakeId, userId, true, [
       { source: { taskId: intakeId, runRound: 1, sourceSeq: 2 }, event: { kind: "body.commit", outputId: "result", text: answer } },
       { source: { taskId: intakeId, runRound: 1, sourceSeq: 3 }, event: { kind: "terminal", code: "completed", resultOutputId: "result" } },
@@ -185,10 +188,17 @@ test("a short answer that references an artifact adds an openable report link", 
     expect(api.createdCards).toHaveLength(1);
     const card = String(api.terminalPatches.at(-1)?.content ?? "");
     expect(card).toContain("结论：需要修复 A。");
-    expect(card).toContain("重点摘要，完整报告见下方产物");
+    if (existingReference) {
+      expect(card.match(/https:\/\/console\.example\.test\/artifacts\//gu)).toHaveLength(1);
+      expect(card.match(/## 产物报告/gu)).toHaveLength(1);
+      expect(card).not.toContain("**产物报告：**");
+      expect(card).not.toContain("artifact://");
+      expect(card).toContain("分析：保留完整证据与建议。");
+      expect(card.match(/相同事实。/gu)).toHaveLength(2);
+    } else expect(card).toContain("重点摘要，完整报告见下方产物");
     expect(card).toContain("产物报告");
-    expect(card).toContain("打开产物 report_torch211_v4.md");
-    expect(card).toContain("https://console.example.test/artifacts/u/8373918d?key=signed");
+    if (!existingReference) expect(card).toContain("打开产物 report_torch211_v4.md");
+    expect(card).toContain("https://console.example.test/artifacts/u/8373918d-5819-4739-9c62-edd661706701?key=signed");
     expect(card).not.toContain("TAIL-MARKER");
     expect(card.length).toBeLessThan(1400);
     expect(api.plainMessages).toHaveLength(0);
