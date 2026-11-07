@@ -9,7 +9,7 @@ import { WEB_ACCESS_SERVER_NAME } from "../web/access-config.ts";
 export const personalKnowledgeGrantSchema = z.object({
   serverId: z.string().regex(/^knowloom-scope-[0-9a-f]{36}$/),
   url: z.string().refine(value => {
-    const match = /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})\/mcp\/?$/.exec(value);
+    const match = /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})\/mcp$/.exec(value);
     return match !== null && Number(match[1]) <= 65535;
   }),
   token: z.string().regex(/^[A-Za-z0-9_-]{32,128}$/),

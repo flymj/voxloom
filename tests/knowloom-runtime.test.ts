@@ -55,7 +55,8 @@ test("KnowLoom MCP config is an enabled HTTP server", () => {
     timeout: 180,
     label: "KnowLoom",
     tool_prefix: "knowloom",
-    headers: { Authorization: "Bearer token" },
+    headers: { Authorization: "Bearer token", "x-voxloom-knowledge-token": "token" },
+    bearerToken: "token",
   });
 });
 

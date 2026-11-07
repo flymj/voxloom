@@ -24,14 +24,16 @@ export function assertManagedModelSelection(
   // bindings are checked here; a private provider with matching names stays private.
   if(basename(dirname(root))==="users" && /^[a-f0-9-]{36}$/u.test(basename(root))){
     const platformRoot=dirname(dirname(root)),registry=join(platformRoot,"registry.sqlite");
-    if(existsSync(registry)){
+    const ids=[!selection.kind||selection.kind==="local"?selection.modelId:null,selection.memoryModelId,selection.backupModelId];
+    const bindings=readManagedModelBindings(root).filter(binding=>ids.includes(binding.modelId));
+    // Private selections need no platform authority; account worker sandboxes
+    // intentionally cannot open the platform registry or its credentials.
+    if(bindings.length>0 && existsSync(registry)){
       const db=new Database(registry,{readonly:true});
       let registered=false;
       try{registered=!!db.query("SELECT name FROM sqlite_master WHERE name='app_users'").get()&&!!db.query("SELECT user_id FROM app_users WHERE user_id=?").get(basename(root));}finally{db.close();}
       if(registered){
-        const ids=[!selection.kind||selection.kind==="local"?selection.modelId:null,selection.memoryModelId,selection.backupModelId];
-        for(const binding of readManagedModelBindings(root)){
-          if(!ids.includes(binding.modelId))continue;
+        for(const binding of bindings){
           try{
             const source=JSON.parse(readFileSync(join(platformRoot,"provisions.json"),"utf8"));
             if(!source.providers.some((provider:{providerId:string;sharedModels:string[]})=>provider.providerId===binding.providerId&&provider.sharedModels.includes(binding.upstreamModel)))throw Error();

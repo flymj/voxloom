@@ -194,3 +194,11 @@ test("managed selection admits the local sentinel while explicit models are stil
   const tenantPaths = resolvePaths(f.tenantRoot);
   expect(resolveAgentRuntimeModel(tenantPaths, { ownerAccountId: OWNER, agentId: created.agentId }, PLATFORM_DEFAULT_MODEL_ID)).toBe(MODEL_A);
 });
+
+test("private model selection does not open the platform registry when no managed binding is selected", () => {
+  const f = fixture();
+  // Account sandboxes cannot open this database. An invalid file makes accidental
+  // access deterministic here without weakening the real-worker sandbox test.
+  writeFileSync(join(f.root, "registry.sqlite"), "platform registry must remain inaccessible");
+  expect(() => assertManagedModelSelection(f.tenantRoot, { kind: "local", modelId: "private:chat" })).not.toThrow();
+});
