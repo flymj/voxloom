@@ -1233,6 +1233,14 @@ test(
           { kind: "model.content.delta", payload: { delta: "新权限边界。" } },
           { kind: "model.stop", payload: { reason: "stop" } },
         ],
+        [
+          { kind: "model.content.delta", payload: { delta: "新权限边界。" } },
+          { kind: "model.stop", payload: { reason: "stop" } },
+        ],
+        [
+          { kind: "model.content.delta", payload: { delta: "新权限边界。" } },
+          { kind: "model.stop", payload: { reason: "stop" } },
+        ],
       ]),
     );
     const registry = Registry.open(paths.registryDb);
@@ -1265,7 +1273,7 @@ test(
       ]);
       expect(firstOutput[1]).toMatchObject({
         kind: "delta",
-        outputId: "model-turn-1",
+        outputId: expect.stringMatching(/:final-delivery-v1$/),
         delta: "你好，我是 VoxLoom。",
       });
       expect(JSON.stringify(firstOutput)).not.toContain("model-coverage-review");
@@ -1320,9 +1328,11 @@ test(
       expect(requests).not.toContain("conversationId");
       expect(requests).not.toContain("connectionId");
       expect(requests).not.toContain("agentId");
-      expect(gateway.requests).toHaveLength(2);
+      expect(gateway.requests).toHaveLength(3);
       expect(gateway.requests[0]?.tool_schemas.length).toBeGreaterThan(0);
-      expect(gateway.requests[1]?.tool_schemas.length).toBeGreaterThan(0);
+      expect(gateway.requests[1]?.purpose).toBe("final_delivery");
+      expect(gateway.requests[1]?.tool_schemas).toEqual([]);
+      expect(gateway.requests[2]?.tool_schemas.length).toBeGreaterThan(0);
       const readOnlyToolNames = gateway.requests[0]!.tool_schemas.map((schema) =>
         String((schema.function as Record<string, unknown>)?.name ?? "")
       );

@@ -895,6 +895,7 @@ const OPS_DISPATCH_METHODS = new Set([
 export class RuntimeHost implements CodingRuntimePort {
   readonly capabilities: NonNullable<CodingRuntimePort["capabilities"]> = {};
   pluginCommandsSupported = false;
+  #irrevocableFinalDeliverySupported = false;
   readonly #handle: inProcess.InProcessRuntimeHandle;
   readonly #sessionSelection = new Map<string, Promise<void>>();
   readonly #paths: VoxLoomPaths;
@@ -1112,6 +1113,7 @@ export class RuntimeHost implements CodingRuntimePort {
           contract_version: sessionManager.AGENT_RUN_CODING_CONTRACT_VERSION,
         });
         host.pluginCommandsSupported=options.hostProcessPath!==undefined && Array.isArray(advertised.runtime_protocol_capabilities) && advertised.runtime_protocol_capabilities.includes("runtime.host-process-path.v1");
+        host.#irrevocableFinalDeliverySupported = Array.isArray(advertised.runtime_protocol_capabilities) && advertised.runtime_protocol_capabilities.includes("runtime.irrevocable-final-delivery.v1");
         const scope = advertised.repository_scope_capability;
         if (typeof scope === "object" && scope !== null &&
           (scope as Record<string, unknown>).schema_version === "flyclaw.runtime.repository-scope.v1" &&
@@ -1562,7 +1564,7 @@ export class RuntimeHost implements CodingRuntimePort {
           onContextManifest: options.onContextManifest,
           onContextManifestRecordFailed: options.onContextManifestRecordFailed,
         });
-      submitted = await this.#lookupOrSubmit(session.runtimeSessionId, sessionRecord.repositoryId, clientRequestId, input, prepareSubmission, prepareTelemetry, observeManifest);
+      submitted = await this.#lookupOrSubmit(session.runtimeSessionId, sessionRecord.repositoryId, clientRequestId, input, prepareSubmission, prepareTelemetry, observeManifest, options.onOutput !== undefined);
     }
     const runtimeRunId = submitted.runtimeRunId;
     const assertScope = submitted.assertScope;
@@ -1626,6 +1628,7 @@ export class RuntimeHost implements CodingRuntimePort {
         return await suspended(String(state.status), state);
       }
     }
+    let finalDeliveryInterrupted = false;
     let lastSequence = afterSequence;
     for await (const event of this.#handle.followRunEvents(runtimeRunId, afterSequence)) {
       const envelope = record(event, "run event");
@@ -1636,6 +1639,8 @@ export class RuntimeHost implements CodingRuntimePort {
         );
       }
       lastSequence = sequence;
+      const deliveryData = optionalRecord(envelope.data);
+      if (deliveryData.delivery_policy === "irrevocable_v1" && deliveryData.delivery_status === "interrupted") finalDeliveryInterrupted = true;
       if (options.onEvent !== undefined) { try { options.onEvent(envelope); } catch { /* observation only */ } }
       if (envelope.type === "run.suspended") {
         const data = record(envelope.data, "suspension data");
@@ -1682,7 +1687,10 @@ export class RuntimeHost implements CodingRuntimePort {
     const task = record(result.task, "get_run task");
     assertScope(result.run ?? {});
     const runtimeStatus = String(task.status ?? "failed");
-    const resultText = String(task.message ?? "");
+    const deliveredText = String(task.message ?? "");
+    const resultText = (finalDeliveryInterrupted || String(optionalRecord(result.run).terminal_reason ?? "").startsWith("final_delivery_"))
+      ? [deliveredText, "答复传输中断，已输出内容予以保留。可回复“继续”获取完整答复。"].filter(Boolean).join("\n\n")
+      : deliveredText;
     const errorText = String(task.error ?? "");
     return {
       correlationId: input.correlationId,
@@ -2531,6 +2539,7 @@ export class RuntimeHost implements CodingRuntimePort {
     prepare?: () => GenericRunInput,
     beforeSubmission: () => unknown = () => {},
     observeManifest?: (input: GenericRunInput, finalBlocks: ReadonlyArray<InstructionBlock>, submitParams: Record<string, unknown>) => (runtimeRunId: string) => void,
+    streaming = false,
   ): Promise<{ runtimeRunId: string; assertScope: (actual: unknown) => void; questionContinuation?: boolean }> {
     let input = original;
     const lookup = await this.#dispatch("runtime.coding.lookup_submission", {
@@ -2709,6 +2718,7 @@ export class RuntimeHost implements CodingRuntimePort {
         : "read_only",
       instructions: instructionTexts,
       negotiated_protocol_capabilities: [
+        ...(streaming && this.#irrevocableFinalDeliverySupported ? ["runtime.irrevocable-final-delivery.v1"] : []),
         ...contracts.RUNTIME_INTENT_CAPABILITIES,
         ...intentResolution.RUNTIME_GOAL_CONTRACT_CAPABILITIES,
         "runtime.mcp-scope.v1",
