@@ -4,7 +4,7 @@ import {twinInstancesRoute,handleTwinInstanceRoute,type TwinInstancesHttpPort} f
 const base='/api/auth/v1/personal-digital-twins',owner='11111111-1111-4111-8111-111111111111',a='aaaaaaaa-1111-4111-8111-111111111111',b='bbbbbbbb-1111-4111-8111-111111111111',groupId='cccccccc-1111-4111-8111-111111111111';
 const parse=<T>(schema:z.ZodType<T>,value:unknown):T=>schema.parse(value);
 const instance={id:a,name:'研究助理',agentId:'agent',enabled:false,revision:1,defaultAliases:['alpha'],archivedAt:null,bindingCount:0,state:null,observer:{organizationId:'org',subjectId:'self',generation:1}};
-const group={id:groupId,name:'群',enabled:false,replyMode:'approval' as const,hostExecutionAuthorized:false,selfTriggerEnabled:false,triggerAliases:['alpha'],revision:1,share:{skills:[],plugins:[],mcp:[]},twinId:a,aliasOverride:null,defaultReceiver:false};
+const group={id:groupId,name:'群',enabled:false,replyMode:'approval' as const,hostExecutionAuthorized:false,selfTriggerEnabled:false,triggerAliases:['alpha'],instructions:'',revision:1,share:{skills:[],plugins:[],mcp:[]},twinId:a,aliasOverride:null,defaultReceiver:false};
 const response=async<T>(effect:()=>Promise<T>,schema:z.ZodType<T>,status=200)=>{const value=schema.parse(await effect());return status===204?new Response(null,{status}):Response.json(value,{status});};
 async function dispatch(suffix:string,method:string,body:unknown,port:Partial<TwinInstancesHttpPort>){const route=twinInstancesRoute(base+suffix,method,parse);expect(route).not.toBeNull();return handleTwinInstanceRoute(route!,owner,body,port as TwinInstancesHttpPort,parse,response);}
 test('plural routes distinguish the exact collection, supported methods and canonical instance IDs',()=>{

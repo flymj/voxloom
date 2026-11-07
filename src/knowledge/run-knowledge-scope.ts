@@ -303,8 +303,8 @@ export async function startup(options: RunKnowledgeScopeOptions): Promise<RunKno
       serverId = issued.serverId;
       // Use the authoritative helper, but only portable private-control fields.
       // Runtime supplies the unique ID as the tool prefix; no shared friendly prefix.
-      const { type, url, headers, enabled, timeout } = knowloomMcpServerConfig(proxy!.url, issued.token);
-      await adapter.upsert(serverId, { type, url, headers, enabled, timeout, run_scoped: true });
+      const { type, url, headers, enabled, timeout, bearerToken } = knowloomMcpServerConfig(proxy!.url, issued.token);
+      await adapter.upsert(serverId, { type, url, headers, bearerToken, enabled, timeout, run_scoped: true });
       assertAuthority(key.identity, capture.kbIds);
     }
     const inventory = inventoryRows(await adapter.inventory(serverId === undefined ? [] : [serverId]));

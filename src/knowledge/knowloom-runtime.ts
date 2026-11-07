@@ -23,7 +23,7 @@ export function knowloomMcpServerConfig(url: string, authorization?: string | nu
     timeout: KNOWLOOM_REQUEST_TIMEOUT_MS / 1000,
     label: "KnowLoom",
     tool_prefix: KNOWLOOM_SERVER_NAME,
-    ...(authorization ? { headers: { Authorization: `Bearer ${authorization}` } } : {}),
+    ...(authorization ? { headers: { Authorization: `Bearer ${authorization}`, "x-voxloom-knowledge-token": authorization }, bearerToken: authorization } : {}),
   };
 }
 

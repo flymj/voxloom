@@ -84,17 +84,42 @@ export async function refreshTwinCards(deps: TwinCardRefreshDeps): Promise<void>
 }
 
 /** A failed or cancelled task collapses its card to the safe failure line. */
-export async function failTwinCard(deps: TwinCardDeps, taskId: string, reason: string): Promise<void> {
+export async function failTwinCard(deps: TwinCardDeps, taskId: string, reason: string): Promise<boolean> {
   const card = deps.cards.forTask(taskId);
-  if (!card || card.state !== "active" || card.bizId === null) return;
+  if (!card || card.state !== "active" || card.bizId === null) return false;
   const snapshot = projectTwinCard({ events: [], lastSeq: card.lastEventSeq, finalText: null, failed: true });
   try {
     const receipt = await deps.port.updateCard(deps.identity, { twinId: card.twinId, conversationId: card.conversationId, triggerMessageId: card.triggerMessageId, idempotencyKey: `card:${card.taskId}`, bizId: card.bizId, content: snapshot.content, flowStatus: 5 }, AbortSignal.timeout(30_000));
-    if (receipt.status === "updated") deps.cards.finish(taskId, "failed", reason, clock(deps)());
-  } catch { /* Preserve the active record for a bounded retry or text fallback. */ }
+    if (receipt.status !== "updated") return false;
+    deps.cards.finish(taskId, "failed", reason, clock(deps)());
+    return true;
+  } catch { /* Preserve the active record for a bounded retry or text fallback. */ return false; }
 }
 
-/** Final delivery replaces the trace with the answer on the same card, else uses the text sender. */
+/** A card must stop spinning as soon as the task can no longer finish. `cancelling` is already terminal for the card. */
+export function twinCardFailureReason(result: { status: string; reason?: string | null }, revoked = false): string | null {
+  if (result.status === "failed") return result.reason ?? "failed";
+  if (result.status === "cancelled" || result.status === "cancelling" || revoked) return result.reason ?? "cancelled";
+  return null;
+}
+
+/** Settle cards left active by a terminal fact whose task is no longer active (for example after a restart). */
+export async function settleTwinCards(deps: {
+  cards: TwinCardStore;
+  owner: string;
+  activeTaskIds: ReadonlySet<string>;
+  facts: (taskId: string) => readonly { status: string; reason: string | null }[];
+  fail: (taskId: string, reason: string) => Promise<boolean>;
+}): Promise<void> {
+  for (const card of deps.cards.active(deps.owner)) {
+    if (card.state !== "active" || card.bizId === null || deps.activeTaskIds.has(card.taskId)) continue;
+    const fact = deps.facts(card.taskId).at(-1);
+    if (!fact || (fact.status !== "failed" && fact.status !== "cancelled")) continue;
+    await deps.fail(card.taskId, fact.reason ?? fact.status);
+  }
+}
+
+/** Final delivery replaces the trace with the answer on the same card and keeps a plain-text copy readable; else uses the text sender. */
 export function cardAwareSender(deps: {
   cards: TwinCardStore;
   port: TwinCardDwsPort;
@@ -119,7 +144,10 @@ export function cardAwareSender(deps: {
             const updated = await deps.port.updateCard(identity, { twinId: card.twinId, conversationId: input.conversationId, triggerMessageId: input.replyToMessageId, idempotencyKey: input.idempotencyKey, bizId: card.bizId, content: input.text, flowStatus: 3 }, signal);
             if (updated.status === "updated") {
               deps.cards.finish(card.taskId, "final", null, now());
-              return { status: "sent" as const };
+              // A completed streaming card collapses in the client; keep a plain-text copy readable in the group.
+              try { await deps.text.send(identity, input, signal); } catch { /* the card still carries the answer */ }
+              // Host-owned card delivery has no text-send permit; mark it explicitly so the ledger accepts it.
+              return { status: "sent" as const, via: "card" as const };
             }
             reason = updated.reason;
             // An unconfirmed update already may have applied; retrying could double-apply.

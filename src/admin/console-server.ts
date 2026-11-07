@@ -1023,6 +1023,11 @@ export async function startAdminConsole(options: {
           return definition === null ? undefined : { capabilities: [], skills: definition.skills.map(skill => skill.name) };
         },
       };
+      const platformKbs = await admin.knowloomKbs().catch(() => ({ markdown: "", kbs: [] }));
+      const platformSource = admin.platformKnowledgeSource();
+      const platformKnowledge = platformSource.url !== "" && platformKbs.kbs.length > 0
+        ? { knowledgeId: "platform", label: "平台知识库", url: platformSource.url, token: platformSource.token ?? "platform", kbIds: platformKbs.kbs.map(kb => kb.kbId) }
+        : null;
       personalService = new PersonalToolsService({
         // P1-1: atomic fact extraction runs on the Agent's memory model through the in-process Runtime (no tools, no session).
         factExtractor: factExtractorPort,
@@ -1123,6 +1128,7 @@ export async function startAdminConsole(options: {
               return bound?.userId === input.userId ? intake : null;
             },
             entitlements: userId => knowledgeProvisioner?.entitlements(userId) ?? [],
+            ...(platformKnowledge === null ? {} : { platform: platformKnowledge }),
           }),
           executor: {
           mode: options.executor?.mode ?? (process.env.VOXLOOM_EXECUTOR_MODE === "local" ? "local" : "isolated"),
@@ -1185,7 +1191,7 @@ export async function startAdminConsole(options: {
       for (const result of personalService.pluginBootstrapStatus()) {
         if (result.reason !== null) console.warn(`VoxLoom plugin ${result.pluginId}: ${result.reason}`);
       }
-      if (!rehearsal.enabled) twinHost = personalService.createTwinHost(resolver, options.paths, mcpMount);
+      if (!rehearsal.enabled) twinHost = personalService.createTwinHost(resolver, options.paths, mcpMount, platformKnowledge === null ? [] : platformKbs.kbs.map(kb => ({ id: kb.kbId, name: kb.name })));
       bindParentLinkRunEventsSink(personalService);
       accountContext.healthPersonal = { waitingForAccount: () => personalService!.waitingForAccount(), activeAuthProviders: (userId, at) => personalService!.activeAuthProviders(userId, at) };
       if (!rehearsal.enabled) {

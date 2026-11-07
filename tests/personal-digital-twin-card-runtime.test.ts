@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { TwinCardStore } from '../src/accounts/personal-tools/digital-twin/card-store.ts';
-import { cardAwareSender, ensureTwinCard, failTwinCard, refreshTwinCards } from '../src/accounts/personal-tools/digital-twin/card-runtime.ts';
+import { cardAwareSender, ensureTwinCard, failTwinCard, refreshTwinCards, settleTwinCards, twinCardFailureReason } from '../src/accounts/personal-tools/digital-twin/card-runtime.ts';
 import type { TwinCardCreateReceipt, TwinCardDwsPort, TwinCardUpdateReceipt } from '../src/accounts/personal-tools/digital-twin/card-port.ts';
 import type { LoggedEvent } from '../src/accounts/personal-tools/run-events/model.ts';
 import type { TwinSendReceipt } from '../src/accounts/personal-tools/digital-twin/dws-port.ts';
@@ -111,17 +111,58 @@ test('a failed task collapses the card to the safe failure line', async () => {
   } finally { cards.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
-test('a final answer replaces the trace on the same card without a text reply', async () => {
-  const { root, cards } = freshStore(); const port = new Port(); let sent = 0;
-  const text = { send: async (): Promise<TwinSendReceipt> => { sent++; return { status: 'sent' }; } };
+test('cancelling and revoked tasks always collapse their card', () => {
+  expect(twinCardFailureReason({ status: 'failed', reason: 'boom' })).toBe('boom');
+  expect(twinCardFailureReason({ status: 'cancelled', reason: 'authority_changed' })).toBe('authority_changed');
+  expect(twinCardFailureReason({ status: 'cancelling', reason: null })).toBe('cancelled');
+  expect(twinCardFailureReason({ status: 'cancelling', reason: 'authority_changed' })).toBe('authority_changed');
+  expect(twinCardFailureReason({ status: 'running', reason: null }, true)).toBe('cancelled');
+  expect(twinCardFailureReason({ status: 'running', reason: null }, false)).toBeNull();
+  expect(twinCardFailureReason({ status: 'completed', reason: null }, false)).toBeNull();
+});
+
+test('a stale active card with a terminal failure fact is settled exactly once', async () => {
+  const { root, cards } = freshStore(); const port = new Port();
+  try {
+    for (const taskId of ['task-a', 'task-b', 'task-c']) await ensureTwinCard({ cards, port, identity, now: () => 1 }, { ...accepted, taskId, messageId: `m-${taskId}` });
+    cards.begin({ taskId: 'task-d', owner, twinId: 'twin-1', identity, conversationId: 'room', triggerMessageId: 'm-d' }, 1);
+    const facts: Record<string, Array<{ status: string; reason: string | null }>> = {
+      'task-a': [{ status: 'cancelled', reason: 'authority_changed' }],
+      'task-b': [{ status: 'cancelled', reason: 'authority_changed' }],
+      'task-c': [{ status: 'completed', reason: null }],
+      'task-d': [{ status: 'failed', reason: 'boom' }],
+    };
+    const settled: string[] = [];
+    await settleTwinCards({ cards, owner, activeTaskIds: new Set(['task-b']), facts: taskId => facts[taskId] ?? [], fail: async (taskId, reason) => { settled.push(`${taskId}:${reason}`); return true; } });
+    expect(settled).toEqual(['task-a:authority_changed']);
+  } finally { cards.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a final answer fills the card and keeps a readable text copy', async () => {
+  const { root, cards } = freshStore(); const port = new Port(); let sent = 0; const copies: string[] = [];
+  const text = { send: async (_identity: unknown, input: { text: string }): Promise<TwinSendReceipt> => { sent++; copies.push(input.text); return { status: 'sent' }; } };
   try {
     await ensureTwinCard({ cards, port, identity, now: () => 1 }, accepted);
     const sender = cardAwareSender({ cards, port, text, draftFor: () => ({ taskId: 'task-1' }), now: () => 2 });
     const receipt = await sender.send(identity, { conversationId: 'room', replyToMessageId: 'trigger', expectedSenderId: 'self', text: '最终答案', idempotencyKey: 'delivery-1' }, new AbortController().signal);
     expect(receipt.status).toBe('sent');
-    expect(sent).toBe(0);
+    expect((receipt as { via?: string }).via).toBe('card');
+    expect(sent).toBe(1);
+    expect(copies).toEqual(['最终答案']);
     expect(port.updates).toHaveLength(1);
     expect(port.updates[0]).toMatchObject({ bizId: 'biz-1', flowStatus: 3, content: '最终答案' });
+    expect(cards.forTask('task-1')).toMatchObject({ state: 'final' });
+  } finally { cards.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a failed plain-text copy does not undo the card answer', async () => {
+  const { root, cards } = freshStore(); const port = new Port();
+  const text = { send: async (): Promise<TwinSendReceipt> => { throw Error('busy'); } };
+  try {
+    await ensureTwinCard({ cards, port, identity, now: () => 1 }, accepted);
+    const receipt = await cardAwareSender({ cards, port, text, draftFor: () => ({ taskId: 'task-1' }) }).send(identity, { conversationId: 'room', replyToMessageId: 'trigger', expectedSenderId: 'self', text: '最终答案', idempotencyKey: 'd1' }, new AbortController().signal);
+    expect(receipt.status).toBe('sent');
+    expect(port.updates).toHaveLength(1);
     expect(cards.forTask('task-1')).toMatchObject({ state: 'final' });
   } finally { cards.close(); rmSync(root, { recursive: true, force: true }); }
 });
@@ -135,7 +176,7 @@ test('a transient claim failure is retried before any text fallback', async () =
     const receipt = await cardAwareSender({ cards, port, text, draftFor: () => ({ taskId: 'task-1' }), retry: { attempts: 3, delayMs: 0, sleep: async () => {} } }).send(identity, { conversationId: 'room', replyToMessageId: 'trigger', expectedSenderId: 'self', text: '最终答案', idempotencyKey: 'd1' }, new AbortController().signal);
     expect(receipt.status).toBe('sent');
     expect(attempts).toBe(2);
-    expect(sent).toBe(0);
+    expect(sent).toBe(1);
     expect(cards.forTask('task-1')).toMatchObject({ state: 'final' });
   } finally { cards.close(); rmSync(root, { recursive: true, force: true }); }
 });

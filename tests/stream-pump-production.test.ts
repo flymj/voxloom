@@ -347,7 +347,7 @@ test.each(["direct", "group"] as const)("%s restored progress shows direction wh
   expect(f.calls.at(-1)?.content).not.toContain("当前步骤已完成");
 });
 
-test.each(["direct", "group"] as const)("%s card preserves the entire long streaming answer and terminal result", async kind => {
+test.each(["direct", "group"] as const)("%s card presents the long answer while retaining the complete terminal result", async kind => {
   const f = fixture(kind);
   const answer = "开头必须保留\n\n" + "核对完整正文🙂。\n".repeat(1600) + "\n结尾必须保留";
   f.pump(kind, true);
@@ -363,7 +363,12 @@ test.each(["direct", "group"] as const)("%s card preserves the entire long strea
     { source: { taskId: f.id, runRound: 1, sourceSeq: 5 }, event: { kind: "terminal", code: "completed", resultOutputId: "answer" } },
   ]);
   f.ledger.publishStreamVersion(f.id, 3, "long-final"); f.ledger.markStreamTerminal(f.id, 3); await f.tick();
-  expect(f.calls.at(-1)?.content).toContain(answer);
+  if (kind === "direct") expect(f.calls.at(-1)?.content).toContain(answer);
+  else {
+    expect(f.calls.at(-1)?.content).toContain("开头必须保留");
+    expect(f.calls.at(-1)?.content.length).toBeLessThan(answer.length);
+  }
+  expect(f.log.finalBody(f.id)).toBe(answer);
   expect(f.calls.at(-1)?.content).not.toContain("全文：");
   expect(f.calls.filter(c => c.op === "start")).toHaveLength(1);
   expect(f.calls.filter(c => c.op === "fallback")).toHaveLength(0);
