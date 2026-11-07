@@ -25,3 +25,17 @@ test('offline pure disable remains possible but mixed edits cannot use it to byp
 test('persisted changes notify host; failed convergence retains the committed disable/archive fence',async()=>{const changes:unknown[]=[];let failChange=false;const f=fixture({changed:async(o,t)=>{changes.push([o,t]);if(failChange)throw Error('drain unavailable');}});try{const a=await create(f.service);expect(changes).toEqual([[owner,a.id]]);await f.service.saveConfig(owner,a.id,{expectedRevision:1,name:'new'});expect(changes).toHaveLength(2);failChange=true;await expect(f.service.archive(owner,a.id,{expectedRevision:2})).rejects.toThrow();expect(f.instances.get(owner,a.id)).toMatchObject({enabled:false,archivedAt:1000,revision:3});expect(changes).toHaveLength(3);}finally{f.close();}});
 test('host convergence runs for group selection/update/share confirmation, never read-only search or preview',async()=>{let changes=0;const f=fixture({changed:async()=>{changes++;},search:async()=>({complete:true,candidates:[{conversationId:'room',name:'群'}]}),sharePlan:async()=>({token:randomUUID(),preview:[],expiresAt:5000})});try{f.deps.confirmShare=async(o,t,g,input)=>{f.instances.updateGroupRouting(o,t,g,input.expectedRevision,{replyMode:'automatic'});return(await f.service.groups(o,t)).find(item=>item.id===g)!;};const a=await create(f.service);expect(changes).toBe(1);const result=await f.service.search(owner,a.id,'群');expect(changes).toBe(1);const [g]=await f.service.selectGroups(owner,a.id,[result.candidates[0]!.id]);expect(changes).toBe(2);await f.service.updateGroup(owner,a.id,g!.id,{expectedRevision:1,enabled:false});expect(changes).toBe(3);const plan=await f.service.sharePlan(owner,a.id,g!.id,{expectedRevision:2,skills:[],plugins:[],mcp:[]});expect(changes).toBe(3);await f.service.confirmShare(owner,a.id,g!.id,{expectedRevision:2,token:plan.token});expect(changes).toBe(4);}finally{f.close();}});
 test('delete removes any instance state and notifies the host only after the row is gone',async()=>{const deleted:unknown[]=[];const f=fixture({deleted:async(o,t)=>{deleted.push([o,t]);}});try{const a=await create(f.service,'删除我','gone');expect(deleted).toEqual([]);await f.service.delete(owner,a.id,{expectedRevision:1});expect(deleted).toEqual([[owner,a.id]]);expect(f.instances.get(owner,a.id)).toBeNull();expect((await f.service.list(owner)).instances).toHaveLength(0);await expect(f.service.delete(owner,a.id,{expectedRevision:1})).rejects.toThrow();await expect(f.service.delete(other,a.id,{expectedRevision:1})).rejects.toThrow();}finally{f.close();}});
+test('group instructions persist through instance update and validate the 4000 character limit',async()=>{
+ const f=fixture({search:async()=>({complete:true,candidates:[{conversationId:'room',name:'群'}]})});
+ try{
+  const a=await create(f.service);const found=await f.service.search(owner,a.id,'群');const [g]=await f.service.selectGroups(owner,a.id,[found.candidates[0]!.id]);
+  expect(g!.instructions).toBe('');
+  const custom='[待审批] 群：<群名>；触发消息：<摘要>；回复：<摘要>；处理：Console。';
+  const updated=await f.service.updateGroup(owner,a.id,g!.id,{expectedRevision:1,instructions:custom});
+  expect(updated.instructions).toBe(custom);
+  expect((await f.service.groups(owner,a.id))[0]!.instructions).toBe(custom);
+  const cleared=await f.service.updateGroup(owner,a.id,g!.id,{expectedRevision:2,instructions:''});
+  expect(cleared.instructions).toBe('');
+  await expect(f.service.updateGroup(owner,a.id,g!.id,{expectedRevision:3,instructions:'x'.repeat(4001)})).rejects.toThrow();
+ }finally{f.close();}
+});

@@ -48,4 +48,17 @@ export class AgentCatalog {
   get(ref: AgentGrantRef): CatalogRow | null {
     return this.rowsOf(ref.ownerAccountId).find(row => row.agentId === ref.agentId) ?? null;
   }
+
+  /** Owner-authorized KB refs for one Agent; never part of the sanitized catalog row. */
+  knowloomKbs(ownerAccountId: string, agentId: string): readonly string[] | null {
+    const owner = this.accounts.getUser(ownerAccountId);
+    if (owner === null || !owner.enabled) return null;
+    let registry: Registry | null = null;
+    try {
+      const file = tenantRegistryFile(this.paths, ownerAccountId);
+      registry = file === null ? null : Registry.openReadOnly(file);
+      return registry?.getAgent(agentId)?.knowloomKbs ?? null;
+    } catch { return null; }
+    finally { registry?.close(); }
+  }
 }

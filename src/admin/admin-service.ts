@@ -3208,6 +3208,11 @@ export class AdminService {
     return await this.#knowloom().listKbs();
   }
 
+  /** The platform KnowLoom endpoint used by the admin KB catalog; callers mint only run-scoped grants from it. */
+  platformKnowledgeSource(): { url: string; token: string | null } {
+    return this.#resolvedKnowLoom();
+  }
+
   async knowloomQuery(
     input: KnowLoomQueryInput & { retrievalOnly?: boolean | undefined },
   ): Promise<{

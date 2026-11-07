@@ -10,6 +10,7 @@ const scopeSchema = z.object({
   mcp: z.array(z.object({ serverId: z.string().min(1).max(128), fingerprint: z.string().min(1).max(256), confirmedAt: z.number().int().nonnegative().optional(), tools: z.array(z.object({ name: z.string().min(1).max(256), level, requestedLevel: level, confirmedLevel: level }).strict()).max(256) }).strict()).max(256),
   confirmations: z.array(z.object({ item: z.string().min(1).max(512), level, confirmedBy: z.object({ kind: z.enum(["account", "operator"]), id: z.string().optional() }).strict(), confirmedAt: z.number().int().nonnegative(), fingerprint: z.string().max(256) }).strict()).max(512),
   skills: z.object({ items: z.array(GrantItemSchema).max(256), maxLevel: level }).strict(),
+  knowledge: z.object({ items: z.array(z.string().min(1).max(512).regex(/^[A-Za-z0-9][A-Za-z0-9_:/.-]{0,511}$/)).max(16) }).strict().optional(),
 }).strict();
 function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
@@ -19,6 +20,7 @@ function canonical(value: unknown): string {
 export function normalizeTwinShareScope(input: TwinShareSelection): TwinShareScope {
   const parsed = scopeSchema.safeParse(input);
   if (!parsed.success || itemsProblem("skill", parsed.data.skills.items)) fail("INVALID_INPUT");
+  if (parsed.data.knowledge && new Set(parsed.data.knowledge.items).size !== parsed.data.knowledge.items.length) fail("INVALID_INPUT");
   const selection = JSON.parse(JSON.stringify(parsed.data)) as TwinShareSelection;
   return { ...selection, fingerprint: createHash("sha256").update(canonical(selection)).digest("hex") };
 }

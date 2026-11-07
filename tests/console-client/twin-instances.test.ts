@@ -53,3 +53,16 @@ test('instance list cards open telemetry deep links without reading the detail c
  await h.page.refresh();h.button('遥测').click();await flush();
  expect(h.navigations).toEqual(['#digital-twins/'+id+'/telemetry']);expect(h.calls.every(c=>!c.path.includes('personal-digital-twin/'))).toBe(true);h.dispose();
 });
+test('group instructions can be filled from the template and saved with the group revision',async()=>{
+ const writes:any[]=[];const h=await featureHarness('./features/personal-account/twin-instances.ts','createDigitalTwinsPage',async(path,options)=>{if(options?.method){writes.push({path,...options});return{};}if(path==='/api/auth/v1/agents'||path==='/api/auth/v1/plugins'||path.endsWith('/drafts'))return[];if(path.endsWith('/config'))return instance();if(path.endsWith('/groups'))return[group({instructions:'自定义指令'})];if(path.endsWith('/status'))return{state:'ready',reason:null,coverage:'uncertain',history:[],resourceIssues:[],transportScope:'account'};throw Error(path);},false,[{twinId:id}]);
+ await h.page.refresh();h.byId('twin-select-'+other).click();await flush();
+ expect(h.byId('twin-instructions-'+other).value).toBe('自定义指令');
+ h.button('插入提醒模板').click();
+ expect(h.byId('twin-instructions-'+other).value).toContain('[待审批]');
+ h.button('保存群设置').click();await flush();
+ expect(writes).toHaveLength(1);
+ expect(writes[0].path).toBe(base+'/'+id+'/groups/'+other);
+ expect(writes[0].body).toMatchObject({expectedRevision:3});
+ expect(writes[0].body.instructions).toContain('[待审批]');
+ h.dispose();
+});

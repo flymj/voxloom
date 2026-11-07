@@ -254,3 +254,12 @@
 .digital-twin-page .twin-message p{margin:0;font-size:12px;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere}
 .digital-twin-page .twin-message .twin-chip{align-self:flex-start}
 @media(max-width:720px){.digital-twin-page .twin-message-stream{max-height:none}}
+.digital-twin-page .twin-instructions-field { display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--line); padding-top: 12px; }
+.digital-twin-page .twin-instructions-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.digital-twin-page .twin-instructions-heading > span:first-child { font-size: 12px; font-weight: 550; }
+.digital-twin-page .twin-instructions-meta { display: flex; align-items: center; gap: 10px; }
+.digital-twin-page .twin-instructions-meta button { padding: 0; font-size: 10px; color: var(--accent); }
+.digital-twin-page .twin-instructions-count { font-size: 10px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.digital-twin-page .twin-instructions-input { width: 100%; min-height: 112px; resize: vertical; padding: 9px 10px; border: 1px solid var(--line); border-radius: 5px; background: var(--canvas); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; line-height: 1.65; color: var(--text); }
+.digital-twin-page .twin-instructions-input::placeholder { font-family: inherit; color: var(--muted); }
+.digital-twin-page .twin-instructions-input:focus { outline: 1px solid var(--accent); outline-offset: 1px; }

@@ -42,6 +42,34 @@
 
 何时发送、发送什么由 identity、prompt 或 Agent 定时任务决定，系统不自动创建每日总结或固定计划。`accepted` 只表示服务接受发送，不能说已读；`unknown` 表示投递不确定，不得换幂等键重发。`<platformRoot>/control/owner-messages.sqlite` 保留正文摘要和投递状态，需与 control 数据库一致备份；丢弃该账本可能使旧调用失去去重证据。
 
+### Owner notifications for approval and observation
+
+Each group has an optional `instructions` field (Console: 观察与提醒指令) of up to 4000 characters. It is owner-authored, trusted configuration and is injected into every batch for that group as `group.instructions`. The shared batch guidance only defines the minimal contract: it names `group.name`, exposes `agent_self.send_owner_message`, requires the group name in any owner DM, and states that approval is decided in Console. When the field is empty, no extra owner DM is produced for ordinary results. When it is non-empty, the Agent follows it; the host does not hardcode when to notify or what "noteworthy" means. Those rules belong to the group prompt (or the Agent identity).
+
+For approval reminders, set 回复策略=审批后发送 and use a prompt such as:
+
+```text
+若 group.replyMode=approval，在最终答案前调用 agent_self.send_owner_message：
+[待审批] 群：<group.name>；触发消息：<发送人>「<摘要>」；我的回复：<摘要>；
+处理：Console → 数字分身 → 待审批回复
+```
+
+The group reply still becomes an `awaiting_approval` draft and is sent only after the owner approves it in Console. The DM is a notice, not an approval channel. The Console group panel has an 插入提醒模板 button that fills this template; edit it per group instead of changing host code.
+
+Observer groups: the group role `观察者（只收不回）` already means "collect every message, never trigger". It therefore cannot notice anything by itself. To surface noteworthy items without paying a model call per message, create an owner schedule whose Agent reads `agent_self.twin_context` and sends a private summary, for example every 30 minutes during working hours:
+
+```text
+读取你名下数字分身 <twin_id> 的最近消息（twin_context，可用 since 过滤）。
+只提醒值得 owner 注意的事：明确 @ 本人、任务失败、出现 事故/线上/回滚/发布/审批 等关键词。
+每条写清：群名、发送人、消息摘要、为什么值得注意；没有则不要发私信，也不要编造。
+用 agent_self.send_owner_message 发送，固定 idempotency_key，一条消息汇总多条事项。
+```
+
+The schedule output belongs to its configured destination; the owner DM is independent. `twin_context` is unavailable to digital-twin runs themselves, so observation summaries must run from the owner's personal or scheduled task, not from inside the observed group.
+
+Direct approve/reject buttons in the owner DM are not available on the current DWS card path: `+messages-send-card` supports streaming text only, and A2UI cards require a client that renders A2UI v1.0. Until that client is available, approval stays in Console.
+
+
 `approval` 模式生成待发送草稿，所有者在 Console 审批或拒绝；批准前不会发送。`automatic` 使用同一发送状态机，无需人工批准。发送前会重新检查身份、群配置、Agent 和共享授权；撤权、关群、身份 generation 变化或共享资源变化会阻止旧结果。授权不足时，如发送通道和群配置仍有效，原群收到不含私人内容的固定提示；已执行任务的提示只说明结果未发送，不声称工具没有产生副作用。通道不可用时以 Console 状态为准。
 
 `accepted` 显示「已提交发送，送达未确认」，不是送达证明；`unknown` 表示结果不确定。二者均不会自动重试。只有可信的 provider 回执或精确回读证明才能确认送达；不要通过重新触发来盲目重发。原群、来源消息、发送人和幂等键绑定到回执。关闭或撤权不能撤回已经提交的消息。

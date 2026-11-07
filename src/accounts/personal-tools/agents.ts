@@ -17,7 +17,7 @@ const view = (row: CatalogRow): PersonalAgentView => ({
 export class PersonalAgentResolver {
   #publicCache: { at: number; rows: PersonalAgentView[] } | null = null;
   constructor(
-    private readonly catalog: Pick<AgentCatalog, "rowsOf" | "rows" | "get">,
+    private readonly catalog: Pick<AgentCatalog, "rowsOf" | "rows" | "get" | "knowloomKbs">,
     private readonly accounts: Pick<AccountStore, "getUser" | "agentsGrantedTo" | "groupsGrantedAgent" | "groupsOf">,
     private readonly now: () => number = Date.now,
   ) {}
@@ -40,6 +40,12 @@ export class PersonalAgentResolver {
 
   get(userId: string, ref: AgentGrantRef): PersonalAgentView | null {
     return this.list(userId).find(item => item.ownerAccountId === ref.ownerAccountId && item.agentId === ref.agentId) ?? null;
+  }
+
+  /** Owner-authorized KB refs for a resolvable Agent; never exposed through the public view. */
+  knowledge(userId: string, ref: AgentGrantRef): readonly string[] | null {
+    if (this.get(userId, ref) === null) return null;
+    return this.catalog.knowloomKbs(ref.ownerAccountId, ref.agentId);
   }
 
   /**

@@ -692,7 +692,7 @@ describe("Aerie coding Runtime adapter", () => {
     expect(retirement.stdin).not.toContain("Authorization");
     const upsert = controls[2]!; const config = JSON.parse(upsert.stdin);
     expect(upsert.args).toContain("--config-stdin");
-    expect(Object.keys(config).sort()).toEqual(["enabled", "headers", "run_scoped", "timeout", "type", "url"]);
+    expect(Object.keys(config).sort()).toEqual(["bearerToken", "enabled", "headers", "run_scoped", "timeout", "type", "url"]);
     expect(config.run_scoped).toBe(true);
     const privateId = upsert.args[upsert.args.indexOf("--id") + 1]!;
     expect(controls[3]!.args).toContain(JSON.stringify([privateId]));
@@ -700,9 +700,13 @@ describe("Aerie coding Runtime adapter", () => {
     expect(JSON.parse(run.args[run.args.indexOf("--mcp-scope-json") + 1]!)).toEqual({ ...emptyScope, server_ids: [privateId, "project"].sort() });
     const bearer = config.headers.Authorization;
     expect(bearer).toMatch(/^Bearer /);
+    expect(config.bearerToken).toBe(bearer.slice(7));
+    expect(config.headers["x-voxloom-knowledge-token"]).toBe(config.bearerToken);
     for (const command of f.process.calls) {
       expect(JSON.stringify([command.args, command.environment])).not.toContain(bearer);
       if (command !== upsert) expect(command.stdin).not.toContain(bearer);
+      expect(JSON.stringify([command.args, command.environment])).not.toContain(config.bearerToken);
+      if (command !== upsert) expect(command.stdin).not.toContain(config.bearerToken);
     }
     expect(run.stdin).toContain("KNOWLOOM"); expect(run.stdin).toContain("kb_a");
     expect(run.stdin).not.toContain("mcp_scope");

@@ -29,6 +29,18 @@ for (const mode of ["approval", "automatic"] as const) test(`silent observation 
   } finally {f.close();}
 });
 
+test("a host-owned card send is durable without a text permit", async () => {
+  const f=fixture("automatic");
+  const consumer={recoverActive:()=>[{identity:f.identity,conversationId:"room",messageId:"question",senderId:"sender",taskId:"task"}],result:async()=>({status:"completed",text:"answer"}),complete:async()=>{}};
+  const delivery=new TwinDelivery(f.store,consumer,{snapshot:()=>f.snapshot,isCurrent:()=>true,isResultCurrent:()=>true},()=>({send:async()=>({status:"sent",via:"card"})}));
+  try {
+    const draft=await delivery.onTaskResult("task",{status:"completed",text:"answer"});
+    expect(draft?.status).toBe("sent");
+    expect(f.store.deliveryForTask("task")?.status).toBe("sent");
+    await delivery.drain();
+  } finally {f.close();}
+});
+
 test("a silent acknowledgement can recover after interruption without creating a group draft", async () => {
   const f=fixture();let attempts=0,sends=0;
   const consumer={recoverActive:()=>[{identity:f.identity,conversationId:"room",messageId:"question",senderId:"sender",taskId:"task"}],result:async()=>({status:"completed",text:"NO_REPLY"}),complete:async()=>{if(++attempts===1)throw Error("interrupted");}};

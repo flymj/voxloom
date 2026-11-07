@@ -4,8 +4,10 @@ export type TwinGroupCandidate = TwinCandidateInput;
 export type TwinTransportRecord = { type: "ready"; eventKey?: string; subscriptionId?: string } | { type: "error"; reason: string; retryable?: boolean; retryAfterMs?: number } | {
   type: "message" | "mention"; conversationId: string; messageId: string; senderId: string; text: string;
   senderName?: string; replyToMessageId?: string;
+  /** Host-written prior answer; context only, never a trigger. */
+  assistant?: boolean;
 };
-export type TwinSendReceipt = { status: "sent"; messageId?: string } | { status: "accepted"; messageId?: string } | { status: "failed" | "unknown"; reason: string } | { status: "not_started_busy" };
+export type TwinSendReceipt = { status: "sent"; messageId?: string; via?: "card" } | { status: "accepted"; messageId?: string } | { status: "failed" | "unknown"; reason: string } | { status: "not_started_busy" };
 /** expectedSenderId comes from the verified triggering message, never from a client-supplied alias. */
 export interface TwinSendInput { conversationId:string; replyToMessageId:string; expectedSenderId:string; text:string; idempotencyKey:string }
 export interface TwinDwsPort {
