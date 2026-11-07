@@ -9,7 +9,7 @@ import type {
   StreamRecordView,
 } from "../accounts/personal-tools/channel-ledger.ts";
 import type { ReadPage } from "../accounts/personal-tools/run-events/log-store.ts";
-import { STATUS_TEXT, type StatusCode } from "../accounts/personal-tools/run-events/model.ts";
+import { STATUS_TEXT, type StageCode, type StatusCode } from "../accounts/personal-tools/run-events/model.ts";
 import {
   eventAudience,
   type VisibilityFacts,
@@ -61,6 +61,20 @@ export function formatGroupProgress(texts: readonly string[]): string {
   const lines = groupProgressLines(texts);
   if (lines.length === 0) return "";
   return `进展\n${lines.map(line => `- ${line}`).join("\n")}`;
+}
+
+/**
+ * One measured activity line for a card that is still running: how many tool
+ * steps the run has started and what it is doing right now. It reports the
+ * run's own stage, never what a tool returned and never a claimed finding, so
+ * it cannot contradict the answer or turn into a tool-by-tool receipt. The
+ * card rewrites this line in place instead of appending to it.
+ */
+export function formatActivityLine(steps: number, stage: StageCode | null): string {
+  if (stage === null || stage === "run_started" || steps <= 0) return "";
+  if (stage === "tool_batch") return `正在执行第 ${steps} 步工具调用`;
+  if (stage === "reply_started") return `已完成 ${steps} 步工具调用，正在整理结论`;
+  return `已完成 ${steps} 步工具调用，正在推进下一步`;
 }
 const PREVIEW_THROTTLE_MS = 250;
 const PREVIEW_TITLE = "任务回复";
@@ -736,9 +750,12 @@ export class StreamDeliveryPump {
     let status: StatusCode | null = null;
     let question: string | null = null;
     let questionInteraction: StreamStart["questionInteraction"];
+    let stageCode: StageCode | null = null;
+    let toolSteps = 0;
     for (const logged of page.events) {
       const event = logged.event;
-      if (event.kind === "status") { status = event.code; if (event.code !== "waiting_input") { question = null; questionInteraction = undefined; } }
+      if (event.kind === "stage") { stageCode = event.code; if (event.code === "tool_batch") toolSteps += 1; }
+      else if (event.kind === "status") { status = event.code; if (event.code !== "waiting_input") { question = null; questionInteraction = undefined; } }
       else if (event.kind === "question") { question = event.text; questionInteraction = event.interaction; status = "waiting_input"; }
     }
     if (claim.terminal) {
@@ -813,12 +830,16 @@ export class StreamDeliveryPump {
     const structuredProgress = record.conversationKind === "group" && this.#send.capabilities(record.connectionId).structuredProgress === true;
     const progress = structuredProgress ? (!claim.terminal && !allowsQuestion && allowsCommitted && !degraded ? groupProgressLines([...progressById.values()].map(text => replyPathPolicy().sanitize(text))) : []) : undefined;
     const progressText = !structuredProgress && !claim.terminal && allowsCommitted && !answerVisible ? formatGroupProgress([...progressById.values()]) : "";
+    // What the run is doing right now, so a long tool-only stretch still reads
+    // as work in progress. Measured from stage events only: no tool output, no
+    // invented finding, and no accumulated history.
+    const activityText = !claim.terminal && allowsCommitted && !answerVisible && !degraded ? formatActivityLine(toolSteps, stageCode) : "";
     const payload = buildCardPayload({
       separateParagraphs: record.conversationKind === "group",
       committed: allowsCommitted ? [...(progressText ? [progressText] : []), ...committed] : [],
       candidate: allowsCandidate ? candidate : null,
       degraded,
-      stageText: "",
+      stageText: activityText,
       statusText: groupReply && (!claim.terminal || page.events.some(e=>e.event.kind === "terminal" && e.event.code === "completed")) ? "" : claim.terminal ? `${this.#terminalText(record)}${record.conversationKind === "group" && !allowsCommitted && committed.length > 0 ? "\n结果仅向发起人提供，请查看私聊或控制台。" : ""}` : status === null ? "" : `${STATUS_TEXT[status]}${record.conversationKind === "group" && (status === "waiting_approval" || (status === "waiting_input" && !allowsQuestion)) ? "\n请发起人查看私聊或控制台处理。" : ""}`,
       question: allowsQuestion ? question : null,
     });

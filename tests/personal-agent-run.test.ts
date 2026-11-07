@@ -120,6 +120,8 @@ test("builds a read-only, grant-free general run from the owner's pinned definit
   expect(input.sessionScopeId).not.toMatch(/:foreground/);
   expect(PERSONAL_TASK_HOST_NOTE).not.toMatch(/ref|credential|digest|token/i);
   expect(PERSONAL_TASK_HOST_NOTE).toContain("in Chinese");
+  expect(PERSONAL_TASK_HOST_NOTE).toContain("roughly every three to five");
+  expect(PERSONAL_TASK_HOST_NOTE).toContain("never about a tool having run");
   expect(statSync(input.workspaceRoot!).mode & 0o777).toBe(0o700);
   expect(input.workspaceRoot!.startsWith(f.paths.resourceWorkspacesDir)).toBe(true);
 });
