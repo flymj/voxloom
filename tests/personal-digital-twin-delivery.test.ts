@@ -3,18 +3,44 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
-import { TwinDelivery } from "../src/accounts/personal-tools/digital-twin/delivery.ts";
+import { TwinDelivery, type TwinDeliveryConsumer } from "../src/accounts/personal-tools/digital-twin/delivery.ts";
 import { TwinTriggerConsumer } from "../src/accounts/personal-tools/digital-twin/admission.ts";
 
-function fixture(mode:"approval"|"automatic"="approval") {
+function fixture(mode:"approval"|"automatic"="approval",options:{monitorAction?:"owner"|"group"|"prompt";evaluationId?:string;resultText?:string}={}) {
   const path=realpathSync(mkdtempSync(join(tmpdir(),"twin-delivery-fixture-"))), control=PersonalControlStore.open(path,{isUserEnabled:()=>true}), store=control.digitalTwins();
   const identity={ownerAccountId:"owner",organizationId:"org",subjectId:"self",generation:1};
   store.saveConfig("owner",{agentId:"agent",identity},0);store.saveConfig("owner",{agentId:"agent",identity,enabled:true},1);
   const [candidate]=store.saveCandidates(identity,[{conversationId:"room",name:"Room"}],Date.now());const [selected]=store.selectGroups(identity,[candidate!.id],Date.now());
   const group=store.updateGroup("owner",selected!.id,{enabled:true,replyMode:mode},1);
-  const snapshot={version:2 as const,twinId:store.legacyDefaultId("owner")!,identity,conversationId:"room",triggerMessageId:"question",senderId:"sender",groupId:group.id,groupRevision:group.revision,configRevision:2,replyMode:mode,agentId:"agent",agentRevision:1,scopeFingerprint:group.shareScope.fingerprint};
-  return {path,control,store,identity,group,snapshot,close:()=>{control.close();rmSync(path,{recursive:true,force:true});}};
+  const snapshot={version:2 as const,twinId:store.legacyDefaultId("owner")!,identity,conversationId:"room",triggerMessageId:"question",senderId:"sender",groupId:group.id,groupRevision:group.revision,configRevision:2,replyMode:mode,agentId:"agent",agentRevision:1,scopeFingerprint:group.shareScope.fingerprint,...(options.monitorAction?{triggerReason:"content_monitor" as const,monitorAction:options.monitorAction,evaluationId:options.evaluationId}:{})};
+  const ownerReceipts=new Map<string,{status:"accepted"|"unknown"|"failed";reason?:string}>(),ownerReceiptReads:Array<{taskId:string;key:string}>=[];
+  return {path,control,store,identity,group,snapshot,ownerReceipts,ownerReceiptReads,resultText:options.resultText??"answer",close:()=>{control.close();rmSync(path,{recursive:true,force:true});}};
 }
+
+function ownerDelivery(f:ReturnType<typeof fixture>,consumer:TwinDeliveryConsumer):TwinDelivery {
+  return new TwinDelivery(f.store,consumer,{snapshot:()=>f.snapshot,isCurrent:()=>true,isResultCurrent:()=>true},()=>({send:async()=>({status:"accepted"})}),Date.now,(_owner,taskId,key)=>{f.ownerReceiptReads.push({taskId,key});return f.ownerReceipts.get(key)??null;});
+}
+
+test("owner monitoring requires accepted owner evidence and never creates a group draft", async () => {
+  const f=fixture("approval",{monitorAction:"owner",evaluationId:"a".repeat(32)});f.ownerReceipts.set("a".repeat(32),{status:"accepted"});
+  const consumer={recoverActive:()=>[{identity:f.identity,conversationId:"room",messageId:"question",senderId:"sender",taskId:"task"}],result:async()=>({status:"completed",text:f.resultText}),complete:async()=>{}};
+  const delivery=ownerDelivery(f,consumer);
+  try {expect(await delivery.reconcileTask("task")).toBeNull();expect(f.store.deliveryForTask("task")).toBeNull();expect(f.ownerReceiptReads).toEqual([{taskId:"task",key:"a".repeat(32)}]);expect(f.store.deliveryResultFacts("task").map(x=>({status:x.status,reason:x.reason}))).toEqual([{status:"completed",reason:null}]);await delivery.drain();} finally {f.close();}
+});
+
+test("missing owner acceptance fails closed without a group draft", async () => {
+  const f=fixture("approval",{monitorAction:"owner",evaluationId:"a".repeat(32)});
+  const consumer={recoverActive:()=>[{identity:f.identity,conversationId:"room",messageId:"question",senderId:"sender",taskId:"task"}],result:async()=>({status:"completed",text:f.resultText}),complete:async()=>{}};
+  const delivery=ownerDelivery(f,consumer);
+  try {expect(await delivery.reconcileTask("task")).toBeNull();expect(f.store.deliveryResultFacts("task").map(x=>({status:x.status,reason:x.reason}))).toContainEqual({status:"failed",reason:"owner_message_unconfirmed"});expect(f.store.deliveryForTask("task")).toBeNull();await delivery.drain();} finally {f.close();}
+});
+
+test("owner action rejects NO_REPLY even when an owner receipt exists", async () => {
+  const f=fixture("approval",{monitorAction:"owner",evaluationId:"a".repeat(32),resultText:"NO_REPLY"});f.ownerReceipts.set("a".repeat(32),{status:"accepted"});
+  const consumer={recoverActive:()=>[{identity:f.identity,conversationId:"room",messageId:"question",senderId:"sender",taskId:"task"}],result:async()=>({status:"completed",text:f.resultText}),complete:async()=>{}};
+  const delivery=ownerDelivery(f,consumer);
+  try {expect(await delivery.reconcileTask("task")).toBeNull();expect(f.store.deliveryResultFacts("task").map(x=>({status:x.status,reason:x.reason}))).toContainEqual({status:"failed",reason:"empty_result"});expect(f.store.deliveryForTask("task")).toBeNull();await delivery.drain();} finally {f.close();}
+});
 
 for (const mode of ["approval", "automatic"] as const) test(`silent observation completes without a ${mode} group draft`, async () => {
   const f=fixture(mode),acks:string[]=[];let sends=0,active=true;

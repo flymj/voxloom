@@ -876,9 +876,12 @@ export class PersonalControlStore {
   twinReceipts(agentRevision:(owner:string,agentId:string)=>number|null):TwinReceipts {
     if(this.#closed || this.#readOnly)fail("UNAVAILABLE");return new TwinReceipts(this.#db,this.#isUserEnabled,agentRevision);
   }
+  twinMonitorStore(agentRevision:(owner:string,agentId:string)=>number|null=()=>null):TwinMonitorStore {
+    if(this.#closed || this.#readOnly)fail('UNAVAILABLE');return new TwinMonitorStore(this.#db,agentRevision);
+  }
   twinMonitorRunner(options:Omit<TwinMonitorRunnerOptions,"store">):TwinMonitorRunner {
     if(this.#closed || this.#readOnly)fail('UNAVAILABLE');
-    return new TwinMonitorRunner(this.#db,{...options,store:new TwinMonitorStore(this.#db,options.agentRevision??(()=>1))});
+    return new TwinMonitorRunner(this.#db,{...options,store:this.twinMonitorStore(options.agentRevision??(()=>1))});
   }
   twinInstanceCatchup(agentRevision:(owner:string,agentId:string)=>number|null=()=>null,observe?:(identity:import('./digital-twin/model.ts').TwinIdentity,event:import('./digital-twin/admission.ts').TwinMessage,routed:import('./digital-twin/routing.ts').TwinRouteResult,self:string)=>void):TwinInstanceCatchupStore {
     if(this.#closed || this.#readOnly)fail('UNAVAILABLE');

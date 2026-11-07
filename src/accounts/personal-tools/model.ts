@@ -106,7 +106,7 @@ export interface PersonalRequestSource {
   /** Host-only frozen ingress settings; never part of caller task input or public task source. */
   ingressContext?: InstallationRunContext;
   /** Captured by the host; never accepted as browser or model authority. */
-  digitalTwin?: { version?: 2; twinId?: string; identity: import("./digital-twin/model.ts").TwinIdentity; configRevision: number; groupId: string; groupRevision: number; replyMode: "approval" | "automatic"; agentId: string; scopeFingerprint: string; triggerReason?: "platform_mention" | "text_alias"; batchMessageIds?: readonly string[]; batchFilesInboxId?: string };
+  digitalTwin?: { version?: 2; twinId?: string; identity: import("./digital-twin/model.ts").TwinIdentity; configRevision: number; groupId: string; groupRevision: number; replyMode: "approval" | "automatic"; agentId: string; scopeFingerprint: string; triggerReason?: "platform_mention" | "text_alias" | "content_monitor"; monitorAction?: import("./digital-twin/monitor-model.ts").TwinMonitorAction; evaluationId?: string; batchMessageIds?: readonly string[]; batchFilesInboxId?: string };
   provider: "web" | "dingtalk" | "workbench" | "routine" | "agent" | "a2a" | "digital_twin" | "mcp";
   /** Configured application/organization namespace from trusted ingress; never a display-name lookup. */
   connectionScope: string;

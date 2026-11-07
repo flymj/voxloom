@@ -20,6 +20,9 @@ export interface TwinDeliveryAuthority {
   identity: TwinIdentity; conversationId: string; triggerMessageId: string; senderId: string;
   groupId: string; configRevision: number; groupRevision: number; replyMode: "approval" | "automatic";
   agentId: string; agentRevision: number; scopeFingerprint: string;
+  triggerReason?: "platform_mention" | "text_alias" | "content_monitor";
+  monitorAction?: TwinMonitorAction;
+  evaluationId?: string;
 }
 export type TwinDraftStatus = "pending" | "awaiting_approval" | "sending" | "accepted" | "sent" | "rejected" | "cancelled" | "expired" | "failed" | "unknown";
 export interface TwinDraft {

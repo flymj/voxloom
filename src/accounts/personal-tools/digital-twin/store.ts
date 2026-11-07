@@ -102,7 +102,8 @@ export class TwinStore {
         const instance=new TwinInstances(this.db,this.isEnabled).get(a.identity.ownerAccountId,a.twinId);
         const row=this.db.query<GroupRow,[string,string,string]>('SELECT * FROM twin_groups WHERE owner=? AND twin_id=? AND id=?').get(a.identity.ownerAccountId,a.twinId,a.groupId);
         const group=row?groupView(row):null;
-        return !!instance?.enabled && instance.archivedAt===null && instance.revision===a.configRevision && instance.agentId===a.agentId && identity(instance.identity)===identity(a.identity)
+        const monitorValid=a.triggerReason!=='content_monitor' || (!!a.evaluationId && group?.monitorEnabled===true && group.monitorAction===a.monitorAction && !!this.db.query('SELECT 1 FROM twin_monitor_evaluations WHERE evaluation_id=? AND twin_id=? AND group_id=? AND state=? AND task_id=? AND group_revision=? AND monitor_action=?').get(a.evaluationId,a.twinId,a.groupId,'queued',draft.taskId,a.groupRevision,a.monitorAction));
+        return monitorValid && !!instance?.enabled && instance.archivedAt===null && instance.revision===a.configRevision && instance.agentId===a.agentId && identity(instance.identity)===identity(a.identity)
           && !!group?.enabled && group.revision===a.groupRevision && group.replyMode===a.replyMode && group.conversationId===a.conversationId && identity(group.identity)===identity(a.identity) && group.shareScope.fingerprint===a.scopeFingerprint;
       }
       if(a.twinId!==undefined || a.version!==undefined)return false;

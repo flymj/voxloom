@@ -16,6 +16,15 @@ test('four original requests become three exact request groups with every origin
  expect(body.instructions).toContain('先整理');expect(body.instructions).toContain('事项数量');
  expect(body.instructions).toContain('只处理 requests');
 });
+test('monitor metadata and owner idempotency guidance stay trusted and singleton',()=>{
+ const evaluationId='a'.repeat(32),result=buildTwinBatchInput([message('monitor','release incident')],[],{instructions:'关注事故和发布',monitorAction:'owner',evaluationId});
+ const body=JSON.parse(result.input);
+ expect(body.group).toEqual({instructions:'关注事故和发布',monitorAction:'owner',evaluationId});
+ expect(body.instructions).toContain('group.monitorAction=owner');
+ expect(body.instructions).toContain('idempotency_key 必须等于 group.evaluationId');
+ expect(()=>buildTwinBatchInput([message('one','one'),message('two','two')],[],{monitorAction:'group',evaluationId})).toThrow();
+});
+
 test('oversized text is delivered in a full immutable attachment instead of clipping it to the task input budget',()=>{
  const text='完整原文'.repeat(20000),result=buildTwinBatchInput([message('long',text)],[]);
  expect(Buffer.byteLength(result.input)).toBeLessThan(65536);
