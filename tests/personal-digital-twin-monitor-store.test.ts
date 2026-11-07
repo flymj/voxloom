@@ -95,6 +95,15 @@ test("expired pending work overflows at the claim boundary without a new message
   f.close();
 });
 
+test("enqueue expiry clears a recovered lease along with the pending state", () => {
+  const f = monitorFixture(), store = storeFor(f.db);
+  const old = store.enqueue(f.group, f.event, 1_000);
+  store.claimNext(f.group.twinId, f.group.id, 1_100, "worker-expired", 30_000);
+  store.enqueue(f.group, { ...f.event, messageId: "new-message" }, 1_101 + 86_400_000);
+  expect(store.get(old.evaluationId)).toMatchObject({ state: "overflow", reason: "evaluation_expired", leaseOwner: null, leaseUntil: null });
+  f.close();
+});
+
 test("telemetry rows never include the monitor prompt", () => {
   const f = monitorFixture(), store = storeFor(f.db);
   const evaluation = store.enqueue(f.group, f.event, 1_000);

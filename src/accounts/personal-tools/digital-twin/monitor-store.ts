@@ -141,7 +141,7 @@ export class TwinMonitorStore {
   enqueue(group: TwinInstanceGroup, event: TwinMessage, now: number): MonitorEvaluation {
     integer(now);
     return this.db.transaction(() => {
-      this.db.query("UPDATE twin_monitor_evaluations SET state='overflow',reason='evaluation_expired',updated_at=? WHERE twin_id=? AND group_id=? AND state='pending' AND updated_at<?")
+      this.db.query("UPDATE twin_monitor_evaluations SET state='overflow',reason='evaluation_expired',lease_owner=NULL,lease_until=NULL,updated_at=? WHERE twin_id=? AND group_id=? AND state='pending' AND updated_at<?")
         .run(now, group.twinId, group.id, now - DAY);
       const count = this.countPending(group.twinId, group.id);
       const evaluationId = this.insert(group, event, count >= MAX_PENDING ? "overflow" : "pending", count >= MAX_PENDING ? "evaluation_overflow" : null, now);
