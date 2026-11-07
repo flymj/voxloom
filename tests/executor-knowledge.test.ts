@@ -21,7 +21,7 @@ test("executor selects its own run grant, excluding foreign private and legacy p
   }, false);
   expect(prepared.mcp_scope.server_ids).toEqual([grant.serverId, "public-notes"]);
   expect(prepared.kbIds).toEqual(["kb_a"]);
-  expect(writes).toEqual([{name:grant.serverId,config:expect.objectContaining({run_scoped:true,headers:{Authorization:`Bearer ${grant.token}`}})}]);
+  expect(writes).toEqual([{name:grant.serverId,config:expect.objectContaining({run_scoped:true,bearerToken:grant.token,headers:{Authorization:`Bearer ${grant.token}`,"x-voxloom-knowledge-token":grant.token}})}]);
 });
 test("unavailable and mislabelled private inventories fail closed", async () => {
   for (const servers of [[row("public")], [row(grant.serverId, false)], [row(grant.serverId, true), row("knowloom-scope-"+"c".repeat(36), false)]]) {
@@ -131,7 +131,7 @@ test("Runtime retirement clears the persisted private bearer and preserves anoth
       expect(stored).not.toBeNull();
       return JSON.parse(stored!.payload) as Record<string, unknown>;
     };
-    expect(read(first.serverId).headers).toEqual({ Authorization: `Bearer ${first.token}` });
+    expect(read(first.serverId).headers).toEqual({ Authorization: `Bearer ${first.token}`, "x-voxloom-knowledge-token": first.token });
     await host.releaseExternalKnowledge(first.serverId);
     expect(read(first.serverId)).toMatchObject({ run_scoped: true, enabled: false, status: "disabled", headers: {} });
     expect(JSON.stringify(read(first.serverId))).not.toContain(first.token);
