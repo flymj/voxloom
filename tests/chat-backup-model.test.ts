@@ -40,10 +40,30 @@ test.each(["length", "max_tokens", "max_output_tokens", "incomplete", "error", "
   } finally { await f.close(); }
 });
 
-test.each(["content_filter", "refusal", "safety", "blocked"])("chat does not route around an authoritative %s refusal", async reason => {
+test.each(["content_filter", "refusal", "safety", "blocked"])("chat switches once after an authoritative %s refusal", async reason => {
   const f = chatFixture({ content: "无法回答", stop_reason: reason });
-  try { await expect(f.host.run(f.input)).rejects.toThrow(); expect(f.calls).toEqual(["primary"]); }
-  finally { await f.close(); }
+  try {
+    expect((await f.host.run(f.input)).resultText).toBe("完整回答");
+    expect(f.calls).toEqual(["primary", "backup"]);
+  } finally { await f.close(); }
+});
+
+test("a security-classified provider failure permits one backup", async () => {
+  const f = chatFixture({ errorCode: "security" });
+  try {
+    expect((await f.host.run(f.input)).resultText).toBe("完整回答");
+    expect(f.calls).toEqual(["primary", "backup"]);
+  } finally { await f.close(); }
+});
+
+test("a backup refusal terminates without a third request", async () => {
+  const f = chatFixture({ content: "primary refusal", stop_reason: "refusal" }, false, "refusal");
+  try {
+    await expect(f.host.run(f.input)).rejects.toMatchObject({ code: "chat_backup_failed" });
+    expect(f.calls).toEqual(["primary", "backup"]);
+    await expect(f.host.run(f.input)).rejects.toMatchObject({ code: "chat_backup_failed" });
+    expect(f.calls).toEqual(["primary", "backup"]);
+  } finally { await f.close(); }
 });
 
 test("a successful question stays on primary and backup failure never switches again", async () => {
@@ -77,14 +97,14 @@ test("unconfigured Agents retain their existing completion behavior", async () =
   finally { await f.close(); }
 });
 
-function chatFixture(primary: Record<string, unknown>, backupFails = false) {
+function chatFixture(primary: Record<string, unknown>, backupFails = false, backupStopReason = backupFails ? "incomplete" : "stop") {
   const root = mkdtempSync(join(tmpdir(), "chat-backup-stop-")), paths = resolvePaths(root), calls: string[] = [];
   mkdirSync(paths.runtimeDataDir, { recursive: true });
   const handle = { async dispatch(method: string, params: Record<string, unknown>) {
     if (method !== "runtime.model.complete_prompt") throw new Error(method);
     calls.push(String(params.model_id));
     if (params.model_id === "primary" && typeof primary.errorCode === "string") return { status: 502, payload: { error: { code: primary.errorCode, message: primary.errorCode } } };
-    return { status: 200, payload: { ok: true, result: params.model_id === "primary" ? primary : { content: backupFails ? "" : "完整回答", stop_reason: backupFails ? "incomplete" : "stop" } } };
+    return { status: 200, payload: { ok: true, result: params.model_id === "primary" ? primary : { content: backupFails ? "" : "完整回答", stop_reason: backupStopReason } } };
   }, async close() {} };
   const host = Reflect.construct(RuntimeHost, [handle, { paths, sessionStore: {} }, undefined, null]) as RuntimeHost;
   const input = { chatIsolation: true, correlationId: "one", sessionScopeId: "chat", workspaceId: "ws", instructionRevision: 1, requestedCapabilities: ["read"] as const, instructions: ["用中文回答"], modelId: "primary", backupModelId: "backup", message: "你好" };

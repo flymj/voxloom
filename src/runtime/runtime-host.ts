@@ -113,6 +113,7 @@ import { answerLaneAwareness, commonAgentAwareness } from "./agent-awareness.ts"
 import { renderKnowloomAnswerFacts } from "../knowledge/context.ts";
 import { retrievalQuestionWithContext, type KnowloomKbAnswers, type RecentTurn } from "../knowledge/kb-answers.ts";
 import { completeBuiltinChat } from "./builtin-chat.ts";
+import { failoverReason, shouldFallbackAfterModelError } from "./safety-fallback.ts";
 import { isVoxloomProductTurn } from "./product-turn.ts";
 import { resolveMemoryBlocks, resolveMemorySlot, type ForegroundMemoryPort } from "../knowledge/memory-profile.ts";
 import {
@@ -1847,11 +1848,12 @@ export class RuntimeHost implements CodingRuntimePort {
               try { return await complete(); }
               catch (error) {
                 const detail = error instanceof Error ? `${"code" in error ? error.code : error.name} ${error.message}` : "provider_request_failed";
-                if (failover !== null || input.backupModelId == null || input.backupModelId === input.modelId || state.cancelled || state.controller.signal.aborted || this.#closed || /cancel|budget|deadline|approval|permission|authority|security|content_filter|refusal|safety/iu.test(detail) || error instanceof RuntimeHostError && (NON_RETRYABLE_RUNTIME_RPC_CODES.has(error.code) || error.code === "runtime_contract_invalid")) throw error;
+                if (failover !== null && error instanceof RuntimeHostError && error.code === "model_refusal") throw new RuntimeHostError("chat_backup_failed", "The primary and backup models could not complete this task", false);
+                if (failover !== null || input.backupModelId == null || input.backupModelId === input.modelId || state.cancelled || state.controller.signal.aborted || this.#closed || !shouldFallbackAfterModelError(detail) || error instanceof RuntimeHostError && (NON_RETRYABLE_RUNTIME_RPC_CODES.has(error.code) || error.code === "runtime_contract_invalid")) throw error;
                 await deltaTail.current;
                 if (deliveryError) throw deliveryError;
                 if (state.cancelled || state.controller.signal.aborted || this.#closed) throw error;
-                const reason = /timeout|timed_out/iu.test(detail) ? "provider_timeout" : /rate[_-]?limit|quota|throttl/iu.test(detail) ? "provider_rate_limited" : /model_incomplete/iu.test(detail) ? "model_incomplete" : /model_empty_response/iu.test(detail) ? "model_empty_response" : "provider_request_failed";
+                const reason = failoverReason(detail);
                 failover = { from_model_id: input.modelId, to_model_id: input.backupModelId, reason, request_id: primaryRequestId, sequence: sequence + 2, occurred_at: Date.now() };
                 db.transaction(() => {
                   db.query("INSERT INTO chat_completion_failovers(runtime_run_id,from_model_id,to_model_id,reason,sequence,occurred_at,request_id) VALUES(?,?,?,?,?,?,?)").run(runtimeRunId, failover!.from_model_id, failover!.to_model_id, failover!.reason, failover!.sequence, failover!.occurred_at, primaryRequestId);
@@ -1859,7 +1861,11 @@ export class RuntimeHost implements CodingRuntimePort {
                 }).immediate();
                 sequence = failover.sequence;
                 await announceFailover(failover);
-                return await complete();
+                try { return await complete(); }
+                catch (backupError) {
+                  if (backupError instanceof RuntimeHostError && backupError.code === "model_refusal") throw new RuntimeHostError("chat_backup_failed", "The primary and backup models could not complete this task", false);
+                  throw backupError;
+                }
               }
             },
           });
