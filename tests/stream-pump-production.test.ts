@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import { CHANNEL_LEDGER_SCHEMA_VERSION, ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
 import type { UserRunEvent } from "../src/accounts/personal-tools/run-events/model.ts";
 import { RunEventLog } from "../src/accounts/personal-tools/run-events/log-store.ts";
+import { projectOutputEvent } from "../src/accounts/personal-tools/run-events/projection.ts";
 import { formatGroupProgress, groupProgressLines, StreamDeliveryPump, type StreamSendPort, type StreamTraceStep } from "../src/dispatch/stream-pump.ts";
 
 const cleanup: Array<() => void> = [];
@@ -234,6 +235,123 @@ test("a reset candidate that is absent from the actual card cannot clear the rea
   f.ledger.publishStreamVersion(f.id, 1, "reset"); f.pump(); await f.tick();
   expect(f.calls[0]!.content).not.toContain("Discarded");
   expect(f.replies).toEqual([]);
+});
+
+test("direct completion retries retain a provisional draft through empty tool turns and interruption", async () => {
+  const f = fixture(); let seq = 0, version = 0;
+  const append = (event: UserRunEvent) => f.log.appendBatch(f.id, f.user, false, [{ source: { taskId: f.id, runRound: 1, sourceSeq: ++seq }, event }]);
+  const deliver = async () => { f.ledger.publishStreamVersion(f.id, ++version, `draft-${version}`); await f.tick(); };
+  append({ kind: "body.commit", outputId: "intro", text: "我先确认一下上下文", purpose: "progress" });
+  append({ kind: "body.start", outputId: "draft" });
+  const draft = "已有分析：本体需要区分概念、关系和证据。".repeat(60);
+  append({ kind: "body.delta", outputId: "draft", delta: draft });
+  f.pump(); await deliver();
+  expect(f.calls.at(-1)!.content).toContain(draft);
+  for (const event of projectOutputEvent({ kind: "discarded", outputId: "draft", reasonCode: "termination_goal_misaligned", sequence: 1, occurredAt: 0 })) append(event);
+  await deliver();
+  expect(f.calls.at(-1)!.content).toContain(draft);
+  expect(f.calls.at(-1)!.content).toContain("尚未验证");
+  append({ kind: "body.start", outputId: "tools" }); await deliver();
+  expect(f.calls.at(-1)!.content).toContain(draft);
+  append({ kind: "body.reset", outputId: "tools", reasonCode: "tool_turn" }); await deliver();
+  expect(f.calls.at(-1)!.content).toContain(draft);
+  append({ kind: "terminal", code: "failed", reasonCode: "executor_disconnected" });
+  f.ledger.publishStreamVersion(f.id, ++version, "interrupted"); f.ledger.markStreamTerminal(f.id, version); await f.tick();
+  expect(f.calls.at(-1)!.content).toContain(draft);
+  expect(f.calls.at(-1)!.content).toContain("尚未验证");
+  expect(f.calls.at(-1)!.content).toContain("未完成");
+  expect(f.calls.at(-1)!.content).not.toContain("我先确认一下上下文");
+  expect(f.log.finalBody(f.id)).toBe("我先确认一下上下文");
+});
+
+test("direct interrupted streaming keeps unfinished text even without a completion retry", async () => {
+  const f = fixture();
+  f.log.appendBatch(f.id, f.user, true, [
+    { source: { taskId: f.id, runRound: 1, sourceSeq: 1 }, event: { kind: "body.delta", outputId: "draft", delta: "PARTIAL ANALYSIS" } },
+    { source: { taskId: f.id, runRound: 1, sourceSeq: 2 }, event: { kind: "terminal", code: "stream_lost" } },
+  ]);
+  f.ledger.publishStreamVersion(f.id, 1, "interrupted"); f.ledger.markStreamTerminal(f.id, 1); f.pump(); await f.tick();
+  expect(f.calls.at(-1)!.content).toContain("PARTIAL ANALYSIS");
+  expect(f.calls.at(-1)!.content).toMatch(/未完成.*尚未验证/);
+});
+
+test.each([undefined, "intro"])("direct failed task with progress alone never presents commentary as its answer (result %s)", async resultOutputId => {
+  const f = fixture();
+  f.log.appendBatch(f.id, f.user, true, [
+    { source: { taskId: f.id, runRound: 1, sourceSeq: 1 }, event: { kind: "body.commit", outputId: "intro", text: "STALE INTRO", purpose: "progress" } },
+    { source: { taskId: f.id, runRound: 1, sourceSeq: 2 }, event: { kind: "terminal", code: "failed", ...(resultOutputId === undefined ? {} : { resultOutputId }) } },
+  ]);
+  f.ledger.publishStreamVersion(f.id, 1, "failed"); f.ledger.markStreamTerminal(f.id, 1); f.pump(); await f.tick();
+  expect(f.calls.at(-1)!.content).not.toContain("STALE INTRO");
+});
+
+test("direct interrupted retained reply survives pump restart and terminal fallback", async () => {
+  const f = fixture(); let seq = 0;
+  const append = (event: UserRunEvent) => f.log.appendBatch(f.id, f.user, false, [{ source: { taskId: f.id, runRound: 1, sourceSeq: ++seq }, event }]);
+  append({ kind: "body.delta", outputId: "draft", delta: "RETAINED ANALYSIS" });
+  append({ kind: "body.reset", outputId: "draft", reasonCode: "completion_rejected" });
+  f.ledger.publishStreamVersion(f.id, 1, "draft"); const first = f.pump(); await f.tick(); first.stop();
+  f.hangUpdates(); f.pump();
+  append({ kind: "stage", code: "tool_batch" });
+  append({ kind: "terminal", code: "failed", reasonCode: "executor_disconnected" });
+  f.ledger.publishStreamVersion(f.id, 2, "failed"); f.ledger.markStreamTerminal(f.id, 2); await f.tick(); await f.tick();
+  const fallback = f.calls.find(call => call.op === "fallback");
+  expect(fallback?.content).toContain("RETAINED ANALYSIS");
+  expect(fallback?.content).toMatch(/未完成.*尚未验证/);
+});
+
+test("retained direct drafts cannot cross a sealed question into its resumed card", async () => {
+  const f = fixture();
+  const events: UserRunEvent[] = [
+    { kind: "body.delta", outputId: "old", delta: "PRE-QUESTION DRAFT" },
+    { kind: "body.reset", outputId: "old", reasonCode: "completion_rejected" },
+    { kind: "question", text: "Which project?" },
+  ];
+  const written = f.log.appendBatch(f.id, f.user, false, events.map((event, index) => ({ source: { taskId: f.id, runRound: 1, sourceSeq: index + 1 }, event })));
+  const resumed = `${f.id}:after-question:${written.at(-1)!.readSeq}`;
+  f.ledger.ensureStreamRecord({ streamId: resumed, intakeId: f.id, targetKind: "direct", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn", conversationId: "cv", conversationKind: "direct", recipient: { subjectKind: "staff", subjectId: "staff" }, mode: "streaming" });
+  f.ledger.publishStreamVersion(f.id, 1, "question"); f.ledger.markStreamTerminal(f.id, 1);
+  f.log.appendBatch(f.id, f.user, true, [{ source: { taskId: f.id, runRound: 2, sourceSeq: 1 }, event: { kind: "terminal", code: "failed" } }]);
+  f.ledger.publishStreamVersion(resumed, 1, "resumed-failed"); f.ledger.markStreamTerminal(resumed, 1);
+  f.pump(); await f.tick(); await f.tick();
+  expect(f.calls.filter(call => call.op === "start")).toHaveLength(2);
+  expect(f.calls[0]!.content).toContain("Which project?");
+  expect(f.calls.every(call => !call.content.includes("PRE-QUESTION DRAFT"))).toBe(true);
+});
+
+test("direct retry replaces retained draft with meaningful text and then the accepted result", async () => {
+  const f = fixture(); let seq = 0;
+  const append = (event: UserRunEvent) => f.log.appendBatch(f.id, f.user, false, [{ source: { taskId: f.id, runRound: 1, sourceSeq: ++seq }, event }]);
+  append({ kind: "body.start", outputId: "old" });
+  append({ kind: "body.delta", outputId: "old", delta: "PREVIOUS DRAFT" });
+  append({ kind: "body.reset", outputId: "old", reasonCode: "completion_rejected" });
+  append({ kind: "body.start", outputId: "new" });
+  append({ kind: "body.delta", outputId: "new", delta: "  \n" });
+  f.ledger.publishStreamVersion(f.id, 1, "whitespace"); f.pump(); await f.tick();
+  expect(f.calls.at(-1)!.content).toContain("PREVIOUS DRAFT");
+  append({ kind: "body.delta", outputId: "new", delta: "REVISED ANSWER" });
+  f.ledger.publishStreamVersion(f.id, 2, "replacement"); await f.tick();
+  expect(f.calls.at(-1)!.content).toContain("REVISED ANSWER");
+  expect(f.calls.at(-1)!.content).not.toContain("PREVIOUS DRAFT");
+  append({ kind: "body.commit", outputId: "new", text: "ACCEPTED ANSWER" });
+  append({ kind: "terminal", code: "completed", resultOutputId: "new" });
+  f.ledger.publishStreamVersion(f.id, 3, "accepted"); f.ledger.markStreamTerminal(f.id, 3); await f.tick();
+  expect(f.calls.at(-1)!.content).toContain("ACCEPTED ANSWER");
+  expect(f.calls.at(-1)!.content).not.toMatch(/PREVIOUS DRAFT|REVISED ANSWER|尚未验证/);
+});
+
+test.each(["permission_denied", "attestation_rejected", "completion_verification_rejected", "unknown", "tool_turn"])("direct %s rejection clears draft retention", async reasonCode => {
+  const f = fixture(); let seq = 0;
+  const append = (event: UserRunEvent) => f.log.appendBatch(f.id, f.user, false, [{ source: { taskId: f.id, runRound: 1, sourceSeq: ++seq }, event }]);
+  append({ kind: "body.start", outputId: "draft" });
+  append({ kind: "body.delta", outputId: "draft", delta: "UNSAFE DRAFT" });
+  append({ kind: "body.reset", outputId: "draft", reasonCode: "completion_rejected" });
+  append({ kind: "body.start", outputId: "next" });
+  append({ kind: "body.delta", outputId: "next", delta: "UNSAFE REPLACEMENT" });
+  append({ kind: "body.reset", outputId: "next", reasonCode });
+  append({ kind: "terminal", code: "failed" });
+  f.ledger.publishStreamVersion(f.id, 1, "rejected"); f.ledger.markStreamTerminal(f.id, 1); f.pump(); await f.tick();
+  expect(f.calls.at(-1)!.content).not.toContain("UNSAFE");
 });
 
 test("group progress is a five-entry window, final streaming replaces it, and history remains durable",async()=>{

@@ -54,6 +54,8 @@ export interface ControlContext {
   knowledgeJobs?: Pick<KnowledgeJobDeps, "port" | "accounts" | "signal" | "hostFiles">;
   /** The account's personal memory (one service instance per host). Absent means the deployment has no personal memory. */
   personalMemory?: PersonalMemoryService;
+  /** Host-only private-run binding: visibility for this account's memory of its currently answering Agent only. Never tool arguments or an Agent catalog grant. */
+  currentMemoryAgent?: { accountId: string; ownerAccountId: string; agentId: string };
   /** The principal's own external-account connections (DWS / A1 / GitHub). Absent for anonymous principals. */
   accounts?: {
     authorize(userId: string, provider: string): Promise<PersonalAuthSessionView>;

@@ -225,6 +225,24 @@ const bunStub = [
 
 const scpStub = ["#!/usr/bin/env bash", 'printf \'scp %s\\n\' "$*" >> "$CALLS"', "exit 0", ""].join("\n");
 
+test.each(["missing", "broken", "available"])("executor search preflight requires working ripgrep (%s)", async state => {
+  const start = script.indexOf("# BEGIN executor search preflight");
+  const end = script.indexOf("# END executor search preflight", start);
+  expect(start).toBeGreaterThan(0);
+  expect(end).toBeGreaterThan(start);
+  const block = script.slice(start, end).replaceAll("\\$", "$");
+  await mkdir(join(projectRoot, ".qoder"), { recursive: true });
+  const root = await realpath(await mkdtemp(join(projectRoot, ".qoder", "deploy-rg-")));
+  gateRoots.push(root);
+  if (state !== "missing") {
+    await writeFile(join(root, "rg"), `#!/bin/sh\nexit ${state === "available" ? 0 : 1}\n`);
+    await chmod(join(root, "rg"), 0o755);
+  }
+  const result = spawnSync("/bin/bash", ["-c", "set -eu\n" + block], { encoding: "utf8", env: { ...process.env, PATH: root } });
+  expect(result.status === 0).toBe(state === "available");
+  if (state !== "available") expect(result.stderr).toContain("ripgrep");
+});
+
 test("an already current control schema never re-enters the legacy upgrade gate", async () => {
   const start=script.indexOf('if test -f "${REMOTE_DATA_DIR}/control/personal-tools.sqlite"');
   const block=script.slice(start,script.indexOf('repair_report=',start)).replaceAll('\\$','$');

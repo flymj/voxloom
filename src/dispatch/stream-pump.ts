@@ -712,11 +712,59 @@ export class StreamDeliveryPump {
       return terminal?.kind === "terminal" && terminal.resultOutputId !== undefined ? this.#log.finalBody(record.intakeId) : null;
     }
     const page = this.#cardPage(record);
+    const terminal = page.events.findLast(e => e.event.kind === "terminal")?.event;
+    if (terminal?.kind === "terminal" && terminal.resultOutputId !== undefined) {
+      const result = page.events.findLast(e => e.event.kind === "body.commit" && e.event.outputId === terminal.resultOutputId)?.event;
+      if (result?.kind === "body.commit" && result.purpose === "progress") return null;
+    }
+    if (terminal?.kind === "terminal" && terminal.resultOutputId === undefined && terminal.code !== "completed") {
+      // Interrupted drafts are presentation-only; they never become accepted
+      // results in the durable log. Progress must not masquerade as an answer.
+      return this.#directDraft(page, true) ?? (page.events.flatMap(e => e.event.kind === "body.commit" && e.event.purpose !== "progress" ? [e.event.text] : []).join("\n") || null);
+    }
     const question = page.events.some(e => e.event.kind === "question");
     if (!question && cardStartSeq(record.intakeId, record.streamId) === 0) return this.#log.finalBody(record.intakeId);
     if (question) return page.events.flatMap(e => e.event.kind === "body.commit" ? [e.event.text] : []).join("\n") || null;
     const final = page.events.findLast(e => e.event.kind === "body.commit")?.event;
     return final?.kind === "body.commit" ? final.text : null;
+  }
+
+  /** A bounded card's provisional reply, reconstructed across pump restarts. */
+  #directDraft(page: ReadPage, terminal: boolean): string | null {
+    let current: { outputId: string; text: string } | null = null;
+    let retained: { outputId: string; text: string } | null = null;
+    let checking = false;
+    for (const { event } of page.events) {
+      if (event.kind === "body.start") {
+        if (current?.text.trim()) retained = current;
+        current = { outputId: event.outputId, text: "" };
+      } else if (event.kind === "body.delta") {
+        if (current === null || current.outputId !== event.outputId) current = { outputId: event.outputId, text: "" };
+        current.text += event.delta;
+      } else if (event.kind === "body.commit") {
+        if (event.purpose === "progress" && event.outputId.startsWith("host-progress:")) continue;
+        if (event.purpose !== "progress") { retained = null; checking = false; }
+        else if (retained?.outputId === event.outputId) retained = null;
+        if (current?.outputId === event.outputId) current = null;
+      } else if (event.kind === "body.reset") {
+        if (event.reasonCode === "completion_rejected") {
+          if (current?.outputId === event.outputId && current.text.trim()) retained = current;
+          checking = true;
+        } else if (!["tool_turn", "empty_output", "empty_delivery"].includes(event.reasonCode) || current?.text.trim()) {
+          // Unknown, safety, permission and evidence rejections must clear all
+          // provisional text, including a draft retained from an earlier turn.
+          retained = null;
+          checking = false;
+        }
+        current = null;
+      } else if (event.kind === "question") {
+        current = null; retained = null; checking = false;
+      }
+    }
+    const draft = current?.text.trim() ? current : retained;
+    if (draft === null) return null;
+    return terminal ? `以下为未完成的部分回复，尚未验证：\n\n${draft.text}`
+      : checking || draft === retained ? `以下为暂存回复，尚未验证，正在检查和修订：\n\n${draft.text}` : draft.text;
   }
 
   #terminalCode(record: StreamRecordView): string | null {
@@ -869,6 +917,7 @@ export class StreamDeliveryPump {
           candidate = null;
         }
       }
+      if (record.conversationKind === "direct") candidate = this.#directDraft(page, false);
     }
     // A model turn can stream a full draft before the completion gate rejects it.
     // Group cards show progress until the runtime commits an answer.

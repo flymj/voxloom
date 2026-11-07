@@ -3323,6 +3323,7 @@ export class PersonalToolsService implements PersonalHttpService {
           const live = () => this.#store.readRequest(accountId, tracked.requestId);
           return { ...(operator ? { adminOperator: true as const } : {}), admin: createAdminPort({
             principal, context: () => wiring.context(principal), tenant: wiring.tenant, currentAgent: { ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId },
+            ...(!isGroupSourced(request.source, tracked.installationRef) ? { currentMemoryAgent: { accountId, ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId } } : {}),
             // The run's own installation, only when it lives in this account's tenant; otherwise the tool asks for installationId.
             currentInstallation: tracked.installationRef !== null && tracked.installationRef.hostAccountId === accountId ? { installationId: tracked.installationRef.installationId } : null,
             currentFiles: () => tracked.input?.files ?? [],

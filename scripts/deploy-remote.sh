@@ -88,9 +88,16 @@ fi
 info "step 4/7 — build the candidate at voxloom ${deploy_voxloom} / runtime ${deploy_runtime}"
 ssh ${SSH_OPTS} "${REMOTE_USER}@${REMOTE_HOST}" bash -s <<EOF
 set -euo pipefail
-export PATH="\$HOME/.bun/bin:\$PATH"
+export PATH="${REMOTE_BIN%/*}:\$HOME/.bun/bin:\$PATH"
 export TMPDIR="${REMOTE_TMPDIR}"
 mkdir -p "\$TMPDIR"
+# BEGIN executor search preflight
+# The synchronous fallback can starve executor heartbeats on large workspaces.
+if ! command -v rg >/dev/null 2>&1 || ! rg --version >/dev/null 2>&1; then
+  echo "working ripgrep (rg) is required on the executor PATH before deployment" >&2
+  exit 1
+fi
+# END executor search preflight
 for source_dir in "${REMOTE_RUNTIME_DIR}" "${REMOTE_AERIE_DIR}" "${REMOTE_DIR}"; do
   test -z "\$(git -C "\$source_dir" status --porcelain --untracked-files=normal)" || {
     echo "remote source checkout is dirty: \$source_dir" >&2

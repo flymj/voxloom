@@ -7,6 +7,22 @@ updated in place until the Runtime accepts the final answer. Completed cards
 carry the actual model, elapsed time, generation speed, completion time, and a
 compact 👍/👎 feedback footer.
 
+In a direct conversation, a completion check may ask the model to revise an
+already streamed reply. That reply remains on the same card with an explicit
+unverified label while revision continues. Empty tool turns do not erase it.
+If execution is interrupted, the card retains the available partial reply as
+unfinished, alongside the failure reason; earlier progress commentary is not
+presented as the answer. Permission, safety and visibility changes still remove
+content that must no longer be shown. Group cards continue to wait for an
+accepted answer.
+
+The executor requires a working `rg` (ripgrep) on its service `PATH`. Without
+it, the pinned Runtime uses a synchronous search fallback that can block
+heartbeats in large workspaces. Remote deployment checks this prerequisite
+before updating sources or stopping services. After adding `rg` to a running
+executor, restart that executor so the Runtime clears its cached missing-tool
+result.
+
 ## Import the template
 
 1. Open the DingTalk [Card Platform](https://open-dev.dingtalk.com/fe/card) and
