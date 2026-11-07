@@ -290,6 +290,30 @@ test.each(["direct", "group"] as const)("%s tool-only activity keeps a live card
   expect(f.calls.at(-1)?.final).not.toBe(true);
 });
 
+test.each(["direct", "group"] as const)("%s card rewrites one measured step line while the run is tool-only", async kind => {
+  const f = fixture(kind); let seq = 0;
+  const append = (event: UserRunEvent) => f.log.appendBatch(f.id, f.user, false, [{ source: { taskId: f.id, runRound: 1, sourceSeq: ++seq }, event }]);
+  append({ kind: "status", code: "running" });
+  for (let step = 1; step <= 3; step += 1) { append({ kind: "stage", code: "tool_batch" }); append({ kind: "stage", code: "tool_batch_done" }); }
+  f.ledger.publishStreamVersion(f.id, 1, "steps"); f.pump(kind, true); await f.tick();
+  const card = f.calls.at(-1)!.content;
+  expect(card).toContain("已完成 3 步工具调用，正在推进下一步");
+  expect(card.split("\n").filter(line => line.includes("步工具调用"))).toHaveLength(1);
+  expect(card).not.toMatch(/返回 \d+ 条/);
+  append({ kind: "stage", code: "tool_batch" });
+  f.ledger.publishStreamVersion(f.id, 2, "step-4"); await f.tick();
+  expect(f.calls.at(-1)!.content).toContain("正在执行第 4 步工具调用");
+  expect(f.calls.at(-1)!.content).not.toContain("已完成 3 步工具调用");
+  append({ kind: "stage", code: "reply_started" });
+  f.ledger.publishStreamVersion(f.id, 3, "reply"); await f.tick();
+  expect(f.calls.at(-1)!.content).toContain("已完成 4 步工具调用，正在整理结论");
+  append({ kind: "body.start", outputId: "answer" });
+  append({ kind: "body.commit", outputId: "answer", text: "结论正文" });
+  f.ledger.publishStreamVersion(f.id, 4, "answer"); await f.tick();
+  expect(f.calls.at(-1)!.content).toContain("结论正文");
+  expect(f.calls.at(-1)!.content).not.toContain("步工具调用");
+});
+
 test("progress window keeps the latest five lines and refreshes the same window", () => {
   const lines = Array.from({ length: 12 }, (_, index) => `第${index + 1}行：已完成该步骤。`);
   expect(groupProgressLines([`${lines[0]}\n${lines[1]}`, lines.slice(2).join("\n")])).toEqual(lines.slice(7));
