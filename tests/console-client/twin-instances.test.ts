@@ -1,6 +1,19 @@
 import {test,expect} from 'bun:test';
 import {responseError} from '../../src/admin/console/client/core/errors.ts';
 import {featureHarness,flush} from './support/feature-harness.ts';
+
+test('knowledge sharing preserves separate self and explicit platform bindings with the same KB id',async()=>{
+ const h=await featureHarness('./features/personal-account/twin-instances.ts','createDigitalTwinsPage',async path=>{
+  if(path==='/api/auth/v1/agents'||path==='/api/auth/v1/plugins'||path.endsWith('/drafts'))return[];
+  if(path.endsWith('/config'))return instance();if(path.endsWith('/groups'))return[group()];
+  if(path.endsWith('/status'))return{state:'ready',reason:null,coverage:null,history:[],resourceIssues:[],transportScope:'account'};
+  if(path.endsWith('/resources'))return{skills:[],plugins:[],mcp:[],knowledge:['manual','p:platform/manual'],platformKnowledge:[{id:'manual',name:'平台手册'}]};
+  if(path==='/knowledge/visible')return{kbs:[{ref:'manual',source:'self',sourceId:'self',label:'self',kbId:'manual',name:'个人手册',queryable:true,docs:1}],sources:[]};
+  throw Error(path);
+ },false,[{twinId:id,tab:'sharing'}]);
+ await h.page.refresh();h.byId('twin-select-'+other).click();await flush();h.button('配置共享资源').click();await flush();
+ expect(h.page.node.textContent).toContain('个人手册');expect(h.page.node.textContent).toContain('平台手册');h.dispose();
+});
 const base='/api/auth/v1/personal-digital-twins';
 const id='aaaaaaaa-1111-4111-8111-111111111111',other='bbbbbbbb-2222-4222-8222-222222222222';
 const instance=(extra:Record<string,unknown>={})=>({id,name:'工作助手',agentId:'agent-a',enabled:false,revision:7,defaultAliases:['work'],archivedAt:null,bindingCount:2,state:null,observer:{organizationId:'org',subjectId:'self',generation:1},...extra});

@@ -120,6 +120,14 @@ export class ChannelRouter implements ChannelAdapter {
     return await this.#adapter(target.connectionId).send(target, message);
   }
 
+  async sendPlain(
+    target: MessageTarget,
+    message: OutboundMessage,
+  ): Promise<SendReceipt> {
+    const adapter = this.#adapter(target.connectionId);
+    return await (adapter.sendPlain ?? adapter.send).call(adapter, target, message);
+  }
+
   async sendFinalized(input: FinalizedSend): Promise<SendReceipt> {
     return await this.#adapter(input.target.connectionId).sendFinalized(input);
   }

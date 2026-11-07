@@ -227,7 +227,7 @@ test.each(["direct", "group"] as const)("platform %s knowledge is scoped to the 
 });
 
 test("a platform source serves p: refs for a personal Agent without tenant provisioning", async () => {
-  const f = await fixture();
+  const f = await fixture(["p:platform/manual"]);
   let refuseAccess = false;
   const accesses: Array<readonly string[] | null> = [];
   const lease = await preparePersonalKnowledge({ platformPaths: f.paths, userId: f.owner, agent: f.agent, requestedKbIds: ["p:platform/manual"], isLive: () => true, beforeAccess: access => {
@@ -249,4 +249,15 @@ test("a platform source serves p: refs for a personal Agent without tenant provi
   expect(f.ownerServer.accesses()).toBe(upstreamAccesses);
   await lease.close();
   await expect(rpc(lease.grant)).rejects.toThrow();
+});
+
+test("a same-named platform KB cannot reinterpret a personal self binding", async () => {
+  const f = await fixture();
+  const platform = { knowledgeId: "platform", label: "Platform KBs", url: f.callerServer.url, token: callerToken, kbIds: ["manual"] };
+  const input = { platformPaths: f.paths, userId: f.owner, agent: f.agent, isLive: () => true, beforeAccess: () => {}, platform };
+  await expect(preparePersonalKnowledge({ ...input, requestedKbIds: ["p:platform/manual"] })).rejects.toThrow("personal_knowledge_binding_changed");
+  const lease = await preparePersonalKnowledge({ ...input, requestedKbIds: ["manual"] });
+  cleanups.push(() => lease.close());
+  expect((await document(lease.grant, "manual")).result?.content[0]?.text).toContain("owner manual");
+  expect(f.callerServer.accesses()).toBe(0);
 });

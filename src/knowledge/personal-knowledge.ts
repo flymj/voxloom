@@ -123,11 +123,6 @@ export async function preparePersonalKnowledge(options: PersonalKnowledgeOptions
         const authorized = (ref: string): boolean => {
           if (lent.has(ref)) return true;
           if (captured.knowloomKbs.includes(ref) && live.knowloomKbs.includes(ref)) return true;
-          const parsed = parseKbRef(ref);
-          // A platform ref maps back to the bare Agent binding the host derived it from.
-          if (parsed !== null && options.platform !== undefined && parsed.sourceId === `p:${options.platform.knowledgeId}`) {
-            return options.platform.kbIds.includes(parsed.kbId) && captured.knowloomKbs.includes(parsed.kbId) && live.knowloomKbs.includes(parsed.kbId);
-          }
           return false;
         };
         if (requested.some(ref => !authorized(ref))) return deny("personal_knowledge_binding_changed");

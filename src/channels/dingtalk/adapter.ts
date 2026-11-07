@@ -1143,9 +1143,10 @@ export class DingTalkAdapter implements ChannelAdapter {
       }
       const acknowledged = this.#taskContent.get(streamKey);
       if (input.full && !input.final && !refreshQuestionState && acknowledged === content && !input.attachments?.length) return;
-      // A prefix extension can append without replaying the existing Markdown.
-      // A rolling-window eviction, replacement or restart needs a complete snapshot.
-      const append = input.full && acknowledged !== undefined && content.startsWith(acknowledged);
+      // Live prefix extensions may append. A terminal snapshot must replace the
+      // whole body: the last addition may be only the history link (or empty).
+      // Never rely on that tail to establish the completed card's content.
+      const append = input.full && !input.final && acknowledged !== undefined && content.startsWith(acknowledged);
       const previousAttempt = this.#taskAttempt.get(streamKey);
       const attempt = input.full && previousAttempt?.operationId === input.operationId && previousAttempt.snapshot === content
         ? previousAttempt
@@ -1215,6 +1216,12 @@ export class DingTalkAdapter implements ChannelAdapter {
         presentation: { kind: "text", format: message.format, text: message.text },
       });
     }
+    return await this.#sendSampleMessage(target, state, message);
+  }
+
+  async sendPlain(target: MessageTarget, message: OutboundMessage): Promise<SendReceipt> {
+    const state = this.#activeState(target.connectionId);
+    this.#assertExpectedBot(target, state);
     return await this.#sendSampleMessage(target, state, message);
   }
 

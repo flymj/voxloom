@@ -74,7 +74,7 @@ export interface DingTalkStreamCreate {
 export interface DingTalkStreamUpdate {
   /** Adapter emits only when the successfully published question state changes. */
   refreshQuestionState?: boolean;
-  /** Complete body already written by this stream; terminal metadata must not replay it. */
+  /** Complete body to persist with terminal metadata, independent of the last streaming chunk. */
   settledContent?: string;
   accessToken: string;
   streamId: string;
@@ -617,14 +617,16 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
     if (!input.final && !input.refreshQuestionState) return;
     // The custom template renders its lifecycle from the flowStatus variable,
     // which the streaming endpoint does not drive; persist the terminal state
-    // explicitly once the stream finalizes. Render the finalized body even for errors: status 5
-    // in installed templates hides it behind a fixed legacy code-review failure message.
+    // explicitly once the stream finalizes, together with the complete body.
+    // A successful streaming receipt alone does not establish the final rendered
+    // snapshot. settledContent is the full body even when the last chunk is a tail.
+    // Keep failed bodies readable too: status 5 hides them in older templates.
     const finalContent = input.settledContent ?? input.content;
     const settled = await this.#put("/v1.0/card/instances", input.accessToken, {
       outTrackId: input.streamId,
       cardData: {
         cardParamMap: {
-          ...(input.settledContent === undefined || input.error || input.terminalStatus === "failed" ? { [input.contentKey]: finalContent } : {}),
+          ...(input.final || input.settledContent === undefined || input.error || input.terminalStatus === "failed" ? { [input.contentKey]: finalContent } : {}),
           generationMeta: input.waitingForInput || input.error || input.terminalStatus === "failed" ? "" : input.generationMeta ?? "",
           title: input.waitingForInput ? "等你回复" : !input.final ? "思考中" : input.error || input.terminalStatus === "failed" ? "任务未完成" : finalContent.startsWith("任务已取消") ? "任务已取消"
             : finalContent.startsWith("任务未开始") ? "任务未开始"

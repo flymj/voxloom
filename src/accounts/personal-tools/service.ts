@@ -451,8 +451,6 @@ export interface PersonalToolsServiceOptions {
   machines?: (userId: string) => MachineExecutionPort;
   /** Host-only display name of a shared Agent's owner, shown in the Agent's self-context. */
   ownerDisplayName?: (ownerAccountId: string) => string | null;
-  /** Platform-level KnowLoom KBs (admin source). Bare Agent ids in this set are scoped as p:<knowledgeId>/<id>. */
-  platformKnowledge?: { knowledgeId: string; kbIds: readonly string[] };
   /** Host-only write of one Agent in its owner's account worker (agent_self.update_config). Absent: the operation is unavailable. */
   updateAgent?: SelfUpdateAgent;
   /** Host-only forward of the Runtime's host_skills.* tools to the Agent owner's account worker. Absent: unavailable. */
@@ -689,7 +687,6 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #skillSharing: PersonalToolsServiceOptions["skillSharing"];
   readonly #installationTextGuards: PersonalToolsServiceOptions["installationTextGuards"];
   readonly #installationKnowledgeRefs: PersonalToolsServiceOptions["installationKnowledgeRefs"];
-  readonly #platformKnowledge: NonNullable<PersonalToolsServiceOptions["platformKnowledge"]> | null;
   readonly #personalMemory: PersonalToolsServiceOptions["personalMemory"];
   readonly #factExtractor: FactExtractorPort | null;
   readonly #memoryModelFor: PersonalToolsServiceOptions["memoryModelFor"];
@@ -806,7 +803,6 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#skillSharing = options.skillSharing;
     this.#installationTextGuards = options.installationTextGuards;
     this.#installationKnowledgeRefs = options.installationKnowledgeRefs;
-    this.#platformKnowledge = options.platformKnowledge ?? null;
     this.#personalMemory = options.personalMemory;
     this.#factExtractor = options.factExtractor ?? null;
     this.#memoryModelFor = options.memoryModelFor;
@@ -2466,11 +2462,10 @@ export class PersonalToolsService implements PersonalHttpService {
       if (request.source.provider === "digital_twin" && !twinGroup) throw new Error("digital_twin_authority_changed");
       const requestedTwinKbs = twinGroup?.shareScope.knowledge?.items ?? [];
       const agentKbs = built.input.knowloomKbs ?? [];
-      const twinKbs = request.source.provider === "digital_twin" ? requestedTwinKbs.filter(id => agentKbs.includes(id)).map(id => this.#platformKbRef(id)) : [];
+      const twinKbs = request.source.provider === "digital_twin" ? requestedTwinKbs.filter(id => agentKbs.includes(id)) : [];
       // A group selection may never outlive the Agent binding it was chosen from.
       if (requestedTwinKbs.length > 0 && twinKbs.length !== requestedTwinKbs.length) throw new Error("twin_knowledge_unavailable");
-      const mappedAgentKbs = agentKbs.map(id => this.#platformKbRef(id));
-      input = { ...built.input, ...(images?.length ? { attachments: images } : {}), ...(options?.files?.length ? { files: options.files } : {}), ...(delegation === null && request.source.provider !== "digital_twin" ? { knowloomKbs: mappedAgentKbs } : { knowloomKbs: request.source.provider === "digital_twin" ? twinKbs : [], mcpServers: [] }) }; tracked.maxWallSeconds = built.maxWallSeconds;
+      input = { ...built.input, ...(images?.length ? { attachments: images } : {}), ...(options?.files?.length ? { files: options.files } : {}), ...(delegation === null && request.source.provider !== "digital_twin" ? {} : { knowloomKbs: request.source.provider === "digital_twin" ? twinKbs : [], mcpServers: [] }) }; tracked.maxWallSeconds = built.maxWallSeconds;
       // One decision per run: the operator setting read now, then (DingTalk) the coordinator's authenticated installation.
       const inheritedIngress = request.source.ingressContext === undefined ? null : installationRunContextSchema.parse(request.source.ingressContext);
       let ingressPolicy = inheritedIngress?.policy ?? normalizeRunPolicy(undefined);
@@ -3142,7 +3137,7 @@ export class PersonalToolsService implements PersonalHttpService {
         allowedActionIds: actionIds, rehearsal: this.#rehearsal,
       });
       wire.instructions = [...wire.instructions, connectedAccountContext(accountAwareness(), delegation === null ? this.#sharedPluginSentence(tracked) : this.#delegationSentence(principalAccountId(tracked.authority), delegation)),
-        "多步骤任务开始时，先用一到两句公开进展说明本轮要解决什么、准备从哪个方向推进、希望得到什么结论或交付物。发现重要事实、改变方案或遇到影响目标的阻碍时，再说明这一发现意味着什么，以及下一步将核对或完成什么。进展要让用户知道我们在做什么、接下来做什么、要达到什么，不是工具流水账。不要发送“已开始处理”“当前步骤已完成”“命令执行已完成”“没有返回结果”“返回 N 条结果”等无方向、无实质发现的状态文案；工具完成和空结果本身不值得播报。失败只有在影响目标、需要改变方向或需要用户处理时才说明实际影响和下一步。不要逐条播报工具，不输出内部推理，不编造计划、发现或成功；没有新信息就保持安静，由卡片动态提示表示仍在运行。最终答案直接给出结果，不重复过程日志。只描述本轮获准向当前会话公开的信息。"
+        "多步骤任务开始时，先用一到两句公开进展说明本轮要解决什么、准备从哪个方向推进、希望得到什么结论或交付物。发现重要事实、改变方案或遇到影响目标的阻碍时，再说明这一发现意味着什么，以及下一步将核对或完成什么。进展要让用户知道我们在做什么、接下来做什么、要达到什么，不是工具流水账。不要发送“已开始处理”“当前步骤已完成”“命令执行已完成”“没有返回结果”“返回 N 条结果”等无方向、无实质发现的状态文案；工具完成和空结果本身不值得播报。失败只有在影响目标、需要改变方向或需要用户处理时才说明实际影响和下一步。长时间排查时，每隔几步（大约三到五个工具批次）至少给一句方向说明：现在在核对什么、为什么值得核对、还差什么结论；即使暂时没有结论，也要说清还在查什么、下一步要拿到什么，不能连续只做工具调用不发声。这类说明讲的是问题和剩余工作，不是工具有没有跑完。不要逐条播报工具，不输出内部推理，不编造计划、发现或成功；同一阶段没有新的方向变化就保持安静，由卡片动态提示表示仍在运行。最终答案直接给出结果，不重复过程日志。只描述本轮获准向当前会话公开的信息。"
       ];
       let plugins: PluginDispatch | undefined;
 
@@ -3775,10 +3770,6 @@ export class PersonalToolsService implements PersonalHttpService {
   #resolveTwinGroup(twin:NonNullable<PersonalRequestSource["digitalTwin"]>):import("./digital-twin/model.ts").TwinGroup | undefined {
     const owner=twin.identity.ownerAccountId;
     return twin.version===2 && twin.twinId ? this.#store.twinInstances().listGroups(owner,twin.twinId).find(group=>group.id===twin.groupId) : this.#store.digitalTwins().listGroups(owner).find(group=>group.id===twin.groupId);
-  }
-  #platformKbRef(id: string): string {
-    const platform = this.#platformKnowledge;
-    return platform !== null && platform.kbIds.includes(id) ? `p:${platform.knowledgeId}/${id}` : id;
   }
   #twinAuthorityLive(request: PersonalAdmittedRequest): boolean {
     try {

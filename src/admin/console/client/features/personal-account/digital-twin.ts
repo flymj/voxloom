@@ -225,7 +225,7 @@ export function createDigitalTwin(ctx: FeatureContext,twinId?:string,initialTab?
         if(editor&&JSON.stringify(editor.selection)!==JSON.stringify(groups.find(g=>g.id===editor!.groupId)?.share)){const answer=await ctx.dialogs.ask("重新选择共享资源？","尚未确认的共享选择将丢失。",[["stay","继续编辑"],["discard","放弃选择"]] as const,"stay");if(!current()||answer!=="discard")return;}
         const raw = record(await ctx.request(base + "/resources")); if (!Array.isArray(raw.skills) || !Array.isArray(raw.plugins) || !Array.isArray(raw.mcp)) throw Error("invalid catalog");
         const agentKbs = Array.isArray(raw.knowledge) ? raw.knowledge.map(item => text(item, 512)) : [];
-        const platform = Array.isArray(raw.platformKnowledge) ? raw.platformKnowledge.map(item => { const k = record(item), id = text(k.id, 512); return { ref: id, source: "provisioned" as const, sourceId: "platform", label: "平台", kbId: id, name: text(k.name, 512), queryable: true, docs: 0 }; }) : [];
+        const platform = Array.isArray(raw.platformKnowledge) ? raw.platformKnowledge.map(item => { const k = record(item), id = text(k.id, 512); return { ref: `p:platform/${id}`, source: "provisioned" as const, sourceId: "p:platform", label: "平台", kbId: id, name: text(k.name, 512), queryable: true, docs: 0 }; }) : [];
         let visible: VisibleKb[] = [];
         try { const parsed = parseVisibleKbs(await ctx.request("/knowledge/visible")); if (parsed === null) throw Error("invalid knowledge catalog"); visible = parsed; } catch { /* Knowledge catalogs are optional; a missing catalog must not break plugin/MCP sharing. */ }
         const platformAllowed = platform.filter(kb => agentKbs.includes(kb.ref));

@@ -16,7 +16,7 @@ import { OutcomeMemory } from "./knowledge/outcome-memory.ts";
 import { PERSONAL_MAX_ACTIVE } from "./knowledge/memory-lifecycle.ts";
 import { handleNegativeFeedback } from "./knowledge/memory-feedback.ts";
 import type { AcceptFeedback, ChannelHealth } from "./channels/contracts.ts";
-import { accessSync, constants, mkdirSync, realpathSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, realpathSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { applyTenantProvisions } from "./accounts/provision-applier.ts";
 import { DingTalkAdapter } from "./channels/dingtalk/adapter.ts";
@@ -28,6 +28,7 @@ import { ensureWorkbenchConnection } from "./channels/workbench/ensure.ts";
 import { ChannelRouter } from "./channels/router.ts";
 import { ChannelSupervisor } from "./channels/supervisor.ts";
 import { personalMemoryDir, type VoxLoomPaths } from "./config/paths.ts";
+import { artifactUrl, reportSigningKey, reportUrl } from "./admin/report-link.ts";
 import { PersonalMemoryManager } from "./knowledge/personal-memory.ts";
 import { effectiveRepoCache } from "./config/git-hosts.ts";
 import { pruneRepoCaches } from "./workspaces/repo-cache.ts";
@@ -122,7 +123,7 @@ export function trustedConsoleOrigin(value: string | undefined): string | undefi
 }
 
 export async function createAppStreamSendPort(options: {
-  adapter: Pick<ChannelRouter, "capabilities" | "startStream" | "updateStream" | "sendFinalized" | "sendFile">;
+  adapter: Pick<ChannelRouter, "capabilities" | "startStream" | "updateStream" | "sendFinalized" | "sendPlain">;
   getConnection(connectionId: string): ChannelConnection | null;
   verdictPath: string;
 }) {
@@ -161,7 +162,7 @@ export async function createAppStreamSendPort(options: {
     startStream: (input: Parameters<StreamSendPort["startStream"]>[0]) => cached.startStream(input),
     updateStream: (input: Parameters<StreamSendPort["updateStream"]>[0]) => cached.updateStream(input),
     sendFinalized: (input: Parameters<StreamSendPort["sendFinalized"]>[0]) => cached.sendFinalized(input),
-    sendFile: (_streamId: string, input: Parameters<NonNullable<StreamSendPort["sendFile"]>>[1]) => options.adapter.sendFile(input),
+    sendPlain: (...args: Parameters<NonNullable<StreamSendPort["sendPlain"]>>) => options.adapter.sendPlain(args[1], { format: "markdown", text: args[2] }),
   };
 }
 
@@ -214,6 +215,29 @@ export function createAppStreamDeliveryPump(options: Omit<StreamDeliveryPumpPort
       const intake = record === null ? null : options.ledger.getIntake(record.intakeId);
       const taskId = intake?.requestId ?? record?.intakeId ?? streamId;
       return `${options.consoleUrl ?? "/"}#tasks/${encodeURIComponent(taskId)}`;
+    },
+    ...(options.consoleUrl === undefined ? {} : {
+      reportUrl: (taskId: string) => reportUrl(options.consoleUrl!, reportSigningKey(options.dataRoot), taskId),
+    }),
+    artifactLinks: (streamId: string, body: string) => {
+      if (options.consoleUrl === undefined) return [];
+      const record = options.ledger.streamRecord(streamId);
+      const intake = record === null ? null : options.ledger.getIntake(record.intakeId);
+      const userId = intake?.userId ?? null;
+      if (userId === null) return [];
+      const key = reportSigningKey(options.dataRoot);
+      const name = /`([^`\n]{1,120}\.(?:md|markdown|txt|csv|json))`/u.exec(body)?.[1] ?? null;
+      const links: Array<{ label: string; url: string; report?: boolean }> = [];
+      const seen = new Set<string>();
+      for (const match of body.matchAll(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/giu)) {
+        const revision = match[0].toLowerCase();
+        if (seen.has(revision)) continue;
+        seen.add(revision);
+        if (!existsSync(join(options.dataRoot, "artifacts", userId, revision))) continue;
+        links.push({ label: name === null ? `打开产物报告（${revision.slice(0, 8)}）` : `打开产物 ${name}`, url: artifactUrl(options.consoleUrl, key, userId, revision), ...(name !== null && /\.(?:md|markdown|txt)$/iu.test(name) ? { report: true } : {}) });
+        if (links.length >= 3) break;
+      }
+      return links;
     },
     trace: (step) => {
       const diagnostic = diagnostics[step.kind];

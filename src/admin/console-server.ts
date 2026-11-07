@@ -25,6 +25,8 @@ import {
 import { basename, join } from "node:path";
 import { z } from "zod";
 import { handleOpsAdminRequest, isOpsAdminPath } from "./ops-admin-api.ts";
+import MarkdownIt from "markdown-it";
+import { reportSigningKey, verifyArtifactSignature, verifyReportSignature } from "./report-link.ts";
 import { RunLogStore } from "../runtime/run-log-store.ts";
 import { OpsRuntimeServices } from "../ops/runtime-services.ts";
 import { OpsTaskWorker } from "../ops/task-worker.ts";
@@ -1027,7 +1029,6 @@ export async function startAdminConsole(options: {
         ? { knowledgeId: "platform", label: "平台知识库", url: platformSource.url, token: platformSource.token ?? "platform", kbIds: platformKbs.kbs.map(kb => kb.kbId) }
         : null;
       personalService = new PersonalToolsService({
-        ...(platformKnowledge === null ? {} : { platformKnowledge: { knowledgeId: platformKnowledge.knowledgeId, kbIds: platformKnowledge.kbIds } }),
         // P1-1: atomic fact extraction runs on the Agent's memory model through the in-process Runtime (no tools, no session).
         factExtractor: factExtractorPort,
         memoryModelFor: (ownerAccountId, agentId) => {
@@ -1906,6 +1907,103 @@ interface ConsoleAccountContext {
   kbCreate?: KbCreateService;
 }
 
+const reportMarkdown = new MarkdownIt({ html: false, linkify: true, breaks: true });
+
+function escapeReportText(text: string): string {
+  return text.replace(/[&<>"']/gu, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]!));
+}
+
+function renderReportPage(body: string, heading: string, rawUrl: string): string {
+  return `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escapeReportText(heading)}</title>
+<style>
+:root{color-scheme:light;--ink:#1f2d3a;--muted:#5d7080;--line:#dfe7ed;--accent:#166f75;--code:#f4f7f9}
+*{box-sizing:border-box}
+body{margin:0;background:#f6f8fa;color:var(--ink);font:15px/1.65 "Helvetica Neue","PingFang SC","Microsoft YaHei",Arial,sans-serif}
+main{max-width:920px;margin:0 auto;padding:28px 22px 60px;background:#fff;min-height:100vh}
+header{display:flex;justify-content:space-between;align-items:baseline;gap:12px;border-bottom:1px solid var(--line);padding-bottom:12px;margin-bottom:20px}
+header h1{font-size:18px;margin:0}
+header a{color:var(--accent);font-size:13px;text-decoration:none}
+h1,h2,h3{line-height:1.3}
+h1{font-size:24px}h2{font-size:20px;margin-top:28px}h3{font-size:17px;margin-top:22px}
+p{margin:10px 0}
+a{color:var(--accent)}
+code{background:var(--code);padding:1px 5px;border-radius:4px;font-size:.92em}
+pre{background:var(--code);border:1px solid var(--line);border-radius:6px;padding:12px;overflow:auto}
+pre code{padding:0;background:none}
+table{border-collapse:collapse;width:100%;margin:14px 0;font-size:14px}
+th,td{border:1px solid var(--line);padding:7px 9px;text-align:left;vertical-align:top}
+th{background:#f1f5f7}
+blockquote{margin:12px 0;padding:6px 14px;border-left:3px solid var(--line);color:var(--muted)}
+hr{border:0;border-top:1px solid var(--line);margin:22px 0}
+img{max-width:100%}
+</style></head>
+<body><main><header><h1>${escapeReportText(heading)}</h1><a href="${escapeReportText(rawUrl)}">Markdown 原文</a></header>
+<article>${reportMarkdown.render(body)}</article>
+</main></body></html>`;
+}
+
+async function handleReportRequest(url: URL, dataRoot: string): Promise<Response | null> {
+  if (!url.pathname.startsWith("/reports/")) return null;
+  const encoded = url.pathname.slice("/reports/".length);
+  if (encoded === "" || encoded.includes("/")) return new Response("Not found", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
+  let taskId: string;
+  try { taskId = decodeURIComponent(encoded); } catch { return new Response("Not found", { status: 404 }); }
+  const given = url.searchParams.get("key") ?? "";
+  let valid = false;
+  try { valid = verifyReportSignature(reportSigningKey(dataRoot), taskId, given); } catch { valid = false; }
+  if (!valid) return new Response("Not found", { status: 404 });
+  const body = new RunEventLog(dataRoot).finalBody(taskId);
+  if (body === null || body.trim() === "") return new Response("Report not found", { status: 404 });
+  const headers = {
+    "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; img-src https: data:",
+    "x-content-type-options": "nosniff",
+    "cache-control": "private, no-store",
+  };
+  if (url.searchParams.get("raw") === "1") {
+    return new Response(body, { headers: { ...headers, "content-type": "text/plain; charset=utf-8" } });
+  }
+  const rawUrl = `/reports/${encodeURIComponent(taskId)}?key=${encodeURIComponent(given)}&raw=1`;
+  return new Response(renderReportPage(body, `任务报告 ${taskId.slice(0, 8)}`, rawUrl), { headers: { ...headers, "content-type": "text/html; charset=utf-8" } });
+}
+
+const ARTIFACT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+const ARTIFACT_MAX_BYTES = 4 * 1024 * 1024;
+
+async function handleArtifactRequest(url: URL, dataRoot: string): Promise<Response | null> {
+  if (!url.pathname.startsWith("/artifacts/")) return null;
+  const match = /^\/artifacts\/([^/]+)\/([^/]+)$/u.exec(url.pathname);
+  if (match === null) return new Response("Not found", { status: 404 });
+  const userId = decodeURIComponent(match[1]!);
+  const revisionId = decodeURIComponent(match[2]!);
+  if (!ARTIFACT_ID.test(userId) || !ARTIFACT_ID.test(revisionId)) return new Response("Not found", { status: 404 });
+  const given = url.searchParams.get("key") ?? "";
+  let valid = false;
+  try { valid = verifyArtifactSignature(reportSigningKey(dataRoot), userId, revisionId, given); } catch { valid = false; }
+  if (!valid) return new Response("Not found", { status: 404 });
+  const path = join(dataRoot, "artifacts", userId, revisionId);
+  let bytes: Buffer;
+  try {
+    const stat = lstatSync(path);
+    if (!stat.isFile() || stat.size <= 0 || stat.size > ARTIFACT_MAX_BYTES) return new Response("Not found", { status: 404 });
+    bytes = readFileSync(path);
+  } catch { return new Response("Not found", { status: 404 }); }
+  let text: string;
+  try { text = new TextDecoder("utf-8", { fatal: true }).decode(bytes); } catch { return new Response("Unsupported artifact", { status: 415 }); }
+  if (text.includes("\u0000")) return new Response("Unsupported artifact", { status: 415 });
+  const headers = {
+    "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; img-src https: data:",
+    "x-content-type-options": "nosniff",
+    "cache-control": "private, no-store",
+  };
+  if (url.searchParams.get("raw") === "1") {
+    return new Response(text, { headers: { ...headers, "content-type": "text/plain; charset=utf-8" } });
+  }
+  const rawUrl = `/artifacts/${encodeURIComponent(userId)}/${encodeURIComponent(revisionId)}?key=${encodeURIComponent(given)}&raw=1`;
+  return new Response(renderReportPage(text, `产物报告 ${revisionId.slice(0, 8)}`, rawUrl), { headers: { ...headers, "content-type": "text/html; charset=utf-8" } });
+}
+
 function publicErrorMessage(error: unknown): string {
   if (!(error instanceof Error)) return "The request could not be completed.";
   const message = error.message.replace(/\s+/gu, " ").trim();
@@ -1935,6 +2033,12 @@ async function handleRequest(
   }
   if (request.method === "GET" && url.pathname === "/assets/console.js") {
     return textResponse(CONSOLE_JS, "text/javascript; charset=utf-8");
+  }
+  if (request.method === "GET") {
+    const report = await handleReportRequest(url, dataRoot);
+    if (report !== null) return report;
+    const artifact = await handleArtifactRequest(url, dataRoot);
+    if (artifact !== null) return artifact;
   }
   const mcpInbound = await accounts.mcpInbound?.handle(request);
   if (mcpInbound != null) return mcpInbound;
