@@ -13,6 +13,7 @@ import { LinkChannel, bunLinkSocketHandlers } from "../src/executor/link-channel
 import { linkSchemas, startExecutorLinkServer, type ExecutorLinkServer } from "../src/executor/link-server.ts";
 import { describeSelf } from "../src/accounts/personal-tools/self-context.ts";
 import { connectedAccountAwareness } from "../src/accounts/personal-tools/account-awareness.ts";
+import { addLogSink, type LogRecord } from "../src/observability/logger.ts";
 
 const SECRET = "link-server-secret-0123456789abcdef";
 const ADMISSION = "admission-ref-SECRET-0000000000000000";
@@ -666,13 +667,27 @@ describe("session end", () => {
     expect(server.isLive()).toBe(true);
   });
   test("heartbeat loss ends the session like a disconnect", async () => {
-    const { server, dir, ended } = await startServer({ heartbeat: { intervalMs: 20, missLimit: 2 } });
+    const diagnostics: unknown[] = [];
+    const { server, dir, ended } = await startServer({
+      heartbeat: { intervalMs: 20, missLimit: 2 },
+      onDisconnect: (diagnostic) => { diagnostics.push(diagnostic); },
+    });
     const executor = await connectReady(server, dir);
     const { runRef } = await server.dispatchRun(dispatchArgs());
     await executor.channel.call("personal.bindRun", { runRef, ...IDS });
+    const awaited = server.awaitRun(runRef);
+    awaited.catch(() => {});
     executor.mute();
     await until(() => !server.isLive(), 3000);
     expect(ended).toEqual([ADMISSION]);
+    expect(diagnostics).toEqual([{
+      code: "link_heartbeat_lost",
+      silenceMs: expect.any(Number),
+      affectedRunCount: 1,
+    }]);
+    expect((diagnostics[0] as { silenceMs: number }).silenceMs).toBeGreaterThanOrEqual(40);
+    expect(server.failureOf(runRef)).toBe("executor_disconnected");
+    await expect(awaited).rejects.toThrow("executor_disconnected");
     await expect(server.dispatchRun(dispatchArgs())).rejects.toThrow("executor_unavailable");
   });
   test("a healthy executor stays live across several heartbeats", async () => {
@@ -680,6 +695,28 @@ describe("session end", () => {
     await connectReady(server, dir);
     await tick(250);
     expect(server.isLive()).toBe(true);
+  });
+  test("default disconnect diagnostics reach the structured log sink without identifiers", async () => {
+    const records: LogRecord[] = [];
+    cleanup.push(addLogSink((_line, record) => {
+      if (record.component === "executor-link" && record.msg === "session_closed") records.push(record);
+    }));
+    const { server, dir } = await startServer({ heartbeat: { intervalMs: 20, missLimit: 2 } });
+    const executor = await connectReady(server, dir);
+    const { runRef } = await server.dispatchRun(dispatchArgs());
+    executor.mute();
+    await until(() => !server.isLive());
+    expect(records).toEqual([{
+      at: expect.any(String),
+      level: "warn",
+      component: "executor-link",
+      msg: "session_closed",
+      code: "link_heartbeat_lost",
+      silenceMs: expect.any(Number),
+      affectedRunCount: 1,
+    }]);
+    expect(JSON.stringify(records)).not.toContain(runRef);
+    expect(server.failureOf(runRef)).toBe("executor_disconnected");
   });
 });
 

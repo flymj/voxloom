@@ -20,7 +20,8 @@ export function mapMemoryError(error: unknown): ToolOutcome {
 
 function agentVisible(context: ControlContext, agentId: string): boolean {
   const userId = context.principal.userId;
-  return context.agents.list(userId).some(view => view.agentId === agentId)
+  return (context.currentMemoryAgent?.accountId === userId && context.currentMemoryAgent.agentId === agentId)
+    || context.agents.list(userId).some(view => view.agentId === agentId)
     || (context.ownedAgents?.() ?? []).some(agent => agent.agentId === agentId);
 }
 

@@ -46,8 +46,9 @@ import type { PersonalAuthorityDecision, PersonalExecutionPort } from "@aerie/ag
 import { entryDigest, isSharedProvider, provisionsDigest, readProvisionsRoot, sharedProviderView, type ProvisionsState, type SharedVoxLoomProvisions } from "../config/provisions.ts";
 import type { PrivateModelGrant } from "../admin/llm-proxy.ts";
 import { resolvePrivateModelUpstream, type PrivateModelApiFormat, type PrivateModelRoute } from "../accounts/private-model-route.ts";
+import { log } from "../observability/logger.ts";
 import { LinkChannel, bunLinkSocketHandlers, type MethodContext } from "./link-channel.ts";
-import { LinkError, MAX_FRAME_BYTES } from "./link-protocol.ts";
+import { LinkError, MAX_FRAME_BYTES, type LinkErrorCode } from "./link-protocol.ts";
 import { personalKnowledgeGrantSchema, type PersonalKnowledgeGrant } from "./knowledge.ts";
 import { mcpRunGrantSchema, type McpRunGrant } from "./mcp-mount.ts";
 import { questionChoiceLabelsSchema, questionEventInteractionSchema, STAGE_CODES, STATUS_CODES, TERMINAL_CODES } from "../accounts/personal-tools/run-events/model.ts";
@@ -443,6 +444,8 @@ export interface ExecutorLinkServerOptions {
   onRunDropped?: (runRef: string) => void;
   heartbeat?: { intervalMs: number; missLimit: number };
   onSessionChange?: (live: boolean) => void;
+  /** Host-only bounded diagnostics; defaults to a structured Console process log. Never contains run identifiers. */
+  onDisconnect?: (diagnostic: { code: LinkErrorCode; silenceMs: number; affectedRunCount: number }) => void;
 }
 
 export interface ExecutorLinkServer {
@@ -1058,7 +1061,20 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
         current = session; session.admitted = true;
         return null;
       },
-      onClose: () => { clearTimeout(timer); if (session.admitted) endSession(session); },
+      onClose: (code) => {
+        clearTimeout(timer);
+        if (!session.admitted || session.ended) return;
+        const diagnostic = {
+          code,
+          silenceMs: Math.max(0, Date.now() - channel.lastReceivedAt),
+          affectedRunCount: session.runs.size,
+        };
+        try {
+          if (options.onDisconnect) options.onDisconnect(diagnostic);
+          else log("warn", "executor-link", "session_closed", diagnostic);
+        } catch { /* diagnostic failure never blocks teardown */ }
+        endSession(session);
+      },
     });
     session.channel = channel;
     registerHandlers(session, channel);
