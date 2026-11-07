@@ -6,7 +6,7 @@ import {normalizeTwinAliases,matchesTwinAlias} from './aliases.ts';
 import {TwinStore,noticeText} from './store.ts';
 import type {TwinDraft} from './model.ts';
 import {routeTwinReceipt,type TwinRouteSnapshot,type TwinRouteResult} from './routing.ts';
-import {TwinMonitorStore,type MonitorState} from './monitor-store.ts';
+import {TwinMonitorStore,type MonitorState,type MonitorEvaluation} from './monitor-store.ts';
 
 export type TwinTelemetryTasks = {active:number;completed:number;failed:number;cancelled:number};
 export const TWIN_REPLY_STATUSES = ['pending','awaiting_approval','sending','accepted','sent','failed','unknown','cancelled','expired','rejected'] as const;
@@ -18,6 +18,14 @@ export interface TwinTelemetryMessage {id:string;groupId:string;groupName:string
 export interface TwinTelemetry {generatedAt:number;retention:{perGroup:number;recent:number};totals:{messages:number;senders:number;messages24h:number;triggers:number;pending:number;active:number;lastMessageAt:number|null;refused:number;refusedByReason:Record<string,number>;tasks:TwinTelemetryTasks;replies:TwinTelemetryReplies};groups:TwinTelemetryGroup[];messages:TwinTelemetryMessage[]}
 const zeroTasks=():TwinTelemetryTasks=>({active:0,completed:0,failed:0,cancelled:0});
 const zeroReplies=():TwinTelemetryReplies=>Object.fromEntries(TWIN_REPLY_STATUSES.map(k=>[k,0])) as TwinTelemetryReplies;
+const MONITOR_REASON_CODES=new Set(['monitor_invalid_result','monitor_completion_failed','evaluation_overflow','evaluation_expired','original_trigger_exists','message_expired','not_text','self_message','twin_monitor_model_unavailable']);
+function monitorReasonCode(evaluation:MonitorEvaluation):string|null {
+ if(evaluation.state==='skipped_stale')return 'monitor_stale';
+ if(evaluation.state==='skipped_triggered')return 'original_trigger_exists';
+ if(MONITOR_REASON_CODES.has(evaluation.reason??''))return evaluation.reason;
+ if(evaluation.state==='pending'||evaluation.state==='failed'||evaluation.state==='overflow')return 'monitor_completion_failed';
+ return null;
+}
 type Candidate = TwinRouteSnapshot['candidates'][number] & {configRevision:number;groupRevision:number;agentId:string;agentRevision:number|null;scopeFingerprint:string;contextEpoch:string};
 type Frozen = {candidates:Candidate[]};
 type Receipt = {state:string;first_intake:number|null;expires_at:number|null;snapshot_json:string|null;body:string|null;mentioned:number;sender_id:string|null;self_id:string|null};
@@ -109,7 +117,7 @@ export class TwinReceipts {
   const evaluations=new Map(new TwinMonitorStore(this.db,()=>null).list(twinId,200).map(evaluation=>[evaluation.conversationId+'\u0000'+evaluation.messageId,evaluation] as const));
   return {generatedAt:now,retention:{perGroup:500,recent:50},totals:{messages:totals.messages,senders:totals.senders,messages24h:totals.messages24h,triggers:triggersAll,pending:pendingTotal,active,lastMessageAt:totals.last_message_at,refused:refusedAll,refusedByReason:refusedTotal,tasks:tasksAll,replies:repliesAll},
    groups:groups.map(group=>{const row=countByGroup.get(group.id);return {id:group.id,name:group.name.slice(0,512),enabled:!!group.enabled,messages:row?.messages??0,senders:row?.senders??0,messages24h:row?.messages24h??0,triggers:triggersByGroup.get(group.id)??0,pending:pendingByGroup.get(group.id)??0,lastMessageAt:row?.last_message_at??null,refused:refusedN.get(group.id)??0,refusedByReason:refusedByGroup.get(group.id)??{},tasks:tasksByGroup.get(group.id)??zeroTasks(),replies:repliesByGroup.get(group.id)??zeroReplies()};}),
-   messages:recent.flatMap(row=>{const group=byConversation.get(row.conversation_id);if(!group)return [];const e=routed.get(keyOf(row.conversation_id,row.message_id)),outcome=e?outcomeOf(e):null,monitor=evaluations.get(keyOf(row.conversation_id,row.message_id));return [{id:row.message_id.slice(0,128),groupId:group.id,groupName:group.name.slice(0,512),senderId:String(row.sender_id??'').slice(0,128),senderName:row.sender_name===null||row.sender_name===''?null:row.sender_name.slice(0,128),text:String(row.text??'').slice(0,280),at:row.at,triggered:outcome!==null,outcome,reason:e?(e.fact?e.factReason:e.refusal)?.slice(0,128)??null:null,...(monitor?{evaluationId:monitor.evaluationId,monitorState:monitor.state,monitorReason:monitor.reason}:{}),taskId:e?.taskId??null,replyStatus:e?.taskId?draftByTask.get(e.taskId)??null:null}];})};
+   messages:recent.flatMap(row=>{const group=byConversation.get(row.conversation_id);if(!group)return [];const e=routed.get(keyOf(row.conversation_id,row.message_id)),outcome=e?outcomeOf(e):null,monitor=evaluations.get(keyOf(row.conversation_id,row.message_id));return [{id:row.message_id.slice(0,128),groupId:group.id,groupName:group.name.slice(0,512),senderId:String(row.sender_id??'').slice(0,128),senderName:row.sender_name===null||row.sender_name===''?null:row.sender_name.slice(0,128),text:String(row.text??'').slice(0,280),at:row.at,triggered:outcome!==null,outcome,reason:e?(e.fact?e.factReason:e.refusal)?.slice(0,128)??null:null,...(monitor?{evaluationId:monitor.evaluationId,monitorState:monitor.state,monitorReason:monitorReasonCode(monitor)}:{}),taskId:e?.taskId??null,replyStatus:e?.taskId?draftByTask.get(e.taskId)??null:null}];})};
  }
  /** Called only by the instance cursor's IMMEDIATE transaction after its own window CAS. */
  ingestMember(window:import('./instance-catchup-store.ts').TwinInstanceCatchupWindow,event:TwinMessage,self:string,now:number):void {

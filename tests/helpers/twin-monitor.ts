@@ -6,16 +6,16 @@ import type { TwinMessage } from "../../src/accounts/personal-tools/digital-twin
 
 const owner = "11111111-1111-4111-8111-111111111111";
 
-export function monitorFixture() {
+export function monitorFixture(ownerAccountId = owner) {
   const db = new Database(":memory:");
   db.exec(SCHEMA_V35);
   db.transaction(() => { migrateTwins35To36(db); migrateTwins36To37(db); }).immediate();
   const instances = new TwinInstances(db, () => true);
-  const identity = { ownerAccountId: owner, organizationId: "org", subjectId: "subject", generation: 1 };
-  const instance = instances.create(owner, { name: "Monitor", agentId: "agent", identity, defaultAliases: ["helper"] });
-  const [candidate] = instances.saveCandidates(owner, instance.id, [{ conversationId: "room", name: "Release" }], 1_000);
-  const [selected] = instances.selectGroups(owner, instance.id, [candidate!.id], 1_001);
-  const group = instances.updateGroupRouting(owner, instance.id, selected!.id, 1, {
+  const identity = { ownerAccountId, organizationId: "org", subjectId: "subject", generation: 1 };
+  const instance = instances.create(ownerAccountId, { name: "Monitor", agentId: "agent", identity, defaultAliases: ["helper"] });
+  const [candidate] = instances.saveCandidates(ownerAccountId, instance.id, [{ conversationId: "room", name: "Release" }], 1_000);
+  const [selected] = instances.selectGroups(ownerAccountId, instance.id, [candidate!.id], 1_001);
+  const group = instances.updateGroupRouting(ownerAccountId, instance.id, selected!.id, 1, {
     instructions: "关注事故和发布", monitorEnabled: true, monitorAction: "prompt",
   });
   db.query("UPDATE twin_instances SET enabled=1 WHERE id=?").run(instance.id);

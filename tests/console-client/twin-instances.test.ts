@@ -59,6 +59,7 @@ test('monitor history retries only failed or overflow evaluations',async()=>{
  const buttons=h.page.node.querySelectorAll('button');expect(buttons.some((button:{textContent:string|null})=>button.textContent==='重试监测')).toBe(true);
  const retry=buttons.find((button:{textContent:string|null})=>button.textContent==='重试监测')!;retry.click();await flush();
  expect(calls.some(call=>call.path===base+'/'+id+'/monitor-evaluations/'+eid+'/retry'&&call.options?.method==='POST')).toBe(true);
+ expect(calls.filter(call=>call.path===base+'/'+id+'/telemetry').length).toBeGreaterThanOrEqual(2);
  expect(calls.some(call=>call.path.includes(otherEid))).toBe(false);h.dispose();
 });
 

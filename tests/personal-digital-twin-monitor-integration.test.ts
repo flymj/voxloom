@@ -9,6 +9,8 @@ import { TwinMonitorRunner } from "../src/accounts/personal-tools/digital-twin/m
 import { TwinDelivery } from "../src/accounts/personal-tools/digital-twin/delivery.ts";
 import { buildTwinBatchInput } from "../src/accounts/personal-tools/digital-twin/batch-input.ts";
 import { actEvaluator, ignoreEvaluator } from "./helpers/twin-monitor.ts";
+import { sharedPluginWorld, SOURCE } from "./helpers/shared-plugin-world.ts";
+import { PersonalToolsService, type PersonalExecutorLink } from "../src/accounts/personal-tools/service.ts";
 
 const owner = "11111111-1111-4111-8111-111111111111";
 
@@ -31,8 +33,8 @@ function fixture(action: "owner" | "group" | "prompt" = "prompt") {
   return { root, control, db, instances, instance: enabled, group, identity, receipts, close() { db.close(); control.close(); rmSync(root, { recursive: true, force: true }); } };
 }
 
-async function admit(f: ReturnType<typeof fixture>, event: { conversationId: string; messageId: string; senderId: string; text: string }) {
-  const claim = f.receipts.claimBatch(owner, f.instance.id, Date.now() + 3_000);
+async function admit(f: ReturnType<typeof fixture>, event: { conversationId: string; messageId: string; senderId: string; text: string }, existingClaim?: Awaited<ReturnType<typeof f.receipts.claimBatch>>) {
+  const claim = existingClaim ?? f.receipts.claimBatch(owner, f.instance.id, Date.now() + 3_000);
   if (!claim) return null;
   const group = f.group, payload = buildTwinBatchInput(claim.records, [], { instructions: group.instructions, ...(claim.monitorAction ? { monitorAction: claim.monitorAction, evaluationId: claim.evaluationId } : {}) });
   const sourceTwin = { version: 2 as const, twinId: f.instance.id, identity: f.instance.identity, configRevision: f.instance.revision,
@@ -141,6 +143,60 @@ test("real monitor matrix covers ignore, owner, alias, group, and prompt silence
 function deliveryFor(f: ReturnType<typeof fixture>, admitted: NonNullable<Awaited<ReturnType<typeof admit>>>, resultText: string, ownerStatus?: "accepted" | "unknown" | "failed") {
   return delivery(f, admitted, resultText, ownerStatus);
 }
+
+test("PersonalToolsService admits monitor claims with trusted authority", async () => {
+  const cleanups: Array<() => void | Promise<void>> = [];
+  try {
+    const world = await sharedPluginWorld(cleanups), control = PersonalControlStore.open(world.root, { isUserEnabled: () => true });
+    cleanups.push(() => control.close());
+    const dws = control.accounts(SOURCE).find(account => account.provider === "dws")!;
+    const identity = { ownerAccountId: SOURCE, organizationId: dws.identity!.organizationId!, subjectId: dws.identity!.subjectId, generation: dws.generation };
+    const instances = control.twinInstances(() => true, () => true);
+    const created = instances.create(SOURCE, { name: "Monitor", agentId: world.agent.agentId, identity, defaultAliases: ["helper"] });
+    const [candidate] = instances.saveCandidates(SOURCE, created.id, [{ conversationId: "room", name: "Room" }], 1);
+    const [selected] = instances.selectGroups(SOURCE, created.id, [candidate!.id], 2);
+    const group = instances.updateGroupRouting(SOURCE, created.id, selected!.id, 1, { enabled: true, hostExecutionAuthorized: true, instructions: "关注事故和发布", monitorEnabled: true, monitorAction: "owner" });
+    const twin = instances.update(SOURCE, created.id, 1, { enabled: true });
+    const receipts = control.twinReceipts(() => world.agent.revision), event = { type: "message" as const, conversationId: "room", messageId: "service-monitor", senderId: "member", text: "生产事故" };
+    const routed = receipts.ingest(identity, event, "self", Date.now());
+    const runner = new TwinMonitorRunner(control.twinMonitorStore().db, { identity, evaluator: actEvaluator, maxConcurrentInbox: 1, now: Date.now });
+    runner.observe(identity, event, routed, "self"); await runner.drain(); await runner.stop();
+    const claim = receipts.claimBatch(SOURCE, twin.id, Date.now() + 3_000)!;
+    expect(claim.triggerReason).toBe("content_monitor");
+    const link: PersonalExecutorLink = { isLive: () => true, dispatchRun: async () => ({ runRef: "ref", runtimeRunId: "rt", taskId: "execution" }), resumeRun: async () => ({ runtimeRunId: "rt", taskId: "execution" }), runStatus: async () => ({ status: "running" }), cancelRun: async () => {}, awaitRun: () => new Promise(() => {}), releaseRun: () => {} };
+    const service = new PersonalToolsService({ platformRoot: world.root, isUserEnabled: id => world.enabled.has(id), nativeCliOwner: () => SOURCE,
+      resolveAgent: () => ({ revision: world.agent.revision, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
+      execution: { paths: world.paths, loadAgent: (_paths, ref) => world.registry.getAgent(ref.agentId), executor: { mode: "local", link: () => link, boundaryVerified: () => true } } });
+    cleanups.push(() => service.close());
+    const result = await service.admitDigitalTwinInstanceTask({ twinId: twin.id, claim, agent: { ownerAccountId: SOURCE, agentId: world.agent.agentId, revision: world.agent.revision } });
+    expect(control.twinCleanupState(SOURCE, result.request.requestId).request.source.digitalTwin).toMatchObject({ triggerReason: "content_monitor", monitorAction: "owner", evaluationId: claim.evaluationId, groupId: group.id, groupRevision: group.revision });
+    expect(result.input).toContain(group.instructions);
+  } finally { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); }
+});
+
+test("alias and monitor claims never share a batch", async () => {
+  const f = fixture();
+  try {
+    const alias = { type: "message" as const, conversationId: "room", messageId: "batch-alias", senderId: "member", text: "@helper please answer" };
+    const ordinary = { ...alias, messageId: "batch-monitor", text: "生产事故" };
+    const aliasRouted = f.receipts.ingest(f.identity, alias, "self", Date.now());
+    const ordinaryRouted = f.receipts.ingest(f.identity, ordinary, "self", Date.now());
+    const runner = new TwinMonitorRunner(f.db, { identity: f.identity, evaluator: actEvaluator, maxConcurrentInbox: 1, now: Date.now });
+    runner.observe(f.identity, alias, aliasRouted, "self");
+    runner.observe(f.identity, ordinary, ordinaryRouted, "self");
+    await runner.drain(); await runner.stop();
+    const first = f.receipts.claimBatch(owner, f.instance.id, Date.now() + 3_000)!;
+    expect(first.triggerReason).toBe("text_alias");
+    expect(first.records.every(record => record.messageId === "batch-alias")).toBe(true);
+    const admitted = (await admit(f, alias, first))!;
+    f.control.digitalTwins().recordTwinResult(admitted.request.requestId, "completed", null, Date.now());
+    f.receipts.complete(owner, f.instance.id, admitted.request.requestId);
+    const second = f.receipts.claimBatch(owner, f.instance.id, Date.now() + 4_000)!;
+    expect(second.triggerReason).toBe("content_monitor");
+    expect(second.records).toHaveLength(1);
+    expect(second.records[0]?.messageId).toBe("batch-monitor");
+  } finally { f.close(); }
+});
 
 test("disable and prompt edits invalidate pending monitor work without another task", async () => {
   const f = fixture();

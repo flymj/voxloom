@@ -127,7 +127,7 @@ export class TwinHost implements TwinHttpPort {
   private monitorFor(identity:TwinIdentity):TwinMonitorRunner|undefined {
     if(!this.monitorCompletion)return undefined;
     const complete=this.monitorCompletion.complete;
-    return this.control.twinMonitorRunner({evaluator:new RuntimeMonitorEvaluator({complete,resolveModel:group=>{
+    return this.control.twinMonitorRunner({identity,evaluator:new RuntimeMonitorEvaluator({complete,resolveModel:group=>{
       const owner=group.identity.ownerAccountId,instance=this.control.twinInstances().get(owner,group.twinId);
       if(!instance||JSON.stringify(instance.identity)!==JSON.stringify(identity)||!this.service.twinMonitorModel)throw Error('twin_monitor_model_unavailable');
       const resolved=this.service.twinMonitorModel(owner,instance.agentId);if(!resolved)throw Error('twin_monitor_model_unavailable');return resolved;
@@ -156,7 +156,10 @@ export class TwinHost implements TwinHttpPort {
     return this.track(()=>this.serialize(owner,async()=>{
       const state=this.owners.get(owner),instance=this.control.twinInstances().get(owner,twinId);
       if(!instance||instance.archivedAt!==null||JSON.stringify(instance.identity)!==JSON.stringify(state?.identity))fail('NOT_FOUND');
-      if(!state?.monitor)fail('UNAVAILABLE');return state.monitor.retry(evaluationId);
+      if(!state?.monitor)fail('UNAVAILABLE');
+      const evaluation=this.control.twinMonitorStore().get(evaluationId);
+      if(!evaluation||evaluation.twinId!==twinId||evaluation.owner!==owner)fail('NOT_FOUND');
+      return state.monitor.retry(evaluationId);
     }));
   }
   async instanceChanged(owner:string,twinId:string):Promise<void> {
@@ -164,7 +167,8 @@ export class TwinHost implements TwinHttpPort {
       if(!this.started)return;
       const state=this.owners.get(owner);
       if(!state || !state.shared) {await this.reconfigure(owner);return;}
-      await state.monitor?.stop();state.monitor=undefined;
+      await state.shared.stop();await state.catchup.stop();await state.monitor?.stop();state.monitor=undefined;
+      this.control.twinMonitorStore().markIdentityStale(state.identity,Date.now());
       await state.delivery.drainInstance(twinId);
       const instances=this.control.twinInstances().list(owner);
       const live=new Set(instances.filter(instance=>JSON.stringify(instance.identity)===JSON.stringify(state.identity)).map(instance=>instance.id));
@@ -376,6 +380,7 @@ export class TwinHost implements TwinHttpPort {
     let connected:TwinIdentity|undefined;try{connected=this.identity(owner);}catch{/* Historical work remains recoverable without a live account. */}
     const identity = connected ?? config?.identity ?? ownerInstances().find(i=>i.enabled && i.archivedAt===null)?.identity ?? store.activeForOwner(owner)[0]?.identity ?? store.deliveryHistory(owner, 1)[0]?.authority.identity;
     if (!identity) return;
+    this.control.twinMonitorStore().markIdentityStale(identity,Date.now());
     const baseAdmission = this.service.twinAdmissionPort(owner, this.agents);
     const admission = guardTwinAdmission(baseAdmission, async group => await this.prepareGroup(owner, group) ? null : this.resourceIssues.get(group.id) ?? "changed");
     const consumer = new TwinTriggerConsumer(store, identity, admission, { resourceNotices: true });
@@ -398,7 +403,7 @@ export class TwinHost implements TwinHttpPort {
     });
     const monitor=this.monitorFor(identity);
     const historyPort=new ManagedTwinDwsPort(this.control,this.managed);
-    const catchupStore=this.control.twinInstanceCatchup((user,id)=>this.agents.list(user).find(a=>a.ownerAccountId===user&&a.agentId===id)?.revision??null,(current,event,routed,self)=>monitor?.observe(current,event,routed,self));
+    const catchupStore=this.control.twinInstanceCatchup((user,id)=>this.agents.list(user).find(a=>a.ownerAccountId===user&&a.agentId===id)?.revision??null,(current,event,routed,self)=>state.monitor?.observe(current,event,routed,self));
     const catchup=new SharedTwinCatchupRunner(owner,{eligible:user=>catchupStore.eligible(user).length>0,windows:(user,now)=>catchupStore.windows(user,now),read:(batch,signal)=>historyPort.historyBatch(batch,signal),current:window=>catchupStore.current(window),commitBaseline:(window,ids,now)=>catchupStore.commitBaseline(window,ids,now),commitMessages:(window,batch,records,self,now)=>catchupStore.commitMessages(window,batch,records,self,now),report:(window,reason)=>catchupStore.reason(window,reason)});
     const state: Owner = { catchup, consumer, delivery, listener, shared:null, startup:null, startupTask:null, instances:consumers, identity, stopRetention: () => {}, monitor };
     this.owners.set(owner, state);

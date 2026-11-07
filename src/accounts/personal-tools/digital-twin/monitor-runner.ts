@@ -8,12 +8,14 @@ import { monitorEvaluationId, type MonitorEvaluator } from "./monitor-model.ts";
 import { TwinMonitorStore, type MonitorEvaluation } from "./monitor-store.ts";
 
 export interface TwinMonitorRunnerOptions {
+  identity?: TwinIdentity;
   store?: TwinMonitorStore;
   evaluator: MonitorEvaluator;
   maxConcurrentInbox: number;
   now: () => number;
   agentRevision?: (owner: string, agentId: string) => number | null;
   leaseMs?: number;
+  scheduler?: { setTimeout: (handler: () => void, delayMs: number) => ReturnType<typeof setTimeout>; clearTimeout: (timer: ReturnType<typeof setTimeout>) => void };
 }
 
 export class TwinMonitorRunner {
@@ -22,6 +24,10 @@ export class TwinMonitorRunner {
   private readonly maxConcurrentInbox: number;
   private readonly now: () => number;
   private readonly leaseMs: number;
+  private readonly scheduler: { setTimeout: (handler: () => void, delayMs: number) => ReturnType<typeof setTimeout>; clearTimeout: (timer: ReturnType<typeof setTimeout>) => void };
+  private readonly identity: TwinIdentity | undefined;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private wakeAt: number | null = null;
   private readonly inflight = new Set<string>();
   private readonly activeGroups = new Set<string>();
   private readonly controllers = new Map<string, AbortController>();
@@ -35,6 +41,9 @@ export class TwinMonitorRunner {
     this.maxConcurrentInbox = Math.max(1, Math.trunc(options.maxConcurrentInbox));
     this.now = options.now;
     this.leaseMs = options.leaseMs ?? 30_000;
+    this.scheduler = options.scheduler ?? { setTimeout, clearTimeout };
+    this.identity = options.identity;
+    this.schedule();
   }
 
   private groups(identity: TwinIdentity): TwinInstanceGroup[] {
@@ -65,8 +74,10 @@ export class TwinMonitorRunner {
       || !!this.db.query("SELECT 1 FROM twin_instance_active WHERE twin_id=? AND identity_json=? AND conversation_id=? AND message_id=?")
         .get(group.twinId, identityJson, event.conversationId, event.messageId)
       || !!this.db.query(`SELECT 1 FROM personal_requests WHERE user_id=? AND json_extract(source_json,'$.provider')='digital_twin'
-        AND json_extract(source_json,'$.digitalTwin.twinId')=? AND json_extract(source_json,'$.messageId')=?`)
-        .get(owner, group.twinId, event.messageId);
+        AND json_extract(source_json,'$.digitalTwin.twinId')=? AND (json_extract(source_json,'$.messageId')=? OR EXISTS(
+          SELECT 1 FROM json_each(COALESCE(json_extract(source_json,'$.digitalTwin.batchMessageIds'),'[]')) WHERE value=?
+        ))`)
+        .get(owner, group.twinId, event.messageId, event.messageId);
   }
 
   observe(identity: TwinIdentity, event: TwinMessage, routed: TwinRouteResult, selfOpenDingTalkId: string): void {
@@ -94,7 +105,9 @@ export class TwinMonitorRunner {
 
   private pump(): void {
     if (this.stopping) return;
-    const groups = this.db.query("SELECT twin_id,id FROM twin_groups WHERE monitor_enabled=1 AND enabled=1 AND host_execution_authorized=1 ORDER BY id").all() as Array<{twin_id:string;id:string}>;
+    const groups = this.identity === undefined
+      ? this.db.query("SELECT twin_id,id FROM twin_groups WHERE monitor_enabled=1 AND enabled=1 AND host_execution_authorized=1 ORDER BY id").all() as Array<{twin_id:string;id:string}>
+      : this.groups(this.identity).map(group => ({ twin_id: group.twinId, id: group.id }));
     for (const group of groups) {
       if (this.jobs.size >= this.maxConcurrentInbox) break;
       if (this.activeGroups.has(group.id)) continue;
@@ -114,6 +127,33 @@ export class TwinMonitorRunner {
       });
       this.jobs.add(job);
     }
+    this.scheduleTimer();
+  }
+
+  private nextDue(): number | null {
+    let next: number | null = null;
+    const groups = this.identity === undefined
+      ? this.db.query("SELECT twin_id,id FROM twin_groups WHERE monitor_enabled=1 AND enabled=1 AND host_execution_authorized=1").all() as Array<{twin_id:string;id:string}>
+      : this.groups(this.identity).map(group => ({ twin_id: group.twinId, id: group.id }));
+    for (const group of groups) {
+      const row = this.db.query("SELECT min(next_attempt_at) AS next FROM twin_monitor_evaluations WHERE twin_id=? AND group_id=? AND state='pending'")
+        .get(group.twin_id, group.id) as { next: number | null } | null;
+      if (row?.next !== null && row?.next !== undefined && (next === null || row.next < next) && (row.next > this.now() || this.jobs.size === 0) && !this.activeGroups.has(group.id)) next = row.next;
+    }
+    return next;
+  }
+
+  private scheduleTimer(): void {
+    const next = this.nextDue();
+    if (next === null || this.stopping) {
+      if (this.timer) this.scheduler.clearTimeout(this.timer);
+      this.timer = null; this.wakeAt = null; return;
+    }
+    if (this.wakeAt === next) return;
+    if (this.timer) this.scheduler.clearTimeout(this.timer);
+    this.wakeAt = next;
+    this.timer = this.scheduler.setTimeout(() => { this.timer = null; this.wakeAt = null; this.schedule(); }, Math.max(25, next - this.now()));
+    this.timer.unref?.();
   }
 
   private async run(lease: MonitorEvaluation, controller: AbortController): Promise<void> {
@@ -140,7 +180,9 @@ export class TwinMonitorRunner {
 
   retry(evaluationId: string): MonitorEvaluation {
     if (this.stopping) throw Error("twin_monitor_stopped");
-    const evaluation = this.store.retry(evaluationId, this.now());
+    const existing = this.store.get(evaluationId);
+    if (this.identity && existing && existing.owner !== this.identity.ownerAccountId) throw Error("CONFLICT");
+    const evaluation = this.store.retry(evaluationId, this.now(), this.identity ? { owner: this.identity.ownerAccountId, twinId: existing?.twinId ?? "" } : undefined);
     this.schedule();
     return evaluation;
   }
@@ -148,6 +190,8 @@ export class TwinMonitorRunner {
   async stop(): Promise<void> {
     if (this.stopPromise) return this.stopPromise;
     this.stopping = true;
+    if (this.timer) this.scheduler.clearTimeout(this.timer);
+    this.timer = null; this.wakeAt = null;
     for (const controller of this.controllers.values()) controller.abort();
     this.stopPromise = this.drain();
     return this.stopPromise;

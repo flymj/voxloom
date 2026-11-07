@@ -159,15 +159,17 @@ export class TwinMonitorStore {
   claimNext(twinId: string, groupId: string, now: number, leaseOwner: string, leaseMs: number): MonitorEvaluation | null {
     integer(now); integer(leaseMs, 1);
     return this.db.transaction(() => {
-      const row = this.db.query(`SELECT * FROM twin_monitor_evaluations WHERE twin_id=? AND group_id=? AND state='pending'
-        AND next_attempt_at<=? AND (lease_until IS NULL OR lease_until<=?) ORDER BY created_at,evaluation_id LIMIT 1`)
-        .get(twinId, groupId, now, now) as Row | null;
-      if (!row) return null;
-      if (!this.live(row, now)) { this.stale(row.evaluation_id, now); return null; }
-      const changed = this.db.query("UPDATE twin_monitor_evaluations SET lease_owner=?,lease_until=?,updated_at=? WHERE evaluation_id=? AND state='pending' AND (lease_until IS NULL OR lease_until<=?)")
-        .run(leaseOwner, now + leaseMs, now, row.evaluation_id, now);
-      if (changed.changes !== 1) fail("CONFLICT");
-      return this.get(row.evaluation_id);
+      for (;;) {
+        const row = this.db.query(`SELECT * FROM twin_monitor_evaluations WHERE twin_id=? AND group_id=? AND state='pending'
+          AND next_attempt_at<=? AND (lease_until IS NULL OR lease_until<=?) ORDER BY created_at,evaluation_id LIMIT 1`)
+          .get(twinId, groupId, now, now) as Row | null;
+        if (!row) return null;
+        if (!this.live(row, now)) { this.stale(row.evaluation_id, now); continue; }
+        const changed = this.db.query("UPDATE twin_monitor_evaluations SET lease_owner=?,lease_until=?,updated_at=? WHERE evaluation_id=? AND state='pending' AND (lease_until IS NULL OR lease_until<=?)")
+          .run(leaseOwner, now + leaseMs, now, row.evaluation_id, now);
+        if (changed.changes !== 1) fail("CONFLICT");
+        return this.get(row.evaluation_id);
+      }
     }).immediate();
   }
 
@@ -227,10 +229,17 @@ export class TwinMonitorStore {
     integer(now); this.stale(evaluationId, now);
   }
 
-  retry(evaluationId: string, now: number): MonitorEvaluation {
+  markIdentityStale(identity: { ownerAccountId: string; organizationId: string; subjectId: string; generation: number }, now: number): void {
+    integer(now);
+    this.db.query("UPDATE twin_monitor_evaluations SET state='skipped_stale',lease_owner=NULL,lease_until=NULL,updated_at=? WHERE owner=? AND identity_json<>? AND state IN ('pending','failed','overflow')")
+      .run(now, identity.ownerAccountId, JSON.stringify(identity));
+  }
+
+  retry(evaluationId: string, now: number, scope?: { owner: string; twinId: string }): MonitorEvaluation {
     integer(now);
     return this.db.transaction(() => {
       const row = this.getRow(evaluationId);
+      if (scope && row && (row.owner !== scope.owner || row.twin_id !== scope.twinId)) fail("CONFLICT");
       if (!row || (row.state !== "failed" && row.state !== "overflow")) fail("CONFLICT");
       if (!this.live(row, now)) { this.stale(evaluationId, now); return this.get(evaluationId)!; }
       if (this.countPending(row.twin_id, row.group_id) >= MAX_PENDING) fail("CONFLICT");
