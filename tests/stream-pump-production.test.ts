@@ -11,7 +11,7 @@ import { formatGroupProgress, groupProgressLines, StreamDeliveryPump, type Strea
 
 const cleanup: Array<() => void> = [];
 afterEach(() => { for (const fn of cleanup.splice(0).reverse()) fn(); });
-function fixture(kind: "direct" | "group" = "direct", structuredProgress = false) {
+function fixture(kind: "direct" | "group" = "direct", structuredProgress = false, withPlain = false) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-pump-production-")));
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const ledger = ChannelTaskLedger.open(root); cleanup.push(() => ledger.close());
@@ -29,6 +29,7 @@ function fixture(kind: "direct" | "group" = "direct", structuredProgress = false
     startStream: async p => { calls.push({ op: "start", content: p.content, ...(p.progress === undefined ? {} : {progress:p.progress}) }); if (holdCreate) await createGate.promise; return { providerMessageId: "one", mode: "proactive" }; },
     updateStream: async p => { calls.push({ op: "update", content: p.content, final: p.final, error: p.error, ...(p.progress === undefined ? {} : {progress:p.progress}) }); if (updatesHang) await new Promise(() => {}); return { providerMessageId: "one", mode: "proactive" }; },
     sendFinalized: async p => { calls.push({ op: "fallback", content: p.presentation.kind === "text" ? p.presentation.text : "" }); if (holdFallback) await fallback.promise; return { providerMessageId: "finalized", mode: "proactive" }; },
+    ...(withPlain ? { sendPlain: async (_streamId: string, _target: unknown, text: string) => { calls.push({ op: "plain", content: text }); } } : {}),
   };
   const replies: Array<{ streamId: string; questionReadSeq: number }> = [];
   let reactionFails = false;
@@ -347,8 +348,8 @@ test.each(["direct", "group"] as const)("%s restored progress shows direction wh
   expect(f.calls.at(-1)?.content).not.toContain("当前步骤已完成");
 });
 
-test.each(["direct", "group"] as const)("%s card preserves the entire long streaming answer and terminal result", async kind => {
-  const f = fixture(kind);
+test.each(["direct", "group"] as const)("%s card preserves the key answer and continues the long answer as messages", async kind => {
+  const f = fixture(kind, false, true);
   const answer = "开头必须保留\n\n" + "核对完整正文🙂。\n".repeat(1600) + "\n结尾必须保留";
   f.pump(kind, true);
   f.publish(1, "正在核对"); await f.tick();
@@ -363,8 +364,11 @@ test.each(["direct", "group"] as const)("%s card preserves the entire long strea
     { source: { taskId: f.id, runRound: 1, sourceSeq: 5 }, event: { kind: "terminal", code: "completed", resultOutputId: "answer" } },
   ]);
   f.ledger.publishStreamVersion(f.id, 3, "long-final"); f.ledger.markStreamTerminal(f.id, 3); await f.tick();
-  expect(f.calls.at(-1)?.content).toContain(answer);
-  expect(f.calls.at(-1)?.content).not.toContain("全文：");
+  const delivered = f.calls.map(call => call.content).join("");
+  expect(delivered).toContain("开头必须保留");
+  expect(delivered).toContain("结尾必须保留");
+  if (kind === "group") expect(f.calls.some(call => call.content.includes("后续内容见下方消息"))).toBe(true);
+  expect(delivered).not.toContain("全文：");
   expect(f.calls.filter(c => c.op === "start")).toHaveLength(1);
   expect(f.calls.filter(c => c.op === "fallback")).toHaveLength(0);
   expect(f.ledger.pendingStreamIds()).toEqual([]);
