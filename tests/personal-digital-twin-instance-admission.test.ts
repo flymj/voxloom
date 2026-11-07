@@ -2,14 +2,14 @@ import {test,expect} from 'bun:test';
 import {Database} from 'bun:sqlite';
 import {randomUUID} from 'node:crypto';
 import {SCHEMA_V35} from '../src/accounts/personal-tools/control-store.ts';
-import {migrateTwins35To36} from '../src/accounts/personal-tools/digital-twin/multi-migration.ts';
+import {migrateTwins35To36,migrateTwins36To37} from '../src/accounts/personal-tools/digital-twin/multi-migration.ts';
 import {TwinInstances} from '../src/accounts/personal-tools/digital-twin/instances.ts';
 import {TwinReceipts} from '../src/accounts/personal-tools/digital-twin/receipts.ts';
 import {TwinInstanceTriggerConsumer,type TwinInstanceAdmissionInput} from '../src/accounts/personal-tools/digital-twin/instance-admission.ts';
 const owner='11111111-1111-4111-8111-111111111111',identity={ownerAccountId:owner,organizationId:'org',subjectId:'subject',generation:1};
 function deferred(){let resolve!:()=>void;const promise=new Promise<void>(r=>resolve=r);return{promise,resolve};}
 function fixture(){
- const db=new Database(':memory:');db.exec(SCHEMA_V35);db.transaction(()=>migrateTwins35To36(db)).immediate();
+ const db=new Database(':memory:');db.exec(SCHEMA_V35);db.transaction(()=>{migrateTwins35To36(db);migrateTwins36To37(db);}).immediate();
  db.query("INSERT INTO personal_accounts(user_id,provider,counter,revision,generation,state,identity_json) VALUES(?,'dws',1,1,1,'connected',?)").run(owner,JSON.stringify({organizationId:'org',subjectId:'subject'}));
  const instances=new TwinInstances(db,()=>true),a=instances.create(owner,{name:'A',agentId:'a',identity,defaultAliases:['a']}),b=instances.create(owner,{name:'B',agentId:'b',identity,defaultAliases:['b']});db.exec('UPDATE twin_instances SET enabled=1');
  for(const [id,twin] of [['ga',a],['gb',b]] as const)db.query(`INSERT INTO twin_groups(id,owner,identity_json,organization_id,subject_id,generation,conversation_id,name,enabled,reply_mode,scope_json,revision,twin_id,host_execution_authorized) VALUES(?,?,?,?,?,1,'room','R',1,'approval','{"fingerprint":"scope"}',1,?,1)`).run(id,owner,JSON.stringify(identity),'org','subject',twin.id);

@@ -227,6 +227,38 @@ test("alias and monitor claims never share a batch", async () => {
   } finally { f.close(); }
 });
 
+test("owner monitor admission refusal becomes retryable without a group notice", async () => {
+  const f = fixture("owner");
+  try {
+    const event = { type: "message" as const, conversationId: "room", messageId: "owner-resource-refusal", senderId: "member", text: "生产事故" };
+    const routed = f.receipts.ingest(f.identity, event, "self", Date.now());
+    const runner = new TwinMonitorRunner(f.db, { identity: f.identity, evaluator: actEvaluator, maxConcurrentInbox: 1, now: Date.now });
+    runner.observe(f.identity, event, routed, "self"); await runner.drain(); await runner.stop();
+    const claim = f.receipts.claimBatch(owner, f.instance.id, Date.now() + 3_000)!;
+    expect(claim.triggerReason).toBe("content_monitor");
+    expect(f.receipts.refuseUnauthorized(owner, f.instance.id, Date.now(), claim.token, "resource_unavailable")).toBeNull();
+    expect(f.control.twinMonitorStore().get(claim.evaluationId!)).toMatchObject({ state: "failed", reason: "resource_unavailable" });
+    expect(f.control.digitalTwins().deliveryHistory(owner)).toEqual([]);
+    expect(f.db.query("SELECT count(*) AS n FROM twin_instance_triggers").get()).toEqual({ n: 0 });
+    expect(f.control.twinMonitorStore(() => 1).retry(claim.evaluationId!, Date.now()).state).toBe("pending");
+  } finally { f.close(); }
+});
+
+test("owner monitor task resource failure never creates a group notice", async () => {
+  const f = fixture("owner");
+  try {
+    const event = { type: "message" as const, conversationId: "room", messageId: "owner-task-resource", senderId: "member", text: "生产事故" };
+    const routed = f.receipts.ingest(f.identity, event, "self", Date.now());
+    const runner = new TwinMonitorRunner(f.db, { identity: f.identity, evaluator: actEvaluator, maxConcurrentInbox: 1, now: Date.now });
+    runner.observe(f.identity, event, routed, "self"); await runner.drain(); await runner.stop();
+    const admitted = (await admit(f, event))!, twin = admitted.request.source.digitalTwin!;
+    const authority = { ...twin, conversationId: admitted.request.source.conversationId, triggerMessageId: admitted.request.source.messageId, senderId: admitted.claim.record.senderId, agentRevision: 1 };
+    expect(f.control.digitalTwins().noticeForTask(admitted.request.requestId, authority, "resource_unavailable")).toBeNull();
+    expect(f.control.digitalTwins().deliveryForTask(admitted.request.requestId)).toBeNull();
+    expect(f.control.digitalTwins().deliveryHistory(owner)).toEqual([]);
+  } finally { f.close(); }
+});
+
 test("disable and prompt edits invalidate pending monitor work without another task", async () => {
   const f = fixture();
   try {

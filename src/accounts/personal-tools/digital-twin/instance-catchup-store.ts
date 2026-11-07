@@ -6,6 +6,7 @@ import {memberCoveredThrough} from './history-batch.ts';
 import type {TwinCatchupWindow,TwinCatchupMessage} from './catchup-store.ts';
 import type { TwinIdentity } from './model.ts';
 import type { TwinRouteResult } from './routing.ts';
+import { TwinStore } from './store.ts';
 export const TWIN_INSTANCE_CATCHUP_SCHEMA = `CREATE TABLE twin_instance_catchup(group_id TEXT PRIMARY KEY REFERENCES twin_groups(id),twin_id TEXT NOT NULL REFERENCES twin_instances(id),owner TEXT NOT NULL,identity_json TEXT NOT NULL,binding_epoch TEXT NOT NULL,epoch TEXT NOT NULL,enabled_at INTEGER NOT NULL,through_ms INTEGER NOT NULL,revision INTEGER NOT NULL,reason TEXT,state TEXT NOT NULL,baseline_ids TEXT NOT NULL);`;
 export interface TwinInstanceCatchupWindow extends TwinCatchupWindow {twinId:string}
 interface Binding {id:string;twin_id:string;identity_json:string;conversation_id:string;context_epoch:string;revision:number;config_revision:number}
@@ -70,7 +71,9 @@ export class TwinInstanceCatchupStore {
     this.ingestMember!(w as TwinInstanceCatchupWindow,event,self,now);
     const identityJson=JSON.stringify(w.identity),trigger=this.db.query('SELECT 1 FROM twin_instance_triggers WHERE twin_id=? AND identity_json=? AND conversation_id=? AND message_id=?').get((w as TwinInstanceCatchupWindow).twinId,identityJson,event.conversationId,event.messageId);
     const context=this.db.query('SELECT 1 FROM twin_instance_context WHERE twin_id=? AND identity_json=? AND conversation_id=? AND message_id=?').get((w as TwinInstanceCatchupWindow).twinId,identityJson,event.conversationId,event.messageId);
-    const routed:TwinRouteResult=trigger?{state:'routed_alias',recipients:[{twinId:(w as TwinInstanceCatchupWindow).twinId,groupId:w.groupId}],expiresAt:now+86_400_000}:{state:context?'pending_mention':'suppressed',recipients:[],expiresAt:now+86_400_000};
+    const twins=new TwinStore(this.db,()=>true),knownEcho=twins.knownTwinSent(w.identity,event.conversationId,event.messageId)||twins.knownTwinReplyEcho(w.identity,event,self);
+    // Known echoes are durably ignored by the monitor even when self-triggering is enabled; they never need message context.
+    const routed:TwinRouteResult=trigger?{state:'routed_alias',recipients:[{twinId:(w as TwinInstanceCatchupWindow).twinId,groupId:w.groupId}],expiresAt:now+86_400_000}:knownEcho?{state:'expired',recipients:[],expiresAt:now+86_400_000}:{state:context?'pending_mention':'suppressed',recipients:[],expiresAt:now+86_400_000};
     observations.push({event,routed});
    }
    this.assertCurrent(w,now);

@@ -87,6 +87,14 @@ test("pending work over 24 hours and the 500-record cap overflow explicitly", ()
   f.close();
 });
 
+test("expired pending work overflows at the claim boundary without a new message", () => {
+  const f = monitorFixture(), store = storeFor(f.db);
+  const old = store.enqueue(f.group, f.event, 1_000);
+  expect(store.claimNext(f.group.twinId, f.group.id, 1_000 + 86_400_001, "worker-expired", 5_000)).toBeNull();
+  expect(store.get(old.evaluationId)).toMatchObject({ state: "overflow", reason: "evaluation_expired", leaseOwner: null, leaseUntil: null });
+  f.close();
+});
+
 test("telemetry rows never include the monitor prompt", () => {
   const f = monitorFixture(), store = storeFor(f.db);
   const evaluation = store.enqueue(f.group, f.event, 1_000);

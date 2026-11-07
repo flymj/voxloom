@@ -42,6 +42,23 @@ test('catchup observation runs only after durable commit with the actual route r
  } finally {f.db.close();}
 });
 
+test('known sent echo stays ignored when self triggering and monitoring are enabled',async()=>{
+ const {TwinReceipts}=await import('../src/accounts/personal-tools/digital-twin/receipts.ts');
+ const {TwinMonitorRunner}=await import('../src/accounts/personal-tools/digital-twin/monitor-runner.ts');
+ let receipts:InstanceType<typeof TwinReceipts>,calls=0,runner:InstanceType<typeof TwinMonitorRunner>;
+ const f=fixture((w,e,self,now)=>receipts.ingestMember(w,e,self,now),(w,e,routed,self)=>runner.observe(w.identity,e,routed,self));
+ receipts=new TwinReceipts(f.db,()=>true,()=>1);runner=new TwinMonitorRunner(f.db,{identity,evaluator:{evaluate:async()=>{calls++;return{decision:'act' as const,reason:'must not run'};}},maxConcurrentInbox:1,now:()=>130000});
+ try{
+  const [a]=active(f);f.db.query('UPDATE twin_groups SET monitor_enabled=1 WHERE id=?').run(a!.groupId);
+  f.db.query('INSERT INTO twin_drafts(id,task_id,owner,identity_json,conversation_id,trigger_message_id,status,revision,draft_json) VALUES(?,?,?,?,?,?,?,?,?)')
+   .run('draft-echo','task-echo',owner,JSON.stringify(identity),'room','trigger','accepted',1,JSON.stringify({receipt:{messageId:'echo'}}));
+  const echo={...message,messageId:'echo',senderId:'self',text:'answer'};
+  f.store.commitMessages(a!,{identity,conversationId:'room',from:a!.from,to:a!.to,members:[a!]},[echo],'self',130000);
+  await runner.drain();expect(calls).toBe(0);
+  expect(f.db.query('SELECT state FROM twin_monitor_evaluations').get()).toEqual({state:'ignored'});
+ }finally{await runner.stop();f.db.close();}
+});
+
 test('new-only instances initialize separately; scoped status includes B; baseline IDs persist',()=>{const f=fixture();try{expect(f.store.windows(owner,100100)).toHaveLength(2);active(f);expect(f.store.status(owner,f.groups[1]!.twinId)).toHaveLength(1);expect(f.store.status(owner).every(r=>r.state==='active')).toBe(true);expect(f.store.acceptsSelfMessage(f.groups[0]!.id,'old')).toBe(false);}finally{f.db.close();}});
 test('member commit advances only its cursor and invokes only member intake in transaction',()=>{let db:Database;const seen:string[]=[];const f=fixture((w)=>{expect(db.inTransaction).toBe(true);seen.push(w.twinId);});db=f.db;try{const [a,b]=active(f);const batch={identity,conversationId:'room',from:a!.from,to:a!.to,members:[a!,b!]};f.store.commitMessages(a!,batch,[message], 'self',130000);expect(seen).toEqual([a!.twinId]);expect(f.store.status(owner,b!.twinId)[0]!.through).toBe(b!.through);expect(()=>f.store.commitMessages(a!,batch,[message],'self',130000)).toThrow();}finally{f.db.close();}});
 test('rollback includes intake and cursor; unrelated member can commit after failure',()=>{const f=fixture(w=>{f.db.query('INSERT INTO probe VALUES(?)').run(w.twinId);if(w.twinId===f.groups[0]!.twinId)throw Error('fail');});f.db.exec('CREATE TABLE probe(id TEXT)');try{const [a,b]=active(f);const batch={identity,conversationId:'room',from:a!.from,to:a!.to,members:[a!,b!]};expect(()=>f.store.commitMessages(a!,batch,[message],'self',130000)).toThrow();expect(f.db.query('SELECT * FROM probe').all()).toEqual([]);f.store.commitMessages(b!,batch,[message],'self',130000);expect(f.db.query('SELECT * FROM probe').all()).toHaveLength(1);}finally{f.db.close();}});

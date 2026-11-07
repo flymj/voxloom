@@ -159,6 +159,8 @@ export class TwinMonitorStore {
   claimNext(twinId: string, groupId: string, now: number, leaseOwner: string, leaseMs: number): MonitorEvaluation | null {
     integer(now); integer(leaseMs, 1);
     return this.db.transaction(() => {
+      this.db.query("UPDATE twin_monitor_evaluations SET state='overflow',reason='evaluation_expired',lease_owner=NULL,lease_until=NULL,updated_at=? WHERE twin_id=? AND group_id=? AND state='pending' AND updated_at<?")
+        .run(now, twinId, groupId, now - DAY);
       for (;;) {
         const row = this.db.query(`SELECT * FROM twin_monitor_evaluations WHERE twin_id=? AND group_id=? AND state='pending'
           AND next_attempt_at<=? AND (lease_until IS NULL OR lease_until<=?) ORDER BY created_at,evaluation_id LIMIT 1`)

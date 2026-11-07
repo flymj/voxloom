@@ -58,11 +58,11 @@ const recover = (root: string, d = deps(), dryRun = false) => runPersonalRecover
 const busy = (root: string) => { const s = open(root); try { s.claimProvider(A, "dws", "auth", NOW + 10); return false; } catch { return true; } finally { s.close(); stores.pop(); } };
 
 describe("schema v9", () => {
-  test("fresh database is v36 with nullable evidence columns", () => {
+  test("fresh database is v37 with nullable evidence columns", () => {
     const root = tmp(); open(root).accounts(A);
     const db = new Database(dbFile(root));
     try {
-      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 36 });
+      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 37 });
       const columns = (db.query("PRAGMA table_info(personal_process_intents)").all() as Array<{ name: string; notnull: number }>);
       for (const name of ["os_pgid", "os_start_fingerprint", "os_boot_id", "os_boot_time_ms"]) expect(columns.find((c) => c.name === name)?.notnull).toBe(0);
     } finally { db.close(); }
@@ -81,7 +81,7 @@ describe("schema v9", () => {
     db.transaction(()=>migratePersonalControlToCurrent(db)).immediate();
     db.close();
     const migrated = open(root);
-    expect(rows<{ user_version: number }>(root, "PRAGMA user_version")).toEqual([{ user_version: 36 }]);
+    expect(rows<{ user_version: number }>(root, "PRAGMA user_version")).toEqual([{ user_version: 37 }]);
     expect(evidenceRow(root)).toMatchObject({ phase: "spawned", supervisor_handle: "supervisor-handle-0001", os_pgid: null, os_start_fingerprint: null, os_boot_id: null, os_boot_time_ms: null });
     expect(rows(root, "PRAGMA foreign_key_check")).toEqual([]);
     migrated.close(); stores.pop();
@@ -91,7 +91,7 @@ describe("schema v9", () => {
     expect(recover(root, deps({ bootTimeMs: () => LATER_BOOT })).code).toBe("recovered");
   });
 
-  test.each([37, 38, 99])("refuses schema version %s without clobbering the database", async (version) => {
+  test.each([36, 38, 99])("refuses schema version %s without clobbering the database", async (version) => {
     const { root } = crashed(null);
     const db = new Database(dbFile(root)); db.exec(`PRAGMA user_version=${version}`); db.close();
     const before = await Bun.file(dbFile(root)).bytes();

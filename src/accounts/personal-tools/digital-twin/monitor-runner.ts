@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { randomUUID } from "node:crypto";
 import type { TwinIdentity } from "./model.ts";
 import type { TwinMessage } from "./admission.ts";
 import type { TwinRouteResult } from "./routing.ts";
@@ -26,6 +27,7 @@ export class TwinMonitorRunner {
   private readonly leaseMs: number;
   private readonly scheduler: { setTimeout: (handler: () => void, delayMs: number) => ReturnType<typeof setTimeout>; clearTimeout: (timer: ReturnType<typeof setTimeout>) => void };
   private readonly identity: TwinIdentity | undefined;
+  private readonly workerId = randomUUID();
   private timer: ReturnType<typeof setTimeout> | null = null;
   private wakeAt: number | null = null;
   private readonly inflight = new Set<string>();
@@ -111,7 +113,7 @@ export class TwinMonitorRunner {
     for (const group of groups) {
       if (this.jobs.size >= this.maxConcurrentInbox) break;
       if (this.activeGroups.has(group.id)) continue;
-      const leaseOwner = `monitor-${this.jobs.size}`;
+      const leaseOwner = `${this.workerId}-${this.jobs.size}`;
       const lease = this.store.claimNext(group.twin_id, group.id, this.now(), leaseOwner, this.leaseMs);
       if (!lease) continue;
       this.inflight.add(lease.evaluationId);

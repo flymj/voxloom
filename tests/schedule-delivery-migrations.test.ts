@@ -98,7 +98,7 @@ describe("scheduled conversation delivery migrations", () => {
     offlineMigrateControlForTest(path);
     const migrated = control(path);
     const check = raw(file);
-    expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 36 });
+    expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 37 });
     expect(check.query("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(check.query("SELECT * FROM personal_accounts").all()).toEqual(accountBefore);
     expect(migrated.schedules().get(USER, created.scheduleId)).toEqual(scheduleBefore);

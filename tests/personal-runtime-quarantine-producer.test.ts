@@ -5,6 +5,8 @@ import {migrateTwins35To36,migrateTwins36To37} from '../src/accounts/personal-to
 import {SCHEMA_V35} from '../src/accounts/personal-tools/control-store.ts';
 import {prepareQuarantine,applyQuarantineInTransaction,readQuarantineFacts,type TrustedReadContext,type ExactClaimKey} from '../src/accounts/personal-tools/digital-twin/runtime-quarantine-producer.ts';
 import {quarantineDigest,validateReceipt} from '../src/accounts/personal-tools/digital-twin/runtime-quarantine-validation.ts';
+import {TwinInstances} from '../src/accounts/personal-tools/digital-twin/instances.ts';
+import {TwinMonitorStore} from '../src/accounts/personal-tools/digital-twin/monitor-store.ts';
 const now=1_000_000;
 function fixture(){
  const db=new Database(':memory:');db.exec(SCHEMA_V35);
@@ -98,6 +100,17 @@ test('schema36 instance activity cannot hide behind the empty legacy active tabl
  expect(f.facts().effects.pendingEffects).toBeGreaterThan(0);
  f.db.exec('DROP TABLE twin_instance_context');expect(()=>f.facts()).toThrow();
  }finally{f.db.close();}});
+test('schema37 pending monitor work blocks closure and later invalidates a permanent receipt',()=>{const f=fixture();try{
+ let target=f.context.session.targetSchema;try{f.db.transaction(()=>{f.apply();migrateTwins35To36(f.db);migrateTwins36To37(f.db);target=f.facts().database.schema;throw Error('preview_rollback');}).immediate();}catch(error){expect(String(error)).toContain('preview_rollback');}f.context.session.targetSchema=target;
+ const receipt=f.apply();f.db.transaction(()=>{migrateTwins35To36(f.db);migrateTwins36To37(f.db);}).immediate();expect(validateReceipt(receipt,f.facts()).ok).toBe(true);
+ const owner=f.selected[0]!.userId,identity={ownerAccountId:owner,organizationId:'org',subjectId:'self',generation:1},instances=new TwinInstances(f.db,()=>true);
+ const twin=instances.create(owner,{name:'Monitor',agentId:'agent',identity,defaultAliases:['helper']}),[candidate]=instances.saveCandidates(owner,twin.id,[{conversationId:'room',name:'Room'}],1),[selected]=instances.selectGroups(owner,twin.id,[candidate!.id],2);
+ const group=instances.updateGroupRouting(owner,twin.id,selected!.id,1,{instructions:'incidents',monitorEnabled:true,monitorAction:'prompt'});f.db.query('UPDATE twin_instances SET enabled=1 WHERE id=?').run(twin.id);f.db.query('UPDATE twin_groups SET enabled=1,host_execution_authorized=1 WHERE id=?').run(group.id);
+ const store=new TwinMonitorStore(f.db,()=>1),evaluation=store.enqueue(group,{type:'message',conversationId:'room',messageId:'pending-monitor',senderId:'member',text:'incident'},now);
+ expect(f.facts().effects.pendingEffects).toBeGreaterThan(0);expect(validateReceipt(receipt,f.facts()).ok).toBe(false);
+ store.markStale(evaluation.evaluationId,now+1);expect(validateReceipt(receipt,f.facts()).ok).toBe(true);
+}finally{f.db.close();}});
+
 test('terminal sibling history does not invalidate permanent receipt; pending sibling send still blocks',()=>{const f=fixture();try{
  const r=f.apply();f.db.query('INSERT INTO twin_drafts(id,task_id,owner,identity_json,conversation_id,trigger_message_id,status,revision,draft_json) VALUES(?,?,?,?,?,?,?,?,?)').run(randomUUID(),randomUUID(),randomUUID(),'{}','other','other','expired',1,'{}');
  expect(validateReceipt(r,f.facts()).ok).toBe(true);

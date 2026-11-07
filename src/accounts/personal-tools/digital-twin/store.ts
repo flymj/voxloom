@@ -401,6 +401,8 @@ export class TwinStore {
   /** The caller supplies only the host admission snapshot; durable active/draft records corroborate it. */
   noticeForTask(taskId: string, authority: TwinDeliveryAuthority, reason: "resource_changed" | "resource_unavailable", now = Date.now()): TwinDraft | null {
     text(taskId); integer(now);
+    // Owner monitoring never falls back to the originating group, including resource failures.
+    if (authority.triggerReason === "content_monitor" && authority.monitorAction === "owner") return null;
     return this.db.transaction(() => {
       const ident = identity(authority.identity);
       const prior = this.deliveryForTask(taskId);

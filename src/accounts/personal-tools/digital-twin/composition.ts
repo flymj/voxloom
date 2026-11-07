@@ -167,7 +167,10 @@ export class TwinHost implements TwinHttpPort {
       if(!this.started)return;
       const state=this.owners.get(owner);
       if(!state || !state.shared) {await this.reconfigure(owner);return;}
-      await state.monitor?.stop();state.monitor=undefined;
+      const previousMonitor=state.monitor;
+      // Swap the observation target before joining the old evaluator; listener and catch-up never see an empty monitor.
+      state.monitor=this.monitorFor(state.identity);
+      await previousMonitor?.stop();
       this.control.twinMonitorStore().markIdentityStale(state.identity,Date.now());
       await state.delivery.drainInstance(twinId);
       const instances=this.control.twinInstances().list(owner);
@@ -177,7 +180,6 @@ export class TwinHost implements TwinHttpPort {
         if(!state.instances.has(instance.id))state.instances.set(instance.id,this.instanceConsumer(owner,instance));
         for(const group of this.control.twinInstances().listGroups(owner,instance.id))if(instance.enabled&&group.enabled)await this.prepareGroup(owner,group);
       }
-      state.monitor=this.monitorFor(state.identity);
       try {await state.shared.reconcile();} catch(error) {this.held.add(owner);throw error;}
       state.catchup.start();
     }));

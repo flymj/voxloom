@@ -82,6 +82,12 @@ test('monitor retry accepts only failed or overflow and returns the strict evalu
  const stale={...baseEvaluation,state:'skipped_stale' as const};const staleResult=await dispatch('/'+a+'/monitor-evaluations/'+eid+'/retry','POST',{}, {monitorRetry:async()=>stale});expect(await staleResult.json()).toMatchObject({state:'skipped_stale'});
 });
 
+test('monitor retry preserves the producer messageId limit',async()=>{
+ const eid='a'.repeat(32),messageId='m'.repeat(4096),evaluation={evaluationId:eid,twinId:a,groupId,messageId,state:'pending' as const,reason:null,attempts:0,nextAttemptAt:1,taskId:null,groupRevision:3,monitorAction:'prompt' as const,createdAt:1,updatedAt:1};
+ const result=await dispatch('/'+a+'/monitor-evaluations/'+eid+'/retry','POST',{}, {monitorRetry:async()=>evaluation});
+ expect(result.status).toBe(200);const body=await result.json() as {messageId:string};expect(body.messageId).toHaveLength(4096);
+});
+
 test('telemetry is a read-only scoped route with strict view validation',async()=>{
  expect(twinInstancesRoute(base+'/'+a+'/telemetry','GET',parse)).toEqual({kind:'twinInstances',action:'telemetry',twinId:a});
  expect(twinInstancesRoute(base+'/'+a+'/telemetry','POST',parse)).toBeNull();
