@@ -1,0 +1,154 @@
+import type { Database } from "bun:sqlite";
+import type { TwinIdentity } from "./model.ts";
+import type { TwinMessage } from "./admission.ts";
+import type { TwinRouteResult } from "./routing.ts";
+import type { TwinInstanceGroup } from "./instances.ts";
+import { TwinInstances } from "./instances.ts";
+import { monitorEvaluationId, type MonitorEvaluator } from "./monitor-model.ts";
+import { TwinMonitorStore, type MonitorEvaluation } from "./monitor-store.ts";
+
+export interface TwinMonitorRunnerOptions {
+  store?: TwinMonitorStore;
+  evaluator: MonitorEvaluator;
+  maxConcurrentInbox: number;
+  now: () => number;
+  agentRevision?: (owner: string, agentId: string) => number | null;
+  leaseMs?: number;
+}
+
+export class TwinMonitorRunner {
+  private readonly store: TwinMonitorStore;
+  private readonly evaluator: MonitorEvaluator;
+  private readonly maxConcurrentInbox: number;
+  private readonly now: () => number;
+  private readonly leaseMs: number;
+  private readonly inflight = new Set<string>();
+  private readonly activeGroups = new Set<string>();
+  private readonly controllers = new Map<string, AbortController>();
+  private readonly jobs = new Set<Promise<void>>();
+  private stopping = false;
+  private stopPromise: Promise<void> | null = null;
+
+  constructor(private readonly db: Database, options: TwinMonitorRunnerOptions) {
+    this.store = options.store ?? new TwinMonitorStore(db, options.agentRevision ?? (() => 1));
+    this.evaluator = options.evaluator;
+    this.maxConcurrentInbox = Math.max(1, Math.trunc(options.maxConcurrentInbox));
+    this.now = options.now;
+    this.leaseMs = options.leaseMs ?? 30_000;
+  }
+
+  private groups(identity: TwinIdentity): TwinInstanceGroup[] {
+    const instances = new TwinInstances(this.db, () => true);
+    return instances.list(identity.ownerAccountId)
+      .filter(instance => instance.archivedAt === null && JSON.stringify(instance.identity) === JSON.stringify(identity))
+      .flatMap(instance => instances.listGroups(identity.ownerAccountId, instance.id))
+      .filter(group => group.enabled && group.hostExecutionAuthorized && group.monitorEnabled);
+  }
+
+  private groupFor(evaluation: MonitorEvaluation): TwinInstanceGroup {
+    const group = new TwinInstances(this.db, () => true).listGroups(evaluation.owner, evaluation.twinId).find(item => item.id === evaluation.groupId);
+    if (!group) throw Error("CONFLICT");
+    return group;
+  }
+
+  private eventFor(evaluation: MonitorEvaluation): TwinMessage {
+    const row = this.db.query("SELECT message_json FROM twin_instance_context WHERE twin_id=? AND identity_json=? AND conversation_id=? AND message_id=?")
+      .get(evaluation.twinId, evaluation.identityJson, evaluation.conversationId, evaluation.messageId) as { message_json: string } | null;
+    if (!row) throw Error("CONFLICT");
+    return JSON.parse(row.message_json) as TwinMessage;
+  }
+
+  private originalTrigger(group: TwinInstanceGroup, event: TwinMessage): boolean {
+    const identityJson = JSON.stringify(group.identity), owner = group.identity.ownerAccountId;
+    return !!this.db.query("SELECT 1 FROM twin_instance_triggers WHERE twin_id=? AND identity_json=? AND conversation_id=? AND message_id=?")
+      .get(group.twinId, identityJson, event.conversationId, event.messageId)
+      || !!this.db.query("SELECT 1 FROM twin_instance_active WHERE twin_id=? AND identity_json=? AND conversation_id=? AND message_id=?")
+        .get(group.twinId, identityJson, event.conversationId, event.messageId)
+      || !!this.db.query(`SELECT 1 FROM personal_requests WHERE user_id=? AND json_extract(source_json,'$.provider')='digital_twin'
+        AND json_extract(source_json,'$.digitalTwin.twinId')=? AND json_extract(source_json,'$.messageId')=?`)
+        .get(owner, group.twinId, event.messageId);
+  }
+
+  observe(identity: TwinIdentity, event: TwinMessage, routed: TwinRouteResult, selfOpenDingTalkId: string): void {
+    if (this.stopping || routed.state === "pending_body") return;
+    const now = this.now();
+    for (const group of this.groups(identity).filter(item => item.conversationId === event.conversationId)) {
+      const evaluationId = monitorEvaluationId(group.twinId, JSON.stringify(group.identity), event.conversationId, event.messageId);
+      if (this.inflight.has(evaluationId)) continue;
+      const original = routed.recipients.some(target => target.twinId === group.twinId && target.groupId === group.id)
+        || routed.state === "routed_alias" || this.originalTrigger(group, event);
+      if (original) { this.store.skip(group, event, "skipped_triggered", "original_trigger_exists", now); continue; }
+      if (routed.state === "expired" || (routed.state === "suppressed" && routed.expiresAt > 0 && routed.expiresAt <= now)) {
+        this.store.skip(group, event, "ignored", "message_expired", now); continue;
+      }
+      if (event.type !== "message" || event.text.trim() === "") { this.store.skip(group, event, "ignored", "not_text", now); continue; }
+      if (event.senderId === selfOpenDingTalkId && !group.selfTriggerEnabled) { this.store.skip(group, event, "ignored", "self_message", now); continue; }
+      this.store.enqueue(group, event, now);
+      this.schedule();
+    }
+  }
+
+  private schedule(): void {
+    if (!this.stopping) queueMicrotask(() => this.pump());
+  }
+
+  private pump(): void {
+    if (this.stopping) return;
+    const groups = this.db.query("SELECT twin_id,id FROM twin_groups WHERE monitor_enabled=1 AND enabled=1 AND host_execution_authorized=1 ORDER BY id").all() as Array<{twin_id:string;id:string}>;
+    for (const group of groups) {
+      if (this.jobs.size >= this.maxConcurrentInbox) break;
+      if (this.activeGroups.has(group.id)) continue;
+      const leaseOwner = `monitor-${this.jobs.size}`;
+      const lease = this.store.claimNext(group.twin_id, group.id, this.now(), leaseOwner, this.leaseMs);
+      if (!lease) continue;
+      this.inflight.add(lease.evaluationId);
+      this.activeGroups.add(group.id);
+      const controller = new AbortController();
+      this.controllers.set(lease.evaluationId, controller);
+      const job = this.run(lease, controller).finally(() => {
+        this.jobs.delete(job);
+        this.inflight.delete(lease.evaluationId);
+        this.activeGroups.delete(group.id);
+        this.controllers.delete(lease.evaluationId);
+        this.schedule();
+      });
+      this.jobs.add(job);
+    }
+  }
+
+  private async run(lease: MonitorEvaluation, controller: AbortController): Promise<void> {
+    try {
+      const decision = await this.evaluator.evaluate(this.groupFor(lease), this.eventFor(lease), controller.signal);
+      if (this.stopping || controller.signal.aborted) { this.store.release(lease.evaluationId, lease.leaseOwner!, this.now()); return; }
+      if (decision.decision === "ignore") this.store.ignore(lease.evaluationId, lease.leaseOwner!, decision.reason, this.now());
+      else this.store.queueMatched(lease.evaluationId, lease.leaseOwner!, decision.reason, this.now());
+    } catch (error) {
+      const state = this.store.get(lease.evaluationId)?.state;
+      if (state === "skipped_stale" || state === "skipped_triggered" || state === "queued" || state === "ignored") return;
+      if (this.stopping || controller.signal.aborted) { this.store.release(lease.evaluationId, lease.leaseOwner!, this.now()); return; }
+      this.store.recordFailure(lease.evaluationId, lease.leaseOwner!, error instanceof Error ? error.message : "monitor_completion_failed", this.now());
+    }
+  }
+
+  async drain(): Promise<void> {
+    this.pump();
+    while (this.jobs.size > 0) {
+      await Promise.allSettled([...this.jobs]);
+      this.pump();
+    }
+  }
+
+  retry(evaluationId: string): void {
+    if (this.stopping) throw Error("twin_monitor_stopped");
+    this.store.retry(evaluationId, this.now());
+    this.schedule();
+  }
+
+  async stop(): Promise<void> {
+    if (this.stopPromise) return this.stopPromise;
+    this.stopping = true;
+    for (const controller of this.controllers.values()) controller.abort();
+    this.stopPromise = this.drain();
+    return this.stopPromise;
+  }
+}

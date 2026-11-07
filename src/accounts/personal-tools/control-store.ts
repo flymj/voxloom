@@ -2,6 +2,8 @@ import { log } from "../../observability/logger.ts";
 import {TwinReceipts} from './digital-twin/receipts.ts';
 import {TwinInstanceCatchupStore} from './digital-twin/instance-catchup-store.ts';
 import {TwinInstances} from './digital-twin/instances.ts';
+import {TwinMonitorRunner, type TwinMonitorRunnerOptions} from './digital-twin/monitor-runner.ts';
+import {TwinMonitorStore} from './digital-twin/monitor-store.ts';
 import { runOfflineTwinUpgrade } from './digital-twin/offline-upgrade-gate.ts';
 import { migrateTwins35To36, migrateTwins36To37, twin35MigrationPolicy, TWIN_MONITOR_SCHEMA } from './digital-twin/multi-migration.ts';
 import { historyArgv } from './digital-twin/history-parser.ts';
@@ -874,10 +876,14 @@ export class PersonalControlStore {
   twinReceipts(agentRevision:(owner:string,agentId:string)=>number|null):TwinReceipts {
     if(this.#closed || this.#readOnly)fail("UNAVAILABLE");return new TwinReceipts(this.#db,this.#isUserEnabled,agentRevision);
   }
-  twinInstanceCatchup(agentRevision:(owner:string,agentId:string)=>number|null=()=>null):TwinInstanceCatchupStore {
+  twinMonitorRunner(options:Omit<TwinMonitorRunnerOptions,"store">):TwinMonitorRunner {
+    if(this.#closed || this.#readOnly)fail('UNAVAILABLE');
+    return new TwinMonitorRunner(this.#db,{...options,store:new TwinMonitorStore(this.#db,options.agentRevision??(()=>1))});
+  }
+  twinInstanceCatchup(agentRevision:(owner:string,agentId:string)=>number|null=()=>null,observe?:(identity:import('./digital-twin/model.ts').TwinIdentity,event:import('./digital-twin/admission.ts').TwinMessage,routed:import('./digital-twin/routing.ts').TwinRouteResult,self:string)=>void):TwinInstanceCatchupStore {
     if(this.#closed || this.#readOnly)fail('UNAVAILABLE');
     const receipts=this.twinReceipts(agentRevision);
-    return new TwinInstanceCatchupStore(this.#db,this.#isUserEnabled,(window,event,self,now)=>receipts.ingestMember(window,event,self,now));
+    return new TwinInstanceCatchupStore(this.#db,this.#isUserEnabled,(window,event,self,now)=>receipts.ingestMember(window,event,self,now),observe===undefined?undefined:(window,event,routed,self,_now)=>observe(window.identity,event,routed,self));
   }
   /** Recovery repairs reference facts and reports exact missing assets, never runtime ownership. */
   recoverPluginReferences():{missing:PluginResourceSelection[];retained:number} {

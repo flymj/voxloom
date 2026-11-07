@@ -64,6 +64,7 @@ type Current = {
   archived_at: number | null;
   config_revision: number;
   agent_id: string;
+  host_execution_authorized: number;
 };
 
 const view = (row: Row): MonitorEvaluation => ({
@@ -107,7 +108,7 @@ export class TwinMonitorStore {
 
   private current(evaluationId: string): Current | null {
     return this.db.query(`SELECT g.revision,g.monitor_enabled,g.monitor_action,g.scope_json,g.identity_json,
-      g.enabled AS group_enabled,i.enabled AS instance_enabled,i.archived_at,i.revision AS config_revision,i.agent_id
+      g.enabled AS group_enabled,g.host_execution_authorized,i.enabled AS instance_enabled,i.archived_at,i.revision AS config_revision,i.agent_id
       FROM twin_monitor_evaluations e JOIN twin_groups g ON g.id=e.group_id AND g.twin_id=e.twin_id AND g.owner=e.owner
       JOIN twin_instances i ON i.id=e.twin_id AND i.owner=e.owner WHERE e.evaluation_id=?`).get(evaluationId) as Current | null;
   }
@@ -119,7 +120,7 @@ export class TwinMonitorStore {
     try { scopeFingerprint = String(JSON.parse(current.scope_json).fingerprint ?? ""); } catch { return false; }
     return current.revision === row.group_revision && current.monitor_enabled === 1 && current.monitor_action === row.monitor_action
       && current.identity_json === row.identity_json && scopeFingerprint === row.scope_fingerprint
-      && current.group_enabled === 1 && current.instance_enabled === 1 && current.archived_at === null;
+      && current.group_enabled === 1 && current.host_execution_authorized === 1 && current.instance_enabled === 1 && current.archived_at === null;
   }
 
   private stale(evaluationId: string, now: number): void {
@@ -180,9 +181,16 @@ export class TwinMonitorStore {
   }
 
   ignore(evaluationId: string, leaseOwner: string, why: string, now: number): void {
-    integer(now); this.lease(evaluationId, leaseOwner, now);
+    integer(now); const row = this.lease(evaluationId, leaseOwner, now);
+    if (!this.live(row, now)) { this.stale(evaluationId, now); return; }
     this.db.query("UPDATE twin_monitor_evaluations SET state='ignored',reason=?,lease_owner=NULL,lease_until=NULL,updated_at=? WHERE evaluation_id=?")
       .run(reason(why), now, evaluationId);
+  }
+
+  release(evaluationId: string, leaseOwner: string, now: number): void {
+    integer(now);
+    this.db.query("UPDATE twin_monitor_evaluations SET lease_owner=NULL,lease_until=NULL,updated_at=? WHERE evaluation_id=? AND state='pending' AND lease_owner=?")
+      .run(now, evaluationId, leaseOwner);
   }
 
   queueMatched(evaluationId: string, leaseOwner: string, why: string, now: number): void {

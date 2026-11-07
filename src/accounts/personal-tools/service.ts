@@ -7,6 +7,7 @@ import { allowsTrustedTwinHostExecution } from "./digital-twin/execution-policy.
 import { buildTwinBatchInput, readTwinBatchInput } from "./digital-twin/batch-input.ts";
 import { TwinAdmissionInvalidError } from "./digital-twin/admission.ts";
 import { TwinHost } from "./digital-twin/composition.ts";
+import type { MonitorCompletionInput, MonitorModelResolution } from "./digital-twin/monitor-model.ts";
 import { TwinResourceAuthority } from "./digital-twin/resource-authority.ts";
 import { addMcpServer as addScopedMcpServer, removeMcpServer as removeScopedMcpServer } from "../../mcp/servers.ts";
 import { mcpHostClass } from "../../mcp/endpoint-policy.ts";
@@ -1251,10 +1252,16 @@ export class PersonalToolsService implements PersonalHttpService {
   }
   /** Passed to RuntimeHost.start. Null when personal execution is not configured. */
   hostOptions(): PersonalHostOptions | null { return this.#hostOptions; }
+  twinMonitorModel(owner: string, agentId: string): MonitorModelResolution | null {
+    if (this.#execution === null) return null;
+    const agent = (this.#execution.loadAgent ?? loadTenantAgentDefinition)(this.#execution.paths, { ownerAccountId: owner, agentId, revision: 0 });
+    if (!agent?.enabled || agent.kind !== "local") return null;
+    return { agentId: agent.agentId, modelId: agent.modelId, agentRevision: agent.revision, ...(agent.thinkingEffort === null ? {} : { thinkingEffort: agent.thinkingEffort }) };
+  }
   /** Assembles, but does not start, the personal twin against this service's existing store. */
-  createTwinHost(agents: { list(owner: string): Array<{ ownerAccountId: string; agentId: string; revision: number; kind?: string }> }, paths: VoxLoomPaths, mcp: Pick<McpMountHost, "list" | "tools">): TwinHost {
+  createTwinHost(agents: { list(owner: string): Array<{ ownerAccountId: string; agentId: string; revision: number; kind?: string }> }, paths: VoxLoomPaths, mcp: Pick<McpMountHost, "list" | "tools">, monitor?: { complete: (input: MonitorCompletionInput) => Promise<string> }): TwinHost {
     if (this.#rehearsal) fail("UNAVAILABLE");
-    return this.#twinHost ??= new TwinHost(this.#store, this, agents, new TwinResourceAuthority(this.#store, paths, mcp));
+    return this.#twinHost ??= new TwinHost(this.#store, this, agents, new TwinResourceAuthority(this.#store, paths, mcp), monitor);
   }
   /** One-DWS-command-per-call runner for the DingTalk knowledge-base import; null when DWS is not part of this service (rehearsal). */
   dwsExport(): DwsExportRunner | null { return this.#dwsExport; }
