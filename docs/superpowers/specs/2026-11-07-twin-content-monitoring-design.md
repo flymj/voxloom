@@ -67,7 +67,7 @@ States are:
 - `failed`: the bounded evaluation policy was exhausted or the result was invalid; no action occurred.
 - `overflow`: the per-group pending cap or 24-hour lifetime was exceeded; the loss is explicit rather than silent.
 
-Pending work is serial within one twin/group and bounded globally using the existing account execution limits. Leases expire before another worker may recover them. A unique message key prevents duplicate evaluation from event redelivery, catch-up, restart, or concurrent consumers.
+Pending work is serial within one twin/group and capped across groups at the account's configured `maxConcurrentInbox` evaluations. Leases expire before another worker may recover them. A unique message key prevents duplicate evaluation from event redelivery, catch-up, restart, or concurrent consumers.
 
 ## 5. Execution path
 
@@ -79,7 +79,7 @@ Monitoring does not reinterpret group history as a new request. Nontext or unrea
 
 ### 5.2 Lightweight semantic evaluation
 
-A managed evaluator reads the current monitoring instructions, original message, and a bounded amount of relevant group context. It uses the same authorized model connection available to the owning Agent, but mounts no tools and cannot send messages or alter configuration.
+A managed evaluator reads the current monitoring instructions, original message, and relevant group context under the existing twin batch-input bounds and provenance rules; it does not get an independent larger context window or reinterpret context as new work. It uses the same authorized model connection available to the owning Agent, but mounts no tools and cannot send messages or alter configuration.
 
 The only accepted result is strict JSON:
 
@@ -119,7 +119,7 @@ For `monitorAction = "prompt"`, the full Agent receives the ordinary digital-twi
 
 ## 7. Failure, retry, and lifecycle rules
 
-Evaluation attempts are bounded to an initial attempt plus retries at 30 seconds and 120 seconds. After the third failure, the record becomes `failed`; there is no owner or group action. A later manual retry creates a new attempt under the same evaluation identity, not a duplicate evaluation or action.
+Evaluation attempts are bounded to an initial attempt plus retries at 30 seconds and 120 seconds. After the third failure, the record becomes `failed`; there is no owner or group action. A later manual retry is allowed only for a terminal `failed` or `overflow` record and creates a new attempt under the same evaluation identity, never a duplicate evaluation or action. `matched` and `queued` are never manually replayable, and `ignored` / `skipped_*` terminal states cannot be reopened by a retry.
 
 A malformed model result counts as a failed attempt. Transport and model failures never fall back to a full task for every message.
 
@@ -170,7 +170,7 @@ Any live acceptance is limited to a user-designated private test group and requi
 The capability is complete only when:
 
 - each group can independently enable monitoring, edit its prompt, and select all three action modes with persistent revisions;
-- every eligible ordinary message is evaluated once, while only `act` results create an existing full Agent task;
+- every eligible ordinary message has one durable evaluation lifecycle, while only `act` results create an existing full Agent task;
 - duplicate events and original @/alias triggers cannot create duplicate work;
 - owner, group, and prompt-selected actions are enforced by the host and existing authority boundaries rather than by prompt wording alone;
 - retries are bounded, failures and overflow are visible, and configuration changes never trigger an automatic historical rescan;
