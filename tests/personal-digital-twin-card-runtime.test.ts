@@ -119,6 +119,10 @@ test('cancelling and revoked tasks always collapse their card', () => {
   expect(twinCardFailureReason({ status: 'running', reason: null }, true)).toBe('cancelled');
   expect(twinCardFailureReason({ status: 'running', reason: null }, false)).toBeNull();
   expect(twinCardFailureReason({ status: 'completed', reason: null }, false)).toBeNull();
+  expect(twinCardFailureReason({ status: 'closing', terminalStatus: 'failed', reason: 'executor_failed' })).toBe('executor_failed');
+  expect(twinCardFailureReason({ status: 'closing', terminalStatus: 'cancelled', reason: null })).toBe('cancelled');
+  expect(twinCardFailureReason({ status: 'closing', terminalStatus: 'completed', reason: 'runtime_closing' })).toBeNull();
+  expect(twinCardFailureReason({ status: 'closing', reason: 'runtime_closing' })).toBeNull();
 });
 
 test('a stale active card with a terminal failure fact is settled exactly once', async () => {

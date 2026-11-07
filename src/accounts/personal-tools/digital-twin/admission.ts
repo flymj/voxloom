@@ -4,7 +4,11 @@ import type { TwinTransportRecord } from "./dws-port.ts";
 import type { TwinStore } from "./store.ts";
 
 export type TwinMessage = Extract<TwinTransportRecord, { type: "message" | "mention" }>;
-export type TwinTaskResult = { status: string; text: string | null; reason?: string | null };
+export type TwinTaskResult = {
+  status: string; text: string | null; reason?: string | null;
+  /** Visual task outcome while `closing` still holds the admission lock for executor cleanup. */
+  terminalStatus?: "completed" | "failed" | "cancelled";
+};
 /** A host-only seam; no authority object is accepted from HTTP or model text. */
 export interface TwinAdmissionPort {
   admit(input: { group: TwinGroup; trigger: TwinMessage; context: readonly TwinMessage[] }): Promise<{ taskId: string }>;
