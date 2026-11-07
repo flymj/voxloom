@@ -36,7 +36,7 @@ function has(db:Database,name:string):boolean{return db.query("SELECT 1 FROM sql
 function digestRows(value:Row[]):string{return quarantineDigest(value.map(row=>quarantineDigest(row)).sort());}
 function schema(db:Database):RuntimeQuarantineFacts['database']['schema']{
  const version=(db.query('PRAGMA user_version').get() as {user_version:number}).user_version;
- if(![26,35,36].includes(version))fail('unsupported_schema');
+ if(![26,35,36,37].includes(version))fail('unsupported_schema');
  assertOverlaySchema(db);
  if(version===26){
   // schema26 predates every Twin table. Only this explicitly known projection
@@ -80,7 +80,7 @@ function entries(db:Database):RuntimeQuarantineEntry[]{
  if(!s||!r)fail('missing_relation');
  if(!['cleanup_pending','bound'].includes(String(c.phase))||c.closed_at!==null||s.phase!==c.phase||[c.process_ref,c.connection_ref,r.runtime_json,r.runtime_run_id].some(v=>v!==null&&(typeof v!=='string'||!v.length)))fail('unsupported_occupation');
  if(c.phase==='bound'&&[c.process_ref,c.connection_ref,r.runtime_json,r.runtime_run_id].some(v=>typeof v!=='string'||!v.length))fail('bound_refs_required');
- if(c.phase==='bound'&&![26,36].includes((db.query('PRAGMA user_version').get() as {user_version:number}).user_version))fail('unsupported_occupation');
+ if(c.phase==='bound'&&![26,36,37].includes((db.query('PRAGMA user_version').get() as {user_version:number}).user_version))fail('unsupported_occupation');
  if(Object.keys(c).sort().join()!==['ticket','owner_nonce','request_id','user_id','generation','phase','process_ref','connection_ref','created_at','closed_at'].sort().join()||Object.keys(s).sort().join()!==['request_id','user_id','generation','revision','phase'].sort().join())fail('unknown_projection');
  if(Object.keys(r).sort().join()!==[...REQUEST_COLUMNS].sort().join())fail('unknown_request_projection');
  const immutable=Object.fromEntries(REQUEST_COLUMNS.filter(k=>k!=='revision'&&k!=='revoked_at').map(k=>[k,r[k]]));
@@ -129,7 +129,8 @@ function cohortDigest(db:Database,collection:Record<string,Row[]>,open:RuntimeQu
 function checkedEffectRows(db:Database,table:string,version:number):Row[]{
  const expected=version===26?SCHEMA26_COLUMNS[table]:EFFECT_COLUMNS[table];if(!expected)fail('unsupported_effect_table');
  const actual=rows(db,`PRAGMA table_info(${table})`).map(r=>String(r.name)).sort();
- const allowed=version===36&&['twin_drafts','twin_resource_notices'].includes(table)&&actual.includes('twin_id')?[...expected,'twin_id'].sort():expected;
+ const withInstance=version>=36&&['twin_drafts','twin_resource_notices'].includes(table)&&actual.includes('twin_id')?[...expected,'twin_id'].sort():expected;
+ const allowed=version>=37&&table==='twin_instance_triggers'?[...withInstance,'trigger_reason','evaluation_id','monitor_action'].sort():withInstance;
  if(actual.join()!==allowed.join())fail('effect_columns');
  // The known v28→29 migration adds these exact defaults. Normalize only
  // this audited projection so a permanent receipt survives that migration.

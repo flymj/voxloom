@@ -56,6 +56,47 @@ export function migrateTwins35To36(db: Database): void {
     PRAGMA user_version=36;`);
 }
 
+export const TWIN_MONITOR_SCHEMA = `
+ALTER TABLE twin_groups ADD COLUMN monitor_enabled INTEGER NOT NULL DEFAULT 0 CHECK(monitor_enabled IN (0,1));
+ALTER TABLE twin_groups ADD COLUMN monitor_action TEXT NOT NULL DEFAULT 'prompt' CHECK(monitor_action IN ('owner','group','prompt'));
+ALTER TABLE twin_instance_triggers ADD COLUMN trigger_reason TEXT NOT NULL DEFAULT 'platform_mention' CHECK(trigger_reason IN ('platform_mention','text_alias','content_monitor'));
+ALTER TABLE twin_instance_triggers ADD COLUMN evaluation_id TEXT;
+ALTER TABLE twin_instance_triggers ADD COLUMN monitor_action TEXT NOT NULL DEFAULT 'prompt' CHECK(monitor_action IN ('owner','group','prompt'));
+CREATE UNIQUE INDEX twin_monitor_trigger_evaluation ON twin_instance_triggers(twin_id,evaluation_id) WHERE evaluation_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS twin_group_instructions(group_id TEXT PRIMARY KEY,instructions TEXT NOT NULL CHECK(length(instructions)<=4000),updated_at INTEGER NOT NULL);
+CREATE TABLE twin_monitor_evaluations(
+  evaluation_id TEXT PRIMARY KEY,
+  owner TEXT NOT NULL,
+  twin_id TEXT NOT NULL REFERENCES twin_instances(id),
+  group_id TEXT NOT NULL REFERENCES twin_groups(id),
+  identity_json TEXT NOT NULL,
+  conversation_id TEXT NOT NULL,
+  message_id TEXT NOT NULL,
+  group_revision INTEGER NOT NULL,
+  scope_fingerprint TEXT NOT NULL,
+  monitor_action TEXT NOT NULL CHECK(monitor_action IN ('owner','group','prompt')),
+  state TEXT NOT NULL CHECK(state IN ('pending','ignored','skipped_triggered','skipped_stale','matched','queued','failed','overflow')),
+  reason TEXT,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at INTEGER NOT NULL,
+  lease_owner TEXT,
+  lease_until INTEGER,
+  task_id TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE(twin_id,identity_json,conversation_id,message_id)
+);
+CREATE INDEX twin_monitor_pending ON twin_monitor_evaluations(owner,twin_id,group_id,state,next_attempt_at);
+PRAGMA user_version=37;
+`;
+
+export function migrateTwins36To37(db: Database): void {
+  const version = db.query<{user_version:number},[]>('PRAGMA user_version').get()!.user_version;
+  if (version === 37) return;
+  if (version !== 36 || !db.inTransaction) throw Error('twin_upgrade_invalid_schema');
+  db.exec(TWIN_MONITOR_SCHEMA);
+}
+
 /** Every code dependency of the trusted 35→36 migration, for offline policy pinning. */
 export function twin35MigrationPolicy(): {migration:string;normalizeAliases:string} {
   return {migration:migrateTwins35To36.toString(),normalizeAliases:normalizeTwinAliases.toString()};

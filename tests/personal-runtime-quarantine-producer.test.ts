@@ -1,7 +1,7 @@
 import {test,expect} from 'bun:test';
 import {Database} from 'bun:sqlite';
 import {randomUUID} from 'node:crypto';
-import {migrateTwins35To36} from '../src/accounts/personal-tools/digital-twin/multi-migration.ts';
+import {migrateTwins35To36,migrateTwins36To37} from '../src/accounts/personal-tools/digital-twin/multi-migration.ts';
 import {SCHEMA_V35} from '../src/accounts/personal-tools/control-store.ts';
 import {prepareQuarantine,applyQuarantineInTransaction,readQuarantineFacts,type TrustedReadContext,type ExactClaimKey} from '../src/accounts/personal-tools/digital-twin/runtime-quarantine-producer.ts';
 import {quarantineDigest,validateReceipt} from '../src/accounts/personal-tools/digital-twin/runtime-quarantine-validation.ts';
@@ -14,7 +14,7 @@ function fixture(){
  db.query('INSERT INTO personal_runtime_slots VALUES(?,?,?,?,?)').run(k.requestId,k.userId,1,2,'cleanup_pending');
  db.query('INSERT INTO personal_runtime_claims VALUES(?,?,?,?,?,?,?,?,?,?)').run(k.ticket,k.ownerNonce,k.requestId,k.userId,1,'cleanup_pending',null,null,1,null);return k;}
  add();add();add();
- const context:TrustedReadContext={file:{canonicalPath:'/test/control.sqlite',device:'1',inode:'2',ownerUid:501},session:{bootId:'boot',observedAt:now,operatorUid:501,migrationDigest:'a'.repeat(64),targetSchema:{version:36,digest:'b'.repeat(64)}},now};
+ const context:TrustedReadContext={file:{canonicalPath:'/test/control.sqlite',device:'1',inode:'2',ownerUid:501},session:{bootId:'boot',observedAt:now,operatorUid:501,migrationDigest:'a'.repeat(64),targetSchema:{version:37,digest:'b'.repeat(64)}},now};
  const facts=()=>readQuarantineFacts(db,context);
  const apply=(p=prepareQuarantine(db,context,selected))=>db.transaction(()=>applyQuarantineInTransaction(db,p,facts(),quarantineDigest(p),now)) .immediate();
  return {db,selected,context,add,facts,apply};
@@ -117,9 +117,9 @@ test('source-linked resource notice is in immutable cohort closure independently
  }finally{f.db.close();}});
 test('permanent receipt survives real35-to36 migration and new unrelated terminal instance history',()=>{const f=fixture();try{
  let target=f.context.session.targetSchema;
- try{f.db.transaction(()=>{f.apply();migrateTwins35To36(f.db);target=f.facts().database.schema;throw Error('preview_rollback');}).immediate();}catch(e){expect(String(e)).toContain('preview_rollback');}
+ try{f.db.transaction(()=>{f.apply();migrateTwins35To36(f.db);migrateTwins36To37(f.db);target=f.facts().database.schema;throw Error('preview_rollback');}).immediate();}catch(e){expect(String(e)).toContain('preview_rollback');}
  f.context.session.targetSchema=target;
- const r=f.apply();f.db.transaction(()=>migrateTwins35To36(f.db)).immediate();expect(validateReceipt(r,f.facts()).ok).toBe(true);
+ const r=f.apply();f.db.transaction(()=>{migrateTwins35To36(f.db);migrateTwins36To37(f.db);}).immediate();expect(validateReceipt(r,f.facts()).ok).toBe(true);
  f.db.query('INSERT INTO twin_instance_trigger_history VALUES(?,?,?,?,?,?)').run(randomUUID(),'{}','other','other','settled',now);expect(validateReceipt(r,f.facts()).ok).toBe(true);
  }finally{f.db.close();}});
 test('unrelated prepared operation metadata is retained without pretending it is an executing provider',()=>{const f=fixture();try{
@@ -142,10 +142,10 @@ test('exact four quarantines bound runtime references and one associated legacy 
  f.db.query("INSERT INTO twin_groups(id,owner,identity_json,organization_id,subject_id,generation,conversation_id,name,enabled,reply_mode,scope_json,revision) VALUES(?,?,?,?,?,?,?, ?,1,'approval','{}',1)").run('legacy-group',fourth.userId,JSON.stringify(ident),'org','subject',2,'room','Room');
  f.db.query('INSERT INTO twin_active_tasks VALUES(?,?,?,?,?)').run(JSON.stringify(ident),'room','m','sender',fourth.requestId);
  const claims=f.db.query('SELECT * FROM personal_runtime_claims').all(),slots=f.db.query('SELECT * FROM personal_runtime_slots').all(),active=f.db.query('SELECT * FROM twin_active_tasks').all();
- let target=f.context.session.targetSchema;try{f.db.transaction(()=>{f.apply();migrateTwins35To36(f.db);target=f.facts().database.schema;throw Error('preview_rollback');}).immediate();}catch(e){expect(String(e)).toContain('preview_rollback');}f.context.session.targetSchema=target;
+ let target=f.context.session.targetSchema;try{f.db.transaction(()=>{f.apply();migrateTwins35To36(f.db);migrateTwins36To37(f.db);target=f.facts().database.schema;throw Error('preview_rollback');}).immediate();}catch(e){expect(String(e)).toContain('preview_rollback');}f.context.session.targetSchema=target;
  const p=prepareQuarantine(f.db,f.context,f.selected);expect(p.effects.activeTasks).toBe(1);expect(p.effects.quarantinedActive).toHaveLength(1);const receipt=f.apply(p);
  expect(validateReceipt(receipt,f.facts())).toEqual({ok:true});expect(f.db.query('SELECT * FROM personal_runtime_claims').all()).toEqual(claims);expect(f.db.query('SELECT * FROM personal_runtime_slots').all()).toEqual(slots);expect(f.db.query('SELECT * FROM twin_active_tasks').all()).toEqual(active);
- f.db.transaction(()=>migrateTwins35To36(f.db)).immediate();expect(validateReceipt(receipt,f.facts())).toEqual({ok:true});expect(f.db.query('SELECT * FROM twin_active_tasks').all()).toEqual(active);expect(f.db.query('SELECT task_id FROM twin_legacy_task_owners WHERE task_id=?').get(fourth.requestId)).toEqual({task_id:fourth.requestId});
+ f.db.transaction(()=>{migrateTwins35To36(f.db);migrateTwins36To37(f.db);}).immediate();expect(validateReceipt(receipt,f.facts())).toEqual({ok:true});expect(f.db.query('SELECT * FROM twin_active_tasks').all()).toEqual(active);expect(f.db.query('SELECT task_id FROM twin_legacy_task_owners WHERE task_id=?').get(fourth.requestId)).toEqual({task_id:fourth.requestId});
  f.db.query('UPDATE personal_runtime_claims SET connection_ref=? WHERE ticket=?').run('changed',fourth.ticket);expect(validateReceipt(receipt,f.facts()).ok).toBe(false);f.db.query('UPDATE personal_runtime_claims SET connection_ref=? WHERE ticket=?').run('connection-ref',fourth.ticket);
  f.db.query("UPDATE twin_active_tasks SET sender_id='changed'").run();expect(validateReceipt(receipt,f.facts()).ok).toBe(false);
  }finally{f.db.close();}});
