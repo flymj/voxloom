@@ -57,7 +57,8 @@ async function fixture(kbIds = ["kb_a", "kb_b"]) {
   const adapter: RunKnowledgeScopeAdapter = {
     async upsert(name, config) {
       upserts.push(name); configs.set(name, config);
-      expect(Object.keys(config).sort()).toEqual(["enabled", "headers", "run_scoped", "timeout", "type", "url"]);
+      expect(Object.keys(config).sort()).toEqual(["bearerToken", "enabled", "headers", "run_scoped", "timeout", "type", "url"]);
+      expect(config.headers).toEqual({ Authorization: `Bearer ${config.bearerToken}`, "x-voxloom-knowledge-token": config.bearerToken });
       expect(config.run_scoped).toBe(true);
       const result = await (await rpc(name, "tools/list")).json() as { error?: unknown };
       records.set(name, { ...row(name, true), available: !result.error });
