@@ -2697,6 +2697,7 @@ export class RuntimeHost implements CodingRuntimePort {
     const finalBlocks = orderInstructionBlocks([...callerBlocks, ...hostBlocks.map(block => ({ ...block, stability: blockStability(block.name) }))]);
     const instructionTexts = finalBlocks.map(block => block.text);
     const submitParams: Record<string, unknown> = {
+      ...(streaming && this.#irrevocableFinalDeliverySupported ? { final_delivery_policy: "irrevocable_v1" } : {}),
       skill_scope: skillScope,
       mcp_scope: knowledge.mcp_scope,
       ...(repositoryScope === undefined ? {} : { repository_scope: repositoryScope }),
