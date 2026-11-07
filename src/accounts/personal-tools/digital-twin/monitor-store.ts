@@ -197,7 +197,7 @@ export class TwinMonitorStore {
     integer(now);
     this.db.transaction(() => {
       const row = this.lease(evaluationId, leaseOwner, now);
-      if (!this.live(row, now)) { this.stale(evaluationId, now); fail("CONFLICT"); }
+      if (!this.live(row, now)) { this.stale(evaluationId, now); return; }
       const current = this.current(evaluationId)!;
       const agentRevision = this.agentRevision(row.owner, current.agent_id);
       if (agentRevision === null) fail("CONFLICT");

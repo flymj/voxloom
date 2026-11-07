@@ -60,6 +60,17 @@ test("terminal states reject retry and a changed prompt becomes stale", () => {
   f.close();
 });
 
+test("queueMatched rejects a prompt edit after the lease was issued", () => {
+  const f = monitorFixture(), store = storeFor(f.db);
+  const evaluation = store.enqueue(f.group, f.event, 1_000);
+  store.claimNext(f.group.twinId, f.group.id, 2_000, "worker-a", 5_000);
+  f.instances.updateGroupRouting(f.identity.ownerAccountId, f.group.twinId, f.group.id, f.group.revision, { instructions: "changed prompt" });
+  expect(() => store.queueMatched(evaluation.evaluationId, "worker-a", "stale", 2_100)).not.toThrow();
+  expect(store.get(evaluation.evaluationId)).toMatchObject({ state: "skipped_stale" });
+  expect(f.db.query("SELECT count(*) AS n FROM twin_instance_triggers").get()).toEqual({ n: 0 });
+  f.close();
+});
+
 test("pending work over 24 hours and the 500-record cap overflow explicitly", () => {
   const f = monitorFixture(), store = storeFor(f.db);
   const old = store.enqueue(f.group, f.event, 1_000);
