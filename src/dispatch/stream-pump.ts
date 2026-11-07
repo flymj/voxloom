@@ -831,7 +831,18 @@ export class StreamDeliveryPump {
           display = tail === "" ? final : `${head}\n\n…（全文较长，后续内容见下方消息）`;
           if (tail !== "" && allowsCommitted) this.#pendingAnswerMessages.set(record.streamId, tail);
         }
-        if (links.length > 0) display += `\n\n**产物报告：**\n${links.map(link => `- [${link.label}](${link.url})`).join("\n")}`;
+        // Resolve the model's artifact references in place instead of adding a
+        // second report section. Only host-verified revision links may replace them.
+        const linked = new Set<string>();
+        display = display.replace(/\[([^\]\n]+)\]\((artifact:\/\/[^\s)]+|https?:\/\/[^\s)]+)\)/gu, (original, label: string, target: string) => {
+          const revision = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/iu.exec(target)?.[0]?.toLowerCase();
+          const link = links.find(item => item.url === target || (target.startsWith("artifact://") && revision !== undefined && item.url.toLowerCase().includes(revision)));
+          if (link === undefined) return original;
+          linked.add(link.url);
+          return `[${label}](${link.url})`;
+        });
+        const missingLinks = links.filter(link => !linked.has(link.url));
+        if (missingLinks.length > 0) display += `\n\n**产物报告：**\n${missingLinks.map(link => `- [${link.label}](${link.url})`).join("\n")}`;
         committed.push(record.conversationKind === "group" ? cardSafeMarkdown(display) : display);
       }
     } else {

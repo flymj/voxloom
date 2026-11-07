@@ -138,7 +138,7 @@ test('a stale active card with a terminal failure fact is settled exactly once',
   } finally { cards.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
-test('a final answer fills the card and keeps a readable text copy', async () => {
+test('a final answer fills the same card without a duplicate text reply', async () => {
   const { root, cards } = freshStore(); const port = new Port(); let sent = 0; const copies: string[] = [];
   const text = { send: async (_identity: unknown, input: { text: string }): Promise<TwinSendReceipt> => { sent++; copies.push(input.text); return { status: 'sent' }; } };
   try {
@@ -147,15 +147,15 @@ test('a final answer fills the card and keeps a readable text copy', async () =>
     const receipt = await sender.send(identity, { conversationId: 'room', replyToMessageId: 'trigger', expectedSenderId: 'self', text: '最终答案', idempotencyKey: 'delivery-1' }, new AbortController().signal);
     expect(receipt.status).toBe('sent');
     expect((receipt as { via?: string }).via).toBe('card');
-    expect(sent).toBe(1);
-    expect(copies).toEqual(['最终答案']);
+    expect(sent).toBe(0);
+    expect(copies).toEqual([]);
     expect(port.updates).toHaveLength(1);
     expect(port.updates[0]).toMatchObject({ bizId: 'biz-1', flowStatus: 3, content: '最终答案' });
     expect(cards.forTask('task-1')).toMatchObject({ state: 'final' });
   } finally { cards.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
-test('a failed plain-text copy does not undo the card answer', async () => {
+test('a successful card never invokes an unavailable text sender', async () => {
   const { root, cards } = freshStore(); const port = new Port();
   const text = { send: async (): Promise<TwinSendReceipt> => { throw Error('busy'); } };
   try {
@@ -176,7 +176,7 @@ test('a transient claim failure is retried before any text fallback', async () =
     const receipt = await cardAwareSender({ cards, port, text, draftFor: () => ({ taskId: 'task-1' }), retry: { attempts: 3, delayMs: 0, sleep: async () => {} } }).send(identity, { conversationId: 'room', replyToMessageId: 'trigger', expectedSenderId: 'self', text: '最终答案', idempotencyKey: 'd1' }, new AbortController().signal);
     expect(receipt.status).toBe('sent');
     expect(attempts).toBe(2);
-    expect(sent).toBe(1);
+    expect(sent).toBe(0);
     expect(cards.forTask('task-1')).toMatchObject({ state: 'final' });
   } finally { cards.close(); rmSync(root, { recursive: true, force: true }); }
 });
