@@ -73,6 +73,15 @@ test('instance views allow empty default aliases while group overrides may remai
  expect(await (await dispatch('','GET',undefined,{list:async()=>({instances:[empty],legacyDefaultId:a})})).json()).toMatchObject({instances:[{defaultAliases:[]}]});
  expect(await (await dispatch('/'+a+'/config','GET',undefined,{config:async()=>empty})).json()).toMatchObject({defaultAliases:[]});
 });
+test('monitor retry accepts only failed or overflow and returns the strict evaluation view',async()=>{
+ const eid='a'.repeat(32),baseEvaluation={evaluationId:eid,twinId:a,groupId,messageId:'message',state:'pending' as const,reason:null,attempts:0,nextAttemptAt:1,taskId:null,groupRevision:3,monitorAction:'prompt' as const,createdAt:1,updatedAt:1};
+ const seen:unknown[]=[];const port={monitorRetry:async(user:string,twin:string,evaluation:string,input:unknown)=>{seen.push([user,twin,evaluation,input]);return baseEvaluation;}};
+ const result=await dispatch('/'+a+'/monitor-evaluations/'+eid+'/retry','POST',{},port);expect(result.status).toBe(200);expect(await result.json()).toEqual(baseEvaluation);expect(seen).toEqual([[owner,a,eid,{}]]);
+ await expect(dispatch('/'+a+'/monitor-evaluations/'+eid+'/retry','POST',{force:true},port)).rejects.toThrow();
+ const queued={...baseEvaluation,state:'queued' as const};await expect(dispatch('/'+a+'/monitor-evaluations/'+eid+'/retry','POST',{}, {monitorRetry:async()=>queued})).rejects.toThrow();
+ const stale={...baseEvaluation,state:'skipped_stale' as const};const staleResult=await dispatch('/'+a+'/monitor-evaluations/'+eid+'/retry','POST',{}, {monitorRetry:async()=>stale});expect(await staleResult.json()).toMatchObject({state:'skipped_stale'});
+});
+
 test('telemetry is a read-only scoped route with strict view validation',async()=>{
  expect(twinInstancesRoute(base+'/'+a+'/telemetry','GET',parse)).toEqual({kind:'twinInstances',action:'telemetry',twinId:a});
  expect(twinInstancesRoute(base+'/'+a+'/telemetry','POST',parse)).toBeNull();

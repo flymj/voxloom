@@ -19,7 +19,9 @@ export const twinInstanceDelete=z.object({expectedRevision:positive}).strict();
 export const twinInstanceGroupView=twinGroupView.extend({twinId:uuid,aliasOverride:aliases.nullable(),defaultReceiver:z.boolean()}).strict();
 export const twinInstanceGroupPatch=z.object({expectedRevision:positive,enabled:z.boolean().optional(),replyMode:z.enum(['approval','automatic']).optional(),hostExecutionAuthorized:z.boolean().optional(),selfTriggerEnabled:z.boolean().optional(),aliasOverride:aliases.nullable().optional(),defaultReceiver:z.boolean().optional(),instructions:z.string().max(4000).optional(),monitorEnabled:z.boolean().optional(),monitorAction:z.enum(['owner','group','prompt']).optional()}).strict().refine(value=>Object.keys(value).some(key=>key!=='expectedRevision'));
 export const twinInstanceStatusView=twinStatusView.extend({transportScope:z.literal('account')}).strict();
-const telemetryMessage=z.object({id:z.string().min(1).max(128),groupId:uuid,groupName:z.string().max(512),senderId:z.string().max(128),senderName:z.string().max(128).nullable(),text:z.string().max(512),at:natural.nullable(),triggered:z.boolean(),outcome:z.enum(['queued','active','completed','failed','cancelled','refused']).nullable().optional(),reason:z.string().max(128).nullable().optional(),taskId:z.string().max(128).nullable().optional(),replyStatus:z.string().max(32).nullable().optional()}).strict();
+export const twinMonitorEvaluationView=z.object({evaluationId:z.string().regex(/^[a-f0-9]{32}$/),twinId:uuid,groupId:uuid,messageId:z.string().min(1).max(128),state:z.enum(['pending','ignored','skipped_triggered','skipped_stale','matched','queued','failed','overflow']),reason:z.string().max(160).nullable(),attempts:natural,nextAttemptAt:natural,taskId:z.string().max(128).nullable(),groupRevision:positive,monitorAction:z.enum(['owner','group','prompt']),createdAt:natural,updatedAt:natural}).strict();
+export const twinMonitorRetryInput=z.object({}).strict();
+const telemetryMessage=z.object({id:z.string().min(1).max(128),groupId:uuid,groupName:z.string().max(512),senderId:z.string().max(128),senderName:z.string().max(128).nullable(),text:z.string().max(512),at:natural.nullable(),triggered:z.boolean(),outcome:z.enum(['queued','active','completed','failed','cancelled','refused']).nullable().optional(),reason:z.string().max(128).nullable().optional(),taskId:z.string().max(128).nullable().optional(),replyStatus:z.string().max(32).nullable().optional(),evaluationId:z.string().regex(/^[a-f0-9]{32}$/).optional(),monitorState:z.enum(['pending','ignored','skipped_triggered','skipped_stale','matched','queued','failed','overflow']).optional(),monitorReason:z.string().max(160).nullable().optional()}).strict();
 const telemetryTasks=z.object({active:natural,completed:natural,failed:natural,cancelled:natural}).strict();
 const telemetryReplies=z.object({pending:natural,awaiting_approval:natural,sending:natural,accepted:natural,sent:natural,failed:natural,unknown:natural,cancelled:natural,expired:natural,rejected:natural}).strict();
 const telemetryRefusals={refused:natural.optional(),refusedByReason:z.record(z.string().max(64),natural).optional(),tasks:telemetryTasks.optional(),replies:telemetryReplies.optional()};
@@ -47,6 +49,7 @@ export interface TwinInstancesHttpPort {
  status(owner:string,twinId:string):Promise<z.infer<typeof twinInstanceStatusView>>;
  drafts(owner:string,twinId:string):Promise<Array<z.infer<typeof twinDraftView>>>;
  telemetry(owner:string,twinId:string):Promise<TwinInstanceTelemetryView>;
+ monitorRetry(owner:string,twinId:string,evaluationId:string,input:z.infer<typeof twinMonitorRetryInput>):Promise<z.infer<typeof twinMonitorEvaluationView>>;
  decide(owner:string,twinId:string,id:string,input:z.infer<typeof twinDecisionInput>):Promise<z.infer<typeof twinDraftView>>;
  sharePlan(owner:string,twinId:string,id:string,input:z.infer<typeof twinShareRequest>):Promise<z.infer<typeof twinSharePlanView>>;
  confirmShare(owner:string,twinId:string,id:string,input:z.infer<typeof twinShareConfirm>):Promise<z.infer<typeof twinInstanceGroupView>>;
@@ -54,7 +57,8 @@ export interface TwinInstancesHttpPort {
 export type TwinInstancesRoute=
  |{kind:'twinInstances';action:'list'|'create'}
  |{kind:'twinInstances';action:'config'|'saveConfig'|'archive'|'delete'|'search'|'selectGroups'|'groups'|'catalog'|'status'|'drafts'|'telemetry';twinId:string}
- |{kind:'twinInstances';action:'updateGroup'|'sharePlan'|'confirmShare'|'decide';twinId:string;id:string};
+ |{kind:'twinInstances';action:'updateGroup'|'sharePlan'|'confirmShare'|'decide';twinId:string;id:string}
+ |{kind:'twinInstances';action:'monitorRetry';twinId:string;id:string};
 type Input=<T>(schema:z.ZodType<T>,value:unknown)=>T;
 type Reply=<T>(effect:()=>Promise<T>,schema:z.ZodType<T>,status?:number)=>Promise<Response>;
 /** Route and DTO dispatch only. PersonalHttp retains authentication, Origin,
@@ -65,6 +69,8 @@ export function twinInstancesRoute(path:string,method:string,input:Input):TwinIn
  const detail=/^([^/]+)\/(config|archive|delete|group-search|groups|resources|status|drafts|telemetry)$/.exec(path.slice(TWIN_INSTANCES_PREFIX.length+1));
  if(detail){const suffix=detail[2],action=suffix==='config'?(method==='GET'?'config':method==='PATCH'?'saveConfig':null):suffix==='archive'&&method==='POST'?'archive':suffix==='delete'&&method==='POST'?'delete':suffix==='group-search'&&method==='POST'?'search':suffix==='groups'?(method==='GET'?'groups':method==='POST'?'selectGroups':null):method==='GET'?(suffix==='resources'?'catalog':suffix==='status'?'status':suffix==='drafts'?'drafts':suffix==='telemetry'?'telemetry':null):null;
   if(action)return {kind:'twinInstances',action,twinId:input(uuid,detail[1])};return null;}
+ const monitor=/^([^/]+)\/monitor-evaluations\/([a-f0-9]{32})\/retry$/.exec(path.slice(TWIN_INSTANCES_PREFIX.length+1));
+ if(monitor&&method==='POST')return {kind:'twinInstances',action:'monitorRetry',twinId:input(uuid,monitor[1]),id:monitor[2]!};
  const resource=/^([^/]+)\/(groups|drafts)\/([^/]+)(?:\/(share-plan|share-confirm|decision))?$/.exec(path.slice(TWIN_INSTANCES_PREFIX.length+1));
  if(resource){const action=resource[2]==='groups'?(resource[4]===undefined&&method==='PATCH'?'updateGroup':method==='POST'?(resource[4]==='share-plan'?'sharePlan':resource[4]==='share-confirm'?'confirmShare':null):null):resource[4]==='decision'&&method==='POST'?'decide':null;
   if(action)return {kind:'twinInstances',action,twinId:input(uuid,resource[1]),id:input(uuid,resource[3])};}
@@ -88,6 +94,7 @@ export async function handleTwinInstanceRoute(route:TwinInstancesRoute,owner:str
   case 'status':return reply(()=>port.status(owner,route.twinId),twinInstanceStatusView);
   case 'drafts':return reply(()=>port.drafts(owner,route.twinId),z.array(twinDraftView).max(200));
   case 'telemetry':return reply(()=>port.telemetry(owner,route.twinId),twinInstanceTelemetryView);
+  case 'monitorRetry':{const data=input(twinMonitorRetryInput,body);return reply(async()=>{const value=await port.monitorRetry(owner,route.twinId,route.id,data);if(!['pending','skipped_stale'].includes(value.state))throw Error('CONFLICT');return value;},twinMonitorEvaluationView.refine(value=>value.evaluationId===route.id&&value.twinId===route.twinId));}
   case 'decide':{const data=input(twinDecisionInput,body);return reply(()=>port.decide(owner,route.twinId,route.id,data),twinDraftView.refine(value=>value.id===route.id));}
   case 'sharePlan':{const data=input(twinShareRequest,body);return reply(()=>port.sharePlan(owner,route.twinId,route.id,data),twinSharePlanView);}
   case 'confirmShare':{const data=input(twinShareConfirm,body);return reply(()=>port.confirmShare(owner,route.twinId,route.id,data),groupFor(route.twinId,route.id));}

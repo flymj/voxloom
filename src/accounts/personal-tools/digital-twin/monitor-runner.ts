@@ -138,10 +138,11 @@ export class TwinMonitorRunner {
     }
   }
 
-  retry(evaluationId: string): void {
+  retry(evaluationId: string): MonitorEvaluation {
     if (this.stopping) throw Error("twin_monitor_stopped");
-    this.store.retry(evaluationId, this.now());
+    const evaluation = this.store.retry(evaluationId, this.now());
     this.schedule();
+    return evaluation;
   }
 
   async stop(): Promise<void> {

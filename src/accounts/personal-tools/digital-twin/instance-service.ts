@@ -2,7 +2,8 @@ import {z} from 'zod';
 import {fail} from '../control-validation.ts';
 import type {TwinInstances,TwinInstance,TwinInstanceGroup} from './instances.ts';
 import type {TwinIdentity,TwinCandidateInput} from './model.ts';
-import {twinInstanceCreate,twinInstancePatch,twinInstanceArchive,twinInstanceDelete,twinInstanceGroupPatch,twinInstanceView,twinInstanceGroupView,twinInstanceStatusView,twinInstanceTelemetryView,type TwinInstancesHttpPort,type TwinInstanceView,type TwinInstanceCreate,type TwinInstancePatch,type TwinInstanceGroupPatch} from './instance-http.ts';
+import type {MonitorEvaluation} from './monitor-store.ts';
+import {twinInstanceCreate,twinInstancePatch,twinInstanceArchive,twinInstanceDelete,twinInstanceGroupPatch,twinInstanceView,twinInstanceGroupView,twinInstanceStatusView,twinInstanceTelemetryView,twinMonitorEvaluationView,twinMonitorRetryInput,type TwinInstancesHttpPort,type TwinInstanceView,type TwinInstanceCreate,type TwinInstancePatch,type TwinInstanceGroupPatch} from './instance-http.ts';
 import {twinCandidates,twinCatalogView,twinDecisionInput,twinDraftView,twinSearchInput,twinSelectionInput,twinShareRequest,twinShareConfirm,twinSharePlanView} from './http.ts';
 type Store=Pick<TwinInstances,'list'|'get'|'legacyDefaultId'|'create'|'update'|'archive'|'delete'|'listGroups'|'saveCandidates'|'selectGroups'|'updateGroupRouting'>;
 type Callbacks=Pick<TwinInstancesHttpPort,'status'|'catalog'|'drafts'|'decide'|'sharePlan'|'confirmShare'|'telemetry'>;
@@ -19,6 +20,7 @@ export interface TwinInstanceServiceDeps extends Partial<Callbacks>{
  changed?(owner:string,twinId:string):Promise<void>;
  deleted?(owner:string,twinId:string):Promise<void>;
  transport?(owner:string):Promise<NonNullable<TwinInstanceView['state']>>;
+ monitorRetry?(owner:string,twinId:string,evaluationId:string):Promise<MonitorEvaluation>;
  now?:()=>number;
 }
 function parse<S extends z.ZodTypeAny>(schema:S,value:unknown):z.output<S> {const result=schema.safeParse(value);if(!result.success)fail('INVALID_INPUT');return result.data;}
@@ -56,6 +58,7 @@ export class TwinInstanceService implements TwinInstancesHttpPort {
  async catalog(owner:string,id:string){const before=this.get(owner,id);if(!this.deps.catalog)fail('UNAVAILABLE');const value=await this.deps.catalog(owner,id);this.current(before);return parse(twinCatalogView,value);}
  async status(owner:string,id:string){const before=this.get(owner,id);if(!this.deps.status)fail('UNAVAILABLE');const value=await this.deps.status(owner,id);this.current(before);return parse(twinInstanceStatusView,value);}
  async drafts(owner:string,id:string){const before=this.get(owner,id);if(!this.deps.drafts)fail('UNAVAILABLE');const value=await this.deps.drafts(owner,id);this.current(before);return parse(z.array(twinDraftView).max(200),value);}
+ async monitorRetry(owner:string,id:string,evaluationId:string,input:unknown){const before=this.get(owner,id,true);parse(twinMonitorRetryInput,input);if(!this.deps.monitorRetry)fail('UNAVAILABLE');const value=await this.deps.monitorRetry(owner,id,evaluationId);this.current(before,true);if(!['pending','skipped_stale'].includes(value.state))fail('CONFLICT');return parse(twinMonitorEvaluationView,value);}
  async telemetry(owner:string,id:string){const before=this.get(owner,id);if(!this.deps.telemetry)fail('UNAVAILABLE');const value=await this.deps.telemetry(owner,id);this.current(before);return parse(twinInstanceTelemetryView,value);}
  async decide(owner:string,id:string,did:string,input:Parameters<TwinInstancesHttpPort['decide']>[3]){const before=this.get(owner,id,true),data=parse(twinDecisionInput,input);if(!this.deps.decide)fail('UNAVAILABLE');const drafts=await this.drafts(owner,id);this.current(before,true);const draft=drafts.find(d=>d.id===did);if(!draft)fail('NOT_FOUND');if(draft.revision!==data.revision||draft.digest!==data.digest)fail('CONFLICT');const result=await this.deps.decide(owner,id,did,data);this.current(before,true);if(result.id!==did)fail('CONFLICT');return parse(twinDraftView,result);}
  async sharePlan(owner:string,id:string,gid:string,input:Parameters<TwinInstancesHttpPort['sharePlan']>[3]){const before=this.get(owner,id,true),data=parse(twinShareRequest,input);this.group(owner,id,gid,data.expectedRevision);if(!this.deps.sharePlan)fail('UNAVAILABLE');const result=await this.deps.sharePlan(owner,id,gid,data);this.current(before,true);this.group(owner,id,gid,data.expectedRevision);return parse(twinSharePlanView,result);}

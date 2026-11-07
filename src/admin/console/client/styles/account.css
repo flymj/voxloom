@@ -154,6 +154,12 @@
 .digital-twin-page .check-row { margin: 0; padding: 4px 0; border: 0; min-height: 24px; align-items: center; font-size: 11px; }
 .digital-twin-page .check-row input { margin: 0; flex: 0 0 auto; }
 .digital-twin-page .twin-help-row { display: flex; flex-wrap: wrap; gap: 10px 22px; padding-top: 6px; }
+.digital-twin-page .twin-monitor-section { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px 22px; padding: 12px 0; border-top: 1px solid var(--line); }
+.digital-twin-page .twin-monitor-section > h3, .digital-twin-page .twin-monitor-section > .hint, .digital-twin-page .twin-monitor-section > .field:last-child { grid-column: 1/-1; margin: 0; }
+.digital-twin-page .twin-monitor-section h3 { font-size: 12px; font-weight: 600; }
+.digital-twin-page .twin-monitor-section textarea { width: 100%; min-height: 96px; resize: vertical; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--ink); font: 12px/1.6 var(--body); }
+.digital-twin-page .twin-monitor-section textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+@media(max-width:1100px){.digital-twin-page .twin-monitor-section { grid-template-columns: minmax(0,1fr); }}
 .digital-twin-page .twin-help { flex: 1 1 150px; min-width: 0; }
 .digital-twin-page .hint { font-size: 11px; line-height: 1.6; margin: 0; }
 .digital-twin-page .twin-help .hint { margin-top: 6px; }

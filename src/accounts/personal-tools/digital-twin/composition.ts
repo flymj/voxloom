@@ -152,6 +152,13 @@ export class TwinHost implements TwinHttpPort {
       }
     }},Date.now,{batch:true});
   }
+  async instanceMonitorRetry(owner:string,twinId:string,evaluationId:string) {
+    return this.track(()=>this.serialize(owner,async()=>{
+      const state=this.owners.get(owner),instance=this.control.twinInstances().get(owner,twinId);
+      if(!instance||instance.archivedAt!==null||JSON.stringify(instance.identity)!==JSON.stringify(state?.identity))fail('NOT_FOUND');
+      if(!state?.monitor)fail('UNAVAILABLE');return state.monitor.retry(evaluationId);
+    }));
+  }
   async instanceChanged(owner:string,twinId:string):Promise<void> {
     return this.track(()=>this.serialize(owner,async()=>{
       if(!this.started)return;
