@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { failoverReason, shouldFallbackAfterModelError } from "../src/runtime/safety-fallback.ts";
 
-for (const detail of ["model_refusal refusal", "content_filter blocked", "security safety refusal", "safety blocked"]) {
+for (const detail of ["model_refusal", "refusal", "content_filter", "security", "safety", "blocked"]) {
   test(`${detail} permits one backup`, () => {
     expect(shouldFallbackAfterModelError(detail)).toBe(true);
     expect(failoverReason(detail)).toBe("model_refusal");

@@ -1783,9 +1783,13 @@ export class RuntimeHost implements CodingRuntimePort {
       type ChatFailover = { from_model_id: string; to_model_id: string; reason: string; sequence: number; occurred_at: number; request_id?: string; terminal_error?: string | null; escalated?: number };
       let failover = db.query("SELECT * FROM chat_completion_failovers WHERE runtime_run_id=?").get(runtimeRunId) as ChatFailover | null;
       let placeholders: PlaceholderTransform = { text: input.message, mapping: [], annotation: "" };
-      if (failover?.reason === "model_refusal") {
+      if (failover?.reason === "model_refusal" && completion.answer === null) {
         const transformed = createIdentifierPlaceholders(input.message), mapping = readIdentifierPlaceholders(db, runtimeRunId);
-        if (mapping.length > 0) placeholders = { ...transformed, mapping };
+        if (JSON.stringify(mapping) !== JSON.stringify(transformed.mapping)) {
+          db.query("UPDATE chat_completion_failovers SET terminal_error='chat_backup_failed' WHERE runtime_run_id=?").run(runtimeRunId);
+          throw new RuntimeHostError("chat_backup_failed", "The primary and backup models could not complete this task", false);
+        }
+        placeholders = { ...transformed, mapping };
       }
       let holdPlaceholderDeltas = placeholders.mapping.length > 0 && completion.answer === null;
       let sequence = Math.max(storedDeltas().at(-1)?.sequence ?? 1, failover?.sequence ?? 1);

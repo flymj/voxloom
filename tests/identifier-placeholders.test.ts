@@ -21,8 +21,18 @@ test("boundaries, missing and altered tokens never invent a restoration", () => 
   expect(source.text).toContain("A123456");
   expect(source.text).toContain("【ID_");
   expect(source.mapping.map(row => row.original)).toEqual(["1234567", "123456", "12345678"]);
-  expect(restoreIdentifierPlaceholders("missing 【ID_9999】", source.mapping).unresolved).toBe(3);
+  expect(restoreIdentifierPlaceholders("missing 【ID_9999】", source.mapping).unresolved).toBe(4);
   expect(restoreIdentifierPlaceholders("changed 【ID_000X】", source.mapping).text).toBe("changed 【ID_000X】");
+});
+
+test("existing placeholder-like text is preserved and residual tokens are unresolved", () => {
+  const source = createIdentifierPlaceholders("literal 【ID_0001】; id 123456");
+  expect(source.mapping).toHaveLength(1);
+  expect(source.mapping[0]?.placeholder).not.toBe("【ID_0001】");
+  expect(restoreIdentifierPlaceholders(source.text, source.mapping).text).toBe("literal 【ID_0001】; id 123456");
+  const residual = restoreIdentifierPlaceholders("【ID_0002】 plus 【ID_000X】", [{ placeholder: "【ID_0002】", original: "123456", ordinal: 1 }]);
+  expect(residual.text).toBe("123456 plus 【ID_000X】");
+  expect(residual.unresolved).toBe(1);
 });
 
 test("placeholder schema and reads preserve the durable mapping", () => {

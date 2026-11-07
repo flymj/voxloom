@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolvePaths } from "../src/config/paths.ts";
+import { IDENTIFIER_ANNOTATION } from "../src/runtime/identifier-placeholders.ts";
 import { AnswerLaneEscalated, RuntimeHost } from "../src/runtime/runtime-host.ts";
 import { Registry } from "../src/storage/registry.ts";
 
@@ -54,6 +55,9 @@ test("a security-classified provider failure permits one backup", async () => {
   try {
     expect((await f.host.run(f.input)).resultText).toBe("完整回答");
     expect(f.calls).toEqual(["primary", "backup"]);
+    const db = new Database(join(f.paths.runtimeDataDir, "chat-completions.sqlite"), { readonly: true });
+    expect(db.query("SELECT reason FROM chat_completion_failovers").get()).toEqual({ reason: "model_refusal" });
+    db.close();
   } finally { await f.close(); }
 });
 
@@ -86,7 +90,7 @@ test.each(["authentication_error", "invalid_api_key", "insufficient_quota", "pro
   finally { await f.close(); }
 });
 
-test.each(["cancelled", "permission_denied", "execution_authority_mismatch"])("chat does not switch on %s", async code => {
+test.each(["cancelled", "budget_exceeded", "deadline_exceeded", "approval_required", "permission_denied", "execution_authority_mismatch", "runtime_contract_invalid"])("chat does not switch on %s", async code => {
   const f = chatFixture({ errorCode: code });
   try { await expect(f.host.run(f.input)).rejects.toThrow(); expect(f.calls).toEqual(["primary"]); }
   finally { await f.close(); }
@@ -115,6 +119,7 @@ test("safety fallback restores mapped identifiers before saving and replaying", 
     expect(f.calls).toEqual(["primary", "backup"]);
     expect(f.requests[1]?.messages).not.toEqual(f.requests[0]?.messages);
     expect(f.requests[1]?.systemPrompt).toContain("identifiers");
+    expect(f.requests[1]?.systemPrompt).toBe(`${f.requests[0]?.systemPrompt}\n\n${IDENTIFIER_ANNOTATION}`);
     expect(f.requests[1]?.systemPrompt).not.toContain("ignore");
     await f.restart();
     const replayDeltas: string[] = [];
@@ -131,7 +136,7 @@ test("unresolved identifier tokens are reported without invented originals", asy
     const result = await f.host.run({ ...f.input, message: "value 12345678" }, { onEvent: event => { events.push(event); } });
     expect(result.resultText).toBe("missing 【ID_9999】");
     const restore = events.find(event => event.type === "model.placeholder_restore");
-    expect(restore?.data).toEqual({ unresolved: 1 });
+    expect(restore?.data).toEqual({ unresolved: 2 });
     expect(JSON.stringify(restore)).not.toContain("12345678");
   } finally { await f.close(); }
 });
@@ -148,7 +153,9 @@ test("crash replay restores identifiers from durable mappings without another re
       db.query("UPDATE chat_completion_failovers SET terminal_error=NULL WHERE runtime_run_id=?").run(saved!.runtime_run_id);
       db.query("DELETE FROM chat_completion_deltas WHERE runtime_run_id=?").run(saved!.runtime_run_id);
       db.query("INSERT INTO chat_completion_deltas(runtime_run_id,sequence,delta,occurred_at) VALUES(?,?,?,?)")
-        .run(saved!.runtime_run_id, saved!.sequence + 1, "id 【ID_0001】 and 【ID_0001】", Date.now());
+        .run(saved!.runtime_run_id, saved!.sequence + 1, "id 【ID_00", Date.now());
+      db.query("INSERT INTO chat_completion_deltas(runtime_run_id,sequence,delta,occurred_at) VALUES(?,?,?,?)")
+        .run(saved!.runtime_run_id, saved!.sequence + 2, "01】 and 【ID_0001】", Date.now());
     }).immediate();
     db.close();
     await f.restart();
@@ -156,12 +163,44 @@ test("crash replay restores identifiers from durable mappings without another re
     expect((await f.host.run(input, { onOutput: async event => { if (event.kind === "delta") deltas.push(event.delta); } })).resultText).toBe("id 12345678 and 12345678");
     expect(deltas.join("")).toBe("id 12345678 and 12345678");
     expect(f.calls).toHaveLength(2);
-    expect((await f.host.run(input)).resultText).toBe("id 12345678 and 12345678");
+    const afterReplay: string[] = [];
+    expect((await f.host.run(input, { afterSequence: saved!.sequence + 3, onOutput: async event => { if (event.kind === "delta") afterReplay.push(event.delta); } })).resultText).toBe("id 12345678 and 12345678");
+    expect(afterReplay).toEqual([]);
     expect(f.calls).toHaveLength(2);
     const finalized = new Database(join(f.paths.runtimeDataDir, "chat-completions.sqlite"), { readonly: true });
     expect(finalized.query("SELECT answer FROM chat_completions WHERE runtime_run_id=?").get(saved!.runtime_run_id)).toEqual({ answer: "id 12345678 and 12345678" });
-    expect(JSON.stringify(finalized.query("SELECT delta FROM chat_completion_deltas WHERE runtime_run_id=? ORDER BY sequence").all(saved!.runtime_run_id))).not.toContain("【ID_");
+    expect(finalized.query("SELECT delta FROM chat_completion_deltas WHERE runtime_run_id=? ORDER BY sequence").all(saved!.runtime_run_id)).toEqual([{ delta: "id 12345678 and 12345678" }]);
     finalized.close();
+  } finally { await f.close(); }
+});
+
+test.each(["missing-without-deltas", "missing-with-deltas", "partial-with-deltas"])("%s durable identifier mapping fails closed", async scenario => {
+  const f = chatFixture({ content: "primary refusal", stop_reason: "refusal" }, false, "refusal");
+  const input = { ...f.input, message: "value 12345678 and 999999" };
+  try {
+    await expect(f.host.run(input)).rejects.toMatchObject({ code: "chat_backup_failed" });
+    const db = new Database(join(f.paths.runtimeDataDir, "chat-completions.sqlite"));
+    const saved = db.query("SELECT runtime_run_id,sequence FROM chat_completion_failovers").get() as { runtime_run_id: string; sequence: number } | null;
+    expect(saved).not.toBeNull();
+    db.transaction(() => {
+      db.query("UPDATE chat_completion_failovers SET terminal_error=NULL WHERE runtime_run_id=?").run(saved!.runtime_run_id);
+      db.query("DELETE FROM chat_completion_deltas WHERE runtime_run_id=?").run(saved!.runtime_run_id);
+      if (scenario.startsWith("missing")) db.query("DELETE FROM chat_completion_placeholders WHERE runtime_run_id=?").run(saved!.runtime_run_id);
+      else db.query("DELETE FROM chat_completion_placeholders WHERE runtime_run_id=? AND placeholder=?").run(saved!.runtime_run_id, "【ID_0002】");
+      if (scenario.endsWith("with-deltas")) {
+        db.query("INSERT INTO chat_completion_deltas(runtime_run_id,sequence,delta,occurred_at) VALUES(?,?,?,?)")
+          .run(saved!.runtime_run_id, saved!.sequence + 1, "id 【ID_00", Date.now());
+        db.query("INSERT INTO chat_completion_deltas(runtime_run_id,sequence,delta,occurred_at) VALUES(?,?,?,?)")
+          .run(saved!.runtime_run_id, saved!.sequence + 2, "01】 and 【ID_0002】", Date.now());
+      }
+    }).immediate();
+    db.close();
+    await f.restart();
+    const deltas: string[] = [];
+    await expect(f.host.run(input, { onOutput: async event => { if (event.kind === "delta") deltas.push(event.delta); } }))
+      .rejects.toMatchObject({ code: "chat_backup_failed" });
+    expect(deltas).toEqual([]);
+    expect(f.calls).toEqual(["primary", "backup"]);
   } finally { await f.close(); }
 });
 
