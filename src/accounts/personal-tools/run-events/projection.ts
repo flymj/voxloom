@@ -9,7 +9,7 @@ export type ResetReasonCode = typeof RESET_REASON_CODES[number] | "unknown";
 export function mapResetReason(raw: string): ResetReasonCode {
   // The runtime's goal-alignment retry is a completion correction, not a
   // permission/safety rejection. Keep unknown termination reasons fail-closed.
-  if (raw === "termination_goal_misaligned") return "completion_rejected";
+  if (raw === "termination_goal_misaligned" || raw === "termination_gate") return "completion_rejected";
   return (RESET_REASON_CODES as readonly string[]).includes(raw) ? (raw as ResetReasonCode) : "unknown";
 }
 export function projectOutputEvent(event: RuntimeOutputEvent): UserRunEvent[] {

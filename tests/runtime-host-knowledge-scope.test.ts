@@ -29,7 +29,7 @@ const ask = () => [
 ];
 
 async function fixture(options: {
-  standalone?: boolean; ownCoordinator?: boolean; oldCapability?: boolean; web?: boolean;
+  standalone?: boolean; ownCoordinator?: boolean; oldCapability?: boolean; oldFinalDelivery?: boolean; web?: boolean;
   scripts?: ConstructorParameters<typeof llmGateway.ScriptedCorpusGateway>[0]; seed?: boolean;
 } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-host-knowledge-")));
@@ -101,6 +101,7 @@ async function fixture(options: {
         }
       }
       if (result && method === "runtime.coding.capabilities" && options.oldCapability) delete result.mcp_scope_capability;
+      if (result && method === "runtime.coding.capabilities" && options.oldFinalDelivery) result.runtime_protocol_capabilities = (result.runtime_protocol_capabilities as string[]).filter(value => value !== "runtime.irrevocable-final-delivery.v1");
       if (result) mutate?.(method, result);
       return response;
     };
@@ -187,6 +188,33 @@ test("actual Runtime model sees only its Agent's private tools and available pub
   expect(submissions.every(call => (call.params.negotiated_protocol_capabilities as string[]).includes("runtime.mcp-scope.v1"))).toBe(true);
   // One retirement read for the repository, then one selection read per Run.
   expect(f.calls.filter(call => call.method === "runtime.coding.mcp_status").map(call => call.params.inventory_run_scoped_ids)).toEqual([[], [ids[0]], [ids[1]], []]);
+});
+
+test.each([false, true])("streamed generic reply negotiates final delivery only when supported (legacy=%s)", async legacy => {
+  const f = await fixture({ oldFinalDelivery: legacy, scripts: [answer("Checked task answer."), answer("最终交付正文。")] });
+  const output: string[] = [];
+  const result = await f.host.run(f.input({ knowloomKbs: [] }), { onOutput: async event => { if (event.kind === "delta") output.push(event.delta); } });
+  const submission = f.calls.find(call => call.method === "runtime.coding.submit_run")!;
+  expect((submission.params.negotiated_protocol_capabilities as string[]).includes("runtime.irrevocable-final-delivery.v1")).toBe(!legacy);
+  expect(result.status).toBe("completed");
+  expect(output.join("")).toBe(legacy ? "Checked task answer." : "最终交付正文。");
+  expect(f.requests.filter(request => request.purpose === "final_delivery")).toHaveLength(legacy ? 0 : 1);
+});
+
+test.each(["", "已输出前缀"])("interrupted final delivery retains only delivered text and marks interruption (%s)", async prefix => {
+  const f = await fixture({ scripts: [answer("PRIVATE CHECKED CANDIDATE"), [
+    ...(prefix ? [{ kind: "model.content.delta", payload: { delta: prefix } }] : []),
+    { kind: "model.error", payload: { code: "provider_failure" } },
+  ]] });
+  let lastSequence = 0;
+  const result = await f.host.run(f.input({ knowloomKbs: [] }), { onOutput: async () => {}, onEvent: event => { lastSequence = Number(event.sequence); } });
+  expect(result.status).toBe("partial");
+  expect(result.resultText).toContain("答复传输中断");
+  expect(result.resultText).not.toContain("PRIVATE CHECKED CANDIDATE");
+  if (prefix) expect(result.resultText).toContain(prefix);
+  const replayed = await f.host.run(f.input({ knowloomKbs: [] }), { afterSequence: lastSequence, onOutput: async () => {} });
+  expect(replayed.resultText).toContain("答复传输中断");
+  expect(replayed.resultText).not.toContain("PRIVATE CHECKED CANDIDATE");
 });
 
 test("the embedded Runtime retires its own legacy public knowloom row once per repository", async () => {

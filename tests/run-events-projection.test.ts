@@ -16,6 +16,7 @@ test.each([
   ["wrong_language", "wrong_language"],
   ["completion_verification_rejected", "completion_verification_rejected"],
   ["termination_goal_misaligned", "completion_rejected"],
+  ["termination_gate", "completion_rejected"],
   ["termination_permission_denied", "unknown"],
   ["tool_protocol: private upstream payload", "unknown"],
 ])("executor discard pipeline publishes safe reset reason %s as %s", async (reasonCode, expectedReasonCode) => {
