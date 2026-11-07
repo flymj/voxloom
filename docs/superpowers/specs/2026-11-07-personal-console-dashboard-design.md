@@ -149,7 +149,7 @@ No new cross-process health database or background health probe is introduced in
 
 ### 5.1 Single retry owner
 
-The Runtime remains the only owner of model transport retry policy. The Console LLM proxy does not add another retry around completion POSTs, and the executor relay does not retry provider HTTP errors. Existing Runtime limits, backoff, cancellation, and deterministic-local-failure behavior govern all attempts.
+The Runtime remains the only owner of model transport retry policy. The Console LLM proxy does not add another retry around completion POSTs, and the executor relay does not retry provider HTTP errors. Existing Runtime limits, backoff, cancellation, and deterministic-local-failure behavior govern model attempts. The relay's existing single connection/token recovery is binding recovery rather than provider-error retry; full-chain tests count that recovery explicitly instead of treating it as an invisible extra attempt.
 
 This avoids multiplicative retries and repeated billable provider calls. The design does not claim exactly-once provider execution; it avoids adding new replay paths and verifies total attempt counts at the full-chain boundary.
 
@@ -226,5 +226,5 @@ The work is complete only when:
 - upstream-removal replacement improvements are visible in both scopes with no duplicate implementation;
 - the personal home shows the approved dashboard, actionable failures/waiting items, and completed tasks with truthful connection wording;
 - marked initial proxy failures reach the Runtime with their real cause, upstream 401 is not replayed by token refresh, and cancellation reaches the real upstream;
-- full-chain attempt counts remain bounded by the Runtime policy, shared and private routes both pass failure injection, and no secret/base-URL exposure appears in DTOs or logs;
+- full-chain attempts remain bounded by the existing Runtime budget plus at most one explicit relay binding recovery per Runtime attempt, with no additional proxy retry; shared and private routes both pass failure injection, and no secret/base-URL exposure appears in DTOs or logs;
 - required repository validation and real-DOM console verification pass, with independent review findings resolved or explicitly accepted by the user.
