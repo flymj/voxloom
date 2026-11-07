@@ -43,7 +43,9 @@ The replacement rule is:
 
 For example, an original value `12345678` may become `【ID_0001】`. The mapping records the original value for restoration, not for model-generated content or logging. The token and mapping are an annotation mechanism for identifier disambiguation, not a mangling scheme intended to bypass a safety filter.
 
-The backup system prompt and host instructions are otherwise unchanged. User messages and user-provided text attachments are the only transformed inputs. Tool definitions, approvals, Runtime metadata, and host-owned safety instructions are not rewritten.
+A fixed, neutral annotation is appended to the backup request explaining that these tokens are identifiers which must be preserved verbatim in reasoning and output. It does not tell the model to ignore, weaken, or bypass any safety instruction.
+
+The backup system prompt and host instructions are otherwise unchanged apart from that annotation. User messages and user-provided text attachments are the only transformed inputs. Tool definitions, approvals, Runtime metadata, and host-owned safety instructions are not rewritten.
 
 ## 4. Restoration and crash recovery
 
@@ -75,7 +77,7 @@ Tests must prove:
 - A backup refusal terminates with `chat_backup_failed` and no third request.
 - Five-digit runs are unchanged; standalone runs of six or more digits use tokens; mixed alphanumeric boundaries are respected.
 - Multiple and repeated digit runs have stable mappings and exact restoration, including missing/altered-token behavior and unresolved counts.
-- The original system prompt, host instructions, attachments, and tool results are preserved; only user text undergoes replacement.
+- The original system prompt, host instructions, attachments, and tool results are preserved; only user text undergoes replacement, and the fixed annotation never asks the model to weaken or bypass safety controls.
 - A crash/replay restores through the durable mapping, and replay input digests still match the original task.
 - No original digit run appears in failover logs or telemetry beyond the protected mapping needed for restoration.
 - Existing backup behavior for provider errors, timeouts, empty responses, incomplete results, and QA-to-general escalation remains green.
