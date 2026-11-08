@@ -41,6 +41,12 @@ test("recovery requests receipt lookup only and unknown outcome stays uncertain"
   await expect(f.bridge.steer("run-1",input,true)).rejects.toMatchObject({code:"followup_receipt_unknown"});
   expect(f.calls[0]?.params).toMatchObject({recover_only:true,followup:input});
 });
+test("only an explicit Runtime unconsumed receipt authorizes release after cancellation", async () => {
+ const bridge=new RuntimeFollowupBridge({supported:()=>true,dispatch:async()=>({accepted:true,followup_id:input.id,delivery:"unconsumed"}),complete:async()=>{throw new Error("unexpected model call");}});
+ expect(await bridge.steer("run-1",input,true)).toEqual({status:"unconsumed",followupId:input.id});
+ const malformed=new RuntimeFollowupBridge({supported:()=>true,dispatch:async()=>({accepted:true,followup_id:input.id,delivery:"unconsumed",routing:{followup_id:input.id,kind:"steer",steer_text:"applied"}}),complete:async()=>""});
+ await expect(malformed.steer("run-1",input,true)).rejects.toThrow("followup_receipt_invalid");
+});
 test("malformed routed receipt cannot misidentify source or claim a deferred input was read", () => {
   expect(followupReceiptSchema.safeParse({status:"deferred",followupId:"a",route:{followup_id:"a",kind:"todo",todo_text:"B"}}).success).toBe(false);
   expect(followupReceiptSchema.safeParse({status:"accepted",followupId:"a",route:{followup_id:"b",kind:"steer",steer_text:"A"}}).success).toBe(false);
