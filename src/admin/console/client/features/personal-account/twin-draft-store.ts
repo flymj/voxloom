@@ -22,6 +22,7 @@ export interface TwinGroupDraft {
   selfTriggerEnabled: boolean;
   aliasOverride: string[] | null;
   defaultReceiver: boolean;
+  role: "observe" | "mention" | "keyword";
   instructions: string;
   monitorEnabled: boolean;
   monitorAction: "owner" | "group" | "prompt";
@@ -33,6 +34,9 @@ export interface TwinOpenInput {
   name: string;
   agentId: string;
   additionalInstructions: string;
+  enabled?: boolean;
+  revision?: number;
+  defaultAliases?: string[];
   groups?: TwinGroupDraft[];
 }
 
@@ -53,7 +57,7 @@ export type TwinGroupEdit = Partial<Omit<TwinGroupDraft, "id" | "name" | "revisi
 const emptyState = (input?: TwinOpenInput): TwinDraftState => {
   const config: TwinConfigDraft = {
     id: input?.twinId ?? "", ownerAccountId: input?.owner ?? "", name: input?.name ?? "",
-    agentId: input?.agentId ?? "", enabled: false, revision: 1, defaultAliases: [],
+    agentId: input?.agentId ?? "", enabled: input?.enabled ?? false, revision: input?.revision ?? 1, defaultAliases: structuredClone(input?.defaultAliases ?? []),
     additionalInstructions: input?.additionalInstructions ?? "",
   };
   const groups = structuredClone(input?.groups ?? []);
@@ -70,7 +74,8 @@ const groupLabels: Record<keyof Omit<TwinGroupDraft, "id" | "name" | "revision">
   hostExecutionAuthorized: "本地工作环境权限",
   selfTriggerEnabled: "本人消息",
   aliasOverride: "触发名",
-  defaultReceiver: "回复方式",
+  defaultReceiver: "默认接收分身",
+  role: "回复方式",
   instructions: "监测说明",
   monitorEnabled: "内容监测",
   monitorAction: "命中动作",
@@ -104,6 +109,7 @@ export function createTwinDraftStore() {
   return {
     open(input: TwinOpenInput): void { state = emptyState(input); suspended = null; },
     isOpenFor(owner: string, twinId: string): boolean { return state.owner === owner && state.twinId === twinId; },
+    hasSuspended(): boolean { return suspended !== null; },
     loadServer(input: TwinOpenInput): void {
       const preserve = dirtyItemLabels().length > 0;
       const next = emptyState(input);
@@ -133,6 +139,12 @@ export function createTwinDraftStore() {
     suspendForAgentNavigation(): string { suspended = structuredClone(state); return agentEditHash(state.config.agentId); },
     restoreSuspended(): void { if (suspended !== null) { state = suspended; suspended = null; } },
     clear(owner: string, twinId: string): void { if (state.owner === owner && state.twinId === twinId) state = emptyState(); },
+    dispose(owner: string, twinId: string): void {
+      if (state.owner === owner && state.twinId === twinId && suspended === null) {
+        state = emptyState();
+        sharedDrafts.delete(`${owner}\u0000${twinId}`);
+      }
+    },
     snapshot(): Readonly<TwinDraftState> { return structuredClone(state); },
     dirtyGroups(): TwinGroupDraft[] { return structuredClone(dirtyGroups()); },
     dirtyItems(): string[] { return dirtyItemLabels(); },

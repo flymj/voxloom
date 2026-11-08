@@ -198,6 +198,43 @@
 .digital-twin-page .twin-inline-note { font-size: 10px; color: var(--muted); }
 .digital-twin-page .twin-group-choice[hidden] { display: none; }
 
+/* Unified instance workbench: sidebar + one scrollable editor and a single save bar. */
+.digital-twin-page.twin-instance-workbench .twin-workbench { grid-template-columns: 200px minmax(0,1fr); height: min(720px,calc(100dvh - 230px)); }
+.digital-twin-page.twin-instance-workbench .twin-sidebar { overflow: auto; }
+.digital-twin-page.twin-instance-workbench .twin-editor { overflow: auto; }
+.digital-twin-page.twin-instance-workbench .twin-group-list { flex: 0 1 auto; }
+.twin-instance-workbench .twin-agent-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.twin-instance-workbench .twin-agent-row > .field { display: grid; grid-template-columns: 120px minmax(0,1fr); align-items: center; gap: 10px; margin: 0; min-width: 0; flex: 1 1 260px; }
+.twin-instance-workbench .twin-agent-row > .field .field-label { margin: 0; font-size: 12px; }
+.twin-instance-workbench .twin-agent-row .button { flex: 0 0 auto; }
+.twin-instance-workbench .twin-basic-settings { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px 16px; border-bottom: 1px solid var(--line); }
+.twin-instance-workbench .twin-basic-settings h2 { margin: 0; font-size: 14px; }
+.twin-instance-workbench .twin-basic-settings h3 { margin: 6px 0 0; font-size: 12px; font-weight: 600; }
+.twin-instance-workbench .twin-basic-settings > .field { display: grid; grid-template-columns: 120px minmax(0,1fr); align-items: center; gap: 10px; margin: 0; min-width: 0; }
+.twin-instance-workbench .twin-basic-settings > .field .field-label { margin: 0; font-size: 12px; }
+.twin-instance-workbench .twin-basic-settings input:not([type=checkbox]), .twin-instance-workbench .twin-basic-settings select { min-height: 32px; padding: 5px 8px; min-width: 0; }
+.twin-instance-workbench .twin-basic-settings textarea { width: 100%; min-height: 110px; resize: vertical; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--ink); font: 12px/1.6 var(--body); }
+.twin-instance-workbench .twin-basic-settings textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.twin-instance-workbench .twin-basic-settings > .hint { margin: 0; }
+.twin-instance-workbench .twin-group-editor { display: flex; flex-direction: column; gap: 12px; padding: 14px 16px; }
+.twin-instance-workbench .twin-group-editor > h2 { margin: 0; font-size: 15px; }
+.twin-instance-workbench .twin-group-editor > .hint { margin: 0; }
+.twin-instance-workbench .twin-telemetry, .twin-instance-workbench .twin-sharing, .twin-instance-workbench .twin-history { padding: 14px 16px; }
+.twin-instance-workbench .twin-telemetry-table { width: 100%; }
+.twin-instance-workbench .twin-savebar { position: sticky; bottom: 0; z-index: 3; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 12px; padding: 10px 16px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); box-shadow: 0 -6px 18px rgb(15 23 42 / 6%); }
+.twin-instance-workbench .twin-savebar > .hint { margin: 0; font-size: 11px; }
+.twin-instance-workbench .twin-savebar #twin-save-summary { flex: 1 1 220px; color: var(--ink); }
+.twin-instance-workbench .twin-savebar #twin-save-button { flex: 0 0 auto; margin-left: auto; }
+@media(max-width:720px){
+  .digital-twin-page.twin-instance-workbench .twin-workbench { grid-template-columns: minmax(0,1fr); height: auto; min-height: 0; }
+  .digital-twin-page.twin-instance-workbench .twin-sidebar { max-height: 260px; }
+  .digital-twin-page.twin-instance-workbench .twin-editor { min-height: 0; overflow: visible; }
+  .twin-instance-workbench .twin-basic-settings, .twin-instance-workbench .twin-group-editor, .twin-instance-workbench .twin-telemetry, .twin-instance-workbench .twin-sharing, .twin-instance-workbench .twin-history { padding: 12px; }
+  .twin-instance-workbench .twin-basic-settings > .field, .twin-instance-workbench .twin-agent-row > .field { grid-template-columns: minmax(0,1fr); }
+  .twin-instance-workbench .twin-savebar { border-radius: 6px; padding: 10px 12px; }
+  .twin-instance-workbench .twin-savebar #twin-save-button { margin-left: 0; width: 100%; }
+}
+
 .twin-draft{padding:10px 0;border-bottom:1px solid var(--border);display:flex;flex-wrap:wrap;align-items:start;gap:8px 12px}.twin-draft-summary{display:grid;grid-template-columns:minmax(120px,1fr) 100px 100px auto;align-items:center;gap:10px;flex:1;min-width:0}.twin-draft-summary strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.twin-draft-summary>span{font-size:12px;color:var(--muted)}.twin-draft-detail{flex-basis:100%;font-size:12px}.twin-draft-detail summary{cursor:pointer;width:fit-content}.twin-draft-detail p{white-space:pre-wrap;margin:8px 0;max-height:280px;overflow:auto}.twin-draft-summary button{padding:4px 8px;font-size:12px}@media(max-width:720px){.twin-draft-summary{grid-template-columns:minmax(80px,1fr) auto}.twin-draft-summary>span{font-size:11px}}
 
 /* Independent instances: summary, status cards and grouped actions. */

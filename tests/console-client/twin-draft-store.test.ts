@@ -12,7 +12,7 @@ test("Agent navigation restores exact twin and group drafts with itemized leave 
     groups: [{
       id: "g1", name: "研发群", revision: 1, enabled: true, replyMode: "approval",
       hostExecutionAuthorized: false, selfTriggerEnabled: false, aliasOverride: null,
-      defaultReceiver: true, instructions: "", monitorEnabled: false, monitorAction: "prompt",
+      defaultReceiver: true, role: "mention", instructions: "", monitorEnabled: false, monitorAction: "prompt",
     }],
   });
   store.editAdditionalInstructions("先给结论");

@@ -14,17 +14,18 @@ const workbenchGroup = (id: string, name: string) => ({
   share: { skills: [], plugins: [], mcp: [] },
 });
 async function workbenchHarness(overrides: { boundAgentMissing?: boolean; groupCount?: number; failure?: string } = {}) {
-  const groups = [workbenchGroup(workbenchGroupOne, "研发群"), ...(overrides.groupCount === 2 ? [workbenchGroup(workbenchGroupTwo, "运营群")] : [])];
+  let currentGroups = [workbenchGroup(workbenchGroupOne, "研发群"), ...(overrides.groupCount === 2 ? [workbenchGroup(workbenchGroupTwo, "运营群")] : [])];
   const instance = {
     id: workbenchId, name: "工作助手", agentId: "agent", enabled: false, revision: 1,
-    defaultAliases: [], archivedAt: null, bindingCount: groups.length, state: "ready",
+    defaultAliases: [], archivedAt: null, bindingCount: currentGroups.length, state: "ready",
     observer: { organizationId: "org", subjectId: "self", generation: 1 }, additionalInstructions: "",
   };
+  let currentInstance = { ...instance };
   let saved = false;
   return featureHarness("./features/personal-account/twin-instance-workbench.ts", "createTwinInstanceWorkbench", async (path, options) => {
     if (path === "/api/auth/v1/agents") return overrides.boundAgentMissing ? [] : [{ agentId: "agent", ownerAccountId: "user_test", name: "工作助手", kind: "local" }];
-    if (path === `${workbenchBase}/config`) { if (overrides.failure === "refresh-failed" && saved) throw Error("read after save failed"); return instance; }
-    if (path === `${workbenchBase}/groups`) return groups;
+    if (path === `${workbenchBase}/config`) { if (overrides.failure === "refresh-failed" && saved) throw Error("read after save failed"); return currentInstance; }
+    if (path === `${workbenchBase}/groups`) return currentGroups;
     if (path === `${workbenchBase}/drafts`) return [];
     if (path === `${workbenchBase}/status`) return { state: "ready", reason: null, coverage: null, history: [], resourceIssues: [], transportScope: "account" };
     if (path === "/api/auth/v1/plugins") return [];
@@ -33,7 +34,11 @@ async function workbenchHarness(overrides: { boundAgentMissing?: boolean; groupC
       if (overrides.failure === "unknown-save") throw new ApiError(0, "unavailable", "transport closed before acknowledgement");
       saved = true;
       const { groups: groupPatches, ...instancePatch } = options.body;
-      return { instance: { ...instance, ...instancePatch, revision: instance.revision + 1 }, groups: groupPatches.map((patch: any) => ({ ...groups.find(group => group.id === patch.id)!, ...patch, revision: patch.expectedRevision + 1 })) };
+      currentInstance = { ...currentInstance, ...instancePatch, revision: currentInstance.revision + 1 };
+      const savedGroups = groupPatches.map((patch: any) => ({ ...currentGroups.find(group => group.id === patch.id)!, ...patch, revision: patch.expectedRevision + 1 }));
+      const savedById = new Map<string, any>(savedGroups.map((group: any) => [group.id as string, group]));
+      currentGroups = currentGroups.map(group => savedById.get(group.id) ?? group);
+      return { instance: currentInstance, groups: savedGroups };
     }
     throw Error(path);
   }, false, [workbenchId]);
@@ -63,6 +68,33 @@ test("an unavailable bound Agent keeps other drafts and offers a replacement", a
   await h.page.refresh(); await flush();
   expect(h.page.node.textContent).toContain("当前绑定的 Agent 不可用（可能已删除或不再属于当前账号）。请重新选择；其他修改已保留。");
   expect(h.page.node.textContent).not.toContain("无法读取此 Agent");
+  h.dispose();
+});
+
+test("one click saves twin and all dirty groups and leaving names every changed item", async () => {
+  const h = await workbenchHarness({ groupCount: 2 });
+  await h.page.refresh(); await flush();
+  h.input("twin-additional-instructions", "先给结论");
+  h.input(`twin-monitor-instructions-${workbenchGroupOne}`, "关注发布事故");
+  h.byId(`twin-select-${workbenchGroupTwo}`).click();
+  h.input(`twin-mode-${workbenchGroupTwo}`, "automatic", "change");
+  h.byId(`twin-select-${workbenchGroupOne}`).click();
+  expect(h.page.node.textContent).toContain("3 项未保存");
+  h.button("保存全部修改").click(); await flush();
+  const saves = h.calls.filter(call => call.options?.method === "PUT" && call.path.endsWith("/configuration"));
+  expect(saves).toHaveLength(1);
+  expect(saves[0]!.options.body.additionalInstructions).toBe("先给结论");
+  expect(saves[0]!.options.body.groups).toHaveLength(2);
+  expect(h.page.node.textContent).toContain("已保存全部修改（共 3 项）。");
+  expect(h.page.node.textContent).not.toContain("保存群设置");
+
+  h.input(`twin-monitor-instructions-${workbenchGroupOne}`, "关注回归失败");
+  const leaving = h.page.beforeLeave();
+  await flush();
+  expect(h.document.body.textContent).toContain("放弃未保存的修改？");
+  expect(h.document.body.textContent).toContain("研发群：监测说明");
+  h.button("继续编辑").click();
+  expect(await leaving).toBe(false);
   h.dispose();
 });
 
