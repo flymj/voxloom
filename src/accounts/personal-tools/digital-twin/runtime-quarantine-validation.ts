@@ -92,13 +92,14 @@ function activeMatches(e:z.infer<typeof effects>,entries:RuntimeQuarantineEntry[
  const requests=new Map(entries.map(x=>[x.claim.requestId,x.claim])),seen=new Set<string>();
  return (e.quarantinedActive??[]).every(a=>{const claim=requests.get(a.taskId);if(!claim||seen.has(a.taskId))return false;let identity:unknown;try{identity=JSON.parse(a.identityJson);}catch{return false;}if(!identity||typeof identity!=='object'||(identity as Record<string,unknown>).ownerAccountId!==claim.userId)return false;seen.add(a.taskId);return a.rowHash===quarantineDigest({kind:'twin_active',row:{identity_json:a.identityJson,conversation_id:a.conversationId,message_id:a.messageId,sender_id:a.senderId,task_id:a.taskId}});});
 }
-function validPlan(p:RuntimeQuarantinePlan):boolean {
- return [26,35].includes(p.database.schema.version)&&(p.database.schema.version===26||(!(p.effects.scheduleDeliveries?.length)&&!(p.effects.scheduleNoAdmissions?.length)))&&p.targetSchema.version===38&&p.entries.every(e=>p.database.schema.version===26||e.claim.phase==='cleanup_pending')&&p.expiresAt>p.createdAt&&p.expiresAt-p.createdAt<=300_000&&p.targetSchema.version>p.database.schema.version
+function validPlanProjection(p:RuntimeQuarantinePlan):boolean {
+ return [26,35].includes(p.database.schema.version)&&(p.database.schema.version===26||(!(p.effects.scheduleDeliveries?.length)&&!(p.effects.scheduleNoAdmissions?.length)))&&p.entries.every(e=>p.database.schema.version===26||e.claim.phase==='cleanup_pending')&&p.expiresAt>p.createdAt&&p.expiresAt-p.createdAt<=300_000&&p.targetSchema.version>p.database.schema.version
   && (p.database.uuid===null?p.proposedUuid!==null:p.proposedUuid===null)
   && p.entries.length>=1&&p.entries.length<=500 && (p.database.schema.version!==35||p.entries.length!==3 || ((p.effects.quarantinedActive?.length??0)===0 && p.entries.every(e=>e.claim.processRef===null&&e.claim.connectionRef===null&&e.request.runtimeJsonHash===null&&e.request.runId===null&&e.request.revokedAt===null)))
   && p.database.canonicalPath.startsWith('/') && coherent(p.entries)&&p.entries.every(e=>e.request.revokedAt===null||e.request.revokedAt<=p.createdAt)
   &&closed(p.effects)&&activeMatches(p.effects,p.entries)&&scheduleEvidenceMatches(p.effects,p.entries);
 }
+function validPlan(p:RuntimeQuarantinePlan):boolean {return p.targetSchema.version===38&&validPlanProjection(p);}
 function sameFile(a:z.infer<typeof database>,b:z.infer<typeof database>):boolean {
  return a.canonicalPath===b.canonicalPath&&a.device===b.device&&a.inode===b.inode&&a.ownerUid===b.ownerUid;
 }
@@ -139,6 +140,23 @@ export function validateReceipt(input:unknown,current:unknown):RuntimeQuarantine
  if(!sameEntries(v.postEntries,c.openClaims))return no('members_mismatch');
  if(!closed(v.effects)||!closed(c.effects)||!activeMatches(v.effects,v.postEntries)||!activeMatches(c.effects,c.openClaims)||!scheduleEvidenceMatches(v.effects,v.postEntries,true)||!scheduleEvidenceMatches(c.effects,c.openClaims,true)||!same(normalizedScheduleEffects(p.effects),normalizedScheduleEffects(v.effects))||!same(normalizedScheduleEffects(v.effects).scheduleDeliveries??[],normalizedScheduleEffects(c.effects).scheduleDeliveries??[])||!same(v.effects.scheduleNoAdmissions??[],c.effects.scheduleNoAdmissions??[])||!same(v.effects.quarantinedActive??[],c.effects.quarantinedActive??[])||v.effects.digest!==c.effects.digest)return no('effects_mismatch');
  return {ok:true};
+}
+/** Audit-only parser for an already recorded target36 receipt. Its old boot,
+ * expiry and migration digest never grant a current maintenance/write permit. */
+export function readHistoricalQuarantineReceiptAudit(input:unknown):RuntimeQuarantineReceipt|null {
+ const parsed=receipt.safeParse(input);if(!parsed.success)return null;
+ const v=parsed.data,p=v.plan;
+ if(p.targetSchema.version!==36||!validPlanProjection(p)||!coherent(v.postEntries)||v.confirmedDigest!==quarantineDigest(p))return null;
+ if(v.confirmedAt<p.createdAt||v.appliedAt<v.confirmedAt||v.appliedAt>=p.expiresAt)return null;
+ if(!sameFile(p.database,v.postDatabase)||v.postDatabase.uuid!==(p.database.uuid??p.proposedUuid)||v.postDatabase.schema.version!==p.database.schema.version||v.postEntries.length!==p.entries.length)return null;
+ const before=new Map(p.entries.map(entry=>[entry.claim.ticket,entry]));
+ for(const post of v.postEntries){
+  const pre=before.get(post.claim.ticket);if(!pre||!same(pre.claim,post.claim)||!same(pre.slot,post.slot))return null;
+  const expected=pre.request.revokedAt===null?{...pre.request,revision:pre.request.revision+1,revokedAt:v.appliedAt}:pre.request;
+  if(!Number.isSafeInteger(expected.revision)||!same(expected,post.request))return null;
+ }
+ if(!closed(v.effects)||!activeMatches(v.effects,v.postEntries)||!scheduleEvidenceMatches(v.effects,v.postEntries,true)||!same(normalizedScheduleEffects(p.effects),normalizedScheduleEffects(v.effects)))return null;
+ return v;
 }
 export const validateQuarantinePlan=validatePlan;
 export const validateQuarantinedClaim=validateReceipt;
