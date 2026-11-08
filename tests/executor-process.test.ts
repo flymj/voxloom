@@ -58,7 +58,7 @@ function fakeLlm(script: Step[], accept: () => string, bySession?: SessionScript
       }
       if ((body.tools?.length ?? 0) === 0 && typeof confirmation?.followup_id === "string" && typeof confirmation?.message === "string") {
         log.retainedClassifications++;
-        const delta = { role: "assistant", content: JSON.stringify({ kind: "todo", todo_text: confirmation.message }) };
+        const delta = { role: "assistant", content: JSON.stringify({ followup_id: confirmation.followup_id, kind: "todo", todo_text: confirmation.message }) };
         if (body.stream === false) return Response.json({ id: "retained", object: "chat.completion", model: "m", choices: [{ index: 0, message: delta, finish_reason: "stop" }] });
         const event = { id: "retained", object: "chat.completion.chunk", model: "m", choices: [{ index: 0, delta, finish_reason: "stop" }] };
         return new Response(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
