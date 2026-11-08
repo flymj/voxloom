@@ -102,7 +102,58 @@ async function fixture(options: { call?: { actionId: string; arguments: Record<s
 
 const WRITE = { actionId: "dws.todo.self.create", arguments: { title: "Review WI-1" } };
 const toolResults = (f: { requests: llmGateway.ModelRequest[] }) =>
-  f.requests.findLast(request => request.purpose !== "completion_confirmation")!.messages.filter((m) => m.role === "tool").map((m) => String(m.content));
+  f.requests.findLast(request => request.purpose !== "completion_confirmation" && request.messages.some(m => m.role === "tool"))!.messages.filter((m) => m.role === "tool").map((m) => String(m.content));
+
+test("channel followups bind task owner and immutable source before same-run delivery", async () => {
+  const f = await fixture({ call: null });
+  const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const preparing = Promise.withResolvers<void>(), bindingReady = Promise.withResolvers<void>();
+  const calls: unknown[] = [], routed: unknown[] = [], recovered: string[] = [];
+  let observer: import("../src/runtime/runtime-host.ts").RuntimeRunOptions | undefined;
+  const runtime = {
+    run: async (input: {correlationId:string}, options?: import("../src/runtime/runtime-host.ts").RuntimeRunOptions) => {
+      observer = options; preparing.resolve(); await bindingReady.promise;
+      await options?.onStarted?.({runtimeSessionId:"s",runtimeRunId:"followup-owned-run"}); started.resolve(); await release.promise;
+      return {correlationId:input.correlationId,runtimeSessionId:"s",runtimeRunId:"followup-owned-run",status:"completed" as const,resultText:"done",errorText:""};
+    }, runStatus: async()=>"running", cancelCodingTask:async()=>{release.resolve();},
+    steerRun: async (id:string, input:import("../src/runtime/conversation-followups.ts").ConversationFollowup) => {
+      calls.push({id,input});
+      await observer?.onFollowupRouted?.({followup_id:input.id,kind:"todo",todo_text:input.text});
+      return {status:"accepted" as const,followupId:input.id};
+    },
+    classifyPausedFollowup: async (_id:string,input:import("../src/runtime/conversation-followups.ts").ConversationFollowup) => ({followup_id:input.id,kind:"todo" as const,todo_text:input.text}),
+    recoverFollowup: async (_id:string,input:import("../src/runtime/conversation-followups.ts").ConversationFollowup) => {
+      recovered.push(input.id); return {status:"accepted" as const,followupId:input.id,route:{followup_id:input.id,kind:"todo" as const,todo_text:input.text}};
+    },
+  };
+  const service = new PersonalToolsService({platformRoot:f.root,isUserEnabled:()=>true,
+    resolveAgent:()=>({revision:1,catalogRevision:1,actionIds:["a1.workitem.get"]}),
+    execution:{paths:f.paths,inProcessForTests:{runtime:async()=>runtime},driver:f.driver,loadAgent:(_p,ref)=>f.registry.getAgent(ref.agentId)}});
+  cleanups.push(()=>service.close());
+  try {
+    const task = await service.createTask(A,f.input()); const id = task.request.requestId;
+    const source = {id:"source-1",text:" 另外处理 B\n"};
+    await preparing.promise;
+    expect(await service.steerChannelTask(A,id,source)).toEqual({status:"retry",followupId:source.id});
+    expect(calls).toHaveLength(0);
+    bindingReady.resolve(); await started.promise;
+    await expect(service.steerChannelTask(B,id,source)).rejects.toBeDefined();
+    expect(calls).toHaveLength(0);
+    expect(await service.steerChannelTask(A,id,source,async route=>{routed.push(route);})).toEqual({status:"accepted",followupId:source.id});
+    expect(calls).toEqual([{id:"followup-owned-run",input:source}]);
+    expect(routed).toEqual([{followup_id:source.id,kind:"todo",todo_text:source.text}]);
+    await expect(service.steerChannelTask(A,id,{...source,text:"changed"})).rejects.toMatchObject({code:"CONFLICT"});
+    expect(calls).toHaveLength(1);
+    expect(await service.classifyPausedChannelFollowup(A,id,{id:"source-2",text:"C"})).toMatchObject({status:"accepted",route:{kind:"todo",todo_text:"C"}});
+    expect(calls).toHaveLength(1);
+    release.resolve();
+    for (let i=0;i<100 && !["completed","failed","cancelled"].includes((await service.task(A,id)).status);i++) await Bun.sleep(10);
+    // This stub never binds a durable Runtime assignment. Closure cannot falsely prove that its input was unconsumed.
+    await expect(service.steerChannelTask(A,id,source,async route=>{routed.push(route);})).rejects.toThrow("followup_receipt_unknown");
+    expect(recovered).toEqual([]);
+    expect(calls).toHaveLength(1);
+  } finally {bindingReady.resolve();release.resolve();}
+},60_000);
 const SECRET = /admissionRef|proofDigest|credential|vox-inprocess|runtimeAssignment|executionRunId|runtimeRunId/;
 
 test("read action: one run, completes, driver once; replay of the same admission submits nothing", async () => {

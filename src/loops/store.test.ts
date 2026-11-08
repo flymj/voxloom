@@ -3,6 +3,28 @@ import { Database } from "bun:sqlite";
 import { LoopStore } from "./store.ts";
 
 describe("durable loop store", () => {
+  test("retained steering binds exact Loop revision and immutable source across replay", () => {
+    const db = new Database(":memory:"), store = new LoopStore(db);
+    try {
+      const loop=store.start({conversationKey:"lane",agentId:"a",goal:"g",source:{},sessionKey:"s",requestId:"cycle",now:0});
+      store.wait(loop.loopId,1,{wakeAt:100,checkpoint:"x",summary:"x"},1); store.settle(loop.loopId,1,"cycle",2);
+      const sleeping=store.get(loop.loopId)!;
+      expect(store.lastCycleRequestId(loop.loopId)).toBe("cycle");
+      const claimed=store.claimDue(100_000)!;
+      store.deferAdmission(claimed.loopId,claimed.generation,claimed.requestId!,100_001);
+      expect(store.lastCycleRequestId(loop.loopId)).toBe("cycle");
+      const snapshot=store.get(loop.loopId)!;
+      expect(store.steerAndWakeExact(loop.loopId,sleeping.revision-1,"m","A",3)).toBeNull();
+      const accepted=store.steerAndWakeExact(loop.loopId,snapshot.revision,"m","A",100_002)!;
+      expect(accepted.revision).toBe(snapshot.revision+1);
+      expect(store.steerAndWakeExact(loop.loopId,snapshot.revision,"m","A",100_003)?.revision).toBe(accepted.revision);
+      expect(()=>store.steerAndWakeExact(loop.loopId,sleeping.revision,"m","changed",4)).toThrow();
+      store.control(loop.loopId,accepted.revision,"stop",5);
+      const replacement=store.createQueued({conversationKey:"lane",agentId:"a",goal:"new",source:{},sessionKey:"s",now:6});
+      expect(store.steerAndWakeExact(loop.loopId,accepted.revision,"new-message","B",7)).toBeNull();
+      expect(store.get(replacement.loopId)?.revision).toBe(1);
+    } finally {db.close();}
+  });
   test("hands the originating run off only after it settles, and persists a minimum wait", () => {
     const db = new Database(":memory:");
     const store = new LoopStore(db);

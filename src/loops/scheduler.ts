@@ -3,6 +3,9 @@ import { LoopStore, type LoopRecord } from "./store.ts";
 /** The port admits an ordinary channel task; terminal settlement belongs to the run owner. */
 export interface LoopAdmissionPort {
   authorize(loop:LoopRecord):Promise<boolean>;
+  /** Temporary lane occupancy is scheduling, never authority revocation. */
+  ready?(loop:LoopRecord):Promise<boolean>;
+  canClaimNow?(loop:LoopRecord):boolean;
   admit(loop:LoopRecord):Promise<void>;
 }
 export class LoopScheduler {
@@ -39,12 +42,24 @@ export class LoopScheduler {
         }
       }
       if (!this.store.ownsScheduler(this.#owner,now)) return false;
-      const loop=this.store.claimDue(now,this.#owner);if (!loop) return false;
+      let loop: LoopRecord | null = null;
+      const due = this.store.live().filter(row => row.status === "waiting" && row.nextWakeAt !== null && row.nextWakeAt <= now).sort((a,b) => a.nextWakeAt! - b.nextWakeAt! || a.loopId.localeCompare(b.loopId));
+      for (const candidate of due) {
+        try { if (this.port.ready && !await this.port.ready(candidate)) continue; } catch { continue; }
+        if (this.port.canClaimNow && !this.port.canClaimNow(candidate)) continue;
+        loop = this.store.claimDue(now,this.#owner,{loopId:candidate.loopId,revision:candidate.revision});
+        if (loop) break;
+      }
+      if (!loop) return false;
       try {
         if (!await this.port.authorize(loop)) { this.store.block(loop.loopId,loop.generation,loop.requestId!,"Execution authority revoked",now); return true; }
         if (!this.store.ownsScheduler(this.#owner,now)) return false;
         await this.port.admit(loop);
-      } catch {
+      } catch (error) {
+        if (error instanceof Error && error.message === "loop_yield_user_work") {
+          this.store.deferAdmission(loop.loopId,loop.generation,loop.requestId!,now);
+          return false;
+        }
         // Admission may have reached an executor; an unknown outcome must never be replayed automatically.
         try { this.store.block(loop.loopId,loop.generation,loop.requestId!,"Run admission requires reconciliation",now); } catch { /* control transition owns it */ }
       }

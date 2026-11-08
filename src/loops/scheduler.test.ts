@@ -3,6 +3,33 @@ import { Database } from "bun:sqlite";
 import { LoopStore } from "./store.ts";
 import { LoopScheduler } from "./scheduler.ts";
 
+test("queued user work defers its loop without revoking it or starving another lane", async () => {
+ const db = new Database(":memory:"), store = new LoopStore(db);
+ try {
+  const a = store.createQueued({conversationKey:"a",agentId:"a",goal:"g",source:{},sessionKey:"s",now:0});
+  const b = store.createQueued({conversationKey:"b",agentId:"a",goal:"g",source:{},sessionKey:"s",now:1});
+  let busy = true; const admitted: string[] = [];
+  const scheduler = new LoopScheduler(store, {authorize:async()=>true, ready:async loop=>loop.loopId !== a.loopId || !busy, admit:async loop=>{admitted.push(loop.loopId);} });
+  await scheduler.tick(2);
+  expect(admitted).toEqual([b.loopId]);
+  expect(store.get(a.loopId)).toMatchObject({status:"waiting",generation:0,requestId:null,lastError:null});
+  busy = false; await scheduler.tick(3);
+  expect(admitted).toEqual([b.loopId,a.loopId]);
+ } finally {db.close();}
+});
+test("arrivals during readiness await and before admission yield without blocking a Loop", async () => {
+ const db = new Database(":memory:"),store=new LoopStore(db);
+ try {
+  const loop=store.createQueued({conversationKey:"a",agentId:"a",goal:"g",source:{},sessionKey:"s",now:0});
+  let canClaim=false, admitted=0, yieldAdmission=true;
+  const scheduler=new LoopScheduler(store,{authorize:async()=>true,ready:async()=>true,canClaimNow:()=>canClaim,admit:async()=>{admitted++;if(yieldAdmission)throw new Error("loop_yield_user_work");}});
+  expect(await scheduler.tick(1)).toBe(false);expect(store.get(loop.loopId)?.generation).toBe(0);
+  canClaim=true;expect(await scheduler.tick(2)).toBe(false);
+  expect(store.get(loop.loopId)).toMatchObject({status:"waiting",requestId:null,lastError:null});
+  yieldAdmission=false;expect(await scheduler.tick(3)).toBe(true);expect(admitted).toBe(2);
+ } finally {db.close();}
+});
+
 test("idle ticks and busy heartbeats write only when the lease needs refreshing", async () => {
   const db = new Database(":memory:");
   try {

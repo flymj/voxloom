@@ -21,6 +21,10 @@ export class LoopStore {
   }
   private row(id: string): Row | null { return this.db.query<Row, [string]>("SELECT * FROM agent_loops WHERE loop_id=?").get(id); }
   get(id: string): LoopRecord | null { const row = this.row(id); return row ? record(row) : null; }
+  /** Trusted host context for classifying messages between completed cycles. */
+  lastCycleRequestId(id: string): string | null {
+    return this.db.query<{request_id:string},[string]>("SELECT request_id FROM agent_loop_cycles WHERE loop_id=? AND ended_at IS NOT NULL ORDER BY generation DESC LIMIT 1").get(id)?.request_id ?? null;
+  }
   private schedulerLease(): {owner:string;expires_at:number} | null {
     return this.db.query<{owner:string;expires_at:number},[]>("SELECT owner,expires_at FROM agent_loop_scheduler_lease WHERE singleton=1").get();
   }
@@ -101,14 +105,27 @@ export class LoopStore {
       return this.get(id)!;
     }).immediate();
   }
-  claimDue(now: number, schedulerOwner?: string): LoopRecord | null {
+  claimDue(now: number, schedulerOwner?: string, candidate?: {loopId:string;revision:number}): LoopRecord | null {
     return this.db.transaction(() => {
       if (schedulerOwner !== undefined && !this.ownsScheduler(schedulerOwner,now)) return null;
-      const row = this.db.query<Row, [number]>("SELECT * FROM agent_loops WHERE status='waiting' AND next_wake_at<=? ORDER BY next_wake_at LIMIT 1").get(now); if (!row) return null;
+      const row = candidate
+        ? this.db.query<Row, [number,string,number]>("SELECT * FROM agent_loops WHERE status='waiting' AND next_wake_at<=? AND loop_id=? AND revision=?").get(now,candidate.loopId,candidate.revision)
+        : this.db.query<Row, [number]>("SELECT * FROM agent_loops WHERE status='waiting' AND next_wake_at<=? ORDER BY next_wake_at LIMIT 1").get(now);
+      if (!row) return null;
       const requestId = randomUUID(), generation = row.generation + 1;
       this.db.query("UPDATE agent_loops SET status='running',generation=?,request_id=?,next_wake_at=NULL,revision=revision+1,updated_at=? WHERE loop_id=?").run(generation,requestId,now,row.loop_id);
       this.db.query("INSERT INTO agent_loop_cycles VALUES(?,?,?,?,NULL)").run(row.loop_id,generation,requestId,now);
       return this.get(row.loop_id)!;
+    }).immediate();
+  }
+  /** Only the host's explicit pre-admission yield may return a reserved cycle to waiting. */
+  deferAdmission(id:string,generation:number,requestId:string,now:number):void {
+    this.db.transaction(() => {
+      const row = this.row(id);
+      if (!row || row.status !== "running" || row.generation !== generation || row.request_id !== requestId || row.intent !== null) throw new Error("stale_cycle");
+      this.db.query("UPDATE agent_loops SET status='waiting',request_id=NULL,next_wake_at=?,revision=revision+1,updated_at=? WHERE loop_id=?").run(now,now,id);
+      // No task was submitted: this reservation cannot become retained Agent context.
+      this.db.query("DELETE FROM agent_loop_cycles WHERE loop_id=? AND generation=? AND request_id=? AND ended_at IS NULL").run(id,generation,requestId);
     }).immediate();
   }
   /** Called only after run status cannot be reconciled; never retries an uncertain write. */
@@ -154,6 +171,18 @@ export class LoopStore {
       if (!loop) return null;
       if (!this.steer(loop.loopId,messageId,text,now)) return this.get(loop.loopId);
       return this.control(loop.loopId,loop.revision,"wake",now);
+    }).immediate();
+  }
+  /** Classifier snapshots bind an exact sleeping Loop; a replacement or control change must not consume its source. */
+  steerAndWakeExact(id:string,revision:number,messageId:string,text:string,now:number):LoopRecord|null {
+    return this.db.transaction(() => {
+      const loop = this.get(id);
+      if (!loop) return null;
+      const prior = this.db.query<{text:string},[string,string]>("SELECT text FROM agent_loop_steering WHERE loop_id=? AND message_id=?").get(id,messageId);
+      if (prior) { if (prior.text !== text) throw new Error("steering_conflict"); return loop; }
+      if (loop.revision !== revision || loop.status !== "waiting") return null;
+      this.steer(id,messageId,text,now);
+      return this.control(id,revision,"wake",now);
     }).immediate();
   }
   steer(id: string, messageId: string, text: string, now: number): boolean {

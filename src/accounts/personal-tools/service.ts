@@ -60,7 +60,7 @@ import { resolveWebAccess, type InstallationWebAccess, type WebAccessResolution 
 import type { ExecutorLinkServer } from "../../executor/link-server.ts";
 import { AgentSkillStore } from "../../skills/agent-skill-store.ts";
 import { dispatchNeverReachedExecutor, dispatchCleanupOf } from "../../executor/link-server.ts";
-import type { GenericRunInput, RuntimeOutputEvent, RuntimeRunOptions, RuntimeRunResult } from "../../runtime/runtime-host.ts";
+import type { RuntimeHost, GenericRunInput, RuntimeOutputEvent, RuntimeRunOptions, RuntimeRunResult } from "../../runtime/runtime-host.ts";
 import { unavailablePersonalActionDriver, type PersonalActionDriver, type PersonalExecutionEvent } from "./action-driver.ts";
 import { reconcileInstructionBlocks } from "../../runtime/instruction-blocks.ts";
 import { enabledTextGuards, orderInstructionBlocks, type AgentTeam, type InstallationTextGuards } from "../../domain.ts";
@@ -152,16 +152,21 @@ import { DelegatedActionBroker, delegatedProof } from "./delegated-actions.ts";
 import { toolRouteStep } from "../../mcp/mount-server.ts";
 import type { McpConfirmationPort } from "../../mcp/mount-server.ts";
 import { McpApprovalError, McpApprovals, type McpApprovalView } from "./mcp-approvals.ts";
+import { conversationFollowupSchema, followupReceiptSchema, type ConversationFollowup, type FollowupReceipt, type FollowupRoute } from "../../runtime/conversation-followups.ts";
 
 /** The slice of RuntimeHost the service needs; the real host is started lazily by the console. */
 export interface PersonalRuntimePort {
   run(input: GenericRunInput, options?: RuntimeRunOptions): Promise<RuntimeRunResult>;
   runStatus(runtimeRunId: string): Promise<string>;
   cancelCodingTask(input: { runtimeRunId: string; operationId: string }): Promise<void>;
+  steerRun?: RuntimeHost["steerRun"];
+  recoverFollowup?: RuntimeHost["recoverFollowup"];
+  classifyPausedFollowup?: RuntimeHost["classifyPausedFollowup"];
+  classifyRetainedFollowup?: RuntimeHost["classifyRetainedFollowup"];
 }
 /** The parent end of the executor link, as far as the service needs it. */
 export type PersonalExecutorLink = Pick<ExecutorLinkServer,
-  "isLive" | "dispatchRun" | "resumeRun" | "runStatus" | "cancelRun" | "awaitRun" | "releaseRun"> & Partial<Pick<ExecutorLinkServer, "eventSupport" | "pluginSupport" | "probePluginSupport" | "seedWorkspace">>;
+  "isLive" | "dispatchRun" | "resumeRun" | "runStatus" | "cancelRun" | "awaitRun" | "releaseRun"> & Partial<Pick<ExecutorLinkServer, "eventSupport" | "pluginSupport" | "probePluginSupport" | "seedWorkspace" | "steerRun" | "classifyFollowup" | "classifyRetainedFollowup" | "recoverFollowup">>;
 /**
  * E6 seam. Resolves true only when the stored boundary verification report for THIS installation passed.
  * The default is false: until E6 supplies a verifier no installation is reported ready.
@@ -697,6 +702,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #runEventLog: RunEventLog;
   #twinHost: TwinHost | null = null;
   readonly #tracked = new Map<string, Tracked>();
+  readonly #followupCallbacks = new Map<string, Map<string, { digest: string; dispatched: boolean; routed?: (route: FollowupRoute) => Promise<void> }>>();
   readonly #byClient = new Map<string, Tracked>();
   /** Bounded record of final statuses of runs that ended in this process (oldest dropped first). */
   readonly #finals = new Map<string, { final: Final; result: PersonalTaskView["result"] }>();
@@ -1917,7 +1923,7 @@ export class PersonalToolsService implements PersonalHttpService {
     /** The group installation the task came from (trusted coordinator only); enables that installation's skill grants. */
     installation?: { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" };
     /** The ledger intake's correlation id (one per inbound message); recorded on the new task's source. */
-    correlationId?: string; scheduleOrigin?: ScheduleOrigin; loopRequestId?: string }): Promise<PersonalTaskView> {
+    correlationId?: string; scheduleOrigin?: ScheduleOrigin; loopRequestId?: string; requestId?: string }): Promise<PersonalTaskView> {
     if (input.source.provider !== "dingtalk" && input.source.provider !== "workbench" && !(input.source.provider === "routine" && input.scheduleOrigin)) fail("INVALID_INPUT");
     if (input.correlationId !== undefined && !CORRELATION_ID.test(input.correlationId)) fail("INVALID_INPUT");
     let delegation: TaskDelegation | undefined;
@@ -1943,7 +1949,7 @@ export class PersonalToolsService implements PersonalHttpService {
         ...(delegation !== undefined || input.requester === undefined ? {} : { requester: input.requester }),
         ...(input.installation === undefined || (input.source.provider !== "dingtalk" && !input.scheduleOrigin) ? {} : { installation: input.installation }),
         ...(input.correlationId === undefined ? {} : { correlationId: input.correlationId }),
-        ...(input.loopRequestId === undefined ? {} : { requestId: input.loopRequestId }),
+        ...(input.requestId === undefined && input.loopRequestId === undefined ? {} : { requestId: input.requestId ?? input.loopRequestId }),
       });
   }
 
@@ -2869,6 +2875,7 @@ export class PersonalToolsService implements PersonalHttpService {
       tracked.runtimeRunId ??= runtimeRunId; // A resumed run must keep its id; a different one is refused by the hook.
       if (this.#revoked(tracked)) await this.#cancelRun(tracked);
     }, onOutput: async (event) => { this.#pushOutput(tracked, event); await this.#drainProducer(tracked); },
+      onFollowupRouted: route => this.#routeFollowup(tracked.requestId, route),
       onEvent: (event) => { this.#noteSteps(tracked, tracked.projector.push(event)); this.#pushEnvelope(tracked, event); void this.#drainProducer(tracked); } });
     execution.settledParked = result.waitingForInput === true && result.runtimeRunId === tracked.runtimeRunId;
     if(!result.waitingForInput && ["completed","failed","cancelled","partial","timeout"].includes(result.status)){tracked.runtimeClosureProven=true;this.#fenceTracked(tracked);}
@@ -3390,6 +3397,7 @@ export class PersonalToolsService implements PersonalHttpService {
         // What the executor reports for this run lands on the task's trace; nothing else reads it.
         trace: (steps) => { if (!this.#shutdownStarted) this.#noteSteps(tracked, steps); },
         events: (batch) => this.#trackCallback(() => this.#acceptExecutorEvents(tracked, batch)),
+        followupRouted: route => this.#routeFollowup(tracked.requestId, route),
         input: wire,
         workspace: this.#workspaceForRequest(tracked, request),
         // Only a live bridge earns agent-facing native CLI prose; otherwise the executor advertises nothing.
@@ -4324,6 +4332,109 @@ export class PersonalToolsService implements PersonalHttpService {
       // replyTask clears the wait synchronously, fencing concurrent clicks before any resume awaits.
       return this.replyTask(userId, taskId, request.revision, interaction.choices[choiceIndex]!);
     });
+  }
+
+  async #routeFollowup(requestId: string, route: FollowupRoute): Promise<void> {
+    const binding = this.#followupCallbacks.get(requestId)?.get(route.followup_id);
+    if (!binding?.routed) throw new Error("followup_unbound");
+    // Keep the binding for replay: durable callbacks are idempotent and may be retried after a lost response.
+    await binding.routed(route);
+  }
+
+  /** Host-only channel ingress. Ownership is checked before even registering a callback. */
+  async steerChannelTask(userId: string, taskId: string, raw: ConversationFollowup, onRouted?: (route: FollowupRoute) => Promise<void>): Promise<FollowupReceipt> {
+    return this.#channelFollowup(userId, taskId, raw, false, false, onRouted);
+  }
+
+  /** Read-only classification never answers a question or approves/resumes an execution. */
+  async classifyPausedChannelFollowup(userId: string, taskId: string, raw: ConversationFollowup): Promise<FollowupReceipt> {
+    return this.#channelFollowup(userId, taskId, raw, true, false);
+  }
+
+  async classifyRetainedChannelFollowup(userId: string, taskId: string, raw: ConversationFollowup): Promise<FollowupReceipt> {
+    const request = guarded(() => this.#store.authoritativeRequest(userId, taskId));
+    if (!this.#isUserEnabled(userId)) fail("CONFLICT");
+    const followup = conversationFollowupSchema.parse(raw);
+    const tracked = this.#tracked.get(taskId);
+    const runId = tracked?.runtimeRunId ?? request.runtimeAssignment?.runtimeRunId;
+    if (!runId) throw new Error("followup_context_unavailable");
+    let receipt: FollowupReceipt;
+    if (this.#inProcess) {
+      const runtime = tracked?.ownerRuntime ?? await this.#inProcess.runtime();
+      if (!runtime.classifyRetainedFollowup) return {status:"unsupported",followupId:followup.id};
+      receipt = {status:"accepted",followupId:followup.id,route:await runtime.classifyRetainedFollowup(runId,followup)};
+    } else {
+      const target = tracked?.target ?? this.#target(userId);
+      const link = tracked?.ownerLink ?? (target && target !== "required" ? target.link() : null);
+      if (!link?.classifyRetainedFollowup) return {status:"unsupported",followupId:followup.id};
+      receipt = await link.classifyRetainedFollowup(runId,followup);
+    }
+    return followupReceiptSchema.parse(receipt);
+  }
+
+  /** Recover only an existing durable Runtime receipt; never replay uncertain work as new input. */
+  async recoverChannelFollowup(userId: string, taskId: string, raw: ConversationFollowup, onRouted?: (route: FollowupRoute) => Promise<void>): Promise<FollowupReceipt> {
+    return this.#channelFollowup(userId, taskId, raw, false, true, onRouted);
+  }
+
+  async #channelFollowup(userId: string, taskId: string, raw: ConversationFollowup, paused: boolean, recover: boolean, onRouted?: (route: FollowupRoute) => Promise<void>): Promise<FollowupReceipt> {
+    const request = guarded(() => this.#store.authoritativeRequest(userId, taskId));
+    const followup = conversationFollowupSchema.parse(raw);
+    const tracked = this.#tracked.get(taskId);
+    if (!recover && (request.revokedAt !== null || !this.#isUserEnabled(userId))) fail("CONFLICT");
+    let bindings = this.#followupCallbacks.get(taskId);
+    if (!bindings) { bindings = new Map(); this.#followupCallbacks.set(taskId, bindings); }
+    const digest = createHash("sha256").update(JSON.stringify(followup)).digest("hex");
+    const previous = bindings.get(followup.id);
+    if (previous && previous.digest !== digest) fail("CONFLICT");
+    const callback = onRouted ?? previous?.routed;
+    const binding = { digest, dispatched: previous?.dispatched ?? false, ...(callback ? { routed: callback } : {}) };
+    bindings.set(followup.id, binding);
+    const unsupported = (): FollowupReceipt => ({ status: "unsupported", followupId: followup.id });
+    let receipt: FollowupReceipt;
+    if (recover) {
+      const runId = tracked?.runtimeRunId ?? request.runtimeAssignment?.runtimeRunId;
+      if (!runId) throw new Error("followup_receipt_unknown");
+      if (this.#inProcess) {
+        const runtime = tracked?.ownerRuntime ?? await this.#inProcess.runtime();
+        if (!runtime.recoverFollowup) return unsupported();
+        receipt = await runtime.recoverFollowup(runId, followup);
+      } else {
+        // Recovery is read-only even if executor configuration changed since admission.
+        const target = tracked?.target ?? this.#target(userId);
+        const link = tracked?.ownerLink ?? (target && target !== "required" ? target.link() : null);
+        if (!link?.recoverFollowup) return unsupported();
+        receipt = await link.recoverFollowup(runId, followup);
+      }
+    } else {
+      if (!tracked || tracked.retired || tracked.final !== null) {
+        // A prior call may have reached Runtime before its response was lost. Task closure is not a non-consumption receipt.
+        if (previous?.dispatched) return this.#channelFollowup(userId, taskId, followup, false, true, onRouted);
+        return { status: "deferred", followupId: followup.id };
+      }
+      // Dispatch preparation is not proof of non-consumption; caller retains the source for a later retry.
+      if (!tracked.runtimeRunId) return { status: "retry", followupId: followup.id };
+      if (tracked.ownerRuntime) {
+        if (paused) {
+          if (!tracked.ownerRuntime.classifyPausedFollowup) return unsupported();
+          receipt = { status: "accepted", followupId: followup.id, route: await tracked.ownerRuntime.classifyPausedFollowup(tracked.runtimeRunId, followup) };
+        } else {
+          if (!tracked.ownerRuntime.steerRun) return unsupported();
+          binding.dispatched = true;
+          receipt = await tracked.ownerRuntime.steerRun(tracked.runtimeRunId, followup);
+        }
+      } else {
+        const link = tracked.ownerLink;
+        const method = paused ? link?.classifyFollowup : link?.steerRun;
+        if (!method || !link || !tracked.runRef) return unsupported();
+        if (!paused) binding.dispatched = true;
+        receipt = await method.call(link, tracked.runRef, followup);
+      }
+    }
+    receipt = followupReceiptSchema.parse(receipt);
+    if (receipt.followupId !== followup.id) throw new Error("followup_receipt_invalid");
+    if (!paused && receipt.route && onRouted) await this.#routeFollowup(taskId, receipt.route);
+    return receipt;
   }
 
   /** A channel message answering the question the task is parked on: reads the current revision itself, then replies as the owner. */
