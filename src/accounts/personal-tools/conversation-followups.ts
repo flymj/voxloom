@@ -1,0 +1,300 @@
+import { Database } from "bun:sqlite";
+import { createHash, randomUUID } from "node:crypto";
+import { closeSync, constants, lstatSync, mkdirSync, openSync } from "node:fs";
+import { dirname } from "node:path";
+import { z } from "zod";
+import type { RuntimeFileAttachment, RuntimeImageAttachment } from "../../intake/intake-model.ts";
+import type { RunAuthority, RunRequester } from "../run-authority.ts";
+import type { IntakeView } from "./channel-ledger.ts";
+import type { TaskDelegation } from "./team-snapshot.ts";
+import { taskFilesSchema } from "./task-files.ts";
+import { taskImagesSchema } from "./task-images.ts";
+
+export type ConversationFollowupErrorCode = "INVALID_INPUT" | "CONFLICT" | "NOT_FOUND" | "UNSAFE_STORAGE";
+export class ConversationFollowupError extends Error {
+  constructor(readonly code: ConversationFollowupErrorCode) {
+    super(`conversation_followup_${code.toLowerCase()}`);
+    this.name = "ConversationFollowupError";
+  }
+}
+function fail(code: ConversationFollowupErrorCode): never { throw new ConversationFollowupError(code); }
+const bounded = (bytes: number) => z.string().min(1).refine(value => Buffer.byteLength(value) <= bytes && !value.includes("\0"));
+const identifier = bounded(4096);
+const text = z.string().refine(value => Buffer.byteLength(value) <= 64 * 1024 && !value.includes("\0"));
+const routingText = text.refine(value => value.trim().length > 0);
+const payloadSchema = z.object({ text, images: taskImagesSchema.optional(), files: taskFilesSchema.optional() }).strict()
+  .refine(value => value.text.trim().length > 0 || !!value.images?.length || !!value.files?.length);
+const receiveSchema = z.object({
+  laneKey: identifier, sourceId: identifier, intakeId: identifier, targetRequestId: identifier.nullable(), payload: payloadSchema,
+}).strict();
+const routeSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("steer"), steerText: routingText }).strict(),
+  z.object({ kind: z.literal("todo"), todoText: routingText }).strict(),
+  z.object({ kind: z.literal("mixed"), steerText: routingText, todoText: routingText }).strict(),
+  z.object({ kind: z.literal("clarify") }).strict(),
+]);
+function parse<T>(schema: z.ZodType<T, z.ZodTypeDef, unknown>, value: unknown): T {
+  const result = schema.safeParse(value);
+  if (!result.success) fail("INVALID_INPUT");
+  return result.data;
+}
+
+export interface ConversationFollowupPayload {
+  readonly text: string;
+  readonly images?: readonly Readonly<RuntimeImageAttachment>[];
+  readonly files?: readonly Readonly<RuntimeFileAttachment>[];
+}
+export interface ReceiveConversationFollowup {
+  readonly laneKey: string;
+  readonly sourceId: string;
+  readonly intakeId: string;
+  /** Null means the previous run has already entered final delivery or the lane is idle. */
+  readonly targetRequestId: string | null;
+  readonly payload: ConversationFollowupPayload;
+}
+export type ConversationFollowupRoute =
+  | { readonly kind: "steer"; readonly steerText: string }
+  | { readonly kind: "todo"; readonly todoText: string }
+  | { readonly kind: "mixed"; readonly steerText: string; readonly todoText: string }
+  | { readonly kind: "clarify" };
+export interface ConversationFollowupRow {
+  readonly id: string;
+  /** Monotonically increasing across all lanes; lane FIFO is this arrival order. */
+  readonly sequence: number;
+  readonly laneKey: string;
+  readonly sourceId: string;
+  readonly intakeId: string;
+  readonly originalTargetRequestId: string | null;
+  readonly targetRequestId: string | null;
+  readonly payload: ConversationFollowupPayload;
+  readonly deliveryState: "received" | "sent";
+  readonly disposition: ConversationFollowupRoute["kind"] | null;
+  readonly steerText: string | null;
+  readonly todoText: string | null;
+  /** Persisted before admission. Recovery must retry admission with this same request ID. */
+  readonly admittedRequestId: string | null;
+  readonly receivedAt: number;
+  readonly sentAt: number | null;
+  readonly routedAt: number | null;
+  /** Terminal child task evidence, distinct from the routing/consumption of a steer. */
+  readonly completedAt: number | null;
+}
+export type ConversationLaneIntake = Pick<IntakeView,
+  "provider" | "hostAccountId" | "connectionScope" | "connectionId" | "installationId" | "conversationId" | "conversationKind" |
+  "sender" | "agentOwnerId" | "agentId" | "capabilitySource">;
+export type ConversationLaneAuthority = RunAuthority & { delegation?: TaskDelegation };
+
+function senderKey(sender: IntakeView["sender"]): unknown[] {
+  return [parse(identifier, sender.clientId), parse(z.string().refine(value => Buffer.byteLength(value) <= 4096 && !value.includes("\0")), sender.corpId), parse(z.enum(["staff", "open", "account"]), sender.subjectKind), parse(identifier, sender.subjectId)];
+}
+function requesterKey(requester: RunRequester): unknown[] {
+  switch (requester.kind) {
+    case "account": return [requester.kind, parse(identifier, requester.accountId)];
+    case "channel_member": return [requester.kind, senderKey(requester.sender), parse(identifier.nullable(), requester.accountId)];
+    case "twin_member": return [requester.kind, parse(identifier, requester.organizationId), parse(identifier, requester.openDingTalkId), parse(identifier.nullable(), requester.accountId)];
+    case "a2a_key": return [requester.kind, parse(identifier, requester.tokenId)];
+    case "schedule": return [requester.kind, parse(identifier, requester.scheduleId)];
+    case "parent_task": return [requester.kind, parse(identifier, requester.requestId)];
+    default: return fail("INVALID_INPUT");
+  }
+}
+const pluginSet = (values: string[]) => [...new Set(parse(z.array(bounded(128)).max(64), values))].sort();
+/** Host-only derivation from authenticated intake and resolved authority. Never use a model-supplied lane. */
+export function conversationLaneKey(intake: ConversationLaneIntake, authority: ConversationLaneAuthority): string {
+  if (!intake || !authority?.principal || !authority.requester) fail("INVALID_INPUT");
+  const principal = authority.principal;
+  const principalKey = principal.kind === "account" ? [principal.kind, parse(identifier, principal.accountId)]
+    : principal.kind === "host" ? [principal.kind, parse(identifier, principal.hostAccountId)] : fail("INVALID_INPUT");
+  const source = intake.capabilitySource;
+  const sourceKey = source == null ? null : [parse(identifier, source.accountId), pluginSet(source.pluginIds), parse(z.number().int().nonnegative(), source.bindingEpoch)];
+  const delegation = authority.delegation;
+  const delegationKey = delegation === undefined ? null : [parse(z.literal("account_share"), delegation.kind),
+    parse(identifier, delegation.installationId), delegation.shareRevision === undefined ? null : parse(z.number().int().positive(), delegation.shareRevision),
+    pluginSet(delegation.pluginIds), parse(z.enum(["staff", "open", "account"]), delegation.requester.subjectKind), parse(identifier, delegation.requester.subjectId)];
+  const identity = ["conversation-lane-v1", parse(z.enum(["dingtalk", "workbench"]), intake.provider),
+    ...[intake.hostAccountId, intake.connectionScope, intake.connectionId, intake.installationId, intake.conversationId].map(value => parse(identifier, value)),
+    parse(z.enum(["direct", "group"]), intake.conversationKind), senderKey(intake.sender),
+    parse(identifier, intake.agentOwnerId), parse(identifier, intake.agentId), principalKey, requesterKey(authority.requester), sourceKey, delegationKey];
+  return `conversation-lane:v1:${createHash("sha256").update(JSON.stringify(identity)).digest("hex")}`;
+}
+
+interface SqlRow {
+  sequence: number; id: string; lane_key: string; source_id: string; intake_id: string; original_target_request_id: string | null;
+  target_request_id: string | null; payload_json: string; delivery_state: "received" | "sent";
+  disposition: ConversationFollowupRoute["kind"] | null; steer_text: string | null; todo_text: string | null;
+  admitted_request_id: string | null; received_at: number; sent_at: number | null; routed_at: number | null; completed_at: number | null;
+}
+function freezePayload(payload: ConversationFollowupPayload): ConversationFollowupPayload {
+  if (payload.images) { for (const image of payload.images) Object.freeze(image); Object.freeze(payload.images); }
+  if (payload.files) { for (const file of payload.files) Object.freeze(file); Object.freeze(payload.files); }
+  return Object.freeze(payload);
+}
+function view(row: SqlRow): ConversationFollowupRow {
+  return Object.freeze({ id: row.id, sequence: row.sequence, laneKey: row.lane_key, sourceId: row.source_id, intakeId: row.intake_id,
+    originalTargetRequestId: row.original_target_request_id, targetRequestId: row.target_request_id,
+    payload: freezePayload(JSON.parse(row.payload_json) as ConversationFollowupPayload), deliveryState: row.delivery_state,
+    disposition: row.disposition, steerText: row.steer_text, todoText: row.todo_text, admittedRequestId: row.admitted_request_id,
+    receivedAt: row.received_at, sentAt: row.sent_at, routedAt: row.routed_at, completedAt: row.completed_at });
+}
+function privatePath(path: string, directory: boolean): void {
+  const stat = lstatSync(path);
+  if (stat.isSymbolicLink() || !(directory ? stat.isDirectory() : stat.isFile()) || (!directory && stat.nlink !== 1) ||
+      (stat.mode & 0o077) !== 0 || (process.getuid && stat.uid !== process.getuid())) fail("UNSAFE_STORAGE");
+}
+const TODO_ELIGIBLE = "admitted_request_id IS NULL AND (disposition IN ('todo','mixed') OR (target_request_id IS NULL AND (disposition IS NULL OR disposition='clarify')))";
+/** Private host ledger. Call open(join(platformRoot, 'control', 'conversation-followups.sqlite')). */
+export class ConversationFollowupStore {
+  private constructor(readonly path: string, private readonly db: Database) {}
+  static open(path: string): ConversationFollowupStore {
+    parse(identifier, path);
+    if (path === ":memory:") fail("INVALID_INPUT");
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    privatePath(dirname(path), true);
+    for (const suffix of ["", "-journal", "-wal", "-shm"]) {
+      try { privatePath(path + suffix, false); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    }
+    try { closeSync(openSync(path, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600)); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+    privatePath(path, false);
+    const db = new Database(path, { strict: true, create: true });
+    try {
+      db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;");
+      db.transaction(() => {
+        const version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? 0;
+        if (version !== 0 && version !== 1) fail("CONFLICT");
+        db.exec(`CREATE TABLE IF NOT EXISTS conversation_followups (
+          sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, lane_key TEXT NOT NULL, source_id TEXT NOT NULL,
+          intake_id TEXT NOT NULL, original_target_request_id TEXT, target_request_id TEXT, payload_json TEXT NOT NULL,
+          delivery_state TEXT NOT NULL DEFAULT 'received' CHECK(delivery_state IN ('received','sent')),
+          disposition TEXT CHECK(disposition IN ('steer','todo','mixed','clarify')), steer_text TEXT, todo_text TEXT,
+          admitted_request_id TEXT UNIQUE, received_at INTEGER NOT NULL, sent_at INTEGER, routed_at INTEGER, completed_at INTEGER,
+          UNIQUE(lane_key, source_id)
+        );
+        CREATE INDEX IF NOT EXISTS conversation_followups_lane ON conversation_followups(lane_key, sequence);
+        CREATE INDEX IF NOT EXISTS conversation_followups_target ON conversation_followups(target_request_id);
+        CREATE TABLE IF NOT EXISTS released_followup_targets (request_id TEXT PRIMARY KEY);
+        PRAGMA user_version=1;`);
+      }).immediate();
+      return new ConversationFollowupStore(path, db);
+    } catch (error) { db.close(); throw error; }
+  }
+  close(): void { this.db.close(); }
+  private raw(id: string): SqlRow {
+    parse(identifier, id);
+    const row = this.db.query<SqlRow, [string]>("SELECT * FROM conversation_followups WHERE id=?").get(id);
+    if (!row) fail("NOT_FOUND");
+    return row;
+  }
+  private released(requestId: string): boolean {
+    return !!this.db.query("SELECT 1 FROM released_followup_targets WHERE request_id=?").get(requestId);
+  }
+  private rows(sql: string, value: string): readonly ConversationFollowupRow[] {
+    parse(identifier, value);
+    return Object.freeze(this.db.query<SqlRow, [string]>(sql).all(value).map(view));
+  }
+  get(id: string, laneKey: string): ConversationFollowupRow | null {
+    parse(identifier, id); parse(identifier, laneKey);
+    const row = this.db.query<SqlRow, [string, string]>("SELECT * FROM conversation_followups WHERE id=? AND lane_key=?").get(id, laneKey);
+    return row ? view(row) : null;
+  }
+  findBySource(laneKey: string, sourceId: string): ConversationFollowupRow | null {
+    parse(identifier, laneKey); parse(identifier, sourceId);
+    const row = this.db.query<SqlRow, [string, string]>("SELECT * FROM conversation_followups WHERE lane_key=? AND source_id=?").get(laneKey, sourceId);
+    return row ? view(row) : null;
+  }
+  receive(input: ReceiveConversationFollowup): ConversationFollowupRow {
+    const received = parse(receiveSchema, input);
+    const payload = JSON.stringify(received.payload);
+    return this.db.transaction(() => {
+      const existing = this.findBySource(received.laneKey, received.sourceId);
+      if (existing) {
+        if (existing.intakeId !== received.intakeId || existing.originalTargetRequestId !== received.targetRequestId || JSON.stringify(existing.payload) !== payload) fail("CONFLICT");
+        return existing;
+      }
+      const id = randomUUID();
+      const target = received.targetRequestId && !this.released(received.targetRequestId) ? received.targetRequestId : null;
+      this.db.query(`INSERT INTO conversation_followups(id,lane_key,source_id,intake_id,original_target_request_id,target_request_id,payload_json,received_at)
+        VALUES(?,?,?,?,?,?,?,?)`).run(id, received.laneKey, received.sourceId, received.intakeId, received.targetRequestId, target, payload, Date.now());
+      return view(this.raw(id));
+    }).immediate();
+  }
+  /** Includes sent-but-unclassified receipts; retries use the same receipt ID. Clarify is unresolved. */
+  pending(laneKey: string): readonly ConversationFollowupRow[] {
+    return this.rows("SELECT * FROM conversation_followups WHERE lane_key=? AND admitted_request_id IS NULL AND (disposition IS NULL OR disposition='clarify') ORDER BY sequence", laneKey);
+  }
+  markSent(id: string, requestId: string): ConversationFollowupRow {
+    parse(identifier, requestId);
+    return this.db.transaction(() => {
+      const row = this.raw(id);
+      if (row.target_request_id === requestId && row.delivery_state === "sent") return view(row);
+      if (row.admitted_request_id || (row.target_request_id !== null && row.target_request_id !== requestId) || this.released(requestId) ||
+          (row.disposition !== null && row.disposition !== "clarify")) fail("CONFLICT");
+      this.db.query("UPDATE conversation_followups SET target_request_id=?,delivery_state='sent',sent_at=? WHERE id=?").run(requestId, Date.now(), id);
+      return view(this.raw(id));
+    }).immediate();
+  }
+  route(id: string, requestId: string, routing: ConversationFollowupRoute): ConversationFollowupRow {
+    parse(identifier, requestId);
+    const decision = parse(routeSchema, routing);
+    const steer = "steerText" in decision ? decision.steerText : null;
+    const todo = "todoText" in decision ? decision.todoText : null;
+    return this.db.transaction(() => {
+      const row = this.raw(id);
+      if (row.target_request_id !== requestId || row.delivery_state !== "sent") fail("CONFLICT");
+      if (row.disposition === decision.kind && row.steer_text === steer && row.todo_text === todo) return view(row);
+      if (row.admitted_request_id || this.released(requestId) || (row.disposition !== null && row.disposition !== "clarify")) fail("CONFLICT");
+      this.db.query("UPDATE conversation_followups SET disposition=?,steer_text=?,todo_text=?,routed_at=? WHERE id=?").run(decision.kind, steer, todo, Date.now(), id);
+      return view(this.raw(id));
+    }).immediate();
+  }
+  /** A reserved child blocks later admissions until terminal task evidence is recorded. */
+  nextTodo(laneKey: string): ConversationFollowupRow | null {
+    parse(identifier, laneKey);
+    const row = this.db.query<SqlRow, [string]>(`SELECT * FROM conversation_followups WHERE lane_key=? AND ${TODO_ELIGIBLE}
+      AND NOT EXISTS (SELECT 1 FROM conversation_followups active WHERE active.lane_key=conversation_followups.lane_key
+      AND active.admitted_request_id IS NOT NULL AND active.completed_at IS NULL) ORDER BY sequence LIMIT 1`).get(laneKey);
+    return row ? view(row) : null;
+  }
+  claimTodo(id: string, requestId: string): ConversationFollowupRow {
+    parse(identifier, requestId);
+    return this.db.transaction(() => {
+      const row = this.raw(id);
+      if (row.admitted_request_id === requestId) return view(row);
+      if (row.admitted_request_id !== null || this.nextTodo(row.lane_key)?.id !== id || this.released(requestId) ||
+          this.db.query("SELECT 1 FROM conversation_followups WHERE admitted_request_id=?").get(requestId)) fail("CONFLICT");
+      this.db.query("UPDATE conversation_followups SET admitted_request_id=? WHERE id=?").run(requestId, id);
+      return view(this.raw(id));
+    }).immediate();
+  }
+  claimedTodos(laneKey: string): readonly ConversationFollowupRow[] {
+    return this.rows("SELECT * FROM conversation_followups WHERE lane_key=? AND admitted_request_id IS NOT NULL AND completed_at IS NULL ORDER BY sequence", laneKey);
+  }
+  completeTodo(id: string, requestId: string): ConversationFollowupRow {
+    parse(identifier, requestId);
+    return this.db.transaction(() => {
+      const row = this.raw(id);
+      if (row.admitted_request_id !== requestId) fail("CONFLICT");
+      if (row.completed_at === null) this.db.query("UPDATE conversation_followups SET completed_at=? WHERE id=?").run(Date.now(), id);
+      return view(this.raw(id));
+    }).immediate();
+  }
+  /** Final delivery/cancel seals the target. Unclassified inputs become FIFO work; consumed steer stays consumed. */
+  releaseTarget(requestId: string): void {
+    parse(identifier, requestId);
+    this.db.transaction(() => {
+      this.db.query("INSERT OR IGNORE INTO released_followup_targets(request_id) VALUES(?)").run(requestId);
+      this.db.query(`UPDATE conversation_followups SET target_request_id=NULL,delivery_state='received',sent_at=NULL
+        WHERE target_request_id=? AND admitted_request_id IS NULL AND (disposition IS NULL OR disposition='clarify')`).run(requestId);
+    }).immediate();
+  }
+  forTarget(requestId: string): readonly ConversationFollowupRow[] {
+    return this.rows("SELECT * FROM conversation_followups WHERE target_request_id=? ORDER BY sequence", requestId);
+  }
+  /** Recovery enumeration includes unresolved, queued and claimed work, but no consumed/completed rows. */
+  lanes(): readonly string[] {
+    return Object.freeze(this.db.query<{ lane_key: string }, []>(`SELECT lane_key FROM conversation_followups WHERE
+      (admitted_request_id IS NOT NULL AND completed_at IS NULL) OR (admitted_request_id IS NULL AND
+      (disposition IS NULL OR disposition IN ('clarify','todo','mixed'))) GROUP BY lane_key ORDER BY MIN(sequence)`).all().map(row => row.lane_key));
+  }
+}
