@@ -14,6 +14,8 @@ import {migrateTwins35To36,migrateTwins36To37,migrateTwins37To38,twin35Migration
 import {acquireLinuxSqliteLease,assertLinuxSqliteLeaseRuntime} from './linux-sqlite-lease.ts';
 import {isProvenSeparateLinuxDeployment,linuxOfflineProcessScopePolicy} from './linux-offline-process-scope.ts';
 import {retainedCleanupTickets,preserveAdditiveUpgrade,readFinalizedRows,readFinalizedRow} from './additive-upgrade.ts';
+import {retainedReleasedHealthIntents,type HealthProcessEvidence} from './released-health-intents.ts';
+import {retainedQuarantinedActive} from './quarantined-active-preservation.ts';
 type KernelLease=ReturnType<typeof acquireLinuxSqliteLease>;
 
 /** Evidence is sampled both before and after the SQLite write lock is acquired. */
@@ -31,14 +33,17 @@ function assertEvidence(evidence: OfflineEvidence): void {
   }
 }
 
-function assertDurableQuiescence(db: Database,allowedRuntimeTickets:readonly string[]=[],allowedActive:readonly {taskId:string;rowHash:string}[]=[]): void {
+function assertDurableQuiescence(db: Database,allowedRuntimeTickets:readonly string[]=[],allowedActive:readonly {taskId:string;rowHash:string}[]=[],allowedReleasedHealthNonces:readonly string[]=[]): void {
   const version=readFinalizedRow<{user_version:number}>(db,'PRAGMA user_version')!.user_version;
   if(version!==0 && (version<4 || version>38)) throw new Error('twin_upgrade_invalid_schema');
   const all = version===0;
   const checks = [
     'SELECT 1 FROM personal_provider_claims WHERE released_at IS NULL LIMIT 1',
-    'SELECT 1 FROM personal_process_intents WHERE closed_at IS NULL LIMIT 1',
   ];
+  if(allowedReleasedHealthNonces.length){
+    const allowed=new Set(allowedReleasedHealthNonces);
+    if(allowed.size!==allowedReleasedHealthNonces.length||readFinalizedRows<{nonce:string}>(db,'SELECT nonce FROM personal_process_intents WHERE closed_at IS NULL').some(row=>!allowed.has(row.nonce)))throw Error('twin_upgrade_durable_work_outstanding');
+  }else checks.push('SELECT 1 FROM personal_process_intents WHERE closed_at IS NULL LIMIT 1');
   if(all || version>=29) checks.push('SELECT 1 FROM personal_twin_stream_owners LIMIT 1','SELECT 1 FROM personal_twin_stream_subscriptions WHERE stopped_at IS NULL LIMIT 1');
   if(all || version>=30) {
     const active=readFinalizedRows<Record<string,unknown>>(db,'SELECT * FROM twin_active_tasks');
@@ -237,16 +242,22 @@ function runOfflineUpgradeSession(databasePath:string,transaction:(db:Database,e
 }
 
 
-function runAdditiveTransaction(db:Database,readEvidence:EvidenceReader,afterMigrationForTest?:(db:Database)=>void):void {
+function runAdditiveTransaction(db:Database,readEvidence:EvidenceReader,afterMigrationForTest?:(db:Database)=>void,healthEvidenceForTest?:HealthProcessEvidence):void {
   if(db.inTransaction||afterMigrationForTest?.constructor.name==='AsyncFunction')throw Error('twin_upgrade_invalid_transaction');
   db.transaction(()=>{
     assertEvidence(readEvidence());
     const tickets=retainedCleanupTickets(db);
-    assertDurableQuiescence(db,tickets);
+    const healthIntents=retainedReleasedHealthIntents(db,healthEvidenceForTest);
+    const active=retainedQuarantinedActive(db,tickets);
+    assertDurableQuiescence(db,tickets,active,healthIntents.map(row=>row.nonce));
     preserveAdditiveUpgrade(db,afterMigrationForTest);
     const afterTickets=retainedCleanupTickets(db);
     if(JSON.stringify(afterTickets)!==JSON.stringify(tickets))throw Error('twin_upgrade_additive_preservation_failed');
-    assertDurableQuiescence(db,afterTickets);
+    const afterHealthIntents=retainedReleasedHealthIntents(db,healthEvidenceForTest);
+    if(JSON.stringify(afterHealthIntents)!==JSON.stringify(healthIntents))throw Error('twin_upgrade_additive_preservation_failed');
+    const afterActive=retainedQuarantinedActive(db,afterTickets);
+    if(JSON.stringify(afterActive)!==JSON.stringify(active))throw Error('twin_upgrade_additive_preservation_failed');
+    assertDurableQuiescence(db,afterTickets,afterActive,afterHealthIntents.map(row=>row.nonce));
     assertEvidence(readEvidence());
   }).immediate();
 }
@@ -256,10 +267,10 @@ export function runOfflineTwinAdditiveUpgrade(databasePath:string):void {
   runOfflineUpgradeSession(databasePath,(db,evidence)=>runAdditiveTransaction(db,evidence));
 }
 /** Fixture-only fault injection; no production entrypoint accepts these inputs. */
-export function runOfflineAdditiveGateForTest(db:Database,leaseDirectory:string,readEvidence:EvidenceReader,afterMigration?:(db:Database)=>void):void {
+export function runOfflineAdditiveGateForTest(db:Database,leaseDirectory:string,readEvidence:EvidenceReader,afterMigration?:(db:Database)=>void,healthEvidence?:HealthProcessEvidence):void {
   withLease(leaseDirectory,()=>{
     assertEvidence(readEvidence());
-    runAdditiveTransaction(db,readEvidence,afterMigration);
+    runAdditiveTransaction(db,readEvidence,afterMigration,healthEvidence);
   });
 }
 
