@@ -10,7 +10,7 @@ import {canonicalQuarantineSql} from './runtime-quarantine-sql.ts';
 import {SCHEMA26_OBJECTS,SCHEMA26_COLUMNS,SCHEMA26_NON_TABLE_SQL} from './runtime-quarantine-schema26.ts';
 import {quarantineDigest} from './runtime-quarantine-validation.ts';
 import {readStoredQuarantineReceipt,QuarantinePostFenceFailure,type QuarantineBackup,type OfflineQuarantineMaintenance} from './runtime-quarantine-cli.ts';
-import {migrateTwins35To36,migrateTwins36To37,twin35MigrationPolicy,TWIN_MONITOR_SCHEMA} from './multi-migration.ts';
+import {migrateTwins35To36,migrateTwins36To37,migrateTwins37To38,twin35MigrationPolicy,TWIN_MONITOR_SCHEMA,TWIN_INSTANCE_INSTRUCTION_SCHEMA} from './multi-migration.ts';
 import {acquireLinuxSqliteLease,assertLinuxSqliteLeaseRuntime} from './linux-sqlite-lease.ts';
 import {isProvenSeparateLinuxDeployment,linuxOfflineProcessScopePolicy} from './linux-offline-process-scope.ts';
 type KernelLease=ReturnType<typeof acquireLinuxSqliteLease>;
@@ -32,7 +32,7 @@ function assertEvidence(evidence: OfflineEvidence): void {
 
 function assertDurableQuiescence(db: Database,allowedRuntimeTickets:readonly string[]=[],allowedActive:readonly {taskId:string;rowHash:string}[]=[]): void {
   const version=db.query<{user_version:number},[]>('PRAGMA user_version').get()!.user_version;
-  if(version!==0 && (version<4 || version>37)) throw new Error('twin_upgrade_invalid_schema');
+  if(version!==0 && (version<4 || version>38)) throw new Error('twin_upgrade_invalid_schema');
   const all = version===0;
   const checks = [
     'SELECT 1 FROM personal_provider_claims WHERE released_at IS NULL LIMIT 1',
@@ -234,8 +234,8 @@ export function runOfflineTwinUpgrade(databasePath: string, migrate: (db: Databa
 
 function syncResult<T>(value:T):T {if(value&&typeof(value as {then?:unknown}).then==='function')throw Error('twin_upgrade_async_callback');return value;}
 export interface TrustedTwinMigration {migrate:(db:Database)=>void;policy:unknown}
-function migrateTwinsTo37(db:Database):void {migrateTwins35To36(db);migrateTwins36To37(db);}
-const defaultTwinMigration:TrustedTwinMigration={migrate:migrateTwinsTo37,policy:{sourceVersions:[35,36,37],targetVersion:37,versionMatrix:[[35,36,twin35MigrationPolicy()],[36,37,{migration:migrateTwins36To37.toString(),schema:TWIN_MONITOR_SCHEMA}]]}};
+function migrateTwinsTo38(db:Database):void {migrateTwins35To36(db);migrateTwins36To37(db);migrateTwins37To38(db);}
+const defaultTwinMigration:TrustedTwinMigration={migrate:migrateTwinsTo38,policy:{sourceVersions:[35,36,37,38],targetVersion:38,versionMatrix:[[35,36,twin35MigrationPolicy()],[36,37,{migration:migrateTwins36To37.toString(),schema:TWIN_MONITOR_SCHEMA}],[37,38,{migration:migrateTwins37To38.toString(),schema:TWIN_INSTANCE_INSTRUCTION_SCHEMA}]]}};
 function maintenance<T>(databasePath:string,readEvidence:(path:string)=>OfflineEvidence,boot:()=>BootIdentity,handler:(session:OfflineQuarantineMaintenance)=>T,migration:TrustedTwinMigration,kernelForTest=false):T {
  const canonical=realpathSync(databasePath);
  return withLease(dirname(canonical),()=>{
@@ -256,7 +256,7 @@ function maintenance<T>(databasePath:string,readEvidence:(path:string)=>OfflineE
    boundary();
    unchanged();db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF');
    const clone=Database.deserialize(db.serialize()),closeClone=ownStatements(clone);let targetSchema:TrustedReadContext['session']['targetSchema'];
-   try{const v=readQuarantineSchema(clone).version;if(v===26||v===35||v===36)clone.transaction(()=>{if(!clone.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='personal_runtime_quarantine_metadata'").get())clone.exec(QUARANTINE_METADATA_SCHEMA);syncResult(migration.migrate(clone));}).immediate();else if(v!==37)throw Error('runtime_quarantine_unsupported_schema');targetSchema=readQuarantineSchema(clone);if(targetSchema.version!==37)throw Error('runtime_quarantine_migration_target_changed');}finally{closeClone();}
+   try{const v=readQuarantineSchema(clone).version;if(v===26||v===35||v===36||v===37)clone.transaction(()=>{if(!clone.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='personal_runtime_quarantine_metadata'").get())clone.exec(QUARANTINE_METADATA_SCHEMA);syncResult(migration.migrate(clone));}).immediate();else if(v!==38)throw Error('runtime_quarantine_unsupported_schema');targetSchema=readQuarantineSchema(clone);if(targetSchema.version!==38)throw Error('runtime_quarantine_migration_target_changed');}finally{closeClone();}
    const migrationDigest=quarantineDigest({policy:'voxloom-exact-runtime-quarantine-v4',osEvidence:nativeLinux?{version:'linux-existing-sqlite-fd-write-lease-v2',processScope:linuxOfflineProcessScopePolicy()}:'process-evidence-v1',migration:migration.migrate.toString(),versionMatrix:migration.policy,sourceProjection:{objects:SCHEMA26_OBJECTS,columns:SCHEMA26_COLUMNS,nonTableSql:SCHEMA26_NON_TABLE_SQL,sqlPolicy:canonicalQuarantineSql.toString()},scheduleQuarantine:scheduleQuarantinePolicy(),metadata:QUARANTINE_METADATA_SCHEMA,targetSchema});
    const context=():TrustedReadContext=>{unchanged();const identity=boot(),now=Date.now();if(!Number.isSafeInteger(identity.bootTimeMs)||identity.bootTimeMs<=0)throw Error('twin_upgrade_boot_unavailable');return{file:{canonicalPath:canonical,device:String(original.dev),inode:String(original.ino),ownerUid:Number(original.uid)},session:{bootId:identity.bootId??`darwin-boot:${identity.bootTimeMs}`,observedAt:now,operatorUid:process.getuid!(),migrationDigest,targetSchema},now};};
    const immediate=<R>(fn:(db:Database)=>R):R=>{

@@ -10,10 +10,10 @@ const aliases=z.array(z.string().regex(/^[\p{L}\p{N}_-]{1,32}$/u)).max(8).transf
 const name=z.string().trim().min(1).max(120).regex(/^[^\x00-\x1f\x7f-\x9f]+$/u).refine(value=>value.isWellFormed());
 const agent=z.string().regex(/^[A-Za-z0-9._-]{1,128}$/);
 export const twinInstanceObserver=z.object({organizationId:z.string().min(1).max(128),subjectId:z.string().min(1).max(128),generation:natural}).strict();
-export const twinInstanceView=z.object({id:uuid,name,agentId:agent,enabled:z.boolean(),revision:positive,defaultAliases:aliases,archivedAt:natural.nullable(),bindingCount:natural.nullable(),state:twinStatusView.shape.state.nullable(),observer:twinInstanceObserver}).strict();
+export const twinInstanceView=z.object({id:uuid,name,agentId:agent,enabled:z.boolean(),revision:positive,defaultAliases:aliases,archivedAt:natural.nullable(),bindingCount:natural.nullable(),state:twinStatusView.shape.state.nullable(),observer:twinInstanceObserver,additionalInstructions:z.string().max(4000).default("")}).strict();
 export const twinInstancesView=z.object({instances:z.array(twinInstanceView).max(500),legacyDefaultId:uuid.nullable()}).strict().refine(value=>new Set(value.instances.map(item=>item.id)).size===value.instances.length&&(!value.legacyDefaultId||value.instances.some(item=>item.id===value.legacyDefaultId)));
-export const twinInstanceCreate=z.object({name,agentId:agent,defaultAliases:aliases.optional()}).strict();
-export const twinInstancePatch=z.object({expectedRevision:positive,name:name.optional(),agentId:agent.optional(),enabled:z.boolean().optional(),defaultAliases:aliases.optional()}).strict().refine(value=>Object.keys(value).some(key=>key!=='expectedRevision'));
+export const twinInstanceCreate=z.object({name,agentId:agent,defaultAliases:aliases.optional(),additionalInstructions:z.string().max(4000).optional()}).strict();
+export const twinInstancePatch=z.object({expectedRevision:positive,name:name.optional(),agentId:agent.optional(),enabled:z.boolean().optional(),defaultAliases:aliases.optional(),additionalInstructions:z.string().max(4000).optional()}).strict().refine(value=>Object.keys(value).some(key=>key!=='expectedRevision'));
 export const twinInstanceArchive=z.object({expectedRevision:positive}).strict();
 export const twinInstanceDelete=z.object({expectedRevision:positive}).strict();
 export const twinInstanceGroupView=twinGroupView.extend({twinId:uuid,aliasOverride:aliases.nullable(),defaultReceiver:z.boolean()}).strict();

@@ -1,7 +1,7 @@
 import {test,expect} from 'bun:test';
 import {Database} from 'bun:sqlite';
 import {randomUUID} from 'node:crypto';
-import {migrateTwins35To36,migrateTwins36To37} from '../src/accounts/personal-tools/digital-twin/multi-migration.ts';
+import {migrateTwins35To36,migrateTwins36To37,migrateTwins37To38} from '../src/accounts/personal-tools/digital-twin/multi-migration.ts';
 import {SCHEMA_V35} from '../src/accounts/personal-tools/control-store.ts';
 import {prepareQuarantine,applyQuarantineInTransaction,readQuarantineFacts,type TrustedReadContext,type ExactClaimKey} from '../src/accounts/personal-tools/digital-twin/runtime-quarantine-producer.ts';
 import {quarantineDigest,validateReceipt} from '../src/accounts/personal-tools/digital-twin/runtime-quarantine-validation.ts';
@@ -16,7 +16,7 @@ function fixture(){
  db.query('INSERT INTO personal_runtime_slots VALUES(?,?,?,?,?)').run(k.requestId,k.userId,1,2,'cleanup_pending');
  db.query('INSERT INTO personal_runtime_claims VALUES(?,?,?,?,?,?,?,?,?,?)').run(k.ticket,k.ownerNonce,k.requestId,k.userId,1,'cleanup_pending',null,null,1,null);return k;}
  add();add();add();
- const context:TrustedReadContext={file:{canonicalPath:'/test/control.sqlite',device:'1',inode:'2',ownerUid:501},session:{bootId:'boot',observedAt:now,operatorUid:501,migrationDigest:'a'.repeat(64),targetSchema:{version:37,digest:'b'.repeat(64)}},now};
+ const context:TrustedReadContext={file:{canonicalPath:'/test/control.sqlite',device:'1',inode:'2',ownerUid:501},session:{bootId:'boot',observedAt:now,operatorUid:501,migrationDigest:'a'.repeat(64),targetSchema:{version:38,digest:'b'.repeat(64)}},now};
  const facts=()=>readQuarantineFacts(db,context);
  const apply=(p=prepareQuarantine(db,context,selected))=>db.transaction(()=>applyQuarantineInTransaction(db,p,facts(),quarantineDigest(p),now)) .immediate();
  return {db,selected,context,add,facts,apply};
@@ -101,14 +101,19 @@ test('schema36 instance activity cannot hide behind the empty legacy active tabl
  f.db.exec('DROP TABLE twin_instance_context');expect(()=>f.facts()).toThrow();
  }finally{f.db.close();}});
 test('schema37 pending monitor work blocks closure and later invalidates a permanent receipt',()=>{const f=fixture();try{
- let target=f.context.session.targetSchema;try{f.db.transaction(()=>{f.apply();migrateTwins35To36(f.db);migrateTwins36To37(f.db);target=f.facts().database.schema;throw Error('preview_rollback');}).immediate();}catch(error){expect(String(error)).toContain('preview_rollback');}f.context.session.targetSchema=target;
- const receipt=f.apply();f.db.transaction(()=>{migrateTwins35To36(f.db);migrateTwins36To37(f.db);}).immediate();expect(validateReceipt(receipt,f.facts()).ok).toBe(true);
+ let target=f.context.session.targetSchema;try{f.db.transaction(()=>{f.apply();migrateTwins35To36(f.db);migrateTwins36To37(f.db);migrateTwins37To38(f.db);target=f.facts().database.schema;throw Error('preview_rollback');}).immediate();}catch(error){expect(String(error)).toContain('preview_rollback');}f.context.session.targetSchema=target;
+ const receipt=f.apply();f.db.transaction(()=>{migrateTwins35To36(f.db);migrateTwins36To37(f.db);migrateTwins37To38(f.db);}).immediate();expect(validateReceipt(receipt,f.facts()).ok).toBe(true);
  const owner=f.selected[0]!.userId,identity={ownerAccountId:owner,organizationId:'org',subjectId:'self',generation:1},instances=new TwinInstances(f.db,()=>true);
  const twin=instances.create(owner,{name:'Monitor',agentId:'agent',identity,defaultAliases:['helper']}),[candidate]=instances.saveCandidates(owner,twin.id,[{conversationId:'room',name:'Room'}],1),[selected]=instances.selectGroups(owner,twin.id,[candidate!.id],2);
  const group=instances.updateGroupRouting(owner,twin.id,selected!.id,1,{instructions:'incidents',monitorEnabled:true,monitorAction:'prompt'});f.db.query('UPDATE twin_instances SET enabled=1 WHERE id=?').run(twin.id);f.db.query('UPDATE twin_groups SET enabled=1,host_execution_authorized=1 WHERE id=?').run(group.id);
  const store=new TwinMonitorStore(f.db,()=>1),evaluation=store.enqueue(group,{type:'message',conversationId:'room',messageId:'pending-monitor',senderId:'member',text:'incident'},now);
  expect(f.facts().effects.pendingEffects).toBeGreaterThan(0);expect(validateReceipt(receipt,f.facts()).ok).toBe(false);
  store.markStale(evaluation.evaluationId,now+1);expect(validateReceipt(receipt,f.facts()).ok).toBe(true);
+}finally{f.db.close();}});
+
+test('schema38 empty instance instructions preserve a permanent receipt',()=>{const f=fixture();try{
+ let target=f.context.session.targetSchema;try{f.db.transaction(()=>{f.apply();migrateTwins35To36(f.db);migrateTwins36To37(f.db);migrateTwins37To38(f.db);target=f.facts().database.schema;throw Error('preview_rollback');}).immediate();}catch(error){expect(String(error)).toContain('preview_rollback');}f.context.session.targetSchema=target;
+ const receipt=f.apply();f.db.transaction(()=>{migrateTwins35To36(f.db);migrateTwins36To37(f.db);migrateTwins37To38(f.db);}).immediate();expect(validateReceipt(receipt,f.facts()).ok).toBe(true);expect(f.db.query('SELECT count(*) AS n FROM twin_instance_instructions').get()).toEqual({n:0});
 }finally{f.db.close();}});
 
 test('terminal sibling history does not invalidate permanent receipt; pending sibling send still blocks',()=>{const f=fixture();try{
@@ -130,9 +135,9 @@ test('source-linked resource notice is in immutable cohort closure independently
  }finally{f.db.close();}});
 test('permanent receipt survives real35-to36 migration and new unrelated terminal instance history',()=>{const f=fixture();try{
  let target=f.context.session.targetSchema;
- try{f.db.transaction(()=>{f.apply();migrateTwins35To36(f.db);migrateTwins36To37(f.db);target=f.facts().database.schema;throw Error('preview_rollback');}).immediate();}catch(e){expect(String(e)).toContain('preview_rollback');}
+ try{f.db.transaction(()=>{f.apply();migrateTwins35To36(f.db);migrateTwins36To37(f.db);migrateTwins37To38(f.db);target=f.facts().database.schema;throw Error('preview_rollback');}).immediate();}catch(e){expect(String(e)).toContain('preview_rollback');}
  f.context.session.targetSchema=target;
- const r=f.apply();f.db.transaction(()=>{migrateTwins35To36(f.db);migrateTwins36To37(f.db);}).immediate();expect(validateReceipt(r,f.facts()).ok).toBe(true);
+ const r=f.apply();f.db.transaction(()=>{migrateTwins35To36(f.db);migrateTwins36To37(f.db);migrateTwins37To38(f.db);}).immediate();expect(validateReceipt(r,f.facts()).ok).toBe(true);
  f.db.query('INSERT INTO twin_instance_trigger_history VALUES(?,?,?,?,?,?)').run(randomUUID(),'{}','other','other','settled',now);expect(validateReceipt(r,f.facts()).ok).toBe(true);
  }finally{f.db.close();}});
 test('unrelated prepared operation metadata is retained without pretending it is an executing provider',()=>{const f=fixture();try{
@@ -155,10 +160,10 @@ test('exact four quarantines bound runtime references and one associated legacy 
  f.db.query("INSERT INTO twin_groups(id,owner,identity_json,organization_id,subject_id,generation,conversation_id,name,enabled,reply_mode,scope_json,revision) VALUES(?,?,?,?,?,?,?, ?,1,'approval','{}',1)").run('legacy-group',fourth.userId,JSON.stringify(ident),'org','subject',2,'room','Room');
  f.db.query('INSERT INTO twin_active_tasks VALUES(?,?,?,?,?)').run(JSON.stringify(ident),'room','m','sender',fourth.requestId);
  const claims=f.db.query('SELECT * FROM personal_runtime_claims').all(),slots=f.db.query('SELECT * FROM personal_runtime_slots').all(),active=f.db.query('SELECT * FROM twin_active_tasks').all();
- let target=f.context.session.targetSchema;try{f.db.transaction(()=>{f.apply();migrateTwins35To36(f.db);migrateTwins36To37(f.db);target=f.facts().database.schema;throw Error('preview_rollback');}).immediate();}catch(e){expect(String(e)).toContain('preview_rollback');}f.context.session.targetSchema=target;
+ let target=f.context.session.targetSchema;try{f.db.transaction(()=>{f.apply();migrateTwins35To36(f.db);migrateTwins36To37(f.db);migrateTwins37To38(f.db);target=f.facts().database.schema;throw Error('preview_rollback');}).immediate();}catch(e){expect(String(e)).toContain('preview_rollback');}f.context.session.targetSchema=target;
  const p=prepareQuarantine(f.db,f.context,f.selected);expect(p.effects.activeTasks).toBe(1);expect(p.effects.quarantinedActive).toHaveLength(1);const receipt=f.apply(p);
  expect(validateReceipt(receipt,f.facts())).toEqual({ok:true});expect(f.db.query('SELECT * FROM personal_runtime_claims').all()).toEqual(claims);expect(f.db.query('SELECT * FROM personal_runtime_slots').all()).toEqual(slots);expect(f.db.query('SELECT * FROM twin_active_tasks').all()).toEqual(active);
- f.db.transaction(()=>{migrateTwins35To36(f.db);migrateTwins36To37(f.db);}).immediate();expect(validateReceipt(receipt,f.facts())).toEqual({ok:true});expect(f.db.query('SELECT * FROM twin_active_tasks').all()).toEqual(active);expect(f.db.query('SELECT task_id FROM twin_legacy_task_owners WHERE task_id=?').get(fourth.requestId)).toEqual({task_id:fourth.requestId});
+ f.db.transaction(()=>{migrateTwins35To36(f.db);migrateTwins36To37(f.db);migrateTwins37To38(f.db);}).immediate();expect(validateReceipt(receipt,f.facts())).toEqual({ok:true});expect(f.db.query('SELECT * FROM twin_active_tasks').all()).toEqual(active);expect(f.db.query('SELECT task_id FROM twin_legacy_task_owners WHERE task_id=?').get(fourth.requestId)).toEqual({task_id:fourth.requestId});
  f.db.query('UPDATE personal_runtime_claims SET connection_ref=? WHERE ticket=?').run('changed',fourth.ticket);expect(validateReceipt(receipt,f.facts()).ok).toBe(false);f.db.query('UPDATE personal_runtime_claims SET connection_ref=? WHERE ticket=?').run('connection-ref',fourth.ticket);
  f.db.query("UPDATE twin_active_tasks SET sender_id='changed'").run();expect(validateReceipt(receipt,f.facts()).ok).toBe(false);
  }finally{f.db.close();}});

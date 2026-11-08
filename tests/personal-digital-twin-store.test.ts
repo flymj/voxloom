@@ -171,7 +171,7 @@ test("v30 delivery migration retains existing configuration and queue metadata",
     db.exec("DROP TABLE twin_resource_notices; DROP TABLE twin_drafts; DROP TABLE twin_owner_replies; DROP TABLE twin_result_facts; ALTER TABLE twin_groups DROP COLUMN host_execution_authorized; ALTER TABLE twin_groups DROP COLUMN trigger_aliases_json; ALTER TABLE twin_triggers DROP COLUMN trigger_reason; ALTER TABLE twin_groups DROP COLUMN self_trigger_enabled; DROP TABLE IF EXISTS twin_self_catchup; PRAGMA user_version=30;");db.close();
     control=offlineOpen(path);expect(control.digitalTwins().getConfig(A)).toEqual(config);
     const migrated=new Database(join(path,"control/personal-tools.sqlite"));
-    expect(migrated.query("PRAGMA user_version").get()).toEqual({user_version:37});
+    expect(migrated.query("PRAGMA user_version").get()).toEqual({user_version:38});
     expect(migrated.query("SELECT name FROM sqlite_master WHERE name IN ('twin_drafts','twin_owner_replies','twin_result_facts') ORDER BY name").all()).toEqual([{name:"twin_drafts"},{name:"twin_owner_replies"},{name:"twin_result_facts"}]);migrated.close();
   } finally {control.close();rmSync(path,{recursive:true,force:true});}
 });
@@ -187,7 +187,7 @@ test("v31 notice migration preserves delivery and result facts and rolls back on
     db = new Database(file);
     expect(db.query("SELECT task_id,status FROM twin_drafts ORDER BY task_id").all()).toEqual([{ task_id: "t1", status: "accepted" }, { task_id: "t2", status: "unknown" }]);
     expect(db.query("SELECT * FROM twin_result_facts").all()).toEqual([{ task_id: "t1", status: "completed", reason: null, recorded_at: 123 }]);
-    expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 37 });
+    expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 38 });
     db.exec("DROP TABLE IF EXISTS twin_self_catchup; PRAGMA user_version=31"); db.close();
     expect(() => offlineOpen(path)).toThrow();
     db = new Database(file);
@@ -289,7 +289,7 @@ test("v26 migration adds twin tables while retaining existing data", () => {
     expect(control.digitalTwins().getConfig(A)).toBeNull();
     const check = new Database(join(path, "control/personal-tools.sqlite"));
     expect(check.query("SELECT value FROM twin_sentinel").get()).toEqual({ value: "kept" });
-    expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 37 });
+    expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 38 });
     check.close();
   } finally { control.close(); rmSync(path, { recursive: true, force: true }); }
 });
@@ -317,7 +317,7 @@ test("v27 migration preserves configuration and rolls back all transport tables 
     expect(control.digitalTwins().getConfig(A)).toEqual(config);
     expect(control.digitalTwins().listGroups(A)).toEqual([group!]);
     const migrated = new Database(join(path, "control/personal-tools.sqlite"));
-    expect(migrated.query("PRAGMA user_version").get()).toEqual({ user_version: 37 });
+    expect(migrated.query("PRAGMA user_version").get()).toEqual({ user_version: 38 });
     migrated.close();
   } finally { control.close(); rmSync(path, { recursive: true, force: true }); }
 });

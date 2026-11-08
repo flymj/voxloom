@@ -30,9 +30,9 @@ test('schema26 exact thirty including bound prepare is read-only; fence preserve
  const f=fixture();try{
   const original=new Database(f.file,{readonly:true}),sourceDigest=quarantineDigest(original.query("SELECT type,name,tbl_name,sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type,name").all());original.close();
   const bytes=readFileSync(f.file),prepared=f.prepare();expect(prepared.action).toBe('prepared');if(prepared.action!=='prepared')throw Error('expected prepare');expect(readFileSync(f.file)).toEqual(bytes);
-  const plan=JSON.parse(readFileSync(f.manifestPath,'utf8'));expect(plan.database.schema.version).toBe(26);expect(plan.database.schema.digest).toBe(sourceDigest);expect(plan.targetSchema.version).toBe(37);expect(plan.entries).toHaveLength(30);expect(plan.entries.filter((e:any)=>e.claim.phase==='bound')).toHaveLength(1);
+  const plan=JSON.parse(readFileSync(f.manifestPath,'utf8'));expect(plan.database.schema.version).toBe(26);expect(plan.database.schema.digest).toBe(sourceDigest);expect(plan.targetSchema.version).toBe(38);expect(plan.entries).toHaveLength(30);expect(plan.entries.filter((e:any)=>e.claim.phase==='bound')).toHaveLength(1);
   const result=f.run(s=>executeQuarantineMaintenance(s,{action:'apply',manifestPath:f.manifestPath,confirmedDigest:prepared.digest}));expect(result.action).toBe('migrated');if(result.action!=='migrated')throw Error('expected migration');
-  for(const [file,version] of [[f.file,37],[result.backup.path,26]] as const){const db=new Database(file,{readonly:true});try{
+  for(const [file,version] of [[f.file,38],[result.backup.path,26]] as const){const db=new Database(file,{readonly:true});try{
    expect(db.query('PRAGMA user_version').get()).toEqual({user_version:version});expect(db.query('SELECT * FROM personal_runtime_claims ORDER BY ticket').all()).toEqual(f.claims);expect(db.query('SELECT * FROM personal_runtime_slots ORDER BY request_id').all()).toEqual(f.slots);
    const requests=db.query('SELECT * FROM personal_requests ORDER BY request_id').all() as any[];expect(requests.map(r=>({...r,revision:1,revoked_at:null}))).toEqual(f.requests);expect(requests.every(r=>r.revision===2&&Number.isSafeInteger(r.revoked_at))).toBe(true);
   }finally{db.close();}}

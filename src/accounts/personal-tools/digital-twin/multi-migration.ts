@@ -97,6 +97,22 @@ export function migrateTwins36To37(db: Database): void {
   db.exec(TWIN_MONITOR_SCHEMA);
 }
 
+export const TWIN_INSTANCE_INSTRUCTION_SCHEMA = `
+CREATE TABLE twin_instance_instructions(
+  twin_id TEXT PRIMARY KEY REFERENCES twin_instances(id),
+  instructions TEXT NOT NULL CHECK(length(instructions)<=4000),
+  updated_at INTEGER NOT NULL
+);
+PRAGMA user_version=38;
+`;
+
+export function migrateTwins37To38(db: Database): void {
+  const version = db.query<{user_version:number},[]>('PRAGMA user_version').get()!.user_version;
+  if (version === 38) return;
+  if (version !== 37 || !db.inTransaction) throw Error('twin_upgrade_invalid_schema');
+  db.exec(TWIN_INSTANCE_INSTRUCTION_SCHEMA);
+}
+
 /** Every code dependency of the trusted 35→36 migration, for offline policy pinning. */
 export function twin35MigrationPolicy(): {migration:string;normalizeAliases:string} {
   return {migration:migrateTwins35To36.toString(),normalizeAliases:normalizeTwinAliases.toString()};

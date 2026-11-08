@@ -50,7 +50,7 @@ describe("auth session fence schema", () => {
     const { path, store } = fixture(); store.accounts(A);
     const db = new Database(dbFile(path));
     try {
-      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 37 });
+      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 38 });
       const columns = (db.query("PRAGMA table_info(personal_auth_sessions)").all() as Array<{ name: string }>).map((c) => c.name);
       expect(columns).toEqual(expect.arrayContaining(["session_id", "user_id", "provider", "attempt_id", "generation", "ticket", "status", "deadline", "revision"]));
       expect(columns.filter((c) => /url|challenge|output|stderr|stdout|token|secret/.test(c))).toEqual([]);
@@ -69,7 +69,7 @@ describe("auth session fence schema", () => {
     const reopened = open(path);
     const check = new Database(dbFile(path));
     try {
-      expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 37 });
+      expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 38 });
       expect(check.query("SELECT name FROM sqlite_master WHERE name='personal_auth_sessions'").all()).toHaveLength(1);
       expect(check.query("PRAGMA foreign_key_check").all()).toEqual([]);
     } finally { check.close(); }

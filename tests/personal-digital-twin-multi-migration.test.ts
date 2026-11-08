@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import { SCHEMA_V35 } from '../src/accounts/personal-tools/control-store.ts';
 import { TwinStore } from '../src/accounts/personal-tools/digital-twin/store.ts';
 import { runOfflineGateForTest } from '../src/accounts/personal-tools/digital-twin/offline-upgrade-gate.ts';
-import { migrateTwins35To36, migrateTwins36To37 } from '../src/accounts/personal-tools/digital-twin/multi-migration.ts';
+import { migrateTwins35To36, migrateTwins36To37, migrateTwins37To38 } from '../src/accounts/personal-tools/digital-twin/multi-migration.ts';
+import { monitorFixture } from './helpers/twin-monitor.ts';
 function open35(root:string) {
  mkdirSync(join(root,'control'),{mode:0o700});
  const db=new Database(join(root,'control/personal-tools.sqlite'));db.exec(SCHEMA_V35);
@@ -30,6 +31,22 @@ test('schema36 to 37 adds disabled monitor defaults and one evaluation identity'
    expect(db.query<{sql:string},[]>("SELECT sql FROM sqlite_master WHERE name='twin_instance_triggers'").get()!.sql).toContain('content_monitor');
   } finally {db.close();}
  } finally {rmSync(root,{recursive:true,force:true});}
+});
+
+test('schema37 to38 adds empty twin instructions and preserves existing configuration',()=>{
+ const f=monitorFixture();
+ try {
+  f.db.transaction(()=>migrateTwins37To38(f.db)).immediate();
+  expect(f.db.query('PRAGMA user_version').get()).toEqual({user_version:38});
+  const current=f.instances.get(f.identity.ownerAccountId,f.instance.id)!;
+  expect(current.additionalInstructions).toBe('');
+  expect(current.name).toBe(f.instance.name);
+  expect(current.agentId).toBe(f.instance.agentId);
+  const saved=f.instances.update(f.identity.ownerAccountId,f.instance.id,current.revision,{additionalInstructions:'关注发布和故障'});
+  expect(saved.revision).toBe(current.revision+1);
+  expect(saved.additionalInstructions).toBe('关注发布和故障');
+  expect(f.instances.get(f.identity.ownerAccountId,f.instance.id)?.additionalInstructions).toBe('关注发布和故障');
+ } finally {f.close();}
 });
 
 test('offline migration retains legacy config and gives it a stable instance identity',()=>{
@@ -274,7 +291,7 @@ test('offline upgrade retains the historical v34-to-v35 chain before schema36',a
  const {migratePersonalControlToCurrent}=await import('../src/accounts/personal-tools/control-store.ts');const root=realpathSync(mkdtempSync(join(tmpdir(),'twin-v34-chain-')));
  try{const c=open35(root);c.digitalTwins().saveConfig(owner,{agentId:'a',identity},0);c.close();const db=new Database(join(root,'control/personal-tools.sqlite'));
   try{db.exec('DROP TABLE twin_self_catchup; PRAGMA user_version=34');runOfflineGateForTest(db,root,safe,()=>migratePersonalControlToCurrent(db));
-   expect(db.query('PRAGMA user_version').get()).toEqual({user_version:37});expect(db.query('SELECT agent_id FROM twin_configs').get()).toEqual({agent_id:'a'});expect(db.query("SELECT name FROM sqlite_master WHERE name='twin_self_catchup'").get()).toEqual({name:'twin_self_catchup'});
+   expect(db.query('PRAGMA user_version').get()).toEqual({user_version:38});expect(db.query('SELECT agent_id FROM twin_configs').get()).toEqual({agent_id:'a'});expect(db.query("SELECT name FROM sqlite_master WHERE name='twin_self_catchup'").get()).toEqual({name:'twin_self_catchup'});
   }finally{db.close();}
  }finally{rmSync(root,{recursive:true,force:true});}
 });
