@@ -36,6 +36,47 @@ const intake: ConversationLaneIntake = {
 };
 const authority: ConversationLaneAuthority = { principal: { kind: "account", accountId: "member-account" }, requester: { kind: "channel_member", sender: intake.sender, accountId: "member-account" } };
 
+test("retained cycle classification cannot reopen execution or settle another target", () => {
+  const store = open(); store.releaseTarget("parent-1");
+  const row = store.receive(receive());
+  expect(store.forIntake(row.intakeId).map(item=>item.id)).toEqual([row.id]);
+  expect(()=>store.routeRetained(row.id,"other",{kind:"todo",todoText:"B"})).toThrow();
+  expect(store.routeRetained(row.id,"parent-1",{kind:"mixed",steerText:"A",todoText:"B"})).toMatchObject({deliveryState:"received",targetRequestId:null,disposition:"mixed"});
+  expect(store.nextTodo(row.laneKey)?.id).toBe(row.id);
+  expect(()=>store.markSent(row.id,"parent-1")).toThrow();
+  expect(store.routeRetained(row.id,"parent-1",{kind:"mixed",steerText:"A",todoText:"B"}).id).toBe(row.id);
+});
+test("rejected queued work releases FIFO visibly without inventing completed execution", () => {
+ const store = open();
+ const first = store.receive(receive({targetRequestId:null}));
+ const second = store.receive(receive({sourceId:"second",intakeId:"second",targetRequestId:null}));
+ store.rejectTodo(first.id,"authority_revoked");
+ expect(store.rejection(first.id)).toMatchObject({reason:"authority_revoked"});
+ expect(store.nextTodo(first.laneKey)?.id).toBe(second.id);
+ expect(store.forIntake(first.intakeId)[0]).toMatchObject({completedAt:null,admittedRequestId:null});
+ const sent = store.receive(receive({sourceId:"sent",intakeId:"sent"})); store.markSent(sent.id,"parent-1");
+ expect(()=>store.rejectTodo(sent.id,"authority_revoked")).toThrow();
+ store.rejectTodo(second.id,"authority_revoked");
+ expect(store.pending(first.laneKey).map(row=>row.id)).toEqual([sent.id]);
+});
+test("positive pre-ingress retry retains target and allows the same immutable source to be sent", () => {
+ const store=open(),row=store.receive(receive());
+ store.markSent(row.id,"parent-1");
+ expect(store.retryUnconsumed(row.id,"parent-1")).toMatchObject({deliveryState:"received",targetRequestId:"parent-1"});
+ expect(store.markSent(row.id,"parent-1").deliveryState).toBe("sent");
+});
+test("retained decision and admission intent survive cross-database handoff retries", () => {
+ const store=open();store.releaseTarget("parent-1");const row=store.receive(receive());
+ const intent={loopId:"loop",generation:1,revision:2,route:{kind:"mixed" as const,steerText:"A",todoText:"B"}};
+ expect(store.prepareRetainedRoute(row.id,"parent-1",intent)).toEqual(intent);
+ expect(store.prepareRetainedRoute(row.id,"parent-1",{...intent,route:{kind:"steer",steerText:"A"}})).toEqual(intent);
+ expect(()=>store.routeRetained(row.id,"parent-1",{kind:"steer",steerText:"A"})).toThrow();
+ store.routeRetained(row.id,"parent-1",intent.route);store.claimTodo(row.id,"child");
+ store.releaseUnsubmittedClaim(row.id,"child");expect(store.nextTodo(row.laneKey)?.id).toBe(row.id);
+ store.claimTodo(row.id,"child");store.markTodoAdmissionSent(row.id,"child");
+ expect(()=>store.releaseUnsubmittedClaim(row.id,"child")).toThrow();
+});
+
 describe("conversation lane isolation", () => {
   test("binds enterprise, connection, sender, conversation, Agent and effective authority without display names", () => {
     const lane = conversationLaneKey(intake, authority);

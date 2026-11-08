@@ -44,6 +44,9 @@ export interface ConversationFollowupPayload {
   readonly images?: readonly Readonly<RuntimeImageAttachment>[];
   readonly files?: readonly Readonly<RuntimeFileAttachment>[];
 }
+export interface RetainedFollowupIntent {
+  loopId: string; generation: number; revision: number; route: ConversationFollowupRoute;
+}
 export interface ReceiveConversationFollowup {
   readonly laneKey: string;
   readonly sourceId: string;
@@ -141,7 +144,8 @@ function privatePath(path: string, directory: boolean): void {
   if (stat.isSymbolicLink() || !(directory ? stat.isDirectory() : stat.isFile()) || (!directory && stat.nlink !== 1) ||
       (stat.mode & 0o077) !== 0 || (process.getuid && stat.uid !== process.getuid())) fail("UNSAFE_STORAGE");
 }
-const TODO_ELIGIBLE = "admitted_request_id IS NULL AND (disposition IN ('todo','mixed') OR (target_request_id IS NULL AND (disposition IS NULL OR disposition='clarify')))";
+const NOT_REJECTED = "id NOT IN (SELECT followup_id FROM rejected_followup_receipts)";
+const TODO_ELIGIBLE = `${NOT_REJECTED} AND admitted_request_id IS NULL AND (disposition IN ('todo','mixed') OR (target_request_id IS NULL AND (disposition IS NULL OR disposition='clarify')))`;
 /** Private host ledger. Call open(join(platformRoot, 'control', 'conversation-followups.sqlite')). */
 export class ConversationFollowupStore {
   private constructor(readonly path: string, private readonly db: Database) {}
@@ -176,6 +180,9 @@ export class ConversationFollowupStore {
         CREATE TABLE IF NOT EXISTS released_followup_targets (request_id TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS unconsumed_followup_receipts (followup_id TEXT NOT NULL, request_id TEXT NOT NULL,
           PRIMARY KEY(followup_id, request_id));
+        CREATE TABLE IF NOT EXISTS rejected_followup_receipts (followup_id TEXT PRIMARY KEY, reason TEXT NOT NULL, rejected_at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS retained_followup_intents (followup_id TEXT PRIMARY KEY, request_id TEXT NOT NULL, intent_json TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS followup_admission_intents (followup_id TEXT PRIMARY KEY, request_id TEXT NOT NULL);
         PRAGMA user_version=2;`);
       }).immediate();
       return new ConversationFollowupStore(path, db);
@@ -223,7 +230,7 @@ export class ConversationFollowupStore {
   }
   /** Includes sent-but-unclassified receipts; retries use the same receipt ID. Clarify is unresolved. */
   pending(laneKey: string): readonly ConversationFollowupRow[] {
-    return this.rows("SELECT * FROM conversation_followups WHERE lane_key=? AND admitted_request_id IS NULL AND (disposition IS NULL OR disposition='clarify') ORDER BY sequence", laneKey);
+    return this.rows(`SELECT * FROM conversation_followups WHERE ${NOT_REJECTED} AND lane_key=? AND admitted_request_id IS NULL AND (disposition IS NULL OR disposition='clarify') ORDER BY sequence`, laneKey);
   }
   /** Persist dispatch intent BEFORE RPC. A timeout leaves it sent; retry the same immutable receipt ID. */
   markSent(id: string, requestId: string): ConversationFollowupRow {
@@ -253,6 +260,65 @@ export class ConversationFollowupStore {
       return view(this.raw(id));
     }).immediate();
   }
+  /** Positive pre-ingress refusal only: retry this same target, without inventing consumption or detaching it. */
+  retryUnconsumed(id: string, requestId: string): ConversationFollowupRow {
+    parse(identifier,requestId);
+    return this.db.transaction(() => {
+      const row=this.raw(id);
+      if (row.target_request_id !== requestId || row.admitted_request_id || row.disposition !== null) fail("CONFLICT");
+      if (this.released(requestId)) fail("CONFLICT");
+      this.db.query("UPDATE conversation_followups SET delivery_state='received',sent_at=NULL WHERE id=?").run(id);
+      return view(this.raw(id));
+    }).immediate();
+  }
+  /** Read-only completed-cycle classification. A steer is recorded only after its idempotent Loop queue write. */
+  routeRetained(id: string, requestId: string, routing: ConversationFollowupRoute): ConversationFollowupRow {
+    parse(identifier, requestId);
+    const decision = parse(routeSchema, routing);
+    const steer = "steerText" in decision ? decision.steerText : null;
+    const todo = "todoText" in decision ? decision.todoText : null;
+    return this.db.transaction(() => {
+      const row = this.raw(id);
+      const intent=this.retainedRoute(id);
+      if (intent && JSON.stringify(intent.route) !== JSON.stringify(decision)) fail("CONFLICT");
+      if (row.original_target_request_id !== requestId || row.delivery_state !== "received" || row.admitted_request_id ||
+          (row.target_request_id !== null && row.target_request_id !== requestId)) fail("CONFLICT");
+      if (row.disposition === decision.kind && row.steer_text === steer && row.todo_text === todo) return view(row);
+      if (row.disposition !== null && row.disposition !== "clarify") fail("CONFLICT");
+      this.db.query("UPDATE conversation_followups SET target_request_id=NULL,disposition=?,steer_text=?,todo_text=?,routed_at=? WHERE id=?").run(decision.kind,steer,todo,Date.now(),id);
+      return view(this.raw(id));
+    }).immediate();
+  }
+  retainedRoute(id:string): RetainedFollowupIntent | null {
+    parse(identifier,id);
+    const row=this.db.query<{intent_json:string},[string]>("SELECT intent_json FROM retained_followup_intents WHERE followup_id=?").get(id);
+    return row ? JSON.parse(row.intent_json) as RetainedFollowupIntent : null;
+  }
+  /** Persist the classification before writing another database; recovery reuses this exact decision. */
+  prepareRetainedRoute(id:string,requestId:string,intent:RetainedFollowupIntent):RetainedFollowupIntent {
+    const parsed=parse(z.object({loopId:identifier,generation:z.number().int().min(0),revision:z.number().int().min(1),route:routeSchema}).strict(),intent);
+    parse(identifier,requestId);
+    return this.db.transaction(() => {
+      const row=this.raw(id);
+      if (row.original_target_request_id !== requestId || row.delivery_state !== "received" || row.admitted_request_id) fail("CONFLICT");
+      const prior=this.retainedRoute(id);
+      if (prior) return prior;
+      this.db.query("INSERT INTO retained_followup_intents VALUES(?,?,?)").run(id,requestId,JSON.stringify(parsed));
+      return parsed;
+    }).immediate();
+  }
+  /** A definite local no-append CAS miss may refresh only the fence, never the pinned decision or Loop generation. */
+  rebaseRetainedRoute(id:string,loopId:string,generation:number,expectedRevision:number,newRevision:number):RetainedFollowupIntent {
+    if (!Number.isSafeInteger(newRevision) || newRevision <= expectedRevision) fail("INVALID_INPUT");
+    return this.db.transaction(() => {
+      const prior=this.retainedRoute(id);
+      const row=this.raw(id);
+      if (!prior || prior.loopId !== loopId || prior.generation !== generation || prior.revision !== expectedRevision || row.disposition !== null || row.admitted_request_id) fail("CONFLICT");
+      const updated={...prior,revision:newRevision};
+      this.db.query("UPDATE retained_followup_intents SET intent_json=? WHERE followup_id=?").run(JSON.stringify(updated),id);
+      return updated;
+    }).immediate();
+  }
   /** Reserved children and older uncertain sent inputs block later FIFO admissions until reconciled. */
   nextTodo(laneKey: string): ConversationFollowupRow | null {
     parse(identifier, laneKey);
@@ -278,6 +344,35 @@ export class ConversationFollowupStore {
   }
   claimedTodos(laneKey: string): readonly ConversationFollowupRow[] {
     return this.rows("SELECT * FROM conversation_followups WHERE lane_key=? AND admitted_request_id IS NOT NULL AND completed_at IS NULL ORDER BY sequence", laneKey);
+  }
+  markTodoAdmissionSent(id:string,requestId:string):void {
+    this.db.transaction(() => {
+      if (this.raw(id).admitted_request_id !== requestId) fail("CONFLICT");
+      this.db.query("INSERT OR IGNORE INTO followup_admission_intents VALUES(?,?)").run(id,requestId);
+    }).immediate();
+  }
+  releaseUnsubmittedClaim(id:string,requestId:string):void {
+    this.db.transaction(() => {
+      const row=this.raw(id);
+      if (row.admitted_request_id !== requestId || this.db.query("SELECT 1 FROM followup_admission_intents WHERE followup_id=?").get(id)) fail("CONFLICT");
+      this.db.query("UPDATE conversation_followups SET admitted_request_id=NULL WHERE id=?").run(id);
+    }).immediate();
+  }
+  rejection(id: string): {reason:string;rejectedAt:number} | null {
+    parse(identifier,id);
+    const row = this.db.query<{reason:string;rejected_at:number},[string]>("SELECT reason,rejected_at FROM rejected_followup_receipts WHERE followup_id=?").get(id);
+    return row ? {reason:row.reason,rejectedAt:row.rejected_at} : null;
+  }
+  /** Refuse queued unauthorized work visibly; never declare uncertain execution cancelled or completed. */
+  rejectTodo(id: string, reason: string): void {
+    parse(identifier,reason);
+    this.db.transaction(() => {
+      const row = this.raw(id);
+      if (row.admitted_request_id || (row.delivery_state === "sent" && row.disposition !== "todo" && row.disposition !== "mixed")) fail("CONFLICT");
+      const prior = this.rejection(id);
+      if (prior) { if (prior.reason !== reason) fail("CONFLICT"); return; }
+      this.db.query("INSERT INTO rejected_followup_receipts VALUES(?,?,?)").run(id,reason,Date.now());
+    }).immediate();
   }
   completeTodo(id: string, requestId: string): ConversationFollowupRow {
     parse(identifier, requestId);
@@ -320,10 +415,14 @@ export class ConversationFollowupStore {
   forTarget(requestId: string): readonly ConversationFollowupRow[] {
     return this.rows("SELECT * FROM conversation_followups WHERE target_request_id=? ORDER BY sequence", requestId);
   }
+  /** Reclaimed intake must recover its original receipt before any fresh admission. */
+  forIntake(intakeId: string): readonly ConversationFollowupRow[] {
+    return this.rows("SELECT * FROM conversation_followups WHERE intake_id=? ORDER BY sequence", intakeId);
+  }
   /** Recovery enumeration includes unresolved, queued and claimed work, but no consumed/completed rows. */
   lanes(): readonly string[] {
-    return Object.freeze(this.db.query<{ lane_key: string }, []>(`SELECT lane_key FROM conversation_followups WHERE
+    return Object.freeze(this.db.query<{ lane_key: string }, []>(`SELECT lane_key FROM conversation_followups WHERE ${NOT_REJECTED} AND (
       (admitted_request_id IS NOT NULL AND completed_at IS NULL) OR (admitted_request_id IS NULL AND
-      (disposition IS NULL OR disposition IN ('clarify','todo','mixed'))) GROUP BY lane_key ORDER BY MIN(sequence)`).all().map(row => row.lane_key));
+      (disposition IS NULL OR disposition IN ('clarify','todo','mixed')))) GROUP BY lane_key ORDER BY MIN(sequence)`).all().map(row => row.lane_key));
   }
 }
