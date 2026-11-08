@@ -161,7 +161,7 @@ describe("durable follow-up receipts", () => {
     expect(() => store.route(row.id, "parent-1", { kind: "todo", todoText: "changed replay" })).toThrow("conflict");
   });
 
-  test("release requeues unresolved inputs without repeating consumed steer or erasing mixed todos", () => {
+  test("release detaches only unsent inputs and retains sent bindings for late durable receipts", () => {
     const store = open();
     const received = store.receive(receive());
     const sent = store.receive(receive({ sourceId: "message-2", intakeId: "intake-2" }));
@@ -175,20 +175,73 @@ describe("durable follow-up receipts", () => {
     expect(store.pending("lane-a").map(row => row.id)).toEqual([received.id, sent.id, clarified.id]);
     store.releaseTarget("parent-1");
     store.releaseTarget("parent-1");
-    expect(store.forTarget("parent-1").map(row => row.id)).toEqual([mixed.id, steer.id]);
+    expect(store.forTarget("parent-1").map(row => row.id)).toEqual([sent.id, clarified.id, mixed.id, steer.id]);
     expect(store.nextTodo("lane-a")?.id).toBe(received.id);
-    expect(store.get(sent.id, "lane-a")?.deliveryState).toBe("received");
-    expect(store.get(clarified.id, "lane-a")?.targetRequestId).toBeNull();
+    expect(store.get(sent.id, "lane-a")?.deliveryState).toBe("sent");
+    expect(store.get(clarified.id, "lane-a")?.targetRequestId).toBe("parent-1");
     expect(store.get(mixed.id, "lane-a")?.disposition).toBe("mixed");
     expect(store.get(steer.id, "lane-a")?.disposition).toBe("steer");
     expect(store.receive(receive()).id).toBe(received.id);
-    expect(() => store.markSent(sent.id, "parent-1")).toThrow("conflict");
-    expect(() => store.route(sent.id, "parent-1", { kind: "steer", steerText: "late" })).toThrow("conflict");
-    store.markSent(sent.id, "new-parent");
-    expect(store.get(sent.id, "lane-a")?.targetRequestId).toBe("new-parent");
+    expect(store.markSent(sent.id, "parent-1").targetRequestId).toBe("parent-1");
+    expect(() => store.markSent(sent.id, "new-parent")).toThrow("conflict");
+    expect(store.route(sent.id, "parent-1", { kind: "steer", steerText: "late" }).disposition).toBe("steer");
+    store.claimTodo(received.id, "child-1");
+    store.completeTodo(received.id, "child-1");
+    expect(store.nextTodo("lane-a")).toBeNull();
+    store.route(clarified.id, "parent-1", { kind: "steer", steerText: "resolved late" });
+    expect(store.nextTodo("lane-a")?.id).toBe(mixed.id);
     const late = store.receive(receive({ sourceId: "late", intakeId: "late" }));
     expect(late.targetRequestId).toBeNull();
     expect(store.lanes()).toEqual(["lane-a"]);
+  });
+
+  test("an uncertain sent receipt survives restart and blocks later work until its late disposition", () => {
+    const file = path();
+    let store = open(file);
+    const uncertain = store.receive(receive());
+    store.markSent(uncertain.id, "parent-1");
+    const later = store.receive(receive({ sourceId: "later", intakeId: "later" }));
+    store.markSent(later.id, "parent-1");
+    store.route(later.id, "parent-1", { kind: "todo", todoText: "later work" });
+    store.releaseTarget("parent-1");
+    expect(store.nextTodo("lane-a")).toBeNull();
+    expect(() => store.claimTodo(uncertain.id, "child-1")).toThrow("conflict");
+    expect(() => store.claimTodo(later.id, "child-2")).toThrow("conflict");
+    store.close();
+    store = open(file);
+    expect(store.get(uncertain.id, "lane-a")?.targetRequestId).toBe("parent-1");
+    expect(store.get(uncertain.id, "lane-a")?.deliveryState).toBe("sent");
+    expect(store.nextTodo("lane-a")).toBeNull();
+    const routed = store.route(uncertain.id, "parent-1", { kind: "mixed", steerText: "already applied", todoText: "independent first work" });
+    expect(store.route(uncertain.id, "parent-1", { kind: "mixed", steerText: "already applied", todoText: "independent first work" })).toEqual(routed);
+    expect(store.nextTodo("lane-a")?.todoText).toBe("independent first work");
+    store.claimTodo(uncertain.id, "child-1");
+    store.completeTodo(uncertain.id, "child-1");
+    expect(store.nextTodo("lane-a")?.id).toBe(later.id);
+  });
+
+  test("only an explicit no-consumption result detaches sent input, idempotently across restart", () => {
+    const file = path();
+    let store = open(file);
+    const row = store.receive(receive());
+    store.markSent(row.id, "parent-1");
+    store.releaseTarget("parent-1");
+    expect(() => store.requeueUnconsumed(row.id, "foreign-request")).toThrow("conflict");
+    const requeued = store.requeueUnconsumed(row.id, "parent-1");
+    expect(requeued.targetRequestId).toBeNull();
+    expect(requeued.deliveryState).toBe("received");
+    expect(requeued.payload.text).toBe("original message");
+    expect(store.nextTodo("lane-a")?.id).toBe(row.id);
+    expect(() => store.route(row.id, "parent-1", { kind: "steer", steerText: "stale" })).toThrow("conflict");
+    store.close();
+    store = open(file);
+    expect(store.requeueUnconsumed(row.id, "parent-1")).toEqual(requeued);
+    store.markSent(row.id, "new-parent");
+    // Retrying an old refusal cannot detach the new target.
+    expect(store.requeueUnconsumed(row.id, "parent-1").targetRequestId).toBe("new-parent");
+    store.route(row.id, "new-parent", { kind: "steer", steerText: "consumed now" });
+    expect(() => store.requeueUnconsumed(row.id, "new-parent")).toThrow("conflict");
+    expect(store.nextTodo("lane-a")).toBeNull();
   });
 
   test("clarify stays pending and can be resolved by the same request", () => {
@@ -199,6 +252,18 @@ describe("durable follow-up receipts", () => {
     expect(store.pending("lane-a").map(item => item.id)).toEqual([row.id]);
     store.route(row.id, "parent-1", { kind: "todo", todoText: "resolved independent task" });
     expect(store.nextTodo("lane-a")?.todoText).toBe("resolved independent task");
+  });
+
+  test("preserves exact empty text for image-only and file-only inputs but rejects an empty message", () => {
+    const store = open();
+    const image = { mime: "image/png", filename: "image.png", dataBase64: "AQID" };
+    const file = { filename: "source.txt", mime: "text/plain", sizeBytes: 3, sha256: "a".repeat(64), path: "/private/snapshots/source.txt" };
+    const imageOnly = store.receive(receive({ payload: { text: "", images: [image] } }));
+    const fileOnly = store.receive(receive({ sourceId: "file-only", intakeId: "file-only", payload: { text: "", files: [file] } }));
+    expect(imageOnly.payload).toEqual({ text: "", images: [image] });
+    expect(fileOnly.payload).toEqual({ text: "", files: [file] });
+    expect(store.findBySource("lane-a", "message-1")?.payload.text).toBe("");
+    expect(() => store.receive(receive({ sourceId: "empty", payload: { text: "", images: [], files: [] } }))).toThrow("invalid_input");
   });
 
   test("rejects invalid or oversized inputs and routing without truncating stored content", () => {

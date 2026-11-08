@@ -162,7 +162,7 @@ export class ConversationFollowupStore {
       db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;");
       db.transaction(() => {
         const version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? 0;
-        if (version !== 0 && version !== 1) fail("CONFLICT");
+        if (version !== 0 && version !== 1 && version !== 2) fail("CONFLICT");
         db.exec(`CREATE TABLE IF NOT EXISTS conversation_followups (
           sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, lane_key TEXT NOT NULL, source_id TEXT NOT NULL,
           intake_id TEXT NOT NULL, original_target_request_id TEXT, target_request_id TEXT, payload_json TEXT NOT NULL,
@@ -174,7 +174,9 @@ export class ConversationFollowupStore {
         CREATE INDEX IF NOT EXISTS conversation_followups_lane ON conversation_followups(lane_key, sequence);
         CREATE INDEX IF NOT EXISTS conversation_followups_target ON conversation_followups(target_request_id);
         CREATE TABLE IF NOT EXISTS released_followup_targets (request_id TEXT PRIMARY KEY);
-        PRAGMA user_version=1;`);
+        CREATE TABLE IF NOT EXISTS unconsumed_followup_receipts (followup_id TEXT NOT NULL, request_id TEXT NOT NULL,
+          PRIMARY KEY(followup_id, request_id));
+        PRAGMA user_version=2;`);
       }).immediate();
       return new ConversationFollowupStore(path, db);
     } catch (error) { db.close(); throw error; }
@@ -223,12 +225,14 @@ export class ConversationFollowupStore {
   pending(laneKey: string): readonly ConversationFollowupRow[] {
     return this.rows("SELECT * FROM conversation_followups WHERE lane_key=? AND admitted_request_id IS NULL AND (disposition IS NULL OR disposition='clarify') ORDER BY sequence", laneKey);
   }
+  /** Persist dispatch intent BEFORE RPC. A timeout leaves it sent; retry the same immutable receipt ID. */
   markSent(id: string, requestId: string): ConversationFollowupRow {
     parse(identifier, requestId);
     return this.db.transaction(() => {
       const row = this.raw(id);
       if (row.target_request_id === requestId && row.delivery_state === "sent") return view(row);
       if (row.admitted_request_id || (row.target_request_id !== null && row.target_request_id !== requestId) || this.released(requestId) ||
+          this.db.query("SELECT 1 FROM unconsumed_followup_receipts WHERE followup_id=? AND request_id=?").get(id, requestId) ||
           (row.disposition !== null && row.disposition !== "clarify")) fail("CONFLICT");
       this.db.query("UPDATE conversation_followups SET target_request_id=?,delivery_state='sent',sent_at=? WHERE id=?").run(requestId, Date.now(), id);
       return view(this.raw(id));
@@ -243,17 +247,22 @@ export class ConversationFollowupStore {
       const row = this.raw(id);
       if (row.target_request_id !== requestId || row.delivery_state !== "sent") fail("CONFLICT");
       if (row.disposition === decision.kind && row.steer_text === steer && row.todo_text === todo) return view(row);
-      if (row.admitted_request_id || this.released(requestId) || (row.disposition !== null && row.disposition !== "clarify")) fail("CONFLICT");
+      // A sealed target may already have consumed this sent input. Its durable receipt remains authoritative.
+      if (row.admitted_request_id || (row.disposition !== null && row.disposition !== "clarify")) fail("CONFLICT");
       this.db.query("UPDATE conversation_followups SET disposition=?,steer_text=?,todo_text=?,routed_at=? WHERE id=?").run(decision.kind, steer, todo, Date.now(), id);
       return view(this.raw(id));
     }).immediate();
   }
-  /** A reserved child blocks later admissions until terminal task evidence is recorded. */
+  /** Reserved children and older uncertain sent inputs block later FIFO admissions until reconciled. */
   nextTodo(laneKey: string): ConversationFollowupRow | null {
     parse(identifier, laneKey);
     const row = this.db.query<SqlRow, [string]>(`SELECT * FROM conversation_followups WHERE lane_key=? AND ${TODO_ELIGIBLE}
       AND NOT EXISTS (SELECT 1 FROM conversation_followups active WHERE active.lane_key=conversation_followups.lane_key
-      AND active.admitted_request_id IS NOT NULL AND active.completed_at IS NULL) ORDER BY sequence LIMIT 1`).get(laneKey);
+      AND active.admitted_request_id IS NOT NULL AND active.completed_at IS NULL)
+      AND NOT EXISTS (SELECT 1 FROM conversation_followups uncertain WHERE uncertain.lane_key=conversation_followups.lane_key
+      AND uncertain.sequence<conversation_followups.sequence AND uncertain.admitted_request_id IS NULL
+      AND uncertain.delivery_state='sent' AND uncertain.target_request_id IS NOT NULL
+      AND (uncertain.disposition IS NULL OR uncertain.disposition='clarify')) ORDER BY sequence LIMIT 1`).get(laneKey);
     return row ? view(row) : null;
   }
   claimTodo(id: string, requestId: string): ConversationFollowupRow {
@@ -279,13 +288,33 @@ export class ConversationFollowupStore {
       return view(this.raw(id));
     }).immediate();
   }
-  /** Final delivery/cancel seals the target. Unclassified inputs become FIFO work; consumed steer stays consumed. */
+  /**
+   * Final delivery/cancel seals the target. Detach only never-sent input; dispatch intent may already be consumed.
+   * Sent bindings survive until a late route receipt or an authoritative no-consumption result reconciles them.
+   */
   releaseTarget(requestId: string): void {
     parse(identifier, requestId);
     this.db.transaction(() => {
       this.db.query("INSERT OR IGNORE INTO released_followup_targets(request_id) VALUES(?)").run(requestId);
       this.db.query(`UPDATE conversation_followups SET target_request_id=NULL,delivery_state='received',sent_at=NULL
-        WHERE target_request_id=? AND admitted_request_id IS NULL AND (disposition IS NULL OR disposition='clarify')`).run(requestId);
+        WHERE target_request_id=? AND delivery_state='received' AND admitted_request_id IS NULL
+        AND (disposition IS NULL OR disposition='clarify')`).run(requestId);
+    }).immediate();
+  }
+  /**
+   * Host-only reconciliation after authoritative Runtime refusal/no-consumption. NEVER call for timeout/disconnect.
+   * Persisted refusal evidence makes retries harmless even if this input has since bound to another target.
+   */
+  requeueUnconsumed(id: string, requestId: string): ConversationFollowupRow {
+    parse(identifier, requestId);
+    return this.db.transaction(() => {
+      const row = this.raw(id);
+      if (this.db.query("SELECT 1 FROM unconsumed_followup_receipts WHERE followup_id=? AND request_id=?").get(id, requestId)) return view(row);
+      if (row.target_request_id !== requestId || row.delivery_state !== "sent" || row.admitted_request_id ||
+          (row.disposition !== null && row.disposition !== "clarify")) fail("CONFLICT");
+      this.db.query("INSERT INTO unconsumed_followup_receipts(followup_id,request_id) VALUES(?,?)").run(id, requestId);
+      this.db.query("UPDATE conversation_followups SET target_request_id=NULL,delivery_state='received',sent_at=NULL WHERE id=?").run(id);
+      return view(this.raw(id));
     }).immediate();
   }
   forTarget(requestId: string): readonly ConversationFollowupRow[] {
