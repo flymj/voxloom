@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { SCHEMA_V35 } from "../../src/accounts/personal-tools/control-store.ts";
-import { migrateTwins35To36, migrateTwins36To37 } from "../../src/accounts/personal-tools/digital-twin/multi-migration.ts";
+import { migrateTwins35To36, migrateTwins36To37, migrateTwins37To38 } from "../../src/accounts/personal-tools/digital-twin/multi-migration.ts";
 import { TwinInstances } from "../../src/accounts/personal-tools/digital-twin/instances.ts";
 import type { TwinMessage } from "../../src/accounts/personal-tools/digital-twin/admission.ts";
 
@@ -9,7 +9,7 @@ const owner = "11111111-1111-4111-8111-111111111111";
 export function monitorFixture(ownerAccountId = owner) {
   const db = new Database(":memory:");
   db.exec(SCHEMA_V35);
-  db.transaction(() => { migrateTwins35To36(db); migrateTwins36To37(db); }).immediate();
+  db.transaction(() => { migrateTwins35To36(db); migrateTwins36To37(db); migrateTwins37To38(db); }).immediate();
   const instances = new TwinInstances(db, () => true);
   const identity = { ownerAccountId, organizationId: "org", subjectId: "subject", generation: 1 };
   const instance = instances.create(ownerAccountId, { name: "Monitor", agentId: "agent", identity, defaultAliases: ["helper"] });

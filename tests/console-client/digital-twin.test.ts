@@ -30,6 +30,11 @@ async function workbenchHarness(overrides: { boundAgentMissing?: boolean; groupC
   let agentsVisible = !overrides.boundAgentMissing;
   let conflictBumped = false;
   const commit = (body: any) => {
+    if (body.expectedRevision !== currentInstance.revision) throw responseError(409, { code: "CONFLICT" });
+    for (const patch of body.groups ?? []) {
+      const group = currentGroups.find(item => item.id === patch.id);
+      if (!group || group.revision !== patch.expectedRevision) throw responseError(409, { code: "CONFLICT" });
+    }
     saved = true;
     const { groups: groupPatches, ...instancePatch } = body;
     const canonicalName = (instancePatch.name ?? currentInstance.name).trim();
@@ -267,6 +272,20 @@ test("unknown transport and generic failures keep the draft and use the approved
     expect(h.byId("twin-additional-instructions").value).toBe("先给结论");
     h.dispose();
   }
+});
+
+test("adding a session group while another field is dirty keeps both", async () => {
+  const h = await workbenchHarness();
+  await h.page.refresh(); await flush();
+  h.input("twin-additional-instructions", "先给结论");
+  h.input("twin-add-group-query", "客服");
+  h.button("搜索群").click(); await flush();
+  h.button("添加").click(); await flush();
+  expect(h.byId("twin-select-eeeeeeee-1111-4111-8111-111111111111")).toBeDefined();
+  expect(h.page.node.textContent).toContain("已添加会话群「客服群」。");
+  expect(h.page.node.textContent).toContain("分身追加指令");
+  expect(h.page.isDirty()).toBe(true);
+  h.dispose();
 });
 
 test("sharing previews and confirms separately from the unified save", async () => {

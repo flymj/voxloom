@@ -73,6 +73,7 @@ export const twinCopy = {
   addGroupAdd: "添加",
   addGroupAdded: (name: string) => `已添加会话群「${name}」。`,
   addGroupIncomplete: "群列表未完整读取，请更换关键词重试。",
+  shareConfirmed: "共享能力已确认。",
   additionalTooLong: "分身追加指令最多 4000 个字符，请精简后再保存。",
   triggerRequired: "请填写至少一个触发名，或把回复方式改为“仅真实 @ 时回复”。",
   aliasConflict: (alias: string, twin: string) => `触发名“${alias}”已被同群的分身“${twin}”使用，未保存任何修改。请更换触发名。`,

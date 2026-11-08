@@ -189,8 +189,9 @@ export function createTwinInstanceWorkbench(ctx: FeatureContext, twinId: string,
   let fieldError: { key: string; text: string } | null = null;
   let shareEdit: ShareEdit | null = null;
   let agentListWarning = "";
-  let agentNavigation = false;
+  let agentNavigation = false, navigationToken = 0;
   let candidates: Array<{ id: string; name: string; hint: string }> = [];
+  let addGroupOpen = false, addGroupQuery = "";
 
   const current = () => !disposed && ctx.isCurrent();
   const groupDraft = (id: string): TwinGroupDraft => draft.snapshot().groups.find(group => group.id === id) ?? (() => { throw Error("unknown twin group"); })();
@@ -255,6 +256,10 @@ export function createTwinInstanceWorkbench(ctx: FeatureContext, twinId: string,
     if (!current() || busy || saving) return;
     if (!create && !draft.snapshot().config.agentId) return;
     agentNavigation = true;
+    const token = ++navigationToken;
+    // A refused navigation never reaches beforeLeave; do not let the bypass
+    // outlive the attempt and silently skip a later leave prompt.
+    setTimeout(() => { if (navigationToken === token) agentNavigation = false; }, 1500);
     resumed = true;
     const editHash = draft.suspendForAgentNavigation();
     ctx.navigate(create ? "#agents/new" : editHash);
@@ -323,7 +328,7 @@ export function createTwinInstanceWorkbench(ctx: FeatureContext, twinId: string,
     if (dirty.length === 0) return;
     if (snapshot.config.name.trim() === "") { setFieldError("name", twinCopy.nameRequired); return; }
     if (snapshot.config.name.trim().length > 120) { setFieldError("name", twinCopy.nameTooLong); return; }
-    if (!snapshot.config.agentId || !agents.some(agent => agent.id === snapshot.config.agentId)) { setFieldError("agent", twinCopy.agentRequired); return; }
+    if (!snapshot.config.agentId || (agentListWarning === "" && !agents.some(agent => agent.id === snapshot.config.agentId))) { setFieldError("agent", twinCopy.agentRequired); return; }
     try { instanceAliases(snapshot.config.defaultAliases); } catch { setFieldError("aliases", twinCopy.aliasesInvalid); return; }
     if (snapshot.config.additionalInstructions.length > 4000) { setFieldError("additional", twinCopy.additionalTooLong); return; }
     for (const group of snapshot.groups) {
@@ -347,7 +352,10 @@ export function createTwinInstanceWorkbench(ctx: FeatureContext, twinId: string,
       const savedInstance = instanceView(record(saved).instance, twinId);
       const savedGroups = groupsOf(record(saved).groups, twinId);
       draft.applyAuthoritativeSave({ instance: { ...savedInstance, ownerAccountId: owner }, groups: savedGroups.map(group => groupDraftOf(group, savedInstance.defaultAliases)) });
-      config = savedInstance; groups = savedGroups; shareEdit = null;
+      const savedById = new Map(savedGroups.map(group => [group.id, group]));
+      const merged = groups.map(group => savedById.get(group.id) ?? group);
+      for (const group of savedGroups) if (!merged.some(item => item.id === group.id)) merged.push(group);
+      config = savedInstance; groups = merged; shareEdit = null;
       message.textContent = twinCopy.saved(dirty.length);
       try { await read(); }
       catch { message.textContent = twinCopy.refreshFailed; }
@@ -356,11 +364,14 @@ export function createTwinInstanceWorkbench(ctx: FeatureContext, twinId: string,
   }
 
   function render(): void {
+    agentNavigation = false;
     scrub(body); body.replaceChildren();
     if (!current() || !loaded) return;
     const snapshot = draft.snapshot(), cfg = snapshot.config;
     const header = el("header", "twin-toolbar");
-    header.append(el("h1", "", (cfg.name || "数字分身") + " · 数字分身"), button(twinCopy.back, () => { if (!busy) ctx.navigate("#digital-twins"); }));
+    const title = el("h1", "", (cfg.name || "数字分身") + " · 数字分身");
+    title.id = "twin-title";
+    header.append(title, button(twinCopy.back, () => { agentNavigation = false; if (!busy) ctx.navigate("#digital-twins"); }));
     body.append(header);
     if (additionalNotice) { body.append(note(additionalNotice)); additionalNotice = ""; }
     if (config && config.archivedAt !== null) body.append(note(twinCopy.archived));
@@ -412,9 +423,12 @@ export function createTwinInstanceWorkbench(ctx: FeatureContext, twinId: string,
     }
     sidebar.append(groupList);
     const addGroupSection = el("details", "twin-add-group");
-    const query = input("twin-add-group-query", "");
+    addGroupSection.open = addGroupOpen;
+    addGroupSection.addEventListener("toggle", () => { addGroupOpen = addGroupSection.open; });
+    const query = input("twin-add-group-query", addGroupQuery);
     query.maxLength = 128;
-    const search = button(twinCopy.addGroupSearch, () => void searchGroups(query.value));
+    query.addEventListener("input", () => { addGroupQuery = query.value; });
+    const search = button(twinCopy.addGroupSearch, () => { addGroupOpen = true; addGroupQuery = query.value; void searchGroups(query.value); });
     search.id = "twin-add-group-search";
     search.disabled = busy || saving;
     addGroupSection.append(el("summary", "", twinCopy.addGroup), field(twinCopy.addGroupQuery, query), search);
@@ -452,10 +466,21 @@ export function createTwinInstanceWorkbench(ctx: FeatureContext, twinId: string,
     savebar.append(save);
     body.append(savebar);
     if (config && config.archivedAt !== null) for (const control of body.querySelectorAll("input,select,textarea")) (control as HTMLInputElement).disabled = true;
-    if (busy) for (const control of body.querySelectorAll("button,input,select,textarea")) (control as HTMLInputElement).disabled = true;
+    if (busy || saving) for (const control of body.querySelectorAll("button,input,select,textarea")) (control as HTMLInputElement).disabled = true;
   }
 
+  function clearFieldFeedback(): void {
+    if (!fieldError) return;
+    body.querySelector("#twin-error-" + fieldError.key.replace(":", "-"))?.remove();
+    for (const control of body.querySelectorAll("[aria-invalid=true]")) { control.removeAttribute("aria-invalid"); control.removeAttribute("aria-describedby"); }
+    fieldError = null;
+    if ((message.textContent ?? "").startsWith(twinCopy.saveFailed)) message.textContent = "";
+  }
   function syncSaveBar(): void {
+    agentNavigation = false;
+    clearFieldFeedback();
+    const title = body.querySelector("#twin-title");
+    if (title) title.textContent = (draft.snapshot().config.name || "数字分身") + " · 数字分身";
     const summary = body.querySelector("#twin-save-summary") as HTMLElement | null;
     const save = body.querySelector("#twin-save-button") as HTMLButtonElement | null;
     if (summary) summary.textContent = saving ? twinCopy.savingSummary : draft.dirtyText();
@@ -545,6 +570,7 @@ export function createTwinInstanceWorkbench(ctx: FeatureContext, twinId: string,
   async function searchGroups(query: string): Promise<void> {
     if (!current() || busy || saving) return;
     const value = query.trim();
+    addGroupOpen = true; addGroupQuery = query;
     if (!value) { message.textContent = twinCopy.addGroupEmpty; return; }
     busy = true; render();
     try {
@@ -561,6 +587,7 @@ export function createTwinInstanceWorkbench(ctx: FeatureContext, twinId: string,
     try {
       const saved = groupsOf(await ctx.request(base + "/groups", { method: "POST", body: { candidateIds: [candidate.id] } }), twinId);
       candidates = [];
+      for (const group of saved) draft.mergeServerGroup(groupDraftOf(group, draft.snapshot().config.defaultAliases));
       await read();
       const added = saved[0]?.id;
       if (added && groups.some(group => group.id === added)) { selectedGroupId = added; draft.selectGroup(added); }
@@ -596,7 +623,7 @@ export function createTwinInstanceWorkbench(ctx: FeatureContext, twinId: string,
       const saved = groupsOf([await ctx.request(`${base}/groups/${edit.groupId}/share-confirm`, { method: "POST", body: { token: edit.plan.token, expectedRevision: edit.revision } })], twinId)[0];
       if (!saved || saved.id !== edit.groupId) throw Error("invalid group");
       shareEdit = null;
-      try { await read(); draft.rebase({ groups: groups.map(group => ({ id: group.id, revision: group.revision })) }); message.textContent = "共享能力已确认。"; }
+      try { await read(); draft.rebase({ groups: groups.map(group => ({ id: group.id, revision: group.revision })) }); message.textContent = twinCopy.shareConfirmed; }
       catch { message.textContent = twinCopy.refreshFailed; }
     } catch (error) { if (current()) message.textContent = shareFailure(error, draft.snapshot().groups.find(item => item.id === edit.groupId)); }
     finally { busy = false; if (current()) render(); }
@@ -724,8 +751,8 @@ export function createTwinInstanceWorkbench(ctx: FeatureContext, twinId: string,
     panel.append(note(twinCopy.shareScope));
     const advanced = el("details", "twin-advanced");
     advanced.append(el("summary", "", twinCopy.advanced), note(twinCopy.advancedHelp));
-    const selfTrigger = check(`twin-self-trigger-${group.id}`, twinCopy.selfTrigger, group.selfTriggerEnabled, value => { draft.editGroup(group.id, { selfTriggerEnabled: value }); syncSaveBar(); });
-    const hostAccess = check(`twin-host-access-${group.id}`, twinCopy.hostAccess, group.hostExecutionAuthorized, value => { draft.editGroup(group.id, { hostExecutionAuthorized: value }); syncSaveBar(); });
+    const selfTrigger = check(`twin-self-trigger-${group.id}`, twinCopy.selfTrigger, group.selfTriggerEnabled, value => { draft.editGroup(group.id, { selfTriggerEnabled: value }); syncSaveBar(); syncDirtyMarkers(); });
+    const hostAccess = check(`twin-host-access-${group.id}`, twinCopy.hostAccess, group.hostExecutionAuthorized, value => { draft.editGroup(group.id, { hostExecutionAuthorized: value }); syncSaveBar(); syncDirtyMarkers(); });
     advanced.append(field(twinCopy.selfTrigger, selfTrigger.querySelector("input") as HTMLInputElement), note(twinCopy.selfTriggerHelp), field(twinCopy.hostAccess, hostAccess.querySelector("input") as HTMLInputElement), note(twinCopy.hostAccessHelp));
     panel.append(advanced);
     const monitor = el("section", "twin-monitor-section");
@@ -762,7 +789,7 @@ export function createTwinInstanceWorkbench(ctx: FeatureContext, twinId: string,
     isDirty: () => draft.dirtyItems().length > 0,
     beforeLeave: async () => {
       if (!current()) return true;
-      if (agentNavigation) { agentNavigation = false; return true; }
+      if (agentNavigation) { agentNavigation = false; navigationToken++; return true; }
       if (busy || saving) return false;
       if (draft.dirtyItems().length === 0) return true;
       return await ctx.dialogs.ask(twinCopy.leaveTitle, draft.leaveDescription(), [[ "stay", twinCopy.leaveStay ], ["leave", twinCopy.leaveDiscard]] as const, "stay") === "leave";

@@ -136,6 +136,12 @@ export function createTwinDraftStore() {
       state.groups[index] = { ...state.groups[index]!, ...patch };
       state.epoch++;
     },
+    mergeServerGroup(group: TwinGroupDraft): void {
+      const index = state.groups.findIndex(item => item.id === group.id);
+      if (index >= 0) state.groups[index] = structuredClone(group);
+      else state.groups.push(structuredClone(group));
+      state.baselineGroups = [...state.baselineGroups.filter(item => item.id !== group.id), structuredClone(group)];
+    },
     revertGroup(id: string): void {
       const index = state.groups.findIndex(group => group.id === id);
       const baseline = state.baselineGroups.find(group => group.id === id);

@@ -9,7 +9,7 @@ const positive=natural.refine(n=>n>0);
 const aliases=z.array(z.string().regex(/^[\p{L}\p{N}_-]{1,32}$/u)).max(8).transform(normalizeTwinAliases);
 const name=z.string().trim().min(1).max(120).regex(/^[^\x00-\x1f\x7f-\x9f]+$/u).refine(value=>value.isWellFormed());
 const agent=z.string().regex(/^[A-Za-z0-9._-]{1,128}$/);
-const instructions=z.string().max(4000).refine(value=>! /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(value));
+const instructions=z.string().max(4000).refine(value=>value.isWellFormed() && ! /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(value));
 export const twinInstanceObserver=z.object({organizationId:z.string().min(1).max(128),subjectId:z.string().min(1).max(128),generation:natural}).strict();
 export const twinInstanceView=z.object({id:uuid,name,agentId:agent,enabled:z.boolean(),revision:positive,defaultAliases:aliases,archivedAt:natural.nullable(),bindingCount:natural.nullable(),state:twinStatusView.shape.state.nullable(),observer:twinInstanceObserver,additionalInstructions:instructions}).strict();
 export const twinInstancesView=z.object({instances:z.array(twinInstanceView).max(500),legacyDefaultId:uuid.nullable()}).strict().refine(value=>new Set(value.instances.map(item=>item.id)).size===value.instances.length&&(!value.legacyDefaultId||value.instances.some(item=>item.id===value.legacyDefaultId)));

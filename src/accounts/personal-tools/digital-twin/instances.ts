@@ -139,14 +139,14 @@ export class TwinInstances {
    const before=this.get(owner,twinId);if(!before)fail('NOT_FOUND');
    const aliasesBumped=patch.defaultAliases!==undefined
      && JSON.stringify(normalizeTwinAliases(patch.defaultAliases))!==JSON.stringify(before.defaultAliases);
+   const inherited=new Map<string,number>(this.db.query<{id:string;revision:number},[string,string]>('SELECT id,revision FROM twin_groups WHERE owner=? AND twin_id=? AND alias_override_json IS NULL').all(owner,twinId).map(row=>[row.id,row.revision]));
    const {groups:groupPatches,...instancePatch}=patch;
    const instance=this.update(owner,twinId,expectedRevision,instancePatch);
    const groups=groupPatches.map(({id,expectedRevision,...groupPatch})=>{
-    // A default-alias change advances every inherited binding once. Accept that
-    // single bump for an inherited patch issued from the same snapshot so the
-    // one atomic save cannot conflict with its own instance update.
+    // A default-alias change advances every binding that inherited aliases at
+    // snapshot time, even if this same patch now pins an override on it.
     let expected=expectedRevision;
-    if(aliasesBumped && groupPatch.aliasOverride===null){
+    if(aliasesBumped && inherited.get(id)===expectedRevision){
      const row=this.db.query<{revision:number},[string,string,string]>('SELECT revision FROM twin_groups WHERE owner=? AND twin_id=? AND id=?').get(owner,twinId,id);
      if(row && row.revision===expectedRevision+1)expected=row.revision;
     }

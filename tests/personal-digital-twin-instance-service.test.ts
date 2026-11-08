@@ -35,5 +35,14 @@ test('one configuration save changes default aliases and inherited group routing
   expect(saved.instance.defaultAliases).toEqual(['release']);expect(saved.groups[0]).toMatchObject({triggerAliases:['release'],replyMode:'automatic',revision:3});expect(changes).toBe(1);
  }finally{f.close();}
 });
+test('one configuration save may pin an inherited group while changing default aliases',async()=>{
+ for(const aliasOverride of [[],['PIN']] as string[][]){
+  const f=fixture({search:async()=>({complete:true,candidates:[{conversationId:'room',name:'群'}]})});
+  try{const twin=await f.service.create(owner,{name:'发布助手',agentId:'agent',defaultAliases:['work']});const found=await f.service.search(owner,twin.id,'群');const [group]=await f.service.selectGroups(owner,twin.id,[found.candidates[0]!.id]);
+   const saved=await f.service.saveConfiguration(owner,twin.id,{expectedRevision:twin.revision,defaultAliases:['release'],groups:[{id:group!.id,expectedRevision:group!.revision,enabled:true,replyMode:'approval',hostExecutionAuthorized:false,selfTriggerEnabled:false,aliasOverride,defaultReceiver:true,instructions:'',monitorEnabled:false,monitorAction:'prompt'}]});
+   expect(saved.groups[0]).toMatchObject({revision:3,aliasOverride:aliasOverride.map(value=>value.toLowerCase()),triggerAliases:aliasOverride.length?['pin']:[]});
+  }finally{f.close();}
+ }
+});
 test('create and config round-trip additional instructions without weakening Agent ownership',async()=>{const f=fixture();try{const created=await f.service.create(owner,{name:'发布助手',agentId:'agent',defaultAliases:['release'],additionalInstructions:'先给发布结论'});expect(created.additionalInstructions).toBe('先给发布结论');expect((await f.service.config(owner,created.id)).additionalInstructions).toBe('先给发布结论');const multiline=await f.service.saveConfig(owner,created.id,{expectedRevision:created.revision,additionalInstructions:'第一行\n第二行'});expect(multiline.additionalInstructions).toBe('第一行\n第二行');await expect(f.service.saveConfig(owner,created.id,{expectedRevision:multiline.revision,additionalInstructions:'bad\u0000body'})).rejects.toThrow();await expect(f.service.create(owner,{name:'越权',agentId:'foreign',additionalInstructions:'不得写入'})).rejects.toThrow();expect(f.instances.list(owner).filter(item=>item.name==='越权')).toEqual([]);}finally{f.close();}});
 test('delete removes any instance state and notifies the host only after the row is gone',async()=>{const deleted:unknown[]=[];const f=fixture({deleted:async(o,t)=>{deleted.push([o,t]);}});try{const a=await create(f.service,'删除我','gone');expect(deleted).toEqual([]);await f.service.delete(owner,a.id,{expectedRevision:1});expect(deleted).toEqual([[owner,a.id]]);expect(f.instances.get(owner,a.id)).toBeNull();expect((await f.service.list(owner)).instances).toHaveLength(0);await expect(f.service.delete(owner,a.id,{expectedRevision:1})).rejects.toThrow();await expect(f.service.delete(other,a.id,{expectedRevision:1})).rejects.toThrow();}finally{f.close();}});

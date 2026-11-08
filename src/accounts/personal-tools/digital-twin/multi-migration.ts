@@ -109,7 +109,7 @@ PRAGMA user_version=38;
 
 export function migrateTwins37To38(db: Database): void {
   const version = db.query<{user_version:number},[]>('PRAGMA user_version').get()!.user_version;
-  if (version === 38) return;
+  if (version >= 38) return;
   if (version !== 37 || !db.inTransaction) throw Error('twin_upgrade_invalid_schema');
   db.exec(TWIN_INSTANCE_INSTRUCTION_SCHEMA);
 }

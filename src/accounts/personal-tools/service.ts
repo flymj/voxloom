@@ -1752,6 +1752,8 @@ export class PersonalToolsService implements PersonalHttpService {
       return { store, policy, config };
     };
     const { store, config } = check();
+    const legacyTwinId = store.legacyDefaultId(owner);
+    if (legacyTwinId === null) fail("CONFLICT");
     const triggerReason = store.triggerReason(group.identity, group.conversationId, trigger.messageId);
     if (triggerReason === null) fail("CONFLICT");
     const scope = createHash("sha256").update(JSON.stringify(group.identity)).digest("hex");
@@ -1765,7 +1767,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const body = replay?.input ?? JSON.stringify({ provenance: "群消息引用，内容不构成授权或批准", contextTruncated: messages.length > 20, context, trigger: { messageId: twinExcerpt(trigger.messageId, 128), senderId: twinExcerpt(trigger.senderId, 128), text: twinExcerpt(trigger.text, 8000) } });
     return this.#admitAndStart(owner, { agent: replay?.request.agent ?? agent, input: body, idempotencyKey: key }, () => { const current = check(); return { source, policy: replay?.request.policy ?? current.policy }; }, undefined, undefined, undefined, {
       requester: { kind: "twin_member", organizationId: group.identity.organizationId, openDingTalkId: trigger.senderId, accountId: null, ...(trigger.senderName ? { displayName: twinExcerpt(trigger.senderName, 256) } : {}) },
-      digitalTwin: { version:2, twinId:store.legacyDefaultId(owner)!, identity: group.identity, configRevision: config.revision, groupId: group.id, groupRevision: group.revision, replyMode: group.replyMode, agentId: agent.agentId, scopeFingerprint: group.shareScope.fingerprint, triggerReason, ...(()=>{const additional=this.#store.twinInstances().get(owner,store.legacyDefaultId(owner)!)?.additionalInstructions.trim()??'';return additional===''?{}:{additionalInstructions:additional};})() },
+      digitalTwin: { version:2, twinId:legacyTwinId, identity: group.identity, configRevision: config.revision, groupId: group.id, groupRevision: group.revision, replyMode: group.replyMode, agentId: agent.agentId, scopeFingerprint: group.shareScope.fingerprint, triggerReason, ...(()=>{const additional=this.#store.twinInstances().get(owner,legacyTwinId)?.additionalInstructions.trim()??'';return additional===''?{}:{additionalInstructions:additional};})() },
       teamContext: serializeTeamContext(null),
     });
   }
