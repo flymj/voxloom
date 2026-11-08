@@ -13,7 +13,7 @@ import {readStoredQuarantineReceipt,QuarantinePostFenceFailure,type QuarantineBa
 import {migrateTwins35To36,migrateTwins36To37,migrateTwins37To38,twin35MigrationPolicy,TWIN_MONITOR_SCHEMA,TWIN_INSTANCE_INSTRUCTION_SCHEMA} from './multi-migration.ts';
 import {acquireLinuxSqliteLease,assertLinuxSqliteLeaseRuntime} from './linux-sqlite-lease.ts';
 import {isProvenSeparateLinuxDeployment,linuxOfflineProcessScopePolicy} from './linux-offline-process-scope.ts';
-import {retainedCleanupTickets,preserveAdditiveUpgrade} from './additive-upgrade.ts';
+import {retainedCleanupTickets,preserveAdditiveUpgrade,readFinalizedRows,readFinalizedRow} from './additive-upgrade.ts';
 type KernelLease=ReturnType<typeof acquireLinuxSqliteLease>;
 
 /** Evidence is sampled both before and after the SQLite write lock is acquired. */
@@ -32,7 +32,7 @@ function assertEvidence(evidence: OfflineEvidence): void {
 }
 
 function assertDurableQuiescence(db: Database,allowedRuntimeTickets:readonly string[]=[],allowedActive:readonly {taskId:string;rowHash:string}[]=[]): void {
-  const version=db.query<{user_version:number},[]>('PRAGMA user_version').get()!.user_version;
+  const version=readFinalizedRow<{user_version:number}>(db,'PRAGMA user_version')!.user_version;
   if(version!==0 && (version<4 || version>38)) throw new Error('twin_upgrade_invalid_schema');
   const all = version===0;
   const checks = [
@@ -41,21 +41,21 @@ function assertDurableQuiescence(db: Database,allowedRuntimeTickets:readonly str
   ];
   if(all || version>=29) checks.push('SELECT 1 FROM personal_twin_stream_owners LIMIT 1','SELECT 1 FROM personal_twin_stream_subscriptions WHERE stopped_at IS NULL LIMIT 1');
   if(all || version>=30) {
-    const active=db.query<Record<string,unknown>,[]>('SELECT * FROM twin_active_tasks').all();
+    const active=readFinalizedRows<Record<string,unknown>>(db,'SELECT * FROM twin_active_tasks');
     const allowed=new Map(allowedActive.map(row=>[row.taskId,row.rowHash]));
     if(allowed.size!==allowedActive.length || active.length!==allowed.size || active.some(row=>{
       const taskId=String(row.task_id),expected=allowed.get(taskId);
       if(!expected || quarantineDigest({kind:'twin_active',row})!==expected)return true;
-      return !db.query('SELECT 1 FROM personal_requests WHERE request_id=? AND revoked_at IS NOT NULL').get(taskId);
+      return !readFinalizedRow(db,'SELECT 1 FROM personal_requests WHERE request_id=? AND revoked_at IS NOT NULL',taskId);
     }))throw Error('twin_upgrade_durable_work_outstanding');
   }
   if(all || version>=31) checks.push("SELECT 1 FROM twin_drafts WHERE status='sending' LIMIT 1");
   if(version>=36) checks.push('SELECT 1 FROM twin_instance_active LIMIT 1');
   if(version>=37) checks.push("SELECT 1 FROM twin_monitor_evaluations WHERE state IN ('pending','matched') OR lease_until IS NOT NULL LIMIT 1");
   const allowed=new Set(allowedRuntimeTickets);
-  if(allowed.size?db.query<{ticket:string},[]>('SELECT ticket FROM personal_runtime_claims WHERE closed_at IS NULL').all().some(row=>!allowed.has(row.ticket)):!!db.query('SELECT 1 FROM personal_runtime_claims WHERE closed_at IS NULL LIMIT 1').get())throw Error('twin_upgrade_durable_work_outstanding');
+  if(allowed.size?readFinalizedRows<{ticket:string}>(db,'SELECT ticket FROM personal_runtime_claims WHERE closed_at IS NULL').some(row=>!allowed.has(row.ticket)):!!readFinalizedRow(db,'SELECT 1 FROM personal_runtime_claims WHERE closed_at IS NULL LIMIT 1'))throw Error('twin_upgrade_durable_work_outstanding');
   // Query failures are deliberate: a table required by this schema version must exist.
-  for (const sql of checks) if (db.query(sql).get()) throw new Error('twin_upgrade_durable_work_outstanding');
+  for (const sql of checks) if (readFinalizedRow(db,sql)) throw new Error('twin_upgrade_durable_work_outstanding');
 }
 
 function withLease<T>(leaseDirectory: string, run: () => T): T {

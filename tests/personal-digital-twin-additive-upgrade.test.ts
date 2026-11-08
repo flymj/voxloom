@@ -80,3 +80,13 @@ test('preservation detects a one-unit change above the JavaScript safe integer r
  f.db.exec('CREATE TABLE exact_integer(i INTEGER); INSERT INTO exact_integer VALUES(9223372036854775807)');
  const before=readFileSync(join(f.dir,'db.sqlite'));expect(()=>run()(f.db,f.dir,safe,db=>db.exec('UPDATE exact_integer SET i=9223372036854775806'))).toThrow();expect(readFileSync(join(f.dir,'db.sqlite'))).toEqual(before);
 }finally{f.close();}});
+// Catch a leaked cursor after the preview exceeds older Bun's 20-query cache.
+test('checked schema38 no-op finalizes every statement before returning',()=>{const f=fixture();try{
+ run()(f.db,f.dir,safe);
+ const prepare=f.db.prepare.bind(f.db),live=new Set<object>();let prepared=0;
+ f.db.prepare=((...args:Parameters<Database['prepare']>)=>{
+  const statement=prepare(...args),finalize=statement.finalize.bind(statement);prepared++;live.add(statement);
+  statement.finalize=()=>{live.delete(statement);finalize();};return statement;
+ }) as Database['prepare'];
+ try{run()(f.db,f.dir,safe);expect(prepared).toBeGreaterThan(20);expect(live.size).toBe(0);}finally{f.db.prepare=prepare;}
+}finally{f.close();}});
