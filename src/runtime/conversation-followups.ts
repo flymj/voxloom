@@ -16,7 +16,7 @@ export const followupRouteSchema = z.object({
   if ((value.kind === "todo" || value.kind === "mixed") && !value.todo_text?.trim()) ctx.addIssue({ code: "custom", message: "todo_text_required" });
 });
 export type FollowupRoute = z.infer<typeof followupRouteSchema>;
-export const followupReceiptSchema = z.object({ status: z.enum(["accepted", "deferred", "unsupported", "retry"]), followupId: z.string().min(1).max(200), route: followupRouteSchema.optional() }).strict().refine(value => !value.route || (value.status === "accepted" && value.route.followup_id === value.followupId), "followup_receipt_invalid");
+export const followupReceiptSchema = z.object({ status: z.enum(["accepted", "deferred", "unsupported", "retry", "unconsumed"]), followupId: z.string().min(1).max(200), route: followupRouteSchema.optional() }).strict().refine(value => !value.route || (value.status === "accepted" && value.route.followup_id === value.followupId), "followup_receipt_invalid");
 export type FollowupReceipt = z.infer<typeof followupReceiptSchema>;
 
 /** A parked snapshot may end in an unresolved approval tool call. Preserve
@@ -66,6 +66,10 @@ export class RuntimeFollowupBridge {
     try {
       const result = await this.ports.dispatch("runtime.coding.steer_run", { run_id: runId, message: followup.text, followup, ...(recoverOnly ? { recover_only: true } : {}) });
       if (result.accepted !== true || result.followup_id !== followup.id) throw new Error("followup_receipt_invalid");
+      if (result.delivery === "unconsumed") {
+        if (result.routing !== undefined || result.route !== undefined) throw new Error("followup_receipt_invalid");
+        return { status: "unconsumed", followupId: followup.id };
+      }
       const route = followupRouteSchema.safeParse(result.routing ?? result.route);
       return { status: "accepted", followupId: followup.id, ...(route.success ? { route: route.data } : {}) };
     } catch (error) {
