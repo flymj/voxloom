@@ -1,8 +1,71 @@
 import { expect, test } from "bun:test";
 import { featureHarness, flush } from "./support/feature-harness.ts";
-import { responseError } from "../../src/admin/console/client/core/errors.ts";
+import { ApiError, responseError } from "../../src/admin/console/client/core/errors.ts";
 
 const base = "/api/auth/v1/personal-digital-twin";
+const workbenchId = "aaaaaaaa-1111-4111-8111-111111111111";
+const workbenchGroupOne = "cccccccc-1111-4111-8111-111111111111";
+const workbenchGroupTwo = "dddddddd-1111-4111-8111-111111111111";
+const workbenchBase = `/api/auth/v1/personal-digital-twins/${workbenchId}`;
+const workbenchGroup = (id: string, name: string) => ({
+  id, twinId: workbenchId, name, enabled: true, replyMode: "approval" as const,
+  hostExecutionAuthorized: false, selfTriggerEnabled: false, triggerAliases: [], aliasOverride: null,
+  defaultReceiver: true, revision: 1, instructions: "", monitorEnabled: false, monitorAction: "prompt" as const,
+  share: { skills: [], plugins: [], mcp: [] },
+});
+async function workbenchHarness(overrides: { boundAgentMissing?: boolean; groupCount?: number; failure?: string } = {}) {
+  const groups = [workbenchGroup(workbenchGroupOne, "研发群"), ...(overrides.groupCount === 2 ? [workbenchGroup(workbenchGroupTwo, "运营群")] : [])];
+  const instance = {
+    id: workbenchId, name: "工作助手", agentId: "agent", enabled: false, revision: 1,
+    defaultAliases: [], archivedAt: null, bindingCount: groups.length, state: "ready",
+    observer: { organizationId: "org", subjectId: "self", generation: 1 }, additionalInstructions: "",
+  };
+  let saved = false;
+  return featureHarness("./features/personal-account/twin-instance-workbench.ts", "createTwinInstanceWorkbench", async (path, options) => {
+    if (path === "/api/auth/v1/agents") return overrides.boundAgentMissing ? [] : [{ agentId: "agent", ownerAccountId: "user_test", name: "工作助手", kind: "local" }];
+    if (path === `${workbenchBase}/config`) { if (overrides.failure === "refresh-failed" && saved) throw Error("read after save failed"); return instance; }
+    if (path === `${workbenchBase}/groups`) return groups;
+    if (path === `${workbenchBase}/drafts`) return [];
+    if (path === `${workbenchBase}/status`) return { state: "ready", reason: null, coverage: null, history: [], resourceIssues: [], transportScope: "account" };
+    if (path === "/api/auth/v1/plugins") return [];
+    if (path === `${workbenchBase}/configuration` && options?.method === "PUT") {
+      if (overrides.failure === "conflict-twin") throw new ApiError(409, "conflict", "instance revision changed");
+      if (overrides.failure === "unknown-save") throw new ApiError(0, "unavailable", "transport closed before acknowledgement");
+      saved = true;
+      const { groups: groupPatches, ...instancePatch } = options.body;
+      return { instance: { ...instance, ...instancePatch, revision: instance.revision + 1 }, groups: groupPatches.map((patch: any) => ({ ...groups.find(group => group.id === patch.id)!, ...patch, revision: patch.expectedRevision + 1 })) };
+    }
+    throw Error(path);
+  }, false, [workbenchId]);
+}
+
+test("basic settings edit inline and Agent navigation restores the draft", async () => {
+  const h = await workbenchHarness();
+  await h.page.refresh(); await flush();
+  expect(h.button("去 Agent 页面编辑")).toBeDefined();
+  expect(h.button("保存全部修改").disabled).toBe(true);
+  expect(h.page.node.textContent).not.toContain("保存分身");
+  expect(h.page.node.textContent).not.toContain("保存群设置");
+  h.input("twin-additional-instructions", "先给发布结论");
+  expect(h.page.node.textContent).toContain("分身追加指令");
+  h.button("去 Agent 页面编辑").click();
+  expect(h.navigations).toEqual(["#agents/agent/edit"]);
+  h.dispose();
+  const restored = await workbenchHarness();
+  await restored.page.refresh(); await flush();
+  expect(restored.byId("twin-additional-instructions").value).toBe("先给发布结论");
+  expect(restored.page.node.textContent).toContain("分身草稿已保留，返回后继续编辑。");
+  restored.dispose();
+});
+
+test("an unavailable bound Agent keeps other drafts and offers a replacement", async () => {
+  const h = await workbenchHarness({ boundAgentMissing: true });
+  await h.page.refresh(); await flush();
+  expect(h.page.node.textContent).toContain("当前绑定的 Agent 不可用（可能已删除或不再属于当前账号）。请重新选择；其他修改已保留。");
+  expect(h.page.node.textContent).not.toContain("无法读取此 Agent");
+  h.dispose();
+});
+
 test("each group clearly requests optional access to the owner's work environment", async () => {
   const id = "aaaaaaaa-1111-4111-8111-111111111111";
   const group = { id, name: "团队", enabled: false, replyMode: "approval", hostExecutionAuthorized: false, selfTriggerEnabled: false, triggerAliases: [], revision: 1, share: { skills: [], plugins: [], mcp: [] } };

@@ -103,6 +103,20 @@ export function createTwinDraftStore() {
   };
   return {
     open(input: TwinOpenInput): void { state = emptyState(input); suspended = null; },
+    isOpenFor(owner: string, twinId: string): boolean { return state.owner === owner && state.twinId === twinId; },
+    loadServer(input: TwinOpenInput): void {
+      const preserve = dirtyItemLabels().length > 0;
+      const next = emptyState(input);
+      state.owner = next.owner;
+      state.twinId = next.twinId;
+      state.baselineConfig = next.baselineConfig;
+      state.baselineGroups = next.baselineGroups;
+      if (!preserve) {
+        state.config = next.config;
+        state.groups = next.groups;
+        state.selectedGroupId = next.selectedGroupId;
+      }
+    },
     editName(value: string): void { state.config.name = value; state.epoch++; },
     editAgent(value: string): void { state.config.agentId = value; state.epoch++; },
     editEnabled(value: boolean): void { state.config.enabled = value; state.epoch++; },
@@ -140,4 +154,15 @@ export function createTwinDraftStore() {
       return [twinCopy.leavePrefix, ...lines].join("\n");
     },
   };
+}
+
+export type TwinDraftStore = ReturnType<typeof createTwinDraftStore>;
+type DraftRegistry = typeof globalThis & { __voxloomTwinDraftStores?: Map<string, TwinDraftStore> };
+const registry = globalThis as DraftRegistry;
+const sharedDrafts = registry.__voxloomTwinDraftStores ??= new Map<string, TwinDraftStore>();
+export function sharedTwinDraftStore(owner: string, twinId: string): TwinDraftStore {
+  const key = `${owner}\u0000${twinId}`;
+  let store = sharedDrafts.get(key);
+  if (!store) { store = createTwinDraftStore(); sharedDrafts.set(key, store); }
+  return store;
 }

@@ -79,6 +79,7 @@ export const twinCopy = {
   shareScope: "共享能力不会随“保存全部修改”一起变更；需要单独预览并确认。",
   draftPreserved: "分身草稿已保留，返回后继续编辑。",
   createTwin: "创建分身",
+  createValidation: "请填写名称并选择本人 Agent；触发名可以留空，留空时只响应真实 @。",
   createNote: "创建后默认关闭且没有绑定群，可继续在当前工作台添加群。",
   discardCreateTitle: "放弃新建分身？名称、Agent 选择、默认触发名和分身追加指令将丢失。",
   discardCreateStay: "继续填写",
