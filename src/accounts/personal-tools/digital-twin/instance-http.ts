@@ -18,6 +18,9 @@ export const twinInstanceArchive=z.object({expectedRevision:positive}).strict();
 export const twinInstanceDelete=z.object({expectedRevision:positive}).strict();
 export const twinInstanceGroupView=twinGroupView.extend({twinId:uuid,aliasOverride:aliases.nullable(),defaultReceiver:z.boolean()}).strict();
 export const twinInstanceGroupPatch=z.object({expectedRevision:positive,enabled:z.boolean().optional(),replyMode:z.enum(['approval','automatic']).optional(),hostExecutionAuthorized:z.boolean().optional(),selfTriggerEnabled:z.boolean().optional(),aliasOverride:aliases.nullable().optional(),defaultReceiver:z.boolean().optional(),instructions:z.string().max(4000).optional(),monitorEnabled:z.boolean().optional(),monitorAction:z.enum(['owner','group','prompt']).optional()}).strict().refine(value=>Object.keys(value).some(key=>key!=='expectedRevision'));
+export const twinInstanceConfigurationGroup=z.object({expectedRevision:positive,enabled:z.boolean(),replyMode:z.enum(['approval','automatic']),hostExecutionAuthorized:z.boolean(),selfTriggerEnabled:z.boolean(),aliasOverride:aliases.nullable(),defaultReceiver:z.boolean(),instructions:z.string().max(4000),monitorEnabled:z.boolean(),monitorAction:z.enum(['owner','group','prompt'])}).strict();
+export const twinInstanceConfigurationPut=z.object({expectedRevision:positive,name:name.optional(),agentId:agent.optional(),enabled:z.boolean().optional(),defaultAliases:aliases.optional(),additionalInstructions:z.string().max(4000).optional(),groups:z.array(twinInstanceConfigurationGroup.extend({id:uuid})).max(500).refine(items=>new Set(items.map(item=>item.id)).size===items.length)}).strict();
+export const twinInstanceConfigurationView=z.object({instance:twinInstanceView,groups:z.array(twinInstanceGroupView).max(500)}).strict();
 export const twinInstanceStatusView=twinStatusView.extend({transportScope:z.literal('account')}).strict();
 export const twinMonitorEvaluationView=z.object({evaluationId:z.string().regex(/^[a-f0-9]{32}$/),twinId:uuid,groupId:uuid,messageId:z.string().min(1).max(4096),state:z.enum(['pending','ignored','skipped_triggered','skipped_stale','matched','queued','failed','overflow']),reason:z.string().max(160).nullable(),attempts:natural,nextAttemptAt:natural,taskId:z.string().max(128).nullable(),groupRevision:positive,monitorAction:z.enum(['owner','group','prompt']),createdAt:natural,updatedAt:natural}).strict();
 export const twinMonitorRetryInput=z.object({}).strict();
@@ -34,11 +37,13 @@ export type TwinInstanceTelemetryView=z.infer<typeof twinInstanceTelemetryView>;
 export type TwinInstanceCreate=z.infer<typeof twinInstanceCreate>;
 export type TwinInstancePatch=z.infer<typeof twinInstancePatch>;
 export type TwinInstanceGroupPatch=z.infer<typeof twinInstanceGroupPatch>;
+export type TwinInstanceConfigurationPut=z.infer<typeof twinInstanceConfigurationPut>;
 export interface TwinInstancesHttpPort {
  list(owner:string):Promise<z.infer<typeof twinInstancesView>>;
  create(owner:string,input:TwinInstanceCreate):Promise<TwinInstanceView>;
  config(owner:string,twinId:string):Promise<TwinInstanceView>;
  saveConfig(owner:string,twinId:string,input:TwinInstancePatch):Promise<TwinInstanceView>;
+ saveConfiguration(owner:string,twinId:string,input:TwinInstanceConfigurationPut):Promise<z.infer<typeof twinInstanceConfigurationView>>;
  archive(owner:string,twinId:string,input:z.infer<typeof twinInstanceArchive>):Promise<TwinInstanceView>;
  delete(owner:string,twinId:string,input:z.infer<typeof twinInstanceDelete>):Promise<void>;
  search(owner:string,twinId:string,query:string):Promise<z.infer<typeof twinCandidates>>;
@@ -56,7 +61,7 @@ export interface TwinInstancesHttpPort {
 }
 export type TwinInstancesRoute=
  |{kind:'twinInstances';action:'list'|'create'}
- |{kind:'twinInstances';action:'config'|'saveConfig'|'archive'|'delete'|'search'|'selectGroups'|'groups'|'catalog'|'status'|'drafts'|'telemetry';twinId:string}
+ |{kind:'twinInstances';action:'config'|'saveConfig'|'saveConfiguration'|'archive'|'delete'|'search'|'selectGroups'|'groups'|'catalog'|'status'|'drafts'|'telemetry';twinId:string}
  |{kind:'twinInstances';action:'updateGroup'|'sharePlan'|'confirmShare'|'decide';twinId:string;id:string}
  |{kind:'twinInstances';action:'monitorRetry';twinId:string;id:string};
 type Input=<T>(schema:z.ZodType<T>,value:unknown)=>T;
@@ -66,8 +71,8 @@ type Reply=<T>(effect:()=>Promise<T>,schema:z.ZodType<T>,status?:number)=>Promis
 export function twinInstancesRoute(path:string,method:string,input:Input):TwinInstancesRoute|null {
  if(path===TWIN_INSTANCES_PREFIX){if(method==='GET')return {kind:'twinInstances',action:'list'};if(method==='POST')return {kind:'twinInstances',action:'create'};return null;}
  if(!path.startsWith(TWIN_INSTANCES_PREFIX+'/'))return null;
- const detail=/^([^/]+)\/(config|archive|delete|group-search|groups|resources|status|drafts|telemetry)$/.exec(path.slice(TWIN_INSTANCES_PREFIX.length+1));
- if(detail){const suffix=detail[2],action=suffix==='config'?(method==='GET'?'config':method==='PATCH'?'saveConfig':null):suffix==='archive'&&method==='POST'?'archive':suffix==='delete'&&method==='POST'?'delete':suffix==='group-search'&&method==='POST'?'search':suffix==='groups'?(method==='GET'?'groups':method==='POST'?'selectGroups':null):method==='GET'?(suffix==='resources'?'catalog':suffix==='status'?'status':suffix==='drafts'?'drafts':suffix==='telemetry'?'telemetry':null):null;
+ const detail=/^([^/]+)\/(config|configuration|archive|delete|group-search|groups|resources|status|drafts|telemetry)$/.exec(path.slice(TWIN_INSTANCES_PREFIX.length+1));
+ if(detail){const suffix=detail[2],action=suffix==='config'?(method==='GET'?'config':method==='PATCH'?'saveConfig':null):suffix==='configuration'&&method==='PUT'?'saveConfiguration':suffix==='archive'&&method==='POST'?'archive':suffix==='delete'&&method==='POST'?'delete':suffix==='group-search'&&method==='POST'?'search':suffix==='groups'?(method==='GET'?'groups':method==='POST'?'selectGroups':null):method==='GET'?(suffix==='resources'?'catalog':suffix==='status'?'status':suffix==='drafts'?'drafts':suffix==='telemetry'?'telemetry':null):null;
   if(action)return {kind:'twinInstances',action,twinId:input(uuid,detail[1])};return null;}
  const monitor=/^([^/]+)\/monitor-evaluations\/([a-f0-9]{32})\/retry$/.exec(path.slice(TWIN_INSTANCES_PREFIX.length+1));
  if(monitor&&method==='POST')return {kind:'twinInstances',action:'monitorRetry',twinId:input(uuid,monitor[1]),id:monitor[2]!};
@@ -84,6 +89,7 @@ export async function handleTwinInstanceRoute(route:TwinInstancesRoute,owner:str
   case 'create':{const data=input(twinInstanceCreate,body);return reply(()=>port.create(owner,data),twinInstanceView.refine(value=>!value.enabled&&value.archivedAt===null&&value.bindingCount===0&&value.revision===1),201);}
   case 'config':return reply(()=>port.config(owner,route.twinId),instanceFor(route.twinId));
   case 'saveConfig':{const data=input(twinInstancePatch,body);return reply(()=>port.saveConfig(owner,route.twinId,data),instanceFor(route.twinId));}
+  case 'saveConfiguration':{const data=input(twinInstanceConfigurationPut,body);return reply(()=>port.saveConfiguration(owner,route.twinId,data),twinInstanceConfigurationView.refine(value=>value.instance.id===route.twinId&&value.groups.every(group=>group.twinId===route.twinId)));}
   case 'archive':{const data=input(twinInstanceArchive,body);return reply(()=>port.archive(owner,route.twinId,data),instanceFor(route.twinId).refine(value=>!value.enabled&&value.archivedAt!==null));}
   case 'delete':{const data=input(twinInstanceDelete,body);return reply(()=>port.delete(owner,route.twinId,data),z.void(),204);}
   case 'search':{const data=input(twinSearchInput,body);return reply(()=>port.search(owner,route.twinId,data.query),twinCandidates);}

@@ -36,6 +36,15 @@ test('config updates carry instance and CAS while output cannot silently switch 
  await expect(dispatch('/'+a+'/config','GET',undefined,{config:async()=>({...instance,id:b})})).rejects.toThrow();
  expect(seen).toHaveLength(1);
 });
+test('one configuration route saves instance and complete group patches atomically',async()=>{
+ const seen:unknown[]=[];
+ const port={saveConfiguration:async(user:string,id:string,input:unknown)=>{seen.push([user,id,input]);return{instance:{...instance,revision:2,additionalInstructions:'先给结论'},groups:[{...group,revision:2,instructions:'关注发布'}]};}};
+ expect(twinInstancesRoute(base+'/'+a+'/configuration','PUT',parse)).toEqual({kind:'twinInstances',action:'saveConfiguration',twinId:a});
+ const body={expectedRevision:1,additionalInstructions:'先给结论',groups:[{id:groupId,expectedRevision:1,enabled:false,replyMode:'approval',hostExecutionAuthorized:false,selfTriggerEnabled:false,aliasOverride:null,defaultReceiver:false,instructions:'关注发布',monitorEnabled:false,monitorAction:'prompt'}]};
+ const result=await dispatch('/'+a+'/configuration','PUT',body,port);expect(result.status).toBe(200);expect(seen).toEqual([[owner,a,body]]);expect(await result.json()).toMatchObject({instance:{additionalInstructions:'先给结论'},groups:[{id:groupId,revision:2}]});
+ for(const bad of [{...body,extra:true},{...body,groups:[body.groups[0],body.groups[0]]},{...body,expectedRevision:0}])await expect(dispatch('/'+a+'/configuration','PUT',bad,port)).rejects.toThrow();
+ expect(seen).toHaveLength(1);
+});
 test('group routing supports inherit and explicit empty overrides but rejects invented authority',async()=>{
  const seen:unknown[]=[];const port={updateGroup:async(user:string,id:string,gid:string,input:unknown)=>{seen.push([user,id,gid,input]);return group;}};
  for(const aliasOverride of [null,[]])await dispatch('/'+a+'/groups/'+groupId,'PATCH',{expectedRevision:1,aliasOverride,defaultReceiver:true},port);

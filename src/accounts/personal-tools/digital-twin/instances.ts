@@ -134,6 +134,14 @@ export class TwinInstances {
    return bindingView(this.db.query<BindingRow,[string,string,string]>('SELECT * FROM twin_groups WHERE owner=? AND twin_id=? AND id=?').get(owner,twinId,groupId)!,current,this.promptOf(groupId));
   }).immediate();
  }
+ saveConfiguration(owner:string,twinId:string,expectedRevision:number,patch:{name?:string;agentId?:string;enabled?:boolean;defaultAliases?:string[];additionalInstructions?:string;groups:Array<{id:string;expectedRevision:number;enabled:boolean;replyMode:'approval'|'automatic';hostExecutionAuthorized:boolean;selfTriggerEnabled:boolean;aliasOverride:string[]|null;defaultReceiver:boolean;instructions:string;monitorEnabled:boolean;monitorAction:'owner'|'group'|'prompt'}>}):{instance:TwinInstance;groups:TwinInstanceGroup[]} {
+  return this.db.transaction(()=>{
+   const {groups:groupPatches,...instancePatch}=patch;
+   const instance=this.update(owner,twinId,expectedRevision,instancePatch);
+   const groups=groupPatches.map(({id,expectedRevision,...groupPatch})=>this.updateGroupRouting(owner,twinId,id,expectedRevision,groupPatch));
+   return {instance,groups};
+  }).immediate();
+ }
  archive(owner:string,id:string,expectedRevision:number,now=Date.now()):TwinInstance {
   this.owner(owner);integer(expectedRevision,1);integer(now);
   return this.db.transaction(()=>{const old=this.get(owner,id);if(!old||old.revision!==expectedRevision||old.archivedAt!==null)fail('CONFLICT');this.db.query('UPDATE twin_instances SET enabled=0,archived_at=?,revision=revision+1 WHERE owner=? AND id=?').run(now,owner,id);this.rebuildReservations(owner);return this.get(owner,id)!;}).immediate();
