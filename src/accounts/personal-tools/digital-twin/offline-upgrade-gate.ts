@@ -13,6 +13,7 @@ import {readStoredQuarantineReceipt,QuarantinePostFenceFailure,type QuarantineBa
 import {migrateTwins35To36,migrateTwins36To37,migrateTwins37To38,twin35MigrationPolicy,TWIN_MONITOR_SCHEMA,TWIN_INSTANCE_INSTRUCTION_SCHEMA} from './multi-migration.ts';
 import {acquireLinuxSqliteLease,assertLinuxSqliteLeaseRuntime} from './linux-sqlite-lease.ts';
 import {isProvenSeparateLinuxDeployment,linuxOfflineProcessScopePolicy} from './linux-offline-process-scope.ts';
+import {retainedCleanupTickets,preserveAdditiveUpgrade} from './additive-upgrade.ts';
 type KernelLease=ReturnType<typeof acquireLinuxSqliteLease>;
 
 /** Evidence is sampled both before and after the SQLite write lock is acquired. */
@@ -210,6 +211,10 @@ function ownStatements(db:Database):()=>void {
 /** Host-only offline entrypoint. It supplies its own evidence; callers cannot mint a permit. */
 export function runOfflineTwinUpgrade(databasePath: string, migrate: (db: Database) => void): void {
   if (migrate.constructor.name === 'AsyncFunction') throw new Error('twin_upgrade_async_callback');
+  runOfflineUpgradeSession(databasePath,(db,evidence)=>runTransaction(db,evidence,()=>migrate(db),true));
+}
+
+function runOfflineUpgradeSession(databasePath:string,transaction:(db:Database,evidence:EvidenceReader)=>void):void {
   const canonicalPath = realpathSync(databasePath);
   withLease(dirname(canonicalPath), () => {
     assertEvidence(process.platform==='linux'?readLinuxManagedEvidence(canonicalPath):readOfflineEvidence(canonicalPath));
@@ -225,9 +230,36 @@ export function runOfflineTwinUpgrade(databasePath: string, migrate: (db: Databa
       const evidence=()=>readOfflineEvidence(canonicalPath,kernel,db.inTransaction);
       assertEvidence(evidence());
       db.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF');
-      runTransaction(db, evidence, () => migrate(db),true);
+      transaction(db,evidence);
       try{assertEvidence(evidence());}catch(cause){throw Error('twin_upgrade_commit_evidence_lost',{cause});}
     } finally { try{closeDatabase();}finally{kernel?.afterDatabaseClose();} }
+  });
+}
+
+
+function runAdditiveTransaction(db:Database,readEvidence:EvidenceReader,afterMigrationForTest?:(db:Database)=>void):void {
+  if(db.inTransaction||afterMigrationForTest?.constructor.name==='AsyncFunction')throw Error('twin_upgrade_invalid_transaction');
+  db.transaction(()=>{
+    assertEvidence(readEvidence());
+    const tickets=retainedCleanupTickets(db);
+    assertDurableQuiescence(db,tickets);
+    preserveAdditiveUpgrade(db,afterMigrationForTest);
+    const afterTickets=retainedCleanupTickets(db);
+    if(JSON.stringify(afterTickets)!==JSON.stringify(tickets))throw Error('twin_upgrade_additive_preservation_failed');
+    assertDurableQuiescence(db,afterTickets);
+    assertEvidence(readEvidence());
+  }).immediate();
+}
+/** Explicit host-only additive upgrade; retains all Runtime fences and receipts.
+ * No caller-supplied migration, OS evidence or authority exception is accepted. */
+export function runOfflineTwinAdditiveUpgrade(databasePath:string):void {
+  runOfflineUpgradeSession(databasePath,(db,evidence)=>runAdditiveTransaction(db,evidence));
+}
+/** Fixture-only fault injection; no production entrypoint accepts these inputs. */
+export function runOfflineAdditiveGateForTest(db:Database,leaseDirectory:string,readEvidence:EvidenceReader,afterMigration?:(db:Database)=>void):void {
+  withLease(leaseDirectory,()=>{
+    assertEvidence(readEvidence());
+    runAdditiveTransaction(db,readEvidence,afterMigration);
   });
 }
 
