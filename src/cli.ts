@@ -273,7 +273,7 @@ const HELP = `Usage:
   voxloom operator login --server URL --token-stdin  # platform operator commands against a running service; the Bearer token is stored separately from "my" sessions
   voxloom operator status|logout [--server URL] [--json]
   voxloom operator provisions list|models list|users list|agents list|health [--server URL] [--json]
-  voxloom [--data-dir PATH] personal twin-upgrade  # offline migration; stop all managed services first
+  voxloom [--data-dir PATH] personal twin-upgrade [--preserve-runtime-fences]  # offline; stop all managed services; preservation is only additive 36/37→38
   voxloom [--data-dir PATH] personal twin-quarantine prepare --claims-file FILE --manifest-out FILE [--json]
   voxloom [--data-dir PATH] personal twin-quarantine apply --manifest FILE --confirm-digest SHA256 [--json]
   voxloom [--data-dir PATH] personal twin-quarantine resume --nonce UUID [--json]
@@ -3197,9 +3197,9 @@ export async function runCli(
         }
       }
       if (args[0] === "twin-upgrade") {
-        parseOptions(args.slice(1), [], []);
+        const options=parseOptions(args.slice(1), [], ["--preserve-runtime-fences"]);
         const { upgradePersonalTwinDatabase } = await import("./accounts/personal-tools/control-store.ts");
-        upgradePersonalTwinDatabase(invocation.paths.root);
+        upgradePersonalTwinDatabase(invocation.paths.root,{preserveRuntimeFences:options.flags.has("--preserve-runtime-fences")});
         return success(invocation.json ? { migrated: true } : "Personal digital twin schema upgraded.", invocation.json);
       }
       if (args[0] === "trace") {

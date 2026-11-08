@@ -333,11 +333,16 @@ backup_complete=1
 # Later candidate commands may initialize control even on a fresh installation.
 control_upgrade_started=1
 if test -f "${REMOTE_DATA_DIR}/control/personal-tools.sqlite"; then
+  target_control_schema="\$(cd "${REMOTE_DIR}" && bunx bun@${BUN_VERSION} -e 'import {personalTwinQuarantineMigration} from "./src/accounts/personal-tools/control-store.ts"; const version=personalTwinQuarantineMigration.policy.targetVersion; if(!Number.isSafeInteger(version)||version<1)throw Error("invalid control migration target"); process.stdout.write(String(version));')"
   # Current quarantined data intentionally retains occupied claims. Inspect its
   # header without opening SQLite; there is no legacy migration to repeat.
   control_schema="\$(python3 -c 'import sys; h=open(sys.argv[1],"rb").read(100); assert len(h)==100 and h[:15]==b"SQLite format 3" and h[15]==0, "invalid control header"; print(int.from_bytes(h[60:64],"big"))' "${REMOTE_DATA_DIR}/control/personal-tools.sqlite")"
-  if test "\$control_schema" != 36; then
-    "${REMOTE_BIN}.next" --data-dir "${REMOTE_DATA_DIR}" personal twin-upgrade
+  if test "\$control_schema" != "\$target_control_schema"; then
+    if test "\$target_control_schema" = 38 && { test "\$control_schema" = 36 || test "\$control_schema" = 37; }; then
+      "${REMOTE_BIN}.next" --data-dir "${REMOTE_DATA_DIR}" personal twin-upgrade --preserve-runtime-fences
+    else
+      "${REMOTE_BIN}.next" --data-dir "${REMOTE_DATA_DIR}" personal twin-upgrade
+    fi
   fi
 fi
 repair_report="\$(cd "${REMOTE_DIR}" && bunx bun@${BUN_VERSION} scripts/coding-projection-repair.ts --data-dir "${REMOTE_DATA_DIR}" --json)"
