@@ -29,17 +29,22 @@ export async function prepareExecutorKnowledge(
   const parsed = personalKnowledgeGrantSchema.safeParse(grant);
   if (!parsed.success) throw new Error("Executor knowledge grant is invalid");
   const accepted = parsed.data;
-  const { type, url, headers, enabled, timeout } = knowloomMcpServerConfig(accepted.url, accepted.token);
+  const { type, url, headers, enabled, timeout, bearerToken } = knowloomMcpServerConfig(accepted.url, accepted.token);
   let rows;
   try {
-    await adapter.upsert(accepted.serverId, { type, url, headers, enabled, timeout, run_scoped: true });
+    await adapter.upsert(accepted.serverId, { type, url, headers, bearerToken, enabled, timeout, run_scoped: true });
     rows = inventoryRows(await adapter.inventory([accepted.serverId]));
-  } catch {
-    // Control errors can contain provider configuration; never expose the scoped bearer in a trace.
+  } catch (error) {
+    // Control errors can contain provider configuration; log only the class/code, never the scoped bearer.
+    const name = error instanceof Error ? error.name : "unknown";
+    const code = error !== null && typeof error === "object" ? (error as { code?: unknown }).code : undefined;
+    process.stderr.write(`[voxloom] executor knowledge upsert failed: ${name}${typeof code === "string" ? ` code=${code}` : ""}\n`);
     throw new Error("Executor knowledge scope is unavailable");
   }
-  if (!rows.some(row => row.id === accepted.serverId && row.run_scoped && row.available)
-    || rows.some(row => isScopeServerId(row.id) && !row.run_scoped)) {
+  const target = rows.find(row => row.id === accepted.serverId);
+  if (!target || !target.run_scoped || !target.available || rows.some(row => isScopeServerId(row.id) && !row.run_scoped)) {
+    const scoped = rows.filter(row => isScopeServerId(row.id));
+    process.stderr.write(`[voxloom] executor knowledge target unavailable: id=${accepted.serverId} target=${target ? `${target.run_scoped}/${target.available}/${target.status}` : "missing"} rows=${rows.length} scoped=${scoped.length} bad=${scoped.filter(row => !row.run_scoped).length}\n`);
     throw new Error("Executor knowledge scope is unavailable");
   }
   const selected = rows.filter(row => row.available

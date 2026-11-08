@@ -143,6 +143,9 @@ export class TwinDelivery {
       try { await this.consumer.complete(active.conversationId,taskId,"completed"); }
       catch(error) { if(!this.valid(draft)) this.cancelPending(taskId); throw error; }
       if(draft.status==="pending") return this.send(draft);
+      if(draft.kind===undefined&&(draft.status==="sent"||draft.status==="accepted")){
+        try { this.store.recordAnswerContext(taskId,capture,actual.text,at); } catch { /* context continuity is best-effort */ }
+      }
       return draft;
   }
   /** Reconcile cancelling/closing until a provable terminal status exists; never release on an intermediate result. */
@@ -201,7 +204,12 @@ export class TwinDelivery {
     });
   }
   private send(draft:TwinDraft):Promise<TwinDraft> {
-    const pending=this.sendInternal(draft),authority=draft.authority,twinId=authority.version===2?authority.twinId:authority.version===undefined&&authority.twinId===undefined&&this.store.legacyAuthorityOwned(authority.identity.ownerAccountId,draft.taskId,authority.groupId)?this.store.legacyDefaultId(authority.identity.ownerAccountId)??undefined:undefined;
+    const pending=this.sendInternal(draft).then(result=>{
+      if(result.kind===undefined&&(result.status==="sent"||result.status==="accepted")){
+        try { this.store.recordAnswerContext(result.taskId,result.authority,result.text,this.now()); } catch { /* context continuity is best-effort; delivery already succeeded */ }
+      }
+      return result;
+    }),authority=draft.authority,twinId=authority.version===2?authority.twinId:authority.version===undefined&&authority.twinId===undefined&&this.store.legacyAuthorityOwned(authority.identity.ownerAccountId,draft.taskId,authority.groupId)?this.store.legacyDefaultId(authority.identity.ownerAccountId)??undefined:undefined;
     if(twinId){const sends=this.instanceSends.get(twinId)??new Set<Promise<unknown>>();sends.add(pending);this.instanceSends.set(twinId,sends);void pending.then(()=>{sends.delete(pending);if(!sends.size)this.instanceSends.delete(twinId);},()=>{sends.delete(pending);if(!sends.size)this.instanceSends.delete(twinId);});}
     return pending;
   }
@@ -215,6 +223,8 @@ export class TwinDelivery {
     catch {receipt={status:"unknown",reason:"delivery_unconfirmed"};}
     let current=this.store.deliveryDraft(draft.id)!;
     if(!invocation.token) {
+      // The host-owned card path does not acquire a text permit; its explicit marker is the proof.
+      if(current.status==="pending" && receipt.status==="sent" && receipt.via==="card") return this.store.transitionDelivery(current.id,current.revision,"pending","sent",this.now(),receipt) ?? current;
       if(current.status==="pending" && !this.valid(current)) return this.store.transitionDelivery(current.id,current.revision,"pending",current.expiresAt<=this.now()?"expired":"cancelled",this.now()) ?? this.store.deliveryDraft(current.id)!;
       if(current.status==="pending") return this.store.transitionDelivery(current.id,current.revision,"pending","failed",this.now(),{status:"failed",reason:"twin_send_not_authorized"}) ?? this.store.deliveryDraft(current.id)!;
       return current;

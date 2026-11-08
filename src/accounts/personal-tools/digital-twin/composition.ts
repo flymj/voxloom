@@ -17,7 +17,7 @@ import { TwinInstanceTriggerConsumer } from './instance-admission.ts';
 import { TwinStartupTimeout } from './startup-failure.ts';
 import { createTwinInstanceHttpHost } from './instance-host.ts';
 import { TwinCardStore } from './card-store.ts';
-import { cardAwareSender, ensureTwinCard, failTwinCard, refreshTwinCards } from './card-runtime.ts';
+import { cardAwareSender, ensureTwinCard, failTwinCard, refreshTwinCards, settleTwinCards, twinCardFailureReason } from './card-runtime.ts';
 import type { TwinCardDwsPort } from './card-port.ts';
 import { PersonalTraceStore } from '../../../trace/trace-store.ts';
 import { RuntimeMonitorEvaluator, type MonitorCompletionInput, type MonitorModelResolution } from './monitor-model.ts';
@@ -37,10 +37,10 @@ const PROBE_FAILURES = {
   twin_probe_schema_mismatch: "twin_contract_unavailable",
 } as const satisfies Record<TwinProbeFailure,"UNAVAILABLE"|"twin_dws_not_connected"|"twin_dws_not_ready"|"twin_dws_busy"|"twin_dws_command_failed"|"twin_dws_authority_invalid"|"twin_contract_unavailable">;
 
-type Agents = { list(owner: string): Array<{ ownerAccountId: string; agentId: string; revision: number; kind?: string }> };
+type Agents = { list(owner: string): Array<{ ownerAccountId: string; agentId: string; revision: number; kind?: string }>; knowledge?(owner: string, ref: { ownerAccountId: string; agentId: string }): readonly string[] | null };
 type Service = { twinAdmissionPort(owner: string, agents: Agents): TwinAdmissionPort; admitDigitalTwinInstanceTask?: (input: Parameters<import('../service.ts').PersonalToolsService['admitDigitalTwinInstanceTask']>[0]) => ReturnType<import('../service.ts').PersonalToolsService['admitDigitalTwinInstanceTask']>; taskEventsPage?: (userId: string, taskId: string, after: number, limit: number) => { events: import('../run-events/model.ts').LoggedEvent[] }; twinMonitorModel?: (owner: string, agentId: string) => MonitorModelResolution | null; ownerMessageReceipt?: (userId: string, requestId: string, key: string) => import('../owner-message.ts').Receipt | null };
 type Owner = { catchup:SharedTwinCatchupRunner; consumer: TwinTriggerConsumer; delivery: TwinDelivery; listener: ReturnType<typeof createManagedTwinListener>; shared:SharedTwinListener|null; startup:AbortController|null; startupTask:Promise<string|null>|null; instances:Map<string,TwinInstanceTriggerConsumer>; identity: TwinIdentity; stopRetention: () => void; monitor: TwinMonitorRunner | undefined };
-const groupView = (group: TwinGroup) => ({ id: group.id, name: group.name, enabled: group.enabled, replyMode: group.replyMode, hostExecutionAuthorized: group.hostExecutionAuthorized, selfTriggerEnabled: group.selfTriggerEnabled, triggerAliases: group.triggerAliases, revision: group.revision, instructions: group.instructions, monitorEnabled: group.monitorEnabled, monitorAction: group.monitorAction, share: { skills: group.shareScope.skills.items.flatMap(item => item.kind === "skill" ? [item.name] : []), plugins: group.shareScope.plugins.map(item => ({ id: item.pluginId, level: item.confirmedLevel })), mcp: group.shareScope.mcp.map(server => ({ serverId: server.serverId, tools: server.tools.map(tool => ({ name: tool.name, level: tool.confirmedLevel })) })) } });
+const groupView = (group: TwinGroup) => ({ id: group.id, name: group.name, enabled: group.enabled, replyMode: group.replyMode, hostExecutionAuthorized: group.hostExecutionAuthorized, selfTriggerEnabled: group.selfTriggerEnabled, triggerAliases: group.triggerAliases, revision: group.revision, instructions: group.instructions, monitorEnabled: group.monitorEnabled, monitorAction: group.monitorAction, share: { skills: group.shareScope.skills.items.flatMap(item => item.kind === "skill" ? [item.name] : []), plugins: group.shareScope.plugins.map(item => ({ id: item.pluginId, level: item.confirmedLevel })), mcp: group.shareScope.mcp.map(server => ({ serverId: server.serverId, tools: server.tools.map(tool => ({ name: tool.name, level: tool.confirmedLevel })) })), knowledge: group.shareScope.knowledge?.items ?? [] } });
 export function guardTwinAdmission(base: TwinAdmissionPort, prepare: (group: TwinGroup) => Promise<"changed" | "unavailable" | null>): TwinAdmissionPort {
   return { ...base, admit: async input => { const issue = await prepare(input.group); if (issue) throw new TwinAdmissionInvalidError(issue === "changed" ? "resource_changed" : "resource_unavailable"); return base.admit(input); } };
 }
@@ -60,6 +60,7 @@ export class TwinHost implements TwinHttpPort {
   private readonly cardPort: TwinCardDwsPort;
   private readonly traces: PersonalTraceStore;
   private readonly accountFences = new Map<string, { count: number; generation: number; revoked: boolean }>();
+  private readonly cardFailureAttempts = new Map<string, { attempts: number; nextAt: number }>();
   private readonly jobs = new Set<Promise<unknown>>();
   private readonly ownerJobs = new Map<string, Promise<void>>();
   private readonly searches = new Set<AbortController>();
@@ -68,7 +69,9 @@ export class TwinHost implements TwinHttpPort {
   private started = false;
   private stopping = false;
   private stopPromise: Promise<void> | null = null;
-  constructor(private readonly control: PersonalControlStore, private readonly service: Service, private readonly agents: Agents, private readonly resources?: TwinResourceAuthority, private readonly monitorCompletion?: { complete: (input: MonitorCompletionInput) => Promise<string> }) {
+  private readonly platformKnowledge: readonly { id: string; name: string }[];
+  constructor(private readonly control: PersonalControlStore, private readonly service: Service, private readonly agents: Agents, private readonly resources?: TwinResourceAuthority, platformKnowledge: readonly { id: string; name: string }[] = [], private readonly monitorCompletion?: { complete: (input: MonitorCompletionInput) => Promise<string> }) {
+    this.platformKnowledge = platformKnowledge;
     this.managed = createManagedDwsContractHost(control);
     this.instanceHttp=createTwinInstanceHttpHost(control,agents,this,this.managed,resources);
     this.twin = new TwinService(control.digitalTwins(), agents);
@@ -81,7 +84,13 @@ export class TwinHost implements TwinHttpPort {
       if (!config || !group || JSON.stringify(config.identity) !== JSON.stringify(group.identity) || JSON.stringify(config.identity) !== JSON.stringify(this.identity(owner))) fail("CONFLICT");
       return { configRevision: config.revision, groupRevision: group.revision, identity: JSON.stringify(config.identity) };
     };
-    this.planner = resources ? new TwinSharePlanner({ snapshot, prepare: (owner, _group, selection) => resources.prepare(owner, selection),
+    this.planner = resources ? new TwinSharePlanner({ snapshot, prepare: async (owner, _group, selection) => {
+        const knowledge=selection.knowledge??[], agentId=this.control.digitalTwins().getConfig(owner)?.agentId;
+        const allowed=new Set(agentId===undefined?[]:this.agents.knowledge?.(owner,{ownerAccountId:owner,agentId})??[]);
+        if(knowledge.some(id=>!allowed.has(id))||new Set(knowledge).size!==knowledge.length)fail("CONFLICT");
+        const prepared=await resources.prepare(owner,selection);
+        return {scope:{...prepared.scope,...(knowledge.length?{knowledge:{items:knowledge}}:{})},proof:prepared.proof,preview:[...prepared.preview,...knowledge.map(id=>`知识库 ${id}`)]};
+      },
       current: (owner, _group, _proof, scope) => resources.current(owner, { ...scope, fingerprint: "pending" }),
       commit: (owner, group, revision, scope) => {
         const previous = this.control.digitalTwins().listGroups(owner).find(item => item.id === group);
@@ -253,7 +262,7 @@ export class TwinHost implements TwinHttpPort {
     const config = this.control.digitalTwins().getConfig(owner);
     return config ? { agentId: config.agentId, enabled: config.enabled, revision: config.revision } : null;
   }
-  catalog(owner: string) { return this.track(async () => { if (!this.resources) fail("UNAVAILABLE"); return this.resources.catalog(owner); }); }
+  catalog(owner: string) { return this.track(async () => { if (!this.resources) fail("UNAVAILABLE"); const catalog=await this.resources.catalog(owner); const agentId=this.control.digitalTwins().getConfig(owner)?.agentId; const knowledge=agentId===undefined?[]:[...(this.agents.knowledge?.(owner,{ownerAccountId:owner,agentId})??[])]; return {...catalog,knowledge,platformKnowledge:[...this.platformKnowledge]}; }); }
   async saveConfig(owner: string, input: TwinConfigInput) {
     return this.track(() => this.serialize(owner, async () => {
     if (this.stopping) fail("UNAVAILABLE");
@@ -323,7 +332,7 @@ export class TwinHost implements TwinHttpPort {
     if (!this.planner || this.stopping || this.accountFences.get(owner)?.count) fail("UNAVAILABLE");
     const group = this.control.digitalTwins().listGroups(owner).find(item => item.id === id);
     if (!group || group.revision !== input.expectedRevision) fail("CONFLICT");
-    return this.planner.plan(owner, id, { skills: input.skills, plugins: input.plugins, mcp: input.mcp });
+    return this.planner.plan(owner, id, { skills: input.skills, plugins: input.plugins, mcp: input.mcp, knowledge: input.knowledge ?? [] });
     });
   }
   async confirmShare(owner: string, id: string, input: { token: string; expectedRevision: number }) {
@@ -464,13 +473,38 @@ export class TwinHost implements TwinHttpPort {
       ...(this.service.taskEventsPage === undefined ? {} : { taskEventsPage: this.service.taskEventsPage }) });
   }
 
-  private async failCard(taskId: string, reason: string): Promise<void> {
+  private async failCard(taskId: string, reason: string): Promise<boolean> {
     const cards = this.cards;
-    if (cards === null) return;
+    if (cards === null) return false;
     const card = cards.forTask(taskId);
     const state = card ? this.owners.get(card.owner) : undefined;
-    if (!card || !state) return;
-    await failTwinCard({ cards, port: this.cardPort, identity: state.identity }, taskId, reason);
+    if (!card || !state) return false;
+    return failTwinCard({ cards, port: this.cardPort, identity: state.identity }, taskId, reason);
+  }
+
+  private async failCardThrottled(taskId: string, reason: string): Promise<boolean> {
+    const cards = this.cards;
+    if (cards === null) return false;
+    const now = Date.now();
+    const previous = this.cardFailureAttempts.get(taskId);
+    if (previous && now < previous.nextAt) return false;
+    const settled = await this.failCard(taskId, reason);
+    if (settled) { this.cardFailureAttempts.delete(taskId); return true; }
+    const attempts = (previous?.attempts ?? 0) + 1;
+    // A catch-up probe holds a short DWS claim every 30s; retry quickly off that phase, then space out.
+    const delay = [1_000, 2_000, 5_000, 10_000, 30_000][Math.min(attempts - 1, 4)]!;
+    if (attempts >= 8) { cards.fallback(taskId, reason, now); this.cardFailureAttempts.delete(taskId); }
+    else this.cardFailureAttempts.set(taskId, { attempts, nextAt: now + delay });
+    return false;
+  }
+
+  /** A task that left the active set without collapsing its card must not leave the group card spinning forever. */
+  private async settleCards(owner: string, activeTaskIds: ReadonlySet<string>): Promise<void> {
+    const cards = this.cards;
+    if (cards === null) return;
+    await settleTwinCards({ cards, owner, activeTaskIds,
+      facts: taskId => this.control.digitalTwins().deliveryResultFacts(taskId),
+      fail: (taskId, reason) => this.failCardThrottled(taskId, reason) });
   }
 
   private tick(): Promise<void> {
@@ -508,6 +542,7 @@ export class TwinHost implements TwinHttpPort {
           }
           const config = this.control.digitalTwins().getConfig(owner);
           if (config?.enabled && JSON.stringify(config.identity) === JSON.stringify(state.identity)) await state.consumer.consumeNext();
+          const activeTaskIds = new Set<string>();
           for(const [id,instanceConsumer] of state.instances) {
             try {
               const receipts=this.control.twinReceipts((user,agent)=>this.agents.list(user).find(a=>a.ownerAccountId===user&&a.agentId===agent)?.revision??null);
@@ -515,10 +550,12 @@ export class TwinHost implements TwinHttpPort {
               const accepted = await instanceConsumer.consumeNext();
               if (accepted) await this.ensureCard(owner, accepted);
               for(const active of receipts.active(owner,id)) {
+                activeTaskIds.add(active.taskId);
                 const port=this.service.twinAdmissionPort(owner,this.agents);
                 if(port.isCurrent?.(active.taskId)===false)await port.cancel(active.taskId,'authority_changed');else await port.resume?.(active.taskId);
                 const result=await port.result(active.taskId),group=groupById(active.groupId);
-                if(result.status==='failed'||result.status==='cancelled') await this.failCard(active.taskId,result.reason??result.status);
+                const failure=twinCardFailureReason(result,active.revoked);
+                if(failure!==null) await this.failCardThrottled(active.taskId,failure);
                 if(group && (result.status==='completed'||result.status==='failed'||result.status==='cancelled') && !await this.prepareGroup(owner,group,{allowRecent:true}) && this.noticeForTask(owner,active.taskId,group)) {
                   this.control.digitalTwins().recordTwinResult(active.taskId,result.status,result.reason??null,Date.now());
                   await instanceConsumer.complete(active.taskId);continue;
@@ -527,6 +564,7 @@ export class TwinHost implements TwinHttpPort {
               }
             } catch { /* This instance retries independently; siblings continue. */ }
           }
+          await this.settleCards(owner, activeTaskIds);
           await this.refreshCards(owner);
         } catch { /* retry on the next tick; durable states remain authoritative */ }
       }

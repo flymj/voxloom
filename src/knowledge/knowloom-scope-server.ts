@@ -321,8 +321,10 @@ export async function startKnowloomScopeServer(options: KnowLoomScopeServerOptio
         // Authenticate even initialize, ping, notifications, unsupported methods and HTTP verbs.
         let grant: ScopeGrant | null = null;
         const authorization = request.headers.get("authorization") ?? "";
-        if (!closed && /^Bearer [A-Za-z0-9_-]{43}$/.test(authorization)) {
-          try { grant = store.findByToken(authorization.slice(7)); } catch { /* fail closed */ }
+        const custom = request.headers.get("x-voxloom-knowledge-token") ?? "";
+        const bearer = /^Bearer [A-Za-z0-9_-]{43}$/.test(authorization) ? authorization.slice(7) : /^[A-Za-z0-9_-]{43}$/.test(custom) ? custom : "";
+        if (!closed && bearer !== "") {
+          try { grant = store.findByToken(bearer); } catch { /* fail closed */ }
         }
         if (!grant) return json({ error: "unauthorized" }, 401);
         const host = request.headers.get("host")?.toLowerCase();

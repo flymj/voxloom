@@ -1,4 +1,5 @@
 import { questionChoiceLabelsSchema } from "../accounts/personal-tools/run-events/model.ts";
+import { CONVERSATION_FOLLOWUPS_CAPABILITY, RuntimeFollowupBridge, projectFollowupRoute, type ConversationFollowup, type FollowupReceipt, type FollowupRoute } from "./conversation-followups.ts";
 import { featureEnabled } from "../config/features.ts";
 import { GroupSkillRunStore, resolveSkillRunAuthority } from "../skills/group-skill-run-store.ts";
 import { currentGroupSkillGrants, groupSkillInstallAccount, groupSkillInstallArgsSchema, groupSkillInstallResult, installGroupLibrarySkill, type GroupSkillInstallScope } from "../skills/group-skill-install.ts";
@@ -477,6 +478,8 @@ export function mapRuntimeRunStatus(
 export type { RuntimeOutputEvent } from "../domain.ts";
 
 export interface RuntimeRunOptions {
+  /** Durable, parent-bound routing receipt. Unlike the diagnostic onEvent observer this must be acknowledged. */
+  onFollowupRouted?: (route: FollowupRoute) => Promise<void>;
   afterSequence?: number;
   onStarted?: (input: {
     runtimeSessionId: string;
@@ -897,6 +900,9 @@ const OPS_DISPATCH_METHODS = new Set([
 export class RuntimeHost implements CodingRuntimePort {
   readonly capabilities: NonNullable<CodingRuntimePort["capabilities"]> = {};
   pluginCommandsSupported = false;
+  #irrevocableFinalDeliverySupported = false;
+  #conversationFollowupsSupported = false;
+  #followupReceiptRecoverySupported = false;
   readonly #handle: inProcess.InProcessRuntimeHandle;
   readonly #sessionSelection = new Map<string, Promise<void>>();
   readonly #paths: VoxLoomPaths;
@@ -1114,6 +1120,9 @@ export class RuntimeHost implements CodingRuntimePort {
           contract_version: sessionManager.AGENT_RUN_CODING_CONTRACT_VERSION,
         });
         host.pluginCommandsSupported=options.hostProcessPath!==undefined && Array.isArray(advertised.runtime_protocol_capabilities) && advertised.runtime_protocol_capabilities.includes("runtime.host-process-path.v1");
+        host.#irrevocableFinalDeliverySupported = Array.isArray(advertised.runtime_protocol_capabilities) && advertised.runtime_protocol_capabilities.includes("runtime.irrevocable-final-delivery.v1");
+        host.#conversationFollowupsSupported = Array.isArray(advertised.runtime_protocol_capabilities) && advertised.runtime_protocol_capabilities.includes(CONVERSATION_FOLLOWUPS_CAPABILITY);
+        host.#followupReceiptRecoverySupported = Array.isArray(advertised.runtime_protocol_capabilities) && advertised.runtime_protocol_capabilities.includes("runtime.conversation-followup-receipts.v1");
         const scope = advertised.repository_scope_capability;
         if (typeof scope === "object" && scope !== null &&
           (scope as Record<string, unknown>).schema_version === "flyclaw.runtime.repository-scope.v1" &&
@@ -1564,7 +1573,7 @@ export class RuntimeHost implements CodingRuntimePort {
           onContextManifest: options.onContextManifest,
           onContextManifestRecordFailed: options.onContextManifestRecordFailed,
         });
-      submitted = await this.#lookupOrSubmit(session.runtimeSessionId, sessionRecord.repositoryId, clientRequestId, input, prepareSubmission, prepareTelemetry, observeManifest);
+      submitted = await this.#lookupOrSubmit(session.runtimeSessionId, sessionRecord.repositoryId, clientRequestId, input, prepareSubmission, prepareTelemetry, observeManifest, options.onOutput !== undefined);
     }
     const runtimeRunId = submitted.runtimeRunId;
     const assertScope = submitted.assertScope;
@@ -1628,6 +1637,7 @@ export class RuntimeHost implements CodingRuntimePort {
         return await suspended(String(state.status), state);
       }
     }
+    let finalDeliveryInterrupted = false;
     let lastSequence = afterSequence;
     for await (const event of this.#handle.followRunEvents(runtimeRunId, afterSequence)) {
       const envelope = record(event, "run event");
@@ -1638,6 +1648,13 @@ export class RuntimeHost implements CodingRuntimePort {
         );
       }
       lastSequence = sequence;
+      const routedFollowup = projectFollowupRoute(envelope);
+      if (routedFollowup !== null) {
+        try { await options.onFollowupRouted?.(routedFollowup); }
+        catch { /* Runtime already persisted the receipt. Host reconciliation retries without interrupting execution. */ }
+      }
+      const deliveryData = optionalRecord(envelope.data);
+      if (deliveryData.delivery_policy === "irrevocable_v1" && deliveryData.delivery_status === "interrupted") finalDeliveryInterrupted = true;
       if (options.onEvent !== undefined) { try { options.onEvent(envelope); } catch { /* observation only */ } }
       if (envelope.type === "run.suspended") {
         const data = record(envelope.data, "suspension data");
@@ -1684,7 +1701,10 @@ export class RuntimeHost implements CodingRuntimePort {
     const task = record(result.task, "get_run task");
     assertScope(result.run ?? {});
     const runtimeStatus = String(task.status ?? "failed");
-    const resultText = String(task.message ?? "");
+    const deliveredText = String(task.message ?? "");
+    const resultText = (finalDeliveryInterrupted || String(optionalRecord(result.run).terminal_reason ?? "").startsWith("final_delivery_"))
+      ? [deliveredText, "答复传输中断，已输出内容予以保留。可回复“继续”获取完整答复。"].filter(Boolean).join("\n\n")
+      : deliveredText;
     const errorText = String(task.error ?? "");
     return {
       correlationId: input.correlationId,
@@ -2022,6 +2042,8 @@ export class RuntimeHost implements CodingRuntimePort {
   // Host-side classification has no agent lifecycle: the Runtime completion
   // RPC forces an empty tool surface and never opens a coding session or Run.
   async completePrompt(input: {
+    /** Retained same-Agent context for a tool-free message-processing turn. Host-only, never ingress JSON. */
+    history?: readonly Record<string, unknown>[];
     /** Host lifecycle only; supplied outside public Runtime RPC parameters. */
     signal?: AbortSignal;
     requestId: string;
@@ -2063,6 +2085,7 @@ export class RuntimeHost implements CodingRuntimePort {
       ...(observationId === undefined ? {} : { observation_id: observationId }),
       model_id: input.modelId,
       messages: [
+        ...(input.history ?? []),
         { role: "system", content: input.systemPrompt },
         { role: "user", content },
       ],
@@ -2283,6 +2306,56 @@ export class RuntimeHost implements CodingRuntimePort {
   async runStatus(runtimeRunId: string): Promise<string> {
     const result = await this.#dispatchResult("runtime.coding.get_run", { run_id: runtimeRunId });
     return String(record(result.task, "get_run task").status ?? "unknown");
+  }
+
+  get conversationFollowupsSupported(): boolean { return this.#conversationFollowupsSupported; }
+
+  #conversationFollowupBridge(): RuntimeFollowupBridge {
+    return new RuntimeFollowupBridge({ supported: () => this.#conversationFollowupsSupported,
+      dispatch: (method, params) => this.#dispatchResult(method, params),
+      complete: request => this.completePrompt(request),
+    });
+  }
+
+  async steerRun(runtimeRunId: string, followup: ConversationFollowup): Promise<FollowupReceipt> {
+    if (this.#closed) throw new Error("VoxLoom RuntimeHost is closed");
+    return this.#conversationFollowupBridge().steer(runtimeRunId, followup);
+  }
+
+  /** Receipt lookup only: recovery must never enqueue input on an unverified new executor root. */
+  async recoverFollowup(runtimeRunId: string, followup: ConversationFollowup): Promise<FollowupReceipt> {
+    if (this.#closed) throw new Error("runtime_closed");
+    if (!this.#followupReceiptRecoverySupported) return { status: "unsupported", followupId: followup.id };
+    return this.#conversationFollowupBridge().steer(runtimeRunId, followup, true);
+  }
+
+  async classifyPausedFollowup(runtimeRunId: string, followup: ConversationFollowup): Promise<FollowupRoute> {
+    return this.#classifyRetainedFollowup(runtimeRunId, followup, false);
+  }
+
+  async classifyRetainedFollowup(runtimeRunId: string, followup: ConversationFollowup): Promise<FollowupRoute> {
+    return this.#classifyRetainedFollowup(runtimeRunId, followup, true);
+  }
+
+  async #classifyRetainedFollowup(runtimeRunId: string, followup: ConversationFollowup, completed: boolean): Promise<FollowupRoute> {
+    if (this.#closed || !this.#conversationFollowupsSupported) throw new Error("conversation_followups_unsupported");
+    // Trusted host export: it reads only this Runtime's owned, opted-in parked
+    // run and verifies the actual retained transcript artifact. Never accept
+    // context/model/authority supplied by the new message itself.
+    const readContext = (inProcess as unknown as { readConversationFollowupContext?: (context: { dataDir: string }, id: string, options?: {allowCompleted:boolean}) => {
+      messages: Record<string, unknown>[]; modelId: string; status: string; stamp: string;
+    } }).readConversationFollowupContext;
+    if (!readContext) throw new Error("conversation_followups_unsupported");
+    const retained = readContext(this.#handle.context, runtimeRunId, {allowCompleted:completed});
+    if (completed && retained.status !== "completed") throw new Error("followup_target_changed");
+    if (typeof retained.stamp !== "string" || !Array.isArray(retained.messages)) throw new Error("followup_context_invalid");
+    const bridge = this.#conversationFollowupBridge();
+    const route = await (completed ? bridge.classifyRetained.bind(bridge) : bridge.classifyPaused.bind(bridge))(runtimeRunId, followup, {
+      modelId: retained.modelId, instructions: [], objective: "The paused task in the retained Agent transcript",
+      history: retained.messages,
+    });
+    if (readContext(this.#handle.context, runtimeRunId, {allowCompleted:completed}).stamp !== retained.stamp) throw new Error("followup_target_changed");
+    return route;
   }
 
   async cancelCodingTask(input: {
@@ -2589,6 +2662,7 @@ export class RuntimeHost implements CodingRuntimePort {
     prepare?: () => GenericRunInput,
     beforeSubmission: () => unknown = () => {},
     observeManifest?: (input: GenericRunInput, finalBlocks: ReadonlyArray<InstructionBlock>, submitParams: Record<string, unknown>) => (runtimeRunId: string) => void,
+    streaming = false,
   ): Promise<{ runtimeRunId: string; assertScope: (actual: unknown) => void; questionContinuation?: boolean }> {
     let input = original;
     const lookup = await this.#dispatch("runtime.coding.lookup_submission", {
@@ -2746,6 +2820,8 @@ export class RuntimeHost implements CodingRuntimePort {
     const finalBlocks = orderInstructionBlocks([...callerBlocks, ...hostBlocks.map(block => ({ ...block, stability: blockStability(block.name) }))]);
     const instructionTexts = finalBlocks.map(block => block.text);
     const submitParams: Record<string, unknown> = {
+      ...(streaming && this.#conversationFollowupsSupported ? { conversation_followups: true } : {}),
+      ...(streaming && this.#irrevocableFinalDeliverySupported ? { final_delivery_policy: "irrevocable_v1" } : {}),
       skill_scope: skillScope,
       mcp_scope: knowledge.mcp_scope,
       ...(repositoryScope === undefined ? {} : { repository_scope: repositoryScope }),
@@ -2767,6 +2843,8 @@ export class RuntimeHost implements CodingRuntimePort {
         : "read_only",
       instructions: instructionTexts,
       negotiated_protocol_capabilities: [
+        ...(streaming && this.#conversationFollowupsSupported ? [CONVERSATION_FOLLOWUPS_CAPABILITY] : []),
+        ...(streaming && this.#irrevocableFinalDeliverySupported ? ["runtime.irrevocable-final-delivery.v1"] : []),
         ...contracts.RUNTIME_INTENT_CAPABILITIES,
         ...intentResolution.RUNTIME_GOAL_CONTRACT_CAPABILITIES,
         "runtime.mcp-scope.v1",

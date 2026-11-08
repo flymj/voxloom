@@ -1,6 +1,19 @@
 import {test,expect} from 'bun:test';
 import {ApiError,responseError} from '../../src/admin/console/client/core/errors.ts';
 import {featureHarness,flush} from './support/feature-harness.ts';
+
+test('knowledge sharing preserves separate self and explicit platform bindings with the same KB id',async()=>{
+ const h=await featureHarness('./features/personal-account/twin-instances.ts','createDigitalTwinsPage',async path=>{
+  if(path==='/api/auth/v1/agents'||path==='/api/auth/v1/plugins'||path.endsWith('/drafts'))return[];
+  if(path.endsWith('/config'))return instance();if(path.endsWith('/groups'))return[group()];
+  if(path.endsWith('/status'))return{state:'ready',reason:null,coverage:null,history:[],resourceIssues:[],transportScope:'account'};
+  if(path.endsWith('/resources'))return{skills:[],plugins:[],mcp:[],knowledge:['manual','p:platform/manual'],platformKnowledge:[{id:'manual',name:'平台手册'}]};
+  if(path==='/knowledge/visible')return{kbs:[{ref:'manual',source:'self',sourceId:'self',label:'self',kbId:'manual',name:'个人手册',queryable:true,docs:1}],sources:[]};
+  throw Error(path);
+ },false,[{twinId:id,tab:'sharing'}]);
+ await h.page.refresh();h.byId('twin-select-'+other).click();await flush();h.button('配置共享资源').click();await flush();
+ expect(h.page.node.textContent).toContain('个人手册');expect(h.page.node.textContent).toContain('平台手册');h.dispose();
+});
 const base='/api/auth/v1/personal-digital-twins';
 const id='aaaaaaaa-1111-4111-8111-111111111111',other='bbbbbbbb-2222-4222-8222-222222222222';
 const instance=(extra:Record<string,unknown>={})=>({id,name:'工作助手',agentId:'agent-a',enabled:false,revision:7,defaultAliases:['work'],archivedAt:null,bindingCount:2,state:null,observer:{organizationId:'org',subjectId:'self',generation:1},...extra});
@@ -75,7 +88,6 @@ test('instance list cards open telemetry deep links without reading the detail c
  await h.page.refresh();h.button('遥测').click();await flush();
  expect(h.navigations).toEqual(['#digital-twins/'+id+'/telemetry']);expect(h.calls.every(c=>!c.path.includes('personal-digital-twin/'))).toBe(true);h.dispose();
 });
-
 test('creating with an Agent removed before submit keeps the form and names the replacement',async()=>{
  let agentGone=false;
  const h=await featureHarness('./features/personal-account/twin-instances.ts','createDigitalTwinsPage',async(path,options)=>{
@@ -99,4 +111,18 @@ test('cancelling creation uses the approved discard copy and keeps the form on s
  expect(h.byId('twin-create-name').value).toBe('发布助手');
  h.button('取消创建').click();await flush();h.button('放弃新建').click();await flush();
  expect(h.page.node.querySelector('#twin-create-name')).toBeNull();h.dispose();
+});
+
+test('group instructions can be filled from the template and saved with the unified configuration',async()=>{
+ const writes:any[]=[];const h=await featureHarness('./features/personal-account/twin-instances.ts','createDigitalTwinsPage',async(path,options)=>{if(options?.method){writes.push({path,...options});return{};}if(path==='/api/auth/v1/agents')return[{ownerAccountId:'user_test',kind:'local',agentId:'agent-a',name:'Agent A'}];if(path==='/api/auth/v1/plugins'||path.endsWith('/drafts'))return[];if(path.endsWith('/config'))return instance();if(path.endsWith('/groups'))return[group({instructions:'自定义指令'})];if(path.endsWith('/status'))return{state:'ready',reason:null,coverage:'uncertain',history:[],resourceIssues:[],transportScope:'account'};throw Error(path);},false,[{twinId:id}]);
+ await h.page.refresh();await flush();
+ expect(h.byId('twin-monitor-instructions-'+other).value).toBe('自定义指令');
+ h.button('插入提醒模板').click();
+ expect(h.byId('twin-monitor-instructions-'+other).value).toContain('[待审批]');
+ h.button('保存全部修改').click();await flush();
+ expect(writes).toHaveLength(1);
+ expect(writes[0].path).toBe(base+'/'+id+'/configuration');
+ expect(writes[0].body.groups[0]).toMatchObject({expectedRevision:3});
+ expect(writes[0].body.groups[0].instructions).toContain('[待审批]');
+ h.dispose();
 });

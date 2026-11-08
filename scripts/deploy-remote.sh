@@ -14,8 +14,8 @@ REMOTE_TMPDIR="${VOXLOOM_REMOTE_TMPDIR:-/home/flymj/tmp}"
 BUN_VERSION="${VOXLOOM_BUILD_BUN_VERSION:-1.3.14}"
 # Use an independent clean checkout through VOXLOOM_REMOTE_AERIE_DIR when the
 # operator checkout has untracked work. Never clean/reset that checkout.
-PIN_AERIE="${VOXLOOM_DEPLOY_AERIE_REVISION:-5d1e6a9137bb156b5109c2cce855fb5255f4672a}"
-REQUIRED_RUNTIME="${VOXLOOM_DEPLOY_RUNTIME_REVISION:-fcc43e92e325819138a22c5354b1f038dcab8bb7}"
+PIN_AERIE="${VOXLOOM_DEPLOY_AERIE_REVISION:-eee8ec7f32b2a09b6852fec0ea0fc3576d4b7a26}"
+REQUIRED_RUNTIME="${VOXLOOM_DEPLOY_RUNTIME_REVISION:-ad5fbcb61799161231e1ae038f6b836cfb8b7d1a}"
 SSH_OPTS="-o ConnectTimeout=15 -o ControlPath=none -o ServerAliveInterval=10"
 
 info() { printf '\033[1;34m[deploy]\033[0m %s\n' "$*"; }
@@ -88,9 +88,16 @@ fi
 info "step 4/7 — build the candidate at voxloom ${deploy_voxloom} / runtime ${deploy_runtime}"
 ssh ${SSH_OPTS} "${REMOTE_USER}@${REMOTE_HOST}" bash -s <<EOF
 set -euo pipefail
-export PATH="\$HOME/.bun/bin:\$PATH"
+export PATH="${REMOTE_BIN%/*}:\$HOME/.bun/bin:\$PATH"
 export TMPDIR="${REMOTE_TMPDIR}"
 mkdir -p "\$TMPDIR"
+# BEGIN executor search preflight
+# The synchronous fallback can starve executor heartbeats on large workspaces.
+if ! command -v rg >/dev/null 2>&1 || ! rg --version >/dev/null 2>&1; then
+  echo "working ripgrep (rg) is required on the executor PATH before deployment" >&2
+  exit 1
+fi
+# END executor search preflight
 for source_dir in "${REMOTE_RUNTIME_DIR}" "${REMOTE_AERIE_DIR}" "${REMOTE_DIR}"; do
   test -z "\$(git -C "\$source_dir" status --porcelain --untracked-files=normal)" || {
     echo "remote source checkout is dirty: \$source_dir" >&2
@@ -122,12 +129,12 @@ if test -z "\$aerie_bun_version"; then
 fi
 echo "aerie compiles with bun \$aerie_bun_version, voxloom with bun ${BUN_VERSION}"
 cd "${REMOTE_AERIE_DIR}/cli-tui"
-bunx bun@${BUN_VERSION} install --frozen-lockfile
+bunx bun@${BUN_VERSION} install --frozen-lockfile --force
 cd "${REMOTE_AERIE_DIR}/cli"
-bunx bun@${BUN_VERSION} install --frozen-lockfile
+bunx bun@${BUN_VERSION} install --frozen-lockfile --force
 bunx bun@\$aerie_bun_version run install-local.ts --bin "${REMOTE_AERIE_BIN}.next"
 cd "${REMOTE_DIR}"
-bunx bun@${BUN_VERSION} install --frozen-lockfile
+bunx bun@${BUN_VERSION} install --frozen-lockfile --force
 bunx bun@${BUN_VERSION} run typecheck
 bunx bun@${BUN_VERSION} run compile
 EOF

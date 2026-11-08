@@ -5,6 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { adminRefusal, ADMIN_REFUSAL_REASONS, type AdminRefusal } from "../src/accounts/personal-tools/admin-protocol.ts";
 import { createAdminPort, type AdminReceiptFacts } from "../src/accounts/personal-tools/admin-port.ts";
+import { executeControlTool } from "../src/control/execute.ts";
+import { PersonalMemoryManager } from "../src/knowledge/personal-memory.ts";
+import { createPersonalMemoryService } from "../src/knowledge/personal-memory-service.ts";
 import { authorityForAccount, type RunAuthority } from "../src/accounts/run-authority.ts";
 import type { FrozenSelfChange } from "../src/accounts/personal-tools/self-approvals.ts";
 import { AWAITING_APPROVAL_MESSAGE } from "../src/accounts/personal-tools/self-protocol.ts";
@@ -189,6 +192,44 @@ test("memory tools default agentId to the answering Agent and receipt the Agent 
   expect(seen.map(item => (item.scope as { agentId: string }).agentId)).toEqual(["current", "current", "other"]);
   expect(log.receipts).toEqual([{ tool: "remember", outcome: "applied", agentId: "current" }]);
   expect(await port.invoke("get_memory", { agentId: "ghost", candidateId: "c" }, signal())).toMatchObject({ ok: false, code: "not_found" });
+});
+
+test("a private run's host-bound current Agent opens only the initiating account's memory", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "admin-current-memory-"));
+  const manager = new PersonalMemoryManager(dir);
+  try {
+    const personalMemory = createPersonalMemoryService({ manager });
+    const currentAgent = { ownerAccountId: "platform", agentId: "channel-agent" };
+    const binding = { accountId: "alice", ...currentAgent };
+    const context = { principal, personalMemory, agents: { list: () => [], get: () => null }, service: {} } as unknown as ControlContext;
+    personalMemory.remember({ accountId: "platform", agentId: currentAgent.agentId }, { text: "平台秘密", idempotencyKey: "platform" });
+    personalMemory.remember({ accountId: "bob", agentId: currentAgent.agentId }, { text: "鲍勃秘密", idempotencyKey: "bob" });
+    let usable = true;
+    const port = (currentMemoryAgent?: typeof binding) => createAdminPort({
+      principal, tenant: null, currentAgent, currentMemoryAgent, context: () => context,
+      usable: async () => usable, confirm: () => ({}), receipt: () => {},
+    });
+    const bound = port(binding);
+    expect(await bound.invoke("remember", { text: "个人知识库偏好", idempotencyKey: "alice" }, signal())).toMatchObject({ ok: true });
+    const listed = await bound.invoke("list_memories", { agentId: currentAgent.agentId }, signal());
+    expect(listed).toMatchObject({ ok: true, payload: { entries: [{ excerpt: "个人知识库偏好" }] } });
+    expect(await bound.invoke("recall_memory", { query: "知识库", limit: 10 }, signal())).toMatchObject({ ok: true, payload: { hits: [{ excerpt: "个人知识库偏好" }] } });
+    expect(await bound.invoke("list_memories", { agentId: "another-hidden-agent" }, signal())).toMatchObject({ ok: false, code: "not_found" });
+    expect(await executeControlTool("list_memories", { agentId: currentAgent.agentId, currentMemoryAgent: binding }, context)).toMatchObject({ isError: true, payload: { code: "not_found" } });
+    // Public/group runs omit the host capability; neither they nor mismatched bindings gain visibility.
+    for (const candidate of [undefined, { ...binding, accountId: "bob" }, { ...binding, ownerAccountId: "bob" }, { ...binding, agentId: "another-hidden-agent" }]) {
+      expect(await port(candidate).invoke("list_memories", {}, signal())).toMatchObject({ ok: false, code: "not_found" });
+    }
+    // A reused generic context cannot smuggle an older run's binding into an unbound call.
+    context.currentMemoryAgent = binding;
+    expect(await port().invoke("list_memories", {}, signal())).toMatchObject({ ok: false, code: "not_found" });
+    delete context.currentMemoryAgent;
+    expect(personalMemory.list({ accountId: "platform", agentId: currentAgent.agentId }).entries).toMatchObject([{ excerpt: "平台秘密" }]);
+    expect(personalMemory.list({ accountId: "bob", agentId: currentAgent.agentId }).entries).toMatchObject([{ excerpt: "鲍勃秘密" }]);
+    usable = false;
+    expect(await bound.invoke("list_memories", {}, signal())).toMatchObject({ ok: false, code: "admin_unavailable" });
+    expect(context).not.toHaveProperty("currentMemoryAgent");
+  } finally { manager.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("set_conversation_* default to the run's own installation only when the port was given one", async () => {

@@ -298,7 +298,7 @@ test("sharing previews and confirms separately from the unified save", async () 
   h.input("twin-share-plugin-dws", "read", "change");
   h.button("预览共享").click(); await flush();
   const plan = h.calls.find(call => call.path.endsWith("/share-plan"));
-  expect(plan?.options.body).toEqual({ expectedRevision: 1, skills: ["deploy"], plugins: [{ id: "dws", level: "read" }], mcp: [] });
+  expect(plan?.options.body).toEqual({ expectedRevision: 1, skills: ["deploy"], plugins: [{ id: "dws", level: "read" }], mcp: [], knowledge: [] });
   expect(h.page.node.textContent).toContain("插件 钉钉 · read");
   h.button("确认共享").click(); await flush();
   const confirm = h.calls.find(call => call.path.endsWith("/share-confirm"));

@@ -88,6 +88,7 @@ import { ChannelTaskCoordinator } from "../accounts/personal-tools/channel-coord
 import { createChannelGuestAnswer } from "../accounts/personal-tools/channel-guest.ts";
 import { createChannelGuestCompletion } from "../accounts/personal-tools/channel-guest-completion.ts";
 import { createChannelStreamingPorts } from "./channel-streaming-ports.ts";
+import { ConversationFollowupStore } from "../accounts/personal-tools/conversation-followups.ts";
 import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "../accounts/personal-tools/channel-ledger.ts";
 import { collectPlatformRooms } from "./platform-rooms.ts";
 import { collectPlatformHealth, type PersonalHealthPort } from "./platform-health.ts";
@@ -879,6 +880,7 @@ export async function startAdminConsole(options: {
   let workbenchLoopTransport: WorkbenchLoopTransport | null = null;
   let workbenchLoopConsumer: ReturnType<typeof startWorkbenchLoopConsumer> | null = null;
   let channelLedger: ChannelTaskLedger | null = null;
+  let conversationFollowups: ConversationFollowupStore | null = null;
   let questionActionQueue: QuestionCardActionQueue | null = null;
   let questionActionConsumer: ReturnType<typeof createQuestionCardActionConsumer> | null = null;
   let scheduleHost: PersonalScheduleHost | null = null;
@@ -896,6 +898,8 @@ export async function startAdminConsole(options: {
     questionActionQueue = null;
     channelCoordinator?.stop();
     channelCoordinator = null;
+    try { conversationFollowups?.close(); } catch { /* already closed */ }
+    conversationFollowups = null;
     try { channelLedger?.close(); } catch { /* already closed */ }
     channelLedger = null;
   };
@@ -1023,6 +1027,11 @@ export async function startAdminConsole(options: {
           return definition === null ? undefined : { capabilities: [], skills: definition.skills.map(skill => skill.name) };
         },
       };
+      const platformKbs = await admin.knowloomKbs().catch(() => ({ markdown: "", kbs: [] }));
+      const platformSource = admin.platformKnowledgeSource();
+      const platformKnowledge = platformSource.url !== "" && platformKbs.kbs.length > 0
+        ? { knowledgeId: "platform", label: "平台知识库", url: platformSource.url, token: platformSource.token ?? "platform", kbIds: platformKbs.kbs.map(kb => kb.kbId) }
+        : null;
       personalService = new PersonalToolsService({
         // P1-1: atomic fact extraction runs on the Agent's memory model through the in-process Runtime (no tools, no session).
         factExtractor: factExtractorPort,
@@ -1123,6 +1132,7 @@ export async function startAdminConsole(options: {
               return bound?.userId === input.userId ? intake : null;
             },
             entitlements: userId => knowledgeProvisioner?.entitlements(userId) ?? [],
+            ...(platformKnowledge === null ? {} : { platform: platformKnowledge }),
           }),
           executor: {
           mode: options.executor?.mode ?? (process.env.VOXLOOM_EXECUTOR_MODE === "local" ? "local" : "isolated"),
@@ -1185,7 +1195,7 @@ export async function startAdminConsole(options: {
       for (const result of personalService.pluginBootstrapStatus()) {
         if (result.reason !== null) console.warn(`VoxLoom plugin ${result.pluginId}: ${result.reason}`);
       }
-      if (!rehearsal.enabled) twinHost = personalService.createTwinHost(resolver, options.paths, mcpMount, { complete: async input => await (await ensureRuntime()).completePrompt(input) });
+      if (!rehearsal.enabled) twinHost = personalService.createTwinHost(resolver, options.paths, mcpMount, platformKnowledge === null ? [] : platformKbs.kbs.map(kb => ({ id: kb.kbId, name: kb.name })), { complete: async input => await (await ensureRuntime()).completePrompt(input) });
       bindParentLinkRunEventsSink(personalService);
       accountContext.healthPersonal = { waitingForAccount: () => personalService!.waitingForAccount(), activeAuthProviders: (userId, at) => personalService!.activeAuthProviders(userId, at) };
       if (!rehearsal.enabled) {
@@ -1215,10 +1225,11 @@ export async function startAdminConsole(options: {
       // Channel (DingTalk) private tasks: only the root console consumes the ledger; account workers never do.
       try {
         const ledger = channelLedger = ChannelTaskLedger.open(personalRoot);
+        const followups = conversationFollowups = ConversationFollowupStore.open(join(personalRoot, "control", "conversation-followups.sqlite"));
         const schedules = new ScheduleConversationDelivery({ ledger, store: personalService.schedules(), ...scheduleRegistryFacts(options.paths, registry),
           trace: (userId, requestId, outcome) => personalService!.recordChannelStep(userId, requestId, { kind: "channel.schedule_delivery", title: "定时任务投递结果", detail: { outcome } }) });
         const coordinator = channelCoordinator = new ChannelTaskCoordinator({
-          ledger, tasks: personalService, schedules,
+          ledger, followups, tasks: personalService, schedules,
           ...(publicOrigin === null ? {} : { consoleOrigin: publicOrigin }),
           // R4: one-time login links go out only as private cards; the URL base is the operator-configured origin.
           ...(publicOrigin === null ? {} : { issueLoginLink: (userId: string, purpose: "login" | "link_existing" | `connect:${string}`, identity: { clientId: string; corpId: string; subjectId: string }) => {
@@ -1302,6 +1313,8 @@ export async function startAdminConsole(options: {
           return provider === "web" || provider === "mcp" || provider === "agent";
         };
         loopScheduler = new LoopScheduler(loopService.loops(), {
+          ready: async loop => directLoop(loop) || await coordinator.canAdmitLoopCycle(loop),
+          canClaimNow: loop => directLoop(loop) || coordinator.canClaimLoopCycleNow(loop),
           authorize: async loop => directLoop(loop) ? loopService.personalLoopAuthorized(loop) : coordinator.validateLoopSource(loop),
           admit: loop => directLoop(loop) ? loopService.admitPersonalLoopCycle(loop) : coordinator.admitLoopCycle(loop),
         });

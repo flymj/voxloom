@@ -32,6 +32,8 @@ export interface PersonalKnowledgeOptions {
   /** Host verifies the original channel intake and its live sender binding. */
   platformChannel?: (() => { installationId: string; connectionId: string; conversationId: string } | null) | undefined;
   entitlements?: (userId: string) => SharedKnowledgeProvision[];
+  /** Platform-level KBs (admin KnowLoom source), read-only; not a tenant provision. */
+  platform?: SharedKnowledgeProvision;
 }
 interface Binding {
   original: string;
@@ -118,7 +120,12 @@ export async function preparePersonalKnowledge(options: PersonalKnowledgeOptions
           if (!installed?.enabled || installed.revision !== agent.revision || requested.some(ref => !installed.knowloomKbs.includes(ref) && !lent.has(ref))) return deny("personal_knowledge_binding_changed");
           channelVersion = [installation.installationId, installation.revision, installation.bindingEpoch, connection.revision, connection.secretGeneration];
         }
-        if (requested.some(ref => !lent.has(ref) && (!captured.knowloomKbs.includes(ref) || !live.knowloomKbs.includes(ref)))) return deny("personal_knowledge_binding_changed");
+        const authorized = (ref: string): boolean => {
+          if (lent.has(ref)) return true;
+          if (captured.knowloomKbs.includes(ref) && live.knowloomKbs.includes(ref)) return true;
+          return false;
+        };
+        if (requested.some(ref => !authorized(ref))) return deny("personal_knowledge_binding_changed");
         const groups = new Set(accounts.groupsOf(userId).map(group => group.groupId));
         const provisions = readProvisionsRoot(platformPaths.root).knowledge.filter(entry =>
           entry.groupIds.some(id => groups.has(id)) && accounts.getUser(entry.source.accountId)?.enabled === true);
@@ -137,10 +144,14 @@ export async function preparePersonalKnowledge(options: PersonalKnowledgeOptions
     const readSources = (): KnowLoomScopeSources => {
       let resolved: KnowLoomScopeSources;
       try { resolved = resolveKnowLoomScopeSources(sourcePaths, credentials, { allInstallationShares: true }); } catch { return deny("personal_knowledge_source_unavailable"); }
-      if (platformAgent || !options.entitlements) return resolved;
+      if (platformAgent || (!options.entitlements && !options.platform)) return resolved;
       const sources = new Map([...resolved.sources].filter(([id]) => !id.startsWith("p:")));
-      for (const entry of options.entitlements(userId)) sources.set(`p:${entry.knowledgeId}`, {
+      for (const entry of options.entitlements?.(userId) ?? []) sources.set(`p:${entry.knowledgeId}`, {
         kind: "provisioned", label: entry.label, url: entry.url, token: entry.token, kbIds: [...entry.kbIds], version: resolved.version,
+      });
+      if (options.platform) sources.set(`p:${options.platform.knowledgeId}`, {
+        kind: "provisioned", label: options.platform.label, url: options.platform.url, token: options.platform.token,
+        kbIds: [...options.platform.kbIds], version: resolved.version,
       });
       return { ...resolved, sources };
     };
@@ -156,9 +167,14 @@ export async function preparePersonalKnowledge(options: PersonalKnowledgeOptions
         && row.tokenDigest === digest(source.token)
         && row.kbIdsDigest === digest(JSON.stringify([entry.source.accountId, [...entry.kbIds].sort()]));
     };
+    const platformSourceId = options.platform === undefined ? null : `p:${options.platform.knowledgeId}`;
     const provision = (sourceId: string, kbId: string, live: ReturnType<typeof authority>, sources: KnowLoomScopeSources) => {
-      const entry = live.provisions.find(item => `p:${item.knowledgeId}` === sourceId && item.kbIds.includes(kbId));
       const source = sources.sources.get(sourceId);
+      if (platformSourceId !== null && sourceId === platformSourceId) {
+        if (!source || source.kind !== "provisioned" || !source.kbIds?.includes(kbId)) return deny("personal_knowledge_not_entitled");
+        return { source, entry: undefined };
+      }
+      const entry = live.provisions.find(item => `p:${item.knowledgeId}` === sourceId && item.kbIds.includes(kbId));
       if (!entry || !source || source.kind !== "provisioned" || !source.kbIds?.includes(kbId) || !issuedFor(entry, source)) return deny("personal_knowledge_not_entitled");
       return { entry, source };
     };
@@ -191,7 +207,7 @@ export async function preparePersonalKnowledge(options: PersonalKnowledgeOptions
         return { original, ref: original, sourceId, kbId: parsed.kbId, url: source.url, token: source.token };
       }
       const { entry, source } = provision(sourceId, parsed.kbId, initial, initialSources);
-      return { original, ref: `${sourceId}/${parsed.kbId}`, sourceId, kbId: parsed.kbId, sourceAccountId: entry.source.accountId, url: source.url, token: source.token };
+      return { original, ref: `${sourceId}/${parsed.kbId}`, sourceId, kbId: parsed.kbId, ...(entry === undefined ? {} : { sourceAccountId: entry.source.accountId }), url: source.url, token: source.token };
     });
     const kbIds = [...new Set(bindings.map(binding => binding.ref))];
     const current = () => {
@@ -204,7 +220,7 @@ export async function preparePersonalKnowledge(options: PersonalKnowledgeOptions
           if (!source || source.url !== binding.url || source.token !== binding.token) return deny("personal_knowledge_source_changed");
           if (binding.sourceId.startsWith("p:")) {
             const { entry } = provision(binding.sourceId, binding.kbId, live, resolved);
-            if (entry.source.accountId !== binding.sourceAccountId) return deny("personal_knowledge_source_changed");
+            if (entry !== undefined && entry.source.accountId !== binding.sourceAccountId) return deny("personal_knowledge_source_changed");
           }
           if (binding.sourceId.startsWith("s:")) {
             const shared = source as KnowLoomScopeSource;

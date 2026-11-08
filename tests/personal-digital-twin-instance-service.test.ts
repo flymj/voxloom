@@ -46,3 +46,17 @@ test('one configuration save may pin an inherited group while changing default a
 });
 test('create and config round-trip additional instructions without weakening Agent ownership',async()=>{const f=fixture();try{const created=await f.service.create(owner,{name:'发布助手',agentId:'agent',defaultAliases:['release'],additionalInstructions:'先给发布结论'});expect(created.additionalInstructions).toBe('先给发布结论');expect((await f.service.config(owner,created.id)).additionalInstructions).toBe('先给发布结论');const multiline=await f.service.saveConfig(owner,created.id,{expectedRevision:created.revision,additionalInstructions:'第一行\n第二行'});expect(multiline.additionalInstructions).toBe('第一行\n第二行');await expect(f.service.saveConfig(owner,created.id,{expectedRevision:multiline.revision,additionalInstructions:'bad\u0000body'})).rejects.toThrow();await expect(f.service.create(owner,{name:'越权',agentId:'foreign',additionalInstructions:'不得写入'})).rejects.toThrow();expect(f.instances.list(owner).filter(item=>item.name==='越权')).toEqual([]);}finally{f.close();}});
 test('delete removes any instance state and notifies the host only after the row is gone',async()=>{const deleted:unknown[]=[];const f=fixture({deleted:async(o,t)=>{deleted.push([o,t]);}});try{const a=await create(f.service,'删除我','gone');expect(deleted).toEqual([]);await f.service.delete(owner,a.id,{expectedRevision:1});expect(deleted).toEqual([[owner,a.id]]);expect(f.instances.get(owner,a.id)).toBeNull();expect((await f.service.list(owner)).instances).toHaveLength(0);await expect(f.service.delete(owner,a.id,{expectedRevision:1})).rejects.toThrow();await expect(f.service.delete(other,a.id,{expectedRevision:1})).rejects.toThrow();}finally{f.close();}});
+test('group instructions persist through instance update and validate the 4000 character limit',async()=>{
+ const f=fixture({search:async()=>({complete:true,candidates:[{conversationId:'room',name:'群'}]})});
+ try{
+  const a=await create(f.service);const found=await f.service.search(owner,a.id,'群');const [g]=await f.service.selectGroups(owner,a.id,[found.candidates[0]!.id]);
+  expect(g!.instructions).toBe('');
+  const custom='[待审批] 群：<群名>；触发消息：<摘要>；回复：<摘要>；处理：Console。';
+  const updated=await f.service.updateGroup(owner,a.id,g!.id,{expectedRevision:1,instructions:custom});
+  expect(updated.instructions).toBe(custom);
+  expect((await f.service.groups(owner,a.id))[0]!.instructions).toBe(custom);
+  const cleared=await f.service.updateGroup(owner,a.id,g!.id,{expectedRevision:2,instructions:''});
+  expect(cleared.instructions).toBe('');
+  await expect(f.service.updateGroup(owner,a.id,g!.id,{expectedRevision:3,instructions:'x'.repeat(4001)})).rejects.toThrow();
+ }finally{f.close();}
+});

@@ -22,6 +22,8 @@ export interface AdminPortDeps {
   context: () => ControlContext | null;
   tenant: TenantToolClient | null;
   currentAgent: { ownerAccountId: string; agentId: string };
+  /** Exact host-authorized current Agent in a private run; omitted for group/public contexts. Never grants access to the publisher's memory. */
+  currentMemoryAgent?: ControlContext["currentMemoryAgent"];
   /** The run's own installation when it belongs to the principal's account; null otherwise (Workbench threads are not addressed this way). */
   currentInstallation?: { installationId: string } | null;
   /** The files the person attached to the message that started this run (host snapshots); empty when none. */
@@ -95,7 +97,17 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
     } else {
       const base = deps.context();
       if (base === null) return fail("admin_unavailable", "账号管理在本次运行中不可用。");
-      const context: ControlContext = base.knowledgeJobs === undefined ? base : { ...base, knowledgeJobs: { ...base.knowledgeJobs, signal, hostFiles: true } };
+      const binding = deps.currentMemoryAgent;
+      const currentMemoryAgent = MEMORY_TOOLS.has(name) && binding !== undefined
+        && binding.accountId === deps.principal.userId && binding.accountId === base.principal.userId
+        && binding.ownerAccountId === deps.currentAgent.ownerAccountId && binding.agentId === deps.currentAgent.agentId ? binding : undefined;
+      // Replace any ambient binding: this call-local authority comes only from this run's host wiring.
+      const { currentMemoryAgent: _ambientMemoryAgent, ...baseContext } = base;
+      const context: ControlContext = {
+        ...baseContext,
+        ...(currentMemoryAgent === undefined ? {} : { currentMemoryAgent }),
+        ...(base.knowledgeJobs === undefined ? {} : { knowledgeJobs: { ...base.knowledgeJobs, signal, hostFiles: true } }),
+      };
       outcome = await executeControlTool(name, args, context);
     }
     const payload = outcome.payload;

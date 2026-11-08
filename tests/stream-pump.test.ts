@@ -1,6 +1,28 @@
 import { describe, expect, test } from "bun:test";
 import { StreamDeliveryPump, PROGRESS_UNAVAILABLE_TEXT, buildCardPayload, type StreamTraceStep } from "../src/dispatch/stream-pump.ts";
 import { fakeStreamLedger, fakeStreamPort } from "./helpers/stream-pump-fixture.ts";
+import type { UserRunEvent } from "../src/accounts/personal-tools/run-events/model.ts";
+import type { VisibilityFacts } from "../src/accounts/personal-tools/run-events/visibility.ts";
+
+test.each([
+  { epoch: 2 }, { approvalActive: false }, { recipientAddressable: false }, { tainted: false },
+] satisfies Partial<VisibilityFacts>[])("retained direct drafts obey visibility changes %j", async change => {
+  const led = fakeStreamLedger(); led.facts = { ...led.facts, tainted: true };
+  const events: UserRunEvent[] = [
+    { kind: "body.delta", outputId: "draft", delta: "RETAINED PRIVATE DRAFT" },
+    { kind: "body.reset", outputId: "draft", reasonCode: "completion_rejected" },
+  ];
+  const log = { ...led.log, readPage: () => ({ expired: false, next: null, events: events.map((event, index) => ({ event, at: 0, readSeq: index + 1, source: { taskId: "t1", runRound: 1, sourceSeq: index + 1 } })) }) };
+  const port = fakeStreamPort({ isolatesStaleUpdates: true });
+  const pump = new StreamDeliveryPump({ ledger: led, log, send: port, visibility: () => led.facts, now: led.now });
+  pump.start(); led.publish({ version: 1, body: "ignored" }); led.advance(1000);
+  expect(port.calls.at(-1)?.content).toContain("RETAINED PRIVATE DRAFT");
+  led.facts = { ...led.facts, ...change };
+  events.push({ kind: "terminal", code: "failed" }); led.publishTerminal(2); led.advance(1000); await Promise.resolve();
+  expect(port.calls.at(-1)?.content).not.toContain("RETAINED PRIVATE DRAFT");
+  pump.stop();
+});
+
 test("creates within throttle then updates and finalises on one card", async () => {
   const led = fakeStreamLedger();
   const port = fakeStreamPort({ isolatesStaleUpdates: true });

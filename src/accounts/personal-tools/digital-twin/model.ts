@@ -6,6 +6,8 @@ export interface TwinIdentity { ownerAccountId: string; organizationId: string; 
 export interface TwinConfig { ownerAccountId: string; agentId: string; identity: TwinIdentity; enabled: boolean; revision: number }
 export type TwinShareSelection = Pick<InstallationShareSource, "plugins" | "mcp" | "confirmations"> & {
   skills: { items: GrantItem[]; maxLevel: ShareLevel };
+  /** Owner-selected Agent KB refs this group may read; absent/empty means none. */
+  knowledge?: { items: string[] };
 };
 export type TwinShareScope = TwinShareSelection & { fingerprint: string };
 export interface TwinGroup { id: string; identity: TwinIdentity; conversationId: string; name: string; enabled: boolean; replyMode: "approval" | "automatic"; hostExecutionAuthorized: boolean; selfTriggerEnabled: boolean; triggerAliases: string[]; shareScope: TwinShareScope; revision: number; instructions: string; monitorEnabled: boolean; monitorAction: TwinMonitorAction }

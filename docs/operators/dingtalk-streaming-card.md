@@ -7,6 +7,22 @@ updated in place until the Runtime accepts the final answer. Completed cards
 carry the actual model, elapsed time, generation speed, completion time, and a
 compact 👍/👎 feedback footer.
 
+In a direct conversation, a completion check may ask the model to revise an
+already streamed reply. That reply remains on the same card with an explicit
+unverified label while revision continues. Empty tool turns do not erase it.
+If execution is interrupted, the card retains the available partial reply as
+unfinished, alongside the failure reason; earlier progress commentary is not
+presented as the answer. Permission, safety and visibility changes still remove
+content that must no longer be shown. Group cards continue to wait for an
+accepted answer.
+
+The executor requires a working `rg` (ripgrep) on its service `PATH`. Without
+it, the pinned Runtime uses a synchronous search fallback that can block
+heartbeats in large workspaces. Remote deployment checks this prerequisite
+before updating sources or stopping services. After adding `rg` to a running
+executor, restart that executor so the Runtime clears its cached missing-tool
+result.
+
 ## Import the template
 
 1. Open the DingTalk [Card Platform](https://open-dev.dingtalk.com/fe/card) and
@@ -141,3 +157,11 @@ ClientSecret into command-line arguments or diagnostic output.
 数字分身不复用本文的机器人通道和自定义模板。它由宿主直接以本人 DWS 身份调用 `dws chat +messages-send-card` 创建流式文本卡，并在任务进行中原地更新。卡片在任务接纳后立即出现，进度最多每 2 秒刷新一次并保留最近 8 行；完成时用最终答案替换进度（`flowStatus=3`），过程不可再展开；失败或取消折叠为固定的一行提示（`flowStatus=5`）。`--yes` 只由宿主在冻结参数后追加，模型或 HTTP 调用方不能自带确认参数。
 
 该路径只依赖受管 DWS 版本 `v1.0.62` 的固定卡片契约，不需要导入模板、不需要向群添加机器人。卡片创建或更新不可确认时，最终内容回退到既有的 `chat +messages-reply` 文字发送，仍受发送许可和幂等键约束。卡片状态保存在 `<platformRoot>/control/twin-cards.sqlite`（0600），不保存卡片正文；与个人 control 数据库一起备份即可。
+
+## 最终交付契约
+
+支持 `runtime.irrevocable-final-delivery.v1` 的嵌入式 Runtime，对开启输出回调的
+通用任务先完成候选与执行检查，再用独立的无工具请求实时交付最终正文。
+最终正文开始后不再因质量门禁撤回或自动重试；断线保留已输出内容并标注中断。
+这增加一次模型调用，仍受原任务预算限制。旧 Runtime 和隔离 personal 执行路径
+保持原协议，不宣称具备此承诺。完整候选和检查记录仍保留在 Console。

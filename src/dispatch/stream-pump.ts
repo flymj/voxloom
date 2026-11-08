@@ -35,6 +35,35 @@ const DEFAULT_UPDATE_TIMEOUT_MS = 5000;
 export const GROUP_PROGRESS_LIMIT = 5;
 export const GROUP_PROGRESS_ITEM_CHARS = 120;
 
+/** Markdown tables are not rendered by the task card client; turn each row into a readable bullet. */
+export function cardSafeMarkdown(text: string): string {
+  const lines = text.split("\n");
+  const output: string[] = [];
+  let fenced = false;
+  const cells = (line: string): string[] => line.trim().replace(/^\|/u, "").replace(/\|$/u, "").split("|").map(cell => cell.trim());
+  const separator = (line: string): boolean => {
+    if (!line.includes("|")) return false;
+    const parts = cells(line);
+    return parts.length > 0 && parts.every(part => /^:?-{3,}:?$/u.test(part));
+  };
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]!;
+    if (/^\s*```/u.test(line)) { fenced = !fenced; output.push(line); continue; }
+    if (!fenced && line.includes("|") && index + 1 < lines.length && separator(lines[index + 1]!)) {
+      const header = cells(line);
+      index += 1;
+      while (index + 1 < lines.length && lines[index + 1]!.includes("|") && lines[index + 1]!.trim() !== "" && !separator(lines[index + 1]!)) {
+        index += 1;
+        const values = cells(lines[index]!);
+        const parts = values.map((value, column) => header[column] ? `${header[column]}：${value}` : value).filter(Boolean);
+        if (parts.length > 0) output.push(`- ${parts.join("；")}`);
+      }
+      continue;
+    }
+    output.push(line);
+  }
+  return output.join("\n");
+}
 /** Split progress commits on newlines, keep the newest five non-empty lines, and cap each line. */
 export function groupProgressLines(texts: readonly string[]): string[] {
   const lines: string[] = [];
@@ -537,6 +566,14 @@ export class StreamDeliveryPump {
     }
     const chunks = splitAnswerMessages(answer, ANSWER_MESSAGE_CHARS);
     for (let index = 0; index < chunks.length; index += 1) {
+      // Each provider call can outlive the permissions used to build the card.
+      try {
+        const facts = this.#visibility(streamId);
+        if (!this.#committedAllowed(record, facts, this.#bodyBlocked(streamId, facts), true)) return;
+      } catch {
+        this.#trace({ kind: "channel.answer_messages_visibility_failed", title: "长答案后续消息可见性复核失败，按受限处理", detail: { stream_id: streamId }, level: "warn" });
+        return;
+      }
       const prefix = chunks.length === 1 ? "（接上文）\n\n" : `（接上文 ${index + 1}/${chunks.length}）\n\n`;
       try {
         await sendPlain.call(this.#send, streamId, this.#target(record), prefix + chunks[index]!);
@@ -570,7 +607,8 @@ export class StreamDeliveryPump {
       });
     }
     const finalBody = this.#cardFinalBody(record);
-    const body = [bodyAllowed ? finalBody : record.conversationKind === "group" && finalBody?.trim() ? "结果仅向发起人提供，请查看私聊或控制台。" : null, questionAllowed && question?.kind === "question" ? question.text : null].filter(Boolean).join("\n");
+    const safeFinalBody = record.conversationKind === "group" && finalBody !== null ? cardSafeMarkdown(finalBody) : finalBody;
+    const body = [bodyAllowed ? safeFinalBody : record.conversationKind === "group" && finalBody?.trim() ? "结果仅向发起人提供，请查看私聊或控制台。" : null, questionAllowed && question?.kind === "question" ? question.text : null].filter(Boolean).join("\n");
     const clean = replyPathPolicy().sanitize(`${this.#terminalText(record)}\n${body === null || body.trim() === "" ? record.conversationKind === "group" && record.terminalVersion !== null ? "请在 Console 查看执行轨迹。" : PROGRESS_UNAVAILABLE_TEXT : body}`) + (record.conversationKind === "group" && record.terminalVersion !== null ? this.#historyLink(record) : "");
     const text = clean;
     const publicReply = record.conversationKind === "group" && bodyAllowed && finalBody?.trim() && page.events.some(e => e.event.kind === "terminal" && e.event.code === "completed") ? { publicReply: clean } : {};
@@ -674,11 +712,59 @@ export class StreamDeliveryPump {
       return terminal?.kind === "terminal" && terminal.resultOutputId !== undefined ? this.#log.finalBody(record.intakeId) : null;
     }
     const page = this.#cardPage(record);
+    const terminal = page.events.findLast(e => e.event.kind === "terminal")?.event;
+    if (terminal?.kind === "terminal" && terminal.resultOutputId !== undefined) {
+      const result = page.events.findLast(e => e.event.kind === "body.commit" && e.event.outputId === terminal.resultOutputId)?.event;
+      if (result?.kind === "body.commit" && result.purpose === "progress") return null;
+    }
+    if (terminal?.kind === "terminal" && terminal.resultOutputId === undefined && terminal.code !== "completed") {
+      // Interrupted drafts are presentation-only; they never become accepted
+      // results in the durable log. Progress must not masquerade as an answer.
+      return this.#directDraft(page, true) ?? (page.events.flatMap(e => e.event.kind === "body.commit" && e.event.purpose !== "progress" ? [e.event.text] : []).join("\n") || null);
+    }
     const question = page.events.some(e => e.event.kind === "question");
     if (!question && cardStartSeq(record.intakeId, record.streamId) === 0) return this.#log.finalBody(record.intakeId);
     if (question) return page.events.flatMap(e => e.event.kind === "body.commit" ? [e.event.text] : []).join("\n") || null;
     const final = page.events.findLast(e => e.event.kind === "body.commit")?.event;
     return final?.kind === "body.commit" ? final.text : null;
+  }
+
+  /** A bounded card's provisional reply, reconstructed across pump restarts. */
+  #directDraft(page: ReadPage, terminal: boolean): string | null {
+    let current: { outputId: string; text: string } | null = null;
+    let retained: { outputId: string; text: string } | null = null;
+    let checking = false;
+    for (const { event } of page.events) {
+      if (event.kind === "body.start") {
+        if (current?.text.trim()) retained = current;
+        current = { outputId: event.outputId, text: "" };
+      } else if (event.kind === "body.delta") {
+        if (current === null || current.outputId !== event.outputId) current = { outputId: event.outputId, text: "" };
+        current.text += event.delta;
+      } else if (event.kind === "body.commit") {
+        if (event.purpose === "progress" && event.outputId.startsWith("host-progress:")) continue;
+        if (event.purpose !== "progress") { retained = null; checking = false; }
+        else if (retained?.outputId === event.outputId) retained = null;
+        if (current?.outputId === event.outputId) current = null;
+      } else if (event.kind === "body.reset") {
+        if (event.reasonCode === "completion_rejected") {
+          if (current?.outputId === event.outputId && current.text.trim()) retained = current;
+          checking = true;
+        } else if (!["tool_turn", "empty_output", "empty_delivery"].includes(event.reasonCode) || current?.text.trim()) {
+          // Unknown, safety, permission and evidence rejections must clear all
+          // provisional text, including a draft retained from an earlier turn.
+          retained = null;
+          checking = false;
+        }
+        current = null;
+      } else if (event.kind === "question") {
+        current = null; retained = null; checking = false;
+      }
+    }
+    const draft = current?.text.trim() ? current : retained;
+    if (draft === null) return null;
+    return terminal ? `以下为未完成的部分回复，尚未验证：\n\n${draft.text}`
+      : checking || draft === retained ? `以下为暂存回复，尚未验证，正在检查和修订：\n\n${draft.text}` : draft.text;
   }
 
   #terminalCode(record: StreamRecordView): string | null {
@@ -744,6 +830,8 @@ export class StreamDeliveryPump {
     }
     const page = this.#cardPage(record);
     const logMissing = page.expired || page.events.length === 0;
+    const allowsCommitted = this.#committedAllowed(record, facts, blocked, claim.terminal);
+    this.#pendingAnswerMessages.delete(record.streamId);
     const committed: string[] = [];
     const progressById = new Map<string, string>();
     let candidate: string | null = null;
@@ -760,8 +848,11 @@ export class StreamDeliveryPump {
     }
     if (claim.terminal) {
       if (record.conversationKind === "group" && page.events.some(e => e.event.kind === "terminal")) question = null;
-      const final = this.#cardFinalBody(record);
-      if (final !== null && final.trim() !== "") {
+      const rawFinal = this.#cardFinalBody(record);
+      if (rawFinal !== null && rawFinal.trim() !== "") {
+        // Sanitize before splitting: a credential label can end in the card
+        // while its value starts the continuation and loses its redaction context.
+        const final = replyPathPolicy().sanitize(rawFinal);
         // The card client renders a bounded body. If a signed report page is
         // available, keep a readable key answer in the card and link the full
         // report (opens in the browser, no download). Otherwise keep the body
@@ -774,7 +865,7 @@ export class StreamDeliveryPump {
         // Artifact reports (for example a generated .md) are stored outside
         // the answer body; link them so they open in the browser, not a download.
         let links: Array<{ label: string; url: string; report?: boolean }> = [];
-        try { links = this.#artifactLinks?.(record.streamId, final) ?? []; } catch { links = []; }
+        try { links = this.#artifactLinks?.(record.streamId, rawFinal) ?? []; } catch { links = []; }
         const reportArtifact = links.some(link => link.report === true);
         const keyAnswer = splitCardBody(final, GROUP_CARD_KEY_ANSWER_CHARS).head;
         let display: string;
@@ -786,10 +877,21 @@ export class StreamDeliveryPump {
         } else {
           const { head, tail } = record.targetKind === "conversation" ? splitCardBody(final) : { head: final, tail: "" };
           display = tail === "" ? final : `${head}\n\n…（全文较长，后续内容见下方消息）`;
-          if (tail !== "") this.#pendingAnswerMessages.set(record.streamId, tail);
+          if (tail !== "" && allowsCommitted) this.#pendingAnswerMessages.set(record.streamId, tail);
         }
-        if (links.length > 0) display += `\n\n**产物报告：**\n${links.map(link => `- [${link.label}](${link.url})`).join("\n")}`;
-        committed.push(display);
+        // Resolve the model's artifact references in place instead of adding a
+        // second report section. Only host-verified revision links may replace them.
+        const linked = new Set<string>();
+        display = display.replace(/\[([^\]\n]+)\]\((artifact:\/\/[^\s)]+|https?:\/\/[^\s)]+)\)/gu, (original, label: string, target: string) => {
+          const revision = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/iu.exec(target)?.[0]?.toLowerCase();
+          const link = links.find(item => item.url === target || (target.startsWith("artifact://") && revision !== undefined && item.url.toLowerCase().includes(revision)));
+          if (link === undefined) return original;
+          linked.add(link.url);
+          return `[${label}](${link.url})`;
+        });
+        const missingLinks = links.filter(link => !linked.has(link.url));
+        if (missingLinks.length > 0) display += `\n\n**产物报告：**\n${missingLinks.map(link => `- [${link.label}](${link.url})`).join("\n")}`;
+        committed.push(record.conversationKind === "group" ? cardSafeMarkdown(display) : display);
       }
     } else {
       for (const logged of page.events) {
@@ -815,8 +917,8 @@ export class StreamDeliveryPump {
           candidate = null;
         }
       }
+      if (record.conversationKind === "direct") candidate = this.#directDraft(page, false);
     }
-    const allowsCommitted = this.#committedAllowed(record, facts, blocked, claim.terminal);
     // A model turn can stream a full draft before the completion gate rejects it.
     // Group cards show progress until the runtime commits an answer.
     const allowsCandidate = record.conversationKind !== "group" && !blocked && eventAudience({ kind: "body.delta", outputId: "o", delta: "" }, facts) !== null;

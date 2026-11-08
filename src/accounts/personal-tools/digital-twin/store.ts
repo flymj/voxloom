@@ -170,6 +170,19 @@ export class TwinStore {
   recordTwinResult(taskId:string,status:"completed"|"failed"|"cancelled",reason:string|null,now:number):void {
     this.db.query("INSERT OR IGNORE INTO twin_result_facts VALUES(?,?,?,?)").run(taskId,status,reason,now);
   }
+  /** Keep the delivered answer in the group's rolling context; it is not an intake record and never triggers. */
+  recordAnswerContext(taskId:string,authority:TwinDeliveryAuthority,text:string,now:number):void {
+    if(authority.version!==2 || !authority.twinId) return;
+    const body=text.trim(); if(!body) return;
+    const group=this.db.query<{identity_json:string;context_epoch:string},[string,string,string]>('SELECT identity_json,context_epoch FROM twin_groups WHERE owner=? AND twin_id=? AND conversation_id=? ORDER BY rowid LIMIT 1').get(authority.identity.ownerAccountId,authority.twinId,authority.conversationId);
+    if(!group) return;
+    const messageId=`assistant:${taskId}`;
+    const message={type:"message",conversationId:authority.conversationId,messageId,senderId:"assistant",senderName:"数字分身",text:body.slice(0,32_768),assistant:true,replyToMessageId:authority.triggerMessageId,at:now};
+    this.db.transaction(() => {
+      this.db.query('INSERT OR IGNORE INTO twin_instance_context(twin_id,identity_json,conversation_id,message_id,message_json,context_epoch) VALUES(?,?,?,?,?,?)').run(authority.twinId!,group.identity_json,authority.conversationId,messageId,JSON.stringify(message),group.context_epoch);
+      this.db.query('DELETE FROM twin_instance_context WHERE twin_id=? AND identity_json=? AND conversation_id=? AND id NOT IN (SELECT id FROM twin_instance_context WHERE twin_id=? AND identity_json=? AND conversation_id=? ORDER BY id DESC LIMIT 500)').run(authority.twinId!,group.identity_json,authority.conversationId,authority.twinId!,group.identity_json,authority.conversationId);
+    }).immediate();
+  }
   deliveryResultFacts(taskId:string): Array<{status:"completed"|"failed"|"cancelled";reason:string|null;recordedAt:number}> {
     return this.db.query<{status:"completed"|"failed"|"cancelled";reason:string|null;recorded_at:number}, [string]>("SELECT status,reason,recorded_at FROM twin_result_facts WHERE task_id=? ORDER BY rowid").all(taskId)
       .map(row=>({status:row.status,reason:row.reason,recordedAt:row.recorded_at}));

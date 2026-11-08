@@ -25,6 +25,14 @@ test('monitor metadata and owner idempotency guidance stay trusted and singleton
  expect(()=>buildTwinBatchInput([message('one','one'),message('two','two')],[],{monitorAction:'group',evaluationId})).toThrow();
 });
 
+test('assistant answers stay in context and are never request groups',()=>{
+ const records=[message('q','@a follow up')];
+ const context=[{...message('assistant:task-1','previous answer','assistant'),assistant:true,senderName:'数字分身',replyToMessageId:'q0'},message('q','@a follow up')];
+ const body=JSON.parse(buildTwinBatchInput(records,context).input);
+ expect(body.context[0]).toMatchObject({assistant:true,text:'previous answer'});
+ expect(body.requests.flatMap((r:{messageIds:string[]})=>r.messageIds)).toEqual(['q']);
+ expect(body.instructions).toContain('assistant=true');
+});
 test('oversized text is delivered in a full immutable attachment instead of clipping it to the task input budget',()=>{
  const text='完整原文'.repeat(20000),result=buildTwinBatchInput([message('long',text)],[]);
  expect(Buffer.byteLength(result.input)).toBeLessThan(65536);
@@ -54,4 +62,13 @@ test('restoring a private batch snapshot checks content identity and refuses rep
   writeFileSync(path,text.replace('完整请求','篡改请求'));
   expect(()=>readTwinBatchInput(file)).toThrow('twin_batch_snapshot_invalid');
  }finally{rmSync(root,{recursive:true,force:true});}
+});
+test('batch carries group identity, reply mode and owner instructions',()=>{
+ const custom='[待审批] 群：<群名>；触发消息：<摘要>；回复：<摘要>；处理：Console。';
+ const result=buildTwinBatchInput([message('1','@a 需要你确认')],[],{id:'g1',name:'flyclaw通信群',replyMode:'approval',instructions:custom});
+ const body=JSON.parse(result.input);
+ expect(body.group).toEqual({id:'g1',name:'flyclaw通信群',replyMode:'approval',instructions:custom});
+ expect(body.instructions).toContain('group.instructions');
+ expect(body.instructions).toContain('agent_self.send_owner_message');
+ expect(body.instructions).toContain('NO_REPLY');
 });

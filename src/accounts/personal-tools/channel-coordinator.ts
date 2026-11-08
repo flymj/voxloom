@@ -1,6 +1,8 @@
 import { loopView } from "../../loops/execution-port.ts";
 import type { LoopRecord } from "../../loops/store.ts";
 import { loopConversationKey, queueChannelSteering } from "../../loops/channel-steering.ts";
+import { ConversationFollowupStore, conversationLaneKey, type ConversationFollowupRow, type RetainedFollowupIntent } from "./conversation-followups.ts";
+import type { ConversationFollowup, FollowupReceipt, FollowupRoute } from "../../runtime/conversation-followups.ts";
 import { collectPublicConversation } from "./channel-public-context.ts";
 import type { ScheduleConversationDelivery } from "./schedule-conversation.ts";
 import type { ChannelGuestAnswer } from "./channel-guest.ts";
@@ -103,6 +105,7 @@ export interface ChannelStreamingPorts {
 export interface ChannelTaskCoordinatorPorts {
   schedules?: ScheduleConversationDelivery;
   ledger: ChannelTaskLedger;
+  followups?: ConversationFollowupStore;
   /** `intake` is the row being resolved; a workbench sender is an account that must equal the row's host account and Agent owner. */
   resolveSender(sender: ChannelSender, intake: IntakeView): { userId: string } | null;
   /**
@@ -128,6 +131,12 @@ export interface ChannelTaskCoordinatorPorts {
   policyFor(ctx: { userId: string; intake: IntakeView }): PersonalTaskPolicy;
   tasks: Pick<PersonalToolsService, "admitChannelTask" | "channelTaskOutcome" | "recordChannelStep" | "replyChannelTask" | "cancelTask">
     /** Workbench only: pending approvals (task), the owner's decision (decideApproval) and the latest host step (trace). Without them a workbench task shows no card or step. */
+    & {
+      steerChannelTask?(userId: string, requestId: string, followup: ConversationFollowup, onRouted?: (route: FollowupRoute) => Promise<void>): Promise<FollowupReceipt>;
+      recoverChannelFollowup?(userId: string, requestId: string, followup: ConversationFollowup, onRouted?: (route: FollowupRoute) => Promise<void>): Promise<FollowupReceipt>;
+      classifyPausedChannelFollowup?(userId: string, requestId: string, followup: ConversationFollowup): Promise<FollowupReceipt>;
+      classifyRetainedChannelFollowup?(userId: string, requestId: string, followup: ConversationFollowup): Promise<FollowupReceipt>;
+    }
     & Partial<Pick<PersonalToolsService, "task" | "decideApproval" | "trace" | "decideMcpConfirmation" | "decideSelfConfirmation" | "channelSessionPartition" | "loops" | "verifyLoopCycle">>;
   streaming?: ChannelStreamingPorts;
   /** Where deliveries without a task are traced (installation layout). Defaults to a trace store under the ledger's data root. */
@@ -170,7 +179,7 @@ const sharedAuthority = (sender: ChannelSender, accountId: string, delegation: T
 /** Restart reconstructs only addressing; persisted task admission owns the selected capabilities. */
 const authorityOfIntake = (intake: IntakeView, userId: string): WorkbenchAuthority =>
   intake.provider === "workbench" && intake.capabilitySource !== null
-    ? sharedAuthority(intake.sender, userId, { kind: "account_share", installationId: intake.installationId, pluginIds: [], requester: { subjectKind: intake.sender.subjectKind, subjectId: intake.sender.subjectId, displayName: intake.sender.displayName } })
+    ? sharedAuthority(intake.sender, userId, { kind: "account_share", installationId: intake.installationId, pluginIds: [...intake.capabilitySource.pluginIds], shareRevision: intake.capabilitySource.bindingEpoch, requester: { subjectKind: intake.sender.subjectKind, subjectId: intake.sender.subjectId, displayName: intake.sender.displayName } })
     : ownAuthority(intake.sender, userId);
 const freshLive = (): WorkbenchLive => ({ statusKey: null, step: "", stepAt: 0, traceAfter: 0, offered: new Set() });
 /** The task states a workbench conversation shows; the rest (terminal) clear the running state through the result delivery. */
@@ -269,6 +278,7 @@ export class ChannelTaskCoordinator {
       await this.#claimPass();
       await this.#parkedPass();
       await this.#watchPass();
+      await this.#followupPass();
       this.#syncLoopStreams();
       await this.#decisionPass();
       this.#registrationReceiptPass();
@@ -354,6 +364,7 @@ export class ChannelTaskCoordinator {
   /** Submit a durable host-origin intake: it is revalidated again when claimed. */
   async admitLoopCycle(loop: LoopRecord): Promise<void> {
     if (!await this.validateLoopSource(loop) || !loop.requestId || !this.#p.tasks.loops) throw new Error("loop_source_changed");
+    if (!this.canClaimLoopCycleNow(loop)) throw new Error("loop_yield_user_work");
     const frozen=loop.source as {intake?:IntakeView;request:{requestId?:string;agent:{ownerAccountId:string;agentId:string}}};
     const anchor=frozen.request.requestId ? this.#p.ledger.findIntakeByRequest(frozen.request.requestId) : frozen.intake ?? null;
     const agent=this.#p.loadAgent(frozen.request.agent);
@@ -372,11 +383,285 @@ export class ChannelTaskCoordinator {
       ...(anchor.ingressRobotCode === null ? {} : {ingressRobotCode:anchor.ingressRobotCode})});
   }
 
+  /** Loop cycles yield while this authenticated source lane has ordinary queued or unresolved work. */
+  async canAdmitLoopCycle(loop: LoopRecord): Promise<boolean> {
+    if (!this.#p.followups) return true;
+    const source = loop.source as { intake?: IntakeView; request?: { requestId?: string; userId?: string } };
+    const intake = source.request?.requestId ? this.#p.ledger.findIntakeByRequest(source.request.requestId) : source.intake ?? null;
+    if (!intake || !source.request?.userId) return false;
+    const authority = await this.#followupAuthority(intake);
+    if (!authority || principalAccountId(authority) !== source.request.userId) return false;
+    if (this.#p.followups.lanes().includes(conversationLaneKey(intake, authority))) return false;
+    if (await this.#liveTask(intake, authority) !== null) return false;
+    return this.canClaimLoopCycleNow(loop);
+  }
+
+  /** Synchronous lane fence, called by the scheduler immediately before reserving a cycle. */
+  canClaimLoopCycleNow(loop: LoopRecord): boolean {
+    const source = loop.source as { intake?: IntakeView; request?: { requestId?: string; userId?: string } };
+    const intake = source.request?.requestId ? this.#p.ledger.findIntakeByRequest(source.request.requestId) : source.intake ?? null;
+    const userId = source.request?.userId;
+    if (!intake || !userId) return false;
+    const lane = conversationLaneKey(intake, authorityOfIntake(intake, userId));
+    if (this.#p.followups?.lanes().includes(lane)) return false;
+    const candidates = [...this.#p.ledger.listIntake({ limit: REBUILD_SCAN, state: "queued" }), ...this.#p.ledger.listIntake({ limit: REBUILD_SCAN, state: "claimed" })];
+    if (candidates.some(candidate => !candidate.loopOrigin && candidate.intakeId !== intake.intakeId
+      && conversationLaneKey(candidate, authorityOfIntake(candidate, userId)) === lane)) return false;
+    return ![...this.#watch.values()].some(w => !TERMINAL.has(w.last ?? "") && this.#loopFor(w.intake, w.requestId)?.loopId !== loop.loopId
+      && conversationLaneKey(w.intake, w.authority) === lane);
+  }
+
+  async #sleepingLoop(intake: IntakeView, authority: WorkbenchAuthority): Promise<{ loop: LoopRecord; requestId: string } | null> {
+    const loops = this.#p.tasks.loops?.();
+    if (!loops) return null;
+    const key = loopConversationKey({ principal: principalAccountId(authority), provider: intake.provider, connectionScope: intake.connectionScope,
+      conversationId: intake.conversationId, ownerAccountId: intake.agentOwnerId, agentId: intake.agentId });
+    const loop = loops.list(key).find(candidate => candidate.status === "waiting");
+    if (!loop) return null;
+    const requestId = loops.lastCycleRequestId(loop.loopId);
+    const anchor = requestId ? this.#p.ledger.findIntakeByRequest(requestId) : null;
+    if (!requestId || !anchor) return null;
+    const originalAuthority = await this.#followupAuthority(anchor);
+    return originalAuthority && conversationLaneKey(anchor, originalAuthority) === conversationLaneKey(intake, authority) ? { loop, requestId } : null;
+  }
+
+  async #followupAuthority(intake: IntakeView): Promise<WorkbenchAuthority | null> {
+    if (this.#answerOnly(intake)) return null;
+    const agent = this.#p.loadAgent({ ownerAccountId: intake.agentOwnerId, agentId: intake.agentId });
+    if (!agent || !agent.enabled || agent.kind !== "local" || agent.revision !== intake.agentRevision) return null;
+    let authority: WorkbenchAuthority;
+    if (intake.capabilitySource !== null) {
+      const source = this.#p.resolveCapabilitySource?.(intake);
+      if (!source || "refused" in source || source.accountId !== intake.capabilitySource.accountId
+        || JSON.stringify([...source.pluginIds].sort()) !== JSON.stringify([...intake.capabilitySource.pluginIds].sort())) return null;
+      authority = sharedAuthority(intake.sender, source.accountId, { kind: "account_share", installationId: intake.installationId,
+        pluginIds: source.pluginIds, shareRevision: intake.capabilitySource.bindingEpoch,
+        requester: { subjectKind: intake.sender.subjectKind, subjectId: intake.sender.subjectId, displayName: intake.sender.displayName } });
+    } else {
+      const sender = this.#p.resolveSender(intake.sender, intake);
+      if (!sender) return null;
+      authority = ownAuthority(intake.sender, sender.userId);
+    }
+    return (await this.#p.admission({ userId: principalAccountId(authority), intake })).allowed ? authority : null;
+  }
+
+  #rejectFollowup(row: ConversationFollowupRow, intake: IntakeView): void {
+    const store = this.#p.followups!;
+    try { store.rejectTodo(row.id, "source_changed"); }
+    catch { return; } // A sent/claimed input may already have executed; only its original receipt can reconcile it.
+    if (intake.state !== "claimed" || intake.claimOwner !== this.#owner) return;
+    this.#p.ledger.enqueueDelivery({ intakeId: intake.intakeId, dedupeKey: "followup:source_changed", kind: "notice", audience: "conversation", targetKind: "conversation",
+      text: "这条排队消息的原身份或授权已失效，未开始执行。请在原会话恢复授权后重新发送。" });
+    this.#p.ledger.settleIntake(this.#owner, intake.intakeId, { outcome: "rejected", reason: "followup_source_changed" });
+  }
+
+  #rejectUnsubmittedFollowup(row: ConversationFollowupRow, intake: IntakeView): void {
+    if (!row.admittedRequestId) return;
+    try { this.#p.followups!.releaseUnsubmittedClaim(row.id, row.admittedRequestId); }
+    catch { return; } // A submitted admission can already exist; its owned result must be reconciled instead.
+    this.#rejectFollowup(row, intake);
+  }
+
+  #settleRetainedFollowup(row: ConversationFollowupRow, intake: IntakeView, authority: WorkbenchAuthority, target: string, intent: RetainedFollowupIntent): void {
+    if (intent.route.kind === "steer" || intent.route.kind === "mixed") {
+      const appended = this.#p.tasks.loops!().steerAndWakeExact(intent.loopId, intent.revision, row.id, intent.route.steerText, (this.#p.now ?? Date.now)());
+      if (!appended) {
+        // Exact refusal proves no append occurred. A competing wake may advance only the same waiting generation.
+        const loop = this.#p.tasks.loops!().get(intent.loopId);
+        if (loop?.status === "waiting" && loop.generation === intent.generation && loop.revision > intent.revision) {
+          this.#p.followups!.rebaseRetainedRoute(row.id, intent.loopId, intent.generation, intent.revision, loop.revision);
+        }
+        return;
+      }
+    }
+    const routed = this.#p.followups!.routeRetained(row.id, target, intent.route);
+    if (routed.disposition === "steer") this.#settleFollowupReply(routed, intake, authority);
+  }
+
+  #settleFollowupReply(row: ConversationFollowupRow, intake: IntakeView, authority: WorkbenchAuthority): void {
+    const target = row.targetRequestId ?? row.originalTargetRequestId;
+    if (intake.state !== "claimed" || intake.claimOwner !== this.#owner || !target) return;
+    this.#p.ledger.settleIntake(this.#owner, intake.intakeId, { outcome: "reply", reason: "followup_steer", userId: principalAccountId(authority), requestId: target });
+  }
+
+  async #applyFollowupRoute(row: ConversationFollowupRow, intake: IntakeView, authority: WorkbenchAuthority, route: FollowupRoute, status: string, paused: boolean): Promise<void> {
+    const store = this.#p.followups!;
+    const current = store.get(row.id, row.laneKey);
+    if (!current || route.followup_id !== row.id || current.targetRequestId !== row.targetRequestId || !row.targetRequestId
+      || conversationLaneKey(intake, authority) !== row.laneKey) throw new Error("followup_route_scope_conflict");
+    const userId = principalAccountId(authority);
+    if (paused && ["steer", "mixed", "clarify"].includes(route.kind)) {
+      // Tool-free classification is not consumption. Approval/account waits remain intact; dispatch related text after resume.
+      if (status !== "waiting_for_input" || route.kind === "clarify" || row.payload.images?.length || row.payload.files?.length) {
+        this.#step(userId, row.targetRequestId, "channel.followup_pending", "新消息已保留，等待当前任务继续处理", { followup_id: row.id });
+        if (status === "waiting_for_input" && (row.payload.images?.length || row.payload.files?.length)) this.#p.ledger.enqueueDelivery({
+          intakeId: intake.intakeId, dedupeKey: "followup:question_media_pending", kind: "notice", audience: "conversation", targetKind: "conversation",
+          text: "带附件的新消息已保留。当前原生问题仅支持文字回复，尚未把这条消息作为答案，也未丢弃附件。" });
+        return;
+      }
+      // Queue the same durable source before native resume. A crash after resume is reconciled by Runtime's source receipt,
+      // rather than replaying the answer as an independent task or treating readonly classification as consumption.
+      if (!this.#p.tasks.steerChannelTask) return;
+      store.markSent(row.id, row.targetRequestId);
+      const followup: ConversationFollowup = { id: row.id, text: row.payload.text };
+      const consumed = async (actual: FollowupRoute) => await this.#applyFollowupRoute(row, intake, authority, actual, "running", false);
+      const send = current.deliveryState === "sent" ? this.#p.tasks.recoverChannelFollowup : this.#p.tasks.steerChannelTask;
+      if (!send) return;
+      const receipt = await send.call(this.#p.tasks, userId, row.targetRequestId, followup, consumed);
+      if (receipt.followupId !== row.id) throw new Error("followup_receipt_scope_conflict");
+      if (receipt.status !== "accepted") {
+        if (receipt.status === "unconsumed") store.requeueUnconsumed(row.id, row.targetRequestId);
+        else if (receipt.status === "retry" && current.deliveryState !== "sent") store.retryUnconsumed(row.id, row.targetRequestId);
+        return;
+      }
+      if (receipt.route) await consumed(receipt.route);
+      const latest = await this.#p.tasks.channelTaskOutcome(userId, row.targetRequestId);
+      if (latest.status === "waiting_for_input") await this.#p.tasks.replyChannelTask(userId, row.targetRequestId, route.steer_text ?? row.payload.text);
+      return;
+    }
+    if (paused && current.deliveryState !== "sent") store.markSent(row.id, row.targetRequestId);
+    const decision = route.kind === "clarify" ? { kind: "clarify" as const }
+      : route.kind === "steer" ? { kind: "steer" as const, steerText: route.steer_text ?? row.payload.text }
+      : route.kind === "todo" ? { kind: "todo" as const, todoText: route.todo_text ?? row.payload.text }
+      : { kind: "mixed" as const, steerText: route.steer_text ?? row.payload.text, todoText: route.todo_text ?? row.payload.text };
+    const routed = store.route(row.id, row.targetRequestId, decision);
+    this.#step(userId, row.targetRequestId, "channel.followup_routed", route.kind === "todo" || route.kind === "mixed" ? "独立事项已加入顺序队列" : "新消息已由 Agent 读取", { followup_id: row.id, disposition: route.kind });
+    if (routed.disposition === "steer") this.#settleFollowupReply(routed, this.#p.ledger.getIntake(intake.intakeId) ?? intake, authority);
+  }
+
+  async #dispatchFollowup(row: ConversationFollowupRow, intake: IntakeView, authority: WorkbenchAuthority): Promise<void> {
+    const target = row.targetRequestId ?? row.originalTargetRequestId;
+    if (!target) return;
+    const store = this.#p.followups!;
+    const userId = principalAccountId(authority);
+    const outcome = await this.#p.tasks.channelTaskOutcome(userId, target);
+    const terminal = TERMINAL.has(outcome.status);
+    const retained = store.retainedRoute(row.id);
+    if (retained) { this.#settleRetainedFollowup(row, intake, authority, target, retained); return; }
+    const sleeping = terminal && row.deliveryState !== "sent" ? await this.#sleepingLoop(intake, authority) : null;
+    if (sleeping?.requestId === target && this.#p.tasks.classifyRetainedChannelFollowup && !row.payload.files?.length) {
+      const followup: ConversationFollowup = { id: row.id, text: row.payload.text, ...(row.payload.images?.length ? { images: [...row.payload.images] } : {}) };
+      const receipt = await this.#p.tasks.classifyRetainedChannelFollowup(userId, target, followup);
+      if (receipt.followupId !== row.id) throw new Error("followup_receipt_scope_conflict");
+      if (receipt.status !== "accepted" || !receipt.route || receipt.route.kind === "clarify") return;
+      const route = receipt.route;
+      if (route.followup_id !== row.id) throw new Error("followup_route_scope_conflict");
+      if (row.payload.images?.length && (route.kind === "steer" || route.kind === "mixed")) {
+        this.#step(userId, target, "channel.followup_images_pending", "持续任务的图片补充尚待支持，原消息和图片已完整保留", { followup_id: row.id });
+        this.#p.ledger.enqueueDelivery({ intakeId: intake.intakeId, dedupeKey: "followup:images_pending", kind: "notice", audience: "conversation", targetKind: "conversation",
+          text: "持续任务暂不支持接收这条图片补充。原消息和图片已完整保留，尚未执行，也未将它替换成纯文字。" });
+        return;
+      }
+      const currentLoop = this.#p.tasks.loops!().get(sleeping.loop.loopId);
+      if (!currentLoop || currentLoop.generation !== sleeping.loop.generation || currentLoop.revision !== sleeping.loop.revision || currentLoop.status !== "waiting") return;
+      const decision = route.kind === "steer" ? { kind: "steer" as const, steerText: route.steer_text ?? row.payload.text }
+        : route.kind === "todo" ? { kind: "todo" as const, todoText: route.todo_text ?? row.payload.text }
+        : { kind: "mixed" as const, steerText: route.steer_text ?? row.payload.text, todoText: route.todo_text ?? row.payload.text };
+      // Pin the first classification BEFORE the independent Loop write. Recovery never reruns the model and loses a mixed todo.
+      const intent = store.prepareRetainedRoute(row.id, target, { loopId: sleeping.loop.loopId, generation: sleeping.loop.generation,
+        revision: sleeping.loop.revision, route: decision });
+      this.#settleRetainedFollowup(row, intake, authority, target, intent);
+      return;
+    }
+    if (!row.targetRequestId) return;
+    if (terminal) store.releaseTarget(row.targetRequestId);
+    if (terminal && row.deliveryState !== "sent") return;
+    if (row.payload.files?.length) {
+      // Runtime's current follow-up contract carries images, not file access. Preserve files for ordinary authorized admission.
+      this.#step(userId, row.targetRequestId, "channel.followup_files_pending", "附件已保留，等待当前任务结束后按原权限处理", { followup_id: row.id });
+      return;
+    }
+    const paused = ["waiting_for_input", "waiting_for_approval", "waiting_for_account"].includes(outcome.status);
+    const recovering = row.deliveryState === "sent";
+    const method = recovering ? this.#p.tasks.recoverChannelFollowup : paused ? this.#p.tasks.classifyPausedChannelFollowup : this.#p.tasks.steerChannelTask;
+    if (!method) {
+      this.#step(userId, row.targetRequestId, "channel.followup_pending", "新消息已保留，等待执行器支持或读取回执", { followup_id: row.id });
+      return;
+    }
+    const followup: ConversationFollowup = { id: row.id, text: row.payload.text, ...(row.payload.images?.length ? { images: [...row.payload.images] } : {}) };
+    const onRouted = async (route: FollowupRoute) => await this.#applyFollowupRoute(row, intake, authority, route, outcome.status, paused && !recovering);
+    if (!paused && !recovering) store.markSent(row.id, row.targetRequestId);
+    const receipt = await method.call(this.#p.tasks, userId, row.targetRequestId, followup, onRouted);
+    if (receipt.followupId !== row.id) throw new Error("followup_receipt_scope_conflict");
+    if (receipt.status !== "accepted") {
+      // This explicit same-source Runtime receipt proves no consumption, including after cancellation/recovery.
+      if (receipt.status === "unconsumed" && (!paused || recovering)) store.requeueUnconsumed(row.id, row.targetRequestId);
+      // Unsupported/deferred recovery is not evidence about the original dispatch. Keep those sources bound.
+      else if (!paused && !recovering) {
+        if (receipt.status === "retry") store.retryUnconsumed(row.id, row.targetRequestId);
+        else store.requeueUnconsumed(row.id, row.targetRequestId);
+      }
+      else this.#step(userId, row.targetRequestId, "channel.followup_pending", "新消息已保留，读取回执尚待确认", { followup_id: row.id });
+      return;
+    }
+    if (receipt.route) await onRouted(receipt.route);
+    else if (recovering && outcome.status === "waiting_for_input" && this.#p.tasks.classifyPausedChannelFollowup) {
+      // A crash may occur after source acceptance but before native resume. Reconcile the source first, then answer once.
+      const classified = await this.#p.tasks.classifyPausedChannelFollowup(userId, row.targetRequestId, followup);
+      if (classified.followupId !== row.id) throw new Error("followup_receipt_scope_conflict");
+      if (classified.status === "accepted" && classified.route) await this.#applyFollowupRoute(row, intake, authority, classified.route, outcome.status, true);
+    }
+  }
+
+  async #followupPass(): Promise<void> {
+    const store = this.#p.followups;
+    if (!store) return;
+    for (const lane of store.lanes()) {
+      try {
+        for (const row of store.pending(lane)) {
+          const intake = this.#p.ledger.getIntake(row.intakeId);
+          if (!intake || intake.state !== "claimed" || intake.claimOwner !== this.#owner) continue;
+          const authority = await this.#followupAuthority(intake);
+          if (!authority || conversationLaneKey(intake, authority) !== lane) { this.#rejectFollowup(row, intake); continue; }
+          try { await this.#dispatchFollowup(row, intake, authority); } catch { /* uncertain dispatch stays bound, retry the immutable ID */ }
+        }
+        for (const row of store.claimedTodos(lane)) {
+          const intake = this.#p.ledger.getIntake(row.intakeId);
+          if (!intake) continue;
+          // Terminal observation reconciles an already-owned task; current authorization governs only new execution.
+          if (intake.outcome === "task" && intake.requestId === row.admittedRequestId && intake.userId
+            && conversationLaneKey(intake, authorityOfIntake(intake, intake.userId)) === lane) {
+            const outcome = await this.#p.tasks.channelTaskOutcome(intake.userId, row.admittedRequestId!);
+            if (TERMINAL.has(outcome.status)) store.completeTodo(row.id, row.admittedRequestId!);
+            continue;
+          }
+          const authority = await this.#followupAuthority(intake);
+          if (!authority || conversationLaneKey(intake, authority) !== lane) { this.#rejectUnsubmittedFollowup(row, intake); continue; }
+          if (intake.state === "claimed" && intake.claimOwner === this.#owner) {
+            await this.#proceed({ ...intake, ...(row.payload.files?.length ? { files: row.payload.files } : {}) }, authority, row.todoText ?? row.payload.text, false, row.payload.images, undefined, row);
+          }
+        }
+        const next = store.nextTodo(lane);
+        if (!next) continue;
+        const intake = this.#p.ledger.getIntake(next.intakeId);
+        if (!intake || intake.state !== "claimed" || intake.claimOwner !== this.#owner) continue;
+        const authority = await this.#followupAuthority(intake);
+        if (!authority || conversationLaneKey(intake, authority) !== lane) { this.#rejectFollowup(next, intake); continue; }
+        if (await this.#liveTask(intake, authority)) continue;
+        const sleeping = await this.#sleepingLoop(intake, authority);
+        if (sleeping?.requestId === next.originalTargetRequestId && (next.disposition === null || next.disposition === "clarify")) continue;
+        const claimed = store.claimTodo(next.id, randomUUID());
+        await this.#proceed({ ...intake, ...(next.payload.files?.length ? { files: next.payload.files } : {}) }, authority, next.todoText ?? next.payload.text, false, next.payload.images, undefined, claimed);
+      } catch { /* retain durable receipts; one lane cannot block other senders */ }
+    }
+  }
+
   // ---- A. intake ----
   async #claimPass(): Promise<void> {
     const rows = this.#p.ledger.claimIntake(this.#owner, { limit: CLAIM_LIMIT, staleAfterMs: this.#p.staleAfterMs ?? 60_000 });
     for (const row of rows) {
-      try { if (row.scheduleOrigin) await this.#scheduled(row, row.text); else await this.#handle(row, row.text, row.images); } catch { /* one bad row never blocks the others; it is re-claimed once stale */ }
+      try {
+        const receipts = this.#p.followups?.forIntake(row.intakeId) ?? [];
+        if (receipts.length) {
+          for (const receipt of receipts) if (this.#p.followups!.rejection(receipt.id)) this.#rejectFollowup(receipt, row);
+          else if (receipt.disposition === "steer") {
+            const authority = await this.#followupAuthority(row);
+            if (authority && conversationLaneKey(row, authority) === receipt.laneKey) this.#settleFollowupReply(receipt, row, authority);
+          }
+          continue;
+        }
+        if (row.scheduleOrigin) await this.#scheduled(row, row.text); else await this.#handle(row, row.text, row.images);
+      } catch { /* one bad row never blocks the others; it is re-claimed once stale */ }
     }
   }
 
@@ -451,7 +736,9 @@ export class ChannelTaskCoordinator {
     const s = intake.sender;
     const rows = this.#p.ledger.findOpenIntakeBySender({ clientId: s.clientId, corpId: s.corpId, subjectKind: s.subjectKind, subjectId: s.subjectId,
       conversationId: intake.conversationId, agentOwnerId: intake.agentOwnerId, agentId: intake.agentId });
-    const last = rows.find((r) => r.intakeId !== intake.intakeId && r.outcome === "task");
+    const lane = conversationLaneKey(intake, authority);
+    const last = rows.find(r => r.intakeId !== intake.intakeId && r.outcome === "task" && r.userId === userId
+      && conversationLaneKey(r, authorityOfIntake(r, userId)) === lane);
     if (last === undefined || last.userId !== userId || last.requestId === null) return null;
     const { status } = await this.#p.tasks.channelTaskOutcome(userId, last.requestId);
     return TERMINAL.has(status) ? null : { requestId: last.requestId, status };
@@ -500,6 +787,19 @@ export class ChannelTaskCoordinator {
       settle("command", "cancelled", live?.requestId ?? loop?.requestId ?? undefined);
       return true;
     }
+    if (this.#p.followups && !fresh) {
+      const laneKey = conversationLaneKey(intake, authority);
+      const prior = this.#p.followups.findBySource(laneKey, intake.sourceKey);
+      const sleeping = live ? null : await this.#sleepingLoop(intake, authority);
+      if (live || prior || sleeping || this.#p.followups.lanes().includes(laneKey)) {
+        const row = prior ?? this.#p.followups.receive({ laneKey, sourceId: intake.sourceKey, intakeId: intake.intakeId,
+          targetRequestId: live?.requestId ?? sleeping?.requestId ?? null, payload: { text, ...(images?.length ? { images } : {}), ...(intake.files?.length ? { files: intake.files } : {}) } });
+        // Receipt is committed before progress/acknowledgement, and the original intake stays claimed until its disposition.
+        if (live) this.#step(userId, live.requestId, "channel.followup_received", "已收到新消息，等待 Agent 处理", { followup_id: row.id });
+        if (row.disposition === "steer") this.#settleFollowupReply(row, intake, authority);
+        return true;
+      }
+    }
     if (live !== null && !fresh && live.status === "waiting_for_input") {
       // Native question answers currently accept text only; never discard a new image silently.
       if (images?.length) { this.#reject(intake, "reply_refused", "question_images_unsupported"); return true; }
@@ -515,7 +815,7 @@ export class ChannelTaskCoordinator {
       return true;
     }
     // Only authenticated channel intake reaches this branch; issue text never becomes a human follow-up.
-    if (!fresh && !images?.length && this.#p.tasks.loops !== undefined) {
+    if (!this.#p.followups && !fresh && !images?.length && this.#p.tasks.loops !== undefined) {
       const key = loopConversationKey({principal:userId,provider:intake.provider,connectionScope:intake.connectionScope,conversationId:intake.conversationId,ownerAccountId:intake.agentOwnerId,agentId:intake.agentId});
       const loop = queueChannelSteering(this.#p.tasks.loops(),key,intake.intakeId,text,(this.#p.now ?? Date.now)());
       if (loop !== null) {
@@ -844,16 +1144,17 @@ export class ChannelTaskCoordinator {
     try { return this.#p.answerOnlyInstallation?.(intake.installationId) === true; } catch { return false; }
   }
 
-  async #proceed(intake: IntakeView, authority: WorkbenchAuthority, text: string, claimedBack: boolean, images?: readonly RuntimeImageAttachment[], runInput?: string): Promise<void> {
+  async #proceed(intake: IntakeView, authority: WorkbenchAuthority, text: string, claimedBack: boolean, images?: readonly RuntimeImageAttachment[], runInput?: string, queued?: ConversationFollowupRow): Promise<void> {
     if (this.#answerOnly(intake)) return this.#reject(intake, "answer_only");
     const delegation = authority.delegation;
     const userId = principalAccountId(authority);
-    if (delegation === undefined && !intake.scheduleOrigin && !intake.loopOrigin && await this.#privateQuestionReply(intake, authority, text, images)) return;
+    if (!queued && delegation === undefined && !intake.scheduleOrigin && !intake.loopOrigin && await this.#privateQuestionReply(intake, authority, text, images)) return;
     if (intake.loopOrigin) {
       const loop=this.#p.tasks.loops?.().get(intake.loopOrigin.loopId);
       if (!loop || !this.#p.tasks.verifyLoopCycle?.(intake.loopOrigin) || !await this.validateLoopSource(loop)) return this.#reject(intake,"loop_changed");
     }
     const gate = await this.#p.admission({ userId, intake });
+    if (queued && !gate.allowed) { this.#rejectUnsubmittedFollowup(queued, intake); return; }
     if (!gate.allowed && delegation !== undefined) return this.#reject(intake, gate.reason, "share_account_unavailable");
     if (!gate.allowed) {
       // Task permission does not govern tool-free conversation Q&A. A bound sender never needs registration help.
@@ -867,20 +1168,27 @@ export class ChannelTaskCoordinator {
       return this.#reject(intake, gate.reason);
     }
     const agent = this.#p.loadAgent({ ownerAccountId: intake.agentOwnerId, agentId: intake.agentId });
+    if (queued && (agent === null || !agent.enabled || agent.kind !== "local" || agent.revision !== intake.agentRevision)) {
+      this.#rejectUnsubmittedFollowup(queued, intake); return;
+    }
     if (agent === null || !agent.enabled || agent.kind !== "local") return this.#reject(intake, "agent_unavailable");
     if (agent.revision !== intake.agentRevision) return this.#reject(intake, "agent_changed");
-    if (!intake.scheduleOrigin && !intake.loopOrigin && await this.#followUp(intake, authority, text, images)) return;
+    if (!queued && !intake.scheduleOrigin && !intake.loopOrigin && await this.#followUp(intake, authority, text, images)) return;
     if (intake.scheduleOrigin && !this.#p.schedules?.check(intake)) {
       this.#p.ledger.settleIntake(this.#owner, intake.intakeId, { outcome: "rejected", reason: "schedule_changed" }); return;
     }
-    if (delegation !== undefined && this.#p.ledger.countOpenDelegated(intake.installationId, intake.intakeId) >= SHARED_TASKS_PER_INSTALLATION) return this.#reject(intake, "share_busy");
+    if (delegation !== undefined && this.#p.ledger.countOpenDelegated(intake.installationId, intake.intakeId) >= SHARED_TASKS_PER_INSTALLATION) {
+      if (!queued) this.#reject(intake, "share_busy");
+      return;
+    }
     let requestId: string;
     let session: SessionView;
     try {
       session = this.#sessionFor(authority, intake);
       this.#p.ledger.noteIntakeScope(intake.intakeId, session.scopeKey);
       const publicConversation = await collectPublicConversation({ ledger: this.#p.ledger, intake, scopeKey: session.scopeKey, tasks: this.#p.tasks });
-      const view = await this.#p.tasks.admitChannelTask(userId, {
+      const admissionInput: Parameters<PersonalToolsService["admitChannelTask"]>[1] & { requestId?: string } = {
+        ...(queued?.admittedRequestId ? { requestId: queued.admittedRequestId } : {}),
         source: { provider: intake.scheduleOrigin ? "routine" : intake.provider, connectionScope: intake.connectionScope, conversationId: intake.conversationId, messageId: intake.messageId },
         agent: { ownerAccountId: intake.agentOwnerId, agentId: intake.agentId, revision: intake.agentRevision },
         resultDelivery: intake.resultRobot !== null ? "selected" : intake.resultRobotNote === "robot_ambiguous" ? "ambiguous" : intake.resultRobotNote === "robot_unknown" ? "unknown" : "none",
@@ -894,9 +1202,13 @@ export class ChannelTaskCoordinator {
         ...(delegation === undefined ? { requester: authority.requester } : { delegation }),
         // Carry the authenticated binding for web access in both direct and group conversations.
         ...(intake.provider === "dingtalk" ? { installation: { installationId: intake.installationId, hostAccountId: intake.hostAccountId, conversationKind: intake.conversationKind } } : {}),
-      });
+      };
+      if (queued?.admittedRequestId) this.#p.followups!.markTodoAdmissionSent(queued.id, queued.admittedRequestId);
+      const view = await this.#p.tasks.admitChannelTask(userId, admissionInput);
       requestId = view.request.requestId;
+      if (queued && requestId !== queued.admittedRequestId) throw new Error("followup_admission_identity_changed");
     } catch (error) {
+      if (queued) return; // Admission may have committed: recover the same persisted request ID, never a fresh task.
       const code = error instanceof PersonalControlError ? error.code : null;
       // An Agent that coordinates several teams cannot be started without a choice, and chat has no way to make it.
       return this.#reject(intake, code === "INVALID_INPUT" ? "input_invalid" : code === "team_selection_required" ? "team_selection_required"
@@ -1130,6 +1442,7 @@ export class ChannelTaskCoordinator {
       w.seeded = true;
     }
     const outcome = await this.#p.tasks.channelTaskOutcome(w.userId, w.requestId);
+    if (TERMINAL.has(outcome.status)) this.#p.followups?.releaseTarget(w.requestId);
     if (w.intake.scheduleOrigin) {
       const tainted = outcome.usedPersonalData || this.#p.ledger.requestUsedKnowledge(w.userId, w.requestId) || this.#p.ledger.getSession(w.scopeKey)?.taintedAt != null;
       if (!this.#p.schedules?.check({ ...w.intake, requestId: w.requestId }, tainted)) return true;
