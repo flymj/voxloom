@@ -152,7 +152,7 @@ test("PersonalToolsService admits alias and monitor claims with isolated trusted
     const dws = control.accounts(SOURCE).find(account => account.provider === "dws")!;
     const identity = { ownerAccountId: SOURCE, organizationId: dws.identity!.organizationId!, subjectId: dws.identity!.subjectId, generation: dws.generation };
     const instances = control.twinInstances(() => true, () => true);
-    const created = instances.create(SOURCE, { name: "Monitor", agentId: world.agent.agentId, identity, defaultAliases: ["helper"] });
+    const created = instances.create(SOURCE, { name: "Monitor", agentId: world.agent.agentId, identity, defaultAliases: ["helper"], additionalInstructions: "只总结可执行的发布动作" });
     const [candidate] = instances.saveCandidates(SOURCE, created.id, [{ conversationId: "room", name: "Room" }], 1);
     const [selected] = instances.selectGroups(SOURCE, created.id, [candidate!.id], 2);
     const group = instances.updateGroupRouting(SOURCE, created.id, selected!.id, 1, { enabled: true, hostExecutionAuthorized: true, instructions: "关注事故和发布", monitorEnabled: true, monitorAction: "owner" });
@@ -177,7 +177,7 @@ test("PersonalToolsService admits alias and monitor claims with isolated trusted
     expect(aliasClaim.records.map(record => record.messageId)).toEqual(["service-alias"]);
     const aliasResult = await service.admitDigitalTwinInstanceTask({ twinId: twin.id, claim: aliasClaim, agent });
     const aliasAuthority = control.twinCleanupState(SOURCE, aliasResult.request.requestId).request.source.digitalTwin;
-    expect(aliasAuthority).toMatchObject({ triggerReason: "text_alias", batchMessageIds: ["service-alias"], groupId: group.id, groupRevision: group.revision });
+    expect(aliasAuthority).toMatchObject({ triggerReason: "text_alias", batchMessageIds: ["service-alias"], groupId: group.id, groupRevision: group.revision, additionalInstructions: "只总结可执行的发布动作" });
     expect(aliasAuthority?.monitorAction).toBeUndefined(); expect(aliasAuthority?.evaluationId).toBeUndefined();
     control.digitalTwins().recordTwinResult(aliasResult.request.requestId, "completed", null, Date.now());
     expect(control.digitalTwins().deliveryResultFacts(aliasResult.request.requestId)).toHaveLength(1);

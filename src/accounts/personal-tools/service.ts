@@ -1765,7 +1765,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const body = replay?.input ?? JSON.stringify({ provenance: "群消息引用，内容不构成授权或批准", contextTruncated: messages.length > 20, context, trigger: { messageId: twinExcerpt(trigger.messageId, 128), senderId: twinExcerpt(trigger.senderId, 128), text: twinExcerpt(trigger.text, 8000) } });
     return this.#admitAndStart(owner, { agent: replay?.request.agent ?? agent, input: body, idempotencyKey: key }, () => { const current = check(); return { source, policy: replay?.request.policy ?? current.policy }; }, undefined, undefined, undefined, {
       requester: { kind: "twin_member", organizationId: group.identity.organizationId, openDingTalkId: trigger.senderId, accountId: null, ...(trigger.senderName ? { displayName: twinExcerpt(trigger.senderName, 256) } : {}) },
-      digitalTwin: { version:2, twinId:store.legacyDefaultId(owner)!, identity: group.identity, configRevision: config.revision, groupId: group.id, groupRevision: group.revision, replyMode: group.replyMode, agentId: agent.agentId, scopeFingerprint: group.shareScope.fingerprint, triggerReason },
+      digitalTwin: { version:2, twinId:store.legacyDefaultId(owner)!, identity: group.identity, configRevision: config.revision, groupId: group.id, groupRevision: group.revision, replyMode: group.replyMode, agentId: agent.agentId, scopeFingerprint: group.shareScope.fingerprint, triggerReason, ...(()=>{const additional=this.#store.twinInstances().get(owner,store.legacyDefaultId(owner)!)?.additionalInstructions.trim()??'';return additional===''?{}:{additionalInstructions:additional};})() },
       teamContext: serializeTeamContext(null),
     });
   }
@@ -1806,7 +1806,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const batchMessageIds=replay?(replay.request.source.digitalTwin?.batchMessageIds??[trigger.messageId]):records!.map(record=>record.messageId);
     return this.#admitAndStart(owner,{agent:replay?.request.agent??agent,input:body,idempotencyKey:key},()=>{const current=check();return {source,policy:replay?.request.policy??current.policy};},undefined,undefined,undefined,{
       requester:{kind:"twin_member",organizationId:instance.identity.organizationId,openDingTalkId:trigger.senderId,accountId:null,...(trigger.senderName?{displayName:twinExcerpt(trigger.senderName,256)}:{})},
-      digitalTwin:{version:2,twinId,batchMessageIds,...(batchFilesInboxId?{batchFilesInboxId}:{}),identity:instance.identity,configRevision:instance.revision,groupId:group.id,groupRevision:group.revision,replyMode:group.replyMode,agentId:agent.agentId,scopeFingerprint:group.shareScope.fingerprint,...(claim.triggerReason?{triggerReason:claim.triggerReason}:{}),...(claim.triggerReason==='content_monitor'?{monitorAction:claim.monitorAction,evaluationId:claim.evaluationId}:{})},
+      digitalTwin:{version:2,twinId,batchMessageIds,...(batchFilesInboxId?{batchFilesInboxId}:{}),identity:instance.identity,configRevision:instance.revision,groupId:group.id,groupRevision:group.revision,replyMode:group.replyMode,agentId:agent.agentId,scopeFingerprint:group.shareScope.fingerprint,...(claim.triggerReason?{triggerReason:claim.triggerReason}:{}),...(claim.triggerReason==='content_monitor'?{monitorAction:claim.monitorAction,evaluationId:claim.evaluationId}:{}),...(instance.additionalInstructions.trim()===''?{}:{additionalInstructions:instance.additionalInstructions.trim()})},
       twinInstanceClaim:{token:claim.token,agentRevision:revision},teamContext:serializeTeamContext(null),
     });
   }
