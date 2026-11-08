@@ -510,7 +510,8 @@ export class ChannelTaskCoordinator {
       const receipt = await send.call(this.#p.tasks, userId, row.targetRequestId, followup, consumed);
       if (receipt.followupId !== row.id) throw new Error("followup_receipt_scope_conflict");
       if (receipt.status !== "accepted") {
-        if (receipt.status === "retry" && current.deliveryState !== "sent") store.retryUnconsumed(row.id, row.targetRequestId);
+        if (receipt.status === "unconsumed") store.requeueUnconsumed(row.id, row.targetRequestId);
+        else if (receipt.status === "retry" && current.deliveryState !== "sent") store.retryUnconsumed(row.id, row.targetRequestId);
         return;
       }
       if (receipt.route) await consumed(receipt.route);
@@ -583,8 +584,10 @@ export class ChannelTaskCoordinator {
     const receipt = await method.call(this.#p.tasks, userId, row.targetRequestId, followup, onRouted);
     if (receipt.followupId !== row.id) throw new Error("followup_receipt_scope_conflict");
     if (receipt.status !== "accepted") {
-      // Unsupported recovery is not evidence about the original dispatch. Only a first-dispatch refusal can detach it.
-      if (!paused && !recovering) {
+      // This explicit same-source Runtime receipt proves no consumption, including after cancellation/recovery.
+      if (receipt.status === "unconsumed" && (!paused || recovering)) store.requeueUnconsumed(row.id, row.targetRequestId);
+      // Unsupported/deferred recovery is not evidence about the original dispatch. Keep those sources bound.
+      else if (!paused && !recovering) {
         if (receipt.status === "retry") store.retryUnconsumed(row.id, row.targetRequestId);
         else store.requeueUnconsumed(row.id, row.targetRequestId);
       }
