@@ -1,44 +1,88 @@
-import { expect, test } from "bun:test";
+import { beforeEach, expect, test } from "bun:test";
 import { featureHarness, flush } from "./support/feature-harness.ts";
 import { ApiError, responseError } from "../../src/admin/console/client/core/errors.ts";
+
+beforeEach(() => { (globalThis as { __voxloomTwinDraftStores?: Map<string, unknown> }).__voxloomTwinDraftStores?.clear(); });
 
 const base = "/api/auth/v1/personal-digital-twin";
 const workbenchId = "aaaaaaaa-1111-4111-8111-111111111111";
 const workbenchGroupOne = "cccccccc-1111-4111-8111-111111111111";
 const workbenchGroupTwo = "dddddddd-1111-4111-8111-111111111111";
 const workbenchBase = `/api/auth/v1/personal-digital-twins/${workbenchId}`;
-const workbenchGroup = (id: string, name: string) => ({
+const workbenchGroup = (id: string, name: string): any => ({
   id, twinId: workbenchId, name, enabled: true, replyMode: "approval" as const,
   hostExecutionAuthorized: false, selfTriggerEnabled: false, triggerAliases: [], aliasOverride: null,
   defaultReceiver: true, revision: 1, instructions: "", monitorEnabled: false, monitorAction: "prompt" as const,
   share: { skills: [], plugins: [], mcp: [] },
 });
-async function workbenchHarness(overrides: { boundAgentMissing?: boolean; groupCount?: number; failure?: string } = {}) {
+async function workbenchHarness(overrides: { boundAgentMissing?: boolean; groupCount?: number; failure?: string; conflictGroupId?: string; share?: boolean; resourceIssue?: boolean; multiline?: boolean; agentsFail?: boolean } = {}) {
   let currentGroups = [workbenchGroup(workbenchGroupOne, "研发群"), ...(overrides.groupCount === 2 ? [workbenchGroup(workbenchGroupTwo, "运营群")] : [])];
+  if (overrides.multiline) currentGroups = currentGroups.map(group => group.id === workbenchGroupOne ? { ...group, instructions: "第一行\n第二行" } : group);
   const instance = {
     id: workbenchId, name: "工作助手", agentId: "agent", enabled: false, revision: 1,
     defaultAliases: [], archivedAt: null, bindingCount: currentGroups.length, state: "ready",
-    observer: { organizationId: "org", subjectId: "self", generation: 1 }, additionalInstructions: "",
+    observer: { organizationId: "org", subjectId: "self", generation: 1 },
+    additionalInstructions: overrides.multiline ? "第一行\n第二行" : "",
   };
   let currentInstance = { ...instance };
+  const newGroupId = "eeeeeeee-1111-4111-8111-111111111111";
   let saved = false;
+  let agentsVisible = !overrides.boundAgentMissing;
+  let conflictBumped = false;
+  const commit = (body: any) => {
+    saved = true;
+    const { groups: groupPatches, ...instancePatch } = body;
+    const canonicalName = (instancePatch.name ?? currentInstance.name).trim();
+    const canonicalAliases = [...new Set((instancePatch.defaultAliases ?? currentInstance.defaultAliases).map((alias: string) => alias.toLowerCase()))];
+    currentInstance = { ...currentInstance, ...instancePatch, name: canonicalName, defaultAliases: canonicalAliases, revision: currentInstance.revision + 1 };
+    const savedGroups = groupPatches.map((patch: any) => ({ ...currentGroups.find(group => group.id === patch.id)!, ...patch, revision: patch.expectedRevision + 1 }));
+    const savedById = new Map<string, any>(savedGroups.map((group: any) => [group.id as string, group]));
+    currentGroups = currentGroups.map(group => savedById.get(group.id) ?? group);
+    return { instance: currentInstance, groups: savedGroups };
+  };
   return featureHarness("./features/personal-account/twin-instance-workbench.ts", "createTwinInstanceWorkbench", async (path, options) => {
-    if (path === "/api/auth/v1/agents") return overrides.boundAgentMissing ? [] : [{ agentId: "agent", ownerAccountId: "user_test", name: "工作助手", kind: "local" }];
+    if (path === "/api/auth/v1/agents") { if (overrides.agentsFail) throw responseError(503, { code: "UNAVAILABLE" }); return agentsVisible ? [{ agentId: "agent", ownerAccountId: "user_test", name: "工作助手", kind: "local" }] : []; }
     if (path === `${workbenchBase}/config`) { if (overrides.failure === "refresh-failed" && saved) throw Error("read after save failed"); return currentInstance; }
-    if (path === `${workbenchBase}/groups`) return currentGroups;
+    if (path === `${workbenchBase}/groups` && options?.method === undefined) return currentGroups;
     if (path === `${workbenchBase}/drafts`) return [];
-    if (path === `${workbenchBase}/status`) return { state: "ready", reason: null, coverage: null, history: [], resourceIssues: [], transportScope: "account" };
+    if (path === `${workbenchBase}/group-search` && options?.method === "POST") return { complete: true, candidates: [{ id: newGroupId, name: "客服群", hint: "room1234", expiresAt: Date.now() + 600000 }] };
+    if (path === `${workbenchBase}/groups` && options?.method === "POST") {
+      const added = workbenchGroup(newGroupId, "客服群");
+      currentGroups = [...currentGroups, added];
+      return [added];
+    }
+    if (path === `${workbenchBase}/status`) return { state: "ready", reason: null, coverage: null, history: [], resourceIssues: overrides.resourceIssue ? [{ groupName: "研发群", reason: "changed" }] : [], transportScope: "account" };
     if (path === "/api/auth/v1/plugins") return [];
+    if (path === `${workbenchBase}/resources`) {
+      if (!overrides.share) throw Error("unexpected resources read");
+      return {
+        skills: [{ name: "deploy", level: "read" }], plugins: [{ id: "dws", name: "钉钉" }],
+        mcp: [{ id: "search", name: "检索", available: true, tools: [{ name: "query", level: "read", share: "read", readOnly: true }] }],
+      };
+    }
+    const share = /\/groups\/([^/]+)\/(share-plan|share-confirm)$/.exec(path);
+    if (share) {
+      const groupId = share[1]!, group = currentGroups.find(item => item.id === groupId)!;
+      if (share[2] === "share-plan") return { token: "aaaaaaaa-1111-4111-8111-111111111111", preview: ["插件 钉钉 · read"], expiresAt: Date.now() + 600000 };
+      const confirmed = { ...group, share: { skills: ["deploy"], plugins: [{ id: "dws", level: "read" }], mcp: [] }, revision: group.revision + 1 };
+      currentGroups = currentGroups.map(item => item.id === groupId ? confirmed : item);
+      return confirmed;
+    }
     if (path === `${workbenchBase}/configuration` && options?.method === "PUT") {
-      if (overrides.failure === "conflict-twin") throw new ApiError(409, "conflict", "instance revision changed");
-      if (overrides.failure === "unknown-save") throw new ApiError(0, "unavailable", "transport closed before acknowledgement");
-      saved = true;
-      const { groups: groupPatches, ...instancePatch } = options.body;
-      currentInstance = { ...currentInstance, ...instancePatch, revision: currentInstance.revision + 1 };
-      const savedGroups = groupPatches.map((patch: any) => ({ ...currentGroups.find(group => group.id === patch.id)!, ...patch, revision: patch.expectedRevision + 1 }));
-      const savedById = new Map<string, any>(savedGroups.map((group: any) => [group.id as string, group]));
-      currentGroups = currentGroups.map(group => savedById.get(group.id) ?? group);
-      return { instance: currentInstance, groups: savedGroups };
+      if (overrides.failure === "conflict-twin") { currentInstance = { ...currentInstance, revision: currentInstance.revision + 1 }; throw responseError(409, { code: "CONFLICT" }); }
+      if (overrides.failure === "unknown-save") throw new ApiError(0, "UNAVAILABLE", "transport closed before acknowledgement");
+      if (overrides.failure === "agent-gone") { agentsVisible = false; throw responseError(404, { code: "NOT_FOUND" }); }
+      if (overrides.failure === "generic-save") throw new ApiError(500, "unknown", "unexpected server failure");
+      if (overrides.resourceIssue) throw responseError(409, { code: "CONFLICT" });
+      if (overrides.conflictGroupId && !conflictBumped) {
+        conflictBumped = true;
+        currentGroups = currentGroups.map(item => item.id === overrides.conflictGroupId ? { ...item, revision: item.revision + 1 } : item);
+        throw responseError(409, { code: "CONFLICT" });
+      }
+      const result = commit(options.body);
+      if (overrides.failure === "runtime-refresh") throw responseError(503, { code: "twin_configuration_committed_unrefreshed" });
+      if (overrides.failure === "unavailable-save") throw responseError(503, { code: "UNAVAILABLE" });
+      return result;
     }
     throw Error(path);
   }, false, [workbenchId]);
@@ -67,7 +111,28 @@ test("an unavailable bound Agent keeps other drafts and offers a replacement", a
   const h = await workbenchHarness({ boundAgentMissing: true });
   await h.page.refresh(); await flush();
   expect(h.page.node.textContent).toContain("当前绑定的 Agent 不可用（可能已删除或不再属于当前账号）。请重新选择；其他修改已保留。");
+  expect(h.page.node.textContent).toContain("还没有可用的 Agent。请先去 Agent 页面创建，再回来继续；当前填写内容已保留。");
   expect(h.page.node.textContent).not.toContain("无法读取此 Agent");
+  h.dispose();
+});
+
+test("discarding one group draft keeps the other group's draft", async () => {
+  const h = await workbenchHarness({ groupCount: 2 });
+  await h.page.refresh(); await flush();
+  h.input(`twin-mode-${workbenchGroupOne}`, "automatic", "change");
+  h.byId(`twin-select-${workbenchGroupTwo}`).click();
+  h.input(`twin-mode-${workbenchGroupTwo}`, "automatic", "change");
+  h.byId(`twin-select-${workbenchGroupOne}`).click();
+  h.button("放弃本群修改").click(); await flush();
+  expect(h.document.body.textContent).toContain("放弃群「研发群」的未保存修改？其他分身和群草稿会保留。");
+  h.button("继续编辑").click(); await flush();
+  expect(h.byId(`twin-mode-${workbenchGroupOne}`).value).toBe("automatic");
+  h.button("放弃本群修改").click(); await flush();
+  h.button("放弃此群草稿").click(); await flush();
+  expect(h.byId(`twin-mode-${workbenchGroupOne}`).value).toBe("approval");
+  h.byId(`twin-select-${workbenchGroupTwo}`).click();
+  expect(h.byId(`twin-mode-${workbenchGroupTwo}`).value).toBe("automatic");
+  expect(h.page.isDirty()).toBe(true);
   h.dispose();
 });
 
@@ -95,6 +160,251 @@ test("one click saves twin and all dirty groups and leaving names every changed 
   expect(h.document.body.textContent).toContain("研发群：监测说明");
   h.button("继续编辑").click();
   expect(await leaving).toBe(false);
+  h.dispose();
+});
+
+test("pre-commit validation marks the exact field and never issues a partial save", async () => {
+  const h = await workbenchHarness();
+  await h.page.refresh(); await flush();
+  h.input("twin-instance-name", "");
+  h.button("保存全部修改").click(); await flush();
+  expect(h.page.node.textContent).toContain("未保存任何修改。请处理下方标出的项目后重试；你的草稿已保留。");
+  expect(h.byId("twin-error-name").textContent).toBe("请输入分身名称。");
+  expect(h.page.isDirty()).toBe(true);
+
+  h.input("twin-instance-name", "工作助手");
+  h.input("twin-agent", "", "change");
+  h.button("保存全部修改").click(); await flush();
+  expect(h.byId("twin-error-agent").textContent).toBe("请选择执行 Agent。");
+  expect(h.page.node.querySelector("#twin-error-name")).toBeNull();
+
+  h.input("twin-agent", "agent", "change");
+  h.input("twin-additional-instructions", "x".repeat(4001));
+  h.button("保存全部修改").click(); await flush();
+  expect(h.byId("twin-error-additional").textContent).toBe("分身追加指令最多 4000 个字符，请精简后再保存。");
+
+  h.input("twin-additional-instructions", "");
+  const monitor = h.byId(`twin-monitor-enabled-${workbenchGroupOne}`); monitor.checked = true; monitor.dispatch("change");
+  h.button("保存全部修改").click(); await flush();
+  expect(h.byId(`twin-error-monitor-${workbenchGroupOne}`).textContent).toBe("群“研发群”已启用内容监测，请先填写监测说明；未保存任何修改。");
+
+  h.input(`twin-monitor-instructions-${workbenchGroupOne}`, "关注事故");
+  h.input(`twin-role-${workbenchGroupOne}`, "keyword", "change");
+  h.button("保存全部修改").click(); await flush();
+  expect(h.byId(`twin-error-triggers-${workbenchGroupOne}`).textContent).toBe("请填写至少一个触发名，或把回复方式改为“仅真实 @ 时回复”。");
+  expect(h.page.isDirty()).toBe(true);
+  expect(h.calls.some(call => call.options?.method === "PUT")).toBe(false);
+  h.dispose();
+});
+
+test("a group revision conflict names the group and keeps every draft", async () => {
+  const h = await workbenchHarness({ conflictGroupId: workbenchGroupOne });
+  await h.page.refresh(); await flush();
+  h.input(`twin-mode-${workbenchGroupOne}`, "automatic", "change");
+  h.button("保存全部修改").click(); await flush();
+  expect(h.page.node.textContent).toContain("群“研发群”的配置已被其他页面更新，未保存任何修改。请重新读取；你的草稿已保留。");
+  expect(h.byId(`twin-mode-${workbenchGroupOne}`).value).toBe("automatic");
+  expect(h.page.isDirty()).toBe(true);
+  expect(h.calls.filter(call => call.options?.method === "PUT" && call.path.endsWith("/configuration"))).toHaveLength(1);
+  h.dispose();
+});
+
+test("a twin revision conflict keeps the draft and asks for a re-read", async () => {
+  const h = await workbenchHarness({ failure: "conflict-twin" });
+  await h.page.refresh(); await flush();
+  h.input("twin-additional-instructions", "先给结论");
+  h.button("保存全部修改").click(); await flush();
+  expect(h.page.node.textContent).toContain("分身配置已被其他页面更新，未保存任何修改。请重新读取；你的草稿已保留，可核对后重新应用。");
+  expect(h.byId("twin-additional-instructions").value).toBe("先给结论");
+  expect(h.page.isDirty()).toBe(true);
+  h.dispose();
+});
+
+test("a changed shared resource is named before the generic conflict copy", async () => {
+  const h = await workbenchHarness({ resourceIssue: true });
+  await h.page.refresh(); await flush();
+  h.input(`twin-mode-${workbenchGroupOne}`, "automatic", "change");
+  h.button("保存全部修改").click(); await flush();
+  expect(h.page.node.textContent).toContain("群“研发群”的共享资源已变化，未保存任何修改。请重新读取并确认最新权限；你的草稿已保留。");
+  expect(h.page.isDirty()).toBe(true);
+  h.dispose();
+});
+
+test("an Agent that disappears before save shows the replacement copy without dropping drafts", async () => {
+  const h = await workbenchHarness({ failure: "agent-gone" });
+  await h.page.refresh(); await flush();
+  h.input("twin-additional-instructions", "先给结论");
+  h.button("保存全部修改").click(); await flush();
+  expect(h.page.node.textContent).toContain("所选 Agent 已不可用，未保存任何修改。请重新选择后重试；你的草稿已保留。");
+  expect(h.byId("twin-additional-instructions").value).toBe("先给结论");
+  expect(h.page.isDirty()).toBe(true);
+  h.dispose();
+});
+
+test("a committed save that cannot refresh runtime states so without claiming success", async () => {
+  const h = await workbenchHarness({ failure: "runtime-refresh" });
+  await h.page.refresh(); await flush();
+  h.input("twin-additional-instructions", "先给结论");
+  h.button("保存全部修改").click(); await flush();
+  expect(h.page.node.textContent).toContain("配置已保存，但运行状态尚未刷新。请刷新运行状态；不要重复提交相同修改。");
+  expect(h.page.node.textContent).not.toContain("已保存全部修改");
+  h.dispose();
+});
+
+test("unknown transport and generic failures keep the draft and use the approved fallbacks", async () => {
+  for (const [failure, expected, dirty] of [
+    ["unknown-save", "保存结果未确认。请重新读取当前配置后再试，避免重复提交；你的草稿已保留。", true],
+    ["refresh-failed", "修改已保存，但页面暂未重新读取成功。请刷新页面核对，不要重复提交。", false],
+    ["generic-save", "操作未确认，请重新读取并检查账号授权后再试；你的草稿已保留。", true],
+    ["unavailable-save", "操作未确认，请重新读取并检查账号授权后再试；你的草稿已保留。", true],
+  ] as const) {
+    const h = await workbenchHarness({ failure });
+    await h.page.refresh(); await flush();
+    h.input("twin-additional-instructions", "先给结论");
+    h.button("保存全部修改").click(); await flush();
+    expect(h.page.node.textContent).toContain(expected);
+    expect(h.page.isDirty()).toBe(dirty);
+    expect(h.byId("twin-additional-instructions").value).toBe("先给结论");
+    h.dispose();
+  }
+});
+
+test("sharing previews and confirms separately from the unified save", async () => {
+  const h = await workbenchHarness({ share: true });
+  await h.page.refresh(); await flush();
+  h.button("共享能力").click();
+  expect(h.page.node.textContent).toContain("共享能力不会随“保存全部修改”一起变更；需要单独预览并确认。");
+  h.button("配置共享资源").click(); await flush();
+  const skill = h.byId("twin-share-skill-deploy"); skill.checked = true; skill.dispatch("change");
+  h.input("twin-share-plugin-dws", "read", "change");
+  h.button("预览共享").click(); await flush();
+  const plan = h.calls.find(call => call.path.endsWith("/share-plan"));
+  expect(plan?.options.body).toEqual({ expectedRevision: 1, skills: ["deploy"], plugins: [{ id: "dws", level: "read" }], mcp: [] });
+  expect(h.page.node.textContent).toContain("插件 钉钉 · read");
+  h.button("确认共享").click(); await flush();
+  const confirm = h.calls.find(call => call.path.endsWith("/share-confirm"));
+  expect(confirm?.options.body).toEqual({ expectedRevision: 1, token: "aaaaaaaa-1111-4111-8111-111111111111" });
+  expect(h.page.node.textContent).toContain("已共享 1 个技能、1 个插件、0 个 MCP 服务");
+  expect(h.calls.some(call => call.path.endsWith("/configuration"))).toBe(false);
+  h.dispose();
+});
+
+test("typing keeps the same field nodes and multiline instructions round-trip", async () => {
+  const h = await workbenchHarness({ multiline: true });
+  await h.page.refresh(); await flush();
+  const name = h.byId("twin-instance-name");
+  h.input("twin-instance-name", "发布助手A");
+  expect(h.byId("twin-instance-name")).toBe(name);
+  h.input("twin-instance-name", "发布助手AB");
+  expect(h.byId("twin-instance-name")).toBe(name);
+  expect(h.byId("twin-additional-instructions").value).toBe("第一行\n第二行");
+  expect(h.byId(`twin-monitor-instructions-${workbenchGroupOne}`).value).toBe("第一行\n第二行");
+  h.input(`twin-monitor-instructions-${workbenchGroupOne}`, "第一行\n第二行\n第三行");
+  expect(h.byId(`twin-select-${workbenchGroupOne}`).querySelector("span")?.textContent).toContain("未保存");
+  h.button("保存全部修改").click(); await flush();
+  const save = h.calls.find(call => call.path === workbenchBase + "/configuration")!;
+  expect(save.options.body.additionalInstructions).toBe("第一行\n第二行");
+  expect(save.options.body.groups[0].instructions).toBe("第一行\n第二行\n第三行");
+  expect(h.page.node.textContent).not.toContain("操作未确认");
+  h.dispose();
+});
+
+test("adding a session group searches and binds it without a configuration save", async () => {
+  const h = await workbenchHarness();
+  await h.page.refresh(); await flush();
+  h.input("twin-add-group-query", "客服");
+  h.button("搜索群").click(); await flush();
+  expect(h.page.node.textContent).toContain("客服群");
+  h.button("添加").click(); await flush();
+  const write = h.calls.find(call => call.path === workbenchBase + "/groups" && call.options?.method === "POST");
+  expect(write?.options.body).toEqual({ candidateIds: ["eeeeeeee-1111-4111-8111-111111111111"] });
+  expect(h.page.node.textContent).toContain("已添加会话群「客服群」。");
+  expect(h.byId("twin-select-eeeeeeee-1111-4111-8111-111111111111")).toBeDefined();
+  expect(h.calls.some(call => call.path.endsWith("/configuration"))).toBe(false);
+  h.dispose();
+});
+
+test("Agent navigation bypasses the leave dialog while keeping the suspended draft", async () => {
+  const h = await workbenchHarness();
+  await h.page.refresh(); await flush();
+  h.input("twin-additional-instructions", "先给结论");
+  h.button("去 Agent 页面编辑").click();
+  expect(h.navigations).toEqual(["#agents/agent/edit"]);
+  expect(await h.page.beforeLeave()).toBe(true);
+  expect(h.document.body.textContent).not.toContain("放弃未保存的修改？");
+  h.dispose();
+});
+
+test("an Agent list read failure explains itself without dropping the workbench", async () => {
+  const h = await workbenchHarness({ agentsFail: true });
+  await h.page.refresh(); await flush();
+  expect(h.page.node.textContent).toContain("暂时无法读取 Agent 列表。请重试；当前填写内容已保留。");
+  expect(h.byId("twin-instance-name").value).toBe("工作助手");
+  h.dispose();
+});
+
+test("Agent navigation restores the selected group after the draft returns", async () => {
+  const h = await workbenchHarness({ groupCount: 2 });
+  await h.page.refresh(); await flush();
+  h.byId(`twin-select-${workbenchGroupTwo}`).click();
+  h.button("去 Agent 页面编辑").click();
+  h.dispose();
+  const restored = await workbenchHarness({ groupCount: 2 });
+  await restored.page.refresh(); await flush();
+  expect(restored.byId(`twin-select-${workbenchGroupTwo}`).getAttribute("aria-pressed")).toBe("true");
+  restored.dispose();
+});
+
+test("the dirty summary lists three items before summarizing the rest", async () => {
+  const h = await workbenchHarness({ groupCount: 2 });
+  await h.page.refresh(); await flush();
+  h.input("twin-additional-instructions", "先给结论");
+  h.input(`twin-mode-${workbenchGroupOne}`, "automatic", "change");
+  h.byId(`twin-select-${workbenchGroupTwo}`).click();
+  h.input(`twin-mode-${workbenchGroupTwo}`, "automatic", "change");
+  expect(h.byId("twin-save-summary").textContent).toBe("3 项未保存：分身追加指令；研发群：发送方式；运营群：发送方式");
+  h.dispose();
+});
+
+test("a saved canonical value clears the draft instead of remaining dirty", async () => {
+  const h = await workbenchHarness();
+  await h.page.refresh(); await flush();
+  h.input("twin-instance-name", " 工作助手 ");
+  h.input("twin-instance-aliases", "Dev, dev");
+  h.button("保存全部修改").click(); await flush();
+  expect(h.byId("twin-instance-name").value).toBe("工作助手");
+  expect(h.page.isDirty()).toBe(false);
+  expect(h.byId("twin-save-summary").textContent).toBe("当前没有未保存的修改。");
+  h.dispose();
+});
+
+test("a conflict diagnosis rebases the draft so the next explicit save reapplies", async () => {
+  const h = await workbenchHarness({ conflictGroupId: workbenchGroupOne });
+  await h.page.refresh(); await flush();
+  h.input(`twin-mode-${workbenchGroupOne}`, "automatic", "change");
+  h.button("保存全部修改").click(); await flush();
+  expect(h.page.node.textContent).toContain("群“研发群”的配置已被其他页面更新");
+  h.button("保存全部修改").click(); await flush();
+  const saves = h.calls.filter(call => call.path.endsWith("/configuration"));
+  expect(saves).toHaveLength(2);
+  expect(saves[1]!.options.body.groups[0].expectedRevision).toBe(2);
+  expect(h.page.node.textContent).toContain("已保存全部修改（共 1 项）。");
+  h.dispose();
+});
+
+test("confirming sharing advances the group revision so a later dirty save succeeds", async () => {
+  const h = await workbenchHarness({ share: true });
+  await h.page.refresh(); await flush();
+  h.input(`twin-mode-${workbenchGroupOne}`, "automatic", "change");
+  h.button("共享能力").click();
+  h.button("配置共享资源").click(); await flush();
+  h.button("预览共享").click(); await flush();
+  h.button("确认共享").click(); await flush();
+  h.button("运行配置").click();
+  h.button("保存全部修改").click(); await flush();
+  const save = h.calls.find(call => call.path.endsWith("/configuration"));
+  expect(save?.options.body.groups[0].expectedRevision).toBe(2);
+  expect(h.page.node.textContent).toContain("已保存全部修改");
   h.dispose();
 });
 

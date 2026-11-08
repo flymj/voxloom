@@ -1,11 +1,19 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
 import { button, check, el, field, input, note, select, status, tableScroll } from "../../ui/dom.ts";
-import { boolean, integer, oneOf, record, scrub, text, uuid } from "./metadata.ts";
+import { boolean, integer, multilineText, oneOf, record, scrub, text, uuid } from "./metadata.ts";
 import { instanceAliases, instanceView, twinInstancesBase, type TwinInstanceView } from "./twin-instance-contract.ts";
 import { sharedTwinDraftStore, type TwinGroupDraft } from "./twin-draft-store.ts";
 import { twinCopy } from "./twin-copy.ts";
 import { ApiError } from "../../core/errors.ts";
 
+type ShareLevel = "read" | "write" | "high";
+interface ShareSelection { skills: string[]; plugins: Array<{ id: string; level: ShareLevel }>; mcp: Array<{ serverId: string; tools: Array<{ name: string; level: ShareLevel }> }> }
+interface ShareCatalog {
+  skills: Array<{ name: string; level: ShareLevel }>;
+  plugins: Array<{ id: string; name: string }>;
+  mcp: Array<{ id: string; name: string; available: boolean; tools: Array<{ name: string; level: ShareLevel; share: "read" | "write"; readOnly: boolean }> }>;
+}
+interface ShareEdit { groupId: string; revision: number; selection: ShareSelection; catalog: ShareCatalog; plan: { token: string; preview: string[] } | null }
 interface GroupView {
   id: string;
   twinId: string;
@@ -21,7 +29,7 @@ interface GroupView {
   instructions: string;
   monitorEnabled: boolean;
   monitorAction: "owner" | "group" | "prompt";
-  share: { skills: string[]; plugins: Array<{ id: string; level: string }>; mcp: Array<{ serverId: string; tools: Array<{ name: string; level: string }> }> };
+  share: ShareSelection;
 }
 
 function groupsOf(value: unknown, twinId: string): GroupView[] {
@@ -38,7 +46,7 @@ function groupsOf(value: unknown, twinId: string): GroupView[] {
       hostExecutionAuthorized: boolean(row.hostExecutionAuthorized), selfTriggerEnabled: boolean(row.selfTriggerEnabled),
       aliasOverride: row.aliasOverride === null ? null : instanceAliases(row.aliasOverride),
       defaultReceiver: boolean(row.defaultReceiver), triggerAliases: row.triggerAliases.map(value => text(value, 32)),
-      revision: integer(row.revision, 1), instructions: row.instructions === undefined || row.instructions === "" ? "" : text(row.instructions, 4000),
+      revision: integer(row.revision, 1), instructions: row.instructions === undefined ? "" : multilineText(row.instructions, 4000),
       monitorEnabled: row.monitorEnabled === undefined ? false : boolean(row.monitorEnabled),
       monitorAction: row.monitorAction === undefined ? "prompt" : oneOf(row.monitorAction, ["owner", "group", "prompt"] as const),
       share: {
@@ -52,6 +60,26 @@ function groupsOf(value: unknown, twinId: string): GroupView[] {
       },
     };
   });
+}
+
+function catalogOf(value: unknown): ShareCatalog {
+  const row = record(value);
+  if (!Array.isArray(row.skills) || row.skills.length > 512 || !Array.isArray(row.plugins) || row.plugins.length > 512 || !Array.isArray(row.mcp) || row.mcp.length > 64) throw Error("invalid catalog");
+  return {
+    skills: row.skills.map(item => { const skill = record(item); return { name: text(skill.name, 128), level: oneOf(skill.level, ["read", "write", "high"] as const) }; }),
+    plugins: row.plugins.map(item => { const plugin = record(item); return { id: text(plugin.id, 128), name: text(plugin.name, 256) }; }),
+    mcp: row.mcp.map(item => {
+      const server = record(item);
+      if (!Array.isArray(server.tools) || server.tools.length > 256) throw Error("invalid tools");
+      return {
+        id: text(server.id, 128), name: text(server.name, 256), available: boolean(server.available),
+        tools: server.tools.map(tool => {
+          const entry = record(tool);
+          return { name: text(entry.name, 256), level: oneOf(entry.level, ["read", "write", "high"] as const), share: oneOf(entry.share, ["read", "write"] as const), readOnly: boolean(entry.readOnly) };
+        }),
+      };
+    }),
+  };
 }
 
 interface DraftView { id: string; taskId: string | null; kind: "task" | "resource_notice"; groupName: string; text: string; digest: string; revision: number; status: string }
@@ -129,15 +157,20 @@ function groupDraftOf(group: GroupView, inheritedAliases: readonly string[]): Tw
 
 function roleOf(group: TwinGroupDraft): "observe" | "mention" | "keyword" { return group.role; }
 
+function failureCode(error: unknown): string {
+  const value = error !== null && typeof error === "object" ? (error as { code?: unknown }).code : undefined;
+  return typeof value === "string" ? value.toLowerCase() : "";
+}
+function failureStatus(error: unknown): number | null {
+  const value = error !== null && typeof error === "object" ? (error as { status?: unknown }).status : undefined;
+  return typeof value === "number" ? value : null;
+}
 function failureText(error: unknown): string {
-  const api = error instanceof ApiError ? error : error instanceof Error ? error as ApiError : null;
-  if (api !== null && typeof api.code === "string" && typeof api.status === "number") {
-    if (api.code === "twin_group_limit") return api.message;
-    if (api.status === 401) return twinCopy.identityChanged;
-    if (api.code === "not_found") return twinCopy.agentUnavailable;
-    if (api.code === "conflict") return twinCopy.twinConflict;
-    if (api.status === 0) return twinCopy.saveUnknown;
-  }
+  const code = failureCode(error), status = failureStatus(error);
+  if (status === 0) return twinCopy.saveUnknown;
+  if (status === 401) return twinCopy.identityChanged;
+  if (code.startsWith("twin_")) return (error as Error).message || twinCopy.genericFailure;
+  if (code === "conflict") return twinCopy.twinConflict;
   return twinCopy.genericFailure;
 }
 
@@ -153,24 +186,37 @@ export function createTwinInstanceWorkbench(ctx: FeatureContext, twinId: string,
   let selectedGroupId: string | null = null, tab: "runtime" | "telemetry" | "sharing" | "history" =
     initialTab === "telemetry" || initialTab === "sharing" || initialTab === "history" ? initialTab : "runtime";
   let additionalNotice = "";
+  let fieldError: { key: string; text: string } | null = null;
+  let shareEdit: ShareEdit | null = null;
+  let agentListWarning = "";
+  let agentNavigation = false;
+  let candidates: Array<{ id: string; name: string; hint: string }> = [];
 
   const current = () => !disposed && ctx.isCurrent();
   const groupDraft = (id: string): TwinGroupDraft => draft.snapshot().groups.find(group => group.id === id) ?? (() => { throw Error("unknown twin group"); })();
 
   function dispose(): void { if (disposed) return; disposed = true; draft.dispose(owner, twinId); scrub(node); }
   async function read(): Promise<void> {
-    const [rawAgents, rawConfig, rawGroups, rawDrafts, rawStatus] = await Promise.all([
+    const [agentsRead, configRead, groupsRead, draftsRead, statusRead] = await Promise.allSettled([
       ctx.request("/api/auth/v1/agents"), ctx.request(base + "/config"), ctx.request(base + "/groups"),
       ctx.request(base + "/drafts"), ctx.request(base + "/status"),
     ]);
     if (!current()) return;
-    if (!Array.isArray(rawAgents) || rawAgents.length > 200) throw Error("invalid agents");
-    const nextAgents = rawAgents.flatMap(value => {
-      const row = record(value);
-      return row.ownerAccountId === owner && row.kind === "local" ? [{ id: text(row.agentId, 128), name: text(row.name, 120) }] : [];
-    });
-    const nextConfig = instanceView(rawConfig, twinId), nextGroups = groupsOf(rawGroups, twinId);
-    agents = nextAgents; config = nextConfig; groups = nextGroups; drafts = draftsOf(rawDrafts); listener = statusOf(rawStatus);
+    if (configRead.status === "rejected") throw configRead.reason;
+    if (groupsRead.status === "rejected") throw groupsRead.reason;
+    if (draftsRead.status === "rejected") throw draftsRead.reason;
+    if (statusRead.status === "rejected") throw statusRead.reason;
+    if (agentsRead.status === "fulfilled") {
+      const rawAgents = agentsRead.value;
+      if (!Array.isArray(rawAgents) || rawAgents.length > 200) throw Error("invalid agents");
+      agents = rawAgents.flatMap(value => {
+        const row = record(value);
+        return row.ownerAccountId === owner && row.kind === "local" ? [{ id: text(row.agentId, 128), name: text(row.name, 120) }] : [];
+      });
+      agentListWarning = "";
+    } else agentListWarning = twinCopy.agentListFailed;
+    const nextConfig = instanceView(configRead.value, twinId), nextGroups = groupsOf(groupsRead.value, twinId);
+    config = nextConfig; groups = nextGroups; drafts = draftsOf(draftsRead.value); listener = statusOf(statusRead.value);
     const inputState = {
       owner, twinId, name: nextConfig.name, agentId: nextConfig.agentId,
       additionalInstructions: nextConfig.additionalInstructions, enabled: nextConfig.enabled,
@@ -179,7 +225,8 @@ export function createTwinInstanceWorkbench(ctx: FeatureContext, twinId: string,
     };
     if (!draft.isOpenFor(owner, twinId)) draft.open(inputState);
     else draft.loadServer(inputState);
-    if (!selectedGroupId || !nextGroups.some(group => group.id === selectedGroupId)) selectedGroupId = nextGroups[0]?.id ?? null;
+    const remembered = selectedGroupId ?? draft.snapshot().selectedGroupId;
+    selectedGroupId = remembered && nextGroups.some(group => group.id === remembered) ? remembered : nextGroups[0]?.id ?? null;
     loaded = true;
   }
   async function refresh(): Promise<void> {
@@ -194,28 +241,96 @@ export function createTwinInstanceWorkbench(ctx: FeatureContext, twinId: string,
     catch (error) { if (current()) message.textContent = failureText(error); }
     finally { busy = false; if (current()) render(); }
   }
-  function persistSnapshot(next: { name?: string; agentId?: string; enabled?: boolean; defaultAliases?: string[]; additionalInstructions?: string }): void {
+  function persistSnapshot(next: { name?: string; agentId?: string; enabled?: boolean; defaultAliases?: string[]; additionalInstructions?: string }, rerender = false): void {
+    agentNavigation = false;
     if (next.name !== undefined) draft.editName(next.name);
     if (next.agentId !== undefined) draft.editAgent(next.agentId);
     if (next.enabled !== undefined) draft.editEnabled(next.enabled);
     if (next.defaultAliases !== undefined) draft.editDefaultAliases(next.defaultAliases);
     if (next.additionalInstructions !== undefined) draft.editAdditionalInstructions(next.additionalInstructions);
-    render();
+    if (rerender) render();
+    else { syncSaveBar(); syncDirtyMarkers(); }
   }
   function goToAgent(create: boolean): void {
-    if (create) { draft.suspendForAgentNavigation(); resumed = true; ctx.navigate("#agents/new"); return; }
-    if (!draft.snapshot().config.agentId) return;
+    if (!current() || busy || saving) return;
+    if (!create && !draft.snapshot().config.agentId) return;
+    agentNavigation = true;
     resumed = true;
-    ctx.navigate(draft.suspendForAgentNavigation());
+    const editHash = draft.suspendForAgentNavigation();
+    ctx.navigate(create ? "#agents/new" : editHash);
+  }
+  const appendFieldError = (parent: HTMLElement, key: string, control?: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement): void => {
+    if (fieldError?.key !== key) return;
+    const error = note(fieldError.text, "hint twin-field-error");
+    error.id = "twin-error-" + key.replace(":", "-");
+    if (control) { control.setAttribute("aria-invalid", "true"); control.setAttribute("aria-describedby", error.id); }
+    parent.append(error);
+  };
+  async function discardGroup(group: TwinGroupDraft): Promise<void> {
+    if (!current() || busy || saving) return;
+    const answer = await ctx.dialogs.ask(twinCopy.discardGroup(group.name), twinCopy.discardGroupMessage, [["stay", twinCopy.discardGroupStay], ["discard", twinCopy.discardGroupConfirm]] as const, "stay");
+    if (!current() || busy || answer !== "discard") return;
+    draft.revertGroup(group.id);
+    fieldError = null;
+    render();
+  }
+  function setFieldError(key: string, text: string): void {
+    fieldError = { key, text };
+    message.textContent = twinCopy.saveFailed + " " + text;
+    const groupId = key.startsWith("monitor:") || key.startsWith("triggers:") ? key.slice(key.indexOf(":") + 1) : null;
+    if (groupId !== null && draft.snapshot().groups.some(group => group.id === groupId)) { tab = "runtime"; selectedGroupId = groupId; }
+    render();
+  }
+  /** Read-only diagnosis after an ambiguous conflict; it never retries the write. */
+  async function diagnose(dirtyBefore: readonly TwinGroupDraft[]): Promise<string | null> {
+    try { await read(); } catch { return null; }
+    if (!current()) return null;
+    if (config !== null && config.archivedAt !== null) return twinCopy.archived;
+    const fresh = new Map(groups.map(group => [group.id, group]));
+    const before = draft.snapshot();
+    // Keep the user's values; advance only the CAS base so a deliberate retry
+    // after this read can actually reapply instead of conflicting again.
+    draft.rebase({ ...(config === null ? {} : { revision: config.revision }), groups: groups.map(group => ({ id: group.id, revision: group.revision })) });
+    const removed = dirtyBefore.find(group => !fresh.has(group.id));
+    if (removed) return twinCopy.groupConflict(removed.name);
+    const changed = dirtyBefore.filter(group => fresh.get(group.id)!.revision !== group.revision);
+    if (changed.length > 0) return twinCopy.groupConflict(changed[0]!.name);
+    if (config !== null && config.revision !== before.config.revision) return twinCopy.twinConflict;
+    if (!agents.some(agent => agent.id === before.config.agentId)) return twinCopy.agentUnavailable;
+    const issue = before.groups.find(group => (listener?.resourceIssues ?? []).some(item => item.groupName === group.name));
+    if (issue) return twinCopy.resourceChanged(issue.name);
+    return twinCopy.conflictUnattributed;
+  }
+  async function applySaveFailure(error: unknown, dirtyBefore: readonly TwinGroupDraft[]): Promise<void> {
+    const code = failureCode(error), status = failureStatus(error);
+    if (status === 0) { message.textContent = twinCopy.saveUnknown; return; }
+    if (status === 401) { message.textContent = twinCopy.identityChanged; return; }
+    if (code === "twin_configuration_committed_unrefreshed") { message.textContent = twinCopy.runtimeRefreshFailed; return; }
+    if (code.startsWith("twin_")) { message.textContent = (error as Error).message || twinCopy.genericFailure; return; }
+    if (status === 400) { message.textContent = twinCopy.saveFailed; return; }
+    if (code === "conflict" || code === "not_found") {
+      const diagnosis = await diagnose(dirtyBefore);
+      message.textContent = diagnosis ?? (code === "conflict" ? twinCopy.twinConflict : twinCopy.genericFailure);
+      return;
+    }
+    message.textContent = twinCopy.genericFailure;
   }
   async function saveAll(): Promise<void> {
     if (!current() || saving) return;
+    agentNavigation = false;
+    fieldError = null;
     const snapshot = draft.snapshot(), dirty = draft.dirtyItems(), dirtyGroups = draft.dirtyGroups();
     if (dirty.length === 0) return;
-    if (snapshot.config.name.trim() === "") { message.textContent = twinCopy.nameRequired; return; }
-    if (snapshot.config.additionalInstructions.length > 4000) { message.textContent = twinCopy.additionalTooLong; return; }
-    if (!snapshot.config.agentId || !agents.some(agent => agent.id === snapshot.config.agentId)) { message.textContent = twinCopy.agentRequired; return; }
-    for (const group of draft.snapshot().groups) if (group.monitorEnabled && group.instructions.trim() === "") { message.textContent = twinCopy.monitorRequired(group.name); return; }
+    if (snapshot.config.name.trim() === "") { setFieldError("name", twinCopy.nameRequired); return; }
+    if (snapshot.config.name.trim().length > 120) { setFieldError("name", twinCopy.nameTooLong); return; }
+    if (!snapshot.config.agentId || !agents.some(agent => agent.id === snapshot.config.agentId)) { setFieldError("agent", twinCopy.agentRequired); return; }
+    try { instanceAliases(snapshot.config.defaultAliases); } catch { setFieldError("aliases", twinCopy.aliasesInvalid); return; }
+    if (snapshot.config.additionalInstructions.length > 4000) { setFieldError("additional", twinCopy.additionalTooLong); return; }
+    for (const group of snapshot.groups) {
+      if (group.role === "keyword" && (group.aliasOverride ?? snapshot.config.defaultAliases).length === 0) { setFieldError("triggers:" + group.id, twinCopy.triggerRequired); return; }
+      if (group.role === "keyword" && group.aliasOverride !== null) { try { instanceAliases(group.aliasOverride); } catch { setFieldError("triggers:" + group.id, twinCopy.aliasesInvalid); return; } }
+      if (group.monitorEnabled && group.instructions.trim() === "") { setFieldError("monitor:" + group.id, twinCopy.monitorRequired(group.name)); return; }
+    }
     saving = true; render();
     try {
       const saved = record(await ctx.request(base + "/configuration", { method: "PUT", body: {
@@ -232,11 +347,11 @@ export function createTwinInstanceWorkbench(ctx: FeatureContext, twinId: string,
       const savedInstance = instanceView(record(saved).instance, twinId);
       const savedGroups = groupsOf(record(saved).groups, twinId);
       draft.applyAuthoritativeSave({ instance: { ...savedInstance, ownerAccountId: owner }, groups: savedGroups.map(group => groupDraftOf(group, savedInstance.defaultAliases)) });
-      config = savedInstance; groups = savedGroups;
+      config = savedInstance; groups = savedGroups; shareEdit = null;
       message.textContent = twinCopy.saved(dirty.length);
       try { await read(); }
       catch { message.textContent = twinCopy.refreshFailed; }
-    } catch (error) { if (current()) message.textContent = failureText(error); }
+    } catch (error) { if (current()) await applySaveFailure(error, dirtyGroups); }
     finally { saving = false; if (current()) render(); }
   }
 
@@ -255,25 +370,33 @@ export function createTwinInstanceWorkbench(ctx: FeatureContext, twinId: string,
 
     const basic = el("section", "twin-basic-settings");
     const name = input("twin-instance-name", cfg.name);
+    name.maxLength = 120;
     name.addEventListener("input", () => persistSnapshot({ name: name.value }));
     const aliases = input("twin-instance-aliases", cfg.defaultAliases.join(", "));
+    aliases.maxLength = 264;
     aliases.addEventListener("input", () => persistSnapshot({ defaultAliases: aliases.value.split(/[,\s]+/u).filter(Boolean) }));
     const additional = el("textarea") as HTMLTextAreaElement;
     additional.id = "twin-additional-instructions";
     additional.maxLength = 4000;
     additional.value = cfg.additionalInstructions;
     additional.placeholder = twinCopy.additionalPlaceholder;
+    additional.setAttribute("aria-label", twinCopy.additionalInstructions);
     additional.addEventListener("input", () => persistSnapshot({ additionalInstructions: additional.value }));
     const picker = select("twin-agent", [["", twinCopy.agentRequired], ...agents.map(agent => [agent.id, agent.name] as const)], cfg.agentId);
-    picker.addEventListener("change", () => persistSnapshot({ agentId: picker.value }));
+    picker.addEventListener("change", () => persistSnapshot({ agentId: picker.value }, true));
     const enabled = check("twin-enabled", twinCopy.enabled, cfg.enabled, value => persistSnapshot({ enabled: value }));
     const agentRow = el("div", "twin-agent-row");
-    agentRow.append(field(twinCopy.agent, picker), button(twinCopy.editAgent, () => { if (cfg.agentId) goToAgent(false); }), button(twinCopy.createAgent, () => goToAgent(true)));
-    basic.append(
-      el("h2", "", twinCopy.basicSettings), field(twinCopy.twinName, name), agentRow, enabled, note(twinCopy.enabledHelp),
-      field(twinCopy.aliases, aliases), note(twinCopy.aliasesHelp),
-      el("h3", "", twinCopy.additionalInstructions), additional, note(twinCopy.additionalHelp),
-    );
+    agentRow.append(field(twinCopy.agent, picker), button(twinCopy.editAgent, () => goToAgent(false)), button(twinCopy.createAgent, () => goToAgent(true)));
+    basic.append(el("h2", "", twinCopy.basicSettings), field(twinCopy.twinName, name));
+    appendFieldError(basic, "name", name);
+    basic.append(agentRow);
+    appendFieldError(basic, "agent", picker);
+    basic.append(enabled, note(twinCopy.enabledHelp), field(twinCopy.aliases, aliases));
+    appendFieldError(basic, "aliases", aliases);
+    basic.append(note(twinCopy.aliasesHelp), el("h3", "", twinCopy.additionalInstructions), additional);
+    appendFieldError(basic, "additional", additional);
+    basic.append(note(twinCopy.additionalHelp));
+    if (agentListWarning) basic.append(note(agentListWarning));
     if (cfg.agentId && loaded && !agents.some(agent => agent.id === cfg.agentId)) basic.append(note(twinCopy.agentMissing));
     if (agents.length === 0) basic.append(note(twinCopy.noAgents));
     editor.append(basic);
@@ -281,13 +404,28 @@ export function createTwinInstanceWorkbench(ctx: FeatureContext, twinId: string,
     sidebar.append(el("h2", "", "会话群"));
     const groupList = el("nav", "twin-group-list");
     for (const group of snapshot.groups) {
-      const choice = button("", () => { selectedGroupId = group.id; render(); }, "twin-group-choice");
+      const choice = button("", () => { selectedGroupId = group.id; draft.selectGroup(group.id); render(); }, "twin-group-choice");
       choice.id = `twin-select-${group.id}`;
       choice.setAttribute("aria-pressed", String(selectedGroupId === group.id));
       choice.append(el("strong", "", group.name), el("span", "", (group.enabled ? "已接收" : "未接收") + (draft.dirtyGroups().some(item => item.id === group.id) ? " · 未保存" : "")));
       groupList.append(choice);
     }
     sidebar.append(groupList);
+    const addGroupSection = el("details", "twin-add-group");
+    const query = input("twin-add-group-query", "");
+    query.maxLength = 128;
+    const search = button(twinCopy.addGroupSearch, () => void searchGroups(query.value));
+    search.id = "twin-add-group-search";
+    search.disabled = busy || saving;
+    addGroupSection.append(el("summary", "", twinCopy.addGroup), field(twinCopy.addGroupQuery, query), search);
+    const results = el("div", "twin-add-group-results");
+    for (const candidate of candidates) {
+      const row = el("div", "twin-add-group-row");
+      row.append(el("span", "", candidate.name), button(twinCopy.addGroupAdd, () => void addGroup(candidate)));
+      results.append(row);
+    }
+    if (candidates.length > 0) addGroupSection.append(results);
+    sidebar.append(addGroupSection);
     const tabs = el("nav", "twin-tabs");
     for (const [id, label] of [["runtime", "运行配置"], ["telemetry", "遥测"], ["sharing", "共享能力"], ["history", "日志与诊断"]] as const) {
       const control = button(label, () => void openTab(id), "twin-tab");
@@ -306,7 +444,7 @@ export function createTwinInstanceWorkbench(ctx: FeatureContext, twinId: string,
     else editor.append(renderHistory());
 
     const savebar = el("footer", "twin-savebar");
-    const summary = note(draft.dirtyText()); summary.id = "twin-save-summary";
+    const summary = note(saving ? twinCopy.savingSummary : draft.dirtyText()); summary.id = "twin-save-summary";
     savebar.append(summary, note(twinCopy.saveScope));
     const save = button(saving ? twinCopy.saving : twinCopy.saveAll, () => void saveAll(), "button primary");
     save.id = "twin-save-button";
@@ -320,13 +458,25 @@ export function createTwinInstanceWorkbench(ctx: FeatureContext, twinId: string,
   function syncSaveBar(): void {
     const summary = body.querySelector("#twin-save-summary") as HTMLElement | null;
     const save = body.querySelector("#twin-save-button") as HTMLButtonElement | null;
-    if (summary) summary.textContent = draft.dirtyText();
+    if (summary) summary.textContent = saving ? twinCopy.savingSummary : draft.dirtyText();
     if (save) save.disabled = saving || draft.dirtyItems().length === 0;
+  }
+  function syncDirtyMarkers(): void {
+    for (const group of draft.snapshot().groups) {
+      const choice = body.querySelector(`#twin-select-${group.id}`);
+      const label = choice?.querySelector("span") as HTMLElement | null;
+      if (label) label.textContent = (group.enabled ? "已接收" : "未接收") + (draft.dirtyGroups().some(item => item.id === group.id) ? " · 未保存" : "");
+    }
+    if (selectedGroupId !== null) {
+      const discard = body.querySelector(`#twin-discard-${selectedGroupId}`) as HTMLButtonElement | null;
+      if (discard) discard.disabled = !draft.dirtyGroups().some(item => item.id === selectedGroupId);
+    }
   }
 
   async function openTab(next: "runtime" | "telemetry" | "sharing" | "history"): Promise<void> {
     if (!current() || busy) return;
     tab = next;
+    draft.selectTab(next);
     if (next === "telemetry") {
       busy = true;
       try { telemetry = telemetryOf(await ctx.request(base + "/telemetry")); }
@@ -389,13 +539,127 @@ export function createTwinInstanceWorkbench(ctx: FeatureContext, twinId: string,
 
   function messageText(value: string): void { message.textContent = value; }
 
+  function shareFailure(error: unknown, group: TwinGroupDraft | undefined): string {
+    return failureCode(error) === "conflict" && group ? twinCopy.groupConflict(group.name) : failureText(error);
+  }
+  async function searchGroups(query: string): Promise<void> {
+    if (!current() || busy || saving) return;
+    const value = query.trim();
+    if (!value) { message.textContent = twinCopy.addGroupEmpty; return; }
+    busy = true; render();
+    try {
+      const raw = record(await ctx.request(base + "/group-search", { method: "POST", body: { query: value } }));
+      if (!Array.isArray(raw.candidates) || raw.candidates.length > 500) throw Error("invalid candidates");
+      candidates = raw.candidates.map(item => { const row = record(item); return { id: uuid(row.id), name: text(row.name, 512), hint: text(row.hint, 16) }; });
+      message.textContent = raw.complete === false ? twinCopy.addGroupIncomplete : candidates.length === 0 ? twinCopy.noSearch : "";
+    } catch (error) { if (current()) message.textContent = failureText(error); }
+    finally { busy = false; if (current()) render(); }
+  }
+  async function addGroup(candidate: { id: string; name: string }): Promise<void> {
+    if (!current() || busy || saving) return;
+    busy = true; render();
+    try {
+      const saved = groupsOf(await ctx.request(base + "/groups", { method: "POST", body: { candidateIds: [candidate.id] } }), twinId);
+      candidates = [];
+      await read();
+      const added = saved[0]?.id;
+      if (added && groups.some(group => group.id === added)) { selectedGroupId = added; draft.selectGroup(added); }
+      message.textContent = twinCopy.addGroupAdded(candidate.name);
+    } catch (error) { if (current()) message.textContent = failureText(error); }
+    finally { busy = false; if (current()) render(); }
+  }
+  async function openSharing(group: TwinGroupDraft): Promise<void> {
+    if (!current() || busy) return;
+    busy = true; render();
+    try {
+      const catalog = catalogOf(await ctx.request(base + "/resources"));
+      const currentGroup = groups.find(item => item.id === group.id);
+      if (!current() || !currentGroup) throw Error("missing group");
+      shareEdit = { groupId: group.id, revision: currentGroup.revision, selection: structuredClone(currentGroup.share), catalog, plan: null };
+    } catch (error) { if (current()) message.textContent = shareFailure(error, group); }
+    finally { busy = false; if (current()) render(); }
+  }
+  async function previewSharing(edit: ShareEdit): Promise<void> {
+    if (!current() || busy) return;
+    busy = true; render();
+    try {
+      const raw = record(await ctx.request(`${base}/groups/${edit.groupId}/share-plan`, { method: "POST", body: { expectedRevision: edit.revision, ...edit.selection } }));
+      if (!Array.isArray(raw.preview) || raw.preview.length > 512) throw Error("invalid preview");
+      edit.plan = { token: uuid(raw.token), preview: raw.preview.map(item => text(item, 512)) };
+    } catch (error) { if (current()) message.textContent = shareFailure(error, draft.snapshot().groups.find(item => item.id === edit.groupId)); }
+    finally { busy = false; if (current()) render(); }
+  }
+  async function confirmSharing(edit: ShareEdit): Promise<void> {
+    if (!current() || busy || edit.plan === null) return;
+    busy = true; render();
+    try {
+      const saved = groupsOf([await ctx.request(`${base}/groups/${edit.groupId}/share-confirm`, { method: "POST", body: { token: edit.plan.token, expectedRevision: edit.revision } })], twinId)[0];
+      if (!saved || saved.id !== edit.groupId) throw Error("invalid group");
+      shareEdit = null;
+      try { await read(); draft.rebase({ groups: groups.map(group => ({ id: group.id, revision: group.revision })) }); message.textContent = "共享能力已确认。"; }
+      catch { message.textContent = twinCopy.refreshFailed; }
+    } catch (error) { if (current()) message.textContent = shareFailure(error, draft.snapshot().groups.find(item => item.id === edit.groupId)); }
+    finally { busy = false; if (current()) render(); }
+  }
   function renderSharing(group: TwinGroupDraft | undefined): HTMLElement {
     const section = el("section", "twin-sharing");
     section.append(el("h2", "", "共享能力"));
-    if (!group) section.append(note("请先选择一个会话群。"));
-    else {
-      const current = groups.find(item => item.id === group.id);
-      section.append(note(current ? `已共享 ${current.share.skills.length} 个技能、${current.share.plugins.length} 个插件、${current.share.mcp.length} 个 MCP 服务` : "共享能力状态未读取。"), note(twinCopy.shareScope));
+    if (!group) { section.append(note("请先选择一个会话群。")); return section; }
+    const currentGroup = groups.find(item => item.id === group.id);
+    section.append(note(currentGroup ? `已共享 ${currentGroup.share.skills.length} 个技能、${currentGroup.share.plugins.length} 个插件、${currentGroup.share.mcp.length} 个 MCP 服务` : "共享能力状态未读取。"), note(twinCopy.shareScope));
+    const configure = button("配置共享资源", () => void openSharing(group));
+    configure.disabled = busy;
+    section.append(configure);
+    if (!shareEdit || shareEdit.groupId !== group.id) return section;
+    const edit = shareEdit, stale = currentGroup === undefined || edit.revision !== currentGroup.revision;
+    if (stale) section.append(note("群配置已变化；请重新打开共享资源并确认最新选择。"));
+    section.append(note("共享后群成员可使用所选能力；MCP 写工具仍需独立审批。"));
+    const skills = el("div", "twin-share-skills"), plugins = el("div", "twin-share-plugins");
+    section.append(skills, plugins);
+    for (const skill of edit.catalog.skills) {
+      skills.append(check(`twin-share-skill-${skill.name}`, `技能 ${skill.name} · ${skill.level}`, edit.selection.skills.includes(skill.name), yes => {
+        edit.selection.skills = edit.selection.skills.filter(name => name !== skill.name);
+        if (yes) edit.selection.skills.push(skill.name);
+        edit.plan = null; render();
+      }));
+    }
+    for (const plugin of edit.catalog.plugins) {
+      const levels = select(`twin-share-plugin-${plugin.id}`, [["", "不共享"], ["read", "读"], ["write", "写"], ["high", "高风险"]], edit.selection.plugins.find(item => item.id === plugin.id)?.level ?? "");
+      levels.addEventListener("change", () => {
+        edit.selection.plugins = edit.selection.plugins.filter(item => item.id !== plugin.id);
+        if (levels.value) edit.selection.plugins.push({ id: plugin.id, level: levels.value as ShareLevel });
+        edit.plan = null; render();
+      });
+      plugins.append(field(`插件 ${plugin.name}`, levels));
+    }
+    edit.catalog.mcp.forEach((server, serverIndex) => {
+      const box = el("section", "twin-share-server"); box.append(el("h4", "", server.name)); section.append(box);
+      if (!server.available) { box.append(note(`${server.name}：无法读取工具，请检查连接与权限。`)); return; }
+      server.tools.forEach((tool, toolIndex) => {
+        const choices: Array<readonly [string, string]> = [["", "不共享"]];
+        if (tool.share === "read") choices.push(["read", "读"]);
+        if (tool.share === "write" && !tool.readOnly) { if (tool.level !== "high") choices.push(["write", "写"]); choices.push(["high", "高风险"]); }
+        const control = select(`twin-share-mcp-${serverIndex}-${toolIndex}`, choices, edit.selection.mcp.find(item => item.serverId === server.id)?.tools.find(item => item.name === tool.name)?.level ?? "");
+        control.addEventListener("change", () => {
+          let item = edit.selection.mcp.find(value => value.serverId === server.id);
+          if (!item) { item = { serverId: server.id, tools: [] }; edit.selection.mcp.push(item); }
+          item.tools = item.tools.filter(value => value.name !== tool.name);
+          if (control.value) item.tools.push({ name: tool.name, level: control.value as ShareLevel });
+          edit.selection.mcp = edit.selection.mcp.filter(value => value.tools.length);
+          edit.plan = null; render();
+        });
+        box.append(field(tool.name, control));
+      });
+    });
+    const preview = button("预览共享", () => void previewSharing(edit));
+    preview.disabled = busy || stale;
+    section.append(preview);
+    if (edit.plan) {
+      section.append(note("确认后以下能力可在本群使用："));
+      for (const line of edit.plan.preview) section.append(note(line));
+      const confirm = button("确认共享", () => void confirmSharing(edit));
+      confirm.disabled = busy || stale;
+      section.append(confirm);
     }
     return section;
   }
@@ -431,7 +695,7 @@ export function createTwinInstanceWorkbench(ctx: FeatureContext, twinId: string,
   function renderGroup(group: TwinGroupDraft): HTMLElement {
     const panel = el("section", "twin-group-editor");
     panel.append(el("h2", "", group.name), note(twinCopy.groupEnabledHelp));
-    const receive = check(`twin-group-${group.id}`, twinCopy.groupEnabled, group.enabled, value => { draft.editGroup(group.id, { enabled: value }); syncSaveBar(); });
+    const receive = check(`twin-group-${group.id}`, twinCopy.groupEnabled, group.enabled, value => { draft.editGroup(group.id, { enabled: value }); syncSaveBar(); syncDirtyMarkers(); });
     const role = select(`twin-role-${group.id}`, [["observe", twinCopy.replyObserve], ["mention", twinCopy.replyMention], ["keyword", twinCopy.replyKeyword]], roleOf(group));
     role.addEventListener("change", () => {
       const next = role.value as "observe" | "mention" | "keyword";
@@ -443,11 +707,11 @@ export function createTwinInstanceWorkbench(ctx: FeatureContext, twinId: string,
     const inherited = group.aliasOverride === null;
     const aliases = input(`twin-aliases-${group.id}`, (group.aliasOverride ?? draft.snapshot().config.defaultAliases).join(", "));
     aliases.disabled = inherited;
-    aliases.addEventListener("input", () => { draft.editGroup(group.id, { aliasOverride: aliases.value.split(/[,\s]+/u).filter(Boolean) }); syncSaveBar(); });
+    aliases.addEventListener("input", () => { draft.editGroup(group.id, { aliasOverride: aliases.value.split(/[,\s]+/u).filter(Boolean) }); syncSaveBar(); syncDirtyMarkers(); });
     const common = el("div", "twin-config-grid");
     common.append(field(twinCopy.groupEnabled, receive.querySelector("input") as HTMLInputElement), field(twinCopy.replyMode, role), field(twinCopy.sendMode, mode));
     if (roleOf(group) === "keyword") {
-      common.append(field(twinCopy.triggerNames, aliases));
+      common.append(field(twinCopy.triggerNames, aliases, twinCopy.triggerNamesHelp));
       const inherit = check(`twin-alias-inherit-${group.id}`, "继承默认触发名", inherited, value => {
         const current = draft.snapshot().groups.find(item => item.id === group.id)!;
         draft.editGroup(group.id, { aliasOverride: value ? null : (current.aliasOverride ?? draft.snapshot().config.defaultAliases) });
@@ -456,6 +720,7 @@ export function createTwinInstanceWorkbench(ctx: FeatureContext, twinId: string,
       common.append(field("触发名来源", inherit.querySelector("input") as HTMLInputElement));
     }
     panel.append(common);
+    appendFieldError(panel, "triggers:" + group.id, aliases);
     panel.append(note(twinCopy.shareScope));
     const advanced = el("details", "twin-advanced");
     advanced.append(el("summary", "", twinCopy.advanced), note(twinCopy.advancedHelp));
@@ -466,18 +731,28 @@ export function createTwinInstanceWorkbench(ctx: FeatureContext, twinId: string,
     const monitor = el("section", "twin-monitor-section");
     const monitorEnabled = check(`twin-monitor-enabled-${group.id}`, twinCopy.monitorEnabled, group.monitorEnabled, value => { draft.editGroup(group.id, { monitorEnabled: value }); render(); });
     const monitorAction = select(`twin-monitor-action-${group.id}`, [["owner", twinCopy.monitorOwner], ["group", twinCopy.monitorGroup], ["prompt", twinCopy.monitorPrompt]], group.monitorAction);
-    monitorAction.addEventListener("change", () => { draft.editGroup(group.id, { monitorAction: monitorAction.value as TwinGroupDraft["monitorAction"] }); syncSaveBar(); });
+    monitorAction.addEventListener("change", () => { draft.editGroup(group.id, { monitorAction: monitorAction.value as TwinGroupDraft["monitorAction"] }); syncSaveBar(); render(); });
     const instructions = el("textarea") as HTMLTextAreaElement;
     instructions.id = `twin-monitor-instructions-${group.id}`;
     instructions.maxLength = 4000; instructions.value = group.instructions;
-    instructions.addEventListener("input", () => { draft.editGroup(group.id, { instructions: instructions.value }); syncSaveBar(); });
-    monitor.append(el("h3", "", twinCopy.monitoring), note(twinCopy.monitorEnabledHelp), field(twinCopy.monitorEnabled, monitorEnabled.querySelector("input") as HTMLInputElement), field(twinCopy.monitorAction, monitorAction), field(twinCopy.monitorInstructions, instructions), note(twinCopy.monitorInstructionsHelp));
+    instructions.setAttribute("aria-label", twinCopy.monitorInstructions);
+    instructions.addEventListener("input", () => { draft.editGroup(group.id, { instructions: instructions.value }); syncSaveBar(); syncDirtyMarkers(); });
+    const actionHelp = { owner: twinCopy.monitorOwnerHelp, group: twinCopy.monitorGroupHelp, prompt: twinCopy.monitorPromptHelp }[group.monitorAction];
+    monitor.append(el("h3", "", twinCopy.monitoring), note(twinCopy.monitorEnabledHelp), field(twinCopy.monitorEnabled, monitorEnabled.querySelector("input") as HTMLInputElement), field(twinCopy.monitorAction, monitorAction), note(actionHelp), field(twinCopy.monitorInstructions, instructions), note(twinCopy.monitorInstructionsHelp));
+    appendFieldError(monitor, "monitor:" + group.id, instructions);
     panel.append(monitor);
+    const dirty = draft.dirtyGroups().some(item => item.id === group.id);
+    const discard = button(twinCopy.discardGroupAction, () => void discardGroup(group));
+    discard.id = `twin-discard-${group.id}`;
+    discard.disabled = !dirty;
+    panel.append(discard);
     return panel;
   }
 
   if (!draft.hasSuspended()) draft.clear(owner, twinId);
   draft.restoreSuspended();
+  if (initialTab === undefined) tab = draft.snapshot().activeTab;
+  if (selectedGroupId === null) selectedGroupId = draft.snapshot().selectedGroupId;
   if (draft.dirtyItems().length > 0) resumed = true;
   return {
     node,
@@ -487,6 +762,7 @@ export function createTwinInstanceWorkbench(ctx: FeatureContext, twinId: string,
     isDirty: () => draft.dirtyItems().length > 0,
     beforeLeave: async () => {
       if (!current()) return true;
+      if (agentNavigation) { agentNavigation = false; return true; }
       if (busy || saving) return false;
       if (draft.dirtyItems().length === 0) return true;
       return await ctx.dialogs.ask(twinCopy.leaveTitle, draft.leaveDescription(), [[ "stay", twinCopy.leaveStay ], ["leave", twinCopy.leaveDiscard]] as const, "stay") === "leave";

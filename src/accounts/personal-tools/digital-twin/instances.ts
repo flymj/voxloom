@@ -32,7 +32,7 @@ export class TwinInstances {
  legacyDefaultId(owner:string):string|null {this.owner(owner);return this.db.query<{twin_id:string},[string]>('SELECT twin_id FROM twin_legacy_defaults WHERE owner=?').get(owner)?.twin_id??null;}
  create(owner:string,input:{name:string;agentId:string;identity:TwinIdentity;defaultAliases:string[];additionalInstructions?:string}):TwinInstance {
   this.owner(owner);text(input.name);text(input.agentId);if(!input.identity || Object.keys(input.identity).sort().join(',')!=='generation,organizationId,ownerAccountId,subjectId' || input.identity.ownerAccountId!==owner)fail('INVALID_INPUT');text(input.identity.organizationId);text(input.identity.subjectId);integer(input.identity.generation,1);const names=aliases(input.defaultAliases),id=randomUUID(),additional=input.additionalInstructions??'';
-  if(additional.length>4000)fail('INVALID_INPUT');
+  if(typeof additional!=='string' || additional.length>4000)fail('INVALID_INPUT');
   return this.db.transaction(()=>{if(this.db.query<{n:number},[string]>('SELECT count(*) AS n FROM twin_instances WHERE owner=?').get(owner)!.n>=500)fail('CONFLICT');this.db.query('INSERT INTO twin_instances VALUES(?,?,?,?,?,0,1,?,NULL)').run(id,owner,input.name,input.agentId,JSON.stringify({ownerAccountId:owner,organizationId:input.identity.organizationId,subjectId:input.identity.subjectId,generation:input.identity.generation}),JSON.stringify(names));if(additional!=='')this.writeInstanceInstructions(id,additional,Date.now());return this.get(owner,id)!;}).immediate();
  }
  listGroups(owner:string,twinId:string):TwinInstanceGroup[] {
@@ -136,9 +136,22 @@ export class TwinInstances {
  }
  saveConfiguration(owner:string,twinId:string,expectedRevision:number,patch:{name?:string;agentId?:string;enabled?:boolean;defaultAliases?:string[];additionalInstructions?:string;groups:Array<{id:string;expectedRevision:number;enabled:boolean;replyMode:'approval'|'automatic';hostExecutionAuthorized:boolean;selfTriggerEnabled:boolean;aliasOverride:string[]|null;defaultReceiver:boolean;instructions:string;monitorEnabled:boolean;monitorAction:'owner'|'group'|'prompt'}>}):{instance:TwinInstance;groups:TwinInstanceGroup[]} {
   return this.db.transaction(()=>{
+   const before=this.get(owner,twinId);if(!before)fail('NOT_FOUND');
+   const aliasesBumped=patch.defaultAliases!==undefined
+     && JSON.stringify(normalizeTwinAliases(patch.defaultAliases))!==JSON.stringify(before.defaultAliases);
    const {groups:groupPatches,...instancePatch}=patch;
    const instance=this.update(owner,twinId,expectedRevision,instancePatch);
-   const groups=groupPatches.map(({id,expectedRevision,...groupPatch})=>this.updateGroupRouting(owner,twinId,id,expectedRevision,groupPatch));
+   const groups=groupPatches.map(({id,expectedRevision,...groupPatch})=>{
+    // A default-alias change advances every inherited binding once. Accept that
+    // single bump for an inherited patch issued from the same snapshot so the
+    // one atomic save cannot conflict with its own instance update.
+    let expected=expectedRevision;
+    if(aliasesBumped && groupPatch.aliasOverride===null){
+     const row=this.db.query<{revision:number},[string,string,string]>('SELECT revision FROM twin_groups WHERE owner=? AND twin_id=? AND id=?').get(owner,twinId,id);
+     if(row && row.revision===expectedRevision+1)expected=row.revision;
+    }
+    return this.updateGroupRouting(owner,twinId,id,expected,groupPatch);
+   });
    return {instance,groups};
   }).immediate();
  }

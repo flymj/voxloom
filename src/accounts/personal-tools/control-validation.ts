@@ -18,6 +18,8 @@ const ERRORS = {
   twin_dws_busy: { status: 409, message: "Personal digital twin DWS is running another operation." },
   twin_dws_authority_invalid: { status: 503, message: "Personal digital twin DWS authority is invalid." },
   twin_dws_command_failed: { status: 503, message: "Personal digital twin DWS probe command failed." },
+  /** The configuration committed, but the host could not refresh runtime state. */
+  twin_configuration_committed_unrefreshed: { status: 503, message: "Personal twin configuration committed but runtime convergence failed." },
   /** The Agent coordinates several enabled teams and the request named none (design 2026-10-10 §4.1). */
   team_selection_required: { status: 409, message: "The Agent coordinates several teams; choose one." },
   /** The named team (or the team lookup itself) cannot be used now; never downgraded to an ordinary task. */

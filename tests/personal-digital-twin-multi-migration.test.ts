@@ -33,6 +33,21 @@ test('schema36 to 37 adds disabled monitor defaults and one evaluation identity'
  } finally {rmSync(root,{recursive:true,force:true});}
 });
 
+test('schema37 upgrades to 38 through the trusted offline dispatcher',async()=>{
+ const {migratePersonalControlToCurrent}=await import('../src/accounts/personal-tools/control-store.ts');
+ const root=realpathSync(mkdtempSync(join(tmpdir(),'twin-37-38-')));
+ try {
+  mkdirSync(join(root,'control'),{mode:0o700});
+  const db=new Database(join(root,'control/personal-tools.sqlite'));db.exec(SCHEMA_V35);
+  db.transaction(()=>{migrateTwins35To36(db);migrateTwins36To37(db);}).immediate();
+  try {
+   runOfflineGateForTest(db,root,safe,()=>migratePersonalControlToCurrent(db));
+   expect(db.query('PRAGMA user_version').get()).toEqual({user_version:38});
+   expect(db.query("SELECT name FROM sqlite_master WHERE name='twin_instance_instructions'").get()).toEqual({name:'twin_instance_instructions'});
+  } finally {db.close();}
+ } finally {rmSync(root,{recursive:true,force:true});}
+});
+
 test('schema37 to38 adds empty twin instructions and preserves existing configuration',()=>{
  const f=monitorFixture();
  try {

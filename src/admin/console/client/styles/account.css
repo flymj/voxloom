@@ -231,6 +231,7 @@
   .digital-twin-page.twin-instance-workbench .twin-editor { min-height: 0; overflow: visible; }
   .twin-instance-workbench .twin-basic-settings, .twin-instance-workbench .twin-group-editor, .twin-instance-workbench .twin-telemetry, .twin-instance-workbench .twin-sharing, .twin-instance-workbench .twin-history { padding: 12px; }
   .twin-instance-workbench .twin-basic-settings > .field, .twin-instance-workbench .twin-agent-row > .field { grid-template-columns: minmax(0,1fr); }
+  .twin-instance-workbench .twin-toolbar h1 { white-space: normal; overflow-wrap: anywhere; }
   .twin-instance-workbench .twin-savebar { border-radius: 6px; padding: 10px 12px; }
   .twin-instance-workbench .twin-savebar #twin-save-button { margin-left: 0; width: 100%; }
 }

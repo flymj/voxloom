@@ -5,7 +5,8 @@ import { normalizeTwinAliases } from './aliases.ts';
 /** Runs under the offline gate's IMMEDIATE transaction. Existing authority bytes are untouched. */
 export function migrateTwins35To36(db: Database): void {
   const version = db.query<{user_version:number},[]>('PRAGMA user_version').get()?.user_version;
-  if (version === 36) return;
+  if (version === undefined) throw Error('twin_upgrade_invalid_schema');
+  if (version >= 36) return;
   if (version !== 35 || !db.inTransaction) throw Error('twin_upgrade_invalid_schema');
   if (db.query('SELECT 1 FROM twin_groups g LEFT JOIN twin_configs c ON c.owner=g.owner WHERE c.owner IS NULL LIMIT 1').get()) throw Error('twin_upgrade_orphan_group');
   db.exec(`
@@ -92,7 +93,7 @@ PRAGMA user_version=37;
 
 export function migrateTwins36To37(db: Database): void {
   const version = db.query<{user_version:number},[]>('PRAGMA user_version').get()!.user_version;
-  if (version === 37) return;
+  if (version >= 37) return;
   if (version !== 36 || !db.inTransaction) throw Error('twin_upgrade_invalid_schema');
   db.exec(TWIN_MONITOR_SCHEMA);
 }

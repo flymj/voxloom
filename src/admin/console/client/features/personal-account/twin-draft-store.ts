@@ -118,9 +118,11 @@ export function createTwinDraftStore() {
       state.baselineConfig = next.baselineConfig;
       state.baselineGroups = next.baselineGroups;
       if (!preserve) {
+        const selected = state.selectedGroupId && next.groups.some(group => group.id === state.selectedGroupId) ? state.selectedGroupId : next.selectedGroupId;
         state.config = next.config;
         state.groups = next.groups;
-        state.selectedGroupId = next.selectedGroupId;
+        state.selectedGroupId = selected;
+        state.activeTab = state.activeTab ?? next.activeTab;
       }
     },
     editName(value: string): void { state.config.name = value; state.epoch++; },
@@ -132,6 +134,12 @@ export function createTwinDraftStore() {
       const index = state.groups.findIndex(group => group.id === id);
       if (index < 0) throw Error("unknown twin group");
       state.groups[index] = { ...state.groups[index]!, ...patch };
+      state.epoch++;
+    },
+    revertGroup(id: string): void {
+      const index = state.groups.findIndex(group => group.id === id);
+      const baseline = state.baselineGroups.find(group => group.id === id);
+      if (index >= 0 && baseline) state.groups[index] = structuredClone(baseline);
       state.epoch++;
     },
     selectGroup(id: string): void { state.selectedGroupId = id; },
@@ -150,11 +158,22 @@ export function createTwinDraftStore() {
     dirtyItems(): string[] { return dirtyItemLabels(); },
     dirtyText(): string { const labels = dirtyItemLabels(); return labels.length === 0 ? twinCopy.noDirty : twinCopy.dirtySummary(labels); },
     applyAuthoritativeSave(saved: { instance: TwinConfigDraft; groups: TwinGroupDraft[] }): void {
-      state.config.revision = saved.instance.revision;
+      // The server canonicalizes (trims names, lowercases aliases). Adopt that
+      // saved value so a successful save cannot leave a phantom dirty item.
+      state.config = structuredClone(saved.instance);
       state.baselineConfig = structuredClone(saved.instance);
       const savedIds = new Set(saved.groups.map(group => group.id));
       state.baselineGroups = [...state.baselineGroups.filter(group => !savedIds.has(group.id)), ...structuredClone(saved.groups)];
       for (const group of saved.groups) {
+        const index = state.groups.findIndex(item => item.id === group.id);
+        if (index >= 0) state.groups[index] = structuredClone(group);
+      }
+    },
+    /** After a read-only conflict diagnosis, advance the CAS base while keeping
+     * every local value so the user's next explicit save can reapply. */
+    rebase(input: { revision?: number; groups?: ReadonlyArray<{ id: string; revision: number }> }): void {
+      if (input.revision !== undefined) state.config.revision = input.revision;
+      for (const group of input.groups ?? []) {
         const current = state.groups.find(item => item.id === group.id);
         if (current) current.revision = group.revision;
       }
