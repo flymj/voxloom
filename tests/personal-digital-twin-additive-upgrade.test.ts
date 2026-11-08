@@ -90,3 +90,17 @@ test('checked schema38 no-op finalizes every statement before returning',()=>{co
  }) as Database['prepare'];
  try{run()(f.db,f.dir,safe);expect(prepared).toBeGreaterThan(20);expect(live.size).toBe(0);}finally{f.db.prepare=prepare;}
 }finally{f.close();}});
+const legacyPluginOrphans="INSERT INTO plugin_references VALUES('run','retained','missing','1','digest'); INSERT INTO plugin_dependency_bindings VALUES('binding','missing','1','digest','{}'); INSERT INTO plugin_dependency_selections VALUES('missing','1','digest','binding',1)";
+test('additive upgrade preserves only known existing plugin-version foreign key gaps',()=>{const f=fixture();try{
+ f.db.exec(legacyPluginOrphans);const before=f.db.query('PRAGMA foreign_key_check').all();expect(before).toHaveLength(3);
+ run()(f.db,f.dir,safe);expect(f.db.query('PRAGMA foreign_key_check').all()).toEqual(before);expect(f.db.query('SELECT * FROM plugin_references').get()).toEqual({owner_kind:'run',owner_id:'retained',plugin_id:'missing',version:'1',digest:'digest'});
+}finally{f.close();}});
+for(const [name,sql] of [
+ ['new plugin-version gap',"INSERT INTO plugin_references VALUES('run','new','missing','1','digest')"],
+ ['changed existing gap rowid','UPDATE plugin_references SET rowid=rowid+100'],
+] as const)test(`additive upgrade rejects ${name} atomically`,()=>{const f=fixture();try{
+ f.db.exec(legacyPluginOrphans);const before=readFileSync(join(f.dir,'db.sqlite'));expect(()=>run()(f.db,f.dir,safe,db=>db.exec(sql))).toThrow();expect(readFileSync(join(f.dir,'db.sqlite'))).toEqual(before);
+}finally{f.close();}});
+test('preexisting foreign key gaps outside the three plugin-version edges still reject',()=>{const f=fixture();try{
+ f.db.exec("INSERT INTO plugin_dependency_selections VALUES('missing','1','digest','missing-binding',1)");const before=readFileSync(join(f.dir,'db.sqlite'));expect(()=>run()(f.db,f.dir,safe)).toThrow();expect(readFileSync(join(f.dir,'db.sqlite'))).toEqual(before);
+}finally{f.close();}});
