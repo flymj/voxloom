@@ -57,7 +57,7 @@
 - Test: `tests/personal-runtime-quarantine-producer.test.ts`
 - Test: `tests/console-client/twin-instances.test.ts`
 
-- [ ] **Step 1: Write failing migration and instance-instruction tests**
+- [x] **Step 1: Write failing migration and instance-instruction tests**
 
 Add this test to `tests/personal-digital-twin-multi-migration.test.ts`, using the existing schema37 fixture helpers:
 
@@ -120,7 +120,7 @@ test("schema38 empty instance instructions preserve a permanent receipt", () => 
 });
 ```
 
-- [ ] **Step 2: Run the tests and verify the expected failures**
+- [x] **Step 2: Run the tests and verify the expected failures**
 
 Run:
 
@@ -130,7 +130,7 @@ bun test tests/personal-digital-twin-multi-migration.test.ts tests/personal-digi
 
 Expected: FAIL because `migrateTwins37To38`, `additionalInstructions`, and the create DTO field do not exist.
 
-- [ ] **Step 3: Implement schema38 and instance instruction persistence**
+- [x] **Step 3: Implement schema38 and instance instruction persistence**
 
 Add to `multi-migration.ts`:
 
@@ -236,7 +236,7 @@ rg 'user_version.?[:=]?.?37|targetVersion.?[:=]?.?37|version.?[:=]?.?37|reaches3
 
 No current production target may remain37 after this task; intentional source-version fixtures must be identifiable by test name.
 
-- [ ] **Step 4: Run migration, service, quarantine, and Console DTO tests**
+- [x] **Step 4: Run migration, service, quarantine, and Console DTO tests**
 
 Run the Step 2 command plus:
 
@@ -246,7 +246,7 @@ bun test tests/personal-runtime-quarantine-validation.test.ts tests/personal-run
 
 Expected: all listed tests PASS, including empty legacy instructions and valid schema38 receipts.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/accounts/personal-tools/digital-twin/multi-migration.ts src/accounts/personal-tools/control-store.ts src/accounts/personal-tools/digital-twin/offline-upgrade-gate.ts src/accounts/personal-tools/digital-twin/runtime-quarantine-producer.ts src/accounts/personal-tools/digital-twin/runtime-quarantine-validation.ts src/accounts/personal-tools/digital-twin/instances.ts src/accounts/personal-tools/digital-twin/instance-http.ts src/accounts/personal-tools/digital-twin/instance-service.ts src/admin/console/client/features/personal-account/twin-instance-contract.ts tests/personal-digital-twin-multi-migration.test.ts tests/personal-digital-twin-instance-service.test.ts tests/personal-runtime-quarantine-producer.test.ts tests/console-client/twin-instances.test.ts
@@ -264,7 +264,7 @@ git commit -m "feat(twin): persist instance instructions in schema38"
 - Test: `tests/personal-agent-run.test.ts`
 - Test: `tests/personal-digital-twin-monitor-integration.test.ts`
 
-- [ ] **Step 1: Write failing trusted-capture and instruction-order tests**
+- [x] **Step 1: Write failing trusted-capture and instruction-order tests**
 
 Add an admission test that creates an instance with `additionalInstructions`, admits a normal alias claim, and asserts:
 
@@ -316,7 +316,7 @@ test("twin additional instructions follow base instructions without changing pol
 
 The existing `fixture` supplies the real registry Agent and `buildPersonalAgentRun` is already imported by this test file. The assertion stays about order and unchanged model/policy, not a snapshot of unrelated host guidance.
 
-- [ ] **Step 2: Run the tests and verify missing capture fails**
+- [x] **Step 2: Run the tests and verify missing capture fails**
 
 Run:
 
@@ -326,7 +326,7 @@ bun test tests/personal-agent-run.test.ts tests/personal-digital-twin-monitor-in
 
 Expected: FAIL because `additionalInstructions` is absent from the admitted source and run instructions.
 
-- [ ] **Step 3: Freeze instructions at admission and append them at run creation**
+- [x] **Step 3: Freeze instructions at admission and append them at run creation**
 
 Add to `PersonalRequestSource.digitalTwin` in `model.ts`:
 
@@ -368,11 +368,11 @@ Append it immediately after the existing digital-twin host note and before deliv
 
 Do not add it to `buildTwinBatchInput` or the lightweight monitor evaluator. Group monitoring instructions remain the only monitor-specific prompt.
 
-- [ ] **Step 4: Run execution and monitoring compatibility tests**
+- [x] **Step 4: Run execution and monitoring compatibility tests**
 
 Run the Step 2 command. Expected: all tests PASS, including unchanged monitor behavior and no policy/model changes.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/accounts/personal-tools/model.ts src/accounts/personal-tools/service.ts src/accounts/personal-tools/agent-run.ts tests/personal-agent-run.test.ts tests/personal-digital-twin-monitor-integration.test.ts
@@ -392,7 +392,7 @@ git commit -m "feat(twin): freeze instance instructions into task execution"
 - Test: `tests/personal-digital-twin-instance-http.test.ts`
 - Test: `tests/personal-digital-twin-multi-migration.test.ts`
 
-- [ ] **Step 1: Write failing atomic-save and rollback tests**
+- [x] **Step 1: Write failing atomic-save and rollback tests**
 
 Add a real service test with one instance and two groups:
 
@@ -435,7 +435,7 @@ test("one configuration save commits twin and groups once and rolls back every w
 
 Add HTTP tests proving `PUT /:id/configuration` is the only batch route, rejects unknown fields and duplicate group ids, and returns `{instance,groups}` with no group-save side effect.
 
-- [ ] **Step 2: Run service and HTTP tests and verify missing API failures**
+- [x] **Step 2: Run service and HTTP tests and verify missing API failures**
 
 Run:
 
@@ -445,7 +445,7 @@ bun test tests/personal-digital-twin-instance-service.test.ts tests/personal-dig
 
 Expected: FAIL because `saveConfiguration` and the route do not exist.
 
-- [ ] **Step 3: Implement one transaction and one reconfiguration**
+- [x] **Step 3: Implement one transaction and one reconfiguration**
 
 Add validated DTOs in `instance-http.ts`:
 
@@ -533,7 +533,7 @@ async saveConfiguration(owner: string, id: string, input: TwinInstanceConfigurat
 
 Extend the `Store` pick type with `saveConfiguration`. In `instance-host.ts`, if the resulting instance is enabled, preflight every resulting enabled group before calling the service; preserve existing disable-only behavior. Call `instanceChanged` only through the service's single `changed(saved.instance)` path so the post-save revision check sees the new revision.
 
-- [ ] **Step 4: Run atomicity, route, and migration tests**
+- [x] **Step 4: Run atomicity, route, and migration tests**
 
 Run:
 
@@ -543,7 +543,7 @@ bun test tests/personal-digital-twin-instance-service.test.ts tests/personal-dig
 
 Expected: all tests PASS, including one `instanceChanged`, full rollback, and strict DTO rejection.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/accounts/personal-tools/digital-twin/instances.ts src/accounts/personal-tools/digital-twin/instance-http.ts src/accounts/personal-tools/digital-twin/instance-service.ts src/accounts/personal-tools/digital-twin/instance-host.ts tests/personal-digital-twin-instance-service.test.ts tests/personal-digital-twin-instance-http.test.ts tests/personal-digital-twin-multi-migration.test.ts
@@ -560,7 +560,7 @@ git commit -m "feat(twin): save runtime configuration atomically"
 - Test: `tests/console-client/twin-draft-store.test.ts`
 - Test: `tests/console-client/twin-copy.test.ts`
 
-- [ ] **Step 1: Write failing copy and draft-restoration tests**
+- [x] **Step 1: Write failing copy and draft-restoration tests**
 
 Create `tests/console-client/twin-copy.test.ts`:
 
@@ -616,7 +616,7 @@ test("Agent navigation restores exact twin and group drafts with itemized leave 
 });
 ```
 
-- [ ] **Step 2: Run the new tests and verify module failures**
+- [x] **Step 2: Run the new tests and verify module failures**
 
 Run:
 
@@ -626,7 +626,7 @@ bun test tests/console-client/twin-copy.test.ts tests/console-client/twin-draft-
 
 Expected: FAIL because both modules are missing.
 
-- [ ] **Step 3: Implement the copy deck and pure draft store**
+- [x] **Step 3: Implement the copy deck and pure draft store**
 
 Create `twin-copy.ts` with at least these exact exported strings; the implementation may group them into nested objects only if tests and call sites use the same keys:
 
@@ -820,11 +820,11 @@ export function createTwinDraftStore() {
 
 `applyAuthoritativeSave` changes only baselines; current values remain intact, so an edit made while the request is in flight stays dirty. `dirtyGroups()` is computed by comparison rather than a mutable dirty flag. Store owner, twinId, selected group/tab, server revisions, and epoch in memory only.
 
-- [ ] **Step 4: Run copy and store tests**
+- [x] **Step 4: Run copy and store tests**
 
 Run the Step 2 command. Expected: all tests PASS, including exact dirty labels and restored Agent selection.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/admin/console/client/features/personal-account/twin-copy.ts src/admin/console/client/features/personal-account/twin-draft-store.ts tests/console-client/twin-copy.test.ts tests/console-client/twin-draft-store.test.ts
@@ -844,7 +844,7 @@ git commit -m "feat(console): add twin copy deck and draft store"
 - Test: `tests/console-client/digital-twin.test.ts`
 - Test: `tests/console-client/twin-instances.test.ts`
 
-- [ ] **Step 1: Write failing basic-workbench and Agent-navigation tests**
+- [x] **Step 1: Write failing basic-workbench and Agent-navigation tests**
 
 Add this real `featureHarness` wrapper to `tests/console-client/digital-twin.test.ts`, then replace the old nested-editor tests. Import `ApiError` from `../../src/admin/console/client/core/errors.ts` for the two request-failure branches:
 
@@ -919,7 +919,7 @@ test("an unavailable bound Agent keeps other drafts and offers a replacement", a
 
 Add a create-form test proving `additionalInstructions` is included in the POST body and the form uses **“创建分身”**, not an ambiguous save label.
 
-- [ ] **Step 2: Run Console tests and verify old behavior fails**
+- [x] **Step 2: Run Console tests and verify old behavior fails**
 
 Run:
 
@@ -929,7 +929,7 @@ bun test tests/console-client/digital-twin.test.ts tests/console-client/twin-ins
 
 Expected: FAIL because the nested Agent editor and old labels remain.
 
-- [ ] **Step 3: Implement the basic workbench and Agent navigation**
+- [x] **Step 3: Implement the basic workbench and Agent navigation**
 
 Create `twin-runtime-editor.ts` with a focused API:
 
@@ -987,7 +987,7 @@ Update `twin-instances.ts` so new-twin form fields are name, Agent, default alia
 
 Add CSS for `.twin-runtime-editor`, `.twin-basic-settings`, `.twin-savebar`, and a single-column narrow breakpoint. Use local styles only.
 
-- [ ] **Step 4: Run basic workbench tests and regenerate the Console bundle**
+- [x] **Step 4: Run basic workbench tests and regenerate the Console bundle**
 
 Run:
 
@@ -999,7 +999,7 @@ bun run console:check
 
 Expected: tests PASS and generated bundle is current.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/admin/console/client/features/personal-account/digital-twin.ts src/admin/console/client/features/personal-account/twin-instances.ts src/admin/console/client/features/personal-account/twin-instance-contract.ts src/admin/console/client/features/personal-account/twin-runtime-editor.ts src/admin/console/client/styles/account.css src/admin/console/generated.ts tests/console-client/digital-twin.test.ts tests/console-client/twin-instances.test.ts
@@ -1019,7 +1019,7 @@ git commit -m "feat(console): unify basic twin editing and Agent navigation"
 - Test: `tests/console-client/digital-twin.test.ts`
 - Test: `tests/console-client/twin-instances.test.ts`
 
-- [ ] **Step 1: Write failing multi-group save and itemized-leave tests**
+- [x] **Step 1: Write failing multi-group save and itemized-leave tests**
 
 Add this DOM scenario:
 
@@ -1050,7 +1050,7 @@ test("one click saves twin and all dirty groups and leaving names every changed 
 
 Add an atomic conflict test proving the UI preserves all drafts and does not issue individual `PATCH /config` or `PATCH /groups/:id` requests.
 
-- [ ] **Step 2: Run Console tests and verify missing unified save fails**
+- [x] **Step 2: Run Console tests and verify missing unified save fails**
 
 Run:
 
@@ -1060,7 +1060,7 @@ bun test tests/console-client/digital-twin.test.ts tests/console-client/twin-ins
 
 Expected: FAIL because current code issues separate saves and generic leave text.
 
-- [ ] **Step 3: Implement the group editor and one save action**
+- [x] **Step 3: Implement the group editor and one save action**
 
 Extend `twin-runtime-editor.ts` to render the selected group's common fields and collapsed advanced section. Use the approved strings from `twinCopy`:
 
@@ -1109,7 +1109,7 @@ Remove every per-group save button. `beforeLeave` calls `options.draft.leaveDesc
 
 Add the sticky save bar and narrow-screen CSS. The advanced `<details>` starts closed and does not clear dirty state when toggled.
 
-- [ ] **Step 4: Run multi-group and conflict tests, then rebuild**
+- [x] **Step 4: Run multi-group and conflict tests, then rebuild**
 
 Run:
 
@@ -1122,7 +1122,7 @@ bun run typecheck:console
 
 Expected: one PUT for all dirty groups, itemized leave text, no old save labels, and clean type/bundle checks.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/admin/console/client/features/personal-account/twin-runtime-editor.ts src/admin/console/client/features/personal-account/digital-twin.ts src/admin/console/client/features/personal-account/twin-copy.ts src/admin/console/client/styles/account.css src/admin/console/generated.ts tests/console-client/digital-twin.test.ts tests/console-client/twin-instances.test.ts
@@ -1141,7 +1141,7 @@ git commit -m "feat(console): save twin and group drafts together"
 - Test: `tests/console-client/twin-instances.test.ts`
 - Test: `tests/console-client/twin-copy.test.ts`
 
-- [ ] **Step 1: Add the full exception-copy matrix**
+- [x] **Step 1: Add the full exception-copy matrix**
 
 Table-drive Console tests for every condition below. Each test uses the actual UI path, not just a constant lookup:
 
@@ -1181,7 +1181,7 @@ for (const item of cases) test(item.name, async () => {
 
 Add separate exact assertions for alias conflict, group revision conflict, identity/resource changes, no Agents, Agent-list read failure, archived state, discard-create, and discard-one-group, using the approved specification strings verbatim.
 
-- [ ] **Step 2: Run the matrix and identify missing or generic messages**
+- [x] **Step 2: Run the matrix and identify missing or generic messages**
 
 Run:
 
@@ -1191,7 +1191,7 @@ bun test tests/console-client/digital-twin.test.ts tests/console-client/twin-ins
 
 Expected: FAIL on any generic Agent error, missing field-level text, or lost draft. Do not weaken an assertion to match old text.
 
-- [ ] **Step 3: Implement field-level and post-commit exception presentation**
+- [x] **Step 3: Implement field-level and post-commit exception presentation**
 
 Map server failures to field-scoped messages before showing the page summary. Preserve the atomic-save meaning:
 
@@ -1203,7 +1203,7 @@ Map server failures to field-scoped messages before showing the page summary. Pr
 
 Use `ApiError.status/code` only to select the approved message; do not expose raw credentials, base URLs, SQL, or internal stack traces.
 
-- [ ] **Step 4: Run the full task-related verification and local browser acceptance**
+- [x] **Step 4: Run the full task-related verification and local browser acceptance**
 
 Run:
 
@@ -1225,7 +1225,7 @@ Using the existing local test account and mock APIs, verify in a real browser at
 6. Confirm advanced controls start collapsed and the sticky save bar does not overflow.
 7. Verify no production group is enabled and no real message/model request occurs.
 
-- [ ] **Step 5: Run independent review, compile smoke, and commit final fixes**
+- [x] **Step 5: Run independent review, compile smoke, and commit final fixes**
 
 Perform two read-only reviews of the actual diff against `a6812967`: one for API/authority/atomicity/instruction composition, one for Console behavior/copy/draft lifecycle. Require reviewers to inspect real code and tests rather than trust summaries. Add a failing regression test for every confirmed finding, fix it, and rerun the affected suite.
 
