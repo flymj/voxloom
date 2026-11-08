@@ -5,15 +5,18 @@ import { instanceAliases, instanceView, twinInstancesBase, type TwinInstanceView
 import { sharedTwinDraftStore, type TwinGroupDraft } from "./twin-draft-store.ts";
 import { twinCopy } from "./twin-copy.ts";
 import { ApiError } from "../../core/errors.ts";
+import { createKbPicker, parseVisibleKbs, type VisibleKb } from "../../ui/kb-picker.ts";
 
 type ShareLevel = "read" | "write" | "high";
-interface ShareSelection { skills: string[]; plugins: Array<{ id: string; level: ShareLevel }>; mcp: Array<{ serverId: string; tools: Array<{ name: string; level: ShareLevel }> }> }
+interface ShareSelection { skills: string[]; plugins: Array<{ id: string; level: ShareLevel }>; mcp: Array<{ serverId: string; tools: Array<{ name: string; level: ShareLevel }> }>; knowledge: string[] }
 interface ShareCatalog {
   skills: Array<{ name: string; level: ShareLevel }>;
   plugins: Array<{ id: string; name: string }>;
   mcp: Array<{ id: string; name: string; available: boolean; tools: Array<{ name: string; level: ShareLevel; share: "read" | "write"; readOnly: boolean }> }>;
+  knowledge: string[];
+  platformKnowledge: Array<{ id: string; name: string }>;
 }
-interface ShareEdit { groupId: string; revision: number; selection: ShareSelection; catalog: ShareCatalog; plan: { token: string; preview: string[] } | null }
+interface ShareEdit { groupId: string; revision: number; selection: ShareSelection; catalog: ShareCatalog; kbs: VisibleKb[]; plan: { token: string; preview: string[] } | null }
 interface GroupView {
   id: string;
   twinId: string;
@@ -57,6 +60,7 @@ function groupsOf(value: unknown, twinId: string): GroupView[] {
           if (!Array.isArray(server.tools)) throw Error("invalid tools");
           return { serverId: text(server.serverId, 128), tools: server.tools.map(tool => { const item = record(tool); return { name: text(item.name, 256), level: oneOf(item.level, ["read", "write", "high"] as const) }; }) };
         }),
+        knowledge: share.knowledge === undefined ? [] : Array.isArray(share.knowledge) ? share.knowledge.map(value => text(value, 512)) : (() => { throw Error("invalid knowledge"); })(),
       },
     };
   });
@@ -68,6 +72,8 @@ function catalogOf(value: unknown): ShareCatalog {
   return {
     skills: row.skills.map(item => { const skill = record(item); return { name: text(skill.name, 128), level: oneOf(skill.level, ["read", "write", "high"] as const) }; }),
     plugins: row.plugins.map(item => { const plugin = record(item); return { id: text(plugin.id, 128), name: text(plugin.name, 256) }; }),
+    knowledge: row.knowledge === undefined ? [] : Array.isArray(row.knowledge) ? row.knowledge.map(item => text(item, 512)) : (() => { throw Error("invalid knowledge"); })(),
+    platformKnowledge: row.platformKnowledge === undefined ? [] : Array.isArray(row.platformKnowledge) ? row.platformKnowledge.map(item => { const kb = record(item); return { id: text(kb.id, 512), name: text(kb.name, 512) }; }) : (() => { throw Error("invalid platform knowledge"); })(),
     mcp: row.mcp.map(item => {
       const server = record(item);
       if (!Array.isArray(server.tools) || server.tools.length > 256) throw Error("invalid tools");
@@ -600,9 +606,15 @@ export function createTwinInstanceWorkbench(ctx: FeatureContext, twinId: string,
     busy = true; render();
     try {
       const catalog = catalogOf(await ctx.request(base + "/resources"));
+      let visible: VisibleKb[] = [];
+      try { visible = parseVisibleKbs(await ctx.request("/knowledge/visible")) ?? []; } catch { /* knowledge catalogs are optional */ }
+      const platform = catalog.platformKnowledge.map(kb => ({ ref: `p:platform/${kb.id}`, source: "provisioned" as const, sourceId: "p:platform", label: "平台", kbId: kb.id, name: kb.name, queryable: true, docs: 0 }));
+      const allowed = new Set(catalog.knowledge);
+      const platformAllowed = platform.filter(kb => allowed.has(kb.ref));
+      const kbs = [...platformAllowed, ...visible.filter(kb => allowed.has(kb.ref) && !platformAllowed.some(item => item.ref === kb.ref))];
       const currentGroup = groups.find(item => item.id === group.id);
       if (!current() || !currentGroup) throw Error("missing group");
-      shareEdit = { groupId: group.id, revision: currentGroup.revision, selection: structuredClone(currentGroup.share), catalog, plan: null };
+      shareEdit = { groupId: group.id, revision: currentGroup.revision, selection: structuredClone(currentGroup.share), catalog, kbs, plan: null };
     } catch (error) { if (current()) message.textContent = shareFailure(error, group); }
     finally { busy = false; if (current()) render(); }
   }
@@ -633,7 +645,7 @@ export function createTwinInstanceWorkbench(ctx: FeatureContext, twinId: string,
     section.append(el("h2", "", "共享能力"));
     if (!group) { section.append(note("请先选择一个会话群。")); return section; }
     const currentGroup = groups.find(item => item.id === group.id);
-    section.append(note(currentGroup ? `已共享 ${currentGroup.share.skills.length} 个技能、${currentGroup.share.plugins.length} 个插件、${currentGroup.share.mcp.length} 个 MCP 服务` : "共享能力状态未读取。"), note(twinCopy.shareScope));
+    section.append(note(currentGroup ? `已共享 ${currentGroup.share.skills.length} 个技能、${currentGroup.share.plugins.length} 个插件、${currentGroup.share.mcp.length} 个 MCP 服务、${currentGroup.share.knowledge.length} 个知识库` : "共享能力状态未读取。"), note(twinCopy.shareScope));
     const configure = button("配置共享资源", () => void openSharing(group));
     configure.disabled = busy;
     section.append(configure);
@@ -658,6 +670,14 @@ export function createTwinInstanceWorkbench(ctx: FeatureContext, twinId: string,
         edit.plan = null; render();
       });
       plugins.append(field(`插件 ${plugin.name}`, levels));
+    }
+    const knowledgeSection = el("div", "twin-share-knowledge");
+    section.append(knowledgeSection);
+    if (edit.catalog.knowledge.length === 0) knowledgeSection.append(note("该 Agent 尚未绑定知识库；请先在 Agent 配置中添加，再回到这里选择。"));
+    else {
+      knowledgeSection.append(note("本群可用的 Agent 知识库（只读）。启用后，群成员可以通过分身看到这些知识库的回答。"));
+      knowledgeSection.append(createKbPicker(edit.kbs, edit.selection.knowledge, refs => { edit.selection.knowledge = refs; edit.plan = null; render(); }).node);
+      if (edit.kbs.length < edit.catalog.knowledge.length) knowledgeSection.append(note(`有 ${edit.catalog.knowledge.length - edit.kbs.length} 个绑定知识库当前列不出来（可能已撤销或未授权），不会自动扩大。`));
     }
     edit.catalog.mcp.forEach((server, serverIndex) => {
       const box = el("section", "twin-share-server"); box.append(el("h4", "", server.name)); section.append(box);
@@ -763,9 +783,12 @@ export function createTwinInstanceWorkbench(ctx: FeatureContext, twinId: string,
     instructions.id = `twin-monitor-instructions-${group.id}`;
     instructions.maxLength = 4000; instructions.value = group.instructions;
     instructions.setAttribute("aria-label", twinCopy.monitorInstructions);
-    instructions.addEventListener("input", () => { draft.editGroup(group.id, { instructions: instructions.value }); syncSaveBar(); syncDirtyMarkers(); });
+    const count = el("span", "twin-instructions-count", `${group.instructions.length}/4000`);
+    instructions.addEventListener("input", () => { draft.editGroup(group.id, { instructions: instructions.value }); count.textContent = `${instructions.value.length}/4000`; syncSaveBar(); syncDirtyMarkers(); });
+    const fill = button("插入提醒模板", () => { instructions.value = twinCopy.groupInstructionsTemplate; draft.editGroup(group.id, { instructions: instructions.value }); count.textContent = `${instructions.value.length}/4000`; syncSaveBar(); syncDirtyMarkers(); });
+    const meta = el("div", "twin-instructions-meta"); meta.append(count, fill);
     const actionHelp = { owner: twinCopy.monitorOwnerHelp, group: twinCopy.monitorGroupHelp, prompt: twinCopy.monitorPromptHelp }[group.monitorAction];
-    monitor.append(el("h3", "", twinCopy.monitoring), note(twinCopy.monitorEnabledHelp), field(twinCopy.monitorEnabled, monitorEnabled.querySelector("input") as HTMLInputElement), field(twinCopy.monitorAction, monitorAction), note(actionHelp), field(twinCopy.monitorInstructions, instructions), note(twinCopy.monitorInstructionsHelp));
+    monitor.append(el("h3", "", twinCopy.monitoring), note(twinCopy.monitorEnabledHelp), field(twinCopy.monitorEnabled, monitorEnabled.querySelector("input") as HTMLInputElement), field(twinCopy.monitorAction, monitorAction), note(actionHelp), field(twinCopy.monitorInstructions, instructions), meta, note(twinCopy.monitorInstructionsHelp));
     appendFieldError(monitor, "monitor:" + group.id, instructions);
     panel.append(monitor);
     const dirty = draft.dirtyGroups().some(item => item.id === group.id);

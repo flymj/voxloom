@@ -57,7 +57,7 @@ test('host retry rejects a same-owner evaluation from another twin without mutat
  const path=realpathSync(mkdtempSync(join(tmpdir(),'twin-host-retry-scope-'))),owner='11111111-1111-4111-8111-111111111111';
  const identity={ownerAccountId:owner,organizationId:'org',subjectId:'person',generation:1},control=PersonalControlStore.open(path,{isUserEnabled:()=>true});
  const agents={list:()=>[{ownerAccountId:owner,agentId:'agent',revision:1,kind:'local'}]};
- const host=new TwinHost(control,{twinAdmissionPort:()=>({admit:async()=>{throw Error('unused');},cancel:async()=>{},result:async()=>({status:'running',text:null})})},agents,undefined,{complete:async()=>'{"decision":"ignore","reason":"ordinary"}'});
+ const host=new TwinHost(control,{twinAdmissionPort:()=>({admit:async()=>{throw Error('unused');},cancel:async()=>{},result:async()=>({status:'running',text:null})})},agents,undefined,[],{complete:async()=>'{"decision":"ignore","reason":"ordinary"}'});
  const original=ManagedTwinDwsPort.prototype.listen;
  try{
   installBuiltinFixture(control,owner,'dws');const claim=control.claimProvider(owner,'dws','auth'),attempt=randomUUID(),candidate=control.beginCandidate(claim,attempt);control.activateCandidate(claim,attempt,candidate.generation,{subjectId:'person',organizationId:'org',displayName:'Owner'},[{id:'dws',ready:true,reason:null}]);control.releaseClaim(claim);
@@ -81,7 +81,7 @@ test('monitor handoff observes new messages while the previous evaluation is sto
  let oldEvaluationId='',newEvaluationId='',oldCalls=0,newCalls=0,releaseOld!:()=>void,oldStarted!:()=>void,emitNew!:()=>void;
  const oldGate=new Promise<void>(resolve=>{releaseOld=resolve;}),started=new Promise<void>(resolve=>{oldStarted=resolve;}),newGate=new Promise<void>(resolve=>{emitNew=resolve;});
  const facade={twinAdmissionPort:()=>({admit:async()=>{throw Error('unused');},cancel:async()=>{},result:async()=>({status:'running' as const,text:null})}),twinMonitorModel:()=>({agentId:'agent',modelId:'fixture.model',agentRevision:1})};
- const host=new TwinHost(control,facade,agents,undefined,{complete:async input=>{
+ const host=new TwinHost(control,facade,agents,undefined,[],{complete:async input=>{
   if(input.requestId===oldEvaluationId&&oldCalls++===0){oldStarted();await oldGate;}
   if(input.requestId===newEvaluationId)newCalls++;
   return '{"decision":"ignore","reason":"ordinary"}';

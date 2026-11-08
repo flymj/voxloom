@@ -74,6 +74,7 @@ export const twinCopy = {
   addGroupAdded: (name: string) => `已添加会话群「${name}」。`,
   addGroupIncomplete: "群列表未完整读取，请更换关键词重试。",
   shareConfirmed: "共享能力已确认。",
+  groupInstructionsTemplate: "若 group.replyMode=approval，在最终答案前调用 agent_self.send_owner_message：[待审批] 群：<group.name>；触发消息：<发送人>「<摘要>」；我的回复：<摘要>；处理：Console → 数字分身 → 待审批回复。若 group.replyMode=automatic，不为普通结果额外私信。观察/不回复群的任务最终只输出 NO_REPLY；@本人、任务失败、事故/线上/回滚/发布/审批 等关键词必提醒，其余自行判断，宁少勿滥。",
   additionalTooLong: "分身追加指令最多 4000 个字符，请精简后再保存。",
   triggerRequired: "请填写至少一个触发名，或把回复方式改为“仅真实 @ 时回复”。",
   aliasConflict: (alias: string, twin: string) => `触发名“${alias}”已被同群的分身“${twin}”使用，未保存任何修改。请更换触发名。`,
