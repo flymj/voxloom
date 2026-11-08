@@ -7,6 +7,7 @@ import { parseTextGuards } from "../domain.ts";
 import { pluginSupportParamsSchema, pluginSupportResultSchema, pluginPrepareParamsSchema, pluginPrepareResultSchema, pluginCommandResultSchema, type PluginRunSnapshot } from "./plugin-contract.ts";
 import { pluginDispatchParamsSchema } from "./link-server.ts";
 import { MAX_FRAME_BYTES } from "./link-protocol.ts";
+import type { FollowupRoute } from "../runtime/conversation-followups.ts";
 import { createSkillCache, SkillFetchError, type SkillCache, type SkillScopeWire } from "./skill-fetch.ts";
 import { materializePluginCliBin } from "./native-cli-process.ts";
 /**
@@ -722,6 +723,23 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
             }
           },
           onOutput: async (event) => { await events.send(projectOutputEvent(event)); },
+          onFollowupRouted: async (route: FollowupRoute) => {
+            for (let attempt = 0; ; attempt++) {
+              try {
+                if (channel === null || channel.isClosed) throw new LinkError("link_closed");
+                await channel.call(PARENT_METHODS.followupRouted, { runRef: record.runRef, route }, { result: linkSchemas.empty, deadlineAt: Date.now() + 2_000 });
+                return;
+              } catch (error) {
+                if (attempt >= 3 || record.cancelled) {
+                  // Receipt delivery is a projection, not execution truth.
+                  // The parent's durable ledger can poll Runtime after reconnect.
+                  process.stderr.write("agent-executor: followup_receipt_delivery_unconfirmed\n");
+                  return;
+                }
+                await Bun.sleep(50 * (2 ** attempt));
+              }
+            }
+          },
           onEvent: (event) => { record.tracer.event(event); void events.send(projectRunEnvelope(event)); },
         });
         executionStarted = true;
@@ -817,6 +835,53 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       const codes = [...EXECUTOR_HANDLER_CODES];
       created.register(EXECUTOR_METHODS.eventSupport, {
         params: linkSchemas.empty, result: linkSchemas.eventSupport, codes: [], handler: () => ({ supported: true as const }),
+      });
+      created.register(EXECUTOR_METHODS.followupSupport, {
+        params: linkSchemas.empty, result: linkSchemas.followupSupport, codes: [],
+        handler: async () => ({ supported: (await runtimeFor()).conversationFollowupsSupported }),
+      });
+      created.register(EXECUTOR_METHODS.recoverFollowup, {
+        params: linkSchemas.followupRecoveryParams, result: linkSchemas.followupReceipt, codes,
+        async handler(p) {
+          // Only the authenticated parent owns this endpoint; no capability
+          // exposes it to model tools. The parent verifies durable task/root
+          // ownership. Runtime performs a read-only immutable source lookup,
+          // even when this process no longer retains the original RunRecord.
+          return (await runtimeFor()).recoverFollowup(p.runtimeRunId, p.followup);
+        },
+      });
+      created.register(EXECUTOR_METHODS.classifyRetainedFollowup, {
+        params: linkSchemas.followupRecoveryParams, result: linkSchemas.followupReceipt, codes,
+        async handler(p) {
+          const runtime = await runtimeFor();
+          if (!runtime.conversationFollowupsSupported) return { status: "unsupported" as const, followupId: p.followup.id };
+          return { status: "accepted" as const, followupId: p.followup.id,
+            route: await runtime.classifyRetainedFollowup(p.runtimeRunId, p.followup) };
+        },
+      });
+      created.register(EXECUTOR_METHODS.steer, {
+        params: linkSchemas.followupParams, result: linkSchemas.followupReceipt, codes,
+        async handler(p) {
+          const record = find(p.runRef);
+          // Closed/cancelled runs can still own an already-consumed source.
+          // Runtime checks its immutable receipt before rejecting a new input.
+          if (record.runtimeRunId === null) return { status: "deferred" as const, followupId: p.followup.id };
+          return (await runtimeFor()).steerRun(record.runtimeRunId, p.followup);
+        },
+      });
+      created.register(EXECUTOR_METHODS.classifyFollowup, {
+        params: linkSchemas.followupParams, result: linkSchemas.followupReceipt, codes,
+        async handler(p) {
+          const record = find(p.runRef);
+          if (record.cancelled || record.final || record.runtimeRunId === null) return { status: "deferred" as const, followupId: p.followup.id };
+          const runtime = await runtimeFor();
+          if (!runtime.conversationFollowupsSupported) return { status: "unsupported" as const, followupId: p.followup.id };
+          try { return { status: "accepted" as const, followupId: p.followup.id, route: await runtime.classifyPausedFollowup(record.runtimeRunId, p.followup) }; }
+          catch (error) {
+            if (error instanceof Error && error.message === "followup_target_changed") return { status: "deferred" as const, followupId: p.followup.id };
+            throw new Error("run_failed");
+          }
+        },
       });
       created.register(EXECUTOR_METHODS.pluginSupport, {
         params:pluginSupportParamsSchema,result:pluginSupportResultSchema,codes:["plugin_unsupported"],

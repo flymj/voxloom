@@ -136,6 +136,120 @@ const dispatchArgs = (admissionRef: string | null = ADMISSION, bind?: (ids: { ru
   },
 });
 const IDS = { runtimeRunId: "rt-1", executionRunId: "task-1" };
+test("follow-up bridge binds immutable messages to their run and accepts only registered routing receipts", async () => {
+  const f = await startServer();
+  const executor = await connectReady(f.server, f.dir);
+  executor.channel.register("run.followupSupport", { params: z.object({}).strict(), codes: [], handler: () => ({ supported: true }) });
+  const forwarded: unknown[] = [];
+  executor.channel.register("run.steer", { params: z.object({ runRef: z.string(), followup: z.object({ id: z.string(), text: z.string() }).strict() }).strict(), codes: [], handler: p => {
+    forwarded.push(p); return { status: "accepted", followupId: p.followup.id };
+  } });
+  const receipts: unknown[] = [];
+  const run = await f.server.dispatchRun({ ...dispatchArgs(), followupRouted: async route => { receipts.push(route); } });
+  const followup = { id: "source-1", text: "只检查 A" };
+  expect(await f.server.steerRun(run.runRef, followup)).toEqual({ status: "accepted", followupId: followup.id });
+  expect(forwarded).toEqual([{ runRef: run.runRef, followup }]);
+  await executor.channel.call("run.followupRouted", { runRef: run.runRef, route: { followup_id: followup.id, kind: "steer", steer_text: followup.text } });
+  expect(receipts).toEqual([{ followup_id: followup.id, kind: "steer", steer_text: followup.text }]);
+  await expect(executor.channel.call("run.followupRouted", { runRef: run.runRef, route: { followup_id: "another-source", kind: "todo", todo_text: "unbound" } })).rejects.toThrow();
+  await expect(f.server.steerRun(run.runRef, { ...followup, text: "changed replay" })).rejects.toThrow();
+  f.server.releaseRun(run.runRef);
+  await expect(f.server.steerRun(run.runRef, followup)).rejects.toThrow();
+});
+test("old executors explicitly leave new follow-ups pending", async () => {
+  const f = await startServer();
+  await connectReady(f.server, f.dir);
+  const run = await f.server.dispatchRun(dispatchArgs());
+  expect(await f.server.steerRun(run.runRef, { id: "pending-source", text: "new request" })).toEqual({ status: "unsupported", followupId: "pending-source" });
+});
+test("follow-up recovery polls an owned durable source without a live runRef and verifies receipt identity", async () => {
+  const f = await startServer();
+  const executor = await connectReady(f.server, f.dir);
+  executor.channel.register("run.followupSupport", { params: linkSchemas.empty, codes: [], handler: () => ({ supported: true }) });
+  const forwarded: unknown[] = [];
+  let response: Record<string, unknown> = { status: "accepted", followupId: "source-1" };
+  executor.channel.register("run.recoverFollowup", {
+    params: z.object({ runtimeRunId: z.string(), followup: z.object({ id: z.string(), text: z.string() }).strict() }).strict(), codes: [],
+    handler: p => { forwarded.push(p); return response; },
+  });
+  const followup = { id: "source-1", text: "Original source, unchanged" };
+  expect(await f.server.recoverFollowup!("owned-runtime-id", followup)).toEqual({ status: "accepted", followupId: "source-1" });
+  const routed = { status: "accepted", followupId: "source-1", route: { followup_id: "source-1", kind: "todo", todo_text: "Original source, unchanged" } } as const;
+  response = routed;
+  expect(await f.server.recoverFollowup!("owned-runtime-id", followup)).toEqual(routed);
+  expect(forwarded).toEqual([{ runtimeRunId: "owned-runtime-id", followup }, { runtimeRunId: "owned-runtime-id", followup }]);
+  response = { status: "accepted", followupId: "another-source" };
+  await expect(f.server.recoverFollowup!("owned-runtime-id", followup)).rejects.toThrow("executor_call_failed");
+  response = { status: "accepted", followupId: "source-1", route: { followup_id: "another-source", kind: "clarify" } };
+  await expect(f.server.recoverFollowup!("owned-runtime-id", followup)).rejects.toThrow("executor_call_failed");
+  // The worker cannot invoke recovery through the parent or select another account.
+  await expect(executor.channel.call("run.recoverFollowup", { runtimeRunId: "owned-runtime-id", followup })).rejects.toThrow("link_method_unknown");
+});
+
+test("follow-up recovery keeps missing support and failed lookups uncertain", async () => {
+  const f = await startServer();
+  const executor = await connectReady(f.server, f.dir);
+  executor.channel.register("run.followupSupport", { params: linkSchemas.empty, codes: [], handler: () => ({ supported: true }) });
+  const followup = { id: "uncertain-source", text: "Original source" };
+  // A worker that supports ordinary steering may predate read-only recovery.
+  expect(await f.server.recoverFollowup!("owned-runtime-id", followup)).toEqual({ status: "unsupported", followupId: followup.id });
+  executor.channel.register("run.recoverFollowup", { params: z.object({}).passthrough(), codes: ["run_failed"], handler: () => { throw new Error("run_failed"); } });
+  await expect(f.server.recoverFollowup!("owned-runtime-id", followup)).rejects.toThrow("executor_run_failed");
+  executor.close();
+  await until(() => !f.server.isLive());
+  await expect(f.server.recoverFollowup!("owned-runtime-id", followup)).rejects.toThrow("executor_unavailable");
+});
+
+test("a follow-up lookup cannot migrate to a replacement executor while probing support", async () => {
+  const f = await startServer();
+  const first = await connectReady(f.server, f.dir);
+  let probing = false, calledReplacement = false;
+  const probe = Promise.withResolvers<{ supported: boolean }>();
+  first.channel.register("run.followupSupport", { params: linkSchemas.empty, codes: [], handler: () => { probing = true; return probe.promise; } });
+  const pending = f.server.recoverFollowup!("owned-runtime-id", { id: "source", text: "Original" }).catch(error => error);
+  await until(() => probing);
+  first.close();
+  await until(() => !f.server.isLive());
+  const second = await connectReady(f.server, f.dir);
+  second.channel.register("run.recoverFollowup", { params: z.object({}).passthrough(), codes: [], handler: () => { calledReplacement = true; return { status: "accepted", followupId: "source" }; } });
+  probe.resolve({ supported: true });
+  expect(await pending).toMatchObject({ code: "executor_disconnected" });
+  expect(calledReplacement).toBe(false);
+});
+
+test("retained follow-up classification binds the exact historical Runtime and returned source", async () => {
+  const f = await startServer();
+  const executor = await connectReady(f.server, f.dir);
+  executor.channel.register("run.followupSupport", { params: linkSchemas.empty, codes: [], handler: () => ({ supported: true }) });
+  const followup = { id: "sleeping-loop-source", text: "Handle this before the next cycle" };
+  const sent: unknown[] = [];
+  let sourceId = followup.id;
+  executor.channel.register("run.classifyRetainedFollowup", {
+    params: z.object({ runtimeRunId: z.string(), followup: z.object({ id: z.string(), text: z.string() }).strict() }).strict(), codes: [],
+    handler: p => { sent.push(p); return { status: "accepted", followupId: p.followup.id, route: { followup_id: sourceId, kind: "todo", todo_text: p.followup.text } }; },
+  });
+  expect(await f.server.classifyRetainedFollowup!("prior-cycle-runtime", followup)).toEqual({ status: "accepted", followupId: followup.id, route: { followup_id: followup.id, kind: "todo", todo_text: followup.text } });
+  expect(sent).toEqual([{ runtimeRunId: "prior-cycle-runtime", followup }]);
+  sourceId = "other-source";
+  await expect(f.server.classifyRetainedFollowup!("prior-cycle-runtime", followup)).rejects.toThrow("executor_call_failed");
+  await expect(executor.channel.call("run.classifyRetainedFollowup", { runtimeRunId: "prior-cycle-runtime", followup })).rejects.toThrow("link_method_unknown");
+});
+
+test("follow-up dispatch rechecks ownership after a delayed support probe", async () => {
+  const f = await startServer();
+  const executor = await connectReady(f.server, f.dir);
+  const probe = Promise.withResolvers<{ supported: boolean }>();
+  let probed = false, forwarded = false;
+  executor.channel.register("run.followupSupport", { params: linkSchemas.empty, codes: [], handler: () => { probed = true; return probe.promise; } });
+  executor.channel.register("run.steer", { params: z.object({}).passthrough(), codes: [], handler: () => { forwarded = true; return { status: "accepted", followupId: "source" }; } });
+  const run = await f.server.dispatchRun(dispatchArgs());
+  const pending = f.server.steerRun(run.runRef, { id: "source", text: "new task" }).catch(error => error);
+  await until(() => probed);
+  f.server.releaseRun(run.runRef);
+  probe.resolve({ supported: true });
+  expect(await pending).toMatchObject({ code: "executor_run_unknown" });
+  expect(forwarded).toBe(false);
+});
 const ACTION = { actionId: "a1.workitem.get", arguments: { id: "WI-1" } };
 const CTX = { runtimeRunId: "rt-1", executionRunId: "task-1", callId: "c1", deadlineAt: 123456 };
 

@@ -28,7 +28,7 @@ type Step = { tool: "personal" | "ask" | "named"; args: Record<string, unknown>;
 /** `bySession`: scripts keyed by a marker in the latest user message; a step is chosen by the tool results after that message (a continued conversation carries older tool results). */
 type SessionScripts = Record<string, Step[]>;
 function fakeLlm(script: Step[], accept: () => string, bySession?: SessionScripts, slow?: { hold: boolean }, failPrimary = false) {
-  const log = { auth: [] as string[], requests: 0, unauthorized: 0, seen: [] as string[][], bodies: [] as Array<Array<{ role: string; content?: unknown }>> };
+  const log = { auth: [] as string[], requests: 0, retainedClassifications: 0, unauthorized: 0, seen: [] as string[][], bodies: [] as Array<Array<{ role: string; content?: unknown }>> };
   const server = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     async fetch(request) {
@@ -41,9 +41,28 @@ function fakeLlm(script: Step[], accept: () => string, bySession?: SessionScript
       const body = await request.json() as { model?: string; messages: Array<{ role: string }>; tools?: Array<{ function?: { name?: string } }>; stream?: boolean };
       if (failPrimary && body.model === "model") return Response.json({ error: { message: "fixture primary unavailable" } }, { status: 503 });
       const messages = body.messages as Array<{ role: string; content?: unknown }>;
-      // The independent completion examiner must not overwrite the conversation observation.
+      // Tool-free confirmation/delivery requests must not overwrite the
+      // conversation observation used by session-retention assertions.
       let confirmation: Record<string, unknown> | null = null;
       try { confirmation = JSON.parse(String(messages.findLast(m => m.role === "user")?.content)); } catch {}
+      if ((body.tools?.length ?? 0) === 0 && typeof confirmation?.id === "string" && typeof confirmation?.text === "string") {
+        const route = { followup_id: confirmation.id, kind: "todo", todo_text: confirmation.text };
+        const event = { id: "followup", object: "chat.completion.chunk", model: "m", choices: [{ index: 0, delta: { role: "assistant", content: JSON.stringify(route) }, finish_reason: "stop" }] };
+        return new Response(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
+      }
+      if ((body.tools?.length ?? 0) === 0 && typeof confirmation?.checked_task_answer === "string") {
+        const delta = { role: "assistant", content: confirmation.checked_task_answer };
+        if (body.stream === false) return Response.json({ id: "delivery", object: "chat.completion", model: "m", choices: [{ index: 0, message: delta, finish_reason: "stop" }] });
+        const event = { id: "delivery", object: "chat.completion.chunk", model: "m", choices: [{ index: 0, delta, finish_reason: "stop" }] };
+        return new Response(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
+      }
+      if ((body.tools?.length ?? 0) === 0 && typeof confirmation?.followup_id === "string" && typeof confirmation?.message === "string") {
+        log.retainedClassifications++;
+        const delta = { role: "assistant", content: JSON.stringify({ kind: "todo", todo_text: confirmation.message }) };
+        if (body.stream === false) return Response.json({ id: "retained", object: "chat.completion", model: "m", choices: [{ index: 0, message: delta, finish_reason: "stop" }] });
+        const event = { id: "retained", object: "chat.completion.chunk", model: "m", choices: [{ index: 0, delta, finish_reason: "stop" }] };
+        return new Response(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
+      }
       if ((body.tools?.length ?? 0) === 0 && typeof confirmation?.final_answer === "string" && Array.isArray(confirmation?.goals) && Array.isArray(confirmation?.actions)) {
         const delta = { role: "assistant", content: '{"aligned":true,"gaps":[]}' };
         if (body.stream === false) return Response.json({ id: "confirmation", object: "chat.completion", model: "m", choices: [{ index: 0, message: delta, finish_reason: "stop" }] });
@@ -60,7 +79,7 @@ function fakeLlm(script: Step[], accept: () => string, bySession?: SessionScript
       }
       if (slow?.hold) await new Promise<void>((resolve) => { const t = setInterval(() => { if (!slow.hold) { clearInterval(t); resolve(); } }, 20); });
       const names = (body.tools ?? []).map((t) => String(t.function?.name ?? ""));
-      const name = step === undefined ? undefined : step.tool === "personal" ? names.find((n) => n.startsWith("personal_tools_execute")) : step.tool === "named" ? step.name : "ask_user_question";
+      const name = step === undefined || names.length === 0 ? undefined : step.tool === "personal" ? names.find((n) => n.startsWith("personal_tools_execute")) : step.tool === "named" ? step.name : "ask_user_question";
       log.seen.push(body.messages.filter((m) => m.role === "tool").map((m) => JSON.stringify(m)));
       const chunk = (delta: Record<string, unknown>, finish: string | null) => ({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta, finish_reason: finish }] });
       const chunks = step !== undefined && name !== undefined
@@ -197,6 +216,39 @@ async function exited(proc: ReturnType<typeof Bun.spawn>, ms: number): Promise<n
 }
 
 describe("agent-executor process", () => {
+  test("durable follow-up receipts survive lost callbacks and executor plus parent restart", async () => {
+    const slow = { hold: true };
+    const f = await fixture({ script: [], slow });
+    // Deliberately omit a routing callback: delivery failure must not fail the
+    // original task, and the host can later recover the exact durable route.
+    const started = await f.server.dispatchRun({ input: f.input(), personal: null });
+    await until(() => f.llm.log.requests > 0);
+    // Even a live target must not acquire a new message through receipt lookup.
+    await expect(f.server.recoverFollowup!(started.runtimeRunId, { id: "unaccepted-source", text: "Must not enqueue" })).rejects.toThrow();
+    const followup = { id: "durable-followup", text: "Later write a poem" };
+    expect(await f.server.steerRun(started.runRef, followup)).toEqual({ status: "accepted", followupId: followup.id });
+    slow.hold = false;
+    expect((await finalOf(f, started.runRef)).status).toBe("completed");
+    await expect(f.server.recoverFollowup!(started.runtimeRunId, { id: "unaccepted-source", text: "Must not enqueue" })).rejects.toThrow();
+    f.server.releaseRun(started.runRef);
+    const expected = { status: "accepted", followupId: followup.id, route: { followup_id: followup.id, kind: "todo", todo_text: "Later write a poem" } } as const;
+    expect(await f.server.recoverFollowup!(started.runtimeRunId, followup)).toEqual(expected);
+    await f.restart();
+    expect(await f.server.recoverFollowup!(started.runtimeRunId, followup)).toEqual(expected);
+    f.server.stop();
+    const parent = await f.restartServer();
+    await until(() => parent.isLive(), 20_000);
+    expect(await parent.recoverFollowup!(started.runtimeRunId, followup)).toEqual(expected);
+    const before = f.llm.log.bodies.length;
+    expect(await parent.classifyRetainedFollowup!(started.runtimeRunId, { id: "between-cycles", text: "Handle this before the next cycle" }))
+      .toEqual({ status: "accepted", followupId: "between-cycles", route: { followup_id: "between-cycles", kind: "todo", todo_text: "Handle this before the next cycle" } });
+    expect(f.llm.log.retainedClassifications).toBe(1);
+    expect(f.llm.log.bodies.length).toBe(before);
+    await expect(parent.recoverFollowup!(started.runtimeRunId, { ...followup, text: "Changed original" })).rejects.toThrow();
+    // Missing source is uncertain, not proof that it is safe to enqueue again.
+    await expect(parent.recoverFollowup!(started.runtimeRunId, { id: "absent", text: "New task" })).rejects.toThrow();
+  }, 120_000);
+
   test("an ordinary scheduling pause does not disconnect a healthy executor", async () => {
     const f = await fixture({ script: [] });
     process.kill(f.proc!.pid, "SIGSTOP");
@@ -332,7 +384,7 @@ describe("agent-executor process", () => {
     const resumed = await f.server.resumeRun(started.runRef, { ...input, correlationId: `${String(input.correlationId)}:reply:1`, message: "Project X", allowQuestionReply: true });
     expect(resumed.runtimeRunId).toBe(started.runtimeRunId);
     const final = await finalOf(f, started.runRef);
-    expect(final.status).toBe("completed");
+    expect(final.status, JSON.stringify(final)).toBe("completed");
     expect(f.fp.log.filter((entry) => entry.op === "execute")).toHaveLength(1);
     expect(f.fp.log.every((entry) => entry.args.runtimeRunId === started.runtimeRunId)).toBe(true);
   }, 120_000);
