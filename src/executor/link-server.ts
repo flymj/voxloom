@@ -1,4 +1,5 @@
 import { ownerMessageArgsSchema } from "../accounts/personal-tools/self-protocol.ts";
+import { conversationFollowupSchema, followupRouteSchema, followupReceiptSchema, type ConversationFollowup, type FollowupReceipt, type FollowupRoute } from "../runtime/conversation-followups.ts";
 import { ADMIN_LINK_CODES, ADMIN_RESULT_MAX_BYTES, adminOutcomeSchema, type AdminExecutionPort } from "../accounts/personal-tools/admin-protocol.ts";
 import { AGENT_LOOP_OPERATIONS, LOOP_ERROR_CODES, LoopExecutionError, loopArgsSchemas, loopResultSchema, type LoopExecutionPort } from "../loops/protocol.ts";
 import { executorWorkspaceScopeSchema, type ExecutorWorkspaceScope } from "./workspace-bindings.ts";
@@ -66,12 +67,15 @@ export const EXECUTOR_METHODS = Object.freeze({
   dispatch: "run.dispatch", resume: "run.resume", status: "run.status", cancel: "run.cancel", await: "run.await",
   eventSupport: "run.eventSupport", pluginSupport: "plugins.support", pluginPrepare: "plugins.prepare",
   seedWorkspace: "workspace.seed",
+  followupSupport: "run.followupSupport", steer: "run.steer", classifyFollowup: "run.classifyFollowup", recoverFollowup: "run.recoverFollowup",
+  classifyRetainedFollowup: "run.classifyRetainedFollowup",
 } as const);
 export const PARENT_METHODS = Object.freeze({
   bindRun: "personal.bindRun", authorize: "personal.authorize", execute: "personal.execute",
   nativeCli: "personal.nativeCli", pluginExecute: "plugins.execute",
   readiness: "inspection.readiness", modelToken: "model.token", modelConfig: "model.config", trace: "run.trace",
   events: "run.events",
+  followupRouted: "run.followupRouted",
   machineInvoke: "machines.invoke",
   selfInvoke: "self.invoke",
   selfDescribeContext: "self.describe_context",
@@ -186,6 +190,11 @@ export const linkSchemas = {
   }).strict(),
   workspaceSeedResult: z.object({ workspaceId: z.string().min(1).max(128).nullable(), copied: z.array(z.string().min(1).max(512)).max(16) }).strict(),
   resumeParams: z.object({ runRef, input: jsonObject }).strict(),
+  followupSupport: z.object({ supported: z.boolean() }).strict(),
+  followupParams: z.object({ runRef, followup: conversationFollowupSchema }).strict(),
+  followupRecoveryParams: z.object({ runtimeRunId: id256, followup: conversationFollowupSchema }).strict(),
+  followupReceipt: followupReceiptSchema,
+  followupRoutedParams: z.object({ runRef, route: followupRouteSchema }).strict(),
   runRefParams: z.object({ runRef }).strict(),
   machineParams: z.discriminatedUnion("operation", [
     z.object({ runRef, operation: z.literal("list"), args: machineListArgsSchema }).strict(),
@@ -461,6 +470,7 @@ export interface ExecutorLinkServer {
   seedWorkspace(input: { from: ExecutorWorkspaceScope; to: ExecutorWorkspaceScope; files: string[] }): Promise<{ workspaceId: string | null; copied: string[] }>;
   /** `personal` null: an ordinary run, every personal call from the executor for it is refused. */
   dispatchRun(input: {
+    followupRouted?: (route: FollowupRoute) => Promise<void>;
     plugins?: PluginDispatch;
     input: Record<string, unknown>;
     nativeCliGuidance?: string | null;
@@ -532,6 +542,15 @@ export interface ExecutorLinkServer {
   }): Promise<{ runRef: string; runtimeRunId: string; taskId: string }>;
   /** Continue a parked run (same runRef/admission). */
   resumeRun(runRef: string, input: Record<string, unknown>, deadlineAt?: number | null): Promise<{ runtimeRunId: string; taskId: string }>;
+  steerRun(runRef: string, followup: ConversationFollowup): Promise<FollowupReceipt>;
+  classifyFollowup(runRef: string, followup: ConversationFollowup): Promise<FollowupReceipt>;
+  /** Trusted parent-only receipt lookup after runRef loss. The caller must
+   * verify durable task ownership and historical Runtime binding first.
+   * This never submits unknown sources; missing receipts remain uncertain. */
+  recoverFollowup?(runtimeRunId: string, followup: ConversationFollowup): Promise<FollowupReceipt>;
+  /** Same ownership requirement as recovery; classifies retained completed or
+   * parked context without resuming execution or providing execution tools. */
+  classifyRetainedFollowup?(runtimeRunId: string, followup: ConversationFollowup): Promise<FollowupReceipt>;
   runStatus(runRef: string): Promise<{ status: string }>;
   cancelRun(runRef: string): Promise<void>;
   awaitRun(runRef: string): Promise<ExecutorFinal>;
@@ -603,6 +622,8 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
   let current: Session | null = null;
   const tombstones = new Map<string, "executor_disconnected">();
   const heartbeat = options.heartbeat ?? { intervalMs: 5000, missLimit: 3 };
+  const followupProbes = new WeakMap<Session, Promise<boolean>>();
+  const followupBindings = new WeakMap<RunEntry, { inputs: Map<string, string>; routed?: (route: FollowupRoute) => Promise<void> }>();
   const port = options.parentPort;
 
   const lookup = (session: Session, ref: string): RunEntry | null => (session.ended ? null : session.runs.get(ref) ?? null);
@@ -986,6 +1007,16 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
         return {};
       },
     });
+    channel.register(PARENT_METHODS.followupRouted, {
+      params: linkSchemas.followupRoutedParams, result: linkSchemas.empty, codes: ["followup_unbound", "followup_delivery_failed"],
+      async handler(p) {
+        const entry = lookup(session, p.runRef);
+        const binding = entry && followupBindings.get(entry);
+        if (!entry || entry.refused || !binding?.routed || !binding.inputs.has(p.route.followup_id)) throw new Error("followup_unbound");
+        try { await binding.routed(p.route); } catch { throw new Error("followup_delivery_failed"); }
+        return {};
+      },
+    });
     channel.register("run.events", {
       params: linkSchemas.eventsParams, result: linkSchemas.empty, codes: [],
       async handler(p) {
@@ -1140,6 +1171,68 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
     return { session, entry };
   }
 
+  function assertFollowupSession(session: Session): void {
+    if (current !== session || session.ended || !session.live || !session.channel || session.channel.isClosed) throw new ExecutorLinkError("executor_disconnected");
+  }
+
+  async function followupSupported(session: Session): Promise<boolean> {
+    let probe = followupProbes.get(session);
+    if (!probe) {
+      probe = session.channel!.call(EXECUTOR_METHODS.followupSupport, {}, { result: linkSchemas.followupSupport, deadlineAt: Date.now() + 2_000 })
+        .then(value => linkSchemas.followupSupport.parse(value).supported).catch(error => {
+          if (error instanceof LinkError && error.code === "link_method_unknown") return false;
+          followupProbes.delete(session); throw mapError(session, error);
+        });
+      followupProbes.set(session, probe);
+    }
+    const supported = await probe;
+    assertFollowupSession(session);
+    return supported;
+  }
+
+  function checkedFollowupReceipt(receipt: FollowupReceipt, id: string): FollowupReceipt {
+    if (receipt.followupId !== id || (receipt.route && receipt.route.followup_id !== id)) throw new ExecutorLinkError("executor_call_failed");
+    return receipt;
+  }
+
+  async function followupCall(ref: string, value: ConversationFollowup, classify: boolean): Promise<FollowupReceipt> {
+    const { session, entry } = ownRun(ref);
+    const followup = conversationFollowupSchema.parse(value);
+    const supported = await followupSupported(session);
+    if (lookup(session, ref) !== entry || entry.refused) throw new ExecutorLinkError("executor_run_unknown");
+    if (!supported) return { status: "unsupported", followupId: followup.id };
+    const binding = followupBindings.get(entry);
+    if (!binding) throw new ExecutorLinkError("executor_call_failed");
+    const digest = createHash("sha256").update(JSON.stringify(followup)).digest("hex");
+    const previous = binding.inputs.get(followup.id);
+    if (previous !== undefined && previous !== digest) throw new ExecutorLinkError("executor_call_failed");
+    binding.inputs.set(followup.id, digest);
+    const receipt = await rpc(session, classify ? EXECUTOR_METHODS.classifyFollowup : EXECUTOR_METHODS.steer, { runRef: ref, followup }, linkSchemas.followupReceipt);
+    assertFollowupSession(session);
+    if (lookup(session, ref) !== entry || entry.refused) throw new ExecutorLinkError("executor_run_unknown");
+    return checkedFollowupReceipt(receipt, followup.id);
+  }
+
+  async function retainedFollowupCall(runtimeRunId: string, value: ConversationFollowup, classify: boolean): Promise<FollowupReceipt> {
+    const session = liveSession();
+    const params = linkSchemas.followupRecoveryParams.parse({ runtimeRunId, followup: value });
+    if (!await followupSupported(session)) return { status: "unsupported", followupId: params.followup.id };
+    try {
+      // Pin this read/classification to the captured authenticated session.
+      // Never retry against a replacement or fall back to ordinary steering.
+      const method = classify ? EXECUTOR_METHODS.classifyRetainedFollowup : EXECUTOR_METHODS.recoverFollowup;
+      const raw = await session.channel!.call(method, params, { result: linkSchemas.followupReceipt, deadlineAt: Date.now() + (classify ? 60_000 : 10_000) });
+      assertFollowupSession(session);
+      const receipt = checkedFollowupReceipt(linkSchemas.followupReceipt.parse(raw), params.followup.id);
+      if (classify && receipt.status === "accepted" && !receipt.route) throw new ExecutorLinkError("executor_call_failed");
+      return receipt;
+    } catch (error) {
+      assertFollowupSession(session);
+      if (error instanceof LinkError && error.code === "link_method_unknown") return { status: "unsupported", followupId: params.followup.id };
+      throw mapError(session, error);
+    }
+  }
+
   return {
     isLive: () => current !== null && current.live && !current.ended,
     eventSupport: () => current !== null && current.live && !current.ended ? current.eventSupport : null,
@@ -1185,6 +1278,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
       } catch (error) { if (grantId !== null) options.revokePrivateModel?.(grantId); throw error; }
       const entry: RunEntry = { plugins: null, bind: personal?.bind ?? null, binding: null, bound: null, refused: false, deadlineAt: personal?.deadlineAt ?? null, grantId, backupGrantId, trace: trace ?? null, events: events ?? null, machines: machines ?? null, self: self ?? null, admin: admin ?? null, agents: agents ?? null, artifacts: artifacts ?? null, skills: skills ?? null, loop: loop ?? null, skillSources, machineAbort: new AbortController() };
       session.runs.set(ref, entry);
+      followupBindings.set(entry, { inputs: new Map(), ...(args.followupRouted ? { routed: args.followupRouted } : {}) });
       try {
         let pluginFields: {pluginPreparationId:string;pluginSnapshot:PluginRunSnapshot} | undefined;
         if (plugins !== undefined) {
@@ -1277,6 +1371,10 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
       if (deadlineAt !== undefined) entry.deadlineAt = deadlineAt;
       return await rpc(session, "run.resume", { runRef: ref, input }, linkSchemas.dispatched);
     },
+    steerRun: (ref, followup) => followupCall(ref, followup, false),
+    classifyFollowup: (ref, followup) => followupCall(ref, followup, true),
+    recoverFollowup: (runtimeRunId, followup) => retainedFollowupCall(runtimeRunId, followup, false),
+    classifyRetainedFollowup: (runtimeRunId, followup) => retainedFollowupCall(runtimeRunId, followup, true),
     async runStatus(ref) {
       const { session } = ownRun(ref);
       return await rpc(session, "run.status", { runRef: ref }, linkSchemas.status);
