@@ -29,7 +29,7 @@ function fixture(kind: "direct" | "group" = "direct") {
   const revoked = new Set<string>();
   const steps: { kind: string }[] = [];
   let senderAccount = U;
-  let disposition: FollowupRoute["kind"] | "timeout" | "unsupported" | "deferred" | "retry" | null = null;
+  let disposition: FollowupRoute["kind"] | "timeout" | "unsupported" | "deferred" | "retry" | "unconsumed" | null = null;
   const dispatch = async (requestId: string, followup: ConversationFollowup, paused: boolean, onRouted?: (route: FollowupRoute) => Promise<void>): Promise<FollowupReceipt> => {
     // The ledger must be durable before RPC or any user-visible receipt.
     const row = followups.forTarget(requestId).find(row => row.id === followup.id) ?? followups.lanes().flatMap(lane => followups.pending(lane)).find(row => row.id === followup.id);
@@ -37,7 +37,7 @@ function fixture(kind: "direct" | "group" = "direct") {
     dispatches.push({ requestId, followup, paused });
     if (onRouted) routes.set(followup.id, onRouted);
     if (disposition === "timeout") throw new Error("RPC timeout");
-    if (disposition === "unsupported" || disposition === "deferred" || disposition === "retry") return { status: disposition, followupId: followup.id };
+    if (disposition === "unsupported" || disposition === "deferred" || disposition === "retry" || disposition === "unconsumed") return { status: disposition, followupId: followup.id };
     const route = disposition === null ? undefined : { followup_id: followup.id, kind: disposition, ...(disposition === "steer" || disposition === "mixed" ? { steer_text: "refine current work" } : {}), ...(disposition === "todo" || disposition === "mixed" ? { todo_text: "independent work" } : {}) };
     return { status: "accepted", followupId: followup.id, ...(route ? { route } : {}) };
   };
@@ -334,4 +334,26 @@ test("a retained exact-append revision conflict retries the pinned mixed route w
   expect(f.receipt(next)?.disposition).toBe("mixed"); expect(f.admitted).toHaveLength(2);
   expect(f.loops.pendingSteering(loop.loopId).map(item => item.text)).toEqual(["refine current work"]);
   expect(f.dispatches).toHaveLength(1);
+});
+
+for (const acknowledgement of [null, "timeout"] as const) test(`cancelled parent with ${acknowledgement ?? "accepted"} unread input releases it only after a positive unconsumed receipt`, async () => {
+  const f = fixture(); const c = f.coordinator(); const first = f.submit("first work"); await c.tick();
+  const parent = f.ledger.getIntake(first)!.requestId!;
+  const image = { mime: "image/png", filename: "original.png", dataBase64: "AQID" };
+  f.setRoute(acknowledgement); const next = f.submit("  original unread work  ", { images: [image] }); await c.tick();
+  const original = f.receipt(next)!;
+  expect(original).toMatchObject({ deliveryState: "sent", targetRequestId: parent, disposition: null, admittedRequestId: null });
+  expect(f.admitted).toHaveLength(1);
+  f.setRoute("unconsumed"); f.submit("取消"); await c.tick();
+  const claimed = f.receipt(next)!;
+  expect(f.states.get(parent)).toBe("cancelled");
+  expect(f.admitted).toHaveLength(2);
+  expect(claimed).toMatchObject({ id: original.id, deliveryState: "received", targetRequestId: null, disposition: null,
+    payload: { text: "  original unread work  ", images: [image] } });
+  expect(f.admitted[1]?.input).toMatchObject({ requestId: claimed.admittedRequestId, input: "  original unread work  ", images: [image], source: { messageId: "message-2" } });
+  expect(f.followups.requeueUnconsumed(original.id, parent).admittedRequestId).toBe(claimed.admittedRequestId);
+  expect(f.followups.receive({ laneKey: original.laneKey, sourceId: original.sourceId, intakeId: original.intakeId,
+    targetRequestId: original.originalTargetRequestId, payload: original.payload }).admittedRequestId).toBe(claimed.admittedRequestId);
+  await c.tick(); await c.tick();
+  expect(f.admitted).toHaveLength(2);
 });
