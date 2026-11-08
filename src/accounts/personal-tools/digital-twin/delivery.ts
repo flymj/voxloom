@@ -7,6 +7,7 @@ import type { TwinSendPermitSource } from "./managed-port.ts";
 import type { TwinDeliveryAuthority, TwinDraft, TwinIdentity } from "./model.ts";
 import type { TwinStore } from "./store.ts";
 import { isTwinSilentResult } from "./response-policy.ts";
+import type { Receipt as OwnerMessageReceipt } from "../owner-message.ts";
 
 type Terminal = "completed" | "failed" | "cancelled";
 type Active = { identity:TwinIdentity; conversationId:string; messageId:string; senderId:string; taskId:string; revoked?:boolean };
@@ -58,7 +59,8 @@ export class TwinDelivery {
   readonly permits:TwinSendPermitSource;
   constructor(private readonly store:TwinStore,private readonly consumer:TwinDeliveryConsumer,
     private readonly authority:TwinDeliveryAuthorityPort, makeSender:(source:TwinSendPermitSource)=>Sender,
-    private readonly now:()=>number = Date.now) {
+    private readonly now:()=>number = Date.now,
+    private readonly ownerReceipt:(userId:string,taskId:string,key:string)=>OwnerMessageReceipt|null = ()=>null) {
     this.permits = Object.freeze({ acquire: ({identity,input}:{identity:TwinIdentity;input:TwinSendInput}) => this.acquire(identity,input) });
     this.sender = makeSender(this.permits);
   }
@@ -105,6 +107,25 @@ export class TwinDelivery {
       if(actual.status!=="completed" || result.status!=="completed" || actual.text===null || actual.text!==result.text) throw Error("twin_result_not_completed");
       const capture=this.authority.snapshot(taskId);
       if(!same(active.identity,capture.identity) || active.conversationId!==capture.conversationId || active.messageId!==capture.triggerMessageId || active.senderId!==capture.senderId) throw Error("twin_result_authority_mismatch");
+      if(capture.monitorAction === "owner") {
+        if(prior) throw Error("twin_result_authority_mismatch");
+        const evaluationId = capture.evaluationId ?? "";
+        if(isTwinSilentResult(actual.text) || actual.text.trim() === "") {
+          this.store.recordTwinResult(taskId,"failed","empty_result",this.now());
+          await this.consumer.complete(active.conversationId,taskId,"failed");
+          return null;
+        }
+        const accepted = this.authority.isCurrent(taskId) && this.authority.isResultCurrent(taskId,hash(actual.text))
+          && /^[a-f0-9]{32}$/u.test(evaluationId) && this.ownerReceipt(capture.identity.ownerAccountId,taskId,evaluationId)?.status === "accepted";
+        if(!accepted) {
+          this.store.recordTwinResult(taskId,"failed","owner_message_unconfirmed",this.now());
+          await this.consumer.complete(active.conversationId,taskId,"failed");
+          return null;
+        }
+        this.store.recordTwinResult(taskId,"completed",actual.reason ?? null,this.now());
+        await this.consumer.complete(active.conversationId,taskId,"completed");
+        return null;
+      }
       if(isTwinSilentResult(actual.text)) {
         if(prior) throw Error("twin_result_authority_mismatch");
         if(!this.authority.isCurrent(taskId) || !this.authority.isResultCurrent(taskId,hash(actual.text))) throw Error("twin_authority_changed");

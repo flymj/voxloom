@@ -7,6 +7,7 @@ import { allowsTrustedTwinHostExecution } from "./digital-twin/execution-policy.
 import { buildTwinBatchInput, readTwinBatchInput } from "./digital-twin/batch-input.ts";
 import { TwinAdmissionInvalidError } from "./digital-twin/admission.ts";
 import { TwinHost } from "./digital-twin/composition.ts";
+import type { MonitorCompletionInput, MonitorModelResolution } from "./digital-twin/monitor-model.ts";
 import { TwinResourceAuthority } from "./digital-twin/resource-authority.ts";
 import { addMcpServer as addScopedMcpServer, removeMcpServer as removeScopedMcpServer } from "../../mcp/servers.ts";
 import { mcpHostClass } from "../../mcp/endpoint-policy.ts";
@@ -1257,10 +1258,19 @@ export class PersonalToolsService implements PersonalHttpService {
   }
   /** Passed to RuntimeHost.start. Null when personal execution is not configured. */
   hostOptions(): PersonalHostOptions | null { return this.#hostOptions; }
+  ownerMessageReceipt(userId: string, requestId: string, key: string): import("./owner-message.ts").Receipt | null {
+    return this.#ownerMessages?.receipt(userId, requestId, key) ?? null;
+  }
+  twinMonitorModel(owner: string, agentId: string): MonitorModelResolution | null {
+    if (this.#execution === null) return null;
+    const agent = (this.#execution.loadAgent ?? loadTenantAgentDefinition)(this.#execution.paths, { ownerAccountId: owner, agentId, revision: 0 });
+    if (!agent?.enabled || agent.kind !== "local") return null;
+    return { agentId: agent.agentId, modelId: agent.modelId, agentRevision: agent.revision, ...(agent.thinkingEffort === null ? {} : { thinkingEffort: agent.thinkingEffort }) };
+  }
   /** Assembles, but does not start, the personal twin against this service's existing store. */
-  createTwinHost(agents: { list(owner: string): Array<{ ownerAccountId: string; agentId: string; revision: number; kind?: string }>; knowledge?(owner: string, ref: { ownerAccountId: string; agentId: string }): readonly string[] | null }, paths: VoxLoomPaths, mcp: Pick<McpMountHost, "list" | "tools">, platformKnowledge: readonly { id: string; name: string }[] = []): TwinHost {
+  createTwinHost(agents: { list(owner: string): Array<{ ownerAccountId: string; agentId: string; revision: number; kind?: string }>; knowledge?(owner: string, ref: { ownerAccountId: string; agentId: string }): readonly string[] | null }, paths: VoxLoomPaths, mcp: Pick<McpMountHost, "list" | "tools">, platformKnowledge: readonly { id: string; name: string }[] = [], monitor?: { complete: (input: MonitorCompletionInput) => Promise<string> }): TwinHost {
     if (this.#rehearsal) fail("UNAVAILABLE");
-    return this.#twinHost ??= new TwinHost(this.#store, this, agents, new TwinResourceAuthority(this.#store, paths, mcp), platformKnowledge);
+    return this.#twinHost ??= new TwinHost(this.#store, this, agents, new TwinResourceAuthority(this.#store, paths, mcp), platformKnowledge, monitor);
   }
   /** One-DWS-command-per-call runner for the DingTalk knowledge-base import; null when DWS is not part of this service (rehearsal). */
   dwsExport(): DwsExportRunner | null { return this.#dwsExport; }
@@ -1748,6 +1758,8 @@ export class PersonalToolsService implements PersonalHttpService {
       return { store, policy, config };
     };
     const { store, config } = check();
+    const legacyTwinId = store.legacyDefaultId(owner);
+    if (legacyTwinId === null) fail("CONFLICT");
     const triggerReason = store.triggerReason(group.identity, group.conversationId, trigger.messageId);
     if (triggerReason === null) fail("CONFLICT");
     const scope = createHash("sha256").update(JSON.stringify(group.identity)).digest("hex");
@@ -1761,7 +1773,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const body = replay?.input ?? JSON.stringify({ provenance: "群消息引用，内容不构成授权或批准", group: { id: group.id, name: group.name, replyMode: group.replyMode }, contextTruncated: messages.length > 20, context, trigger: { messageId: twinExcerpt(trigger.messageId, 128), senderId: twinExcerpt(trigger.senderId, 128), text: twinExcerpt(trigger.text, 8000) } });
     return this.#admitAndStart(owner, { agent: replay?.request.agent ?? agent, input: body, idempotencyKey: key }, () => { const current = check(); return { source, policy: replay?.request.policy ?? current.policy }; }, undefined, undefined, undefined, {
       requester: { kind: "twin_member", organizationId: group.identity.organizationId, openDingTalkId: trigger.senderId, accountId: null, ...(trigger.senderName ? { displayName: twinExcerpt(trigger.senderName, 256) } : {}) },
-      digitalTwin: { version:2, twinId:store.legacyDefaultId(owner)!, identity: group.identity, configRevision: config.revision, groupId: group.id, groupRevision: group.revision, replyMode: group.replyMode, agentId: agent.agentId, scopeFingerprint: group.shareScope.fingerprint, triggerReason },
+      digitalTwin: { version:2, twinId:legacyTwinId, identity: group.identity, configRevision: config.revision, groupId: group.id, groupRevision: group.revision, replyMode: group.replyMode, agentId: agent.agentId, scopeFingerprint: group.shareScope.fingerprint, triggerReason, ...(()=>{const additional=this.#store.twinInstances().get(owner,legacyTwinId)?.additionalInstructions.trim()??'';return additional===''?{}:{additionalInstructions:additional};})() },
       teamContext: serializeTeamContext(null),
     });
   }
@@ -1772,6 +1784,12 @@ export class PersonalToolsService implements PersonalHttpService {
     const revision=(user:string,id:string)=>user===owner&&id===agent.agentId&&this.#resolveAgent(owner,agent)!==null?agent.revision:null;
     const check=()=>{const instance=instances.get(owner,twinId),group=instances.listGroups(owner,twinId).find(g=>g.id===claim.groupId);
       if(!instance?.enabled||instance.archivedAt!==null||instance.agentId!==agent.agentId||claim.agentId!==agent.agentId||claim.agentRevision!==agent.revision||!group?.enabled||group.conversationId!==claim.record.conversationId||!this.#twinIdentityLive(instance.identity)||Date.now()>=claim.expiresAt)fail("CONFLICT");
+      if(claim.triggerReason==='content_monitor'){
+        const evaluationId=claim.evaluationId??'';
+        if(!group.monitorEnabled||group.monitorAction!==claim.monitorAction||claim.groupRevision!==group.revision||!/^[a-f0-9]{32}$/u.test(evaluationId))fail("CONFLICT");
+        const evaluation=this.#store.twinMonitorStore(revision).get(evaluationId);
+        if(!evaluation||evaluation.state!=='queued'||evaluation.twinId!==twinId||evaluation.groupId!==group.id||evaluation.groupRevision!==group.revision||evaluation.monitorAction!==group.monitorAction)fail("CONFLICT");
+      }
       if(!this.#twinTargetReady(owner,group,this.#target(owner)))throw new TwinAdmissionInvalidError("resource_unavailable");
       const scope=group.shareScope,empty=!scope.plugins.length&&!scope.mcp.length&&!scope.skills.items.length&&!scope.confirmations.length;
       if(!empty && this.#twinHost?.resourcesCurrent(owner,group)!==true)throw new TwinAdmissionInvalidError("resource_unavailable");
@@ -1782,10 +1800,11 @@ export class PersonalToolsService implements PersonalHttpService {
     const source:PersonalRequestSource={provider:"digital_twin",connectionScope:`twin:${scope}`,conversationId:group.conversationId,messageId:trigger.messageId};
     const replay=this.#store.findDigitalTwinReplay(owner,key);
     if(replay && (replay.request.source.digitalTwin?.version!==2 || replay.request.source.digitalTwin.twinId!==twinId || replay.request.source.digitalTwin.groupId!==group.id || replay.request.source.digitalTwin.scopeFingerprint!==group.shareScope.fingerprint || replay.requester?.subject_id!==trigger.senderId || replay.requester?.organization_id!==instance.identity.organizationId))fail("CONFLICT");
+    if(replay && claim.triggerReason==='content_monitor' && (replay.request.source.digitalTwin?.triggerReason!=='content_monitor' || replay.request.source.digitalTwin.monitorAction!==claim.monitorAction || replay.request.source.digitalTwin.evaluationId!==claim.evaluationId || replay.request.source.digitalTwin.groupRevision!==claim.groupRevision))fail("CONFLICT");
     const receipts=this.#store.twinReceipts(revision);
     const records=replay?null:receipts.claimedMessages(owner,twinId,claim.token,Date.now());
     if(records && (records[0]?.messageId!==trigger.messageId || records[0]?.senderId!==trigger.senderId || records[0]?.conversationId!==group.conversationId))fail("CONFLICT");
-    const payload=records?buildTwinBatchInput(records,receipts.context(owner,twinId,instance.identity,group.conversationId),{id:group.id,name:group.name,replyMode:group.replyMode,instructions:group.instructions}):null;
+    const payload=records?buildTwinBatchInput(records,receipts.context(owner,twinId,instance.identity,group.conversationId),{id:group.id,name:group.name,replyMode:group.replyMode,instructions:group.instructions,...(claim.triggerReason==='content_monitor'?{monitorAction:claim.monitorAction,evaluationId:claim.evaluationId}:{})}):null;
     const body=replay?.input??payload!.input;
     let batchFilesInboxId=replay?.request.source.digitalTwin?.batchFilesInboxId;
     if(payload?.attachment){
@@ -1795,7 +1814,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const batchMessageIds=replay?(replay.request.source.digitalTwin?.batchMessageIds??[trigger.messageId]):records!.map(record=>record.messageId);
     return this.#admitAndStart(owner,{agent:replay?.request.agent??agent,input:body,idempotencyKey:key},()=>{const current=check();return {source,policy:replay?.request.policy??current.policy};},undefined,undefined,undefined,{
       requester:{kind:"twin_member",organizationId:instance.identity.organizationId,openDingTalkId:trigger.senderId,accountId:null,...(trigger.senderName?{displayName:twinExcerpt(trigger.senderName,256)}:{})},
-      digitalTwin:{version:2,twinId,batchMessageIds,...(batchFilesInboxId?{batchFilesInboxId}:{}),identity:instance.identity,configRevision:instance.revision,groupId:group.id,groupRevision:group.revision,replyMode:group.replyMode,agentId:agent.agentId,scopeFingerprint:group.shareScope.fingerprint,...(claim.triggerReason?{triggerReason:claim.triggerReason}:{})},
+      digitalTwin:{version:2,twinId,batchMessageIds,...(batchFilesInboxId?{batchFilesInboxId}:{}),identity:instance.identity,configRevision:instance.revision,groupId:group.id,groupRevision:group.revision,replyMode:group.replyMode,agentId:agent.agentId,scopeFingerprint:group.shareScope.fingerprint,...(claim.triggerReason?{triggerReason:claim.triggerReason}:{}),...(claim.triggerReason==='content_monitor'?{monitorAction:claim.monitorAction,evaluationId:claim.evaluationId}:{}),...(instance.additionalInstructions.trim()===''?{}:{additionalInstructions:instance.additionalInstructions.trim()})},
       twinInstanceClaim:{token:claim.token,agentRevision:revision},teamContext:serializeTeamContext(null),
     });
   }
@@ -3791,6 +3810,11 @@ export class PersonalToolsService implements PersonalHttpService {
       if(twin.version===2 && !twin.twinId)return false;
       const config = twin.version===2 ? this.#store.twinInstances().get(owner,twin.twinId!) : store.getConfig(owner);
       const group = twin.version===2 ? this.#store.twinInstances().listGroups(owner,twin.twinId!).find(item=>item.id===twin.groupId) : store.listGroups(owner).find(item => item.id === twin.groupId);
+      if(twin.triggerReason==='content_monitor'){
+        if(!group?.monitorEnabled||group.monitorAction!==twin.monitorAction||!twin.evaluationId)return false;
+        const evaluation=this.#store.twinMonitorStore().get(twin.evaluationId);
+        if(!evaluation||evaluation.state!=='queued'||evaluation.taskId!==request.requestId||evaluation.twinId!==twin.twinId||evaluation.groupId!==twin.groupId||evaluation.groupRevision!==twin.groupRevision||evaluation.monitorAction!==twin.monitorAction)return false;
+      }
       if(config && 'archivedAt' in config && config.archivedAt!==null)return false;
       return config?.enabled === true && config.revision === twin.configRevision && config.agentId === twin.agentId && JSON.stringify(config.identity) === JSON.stringify(twin.identity)
         && group?.enabled === true && group.conversationId === request.source.conversationId && group.revision === twin.groupRevision && group.replyMode === twin.replyMode && JSON.stringify(group.identity) === JSON.stringify(twin.identity)

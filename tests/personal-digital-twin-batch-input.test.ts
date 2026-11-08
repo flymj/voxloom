@@ -16,6 +16,15 @@ test('four original requests become three exact request groups with every origin
  expect(body.instructions).toContain('先整理');expect(body.instructions).toContain('事项数量');
  expect(body.instructions).toContain('只处理 requests');
 });
+test('monitor metadata and owner idempotency guidance stay trusted and singleton',()=>{
+ const evaluationId='a'.repeat(32),result=buildTwinBatchInput([message('monitor','release incident')],[],{instructions:'关注事故和发布',monitorAction:'owner',evaluationId});
+ const body=JSON.parse(result.input);
+ expect(body.group).toEqual({instructions:'关注事故和发布',monitorAction:'owner',evaluationId});
+ expect(body.instructions).toContain('group.monitorAction=owner');
+ expect(body.instructions).toContain('idempotency_key 必须等于 group.evaluationId');
+ expect(()=>buildTwinBatchInput([message('one','one'),message('two','two')],[],{monitorAction:'group',evaluationId})).toThrow();
+});
+
 test('assistant answers stay in context and are never request groups',()=>{
  const records=[message('q','@a follow up')];
  const context=[{...message('assistant:task-1','previous answer','assistant'),assistant:true,senderName:'数字分身',replyToMessageId:'q0'},message('q','@a follow up')];

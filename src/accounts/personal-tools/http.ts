@@ -70,6 +70,7 @@ const FAILURES = {
   twin_dws_busy: [409, "钉钉 DWS 正在处理其他操作，请稍后重试。"],
   twin_dws_authority_invalid: [503, "钉钉 DWS 授权已失效，请重新连接 DWS 后重试。"],
   twin_dws_command_failed: [503, "钉钉 DWS 探测命令执行失败，请检查连接与权限后重试。"],
+  twin_configuration_committed_unrefreshed: [503, "配置已保存，但运行状态尚未刷新。请刷新运行状态；不要重复提交相同修改。"],
 } as const;
 type FailureCode = keyof typeof FAILURES;
 const httpFailureCodes = new WeakMap<object, FailureCode>();
@@ -125,6 +126,7 @@ function failure(error: unknown): Response {
         case "twin_dws_busy": code = "twin_dws_busy"; break;
         case "twin_dws_authority_invalid": code = "twin_dws_authority_invalid"; break;
         case "twin_dws_command_failed": code = "twin_dws_command_failed"; break;
+        case "twin_configuration_committed_unrefreshed": code = "twin_configuration_committed_unrefreshed"; break;
       }
     }
   } catch { code = "unavailable"; }

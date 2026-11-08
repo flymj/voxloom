@@ -89,6 +89,42 @@ test("DingTalk direct run instructions advertise conversation delivery only with
   expect(admitted.self?.scheduleConversationKind).toBe("direct");
 });
 
+test("twin additional instructions follow base instructions without changing policy", () => {
+  const f = fixture();
+  const identity = { ownerAccountId: OWNER, organizationId: "org", subjectId: "self", generation: 1 };
+  const run = buildPersonalAgentRun({
+    paths: f.paths,
+    requestId: "request-twin-instructions",
+    correlationId: "corr-twin",
+    agent: { ownerAccountId: OWNER, agentId: f.agent.agentId, revision: f.agent.revision },
+    source: {
+      provider: "digital_twin",
+      connectionScope: "twin:test",
+      conversationId: "room",
+      messageId: "m",
+      digitalTwin: {
+        version: 2,
+        twinId: "aaaaaaaa-1111-4111-8111-111111111111",
+        identity,
+        configRevision: 1,
+        groupId: "bbbbbbbb-1111-4111-8111-111111111111",
+        groupRevision: 1,
+        replyMode: "approval",
+        agentId: f.agent.agentId,
+        scopeFingerprint: "scope",
+        additionalInstructions: "TWIN_APPEND",
+      },
+    },
+    message: "GROUP_TASK",
+  });
+  const instructions = run.input.instructions;
+  expect(instructions[0]).toBe(f.agent.instructions);
+  expect(instructions).toContain("TWIN_APPEND");
+  expect(instructions.indexOf("TWIN_APPEND")).toBeGreaterThan(instructions.indexOf(f.agent.instructions));
+  expect(run.input.message).toBe("GROUP_TASK");
+  expect(run.input.modelId).toBe(f.agent.modelId);
+});
+
 test("executor dispatch translates the owner's shared model alias and refuses a revoked model", () => {
   const f = fixture(), tenant = join(f.root, "users", OWNER), alias = "voxloom-shared-tenant", modelId = `${alias}.model`;
   const provider = { providerId: "genius", label: "Genius", apiFormat: "openai" as const, models: ["model"] };

@@ -299,6 +299,7 @@ export function buildPersonalAgentRun(options: {
   // R11: the Runtime capability comes from the workspace alone: write needs a read_write directory (and a verified executor).
   const hasWritableDirectory = definition.workspaceDirectories.some(directory => directory.access === "read_write");
   const requestedCapabilities: ["read"] | ["read", "write"] = options.executorVerified === true && hasWritableDirectory ? ["read", "write"] : ["read"];
+  const twinAdditionalInstructions = options.source?.digitalTwin?.additionalInstructions?.trim() ?? "";
   return {
     maxWallSeconds,
     privateRoute,
@@ -315,7 +316,7 @@ export function buildPersonalAgentRun(options: {
       telemetry: { source: "analysis" },
       skills: definition.skills,
       requestedCapabilities,
-      instructions: [definition.instructions, options.source?.provider === "digital_twin" ? "This task serves a group audience. Use host-provided group capabilities and, when available and directed by identity or prompt, the separate native agent_self.send_owner_message capability. Ordinary results return to the original group. Observation may complete with exactly NO_REPLY and no group draft; sending an owner message does not select the group response policy. Write user-facing content in Chinese." : PERSONAL_TASK_HOST_NOTE, ...(options.source ? [taskDeliveryHint(options.source, options.resultDelivery)] : []),
+      instructions: [definition.instructions, options.source?.provider === "digital_twin" ? "This task serves a group audience. Use host-provided group capabilities and, when available and directed by identity or prompt, the separate native agent_self.send_owner_message capability. Ordinary results return to the original group. Observation may complete with exactly NO_REPLY and no group draft; sending an owner message does not select the group response policy. Write user-facing content in Chinese." : PERSONAL_TASK_HOST_NOTE, ...(twinAdditionalInstructions === "" ? [] : [twinAdditionalInstructions]), ...(options.source ? [taskDeliveryHint(options.source, options.resultDelivery)] : []),
         ...(self === undefined ? [] : [selfContextSection(self)]),
         ...(options.source && publicConversationInstruction(options.source, options.agent) ? [publicConversationInstruction(options.source, options.agent)!] : []),
         ...(options.team === undefined ? [] : [renderTeamInstruction(options.team)])],

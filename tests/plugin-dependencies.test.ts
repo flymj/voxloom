@@ -117,7 +117,7 @@ test("v19 migration preserves explicit selection and tombstones and suppresses b
   offlineMigrateControlForTest(root);const admin=openPluginAdminStore(root);handles.push(admin);
   expect(admin.registry.list()[0]).toMatchObject({enabled:true,documentsAdmitted:true,revision:7});
   expect(admin.registry.bootstrap(pkg)).toBe("suppressed");
-  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);expect(db.query("PRAGMA user_version").get()).toEqual({user_version:36});
+  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);expect(db.query("PRAGMA user_version").get()).toEqual({user_version:38});
 });
 test("v19 dependency migration failure rolls back columns, history and version before retry",()=>{
   const root=realpathSync(mkdtempSync(join(tmpdir(),"plugin-v19-fail-")));roots.push(root);
@@ -125,7 +125,7 @@ test("v19 dependency migration failure rolls back columns, history and version b
   db.exec("CREATE TABLE plugin_bootstrap(sentinel TEXT)");const before=db.query("SELECT * FROM sqlite_master ORDER BY name").all();
   expect(()=>offlineMigrateControlForTest(root)).toThrow();expect(db.query("SELECT * FROM sqlite_master ORDER BY name").all()).toEqual(before);
   expect(db.query("PRAGMA user_version").get()).toEqual({user_version:19});db.exec("DROP TABLE plugin_bootstrap");
-  offlineMigrateControlForTest(root);const admin=openPluginAdminStore(root);handles.push(admin);expect(db.query("PRAGMA user_version").get()).toEqual({user_version:36});
+  offlineMigrateControlForTest(root);const admin=openPluginAdminStore(root);handles.push(admin);expect(db.query("PRAGMA user_version").get()).toEqual({user_version:38});
 });
 test("binding identity ignores key order and rejects a valid foreign target at selection",async()=>{
   const {root,registry}=fixture();const pkg=await registry.installDirectory(source(root));const input=bindings(root);

@@ -3,8 +3,8 @@ import {z} from 'zod';
 import {twinInstancesRoute,handleTwinInstanceRoute,type TwinInstancesHttpPort} from '../src/accounts/personal-tools/digital-twin/instance-http.ts';
 const base='/api/auth/v1/personal-digital-twins',owner='11111111-1111-4111-8111-111111111111',a='aaaaaaaa-1111-4111-8111-111111111111',b='bbbbbbbb-1111-4111-8111-111111111111',groupId='cccccccc-1111-4111-8111-111111111111';
 const parse=<T>(schema:z.ZodType<T>,value:unknown):T=>schema.parse(value);
-const instance={id:a,name:'研究助理',agentId:'agent',enabled:false,revision:1,defaultAliases:['alpha'],archivedAt:null,bindingCount:0,state:null,observer:{organizationId:'org',subjectId:'self',generation:1}};
-const group={id:groupId,name:'群',enabled:false,replyMode:'approval' as const,hostExecutionAuthorized:false,selfTriggerEnabled:false,triggerAliases:['alpha'],instructions:'',revision:1,share:{skills:[],plugins:[],mcp:[]},twinId:a,aliasOverride:null,defaultReceiver:false};
+const instance={id:a,name:'研究助理',agentId:'agent',enabled:false,revision:1,defaultAliases:['alpha'],archivedAt:null,bindingCount:0,state:null,observer:{organizationId:'org',subjectId:'self',generation:1},additionalInstructions:''};
+const group={id:groupId,name:'群',enabled:false,replyMode:'approval' as const,hostExecutionAuthorized:false,selfTriggerEnabled:false,triggerAliases:['alpha'],revision:1,instructions:'',monitorEnabled:false,monitorAction:'prompt' as const,share:{skills:[],plugins:[],mcp:[]},twinId:a,aliasOverride:null,defaultReceiver:false};
 const response=async<T>(effect:()=>Promise<T>,schema:z.ZodType<T>,status=200)=>{const value=schema.parse(await effect());return status===204?new Response(null,{status}):Response.json(value,{status});};
 async function dispatch(suffix:string,method:string,body:unknown,port:Partial<TwinInstancesHttpPort>){const route=twinInstancesRoute(base+suffix,method,parse);expect(route).not.toBeNull();return handleTwinInstanceRoute(route!,owner,body,port as TwinInstancesHttpPort,parse,response);}
 test('plural routes distinguish the exact collection, supported methods and canonical instance IDs',()=>{
@@ -34,6 +34,15 @@ test('config updates carry instance and CAS while output cannot silently switch 
  expect(seen).toEqual([[owner,a,{expectedRevision:1,name:'新名字'}]]);
  for(const body of [{expectedRevision:0,name:'x'},{expectedRevision:1},{expectedRevision:1,enabled:1},{expectedRevision:1,defaultAliases:['.*']},{expectedRevision:1,twinId:b}])await expect(dispatch('/'+a+'/config','PATCH',body,port)).rejects.toThrow();
  await expect(dispatch('/'+a+'/config','GET',undefined,{config:async()=>({...instance,id:b})})).rejects.toThrow();
+ expect(seen).toHaveLength(1);
+});
+test('one configuration route saves instance and complete group patches atomically',async()=>{
+ const seen:unknown[]=[];
+ const port={saveConfiguration:async(user:string,id:string,input:unknown)=>{seen.push([user,id,input]);return{instance:{...instance,revision:2,additionalInstructions:'先给结论'},groups:[{...group,revision:2,instructions:'关注发布'}]};}};
+ expect(twinInstancesRoute(base+'/'+a+'/configuration','PUT',parse)).toEqual({kind:'twinInstances',action:'saveConfiguration',twinId:a});
+ const body={expectedRevision:1,additionalInstructions:'先给结论',groups:[{id:groupId,expectedRevision:1,enabled:false,replyMode:'approval',hostExecutionAuthorized:false,selfTriggerEnabled:false,aliasOverride:null,defaultReceiver:false,instructions:'关注发布',monitorEnabled:false,monitorAction:'prompt'}]};
+ const result=await dispatch('/'+a+'/configuration','PUT',body,port);expect(result.status).toBe(200);expect(seen).toEqual([[owner,a,body]]);expect(await result.json()).toMatchObject({instance:{additionalInstructions:'先给结论'},groups:[{id:groupId,revision:2}]});
+ for(const bad of [{...body,extra:true},{...body,groups:[body.groups[0],body.groups[0]]},{...body,expectedRevision:0}])await expect(dispatch('/'+a+'/configuration','PUT',bad,port)).rejects.toThrow();
  expect(seen).toHaveLength(1);
 });
 test('group routing supports inherit and explicit empty overrides but rejects invented authority',async()=>{
@@ -73,6 +82,21 @@ test('instance views allow empty default aliases while group overrides may remai
  expect(await (await dispatch('','GET',undefined,{list:async()=>({instances:[empty],legacyDefaultId:a})})).json()).toMatchObject({instances:[{defaultAliases:[]}]});
  expect(await (await dispatch('/'+a+'/config','GET',undefined,{config:async()=>empty})).json()).toMatchObject({defaultAliases:[]});
 });
+test('monitor retry accepts only failed or overflow and returns the strict evaluation view',async()=>{
+ const eid='a'.repeat(32),baseEvaluation={evaluationId:eid,twinId:a,groupId,messageId:'message',state:'pending' as const,reason:null,attempts:0,nextAttemptAt:1,taskId:null,groupRevision:3,monitorAction:'prompt' as const,createdAt:1,updatedAt:1};
+ const seen:unknown[]=[];const port={monitorRetry:async(user:string,twin:string,evaluation:string,input:unknown)=>{seen.push([user,twin,evaluation,input]);return baseEvaluation;}};
+ const result=await dispatch('/'+a+'/monitor-evaluations/'+eid+'/retry','POST',{},port);expect(result.status).toBe(200);expect(await result.json()).toEqual(baseEvaluation);expect(seen).toEqual([[owner,a,eid,{}]]);
+ await expect(dispatch('/'+a+'/monitor-evaluations/'+eid+'/retry','POST',{force:true},port)).rejects.toThrow();
+ const queued={...baseEvaluation,state:'queued' as const};await expect(dispatch('/'+a+'/monitor-evaluations/'+eid+'/retry','POST',{}, {monitorRetry:async()=>queued})).rejects.toThrow();
+ const stale={...baseEvaluation,state:'skipped_stale' as const};const staleResult=await dispatch('/'+a+'/monitor-evaluations/'+eid+'/retry','POST',{}, {monitorRetry:async()=>stale});expect(await staleResult.json()).toMatchObject({state:'skipped_stale'});
+});
+
+test('monitor retry preserves the producer messageId limit',async()=>{
+ const eid='a'.repeat(32),messageId='m'.repeat(4096),evaluation={evaluationId:eid,twinId:a,groupId,messageId,state:'pending' as const,reason:null,attempts:0,nextAttemptAt:1,taskId:null,groupRevision:3,monitorAction:'prompt' as const,createdAt:1,updatedAt:1};
+ const result=await dispatch('/'+a+'/monitor-evaluations/'+eid+'/retry','POST',{}, {monitorRetry:async()=>evaluation});
+ expect(result.status).toBe(200);const body=await result.json() as {messageId:string};expect(body.messageId).toHaveLength(4096);
+});
+
 test('telemetry is a read-only scoped route with strict view validation',async()=>{
  expect(twinInstancesRoute(base+'/'+a+'/telemetry','GET',parse)).toEqual({kind:'twinInstances',action:'telemetry',twinId:a});
  expect(twinInstancesRoute(base+'/'+a+'/telemetry','POST',parse)).toBeNull();

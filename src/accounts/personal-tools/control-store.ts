@@ -2,8 +2,10 @@ import { log } from "../../observability/logger.ts";
 import {TwinReceipts} from './digital-twin/receipts.ts';
 import {TwinInstanceCatchupStore} from './digital-twin/instance-catchup-store.ts';
 import {TwinInstances} from './digital-twin/instances.ts';
+import {TwinMonitorRunner, type TwinMonitorRunnerOptions} from './digital-twin/monitor-runner.ts';
+import {TwinMonitorStore} from './digital-twin/monitor-store.ts';
 import { runOfflineTwinUpgrade } from './digital-twin/offline-upgrade-gate.ts';
-import { migrateTwins35To36, twin35MigrationPolicy } from './digital-twin/multi-migration.ts';
+import { migrateTwins35To36, migrateTwins36To37, migrateTwins37To38, twin35MigrationPolicy, TWIN_MONITOR_SCHEMA, TWIN_INSTANCE_INSTRUCTION_SCHEMA } from './digital-twin/multi-migration.ts';
 import { historyArgv } from './digital-twin/history-parser.ts';
 import {TWIN_CATCHUP_SCHEMA, type TwinCatchupWindow} from "./digital-twin/catchup-store.ts";
 import { LoopStore } from "../../loops/store.ts";
@@ -643,7 +645,7 @@ function openControlDatabase(platformRoot: string, expireAuth: boolean, entry: "
   if (existing) {
     const fd=openSync(path,constants.O_RDONLY | constants.O_NOFOLLOW);const header=Buffer.alloc(100);
     try {
-      if(readSync(fd,header,0,100,0)!==100 || header.subarray(0,16).toString('binary')!=="SQLite format 3\0" || header.readUInt32BE(60)!==36) fail("UNAVAILABLE");
+      if(readSync(fd,header,0,100,0)!==100 || header.subarray(0,16).toString('binary')!=="SQLite format 3\0" || header.readUInt32BE(60)!==38) fail("UNAVAILABLE");
     } finally {closeSync(fd);}
   }
   let db: Database | undefined;
@@ -657,11 +659,13 @@ function openControlDatabase(platformRoot: string, expireAuth: boolean, entry: "
       try {
       if (statIfPresent(join(platformRoot,"control/twin-offline-upgrade.lease"))) fail("UNAVAILABLE");
       const version = database.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
-      if (version !== 0 && version !== 36) fail("UNAVAILABLE");
+      if (version !== 0 && version !== 38) fail("UNAVAILABLE");
       if (version === 0) {
         if (database.query("SELECT name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").get()) fail("UNAVAILABLE");
         database.exec(SCHEMA_V35);
         migrateTwins35To36(database);
+        migrateTwins36To37(database);
+        migrateTwins37To38(database);
       }
       // No adoption: a session still marked active belongs to a previous parent process. Its claim
       // stays occupied (nothing proves its processes closed); only the presentable state is fenced.
@@ -687,8 +691,8 @@ function openControlDatabase(platformRoot: string, expireAuth: boolean, entry: "
 export function migratePersonalControlToCurrent(database: Database): void {
   if(!database.inTransaction) fail("UNAVAILABLE");
   const version=database.query<{user_version:number},[]>("PRAGMA user_version").get()?.user_version;
-  if(version===36)return;
-  if(version===undefined || version<4 || version>35)fail("UNAVAILABLE");
+  if(version===38)return;
+  if(version===undefined || version<4 || version>37)fail("UNAVAILABLE");
   if(version===4) database.exec(MIGRATE_V4_TO_V5);
   if(version===4 || version===5) database.exec(MIGRATE_V5_TO_V6);
   if(version<=6) database.exec(MIGRATE_V6_TO_V7);
@@ -721,17 +725,19 @@ export function migratePersonalControlToCurrent(database: Database): void {
   if(version<=33) database.exec(TWIN_SELF_TRIGGER_SCHEMA + "PRAGMA user_version=34;");
   if(version<=34) database.exec(TWIN_CATCHUP_SCHEMA + "PRAGMA user_version=35;");
   migrateTwins35To36(database);
+  migrateTwins36To37(database);
+  migrateTwins37To38(database);
 }
 
 /** Trusted host descriptor; no CLI/user input can substitute migration code.
- * Only the complete, explicit 26→36 and 35→36 chains are quarantinable. */
+ * Only the complete, explicit 26→38 and 35→38 chains are quarantinable. */
 export const personalTwinQuarantineMigration = {
   migrate:migratePersonalControlToCurrent,
   policy:{
-    sourceVersions:[26,35,36],targetVersion:36,
+    sourceVersions:[26,35,36,37,38],targetVersion:38,
     versionMatrix:[[26,27,TWIN_SCHEMA],[27,28,TWIN_TRANSPORT_SCHEMA],[28,29,TWIN_STREAM_SCHEMA],
       [29,30,TWIN_QUEUE_SCHEMA],[30,31,TWIN_DELIVERY_SCHEMA],[31,32,TWIN_NOTICE_SCHEMA],
-      [32,33,TWIN_HOST_AUTH_SCHEMA],[33,34,TWIN_SELF_TRIGGER_SCHEMA],[34,35,TWIN_CATCHUP_SCHEMA],[35,36,twin35MigrationPolicy()]],
+      [32,33,TWIN_HOST_AUTH_SCHEMA],[33,34,TWIN_SELF_TRIGGER_SCHEMA],[34,35,TWIN_CATCHUP_SCHEMA],[35,36,twin35MigrationPolicy()],[36,37,{migration:migrateTwins36To37.toString(),schema:TWIN_MONITOR_SCHEMA}],[37,38,{migration:migrateTwins37To38.toString(),schema:TWIN_INSTANCE_INSTRUCTION_SCHEMA}]],
     dispatcher:migratePersonalControlToCurrent.toString(),multi:twin35MigrationPolicy(),
   },
 };
@@ -840,9 +846,9 @@ export class PersonalControlStore {
         let version: number | undefined;
         try { version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version; } // takes a SHARED lock
         catch { throw new PersonalRecoveryError("STORE_BUSY"); }
-        if (version !== undefined && version >= 4 && version < 36) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
+        if (version !== undefined && version >= 4 && version < 38) throw new PersonalRecoveryError("STORE_NEEDS_MIGRATION");
         if (version === 0) throw new PersonalRecoveryError("NOTHING_TO_RECOVER"); // empty file: a real open would only create the schema
-        if (version !== 36) fail("UNAVAILABLE");
+        if (version !== 38) fail("UNAVAILABLE");
         return new PersonalControlStore(db, () => true, true);
       } catch (error) {
         try { db?.close(); } catch { /* Keep cleanup details out of errors. */ }
@@ -872,10 +878,17 @@ export class PersonalControlStore {
   twinReceipts(agentRevision:(owner:string,agentId:string)=>number|null):TwinReceipts {
     if(this.#closed || this.#readOnly)fail("UNAVAILABLE");return new TwinReceipts(this.#db,this.#isUserEnabled,agentRevision);
   }
-  twinInstanceCatchup(agentRevision:(owner:string,agentId:string)=>number|null=()=>null):TwinInstanceCatchupStore {
+  twinMonitorStore(agentRevision:(owner:string,agentId:string)=>number|null=()=>null):TwinMonitorStore {
+    if(this.#closed || this.#readOnly)fail('UNAVAILABLE');return new TwinMonitorStore(this.#db,agentRevision);
+  }
+  twinMonitorRunner(options:Omit<TwinMonitorRunnerOptions,"store">):TwinMonitorRunner {
+    if(this.#closed || this.#readOnly)fail('UNAVAILABLE');
+    return new TwinMonitorRunner(this.#db,{...options,store:this.twinMonitorStore(options.agentRevision??(()=>1))});
+  }
+  twinInstanceCatchup(agentRevision:(owner:string,agentId:string)=>number|null=()=>null,observe?:(identity:import('./digital-twin/model.ts').TwinIdentity,event:import('./digital-twin/admission.ts').TwinMessage,routed:import('./digital-twin/routing.ts').TwinRouteResult,self:string)=>void):TwinInstanceCatchupStore {
     if(this.#closed || this.#readOnly)fail('UNAVAILABLE');
     const receipts=this.twinReceipts(agentRevision);
-    return new TwinInstanceCatchupStore(this.#db,this.#isUserEnabled,(window,event,self,now)=>receipts.ingestMember(window,event,self,now));
+    return new TwinInstanceCatchupStore(this.#db,this.#isUserEnabled,(window,event,self,now)=>receipts.ingestMember(window,event,self,now),observe===undefined?undefined:(window,event,routed,self,_now)=>observe(window.identity,event,routed,self));
   }
   /** Recovery repairs reference facts and reports exact missing assets, never runtime ownership. */
   recoverPluginReferences():{missing:PluginResourceSelection[];retained:number} {

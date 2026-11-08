@@ -3,6 +3,11 @@ export function record(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid metadata");
   return value as Record<string, unknown>;
 }
+/** Instructions are free-form text: newlines and tabs are user content, not control injection. */
+export function multilineText(value: unknown, maximum = 4000): string {
+  if (typeof value !== "string" || value.length > maximum || !value.isWellFormed() || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(value)) throw new Error("Invalid metadata");
+  return value;
+}
 export function text(value: unknown, maximum = 256): string {
   if (typeof value !== "string" || !value || value.length > maximum || !value.isWellFormed() || /[\u0000-\u001f\u007f-\u009f]/u.test(value)) throw new Error("Invalid metadata");
   return value;

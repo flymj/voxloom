@@ -69,7 +69,7 @@ test("draft decisions bind the owner, revision and digest, and reject extra fiel
 });
 test("group updates accept only revisioned mode and explicit enabled state", async () => {
   const id = "aaaaaaaa-1111-4111-8111-111111111111";
-  const group = { id, name: "Team", enabled: true, replyMode: "automatic", hostExecutionAuthorized: false, selfTriggerEnabled: false, triggerAliases: [], revision: 2, share: { skills: [], plugins: [], mcp: [] } };
+  const group = { id, name: "Team", enabled: true, replyMode: "automatic", hostExecutionAuthorized: false, selfTriggerEnabled: false, triggerAliases: [], revision: 2, instructions: "", monitorEnabled: false, monitorAction: "prompt", share: { skills: [], plugins: [], mcp: [] } };
   const calls: unknown[] = [];
   const twin = { updateGroup: async (user: string, groupId: string, data: unknown) => { calls.push([user, groupId, data]); return group; } };
   const http = new PersonalHttp({ origin, auth: { user: () => ({ userId: owner } as never) }, service: {} as never, twin } as never);
@@ -81,7 +81,7 @@ test("group updates accept only revisioned mode and explicit enabled state", asy
 
 test("group host-workspace consent is an explicit owner-scoped revisioned change", async () => {
   const id = "aaaaaaaa-1111-4111-8111-111111111111", calls: unknown[] = [];
-  const group = { id, name: "Team", enabled: true, replyMode: "approval", hostExecutionAuthorized: true, selfTriggerEnabled: false, triggerAliases: [], revision: 2, share: { skills: [], plugins: [], mcp: [] } };
+  const group = { id, name: "Team", enabled: true, replyMode: "approval", hostExecutionAuthorized: true, selfTriggerEnabled: false, triggerAliases: [], revision: 2, instructions: "", monitorEnabled: false, monitorAction: "prompt", share: { skills: [], plugins: [], mcp: [] } };
   const twin = { updateGroup: async (user: string, groupId: string, data: unknown) => { calls.push([user, groupId, data]); return group; } };
   const http = new PersonalHttp({ origin, auth: { user: () => ({ userId: owner } as never) }, service: {} as never, twin } as never);
   const response = await http.handle(new Request(origin + path + "/groups/" + id, { method: "PATCH", headers: { origin, "x-voxloom-account-id": owner, "content-type": "application/json" }, body: JSON.stringify({ expectedRevision: 1, hostExecutionAuthorized: true }) }));
@@ -90,7 +90,7 @@ test("group host-workspace consent is an explicit owner-scoped revisioned change
 });
 test("group trigger names are accepted only as bounded names, not regular expressions", async () => {
   const id = "aaaaaaaa-1111-4111-8111-111111111111", calls: unknown[] = [];
-  const group = { id, name: "Team", enabled: true, replyMode: "approval", hostExecutionAuthorized: false, selfTriggerEnabled: false, triggerAliases: ["kafe"], revision: 2, share: { skills: [], plugins: [], mcp: [] } };
+  const group = { id, name: "Team", enabled: true, replyMode: "approval", hostExecutionAuthorized: false, selfTriggerEnabled: false, triggerAliases: ["kafe"], revision: 2, instructions: "", monitorEnabled: false, monitorAction: "prompt", share: { skills: [], plugins: [], mcp: [] } };
   const twin = { updateGroup: async (_user: string, _groupId: string, data: unknown) => { calls.push(data); return group; } };
   const http = new PersonalHttp({ origin, auth: { user: () => ({ userId: owner } as never) }, service: {} as never, twin } as never);
   const patch = (triggerAliases: unknown) => http.handle(new Request(origin + path + "/groups/" + id, { method: "PATCH", headers: { origin, "x-voxloom-account-id": owner, "content-type": "application/json" }, body: JSON.stringify({ expectedRevision: 1, triggerAliases }) }));
@@ -114,7 +114,7 @@ test("sharing plans never accept client confirmations or fingerprints", async ()
 });
 test("self trigger opt-in travels through the group patch and view contracts", async () => {
   const id = "aaaaaaaa-1111-4111-8111-111111111111", calls: unknown[] = [];
-  const group = { id, name: "Team", enabled: true, replyMode: "approval", hostExecutionAuthorized: false, selfTriggerEnabled: true, triggerAliases: [], revision: 3, share: { skills: [], plugins: [], mcp: [] } };
+  const group = { id, name: "Team", enabled: true, replyMode: "approval", hostExecutionAuthorized: false, selfTriggerEnabled: true, triggerAliases: [], revision: 3, instructions: "", monitorEnabled: false, monitorAction: "prompt", share: { skills: [], plugins: [], mcp: [] } };
   const twin = { updateGroup: async (user: string, groupId: string, data: unknown) => { calls.push([user, groupId, data]); return group; } };
   const http = new PersonalHttp({ origin, auth: { user: () => ({ userId: owner } as never) }, service: {} as never, twin } as never);
   const patch = (body: unknown) => http.handle(new Request(origin + path + "/groups/" + id, { method: "PATCH", headers: { origin, "x-voxloom-account-id": owner, "content-type": "application/json" }, body: JSON.stringify(body) }));
@@ -129,7 +129,7 @@ test("self trigger opt-in travels through the group patch and view contracts", a
 test('plural routes use the same authenticated CSRF and session checks',async()=>{
  const calls:string[]=[],id='aaaaaaaa-1111-4111-8111-111111111111';let live=true;
  const observer={organizationId:'fixture-org',subjectId:'fixture-subject',generation:0};
- const instances={list:async(user:string)=>{calls.push(user);return {instances:[],legacyDefaultId:null}},create:async(user:string,data:any)=>{calls.push(user);return {id,name:data.name,agentId:data.agentId,enabled:false,revision:1,defaultAliases:data.defaultAliases,archivedAt:null,bindingCount:0,state:null,observer}}};
+ const instances={list:async(user:string)=>{calls.push(user);return {instances:[],legacyDefaultId:null}},create:async(user:string,data:any)=>{calls.push(user);return {id,name:data.name,agentId:data.agentId,enabled:false,revision:1,defaultAliases:data.defaultAliases,archivedAt:null,bindingCount:0,state:null,observer,additionalInstructions:''}}};
  const http=new PersonalHttp({origin,auth:{user:(request:Request)=>request.headers.has('cookie')&&live?{userId:owner} as never:null},service:{} as never,twinInstances:instances} as never);
  expect((await http.handle(new Request(origin+'/api/auth/v1/personal-digital-twins')))?.status).toBe(401);
  const make=(requestOrigin:string)=>new Request(origin+'/api/auth/v1/personal-digital-twins',{method:'POST',headers:{cookie:'s=1',origin:requestOrigin,'x-voxloom-account-id':owner,'content-type':'application/json'},body:JSON.stringify({name:'助手',agentId:'a',defaultAliases:['A']})});

@@ -5,12 +5,14 @@ import type {TwinHistoryBatch} from './history-batch.ts';
 import {memberCoveredThrough} from './history-batch.ts';
 import type {TwinCatchupWindow,TwinCatchupMessage} from './catchup-store.ts';
 import type { TwinIdentity } from './model.ts';
+import type { TwinRouteResult } from './routing.ts';
+import { TwinStore } from './store.ts';
 export const TWIN_INSTANCE_CATCHUP_SCHEMA = `CREATE TABLE twin_instance_catchup(group_id TEXT PRIMARY KEY REFERENCES twin_groups(id),twin_id TEXT NOT NULL REFERENCES twin_instances(id),owner TEXT NOT NULL,identity_json TEXT NOT NULL,binding_epoch TEXT NOT NULL,epoch TEXT NOT NULL,enabled_at INTEGER NOT NULL,through_ms INTEGER NOT NULL,revision INTEGER NOT NULL,reason TEXT,state TEXT NOT NULL,baseline_ids TEXT NOT NULL);`;
 export interface TwinInstanceCatchupWindow extends TwinCatchupWindow {twinId:string}
 interface Binding {id:string;twin_id:string;identity_json:string;conversation_id:string;context_epoch:string;revision:number;config_revision:number}
 interface Row { twin_id:string;binding_epoch:string; group_id: string; owner: string; identity_json: string; epoch: string; enabled_at: number; through_ms: number; revision: number; reason: string | null; state: 'initializing' | 'active'; baseline_ids: string; }
 export class TwinInstanceCatchupStore {
- constructor(private readonly db:Database,private readonly isUserEnabled:(owner:string)=>boolean,private readonly ingestMember?:(window:TwinInstanceCatchupWindow,event:TwinCatchupMessage,self:string,now:number)=>void) {}
+ constructor(private readonly db:Database,private readonly isUserEnabled:(owner:string)=>boolean,private readonly ingestMember?:(window:TwinInstanceCatchupWindow,event:TwinCatchupMessage,self:string,now:number)=>void,private readonly observeMember?:(window:TwinInstanceCatchupWindow,event:TwinCatchupMessage,routed:TwinRouteResult,self:string,now:number)=>void) {}
  eligible(owner:string):Binding[] {
   if(!this.isUserEnabled(owner))return [];
   const account=this.db.query<{state:string;generation:number;identity_json:string|null},[string]>("SELECT state,generation,identity_json FROM personal_accounts WHERE user_id=? AND provider='dws'").get(owner);
@@ -60,11 +62,23 @@ export class TwinInstanceCatchupStore {
   if(w.kind!=='messages'||!Array.isArray(records)||records.length>300)fail('INVALID_INPUT');
   const through=memberCoveredThrough(w,batch.from,batch.to);
   if(through===null||batch.from<w.from||batch.to>w.to||batch.to-batch.from>300000||JSON.stringify(batch.identity)!==JSON.stringify(w.identity)||batch.conversationId!==w.conversationId||!batch.members.some(m=>JSON.stringify(m)===JSON.stringify(w)))fail('CONFLICT');
+  const observations:Array<{event:TwinCatchupMessage;routed:TwinRouteResult}>=[];
   this.db.transaction(()=>{
    this.assertCurrent(w,now);const baseline=new Set<string>(JSON.parse(this.row(w.groupId)!.baseline_ids));
-   for(const event of records){if(event.type!=='message'||event.conversationId!==w.conversationId||!event.senderId)fail('CONFLICT');text(event.messageId,4096);if(!baseline.has(event.messageId))this.ingestMember!(w as TwinInstanceCatchupWindow,event,self,now);}
+   for(const event of records){
+    if(event.type!=='message'||event.conversationId!==w.conversationId||!event.senderId)fail('CONFLICT');text(event.messageId,4096);
+    if(baseline.has(event.messageId))continue;
+    this.ingestMember!(w as TwinInstanceCatchupWindow,event,self,now);
+    const identityJson=JSON.stringify(w.identity),trigger=this.db.query('SELECT 1 FROM twin_instance_triggers WHERE twin_id=? AND identity_json=? AND conversation_id=? AND message_id=?').get((w as TwinInstanceCatchupWindow).twinId,identityJson,event.conversationId,event.messageId);
+    const context=this.db.query('SELECT 1 FROM twin_instance_context WHERE twin_id=? AND identity_json=? AND conversation_id=? AND message_id=?').get((w as TwinInstanceCatchupWindow).twinId,identityJson,event.conversationId,event.messageId);
+    const twins=new TwinStore(this.db,()=>true),knownEcho=twins.knownTwinSent(w.identity,event.conversationId,event.messageId)||twins.knownTwinReplyEcho(w.identity,event,self);
+    // Known echoes are durably ignored by the monitor even when self-triggering is enabled; they never need message context.
+    const routed:TwinRouteResult=trigger?{state:'routed_alias',recipients:[{twinId:(w as TwinInstanceCatchupWindow).twinId,groupId:w.groupId}],expiresAt:now+86_400_000}:knownEcho?{state:'expired',recipients:[],expiresAt:now+86_400_000}:{state:context?'pending_mention':'suppressed',recipients:[],expiresAt:now+86_400_000};
+    observations.push({event,routed});
+   }
    this.assertCurrent(w,now);
    if(this.db.query('UPDATE twin_instance_catchup SET through_ms=?,revision=revision+1,reason=NULL WHERE group_id=? AND epoch=? AND revision=?').run(through,w.groupId,w.epoch,w.cursorRevision).changes!==1)fail('CONFLICT');
   }).immediate();
+  if(this.observeMember)for(const observation of observations)this.observeMember(w as TwinInstanceCatchupWindow,observation.event,observation.routed,self,now);
  }
 }

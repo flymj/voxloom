@@ -1195,7 +1195,7 @@ export async function startAdminConsole(options: {
       for (const result of personalService.pluginBootstrapStatus()) {
         if (result.reason !== null) console.warn(`VoxLoom plugin ${result.pluginId}: ${result.reason}`);
       }
-      if (!rehearsal.enabled) twinHost = personalService.createTwinHost(resolver, options.paths, mcpMount, platformKnowledge === null ? [] : platformKbs.kbs.map(kb => ({ id: kb.kbId, name: kb.name })));
+      if (!rehearsal.enabled) twinHost = personalService.createTwinHost(resolver, options.paths, mcpMount, platformKnowledge === null ? [] : platformKbs.kbs.map(kb => ({ id: kb.kbId, name: kb.name })), { complete: async input => await (await ensureRuntime()).completePrompt(input) });
       bindParentLinkRunEventsSink(personalService);
       accountContext.healthPersonal = { waitingForAccount: () => personalService!.waitingForAccount(), activeAuthProviders: (userId, at) => personalService!.activeAuthProviders(userId, at) };
       if (!rehearsal.enabled) {

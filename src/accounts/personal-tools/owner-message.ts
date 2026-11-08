@@ -8,7 +8,7 @@ import { PluginRegistry } from '../../plugins/registry.ts';
 import type { PersonalControlStore, PersonalRunScope } from './control-store.ts';
 import { ownerMessageArgsSchema, SelfExecutionError } from './self-protocol.ts';
 
-type Receipt = {status:'accepted'|'unknown'|'failed';reason?:string};
+export type Receipt = {status:'accepted'|'unknown'|'failed';reason?:string};
 const unknown:Receipt={status:'unknown',reason:'delivery_unconfirmed'};
 /** Private durable no-retry latch. Body, recipient and credentials never enter this database. */
 export class OwnerMessageLedger {
@@ -25,6 +25,11 @@ export class OwnerMessageLedger {
    if(row){if(row.digest!==digest)throw new SelfExecutionError('self_channel_conflict');return JSON.parse(row.result);}
    this.#db.query('INSERT INTO messages VALUES(?,?,?,?,?,?)').run(owner,task,key,digest,JSON.stringify(unknown),Date.now());return null;
   }).immediate();
+ }
+ read(owner:string,task:string,key:string):Receipt|null {
+  const row=this.#db.query<{result:string},[string,string,string]>('SELECT result FROM messages WHERE owner=? AND task=? AND key=?').get(owner,task,key);
+  if(!row)return null;
+  try {const value=JSON.parse(row.result) as Receipt;return value&&['accepted','unknown','failed'].includes(value.status)?value:null;} catch {return null;}
  }
  complete(owner:string,task:string,key:string,result:Receipt){this.#db.query('UPDATE messages SET result=? WHERE owner=? AND task=? AND key=?').run(JSON.stringify(result),owner,task,key);}
  close(){this.#db.close();}
@@ -70,6 +75,7 @@ export class OwnerMessageHost {
   finally {if(claim)try{this.store.releaseClaim(claim);}catch{/* Retain unconfirmed process closure. */}}
   this.#ledger.complete(userId,requestId,parsed.data.idempotency_key,result);return result;
  }
+ receipt(userId:string,requestId:string,key:string):Receipt|null {return this.#ledger.read(userId,requestId,key);}
  async shutdown(){await this.#host.shutdown();}
  close(){this.#ledger.close();}
 }

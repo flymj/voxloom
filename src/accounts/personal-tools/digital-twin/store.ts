@@ -60,9 +60,11 @@ function identity(value: TwinIdentity): string {
   return JSON.stringify({ ownerAccountId: text(value.ownerAccountId), organizationId: text(value.organizationId), subjectId: text(value.subjectId), generation: integer(value.generation, 1) });
 }
 type ConfigRow = { owner: string; agent_id: string; identity_json: string; enabled: number; revision: number };
-type GroupRow = { id: string; identity_json: string; conversation_id: string; name: string; enabled: number; reply_mode: "approval" | "automatic"; host_execution_authorized: number; self_trigger_enabled: number; trigger_aliases_json: string; scope_json: string; revision: number };
+type GroupRow = { id: string; identity_json: string; conversation_id: string; name: string; enabled: number; reply_mode: "approval" | "automatic"; host_execution_authorized: number; self_trigger_enabled: number; trigger_aliases_json: string; scope_json: string; revision: number; monitor_enabled?: number; monitor_action?: "owner" | "group" | "prompt" };
 const configView = (r: ConfigRow): TwinConfig => ({ ownerAccountId: r.owner, agentId: r.agent_id, identity: JSON.parse(r.identity_json), enabled: !!r.enabled, revision: r.revision });
-const groupView = (r: GroupRow): TwinGroup => ({ id: r.id, identity: JSON.parse(r.identity_json), conversationId: r.conversation_id, name: r.name, enabled: !!r.enabled, replyMode: r.reply_mode, hostExecutionAuthorized: !!r.host_execution_authorized, selfTriggerEnabled: !!r.self_trigger_enabled, triggerAliases: normalizeTwinAliases(JSON.parse(r.trigger_aliases_json)), shareScope: JSON.parse(r.scope_json), revision: r.revision });
+const promptOf = (db: Database, groupId: string): string => { try { return db.query<{instructions:string},[string]>('SELECT instructions FROM twin_group_instructions WHERE group_id=?').get(groupId)?.instructions ?? ""; } catch { return ""; } };
+const monitorReady = (db: Database): boolean => db.query<{name:string},[]>('PRAGMA table_info(twin_groups)').all().some(row=>row.name==='monitor_enabled');
+const groupView = (r: GroupRow, instructions = ""): TwinGroup => ({ id: r.id, identity: JSON.parse(r.identity_json), conversationId: r.conversation_id, name: r.name, enabled: !!r.enabled, replyMode: r.reply_mode, hostExecutionAuthorized: !!r.host_execution_authorized, selfTriggerEnabled: !!r.self_trigger_enabled, triggerAliases: normalizeTwinAliases(JSON.parse(r.trigger_aliases_json)), shareScope: JSON.parse(r.scope_json), revision: r.revision, instructions, monitorEnabled: !!r.monitor_enabled, monitorAction: r.monitor_action ?? "prompt" });
 
 export class TwinStore {
   constructor(private readonly db: Database, private readonly isEnabled: (owner: string) => boolean) {}
@@ -100,7 +102,8 @@ export class TwinStore {
         const instance=new TwinInstances(this.db,this.isEnabled).get(a.identity.ownerAccountId,a.twinId);
         const row=this.db.query<GroupRow,[string,string,string]>('SELECT * FROM twin_groups WHERE owner=? AND twin_id=? AND id=?').get(a.identity.ownerAccountId,a.twinId,a.groupId);
         const group=row?groupView(row):null;
-        return !!instance?.enabled && instance.archivedAt===null && instance.revision===a.configRevision && instance.agentId===a.agentId && identity(instance.identity)===identity(a.identity)
+        const monitorValid=a.triggerReason!=='content_monitor' || (!!a.evaluationId && group?.monitorEnabled===true && group.monitorAction===a.monitorAction && !!this.db.query('SELECT 1 FROM twin_monitor_evaluations WHERE evaluation_id=? AND twin_id=? AND group_id=? AND state=? AND task_id=? AND group_revision=? AND monitor_action=?').get(a.evaluationId,a.twinId,a.groupId,'queued',draft.taskId,a.groupRevision,a.monitorAction));
+        return monitorValid && !!instance?.enabled && instance.archivedAt===null && instance.revision===a.configRevision && instance.agentId===a.agentId && identity(instance.identity)===identity(a.identity)
           && !!group?.enabled && group.revision===a.groupRevision && group.replyMode===a.replyMode && group.conversationId===a.conversationId && identity(group.identity)===identity(a.identity) && group.shareScope.fingerprint===a.scopeFingerprint;
       }
       if(a.twinId!==undefined || a.version!==undefined)return false;
@@ -341,18 +344,18 @@ export class TwinStore {
           this.db.query("INSERT OR IGNORE INTO twin_groups(id,owner,identity_json,organization_id,subject_id,generation,conversation_id,name,enabled,reply_mode,scope_json,revision,twin_id,alias_override_json) VALUES(?,?,?,?,?,?,?,?,?,?,?, ?,?,?)").run(randomUUID(),i.ownerAccountId,ident,i.organizationId,i.subjectId,i.generation,c.conversation_id,c.name,0,"approval",JSON.stringify(emptyScope()),1,legacy,"[]");
         } else this.db.query("INSERT OR IGNORE INTO twin_groups(id,owner,identity_json,organization_id,subject_id,generation,conversation_id,name,enabled,reply_mode,scope_json,revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)").run(randomUUID(), i.ownerAccountId, ident, i.organizationId, i.subjectId, i.generation, c.conversation_id, c.name, 0, "approval", JSON.stringify(emptyScope()), 1);
         const row = this.isMulti()?this.db.query<GroupRow,[string,string,string,string]>('SELECT * FROM twin_groups WHERE owner=? AND twin_id=? AND identity_json=? AND conversation_id=?').get(i.ownerAccountId,legacy!,ident,c.conversation_id):this.db.query<GroupRow, [string, string, string, number, string]>("SELECT * FROM twin_groups WHERE owner=? AND organization_id=? AND subject_id=? AND generation=? AND conversation_id=?").get(i.ownerAccountId, i.organizationId, i.subjectId, i.generation, c.conversation_id); if(!row)fail("CONFLICT");
-        result.push(groupView(row));
+        result.push(groupView(row,promptOf(this.db,row.id)));
       }
       const count=this.isMulti()?this.db.query<{count:number},[string,string,string]>('SELECT count(*) AS count FROM twin_groups WHERE owner=? AND identity_json=? AND twin_id=?').get(i.ownerAccountId,ident,this.legacyDefaultId(i.ownerAccountId)!)!.count:this.db.query<{count:number},[string,string]>("SELECT count(*) AS count FROM twin_groups WHERE owner=? AND identity_json=?").get(i.ownerAccountId,ident)!.count;
       if(count>500) fail("twin_group_limit");
       return result;
     }).immediate();
   }
-  listGroups(owner: string): TwinGroup[] { this.owner(owner); const id=this.legacyDefaultId(owner);if(this.isMulti()) return id?this.db.query<GroupRow,[string,string]>('SELECT * FROM twin_groups WHERE owner=? AND twin_id=? ORDER BY id').all(owner,id).map(groupView):[];return this.db.query<GroupRow, [string]>("SELECT * FROM twin_groups WHERE owner=? ORDER BY id").all(owner).map(groupView); }
+  listGroups(owner: string): TwinGroup[] { this.owner(owner); const id=this.legacyDefaultId(owner);if(this.isMulti()) return id?this.db.query<GroupRow,[string,string]>('SELECT * FROM twin_groups WHERE owner=? AND twin_id=? ORDER BY id').all(owner,id).map(row=>groupView(row,promptOf(this.db,row.id))):[];return this.db.query<GroupRow, [string]>("SELECT * FROM twin_groups WHERE owner=? ORDER BY id").all(owner).map(row=>groupView(row,promptOf(this.db,row.id))); }
   listCurrentGroups(owner:string):TwinGroup[] {
     const config=this.getConfig(owner);if(!config)return [];
     const rows=this.isMulti()?this.db.query<GroupRow,[string,string,string]>('SELECT * FROM twin_groups WHERE owner=? AND identity_json=? AND twin_id=? ORDER BY id LIMIT 501').all(owner,identity(config.identity),this.legacyDefaultId(owner)!):this.db.query<GroupRow,[string,string]>("SELECT * FROM twin_groups WHERE owner=? AND identity_json=? ORDER BY id LIMIT 501").all(owner,identity(config.identity));
-    if(rows.length>500) fail("twin_group_limit");return rows.map(groupView);
+    if(rows.length>500) fail("twin_group_limit");return rows.map(row=>groupView(row,promptOf(this.db,row.id)));
   }
   context(i: TwinIdentity, conversationId: string): Array<Extract<TwinTransportRecord, {type: "message" | "mention"}>> {
     const ident = this.current(i); text(conversationId);
@@ -411,6 +414,8 @@ export class TwinStore {
   /** The caller supplies only the host admission snapshot; durable active/draft records corroborate it. */
   noticeForTask(taskId: string, authority: TwinDeliveryAuthority, reason: "resource_changed" | "resource_unavailable", now = Date.now()): TwinDraft | null {
     text(taskId); integer(now);
+    // Owner monitoring never falls back to the originating group, including resource failures.
+    if (authority.triggerReason === "content_monitor" && authority.monitorAction === "owner") return null;
     return this.db.transaction(() => {
       const ident = identity(authority.identity);
       const prior = this.deliveryForTask(taskId);
@@ -550,21 +555,28 @@ export class TwinStore {
   }
   updateGroup(owner: string, id: string, patch: TwinGroupPatch, expectedRevision: number): TwinGroup {
     this.owner(owner); text(id); integer(expectedRevision, 1); integer(expectedRevision + 1, 1);
-    if (!patch || typeof patch !== "object" || Object.keys(patch).some(k => !["enabled", "replyMode", "hostExecutionAuthorized", "selfTriggerEnabled", "triggerAliases", "shareScope"].includes(k)) || (patch.enabled !== undefined && typeof patch.enabled !== "boolean") || (patch.hostExecutionAuthorized !== undefined && typeof patch.hostExecutionAuthorized !== "boolean") || (patch.selfTriggerEnabled !== undefined && typeof patch.selfTriggerEnabled !== "boolean") || (patch.replyMode !== undefined && patch.replyMode !== "approval" && patch.replyMode !== "automatic")) fail("INVALID_INPUT");
+    if (!patch || typeof patch !== "object" || Object.keys(patch).some(k => !["enabled", "replyMode", "hostExecutionAuthorized", "selfTriggerEnabled", "triggerAliases", "shareScope", "instructions", "monitorEnabled", "monitorAction"].includes(k)) || (patch.enabled !== undefined && typeof patch.enabled !== "boolean") || (patch.hostExecutionAuthorized !== undefined && typeof patch.hostExecutionAuthorized !== "boolean") || (patch.selfTriggerEnabled !== undefined && typeof patch.selfTriggerEnabled !== "boolean") || (patch.replyMode !== undefined && patch.replyMode !== "approval" && patch.replyMode !== "automatic") || (patch.instructions !== undefined && (typeof patch.instructions !== "string" || patch.instructions.length > 4000)) || (patch.monitorEnabled !== undefined && typeof patch.monitorEnabled !== "boolean") || (patch.monitorAction !== undefined && !["owner", "group", "prompt"].includes(patch.monitorAction))) fail("INVALID_INPUT");
     let aliases: string[] | undefined; try { aliases = patch.triggerAliases === undefined ? undefined : normalizeTwinAliases(patch.triggerAliases); } catch { fail("INVALID_INPUT"); }
     const newScope = patch.shareScope === undefined ? undefined : scope(patch.shareScope);
     return this.db.transaction(() => {
       const row = this.db.query<GroupRow, [string, string]>("SELECT * FROM twin_groups WHERE owner=? AND id=?").get(owner, id); if (!row) fail("NOT_FOUND");
       if (row.revision !== expectedRevision) fail("CONFLICT"); this.current(JSON.parse(row.identity_json));
+      const instructions=patch.instructions??promptOf(this.db,id),monitorEnabled=patch.monitorEnabled??!!row.monitor_enabled,monitorAction=patch.monitorAction??row.monitor_action??"prompt";
+      if(monitorEnabled&&instructions.trim()==="")fail("INVALID_INPUT");
       const legacy=this.legacyDefaultId(owner);
       if(this.isMulti()) {
         if(!legacy || !this.db.query('SELECT 1 FROM twin_groups WHERE id=? AND twin_id=?').get(id,legacy)) fail('NOT_FOUND');
-        new TwinInstances(this.db,this.isEnabled).updateGroupRouting(owner,legacy,id,expectedRevision,{...(patch.enabled===undefined?{}:{enabled:patch.enabled}),...(aliases===undefined?{}:{aliasOverride:aliases})});
+        new TwinInstances(this.db,this.isEnabled).updateGroupRouting(owner,legacy,id,expectedRevision,{...(patch.enabled===undefined?{}:{enabled:patch.enabled}),...(patch.replyMode===undefined?{}:{replyMode:patch.replyMode}),...(patch.hostExecutionAuthorized===undefined?{}:{hostExecutionAuthorized:patch.hostExecutionAuthorized}),...(patch.selfTriggerEnabled===undefined?{}:{selfTriggerEnabled:patch.selfTriggerEnabled}),...(aliases===undefined?{}:{aliasOverride:aliases}),...(patch.instructions===undefined?{}:{instructions:patch.instructions}),...(patch.monitorEnabled===undefined?{}:{monitorEnabled:patch.monitorEnabled}),...(patch.monitorAction===undefined?{}:{monitorAction:patch.monitorAction})});
       }
       this.terminate("identity_json=? AND conversation_id=?", [row.identity_json,row.conversation_id], "group_changed", Date.now());
-      this.db.query("UPDATE twin_groups SET enabled=?,reply_mode=?,host_execution_authorized=?,self_trigger_enabled=?,trigger_aliases_json=?,scope_json=?,revision=revision+? WHERE owner=? AND id=?").run(Number(patch.enabled ?? !!row.enabled), patch.replyMode ?? row.reply_mode, Number(patch.hostExecutionAuthorized ?? !!row.host_execution_authorized), Number(patch.selfTriggerEnabled ?? !!row.self_trigger_enabled), aliases === undefined ? row.trigger_aliases_json : JSON.stringify(aliases), newScope ? JSON.stringify(newScope) : row.scope_json, this.isMulti()?0:1, owner, id);
+      if(this.isMulti()&&monitorReady(this.db))this.db.query("UPDATE twin_groups SET enabled=?,reply_mode=?,host_execution_authorized=?,self_trigger_enabled=?,trigger_aliases_json=?,scope_json=?,monitor_enabled=?,monitor_action=?,revision=revision+0 WHERE owner=? AND id=?").run(Number(patch.enabled ?? !!row.enabled), patch.replyMode ?? row.reply_mode, Number(patch.hostExecutionAuthorized ?? !!row.host_execution_authorized), Number(patch.selfTriggerEnabled ?? !!row.self_trigger_enabled), aliases === undefined ? row.trigger_aliases_json : JSON.stringify(aliases), newScope ? JSON.stringify(newScope) : row.scope_json, Number(monitorEnabled), monitorAction, owner, id);
+      else {
+        if(patch.monitorEnabled!==undefined||patch.monitorAction!==undefined)fail("INVALID_INPUT");
+        this.db.query(`UPDATE twin_groups SET enabled=?,reply_mode=?,host_execution_authorized=?,self_trigger_enabled=?,trigger_aliases_json=?,scope_json=?,revision=revision+${this.isMulti()?0:1} WHERE owner=? AND id=?`).run(Number(patch.enabled ?? !!row.enabled), patch.replyMode ?? row.reply_mode, Number(patch.hostExecutionAuthorized ?? !!row.host_execution_authorized), Number(patch.selfTriggerEnabled ?? !!row.self_trigger_enabled), aliases === undefined ? row.trigger_aliases_json : JSON.stringify(aliases), newScope ? JSON.stringify(newScope) : row.scope_json, owner, id);
+      }
+      if(patch.instructions!==undefined)this.db.query('INSERT INTO twin_group_instructions(group_id,instructions,updated_at) VALUES(?,?,?) ON CONFLICT(group_id) DO UPDATE SET instructions=excluded.instructions,updated_at=excluded.updated_at').run(id,patch.instructions,Date.now());
       this.selfCatchup().sync(owner);
-      return groupView(this.db.query<GroupRow, [string, string]>("SELECT * FROM twin_groups WHERE owner=? AND id=?").get(owner, id)!);
+      return groupView(this.db.query<GroupRow, [string, string]>("SELECT * FROM twin_groups WHERE owner=? AND id=?").get(owner, id)!,promptOf(this.db,id));
     }).immediate();
   }
 }

@@ -20,6 +20,8 @@ import { TwinCardStore } from './card-store.ts';
 import { cardAwareSender, ensureTwinCard, failTwinCard, refreshTwinCards, settleTwinCards, twinCardFailureReason } from './card-runtime.ts';
 import type { TwinCardDwsPort } from './card-port.ts';
 import { PersonalTraceStore } from '../../../trace/trace-store.ts';
+import { RuntimeMonitorEvaluator, type MonitorCompletionInput, type MonitorModelResolution } from './monitor-model.ts';
+import type { TwinMonitorRunner } from './monitor-runner.ts';
 
 /** Probe causes map to distinct transport codes so the console can point at the real blocker. */
 const PROBE_FAILURES = {
@@ -36,9 +38,9 @@ const PROBE_FAILURES = {
 } as const satisfies Record<TwinProbeFailure,"UNAVAILABLE"|"twin_dws_not_connected"|"twin_dws_not_ready"|"twin_dws_busy"|"twin_dws_command_failed"|"twin_dws_authority_invalid"|"twin_contract_unavailable">;
 
 type Agents = { list(owner: string): Array<{ ownerAccountId: string; agentId: string; revision: number; kind?: string }>; knowledge?(owner: string, ref: { ownerAccountId: string; agentId: string }): readonly string[] | null };
-type Service = { twinAdmissionPort(owner: string, agents: Agents): TwinAdmissionPort; admitDigitalTwinInstanceTask?: (input: Parameters<import('../service.ts').PersonalToolsService['admitDigitalTwinInstanceTask']>[0]) => ReturnType<import('../service.ts').PersonalToolsService['admitDigitalTwinInstanceTask']>; taskEventsPage?: (userId: string, taskId: string, after: number, limit: number) => { events: import('../run-events/model.ts').LoggedEvent[] } };
-type Owner = { catchup:SharedTwinCatchupRunner; consumer: TwinTriggerConsumer; delivery: TwinDelivery; listener: ReturnType<typeof createManagedTwinListener>; shared:SharedTwinListener|null; startup:AbortController|null; startupTask:Promise<string|null>|null; instances:Map<string,TwinInstanceTriggerConsumer>; identity: TwinIdentity; stopRetention: () => void };
-const groupView = (group: TwinGroup) => ({ id: group.id, name: group.name, enabled: group.enabled, replyMode: group.replyMode, hostExecutionAuthorized: group.hostExecutionAuthorized, selfTriggerEnabled: group.selfTriggerEnabled, triggerAliases: group.triggerAliases, revision: group.revision, share: { skills: group.shareScope.skills.items.flatMap(item => item.kind === "skill" ? [item.name] : []), plugins: group.shareScope.plugins.map(item => ({ id: item.pluginId, level: item.confirmedLevel })), mcp: group.shareScope.mcp.map(server => ({ serverId: server.serverId, tools: server.tools.map(tool => ({ name: tool.name, level: tool.confirmedLevel })) })), knowledge: group.shareScope.knowledge?.items ?? [] } });
+type Service = { twinAdmissionPort(owner: string, agents: Agents): TwinAdmissionPort; admitDigitalTwinInstanceTask?: (input: Parameters<import('../service.ts').PersonalToolsService['admitDigitalTwinInstanceTask']>[0]) => ReturnType<import('../service.ts').PersonalToolsService['admitDigitalTwinInstanceTask']>; taskEventsPage?: (userId: string, taskId: string, after: number, limit: number) => { events: import('../run-events/model.ts').LoggedEvent[] }; twinMonitorModel?: (owner: string, agentId: string) => MonitorModelResolution | null; ownerMessageReceipt?: (userId: string, requestId: string, key: string) => import('../owner-message.ts').Receipt | null };
+type Owner = { catchup:SharedTwinCatchupRunner; consumer: TwinTriggerConsumer; delivery: TwinDelivery; listener: ReturnType<typeof createManagedTwinListener>; shared:SharedTwinListener|null; startup:AbortController|null; startupTask:Promise<string|null>|null; instances:Map<string,TwinInstanceTriggerConsumer>; identity: TwinIdentity; stopRetention: () => void; monitor: TwinMonitorRunner | undefined };
+const groupView = (group: TwinGroup) => ({ id: group.id, name: group.name, enabled: group.enabled, replyMode: group.replyMode, hostExecutionAuthorized: group.hostExecutionAuthorized, selfTriggerEnabled: group.selfTriggerEnabled, triggerAliases: group.triggerAliases, revision: group.revision, instructions: group.instructions, monitorEnabled: group.monitorEnabled, monitorAction: group.monitorAction, share: { skills: group.shareScope.skills.items.flatMap(item => item.kind === "skill" ? [item.name] : []), plugins: group.shareScope.plugins.map(item => ({ id: item.pluginId, level: item.confirmedLevel })), mcp: group.shareScope.mcp.map(server => ({ serverId: server.serverId, tools: server.tools.map(tool => ({ name: tool.name, level: tool.confirmedLevel })) })), knowledge: group.shareScope.knowledge?.items ?? [] } });
 export function guardTwinAdmission(base: TwinAdmissionPort, prepare: (group: TwinGroup) => Promise<"changed" | "unavailable" | null>): TwinAdmissionPort {
   return { ...base, admit: async input => { const issue = await prepare(input.group); if (issue) throw new TwinAdmissionInvalidError(issue === "changed" ? "resource_changed" : "resource_unavailable"); return base.admit(input); } };
 }
@@ -68,7 +70,7 @@ export class TwinHost implements TwinHttpPort {
   private stopping = false;
   private stopPromise: Promise<void> | null = null;
   private readonly platformKnowledge: readonly { id: string; name: string }[];
-  constructor(private readonly control: PersonalControlStore, private readonly service: Service, private readonly agents: Agents, private readonly resources?: TwinResourceAuthority, platformKnowledge: readonly { id: string; name: string }[] = []) {
+  constructor(private readonly control: PersonalControlStore, private readonly service: Service, private readonly agents: Agents, private readonly resources?: TwinResourceAuthority, platformKnowledge: readonly { id: string; name: string }[] = [], private readonly monitorCompletion?: { complete: (input: MonitorCompletionInput) => Promise<string> }) {
     this.platformKnowledge = platformKnowledge;
     this.managed = createManagedDwsContractHost(control);
     this.instanceHttp=createTwinInstanceHttpHost(control,agents,this,this.managed,resources);
@@ -131,6 +133,15 @@ export class TwinHost implements TwinHttpPort {
     if (!current || current.revision !== group.revision || current.shareScope.fingerprint !== scope.fingerprint || this.resources?.current(owner, scope) !== true) return false;
     this.resourceIssues.delete(group.id); this.prepared.add(scope.fingerprint); if (!recent) this.freshScopes.set(scope.fingerprint, Date.now()); return true;
   }
+  private monitorFor(identity:TwinIdentity):TwinMonitorRunner|undefined {
+    if(!this.monitorCompletion)return undefined;
+    const complete=this.monitorCompletion.complete;
+    return this.control.twinMonitorRunner({identity,evaluator:new RuntimeMonitorEvaluator({complete,resolveModel:group=>{
+      const owner=group.identity.ownerAccountId,instance=this.control.twinInstances().get(owner,group.twinId);
+      if(!instance||JSON.stringify(instance.identity)!==JSON.stringify(identity)||!this.service.twinMonitorModel)throw Error('twin_monitor_model_unavailable');
+      const resolved=this.service.twinMonitorModel(owner,instance.agentId);if(!resolved)throw Error('twin_monitor_model_unavailable');return resolved;
+    }}),maxConcurrentInbox:2,now:Date.now,agentRevision:(owner,id)=>this.agents.list(owner).find(a=>a.ownerAccountId===owner&&a.agentId===id)?.revision??null});
+  }
   private instanceConsumer(owner:string,instance:import('./instances.ts').TwinInstance):TwinInstanceTriggerConsumer {
     const queue=this.control.twinReceipts((user,id)=>this.agents.list(user).find(a=>a.ownerAccountId===user&&a.agentId===id)?.revision??null);
     return new TwinInstanceTriggerConsumer(owner,instance.id,instance.identity,queue,{admit:async input=>{
@@ -150,11 +161,26 @@ export class TwinHost implements TwinHttpPort {
       }
     }},Date.now,{batch:true});
   }
+  async instanceMonitorRetry(owner:string,twinId:string,evaluationId:string) {
+    return this.track(()=>this.serialize(owner,async()=>{
+      const state=this.owners.get(owner),instance=this.control.twinInstances().get(owner,twinId);
+      if(!instance||instance.archivedAt!==null||JSON.stringify(instance.identity)!==JSON.stringify(state?.identity))fail('NOT_FOUND');
+      if(!state?.monitor)fail('UNAVAILABLE');
+      const evaluation=this.control.twinMonitorStore().get(evaluationId);
+      if(!evaluation||evaluation.twinId!==twinId||evaluation.owner!==owner)fail('NOT_FOUND');
+      return state.monitor.retry(evaluationId);
+    }));
+  }
   async instanceChanged(owner:string,twinId:string):Promise<void> {
     return this.track(()=>this.serialize(owner,async()=>{
       if(!this.started)return;
       const state=this.owners.get(owner);
       if(!state || !state.shared) {await this.reconfigure(owner);return;}
+      const previousMonitor=state.monitor;
+      // Swap the observation target before joining the old evaluator; listener and catch-up never see an empty monitor.
+      state.monitor=this.monitorFor(state.identity);
+      await previousMonitor?.stop();
+      this.control.twinMonitorStore().markIdentityStale(state.identity,Date.now());
       await state.delivery.drainInstance(twinId);
       const instances=this.control.twinInstances().list(owner);
       const live=new Set(instances.filter(instance=>JSON.stringify(instance.identity)===JSON.stringify(state.identity)).map(instance=>instance.id));
@@ -288,7 +314,7 @@ export class TwinHost implements TwinHttpPort {
     const legacyGap=this.control.digitalTwins().hasLegacyCoverageGap(owner);
     return { state: state.state, reason: state.reason ?? (legacyGap ? "legacy_time_unknown" : null), coverage: state.coverage ?? (legacyGap ? "uncertain" : null), history, resourceIssues, lastEventAt:state.lastEventAt??null, catchup:this.control.digitalTwins().selfCatchup().status(owner).map(item=>({groupId:item.groupId,state:item.state,reason:item.reason,through:item.through})) };
   }
-  async updateGroup(owner: string, id: string, input: { expectedRevision: number; enabled?: boolean; replyMode?: "approval" | "automatic"; hostExecutionAuthorized?: boolean; selfTriggerEnabled?: boolean; triggerAliases?: string[] }) {
+  async updateGroup(owner: string, id: string, input: { expectedRevision: number; enabled?: boolean; replyMode?: "approval" | "automatic"; hostExecutionAuthorized?: boolean; selfTriggerEnabled?: boolean; triggerAliases?: string[]; instructions?: string; monitorEnabled?: boolean; monitorAction?: TwinGroup["monitorAction"] }) {
     return this.track(() => this.serialize(owner, async () => {
     if (this.stopping || this.accountFences.get(owner)?.count) fail("CONFLICT");
     await this.drainOwner(owner, "dws");
@@ -296,7 +322,7 @@ export class TwinHost implements TwinHttpPort {
     if (this.accountFences.get(owner)?.count) fail("CONFLICT");
     const identity = this.identity(owner), existing = this.control.digitalTwins().listGroups(owner).find(group => group.id === id);
     if (!existing || JSON.stringify(existing.identity) !== JSON.stringify(identity)) fail("NOT_FOUND");
-    const group = this.control.digitalTwins().updateGroup(owner, id, { ...(input.enabled === undefined ? {} : { enabled: input.enabled }), ...(input.replyMode === undefined ? {} : { replyMode: input.replyMode }), ...(input.hostExecutionAuthorized === undefined ? {} : { hostExecutionAuthorized: input.hostExecutionAuthorized }), ...(input.selfTriggerEnabled === undefined ? {} : { selfTriggerEnabled: input.selfTriggerEnabled }), ...(input.triggerAliases === undefined ? {} : { triggerAliases: input.triggerAliases }) }, input.expectedRevision);
+    const group = this.control.digitalTwins().updateGroup(owner, id, { ...(input.enabled === undefined ? {} : { enabled: input.enabled }), ...(input.replyMode === undefined ? {} : { replyMode: input.replyMode }), ...(input.hostExecutionAuthorized === undefined ? {} : { hostExecutionAuthorized: input.hostExecutionAuthorized }), ...(input.selfTriggerEnabled === undefined ? {} : { selfTriggerEnabled: input.selfTriggerEnabled }), ...(input.triggerAliases === undefined ? {} : { triggerAliases: input.triggerAliases }), ...(input.instructions === undefined ? {} : { instructions: input.instructions }), ...(input.monitorEnabled === undefined ? {} : { monitorEnabled: input.monitorEnabled }), ...(input.monitorAction === undefined ? {} : { monitorAction: input.monitorAction }) }, input.expectedRevision);
     return groupView(group);
     } finally { if (this.started) await this.reconfigure(owner); }
     }));
@@ -356,7 +382,7 @@ export class TwinHost implements TwinHttpPort {
   }
   private async reconfigure(owner: string): Promise<void> {
     const previous = this.owners.get(owner);
-    if (previous) { try { await previous.catchup.stop(); await previous.shared?.stop(); await previous.listener.stop(); previous.stopRetention(); await previous.delivery.drain(); await previous.consumer.drain(); await Promise.all([...previous.instances.values()].map(c=>c.drain())); this.owners.delete(owner); } catch(error) { this.held.add(owner); throw error; } }
+    if (previous) { try { await previous.catchup.stop(); await previous.shared?.stop(); await previous.listener.stop(); await previous.monitor?.stop(); previous.stopRetention(); await previous.delivery.drain(); await previous.consumer.drain(); await Promise.all([...previous.instances.values()].map(c=>c.drain())); this.owners.delete(owner); } catch(error) { this.held.add(owner); throw error; } }
     if (this.stopping || this.held.has(owner) || this.accountFences.get(owner)?.count || this.accountFences.get(owner)?.revoked) return;
     const store = this.control.digitalTwins();
     let config; try { config = store.getConfig(owner); } catch { config = null; }
@@ -365,6 +391,7 @@ export class TwinHost implements TwinHttpPort {
     let connected:TwinIdentity|undefined;try{connected=this.identity(owner);}catch{/* Historical work remains recoverable without a live account. */}
     const identity = connected ?? config?.identity ?? ownerInstances().find(i=>i.enabled && i.archivedAt===null)?.identity ?? store.activeForOwner(owner)[0]?.identity ?? store.deliveryHistory(owner, 1)[0]?.authority.identity;
     if (!identity) return;
+    this.control.twinMonitorStore().markIdentityStale(identity,Date.now());
     const baseAdmission = this.service.twinAdmissionPort(owner, this.agents);
     const admission = guardTwinAdmission(baseAdmission, async group => await this.prepareGroup(owner, group) ? null : this.resourceIssues.get(group.id) ?? "changed");
     const consumer = new TwinTriggerConsumer(store, identity, admission, { resourceNotices: true });
@@ -381,14 +408,15 @@ export class TwinHost implements TwinHttpPort {
       const cards = this.cards;
       return cards === null ? text : cardAwareSender({ cards, port: this.cardPort, text,
         draftFor: idempotencyKey => this.control.digitalTwins().deliveryDraft(idempotencyKey) });
-    });
+    }, Date.now, (userId, taskId, key) => this.service.ownerMessageReceipt?.(userId, taskId, key) ?? null);
     const listener = createManagedTwinListener(this.control, this.managed, owner, (i, group, message) => delivery.isKnownSent(i, group, message), {
       agents: this.agents, observeOwnerReply: (i, group, trigger, message) => delivery.observeOwnerReply(i, group, trigger, message),
     });
+    const monitor=this.monitorFor(identity);
     const historyPort=new ManagedTwinDwsPort(this.control,this.managed);
-    const catchupStore=this.control.twinInstanceCatchup((user,id)=>this.agents.list(user).find(a=>a.ownerAccountId===user&&a.agentId===id)?.revision??null);
+    const catchupStore=this.control.twinInstanceCatchup((user,id)=>this.agents.list(user).find(a=>a.ownerAccountId===user&&a.agentId===id)?.revision??null,(current,event,routed,self)=>state.monitor?.observe(current,event,routed,self));
     const catchup=new SharedTwinCatchupRunner(owner,{eligible:user=>catchupStore.eligible(user).length>0,windows:(user,now)=>catchupStore.windows(user,now),read:(batch,signal)=>historyPort.historyBatch(batch,signal),current:window=>catchupStore.current(window),commitBaseline:(window,ids,now)=>catchupStore.commitBaseline(window,ids,now),commitMessages:(window,batch,records,self,now)=>catchupStore.commitMessages(window,batch,records,self,now),report:(window,reason)=>catchupStore.reason(window,reason)});
-    const state: Owner = { catchup, consumer, delivery, listener, shared:null, startup:null, startupTask:null, instances:consumers, identity, stopRetention: () => {} };
+    const state: Owner = { catchup, consumer, delivery, listener, shared:null, startup:null, startupTask:null, instances:consumers, identity, stopRetention: () => {}, monitor };
     this.owners.set(owner, state);
     delivery.recoverInterrupted(owner);
     if (config) for (const group of store.listGroups(owner)) if (group.enabled) await this.prepareGroup(owner, group);
@@ -409,7 +437,7 @@ export class TwinHost implements TwinHttpPort {
       if(startup.signal.aborted || this.stopping || this.accountFences.get(owner)?.count || this.accountFences.get(owner)?.revoked || signature()!==initial)return;
       if(!self)throw Error('self_identity_unverified');
       const port=new ManagedTwinDwsPort(this.control,this.managed,undefined,(i,selection)=>this.managed.selfMatchesSelection(i,selection,self));
-      state.shared=new SharedTwinListener(identity,port,demand,event=>{if(store.knownTwinSent(identity,event.conversationId,event.messageId)||store.knownTwinReplyEcho(identity,event,self))return;if(event.senderId===self&&event.replyToMessageId)delivery.observeOwnerReply(identity,event.conversationId,event.replyToMessageId,event.messageId);queue.ingest(identity,event,self,Date.now());});
+      state.shared=new SharedTwinListener(identity,port,demand,event=>{if(store.knownTwinSent(identity,event.conversationId,event.messageId)||store.knownTwinReplyEcho(identity,event,self))return;if(event.senderId===self&&event.replyToMessageId)delivery.observeOwnerReply(identity,event.conversationId,event.replyToMessageId,event.messageId);const routed=queue.ingest(identity,event,self,Date.now());state.monitor?.observe(identity,event,routed,self);});
       await state.shared.reconcile();
       catchup.start();
     }
@@ -561,7 +589,7 @@ export class TwinHost implements TwinHttpPort {
     const draining = this.serialize(owner, async () => {
       const state = this.owners.get(owner);
       if (state) {
-        await state.catchup.stop(); await state.shared?.stop(); await state.listener.stop(); await this.running;
+        await state.catchup.stop(); await state.shared?.stop(); await state.listener.stop(); await state.monitor?.stop(); await this.running;
         state.stopRetention(); await state.delivery.drain(); await state.consumer.drain(); await Promise.all([...state.instances.values()].map(c=>c.drain()));
         if (this.owners.get(owner) === state) this.owners.delete(owner);
       }
@@ -591,6 +619,7 @@ export class TwinHost implements TwinHttpPort {
     await Promise.allSettled([...this.owners.values()].flatMap(state=>state.startupTask?[state.startupTask]:[]));
     await Promise.allSettled([...this.owners.values()].map(state=>state.catchup.stop()));
     const listeners = await Promise.allSettled([...this.owners.values()].flatMap(state => [state.listener.stop(),...(state.shared?[state.shared.stop()]:[])]));
+    await Promise.allSettled([...this.owners.values()].map(state=>state.monitor?.stop()));
     await Promise.allSettled([...this.jobs]);
     await this.running;
     for (const state of this.owners.values()) { state.stopRetention(); await state.delivery.drain(); await state.consumer.drain(); await Promise.all([...state.instances.values()].map(c=>c.drain())); }
