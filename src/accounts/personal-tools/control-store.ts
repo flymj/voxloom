@@ -4,7 +4,7 @@ import {TwinInstanceCatchupStore} from './digital-twin/instance-catchup-store.ts
 import {TwinInstances} from './digital-twin/instances.ts';
 import {TwinMonitorRunner, type TwinMonitorRunnerOptions} from './digital-twin/monitor-runner.ts';
 import {TwinMonitorStore} from './digital-twin/monitor-store.ts';
-import { runOfflineTwinUpgrade } from './digital-twin/offline-upgrade-gate.ts';
+import { runOfflineTwinUpgrade,runOfflineTwinAdditiveUpgrade } from './digital-twin/offline-upgrade-gate.ts';
 import { migrateTwins35To36, migrateTwins36To37, migrateTwins37To38, twin35MigrationPolicy, TWIN_MONITOR_SCHEMA, TWIN_INSTANCE_INSTRUCTION_SCHEMA } from './digital-twin/multi-migration.ts';
 import { historyArgv } from './digital-twin/history-parser.ts';
 import {TWIN_CATCHUP_SCHEMA, type TwinCatchupWindow} from "./digital-twin/catchup-store.ts";
@@ -742,10 +742,12 @@ export const personalTwinQuarantineMigration = {
   },
 };
 
-/** Explicit operator-only offline migration; no HTTP or model-accessible permit exists. */
-export function upgradePersonalTwinDatabase(platformRoot: string): void {
+/** Explicit operator-only offline migration; no HTTP or model-accessible permit exists.
+ * Additive preservation retains occupied cleanup fences, never revokes or closes them. */
+export function upgradePersonalTwinDatabase(platformRoot: string,options:{preserveRuntimeFences?:boolean}={}): void {
   const path=storagePath(platformRoot,true);
-  runOfflineTwinUpgrade(path,migratePersonalControlToCurrent);
+  if(options.preserveRuntimeFences===true)runOfflineTwinAdditiveUpgrade(path);
+  else runOfflineTwinUpgrade(path,migratePersonalControlToCurrent);
 }
 
 /** Administrator handle has no personal account or process methods; opening never expires live auth. */
