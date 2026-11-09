@@ -114,6 +114,8 @@ import { answerLaneAwareness, commonAgentAwareness } from "./agent-awareness.ts"
 import { renderKnowloomAnswerFacts } from "../knowledge/context.ts";
 import { retrievalQuestionWithContext, type KnowloomKbAnswers, type RecentTurn } from "../knowledge/kb-answers.ts";
 import { completeBuiltinChat } from "./builtin-chat.ts";
+import { CHAT_COMPLETION_PLACEHOLDERS_SCHEMA, createIdentifierPlaceholders, readIdentifierPlaceholders, restoreIdentifierPlaceholders, type PlaceholderTransform } from "./identifier-placeholders.ts";
+import { failoverReason, shouldFallbackAfterModelError } from "./safety-fallback.ts";
 import { isVoxloomProductTurn } from "./product-turn.ts";
 import { resolveMemoryBlocks, resolveMemorySlot, type ForegroundMemoryPort } from "../knowledge/memory-profile.ts";
 import {
@@ -1800,6 +1802,16 @@ export class RuntimeHost implements CodingRuntimePort {
       ).all(runtimeRunId) as { sequence: number; delta: string; occurred_at: number }[];
       type ChatFailover = { from_model_id: string; to_model_id: string; reason: string; sequence: number; occurred_at: number; request_id?: string; terminal_error?: string | null; escalated?: number };
       let failover = db.query("SELECT * FROM chat_completion_failovers WHERE runtime_run_id=?").get(runtimeRunId) as ChatFailover | null;
+      let placeholders: PlaceholderTransform = { text: input.message, mapping: [], annotation: "" };
+      if (failover?.reason === "model_refusal" && completion.answer === null) {
+        const transformed = createIdentifierPlaceholders(input.message), mapping = readIdentifierPlaceholders(db, runtimeRunId);
+        if (JSON.stringify(mapping) !== JSON.stringify(transformed.mapping)) {
+          db.query("UPDATE chat_completion_failovers SET terminal_error='chat_backup_failed' WHERE runtime_run_id=?").run(runtimeRunId);
+          throw new RuntimeHostError("chat_backup_failed", "The primary and backup models could not complete this task", false);
+        }
+        placeholders = { ...transformed, mapping };
+      }
+      let holdPlaceholderDeltas = placeholders.mapping.length > 0 && completion.answer === null;
       let sequence = Math.max(storedDeltas().at(-1)?.sequence ?? 1, failover?.sequence ?? 1);
       const announceFailover = async (saved: ChatFailover) => {
         await ensureStarted();
@@ -1811,6 +1823,11 @@ export class RuntimeHost implements CodingRuntimePort {
       if (failover?.escalated === 1) throw new AnswerLaneEscalated("继续处理原任务");
       const deltaTail = { current: Promise.resolve() };
       let deliveryError: unknown;
+      const emitDelta = (delta: string, next: number, occurredAt: number) => {
+        deltaTail.current = deltaTail.current.then(ensureStarted).then(() => emit({
+          kind: "delta", delta, sequence: next, outputId, occurredAt,
+        })).catch((error) => { deliveryError = error; });
+      };
       const remember = (delta: string) => {
         if (!delta || state.cancelled || this.#closed) return;
         sequence += 1;
@@ -1818,18 +1835,43 @@ export class RuntimeHost implements CodingRuntimePort {
         const occurredAt = Date.now();
         db.query(`INSERT OR IGNORE INTO chat_completion_deltas(runtime_run_id,sequence,delta,occurred_at)
           VALUES(?,?,?,?)`).run(runtimeRunId, next, delta, occurredAt);
-        deltaTail.current = deltaTail.current.then(ensureStarted).then(() => emit({
-          kind: "delta", delta, sequence: next, outputId, occurredAt,
-        })).catch((error) => { deliveryError = error; });
+        // Tokens may straddle deltas. Keep raw rows only as crash-recovery scratch;
+        // the accepted public candidate is restored from the complete answer.
+        if (!holdPlaceholderDeltas) emitDelta(delta, next, occurredAt);
+      };
+      const finalizePlaceholderAnswer = (value: string, emitLive: boolean): string => {
+        const restored = restoreIdentifierPlaceholders(value, placeholders.mapping);
+        const next = sequence + 1, occurredAt = Date.now();
+        db.transaction(() => {
+          db.query("DELETE FROM chat_completion_deltas WHERE runtime_run_id=?").run(runtimeRunId);
+          db.query("INSERT INTO chat_completion_deltas(runtime_run_id,sequence,delta,occurred_at) VALUES(?,?,?,?)")
+            .run(runtimeRunId, next, restored.text, occurredAt);
+          db.query("UPDATE chat_completions SET answer=?,completed_at=? WHERE runtime_run_id=? AND answer IS NULL")
+            .run(restored.text, occurredAt, runtimeRunId);
+        }).immediate();
+        sequence = next;
+        holdPlaceholderDeltas = false;
+        if (emitLive) emitDelta(restored.text, next, occurredAt);
+        if (restored.unresolved > 0) {
+          try { options.onEvent?.({ type: "model.placeholder_restore", data: { unresolved: restored.unresolved } }); } catch { /* observation only */ }
+        }
+        return restored.text;
       };
       let generated = false;
       try {
+        if (!state.cancelled && completion.answer === null && failover?.reason === "model_refusal" && placeholders.mapping.length > 0) {
+          const pending = storedDeltas();
+          if (pending.length > 0) {
+            finalizePlaceholderAnswer(pending.map(row => row.delta).join(""), false);
+            completion = load();
+          }
+        }
         if (!state.cancelled && completion.answer === null && storedDeltas().length === 0) {
           generated = true;
           const productTurn = lane === undefined && isVoxloomProductTurn(input.message);
           const kbBrief = renderKnowloomKbBriefs(await this.#knowloomBriefs(input.knowloomKbs, undefined, input.knowledgeInstallationId ?? input.hostGrant?.installationId));
           const facts = lane === undefined ? null : await this.#answerLaneFacts(input, lane);
-          const answer = await completeBuiltinChat({
+          let answer = await completeBuiltinChat({
             systemPrompt: [
               ...resolveMemorySlot(input.instructions, memoryBatch?.sections ?? []),
               lane === undefined
@@ -1857,7 +1899,7 @@ export class RuntimeHost implements CodingRuntimePort {
                     ...(input.telemetry?.installationId === undefined ? {} : { installationId: input.telemetry.installationId }) },
                   modelId: failover?.to_model_id ?? input.modelId, thinkingEffort: failover === null ? input.thinkingEffort ?? null : null,
                   requireComplete: input.backupModelId != null,
-                  systemPrompt, message: input.message,
+                  systemPrompt: systemPrompt + placeholders.annotation, message: placeholders.text,
                   ...(input.attachments === undefined ? {} : { attachments: input.attachments }),
                   });
                   if (answer.trim() === "") throw new RuntimeHostError("model_empty_response", "The model returned no answer", true);
@@ -1867,24 +1909,39 @@ export class RuntimeHost implements CodingRuntimePort {
               try { return await complete(); }
               catch (error) {
                 const detail = error instanceof Error ? `${"code" in error ? error.code : error.name} ${error.message}` : "provider_request_failed";
-                if (failover !== null || input.backupModelId == null || input.backupModelId === input.modelId || state.cancelled || state.controller.signal.aborted || this.#closed || /cancel|budget|deadline|approval|permission|authority|security|content_filter|refusal|safety/iu.test(detail) || error instanceof RuntimeHostError && (NON_RETRYABLE_RUNTIME_RPC_CODES.has(error.code) || error.code === "runtime_contract_invalid")) throw error;
+                if (failover !== null && error instanceof RuntimeHostError && error.code === "model_refusal") throw new RuntimeHostError("chat_backup_failed", "The primary and backup models could not complete this task", false);
+                if (failover !== null || input.backupModelId == null || input.backupModelId === input.modelId || state.cancelled || state.controller.signal.aborted || this.#closed || !shouldFallbackAfterModelError(detail) || error instanceof RuntimeHostError && (NON_RETRYABLE_RUNTIME_RPC_CODES.has(error.code) || error.code === "runtime_contract_invalid")) throw error;
                 await deltaTail.current;
                 if (deliveryError) throw deliveryError;
                 if (state.cancelled || state.controller.signal.aborted || this.#closed) throw error;
-                const reason = /timeout|timed_out/iu.test(detail) ? "provider_timeout" : /rate[_-]?limit|quota|throttl/iu.test(detail) ? "provider_rate_limited" : /model_incomplete/iu.test(detail) ? "model_incomplete" : /model_empty_response/iu.test(detail) ? "model_empty_response" : "provider_request_failed";
+                const reason = failoverReason(detail);
+                if (reason === "model_refusal") {
+                  placeholders = createIdentifierPlaceholders(input.message);
+                  holdPlaceholderDeltas = placeholders.mapping.length > 0;
+                }
                 failover = { from_model_id: input.modelId, to_model_id: input.backupModelId, reason, request_id: primaryRequestId, sequence: sequence + 2, occurred_at: Date.now() };
                 db.transaction(() => {
                   db.query("INSERT INTO chat_completion_failovers(runtime_run_id,from_model_id,to_model_id,reason,sequence,occurred_at,request_id) VALUES(?,?,?,?,?,?,?)").run(runtimeRunId, failover!.from_model_id, failover!.to_model_id, failover!.reason, failover!.sequence, failover!.occurred_at, primaryRequestId);
+                  for (const row of placeholders.mapping) {
+                    db.query("INSERT OR IGNORE INTO chat_completion_placeholders(runtime_run_id,placeholder,original,ordinal) VALUES(?,?,?,?)")
+                      .run(runtimeRunId, row.placeholder, row.original, row.ordinal);
+                  }
                   db.query("DELETE FROM chat_completion_deltas WHERE runtime_run_id=?").run(runtimeRunId);
                 }).immediate();
+                if (placeholders.mapping.length > 0) placeholders = { ...placeholders, mapping: readIdentifierPlaceholders(db, runtimeRunId) };
                 sequence = failover.sequence;
                 await announceFailover(failover);
-                return await complete();
+                try { return await complete(); }
+                catch (backupError) {
+                  if (backupError instanceof RuntimeHostError && backupError.code === "model_refusal") throw new RuntimeHostError("chat_backup_failed", "The primary and backup models could not complete this task", false);
+                  throw backupError;
+                }
               }
             },
           });
           if (answer !== null && !state.cancelled && !this.#closed) {
-            db.query(`UPDATE chat_completions SET answer=?,completed_at=?
+            if (failover?.reason === "model_refusal" && placeholders.mapping.length > 0) answer = finalizePlaceholderAnswer(answer, true);
+            else db.query(`UPDATE chat_completions SET answer=?,completed_at=?
               WHERE runtime_run_id=? AND answer IS NULL`).run(answer, Date.now(), runtimeRunId);
             completion = load();
             if (laneMemory !== undefined && memoryBatch !== null) laneMemory.bind(input.correlationId, memoryBatch.admissionSeq, memoryBatch.candidateIds, runtimeRunId);
@@ -1977,6 +2034,7 @@ export class RuntimeHost implements CodingRuntimePort {
         reason TEXT NOT NULL, sequence INTEGER NOT NULL, occurred_at INTEGER NOT NULL, terminal_error TEXT,
         escalated INTEGER NOT NULL DEFAULT 0, request_id TEXT
       )`);
+    db.exec(CHAT_COMPLETION_PLACEHOLDERS_SCHEMA);
     this.#chatCompletionDb = db;
     return db;
   }

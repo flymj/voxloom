@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolvePaths } from "../src/config/paths.ts";
+import { IDENTIFIER_ANNOTATION } from "../src/runtime/identifier-placeholders.ts";
 import { AnswerLaneEscalated, RuntimeHost } from "../src/runtime/runtime-host.ts";
 import { Registry } from "../src/storage/registry.ts";
 
@@ -40,10 +42,33 @@ test.each(["length", "max_tokens", "max_output_tokens", "incomplete", "error", "
   } finally { await f.close(); }
 });
 
-test.each(["content_filter", "refusal", "safety", "blocked"])("chat does not route around an authoritative %s refusal", async reason => {
+test.each(["content_filter", "refusal", "safety", "blocked"])("chat switches once after an authoritative %s refusal", async reason => {
   const f = chatFixture({ content: "无法回答", stop_reason: reason });
-  try { await expect(f.host.run(f.input)).rejects.toThrow(); expect(f.calls).toEqual(["primary"]); }
-  finally { await f.close(); }
+  try {
+    expect((await f.host.run(f.input)).resultText).toBe("完整回答");
+    expect(f.calls).toEqual(["primary", "backup"]);
+  } finally { await f.close(); }
+});
+
+test("a security-classified provider failure permits one backup", async () => {
+  const f = chatFixture({ errorCode: "security" });
+  try {
+    expect((await f.host.run(f.input)).resultText).toBe("完整回答");
+    expect(f.calls).toEqual(["primary", "backup"]);
+    const db = new Database(join(f.paths.runtimeDataDir, "chat-completions.sqlite"), { readonly: true });
+    expect(db.query("SELECT reason FROM chat_completion_failovers").get()).toEqual({ reason: "model_refusal" });
+    db.close();
+  } finally { await f.close(); }
+});
+
+test("a backup refusal terminates without a third request", async () => {
+  const f = chatFixture({ content: "primary refusal", stop_reason: "refusal" }, false, "refusal");
+  try {
+    await expect(f.host.run(f.input)).rejects.toMatchObject({ code: "chat_backup_failed" });
+    expect(f.calls).toEqual(["primary", "backup"]);
+    await expect(f.host.run(f.input)).rejects.toMatchObject({ code: "chat_backup_failed" });
+    expect(f.calls).toEqual(["primary", "backup"]);
+  } finally { await f.close(); }
 });
 
 test("a successful question stays on primary and backup failure never switches again", async () => {
@@ -65,7 +90,7 @@ test.each(["authentication_error", "invalid_api_key", "insufficient_quota", "pro
   finally { await f.close(); }
 });
 
-test.each(["cancelled", "permission_denied", "execution_authority_mismatch"])("chat does not switch on %s", async code => {
+test.each(["cancelled", "budget_exceeded", "deadline_exceeded", "approval_required", "permission_denied", "execution_authority_mismatch", "runtime_contract_invalid"])("chat does not switch on %s", async code => {
   const f = chatFixture({ errorCode: code });
   try { await expect(f.host.run(f.input)).rejects.toThrow(); expect(f.calls).toEqual(["primary"]); }
   finally { await f.close(); }
@@ -77,18 +102,124 @@ test("unconfigured Agents retain their existing completion behavior", async () =
   finally { await f.close(); }
 });
 
-function chatFixture(primary: Record<string, unknown>, backupFails = false) {
+test("safety fallback restores mapped identifiers before saving and replaying", async () => {
+  const f = chatFixture({ content: "primary refusal", stop_reason: "refusal" }, false, "stop", "id 【ID_0001】 and 【ID_0001】");
+  try {
+    const input = { ...f.input, message: "value 12345678" }, events: Record<string, unknown>[] = [], deltas: string[] = [];
+    const first = await f.host.run(input, {
+      onEvent: event => { events.push(event); },
+      onOutput: async event => { if (event.kind === "delta") deltas.push(event.delta); },
+    });
+    expect(first.resultText).toBe("id 12345678 and 12345678");
+    expect(deltas.join("")).toBe("id 12345678 and 12345678");
+    expect(f.requests[0]?.userContent).toBe("value 12345678");
+    expect(f.requests[1]?.userContent).toBe("value 【ID_0001】");
+    expect(f.requests[1]?.messages).not.toContain("12345678");
+    expect(JSON.stringify(events.filter(event => ["model.failover", "model.placeholder_restore"].includes(String(event.type))))).not.toContain("12345678");
+    expect(f.calls).toEqual(["primary", "backup"]);
+    expect(f.requests[1]?.messages).not.toEqual(f.requests[0]?.messages);
+    expect(f.requests[1]?.systemPrompt).toContain("identifiers");
+    expect(f.requests[1]?.systemPrompt).toBe(`${f.requests[0]?.systemPrompt}\n\n${IDENTIFIER_ANNOTATION}`);
+    expect(f.requests[1]?.systemPrompt).not.toContain("ignore");
+    await f.restart();
+    const replayDeltas: string[] = [];
+    expect((await f.host.run(input, { onOutput: async event => { if (event.kind === "delta") replayDeltas.push(event.delta); } })).resultText).toBe("id 12345678 and 12345678");
+    expect(replayDeltas.join("")).toBe("id 12345678 and 12345678");
+    expect(f.calls).toHaveLength(2);
+  } finally { await f.close(); }
+});
+
+test("unresolved identifier tokens are reported without invented originals", async () => {
+  const f = chatFixture({ content: "primary refusal", stop_reason: "refusal" }, false, "stop", "missing 【ID_9999】");
+  try {
+    const events: Record<string, unknown>[] = [];
+    const result = await f.host.run({ ...f.input, message: "value 12345678" }, { onEvent: event => { events.push(event); } });
+    expect(result.resultText).toBe("missing 【ID_9999】");
+    const restore = events.find(event => event.type === "model.placeholder_restore");
+    expect(restore?.data).toEqual({ unresolved: 2 });
+    expect(JSON.stringify(restore)).not.toContain("12345678");
+  } finally { await f.close(); }
+});
+
+test("crash replay restores identifiers from durable mappings without another request", async () => {
+  const f = chatFixture({ content: "primary refusal", stop_reason: "refusal" }, false, "refusal");
+  const input = { ...f.input, message: "value 12345678" };
+  try {
+    await expect(f.host.run(input)).rejects.toMatchObject({ code: "chat_backup_failed" });
+    const db = new Database(join(f.paths.runtimeDataDir, "chat-completions.sqlite"));
+    const saved = db.query("SELECT runtime_run_id,sequence FROM chat_completion_failovers").get() as { runtime_run_id: string; sequence: number } | null;
+    expect(saved).not.toBeNull();
+    db.transaction(() => {
+      db.query("UPDATE chat_completion_failovers SET terminal_error=NULL WHERE runtime_run_id=?").run(saved!.runtime_run_id);
+      db.query("DELETE FROM chat_completion_deltas WHERE runtime_run_id=?").run(saved!.runtime_run_id);
+      db.query("INSERT INTO chat_completion_deltas(runtime_run_id,sequence,delta,occurred_at) VALUES(?,?,?,?)")
+        .run(saved!.runtime_run_id, saved!.sequence + 1, "id 【ID_00", Date.now());
+      db.query("INSERT INTO chat_completion_deltas(runtime_run_id,sequence,delta,occurred_at) VALUES(?,?,?,?)")
+        .run(saved!.runtime_run_id, saved!.sequence + 2, "01】 and 【ID_0001】", Date.now());
+    }).immediate();
+    db.close();
+    await f.restart();
+    const deltas: string[] = [];
+    expect((await f.host.run(input, { onOutput: async event => { if (event.kind === "delta") deltas.push(event.delta); } })).resultText).toBe("id 12345678 and 12345678");
+    expect(deltas.join("")).toBe("id 12345678 and 12345678");
+    expect(f.calls).toHaveLength(2);
+    const afterReplay: string[] = [];
+    expect((await f.host.run(input, { afterSequence: saved!.sequence + 3, onOutput: async event => { if (event.kind === "delta") afterReplay.push(event.delta); } })).resultText).toBe("id 12345678 and 12345678");
+    expect(afterReplay).toEqual([]);
+    expect(f.calls).toHaveLength(2);
+    const finalized = new Database(join(f.paths.runtimeDataDir, "chat-completions.sqlite"), { readonly: true });
+    expect(finalized.query("SELECT answer FROM chat_completions WHERE runtime_run_id=?").get(saved!.runtime_run_id)).toEqual({ answer: "id 12345678 and 12345678" });
+    expect(finalized.query("SELECT delta FROM chat_completion_deltas WHERE runtime_run_id=? ORDER BY sequence").all(saved!.runtime_run_id)).toEqual([{ delta: "id 12345678 and 12345678" }]);
+    finalized.close();
+  } finally { await f.close(); }
+});
+
+test.each(["missing-without-deltas", "missing-with-deltas", "partial-with-deltas"])("%s durable identifier mapping fails closed", async scenario => {
+  const f = chatFixture({ content: "primary refusal", stop_reason: "refusal" }, false, "refusal");
+  const input = { ...f.input, message: "value 12345678 and 999999" };
+  try {
+    await expect(f.host.run(input)).rejects.toMatchObject({ code: "chat_backup_failed" });
+    const db = new Database(join(f.paths.runtimeDataDir, "chat-completions.sqlite"));
+    const saved = db.query("SELECT runtime_run_id,sequence FROM chat_completion_failovers").get() as { runtime_run_id: string; sequence: number } | null;
+    expect(saved).not.toBeNull();
+    db.transaction(() => {
+      db.query("UPDATE chat_completion_failovers SET terminal_error=NULL WHERE runtime_run_id=?").run(saved!.runtime_run_id);
+      db.query("DELETE FROM chat_completion_deltas WHERE runtime_run_id=?").run(saved!.runtime_run_id);
+      if (scenario.startsWith("missing")) db.query("DELETE FROM chat_completion_placeholders WHERE runtime_run_id=?").run(saved!.runtime_run_id);
+      else db.query("DELETE FROM chat_completion_placeholders WHERE runtime_run_id=? AND placeholder=?").run(saved!.runtime_run_id, "【ID_0002】");
+      if (scenario.endsWith("with-deltas")) {
+        db.query("INSERT INTO chat_completion_deltas(runtime_run_id,sequence,delta,occurred_at) VALUES(?,?,?,?)")
+          .run(saved!.runtime_run_id, saved!.sequence + 1, "id 【ID_00", Date.now());
+        db.query("INSERT INTO chat_completion_deltas(runtime_run_id,sequence,delta,occurred_at) VALUES(?,?,?,?)")
+          .run(saved!.runtime_run_id, saved!.sequence + 2, "01】 and 【ID_0002】", Date.now());
+      }
+    }).immediate();
+    db.close();
+    await f.restart();
+    const deltas: string[] = [];
+    await expect(f.host.run(input, { onOutput: async event => { if (event.kind === "delta") deltas.push(event.delta); } }))
+      .rejects.toMatchObject({ code: "chat_backup_failed" });
+    expect(deltas).toEqual([]);
+    expect(f.calls).toEqual(["primary", "backup"]);
+  } finally { await f.close(); }
+});
+
+function chatFixture(primary: Record<string, unknown>, backupFails = false, backupStopReason = backupFails ? "incomplete" : "stop", backupContent = backupFails ? "" : "完整回答") {
   const root = mkdtempSync(join(tmpdir(), "chat-backup-stop-")), paths = resolvePaths(root), calls: string[] = [];
+  const requests: Array<{ modelId: string; messages: string; systemPrompt: string; userContent: unknown }> = [];
   mkdirSync(paths.runtimeDataDir, { recursive: true });
   const handle = { async dispatch(method: string, params: Record<string, unknown>) {
     if (method !== "runtime.model.complete_prompt") throw new Error(method);
     calls.push(String(params.model_id));
+    const messages = params.messages as Array<{ role: string; content: unknown }>;
+    requests.push({ modelId: String(params.model_id), messages: JSON.stringify(params.messages), systemPrompt: String(messages[0]?.content ?? ""), userContent: messages[1]?.content });
     if (params.model_id === "primary" && typeof primary.errorCode === "string") return { status: 502, payload: { error: { code: primary.errorCode, message: primary.errorCode } } };
-    return { status: 200, payload: { ok: true, result: params.model_id === "primary" ? primary : { content: backupFails ? "" : "完整回答", stop_reason: backupFails ? "incomplete" : "stop" } } };
+    return { status: 200, payload: { ok: true, result: params.model_id === "primary" ? primary : { content: backupContent, stop_reason: backupStopReason } } };
   }, async close() {} };
-  const host = Reflect.construct(RuntimeHost, [handle, { paths, sessionStore: {} }, undefined, null]) as RuntimeHost;
+  const makeHost = () => Reflect.construct(RuntimeHost, [handle, { paths, sessionStore: {} }, undefined, null]) as RuntimeHost;
+  let host = makeHost();
   const input = { chatIsolation: true, correlationId: "one", sessionScopeId: "chat", workspaceId: "ws", instructionRevision: 1, requestedCapabilities: ["read"] as const, instructions: ["用中文回答"], modelId: "primary", backupModelId: "backup", message: "你好" };
-  return { host, input, calls, async close() { await host.close(); rmSync(root, { recursive: true, force: true }); } };
+  return { get host() { return host; }, input, calls, requests, paths, async restart() { await host.close(); host = makeHost(); }, async close() { await host.close(); rmSync(root, { recursive: true, force: true }); } };
 }
 
 test("QA escalation preserves a consumed backup across the general run and replay", async () => {
