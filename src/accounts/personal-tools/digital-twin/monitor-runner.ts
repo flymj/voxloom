@@ -72,12 +72,11 @@ export class TwinMonitorRunner {
     `).get(evaluation.groupId, ...scope, evaluation.messageId);
     if (!trigger) throw Error("CONFLICT");
     const event = JSON.parse(trigger.message_json) as TwinMessage;
-    const rows = this.db.query<{ message_json: string }, [string, string, string, string, number, number | null, number | null]>(`
+    const rows = this.db.query<{ message_json: string }, [string, string, string, string, number]>(`
       SELECT message_json FROM twin_instance_context
       WHERE twin_id=? AND identity_json=? AND conversation_id=? AND context_epoch=? AND id<?
-        AND (? IS NULL OR COALESCE(json_extract(message_json,'$.at'),0)<=?)
       ORDER BY id DESC LIMIT 12
-    `).all(...scope, trigger.context_epoch, trigger.id, event.at ?? null, event.at ?? null);
+    `).all(...scope, trigger.context_epoch, trigger.id);
     return { event, context: rows.reverse().map(row => JSON.parse(row.message_json) as TwinMessage) };
   }
 

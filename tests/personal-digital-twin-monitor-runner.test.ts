@@ -10,12 +10,11 @@ test("observer evaluates the new message with only recent earlier context from i
   const insert = f.db.query("INSERT INTO twin_instance_context(twin_id,identity_json,conversation_id,message_id,message_json,context_epoch) VALUES(?,?,?,?,?,?)");
   f.db.query("DELETE FROM twin_instance_context").run();
   f.db.query("UPDATE twin_groups SET default_receiver=0,alias_override_json='[]' WHERE id=?").run(f.group.id);
-  const put = (id: string, conversationId = "room", epoch = "", at = 800) => insert.run(f.instance.id, ident, conversationId, id, JSON.stringify({ ...f.event, messageId: id, conversationId, at }), epoch);
+  const put = (id: string, conversationId = "room", epoch = "") => insert.run(f.instance.id, ident, conversationId, id, JSON.stringify({ ...f.event, messageId: id, conversationId }), epoch);
   put("old-epoch", "room", "retired");
   put("other-group", "elsewhere");
   for (let i = 0; i < 13; i++) put("earlier-" + i);
-  put("future", "room", "", 950);
-  put(f.event.messageId, "room", "", 900);
+  put(f.event.messageId);
   put("arrived-later");
   const calls: Array<readonly string[]> = [];
   const evaluator: import("../src/accounts/personal-tools/digital-twin/monitor-model.ts").MonitorEvaluator = {
