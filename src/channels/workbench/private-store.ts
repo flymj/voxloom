@@ -26,7 +26,7 @@ CREATE INDEX IF NOT EXISTS idx_workbench_private_messages_conversation
 const MESSAGE_KEEP = 500;
 
 export type WorkbenchTaskState = "queued" | "running" | "waiting_for_input" | "waiting_for_approval" | "account_needed";
-export interface WorkbenchTaskStatus { requestId: string; state: WorkbenchTaskState; since: number; step: string }
+export interface WorkbenchTaskStatus { requestId: string; state: WorkbenchTaskState; since: number; step: string; recent?: string[] }
 export type WorkbenchApprovalState = "pending" | "approved" | "rejected" | "expired";
 export interface WorkbenchApprovalCard extends Record<string, unknown> {
   kind: "approval"; requestId: string; approvalId: string; approvalKind: string; revision: number; expiresAt: number; state: WorkbenchApprovalState;
@@ -77,7 +77,8 @@ export class WorkbenchPrivateStore {
       .get(connectionId, conversationId) as { card_json: string | null } | null;
     const card = parse(row?.card_json ?? null);
     if (card === null || typeof card.requestId !== "string" || typeof card.state !== "string") return null;
-    return { requestId: card.requestId, state: card.state as WorkbenchTaskState, since: typeof card.since === "number" ? card.since : 0, step: typeof card.step === "string" ? card.step : "" };
+    const recent = Array.isArray(card.recent) ? card.recent.filter((item): item is string => typeof item === "string").slice(0, 2) : [];
+    return { requestId: card.requestId, state: card.state as WorkbenchTaskState, since: typeof card.since === "number" ? card.since : 0, step: typeof card.step === "string" ? card.step : "", ...(recent.length > 0 ? { recent } : {}) };
   }
 
   /** Stores a card. A card already stored keeps its (possibly decided) state: a redelivery never reopens it. */
