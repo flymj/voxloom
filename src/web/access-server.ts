@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 
+import { validateHttpProxy } from "../config/http-proxy.ts";
 import { WebSearchError } from "./brave-search.ts";
 import { describeSearchChain, searchWebWithFallback } from "./search-chain.ts";
 import { fetchPage, PageFetchError } from "./page-fetch.ts";
@@ -97,7 +98,11 @@ export async function startWebAccessServer(options: {
   const configSource = options.config;
   const currentConfig = (): WebAccessConfig =>
     typeof configSource === "function" ? configSource() : configSource;
-  const fetchImpl = options.fetchImpl;
+  const proxy = process.env.VOXLOOM_WEB_HTTP_PROXY;
+  const fetchImpl: typeof fetch | undefined = options.fetchImpl ?? (proxy
+    ? Object.assign((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) =>
+      fetch(input, { ...init, proxy: validateHttpProxy(proxy, "web_proxy_invalid") }), { preconnect: fetch.preconnect })
+    : undefined);
 
   const bindHost = options.hostname ?? "0.0.0.0";
   const server = Bun.serve({

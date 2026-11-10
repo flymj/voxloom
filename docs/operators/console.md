@@ -396,14 +396,14 @@ back completed coding work.
 
 ## Conflicts and connection loss
 
-For servers that require an outbound HTTP proxy, set `VOXLOOM_A1_HTTP_PROXY`
-and/or `VOXLOOM_DWS_HTTP_PROXY` on the console and execution services. Each
-setting applies only to that plugin's CLI processes, including authorization
-and subsequent commands. Use an `http://host:port` or `https://host:port` URL
-without credentials or a path. The host explicitly supplies `HTTP_PROXY` and
-`HTTPS_PROXY`; local OAuth callbacks (`localhost`, `127.0.0.1`, `::1`) always
-bypass the proxy. Ambient proxy settings are not inherited. Restart the
-services after changing these settings.
+For servers that require an outbound HTTP proxy, set `VOXLOOM_WEB_HTTP_PROXY`
+for the VoxLoom Web tools (`web_fetch` and `web_search`). Set
+`VOXLOOM_A1_HTTP_PROXY`, `VOXLOOM_DWS_HTTP_PROXY`, or `VOXLOOM_GITHUB_HTTP_PROXY`
+for the corresponding plugin's authorization and CLI commands. Set the
+variables on the console and execution services and restart them. Use an
+`http://host:port` or `https://host:port` URL without credentials or a path.
+Local OAuth callbacks (`localhost`, `127.0.0.1`, `::1`) bypass plugin proxies.
+Plugin CLI processes receive only their explicitly configured proxy.
 
 Every update carries the revision that was displayed when editing began. If
 another operator or process changes the object first, the console displays a
