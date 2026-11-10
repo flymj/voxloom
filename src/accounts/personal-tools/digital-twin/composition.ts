@@ -466,7 +466,9 @@ export class TwinHost implements TwinHttpPort {
       const text = new ManagedTwinDwsPort(this.control, this.managed, permits);
       const cards = this.cards;
       return cards === null ? text : cardAwareSender({ cards, port: this.cardPort, text,
-        draftFor: idempotencyKey => this.control.digitalTwins().deliveryDraft(idempotencyKey) });
+        draftFor: idempotencyKey => this.control.digitalTwins().deliveryDraft(idempotencyKey),
+        taskTracePage: (userId, taskId, after, limit) => this.traces.read(userId, taskId, { after, limit }),
+        ...(this.service.taskEventsPage === undefined ? {} : { taskEventsPage: (userId: string, taskId: string, after: number, limit: number) => this.service.taskEventsPage!(userId, taskId, after, limit) }) });
     }, Date.now, (userId, taskId, key) => this.service.ownerMessageReceipt?.(userId, taskId, key) ?? null);
     const listener = createManagedTwinListener(this.control, this.managed, owner, (i, group, message) => delivery.isKnownSent(i, group, message), {
       agents: this.agents, observeOwnerReply: (i, group, trigger, message) => delivery.observeOwnerReply(i, group, trigger, message),
@@ -529,7 +531,7 @@ export class TwinHost implements TwinHttpPort {
     if (cards === null || !state) return;
     await refreshTwinCards({ cards, port: this.cardPort, identity: state.identity, owner,
       taskTracePage: (userId, taskId, after, limit) => this.traces.read(userId, taskId, { after, limit }),
-      ...(this.service.taskEventsPage === undefined ? {} : { taskEventsPage: this.service.taskEventsPage }) });
+      ...(this.service.taskEventsPage === undefined ? {} : { taskEventsPage: (userId: string, taskId: string, after: number, limit: number) => this.service.taskEventsPage!(userId, taskId, after, limit) }) });
   }
 
   private async failCard(taskId: string, reason: string): Promise<boolean> {

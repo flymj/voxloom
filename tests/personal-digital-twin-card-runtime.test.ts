@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { TwinCardStore } from '../src/accounts/personal-tools/digital-twin/card-store.ts';
-import { cardAwareSender, ensureTwinCard, failTwinCard, refreshTwinCards, settleTwinCards, twinCardFailureReason } from '../src/accounts/personal-tools/digital-twin/card-runtime.ts';
+import { cardAwareSender, ensureTwinCard, failTwinCard, refreshTwinCards, readTwinTrace, settleTwinCards, twinCardFailureReason } from '../src/accounts/personal-tools/digital-twin/card-runtime.ts';
 import type { TwinCardCreateReceipt, TwinCardDwsPort, TwinCardUpdateReceipt } from '../src/accounts/personal-tools/digital-twin/card-port.ts';
 import type { LoggedEvent } from '../src/accounts/personal-tools/run-events/model.ts';
 import type { TwinSendReceipt } from '../src/accounts/personal-tools/digital-twin/dws-port.ts';
@@ -65,7 +65,7 @@ test('progress is throttled by time and by an unchanged projection', async () =>
     await refreshTwinCards({ cards, port, identity, owner, taskEventsPage: () => ({ events }), now: () => now });
     expect(port.updates).toHaveLength(1);
     expect(port.updates[0]).toMatchObject({ flowStatus: 2 });
-    expect(port.updates[0]!.content).toContain('正在执行下一步');
+    expect(port.updates[0]!.content).toContain('正在处理第 1 步');
     expect(cards.forTask('task-1')).toMatchObject({ lastEventSeq: 1, updatedAt: 4_000 });
     now = 4_500;
     await refreshTwinCards({ cards, port, identity, owner, taskEventsPage: () => ({ events }), now: () => now });
@@ -93,8 +93,7 @@ test('host trace supplies the card with human progress', async () => {
     now = 4_000;
     await refreshTwinCards({ cards, port, identity, owner, taskTracePage: () => ({ steps }), taskEventsPage: () => ({ events: [] }), now: () => now });
     expect(port.updates).toHaveLength(1);
-    expect(port.updates[0]!.content).toContain('已收到任务，准备处理');
-    expect(port.updates[0]!.content).toContain('正在搜索：CUDA EGM');
+    expect(port.updates[0]!.content.split('\n')[0]).toBe('正在搜索：CUDA EGM');
     expect(port.updates[0]!.flowStatus).toBe(2);
     expect(cards.forTask('task-1')).toMatchObject({ lastEventSeq: 2 });
   } finally { cards.close(); rmSync(root, { recursive: true, force: true }); }
@@ -204,5 +203,78 @@ test('a failed or thrown card update falls back to exactly one text reply', asyn
     await cardAwareSender({ cards, port: thrown, text, draftFor: () => ({ taskId: 'task-2' }) }).send(identity, { conversationId: 'room', replyToMessageId: 'trigger', expectedSenderId: 'self', text: '答案二', idempotencyKey: 'd2' }, new AbortController().signal);
     expect(inputs).toEqual(['答案一', '答案二']);
     expect(cards.forTask('task-2')).toMatchObject({ state: 'fallback', reason: 'card_update_unconfirmed' });
+  } finally { cards.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a trace longer than one page is read through its cursor up to the cap', async () => {
+  const { root, cards } = freshStore(); const port = new Port(); let now = 1_000;
+  const all = Array.from({ length: 2_500 }, (_, i) => ({ seq: i + 1, kind: 'model.tool.request.completed', title: 't', detail: { projected_tool_name: i === 2_499 ? 'read_file' : 'web_search', arguments: i === 2_499 ? { path: '/x/last.md' } : { query: `q${i}` } } }));
+  const calls: Array<[number, number]> = [];
+  const page = (_u: string, _t: string, after: number, limit: number) => {
+    calls.push([after, limit]);
+    const steps = all.filter(s => s.seq > after).slice(0, limit);
+    const nextAfter = steps.at(-1)?.seq ?? after;
+    return { steps: steps as never, nextAfter, hasMore: nextAfter < all.length };
+  };
+  try {
+    await ensureTwinCard({ cards, port, identity, now: () => now }, accepted);
+    now = 4_000;
+    await refreshTwinCards({ cards, port, identity, owner, taskTracePage: page, now: () => now });
+    expect(calls).toEqual([[0, 1_000], [1_000, 1_000], [2_000, 1_000]]);
+    expect(port.updates).toHaveLength(1);
+    expect(port.updates[0]!.content.split('\n')[0]).toBe('正在查看文件：last.md');
+    expect(cards.forTask('task-1')).toMatchObject({ lastEventSeq: 2_500 });
+    const endless = (_u: string, _t: string, after: number, limit: number) => ({ steps: Array.from({ length: limit }, (_, i) => ({ seq: after + i + 1, kind: 'run.started', title: 't' })) as never, nextAfter: after + limit, hasMore: true });
+    expect(readTwinTrace(endless, owner, 'task-1')).toHaveLength(5_000);
+  } finally { cards.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+const finalSteps = [
+  { seq: 1, at: 1, kind: 'task.admitted', title: 'x' },
+  { seq: 2, at: 2, kind: 'model.tool.request.completed', title: 't', detail: { projected_tool_name: 'web_search', arguments: { query: 'a' } } },
+  { seq: 3, at: 3, kind: 'model.tool.request.completed', title: 't', detail: { projected_tool_name: 'web_search', arguments: { query: 'b' } } },
+] as never;
+
+test('final delivery appends the card-only recap, computed from the card creation time', async () => {
+  const { root, cards } = freshStore(); const port = new Port(); let now = 1_000; const copies: string[] = [];
+  const text = { send: async (_i: unknown, input: { text: string }): Promise<TwinSendReceipt> => { copies.push(input.text); return { status: 'sent' }; } };
+  try {
+    await ensureTwinCard({ cards, port, identity, now: () => now }, accepted);
+    now = 66_000;
+    const sender = cardAwareSender({ cards, port, text, draftFor: () => ({ taskId: 'task-1' }), now: () => now, taskTracePage: () => ({ steps: finalSteps }) });
+    await sender.send(identity, { conversationId: 'room', replyToMessageId: 'trigger', expectedSenderId: 'self', text: '最终答案', idempotencyKey: 'd1' }, new AbortController().signal);
+    expect(port.updates).toHaveLength(1);
+    expect(port.updates[0]).toMatchObject({ flowStatus: 3, content: '最终答案\n\n（搜索 2 次，用时 1 分 5 秒）' });
+  } finally { cards.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a short run or an empty trace gets no recap; the event log is the fallback source', async () => {
+  const { root, cards } = freshStore(); const port = new Port(); let now = 1_000;
+  const text = { send: async (): Promise<TwinSendReceipt> => ({ status: 'sent' }) };
+  try {
+    await ensureTwinCard({ cards, port, identity, now: () => now }, accepted);
+    now = 3_000;
+    await cardAwareSender({ cards, port, text, draftFor: () => ({ taskId: 'task-1' }), now: () => now, taskTracePage: () => ({ steps: finalSteps }) })
+      .send(identity, { conversationId: 'room', replyToMessageId: 'trigger', expectedSenderId: 'self', text: '短答案', idempotencyKey: 'd1' }, new AbortController().signal);
+    expect(port.updates[0]!.content).toBe('短答案');
+    await ensureTwinCard({ cards, port, identity, now: () => 1_000 }, { ...accepted, taskId: 'task-2' });
+    const events = [event(1, { kind: 'stage', code: 'tool_batch' }), event(2, { kind: 'stage', code: 'tool_batch_done' })];
+    await cardAwareSender({ cards, port, text, draftFor: () => ({ taskId: 'task-2' }), now: () => 31_000, taskTracePage: () => ({ steps: [] }), taskEventsPage: () => ({ events }) })
+      .send(identity, { conversationId: 'room', replyToMessageId: 'trigger', expectedSenderId: 'self', text: '答案二', idempotencyKey: 'd2' }, new AbortController().signal);
+    expect(port.updates[1]!.content).toBe('答案二\n\n（使用 1 次工具，用时 30 秒）');
+  } finally { cards.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a trace read that throws never blocks or alters the final answer', async () => {
+  const { root, cards } = freshStore(); const port = new Port(); let now = 1_000;
+  const text = { send: async (): Promise<TwinSendReceipt> => ({ status: 'sent' }) };
+  try {
+    await ensureTwinCard({ cards, port, identity, now: () => now }, accepted);
+    now = 90_000;
+    const receipt = await cardAwareSender({ cards, port, text, draftFor: () => ({ taskId: 'task-1' }), now: () => now, taskTracePage: () => { throw Error('trace unreadable'); } })
+      .send(identity, { conversationId: 'room', replyToMessageId: 'trigger', expectedSenderId: 'self', text: '最终答案', idempotencyKey: 'd1' }, new AbortController().signal);
+    expect((receipt as { via?: string }).via).toBe('card');
+    expect(port.updates[0]).toMatchObject({ flowStatus: 3, content: '最终答案' });
+    expect(cards.forTask('task-1')).toMatchObject({ state: 'final' });
   } finally { cards.close(); rmSync(root, { recursive: true, force: true }); }
 });
