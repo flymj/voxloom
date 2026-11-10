@@ -1,0 +1,377 @@
+/**
+ * Run narration: one presenter that turns a run's activity into a single, human progress sentence.
+ *
+ * Pure and I/O free. Surfaces (cards, Workbench) feed it normalized inputs through the two adapters below and only
+ * decide layout and throttling. The model writes the sentence (see NARRATION_RULE); when it did not, or wrote
+ * something unusable, a deterministic sentence derived from the tool category stands in.
+ */
+import { redactSensitiveText } from "../secrets/credential-store.ts";
+import type { TraceStep } from "../trace/run-trace.ts";
+import type { LoggedEvent } from "../accounts/personal-tools/run-events/model.ts";
+
+export type NarrationLocale = "zh" | "en";
+export type ToolCategory = "search" | "web" | "read_file" | "edit_file" | "command" | "tool_result" | "tool";
+export type LifecycleCode = "received" | "prepared" | "started" | "replying" | "wrapping_up" | "failing";
+export type NarrationInput =
+  | { kind: "note"; text: string }
+  | { kind: "tool"; name?: string; args?: Record<string, unknown> | null }
+  | { kind: "lifecycle"; code: LifecycleCode };
+export interface NarrationBeat { text: string; source: "model" | "derived" }
+export interface NarrationView {
+  headline: string;
+  source: "model" | "derived";
+  recent: string[];
+  tally: Record<ToolCategory, number>;
+  toolSteps: number;
+}
+
+/** Prompt rule (zh) added to the runtime awareness block. */
+export const NARRATION_RULE = "进展旁白：凡是这一轮你要调用工具，这一轮的正文只写一句话给用户看，第一人称、口语化、不超过 40 个字，像同事随口同步进展，说清你接下来要做什么，或刚确认了什么；不要出现工具名、文件路径、参数、编号列表或答案草稿，也不要重复上一句；给出最终答案的那一轮不写这类旁白，直接给答案。";
+
+const MAX_SUBJECT = 40;
+const MAX_NOTE_CHARS = 80;
+const MIN_RECAP_MS = 10_000;
+const CATEGORY_ORDER: readonly ToolCategory[] = ["search", "web", "read_file", "edit_file", "command", "tool_result", "tool"];
+
+// ------------------------------------------------------------------ strings
+
+interface Strings {
+  now: Record<LifecycleCode, string>;
+  present: {
+    search: (subject: string) => string;
+    web: (n: number, subject: string) => string;
+    read_file: (subject: string) => string;
+    edit_file: (subject: string) => string;
+    command: (n: number) => string;
+    tool_result: () => string;
+    tool: (subject: string) => string;
+    unnamed: (n: number) => string;
+  };
+  past: {
+    search: (n: number) => string;
+    web: (n: number) => string;
+    read_file: (n: number) => string;
+    edit_file: (n: number) => string;
+    command: (n: number) => string;
+    tool_result: () => string;
+    tool: (n: number) => string;
+    unnamed: (n: number) => string;
+  };
+  recap: Record<ToolCategory, (n: number) => string>;
+  join: string;
+  took: (ms: number) => string;
+}
+
+const STRINGS: Record<NarrationLocale, Strings> = {
+  zh: {
+    now: {
+      received: "已收到，正在处理…", prepared: "准备就绪", started: "开始处理",
+      replying: "正在整理答案", wrapping_up: "正在整理最终答案", failing: "执行遇到问题，正在收尾",
+    },
+    present: {
+      search: s => s === "" ? "正在搜索资料" : `正在搜索：${s}`,
+      web: (n, s) => n > 1 ? (s === "" ? `已查阅 ${n - 1} 个网页，正在继续` : `已查阅 ${n - 1} 个网页，正在看 ${s}`) : (s === "" ? "正在查阅网页" : `正在查阅网页：${s}`),
+      read_file: s => s === "" ? "正在查看文件" : `正在查看文件：${s}`,
+      edit_file: s => s === "" ? "正在修改文件" : `正在修改文件：${s}`,
+      command: n => n > 1 ? `正在执行第 ${n} 条命令` : "正在执行命令",
+      tool_result: () => "正在读取工具返回的内容",
+      tool: s => s === "" ? "正在使用工具" : `正在使用工具：${s}`,
+      unnamed: n => `正在处理第 ${n} 步`,
+    },
+    past: {
+      search: n => `搜索了 ${n} 次`, web: n => `查阅了 ${n} 个网页`, read_file: n => `查看了 ${n} 个文件`,
+      edit_file: n => `修改了 ${n} 个文件`, command: n => `执行了 ${n} 条命令`, tool_result: () => "读取了工具返回的内容",
+      tool: n => `使用了 ${n} 次工具`, unnamed: n => `完成了 ${n} 步操作`,
+    },
+    recap: {
+      search: n => `搜索 ${n} 次`, web: n => `查阅 ${n} 个网页`, read_file: n => `查看 ${n} 个文件`,
+      edit_file: n => `修改 ${n} 个文件`, command: n => `执行 ${n} 条命令`, tool_result: n => `读取 ${n} 次工具返回`,
+      tool: n => `使用 ${n} 次工具`,
+    },
+    join: "、",
+    took: ms => {
+      const total = Math.round(ms / 1000);
+      if (total < 60) return `用时 ${total} 秒`;
+      const m = Math.floor(total / 60), s = total % 60;
+      return `用时 ${m} 分${s === 0 ? "" : ` ${s} 秒`}`;
+    },
+  },
+  en: {
+    now: {
+      received: "Got it, working on it…", prepared: "Ready", started: "Getting started",
+      replying: "Putting the answer together", wrapping_up: "Putting the final answer together", failing: "Ran into a problem, wrapping up",
+    },
+    present: {
+      search: s => s === "" ? "Searching" : `Searching: ${s}`,
+      web: (n, s) => n > 1 ? (s === "" ? `Read ${n - 1} web pages, continuing` : `Read ${n - 1} web page${n - 1 === 1 ? "" : "s"}, now looking at ${s}`) : (s === "" ? "Reading a web page" : `Reading a web page: ${s}`),
+      read_file: s => s === "" ? "Looking at a file" : `Looking at a file: ${s}`,
+      edit_file: s => s === "" ? "Editing a file" : `Editing a file: ${s}`,
+      command: n => n > 1 ? `Running command ${n}` : "Running a command",
+      tool_result: () => "Reading what the tool returned",
+      tool: s => s === "" ? "Using a tool" : `Using a tool: ${s}`,
+      unnamed: n => `Working on step ${n}`,
+    },
+    past: {
+      search: n => `Searched ${n} time${n === 1 ? "" : "s"}`, web: n => `Read ${n} web page${n === 1 ? "" : "s"}`,
+      read_file: n => `Looked at ${n} file${n === 1 ? "" : "s"}`, edit_file: n => `Edited ${n} file${n === 1 ? "" : "s"}`,
+      command: n => `Ran ${n} command${n === 1 ? "" : "s"}`, tool_result: () => "Read what the tool returned",
+      tool: n => `Used a tool ${n} time${n === 1 ? "" : "s"}`, unnamed: n => `Completed ${n} step${n === 1 ? "" : "s"}`,
+    },
+    recap: {
+      search: n => `${n} search${n === 1 ? "" : "es"}`, web: n => `${n} web page${n === 1 ? "" : "s"}`,
+      read_file: n => `${n} file${n === 1 ? "" : "s"} read`, edit_file: n => `${n} file${n === 1 ? "" : "s"} edited`,
+      command: n => `${n} command${n === 1 ? "" : "s"}`, tool_result: n => `${n} tool result${n === 1 ? "" : "s"}`,
+      tool: n => `${n} tool call${n === 1 ? "" : "s"}`,
+    },
+    join: ", ",
+    took: ms => {
+      const total = Math.round(ms / 1000);
+      if (total < 60) return `took ${total} s`;
+      const m = Math.floor(total / 60), s = total % 60;
+      return `took ${m} min${s === 0 ? "" : ` ${s} s`}`;
+    },
+  },
+};
+
+// ------------------------------------------------------------------ notes
+
+const FENCE = /```|~~~/u;
+const HEADING = /^\s{0,3}#{1,6}\s/mu;
+const TABLE_ROW = /^\s*\|.*\|\s*$/mu;
+const LIST_ITEM = /^\s*(?:[-*•·]|\d+[.)、])\s+/gmu;
+const URL_LIKE = /https?:\/\/|\bwww\./iu;
+const PATH = [
+  /(?:^|[\s(（"'`：:])\/[\w.~@-]+(?:\/[\w.~@-]*)+/u,
+  /(?:^|[\s(（"'`：:])\.{1,2}\/\S/u,
+  /(?:^|[\s(（"'`：:])~\/\S/u,
+  /[A-Za-z]:\\/u,
+  /[\w-]+(?:\/[\w.-]+){2,}/u,
+  /[\w-]+\/[\w-]+\.[A-Za-z]{1,5}\b/u,
+];
+
+function splitSentences(text: string): string[] {
+  return text.split(/\n+/u).flatMap(line => line.split(/(?<=[。！？])|(?<=[!?.])(?=\s|$)/u)).map(s => s.trim()).filter(s => s !== "");
+}
+
+/** The usable one-sentence note, or null when the model did not give a narration. */
+export function acceptNote(text: string): string | null {
+  if (typeof text !== "string" || text.trim() === "") return null;
+  if (FENCE.test(text) || HEADING.test(text) || TABLE_ROW.test(text) || URL_LIKE.test(text) || PATH.some(p => p.test(text))) return null;
+  if ((text.match(LIST_ITEM) ?? []).length >= 2) return null;
+  const redacted = redactSensitiveText(text, []);
+  const sentences = splitSentences(redacted).map(s => s.replace(/\s+/gu, " ").trim()).filter(s => s !== "");
+  if (sentences.length === 0 || sentences.length > 2) return null;
+  if (Array.from(sentences.join(" ")).length > MAX_NOTE_CHARS) return null;
+  const last = (sentences.at(-1) ?? "")
+    .replace(/^(?:[\s\-•·*▶►→]|\p{Extended_Pictographic}|️|‍)+/u, "")
+    .replace(/[：:]\s*$/u, "")
+    .trim();
+  return last === "" ? null : last;
+}
+
+// ------------------------------------------------------------------ tools
+
+const READ_TOOLS = new Set(["read", "readfile", "view", "openfile"]);
+const WRITE_TOOLS = new Set(["write", "writefile", "edit", "editfile", "applypatch"]);
+const SHELL_TOOLS = new Set(["bash", "shell", "exec", "runcommand"]);
+
+function clean(value: unknown, max = MAX_SUBJECT): string {
+  if (typeof value !== "string") return "";
+  const text = redactSensitiveText(value, []).replace(/\s+/gu, " ").trim();
+  const chars = Array.from(text);
+  return chars.length <= max ? text : `${chars.slice(0, max - 1).join("")}…`;
+}
+function toolKey(name: string): string {
+  const tail = name.includes("__") ? name.slice(name.lastIndexOf("__") + 2) : name;
+  return tail.replace(/_[0-9a-f]{6,}$/u, "").toLowerCase().replace(/[^a-z0-9]+/gu, "");
+}
+function toolLabel(name: string): string {
+  const tail = name.includes("__") ? name.slice(name.lastIndexOf("__") + 2) : name;
+  return clean(tail.replace(/_[0-9a-f]{6,}$/u, "").replace(/[_-]+/gu, " ").trim());
+}
+function hostOf(value: unknown): string {
+  if (typeof value !== "string") return "";
+  try { return clean(new URL(value).host); } catch { return ""; }
+}
+function baseName(value: unknown): string {
+  if (typeof value !== "string") return "";
+  return clean(value.split(/[\\/]/u).filter(Boolean).at(-1) ?? "");
+}
+
+export function classifyTool(name: string, args?: Record<string, unknown> | null): { category: ToolCategory; subject: string } {
+  const key = toolKey(name);
+  if (key === "websearch") return { category: "search", subject: clean(args?.query) };
+  if (key === "webfetch") return { category: "web", subject: hostOf(args?.url) };
+  if (key === "readartifact") return { category: "tool_result", subject: "" };
+  if (SHELL_TOOLS.has(key)) return { category: "command", subject: "" };
+  if (READ_TOOLS.has(key)) return { category: "read_file", subject: baseName(args?.path ?? args?.file_path) };
+  if (WRITE_TOOLS.has(key)) return { category: "edit_file", subject: baseName(args?.path ?? args?.file_path) };
+  return { category: "tool", subject: toolLabel(name) };
+}
+
+// ------------------------------------------------------------------ narrate
+
+type Beat =
+  | { kind: "model"; text: string }
+  | { kind: "lifecycle"; text: string }
+  | { kind: "derived"; category: ToolCategory | "unnamed"; count: number; subject: string };
+
+function emptyTally(): Record<ToolCategory, number> {
+  return { search: 0, web: 0, read_file: 0, edit_file: 0, command: 0, tool_result: 0, tool: 0 };
+}
+function present(beat: Beat, s: Strings): string {
+  if (beat.kind !== "derived") return beat.text;
+  switch (beat.category) {
+    case "search": return s.present.search(beat.subject);
+    case "web": return s.present.web(beat.count, beat.subject);
+    case "read_file": return s.present.read_file(beat.subject);
+    case "edit_file": return s.present.edit_file(beat.subject);
+    case "command": return s.present.command(beat.count);
+    case "tool_result": return s.present.tool_result();
+    case "tool": return s.present.tool(beat.subject);
+    case "unnamed": return s.present.unnamed(beat.count);
+  }
+}
+function past(beat: Beat, s: Strings): string {
+  if (beat.kind !== "derived") return beat.text;
+  return beat.category === "tool_result" ? s.past.tool_result() : s.past[beat.category](beat.count);
+}
+
+/** Folds normalized inputs into the one sentence to show now, the sentences before it, and the tool tally. */
+export function narrate(inputs: readonly NarrationInput[], locale: NarrationLocale = "zh"): NarrationView {
+  const s = STRINGS[locale];
+  const beats: Beat[] = [];
+  const tally = emptyTally();
+  let toolSteps = 0;
+  let covered = false;
+  const push = (beat: Beat) => {
+    const last = beats.at(-1);
+    if (last !== undefined && last.kind !== "derived" && beat.kind !== "derived" && last.text === beat.text) return;
+    beats.push(beat);
+  };
+  for (const input of inputs) {
+    if (input.kind === "note") {
+      const text = acceptNote(input.text);
+      covered = text !== null;
+      if (text !== null) push({ kind: "model", text });
+    } else if (input.kind === "lifecycle") {
+      covered = false;
+      push({ kind: "lifecycle", text: s.now[input.code] });
+    } else {
+      toolSteps += 1;
+      const named = input.name !== undefined && input.name !== "";
+      const { category, subject } = named ? classifyTool(input.name as string, input.args) : { category: "unnamed" as const, subject: "" };
+      if (category !== "unnamed") tally[category] += 1; else tally.tool += 1;
+      if (covered) continue;
+      const last = beats.at(-1);
+      if (last?.kind === "derived" && last.category === category) { last.count += 1; last.subject = subject; }
+      else beats.push({ kind: "derived", category, count: 1, subject });
+    }
+  }
+  const lastBeat = beats.at(-1);
+  const headline = lastBeat === undefined ? s.now.received : present(lastBeat, s);
+  const recent: string[] = [];
+  for (const beat of beats.slice(0, -1).reverse()) {
+    const text = past(beat, s);
+    if (text === headline || recent.includes(text)) continue;
+    recent.unshift(text);
+    if (recent.length === 2) break;
+  }
+  return { headline, source: lastBeat?.kind === "model" ? "model" : "derived", recent, tally, toolSteps };
+}
+
+/** One summary line for the end of a run; empty when there is nothing worth saying. */
+export function narrationRecap(view: NarrationView, elapsedMs: number, locale: NarrationLocale = "zh"): string {
+  if (view.toolSteps < 1 || !(elapsedMs >= MIN_RECAP_MS)) return "";
+  const s = STRINGS[locale];
+  const parts = CATEGORY_ORDER.filter(c => view.tally[c] > 0).map(c => s.recap[c](view.tally[c]));
+  if (parts.length === 0) return "";
+  return locale === "zh" ? `${parts.join(s.join)}，${s.took(elapsedMs)}` : `${parts.join(s.join)} — ${s.took(elapsedMs)}`;
+}
+
+// ------------------------------------------------------------------ adapters
+
+const TRACE_LIFECYCLE: Record<string, LifecycleCode> = {
+  "task.admitted": "received", "run.prepared": "prepared", "run.started": "started", "run.completed": "wrapping_up", "run.failed": "failing",
+};
+
+function plainObject(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+/**
+ * Trace steps -> inputs. A model turn is delimited by `model.requested` (or a lifecycle/terminal step). The turn's
+ * coalesced `model.text` is flushed before its first non-dropped event, which is normally the first
+ * `model.tool.request.completed`, but may also land after the tool steps; so a turn is judged as a whole: text in a
+ * turn that requested tools is a note (emitted before its tools), text in a turn without tools is answer text.
+ */
+export function narrationFromTrace(steps: readonly TraceStep[]): NarrationInput[] {
+  const out: NarrationInput[] = [];
+  let notes: NarrationInput[] = [];
+  let tools: NarrationInput[] = [];
+  const flush = () => {
+    // A tool turn without a note emits an empty note: it is rejected by narrate() and ends the previous note's coverage.
+    if (tools.length > 0) out.push(...(notes.length > 0 ? notes : [{ kind: "note", text: "" } as const]), ...tools);
+    notes = []; tools = [];
+  };
+  for (const step of steps) {
+    const kind = step.kind;
+    if (kind === "model.requested") { flush(); continue; }
+    const code = TRACE_LIFECYCLE[kind];
+    if (code !== undefined) { flush(); out.push({ kind: "lifecycle", code }); continue; }
+    const detail = plainObject(step.detail);
+    if (kind === "model.text") {
+      const text = detail?.text;
+      if (typeof text === "string" && text.trim() !== "") notes.push({ kind: "note", text });
+    } else if (kind === "model.tool.request.completed") {
+      const name = typeof detail?.projected_tool_name === "string" && detail.projected_tool_name !== "" ? detail.projected_tool_name
+        : typeof detail?.name === "string" && detail.name !== "" ? detail.name : undefined;
+      tools.push({ kind: "tool", ...(name === undefined ? {} : { name }), args: plainObject(detail?.arguments) });
+    }
+  }
+  flush();
+  return out;
+}
+
+/**
+ * Run-event log -> inputs. The progress `body.commit` of a tool turn is logged BEFORE that turn's `stage tool_batch`
+ * (the Runtime settles the turn's prose, then requests tools), and stage events of one burst can merge; the adapter
+ * still groups per turn (boundaries: tool_batch_done, reply_started, run_started, terminal) and emits notes first.
+ */
+export function narrationFromRunEvents(events: readonly LoggedEvent[]): NarrationInput[] {
+  const out: NarrationInput[] = [];
+  const noteById = new Map<string, { kind: "note"; text: string }>();
+  let notes: NarrationInput[] = [];
+  let tools = 0;
+  let toolSteps = 0;
+  const flush = () => {
+    if (tools > 0 && notes.length === 0) out.push({ kind: "note", text: "" });
+    out.push(...notes);
+    for (let i = 0; i < tools; i += 1) out.push({ kind: "tool" });
+    notes = []; tools = 0;
+  };
+  let lastStage = -1;
+  events.forEach((logged, i) => { if (logged.event.kind === "stage") lastStage = i; });
+  events.forEach((logged, i) => {
+    const event = logged.event;
+    if (event.kind === "body.commit") {
+      if (event.purpose !== "progress" || event.outputId.startsWith("host-progress:")) return;
+      const text = event.text.trim();
+      if (text === "") return;
+      const existing = noteById.get(event.outputId);
+      if (existing !== undefined) { existing.text = event.text; return; }
+      const note = { kind: "note" as const, text: event.text };
+      noteById.set(event.outputId, note);
+      notes.push(note);
+    } else if (event.kind === "stage") {
+      if (event.code === "tool_batch") { tools += 1; toolSteps += 1; }
+      else if (event.code === "tool_batch_done" || event.code === "run_started") flush();
+      else if (event.code === "reply_started") {
+        flush();
+        if (i === lastStage && toolSteps > 0) out.push({ kind: "lifecycle", code: "replying" });
+      }
+    } else if (event.kind === "terminal") flush();
+  });
+  flush();
+  return out;
+}

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { inProcess } from "@aerie/agent-core";
-import { commonAgentAwareness } from "../src/runtime/agent-awareness.ts";
+import { answerLaneAwareness, commonAgentAwareness } from "../src/runtime/agent-awareness.ts";
 
 const subject = { subject_id: "private-agent-id", subject_revision: 4 };
 const binding = (provider_id: string, operations: string[]): inProcess.HostCapabilityBinding => ({
@@ -129,4 +129,15 @@ test("a coding task may name the delivery skill without opening the product guid
   expect(text).toContain("voxloom-coding-delivery");
   expect(text).not.toContain("voxloom-product-guide");
   expect(text).not.toContain("VoxLoom 通用能力与能力边界");
+});
+
+test("the progress narration rule is rendered for runtime runs only, before the management entries", () => {
+  const runtime = commonAgentAwareness({});
+  expect(runtime).toContain("进展旁白：");
+  expect(runtime.match(/进展旁白：/gu)).toHaveLength(1);
+  expect(runtime.indexOf("进展旁白：")).toBeLessThan(runtime.indexOf("本轮管理工具入口"));
+  expect(commonAgentAwareness({ mode: "runtime", message: "VoxLoom 怎么配置定时任务？" })).toContain("进展旁白：");
+  expect(commonAgentAwareness({ mode: "chat" })).not.toContain("进展旁白");
+  expect(commonAgentAwareness({ mode: "external" })).not.toContain("进展旁白");
+  expect(answerLaneAwareness({ modelId: "m", revision: 1 })).not.toContain("进展旁白");
 });

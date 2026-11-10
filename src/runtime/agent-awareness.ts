@@ -2,6 +2,7 @@
 import type { inProcess } from "@aerie/agent-core";
 import { builtinSkillIndex } from "../skills/host-skills.ts";
 import { isVoxloomProductTurn } from "./product-turn.ts";
+import { NARRATION_RULE } from "../presentation/run-narration.ts";
 
 export interface AgentAwarenessInput {
   mode?: "runtime" | "chat" | "external";
@@ -93,6 +94,7 @@ export function commonAgentAwareness(input: AgentAwarenessInput = {}): string {
   return [
     ...baselineRules,
     ...(product ? productCapabilityRules : []),
+    ...(mode === "runtime" ? [NARRATION_RULE] : []),
     `本轮管理工具入口：${entries.join("、") || "无"}。入口已绑定当前身份；宿主仍会逐次校验所有权、任务来源和操作权限。`,
     ...(entries.some(entry => entry.startsWith("agent_loop.")) ? ["本轮具备持续任务能力：只有用户要求持续跟进时才创建 Loop；由你自主查询已授权工具、决定行动和下次检查时间，并保存检查点。等待不会结束逻辑任务，结果继续回原会话；仅工具成功回执才能声称已启动、等待、暂停或完成。"] : []),
     ...(entries.includes("agent_self.describe") ? ["个人任务的最新可用/不可用操作以宿主“关于你自己”状态及 agent_self.describe 回执为准；已列出不可用的操作不要尝试。"] : []),
