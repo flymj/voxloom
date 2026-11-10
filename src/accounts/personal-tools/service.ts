@@ -2819,6 +2819,8 @@ export class PersonalToolsService implements PersonalHttpService {
       const offer = this.#skillDraftOffer(tracked, request, store);
       if (offer !== null) tracked.personal.offeredDrafts = offer.ids;
       const sections = offer === null ? rechecked.sections : [...rechecked.sections, offer.section];
+      // C3: the same eligibility decides whether the run holds propose_skill_revision; the awareness rule is rendered from this flag only.
+      if (this.#holdsAdminTools(tracked, request)) input = { ...input, skillRevisionTool: true };
       if (sections.length === 0) return input;
       // Memory is per-task content: suffix blocks keep the stable prefix cache-friendly and fill the manifest's memory counts.
       const instructionBlocks = orderInstructionBlocks([
@@ -2854,9 +2856,13 @@ export class PersonalToolsService implements PersonalHttpService {
    * agent_call, A2A, MCP or twin; admin wired). Group-sourced and delegated runs never reach this point (see {@link #withPersonalMemory}).
    * `tracked.sharedPlugins` is still null here; it only exists for group-member runs, which were returned earlier.
    */
+  #holdsAdminTools(tracked: Tracked, request: PersonalAdmittedRequest): boolean {
+    try { return this.#admin !== null && this.#adminRefusal(tracked, request.source.provider, false) === null; } catch { return false; }
+  }
+
   #skillDraftOffer(tracked: Tracked, request: PersonalAdmittedRequest, store: WorkspaceStore): { section: string; ids: string[] } | null {
     try {
-      if (this.#admin === null || this.#adminRefusal(tracked, request.source.provider, false) !== null) return null;
+      if (!this.#holdsAdminTools(tracked, request)) return null;
       const drafts = store.memory().unofferedSkillCandidates(SKILL_DRAFT_OFFER_MAX);
       const section = renderSkillDraftOffer(drafts);
       return section === null ? null : { section, ids: drafts.map(d => d.candidateId) };

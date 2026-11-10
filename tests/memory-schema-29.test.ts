@@ -33,8 +33,8 @@ test("a v28 workspace reaches 29 keeping its rows; old rows have NULL fact_type 
 
   const store = WorkspaceStore.open({ workspacesDir: dir, workspaceId, installationId });
   try {
-    expect(WORKSPACE_SCHEMA_VERSION).toBe(31);
-    expect(store.identity().schemaVersion).toBe(31);
+    expect(WORKSPACE_SCHEMA_VERSION).toBe(32);
+    expect(store.identity().schemaVersion).toBe(32);
     expect(store.memory().get(made.entry.candidateId)).toMatchObject({
       title: "旧条目", status: "active", tier: "confirmed", factType: null, sensitive: false, useCount: 0, statementDigest: null, confidence: null,
     });

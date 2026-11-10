@@ -447,6 +447,28 @@ describe("workbench private tasks end to end (real executor child)", () => {
     expect(h.upstream.log.requests.filter((r) => r.includes("M-AGAIN")).at(-1)!).not.toContain("MEMORY_SKILL_DRAFTS");
   }), 300_000);
 
+  test("C3: a run that holds propose_skill_revision carries the 技能修订 awareness rule through the real executor and completes; without admin it does not", () => withFeatures(["personal-memory"], async () => {
+    const h = await harness({ "M-REV": [], "M-NOREV": [] }, { memory: true });
+    h.service.setAdmin({ context: () => null, tenant: null });
+    h.bind("priv", "private_task");
+    h.say("priv", "M-REV 帮我写周报");
+    await h.settle(() => textsTo(h, "priv").some((t) => t.includes("Done M-REV")));
+    const steps = JSON.stringify((await h.service.trace(U1, h.taskIds()[0]!, { after: 0, limit: 500 })).steps);
+    expect(steps).not.toContain("executor_run_failed");
+    expect(steps).not.toContain("differ from their instructionBlocks");
+    const request = h.upstream.log.requests.filter((r) => r.includes("M-REV")).at(-1)!;
+    expect(request).toContain("技能修订：");
+    expect(request).toContain("propose_skill_revision");
+  }), 300_000);
+
+  test("C3: without the admin wiring the same run carries no 技能修订 rule", () => withFeatures(["personal-memory"], async () => {
+    const h = await harness({ "M-NOREV": [] }, { memory: true });
+    h.bind("priv", "private_task");
+    h.say("priv", "M-NOREV 帮我写周报");
+    await h.settle(() => textsTo(h, "priv").some((t) => t.includes("Done M-NOREV")));
+    expect(h.upstream.log.requests.filter((r) => r.includes("M-NOREV")).at(-1)!).not.toContain("技能修订：");
+  }), 300_000);
+
   test("cancel while a task is held running delivers the cancelled text", async () => {
     const h = await harness({ "M-HOLD": ["hold"] });
     h.bind("priv", "private_task");

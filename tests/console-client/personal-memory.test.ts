@@ -186,6 +186,37 @@ const dreamList = (h: any, kind: string) => dreamBlock(h).querySelectorAll("div"
 const dreamRow = (h: any, id: string) => dreamBlock(h).querySelectorAll("article").find((n: any) => n.dataset.dreamItem === id);
 const buttonOf = (node: any, label: string) => node.querySelectorAll("button").find((b: any) => b.textContent === label);
 
+const revision = (over: Record<string, unknown> = {}): any => draft({
+  candidateId: "rv-1", name: "weekly-report", kind: "revision", targetSkill: "weekly-report", reason: "做周报要先拉上周的数字", sources: [],
+  description: "写周报的做法", body: "# 周报\n\n1. 先拉上周\n",
+  diff: { added: 1, removed: 1, lines: [{ op: "-", text: "1. 拉本周" }, { op: "+", text: "1. 先拉上周" }] }, revertible: false, ...over,
+});
+
+test("C3 修订草稿: shows kind, target, reason and a compact line diff; 采纳 and 忽略 post; 回退 only for an adopted revision that can still be reverted", async () => {
+  const h = await open({ skills: [revision(), revision({ candidateId: "rv-2", targetSkill: "other", name: "other", state: "promoted", revertible: true }),
+    revision({ candidateId: "rv-3", targetSkill: "third", name: "third", state: "promoted", revertible: false })] });
+  const card = (id: string) => h.page.node.querySelectorAll("article").find((a: any) => a.dataset.skill === id);
+  const pending = card("rv-1");
+  expect(pending.textContent).toContain("修订 weekly-report");
+  expect(pending.textContent).toContain("你的纠正：做周报要先拉上周的数字");
+  expect(pending.textContent).toContain("新增 1 行，删除 1 行");
+  expect(pending.textContent).toContain("- 1. 拉本周");
+  expect(pending.textContent).toContain("+ 1. 先拉上周");
+  expect(pending.querySelectorAll("button").map((b: any) => b.textContent)).toEqual(["采纳", "忽略"]);
+  expect(card("rv-2").querySelectorAll("button").map((b: any) => b.textContent)).toEqual(["回退"]);
+  expect(card("rv-3").querySelectorAll("button")).toHaveLength(0);
+  pending.querySelectorAll("button").find((b: any) => b.textContent === "采纳").click(); await flush();
+  expect(posts(h).at(-1)).toMatchObject({ path: `${base}/helper/skill-candidates/rv-1/promote` });
+  expect(h.page.node.textContent).toContain("上一版已保留");
+  card("rv-2").querySelectorAll("button").find((b: any) => b.textContent === "回退").click(); await flush();
+  expect(posts(h).at(-1)).toMatchObject({ path: `${base}/helper/skill-candidates/rv-2/revert`, options: { body: {} } });
+  expect(h.page.node.textContent).toContain("已回退");
+  h.dispose();
+  const gone = await open({ skills: [revision({ diff: null })] });
+  expect(gone.page.node.textContent).toContain("暂时无法对比");
+  gone.dispose();
+});
+
 test("B4 「昨晚的整理」: one sentence (学到 · 合并 · 退役), review / suggestion / retired lists with the page's own actions, and the cited-rate trend", async () => {
   const report = night({
     review: [item({ candidateId: "d-1", contradictedBy: { shortCode: "NEW234", excerpt: "用户现在用 github actions" } })],

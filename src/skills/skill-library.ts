@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
   closeSync,
   constants,
+  cpSync,
   fchmodSync,
   fstatSync,
   lstatSync,
@@ -152,6 +153,39 @@ export class SkillLibrary {
       return this.#entry(installed);
     } finally {
       if (temporary !== undefined) rmSync(temporary, { recursive: true, force: true });
+    }
+  }
+
+  /** The SKILL.md text of an installed skill, read from its immutable snapshot; null when the skill is not installed. */
+  readMarkdown(name: string): string | null {
+    let item: AgentSkillPackage | undefined;
+    try { item = this.#store.list().find((candidate) => candidate.name === name); }
+    catch (error) { throw new SkillLibraryError("skill_invalid", entryMessage(error)); }
+    if (item === undefined) return null;
+    return readFileSync(join(this.#root, "snapshots", item.digest, item.name, "SKILL.md"), "utf8");
+  }
+
+  /**
+   * Replaces the SKILL.md of an installed skill and keeps every other file of the package. This is `install` with `force` over a
+   * staged copy of the current snapshot; the previous package stays in its content-addressed snapshot. The recorded source and the
+   * user's access override are kept (the override lives apart from the package metadata).
+   */
+  replaceMarkdown(name: string, markdown: string, options: { actor: string }): SkillLibraryEntry {
+    let item: AgentSkillPackage | undefined;
+    try { item = this.#store.list().find((candidate) => candidate.name === name); }
+    catch (error) { throw new SkillLibraryError("skill_invalid", entryMessage(error)); }
+    if (item === undefined) throw new SkillLibraryError("skill_not_found", `Skill ${name} is not in the library`);
+    const staging = join(this.#root, ".staging", `replace-${randomUUID()}`);
+    try {
+      mkdirSync(join(this.#root, ".staging"), { recursive: true, mode: 0o700 });
+      cpSync(join(this.#root, "snapshots", item.digest, item.name), staging, { recursive: true });
+      const file = join(staging, "SKILL.md");
+      rmSync(file, { force: true });
+      const fd = openSync(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+      try { writeSync(fd, markdown); } finally { closeSync(fd); }
+      return this.install({ kind: "path", path: staging }, { force: true, actor: options.actor, origin: item.source });
+    } finally {
+      rmSync(staging, { recursive: true, force: true });
     }
   }
 

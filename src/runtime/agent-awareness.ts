@@ -16,6 +16,8 @@ export interface AgentAwarenessInput {
   hostCapabilityBinding?: inProcess.HostCapabilityBinding;
   hostSkillBinding?: inProcess.HostSkillBinding;
   skillSources?: "git" | "local_and_git";
+  /** True only when this run really holds propose_skill_revision (the voxloom_admin eligibility, decided by the personal tools service). */
+  skillRevisionTool?: boolean;
 }
 
 const baselineRules = [
@@ -38,6 +40,9 @@ const skillSearchFirstRule = "技能先查：动手前先看本轮可见的技�
 
 /** Only rendered when this run is actually granted host_skills.install. */
 const selfSkillRule = "技能自建：任务做完后回看一次——如果这次的做法值得复用，而现有技能（内置、Agent 已选、账号级库、群共享）都覆盖不到，就在任务完成之后为自己建一个针对性技能：把带 SKILL.md（写明适用场景、步骤、检查点）的包放进本轮工作目录，再调用 host_skills.install 并带 enable: true；来源白名单与 SKILL.md 校验由宿主完成，通过就直接启用，不需要用户再确认，用户收到的是一句「已装好」。当前这次运行的技能已冻结，新技能从用户的下一条消息起可用，所以要明确告诉用户再发一条消息就能用。只在你自己做完并验证过流程时建；一次性操作、没验证的做法不建，也不要把密钥、口令、账号信息写进技能。技能只是内容，不扩大本轮身份和权限；在 Chat、外部执行器和非人触发的运行里没有这个入口，不要尝试绕过。";
+
+/** Only rendered when this run is actually granted propose_skill_revision (C3). */
+const skillRevisionRule = "技能修订：当用户纠正或补充了你本次对话中所用技能的做法，且这是一条长期适用的规则而不是一次性的例外时，先按纠正后的做法完成用户的请求，再调用 propose_skill_revision（带上技能名、用户的原话理由和修订后的完整正文）；然后用一句话告诉用户有一份修订草稿等待他批准；绝不自己覆盖该技能（不要为此用 host_skills.install 的 force）；拿不准是不是长期规则时，先问用户。";
 
 /** Only names from known host providers are rendered, never account IDs or grant internals. */
 function managementEntries(input: AgentAwarenessInput): string[] {
@@ -105,6 +110,7 @@ export function commonAgentAwareness(input: AgentAwarenessInput = {}): string {
       : "技能来源、准备目录和版本以当前技能管理工具回执为准；不要猜测其他账号或执行器的路径。"] : []),
     ...(mode === "runtime" ? [skillSearchFirstRule] : []),
     ...(mode === "runtime" && entries.includes("host_skills.install") ? [selfSkillRule] : []),
+    ...(mode === "runtime" && input.skillRevisionTool === true ? [skillRevisionRule] : []),
     ...(mode === "runtime" ? ["工作目录里的 git 仓库：放在默认工作目录的 projects/<主机>/<组织>/<仓库>；shell 没有 git 凭据，推送与创建 MR/PR 只能通过发起人本人的插件命令行（acode / gh），不使用 --force。具体规则以工作目录说明为准。"] : []),
     ...codingDelivery,
     ...productSkills,

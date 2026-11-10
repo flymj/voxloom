@@ -252,8 +252,8 @@ test("workspace schema 31: a v30 workspace gains the table and keeps its rows; t
   raw.close();
   const store = WorkspaceStore.open({ workspacesDir: dir, workspaceId, installationId });
   try {
-    expect(WORKSPACE_SCHEMA_VERSION).toBe(31);
-    expect(store.identity().schemaVersion).toBe(31);
+    expect(WORKSPACE_SCHEMA_VERSION).toBe(32);
+    expect(store.identity().schemaVersion).toBe(32);
     expect(store.memory().get(made.entry.candidateId)).toMatchObject({ title: "旧条目", status: "active" });
     const check = new Database(path);
     expect(check.query("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_memory_usage_signals_candidate'").get()).not.toBeNull();

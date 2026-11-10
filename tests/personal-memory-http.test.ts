@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -160,6 +160,36 @@ test("P2-4 skill candidates: list, promote into the library, dismiss; another ac
   expect((await call(f, f.alice, `${base}/helper/skill-candidates/${b.candidateId}/dismiss`, "POST", {})).json).toMatchObject({ state: "dismissed" });
   expect((await call(f, f.alice, `${base}/helper/skill-candidates`)).json.candidates).toMatchObject([{ name: "memory-a", state: "promoted" }]);
   expect(f.library.list()).toHaveLength(1);
+});
+
+test("C3 skill revisions: the list carries kind, target, reason, diff and revertible; promote replaces, revert restores, a changed skill refuses (409)", async () => {
+  const f = await fixture();
+  const src = join(mkdtempSync(join(tmpdir(), "pmh-src-")), "weekly"); mkdirSync(src);
+  const text = (body: string) => `---\nname: weekly\ndescription: "w"\n---\n\n${body}`;
+  writeFileSync(join(src, "SKILL.md"), text("# w\n\n1. a\n"));
+  f.library.install({ kind: "path", path: src }, { actor: "x" });
+  const memory = f.manager.open({ accountId: f.alice.user.userId, agentId: "helper" }).memory();
+  const rev = memory.addSkillRevision({ targetSkill: "weekly", description: "w", body: "# w\n\n1. b\n2. a\n", reason: "先做 b", createdAt: 5 });
+  const listed = (await call(f, f.alice, `${base}/helper/skill-candidates`)).json.candidates[0];
+  expect(listed).toMatchObject({ kind: "revision", targetSkill: "weekly", reason: "先做 b", state: "pending", revertible: false, diff: { added: 2, removed: 1 } });
+  expect((await call(f, f.alice, `${base}/helper/skill-candidates/${rev.candidateId}/revert`, "POST", {})).status).toBe(409);
+  const promoted = await call(f, f.alice, `${base}/helper/skill-candidates/${rev.candidateId}/promote`, "POST", {});
+  expect(promoted.json).toMatchObject({ name: "weekly", kind: "revision" });
+  expect((await call(f, f.alice, `${base}/helper/skill-candidates`)).json.candidates[0]).toMatchObject({ state: "promoted", revertible: true });
+  expect((await call(f, f.bob, `${base}/helper/skill-candidates/${rev.candidateId}/revert`, "POST", {})).status).toBe(404);
+  expect((await call(f, f.alice, `${base}/_person/skill-candidates/${rev.candidateId}/revert`, "POST", {})).status).toBe(404);
+  const reverted = await call(f, f.alice, `${base}/helper/skill-candidates/${rev.candidateId}/revert`, "POST", {});
+  expect(reverted.json).toMatchObject({ name: "weekly", state: "reverted" });
+  expect(f.library.readMarkdown("weekly")).toBe(text("# w\n\n1. a\n"));
+  expect((await call(f, f.alice, `${base}/helper/skill-candidates`)).json.candidates).toEqual([]);
+  // changed since adoption: refused with the reason
+  const second = memory.addSkillRevision({ targetSkill: "weekly", description: "w", body: "# w\n\n1. c\n", reason: "改 c", createdAt: 6 });
+  await call(f, f.alice, `${base}/helper/skill-candidates/${second.candidateId}/promote`, "POST", {});
+  writeFileSync(join(src, "SKILL.md"), text("# w\n\n1. later edit\n"));
+  f.library.install({ kind: "path", path: src }, { actor: "x", force: true });
+  const refused = await call(f, f.alice, `${base}/helper/skill-candidates/${second.candidateId}/revert`, "POST", {});
+  expect(refused.status).toBe(409);
+  expect(f.library.readMarkdown("weekly")).toContain("later edit");
 });
 
 test("B4 dream-report and dream-now: owner only, not shadowed by the get route, person pseudo Agent refused, query/body strict", async () => {

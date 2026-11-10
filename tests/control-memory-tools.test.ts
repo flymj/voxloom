@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -27,9 +27,9 @@ function context(over: Partial<ControlContext> & { principal?: ControlContext["p
 }
 const run = (name: string, args: Record<string, unknown>, ctx: ControlContext) => executeControlTool(name, args, ctx);
 
-test("the thirteen memory tools live in voxloom_knowledge: 23 of 32 operations, still one namespace per domain", () => {
+test("the fifteen memory tools live in voxloom_knowledge: 25 of 32 operations, still one namespace per domain", () => {
   const knowledge = chatControlNamespaces().find(group => group.namespace === "voxloom_knowledge")!;
-  expect(knowledge.tools.length).toBe(23);
+  expect(knowledge.tools.length).toBe(25);
   expect(knowledge.tools.length).toBeLessThanOrEqual(CHAT_NAMESPACE_MAX_OPERATIONS);
   expect(chatControlNamespaces()).toHaveLength(3);
   for (const name of MEMORY_TOOLS) {
@@ -42,10 +42,10 @@ test("the thirteen memory tools live in voxloom_knowledge: 23 of 32 operations, 
     expect(spec.inputSchema.required ?? []).not.toContain("agentId");
   }
   expect(CONTROL_TOOLS.filter(t => MEMORY_TOOLS.has(t.name)).map(t => [t.name, t.effect]).sort()).toEqual([
-    ["dismiss_skill_candidate", "write"], ["dream_now", "write"], ["dream_report", "read"], ["forget_memory", "write"], ["get_memory", "read"], ["list_memories", "read"], ["list_skill_candidates", "read"], ["memory_metrics", "read"], ["promote_skill_candidate", "write"], ["recall_memory", "read"], ["remember", "write"], ["restore_memory", "write"], ["retire_memory", "write"],
+    ["dismiss_skill_candidate", "write"], ["dream_now", "write"], ["dream_report", "read"], ["forget_memory", "write"], ["get_memory", "read"], ["list_memories", "read"], ["list_skill_candidates", "read"], ["memory_metrics", "read"], ["promote_skill_candidate", "write"], ["propose_skill_revision", "write"], ["recall_memory", "read"], ["remember", "write"], ["restore_memory", "write"], ["retire_memory", "write"], ["revert_skill_revision", "write"],
   ]);
   expect(CONTROL_TOOLS.find(t => t.name === "forget_memory")!.description).toMatch(/IRREVERSIBLE/);
-  for (const name of ["remember", "retire_memory", "restore_memory", "forget_memory", "promote_skill_candidate", "dismiss_skill_candidate", "dream_now"]) expect(MANAGEMENT_MCP_TOOLS.has(name)).toBe(true);
+  for (const name of ["remember", "retire_memory", "restore_memory", "forget_memory", "promote_skill_candidate", "dismiss_skill_candidate", "propose_skill_revision", "revert_skill_revision", "dream_now"]) expect(MANAGEMENT_MCP_TOOLS.has(name)).toBe(true);
   expect(MANAGEMENT_MCP_TOOLS.has("dream_report")).toBe(false);
   // The Runtime caps a binding at 8 grants: two namespaces, so the memory tools add none.
   expect(chatControlNamespaces().length).toBeLessThanOrEqual(8);
@@ -125,7 +125,7 @@ test("scope person addresses the cross-Agent layer without an agentId; a secret 
   const stranger: ControlContext = { ...ctx, principal: { userId: "bob", displayName: "Bob", preset: "management" } };
   expect(((await run("list_memories", { scope: "person" }, stranger)).payload as { entries: unknown[] }).entries).toEqual([]);
   expect((await run("forget_memory", { scope: "person", candidateId: id, expectedRevision: 1 }, ctx)).payload).toMatchObject({ forgotten: 1 });
-  for (const name of [...MEMORY_TOOLS].filter(n => !n.endsWith("_skill_candidate") && !n.endsWith("_skill_candidates") && !n.startsWith("dream_"))) expect(CONTROL_TOOLS.find(t => t.name === name)!.inputSchema.properties).toHaveProperty("scope");
+  for (const name of [...MEMORY_TOOLS].filter(n => !n.endsWith("_skill_candidate") && !n.endsWith("_skill_candidates") && !n.endsWith("_skill_revision") && !n.startsWith("dream_"))) expect(CONTROL_TOOLS.find(t => t.name === name)!.inputSchema.properties).toHaveProperty("scope");
 });
 
 test("list_skill_candidates / promote_skill_candidate: read lists the drafts, promote installs into the library and needs a visible Agent", async () => {
@@ -164,6 +164,35 @@ test("dismiss_skill_candidate: writes through the memory service, needs a visibl
   expect(await run("promote_skill_candidate", { agentId: "helper", candidateId: made.candidateId }, ctx)).toMatchObject({ isError: true, payload: { code: "invalid_state" } });
   expect(await run("dismiss_skill_candidate", { agentId: "helper", candidateId: made.candidateId }, ctx)).toMatchObject({ isError: true, payload: { code: "invalid_state" } });
   expect(library.list()).toHaveLength(0);
+});
+
+test("propose_skill_revision / revert_skill_revision: a draft first, adoption through promote, revert after; needs a visible Agent and is refused for a usage preset", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "cmt-rev-")); dirs.push(dir);
+  const manager = new PersonalMemoryManager(dir); managers.push(manager);
+  const library = SkillLibrary.open(mkdtempSync(join(tmpdir(), "cmt-rlib-")));
+  const src = join(mkdtempSync(join(tmpdir(), "cmt-rsrc-")), "weekly"); mkdirSync(src);
+  writeFileSync(join(src, "SKILL.md"), '---\nname: weekly\ndescription: "w"\n---\n\n# w\n\n1. a\n');
+  library.install({ kind: "path", path: src }, { actor: "alice" });
+  const personalMemory = createPersonalMemoryService({ manager, skillLibrary: () => library });
+  const ctx = context({ personalMemory });
+  const args = { agentId: "helper", skill: "weekly", reason: "先做 b", body: "# w\n\n1. b\n2. a\n" };
+  expect(await run("propose_skill_revision", { ...args, agentId: "ghost" }, ctx)).toMatchObject({ isError: true, payload: { code: "not_found" } });
+  expect(await run("propose_skill_revision", { agentId: "helper", skill: "weekly" }, ctx)).toMatchObject({ isError: true });
+  const usage = context({ personalMemory, principal: { userId: "alice", displayName: "A", preset: "usage" } });
+  expect(await run("propose_skill_revision", args, usage)).toMatchObject({ isError: true, payload: { code: "scope_required" } });
+  expect(await run("propose_skill_revision", { ...args, skill: "nope" }, ctx)).toMatchObject({ isError: true, payload: { code: "not_found" } });
+  const proposed = await run("propose_skill_revision", args, ctx);
+  expect(proposed).toMatchObject({ isError: false, payload: { skill: "weekly", added: 2, removed: 1 } });
+  const id = (proposed.payload as { candidateId: string }).candidateId;
+  expect(library.readMarkdown("weekly")).toContain("1. a");
+  const listed = ((await run("list_skill_candidates", { agentId: "helper" }, ctx)).payload as { candidates: Array<Record<string, unknown>> }).candidates;
+  expect(listed[0]).toMatchObject({ kind: "revision", targetSkill: "weekly", reason: "先做 b", state: "pending" });
+  expect(await run("revert_skill_revision", { agentId: "helper", candidateId: id }, ctx)).toMatchObject({ isError: true, payload: { code: "invalid_state" } });
+  expect(await run("promote_skill_candidate", { agentId: "helper", candidateId: id }, ctx)).toMatchObject({ isError: false, payload: { name: "weekly", kind: "revision" } });
+  expect(library.readMarkdown("weekly")).toContain("1. b");
+  expect(await run("revert_skill_revision", { agentId: "helper", candidateId: id }, usage)).toMatchObject({ isError: true, payload: { code: "scope_required" } });
+  expect(await run("revert_skill_revision", { agentId: "helper", candidateId: id }, ctx)).toMatchObject({ isError: false, payload: { name: "weekly", state: "reverted" } });
+  expect(library.readMarkdown("weekly")).toContain("1. a");
 });
 
 test("dream_report reads the night through the executor; dream_now starts through the host port, is management-only and needs a visible Agent", async () => {

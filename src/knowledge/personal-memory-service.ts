@@ -66,7 +66,10 @@ export function createPersonalMemoryService(options: PersonalMemoryServiceOption
       memory.confirm(scopeOf(scope), candidateId, input),
     /** P2-4: Dream's pending / adopted skill drafts for one Agent; adopting installs into the account's skill library (not enabled anywhere). */
     skillCandidates: (scope: PersonalMemoryScope): { candidates: SkillCandidateView[] } => memory.skillCandidates(scope),
-    promoteSkillCandidate: (scope: PersonalMemoryScope, candidateId: string): { name: string; digest: string; level: string } => memory.promoteSkillCandidate(scope, candidateId),
+    promoteSkillCandidate: (scope: PersonalMemoryScope, candidateId: string): { name: string; digest: string; level: string; kind: "new" | "revision" } => memory.promoteSkillCandidate(scope, candidateId),
+    /** C3: a reviewable revision draft of an installed skill (installs nothing) and the way back for an adopted one. */
+    proposeSkillRevision: (scope: PersonalMemoryScope, input: { skill: string; reason: string; body: string }) => memory.proposeSkillRevision(scope, input),
+    revertSkillRevision: (scope: PersonalMemoryScope, candidateId: string) => memory.revertSkillRevision(scope, candidateId),
     dismissSkillCandidate: (scope: PersonalMemoryScope, candidateId: string): { candidateId: string; state: "dismissed" } => memory.dismissSkillCandidate(scope, candidateId),
     forget: (scope: PersonalMemoryScope, candidateId: string, expectedRevision?: number): { candidateId: string; forgetEpoch: number; forgotten: number } =>
       memory.forget(scopeOf(scope), candidateId, expectedRevision),

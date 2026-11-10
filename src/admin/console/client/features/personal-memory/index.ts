@@ -117,29 +117,42 @@ export function createPersonalMemoryPage(ctx: FeatureContext): FeaturePage {
     dreamHost.replaceChildren(...sections);
   }
 
-  async function skillAct(candidate: SkillCandidate, action: "promote" | "dismiss") {
+  async function skillAct(candidate: SkillCandidate, action: "promote" | "dismiss" | "revert") {
     if (!current() || acting) return;
     setBusy(true); errorHost.replaceChildren(); message.textContent = "";
     try {
       await ctx.request(skillActionPath(agentId, candidate.candidateId, action), { method: "POST", body: {} });
       if (!current()) return;
-      message.textContent = action === "promote" ? `已装入技能库（${candidate.name}），尚未启用到任何 Agent；请在「技能」页启用。` : "已忽略这份技能候选。";
+      message.textContent = action === "revert" ? `已回退「${candidate.targetSkill}」到修订前的版本。`
+        : action === "dismiss" ? "已忽略这份技能候选。"
+        : candidate.kind === "revision" ? `已采纳对「${candidate.targetSkill}」的修订；上一版已保留，可以回退。已在运行的对话继续用旧版，下一次运行起生效。`
+        : `已装入技能库（${candidate.name}），尚未启用到任何 Agent；请在「技能」页启用。`;
       await load(true);
     } catch (error) { if (current()) fail(error, "操作未完成，请刷新后重试。"); }
     finally { if (current()) { setBusy(false); paint(); } }
   }
 
   function skillRow(candidate: SkillCandidate): HTMLElement {
+    const revision = candidate.kind === "revision";
     const item = el("article", "pm-entry"); item.dataset.skill = candidate.candidateId;
     const head = el("div", "pm-entry-head");
-    head.append(el("strong", "", candidate.name), el("span", "muted mono", candidate.sources.map(code => `#${code}`).join(" ")));
+    head.append(el("strong", "", revision ? `修订 ${candidate.targetSkill}` : candidate.name), el("span", "muted mono", candidate.sources.map(code => `#${code}`).join(" ")));
+    if (revision) head.append(el("span", "badge", "修订"));
     if (candidate.state === "promoted") head.append(el("span", "badge", "已采纳"));
-    const preview = el("pre", "pm-excerpt"); preview.textContent = candidate.body;
     const actions = el("div", "pm-entry-actions");
     if (candidate.state === "pending") {
       actions.append(button("采纳", () => { void skillAct(candidate, "promote"); }, "button small"), button("忽略", () => { void skillAct(candidate, "dismiss"); }, "button small"));
     }
-    item.append(head, el("p", "muted", candidate.description), preview, actions);
+    if (revision && candidate.state === "promoted" && candidate.revertible) actions.append(button("回退", () => { void skillAct(candidate, "revert"); }, "button small"));
+    if (!revision) {
+      const preview = el("pre", "pm-excerpt"); preview.textContent = candidate.body;
+      item.append(head, el("p", "muted", candidate.description), preview, actions);
+      return item;
+    }
+    const lines = el("pre", "pm-excerpt pm-diff");
+    lines.textContent = candidate.diff === null ? "（暂时无法对比：技能已不在技能库里）" : candidate.diff.lines.map(line => `${line.op} ${line.text}`).join("\n");
+    item.append(head, el("p", "muted", `你的纠正：${candidate.reason}`),
+      el("p", "muted", candidate.diff === null ? "" : `新增 ${candidate.diff.added} 行，删除 ${candidate.diff.removed} 行`), lines, actions);
     return item;
   }
 
@@ -212,7 +225,7 @@ export function createPersonalMemoryPage(ctx: FeatureContext): FeaturePage {
     if (skills.length > 0) {
       const section = el("section", "pm-group"); section.dataset.group = "skills";
       section.append(el("h2", "", `技能候选（${skills.filter(item => item.state === "pending").length}）`),
-        note("你多次提到的做法，已整理成技能草稿。采纳后装入你的技能库（不会自动启用到任何 Agent）。"), ...skills.map(skillRow));
+        note("你多次提到的做法，已整理成技能草稿；你纠正过的技能做法，会以「修订」草稿列在这里。新草稿采纳后装入你的技能库（不会自动启用到任何 Agent）；修订采纳后替换该技能的现有内容，上一版会保留、可以回退。"), ...skills.map(skillRow));
       sections.push(section);
     }
     body.replaceChildren(...sections);
