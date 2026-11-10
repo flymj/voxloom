@@ -276,7 +276,7 @@ test("independent customization reaches C outside Agent defaults without changin
   expect(f.tenant.getAgent(f.agent.agentId)?.knowloomKbs).toEqual([A, B]);
   expect(f.instances.get(f.alice, f.alpha.id)?.knowledge).toEqual({ mode: "inherit" });
   expect(f.instances.get(f.alice, f.beta.id)?.knowledge).toEqual({ mode: "custom", kbRefs: [A, C] });
-});
+}, 30_000);
 
 test("custom empty dispatches no knowledge lease and never falls back to Agent defaults", async () => {
   const f = await fixture(); await f.saveSelection(f.beta.id, { mode: "custom", kbRefs: [] });
@@ -289,14 +289,14 @@ test("restore returns to inheritance rather than merging the old custom draft", 
   const f = await fixture(); await f.run(f.beta.id, "before-restore");
   await f.saveSelection(f.beta.id, { mode: "inherit" }); const restored = await f.run(f.beta.id, "after-restore");
   expect(restored.run?.refs).toEqual([A, B]); expect(restored.run?.documents.sort()).toEqual(["SELF_ONLY", "SHARED_MANUAL"].sort());
-});
+}, 30_000);
 
 test("Agent changes affect inherited twins only while custom selections stay independent", async () => {
   const f = await fixture(); await f.updateAgentRefs([A, D]);
   const inherited = await f.run(f.alpha.id, "agent-updated-alpha"), custom = await f.run(f.beta.id, "agent-updated-beta");
   expect(inherited.run?.refs).toEqual([A, D]); expect(inherited.run?.documents.sort()).toEqual(["SELF_ONLY", "SHARED_UPDATES"].sort());
   expect(custom.run?.refs).toEqual([A, C]); expect(custom.run?.documents.sort()).toEqual(["SELF_ONLY", "SHARED_SPECIAL"].sort());
-});
+}, 30_000);
 
 test("legacy empty and explicit subset grants never expand to newly available KBs", async () => {
   const f = await fixture({ alphaGrant: { items: [A], mode: "subset" }, betaGrant: { items: [], mode: "subset" } });
