@@ -10,6 +10,7 @@ import { chmodSync, chownSync, mkdtempSync, realpathSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PersonalActionDriver } from "../src/accounts/personal-tools/action-driver.ts";
+import { checkedDeliveryAnswer } from "./helpers/checked-delivery.ts";
 import { ChannelTaskCoordinator } from "../src/accounts/personal-tools/channel-coordinator.ts";
 import { decideChannelAdmission } from "../src/accounts/personal-tools/channel-admission.ts";
 import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID, type ChannelSender } from "../src/accounts/personal-tools/channel-ledger.ts";
@@ -42,7 +43,7 @@ const tmp = (prefix: string) => { const dir = realpathSync(mkdtempSync(join(tmpd
 type Step = "search" | "ask" | "fail" | "hold" | 'robot_send';
 /** Upstream script per marker found in the conversation text; the final answer is `Done <marker>`. */
 function fakeUpstream(scripts: Record<string, Step[]>) {
-  const log = { requests: [] as string[] };
+  const log = { requests: [] as string[], deliveries: [] as string[] };
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
   releases.push(release);
@@ -58,6 +59,14 @@ function fakeUpstream(scripts: Record<string, Step[]>) {
         if (body.stream === false) return Response.json({ id: "confirmation", object: "chat.completion", model: "m", choices: [{ index: 0, message, finish_reason: "stop" }] });
         const event = { id: "confirmation", object: "chat.completion.chunk", model: "m", choices: [{ index: 0, delta: message, finish_reason: null }] };
         return new Response(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
+      }
+      const checkedAnswer = checkedDeliveryAnswer(body.messages, body.tools);
+      if (checkedAnswer !== null) {
+        log.deliveries.push(JSON.stringify(body.messages));
+        const message = { role: "assistant", content: checkedAnswer };
+        if (body.stream === false) return Response.json({ id: "delivery", object: "chat.completion", model: "m", choices: [{ index: 0, message, finish_reason: "stop" }] });
+        const chunk = { id: "delivery", object: "chat.completion.chunk", model: "m", choices: [{ index: 0, delta: message, finish_reason: null }] };
+        return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: ${JSON.stringify({ ...chunk, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
       }
       const text = JSON.stringify(body.messages);
       log.requests.push(text);

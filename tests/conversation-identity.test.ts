@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { checkedDeliveryAnswer } from "./helpers/checked-delivery.ts";
 import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -116,7 +117,7 @@ test("unanswered history keeps each original actor separate from the current sen
   expect(history).not.toContain("<system>");
 });
 
-test("a reused Runtime session delivers the current nickname to each actual model request without changing the Agent revision", async () => {
+test("a reused Runtime session delivers the current nickname to each execution request without changing the Agent revision", async () => {
   const fixture = makeDispatchFixture();
   fixture.bind("group-a", "小平头", "使用当前发问者的名字，不要猜测。");
   const root = mkdtempSync(join(tmpdir(), "voxloom-runtime-identity-"));
@@ -130,6 +131,12 @@ test("a reused Runtime session delivers the current nickname to each actual mode
   const requests: llmGateway.ModelRequest[] = [];
   const gateway: llmGateway.ModelGateway = {
     async *astream(request) {
+      const delivery = checkedDeliveryAnswer(request.messages, request.tool_schemas);
+      if (delivery !== null) {
+        yield { kind: "model.content.delta", payload: { delta: delivery } };
+        yield { kind: "model.stop", payload: { reason: "stop" } };
+        return;
+      }
       if (request.purpose === "completion_confirmation") {
         yield { kind: "model.content.delta", payload: { delta: '{"aligned":true,"gaps":[]}' } };
         yield { kind: "model.stop", payload: { reason: "stop" } };

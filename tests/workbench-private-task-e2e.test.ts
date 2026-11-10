@@ -4,6 +4,7 @@ import { createPersonalCredentialDirs } from "../src/accounts/personal-tools/cre
 import { LoopScheduler } from "../src/loops/scheduler.ts";
 import { Database } from "bun:sqlite";
 import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
+import { checkedDeliveryAnswer } from "./helpers/checked-delivery.ts";
 // Workbench private tasks end to end (slices W1+W2): the DingTalk C12 harness with a workbench connection and a signed-in account. REAL: Dispatcher, ledger, ChannelTaskCoordinator, PrivateTaskDeliveryPump,
 // PersonalToolsService and the REAL agent-executor child process. Fakes: the DingTalk channel adapter (records sends),
 // the upstream model behind the real LLM proxy, the provider action driver and the identity table.
@@ -59,11 +60,11 @@ const tmp = (prefix: string) => { const dir = realpathSync(mkdtempSync(join(tmpd
 type Step = "search" | "ask" | "fail" | "hold" | "self" | "break";
 /** Stops a streamed model response until the test calls `upstream.go()`. */
 const HOLD = Symbol("hold");
-/** Text a model response streams, by the number of tool results already in the conversation (0 = the first model call). */
+/** Scripted task text by tool-result count; terminal text is replayed as chunks during checked final delivery. */
 type Streams = Record<string, Record<number, Array<string | typeof HOLD>>>;
 /** Upstream script per marker found in the conversation text; the final answer is `Done <marker>` unless `streams` gives it text. */
 function fakeUpstream(scripts: Record<string, Step[]>, selfCall?: () => Record<string, unknown>, streams: Streams = {}, loop?: { url: string; commands?: string[] }) {
-  const log = { requests: [] as string[], loopErrors: [] as string[] };
+  const log = { requests: [] as string[], deliveries: [] as string[], loopErrors: [] as string[] };
   let loopStep = 0;
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -76,6 +77,23 @@ function fakeUpstream(scripts: Record<string, Step[]>, selfCall?: () => Record<s
     async fetch(request) {
       if (new URL(request.url).pathname !== "/chat/completions") return new Response("no", { status: 404 });
       const body = await request.json() as { messages: Array<{ role: string; content?: unknown }>; tools?: Array<{ function?: { name?: string } }>; stream?: boolean };
+      const checkedAnswer = checkedDeliveryAnswer(body.messages, body.tools);
+      if (checkedAnswer !== null) {
+        log.deliveries.push(JSON.stringify(body.messages));
+        // Keep chunk boundaries and delivery holds while echoing exactly the answer Runtime checked.
+        const parts = Object.values(streams).flatMap(turns => Object.values(turns)).find(parts => parts.filter(part => part !== HOLD).join("") === checkedAnswer) ?? [checkedAnswer];
+        const chunk = (content: string) => ({ id: "delivery", object: "chat.completion.chunk", model: "m", choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: null }] });
+        if (body.stream === false) return Response.json({ id: "delivery", object: "chat.completion", model: "m", choices: [{ index: 0, message: { role: "assistant", content: checkedAnswer }, finish_reason: "stop" }] });
+        return new Response(new ReadableStream<Uint8Array>({ async start(controller) {
+          for (const part of parts) {
+            if (part === HOLD) { await streamGate; continue; }
+            controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(chunk(part))}\n\n`));
+            await Bun.sleep(60);
+          }
+          controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ ...chunk(""), choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`));
+          controller.close();
+        } }), { headers: { "content-type": "text/event-stream" } });
+      }
       let confirmation: Record<string, unknown> | null = null;
       try { confirmation = JSON.parse(String(body.messages.findLast(message => message.role === "user")?.content)); } catch {}
       if ((body.tools?.length ?? 0) === 0 && typeof confirmation?.final_answer === "string" && Array.isArray(confirmation?.goals) && Array.isArray(confirmation?.actions)) {
@@ -122,7 +140,7 @@ function fakeUpstream(scripts: Record<string, Step[]>, selfCall?: () => Record<s
       const args = step === "search" ? { actionId: "dws.doc.search", arguments: { query: "roadmap" } } : step === "self" ? selfCall?.() ?? {} : { prompt: "Which project?" };
       const chunk = (delta: Record<string, unknown>, finish: string | null) => ({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta, finish_reason: finish }] });
       const streamed = marker === undefined ? undefined : streams[marker]?.[index];
-      if (streamed !== undefined && body.stream !== false) {
+      if (streamed !== undefined && body.stream !== false && (name !== undefined || step === "break")) {
         const sse = (c: unknown) => new TextEncoder().encode(`data: ${JSON.stringify(c)}\n\n`);
         const stream = new ReadableStream<Uint8Array>({
           async start(controller) {
@@ -143,7 +161,7 @@ function fakeUpstream(scripts: Record<string, Step[]>, selfCall?: () => Record<s
       }
       const chunks = name !== undefined
         ? [chunk({ role: "assistant", tool_calls: [{ index: 0, id: `call-${log.requests.length}`, type: "function", function: { name, arguments: JSON.stringify(args) } }] }, null), chunk({}, "tool_calls")]
-        : [chunk({ role: "assistant", content: `Done ${marker ?? "plain"}` }, null), chunk({}, "stop")];
+        : [chunk({ role: "assistant", content: streamed?.filter(part => part !== HOLD).join("") ?? `Done ${marker ?? "plain"}` }, null), chunk({}, "stop")];
       if (body.stream === false) return Response.json({ id: "c1", object: "chat.completion", created: 1, model: "m", choices: [{ index: 0, message: chunks[0]!.choices[0]!.delta, finish_reason: name ? "tool_calls" : "stop" }] });
       return new Response(chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
     },
@@ -620,20 +638,20 @@ describe("streamed answers in the workbench conversation (real executor child, r
   const visible = (events: Array<{ content: string }>) => events.map((e) => e.content).filter((c) => c.trim() !== "");
 
   test("the answer arrives token by token in order, is stored once, and nothing of it reaches the transcript, memory or peers", async () => {
-    // turn 1 streams some words and asks a question; the answer to it starts turn 2, which streams the final answer
+    // Turn 1 produces private provisional words and asks a question; turn 2 streams the checked final answer.
     const h = await harness({ "M-STREAM": ["ask"] }, { workbench: true, stream: { "M-STREAM": { 0: ["Let me ", "check first."], 1: ["Hel", "lo, ", "stream", "ed ", "world"] } } });
     const s = await session(h);
     await s.say("M-STREAM please");
     await s.until(async () => (await s.read()).messages.some((m) => String(m.text).includes("Which project?")), "the question");
-    // the first turn's words were shown live, and the question took their place
-    expect(visible(s.deltas()).some((c) => c.includes("Let me"))).toBe(true);
+    // Provisional task prose stays private; only the question is delivered before a checked answer exists.
+    expect(visible(s.deltas()).some((c) => c.includes("Let me"))).toBe(false);
     expect((await s.read()).stream).toBeNull();
     const beforeAnswer = s.deltas().length;
     await s.say("Project Atlas");
     await s.until(async () => (await s.answers("Hello, streamed world")).length > 0, "the stored answer");
     await h.quiet(10);
 
-    // after the question the same stream carried the final turn; growth is by prefix, in order, and no event was a terminal message
+    // After the question the final answer grows by prefix, in order, and no delta is a terminal message.
     const second = visible(s.deltas().slice(beforeAnswer));
     expect(second.length).toBeGreaterThanOrEqual(2);
     for (let i = 1; i < second.length; i += 1) expect(second[i]!.startsWith(second[i - 1]!)).toBe(true);
