@@ -230,6 +230,7 @@ export function createFeatureForm(context: FeatureContext, definition: FeatureFo
     // Pages that reseed section options programmatically (for example when the
     // chosen Agent changes) must call syncSections so counts stay truthful.
     node, isDirty, isBusy: () => busy, save, syncSections,
+    setFeedback(text: string) { if (current()) message.textContent = text; },
     async beforeLeave(): Promise<boolean> {
       if (!current()) return true;
       if (busy) return false;

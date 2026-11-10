@@ -10,6 +10,20 @@ import { createPlatformModelsPanel } from "./platform-models.ts";
 
 type Provider = { label: string; base_url: string; api_format: string; credential_status: string; shared: boolean };
 type Model = { provider: string; model: string; label: string; api_format: string; capabilities?: string[]; coding_ready: boolean; shared: boolean; capability_checks: RecordValue };
+type ModelDraft = { providerId: string; upstreamModel: string; label: string; apiFormat?: string; capabilities: string[] };
+const modelIdPattern = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/u;
+const modelRejections = new Set([
+  "model_id_invalid", "model_provider_missing", "model_upstream_invalid", "model_label_invalid",
+  "model_format_invalid", "model_capabilities_invalid", "shared_provider_managed_by_platform",
+  "model_catalog_unavailable",
+  "platform_models_managed_by_provisions", "invalid_request", "unauthorized", "account_changed", "operator_required",
+]);
+function matchesModel(model: Model | undefined, draft: ModelDraft): boolean {
+  return !!model && !model.shared && model.provider === draft.providerId && model.model === draft.upstreamModel
+    && model.label === (draft.label || draft.upstreamModel)
+    && (!draft.apiFormat || model.api_format === draft.apiFormat)
+    && JSON.stringify([...(model.capabilities ?? [])].sort()) === JSON.stringify([...draft.capabilities].sort());
+}
 type RecordValue = Record<string, unknown>;
 type Category = "models" | "settings" | "web" | "account";
 type ImportModel = { modelId: string; upstreamModel: string; label: string };
@@ -56,6 +70,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
   let platformModels: FeaturePage | undefined;
   let panel: Drawer | undefined;
   let form: ReturnType<typeof createFeatureForm> | undefined;
+  let recoverModel: (() => Promise<void>) | undefined;
   const identity = ctx.session.user?.userId, operator = ctx.session.operator;
   function dispose() { disposed = true; loadEpoch++; actionEpoch++; platformModels?.dispose(); platformModels = undefined; clearForm(); clearReport(); providers = {}; catalog = {}; settings = {}; knowloom = {}; integrations = {}; modelsManaged = false; testResults.clear(); shell.dispose(); node.replaceChildren(); }
   function current() {
@@ -65,7 +80,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
   }
   const busy = () => loading || acting || switching || !!form?.isBusy() || (category === "models" && !!platformModels?.isBusy?.());
   function guard(epoch?: number) { ctx.guard(); if (!current() || (epoch !== undefined && epoch !== editorEpoch)) throw new DOMException("页面已失效", "AbortError"); }
-  function clearForm() { editorEpoch++; const old = panel; panel = undefined; form?.dispose(); form = undefined; editor.replaceChildren(); formHost.replaceChildren(); old?.close(); }
+  function clearForm() { editorEpoch++; recoverModel = undefined; const old = panel; panel = undefined; form?.dispose(); form = undefined; editor.replaceChildren(); formHost.replaceChildren(); old?.close(); }
   function clearReport() {
     reportEpoch++; testPanel.close();
     if (importPlan) { importPlan.token = ""; importPlan.used = true; importPlan.selected.clear(); importPlan.controls.disabled = true; }
@@ -113,13 +128,14 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
     const address = string(data.qcaEndpoint);
     integrations = { qcaEndpoint: validQca(address) ? address : "", qcaToken: secretState(data, "qcaToken"), exaApiKey: secretState(data, "exaApiKey"), braveApiKey: secretState(data, "braveApiKey") };
   }
-  async function load(renderPage = true) {
+  async function load(renderPage = true, checkModelCatalog = false) {
     if (!current()) return;
     const ticket = ++loadEpoch, target = category; loading = true;
     try {
       if (target === "models") {
         const data = record(await ctx.request("/models"));
         if (!current() || ticket !== loadEpoch || target !== category) return;
+        if (checkModelCatalog && [data.providers, data.catalog].some(value => !value || typeof value !== "object" || Array.isArray(value))) throw new Error("Invalid model catalog");
         const syncState = string(record(data.modelSync).state);
         modelsManaged = syncState !== "" && syncState !== "unmanaged";
         if (operator && modelsManaged) {
@@ -157,7 +173,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
     if (inline) { formHost.append(built.node); return; }
     const own: Drawer = drawer({ title: definition.title, width: 520,
       confirmClose: async () => !built.isBusy() && (built.isDirty() ? await built.beforeLeave() : true),
-      onClose: () => { if (panel !== own) return; panel = undefined; if (form === built) { built.dispose(); form = undefined; editorEpoch++; } if (current()) render(); } });
+      onClose: () => { if (panel !== own) return; panel = undefined; if (form === built) { built.dispose(); form = undefined; recoverModel = undefined; editorEpoch++; } if (current()) render(); } });
     panel = own; own.body.append(built.node);
   }
   function providerForm(id?: string) {
@@ -184,19 +200,86 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
     const capabilityChoices: Array<[string, string]> = [["text_generation", "文本生成"], ["streaming", "流式输出"], ["tool_use", "工具调用"], ["parallel_tools", "并行工具调用"], ["reasoning", "推理"], ["image_input", "图片输入"], ["image_generation", "图片生成"], ["audio_input", "音频输入"], ["audio_output", "音频输出"], ["pdf_input", "PDF 输入"], ["structured_output", "结构化输出"]];
     for (const capability of m?.capabilities ?? []) if (!capabilityChoices.some(([key]) => key === capability)) capabilityChoices.push([capability, capability]);
     const initialCapabilities = m?.capabilities ?? ["text_generation", "streaming", "tool_use"];
-    open({ id: "model", title: m ? "编辑模型 · " + id : "添加模型", fields: [
+    const recovery = el("div");
+    recovery.hidden = true;
+    let pending: { target: string; body: ModelDraft; baseline?: Model } | undefined;
+    let confirmedTarget: string | undefined;
+    let conflictedTarget: string | undefined;
+    const read = async () => {
+      if (!current() || epoch !== editorEpoch || busy()) return;
+      const attempt = pending;
+      form?.setFeedback("正在读取模型目录…");
+      try { await load(false, true); }
+      catch { if (current() && epoch === editorEpoch) form?.setFeedback("目录读取失败，草稿已保留。请再次读取。"); return; }
+      if (!current() || epoch !== editorEpoch) return;
+      pending = undefined; recoverModel = undefined; recovery.hidden = true;
+      render();
+      if (!attempt) {
+        if (id && JSON.stringify(catalog[id]) !== JSON.stringify(m)) {
+          conflictedTarget = id;
+          form?.setFeedback("目录中的同一模型已变化。请打开最新模型核对，草稿已保留。");
+        } else {
+          form?.setFeedback("目录已更新，草稿已保留。请核对后保存。");
+        }
+        return;
+      }
+      const latest = catalog[attempt.target];
+      if (matchesModel(latest, attempt.body)) {
+        confirmedTarget = attempt.target;
+        form?.setFeedback("已确认目录与上次提交一致，无需重试。");
+      } else if (JSON.stringify(latest) !== JSON.stringify(attempt.baseline)) {
+        conflictedTarget = attempt.target;
+        form?.setFeedback("目录中的同一模型已变化。请打开最新模型核对，或在新增时使用另一个模型 ID。草稿已保留。");
+      } else {
+        form?.setFeedback("目录里没有看到上次修改。草稿已保留，可以再次保存。");
+      }
+    };
+    recovery.append(button("重新读取模型目录", () => { void read(); }));
+    function offerRead() { recovery.hidden = false; recoverModel = read; }
+    open({ id: "model", title: m ? "编辑模型 · " + id : "添加模型", extra: recovery, fields: [
       { key: "modelId", label: "模型 ID", required: true, disabled: !!m }, { key: "providerId", label: "供应商", kind: "select", options: choices, required: true },
       { key: "upstreamModel", label: "上游模型名", required: true }, { key: "label", label: "显示名称" },
       { key: "capabilities", label: "能力", kind: "multiselect", options: capabilityChoices },
       { key: "apiFormat", label: "模型 API 格式", kind: "select", options: [["", "自动探测 / 保留已学习值"], ...formats], hint: "当前格式：" + (m?.api_format || "自动探测") + "；只有显式选择才覆盖，不改变已学习来源。" },
     ], initial: { modelId: id ?? "", providerId: m?.provider ?? "", upstreamModel: m?.model ?? "", label: m?.label ?? "", apiFormat: "", capabilities: JSON.stringify(initialCapabilities) }, validate(v) {
-      if (text(v, "modelId").length > 128 || text(v, "providerId").length > 128 || text(v, "upstreamModel").length > 500 || text(v, "label").length > 200) return "模型标识、上游名称或显示名称超过长度限制。";
+      const target = id ?? text(v, "modelId");
+      if (!modelIdPattern.test(target)) return "模型 ID 须以英文字母或数字开头，只能包含英文字母、数字、点、下划线、冒号和连字符，最多 128 个字符。";
+      if (text(v, "upstreamModel").length > 500) return "上游模型名最多 500 个字符。";
+      if (text(v, "label").length > 200) return "显示名称最多 200 个字符。";
+      if (target === conflictedTarget) return "同一模型已变化。请打开最新模型核对，或在新增时使用另一个模型 ID。";
       if (providers[text(v, "providerId")]?.shared || catalog[text(v, "modelId")]?.shared) return "平台共享模型及其供应商不可修改。";
       if (!choices.some(([key]) => key && key === v.providerId)) return "请选择有效的私人供应商。";
+      if (!providers[text(v, "providerId")]) return "供应商已不存在，请重新选择供应商。";
       if (v.apiFormat && !formats.some(([key]) => key === v.apiFormat)) return "请选择有效 API 格式。";
       return null;
     }, async submit(v) {
-      await write("/models/" + encodeURIComponent(id ?? text(v, "modelId")), { providerId: text(v, "providerId"), upstreamModel: text(v, "upstreamModel"), label: text(v, "label"), ...(v.apiFormat ? { apiFormat: text(v, "apiFormat") } : {}), capabilities: JSON.parse(text(v, "capabilities")) as string[] }, "PUT", epoch);
+      guard(epoch);
+      if (pending || locked) {
+        offerRead();
+        throw new ApiError(0, "reload_required", "请先重新读取模型目录。草稿会保留。");
+      }
+      const target = id ?? text(v, "modelId");
+      const body: ModelDraft = { providerId: text(v, "providerId"), upstreamModel: text(v, "upstreamModel"), label: text(v, "label"), ...(v.apiFormat ? { apiFormat: text(v, "apiFormat") } : {}), capabilities: JSON.parse(text(v, "capabilities")) as string[] };
+      if (confirmedTarget === target && matchesModel(catalog[target], body)) return;
+      const baseline = catalog[target];
+      if (!id && baseline && confirmedTarget !== target) {
+        throw new ApiError(409, "model_id_exists", "模型 ID 已存在。请选择另一个 ID，或从目录编辑已有模型。");
+      }
+      try {
+        await ctx.request("/models/" + encodeURIComponent(target), { method: "PUT", body });
+      } catch (error) {
+        guard(epoch);
+        if (error instanceof ApiError && modelRejections.has(error.code)) {
+          if (["model_provider_missing", "model_catalog_unavailable", "platform_models_managed_by_provisions"].includes(error.code)) offerRead();
+          throw error;
+        }
+        pending = { target, body, ...(baseline ? { baseline } : {}) };
+        locked = true;
+        offerRead();
+        const cause = error instanceof ApiError && ["network_error", "account_service_unavailable", "invalid_response"].includes(error.code)
+          ? error.message + " " : "";
+        throw new ApiError(0, "model_save_unconfirmed", cause + "保存结果未确认。请重新读取模型目录核对，草稿会保留。");
+      }
     } });
   }
   /** 群聊并发数 (and, for the platform operator only, the coding-brief timing) as one inline form. */
@@ -593,7 +676,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
       content.append(heading(operator ? "网页访问" : "搜索服务密钥"), webBlock(), link);
     }
   }
-  async function refresh() { if (!current()) return; await transition(async () => { try { await load(); } catch { /* Read failure is shown locally. */ } }); }
+  async function refresh() { if (!current()) return; if (recoverModel) return recoverModel(); await transition(async () => { try { await load(); } catch { /* Read failure is shown locally. */ } }); }
   async function choose(target: Category) { await transition(async () => { category = target; paintTabs(); content.replaceChildren(); try { await load(); } catch { /* Read failure is shown locally. */ } }); }
   const tabButtons = new Map<Category, HTMLButtonElement>();
   function paintTabs() { for (const [key, tab] of tabButtons) { const on = key === category; tab.className = on ? "vs-tab active" : "vs-tab"; tab.setAttribute("aria-selected", String(on)); } }

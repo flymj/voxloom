@@ -536,6 +536,62 @@ describe("正式设置页", () => {
     await click(h, "编辑模型 private:m"); h.input("model-label", "新标签"); await click(h, "保存"); expect(writes(h).at(-1).options.body).toEqual({ providerId: "private", upstreamModel: "upstream", label: "新标签", capabilities: ["vision", "tool_use"] });
     await click(h, "删除模型 private:m"); await confirm(h); expect(writes(h).at(-1).path).toBe("/models/private%3Am/delete"); h.dispose();
   });
+  test("a rejected model save shows the reason and can be corrected without reloading", async () => {
+    let h!: Awaited<ReturnType<typeof harness>>;
+    let rejected = true;
+    h = await harness(p => p === "/models/private%3Am" && rejected
+      ? Promise.reject(new h.window.testApiError(400, "model_provider_missing", "供应商已不存在，请重新选择供应商。"))
+      : undefined);
+    await h.page.refresh(); await click(h, "编辑模型 private:m");
+    h.input("model-label", "草稿"); await click(h, "保存");
+    expect(drawerOf(h).textContent).toContain("供应商已不存在，请重新选择供应商。");
+    rejected = false;
+    await click(h, "保存");
+    expect(writes(h)).toHaveLength(2);
+    expect(drawerOf(h)).toBeNull();
+    h.dispose();
+  });
+  for (const committed of [false, true]) test(`model save recovery preserves the draft and checks the catalog (committed=${committed})`, async () => {
+    const data = catalog();
+    let h!: Awaited<ReturnType<typeof harness>>;
+    let sends = 0, failRead = false;
+    h = await harness((p, o) => {
+      if (p === "/models") return failRead ? Promise.reject(new Error("offline")) : structuredClone(data);
+      if (p !== "/models/private%3Am" || o?.method !== "PUT" || ++sends !== 1) return;
+      if (committed) data.catalog["private:m"].label = o.body.label;
+      return Promise.reject(new h.window.testApiError(0, "network_error", "无法连接控制台"));
+    });
+    await h.page.refresh(); await click(h, "编辑模型 private:m");
+    h.input("model-label", "保留的草稿"); await click(h, "保存"); await click(h, "保存");
+    expect(sends).toBe(1);
+    failRead = true; await click(h, "重新读取模型目录");
+    expect(drawerOf(h).textContent).toContain("目录读取失败");
+    expect(h.byId("model-label").value).toBe("保留的草稿");
+    failRead = false; await click(h, "重新读取模型目录");
+    expect(sends).toBe(1);
+    expect(h.byId("model-label").value).toBe("保留的草稿");
+    expect(drawerOf(h).textContent).toContain(committed ? "已确认目录与上次提交一致" : "可以再次保存");
+    await click(h, "保存");
+    expect(sends).toBe(committed ? 1 : 2);
+    h.dispose();
+  });
+  test("model save recovery will not overwrite a different version found in the catalog", async () => {
+    const data = catalog();
+    let h!: Awaited<ReturnType<typeof harness>>;
+    h = await harness(p => {
+      if (p === "/models") return structuredClone(data);
+      if (p === "/models/private%3Am") return Promise.reject(new h.window.testApiError(0, "network_error", "无法连接控制台"));
+    });
+    await h.page.refresh(); await click(h, "编辑模型 private:m");
+    h.input("model-label", "我的草稿"); await click(h, "保存");
+    data.catalog["private:m"].label = "别人保存的版本";
+    await click(h, "重新读取");
+    expect(h.byId("model-label").value).toBe("我的草稿");
+    expect(drawerOf(h).textContent).toContain("同一模型已变化");
+    await click(h, "保存");
+    expect(writes(h)).toHaveLength(1);
+    h.dispose();
+  });
   test("probe confirmation and partial/failed/ok reports whitelist known fields", async () => {
     let status = "partial";
     const h = await harness(p => p.endsWith("/test") ? { status, coding_ready: status === "ok", checks: { connectivity: "passed", streaming: "failed", tool_call: "not_tested", credential: "DO_NOT_RENDER" }, capabilities: ["text_generation"], sample: "pong", credential: "DO_NOT_RENDER" } : undefined);
