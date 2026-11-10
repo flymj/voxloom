@@ -12,6 +12,8 @@ import { isPastValidity } from "../knowledge/atomic-fact.ts";
 import { classifyPersonText } from "./person-admission.ts";
 import { skillMarkdown, skillTextHasSecret } from "./skill-candidates.ts";
 import { SkillLibrary, SkillLibraryError } from "../skills/skill-library.ts";
+import { buildDreamReport, type DreamReport } from "../dream/dream-report.ts";
+import type { ManualDreamOutcome } from "../dream/dream-service.ts";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -91,6 +93,11 @@ export interface MemoryServiceOptions {
   via?: Exclude<MemoryVia, "group" | "host" | "cli">;
   /** P2-4: the account's skill library, where an adopted skill candidate is installed. Absent: adopting is `unavailable`. */
   skillLibrary?: (accountId: string) => SkillLibrary | null;
+  /**
+   * B4: starts a Dream of one personal store now. Present only in a process that can run model calls (the Console host); absent:
+   * `dreamNow` is `unavailable`. The port resolves the Agent itself and refuses stores it may not dream.
+   */
+  dream?: { start(scope: PersonalMemoryScope, store: WorkspaceStore): ManualDreamOutcome };
 }
 
 /** A Dream-made SKILL.md draft of one (account, Agent) store, as the owner sees it. */
@@ -166,8 +173,10 @@ export class MemoryService {
   readonly #now: () => number;
   readonly #via: Exclude<MemoryVia, "group" | "host" | "cli">;
   readonly #skillLibrary: ((accountId: string) => SkillLibrary | null) | undefined;
+  readonly #dream: MemoryServiceOptions["dream"];
 
   constructor(options: MemoryServiceOptions) {
+    this.#dream = options.dream;
     this.#skillLibrary = options.skillLibrary;
     this.#manager = options.manager;
     this.#now = options.now ?? Date.now;
@@ -304,6 +313,19 @@ export class MemoryService {
   metrics(scope: MemoryScope): MemoryMetrics {
     const store = this.open(scope);
     return this.#guard(() => computeMemoryMetrics(store, this.#now()));
+  }
+
+  /** B4: last night's Dream of one personal (account, Agent) store, as the owner reads it. Read-only; never creates a store. */
+  dreamReport(scope: PersonalMemoryScope): DreamReport {
+    const store = this.open({ kind: "personal", ...scope });
+    return this.#guard(() => buildDreamReport(store, this.#now()));
+  }
+
+  /** B4: the owner asks for a Dream of this store now (limited per day; the answer says whether it started, is already running or hit the limit). */
+  dreamNow(scope: PersonalMemoryScope): ManualDreamOutcome {
+    if (this.#dream === undefined) throw new PersonalMemoryError("unavailable", "这个部署暂时不能手动整理记忆。");
+    const store = this.open({ kind: "personal", ...scope });
+    return this.#guard(() => this.#dream!.start(scope, store));
   }
 
   /** The raw entry of exactly this scope's store (no layer fallback, never creates the person store); null when absent. For read-only adapters. */

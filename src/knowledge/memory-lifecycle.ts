@@ -1918,6 +1918,60 @@ export class MemoryLifecycleService {
     return result;
   }
 
+  /** B3: every usage signal row of the store (evidence for the nightly maintenance planner); small by construction (one row per memory x run x signal). */
+  usageSignalRows(): Array<{ candidateId: string; runtimeRunId: string; signal: UsageSignal; at: number }> {
+    return (this.#db.query("SELECT candidate_id,runtime_run_id,signal,at FROM memory_usage_signals ORDER BY at,signal_id").all() as Array<{ candidate_id: string; runtime_run_id: string; signal: UsageSignal; at: number }>)
+      .map(row => ({ candidateId: row.candidate_id, runtimeRunId: row.runtime_run_id, signal: row.signal, at: Number(row.at) }));
+  }
+
+  /** B3: audit rows of the given actions in write order, with their reason and candidate (detail parsed). */
+  auditEvents(actions: readonly string[]): Array<{ sequence: number; action: string; reason: string; candidateId: string | null; detail: Record<string, unknown>; createdAt: number }> {
+    if (actions.length === 0) return [];
+    return (this.#db.query(`SELECT sequence,action,reason,candidate_id,detail_json,created_at FROM memory_audit_events
+      WHERE action IN (${actions.map(() => "?").join(",")}) ORDER BY sequence`).all(...actions) as Array<{ sequence: number; action: string; reason: string; candidate_id: string | null; detail_json: string; created_at: number }>)
+      .map(row => ({ sequence: Number(row.sequence), action: row.action, reason: row.reason, candidateId: row.candidate_id, detail: JSON.parse(row.detail_json) as Record<string, unknown>, createdAt: Number(row.created_at) }));
+  }
+
+  /**
+   * B3 maintenance, personal stores only: an active UNCONFIRMED observation (tier observation / legacy_auto, retrieval use, not a host
+   * outcome row) the host may change without the owner. Confirmed, profile and outcome rows are refused here whatever the planner says.
+   */
+  #autoChangeable(candidateId: string): CandidateRow | null {
+    if (!this.#personal()) return null;
+    const row = this.#db.query("SELECT * FROM dynamic_candidates WHERE candidate_id=?").get(candidateId) as CandidateRow | null;
+    if (row === null || row.status !== "active" || row.use === "profile" || row.origin === HOST_OUTCOME_ORIGIN || row.kind === "outcome") return null;
+    return row.tier === "observation" || row.tier === "legacy_auto" ? row : null;
+  }
+
+  /**
+   * B3: the old observation becomes `superseded` by an existing active fact (pointer, terms and audit like consolidation's supersede; no
+   * tombstone). `at` (the maintenance clock) is stored in the audit detail as the evidence watermark of the old entry.
+   */
+  maintenanceSupersede(oldCandidateId: string, byCandidateId: string, reason: string, now = this.#now()): boolean {
+    return this.#db.transaction(() => {
+      const old = this.#autoChangeable(oldCandidateId);
+      const by = this.#db.query("SELECT candidate_id,status,supersedes_candidate_id FROM dynamic_candidates WHERE candidate_id=?").get(byCandidateId) as
+        { candidate_id: string; status: string; supersedes_candidate_id: string | null } | null;
+      if (old === null || by === null || by.status !== "active" || oldCandidateId === byCandidateId) return false;
+      this.#db.query("UPDATE dynamic_candidates SET status='superseded',deactivated_at=?,revision=revision+1,updated_at=? WHERE candidate_id=? AND status='active'").run(now, now, oldCandidateId);
+      this.#db.query("DELETE FROM dynamic_terms WHERE candidate_id=?").run(oldCandidateId);
+      if (by.supersedes_candidate_id === null) this.#db.query("UPDATE dynamic_candidates SET supersedes_candidate_id=? WHERE candidate_id=?").run(oldCandidateId, byCandidateId);
+      this.#audit("supersede", "applied", { candidateId: oldCandidateId, actor: HOST_OUTCOME_ACTOR, reason, detail: { replacement: byCandidateId, at: now } });
+      return true;
+    }).immediate();
+  }
+
+  /** B3: the reversible retire of an unconfirmed observation (no tombstone, like the cap eviction); the owner's restore brings it back. */
+  maintenanceRetire(candidateId: string, reason: string, now = this.#now()): boolean {
+    return this.#db.transaction(() => {
+      if (this.#autoChangeable(candidateId) === null) return false;
+      this.#db.query("UPDATE dynamic_candidates SET status='retired',deactivated_at=?,revision=revision+1,updated_at=? WHERE candidate_id=? AND status='active'").run(now, now, candidateId);
+      this.#db.query("DELETE FROM dynamic_terms WHERE candidate_id=?").run(candidateId);
+      this.#audit("retire", "applied", { candidateId, actor: HOST_OUTCOME_ACTOR, reason, detail: { at: now } });
+      return true;
+    }).immediate();
+  }
+
   /**
    * P0-4: keeps at most `maxActive` active entries. Over the cap the oldest active observations are retired (audited, no tombstone);
    * confirmed, profile, legacy and outcome rows are never touched, so a store full of those simply stays over the cap.

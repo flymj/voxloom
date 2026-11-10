@@ -94,3 +94,53 @@ export function parseSkillCandidates(value: unknown): SkillCandidate[] {
     }];
   });
 }
+
+/** B4: last night's Dream of one Agent's memory (`GET …/dream-report`) and the manual run (`POST …/dream-now`). */
+export interface DreamItem { candidateId: string; shortCode: string; excerpt: string; revision: number; contradictedBy?: { shortCode: string; excerpt: string } }
+export interface DreamReport {
+  night: { day: string; ranAt: number; status: "ok" | "failed" | "skipped" | "running"; reason: string } | null;
+  learned: number; merged: number; superseded: number; retired: number;
+  retiredItems: DreamItem[]; review: DreamItem[]; suggestConfirm: DreamItem[];
+  trend: Array<{ day: string; citedRate7d: number | null; active: number }>;
+  manual: { used: number; limit: number; canRun: boolean; reason: string | null; running: boolean };
+}
+export const dreamReportPath = (agentId: string): string => `${base}/${encodeURIComponent(agentId)}/dream-report`;
+export const dreamNowPath = (agentId: string): string => `${base}/${encodeURIComponent(agentId)}/dream-now`;
+
+const count = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) ? value : 0);
+const parseItems = (value: unknown): DreamItem[] => !Array.isArray(value) ? [] : value.flatMap((raw): DreamItem[] => {
+  const item = rec(raw);
+  if (typeof item.candidateId !== "string" || typeof item.revision !== "number") return [];
+  const by = rec(item.contradictedBy);
+  return [{ candidateId: item.candidateId, shortCode: String(item.shortCode ?? ""), excerpt: String(item.excerpt ?? ""), revision: item.revision,
+    ...(typeof by.shortCode === "string" ? { contradictedBy: { shortCode: by.shortCode, excerpt: String(by.excerpt ?? "") } } : {}) }];
+});
+
+/** Null when the payload is not a report (the block is then simply not shown). */
+export function parseDreamReport(value: unknown): DreamReport | null {
+  const item = rec(value), manual = rec(item.manual);
+  if (!("manual" in item) || typeof manual.canRun !== "boolean") return null;
+  const night = rec(item.night);
+  const status = night.status === "ok" || night.status === "failed" || night.status === "skipped" || night.status === "running" ? night.status : null;
+  return {
+    night: typeof night.day === "string" && status !== null ? { day: night.day, ranAt: count(night.ranAt), status, reason: String(night.reason ?? "") } : null,
+    learned: count(item.learned), merged: count(item.merged), superseded: count(item.superseded), retired: count(item.retired),
+    retiredItems: parseItems(item.retiredItems), review: parseItems(item.review), suggestConfirm: parseItems(item.suggestConfirm),
+    trend: Array.isArray(item.trend) ? item.trend.flatMap(raw => { const p = rec(raw); return typeof p.day === "string" ? [{ day: p.day, citedRate7d: typeof p.citedRate7d === "number" ? p.citedRate7d : null, active: count(p.active) }] : []; }) : [],
+    manual: { used: count(manual.used), limit: count(manual.limit), canRun: manual.canRun, reason: typeof manual.reason === "string" ? manual.reason : null, running: manual.running === true },
+  };
+}
+
+/** 「学到 N 条 · 合并 N 条 · 退役 N 条」: 退役 counts what maintenance withdrew or replaced. */
+export const dreamSummary = (report: DreamReport): string => `学到 ${report.learned} 条 · 合并 ${report.merged} 条 · 退役 ${report.retired + report.superseded} 条`;
+
+const BLOCKS = "▁▂▃▄▅▆▇█";
+/** The cited-rate trend as a text sparkline (one block per night, `·` where nothing was judged) and its latest value. */
+export function trendLine(trend: DreamReport["trend"]): string {
+  if (trend.length === 0) return "";
+  const bars = trend.map(point => point.citedRate7d === null ? "·" : BLOCKS[Math.min(BLOCKS.length - 1, Math.floor(point.citedRate7d * BLOCKS.length))]!).join("");
+  const latest = trend.at(-1)!.citedRate7d;
+  return `被引用比例（近 ${trend.length} 晚）${bars}${latest === null ? "" : ` 最新 ${Math.round(latest * 100)}%`}`;
+}
+
+export const NIGHT_LABEL: Record<"ok" | "failed" | "skipped" | "running", string> = { ok: "已整理", failed: "整理失败", skipped: "无需整理", running: "正在整理" };

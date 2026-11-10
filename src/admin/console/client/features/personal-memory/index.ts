@@ -1,7 +1,7 @@
 import type { FeatureContext, FeaturePage } from "../types.ts";
 import { button, el, input, note, status } from "../../ui/dom.ts";
 import { describeError, emptyState, errorBar, pageShell, relativeTime } from "../../ui/index.ts";
-import { actionPath, GROUPS, group, listPath, metricsLine, PERSON_AGENT, metricsPath, parseAgents, parseEntries, parseMetrics, parseSkillCandidates, rememberPath, skillActionPath, skillsPath, type SkillCandidate, type MemoryAgent, type MemoryEntry, type MemoryMetrics } from "./model.ts";
+import { actionPath, dreamNowPath, dreamReportPath, dreamSummary, GROUPS, group, listPath, metricsLine, NIGHT_LABEL, PERSON_AGENT, metricsPath, parseAgents, parseDreamReport, parseEntries, parseMetrics, parseSkillCandidates, rememberPath, skillActionPath, skillsPath, trendLine, type DreamItem, type DreamReport, type SkillCandidate, type MemoryAgent, type MemoryEntry, type MemoryMetrics } from "./model.ts";
 
 const agentsPath = "/api/auth/v1/agents";
 const generic = describeError(null).message;
@@ -18,6 +18,7 @@ export function createPersonalMemoryPage(ctx: FeatureContext): FeaturePage {
   let disposed = false, loading = false, acting = false, epoch = 0, updatedAt: number | null = null, failed = false;
   let metrics: MemoryMetrics | null = null;
   let skills: SkillCandidate[] = [];
+  let dream: DreamReport | null = null;
   let agents: MemoryAgent[] = [], entries: MemoryEntry[] | null = null, agentId = remembered.agentId;
   /** Candidate whose 忘记 button waits for its second click. */
   let arming: string | null = null;
@@ -25,8 +26,8 @@ export function createPersonalMemoryPage(ctx: FeatureContext): FeaturePage {
 
   const shell = pageShell({ title: "记忆", subtitle: "助手记住的关于你的事。撤销后不再使用；忘记会永久删除内容，不能恢复。记忆只影响之后的对话。",
     refresh: { onClick: () => { void refresh(); }, updatedAt: () => updatedAt } });
-  const metricsHost = el("p", "muted pm-metrics"), message = status(), errorHost = el("div", "vm-errors"), picker = el("div", "pm-toolbar"), form = el("div", "pm-remember"), body = el("div", "pm-groups");
-  node.append(shell.el, metricsHost, message, errorHost, picker, form, body);
+  const dreamHost = el("section", "pm-dream"), metricsHost = el("p", "muted pm-metrics"), message = status(), errorHost = el("div", "vm-errors"), picker = el("div", "pm-toolbar"), form = el("div", "pm-remember"), body = el("div", "pm-groups");
+  node.append(shell.el, dreamHost, metricsHost, message, errorHost, picker, form, body);
 
   const select = el("select"); select.id = "pm-agent"; select.setAttribute("aria-label", "Agent");
   select.addEventListener("change", () => { agentId = remembered.agentId = select.value; arming = null; void load(); });
@@ -42,7 +43,7 @@ export function createPersonalMemoryPage(ctx: FeatureContext): FeaturePage {
   function setBusy(value: boolean) { acting = value; for (const control of node.querySelectorAll("button")) (control as HTMLButtonElement).disabled = value; }
   function fail(error: unknown, fallback: string) { errorHost.replaceChildren(errorBar({ message: failText(error, fallback) })); }
 
-  async function act(candidate: MemoryEntry, action: "retire" | "restore" | "confirm" | "forget", done: string) {
+  async function act(candidate: Pick<MemoryEntry, "candidateId" | "revision"> & { person?: true }, action: "retire" | "restore" | "confirm" | "forget", done: string) {
     if (!current() || acting) return;
     setBusy(true); errorHost.replaceChildren(); message.textContent = "";
     try {
@@ -53,6 +54,67 @@ export function createPersonalMemoryPage(ctx: FeatureContext): FeaturePage {
       await load(true);
     } catch (error) { if (current()) fail(error, "操作未完成，请刷新后重试。"); }
     finally { if (current()) { setBusy(false); paint(); } }
+  }
+
+  /** B4: 「现在整理」: the server admits the run and answers at once; the report shows it running, the owner refreshes for the result. */
+  async function dreamNow() {
+    if (!current() || acting || agentId === "") return;
+    setBusy(true); errorHost.replaceChildren(); message.textContent = "";
+    try {
+      const result = await ctx.request(dreamNowPath(agentId), { method: "POST", body: {} }) as { state?: string } | null;
+      if (!current()) return;
+      message.textContent = result?.state === "started" ? "已开始整理，几分钟后点「刷新」查看结果。"
+        : result?.state === "already_running" ? "正在整理中，请稍候。" : "今天的手动整理次数已用完。";
+      await load(true);
+    } catch (error) { if (current()) fail(error, "没能开始整理，请稍后重试。"); }
+    finally { if (current()) { setBusy(false); paint(); } }
+  }
+
+  function dreamRow(item: DreamItem, kind: "review" | "suggest" | "retired"): HTMLElement {
+    const row = el("article", "pm-entry pm-dream-item"); row.dataset.dreamItem = item.candidateId; row.dataset.kind = kind;
+    const head = el("div", "pm-entry-head"); head.append(el("span", "muted mono", item.shortCode));
+    const actions = el("div", "pm-entry-actions");
+    if (kind === "retired") actions.append(button("恢复", () => { void act(item, "restore", "已恢复。"); }, "button small"));
+    else {
+      if (kind === "suggest") actions.append(button("确认", () => { void act(item, "confirm", "已确认。"); }, "button small"));
+      actions.append(button("撤销", () => { void act(item, "retire", "已撤销，之后的对话不再使用它。"); }, "button small"));
+    }
+    row.append(head, el("p", "pm-excerpt", item.excerpt));
+    if (item.contradictedBy !== undefined) row.append(el("p", "muted", `你确认过它，但后来说的是：${item.contradictedBy.excerpt}（${item.contradictedBy.shortCode}）`));
+    row.append(actions);
+    return row;
+  }
+
+  const dreamButton = button("现在整理", () => { void dreamNow(); }, "button small");
+  dreamButton.id = "pm-dream-now";
+
+  function paintDream() {
+    if (dream === null || failed || agents.length === 0) { dreamHost.hidden = true; dreamHost.replaceChildren(); return; }
+    dreamHost.hidden = false;
+    const night = dream.night;
+    const head = el("div", "pm-entry-head");
+    head.append(el("h2", "", "昨晚的整理"), dreamButton);
+    const sentence = night === null ? "还没有整理过。每天夜里会整理一次，也可以点「现在整理」。"
+      : night.status === "failed" || night.status === "skipped" || night.status === "running"
+        ? `${night.day} ${NIGHT_LABEL[night.status]}${night.reason === "" ? "" : `：${night.reason}`}`
+        : `${night.day} ${NIGHT_LABEL[night.status]}：${dreamSummary(dream)}`;
+    const sections: HTMLElement[] = [head, el("p", "pm-dream-summary", sentence)];
+    if (night !== null && (night.status === "failed" || night.status === "skipped") && (dream.learned + dream.merged + dream.retired + dream.superseded) > 0) sections.push(el("p", "muted", dreamSummary(dream)));
+    if (!dream.manual.canRun && dream.manual.reason !== null) sections.push(el("p", "muted pm-dream-limit", dream.manual.reason));
+    const list = (title: string, hint: string, items: DreamItem[], kind: "review" | "suggest" | "retired") => {
+      if (items.length === 0) return;
+      const box = el("div", "pm-dream-list"); box.dataset.dream = kind;
+      box.append(el("h3", "", `${title}（${items.length}）`), note(hint), ...items.map(item => dreamRow(item, kind)));
+      sections.push(box);
+    };
+    list("请你复核", "这些记忆你确认过，但之后的对话里你说了不一样的。我没有改动它们。", dream.review, "review");
+    list("建议确认", "这些观察多次被用到、从没被纠正过；确认后会常驻。", dream.suggestConfirm, "suggest");
+    list("昨晚退役的观察", "多次被纠正或一直没用上，已撤下；需要的话可以恢复。", dream.retiredItems, "retired");
+    const trend = trendLine(dream.trend);
+    if (trend !== "") { const line = el("p", "muted pm-dream-trend", trend); line.setAttribute("aria-label", trend); sections.push(line); }
+    dreamButton.disabled = acting || !dream.manual.canRun;
+    dreamButton.title = dream.manual.reason ?? "";
+    dreamHost.replaceChildren(...sections);
   }
 
   async function skillAct(candidate: SkillCandidate, action: "promote" | "dismiss") {
@@ -126,6 +188,7 @@ export function createPersonalMemoryPage(ctx: FeatureContext): FeaturePage {
 
   function paint() {
     if (disposed) return;
+    paintDream();
     metricsHost.textContent = metrics === null || failed || entries === null || agents.length === 0 ? "" : metricsLine(metrics);
     select.replaceChildren(...agents.map(agent => { const option = el("option", "", agent.name); option.value = agent.agentId; return option; }));
     select.value = agentId;
@@ -170,6 +233,8 @@ export function createPersonalMemoryPage(ctx: FeatureContext): FeaturePage {
       // The metrics line is informational: a failed read just hides it.
       metrics = await ctx.request(metricsPath(agentId)).then(parseMetrics, () => null);
       skills = await ctx.request(skillsPath(agentId)).then(parseSkillCandidates, () => [] as SkillCandidate[]);
+      // The Dream block is informational too: an unreadable report just hides it.
+      dream = await ctx.request(dreamReportPath(agentId)).then(parseDreamReport, () => null);
       if (mine !== epoch || !current()) return;
     } catch { if (mine === epoch && current()) { failed = true; entries = null; } }
     finally { if (mine === epoch) loading = false; if (current()) paint(); }

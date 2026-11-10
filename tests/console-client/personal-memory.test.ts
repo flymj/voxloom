@@ -14,14 +14,19 @@ const rows = [
   entry({ candidateId: "id-4", shortCode: "KMN234", title: "部署结果", kind: "outcome", tier: "observation", use: "retrieval", origin: "host_outcome" }),
   entry({ candidateId: "id-5", shortCode: "PQR345", title: "旧约定", status: "retired", revision: 4 }),
 ];
+const manualOk = { used: 0, limit: 2, canRun: true, reason: null, running: false };
+const quietNight = { night: null, learned: 0, merged: 0, superseded: 0, retired: 0, retiredItems: [], review: [], suggestConfirm: [], skillDrafts: [], trend: [], manual: manualOk };
+const item = (over: Record<string, unknown>) => ({ candidateId: "d-1", shortCode: "XYZ234", excerpt: "用户的部署工具是 jenkins", kind: "convention", tier: "confirmed", use: "retrieval", status: "active", revision: 3, ...over });
+const night = (over: Record<string, unknown> = {}) => ({ ...quietNight, night: { day: "2026-11-10", ranAt: 1, status: "ok", reason: "" }, learned: 2, merged: 1, superseded: 1, retired: 2, ...over });
 const metrics = { profile: 2, observation: 5, pending: 1, outcome: 3, injections7d: 12 };
-function server(state: { entries?: any[] | Error; agents?: any[]; metrics?: unknown | Error; person?: any[] | Error; skills?: any[] | Error; post?: (path: string, body: any) => unknown } = {}) {
+function server(state: { entries?: any[] | Error; agents?: any[]; metrics?: unknown | Error; person?: any[] | Error; skills?: any[] | Error; dream?: unknown | Error; post?: (path: string, body: any) => unknown } = {}) {
   const agents = state.agents ?? [{ ownerAccountId: owner, agentId: "helper", name: "Helper" }, { ownerAccountId: "someone", agentId: "foreign", name: "Foreign" }];
   return async (path: string, options?: any): Promise<unknown> => {
     if (path === "/api/auth/v1/agents") return agents;
     if (options?.method === "POST") { const reply = state.post?.(path, options.body); if (reply instanceof Error) throw reply; return reply ?? {}; }
     if (path === `${base}/helper/metrics`) { if (state.metrics instanceof Error) throw state.metrics; return state.metrics ?? metrics; }
     if (path.startsWith(`${base}?agentId=_person`)) { if (state.person instanceof Error) throw state.person; return { entries: state.person ?? [], forgetEpoch: 0 }; }
+    if (path === `${base}/helper/dream-report`) { if (state.dream instanceof Error) throw state.dream; return state.dream ?? quietNight; }
     if (path === `${base}/helper/skill-candidates`) { if (state.skills instanceof Error) throw state.skills; return { candidates: state.skills ?? [] }; }
     if (path.startsWith(base)) { if (state.entries instanceof Error) throw state.entries; return { entries: state.entries ?? rows, forgetEpoch: 0 }; }
     throw new Error("unexpected " + path);
@@ -172,6 +177,82 @@ test("P2-4 「技能候选」: shown only when Dream made a draft; 采纳 and �
   h.dispose();
   const broken = await open({ skills: new Error("boom") });
   expect(sectionOf(broken, "skills")).toBeUndefined();
+  expect(sectionOf(broken, "profile").textContent).toContain("用 pnpm");
+  broken.dispose();
+});
+
+const dreamBlock = (h: any) => h.page.node.querySelectorAll("section").find((n: any) => n.className.includes("pm-dream"));
+const dreamList = (h: any, kind: string) => dreamBlock(h).querySelectorAll("div").find((n: any) => n.dataset.dream === kind);
+const dreamRow = (h: any, id: string) => dreamBlock(h).querySelectorAll("article").find((n: any) => n.dataset.dreamItem === id);
+const buttonOf = (node: any, label: string) => node.querySelectorAll("button").find((b: any) => b.textContent === label);
+
+test("B4 「昨晚的整理」: one sentence (学到 · 合并 · 退役), review / suggestion / retired lists with the page's own actions, and the cited-rate trend", async () => {
+  const report = night({
+    review: [item({ candidateId: "d-1", contradictedBy: { shortCode: "NEW234", excerpt: "用户现在用 github actions" } })],
+    suggestConfirm: [item({ candidateId: "d-2", shortCode: "SUG234", excerpt: "用户常用 sprint 节奏", tier: "observation", revision: 5 })],
+    retiredItems: [item({ candidateId: "d-3", shortCode: "OLD234", excerpt: "旧端口", tier: "observation", status: "retired", revision: 7 })],
+    trend: [{ day: "2026-11-08", citedRate7d: 0.1, active: 4 }, { day: "2026-11-09", citedRate7d: null, active: 4 }, { day: "2026-11-10", citedRate7d: 0.5, active: 6 }],
+  });
+  const h = await open({ dream: report });
+  expect(dreamBlock(h).hidden).toBe(false);
+  expect(dreamBlock(h).querySelectorAll("p").find((p: any) => p.className.includes("pm-dream-summary")).textContent).toBe("2026-11-10 已整理：学到 2 条 · 合并 1 条 · 退役 3 条");
+  expect(dreamList(h, "review").textContent).toContain("用户的部署工具是 jenkins");
+  expect(dreamList(h, "review").textContent).toContain("用户现在用 github actions");
+  expect(dreamList(h, "suggest").textContent).toContain("SUG234");
+  expect(dreamList(h, "retired").textContent).toContain("OLD234");
+  expect(dreamBlock(h).querySelectorAll("p").find((p: any) => p.className.includes("pm-dream-trend")).textContent).toBe("被引用比例（近 3 晚）▁·▅ 最新 50%");
+  // The same confirm / retire / restore routes and revisions the page already uses.
+  buttonOf(dreamRow(h, "d-1"), "撤销").click(); await flush();
+  expect(posts(h).at(-1)).toMatchObject({ path: `${base}/helper/d-1/retire`, options: { body: { expectedRevision: 3 } } });
+  buttonOf(dreamRow(h, "d-2"), "确认").click(); await flush();
+  expect(posts(h).at(-1)).toMatchObject({ path: `${base}/helper/d-2/confirm`, options: { body: { expectedRevision: 5 } } });
+  buttonOf(dreamRow(h, "d-3"), "恢复").click(); await flush();
+  expect(posts(h).at(-1)).toMatchObject({ path: `${base}/helper/d-3/restore`, options: { body: {} } });
+  expect(buttonOf(dreamRow(h, "d-1"), "确认")).toBeUndefined();
+  h.dispose();
+});
+
+test("B4 「现在整理」 posts to dream-now and says what happened; it is disabled with the reason at the daily limit or while running", async () => {
+  const h = await open({ post: path => path.endsWith("/dream-now") ? { state: "started", day: "2026-11-10", used: 1, limit: 2 } : {} });
+  const now = h.byId("pm-dream-now");
+  expect(now.disabled).toBe(false);
+  now.click(); await flush();
+  expect(posts(h).at(-1)).toMatchObject({ path: `${base}/helper/dream-now`, options: { body: {} } });
+  expect(h.page.node.textContent).toContain("已开始整理");
+  h.dispose();
+  const limited = await open({ dream: night({ manual: { used: 2, limit: 2, canRun: false, reason: "今天的手动整理已用完（2 次）", running: false } }) });
+  expect(limited.byId("pm-dream-now").disabled).toBe(true);
+  expect((limited.byId("pm-dream-now") as any).title).toBe("今天的手动整理已用完（2 次）");
+  expect(dreamBlock(limited).textContent).toContain("今天的手动整理已用完");
+  limited.byId("pm-dream-now").click(); await flush();
+  expect(posts(limited).filter((c: any) => c.path.endsWith("/dream-now"))).toHaveLength(0);
+  limited.dispose();
+  const running = await open({ dream: night({ night: { day: "2026-11-10", ranAt: 1, status: "running", reason: "" }, manual: { used: 1, limit: 2, canRun: false, reason: "正在整理中", running: true } }) });
+  expect(running.byId("pm-dream-now").disabled).toBe(true);
+  expect(dreamBlock(running).textContent).toContain("正在整理");
+  running.dispose();
+});
+
+test("B4 a refused or failed 「现在整理」 shows the wording without breaking the list", async () => {
+  const h = await open({ post: path => path.endsWith("/dream-now") ? new Error("boom") : {} });
+  h.byId("pm-dream-now").click(); await flush();
+  expect(h.page.node.textContent).toContain("没能开始整理");
+  expect(sectionOf(h, "profile").textContent).toContain("用 pnpm");
+  h.dispose();
+});
+
+test("B4 the block says so when there was no night yet, explains a failed or skipped night, and hides when the report cannot be read", async () => {
+  const none = await open();
+  expect(dreamBlock(none).textContent).toContain("还没有整理过");
+  none.dispose();
+  const failedNight = await open({ dream: night({ night: { day: "2026-11-10", ranAt: 1, status: "failed", reason: "model down" }, learned: 0, merged: 0, superseded: 0, retired: 0 }) });
+  expect(dreamBlock(failedNight).textContent).toContain("2026-11-10 整理失败：model down");
+  failedNight.dispose();
+  const skipped = await open({ dream: night({ night: { day: "2026-11-10", ranAt: 1, status: "skipped", reason: "没有新的对话需要整理" }, learned: 0, merged: 0, superseded: 0, retired: 0 }) });
+  expect(dreamBlock(skipped).textContent).toContain("无需整理：没有新的对话需要整理");
+  skipped.dispose();
+  const broken = await open({ dream: new Error("503") });
+  expect(dreamBlock(broken).hidden).toBe(true);
   expect(sectionOf(broken, "profile").textContent).toContain("用 pnpm");
   broken.dispose();
 });

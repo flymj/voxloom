@@ -176,6 +176,8 @@
       "create_knowledge_base",
       "delete_agent",
       "delete_group",
+      "dream_now",
+      "dream_report",
       "export_agent_to_operator",
       "forget_memory",
       "get_agent",
