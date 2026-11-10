@@ -1,4 +1,5 @@
 import {installBuiltinFixture,removeBuiltinFixture} from './helpers/plugin-builtins.ts';
+import { checkedDeliveryAnswer } from "./helpers/checked-delivery.ts";
 // V4: end-to-end qualification of personal task start, confirm and resume.
 // Real in-process RuntimeHost + PersonalToolsService + real control store; only the model and the driver are fakes.
 import { afterEach, expect, test } from "bun:test";
@@ -63,6 +64,12 @@ async function fixture(options: { scripts: Record<string, Step[]>; finals?: Reco
   const requests = new Map<string, llmGateway.ModelRequest[]>();
   const gateway: llmGateway.ModelGateway = {
     async *astream(request) {
+      const delivery = checkedDeliveryAnswer(request.messages, request.tool_schemas);
+      if (delivery !== null) {
+        yield { kind: "model.content.delta", payload: { delta: delivery } };
+        yield { kind: "model.stop", payload: { reason: "stop" } };
+        return;
+      }
       if (request.purpose === "completion_confirmation") {
         yield { kind: "model.content.delta", payload: { delta: '{"aligned":true,"gaps":[]}' } };
         yield { kind: "model.stop", payload: { reason: "stop" } };

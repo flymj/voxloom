@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startAdminConsole } from "../src/admin/console-server.ts";
+import { prepareAccountTenant } from "../src/accounts/tenant-layout.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { writeProvisionsStateRoot } from "../src/config/provisions.ts";
 import { Registry } from "../src/storage/registry.ts";
@@ -28,7 +29,9 @@ async function fixture() {
   for (const username of ["alice", "bobby"]) {
     const session = await accounts.register({ username, password: "Account-password-123" });
     sessions.push(session);
-    const leafPaths = resolvePaths(join(root, username));
+    // Root-hosted Agent writes and worker routes must open the same tenant,
+    // just as AccountWorkerManager does in production.
+    const leafPaths = prepareAccountTenant(paths, session.user.userId).paths;
     mkdirSync(leafPaths.root, { recursive: true });
     writeFileSync(join(leafPaths.root, "settings.json"), JSON.stringify({ schemaVersion: 1, knowloomMcpUrl: "" }));
     const store = Registry.open(leafPaths.registryDb);
@@ -237,8 +240,8 @@ test("each account can locate its own writable project root without seeing anoth
   expect(bob.status).toBe(200);
   const first = await alice.json() as { rootPath: string };
   const second = await bob.json() as { rootPath: string };
-  expect(first.rootPath.endsWith("/alice/projects")).toBe(true);
-  expect(second.rootPath.endsWith("/bobby/projects")).toBe(true);
+  expect(first.rootPath).toBe(join(f.paths.root, "users", f.alice.user.userId, "projects"));
+  expect(second.rootPath).toBe(join(f.paths.root, "users", f.bob.user.userId, "projects"));
   expect(first.rootPath).not.toBe(second.rootPath);
 });
 

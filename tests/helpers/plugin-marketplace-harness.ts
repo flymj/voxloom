@@ -1,4 +1,5 @@
 import { expect } from 'bun:test';
+import { checkedDeliveryAnswer } from './checked-delivery.ts';
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -41,6 +42,13 @@ export async function marketplaceHarness(binary?: string) {
   const upstream = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
     if (new URL(request.url).pathname !== '/chat/completions') return new Response(null, { status: 404 });
     const body = await request.json() as { messages: Array<{ role: string; content?: unknown }>; tools?: Array<{ function?: { name?: string } }>; stream?: boolean };
+    const delivery = checkedDeliveryAnswer(body.messages, body.tools);
+    if (delivery !== null) {
+      const message = { role: 'assistant', content: delivery };
+      if (body.stream === false) return Response.json({ id: 'delivery', object: 'chat.completion', model: 'model', choices: [{ index: 0, message, finish_reason: 'stop' }] });
+      const event = { id: 'delivery', object: 'chat.completion.chunk', model: 'model', choices: [{ index: 0, delta: message, finish_reason: null }] };
+      return new Response(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`, { headers: { 'content-type': 'text/event-stream' } });
+    }
     let confirmation: Record<string, unknown> | null = null;
     try { confirmation = JSON.parse(String(body.messages.findLast(message => message.role === 'user')?.content)); } catch {}
     if ((body.tools?.length ?? 0) === 0 && typeof confirmation?.final_answer === 'string' && Array.isArray(confirmation?.goals) && Array.isArray(confirmation?.actions)) {

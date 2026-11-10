@@ -1,4 +1,5 @@
 import { installAccountTestPlugin, removeAccountTestRoot } from "./helpers/plugin-account.ts";
+import { checkedDeliveryAnswer } from "./helpers/checked-delivery.ts";
 // S3-E: inbound A2A endpoint end to end. Real in-process RuntimeHost + PersonalToolsService + control store; the model and the
 // driver are scripted. The server is mounted on Bun.serve and driven by the SDK client over real HTTP/SSE.
 import { afterEach, expect, test } from "bun:test";
@@ -69,6 +70,12 @@ async function fixture() {
   const seen = { input: {} as Record<string, string>, results: [] as string[], files: [] as string[], count: {} as Record<string, number> };
   const gateway: llmGateway.ModelGateway = {
     async *astream(request) {
+      const delivery = checkedDeliveryAnswer(request.messages, request.tool_schemas);
+      if (delivery !== null) {
+        yield { kind: "model.content.delta", payload: { delta: delivery } };
+        yield { kind: "model.stop", payload: { reason: "stop" } };
+        return;
+      }
       if (request.purpose === "completion_confirmation") {
         yield { kind: "model.content.delta", payload: { delta: '{"aligned":true,"gaps":[]}' } };
         yield { kind: "model.stop", payload: { reason: "stop" } };
@@ -250,7 +257,11 @@ test("3 streaming: SUBMITTED, WORKING, one committed artifact, COMPLETED; no par
   const progress = events.filter(ev => ev.payload?.$case === "statusUpdate")
     .map(ev => textOf(ev.payload?.$case === "statusUpdate" ? ev.payload.value.status?.message : undefined));
   expect(progress).not.toContain("已开始处理本次请求。");
-  expect(progress).toContain(PROGRESS);
+  // Irrevocable delivery withholds provisional model prose; execution stages
+  // still reach A2A subscribers before the one checked final artifact.
+  expect(progress).toContain("正在执行步骤");
+  expect(progress).toContain("步骤已返回");
+  expect(progress).not.toContain(PROGRESS);
   const artifacts = kinds.filter(k => k.startsWith("artifact:"));
   expect(artifacts).toEqual([`artifact:${FINAL}`]);
   expect(kinds.indexOf(`artifact:${FINAL}`)).toBeLessThan(kinds.indexOf("status:TASK_STATE_COMPLETED"));
