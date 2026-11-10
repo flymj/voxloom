@@ -1,3 +1,4 @@
+import { readCatalog } from "./catalog-read.ts";
 import { createKnowledgeOffersController } from "./offers.ts";
 import type { FeatureContext, FeaturePage } from "../types.ts";
 import { ApiError } from "../../core/errors.ts";
@@ -548,10 +549,11 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext, options
   function paintError() {
     errorHost.replaceChildren();
     if (!personal() || !(managedDown || sources.failed() || sources.partial())) return;
+    const scope = managedDown ? "本人知识库目录未能读取；" : sources.metadataFailed() ? "来源配置未能读取；" : "可见知识库目录未能完整读取；";
     const text = sources.stale() ? "知识库服务暂不可用，已保留最近成功读取的目录（stale）；历史快照的当前可用性与授权未确认，请稍后重试。"
       : sources.partial() ? "知识库服务暂不可用，部分来源未能读取；失败来源保留历史快照，当前可用性与授权未确认，不把部分失败当作空目录或撤销。"
       : "知识库服务暂不可用，部分内容未能读取；请稍后重试。";
-    errorHost.append(errorBar({ code: managedCode, message: text, retry: () => { void refresh(); } }));
+    errorHost.append(errorBar({ code: managedCode, message: scope + text, retry: () => { void refresh(); } }));
   }
   function paintRows() {
     if (disposed) return;
@@ -620,15 +622,28 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext, options
   async function removeKb(row: LibraryRow): Promise<void> {
     const id = row.kbId;
     if (!id || id !== selected || !kb || locked() || !has("kb.delete")) return;
-    const name = row.name, empty = isEmptyKb();
-    await mutate("删除知识库", P + "/kbs/" + encodeURIComponent(id), { command_id: commandId() }, raw => {
+    const name = row.name, empty = isEmptyKb(), check = guard(() => selected === id);
+    let impact: { agents: { displayName: string }[]; shareCount: number; groupCount: number; discoverable: boolean; token: string };
+    busy = true;
+    try {
+      const raw = await request(kbPath(id) + "/deletion-impact", check);
+      const value = raw as typeof impact;
+      if (!value || !Array.isArray(value.agents) || value.agents.some(a => !a || typeof a.displayName !== "string") ||
+          !Number.isSafeInteger(value.shareCount) || value.shareCount < 0 || !Number.isSafeInteger(value.groupCount) || value.groupCount < 0 ||
+          typeof value.discoverable !== "boolean" || typeof value.token !== "string" || !/^[a-f0-9]{64}$/u.test(value.token)) throw invalid();
+      impact = value;
+    } catch { if (current()) message.textContent = "无法读取删除影响范围，请稍后重试；未删除。"; return; }
+    finally { busy = false; }
+    const scope = "；自动解绑 " + impact.agents.length + " 个 Agent" + (impact.agents.length ? "（" + impact.agents.map(a => a.displayName).join("、") + "）" : "") +
+      "；从 " + impact.shareCount + " 项共享授权、" + impact.groupCount + " 个群中移除此知识库，保留其他知识库授权" + (impact.discoverable ? "；同时取消平台可发现" : "");
+    await mutate("删除知识库", P + "/kbs/" + encodeURIComponent(id) + "?impact=" + impact.token, { command_id: commandId() }, raw => {
       const r = raw as { kb_id?: unknown } | null;
       if (!r || r.kb_id !== id) throw invalid();
     }, {
       method: "DELETE",
       description: empty
-        ? "空知识库「" + name + "」将被永久删除，无法恢复；引用它的 Agent 会失去该知识库"
-        : "知识库「" + name + "」及其全部文档、版本与构建产物将被永久删除，无法恢复；引用它的 Agent 会失去该知识库",
+        ? "空知识库「" + name + "」将被永久删除，无法恢复；引用它的 Agent 会失去该知识库" + scope
+        : "知识库「" + name + "」及其全部文档、版本与构建产物将被永久删除，无法恢复；引用它的 Agent 会失去该知识库" + scope,
       after: async () => {
         kbs = (kbs ?? []).filter(item => item.kb_id !== id);
         rowId = null; selected = ""; kb = null; resetScope(); clear(stepsBody);
@@ -696,7 +711,7 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext, options
   // --- one-click creation: wizard drawer, progress drawer and the in-flight job rows ----------------------------------
   let createJobs: JobView[] = [], wizard: Wizard | null = null, jobPanel: { drawer: { close(): void }; isBusy(): boolean; dispose(): void } | null = null, jobsTimer: ReturnType<typeof setTimeout> | null = null, createJobsEpoch = 0;
   const picked = new Map<string, PickedFile>();
-  const wizardDeps = () => ({ ctx, visible: () => current(), pollMs, picked, onJob: noteJob, onClosed: () => { wizard = null; jobPanel = null; void loadCreateJobs(); } });
+  const wizardDeps = () => ({ ctx, visible: () => current(), pollMs, picked, onJob: noteJob, onClosed: () => { wizard = null; jobPanel = null; void loadCreateJobs(); void loadKBsQuietly(); void offers.load(); } });
   function noteJob(job: JobView) {
     if (!current()) return;
     createJobs = [job, ...createJobs.filter(j => j.jobId !== job.jobId)];
@@ -748,12 +763,12 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext, options
     const token = ++catalogEpoch, check = guard(() => token === catalogEpoch);
     message.textContent = "";
     try {
-      const caps = parseCapabilities(await request(P + "/capabilities", check)); if (!caps.has("kb.list")) throw invalid();
-      const rows = parseKBs(await request(P + "/kbs", check)); check();
+      const caps = parseCapabilities(await readCatalog(ctx, P + "/capabilities", check)); if (!caps.has("kb.list")) throw invalid();
+      const rows = parseKBs(await readCatalog(ctx, P + "/kbs", check)); check();
       available = true; managedDown = false; managedCode = null; features = caps; kbs = rows; updatedAt = Date.now(); shell.tick();
       paintError(); paintRows(); paintPane(); if (selected) await loadKB();
     } catch (error) {
-      try { check(); available = false; managedDown = true; managedCode = describeError(error).code; updatedAt = Date.now(); shell.tick(); paintError(); paintRows(); paintPane(); renderStage(); renderReview(); renderBinding(); } catch {}
+      try { check(); available = false; managedDown = true; managedCode = describeError(error).code; shell.tick(); paintError(); paintRows(); paintPane(); renderStage(); renderReview(); renderBinding(); } catch {}
     }
   }
   return { node, refresh, isBusy: () => busy || offers.isBusy() || uploading || !!form?.isBusy() || sources.isBusy() || !!wizard?.isBusy() || !!jobPanel?.isBusy(), isDirty: () => sources.isDirty() || !!wizard?.isDirty() || !!pending || !!form?.isDirty() || queue.some(q => !!q.file) || !!selectedAgent || recoveryDraft.size > 0,

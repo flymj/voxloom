@@ -66,6 +66,7 @@ export interface JobView {
   jobId: string; name: string; sourceKind: "upload" | "dingtalk"; state: JobState; percent: number; phases: Phase[];
   kbId: string | null; kbRef: string | null; error: { code: string; phase: string } | null; report: Report | null;
   agentIds: string[]; boundAgentIds: string[]; files?: JobFile[]; stalled: boolean; createdAt: number; updatedAt: number;
+  discoverable?: boolean;
 }
 const STATES: readonly string[] = ["awaiting_upload", "queued", "collecting", "uploading", "importing", "building", "publishing", "succeeded", "failed", "cancelled"];
 const PHASE_STATES: readonly string[] = ["pending", "active", "done", "failed", "skipped"];
@@ -95,6 +96,7 @@ export function parseJob(raw: unknown): JobView | null {
     error: e && str(e.code) ? { code: e.code, phase: str(e.phase) ? e.phase : "" } : null,
     report: rep ? { included: num(rep.included) ? rep.included : 0, omitted: rows(rep.omitted), skipped: rows(rep.skipped) } : null,
     agentIds: strs(r.agentIds), boundAgentIds: strs(r.boundAgentIds), ...(files ? { files } : {}), stalled: r.stalled === true,
+    ...(r.discoverable === true ? { discoverable: true } : {}),
     createdAt: num(r.createdAt) ? r.createdAt : 0, updatedAt: num(r.updatedAt) ? r.updatedAt : 0,
   };
 }
@@ -141,6 +143,7 @@ export const ERROR_TEXT: Record<string, string> = {
   knowloom_response_invalid: "KnowLoom 返回了无法识别的结果，稍后重试即可。",
   build_pins_stale: "构建期间内容发生变化，重试即可。",
   build_failed: "索引构建失败。",
+  sharing_unavailable: "共享设置暂时无法保存，请重试；已上传的内容会保留。",
   candidate_unusable: "构建结果不可用。",
   activation_conflict: "发布时遇到并发修改，重试即可。",
   internal_error: "服务出现内部错误，稍后重试。",

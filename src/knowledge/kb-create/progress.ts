@@ -18,6 +18,7 @@ export interface JobView {
   kbId: string | null; kbRef: string | null; error: { code: string; phase: string } | null;
   report: { included: number; omitted: Omission[]; skipped: Omission[] } | null;
   agentIds: string[]; boundAgentIds: string[];
+  discoverable?: boolean;
   files?: Array<{ fileId: string; relPath: string; size: number; received: number }>;
   createdAt: number; updatedAt: number;
   /** Extra, optional: true when KnowLoom has produced no event for a long while. The job is never cancelled for it. */
@@ -95,6 +96,7 @@ export function toJobView(job: JobRecord, files?: FileRecord[]): JobView {
     // A failed job reports too: without the skipped/omitted list the failure has no visible cause.
     report: finished || job.state === "failed" ? { included: job.ctx.included, omitted, skipped: job.ctx.skipped } : null,
     agentIds: job.agentIds, boundAgentIds: job.boundAgentIds, createdAt: job.createdAt, updatedAt: job.updatedAt,
+    ...(job.ctx.discoverable === true ? { discoverable: true } : {}),
   };
   if (job.stalled && job.state === "building") view.stalled = true;
   if (job.state === "awaiting_upload" && files !== undefined) view.files = files.map(file => ({ fileId: file.fileId, relPath: file.relPath, size: file.size, received: file.received }));

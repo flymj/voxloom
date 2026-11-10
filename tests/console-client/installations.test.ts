@@ -445,7 +445,7 @@ const tools = [{ name: "get_quote", tier: "read", share: "read", description: "Q
 const candidates = [{ accountId: "acc1", displayName: "Alice", plugins: [{ id: "calendar", label: "Calendar" }, { id: "mail", label: "Mail" }], knowledgeBases: [{ kbId: "kb_a", name: "Handbook" }, { kbId: "kb_b", name: "Guide" }], mcpServers: [{ serverId: "alice-crm", label: "Alice CRM" }] }];
 const sourceOf = (over: Record<string, unknown> = {}) => ({ accountId: null, plugins: [], mcp: [], confirmations: [], ...over });
 const quotesShare = (toolRows: Array<Record<string, unknown>>, confirmations: unknown[] = []) => sourceOf({ mcp: [{ serverId: "quotes", tools: toolRows }], confirmations });
-async function sharedSetup(opts: { kind?: string; shareSource?: unknown; shared?: any[]; extra?: Record<string, unknown>; readOnly?: boolean; cands?: any[]; put?: (path: string, options: any) => Promise<unknown> } = {}) {
+async function sharedSetup(opts: { kind?: string; shareSource?: unknown; shared?: any[]; extra?: Record<string, unknown>; readOnly?: boolean; cands?: any[] | (() => unknown); put?: (path: string, options: any) => Promise<unknown> } = {}) {
   const item = { ...installation, sharedMcp: opts.shared ?? [], shareSource: opts.shareSource ?? null, groupShareMode: opts.shareSource ? "mcp" : "none", ...opts.extra };
   const convo = { provider: "dingtalk", connectionId: "c1", conversationId: "g1", displayName: "Existing", ...(opts.kind ? { conversationKind: opts.kind } : {}) };
   return operatorHarness("createInstallationsPage", async (path, options) => {
@@ -458,7 +458,7 @@ async function sharedSetup(opts: { kind?: string; shareSource?: unknown; shared?
     if (path === "/mcp/servers") return { servers: [{ serverId: "quotes", label: "Quotes", profile: "generic" }, { serverId: "kb", label: "KB", profile: "knowloom" }] };
     if (path.startsWith("/mcp/servers/quotes/tools")) return { server: { serverId: "quotes", readOnly: opts.readOnly ?? true }, tools };
     if (path.startsWith("/mcp/servers/alice-crm/tools")) return { server: { serverId: "alice-crm", readOnly: false }, tools };
-    if (path.endsWith("/group-sharing/candidates")) return { candidates: opts.cands ?? candidates };
+    if (path.endsWith("/group-sharing/candidates")) return typeof opts.cands === "function" ? opts.cands() : { candidates: opts.cands ?? candidates };
     if (path === "/knowledge/visible") return null;
     return [];
   });
@@ -787,13 +787,15 @@ test("a detached checkbox cannot add a KB behind the account now picked", async 
 });
 
 test("drafts of several accounts coexist: switching the picker keeps the other account's choice", async () => {
-  const h = await sharedSetup({cands: [...candidates, {accountId:"acc2", displayName:"Bob", plugins:[], mcpServers:[], knowledgeBases:[{kbId:"kb_b", name:"Bob guide"}]}]}); await openEditor(h);
-  tick(h,"share-source-enabled"); h.input("share-source-account","acc1","change"); tick(h,"share-source-kb-acc1-kb_a");
-  h.input("share-source-account","acc2","change"); tick(h,"share-source-kb-acc2-kb_b");
+  const h = await sharedSetup({cands: [...candidates, {accountId:"acc2", displayName:"Bob", plugins:[], mcpServers:[], knowledgeBases:[{kbId:"kb_b", name:"Bob guide"}, {kbId:"kb_c", name:"Bob notes"}]}]}); await openEditor(h);
+  tick(h,"share-source-enabled"); h.input("share-source-account","acc1","change"); tick(h,"share-source-kb-acc1-kb_a"); tick(h,"share-source-kb-acc1-kb_b");
+  h.input("share-source-kb-account","acc2","change"); tick(h,"share-source-kb-acc2-kb_b"); tick(h,"share-source-kb-acc2-kb_c");
+  h.input("share-source-kb-account","acc1","change");
+  expect(h.byId("share-source-kb-acc1-kb_a").checked).toBe(true); expect(h.byId("share-source-kb-acc1-kb_b").checked).toBe(true);
   // Both accounts' KBs are in the review line, and each is granted for its own owner on save.
-  expect(h.page.node.textContent).toContain("「Alice」kb_a；「Bob」kb_b");
+  expect(h.page.node.textContent).toContain("「Alice」kb_a、kb_b；「Bob」kb_b、kb_c");
   tick(h,"share-source-ack"); h.button("保存共享来源").click(); await flush();
-  expect(put(h)[0]!.options.body.shareSource.knowledge).toEqual([{ accountId: "acc1", kbIds: ["kb_a"] }, { accountId: "acc2", kbIds: ["kb_b"] }]);
+  expect(put(h)[0]!.options.body.shareSource.knowledge).toEqual([{ accountId: "acc1", kbIds: ["kb_a", "kb_b"] }, { accountId: "acc2", kbIds: ["kb_b", "kb_c"] }]);
   h.dispose();
 });
 
@@ -811,4 +813,45 @@ test("knowledge offer withdrawn after selection shows actionable Chinese feedbac
   h.button("保存共享来源").click(); await flush();
   expect(h.page.node.textContent).toContain("所选知识库已不再由该帐号提供或暂时无法读取，请重新读取共享目录后选择。");
   expect(h.page.node.textContent).not.toContain("Knowledge offer unavailable"); h.dispose();
+});
+
+
+test("page refresh reloads offered knowledge while preserving binding and sharing drafts", async () => {
+  let offered = candidates;
+  const h = await sharedSetup({ cands: () => ({ candidates: offered }) }); await openEditor(h);
+  h.input("installation-dreamTimeOverride", "09:00");
+  tick(h, "share-source-enabled"); h.input("share-source-account", "acc1", "change");
+  tick(h, "share-source-kb-acc1-kb_a"); tick(h, "share-source-plugin-mail");
+  offered = [{ ...candidates[0]!, knowledgeBases: [...candidates[0]!.knowledgeBases, { kbId: "kb_new", name: "New offer" }] }];
+  h.button("⟳").click(); await flush();
+  expect(h.page.node.textContent).toContain("New offer");
+  expect(h.byId("installation-dreamTimeOverride").value).toBe("09:00");
+  expect(h.byId("share-source-kb-acc1-kb_a").checked).toBe(true);
+  expect(h.byId("share-source-plugin-mail").checked).toBe(true);
+  h.dispose();
+});
+
+test("page refresh preserves a sharing-only draft and ignores an older offered catalog", async () => {
+  const older = deferred<unknown>(); let reads = 0;
+  const h = await sharedSetup({ cands: () => ++reads === 2 ? older.promise : ({ candidates: reads > 2 ? [{...candidates[0]!, knowledgeBases: [{kbId: "kb_latest", name: "Latest offer"}]}] : candidates }) });
+  await openEditor(h); tick(h, "share-source-enabled"); h.input("share-source-account", "acc1", "change");
+  tick(h, "share-source-kb-acc1-kb_a");
+  h.button("⟳").click(); await flush();
+  h.button("⟳").click(); await flush();
+  expect(h.page.node.textContent).toContain("Latest offer");
+  older.resolve({candidates}); await flush();
+  expect(h.page.node.textContent).toContain("Latest offer");
+  expect(h.page.node.textContent).toContain("Alice · kb_a");
+  expect(h.button("保存共享来源").disabled).toBe(true);
+  expect(h.page.isDirty()).toBe(true); h.dispose();
+});
+
+
+test("late offered knowledge cannot repaint a disposed sharing detail", async () => {
+  const late = deferred<unknown>(); let reads = 0;
+  const h = await sharedSetup({cands: () => ++reads === 1 ? {candidates} : late.promise});
+  await openEditor(h); tick(h, "share-source-enabled"); h.input("share-source-account", "acc1", "change");
+  h.button("⟳").click(); await flush(); h.dispose();
+  late.resolve({candidates: [{...candidates[0]!, knowledgeBases: [{kbId: "late", name: "Late offer"}]}]}); await flush();
+  expect(h.page.node.textContent).not.toContain("Late offer");
 });

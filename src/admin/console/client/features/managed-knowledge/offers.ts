@@ -35,7 +35,7 @@ export function createKnowledgeOffersController(ctx: FeatureContext, current: ()
       })();
     });
     row.querySelector("input")!.disabled = busy;
-    box.append(row, note("仅允许管理员发现并申请，仍需你逐群确认。关闭不会撤回已确认的共享；请在「共享给群」管理。"));
+    box.append(row, note("允许管理员发现并选择共享给群，群内仅可只读检索。关闭不会撤回已有共享；请在「共享给群」管理。"));
     if (failed) box.append(note("保存失败，请刷新确认当前状态后重试。"));
     return box;
   }

@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { ApiError } from "../../src/admin/console/client/core/errors.ts";
 import { createHash } from "node:crypto";
 import { commandId, parseReview, parseStage, safeOriginalURL } from "../../src/admin/console/client/features/managed-knowledge/model.ts";
 import { deferred, featureHarness, flush } from "./support/feature-harness.ts";
@@ -24,7 +25,8 @@ function fixture() {
     const body = options?.body;
     if (path === P + "/capabilities") return { schema_version: "knowloom.managed-capabilities.v1", features };
     if (path === P + "/kbs") return options?.method === "POST" ? kb : { kbs: deleted ? [] : [kb, { ...kb, kb_id: otherId, name: "Other" }] };
-    if (path === P + "/kbs/" + kbId && options?.method === "DELETE") { deleted = true; return { kb_id: kbId, deleted: true }; }
+    if (path === P + "/kbs/" + kbId + "/deletion-impact") return { agents: [{ agentId: "reader", displayName: "文档助手", revision: 1 }], shareCount: 2, groupCount: 1, discoverable: true, token: "d".repeat(64) };
+    if (path === P + "/kbs/" + kbId + "?impact=" + "d".repeat(64) && options?.method === "DELETE") { deleted = true; return { kb_id: kbId, deleted: true }; }
     if (path === P + "/kbs/" + kbId) return { ...kb, revision };
     if (path === P + "/kbs/" + otherId) return { ...kb, kb_id: otherId, name: "Other" };
     if (path === P + "/uploads") return stage();
@@ -394,13 +396,20 @@ async function sourcesSetup(o: { sources?: any[]; test?: any; agents?: any[]; kb
     if (path === P + "/kbs" && o.kbs && !options?.method) return { kbs: o.kbs };
     return base(path, options);
   });
-  await h.page.refresh(); await flush(); return h;
+  await h.page.refresh(); await flush();
+  if (o.down?.some(path => path === "/knowledge/sources" || path === "/knowledge/visible")) await waitForCatalogError(h);
+  return h;
 }
 const rowOf = (h: Harness, id: string): any => h.page.node.querySelectorAll("tr").find((row: any) => row.dataset.rowId === id);
 const pick = async (h: Harness, id: string) => { rowOf(h, id).click(); await flush(); };
 const menu = async (h: Harness, id: string, label: string) => { rowOf(h, id).querySelector(".vl-row-menu").click(); h.button(label).click(); await flush(); };
 const pane = (h: Harness) => h.page.node.querySelector(".vk-detail");
 const bars = (h: Harness) => h.page.node.querySelectorAll(".vl-bar-error");
+async function waitForCatalogError(h: Harness) {
+  const deadline = Date.now() + 2000;
+  while (bars(h).length === 0 && Date.now() < deadline) await Bun.sleep(5);
+  expect(bars(h).length).toBeGreaterThan(0);
+}
 const drawerText = (h: Harness) => h.document.body.querySelector(".vl-drawer")?.textContent ?? "";
 const agentsUsing = [{ ...agent, knowloomKbs: ["u:mine/x", kbId] }, { ...agent, agentId: "other", displayName: "Other agent", knowloomKbs: ["p:k1/kb-a"] }, { ...agent, agentId: "idle", displayName: "Idle", knowloomKbs: [] }];
 
@@ -504,6 +513,7 @@ test("failed and malformed visible refreshes retain every last-known row as an u
   expect(rowOf(h, "source:mine").querySelectorAll("td")[3].textContent).toBe("用于 1 个 Agent");
   for (const next of ["down", "missing-sources", "bad-available"] as const) {
     mode = next; await h.page.refresh(); await flush();
+    if (next === "down") await waitForCatalogError(h);
     for (const id of ["kb:" + kbId, "source:mine", "shared:p:k1/kb-a", "shared:p:k1/kb-b"]) {
       expect(rowOf(h, id), id).toBeTruthy();
       expect(rowOf(h, id).querySelectorAll("td")[2].textContent).toBe("历史快照");
@@ -631,7 +641,7 @@ test("an empty knowledge base can be deleted only after explicit confirmation", 
   expect(writes(h).filter(c => c.options?.method === "DELETE")).toHaveLength(0);
   h.button("确认操作").click(); await flush();
   const call = writes(h).find(c => c.options?.method === "DELETE");
-  expect(call?.path).toBe(P + "/kbs/" + kbId);
+  expect(call?.path).toBe(P + "/kbs/" + kbId + "?impact=" + "d".repeat(64));
   expect(call?.options.body.command_id).toMatch(/^[0-9a-f-]{36}$/);
   expect(rowOf(h, "kb:" + kbId)).toBeFalsy();
   expect(pane(h).querySelector(".vk-pane")?.hidden).toBe(true);
@@ -644,10 +654,12 @@ test("a non-empty knowledge base can be deleted after a cascade warning", async 
   expect(pane(h).textContent).toContain("删除会一并清理");
   h.button("删除知识库").click(); await flush();
   expect(h.document.body.textContent).toContain("全部文档、版本与构建产物将被永久删除");
+  expect(h.document.body.textContent).toContain("文档助手");
+  expect(h.document.body.textContent).toContain("1 个群");
   expect(writes(h).filter(c => c.options?.method === "DELETE")).toHaveLength(0);
   h.button("确认操作").click(); await flush();
   const call = writes(h).find(c => c.options?.method === "DELETE");
-  expect(call?.path).toBe(P + "/kbs/" + kbId);
+  expect(call?.path).toBe(P + "/kbs/" + kbId + "?impact=" + "d".repeat(64));
   expect(rowOf(h, "kb:" + kbId)).toBeFalsy();
   expect(h.page.node.textContent).toContain("已删除知识库「Personal handbook」。");
   h.dispose();
@@ -772,7 +784,7 @@ test("the managed build flow is a stepper inside the detail pane showing only th
  await h.page.refresh(); await choose(h);
  const box = h.byId("knowledge-offer-" + kbId); expect(box.checked).toBe(false); box.checked = true; box.dispatch("change"); await flush();
  expect(writes(h).at(-1)).toMatchObject({path: "/api/auth/v1/knowledge-shares/offers", options: {body: {kbId, discoverable:true}}});
- expect(h.page.node.textContent).toContain("仍需你逐群确认"); h.dispose();
+ expect(h.page.node.textContent).toContain("允许管理员发现并选择共享给群"); h.dispose();
  });
 
 test("offer load cannot apply after account changes and disposal", async () => {
@@ -792,4 +804,29 @@ test("failed offers fail closed and never show controls for unavailable own reso
   await h.page.refresh(); await choose(h);
   expect(h.page.node.querySelector("#knowledge-offer-" + kbId)).toBe(null);
   expect(h.page.node.textContent).toContain("共享意愿暂时无法读取"); expect(h.page.node.textContent).not.toContain("private failure"); h.dispose();
+});
+
+test("transient catalog reads recover without leaving a service unavailable banner", async () => {
+  const f = fixture(), attempts = new Map<string, number>();
+  const paths = [P + "/capabilities", P + "/kbs", "/knowledge/sources", "/knowledge/visible"];
+  const h = await setup(async (path, options) => {
+    if (paths.includes(path)) {
+      const n = (attempts.get(path) ?? 0) + 1; attempts.set(path, n);
+      if (n === 1) throw new ApiError(503, "managed_unavailable", "SECRET");
+    }
+    if (path === "/knowledge/sources") return { sources: [] };
+    if (path === "/knowledge/visible") return { kbs: [], sources: [{ sourceId: "self", kind: "self", label: "self", available: true }] };
+    return f.handler(path, options);
+  });
+  await h.page.refresh(); await flush();
+  expect(rowOf(h, "kb:" + kbId)).toBeTruthy(); expect(bars(h)).toHaveLength(0);
+  expect(writes(h)).toHaveLength(0); h.dispose();
+});
+
+test("catalog errors distinguish personal managed reads from source metadata failures", async () => {
+  const managed = await sourcesSetup({ down: [P] });
+  expect(bars(managed)[0].textContent).toContain("本人知识库目录"); managed.dispose();
+  const metadata = await sourcesSetup({ down: ["/knowledge/sources"] });
+  expect(bars(metadata)[0].textContent).toContain("来源配置");
+  expect(bars(metadata)[0].textContent).not.toContain("本人知识库目录"); metadata.dispose();
 });

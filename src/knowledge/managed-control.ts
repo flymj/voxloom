@@ -1,5 +1,6 @@
 import { fetchDirectLoopback } from "@aerie/agent-core";
 import { accountJson, type AccountHttp } from "../accounts/http.ts";
+import type { ManagedKnowledgeDeletion } from "./managed-deletion.ts";
 import { sealedSecret } from "../config/shell-secrets.ts";
 
 export const MANAGED_KNOWLEDGE_PREFIX = "/api/admin/v1/knowledge/manage";
@@ -162,6 +163,7 @@ export async function proxyManagedKnowledgeRequest(request: Request, options: {
   origin: string;
   /** Host/test deadline override; cannot extend the 60s hard ceiling. */
   timeoutMs?: number;
+  deletion?: Pick<ManagedKnowledgeDeletion, "preview" | "confirm" | "resume" | "complete">;
 }): Promise<Response> {
   const abort = new AbortController();
   const onAbort = () => abort.abort();
@@ -221,12 +223,23 @@ export async function proxyManagedKnowledgeRequest(request: Request, options: {
     checkpoint();
     if (!UUID_PATTERN.test(owner)) return failure(401, "unauthorized");
     if (request.headers.get("x-voxloom-account-id") !== owner) return failure(409, "account_changed");
+    if (request.url.includes("#")) return failure(400, "invalid_request");
     const url = new URL(request.url);
     const suffix = url.pathname.slice(MANAGED_KNOWLEDGE_PREFIX.length);
+    const preview = request.method === "GET" && new RegExp(`^/kbs/${KB}/deletion-impact$`, "u").test(suffix);
+    const deleting = request.method === "DELETE" && new RegExp(`^/kbs/${KB}$`, "u").test(suffix);
+    if (isManagedKnowledgePath(url.pathname) && preview && options.deletion !== undefined) {
+      if (url.search) return failure(400, "invalid_request");
+      return accountJson(200, options.deletion.preview(owner, suffix.split("/")[2]!));
+    }
     if (!isManagedKnowledgePath(url.pathname) || !ROUTES.some(([method, pattern]) => method === request.method && pattern.test(suffix))) {
       return failure(404, "not_found");
     }
-    const query = managedQuery(request, suffix);
+    const impact = deleting && options.deletion !== undefined ? url.searchParams.get("impact") ?? "" : "";
+    if (deleting && options.deletion !== undefined && url.search && !/^\?impact=[a-f0-9]{64}$/u.test(url.search)) return failure(400, "invalid_request");
+    const query = deleting && options.deletion !== undefined ? "" : managedQuery(request, suffix);
+    let deletionCommand: string | undefined;
+    const deletionKb = suffix.split("/")[2]!;
     let body: Uint8Array | undefined;
     if (mutation) {
       if (request.headers.get("origin") !== options.origin) return failure(403, "origin_rejected");
@@ -236,6 +249,21 @@ export async function proxyManagedKnowledgeRequest(request: Request, options: {
       // Validate syntax/UTF-8 but forward ORIGINAL bytes. In particular, never
       // erase duplicate object keys before the child's strict JSON validator.
       parseJson(body, 400, "invalid_request");
+    }
+    if (deleting && options.deletion !== undefined) {
+      // The host handles this command locally on receipt replay. Keep the
+      // upstream's exact one-field schema strict, including duplicate keys.
+      if (!new RegExp(`^\\s*\\{\\s*"command_id"\\s*:\\s*"${UUID}"\\s*\\}\\s*$`, "u").test(new TextDecoder().decode(body))) return failure(400, "invalid_request");
+      const input = parseJson(body!, 400, "invalid_request") as { command_id?: unknown } | null;
+      if (!input || typeof input.command_id !== "string" || !UUID_PATTERN.test(input.command_id)) return failure(400, "invalid_request");
+      deletionCommand = input.command_id;
+      if (!impact) return failure(409, "conflict");
+      let resumed: unknown;
+      try { resumed = await options.deletion.resume(owner, deletionKb, deletionCommand, impact); }
+      catch (error) { if (error instanceof GatewayError) throw error; return failure(503, "managed_outcome_unknown"); }
+      checkpoint();
+      if (resumed !== undefined) return accountJson(200, resumed);
+      options.deletion.confirm(owner, deletionKb, impact);
     }
     const config = supervisorConfig();
     phase = "supervisor";
@@ -264,6 +292,12 @@ export async function proxyManagedKnowledgeRequest(request: Request, options: {
     const value = parseJson(bytes, 502, "managed_response_invalid");
     const normalized = JSON.stringify(value);
     if ([target.token, config.token].some(secret => normalized.includes(secret))) fail(502, "managed_response_invalid");
+    if (deleting && options.deletion !== undefined && deletionCommand !== undefined) {
+      if (value === null || typeof value !== "object" || (value as { kb_id?: unknown }).kb_id !== deletionKb) fail(502, "managed_response_invalid");
+      try { await options.deletion.complete(owner, deletionKb, deletionCommand, impact, value); }
+      catch { return failure(503, "managed_outcome_unknown"); }
+      checkpoint();
+    }
     return accountJson(response.status, value);
   } catch (error) {
     try { checkpoint(); } catch (invalid) { error = invalid; }

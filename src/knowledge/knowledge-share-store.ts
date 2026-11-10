@@ -97,6 +97,13 @@ export class KnowledgeShareStore {
     return this.db.query("UPDATE knowledge_shares SET state='withdrawn', withdrawn_at=? WHERE share_id=? AND state='active'").run(now, shareId).changes > 0;
   }
 
+  removeKb(owner: string, shareId: string, kbId: string): void {
+    const share = this.get(shareId);
+    if (share?.ownerAccountId !== owner || share.state !== "active") return;
+    this.db.query("UPDATE knowledge_shares SET kb_ids_json=? WHERE share_id=? AND owner_account_id=? AND state='active'")
+      .run(JSON.stringify(share.kbIds.filter(id => id !== kbId)), shareId, owner);
+  }
+
   markTokenRevoked(shareId: string): void {
     this.db.query("UPDATE knowledge_shares SET token_principal=NULL WHERE share_id=?").run(shareId);
   }

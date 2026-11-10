@@ -32,7 +32,7 @@ const rank = { read: 0, write: 1, high: 2 } as const;
 const when = (at: number) => new Date(at).toLocaleString("zh-CN", { hour12: false });
 
 /** 共享来源: one source account (or the host's own scope), its plugins, and per tool the level it may run at. */
-export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElement | null {
+export function createShareSourceSection(o: ShareSourceSectionOptions) {
   if (!shareSourceApplies(o.item, o.conversation)) return null;
   const saved: ShareSourceModel | null = parseShareSource(o.item.shareSource);
   const entryStatus = new Map(parseSharedMcp(o.item.sharedMcp).map(e => [e.serverId, e.status] as const));
@@ -55,7 +55,8 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
   const section = el("div", "form-section"), head = el("div"), sourceBox = el("div"), pluginBox = el("div"), knowledgeBox = el("div"), tableBox = el("div"), adder = el("div"), review = el("div"), msg = status(), statusLine = el("p", "hint");
   section.dataset.section = "share-source";
   let candidates: Candidate[] | null = null, servers: ServerChoice[] | null = null, tools: ToolChoice[] | null = null, toolsReadOnly = true, picked = "";
-  let busy = false, preview = "", ack = false;
+  let busy = false, preview = "", ack = false, candidateEpoch = 0;
+  let persistedCanon: string | null = null;
   const alive = () => o.isCurrent();
   const label = (id: string) => labels.get(id) ?? id;
   const fail = (error: unknown, fallback: string) => { const e = failure(error); msg.textContent = e && e.code !== "request_failed" ? e.message : fallback; };
@@ -76,7 +77,7 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
     (saved?.mcp.flatMap(m => m.tools.map(t => [m.serverId, t.name, t.requestedLevel])) ?? []).sort(),
     (saved?.knowledge ?? []).map(k => [k.accountId, [...k.kbIds].sort(), k.shareId]).sort()]);
   const unavailablePending = () => enabled && draftKb().some(g => g.kbIds.some(id => !offeredKbs(g.accountId).some(k => k.kbId === id)));
-  const dirty = () => canon() !== savedCanon();
+  const dirty = () => canon() !== (persistedCanon ?? savedCanon());
   let saveButton: HTMLButtonElement, stopButton: HTMLButtonElement;
 
   function renderStatus() {
@@ -267,8 +268,9 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
     for (const c of section.querySelectorAll<HTMLInputElement>("input,select,button")) if (c !== saveButton && c !== stopButton) c.disabled = disabled || c.dataset.locked === "1";
   }
   async function loadCandidates() {
+    const epoch = ++candidateEpoch;
     try {
-      const value = await o.request("/installations/" + encodeURIComponent(o.item.installationId) + "/group-sharing/candidates"); if (!alive()) return;
+      const value = await o.request("/installations/" + encodeURIComponent(o.item.installationId) + "/group-sharing/candidates"); if (!alive() || epoch !== candidateEpoch) return;
       const raw = (value as { candidates?: unknown })?.candidates;
       candidates = (Array.isArray(raw) ? raw : []).flatMap((c: Record<string, unknown>): Candidate[] => c && typeof c.accountId === "string" ? [{
         accountId: c.accountId, displayName: typeof c.displayName === "string" && c.displayName ? c.displayName : c.accountId,
@@ -276,8 +278,8 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
         knowledgeBases: (Array.isArray(c.knowledgeBases) ? c.knowledgeBases : []).flatMap((k: Record<string, unknown>) => k && typeof k.kbId === "string" && typeof k.name === "string" ? [{kbId: k.kbId, name: k.name}] : []),
         mcpServers: (Array.isArray(c.mcpServers) ? c.mcpServers : []).flatMap((s: Record<string, unknown>) => s && typeof s.serverId === "string" ? [{ serverId: s.serverId, label: typeof s.label === "string" && s.label ? s.label : s.serverId }] : []),
       }] : []);
-    } catch { if (alive()) candidates = []; }
-    if (alive()) renderAll();
+    } catch { if (alive() && epoch === candidateEpoch) candidates = []; }
+    if (alive() && epoch === candidateEpoch) renderAll();
   }
   async function loadServers() {
     if (busy) return; busy = true; sync();
@@ -360,7 +362,8 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
     const acknowledged = expands() ? ["account_share", "group_share", ...(raisesWrite() ? ["group_share_write"] : []), ...(raisesHigh() ? ["group_share_high"] : [])] : [];
     try {
       const value = await o.request("/installations/" + encodeURIComponent(o.item.installationId) + "/share-source", { method: "PUT", body: { shareSource: body(), expectedRevision: o.item.revision, ...(acknowledged.length ? { acknowledged } : {}) } }); if (!alive()) return;
-      await o.onSaved(receipt(value));
+      const item = receipt(value); persistedCanon = canon();
+      await o.onSaved(item);
     } catch (error) {
       if (!alive()) return;
       const e = failure(error);
@@ -376,7 +379,8 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
     busy = true; sync(); msg.textContent = "";
     try {
       const value = await o.request("/installations/" + encodeURIComponent(o.item.installationId) + "/share-source", { method: "PUT", body: { shareSource: null, expectedRevision: o.item.revision } }); if (!alive()) return;
-      await o.onSaved(receipt(value));
+      const item = receipt(value); persistedCanon = canon();
+      await o.onSaved(item);
     } catch (error) { if (alive()) fail(error, "停止共享失败，请重新读取后重试。"); }
     finally { busy = false; if (alive()) renderAll(); }
   }
@@ -387,5 +391,5 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
     statusLine, head, sourceBox, pluginBox, knowledgeBox, tableBox, adder, review, saveButton, stopButton, msg);
   renderAll();
   void loadCandidates();
-  return section;
+  return { node: section, refresh: loadCandidates, isDirty: dirty, isBusy: () => busy };
 }

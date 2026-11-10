@@ -138,6 +138,44 @@ describe("request core", () => {
 });
 
 describe("wizard", () => {
+  test("a building job exposes the live sharing checkbox without navigating away", async () => {
+    const srv = server();
+    srv.s.script = [view({ state: "building", percent: 40, kbId, kbRef: kbId })];
+    let offered = false;
+    const wrapped = { ...srv, handler: async (path: string, options?: any) => {
+      if (path === "/api/auth/v1/knowledge-shares/offers") {
+        if (options?.method === "POST") { offered = options.body.discoverable; return { kb: { kbId, name: kb.name, discoverable: offered } }; }
+        return { kbs: [{ kbId, name: kb.name, discoverable: offered }] };
+      }
+      return srv.handler(path, options);
+    } };
+    const { h } = await setup(wrapped);
+    h.button("新建知识库").click(); await flush();
+    h.input("kb-create-links", "https://alidocs.dingtalk.com/i/nodes/abc");
+    h.button("解析").click(); await flush(); h.button("下一步").click(); await flush();
+    h.button("创建").click(); await flush();
+    await until(() => !!body(h).querySelector(".vk-progress-sharing")?.querySelector("input"), "sharing during build");
+    const checkbox = body(h).querySelector(".vk-progress-sharing").querySelector("input");
+    expect(checkbox.checked).toBe(false);
+    checkbox.checked = true; checkbox.dispatch("change");
+    await until(() => offered, "sharing saved during build");
+    expect(writes(h).at(-1).options.body).toEqual({ kbId, discoverable: true });
+    h.dispose();
+  });
+  test("creation offers an unchecked sharing option and sends the explicit choice before upload starts", async () => {
+    const { h, s } = await setup();
+    h.button("新建知识库").click(); await flush(); h.button("上传").click(); await flush();
+    pick(h, "kb-create-files", [blob("guide.pdf", "pdf")]); await flush();
+    h.button("下一步").click(); await flush();
+    const sharing: any = h.byId("kb-create-discoverable");
+    expect(sharing.checked).toBe(false);
+    expect(text(h)).toContain("愿意共享");
+    sharing.checked = true; sharing.dispatch("change");
+    h.input("kb-create-name", "共享指南"); h.button("创建").click();
+    await until(() => s.jobs[0]?.state === "queued", "shared create");
+    expect(s.created.discoverable).toBe(true);
+    h.dispose();
+  });
   test("the header makes 新建知识库 primary and the KnowLoom source secondary, the old create stays under 高级选项", async () => {
     const { h } = await setup();
     const actions = h.page.node.querySelector(".vl-page-actions");

@@ -3804,6 +3804,23 @@ export class Registry {
     }).immediate();
   }
 
+  /** Deletion only: remove one self reference without revalidating unrelated
+   * model/skill configuration. Stale editors still conflict and history survives. */
+  detachDeletedKnowledge(agentId: string, expectedRevision: number, kbId: string): void {
+    if (!isBareKbId(kbId)) throw new Error("expected a self knowledge base");
+    this.db.transaction(() => {
+      const agent = this.getAgent(agentId);
+      if (agent === null || agent.revision !== expectedRevision) throw new RevisionConflictError(`agent ${agentId} revision conflict`);
+      if (!agent.knowloomKbs.includes(kbId)) return;
+      const remaining = agent.knowloomKbs.filter(id => id !== kbId), now = Date.now();
+      const changed = this.db.query("UPDATE agents SET knowloom_kb=?,knowloom_kbs=?,revision=revision+1,updated_at=? WHERE agent_id=? AND revision=?")
+        .run(remaining[0] ?? null, JSON.stringify(remaining), now, agentId, expectedRevision);
+      if (changed.changes !== 1) throw new RevisionConflictError(`agent ${agentId} revision conflict`);
+      this.#recordCurrentAgentRevision(agentId, now);
+      this.audit("agent.update", "agent", agentId, { source: "knowledge.delete", kbId, revision: expectedRevision + 1 });
+    }).immediate();
+  }
+
   /** Newest first, plus one extra older row (when it exists) so the caller can diff the oldest returned revision. */
   agentRevisionHistory(agentId: string, limit: number): Array<{ revision: number; createdAt: number; definition: AgentDefinition; source: string | null }> {
     const rows = this.db
@@ -5909,12 +5926,21 @@ export class Registry {
       for (const installation of this.listInstallations()) {
         const source = installation.shareSource;
         const entries = shareKnowledgeOf(source);
-        if (source === null || entries.every((entry) => shares.get(entry.shareId)?.state === "active")) continue;
-        const knowledge = entries.filter((entry) => shares.get(entry.shareId)?.state === "active");
+        if (source === null) continue;
+        const knowledge = entries.flatMap(entry => {
+          const share = shares.get(entry.shareId);
+          if (share?.state !== "active" || share.ownerAccountId !== entry.accountId) return [];
+          const kbIds = entry.kbIds.filter(id => share.kbIds.includes(id));
+          return kbIds.length ? [{ ...entry, kbIds }] : [];
+        });
+        const events = entries.flatMap(entry => {
+          const retained = knowledge.find(item => item.shareId === entry.shareId)?.kbIds ?? [];
+          return entry.kbIds.filter(id => !retained.includes(id)).map(kbId => ({
+            action: "share.withdrawn", detail: { item: knowledgeShareItem(kbId), level: "read", shareId: entry.shareId, accountId: entry.accountId, by: { kind: "system" } },
+          }));
+        });
+        if (events.length === 0) continue;
         removed += entries.length - knowledge.length;
-        const events = entries.filter((entry) => !knowledge.includes(entry)).flatMap((entry) => entry.kbIds.map((kbId) => ({
-          action: "share.withdrawn", detail: { item: knowledgeShareItem(kbId), level: "read", shareId: entry.shareId, accountId: entry.accountId, by: { kind: "system" } },
-        })));
         this.#storeShareSource(installation, { ...source, knowledge }, events, { kind: "system" });
       }
       return removed;

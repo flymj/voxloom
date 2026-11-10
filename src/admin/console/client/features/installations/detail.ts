@@ -52,6 +52,7 @@ export function buildSessionDetail(o: DetailOptions) {
   let form: ReturnType<typeof createBindingForm> | null = null;
   let knowledge: ReturnType<typeof createConversationKnowledge> | null = null;
   let policyEditor: ReturnType<typeof createRunPolicyEditor> | null = null;
+  let sharingSource: ReturnType<typeof createShareSourceSection> = null;
   let disposed = false;
   const alive = () => !disposed && o.alive();
 
@@ -79,7 +80,7 @@ export function buildSessionDetail(o: DetailOptions) {
 
   if (!item) {
     root.append(note(o.canManage ? "这个会话已被发现，但还没有绑定 Agent。绑定后，会话里的消息由所选 Agent 回复。" : "这个会话还没有绑定 Agent；由账号所有者绑定后，会话里的消息由所选 Agent 回复。"));
-    return { el: root, setConflict, isDirty: () => false, isBusy: () => false, confirmLeave: async () => true, reveal(_name: FoldName) {}, dispose() { disposed = true; root.replaceChildren(); } };
+    return { el: root, setConflict, refresh: async () => {}, isDirty: () => false, isBusy: () => false, confirmLeave: async () => true, reveal(_name: FoldName) {}, dispose() { disposed = true; root.replaceChildren(); } };
   }
   if (item.state === "unbound_retained") root.append(note(o.canManage ? "该会话已解绑：历史与知识保留，但不再接收新消息。可在下方重新绑定 Agent。" : "该会话已解绑：历史与知识保留，但不再接收新消息。"));
   if (!o.canManage) return participantSummary();
@@ -110,7 +111,7 @@ export function buildSessionDetail(o: DetailOptions) {
     const skills = o.skillGrantCount?.() ?? 0;
     row("共享 Skill", skills > 0 ? `${skills} 项授权` : "无");
     root.append(box, note("当前账号只读，无法修改绑定与会话设置。你借给群的个人能力可在「共享给群」中查看和撤回。"), button("前往共享给群", () => { if (alive()) ctx.navigate("#shares"); }, "button small"));
-    return { el: root, setConflict, isDirty: () => false, isBusy: () => false, confirmLeave: async () => true, reveal(_name: FoldName) {}, dispose() { disposed = true; root.replaceChildren(); } };
+    return { el: root, setConflict, refresh: async () => {}, isDirty: () => false, isBusy: () => false, confirmLeave: async () => true, reveal(_name: FoldName) {}, dispose() { disposed = true; root.replaceChildren(); } };
   }
 
   // --- 绑定 -----------------------------------------------------------------------------------------------------
@@ -180,8 +181,8 @@ export function buildSessionDetail(o: DetailOptions) {
   if (shareSourceApplies(item, row.conversation)) {
     const sharing = fold("sharing", "群共享", () => ({ none: "未共享", mcp: "选定 MCP 能力", mcp_shared_only: "仅共享 MCP 能力", account: "账号能力" })[sharedMode] ?? "未共享", sharedMode !== "none", () => {
       const options = { item, conversation: row.conversation, request: (path: string, init?: { method: string; body?: unknown }) => ctx.request(path, init as never), writable: o.writable, isCurrent: alive };
-      const source = createShareSourceSection({ ...options, onSaved: async () => { await o.onChanged("共享来源已保存。"); } });
-      if (source) sharing.body.append(source);
+      sharingSource = createShareSourceSection({ ...options, onSaved: async () => { await o.onChanged("共享来源已保存。"); } });
+      if (sharingSource) sharing.body.append(sharingSource.node);
       const skills = createSharedSkillsSection({ ...options, operator: o.operator });
       if (skills) sharing.body.append(skills);
     });
@@ -202,12 +203,18 @@ export function buildSessionDetail(o: DetailOptions) {
 
   return {
     el: root, setConflict,
-    isDirty: () => !!form?.form.isDirty() || !!knowledge?.isDirty() || !!policyEditor?.isDirty(),
-    isBusy: () => !!form?.form.isBusy() || !!knowledge?.isBusy() || !!policyEditor?.isBusy(),
+    refresh: async () => { await sharingSource?.refresh(); },
+    isDirty: () => !!form?.form.isDirty() || !!knowledge?.isDirty() || !!policyEditor?.isDirty() || !!sharingSource?.isDirty(),
+    isBusy: () => !!form?.form.isBusy() || !!knowledge?.isBusy() || !!policyEditor?.isBusy() || !!sharingSource?.isBusy(),
     async confirmLeave(): Promise<boolean> {
       if (form && !(await form.form.beforeLeave())) return false;
       if (knowledge && !(await knowledge.beforeLeave())) return false;
       if (policyEditor && !(await policyEditor.beforeLeave())) return false;
+      if (sharingSource?.isBusy()) return false;
+      if (sharingSource?.isDirty()) {
+        const decision = await ctx.dialogs.ask("有未保存的更改", "请选择继续编辑或放弃更改后离开。", [["stay", "继续编辑"], ["discard", "放弃并离开"]] as const, "stay");
+        return alive() && decision === "discard";
+      }
       return true;
     },
     /** Expand a fold from outside (the 编辑 row action). */

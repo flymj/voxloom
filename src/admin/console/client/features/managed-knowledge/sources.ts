@@ -1,3 +1,4 @@
+import { readCatalog } from "./catalog-read.ts";
 import type { FeatureContext } from "../types.ts";
 import { ApiError } from "../../core/errors.ts";
 import { button, el, field, input, note } from "../../ui/dom.ts";
@@ -79,7 +80,7 @@ export function createSourcesController(ctx: FeatureContext, hooks: SourcesHooks
   async function load() {
     if (!current()) return;
     epoch++; const check = guarded();
-    const [a, b] = await Promise.allSettled([ctx.request("/knowledge/sources"), ctx.request("/knowledge/visible")]);
+    const [a, b] = await Promise.allSettled([readCatalog(ctx, "/knowledge/sources", check), readCatalog(ctx, "/knowledge/visible", check)]);
     try { check(); } catch { return; }
     if (a.status === "fulfilled") {
       const parsed = parseSources(a.value);
@@ -226,6 +227,7 @@ export function createSourcesController(ctx: FeatureContext, hooks: SourcesHooks
     tested: (id: string) => tests.get(id) ?? null, testing: (id: string) => testing.has(id),
     loaded: () => loaded,
     failed: () => loaded && (sourcesFailed || visibleFailed || sources === null || catalog === null),
+    metadataFailed: () => sourcesFailed,
     stale: () => (sourcesFailed && sources !== null) || (visibleFailed && catalog !== null),
     partial: () => catalog !== null && catalog.sources.some(source => !source.available),
     isBusy: () => busy || drawerBusy, isDirty: () => panel !== null && dirty(),

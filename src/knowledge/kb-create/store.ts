@@ -37,6 +37,9 @@ export interface Omission { path: string; reason: string }
 /** One document an append job replaces. Persisted before the revoke is sent, so a resend reuses the same command. */
 export interface SupersedePlan { nodeId: string; relPath: string; documentId: string; commandId: string; expectedRevision?: number; done?: boolean }
 export interface JobCtx {
+  /** Explicit creation-time opt-in to the existing owner knowledge discovery catalog. */
+  discoverable?: boolean;
+  offerApplied?: boolean;
   kbCommand: string;
   buildCommand: string;
   kbId?: string;

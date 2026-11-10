@@ -153,7 +153,7 @@ test("exact K source-management allowlist forwards actual create, begin and chun
   const operations: Array<[string, string, string?]> = [
     ["GET", "/health"], ["GET", "/capabilities"], ["GET", "/kbs"],
     ["POST", "/kbs", JSON.stringify({ command_id: UUID, name: "Same KB name" })],
-    ["GET", `/kbs/${KB}`], ["DELETE", `/kbs/${KB}`, JSON.stringify({ command_id: UUID })], ["GET", `/kbs/${KB}/documents`], ["GET", `/kbs/${KB}/documents/${UUID}`],
+    ["GET", `/kbs/${KB}`], ["GET", `/kbs/${KB}/documents`], ["GET", `/kbs/${KB}/documents/${UUID}`],
     ["GET", `/kbs/${KB}/documents/${UUID}/history`], ["GET", `/kbs/${KB}/documents/${UUID}/originals/${UUID}`],
     ["POST", "/uploads", JSON.stringify({ kb_id: KB, command_id: UUID })], ["GET", `/uploads/${UUID}`],
     ["POST", `/uploads/${UUID}/begin`, JSON.stringify({ command_id: UUID, filename: "note.md", size_bytes: 3, sha256: "a".repeat(64) })],
@@ -632,4 +632,33 @@ test("same KB names stay tenant-local and foreign IDs are sent only to the authe
   }
   for (const suffix of [`/kbs/${KB}`, `/kbs/${KB}/documents/${UUID}`, `/kbs/${KB}/documents/${UUID}/originals/${UUID}`]) expect((await f.call(f.bob, suffix)).status).toBe(404);
   expect(f.workerCalls()).toBe(0);
+});
+
+test("managed deletion previews impact and requires current confirmation without forwarding host query", async () => {
+  const f = await fixture();
+  const token = "d".repeat(64);
+  const calls: string[] = [];
+  const deletion = {
+    preview: () => ({ agents: [{ agentId: "a", displayName: "助手", revision: 1 }], shareCount: 1, groupCount: 1, discoverable: true, token }),
+    confirm: (_owner: string, _kb: string, value: string) => { if (value !== token) throw new Error("invalid token"); calls.push("confirm"); },
+    resume: async () => undefined,
+    complete: async () => { calls.push("cleanup"); },
+  };
+  f.reply(() => Response.json({ kb_id: KB }));
+  const proxy = (suffix: string, method = "GET", body?: string) => proxyManagedKnowledgeRequest(f.request(f.alice, suffix, method, body), { auth: f.auth, origin: f.parent.origin, deletion });
+  const preview = await proxy(`/kbs/${KB}/deletion-impact`);
+  expect(preview.status).toBe(200);
+  expect(((await preview.json()) as { agents: { displayName: string }[] }).agents[0]!.displayName).toBe("助手");
+  expect(f.managedCalls).toHaveLength(0);
+  const missing = await proxy(`/kbs/${KB}`, "DELETE", JSON.stringify({ command_id: UUID }));
+  expect(missing.status).toBe(409);
+  expect(f.managedCalls).toHaveLength(0);
+  const duplicate = await proxy(`/kbs/${KB}?impact=${token}`, "DELETE", `{"command_id":"${UUID}","command_id":"${UUID}"}`);
+  expect(duplicate.status).toBe(400);
+  expect(f.managedCalls).toHaveLength(0);
+  const response = await proxy(`/kbs/${KB}?impact=${token}`, "DELETE", JSON.stringify({ command_id: UUID }));
+  expect(response.status).toBe(200);
+  expect(calls).toEqual(["confirm", "cleanup"]);
+  expect(f.managedCalls[0]?.search).toBe("");
+  expect(f.managedCalls[0]?.body).toBe(JSON.stringify({ command_id: UUID }));
 });

@@ -149,6 +149,7 @@ import { handleKnowledgeVisibleRequest, listVisibleKnowledge, queryVisibleKnowle
 import { createKnowledgeProvisionIssuer, issueKnowLoomTenantToken, revokeKnowLoomTenantToken, type KnowledgeProvisionIssuer } from "../knowledge/supervise-client.ts";
 import { KnowLoomTenantReconciler } from "../knowledge/tenant-reconciler.ts";
 import { proxyAccountRequest } from "../accounts/gateway.ts";
+import { ManagedKnowledgeDeletion } from "../knowledge/managed-deletion.ts";
 import { isManagedKnowledgePath, proxyManagedKnowledgeRequest } from "../knowledge/managed-control.ts";
 import { handleKbCreateRequest, isKbCreatePath } from "../knowledge/kb-create/http.ts";
 import { KbCreateService, type KbCreateOptions } from "../knowledge/kb-create/service.ts";
@@ -1486,8 +1487,14 @@ export async function startAdminConsole(options: {
       accountContext.grants = createGrantAdminHandler(new GrantAdminService(grantStore, registry, skillGrantLevelsAt(options.paths.root)));
       accountContext.grantShares = new GrantAccountHttp({ auth: accountContext.auth, store: grantStore, registry, origin });
       const dwsExport = personalService?.dwsExport() ?? null;
-      accountContext.kbCreate = new KbCreateService({ ...(dwsExport === null ? {} : { collector: new DwsDingTalkCollector({ runner: dwsExport }) }), ...options.kbCreate, dataRoot: options.paths.root });
+      accountContext.kbCreate = new KbCreateService({ ...(dwsExport === null ? {} : { collector: new DwsDingTalkCollector({ runner: dwsExport }) }), ...options.kbCreate, dataRoot: options.paths.root,
+        setDiscoverable: (accountId, kbId) => {
+          if (registry.accounts().getUser(accountId)?.enabled !== true) throw new Error("account_disabled");
+          registry.knowledgeOffers().set(accountId, kbId, true);
+        },
+      });
       accountContext.kbCreate.start();
+      accountContext.knowledgeDeletion = new ManagedKnowledgeDeletion({ paths: options.paths, registry, shares: knowledgeShares! });
       accountContext.knowledgeShares = new KnowledgeSharesHttp({ auth: accountContext.auth, service: knowledgeShares!, offers: knowledgeOffers!, origin });
       accountContext.agentExports = new AgentExportsHttp({ auth: accountContext.auth, service: agentExports!, origin });
       accountContext.agentExportAdmin = createAgentExportAdminHandler(agentExports!);
@@ -1992,6 +1999,7 @@ interface ConsoleAccountContext {
   capabilityShares?: CapabilityShares;
   /** Parent only: the owner API of KnowledgeShares (`/api/auth/v1/knowledge-shares*`). */
   knowledgeShares?: KnowledgeSharesHttp;
+  knowledgeDeletion?: ManagedKnowledgeDeletion;
   /** Parent only: the owner API of Agent exports (`/api/auth/v1/agent-exports*`) and the operator API (`/api/admin/v1/agent-exports*`). */
   agentExports?: AgentExportsHttp;
   agentExportAdmin?: (request: Request) => Promise<Response | null>;
@@ -2172,7 +2180,7 @@ async function handleRequest(
     if (isManagedKnowledgePath(url.pathname)) {
       if (accounts.worker) return jsonResponse(403, { code: "personal_account_required" });
       if (accounts.auth === null) return jsonResponse(401, { code: "unauthorized" });
-      return await proxyManagedKnowledgeRequest(request, { auth: accounts.auth, origin });
+      return await proxyManagedKnowledgeRequest(request, { auth: accounts.auth, origin, ...(accounts.knowledgeDeletion === undefined ? {} : { deletion: accounts.knowledgeDeletion }) });
     }
     // The one-click KB wizard shares the gateway's root-only, cookie-only contract (its own body limits, octet-stream chunks).
     if (isKbCreatePath(url.pathname)) {

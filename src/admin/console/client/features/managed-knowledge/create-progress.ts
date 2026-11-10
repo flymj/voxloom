@@ -8,6 +8,7 @@ import {
   type JobView, type Phase,
 } from "./create-model.ts";
 import { JOBS, missingFiles, pickedKey, uploadJobFiles, type PickedFile } from "./create-upload.ts";
+import { createKnowledgeOffersController } from "./offers.ts";
 
 export interface ProgressDeps {
   ctx: FeatureContext;
@@ -34,12 +35,20 @@ export function mountProgress(deps: ProgressDeps, initial: JobView): ProgressHan
   let uploading = false, uploaded = 0, uploadTotal = 0, uploadError = "", working = false, binding = false, bindError = "", shown = 0, startedFor = "";
   const names = new Map<string, string>();
   const live = () => !disposed && ctx.isCurrent() && deps.visible();
+  const offers = createKnowledgeOffersController(ctx, live, () => render());
+  let offerScope = "";
+  function loadSharing() {
+    const scope = job.kbId === null ? "" : job.kbId + ":" + String(isTerminal(job));
+    if (!scope || scope === offerScope) return;
+    offerScope = scope;
+    void offers.load();
+  }
   const guarded = () => { const scope = epoch; return () => { ctx.guard(); if (!live() || scope !== epoch) throw new DOMException("Stale progress scope", "AbortError"); }; };
   const stop = () => { if (timer !== null) clearTimeout(timer); timer = null; };
 
   function adopt(next: JobView) {
     if (next.jobId !== job.jobId) return;
-    job = next; deps.onJob(next); render(); drive();
+    job = next; deps.onJob(next); render(); loadSharing(); drive();
   }
   /** What should happen next for the job as it is now. */
   function drive() {
@@ -199,6 +208,11 @@ export function mountProgress(deps: ProgressDeps, initial: JobView): ProgressHan
     const fill = el("div", "vk-bar-fill"); fill.style.width = percent + "%"; bar.append(fill);
     const list = el("ol", "vk-phases"); list.append(...phaseRows());
     body.append(head, bar, list);
+    if (job.kbId !== null) {
+      const sharing = el("section", "vk-progress-sharing");
+      sharing.append(offers.render(job.kbId));
+      body.append(sharing);
+    }
     if (failed && job.error) {
       const line = el("p", "vk-fail", "创建失败：" + (phaseOfError(job.error.phase) ? phaseOfError(job.error.phase) + "阶段，" : "") + errorText(job.error.code)); line.setAttribute("role", "alert"); body.append(line);
     }
@@ -258,10 +272,10 @@ export function mountProgress(deps: ProgressDeps, initial: JobView): ProgressHan
     body.append(box);
   }
 
-  render(); drive();
+  render(); loadSharing(); drive();
   return {
-    isBusy: () => uploading || binding || working,
+    isBusy: () => uploading || binding || working || offers.isBusy(),
     update: adopt,
-    dispose() { disposed = true; epoch++; stop(); },
+    dispose() { disposed = true; epoch++; stop(); offers.dispose(); },
   };
 }
