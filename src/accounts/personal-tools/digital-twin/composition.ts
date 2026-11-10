@@ -439,6 +439,19 @@ export class TwinHost implements TwinHttpPort {
     if (!capture || capture.groupId !== group.id) return null;
     return this.control.digitalTwins().noticeForTask(taskId, capture, issue === "changed" ? "resource_changed" : "resource_unavailable");
   }
+  private async completeDeliveryTask(owner: string, taskId: string, acknowledge: () => Promise<void>): Promise<void> {
+    // Delivery may observe a newer terminal state than tick's earlier read,
+    // including revoked tasks still reported as unknown/cancelling. Persist the
+    // safe resource notice while its corroborating active lock still exists.
+    const capture = this.service.twinAdmissionPort(owner, this.agents).snapshot?.(taskId);
+    const group = capture?.groupId ? this.control.twinInstances().list(owner)
+      .flatMap(instance => this.control.twinInstances().listGroups(owner, instance.id))
+      .find(item => item.id === capture.groupId) : undefined;
+    const prepared = group === undefined || await this.prepareGroup(owner, group, { allowRecent: true });
+    if (this.held.has(owner)) throw Error("twin_resource_unavailable");
+    if (group && !prepared) this.noticeForTask(owner, taskId, group);
+    await acknowledge();
+  }
   private async reconfigure(owner: string): Promise<void> {
     const previous = this.owners.get(owner);
     if (previous) { try { await previous.catchup.stop(); await previous.shared?.stop(); await previous.listener.stop(); await previous.monitor?.stop(); previous.stopRetention(); await previous.delivery.drain(); await previous.consumer.drain(); await Promise.all([...previous.instances.values()].map(c=>c.drain())); this.owners.delete(owner); } catch(error) { this.held.add(owner); throw error; } }
@@ -461,7 +474,7 @@ export class TwinHost implements TwinHttpPort {
     const delivery = new TwinDelivery(store, {
       recoverActive:()=>[...consumer.recoverActive(),...activeInstances()],
       result:taskId=>activeInstances().some(a=>a.taskId===taskId)?admission.result(taskId):consumer.result(taskId),
-      complete:async (conversationId,taskId,status)=>{const id=[...consumers.keys()].find(id=>queue.active(owner,id).some(a=>a.taskId===taskId));if(id){await consumers.get(id)!.complete(taskId);return;}await consumer.complete(conversationId,taskId,status);},
+      complete:async (conversationId,taskId,status)=>this.completeDeliveryTask(owner,taskId,async()=>{const id=[...consumers.keys()].find(id=>queue.active(owner,id).some(a=>a.taskId===taskId));if(id){await consumers.get(id)!.complete(taskId);return;}await consumer.complete(conversationId,taskId,status);}),
     }, deliveryAuthorityFromAdmission(admission), permits => {
       const text = new ManagedTwinDwsPort(this.control, this.managed, permits);
       const cards = this.cards;
