@@ -66,7 +66,9 @@ test('source build and embedded materialization produce byte-identical refs', as
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'plugin-build-')));
     try {
         // Exercise the publishing entrypoint in its own process, as deployment does.
-        const build = Bun.spawnSync([process.execPath, new URL('../scripts/build-plugin-packages.ts', import.meta.url).pathname,
+        // Plugin identities include compiled bytes. Release validation may use
+        // a different Bun for the application than the pinned plugin publisher.
+        const build = Bun.spawnSync([process.env.VOXLOOM_TEST_PLUGIN_BUILD_BUN ?? process.execPath, new URL('../scripts/build-plugin-packages.ts', import.meta.url).pathname,
             new URL('../plugins', import.meta.url).pathname, join(root, 'built')]);
         expect(build.exitCode).toBe(0);
         expect(JSON.parse(build.stdout.toString())).toEqual(await builtins.materializeBuiltinPlugins(root));
