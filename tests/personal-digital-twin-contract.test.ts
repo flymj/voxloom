@@ -19,8 +19,11 @@ import { createDwsProviderRuntime } from "../src/accounts/personal-tools/provide
 import { createNativeCliHost } from "../src/accounts/personal-tools/native-cli-host.ts";
 import { pluginRunScope } from "./helpers/plugin-run.ts";
 
-test.each(["normal", "revoked", "live-revoke", "startup-drain", "unsupported", "transient-stop"] as const)("managed verifier and recovery: %s", async mode => {
-  const supported=mode!=="unsupported";
+test.each(["normal", "v1.0.67", "v1.0.67-wrong-commit", "v1.0.67-bad-schema", "revoked", "live-revoke", "startup-drain", "unsupported", "transient-stop"] as const)("managed verifier and recovery: %s", async mode => {
+  const newer=mode.startsWith("v1.0.67");
+  const supported=mode!=="unsupported" && mode!=="v1.0.67-wrong-commit" && mode!=="v1.0.67-bad-schema";
+  const version=newer ? "v1.0.67" : "v1.0.62";
+  const commit=mode==="unsupported" ? "0000000" : mode==="v1.0.67-wrong-commit" ? "70323e1" : newer ? "63a7c4906c7dee10750011ea309b9eb78abb7eb0" : "70323e1";
   const root=realpathSync(mkdtempSync(join(tmpdir(),"twin-contract-"))), binary=join(root,"dws");
   const fields={type:{type:"string"},conversation_id:{type:"string",format:"open_conversation_id"},message_id:{type:"string",format:"open_message_id"},sender_open_dingtalk_id:{type:"string",format:"open_dingtalk_id"},content:{type:"string"}};
   const event=(key:string,rule:string,required:string[])=>JSON.stringify({event_key:key,rule_type:rule,required_params:required,schema:{type:"object",properties:fields}});
@@ -34,11 +37,16 @@ test.each(["normal", "revoked", "live-revoke", "startup-drain", "unsupported", "
     .replace("subscribe_id=mention' >&2",`subscribe_id=mention' >&2; echo '${line("user_im_message_receive_at","go","other")}'`)
     .replace("echo '[event] ready event_key=user_im_message_receive_group bus_pid=1 subscribe_id=group' >&2",`if [ -f "$HOME/missing" ]; then echo '[event] ready event_count=1 bus_pid=1' >&2; else echo '[event] ready event_key=user_im_message_receive_group bus_pid=1 subscribe_id=group' >&2; fi`)
     .replace("*) exit 8 ;; esac",`*' chat +messages-reply --group room --message-id go --content hello --idempotency-key key --yes') echo '{"contractVersion":"im.message-reply.v1","conversationId":"room","referencedMessage":{"messageId":"go","senderOpenDingTalkId":"other"},"idempotencyKey":"key","deliveryStatus":"accepted","deliveryStatusKnown":true}' ;;\n*' chat +messages-reply --group room --message-id go --content hello --idempotency-key '* ) while [ "$#" -gt 0 ]; do if [ "$1" = "--idempotency-key" ]; then shift; key="$1"; break; fi; shift; done; printf '{"contractVersion":"im.message-reply.v1","conversationId":"room","referencedMessage":{"messageId":"go","senderOpenDingTalkId":"other"},"idempotencyKey":"%s","deliveryStatus":"accepted","deliveryStatusKnown":true,"messageId":"out-id"}' "$key" ;;\n*' chat thread get') echo '{"success":true}' ;;\n*) exit 8 ;; esac`);
-  writeFileSync(binary,scriptWithEvents); chmodSync(binary,0o700);
+  const scriptForVersion=scriptWithEvents.replace(
+    "*' version') printf 'Version: v1.0.62\\nCommit: "+(supported?"70323e1":"0000000"),
+    "*' version') printf 'Version: "+version+"\\nCommit: "+commit,
+  );
+  const fixture=mode==="v1.0.67-bad-schema" ? scriptForVersion.replace('"page-limit":{"type":"integer"}','"page-limit":{"type":"string"}') : scriptForVersion;
+  writeFileSync(binary,fixture); chmodSync(binary,0o700);
   const store=PersonalControlStore.open(root,{isUserEnabled:()=>true}), user="11111111-1111-4111-8111-111111111111";
   const managed=createManagedDwsContractHost(store);
   try {
-    bootstrapBuiltinPlugins(store,{VOXLOOM_DWS_BINARY:binary,VOXLOOM_DWS_SHA256:createHash("sha256").update(scriptWithEvents).digest("hex")});
+    bootstrapBuiltinPlugins(store,{VOXLOOM_DWS_BINARY:binary,VOXLOOM_DWS_SHA256:createHash("sha256").update(fixture).digest("hex")});
     store.installations().setInstalled(user,"dws",{installed:true,expectedRevision:0,idempotencyKey:randomUUID()});
     const auth=store.claimProvider(user,"dws","auth"), {generation}=store.beginCandidate(auth,"login");
     store.activateCandidate(auth,"login",generation,{subjectId:"person",organizationId:"org",displayName:"Alice"},[{id:"dws",ready:true,reason:null}]); store.releaseClaim(auth);
@@ -56,7 +64,8 @@ test.each(["normal", "revoked", "live-revoke", "startup-drain", "unsupported", "
       expect(returnedBeforeClose).toBe(false);expect(existsSync(join(dirs.home,"probeclosed"))).toBe(true);
       const claim=store.claimProvider(user,"dws","operation");store.releaseClaim(claim);return;
     }
-    expect(await managed.probe(identity,new AbortController().signal)).toBe(supported);
+    const result=await managed.probeDetailed(identity,new AbortController().signal);
+    expect(result).toEqual(supported?{ok:true}:{ok:false,failure:mode==="v1.0.67-bad-schema"?"twin_probe_schema_mismatch":"twin_probe_version_mismatch"});
     const claim=store.claimTwinSearch(user,generation,"test"), capture=store.claimPluginResources(claim)!;
     try {
       const promise=managed.host.prepare({userId:user,pluginId:"dws",generation,claim,selection:capture.selection,config:{...capture.config},identity:{subjectId:"person",organizationId:"org",displayName:"Alice"},purpose:"twin_search",signal:new AbortController().signal,deadline:Date.now()+5000,argv:["chat","+chat-search","--query","test","--page-all","--page-limit","10","-f","json"]});
@@ -78,6 +87,7 @@ test.each(["normal", "revoked", "live-revoke", "startup-drain", "unsupported", "
       const selectionClaim=store.claimTwinSelf(user,generation), selection=store.claimPluginResources(selectionClaim)!.selection;store.releaseClaim(selectionClaim);
       expect(managed.selfMatchesSelection(identity,selection,"D-person")).toBe(true);
       expect(managed.selfMatchesSelection(identity,{...selection,dependencyBindingRef:null},"D-person")).toBe(false);
+      if(mode==="v1.0.67")return;
       if(mode==="live-revoke") {
         const current=store.digitalTwins().listGroups(user).find(item=>item.id===group!.id)!;
         const captured={version:2 as const,twinId:store.digitalTwins().legacyDefaultId(user)!,identity,conversationId:"room",triggerMessageId:"go",senderId:"other",groupId:current.id,configRevision:2,groupRevision:current.revision,replyMode:current.replyMode,agentId:"agent",agentRevision:1,scopeFingerprint:current.shareScope.fingerprint};

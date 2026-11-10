@@ -51,7 +51,7 @@ export function parseDwsSubscriptionError(stderr:string,now:number):Extract<Twin
   return {type:"error",reason,...(hold?{retryable:false}:typeof value.retryable==="boolean"?{retryable:value.retryable}:{}),...(delay===undefined?{}:{retryAfterMs:delay})};
 }
 
-/** Fixed 70323e1 public shortcut projection; callers must first verify the managed contract. */
+/** Public shortcut projection; callers must first verify the managed contract. */
 export function parseDwsGroupSearch(stdout: string, returncode: number): {candidates:TwinGroupCandidate[];complete:boolean} {
   if(typeof stdout!=="string" || Buffer.byteLength(stdout)>1_048_576 || !Number.isSafeInteger(returncode)) throw Error("dws_search_unsupported");
   let value: unknown; try { value=JSON.parse(stdout); } catch { throw Error("dws_search_unsupported"); }

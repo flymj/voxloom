@@ -17,6 +17,23 @@ test('knowledge sharing preserves separate self and explicit platform bindings w
 const base='/api/auth/v1/personal-digital-twins';
 const id='aaaaaaaa-1111-4111-8111-111111111111',other='bbbbbbbb-2222-4222-8222-222222222222';
 const instance=(extra:Record<string,unknown>={})=>({id,name:'工作助手',agentId:'agent-a',enabled:false,revision:7,defaultAliases:['work'],archivedAt:null,bindingCount:2,state:null,observer:{organizationId:'org',subjectId:'self',generation:1},...extra});
+test('an empty instance exposes group search beside a separate settings card',async()=>{
+ const h=await featureHarness('./features/personal-account/twin-instances.ts','createDigitalTwinsPage',async(path,options)=>{
+  if(path.endsWith('/config'))return instance({bindingCount:0});
+  if(path.endsWith('/status'))return{state:'stopped',reason:null,coverage:null,history:[],resourceIssues:[],transportScope:'account'};
+  if(path.endsWith('/group-search'))return{candidates:[{id:other,name:'Kafe',hint:'group',expiresAt:9999999999999}],complete:true};
+  return[];
+ },false,[{twinId:id}]);
+ await h.page.refresh();
+ expect(h.page.node.querySelector('.twin-detail-settings')?.querySelector('#twin-instance-name')).toBeTruthy();
+ expect(h.page.node.querySelector('.twin-toolbar')?.querySelector('input')).toBeNull();
+ expect(h.page.node.querySelector('#twin-group-filter')).toBeNull();
+ expect(h.page.node.querySelector('.twin-add-group')?.open).toBe(true);
+ h.input('twin-search','Kafe');h.button('搜索群').click();await flush();
+ expect(h.byId('twin-candidate-'+other).checked).toBe(false);
+ expect(h.calls.filter(c=>c.options?.method).map(c=>c.path)).toEqual([base+'/'+id+'/group-search']);
+ h.dispose();
+});
 test('instance list reads real scoped API and legacy entry resolves persisted default instead of first item',async()=>{
  const handler=async(path:string)=>{if(path===base)return{instances:[instance({id:other,name:'另一个分身'}),instance()],legacyDefaultId:id};if(path==='/api/auth/v1/agents')return[];throw Error(path);};
  const h=await featureHarness('./features/personal-account/twin-instances.ts','createDigitalTwinsPage',handler);await h.page.refresh();await flush();expect(h.page.node.textContent).toContain('工作助手');expect(h.page.node.textContent).toContain('共享监听 · 未读取');expect(h.calls.every(c=>!c.path.startsWith('/api/auth/v1/personal-digital-twin/'))).toBe(true);h.dispose();

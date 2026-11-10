@@ -49,7 +49,7 @@ function telemetryOf(value: unknown): Telemetry {
 
 export function createDigitalTwin(ctx: FeatureContext,twinId?:string,initialTab?:string): FeaturePage {
   const base=twinId?twinInstancesBase+"/"+uuid(twinId):legacyBase;
-  const node = el("section", "page digital-twin-page"), body = el("div"), message = status();
+  const node = el("section", twinId ? "page digital-twin-page twin-instance-detail" : "page digital-twin-page"), body = el("div"), message = status();
   node.id = "personal-digital-twin"; node.append(message, body);
   const owner = ctx.session.user?.userId;
   let disposed = false, busy = false, epoch = 0, config: Config | null = null, groups: Group[] = [], drafts: Draft[] = [], candidates: Candidate[] = [], complete = true, searched = false, queryText = "", searchError = "";
@@ -63,7 +63,7 @@ export function createDigitalTwin(ctx: FeatureContext,twinId?:string,initialTab?
   const setupHost = el("div"); node.append(setupHost);
   const setup = createContextualEditorHost({...ctx,isCurrent:current},setupHost);
   const requestedTab = twinId && (initialTab === "telemetry" || initialTab === "sharing" || initialTab === "history") ? initialTab : "runtime";
-  let configDraft: Config | null = null, configDirty=false, expandedGroup:string|null=null, searchOpen=false, groupFilter="", activeTab:"runtime"|"telemetry"|"sharing"|"history"=requestedTab;
+  let configDraft: Config | null = null, configDirty=false, expandedGroup:string|null=null, searchOpen:boolean|undefined, advancedOpen=false, groupFilter="", activeTab:"runtime"|"telemetry"|"sharing"|"history"=requestedTab;
   const groupDrafts=new Map<string,GroupDraft>();
   let saveConflict:{configRevision:number;groups:Map<string,number>}|null=null;
   function noteRealEdit(){if(!saveConflict)return;if(configDraft)configDraft.revision=saveConflict.configRevision;for(const [id,revision] of saveConflict.groups){const draft=groupDrafts.get(id);if(draft)draft.revision=revision;}saveConflict=null;}
@@ -142,8 +142,8 @@ export function createDigitalTwin(ctx: FeatureContext,twinId?:string,initialTab?
   }
   function render() {
     scrub(body); body.replaceChildren(); if (!current()) return;
-    const overview=el("header","twin-toolbar"),workspace=el("div","twin-workbench"),sidebar=el("aside","twin-sidebar"),groupSection=el("main","twin-editor"),runtime=el("aside","twin-runtime");
-    body.append(overview,workspace);workspace.append(sidebar,groupSection,runtime);overview.append(el("h1","",config?.name??"数字分身"));if(twinId)overview.append(button("分身列表",()=>{if(current()&&!busy)ctx.navigate("#digital-twins");}));
+    const overview=el("header","twin-toolbar"),workspace=el("div",twinId&&!groups.length?"twin-workbench twin-workbench-empty":"twin-workbench"),sidebar=el("aside","twin-sidebar"),groupSection=el("main","twin-editor"),runtime=el("aside","twin-runtime");
+    body.append(overview);workspace.append(sidebar,groupSection,runtime);overview.append(el("h1","",config?.name??"数字分身"));if(twinId)overview.append(button("分身列表",()=>{if(current()&&!busy)ctx.navigate("#digital-twins");}));
     const diagnostics=el("details","twin-diagnostics");diagnostics.append(el("summary","","诊断与覆盖范围"));
     runtime.append(el("h2","","运行状态"));
     function metric(label:string,value:string){const line=el("div","twin-metric");line.append(el("span","",label),el("strong","",value));runtime.append(line);}
@@ -163,17 +163,57 @@ export function createDigitalTwin(ctx: FeatureContext,twinId?:string,initialTab?
     const picker=select("twin-agent",[["","请选择 Agent"],...agents.map(agent=>[agent.id,agent.name] as const)],currentConfig.agentId);
     picker.addEventListener("change",()=>{noteRealEdit();configDraft={...(configDraft??currentConfig),agentId:picker.value};configDirty=true;render();});
     const enabled=check("twin-enabled","启用分身",currentConfig.enabled,yes=>{noteRealEdit();configDraft={...(configDraft??currentConfig),enabled:yes};configDirty=true;});
-    const basic=el("div","twin-basic"),agentActions=el("div","twin-actions");
-    agentActions.append(button("编辑 Agent",()=>{if(picker.value)void openSetup("agent",picker.value);}),button("创建 Agent",()=>void openSetup("agent")),button("钉钉连接",()=>void openSetup("dws")));
-    basic.append(field("默认 Agent",picker),enabled,button("保存分身",()=>void action(saveConfig)));
-    if(twinId){const additional=el("textarea","twin-additional-instructions") as HTMLTextAreaElement;additional.id="twin-additional-instructions";additional.maxLength=4000;additional.value=currentConfig.additionalInstructions??"";additional.placeholder=twinCopy.additionalPlaceholder;additional.setAttribute("aria-label",twinCopy.additionalInstructions);additional.addEventListener("input",()=>{noteRealEdit();configDraft={...(configDraft??currentConfig),additionalInstructions:additional.value};configDirty=true;});basic.append(field(twinCopy.additionalInstructions,additional),note(twinCopy.additionalHelp));const unified=button(twinCopy.saveAll,()=>void action(saveAll,"result"),"button primary");basic.append(unified,note(twinCopy.saveScope));}
-    if(configDirty){basic.append(button("放弃分身草稿",()=>void discardConfig()));if(config&&config.revision!==currentConfig.revision)basic.append(note("分身配置已更新。你的未保存修改已保留，仍使用原版本进行 CAS 校验。"));}
-    if(twinId){const name=input("twin-instance-name",currentConfig.name??""),aliases=input("twin-instance-aliases",currentConfig.defaultAliases?.join(", ")??"");name.addEventListener("input",()=>{noteRealEdit();configDraft={...(configDraft??currentConfig),name:name.value};configDirty=true;});aliases.addEventListener("input",()=>{noteRealEdit();configDraft={...(configDraft??currentConfig),defaultAliases:aliases.value.split(/[,\s]+/u).filter(Boolean)};configDirty=true;});const settings=el("div","twin-instance-settings");settings.append(field("分身名称",name),field("默认触发名（可选）",aliases),help("名称与触发名","分身名称可用中文。默认触发名可留空，留空时只响应真实 @；填写时每个 1–32 位，可用任何语言的文字（含中文）、数字、下划线或连字符（不含 @，避免单字或常见前缀名），逗号分隔，最多8个。群可继承或覆盖。"));overview.append(settings);if(config?.archivedAt!=null)overview.append(note("此分身已归档，配置只读。"));}
-    overview.append(basic);if(twinId)overview.append(renderTwinKnowledgeEditor({selection:currentConfig.knowledge??{mode:"inherit"},context:knowledgeContext,contextAgentId:knowledgeContextAgentId,draftAgentId:currentConfig.agentId,disabled:busy||config?.archivedAt!=null,onChange:selection=>{noteRealEdit();configDraft={...(configDraft??currentConfig),knowledge:cloneTwinKnowledge(selection)};configDirty=true;render();}}));overview.append(agentActions,el("span","twin-connection-status",connection));runtime.append(button("刷新状态",()=>void refresh()));
-    sidebar.append(el("h2","","会话群"));const localFilter=input("twin-group-filter",groupFilter);localFilter.placeholder="筛选已选群";localFilter.setAttribute("aria-label","筛选已选群");localFilter.addEventListener("input",()=>{groupFilter=localFilter.value;for(const item of sidebar.querySelectorAll(".twin-group-choice"))(item as HTMLElement).hidden=!(item.textContent??"").toLocaleLowerCase().includes(groupFilter.toLocaleLowerCase());});sidebar.append(localFilter);
-    const groupList=el("nav","twin-group-list");groupList.setAttribute("aria-label","已选会话群");sidebar.append(groupList);
+    const agentActions=el("div","twin-actions");
+    agentActions.append(button("编辑 Agent",()=>{if(picker.value)void openSetup("agent",picker.value);}),button("创建 Agent",()=>void openSetup("agent")));
+    const dwsSettings=button("钉钉连接",()=>void openSetup("dws"));
+    const saveTwin=button("保存分身",()=>void action(saveConfig));
+    const discard=button("放弃分身草稿",()=>void discardConfig());
+    if(twinId){
+      const headerActions=el("div","twin-detail-save");
+      if(configDirty)headerActions.append(discard);
+      const saveAllButton=button(twinCopy.saveAll,()=>void action(saveAll,"result"),"button primary");
+      saveTwin.title="保存分身设置和知识库";
+      saveAllButton.title=twinCopy.saveScope;
+      headerActions.append(saveTwin,saveAllButton);
+      overview.append(headerActions);
+
+      const settings=el("section","twin-detail-settings"), fields=el("div","twin-detail-fields"), tools=el("div","twin-detail-tools");
+      const name=input("twin-instance-name",currentConfig.name??""),aliases=input("twin-instance-aliases",currentConfig.defaultAliases?.join(", ")??"");
+      name.addEventListener("input",()=>{noteRealEdit();configDraft={...(configDraft??currentConfig),name:name.value};configDirty=true;});
+      aliases.addEventListener("input",()=>{noteRealEdit();configDraft={...(configDraft??currentConfig),defaultAliases:aliases.value.split(/[,\s]+/u).filter(Boolean)};configDirty=true;});
+      fields.append(field("分身名称",name),field("默认 Agent",picker),field("默认触发名（可选）",aliases,"留空时只响应真实 @。多个名称用逗号分隔，最多 8 个。"));
+      tools.append(enabled,agentActions);
+      settings.append(el("h2","","分身设置"),fields,tools);
+
+      const advanced=el("details","twin-detail-advanced"), advancedFields=el("div","twin-detail-advanced-fields");
+      advanced.open=advancedOpen;
+      advanced.addEventListener("toggle",()=>{if(advanced.isConnected)advancedOpen=advanced.open;});
+      const additional=el("textarea","twin-additional-instructions") as HTMLTextAreaElement;
+      additional.id="twin-additional-instructions";
+      additional.maxLength=4000;
+      additional.value=currentConfig.additionalInstructions??"";
+      additional.placeholder=twinCopy.additionalPlaceholder;
+      additional.addEventListener("input",()=>{noteRealEdit();configDraft={...(configDraft??currentConfig),additionalInstructions:additional.value};configDirty=true;});
+      advancedFields.append(field(twinCopy.additionalInstructions,additional,twinCopy.additionalHelp),renderTwinKnowledgeEditor({selection:currentConfig.knowledge??{mode:"inherit"},context:knowledgeContext,contextAgentId:knowledgeContextAgentId,draftAgentId:currentConfig.agentId,disabled:busy||config?.archivedAt!=null,onChange:selection=>{noteRealEdit();configDraft={...(configDraft??currentConfig),knowledge:cloneTwinKnowledge(selection)};configDirty=true;render();}}));
+      advanced.append(el("summary","","追加指令与知识库"),advancedFields);
+      settings.append(advanced);
+      if(config?.archivedAt!=null)settings.append(note("此分身已归档，配置只读。"));
+      if(configDirty&&config&&config.revision!==currentConfig.revision)settings.append(note("分身配置已更新。草稿已保留，请核对最新配置。"));
+      body.append(settings);
+      runtime.append(dwsSettings);
+    }else{
+      const basic=el("div","twin-basic");
+      basic.append(field("默认 Agent",picker),enabled,saveTwin);
+      if(configDirty)basic.append(discard);
+      agentActions.append(dwsSettings);
+      overview.append(basic,agentActions,el("span","twin-connection-status",connection));
+    }
+    body.append(workspace);
+    runtime.append(button("刷新状态",()=>void refresh()));
+    sidebar.append(el("h2","","会话群"));const localFilter=input("twin-group-filter",groupFilter);localFilter.placeholder="筛选已选群";localFilter.setAttribute("aria-label","筛选已选群");localFilter.addEventListener("input",()=>{groupFilter=localFilter.value;for(const item of sidebar.querySelectorAll(".twin-group-choice"))(item as HTMLElement).hidden=!(item.textContent??"").toLocaleLowerCase().includes(groupFilter.toLocaleLowerCase());});
+    const groupList=el("nav","twin-group-list");groupList.setAttribute("aria-label","已选会话群");if(!twinId||groups.length)sidebar.append(localFilter,groupList);
     for(const group of groups){const choice=button("",()=>{if(!current()||busy||setup.isOpen())return;expandedGroup=group.id;render();},"twin-group-choice");choice.id="twin-select-"+group.id;choice.setAttribute("aria-pressed",String(expandedGroup===group.id));choice.append(el("strong","",group.name),el("span","",(group.enabled?"已启用":"未启用")+(groupDirty(group)?" · 未保存":"")));choice.hidden=!group.name.toLocaleLowerCase().includes(groupFilter.toLocaleLowerCase());groupList.append(choice);}
-    const searchBox=el("details","twin-add-group");searchBox.open=searchOpen;searchBox.addEventListener("toggle",()=>{if(searchBox.isConnected)searchOpen=searchBox.open;});searchBox.append(el("summary","","添加会话群"));sidebar.append(searchBox);
+    const searchBox=el("details","twin-add-group");searchBox.open=searchOpen??(!!twinId&&!groups.length);searchBox.addEventListener("toggle",()=>{if(searchBox.isConnected)searchOpen=searchBox.open;});searchBox.append(el("summary","","添加会话群"));sidebar.append(searchBox);
     const selected=groups.find(g=>g.id===expandedGroup),editorHeading=el("div","twin-editor-heading");editorHeading.append(el("h2","",selected?.name??"会话配置"),el("span","",selected?"配置版本 v"+selected.revision:"请选择或添加会话群"));groupSection.append(editorHeading);
     const tabs=el("div","twin-tabs");tabs.setAttribute("role","tablist");tabs.setAttribute("aria-label","会话配置");groupSection.append(tabs);
     const tabDefs: ReadonlyArray<readonly ["runtime"|"telemetry"|"sharing"|"history",string]> = twinId ? [["runtime","运行配置"],["telemetry","遥测"],["sharing","共享能力"],["history","日志与诊断"]] : [["runtime","运行配置"],["sharing","共享能力"],["history","日志与诊断"]];
@@ -199,7 +239,12 @@ export function createDigitalTwin(ctx: FeatureContext,twinId?:string,initialTab?
         searchBox.append(button("添加所选群", () => void action(async () => { if (!chosen.size) throw Error("select groups"); await ctx.request(base + "/groups", { method: "POST", body: { candidateIds: [...chosen] } }); chosen.clear(); candidates = []; complete = true; searched = false; await read(); })));
       }
     }
-    if(!groups.length&&activeTab!=="history"&&activeTab!=="telemetry")content.append(note("尚未添加群。保存分身配置后搜索并选择需要启用的群。"));
+    if(!groups.length&&activeTab!=="history"&&activeTab!=="telemetry"){
+      const empty=el("div","twin-group-empty");
+      empty.append(el("h3","","还没有会话群"),note(config?"按群名称搜索，再选择要添加的会话群。":"先保存分身配置，再搜索会话群。"));
+      if(twinId&&config)empty.append(button("前往群搜索",()=>{searchOpen=true;searchBox.open=true;searchBox.querySelector<HTMLInputElement>("#twin-search")?.focus();}));
+      content.append(empty);
+    }
     if(activeTab==="telemetry"){
       const section=el("section","twin-telemetry"),head=el("div","twin-telemetry-head");
       head.append(el("p","","统计来自持久化回执；消息流只显示每个群保留窗口内的最近消息。"),button(telemetry?"刷新遥测":"读取遥测",()=>void loadTelemetry()));

@@ -124,6 +124,34 @@
 .digital-twin-page .twin-basic .field-label { white-space: nowrap; margin: 0; }
 .digital-twin-page .twin-basic select { width: 185px; min-height: 30px; padding: 4px 8px; }
 .digital-twin-page .twin-connection-status { margin-left: auto; color: var(--success); font-size: 11px; white-space: nowrap; }
+.digital-twin-page.twin-instance-detail .twin-toolbar { gap: 10px; margin-bottom: 12px; }
+.twin-instance-detail .twin-toolbar > h1 { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.twin-instance-detail .twin-detail-save,
+.twin-instance-detail .twin-detail-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.twin-instance-detail .twin-detail-save { margin-left: auto; }
+.twin-instance-detail .twin-detail-settings { display: grid; gap: 12px; margin-bottom: 14px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+.twin-instance-detail .twin-detail-fields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px 18px; max-width: 1050px; }
+.twin-instance-detail .twin-detail-fields > .field,
+.twin-instance-detail .twin-detail-advanced-fields > .field { min-width: 0; margin: 0; }
+.twin-instance-detail .twin-detail-fields :is(input, select),
+.twin-instance-detail .twin-add-group input:not([type=checkbox]) { width: 100%; min-width: 0; }
+.twin-instance-detail .twin-detail-tools { gap: 14px; }
+.twin-instance-detail .twin-detail-advanced { border-top: 1px solid var(--line); padding-top: 10px; }
+.twin-instance-detail .twin-detail-advanced > summary { width: fit-content; color: var(--ink); font-size: 12px; font-weight: 600; }
+.twin-instance-detail .twin-detail-advanced-fields { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 16px; margin-top: 12px; }
+.twin-instance-detail .twin-additional-instructions { width: 100%; min-height: 96px; resize: vertical; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--ink); font: 12px/1.6 var(--body); }
+.digital-twin-page.twin-instance-detail .twin-workbench { width: 100%; max-width: 100%; }
+.twin-instance-detail .twin-workbench-empty { align-items: start; }
+.twin-instance-detail .twin-workbench-empty .twin-add-group { border-top: 0; padding-top: 0; max-height: none; }
+.twin-instance-detail .twin-group-empty { display: grid; justify-items: start; align-content: center; gap: 8px; min-height: 140px; padding: 16px; background: var(--canvas); border-radius: 6px; }
+.twin-instance-detail .twin-group-empty h3 { margin: 0; font-size: 14px; }
+.twin-instance-detail .twin-tabs { flex-wrap: wrap; }
+@media (max-width: 720px) {
+  .twin-instance-detail .twin-detail-fields,
+  .twin-instance-detail .twin-detail-advanced-fields { grid-template-columns: minmax(0, 1fr); }
+  .twin-instance-detail .twin-detail-save { width: 100%; margin-left: 0; }
+  .twin-instance-detail .twin-workbench-empty .twin-sidebar { max-height: none; }
+}
 .digital-twin-page button { font-size: 12px; }
 .digital-twin-page .twin-workbench { display: grid; grid-template-columns: 200px minmax(0,1fr) 210px; gap: 12px; flex: 1 1 auto; min-height: 0; height: auto; }
 .digital-twin-page .twin-sidebar, .digital-twin-page .twin-editor, .digital-twin-page .twin-runtime { min-width: 0; min-height: 0; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
