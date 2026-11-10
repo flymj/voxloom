@@ -76,7 +76,7 @@ function snapshot(file: string) {
   } finally { db.close(); }
 }
 
-linux('real kernel maintenance performs readonly prepare then exact three revocations, post-fence backup and schema37 migration', () => {
+linux('real kernel maintenance performs readonly prepare then exact three revocations, post-fence backup and schema38 migration', () => {
   const f = fixture();
   expect(statSync(f.root).mode & 0o777).toBe(0o700);
   expect(statSync(f.file).uid).toBe(process.getuid!());
@@ -91,7 +91,7 @@ linux('real kernel maintenance performs readonly prepare then exact three revoca
   if (result.action !== 'migrated') throw Error('fixture_migrated_expected');
   expect(hash(result.backup.path)).toBe(result.backup.sha256);
   expect(statSync(result.backup.path).mode & 0o777).toBe(0o600);
-  for (const [file, version] of [[result.backup.path, 35], [f.file, 37]] as const) {
+  for (const [file, version] of [[result.backup.path, 35], [f.file, 38]] as const) {
     const state = snapshot(file);
     expect(state.version).toEqual({user_version: version});
     expect(state.revoked).toEqual({n: 3});
