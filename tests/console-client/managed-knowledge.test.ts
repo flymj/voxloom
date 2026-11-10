@@ -636,7 +636,7 @@ test("an empty library offers the DingTalk wizard", async () => {
 test("an empty knowledge base can be deleted only after explicit confirmation", async () => {
   const h = await setup(); await h.page.refresh(); await choose(h);
   const text = pane(h).textContent;
-  expect(text).toContain("从钉钉文档新建知识库"); expect(text).toContain("仅空知识库可删除");
+  expect(text).toContain("从钉钉文档新建知识库"); expect(text).toContain("知识库为空；删除后无法恢复");
   h.button("删除知识库").click(); await flush();
   expect(writes(h).filter(c => c.options?.method === "DELETE")).toHaveLength(0);
   h.button("确认操作").click(); await flush();

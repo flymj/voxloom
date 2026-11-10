@@ -614,7 +614,7 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext, options
   }
   function deleteSection(row: LibraryRow): HTMLElement {
     const box = el("section", "vk-danger"), ready = canDelete();
-    box.append(el("h3", "", "删除知识库"), note(isEmptyKb() ? "仅空知识库可删除；删除后无法恢复。" : "该知识库已有文档、版本或构建记录；删除会一并清理这些内容且无法恢复。"));
+    box.append(el("h3", "", "删除知识库"), note(isEmptyKb() ? "知识库为空；删除后无法恢复。" : "该知识库已有文档、版本或构建记录；删除会一并清理这些内容且无法恢复。"));
     if (!has("kb.delete")) box.append(note("当前服务端版本尚未提供删除能力，请先升级服务。"));
     box.append(action("删除知识库", () => { void removeKb(row); }, locked() || !ready, "kb.delete"));
     return box;
