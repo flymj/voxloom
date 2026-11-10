@@ -1,10 +1,8 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { addLogSink, log, rateLimited, resetLoggerForTest, setLogWriterForTest } from "../src/observability/logger.ts";
-import { installProcessLogMirror, processLogFile } from "../src/observability/process-log.ts";
-import { CredentialStore, installRedactingConsole } from "../src/secrets/credential-store.ts";
 
 let lines: string[] = [];
 let restore: () => void = () => {};
@@ -56,18 +54,14 @@ test("secret shapes and labelled values never reach the output", () => {
 
 test("stored credential values (MCP bearer, oauth refresh, secret headers) are redacted by the root console; the mirror writes logger lines to logs/voxloom.log", () => {
   const root = mkdtempSync(join(tmpdir(), "logger-")); roots.push(root);
-  const store = CredentialStore.open(join(root, "credentials.json"));
-  store.putMcpCredential("srv", { kind: "bearer", accessToken: "mcp-bearer-SECRET-0001", headers: { "X-Key": "header-SECRET-0002" } });
-  store.putMcpCredential("oauth", { kind: "oauth", accessToken: "oauth-access-SECRET-0003", refreshToken: "oauth-refresh-SECRET-0004" });
-  const secrets = store.secretValues();
+  const child = Bun.spawnSync([process.execPath, join(import.meta.dir, "fixtures", "observability-credential-mirror.ts"), root], {
+    env: { ...process.env }, stdout: "pipe", stderr: "pipe", timeout: 10_000,
+  });
+  expect(child.exitCode, child.stderr.toString()).toBe(0);
+  const { secrets, lines: childLines, file } = JSON.parse(child.stdout.toString()) as { secrets: string[]; lines: string[]; file: string };
   for (const value of ["mcp-bearer-SECRET-0001", "header-SECRET-0002", "oauth-access-SECRET-0003", "oauth-refresh-SECRET-0004"]) expect(secrets).toContain(value);
-  installRedactingConsole(secrets);
-  const uninstall = installProcessLogMirror(root);
-  try {
-    log("error", "worker", "upstream said mcp-bearer-SECRET-0001 and oauth-refresh-SECRET-0004", { account_id: "acct" });
-  } finally { uninstall(); }
-  expect(lines[0]).not.toContain("SECRET-000");
-  const file = readFileSync(processLogFile(root), "utf8");
+  expect(childLines).toHaveLength(1);
+  expect(childLines[0]).not.toContain("SECRET-000");
   expect(file).toContain('"component":"worker"');
   expect(file).not.toContain("SECRET-000");
 });
