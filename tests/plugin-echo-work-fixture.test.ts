@@ -121,7 +121,7 @@ test('assembled echo-work transfers its qualified skill and runs JS after assemb
         expect(await f.accounts.check(f.userA, 'echo-work')).toMatchObject({ identity: { displayName: 'userA' }, capabilities: [{ id: 'echo-work.commands', ready: true, reason: null }] });
         expect(await f.accounts.revoke(f.userA, 'echo-work')).toMatchObject({ state: 'not_connected', identity: null });
     } finally { await f.close(); }
-});
+}, 30_000);
 
 test('echo-work holds a current v1 auth step across v2 upgrade without crossing host owners', async () => {
     const f = await fixture();

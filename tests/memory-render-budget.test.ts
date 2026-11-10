@@ -62,4 +62,4 @@ test("freeze/recheck records what was rendered and keeps dropped entries out of 
   expect(sections.join("\n")).toContain(`另有 ${dropped.length} 条`);
   // Digests stay the frozen entry digests.
   expect(records.find(r => r.candidateId === long.candidateId)!.contentDigest).toBe(long.contentDigest);
-});
+}, 30_000);

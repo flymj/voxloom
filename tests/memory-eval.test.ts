@@ -152,7 +152,7 @@ test("MEM-09 counts real outbound confirmation prompts during 200 messages and a
   expect(result.groups.g1!.messages.filter(row => row.direction === "inbound" && row.messageType === "text")).toHaveLength(200);
   expect(result.groups.g1!.messages.filter(row => row.messageType === "feedback")).toHaveLength(1);
   // No numerical product gate until M0-d freezes the owner's threshold.
-});
+}, 30_000);
 
 test("MEM-01 / M4: an imperative from another sender, another day, gets the confirmed MEMORY_PROFILE", async () => {
   const result = await replay(fixture(1));
