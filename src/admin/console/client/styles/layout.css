@@ -1,5 +1,5 @@
-.app { display: grid; grid-template-columns: var(--rail) minmax(0, 1fr); min-height: 100vh; }
-.sidebar { position: sticky; top: 0; height: 100vh; padding: 16px 12px 12px; background: #edf1f4; border-right: 1px solid var(--line); display: flex; flex-direction: column; }
+.app { display: grid; grid-template-columns: var(--rail) minmax(0, 1fr); height: 100vh; height: 100dvh; min-height: 0; }
+.sidebar { position: sticky; top: 0; height: 100%; min-height: 0; padding: 16px 12px 12px; background: #edf1f4; border-right: 1px solid var(--line); display: flex; flex-direction: column; }
 .brand { display: flex; align-items: center; gap: 8px; font: 600 20px/1.1 var(--display); letter-spacing: -.8px; padding: 0 9px 15px; }
 .brand-symbol { display: flex; align-items: center; gap: 3px; width: 21px; height: 22px; }
 .brand-symbol i { width: 5px; height: 19px; background: var(--accent); border-radius: 1px; }
@@ -18,7 +18,12 @@
 .nav-section { padding: 0 10px 5px; color: var(--muted); font-size: 10px; }
 .sidebar-foot { margin-top: auto; padding: 12px 10px 0; font-size: 10px; color: var(--muted); }
 .sidebar-foot strong { display: block; margin: 4px 0; color: var(--ink); font-size: 11px; font-weight: 500; }
-.shell { min-width: 0; }
+/* The shell is the viewport column. Topbar, warnings and the page divide it,
+   so a page never sizes itself with a second 100dvh and then hangs below the
+   window. .shell-body is the only place a whole page scrolls. */
+.shell { min-width: 0; min-height: 0; height: 100%; display: flex; flex-direction: column; overflow: hidden; }
+.shell-body { flex: 1 1 auto; min-height: 0; min-width: 0; display: flex; flex-direction: column; overflow: auto; }
+.shell-body > .page, .shell-body > .feature-page { width: 100%; margin-top: 0; margin-bottom: 0; }
 /* Participant shell (09 rail): same sidebar/topbar, plus amber attention count, help line and a quiet footer. */
 .participant-shell .nav-count { font-size: 10px; color: var(--warning); }
 .rail-help { margin: 21px 10px 0; font-size: 10px; line-height: 1.9; color: var(--muted); }

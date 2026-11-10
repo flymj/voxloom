@@ -14,9 +14,12 @@
   --vl-backdrop: rgba(20, 30, 40, .38); --vl-shadow: 0 8px 28px rgba(20, 30, 40, .18);
   --vl-gutter: 24px;
 }
-/* Page fill: the page content area is a flex column so the master-detail
-   fills what is left under the head and only inner panes scroll. */
-.vl-page { display: flex; flex-direction: column; min-width: 0; max-width: 100%; height: calc(100vh - 54px); height: calc(100dvh - 54px); min-height: 0; overflow-x: hidden; }
+/* Page fill: the shell gives this column the space under the topbar. It
+   fills that space and scrolls itself when the content is taller. Inner panes
+   still scroll on their own. Do not size it with calc(100dvh - 54px): that
+   ignores warnings and a stacked sidebar, so the scrollport hangs below the
+   window and the last row can never be dragged into view. */
+.vl-page { display: flex; flex-direction: column; flex: 1 1 auto; align-self: stretch; width: 100%; min-width: 0; max-width: 100%; min-height: 0; margin: 0; overflow-x: hidden; overflow-y: auto; }
 .vl-fill { flex: 1 1 auto; min-height: 0; }
 .vl-scroll { overflow: auto; min-height: 0; min-width: 0; overscroll-behavior: contain; }
 
@@ -152,7 +155,7 @@ tr[data-new="1"] td { background: var(--vl-ok-bg); }
 .vs-enable-list { margin: 4px 0; padding: 8px 12px; list-style: none; border: 1px solid var(--line); border-radius: var(--radius); }
 
 /* Agent editor, list, create and assistant drawers (V1) */
-.va-page { height: calc(100vh - 100px); height: calc(100dvh - 100px); padding: 0 14px; box-sizing: border-box; }
+.va-page { flex: 1 1 auto; min-height: 0; padding: 0 14px; box-sizing: border-box; }
 .va-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 0 0 10px; }
 .va-title { min-width: 0; }
 .va-title-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }

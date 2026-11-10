@@ -610,7 +610,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     }
     topbar.append(breadcrumb, actions);
     shellMessage = status(); shellMessage.className = "shell-message"; shellMessage.hidden = true;
-    pageHost = el("div");
+    pageHost = el("div", "shell-body");
     main.append(topbar);
     if (view.warning) main.append(note(view.warning, "message warning"));
     main.append(shellMessage, pageHost); app.append(sidebar, main); root.append(app);
