@@ -369,7 +369,7 @@ test("an empty platform registry supports first issuance and then exposes only i
     const input = body as { principal: string; kb_ids: string[]; expected_authority_id: string };
     const token = `restricted-${registry.size + 1}-${"r".repeat(32)}`;
     registry.set(input.principal, { token, kbIds: input.kb_ids });
-    return Response.json({ token, principal: input.principal, authority_id: "authority-1" }, { status: 201 });
+    return Response.json({ token, principal: input.principal, authority_id: "authority-1", kb_ids: input.kb_ids }, { status: 201 });
   } });
   configureSupervisor(server.url.origin);
   try {
@@ -388,6 +388,26 @@ test("an empty platform registry supports first issuance and then exposes only i
       path: "/v1/platform/tokens",
       body: { principal: "agent:first", kb_ids: ["kb-one", "kb_two"], expected_authority_id: "authority-1" },
     });
+  } finally { server.stop(true); }
+});
+
+test("platform issuance requires the exact returned KB allowlist", async () => {
+  const responses = [
+    { token: "missing-kbs", principal: "agent:platform", authority_id: "authority-1" },
+    { token: "platform-restricted-token", principal: "agent:platform", authority_id: "authority-1", kb_ids: ["kb"] },
+    { token: "wrong-kbs", principal: "agent:platform", authority_id: "authority-1", kb_ids: ["other"] },
+  ];
+  let responseIndex = 0;
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch() {
+    return Response.json(responses[responseIndex++] ?? responses[0], { status: 201 });
+  } });
+  configureSupervisor(server.url.origin);
+  try {
+    const issuer = newIssuer();
+    const authority = testAuthority(server.url.origin);
+    expect(await issuer.issue(authority, "agent:platform", ["kb"])).toBeNull();
+    expect(await issuer.issue(authority, "agent:platform", ["kb"])).toBe("platform-restricted-token");
+    expect(await issuer.issue(authority, "agent:platform", ["kb"])).toBeNull();
   } finally { server.stop(true); }
 });
 

@@ -37,6 +37,7 @@ const platformIssueResponseSchema = z.object({
   token: z.string().min(1).max(4_096),
   principal: principalSchema,
   authority_id: authorityIdSchema,
+  kb_ids: kbIdsSchema,
 }).strict();
 const tenantIssueResponseSchema = z.object({
   token: z.string().min(1).max(4_096),
@@ -250,7 +251,9 @@ export function createKnowledgeProvisionIssuer(): KnowledgeProvisionIssuer {
       if (result === null || (result.status !== 200 && result.status !== 201)) return null;
       if (authority.source.kind === "platform") {
         const parsed = platformIssueResponseSchema.safeParse(result.body);
-        if (!parsed.success || parsed.data.authority_id !== authority.authorityId || parsed.data.principal !== principal) {
+        if (!parsed.success || parsed.data.authority_id !== authority.authorityId || parsed.data.principal !== principal
+          || parsed.data.kb_ids.length !== allowed.data.length
+          || parsed.data.kb_ids.some((kbId, index) => kbId !== allowed.data[index])) {
           return null;
         }
         return parsed.data.token;
