@@ -34,15 +34,15 @@ export function parseSkillShares(value: unknown): SkillShare[] {
   });
 }
 interface Tool { name: string; access: "read" | "write" | "high"; requestedLevel?: "read" | "write" | "high" }
-export interface PendingItem { item: string; level: "read" | "write" | "high" }
-/** K2: a group's request for one of this account's KBs (`knowledge:<kbId>`); read/search only. */
+export interface PendingItem { item: string; level: "write" | "high" }
+/** K2: the audit item naming one of this account's KBs (`knowledge:<kbId>`); read/search only, never pending. */
 export const isKnowledgeItem = (item: string) => item.startsWith("knowledge:");
 export interface Confirmed { item: string; level: "read" | "write" | "high"; by: string; at: number }
 interface Use { createdAt: number; senderId?: string; serverId: string; tool: string; outcome: string; kind?: "plugin"; level?: PermissionLevel }
 export interface SharedPlugin { pluginId: string; name: string; level: PermissionLevel; requestedLevel: PermissionLevel }
 export interface CapabilityShare {
   installationId: string; conversationName: string; agentName: string; mode: "mcp" | "mcp_shared_only" | "account"; pluginIds: string[]; plugins: SharedPlugin[];
-  sharedMcp: Array<{ serverId: string; tools: Tool[] }>; knowledge: Array<{ kbIds: string[]; shareId: string | null; requestedAt: number; confirmedAt: number | null }>; pending: PendingItem[]; confirmations: Confirmed[]; lastChange: { by: string; at: number } | null; recentUse: Use[];
+  sharedMcp: Array<{ serverId: string; tools: Tool[] }>; knowledge: Array<{ accountId: string; kbIds: string[]; shareId: string; confirmedAt: number }>; pending: PendingItem[]; confirmations: Confirmed[]; lastChange: { by: string; at: number } | null; recentUse: Use[];
 }
 const text = (v: unknown) => typeof v === "string" ? v : "";
 /** Tolerant read: malformed rows are dropped rather than shown. */
@@ -62,9 +62,10 @@ export function parseCapabilityShares(value: unknown): CapabilityShare[] {
       }),
       sharedMcp: (Array.isArray(r.sharedMcp) ? r.sharedMcp : []).flatMap((s: Record<string, unknown>) => s && typeof s.serverId === "string" && Array.isArray(s.tools)
         ? [{ serverId: s.serverId, tools: s.tools.flatMap((t: Record<string, unknown>): Tool[] => t && typeof t.name === "string" ? [{ name: t.name, access: t.access === "write" || t.access === "high" ? t.access : "read", ...(t.requestedLevel === "write" || t.requestedLevel === "high" ? { requestedLevel: t.requestedLevel } : {}) }] : []) }] : []),
-      knowledge: (Array.isArray(r.knowledge) ? r.knowledge : []).flatMap((k: Record<string, unknown>) => k && Array.isArray(k.kbIds) && typeof k.requestedAt === "number"
-        ? [{ kbIds: k.kbIds.filter((id): id is string => typeof id === "string"), shareId: typeof k.shareId === "string" ? k.shareId : null, requestedAt: k.requestedAt, confirmedAt: typeof k.confirmedAt === "number" ? k.confirmedAt : null }] : []),
-      pending: (Array.isArray(r.pending) ? r.pending : []).flatMap((p: Record<string, unknown>): PendingItem[] => p && typeof p.item === "string" && (p.level === "write" || p.level === "high" || (p.level === "read" && isKnowledgeItem(p.item))) ? [{ item: p.item, level: p.level }] : []),
+      knowledge: (Array.isArray(r.knowledge) ? r.knowledge : []).flatMap((k: Record<string, unknown>) => k && Array.isArray(k.kbIds) && k.kbIds.length > 0 && typeof k.accountId === "string" && k.accountId !== "" && typeof k.shareId === "string" && k.shareId !== "" && typeof k.confirmedAt === "number"
+        ? [{ accountId: k.accountId, kbIds: k.kbIds.filter((id): id is string => typeof id === "string"), shareId: k.shareId, confirmedAt: k.confirmedAt }] : []),
+      // K2: knowledge grants are effective on save, so only write/high plugin and MCP items can ever be pending.
+      pending: (Array.isArray(r.pending) ? r.pending : []).flatMap((p: Record<string, unknown>): PendingItem[] => p && typeof p.item === "string" && !isKnowledgeItem(p.item) && (p.level === "write" || p.level === "high") ? [{ item: p.item, level: p.level }] : []),
       confirmations: (Array.isArray(r.confirmations) ? r.confirmations : []).flatMap((c: Record<string, unknown>): Confirmed[] => {
         const by = c?.confirmedBy as Record<string, unknown> | undefined;
         return c && typeof c.item === "string" && (c.level === "write" || c.level === "high") && typeof c.confirmedAt === "number" ? [{ item: c.item, level: c.level, by: by?.kind === "account" ? "你本人" : "管理员", at: c.confirmedAt }] : [];
@@ -78,11 +79,9 @@ export function parseCapabilityShares(value: unknown): CapabilityShare[] {
 const OUTCOMES: Record<string, string> = { requested: "待确认", approved: "已确认", rejected: "被拒绝", expired: "已过期", ok: "成功", failed: "失败", unknown_outcome: "结果未知", upstream_error: "上游失败", hourly_limit: "超每小时限额", budget_exceeded: "超额度", refused_level_above_confirmed: "超出共享级别", refused_plugin_not_shared: "未共享", refused_share_changed: "共享已变更", refused_share_withdrawn: "共享已撤回", refused_source_disabled: "来源已停用", refused_installation_inactive: "群绑定已失效" };
 const BY: Record<string, string> = { operator: "管理员", source_withdrawn: "来源账号撤回" };
 const CONFIRM_WORDING = "同意后群里任何成员都能以你的身份执行这些写操作，不会再逐次询问你。";
-const KB_CONFIRM_WORDING = "同意后该群只能检索这些知识库（不能修改、再分享，也不含 MCP 或凭据）；你可随时在「共享给群」撤回，撤回后下一次检索即失效。";
 const levelText = (level: string) => level === "high" ? "高危" : level === "write" ? "写" : "只读";
-/** `mcp:server/tool` -> `server/tool`; `plugin:id` -> `插件 id`. */
+/** `mcp:server/tool` -> `server/tool`; `plugin:id` -> `插件 id`. Only write/high items reach this, so knowledge never does (K2). */
 export const itemLabel = (item: string, plugins: readonly SharedPlugin[] = []) => item.startsWith("mcp:") ? item.slice(4)
-  : isKnowledgeItem(item) ? `知识库 ${item.slice(10)}`
   : item.startsWith("plugin:") ? `插件 ${plugins.find(p => p.pluginId === item.slice(7))?.name ?? item.slice(7)}` : item;
 export const outcomeLabel = (o: string) => OUTCOMES[o] ?? o;
 export const changerLabel = (by: string) => BY[by] ?? (by === "" ? "未知" : by);
@@ -104,8 +103,8 @@ export function createCapabilitySharesPage(ctx: FeatureContext): FeaturePage {
   const shell = pageShell({ title: "共享给群", subtitle: "", refresh: { onClick: () => { void refresh(); }, updatedAt: () => updatedAt } });
   const errorHost = el("div", "vc-errors"), emptyBox = el("div"), detailHost = el("div", "vc-detail-host");
   const rowsOf = (): Row[] => [
-    // A group that only reads confirmed knowledge is listed through its knowledge-share row; a pending request still needs this one.
-    ...shares.filter(s => s.plugins.length > 0 || s.pluginIds.length > 0 || s.sharedMcp.length > 0 || s.pending.length > 0).map((s): Row => ({ id: (s.mode === "mcp" ? "mcp:" : "plugin:") + s.installationId, type: s.plugins.length === 0 && s.pluginIds.length === 0 && s.sharedMcp.length === 0 ? "群知识库" : (s.plugins.length > 0 || s.pluginIds.length > 0) && s.sharedMcp.length > 0 ? "MCP+插件" : s.plugins.length > 0 || s.pluginIds.length > 0 ? "插件" : "MCP", group: s.conversationName, share: s })),
+    // A group that only reads knowledge is listed through its knowledge-share row; a pending plugin/MCP item still needs this one.
+    ...shares.filter(s => s.plugins.length > 0 || s.pluginIds.length > 0 || s.sharedMcp.length > 0 || s.pending.length > 0 || s.knowledge.length > 0).map((s): Row => ({ id: (s.mode === "mcp" ? "mcp:" : "plugin:") + s.installationId, type: s.plugins.length === 0 && s.pluginIds.length === 0 && s.sharedMcp.length === 0 ? "群知识库" : (s.plugins.length > 0 || s.pluginIds.length > 0) && s.sharedMcp.length > 0 ? "MCP+插件" : s.plugins.length > 0 || s.pluginIds.length > 0 ? "插件" : "MCP", group: s.conversationName, share: s })),
     ...skills.map((s): Row => ({ id: "skill:" + s.grantId, type: "Skill", group: s.audience, skill: s })),
     ...kbShares.map((s): Row => ({ id: "kb:" + s.shareId, type: "知识库", group: s.audience === "platform" ? "平台" : s.audienceLabel, kb: s })),
   ];
@@ -141,7 +140,6 @@ export function createCapabilitySharesPage(ctx: FeatureContext): FeaturePage {
       if (row.skill.status === "suspended") box.append(" ", el("span", "vr-muted", "已暂停"));
       return box;
     }
-    for (const p of row.share.pending) if (isKnowledgeItem(p.item)) { const chip = el("span", "vs-chip"); chip.append(`${itemLabel(p.item)} `, el("span", "vr-muted", "待你确认")); box.append(chip); }
     for (const plugin of row.share.plugins) {
       const chip = el("span", "vs-chip"), waiting = row.share.pending.some(p => p.item === `plugin:${plugin.pluginId}`);
       chip.append(levelBadge(plugin.level), " ", `插件 ${plugin.name}`);
@@ -150,6 +148,11 @@ export function createCapabilitySharesPage(ctx: FeatureContext): FeaturePage {
     }
     if (!row.share.plugins.length && row.share.pluginIds.length > 0) box.append(el("span", "", row.share.pluginIds.join("、")));
     else if (!row.share.plugins.length && row.type === "插件") box.append(el("span", "", "（未选择）"));
+    for (const k of row.share.knowledge) {
+      const chip = el("span", "vs-chip");
+      chip.append(levelBadge("read"), " ", `知识库 ${k.kbIds.join("、")}`);
+      box.append(chip);
+    }
     if (row.type === "MCP" || row.type === "MCP+插件") {
       for (const server of row.share.sharedMcp) for (const t of server.tools) {
         const chip = el("span", "vs-chip"), waiting = row.share.pending.some(p => p.item === `mcp:${server.serverId}/${t.name}`);
@@ -159,6 +162,8 @@ export function createCapabilitySharesPage(ctx: FeatureContext): FeaturePage {
       }
       if (!box.children.length) box.append(el("span", "vr-muted", "选定 MCP 能力"));
     }
+    // A pending item whose capability is no longer listed still needs a 内容 cell, never an empty one.
+    if (!box.children.length) box.append(el("span", "vr-muted", "选定能力"));
     return box;
   }
   function paintDetail() {
@@ -175,6 +180,11 @@ export function createCapabilitySharesPage(ctx: FeatureContext): FeaturePage {
     if (row.type === "Skill") { fact("状态", row.skill.status === "active" ? "生效" : "已暂停"); fact("最近变更", "—"); root.append(facts); root.append(el("p", "hint", "Skill 被使用时的记录暂未提供。")); detailHost.replaceChildren(root); return; }
     const change = row.share.lastChange;
     fact("最近变更", change ? `${changerLabel(change.by)} · ${timeLabel(change.at)}` : "—"); root.append(facts);
+    if (row.share.knowledge.length) {
+      const kb = el("div", "vc-section"); kb.append(el("h3", "", "群可读你的知识库"), el("p", "hint", "只读检索；撤回后群立即不能再检索。"));
+      for (const k of row.share.knowledge) kb.append(el("p", "hint", `${k.kbIds.join("、")} · 授予于 ${timeLabel(k.confirmedAt)}`));
+      root.append(kb);
+    }
       if (row.share.pending.length) root.append(pendingBlock(row.share));
     const done = row.share.confirmations;
     if (done.length) {
@@ -195,10 +205,10 @@ export function createCapabilitySharesPage(ctx: FeatureContext): FeaturePage {
   /** 待确认: an operator asked to run these under this account's identity. Each item gets 同意 / 拒绝. */
   function pendingBlock(share: CapabilityShare): HTMLElement {
     const box = el("div", "vc-section vs-pending"); box.dataset.section = "pending";
-    box.append(el("h3", "", "待确认"), el("p", "hint", share.pending.some(p => !isKnowledgeItem(p.item)) ? CONFIRM_WORDING : KB_CONFIRM_WORDING));
+    box.append(el("h3", "", "待确认"), el("p", "hint", CONFIRM_WORDING));
     for (const p of share.pending) {
       const line = el("div", "vc-item"), main = el("div", "vc-item-main");
-      main.append(el("span", "", isKnowledgeItem(p.item) ? `${itemLabel(p.item)} · 只读检索` : `${itemLabel(p.item, share.plugins)} · ${levelText(p.level)}`));
+      main.append(el("span", "", `${itemLabel(p.item, share.plugins)} · ${levelText(p.level)}`));
       line.append(main, button("同意", () => { void decide(share, p, "confirm"); }, "button small primary"), button("拒绝", () => { void decide(share, p, "decline"); }, "button small"));
       line.querySelectorAll("button").forEach(b => { b.disabled = busy; });
       box.append(line);
@@ -207,17 +217,14 @@ export function createCapabilitySharesPage(ctx: FeatureContext): FeaturePage {
   }
   async function decide(share: CapabilityShare, p: PendingItem, kind: "confirm" | "decline") {
     if (busy || !current()) return;
-    const kb = isKnowledgeItem(p.item);
-    const answer = kind === "confirm" && kb
-      ? await ctx.dialogs.ask("同意该群检索你的知识库", `${itemLabel(p.item)}（只读检索）。${KB_CONFIRM_WORDING}`, [["no", "取消"], ["yes", "同意"]] as const, "no")
-      : kind === "confirm"
+    const answer = kind === "confirm"
       ? await ctx.dialogs.ask(`同意以你的身份执行${levelText(p.level)}操作`, `${itemLabel(p.item, share.plugins)}（${levelText(p.level)}）。${CONFIRM_WORDING}`, [["no", "取消"], ["yes", "同意"]] as const, "no")
-      : await ctx.dialogs.ask("拒绝这项共享", `${kb ? "该群不会获得这个知识库的检索权限。" : `${itemLabel(p.item, share.plugins)} 将保持只读，群里不能以你的身份执行它。`}`, [["no", "取消"], ["yes", "拒绝"]] as const, "no");
+      : await ctx.dialogs.ask("拒绝这项共享", `${itemLabel(p.item, share.plugins)} 将保持只读，群里不能以你的身份执行它。`, [["no", "取消"], ["yes", "拒绝"]] as const, "no");
     if (!current() || answer !== "yes") return;
     busy = true;
     try {
       await ctx.request(`${PATH}/${encodeURIComponent(share.installationId)}/${kind}`, { method: "POST", body: kind === "confirm"
-        ? { items: [{ item: p.item, level: p.level }], acknowledged: kb ? [] : [p.level === "high" ? "share_high" : "share_write"] } : { items: [{ item: p.item }] } });
+        ? { items: [{ item: p.item, level: p.level }], acknowledged: [p.level === "high" ? "share_high" : "share_write"] } : { items: [{ item: p.item }] } });
       if (!current()) return; toast("ok", kind === "confirm" ? "已同意。" : "已拒绝。"); await refresh();
     } catch (error) { if (current()) { await refresh(); if (current()) toast("error", (kind === "confirm" ? "同意" : "拒绝") + "失败：" + describeError(error).message + "；列表已重新读取。"); } }
     finally { busy = false; }

@@ -60,7 +60,7 @@ import { KNOWLEDGE_SHARE_SCHEMA, KnowledgeShareStore } from "../knowledge/knowle
 import { AGENT_EXPORT_SCHEMA, AgentExportStore } from "../agents/agent-export-store.ts";
 import { ACCOUNT_SCHEMA, AccountStore, upgradeAccountAccessTokensTable, upgradeAppUsersTable } from "../accounts/store.ts";
 import { isBareKbId } from "../knowledge/kb-ref.ts";
-import { isKnowledgeShareItem, knowledgeShareItem, parseSharedMcp, parseStringList, legacyViewOf, mcpShareItem, minShareLevel, parseShareSource, pendingShareItems, pluginShareItem, shareKnowledgeOf, shareLevelRank, shareSourceFromLegacy, type PendingShareItem } from "../share-source.ts";
+import { knowledgeShareItem, parseSharedMcp, parseStringList, legacyViewOf, mcpShareItem, minShareLevel, parseShareSource, pendingShareItems, pluginShareItem, shareKnowledgeOf, shareLevelRank, shareSourceFromLegacy, type PendingShareItem } from "../share-source.ts";
 import { assertConversationFacadeAgent, canFrontConversation } from "../qca/remote-agent.ts";
 import {
   executionNodeCreateSchema,
@@ -5733,27 +5733,43 @@ export class Registry {
         if (confirmedLevel !== "read" && !confirmations.some((c) => c.item === item)) keep(item, confirmedLevel, "");
         return { pluginId: plugin.pluginId, confirmedLevel, ...(requestedLevel === confirmedLevel && plugin.requestedLevel === undefined ? {} : { requestedLevel }) };
       });
-      // K2: knowledge is never confirmed here (the KB owner's explicit confirm creates the share). A confirmed entry the caller echoes
-      // back is kept only if it is already ours; a changed source account drops every confirmed entry; unnamed `knowledge` keeps them.
-      const prevKnowledge = sameAccount ? shareKnowledgeOf(prev) : [];
+      // K2: the operator grants knowledge outright, one installation-audience KnowledgeShare per entry created before this write, so
+      // nothing is confirmed here. An entry is kept only while its share is live, belongs to this installation and its stated owner, and
+      // covers the KBs; entries from different accounts all coexist, so they never depend on the source account above. An entry the
+      // caller leaves out removes just itself.
+      const prevKnowledge = shareKnowledgeOf(prev);
+      const shares = this.knowledgeShares();
       const knowledge: InstallationSharedKnowledge[] = [];
       for (const entry of shareKnowledgeOf(input)) {
-        if (entry.shareId !== undefined) {
-          const old = prevKnowledge.find((item) => item.shareId === entry.shareId);
-          if (old !== undefined && !knowledge.includes(old)) knowledge.push(old);
+        const share = shares.get(entry.shareId) ?? null;
+        if (share === null || share.state !== "active") continue;
+        if (share.audience.kind !== "installation" || share.audience.installationId !== installationId) continue;
+        if (share.ownerAccountId !== entry.accountId) continue;
+        if (knowledge.some((item) => item.shareId === entry.shareId)) continue;
+        const kbIds = [...new Set(entry.kbIds.filter((kbId) => isBareKbId(kbId) && share.kbIds.includes(kbId)))];
+        if (kbIds.length === 0) continue;
+        const before = prevKnowledge.find((item) => item.shareId === entry.shareId);
+        knowledge.push({ accountId: entry.accountId, kbIds, shareId: entry.shareId, confirmedAt: before?.confirmedAt ?? now });
+        if (before === undefined) {
+          for (const kbId of kbIds) events.push({ action: "share.confirmed", detail: { item: knowledgeShareItem(kbId), level: "read", confirmedBy: by, fingerprint: "", shareId: entry.shareId, accountId: entry.accountId } });
           continue;
         }
-        if (input.accountId === null) continue;
-        const kbIds = [...new Set(entry.kbIds.filter(isBareKbId))];
-        if (kbIds.length === 0) continue;
-        const same = prevKnowledge.find((item) => item.shareId === undefined && item.kbIds.length === kbIds.length && kbIds.every((id) => item.kbIds.includes(id)));
-        if (same !== undefined) { if (!knowledge.includes(same)) knowledge.push(same); continue; }
-        knowledge.push({ kbIds, requestedAt: now });
-        for (const kbId of kbIds) events.push({ action: "share.requested", detail: { item: knowledgeShareItem(kbId), level: "read", by, fingerprint: "" } });
+        // Narrowing a saved grant only drops KBs from it; that is a withdrawal for each KB it leaves, though the share stays open.
+        for (const kbId of before.kbIds) {
+          if (kbIds.includes(kbId)) continue;
+          events.push({ action: "share.withdrawn", detail: { item: knowledgeShareItem(kbId), level: "read", shareId: entry.shareId, by, accountId: entry.accountId } });
+        }
+      }
+      for (const entry of prevKnowledge) {
+        if (knowledge.some((item) => item.shareId === entry.shareId)) continue;
+        for (const kbId of entry.kbIds) events.push({ action: "share.withdrawn", detail: { item: knowledgeShareItem(kbId), level: "read", shareId: entry.shareId, by, accountId: entry.accountId } });
       }
       next = { accountId: input.accountId, plugins, mcp, confirmations, ...(knowledge.length > 0 ? { knowledge } : {}), ...(input.sharedOnly === true ? { sharedOnly: true } : {}) };
     } else if (current.shareSource !== null) {
       events.push({ action: "share.withdrawn", detail: { by } });
+      for (const entry of shareKnowledgeOf(current.shareSource)) {
+        for (const kbId of entry.kbIds) events.push({ action: "share.withdrawn", detail: { item: knowledgeShareItem(kbId), level: "read", shareId: entry.shareId, by, accountId: entry.accountId } });
+      }
     }
     const view = legacyViewOf(next);
     const changed = this.db
@@ -5816,8 +5832,8 @@ export class Registry {
       const wanted = new Map(items.map((item) => [item.item, item.level] as const));
       for (const [item, level] of wanted) {
         const pending = pendingShareItems(source).find((candidate) => candidate.item === item);
-        // Knowledge needs a share created first (`recordKnowledgeShareConfirmed`); it never confirms through this synchronous path.
-        if (pending === undefined || pending.level !== level || isKnowledgeShareItem(item)) throw new ShareItemError("not_pending", item);
+        // Knowledge grants are never pending (the operator's save makes them effective), so only plugin/MCP items arrive here.
+        if (pending === undefined || pending.level !== level) throw new ShareItemError("not_pending", item);
       }
       const next: InstallationShareSource = {
         ...source,
@@ -5858,16 +5874,9 @@ export class Registry {
       const wanted = new Set(items.map((item) => item.item));
       const pending = pendingShareItems(source);
       for (const item of wanted) if (!pending.some((candidate) => candidate.item === item)) throw new ShareItemError("not_pending", item);
-      const knowledge: InstallationSharedKnowledge[] = [];
-      for (const entry of shareKnowledgeOf(source)) {
-        if (entry.shareId !== undefined) { knowledge.push(entry); continue; }
-        const kept = entry.kbIds.filter((kbId) => !wanted.has(knowledgeShareItem(kbId)));
-        for (const kbId of entry.kbIds) if (wanted.has(knowledgeShareItem(kbId))) events.push({ action: "share.declined", detail: { item: knowledgeShareItem(kbId), level: "read", by: actor } });
-        if (kept.length > 0) knowledge.push(kept.length === entry.kbIds.length ? entry : { ...entry, kbIds: kept });
-      }
+      // K2: knowledge entries are never pending, so a decline leaves them alone (`...source` keeps them).
       const next: InstallationShareSource = {
         ...source,
-        knowledge,
         plugins: source.plugins.map((plugin) => {
           const item = pluginShareItem(plugin.pluginId);
           if (!wanted.has(item)) return plugin;
@@ -5889,36 +5898,7 @@ export class Registry {
   }
 
   /**
-   * K2: the KB owner confirmed pending knowledge items and the K1 share exists (`shareId`, audience = this installation). The named KBs
-   * leave their pending entries (the rest stay pending) and become one confirmed entry. Throws `ShareItemError` when an item is not
-   * pending or the installation's source is not `accountId`, so the caller can withdraw the share it just created.
-   */
-  recordKnowledgeShareConfirmed(installationId: string, accountId: string, input: { kbIds: readonly string[]; shareId: string }): ConversationInstallation {
-    return this.db.transaction(() => {
-      const current = this.getInstallation(installationId);
-      const source = current?.shareSource ?? null;
-      if (current === null || source === null || source.accountId !== accountId) throw new ShareItemError("not_found");
-      const actor: AuditActor = { kind: "account", id: accountId };
-      const confirmedKbs = [...new Set(input.kbIds)];
-      const pending = pendingShareItems(source);
-      for (const kbId of confirmedKbs) if (!pending.some((candidate) => candidate.item === knowledgeShareItem(kbId))) throw new ShareItemError("not_pending", knowledgeShareItem(kbId));
-      const now = Date.now();
-      const knowledge: InstallationSharedKnowledge[] = [];
-      let requestedAt = now;
-      for (const entry of shareKnowledgeOf(source)) {
-        if (entry.shareId !== undefined) { knowledge.push(entry); continue; }
-        const kept = entry.kbIds.filter((kbId) => !confirmedKbs.includes(kbId));
-        if (kept.length !== entry.kbIds.length) requestedAt = Math.min(requestedAt, entry.requestedAt);
-        if (kept.length > 0) knowledge.push(kept.length === entry.kbIds.length ? entry : { ...entry, kbIds: kept });
-      }
-      knowledge.push({ kbIds: confirmedKbs, requestedAt, shareId: input.shareId, confirmedAt: now });
-      const events = confirmedKbs.map((kbId) => ({ action: "share.confirmed", detail: { item: knowledgeShareItem(kbId), level: "read", confirmedBy: actor, fingerprint: "", shareId: input.shareId } }));
-      return this.#storeShareSource(current, { ...source, knowledge }, events, actor);
-    }).immediate();
-  }
-
-  /**
-   * K2 reconciliation: confirmed knowledge entries whose KnowledgeShare is no longer active (withdrawn by the owner, the owner
+   * K2 reconciliation: knowledge entries whose KnowledgeShare is no longer active (withdrawn by the owner, the owner
    * disabled, the share row gone) leave their installation's shareSource. One rule serves every withdraw path. Returns the number of
    * entries removed.
    */
@@ -5929,11 +5909,11 @@ export class Registry {
       for (const installation of this.listInstallations()) {
         const source = installation.shareSource;
         const entries = shareKnowledgeOf(source);
-        if (source === null || entries.every((entry) => entry.shareId === undefined || shares.get(entry.shareId)?.state === "active")) continue;
-        const knowledge = entries.filter((entry) => entry.shareId === undefined || shares.get(entry.shareId)?.state === "active");
+        if (source === null || entries.every((entry) => shares.get(entry.shareId)?.state === "active")) continue;
+        const knowledge = entries.filter((entry) => shares.get(entry.shareId)?.state === "active");
         removed += entries.length - knowledge.length;
         const events = entries.filter((entry) => !knowledge.includes(entry)).flatMap((entry) => entry.kbIds.map((kbId) => ({
-          action: "share.withdrawn", detail: { item: knowledgeShareItem(kbId), shareId: entry.shareId, by: { kind: "system" } },
+          action: "share.withdrawn", detail: { item: knowledgeShareItem(kbId), level: "read", shareId: entry.shareId, accountId: entry.accountId, by: { kind: "system" } },
         })));
         this.#storeShareSource(installation, { ...source, knowledge }, events, { kind: "system" });
       }
@@ -6049,6 +6029,7 @@ export class Registry {
       const pluginIds = sharing.mode === "account" ? [...new Set(sharing.pluginIds)] : [];
       const clearMcp = sharing.mode === "none" || sourceAccountId !== current.shareSourceAccountId;
       const base = current.shareSource;
+      const keptKnowledge = shareKnowledgeOf(base);
       const input: InstallationShareSource | null = sharing.mode === "none" ? null : {
         accountId: sourceAccountId,
         ...(sharing.mode === "mcp_shared_only" ? { sharedOnly: true as const } : {}),
@@ -6058,6 +6039,9 @@ export class Registry {
         }),
         mcp: clearMcp || base === null ? [] : base.mcp,
         confirmations: base?.confirmations ?? [],
+        // K2: knowledge grants belong to their own accounts and never follow the plugin/MCP source, so a mode or plugin edit keeps
+        // them (#writeShareSource re-validates each against its live share, and mode "none" still clears everything).
+        ...(keptKnowledge.length > 0 ? { knowledge: keptKnowledge } : {}),
       };
       const { installation } = this.#writeShareSource(installationId, input, expectedRevision, options);
       this.audit(GROUP_SHARING_ACTION, "installation", installationId, {
@@ -6083,9 +6067,10 @@ export class Registry {
     return { by: typeof detail.by === "string" ? detail.by : "", at: row.created_at, mode: detail.mode === "mcp" || detail.mode === "mcp_shared_only" || detail.mode === "account" ? detail.mode : "none" };
   }
 
-  /** Installations whose group sharing names `accountId` as the source and is not 'none'. */
+  /** Installations whose group sharing names `accountId` as the source or carries one of its knowledge grants, and is not 'none'. */
   listInstallationsSharedFrom(accountId: string): ConversationInstallation[] {
-    return this.listInstallations().filter((i) => i.shareSourceAccountId === accountId && i.groupShareMode !== "none");
+    return this.listInstallations().filter((i) => i.groupShareMode !== "none"
+      && (i.shareSourceAccountId === accountId || shareKnowledgeOf(i.shareSource).some((entry) => entry.accountId === accountId)));
   }
 
   /** One group-shared write call (requested / approved / rejected / expired / hourly_limit / ok / upstream_error / budget_exceeded). */

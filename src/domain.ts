@@ -599,19 +599,22 @@ export interface InstallationShareSource {
   }>;
   confirmations: ShareConfirmation[];
   /**
-   * K2: knowledge bases of the source account this group asked to read. An entry without `shareId` is a pending request (the KB owner
-   * has not confirmed); a confirmed entry names the installation-audience KnowledgeShare that carries the read token. Absent means none (legacy rows,
-   * and an empty list is never stored); read it through `shareKnowledgeOf`.
+   * K2: knowledge bases this group may read, one entry per installation-audience KnowledgeShare. The operator grants them (no second
+   * confirmation by the KB owner), so every stored entry is already effective and names the share that carries the read token. Entries
+   * may come from different accounts, so the owner lives on the entry, not on the share source. Absent means none (legacy rows, and an
+   * empty list is never stored); read it through `shareKnowledgeOf`.
    */
   knowledge?: InstallationSharedKnowledge[];
 }
 
-/** One request/grant of source-account KBs (bare ids of the owner's own source) to a group; read/search only. */
+/** One granted set of an account's own KBs (bare ids) to a group: read/search only, immediately effective. */
 export interface InstallationSharedKnowledge {
+  /** The account that owns these KBs; a group may read KBs of several accounts. */
+  accountId: string;
   kbIds: string[];
-  requestedAt: number;
-  shareId?: string;
-  confirmedAt?: number;
+  /** The active installation-audience KnowledgeShare carrying the read token for exactly these KBs. */
+  shareId: string;
+  confirmedAt: number;
 }
 
 /** Per-installation opt-in for Runtime text-wording guards (all off by default). Host-set from the trusted record only. */

@@ -16,17 +16,15 @@ export const minShareLevel = (a: ShareLevel, b: ShareLevel): ShareLevel => (RANK
 export const mcpShareItem = (serverId: string, tool: string): string => `mcp:${serverId}/${tool}`;
 export const pluginShareItem = (pluginId: string): string => `plugin:${pluginId}`;
 
-/** K2: a pending knowledge request is one item per KB (`knowledge:<kbId>`), always at level `read`. */
+/** K2: knowledge audit events name one item per KB (`knowledge:<kbId>`), always at level `read`. They are never pending. */
 export const knowledgeShareItem = (kbId: string): string => `knowledge:${kbId}`;
-export const isKnowledgeShareItem = (item: string): boolean => item.startsWith("knowledge:");
 
 export const shareKnowledgeOf = (source: InstallationShareSource | null): InstallationSharedKnowledge[] => source?.knowledge ?? [];
 
-/** The `s:<shareId>/<kbId>` refs an installation's confirmed knowledge grants add to its runs (trusted record only). */
+/** The `s:<shareId>/<kbId>` refs an installation's knowledge grants add to its runs (trusted record only). */
 export function installationKnowledgeRefs(source: InstallationShareSource | null): string[] {
   const refs: string[] = [];
   for (const entry of shareKnowledgeOf(source)) {
-    if (entry.shareId === undefined) continue;
     for (const kbId of entry.kbIds) {
       const ref = `s:${entry.shareId}/${kbId}`;
       if (!refs.includes(ref)) refs.push(ref);
@@ -141,14 +139,17 @@ export function parseShareSource(raw: string | null | undefined): InstallationSh
     }
     const knowledge: InstallationSharedKnowledge[] = [];
     for (const item of Array.isArray(value.knowledge) ? value.knowledge : []) {
-      const k = item as { kbIds?: unknown; requestedAt?: unknown; shareId?: unknown; confirmedAt?: unknown } | null;
-      if (!Array.isArray(k?.kbIds) || typeof k!.requestedAt !== "number") continue;
+      const k = item as { kbIds?: unknown; shareId?: unknown; confirmedAt?: unknown; accountId?: unknown } | null;
+      // Only an effective grant is an entry: it names its share. A row that held just a pending request (older shape, no shareId) is
+      // dropped, and a grant written before entries carried their owner falls back to the share source's account.
+      if (!Array.isArray(k?.kbIds) || typeof k!.shareId !== "string" || k!.shareId === "" || typeof k!.confirmedAt !== "number") continue;
       const kbIds = (k!.kbIds as unknown[]).filter((id): id is string => typeof id === "string");
       if (kbIds.length === 0) continue;
-      knowledge.push({
-        kbIds, requestedAt: k!.requestedAt,
-        ...(typeof k!.shareId === "string" && typeof k!.confirmedAt === "number" ? { shareId: k!.shareId, confirmedAt: k!.confirmedAt } : {}),
-      });
+      if (typeof k!.accountId === "string" && k!.accountId === "") continue;
+      const owner = typeof k!.accountId === "string" ? k!.accountId : accountId;
+      if (owner === null) continue;
+      if (knowledge.some((entry) => entry.shareId === k!.shareId)) continue;
+      knowledge.push({ accountId: owner, kbIds, shareId: k!.shareId, confirmedAt: k!.confirmedAt });
     }
     return { accountId, plugins, mcp, confirmations, ...(knowledge.length > 0 ? { knowledge } : {}), ...(value.sharedOnly === true ? { sharedOnly: true } : {}) };
   } catch {
@@ -156,9 +157,9 @@ export function parseShareSource(raw: string | null | undefined): InstallationSh
   }
 }
 
-export interface PendingShareItem { item: string; level: ShareLevel; confirmedLevel: ShareLevel; serverId?: string; tool?: string; pluginId?: string; kbId?: string }
+export interface PendingShareItem { item: string; level: ShareLevel; confirmedLevel: ShareLevel; serverId?: string; tool?: string; pluginId?: string }
 
-/** Items whose requested level exceeds the confirmed one: waiting for the source account. */
+/** Items whose requested level exceeds the confirmed one: waiting for the source account. Knowledge grants are effective at once. */
 export function pendingShareItems(source: InstallationShareSource | null): PendingShareItem[] {
   if (source === null) return [];
   const pending: PendingShareItem[] = [];
@@ -172,13 +173,6 @@ export function pendingShareItems(source: InstallationShareSource | null): Pendi
       if (RANK[tool.requestedLevel] > RANK[tool.confirmedLevel]) {
         pending.push({ item: mcpShareItem(entry.serverId, tool.name), level: tool.requestedLevel, confirmedLevel: tool.confirmedLevel, serverId: entry.serverId, tool: tool.name });
       }
-    }
-  }
-  for (const entry of shareKnowledgeOf(source)) {
-    if (entry.shareId !== undefined) continue;
-    for (const kbId of entry.kbIds) {
-      const item = knowledgeShareItem(kbId);
-      if (!pending.some((candidate) => candidate.item === item)) pending.push({ item, level: "read", confirmedLevel: "read", kbId });
     }
   }
   return pending;

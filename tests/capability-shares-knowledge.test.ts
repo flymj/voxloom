@@ -1,6 +1,7 @@
-// K2: knowledge in capability sharing — request (always pending) -> owner confirm creates an installation-audience
-// KnowledgeShare -> the group's runs get the `s:` refs (scope coordinator + scope server, installationId from the run record)
-// -> decline / withdraw / owner-disabled / operator removal all end with entry and share gone. KnowLoom is a recording fake.
+// K2: knowledge in capability sharing — the operator grants an account's KBs to a group and the grant is effective at once (one
+// installation-audience KnowledgeShare per grant, so a group may read KBs of several accounts) -> the group's runs get the `s:` refs
+// (scope coordinator + scope server, installationId from the run record) -> withdraw / owner-disabled / operator removal all end with
+// entry and share gone. KnowLoom is a recording fake.
 import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -9,7 +10,7 @@ import { join } from "node:path";
 import { CapabilityShares } from "../src/accounts/capability-shares.ts";
 import type { AccountUser } from "../src/accounts/store.ts";
 import { resolvePaths } from "../src/config/paths.ts";
-import type { InstallationShareSource } from "../src/domain.ts";
+import type { InstallationShareSource, InstallationSharedKnowledge } from "../src/domain.ts";
 import { KNOWLOOM_ENDPOINT_SCHEMA, resolveKnowLoomScopeSources } from "../src/knowledge/endpoint.ts";
 import { describeBoundKnowloomKbs } from "../src/knowledge/kb-briefs.ts";
 import { answerFromBoundKnowloomKbs } from "../src/knowledge/kb-answers.ts";
@@ -76,135 +77,148 @@ async function fixture() {
   const call = (method: string, path: string, as: string, body?: unknown) => shares.handle(new Request(`${ORIGIN}${path}`, {
     method, headers: { "x-test-user": as, origin: ORIGIN, "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   }));
-  /** The operator asks for KBs of `owner` for `installationId` (the single shareSource writer). */
-  const request = (installationId: string, kbIds: string[] | null, extra: Partial<InstallationShareSource> = {}) => {
+  /**
+   * The single shareSource writer, as the operator calls it: `knowledge` undefined keeps the stored grants (the writer echoes them, as
+   * `AdminService` does), a list replaces them.
+   */
+  const rewrite = (installationId: string, knowledge: InstallationSharedKnowledge[] | undefined, extra: Partial<InstallationShareSource> = {}) => {
     const current = registry.getInstallation(installationId)!;
-    const input: InstallationShareSource = {
-      accountId: owner, plugins: [], mcp: [], confirmations: [],
-      ...(kbIds === null ? {} : { knowledge: [...shareKnowledgeOf(current.shareSource), { kbIds, requestedAt: 1 }] }), ...extra,
-    };
-    // The operator is also the platform owner here: knowledge must still wait for the KB owner.
-    return registry.setInstallationShareSource(installationId, input, current.revision, { actor: { kind: "operator", id: "op" }, platformOwnerAccountId: owner });
+    const sourceAccountId = extra.accountId !== undefined ? extra.accountId : (current.shareSourceAccountId ?? owner);
+    return registry.setInstallationShareSource(installationId, {
+      accountId: sourceAccountId, plugins: [], mcp: [], confirmations: [],
+      knowledge: knowledge === undefined ? shareKnowledgeOf(current.shareSource) : knowledge, ...extra,
+    }, current.revision, { actor: { kind: "operator", id: "op" }, platformOwnerAccountId: owner });
   };
-  const confirm = (installationId: string, kbs: string[], as = owner) =>
-    call("POST", `/api/auth/v1/capability-shares/${installationId}/confirm`, as, { items: kbs.map((kb) => ({ item: `knowledge:${kb}`, level: "read" })), acknowledged: [] });
-  return { root, paths, registry, accounts, owner, stranger, credentials, clock, revoked, service, shares, call, request, confirm, group, other, agent, upstream, seen };
+  /**
+   * The operator's grant (`AdminService` does exactly this): the installation-audience share and its token are created first, then the
+   * entry naming it is written. Nothing waits for the KB owner.
+   */
+  const grant = async (installationId: string, kbIds: string[], ownerAccountId = owner) => {
+    const current = registry.getInstallation(installationId)!;
+    const label = registry.getDiscovered(current.connectionId, current.conversationId)?.displayName ?? current.conversationId;
+    const share = await service.create(ownerAccountId, { kbIds, audience: { kind: "installation", installationId }, label });
+    const entry: InstallationSharedKnowledge = { accountId: ownerAccountId, kbIds, shareId: share.shareId, confirmedAt: share.createdAt };
+    const installation = rewrite(installationId, [...shareKnowledgeOf(current.shareSource), entry]);
+    // The writer stamps `confirmedAt` itself (a caller cannot set it), so compare against what was stored rather than the input.
+    const stored = shareKnowledgeOf(installation.shareSource).find((item) => item.shareId === share.shareId) ?? entry;
+    return { share, entry: stored, installation };
+  };
+  return { root, paths, registry, accounts, owner, stranger, credentials, clock, revoked, service, shares, call, rewrite, grant, group, other, agent, upstream, seen };
 }
 
-test("legacy shareSource JSON without knowledge parses to none; malformed knowledge entries are dropped", () => {
+test("legacy shareSource JSON without knowledge parses to none; a grant without a share is not an entry", () => {
   const legacy = JSON.stringify({ accountId: "a1", plugins: [], mcp: [], confirmations: [] });
   const parsed = parseShareSource(legacy)!;
   expect(shareKnowledgeOf(parsed)).toEqual([]);
   expect(pendingShareItems(parsed)).toEqual([]);
   expect(installationKnowledgeRefs(parsed)).toEqual([]);
+  // A pending request of the older shape never took effect, so it is not an entry; a grant written before entries carried their owner
+  // falls back to the shareSource account; malformed rows are dropped.
   const mixed = parseShareSource(JSON.stringify({ accountId: "a1", plugins: [], mcp: [], confirmations: [], knowledge: [
-    { kbIds: ["kb1"], requestedAt: 5 }, { kbIds: ["kb2"], requestedAt: 6, shareId: "sh-1", confirmedAt: 7 }, { kbIds: [], requestedAt: 1 }, { kbIds: ["x"] }, "junk",
+    { kbIds: ["kb1"], requestedAt: 5 }, { kbIds: ["kb2"], requestedAt: 6, shareId: "sh-1", confirmedAt: 7 },
+    { accountId: "a2", kbIds: ["kb3"], shareId: "sh-2", confirmedAt: 8 }, { kbIds: [], shareId: "sh-3", confirmedAt: 9 }, { kbIds: ["x"] }, "junk",
   ] }))!;
-  expect(shareKnowledgeOf(mixed)).toEqual([{ kbIds: ["kb1"], requestedAt: 5 }, { kbIds: ["kb2"], requestedAt: 6, shareId: "sh-1", confirmedAt: 7 }]);
-  expect(pendingShareItems(mixed)).toEqual([{ item: "knowledge:kb1", level: "read", confirmedLevel: "read", kbId: "kb1" }]);
-  expect(installationKnowledgeRefs(mixed)).toEqual(["s:sh-1/kb2"]);
+  expect(shareKnowledgeOf(mixed)).toEqual([
+    { accountId: "a1", kbIds: ["kb2"], shareId: "sh-1", confirmedAt: 7 },
+    { accountId: "a2", kbIds: ["kb3"], shareId: "sh-2", confirmedAt: 8 },
+  ]);
+  expect(pendingShareItems(mixed)).toEqual([]);
+  expect(installationKnowledgeRefs(mixed)).toEqual(["s:sh-1/kb2", "s:sh-2/kb3"]);
 });
 
-test("a request is only ever pending, even when the operator is the source account's owner; the owner sees it", async () => {
+test("a grant is effective at once: the share, its token and the s: refs exist on the same save", async () => {
   const f = await fixture();
-  const requested = f.request(f.group.installationId, ["kb1", "bad id!", "kb2"]);
-  // Non-bare ids are dropped; nothing is confirmed by the writer.
-  expect(shareKnowledgeOf(requested.shareSource)).toEqual([{ kbIds: ["kb1", "kb2"], requestedAt: expect.any(Number) }]);
-  expect(pendingShareItems(requested.shareSource).map((p) => p.item)).toEqual(["knowledge:kb1", "knowledge:kb2"]);
-  expect(installationKnowledgeRefs(requested.shareSource)).toEqual([]);
-  expect(f.credentials.listKnowledgeShares().size).toBe(0);
-  // A caller cannot smuggle in a confirmation: an unknown shareId is dropped, the typed request stays pending.
-  const forged = f.request(f.group.installationId, null, { knowledge: [{ kbIds: ["kb1"], requestedAt: 1, shareId: "forged", confirmedAt: 2 }, { kbIds: ["kb1", "kb2"], requestedAt: 9 }] });
-  expect(shareKnowledgeOf(forged.shareSource).map((entry) => entry.shareId)).toEqual([undefined]);
-  // The host's own scope has no account to ask.
-  const hostScope = f.request(f.other.installationId, ["kb1"], { accountId: null });
-  expect(shareKnowledgeOf(hostScope.shareSource)).toEqual([]);
-
+  const { share, entry, installation } = await f.grant(f.group.installationId, ["kb1", "kb2"]);
+  const source = installation.shareSource!;
+  expect(shareKnowledgeOf(source)).toEqual([entry]);
+  expect(installationKnowledgeRefs(source)).toEqual([`s:${share.shareId}/kb1`, `s:${share.shareId}/kb2`]);
+  expect(pendingShareItems(source)).toEqual([]);
+  expect(f.registry.knowledgeShares().get(share.shareId)).toMatchObject({ state: "active", audience: { kind: "installation", installationId: f.group.installationId }, label: "产品群", ownerAccountId: f.owner });
+  expect(f.credentials.getKnowledgeShare(share.shareId)!.token).toStartWith("share-token-");
+  // The owner sees what the group reads; the token never reaches a view; another account sees nothing.
   const listed = await (await f.call("GET", "/api/auth/v1/capability-shares", f.owner))!.json() as { shares: any[] };
   const view = listed.shares.find((s) => s.installationId === f.group.installationId);
-  expect(view.knowledge).toEqual([{ kbIds: ["kb1", "kb2"], shareId: null, requestedAt: expect.any(Number), confirmedAt: null }]);
-  expect(view.pending.map((p: any) => p.item)).toEqual(["knowledge:kb1", "knowledge:kb2"]);
+  expect(view.knowledge).toEqual([{ accountId: f.owner, kbIds: ["kb1", "kb2"], shareId: share.shareId, confirmedAt: entry.confirmedAt }]);
+  expect(view.pending).toEqual([]);
+  expect(JSON.stringify(listed)).not.toContain(f.credentials.getKnowledgeShare(share.shareId)!.token);
   expect((await (await f.call("GET", "/api/auth/v1/capability-shares", f.stranger))!.json() as { shares: unknown[] }).shares).toEqual([]);
 });
 
-test("confirm creates an installation-audience share labelled with the group and records shareId; only the KB owner can", async () => {
+test("several accounts, several grants: each entry carries its own owner and share, and one never displaces another", async () => {
   const f = await fixture();
-  f.request(f.group.installationId, ["kb1", "kb2"]);
-  expect((await f.confirm(f.group.installationId, ["kb1"], f.stranger))!.status).toBe(404);
-  expect(f.service.list(f.owner)).toEqual([]);
-  // Knowledge is read-only: a write level is refused, and so is a KB nobody asked for.
-  const bad = await f.call("POST", `/api/auth/v1/capability-shares/${f.group.installationId}/confirm`, f.owner, { items: [{ item: "knowledge:kb1", level: "write" }], acknowledged: ["share_write"] });
-  expect(bad!.status).toBe(400);
-  expect((await f.confirm(f.group.installationId, ["kb3"]))!.status).toBe(409);
-
-  expect((await f.confirm(f.group.installationId, ["kb1"]))!.status).toBe(204);
-  const [share] = f.service.list(f.owner);
-  expect(share).toMatchObject({ kbIds: ["kb1"], audience: { kind: "installation", installationId: f.group.installationId }, audienceLabel: "产品群", label: "产品群", state: "active" });
+  const first = await f.grant(f.group.installationId, ["kb1"]);
+  const second = await f.grant(f.group.installationId, ["kb2"], f.stranger);
+  const third = await f.grant(f.group.installationId, ["kb1", "kb2"]);
   const source = f.registry.getInstallation(f.group.installationId)!.shareSource!;
-  expect(shareKnowledgeOf(source)).toEqual([
-    { kbIds: ["kb2"], requestedAt: expect.any(Number) },
-    { kbIds: ["kb1"], requestedAt: expect.any(Number), shareId: share!.shareId, confirmedAt: expect.any(Number) },
-  ]);
-  expect(installationKnowledgeRefs(source)).toEqual([`s:${share!.shareId}/kb1`]);
-  expect(pendingShareItems(source).map((p) => p.item)).toEqual(["knowledge:kb2"]);
-  // The token never reaches a view.
-  const token = f.credentials.getKnowledgeShare(share!.shareId)!.token;
-  const listed = JSON.stringify(await (await f.call("GET", "/api/auth/v1/capability-shares", f.owner))!.json());
-  expect(listed).not.toContain(token);
-  // Re-saving the request through the writer keeps the confirmed entry only when it is echoed back.
-  const resaved = f.request(f.group.installationId, null, { knowledge: [{ kbIds: ["kb1"], requestedAt: 0, shareId: share!.shareId }, { kbIds: ["kb2"], requestedAt: 0 }] });
-  expect(installationKnowledgeRefs(resaved.shareSource)).toEqual([`s:${share!.shareId}/kb1`]);
-  // A KB the owner does not have is rejected by K1 and the request stays pending.
-  f.request(f.group.installationId, ["kb_missing"]);
-  expect((await f.confirm(f.group.installationId, ["kb_missing"]))!.status).toBe(400);
-  expect(pendingShareItems(f.registry.getInstallation(f.group.installationId)!.shareSource).map((p) => p.item)).toContain("knowledge:kb_missing");
-  expect(f.service.list(f.owner)).toHaveLength(1);
+  // The plugin/MCP source account stays `owner`, yet the stranger's grant lives alongside and survives a source re-save.
+  expect(source.accountId).toBe(f.owner);
+  expect(shareKnowledgeOf(source)).toEqual([first.entry, second.entry, third.entry]);
+  expect(new Set(shareKnowledgeOf(source).map((entry) => entry.accountId))).toEqual(new Set([f.owner, f.stranger]));
+  expect(installationKnowledgeRefs(source)).toHaveLength(4);
+  const resaved = f.rewrite(f.group.installationId, undefined);
+  expect(shareKnowledgeOf(resaved.shareSource)).toEqual([first.entry, second.entry, third.entry]);
+  // Leaving one out removes only that one.
+  const trimmed = f.rewrite(f.group.installationId, [first.entry, third.entry]);
+  expect(installationKnowledgeRefs(trimmed.shareSource)).toEqual([`s:${first.share.shareId}/kb1`, `s:${third.share.shareId}/kb1`, `s:${third.share.shareId}/kb2`]);
+  expect(f.registry.knowledgeShares().get(second.share.shareId)!.state).toBe("active");
 });
 
-test("decline removes the pending request and creates no share", async () => {
+test("the writer only keeps a grant the platform really issued: forged, foreign and mismatched entries are dropped", async () => {
   const f = await fixture();
-  f.request(f.group.installationId, ["kb1", "kb2"]);
-  const response = await f.call("POST", `/api/auth/v1/capability-shares/${f.group.installationId}/decline`, f.owner, { items: [{ item: "knowledge:kb1" }] });
-  expect(response!.status).toBe(204);
-  const source = f.registry.getInstallation(f.group.installationId)!.shareSource!;
-  expect(shareKnowledgeOf(source)).toEqual([{ kbIds: ["kb2"], requestedAt: expect.any(Number) }]);
-  expect(f.service.list(f.owner)).toEqual([]);
-  expect(f.credentials.listKnowledgeShares().size).toBe(0);
+  const mine = await f.grant(f.group.installationId, ["kb1"]);
+  const elsewhere = await f.grant(f.other.installationId, ["kb1"]);
+  const forged = f.rewrite(f.group.installationId, [
+    { accountId: f.owner, kbIds: ["kb1"], shareId: "forged", confirmedAt: 1 },
+    { ...mine.entry, shareId: elsewhere.share.shareId },
+    { ...mine.entry, accountId: f.stranger },
+    { ...mine.entry, kbIds: ["kb2"] },
+    mine.entry,
+  ] as InstallationSharedKnowledge[]);
+  // The KB allowlist of a share also bounds what its entry may claim.
+  expect(shareKnowledgeOf(forged.shareSource)).toEqual([mine.entry]);
+  expect(installationKnowledgeRefs(forged.shareSource)).toEqual([`s:${mine.share.shareId}/kb1`]);
+  // A KBs grant does not need a source account: it names its owner on the entry.
+  const hostScope = f.rewrite(f.group.installationId, [mine.entry], { accountId: null });
+  expect(shareKnowledgeOf(hostScope.shareSource)).toEqual([mine.entry]);
 });
 
-async function confirmed(f: Awaited<ReturnType<typeof fixture>>, installationId = f.group.installationId) {
-  f.request(installationId, ["kb1"]);
-  expect((await f.confirm(installationId, ["kb1"]))!.status).toBe(204);
-  const [share] = f.service.list(f.owner).filter((s) => s.audience.kind === "installation" && s.audience.installationId === installationId);
-  return share!;
-}
-
-test("withdraw from the capability-shares page clears the entries and withdraws the share", async () => {
+test("knowledge is never pending on the account side: confirm and decline refuse it", async () => {
   const f = await fixture();
-  const share = await confirmed(f);
+  await f.grant(f.group.installationId, ["kb1"]);
+  const confirmed = await f.call("POST", `/api/auth/v1/capability-shares/${f.group.installationId}/confirm`, f.owner, { items: [{ item: "knowledge:kb1", level: "read" }], acknowledged: [] });
+  expect(confirmed!.status).toBe(400);
+  const declined = await f.call("POST", `/api/auth/v1/capability-shares/${f.group.installationId}/decline`, f.owner, { items: [{ item: "knowledge:kb1" }] });
+  expect(declined!.status).toBe(409);
+  expect(installationKnowledgeRefs(f.registry.getInstallation(f.group.installationId)!.shareSource)).toHaveLength(1);
+});
+
+test("withdraw from the capability-shares page clears the entries and withdraws every share", async () => {
+  const f = await fixture();
+  const first = await f.grant(f.group.installationId, ["kb1"]);
+  const second = await f.grant(f.group.installationId, ["kb2"], f.stranger);
   expect((await f.call("POST", `/api/auth/v1/capability-shares/${f.group.installationId}/withdraw`, f.owner))!.status).toBe(204);
   expect(f.registry.getInstallation(f.group.installationId)!.shareSource).toBeNull();
   await f.service.reconcile();
-  expect(f.registry.knowledgeShares().get(share.shareId)!.state).toBe("withdrawn");
+  expect(f.registry.knowledgeShares().get(first.share.shareId)!.state).toBe("withdrawn");
+  expect(f.registry.knowledgeShares().get(second.share.shareId)!.state).toBe("withdrawn");
   expect(f.credentials.listKnowledgeShares().size).toBe(0);
-  expect(f.revoked).toEqual([`voxloom:share:${share.shareId}`]);
+  expect(f.revoked).toEqual([`voxloom:share:${first.share.shareId}`, `voxloom:share:${second.share.shareId}`]);
 });
 
 test("withdrawing the share itself (withdraw_knowledge_share path) removes the entry in the same call", async () => {
   const f = await fixture();
-  const share = await confirmed(f);
-  f.request(f.group.installationId, ["kb2"]);
+  const { share, entry } = await f.grant(f.group.installationId, ["kb1"]);
+  const kept = await f.grant(f.group.installationId, ["kb2"]);
   await f.service.withdraw(f.owner, share.shareId);
   const source = f.registry.getInstallation(f.group.installationId)!.shareSource!;
-  expect(installationKnowledgeRefs(source)).toEqual([]);
-  // Only the pending request is left; it can be confirmed again, creating a fresh share.
-  expect(shareKnowledgeOf(source)).toEqual([{ kbIds: ["kb2"], requestedAt: expect.any(Number) }]);
-  expect(resolveKnowLoomScopeSources(f.paths, f.credentials, { installationId: f.group.installationId }).sources.has(`s:${share.shareId}`)).toBe(false);
+  expect(shareKnowledgeOf(source)).toEqual([kept.entry]);
+  expect(installationKnowledgeRefs(source)).toEqual([`s:${kept.share.shareId}/kb2`]);
+  expect(resolveKnowLoomScopeSources(f.paths, f.credentials, { installationId: f.group.installationId }).sources.has(`s:${entry.shareId}`)).toBe(false);
 });
 
 test("owner disabled: reconcile withdraws the share and clears the entry", async () => {
   const f = await fixture();
-  const share = await confirmed(f);
+  const { share } = await f.grant(f.group.installationId, ["kb1"]);
   f.accounts.setUserEnabled(f.owner, false);
   await f.service.reconcile();
   expect(f.registry.knowledgeShares().get(share.shareId)!.state).toBe("withdrawn");
@@ -212,11 +226,11 @@ test("owner disabled: reconcile withdraws the share and clears the entry", async
   expect(f.credentials.listKnowledgeShares().size).toBe(0);
 });
 
-test("the operator removing a confirmed entry (or the source) leaves no live share after the grace window", async () => {
+test("the operator removing a grant (or the source) leaves no live share after the grace window", async () => {
   const f = await fixture();
-  const share = await confirmed(f);
+  const { share } = await f.grant(f.group.installationId, ["kb1"]);
   // Echoing nothing back removes the entry at once.
-  f.request(f.group.installationId, null, { knowledge: [] });
+  f.rewrite(f.group.installationId, []);
   expect(installationKnowledgeRefs(f.registry.getInstallation(f.group.installationId)!.shareSource)).toEqual([]);
   // The share is no longer referenced; a fresh one is spared, an old one is withdrawn on the next reconcile.
   await f.service.reconcile();
@@ -228,7 +242,7 @@ test("the operator removing a confirmed entry (or the source) leaves no live sha
 
 test("run scope: the group's own installation gets the s: refs; the source resolves only for it; withdraw cuts the next call", async () => {
   const f = await fixture();
-  const share = await confirmed(f);
+  const { share } = await f.grant(f.group.installationId, ["kb1"]);
   const ref = `s:${share.shareId}/kb1`;
   const token = f.credentials.getKnowledgeShare(share.shareId)!.token;
   let privateServer: { id: string; config: Record<string, any> } | undefined;
@@ -267,7 +281,7 @@ test("run scope: the group's own installation gets the s: refs; the source resol
 
 test("scope server admits an installation share only to a grant of that installation", async () => {
   const f = await fixture();
-  const share = await confirmed(f);
+  const { share } = await f.grant(f.group.installationId, ["kb1"]);
   const ref = `s:${share.shareId}/kb1`;
   const proxy = await startKnowloomScopeServer({
     root: join(f.root, "scope-direct"),
@@ -288,7 +302,7 @@ test("scope server admits an installation share only to a grant of that installa
 
 test("QA lane resolution (briefs and answers) sees the lent KB only with the group's installationId", async () => {
   const f = await fixture();
-  const share = await confirmed(f);
+  const { share } = await f.grant(f.group.installationId, ["kb1"]);
   const ref = `s:${share.shareId}/kb1`;
   const ctx = { paths: f.paths, credentials: f.credentials };
   const without = await answerFromBoundKnowloomKbs(ctx, [ref], "什么是 kb1？");

@@ -15,6 +15,7 @@ import { writeSettings } from "../src/config/settings.ts";
 import { createMcpMountHost } from "../src/mcp/mount-host.ts";
 import { sharedMcpFingerprint } from "../src/mcp/shared-mcp.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
+import { installationKnowledgeRefs, pendingShareItems } from "../src/share-source.ts";
 import { Registry, REGISTRY_SCHEMA_VERSION } from "../src/storage/registry.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
 import { startMockMcpServer } from "./fixtures/mcp-server.ts";
@@ -54,6 +55,8 @@ function setup(options: { worker?: string; notice?: import("../src/accounts/shar
   const enabled = new Set([X]);
   const plugins = new Map<string, { id: string; label: string }[]>([[X, [{ id: "a1", label: "Alpha" }, { id: "dws", label: "钉钉" }]]]);
   const offers = new Map<string, {kbId:string;name:string}[]>([[X,[{kbId:"offered",name:"Offered"}]]]);
+  // K2: the operator's grant creates the installation-audience share straight away (the real port wraps KnowledgeShareService).
+  let shareCounter = 0;
   const groupSharing: GroupSharingPort = {
     knowledgeBases: async id => offers.get(id) ?? [],
     knowledgeRequestAllowed: (id, kbIds) => enabled.has(id) && kbIds.every(kbId => offers.get(id)?.some(kb => kb.kbId === kbId) === true),
@@ -62,6 +65,13 @@ function setup(options: { worker?: string; notice?: import("../src/accounts/shar
     installedPlugins: async (id) => plugins.get(id) ?? [],
     listCandidates: () => [...enabled].map((accountId) => ({ accountId, displayName: "小王" })),
     mcpServers: (id) => host.list(id).map(({ serverId, label }) => ({ serverId, label })),
+    openKnowledgeShare: async ({ ownerAccountId, installationId, kbIds }) => {
+      const shareId = `kb-share-${++shareCounter}`;
+      const now = Date.now();
+      registry.knowledgeShares().create({ shareId, ownerAccountId, kbIds: [...kbIds], audience: { kind: "installation", installationId }, label: "g1", now });
+      return { shareId, confirmedAt: now };
+    },
+    revokeKnowledgeShare: async (_ownerAccountId, shareId) => { registry.knowledgeShares().withdraw(shareId, Date.now()); },
   };
   const admin = new AdminService({
     registry, workspaces, paths, credentials, sharedMcpTools,
@@ -453,32 +463,85 @@ test("canonical shared-only input is validated and survives reload", async () =>
 });
 
 
-test("knowledge requests reject private and stale offers and allow removal", async () => {
+test("a knowledge grant takes effect on save; private or no-longer-offered KBs are refused", async () => {
  const f = setup();
  const save = (knowledge: unknown) => f.admin.setInstallationShareSource(f.id,{shareSource:{accountId:X,knowledge},expectedRevision:rev(f),acknowledged:["account_share"]});
  await expect(save([{kbIds:["private"]}])).rejects.toMatchObject({code:"group_share_knowledge_unavailable"});
- await save([{kbIds:["offered"]}]);
- expect(f.admin.installation(f.id).shareSource?.knowledge?.[0]?.shareId).toBeUndefined();
+ const saved = await save([{kbIds:["offered"]}]);
+ // Effective at once: the entry names its owner and the live share, and the group's runs get the `s:` ref.
+ expect(saved.shareSource?.knowledge?.[0]).toMatchObject({ accountId: X, kbIds: ["offered"] });
+ const shareId = saved.shareSource!.knowledge![0]!.shareId;
+ expect(f.registry.knowledgeShares().get(shareId)!.state).toBe("active");
+ expect(pendingShareItems(saved.shareSource).some((item) => item.item.startsWith("knowledge:"))).toBe(false);
  f.offers.set(X,[]);
  await expect(save([{kbIds:["offered"]}])).rejects.toMatchObject({code:"group_share_knowledge_unavailable"});
- await expect(f.admin.setInstallationShareSource(f.id,{shareSource:{accountId:X},expectedRevision:rev(f)})).rejects.toMatchObject({code:"group_share_knowledge_unavailable"});
+ // The grant already exists, so an absent offer catalog neither revalidates nor drops it.
+ await f.admin.setInstallationShareSource(f.id,{shareSource:{accountId:X},expectedRevision:rev(f)});
+ expect(f.admin.installation(f.id).shareSource?.knowledge?.[0]?.shareId).toBe(shareId);
  await save([]);
  expect(f.admin.installation(f.id).shareSource?.knowledge ?? []).toEqual([]);
 });
 
+test("one group reads KBs of several accounts, each granted in the same save", async () => {
+ const f = setup();
+ f.enabled.add(Y);
+ f.offers.set(Y,[{kbId:"y-offered",name:"Y Offered"}]);
+ const save = (knowledge: unknown) => f.admin.setInstallationShareSource(f.id,{shareSource:{accountId:X,knowledge},expectedRevision:rev(f),acknowledged:["account_share"]});
+ const first = await save([{kbIds:["offered"]}]);
+ const xEntry = first.shareSource!.knowledge![0]!;
+ const both = await save([{shareId:xEntry.shareId,kbIds:xEntry.kbIds},{accountId:Y,kbIds:["y-offered"]}]);
+ // The plugin/MCP source stays X, yet Y's grant is kept beside it with its own share.
+ expect(both.shareSource?.accountId).toBe(X);
+ expect(both.shareSource?.knowledge?.map((entry) => entry.accountId)).toEqual([X, Y]);
+ const shareIds = both.shareSource!.knowledge!.map((entry) => entry.shareId);
+ expect(new Set(shareIds).size).toBe(2);
+ expect(shareIds.every((id) => f.registry.knowledgeShares().get(id)?.state === "active")).toBe(true);
+ expect(installationKnowledgeRefs(both.shareSource)).toEqual([`s:${xEntry.shareId}/offered`, `s:${shareIds[1]}/y-offered`]);
+});
 
-test("unavailable offer catalogs fail closed; existing confirmed grants can be kept and removed", async () => {
+test("a saved grant narrows to the KBs the operator kept; an empty selection removes it", async () => {
+ const f = setup();
+ f.offers.set(X,[{kbId:"offered",name:"Offered"},{kbId:"second",name:"Second"},{kbId:"third",name:"Third"}]);
+ const save = (knowledge: unknown) => f.admin.setInstallationShareSource(f.id,{shareSource:{accountId:X,knowledge},expectedRevision:rev(f),acknowledged:["account_share"]});
+ const saved = await save([{kbIds:["offered","second"]}]);
+ const entry = saved.shareSource!.knowledge![0]!;
+ // Removing one KB of a saved grant is a narrowing, not a full remove: the share stays open for the KBs that remain.
+ // "third" is offered by X but was never part of this grant, so only the grant's own membership can decide; it is dropped.
+ const narrowed = await save([{shareId:entry.shareId,kbIds:["second","third"]}]);
+ expect(narrowed.shareSource?.knowledge).toHaveLength(1);
+ expect(narrowed.shareSource?.knowledge?.[0]).toMatchObject({ shareId: entry.shareId, kbIds: ["second"] });
+ expect(f.registry.knowledgeShares().get(entry.shareId)!.state).toBe("active");
+ const cleared = await save([{shareId:entry.shareId,kbIds:[]}]);
+ expect(cleared.shareSource?.knowledge ?? []).toEqual([]);
+});
+
+test("pointing the plugin/MCP source at another account keeps every account's knowledge grants", async () => {
+ const f = setup();
+ f.enabled.add(Y);
+ f.offers.set(Y,[{kbId:"y-offered",name:"Y Offered"}]);
+ const save = (knowledge: unknown) => f.admin.setInstallationShareSource(f.id,{shareSource:{accountId:X,knowledge},expectedRevision:rev(f),acknowledged:["account_share"]});
+ const saved = await save([{kbIds:["offered"]},{accountId:Y,kbIds:["y-offered"]}]);
+ const shareIds = saved.shareSource!.knowledge!.map((entry) => entry.shareId);
+ const updated = await f.admin.setInstallationGroupSharing(f.id,{mode:"mcp",sourceAccountId:Y,expectedRevision:rev(f),acknowledged:["account_share"]});
+ expect(updated.groupShareMode).toBe("mcp");
+ // The KB grants never follow the plugin/MCP source, so switching it to Y keeps X's and Y's entries intact.
+ expect(updated.shareSource?.accountId).toBe(Y);
+ expect(updated.shareSource?.knowledge?.map((entry) => entry.shareId)).toEqual(shareIds);
+ expect(updated.shareSource?.knowledge?.find((entry) => entry.accountId === Y)?.kbIds).toEqual(["y-offered"]);
+ expect(updated.shareSource?.knowledge?.find((entry) => entry.accountId === X)?.kbIds).toEqual(["offered"]);
+});
+
+
+test("unavailable offer catalogs fail closed; an existing grant can only be removed", async () => {
  const f = setup();
  const save = (knowledge: unknown) => f.admin.setInstallationShareSource(f.id,{shareSource:{accountId:X,knowledge},expectedRevision:rev(f),acknowledged:["account_share"]});
- await save([{kbIds:["offered"]}]);
- f.registry.knowledgeShares().create({shareId:"existing",ownerAccountId:X,kbIds:["offered"],audience:{kind:"installation",installationId:f.id},label:"",now:1});
- f.registry.recordKnowledgeShareConfirmed(f.id,X,{kbIds:["offered"],shareId:"existing"});
+ const saved = await save([{kbIds:["offered"]}]);
+ const shareId = saved.shareSource!.knowledge![0]!.shareId;
  f.groupSharing.knowledgeBases = async () => { throw new Error("offline secret"); };
  expect((await f.admin.groupSharingCandidates(f.id))[0]?.knowledgeBases).toEqual([]);
  await expect(save([{kbIds:["forged"]}])).rejects.toMatchObject({code:"group_share_knowledge_unavailable"});
- await save([{shareId:"existing"}]);
- expect(f.admin.installation(f.id).shareSource?.knowledge?.[0]?.shareId).toBe("existing");
- expect(f.registry.knowledgeShares().get("existing")?.state).toBe("active");
+ // Keeping a saved grant re-checks the live offer, so an offline catalog refuses the keep as well; dropping it never needs the catalog.
+ await expect(save([{shareId,kbIds:["offered"]}])).rejects.toMatchObject({code:"group_share_knowledge_unavailable"});
  await save([]);
  expect(f.admin.installation(f.id).shareSource?.knowledge ?? []).toEqual([]);
 });

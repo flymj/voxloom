@@ -166,23 +166,37 @@ test("a source account can see and withdraw its shared-only group", async () => 
   expect(h.page.node.textContent).not.toContain("销售群"); h.dispose();
 });
 
-// K2: a group asking for a knowledge base of this account; read-only wording, no write acknowledgement.
-test("a pending knowledge request is its own row; 同意 posts the item at read level with no write acknowledgement", async () => {
+// K2: a knowledge grant takes effect when the operator saves, so it is listed read-only and a legacy pending/knowledge row is never confirmable.
+test("a knowledge grant is listed read-only while only the write item stays confirmable", async () => {
   const posted: Array<[string, any]> = [];
-  let rows: any[] = [{ installationId: "i-k", conversationName: "产品群", agentName: "产品助手", mode: "mcp", pluginIds: [], sharedMcp: [], plugins: [],
-    knowledge: [{ kbIds: ["kb_docs"], shareId: null, requestedAt: 1, confirmedAt: null }], pending: [{ item: "knowledge:kb_docs", level: "read", confirmedLevel: "read" }], confirmations: [], lastChange: null, recentUse: [] }];
+  const rows: any[] = [
+    { installationId: "i-k", conversationName: "产品群", agentName: "产品助手", mode: "mcp", pluginIds: [], sharedMcp: [], plugins: [],
+      knowledge: [{ accountId: "u-1", kbIds: ["kb_docs"], shareId: "sh-1", confirmedAt: 7 }], pending: [{ item: "knowledge:kb_docs", level: "write", confirmedLevel: "write" }], confirmations: [], lastChange: null, recentUse: [] },
+    { installationId: "i-w", conversationName: "写群", agentName: "写助手", mode: "mcp", pluginIds: [], sharedMcp: [{ serverId: "crm", tools: [{ name: "update_deal", access: "write" }] }], plugins: [],
+      knowledge: [], pending: [{ item: "mcp:crm/update_deal", level: "write", confirmedLevel: "write" }], confirmations: [], lastChange: null, recentUse: [] },
+  ];
   const h = await featureHarness("./features/capability-shares/index.ts", "createCapabilitySharesPage", async (path, options) => {
-    if (options?.method === "POST") { posted.push([path, options.body]); rows = []; return {}; }
+    if (options?.method === "POST") { posted.push([path, options.body]); return {}; }
     if (path === PATH) return { shares: rows };
     throw new Error("unexpected " + path);
   });
   await h.page.refresh(); await flush();
-  const row = h.page.node.querySelectorAll("tr").find((tr: any) => tr.textContent.includes("产品群"));
-  for (const part of ["群知识库", "知识库 kb_docs", "待你确认"]) expect(row.textContent).toContain(part);
-  row.click(); await flush();
-  expect(h.page.node.textContent).toContain("只能检索这些知识库");
-  expect(h.page.node.textContent).not.toContain("不会再逐次询问你");
-  h.button("同意").click(); await flush(); dialogButton(h, "同意").click(); await flush();
-  expect(posted).toEqual([[`${PATH}/i-k/confirm`, { items: [{ item: "knowledge:kb_docs", level: "read" }], acknowledged: [] }]]);
+  const listed = () => h.page.node.querySelectorAll("tr").map((tr: any) => tr.textContent);
+  // A group that only reads the account's KBs still gets a row: its knowledge share is what it uses.
+  expect(listed().some((text: string) => text.includes("产品群"))).toBe(true);
+  expect(listed().some((text: string) => text.includes("群知识库"))).toBe(true);
+  expect(listed().some((text: string) => text.includes("写群"))).toBe(true);
+  expect(h.page.node.textContent).toContain("知识库 kb_docs");
+  // The legacy knowledge item is dropped by name (its level is "write", so no level rule could hide it): the grant needs no confirmation.
+  h.page.node.querySelectorAll("tr").find((tr: any) => tr.textContent.includes("产品群")).click(); await flush();
+  expect(h.page.node.textContent).toContain("群可读你的知识库");
+  expect(h.page.node.textContent).not.toContain("待确认");
+  expect(h.page.node.querySelectorAll("button").map((b: any) => b.textContent)).not.toContain("同意");
+  h.page.node.querySelectorAll("tr").find((tr: any) => tr.textContent.includes("写群")).click(); await flush();
+  expect(h.page.node.textContent).toContain("1 项待你确认");
+  expect(h.page.node.textContent).toContain("crm/update_deal · 写");
+  // The selected group's detail never mentions the other group's knowledge.
+  expect(h.page.node.querySelector(".vc-detail")!.textContent).not.toContain("kb_docs");
+  expect(posted).toEqual([]);
   h.dispose();
 });
