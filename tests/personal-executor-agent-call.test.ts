@@ -13,6 +13,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadTenantAgentDefinition } from "../src/accounts/personal-tools/agent-run.ts";
+import { checkedDeliveryAnswer } from "./helpers/checked-delivery.ts";
 import type { PersonalActionDriver } from "../src/accounts/personal-tools/action-driver.ts";
 import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
 import type { PersonalTaskView } from "../src/accounts/personal-tools/http-contract.ts";
@@ -83,6 +84,8 @@ function fakeUpstream() {
         if (body.stream === false) return Response.json({ id: "c1", object: "chat.completion", created: 1, model: "m", choices: [{ index: 0, message: delta, finish_reason: finish }] });
         return new Response([chunk(delta, null), chunk({}, finish)].map(c => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
       };
+      const checkedAnswer = checkedDeliveryAnswer(body.messages, body.tools);
+      if (checkedAnswer !== null) return respond({ role: "assistant", content: checkedAnswer }, "stop");
       if (who === undefined) return respond({ role: "assistant", content: "Done." }, "stop");
       const afterMarker = body.messages.slice(markerIndex);
       const results = afterMarker.filter(m => m.role === "tool").map(m => String(typeof m.content === "string" ? m.content : JSON.stringify(m.content)));

@@ -10,6 +10,7 @@ import { chmodSync, chownSync, mkdtempSync, readdirSync, realpathSync, rmSync, w
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PersonalActionDriver } from "../src/accounts/personal-tools/action-driver.ts";
+import { checkedDeliveryAnswer } from "./helpers/checked-delivery.ts";
 import type { PersonalActionId } from "../src/accounts/personal-tools/model.ts";
 import { ChannelTaskCoordinator } from "../src/accounts/personal-tools/channel-coordinator.ts";
 import { decideChannelAdmission } from "../src/accounts/personal-tools/channel-admission.ts";
@@ -47,7 +48,7 @@ const listing = (dir: string): string[] => {
 type Step = "search" | "ask" | "create" | "hold";
 /** Upstream script per marker found in the conversation text; the final answer is `Done <marker>`. */
 function fakeUpstream(scripts: Record<string, Step[]>) {
-  const log = { requests: [] as string[] };
+  const log = { requests: [] as string[], deliveries: [] as string[] };
   // One gate per marker, so one held task can be released while another stays held.
   const gates = new Map<string, { promise: Promise<void>; open: () => void }>();
   const gateFor = (marker: string) => { let g = gates.get(marker); if (g === undefined) { let open!: () => void; g = { promise: new Promise<void>((r) => { open = r; }), open }; gates.set(marker, g); } return g; };
@@ -58,6 +59,14 @@ function fakeUpstream(scripts: Record<string, Step[]>) {
     async fetch(request) {
       if (new URL(request.url).pathname !== "/chat/completions") return new Response("no", { status: 404 });
       const body = await request.json() as { messages: Array<{ role: string }>; tools?: Array<{ function?: { name?: string } }>; stream?: boolean };
+      const checkedAnswer = checkedDeliveryAnswer(body.messages, body.tools);
+      if (checkedAnswer !== null) {
+        log.deliveries.push(JSON.stringify(body.messages));
+        const message = { role: "assistant", content: checkedAnswer };
+        if (body.stream === false) return Response.json({ id: "delivery", object: "chat.completion", model: "m", choices: [{ index: 0, message, finish_reason: "stop" }] });
+        const chunk = { id: "delivery", object: "chat.completion.chunk", model: "m", choices: [{ index: 0, delta: message, finish_reason: null }] };
+        return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: ${JSON.stringify({ ...chunk, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
+      }
       const text = JSON.stringify(body.messages);
       log.requests.push(text);
       const marker = Object.keys(scripts).filter((m) => text.includes(m)).sort((a, b) => text.lastIndexOf(b) - text.lastIndexOf(a))[0];
