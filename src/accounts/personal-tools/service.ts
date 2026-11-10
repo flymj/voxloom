@@ -29,6 +29,9 @@ import { SHARED_MCP_HIGH_HOURLY_LIMIT, SHARED_MCP_WRITE_HOURLY_LIMIT, sharedMcpE
 import { DynamicKnowledgeService } from "../../knowledge/dynamic-service.ts";
 import { extractFacts, recordExtractedFacts, type FactExtractorPort } from "../../knowledge/fact-extractor.ts";
 import { correctionRecorder, recordRunMemoryUsage, type InjectedMemory } from "../../knowledge/memory-usage.ts";
+import { buildProcedureOutline } from "../../knowledge/procedure-outline.ts";
+import { narrationFromTrace } from "../../presentation/run-narration.ts";
+import { renderSkillDraftOffer, SKILL_DRAFT_OFFER_MAX } from "../../memory/skill-candidates.ts";
 import { knowledgeSignalKind } from "../../knowledge/conversation-observer.ts";
 import { isKnowledgeQuestion } from "../../knowledge/intent.ts";
 import { OutcomeMemory } from "../../knowledge/outcome-memory.ts";
@@ -109,7 +112,7 @@ import type {
   PersonalAccountView, PersonalAdmittedRequest, PersonalProvider, PersonalRequestAgent, PersonalRequestSource, PersonalRuntimeClaim, PersonalTaskPolicy, PersonalTaskRequest,
 } from "./model.ts";
 import { createRehearsalActionDriver } from "./rehearsal-driver.ts";
-import { boundTraceDetail, RunTraceProjector, traceFailure, type TraceLevel, type TraceMasks, type TraceStepInput } from "../../trace/run-trace.ts";
+import { boundTraceDetail, RunTraceProjector, traceFailure, type TraceLevel, type TraceMasks, type TraceStep, type TraceStepInput } from "../../trace/run-trace.ts";
 import { PersonalTraceStore, type TracePage } from "../../trace/trace-store.ts";
 import { MachineExecutionError, type MachineExecutionPort } from "../machine-protocol.ts";
 import { chatOperationName, describeSelf, selfContextSection, selfOperationStatuses, type SelfContextInput } from "./self-context.ts";
@@ -336,7 +339,9 @@ interface Tracked {
   /** Host-observed tool/resource outcomes of this run (outcome memory). */
   outcomes: RunOutcomeCollector;
   /** Personal memory of this private task (owner x agent store), when the feature is on and the store opened. */
-  personal?: { store: WorkspaceStore; accountId: string; agentOwnerId: string; agentId: string; question: string; seq: number; candidateIds: string[]; learned: boolean; recordedOutcomes?: boolean; sourceForgetEpoch: number };
+  personal?: { store: WorkspaceStore; accountId: string; agentOwnerId: string; agentId: string; question: string; seq: number; candidateIds: string[]; learned: boolean; recordedOutcomes?: boolean; sourceForgetEpoch: number;
+    /** C1: skill drafts listed in this run's offer block; marked offered when the run is bound. */
+    offeredDrafts?: string[] };
   /** Executor mode: the executor chosen at start (dispatch, resume, status, cancel, await, release all use it). Null in-process. */
   target: ExecTarget | null;
   knowledge?: PersonalKnowledgeLease;
@@ -689,6 +694,9 @@ function memoryBlockName(section: string): string {
   const match = /^MEMORY_([A-Z0-9_]+)/.exec(section);
   return match === null ? "memory_section" : `memory_${match[1]!.toLowerCase()}`;
 }
+
+/** C2: narration-relevant trace steps read for one outline. */
+const PROCEDURE_OUTLINE_TRACE_STEPS = 400;
 
 export class PersonalToolsService implements PersonalHttpService {
   readonly #store: PersonalControlStore;
@@ -2807,13 +2815,17 @@ export class PersonalToolsService implements PersonalHttpService {
         person: (plan.person ?? []).length,
         truncated: plan.profileTruncated, injected: rechecked.candidateIds.length,
       });
-      if (rechecked.sections.length === 0) return input;
+      // C1: drafts nobody was told about, offered only to a run that really holds both skill-draft tools (the voxloom_admin eligibility).
+      const offer = this.#skillDraftOffer(tracked, request, store);
+      if (offer !== null) tracked.personal.offeredDrafts = offer.ids;
+      const sections = offer === null ? rechecked.sections : [...rechecked.sections, offer.section];
+      if (sections.length === 0) return input;
       // Memory is per-task content: suffix blocks keep the stable prefix cache-friendly and fill the manifest's memory counts.
       const instructionBlocks = orderInstructionBlocks([
         ...(input.instructionBlocks !== undefined && input.instructionBlocks.length > 0
           ? input.instructionBlocks
           : input.instructions.map((text, index) => ({ name: `instruction_${index}`, text, stability: "prefix" as const }))),
-        ...rechecked.sections.map(section => ({ name: memoryBlockName(section), text: section, stability: "suffix" as const })),
+        ...sections.map(section => ({ name: memoryBlockName(section), text: section, stability: "suffix" as const })),
       ]);
       return { ...input, instructionBlocks, instructions: instructionBlocks.map(block => block.text) };
     } catch (error) {
@@ -2824,8 +2836,31 @@ export class PersonalToolsService implements PersonalHttpService {
 
   #bindPersonalMemory(tracked: Tracked): void {
     const personal = tracked.personal;
-    if (personal === undefined || tracked.runtimeRunId === null || personal.candidateIds.length === 0) return;
-    try { personal.store.memoryInjections().bind(tracked.requestId, personal.seq, personal.candidateIds, tracked.runtimeRunId); } catch { /* best effort */ }
+    if (personal === undefined || tracked.runtimeRunId === null) return;
+    if (personal.candidateIds.length > 0) {
+      try { personal.store.memoryInjections().bind(tracked.requestId, personal.seq, personal.candidateIds, tracked.runtimeRunId); } catch { /* best effort */ }
+    }
+    // C1: the offer block reached a submitted run; the drafts count as offered from now on (once, never again).
+    const offered = personal.offeredDrafts;
+    if (offered !== undefined && offered.length > 0) {
+      personal.offeredDrafts = [];
+      try { personal.store.memory().markSkillCandidatesOffered(offered); } catch { /* best effort: a draft may be offered once more */ }
+    }
+  }
+
+  /**
+   * C1: the `MEMORY_SKILL_DRAFTS` section for this run, or null. The tools it names (promote_skill_candidate, dismiss_skill_candidate) are
+   * granted exactly when the run is eligible for voxloom_admin: a human-triggered run of the owner's own account (not scheduled, delegated,
+   * agent_call, A2A, MCP or twin; admin wired). Group-sourced and delegated runs never reach this point (see {@link #withPersonalMemory}).
+   * `tracked.sharedPlugins` is still null here; it only exists for group-member runs, which were returned earlier.
+   */
+  #skillDraftOffer(tracked: Tracked, request: PersonalAdmittedRequest, store: WorkspaceStore): { section: string; ids: string[] } | null {
+    try {
+      if (this.#admin === null || this.#adminRefusal(tracked, request.source.provider, false) !== null) return null;
+      const drafts = store.memory().unofferedSkillCandidates(SKILL_DRAFT_OFFER_MAX);
+      const section = renderSkillDraftOffer(drafts);
+      return section === null ? null : { section, ids: drafts.map(d => d.candidateId) };
+    } catch { return null; }
   }
 
   /** A native CLI result the host itself saw is an outcome fact (design 2026-11-04 §1). */
@@ -2877,6 +2912,26 @@ export class PersonalToolsService implements PersonalHttpService {
     } catch (error) { this.#noteFailure(tracked, "memory.personal.learn_failed", "个人记忆学习失败", error, "warn"); }
   }
 
+  /**
+   * C2: how this completed task was done, from its own step trace (the last PROCEDURE_OUTLINE_TRACE_STEPS narration-relevant steps), for
+   * the fact extractor. Null below 3 tool steps and on any error: the extractor then runs exactly as without an outline.
+   */
+  #procedureOutline(tracked: Tracked): string[] | null {
+    if (this.#traces === null) return null;
+    try {
+      const userId = traceUserId(tracked);
+      const relevant = new Set(["model.requested", "model.text", "model.tool.request.completed", "task.admitted", "run.prepared", "run.started", "run.completed", "run.failed"]);
+      const steps: TraceStep[] = [];
+      for (let after = 0, guard = 0; guard < 40; guard += 1) {
+        const page = this.#traces.read(userId, tracked.requestId, { after, limit: 500 });
+        for (const step of page.steps) if (relevant.has(step.kind)) steps.push(step);
+        if (!page.hasMore) break;
+        after = page.nextAfter;
+      }
+      return buildProcedureOutline(narrationFromTrace(steps.slice(-PROCEDURE_OUTLINE_TRACE_STEPS)));
+    } catch { return null; }
+  }
+
   /** Today's "question + answer" transcript chunk, stored as an `episode` (P1-1 fallback). */
   #learnEpisode(tracked: Tracked, personal: NonNullable<Tracked["personal"]>, text: string, epoch: number, now: number): void {
     const store = personal.store;
@@ -2898,7 +2953,9 @@ export class PersonalToolsService implements PersonalHttpService {
     const runId = tracked.runtimeRunId ?? tracked.requestId;
     try {
       const modelId = this.#memoryModelFor?.(personal.agentOwnerId, personal.agentId) ?? null;
-      const facts = await extractFacts({ question: personal.question, answer: text, port: this.#factExtractor!, modelId, ownerAccountId: personal.agentOwnerId, injected });
+      const outline = this.#procedureOutline(tracked);
+      const facts = await extractFacts({ question: personal.question, answer: text, port: this.#factExtractor!, modelId, ownerAccountId: personal.agentOwnerId, injected,
+        ...(outline === null ? {} : { outline }) });
       const now = Date.now();
       const recorded = recordExtractedFacts(personal.store.memory(), facts, {
         sourceRuntimeRunId: runId, sourceForgetEpoch: epoch, createdByAgentId: personal.agentId, now,

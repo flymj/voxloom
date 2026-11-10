@@ -76,3 +76,34 @@ test("B2: without injected memories the prompt is exactly the old one; with them
   expect(facts.map(fact => fact.corrects)).toEqual([["AB12"], ["AB12"]]);
   expect(parseExtractedFacts(reply)[0]!.corrects).toBeUndefined();
 });
+
+test("C2: without an outline the prompt is byte-identical to the old one; with one the section, the instruction and one extra procedure fact appear", async () => {
+  const seen: Array<Record<string, any>> = [];
+  const answer = JSON.stringify({ facts: [
+    { type: "fact", statement: "一" }, { type: "fact", statement: "二" }, { type: "fact", statement: "三" },
+    { type: "fact", statement: "四（多余）" }, { type: "procedure", statement: "用户要发布服务时：先跑冒烟，再打标签" }, { type: "procedure", statement: "第二条做法" },
+  ] });
+  const p = port(async input => { seen.push(input); return answer; });
+  const plain = await extractFacts({ ...base, port: p });
+  const none = await extractFacts({ ...base, port: p, outline: [] });
+  expect(seen[1]!.system).toBe(seen[0]!.system);
+  expect(seen[1]!.user).toBe(seen[0]!.user);
+  expect(seen[0]!.user).not.toContain("本轮实际做法");
+  expect(plain.map(f => f.statement)).toEqual(["一", "二", "三"]);
+  expect(none).toHaveLength(3);
+  const withOutline = await extractFacts({ ...base, port: p, outline: ["搜索了「发布流程」", "执行了 2 条命令", "修改了文件 a.md"] });
+  expect(seen[2]!.system.startsWith(seen[0]!.system)).toBe(true);
+  expect(seen[2]!.system).toContain("procedure");
+  expect(seen[2]!.user.startsWith(seen[0]!.user)).toBe(true);
+  expect(seen[2]!.user).toContain("本轮实际做法（宿主记录，按顺序）");
+  expect(seen[2]!.user).toContain("1. 搜索了「发布流程」");
+  expect(withOutline.map(f => f.statement)).toEqual(["一", "二", "三", "用户要发布服务时:先跑冒烟,再打标签"]);
+});
+
+test("C2: the raised cap is for one procedure fact only; no extra without outline mode", () => {
+  const raw = JSON.stringify({ facts: [{ type: "fact", statement: "一" }, { type: "fact", statement: "二" }, { type: "fact", statement: "三" }, { type: "fact", statement: "四" }] });
+  expect(parseExtractedFacts(raw, undefined, { outline: true })).toHaveLength(3);
+  const withProc = JSON.stringify({ facts: [{ type: "procedure", statement: "p1" }, { type: "fact", statement: "二" }, { type: "fact", statement: "三" }, { type: "procedure", statement: "p2" }] });
+  expect(parseExtractedFacts(withProc, undefined, { outline: true }).map(f => f.statement)).toEqual(["p1", "二", "三", "p2"]);
+  expect(parseExtractedFacts(withProc).map(f => f.statement)).toEqual(["p1", "二", "三"]);
+});
