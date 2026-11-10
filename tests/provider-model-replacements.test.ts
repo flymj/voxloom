@@ -7,7 +7,7 @@ import { sessionManager } from "@aerie/agent-core";
 import { Registry } from "../src/storage/registry.ts";
 import { emptyProvisions, readProvisionsRoot, withProviderProvision, withDefaultModel, writeProvisionsRoot, writeSharedProvisionsRoot, writeProvisionsStateRoot, mutateProvisionsRoot } from "../src/config/provisions.ts";
 import { enablePlatformModelProjection, syncPlatformModels, acquirePlatformReferenceFence } from "../src/config/platform-model-sync.ts";
-import { previewPlatformProviderModels, syncPlatformProviderModels } from "../src/admin/platform-provider-models.ts";
+import { previewPlatformProviderModels, syncPlatformProviderModels, previewPlatformProviderDeletion, deletePlatformProvider } from "../src/admin/platform-provider-models.ts";
 import { replaceProviderAgentModels } from "../src/admin/provider-model-replacements.ts";
 const cleanup: Array<() => void> = [];
 afterEach(() => { for (const fn of cleanup.splice(0).reverse()) fn(); });
@@ -68,16 +68,107 @@ test("explicit empty discovery previews removal while malformed and changing dis
   expect((await syncPlatformProviderModels(f.root,"p",{revision:plan.revision,models:plan.models,syncToken:plan.syncToken,replacements:[]})).body).toMatchObject({code:"provider_sync_stale"});
   expect(readProvisionsRoot(f.root).providers[0]?.models).toContain("old");
 });
-test("idle Runtime session defaults migrate through owned Runtime API",async()=>{
+test("idle Runtime session defaults are ignored and remain historical during model removal",async()=>{
   const f=await fixture(), store=new sessionManager.SqliteCodingSessionStore(join(f.root,"runtime/coding"));
   const session=store.createSession({owner:"local-single-user",repositoryId:"repo",approvalMode:"default",defaultModelId:"p:old"});
   store.close();
   const plan=(await previewPlatformProviderModels(f.root,"p",f.discover)).body as any;
-  expect(plan.usages.find((u:any)=>u.modelId==="p:old").needsDefaultReplacement).toBe(true);
+  expect(plan.usages.find((u:any)=>u.modelId==="p:old").needsDefaultReplacement).toBe(false);
   const result=await syncPlatformProviderModels(f.root,"p",{revision:plan.revision,models:plan.models,syncToken:plan.syncToken,replacements:[{fromModelId:"p:old",toModelId:"p:keep"}]});
   expect(result.status).toBe(200);
   const db=new Database(join(f.root,"runtime/coding/coding.sqlite3"),{readonly:true});
-  try{expect(JSON.parse((db.query("SELECT payload FROM coding_sessions WHERE session_id=?").get(session.session_id) as any).payload).default_model_id).toBe("p:keep");}finally{db.close();}
+  try{expect(JSON.parse((db.query("SELECT payload FROM coding_sessions WHERE session_id=?").get(session.session_id) as any).payload).default_model_id).toBe("p:old");}finally{db.close();}
+});
+
+async function deletionFixture() {
+  const f = await fixture();
+  const source = readProvisionsRoot(f.root);
+  writeProvisionsRoot(f.root, withProviderProvision(source, {providerId:"q",label:"Q",baseUrl:"https://example.invalid",apiKey:"replacement",apiFormat:"openai",models:["main","spare"],sharedModels:["main"]}));
+  await syncPlatformModels({root:f.root,references:[]});
+  const unrelated = f.registry.createAgent({displayName:"Unrelated",modelId:"q:main"});
+  return {...f,unrelated};
+}
+test("provider deletion previews only affected fields, then migrates and removes the provider",async()=>{
+  const f=await deletionFixture();
+  const plan=(await previewPlatformProviderDeletion(f.root,"p")).body as any;
+  expect(plan.usages.flatMap((u:any)=>u.agents).some((a:any)=>a.agentId===f.unrelated.agentId)).toBe(false);
+  expect(plan.usages.find((u:any)=>u.modelId==="p:old").agents).toContainEqual(expect.objectContaining({displayName:"Old main",fields:["modelId","memoryModelId"]}));
+  const request={revision:plan.revision,syncToken:plan.syncToken,replacements:[{fromModelId:"p:old",toModelId:"q:main"},{fromModelId:"p:backup",toModelId:"q:spare"}]};
+  expect((await deletePlatformProvider(f.root,"p",{...request,replacements:[]})).body).toMatchObject({code:"provider_sync_replacement_required"});
+  expect((await deletePlatformProvider(f.root,"p",request)).status).toBe(200);
+  expect(readProvisionsRoot(f.root).providers.map(p=>p.providerId)).toEqual(["q"]);
+  expect(f.registry.getAgent(f.agent.agentId)).toMatchObject({modelId:"q:main",memoryModelId:"q:main",backupModelId:"q:spare"});
+  expect(f.registry.getAgent(f.disabled.agentId)).toMatchObject({modelId:"q:spare",backupModelId:"q:main",enabled:false});
+});
+test("direct deletion errors contain only affected references and idle sessions never block deletion",async()=>{
+  const f=await deletionFixture();
+  const failed=await deletePlatformProvider(f.root,"p",{});
+  expect(failed.body).toMatchObject({code:"platform_model_in_use"});
+  const refs=(failed.body as any).references;
+  expect(refs.length).toBeGreaterThan(0);
+  expect(refs.every((r:any)=>r.modelId.startsWith("p:"))).toBe(true);
+  f.registry.updateAgent(f.agent.agentId,1,{modelId:"q:main",memoryModelId:null,backupModelId:null});
+  f.registry.updateAgent(f.disabled.agentId,2,{modelId:"q:main",backupModelId:null});
+  const store=new sessionManager.SqliteCodingSessionStore(join(f.root,"runtime/coding"));
+  for(const owner of ["host","local-single-user"])store.createSession({owner,repositoryId:"repo",approvalMode:"default",defaultModelId:"p:old"});
+  store.close();
+  const preview=(await previewPlatformProviderDeletion(f.root,"p")).body as any;
+  expect(preview.usages).toEqual([]);
+  expect(preview.blockers).toEqual([]);
+  expect((await deletePlatformProvider(f.root,"p",{revision:preview.revision,syncToken:preview.syncToken})).status).toBe(200);
+});
+test("deletion reviews reject stale configuration, surviving-provider targets and sync-token substitution",async()=>{
+  const f=await deletionFixture();
+  const plan=(await previewPlatformProviderDeletion(f.root,"p")).body as any;
+  const request={revision:plan.revision,syncToken:plan.syncToken,replacements:[{fromModelId:"p:old",toModelId:"p:keep"},{fromModelId:"p:backup",toModelId:"q:spare"}]};
+  expect((await deletePlatformProvider(f.root,"p",request)).body).toMatchObject({code:"provider_sync_invalid_replacement"});
+  expect((await syncPlatformProviderModels(f.root,"p",{...request,models:[]})).body).toMatchObject({code:"provider_sync_stale"});
+  f.registry.updateAgent(f.agent.agentId,1,{displayName:"Changed"});
+  expect((await deletePlatformProvider(f.root,"p",request)).body).toMatchObject({code:"provider_sync_stale"});
+});
+test("reviewed provider deletion replaces the platform default and preserves follower sentinel",async()=>{
+  const f=await deletionFixture(),source=readProvisionsRoot(f.root);
+  source.providers[0]!.sharedModels.push("old");
+  writeProvisionsRoot(f.root,withDefaultModel(source,{providerId:"p",model:"old"}));
+  const follower=f.registry.createAgent({displayName:"Follower",modelId:"platform:default"});
+  const plan=(await previewPlatformProviderDeletion(f.root,"p")).body as any;
+  expect((await deletePlatformProvider(f.root,"p",{revision:plan.revision,syncToken:plan.syncToken,replacements:[{fromModelId:"p:old",toModelId:"q:main"},{fromModelId:"p:backup",toModelId:"q:spare"}]})).status).toBe(200);
+  expect(readProvisionsRoot(f.root).defaultModel).toEqual({providerId:"q",model:"main"});
+  expect(f.registry.getAgent(follower.agentId)?.modelId).toBe("platform:default");
+});
+
+test("reviewed deletion protects unfinished work and reports partial concurrent outcomes",async()=>{
+  const f=await deletionFixture();
+  const store=new sessionManager.SqliteCodingSessionStore(join(f.root,"runtime/coding"));
+  const session=store.createSession({owner:"host",repositoryId:"repo",approvalMode:"default",defaultModelId:"q:main"});
+  store.database.db.query("INSERT INTO coding_runs(run_id,session_id,task_id,owner,created_at,client_request_id,payload) VALUES(?,?,?,?,?,?,?)").run("active",session.session_id,"task","host",0,"",JSON.stringify({run_id:"active",session_id:session.session_id,status:"waiting_user",model_id:"p:old"}));
+  let plan=(await previewPlatformProviderDeletion(f.root,"p")).body as any;
+  expect(plan.blockers).toEqual([{modelId:"p:old",kind:"queued_attempt",id:"active",upstreamModel:"old"}]);
+  const replacements=[{fromModelId:"p:old",toModelId:"q:main"},{fromModelId:"p:backup",toModelId:"q:spare"}];
+  expect((await deletePlatformProvider(f.root,"p",{revision:plan.revision,syncToken:plan.syncToken,replacements})).body).toMatchObject({code:"platform_model_in_use"});
+  expect(f.registry.getAgent(f.agent.agentId)?.revision).toBe(1);
+  store.database.db.query("DELETE FROM coding_runs WHERE run_id='active'").run();
+  store.close();
+  plan=(await previewPlatformProviderDeletion(f.root,"p")).body as any;
+  const result=await deletePlatformProvider(f.root,"p",{revision:plan.revision,syncToken:plan.syncToken,replacements},(root,changes)=>{
+    replaceProviderAgentModels(root,changes);
+    f.registry.createAgent({displayName:"Concurrent",modelId:"p:old"});
+  });
+  expect(result.body).toMatchObject({code:"provider_sync_partial",reloadRequired:true});
+  expect(readProvisionsRoot(f.root).providers.some(p=>p.providerId==="p")).toBe(true);
+});
+
+test("reviewed deletion also works before managed Runtime model projection is enabled",async()=>{
+  for(const hasCatalog of [false,true]){
+    const root=mkdtempSync(join(tmpdir(),"unmanaged-delete-"));
+    cleanup.push(()=>rmSync(root,{recursive:true,force:true}));
+    writeProvisionsRoot(root,withProviderProvision(emptyProvisions(),{providerId:"p",label:"P",baseUrl:"https://example.invalid",apiFormat:"openai",apiKey:"secret",models:[],sharedModels:[]}));
+    if(hasCatalog){mkdirSync(join(root,"runtime"),{recursive:true});writeFileSync(join(root,"runtime/runtime-models.json"),JSON.stringify({providers:{},catalog:{}}));}
+    const plan=(await previewPlatformProviderDeletion(root,"p")).body as any;
+    const result=await deletePlatformProvider(root,"p",{revision:plan.revision,syncToken:plan.syncToken});
+    expect(result.status).toBe(200);
+    expect(readProvisionsRoot(root).providers).toEqual([]);
+  }
 });
 test("active Runtime runs block changes before Agent revisions are written",async()=>{
   const f=await fixture(), store=new sessionManager.SqliteCodingSessionStore(join(f.root,"runtime/coding"));

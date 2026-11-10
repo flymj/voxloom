@@ -16,9 +16,40 @@ import {
   syncPlatformModels,
 } from "../src/config/platform-model-sync.ts";
 import { Database } from "bun:sqlite";
+import { Registry } from "../src/storage/registry.ts";
 const cleanups: Array<() => unknown> = [];
 afterEach(async () => {
   for (const f of cleanups.splice(0).reverse()) await f();
+});
+
+test("provider deletion API reviews local references and applies Agent migration without upstream discovery",async()=>{
+  const root=mkdtempSync(join(tmpdir(),"provider-delete-api-"));
+  cleanups.push(()=>removeAccountTestRoot(root));
+  let source=emptyProvisions();
+  for(const providerId of ["p","q"])source=withProviderProvision(source,{providerId,label:providerId,baseUrl:"https://private.invalid",apiKey:"private-key",apiFormat:"openai",models:["m"],sharedModels:["m"]});
+  writeProvisionsRoot(root,source);
+  enablePlatformModelProjection(root,{providers:{},catalog:{}});
+  await syncPlatformModels({root,references:[]});
+  const registry=Registry.open(join(root,"registry.sqlite"));
+  const agent=registry.createAgent({displayName:"Affected",modelId:"p:m"});
+  registry.createAgent({displayName:"Unrelated",modelId:"q:m"});
+  registry.close();
+  const calls:string[]=[];
+  const host=await startAdminConsole({paths:resolvePaths(root),port:0,token:"test-console-token",runtimeConfig:async method=>{calls.push(method);throw Error("upstream unavailable");}});
+  cleanups.push(host.stop);
+  const post=(action:string,body:unknown)=>fetch(host.origin+"/api/admin/v1/provisions/providers/p/"+action,{method:"POST",headers:{origin:host.origin,authorization:"Bearer test-console-token","content-type":"application/json"},body:JSON.stringify(body)});
+  const response=await post("delete-preview",{});
+  expect(response.status).toBe(200);
+  const plan=await response.json() as any;
+  expect(plan.usages).toHaveLength(1);
+  expect(plan.usages[0].agents[0]).toMatchObject({agentId:agent.agentId,displayName:"Affected",fields:["modelId"]});
+  expect(JSON.stringify(plan)).not.toContain("private-key");
+  const applied=await post("delete",{revision:plan.revision,syncToken:plan.syncToken,replacements:[{fromModelId:"p:m",toModelId:"q:m",agentId:agent.agentId}]});
+  expect(applied.status).toBe(200);
+  expect(readProvisionsRoot(root).providers.map(p=>p.providerId)).toEqual(["q"]);
+  const current=Registry.openReadOnly(join(root,"registry.sqlite"))!;
+  try{expect(current.getAgent(agent.agentId)?.modelId).toBe("q:m");}finally{current.close();}
+  expect(calls).not.toContain("runtime.config.discover_provider_models");
 });
 
 test("managed provider discovery previews and revision-checked sync preserves sharing", async () => {

@@ -1,6 +1,6 @@
 import { persistedCodingStore } from "../coding/historical-workspace.ts";
 import { resolveAgentBackupModel } from "../accounts/personal-tools/agent-run.ts";
-import { previewPlatformProviderModels, syncPlatformProviderModels } from "./platform-provider-models.ts";
+import { previewPlatformProviderModels, syncPlatformProviderModels, previewPlatformProviderDeletion, deletePlatformProvider } from "./platform-provider-models.ts";
 import { assertManagedModelSelection } from "../config/managed-model-selection.ts";
 import { installationSkillChoices } from "../conversations/skill-choices.ts";
 import { normalizeRunPolicy, type InstallationRunPolicy } from "../conversations/run-policy.ts";
@@ -901,9 +901,14 @@ export class AdminService {
     return previewPlatformProviderModels(root,providerId,()=>this.discoverProviderModels(providerId));
   }
 
-  applyProviderSynchronization(root: string, providerId: string, body: unknown) {
+  previewProviderDeletion(root: string, providerId: string) {
+    return previewPlatformProviderDeletion(root, providerId);
+  }
+
+  applyProviderSynchronization(root: string, providerId: string, body: unknown, deleting = false) {
     if(root!==this.#requirePaths().root || this.#accountHost)throw Error("platform_root_required");
-    return syncPlatformProviderModels(root,providerId,body,(_root,changes)=>{
+    const apply = deleting ? deletePlatformProvider : syncPlatformProviderModels;
+    return apply(root,providerId,body,(_root,changes)=>{
       this.#registry.atomic(()=>{
         for(const change of changes){
           const current=this.agent(change.agentId);

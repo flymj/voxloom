@@ -433,7 +433,7 @@ export async function mutateProvisionsRoot<T>(
       refs=[...(references??[]),...sync.readPlatformModelReferences(root)];
       const change=mutate(current);
       if("payload" in change)try{sync.validatePlatformModelMutation(root,change.payload,refs);}
-      catch(error){return {status:409,failure:{code:error instanceof Error&&error.message==="platform_default_backup_collision"?"platform_default_backup_collision":"platform_model_in_use",references:refs}};}
+      catch(error){return {status:409,failure:{code:error instanceof Error&&error.message==="platform_default_backup_collision"?"platform_default_backup_collision":"platform_model_in_use",references:sync.affectedPlatformModelReferences(root,change.payload,refs)}};}
       return change;
     });
     if("payload" in result)await sync.syncPlatformModels({root,references:refs,locked:true,fenced:true});

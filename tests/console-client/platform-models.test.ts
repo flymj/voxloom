@@ -134,11 +134,38 @@ test("a default follower conflict explains how to resolve the backup collision",
 });
 test("provider deletion uses provisions and displays blocking references", async () => {
   let h!: Awaited<ReturnType<typeof harness>>;
-  h = await harness(p => p.endsWith("/delete") ? Promise.reject(new h.window.testApiError(409, "platform_model_in_use", "", undefined, undefined, { references: [{ modelId: "alpha:old", kind: "agent", id: "agent-1" }] })) : undefined);
+  h = await harness(p => p.endsWith("/delete-preview") ? discovery({models:[]}) : p.endsWith("/delete") ? Promise.reject(new h.window.testApiError(409, "platform_model_in_use", "", undefined, undefined, { references: [{ modelId: "alpha:old", kind: "agent", id: "agent-1" }] })) : undefined);
   await h.page.refresh(); await click(h, "删除供应商");
+  await click(h, "迁移并删除供应商");
   expect(h.document.body.textContent).toContain("1 个模型"); await click(h, "确认");
   expect(h.calls.find(c => c.path.endsWith("/delete"))!.path).toBe("/provisions/providers/alpha/delete");
   expect(h.page.node.textContent).toContain("agent-1"); h.dispose();
+});
+
+test("deletion preview lists affected roles, selects replacements and never discovers upstream",async()=>{
+  const h=await harness(p=>p.endsWith("/delete-preview") ? discovery({models:[],usages:[{modelId:"alpha:old",upstreamModel:"old",agents:[{agentId:"a",displayName:"Affected",fields:["backupModelId","memoryModelId"],modelId:"beta:other",backupModelId:"alpha:old"}]}]})
+    : p==="/models" ? {catalog:{"alpha:old":{provider:"alpha",model:"old"},"beta:other":{provider:"beta",model:"other"},"beta:alias":{provider:"beta",model:"other"}}} : undefined);
+  await h.page.refresh();await click(h,"删除供应商");
+  expect(h.page.node.textContent).toContain("删除预览");
+  expect(h.page.node.textContent).toContain("Affected");
+  expect(h.page.node.textContent).toContain("备用模型");
+  expect(h.page.node.textContent).toContain("记忆模型");
+  expect(h.button("迁移并删除供应商").disabled).toBe(true);
+  expect(h.byId("sync-replacement-0").children.some(o=>o.value==="alpha:old")).toBe(false);
+  await click(h,"取消删除");
+  expect(h.calls.some(c=>c.path.endsWith("/delete"))).toBe(false);
+  expect(h.calls.some(c=>c.path.endsWith("/discover"))).toBe(false);
+  h.dispose();
+});
+
+test("reviewed provider deletion sends selected migrations and removes the entire provider",async()=>{
+  const h=await harness(p=>p.endsWith("/delete-preview") ? discovery({models:[],usages:[{modelId:"alpha:old",upstreamModel:"old",agents:[{agentId:"a",displayName:"Affected",fields:["modelId"],modelId:"alpha:old",backupModelId:null}]}]})
+    : p==="/models" ? {catalog:{"alpha:old":{provider:"alpha",model:"old"},"beta:other":{provider:"beta",model:"other"}}} : undefined);
+  await h.page.refresh();await click(h,"删除供应商");
+  h.input("sync-replacement-0","beta:other","change");
+  await click(h,"迁移并删除供应商");await click(h,"确认");
+  expect(h.calls.find(c=>c.path.endsWith("/delete"))?.options.body).toEqual({revision:3,syncToken:"a".repeat(64),replacements:[{fromModelId:"alpha:old",toModelId:"beta:other",agentId:"a"}]});
+  h.dispose();
 });
 test("late discovery cannot recreate a disposed preview", async () => {
   const gate = deferred(); const h = await harness(p => p.endsWith("/discover") ? gate.promise : undefined);

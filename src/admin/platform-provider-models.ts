@@ -1,11 +1,11 @@
 import { z } from "zod";
-import { mutateProvisionsRoot, presentProvisions, readProvisionsRoot, withProviderProvision } from "../config/provisions.ts";
+import { mutateProvisionsRoot, presentProvisions, readProvisionsRoot, withProviderProvision, withoutProviderProvision } from "../config/provisions.ts";
 import { readPlatformModelSyncStatus, withPlatformModelLock, acquirePlatformReferenceFence, validatePlatformDefaultBackupSelection } from "../config/platform-model-sync.ts";
 import { randomBytes } from "node:crypto";
-import { modelFields, providerReferenceSnapshot, providerUsages, replaceIdleSessionModel, replaceProviderAgentModels, type ModelPatch } from "./provider-model-replacements.ts";
+import { modelFields, providerReferenceSnapshot, providerUsages, replaceProviderAgentModels, type ModelPatch } from "./provider-model-replacements.ts";
 import { withDefaultModel } from "../config/provisions.ts";
 
-const reviews = new Map<string, {root:string;providerId:string;digest:string;models:string[];discover:()=>Promise<unknown>;expires:number}>();
+const reviews = new Map<string, {root:string;providerId:string;digest:string;models:string[];discover?:()=>Promise<unknown>;deleting:boolean;expires:number}>();
 
 const discoverySchema = z.object({
   provider_id: z.string(),
@@ -34,27 +34,49 @@ export async function previewPlatformProviderModels(root: string, providerId: st
   const models = [...new Set(result.models.map(m => m.upstream_model))];
   const snapshot=providerReferenceSnapshot(root), syncToken=randomBytes(32).toString("hex");
   for (const [key,review] of reviews) if (review.expires < Date.now()) reviews.delete(key);
-  reviews.set(syncToken,{root,providerId,digest:snapshot.digest,models,discover,expires:Date.now()+5*60_000});
+  reviews.set(syncToken,{root,providerId,digest:snapshot.digest,models,discover,deleting:false,expires:Date.now()+5*60_000});
   const blockers=snapshot.references.filter(ref=>ref.kind!=="agent" && ref.kind!=="session" && snapshot.catalog[ref.modelId]?.provider===providerId).map(ref=>({...ref,upstreamModel:snapshot.catalog[ref.modelId]!.model??snapshot.catalog[ref.modelId]!.upstream_model}));
   return { status: 200, body: { providerId, revision: before.revision, models, missingModels: provider.models.filter(m => !models.includes(m)), syncToken, usages:providerUsages(snapshot,providerId),blockers } };
+}
+
+/** Deletion reviews are local snapshots and do not depend on upstream availability. */
+export async function previewPlatformProviderDeletion(root: string, providerId: string) {
+  const snapshot = providerReferenceSnapshot(root, true);
+  const provider = snapshot.provisions.providers.find(p => p.providerId === providerId);
+  if (!provider) return { status: 404, body: { code: "not_found" } };
+  const syncToken = randomBytes(32).toString("hex");
+  for (const [key, review] of reviews) if (review.expires < Date.now()) reviews.delete(key);
+  reviews.set(syncToken, { root, providerId, digest: snapshot.digest, models: [], deleting: true, expires: Date.now() + 5*60_000 });
+  const blockers = snapshot.references.filter(ref => ref.kind !== "agent" && snapshot.catalog[ref.modelId]?.provider === providerId)
+    .map(ref => ({ ...ref, upstreamModel: snapshot.catalog[ref.modelId]!.model ?? snapshot.catalog[ref.modelId]!.upstream_model }));
+  return { status: 200, body: { providerId, revision: snapshot.provisions.revision, models: [], missingModels: provider.models, syncToken, usages: providerUsages(snapshot, providerId), blockers } };
+}
+
+export async function deletePlatformProvider(root: string, providerId: string, raw: unknown, replaceAgents = replaceProviderAgentModels) {
+  const body = syncSchema.omit({models:true}).partial({revision:true}).parse(raw);
+  return withPlatformModelLock(root, () => applyPlatformProviderModelsLocked(root, providerId, {
+    ...body, revision: body.revision ?? readProvisionsRoot(root).revision, models: [],
+  }, replaceAgents, true));
 }
 
 export async function syncPlatformProviderModels(root: string, providerId: string, raw: unknown, replaceAgents=replaceProviderAgentModels) {
   return withPlatformModelLock(root,()=>applyPlatformProviderModelsLocked(root,providerId,raw,replaceAgents));
 }
 
-async function applyPlatformProviderModelsLocked(root: string, providerId: string, raw: unknown, replaceAgents:typeof replaceProviderAgentModels) {
+async function applyPlatformProviderModelsLocked(root: string, providerId: string, raw: unknown, replaceAgents:typeof replaceProviderAgentModels, deleting = false) {
   const body = syncSchema.parse(raw);
   const failure=(code:string, extra:Record<string,unknown>={})=>({status:409,body:{code,...extra}});
   let replacementsApplied=false;
   let nextDefault: {providerId:string;model:string}|undefined;
   if(body.syncToken!==undefined){
     const review=reviews.get(body.syncToken);
-    if(!review || review.root!==root || review.providerId!==providerId || review.expires<Date.now()) return failure("provider_sync_stale");
-    let discovery:z.output<typeof discoverySchema>;
-    try{discovery=discoverySchema.parse(await review.discover());}catch{return {status:502,body:{code:"provider_discovery_failed"}};}
-    if(discovery.provider_id!==providerId || JSON.stringify([...new Set(discovery.models.map(m=>m.upstream_model))].sort())!==JSON.stringify([...review.models].sort())) return failure("provider_sync_stale");
-    const snapshot=providerReferenceSnapshot(root);
+    if(!review || review.root!==root || review.providerId!==providerId || review.deleting!==deleting || review.expires<Date.now()) return failure("provider_sync_stale");
+    if(review.discover){
+      let discovery:z.output<typeof discoverySchema>;
+      try{discovery=discoverySchema.parse(await review.discover());}catch{return {status:502,body:{code:"provider_discovery_failed"}};}
+      if(discovery.provider_id!==providerId || JSON.stringify([...new Set(discovery.models.map(m=>m.upstream_model))].sort())!==JSON.stringify([...review.models].sort())) return failure("provider_sync_stale");
+    }
+    const snapshot=providerReferenceSnapshot(root, deleting);
     if(snapshot.digest!==review.digest || snapshot.provisions.revision!==body.revision) return failure("provider_sync_stale");
     if(body.models.some(model=>!review.models.includes(model))) return failure("provider_sync_invalid_replacement");
     const removed=new Set(Object.keys(snapshot.catalog).filter(id=>snapshot.catalog[id]!.provider===providerId && !body.models.includes(snapshot.catalog[id]!.model??snapshot.catalog[id]!.upstream_model!)));
@@ -99,11 +121,6 @@ async function applyPlatformProviderModelsLocked(root: string, providerId: strin
     }
     try{
       replaceAgents(root,changes);replacementsApplied=changes.length>0;
-      for(const ref of snapshot.references.filter(ref=>removed.has(ref.modelId)&&ref.kind==="session")){
-        // A failed acknowledgement does not prove the Runtime write was absent.
-        replacementsApplied=true;
-        await replaceIdleSessionModel(root,ref.id,ref.modelId,choices.get(ref.modelId)!);
-      }
     }catch{return failure(replacementsApplied?"provider_sync_partial":"provider_sync_invalid_replacement",{reloadRequired:true});}
     reviews.delete(body.syncToken);
   }else if(body.replacements?.length)return failure("provider_sync_invalid_replacement");
@@ -111,7 +128,7 @@ async function applyPlatformProviderModelsLocked(root: string, providerId: strin
     if (current.revision !== body.revision) return { status: 409, failure: { code: "revision_conflict" } };
     const provider = current.providers.find(p => p.providerId === providerId);
     if (!provider) return { status: 404, failure: { code: "not_found" } };
-    let payload=withProviderProvision(current, {
+    let payload=deleting ? withoutProviderProvision(current, providerId) : withProviderProvision(current, {
       ...provider, models: body.models, sharedModels: provider.sharedModels.filter(m => body.models.includes(m)),
     });
     if(nextDefault)payload=withDefaultModel(payload,nextDefault);
@@ -120,6 +137,6 @@ async function applyPlatformProviderModelsLocked(root: string, providerId: strin
   if(result===null)return failure("provider_sync_partial",{reloadRequired:true});
   if (!("payload" in result)) return replacementsApplied ? failure("provider_sync_partial",{reloadRequired:true,cause:result.failure}) : { status: result.status, body: result.failure };
   const modelSync=readPlatformModelSyncStatus(root);
-  if(body.syncToken!==undefined && modelSync.state!=="applied")return failure("provider_sync_partial",{reloadRequired:true,modelSync});
+  if(body.syncToken!==undefined && modelSync.state!=="applied" && !(deleting && modelSync.state==="unmanaged"))return failure("provider_sync_partial",{reloadRequired:true,modelSync});
   return { status: 200, body: { ...presentProvisions(result.payload), modelSync } };
 }

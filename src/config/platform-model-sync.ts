@@ -229,6 +229,14 @@ export async function acquirePlatformReferenceFence(
     for (const release of releases.reverse()) release();
   };
 }
+/** References invalidated by this mutation, rather than every configured model. */
+export function affectedPlatformModelReferences(root: string, payload: VoxLoomProvisions, references: ModelReference[]) {
+  const catalog = JSON.parse(readFileSync(join(root, "runtime/runtime-models.json"), "utf8")).catalog ?? {};
+  return references.filter(ref => {
+    const entry = catalog[ref.modelId];
+    return !entry || !payload.providers.some(p => p.providerId === entry.provider && p.models.includes(entry.model ?? entry.upstream_model));
+  });
+}
 export function readPlatformModelReferences(root: string): ModelReference[] {
   const refs: ModelReference[] = [];
   const path = join(root, "registry.sqlite");
@@ -330,23 +338,8 @@ export function readPlatformModelReferences(root: string): ModelReference[] {
   if (existsSync(runtime)) {
     const db = new Database(runtime, { readonly: true });
     try {
-      if (
-        db
-          .query("SELECT name FROM sqlite_master WHERE name='coding_sessions'")
-          .get()
-      )
-        for (const r of db
-          .query("SELECT session_id,payload FROM coding_sessions")
-          .all() as { session_id: string; payload: string }[]) {
-          const s = JSON.parse(r.payload);
-          if (s.default_model_id)
-            refs.push({
-              modelId: s.default_model_id,
-              kind: "session",
-              id: r.session_id,
-            });
-          if(s.default_model_id && s.owner!=="local-single-user")refs.push({modelId:s.default_model_id,kind:"queued_attempt",id:`session-owner:${r.session_id}`});
-        }
+      // Session defaults are historical hints. VoxLoom supplies the Agent's
+      // current model on each new Run; only unfinished Runs/Loops pin a model.
       if (
         db
           .query("SELECT name FROM sqlite_master WHERE name='coding_runs'")

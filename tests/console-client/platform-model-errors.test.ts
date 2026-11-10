@@ -10,4 +10,5 @@ test("in-use models list their references without echoing unrelated server field
   expect(error.message).toContain("agent-1");
   expect(error.message).toContain("Qwen3.8-Max");
   expect(error.message).not.toMatch(/private-key|secret-url/);
+  expect(error.extra?.references).toEqual([{kind:"agent",id:"agent-1",modelId:"Qwen3.8-Max"}]);
 });
