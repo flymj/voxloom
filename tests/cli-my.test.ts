@@ -711,6 +711,16 @@ test("agent create resolves the platform default shared model, and an unavailabl
   };
   leaf.models.catalog["shared:gpt-x"] = { provider: "shared", model: "gpt-x" };
   leaf.models.catalog["newest:new-model"] = { provider: "newest", model: "new-model" };
+  // Agent writes are hosted by the platform, so its Runtime catalog must carry
+  // the shared models as well as the account worker's scripted catalog.
+  mkdirSync(f.paths.runtimeDataDir, { recursive: true });
+  writeFileSync(join(f.paths.runtimeDataDir, "runtime-models.json"), JSON.stringify({
+    providers: { shared: { label: "Shared" }, newest: { label: "Newest" } },
+    catalog: {
+      "shared:gpt-x": { provider: "shared", model: "gpt-x" },
+      "newest:new-model": { provider: "newest", model: "new-model" },
+    },
+  }));
   writeProvisions({ providerId: "shared", model: "gpt-x" }, [
     { providerId: "older", label: "Older", apiFormat: "openai", models: ["old-model"] },
     { providerId: "shared", label: "Shared", apiFormat: "openai", models: ["gpt-x", "gpt-y"] },
