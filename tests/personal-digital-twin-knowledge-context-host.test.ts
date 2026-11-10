@@ -20,7 +20,7 @@ const callerToken = `CALLER-${"b".repeat(40)}`;
 const sharedToken = `SHARED-${"c".repeat(40)}`;
 
 function upstream(label: string, tokens: readonly string[]) {
-  let beforeList = async () => {}, failList = false;
+  let beforeList = async () => {}, failList = false, completedLists = 0;
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
     if (!tokens.includes((request.headers.get("authorization") ?? "").slice(7))) return new Response("denied", { status: 401 });
     const body = await request.json() as { id?: string; method: string; params?: { name: string } };
@@ -30,6 +30,7 @@ function upstream(label: string, tokens: readonly string[]) {
     } });
     if (failList) return new Response("unavailable", { status: 503 });
     await beforeList();
+    completedLists += 1;
     const text = `| Name | KB ID | State | Queryable | Documents | Recipe | Path |\n| --- | --- | --- | --- | --- | --- | --- |\n| ${label} manual | manual | ready | yes | 1 | default | /manual |`;
     return Response.json({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text }] } });
   } });
@@ -38,6 +39,7 @@ function upstream(label: string, tokens: readonly string[]) {
     url: `http://127.0.0.1:${server.port}/mcp/`,
     blockList: (fn: () => Promise<void>) => { beforeList = fn; },
     failList: (fail: boolean) => { failList = fail; },
+    completedLists: () => completedLists,
   };
 }
 
@@ -79,7 +81,7 @@ async function fixture(refs = ["manual", "p:docs/manual"]) {
   }));
   await provisioner.reconcile();
   const reader = createTwinInstanceKnowledgeReader({ platformPaths: paths, authority });
-  return { root, paths, platform, accounts, owner, caller, group, ownerPaths, callerPaths, ownerServer, callerServer, tenant, agent, provisioner, reader };
+  return { root, paths, platform, accounts, owner, caller, group, ownerPaths, callerPaths, ownerServer, callerServer, tenant, agent, provisioner, authority, reader };
 }
 
 const deferred = () => { let resolve!: () => void; const promise = new Promise<void>(done => { resolve = done; }); return { promise, resolve }; };
@@ -117,13 +119,27 @@ test("Twin reader changes self source versions for identical catalogs after endp
   expect(restored.catalog.sourceVersions?.self).not.toBe(first.catalog.sourceVersions?.self);
 });
 
-test("Twin reader rejects an Agent revision or refs changed while the catalog is awaited", async () => {
+test.each(["revision", "refs"] as const)("Twin reader rejects an Agent %s changed while the catalog is awaited", async change => {
   const f = await fixture();
   const started = deferred(), released = deferred();
-  f.callerServer.blockList(async () => { started.resolve(); await released.promise; });
-  const pending = f.reader(f.caller, { ownerAccountId: f.caller, agentId: f.agent.agentId }); await started.promise;
-  f.tenant.updateAgent(f.agent.agentId, f.agent.revision, { knowloomKbs: ["manual"] }); released.resolve();
-  await expect(pending).rejects.toThrow();
+  // Pause catalog authorization rather than an HTTP response: the race is
+  // against the Agent read, while both real MCP catalogs still finish normally.
+  const reader = createTwinInstanceKnowledgeReader({ platformPaths: f.paths, authority: {
+    async snapshot(owner) {
+      started.resolve();
+      await released.promise;
+      return f.authority.snapshot(owner);
+    },
+  } });
+  const pending = reader(f.caller, { ownerAccountId: f.caller, agentId: f.agent.agentId });
+  try {
+    await started.promise;
+    f.tenant.updateAgent(f.agent.agentId, f.agent.revision, change === "refs"
+      ? { knowloomKbs: ["manual"] } : { displayName: "Changed during catalog read" });
+  } finally { released.resolve(); }
+  await expect(pending).rejects.toThrow("twin knowledge Agent changed while reading");
+  expect(f.callerServer.completedLists()).toBe(1);
+  expect(f.ownerServer.completedLists()).toBe(1);
 });
 
 test("Twin catalog distinguishes partial and unavailable and never converts resolution failure to an empty ready catalog", async () => {
