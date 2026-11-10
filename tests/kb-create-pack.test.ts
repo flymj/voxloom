@@ -25,11 +25,11 @@ test("stored ZIP round trip: unzip accepts it, CRCs and bytes match, output is d
   const test = Bun.spawnSync(["unzip", "-t", join(dir, "one.zip")]);
   expect(test.exitCode).toBe(0);
   expect(new TextDecoder().decode(test.stdout)).toContain("No errors detected");
-  // Apple's Info-ZIP 6.0 corrupts UTF-8 names when listing even with bit 11 set.
-  // libarchive's tar reads the same ZIP directory without that locale conversion.
-  const listed = Bun.spawnSync(["tar", "-tf", join(dir, "one.zip")]);
+  // Python's ZIP reader honors UTF-8 names on both macOS and Linux; system
+  // unzip may convert names through the locale, and GNU tar cannot read ZIPs.
+  const listed = Bun.spawnSync(["python3", "-c", "import json,sys,zipfile\nwith zipfile.ZipFile(sys.argv[1]) as archive:\n print(json.dumps(archive.namelist()))", join(dir, "one.zip")]);
   expect(listed.exitCode).toBe(0);
-  const listing = new TextDecoder().decode(listed.stdout).trim().split("\n");
+  const listing = JSON.parse(new TextDecoder().decode(listed.stdout));
   expect(listing).toEqual(inputs.map(([name]) => name));
   for (const [name, data] of inputs) expect(readStoredMember(join(dir, "one.zip"), name).equals(data)).toBe(true);
   const directory = readZipDirectory(join(dir, "one.zip"));
