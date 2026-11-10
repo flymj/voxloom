@@ -7,6 +7,7 @@ import { resolvePaths } from "../src/config/paths.ts";
 import { IDENTIFIER_ANNOTATION } from "../src/runtime/identifier-placeholders.ts";
 import { AnswerLaneEscalated, RuntimeHost } from "../src/runtime/runtime-host.ts";
 import { Registry } from "../src/storage/registry.ts";
+import { checkedDeliveryAnswer } from "./helpers/checked-delivery.ts";
 
 test("completion-only chat switches once with the same prompt, persists the switch and drops primary options", async () => {
   const root = mkdtempSync(join(tmpdir(), "chat-backup-")), paths = resolvePaths(root);
@@ -222,15 +223,22 @@ function chatFixture(primary: Record<string, unknown>, backupFails = false, back
   return { get host() { return host; }, input, calls, requests, paths, async restart() { await host.close(); host = makeHost(); }, async close() { await host.close(); rmSync(root, { recursive: true, force: true }); } };
 }
 
-test("QA escalation preserves a consumed backup across the general run and replay", async () => {
+test.each(["buffered", "streaming"])("QA escalation preserves a consumed backup across the general run and replay (%s)", async mode => {
+  const streaming = mode === "streaming";
   const root = mkdtempSync(join(tmpdir(), "qa-backup-escalation-")), paths = resolvePaths(root);
   const registry = Registry.open(paths.registryDb), models: string[] = [];
+  const requests: Array<{ model: string; phase: string; content: string }> = [];
   const provider = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
     const body = await request.json() as { model: string; messages: Array<{ role: string; content: unknown }>; tools?: unknown[]; stream?: boolean };
     models.push(body.model);
     if (body.model === "primary") return Response.json({ error: { message: "primary unavailable" } }, { status: 503 });
+    let confirmation: Record<string, unknown> | null = null;
+    try { confirmation = JSON.parse(String(body.messages.findLast(message => message.role === "user")?.content)); } catch {}
+    const checkedAnswer = checkedDeliveryAnswer(body.messages, body.tools);
+    const isConfirmation = (body.tools?.length ?? 0) === 0 && typeof confirmation?.final_answer === "string" && Array.isArray(confirmation.goals) && Array.isArray(confirmation.actions);
     const qa = JSON.stringify(body.messages).includes("voxloom_escalate");
-    const content = qa ? '{"voxloom_escalate":"需要工具"}' : "已完成处理。";
+    const content = checkedAnswer ?? (isConfirmation ? '{"aligned":true,"gaps":[]}' : qa ? '{"voxloom_escalate":"需要工具"}' : "已完成处理。");
+    requests.push({ model: body.model, phase: checkedAnswer !== null ? "final_delivery" : isConfirmation ? "completion_confirmation" : qa ? "qa" : "task", content });
     if (!body.stream) return Response.json({ id: "c", choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }] });
     return new Response(`data: ${JSON.stringify({ id: "c", choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: null }] })}\n\ndata: ${JSON.stringify({ id: "c", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
   } });
@@ -242,9 +250,15 @@ test("QA escalation preserves a consumed backup across the general run and repla
     const input = { correlationId: "same-task", sessionScopeId: "qa-task", workspaceId: "ws", instructionRevision: 1, requestedCapabilities: ["read"] as const, instructions: ["根据请求处理。"], modelId: "primary", backupModelId: "backup", message: "请完成处理。" };
     await expect(host.run({ ...input, answerLane: { discloseSources: false, discloseCodePaths: false } })).rejects.toBeInstanceOf(AnswerLaneEscalated);
     const beforeGeneral = models.length;
-    const completed = await host.run(input);
-    expect(completed.status).toBe("completed");
+    const output: string[] = [];
+    const runOptions = streaming ? { onOutput: async (event: { kind: string; delta?: string }) => { if (event.kind === "delta") output.push(event.delta ?? ""); } } : undefined;
+    const completed = await host.run(input, runOptions);
+    expect(completed.status, JSON.stringify({ completed, requests })).toBe("completed");
     expect(models.slice(beforeGeneral).every(model => model === "backup")).toBe(true);
+    if (streaming) {
+      expect(output.join("")).toBe("已完成处理。");
+      expect(requests).toContainEqual({ model: "backup", phase: "final_delivery", content: "已完成处理。" });
+    }
     const beforeReplay = models.length;
     expect((await host.run(input)).runtimeRunId).toBe(completed.runtimeRunId);
     expect(models).toHaveLength(beforeReplay);
