@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, symlinkSync, rmSync, statSync, realpathSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,9 +7,23 @@ import { createHash } from "node:crypto";
 import { personalMemoryIdentity } from "../src/knowledge/personal-memory.ts";
 import { inventoryWorkspaces, writeInventoryManifest } from "../src/workspaces/workspace-inventory.ts";
 const roots: string[] = [];
+const spawnSync = Bun.spawnSync;
+let spawn: ReturnType<typeof spyOn>;
+beforeEach(() => {
+    // Host-installed filters (for example system Git LFS) intentionally make
+    // inventory refuse Git status. Only each fixture's local config applies.
+    // Pass env explicitly: Bun's default spawn environment can retain startup values.
+    spawn = spyOn(Bun, "spawnSync").mockImplementation(((command: string[], options: NonNullable<Parameters<typeof Bun.spawnSync>[1]> = {}) => spawnSync(command, command[0] === "git" ? {
+        ...options, env: { ...process.env, ...options.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+    } : options)) as typeof Bun.spawnSync);
+});
 function fixture() { const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-inventory-"))); roots.push(root); const platformRoot = join(root, "platform"), executorRoot = join(root, "executor"); mkdirSync(join(platformRoot, "control"), { recursive: true }); mkdirSync(join(executorRoot, "workspaces", "personal"), { recursive: true }); return { root, platformRoot, executorRoot }; }
-afterEach(() => { for (const root of roots.splice(0))
-    rmSync(root, { recursive: true, force: true }); });
+afterEach(() => {
+    try { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); }
+    finally {
+        spawn.mockRestore();
+    }
+});
 test("session and schedule provenance identifies candidates without copying prompts or adopting", () => {
     const f = fixture(), scope = "scope-one", sessionKey = createHash("sha256").update(scope + ":2").digest("hex");
     const db = new Database(join(f.platformRoot, "control", "channel-tasks.sqlite"));

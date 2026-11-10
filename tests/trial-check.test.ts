@@ -846,7 +846,7 @@ describe("explicit local executor preflight", () => {
     writeFileSync(executable, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
     const unit = platform === "darwin" ? join(home, "Library/LaunchAgents/com.voxloom.local-executor.plist") : join(home, ".config/systemd/user/voxloom-local-executor.service");
     mkdirSync(join(unit, ".."), { recursive: true });
-    writeFileSync(unit, platform === "darwin" ? "<plist/>" : `[Service]\nExecStart="${executable}" agent-executor --data-dir /example\nEnvironment=VOXLOOM_EXECUTOR_MODE=local\n`);
+    writeFileSync(unit, platform === "darwin" ? "<plist/>" : `[Service]\nExecStart="${executable}" agent-executor --data-dir /example\nEnvironment=VOXLOOM_EXECUTOR_MODE=local\n`, { mode: 0o644 });
     const consolePath = platform === "darwin" ? join(home, "Library/LaunchAgents/com.voxloom.console.plist") : join(home, ".config/systemd/user/voxloom-console.service");
     const consoleEnv = { ...r.env, VOXLOOM_EXECUTOR_MODE: "local" };
     writeFileSync(consolePath, platform === "darwin" ? "<plist/>" : "[Service]\n" + Object.entries(consoleEnv).map(([key,value]) => `Environment="${key}=${value}"`).join("\n"));
