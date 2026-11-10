@@ -1,4 +1,5 @@
 import { PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
+import { checkedDeliveryAnswer } from "./helpers/checked-delivery.ts";
 import { writeSettings } from "../src/config/settings.ts";
 import { SkillLibrary } from "../src/skills/skill-library.ts";
 import { PluginRegistry } from "../src/plugins/registry.ts";
@@ -79,6 +80,12 @@ async function fixture() {
   const owners = Object.fromEntries(NAMES.map(name => [name, USER])) as Record<Name, string>;
   const gateway: llmGateway.ModelGateway = {
     async *astream(request) {
+      const delivery = checkedDeliveryAnswer(request.messages, request.tool_schemas);
+      if (delivery !== null) {
+        yield { kind: "model.content.delta", payload: { delta: delivery } };
+        yield { kind: "model.stop", payload: { reason: "stop" } };
+        return;
+      }
       const text = JSON.stringify(request.messages);
       const name = NAMES.find(n => text.includes(marker(n)));
       if (name === undefined) {
@@ -185,7 +192,7 @@ test("1+10 A calls B: A continues with B-RESULT, call completed, B is an agent-s
   const created = await f.start("ALPHA");
   const aId = created.request.requestId;
   const done = await f.until(aId, v => v.status === "completed");
-  expect(done.result?.text).toBe("A-DONE");
+    expect(done.result?.text).toBe("A-DONE");
   const toolResult = f.results("ALPHA");
   expect(toolResult).toHaveLength(1);
   expect(toolResult[0]).toContain("B-RESULT");

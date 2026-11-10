@@ -113,13 +113,15 @@ test("executor retransmits the identical first batch after two failed ACKs befor
   expect(attempts.slice(0, 3)).toEqual([attempts[0]!, attempts[0]!, attempts[0]!]);
   expect(attempts.slice(2).map(batch => batch.batchSeq)).toEqual(attempts.slice(2).map((_, index) => index + 1));
   expect(attempts.every(batch => batch.runRound === 3)).toBe(true);
-  expect(accepted.slice(0, 3)).toEqual([
+  expect(accepted.slice(0, 2)).toEqual([
     { kind: "stage", code: "run_started" },
     { kind: "stage", code: "reply_started" },
-    { kind: "body.start", outputId: "model-turn-1" },
   ]);
+  const starts = accepted.filter(event => (event as { kind: string }).kind === "body.start") as Array<{ outputId: string }>;
+  expect(starts).toHaveLength(1);
+  expect(starts[0]!.outputId).toMatch(/^coding-run-[a-f0-9]+:final-delivery-v1$/u);
   expect(accepted.filter(event => (event as { kind: string }).kind === "body.delta").map(event => (event as { delta: string }).delta).join("")).toBe("Done.");
-  expect(accepted.at(-1)).toEqual({ kind: "body.commit", outputId: "model-turn-1", text: "" });
+  expect(accepted.at(-1)).toEqual({ kind: "body.commit", outputId: starts[0]!.outputId, text: "" });
 }, 30_000);
 
 test("permanent event-log failure reports stream loss without failing the completed execution", async () => {

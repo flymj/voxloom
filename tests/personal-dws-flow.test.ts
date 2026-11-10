@@ -1,4 +1,5 @@
 import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
+import { checkedDeliveryAnswer } from "./helpers/checked-delivery.ts";
 // D6: DWS account connect -> private read -> confirmed write -> task view, end to end.
 // REAL: PersonalToolsService + control store + DWS lifecycle/driver + process host, the executor link server, the real
 // `voxloom agent-executor` child (with the D5 Runtime) and the real LLM proxy. FAKE: the upstream model (scripted) and
@@ -112,17 +113,18 @@ function fakeUpstream(scripts: Record<string, Step[]>) {
     hostname: "127.0.0.1", port: 0,
     async fetch(request) {
       if (new URL(request.url).pathname !== "/chat/completions") return new Response("no", { status: 404 });
-      const body = await request.json() as { messages: Array<{ role: string }>; tools?: Array<{ function?: { name?: string } }>; stream?: boolean };
+      const body = await request.json() as { messages: Array<{ role: string; content?: unknown }>; tools?: Array<{ function?: { name?: string } }>; stream?: boolean };
       const text = JSON.stringify(body.messages);
+      const delivery = checkedDeliveryAnswer(body.messages, body.tools);
       log.requests.push(text);
       const key = Object.keys(scripts).find((m) => text.includes(m));
-      const step = key === undefined ? undefined : scripts[key]![body.messages.filter((m) => m.role === "tool").length];
+      const step = key === undefined || delivery !== null ? undefined : scripts[key]![body.messages.filter((m) => m.role === "tool").length];
       const names = (body.tools ?? []).map((t) => String(t.function?.name ?? ""));
       const name = step === undefined ? undefined : step.tool === "personal" ? names.find((n) => n.startsWith("personal_tools_execute")) : "ask_user_question";
       const chunk = (delta: Record<string, unknown>, finish: string | null) => ({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta, finish_reason: finish }] });
       const chunks = step !== undefined && name !== undefined
         ? [chunk({ role: "assistant", tool_calls: [{ index: 0, id: `call-${log.requests.length}`, type: "function", function: { name, arguments: JSON.stringify(step.args) } }] }, null), chunk({}, "tool_calls")]
-        : [chunk({ role: "assistant", content: "Done." }, null), chunk({}, "stop")];
+        : [chunk({ role: "assistant", content: delivery ?? "Done." }, null), chunk({}, "stop")];
       if (body.stream === false) return Response.json({ id: "c1", object: "chat.completion", created: 1, model: "m", choices: [{ index: 0, message: chunks[0]!.choices[0]!.delta, finish_reason: step ? "tool_calls" : "stop" }] });
       return new Response(chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
     },
