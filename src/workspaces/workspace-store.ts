@@ -2614,10 +2614,15 @@ export class WorkspaceStore {
     return [...staticRevisions, ...dynamicRevisions];
   }
 
-  queryStaticCandidates(terms: readonly string[], now = this.#now()): StaticCandidateRecord[] {
+  /**
+   * B1 (D5): dynamic rows past `valid_until` are not candidates (nor counted in a term's document frequency) unless
+   * `includeExpired` (the owner's recall tool, which marks them instead).
+   */
+  queryStaticCandidates(terms: readonly string[], now = this.#now(), options: { includeExpired?: boolean } = {}): StaticCandidateRecord[] {
     this.#assertOpen();
     if (terms.length === 0) return [];
     const placeholders = terms.map(() => "?").join(",");
+    const currentOnly = (alias: string): string => options.includeExpired === true ? "" : ` AND (${alias}.valid_until IS NULL OR ${alias}.valid_until>?1)`;
     const rows = this.#database
       .query(
         `SELECT
@@ -2667,10 +2672,10 @@ export class WorkspaceStore {
         `SELECT c.*,t.term,
            (SELECT COUNT(*) FROM dynamic_terms t2
             JOIN dynamic_candidates c2 ON c2.candidate_id=t2.candidate_id
-            WHERE t2.term=t.term AND ${VISIBLE_DYNAMIC("c2", "?1")}) AS document_frequency
+            WHERE t2.term=t.term AND ${VISIBLE_DYNAMIC("c2", "?1")}${currentOnly("c2")}) AS document_frequency
          FROM dynamic_terms t
          JOIN dynamic_candidates c ON c.candidate_id=t.candidate_id
-         WHERE ${VISIBLE_DYNAMIC("c", "?1")} AND t.term IN (${terms.map((_, index) => `?${index + 2}`).join(",")})
+         WHERE ${VISIBLE_DYNAMIC("c", "?1")}${currentOnly("c")} AND t.term IN (${terms.map((_, index) => `?${index + 2}`).join(",")})
          ORDER BY c.candidate_id,t.term`,
       )
       .all(now, ...terms) as Array<DynamicCandidateRow & {

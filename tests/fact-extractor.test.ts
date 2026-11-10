@@ -13,7 +13,7 @@ test("parses facts, tolerates a code fence, defaults confidence and keeps at mos
     { type: "fact", statement: "第四条" },
   ] }) + "\n```");
   expect(facts).toHaveLength(3);
-  expect(facts[0]).toMatchObject({ type: "preference", subject: "工具", confidence: 0.9, validUntil: Date.parse("2027-01-01") });
+  expect(facts[0]).toMatchObject({ type: "preference", subject: "工具", confidence: 0.9, validUntil: new Date(2027, 0, 1, 23, 59, 59, 999).getTime() });
   expect(facts[1]!.confidence).toBe(0.6);
 });
 
