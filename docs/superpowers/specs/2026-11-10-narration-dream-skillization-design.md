@@ -1,0 +1,108 @@
+# 进展旁白 · 会成长的 Dream · 成功与纠正的技能化
+
+日期：2026-11-10 · 状态：已批准实施（用户："model-paraphrased version … embed the requirement in each request turn; if model did not return the trace section, uses deterministic way instead, your order, same working mode, go ahead"） · 基线：`origin/main` `ac206d23`
+
+三个项目按顺序实施：A 进展旁白 → B Dream 重做 → C 技能化。B 产生的"使用/纠正信号"是 C 的输入，所以 C 在 B 之后。
+
+## 0. 用户诉求与结论
+
+1. "trace 现在是一条条把想法丢给用户，应该更像人"——属实，但丢出去的是模型在工具轮写的旁白，不是推理。四个界面各有一套实现，没有共享的呈现层。
+2. "记忆不准，要不要加一个 dream 选项让它每天进步"——Dream 已存在且默认每晚运行；它不进步的原因是具体缺陷（见 §B.1），所以是重做而不是新增开关。
+3. "成功操作/纠正的技能化现状"——自建技能可用；记忆→草稿链路窄且只能拉取；纠正与成功的工具序列没有任何去处（见 §C.1）。
+
+## A. 进展旁白（Narration）
+
+### A.1 代码事实
+
+| # | 事实 | 位置 |
+|---|---|---|
+| N1 | 工具轮正文经 `run.output.progress` 成为 `body.commit purpose:"progress"`，钉钉任务卡把它按行拆开，原样追加为最近 5 行"进展" | `run-events/projection.ts:44`、`dispatch/stream-pump.ts:67-100,902` |
+| N2 | 分身卡主路径用 trace 步骤映射固定标签（`正在搜索：…`），保留最近 7 行；回退路径原样显示 progress 文本 | `digital-twin/card-projection.ts` |
+| N3 | 工作台只显示最新一条 host 步骤标题 + 已用秒数，看不到工具步骤 | `channel-coordinator.ts:1820-1838` |
+| N4 | 任何界面结束后都只剩答案，没有"做了什么"的痕迹 | 同上各处 |
+| N5 | trace 存储里每个模型轮次有按序的 `model.text`（该轮正文）与 `model.tool.request.completed`（工具名、参数） | `trace/run-trace.ts:263-306` |
+| N6 | 每次运行的宿主说明经 `commonAgentAwareness` 进入指令块，模型的每次请求都带着它 | `runtime/agent-awareness.ts`、`runtime-host.ts:2795` |
+
+### A.2 设计
+
+**一个契约、一个呈现器、四个界面适配。**
+
+1. **旁白契约（由模型写，随每次请求下发）。** 在 `commonAgentAwareness`（`mode: "runtime"`）加入 `narrationRule`：凡是要调用工具的一轮，正文只写**一句**给用户看的话（第一人称、口语、≤40 字），说清"接下来做什么/刚确认了什么"；不写工具名、路径、参数、编号列表，不写答案草稿；最终回答那一轮不写旁白。Runtime 已经把"工具轮正文"与"最终答案"分开（`progress` 与 `accepted`），所以**工具轮正文就是 trace section**，不需要额外标记。
+   - 否决方案：让模型输出带标记的段（如 `〔进展〕…`）。标记会漏进最终答案和直聊草稿，需要在所有输出路径上剥离；而 Runtime 的轮次边界已经给了同样的信息，零泄漏。
+   - 否决方案：每隔几秒另起一次便宜模型调用改写 trace。每次运行多一类成本、延迟和失败模式；用户已选"嵌入每轮请求"。
+2. **呈现器 `src/presentation/run-narration.ts`（纯函数、无 I/O）。**
+   - 输入：归一化的 `NarrationInput[]`——`note`（模型工具轮正文）、`tool`（名称、参数）、`stage`（`reply_started` 等）、`lifecycle`（接收、开始、收尾）。两个适配器：`narrationFromTrace(steps)`（N5：一个 `model.text` 之后同轮出现工具请求才算 note，否则它是答案正文，忽略）与 `narrationFromRunEvents(events)`（progress commit 是 note，`tool_batch` 是无名工具）。
+   - **采纳判定 `acceptNote`**：去敏、压空白后，是 1–2 句、≤80 字、不含代码块/列表/表格/标题/URL/路径，就采纳并只取最后一句；否则视为"模型没有给旁白"。
+   - **确定性回退**：该步没有被采纳的旁白时，由工具类别生成一句（搜索/读网页/读文件/改文件/执行命令/读取工具结果/其他工具），连续同类合并计数："已查阅 3 个网页，正在看 docs.nvidia.com"。类别表从 `card-projection.ts` 收拢到呈现器。
+   - 输出 `NarrationView`：`headline`（当前这一句，原地改写）、`source: "model" | "derived"`、`recent`（此前最多 2 句已完成的节拍，去重）、`tally`（各类别计数）、`recap(elapsedMs)`（一行总结："查阅 4 个网页、读了 2 个文件，用时 38 秒"；不足一步工具或 <10 秒不出）。
+   - 文案集中在一张 `zh`/`en` 表里，界面传 locale（当前都传 `zh`）；不再有散落的中文硬编码。
+3. **界面适配（只负责排版和节流，不再各自造句）。**
+   - 分身卡：`projectTwinTrace`/`projectTwinCard` 改为调用呈现器；内容 = headline + recent（小字列表）；完成时答案末尾附 recap。
+   - 钉钉任务卡：`进展` 列表改为 headline（替换 `formatActivityLine` 的位置）+ recent；原生行 `progressLine1..5` 取 `[...recent, headline]`；完成时附 recap。事件日志没有工具名，回退句是计数式（"已完成 3 步，正在继续"）；若泵可拿到 trace 读取口则用 trace 适配器。
+   - 工作台：状态行的 `step` 改为 headline（trace 适配器，含 runtime 步骤）；结束时把 recap 作为结果消息的尾注。
+   - 机器人会话卡（`StreamDelivery`）：只显示当前轮正文，契约生效后自然就是那一句旁白；本期不改。
+4. **边界。** 旁白永远不进入最终答案、记忆抽取和审计正文；recap 只是卡片/消息的展示尾注，不写入 durable 结果。失败/取消的文案不变。`projection.ts:52` 的旧约束"不从工具名编造任务描述"放宽为：回退句只描述**类别与对象**（查了哪个站点、读了哪个文件），不陈述结果或发现。
+
+### A.3 切片
+
+| 切片 | 内容 | 主要文件 |
+|---|---|---|
+| A1 | 呈现器 + 适配器 + 文案表 + `narrationRule` 进 awareness | `src/presentation/run-narration.ts`、`src/runtime/agent-awareness.ts`、`tests/run-narration.test.ts`、`tests/agent-awareness.test.ts` |
+| A2 | 分身卡改用呈现器，完成附 recap | `digital-twin/card-projection.ts`、`card-runtime.ts` 及其测试 |
+| A3 | 钉钉任务卡改用呈现器（正文与原生行），完成附 recap | `dispatch/stream-pump.ts`、`tests/stream-pump*.test.ts`、`tests/dingtalk-task-stream.test.ts` |
+| A4 | 工作台状态行与结果尾注 | `channel-coordinator.ts`、`channels/workbench/*` 及其测试 |
+
+## B. 会成长的 Dream
+
+### B.1 代码事实
+
+| # | 事实 | 后果 |
+|---|---|---|
+| D1 | 个人 Dream 复用群提示词，其中写着"不要提炼某位成员个人的信息" | 个人库里最该学的东西被明令不学 |
+| D2 | Dream 条目写入时没有 `factType` | 永远不参与合并，也成不了技能草稿 |
+| D3 | `use_count` 在每次注入时 +1，并参与排序 | 被注入得多的越排越前，与是否有用无关 |
+| D4 | 检索是纯词面（Han bigram），没有相关度下限；small 模式固定注入前 3 条 | 共享一个 bigram 就能进提示词 |
+| D5 | `valid_until` 只存不查；矛盾只靠 Jaccard ≥0.6 的近重复合并，每晚 3 簇 | 过期与互相矛盾的事实并存 |
+| D6 | 没有手动触发、没有个人 Dream 报告、评测没有结果数字 | 无法判断是否在变好 |
+| D7 | 👍/👎 只接到群记忆 | 个人记忆没有任何用户反馈入口 |
+| D8 | 截断提示仍指向 `group_memory.recall` | 个人运行里是不存在的工具 |
+
+### B.2 设计
+
+Dream 从"每晚摘要"改成**以证据为输入的维护循环**：白天记录信号，夜里据此升降级，早上给一份报告。
+
+1. **修缺陷（B1）。** 个人库用独立的 `PERSONAL_DREAM_INSTRUCTION`（提炼这个人的偏好、身份、惯用做法、长期事实，输出带 `fact_type`）；`ingestDistilled` 写入 `factType`；检索与注入过滤 `valid_until < now`；检索加相关度下限（得分按查询词数归一，低于阈值不注入，宁缺毋滥）；修正 D8 文案。
+2. **使用信号（B2）。** 新表 `memory_usage_signals(memory_id, run_id, signal, at)`，`signal ∈ {cited, ignored, corrected, confirmed}`：
+   - `cited/ignored`：运行结束后，宿主用注入条目的关键词与最终答案/工具参数做词面重叠判定（无模型调用）；
+   - `corrected`：事实抽取器新增输出 `corrects`（被本轮用户话语否定的既有记忆 id，抽取时把本轮注入的条目一并给它）；
+   - `confirmed`：用户显式确认或 👍（把个人线接入现有反馈入口）。
+   - 排序改用 `usefulness = (cited + 2·confirmed − 2·corrected) / (injections + k)` 取代裸 `use_count`。
+3. **夜间维护（B3）。** Dream 在提炼之后跑确定性的维护步：被纠正的条目 → `superseded` 并指向新事实；多次注入从不被引用 → 降权，持续则退役；多次被引用的 observation → 提为 `confirmed` 候选（进报告，由用户一键确认，不自动越权）；同 `subject` 的事实做矛盾检查（一次模型调用内批量判定，沿用每日预算）。
+4. **可见与可控（B4）。** `dream_journal` 的个人视图：晨报（学到 N 条、合并 N 条、退役 N 条、待你确认 N 条）出现在"我的记忆"页；`agent_self`/控制面加 `dream_now`（所有者触发、每日限次）；Agent 级开关沿用 `dreamTime`（`none` 关闭）。冻结评测每晚随 Dream 跑离线部分，把结果写进 journal，形成趋势。
+5. **不在本期：** 向量召回（KnowLoom 第二检索路径）单独立项；群记忆线不动。
+
+### B.3 切片
+
+B1 缺陷修复 → B2 信号表与排序 → B3 夜间维护 → B4 晨报、`dream_now`、评测趋势。每片一个提交；涉及 workspace schema 版本的只有 B2（+1）。
+
+## C. 成功与纠正的技能化
+
+### C.1 代码事实
+
+- 自建技能端到端可用（`host_skills.install` + `enable: true`，由 `selfSkillRule` 提示触发，无审批）。
+- 记忆→草稿：只吃 `procedure` 事实，需要 3 条相似事实，而同一晚的合并会先把相似的两条并掉，草稿很难出现；用户不会被告知有草稿。
+- 纠正没有专门去处；成功的工具序列不产生任何东西；没有按纠正修补既有技能的机制。
+
+### C.2 设计
+
+1. **草稿来源扩成三种**：(a) 既有的 procedure 簇（阈值改为"合并后的事实 `use/merge` 计数 ≥3"，不再与合并互斥）；(b) **成功运行**——运行以 `completed` 结束、工具步 ≥3、且用户随后没有纠正时，宿主把该次的工具类别序列 + 旁白节拍（A 的产物）记为 `procedure` 证据，同类任务重复出现 ≥2 次即成簇；(c) **纠正**——B2 的 `corrected` 信号若命中某个已装技能在该次运行中被加载，生成"技能修订草稿"（原 SKILL.md + 建议改动），而不是新技能。
+2. **主动告知**：有新草稿时，下一次该用户的对话结尾附一句"我把这类做法整理成了技能草稿，要启用吗？"，并进入 Dream 晨报；采纳走既有 `promote_skill_candidate`，新增 dismiss 工具与宿主确认卡。
+3. **修订有版本**：技能修订保留上一版，可回退；修订采纳前不改动已装技能。
+
+### C.3 切片
+
+C1 草稿阈值与合并不互斥、dismiss 工具、告知 → C2 成功运行证据 → C3 纠正驱动的技能修订草稿。
+
+## 验证
+
+每片：受影响测试文件单独 `bun test`，`bun run typecheck`；影响运行输入形状的（A1 的 awareness、B2 的抽取器输入）加一条真实执行器 e2e 用例。全部完成后 `bun run verify` 与 box 实机检查（钉钉卡片的真实渲染仍需在真实租户验收）。
