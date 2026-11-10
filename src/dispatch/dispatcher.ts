@@ -69,6 +69,7 @@ import {
   type KnowledgeContextPort,
 } from "../knowledge/context.ts";
 import { DynamicKnowledgeService } from "../knowledge/dynamic-service.ts";
+import { correctionRecorder, recordRunMemoryUsage, type InjectedMemory } from "../knowledge/memory-usage.ts";
 import { extractFacts, recordExtractedFacts, type FactExtractorPort } from "../knowledge/fact-extractor.ts";
 import { handleMemoryCommand, memberSettingsInstruction } from "../knowledge/memory-commands.ts";
 import { MemoryService, type MemoryStores } from "../memory/memory-service.ts";
@@ -2001,14 +2002,18 @@ export class Dispatcher {
           // P1-1: extraction is a model call and runs detached; the reply is not delayed. Failure falls back to the transcript episode.
           const extractor = this.#factExtractor;
           const learnEpoch = answerEpoch;
+          // B2: which injected memories did the answer use. Best effort; the list also feeds the extractor's `corrects`.
+          let injected: InjectedMemory[] = [];
+          try { injected = recordRunMemoryUsage(personalStore.memory(), { runtimeRunId: run.runtimeRunId, answer: run.resultText, now: Date.now() }); } catch { /* signals are best effort */ }
           void (async () => {
             try {
               const facts = await extractFacts({
                 question: event.text, answer: run.resultText, port: extractor,
-                modelId: agent.memoryModelId ?? this.#agentModelId(agent), ownerAccountId: personalScope?.accountId ?? "",
+                modelId: agent.memoryModelId ?? this.#agentModelId(agent), ownerAccountId: personalScope?.accountId ?? "", injected,
               });
               const recorded = recordExtractedFacts(personalStore.memory(), facts, {
                 sourceRuntimeRunId: run.runtimeRunId, sourceForgetEpoch: learnEpoch, createdByAgentId: agent.agentId, now: Date.now(),
+                onFactStored: correctionRecorder(personalStore.memory(), { runtimeRunId: run.runtimeRunId, injected, now: Date.now() }),
                 // P2-3: a qualifying preference / identity fact about the owner goes to the account's person store.
                 ...(personalScope === null || this.#personalMemory?.openPerson === undefined ? {} : { openPerson: () => this.#personalMemory!.openPerson!(personalScope.accountId).memory() }),
               });

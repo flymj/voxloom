@@ -461,12 +461,30 @@ const MEMORY_SKILL_CANDIDATES_TABLE = `
   CREATE INDEX IF NOT EXISTS idx_memory_skill_candidates_state ON memory_skill_candidates(state, created_at);
 `;
 
+/**
+ * Workspace 31 (B2): what happened to an injected memory. `runtime_run_id` is the run the injection was bound to
+ * (memory_injections.runtime_run_id); '' for a signal that belongs to no run (an owner's explicit confirm), so the
+ * UNIQUE key makes every judgement and every repeated confirm idempotent. No text is stored; a forget deletes the rows.
+ */
+const MEMORY_USAGE_SIGNALS_TABLE = `
+  CREATE TABLE IF NOT EXISTS memory_usage_signals(
+    signal_id TEXT PRIMARY KEY,
+    candidate_id TEXT NOT NULL,
+    runtime_run_id TEXT NOT NULL DEFAULT '',
+    signal TEXT NOT NULL CHECK(signal IN ('cited','ignored','corrected','confirmed')),
+    at INTEGER NOT NULL,
+    UNIQUE(candidate_id, runtime_run_id, signal)
+  );
+  CREATE INDEX IF NOT EXISTS idx_memory_usage_signals_candidate ON memory_usage_signals(candidate_id);
+`;
+
 export function ensureMemorySchema(db: Database, now: number): void {
   db.exec(MEMORY_TABLES);
   db.exec(MEMORY_INJECTION_TABLES);
   db.exec(MEMORY_M5_TABLES);
   db.exec(MEMORY_OUTCOME_INDEX_TABLE);
   db.exec(MEMORY_SKILL_CANDIDATES_TABLE);
+  db.exec(MEMORY_USAGE_SIGNALS_TABLE);
   // M4: diagnostics only (plan "knowledge_queries 增加 inbox_id").
   if (tableExists(db, "knowledge_queries")) addColumn(db, "knowledge_queries", "inbox_id", "TEXT");
   if (!tableExists(db, "dynamic_candidates")) db.exec(DYNAMIC_CANDIDATES_V21);

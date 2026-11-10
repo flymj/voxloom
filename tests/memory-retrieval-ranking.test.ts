@@ -50,22 +50,46 @@ test("tokenization: Han bigrams, lexicon words, stop tokens and single character
   expect(queryTerms("Please use the running tests")).not.toContain("the");
 });
 
-test("scoring: recency, use count and confidence order otherwise equal entries", () => {
+function signal(store: WorkspaceStore, id: string, kind: "cited" | "ignored" | "corrected" | "confirmed", times: number): void {
+  for (let i = 0; i < times; i += 1) store.memory().recordUsageSignals([{ candidateId: id, signal: kind }], `run-${kind}-${id}-${i}`, NOW);
+}
+
+test("scoring: recency and confidence order otherwise equal entries", () => {
   const { store } = personal();
   const old = add(store, "报表导出脚本 alpha 使用旧模板", { createdAt: NOW - 60 * DAY });
   const fresh = add(store, "报表导出脚本 beta 使用新模板", { createdAt: NOW });
   expect(ids(store, "报表导出脚本")).toEqual([fresh, old]);
-  // use: an old entry that was used often overtakes the equally old unused one
-  const a = add(store, "归档流程 gamma 每周", { createdAt: NOW - 60 * DAY });
-  const b = add(store, "归档流程 delta 每周", { createdAt: NOW - 60 * DAY });
-  for (let i = 0; i < 6; i += 1) store.memory().markUsed([b], NOW - 60 * DAY);
-  expect(ids(store, "归档流程")).toEqual([b, a]);
-  // confidence
   const low = add(store, "巡检清单 epsilon 内容", { confidence: 0.1 });
   const high = add(store, "巡检清单 zeta 内容", { confidence: 0.95 });
   expect(ids(store, "巡检清单")).toEqual([high, low]);
   expect(personalRankBonus({ createdAt: NOW }, NOW)).toBeCloseTo(0.5 + 0.15, 5);
-  expect(personalRankBonus({ createdAt: NOW - 90 * DAY, lastUsedAt: NOW, useCount: 3, confidence: 1 }, NOW)).toBeCloseTo(0.5 + 0.3 * Math.log(4) + 0.3, 5);
+});
+
+test("scoring (B2): usefulness from usage signals, not injection counts", () => {
+  const { store } = personal();
+  const createdAt = NOW - 60 * DAY;
+  // injected often (use_count rises on every injection) but never judged: no help from the count
+  const injected = add(store, "归档流程 gamma 每周", { createdAt });
+  for (let i = 0; i < 6; i += 1) store.memory().markUsed([injected], createdAt);
+  const cited = add(store, "归档流程 delta 每周", { createdAt });
+  signal(store, cited, "cited", 4);
+  expect(ids(store, "归档流程")).toEqual([cited, injected]);
+  // a much-corrected entry sinks below an unjudged one, and an injected-often one gains nothing over a fresh one
+  const corrected = add(store, "巡检清单 eta 内容", { createdAt });
+  const unjudged = add(store, "巡检清单 theta 内容", { createdAt });
+  signal(store, corrected, "corrected", 3);
+  expect(ids(store, "巡检清单")).toEqual([unjudged, corrected]);
+  const confirmed = add(store, "发布窗口 iota 周四", { createdAt });
+  const ignored = add(store, "发布窗口 kappa 周四", { createdAt });
+  signal(store, confirmed, "confirmed", 1);
+  signal(store, ignored, "ignored", 5);
+  expect(ids(store, "发布窗口")).toEqual([confirmed, ignored]);
+  // the formula: (cited + 2 confirmed - 2 corrected) / (all + 3), times 0.6, on top of recency and confidence
+  const base = personalRankBonus({ createdAt }, NOW);
+  expect(personalRankBonus({ createdAt, usage: { cited: 0, ignored: 0, corrected: 0, confirmed: 0 } }, NOW)).toBeCloseTo(base, 10);
+  expect(personalRankBonus({ createdAt, useCount: 50 } as never, NOW)).toBeCloseTo(base, 10);
+  expect(personalRankBonus({ createdAt, usage: { cited: 4, ignored: 0, corrected: 0, confirmed: 0 } }, NOW)).toBeCloseTo(base + 0.6 * (4 / 7), 10);
+  expect(personalRankBonus({ createdAt, usage: { cited: 0, ignored: 0, corrected: 3, confirmed: 0 } }, NOW)).toBeCloseTo(base - 0.6 * (6 / 6), 10);
 });
 
 test("small vs large mode and episode exclusion", () => {

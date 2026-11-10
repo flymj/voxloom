@@ -1,6 +1,6 @@
 import { PERSON_STORE_DIR, personalMemoryMarker, type PersonalMemoryKey } from "../knowledge/personal-memory.ts";
 import {
-  MemoryLifecycleError, secretRules, type MemoryActor, type MemoryEntry, type MemoryStatus, type MemoryVia,
+  MemoryLifecycleError, emptyUsageCounts, secretRules, type MemoryActor, type UsageCounts, type MemoryEntry, type MemoryStatus, type MemoryVia,
 } from "../knowledge/memory-lifecycle.ts";
 import { classifyRemember, decideActivation, type MemoryUse } from "../knowledge/memory-policy.ts";
 import { computeMemoryMetrics, type MemoryMetrics } from "../knowledge/memory-metrics.ts";
@@ -58,6 +58,8 @@ export interface PersonalMemoryEntryView {
   revision: number;
   /** B1 (D5): when the fact stops being current (epoch ms), if it says so. */
   validUntil: number | null;
+  /** B2: what happened when this entry was injected (counts of usage signals; zeros when never judged). */
+  usage: UsageCounts;
   /** `validUntil` has passed: the entry is kept here for the owner but is never injected into a prompt. */
   expired: boolean;
 }
@@ -105,13 +107,13 @@ const LIST_MAX = 500;
 const RECALL_MAX = 20;
 const REMEMBER_MAX = 4_000;
 
-export function entryView(entry: MemoryEntry, now: number = Date.now()): PersonalMemoryEntryView {
+export function entryView(entry: MemoryEntry, now: number = Date.now(), usage: UsageCounts = emptyUsageCounts()): PersonalMemoryEntryView {
   return {
     candidateId: entry.candidateId, shortCode: entry.shortCode, title: entry.title,
     excerpt: Array.from(entry.content).slice(0, MEMORY_EXCERPT_CHARS).join(""),
     kind: entry.kind, tier: entry.tier, use: entry.use, status: entry.status, origin: entry.origin,
     createdAt: entry.createdAt, expiresAt: entry.expiresAt, revision: entry.revision,
-    validUntil: entry.validUntil, expired: isPastValidity(entry, now),
+    validUntil: entry.validUntil, usage: { ...usage }, expired: isPastValidity(entry, now),
   };
 }
 
@@ -293,7 +295,8 @@ export class MemoryService {
       const statuses: MemoryStatus[] = status === "all" ? ["active", "pending", "retired"] : [status];
       const entries = memory.list().filter(entry => statuses.includes(entry.status) && (entry.expiresAt === null || entry.expiresAt > at))
         .sort((a, b) => b.updatedAt - a.updatedAt || a.candidateId.localeCompare(b.candidateId)).slice(0, limit);
-      return { entries: entries.map(entry => entryView(entry, at)), forgetEpoch: memory.forgetEpoch() };
+      const usage = memory.usageCounts(entries.map(entry => entry.candidateId));
+      return { entries: entries.map(entry => entryView(entry, at, usage.get(entry.candidateId))), forgetEpoch: memory.forgetEpoch() };
     });
   }
 
@@ -315,7 +318,7 @@ export class MemoryService {
     const resolved = this.locate(scope, candidateId);
     if (this.#personAbsent(resolved)) throw new PersonalMemoryError("not_found", "没有找到这条记忆。");
     const store = this.open(resolved);
-    return this.#guard(() => { const entry = this.#fetch(store, candidateId); return { ...entryView(entry, this.#now()), content: entry.content.slice(0, 64_000) }; });
+    return this.#guard(() => { const entry = this.#fetch(store, candidateId); return { ...entryView(entry, this.#now(), store.memory().usageCounts([candidateId]).get(candidateId)), content: entry.content.slice(0, 64_000) }; });
   }
 
   /**
@@ -385,7 +388,7 @@ export class MemoryService {
       const hits: Array<PersonalMemoryEntryView & { score: number }> = [];
       for (const hit of result.hits) {
         const entry = store.memory().get(hit.docId);
-        if (entry !== null && entry.status === "active") hits.push({ ...entryView(entry, this.#now()), score: hit.score });
+        if (entry !== null && entry.status === "active") hits.push({ ...entryView(entry, this.#now(), store.memory().usageCounts([entry.candidateId]).get(entry.candidateId)), score: hit.score });
       }
       return { hits };
     });
@@ -415,9 +418,14 @@ export class MemoryService {
       this.#checkRevision(entry, input.expectedRevision);
       const memory = store.memory();
       const actor = this.#actor(accountId);
-      if (entry.status === "pending") return this.#receipt(store, memory.confirm(candidateId, entry.revision, actor, this.#now(), input.use));
+      // B2: the owner's explicit confirm is a `confirmed` usage signal (no run; one row per memory however often it is confirmed).
+      const confirmed = <T>(receipt: T): T => {
+        try { memory.recordUsageSignals([{ candidateId, signal: "confirmed" }], "", this.#now()); } catch { /* signals are best effort */ }
+        return receipt;
+      };
+      if (entry.status === "pending") return confirmed(this.#receipt(store, memory.confirm(candidateId, entry.revision, actor, this.#now(), input.use)));
       if (entry.status === "active" && (entry.tier === "observation" || entry.tier === "legacy_auto")) {
-        return this.#receipt(store, memory.promote(candidateId, actor, input.use, this.#now()));
+        return confirmed(this.#receipt(store, memory.promote(candidateId, actor, input.use, this.#now())));
       }
       throw new PersonalMemoryError("invalid_state", "这条记忆当前不需要确认。");
     });

@@ -43,8 +43,8 @@ test("a v27 workspace reaches 28 with rows, terms and indexes intact and accepts
 
   const store = WorkspaceStore.open({ workspacesDir: dir, workspaceId, installationId });
   try {
-    expect(WORKSPACE_SCHEMA_VERSION).toBe(30);
-    expect(store.identity().schemaVersion).toBe(30);
+    expect(WORKSPACE_SCHEMA_VERSION).toBe(31);
+    expect(store.identity().schemaVersion).toBe(31);
     expect(store.memory().get(seedId)).toMatchObject({ title: "旧条目", status: "active", tier: "confirmed" });
     const check = new Database(path);
     const sqlOf = (name: string) => (check.query("SELECT sql FROM sqlite_master WHERE name=?").get(name) as { sql: string }).sql;

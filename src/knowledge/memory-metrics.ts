@@ -23,6 +23,10 @@ export interface MemoryMetrics {
   expired7d: number;
   /** Observations retired by the active-entry cap (audit reason `cap_enforced`) in the last 7 days. */
   evictedByCap7d: number;
+  /** B2: usage signals written in the last 7 days. */
+  signals7d: { cited: number; ignored: number; corrected: number; confirmed: number };
+  /** cited / (cited + ignored) over the same window; null when nothing was judged. */
+  citedRate7d: number | null;
 }
 
 export const METRICS_WINDOW_MS = 7 * 24 * 3_600_000;
@@ -41,7 +45,11 @@ export function computeMemoryMetrics(store: WorkspaceStore, now: number): Memory
       FROM memory_injections i JOIN dynamic_candidates c ON c.candidate_id=i.candidate_id
       WHERE i.state='submitted' AND i.bound_at>=? AND c.status<>'forgotten'
       GROUP BY i.candidate_id ORDER BY uses DESC, i.candidate_id LIMIT ?`).all(since, METRICS_TOP_USED) as Array<{ candidateId: string; shortCode: string | null; title: string; uses: number }>;
+    const signalRows = db.query("SELECT signal,COUNT(*) AS n FROM memory_usage_signals WHERE at>=? GROUP BY signal").all(since) as Array<{ signal: keyof MemoryMetrics["signals7d"]; n: number }>;
+    const signals7d = { cited: 0, ignored: 0, corrected: 0, confirmed: 0 };
+    for (const row of signalRows) signals7d[row.signal] = Number(row.n);
     return {
+      signals7d, citedRate7d: signals7d.cited + signals7d.ignored === 0 ? null : signals7d.cited / (signals7d.cited + signals7d.ignored),
       active: one("SELECT COUNT(*) AS n FROM dynamic_candidates WHERE status='active'"),
       pending: count("pending"), observation: count("observation"), profile: count("profile"), outcome: count("outcome"), retired: count("retired"),
       created7d: one("SELECT COUNT(*) AS n FROM dynamic_candidates WHERE created_at>=?", since),

@@ -53,7 +53,8 @@ function withDb(store: WorkspaceStore, work: (db: Database) => void) {
 
 test("an empty store reports zeros", () => {
   expect(computeMemoryMetrics(open(), T0)).toEqual({ active: 0, pending: 0, observation: 0, profile: 0, outcome: 0, retired: 0, created7d: 0,
-    injections7d: 0, injectedEntries7d: 0, topUsed: [], expired7d: 0, evictedByCap7d: 0 });
+    injections7d: 0, injectedEntries7d: 0, topUsed: [], expired7d: 0, evictedByCap7d: 0,
+    signals7d: { cited: 0, ignored: 0, corrected: 0, confirmed: 0 }, citedRate7d: null });
 });
 
 test("classes follow the Console grouping and the 7-day window counts creations", () => {

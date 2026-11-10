@@ -23,6 +23,7 @@ import { readSettings } from "../../config/settings.ts";
 import { SHARED_MCP_HIGH_HOURLY_LIMIT, SHARED_MCP_WRITE_HOURLY_LIMIT, sharedMcpEntryStatus } from "../../mcp/shared-mcp.ts";
 import { DynamicKnowledgeService } from "../../knowledge/dynamic-service.ts";
 import { extractFacts, recordExtractedFacts, type FactExtractorPort } from "../../knowledge/fact-extractor.ts";
+import { correctionRecorder, recordRunMemoryUsage, type InjectedMemory } from "../../knowledge/memory-usage.ts";
 import { knowledgeSignalKind } from "../../knowledge/conversation-observer.ts";
 import { isKnowledgeQuestion } from "../../knowledge/intent.ts";
 import { OutcomeMemory } from "../../knowledge/outcome-memory.ts";
@@ -2700,6 +2701,9 @@ export class PersonalToolsService implements PersonalHttpService {
       const store = personal.store;
       const now = Date.now();
       const epoch = personal.sourceForgetEpoch;
+      // B2: which injected memories did the answer use. Best effort; the list also feeds the extractor's `corrects`.
+      let injected: InjectedMemory[] = [];
+      try { injected = recordRunMemoryUsage(store.memory(), { runtimeRunId: tracked.runtimeRunId, answer: text, now }); } catch { /* signals are best effort */ }
       if (store.memory().forgetEpoch() !== epoch) {
         // Forgotten while the task ran: keep the answer as an execution record with unknown epoch (never learnable), do not learn.
         store.retainAssistantMessage({ runtimeRunId: tracked.runtimeRunId, actorId: personal.agentId, actorDisplayName: "assistant", text, recordedAt: now });
@@ -2709,7 +2713,7 @@ export class PersonalToolsService implements PersonalHttpService {
       store.retainAssistantMessage({ runtimeRunId: tracked.runtimeRunId, actorId: personal.agentId, actorDisplayName: "assistant", text, recordedAt: now, sourceForgetEpoch: epoch });
       if (this.#factExtractor !== null) {
         // Extraction is a model call: it runs detached so the run finishes now. Any failure falls back to the transcript episode.
-        void this.#extractPersonalFacts(tracked, personal, text, epoch);
+        void this.#extractPersonalFacts(tracked, personal, text, epoch, injected);
         return;
       }
       this.#learnEpisode(tracked, personal, text, epoch, now);
@@ -2733,13 +2737,15 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#note(tracked, "memory.personal.learned", "个人记忆已处理本轮", { candidates: candidate === null ? 0 : 1 });
   }
 
-  async #extractPersonalFacts(tracked: Tracked, personal: NonNullable<Tracked["personal"]>, text: string, epoch: number): Promise<void> {
+  async #extractPersonalFacts(tracked: Tracked, personal: NonNullable<Tracked["personal"]>, text: string, epoch: number, injected: readonly InjectedMemory[] = []): Promise<void> {
     const runId = tracked.runtimeRunId ?? tracked.requestId;
     try {
       const modelId = this.#memoryModelFor?.(personal.agentOwnerId, personal.agentId) ?? null;
-      const facts = await extractFacts({ question: personal.question, answer: text, port: this.#factExtractor!, modelId, ownerAccountId: personal.agentOwnerId });
+      const facts = await extractFacts({ question: personal.question, answer: text, port: this.#factExtractor!, modelId, ownerAccountId: personal.agentOwnerId, injected });
+      const now = Date.now();
       const recorded = recordExtractedFacts(personal.store.memory(), facts, {
-        sourceRuntimeRunId: runId, sourceForgetEpoch: epoch, createdByAgentId: personal.agentId, now: Date.now(),
+        sourceRuntimeRunId: runId, sourceForgetEpoch: epoch, createdByAgentId: personal.agentId, now,
+        onFactStored: correctionRecorder(personal.store.memory(), { runtimeRunId: runId, injected, now }),
         ...(this.#personalMemory?.openPerson === undefined ? {} : { openPerson: () => this.#personalMemory!.openPerson!(personal.accountId).memory() }),
       });
       this.#note(tracked, "memory.extract.recorded", "个人记忆已提取事实", { ...recorded });
