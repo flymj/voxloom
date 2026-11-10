@@ -3,17 +3,17 @@ import {button,el,field,input,note,select,status} from '../../ui/dom.ts';
 import {record,scrub,text} from './metadata.ts';
 import {ApiError} from '../../core/errors.ts';
 import {createContextualEditorHost} from '../../ui/contextual-editor.ts';
-import {createTwinDwsSetup} from './twin-setup.ts';
-import {createTwinInstanceWorkbench} from './twin-instance-workbench.ts';
+import {createTwinAgentSetup,createTwinDwsSetup} from './twin-setup.ts';
+import {createDigitalTwin} from './digital-twin.ts';
 import {twinCopy} from './twin-copy.ts';
-import {agentEditHash} from '../../core/routes.ts';
 import {instanceAliases,instanceList,instanceView,twinInstancesBase as base,twinStateLabels,type TwinInstanceView} from './twin-instance-contract.ts';
 export function createDigitalTwinsPage(ctx:FeatureContext,options:{twinId?:string;tab?:"runtime"|"telemetry"|"sharing"|"history";legacy?:true}={}):FeaturePage{
- if(options.twinId)return createTwinInstanceWorkbench(ctx,options.twinId,options.tab);
+ if(options.twinId)return createDigitalTwin(ctx,options.twinId,options.tab);
  const node=el('section','page twin-instance-page'),message=status(),body=el('div');node.append(message,body);
  let disposed=false,busy=false,rows:TwinInstanceView[]=[],agents:Array<{id:string;name:string}>=[],draft:{name:string;agentId:string;aliases:string;additionalInstructions:string}|null=null;
  const current=()=>!disposed&&ctx.isCurrent();const setupNode=el('div');node.append(setupNode);const setup=createContextualEditorHost({...ctx,isCurrent:current},setupNode);const dirty=()=>!!draft&&(!!draft.name||!!draft.agentId||!!draft.aliases||!!draft.additionalInstructions)||setup.isDirty();
  async function openDws(){if(!current()||busy||setup.isOpen())return;await setup.open({purpose:'twin-list-dws',title:'钉钉连接',create:(context,actions)=>createTwinDwsSetup(context,actions)});if(!current())return;await refresh();}
+ async function openAgent(agentId:string){if(!current()||busy||setup.isOpen())return;await setup.open({purpose:'twin-list-agent',title:'配置 Agent',create:(context,actions)=>createTwinAgentSetup(context,agentId,actions)});if(!current())return;await refresh();}
  function failure(error:unknown){return error instanceof ApiError?error.message:'操作未确认，请重新读取后检查结果。';}
  function createFailure(error:unknown){const code=typeof (error as {code?:unknown}).code==='string'?String((error as {code?:unknown}).code).toLowerCase():'',rawStatus=(error as {status?:unknown}).status,status=typeof rawStatus==='number'?rawStatus:null;if(status===0)return twinCopy.saveUnknown;if(status===null)return twinCopy.genericFailure;if(status===401)return twinCopy.identityChanged;if(code==='not_found')return twinCopy.agentUnavailable;if(code==='conflict')return twinCopy.createValidation;return error instanceof ApiError?error.message:twinCopy.genericFailure;}
  async function refresh(){if(!current()||busy||setup.isOpen())return;let nextRoute:string|null=null;busy=true;render();try{const [raw,rawAgents]=await Promise.all([ctx.request(base),ctx.request('/api/auth/v1/agents')]);if(!current())return;const result=instanceList(raw);if(!Array.isArray(rawAgents)||rawAgents.length>200)throw Error('invalid agents');const next=rawAgents.flatMap(value=>{const r=record(value);return r.ownerAccountId===ctx.session.user?.userId&&r.kind==='local'?[{id:text(r.agentId,128),name:text(r.name,120)}]:[];});rows=result.instances;agents=next;if(options.legacy){if(result.legacyDefaultId){nextRoute='#digital-twins/'+result.legacyDefaultId;return;}message.textContent='尚无默认分身，请创建数字分身。';}else message.textContent='';}catch(error){if(current())message.textContent=failure(error);}finally{busy=false;if(current()){render();if(nextRoute)ctx.navigate(nextRoute);}}}
@@ -24,7 +24,7 @@ export function createDigitalTwinsPage(ctx:FeatureContext,options:{twinId?:strin
  function render(){
   body.replaceChildren();
   const header=el('header','twin-list-header'),heading=el('div','twin-list-heading'),actions=el('div','twin-list-actions');
-  heading.append(el('h1','','数字分身'),note('每个分身绑定一个 Agent 和若干会话群：观察者只收不回，仅 @ 只响应真实提及，关键词或 @ 兼顾两者。同一 Agent 的配置与工作目录仍由所有引用者共享。','twin-list-subtitle'));
+  heading.append(el('h1','','数字分身'),note('每个分身绑定一个 Agent 和若干会话群：观察者只收不回，仅 @ 只响应真实提及，关键词或 @ 兼顾两者。每个分身可跟随 Agent 或独立自定义知识库；同一 Agent 的配置与工作目录仍由所有引用者共享，编辑 Agent 会影响所有引用它的分身。','twin-list-subtitle'));
   const createButton=button('新建分身',()=>{if(current()&&!busy&&!draft){draft={name:'',agentId:'',aliases:'',additionalInstructions:''};render();}},'button primary');
   actions.append(createButton,button('刷新',()=>void refresh()),button('创建 Agent',()=>{if(current()&&!busy)ctx.navigate('#agents/new');}),button('钉钉连接',()=>void openDws()));
   header.append(heading,actions);body.append(header);
@@ -45,7 +45,7 @@ export function createDigitalTwinsPage(ctx:FeatureContext,options:{twinId?:strin
     const footer=el('footer','twin-card-actions'),open=button('打开配置',()=>{if(current()&&!busy)ctx.navigate('#digital-twins/'+item.id);},'button primary');
     open.id='twin-open-'+item.id;
     const telemetry=button('遥测',()=>{if(current()&&!busy)ctx.navigate('#digital-twins/'+item.id+'/telemetry');},'button');
-    const edit=button('编辑 Agent',()=>{if(current()&&!busy)ctx.navigate(agentEditHash(item.agentId));},'button');
+    const edit=button('编辑 Agent',()=>{if(current()&&!busy)void openAgent(item.agentId);},'button');
     footer.append(open,telemetry,edit);
     if(item.archivedAt===null){const control=button('归档',()=>void archive(item),'button');control.disabled=!!draft;footer.append(control);}
     const removeControl=button('删除',()=>void remove(item),'button danger');removeControl.disabled=!!draft;footer.append(removeControl);

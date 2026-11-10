@@ -26,7 +26,7 @@ function fixture(count=30){
  const prepare=(keys=selected)=>run(s=>executeQuarantineMaintenance(s,{action:'prepare',selected:keys,manifestPath}));
  return {root,file,selected,claims,slots,requests,run,prepare,manifestPath,bad:()=>{bad=true;},good:()=>{bad=false;},close:()=>rmSync(root,{recursive:true,force:true})};
 }
-test('schema26 exact thirty including bound prepare is read-only; fence preserves occupations and migration reaches37',()=>{
+test('schema26 exact thirty including bound prepare is read-only; fence preserves occupations and migration reaches38',()=>{
  const f=fixture();try{
   const original=new Database(f.file,{readonly:true}),sourceDigest=quarantineDigest(original.query("SELECT type,name,tbl_name,sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type,name").all());original.close();
   const bytes=readFileSync(f.file),prepared=f.prepare();expect(prepared.action).toBe('prepared');if(prepared.action!=='prepared')throw Error('expected prepare');expect(readFileSync(f.file)).toEqual(bytes);

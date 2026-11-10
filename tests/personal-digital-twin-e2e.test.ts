@@ -58,10 +58,30 @@ test.each([
 ] as const)("root handles %s delivery with %s resource change", async (mode, change) => {
   const priorBinary = process.env.VOXLOOM_DWS_BINARY, priorHash = process.env.VOXLOOM_DWS_SHA256, priorSandbox = process.env.VOXLOOM_PERSONAL_PROVIDER_SANDBOX, priorMulti = process.env.VOXLOOM_NATIVE_CLI_MULTI_USER;
   const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const requests: Array<{ phase: "agent" | "completion_confirmation" | "final_delivery"; taskAnswer: string | null }> = [];
   const model = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
-    const body = await req.json() as { stream?: boolean; tools?: unknown[] };
+    const body = await req.json() as { stream?: boolean; tools?: unknown[]; messages?: Array<{ role?: string; content?: unknown }> };
     if (change === "during" || change === "disable_during") { entered.resolve(); await release.promise; }
-    const answer = (body.tools?.length ?? 0) === 0 ? '{"aligned":true,"gaps":[]}' : "Controlled answer";
+    let answer = "Controlled answer";
+    if ((body.tools?.length ?? 0) > 0) requests.push({ phase: "agent", taskAnswer: null });
+    else {
+      const system = body.messages?.find(message => message.role === "system")?.content;
+      const content = body.messages?.find(message => message.role === "user")?.content;
+      let payload: Record<string, unknown> | null = null;
+      if (typeof content === "string") {
+        try {
+          const parsed = JSON.parse(content) as unknown;
+          if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) payload = parsed as Record<string, unknown>;
+        } catch { /* Rejected below as an unknown tool-free request. */ }
+      }
+      if (typeof system === "string" && system.startsWith("You confirm whether an agent's final answer actually delivers the goals it was given.") && typeof payload?.final_answer === "string") {
+        requests.push({ phase: "completion_confirmation", taskAnswer: payload.final_answer });
+        answer = '{"aligned":true,"gaps":[]}';
+      } else if (typeof system === "string" && system.startsWith("Deliver the completed task result to the user.") && typeof payload?.checked_task_answer === "string") {
+        requests.push({ phase: "final_delivery", taskAnswer: payload.checked_task_answer });
+        answer = payload.checked_task_answer;
+      } else throw new Error("Unknown tool-free model request");
+    }
     const chunk = (delta: Record<string, unknown>, finish_reason: string | null) => ({ id: "fixture", object: "chat.completion.chunk", created: 1, model: "model", choices: [{ index: 0, delta, finish_reason }] });
     if (body.stream === false) return Response.json({ id: "fixture", object: "chat.completion", created: 1, model: "model", choices: [{ index: 0, message: { role: "assistant", content: answer }, finish_reason: "stop" }] });
     return new Response(`data: ${JSON.stringify(chunk({ role: "assistant", content: answer }, null))}\n\ndata: ${JSON.stringify(chunk({}, "stop"))}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
@@ -197,7 +217,14 @@ test.each([
       expect(draft.text).toBe(preAdmission ? "本次请求未执行：本群共享授权已发生变化，请共享所有者重新确认授权后重新 @。" : "本次结果未发送：本群共享授权已发生变化，请共享所有者重新确认授权。");
       expect(draft.text).not.toContain("private altered content"); expect(draft.text).not.toContain("Controlled answer");
       if (preAdmission) expect(await (await f.call(f.a, "personal-tasks")).json()).toEqual([]);
-    } else expect(draft.text).toBe("Controlled answer");
+    } else {
+      expect(draft.text).toBe("Controlled answer");
+      if (change === "none") {
+        expect(requests.map(request => request.phase)).toEqual(["agent", "completion_confirmation", "final_delivery"]);
+        expect(requests.at(-1)?.taskAnswer).toBe("Controlled answer");
+        expect(requests.at(-1)?.taskAnswer).toHaveLength(17);
+      }
+    }
     if (change === "disable") {
       expect((await f.call(f.a, base + `/groups/${enabledGroup.id}`, "PATCH", { expectedRevision: enabledGroup.revision, enabled: false })).status).toBe(200);
       const refusal = await f.call(f.a, base + `/drafts/${draft.id}/decision`, "POST", { revision: draft.revision, digest: draft.digest, decision: "approve" });

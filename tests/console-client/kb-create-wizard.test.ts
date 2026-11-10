@@ -28,7 +28,8 @@ function server(opts: { jobs?: any[]; drift?: boolean; previewError?: any; catal
     const method = options?.method ?? "GET";
     if (path === P + "/capabilities") return { schema_version: "knowloom.managed-capabilities.v1", features: ["kb.list", "kb.get"] };
     if (path === P + "/kbs") return { kbs: [kb] };
-    if (path === "/knowledge/sources" || path === "/knowledge/visible") return { sources: [], kbs: [] };
+    if (path === "/knowledge/sources") return { sources: [] };
+    if (path === "/knowledge/visible") return { sources: [{ sourceId: "self", kind: "self", label: "本账号", available: true }], kbs: [] };
     if (path === "/agents" && method === "GET") return [s.agent];
     if (path === "/agents/agent-local" && method === "PATCH") { s.agent = { ...s.agent, revision: s.agent.revision + 1, knowloomKbs: options.body.knowloomKbs }; return s.agent; }
     if (path === "/knowledge/dingtalk/preview") {

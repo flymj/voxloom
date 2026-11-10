@@ -16,6 +16,10 @@ export interface TwinAdmissionPort {
   result(taskId: string): Promise<TwinTaskResult>;
   /** Resume only a persisted, current task with no previously reserved runtime slot. */
   resume?(taskId: string): Promise<void>;
+  /** Refresh full knowledge/source equivalence before an approval, resumed draft or protected read. */
+  refresh?(taskId: string): Promise<boolean>;
+  /** Reclaim in-memory proof only when durable active/delivery state no longer needs it. */
+  release?(taskId: string): void;
   isCurrent?(taskId: string): boolean;
   /** Synchronous host proof of the closed completed task and its exact captured final-result digest. */
   isResultCurrent?(taskId: string, digest: string): boolean;

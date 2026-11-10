@@ -11,6 +11,7 @@ import {SCHEMA26_OBJECTS,SCHEMA26_COLUMNS,SCHEMA26_NON_TABLE_SQL} from './runtim
 import {quarantineDigest} from './runtime-quarantine-validation.ts';
 import {readStoredQuarantineReceipt,QuarantinePostFenceFailure,type QuarantineBackup,type OfflineQuarantineMaintenance} from './runtime-quarantine-cli.ts';
 import {migrateTwins35To36,migrateTwins36To37,migrateTwins37To38,twin35MigrationPolicy,TWIN_MONITOR_SCHEMA,TWIN_INSTANCE_INSTRUCTION_SCHEMA} from './multi-migration.ts';
+import {twin36MigrationPolicy} from './knowledge-migration.ts';
 import {acquireLinuxSqliteLease,assertLinuxSqliteLeaseRuntime} from './linux-sqlite-lease.ts';
 import {isProvenSeparateLinuxDeployment,linuxOfflineProcessScopePolicy} from './linux-offline-process-scope.ts';
 import {retainedCleanupTickets,preserveAdditiveUpgrade,readFinalizedRows,readFinalizedRow} from './additive-upgrade.ts';
@@ -56,7 +57,7 @@ function assertDurableQuiescence(db: Database,allowedRuntimeTickets:readonly str
   }
   if(all || version>=31) checks.push("SELECT 1 FROM twin_drafts WHERE status='sending' LIMIT 1");
   if(version>=36) checks.push('SELECT 1 FROM twin_instance_active LIMIT 1');
-  if(version>=37) checks.push("SELECT 1 FROM twin_monitor_evaluations WHERE state IN ('pending','matched') OR lease_until IS NOT NULL LIMIT 1");
+  if(version>=37 && readFinalizedRow(db,"SELECT 1 FROM sqlite_master WHERE type='table' AND name='twin_monitor_evaluations'")) checks.push("SELECT 1 FROM twin_monitor_evaluations WHERE state IN ('pending','matched') OR lease_until IS NOT NULL LIMIT 1");
   const allowed=new Set(allowedRuntimeTickets);
   if(allowed.size?readFinalizedRows<{ticket:string}>(db,'SELECT ticket FROM personal_runtime_claims WHERE closed_at IS NULL').some(row=>!allowed.has(row.ticket)):!!readFinalizedRow(db,'SELECT 1 FROM personal_runtime_claims WHERE closed_at IS NULL LIMIT 1'))throw Error('twin_upgrade_durable_work_outstanding');
   // Query failures are deliberate: a table required by this schema version must exist.
@@ -241,6 +242,23 @@ function runOfflineUpgradeSession(databasePath:string,transaction:(db:Database,e
   });
 }
 
+/** Schema 37 existed with either monitor or knowledge before the two lines were
+ * combined. Add each missing additive projection, then leave the version at 37
+ * so the established 37→38 instructions migration remains the only 38 writer. */
+export const TWIN_KNOWLEDGE_SELECTION_SCHEMA=`ALTER TABLE twin_instances ADD COLUMN knowledge_json TEXT NOT NULL DEFAULT '{"mode":"inherit"}' CHECK(json_valid(knowledge_json));`;
+function hasTwinColumn(db:Database,table:string,column:string):boolean {
+ return readFinalizedRows<{name:string}>(db,`PRAGMA table_info(${table})`).some(row=>row.name===column);
+}
+export function migrateTwins36To37WithKnowledge(db:Database):void {
+ const version=readFinalizedRow<{user_version:number}>(db,'PRAGMA user_version')!.user_version;
+ if(version===36)migrateTwins36To37(db);
+ else if(version!==37||!db.inTransaction)throw Error('twin_upgrade_invalid_schema');
+ // A feature-line 37 has knowledge but no monitor objects. A master-line 37
+ // has the inverse projection; both are valid sources for the combined 38.
+ if(!hasTwinColumn(db,'twin_groups','monitor_enabled'))db.exec(TWIN_MONITOR_SCHEMA);
+ if(!hasTwinColumn(db,'twin_instances','knowledge_json'))db.exec(TWIN_KNOWLEDGE_SELECTION_SCHEMA);
+}
+
 
 function runAdditiveTransaction(db:Database,readEvidence:EvidenceReader,afterMigrationForTest?:(db:Database)=>void,healthEvidenceForTest?:HealthProcessEvidence):void {
   if(db.inTransaction||afterMigrationForTest?.constructor.name==='AsyncFunction')throw Error('twin_upgrade_invalid_transaction');
@@ -250,6 +268,8 @@ function runAdditiveTransaction(db:Database,readEvidence:EvidenceReader,afterMig
     const healthIntents=retainedReleasedHealthIntents(db,healthEvidenceForTest);
     const active=retainedQuarantinedActive(db,tickets);
     assertDurableQuiescence(db,tickets,active,healthIntents.map(row=>row.nonce));
+    const sourceVersion=readFinalizedRow<{user_version:number}>(db,'PRAGMA user_version')!.user_version;
+    if(sourceVersion===36||sourceVersion===37)migrateTwins36To37WithKnowledge(db);
     preserveAdditiveUpgrade(db,afterMigrationForTest);
     const afterTickets=retainedCleanupTickets(db);
     if(JSON.stringify(afterTickets)!==JSON.stringify(tickets))throw Error('twin_upgrade_additive_preservation_failed');
@@ -277,8 +297,8 @@ export function runOfflineAdditiveGateForTest(db:Database,leaseDirectory:string,
 
 function syncResult<T>(value:T):T {if(value&&typeof(value as {then?:unknown}).then==='function')throw Error('twin_upgrade_async_callback');return value;}
 export interface TrustedTwinMigration {migrate:(db:Database)=>void;policy:unknown}
-function migrateTwinsTo38(db:Database):void {migrateTwins35To36(db);migrateTwins36To37(db);migrateTwins37To38(db);}
-const defaultTwinMigration:TrustedTwinMigration={migrate:migrateTwinsTo38,policy:{sourceVersions:[35,36,37,38],targetVersion:38,versionMatrix:[[35,36,twin35MigrationPolicy()],[36,37,{migration:migrateTwins36To37.toString(),schema:TWIN_MONITOR_SCHEMA}],[37,38,{migration:migrateTwins37To38.toString(),schema:TWIN_INSTANCE_INSTRUCTION_SCHEMA}]]}};
+function migrateTwinsTo38(db:Database):void {migrateTwins35To36(db);if(readFinalizedRow<{user_version:number}>(db,'PRAGMA user_version')!.user_version!==38)migrateTwins36To37WithKnowledge(db);migrateTwins37To38(db);}
+const defaultTwinMigration:TrustedTwinMigration={migrate:migrateTwinsTo38,policy:{sourceVersions:[35,36,37,38],targetVersion:38,versionMatrix:[[35,36,twin35MigrationPolicy()],[36,37,{migration:migrateTwins36To37WithKnowledge.toString(),schema:TWIN_MONITOR_SCHEMA,knowledge:twin36MigrationPolicy(),knowledgeSchema:TWIN_KNOWLEDGE_SELECTION_SCHEMA}],[37,38,{migration:migrateTwins37To38.toString(),schema:TWIN_INSTANCE_INSTRUCTION_SCHEMA}]],dispatcher:migrateTwinsTo38.toString()}};
 function maintenance<T>(databasePath:string,readEvidence:(path:string)=>OfflineEvidence,boot:()=>BootIdentity,handler:(session:OfflineQuarantineMaintenance)=>T,migration:TrustedTwinMigration,kernelForTest=false):T {
  const canonical=realpathSync(databasePath);
  return withLease(dirname(canonical),()=>{

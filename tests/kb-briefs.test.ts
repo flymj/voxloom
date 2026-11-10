@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 import { resolvePaths } from "../src/config/paths.ts";
 import { writeSettings } from "../src/config/settings.ts";
-import { writeSharedProvisionsRoot } from "../src/config/provisions.ts";
+import { writeSharedProvisionsRoot, type SharedKnowledgeProvision } from "../src/config/provisions.ts";
 import { KNOWLOOM_ENDPOINT_SCHEMA } from "../src/knowledge/endpoint.ts";
 import {
   briefsForBoundRefs,
@@ -98,7 +98,7 @@ const row = (kb_id: string, name: string, summary: string) => ({
   kb_id, name, document_count: 3, state: "ready", queryable: true, reason_codes: [], active_job_id: null, summary, path: `/secret/${kb_id}`,
 });
 
-function sources(): { paths: ReturnType<typeof resolvePaths>; credentials: CredentialStore; fetchFn: FetchLike } {
+function sources(): { paths: ReturnType<typeof resolvePaths>; credentials: CredentialStore; fetchFn: FetchLike; entitlements: () => readonly SharedKnowledgeProvision[] } {
   const dir = mkdtempSync(join(tmpdir(), "voxloom-kb-briefs-"));
   roots.push(dir);
   mkdirSync(join(dir, "knowloom"), { recursive: true });
@@ -127,7 +127,7 @@ function sources(): { paths: ReturnType<typeof resolvePaths>; credentials: Crede
       : catalog([row("kb_p1", "设备手册", "设备维护步骤"), row("kb_secret", "SECRET-NAME", "SECRET-SUMMARY")]);
     return json({ content: [{ type: "text", text }], isError: false });
   };
-  return { paths, credentials, fetchFn };
+  return { paths, credentials, fetchFn, entitlements: () => [{ knowledgeId: "eng", label: "Eng", url: P_URL, token: P_TOKEN, kbIds: ["kb_p1"] }] };
 }
 
 test("bound refs are described from KnowLoom and every other catalog row stays out", async () => {
@@ -138,4 +138,32 @@ test("bound refs are described from KnowLoom and every other catalog row stays o
   expect(briefs[1]?.title).toBe("设备手册");
   const rendered = JSON.stringify(briefs);
   for (const secret of ["其他库", "不该注入", "SECRET", "/secret", SELF_TOKEN, P_TOKEN]) expect(rendered).not.toContain(secret);
+});
+
+test("provision revocation during the MCP handshake suppresses the brief and its cache", async () => {
+  const base = sources();
+  let current = base.entitlements().map(entry => ({ ...entry, knowledgeId: "eng2" })), catalogCalls = 0;
+  const fetchFn: FetchLike = async (url, init) => {
+    const payload = JSON.parse(init.body) as { method: string };
+    if (payload.method === "initialize") current = [];
+    if (payload.method === "tools/call") catalogCalls++;
+    return base.fetchFn(url, init);
+  };
+  const ctx = { ...base, fetchFn, entitlements: () => current };
+  expect(await describeBoundKnowloomKbs(ctx, ["p:eng2/kb_p1"])).toEqual([]);
+  expect(await describeBoundKnowloomKbs(ctx, ["p:eng2/kb_p1"])).toEqual([]);
+  expect(catalogCalls).toBe(1);
+});
+
+test("provision loss before a cache read returns empty without a fetch or rejection", async () => {
+  const base = sources(), initial = base.entitlements(); let calls = 0, fetches = 0;
+  const ctx = { ...base, entitlements: () => ++calls === 1 ? initial : [], fetchFn: ((...args) => { fetches++; return base.fetchFn(...args); }) as FetchLike };
+  expect(await describeBoundKnowloomKbs(ctx, ["p:eng/kb_p1"])).toEqual([]);
+  expect(fetches).toBe(0);
+});
+
+test("cached provision bytes alone do not authorize a provisioned brief", async () => {
+  const { entitlements: _ignored, ...ctx } = sources();
+  const briefs = await describeBoundKnowloomKbs(ctx, ["kb_etch", "p:eng/kb_p1"]);
+  expect(briefs.map(brief => brief.ref)).toEqual(["kb_etch"]);
 });

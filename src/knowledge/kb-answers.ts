@@ -1,4 +1,6 @@
+import { fetchDirectLoopback, isLoopbackHttpUrl } from "@aerie/agent-core";
 import type { VoxLoomPaths } from "../config/paths.ts";
+import type { SharedKnowledgeProvision } from "../config/provisions.ts";
 import type { CredentialStore } from "../secrets/credential-store.ts";
 import { resolveKnowLoomScopeSources } from "./endpoint.ts";
 import { parseKbRef } from "./kb-ref.ts";
@@ -54,7 +56,7 @@ const MAX_QUESTION_CHARS = 32_768;
  * per base and never throw.
  */
 export async function answerFromBoundKnowloomKbs(
-  ctx: { paths: VoxLoomPaths; credentials: CredentialStore; fetchFn?: FetchLike },
+  ctx: { paths: VoxLoomPaths; credentials: CredentialStore; fetchFn?: FetchLike; entitlements?: () => readonly SharedKnowledgeProvision[] },
   kbIds: readonly string[],
   question: string,
   scope: { installationId?: string } = {},
@@ -63,37 +65,55 @@ export async function answerFromBoundKnowloomKbs(
   const wanted = [...new Set(kbIds.map((id) => id.trim()).filter((id) => id !== ""))];
   const trimmed = question.trim().slice(0, MAX_QUESTION_CHARS);
   if (wanted.length === 0 || trimmed === "") return { answers: [], failed: [], unresolved: wanted };
+  const resolveSources = () => resolveKnowLoomScopeSources(ctx.paths, ctx.credentials, {
+    ...(scope.installationId === undefined ? {} : { installationId: scope.installationId }),
+    ...(ctx.entitlements === undefined ? {} : { entitlements: ctx.entitlements }),
+  });
   let resolved: ReturnType<typeof resolveKnowLoomScopeSources>;
   try {
-    resolved = resolveKnowLoomScopeSources(ctx.paths, ctx.credentials, scope.installationId === undefined ? {} : { installationId: scope.installationId });
+    resolved = resolveSources();
   } catch {
     return { answers: [], failed: [], unresolved: wanted };
   }
   const unresolved: string[] = [];
-  const targets: Array<{ ref: string; kbId: string; url: string; token: string | null }> = [];
+  const targets: Array<{ ref: string; sourceId: string; kbId: string; url: string; token: string | null; version?: string }> = [];
   for (const ref of wanted) {
     const parsed = parseKbRef(ref);
     if (parsed === null) { unresolved.push(ref); continue; }
     if (parsed.sourceId === "self") {
       if (resolved.self === null || resolved.self.url === "") { unresolved.push(ref); continue; }
-      targets.push({ ref, kbId: parsed.kbId, url: resolved.self.url, token: resolved.self.token });
+      targets.push({ ref, sourceId: "self", kbId: parsed.kbId, url: resolved.self.url, token: resolved.self.token });
       continue;
     }
     const source = resolved.sources.get(parsed.sourceId);
     if (source === undefined || (source.kbIds !== null && !source.kbIds.includes(parsed.kbId))) { unresolved.push(ref); continue; }
-    targets.push({ ref, kbId: parsed.kbId, url: source.url, token: source.token });
+    targets.push({ ref, sourceId: parsed.sourceId, kbId: parsed.kbId, url: source.url, token: source.token, ...(source.version === undefined ? {} : { version: source.version }) });
   }
   const failed: string[] = [];
   const answers: KnowloomKbAnswer[] = [];
   const results = await Promise.all(targets.map(async (target) => {
+    const assertCurrentProvision = () => {
+      if (!target.sourceId.startsWith("p:")) return;
+      const current = resolveSources().sources.get(target.sourceId);
+      if (current === undefined || current.url !== target.url || current.token !== target.token || current.version !== target.version
+        || current.kbIds === null || !current.kbIds.includes(target.kbId)) throw new Error("knowledge entitlement changed");
+    };
+    const defaultFetch: FetchLike = async (url, init) => isLoopbackHttpUrl(url) ? fetchDirectLoopback(url, init) : fetch(url, init);
+    const baseFetch = ctx.fetchFn ?? defaultFetch;
+    const fencedFetch: FetchLike = async (url, init) => {
+      assertCurrentProvision();
+      return baseFetch(url, init);
+    };
+    const fetchFn = target.sourceId.startsWith("p:") ? fencedFetch : ctx.fetchFn;
     const bridge = new KnowLoomBridge({
       endpoint: target.url,
       timeoutMs: options.timeoutMs ?? ANSWER_TIMEOUT_MS,
       ...(target.token === null ? {} : { authorization: target.token }),
-      ...(ctx.fetchFn === undefined ? {} : { fetchFn: ctx.fetchFn }),
+      ...(fetchFn === undefined ? {} : { fetchFn }),
     });
     try {
       const text = (await bridge.query({ kb: target.kbId, question: trimmed, mode: "answer", topK: options.topK ?? ANSWER_TOP_K })).trim();
+      assertCurrentProvision();
       return text === "" ? { ref: target.ref, text: null } : { ref: target.ref, text };
     } catch {
       return { ref: target.ref, text: null };

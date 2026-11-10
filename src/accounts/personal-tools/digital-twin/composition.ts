@@ -15,13 +15,15 @@ import type { TwinProbeFailure } from "./managed-contract.ts";
 import { SharedTwinListener } from './shared-listener.ts';
 import { TwinInstanceTriggerConsumer } from './instance-admission.ts';
 import { TwinStartupTimeout } from './startup-failure.ts';
-import { createTwinInstanceHttpHost } from './instance-host.ts';
+import { createTwinInstanceHttpHost, type TwinInstanceKnowledgeReader } from './instance-host.ts';
 import { TwinCardStore } from './card-store.ts';
 import { cardAwareSender, ensureTwinCard, failTwinCard, refreshTwinCards, settleTwinCards, twinCardFailureReason } from './card-runtime.ts';
 import type { TwinCardDwsPort } from './card-port.ts';
 import { PersonalTraceStore } from '../../../trace/trace-store.ts';
 import { RuntimeMonitorEvaluator, type MonitorCompletionInput, type MonitorModelResolution } from './monitor-model.ts';
 import type { TwinMonitorRunner } from './monitor-runner.ts';
+import { twinKnowledgeCatalogView, twinKnowledgeFingerprint, twinKnowledgeGrantCurrent, twinKnowledgeRefsAvailable, type TwinKnowledgeContextFact } from './knowledge-context.ts';
+import { twinKnowledgeRefsSchema } from './knowledge-selection.ts';
 
 /** Probe causes map to distinct transport codes so the console can point at the real blocker. */
 const PROBE_FAILURES = {
@@ -40,7 +42,7 @@ const PROBE_FAILURES = {
 type Agents = { list(owner: string): Array<{ ownerAccountId: string; agentId: string; revision: number; kind?: string }>; knowledge?(owner: string, ref: { ownerAccountId: string; agentId: string }): readonly string[] | null };
 type Service = { twinAdmissionPort(owner: string, agents: Agents): TwinAdmissionPort; admitDigitalTwinInstanceTask?: (input: Parameters<import('../service.ts').PersonalToolsService['admitDigitalTwinInstanceTask']>[0]) => ReturnType<import('../service.ts').PersonalToolsService['admitDigitalTwinInstanceTask']>; taskEventsPage?: (userId: string, taskId: string, after: number, limit: number) => { events: import('../run-events/model.ts').LoggedEvent[] }; twinMonitorModel?: (owner: string, agentId: string) => MonitorModelResolution | null; ownerMessageReceipt?: (userId: string, requestId: string, key: string) => import('../owner-message.ts').Receipt | null };
 type Owner = { catchup:SharedTwinCatchupRunner; consumer: TwinTriggerConsumer; delivery: TwinDelivery; listener: ReturnType<typeof createManagedTwinListener>; shared:SharedTwinListener|null; startup:AbortController|null; startupTask:Promise<string|null>|null; instances:Map<string,TwinInstanceTriggerConsumer>; identity: TwinIdentity; stopRetention: () => void; monitor: TwinMonitorRunner | undefined };
-const groupView = (group: TwinGroup) => ({ id: group.id, name: group.name, enabled: group.enabled, replyMode: group.replyMode, hostExecutionAuthorized: group.hostExecutionAuthorized, selfTriggerEnabled: group.selfTriggerEnabled, triggerAliases: group.triggerAliases, revision: group.revision, instructions: group.instructions, monitorEnabled: group.monitorEnabled, monitorAction: group.monitorAction, share: { skills: group.shareScope.skills.items.flatMap(item => item.kind === "skill" ? [item.name] : []), plugins: group.shareScope.plugins.map(item => ({ id: item.pluginId, level: item.confirmedLevel })), mcp: group.shareScope.mcp.map(server => ({ serverId: server.serverId, tools: server.tools.map(tool => ({ name: tool.name, level: tool.confirmedLevel })) })), knowledge: group.shareScope.knowledge?.items ?? [] } });
+const groupView = (group: TwinGroup) => ({ id: group.id, name: group.name, enabled: group.enabled, replyMode: group.replyMode, hostExecutionAuthorized: group.hostExecutionAuthorized, selfTriggerEnabled: group.selfTriggerEnabled, triggerAliases: group.triggerAliases, revision: group.revision, instructions: group.instructions, monitorEnabled: group.monitorEnabled, monitorAction: group.monitorAction, share: { skills: group.shareScope.skills.items.flatMap(item => item.kind === "skill" ? [item.name] : []), plugins: group.shareScope.plugins.map(item => ({ id: item.pluginId, level: item.confirmedLevel })), mcp: group.shareScope.mcp.map(server => ({ serverId: server.serverId, tools: server.tools.map(tool => ({ name: tool.name, level: tool.confirmedLevel })) })), knowledge: group.shareScope.knowledge ?? { items: [] } } });
 export function guardTwinAdmission(base: TwinAdmissionPort, prepare: (group: TwinGroup) => Promise<"changed" | "unavailable" | null>): TwinAdmissionPort {
   return { ...base, admit: async input => { const issue = await prepare(input.group); if (issue) throw new TwinAdmissionInvalidError(issue === "changed" ? "resource_changed" : "resource_unavailable"); return base.admit(input); } };
 }
@@ -48,6 +50,9 @@ export function guardTwinAdmission(base: TwinAdmissionPort, prepare: (group: Twi
 /** Host-only product composition. Every port uses the service's existing control database. */
 export class TwinHost implements TwinHttpPort {
   readonly instanceHttp: ReturnType<typeof createTwinInstanceHttpHost>;
+  /** Optional production reader injected by console-server after the trusted knowledge authority is assembled. */
+  knowledgeContext?: TwinInstanceKnowledgeReader;
+  private readonly legacyKnowledgeFacts = new Map<string, TwinKnowledgeContextFact>();
   private readonly managed;
   private readonly twin;
   private readonly owners = new Map<string, Owner>();
@@ -82,14 +87,23 @@ export class TwinHost implements TwinHttpPort {
     const snapshot = (owner: string, id: string) => {
       const store = this.control.digitalTwins(), config = store.getConfig(owner), group = store.listGroups(owner).find(item => item.id === id);
       if (!config || !group || JSON.stringify(config.identity) !== JSON.stringify(group.identity) || JSON.stringify(config.identity) !== JSON.stringify(this.identity(owner))) fail("CONFLICT");
-      return { configRevision: config.revision, groupRevision: group.revision, identity: JSON.stringify(config.identity) };
+      const fact = this.cachedLegacyKnowledgeFact(owner, config.agentId), grant = group.shareScope.knowledge ?? { items: [] };
+      return { configRevision: config.revision, groupRevision: group.revision, identity: JSON.stringify(config.identity), agentRevision: fact.agentRevision, knowledgeFingerprint: twinKnowledgeFingerprint({ agentRefs: fact.agentRefs, selection: { mode: "inherit" }, grant, catalog: fact.catalog }) };
     };
     this.planner = resources ? new TwinSharePlanner({ snapshot, prepare: async (owner, _group, selection) => {
-        const knowledge=selection.knowledge??[], agentId=this.control.digitalTwins().getConfig(owner)?.agentId;
-        const allowed=new Set(agentId===undefined?[]:this.agents.knowledge?.(owner,{ownerAccountId:owner,agentId})??[]);
-        if(knowledge.some(id=>!allowed.has(id))||new Set(knowledge).size!==knowledge.length)fail("CONFLICT");
-        const prepared=await resources.prepare(owner,selection);
-        return {scope:{...prepared.scope,...(knowledge.length?{knowledge:{items:knowledge}}:{})},proof:prepared.proof,preview:[...prepared.preview,...knowledge.map(id=>`知识库 ${id}`)]};
+        const agentId=this.control.digitalTwins().getConfig(owner)?.agentId;if(agentId===undefined)fail("CONFLICT");
+        const requested=selection.knowledge??{items:[]};
+        const authorize=(fact:TwinKnowledgeContextFact)=>{
+          if(requested.mode==='follow_twin'||requested.items.some(id=>!fact.agentRefs.includes(id))||new Set(requested.items).size!==requested.items.length)fail("CONFLICT");
+          if(this.knowledgeContext&&!twinKnowledgeRefsAvailable(fact,requested.items))fail("CONFLICT");
+          const grant={items:[...requested.items],...(requested.mode===undefined?{}:{mode:requested.mode})};
+          return {grant,fingerprint:twinKnowledgeFingerprint({agentRefs:fact.agentRefs,selection:{mode:'inherit'},grant,catalog:fact.catalog})};
+        };
+        const initialFact=await this.readLegacyKnowledgeFact(owner,agentId,true);authorize(initialFact);
+        const prepared=await resources.prepare(owner,{skills:selection.skills,plugins:selection.plugins,mcp:selection.mcp});
+        // Refresh authority after the final resource await; planner snapshot/current/commit are synchronous from here.
+        const currentFact=await this.readLegacyKnowledgeFact(owner,agentId,true),current=authorize(currentFact),proof=JSON.stringify({resources:prepared.proof,knowledge:current.fingerprint});
+        return {scope:{...prepared.scope,knowledge:current.grant},proof,preview:[...prepared.preview,...requested.items.map(id=>`知识库 ${id}`)]};
       },
       current: (owner, _group, _proof, scope) => resources.current(owner, { ...scope, fingerprint: "pending" }),
       commit: (owner, group, revision, scope) => {
@@ -99,6 +113,33 @@ export class TwinHost implements TwinHttpPort {
         return this.control.digitalTwins().updateGroup(owner, group, { shareScope: { ...scope, confirmations: scope.confirmations.map(item => ({ ...item, confirmedAt })) } }, revision);
       }, now: Date.now }) : null;
   }
+  private legacyAgent(owner: string, agentId: string) { return this.agents.list(owner).find(item => item.ownerAccountId === owner && item.agentId === agentId && (item.kind === undefined || item.kind === "local")); }
+  private async readLegacyKnowledgeFact(owner: string, agentId: string, allowUnknown = false): Promise<TwinKnowledgeContextFact> {
+    const before = this.legacyAgent(owner, agentId); if (!before) fail("CONFLICT");
+    let fact: TwinKnowledgeContextFact;
+    if (this.knowledgeContext) {
+      const value = await this.knowledgeContext(owner, { ownerAccountId: owner, agentId });
+      const catalog = twinKnowledgeCatalogView.safeParse(value.catalog), refs = twinKnowledgeRefsSchema.safeParse(value.agentRefs), after = this.legacyAgent(owner, agentId);
+      if (!catalog.success || !refs.success || !after || after.revision !== before.revision || value.agentRevision !== after.revision) fail("CONFLICT");
+      fact = { agentRevision: after.revision, agentRefs: [...refs.data], catalog: catalog.data };
+    } else {
+      const refs = this.agents.knowledge?.(owner, { ownerAccountId: owner, agentId }), parsed = twinKnowledgeRefsSchema.safeParse(refs ?? []);
+      if ((refs == null && !allowUnknown) || !parsed.success || this.legacyAgent(owner, agentId)?.revision !== before.revision) fail("CONFLICT");
+      fact = { agentRevision: before.revision, agentRefs: [...parsed.data], catalog: { status: "unavailable", kbs: [], sourceVersions: {} } };
+    }
+    this.legacyKnowledgeFacts.set(`${owner}:${agentId}`, fact); return fact;
+  }
+  private cachedLegacyKnowledgeFact(owner: string, agentId: string): TwinKnowledgeContextFact {
+    const fact = this.legacyKnowledgeFacts.get(`${owner}:${agentId}`); if (!fact || this.legacyAgent(owner, agentId)?.revision !== fact.agentRevision) fail("CONFLICT"); return fact;
+  }
+  private legacyEnableEvidence(fact: TwinKnowledgeContextFact, groups: readonly TwinGroup[]): string {
+    return JSON.stringify({ agentRevision: fact.agentRevision, groups: groups.map(group => ({ id: group.id, revision: group.revision, knowledge: twinKnowledgeFingerprint({ agentRefs: fact.agentRefs, selection: { mode: "inherit" as const }, grant: group.shareScope.knowledge ?? { items: [] }, catalog: fact.catalog }) })) });
+  }
+  private legacyGroupSetEvidence(groups: readonly TwinGroup[]): string { return JSON.stringify(groups.map(group => ({ id: group.id, revision: group.revision }))); }
+  private legacyKnowledgeRequired(groups: readonly TwinGroup[]): boolean { return groups.some(group => group.shareScope.knowledge?.mode === "follow_twin" || (group.shareScope.knowledge?.items.length ?? 0) > 0); }
+  private assertLegacyEnable(owner: string, agentId: string, evidence: string, fact: TwinKnowledgeContextFact, groups: readonly TwinGroup[]): void {
+    if (this.legacyAgent(owner, agentId)?.revision !== fact.agentRevision || evidence !== this.legacyEnableEvidence(fact, groups) || groups.some(group => !twinKnowledgeGrantCurrent(fact, { mode: "inherit" }, group.shareScope.knowledge))) fail("CONFLICT");
+  }
   private fenceKey(owner: string, group: TwinGroup): ResourceFenceKey { return { owner, identity: JSON.stringify(group.identity), group: group.id, scope: group.shareScope.fingerprint }; }
   private markChanged(owner: string, group: TwinGroup): void {
     this.resourceIssues.set(group.id, "changed"); this.prepared.delete(group.shareScope.fingerprint); this.freshScopes.delete(group.shareScope.fingerprint);
@@ -107,7 +148,7 @@ export class TwinHost implements TwinHttpPort {
   noticeTransportCurrent(owner: string): boolean { return !this.stopping && !this.held.has(owner) && !this.accountFences.get(owner)?.count && !this.accountFences.get(owner)?.revoked; }
   resourcesCurrent(owner: string, group: import("./model.ts").TwinGroup): boolean {
     if (this.stopping) return false;
-    const scope = group.shareScope, empty = !scope.plugins.length && !scope.mcp.length && !scope.skills.items.length;
+    const scope = group.shareScope, empty = !scope.plugins.length && !scope.mcp.length && !scope.skills.items.length && (!scope.knowledge || (scope.knowledge.mode !== "follow_twin" && scope.knowledge.items.length === 0));
     if (this.accountFences.get(owner)?.count || this.accountFences.get(owner)?.revoked) return false;
     if (empty) return scope.confirmations.length === 0;
     try { if (this.resourceFence.has(this.fenceKey(owner, group))) { this.resourceIssues.set(group.id, "changed"); return false; } } catch { this.held.add(owner); return false; }
@@ -122,7 +163,7 @@ export class TwinHost implements TwinHttpPort {
     return ok;
   }
   private async prepareGroupChecked(owner: string, group: import("./model.ts").TwinGroup, options?: { allowRecent?: boolean }): Promise<boolean> {
-    const scope = group.shareScope, empty = !scope.plugins.length && !scope.mcp.length && !scope.skills.items.length;
+    const scope = group.shareScope, empty = !scope.plugins.length && !scope.mcp.length && !scope.skills.items.length && (!scope.knowledge || (scope.knowledge.mode !== "follow_twin" && scope.knowledge.items.length === 0));
     if (empty) return scope.confirmations.length === 0;
     try { if (this.resourceFence.has(this.fenceKey(owner, group))) { this.resourceIssues.set(group.id, "changed"); return false; } } catch { this.held.add(owner); return false; }
     const lastFresh = this.freshScopes.get(scope.fingerprint);
@@ -262,15 +303,25 @@ export class TwinHost implements TwinHttpPort {
     const config = this.control.digitalTwins().getConfig(owner);
     return config ? { agentId: config.agentId, enabled: config.enabled, revision: config.revision } : null;
   }
-  catalog(owner: string) { return this.track(async () => { if (!this.resources) fail("UNAVAILABLE"); const catalog=await this.resources.catalog(owner); const agentId=this.control.digitalTwins().getConfig(owner)?.agentId; const knowledge=agentId===undefined?[]:[...(this.agents.knowledge?.(owner,{ownerAccountId:owner,agentId})??[])]; return {...catalog,knowledge,platformKnowledge:[...this.platformKnowledge]}; }); }
+  private async readBaseCatalog(owner: string) { if (!this.resources) fail("UNAVAILABLE"); const catalog=await this.resources.catalog(owner); return {...catalog,platformKnowledge:[...this.platformKnowledge]}; }
+  baseCatalog(owner: string) { return this.track(()=>this.readBaseCatalog(owner)); }
+  catalog(owner: string) { return this.track(async () => { const catalog=await this.readBaseCatalog(owner),agentId=this.control.digitalTwins().getConfig(owner)?.agentId;if(agentId===undefined)return {...catalog,knowledge:[]};const knowledge=this.agents.knowledge?.(owner,{ownerAccountId:owner,agentId});if(knowledge==null)fail("UNAVAILABLE");return {...catalog,knowledge:[...knowledge]}; }); }
   async saveConfig(owner: string, input: TwinConfigInput) {
     return this.track(() => this.serialize(owner, async () => {
     if (this.stopping) fail("UNAVAILABLE");
     if (this.accountFences.get(owner)?.count) fail("CONFLICT");
     if (!this.agents.list(owner).some(a => a.ownerAccountId === owner && a.agentId === input.agentId && a.kind === "local")) fail("NOT_FOUND");
+    const store=this.control.digitalTwins(),before=store.getConfig(owner);if((before?.revision??0)!==input.expectedRevision)fail("CONFLICT");
+    const enabling=input.enabled===true&&before!==null&&!before.enabled,enabledGroups=enabling&&before?store.listGroups(owner).filter(group=>group.enabled&&JSON.stringify(group.identity)===JSON.stringify(before.identity)):[],initialGroupSetEvidence=this.legacyGroupSetEvidence(enabledGroups),knowledgeEnable=this.legacyKnowledgeRequired(enabledGroups);
+    const initialFact=knowledgeEnable?await this.readLegacyKnowledgeFact(owner,input.agentId):null,initialEvidence=initialFact?this.legacyEnableEvidence(initialFact,enabledGroups):null;
     await this.drainOwner(owner, "dws");
     try {
     if (this.accountFences.get(owner)?.count) fail("CONFLICT");
+    const finalFact=knowledgeEnable?await this.readLegacyKnowledgeFact(owner,input.agentId):null;
+    // No await below the final authority read: revision/evidence checks and the legacy store CAS are synchronous.
+    const current=store.getConfig(owner);if((current?.revision??0)!==input.expectedRevision)fail("CONFLICT");
+    const currentGroups=enabling?store.listGroups(owner).filter(group=>group.enabled&&current!==null&&JSON.stringify(group.identity)===JSON.stringify(current.identity)):[];if(enabling&&this.legacyGroupSetEvidence(currentGroups)!==initialGroupSetEvidence)fail("CONFLICT");
+    if(initialFact&&finalFact&&initialEvidence)this.assertLegacyEnable(owner,input.agentId,initialEvidence,finalFact,currentGroups);
     const config = this.twin.saveConfig(owner, { agentId: input.agentId, enabled: input.enabled, identity: this.identity(owner) }, input.expectedRevision);
     const fence = this.accountFences.get(owner); if (fence) fence.revoked = false;
     return { agentId: config.agentId, enabled: config.enabled, revision: config.revision };
@@ -317,12 +368,18 @@ export class TwinHost implements TwinHttpPort {
   async updateGroup(owner: string, id: string, input: { expectedRevision: number; enabled?: boolean; replyMode?: "approval" | "automatic"; hostExecutionAuthorized?: boolean; selfTriggerEnabled?: boolean; triggerAliases?: string[]; instructions?: string; monitorEnabled?: boolean; monitorAction?: TwinGroup["monitorAction"] }) {
     return this.track(() => this.serialize(owner, async () => {
     if (this.stopping || this.accountFences.get(owner)?.count) fail("CONFLICT");
+    const store=this.control.digitalTwins(),identity=this.identity(owner),beforeConfig=store.getConfig(owner),before=store.listGroups(owner).find(group=>group.id===id);if(!before||JSON.stringify(before.identity)!==JSON.stringify(identity)||before.revision!==input.expectedRevision)fail("NOT_FOUND");
+    const enabling=input.enabled===true&&!before.enabled,initialGroupSetEvidence=this.legacyGroupSetEvidence([before]),knowledgeEnable=enabling&&this.legacyKnowledgeRequired([before]),agentId=beforeConfig?.agentId;if(knowledgeEnable&&agentId===undefined)fail("CONFLICT");
+    const initialFact=knowledgeEnable?await this.readLegacyKnowledgeFact(owner,agentId!):null,initialEvidence=initialFact?this.legacyEnableEvidence(initialFact,[before]):null;
     await this.drainOwner(owner, "dws");
     try {
     if (this.accountFences.get(owner)?.count) fail("CONFLICT");
-    const identity = this.identity(owner), existing = this.control.digitalTwins().listGroups(owner).find(group => group.id === id);
-    if (!existing || JSON.stringify(existing.identity) !== JSON.stringify(identity)) fail("NOT_FOUND");
-    const group = this.control.digitalTwins().updateGroup(owner, id, { ...(input.enabled === undefined ? {} : { enabled: input.enabled }), ...(input.replyMode === undefined ? {} : { replyMode: input.replyMode }), ...(input.hostExecutionAuthorized === undefined ? {} : { hostExecutionAuthorized: input.hostExecutionAuthorized }), ...(input.selfTriggerEnabled === undefined ? {} : { selfTriggerEnabled: input.selfTriggerEnabled }), ...(input.triggerAliases === undefined ? {} : { triggerAliases: input.triggerAliases }), ...(input.instructions === undefined ? {} : { instructions: input.instructions }), ...(input.monitorEnabled === undefined ? {} : { monitorEnabled: input.monitorEnabled }), ...(input.monitorAction === undefined ? {} : { monitorAction: input.monitorAction }) }, input.expectedRevision);
+    const finalFact=knowledgeEnable?await this.readLegacyKnowledgeFact(owner,agentId!):null;
+    // The final reader is followed only by synchronous current checks and the exact group revision CAS.
+    const currentIdentity = this.identity(owner), existing = store.listGroups(owner).find(group => group.id === id),currentConfig=store.getConfig(owner);
+    if (!existing || JSON.stringify(existing.identity) !== JSON.stringify(currentIdentity) || existing.revision!==input.expectedRevision || currentConfig?.revision!==beforeConfig?.revision || (enabling&&this.legacyGroupSetEvidence([existing])!==initialGroupSetEvidence)) fail("CONFLICT");
+    if(initialFact&&finalFact&&initialEvidence)this.assertLegacyEnable(owner,agentId!,initialEvidence,finalFact,[existing]);
+    const group = store.updateGroup(owner, id, { ...(input.enabled === undefined ? {} : { enabled: input.enabled }), ...(input.replyMode === undefined ? {} : { replyMode: input.replyMode }), ...(input.hostExecutionAuthorized === undefined ? {} : { hostExecutionAuthorized: input.hostExecutionAuthorized }), ...(input.selfTriggerEnabled === undefined ? {} : { selfTriggerEnabled: input.selfTriggerEnabled }), ...(input.triggerAliases === undefined ? {} : { triggerAliases: input.triggerAliases }), ...(input.instructions === undefined ? {} : { instructions: input.instructions }), ...(input.monitorEnabled === undefined ? {} : { monitorEnabled: input.monitorEnabled }), ...(input.monitorAction === undefined ? {} : { monitorAction: input.monitorAction }) }, input.expectedRevision);
     return groupView(group);
     } finally { if (this.started) await this.reconfigure(owner); }
     }));
@@ -332,12 +389,14 @@ export class TwinHost implements TwinHttpPort {
     if (!this.planner || this.stopping || this.accountFences.get(owner)?.count) fail("UNAVAILABLE");
     const group = this.control.digitalTwins().listGroups(owner).find(item => item.id === id);
     if (!group || group.revision !== input.expectedRevision) fail("CONFLICT");
-    return this.planner.plan(owner, id, { skills: input.skills, plugins: input.plugins, mcp: input.mcp, knowledge: input.knowledge ?? [] });
+    const agentId=this.control.digitalTwins().getConfig(owner)?.agentId;if(agentId===undefined)fail("CONFLICT");await this.readLegacyKnowledgeFact(owner,agentId,true);
+    return this.planner.plan(owner, id, { skills: input.skills, plugins: input.plugins, mcp: input.mcp, knowledge: input.knowledge ?? { items: [] } });
     });
   }
   async confirmShare(owner: string, id: string, input: { token: string; expectedRevision: number }) {
     return this.track(() => this.serialize(owner, async () => {
     if (!this.planner || this.stopping || this.accountFences.get(owner)?.count) fail("UNAVAILABLE");
+    const agentId=this.control.digitalTwins().getConfig(owner)?.agentId;if(agentId===undefined)fail("CONFLICT");await this.readLegacyKnowledgeFact(owner,agentId,true);
     await this.drainOwner(owner, "dws");
     try {
     if (this.accountFences.get(owner)?.count) fail("CONFLICT");
@@ -552,7 +611,7 @@ export class TwinHost implements TwinHttpPort {
               for(const active of receipts.active(owner,id)) {
                 activeTaskIds.add(active.taskId);
                 const port=this.service.twinAdmissionPort(owner,this.agents);
-                if(port.isCurrent?.(active.taskId)===false)await port.cancel(active.taskId,'authority_changed');else await port.resume?.(active.taskId);
+                if(port.refresh !== undefined && !await port.refresh(active.taskId))await port.cancel(active.taskId,'authority_changed');else await port.resume?.(active.taskId);
                 const result=await port.result(active.taskId),group=groupById(active.groupId);
                 const failure=twinCardFailureReason(result,active.revoked);
                 if(failure!==null) await this.failCardThrottled(active.taskId,failure);

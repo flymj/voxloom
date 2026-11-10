@@ -40,16 +40,16 @@ export function createEditor<T>(options: {
     state = { status: "editing", objectId: document.objectId, revision: document.revision, original: structuredClone(document.value), draft: structuredClone(document.value), dirty: false, error: "" };
     emit(); return true;
   }
-  function changeDraft(value: T): boolean {
+  function changeDraft(value: T, preserveFeedback = false): boolean {
     if (state.status === "closed" || state.status === "saving") return false;
     change++;
     state.draft = structuredClone(value);
     state.dirty = JSON.stringify(state.draft) !== JSON.stringify(state.original);
-    state.status = "editing"; state.error = "";
+    if (!preserveFeedback) { state.status = "editing"; state.error = ""; }
     emit(); return true;
   }
   async function save(): Promise<boolean> {
-    if (state.status === "closed" || state.status === "saving" || state.draft === null) return false;
+    if (state.status === "closed" || state.status === "saving" || state.status === "conflict" || state.draft === null) return false;
     const current = epoch;
     try {
       const validation = options.validate?.(structuredClone(state.draft));

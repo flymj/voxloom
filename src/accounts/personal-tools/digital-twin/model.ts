@@ -4,10 +4,12 @@ import type { TwinMonitorAction } from "./monitor-model.ts";
 
 export interface TwinIdentity { ownerAccountId: string; organizationId: string; subjectId: string; generation: number }
 export interface TwinConfig { ownerAccountId: string; agentId: string; identity: TwinIdentity; enabled: boolean; revision: number }
+export type TwinKnowledgeSelection = { mode: "inherit" } | { mode: "custom"; kbRefs: string[] };
+export type TwinGroupKnowledgeGrant = { items: string[]; mode?: "subset" | "follow_twin" };
 export type TwinShareSelection = Pick<InstallationShareSource, "plugins" | "mcp" | "confirmations"> & {
   skills: { items: GrantItem[]; maxLevel: ShareLevel };
-  /** Owner-selected Agent KB refs this group may read; absent/empty means none. */
-  knowledge?: { items: string[] };
+  /** KB refs this group may read; absent/empty means none. Missing mode is legacy subset. */
+  knowledge?: TwinGroupKnowledgeGrant;
 };
 export type TwinShareScope = TwinShareSelection & { fingerprint: string };
 export interface TwinGroup { id: string; identity: TwinIdentity; conversationId: string; name: string; enabled: boolean; replyMode: "approval" | "automatic"; hostExecutionAuthorized: boolean; selfTriggerEnabled: boolean; triggerAliases: string[]; shareScope: TwinShareScope; revision: number; instructions: string; monitorEnabled: boolean; monitorAction: TwinMonitorAction }

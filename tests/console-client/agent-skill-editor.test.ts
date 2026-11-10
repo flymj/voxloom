@@ -86,7 +86,9 @@ for (const status of [409, 500]) test(`failed apply ${status} retains the metada
   enable(h); h.input("field-displayName", "Keep metadata"); h.button("保存配置").click(); await tick();
   expect(writes(h)).toHaveLength(1); expect(h.byId("field-displayName").value).toBe("Keep metadata"); expect(h.root.textContent).toContain("Agent 专属（已启用）：search");
   expect(h.window.dispatch("beforeunload").defaultPrevented).toBe(true);
-  h.button("保存配置").click(); await tick(); expect(writes(h)).toHaveLength(2); expect(writes(h)[1]!.body).toEqual(writes(h)[0]!.body);
+  h.input("field-displayName", "Keep metadata after review"); h.button("保存配置").click(); await tick();
+  expect(writes(h)).toHaveLength(2); expect(writes(h)[1]!.body).toEqual({ ...writes(h)[0]!.body,
+    agentPatch: { ...writes(h)[0]!.body.agentPatch, displayName: "Keep metadata after review" } });
 });
 
 test("bundled Agent partial failure shows installed-unselected diagnostics and keeps the draft", async () => {

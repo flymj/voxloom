@@ -33,6 +33,28 @@ test('allowRecent skips remote refresh within the window; admission paths stay f
  }finally{close();}
 });
 
+test.each([true,false])('active instance recovery refreshes restart-empty proof before cancel or resume (current=%s)',async current=>{
+ const path=realpathSync(mkdtempSync(join(tmpdir(),'twin-host-recovery-refresh-'))),control=PersonalControlStore.open(path,{isUserEnabled:()=>true});
+ const calls:string[]=[];
+ const service={twinAdmissionPort:()=>({
+  refresh:async()=>{calls.push('refresh');return current;},
+  cancel:async()=>{calls.push('cancel');},resume:async()=>{calls.push('resume');},
+  result:async()=>{calls.push('result');return {status:'running',text:null};},
+ })};
+ const host=new TwinHost(control,service as never,{list:()=>[]} as never);
+ try{
+  (control as any).twinReceipts=()=>({refuseUnauthorized:()=>{},active:()=>[{taskId:'task',identity:{ownerAccountId:owner},conversationId:'room',messageId:'message',senderId:'member',groupId:'group',revoked:false}]});
+  const state={
+   consumer:{reconcilePending:()=>{},reconcileActive:async()=>{},recoverActive:()=>[],consumeNext:async()=>null},
+   delivery:{sweep:async()=>{},reconcileTask:async()=>{}},identity:{ownerAccountId:owner},instances:new Map(),
+  };
+  state.instances.set('twin',{consumeNext:async()=>null});
+  (host as any).owners.set(owner,state);
+  await (host as any).tick();
+  expect(calls).toEqual(current?['refresh','resume','result']:['refresh','cancel','result']);
+ }finally{host.close();control.close();}
+});
+
 test('recent path still fails closed when the local version changed',async()=>{
  const {host,group,calls,close}=fixture();
  try{

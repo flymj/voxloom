@@ -111,6 +111,31 @@ test("a retention sweep expires an unanswered draft at 24 hours", async () => {
   } finally {f.close();}
 });
 
+test.each(["pending", "awaiting_approval"] as const)("sweep refreshes restart-empty proof before retaining a valid %s draft", async status => {
+  const f=fixture(status==="awaiting_approval"?"approval":"automatic"),now=Date.now();let ready=false,refreshes=0,sends=0;
+  const draft=f.store.insertDelivery({id:"restart-draft",taskId:"restart-task",authority:f.snapshot,text:"answer",digest:"0db52f4076c082518412afd3dd3576e2cb0c63703fd7fed5e23ade60efef31d9",revision:1,status,createdAt:now,updatedAt:now,expiresAt:now+86_400_000,idempotencyKey:"restart-draft"});
+  const delivery=new TwinDelivery(f.store,{recoverActive:()=>[],result:async()=>{throw Error("not used");},complete:async()=>{}},{
+    snapshot:()=>f.snapshot,refresh:async()=>{refreshes++;ready=true;return true;},isCurrent:()=>ready,isResultCurrent:()=>ready,
+  },()=>({send:async()=>{sends++;return {status:"accepted"};}}),()=>now);
+  try {
+    await delivery.sweep("owner");
+    expect(refreshes).toBe(1);expect(f.store.deliveryDraft(draft.id)?.status).toBe(status);expect(sends).toBe(0);
+    await delivery.drain();
+  } finally {f.close();}
+});
+
+test("a terminal delivery notifies the authority that proof can be reclaimed", async () => {
+  const f=fixture("automatic"),now=Date.now(),releases:string[]=[];
+  const draft=f.store.insertDelivery({id:"cleanup",taskId:"task-cleanup",authority:f.snapshot,text:"answer",digest:"0db52f4076c082518412afd3dd3576e2cb0c63703fd7fed5e23ade60efef31d9",revision:1,status:"pending",createdAt:now,updatedAt:now,expiresAt:now+86_400_000,idempotencyKey:"cleanup"});
+  const delivery=new TwinDelivery(f.store,{recoverActive:()=>[],result:async()=>{throw Error("not used");},complete:async()=>{}},{
+    snapshot:()=>f.snapshot,isCurrent:()=>true,isResultCurrent:()=>true,release:taskId=>{releases.push(taskId);},
+  },()=>({send:async()=>({status:"sent",via:"card"})}),()=>now);
+  try {
+    expect((await delivery.resumePending("owner",draft.id)).status).toBe("sent");
+    expect(releases).toEqual(["task-cleanup"]);await delivery.drain();
+  } finally {f.close();}
+});
+
 test("a matching owner reply before result survives restart and prevents a draft from sending", async () => {
   const f=fixture();
   const consumer={recoverActive:()=>[{identity:f.identity,conversationId:"room",messageId:"question",senderId:"sender",taskId:"task"}],result:async()=>({status:"completed",text:"answer"}),complete:async()=>{}};

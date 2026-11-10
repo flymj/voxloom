@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { commandId, parseReview, parseStage, safeOriginalURL } from "../../src/admin/console/client/features/managed-knowledge/model.ts";
 import { deferred, featureHarness, flush } from "./support/feature-harness.ts";
+import { MAX_KNOWLEDGE_SOURCE_URL_LENGTH, normalizeKnowledgeSourceUrl } from "../../src/config/settings.ts";
 
 // Wire fixtures follow K managed_control._dto / _job_view (not the legacy catalog).
 const P = "/knowledge/manage", uuid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
@@ -370,18 +371,18 @@ test("operator library page names the concrete path to personal knowledge", asyn
 // --- 知识库 list: own managed KBs, own KnowLoom sources, platform shares (spec 6.9) ---
 const visibleRows = [
   { ref: kbId, source: "self", sourceId: "self", label: "self", kbId, name: "Personal handbook", queryable: true, docs: 1 },
-  { ref: "mine/x", source: "user", sourceId: "mine", label: "My KL", kbId: "x", name: "Remote X", queryable: true, docs: 3 },
+  { ref: "u:mine/x", source: "user", sourceId: "u:mine", label: "My KL", kbId: "x", name: "Remote X", queryable: true, docs: 3 },
   { ref: "p:k1/kb-a", source: "provisioned", sourceId: "p:k1", label: "Platform docs", kbId: "kb-a", name: "Shared A", queryable: true, docs: 7 },
   { ref: "p:k1/kb-b", source: "provisioned", sourceId: "p:k1", label: "Platform docs", kbId: "kb-b", name: "Shared B", queryable: false, docs: 2 },
 ];
-const visibleSources = [{ sourceId: "self", kind: "self", label: "self", available: true }, { sourceId: "mine", kind: "user", label: "My KL", available: true }, { sourceId: "p:k1", kind: "provisioned", label: "Platform docs", available: true }];
+const visibleSources = [{ sourceId: "self", kind: "self", label: "self", available: true }, { sourceId: "u:mine", kind: "user", label: "My KL", available: true }, { sourceId: "p:k1", kind: "provisioned", label: "Platform docs", available: true }];
 const SECRET = "tok-SECRET-123456";
-async function sourcesSetup(o: { sources?: any[]; test?: any; agents?: any[]; kbs?: any[]; down?: string[] } = {}) {
+async function sourcesSetup(o: { sources?: any[]; test?: any; agents?: any[]; kbs?: any[]; down?: string[]; visible?: { kbs: any[]; sources: any[] } | (() => { kbs: any[]; sources: any[] }) } = {}) {
   let list = [...(o.sources ?? [{ sourceId: "mine", label: "My KL", url: "https://kl.example.org:8443/mcp", tokenConfigured: true }])]; const base = fixture().handler;
   const down = new Set(o.down ?? []); const testResult = o.test ?? { ok: true, kbs: [{ kbId: "x", name: "Remote X", queryable: true, docs: 3 }] };
   const h = await setup(async (path: string, options?: any) => {
     for (const prefix of down) if (path === prefix || path.startsWith(prefix + "/")) throw { status: 503, message: "SECRET internal" };
-    if (path === "/knowledge/visible") return { kbs: visibleRows, sources: visibleSources };
+    if (path === "/knowledge/visible") return typeof o.visible === "function" ? o.visible() : o.visible ?? { kbs: visibleRows, sources: visibleSources };
     if (path === "/knowledge/sources") return { sources: list };
     if (path.startsWith("/knowledge/sources/") && path.endsWith("/test")) return typeof testResult === "function" ? testResult() : testResult;
     if (path.startsWith("/knowledge/sources/")) {
@@ -401,7 +402,38 @@ const menu = async (h: Harness, id: string, label: string) => { rowOf(h, id).que
 const pane = (h: Harness) => h.page.node.querySelector(".vk-detail");
 const bars = (h: Harness) => h.page.node.querySelectorAll(".vl-bar-error");
 const drawerText = (h: Harness) => h.document.body.querySelector(".vl-drawer")?.textContent ?? "";
-const agentsUsing = [{ ...agent, knowloomKbs: ["mine/x", kbId] }, { ...agent, agentId: "other", displayName: "Other agent", knowloomKbs: ["p:k1/kb-a"] }, { ...agent, agentId: "idle", displayName: "Idle", knowloomKbs: [] }];
+const agentsUsing = [{ ...agent, knowloomKbs: ["u:mine/x", kbId] }, { ...agent, agentId: "other", displayName: "Other agent", knowloomKbs: ["p:k1/kb-a"] }, { ...agent, agentId: "idle", displayName: "Idle", knowloomKbs: [] }];
+
+test("knowledge source parsing rejects coercions, invalid URLs and duplicate ids", async () => {
+  const { parseSources } = await import("../../src/admin/console/client/features/managed-knowledge/sources.ts");
+  const mine = { sourceId: "mine", label: "My KL", url: "https://kl.example.org/mcp", tokenConfigured: true };
+  expect(parseSources({ sources: [mine] })).toEqual([mine]);
+  expect(parseSources({ sources: [{ ...mine, url: "https://kl.example.org/mcp/" }] })).toEqual([{ ...mine, url: "https://kl.example.org/mcp/" }]);
+  expect(parseSources({ sources: [] })).toEqual([]);
+  for (const url of [
+    "https://example.com/mcp?x=1",
+    "https://example.com/other",
+    "https://user@example.com/mcp",
+    "https://example.com/mcp#x",
+    "https://example.com/" + "a".repeat(2_000) + "/mcp",
+  ]) expect(parseSources({ sources: [{ ...mine, url }] }), url).toBeNull();
+  const prefix = "https://example.com/", suffix = "/mcp";
+  const atLimit = prefix + "a".repeat(MAX_KNOWLEDGE_SOURCE_URL_LENGTH - prefix.length - suffix.length) + suffix;
+  expect(atLimit).toHaveLength(MAX_KNOWLEDGE_SOURCE_URL_LENGTH);
+  expect(normalizeKnowledgeSourceUrl(atLimit)).toBe(atLimit + "/");
+  expect(parseSources({ sources: [{ ...mine, url: atLimit }] })).not.toBeNull();
+  expect(parseSources({ sources: [{ ...mine, url: prefix + "a" + atLimit.slice(prefix.length) }] })).toBeNull();
+  for (const payload of [
+    {}, [], { sources: {} },
+    { sources: [{ ...mine, sourceId: "not a source" }] },
+    { sources: [{ ...mine, sourceId: 7 }] },
+    { sources: [{ ...mine, label: null }] },
+    { sources: [{ ...mine, url: 7 }] },
+    { sources: [{ ...mine, url: "not a url" }] },
+    { sources: [{ ...mine, tokenConfigured: 1 }] },
+    { sources: [mine, { ...mine }] },
+  ]) expect(parseSources(payload)).toBeNull();
+});
 
 test("the list shows name, origin, status badge, usage and time with the 本人/平台共享 counts", async () => {
   const h = await sourcesSetup({ agents: agentsUsing });
@@ -421,6 +453,27 @@ test("the list shows name, origin, status badge, usage and time with the 本人/
   h.dispose();
 });
 
+test("queued work never masks a stale self catalog as currently available or authorized", async () => {
+  const f = fixture(); f.setRevision(1); f.setJob(job);
+  const h = await setup(async (path: string, options?: any) => {
+    if (path === "/knowledge/visible") return {
+      kbs: visibleRows.slice(1),
+      sources: visibleSources.map(source => source.sourceId === "self" ? { ...source, available: false } : source),
+    };
+    if (path === "/knowledge/sources") return { sources: [{ sourceId: "mine", label: "My KL", url: "https://kl.example.org/mcp", tokenConfigured: true }] };
+    return f.handler(path, options);
+  });
+  await h.page.refresh(); await flush(); await pick(h, "kb:" + kbId);
+  expect(rowOf(h, "kb:" + kbId).querySelectorAll("td")[2].textContent).toBe("历史快照");
+  const heading = pane(h).querySelector(".vk-head").textContent;
+  expect(heading).toContain("历史快照");
+  expect(heading).toContain("当前可用性与授权未确认");
+  expect(pane(h).querySelector(".vk-head").querySelectorAll(".vl-badge").map((badge: any) => badge.textContent)).toEqual(["历史快照"]);
+  expect(heading).not.toContain("本人已授权");
+  expect(pane(h).querySelector("#managed-knowledge-jobs")?.textContent ?? pane(h).textContent).toContain("queued");
+  h.dispose();
+});
+
 test("an unavailable knowledge service shows exactly one Chinese error bar with retry, not an empty list", async () => {
   const h = await sourcesSetup({ down: [P, "/knowledge/sources", "/knowledge/visible"] });
   expect(bars(h)).toHaveLength(1); expect(bars(h)[0].textContent).toContain("知识库服务暂不可用"); expect(bars(h)[0].textContent).toContain("重试");
@@ -430,6 +483,136 @@ test("an unavailable knowledge service shows exactly one Chinese error bar with 
   h.dispose();
   const partial = await sourcesSetup({ down: ["/knowledge/sources"] }); expect(bars(partial)).toHaveLength(1); expect(rowOf(partial, "kb:" + kbId)).toBeTruthy(); partial.dispose();
   const healthy = await sourcesSetup(); expect(bars(healthy)).toHaveLength(0); healthy.dispose();
+});
+
+test("failed and malformed visible refreshes retain every last-known row as an unconfirmed historical snapshot", async () => {
+  let mode: "ready" | "down" | "missing-sources" | "bad-available" = "ready";
+  const base = fixture().handler;
+  const h = await setup(async (path: string, options?: any) => {
+    if (path === "/knowledge/visible") {
+      if (mode === "down") throw { status: 503 };
+      if (mode === "missing-sources") return { kbs: [{ ...visibleRows[2], name: "must not replace history" }] };
+      if (mode === "bad-available") return { kbs: [], sources: visibleSources.map(source => ({ ...source, available: 1 })) };
+      return { kbs: visibleRows, sources: visibleSources };
+    }
+    if (path === "/knowledge/sources") return { sources: [{ sourceId: "mine", label: "My KL", url: "https://kl.example.org/mcp", tokenConfigured: true }] };
+    if (path === "/agents") return agentsUsing;
+    return base(path, options);
+  });
+  await h.page.refresh(); await flush();
+  expect(rowOf(h, "shared:p:k1/kb-a")).toBeTruthy();
+  expect(rowOf(h, "source:mine").querySelectorAll("td")[3].textContent).toBe("用于 1 个 Agent");
+  for (const next of ["down", "missing-sources", "bad-available"] as const) {
+    mode = next; await h.page.refresh(); await flush();
+    for (const id of ["kb:" + kbId, "source:mine", "shared:p:k1/kb-a", "shared:p:k1/kb-b"]) {
+      expect(rowOf(h, id), id).toBeTruthy();
+      expect(rowOf(h, id).querySelectorAll("td")[2].textContent).toBe("历史快照");
+      expect(rowOf(h, id).querySelector(".vl-badge").dataset.kind).not.toBe("ok");
+    }
+    expect(rowOf(h, "source:mine").querySelectorAll("td")[3].textContent).toBe("用于 1 个 Agent");
+    expect(h.page.node.textContent).toContain("本人 3 · 平台共享 2");
+    expect(h.page.node.textContent).toContain("当前可用性与授权未确认");
+    expect(bars(h)[0].textContent).toContain("stale");
+    expect(h.page.node.textContent).not.toContain("must not replace history");
+  }
+  await pick(h, "shared:p:k1/kb-a");
+  expect(pane(h).textContent).toContain("历史快照");
+  expect(pane(h).textContent).toContain("当前可用性与平台授权未确认");
+  expect(pane(h).textContent).not.toContain("平台共享给你的知识库");
+  await pick(h, "source:mine");
+  expect(pane(h).textContent).toContain("历史快照");
+  expect(pane(h).textContent).toContain("当前可用性与授权未确认");
+  h.dispose();
+});
+
+test("an invalid sources refresh keeps the last-known own source stale without poisoning fresh visible rows", async () => {
+  let malformed = false;
+  const h = await sourcesSetup({ sources: [{ sourceId: "mine", label: "My KL", url: "https://kl.example.org/mcp", tokenConfigured: true }] });
+  const baseRequest = h.context.request;
+  // Replace the scoped request port with the same guarded fixture plus a switchable sources response.
+  h.context.request = async (path: string, options?: any) => {
+    if (path === "/knowledge/sources" && malformed) return { sources: [
+      { sourceId: "mine", label: "Replacement must not win", url: "https://replacement.example.org/mcp", tokenConfigured: false },
+      { sourceId: "mine", label: "Duplicate", url: "https://duplicate.example.org/mcp", tokenConfigured: true },
+    ] };
+    return baseRequest(path, options);
+  };
+  malformed = true; await h.page.refresh(); await flush();
+  expect(rowOf(h, "source:mine").querySelectorAll("td")[0].textContent).toBe("My KL");
+  expect(rowOf(h, "source:mine").querySelectorAll("td")[2].textContent).toBe("历史快照");
+  expect(rowOf(h, "shared:p:k1/kb-a").querySelectorAll("td")[2].textContent).toBe("可用");
+  expect(bars(h)[0].textContent).toContain("stale");
+  await pick(h, "source:mine");
+  expect(pane(h).textContent).toContain("当前可用性与授权未确认");
+  expect(pane(h).textContent).not.toContain("replacement.example.org");
+  h.dispose();
+});
+
+test("partial refreshes merge by source: failed self/user/provisioned rows stay stale while successful sources replace or clear", async () => {
+  let phase: "full" | "self-user-down" | "provisioned-down" | "provisioned-empty" = "full";
+  const h = await sourcesSetup({ agents: agentsUsing, visible: () => {
+    if (phase === "self-user-down") return {
+      kbs: [visibleRows[2]],
+      sources: [
+        { sourceId: "self", kind: "self", label: "self", available: false },
+        { sourceId: "u:mine", kind: "user", label: "My KL", available: false },
+        { sourceId: "p:k1", kind: "provisioned", label: "Platform docs", available: true },
+      ],
+    };
+    if (phase === "provisioned-down") return {
+      kbs: visibleRows.slice(0, 2),
+      sources: visibleSources.map(source => source.sourceId === "p:k1" ? { ...source, available: false } : source),
+    };
+    if (phase === "provisioned-empty") return {
+      kbs: visibleRows.slice(0, 2),
+      sources: visibleSources,
+    };
+    return { kbs: visibleRows, sources: visibleSources };
+  } });
+  expect(rowOf(h, "shared:p:k1/kb-b")).toBeTruthy();
+
+  phase = "self-user-down"; await h.page.refresh(); await flush();
+  for (const id of ["kb:" + kbId, "source:mine"]) expect(rowOf(h, id).querySelectorAll("td")[2].textContent).toBe("历史快照");
+  expect(rowOf(h, "shared:p:k1/kb-a").querySelectorAll("td")[2].textContent).toBe("可用");
+  expect(rowOf(h, "shared:p:k1/kb-b")).toBeUndefined();
+  await pick(h, "source:mine");
+  expect(pane(h).textContent).toContain("Remote X");
+  expect(pane(h).textContent).toContain("历史快照");
+  expect(pane(h).textContent).toContain("当前可用性与授权未确认");
+
+  phase = "provisioned-down"; await h.page.refresh(); await flush();
+  expect(rowOf(h, "kb:" + kbId).querySelectorAll("td")[2].textContent).toBe("可用");
+  expect(rowOf(h, "source:mine").querySelectorAll("td")[2].textContent).toBe("可用");
+  expect(rowOf(h, "shared:p:k1/kb-a").querySelectorAll("td")[2].textContent).toBe("历史快照");
+  expect(rowOf(h, "shared:p:k1/kb-b")).toBeUndefined();
+  await pick(h, "shared:p:k1/kb-a");
+  expect(pane(h).textContent).toContain("当前可用性与平台授权未确认");
+
+  phase = "provisioned-empty"; await h.page.refresh(); await flush();
+  expect(rowOf(h, "shared:p:k1/kb-a")).toBeUndefined();
+  expect(rowOf(h, "kb:" + kbId)).toBeTruthy();
+  expect(rowOf(h, "source:mine")).toBeTruthy();
+  expect(bars(h)).toHaveLength(0);
+  h.dispose();
+});
+
+test("an initially partial catalog does not invent history, but marks unavailable sources as unconfirmed rather than revoked", async () => {
+  const h = await sourcesSetup({ visible: {
+    kbs: [visibleRows[2]],
+    sources: [
+      { sourceId: "self", kind: "self", label: "self", available: false },
+      { sourceId: "u:mine", kind: "user", label: "My KL", available: false },
+      { sourceId: "p:k1", kind: "provisioned", label: "Platform docs", available: true },
+    ],
+  } });
+  expect(rowOf(h, "shared:p:k1/kb-a")).toBeTruthy();
+  expect(rowOf(h, "shared:p:k1/kb-b")).toBeUndefined();
+  expect(rowOf(h, "shared:u:mine/x")).toBeUndefined();
+  expect(rowOf(h, "kb:" + kbId).querySelectorAll("td")[2].textContent).toBe("历史快照");
+  expect(rowOf(h, "source:mine").querySelectorAll("td")[2].textContent).toBe("历史快照");
+  expect(bars(h)).toHaveLength(1);
+  expect(bars(h)[0].textContent).toContain("部分来源");
+  h.dispose();
 });
 
 test("an empty library offers the DingTalk wizard", async () => {
@@ -489,6 +672,10 @@ test("add drawer validates locally and maps a failed connection beside the field
   h.button("接入 KnowLoom 来源").click(); await flush();
   h.input("kb-source-url", "http://example.org/mcp"); h.input("kb-source-token", "x"); h.button("保存并测试连接").click(); await flush();
   expect(writes(h)).toHaveLength(0); expect(drawerText(h)).toContain("地址须为 https");
+  for (const url of ["https://example.com/mcp?x=1", "https://example.com/other", "https://user@example.com/mcp", "https://example.com/mcp#x"]) {
+    h.input("kb-source-url", url); h.button("保存并测试连接").click(); await flush();
+    expect(writes(h), url).toHaveLength(0);
+  }
   h.input("kb-source-url", "https://x.example.org/mcp"); h.input("kb-source-token", ""); h.button("保存并测试连接").click(); await flush();
   expect(writes(h)).toHaveLength(0); expect(drawerText(h)).toContain("必须填写令牌");
   h.input("kb-source-token", SECRET); h.button("保存并测试连接").click(); await flush();
@@ -569,7 +756,11 @@ test("the managed build flow is a stepper inside the detail pane showing only th
   stepper.querySelectorAll("li")[6].click(); expect(current()).toBe("上传"); expect(visibleOnly("读取可关联 Agent")).toBe(true); expect(visibleOnly("创建上传暂存")).toBe(false);
   h.dispose();
   const built = fixture(); built.setRevision(1); built.setJob(job);
-  const later = await setup(built.handler); await later.page.refresh(); await flush(); await choose(later);
+  const later = await setup(async (path: string, options?: any) => {
+    if (path === "/knowledge/visible") return { kbs: visibleRows, sources: visibleSources };
+    if (path === "/knowledge/sources") return { sources: [{ sourceId: "mine", label: "My KL", url: "https://kl.example.org/mcp", tokenConfigured: true }] };
+    return built.handler(path, options);
+  }); await later.page.refresh(); await flush(); await choose(later);
   const next = later.page.node.querySelector(".vl-stepper"); expect(next.querySelector('[aria-current="step"]').textContent).toBe("构建");
   expect(later.document.body.querySelectorAll("button").some((x: any) => x.textContent === "提交构建任务" && !x.hidden && !x.ancestors().some((p: any) => p.hidden))).toBe(true);
   expect(rowOf(later, "kb:" + kbId).querySelectorAll("td")[2].textContent).toBe("构建中");

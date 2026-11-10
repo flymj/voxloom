@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 
 import type { VoxLoomPaths } from "../config/paths.ts";
+import type { SharedKnowledgeProvision } from "../config/provisions.ts";
 import type { CredentialStore } from "../secrets/credential-store.ts";
 import { resolveKnowLoomScopeSources } from "./endpoint.ts";
 import { parseKbRef } from "./kb-ref.ts";
@@ -160,7 +161,7 @@ async function readCatalog(url: string, token: string | null, fetchFn?: FetchLik
  * are not returned. A missing endpoint or a failed catalog read yields nothing.
  */
 export async function describeBoundKnowloomKbs(
-  ctx: { paths: VoxLoomPaths; credentials: CredentialStore; fetchFn?: FetchLike },
+  ctx: { paths: VoxLoomPaths; credentials: CredentialStore; fetchFn?: FetchLike; entitlements?: () => readonly SharedKnowledgeProvision[] },
   kbIds: readonly string[],
   /** The group installation the run belongs to (trusted run record): admits that installation's `s:` shares. */
   scope: { installationId?: string } = {},
@@ -169,11 +170,14 @@ export async function describeBoundKnowloomKbs(
   if (wanted.length === 0) return [];
   let resolved;
   try {
-    resolved = resolveKnowLoomScopeSources(ctx.paths, ctx.credentials, scope.installationId === undefined ? {} : { installationId: scope.installationId });
+    resolved = resolveKnowLoomScopeSources(ctx.paths, ctx.credentials, {
+      ...(scope.installationId === undefined ? {} : { installationId: scope.installationId }),
+      ...(ctx.entitlements === undefined ? {} : { entitlements: ctx.entitlements }),
+    });
   } catch {
     return [];
   }
-  const groups = new Map<string, { url: string; token: string | null; refs: string[] }>();
+  const groups = new Map<string, { url: string; token: string | null; refs: string[]; version?: string }>();
   for (const ref of wanted) {
     const parsed = parseKbRef(ref);
     if (parsed === null) continue;
@@ -187,16 +191,29 @@ export async function describeBoundKnowloomKbs(
     const source = resolved.sources.get(parsed.sourceId);
     if (source === undefined) continue;
     if (source.kbIds !== null && !source.kbIds.includes(parsed.kbId)) continue;
-    const group = groups.get(parsed.sourceId) ?? { url: source.url, token: source.token, refs: [] };
+    const group = groups.get(parsed.sourceId) ?? { url: source.url, token: source.token, refs: [], ...(source.version === undefined ? {} : { version: source.version }) };
     group.refs.push(ref);
     groups.set(parsed.sourceId, group);
   }
+  const resolveSources = () => resolveKnowLoomScopeSources(ctx.paths, ctx.credentials, {
+    ...(scope.installationId === undefined ? {} : { installationId: scope.installationId }),
+    ...(ctx.entitlements === undefined ? {} : { entitlements: ctx.entitlements }),
+  });
+  const assertCurrentProvision = (sourceId: string, group: { url: string; token: string | null; refs: string[]; version?: string }) => {
+    if (!sourceId.startsWith("p:")) return;
+    const current = resolveSources().sources.get(sourceId);
+    const kbIds = group.refs.map(ref => parseKbRef(ref)?.kbId ?? "");
+    if (current === undefined || current.url !== group.url || current.token !== group.token || current.version !== group.version
+      || current.kbIds === null || kbIds.some(kbId => !current.kbIds?.includes(kbId))) throw new Error("knowledge entitlement changed");
+  };
   const batches = await Promise.all([...groups].map(async ([sourceId, group]) => {
     const key = cacheKey(group.url, group.token, group.refs);
-    const hit = cached(key);
-    if (hit !== null) return hit;
     try {
+      assertCurrentProvision(sourceId, group);
+      const hit = cached(key);
+      if (hit !== null) return hit;
       const rows = await readCatalog(group.url, group.token, ctx.fetchFn);
+      assertCurrentProvision(sourceId, group);
       const briefs = briefsForBoundRefs(group.refs, rows, sourceId);
       briefCache.set(key, { at: Date.now(), briefs });
       return briefs;

@@ -196,7 +196,7 @@ test("operator deletes only a disabled Agent after explicit confirmation", async
 });
 
 test("operator knowledge entry lists names and links to Agent configuration", async () => {
-  const h = await operator("#supply/knowledge", path => path.endsWith("/knowledge/visible") ? Promise.resolve(Response.json({ kbs: [{ ref: "kb_internal", source: "self", name: "产品文档", docs: 8, queryable: true }], sources: [] })) : undefined);
+  const h = await operator("#supply/knowledge", path => path.endsWith("/knowledge/visible") ? Promise.resolve(Response.json({ kbs: [{ ref: "kb_internal", source: "self", sourceId: "self", label: "self", kbId: "kb_internal", name: "产品文档", docs: 8, queryable: true }], sources: [] })) : undefined);
   expect(h.root.textContent).toContain("产品文档");
   expect(h.root.textContent).toContain("配置 Agent");
   expect(h.root.textContent).not.toContain("kb_internal");

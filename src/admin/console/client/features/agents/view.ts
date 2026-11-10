@@ -7,7 +7,7 @@ import { advancedChangedCount, changedFieldLabels, emptyAgentDraft, emptyService
 import { type SkillPickerContext } from "../extensions/skill-picker.ts";
 import { sameRefs } from "../extensions/model.ts";
 import { createSkillEffectiveView, type SkillEffectiveView } from "../skills/effective-view.ts";
-import { createKbPicker, parseVisibleKbs, type KbPicker } from "../../ui/kb-picker.ts";
+import { createKbPicker, mergeVisibleCatalog, parseVisibleCatalog, staleVisibleCatalog, type KbPicker, type VisibleCatalog } from "../../ui/kb-picker.ts";
 import { parseAvailable, parseServers, type McpAvailable, type McpServer } from "../mcp/model.ts";
 import { statusView } from "../mcp/detail.ts";
 import { selectionValue } from "../extensions/picker-model.ts";
@@ -25,7 +25,7 @@ export interface AgentEditorActions {
   operator?: boolean;
   /** Resolved directories and write decision of the saved Agent (not part of the draft). */
   workspaceStatus?(): AgentRecord["workspaceStatus"];
-  change(draft: AgentDraft): void; save(): void; back(): void; reload(): void; reloadModels(): void;
+  change(draft: AgentDraft, options?: { preserveFeedback?: boolean }): void; save(): void; back(): void; reload(): void; reloadModels(): void;
   confirmInstructionReset?(): Promise<boolean>;
   skills?: SkillPickerContext;
   /** 「去管理」 in the Skill summary: open the Skill page. */
@@ -80,7 +80,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   const sectionNodes = new Map<string, HTMLElement>(); const navButtons = new Map<string, HTMLButtonElement>();
   let draft = structuredClone(initial.draft!); let state = initial; let activeSection = sections.some(([id]) => id === initialSection) ? initialSection : "basic";
   let disposed = false, externalBusy = false, showDiff = false;
-  function selectionError() { return validateAgentSkills(draft, !state.objectId) ?? validateAgentSelection(draft, catalog, state.objectId ? state.original : null); }
+  function selectionError() { return validateAgentSkills(draft, !state.objectId) ?? validateAgentSelection(draft, catalog, state.objectId ? state.original : null, !!actions.kbs && !operator); }
   function requestSave() {
     if (disposed || !node.isConnected || fields.disabled) return;
     const message = selectionError();
@@ -94,8 +94,10 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   function change(patch: Partial<AgentDraft>) {
     if (disposed || !node.isConnected || fields.disabled) return;
     draft = { ...draft, ...patch };
+    const proof = currentKnowledgeConfirmation(draft);
+    if (proof) draft.knowledgeConfirmation = proof; else delete draft.knowledgeConfirmation;
     if (draft.pendingSkills === undefined) delete draft.pendingSkills;
-    actions.change(draft); save.disabled = fields.disabled || !!selectionError() || (state.objectId !== null && !state.dirty);
+    actions.change(draft); save.disabled = state.status === "conflict" || fields.disabled || !!selectionError() || (state.objectId !== null && !state.dirty);
     introFold.refresh(); advancedFold.refresh();
   }
   function switchSection(id: string) {
@@ -335,11 +337,31 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   const knowledge = el("textarea"); knowledge.id = "field-knowloomKbs"; knowledge.value = draft.knowloomKbs.join("\n"); knowledge.rows = 4;
   knowledge.addEventListener("input", () => change({ knowloomKbs: knowledge.value.split(/\r?\n/).map(value => value.trim()).filter(Boolean) }));
   const knowledgeHost = el("div", "va-kb"), knowledgeNote = note("", "hint warning");
-  knowledge.hidden = true;
-  knowledgeHost.append(el("h3", "", "知识库"), knowledge, knowledgeNote);
   const refreshKbs = button("刷新知识库", () => { kbLoaded = false; void loadKbs(); }, "button small");
-  knowledgeHost.append(refreshKbs);
-  let kbPicker: KbPicker | null = null, kbLoaded = false;
+  let kbPicker: KbPicker | null = null, kbLoaded = false, kbCatalog: VisibleCatalog | null = null, kbLastRefreshSucceeded = false;
+  if (actions.kbs && !operator) {
+    kbPicker = createKbPicker([], draft.knowloomKbs, refs => change({ knowloomKbs: refs }), { stale: true, allowManual: false });
+    knowledgeHost.append(el("h3", "", "知识库"), refreshKbs, kbPicker.node, knowledgeNote);
+    knowledgeNote.textContent = "知识库目录尚未确认；已有绑定可取消，新增绑定须等待当前目录刷新成功。";
+  } else knowledgeHost.append(el("h3", "", "知识库"), knowledge, knowledgeNote);
+  function currentKnowledgeConfirmation(candidate: AgentDraft): AgentDraft["knowledgeConfirmation"] {
+    if (!actions.kbs || operator) return undefined;
+    const originalRefs = state.objectId ? state.original?.knowloomKbs ?? [] : [];
+    if (!candidate.knowloomKbs.some(ref => !originalRefs.includes(ref))) return undefined;
+    return {
+      confirmed: kbLastRefreshSucceeded,
+      freshRefs: kbCatalog?.kbs.filter(row => !row.stale).map(row => row.ref) ?? [],
+    };
+  }
+  function syncKnowledgeConfirmation() {
+    const proof = currentKnowledgeConfirmation(draft);
+    if (JSON.stringify(draft.knowledgeConfirmation ?? null) === JSON.stringify(proof ?? null)) return;
+    if (proof) draft.knowledgeConfirmation = proof; else delete draft.knowledgeConfirmation;
+    // Catalog proof is metadata, not a user edit: preserve conflict/error feedback and let update() render it.
+    actions.change(draft, { preserveFeedback: true });
+  }
+  // New drafts can arrive with refs already present; those are additions too.
+  syncKnowledgeConfirmation();
   // MCP: 「MCP · 已挂载 K/N [去管理]」 plus one row per service with the status badge. Mount semantics (draft.mcpServers,
   // acknowledgement for new mounts on save) are unchanged.
   const mcpHost = el("div", "va-mcp"), mcpHead = el("p", "vs-eff-head"), mcpNote = note("", "hint warning"), mcpList = el("div", "check-grid");
@@ -394,19 +416,33 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   async function loadKbs() {
     void loadMcp();
     const ctx = actions.kbs;
-    if (!ctx || kbLoaded || disposed || !node.isConnected) return;
+    if (!ctx || operator || kbLoaded || disposed || !node.isConnected) return;
     kbLoaded = true; refreshKbs.disabled = true;
     try {
-      ctx.guard(); const payload = await ctx.request("/knowledge/visible"); const rows = parseVisibleKbs(payload); ctx.guard();
-      const awaitedSourcesUnavailable = (payload as { sources?: Array<{ available: boolean }> }).sources?.some(source => !source.available) ?? false;
+      ctx.guard(); const payload = await ctx.request("/knowledge/visible"), parsed = parseVisibleCatalog(payload); ctx.guard();
       if (disposed || !ctx.isCurrent()) return;
-      if (!rows) throw new Error("invalid");
-      const created = createKbPicker(rows, draft.knowloomKbs, refs => change({ knowloomKbs: refs }));
-      created.setBusy(fields.disabled); kbPicker = created;
-      knowledgeHost.replaceChildren(el("h3", "", "知识库"), refreshKbs, created.node, knowledgeNote);
-      knowledgeNote.textContent = (awaitedSourcesUnavailable ? "部分知识来源暂不可用；已选知识库仍保留。" : "");
-    } catch { if (!disposed && ctx.isCurrent()) { kbLoaded = false; knowledgeNote.textContent = "知识库列表读取失败；已有绑定已保留，请点击刷新知识库重试。"; } }
-    finally { if (!disposed && ctx.isCurrent()) refreshKbs.disabled = fields.disabled; }
+      if (!parsed) throw new Error("invalid");
+      kbCatalog = mergeVisibleCatalog(kbCatalog, parsed); kbLastRefreshSucceeded = true;
+      const stale = kbCatalog.sources.some(source => source.stale);
+      kbPicker?.setCatalog(kbCatalog.kbs); kbPicker?.setStale(stale); kbPicker?.setBusy(fields.disabled);
+      knowledgeNote.textContent = stale ? "部分知识来源读取失败；失败来源保留历史快照，当前可用性与授权未确认。未选的 stale 项与手动新增已禁用。" : "";
+      syncKnowledgeConfirmation();
+    } catch {
+      if (!disposed && ctx.isCurrent()) {
+        kbLoaded = false; kbLastRefreshSucceeded = false;
+        if (kbCatalog) kbCatalog = staleVisibleCatalog(kbCatalog);
+        if (kbCatalog) kbPicker?.setCatalog(kbCatalog.kbs);
+        kbPicker?.setStale(true);
+        knowledgeNote.textContent = "知识库列表读取失败；已有绑定已保留为历史快照（stale），当前可用性与授权未确认。可取消绑定，未选项和手动新增已禁用，请点击刷新知识库重试。";
+        syncKnowledgeConfirmation();
+      }
+    } finally {
+      if (!disposed && ctx.isCurrent()) {
+        refreshKbs.disabled = fields.disabled;
+        save.disabled = state.status === "conflict" || fields.disabled || !!selectionError() || (state.objectId !== null && !state.dirty);
+        if (state.status !== "conflict") showMessage(state.error || selectionError() || "");
+      }
+    }
   }
   const skills = el("div");
   let effective: SkillEffectiveView | null = null, loadedEffective: SkillEffectiveView | null = null, effectiveBusy = false;
@@ -571,7 +607,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     updateModels(next: ModelChoices, message: string) {
       catalog = next; modelMessage = message;
       refreshModels(); renderRemote(); renderContinuous(); paintHeader();
-      save.disabled = fields.disabled || !!selectionError() || (state.objectId !== null && !state.dirty);
+      save.disabled = state.status === "conflict" || fields.disabled || !!selectionError() || (state.objectId !== null && !state.dirty);
       showMessage(state.error || selectionError() || "");
     },
     update(next: EditorView<AgentDraft>, busy = false) {
@@ -582,7 +618,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
       if (next.draft) draft = structuredClone(next.draft);
       const saving = next.status === "saving" || busy;
       fields.disabled = saving;
-      save.disabled = saving || !!selectionError() || (next.objectId !== null && !next.dirty); cancel.disabled = saving || !next.dirty; backButton.disabled = saving;
+      save.disabled = next.status === "conflict" || saving || !!selectionError() || (next.objectId !== null && !next.dirty); cancel.disabled = saving || !next.dirty; backButton.disabled = saving;
       assistantButton.disabled = saving; toggleButton.disabled = saving || next.dirty;
       if (changedIdentity) {
         const profile = draft.serviceProfile ?? emptyServiceProfile(); portrait.value = profile.portrait;
@@ -592,6 +628,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
       renderContinuous(); renderWorkspaces();
       if (mcpRows !== null) { for (const [id, box] of mcpBoxes) { box.checked = (draft.mcpServers ?? []).includes(id); box.disabled = saving; } renderMcpHead(); }
       if (kbPicker) { if (JSON.stringify(kbPicker.selected()) !== JSON.stringify(draft.knowloomKbs)) kbPicker.setSelected(draft.knowloomKbs); kbPicker.setBusy(saving); }
+      syncKnowledgeConfirmation();
       if (effective && effectiveBusy !== saving) { effectiveBusy = saving; effective.setBusy(saving); } else effective?.render();
       for (const control of navButtons.values()) control.disabled = false;
       saveState.textContent = saving ? "正在保存…" : next.dirty ? "有未保存更改" : "配置已同步";

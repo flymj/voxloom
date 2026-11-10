@@ -21,7 +21,9 @@ export function personalWorkspaceScope(input: {
   // Epoch alone is a policy revision, not file ownership. Shared identity changes already
   // partition the authoritative account and shared-plugin fingerprint (and channel session).
   const context = source.provider === 'digital_twin'
-    ? ['digital_twin', source.connectionScope, source.conversationId, source.digitalTwin?.groupId ?? null, source.digitalTwin?.scopeFingerprint ?? input.partition ?? null]
+    ? ['digital_twin', source.connectionScope, source.conversationId, source.digitalTwin?.groupId ?? null, source.digitalTwin?.scopeFingerprint ?? input.partition ?? null,
+      // Pre-snapshot rows keep their exact legacy identity. A trusted snapshot adds twin and knowledge partitioning.
+      ...(source.digitalTwin?.knowledge === undefined ? [] : ['knowledge', source.digitalTwin.twinId ?? null, source.digitalTwin.knowledge.fingerprint])]
     : installation !== null || channel
     ? ['channel', installation?.conversationKind ?? 'unknown', source.connectionScope, source.conversationId,
       installation?.hostAccountId ?? null, installation?.installationId ?? null, input.partition ?? null]

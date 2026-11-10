@@ -1,11 +1,12 @@
 import { log } from "../../observability/logger.ts";
-import {TwinReceipts} from './digital-twin/receipts.ts';
+import {TwinReceipts, type TwinInstanceKnowledgePreparer} from './digital-twin/receipts.ts';
 import {TwinInstanceCatchupStore} from './digital-twin/instance-catchup-store.ts';
 import {TwinInstances} from './digital-twin/instances.ts';
 import {TwinMonitorRunner, type TwinMonitorRunnerOptions} from './digital-twin/monitor-runner.ts';
 import {TwinMonitorStore} from './digital-twin/monitor-store.ts';
-import { runOfflineTwinUpgrade,runOfflineTwinAdditiveUpgrade } from './digital-twin/offline-upgrade-gate.ts';
-import { migrateTwins35To36, migrateTwins36To37, migrateTwins37To38, twin35MigrationPolicy, TWIN_MONITOR_SCHEMA, TWIN_INSTANCE_INSTRUCTION_SCHEMA } from './digital-twin/multi-migration.ts';
+import { runOfflineTwinUpgrade,runOfflineTwinAdditiveUpgrade,migrateTwins36To37WithKnowledge,TWIN_KNOWLEDGE_SELECTION_SCHEMA } from './digital-twin/offline-upgrade-gate.ts';
+import { migrateTwins35To36, migrateTwins37To38, twin35MigrationPolicy, TWIN_MONITOR_SCHEMA, TWIN_INSTANCE_INSTRUCTION_SCHEMA } from './digital-twin/multi-migration.ts';
+import { twin36MigrationPolicy } from './digital-twin/knowledge-migration.ts';
 import { historyArgv } from './digital-twin/history-parser.ts';
 import {TWIN_CATCHUP_SCHEMA, type TwinCatchupWindow} from "./digital-twin/catchup-store.ts";
 import { LoopStore } from "../../loops/store.ts";
@@ -664,7 +665,7 @@ function openControlDatabase(platformRoot: string, expireAuth: boolean, entry: "
         if (database.query("SELECT name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'").get()) fail("UNAVAILABLE");
         database.exec(SCHEMA_V35);
         migrateTwins35To36(database);
-        migrateTwins36To37(database);
+        migrateTwins36To37WithKnowledge(database);
         migrateTwins37To38(database);
       }
       // No adoption: a session still marked active belongs to a previous parent process. Its claim
@@ -725,7 +726,7 @@ export function migratePersonalControlToCurrent(database: Database): void {
   if(version<=33) database.exec(TWIN_SELF_TRIGGER_SCHEMA + "PRAGMA user_version=34;");
   if(version<=34) database.exec(TWIN_CATCHUP_SCHEMA + "PRAGMA user_version=35;");
   migrateTwins35To36(database);
-  migrateTwins36To37(database);
+  migrateTwins36To37WithKnowledge(database);
   migrateTwins37To38(database);
 }
 
@@ -737,8 +738,8 @@ export const personalTwinQuarantineMigration = {
     sourceVersions:[26,35,36,37,38],targetVersion:38,
     versionMatrix:[[26,27,TWIN_SCHEMA],[27,28,TWIN_TRANSPORT_SCHEMA],[28,29,TWIN_STREAM_SCHEMA],
       [29,30,TWIN_QUEUE_SCHEMA],[30,31,TWIN_DELIVERY_SCHEMA],[31,32,TWIN_NOTICE_SCHEMA],
-      [32,33,TWIN_HOST_AUTH_SCHEMA],[33,34,TWIN_SELF_TRIGGER_SCHEMA],[34,35,TWIN_CATCHUP_SCHEMA],[35,36,twin35MigrationPolicy()],[36,37,{migration:migrateTwins36To37.toString(),schema:TWIN_MONITOR_SCHEMA}],[37,38,{migration:migrateTwins37To38.toString(),schema:TWIN_INSTANCE_INSTRUCTION_SCHEMA}]],
-    dispatcher:migratePersonalControlToCurrent.toString(),multi:twin35MigrationPolicy(),
+      [32,33,TWIN_HOST_AUTH_SCHEMA],[33,34,TWIN_SELF_TRIGGER_SCHEMA],[34,35,TWIN_CATCHUP_SCHEMA],[35,36,twin35MigrationPolicy()],[36,37,{migration:migrateTwins36To37WithKnowledge.toString(),schema:TWIN_MONITOR_SCHEMA,knowledge:twin36MigrationPolicy(),knowledgeSchema:TWIN_KNOWLEDGE_SELECTION_SCHEMA}],[37,38,{migration:migrateTwins37To38.toString(),schema:TWIN_INSTANCE_INSTRUCTION_SCHEMA}]],
+    dispatcher:migratePersonalControlToCurrent.toString(),multi:twin35MigrationPolicy(),knowledge:twin36MigrationPolicy(),
   },
 };
 
@@ -814,6 +815,13 @@ export class PersonalControlStore {
   #a2aInbound: A2aInboundStore | null = null;
   #a2aArtifactLinks: A2aArtifactLinkStore | null = null;
   readonly #isUserEnabled: (userId: string) => boolean;
+  #twinKnowledgePreparer: TwinInstanceKnowledgePreparer | undefined;
+
+  /** Host-only catalog bridge. Receipts invokes it between transactions, never with HTTP/model fields. */
+  setTwinKnowledgePreparer(preparer: TwinInstanceKnowledgePreparer): void {
+    if (this.#closed || this.#readOnly || typeof preparer !== "function") fail("UNAVAILABLE");
+    this.#twinKnowledgePreparer = preparer;
+  }
 
   static open(platformRoot: string, options: PersonalControlStoreOptions): PersonalControlStore {
     return guarded(() => {
@@ -878,7 +886,7 @@ export class PersonalControlStore {
     if(this.#closed || this.#readOnly)fail("UNAVAILABLE");return new TwinInstances(this.#db,this.#isUserEnabled,authorizeEnable,authorizeScope);
   }
   twinReceipts(agentRevision:(owner:string,agentId:string)=>number|null):TwinReceipts {
-    if(this.#closed || this.#readOnly)fail("UNAVAILABLE");return new TwinReceipts(this.#db,this.#isUserEnabled,agentRevision);
+    if(this.#closed || this.#readOnly)fail("UNAVAILABLE");return new TwinReceipts(this.#db,this.#isUserEnabled,agentRevision,this.#twinKnowledgePreparer);
   }
   twinMonitorStore(agentRevision:(owner:string,agentId:string)=>number|null=()=>null):TwinMonitorStore {
     if(this.#closed || this.#readOnly)fail('UNAVAILABLE');return new TwinMonitorStore(this.#db,agentRevision);
@@ -2300,8 +2308,17 @@ export class PersonalControlStore {
     const ident = JSON.stringify({ ownerAccountId: twin.identity.ownerAccountId, organizationId: twin.identity.organizationId, subjectId: twin.identity.subjectId, generation: twin.identity.generation });
     if(instanceClaim!==undefined) {
       if(twin.version!==2 || !twin.twinId || value.source.connectionScope!==`twin:${createHash("sha256").update(JSON.stringify([twin.twinId,twin.identity])).digest("hex")}`)fail("CONFLICT");
-      const active=this.#db.query<{task_id:string},[string,string,string,string]>('SELECT task_id FROM twin_instance_active WHERE twin_id=? AND identity_json=? AND conversation_id=? AND message_id=?').get(twin.twinId,ident,value.source.conversationId,value.source.messageId);
-      if(active){if(active.task_id!==taskId)fail("CONFLICT");return;}
+      const active=this.#db.query<{task_id:string;user_id:string;agent_json:string;source_json:string;revoked_at:number|null},[string,string,string,string]>(`SELECT a.task_id,r.user_id,r.agent_json,r.source_json,r.revoked_at FROM twin_instance_active a JOIN personal_requests r ON r.request_id=a.task_id WHERE a.twin_id=? AND a.identity_json=? AND a.conversation_id=? AND a.message_id=?`).get(twin.twinId,ident,value.source.conversationId,value.source.messageId);
+      if(active){
+        const source=JSON.parse(active.source_json) as PersonalRequestSource;
+        const instance=this.twinInstances().get(userId,twin.twinId),group=this.twinInstances().listGroups(userId,twin.twinId).find(item=>item.id===twin.groupId);
+        if(active.task_id!==taskId||active.user_id!==userId||active.revoked_at!==null||active.agent_json!==JSON.stringify(value.agent)
+          ||source.provider!=="digital_twin"||source.conversationId!==value.source.conversationId||source.messageId!==value.source.messageId
+          ||JSON.stringify(source.digitalTwin)!==JSON.stringify(twin)||!instance?.enabled||instance.archivedAt!==null||instance.revision!==twin.configRevision
+          ||instance.agentId!==twin.agentId||JSON.stringify(instance.identity)!==ident||!group?.enabled||group.revision!==twin.groupRevision
+          ||group.conversationId!==value.source.conversationId||group.replyMode!==twin.replyMode||group.shareScope.fingerprint!==twin.scopeFingerprint)fail("CONFLICT");
+        return;
+      }
       this.twinReceipts(instanceClaim.agentRevision).markAdmitted(userId,twin.twinId,instanceClaim.token,taskId,now);return;
     }
     if (twin.version===2 && (!twin.twinId || this.digitalTwins().legacyDefaultId(userId)!==twin.twinId)) fail("CONFLICT");

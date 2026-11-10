@@ -10,7 +10,7 @@ import { join } from "node:path";
 test("confirmation is bound to current owner, group revision and actual resource evidence", async () => {
   let version = "v1", revision = 1;
   const scope = { plugins: [{ pluginId: "dws", requestedLevel: "write" as const, confirmedLevel: "write" as const }], mcp: [], skills: { items: [], maxLevel: "read" as const }, confirmations: [] };
-  const planner = new TwinSharePlanner({ snapshot: () => ({ configRevision: 1, groupRevision: revision, identity: "bound" }),
+  const planner = new TwinSharePlanner({ snapshot: () => ({ configRevision: 1, groupRevision: revision, identity: "bound", agentRevision: 1, knowledgeFingerprint: "knowledge-v1" }),
     prepare: async () => ({ scope, proof: version, preview: ["DWS · 写"] }), current: (_owner, _group, proof) => proof === version,
     commit: (_owner, _group, expected, value) => { if (expected !== revision) throw Error("stale"); revision++; return value; }, now: () => 100 });
   const plan = await planner.plan("owner", "group", { plugins: [{ id: "dws", level: "write" }], skills: [], mcp: [] });

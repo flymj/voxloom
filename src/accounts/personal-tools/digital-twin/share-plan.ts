@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
-import type { TwinShareSelection } from "./model.ts";
+import type { TwinGroupKnowledgeGrant, TwinShareSelection } from "./model.ts";
 
 export type ShareLevel = "read" | "write" | "high";
-export interface ShareRequest { skills: string[]; plugins: Array<{ id: string; level: ShareLevel }>; mcp: Array<{ serverId: string; tools: Array<{ name: string; level: ShareLevel }> }>; knowledge?: string[] }
-type Snapshot = { configRevision: number; groupRevision: number; identity: string };
+export interface ShareRequest { skills: string[]; plugins: Array<{ id: string; level: ShareLevel }>; mcp: Array<{ serverId: string; tools: Array<{ name: string; level: ShareLevel }> }>; knowledge?: TwinGroupKnowledgeGrant }
+type Snapshot = { configRevision: number; groupRevision: number; identity: string; agentRevision: number; knowledgeFingerprint: string };
 type Plan = { owner: string; group: string; selection: ShareRequest; snapshot: Snapshot; scope: TwinShareSelection; proof: string; expiresAt: number };
 
 /** Single-use server-issued confirmation; all resource facts are recomputed before CAS. */

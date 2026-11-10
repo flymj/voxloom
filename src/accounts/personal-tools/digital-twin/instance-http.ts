@@ -1,5 +1,7 @@
 import {z} from 'zod';
 import {normalizeTwinAliases} from './aliases.ts';
+import {twinKnowledgeSelectionSchema} from './knowledge-selection.ts';
+import {twinKnowledgeContextView} from './knowledge-context.ts';
 import {twinCandidates,twinCatalogView,twinDecisionInput,twinDraftView,twinGroupView,twinSearchInput,twinSelectionInput,twinShareConfirm,twinSharePlanView,twinShareRequest,twinStatusView} from './http.ts';
 
 export const TWIN_INSTANCES_PREFIX='/api/auth/v1/personal-digital-twins';
@@ -11,10 +13,10 @@ const name=z.string().trim().min(1).max(120).regex(/^[^\x00-\x1f\x7f-\x9f]+$/u).
 const agent=z.string().regex(/^[A-Za-z0-9._-]{1,128}$/);
 const instructions=z.string().max(4000).refine(value=>value.isWellFormed() && ! /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(value));
 export const twinInstanceObserver=z.object({organizationId:z.string().min(1).max(128),subjectId:z.string().min(1).max(128),generation:natural}).strict();
-export const twinInstanceView=z.object({id:uuid,name,agentId:agent,enabled:z.boolean(),revision:positive,defaultAliases:aliases,archivedAt:natural.nullable(),bindingCount:natural.nullable(),state:twinStatusView.shape.state.nullable(),observer:twinInstanceObserver,additionalInstructions:instructions}).strict();
+export const twinInstanceView=z.object({id:uuid,name,agentId:agent,enabled:z.boolean(),revision:positive,defaultAliases:aliases,archivedAt:natural.nullable(),bindingCount:natural.nullable(),state:twinStatusView.shape.state.nullable(),observer:twinInstanceObserver,additionalInstructions:instructions,knowledge:twinKnowledgeSelectionSchema.default({mode:'inherit'})}).strict();
 export const twinInstancesView=z.object({instances:z.array(twinInstanceView).max(500),legacyDefaultId:uuid.nullable()}).strict().refine(value=>new Set(value.instances.map(item=>item.id)).size===value.instances.length&&(!value.legacyDefaultId||value.instances.some(item=>item.id===value.legacyDefaultId)));
 export const twinInstanceCreate=z.object({name,agentId:agent,defaultAliases:aliases.optional(),additionalInstructions:instructions.optional()}).strict();
-export const twinInstancePatch=z.object({expectedRevision:positive,name:name.optional(),agentId:agent.optional(),enabled:z.boolean().optional(),defaultAliases:aliases.optional(),additionalInstructions:instructions.optional()}).strict().refine(value=>Object.keys(value).some(key=>key!=='expectedRevision'));
+export const twinInstancePatch=z.object({expectedRevision:positive,name:name.optional(),agentId:agent.optional(),enabled:z.boolean().optional(),defaultAliases:aliases.optional(),additionalInstructions:instructions.optional(),knowledge:twinKnowledgeSelectionSchema.optional()}).strict().refine(value=>Object.keys(value).some(key=>key!=='expectedRevision'));
 export const twinInstanceArchive=z.object({expectedRevision:positive}).strict();
 export const twinInstanceDelete=z.object({expectedRevision:positive}).strict();
 export const twinInstanceGroupView=twinGroupView.extend({twinId:uuid,aliasOverride:aliases.nullable(),defaultReceiver:z.boolean()}).strict();
@@ -25,6 +27,7 @@ export const twinInstanceConfigurationView=z.object({instance:twinInstanceView,g
 export const twinInstanceStatusView=twinStatusView.extend({transportScope:z.literal('account')}).strict();
 export const twinMonitorEvaluationView=z.object({evaluationId:z.string().regex(/^[a-f0-9]{32}$/),twinId:uuid,groupId:uuid,messageId:z.string().min(1).max(4096),state:z.enum(['pending','ignored','skipped_triggered','skipped_stale','matched','queued','failed','overflow']),reason:z.string().max(160).nullable(),attempts:natural,nextAttemptAt:natural,taskId:z.string().max(128).nullable(),groupRevision:positive,monitorAction:z.enum(['owner','group','prompt']),createdAt:natural,updatedAt:natural}).strict();
 export const twinMonitorRetryInput=z.object({}).strict();
+export const twinInstanceCatalogView=twinCatalogView.omit({knowledge:true}).extend({knowledge:twinKnowledgeContextView}).strict();
 const telemetryMessage=z.object({id:z.string().min(1).max(128),groupId:uuid,groupName:z.string().max(512),senderId:z.string().max(128),senderName:z.string().max(128).nullable(),text:z.string().max(512),at:natural.nullable(),triggered:z.boolean(),outcome:z.enum(['queued','active','completed','failed','cancelled','refused']).nullable().optional(),reason:z.string().max(128).nullable().optional(),taskId:z.string().max(128).nullable().optional(),replyStatus:z.string().max(32).nullable().optional(),evaluationId:z.string().regex(/^[a-f0-9]{32}$/).optional(),monitorState:z.enum(['pending','ignored','skipped_triggered','skipped_stale','matched','queued','failed','overflow']).optional(),monitorReason:z.string().max(160).nullable().optional()}).strict();
 const telemetryTasks=z.object({active:natural,completed:natural,failed:natural,cancelled:natural}).strict();
 const telemetryReplies=z.object({pending:natural,awaiting_approval:natural,sending:natural,accepted:natural,sent:natural,failed:natural,unknown:natural,cancelled:natural,expired:natural,rejected:natural}).strict();
@@ -51,7 +54,7 @@ export interface TwinInstancesHttpPort {
  selectGroups(owner:string,twinId:string,ids:string[]):Promise<Array<z.infer<typeof twinInstanceGroupView>>>;
  groups(owner:string,twinId:string):Promise<Array<z.infer<typeof twinInstanceGroupView>>>;
  updateGroup(owner:string,twinId:string,id:string,input:TwinInstanceGroupPatch):Promise<z.infer<typeof twinInstanceGroupView>>;
- catalog(owner:string,twinId:string):Promise<z.infer<typeof twinCatalogView>>;
+ catalog(owner:string,twinId:string):Promise<z.infer<typeof twinInstanceCatalogView>>;
  status(owner:string,twinId:string):Promise<z.infer<typeof twinInstanceStatusView>>;
  drafts(owner:string,twinId:string):Promise<Array<z.infer<typeof twinDraftView>>>;
  telemetry(owner:string,twinId:string):Promise<TwinInstanceTelemetryView>;
@@ -97,7 +100,7 @@ export async function handleTwinInstanceRoute(route:TwinInstancesRoute,owner:str
   case 'selectGroups':{const data=input(twinSelectionInput,body);return reply(()=>port.selectGroups(owner,route.twinId,data.candidateIds),z.array(groupFor(route.twinId)).max(500));}
   case 'groups':return reply(()=>port.groups(owner,route.twinId),z.array(groupFor(route.twinId)).max(500));
   case 'updateGroup':{const data=input(twinInstanceGroupPatch,body);return reply(()=>port.updateGroup(owner,route.twinId,route.id,data),groupFor(route.twinId,route.id));}
-  case 'catalog':return reply(()=>port.catalog(owner,route.twinId),twinCatalogView);
+  case 'catalog':return reply(()=>port.catalog(owner,route.twinId),twinInstanceCatalogView);
   case 'status':return reply(()=>port.status(owner,route.twinId),twinInstanceStatusView);
   case 'drafts':return reply(()=>port.drafts(owner,route.twinId),z.array(twinDraftView).max(200));
   case 'telemetry':return reply(()=>port.telemetry(owner,route.twinId),twinInstanceTelemetryView);

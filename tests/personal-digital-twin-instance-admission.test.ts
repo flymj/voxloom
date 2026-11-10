@@ -1,11 +1,12 @@
 import {test,expect} from 'bun:test';
 import {Database} from 'bun:sqlite';
-import {randomUUID} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {SCHEMA_V35} from '../src/accounts/personal-tools/control-store.ts';
 import {migrateTwins35To36,migrateTwins36To37} from '../src/accounts/personal-tools/digital-twin/multi-migration.ts';
 import {TwinInstances} from '../src/accounts/personal-tools/digital-twin/instances.ts';
 import {TwinReceipts} from '../src/accounts/personal-tools/digital-twin/receipts.ts';
 import {TwinInstanceTriggerConsumer,type TwinInstanceAdmissionInput} from '../src/accounts/personal-tools/digital-twin/instance-admission.ts';
+import {twinInstanceScopeFingerprint} from '../src/accounts/personal-tools/digital-twin/knowledge-admission.ts';
 const owner='11111111-1111-4111-8111-111111111111',identity={ownerAccountId:owner,organizationId:'org',subjectId:'subject',generation:1};
 function deferred(){let resolve!:()=>void;const promise=new Promise<void>(r=>resolve=r);return{promise,resolve};}
 function fixture(){
@@ -128,3 +129,56 @@ test('a revoke during asynchronous admission rolls back A without blocking sibli
 test('crossing intake expiry during admission cannot create a new request',async()=>{const f=fixture();try{f.enqueue();const a=f.consumer(f.a.id,async input=>{f.time(input.claim.expiresAt);return f.admit(input);});await expect(a.consumeNext()).rejects.toThrow('twin_admission_conflict');expect(f.db.query('SELECT count(*) AS n FROM personal_requests').get()).toEqual({n:0});}finally{f.close();}});
 test('drain fences new calls and joins accepted asynchronous admission before database close',async()=>{const f=fixture();try{f.enqueue();const started=deferred(),release=deferred();const a=f.consumer(f.a.id,async input=>{started.resolve();await release.promise;return f.admit(input);});const pending=a.consumeNext();await started.promise;let drained=false;const closing=a.drain().then(()=>{drained=true;});await Promise.resolve();expect(drained).toBe(false);await expect(a.consumeNext()).rejects.toThrow('twin_consumer_stopped');release.resolve();await pending;await closing;expect(drained).toBe(true);await expect(a.complete('irrelevant')).rejects.toThrow('twin_consumer_stopped');}finally{f.close();}});
 test('complete requires a durable terminal result and releases only the named instance task',async()=>{const f=fixture();try{f.enqueue();const a=f.consumer(f.a.id),b=f.consumer(f.b.id),ra=await a.consumeNext(),rb=await b.consumeNext();expect(ra).not.toBeNull();expect(rb).not.toBeNull();await expect(a.complete(ra!.taskId)).rejects.toThrow('twin_result_not_durable');f.db.query('INSERT INTO twin_result_facts VALUES(?,?,?,?)').run(ra!.taskId,'completed',null,100);await expect(b.complete(ra!.taskId)).rejects.toThrow('twin_admission_conflict');await a.complete(ra!.taskId);expect(f.db.query('SELECT twin_id,task_id FROM twin_instance_active').all()).toEqual([{twin_id:f.b.id,task_id:rb!.taskId}]);}finally{f.close();}});
+
+test('knowledge preparation freezes a durable queue fingerprint before claim',async()=>{
+ const f=fixture();try{
+  const knowledge=createHash('sha256').update('knowledge-v1').digest('hex');
+  const queue=new TwinReceipts(f.db,()=>true,()=>1,async(_owner,_twinId,_groupId,expected)=>{
+   expect(expected).toMatchObject({configRevision:1,groupRevision:1,agentId:'a',agentRevision:1,groupFingerprint:'scope'});return knowledge;
+  });
+  queue.ingest(identity,{type:'message',conversationId:'room',messageId:'one',senderId:'member',text:'@a run'},'self',100);
+  expect(queue.claimNext(owner,f.a.id,1000)).toBeNull();
+  for(let i=0;i<20&&f.db.query<{scope_fingerprint:string},[]>('SELECT scope_fingerprint FROM twin_instance_triggers').get()!.scope_fingerprint==='scope';i++)await Bun.sleep(5);
+  const row=f.db.query<{scope_fingerprint:string},[]>('SELECT scope_fingerprint FROM twin_instance_triggers').get()!;
+  expect(row.scope_fingerprint).toBe(twinInstanceScopeFingerprint('scope',knowledge));
+  const recovered=new TwinReceipts(f.db,()=>true,()=>1);
+  const claim=recovered.claimNext(owner,f.a.id,1000)!;
+  expect(claim.knowledgeFingerprint).toBe(knowledge);
+ }finally{f.close();}
+});
+
+test('resource notices unwrap the group fingerprint and malformed composites cannot create notices',async()=>{
+ const f=fixture();try{
+  const knowledge=createHash('sha256').update('notice-knowledge').digest('hex');
+  const queue=new TwinReceipts(f.db,()=>true,()=>1,async()=>knowledge);
+  queue.ingest(identity,{type:'message',conversationId:'room',messageId:'notice',senderId:'member',text:'@a run'},'self',100);
+  for(let i=0;i<20;i++){const row=f.db.query<{scope_fingerprint:string},[string]>('SELECT scope_fingerprint FROM twin_instance_triggers WHERE message_id=?').get('notice')!;if(row.scope_fingerprint!=='scope')break;await Bun.sleep(5);}
+  let claim:ReturnType<TwinReceipts['claimNext']>=null;
+  for(let i=0;i<20&&!(claim=queue.claimNext(owner,f.a.id,1000));i++)await Bun.sleep(5);
+  expect(claim).not.toBeNull();
+  const draft=queue.refuseUnauthorized(owner,f.a.id,1001,claim!.token)!;
+  expect(draft.authority.scopeFingerprint).toBe('scope');
+  const stored=f.db.query<{authority_json:string},[]>('SELECT authority_json FROM twin_instance_notices').get()!;
+  expect(JSON.parse(stored.authority_json).scopeFingerprint).toBe('scope');
+  queue.ingest(identity,{type:'message',conversationId:'room',messageId:'broken',senderId:'member',text:'@a run'},'self',100);
+  f.db.query("UPDATE twin_instance_triggers SET scope_fingerprint=? WHERE message_id='broken'").run(JSON.stringify({version:2,group:'scope'}));
+  expect(queue.refuseUnauthorized(owner,f.a.id,1001)).toBeNull();
+  expect(f.db.query<{n:number},[]>('SELECT count(*) AS n FROM twin_instance_notices').get()!.n).toBe(1);
+ }finally{f.close();}
+});
+
+test('batch never merges different knowledge fingerprints and malformed composites stay fenced',()=>{
+ const f=fixture();try{
+  for(const id of ['one','two','three'])f.receipts.ingest(identity,{type:'message',conversationId:'room',messageId:id,senderId:'member',text:'@a run'},'self',100);
+  const a=createHash('sha256').update('a').digest('hex'),b=createHash('sha256').update('b').digest('hex');
+  f.db.query('UPDATE twin_instance_triggers SET scope_fingerprint=? WHERE message_id IN (?,?)').run(twinInstanceScopeFingerprint('scope',a),'one','two');
+  f.db.query('UPDATE twin_instance_triggers SET scope_fingerprint=? WHERE message_id=?').run(twinInstanceScopeFingerprint('scope',b),'three');
+  const batch=f.receipts.claimBatch(owner,f.a.id,3000)!;
+  expect(batch.records.map(record=>record.messageId)).toEqual(['one','two']);
+  expect(batch.knowledgeFingerprint).toBe(a);
+  f.receipts.releaseClaim(owner,f.a.id,batch.token);
+  f.db.query("DELETE FROM twin_instance_triggers WHERE message_id IN ('one','two')").run();
+  f.db.query('UPDATE twin_instance_triggers SET scope_fingerprint=? WHERE message_id=?').run(JSON.stringify({version:2,group:'scope'}),'three');
+  expect(f.receipts.claimNext(owner,f.a.id,3000)).toBeNull();
+ }finally{f.close();}
+});

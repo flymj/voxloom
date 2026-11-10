@@ -2,6 +2,7 @@ import type { FeatureContext, FeaturePage } from "../types.ts";
 import { button, el, note, status, tableScroll } from "../../ui/dom.ts";
 import { createFeatureForm, type FeatureFormDefinition } from "../../ui/feature-form.ts";
 import { ApiError } from "../../core/errors.ts";
+import { knowledgeSource, requireKnowledgeRevision, type KnowledgeSource } from "../knowledge/provision-editor.ts";
 
 type User = { userId: string; username: string; displayName: string; enabled: boolean };
 type Group = { groupId: string; name: string; description: string; memberCount: number };
@@ -118,7 +119,7 @@ export function createGroupsPage(ctx: FeatureContext): FeaturePage {
       } });
     if (!fields.length) editor.append(note("目录中还没有 Agent。"));
   }
-  type KnowledgeEntry = { knowledgeId: string; label: string; sourceAccountId: string; kbIds: string[]; groupIds: string[] };
+  type KnowledgeEntry = { knowledgeId: string; label: string; source?: KnowledgeSource; sourceAccountId?: string; kbIds: string[]; groupIds: string[] };
   /** Knowledge provisions that include this group, edited from the group side through the existing provisions endpoint. */
   async function knowledgeForm(g: Group) {
     const epoch = editorEpoch;
@@ -126,19 +127,86 @@ export function createGroupsPage(ctx: FeatureContext): FeaturePage {
     try { value = await ctx.request("/provisions"); }
     catch { if (current() && epoch === editorEpoch) message.textContent = "知识库供给读取失败，请重新读取。"; return; }
     if (!current() || epoch !== editorEpoch) return;
-    const entries = ((value as { knowledge?: KnowledgeEntry[] } | null)?.knowledge ?? []).filter(item => item && typeof item.knowledgeId === "string");
-    open({ id: "group-knowledge", title: "知识库授权 · " + g.name, sections: { kb: { title: "知识库供给", hint: "勾选后，该组成员可使用此供给下发的知识库。供给本身在“供给”中维护。", filterable: true } },
+    try { requireKnowledgeRevision((value as { revision?: unknown } | null)?.revision); }
+    catch (error) {
+      if (current() && epoch === editorEpoch) {
+        locked = true;
+        message.textContent = error instanceof ApiError ? error.message : "知识库供给缺少有效修订，请重新读取。";
+      }
+      return;
+    }
+    let entries = ((value as { knowledge?: KnowledgeEntry[] } | null)?.knowledge ?? []).filter(item => item && typeof item.knowledgeId === "string");
+    const attempted = new Set<string>(), confirmed = new Map<string, boolean>();
+    let requested = new Map<string, boolean>();
+    const progressCount = () => [...attempted].filter(id => confirmed.get(id) !== undefined && confirmed.get(id) === requested.get(id)).length;
+    const progress = () => {
+      const count = progressCount();
+      return count > 0 ? `已确认完成 ${count} 项，知识库授权可能部分完成；` : "尚无已确认的批量写入；";
+    };
+    const recovery = el("div");
+    const showRecovery = (text: string) => {
+      const read = button("读取最新状态", () => { void readLatest(read); }, "button small");
+      recovery.replaceChildren(note(text), read);
+    };
+    const readLatest = async (read: HTMLButtonElement) => {
+      if (read.disabled) return;
+      read.disabled = true; acting = true;
+      try {
+        const latest = await ctx.request("/provisions");
+        assertCurrent(epoch);
+        const latestRevision = requireKnowledgeRevision((latest as { revision?: unknown } | null)?.revision);
+        const latestEntries = ((latest as { knowledge?: KnowledgeEntry[] } | null)?.knowledge ?? []).filter(item => item && typeof item.knowledgeId === "string");
+        entries = entries.map(item => latestEntries.find(entry => entry.knowledgeId === item.knowledgeId) ?? { ...item, groupIds: [] });
+        for (const id of attempted) {
+          const item = latestEntries.find(entry => entry.knowledgeId === id);
+          if (item) confirmed.set(id, item.groupIds.includes(g.groupId)); else confirmed.delete(id);
+        }
+        locked = false;
+        const count = progressCount(), prefix = count > 0 ? `已确认完成 ${count} 项；` : "";
+        const text = `${prefix}已读取最新状态（修订 ${latestRevision}）；草稿已保留，请审阅后决定是否继续保存。`;
+        recovery.replaceChildren(note(text)); message.textContent = text;
+      } catch {
+        try { assertCurrent(epoch); } catch { return; }
+        locked = true;
+        const text = progress() + "最新状态读取失败；草稿已保留并锁定写入，请重试读取。";
+        message.textContent = text; showRecovery(text);
+      } finally { acting = false; }
+    };
+    open({ id: "group-knowledge", title: "知识库授权 · " + g.name, extra: recovery, sections: { kb: { title: "知识库供给", hint: "勾选后，该组成员可使用此供给下发的知识库。供给本身在“供给”中维护。", filterable: true } },
       fields: entries.map(item => ({ key: "k:" + item.knowledgeId, label: item.label || item.knowledgeId, kind: "checkbox" as const, section: "kb", meta: item.knowledgeId + " · " + item.kbIds.length + " 个知识库" })),
       initial: Object.fromEntries(entries.map(item => ["k:" + item.knowledgeId, item.groupIds.includes(g.groupId)])),
       async submit(v) {
         assertCurrent(epoch);
+        if (locked) throw new ApiError(0, "reload_required", "知识库授权可能已部分完成；草稿已保留，请重新读取并核对后再继续，不会自动重试。");
+        requested = new Map(entries.map(item => [item.knowledgeId, v["k:" + item.knowledgeId] === true]));
         const changed = entries.filter(item => (v["k:" + item.knowledgeId] === true) !== item.groupIds.includes(g.groupId));
         if (!changed.length) return;
         if (!await confirm(`保存 ${changed.length} 个知识库供给的下发范围？移出的成员会失去访问，加入的成员会收到受限令牌。`)) throw new ApiError(0, "cancelled", "已取消。");
         assertCurrent(epoch);
-        for (const item of changed) {
-          const groupIds = v["k:" + item.knowledgeId] === true ? [...item.groupIds, g.groupId] : item.groupIds.filter(id => id !== g.groupId);
-          await write("PUT", "/provisions/knowledge/" + encodeURIComponent(item.knowledgeId), { label: item.label, sourceAccountId: item.sourceAccountId, kbIds: item.kbIds, groupIds });
+        try {
+          for (const selected of changed) {
+            attempted.add(selected.knowledgeId);
+            const latestValue = await ctx.request("/provisions");
+            assertCurrent(epoch);
+            const latestRevision = requireKnowledgeRevision((latestValue as { revision?: unknown } | null)?.revision);
+            const latestEntries = ((latestValue as { knowledge?: KnowledgeEntry[] } | null)?.knowledge ?? []).filter(item => item && typeof item.knowledgeId === "string");
+            const item = latestEntries.find(entry => entry.knowledgeId === selected.knowledgeId);
+            if (!item) { confirmed.delete(selected.knowledgeId); throw new ApiError(409, "revision_conflict", "知识库供给已变化或不存在，请重新读取并核对。"); }
+            const wanted = v["k:" + item.knowledgeId] === true;
+            confirmed.set(item.knowledgeId, item.groupIds.includes(g.groupId));
+            if (item.groupIds.includes(g.groupId) === wanted) continue;
+            const groupIds = wanted ? [...new Set([...item.groupIds, g.groupId])] : item.groupIds.filter(id => id !== g.groupId);
+            await write("PUT", "/provisions/knowledge/" + encodeURIComponent(item.knowledgeId), { expectedRevision: latestRevision, label: item.label, source: knowledgeSource(item), kbIds: item.kbIds, groupIds });
+            confirmed.set(item.knowledgeId, wanted);
+          }
+        } catch (error) {
+          if (current()) {
+            locked = true;
+            const detail = error instanceof ApiError && (error.code === "reload_required" || error.code === "invalid_revision") ? error.message + "；" : "";
+            message.textContent = progress() + detail + "后续写入已锁定，草稿已保留，请重新读取并核对后再继续，不会自动重发。";
+            showRecovery(message.textContent);
+          }
+          throw error;
         }
       } });
     if (!entries.length) editor.append(note("尚无知识库供给。"));

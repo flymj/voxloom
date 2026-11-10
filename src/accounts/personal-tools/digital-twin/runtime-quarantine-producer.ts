@@ -198,7 +198,7 @@ export function readQuarantineFacts(db:Database,context:TrustedReadContext):Runt
 function exactKey(e:RuntimeQuarantineEntry):ExactClaimKey {const {ticket,ownerNonce,requestId,userId,generation}=e.claim;return {ticket,ownerNonce,requestId,userId,generation};}
 export function prepareQuarantine(db:Database,context:TrustedReadContext,selected:readonly ExactClaimKey[]):QuarantineManifest{
  const f=readQuarantineFacts(db,context);
- if(![26,35].includes(f.database.schema.version))fail('prepare_requires_known_source_schema');
+ if(![26,35,36].includes(f.database.schema.version))fail('prepare_requires_known_source_schema');
  if(selected.length<1||selected.length>500||new Set(selected.map(k=>k.ticket)).size!==selected.length||f.openClaims.length!==selected.length||quarantineDigest(selected.map(k=>quarantineDigest(k)).sort())!==quarantineDigest(f.openClaims.map(e=>quarantineDigest(exactKey(e))).sort()))fail('exact_cohort_required');
  const p:QuarantineManifest={version:1,operation:'quarantine_runtime_authority',database:f.database,proposedUuid:f.database.uuid===null?randomUUID():null,entries:f.openClaims,effects:f.effects,bootId:f.session.bootId,operatorUid:f.session.operatorUid,migrationDigest:f.session.migrationDigest,targetSchema:f.session.targetSchema,nonce:randomUUID(),createdAt:context.now,expiresAt:context.now+300_000};
  for(const key of ['unreleasedProviderClaims','unclosedIntents','sendingDrafts','streamOwners','liveSubscriptions'] as const)if(f.effects[key]!==0)fail('blocked_'+key);
@@ -213,7 +213,7 @@ export function prepareQuarantine(db:Database,context:TrustedReadContext,selecte
 export function applyQuarantineInTransaction(db:Database,manifest:QuarantineManifest,facts:RuntimeQuarantineFacts,confirmedDigest:string,now:number):QuarantineReceipt{
  if(!db.inTransaction)fail('transaction_required');
  if(confirmedDigest!==quarantineDigest(manifest))fail('digest_mismatch');
- if(manifest.entries.length<1||manifest.entries.length>500||![26,35].includes(manifest.database.schema.version))fail('exact_cohort_known_source_required');
+ if(manifest.entries.length<1||manifest.entries.length>500||![26,35,36].includes(manifest.database.schema.version))fail('exact_cohort_known_source_required');
  const context:TrustedReadContext={file:{canonicalPath:facts.database.canonicalPath,device:facts.database.device,inode:facts.database.inode,ownerUid:facts.database.ownerUid},session:facts.session,now};
  const actual=readQuarantineFacts(db,context);
  if(quarantineDigest(actual)!==quarantineDigest(facts))fail('stale_facts');

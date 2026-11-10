@@ -2,7 +2,7 @@ import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import type { VoxLoomPaths } from "../config/paths.ts";
-import { PROVISIONS_FILE, readProvisionsRoot, readSharedProvisionsRoot, type SharedVoxLoomProvisions } from "../config/provisions.ts";
+import { PROVISIONS_FILE, readProvisionsRoot, readSharedProvisionsRoot, type SharedKnowledgeProvision, type SharedVoxLoomProvisions } from "../config/provisions.ts";
 import { readSettings } from "../config/settings.ts";
 import type { CredentialStore } from "../secrets/credential-store.ts";
 import { resolveUserKnowledgeSources } from "./knowledge-sources.ts";
@@ -20,16 +20,25 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-export function isLoopbackMcpUrl(value: string): boolean {
+export function normalizeKnowLoomMcpUrl(value: string): string | null {
+  const raw = value.trim();
+  // URL.origin drops an explicitly written default port. Retain only its
+  // numeric spelling while taking the security-checked origin from URL.
+  const explicitPort = /^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/]+:([0-9]+)\/mcp\/?$/u.exec(raw)?.[1];
   let url: URL;
   try {
-    url = new URL(value);
+    url = new URL(raw);
   } catch {
-    return false;
+    return null;
   }
-  if (url.protocol !== "http:" || url.hostname !== "127.0.0.1") return false;
-  if (url.username !== "" || url.password !== "" || url.search !== "" || url.hash !== "") return false;
-  return url.pathname === "/mcp" || url.pathname === "/mcp/";
+  if (url.protocol !== "http:" || url.hostname !== "127.0.0.1") return null;
+  if (url.username !== "" || url.password !== "" || url.search !== "" || url.hash !== "") return null;
+  if (url.pathname !== "/mcp" && url.pathname !== "/mcp/") return null;
+  return `${url.origin}${url.port === "" && explicitPort !== undefined ? `:${explicitPort}` : ""}/mcp/`;
+}
+
+export function isLoopbackMcpUrl(value: string): boolean {
+  return normalizeKnowLoomMcpUrl(value) !== null;
 }
 
 export function readTenantKnowLoomEndpoint(root: string): KnowLoomResolvedEndpoint {
@@ -130,6 +139,8 @@ export interface KnowLoomScopeSourceOptions {
   /** Include every installation-audience share, each marked with its installation. For a scope server, which then admits it
    * only to grants whose own `installationId` matches. Direct callers (briefs, answers) pass `installationId` instead. */
   allInstallationShares?: boolean;
+  /** Current process-local provisioner authority. Tenant provisions are only a credential cache and never supply p: by default. */
+  entitlements?: () => readonly SharedKnowledgeProvision[];
 }
 
 /** K1: one `s:<shareId>` source per active KnowledgeShare held in this process's CredentialStore. Only the platform
@@ -157,7 +168,10 @@ export function resolveKnowLoomScopeSources(paths: VoxLoomPaths, credentials: Cr
     const endpoint = resolveKnowLoomEndpoint(paths);
     const self = endpoint.url === "" ? null : { url: endpoint.url, token: endpoint.token, version: before.self };
     const sources = new Map<string, KnowLoomScopeSource>();
-    for (const entry of sharedKnowledgeSources(paths.root)) {
+    // Preserve the existing file validation/versioning semantics, but never turn
+    // these distributable tenant bytes into authorization on their own.
+    sharedKnowledgeSources(paths.root);
+    for (const entry of options.entitlements?.() ?? []) {
       sources.set(`p:${entry.knowledgeId}`, {
         kind: "provisioned", label: entry.label, url: entry.url, token: entry.token,
         kbIds: [...entry.kbIds], version: before.provisioned,

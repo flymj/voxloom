@@ -28,6 +28,7 @@ import { ensureWorkbenchConnection } from "./channels/workbench/ensure.ts";
 import { ChannelRouter } from "./channels/router.ts";
 import { ChannelSupervisor } from "./channels/supervisor.ts";
 import { personalMemoryDir, type VoxLoomPaths } from "./config/paths.ts";
+import type { SharedKnowledgeProvision } from "./config/provisions.ts";
 import { artifactUrl, reportSigningKey, reportUrl } from "./admin/report-link.ts";
 import { PersonalMemoryManager } from "./knowledge/personal-memory.ts";
 import { effectiveRepoCache } from "./config/git-hosts.ts";
@@ -57,6 +58,8 @@ import { KnowLoomBridge } from "./knowledge/knowloom-bridge.ts";
 import { describeBoundKnowloomKbs } from "./knowledge/kb-briefs.ts";
 import { answerFromBoundKnowloomKbs } from "./knowledge/kb-answers.ts";
 import { resolveKnowLoomEndpoint, resolveKnowLoomScopeSources } from "./knowledge/endpoint.ts";
+import { KnowledgeProvisioner } from "./knowledge/knowledge-provisioner.ts";
+import { createKnowledgeProvisionIssuer } from "./knowledge/supervise-client.ts";
 import { startup as startRunKnowledgeScopes, type RunKnowledgeScopeCoordinator } from "./knowledge/run-knowledge-scope.ts";
 import {
   CodingTaskService,
@@ -686,6 +689,8 @@ export interface AppHostOptions {
   consoleOrigin?: string;
   accountWorker?: boolean;
   chatWorker?: boolean;
+  /** Trusted current host authority for p: sources. Without it (notably an isolated account worker), p: is denied. */
+  knowledgeEntitlements?: () => readonly SharedKnowledgeProvision[];
   workbench?: {
     hostname?: string;
     port?: number;
@@ -935,6 +940,14 @@ export class AppHost {
     const localExecutionDisabled = resolveLocalExecution(paths, process.env).disabled;
     try {
       const credentials = CredentialStore.open(paths.credentialsFile);
+      // A tenant worker cannot turn its own cache/state into root authorization.
+      // The root uses the real provisioner; an embedder may inject the same live
+      // view for a worker without giving that worker root DB access.
+      const knowledgeProvisioner = options.accountWorker === true ? null : new KnowledgeProvisioner({
+        paths, registry, issuer: createKnowledgeProvisionIssuer(),
+      });
+      const knowledgeEntitlements = options.knowledgeEntitlements ?? (knowledgeProvisioner === null ? undefined
+        : () => knowledgeProvisioner.entitlements(PLATFORM_OWNER_ACCOUNT_ID));
       // Group-shared MCP tools resolve against this process's own settings and credentials (a worker's paths are its tenant root);
       // the loopback proxy only starts on the first shared run.
       // Write calls wait on the group confirmation router (its port is the host's only one); the prompt is delivered by the dispatcher.
@@ -990,7 +1003,10 @@ export class AppHost {
       knowledgeScopes = await startRunKnowledgeScopes({
         root: paths.root,
         registry,
-        sources: () => resolveKnowLoomScopeSources(paths, credentials, { allInstallationShares: true }),
+        sources: () => resolveKnowLoomScopeSources(paths, credentials, {
+          allInstallationShares: true,
+          ...(knowledgeEntitlements === undefined ? {} : { entitlements: knowledgeEntitlements }),
+        }),
       });
       runtime = await RuntimeHost.start({
         rootProcessRole:"serve",
@@ -999,9 +1015,14 @@ export class AppHost {
         localExecutionDisabled,
         gitCredentialPolicy: true,
         knowledgeScopes,
-        knowloomKbCatalog: (kbIds, context) => describeBoundKnowloomKbs({ paths, credentials }, kbIds, context),
+        knowloomKbCatalog: (kbIds, context) => describeBoundKnowloomKbs({
+          paths, credentials, ...(knowledgeEntitlements === undefined ? {} : { entitlements: knowledgeEntitlements }),
+        }, kbIds, context),
         // QA lane: the host answers from the bound bases itself (every source, answer mode) and the model gets facts, not tools.
-        knowloomKbAnswer: (kbIds, question, context) => answerFromBoundKnowloomKbs({ paths, credentials }, kbIds, question, context),
+        knowloomKbAnswer: (kbIds, question, context) => answerFromBoundKnowloomKbs({
+          paths, credentials,
+          ...(knowledgeEntitlements === undefined ? {} : { entitlements: knowledgeEntitlements }),
+        }, kbIds, question, context),
         // M6: group_memory reads and writes the same workspace connections as the dispatcher.
         // `knowloomConnection` is deliberately not passed: the coordinator above is
         // built with the scoped connection resolver, and the account-wide endpoint

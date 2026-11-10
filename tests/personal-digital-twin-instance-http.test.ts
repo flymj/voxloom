@@ -3,7 +3,7 @@ import {z} from 'zod';
 import {twinInstancesRoute,handleTwinInstanceRoute,type TwinInstancesHttpPort} from '../src/accounts/personal-tools/digital-twin/instance-http.ts';
 const base='/api/auth/v1/personal-digital-twins',owner='11111111-1111-4111-8111-111111111111',a='aaaaaaaa-1111-4111-8111-111111111111',b='bbbbbbbb-1111-4111-8111-111111111111',groupId='cccccccc-1111-4111-8111-111111111111';
 const parse=<T>(schema:z.ZodType<T>,value:unknown):T=>schema.parse(value);
-const instance={id:a,name:'研究助理',agentId:'agent',enabled:false,revision:1,defaultAliases:['alpha'],archivedAt:null,bindingCount:0,state:null,observer:{organizationId:'org',subjectId:'self',generation:1},additionalInstructions:''};
+const instance={id:a,name:'研究助理',agentId:'agent',enabled:false,revision:1,defaultAliases:['alpha'],archivedAt:null,bindingCount:0,state:null,observer:{organizationId:'org',subjectId:'self',generation:1},additionalInstructions:'',knowledge:{mode:'inherit' as const}};
 const group={id:groupId,name:'群',enabled:false,replyMode:'approval' as const,hostExecutionAuthorized:false,selfTriggerEnabled:false,triggerAliases:['alpha'],revision:1,instructions:'',monitorEnabled:false,monitorAction:'prompt' as const,share:{skills:[],plugins:[],mcp:[]},twinId:a,aliasOverride:null,defaultReceiver:false};
 const response=async<T>(effect:()=>Promise<T>,schema:z.ZodType<T>,status=200)=>{const value=schema.parse(await effect());return status===204?new Response(null,{status}):Response.json(value,{status});};
 async function dispatch(suffix:string,method:string,body:unknown,port:Partial<TwinInstancesHttpPort>){const route=twinInstancesRoute(base+suffix,method,parse);expect(route).not.toBeNull();return handleTwinInstanceRoute(route!,owner,body,port as TwinInstancesHttpPort,parse,response);}
@@ -45,12 +45,33 @@ test('one configuration route saves instance and complete group patches atomical
  for(const bad of [{...body,extra:true},{...body,groups:[body.groups[0],body.groups[0]]},{...body,expectedRevision:0}])await expect(dispatch('/'+a+'/configuration','PUT',bad,port)).rejects.toThrow();
  expect(seen).toHaveLength(1);
 });
+test('config PATCH accepts strict custom and inherit knowledge selections without implicit defaults',async()=>{
+ const seen:unknown[]=[];const port={saveConfig:async(user:string,id:string,input:unknown)=>{seen.push(input);return {...instance,revision:2,knowledge:(input as any).knowledge};}};
+ for(const knowledge of [{mode:'custom',kbRefs:['kb_a','p:docs/manual']},{mode:'custom',kbRefs:[]},{mode:'inherit'}])await dispatch('/'+a+'/config','PATCH',{expectedRevision:1,knowledge},port);
+ expect(seen).toEqual([{expectedRevision:1,knowledge:{mode:'custom',kbRefs:['kb_a','p:docs/manual']}},{expectedRevision:1,knowledge:{mode:'custom',kbRefs:[]}},{expectedRevision:1,knowledge:{mode:'inherit'}}]);
+ for(const knowledge of [{mode:'custom'},{mode:'custom',kbRefs:['kb_a'],extra:true},{mode:'inherit',kbRefs:[]},{mode:'follow_twin'},{mode:'custom',kbRefs:['kb_a','kb_a']},{mode:'custom',kbRefs:['bad ref']}])await expect(dispatch('/'+a+'/config','PATCH',{expectedRevision:1,knowledge},port)).rejects.toThrow();
+ expect(seen).toHaveLength(3);
+});
 test('group routing supports inherit and explicit empty overrides but rejects invented authority',async()=>{
  const seen:unknown[]=[];const port={updateGroup:async(user:string,id:string,gid:string,input:unknown)=>{seen.push([user,id,gid,input]);return group;}};
  for(const aliasOverride of [null,[]])await dispatch('/'+a+'/groups/'+groupId,'PATCH',{expectedRevision:1,aliasOverride,defaultReceiver:true},port);
  expect(seen).toEqual([null,[]].map(aliasOverride=>[owner,a,groupId,{expectedRevision:1,aliasOverride,defaultReceiver:true}]));
  for(const patch of [{triggerAliases:['x']},{identity:{}},{share:{}},{defaultReceiver:'yes'}])await expect(dispatch('/'+a+'/groups/'+groupId,'PATCH',{expectedRevision:1,...patch},port)).rejects.toThrow();
  await expect(dispatch('/'+a+'/groups','GET',undefined,{groups:async()=>[{...group,twinId:b}]})).rejects.toThrow();
+});
+test('resources expose the trusted Agent selection and visible knowledge catalog with source versions',async()=>{
+ const kb={ref:'p:docs/manual',source:'provisioned' as const,sourceId:'p:docs',label:'平台文档',kbId:'manual',name:'手册',queryable:true,docs:3};
+ const knowledge={agentRevision:7,agentRefs:['kb_a'],selection:{mode:'custom' as const,kbRefs:['p:docs/manual']},selectedRefs:['p:docs/manual'],catalog:{status:'ready' as const,kbs:[kb],sourceVersions:{'p:docs':'revision-2'}}};
+ const result=await dispatch('/'+a+'/resources','GET',undefined,{catalog:async()=>({skills:[],plugins:[],mcp:[],knowledge})});
+ expect(await result.json()).toEqual({skills:[],plugins:[],mcp:[],knowledge});
+ for(const catalog of [{status:'ready',kbs:[{...kb,url:'https://secret'}]},{status:'unknown',kbs:[]},{status:'ready',kbs:[kb],sourceVersions:{'p:docs':2}}])await expect(dispatch('/'+a+'/resources','GET',undefined,{catalog:async()=>({skills:[],plugins:[],mcp:[],knowledge:{...knowledge,catalog}} as any)})).rejects.toThrow();
+});
+test('share requests normalize legacy arrays to subset and preserve explicit canonical modes',async()=>{
+ const seen:unknown[]=[];const port={sharePlan:async(_o:string,_t:string,_g:string,input:unknown)=>{seen.push(input);return {token:b,preview:['知识库'],expiresAt:10};}};
+ for(const knowledge of [['kb_a'],{items:['kb_a']},{items:['kb_a'],mode:'subset'},{items:[],mode:'follow_twin'}])await dispatch('/'+a+'/groups/'+groupId+'/share-plan','POST',{expectedRevision:1,skills:[],plugins:[],mcp:[],knowledge},port);
+ expect(seen.map((value:any)=>value.knowledge)).toEqual([{items:['kb_a']},{items:['kb_a']},{items:['kb_a'],mode:'subset'},{items:[],mode:'follow_twin'}]);
+ for(const knowledge of [{items:[],mode:'subset',extra:true},{items:['kb_a'],mode:'follow_twin'},{mode:'subset',items:['bad ref']},{items:[],mode:'inherit'}])await expect(dispatch('/'+a+'/groups/'+groupId+'/share-plan','POST',{expectedRevision:1,skills:[],plugins:[],mcp:[],knowledge},port)).rejects.toThrow();
+ expect(seen).toHaveLength(4);
 });
 test('archive, decision and share confirmation carry all instance resource and revision boundaries',async()=>{
  const seen:unknown[]=[];

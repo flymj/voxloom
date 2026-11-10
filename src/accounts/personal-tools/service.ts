@@ -9,6 +9,11 @@ import { TwinAdmissionInvalidError } from "./digital-twin/admission.ts";
 import { TwinHost } from "./digital-twin/composition.ts";
 import type { MonitorCompletionInput, MonitorModelResolution } from "./digital-twin/monitor-model.ts";
 import { TwinResourceAuthority } from "./digital-twin/resource-authority.ts";
+import { createTwinKnowledgeAdmissionSnapshot, isTwinKnowledgeAdmissionCurrent, type TwinKnowledgeAdmissionInput } from "./digital-twin/knowledge-admission.ts";
+import { normalizeTwinKnowledgeSnapshot, twinKnowledgeSnapshotsEqual, type TwinKnowledgeSnapshot } from "./digital-twin/knowledge-authority.ts";
+import { resolveTwinKnowledgeSelection } from "./digital-twin/knowledge-selection.ts";
+import { twinKnowledgeContextView, type TwinKnowledgeContextView } from "./digital-twin/knowledge-context.ts";
+import type { TwinInstanceKnowledgeExpectation } from "./digital-twin/receipts.ts";
 import { addMcpServer as addScopedMcpServer, removeMcpServer as removeScopedMcpServer } from "../../mcp/servers.ts";
 import { mcpHostClass } from "../../mcp/endpoint-policy.ts";
 import { CredentialStore } from "../../secrets/credential-store.ts";
@@ -702,6 +707,9 @@ export class PersonalToolsService implements PersonalHttpService {
   #delegated: DelegatedActionBroker | null = null;
   readonly #runEventLog: RunEventLog;
   #twinHost: TwinHost | null = null;
+  readonly #twinKnowledgeSyncProof = new Map<string, TwinKnowledgeSnapshot>();
+  readonly #twinKnowledgeEpochs = new Map<string, number>();
+  readonly #twinKnowledgePending = new Map<string, number>();
   readonly #tracked = new Map<string, Tracked>();
   readonly #followupCallbacks = new Map<string, Map<string, { digest: string; dispatched: boolean; routed?: (route: FollowupRoute) => Promise<void> }>>();
   readonly #byClient = new Map<string, Tracked>();
@@ -1270,7 +1278,9 @@ export class PersonalToolsService implements PersonalHttpService {
   /** Assembles, but does not start, the personal twin against this service's existing store. */
   createTwinHost(agents: { list(owner: string): Array<{ ownerAccountId: string; agentId: string; revision: number; kind?: string }>; knowledge?(owner: string, ref: { ownerAccountId: string; agentId: string }): readonly string[] | null }, paths: VoxLoomPaths, mcp: Pick<McpMountHost, "list" | "tools">, platformKnowledge: readonly { id: string; name: string }[] = [], monitor?: { complete: (input: MonitorCompletionInput) => Promise<string> }): TwinHost {
     if (this.#rehearsal) fail("UNAVAILABLE");
-    return this.#twinHost ??= new TwinHost(this.#store, this, agents, new TwinResourceAuthority(this.#store, paths, mcp), platformKnowledge, monitor);
+    const host = this.#twinHost ??= new TwinHost(this.#store, this, agents, new TwinResourceAuthority(this.#store, paths, mcp), platformKnowledge, monitor);
+    this.#store.setTwinKnowledgePreparer((owner, twinId, groupId, expected) => this.#prepareTwinKnowledgeFingerprint(owner, twinId, groupId, expected));
+    return host;
   }
   /** One-DWS-command-per-call runner for the DingTalk knowledge-base import; null when DWS is not part of this service (rehearsal). */
   dwsExport(): DwsExportRunner | null { return this.#dwsExport; }
@@ -1778,6 +1788,99 @@ export class PersonalToolsService implements PersonalHttpService {
     });
   }
 
+  async #currentTwinKnowledgeInput(owner: string, twinId: string, groupId: string, agentRevision: number): Promise<TwinKnowledgeAdmissionInput | null> {
+    const instance = this.#store.twinInstances().get(owner, twinId);
+    const group = this.#store.twinInstances().listGroups(owner, twinId).find(item => item.id === groupId);
+    if (!instance || !group || group.twinId !== twinId) fail("CONFLICT");
+    const load = this.#execution?.loadAgent ?? loadTenantAgentDefinition, paths = this.#execution?.paths;
+    const definition = paths ? load(paths, { ownerAccountId: owner, agentId: instance.agentId, revision: 0 }) : null;
+    if (definition?.enabled && definition.kind === "local" && definition.revision === agentRevision) {
+      const resolved = resolveTwinKnowledgeSelection(definition.knowloomKbs, instance.knowledge, group.shareScope.knowledge);
+      if (resolved.effectiveRefs.length === 0) {
+        const context: TwinKnowledgeContextView = {
+          agentRevision: definition.revision, agentRefs: [...definition.knowloomKbs], selection: instance.knowledge,
+          selectedRefs: resolved.selectedRefs, catalog: { status: "unavailable", kbs: [], sourceVersions: {} },
+        };
+        return { context, selection: instance.knowledge, grant: group.shareScope.knowledge, agentRevision };
+      }
+    }
+    const host = this.#twinHost;
+    if (!host || typeof (host as unknown as { knowledgeContext?: unknown }).knowledgeContext !== "function") return null;
+    const view = (await host.instanceHttp.catalog(owner, twinId)).knowledge;
+    const parsed = twinKnowledgeContextView.safeParse(view);
+    if (!parsed.success) fail("CONFLICT");
+    const context = parsed.data as TwinKnowledgeContextView;
+    if (context.agentRefs === null || context.selectedRefs === null) fail("CONFLICT");
+    return { context, selection: instance.knowledge, grant: group.shareScope.knowledge, agentRevision };
+  }
+
+  async #prepareTwinKnowledgeFingerprint(owner: string, twinId: string, groupId: string, expected: TwinInstanceKnowledgeExpectation): Promise<string | null> {
+    const current = () => {
+      const instance = this.#store.twinInstances().get(owner, twinId);
+      const group = this.#store.twinInstances().listGroups(owner, twinId).find(item => item.id === groupId);
+      return instance !== null && group !== undefined && instance.revision === expected.configRevision && group.revision === expected.groupRevision
+        && instance.agentId === expected.agentId && group.conversationId === expected.conversationId
+        && JSON.stringify(instance.identity) === expected.identityJson && group.shareScope.fingerprint === expected.groupFingerprint;
+    };
+    if (!current()) fail("CONFLICT");
+    const input = await this.#currentTwinKnowledgeInput(owner, twinId, groupId, expected.agentRevision);
+    if (input === null) fail("CONFLICT");
+    if (!current()) fail("CONFLICT");
+    return createTwinKnowledgeAdmissionSnapshot(input).fingerprint;
+  }
+
+  #nextTwinKnowledgeEpoch(requestId: string): number {
+    const next = (this.#twinKnowledgeEpochs.get(requestId) ?? 0) + 1;
+    this.#twinKnowledgeEpochs.set(requestId, next);
+    return next;
+  }
+
+  #releaseTwinKnowledge(request: PersonalAdmittedRequest): void {
+    const twin = request.source.digitalTwin;
+    if (!twin?.knowledge) return;
+    const requestId = request.requestId, draft = this.#store.digitalTwins().deliveryForTask(requestId);
+    const draftNeedsProof = draft !== null && draft.expiresAt > Date.now()
+      && (draft.status === "pending" || draft.status === "awaiting_approval" || draft.status === "sending");
+    const active = twin.version === 2 && twin.twinId
+      ? this.#store.twinReceipts(() => null).active(twin.identity.ownerAccountId, twin.twinId).some(item => item.taskId === requestId)
+      : this.#store.digitalTwins().activeForOwner(twin.identity.ownerAccountId).some(item => item.taskId === requestId);
+    if (active || draftNeedsProof) return;
+    this.#twinKnowledgeSyncProof.delete(requestId);
+    // An in-flight older refresh still needs its epoch tombstone. Once no refresh
+    // remains, both maps can be reclaimed without allowing an ABA generation reset.
+    if ((this.#twinKnowledgePending.get(requestId) ?? 0) === 0) {
+      this.#twinKnowledgeEpochs.delete(requestId);
+      this.#twinKnowledgePending.delete(requestId);
+    }
+  }
+
+  /** Fresh authority for asynchronous resume/result paths; legacy rows retain their original fence. */
+  async #twinKnowledgeCurrent(request: PersonalAdmittedRequest): Promise<boolean> {
+    const twin = request.source.digitalTwin;
+    if (!twin?.knowledge) return true;
+    const requestId = request.requestId, epoch = this.#nextTwinKnowledgeEpoch(requestId);
+    this.#twinKnowledgePending.set(requestId, (this.#twinKnowledgePending.get(requestId) ?? 0) + 1);
+    try {
+      if (twin.version !== 2 || !twin.twinId) throw new Error("twin_knowledge_invalid");
+      const input = await this.#currentTwinKnowledgeInput(twin.identity.ownerAccountId, twin.twinId, twin.groupId, request.agent.revision);
+      if (input === null || !isTwinKnowledgeAdmissionCurrent(twin.knowledge, input)) throw new Error("twin_knowledge_changed");
+      if (this.#twinKnowledgeEpochs.get(requestId) !== epoch) return false;
+      this.#twinKnowledgeSyncProof.set(requestId, normalizeTwinKnowledgeSnapshot(twin.knowledge));
+      return true;
+    } catch {
+      if (this.#twinKnowledgeEpochs.get(requestId) === epoch) this.#twinKnowledgeSyncProof.delete(requestId);
+      return false;
+    } finally {
+      const pending = (this.#twinKnowledgePending.get(requestId) ?? 1) - 1;
+      if (pending <= 0) this.#twinKnowledgePending.delete(requestId); else this.#twinKnowledgePending.set(requestId, pending);
+      try { this.#releaseTwinKnowledge(request); } catch { /* cleanup is best-effort */ }
+    }
+  }
+
+  async #refreshTwinKnowledge(request: PersonalAdmittedRequest): Promise<boolean> {
+    return await this.#twinKnowledgeCurrent(request) && this.#twinAuthorityLive(request);
+  }
+
   /** Instance admission fixes the capture and active lock in the same durable transaction. */
   async admitDigitalTwinInstanceTask(input:{twinId:string;claim:import('./digital-twin/receipts.ts').TwinInstanceTriggerClaim;agent:PersonalRequestAgent}):Promise<PersonalTaskView> {
     const {twinId,claim,agent}=input,owner=agent.ownerAccountId,instances=this.#store.twinInstances();
@@ -1798,24 +1901,56 @@ export class PersonalToolsService implements PersonalHttpService {
     const scope=createHash("sha256").update(JSON.stringify([twinId,instance.identity])).digest("hex");
     const key=createHash("sha256").update(JSON.stringify([twinId,instance.identity,group.conversationId,trigger.messageId,agent.ownerAccountId,agent.agentId])).digest("hex");
     const source:PersonalRequestSource={provider:"digital_twin",connectionScope:`twin:${scope}`,conversationId:group.conversationId,messageId:trigger.messageId};
-    const replay=this.#store.findDigitalTwinReplay(owner,key);
-    if(replay && (replay.request.source.digitalTwin?.version!==2 || replay.request.source.digitalTwin.twinId!==twinId || replay.request.source.digitalTwin.groupId!==group.id || replay.request.source.digitalTwin.scopeFingerprint!==group.shareScope.fingerprint || replay.requester?.subject_id!==trigger.senderId || replay.requester?.organization_id!==instance.identity.organizationId))fail("CONFLICT");
-    if(replay && claim.triggerReason==='content_monitor' && (replay.request.source.digitalTwin?.triggerReason!=='content_monitor' || replay.request.source.digitalTwin.monitorAction!==claim.monitorAction || replay.request.source.digitalTwin.evaluationId!==claim.evaluationId || replay.request.source.digitalTwin.groupRevision!==claim.groupRevision))fail("CONFLICT");
+    const replay=this.#store.findDigitalTwinReplay(owner,key),storedTwin=replay?.request.source.digitalTwin;
+    if(replay && (storedTwin?.version!==2 || storedTwin.twinId!==twinId || storedTwin.groupId!==group.id || storedTwin.scopeFingerprint!==group.shareScope.fingerprint
+      || storedTwin.configRevision!==instance.revision || storedTwin.groupRevision!==group.revision || storedTwin.replyMode!==group.replyMode
+      || replay.request.agent.ownerAccountId!==owner || replay.request.agent.agentId!==agent.agentId || replay.request.agent.revision!==agent.revision
+      || replay.requester?.subject_id!==trigger.senderId || replay.requester?.organization_id!==instance.identity.organizationId))fail("CONFLICT");
+    if(replay && (!storedTwin || replay.request.source.provider!=="digital_twin" || replay.request.source.conversationId!==source.conversationId || replay.request.source.messageId!==source.messageId))fail("CONFLICT");
+    if(replay && claim.triggerReason==='content_monitor' && (storedTwin?.triggerReason!=='content_monitor' || storedTwin.monitorAction!==claim.monitorAction || storedTwin.evaluationId!==claim.evaluationId || storedTwin.groupRevision!==claim.groupRevision))fail("CONFLICT");
+
+    // Only the host's trusted catalog can mint a snapshot. Replay always compares the original bytes of authority.
+    let knowledgeInput:TwinKnowledgeAdmissionInput|null=null;
+    if(storedTwin?.knowledge!==undefined||!replay)
+      knowledgeInput=await this.#currentTwinKnowledgeInput(owner,twinId,group.id,replay?.request.agent.revision??agent.revision);
+    let knowledge:TwinKnowledgeSnapshot|undefined;
+    if(storedTwin?.knowledge!==undefined){
+      if(knowledgeInput===null||!isTwinKnowledgeAdmissionCurrent(storedTwin.knowledge,knowledgeInput))fail("CONFLICT");
+      knowledge=normalizeTwinKnowledgeSnapshot(storedTwin.knowledge);
+      if(claim.knowledgeFingerprint!==knowledge.fingerprint)fail("CONFLICT");
+    }else if(replay){
+      if(claim.knowledgeFingerprint!==undefined)fail("CONFLICT");
+    }else if(knowledgeInput!==null){
+      const snapshot=createTwinKnowledgeAdmissionSnapshot(knowledgeInput);
+      if(claim.knowledgeFingerprint===snapshot.fingerprint)knowledge=snapshot;
+      // A pre-knowledge queue row has no composite fingerprint. Only an
+      // effective empty selection may retain that legacy authority; non-empty
+      // selections must be reprepared and can never downgrade to this path.
+      else if(claim.knowledgeFingerprint!==undefined||snapshot.effectiveRefs.length!==0)fail("CONFLICT");
+    }else if(!replay)fail("CONFLICT");
+    else if(claim.knowledgeFingerprint!==undefined)fail("CONFLICT");
+
     const receipts=this.#store.twinReceipts(revision);
     const records=replay?null:receipts.claimedMessages(owner,twinId,claim.token,Date.now());
     if(records && (records[0]?.messageId!==trigger.messageId || records[0]?.senderId!==trigger.senderId || records[0]?.conversationId!==group.conversationId))fail("CONFLICT");
     const payload=records?buildTwinBatchInput(records,receipts.context(owner,twinId,instance.identity,group.conversationId),{id:group.id,name:group.name,replyMode:group.replyMode,instructions:group.instructions,...(claim.triggerReason==='content_monitor'?{monitorAction:claim.monitorAction,evaluationId:claim.evaluationId}:{})}):null;
     const body=replay?.input??payload!.input;
-    let batchFilesInboxId=replay?.request.source.digitalTwin?.batchFilesInboxId;
+    let batchFilesInboxId=storedTwin?.batchFilesInboxId;
     if(payload?.attachment){
       const files=this.storeTaskFiles(owner,key,[{filename:'group-batch.json',mime:'application/json',bytes:payload.attachment}]);
       batchFilesInboxId=mcpTaskMessageId(key,files);
     }
-    const batchMessageIds=replay?(replay.request.source.digitalTwin?.batchMessageIds??[trigger.messageId]):records!.map(record=>record.messageId);
-    return this.#admitAndStart(owner,{agent:replay?.request.agent??agent,input:body,idempotencyKey:key},()=>{const current=check();return {source,policy:replay?.request.policy??current.policy};},undefined,undefined,undefined,{
+    const digitalTwin:NonNullable<PersonalRequestSource["digitalTwin"]>=storedTwin??{version:2,twinId,batchMessageIds:records!.map(record=>record.messageId),
+      ...(batchFilesInboxId?{batchFilesInboxId}:{}),identity:instance.identity,configRevision:instance.revision,groupId:group.id,groupRevision:group.revision,
+      replyMode:group.replyMode,agentId:agent.agentId,scopeFingerprint:group.shareScope.fingerprint,...(knowledge?{knowledge}:{}),...(claim.triggerReason?{triggerReason:claim.triggerReason}:{}),...(claim.triggerReason==='content_monitor'?{monitorAction:claim.monitorAction,evaluationId:claim.evaluationId}:{}),...(instance.additionalInstructions.trim()===''?{}:{additionalInstructions:instance.additionalInstructions.trim()})};
+    const checkAuthority=()=>{const current=check();
+      if(current.instance.revision!==digitalTwin.configRevision||current.instance.agentId!==digitalTwin.agentId||JSON.stringify(current.instance.identity)!==JSON.stringify(digitalTwin.identity)
+        ||current.group.revision!==digitalTwin.groupRevision||current.group.replyMode!==digitalTwin.replyMode||current.group.shareScope.fingerprint!==digitalTwin.scopeFingerprint)fail("CONFLICT");
+      return current;};
+    checkAuthority();
+    return this.#admitAndStart(owner,{agent:replay?.request.agent??agent,input:body,idempotencyKey:key},()=>{const current=checkAuthority();return {source,policy:replay?.request.policy??current.policy};},undefined,undefined,undefined,{
       requester:{kind:"twin_member",organizationId:instance.identity.organizationId,openDingTalkId:trigger.senderId,accountId:null,...(trigger.senderName?{displayName:twinExcerpt(trigger.senderName,256)}:{})},
-      digitalTwin:{version:2,twinId,batchMessageIds,...(batchFilesInboxId?{batchFilesInboxId}:{}),identity:instance.identity,configRevision:instance.revision,groupId:group.id,groupRevision:group.revision,replyMode:group.replyMode,agentId:agent.agentId,scopeFingerprint:group.shareScope.fingerprint,...(claim.triggerReason?{triggerReason:claim.triggerReason}:{}),...(claim.triggerReason==='content_monitor'?{monitorAction:claim.monitorAction,evaluationId:claim.evaluationId}:{}),...(instance.additionalInstructions.trim()===''?{}:{additionalInstructions:instance.additionalInstructions.trim()})},
-      twinInstanceClaim:{token:claim.token,agentRevision:revision},teamContext:serializeTeamContext(null),
+      digitalTwin,twinInstanceClaim:{token:claim.token,agentRevision:revision},teamContext:serializeTeamContext(null),
     });
   }
 
@@ -1852,7 +1987,7 @@ export class PersonalToolsService implements PersonalHttpService {
       resume: async taskId => {
         if (this.#execution === null || this.#tracked.has(taskId)) return;
         const initial = requestOf(taskId);
-        if (!this.#twinAuthorityLive(initial) || this.#store.runtimeSlotPhase(owner, taskId) !== null) return;
+        if (!await this.#twinKnowledgeCurrent(initial) || !this.#twinAuthorityLive(initial) || this.#store.runtimeSlotPhase(owner, taskId) !== null) return;
         const target = this.#target(owner);
         const gate = await this.#gate(target);
         if (gate !== "open") return;
@@ -1867,10 +2002,12 @@ export class PersonalToolsService implements PersonalHttpService {
         }
         // Authority may have changed while the executor gate was checked.
         const current = requestOf(taskId);
-        if (!this.#twinAuthorityLive(current) || this.#tracked.has(taskId) || this.#store.runtimeSlotPhase(owner, taskId) !== null) return;
+        if (!await this.#twinKnowledgeCurrent(current) || !this.#twinAuthorityLive(current) || this.#tracked.has(taskId) || this.#store.runtimeSlotPhase(owner, taskId) !== null) return;
         const stored = this.#store.authoritativeRequest(owner, taskId);
         this.#start(owner, current, stored.input, true, verified, gate, undefined, target);
       },
+      refresh: async taskId => { try { return await this.#refreshTwinKnowledge(requestOf(taskId)); } catch { return false; } },
+      release: taskId => { try { this.#releaseTwinKnowledge(requestOf(taskId)); } catch { /* cleanup is best-effort */ } },
       isCurrent: taskId => { try { return this.#twinAuthorityLive(requestOf(taskId)); } catch { return false; } },
       isNoticeCurrent: draft => {
         try {
@@ -1913,12 +2050,13 @@ export class PersonalToolsService implements PersonalHttpService {
       },
       result: async taskId => {
         const current = requestOf(taskId);
-        if (!this.#twinAuthorityLive(current)) {
+        if (!await this.#twinKnowledgeCurrent(current) || !this.#twinAuthorityLive(current)) {
           const phase = this.#store.twinCleanupState(owner, taskId).phase;
           return { status: current.revokedAt !== null && (phase === null || phase === "closed") ? "cancelled" : "cancelling", text: null, reason: "authority_changed" };
         }
         const outcome = await this.channelTaskOutcome(owner, taskId);
-        if (!this.#twinAuthorityLive(requestOf(taskId))) return { status: "cancelling", text: null, reason: "authority_changed" };
+        const latest = requestOf(taskId);
+        if (!await this.#twinKnowledgeCurrent(latest) || !this.#twinAuthorityLive(latest)) return { status: "cancelling", text: null, reason: "authority_changed" };
         const phase = this.#store.runtimeSlotPhase(owner, taskId);
         // Collapse failed/cancelled cards immediately, but retain the admission lock until
         // the executor proves closure so the next batch cannot overlap unfinished work.
@@ -2349,6 +2487,14 @@ export class PersonalToolsService implements PersonalHttpService {
       const group = options.twinInstanceClaim && options.digitalTwin.twinId ? this.#store.twinInstances().listGroups(userId,options.digitalTwin.twinId).find(item=>item.id===options.digitalTwin!.groupId) : this.#store.digitalTwins().listGroups(userId).find(item => item.id === options.digitalTwin!.groupId);
       if (!group || !gateOpen || !this.#twinTargetReady(userId, group, target)) throw new TwinAdmissionInvalidError("resource_unavailable");
     }
+    // The executor gate may await. A replay must not seed its older snapshot after
+    // another refresh has already rejected it while this admission was suspended.
+    if (options?.digitalTwin?.knowledge !== undefined) {
+      const twin = options.digitalTwin;
+      if (twin.version !== 2 || !twin.twinId) fail("CONFLICT");
+      const current = await this.#currentTwinKnowledgeInput(userId, twin.twinId, twin.groupId, input.agent.revision);
+      if (current === null || !isTwinKnowledgeAdmissionCurrent(twin.knowledge, current)) fail("CONFLICT");
+    }
     const view = guarded(() => {
       // Validate browser selection separately: never forward arbitrary browser fields as policy.
       this.#store.accounts(userId);
@@ -2375,6 +2521,11 @@ export class PersonalToolsService implements PersonalHttpService {
         request = this.#store.readRequest(userId, request.requestId);
       }
       // Reserve, track and submit synchronously: a concurrent replay of the same admission sees the tracker.
+      const twinKnowledge = request.source.digitalTwin?.knowledge;
+      if (twinKnowledge !== undefined) {
+        const epoch = this.#nextTwinKnowledgeEpoch(request.requestId);
+        if (this.#twinKnowledgeEpochs.get(request.requestId) === epoch) this.#twinKnowledgeSyncProof.set(request.requestId, normalizeTwinKnowledgeSnapshot(twinKnowledge));
+      }
       if (this.#execution !== null && !this.#tracked.has(request.requestId)) this.#start(userId, request, data.input, gateOpen, verified, gate, session, target, resultDelivery, images, options);
       else if (this.#execution === null) this.#note({ userId, requestId: request.requestId }, "task.not_started", "任务已保留，但此实例没有配置执行功能", { reason: "execution_not_configured" }, "warn");
       return this.#view(userId, request.requestId);
@@ -2487,11 +2638,12 @@ export class PersonalToolsService implements PersonalHttpService {
         ...(teamContext === null ? {} : { team: teamContext }) });
       const twinGroup = request.source.provider === "digital_twin" && request.source.digitalTwin ? this.#resolveTwinGroup(request.source.digitalTwin) : undefined;
       if (request.source.provider === "digital_twin" && !twinGroup) throw new Error("digital_twin_authority_changed");
-      const requestedTwinKbs = twinGroup?.shareScope.knowledge?.items ?? [];
+      const twinSnapshot=request.source.digitalTwin?.knowledge;
+      const requestedTwinKbs = twinSnapshot?.effectiveRefs ?? twinGroup?.shareScope.knowledge?.items ?? [];
       const agentKbs = built.input.knowloomKbs ?? [];
-      const twinKbs = request.source.provider === "digital_twin" ? requestedTwinKbs.filter(id => agentKbs.includes(id)) : [];
-      // A group selection may never outlive the Agent binding it was chosen from.
-      if (requestedTwinKbs.length > 0 && twinKbs.length !== requestedTwinKbs.length) throw new Error("twin_knowledge_unavailable");
+      // Snapshot refs were authorized by the trusted visible catalog; legacy rows keep the old Agent/group intersection.
+      const twinKbs = request.source.provider === "digital_twin" ? twinSnapshot ? [...twinSnapshot.effectiveRefs] : requestedTwinKbs.filter(id => agentKbs.includes(id)) : [];
+      if (!twinSnapshot && requestedTwinKbs.length > 0 && twinKbs.length !== requestedTwinKbs.length) throw new Error("twin_knowledge_unavailable");
       input = { ...built.input, ...(images?.length ? { attachments: images } : {}), ...(options?.files?.length ? { files: options.files } : {}), ...(delegation === null && request.source.provider !== "digital_twin" ? {} : { knowloomKbs: request.source.provider === "digital_twin" ? twinKbs : [], mcpServers: [] }) }; tracked.maxWallSeconds = built.maxWallSeconds;
       // One decision per run: the operator setting read now, then (DingTalk) the coordinator's authenticated installation.
       const inheritedIngress = request.source.ingressContext === undefined ? null : installationRunContextSchema.parse(request.source.ingressContext);
@@ -3071,8 +3223,18 @@ export class PersonalToolsService implements PersonalHttpService {
       if (allowBoundKnowledge && requestedKbIds.length > 0) {
         const prepare = this.#execution?.knowledge;
         if (!prepare || this.#rehearsal) throw new Error("personal_knowledge_unavailable");
+        const twinBinding = request.source.provider === "digital_twin" ? request.source.digitalTwin?.knowledge : undefined;
         tracked.knowledge = await prepare({
           userId: entryKnowledge?.ownerAccountId ?? principalAccountId(tracked.authority), agent: request.agent, source: request.source, requestedKbIds,
+          ...(twinBinding === undefined ? {} : { bindingAuthority: {
+            kind: "digital_twin" as const, requestId: tracked.requestId, accountId: principalAccountId(tracked.authority), agentId: request.agent.agentId,
+            snapshot: normalizeTwinKnowledgeSnapshot(twinBinding),
+            current: () => this.#twinKnowledgeSyncProof.get(tracked.requestId) ?? null,
+            refresh: async () => {
+              const latest = this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId), snapshot = latest.source.digitalTwin?.knowledge;
+              return snapshot !== undefined && await this.#refreshTwinKnowledge(latest) ? normalizeTwinKnowledgeSnapshot(snapshot) : null;
+            },
+          } }),
           isLive: () => !tracked.retired && tracked.final === null && !this.#revoked(tracked)
             && this.#isUserEnabled(principalAccountId(tracked.authority))
             && (entryKnowledge === null || this.#isUserEnabled(entryKnowledge.ownerAccountId)) && link.isLive(),
@@ -3816,6 +3978,18 @@ export class PersonalToolsService implements PersonalHttpService {
         if(!evaluation||evaluation.state!=='queued'||evaluation.taskId!==request.requestId||evaluation.twinId!==twin.twinId||evaluation.groupId!==twin.groupId||evaluation.groupRevision!==twin.groupRevision||evaluation.monitorAction!==twin.monitorAction)return false;
       }
       if(config && 'archivedAt' in config && config.archivedAt!==null)return false;
+      if(twin.knowledge!==undefined){
+        if(twin.version!==2||!config||!('knowledge' in config)||!group||this.#execution===null)return false;
+        const snapshot=normalizeTwinKnowledgeSnapshot(twin.knowledge), proof=this.#twinKnowledgeSyncProof.get(request.requestId);
+        if(!proof || !twinKnowledgeSnapshotsEqual(snapshot,proof))return false;
+        const load=this.#execution.loadAgent??loadTenantAgentDefinition;
+        const definition=load(this.#execution.paths,{ownerAccountId:owner,agentId:request.agent.agentId,revision:0});
+        if(!definition?.enabled||definition.kind!=="local"||definition.revision!==request.agent.revision)return false;
+        const selection=(config as {knowledge:import("./digital-twin/model.ts").TwinKnowledgeSelection}).knowledge;
+        const resolved=resolveTwinKnowledgeSelection(definition.knowloomKbs,selection,group.shareScope.knowledge);
+        if(snapshot.selectionMode!==selection.mode||JSON.stringify(snapshot.selectedRefs)!==JSON.stringify(resolved.selectedRefs)
+          ||JSON.stringify(snapshot.effectiveRefs)!==JSON.stringify(resolved.effectiveRefs))return false;
+      }
       return config?.enabled === true && config.revision === twin.configRevision && config.agentId === twin.agentId && JSON.stringify(config.identity) === JSON.stringify(twin.identity)
         && group?.enabled === true && group.conversationId === request.source.conversationId && group.revision === twin.groupRevision && group.replyMode === twin.replyMode && JSON.stringify(group.identity) === JSON.stringify(twin.identity)
         && this.#twinHostAllowed(twin.identity.ownerAccountId, group, this.#target(twin.identity.ownerAccountId)) && group.shareScope.fingerprint === twin.scopeFingerprint && (this.#twinHost ? this.#twinHost.resourcesCurrent(twin.identity.ownerAccountId, group) : !group.shareScope.plugins.length && !group.shareScope.mcp.length && !group.shareScope.skills.items.length && !group.shareScope.confirmations.length) && this.#resolveAgent(twin.identity.ownerAccountId, request.agent) !== null

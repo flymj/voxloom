@@ -41,7 +41,7 @@ describe("agent collaboration store", () => {
     expect(reopened.collaboration().get(A, record.callId)!.deadlineAt).toBeNull();
   });
 
-  test("fresh database is v37", () => {
+  test("fresh database is v38", () => {
     const { control, path } = fixture();
     control.close();
     const raw = new Database(join(path, "control", "personal-tools.sqlite"));

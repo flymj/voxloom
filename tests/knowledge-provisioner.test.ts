@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -12,6 +12,7 @@ import {
   writeProvisionsRoot,
 } from "../src/config/provisions.ts";
 import { KNOWLEDGE_STATE_FILE, KnowledgeProvisioner } from "../src/knowledge/knowledge-provisioner.ts";
+import type { KnowledgeProvisionIssuer, KnowledgeTokenAuthority } from "../src/knowledge/supervise-client.ts";
 import { Registry } from "../src/storage/registry.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -37,19 +38,30 @@ async function fixture() {
   const calls = { issue: [] as Array<[string, string, string[]]>, revoke: [] as Array<[string, string]> };
   const fake = { fail: false };
   let counter = 0;
-  const provisioner = () => new KnowledgeProvisioner({
-    paths, registry,
-    issue: async (account, principal, kbIds) => {
+  const issuer: KnowledgeProvisionIssuer = {
+    async describe(source) {
+      return {
+        source,
+        authorityId: source.kind === "platform" ? "platform-authority" : `authority-${source.accountId}`,
+        issuerOrigin: "http://127.0.0.1:4010",
+        mcpUrl: "http://127.0.0.1:4010/mcp/",
+      };
+    },
+    async inspect() { return { status: "absent" }; },
+    async issue(authority: KnowledgeTokenAuthority, principal, kbIds) {
       if (fake.fail) return null;
+      const account = authority.source.kind === "account" ? authority.source.accountId : "platform";
       calls.issue.push([account, principal, [...kbIds]]);
       return `tok-${++counter}-${"x".repeat(40)}`;
     },
-    revoke: async (account, principal) => {
-      if (fake.fail) return false;
+    async revoke(authority, principal) {
+      if (fake.fail) return "unavailable";
+      const account = authority.source.kind === "account" ? authority.source.accountId : "platform";
       calls.revoke.push([account, principal]);
-      return true;
+      return "revoked";
     },
-  });
+  };
+  const provisioner = () => new KnowledgeProvisioner({ paths, registry, issuer });
   const provide = (kbIds = ["kb1"], groupIds = [group.groupId]) => writeProvisionsRoot(root, withKnowledgeProvision(readProvisionsRoot(root), {
     knowledgeId: "docs", label: "Docs KB", source: { accountId: source }, kbIds, groupIds,
   }));
@@ -62,7 +74,10 @@ test("group member gets a scoped token only in its own account file", async () =
   f.provide();
   const p = f.provisioner();
   await p.reconcile();
-  expect(f.calls.issue).toEqual([[f.source, `voxloom:${f.target}:docs`, ["kb1"]]]);
+  expect(f.calls.issue).toHaveLength(1);
+  expect(f.calls.issue[0]![0]).toBe(f.source);
+  expect(f.calls.issue[0]![1]).toMatch(new RegExp(`^voxloom:${f.target}:docs:.+$`));
+  expect(f.calls.issue[0]![2]).toEqual(["kb1"]);
   const shared = readSharedProvisionsRoot(join(f.root, "users", f.target));
   expect(shared.knowledge).toHaveLength(1);
   expect(shared.knowledge[0]).toMatchObject({ knowledgeId: "docs", url: "http://127.0.0.1:4010/mcp/", kbIds: ["kb1"] });
@@ -76,7 +91,7 @@ test("group member gets a scoped token only in its own account file", async () =
   expect(readFileSync(join(f.root, "provisions.json"), "utf8")).not.toContain(token);
   expect(JSON.stringify(presentProvisions(readProvisionsRoot(f.root)))).not.toContain(token);
   expect(presentProvisions(readProvisionsRoot(f.root), () => 1).knowledge[0]).toEqual({
-    knowledgeId: "docs", label: "Docs KB", sourceAccountId: f.source, kbIds: ["kb1"], groupIds: [f.group.groupId], distributedAccounts: 1,
+    knowledgeId: "docs", label: "Docs KB", source: { kind: "account", accountId: f.source }, kbIds: ["kb1"], groupIds: [f.group.groupId], distributedAccounts: 1,
   });
 });
 
@@ -103,7 +118,7 @@ test("non-members and disabled accounts get nothing", async () => {
   f.accounts.setUserEnabled(f.target, false);
   expect(p.entitlements(f.target)).toEqual([]);
   await p.reconcile();
-  expect(f.calls.revoke).toEqual([[f.source, `voxloom:${f.target}:docs`]]);
+  expect(f.calls.revoke).toEqual([[f.source, f.calls.issue[0]![1]]]);
   expect(readSharedProvisionsRoot(join(f.root, "users", f.target)).knowledge).toEqual([]);
 });
 
@@ -119,9 +134,12 @@ test("kbIds change re-issues; group removal revokes and clears the account entry
   f.accounts.setGroupMembers(f.group.groupId, []);
   expect(p.entitlements(f.target)).toEqual([]);
   await p.reconcile();
-  expect(f.calls.revoke).toEqual([[f.source, `voxloom:${f.target}:docs`]]);
+  expect(f.calls.revoke).toEqual([
+    [f.source, f.calls.issue[0]![1]],
+    [f.source, f.calls.issue[1]![1]],
+  ]);
   expect(readSharedProvisionsRoot(join(f.root, "users", f.target)).knowledge).toEqual([]);
-  expect(JSON.parse(readFileSync(join(f.root, KNOWLEDGE_STATE_FILE), "utf8")).rows).toEqual({});
+  expect(JSON.parse(readFileSync(join(f.root, KNOWLEDGE_STATE_FILE), "utf8")).records).toEqual({});
 });
 
 test("supervisor failure leaves the row pending without throwing and retries later", async () => {
@@ -131,7 +149,7 @@ test("supervisor failure leaves the row pending without throwing and retries lat
   f.fake.fail = true;
   await p.reconcile();
   expect(p.entitlements(f.target)).toEqual([]);
-  expect(existsSync(join(f.root, KNOWLEDGE_STATE_FILE)) ? JSON.parse(readFileSync(join(f.root, KNOWLEDGE_STATE_FILE), "utf8")).rows : {}).toEqual({});
+  expect(Object.values(JSON.parse(readFileSync(join(f.root, KNOWLEDGE_STATE_FILE), "utf8")).records)[0]).toMatchObject({ status: "revoke_pending" });
   f.fake.fail = false;
   await p.reconcile();
   expect(p.entitlements(f.target)).toHaveLength(1);
@@ -139,10 +157,10 @@ test("supervisor failure leaves the row pending without throwing and retries lat
   f.accounts.setGroupMembers(f.group.groupId, []);
   f.fake.fail = true;
   await p.reconcile();
-  expect(Object.keys(JSON.parse(readFileSync(join(f.root, KNOWLEDGE_STATE_FILE), "utf8")).rows)).toHaveLength(1);
+  expect(Object.keys(JSON.parse(readFileSync(join(f.root, KNOWLEDGE_STATE_FILE), "utf8")).records)).toHaveLength(1);
   f.fake.fail = false;
   await p.reconcile();
-  expect(JSON.parse(readFileSync(join(f.root, KNOWLEDGE_STATE_FILE), "utf8")).rows).toEqual({});
+  expect(JSON.parse(readFileSync(join(f.root, KNOWLEDGE_STATE_FILE), "utf8")).records).toEqual({});
 });
 
 test("old shared provisions without a knowledge section still parse", async () => {
@@ -150,4 +168,25 @@ test("old shared provisions without a knowledge section still parse", async () =
   mkdirSync(join(f.root, "users", f.target), { recursive: true });
   writeFileSync(join(f.root, "users", f.target, "provisions.json"), JSON.stringify({ schemaVersion: 1, revision: 1, providers: [], channels: [] }));
   expect(readSharedProvisionsRoot(join(f.root, "users", f.target)).knowledge).toEqual([]);
+});
+
+test("platform sources use the same issuer lifecycle without a source user", async () => {
+  const f = await fixture();
+  writeProvisionsRoot(f.root, withKnowledgeProvision(readProvisionsRoot(f.root), {
+    knowledgeId: "platform-docs",
+    label: "Platform Docs",
+    source: { kind: "platform" },
+    kbIds: ["kb1"],
+    groupIds: [f.group.groupId],
+  }));
+  const p = f.provisioner();
+  await p.reconcile();
+  expect(p.entitlements(f.target)).toHaveLength(1);
+  expect(f.calls.issue).toHaveLength(1);
+  expect(f.calls.issue[0]![0]).toBe("platform");
+  expect(f.calls.revoke).toEqual([]);
+  expect(p.distributedCounts().get("platform-docs")?.activeAccounts).toBe(1);
+  expect(readSharedProvisionsRoot(join(f.root, "users", f.target)).knowledge).toHaveLength(1);
+  const statePath = join(f.root, KNOWLEDGE_STATE_FILE);
+  expect(Object.keys(JSON.parse(readFileSync(statePath, "utf8")).records)).toHaveLength(1);
 });
