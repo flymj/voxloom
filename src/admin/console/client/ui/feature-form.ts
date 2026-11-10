@@ -231,6 +231,7 @@ export function createFeatureForm(context: FeatureContext, definition: FeatureFo
     // chosen Agent changes) must call syncSections so counts stay truthful.
     node, isDirty, isBusy: () => busy, save, syncSections,
     setFeedback(text: string) { if (current()) message.textContent = text; },
+    acceptSavedDraft(draft: FormValues) { if (current()) clean = JSON.stringify(draft); },
     async beforeLeave(): Promise<boolean> {
       if (!current()) return true;
       if (busy) return false;

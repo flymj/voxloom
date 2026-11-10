@@ -20,6 +20,7 @@ async function consoleFixture() {
   const root = mkdtempSync(join(tmpdir(), "voxloom-console-config-"));
   roots.push(root);
   const dispatches: Array<{ method: string; params: Record<string, unknown> | undefined }> = [];
+  const providers: Record<string, { label: string }> = {};
   const host = await startAdminConsole({
     paths: resolvePaths(root),
     hostname: "127.0.0.1",
@@ -28,7 +29,10 @@ async function consoleFixture() {
     runtimeConfig: async (method, params) => {
       dispatches.push({ method, params });
       if (method === "runtime.config.get") {
-        return { config: { providers: {}, catalog: { "demo:one": { provider: "demo" } } } };
+        return { config: { providers, catalog: { "demo:one": { provider: "demo" } } } };
+      }
+      if (method === "runtime.config.upsert_provider") {
+        providers[String(params?.provider_id)] = { label: String(params?.label) };
       }
       if (method === "runtime.config.test_model") {
         return { test: { capabilities: ["text_generation"] } };
@@ -112,6 +116,7 @@ test("routes model configuration reads and writes through the runtime dispatch",
     "runtime.config.get",
     "runtime.config.coding_models",
     "runtime.config.upsert_provider",
+    "runtime.config.get",
     "runtime.config.upsert_model",
     "runtime.config.test_model",
     "runtime.config.discover_provider_models",
@@ -123,7 +128,7 @@ test("routes model configuration reads and writes through the runtime dispatch",
     api_key: "sk-demo",
     api_format: "openai-responses",
   });
-  expect(value.dispatches[3]!.params).toMatchObject({
+  expect(value.dispatches[4]!.params).toMatchObject({
     model_id: "demo:one",
     api_format: "openai-responses",
     capabilities: ["text_generation", "tool_use"],
