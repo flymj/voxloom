@@ -390,6 +390,26 @@ test("C1: no block without the draft tools (admin not wired), for a group-source
   expect(w.manager.open({ accountId: A, agentId: w.agent1.agentId }).memory().auditEvents([SKILL_OFFERED_EVENT])).toHaveLength(0);
 });
 
+test("C3: skillRevisionTool is set on the run input exactly when the draft tools are held; a revision draft is offered once as 修订 <skill>：<reason>", async () => {
+  const w = await world(true, ADMIN);
+  const memory = w.manager.open({ accountId: A, agentId: w.agent1.agentId }).memory();
+  await w.settle((await w.ask(A, w.agent1, ASK)).request.requestId, A);
+  expect(w.runs[0]!.skillRevisionTool).toBe(true);
+  const revision = memory.addSkillRevision({ targetSkill: "weekly-report", description: "写周报", body: "# w\n", reason: "先拉上周的数字", createdAt: 1 });
+  await w.settle((await w.ask(A, w.agent1, "再问一个")).request.requestId, A);
+  expect(draftBlock(w.runs[1]!)).toContain("- 修订 weekly-report：先拉上周的数字");
+  expect(memory.auditEvents([SKILL_OFFERED_EVENT]).map(e => e.detail)).toEqual([{ candidateId: revision.candidateId }]);
+  const bare = await world(true);
+  await bare.settle((await bare.ask(A, bare.agent1, ASK)).request.requestId, A);
+  expect(bare.runs[0]!.skillRevisionTool).toBeUndefined();
+  const group = await world(true, ADMIN);
+  await group.settle((await group.ask(A, group.agent1, "群里的问题", {
+    installation: { installationId: "inst-1", hostAccountId: "platform" }, requester: { kind: "account", accountId: A },
+    source: { provider: "dingtalk", connectionScope: "dingtalk:app:corp", conversationId: "g1", messageId: randomUUID() },
+  })).request.requestId, A);
+  expect(group.runs[0]!.skillRevisionTool).toBeUndefined();
+});
+
 test("C1: scheduled, agent_call, A2A, MCP and twin runs fail the voxloom_admin eligibility the offer block reuses", () => {
   const authority = { principal: { kind: "account", accountId: A }, requester: { kind: "account", accountId: A } } as never;
   for (const provider of ["routine", "agent", "a2a", "digital_twin", "mcp"] as const) {

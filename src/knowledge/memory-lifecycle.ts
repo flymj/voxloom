@@ -458,18 +458,25 @@ function confirmedByPrivileged(row: { confirmed_via: MemoryVia | null; confirmed
   return row.confirmed_via === "group" && row.confirmed_role !== "member";
 }
 
-export type SkillCandidateState = "pending" | "promoted" | "dismissed";
+export type SkillCandidateState = "pending" | "promoted" | "dismissed" | "reverted";
+export type SkillCandidateKind = "new" | "revision";
 export interface SkillCandidate {
   candidateId: string; createdAt: number; name: string; description: string; body: string;
   sourceIds: string[]; state: SkillCandidateState; promotedAt: number | null;
+  /** C3: 'revision' drafts propose a new body for the installed skill `targetSkill`; `reason` is what the user corrected. */
+  kind: SkillCandidateKind; targetSkill: string | null; reason: string | null;
+  /** The SKILL.md that adoption replaced (revisions only, set at promotion). */
+  previousMarkdown: string | null;
 }
 interface SkillCandidateRow {
   candidate_id: string; created_at: number; name: string; description: string; body: string;
   source_ids_json: string; state: SkillCandidateState; promoted_at: number | null;
+  kind: SkillCandidateKind; target_skill: string | null; reason: string | null; previous_markdown: string | null;
 }
 function skillCandidateFromRow(row: SkillCandidateRow): SkillCandidate {
   return { candidateId: row.candidate_id, createdAt: row.created_at, name: row.name, description: row.description, body: row.body,
-    sourceIds: JSON.parse(row.source_ids_json) as string[], state: row.state, promotedAt: row.promoted_at };
+    sourceIds: JSON.parse(row.source_ids_json) as string[], state: row.state, promotedAt: row.promoted_at,
+    kind: row.kind, targetSkill: row.target_skill, reason: row.reason, previousMarkdown: row.previous_markdown };
 }
 
 export class MemoryLifecycleService {
@@ -673,11 +680,33 @@ export class MemoryLifecycleService {
     return this.skillCandidate(candidateId);
   }
 
-  setSkillCandidateState(candidateId: string, state: "promoted" | "dismissed", now: number): SkillCandidate {
+  /**
+   * C3: stores a pending revision draft of the installed skill `targetSkill`. At most one pending revision exists per target: a new
+   * proposal replaces (deletes) the pending one. `description` is the target's current description (display only).
+   */
+  addSkillRevision(input: { targetSkill: string; description: string; body: string; reason: string; createdAt: number }): SkillCandidate {
+    for (const row of this.#db.query("SELECT candidate_id FROM memory_skill_candidates WHERE kind='revision' AND state='pending' AND target_skill=?").all(input.targetSkill) as Array<{ candidate_id: string }>) {
+      this.#db.query("DELETE FROM memory_skill_candidates WHERE candidate_id=?").run(row.candidate_id);
+    }
+    const candidateId = crypto.randomUUID();
+    this.#db.query("INSERT INTO memory_skill_candidates(candidate_id,created_at,name,description,body,source_ids_json,state,kind,target_skill,reason) VALUES(?,?,?,?,?,'[]','pending','revision',?,?)")
+      .run(candidateId, input.createdAt, input.targetSkill, input.description, input.body, input.targetSkill, input.reason);
+    this.#audit("skill_candidate.created", "applied", { detail: { name: input.targetSkill, kind: "revision", sources: 0 } });
+    return this.skillCandidate(candidateId)!;
+  }
+
+  /** `pending` -> promoted | dismissed; `promoted` -> reverted (revisions only; the caller checks the library). `previousMarkdown` is stored at promotion. */
+  setSkillCandidateState(candidateId: string, state: "promoted" | "dismissed" | "reverted", now: number, previousMarkdown?: string): SkillCandidate {
     const found = this.skillCandidate(candidateId);
     if (found === null) throw new MemoryLifecycleError("not_found", "skill candidate not found");
-    if (found.state !== "pending") throw new MemoryLifecycleError("invalid_state", `skill candidate is ${found.state}`);
-    this.#db.query("UPDATE memory_skill_candidates SET state=?,promoted_at=? WHERE candidate_id=?").run(state, state === "promoted" ? now : null, candidateId);
+    const from = state === "reverted" ? "promoted" : "pending";
+    if (found.state !== from) throw new MemoryLifecycleError("invalid_state", `skill candidate is ${found.state}`);
+    if (state === "reverted") {
+      this.#db.query("UPDATE memory_skill_candidates SET state='reverted' WHERE candidate_id=?").run(candidateId);
+    } else {
+      this.#db.query("UPDATE memory_skill_candidates SET state=?,promoted_at=?,previous_markdown=COALESCE(?,previous_markdown) WHERE candidate_id=?")
+        .run(state, state === "promoted" ? now : null, previousMarkdown ?? null, candidateId);
+    }
     this.#audit(`skill_candidate.${state}`, "applied", { detail: { name: found.name } });
     return this.skillCandidate(candidateId)!;
   }

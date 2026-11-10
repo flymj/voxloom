@@ -135,6 +135,7 @@ description: 当用户询问自身能力、模型、技能、配置或定时任�
 - **回执原样转述。** 把返回的短码、`revision`、`forgetEpoch` 照实告诉用户，不要改写成别的数字或承诺。
 - **`memory_metrics`。** 只读：这个 Agent 的记忆分类计数、近 7 天的新增与注入、被引用的比例。
 - **`list_skill_candidates` / `promote_skill_candidate` / `dismiss_skill_candidate`。** 前者只读，列出 Dream 从反复出现的做法里整理出的技能草稿（含 SKILL.md 文本和来源记忆短码）；用户同意后才对某个 `candidateId` 调 `promote_skill_candidate`，它只把技能装进用户的技能库，不会在任何 Agent 上启用，之后要提醒用户去技能设置里启用；用户不要这份草稿时调 `dismiss_skill_candidate`（之后不再提示，也不再出现在列表里）。
+- **`propose_skill_revision` / `revert_skill_revision`。** 用户纠正了你在本次对话中所用技能的做法，且是一条长期适用的规则（不是一次性的例外）时：先按纠正后的做法完成请求，再调 `propose_skill_revision`（`skill` 技能名、`reason` 用户要改什么、`body` 修订后的完整 SKILL.md 正文，不含 frontmatter）。它只存一份待用户批准的修订草稿，不安装、不覆盖；技能名、描述和访问级别由宿主沿用原技能，只能修订用户自己技能库里的技能（内置、插件、群共享和别人的技能不行），同一技能只留一份待批准的修订。用户在「我的记忆」里或经 `promote_skill_candidate` 采纳后才替换原技能，上一版保留；用户要撤销已采纳的修订时调 `revert_skill_revision`（技能在采纳后又被改动过则拒绝）。不要自己用 `host_skills.install` 的 force 覆盖技能。
 - **`dream_report`。** 只读：昨晚 Dream 的整理报告（学到、合并、替换、退役各几条，待用户确认或复核的记忆，新的技能草稿，被引用比例的近 14 晚趋势，以及现在能不能手动整理）。用户问「昨晚整理了什么 / 记忆在变好吗」时用。
 - **`dream_now`。** 立即整理一次这个 Agent 的记忆，仅当用户明确要求；每个 Agent 每天最多 2 次，立即返回 `started` / `already_running` / `limit_reached`，结果过几分钟用 `dream_report` 看。它不替代当晚的定时整理。
 - **只影响之后。** 记忆只影响之后的运行，不会改变这一轮已经开始的回答，也不要说「已经按这条改了」。

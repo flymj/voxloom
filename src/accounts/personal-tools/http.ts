@@ -214,7 +214,7 @@ const dreamReportSchema = z.object({
   night: z.object({ day: z.string(), ranAt: z.number(), status: z.enum(["ok", "failed", "skipped", "running"]), reason: z.string().max(2000) }).nullable(),
   learned: z.number().int(), merged: z.number().int(), superseded: z.number().int(), retired: z.number().int(),
   retiredItems: z.array(dreamItemSchema).max(20), review: z.array(dreamItemSchema).max(20), suggestConfirm: z.array(dreamItemSchema).max(20),
-  skillDrafts: z.array(z.object({ candidateId: z.string(), name: z.string(), description: z.string() })).max(20),
+  skillDrafts: z.array(z.object({ candidateId: z.string(), name: z.string(), description: z.string(), kind: z.enum(["new", "revision"]), targetSkill: z.string().nullable(), reason: z.string().nullable() })).max(20),
   trend: z.array(z.object({ day: z.string(), citedRate7d: z.number().nullable(), active: z.number().int() })).max(30),
   manual: z.object({ used: z.number().int(), limit: z.number().int(), canRun: z.boolean(), reason: z.string().nullable(), running: z.boolean(), lastError: z.string().nullable() }),
 });
@@ -225,9 +225,13 @@ const dreamNowSchema = z.union([
 ]);
 const memorySkillCandidatesSchema = z.object({ candidates: z.array(z.object({
   candidateId: z.string(), name: z.string(), description: z.string(), body: z.string().max(16_000), sources: z.array(z.string()).max(200),
-  state: z.enum(["pending", "promoted", "dismissed"]), createdAt: z.number(), promotedAt: z.number().nullable(),
+  state: z.enum(["pending", "promoted", "dismissed", "reverted"]), createdAt: z.number(), promotedAt: z.number().nullable(),
+  kind: z.enum(["new", "revision"]), targetSkill: z.string().nullable(), reason: z.string().nullable(),
+  diff: z.object({ added: z.number().int(), removed: z.number().int(), lines: z.array(z.object({ op: z.enum(["+", "-"]), text: z.string().max(2000) })).max(100) }).nullable(),
+  revertible: z.boolean(),
 })).max(100) });
-const memorySkillPromotedSchema = z.object({ name: z.string(), digest: z.string(), level: z.string() });
+const memorySkillPromotedSchema = z.object({ name: z.string(), digest: z.string(), level: z.string(), kind: z.enum(["new", "revision"]) });
+const memorySkillRevertedSchema = z.object({ name: z.string(), digest: z.string(), level: z.string(), state: z.literal("reverted") });
 const memorySkillDismissedSchema = z.object({ candidateId: z.string(), state: z.literal("dismissed") });
 const memoryForgetSchema = z.object({ candidateId: z.string(), forgetEpoch: z.number().int(), forgotten: z.number().int() });
 const memoryRememberBodySchema = z.object({ text: z.string().min(1).max(4000), idempotencyKey: z.string().min(1).max(200).optional(), scope: z.enum(["agent", "person"]).optional() }).strict();
@@ -261,7 +265,7 @@ type Route =
   | { kind: "memoryRemember"; agentId: string }
   | { kind: "memorySkills"; agentId: string }
   | { kind: "memoryDreamReport" | "memoryDreamNow"; agentId: string }
-  | { kind: "memorySkillAction"; agentId: string; candidateId: string; action: "promote" | "dismiss" }
+  | { kind: "memorySkillAction"; agentId: string; candidateId: string; action: "promote" | "dismiss" | "revert" }
   | { kind: "memoryAction"; agentId: string; candidateId: string; action: "retire" | "restore" | "confirm" | "forget" }
   | TwinInstancesRoute
   | { kind: "twinConfig" | "twinSaveConfig" | "twinSearch" | "twinSelectGroups" | "twinGroups" | "twinDrafts" | "twinStatus" | "twinCatalog" }
@@ -330,8 +334,8 @@ function route(path: string, method: string): Route {
   if (memoryAction && method === "POST") return { kind: "memoryAction", agentId: memoryAction[1]!, candidateId: memoryAction[2]!, action: memoryAction[3] as "retire" | "restore" | "confirm" | "forget" };
   const memorySkills = /^\/api\/auth\/v1\/personal-memory\/([A-Za-z0-9._-]{1,128})\/skill-candidates$/.exec(path);
   if (memorySkills && method === "GET") return { kind: "memorySkills", agentId: memorySkills[1]! };
-  const memorySkillAction = /^\/api\/auth\/v1\/personal-memory\/([A-Za-z0-9._-]{1,128})\/skill-candidates\/([A-Za-z0-9-]{1,128})\/(promote|dismiss)$/.exec(path);
-  if (memorySkillAction && method === "POST") return { kind: "memorySkillAction", agentId: memorySkillAction[1]!, candidateId: memorySkillAction[2]!, action: memorySkillAction[3] as "promote" | "dismiss" };
+  const memorySkillAction = /^\/api\/auth\/v1\/personal-memory\/([A-Za-z0-9._-]{1,128})\/skill-candidates\/([A-Za-z0-9-]{1,128})\/(promote|dismiss|revert)$/.exec(path);
+  if (memorySkillAction && method === "POST") return { kind: "memorySkillAction", agentId: memorySkillAction[1]!, candidateId: memorySkillAction[2]!, action: memorySkillAction[3] as "promote" | "dismiss" | "revert" };
   const memoryMetrics = /^\/api\/auth\/v1\/personal-memory\/([A-Za-z0-9._-]{1,128})\/metrics$/.exec(path);
   if (memoryMetrics && method === "GET") return { kind: "memoryMetrics", agentId: memoryMetrics[1]! };
   const memoryDream = /^\/api\/auth\/v1\/personal-memory\/([A-Za-z0-9._-]{1,128})\/(dream-report|dream-now)$/.exec(path);
@@ -855,6 +859,7 @@ export class PersonalHttp {
               input(memoryActionBodySchema, body);
               const id = selected.candidateId;
               if (selected.action === "promote") return await reply(async () => this.#memoryCall(() => memory.promoteSkillCandidate(scope, id)), memorySkillPromotedSchema);
+              if (selected.action === "revert") return await reply(async () => this.#memoryCall(() => memory.revertSkillRevision(scope, id)), memorySkillRevertedSchema);
               return await reply(async () => this.#memoryCall(() => memory.dismissSkillCandidate(scope, id)), memorySkillDismissedSchema);
             }
             case "memoryList": { const query = memoryQuery(url); return await reply(async () => this.#memoryCall(() => memory.list(scope, { status: query.status })), memoryListSchema); }

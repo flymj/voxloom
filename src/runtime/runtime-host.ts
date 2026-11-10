@@ -303,6 +303,8 @@ export interface GenericRunInput {
   requestedCapabilities: readonly RuntimeCapability[];
   /** Set only by the durable coding task path; every other Run is `general`. */
   codingTask?: boolean;
+  /** Host-decided: this run holds propose_skill_revision (renders the 技能修订 awareness rule). Never taken from a caller's text. */
+  skillRevisionTool?: boolean;
   repositoryRoot?: string;
   repositories?: CodingRuntimeTaskInput["repositories"];
   defaultRepositoryId?: string;
@@ -2795,6 +2797,7 @@ export class RuntimeHost implements CodingRuntimePort {
       { name: "awareness", text: commonAgentAwareness({
         message: input.message,
         codingTask: input.codingTask === true,
+        ...(input.skillRevisionTool === true ? { skillRevisionTool: true } : {}),
         modelId: input.modelId,
         revision: input.instructionRevision,
         skillNames: [...(input.skills ?? []), ...(input.extraSkillScope?.refs.filter(ref => ref.origin === "agent") ?? [])].map(skill => skill.name),

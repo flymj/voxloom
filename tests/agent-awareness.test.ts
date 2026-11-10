@@ -105,6 +105,21 @@ test("the self-Skill rule appears only where host_skills.install is actually gra
   expect(commonAgentAwareness({ mode: "external", hostSkillBinding: bindingWith(["info", "list", "install", "enable"]) })).not.toContain("技能自建");
 });
 
+test("the skill-revision rule appears only for a runtime run that holds propose_skill_revision", () => {
+  const on = commonAgentAwareness({ skillRevisionTool: true });
+  expect(on).toContain("技能修订：");
+  expect(on.match(/技能修订：/gu)).toHaveLength(1);
+  expect(on).toContain("propose_skill_revision");
+  expect(on).toContain("绝不自己覆盖该技能");
+  expect(on.split("\n").filter(line => line.startsWith("技能修订："))).toHaveLength(1);
+  expect(commonAgentAwareness()).not.toContain("技能修订");
+  expect(commonAgentAwareness({ skillRevisionTool: false })).not.toContain("技能修订");
+  expect(commonAgentAwareness({ mode: "chat", skillRevisionTool: true })).not.toContain("技能修订");
+  expect(commonAgentAwareness({ mode: "external", skillRevisionTool: true })).not.toContain("技能修订");
+  // independent of the self-skill rule
+  expect(on).not.toContain("技能自建");
+});
+
 test("every runtime run is told to search the existing skills first", () => {
   const bindingWith = (operations: Array<"info" | "list" | "install" | "enable">): inProcess.HostSkillBinding => ({
     schema_version: "flyclaw.runtime.host-skill-binding.v1", ...subject, allowed_operations: operations,

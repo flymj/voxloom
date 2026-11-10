@@ -1,5 +1,6 @@
 // B4 (design 2026-11-10 section B.2 item 4): what the owner reads about last night's Dream of one personal store. Built from the Dream
 // journal and the store's audit events (`dream.maintenance`, `dream.metrics`, `dream.manual`, ...); it has no storage of its own.
+import { skillDraftLabel } from "../memory/skill-candidates.ts";
 import type { MemoryEntry } from "../knowledge/memory-lifecycle.ts";
 import { MAINTENANCE_EVENT, type MaintenanceEventDetail } from "../knowledge/memory-maintenance.ts";
 import type { WorkspaceStore } from "../workspaces/workspace-store.ts";
@@ -28,7 +29,8 @@ export interface DreamReport {
   retiredItems: DreamReportItem[];
   review: DreamReportItem[];
   suggestConfirm: DreamReportItem[];
-  skillDrafts: Array<{ candidateId: string; name: string; description: string }>;
+  /** New drafts of the night plus every pending revision draft; a revision's `description` reads `修订 <skill>：<reason>`. */
+  skillDrafts: Array<{ candidateId: string; name: string; description: string; kind: "new" | "revision"; targetSkill: string | null; reason: string | null }>;
   trend: Array<{ day: string; citedRate7d: number | null; active: number }>;
   manual: { used: number; limit: number; canRun: boolean; reason: string | null; running: boolean; lastError: string | null };
 }
@@ -55,7 +57,11 @@ export function buildDreamReport(store: WorkspaceStore, now: number): DreamRepor
   const trend = memory.auditEvents([DREAM_METRICS_EVENT]).map(e => e.detail).slice(-DREAM_REPORT_TREND_POINTS)
     .map(d => ({ day: String(d.day), citedRate7d: typeof d.citedRate7d === "number" ? d.citedRate7d : null, active: Number(d.active ?? 0) }));
   const journal = store.listDreamJournal(10).find(j => j.legacy !== true);
-  const empty = { learned: 0, merged: 0, superseded: 0, retired: 0, retiredItems: [], review: [], suggestConfirm: [], skillDrafts: [] };
+  const draftOf = (c: ReturnType<typeof memory.skillCandidates>[number]): DreamReport["skillDrafts"][number] =>
+    ({ candidateId: c.candidateId, name: c.name, description: c.kind === "revision" ? skillDraftLabel(c) : c.description, kind: c.kind, targetSkill: c.targetSkill, reason: c.reason });
+  // Revision drafts are made by conversations, not by the night, so they are listed while they wait, with or without a journal.
+  const waitingRevisions = memory.skillCandidates("pending").filter(c => c.kind === "revision").map(draftOf);
+  const empty = { learned: 0, merged: 0, superseded: 0, retired: 0, retiredItems: [], review: [], suggestConfirm: [], skillDrafts: waitingRevisions };
   if (journal === undefined) return { night: null, ...empty, trend, manual };
 
   const day = journal.dreamDay;
@@ -85,7 +91,7 @@ export function buildDreamReport(store: WorkspaceStore, now: number): DreamRepor
     learned: journal.entryCount,
     merged: ofDay("dream.consolidated").reduce((n, d) => n + Number(d.merged ?? 0), 0),
     superseded: sum(d => d.counts?.superseded ?? 0), retired: sum(d => d.counts?.retired ?? 0), retiredItems, review, suggestConfirm,
-    skillDrafts: memory.skillCandidates("pending").filter(c => localDayKey(c.createdAt) === day).map(c => ({ candidateId: c.candidateId, name: c.name, description: c.description })),
+    skillDrafts: memory.skillCandidates("pending").filter(c => c.kind === "revision" || localDayKey(c.createdAt) === day).map(draftOf),
     trend, manual,
   };
 }

@@ -190,8 +190,8 @@ test("workspace schema 30: a v29 workspace gains the table and keeps its rows", 
   raw.close();
   const store = WorkspaceStore.open({ workspacesDir: dir, workspaceId, installationId });
   try {
-    expect(WORKSPACE_SCHEMA_VERSION).toBe(31);
-    expect(store.identity().schemaVersion).toBe(31);
+    expect(WORKSPACE_SCHEMA_VERSION).toBe(32);
+    expect(store.identity().schemaVersion).toBe(32);
     expect(store.memory().skillCandidates()).toEqual([]);
     expect(store.memory().addSkillCandidate({ name: "memory-x", description: "d", body: "b", sourceIds: ["a"], createdAt: 1 })).not.toBeNull();
     const check = new Database(path);

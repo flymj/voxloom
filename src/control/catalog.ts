@@ -233,6 +233,12 @@ const TOOL_SPECS: McpToolSpec[] = [
   { name: "dismiss_skill_candidate", description: "Dismiss one pending skill draft the user does not want: it is not offered again and no longer appears in list_skill_candidates. Only after the user declines it. candidateId comes from list_skill_candidates. In chat agentId defaults to the current Agent.", inputSchema: { type: "object", properties: {
     agentId: memoryAgentIdProperty, candidateId: memoryIdProperty,
   }, required: ["candidateId"], additionalProperties: false } },
+  { name: "propose_skill_revision", description: "Propose a change to a skill in the user's OWN skill library after the user corrected how you carried it out and the correction is a lasting rule: skill is its name, reason is what the user said should change (max 300 chars), body is the complete revised SKILL.md body WITHOUT frontmatter (the host keeps the skill's name, description and access level; max 8000 chars). It only stores a draft the owner reviews and adopts; nothing is installed or overwritten, and a new proposal replaces the pending one for the same skill. Built-in, plugin, group-shared and other accounts' skills cannot be revised. In chat agentId defaults to the current Agent.", inputSchema: { type: "object", properties: {
+    agentId: memoryAgentIdProperty, skill: { type: "string", minLength: 1, maxLength: 128 }, reason: { type: "string", minLength: 1, maxLength: 300 }, body: { type: "string", minLength: 1, maxLength: 8000 },
+  }, required: ["skill", "reason", "body"], additionalProperties: false } },
+  { name: "revert_skill_revision", description: "Put back the previous SKILL.md of an adopted skill revision (candidateId from list_skill_candidates, state promoted, kind revision). Refused when the skill was changed after the revision was adopted. Only when the user asks to undo the revision. In chat agentId defaults to the current Agent.", inputSchema: { type: "object", properties: {
+    agentId: memoryAgentIdProperty, candidateId: memoryIdProperty,
+  }, required: ["candidateId"], additionalProperties: false } },
   { name: "dream_report", description: "Last night's Dream of this Agent's personal memory: when it ran and whether it worked, what it learned, merged, replaced or withdrew, the memories waiting for the owner's review (a confirmed memory the owner later contradicted) and suggested for confirmation (cited often, never corrected), new skill drafts, the cited-rate trend of the last 14 nights, and whether a manual run is allowed now. Read-only. In chat agentId defaults to the current Agent.", inputSchema: { type: "object", properties: {
     agentId: memoryAgentIdProperty,
   }, additionalProperties: false } },
@@ -345,7 +351,7 @@ const DOMAINS: Record<string, ControlDomain> = {
   export_agent_to_operator: "agents", list_agent_exports: "agents", withdraw_agent_export: "agents",
   list_memories: "knowledge", get_memory: "knowledge", remember: "knowledge", recall_memory: "knowledge", memory_metrics: "knowledge",
   retire_memory: "knowledge", restore_memory: "knowledge", forget_memory: "knowledge",
-  list_skill_candidates: "knowledge", promote_skill_candidate: "knowledge", dismiss_skill_candidate: "knowledge", dream_report: "knowledge", dream_now: "knowledge",
+  list_skill_candidates: "knowledge", promote_skill_candidate: "knowledge", dismiss_skill_candidate: "knowledge", propose_skill_revision: "knowledge", revert_skill_revision: "knowledge", dream_report: "knowledge", dream_now: "knowledge",
   submit_task: "tasks", list_teams: "tasks", get_task: "tasks", list_tasks: "tasks", task_events: "tasks",
   list_task_artifacts: "tasks", get_task_artifact: "tasks", reply_task: "tasks", cancel_task: "tasks",
   approve_task: "tasks", revoke_task_receipt: "tasks",
@@ -376,7 +382,7 @@ const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "su
   list_memories: annotation("read", BOTH), get_memory: annotation("read", BOTH), recall_memory: annotation("read", BOTH), memory_metrics: annotation("read", BOTH),
   remember: annotation("write", BOTH), retire_memory: annotation("write", BOTH), restore_memory: annotation("write", BOTH),
   forget_memory: annotation("write", BOTH),
-  list_skill_candidates: annotation("read", BOTH), promote_skill_candidate: annotation("write", BOTH), dismiss_skill_candidate: annotation("write", BOTH),
+  list_skill_candidates: annotation("read", BOTH), promote_skill_candidate: annotation("write", BOTH), dismiss_skill_candidate: annotation("write", BOTH), propose_skill_revision: annotation("write", BOTH), revert_skill_revision: annotation("write", BOTH),
   dream_report: annotation("read", BOTH), dream_now: annotation("write", BOTH),
   list_conversations: annotation("read", BOTH), open_conversation: annotation("write", BOTH),
   set_conversation_state: annotation("write", BOTH), set_conversation_mode: annotation("write", BOTH),
@@ -473,7 +479,7 @@ export const MANAGEMENT_MCP_TOOLS: ReadonlySet<string> = new Set([
   "create_agent", "update_agent", "delete_agent", "publish_agent", "unpublish_agent",
   "add_mcp_server", "remove_mcp_server", "create_knowledge_base", "cancel_knowledge_job", "retry_knowledge_job", "withdraw_knowledge_share",
   "export_agent_to_operator", "withdraw_agent_export",
-  "remember", "retire_memory", "restore_memory", "forget_memory", "promote_skill_candidate", "dismiss_skill_candidate", "dream_now",
+  "remember", "retire_memory", "restore_memory", "forget_memory", "promote_skill_candidate", "dismiss_skill_candidate", "propose_skill_revision", "revert_skill_revision", "dream_now",
   "open_conversation", "set_conversation_state", "set_conversation_mode", "connect_account",
   ...OPERATOR_TOOLS,
 ]);

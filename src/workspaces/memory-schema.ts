@@ -455,11 +455,30 @@ const MEMORY_SKILL_CANDIDATES_TABLE = `
     description TEXT NOT NULL,
     body TEXT NOT NULL,
     source_ids_json TEXT NOT NULL DEFAULT '[]',
-    state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','promoted','dismissed')),
-    promoted_at INTEGER
+    state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','promoted','dismissed','reverted')),
+    promoted_at INTEGER,
+    kind TEXT NOT NULL DEFAULT 'new' CHECK(kind IN ('new','revision')),
+    target_skill TEXT,
+    reason TEXT,
+    previous_markdown TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_memory_skill_candidates_state ON memory_skill_candidates(state, created_at);
 `;
+
+/**
+ * Workspace 32 (C3): revision drafts (`kind` 'revision', `target_skill`, `reason`, `previous_markdown` filled at adoption) and the state
+ * `reverted`. The state CHECK of a v30/v31 table cannot be widened in place, so such a table is rebuilt once (rows keep kind 'new').
+ */
+function migrateSkillCandidates32(db: Database): void {
+  const row = db.query("SELECT sql FROM sqlite_master WHERE type='table' AND name='memory_skill_candidates'").get() as { sql: string } | null;
+  if (row === null || row.sql.includes("'reverted'")) return;
+  db.exec("DROP INDEX IF EXISTS idx_memory_skill_candidates_state");
+  db.exec("ALTER TABLE memory_skill_candidates RENAME TO memory_skill_candidates_v31");
+  db.exec(MEMORY_SKILL_CANDIDATES_TABLE);
+  db.exec(`INSERT INTO memory_skill_candidates(candidate_id,created_at,name,description,body,source_ids_json,state,promoted_at)
+    SELECT candidate_id,created_at,name,description,body,source_ids_json,state,promoted_at FROM memory_skill_candidates_v31`);
+  db.exec("DROP TABLE memory_skill_candidates_v31");
+}
 
 /**
  * Workspace 31 (B2): what happened to an injected memory. `runtime_run_id` is the run the injection was bound to
@@ -484,6 +503,7 @@ export function ensureMemorySchema(db: Database, now: number): void {
   db.exec(MEMORY_M5_TABLES);
   db.exec(MEMORY_OUTCOME_INDEX_TABLE);
   db.exec(MEMORY_SKILL_CANDIDATES_TABLE);
+  migrateSkillCandidates32(db);
   db.exec(MEMORY_USAGE_SIGNALS_TABLE);
   // M4: diagnostics only (plan "knowledge_queries 增加 inbox_id").
   if (tableExists(db, "knowledge_queries")) addColumn(db, "knowledge_queries", "inbox_id", "TEXT");

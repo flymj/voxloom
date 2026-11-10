@@ -77,9 +77,15 @@ export const metricsLine = (m: MemoryMetrics): string =>
 /** P2-4: a Dream-made SKILL.md draft of one Agent's recurring procedure memories. */
 export interface SkillCandidate {
   candidateId: string; name: string; description: string; body: string; sources: string[]; state: "pending" | "promoted"; createdAt: number;
+  /** C3: a revision draft proposes a new body for the installed skill `targetSkill`; `reason` is what the user corrected. */
+  kind: "new" | "revision"; targetSkill: string; reason: string;
+  /** Changed lines of a revision (host-computed; no library on this page); null when unknown. */
+  diff: { added: number; removed: number; lines: Array<{ op: "+" | "-"; text: string }> } | null;
+  /** An adopted revision that can still be reverted. */
+  revertible: boolean;
 }
 export const skillsPath = (agentId: string): string => `${base}/${encodeURIComponent(agentId)}/skill-candidates`;
-export const skillActionPath = (agentId: string, candidateId: string, action: "promote" | "dismiss"): string =>
+export const skillActionPath = (agentId: string, candidateId: string, action: "promote" | "dismiss" | "revert"): string =>
   `${skillsPath(agentId)}/${encodeURIComponent(candidateId)}/${action}`;
 
 export function parseSkillCandidates(value: unknown): SkillCandidate[] {
@@ -88,9 +94,16 @@ export function parseSkillCandidates(value: unknown): SkillCandidate[] {
   return list.flatMap((raw): SkillCandidate[] => {
     const item = rec(raw);
     if (typeof item.candidateId !== "string" || (item.state !== "pending" && item.state !== "promoted")) return [];
+    const diff = rec(item.diff);
     return [{
       candidateId: item.candidateId, name: String(item.name ?? ""), description: String(item.description ?? ""), body: String(item.body ?? ""),
       sources: Array.isArray(item.sources) ? item.sources.map(String) : [], state: item.state, createdAt: Number(item.createdAt ?? 0),
+      kind: item.kind === "revision" ? "revision" : "new", targetSkill: String(item.targetSkill ?? item.name ?? ""), reason: String(item.reason ?? ""),
+      diff: Array.isArray(diff.lines) ? {
+        added: Number(diff.added ?? 0), removed: Number(diff.removed ?? 0),
+        lines: diff.lines.flatMap((line: unknown) => { const l = rec(line); return (l.op === "+" || l.op === "-") ? [{ op: l.op as "+" | "-", text: String(l.text ?? "") }] : []; }),
+      } : null,
+      revertible: item.revertible === true,
     }];
   });
 }

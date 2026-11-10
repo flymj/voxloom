@@ -10,8 +10,14 @@ import { KnowledgeRetriever } from "../knowledge/retriever.ts";
 import type { WorkspaceStore } from "../workspaces/workspace-store.ts";
 import { isPastValidity } from "../knowledge/atomic-fact.ts";
 import { classifyPersonText } from "./person-admission.ts";
-import { skillMarkdown, skillTextHasSecret } from "./skill-candidates.ts";
+import {
+  diffSkillBodies, reviseSkillMarkdown, skillMarkdown, skillTextHasSecret, splitSkillMarkdown, SKILL_BODY_MAX, SKILL_CANDIDATES_PENDING_MAX, SKILL_REVISION_REASON_MAX,
+  type SkillLineDiff,
+} from "./skill-candidates.ts";
 import { SkillLibrary, SkillLibraryError } from "../skills/skill-library.ts";
+import { builtinSkillIndex } from "../skills/host-skills.ts";
+import { detectSkillAccess, skillLevelRank } from "../skills/skill-access.ts";
+import type { SkillCandidate } from "../knowledge/memory-lifecycle.ts";
 import { buildDreamReport, type DreamReport } from "../dream/dream-report.ts";
 import type { ManualDreamOutcome } from "../dream/dream-service.ts";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
@@ -105,7 +111,13 @@ export interface SkillCandidateView {
   candidateId: string; name: string; description: string; body: string;
   /** Short codes of the memory entries it was built from (entries that no longer exist are omitted). */
   sources: string[];
-  state: "pending" | "promoted" | "dismissed"; createdAt: number; promotedAt: number | null;
+  state: "pending" | "promoted"; createdAt: number; promotedAt: number | null;
+  /** C3: a 'revision' proposes a new body for the installed skill `targetSkill` (`name` equals it); `reason` is what the user corrected. */
+  kind: "new" | "revision"; targetSkill: string | null; reason: string | null;
+  /** Revisions: changed lines against the installed skill (pending) or against the version it replaced (adopted); null when unknown. */
+  diff: SkillLineDiff | null;
+  /** An adopted revision whose target still holds exactly this revision, so `revert_skill_revision` would succeed. */
+  revertible: boolean;
 }
 
 export const MEMORY_EXCERPT_CHARS = 200;
@@ -473,32 +485,51 @@ export class MemoryService {
     });
   }
 
-  /** P2-4: pending and adopted skill drafts of one personal (account, Agent) store, newest first. */
+  /** P2-4: pending and adopted skill drafts of one personal (account, Agent) store, newest first. Dismissed and reverted ones are gone. */
   skillCandidates(scope: { accountId: string; agentId: string }): { candidates: SkillCandidateView[] } {
     const store = this.open({ kind: "personal", ...scope });
+    const library = this.#skillLibrary?.(scope.accountId) ?? null;
     return this.#guard(() => {
       const memory = store.memory();
-      const candidates = memory.skillCandidates().filter(c => c.state !== "dismissed").sort((a, b) => b.createdAt - a.createdAt)
+      const candidates = memory.skillCandidates().filter((c): c is SkillCandidate & { state: "pending" | "promoted" } => c.state === "pending" || c.state === "promoted")
+        .sort((a, b) => b.createdAt - a.createdAt)
         .map((c): SkillCandidateView => ({
           candidateId: c.candidateId, name: c.name, description: c.description, body: c.body,
           sources: c.sourceIds.map(id => memory.get(id)).filter((e): e is MemoryEntry => e !== null && e.status !== "forgotten").map(e => e.shortCode),
           state: c.state, createdAt: c.createdAt, promotedAt: c.promotedAt,
+          kind: c.kind, targetSkill: c.targetSkill, reason: c.reason, ...this.#revisionView(library, c),
         }));
       return { candidates };
     });
+  }
+
+  #revisionView(library: SkillLibrary | null, c: SkillCandidate): { diff: SkillLineDiff | null; revertible: boolean } {
+    if (c.kind !== "revision" || c.targetSkill === null || library === null) return { diff: null, revertible: false };
+    try {
+      if (c.state === "promoted") {
+        const before = c.previousMarkdown === null ? null : splitSkillMarkdown(c.previousMarkdown);
+        const current = library.readMarkdown(c.targetSkill);
+        const expected = c.previousMarkdown === null ? null : reviseSkillMarkdown(c.previousMarkdown, c.body);
+        return { diff: before === null ? null : diffSkillBodies(before.body, c.body), revertible: current !== null && expected !== null && current === expected };
+      }
+      const current = library.readMarkdown(c.targetSkill);
+      const split = current === null ? null : splitSkillMarkdown(current);
+      return { diff: split === null ? null : diffSkillBodies(split.body, c.body), revertible: false };
+    } catch { return { diff: null, revertible: false }; }
   }
 
   /**
    * Installs a pending draft into the account's skill library as an uploaded package. It is NOT enabled on any Agent. The text is
    * secret-scanned again here (a draft is plain data in the store). A name that already exists in the library is `invalid_state`.
    */
-  promoteSkillCandidate(scope: { accountId: string; agentId: string }, candidateId: string): { name: string; digest: string; level: string } {
+  promoteSkillCandidate(scope: { accountId: string; agentId: string }, candidateId: string): { name: string; digest: string; level: string; kind: "new" | "revision" } {
     const store = this.open({ kind: "personal", ...scope });
     const library = this.#skillLibrary?.(scope.accountId) ?? null;
     if (library === null) throw new PersonalMemoryError("unavailable", "技能库暂时不可用。");
     return this.#guard(() => {
       const memory = store.memory();
       const draft = this.#pendingDraft(store, candidateId);
+      if (draft.kind === "revision") return this.#promoteRevision(store, library, scope.accountId, draft);
       const markdown = skillMarkdown(draft);
       if (skillTextHasSecret(markdown)) throw new PersonalMemoryError("secret_detected", "内容像是密钥或令牌，未保存。");
       const staging = join(library.root, ".staging", `memory-skill-${crypto.randomUUID()}`);
@@ -516,7 +547,7 @@ export class MemoryService {
         throw error;
       } finally { rmSync(staging, { recursive: true, force: true }); }
       memory.setSkillCandidateState(candidateId, "promoted", this.#now());
-      return { name: entry.name, digest: entry.digest, level: entry.level };
+      return { name: entry.name, digest: entry.digest, level: entry.level, kind: "new" as const };
     });
   }
 
@@ -529,12 +560,122 @@ export class MemoryService {
     });
   }
 
-  #pendingDraft(store: WorkspaceStore, candidateId: string): { name: string; description: string; body: string } {
+  #pendingDraft(store: WorkspaceStore, candidateId: string): SkillCandidate {
     if (typeof candidateId !== "string" || candidateId === "" || candidateId.length > 128) throw new PersonalMemoryError("invalid_arguments", "candidateId is invalid.");
     const draft = store.memory().skillCandidate(candidateId);
     if (draft === null) throw new PersonalMemoryError("not_found", "没有找到这份技能候选。");
     if (draft.state !== "pending") throw new PersonalMemoryError("invalid_state", "这份技能候选已经处理过。");
     return draft;
+  }
+
+  // ---- C3 skill revisions ------------------------------------------------------------------------------------------------------
+
+  /**
+   * REVISABLE means: the skill is installed in the caller's OWN account library (`SkillLibrary` of `prepareAccountTenant(accountId)`; every
+   * writer of that directory acts for the account, so whatever sits there the owner can already replace in the Console) and its name is not
+   * a built-in skill's. Platform, plugin and group-shared skills live in other roots and another account's skills in another account's
+   * root, so none of them is found here. Returns the installed SKILL.md.
+   */
+  #revisableMarkdown(library: SkillLibrary, skill: string): string {
+    if (builtinSkillIndex().some(item => item.name === skill)) throw new PersonalMemoryError("forbidden", "内置技能不能由对话修订。");
+    let markdown: string | null;
+    try { markdown = library.readMarkdown(skill); } catch { throw new PersonalMemoryError("unavailable", "技能库暂时不可用。"); }
+    if (markdown === null) throw new PersonalMemoryError("not_found", "你的技能库里没有这个技能，只能修订自己技能库里的技能。");
+    return markdown;
+  }
+
+  /** Builds and checks the revised SKILL.md: frontmatter of the current skill, size, secrets, a real change, and no higher access level. */
+  #revisedMarkdown(library: SkillLibrary, skill: string, current: string, body: string, reason: string): string {
+    if (Array.from(body).length > SKILL_BODY_MAX) throw new PersonalMemoryError("invalid_arguments", `修订内容太长（最多 ${SKILL_BODY_MAX} 字）。`);
+    const split = splitSkillMarkdown(current);
+    const revised = reviseSkillMarkdown(current, body);
+    if (split === null || revised === null) throw new PersonalMemoryError("invalid_arguments", "body 必须是不含 frontmatter 的 SKILL.md 正文。");
+    if (skillTextHasSecret(revised) || skillTextHasSecret(reason)) throw new PersonalMemoryError("secret_detected", "内容像是密钥或令牌，未保存。");
+    if (body.trim() === split.body.trim()) throw new PersonalMemoryError("invalid_state", "修订内容与技能现有内容相同。");
+    const detect = (text: string) => detectSkillAccess({ frontmatter: {}, body: text, referenceTexts: [], hasScriptsDir: false, execFiles: [] }).level;
+    const installed = library.list().find(item => item.name === skill);
+    const ceiling = Math.min(skillLevelRank(detect(split.body)), installed === undefined ? 0 : skillLevelRank(installed.access.detected.level));
+    if (skillLevelRank(detect(body)) > ceiling) throw new PersonalMemoryError("forbidden", "修订不能提高技能的访问级别（正文新增了写类或发送类工具的引用）。");
+    return revised;
+  }
+
+  /**
+   * C3: stores a pending revision draft of an installed skill; installs nothing. A new proposal replaces the pending one of the same skill.
+   * The host builds the frontmatter from the CURRENT skill, so a revision can neither rename the skill nor raise its access level.
+   */
+  proposeSkillRevision(scope: { accountId: string; agentId: string }, input: { skill: string; reason: string; body: string }):
+    { candidateId: string; skill: string; added: number; removed: number; replacedPending: boolean } {
+    const store = this.open({ kind: "personal", ...scope });
+    const library = this.#skillLibrary?.(scope.accountId) ?? null;
+    if (library === null) throw new PersonalMemoryError("unavailable", "技能库暂时不可用。");
+    const skill = typeof input.skill === "string" ? input.skill.trim() : "";
+    const reason = typeof input.reason === "string" ? Array.from(input.reason.replace(/\s+/gu, " ").trim()) : [];
+    if (skill === "" || skill.length > 128 || reason.length === 0 || reason.length > SKILL_REVISION_REASON_MAX || typeof input.body !== "string" || input.body.trim() === "") {
+      throw new PersonalMemoryError("invalid_arguments", `需要 skill、reason（最多 ${SKILL_REVISION_REASON_MAX} 字）和非空的 body。`);
+    }
+    return this.#guard(() => {
+      const memory = store.memory();
+      const current = this.#revisableMarkdown(library, skill);
+      const reasonText = reason.join("");
+      this.#revisedMarkdown(library, skill, current, input.body, reasonText);
+      const pending = memory.skillCandidates("pending");
+      const replaced = pending.filter(c => c.kind === "revision" && c.targetSkill === skill);
+      if (pending.length - replaced.length >= SKILL_CANDIDATES_PENDING_MAX) throw new PersonalMemoryError("invalid_state", "待处理的技能草稿已经太多，请先处理一部分。");
+      const description = library.list().find(item => item.name === skill)?.description ?? "";
+      const row = memory.addSkillRevision({ targetSkill: skill, description, body: input.body.trimEnd(), reason: reasonText, createdAt: this.#now() });
+      // The proposing run tells the user itself, so the draft counts as offered and the next run's offer block does not repeat it.
+      memory.markSkillCandidatesOffered([row.candidateId]);
+      const diff = diffSkillBodies(splitSkillMarkdown(current)!.body, row.body);
+      return { candidateId: row.candidateId, skill, added: diff.added, removed: diff.removed, replacedPending: replaced.length > 0 };
+    });
+  }
+
+  /** Adopts a pending revision: re-validates it, keeps the installed SKILL.md in `previous_markdown`, replaces the skill in the library. */
+  #promoteRevision(store: WorkspaceStore, library: SkillLibrary, accountId: string, draft: SkillCandidate): { name: string; digest: string; level: string; kind: "revision" } {
+    const skill = draft.targetSkill ?? "";
+    const current = this.#revisableMarkdown(library, skill);
+    const revised = this.#revisedMarkdown(library, skill, current, draft.body, draft.reason ?? "");
+    let entry;
+    try { entry = library.replaceMarkdown(skill, revised, { actor: accountId }); }
+    catch (error) {
+      if (error instanceof SkillLibraryError) throw new PersonalMemoryError("invalid_arguments", "这份修订不能作为技能安装。");
+      throw error;
+    }
+    store.memory().setSkillCandidateState(draft.candidateId, "promoted", this.#now(), current);
+    return { name: entry.name, digest: entry.digest, level: entry.level, kind: "revision" };
+  }
+
+  /**
+   * Puts the replaced SKILL.md back. Only for an adopted revision whose skill still holds exactly the revised text (nobody changed it
+   * since); otherwise `invalid_state` with the reason.
+   */
+  revertSkillRevision(scope: { accountId: string; agentId: string }, candidateId: string): { name: string; digest: string; level: string; state: "reverted" } {
+    const store = this.open({ kind: "personal", ...scope });
+    const library = this.#skillLibrary?.(scope.accountId) ?? null;
+    if (library === null) throw new PersonalMemoryError("unavailable", "技能库暂时不可用。");
+    return this.#guard(() => {
+      if (typeof candidateId !== "string" || candidateId === "" || candidateId.length > 128) throw new PersonalMemoryError("invalid_arguments", "candidateId is invalid.");
+      const memory = store.memory();
+      const draft = memory.skillCandidate(candidateId);
+      if (draft === null) throw new PersonalMemoryError("not_found", "没有找到这份技能候选。");
+      if (draft.kind !== "revision" || draft.state !== "promoted" || draft.targetSkill === null || draft.previousMarkdown === null) {
+        throw new PersonalMemoryError("invalid_state", "只有已采纳的技能修订可以回退。");
+      }
+      let current: string | null;
+      try { current = library.readMarkdown(draft.targetSkill); } catch { throw new PersonalMemoryError("unavailable", "技能库暂时不可用。"); }
+      if (current === null) throw new PersonalMemoryError("invalid_state", "这个技能已经不在技能库里，无法回退。");
+      if (current !== reviseSkillMarkdown(draft.previousMarkdown, draft.body)) {
+        throw new PersonalMemoryError("invalid_state", "这个技能在采纳修订之后又被改动过，为避免覆盖后来的改动，不能自动回退。");
+      }
+      let entry;
+      try { entry = library.replaceMarkdown(draft.targetSkill, draft.previousMarkdown, { actor: scope.accountId }); }
+      catch (error) {
+        if (error instanceof SkillLibraryError) throw new PersonalMemoryError("invalid_arguments", "上一版不能重新安装。");
+        throw error;
+      }
+      memory.setSkillCandidateState(candidateId, "reverted", this.#now());
+      return { name: entry.name, digest: entry.digest, level: entry.level, state: "reverted" as const };
+    });
   }
 
   #rotateAgentEpochs(accountId: string): void {
