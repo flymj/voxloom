@@ -18,6 +18,16 @@ export function staleScope(): DOMException {
 
 const messages = Object.freeze({
   platform_models_managed_by_provisions: "请在平台模型供给中管理该配置。",
+  shared_provider_managed_by_platform: "平台共享模型及供应商只能在平台供给中管理。",
+  model_id_invalid: "模型 ID 须以英文字母或数字开头，只能包含英文字母、数字、点、下划线、冒号和连字符，最多 128 个字符。",
+  model_provider_missing: "供应商已不存在，请重新选择供应商。",
+  model_upstream_invalid: "请填写上游模型名，最多 500 个字符。",
+  model_label_invalid: "显示名称最多 200 个字符。",
+  model_format_invalid: "请选择有效的模型 API 格式。",
+  model_capabilities_invalid: "模型最多可选 32 项能力，每项标识须为 1 至 64 个字符。",
+  model_catalog_unavailable: "暂时无法读取模型目录，本次未提交保存。请重新读取后重试。",
+  model_save_unconfirmed: "服务端未能确认保存结果。",
+  account_service_unavailable: "账号服务暂时不可用。",
   platform_models_pending: "模型配置尚未生效，请重新读取核对。",
   provider_discovery_failed: "无法读取上游模型列表，请检查地址、凭据及模型列表接口；现有模型未改变。",
   provider_discovery_empty: "上游未返回可识别的模型；现有模型未改变，可手动添加。",

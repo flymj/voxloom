@@ -3096,10 +3096,10 @@ async function routeRequest(
       return null;
     }
   };
-  const sharedModelProvider = async (modelId: string): Promise<string | null> => {
+  const sharedModelProvider = async (modelId: string, snapshot?: Record<string, unknown>): Promise<string | null> => {
     const shared = sharedProviderIds();
     if (shared !== null && shared.size === 0) return null;
-    const config = await admin.modelConfig();
+    const config = snapshot ?? await admin.modelConfig();
     const catalog = config.catalog;
     if (typeof catalog !== "object" || catalog === null) return null;
     const entry = (catalog as Record<string, unknown>)[modelId];
@@ -3204,25 +3204,51 @@ async function routeRequest(
     modelRoute[1] !== "providers" &&
     request.method === "PUT"
   ) {
-    const body = modelUpsertSchema.parse(await requestBody(request));
+    const parsed = modelUpsertSchema.safeParse(await requestBody(request));
+    if (!parsed.success) {
+      const fieldCodes: Record<string, string> = {
+        upstreamModel: "model_upstream_invalid", label: "model_label_invalid",
+        apiFormat: "model_format_invalid", capabilities: "model_capabilities_invalid",
+      };
+      const field = String(parsed.error.issues[0]?.path[0] ?? "");
+      const code = Object.hasOwn(fieldCodes, field) ? fieldCodes[field] : "invalid_request";
+      return jsonResponse(400, { code });
+    }
+    const body = parsed.data;
     const managed = sharedManaged(body.providerId);
     if (managed !== null) return jsonResponse(403, managed);
-    const modelId = decodeURIComponent(modelRoute[1]!);
-    const provider = await sharedModelProvider(modelId);
-    if (provider !== null) {
-      return jsonResponse(403, {
-        code: "shared_provider_managed_by_platform",
-        message: "This model comes from a platform-shared provider and cannot be edited here.",
-      });
+    let modelId: string;
+    try { modelId = decodeURIComponent(modelRoute[1]!).trim(); }
+    catch { return jsonResponse(400, { code: "model_id_invalid" }); }
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/u.test(modelId)) {
+      return jsonResponse(400, { code: "model_id_invalid" });
     }
-    return jsonResponse(200, await admin.upsertModel({
-      modelId,
-      providerId: body.providerId,
-      upstreamModel: body.upstreamModel,
-      label: body.label,
-      ...(body.apiFormat ? { apiFormat: body.apiFormat } : {}),
-      ...(body.capabilities ? { capabilities: body.capabilities } : {}),
-    }));
+    let config: Record<string, unknown>, provider: string | null;
+    try {
+      config = await admin.modelConfig();
+      provider = await sharedModelProvider(modelId, config);
+    } catch {
+      return jsonResponse(503, { code: "model_catalog_unavailable" });
+    }
+    if (provider !== null) return jsonResponse(403, { code: "shared_provider_managed_by_platform" });
+    if (!config.providers || typeof config.providers !== "object" || Array.isArray(config.providers)) {
+      return jsonResponse(503, { code: "model_catalog_unavailable" });
+    }
+    if (!Object.hasOwn(config.providers, body.providerId)) {
+      return jsonResponse(404, { code: "model_provider_missing" });
+    }
+    try {
+      return jsonResponse(200, await admin.upsertModel({
+        modelId,
+        providerId: body.providerId,
+        upstreamModel: body.upstreamModel,
+        label: body.label,
+        ...(body.apiFormat ? { apiFormat: body.apiFormat } : {}),
+        ...(body.capabilities ? { capabilities: body.capabilities } : {}),
+      }));
+    } catch {
+      return jsonResponse(503, { code: "model_save_unconfirmed" });
+    }
   }
   if (request.method === "GET" && path === "/api/admin/v1/qca/catalog") {
     return jsonResponse(200, await admin.qcaCatalog());
