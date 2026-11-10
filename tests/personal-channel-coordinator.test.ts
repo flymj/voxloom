@@ -1,5 +1,6 @@
 import { collectPublicConversation } from "../src/accounts/personal-tools/channel-public-context.ts";
 import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
+import { checkedDeliveryAnswer } from "./helpers/checked-delivery.ts";
 // C5: the channel coordinator against a REAL ledger and a REAL PersonalToolsService (in-process test runtime).
 import { decideChannelAdmission, decideWorkbenchAdmission, resolveWorkbenchSender, type ChannelAdmissionInput } from "../src/accounts/personal-tools/channel-admission.ts";
 import { afterEach, describe, expect, test } from "bun:test";
@@ -47,6 +48,8 @@ async function fixture(scripts: Record<string, Step> = {}, finals: Record<string
   const modelInputs: string[] = [];
   const gateway: llmGateway.ModelGateway = {
     async *astream(request) {
+      const delivery = checkedDeliveryAnswer(request.messages, request.tool_schemas);
+      if (delivery !== null) { yield* stop(delivery); return; }
       const base = join(paths.resourceWorkspacesDir, "personal");
       try { for (const dir of readdirSync(base)) mkdirSync(join(base, dir, "runtime-root"), { recursive: true }); } catch { /* none yet */ }
       const text = JSON.stringify(request.messages);

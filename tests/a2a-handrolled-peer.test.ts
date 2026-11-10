@@ -1,4 +1,5 @@
 import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
+import { checkedDeliveryAnswer } from "./helpers/checked-delivery.ts";
 // S4-C: interoperability without the SDK on the PEER side.
 //  (a) outbound: a hand-rolled A2A 1.0 server (raw JSON-RPC on Bun.serve, manual SSE) is a callable `a2a` target of a scripted local Agent;
 //  (b) inbound: a hand-rolled client (raw fetch + a tiny SSE parser) drives our A2aInboundServer.
@@ -176,6 +177,12 @@ async function outboundFixture(options: { remotes: CallableAgent[]; token?: () =
   const gateway: llmGateway.ModelGateway = {
     async *astream(request) {
       const results = request.messages.filter(m => m.role === "tool").map(m => String(m.content));
+      const delivery = checkedDeliveryAnswer(request.messages, request.tool_schemas);
+      if (delivery !== null) {
+        yield { kind: "model.content.delta", payload: { delta: delivery } };
+        yield { kind: "model.stop", payload: { reason: "stop" } };
+        return;
+      }
       if (!JSON.stringify(request.messages).includes(MARK)) { yield { kind: "model.content.delta", payload: { delta: "Done." } }; yield { kind: "model.stop", payload: { reason: "stop" } }; return; }
       last.results = results;
       const step = script.steps[results.length];
@@ -366,6 +373,12 @@ async function inboundFixture() {
   const gateway: llmGateway.ModelGateway = {
     async *astream(request) {
       const text = JSON.stringify(request.messages);
+      const delivery = checkedDeliveryAnswer(request.messages, request.tool_schemas);
+      if (delivery !== null) {
+        yield { kind: "model.content.delta", payload: { delta: delivery } };
+        yield { kind: "model.stop", payload: { reason: "stop" } };
+        return;
+      }
       const marker = /MARK-\d+/u.exec(text)?.[0];
       if (marker !== undefined) seenInput[marker] = text;
       if (marker === undefined) { yield { kind: "model.content.delta", payload: { delta: "Done." } }; yield { kind: "model.stop", payload: { reason: "stop" } }; return; }

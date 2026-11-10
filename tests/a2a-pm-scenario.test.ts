@@ -1,4 +1,5 @@
 import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
+import { checkedDeliveryAnswer } from "./helpers/checked-delivery.ts";
 // S4-C: the PM-driven hang diagnosis from the A2A collaboration design §1, entirely local and in-process.
 // Four Agents (PM, Diag, Collect, Report), real RuntimeHost + PersonalToolsService + control store + artifact store; only the model is scripted.
 // Each scripted model picks agent_call.* / agent_artifacts.* by name from request.tool_schemas, one step per tool result seen so far.
@@ -106,6 +107,12 @@ async function fixture(options: { scripts: Partial<Record<Name, Script>>; finals
   const gateway: llmGateway.ModelGateway = {
     async *astream(request) {
       const text = JSON.stringify(request.messages);
+      const delivery = checkedDeliveryAnswer(request.messages, request.tool_schemas);
+      if (delivery !== null) {
+        yield { kind: "model.content.delta", payload: { delta: delivery } };
+        yield { kind: "model.stop", payload: { reason: "stop" } };
+        return;
+      }
       const name = NAMES.find(n => text.includes(marker(n)));
       if (name === undefined) { yield { kind: "model.content.delta", payload: { delta: "Done." } }; yield { kind: "model.stop", payload: { reason: "stop" } }; return; }
       requests.set(name, [...(requests.get(name) ?? []), request]);

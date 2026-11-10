@@ -1,4 +1,5 @@
 import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
+import { checkedDeliveryAnswer } from "./helpers/checked-delivery.ts";
 // S4-F: agent_artifacts end to end (parent side) on the agent_call fixture. Real in-process RuntimeHost + PersonalToolsService + real control store; only the model is scripted.
 // The fake model picks the agent_call.* tool from request.tool_schemas, one scripted step per tool result seen so far.
 import { afterEach, expect, test } from "bun:test";
@@ -66,6 +67,12 @@ async function fixture() {
   const callable = { excluded: new Set<Name>() };
   const gateway: llmGateway.ModelGateway = {
     async *astream(request) {
+      const delivery = checkedDeliveryAnswer(request.messages, request.tool_schemas);
+      if (delivery !== null) {
+        yield { kind: "model.content.delta", payload: { delta: delivery } };
+        yield { kind: "model.stop", payload: { reason: "stop" } };
+        return;
+      }
       const text = JSON.stringify(request.messages);
       const name = NAMES.find(n => text.includes(marker(n)));
       if (name === undefined) {
