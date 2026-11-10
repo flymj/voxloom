@@ -1,4 +1,5 @@
 import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
+import { checkedDeliveryAnswer } from "./helpers/checked-delivery.ts";
 // S6: the reference team flow end to end (design section 12). Real RuntimeHost, PersonalToolsService, control store and a real git repo;
 // only the model is scripted, and the issue tracker / repository are stub host capability providers registered by this test.
 import { afterEach, expect, test } from "bun:test";
@@ -90,6 +91,8 @@ async function fixture() {
   let analystRuns = 0;
   const gateway: llmGateway.ModelGateway = {
     async *astream(request) {
+      const delivery = checkedDeliveryAnswer(request.messages, request.tool_schemas);
+      if (delivery !== null) { yield* text(delivery); return; }
       const haystack = JSON.stringify(request.messages);
       const name = NAMES.find(n => haystack.includes(marker(n)));
       if (name === undefined) { yield* text("Done."); return; }
