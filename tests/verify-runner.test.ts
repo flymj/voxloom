@@ -30,6 +30,23 @@ test("default verify runs the full test command then the existing release checks
   expect(readdirSync(f.logParent)).toEqual([]);
 });
 
+test.each([undefined, "2"])("explicit test timeout reaches every test process with shards=%j", async shards => {
+  const f = await fixture();
+  expect(await f.runVerify({ ...f.options, env: { ...f.options.env, VOXLOOM_VERIFY_TEST_TIMEOUT_MS: "30000", ...(shards ? { VOXLOOM_VERIFY_SHARDS: shards } : {}) }, spawn: command => {
+    f.calls.push([...command]); return { exited: Promise.resolve(0) };
+  } })).toBe(0);
+  const tests = f.calls.filter(command => command[1] === "test");
+  expect(tests).toHaveLength(shards ? 2 : 1);
+  for (const command of tests) expect(command.slice(1, 4)).toEqual(["test", "--timeout", "30000"]);
+  expect(f.calls.filter(command => command[1] === "run").map(command => command[2])).toEqual(["typecheck", "compile", "smoke:compiled", "compile:all"]);
+});
+
+test.each(["", "0", "4999", "300001", "30s", "30000.5", "030000"])("rejects invalid test timeout %j before spawning", async value => {
+  const f = await fixture(); let spawned = false;
+  await expect(f.runVerify({ ...f.options, env: { VOXLOOM_VERIFY_TEST_TIMEOUT_MS: value }, spawn: () => { spawned = true; return { exited: Promise.resolve(0) }; } })).rejects.toThrow("VOXLOOM_VERIFY_TEST_TIMEOUT_MS");
+  expect(spawned).toBe(false); expect(readdirSync(f.logParent)).toEqual([]);
+});
+
 test("native shards cover every index once, wait for every process and keep logs private before release checks", async () => {
   const f = await fixture(), finish: Array<(code: number) => void> = [];
   const verifying = f.runVerify({ ...f.options, env: { ...f.options.env, VOXLOOM_VERIFY_SHARDS: "3" }, spawn: (command, options) => {

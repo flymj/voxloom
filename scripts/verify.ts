@@ -23,6 +23,11 @@ export async function runVerify(options: VerifyOptions = {}): Promise<number> {
   const sourceEnv = options.env ?? process.env;
   const raw = sourceEnv.VOXLOOM_VERIFY_SHARDS;
   if (raw !== undefined && !/^[1-8]$/u.test(raw)) throw new Error("VOXLOOM_VERIFY_SHARDS must be an integer from 1 through 8");
+  const timeout = sourceEnv.VOXLOOM_VERIFY_TEST_TIMEOUT_MS;
+  if (timeout !== undefined && (!/^[1-9]\d{3,5}$/u.test(timeout) || Number(timeout) < 5000 || Number(timeout) > 300000)) {
+    throw new Error("VOXLOOM_VERIFY_TEST_TIMEOUT_MS must be an integer from 5000 through 300000");
+  }
+  const testArgs = ["test", ...(timeout === undefined ? [] : ["--timeout", timeout])];
   const execPath = options.execPath ?? process.execPath;
   const env = { ...sourceEnv, PATH: `${dirname(execPath)}${delimiter}${sourceEnv.PATH ?? ""}` };
   const cwd = options.cwd ?? resolve(import.meta.dir, "..");
@@ -36,7 +41,7 @@ export async function runVerify(options: VerifyOptions = {}): Promise<number> {
   };
 
   if (raw === undefined) {
-    const status = await run(["test"]);
+    const status = await run(testArgs);
     if (status !== 0) return status;
   } else {
     const count = Number(raw);
@@ -48,7 +53,7 @@ export async function runVerify(options: VerifyOptions = {}): Promise<number> {
       const file = join(directory, `shard-${index + 1}.log`);
       const fd = openSync(file, "wx", 0o600);
       let child: VerifyChild;
-      try { child = spawn([execPath, "test", `--shard=${index + 1}/${count}`], { cwd, env, stdout: fd, stderr: fd }); }
+      try { child = spawn([execPath, ...testArgs, `--shard=${index + 1}/${count}`], { cwd, env, stdout: fd, stderr: fd }); }
       finally { closeSync(fd); }
       const status = await child.exited;
       const summary = readFileSync(file, "utf8").split(/\r?\n/u)
