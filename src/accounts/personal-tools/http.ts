@@ -64,7 +64,7 @@ const FAILURES = {
   team_selection_required: [409, "该 Agent 协调多个团队，请选择一个团队运行。"],
   team_unavailable: [409, "所选团队当前不可用，请刷新后重试。"],
   twin_group_limit: [409, "当前身份的数字分身群数量已达上限。"],
-  twin_contract_unavailable: [503, "钉钉 DWS 版本不匹配：缺少数字分身所需的命令，请更新或重连 DWS 后重试。"],
+  twin_contract_unavailable: [503, "当前钉钉 DWS 未通过数字分身兼容检查，请联系管理员核对部署版本。"],
   twin_dws_not_connected: [409, "钉钉 DWS 未连接或身份已变化，请重新连接 DWS 后重试。"],
   twin_dws_not_ready: [503, "钉钉 DWS 命令尚未就绪，请稍后重试。"],
   twin_dws_busy: [409, "钉钉 DWS 正在处理其他操作，请稍后重试。"],

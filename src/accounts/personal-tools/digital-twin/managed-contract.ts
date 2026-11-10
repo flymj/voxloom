@@ -16,11 +16,16 @@ function cacheKey(selection: PluginResourceSelection, user: string, generation: 
 }
 
 type ContractIssue = "version" | "commands" | "schema";
+const supportedDwsBuilds = [
+  ["v1.0.62", "70323e1486e64b1ca823fa2bd9c48b9b07f88519"],
+  ["v1.0.67", "63a7c4906c7dee10750011ea309b9eb78abb7eb0"],
+] as const;
 /** Classify the pinned public contract. Version and schema are separate causes so callers can tell a stale binary from a changed surface. */
 function contractIssue(outputs: string[]): ContractIssue | null {
   try {
+    const version=/^Version:\s*(v\d+\.\d+\.\d+)\s*$/m.exec(outputs[0]!)?.[1];
     const commit=/^Commit:\s*([0-9a-f]{7,40})\s*$/m.exec(outputs[0]!)?.[1];
-    if (!/^Version:\s*v1\.0\.62\s*$/m.test(outputs[0]!) || !commit || !"70323e1486e64b1ca823fa2bd9c48b9b07f88519".startsWith(commit)) return "version";
+    if (!commit || !supportedDwsBuilds.some(([tag, revision]) => version === tag && revision.startsWith(commit))) return "version";
     if (!["event consume", "--flatten", "--group"].every(x => outputs[1]!.includes(x)) || !["event stop", "subscribe_id", "--yes"].every(x => outputs[2]!.includes(x))) return "commands";
     for (const [index,key,rule,required] of [[3,"user_im_message_receive_group","group",["group"]],[4,"user_im_message_receive_at","at",[]]] as const) {
       const data=JSON.parse(outputs[index]!); const fields=data?.schema?.properties;
@@ -40,7 +45,7 @@ function contractIssue(outputs: string[]): ContractIssue | null {
 }
 function accepts(outputs: string[]): boolean { return contractIssue(outputs) === null; }
 
-/** Fixed 70323e1 resolver: only exact subject rows and one distinct open ID. */
+/** Managed DWS resolver: only exact subject rows and one distinct open ID. */
 export function parseSelfOpenId(stdout:string,subject:string):string|null {
   try {
     if(Buffer.byteLength(stdout)>1_048_576 || !subject) return null;

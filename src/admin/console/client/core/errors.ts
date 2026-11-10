@@ -40,7 +40,7 @@ const messages = Object.freeze({
   revision_conflict: "内容已变化，请核对最新版本。",
   conflict: "内容已变化，请核对最新版本。",
   twin_group_limit: "当前身份最多选择 500 个群；请联系管理员检查群配置。",
-  twin_contract_unavailable: "钉钉 DWS 版本不匹配：缺少数字分身所需的命令，请更新或重连 DWS。",
+  twin_contract_unavailable: "当前钉钉 DWS 未通过数字分身兼容检查，请联系管理员核对部署版本。",
   twin_dws_not_connected: "钉钉 DWS 未连接或身份已变化，请先重新连接 DWS。",
   twin_dws_not_ready: "钉钉 DWS 命令尚未就绪，请稍后重试。",
   twin_dws_busy: "钉钉 DWS 正在处理其他操作，请稍后重试。",
