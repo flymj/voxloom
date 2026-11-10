@@ -33,6 +33,7 @@ export interface OrchestratorDeps {
   store: KbCreateStore;
   dataRoot: string;
   client: (accountId: string) => ManagedClient;
+  setDiscoverable?: ((accountId: string, kbId: string) => void | Promise<void>) | undefined;
   collector?: DingTalkCollector | null;
   now?: (() => number) | undefined;
   uuid?: (() => string) | undefined;
@@ -144,6 +145,13 @@ class Run {
     if (this.job.sourceKind === "dingtalk" && ctx.collected !== true) await this.collect();
     if (ctx.plan === undefined) this.plan();
     await this.ensureKb();
+    if (ctx.discoverable === true && ctx.offerApplied !== true) {
+      if (!this.deps.setDiscoverable || ctx.targetKbId !== undefined) throw new JobFailure("sharing_unavailable", "build");
+      try { await this.deps.setDiscoverable(this.job.accountId, ctx.kbId!); }
+      catch { throw new JobFailure("sharing_unavailable", "build"); }
+      ctx.offerApplied = true;
+      this.save();
+    }
     // An append whose documents all match what is already imported has nothing to revoke and nothing to rebuild.
     if (ctx.noChanges === true) { this.succeed(); return; }
     await this.planSupersedes();

@@ -15,6 +15,48 @@ const open: Fixture[] = [];
 afterEach(async () => { for (const f of open.splice(0)) await f.close(); });
 const make = (...args: Parameters<typeof fixture>) => { const f = fixture(...args); open.push(f); return f; };
 
+test("creation sharing opt-in is durable and applied only to the account's created KB before build", async () => {
+  const offered: Array<[string, string]> = [];
+  const f = make({ service: { setDiscoverable: (owner, kbId) => { offered.push([owner, kbId]); } } });
+  const job = f.service.create(f.accountId, { name: "可共享", discoverable: true, source: { kind: "upload", files: [{ relPath: "a.md", size: 0 }] } });
+  expect(f.service.internals.store.jobById(job.jobId)?.ctx.discoverable).toBe(true);
+  expect(offered).toEqual([]);
+  f.service.startJob(f.accountId, job.jobId);
+  const done = await f.waitFor(job.jobId);
+  expect(done.state).toBe("succeeded");
+  expect(offered).toEqual([[f.accountId, done.kbId]]);
+  expect(done.discoverable).toBe(true);
+  expect(f.service.internals.store.jobById(job.jobId)?.ctx.offerApplied).toBe(true);
+});
+
+test("creation does not offer private KBs or accept a non-boolean sharing flag", async () => {
+  const offered: string[] = [];
+  const f = make({ service: { setDiscoverable: (_owner, kbId) => { offered.push(kbId); } } });
+  const source = { kind: "upload", files: [{ relPath: "a.md", size: 0 }] };
+  expect(() => f.service.create(f.accountId, { name: "invalid", source, discoverable: "true" })).toThrow(ApiError);
+  const job = f.service.create(f.accountId, { name: "private", source });
+  f.service.startJob(f.accountId, job.jobId);
+  expect((await f.waitFor(job.jobId)).state).toBe("succeeded");
+  expect(offered).toEqual([]);
+  expect(() => f.service.create(f.accountId, { name: "append", source, targetKbId: "kb_" + "a".repeat(32), discoverable: true })).toThrow(ApiError);
+});
+
+test("failed discovery setup can be retried without re-uploading or creating a second knowledge base", async () => {
+  let fail = true;
+  const f = make({ service: { setDiscoverable: () => { if (fail) throw new Error("temporarily unavailable"); } } });
+  const job = f.service.create(f.accountId, { name: "recover", discoverable: true, source: { kind: "upload", files: [{ relPath: "a.md", size: 0 }] } });
+  f.service.startJob(f.accountId, job.jobId);
+  const failed = await f.waitFor(job.jobId);
+  expect(failed.error).toEqual({ code: "sharing_unavailable", phase: "build" });
+  expect(f.fake.builds.size).toBe(0);
+  fail = false;
+  f.service.retry(f.accountId, job.jobId);
+  const done = await f.waitFor(job.jobId);
+  expect(done.state).toBe("succeeded");
+  expect(done.kbId).toBe(failed.kbId);
+  expect(f.fake.kbs.size).toBe(1);
+});
+
 function userZip(): Buffer {
   const dir = mkdtempSync(join(tmpdir(), "kb-zip-"));
   try {

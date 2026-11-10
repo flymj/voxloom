@@ -38,6 +38,7 @@ const CREATE_ERRORS: Record<string, string> = {
 export function openCreateWizard(deps: WizardDeps): Wizard {
   const { ctx, target } = deps;
   let disposed = false, epoch = 0, tab: "dingtalk" | "upload" = "dingtalk", step = 0, creating = false;
+  let discoverable = false;
   let linkText = "", roots: PreviewRoot[] | null = null, excluded = new Set<string>(), previewing = false, previewError = "", loginHost: HTMLElement | null = null, loginPanel: PluginAuthPanel | null = null;
   let items: Item[] = [], addError = "";
   let name = target?.name ?? "", nameTouched = false, nameError = "", createError = "";
@@ -268,6 +269,8 @@ export function openCreateWizard(deps: WizardDeps): Wizard {
     const nameBox = input("kb-create-name", name); nameBox.maxLength = 100; nameBox.placeholder = "例如：产品 FAQ";
     nameBox.addEventListener("input", () => { name = nameBox.value; nameTouched = true; nameError = ""; });
     body.append(field("知识库名称", nameBox, "必填，100 字以内。"));
+    if (target === undefined) body.append(check("kb-create-discoverable", "愿意共享", discoverable, on => { discoverable = on; }),
+      note("允许管理员发现此知识库并选择共享给群；不会自动绑定到任何群，也不共享你的其他个人资料。"));
     if (nameError) { const e = el("p", "vk-fail", nameError); e.setAttribute("role", "alert"); body.append(e); }
     const box = el("section", "vk-agents"); box.append(el("h3", "", "创建后关联到 Agent（可选）"));
     if (agentsFailed) box.append(note("暂时读不到 Agent 列表；可以稍后在知识库详情里关联。"));
@@ -287,7 +290,7 @@ export function openCreateWizard(deps: WizardDeps): Wizard {
     const sendable = items.filter(i => i.problem === null);
     const source = tab === "dingtalk" ? { kind: "dingtalk", links: links(), excludeNodeIds: [...excluded] } : { kind: "upload", files: sendable.map(i => ({ relPath: i.relPath, size: i.size })) };
     try {
-      const job = parseJob(await ctx.request(JOBS, { method: "POST", body: { name: trimmed, source, agentIds: [...chosen], ...(target === undefined ? {} : { targetKbId: target.kbId }) } })); ok();
+      const job = parseJob(await ctx.request(JOBS, { method: "POST", body: { name: trimmed, source, agentIds: [...chosen], ...(target === undefined ? { discoverable } : { targetKbId: target.kbId }) } })); ok();
       creating = false;
       if (!job) { createError = "服务返回格式异常，请到列表里确认是否已创建。"; render(); return; }
       if (tab === "upload") for (const item of sendable) deps.picked.set(pickedKey(item.relPath, item.size), item);

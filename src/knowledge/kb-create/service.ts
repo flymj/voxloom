@@ -15,6 +15,8 @@ const bad = (code = "invalid_request", extra: Record<string, unknown> = {}, stat
 
 export interface KbCreateOptions {
   dataRoot: string;
+  /** Trusted host callback, after the managed API has established this account owns the KB. */
+  setDiscoverable?: (accountId: string, kbId: string) => void | Promise<void>;
   collector?: DingTalkCollector | null;
   managed?: ManagedClientOptions;
   client?: (accountId: string) => ManagedClient;
@@ -55,6 +57,7 @@ export class KbCreateService {
       const store = KbCreateStore.open(this.dbPath);
       const orchestrator = new Orchestrator({
         store, dataRoot: this.options.dataRoot, collector: this.options.collector ?? null, now: this.options.now,
+        setDiscoverable: this.options.setDiscoverable,
         client: this.options.client ?? (accountId => new ManagedClient(accountId, this.options.managed)),
         ...(this.options.pollMs === undefined ? {} : { pollMs: this.options.pollMs }),
         ...(this.options.stallMs === undefined ? {} : { stallMs: this.options.stallMs }),
@@ -121,10 +124,12 @@ export class KbCreateService {
     // Append mode: an existing knowledge base receives these documents instead of a freshly created one.
     const target = body.targetKbId;
     if (target !== undefined && (typeof target !== "string" || !/^kb_[0-9a-f]{32}$/u.test(target))) throw bad();
+    if (body.discoverable !== undefined && (typeof body.discoverable !== "boolean" || target !== undefined)) throw bad();
     const parts = this.ensure();
     const jobId = randomUUID();
     const t = this.now();
     const ctx: JobCtx = { kbCommand: randomUUID(), buildCommand: randomUUID(), batches: [], included: 0, omitted: [], skipped: [], ...(target === undefined ? {} : { targetKbId: target }) };
+    if (body.discoverable === true) ctx.discoverable = true;
 
     if (source.kind === "dingtalk") {
       const links = parseLinks(source.links);

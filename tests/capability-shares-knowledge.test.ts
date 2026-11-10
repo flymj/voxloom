@@ -314,3 +314,17 @@ test("QA lane resolution (briefs and answers) sees the lent KB only with the gro
   expect(await describeBoundKnowloomKbs(ctx, [ref])).toEqual([]);
   expect((await describeBoundKnowloomKbs(ctx, [ref], { installationId: f.group.installationId })).map((brief) => brief.ref)).toEqual([ref]);
 });
+
+test("deleting an owner KB narrows group grants with revision changes and preserves foreign grants", async () => {
+  const f = await fixture();
+  const own = await f.grant(f.group.installationId, ["kb1", "kb2"]);
+  const foreign = await f.grant(f.group.installationId, ["kb1"], f.stranger);
+  const before = f.registry.getInstallation(f.group.installationId)!;
+  await f.service.removeDeletedKb(f.owner, "kb1");
+  const after = f.registry.getInstallation(f.group.installationId)!;
+  expect(after.revision).toBeGreaterThan(before.revision);
+  expect(installationKnowledgeRefs(after.shareSource)).toEqual([`s:${own.share.shareId}/kb2`, `s:${foreign.share.shareId}/kb1`]);
+  const revision = after.revision;
+  await f.service.removeDeletedKb(f.owner, "kb1");
+  expect(f.registry.getInstallation(f.group.installationId)?.revision).toBe(revision);
+});

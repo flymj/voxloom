@@ -1840,3 +1840,13 @@ describe("registry", () => {
     expect(() => registry.deleteConnection(connection.connectionId, enabled.revision)).toThrow(/not found/u);
   });
 });
+
+test("deletion unbind uses CAS and records history while preserving other knowledge references", () => {
+  const registry = createRegistry();
+  const agent = registry.createAgent({ displayName: "Reader", modelId: "fixture:model", knowloomKbs: ["kb1", "kb2", "u:other/kb1"] });
+  expect(() => registry.detachDeletedKnowledge(agent.agentId, agent.revision + 1, "kb1")).toThrow(RevisionConflictError);
+  registry.detachDeletedKnowledge(agent.agentId, agent.revision, "kb1");
+  expect(registry.getAgent(agent.agentId)?.knowloomKbs).toEqual(["kb2", "u:other/kb1"]);
+  expect(registry.getAgent(agent.agentId)?.revision).toBe(agent.revision + 1);
+  expect(registry.agentRevisionHistory(agent.agentId, 5)[0]?.definition.knowloomKbs).toEqual(["kb2", "u:other/kb1"]);
+});

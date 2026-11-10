@@ -125,6 +125,22 @@ export class KnowledgeShareService {
     return view;
   }
 
+  /** A deleted self KB must disappear from every grant without revoking unrelated KBs. */
+  async removeDeletedKb(owner: string, kbId: string): Promise<void> {
+    const store = this.#registry.knowledgeShares();
+    for (const share of store.listByOwner(owner)) {
+      if (share.state !== "active") continue;
+      const remaining = share.kbIds.filter(id => id !== kbId);
+      if (remaining.length === 0) { await this.withdraw(owner, share.shareId); continue; }
+      // Narrow the resolving credential first; retain the old row until this
+      // succeeds so a cleanup retry still finds partially processed shares.
+      const credential = this.#credentials.getKnowledgeShare(share.shareId);
+      if (credential?.ownerAccountId === owner && JSON.stringify(credential.kbIds) !== JSON.stringify(remaining)) this.#credentials.putKnowledgeShare(share.shareId, { ...credential, kbIds: remaining });
+      store.removeKb(owner, share.shareId, kbId);
+    }
+    this.#registry.pruneInactiveKnowledgeEntries();
+  }
+
   /** Retries pending token deletions and withdraws shares whose owner was disabled. Safe to call on every tick. */
   reconcile(): Promise<void> {
     if (this.#reconciling !== null) return this.#reconciling;

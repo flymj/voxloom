@@ -302,3 +302,26 @@ test("control tools list and withdraw the principal's own shares", async () => {
   expect(payload(await executeControlTool("withdraw_knowledge_share", { shareId: share.shareId }, context({ userId: f.other, displayName: "o" }))).code).toBe("not_found");
   expect(payload(await executeControlTool("withdraw_knowledge_share", { shareId: share.shareId }, context(principal))).share.state).toBe("withdrawn");
 });
+
+test("deleted owner KB is removed from mixed shares without revoking other grants", async () => {
+  const f = await fixture();
+  const mixed = await f.service.create(f.owner, { kbIds: ["kb1", "kb2"], audience: platform });
+  const sole = await f.service.create(f.owner, { kbIds: ["kb1"], audience: platform });
+  const foreign = await f.service.create(f.other, { kbIds: ["kb1"], audience: platform });
+  await f.service.removeDeletedKb(f.owner, "kb1");
+  expect(f.registry.knowledgeShares().get(mixed.shareId)?.kbIds).toEqual(["kb2"]);
+  expect(f.credentials.getKnowledgeShare(mixed.shareId)?.kbIds).toEqual(["kb2"]);
+  expect(f.registry.knowledgeShares().get(sole.shareId)?.state).toBe("withdrawn");
+  expect(f.credentials.getKnowledgeShare(sole.shareId)).toBeNull();
+  expect(f.registry.knowledgeShares().get(foreign.shareId)?.state).toBe("active");
+  await f.service.removeDeletedKb(f.owner, "kb1");
+  expect(f.registry.knowledgeShares().get(mixed.shareId)?.kbIds).toEqual(["kb2"]);
+});
+
+test("deleted KB cleanup converges a partially narrowed grant credential on retry", async () => {
+  const f = await fixture();
+  const share = await f.service.create(f.owner, { kbIds: ["kb1", "kb2"], audience: platform });
+  f.registry.knowledgeShares().removeKb(f.owner, share.shareId, "kb1");
+  await f.service.removeDeletedKb(f.owner, "kb1");
+  expect(f.credentials.getKnowledgeShare(share.shareId)?.kbIds).toEqual(["kb2"]);
+});

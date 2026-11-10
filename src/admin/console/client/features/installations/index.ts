@@ -200,6 +200,7 @@ export function createInstallationsPage(ctx: FeatureContext): FeaturePage {
     if (!current()) return false;
     paintRows();
     if (!detail?.isDirty()) paintDetail();
+    else void detail.refresh();
     return true;
   }
   /** `?agent=` in the location hash narrows the list once per distinct hint. */
