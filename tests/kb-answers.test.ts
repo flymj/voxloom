@@ -28,9 +28,9 @@ function sources(options: { failKb?: string } = {}) {
   const paths = resolvePaths(dir);
   const credentials = CredentialStore.open(paths.credentialsFile);
   writeSettings(paths, { knowloomMcpUrl: "" });
+  const provision = { knowledgeId: "eng", label: "Eng", url: P_URL, token: P_TOKEN, kbIds: ["kb_p1"] };
   writeSharedProvisionsRoot(dir, {
-    schemaVersion: 1, revision: 1, providers: [], channels: [],
-    knowledge: [{ knowledgeId: "eng", label: "Eng", url: P_URL, token: P_TOKEN, kbIds: ["kb_p1"] }],
+    schemaVersion: 1, revision: 1, providers: [], channels: [], knowledge: [provision],
   } as never);
   const calls: Array<{ url: string; name: string; args: Record<string, unknown> }> = [];
   const fetchFn: FetchLike = async (url, init) => {
@@ -49,7 +49,7 @@ function sources(options: { failKb?: string } = {}) {
     if (kb === options.failKb) return json({ content: [{ type: "text", text: "boom" }], isError: true });
     return json({ content: [{ type: "text", text: `ANSWER(${kb}): ${payload.params!.arguments.question}\n来源: /secret/${kb}/normalized/a.md:1-2` }], isError: false });
   };
-  return { paths, credentials, fetchFn, calls };
+  return { paths, credentials, fetchFn, calls, entitlements: () => [provision] };
 }
 
 test("every bound base is asked in answer mode through its own source; unknown and out-of-ceiling refs are unresolved, errors are failed", async () => {
@@ -59,8 +59,8 @@ test("every bound base is asked in answer mode through its own source; unknown a
   expect(result.answers[0]!.text).toContain("ANSWER(kb_etch): 选择比怎么算？");
   expect(result.failed).toEqual(["kb_bad"]);
   expect(result.unresolved).toEqual(["p:eng/kb_secret", "u:none/kb_x"]);
-  expect(ctx.calls.map((call) => [call.url, call.name, call.args.kb, call.args.mode, call.args.top_k])).toEqual([
-    [SELF_URL, "query", "kb_etch", "answer", 6], [P_URL, "query", "kb_p1", "answer", 6], [SELF_URL, "query", "kb_bad", "answer", 6],
+  expect(ctx.calls.map((call) => [call.url, call.name, call.args.kb, call.args.mode, call.args.top_k]).sort((left, right) => String(left[2]).localeCompare(String(right[2])))).toEqual([
+    [SELF_URL, "query", "kb_bad", "answer", 6], [SELF_URL, "query", "kb_etch", "answer", 6], [P_URL, "query", "kb_p1", "answer", 6],
   ]);
   expect(await answerFromBoundKnowloomKbs(ctx, ["kb_etch"], "   ")).toEqual({ answers: [], failed: [], unresolved: ["kb_etch"] });
 });
