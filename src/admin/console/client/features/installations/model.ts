@@ -26,8 +26,8 @@ export interface ShareSourceModel {
   plugins: Array<{ pluginId: string; confirmedLevel: ShareLevel; requestedLevel?: ShareLevel }>;
   mcp: Array<{ serverId: string; tools: ShareSourceTool[] }>;
   confirmations: ShareSourceConfirmation[];
-  /** Knowledge bases of the source account asked for (no `shareId`: waiting for its owner) or already confirmed (read/search only). */
-  knowledge: Array<{ kbIds: string[]; shareId?: string; requestedAt: number; confirmedAt?: number }>;
+  /** Knowledge bases this group reads, one entry per grant (`accountId` = the owning account); read/search only, effective on save. */
+  knowledge: Array<{ accountId: string; kbIds: string[]; shareId: string; confirmedAt: number }>;
 }
 const level = (v: unknown): ShareLevel | null => v === "read" || v === "write" || v === "high" ? v : null;
 /** Tolerant read: anything malformed is dropped; null = nothing shared. */
@@ -53,8 +53,8 @@ export function parseShareSource(value: unknown): ShareSourceModel | null {
   });
   const knowledge = (Array.isArray(r.knowledge) ? r.knowledge : []).flatMap((k: Record<string, unknown>) => {
     const kbIds = Array.isArray(k?.kbIds) ? k.kbIds.filter((id): id is string => typeof id === "string") : [];
-    return k && kbIds.length > 0 && typeof k.requestedAt === "number"
-      ? [{ kbIds, requestedAt: k.requestedAt, ...(typeof k.shareId === "string" ? { shareId: k.shareId } : {}), ...(typeof k.confirmedAt === "number" ? { confirmedAt: k.confirmedAt } : {}) }] : [];
+    return k && kbIds.length > 0 && typeof k.accountId === "string" && k.accountId !== "" && typeof k.shareId === "string" && k.shareId !== "" && typeof k.confirmedAt === "number"
+      ? [{ accountId: k.accountId, kbIds, shareId: k.shareId, confirmedAt: k.confirmedAt }] : [];
   });
   return { accountId: r.accountId as string | null, plugins, mcp, confirmations, knowledge, ...(r.sharedOnly === true ? { sharedOnly: true } : {}) };
 }

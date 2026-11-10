@@ -43,11 +43,14 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
   /** serverId -> tool -> {level: judged, requested: chosen share level}. */
   const draft = new Map<string, Map<string, Draft>>();
   for (const m of saved?.mcp ?? []) draft.set(m.serverId, new Map(m.tools.map(t => [t.name, { level: t.level, requested: t.requestedLevel }] as const)));
-  /** K2: confirmed knowledge grants (shareId -> KBs; kept unless removed here) and the KB ids still being asked for (pending the source account). */
-  const savedConfirmedKb = (saved?.knowledge ?? []).filter(k => k.shareId !== undefined);
-  const confirmedKb = new Map<string, string[]>(savedConfirmedKb.map(k => [k.shareId!, k.kbIds] as const));
-  let pendingKb: string[] = (saved?.knowledge ?? []).filter(k => k.shareId === undefined).flatMap(k => k.kbIds);
-  const savedPendingKb = pendingKb.slice();
+  /**
+   * K2: knowledge grants, one per owning account — saved ones carry their `shareId`, drafts (no `shareId`) are granted on save. A group
+   * may read KBs of several accounts, so the grants never follow the plugin/MCP source account above.
+   */
+  interface KbGrant { accountId: string; kbIds: string[]; shareId?: string }
+  const grants: KbGrant[] = (saved?.knowledge ?? []).map(k => ({ accountId: k.accountId, kbIds: [...k.kbIds], shareId: k.shareId }));
+  /** The account whose offered KBs the picker lists. */
+  let kbAccount: string | null = saved?.accountId ?? null;
   const labels = new Map<string, string>();
   const section = el("div", "form-section"), head = el("div"), sourceBox = el("div"), pluginBox = el("div"), knowledgeBox = el("div"), tableBox = el("div"), adder = el("div"), review = el("div"), msg = status(), statusLine = el("p", "hint");
   section.dataset.section = "share-source";
@@ -60,16 +63,19 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
   const savedPlugin = (id: string): ShareLevel | null => { const p = saved?.plugins.find(x => x.pluginId === id); return p === undefined ? null : p.requestedLevel ?? p.confirmedLevel; };
   const rows = () => [...draft].flatMap(([id, map]) => [...map].map(([name, d]) => ({ id, name, ...d })));
   /** Anything newer or stronger than what is saved needs the acknowledgement. */
-  const newKb = () => pendingKb.filter(id => !savedPendingKb.includes(id));
+  const draftKb = () => grants.filter(g => g.shareId === undefined);
+  const newKb = () => draftKb().flatMap(g => g.kbIds.map(id => g.accountId + ":" + id));
   const expands = () => enabled && (saved === null || source !== saved.accountId || newKb().length > 0 || [...plugins].some(([id, lv]) => { const before = savedPlugin(id); return before === null || rank[lv] > rank[before]; })
     || rows().some(r => { const before = savedRequested(r.id, r.name); return before === null || rank[r.requested] > rank[before]; }));
   const raisesWrite = () => rows().some(r => { const before = savedRequested(r.id, r.name); return r.requested !== "read" && (before === null || rank[r.requested] > rank[before]); })
     || [...plugins].some(([id, lv]) => { const before = savedPlugin(id); return lv !== "read" && (before === null || rank[lv] > rank[before]); });
   const raisesHigh = () => rows().some(r => r.requested === "high" && savedRequested(r.id, r.name) !== "high") || [...plugins].some(([id, lv]) => lv === "high" && savedPlugin(id) !== "high");
-  const canon = () => JSON.stringify([enabled, enabled && sharedOnly, enabled ? source : null, [...plugins].sort(), rows().map(r => [r.id, r.name, r.requested]).sort(), enabled ? [...confirmedKb.keys()].sort() : [], enabled ? [...pendingKb].sort() : []]);
+  const canon = () => JSON.stringify([enabled, enabled && sharedOnly, enabled ? source : null, [...plugins].sort(), rows().map(r => [r.id, r.name, r.requested]).sort(),
+    enabled ? grants.map(g => [g.accountId, [...g.kbIds].sort(), g.shareId ?? ""]).sort() : []]);
   const savedCanon = () => JSON.stringify([saved !== null, saved?.sharedOnly === true, saved?.accountId ?? null, (saved?.plugins.map(p => [p.pluginId, p.requestedLevel ?? p.confirmedLevel] as const) ?? []).sort(),
-    (saved?.mcp.flatMap(m => m.tools.map(t => [m.serverId, t.name, t.requestedLevel])) ?? []).sort(), savedConfirmedKb.map(k => k.shareId!).sort(), [...savedPendingKb].sort()]);
-  const unavailablePending = () => enabled && pendingKb.some(id => !candidates?.find(c => c.accountId === source)?.knowledgeBases.some(k => k.kbId === id));
+    (saved?.mcp.flatMap(m => m.tools.map(t => [m.serverId, t.name, t.requestedLevel])) ?? []).sort(),
+    (saved?.knowledge ?? []).map(k => [k.accountId, [...k.kbIds].sort(), k.shareId]).sort()]);
+  const unavailablePending = () => enabled && draftKb().some(g => g.kbIds.some(id => !offeredKbs(g.accountId).some(k => k.kbId === id)));
   const dirty = () => canon() !== savedCanon();
   let saveButton: HTMLButtonElement, stopButton: HTMLButtonElement;
 
@@ -83,7 +89,7 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
     head.replaceChildren(check("share-source-enabled", "共享能力给本群", enabled, on => { if (busy || !o.writable()) return; enabled = on; preview = ""; ack = false; renderAll(); }));
     sourceBox.replaceChildren(); pluginBox.replaceChildren();
     sourceBox.hidden = pluginBox.hidden = !enabled;
-    knowledgeBox.replaceChildren(); knowledgeBox.hidden = !enabled || source === null;
+    knowledgeBox.replaceChildren(); knowledgeBox.hidden = !enabled;
     if (!enabled) return;
     const list = candidates ?? [];
     const choices: Array<[string, string]> = [["", "仅主机范围"]];
@@ -91,7 +97,7 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
     const pick = select("share-source-account", choices, source ?? "");
     pick.addEventListener("change", () => {
       if (busy || !o.writable()) return;
-      source = pick.value === "" ? null : pick.value; plugins.clear(); draft.clear(); confirmedKb.clear(); pendingKb = []; tools = null; servers = null; picked = ""; preview = ""; ack = false; renderAll();
+      source = pick.value === "" ? null : pick.value; kbAccount = source; plugins.clear(); draft.clear(); tools = null; servers = null; picked = ""; preview = ""; ack = false; renderAll();
     });
     sourceBox.append(field("共享来源", pick, "「仅主机范围」使用平台配置的 MCP 服务；选择账号则使用该账号自己的 MCP 服务与凭据，写操作需该账号本人确认。账号会在其 Console 看到这项共享，并可随时撤回。"));
     const sharedOnlyPick = check("share-source-shared-only", "群消息仅使用共享 MCP 能力", sharedOnly, on => {
@@ -118,31 +124,71 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
       }
     }
   }
-  /** K2: knowledge bases of the source account. Default none; only the account owner's own confirmation turns a request on. */
+  /**
+   * K2: knowledge bases the group reads, grouped by owning account (several accounts, several KBs each). Saving grants them at once: the
+   * server opens the share and its token, so nothing waits for the owner's confirmation. Read/search only, no MCP or credentials.
+   */
   function renderKnowledge() {
-    if (!enabled || source === null) return;
+    if (!enabled) return;
     knowledgeBox.append(el("h4", "", "知识库（只读检索）"));
-    for (const [shareId, kbIds] of confirmedKb) {
+    const accountName = (id: string) => candidates?.find(c => c.accountId === id)?.displayName ?? id;
+    const dropKb = (grant: KbGrant, kbId: string) => {
+      if (busy || !o.writable()) return;
+      grant.kbIds = grant.kbIds.filter(id => id !== kbId);
+      if (grant.kbIds.length === 0) grants.splice(grants.indexOf(grant), 1);
+      preview = ""; ack = false; renderAll();
+    };
+    for (const grant of grants.filter(g => g.shareId !== undefined)) {
+      for (const kbId of grant.kbIds) {
+        const row = el("div", "check-row");
+        row.dataset.knowledge = grant.shareId!;
+        row.append(el("span", "", accountName(grant.accountId) + " · " + kbId), el("span", "tag", "已生效"),
+          button("移除", () => dropKb(grant, kbId), "button small"));
+        knowledgeBox.append(row);
+      }
+    }
+    knowledgeBox.append(note("可添加多个来源帐号的知识库，每个帐号可选多份。保存后立即生效（只读检索），无需来源帐号确认；不含 MCP 或凭据。"));
+    const list = candidates ?? [];
+    const choices: Array<[string, string]> = list.map(c => [c.accountId, c.displayName] as [string, string]);
+    const picked = kbAccount !== null && list.some(c => c.accountId === kbAccount) ? kbAccount : (list[0]?.accountId ?? null);
+    if (choices.length > 0) {
+      const pick = select("share-source-kb-account", [["", "选择来源帐号…"], ...choices], picked ?? "");
+      pick.addEventListener("change", () => {
+        if (busy || !o.writable()) return; kbAccount = pick.value === "" ? null : pick.value; preview = ""; ack = false; renderAll();
+      });
+      knowledgeBox.append(field("添加知识库", pick, "每次选择一位来源帐号，勾选其知识库后保存即生效；需要多个帐号时重复添加。"));
+    }
+    const available = picked === null ? [] : offeredKbs(picked);
+    for (const grant of draftKb().filter(g => g.accountId === picked)) {
       const row = el("div", "check-row");
-      row.dataset.knowledge = shareId;
-      row.append(el("span", "", kbIds.join("、")), el("span", "tag", "已由来源帐号确认"),
-        button("移除", () => { if (busy || !o.writable()) return; confirmedKb.delete(shareId); preview = ""; ack = false; renderAll(); }, "button small"));
+      row.dataset.knowledgePending = grant.kbIds.join(",");
+      row.append(el("span", "", accountName(grant.accountId) + " · " + grant.kbIds.join("、")), el("span", "hint", "保存后立即生效"),
+        button("取消", () => { if (busy || !o.writable()) return; grants.splice(grants.indexOf(grant), 1); preview = ""; ack = false; renderAll(); }, "button small"));
       knowledgeBox.append(row);
     }
-    const available = candidates?.find(c => c.accountId === source)?.knowledgeBases ?? [];
-    knowledgeBox.append(note("默认不共享知识库。勾选仅申请只读检索，仍需来源帐号逐群确认；不含 MCP 或凭据。"));
-    if (!available.length) knowledgeBox.append(note(candidates === null ? "正在读取愿意共享的知识库…" : "该来源当前没有愿意共享的知识库，或暂时无法读取。"));
-    const knowledgeSource = source;
-    for (const kb of available) { const row = check("share-source-kb-" + kb.kbId, kb.name + "（" + kb.kbId + "）", pendingKb.includes(kb.kbId), on => {
-      if (!alive() || busy || !o.writable() || source !== knowledgeSource || !row.isConnected) return;
-      pendingKb = on ? [...new Set([...pendingKb, kb.kbId])] : pendingKb.filter(id => id !== kb.kbId); preview = ""; ack = false; renderAll();
-    }); knowledgeBox.append(row); }
-    for (const id of pendingKb) {
-      const offered = available.some(k => k.kbId === id), row = el("div", "check-row"); row.dataset.knowledgePending = id;
-      row.append(el("span", "", id), el("span", "hint", offered ? "待来源帐号确认" : "不再接受申请，请移除后保存"), button("移除申请", () => {
-        if (!alive() || busy || !o.writable() || source !== knowledgeSource || !row.isConnected) return; pendingKb = pendingKb.filter(k => k !== id); preview = ""; ack = false; renderAll();
-      }, "button small")); knowledgeBox.append(row);
+    if (picked === null) knowledgeBox.append(note(candidates === null ? "正在读取愿意共享的知识库…" : "选择来源帐号后即可添加其知识库。"));
+    else if (available.length === 0) knowledgeBox.append(note(candidates === null ? "正在读取愿意共享的知识库…" : "该帐号当前没有愿意共享的知识库，或暂时无法读取。"));
+    for (const kb of available) {
+      const grant = grants.find(g => g.accountId === picked && g.kbIds.includes(kb.kbId));
+      const row = check("share-source-kb-" + picked + "-" + kb.kbId, kb.name + "（" + kb.kbId + "）", grant !== undefined, on => {
+        if (!alive() || busy || !o.writable() || !row.isConnected) return;
+        if (on) {
+          const draftGrant = grants.find(g => g.accountId === picked && g.shareId === undefined);
+          if (draftGrant === undefined) grants.push({ accountId: picked!, kbIds: [kb.kbId] });
+          else if (!draftGrant.kbIds.includes(kb.kbId)) draftGrant.kbIds.push(kb.kbId);
+        } else {
+          const target = grants.find(g => g.accountId === picked && g.kbIds.includes(kb.kbId));
+          if (target !== undefined) dropKb(target, kb.kbId);
+          return;
+        }
+        preview = ""; ack = false; renderAll();
+      });
+      knowledgeBox.append(row);
     }
+  }
+  /** The KBs an account currently offers this platform (empty while its list is unknown). */
+  function offeredKbs(accountId: string): Array<{ kbId: string; name: string }> {
+    return candidates?.find(c => c.accountId === accountId)?.knowledgeBases ?? [];
   }
   /** The level a plugin is shared at: the ceiling for every action of it (read-only, writes, high-risk). Same confirmation flow as MCP tools. */
   function pluginLevel(id: string): HTMLSelectElement {
@@ -207,7 +253,7 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
     const lines = [
       source === null ? "本群成员 @机器人 时可以使用平台配置的所选 MCP 工具。" : `本群成员 @机器人 时可以使用「${candidates?.find(c => c.accountId === source)?.displayName ?? source}」的所选能力；结果公开在本群。`,
       ...(plugins.size > 0 ? ["成员本人没有连接所选插件时，其只读操作经「来源帐号」的连接执行；写操作默认只用成员本人的身份。"] : []),
-      ...(newKb().length > 0 ? [`向「${candidates?.find(c => c.accountId === source)?.displayName ?? source}」申请知识库 ${newKb().join("、")}：只读检索，需该帐号本人在「共享能力」页确认后才生效。`] : []),
+      ...(draftKb().length > 0 ? [`新增知识库（只读检索，保存后立即生效，无需来源帐号确认）：${draftKb().map(g => `「${candidates?.find(c => c.accountId === g.accountId)?.displayName ?? g.accountId}」${g.kbIds.join("、")}`).join("；")}。`] : []),
       ...(raisesWrite() ? [SHARE_WRITE_WORDING + "。" + (source === null ? "" : "这些写操作在来源帐号本人确认之前仍为只读。")] : []),
     ];
     review.append(el("pre", "hint", preview || lines.join("\n")));
@@ -298,10 +344,10 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
     ...(sharedOnly ? { sharedOnly: true } : {}),
     plugins: [...plugins].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([pluginId, requestedLevel]) => ({ pluginId, requestedLevel })),
     mcp: [...draft].map(([serverId, map]) => ({ serverId, tools: [...map].map(([name, d]) => ({ name, requestedLevel: d.requested })).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0) })),
-    // Confirmed grants are echoed by shareId (leaving one out removes it); the typed ids are a new request.
+    // A saved grant is echoed by shareId (leaving one out removes it); a draft names its owning account and is granted on save.
     // Omitted while the group has none and never had any, so older servers and saved bodies stay unchanged.
-    ...(confirmedKb.size > 0 || pendingKb.length > 0 || (saved?.knowledge.length ?? 0) > 0
-      ? { knowledge: [...[...confirmedKb].map(([shareId, kbIds]) => ({ shareId, kbIds })), ...(pendingKb.length > 0 ? [{ kbIds: pendingKb }] : [])] } : {}),
+    ...(grants.length > 0 || (saved?.knowledge.length ?? 0) > 0
+      ? { knowledge: grants.map(g => g.shareId === undefined ? { accountId: g.accountId, kbIds: [...g.kbIds] } : { accountId: g.accountId, shareId: g.shareId, kbIds: [...g.kbIds] }) } : {}),
   } : null;
   const receipt = (value: unknown) => {
     const r = value as Record<string, unknown>;
@@ -321,7 +367,7 @@ export function createShareSourceSection(o: ShareSourceSectionOptions): HTMLElem
       if (e?.status === 409 && e.code === "confirmation_required" && typeof e.extra?.preview === "string") {
         preview = e.extra.preview; ack = false; msg.textContent = "保存前需要确认群共享的影响。";
       } else if (e?.code === "revision_conflict" || e?.code === "conflict") msg.textContent = "内容已变化，请关闭后重新读取最新版本再修改。";
-      else if (e?.code === "group_share_knowledge_unavailable") msg.textContent = "所选知识库已不再接受申请或暂时无法读取，请重新读取共享目录后选择。";
+      else if (e?.code === "group_share_knowledge_unavailable") msg.textContent = "所选知识库已不再由该帐号提供或暂时无法读取，请重新读取共享目录后选择。";
       else fail(error, "保存失败，请重新读取后重试。");
     } finally { busy = false; if (alive()) renderAll(); }
   }

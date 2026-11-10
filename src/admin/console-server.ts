@@ -772,6 +772,8 @@ export async function startAdminConsole(options: {
   const agentAssistant = options.agentAssistant === null ? null : options.agentAssistant ?? new RuntimeAgentAssistantPort({
     completePrompt: async (input) => await (await ensureRuntime()).completePrompt(input),
   });
+  // K1/K2: the knowledge-share service is built below (it needs this registry's root paths), so the sharing port reaches it by reference.
+  const knowledgeSharesRef: { current: KnowledgeShareService | null } = { current: null };
   const admin = new AdminService({
     registry,
     workspaces,
@@ -800,6 +802,14 @@ export async function startAdminConsole(options: {
           && kbIds.every(kbId => registry.knowledgeOffers().isDiscoverable(id, kbId)),
         listCandidates: () => registry.accounts().listUsers().filter((user) => user.enabled).map((user) => ({ accountId: user.userId, displayName: user.displayName })),
         mcpServers: (id: string) => mcpMount.list(id).map(({ serverId, label }) => ({ serverId, label })),
+        // K2: an operator knowledge grant takes effect at once: the installation-audience share and its token are created here.
+        openKnowledgeShare: async ({ ownerAccountId, installationId, kbIds, label }) => {
+          const service = knowledgeSharesRef.current;
+          if (service === null) throw new Error("knowledge shares unavailable");
+          const share = await service.create(ownerAccountId, { kbIds: [...kbIds], audience: { kind: "installation", installationId }, label });
+          return { shareId: share.shareId, confirmedAt: share.createdAt };
+        },
+        revokeKnowledgeShare: async (ownerAccountId, shareId) => { await knowledgeSharesRef.current?.withdraw(ownerAccountId, shareId); },
       },
     }),
     runtimeConfig,
@@ -918,6 +928,7 @@ export async function startAdminConsole(options: {
       revoke: (accountId, principal) => revokeKnowLoomTenantToken(accountId, principal),
     },
   });
+  knowledgeSharesRef.current = knowledgeShares;
   // E1: Agent export to the operator (root only). Owner-selected KBs become a platform-audience KnowledgeShare.
   const agentExports = options.accountWorker === true || knowledgeShares === null ? null : new AgentExportService({
     registry, paths: options.paths, knowledgeShares, admin, credentials,

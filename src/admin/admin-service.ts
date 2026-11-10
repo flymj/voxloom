@@ -28,7 +28,7 @@ import {
   type Provider,
   type ShareLevel,
 } from "../domain.ts";
-import { pendingShareItems, type PendingShareItem } from "../share-source.ts";
+import { pendingShareItems, shareKnowledgeOf, type PendingShareItem } from "../share-source.ts";
 import type { ShareNotice } from "../accounts/share-notice.ts";
 import { PLATFORM_OWNER_ACCOUNT_ID } from "../accounts/personal-tools/channel-ledger.ts";
 import {
@@ -337,6 +337,13 @@ export interface GroupSharingPort {
   knowledgeBases?(accountId: string): Promise<{ kbId: string; name: string }[]>;
   /** Synchronous authoritative consent fence, checked without an await before the write. */
   knowledgeRequestAllowed?(accountId: string, kbIds: readonly string[]): boolean;
+  /**
+   * K2: opens the installation-audience KnowledgeShare that makes a knowledge grant effective at once (the operator grants it; no
+   * second confirmation). Absent when knowledge sharing is not available in this process.
+   */
+  openKnowledgeShare?(input: { ownerAccountId: string; installationId: string; kbIds: readonly string[]; label: string }): Promise<{ shareId: string; confirmedAt: number }>;
+  /** Withdraws a share opened by a write that then failed, so a retry does not stack tokens. */
+  revokeKnowledgeShare?(ownerAccountId: string, shareId: string): Promise<void>;
   /** MCP servers configured in the account's tenant scope (no URL, header or token). */
   mcpServers(accountId: string): { serverId: string; label: string }[];
 }
@@ -2227,87 +2234,149 @@ export class AdminService {
     if (!Array.isArray(mcpRaw)) throw new SharedMcpError("group_share_invalid", "mcp must be an array.");
     if (body.sharedOnly === true && plugins.length > 0) throw new SharedMcpError("group_share_invalid", "Shared-only groups use MCP tools, not personal plugins.");
     const mode = body.sharedOnly === true ? "mcp_shared_only" : plugins.length > 0 ? "account" : "mcp";
-    const knowledge = await this.#planKnowledgeRequest(installation, accountId, body.knowledge);
-    const plan = await this.#planGroupSharing(installation, mode, { sourceAccountId: accountId, pluginIds: plugins.map((plugin) => plugin.pluginId), acknowledged });
-    const servers = (mcpRaw as unknown[]).map((item) => {
-      const entry = item as { serverId?: unknown; tools?: unknown } | null;
-      const tools = Array.isArray(entry?.tools) ? entry!.tools as unknown[] : [];
-      return {
-        serverId: entry?.serverId,
-        tools: tools.map((tool) => {
-          if (typeof tool === "string") return tool;
-          const t = tool as { name?: unknown; requestedLevel?: unknown; access?: unknown };
-          return { name: t.name, access: t.requestedLevel ?? t.access ?? "read" };
-        }),
+    const opened: Array<{ accountId: string; shareId: string; kbIds: string[] }> = [];
+    try {
+      const knowledge = await this.#planKnowledgeGrants(installation, accountId, body.knowledge, opened);
+      const plan = await this.#planGroupSharing(installation, mode, { sourceAccountId: accountId, pluginIds: plugins.map((plugin) => plugin.pluginId), acknowledged });
+      const servers = (mcpRaw as unknown[]).map((item) => {
+        const entry = item as { serverId?: unknown; tools?: unknown } | null;
+        const tools = Array.isArray(entry?.tools) ? entry!.tools as unknown[] : [];
+        return {
+          serverId: entry?.serverId,
+          tools: tools.map((tool) => {
+            if (typeof tool === "string") return tool;
+            const t = tool as { name?: unknown; requestedLevel?: unknown; access?: unknown };
+            return { name: t.name, access: t.requestedLevel ?? t.access ?? "read" };
+          }),
+        };
+      });
+      const sameSource = installation.shareSourceAccountId === plan.sourceAccountId && installation.groupShareMode !== "none";
+      const mcp = servers.length === 0 ? [] : await this.#planSharedMcp(installation, plan.sourceAccountId, servers, acknowledged, sameSource ? requestedMcpOf(installation.shareSource) : []);
+      const next: InstallationShareSource = {
+        accountId: plan.sourceAccountId,
+        ...(body.sharedOnly === true ? { sharedOnly: true as const } : {}),
+        plugins: plugins.map((plugin) => ({ pluginId: plugin.pluginId, confirmedLevel: "read" as ShareLevel, requestedLevel: plugin.requestedLevel })),
+        mcp: mcp.map((entry) => ({
+          serverId: entry.serverId, fingerprint: entry.fingerprint, confirmedAt: entry.confirmedAt,
+          tools: entry.tools.map((tool) => ({ name: tool.name, level: tool.level, requestedLevel: tool.access, confirmedLevel: "read" as ShareLevel })),
+        })),
+        confirmations: [],
+        ...(knowledge.length > 0 ? { knowledge } : {}),
       };
-    });
-    const sameSource = installation.shareSourceAccountId === plan.sourceAccountId && installation.groupShareMode !== "none";
-    const mcp = servers.length === 0 ? [] : await this.#planSharedMcp(installation, plan.sourceAccountId, servers, acknowledged, sameSource ? requestedMcpOf(installation.shareSource) : []);
-    const next: InstallationShareSource = {
-      accountId: plan.sourceAccountId,
-      ...(body.sharedOnly === true ? { sharedOnly: true as const } : {}),
-      plugins: plugins.map((plugin) => ({ pluginId: plugin.pluginId, confirmedLevel: "read" as ShareLevel, requestedLevel: plugin.requestedLevel })),
-      mcp: mcp.map((entry) => ({
-        serverId: entry.serverId, fingerprint: entry.fingerprint, confirmedAt: entry.confirmedAt,
-        tools: entry.tools.map((tool) => ({ name: tool.name, level: tool.level, requestedLevel: tool.access, confirmedLevel: "read" as ShareLevel })),
-      })),
-      confirmations: [],
-      ...(knowledge.length > 0 ? { knowledge } : {}),
-    };
-    return this.#notifyPending(installation, revisionChecked(
-      () => {
-        const pendingKbIds = knowledge.filter((entry) => entry.shareId === undefined).flatMap((entry) => entry.kbIds);
-        if (pendingKbIds.length > 0 && (plan.sourceAccountId === null
-          || this.#groupSharing?.accountEnabled(plan.sourceAccountId) !== true
-          || this.#groupSharing.knowledgeRequestAllowed?.(plan.sourceAccountId, pendingKbIds) !== true)) {
-          throw new SharedMcpError("group_share_knowledge_unavailable", "The requested knowledge bases are not currently offered by this account.");
-        }
-        return this.#registry.setInstallationShareSource(installationId, next, input.expectedRevision, options);
-      },
-      () => this.installation(installationId).revision,
-    ));
+      return this.#notifyPending(installation, revisionChecked(
+        () => {
+          // The shares exist now, but consent is still synchronous and final: an offer withdrawn during planning stops the commit.
+          for (const grant of opened) {
+            if (this.#groupSharing?.knowledgeRequestAllowed?.(grant.accountId, grant.kbIds) === false) {
+              throw new SharedMcpError("group_share_knowledge_unavailable", "The requested knowledge bases are not currently offered by this account.");
+            }
+          }
+          return this.#registry.setInstallationShareSource(installationId, next, input.expectedRevision, options);
+        },
+        () => this.installation(installationId).revision,
+      ));
+    } catch (error) {
+      // The shares this write opened are referenced by nobody: withdraw them before the error surfaces.
+      for (const share of opened) await this.#closeKnowledgeShare(share);
+      throw error;
+    }
   }
 
   /**
-   * K2: the knowledge part of a share-source write. `undefined` keeps confirmed entries and revalidates pending entries. Each entry is either a
-   * bare-id request (`{kbIds}`, pending until the KB owner confirms) or a confirmed entry echoed by `shareId` (the writer keeps it only if
-   * it is already stored; leaving it out removes it, and its share is withdrawn on the next reconcile). A KB is never shared here.
+   * K2: the knowledge part of a share-source write. `undefined` keeps the stored grants. Each entry is either a stored grant echoed by
+   * `shareId` (leaving it out removes it, and its share is withdrawn on the next reconcile) or a new grant naming its owning `accountId`
+   * (default: the share source) plus bare KB ids — it takes effect at once, because the installation-audience KnowledgeShare carrying its
+   * token is opened here. `opened` collects those shares so a failed write can withdraw them again.
    */
-  async #planKnowledgeRequest(installation: ConversationInstallation, accountId: string | null, raw: unknown): Promise<InstallationSharedKnowledge[]> {
-    const current = installation.shareSource?.accountId === accountId ? (installation.shareSource?.knowledge ?? []) : [];
-    if (raw === undefined) raw = current.map((entry) => ({ ...entry, kbIds: [...entry.kbIds] }));
+  async #planKnowledgeGrants(
+    installation: ConversationInstallation,
+    defaultAccountId: string | null,
+    raw: unknown,
+    opened: Array<{ accountId: string; shareId: string; kbIds: string[] }>,
+  ): Promise<InstallationSharedKnowledge[]> {
+    const stored = shareKnowledgeOf(installation.shareSource);
+    if (raw === undefined) return stored.map((entry) => ({ ...entry, kbIds: [...entry.kbIds] }));
     if (!Array.isArray(raw)) throw new SharedMcpError("group_share_invalid", "knowledge must be an array.");
-    if (raw.length > 0 && accountId === null) throw new SharedMcpError("group_share_invalid", "Knowledge can only be requested from an account.");
-    const entries: InstallationSharedKnowledge[] = [];
+    const grants: InstallationSharedKnowledge[] = [];
+    // One grant per owning account: a body naming the same account twice still opens a single share.
+    const requests: Array<{ accountId: string; kbIds: string[] }> = [];
     for (const item of raw as unknown[]) {
-      const entry = (Array.isArray(item) ? { kbIds: item } : item) as { kbIds?: unknown; shareId?: unknown } | null;
+      const entry = (Array.isArray(item) ? { kbIds: item } : item) as { accountId?: unknown; kbIds?: unknown; shareId?: unknown } | null;
       if (typeof entry?.shareId === "string") {
-        const old = current.find((candidate) => candidate.shareId === entry.shareId);
-        if (old !== undefined) entries.push({ ...old, kbIds: [...old.kbIds] });
+        const old = stored.find((candidate) => candidate.shareId === entry.shareId);
+        if (old === undefined || grants.some((grant) => grant.shareId === old.shareId)) continue;
+        // A saved grant may be narrowed to a subset of its KBs (the share stays open); an empty subset removes the grant outright.
+        const kept = Array.isArray(entry.kbIds)
+          ? [...new Set((entry.kbIds as unknown[]).filter(isBareKbId).filter((kbId) => old.kbIds.includes(kbId)))]
+          : [...old.kbIds];
+        if (kept.length > 0) {
+          await this.#assertKnowledgeOffered(old.accountId, kept);
+          grants.push({ ...old, kbIds: kept });
+        }
         continue;
       }
       if (!Array.isArray(entry?.kbIds) || entry!.kbIds.length === 0 || entry!.kbIds.length > 64 || !entry!.kbIds.every(isBareKbId)) {
         throw new SharedMcpError("group_share_invalid", "knowledge entries need 1 to 64 knowledge base ids.");
       }
-      entries.push({ kbIds: [...new Set(entry!.kbIds as string[])], requestedAt: Date.now() });
+      const owner = typeof entry?.accountId === "string" && entry.accountId !== "" ? entry.accountId : defaultAccountId;
+      if (owner === null) throw new SharedMcpError("group_share_invalid", "Knowledge can only be shared from an account.");
+      const kbIds = [...new Set(entry!.kbIds as string[])];
+      const existing = requests.find((request) => request.accountId === owner);
+      if (existing === undefined) requests.push({ accountId: owner, kbIds });
+      else for (const kbId of kbIds) if (!existing.kbIds.includes(kbId)) existing.kbIds.push(kbId);
     }
-    if (entries.some((entry) => entry.shareId === undefined)) {
-      let offered: { kbId: string; name: string }[] = [];
-      try {
-        if (accountId === null || this.#groupSharing?.accountEnabled(accountId) !== true || this.#groupSharing.knowledgeBases === undefined) throw new Error("unavailable");
-        offered = await this.#groupSharing.knowledgeBases(accountId);
-      } catch { throw new SharedMcpError("group_share_knowledge_unavailable", "The requested knowledge bases are not currently offered by this account."); }
-      const allowed = new Set(offered.map((kb) => kb.kbId));
-      if (entries.some((entry) => entry.shareId === undefined && entry.kbIds.some((kbId) => !allowed.has(kbId)))) {
-        throw new SharedMcpError("group_share_knowledge_unavailable", "The requested knowledge bases are not currently offered by this account.");
-      }
-
+    if (requests.length > 0) {
       if (installation.provider === "chat") throw new SharedMcpError("group_share_invalid", "Knowledge cannot be shared into a chat conversation.");
       const kind = this.#registry.getDiscovered(installation.connectionId, installation.conversationId)?.conversationKind
         ?? this.#registry.latestConversationInbox(installation.connectionId, installation.conversationId)?.event.conversationKind;
       if (kind === "direct") throw new SharedMcpError("group_share_invalid", "Knowledge can only be shared into group conversations.");
+      for (const request of requests) await this.#assertKnowledgeOffered(request.accountId, request.kbIds);
     }
-    return entries;
+    for (const request of requests) {
+      const share = await this.#openKnowledgeShare(installation, request.accountId, request.kbIds);
+      opened.push({ accountId: request.accountId, shareId: share.shareId, kbIds: [...request.kbIds] });
+      grants.push({ accountId: request.accountId, kbIds: request.kbIds, shareId: share.shareId, confirmedAt: share.confirmedAt });
+    }
+    return grants;
+  }
+
+  /** The account is enabled and offers exactly these KBs right now, else the grant is refused before any share is opened. */
+  async #assertKnowledgeOffered(accountId: string, kbIds: readonly string[]): Promise<void> {
+    let offered: { kbId: string; name: string }[] = [];
+    try {
+      if (this.#groupSharing?.accountEnabled(accountId) !== true || this.#groupSharing.knowledgeBases === undefined) throw new Error("unavailable");
+      offered = await this.#groupSharing.knowledgeBases(accountId);
+    } catch { throw new SharedMcpError("group_share_knowledge_unavailable", "The requested knowledge bases are not currently offered by this account."); }
+    const allowed = new Set(offered.map((kb) => kb.kbId));
+    if (kbIds.some((kbId) => !allowed.has(kbId))) {
+      throw new SharedMcpError("group_share_knowledge_unavailable", "The requested knowledge bases are not currently offered by this account.");
+    }
+    if (this.#groupSharing.knowledgeRequestAllowed?.(accountId, kbIds) === false) {
+      throw new SharedMcpError("group_share_knowledge_unavailable", "The requested knowledge bases are not currently offered by this account.");
+    }
+  }
+
+  /** Opens the installation-audience KnowledgeShare (K1) that makes a knowledge grant effective immediately. */
+  async #openKnowledgeShare(
+    installation: ConversationInstallation,
+    accountId: string,
+    kbIds: readonly string[],
+  ): Promise<{ shareId: string; confirmedAt: number }> {
+    const open = this.#groupSharing?.openKnowledgeShare;
+    if (open === undefined) throw new SharedMcpError("group_share_knowledge_unavailable", "Knowledge sharing is not available.");
+    const label = this.#registry.getDiscovered(installation.connectionId, installation.conversationId)?.displayName ?? installation.conversationId;
+    try {
+      return await open.call(this.#groupSharing, { ownerAccountId: accountId, installationId: installation.installationId, kbIds: [...kbIds], label });
+    } catch {
+      throw new SharedMcpError("group_share_knowledge_unavailable", "The requested knowledge bases are not currently offered by this account.");
+    }
+  }
+
+  /** Best effort: a share opened by a write that failed is withdrawn; reconcile prunes it if the token revoke has to retry. */
+  async #closeKnowledgeShare(share: { accountId: string; shareId: string }): Promise<void> {
+    const close = this.#groupSharing?.revokeKnowledgeShare;
+    if (close === undefined) return;
+    try { await close.call(this.#groupSharing, share.accountId, share.shareId); } catch { /* withdrawn on reconcile */ }
   }
 
   /**
