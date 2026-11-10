@@ -52,5 +52,5 @@ test("the sidebar keeps every destination inside one viewport", () => {
   expect(layout).toContain(".nav a, .nav button, .primary-nav a, .primary-nav button { display: flex; align-items: center; gap: 9px; width: 100%; padding: 7px 9px; border: 0; border-radius: 5px; background: none; text-align: left; font-size: 12px; font-weight: 500; color: #526574; }");
   expect(layout).toContain(".brand { display: flex; align-items: center; gap: 8px; font: 600 20px/1.1 var(--display); letter-spacing: -.8px; padding: 0 9px 15px; }");
   expect(layout).toContain(".sidebar-foot { margin-top: auto; padding: 12px 10px 0; font-size: 10px;");
-  expect(layout).toContain(".sidebar { position: sticky; top: 0; height: 100vh; padding: 16px 12px 12px;");
+  expect(layout).toContain(".sidebar { position: sticky; top: 0; height: 100%; min-height: 0; padding: 16px 12px 12px;");
 });

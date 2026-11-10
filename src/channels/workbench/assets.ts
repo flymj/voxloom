@@ -182,7 +182,7 @@ export const WORKBENCH_CSS = `
   color-scheme: dark; color: var(--ink); background: var(--bg); font-family: var(--sans);
 }
 * { box-sizing: border-box; }
-html, body { margin: 0; height: 100%; overflow: hidden; }
+html, body { margin: 0; height: 100%; height: 100dvh; overflow: hidden; }
 body { background: var(--bg); color: var(--ink); font-size: var(--fs-base); line-height: var(--lh-base); }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); }
 .thread-list, .transcript, .loop-panel, .msg .md pre, .msg .md .table-wrap, .wb-ime-panel, .workbench-dialog, .login-card, .login-veil {
@@ -215,8 +215,9 @@ body { background: var(--bg); color: var(--ink); font-size: var(--fs-base); line
 .hint { margin: 0; color: var(--muted); font-size: 13px; }
 .hint.is-error { color: var(--bad); }
 
-/* shell: the page itself never scrolls; only .thread-list, .transcript and the loop panel do */
-.shell { display: grid; grid-template-columns: var(--rail-w) minmax(0, 1fr); height: 100dvh; overflow: hidden; }
+/* shell: the page itself never scrolls; only .thread-list, .transcript and the loop panel do.
+   Height follows the body (100dvh), not a second 100dvh, so the list cannot hang below the window. */
+.shell { display: grid; grid-template-columns: var(--rail-w) minmax(0, 1fr); height: 100%; min-height: 0; overflow: hidden; }
 .rail {
   background: var(--rail); border-right: 1px solid var(--line);
   display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto; min-height: 0; overflow: hidden;
