@@ -8,15 +8,15 @@ import { CHANNEL_LEDGER_SCHEMA_VERSION, ChannelTaskLedger, PLATFORM_OWNER_ACCOUN
 import type { UserRunEvent } from "../src/accounts/personal-tools/run-events/model.ts";
 import { RunEventLog } from "../src/accounts/personal-tools/run-events/log-store.ts";
 import { projectOutputEvent } from "../src/accounts/personal-tools/run-events/projection.ts";
-import { formatGroupProgress, groupProgressLines, StreamDeliveryPump, type StreamSendPort, type StreamTraceStep } from "../src/dispatch/stream-pump.ts";
+import { StreamDeliveryPump, type StreamSendPort, type StreamTraceStep } from "../src/dispatch/stream-pump.ts";
 
 const cleanup: Array<() => void> = [];
 afterEach(() => { for (const fn of cleanup.splice(0).reverse()) fn(); });
-function fixture(kind: "direct" | "group" = "direct", structuredProgress = false) {
+function fixture(kind: "direct" | "group" = "direct", structuredProgress = false, logClock?: () => number) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-pump-production-")));
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const ledger = ChannelTaskLedger.open(root); cleanup.push(() => ledger.close());
-  const log = new RunEventLog(root), user = randomUUID();
+  const log = new RunEventLog(root, logClock === undefined ? undefined : { now: logClock }), user = randomUUID();
   const { intakeId: id } = ledger.submitIntake({ provider: "dingtalk", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn", installationId: "inst", conversationId: "cv", conversationKind: kind, messageId: "fixture-message", sender: { clientId: "app", corpId: "fixture", subjectKind: "staff", subjectId: "staff", displayName: "Test" }, agentOwnerId: user, agentId: "agent", agentRevision: 1, text: "Synthetic" });
   ledger.ensureStreamRecord({ streamId: id, intakeId: id, targetKind: kind === "group" ? "conversation" : "direct", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn", conversationId: "cv", conversationKind: kind, recipient: { subjectKind: "staff", subjectId: "staff" }, mode: "streaming" });
   let time = 0, seq = 0, updatesHang = false;
@@ -354,16 +354,17 @@ test.each(["permission_denied", "attestation_rejected", "completion_verification
   expect(f.calls.at(-1)!.content).not.toContain("UNSAFE");
 });
 
-test("group progress is a five-entry window, final streaming replaces it, and history remains durable",async()=>{
+test("group progress is one current sentence plus two earlier beats, final streaming replaces it, and history remains durable",async()=>{
  const f=fixture("group");let seq=0;
  const append=(event:UserRunEvent)=>f.log.appendBatch(f.id,f.user,false,[{source:{taskId:f.id,runRound:1,sourceSeq:++seq},event}]);
  for(let i=1;i<=12;i++)append({kind:"body.commit",purpose:"progress",outputId:`p${i}`,text:`进展${i}：已核对第${i}项事实，继续检查剩余事项。`});
  f.ledger.publishStreamVersion(f.id,1,"progress");f.pump("group",true);await f.tick();
- let card=f.calls.at(-1)!.content;expect(card).toContain("进展12：");expect(card).toContain("进展8：");expect(card).not.toContain("进展7：");
+ let card=f.calls.at(-1)!.content;expect(card).toContain("进展12：");expect(card).toContain("进展11：");expect(card).toContain("进展10：");expect(card).not.toContain("进展9：");
  append({kind:"body.commit",purpose:"progress",outputId:"p13",text:"进展13：已确认边界，接下来整理适用方案。"});
  f.ledger.publishStreamVersion(f.id,2,"progress-next");await f.tick();
- card=f.calls.at(-1)!.content;expect(card).toContain("进展13：");expect(card).toContain("进展9：");expect(card).not.toContain("进展8：");
- expect(card.split("\n").filter(line=>line.startsWith("- "))).toHaveLength(5);
+ card=f.calls.at(-1)!.content;expect(card).toContain("进展13：");expect(card).toContain("进展12：");expect(card).toContain("进展11：");expect(card).not.toContain("进展10：");
+ expect(card.split("\n").filter(line=>line.startsWith("- "))).toHaveLength(2);
+ expect(card.split("\n").filter(line=>line.includes("进展13："))).toHaveLength(1);
  append({kind:"body.start",outputId:"final"});append({kind:"body.delta",outputId:"final",delta:"最终结论正在输出"});
  f.ledger.publishStreamVersion(f.id,3,"answer");await f.tick();
  card=f.calls.at(-1)!.content;expect(card).not.toContain("最终结论正在输出");expect(card).toContain("进展12：");
@@ -408,40 +409,30 @@ test.each(["direct", "group"] as const)("%s tool-only activity keeps a live card
   expect(f.calls.at(-1)?.final).not.toBe(true);
 });
 
-test.each(["direct", "group"] as const)("%s card rewrites one measured step line while the run is tool-only", async kind => {
+test.each(["direct", "group"] as const)("%s card rewrites one derived sentence while the run is tool-only", async kind => {
   const f = fixture(kind); let seq = 0;
   const append = (event: UserRunEvent) => f.log.appendBatch(f.id, f.user, false, [{ source: { taskId: f.id, runRound: 1, sourceSeq: ++seq }, event }]);
   append({ kind: "status", code: "running" });
   for (let step = 1; step <= 3; step += 1) { append({ kind: "stage", code: "tool_batch" }); append({ kind: "stage", code: "tool_batch_done" }); }
   f.ledger.publishStreamVersion(f.id, 1, "steps"); f.pump(kind, true); await f.tick();
   const card = f.calls.at(-1)!.content;
-  expect(card).toContain("已完成 3 步工具调用，正在推进下一步");
-  expect(card.split("\n").filter(line => line.includes("步工具调用"))).toHaveLength(1);
+  expect(card).toContain("正在处理第 3 步");
+  expect(card.split("\n").filter(line => line.includes("正在处理第"))).toHaveLength(1);
+  expect(card).not.toContain("进展");
   expect(card).not.toMatch(/返回 \d+ 条/);
   append({ kind: "stage", code: "tool_batch" });
   f.ledger.publishStreamVersion(f.id, 2, "step-4"); await f.tick();
-  expect(f.calls.at(-1)!.content).toContain("正在执行第 4 步工具调用");
-  expect(f.calls.at(-1)!.content).not.toContain("已完成 3 步工具调用");
+  expect(f.calls.at(-1)!.content).toContain("正在处理第 4 步");
+  expect(f.calls.at(-1)!.content).not.toContain("正在处理第 3 步");
   append({ kind: "stage", code: "reply_started" });
   f.ledger.publishStreamVersion(f.id, 3, "reply"); await f.tick();
-  expect(f.calls.at(-1)!.content).toContain("已完成 4 步工具调用，正在整理结论");
+  expect(f.calls.at(-1)!.content).toContain("正在整理答案");
+  expect(f.calls.at(-1)!.content).not.toContain("正在处理第");
   append({ kind: "body.start", outputId: "answer" });
   append({ kind: "body.commit", outputId: "answer", text: "结论正文" });
   f.ledger.publishStreamVersion(f.id, 4, "answer"); await f.tick();
   expect(f.calls.at(-1)!.content).toContain("结论正文");
-  expect(f.calls.at(-1)!.content).not.toContain("步工具调用");
-});
-
-test("progress window keeps the latest five lines and refreshes the same window", () => {
-  const lines = Array.from({ length: 12 }, (_, index) => `第${index + 1}行：已完成该步骤。`);
-  expect(groupProgressLines([`${lines[0]}\n${lines[1]}`, lines.slice(2).join("\n")])).toEqual(lines.slice(7));
-  const text = formatGroupProgress([lines.join("\n")]);
-  expect(text.split("\n").slice(1)).toEqual(lines.slice(7).map(line => `- ${line}`));
-  expect(text).not.toContain("第1行");
-  expect(text).not.toContain("第2行");
-  expect(text).not.toContain("第7行");
-  expect(text).toContain("第8行");
-  expect(text).toContain("第12行");
+  expect(f.calls.at(-1)!.content).not.toContain("正在整理答案");
 });
 
 test.each(["direct", "group"] as const)("%s restored progress shows direction while retaining host receipts only in history", async kind => {
@@ -518,27 +509,21 @@ test.each([undefined, "https://console.example.test/"])("group history never pub
 });
 
 
-test("progress headings stay stable as each entry arrives", () => {
-  expect(formatGroupProgress(["先核对限制"]).startsWith("进展\n")).toBe(true);
-  expect(formatGroupProgress(["先核对限制", "再确认方案"]).startsWith("进展\n")).toBe(true);
-});
-
-
 test("native progress rows remain visible across unclassified streamed tool-turn prose", async () => {
   const f = fixture("group", true); let seq = 0; let version = 0;
   const append = (event: UserRunEvent) => f.log.appendBatch(f.id, f.user, false, [{ source: { taskId: f.id, runRound: 1, sourceSeq: ++seq }, event }]);
   const flush = async () => { f.ledger.publishStreamVersion(f.id, ++version, `native-${version}`); await f.tick(); };
   for (let i = 1; i <= 5; i++) append({kind:"body.commit",purpose:"progress",outputId:`p${i}`,text:`已确认事实${i}`});
   f.pump("group",true); await flush();
-  expect(f.calls.at(-1)?.progress).toEqual([1,2,3,4,5].map(i=>`已确认事实${i}`));
+  expect(f.calls.at(-1)?.progress).toEqual(["已确认事实3","已确认事实4","已确认事实5"]);
   expect(f.calls.at(-1)?.content).not.toContain("已确认事实");
   append({kind:"body.start",outputId:"next"}); append({kind:"body.delta",outputId:"next",delta:"接下来核对剩余边界。"}); await flush();
-  expect(f.calls.at(-1)?.progress).toEqual([1,2,3,4,5].map(i=>`已确认事实${i}`));
+  expect(f.calls.at(-1)?.progress).toEqual(["已确认事实3","已确认事实4","已确认事实5"]);
   expect(f.calls.at(-1)?.content).not.toContain("接下来核对剩余边界。");
   append({kind:"body.commit",purpose:"progress",outputId:"next",text:"接下来核对剩余边界。"}); await flush();
-  expect(f.calls.at(-1)?.progress).toEqual(["已确认事实2","已确认事实3","已确认事实4","已确认事实5","接下来核对剩余边界。"]);
+  expect(f.calls.at(-1)?.progress).toEqual(["已确认事实4","已确认事实5","接下来核对剩余边界。"]);
   append({kind:"body.start",outputId:"answer"}); append({kind:"body.delta",outputId:"answer",delta:"最终答复"}); await flush();
-  expect(f.calls.at(-1)?.progress).toHaveLength(5);
+  expect(f.calls.at(-1)?.progress).toEqual(["已确认事实4","已确认事实5","接下来核对剩余边界。"]);
   append({kind:"body.commit",outputId:"answer",text:"最终答复"}); append({kind:"terminal",code:"completed",resultOutputId:"answer"});
   f.ledger.publishStreamVersion(f.id, ++version, "native-final"); f.ledger.markStreamTerminal(f.id,version); await f.tick();
   expect(f.calls.at(-1)?.progress).toEqual([]);
@@ -552,4 +537,141 @@ test("native progress sanitizes local paths before clipping", async () => {
  f.ledger.publishStreamVersion(f.id,1,"sanitized");f.pump("group",true);await f.tick();
  expect(f.calls.at(-1)!.progress).toHaveLength(1);
  expect(JSON.stringify(f.calls)).not.toContain(homedir());
+});
+
+
+function narrationFixture(kind: "direct" | "group", native = false) {
+  const clock = { at: 1_000_000 };
+  const f = fixture(kind, native, () => clock.at); let seq = 0, version = 0;
+  const append = (event: UserRunEvent) => f.log.appendBatch(f.id, f.user, false, [{ source: { taskId: f.id, runRound: 1, sourceSeq: ++seq }, event }]);
+  const flush = async () => { f.ledger.publishStreamVersion(f.id, ++version, `n-${version}`); await f.tick(); };
+  const note = (id: string, text: string) => append({ kind: "body.commit", purpose: "progress", outputId: id, text });
+  const turn = () => { append({ kind: "stage", code: "tool_batch" }); append({ kind: "stage", code: "tool_batch_done" }); };
+  return { f, clock, append, flush, note, turn, version: () => version, nextVersion: () => ++version };
+}
+
+test("group card shows one current note that replaces the previous one in place", async () => {
+  const { f, append, flush, note, turn } = narrationFixture("group");
+  append({ kind: "status", code: "running" });
+  f.pump("group", true);
+  note("a", "我先核对一下发布限制"); turn(); await flush();
+  let card = f.calls.at(-1)!.content;
+  expect(card).toContain("我先核对一下发布限制");
+  expect(card).not.toContain("进展");
+  note("b", "限制已经清楚，接着看迁移方案"); turn(); await flush();
+  card = f.calls.at(-1)!.content;
+  expect(card.split("\n").filter(l => l.includes("限制已经清楚，接着看迁移方案"))).toHaveLength(1);
+  expect(card).toContain("进展\n- 我先核对一下发布限制");
+  expect(card.split("\n").filter(l => l === "我先核对一下发布限制")).toHaveLength(0);
+});
+
+test("group card derives a counted sentence from tool turns without notes", async () => {
+  const { f, append, flush, turn } = narrationFixture("group");
+  append({ kind: "status", code: "running" });
+  f.pump("group", true);
+  turn(); turn(); turn(); await flush();
+  const card = f.calls.at(-1)!.content;
+  expect(card).toContain("正在处理第 3 步");
+  expect(card).not.toContain("进展");
+});
+
+test.each([false, true])("an unusable progress commit falls back to derived text and never shows raw text (native %s)", async native => {
+  const { f, append, flush, note, turn } = narrationFixture("group", native);
+  append({ kind: "status", code: "running" });
+  f.pump("group", true);
+  const raw = "## 草稿\n- 第一项 RAWMARK\n- 第二项\n```ts\ncode\n```";
+  note("long", raw); turn(); await flush();
+  const shown = JSON.stringify(f.calls.at(-1));
+  expect(shown).not.toContain("RAWMARK");
+  expect(shown).toContain("正在处理第 1 步");
+});
+
+test("native rows carry recent beats then the headline once, without a duplicate stage line", async () => {
+  const { f, append, flush, note, turn } = narrationFixture("group", true);
+  append({ kind: "status", code: "running" });
+  f.pump("group", true);
+  await flush();
+  expect(f.calls.at(-1)?.progress).toEqual([]);
+  note("a", "先看第一件事"); turn(); await flush();
+  note("b", "再看第二件事"); turn(); await flush();
+  note("c", "最后确认第三件事"); turn(); await flush();
+  const call = f.calls.at(-1)!;
+  expect(call.progress).toEqual(["先看第一件事", "再看第二件事", "最后确认第三件事"]);
+  expect(call.content).not.toContain("最后确认第三件事");
+});
+
+test("direct card shows the headline and recent beats", async () => {
+  const { f, append, flush, note, turn } = narrationFixture("direct");
+  append({ kind: "status", code: "running" });
+  f.pump("direct");
+  note("a", "先看第一件事"); turn(); note("b", "再看第二件事"); turn(); await flush();
+  const card = f.calls.at(-1)!.content;
+  expect(card).toContain("再看第二件事");
+  expect(card).toContain("进展\n- 先看第一件事");
+});
+
+test("narration never changes what degraded, blocked or private-tainted cards show", async () => {
+  const { f, append, flush, note, turn } = narrationFixture("group");
+  append({ kind: "status", code: "running" });
+  note("a", "PRIVATE NOTE"); turn();
+  f.pump("group", false);
+  await flush();
+  expect(JSON.stringify(f.calls)).not.toContain("PRIVATE NOTE");
+  expect(f.calls.at(-1)!.content).not.toContain("正在处理第");
+});
+
+for (const kind of ["direct", "group"] as const) {
+  test(`${kind} completed plain answer gets a display-only recap that is not the public reply`, async () => {
+    const { f, clock, append, note, turn } = narrationFixture(kind);
+    f.pump(kind, true);
+    append({ kind: "status", code: "running" });
+    note("a", "我先查一下资料"); turn(); turn();
+    f.ledger.publishStreamVersion(f.id, 1, "run"); await f.tick();
+    f.log.appendBatch(f.id, f.user, false, [{ source: { taskId: f.id, runRound: 1, sourceSeq: 100 }, event: { kind: "body.commit", outputId: "answer", text: "最终答复正文" } }]);
+    clock.at += 20_000;
+    f.log.appendBatch(f.id, f.user, true, [{ source: { taskId: f.id, runRound: 1, sourceSeq: 101 }, event: { kind: "terminal", code: "completed", resultOutputId: "answer" } }]);
+    f.ledger.publishStreamVersion(f.id, 2, "done"); f.ledger.markStreamTerminal(f.id, 2); await f.tick();
+    const card = f.calls.at(-1)!.content;
+    expect(card).toContain("最终答复正文");
+    expect(card).toMatch(/（.*用时 \d+ 秒）/);
+    if (kind === "group") {
+      expect(card.indexOf("（")).toBeLessThan(card.indexOf("查看完整执行过程"));
+      const reply = f.ledger.publicReply(f.id)?.body;
+      expect(reply).toContain("最终答复正文");
+      expect(reply).not.toContain("用时");
+      expect(reply).not.toContain("（执行");
+    }
+  });
+}
+
+async function finishedRun(kind: "direct" | "group", answer: string, setup?: (f: ReturnType<typeof fixture>) => void) {
+  const n = narrationFixture(kind);
+  setup?.(n.f);
+  n.f.pump(kind, true);
+  n.append({ kind: "status", code: "running" }); n.note("a", "我先查一下资料"); n.turn();
+  n.f.ledger.publishStreamVersion(n.f.id, 1, "run"); await n.f.tick();
+  n.clock.at += 20_000;
+  n.f.log.appendBatch(n.f.id, n.f.user, false, [{ source: { taskId: n.f.id, runRound: 1, sourceSeq: 100 }, event: { kind: "body.commit", outputId: "answer", text: answer } }]);
+  n.f.log.appendBatch(n.f.id, n.f.user, true, [{ source: { taskId: n.f.id, runRound: 1, sourceSeq: 101 }, event: { kind: "terminal", code: "completed", resultOutputId: "answer" } }]);
+  n.f.ledger.publishStreamVersion(n.f.id, 2, "done"); n.f.ledger.markStreamTerminal(n.f.id, 2); await n.f.tick();
+  return n.f;
+}
+
+test("recap is present on a plain completed answer and absent when the answer is split", async () => {
+  const plain = await finishedRun("group", "短答案");
+  expect(plain.calls.at(-1)!.content).toContain("（使用 1 次工具，用时 20 秒）");
+  const long = await finishedRun("group", "开头\n\n" + "核对完整正文。\n".repeat(1600) + "\n结尾");
+  expect(long.calls.at(-1)!.content).toContain("后续内容见下方消息");
+  expect(long.calls.at(-1)!.content).not.toContain("用时");
+});
+
+test("recap is absent from a failed task", async () => {
+  const n = narrationFixture("group");
+  n.f.pump("group", true);
+  n.append({ kind: "status", code: "running" }); n.note("a", "我先查一下"); n.turn();
+  n.clock.at += 20_000;
+  n.f.log.appendBatch(n.f.id, n.f.user, false, [{ source: { taskId: n.f.id, runRound: 1, sourceSeq: 100 }, event: { kind: "body.commit", outputId: "answer", text: "答复" } }]);
+  n.f.log.appendBatch(n.f.id, n.f.user, true, [{ source: { taskId: n.f.id, runRound: 1, sourceSeq: 101 }, event: { kind: "terminal", code: "failed", resultOutputId: "answer" } }]);
+  n.f.ledger.publishStreamVersion(n.f.id, 1, "done"); n.f.ledger.markStreamTerminal(n.f.id, 1); await n.f.tick();
+  expect(n.f.calls.at(-1)!.content).not.toContain("用时");
 });

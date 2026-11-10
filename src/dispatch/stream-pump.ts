@@ -9,7 +9,7 @@ import type {
   StreamRecordView,
 } from "../accounts/personal-tools/channel-ledger.ts";
 import type { ReadPage } from "../accounts/personal-tools/run-events/log-store.ts";
-import { STATUS_TEXT, type StageCode, type StatusCode } from "../accounts/personal-tools/run-events/model.ts";
+import { STATUS_TEXT, type StatusCode } from "../accounts/personal-tools/run-events/model.ts";
 import {
   eventAudience,
   type VisibilityFacts,
@@ -23,6 +23,7 @@ import type {
   StreamUpdate,
 } from "../channels/contracts.ts";
 import { replyPathPolicy } from "../presentation/public-path-policy.ts";
+import { narrate, narrationFromRunEvents, narrationRecap } from "../presentation/run-narration.ts";
 import { channelDeliveryCode } from "./private-task-delivery.ts";
 import { CHANNEL_OUTBOX_BODY_MAX_CHARS } from "../accounts/personal-tools/channel-ledger.ts";
 import { ANSWER_MESSAGE_CHARS, GROUP_CARD_BODY_MAX_CHARS, GROUP_CARD_KEY_ANSWER_CHARS, splitAnswerMessages, splitCardBody } from "../channels/delivery-limits.ts";
@@ -64,46 +65,9 @@ export function cardSafeMarkdown(text: string): string {
   }
   return output.join("\n");
 }
-/** Split progress commits on newlines, keep the newest five non-empty lines, and cap each line. */
-export function groupProgressLines(texts: readonly string[]): string[] {
-  const lines: string[] = [];
-  for (const text of texts) {
-    for (const raw of text.split(/\r?\n/u)) {
-      const line = raw.replace(/[^\S\n]+/gu, " ").trim();
-      if (line !== "") lines.push(line);
-    }
-  }
-  const kept: string[] = [];
-  const seen = new Set<string>();
-  for (let index = lines.length - 1; index >= 0 && kept.length < GROUP_PROGRESS_LIMIT; index -= 1) {
-    const line = lines[index]!;
-    if (seen.has(line)) continue;
-    seen.add(line);
-    const clipped = line.length > GROUP_PROGRESS_ITEM_CHARS ? `${line.slice(0, GROUP_PROGRESS_ITEM_CHARS - 1)}…` : line;
-    kept.push(clipped);
-  }
-  kept.reverse();
-  return kept;
-}
-
-export function formatGroupProgress(texts: readonly string[]): string {
-  const lines = groupProgressLines(texts);
-  if (lines.length === 0) return "";
-  return `进展\n${lines.map(line => `- ${line}`).join("\n")}`;
-}
-
-/**
- * One measured activity line for a card that is still running: how many tool
- * steps the run has started and what it is doing right now. It reports the
- * run's own stage, never what a tool returned and never a claimed finding, so
- * it cannot contradict the answer or turn into a tool-by-tool receipt. The
- * card rewrites this line in place instead of appending to it.
- */
-export function formatActivityLine(steps: number, stage: StageCode | null): string {
-  if (stage === null || stage === "run_started" || steps <= 0) return "";
-  if (stage === "tool_batch") return `正在执行第 ${steps} 步工具调用`;
-  if (stage === "reply_started") return `已完成 ${steps} 步工具调用，正在整理结论`;
-  return `已完成 ${steps} 步工具调用，正在推进下一步`;
+function clipProgressItem(text: string): string {
+  const chars = Array.from(text);
+  return chars.length > GROUP_PROGRESS_ITEM_CHARS ? `${chars.slice(0, GROUP_PROGRESS_ITEM_CHARS - 1).join("")}…` : text;
 }
 const PREVIEW_THROTTLE_MS = 250;
 const PREVIEW_TITLE = "任务回复";
@@ -833,17 +797,16 @@ export class StreamDeliveryPump {
     const allowsCommitted = this.#committedAllowed(record, facts, blocked, claim.terminal);
     this.#pendingAnswerMessages.delete(record.streamId);
     const committed: string[] = [];
-    const progressById = new Map<string, string>();
     let candidate: string | null = null;
     let status: StatusCode | null = null;
     let question: string | null = null;
     let questionInteraction: StreamStart["questionInteraction"];
-    let stageCode: StageCode | null = null;
-    let toolSteps = 0;
+    // One shared presenter turns the run's notes and tool steps into the sentence to show now.
+    const view = narrate(narrationFromRunEvents(page.events.map(logged => logged.event.kind === "body.commit" ? { ...logged, event: { ...logged.event, text: replyPathPolicy().sanitize(logged.event.text) } } : logged)));
+    let fullAnswerShown = false;
     for (const logged of page.events) {
       const event = logged.event;
-      if (event.kind === "stage") { stageCode = event.code; if (event.code === "tool_batch") toolSteps += 1; }
-      else if (event.kind === "status") { status = event.code; if (event.code !== "waiting_input") { question = null; questionInteraction = undefined; } }
+      if (event.kind === "status") { status = event.code; if (event.code !== "waiting_input") { question = null; questionInteraction = undefined; } }
       else if (event.kind === "question") { question = event.text; questionInteraction = event.interaction; status = "waiting_input"; }
     }
     if (claim.terminal) {
@@ -876,6 +839,7 @@ export class StreamDeliveryPump {
           display = `${keyAnswer}\n\n…（重点摘要，完整报告见下方产物）`;
         } else {
           const { head, tail } = record.targetKind === "conversation" ? splitCardBody(final) : { head: final, tail: "" };
+          fullAnswerShown = tail === "";
           display = tail === "" ? final : `${head}\n\n…（全文较长，后续内容见下方消息）`;
           if (tail !== "" && allowsCommitted) this.#pendingAnswerMessages.set(record.streamId, tail);
         }
@@ -891,6 +855,7 @@ export class StreamDeliveryPump {
         });
         const missingLinks = links.filter(link => !linked.has(link.url));
         if (missingLinks.length > 0) display += `\n\n**产物报告：**\n${missingLinks.map(link => `- [${link.label}](${link.url})`).join("\n")}`;
+        fullAnswerShown = fullAnswerShown && missingLinks.length === 0;
         committed.push(record.conversationKind === "group" ? cardSafeMarkdown(display) : display);
       }
     } else {
@@ -901,7 +866,6 @@ export class StreamDeliveryPump {
           // history, but do not render them or let them clear an answer draft.
           if (event.purpose === "progress" && event.outputId.startsWith("host-progress:")) continue;
           if (event.purpose === "progress") {
-            if (event.text.trim() !== "") { progressById.delete(event.outputId); progressById.set(event.outputId, event.text); }
             if (record.conversationKind === "group") committed.length = 0;
           } else {
             if (record.conversationKind === "group") committed.length = 0;
@@ -930,12 +894,13 @@ export class StreamDeliveryPump {
     const answerVisible = (allowsCommitted && committed.some(text => text.trim() !== "")) || (allowsCandidate && candidate !== null && candidate.trim() !== "");
     const groupReply = record.conversationKind === "group" && answerVisible;
     const structuredProgress = record.conversationKind === "group" && this.#send.capabilities(record.connectionId).structuredProgress === true;
-    const progress = structuredProgress ? (!claim.terminal && !allowsQuestion && allowsCommitted && !degraded ? groupProgressLines([...progressById.values()].map(text => replyPathPolicy().sanitize(text))) : []) : undefined;
-    const progressText = !structuredProgress && !claim.terminal && allowsCommitted && !answerVisible ? formatGroupProgress([...progressById.values()]) : "";
-    // What the run is doing right now, so a long tool-only stretch still reads
-    // as work in progress. Measured from stage events only: no tool output, no
-    // invented finding, and no accumulated history.
-    const activityText = !claim.terminal && allowsCommitted && !answerVisible && !degraded ? formatActivityLine(toolSteps, stageCode) : "";
+    // Something to say beyond the bare "received" state: a usable model note or at least one tool step.
+    const narrated = view.toolSteps > 0 || view.source === "model";
+    const rows = narrated ? [...view.recent, view.headline].slice(-GROUP_PROGRESS_LIMIT).map(clipProgressItem) : [];
+    const progress = structuredProgress ? (!claim.terminal && !allowsQuestion && allowsCommitted && !degraded ? rows : []) : undefined;
+    const progressText = !structuredProgress && !claim.terminal && allowsCommitted && !answerVisible && narrated && view.recent.length > 0 ? `进展\n${view.recent.map(line => `- ${clipProgressItem(line)}`).join("\n")}` : "";
+    // The one current sentence, rewritten in place. Native rows already carry it as their last row.
+    const activityText = !structuredProgress && narrated && !claim.terminal && allowsCommitted && !answerVisible && !degraded ? clipProgressItem(view.headline) : "";
     const payload = buildCardPayload({
       separateParagraphs: record.conversationKind === "group",
       committed: allowsCommitted ? [...(progressText ? [progressText] : []), ...committed] : [],
@@ -946,7 +911,15 @@ export class StreamDeliveryPump {
       question: allowsQuestion ? question : null,
     });
     const history = record.conversationKind === "group" && claim.terminal ? this.#historyLink(record) : "";
-    let clean = replyPathPolicy().sanitize(payload) + history;
+    const body = replyPathPolicy().sanitize(payload);
+    let clean = body + history;
+    // Display-only recap for a completed plain answer; never part of publicReply or any stored answer text.
+    const terminalEvent = page.events.find(e => e.event.kind === "terminal" && e.event.code === "completed");
+    const recap = claim.terminal && fullAnswerShown && allowsCommitted && !degraded && terminalEvent !== undefined && page.events[0] !== undefined
+      ? narrationRecap(view, terminalEvent.at - page.events[0].at) : "";
+    const publicClean = clean;
+    const withRecap = recap === "" ? clean : replyPathPolicy().sanitize(`${body}\n\n（${recap}）`) + history;
+    if (!(record.conversationKind === "direct" && record.targetKind !== "robot" && maxChars !== undefined && Number.isSafeInteger(maxChars) && maxChars > 0 && withRecap.length > maxChars)) clean = withRecap;
     // Private task pages enforce the owner's access. Keep the full durable answer there,
     // and update this same card with its entry point instead of exceeding a verified limit.
     // Group answers retain their existing audience/delivery behavior.
@@ -966,6 +939,6 @@ export class StreamDeliveryPump {
     }
     if (questionInteraction?.token !== activeToken) questionInteraction = undefined;
     const waitingForInput = allowsQuestion && !page.events.some(e => e.event.kind === "terminal");
-    return { text: clean, hasReply, waitingForInput, ...(claim.terminal && groupReply && !degraded && page.events.some(e => e.event.kind === "terminal" && e.event.code === "completed") ? { publicReply: clean } : {}), ...(progress === undefined ? {} : { progress }), ...(waitingForInput && questionInteraction ? { questionInteraction } : {}) };
+    return { text: clean, hasReply, waitingForInput, ...(claim.terminal && groupReply && !degraded && page.events.some(e => e.event.kind === "terminal" && e.event.code === "completed") ? { publicReply: publicClean } : {}), ...(progress === undefined ? {} : { progress }), ...(waitingForInput && questionInteraction ? { questionInteraction } : {}) };
   }
 }
