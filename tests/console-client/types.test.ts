@@ -62,7 +62,7 @@ describe("Console and server type boundaries", () => {
     expect(scripts["typecheck:workbench-ime"]).toBe("tsc --noEmit -p tsconfig.workbench-ime.json");
     expect(scripts["typecheck:workbench-markdown"]).toBe("tsc --noEmit -p tsconfig.workbench-markdown.json");
     expect(scripts.typecheck).toBe("bun run typecheck:server && bun run typecheck:console && bun run typecheck:workbench-ime && bun run typecheck:workbench-markdown");
-    expect(scripts.verify).toBe("bun test && bun run typecheck && bun run compile && bun run smoke:compiled && bun run compile:all");
+    expect(scripts.verify).toBe("bun scripts/verify.ts");
     expect(scripts["compile:all"]).toBe("VOXLOOM_FEATURES=all bun scripts/build.ts");
   });
 
