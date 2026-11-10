@@ -1,3 +1,4 @@
+import { isSystemdLinkCredential } from "./systemd-credential.ts";
 import { inProcess } from "@aerie/agent-core";
 import { agentLoopBindingForDispatch, createAgentLoopCapabilityProvider, type AgentLoopCapabilityRun } from "./agent-loop-capability.ts";
 import { ExecutorWorkspaceBindings, type ExecutorWorkspaceScope } from "./workspace-bindings.ts";
@@ -19,7 +20,7 @@ import { materializePluginCliBin } from "./native-cli-process.ts";
  * Startup refusals (exit 78, stderr `agent-executor: <code>`, nothing else is printed):
  *   executor_args_invalid     missing/unknown/duplicate option
  *   executor_uid_zero         running as uid 0
- *   executor_secret_invalid   secret file missing, a symlink, not ours, or mode other than 0400/0600
+ *   executor_secret_invalid   secret missing or unsafe (private owned file or readonly systemd link credential required)
  *   executor_root_invalid     executorRoot missing, a symlink, not ours, or group/world-writable
  *   executor_link_dir_own_uid the link socket's directory is owned by our own uid (we would be the admin).
  *                             VOXLOOM_EXECUTOR_MODE=local permits same-user self-use; the test seam also relaxes this check.
@@ -190,8 +191,10 @@ export function checkStartup(args: Record<(typeof OPTIONS)[number], string>): st
   const uid = process.getuid?.();
   if (uid === undefined || uid === 0) throw new Refusal("executor_uid_zero");
   const secret = lstatOrNull(args["--secret-file"]);
-  // Only 0400 or 0600: no execute bit, nothing for group or world.
-  if (secret === null || !secret.isFile() || secret.uid !== uid || (secret.mode & ~0o600 & 0o7777) !== 0) throw new Refusal("executor_secret_invalid");
+  // Ordinary secrets stay private to this uid. systemd LoadCredential may instead
+  // deliver a root-owned 0400/0440 file readable through the service's credential ACL.
+  const ownedPrivateSecret = secret !== null && secret.isFile() && secret.uid === uid && (secret.mode & ~0o600 & 0o7777) === 0;
+  if (!ownedPrivateSecret && !isSystemdLinkCredential(args["--secret-file"])) throw new Refusal("executor_secret_invalid");
   const root = lstatOrNull(args["--data-dir"]);
   if (root === null || !root.isDirectory() || root.uid !== uid || (root.mode & 0o022) !== 0) throw new Refusal("executor_root_invalid");
   const linkDir = lstatOrNull(dirname(args["--link"]));

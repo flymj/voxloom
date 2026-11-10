@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { PersonalExecutionPort } from "@aerie/agent-core/general-personal-tools";
 import { startExecutorLinkServer, dispatchCleanupOf, type ExecutorLinkServer } from "../src/executor/link-server.ts";
 import { writeProvisionsStateRoot, writeSharedProvisionsRoot } from "../src/config/provisions.ts";
@@ -630,6 +630,14 @@ describe("agent-executor startup refusals", () => {
     const f = await fixture({ script: [], skipSpawn: true });
     chmodSync(f.secretFile, 0o640);
     const r = await run(f);
+    expect(r.code).toBe(78);
+    expect(r.err).toContain(isRoot ? "executor_uid_zero" : "executor_secret_invalid");
+  }, 60_000);
+
+  test("CREDENTIALS_DIRECTORY cannot authorize an ordinary group-readable secret", async () => {
+    const f = await fixture({ script: [], skipSpawn: true });
+    chmodSync(f.secretFile, 0o440);
+    const r = await run(f, { CREDENTIALS_DIRECTORY: dirname(f.secretFile) });
     expect(r.code).toBe(78);
     expect(r.err).toContain(isRoot ? "executor_uid_zero" : "executor_secret_invalid");
   }, 60_000);
