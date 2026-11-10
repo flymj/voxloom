@@ -80,7 +80,7 @@ test('monitor controls persist independently of observer role',async()=>{
  h.button('保存全部修改').click();await flush();
  const update=writes.filter(call=>call.options?.method==='PUT').at(-1)!;
  expect(update.options.body.groups[0]).toMatchObject({monitorEnabled:true,monitorAction:'owner',instructions:'关注事故、发布和回归',expectedRevision:3});
- expect(h.page.node.textContent).toContain('内容监测');expect(h.page.node.textContent).toContain('只接收，不回复');h.dispose();
+ expect(h.page.node.textContent).toContain('主动判断与回复');expect(h.page.node.textContent).toContain('观察者（不响应 @ 或关键词）');h.dispose();
 });
 
 test('monitor history retries only failed or overflow evaluations',async()=>{

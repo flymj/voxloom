@@ -56,7 +56,9 @@ For approval reminders, set 回复策略=审批后发送 and use a prompt such a
 
 The group reply still becomes an `awaiting_approval` draft and is sent only after the owner approves it in Console. The DM is a notice, not an approval channel. The Console group panel has an 插入提醒模板 button that fills this template; edit it per group instead of changing host code.
 
-Observer groups: the group role `观察者（只收不回）` already means "collect every message, never trigger". It therefore cannot notice anything by itself. To surface noteworthy items without paying a model call per message, create an owner schedule whose Agent reads `agent_self.twin_context` and sends a private summary, for example every 30 minutes during working hours:
+在会话群的「运行配置」开启「主动判断是否介入」，填写「何时介入」，并选择「回复原群」。分身会用本群最近最多 12 条在先消息辅助判断最新的普通消息。群角色选「观察者」时，@ 或关键词不单独触发任务，仍可以主动判断；其他角色也可以叠加主动判断，已触发的消息不会重复处理。判断本身不调用工具，每条符合条件的普通消息会发起一次模型判断；需要介入时才创建完整任务。回复原群遵循该群的审批或自动发送策略。启用前需开启分身与本群，并单独授予此群工作环境访问权限。
+
+若只想定期收到摘要，可以创建个人定时任务，让 Agent 使用 `agent_self.twin_context` 读取观察到的消息，例如工作时间每 30 分钟检查一次：
 
 ```text
 读取你名下数字分身 <twin_id> 的最近消息（twin_context，可用 since 过滤）。

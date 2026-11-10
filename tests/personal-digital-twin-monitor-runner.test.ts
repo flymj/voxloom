@@ -5,6 +5,34 @@ import { MonitorEvaluationError } from "../src/accounts/personal-tools/digital-t
 
 const route = (state: "pending_body" | "pending_mention" | "routed_alias" | "suppressed" | "expired" = "pending_mention", recipients: Array<{ twinId: string; groupId: string }> = []) => ({ state, recipients, expiresAt: 10_000 });
 
+test("observer evaluates the new message with only recent earlier context from its current group", async () => {
+  const f = monitorFixture(), ident = JSON.stringify(f.identity);
+  const insert = f.db.query("INSERT INTO twin_instance_context(twin_id,identity_json,conversation_id,message_id,message_json,context_epoch) VALUES(?,?,?,?,?,?)");
+  f.db.query("DELETE FROM twin_instance_context").run();
+  f.db.query("UPDATE twin_groups SET default_receiver=0,alias_override_json='[]' WHERE id=?").run(f.group.id);
+  const put = (id: string, conversationId = "room", epoch = "", at = 800) => insert.run(f.instance.id, ident, conversationId, id, JSON.stringify({ ...f.event, messageId: id, conversationId, at }), epoch);
+  put("old-epoch", "room", "retired");
+  put("other-group", "elsewhere");
+  for (let i = 0; i < 13; i++) put("earlier-" + i);
+  put("future", "room", "", 950);
+  put(f.event.messageId, "room", "", 900);
+  put("arrived-later");
+  const calls: Array<readonly string[]> = [];
+  const evaluator: import("../src/accounts/personal-tools/digital-twin/monitor-model.ts").MonitorEvaluator = {
+    evaluate: async (_group, _event, _signal, context = []) => {
+      calls.push(context.map(message => message.messageId));
+      return { decision: "act", reason: "latest message asks about the ongoing incident" };
+    },
+  };
+  const runner = new TwinMonitorRunner(f.db, { evaluator, maxConcurrentInbox: 1, now: () => 1_000 });
+  try {
+    runner.observe(f.identity, f.event, route(), "self");
+    await runner.drain();
+    expect(calls).toEqual([Array.from({ length: 12 }, (_, i) => "earlier-" + (i + 1))]);
+    expect(f.db.query("SELECT count(*) AS n FROM twin_instance_triggers").get()).toEqual({ n: 1 });
+  } finally { await runner.stop(); f.close(); }
+});
+
 test("ordinary ignore creates no trigger and act creates exactly one", async () => {
   const ignored = monitorFixture(), ignoreRunner = new TwinMonitorRunner(ignored.db, { evaluator: ignoreEvaluator, maxConcurrentInbox: 2, now: () => 1_000 });
   ignoreRunner.observe(ignored.identity, ignored.event, route(), "self");
