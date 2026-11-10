@@ -27,7 +27,8 @@ import type { TaskDelegation } from "./team-snapshot.ts";
 import type { PersonalTaskPolicy } from "./model.ts";
 import type { PersonalToolsService } from "./service.ts";
 import { PersonalTraceStore } from "../../trace/trace-store.ts";
-import type { TraceJson, TraceStepInput } from "../../trace/run-trace.ts";
+import type { TraceJson, TraceStep, TraceStepInput } from "../../trace/run-trace.ts";
+import { narrate, narrationFromTrace } from "../../presentation/run-narration.ts";
 import { log, rateLimited } from "../../observability/logger.ts";
 import { principalAccountId, type RunAuthority } from "../run-authority.ts";
 import type { ReadPage } from "./run-events/log-store.ts";
@@ -170,7 +171,7 @@ export interface ChannelTaskCoordinatorPorts {
 type WorkbenchAuthority = RunAuthority & { delegation?: TaskDelegation };
 interface Watch { intake: IntakeView; userId: string; requestId: string; scopeKey: string; epoch: number; taintNoted: boolean; last: string | null; counts: Record<"question" | "approval" | "account", number>; seeded: boolean; live: WorkbenchLive; mode: DeliveryMode | null; streamId: string; lastReadSeq: number; modePending: number; modePendingReason: string | null; childHinted: Set<string>; authority: WorkbenchAuthority; delegated: boolean; connectProvider: string | null; reparked: boolean; request: { text: string; images?: readonly RuntimeImageAttachment[] } | null }
 /** What the coordinator remembers to keep a workbench conversation's running state and approval cards current. */
-interface WorkbenchLive { statusKey: string | null; step: string; stepAt: number; traceAfter: number; offered: Set<string> }
+interface WorkbenchLive { statusKey: string | null; step: string; recent: string[]; stepAt: number; traceAfter: number; offered: Set<string>; steps: TraceStep[] }
 /** A task the bound account runs itself. Workbench uses the same shape: the sender is the account, so requester.accountId equals the principal. */
 const ownAuthority = (sender: ChannelSender, userId: string): RunAuthority =>
   ({ principal: { kind: "account", accountId: userId }, requester: { kind: "channel_member", sender, accountId: userId } });
@@ -181,15 +182,41 @@ const authorityOfIntake = (intake: IntakeView, userId: string): WorkbenchAuthori
   intake.provider === "workbench" && intake.capabilitySource !== null
     ? sharedAuthority(intake.sender, userId, { kind: "account_share", installationId: intake.installationId, pluginIds: [...intake.capabilitySource.pluginIds], shareRevision: intake.capabilitySource.bindingEpoch, requester: { subjectKind: intake.sender.subjectKind, subjectId: intake.sender.subjectId, displayName: intake.sender.displayName } })
     : ownAuthority(intake.sender, userId);
-const freshLive = (): WorkbenchLive => ({ statusKey: null, step: "", stepAt: 0, traceAfter: 0, offered: new Set() });
+const freshLive = (): WorkbenchLive => ({ statusKey: null, step: "", recent: [], stepAt: 0, traceAfter: 0, offered: new Set(), steps: [] });
 /** The task states a workbench conversation shows; the rest (terminal) clear the running state through the result delivery. */
 export const WORKBENCH_TASK_STATES = { queued: "queued", running: "running", waiting_for_input: "waiting_for_input", waiting_for_approval: "waiting_for_approval", waiting_for_account: "account_needed" } as const;
 export type WorkbenchTaskState = typeof WORKBENCH_TASK_STATES[keyof typeof WORKBENCH_TASK_STATES];
 const STATE_TEXT: Record<WorkbenchTaskState, string> = {
   queued: "排队中", running: "任务执行中", waiting_for_input: "等待你回答", waiting_for_approval: "等待你批准", account_needed: "需要连接账号",
 };
-const STEP_SKIP = /^(channel\.|trace\.|task\.(admitted|finished|not_started|waiting_for_input)$)/u;
+/** Trace kinds the run narration reads (all origins); every other step is ignored. */
+const NARRATION_KINDS = new Set(["task.admitted", "run.prepared", "run.started", "run.completed", "run.failed", "model.requested", "model.text", "model.tool.request.completed"]);
+const NARRATION_LIFECYCLE = new Set(["task.admitted", "run.prepared", "run.started", "run.completed", "run.failed"]);
+/** Non-lifecycle steps kept in memory per watched task; older ones fall out (the headline only needs the newest). */
+const NARRATION_KEEP = 400;
+const NARRATION_TEXT_CHARS = 300;
 const STEP_POLL_MS = 2_000;
+/** A trace step reduced to what the presenter reads; long strings are capped so a tracked task holds little memory. */
+/** Keeps every lifecycle step and the newest {@link NARRATION_KEEP} others, in order; trims only once the list has grown past twice that. */
+export function trimNarrationSteps(steps: TraceStep[], keep = NARRATION_KEEP): TraceStep[] {
+  if (steps.length <= keep * 2) return steps;
+  const others = steps.filter(s => !NARRATION_LIFECYCLE.has(s.kind));
+  const dropped = new Set(others.slice(0, Math.max(0, others.length - keep)));
+  return steps.filter(s => !dropped.has(s));
+}
+function compactNarrationStep(item: TraceStep): TraceStep {
+  const obj = (v: unknown): Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {};
+  const pick = (from: Record<string, unknown>, keys: readonly string[]): Record<string, TraceJson> => {
+    const out: Record<string, TraceJson> = {};
+    for (const key of keys) { const v = from[key]; if (typeof v === "string") out[key] = v.slice(0, NARRATION_TEXT_CHARS); }
+    return out;
+  };
+  const d = obj(item.detail);
+  let detail: Record<string, TraceJson> | undefined;
+  if (item.kind === "model.text") detail = pick(d, ["text"]);
+  else if (item.kind === "model.tool.request.completed") detail = { ...pick(d, ["projected_tool_name", "name"]), arguments: pick(obj(d.arguments), ["query", "url", "path", "file_path"]) };
+  return { seq: item.seq, at: item.at, origin: item.origin, kind: item.kind, level: item.level, title: "", ...(detail === undefined ? {} : { detail }) };
+}
 const DECISION_STALE_MS = 60_000;
 const APPROVAL_ITEMS_MAX = 30;
 // eslint-disable-next-line no-control-regex
@@ -1803,11 +1830,11 @@ export class ChannelTaskCoordinator {
   async #workbenchLive(w: Watch, status: string): Promise<void> {
     if (!Object.hasOwn(WORKBENCH_TASK_STATES, status)) return;
     const state = WORKBENCH_TASK_STATES[status as keyof typeof WORKBENCH_TASK_STATES];
-    const step = await this.#latestStep(w);
-    const key = `${state}|${step}`;
+    const { step, recent } = await this.#latestStep(w, state);
+    const key = `${state}|${step}|${recent.join("\u0001")}`;
     if (key !== w.live.statusKey) {
       // `since` is when the request reached the host, so the elapsed time the person sees covers the whole task.
-      const card = { kind: "status", requestId: w.requestId, state, since: w.intake.receivedAt, step };
+      const card = { kind: "status", requestId: w.requestId, state, since: w.intake.receivedAt, step, ...(recent.length > 0 ? { recent } : {}) };
       try {
         const queued = this.#p.ledger.replaceStatusDelivery({ intakeId: w.intake.intakeId, requestId: w.requestId, text: STATE_TEXT[state], cardJson: JSON.stringify(card) });
         if (queued.applied) w.live.statusKey = key;
@@ -1816,25 +1843,42 @@ export class ChannelTaskCoordinator {
     if (status === "waiting_for_approval") await this.#offerApprovals(w);
   }
 
-  /** The newest host-authored step title of the task's trace; never model text, never a delivery bookkeeping step. */
-  async #latestStep(w: Watch): Promise<string> {
+  /**
+   * The run narration for the status line: the presenter's headline over the task's trace, plus up to two earlier beats.
+   * Only a compact copy of the narration-relevant steps is kept (strings capped), so memory stays bounded; the presenter
+   * itself decides what may surface (an accepted one-sentence note, or a tool category with a redacted subject).
+   * A delegated viewer gets tool steps without names or arguments: file names and queries come from the owner's account.
+   */
+  async #latestStep(w: Watch, state: WorkbenchTaskState): Promise<{ step: string; recent: string[] }> {
     const now = (this.#p.now ?? Date.now)();
     const read = this.#p.tasks.trace;
-    if (read === undefined || now - w.live.stepAt < STEP_POLL_MS) return w.live.step;
-    w.live.stepAt = now;
-    try {
-      for (let guard = 0; guard < 10; guard += 1) {
-        const page = await read.call(this.#p.tasks, w.userId, w.requestId, { after: w.live.traceAfter, limit: 200 });
-        for (const item of page.steps) {
-          if (item.origin !== "host" || STEP_SKIP.test(item.kind)) continue;
-          const title = item.title.replace(STEP_CONTROL, " ").trim();
-          if (title !== "") w.live.step = Array.from(title).slice(0, 80).join("");
+    if (read !== undefined && now - w.live.stepAt >= STEP_POLL_MS) {
+      w.live.stepAt = now;
+      try {
+        let changed = false;
+        for (let guard = 0; guard < 10; guard += 1) {
+          const page = await read.call(this.#p.tasks, w.userId, w.requestId, { after: w.live.traceAfter, limit: 200 });
+          for (const item of page.steps) {
+            if (!NARRATION_KINDS.has(item.kind)) continue;
+            // A delegated viewer sees that a step happened, never which tool, file or query it was.
+            const compact = compactNarrationStep(item);
+            w.live.steps.push(w.delegated && item.kind === "model.tool.request.completed" ? { ...compact, detail: {} } : compact);
+            changed = true;
+          }
+          w.live.traceAfter = page.nextAfter;
+          if (!page.hasMore) break;
         }
-        w.live.traceAfter = page.nextAfter;
-        if (!page.hasMore) break;
-      }
-    } catch { /* the step line is best effort */ }
-    return w.live.step;
+        if (changed) {
+          w.live.steps = trimNarrationSteps(w.live.steps);
+          const view = narrate(narrationFromTrace(w.live.steps));
+          w.live.step = Array.from(view.headline.replace(STEP_CONTROL, " ").trim()).slice(0, 80).join("");
+          w.live.recent = view.recent.slice(-2).map(r => Array.from(r.replace(STEP_CONTROL, " ").trim()).slice(0, 80).join("")).filter(r => r !== "");
+        }
+      } catch { /* the step line is best effort */ }
+    }
+    // The narration describes work in progress; while the task waits on the person it would only mislead (the page shows no step then).
+    if (state !== "running" && state !== "queued") return { step: "", recent: [] };
+    return { step: w.live.step, recent: w.live.recent };
   }
 
   /** One `approval_needed` card per pending approval of the task, DWS and self-configuration alike; a later one never changes the status. */

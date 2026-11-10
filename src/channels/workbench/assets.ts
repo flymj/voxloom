@@ -484,6 +484,7 @@ body { background: var(--bg); color: var(--ink); font-size: var(--fs-base); line
   40% { opacity: 1; transform: translateY(-3px); }
 }
 .thinking-step { color: var(--muted); font-size: 12px; margin-top: 4px; overflow-wrap: anywhere; }
+.thinking-recent { color: var(--muted); font-size: 12px; margin-top: 2px; opacity: 0.65; overflow-wrap: anywhere; }
 .task-state { display: flex; flex-direction: column; }
 .approval-card {
   max-width: min(36rem, 100%); background: var(--panel); border: 1px solid var(--line); border-left: 3px solid var(--accent);
@@ -860,10 +861,12 @@ function taskLabel(task) {
   return task.state === "running" ? base + " · " + elapsedText(task.since) : base;
 }
 function thinkingMarkup(name, label, task) {
-  const step = task && task.state === "running" && task.step ? '<div class="thinking-step">' + esc(task.step) + '</div>' : "";
+  const running = Boolean(task && task.state === "running");
+  const step = running && task.step ? '<div class="thinking-step">' + esc(task.step) + '</div>' : "";
+  const recent = running && Array.isArray(task.recent) ? task.recent.slice(0, 2).map(function(item) { return '<div class="thinking-recent">' + esc(item) + '</div>'; }).join("") : "";
   return '<div class="meta">' + esc(name) +
     '</div><div class="task-state"><div class="thinking" aria-label="' + esc(label) +
-    '"><i></i><i></i><i></i></div><div class="task-label" id="task-label">' + esc(label) + '</div>' + step + '</div>';
+    '"><i></i><i></i><i></i></div><div class="task-label" id="task-label">' + esc(label) + '</div>' + step + recent + '</div>';
 }
 function setDrawer(open) {
   shell.classList.toggle("threads-open", open);
@@ -1364,7 +1367,7 @@ function transcriptRows(agent, busy, label) {
       html: function() { return continued ? "" : headMarkup(avatarMarkup(agent.agentId, agent.displayName, false) + '<span class="msg-name">' + esc(agent.displayName) + "</span>", 0); },
       stream: { content: content, html: function() { return renderMarkdown(content, false); } } });
   } else if (busy) {
-    add({ key: "thinking", tag: "article", className: "msg is-bot is-pending", signature: JSON.stringify(["t", agent.displayName, label, state.task && state.task.state === "running" ? state.task.step : ""]),
+    add({ key: "thinking", tag: "article", className: "msg is-bot is-pending", signature: JSON.stringify(["t", agent.displayName, label, state.task && state.task.state === "running" ? [state.task.step, state.task.recent || []] : ""]),
       html: function() { return thinkingMarkup(agent.displayName, label, state.task); } });
   }
   return rows;
@@ -1507,7 +1510,7 @@ function applyWorkbenchEvent(event) {
   }
   if (event.type === "status" && event.phase === "task") {
     if (event.state === "done") { if (!state.task || state.task.requestId === event.requestId) { state.task = null; state.stream = null; } }
-    else state.task = { requestId: event.requestId, state: event.state, since: event.since, step: event.step || "" };
+    else state.task = { requestId: event.requestId, state: event.state, since: event.since, step: event.step || "", recent: Array.isArray(event.recent) ? event.recent : [] };
     return;
   }
   if (event.type === "start" || event.type === "delta") {

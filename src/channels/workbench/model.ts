@@ -101,6 +101,8 @@ export type WorkbenchPushEvent =
     state: WorkbenchTaskState | "done";
     since: number;
     step: string;
+    /** Up to two earlier progress sentences, shown dimmer under the step; absent from older hosts. */
+    recent?: string[];
   }
   | {
     type: "approval";

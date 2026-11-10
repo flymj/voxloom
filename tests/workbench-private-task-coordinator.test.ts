@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { classifyAgentChange } from "../src/admin/agent-change.ts";
 import { decideWorkbenchAdmission, resolveWorkbenchSender } from "../src/accounts/personal-tools/channel-admission.ts";
-import { ChannelTaskCoordinator, type ChannelTaskCoordinatorPorts } from "../src/accounts/personal-tools/channel-coordinator.ts";
+import { ChannelTaskCoordinator, trimNarrationSteps, type ChannelTaskCoordinatorPorts } from "../src/accounts/personal-tools/channel-coordinator.ts";
 import { ChannelTaskLedger, type ClaimedDelivery } from "../src/accounts/personal-tools/channel-ledger.ts";
 import { WORKBENCH_APPROVAL_TEXT } from "../src/accounts/personal-tools/channel-messages.ts";
 import type { SelfUpdateAgent } from "../src/accounts/personal-tools/self-config.ts";
@@ -16,6 +16,7 @@ import { PersonalToolsService, type PersonalExecutorLink } from "../src/accounts
 import { resolvePaths } from "../src/config/paths.ts";
 import { writeProvisionsRoot } from "../src/config/provisions.ts";
 import { Registry } from "../src/storage/registry.ts";
+import type { TraceStep } from "../src/trace/run-trace.ts";
 
 const A = "11111111-1111-4111-8111-111111111111";
 const B = "22222222-2222-4222-8222-222222222222";
@@ -96,6 +97,31 @@ function fixture() {
   const rename = async (name: string) => { await state.self!.invoke("update_config", { expected_revision: def.revision, patch: { displayName: name } }, ctx(`rename-${++renames}`)); };
   return { registry, agent, service, ledger, clock, ports, rename, submit, drain, start, tick, state, writes, held, def: () => def };
 }
+/** The real service with `trace` replaced by a script, so a test chooses the steps (any origin) the narration sees. */
+function scripted(f: ReturnType<typeof fixture>, over: { status?: () => string } = {}) {
+  const steps: TraceStep[] = [];
+  const state = { fail: false, reads: 0 };
+  const trace = async (_user: string, _id: string, options: { after: number; limit: number }) => {
+    state.reads += 1;
+    if (state.fail) throw new Error("trace unavailable");
+    const page = steps.filter(s => s.seq > options.after).slice(0, options.limit);
+    const last = page.at(-1)?.seq ?? options.after;
+    return { taskId: "t", steps: page, nextAfter: last, hasMore: steps.some(s => s.seq > last), total: steps.length };
+  };
+  const tasks = {
+    admitChannelTask: f.service.admitChannelTask.bind(f.service), recordChannelStep: f.service.recordChannelStep.bind(f.service),
+    replyChannelTask: f.service.replyChannelTask.bind(f.service), cancelTask: f.service.cancelTask.bind(f.service), trace,
+    channelTaskOutcome: async (...a: Parameters<typeof f.service.channelTaskOutcome>) => {
+      const real = await f.service.channelTaskOutcome(...a);
+      return over.status === undefined ? real : { ...real, status: over.status() as never };
+    },
+    task: f.service.task.bind(f.service), decideApproval: f.service.decideApproval.bind(f.service),
+  };
+  const push = (kind: string, detail: Record<string, unknown> = {}, origin: "host" | "runtime" = "runtime") => {
+    steps.push({ seq: steps.length + 1, at: 0, origin, kind, level: "info", title: kind, detail: detail as never } as TraceStep);
+  };
+  return { tasks, push, steps, state };
+}
 const statuses = (sent: ClaimedDelivery[]) => sent.filter(d => d.kind === "status").map(d => JSON.parse(d.cardJson!) as Record<string, any>);
 const cards = (sent: ClaimedDelivery[]) => sent.filter(d => d.kind === "approval_needed");
 
@@ -169,13 +195,12 @@ describe("running state", () => {
     const first = statuses(f.drain());
     expect(first).toHaveLength(1);
     expect(first[0]).toMatchObject({ kind: "status", requestId, state: "running", since: f.ledger.getIntake(intakeId)!.receivedAt });
-    expect(first[0]!.step).toBe("执行服务已开始运行"); // a host trace title; the model's words are never a step
-    // a new host step re-queues the same row with the new line, keeping `since`
+    expect(first[0]!.step).toBe("准备就绪"); // the presenter's sentence for the newest narrated step (run.prepared)
+    expect(first[0]!.recent).toEqual(["已收到，正在处理…"]); // earlier beats ride along, at most two
+    // a host step that the narration does not read changes nothing: no new card
     await f.rename("N1");
     await f.tick(c);
-    const second = statuses(f.drain());
-    expect(second).toHaveLength(1);
-    expect(second[0]).toMatchObject({ state: "running", step: "Agent 配置已更新，对之后的运行生效", since: first[0]!.since });
+    expect(statuses(f.drain())).toEqual([]);
     // bookkeeping steps never show: the delivery receipts the coordinator writes itself are skipped
     await f.tick(c, 2);
     expect(statuses(f.drain())).toEqual([]);
@@ -195,23 +220,130 @@ describe("running state", () => {
 
   test("the status is re-offered after a restart and a status row being sent is never changed under the pump", async () => {
     const f = fixture();
-    const c = new ChannelTaskCoordinator(f.ports());
+    const script = scripted(f);
+    script.push("run.started");
+    const c = new ChannelTaskCoordinator(f.ports({ tasks: script.tasks as never }));
     const { intakeId, requestId } = await f.start(c);
     await f.tick(c);
     const [sending] = f.ledger.claimDeliveries("pump", { hostAccountId: A, limit: 5 });
     expect(sending!.dedupeKey).toBe(`status:${requestId}`);
-    await f.rename("N2");
+    expect(JSON.parse(sending!.cardJson!).step).toBe("开始处理");
+    script.push("model.text", { text: "我先查一下资料。" });
+    script.push("model.tool.request.completed", { name: "web_search", arguments: { query: "q" } });
     await f.tick(c);
     // being sent: untouched; the new step is offered again once the send settled
-    expect(JSON.parse(sending!.cardJson!).step).toBe("执行服务已开始运行");
+    expect(JSON.parse(sending!.cardJson!).step).toBe("开始处理");
     f.ledger.settleDelivery("pump", sending!.deliveryId, { status: "sent" });
     await f.tick(c);
-    expect(statuses(f.drain()).map(s => s.step)).toEqual(["Agent 配置已更新，对之后的运行生效"]);
+    expect(statuses(f.drain()).map(s => s.step)).toEqual(["我先查一下资料。"]);
     // a coordinator that restarted re-offers the current state once (idempotent, one row)
-    const again = new ChannelTaskCoordinator(f.ports({ owner: "wb-coord-2" }));
+    const again = new ChannelTaskCoordinator(f.ports({ owner: "wb-coord-2", tasks: script.tasks as never }));
     await f.tick(again, 2);
-    expect(statuses(f.drain()).map(s => s.step)).toEqual(["Agent 配置已更新，对之后的运行生效"]);
+    expect(statuses(f.drain()).map(s => s.step)).toEqual(["我先查一下资料。"]);
     expect(f.ledger.listDeliveries({ intakeId }).filter(d => d.dedupeKey.startsWith("status:"))).toHaveLength(1);
+  });
+
+  test("narration: a model note is the headline; tool steps of every origin derive one when there is no note", async () => {
+    const f = fixture();
+    const script = scripted(f);
+    script.push("task.admitted", {}, "host"); script.push("run.started");
+    const c = new ChannelTaskCoordinator(f.ports({ tasks: script.tasks as never }));
+    await f.start(c);
+    await f.tick(c);
+    expect(statuses(f.drain()).map(s => s.step)).toEqual(["开始处理"]);
+    // a derived sentence from a runtime-origin tool step
+    script.push("model.requested"); script.push("model.tool.request.completed", { projected_tool_name: "web_search", arguments: { query: "季度财报" } });
+    await f.tick(c);
+    expect(statuses(f.drain())[0]).toMatchObject({ state: "running", step: "正在搜索：季度财报", recent: ["已收到，正在处理…", "开始处理"] });
+    // the model's own sentence wins for its turn, its tool included
+    script.push("model.requested"); script.push("model.text", { text: "我对比一下去年的数字。" });
+    script.push("model.tool.request.completed", { name: "read", arguments: { path: "/ws/data/q3.csv" } });
+    await f.tick(c);
+    expect(statuses(f.drain())[0]).toMatchObject({ step: "我对比一下去年的数字。", recent: ["开始处理", "搜索了 1 次"] });
+    // no change, no card (the dedup key covers step and recent)
+    await f.tick(c, 3);
+    expect(statuses(f.drain())).toEqual([]);
+  });
+
+  test("narration privacy: answer-like prose and secret-looking arguments never reach the status card", async () => {
+    const f = fixture();
+    const script = scripted(f);
+    script.push("run.started");
+    const answer = "# 结论\n\n根据 SECRET-ANSWER-TEXT 的分析，我们应当在第四季度削减预算并重组团队。详细理由如下：第一，成本过高；第二，收益不足。";
+    script.push("model.requested"); script.push("model.text", { text: answer });
+    const c = new ChannelTaskCoordinator(f.ports({ tasks: script.tasks as never }));
+    await f.start(c);
+    const all: string[] = [];
+    await f.tick(c); all.push(...f.drain().map(d => d.cardJson ?? ""));
+    // answer text of a turn without tools is never a note
+    expect(all.join("")).not.toContain("SECRET-ANSWER-TEXT");
+    // a long note-shaped prose that came with a tool request is refused too; a secret in the arguments is not echoed
+    script.push("model.requested"); script.push("model.text", { text: answer });
+    script.push("model.tool.request.completed", { name: "bash", arguments: { command: "curl -H 'Authorization: Bearer sk-live-SECRETARG123456789' https://x.test" } });
+    await f.tick(c); all.push(...f.drain().map(d => d.cardJson ?? ""));
+    script.push("model.requested");
+    script.push("model.tool.request.completed", { name: "web_fetch", arguments: { url: "https://user:SECRETURLPASS@host.example/path?token=SECRETQUERY" } });
+    await f.tick(c); all.push(...f.drain().map(d => d.cardJson ?? ""));
+    script.push("model.requested");
+    script.push("model.tool.request.completed", { name: "mcp__srv__lookup_deadbeef", arguments: { api_key: "SECRETKEYVALUE" } });
+    await f.tick(c); all.push(...f.drain().map(d => d.cardJson ?? ""));
+    const text = all.join("\n");
+    expect(text).toContain("正在使用工具：lookup");
+    for (const secret of ["SECRET-ANSWER-TEXT", "SECRETARG", "SECRETURLPASS", "SECRETQUERY", "SECRETKEYVALUE", "curl", "结论"]) expect(text).not.toContain(secret);
+    expect(text).toContain("host.example");
+  });
+
+  test("narration: waiting states show no step, a delegated viewer gets anonymous tool steps, trace errors keep the last line", async () => {
+    const f = fixture();
+    let status = "running";
+    const script = scripted(f, { status: () => status });
+    script.push("run.started");
+    const c = new ChannelTaskCoordinator(f.ports({ tasks: script.tasks as never }));
+    await f.start(c);
+    await f.tick(c);
+    expect(statuses(f.drain()).map(s => s.step)).toEqual(["开始处理"]);
+    // a failing trace read: the previous line stands, the pass survives, no card
+    script.state.fail = true;
+    script.push("model.requested"); script.push("model.tool.request.completed", { name: "web_search", arguments: { query: "x" } });
+    await f.tick(c, 2);
+    expect(statuses(f.drain())).toEqual([]);
+    script.state.fail = false;
+    await f.tick(c);
+    expect(statuses(f.drain()).map(s => s.step)).toEqual(["正在搜索：x"]);
+    // waiting for the person: the old "searching" line would mislead, so the step is empty
+    status = "waiting_for_input";
+    await f.tick(c);
+    expect(statuses(f.drain())).toMatchObject([{ state: "waiting_for_input", step: "" }]);
+    status = "running";
+    await f.tick(c);
+    expect(statuses(f.drain()).map(s => s.step)).toEqual(["正在搜索：x"]);
+  });
+
+  test("narration: a Group-shared (delegated) task narrates the owner's tool steps without names or arguments", async () => {
+    const f = fixture();
+    const script = scripted(f);
+    script.push("run.started");
+    script.push("model.requested"); script.push("model.tool.request.completed", { name: "web_search", arguments: { query: "OWNER-PRIVATE-QUERY" } });
+    const c = new ChannelTaskCoordinator(f.ports({ tasks: script.tasks as never, resolveCapabilitySource: () => ({ accountId: B, pluginIds: ["dws"] }), admission: () => ({ allowed: true }) }));
+    const intakeId = f.submit("go", { agentOwnerId: B, capabilitySource: { accountId: B, pluginIds: ["dws"], bindingEpoch: 1 } });
+    await until(async () => { await c.tick(); return f.ledger.getIntake(intakeId)?.requestId != null; });
+    await f.tick(c, 2);
+    const sent = statuses(f.drain());
+    expect(sent.length).toBeGreaterThan(0);
+    expect(JSON.stringify(sent)).not.toContain("OWNER-PRIVATE-QUERY");
+    expect(sent.at(-1)!.step).toBe("正在处理第 1 步");
+    f.held.resolve({ status: "cancelled" });
+  });
+
+  test("narration memory: lifecycle steps and only the newest others are kept", () => {
+    const mk = (seq: number, kind: string): TraceStep => ({ seq, at: 0, origin: "runtime", kind, level: "info", title: "" });
+    const steps = [mk(1, "task.admitted"), mk(2, "run.started"), ...Array.from({ length: 5_000 }, (_, i) => mk(3 + i, "model.tool.request.completed")), mk(5_003, "run.completed")];
+    const trimmed = trimNarrationSteps(steps);
+    expect(trimmed.length).toBe(400 + 3);
+    expect(trimmed.slice(0, 2).map(s => s.kind)).toEqual(["task.admitted", "run.started"]);
+    expect(trimmed.at(-1)!.kind).toBe("run.completed");
+    expect(trimmed[2]!.seq).toBe(5_003 - 400);
+    expect(trimNarrationSteps(steps.slice(0, 10))).toHaveLength(10);
   });
 
   test("a DingTalk task gets no status delivery", async () => {
