@@ -239,10 +239,14 @@ export function responseError(status: number, payload: unknown): ApiError {
   if (payload && typeof payload === "object" && (payload as {code?:unknown}).code === "platform_model_in_use") {
     const refs = (payload as {references?:unknown}).references;
     const labels = Array.isArray(refs) ? refs.slice(0,50).flatMap(ref => {
-      if(!ref || typeof ref!=="object" || !["agent","session","queued_attempt"].includes(ref.kind) || typeof ref.id!=="string" || typeof ref.modelId!=="string")return [];
+      if(!ref || typeof ref!=="object" || !["agent","session","queued_attempt","pinned_agent_revision","tenant_agent"].includes(ref.kind) || typeof ref.id!=="string" || typeof ref.modelId!=="string")return [];
       return [`${ref.kind}: ${ref.id.slice(0,200)}（${ref.modelId.slice(0,200)}）`];
     }) : [];
-    return new ApiError(status,"platform_model_in_use","模型仍被引用，请先调整："+labels.join("；"));
+    const references = Array.isArray(refs) ? refs.flatMap(ref => {
+      if (!ref || typeof ref !== "object" || !["agent","session","queued_attempt","pinned_agent_revision","tenant_agent"].includes(ref.kind) || typeof ref.id !== "string" || typeof ref.modelId !== "string") return [];
+      return [{kind:ref.kind,id:ref.id,modelId:ref.modelId}];
+    }) : [];
+    return new ApiError(status,"platform_model_in_use","模型仍被引用，请先调整："+labels.join("；"),undefined,undefined,Object.freeze({references}));
   }
 
   const kbCreate = kbCreateError(status, payload);

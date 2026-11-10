@@ -231,7 +231,7 @@ test("references created while waiting on provisions lock block deletion", async
   expect((await deleting).status).toBe(409);
   expect(snapshot(root).catalog["p:m"]).toBeDefined();
 });
-test("actual Runtime fixed sessions are included", async () => {
+test("saved Runtime session defaults do not pin models, regardless of owner", async () => {
   const { sessionManager } = await import("@aerie/agent-core"),
     { readPlatformModelReferences } = await import(
       "../src/config/platform-model-sync.ts"
@@ -250,7 +250,8 @@ test("actual Runtime fixed sessions are included", async () => {
     readPlatformModelReferences(root).some(
       (r) => r.kind === "session" && r.modelId === "p:m",
     ),
-  ).toBe(true);
+  ).toBe(false);
+  expect(readPlatformModelReferences(root).some(r => r.id.startsWith("session-owner:"))).toBe(false);
   store.close();
 });
 test("ownerless legacy directory cannot permanently block synchronization", async () => {

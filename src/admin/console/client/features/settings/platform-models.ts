@@ -9,7 +9,7 @@ type Provision = { revision: number; providers: Provider[]; defaultModel?: { pro
 type Model = { provider: string; model?: string; upstream_model?: string; label?: string; capabilities?: string[]; capability_checks?: Record<string, string> };
 const upstream = (model: Model) => model.model ?? model.upstream_model ?? "";
 type Usage = { modelId: string; upstreamModel: string; globalDefault?: boolean; needsDefaultReplacement?: boolean; agents: Array<{ agentId: string; displayName: string; fields: string[]; modelId: string; backupModelId: string | null }> };
-type Preview = { providerId: string; revision: number; models: string[]; missingModels: string[]; syncToken: string; usages: Usage[]; blockers?: Array<{ modelId: string; upstreamModel: string; kind: string; id: string }>; selected: Set<string>; replacements: Map<string, string> };
+type Preview = { providerId: string; revision: number; models: string[]; missingModels: string[]; syncToken: string; usages: Usage[]; blockers?: Array<{ modelId: string; upstreamModel: string; kind: string; id: string }>; selected: Set<string>; replacements: Map<string, string>; deleting?: boolean };
 const text = (v: FormValues, key: string) => String(v[key] ?? "").trim();
 const labels: Record<string, string> = { text_generation: "文本", streaming: "流式", tool_use: "工具", parallel_tools: "并行工具", reasoning: "推理", image_input: "图片", image_generation: "生图", audio_input: "音频输入", audio_output: "音频输出", structured_output: "结构化", pdf_input: "PDF" };
 const formats: Array<[string, string]> = [["openai", "OpenAI 兼容"], ["openai-responses", "OpenAI Responses"], ["anthropic", "Anthropic"]];
@@ -38,13 +38,13 @@ export function createPlatformModelsPanel(ctx: FeatureContext): FeaturePage {
     if (error instanceof ApiError) {
       if (error.code === "platform_model_in_use") {
         const refs = error.extra?.references;
-        const names: Record<string, string> = { agent: "Agent", session: "会话", queued_attempt: "排队任务" };
+        const names: Record<string, string> = { agent: "Agent", queued_attempt: "未结束任务或持续任务", pinned_agent_revision: "固定 Agent 版本", tenant_agent: "其他账号引用" };
         const detail = Array.isArray(refs) ? refs.map((r: { modelId?: string; kind?: string; id?: string }) => `${r.modelId ?? "模型"} → ${names[r.kind ?? ""] ?? "引用"} ${r.id ?? ""}`).join("；") : "";
-        return "仍有模型正在被引用，请先调整后再删除。" + (detail || error.message);
+        return detail ? "以下模型引用需要先调整：" + detail : error.message;
       }
       if (error.code === "provider_discovery_failed") return "无法读取上游模型列表。请检查上游地址、API Key 及模型列表接口；现有模型未改变，也可手动添加。";
       if (error.code === "provider_discovery_empty") return "上游没有返回可识别的模型，现有模型未改变；可手动添加。";
-      if (error.code === "provider_sync_stale") return "同步预览已失效，请重新读取上游列表，核对 Agent 配置后再应用。";
+      if (error.code === "provider_sync_stale") return "引用或模型目录已变化，请重新读取并预览后再应用。";
       if (error.code === "provider_sync_replacement_required") return "请为所有受影响的模型选择替代模型。";
       if (error.code === "provider_sync_invalid_replacement") return "替代模型不可用，或与 Agent 的主模型、备用模型冲突，请重新选择。";
       if (error.code === "platform_default_backup_collision") return "新的平台默认模型与已有备用模型冲突。请选择其他模型，或先由所属账号调整备用模型、核对会话使用的 Agent 版本，再重新同步。";
@@ -131,20 +131,20 @@ export function createPlatformModelsPanel(ctx: FeatureContext): FeaturePage {
       editor.replaceChildren(form.node, button("取消编辑", () => { if (!busy()) void run(async () => {}); }));
     });
   }
-  function discover(p: Provider) {
+  function discover(p: Provider, deleting = false) {
     void run(async () => {
       const latest = data.providers.find(item => item.providerId === p.providerId); if (!latest) throw new ApiError(404, "not_found", "供应商已不存在。"); p = latest;
       if (locked) { message.textContent = "请先重新读取，核对上次操作结果。"; return; }
-      clearPreview(); message.textContent = "正在读取上游模型列表…";
-      const result = await ctx.request(path(p.providerId, "discover"), { method: "POST", body: {} }) as Omit<Preview, "selected" | "replacements">;
+      clearPreview(); message.textContent = deleting ? "正在核对受影响的引用…" : "正在读取上游模型列表…";
+      const result = await ctx.request(path(p.providerId, deleting ? "delete-preview" : "discover"), { method: "POST", body: {} }) as Omit<Preview, "selected" | "replacements">;
       guard();
       if (result.providerId !== p.providerId || result.revision !== data.revision || !Array.isArray(result.models) || result.models.some(m => typeof m !== "string") || !Array.isArray(result.missingModels)
         || typeof result.syncToken !== "string" || !/^[a-f0-9]{64}$/u.test(result.syncToken) || !Array.isArray(result.usages)
         || result.usages.some(u => !u || typeof u.modelId !== "string" || typeof u.upstreamModel !== "string" || !Array.isArray(u.agents)
           || u.agents.some(a => !a || typeof a.agentId !== "string" || typeof a.displayName !== "string" || typeof a.modelId !== "string" || (a.backupModelId !== null && typeof a.backupModelId !== "string") || !Array.isArray(a.fields) || a.fields.some(f => typeof f !== "string")))) throw new ApiError(409, "revision_conflict", "目录已变化，请重新读取。");
-      const chosen = new Set(p.models.filter(model => result.models.includes(model)));
-      for (const model of result.models) if (chosen.size < 128) chosen.add(model);
-      preview = { ...result, selected: chosen, replacements: new Map() }; message.textContent = ""; renderPreview();
+      const chosen = new Set(deleting ? [] : p.models.filter(model => result.models.includes(model)));
+      if (!deleting) for (const model of result.models) if (chosen.size < 128) chosen.add(model);
+      preview = { ...result, deleting, selected: chosen, replacements: new Map() }; message.textContent = ""; renderPreview();
     });
   }
   function renderPreview() {
@@ -173,18 +173,18 @@ export function createPlatformModelsPanel(ctx: FeatureContext): FeaturePage {
     };
     const candidates = () => Object.entries(catalog).filter(([, model]) => data.providers.some(source => source.providerId === model.provider && source.models.includes(upstream(model)))
       && (model.provider !== plan.providerId || plan.selected.has(upstream(model))));
-    const apply = button("应用同步", () => { void run(async () => {
+    const apply = button(plan.deleting ? "迁移并删除供应商" : "应用同步", () => { void run(async () => {
       if (preview !== plan || plan.providerId !== selected || plan.revision !== data.revision) return;
       const removed = p.models.filter(m => !plan.selected.has(m));
       const lostShares = p.sharedModels.filter(m => removed.includes(m));
       const replacements = required().map(row => ({ fromModelId: row.usage.modelId, toModelId: plan.replacements.get(row.key)!, ...(row.agent ? { agentId: row.agent.agentId } : {}) }));
       if (replacements.some(item => !item.toModelId) || blockers().length || conflictingAgents().length) return;
       const primaryChanged = required().some(row => row.agent?.fields.includes("modelId") || !row.agent && row.usage.globalDefault);
-      if (!await confirm(`同步 ${p.label}：登记 ${plan.selected.size} 个模型。${removed.length ? "移除：" + removed.join("、") + "。" : "保留全部旧模型。"}${replacements.length ? "替换引用：" + replacements.map(item => (item.agentId ? plan.usages.flatMap(u => u.agents).find(a => a.agentId === item.agentId)?.displayName + " · " : "") + item.fromModelId + " → " + item.toModelId).join("；") + "。" : ""}${primaryChanged ? "更换主模型时恢复模型默认思考等级（自动档保留）。" : ""}${lostShares.length ? "同时收回授权：" + lostShares.join("、") + "。" : "保留已有授权范围。"}`)) return;
-      guard(); await write(path(p.providerId, "sync"), { revision: plan.revision, models: [...plan.selected], syncToken: plan.syncToken, replacements });
-      guard(); clearPreview(); await load(); message.textContent = "模型同步完成。新增模型默认未授权。";
+      if (!await confirm(`${plan.deleting ? `删除供应商 ${p.label}：移除 ${p.models.length} 个模型和连接凭据。` : `同步 ${p.label}：登记 ${plan.selected.size} 个模型。`}${removed.length ? "移除：" + removed.join("、") + "。" : "保留全部旧模型。"}${replacements.length ? "替换引用：" + replacements.map(item => (item.agentId ? plan.usages.flatMap(u => u.agents).find(a => a.agentId === item.agentId)?.displayName + " · " : "") + item.fromModelId + " → " + item.toModelId).join("；") + "。" : ""}${primaryChanged ? "更换主模型时恢复模型默认思考等级（自动档保留）。" : ""}${lostShares.length ? "同时收回授权：" + lostShares.join("、") + "。" : "保留已有授权范围。"}`)) return;
+      guard(); await write(path(p.providerId, plan.deleting ? "delete" : "sync"), { revision: plan.revision, ...(!plan.deleting ? { models: [...plan.selected] } : {}), syncToken: plan.syncToken, replacements });
+      guard(); clearPreview(); await load(); message.textContent = plan.deleting ? "引用已迁移，供应商已删除。" : "模型同步完成。新增模型默认未授权。";
     }, false); }, "button primary");
-    const update = () => { count.textContent = `已选 ${plan.selected.size} / 128 · 上游返回 ${plan.models.length} 个 · 移除 ${p.models.filter(m => !plan.selected.has(m)).length} 个`;
+    const update = () => { count.textContent = plan.deleting ? `删除 ${p.models.length} 个模型 · 收回 ${p.sharedModels.length} 个模型的授权` : `已选 ${plan.selected.size} / 128 · 上游返回 ${plan.models.length} 个 · 移除 ${p.models.filter(m => !plan.selected.has(m)).length} 个`;
       const conflicts = conflictingAgents(); pairWarning.hidden = !conflicts.length;
       pairWarning.textContent = conflicts.length ? "主模型与备用模型不能相同，请为以下 Agent 重新选择：" + conflicts.map(a => a.displayName).join("、") : "";
       apply.disabled = working || plan.selected.size > 128 || locked || blockers().length > 0 || conflicts.length > 0 || required().some(row => !plan.replacements.get(row.key)); };
@@ -204,38 +204,33 @@ export function createPlatformModelsPanel(ctx: FeatureContext): FeaturePage {
           if (options.some(([id]) => id === control.value)) plan.replacements.set(key, control.value); else plan.replacements.delete(key);
           update();
         });
-        const affected = agent ? agent.fields.filter(f => f !== "defaultModel").map(f => roles[f] ?? f).join("、")
+        const affected = agent ? agent.agentId + " · " + agent.fields.filter(f => f !== "defaultModel").map(f => roles[f] ?? f).join("、")
           : usage.globalDefault ? "平台默认模型；" + usage.agents.filter(a => a.fields.includes("defaultModel")).map(a => a.displayName).join("、") : "会话默认模型";
         replacementsHost.append(field((agent ? agent.displayName + " · " : "") + usage.modelId + " →", control, affected));
         if (!options.length) replacementsHost.append(note(usage.globalDefault && !agent ? "暂无可用的已授权平台默认模型，请先配置模型授权，再重新同步。" : "暂无可用替代模型，请先登记其他模型，再重新同步。", "hint warning"));
       });
       for (const blocked of blockers()) {
-        const hint = blocked.kind === "queued_attempt" ? "任务或持续任务仍在使用旧模型，结束或取消后请重新同步："
-          : blocked.kind === "tenant_agent" ? "其他账号的 Agent 仍在使用旧模型，请由所属账号切换后重新同步："
-          : "固定版本的会话仍引用旧模型，请调整会话配置后重新同步：";
-        replacementsHost.append(note(hint + blocked.id, "hint warning"));
+        const hint = blocked.kind === "queued_attempt" ? "任务或持续任务仍在使用旧模型，结束或取消后请重新预览："
+          : blocked.kind === "tenant_agent" ? "其他账号的配置或任务仍在使用旧模型，请由所属账号调整后重新预览："
+          : "安装配置固定的 Agent 版本仍引用旧模型，请切换固定版本后重新预览：";
+        replacementsHost.append(note(blocked.modelId + " · " + hint + blocked.id, "hint warning"));
       }
     };
-    previewHost.append(el("h3", "", "同步预览"), note("远端已不存在的模型将从本地移除；被 Agent 使用的模型须先选择替代项。新增模型不会自动扩大授权范围。"));
-    for (const model of p.models.filter(model => !plan.models.includes(model))) list.append(note(model + " · 远端已不存在，将移除", "hint warning"));
-    for (const model of plan.models) {
+    previewHost.append(el("h3", "", plan.deleting ? "删除预览" : "同步预览"), note(plan.deleting ? "仅列出该供应商受影响的配置和未结束任务。请选择替代模型；闲置会话不会阻止删除，新一轮执行读取 Agent 当前模型配置。" : "远端已不存在的模型将从本地移除；被 Agent 使用的模型须先选择替代项。新增模型不会自动扩大授权范围。"));
+    if (plan.deleting && !required().length && !blockers().length) previewHost.append(note("没有需要迁移的引用，可以直接删除。"));
+    if (!plan.deleting) for (const model of p.models.filter(model => !plan.models.includes(model))) list.append(note(model + " · 远端已不存在，将移除", "hint warning"));
+    for (const model of plan.deleting ? [] : plan.models) {
       const existing = p.models.includes(model);
       list.append(check("sync-model-" + list.children.length, model + (existing ? " · 已登记" : " · 新增"), plan.selected.has(model), value => {
         if (!current() || preview !== plan || working) return;
         if (value) plan.selected.add(model); else plan.selected.delete(model); renderReplacements(); update();
       }));
     }
-    const actions = el("div", "provider-actions"); actions.append(count, button("取消同步", () => { if (!busy()) clearPreview(); }), apply);
+    const actions = el("div", "provider-actions"); actions.append(count, button(plan.deleting ? "取消删除" : "取消同步", () => { if (!busy()) clearPreview(); }), apply);
     previewHost.append(list, replacementsHost, pairWarning, actions); renderReplacements(); update();
   }
   function removeProvider(p: Provider) {
-    void run(async () => {
-      const latest = data.providers.find(item => item.providerId === p.providerId); if (!latest) throw new ApiError(404, "not_found", "供应商已不存在。"); p = latest;
-      clearPreview();
-      const defaultWarning = data.defaultModel?.providerId === p.providerId ? `平台默认模型 ${data.defaultModel.model} 也将清除。` : "";
-      if (!await confirm(`删除供应商 ${p.label}？将移除 ${p.models.length} 个模型和连接凭据，收回 ${p.sharedModels.length} 个模型的授权。${defaultWarning}仍被 Agent、会话或排队任务引用时，删除会被阻止。`)) return;
-      guard(); await write(path(p.providerId, "delete"), { revision: data.revision }); guard(); await load(); message.textContent = "供应商已删除。";
-    });
+    discover(p, true);
   }
   function removeModel(p: Provider, model: string) {
     void run(async () => {

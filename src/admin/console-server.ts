@@ -166,7 +166,6 @@ import {
   withDefaultModel,
   withProviderProvision,
   withoutChannelProvision,
-  withoutProviderProvision,
 } from "../config/provisions.ts";
 import type { AccountWorkerPool } from "../accounts/worker-manager.ts";
 import { applyAgentModelDefault } from "./agent-model-defaults.ts";
@@ -3034,12 +3033,14 @@ async function routeRequest(
     if (!("payload" in result)) return jsonResponse(result.status, result.failure);
     return jsonResponse(200, { ...presentProvisions(result.payload), modelSync: readPlatformModelSyncStatus(provisionsRoot) });
   }
-  const provisionProviderModels = path.match(/^\/api\/admin\/v1\/provisions\/providers\/([^/]+)\/(discover|sync)$/u);
+  const provisionProviderModels = path.match(/^\/api\/admin\/v1\/provisions\/providers\/([^/]+)\/(discover|sync|delete-preview)$/u);
   if (provisionProviderModels !== null && request.method === "POST") {
     const providerId = decodeURIComponent(provisionProviderModels[1]!);
     const body = await requestBody(request);
-    if (provisionProviderModels[2] === "discover") z.object({}).strict().parse(body);
-    const result = provisionProviderModels[2] === "discover"
+    if (provisionProviderModels[2] !== "sync") z.object({}).strict().parse(body);
+    const result = provisionProviderModels[2] === "delete-preview"
+      ? await admin.previewProviderDeletion(provisionsRoot, providerId)
+      : provisionProviderModels[2] === "discover"
       ? await admin.previewProviderSynchronization(provisionsRoot, providerId)
       : await admin.applyProviderSynchronization(provisionsRoot, providerId, body);
     return jsonResponse(result.status, result.body);
@@ -3047,14 +3048,8 @@ async function routeRequest(
   const provisionProviderDelete = path.match(/^\/api\/admin\/v1\/provisions\/providers\/([^/]+)\/delete$/u);
   if (provisionProviderDelete !== null && request.method === "POST") {
     const providerId = decodeURIComponent(provisionProviderDelete[1]!);
-    const body = z.object({ revision: z.number().int().nonnegative().optional() }).strict().parse(await requestBody(request));
-    const result = await mutateProvisionsRoot(provisionsRoot, (current) => {
-      if (body.revision !== undefined && current.revision !== body.revision) return { status: 409 as const, failure: { code: "revision_conflict" } };
-      if (!current.providers.some(p => p.providerId === providerId)) return { status: 404 as const, failure: { code: "not_found" } };
-      return { status: 200 as const, payload: withoutProviderProvision(current, providerId) };
-    });
-    if (!("payload" in result)) return jsonResponse(result.status, result.failure);
-    return jsonResponse(200, { ...presentProvisions(result.payload), modelSync: readPlatformModelSyncStatus(provisionsRoot) });
+    const result = await admin.applyProviderSynchronization(provisionsRoot, providerId, await requestBody(request), true);
+    return jsonResponse(result.status, result.body);
   }
   const provisionChannelDelete = path.match(/^\/api\/admin\/v1\/provisions\/channels\/([^/]+)\/delete$/u);
   if (provisionChannelDelete !== null && request.method === "POST") {
