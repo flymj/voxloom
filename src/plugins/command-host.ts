@@ -10,6 +10,7 @@ import { getPersonalIsolationCapabilities, preparePersonalIsolation, type Prepar
 import type { PersonalExternalIdentity, PersonalProcessIntent, PersonalProviderClaim } from '../accounts/personal-tools/model.ts';
 import { PersonalProcessHost, PersonalProcessHostError, type PersonalProcessOutcome } from '../accounts/personal-tools/process-host.ts';
 import { runtimeProcessGroupId } from '../accounts/personal-tools/process-evidence.ts';
+import { validateHttpProxy } from '../config/http-proxy.ts';
 import { joinedArgvBytes, nativeCliArgTooLong, NATIVE_CLI_MAX_ARGV_COUNT, NATIVE_CLI_MAX_JOINED_ARGV_BYTES } from '../executor/native-cli-contract.ts';
 import type { ResolvedPluginDependency } from './dependencies.ts';
 import type { PluginResourceSelection } from './model.ts';
@@ -85,14 +86,11 @@ function validArgv(argv: readonly string[]) { if (!Array.isArray(argv) || argv.l
     throw Error('native_cli_arg_forbidden'); }
 /** Operator configuration only; never inherit an ambient proxy or proxy local OAuth callbacks. */
 export function pluginProxyEnvironment(pluginId: string, env: Record<string, string | undefined> = process.env): Record<string, string> {
-    const key = pluginId === 'a1' ? 'VOXLOOM_A1_HTTP_PROXY' : pluginId === 'dws' ? 'VOXLOOM_DWS_HTTP_PROXY' : null;
+    const key = ['a1', 'dws', 'github'].includes(pluginId) ? `VOXLOOM_${pluginId.toUpperCase()}_HTTP_PROXY` : null;
     const value = key ? env[key] : undefined;
     if (!value) return {};
-    try {
-        const url = new URL(value);
-        if (/[\s\x00-\x1f\x7f]/.test(value) || !['http:', 'https:'].includes(url.protocol) || !url.hostname || url.username || url.password || url.pathname !== '/' || url.search || url.hash) throw Error();
-    } catch { throw Error('plugin_proxy_invalid'); }
-    return { HTTP_PROXY: value, HTTPS_PROXY: value, NO_PROXY: 'localhost,127.0.0.1,::1' };
+    const proxy = validateHttpProxy(value, 'plugin_proxy_invalid');
+    return { HTTP_PROXY: proxy, HTTPS_PROXY: proxy, NO_PROXY: 'localhost,127.0.0.1,::1' };
 }
 function within(root: string, path: string) { const rel = relative(root, path); return !isAbsolute(rel) && rel !== '..' && !rel.startsWith('../'); }
 function privatePath(root: string, path: string) { if (!isAbsolute(path) || !within(root, path) || realpathSync(path) !== path)
@@ -189,6 +187,9 @@ export class PluginCommandHost {
                     environment[key] = value;
                 }
                 Object.assign(environment, pluginProxyEnvironment(request.pluginId));
+                // The static A1 CLI's Go user lookup needs USER and the scoped HOME when
+                // the host account is supplied by NSS and has no local passwd entry.
+                if (request.pluginId === 'a1' && process.platform === 'linux') environment.USER ??= 'voxloom';
                 for (const [key, value] of Object.entries(environment))
                     if (['HOME', 'TMPDIR'].includes(key) || key.startsWith('XDG_') || /(?:_DIR|_ROOT|_HOME)$/.test(key)) {
                         if (!within(root, value) && !(temporaryRoot && within(temporaryRoot, value)))

@@ -113,7 +113,10 @@ export function removeSeededTenant(platformPaths: VoxLoomPaths, accountId: strin
 
 export function accountWorkerEnvironment(layout: AccountTenantLayout, options?: { sharedSkillRoots?: readonly SkillRootEntry[]; skillSourceHosts?: readonly string[]; gitHosts?: readonly string[]; webAccessDefault?: "1" | "0" }): Record<string, string> {
   const environment: Record<string, string> = {};
-  for (const key of ["PATH", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "VOXLOOM_A1_HTTP_PROXY", "VOXLOOM_DWS_HTTP_PROXY"]) {
+  for (const key of [
+    "PATH", "LANG", "LC_ALL", "TZ", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS",
+    "VOXLOOM_A1_HTTP_PROXY", "VOXLOOM_DWS_HTTP_PROXY", "VOXLOOM_GITHUB_HTTP_PROXY", "VOXLOOM_WEB_HTTP_PROXY",
+  ]) {
     const value = process.env[key];
     if (value !== undefined) environment[key] = value;
   }

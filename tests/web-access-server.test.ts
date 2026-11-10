@@ -66,6 +66,39 @@ async function rpc(
   });
 }
 
+test("web_fetch uses the configured proxy and still blocks private redirects", async () => {
+  const requests: string[] = [];
+  const proxy = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      requests.push(request.url);
+      if (new URL(request.url).pathname === "/redirect") {
+        return Response.redirect("http://127.0.0.1/");
+      }
+      return new Response("response from proxy", { headers: { "content-type": "text/plain" } });
+    },
+  });
+  const previous = process.env.VOXLOOM_WEB_HTTP_PROXY;
+  process.env.VOXLOOM_WEB_HTTP_PROXY = proxy.url.origin;
+  const start = startWebAccessServer({ config: keylessConfig(), hostname: "127.0.0.1" });
+  if (previous === undefined) delete process.env.VOXLOOM_WEB_HTTP_PROXY;
+  else process.env.VOXLOOM_WEB_HTTP_PROXY = previous;
+  const server = await start;
+  try {
+    const call = async (path: string) => (await rpc(server, {
+      jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: { name: "web_fetch", arguments: { url: `http://proxy-test.example.invalid${path}` } },
+    })).json();
+    expect(await call("/page")).toMatchObject({ result: { content: [{ text: expect.stringContaining("response from proxy") }] } });
+    expect(await call("/redirect")).toMatchObject({ result: { isError: true, content: [{ text: expect.stringContaining("blocked_url") }] } });
+    expect(requests).toEqual(["http://proxy-test.example.invalid/page", "http://proxy-test.example.invalid/redirect"]);
+  } finally {
+    await server.close();
+    proxy.stop(true);
+  }
+});
+
 test("web access server rejects unauthenticated JSON-RPC", async () => {
   const server = await startWebAccessServer({ config: braveConfig(), fetchImpl: routedFetch() });
   try {
