@@ -197,7 +197,8 @@ test.each([
       drafts = await (await f.call(f.a, base + "/drafts")).json() as typeof drafts;
       if (!drafts.length) await Bun.sleep(50);
     }
-    expect(drafts).toHaveLength(1);
+    const draftFailure = drafts.length ? "" : JSON.stringify({ requests, tasks: await (await f.call(f.a, "personal-tasks")).json() });
+    expect(drafts, draftFailure).toHaveLength(1);
     if (change !== "crossowner") expect(await (await f.call(f.b, base + "/drafts")).json()).toEqual([]);
     let draft = drafts[0]!;
     if (change === "after") {

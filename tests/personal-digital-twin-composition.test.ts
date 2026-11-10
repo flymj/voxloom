@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -6,9 +7,97 @@ import { join } from "node:path";
 import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
 import { TwinHost } from "../src/accounts/personal-tools/digital-twin/composition.ts";
 import * as composition from "../src/accounts/personal-tools/digital-twin/composition.ts";
+import { TwinDelivery } from "../src/accounts/personal-tools/digital-twin/delivery.ts";
+import { TwinTriggerConsumer } from "../src/accounts/personal-tools/digital-twin/admission.ts";
+import { normalizeTwinShareScope } from "../src/accounts/personal-tools/digital-twin/share-scope.ts";
 import { installBuiltinFixture, removeBuiltinFixture } from "./helpers/plugin-builtins.ts";
 
 const owner = "11111111-1111-4111-8111-111111111111";
+test.each(["fence-unreadable", "disabled"])("completion ACK respects real resource preflight for %s groups", async scenario => {
+  const path = realpathSync(mkdtempSync(join(tmpdir(), "twin-completion-fence-")));
+  const control = PersonalControlStore.open(path, { isUserEnabled: () => true }), store = control.digitalTwins();
+  const identity = { ownerAccountId: owner, organizationId: "org", subjectId: "self", generation: 1 };
+  store.saveConfig(owner, { agentId: "agent", identity }, 0);
+  const [candidate] = store.saveCandidates(identity, [{ conversationId: "room", name: "Room" }], Date.now());
+  const [group] = store.selectGroups(identity, [candidate!.id], Date.now());
+  const host = new TwinHost(control, { twinAdmissionPort: () => ({ snapshot: () => ({ groupId: group!.id }) } as never) }, { list: () => [] });
+  let acknowledged = false;
+  try {
+    if (scenario === "fence-unreadable") {
+      const scope = normalizeTwinShareScope({
+        plugins: [], mcp: [], confirmations: [], skills: { items: [], maxLevel: "read" }, knowledge: { items: [], mode: "follow_twin" },
+      });
+      const db = new Database(join(path, "control", "personal-tools.sqlite"));
+      try { db.query("UPDATE twin_groups SET scope_json=? WHERE id=?").run(JSON.stringify(scope), group!.id); } finally { db.close(); }
+      (host as any).resourceFence.has = () => { throw Error("fence storage unavailable"); };
+      await expect((host as any).completeDeliveryTask(owner, "task", async () => { acknowledged = true; })).rejects.toThrow("twin_resource_unavailable");
+      expect(acknowledged).toBe(false);
+      expect((host as any).held.has(owner)).toBe(true);
+    } else {
+      // The selected group is disabled and has no resource issue: no notice or
+      // speculative retry should block its ordinary cancellation ACK.
+      await (host as any).completeDeliveryTask(owner, "task", async () => { acknowledged = true; });
+      expect(acknowledged).toBe(true);
+    }
+    expect(store.deliveryHistory(owner, 10)).toEqual([]);
+  } finally { await host.stop(); host.close(); control.close(); rmSync(path, { recursive: true, force: true }); }
+});
+test.each(["unknown", "cancelling", "cancelled"] as const)("resource notice precedes the revoked %s task ACK and survives repeated reconciliation", async status => {
+  const path = realpathSync(mkdtempSync(join(tmpdir(), "twin-completion-notice-")));
+  const control = PersonalControlStore.open(path, { isUserEnabled: () => true }), store = control.digitalTwins();
+  installBuiltinFixture(control, owner, "dws");
+  const claim = control.claimProvider(owner, "dws", "auth"), attempt = randomUUID(), candidate = control.beginCandidate(claim, attempt);
+  control.activateCandidate(claim, attempt, candidate.generation, { subjectId: "self", organizationId: "org", displayName: "Owner" }, [{ id: "dws", ready: true, reason: null }]);
+  control.releaseClaim(claim);
+  const identity = { ownerAccountId: owner, organizationId: "org", subjectId: "self", generation: candidate.generation };
+  store.saveConfig(owner, { agentId: "agent", identity }, 0);
+  store.saveConfig(owner, { agentId: "agent", identity, enabled: true }, 1);
+  const [found] = store.saveCandidates(identity, [{ conversationId: "room", name: "Room" }], Date.now());
+  const [selected] = store.selectGroups(identity, [found!.id], Date.now());
+  const group = store.updateGroup(owner, selected!.id, { enabled: true, replyMode: "automatic" }, 1);
+  const snapshot = { version: 2 as const, twinId: store.legacyDefaultId(owner)!, identity, conversationId: "room", triggerMessageId: "question", senderId: "sender", groupId: group.id, groupRevision: group.revision, configRevision: 2, replyMode: "automatic" as const, agentId: "agent", agentRevision: 1, scopeFingerprint: group.shareScope.fingerprint };
+  let resultReads = 0;
+  const port = { admit: async () => ({ taskId: "task" }), cancel: async () => {}, result: async () => ({ status: resultReads++ === 0 ? "running" : status, text: null, reason: "authority_changed" }), snapshot: () => snapshot };
+  const host = new TwinHost(control, { twinAdmissionPort: () => port }, { list: () => [] });
+  // Resource detection itself is covered by resource-authority tests. Hold its
+  // answer fixed here to exercise the terminal ACK boundary without a timer.
+  let preparationFails = true;
+  (host as any).prepareGroup = async () => { if (preparationFails) throw Error("resource read interrupted"); return false; };
+  (host as any).resourceIssues.set(group.id, "changed");
+  const trigger = { conversationId: "room", messageId: "question", senderId: "sender", text: "question" }, now = Date.now();
+  store.ingest(identity, { type: "message", ...trigger }, "self", now, 1);
+  store.ingest(identity, { type: "mention", ...trigger }, "self", now, 1);
+  const admission = new TwinTriggerConsumer(store, identity, port);
+  let acknowledgements = 0, noticeBeforeAck = false, sends = 0;
+  const delivery = new TwinDelivery(store, {
+    recoverActive: () => store.activeForOwner(owner).map(active => ({ ...active, revoked: true })),
+    result: port.result,
+    complete: async (_conversation, taskId) => (host as any).completeDeliveryTask(owner, taskId, async () => {
+      acknowledgements++;
+      noticeBeforeAck = store.deliveryHistory(owner, 10).some(draft => draft.kind === "resource_notice");
+      store.completeAdmittedTrigger(identity, "room", taskId);
+    }),
+  }, { snapshot: () => snapshot, isCurrent: () => false, isResultCurrent: () => false }, () => ({ send: async () => { sends++; return { status: "accepted" }; } }));
+  try {
+    await admission.consumeNext(now + 1);
+    // tick's first read can still be running; delivery sees the newer outcome.
+    expect((await port.result()).status).toBe("running");
+    await expect(delivery.reconcileTask("task")).rejects.toThrow("resource read interrupted");
+    expect(store.activeForOwner(owner)).toHaveLength(1);
+    expect(acknowledgements).toBe(0);
+    preparationFails = false;
+    await delivery.reconcileTask("task");
+    await delivery.reconcileTask("task");
+    expect(noticeBeforeAck).toBe(true);
+    expect(acknowledgements).toBe(1);
+    expect(store.activeForOwner(owner)).toEqual([]);
+    const drafts = store.deliveryHistory(owner, 10);
+    expect(drafts).toHaveLength(1);
+    expect(drafts[0]).toMatchObject({ kind: "resource_notice", text: "本次结果未发送：本群共享授权已发生变化，请共享所有者重新确认授权。" });
+    expect(JSON.stringify(drafts)).not.toContain("Controlled answer");
+    expect(sends).toBe(0);
+  } finally { await delivery.drain(); await admission.drain(); await host.stop(); host.close(); removeBuiltinFixture(path); control.close(); rmSync(path, { recursive: true, force: true }); }
+});
 test("the owner group facade shows only the current identity without deleting history", async () => {
   const path=realpathSync(mkdtempSync(join(tmpdir(),"twin-host-groups-"))),control=PersonalControlStore.open(path,{isUserEnabled:()=>true}),store=control.digitalTwins();
   const first={ownerAccountId:owner,organizationId:"org",subjectId:"person",generation:1};
