@@ -331,3 +331,104 @@ test("P2-3: a group-sourced task never receives the person layer, and a forget t
   await w.settle(after.request.requestId, A);
   expect(memoryBlock(w.runs[2]!) ?? "").not.toContain(PERSON_FACT);
 });
+
+// ---- C1 offer block / C2 outline ----
+import { adminRefusal } from "../src/accounts/personal-tools/admin-protocol.ts";
+import { PersonalTraceStore } from "../src/trace/trace-store.ts";
+import { renderSkillDraftOffer, SKILL_OFFERED_EVENT } from "../src/memory/skill-candidates.ts";
+
+const ADMIN = { admin: { context: () => null, tenant: null } };
+const draftBlock = (run: Record<string, any>): string | undefined => (run.instructions as string[]).find(text => text.startsWith("MEMORY_SKILL_DRAFTS"));
+const addDraft = (w: Awaited<ReturnType<typeof world>>, name = "memory-smoke-all") =>
+  w.manager.open({ accountId: A, agentId: w.agent1.agentId }).memory().addSkillCandidate({ name, description: "你多次提到的做法：发布前跑冒烟。", body: "# t\n\n1. a\n", sourceIds: [`src-${name}`], createdAt: 1 })!;
+
+test("C1: a pending un-offered draft is offered once to an owner-triggered run that holds the draft tools, and marked offered when bound", async () => {
+  const w = await world(true, ADMIN);
+  const draft = addDraft(w);
+  const first = await w.ask(A, w.agent1, ASK);
+  await w.settle(first.request.requestId, A);
+  const block = draftBlock(w.runs[0]!)!;
+  expect(block).toContain("- memory-smoke-all — 你多次提到的做法");
+  expect(block).toContain("dismiss_skill_candidate");
+  expect((w.runs[0]!.instructionBlocks as Array<{ name: string; stability: string }>).find(b => b.name === "memory_skill_drafts")).toMatchObject({ stability: "suffix" });
+  const memory = w.manager.open({ accountId: A, agentId: w.agent1.agentId }).memory();
+  expect(memory.auditEvents([SKILL_OFFERED_EVENT]).map(e => e.detail)).toEqual([{ candidateId: draft.candidateId }]);
+  expect(memory.skillCandidate(draft.candidateId)!.state).toBe("pending");
+  const second = await w.ask(A, w.agent1, "另一个问题");
+  await w.settle(second.request.requestId, A);
+  expect(draftBlock(w.runs[1]!)).toBeUndefined();
+  expect(memory.auditEvents([SKILL_OFFERED_EVENT])).toHaveLength(1);
+});
+
+test("C1: at most two drafts per offer, the rest wait for the next run", async () => {
+  const w = await world(true, ADMIN);
+  ["memory-a-one", "memory-b-two", "memory-c-three"].forEach(name => addDraft(w, name));
+  await w.settle((await w.ask(A, w.agent1, ASK)).request.requestId, A);
+  expect(draftBlock(w.runs[0]!)!.match(/^- /gmu)).toHaveLength(2);
+  await w.settle((await w.ask(A, w.agent1, "再问一个")).request.requestId, A);
+  expect(draftBlock(w.runs[1]!)!.match(/^- /gmu)).toHaveLength(1);
+  const names = [...draftBlock(w.runs[0]!)!.matchAll(/^- (\S+)/gmu), ...draftBlock(w.runs[1]!)!.matchAll(/^- (\S+)/gmu)].map(m => m[1]).sort();
+  expect(names).toEqual(["memory-a-one", "memory-b-two", "memory-c-three"]);
+});
+
+test("C1: no block without the draft tools (admin not wired), for a group-sourced task, or with no pending draft; nothing is marked offered", async () => {
+  const bare = await world(true);
+  addDraft(bare);
+  await bare.settle((await bare.ask(A, bare.agent1, ASK)).request.requestId, A);
+  expect(draftBlock(bare.runs[0]!)).toBeUndefined();
+  expect(bare.manager.open({ accountId: A, agentId: bare.agent1.agentId }).memory().auditEvents([SKILL_OFFERED_EVENT])).toHaveLength(0);
+
+  const w = await world(true, ADMIN);
+  await w.settle((await w.ask(A, w.agent1, ASK)).request.requestId, A);
+  expect(draftBlock(w.runs[0]!)).toBeUndefined();
+  addDraft(w);
+  await w.settle((await w.ask(A, w.agent1, "群里的问题", {
+    installation: { installationId: "inst-1", hostAccountId: "platform" }, requester: { kind: "account", accountId: A },
+    source: { provider: "dingtalk", connectionScope: "dingtalk:app:corp", conversationId: "g1", messageId: randomUUID() },
+  })).request.requestId, A);
+  expect(draftBlock(w.runs[1]!)).toBeUndefined();
+  expect(w.manager.open({ accountId: A, agentId: w.agent1.agentId }).memory().auditEvents([SKILL_OFFERED_EVENT])).toHaveLength(0);
+});
+
+test("C1: scheduled, agent_call, A2A, MCP and twin runs fail the voxloom_admin eligibility the offer block reuses", () => {
+  const authority = { principal: { kind: "account", accountId: A }, requester: { kind: "account", accountId: A } } as never;
+  for (const provider of ["routine", "agent", "a2a", "digital_twin", "mcp"] as const) {
+    expect(adminRefusal({ provider, authority, delegated: false, sharedPlugins: false, rehearsal: false, wired: true })).not.toBeNull();
+  }
+  expect(adminRefusal({ provider: "dingtalk", authority, delegated: true, sharedPlugins: false, rehearsal: false, wired: true })).not.toBeNull();
+  expect(adminRefusal({ provider: "dingtalk", authority, delegated: false, sharedPlugins: false, rehearsal: false, wired: true })).toBeNull();
+});
+
+const toolSteps = (n: number) => Array.from({ length: n }, (_, i) => ({ at: 10 + i, origin: "runtime" as const, kind: "model.tool.request.completed", level: "info" as const, title: "t",
+  detail: { name: i % 2 === 0 ? "websearch" : "bash", arguments: i % 2 === 0 ? { query: `查询${i}` } : { command: "ls" } } }));
+async function outlineRun(tools: number, seen: Array<Record<string, unknown>>) {
+  const json = JSON.stringify({ facts: [{ type: "procedure", statement: "用户要整理发布材料时:先搜索资料,再执行命令,最后汇总", confidence: 0.7 }] });
+  const w = await world(true, { factExtractor: extractorReturning(json, seen), memoryModelFor: () => "fixture.model" });
+  let release!: () => void;
+  w.state.gate = new Promise<void>(resolve => { release = resolve; });
+  const view = await w.ask(A, w.agent1, ASK);
+  new PersonalTraceStore(w.root).append(A, view.request.requestId, toolSteps(tools).flatMap(step => [{ at: step.at, origin: "runtime" as const, kind: "model.requested", level: "info" as const, title: "r" }, step]) as never, {});
+  release();
+  await w.settle(view.request.requestId, A);
+  const store = w.manager.open({ accountId: A, agentId: w.agent1.agentId });
+  await until(() => seen.length > 0);
+  return { w, store };
+}
+
+test("C2: a completed run with three tool steps hands the extractor an outline and records the procedure fact as an unconfirmed observation", async () => {
+  const seen: Array<Record<string, unknown>> = [];
+  const { store } = await outlineRun(3, seen);
+  await until(() => store.memory().list().length > 0);
+  expect(String(seen[0]!.user)).toContain("本轮实际做法（宿主记录，按顺序）");
+  expect(String(seen[0]!.user)).toContain("搜索了「查询0」");
+  expect(String(seen[0]!.system)).toContain("procedure");
+  expect(store.memory().list()[0]).toMatchObject({ origin: "extractor", factType: "procedure", status: "active", tier: "observation" });
+  expect(store.memory().skillCandidates()).toHaveLength(0);
+});
+
+test("C2: two tool steps give no outline: the extractor prompt is the plain one", async () => {
+  const seen: Array<Record<string, unknown>> = [];
+  await outlineRun(2, seen);
+  expect(String(seen[0]!.user)).not.toContain("本轮实际做法");
+  expect(String(seen[0]!.system)).not.toContain("本轮实际做法");
+});

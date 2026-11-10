@@ -425,6 +425,28 @@ describe("workbench private tasks end to end (real executor child)", () => {
     expect(h.upstream.log.requests.filter((r) => r.includes("M-MEMRUN")).at(-1)!).toContain("pnpm");
   }), 300_000);
 
+  test("C1: a pending un-offered skill draft rides the real executor as a MEMORY_SKILL_DRAFTS suffix block, once, without breaking the instruction contract", () => withFeatures(["personal-memory"], async () => {
+    const h = await harness({ "M-DRAFT": [], "M-AGAIN": [] }, { memory: true });
+    h.service.setAdmin({ context: () => null, tenant: null });
+    h.bind("priv", "private_task");
+    const memory = h.memoryManager!.open({ accountId: U1, agentId: h.agent.agentId }).memory();
+    const draft = memory.addSkillCandidate({ name: "memory-smoke-all", description: "你多次提到的做法：发布前跑冒烟。", body: "# t\n\n1. a\n", sourceIds: ["src-e2e"], createdAt: 1 })!;
+    h.say("priv", "M-DRAFT 帮我看看");
+    await h.settle(() => textsTo(h, "priv").some((t) => t.includes("Done M-DRAFT")));
+    const id = h.taskIds()[0]!;
+    const steps = JSON.stringify((await h.service.trace(U1, id, { after: 0, limit: 500 })).steps);
+    expect(steps).not.toContain("executor_run_failed");
+    expect(steps).not.toContain("differ from their instructionBlocks");
+    const request = h.upstream.log.requests.filter((r) => r.includes("M-DRAFT")).at(-1)!;
+    expect(request).toContain("MEMORY_SKILL_DRAFTS");
+    expect(request).toContain("memory-smoke-all");
+    expect(request).toContain("dismiss_skill_candidate");
+    expect(memory.auditEvents(["skill_candidate.offered"]).map((e) => e.detail)).toEqual([{ candidateId: draft.candidateId }]);
+    h.say("priv", "M-AGAIN 再问一个");
+    await h.settle(() => textsTo(h, "priv").some((t) => t.includes("Done M-AGAIN")));
+    expect(h.upstream.log.requests.filter((r) => r.includes("M-AGAIN")).at(-1)!).not.toContain("MEMORY_SKILL_DRAFTS");
+  }), 300_000);
+
   test("cancel while a task is held running delivers the cancelled text", async () => {
     const h = await harness({ "M-HOLD": ["hold"] });
     h.bind("priv", "private_task");

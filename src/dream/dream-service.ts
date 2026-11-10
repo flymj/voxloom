@@ -4,7 +4,7 @@ import { z } from "zod";
 import { PLATFORM_DEFAULT_MODEL_ID } from "../config/managed-model-selection.ts";
 import type { AgentDefinition, ConversationInstallation } from "../domain.ts";
 import { consolidationMessages, parseConsolidationAnswer } from "../../node_modules/@aerie/agent-core/src/rpc-server/memory-consolidate.ts";
-import { buildSkillDraft, parsePolishedSteps, planSkillClusters, polishMessages, skillTextHasSecret, SKILL_CANDIDATES_PENDING_MAX, SKILL_CANDIDATES_PER_DAY } from "../memory/skill-candidates.ts";
+import { buildSkillDraft, skillEvidence, parsePolishedSteps, planSkillClusters, polishMessages, skillTextHasSecret, SKILL_CANDIDATES_PENDING_MAX, SKILL_CANDIDATES_PER_DAY } from "../memory/skill-candidates.ts";
 import { applyConsolidation, CONSOLIDATION_CLUSTERS_PER_DAY, CONSOLIDATION_FACT_TYPES, planPersonalConsolidation } from "../knowledge/memory-consolidation.ts";
 import { contradictionMessages, MAINTENANCE_EVENT, runNightlyMaintenance, type ContradictionGroup } from "../knowledge/memory-maintenance.ts";
 import { computeMemoryMetrics } from "../knowledge/memory-metrics.ts";
@@ -473,7 +473,7 @@ export class DreamService {
   }
 
   /**
-   * P2-4: >= 3 near-duplicate procedure facts become a pending skill draft (host template; never installed here). At most
+   * P2-4 / C1: a cluster of procedure facts with evidence weight >= 3 (see `skillEvidence`) becomes a pending skill draft (host template; never installed here). At most
    * SKILL_CANDIDATES_PER_DAY new drafts per store and day. The model only rewords the steps, one call per draft, and those calls
    * share the day's CONSOLIDATION_CLUSTERS_PER_DAY budget; without budget (or when the model fails) the template steps stand.
    */
@@ -487,13 +487,18 @@ export class DreamService {
     if (room <= 0) return;
     const epoch = memory.forgetEpoch();
     let created = 0, asked = 0;
-    for (const cluster of planSkillClusters(memory.list({ status: "active" }), this.#now())) {
+    const evidence = skillEvidence(memory);
+    // Dedup that survives consolidation: a cluster whose members, or facts they absorbed, were already drafted (any state) is not drafted again.
+    const drafted = new Set(memory.skillCandidates().flatMap(c => c.sourceIds));
+    for (const cluster of planSkillClusters(memory.list({ status: "active" }), this.#now(), evidence)) {
       if (room <= 0 || memory.forgetEpoch() !== epoch) break;
+      if (cluster.some(e => drafted.has(e.candidateId) || evidence.ancestorIds(e.candidateId).some(id => drafted.has(id)))) continue;
+      const absorbed = cluster.flatMap(e => evidence.absorbedEntries(e));
       let steps: string[] | undefined;
       if (CONSOLIDATION_CLUSTERS_PER_DAY - dailyModelCalls(memory, day) - asked > 0) {
         asked += 1;
         try {
-          const { system, user } = polishMessages(cluster);
+          const { system, user } = polishMessages(cluster, absorbed);
           const result = await this.#runtime.run({
             correlationId: `dream-skill:${scopeInstallationId}:${day}:${cluster[0]!.candidateId}`,
             sessionScopeId: `${scopeInstallationId}:dream-skill:${day}:fe${epoch}`,
@@ -506,11 +511,12 @@ export class DreamService {
         } catch { /* template steps stand */ }
         if (memory.forgetEpoch() !== epoch) break;
       }
-      const draft = buildSkillDraft(cluster, steps);
+      const draft = buildSkillDraft(cluster, steps, absorbed);
       if (skillTextHasSecret(`${draft.description}\n${draft.body}`)) continue;
       if (memory.addSkillCandidate({ name: draft.name, description: draft.description, body: draft.body, sourceIds: draft.sourceIds, createdAt: this.#now() }) !== null) {
         created += 1;
         room -= 1;
+        for (const id of draft.sourceIds) drafted.add(id);
       }
     }
     if (asked > 0 || created > 0) memory.recordAudit("dream.skill_candidates", { day, created, clusters: asked });

@@ -7,9 +7,10 @@ import { join } from "node:path";
 
 import { DreamService } from "../src/dream/dream-service.ts";
 import { recordExtractedFacts } from "../src/knowledge/fact-extractor.ts";
+import { HOST_OUTCOME_ACTOR } from "../src/knowledge/memory-lifecycle.ts";
 import { PersonalMemoryManager } from "../src/knowledge/personal-memory.ts";
 import { createPersonalMemoryService, PersonalMemoryError } from "../src/knowledge/personal-memory-service.ts";
-import { buildSkillDraft, planSkillClusters, skillMarkdown } from "../src/memory/skill-candidates.ts";
+import { buildSkillDraft, planSkillClusters, renderSkillDraftOffer, skillEvidence, skillMarkdown, SKILL_CANDIDATES_PER_DAY, SKILL_OFFERED_EVENT } from "../src/memory/skill-candidates.ts";
 import type { GenericRunInput } from "../src/runtime/runtime-host.ts";
 import { SkillLibrary } from "../src/skills/skill-library.ts";
 import { WORKSPACE_SCHEMA_VERSION, WorkspaceStore } from "../src/workspaces/workspace-store.ts";
@@ -53,7 +54,7 @@ function dreamWorld(answer: (input: GenericRunInput) => string) {
   } };
   const service = new DreamService({ registry: f.registry, workspaces: f.workspaceManager, runtime, now: () => now });
   const agent = f.registry.resolveInstallationAgent(installation)!;
-  return { store, calls, run: () => service.dream(installation, agent, "2026-11-02", store) };
+  return { store, calls, run: (day = "2026-11-02") => service.dream(installation, agent, day, store) };
 }
 const answer = (input: GenericRunInput) => input.correlationId.startsWith("dream-skill:") ? "1. Run smoke-all\n2. Tag the release" : '{"merged":null}';
 
@@ -197,4 +198,146 @@ test("workspace schema 30: a v29 workspace gains the table and keeps its rows", 
     expect(() => check.exec("UPDATE memory_skill_candidates SET state='nonsense'")).toThrow();
     check.close();
   } finally { store.close(); }
+});
+
+// ---- C1: evidence weight -------------------------------------------------------------------------------------------------------
+
+const DISTINCT = [
+  "when releasing the billing service user runs the smoke all script then tags the release",
+  "on friday user always archives the quarterly spreadsheet exports into the finance shared folder",
+];
+type PStore = ReturnType<PersonalMemoryManager["open"]>;
+const evidenceOf = (store: PStore) => skillEvidence(store.memory());
+const plan = (store: PStore) => planSkillClusters(store.memory().list({ status: "active" }), T0 + 10_000, evidenceOf(store));
+const idOf = (store: PStore, statement: string) => store.memory().list().find(e => e.content === statement)!.candidateId;
+/** What a night's consolidation writes: one survivor that supersedes the members (the same call Dream makes). */
+function consolidateInto(store: PStore, ids: string[], statement: string) {
+  return store.memory().consolidate({
+    supersededIds: ids, merged: { statement, factType: "procedure", kind: "solution", confidence: 0.8, useCount: 0 },
+    sourceRuntimeRunId: `consolidate-${statement.length}`, sourceForgetEpoch: 0, createdByAgentId: "agent-1",
+    actor: HOST_OUTCOME_ACTOR, now: T0 + 20_000,
+  });
+}
+
+test("weight: three actives qualify; two do not", () => {
+  const { store } = personal();
+  PROC.slice(0, 2).forEach((s, i) => seed(store, s, i));
+  expect(plan(store)).toHaveLength(0);
+  seed(store, PROC[2]!, 2);
+  expect(plan(store)).toHaveLength(1);
+});
+
+test("weight: one survivor that absorbed two procedure facts qualifies, and its draft quotes the absorbed statements", () => {
+  const { store } = personal();
+  PROC.slice(0, 2).forEach((s, i) => seed(store, s, i));
+  expect(plan(store)).toHaveLength(0);
+  const ids = PROC.slice(0, 2).map(s => idOf(store, s));
+  const merged = consolidateInto(store, ids, "when releasing the billing service user runs smoke all and tags the release");
+  expect(merged.outcome).toBe("merged");
+  const [cluster] = plan(store);
+  expect(cluster).toHaveLength(1);
+  const evidence = evidenceOf(store);
+  expect(evidence.weightOf(cluster![0]!)).toBe(3);
+  const absorbed = evidence.absorbedEntries(cluster![0]!);
+  expect(absorbed.map(e => e.content)).toEqual(PROC.slice(0, 2));
+  const draft = buildSkillDraft(cluster!, undefined, absorbed);
+  expect(draft.sourceIds).toEqual([cluster![0]!.candidateId]);
+  expect(draft.body).toContain(PROC[0]!);
+  expect(draft.body).toContain(`#${cluster![0]!.shortCode}`);
+  for (const old of absorbed) expect(draft.body).not.toContain(`#${old.shortCode}`);
+});
+
+test("weight: a forgotten ancestor is neither counted nor quoted", () => {
+  const { store } = personal();
+  PROC.slice(0, 2).forEach((s, i) => seed(store, s, i));
+  const [a, b] = PROC.slice(0, 2).map(s => idOf(store, s));
+  const merged = consolidateInto(store, [a!, b!], "when releasing the billing service user runs smoke all and tags the release");
+  if (merged.outcome !== "merged") throw new Error("merge failed");
+  expect(evidenceOf(store).weightOf(merged.entry)).toBe(3);
+  const raw = new Database(store.paths.database);
+  raw.exec(`UPDATE dynamic_candidates SET status='forgotten' WHERE candidate_id='${a}'`);
+  raw.close();
+  expect(evidenceOf(store).weightOf(merged.entry)).toBe(2);
+  expect(evidenceOf(store).absorbedEntries(merged.entry).map(e => e.candidateId)).toEqual([b!]);
+});
+
+test("weight: one fact cited in two distinct runs qualifies; the same run twice counts once", () => {
+  const { store } = personal();
+  seed(store, DISTINCT[0]!, 0);
+  const id = idOf(store, DISTINCT[0]!);
+  store.memory().recordUsageSignals([{ candidateId: id, signal: "cited" }], "run-1", T0 + 1);
+  expect(plan(store)).toHaveLength(0);
+  store.memory().recordUsageSignals([{ candidateId: id, signal: "ignored" }], "run-2", T0 + 2);
+  expect(plan(store)).toHaveLength(0);
+  store.memory().recordUsageSignals([{ candidateId: id, signal: "cited" }], "run-3", T0 + 3);
+  expect(plan(store)).toHaveLength(1);
+  expect(evidenceOf(store).weightOf(store.memory().get(id)!)).toBe(3);
+  seed(store, DISTINCT[1]!, 1);
+  expect(plan(store)).toHaveLength(1);
+});
+
+test("Dream: two nights, consolidation merges first and the draft still appears (it could not before)", async () => {
+  const w = dreamWorld(input => input.correlationId.startsWith("dream-skill:") ? "1. Run smoke-all\n2. Tag the release"
+    : input.correlationId.startsWith("dream-consolidate:") ? JSON.stringify({ merged: { kind: "procedure", content: "when releasing the billing service user runs smoke all and tags the release" } }) : '{"merged":null}');
+  PROC.slice(0, 2).forEach((s, i) => seed(w.store, s, i));
+  await w.run("2026-11-02");
+  expect(w.store.memory().skillCandidates()).toHaveLength(0);
+  expect(w.store.memory().list({ status: "active" }).filter(e => e.factType === "procedure")).toHaveLength(1);
+  await w.run("2026-11-03");
+  const [candidate] = w.store.memory().skillCandidates();
+  expect(candidate).toMatchObject({ state: "pending" });
+  expect(candidate!.sourceIds).toHaveLength(1);
+  expect(candidate!.body).toContain("Run smoke-all");
+  await w.run("2026-11-04");
+  expect(w.store.memory().skillCandidates()).toHaveLength(1);
+  // a later survivor of the already drafted cluster does not make a second draft
+  const survivor = w.store.memory().list({ status: "active" }).find(e => e.factType === "procedure")!;
+  consolidateInto(w.store, [survivor.candidateId], "when releasing billing user runs smoke all and tags release");
+  await w.run("2026-11-05");
+  expect(w.store.memory().skillCandidates()).toHaveLength(1);
+});
+
+test("dedup across consolidation compares source ids including superseded ancestors, not only the name", async () => {
+  const w = dreamWorld(() => { throw new Error("no model"); });
+  PROC.forEach((s, i) => seed(w.store, s, i));
+  await w.run("2026-11-02");
+  expect(w.store.memory().skillCandidates()).toHaveLength(1);
+  const ids = w.store.memory().list({ status: "active" }).filter(e => e.factType === "procedure").map(e => e.candidateId);
+  const merged = consolidateInto(w.store, ids, "an entirely different wording about publishing invoices every month end");
+  if (merged.outcome !== "merged") throw new Error("merge failed");
+  expect(evidenceOf(w.store).ancestorIds(merged.entry.candidateId).sort()).toEqual([...ids].sort());
+  await w.run("2026-11-03");
+  expect(w.store.memory().skillCandidates()).toHaveLength(1);
+});
+
+test("caps are unchanged: at most two new drafts per day", async () => {
+  expect(SKILL_CANDIDATES_PER_DAY).toBe(2);
+  const w = dreamWorld(() => { throw new Error("no model"); });
+  const families = ["alpha beta gamma delta epsilon zeta", "red orange yellow green blue indigo", "one two three four five six seven"];
+  families.forEach((f, n) => ["a", "b", "c"].forEach((tag, i) => seed(w.store, `user does ${f} ${tag} procedure`, n * 10 + i)));
+  await w.run("2026-11-02");
+  expect(w.store.memory().skillCandidates().length).toBeLessThanOrEqual(2);
+});
+
+// ---- C1: offering ---------------------------------------------------------------------------------------------------------------
+
+test("offered tracking: a draft with a skill_candidate.offered row is not offered again", () => {
+  const w = withCandidate();
+  const memory = w.store.memory();
+  expect(memory.unofferedSkillCandidates().map(c => c.candidateId)).toEqual([w.made.candidateId]);
+  memory.markSkillCandidatesOffered([w.made.candidateId]);
+  expect(memory.unofferedSkillCandidates()).toEqual([]);
+  expect(memory.auditEvents([SKILL_OFFERED_EVENT]).map(e => e.detail)).toEqual([{ candidateId: w.made.candidateId }]);
+  expect(memory.skillCandidate(w.made.candidateId)!.state).toBe("pending");
+});
+
+test("the offer block lists at most two drafts as name — description and instructs promote on yes, dismiss on no", () => {
+  const text = renderSkillDraftOffer([{ name: "a", description: "da" }, { name: "b", description: "db" }, { name: "c", description: "dc" }])!;
+  expect(text.startsWith("MEMORY_SKILL_DRAFTS\n")).toBe(true);
+  expect(text).toContain("- a — da");
+  expect(text).toContain("- b — db");
+  expect(text).not.toContain("- c — dc");
+  expect(text).toContain("promote_skill_candidate");
+  expect(text).toContain("dismiss_skill_candidate");
+  expect(renderSkillDraftOffer([])).toBeNull();
 });

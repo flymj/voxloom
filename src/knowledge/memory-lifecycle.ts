@@ -682,6 +682,18 @@ export class MemoryLifecycleService {
     return this.skillCandidate(candidateId)!;
   }
 
+  /** C1: pending drafts nobody has been told about yet (no `skill_candidate.offered` row), oldest first. */
+  unofferedSkillCandidates(limit = 2): SkillCandidate[] {
+    const rows = this.#db.query("SELECT detail_json FROM memory_audit_events WHERE action='skill_candidate.offered'").all() as Array<{ detail_json: string }>;
+    const offered = new Set(rows.map(row => { try { return String((JSON.parse(row.detail_json) as { candidateId?: unknown }).candidateId); } catch { return ""; } }));
+    return this.skillCandidates("pending").filter(c => !offered.has(c.candidateId)).slice(0, Math.max(0, limit));
+  }
+
+  /** C1: records that these drafts were put in front of the owner in a conversation. A draft is offered once. */
+  markSkillCandidatesOffered(candidateIds: readonly string[]): void {
+    for (const candidateId of new Set(candidateIds)) this.#audit("skill_candidate.offered", "applied", { detail: { candidateId } });
+  }
+
   /** A forget of a source fact erases the drafts built from it (their body quotes the fact). */
   dropSkillCandidatesFrom(candidateIds: readonly string[]): number {
     const gone = new Set(candidateIds);

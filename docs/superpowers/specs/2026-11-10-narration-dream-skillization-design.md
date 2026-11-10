@@ -112,6 +112,14 @@ B1 缺陷修复 → B2 信号表与排序 → B3 夜间维护 → B4 晨报、`d
 
 C1 草稿阈值与合并不互斥、dismiss 工具、告知 → C2 成功运行证据 → C3 纠正驱动的技能修订草稿。
 
+### C.4 实施状态
+
+| 切片 | 已落地 | 未做 / 偏离 |
+|---|---|---|
+| C1 草稿与告知 | 草稿按证据权重成簇（活跃成员各计 `1 + 经合并吸收的 procedure 事实数 + 引用过它的不同运行数`，≥3；吸收关系读自审计事件 `supersede`，reason=`dream_consolidated`，传递闭包），单条事实也可成簇；步骤含仍可读的被吸收事实，来源行只列活跃成员；去重同时比对 slug 名与"已起草来源 id（含被取代的祖先）"；`dismiss_skill_candidate` 工具（`voxloom_knowledge` 23/32，桥接契约 JSON 已重生成）；`MEMORY_SKILL_DRAFTS` 后缀块（≤2 条、仅在运行具备 voxloom_admin 资格时渲染、运行绑定时写 `skill_candidate.offered`）；真实执行器 e2e 用例；自管理技能补充 dismiss | Aerie 侧契约副本未同步（本次不改 Aerie）；"绑定"发生在运行返回之后（与注入标记 used 同一时刻），运行中途异常则不标记，下次会再提一次 |
+| C2 成功运行证据 | `src/knowledge/procedure-outline.ts`（过去时 zh 行，≤12 行，≥3 个工具步，脱敏）；`extractFacts` 可选 `outline`，无 outline 时提示词逐字节不变，多允许 1 条 procedure；个人工具后处理钩子读取任务轨迹（最近 400 个相关步骤，出错则无 outline） | 展示层没有导出过去时文案，行文由本模块自带 zh 表；dispatcher（钉钉安装线）路径没有轨迹读取器，未接 outline |
+| C3 纠正驱动的技能修订草稿 | — | 待做 |
+
 ## 验证
 
 每片：受影响测试文件单独 `bun test`，`bun run typecheck`；影响运行输入形状的（A1 的 awareness、B2 的抽取器输入）加一条真实执行器 e2e 用例。全部完成后 `bun run verify` 与 box 实机检查（钉钉卡片的真实渲染仍需在真实租户验收）。
