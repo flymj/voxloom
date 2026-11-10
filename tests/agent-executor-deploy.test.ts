@@ -68,6 +68,7 @@ describe("agent executor deployment scripts", () => {
     expect(text).toContain("+ groupadd --system voxloom-link");
     expect(text).toContain("+ useradd --system --gid voxloom-agent --home-dir /var/lib/voxloom-agent --no-create-home --shell /usr/sbin/nologin voxloom-agent");
     expect(text).toContain("+ usermod -aG voxloom-link alice");
+    expect(text).toContain("+ usermod -aG voxloom-link voxloom-agent");
     expect(text).toContain("+ install -d -m 0700 -o voxloom-agent -g voxloom-agent /var/lib/voxloom-agent");
     // The admin-chosen binary is read AS the admin into a root-created file; root never opens the admin path.
     expect(text).toContain("+ runuser -u alice -- cat -- /bin/sh");

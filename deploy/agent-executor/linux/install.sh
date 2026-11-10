@@ -131,6 +131,7 @@ if (( ! AE_DRY_RUN )); then
   [[ -z "$extra" ]] || ae_die "$AE_AGENT_USER belongs to unexpected groups: $(printf '%s' "$extra" | tr '\n' ' ')"
 fi
 ae_run usermod -aG "$AE_LINK_GROUP" "$AE_ADMIN_USER"
+ae_run usermod -aG "$AE_LINK_GROUP" "$AE_AGENT_USER"
 
 check_boundary preflight
 
