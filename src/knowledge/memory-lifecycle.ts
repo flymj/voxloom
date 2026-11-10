@@ -86,6 +86,11 @@ export function statementDigest(statement: string): string {
 
 export type LifecycleAction = "retire" | "supersede" | "restore" | "edit" | "forget";
 
+/** B2: what happened to an injected memory (workspace 31 `memory_usage_signals`). */
+export type UsageSignal = "cited" | "ignored" | "corrected" | "confirmed";
+export interface UsageCounts { cited: number; ignored: number; corrected: number; confirmed: number }
+export function emptyUsageCounts(): UsageCounts { return { cited: 0, ignored: 0, corrected: 0, confirmed: 0 }; }
+
 export type MemoryStatus = "pending" | "active" | "rejected" | "retired" | "superseded" | "forgotten";
 export type MemoryTier = "confirmed" | "observation" | "legacy_auto";
 
@@ -1483,6 +1488,8 @@ export class MemoryLifecycleService {
     this.#db.query(`INSERT OR IGNORE INTO forget_disclosure_exclusions(inbox_id,installation_id,runtime_run_id,forget_id,forget_epoch,created_at)
       SELECT inbox_id,installation_id,runtime_run_id,?,?,? FROM memory_disclosures WHERE candidate_id=?`).run(forgetId, epoch, now, target.candidate_id);
     this.#db.query("DELETE FROM memory_disclosures WHERE candidate_id=?").run(target.candidate_id);
+    // B2: usage signals are about this entry only; none survives its erasure.
+    this.#db.query("DELETE FROM memory_usage_signals WHERE candidate_id=?").run(target.candidate_id);
     // Registry copies of those prompts (outbound body, finalized card) are
     // redacted through mode A: the command carries inbox IDs only.
     if (promptInboxes.size > 0) {
@@ -1841,6 +1848,74 @@ export class MemoryLifecycleService {
       for (const id of new Set(candidateIds)) marked += Number(update.run(now, id).changes);
       return marked;
     }).immediate();
+  }
+
+  // ---- B2 usage signals (personal stores; table `memory_usage_signals`, workspace 31) -------------------------------------------
+
+  /**
+   * The dynamic entries (profile and retrieval channels, never outcome rows) that were really submitted with one run, in injection
+   * order. Forgotten or emptied rows are skipped. Empty for a group store: usage signals are a personal-store concept.
+   */
+  injectedEntriesForRun(runtimeRunId: string): MemoryEntry[] {
+    if (!this.#personal() || runtimeRunId === "") return [];
+    const rows = this.#db.query(`SELECT candidate_id FROM memory_injections WHERE runtime_run_id=? AND state='submitted' AND channel IN ('profile','retrieval')
+      GROUP BY candidate_id ORDER BY MIN(admission_seq),MIN(ordinal)`).all(runtimeRunId) as Array<{ candidate_id: string }>;
+    const entries: MemoryEntry[] = [];
+    for (const row of rows) {
+      const entry = this.get(row.candidate_id);
+      if (entry !== null && entry.status !== "forgotten" && entry.content !== "") entries.push(entry);
+    }
+    return entries;
+  }
+
+  /**
+   * Idempotent by (candidate, run, signal): re-judging a run or re-confirming adds nothing. Personal stores only, and only for
+   * entries that still exist (a forgotten one never gets a row). Returns the rows actually inserted.
+   */
+  recordUsageSignals(signals: ReadonlyArray<{ candidateId: string; signal: UsageSignal }>, runtimeRunId: string, at = this.#now()): number {
+    if (!this.#personal() || signals.length === 0) return 0;
+    const exists = this.#db.query("SELECT 1 FROM dynamic_candidates WHERE candidate_id=? AND status<>'forgotten'");
+    const insert = this.#db.query("INSERT OR IGNORE INTO memory_usage_signals(signal_id,candidate_id,runtime_run_id,signal,at) VALUES(?,?,?,?,?)");
+    return this.#db.transaction(() => {
+      let inserted = 0;
+      for (const item of signals) {
+        if (exists.get(item.candidateId) === null) continue;
+        inserted += Number(insert.run(crypto.randomUUID(), item.candidateId, runtimeRunId, item.signal, at).changes);
+      }
+      return inserted;
+    }).immediate();
+  }
+
+  /**
+   * `corrected` for each id plus the audit row `usage.corrected` linking it to the new fact that replaces it (null when the
+   * correction produced no stored fact). Nothing is superseded here; nightly maintenance decides.
+   */
+  recordCorrections(corrected: ReadonlyArray<{ candidateId: string; byCandidateId: string | null }>, runtimeRunId: string, at = this.#now()): number {
+    if (!this.#personal() || corrected.length === 0) return 0;
+    return this.#db.transaction(() => {
+      const inserted = this.recordUsageSignals(corrected.map(item => ({ candidateId: item.candidateId, signal: "corrected" as const })), runtimeRunId, at);
+      for (const item of corrected) {
+        this.#audit("usage.corrected", "applied", { candidateId: item.candidateId, detail: { runtimeRunId, correctedBy: item.byCandidateId } });
+      }
+      return inserted;
+    }).immediate();
+  }
+
+  /** Signal counts per entry (one query); entries without signals are absent from the map. */
+  usageCounts(candidateIds: readonly string[]): Map<string, UsageCounts> {
+    const result = new Map<string, UsageCounts>();
+    const unique = [...new Set(candidateIds)];
+    for (let start = 0; start < unique.length; start += 400) {
+      const chunk = unique.slice(start, start + 400);
+      const rows = this.#db.query(`SELECT candidate_id,signal,COUNT(*) AS n FROM memory_usage_signals
+        WHERE candidate_id IN (${chunk.map(() => "?").join(",")}) GROUP BY candidate_id,signal`).all(...chunk) as Array<{ candidate_id: string; signal: UsageSignal; n: number }>;
+      for (const row of rows) {
+        const counts = result.get(row.candidate_id) ?? emptyUsageCounts();
+        counts[row.signal] = Number(row.n);
+        result.set(row.candidate_id, counts);
+      }
+    }
+    return result;
   }
 
   /**

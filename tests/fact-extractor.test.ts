@@ -53,3 +53,26 @@ test("a port that never answers is aborted at the timeout", async () => {
   expect(aborted).toBe(true);
   expect(Date.now() - started).toBeLessThan(2_000);
 });
+
+test("B2: without injected memories the prompt is exactly the old one; with them the list, the corrects instruction and the id filter appear", async () => {
+  const seen: Array<{ system: string; user: string }> = [];
+  const reply = '{"facts":[{"type":"fact","statement":"用户的周报改在周一发","corrects":["ab12","zz99"]},{"type":"fact","statement":"用户在杭州工作","corrects":["AB12"]}]}';
+  const p = port(async input => { seen.push({ system: input.system, user: input.user }); return reply; });
+  const plain = await extractFacts({ ...base, port: p });
+  expect(seen[0]!.user).not.toContain("injected_memories");
+  expect(seen[0]!.system).not.toContain("corrects");
+  expect(plain.every(fact => fact.corrects === undefined)).toBe(true);
+  const empty = await extractFacts({ ...base, port: p, injected: [] });
+  expect(seen[1]).toEqual(seen[0]!);
+  expect(empty).toEqual(plain);
+  const listed = Array.from({ length: 15 }, (_, i) => ({ id: i === 0 ? "AB12" : `C${i}`, statement: `第${i}条${"长".repeat(300)}` }));
+  const facts = await extractFacts({ ...base, port: p, injected: listed });
+  expect(seen[2]!.system).toContain("corrects");
+  expect(seen[2]!.user).toContain("<injected_memories>\n1. [AB12] 第0条");
+  expect(seen[2]!.user).toContain("12. [C11]");
+  expect(seen[2]!.user).not.toContain("13. [");
+  expect(seen[2]!.user.split("\n").find(line => line.startsWith("1. [AB12]"))!.length).toBeLessThan(230);
+  // ids are matched case-insensitively and anything outside the handed list is dropped
+  expect(facts.map(fact => fact.corrects)).toEqual([["AB12"], ["AB12"]]);
+  expect(parseExtractedFacts(reply)[0]!.corrects).toBeUndefined();
+});

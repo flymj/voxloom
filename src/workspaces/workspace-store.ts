@@ -86,7 +86,7 @@ function ensureDynamicCandidateShortCodes(database: Database, generate: () => st
   }
 }
 
-export const WORKSPACE_SCHEMA_VERSION = 30;
+export const WORKSPACE_SCHEMA_VERSION = 31;
 /**
  * M2-c/M2-d read filter for group memory: only active group rows that have
  * not expired. Expiry is checked at read time, not by the hourly cleanup.
@@ -641,6 +641,8 @@ export interface StaticCandidateRecord extends StaticSegmentRecord {
   activatedAt?: number | null;
   lastUsedAt?: number | null;
   useCount?: number;
+  /** B2: usage-signal counts of the entry (zeros when unjudged); the personal rank bonus reads these, not useCount. */
+  usage?: { cited: number; ignored: number; corrected: number; confirmed: number };
   confidence?: number | null;
   factType?: string | null;
   bundleId: string;
@@ -1043,7 +1045,7 @@ export class WorkspaceStore {
           return;
         }
         if (
-          ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
+          ![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, WORKSPACE_SCHEMA_VERSION].includes(existing.schema_version) ||
           existing.workspace_id !== workspaceId ||
           existing.installation_id !== installationId
         ) {
@@ -2672,9 +2674,13 @@ export class WorkspaceStore {
         `SELECT c.*,t.term,
            (SELECT COUNT(*) FROM dynamic_terms t2
             JOIN dynamic_candidates c2 ON c2.candidate_id=t2.candidate_id
-            WHERE t2.term=t.term AND ${VISIBLE_DYNAMIC("c2", "?1")}${currentOnly("c2")}) AS document_frequency
+            WHERE t2.term=t.term AND ${VISIBLE_DYNAMIC("c2", "?1")}${currentOnly("c2")}) AS document_frequency,
+           COALESCE(u.cited,0) AS sig_cited,COALESCE(u.ignored,0) AS sig_ignored,COALESCE(u.corrected,0) AS sig_corrected,COALESCE(u.confirmed,0) AS sig_confirmed
          FROM dynamic_terms t
          JOIN dynamic_candidates c ON c.candidate_id=t.candidate_id
+         LEFT JOIN (SELECT candidate_id,SUM(signal='cited') AS cited,SUM(signal='ignored') AS ignored,
+                           SUM(signal='corrected') AS corrected,SUM(signal='confirmed') AS confirmed
+                    FROM memory_usage_signals GROUP BY candidate_id) u ON u.candidate_id=c.candidate_id
          WHERE ${VISIBLE_DYNAMIC("c", "?1")}${currentOnly("c")} AND t.term IN (${terms.map((_, index) => `?${index + 2}`).join(",")})
          ORDER BY c.candidate_id,t.term`,
       )
@@ -2682,6 +2688,7 @@ export class WorkspaceStore {
       term: string;
       document_frequency: number;
       tier?: string | null;
+      sig_cited: number; sig_ignored: number; sig_corrected: number; sig_confirmed: number;
     }>;
     return [
       ...staticRows,
@@ -2704,6 +2711,7 @@ export class WorkspaceStore {
         activatedAt: (row as { activated_at?: number | null }).activated_at ?? null,
         lastUsedAt: (row as { last_used_at?: number | null }).last_used_at ?? null,
         useCount: (row as { use_count?: number }).use_count ?? 0,
+        usage: { cited: row.sig_cited, ignored: row.sig_ignored, corrected: row.sig_corrected, confirmed: row.sig_confirmed },
         confidence: (row as { confidence?: number | null }).confidence ?? null,
         factType: (row as { fact_type?: string | null }).fact_type ?? null,
       })),

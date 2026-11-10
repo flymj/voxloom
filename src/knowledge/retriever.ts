@@ -5,6 +5,8 @@ import type {
   WorkspaceStore,
 } from "../workspaces/workspace-store.ts";
 import { featureEnabled } from "../config/features.ts";
+import type { UsageCounts } from "./memory-lifecycle.ts";
+import { usefulness } from "./memory-usage.ts";
 import { queryTerms } from "./tokenizer.ts";
 import { ZH_LEXICON } from "./zh-lexicon.ts";
 
@@ -49,14 +51,17 @@ export const SMALL_RETRIEVAL_MAX_ENTRIES = 3;
 export const SMALL_RETRIEVAL_CHAR_BUDGET = 1_200 - 2 * SMALL_RETRIEVAL_MAX_ENTRIES;
 const RECENCY_HALF_SCALE_MS = 90 * 24 * 60 * 60 * 1_000;
 
-/** Personal-store recency / use / confidence terms added to the IDF sum (design 2026-11-04 §4). */
+/**
+ * Personal-store recency / usefulness / confidence terms added to the IDF sum (design 2026-11-04 §4, B2). Usefulness comes from
+ * the usage signals (cited, confirmed, corrected, ignored); `use_count` counts injections and no longer ranks anything.
+ */
 export function personalRankBonus(row: {
-  createdAt?: number | null; activatedAt?: number | null; lastUsedAt?: number | null; useCount?: number; confidence?: number | null;
+  createdAt?: number | null; activatedAt?: number | null; lastUsedAt?: number | null; usage?: UsageCounts; confidence?: number | null;
 }, now: number): number {
   const reference = row.lastUsedAt ?? row.activatedAt ?? row.createdAt ?? now;
   const ageMs = Math.max(0, now - reference);
   return 0.5 * Math.exp(-ageMs / RECENCY_HALF_SCALE_MS)
-    + 0.3 * Math.log(1 + Math.max(0, row.useCount ?? 0))
+    + 0.6 * usefulness(row.usage)
     + 0.3 * (row.confidence ?? 0.5);
 }
 

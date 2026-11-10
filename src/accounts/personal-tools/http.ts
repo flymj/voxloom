@@ -187,6 +187,7 @@ async function assertMcpEndpoint(urlText: string, allowPrivate: boolean): Promis
 const memoryEntrySchema = z.object({
   candidateId: z.string(), shortCode: z.string(), title: z.string(), excerpt: z.string().max(200), kind: z.string(), tier: z.string().nullable(),
   use: z.enum(["profile", "retrieval"]), status: z.string(), origin: z.string(), createdAt: z.number(), expiresAt: z.number().nullable(), revision: z.number().int(),
+  usage: z.object({ cited: z.number().int(), ignored: z.number().int(), corrected: z.number().int(), confirmed: z.number().int() }),
 });
 const memoryListSchema = z.object({ entries: z.array(memoryEntrySchema).max(500), forgetEpoch: z.number().int() });
 const memoryDetailSchema = memoryEntrySchema.extend({ content: z.string().max(64_000) });
@@ -202,6 +203,8 @@ const memoryMetricsSchema = z.object({
   created7d: z.number().int(), injections7d: z.number().int(), injectedEntries7d: z.number().int(),
   topUsed: z.array(z.object({ candidateId: z.string(), shortCode: z.string(), title: z.string(), uses: z.number().int() })).max(5),
   expired7d: z.number().int(), evictedByCap7d: z.number().int(),
+  signals7d: z.object({ cited: z.number().int(), ignored: z.number().int(), corrected: z.number().int(), confirmed: z.number().int() }),
+  citedRate7d: z.number().nullable(),
 });
 const memorySkillCandidatesSchema = z.object({ candidates: z.array(z.object({
   candidateId: z.string(), name: z.string(), description: z.string(), body: z.string().max(16_000), sources: z.array(z.string()).max(200),
