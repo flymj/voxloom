@@ -12,6 +12,6 @@
 - [x] Refresh operator candidate catalogs in place and verify multi-owner/multi-KB drafts.
 - [x] Delete owned managed KBs with binding impact notice and cleanup, preserving ownership boundaries.
 - [x] Investigate intermittent unavailable banners; add bounded transient GET recovery and distinguish failed catalogs. Current server probes show no repeated watchdog restarts; historical failing request remains unconfirmed.
-- [ ] Integrate, regenerate Console assets, run relevant tests and typechecks, and verify the shipped binary.
+- [x] Integrate, regenerate Console assets, run relevant tests and typechecks, and verify the shipped binary.
 
 User-provided requirements in this chat are the specification. Preserve unrelated dirty files and use the repository's dual-remote rules for any submission.
