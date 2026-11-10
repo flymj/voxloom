@@ -62,11 +62,23 @@ export class TwinMonitorRunner {
     return group;
   }
 
-  private eventFor(evaluation: MonitorEvaluation): TwinMessage {
-    const row = this.db.query("SELECT message_json FROM twin_instance_context WHERE twin_id=? AND identity_json=? AND conversation_id=? AND message_id=?")
-      .get(evaluation.twinId, evaluation.identityJson, evaluation.conversationId, evaluation.messageId) as { message_json: string } | null;
-    if (!row) throw Error("CONFLICT");
-    return JSON.parse(row.message_json) as TwinMessage;
+  private inputFor(evaluation: MonitorEvaluation): { event: TwinMessage; context: TwinMessage[] } {
+    const scope = [evaluation.twinId, evaluation.identityJson, evaluation.conversationId] as const;
+    const trigger = this.db.query<{ id: number; message_json: string; context_epoch: string }, [string, string, string, string, string]>(`
+      SELECT c.id,c.message_json,c.context_epoch FROM twin_instance_context c JOIN twin_groups g
+      ON g.id=? AND g.twin_id=c.twin_id AND g.identity_json=c.identity_json AND g.conversation_id=c.conversation_id
+      AND g.context_epoch=c.context_epoch
+      WHERE c.twin_id=? AND c.identity_json=? AND c.conversation_id=? AND c.message_id=?
+    `).get(evaluation.groupId, ...scope, evaluation.messageId);
+    if (!trigger) throw Error("CONFLICT");
+    const event = JSON.parse(trigger.message_json) as TwinMessage;
+    const rows = this.db.query<{ message_json: string }, [string, string, string, string, number, number | null, number | null]>(`
+      SELECT message_json FROM twin_instance_context
+      WHERE twin_id=? AND identity_json=? AND conversation_id=? AND context_epoch=? AND id<?
+        AND (? IS NULL OR COALESCE(json_extract(message_json,'$.at'),0)<=?)
+      ORDER BY id DESC LIMIT 12
+    `).all(...scope, trigger.context_epoch, trigger.id, event.at ?? null, event.at ?? null);
+    return { event, context: rows.reverse().map(row => JSON.parse(row.message_json) as TwinMessage) };
   }
 
   private originalTrigger(group: TwinInstanceGroup, event: TwinMessage): boolean {
@@ -160,7 +172,8 @@ export class TwinMonitorRunner {
 
   private async run(lease: MonitorEvaluation, controller: AbortController): Promise<void> {
     try {
-      const decision = await this.evaluator.evaluate(this.groupFor(lease), this.eventFor(lease), controller.signal);
+      const { event, context } = this.inputFor(lease);
+      const decision = await this.evaluator.evaluate(this.groupFor(lease), event, controller.signal, context);
       if (this.stopping || controller.signal.aborted) { this.store.release(lease.evaluationId, lease.leaseOwner!, this.now()); return; }
       if (decision.decision === "ignore") this.store.ignore(lease.evaluationId, lease.leaseOwner!, decision.reason, this.now());
       else this.store.queueMatched(lease.evaluationId, lease.leaseOwner!, decision.reason, this.now());

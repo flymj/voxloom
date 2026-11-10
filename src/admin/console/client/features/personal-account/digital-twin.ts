@@ -17,7 +17,7 @@ type Selection = { skills: string[]; plugins: Array<{ id: string; level: Level }
 type Group = { twinId?:string;aliasOverride?:string[]|null;defaultReceiver?:boolean; id: string; name: string; enabled: boolean; replyMode: "approval" | "automatic"; hostExecutionAuthorized: boolean; selfTriggerEnabled: boolean; triggerAliases: string[]; revision: number; instructions: string; monitorEnabled: boolean; monitorAction: "owner" | "group" | "prompt"; share: Selection };
 type Candidate = { id: string; name: string; hint: string; expiresAt: number };
 type Draft = { id: string; taskId: string | null; kind: "task" | "resource_notice"; groupName: string; text: string; digest: string; revision: number; status: string };
-/** 观察者只收集不回复；仅 @ 响应真实提及；关键词同时响应关键词和 @。 */
+/** 群角色控制 @ 和关键词路由。主动判断单独配置。 */
 type Role = "observe" | "mention" | "keyword";
 type GroupDraft = Group & { aliases: string; role: Role };
 type TelemetryTasks = { active: number; completed: number; failed: number; cancelled: number };
@@ -32,6 +32,7 @@ function telemetryExtraOf(r: Record<string, unknown>): TelemetryExtra {
 }
 const statusLabels: Record<string,string> = { pending: "等待发送；帐号忙时将在空闲后自动继续", awaiting_approval: "等待确认", sending: "发送中或状态待确认", accepted: "已提交发送，送达未确认", sent: "已送达", rejected: "已拒绝", cancelled: "已取消", expired: "已过期", failed: "发送失败", unknown: "发送结果未知" };
 const GROUP_INSTRUCTIONS_TEMPLATE = twinCopy.groupInstructionsTemplate;
+const PROACTIVE_REPLY_TEMPLATE = "结合群里最近的对话，只有当最新消息提出了与你职责相关、尚未解决的问题，或需要你补充可核实的重要信息时才介入。闲聊、重复提问、已经有人答清楚的问题，或你没有把握提供帮助时，保持安静。命中后简短回复，说明依据和不确定之处。";
 function configOf(value: unknown,twinId?:string): Config | null { if(twinId)return instanceView(value,twinId); if (value === null) return null; const r = record(value); return { agentId: text(r.agentId, 128), enabled: boolean(r.enabled), revision: integer(r.revision) }; }
 function copyConfig(config:Config|null):Config|null{return config?{...config,...(config.knowledge?{knowledge:cloneTwinKnowledge(config.knowledge)}:{})}:null;}
 function groupsOf(value: unknown,expectedTwin?:string): Group[] { if (!Array.isArray(value) || value.length > 500) throw Error("invalid groups"); return value.map(item => { const r = record(item), share = record(r.share);if(expectedTwin&&uuid(r.twinId)!==expectedTwin)throw Error("wrong instance group"); if (!Array.isArray(share.skills) || !Array.isArray(share.plugins) || !Array.isArray(share.mcp) || !Array.isArray(r.triggerAliases) || r.triggerAliases.length > 8) throw Error("invalid share"); return { ...(expectedTwin?{twinId:uuid(r.twinId),aliasOverride:r.aliasOverride===null?null:instanceAliases(r.aliasOverride),defaultReceiver:boolean(r.defaultReceiver)}:{}), id: uuid(r.id), name: text(r.name, 512), enabled: boolean(r.enabled), replyMode: oneOf(r.replyMode, ["approval", "automatic"] as const), hostExecutionAuthorized: boolean(r.hostExecutionAuthorized), selfTriggerEnabled: boolean(r.selfTriggerEnabled), triggerAliases: r.triggerAliases.map(item => text(item, 32)), instructions: r.instructions === undefined || r.instructions === null ? "" : multilineText(r.instructions, 4000), revision: integer(r.revision), monitorEnabled: r.monitorEnabled === undefined ? false : boolean(r.monitorEnabled), monitorAction: r.monitorAction === undefined ? "prompt" : oneOf(r.monitorAction, ["owner", "group", "prompt"] as const), share: { skills: share.skills.map(item => text(item, 128)), plugins: share.plugins.map(item => { const p = record(item); return { id: text(p.id, 128), level: oneOf(p.level, ["read", "write", "high"] as const) }; }), mcp: share.mcp.map(item => { const m = record(item); if (!Array.isArray(m.tools)) throw Error("invalid tools"); return { serverId: text(m.serverId, 128), tools: m.tools.map(tool => { const t = record(tool); return { name: text(t.name, 256), level: oneOf(t.level, ["read", "write", "high"] as const) }; }) }; }), knowledge: twinKnowledgeGrant(share.knowledge) } }; }); }
@@ -271,7 +272,7 @@ export function createDigitalTwin(ctx: FeatureContext,twinId?:string,initialTab?
           section.append(table);
         } else section.append(note("尚未添加会话群。"));
         section.append(el("h3","","最近消息"),note("仅显示最近 "+telemetry.retention.recent+" 条；超出保留窗口的消息不会出现在这里，但触发统计仍按持久化回执累计。"));
-        if(!telemetry.messages.length)section.append(note("尚未收到群消息。观察者同样会在这里显示消息，但不会回复。"));
+        if(!telemetry.messages.length)section.append(note("尚未收到群消息。收到的消息和主动判断结果会显示在这里。"));
         else {const stream=el("div","twin-message-stream");for(const item of telemetry.messages){const row=el("article","twin-message"),meta=el("div","twin-message-meta");meta.append(el("strong","",item.groupName),el("span","",(item.senderName??(item.senderId||"未知发送者"))+" · "+(item.at===null?"时间未记录":new Date(item.at).toLocaleString())));row.append(meta,el("p","",item.text));if(item.outcome){const labels:Record<string,string>={queued:"已排队",active:"执行中",completed:"已完成",failed:"失败",cancelled:"已取消",refused:"已拒绝"};row.append(el("span","twin-chip twin-chip-accent",labels[item.outcome]!+(item.outcome==="refused"&&item.reason?":"+item.reason:item.outcome==="failed"&&item.reason?":"+item.reason:"")));if(item.replyStatus&&statusLabels[item.replyStatus])row.append(el("span","twin-chip",statusLabels[item.replyStatus]!));}else if(item.triggered)row.append(el("span","twin-chip twin-chip-accent","已触发"));if(item.monitorState){row.append(el("span","twin-chip","监测:"+item.monitorState));if(item.monitorReason)row.append(note(item.monitorReason));if(item.evaluationId&&(item.monitorState==="failed"||item.monitorState==="overflow"))row.append(button("重试监测",()=>void action(async()=>{await ctx.request(base+"/monitor-evaluations/"+item.evaluationId+"/retry",{method:"POST",body:{}});telemetry=telemetryOf(await ctx.request(base+"/telemetry"));})));}stream.append(row);}section.append(stream);}
       }
       content.append(section);
@@ -286,7 +287,7 @@ export function createDigitalTwin(ctx: FeatureContext,twinId?:string,initialTab?
       const aliases = input("twin-aliases-" + group.id, draft.aliases);
       aliases.addEventListener("input",()=>{noteRealEdit();groupDraft(group).aliases=aliases.value;});
       if(activeTab==="runtime"){
-        const role = select("twin-role-"+group.id, twinId?[["observe",twinCopy.replyObserve],["mention","仅真实 @ 回复"],["keyword","关键词或 @ 回复"]] as const:[["mention","仅真实 @ 回复"],["keyword","关键词或 @ 回复"]] as const, draft.role);
+        const role = select("twin-role-"+group.id, twinId?[["observe","观察者（不响应 @ 或关键词）"],["mention","仅真实 @ 回复"],["keyword","关键词或 @ 回复"]] as const:[["mention","仅真实 @ 回复"],["keyword","关键词或 @ 回复"]] as const, draft.role);
         role.addEventListener("change",()=>{noteRealEdit();const local=groupDraft(group);local.role=role.value as Role;local.defaultReceiver=local.role!=="observe";local.aliasOverride=local.role==="keyword"?(local.aliasOverride??[]):[];if(local.role!=="keyword")local.aliases="";render();});
         const selfField=field("处理本人消息",selfTrigger.querySelector("input") as HTMLInputElement);selfField.classList.add("twin-self-field");selfField.append(el("span","twin-inline-note","仅控制本人请求是否触发"));
         const controls=el("div","twin-config-grid");controls.append(field("会话启用",enabledGroup.querySelector("input") as HTMLInputElement),field("群角色",role),field("回复策略",mode));
@@ -296,23 +297,31 @@ export function createDigitalTwin(ctx: FeatureContext,twinId?:string,initialTab?
         }
         controls.append(selfField,field("工作环境访问",hostAccess.querySelector("input") as HTMLInputElement));
         row.append(controls);
-        if(draft.role==="observe")row.append(note(draft.enabled?"只接收，不回复：持续接收并保留本群全部消息用于上下文（包括真实 @）。":"观察者需要启用此群才会接收消息。"));
+        if(draft.role==="observe")row.append(note(draft.enabled?"观察者会保留群聊上下文。@ 和关键词不触发任务；是否主动介入由下方的内容监测决定。":"观察者需要启用此群才会接收消息。"));
         else if(draft.role==="mention")row.append(note("仅真实 @ 时回复；关键词不会触发。"));
         else if(draft.role==="keyword"){if(!draft.aliases.trim())row.append(note("关键词模式需要至少一个触发关键词，否则只能改用「仅真实 @ 回复」。"));else if(twinId&&group.defaultReceiver===false)row.append(note("此群过去只响应关键词；保存后会同时响应真实 @。"));}
-        const helpRow=el("div","twin-help-row");helpRow.append(help("群角色说明",twinId?"观察者只收不回；仅真实 @ 会在被 @ 时回复；关键词或 @ 会在命中关键词或被 @ 时回复。观察者仍会收到本群全部消息并保留最近500条用于上下文。":"关键词不含 @，用逗号或空格分隔；最多8个，每个1–32位，可用任何语言的文字（含中文）、数字、下划线或连字符，不含 @；避免单字或常见前缀名。留空时仅被真实 @ 触发；自动回复和已知发送不会再次触发。"),help("触发规则",twinId?"触发名不含 @，用逗号或空格分隔；最多8个，每个1–32位，可用任何语言的文字（含中文）、数字、下划线或连字符，不含 @；避免单字或常见前缀名。覆盖值留空时不匹配关键词；无关键词的真实 @ 只交给本会话的默认接收分身。关键词优先，同条消息命中多个分身时各执行一次；自动回复不会触发分身。":"关键词不含 @，用逗号或空格分隔；最多8个，每个1–32位，可用任何语言的文字（含中文）、数字、下划线或连字符，不含 @；避免单字或常见前缀名。留空时仅被真实 @ 触发；自动回复和已知发送不会再次触发。"),help("本人消息说明","群内全部成员文本每30秒补收；此开关仅控制本人带触发名的消息是否执行，不影响其他成员。自动回复不会触发自己。"),help("工作环境权限","执行时可访问本人能访问的本地文件、工作目录和工具，可能访问其中的凭据。请只为信任的群开启；发回群里的内容仍受共享设置约束。"));row.append(helpRow);
-        const monitorSection=el("section","twin-monitor-section");monitorSection.append(el("h3","","内容监测"),note("逐条评估普通消息；与群角色、回复策略和共享权限独立。"));
-        const monitorEnabled=check("twin-monitor-enabled-"+group.id,"启用后逐条评估普通消息",draft.monitorEnabled,yes=>{noteRealEdit();groupDraft(group).monitorEnabled=yes;});
-        const monitorAction=select("twin-monitor-action-"+group.id,[["owner","私信 owner"],["group","回复原群"],["prompt","prompt 决定动作"]],draft.monitorAction);
+        const helpRow=el("div","twin-help-row");helpRow.append(help("群角色说明",twinId?"观察者接收消息，但不响应 @ 或关键词。另行开启内容监测后，观察者也可以主动介入。其他角色可响应真实 @，或同时响应关键词。":"关键词不含 @，用逗号或空格分隔；最多8个，每个1–32位，可用任何语言的文字（含中文）、数字、下划线或连字符，不含 @；避免单字或常见前缀名。留空时仅被真实 @ 触发；自动回复和已知发送不会再次触发。"),help("触发规则",twinId?"触发名不含 @，用逗号或空格分隔；最多8个，每个1–32位，可用任何语言的文字（含中文）、数字、下划线或连字符，不含 @；避免单字或常见前缀名。覆盖值留空时不匹配关键词；无关键词的真实 @ 只交给本会话的默认接收分身。关键词优先，同条消息命中多个分身时各执行一次；自动回复不会触发分身。":"关键词不含 @，用逗号或空格分隔；最多8个，每个1–32位，可用任何语言的文字（含中文）、数字、下划线或连字符，不含 @；避免单字或常见前缀名。留空时仅被真实 @ 触发；自动回复和已知发送不会再次触发。"),help("本人消息说明",twinId?"群内全部成员文本每30秒补收；此开关控制本人消息能否触发任务或主动判断。分身已发送的回复不会再次触发。":"群内全部成员文本每30秒补收；此开关仅控制本人带触发名的消息是否执行，不影响其他成员。"),help("工作环境权限","执行时可访问本人能访问的本地文件、工作目录和工具，可能访问其中的凭据。请只为信任的群开启；发回群里的内容仍受共享设置约束。"));row.append(helpRow);
+        const monitorSection=el("section","twin-monitor-section");
+        monitorSection.append(el("h3","","主动判断与回复（内容监测）"),note("结合最近群聊判断新消息是否值得介入。没有 @ 或关键词也可以触发；已通过 @ 或关键词触发的消息不会重复处理。"));
+        const monitorEnabled=check("twin-monitor-enabled-"+group.id,"主动判断是否介入",draft.monitorEnabled,yes=>{noteRealEdit();groupDraft(group).monitorEnabled=yes;});
+        const monitorAction=select("twin-monitor-action-"+group.id,[["owner","只私信我"],["group","回复原群"],["prompt","由 Agent 按说明决定"]],draft.monitorAction);
         monitorAction.addEventListener("change",()=>{noteRealEdit();groupDraft(group).monitorAction=monitorAction.value as Group["monitorAction"];});
-        monitorSection.append(field("监测开关",monitorEnabled.querySelector("input") as HTMLInputElement),field("命中动作",monitorAction));row.append(monitorSection);
+        monitorSection.append(monitorEnabled,field("需要介入时",monitorAction),note("回复原群遵循上方的回复策略。监测需要启用分身和此群，并允许此群使用工作环境。"));row.append(monitorSection);
         if(twinId){
-          const prompt=el("textarea","twin-instructions-input");prompt.id="twin-monitor-instructions-"+group.id;prompt.value=draft.instructions;prompt.rows=5;prompt.maxLength=4000;prompt.placeholder="留空则不额外私信 owner。可点下方按钮插入提醒模板。";
+          const prompt=el("textarea","twin-instructions-input");prompt.id="twin-monitor-instructions-"+group.id;prompt.value=draft.instructions;prompt.rows=5;prompt.maxLength=4000;prompt.placeholder="写明哪些情况值得介入，哪些情况应保持安静。";
           const count=el("span","twin-instructions-count",draft.instructions.length+"/4000");
           prompt.addEventListener("input",()=>{noteRealEdit();groupDraft(group).instructions=prompt.value;count.textContent=prompt.value.length+"/4000";});
           const fill=button("插入提醒模板",()=>{noteRealEdit();groupDraft(group).instructions=GROUP_INSTRUCTIONS_TEMPLATE;prompt.value=GROUP_INSTRUCTIONS_TEMPLATE;count.textContent=GROUP_INSTRUCTIONS_TEMPLATE.length+"/4000";});
-          const meta=el("div","twin-instructions-meta");meta.append(count,fill);
-          const head=el("div","twin-instructions-heading");head.append(el("span","","观察与提醒指令"),meta);
-          const box=el("div","twin-instructions-field");box.append(head,prompt,note("owner 可信补充指令，随本群运行注入；可用 group.name 引用群名。审批仍由 Console 决定，私信不是批准。"));
+          const insertProactive=button("插入主动回复示例",()=>{
+            if(prompt.value.includes(PROACTIVE_REPLY_TEMPLATE))return;
+            const next=prompt.value.trim() ? prompt.value+"\n\n"+PROACTIVE_REPLY_TEMPLATE : PROACTIVE_REPLY_TEMPLATE;
+            if(next.length>prompt.maxLength){message.textContent="说明最多 4000 个字符，请精简后再插入示例。";return;}
+            noteRealEdit();groupDraft(group).instructions=next;prompt.value=next;count.textContent=next.length+"/4000";
+          });
+          const meta=el("div","twin-instructions-meta");meta.append(count,insertProactive,fill);
+          const label=el("label","","何时介入");label.htmlFor=prompt.id;
+          const head=el("div","twin-instructions-heading");head.append(label,meta);
+          const box=el("div","twin-instructions-field");box.append(head,prompt,note("这段说明会用于判断是否介入，也会作为本群任务的补充指令。"));
           row.append(box);
         }
         const footer=el("footer","twin-editor-footer");footer.append(note("运行配置仅作用于当前会话群。"));if(!twinId)footer.append(button("保存群设置",()=>{const local=groupDraft(group),aliasValues=instanceAliases(local.aliases.split(/[,\s]+/u).filter(Boolean));if(local.role==="keyword"&&!aliasValues.length){message.textContent="请填写至少一个触发关键词，或改用「仅真实 @ 回复」。";return;}if(local.monitorEnabled&&!local.instructions.trim()){message.textContent="启用内容监测前请填写监测说明。";return;}void action(async()=>{await ctx.request(base+"/groups/"+group.id,{method:"PATCH",body:groupPatch(group,local)});groupDrafts.delete(group.id);await read();});}));

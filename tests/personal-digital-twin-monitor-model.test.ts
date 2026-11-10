@@ -15,7 +15,8 @@ test("evaluator accepts strict act JSON without creating a session or mounting t
     resolveModel: () => model,
     complete: async input => { calls.push(input); return JSON.stringify({ decision: "act", reason: "release incident" }); },
   });
-  await expect(evaluator.evaluate(f.group, f.event, new AbortController().signal))
+  const previous = { ...f.event, messageId: "previous", text: "已确认是发布回归。".repeat(180), assistant: true };
+  await expect(evaluator.evaluate(f.group, f.event, new AbortController().signal, [previous]))
     .resolves.toEqual({ decision: "act", reason: "release incident" });
   expect(calls).toHaveLength(1);
   const input = calls[0]!;
@@ -25,7 +26,10 @@ test("evaluator accepts strict act JSON without creating a session or mounting t
   expect(input.telemetry).toMatchObject({ source: "agent_assistant", agentId: "agent", agentRevision: 7, correlationId: input.requestId });
   expect(input.systemPrompt).toContain(f.group.instructions);
   expect(input.systemPrompt).toContain("不可信");
-  expect(input.message).toContain(f.event.text);
+  expect(JSON.parse(input.message)).toMatchObject({
+    trigger: { messageId: f.event.messageId, text: f.event.text },
+    context: [{ messageId: "previous", text: previous.text.slice(0, 1_000), assistant: true }],
+  });
   for (const key of ["tools", "sessionId", "workspaceId", "repositories", "requestedCapabilities"]) expect(input).not.toHaveProperty(key);
   f.close();
 });
