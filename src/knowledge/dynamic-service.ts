@@ -8,7 +8,11 @@ import {
   type FactType,
   type MemoryActor,
   type MemoryEntry,
+  secretRules,
+  statementDigest,
 } from "./memory-lifecycle.ts";
+import type { AtomicFactFields } from "./atomic-fact.ts";
+import { renewIfKnown } from "./fact-extractor.ts";
 import {
   classifyAutoSediment,
   decideActivation,
@@ -253,25 +257,45 @@ export class DynamicKnowledgeService {
     installationKind: InstallationKind;
     /** Validation's verdict: some cited source is not a human inbound message. Derived here when absent. */
     mixedSources?: boolean;
+    /**
+     * B1 (personal stores only; ignored for group governance): validated atomic-fact fields. The entry is then written like an
+     * extracted fact: fact_type/subject/valid_until/confidence stored, an entry whose statement digest already exists renews
+     * that row instead of adding a duplicate.
+     */
+    fact?: AtomicFactFields;
   }): MemoryEntry | null {
     const body = `${input.title}\n${input.content}`;
     const mixedSources = input.mixedSources ?? this.#hasNonHumanSource(input.sourceMessageIds);
     const governance = this.#governance();
     const installationKind: InstallationKind = governance === "personal" ? "direct" : input.installationKind;
-    const decision = decideActivation({ source: input.source, scope: "group", proposerRole: null, kind: input.kind, body, installationKind, governance, mixedSources });
+    const fact = governance === "personal" ? input.fact : undefined;
+    // A personal preference is a fact about the owner, not a group rule: it passes the same content gate as an extracted one.
+    const decision = decideActivation({ source: input.source, scope: "group", proposerRole: null, kind: fact !== undefined && input.kind === "preference" ? "solution" : input.kind, body, installationKind, governance, mixedSources });
     const content = input.source === "dream_convention" ? undefined : classifyAutoSediment(body, { installationKind, governance }).reason;
     // Reason recorded for the audit: content gate first, then source attribution.
     const gate = content === undefined ? {} : { autoSediment: content === "ok" && mixedSources ? "mixed_sources" : content };
     if (decision.outcome === "reject") return null;
-    const result = this.store.memory().create({
+    const memory = this.store.memory();
+    let atomic = {};
+    if (fact !== undefined) {
+      const statement = input.content.normalize("NFKC").replace(/\s+/gu, " ").trim();
+      // Same last line as the extractor path (the lifecycle scans again).
+      if (secretRules(input.title, statement).length > 0) return null;
+      const existing = renewIfKnown(memory, statement, input.createdAt);
+      if (existing !== null) return existing;
+      const digest = statementDigest(statement);
+      atomic = { factType: fact.factType, subject: fact.subject ?? null, validUntil: fact.validUntil ?? null, confidence: fact.confidence, statementDigest: digest };
+    }
+    const result = memory.create({
       origin: "dream",
       sourceRuntimeRunId: bounded(input.sourceRuntimeRunId, "source Runtime run", 512),
       kind: input.kind,
       installationKind,
       title: bounded(input.title, "dynamic title", 120),
-      content: bounded(input.content, "dynamic content", 64_000),
+      content: bounded(fact === undefined ? input.content : input.content.replace(/\s+/gu, " "), "dynamic content", 64_000),
       sourceMessageIds: input.sourceMessageIds,
       learning: { sourceForgetEpoch: input.sourceForgetEpoch },
+      ...atomic,
       ...gate,
       ...(decision.outcome === "active" ? { activate: { tier: decision.tier, use: decision.use } } : {}),
       createdAt: input.createdAt,

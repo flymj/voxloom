@@ -8,6 +8,7 @@ import { ForegroundMemoryInjection, planForegroundMemory, type ForegroundMemoryP
 import { OutcomeMemory } from "../knowledge/outcome-memory.ts";
 import { KnowledgeRetriever } from "../knowledge/retriever.ts";
 import type { WorkspaceStore } from "../workspaces/workspace-store.ts";
+import { isPastValidity } from "../knowledge/atomic-fact.ts";
 import { classifyPersonText } from "./person-admission.ts";
 import { skillMarkdown, skillTextHasSecret } from "./skill-candidates.ts";
 import { SkillLibrary, SkillLibraryError } from "../skills/skill-library.ts";
@@ -55,6 +56,10 @@ export interface PersonalMemoryEntryView {
   createdAt: number;
   expiresAt: number | null;
   revision: number;
+  /** B1 (D5): when the fact stops being current (epoch ms), if it says so. */
+  validUntil: number | null;
+  /** `validUntil` has passed: the entry is kept here for the owner but is never injected into a prompt. */
+  expired: boolean;
 }
 export interface PersonalMemoryDetail extends PersonalMemoryEntryView { content: string }
 
@@ -100,12 +105,13 @@ const LIST_MAX = 500;
 const RECALL_MAX = 20;
 const REMEMBER_MAX = 4_000;
 
-export function entryView(entry: MemoryEntry): PersonalMemoryEntryView {
+export function entryView(entry: MemoryEntry, now: number = Date.now()): PersonalMemoryEntryView {
   return {
     candidateId: entry.candidateId, shortCode: entry.shortCode, title: entry.title,
     excerpt: Array.from(entry.content).slice(0, MEMORY_EXCERPT_CHARS).join(""),
     kind: entry.kind, tier: entry.tier, use: entry.use, status: entry.status, origin: entry.origin,
     createdAt: entry.createdAt, expiresAt: entry.expiresAt, revision: entry.revision,
+    validUntil: entry.validUntil, expired: isPastValidity(entry, now),
   };
 }
 
@@ -287,7 +293,7 @@ export class MemoryService {
       const statuses: MemoryStatus[] = status === "all" ? ["active", "pending", "retired"] : [status];
       const entries = memory.list().filter(entry => statuses.includes(entry.status) && (entry.expiresAt === null || entry.expiresAt > at))
         .sort((a, b) => b.updatedAt - a.updatedAt || a.candidateId.localeCompare(b.candidateId)).slice(0, limit);
-      return { entries: entries.map(entryView), forgetEpoch: memory.forgetEpoch() };
+      return { entries: entries.map(entry => entryView(entry, at)), forgetEpoch: memory.forgetEpoch() };
     });
   }
 
@@ -309,7 +315,7 @@ export class MemoryService {
     const resolved = this.locate(scope, candidateId);
     if (this.#personAbsent(resolved)) throw new PersonalMemoryError("not_found", "没有找到这条记忆。");
     const store = this.open(resolved);
-    return this.#guard(() => { const entry = this.#fetch(store, candidateId); return { ...entryView(entry), content: entry.content.slice(0, 64_000) }; });
+    return this.#guard(() => { const entry = this.#fetch(store, candidateId); return { ...entryView(entry, this.#now()), content: entry.content.slice(0, 64_000) }; });
   }
 
   /**
@@ -375,11 +381,11 @@ export class MemoryService {
     if (this.#personAbsent(scope)) return { hits: [] };
     const store = this.open(scope);
     return this.#guard(() => {
-      const result = new KnowledgeRetriever(store, { sources: "dynamic", unconfirmed: "include", maxResults: limit, now: this.#now }).search(query, { trace: false });
+      const result = new KnowledgeRetriever(store, { sources: "dynamic", unconfirmed: "include", expired: "include", maxResults: limit, now: this.#now }).search(query, { trace: false });
       const hits: Array<PersonalMemoryEntryView & { score: number }> = [];
       for (const hit of result.hits) {
         const entry = store.memory().get(hit.docId);
-        if (entry !== null && entry.status === "active") hits.push({ ...entryView(entry), score: hit.score });
+        if (entry !== null && entry.status === "active") hits.push({ ...entryView(entry, this.#now()), score: hit.score });
       }
       return { hits };
     });

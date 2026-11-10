@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 
 import type { WorkspaceStore } from "../workspaces/workspace-store.ts";
+import { isPastValidity } from "./atomic-fact.ts";
 import type { MemoryEntry } from "./memory-lifecycle.ts";
 import { OUTCOME_RENDER_CHAR_LIMIT, OUTCOME_SECTION_GUARD, renderOutcomeLine, type OutcomeCode } from "./outcome-observer.ts";
 
@@ -26,14 +27,16 @@ export const RETRIEVAL_RENDER_CHAR_LIMIT = 6_000;
 /** Longest body of one retrieval entry; longer bodies are cut and marked. */
 export const RETRIEVAL_ENTRY_CHAR_LIMIT = 1_500;
 export const TRUNCATION_MARKER = "…（已截断，可用 group_memory.recall 读取全文）";
+/** B1 (D8): a personal run has no `group_memory` tool; `recall_memory` finds the entry, `get_memory` reads it in full. */
+export const PERSONAL_TRUNCATION_MARKER = "…（已截断，可用 recall_memory 查找、get_memory 读取全文）";
 
-/** Cuts `text` to `limit` characters (never inside a surrogate pair) and appends the visible marker. */
-export function truncateWithMarker(text: string, limit: number): { text: string; truncated: boolean } {
+/** Cuts `text` to `limit` characters (never inside a surrogate pair) and appends the visible marker (group text unless `scope` is personal). */
+export function truncateWithMarker(text: string, limit: number, scope: MemoryRenderScope = "group"): { text: string; truncated: boolean } {
   if (text.length <= limit) return { text, truncated: false };
   let end = limit;
   const code = text.charCodeAt(end - 1);
   if (code >= 0xd800 && code <= 0xdbff) end -= 1;
-  return { text: `${text.slice(0, end)}${TRUNCATION_MARKER}`, truncated: true };
+  return { text: `${text.slice(0, end)}${scope === "personal" ? PERSONAL_TRUNCATION_MARKER : TRUNCATION_MARKER}`, truncated: true };
 }
 
 export type RetrievalRenderState = "full" | "truncated" | "dropped_budget";
@@ -118,8 +121,10 @@ export function resolveMemoryBlocks(blocks: ReadonlyArray<{ name: string; text: 
     : [block]);
 }
 
+/** Prompt surfaces only: active, unexpired, and (B1 D5) not past `valid_until` (group rows never carry one). */
 function isVisible(entry: MemoryEntry | null, now: number): entry is MemoryEntry {
-  return entry !== null && entry.scope === "group" && entry.status === "active" && (entry.expiresAt === null || entry.expiresAt > now);
+  return entry !== null && entry.scope === "group" && entry.status === "active" && (entry.expiresAt === null || entry.expiresAt > now)
+    && !isPastValidity(entry, now);
 }
 
 /**
@@ -149,9 +154,9 @@ function profileLine(entry: MemoryEntry): string {
   return `- ${entry.title}：${entry.content.replace(/\s+/gu, " ").trim()}`;
 }
 
-function retrievalLine(entry: MemoryEntry): { line: string; truncated: boolean } {
+function retrievalLine(entry: MemoryEntry, scope: MemoryRenderScope = "group"): { line: string; truncated: boolean } {
   const unconfirmed = entry.tier === "observation" || entry.tier === "legacy_auto";
-  const body = truncateWithMarker(entry.content.trim(), RETRIEVAL_ENTRY_CHAR_LIMIT);
+  const body = truncateWithMarker(entry.content.trim(), RETRIEVAL_ENTRY_CHAR_LIMIT, scope);
   return { line: `- ${unconfirmed ? "（未经确认的观察）" : ""}${body.text}`, truncated: body.truncated };
 }
 
@@ -160,7 +165,7 @@ function retrievalLine(entry: MemoryEntry): { line: string; truncated: boolean }
  * entry is cut to the per-entry limit, and rendering stops at the first entry
  * that no longer fits (later entries are dropped, not skipped over).
  */
-export function renderRetrievalEntries(entries: readonly MemoryEntry[]): {
+export function renderRetrievalEntries(entries: readonly MemoryEntry[], scope: MemoryRenderScope = "group"): {
   lines: string[]; states: Map<string, RetrievalRenderState>; dropped: number;
 } {
   const lines: string[] = [];
@@ -168,7 +173,7 @@ export function renderRetrievalEntries(entries: readonly MemoryEntry[]): {
   let used = 0;
   let exhausted = false;
   for (const entry of entries) {
-    const rendered = exhausted ? null : retrievalLine(entry);
+    const rendered = exhausted ? null : retrievalLine(entry, scope);
     if (rendered === null || used + rendered.line.length > RETRIEVAL_RENDER_CHAR_LIMIT) {
       exhausted = true;
       states.set(entry.candidateId, "dropped_budget");
@@ -211,7 +216,7 @@ export function renderMemorySections(input: {
     ].join("\n"));
   }
   if (input.retrieval.length > 0) {
-    const retrieval = renderRetrievalEntries(input.retrieval);
+    const retrieval = renderRetrievalEntries(input.retrieval, personal ? "personal" : "group");
     sections.push(["MEMORY_RETRIEVAL", personal ? PERSONAL_RETRIEVAL_GUARD : RETRIEVAL_GUARD, ...retrieval.lines,
       ...(retrieval.dropped === 0 ? [] : [`（另有 ${retrieval.dropped} 条相关记忆因长度限制未展示）`])].join("\n"));
   }
@@ -377,7 +382,7 @@ export class MemoryInjectionStore {
         }
         kept.add(row.candidate_id);
       }
-      const states = renderRetrievalEntries(retrieval).states;
+      const states = renderRetrievalEntries(retrieval, this.#scope).states;
       const mark = this.#db.query(`UPDATE memory_injections SET render_state=?
         WHERE inbox_id=? AND admission_seq=? AND candidate_id=? AND channel='retrieval' AND state='frozen'`);
       for (const [candidateId, state] of states) {
@@ -491,7 +496,7 @@ function dropReason(entry: MemoryEntry | null, frozen: { candidate_revision: num
   if (entry.status === "retired") return "retired";
   if (entry.status === "superseded") return "superseded";
   if (entry.status !== "active" || entry.scope !== "group") return "not_active";
-  if (entry.expiresAt !== null && entry.expiresAt <= now) return "expired";
+  if ((entry.expiresAt !== null && entry.expiresAt <= now) || isPastValidity(entry, now)) return "expired";
   if (entry.revision !== frozen.candidate_revision || entry.contentDigest !== frozen.content_digest) return "edited";
   return null;
 }

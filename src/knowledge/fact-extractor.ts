@@ -5,11 +5,12 @@ import {
   secretRules,
   statementDigest,
   type FactType,
+  type MemoryEntry,
   type MemoryLifecycleService,
 } from "./memory-lifecycle.ts";
 import { qualifiesForPerson } from "../memory/person-admission.ts";
 import { classifyAutoSediment } from "./memory-policy.ts";
-import type { MemoryKind } from "./memory-policy.ts";
+import { KIND_OF_FACT_TYPE, parseValidUntil, STATEMENT_LIMIT } from "./atomic-fact.ts";
 
 /**
  * P1-1 atomic facts (design 2026-11-04 section 3). A cheap model reads one finished personal turn (user message plus final answer)
@@ -23,7 +24,7 @@ export interface FactExtractorPort {
 }
 
 export const MAX_EXTRACTED_FACTS = 3;
-export const STATEMENT_LIMIT = 200;
+export { STATEMENT_LIMIT };
 const DEFAULT_TIMEOUT_MS = 20_000;
 const DIALOGUE_LIMIT = 6_000;
 
@@ -54,12 +55,6 @@ export const FACT_EXTRACTION_SYSTEM = [
 
 function clip(text: string, limit: number): string {
   return text.length <= limit ? text : text.slice(0, limit);
-}
-
-function parseValidUntil(value: number | string | null | undefined): number | undefined {
-  if (value === null || value === undefined || value === "") return undefined;
-  const ms = typeof value === "number" ? value : Date.parse(value);
-  return Number.isFinite(ms) && ms > 0 ? Math.trunc(ms) : undefined;
 }
 
 /** Pure: model text to validated facts. Invalid JSON or shape gives []. Each entry is validated on its own; extras beyond 3 are dropped. */
@@ -135,9 +130,17 @@ export interface RecordFactsContext {
 
 export interface RecordFactsResult { facts: number; created: number; renewed: number; suppressed: number; person: number }
 
-const KIND_OF: Record<FactType, MemoryKind> = {
-  preference: "preference", decision: "decision", fact: "solution", procedure: "solution", episode: "solution",
-};
+const KIND_OF = KIND_OF_FACT_TYPE;
+
+/**
+ * Digest dedup shared by the extractor and the personal Dream: a statement that already has a live row renews that row (use_count
+ * untouched) and returns it; null when the statement is new.
+ */
+export function renewIfKnown(memory: MemoryLifecycleService, statement: string, now: number): MemoryEntry | null {
+  const existing = memory.findByStatementDigest(statementDigest(statement));
+  if (existing !== null) memory.renewObservations([existing.candidateId], now);
+  return existing;
+}
 
 /** Content gate then write. Group stores refuse origin `extractor` in the lifecycle, so this is personal-store only by construction. */
 export function recordExtractedFacts(memory: MemoryLifecycleService, facts: readonly ExtractedFact[], context: RecordFactsContext): RecordFactsResult {
@@ -156,10 +159,8 @@ export function recordExtractedFacts(memory: MemoryLifecycleService, facts: read
     }
     // The person store has its own forget epoch; the Agent store's would be refused there as stale.
     const epoch = routed ? target.forgetEpoch() : context.sourceForgetEpoch;
-    const existing = target.findByStatementDigest(digest);
-    if (existing !== null) {
-      // The same statement again is renewed, never duplicated; use_count is untouched.
-      target.renewObservations([existing.candidateId], context.now);
+    if (renewIfKnown(target, fact.statement, context.now) !== null) {
+      // The same statement again is renewed, never duplicated.
       result.renewed += 1;
       return;
     }

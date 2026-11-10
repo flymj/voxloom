@@ -1,4 +1,5 @@
 import type { DynamicKnowledgeKind } from "../workspaces/workspace-store.ts";
+import { KIND_OF_FACT_TYPE, normalizeFactFields, STATEMENT_LIMIT, type AtomicFactFields } from "./atomic-fact.ts";
 
 /**
  * Group memory write policy (plan 2.10.2 M3): the "激活与用途矩阵", confirmation
@@ -545,15 +546,22 @@ export interface DreamEntryClaim {
   kind?: string | undefined;
   scope?: string | undefined;
   source_handles?: readonly string[] | undefined;
+  /** Personal Dream only (B1): atomic-fact claims, normalised by validation. Ignored for group stores. */
+  fact_type?: string | undefined;
+  subject?: string | undefined;
+  valid_until?: number | string | null | undefined;
+  confidence?: number | undefined;
 }
 
 export type DreamValidation =
-  | { accepted: false; reason: "missing_handles" | "unknown_handle" | "expired_source" | "member_scope" | "preference" | "invalid_kind" | "unsupported_source" }
+  | { accepted: false; reason: "missing_handles" | "unknown_handle" | "expired_source" | "member_scope" | "preference" | "invalid_kind" | "unsupported_source" | "statement_too_long" }
   | { accepted: true; kind: MemoryKind; sourceMessageIds: string[]; source: "dream_fact" | "dream_convention" | "dream_single_member";
       /** Human actor of the single source (or the first human actor); null when none. */
       claimedBy: string | null; verified: "multi_source" | null;
       /** Some cited source is not a human inbound message (bot, assistant, announcement, unknown). */
-      mixedSources: boolean };
+      mixedSources: boolean;
+      /** Personal stores only: the normalised atomic-fact fields to store with the entry. Absent for group output. */
+      fact?: AtomicFactFields };
 
 /**
  * Host validation of one Dream entry against the handles the host itself
@@ -563,8 +571,10 @@ export type DreamValidation =
 export function validateDreamEntry(
   entry: DreamEntryClaim,
   handles: readonly DreamHandle[],
-  context: { now: number; installationKind: InstallationKind },
+  context: { now: number; installationKind: InstallationKind; /** B1: the store is a personal memory store (atomic facts, kind derived from fact_type when absent). */ personal?: boolean },
 ): DreamValidation {
+  const personal = context.personal === true;
+  if (personal && entry.content.normalize("NFKC").replace(/\s+/gu, " ").trim().length > STATEMENT_LIMIT) return { accepted: false, reason: "statement_too_long" };
   const claimed = entry.source_handles ?? [];
   if (claimed.length === 0) return { accepted: false, reason: "missing_handles" };
   const byHandle = new Map(handles.map(handle => [handle.handle, handle]));
@@ -575,7 +585,8 @@ export function validateDreamEntry(
     if (handle.expires_at <= context.now) return { accepted: false, reason: "expired_source" };
     if (!sources.includes(handle)) sources.push(handle);
   }
-  const kindClaim = entry.kind?.trim() || "solution";
+  const fact = personal ? normalizeFactFields(entry) : undefined;
+  const kindClaim = entry.kind?.trim() || (fact === undefined ? "solution" : KIND_OF_FACT_TYPE[fact.factType]);
   if (!(MEMORY_KINDS as readonly string[]).includes(kindClaim)) return { accepted: false, reason: "invalid_kind" };
   const kind = kindClaim as MemoryKind;
   if (context.installationKind === "group") {
@@ -593,7 +604,8 @@ export function validateDreamEntry(
   const claimedBy = [...humans][0] ?? null;
   const mixedSources = sources.some(source => !(source.direction === "inbound" && source.message_type !== "announcement" && source.actor_kind === "human"));
   const verified = humans.size >= 2 ? "multi_source" as const : null;
-  if (kind === "convention") return { accepted: true, kind, sourceMessageIds, source: "dream_convention", claimedBy, verified, mixedSources };
+  const extra = fact === undefined ? {} : { fact };
+  if (kind === "convention") return { accepted: true, kind, sourceMessageIds, source: "dream_convention", claimedBy, verified, mixedSources, ...extra };
   const singleMember = unknownPerson || humans.size === 1;
-  return { accepted: true, kind, sourceMessageIds, source: singleMember ? "dream_single_member" : "dream_fact", claimedBy, verified, mixedSources };
+  return { accepted: true, kind, sourceMessageIds, source: singleMember ? "dream_single_member" : "dream_fact", claimedBy, verified, mixedSources, ...extra };
 }
