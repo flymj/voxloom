@@ -11,20 +11,24 @@ import {ManagedTwinDwsPort} from '../src/accounts/personal-tools/digital-twin/ma
 import {TwinStartupTimeout} from '../src/accounts/personal-tools/digital-twin/startup-failure.ts';
 import {installBuiltinFixture,removeBuiltinFixture} from './helpers/plugin-builtins.ts';
 import {resolvePaths} from '../src/config/paths.ts';
+import {prepareAccountTenant} from '../src/accounts/tenant-layout.ts';
+import {Registry} from '../src/storage/registry.ts';
+
+function seedEnabledAgent(root:string,owner:string){const paths=prepareAccountTenant(resolvePaths(root),owner).paths,registry=Registry.open(paths.registryDb);try{return registry.createAgent({displayName:'Twin Agent',modelId:'fixture.model',knowloomKbs:[]});}finally{registry.close();}}
 
 test('one shared physical listener routes one message to two instance tasks',async()=>{
  const path=realpathSync(mkdtempSync(join(tmpdir(),'twin-host-multi-'))),owner='11111111-1111-4111-8111-111111111111';
  const identity={ownerAccountId:owner,organizationId:'org',subjectId:'person',generation:1};
  const control=PersonalControlStore.open(path,{isUserEnabled:()=>true});
- const service=new PersonalToolsService({platformRoot:path,isUserEnabled:()=>true,nativeCliOwner:()=>owner,resolveAgent:()=>({revision:1,catalogRevision:1,actionIds:['dws.doc.search']}),execution:{paths:resolvePaths(path),executor:{mode:'local',link:()=>({isLive:()=>true} as never),boundaryVerified:()=>true}}});
- const agents={list:()=>[{ownerAccountId:owner,agentId:'agent',revision:1,kind:'local'}]};
+ const definition=seedEnabledAgent(path,owner),service=new PersonalToolsService({platformRoot:path,isUserEnabled:()=>true,nativeCliOwner:()=>owner,resolveAgent:()=>({revision:1,catalogRevision:1,actionIds:['dws.doc.search']}),execution:{paths:resolvePaths(path),executor:{mode:'local',link:()=>({isLive:()=>true} as never),boundaryVerified:()=>true}}});
+ const agents={list:()=>[{ownerAccountId:owner,agentId:definition.agentId,revision:definition.revision,kind:'local'}]};
  let ready=false;
  const facade={admitDigitalTwinInstanceTask:service.admitDigitalTwinInstanceTask.bind(service),twinAdmissionPort:(user:string,list:typeof agents)=>{const port=service.twinAdmissionPort(user,list);return {...port,isResultCurrent:()=>ready,result:async()=>ready?{status:'completed' as const,text:'answer'}:{status:'running' as const,text:null}};}};
  const host=new TwinHost(control,facade,agents);const original=ManagedTwinDwsPort.prototype.listen,originalSend=ManagedTwinDwsPort.prototype.send;let listeners=0;const sent:string[]=[];const ids:string[]=[];let emitSecond!:()=>void;const second=new Promise<void>(resolve=>{emitSecond=resolve;});
  try{
   installBuiltinFixture(control,owner,'dws');const claim=control.claimProvider(owner,'dws','auth'),attempt=randomUUID(),candidate=control.beginCandidate(claim,attempt);control.activateCandidate(claim,attempt,candidate.generation,{subjectId:'person',organizationId:'org',displayName:'Owner'},[{id:'dws',ready:true,reason:null}]);control.releaseClaim(claim);
   const instances=control.twinInstances(()=>true);
-  for(const alias of ['a','b']){const instance=instances.create(owner,{name:alias,agentId:'agent',identity,defaultAliases:[alias]});ids.push(instance.id);const [c]=instances.saveCandidates(owner,instance.id,[{conversationId:'room',name:'Room'}],Date.now());const [group]=instances.selectGroups(owner,instance.id,[c!.id],Date.now());instances.updateGroupRouting(owner,instance.id,group!.id,1,{enabled:true,hostExecutionAuthorized:true,replyMode:'automatic'});instances.update(owner,instance.id,1,{enabled:true});}
+  for(const alias of ['a','b']){const instance=instances.create(owner,{name:alias,agentId:definition.agentId,identity,defaultAliases:[alias]});ids.push(instance.id);const [c]=instances.saveCandidates(owner,instance.id,[{conversationId:'room',name:'Room'}],Date.now());const [group]=instances.selectGroups(owner,instance.id,[c!.id],Date.now());instances.updateGroupRouting(owner,instance.id,group!.id,1,{enabled:true,hostExecutionAuthorized:true,replyMode:'automatic'});instances.update(owner,instance.id,1,{enabled:true});}
   let probes=0;(host as any).managed.resolveSelf=async()=>{if(++probes===1)throw new TwinStartupTimeout();return 'self';};
   ManagedTwinDwsPort.prototype.listen=async function*(_identity,groups,signal){listeners++;expect(groups).toEqual(['room']);yield {type:'message',conversationId:'room',messageId:'m',senderId:'member',text:'@a @b task'};await second;if(!signal.aborted)yield {type:'message',conversationId:'room',messageId:'auto1',senderId:'self',text:'answer',replyToMessageId:'m'};if(!signal.aborted)yield {type:'message',conversationId:'room',messageId:'m2',senderId:'member',text:'@b next'};if(!signal.aborted)await new Promise<void>(resolve=>signal.addEventListener('abort',()=>resolve(),{once:true}));};
   ManagedTwinDwsPort.prototype.send=async function(identity,input){const permit=(this as any).sendPermits?.acquire({identity,input});if(!permit?.isCurrent())throw Error('unauthorized');sent.push(input.conversationId);return {status:'accepted',messageId:`auto${sent.length}`};};

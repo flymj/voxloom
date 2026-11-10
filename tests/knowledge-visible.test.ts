@@ -34,13 +34,14 @@ function fixture() {
   writeFileSync(join(dir, "knowloom", "endpoint.json"), JSON.stringify({ schema: KNOWLOOM_ENDPOINT_SCHEMA, url: SELF_URL, token: SELF_TOKEN }), { mode: 0o600 });
   const paths = resolvePaths(dir);
   const credentials = CredentialStore.open(paths.credentialsFile);
+  const provision = { knowledgeId: "eng", label: "Eng docs", url: P_URL, token: P_TOKEN, kbIds: ["kb_p1"] };
   writeSharedProvisionsRoot(dir, {
-    schemaVersion: 1, revision: 1, providers: [], channels: [],
-    knowledge: [{ knowledgeId: "eng", label: "Eng docs", url: P_URL, token: P_TOKEN, kbIds: ["kb_p1"] }],
+    schemaVersion: 1, revision: 1, providers: [], channels: [], knowledge: [provision],
   } as never);
   writeSettings(paths, { knowloomMcpUrl: "", knowledgeSources: [{ sourceId: "mine", label: "Mine", url: U_URL }] });
   credentials.putKnowledgeSourceToken("mine", U_TOKEN);
-  return { paths, credentials };
+  const host = { userId: "fixture-user", snapshot: async () => ({ status: "ready" as const, entitlements: [provision], sourceVersions: {}, version: "fixture-authority-v1", issues: [] }) };
+  return { paths, credentials, host };
 }
 
 const mcp = (downUrl: string | null): FetchLike => async (url, init) => {
@@ -65,9 +66,9 @@ test("lists self, provisioned (filtered by kbIds) and user KBs with ref ids and 
   const text = await response.text();
   for (const secret of [SELF_TOKEN, P_TOKEN, U_TOKEN, SELF_URL, P_URL, U_URL, "/secret/path"]) expect(text).not.toContain(secret);
   const body = JSON.parse(text) as { kbs: Array<Record<string, unknown>>; sources: Array<Record<string, unknown>> };
-  expect(body.kbs.map((kb) => kb.ref)).toEqual(["kb_own", "p:eng/kb_p1", "u:mine/kb_u1"]);
-  expect(body.kbs[1]).toEqual({ ref: "p:eng/kb_p1", source: "provisioned", sourceId: "p:eng", label: "Eng docs", kbId: "kb_p1", name: "P1", queryable: true, docs: 3 });
-  expect(body.sources.map((s) => [s.sourceId, s.kind, s.available])).toEqual([["self", "self", true], ["p:eng", "provisioned", true], ["u:mine", "user", true]]);
+  expect(body.kbs.map((kb) => kb.ref)).toEqual(["kb_own", "u:mine/kb_u1", "p:eng/kb_p1"]);
+  expect(body.kbs.find((kb) => kb.ref === "p:eng/kb_p1")).toEqual({ ref: "p:eng/kb_p1", source: "provisioned", sourceId: "p:eng", label: "Eng docs", kbId: "kb_p1", name: "P1", queryable: true, docs: 3 });
+  expect(body.sources.map((s) => [s.sourceId, s.kind, s.available])).toEqual([["self", "self", true], ["u:mine", "user", true], ["p:eng", "provisioned", true]]);
 });
 
 test("an unreachable source is marked unavailable without rows and does not fail the listing", async () => {
