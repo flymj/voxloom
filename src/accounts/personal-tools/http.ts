@@ -206,6 +206,23 @@ const memoryMetricsSchema = z.object({
   signals7d: z.object({ cited: z.number().int(), ignored: z.number().int(), corrected: z.number().int(), confirmed: z.number().int() }),
   citedRate7d: z.number().nullable(),
 });
+const dreamItemSchema = z.object({
+  candidateId: z.string(), shortCode: z.string(), excerpt: z.string().max(400), kind: z.string(), tier: z.string().nullable(), use: z.string(), status: z.string(), revision: z.number().int(),
+  contradictedBy: z.object({ shortCode: z.string(), excerpt: z.string().max(400) }).optional(),
+});
+const dreamReportSchema = z.object({
+  night: z.object({ day: z.string(), ranAt: z.number(), status: z.enum(["ok", "failed", "skipped", "running"]), reason: z.string().max(2000) }).nullable(),
+  learned: z.number().int(), merged: z.number().int(), superseded: z.number().int(), retired: z.number().int(),
+  retiredItems: z.array(dreamItemSchema).max(20), review: z.array(dreamItemSchema).max(20), suggestConfirm: z.array(dreamItemSchema).max(20),
+  skillDrafts: z.array(z.object({ candidateId: z.string(), name: z.string(), description: z.string() })).max(20),
+  trend: z.array(z.object({ day: z.string(), citedRate7d: z.number().nullable(), active: z.number().int() })).max(30),
+  manual: z.object({ used: z.number().int(), limit: z.number().int(), canRun: z.boolean(), reason: z.string().nullable(), running: z.boolean(), lastError: z.string().nullable() }),
+});
+const dreamNowSchema = z.union([
+  z.object({ state: z.literal("started"), day: z.string(), used: z.number().int(), limit: z.number().int() }),
+  z.object({ state: z.literal("already_running") }),
+  z.object({ state: z.literal("limit_reached"), used: z.number().int(), limit: z.number().int() }),
+]);
 const memorySkillCandidatesSchema = z.object({ candidates: z.array(z.object({
   candidateId: z.string(), name: z.string(), description: z.string(), body: z.string().max(16_000), sources: z.array(z.string()).max(200),
   state: z.enum(["pending", "promoted", "dismissed"]), createdAt: z.number(), promotedAt: z.number().nullable(),
@@ -243,6 +260,7 @@ type Route =
   | { kind: "memoryGet"; agentId: string; candidateId: string }
   | { kind: "memoryRemember"; agentId: string }
   | { kind: "memorySkills"; agentId: string }
+  | { kind: "memoryDreamReport" | "memoryDreamNow"; agentId: string }
   | { kind: "memorySkillAction"; agentId: string; candidateId: string; action: "promote" | "dismiss" }
   | { kind: "memoryAction"; agentId: string; candidateId: string; action: "retire" | "restore" | "confirm" | "forget" }
   | TwinInstancesRoute
@@ -316,6 +334,8 @@ function route(path: string, method: string): Route {
   if (memorySkillAction && method === "POST") return { kind: "memorySkillAction", agentId: memorySkillAction[1]!, candidateId: memorySkillAction[2]!, action: memorySkillAction[3] as "promote" | "dismiss" };
   const memoryMetrics = /^\/api\/auth\/v1\/personal-memory\/([A-Za-z0-9._-]{1,128})\/metrics$/.exec(path);
   if (memoryMetrics && method === "GET") return { kind: "memoryMetrics", agentId: memoryMetrics[1]! };
+  const memoryDream = /^\/api\/auth\/v1\/personal-memory\/([A-Za-z0-9._-]{1,128})\/(dream-report|dream-now)$/.exec(path);
+  if (memoryDream && method === (memoryDream[2] === "dream-report" ? "GET" : "POST")) return { kind: memoryDream[2] === "dream-report" ? "memoryDreamReport" : "memoryDreamNow", agentId: memoryDream[1]! };
   const memoryGet = /^\/api\/auth\/v1\/personal-memory\/([A-Za-z0-9._-]{1,128})\/([A-Za-z0-9-]{1,128})$/.exec(path);
   if (memoryGet && method === "GET") return { kind: "memoryGet", agentId: memoryGet[1]!, candidateId: memoryGet[2]! };
   const loopAction = /^\/api\/auth\/v1\/personal-loops\/([^/]+)\/(pause|resume|stop)$/.exec(path);
@@ -434,7 +454,7 @@ function listQuery(url: URL, selected: Route): { limit: number; filter?: Persona
   if (url.hash) fail("invalid_request");
   // The trace read validates its own query (traceQuery).
   if (selected.kind === "memoryList") return { limit: 20 }; // memoryQuery validates its own query.
-  if (selected.kind === "memoryGet" || selected.kind === "memoryMetrics" || selected.kind === "memorySkills") { if (url.href.includes("?")) fail("invalid_request"); return { limit: 20 }; }
+  if (selected.kind === "memoryGet" || selected.kind === "memoryMetrics" || selected.kind === "memorySkills" || selected.kind === "memoryDreamReport") { if (url.href.includes("?")) fail("invalid_request"); return { limit: 20 }; }
   if (selected.kind === "taskCollaboration" || selected.kind === "taskArtifact") { if (url.href.includes("?")) fail("invalid_request"); return { limit: 20 }; }
   if (selected.kind === "agentGrantsQuery" || selected.kind === "teamPreview") return { limit: 20 }; // grantsRefs / previewRevision validate their own query.
   if (selected.kind === "teamLimits" || selected.kind === "teamCheck") { if (url.href.includes("?")) fail("invalid_request"); return { limit: 20 }; }
@@ -813,7 +833,7 @@ export class PersonalHttp {
           const data = input(loopActionBodySchema, body);
           return await reply(() => control(userId, selected.id, data.expectedRevision, selected.action), personalLoopViewSchema);
         }
-        case "memoryList": case "memoryGet": case "memoryMetrics": case "memoryRemember": case "memoryAction": case "memorySkills": case "memorySkillAction": {
+        case "memoryList": case "memoryGet": case "memoryMetrics": case "memoryRemember": case "memoryAction": case "memorySkills": case "memorySkillAction": case "memoryDreamReport": case "memoryDreamNow": {
           const memory = this.service.personalMemoryService?.() ?? null;
           if (memory === null) return fail("unavailable");
           const agentId = selected.kind === "memoryList" ? memoryQuery(url).agentId : selected.agentId;
@@ -823,6 +843,12 @@ export class PersonalHttp {
           // Memory is keyed by a name the caller chose: only an Agent the caller can use may open (and so create) a store.
           if (!person && (this.agents === null || !this.agents(userId).some(agent => agent.agentId === scope.agentId))) return fail("not_found");
           switch (selected.kind) {
+            case "memoryDreamReport": if (person) return fail("not_found"); return await reply(async () => this.#memoryCall(() => memory.dreamReport(scope)), dreamReportSchema);
+            case "memoryDreamNow": {
+              if (person) return fail("not_found");
+              input(memoryActionBodySchema, body);
+              return await reply(async () => this.#memoryCall(() => memory.dreamNow(scope)), dreamNowSchema, 202);
+            }
             case "memorySkills": if (person) return fail("not_found"); return await reply(async () => this.#memoryCall(() => memory.skillCandidates(scope)), memorySkillCandidatesSchema);
             case "memorySkillAction": {
               if (person) return fail("not_found");

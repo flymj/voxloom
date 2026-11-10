@@ -2211,6 +2211,12 @@ export class WorkspaceStore {
     };
   }
 
+  /** B4: puts the scheduler's `last_dream_day` guard back after a manual Dream (which advanced it) so the scheduled run is not cancelled. */
+  restoreLastDreamDay(day: string): void {
+    this.#assertOpen();
+    this.#database.query("UPDATE dream_state SET last_dream_day=? WHERE singleton=1").run(day);
+  }
+
   recordDreamOutcome(input: {
     journal: Omit<DreamJournalRecord, "dreamId" | "createdAt">;
     cursor: { recordedAt: number; messageId: string } | null;

@@ -64,7 +64,7 @@ description: 当用户询问自身能力、模型、技能、配置或定时任�
 
 **何时存在。** 只在本人账号的交互式运行中提供：Web 任务页、Workbench、已注册的钉钉发送者。先看「关于你自己」里的 `账号管理` 一行（它分别列出 `voxloom_admin` 与 `voxloom_knowledge` 可用的工具），或 `agent_self.describe` 里的 `voxloom_admin.<name>` / `voxloom_knowledge.<name>` 条目；不可用时该行写作 `账号管理（voxloom_admin）：不可用（code：reason）`。没列出的工具不要调用，也不要用别的工具替代。
 
-**可用工具。** `voxloom_admin`：Agent：`list_agents`、`get_agent`、`list_agent_entries`、`create_agent`、`update_agent`、`delete_agent`、`publish_agent`、`unpublish_agent`；模型：`list_models`；MCP：`list_mcp_servers`、`test_mcp_server`、`add_mcp_server`、`remove_mcp_server`；循环任务：`list_loops`、`control_loop`；会话与账号：`list_conversations`、`open_conversation`、`set_conversation_state`、`set_conversation_mode`、`connect_account`（见下节）。`voxloom_knowledge`：知识库：`list_knowledge_bases`、`query_knowledge`、`preview_dingtalk_knowledge`、`create_knowledge_base`、`get_knowledge_job`、`list_knowledge_jobs`、`cancel_knowledge_job`、`retry_knowledge_job`；个人记忆：`list_memories`、`get_memory`、`remember`、`recall_memory`、`retire_memory`、`restore_memory`、`forget_memory`（见下节）。聊天里没有 `server_info`、`submit_task`、`list_teams`、`task_*` 和 `approve_task`、`revoke_task_receipt`。
+**可用工具。** `voxloom_admin`：Agent：`list_agents`、`get_agent`、`list_agent_entries`、`create_agent`、`update_agent`、`delete_agent`、`publish_agent`、`unpublish_agent`；模型：`list_models`；MCP：`list_mcp_servers`、`test_mcp_server`、`add_mcp_server`、`remove_mcp_server`；循环任务：`list_loops`、`control_loop`；会话与账号：`list_conversations`、`open_conversation`、`set_conversation_state`、`set_conversation_mode`、`connect_account`（见下节）。`voxloom_knowledge`：知识库：`list_knowledge_bases`、`query_knowledge`、`preview_dingtalk_knowledge`、`create_knowledge_base`、`get_knowledge_job`、`list_knowledge_jobs`、`cancel_knowledge_job`、`retry_knowledge_job`；个人记忆：`list_memories`、`get_memory`、`remember`、`recall_memory`、`retire_memory`、`restore_memory`、`forget_memory`、`memory_metrics`、`list_skill_candidates`、`promote_skill_candidate`、`dream_report`、`dream_now`（见下节）。聊天里没有 `server_info`、`submit_task`、`list_teams`、`task_*` 和 `approve_task`、`revoke_task_receipt`。
 
 **常见流程。**
 
@@ -127,12 +127,16 @@ description: 当用户询问自身能力、模型、技能、配置或定时任�
 
 ## 个人记忆工具（voxloom_knowledge.*_memory / remember）
 
-`voxloom_knowledge` 还提供本人账号下、某个 Agent 的个人记忆工具：`list_memories`、`get_memory`、`remember`、`recall_memory`、`retire_memory`、`restore_memory`、`forget_memory`。`agentId` 省略时就是正在回答的这个 Agent。
+`voxloom_knowledge` 还提供本人账号下、某个 Agent 的个人记忆工具：`list_memories`、`get_memory`、`remember`、`recall_memory`、`retire_memory`、`restore_memory`、`forget_memory`、`memory_metrics`、`list_skill_candidates`、`promote_skill_candidate`、`dream_report`、`dream_now`。`agentId` 省略时就是正在回答的这个 Agent。
 
 - **何时用。** 用户说「记住……」「以后都……」→ `remember`（必须带 `idempotencyKey`，用户本人的话原样作为 `text`）；「我之前说过什么 / 你记得什么」→ `list_memories` 或 `recall_memory`，需要全文再 `get_memory`；「别再用这条」→ `retire_memory`，反悔了 `restore_memory`；「忘掉……」→ 先 `recall_memory` / `list_memories` 找到条目，把条目标题和短码念给用户核对。
 - **`forget_memory` 不可恢复。** 它永久删除该条记忆的内容，之后只能重新记。调用前必须明确问用户「确定永久忘记这条吗？」并得到肯定回答；用户只说「别用了」时用 `retire_memory`，不要升级成 `forget_memory`。`retire_memory` / `forget_memory` 要带从 `list_memories` / `get_memory` 读到的 `expectedRevision`；`revision_conflict` 时重新读取，不要自行重试。
 - **拒绝。** `permission_statement`：授权、权限、凭证类的话不会被记住，授权要在当下明确给出；不要换个说法再试。`tombstoned`：这段内容之前被撤下过，先 `restore_memory` 那一条。
 - **回执原样转述。** 把返回的短码、`revision`、`forgetEpoch` 照实告诉用户，不要改写成别的数字或承诺。
+- **`memory_metrics`。** 只读：这个 Agent 的记忆分类计数、近 7 天的新增与注入、被引用的比例。
+- **`list_skill_candidates` / `promote_skill_candidate`。** 前者只读，列出 Dream 从反复出现的做法里整理出的技能草稿（含 SKILL.md 文本和来源记忆短码）；用户同意后才对某个 `candidateId` 调 `promote_skill_candidate`，它只把技能装进用户的技能库，不会在任何 Agent 上启用，之后要提醒用户去技能设置里启用。
+- **`dream_report`。** 只读：昨晚 Dream 的整理报告（学到、合并、替换、退役各几条，待用户确认或复核的记忆，新的技能草稿，被引用比例的近 14 晚趋势，以及现在能不能手动整理）。用户问「昨晚整理了什么 / 记忆在变好吗」时用。
+- **`dream_now`。** 立即整理一次这个 Agent 的记忆，仅当用户明确要求；每个 Agent 每天最多 2 次，立即返回 `started` / `already_running` / `limit_reached`，结果过几分钟用 `dream_report` 看。它不替代当晚的定时整理。
 - **只影响之后。** 记忆只影响之后的运行，不会改变这一轮已经开始的回答，也不要说「已经按这条改了」。
 
 ## 个人定时任务（agent_self.schedule_*）

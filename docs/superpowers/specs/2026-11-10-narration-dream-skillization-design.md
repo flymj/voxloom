@@ -78,12 +78,21 @@ Dream 从"每晚摘要"改成**以证据为输入的维护循环**：白天记�
    - `confirmed`：用户显式确认或 👍（把个人线接入现有反馈入口）。
    - 排序改用 `usefulness = (cited + 2·confirmed − 2·corrected) / (injections + k)` 取代裸 `use_count`。
 3. **夜间维护（B3）。** Dream 在提炼之后跑确定性的维护步：被纠正的条目 → `superseded` 并指向新事实；多次注入从不被引用 → 降权，持续则退役；多次被引用的 observation → 提为 `confirmed` 候选（进报告，由用户一键确认，不自动越权）；同 `subject` 的事实做矛盾检查（一次模型调用内批量判定，沿用每日预算）。
-4. **可见与可控（B4）。** `dream_journal` 的个人视图：晨报（学到 N 条、合并 N 条、退役 N 条、待你确认 N 条）出现在"我的记忆"页；`agent_self`/控制面加 `dream_now`（所有者触发、每日限次）；Agent 级开关沿用 `dreamTime`（`none` 关闭）。冻结评测每晚随 Dream 跑离线部分，把结果写进 journal，形成趋势。
+4. **可见与可控（B4）。** 个人库每晚的整理结果是一份可读的报告（不另建存储，读自 `dream_journal` 与审计事件）：学到 N 条、合并 N 条、退役 N 条，待你复核的（你确认过却被后来的话否定）与建议确认的记忆，新的技能草稿，出现在“我的记忆”页顶部的“昨晚的整理”；`dream_report`（只读）与 `dream_now`（所有者触发、每个 Agent 每天限 2 次、不取消当晚的定时整理）进入控制面，Agent 级开关沿用 `dreamTime`。**趋势**是每晚一条的指标快照（审计事件 `dream.metrics`：被引用比例 `citedRate7d`、活跃条数、当日新增/退役），报告取最近 14 点画成走势。冻结评测不在每晚运行：评测夹具与跑分只存在于 `tests/`，不在发布的二进制里，夜里无法调用；被引用比例是线上的替代指标。
 5. **不在本期：** 向量召回（KnowLoom 第二检索路径）单独立项；群记忆线不动。
 
 ### B.3 切片
 
 B1 缺陷修复 → B2 信号表与排序 → B3 夜间维护 → B4 晨报、`dream_now`、评测趋势。每片一个提交；涉及 workspace schema 版本的只有 B2（+1）。
+
+### B.4 实施状态
+
+| 切片 | 已落地 | 未做 / 偏离 |
+|---|---|---|
+| B1 缺陷修复 | 个人 Dream 提示词、`factType` 入库、`valid_until` 过滤、相关度下限、截断提示改正（提交 5a245d1d） | 无 |
+| B2 信号与排序 | `memory_usage_signals`（workspace schema 31）、词面 cited/ignored、`corrects`、confirmed、usefulness 排序（提交 e414af2a） | 无 |
+| B3 夜间维护 | `src/knowledge/memory-maintenance.ts`：纠正→取代（仅未确认观察，已确认的进 `review`）、无替代的两次纠正→可恢复退役、过期未被引用→退役（每晚 ≤20，仅 fact/decision/episode）、被引用≥3 次→建议确认（≤5）、按 `subject` 的矛盾检查（每天 ≤2 组，占共享的每日模型预算，在合并与技能润色之后）；结果写审计事件 `dream.maintenance`；每条规则只看上次动作之后的新证据，连跑两次第二次无变化 | 没有“降权”这一档：设计原文的“降权，持续则退役”只做了退役一档（排序本来就已用 usefulness）；矛盾检查对已判过的同一组不再重问 |
+| B4 可见与可控 | `dream.metrics` 每晚快照；`MemoryService.dreamReport`；REST `GET …/dream-report`、`POST …/dream-now`；工具 `dream_report`、`dream_now`；“我的记忆”页“昨晚的整理”块；`voxloom-self-management` 技能补全记忆工具清单 | 冻结评测不每晚运行（见上，用被引用比例趋势代替）；`dream_now` 立即返回、后台运行，结果靠报告查看；`dream_now` 只在 Console 进程提供（该进程有进程内 Runtime），夜间定时 Dream 仍在 `serve` 进程，两者以存储里的租约（审计事件 `dream.lease`）防止同时整理同一个库 |
 
 ## C. 成功与纠正的技能化
 

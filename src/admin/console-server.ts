@@ -98,6 +98,8 @@ import { PersonalScheduleHost } from "../accounts/personal-tools/schedule-host.t
 import type { FactExtractorPort } from "../knowledge/fact-extractor.ts";
 import { PLATFORM_DEFAULT_MODEL_ID } from "../config/managed-model-selection.ts";
 import { loadTenantAgentDefinition, resolveAgentRuntimeModel, resolveDispatchModel } from "../accounts/personal-tools/agent-run.ts";
+import { DreamService } from "../dream/dream-service.ts";
+import { PersonalMemoryError } from "../knowledge/personal-memory-service.ts";
 import { resolveAdmissionTeam, type TeamAdmissionDeps } from "../accounts/personal-tools/team-admission.ts";
 import { migrateLegacyChannelTaskUsers, readSettings, writeSettings } from "../config/settings.ts";
 import { mcpToolRefLevel } from "../mcp/servers.ts";
@@ -728,6 +730,7 @@ export async function startAdminConsole(options: {
     return runtimeHost;
   };
   // Concurrent callers (config dispatch, personal tasks) must share one start: the host is a singleton.
+  let manualDream: DreamService | null = null;
   const ensureRuntime = (): Promise<RuntimeHost> => runtimeStart ??= startRuntime().catch((error) => { runtimeStart = null; throw error; });
   const factExtractorPort: FactExtractorPort = {
     complete: async input => await (await ensureRuntime()).completePrompt({
@@ -1126,6 +1129,21 @@ export async function startAdminConsole(options: {
         // Private tasks started from a group use that group's text-guard opt-ins (trusted installation record).
         // One manager per host process; absent when the feature is off, so private tasks neither learn nor inject.
         ...(featureEnabled("personal-memory") ? { personalMemory: new PersonalMemoryManager(personalMemoryDir(options.paths)) } : {}),
+        // B4: the owner's "整理一下" runs the personal Dream here, through this host's in-process Runtime (the nightly one lives in `serve`;
+        // both honour the same per-store lease and `last_dream_day` guard in the store).
+        ...(featureEnabled("personal-memory") ? { memoryDream: {
+          start: (scope: { accountId: string; agentId: string }, store: import("../workspaces/workspace-store.ts").WorkspaceStore) => {
+            const agent = loadTenantAgentDefinition(options.paths, { ownerAccountId: scope.accountId, agentId: scope.agentId, revision: 0 });
+            if (registry.accounts().getUser(scope.accountId)?.enabled === false || agent === null || !agent.enabled || agent.kind !== "local") {
+              throw new PersonalMemoryError("invalid_state", "只能整理你自己的、已启用的 Agent 的记忆。");
+            }
+            manualDream ??= new DreamService({
+              registry, workspaces, runtime: { run: async input => await (await ensureRuntime()).run(input) },
+              resolveModelId: (dreamAgent, modelId) => resolveAgentRuntimeModel(options.paths, dreamAgent, modelId),
+            });
+            return manualDream.startManualPersonal(store, agent);
+          },
+        } } : {}),
         installationTextGuards: (installationId, hostAccountId) => {
           if (hostAccountId === PLATFORM_OWNER_ACCOUNT_ID) return registry.getInstallation(installationId)?.textGuards ?? null;
           const file = tenantRegistryFile(options.paths, hostAccountId);

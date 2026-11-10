@@ -4,6 +4,8 @@ import {
   type PersonalMemoryReceipt, type PersonalMemoryRemembered, type PersonalMemoryScope as AgentScope,
 } from "../memory/memory-service.ts";
 import type { MemoryMetrics } from "./memory-metrics.ts";
+import type { DreamReport } from "../dream/dream-report.ts";
+import type { ManualDreamOutcome } from "../dream/dream-service.ts";
 import type { MemoryUse } from "./memory-policy.ts";
 
 /**
@@ -38,6 +40,15 @@ export function createPersonalMemoryService(options: PersonalMemoryServiceOption
     list: (scope: PersonalMemoryScope, input: { status?: "active" | "pending" | "all"; limit?: number } = {}): { entries: PersonalMemoryEntryView[]; forgetEpoch: number } =>
       memory.list(scopeOf(scope), input),
     metrics: (scope: PersonalMemoryScope): MemoryMetrics => memory.metrics(scopeOf(scope)),
+    /** B4: last night's Dream of one Agent's memory; the cross-Agent layer has no Dream of its own. */
+    dreamReport: (scope: PersonalMemoryScope): DreamReport => {
+      if (scope.layer === "person") throw new PersonalMemoryError("invalid_arguments", "整理报告只针对某个 Agent 的记忆。");
+      return memory.dreamReport(scope);
+    },
+    dreamNow: (scope: PersonalMemoryScope): ManualDreamOutcome => {
+      if (scope.layer === "person") throw new PersonalMemoryError("invalid_arguments", "整理只针对某个 Agent 的记忆。");
+      return memory.dreamNow(scope);
+    },
     get: (scope: PersonalMemoryScope, candidateId: string): PersonalMemoryDetail => memory.get(scopeOf(scope), candidateId),
 
     /** Same classification as the DM `记住：`. `target: "person"` (or `layer: "person"`) writes the cross-Agent layer or refuses with `person_scope_refused`. */

@@ -1,5 +1,5 @@
 import { OwnerMessageHost } from "./owner-message.ts";
-import { createPersonalMemoryService, type PersonalMemoryService } from "../../knowledge/personal-memory-service.ts";
+import { createPersonalMemoryService, type PersonalMemoryService, type PersonalMemoryServiceOptions } from "../../knowledge/personal-memory-service.ts";
 import type { MemoryStores } from "../../memory/memory-service.ts";
 import { loopConversationKey } from "../../loops/channel-steering.ts";
 import { createLoopExecutionPort, loopView } from "../../loops/execution-port.ts";
@@ -494,6 +494,8 @@ export interface PersonalToolsServiceOptions {
   installationKnowledgeRefs?: (installationId: string, hostAccountId: string) => readonly string[];
   /** Personal memory (feature "personal-memory"): opens the owner x agent store. Absent: private tasks neither learn nor inject. */
   personalMemory?: MemoryStores;
+  /** B4: starts a manual Dream of one personal store; only a host that can run model calls provides it (the Console host). */
+  memoryDream?: PersonalMemoryServiceOptions["dream"];
   /** P1-1: cheap-model completion used to extract atomic facts after a completed personal run. Absent = episode fallback only. */
   factExtractor?: FactExtractorPort;
   /** The Agent's memory model (`memoryModelId ?? modelId`, resolved), or null for the platform default. */
@@ -700,6 +702,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #installationTextGuards: PersonalToolsServiceOptions["installationTextGuards"];
   readonly #installationKnowledgeRefs: PersonalToolsServiceOptions["installationKnowledgeRefs"];
   readonly #personalMemory: PersonalToolsServiceOptions["personalMemory"];
+  readonly #memoryDream: PersonalToolsServiceOptions["memoryDream"];
   readonly #factExtractor: FactExtractorPort | null;
   readonly #memoryModelFor: PersonalToolsServiceOptions["memoryModelFor"];
   #memoryService: PersonalMemoryService | undefined;
@@ -820,6 +823,7 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#installationTextGuards = options.installationTextGuards;
     this.#installationKnowledgeRefs = options.installationKnowledgeRefs;
     this.#personalMemory = options.personalMemory;
+    this.#memoryDream = options.memoryDream;
     this.#factExtractor = options.factExtractor ?? null;
     this.#memoryModelFor = options.memoryModelFor;
     this.#sharedMcp = options.sharedMcp;
@@ -2261,6 +2265,7 @@ export class PersonalToolsService implements PersonalHttpService {
     if (this.#personalMemory === undefined || !featureEnabled("personal-memory")) return null;
     this.#memoryService ??= createPersonalMemoryService({
       manager: this.#personalMemory,
+      ...(this.#memoryDream === undefined ? {} : { dream: this.#memoryDream }),
       skillLibrary: accountId => this.#execution === null ? null : SkillLibrary.open(prepareAccountTenant(this.#execution.paths, accountId).root),
     });
     return this.#memoryService;

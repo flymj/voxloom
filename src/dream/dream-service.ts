@@ -6,6 +6,8 @@ import type { AgentDefinition, ConversationInstallation } from "../domain.ts";
 import { consolidationMessages, parseConsolidationAnswer } from "../../node_modules/@aerie/agent-core/src/rpc-server/memory-consolidate.ts";
 import { buildSkillDraft, parsePolishedSteps, planSkillClusters, polishMessages, skillTextHasSecret, SKILL_CANDIDATES_PENDING_MAX, SKILL_CANDIDATES_PER_DAY } from "../memory/skill-candidates.ts";
 import { applyConsolidation, CONSOLIDATION_CLUSTERS_PER_DAY, CONSOLIDATION_FACT_TYPES, planPersonalConsolidation } from "../knowledge/memory-consolidation.ts";
+import { contradictionMessages, MAINTENANCE_EVENT, runNightlyMaintenance, type ContradictionGroup } from "../knowledge/memory-maintenance.ts";
+import { computeMemoryMetrics } from "../knowledge/memory-metrics.ts";
 import { DynamicKnowledgeService } from "../knowledge/dynamic-service.ts";
 import { personalMemoryIdentity, personalMemoryMarker, personMemoryIdentity } from "../knowledge/personal-memory.ts";
 import { validateDreamEntry, type DreamHandle, type InstallationKind } from "../knowledge/memory-policy.ts";
@@ -186,11 +188,39 @@ const eligible = (message: ConversationMessageRecord) =>
 const eligibleBeforeM3 = (message: ConversationMessageRecord) =>
   (message.messageType === "text" || message.messageType === "rich_text") && message.text.trim() !== "";
 
-/** Model calls already spent on `day` by the personal memory phases (consolidation clusters + skill-draft polish). */
+/** Model calls already spent on `day` by the personal memory phases (consolidation clusters, skill-draft polish, contradiction groups). */
 function dailyModelCalls(memory: { audits(): Array<{ action: string; detail: Record<string, unknown> }> }, day: string): number {
-  return memory.audits().filter(a => (a.action === "dream.consolidated" || a.action === "dream.skill_candidates") && a.detail.day === day)
-    .reduce((n, a) => n + Number(a.detail.clusters ?? 0), 0);
+  return memory.audits().filter(a => (a.action === "dream.consolidated" || a.action === "dream.skill_candidates" || a.action === MAINTENANCE_EVENT) && a.detail.day === day)
+    .reduce((n, a) => n + Number(a.action === MAINTENANCE_EVENT ? a.detail.contradictionGroups ?? 0 : a.detail.clusters ?? 0), 0);
 }
+
+/** B4: manual "整理一下" runs per personal store and local day. */
+export const MANUAL_DREAMS_PER_DAY = 2;
+/** A Dream of one personal store holds this lease (audit rows `dream.lease` / `dream.lease_end`); a crashed holder's lease lapses after it. */
+export const DREAM_LEASE_MS = 30 * 60_000;
+export const DREAM_LEASE_EVENT = "dream.lease";
+export const DREAM_LEASE_END_EVENT = "dream.lease_end";
+export const DREAM_MANUAL_EVENT = "dream.manual";
+export const DREAM_MANUAL_END_EVENT = "dream.manual_end";
+export const DREAM_METRICS_EVENT = "dream.metrics";
+
+/** Another Dream of the same personal store is in flight (this process or another one sharing the store). */
+export class DreamBusyError extends Error {
+  constructor() { super("dream already running"); this.name = "DreamBusyError"; }
+}
+
+/** The lease holder's id when a Dream of this store is running at `now`, else null. Works across processes: the rows live in the store. */
+export function activeDreamLease(memory: { auditEvents(actions: readonly string[]): Array<{ action: string; detail: Record<string, unknown> }> }, now: number): string | null {
+  const events = memory.auditEvents([DREAM_LEASE_EVENT, DREAM_LEASE_END_EVENT]);
+  const ended = new Set(events.filter(e => e.action === DREAM_LEASE_END_EVENT).map(e => String(e.detail.id)));
+  for (const event of events) if (event.action === DREAM_LEASE_EVENT && !ended.has(String(event.detail.id)) && Number(event.detail.until) > now) return String(event.detail.id);
+  return null;
+}
+
+export type ManualDreamOutcome =
+  | { state: "started"; day: string; used: number; limit: number }
+  | { state: "already_running" }
+  | { state: "limit_reached"; used: number; limit: number };
 
 export interface DreamRuntimePort {
   run(input: GenericRunInput): Promise<RuntimeRunResult>;
@@ -234,11 +264,67 @@ export class DreamService {
     return this.dream(installation, agent, localDayKey(this.#now()));
   }
 
+  /** In-flight background (manual) Dreams; tests await it. */
+  readonly #background = new Set<Promise<void>>();
+  async settled(): Promise<void> { while (this.#background.size > 0) await Promise.allSettled([...this.#background]); }
+
+  #acquireLease(memory: WorkspaceStore["memory"] extends () => infer M ? M : never): string {
+    const now = this.#now();
+    if (activeDreamLease(memory, now) !== null) throw new DreamBusyError();
+    const id = crypto.randomUUID();
+    memory.recordAudit(DREAM_LEASE_EVENT, { id, until: now + DREAM_LEASE_MS });
+    return id;
+  }
+
+  /**
+   * B4: starts a Dream of one personal store now, in the background (the call returns as soon as it is admitted; the owner reads the
+   * report). At most MANUAL_DREAMS_PER_DAY per store and local day; a Dream already in flight (scheduled or manual, any process) answers
+   * `already_running`. The scheduler's `last_dream_day` guard is put back afterwards, so tonight's scheduled Dream still happens.
+   */
+  startManualPersonal(store: WorkspaceStore, agent: AgentDefinition): ManualDreamOutcome {
+    if (personalMemoryMarker(store) === null) throw new Error("personal Dream requires a personal memory store");
+    const memory = store.memory();
+    const day = localDayKey(this.#now());
+    const used = memory.auditEvents([DREAM_MANUAL_EVENT]).filter(e => e.detail.day === day).length;
+    if (used >= MANUAL_DREAMS_PER_DAY) return { state: "limit_reached", used, limit: MANUAL_DREAMS_PER_DAY };
+    let lease: string;
+    try { lease = this.#acquireLease(memory); } catch (error) { if (error instanceof DreamBusyError) return { state: "already_running" }; throw error; }
+    memory.recordAudit(DREAM_MANUAL_EVENT, { day, at: this.#now() });
+    const previousDay = store.getDreamState().lastDreamDay;
+    const run = (async () => {
+      let failure = "";
+      try { await this.#dreamBody(null, agent, day, store); }
+      catch (error) { failure = error instanceof Error ? error.message : String(error); }
+      finally {
+        try { if (previousDay < day) store.restoreLastDreamDay(previousDay); } catch { /* the next tick still dreams: it only skips on last_dream_day >= day */ }
+        try { memory.recordAudit(DREAM_MANUAL_END_EVENT, { day, ok: failure === "", ...(failure === "" ? {} : { error: failure.slice(0, 300) }) }); } catch { /* observer row */ }
+        try { memory.recordAudit(DREAM_LEASE_END_EVENT, { id: lease }); } catch { /* lapses by itself */ }
+      }
+    })();
+    this.#background.add(run);
+    void run.finally(() => this.#background.delete(run));
+    return { state: "started", day, used: used + 1, limit: MANUAL_DREAMS_PER_DAY };
+  }
+
   async dream(
     installation: ConversationInstallation | null,
     agent: AgentDefinition,
     day: string,
     /** A personal memory store (S5b-2b) dreamed in place of the installation's. `installation` may be null for it (Workbench-only stores). */
+    personalStore?: WorkspaceStore,
+  ): Promise<DreamJournalRecord> {
+    if (personalStore === undefined) return this.#dreamBody(installation, agent, day);
+    if (personalMemoryMarker(personalStore) === null) throw new Error("personal Dream requires a personal memory store");
+    const memory = personalStore.memory();
+    const lease = this.#acquireLease(memory);
+    try { return await this.#dreamBody(installation, agent, day, personalStore); }
+    finally { try { memory.recordAudit(DREAM_LEASE_END_EVENT, { id: lease }); } catch { /* lapses by itself */ } }
+  }
+
+  async #dreamBody(
+    installation: ConversationInstallation | null,
+    agent: AgentDefinition,
+    day: string,
     personalStore?: WorkspaceStore,
   ): Promise<DreamJournalRecord> {
     if (personalStore === undefined && installation === null) throw new Error("dream requires an installation or a personal store");
@@ -360,10 +446,16 @@ export class DreamService {
     if (personalIdentity !== null) {
       // P2-4 first: a recurring procedure becomes a skill draft before consolidation could merge its facts away.
       try { await this.#skillCandidates(memory, agent, scopeInstallationId, personalIdentity, day); } catch { /* next day retries */ }
-      try { await this.#consolidate(memory, agent, scopeInstallationId, personalIdentity, day); } catch { /* counted nowhere: next day retries */ }
+      let merged = new Set<string>();
+      try { merged = await this.#consolidate(memory, agent, scopeInstallationId, personalIdentity, day); } catch { /* counted nowhere: next day retries */ }
+      // B3: evidence-driven maintenance; a failure here never fails the Dream day.
+      try { await this.#maintain(memory, agent, scopeInstallationId, personalIdentity, day, merged); } catch { /* next night retries */ }
     }
     ledger.rebuild(day,this.#now());
-    return store.getDreamJournal(day)!;
+    const journal = store.getDreamJournal(day)!;
+    // B4: the trend line (one snapshot per night; a repeat run with nothing new writes nothing).
+    if (personalIdentity !== null) { try { this.#recordMetrics(store, day, journal); } catch { /* a missing point only thins the trend */ } }
+    return journal;
   }
 
   /**
@@ -428,9 +520,10 @@ export class DreamService {
   async #consolidate(
     memory: WorkspaceStore["memory"] extends () => infer M ? M : never, agent: AgentDefinition, scopeInstallationId: string,
     identity: { workspaceId: string; installationId: string }, day: string,
-  ): Promise<void> {
+  ): Promise<Set<string>> {
+    const mergedIds = new Set<string>();
     const budget = CONSOLIDATION_CLUSTERS_PER_DAY - dailyModelCalls(memory, day);
-    if (budget <= 0) return;
+    if (budget <= 0) return mergedIds;
     const epoch = memory.forgetEpoch();
     const clusters = planPersonalConsolidation(memory.list({ status: "active" }), budget, this.#now());
     let asked = 0, merged = 0, superseded = 0;
@@ -454,9 +547,54 @@ export class DreamService {
           now: this.#now(), forgetEpoch: epoch, createdByAgentId: agent.agentId,
           key: `dream-consolidate:${day}:${cluster.records.map(r => r.id).join(",")}`,
         });
-        if (applied.outcome === "merged") { merged += 1; superseded += applied.superseded.length; }
+        if (applied.outcome === "merged") { merged += 1; superseded += applied.superseded.length; mergedIds.add(applied.entry.candidateId); }
       } catch { /* one cluster failing leaves it for the next day */ }
     }
     if (asked > 0) memory.recordAudit("dream.consolidated", { day, clusters: asked, merged, superseded });
+    return mergedIds;
+  }
+
+  /** B3: deterministic maintenance, then (budget permitting) the contradiction check; the group's model call mirrors consolidation's. */
+  async #maintain(
+    memory: WorkspaceStore["memory"] extends () => infer M ? M : never, agent: AgentDefinition, scopeInstallationId: string,
+    identity: { workspaceId: string; installationId: string }, day: string, mergedTonight: ReadonlySet<string>,
+  ): Promise<void> {
+    const epoch = memory.forgetEpoch();
+    await runNightlyMaintenance(memory, {
+      day, now: this.#now(), mergedTonight, budget: CONSOLIDATION_CLUSTERS_PER_DAY - dailyModelCalls(memory, day), stable: () => memory.forgetEpoch() === epoch,
+      ask: async (group: ContradictionGroup) => {
+        try {
+          const { system, user } = contradictionMessages(group);
+          const result = await this.#runtime.run({
+            correlationId: `dream-contradiction:${scopeInstallationId}:${day}:${group.key}`,
+            sessionScopeId: `${scopeInstallationId}:dream-contradiction:${day}:fe${epoch}`,
+            workspaceId: identity.workspaceId, instructionRevision: agent.revision, agentId: agent.agentId, skills: agent.skills,
+            requestedCapabilities: ["read"], telemetry: { source: "analysis", installationId: identity.installationId },
+            instructions: [agent.instructions, system], modelId: this.#resolveModelId(agent, agent.memoryModelId ?? agent.modelId),
+            thinkingEffort: agent.thinkingEffort, message: user,
+          });
+          return result.status === "completed" ? result.resultText : null;
+        } catch { return null; }
+      },
+    });
+  }
+
+  /** B4: `dream.metrics`, the nightly point of the usefulness trend. The frozen eval lives in tests/ and is not part of the shipped binary. */
+  #recordMetrics(store: WorkspaceStore, day: string, journal: DreamJournalRecord): void {
+    const memory = store.memory();
+    const metrics = computeMemoryMetrics(store, this.#now());
+    const dayEvents = (action: string) => memory.auditEvents([action]).map(e => e.detail).filter(d => d.day === day);
+    const maintenance = dayEvents(MAINTENANCE_EVENT);
+    const detail = {
+      day, active: metrics.active, pending: metrics.pending, observation: metrics.observation, profile: metrics.profile, retired: metrics.retired,
+      signals7d: metrics.signals7d, citedRate7d: metrics.citedRate7d,
+      learned: journal.entryCount,
+      merged: dayEvents("dream.consolidated").reduce((n, d) => n + Number(d.merged ?? 0), 0),
+      superseded: maintenance.reduce((n, d) => n + Number((d.counts as { superseded?: number } | undefined)?.superseded ?? 0), 0),
+      retiredToday: maintenance.reduce((n, d) => n + Number((d.counts as { retired?: number } | undefined)?.retired ?? 0), 0),
+    };
+    const last = memory.auditEvents([DREAM_METRICS_EVENT]).map(e => e.detail).filter(d => d.day === day).at(-1);
+    if (last !== undefined && JSON.stringify(last) === JSON.stringify({ ...detail, at: last.at })) return;
+    memory.recordAudit(DREAM_METRICS_EVENT, { ...detail, at: this.#now() });
   }
 }

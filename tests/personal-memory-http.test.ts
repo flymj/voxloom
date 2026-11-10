@@ -23,7 +23,7 @@ afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
-async function fixture(options: { memory?: boolean } = {}) {
+async function fixture(options: { memory?: boolean; dream?: Parameters<typeof createPersonalMemoryService>[0]["dream"] } = {}) {
   const db = new Database(":memory:"); databases.push(db);
   db.exec("PRAGMA foreign_keys=ON"); db.exec(ACCOUNT_SCHEMA);
   const store = new AccountStore(db);
@@ -32,7 +32,7 @@ async function fixture(options: { memory?: boolean } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "pmh-")); dirs.push(dir);
   const manager = new PersonalMemoryManager(dir); managers.push(manager);
   const library = SkillLibrary.open(mkdtempSync(join(tmpdir(), "pmh-lib-")));
-  const memory = createPersonalMemoryService({ manager, skillLibrary: () => library });
+  const memory = createPersonalMemoryService({ manager, skillLibrary: () => library, ...(options.dream === undefined ? {} : { dream: options.dream }) });
   const service = { personalMemoryService: () => (options.memory === false ? null : memory) } as unknown as PersonalHttpService;
   const agents = (userId: string) => (userId === alice.user.userId ? [{ ownerAccountId: userId, agentId: "helper", name: "Helper" }] : []) as never;
   const http = new PersonalHttp({ origin, auth: new AccountHttp(store, origin), service, agents });
@@ -160,4 +160,33 @@ test("P2-4 skill candidates: list, promote into the library, dismiss; another ac
   expect((await call(f, f.alice, `${base}/helper/skill-candidates/${b.candidateId}/dismiss`, "POST", {})).json).toMatchObject({ state: "dismissed" });
   expect((await call(f, f.alice, `${base}/helper/skill-candidates`)).json.candidates).toMatchObject([{ name: "memory-a", state: "promoted" }]);
   expect(f.library.list()).toHaveLength(1);
+});
+
+test("B4 dream-report and dream-now: owner only, not shadowed by the get route, person pseudo Agent refused, query/body strict", async () => {
+  const started: string[] = [];
+  const f = await fixture({ dream: { start: scope => { started.push(scope.agentId); return { state: "started", day: "2026-11-10", used: 1, limit: 2 }; } } });
+  const report = await call(f, f.alice, `${base}/helper/dream-report`);
+  expect(report.status).toBe(200);
+  expect(report.json).toMatchObject({ night: null, learned: 0, review: [], suggestConfirm: [], trend: [], manual: { used: 0, limit: 2, canRun: true, running: false } });
+  expect((await call(f, f.alice, `${base}/helper/dream-report?x=1`)).status).toBe(400);
+  expect((await call(f, f.alice, `${base}/helper/dream-report`, "POST", {})).status).not.toBe(200);
+  const now = await call(f, f.alice, `${base}/helper/dream-now`, "POST", {});
+  expect(now.status).toBe(202);
+  expect(now.json).toEqual({ state: "started", day: "2026-11-10", used: 1, limit: 2 });
+  expect(started).toEqual(["helper"]);
+  expect((await call(f, f.alice, `${base}/helper/dream-now`, "POST", { surprise: true })).status).toBe(400);
+  expect((await call(f, f.alice, `${base}/helper/dream-now`)).status).not.toBe(202);
+  // Another account cannot reach Alice's Agent; the cross-Agent layer has no Dream.
+  expect((await call(f, f.bob, `${base}/helper/dream-report`)).status).toBe(404);
+  expect((await call(f, f.bob, `${base}/helper/dream-now`, "POST", {})).status).toBe(404);
+  expect((await call(f, f.alice, `${base}/_person/dream-report`)).status).toBe(404);
+  expect((await call(f, f.alice, `${base}/_person/dream-now`, "POST", {})).status).toBe(404);
+  expect((await call(f, null, `${base}/helper/dream-now`, "POST", {})).status).toBe(401);
+  expect(started).toEqual(["helper"]);
+});
+
+test("B4 dream-now without a Dream runner answers 503 and the report still reads", async () => {
+  const f = await fixture();
+  expect((await call(f, f.alice, `${base}/helper/dream-now`, "POST", {})).status).toBe(503);
+  expect((await call(f, f.alice, `${base}/helper/dream-report`)).status).toBe(200);
 });

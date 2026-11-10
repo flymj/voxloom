@@ -6,6 +6,7 @@ import type { PersonalMemoryKey } from "../knowledge/personal-memory.ts";
 import type { WorkspaceStore } from "../workspaces/workspace-store.ts";
 import {
   dailyScheduleAt,
+  DreamBusyError,
   DreamService,
   effectiveDreamTime,
   effectivePersonalDreamTime,
@@ -237,6 +238,8 @@ export class DreamScheduler {
     try {
       await this.#service.dream(installation, agent, day, store);
     } catch (error) {
+      // A manual Dream of this store is in flight: not a failure, the next tick (last_dream_day is still behind) runs the night.
+      if (error instanceof DreamBusyError) return;
       try {
         store.recordDreamOutcome({
           journal: {
