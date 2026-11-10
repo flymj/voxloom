@@ -202,7 +202,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
     const initialCapabilities = m?.capabilities ?? ["text_generation", "streaming", "tool_use"];
     const recovery = el("div");
     recovery.hidden = true;
-    let pending: { target: string; body: ModelDraft; baseline?: Model } | undefined;
+    let pending: { target: string; body: ModelDraft; draft: FormValues; baseline?: Model } | undefined;
     let confirmedTarget: string | undefined;
     let conflictedTarget: string | undefined;
     const read = async () => {
@@ -226,6 +226,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
       const latest = catalog[attempt.target];
       if (matchesModel(latest, attempt.body)) {
         confirmedTarget = attempt.target;
+        form?.acceptSavedDraft(attempt.draft);
         form?.setFeedback("已确认目录与上次提交一致，无需重试。");
       } else if (JSON.stringify(latest) !== JSON.stringify(attempt.baseline)) {
         conflictedTarget = attempt.target;
@@ -273,7 +274,7 @@ export function createSettingsPage(ctx: FeatureContext): FeaturePage {
           if (["model_provider_missing", "model_catalog_unavailable", "platform_models_managed_by_provisions"].includes(error.code)) offerRead();
           throw error;
         }
-        pending = { target, body, ...(baseline ? { baseline } : {}) };
+        pending = { target, body, draft: v, ...(baseline ? { baseline } : {}) };
         locked = true;
         offerRead();
         const cause = error instanceof ApiError && ["network_error", "account_service_unavailable", "invalid_response"].includes(error.code)

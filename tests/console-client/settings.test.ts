@@ -571,6 +571,7 @@ describe("正式设置页", () => {
     expect(sends).toBe(1);
     expect(h.byId("model-label").value).toBe("保留的草稿");
     expect(drawerOf(h).textContent).toContain(committed ? "已确认目录与上次提交一致" : "可以再次保存");
+    expect(h.page.isDirty()).toBe(!committed);
     await click(h, "保存");
     expect(sends).toBe(committed ? 1 : 2);
     h.dispose();
