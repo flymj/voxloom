@@ -22,6 +22,7 @@ export const MAX_CONCURRENT_INBOX = 32;
 
 export const KNOWLEDGE_SOURCE_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/u;
 export const MAX_KNOWLEDGE_SOURCES = 32;
+export const MAX_KNOWLEDGE_SOURCE_URL_LENGTH = 2_000;
 
 /**
  * Normalize a user KB source MCP URL. http is only for loopback hosts; every
@@ -59,7 +60,7 @@ const knowledgeSourceSchema = z
   .object({
     sourceId: z.string().regex(KNOWLEDGE_SOURCE_ID_PATTERN),
     label: z.string().trim().min(1).max(200),
-    url: z.string().max(2_000).transform((value, context) => {
+    url: z.string().max(MAX_KNOWLEDGE_SOURCE_URL_LENGTH).transform((value, context) => {
       try {
         return normalizeKnowledgeSourceUrl(value);
       } catch (error) {

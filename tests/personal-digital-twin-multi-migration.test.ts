@@ -302,7 +302,7 @@ test('legacy catchup sync cannot delete sibling baseline',async()=>{
  }finally{rmSync(root,{recursive:true,force:true});}
 });
 
-test('offline upgrade retains the historical v34-to-v35 chain before schema36',async()=>{
+test('offline upgrade retains the historical v34-to-v35 chain before schema38',async()=>{
  const {migratePersonalControlToCurrent}=await import('../src/accounts/personal-tools/control-store.ts');const root=realpathSync(mkdtempSync(join(tmpdir(),'twin-v34-chain-')));
  try{const c=open35(root);c.digitalTwins().saveConfig(owner,{agentId:'a',identity},0);c.close();const db=new Database(join(root,'control/personal-tools.sqlite'));
   try{db.exec('DROP TABLE twin_self_catchup; PRAGMA user_version=34');runOfflineGateForTest(db,root,safe,()=>migratePersonalControlToCurrent(db));

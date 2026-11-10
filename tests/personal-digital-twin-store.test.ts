@@ -131,7 +131,7 @@ test("host recovery discovers disabled owners and bounded history remains owner 
       .run(id, id, owner, "{}", "room", id, "accepted", 1, JSON.stringify({ id, taskId: id, status: "accepted", updatedAt: 100 }));
     draft("a", A); draft("b", B);
     const C = "33333333-3333-4333-8333-333333333333";
-    db.query("INSERT INTO twin_instances VALUES(?,?,?,?,?,?,?, ?,NULL)").run("33333333-3333-4333-8333-333333333334",C,"new","agent",JSON.stringify({ownerAccountId:C,organizationId:"org",subjectId:"subject",generation:1}),0,1,'["new"]');
+    db.query("INSERT INTO twin_instances(id,owner,name,agent_id,identity_json,enabled,revision,default_aliases_json,archived_at) VALUES(?,?,?,?,?,?,?,?,NULL)").run("33333333-3333-4333-8333-333333333334",C,"new","agent",JSON.stringify({ownerAccountId:C,organizationId:"org",subjectId:"subject",generation:1}),0,1,'["new"]');
     expect(control.twinRecoveryOwners()).toEqual([A, B, C]);
     expect(control.digitalTwins().deliveryHistory(A, 10).map(d => d.id)).toEqual(["a"]);
     db.close();

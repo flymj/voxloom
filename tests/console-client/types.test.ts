@@ -81,13 +81,13 @@ describe("Console and server type boundaries", () => {
     }, 30_000);
   }
 
-  test("server tsc accepts Bun and process, excludes browser source but keeps build tests", async () => {
+  test("server tsc accepts Bun and process, excludes browser source but keeps other build tests", async () => {
     const root = await fixture();
     expect(tsc(root, "tsconfig.json")).toEqual({ status: 0, output: "" });
-    await put(root, "tests/console-client/spine.test.ts", "export const forbidden = document.title;\n");
+    await put(root, "tests/spine.test.ts", "export const forbidden = document.title;\n");
     const result = tsc(root, "tsconfig.json");
     expect(result.status).not.toBe(0);
-    expect(result.output).toContain("tests/console-client/spine.test.ts");
+    expect(result.output).toContain("tests/spine.test.ts");
     expect(result.output).toContain("Cannot find name 'document'");
   }, 60_000);
 

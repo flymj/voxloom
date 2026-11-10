@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,7 +9,7 @@ import { readProvisionsRoot, readSharedProvisionsRoot, withKnowledgeProvision, w
 import { KNOWLOOM_ENDPOINT_SCHEMA, resolveKnowLoomScopeSources } from "../src/knowledge/endpoint.ts";
 import { KNOWLEDGE_STATE_FILE, KnowledgeProvisioner } from "../src/knowledge/knowledge-provisioner.ts";
 import { startKnowloomScopeServer } from "../src/knowledge/knowloom-scope-server.ts";
-import { issueKnowLoomTenantToken, revokeKnowLoomTenantToken } from "../src/knowledge/supervise-client.ts";
+import { createKnowledgeProvisionIssuer } from "../src/knowledge/supervise-client.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
 import { Registry } from "../src/storage/registry.ts";
 
@@ -34,7 +35,20 @@ function startFakes() {
 
   const supervisor = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
     if (req.headers.get("X-KnowLoom-Supervise-Token") !== SUPERVISE_TOKEN) return new Response("no", { status: 401 });
-    const path = new URL(req.url).pathname;
+    const url = new URL(req.url);
+    const path = url.pathname;
+    const tenantAuthority = /^\/v1\/tenants\/([^/]+)\/authority$/u.exec(path);
+    if (req.method === "GET" && tenantAuthority !== null) {
+      const accountId = decodeURIComponent(tenantAuthority[1]!);
+      return Response.json({
+        schema: "knowloom.token-authority.v1",
+        source: { kind: "account", accountId },
+        issuer: "http://127.0.0.1",
+        mcp_url: `http://127.0.0.1:${source.port}/mcp`,
+        authority_id: `authority-${accountId}`,
+        restricted_tokens: true,
+      });
+    }
     const issue = /^\/v1\/tenants\/[^/]+\/tokens$/u.exec(path);
     if (req.method === "POST" && issue !== null) {
       const body = await req.json() as { principal: string; kb_ids: string[] };
@@ -44,7 +58,17 @@ function startFakes() {
       tokens.set(token, [...body.kb_ids]);
       principals.set(body.principal, token);
       issued.push({ principal: body.principal, kb_ids: [...body.kb_ids] });
-      return Response.json({ token }, { status: 201 });
+      return Response.json({ token, principal: body.principal, kb_ids: body.kb_ids }, { status: 201 });
+    }
+    const metadata = /^\/v1\/tenants\/[^/]+\/tokens\/([^/]+)\/metadata$/u.exec(path);
+    if (req.method === "GET" && metadata !== null) {
+      const principal = decodeURIComponent(metadata[1]!);
+      const token = principals.get(principal);
+      if (token === undefined) return Response.json({ error: "not found" }, { status: 404 });
+      return Response.json({
+        authority_id: url.searchParams.get("authority_id"), principal,
+        kb_ids: tokens.get(token), token_sha256: createHash("sha256").update(token).digest("hex"),
+      });
     }
     const revoke = /^\/v1\/tenants\/[^/]+\/tokens\/([^/]+)$/u.exec(path);
     if (req.method === "DELETE" && revoke !== null) {
@@ -52,7 +76,7 @@ function startFakes() {
       const token = principals.get(principal);
       if (token === undefined) return Response.json({ error: "not found" }, { status: 404 });
       tokens.delete(token); principals.delete(principal); deleted.push(principal);
-      return Response.json({ ok: true });
+      return Response.json({ revoked: true });
     }
     return new Response("nf", { status: 404 });
   } });
@@ -108,8 +132,7 @@ test("admin shares a KB through a group; member searches via the proxy; removal 
 
   const provisioner = new KnowledgeProvisioner({
     paths: resolvePaths(root), registry,
-    issue: (account, principal, kbIds) => issueKnowLoomTenantToken(account, principal, kbIds),
-    revoke: (account, principal) => revokeKnowLoomTenantToken(account, principal),
+    issuer: createKnowledgeProvisionIssuer(),
   });
 
   // 1. group + provision + reconcile
@@ -129,15 +152,21 @@ test("admin shares a KB through a group; member searches via the proxy; removal 
   expect(entry.url).toBe(`${fakes.sourceUrl}/`);
   expect(entry.token).not.toBe(ROOT_TOKEN);
   expect(readFileSync(join(root, KNOWLEDGE_STATE_FILE), "utf8")).not.toContain(entry.token);
-  expect(fakes.issued).toEqual([{ principal: `voxloom:${b}:eng`, kb_ids: ["kb_a1"] }]);
+  expect(fakes.issued).toHaveLength(1);
+  expect(fakes.issued[0]!.principal).toMatch(new RegExp(`^voxloom:${b}:eng:.+$`));
+  expect(fakes.issued[0]!.kb_ids).toEqual(["kb_a1"]);
 
   // 3. real scope proxy for B
   const bPaths = resolvePaths(bRoot);
   const bCredentials = CredentialStore.open(bPaths.credentialsFile);
+  // The distributed file is only a credential cache. The general scope gets p:
+  // exclusively from the root provisioner's current, validated entitlement view.
+  expect(resolveKnowLoomScopeSources(bPaths, bCredentials).sources.has("p:eng")).toBe(false);
+  const entitlements = () => provisioner.entitlements(b);
   const allowed: readonly string[] = ["p:eng/kb_a1"];
   const proxy = await startKnowloomScopeServer({
     root: bRoot,
-    sources: () => resolveKnowLoomScopeSources(bPaths, bCredentials),
+    sources: () => resolveKnowLoomScopeSources(bPaths, bCredentials, { entitlements }),
     resolveScope: () => allowed,
   });
   cleanups.push(() => proxy.close());
@@ -177,10 +206,24 @@ test("admin shares a KB through a group; member searches via the proxy; removal 
   expect(await direct(entry.token)).toEqual(["kb_a1"]);
   expect(await direct(ROOT_TOKEN)).toEqual(["kb_a1", "kb_a2"]);
 
-  // 5. removal from the group revokes everywhere
+  // 5. source replacement and group removal deny the old cached source before
+  // reconcile rewrites the tenant file or revokes the upstream bearer.
+  const replacement = await register("replacement-c");
+  writeProvisionsRoot(root, withKnowledgeProvision(readProvisionsRoot(root), {
+    knowledgeId: "eng", label: "Eng KB", source: { accountId: replacement }, kbIds: ["kb_a1"], groupIds: [group.groupId],
+  }));
+  expect(provisioner.entitlements(b)).toEqual([]);
+  expect(readSharedProvisionsRoot(bRoot).knowledge[0]?.token).toBe(entry.token);
+  const replaced = await call("search", { question: "needle", kb: "p:eng/kb_a1" });
+  expect(replaced.error?.code).toBe(-32001);
+
   accounts.setGroupMembers(group.groupId, []);
+  expect(provisioner.entitlements(b)).toEqual([]);
+  expect(readSharedProvisionsRoot(bRoot).knowledge[0]?.token).toBe(entry.token);
+  const revokedBeforeReconcile = await call("search", { question: "needle", kb: "p:eng/kb_a1" });
+  expect(revokedBeforeReconcile.error?.code).toBe(-32001);
   await provisioner.reconcile();
-  expect(fakes.deleted).toEqual([`voxloom:${b}:eng`]);
+  expect(fakes.deleted).toEqual([fakes.issued[0]!.principal]);
   expect(await direct(entry.token)).toBe(401);
   expect(readSharedProvisionsRoot(bRoot).knowledge).toEqual([]);
   const denied = await call("search", { question: "needle", kb: "p:eng/kb_a1" });

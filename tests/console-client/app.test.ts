@@ -235,7 +235,11 @@ describe("real Console app bundle", () => {
     const h = await harness({ agents: [fakeAgent({ skills, knowloomKbs: ["fake-kb"] })] }); await h.login();
 
     const field = h.input("field-displayName", "Fake revised"); field.focus(); h.input("field-displayName", "Fake revised twice"); expect(h.byId("field-displayName")).toBe(field);
-    expect(h.root.textContent).toContain("fake-skill"); expect(h.byId("field-knowloomKbs").value).toBe("fake-kb");
+    expect(h.root.textContent).toContain("fake-skill");
+    expect(h.root.querySelector("#field-knowloomKbs")).toBeNull();
+    const retainedKb = h.root.querySelectorAll("input").find((node: any) => node.name === "kb-ref" && node.value === "fake-kb")!;
+    expect(retainedKb.checked).toBe(true);
+    expect(retainedKb.disabled).toBe(false);
     h.button("保存配置").click(); await tick();
     const patch = h.calls.find(call => call.init.method === "PATCH");
     expect(patch?.body).toEqual({ expectedRevision: 3, displayName: "Fake revised twice" });
@@ -304,6 +308,36 @@ describe("real Console app bundle", () => {
     expect(h.root.textContent).toContain("内容已在别处更新");
     h.button("载入最新").click(); await tick(); h.button("继续编辑").click(); await tick(); expect(h.byId("field-displayName").value).toBe("Fake conflict draft");
     h.button("载入最新").click(); await tick(); h.button("放弃草稿并重新读取").click(); await tick(); expect(h.byId("field-displayName").value).toBe("Fake Agent");
+  });
+
+  test.each([false, true])("409 survives a late catalog and cannot retry the PATCH even if the new KB remains (retained=%s)", async retainNew => {
+    const late = deferred<Response>(); let deferCatalog = false;
+    const rows = [
+      { ref: "manual", source: "self", sourceId: "self", label: "self", kbId: "manual", name: "Manual", queryable: true, docs: 1 },
+      { ref: "kb-new", source: "self", sourceId: "self", label: "self", kbId: "kb-new", name: "New KB", queryable: true, docs: 1 },
+    ];
+    const h = await harness({ agents: [fakeAgent({ knowloomKbs: ["manual"] })], transport: (path, init) => {
+      if (path.endsWith("/knowledge/visible")) {
+        if (deferCatalog) return late.promise;
+        return Promise.resolve(Response.json({ kbs: rows, sources: [{ sourceId: "self", kind: "self", label: "self", available: true }] }));
+      }
+      if (init.method === "PATCH") return Promise.resolve(Response.json({ error: "revision_conflict" }, { status: 409 }));
+      return undefined;
+    } });
+    await h.login(); await tick();
+    const added = h.root.querySelectorAll("input").find(node => node.name === "kb-ref" && node.value === "kb-new")!;
+    expect(added).toBeTruthy(); added.checked = true; added.dispatch("change");
+    deferCatalog = true; h.button("刷新知识库").click(); await tick();
+    h.button("保存配置").click(); await tick();
+    expect(h.root.textContent).toContain("内容已在别处更新");
+    expect(h.calls.filter(call => call.init.method === "PATCH")).toHaveLength(1);
+    late.resolve(Response.json({ kbs: retainNew ? rows : rows.filter(row => row.ref !== "kb-new"), sources: [{ sourceId: "self", kind: "self", label: "self", available: true }] }));
+    await tick();
+    expect(h.root.textContent).toContain("查看差异"); expect(h.root.textContent).toContain("载入最新");
+    const retained = h.root.querySelectorAll("input").find(node => node.name === "kb-ref" && node.value === "kb-new")!;
+    expect(retained.checked).toBe(true); expect(h.button("保存配置").disabled).toBe(true);
+    h.button("保存配置").click(); await tick();
+    expect(h.calls.filter(call => call.init.method === "PATCH")).toHaveLength(1);
   });
 
   test("late model catalog updates current editor options without replacing focused draft", async () => {

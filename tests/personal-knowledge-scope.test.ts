@@ -4,17 +4,23 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { prepareAccountTenant } from "../src/accounts/tenant-layout.ts";
 import { resolvePaths } from "../src/config/paths.ts";
-import { readProvisionsRoot, withKnowledgeProvision, writeProvisionsRoot } from "../src/config/provisions.ts";
+import { readProvisionsRoot, readSharedProvisionsRoot, withKnowledgeProvision, writeProvisionsRoot, writeSharedProvisionsRoot } from "../src/config/provisions.ts";
 import { writeSettings } from "../src/config/settings.ts";
 import { preparePersonalKnowledge, type PersonalKnowledgeGrant } from "../src/knowledge/personal-knowledge.ts";
+import { KnowledgeEntitlementAuthority } from "../src/knowledge/knowledge-entitlement-authority.ts";
 import { KnowledgeProvisioner } from "../src/knowledge/knowledge-provisioner.ts";
+import { readTenantKnowLoomEndpoint } from "../src/knowledge/endpoint.ts";
+import type { KnowledgeProvisionSource } from "../src/knowledge/knowledge-provision-source.ts";
+import type { KnowledgeProvisionIssuer } from "../src/knowledge/supervise-client.ts";
 import { Registry } from "../src/storage/registry.ts";
+
+type AuthoritySnapshot = ReturnType<KnowledgeEntitlementAuthority["snapshot"]>;
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await close(); });
 const ownerToken = "OWNER-" + "a".repeat(40), callerToken = "CALLER-" + "b".repeat(40), sharedToken = "SHARED-" + "c".repeat(40);
 function upstream(label: string, tokens: string[]) {
-  let beforeQuery = async () => {}, accesses = 0;
+  let beforeQuery = async () => {}, accesses = 0, respondNext: ((text: string) => Response) | null = null;
   const authorizations: string[] = [];
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
     if (!tokens.includes((request.headers.get("authorization") ?? "").slice(7))) return new Response("denied", { status: 401 });
@@ -24,10 +30,12 @@ function upstream(label: string, tokens: string[]) {
     const text = body.params.name === "list_kbs" ? JSON.stringify({ schema: "knowloom.kb-list.v1", status: "completed", knowledge_bases:
       ["manual", "other"].map(kb_id => ({ kb_id, name: `${label} ${kb_id}`, document_count: 1, state: "ready", queryable: true, reason_codes: [], active_job_id: null })) })
       : `${label} ${body.params.arguments.kb}: protected document [source](https://example.test/${label}/manual)`;
+    if (body.params.name !== "list_kbs" && respondNext !== null) { const respond = respondNext; respondNext = null; return respond(text); }
     return Response.json({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text }] } });
   } });
   cleanups.push(() => server.stop(true));
-  return { url: `http://127.0.0.1:${server.port}/mcp/`, accesses: () => accesses, authorizations, block: (fn: () => Promise<void>) => { beforeQuery = fn; } };
+  return { url: `http://127.0.0.1:${server.port}/mcp/`, accesses: () => accesses, authorizations,
+    block: (fn: () => Promise<void>) => { beforeQuery = fn; }, streamNext: (fn: (text: string) => Response) => { respondNext = fn; } };
 }
 async function fixture(kbs = ["manual"]) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-personal-kb-")));
@@ -47,17 +55,38 @@ async function fixture(kbs = ["manual"]) {
     writeFileSync(join(tenantRoot, "knowloom", "endpoint.json"), JSON.stringify({ schema: "voxloom.knowloom.endpoint.v1", url, token }));
   };
   endpoint(ownerPaths.root, ownerServer.url, ownerToken); endpoint(callerPaths.root, callerServer.url, callerToken);
-  const provisioner = new KnowledgeProvisioner({ paths, registry: platform, issue: async () => sharedToken, revoke: async () => true });
+  const issuer: KnowledgeProvisionIssuer = {
+    describe: async source => {
+      if (source.kind !== "account") return null;
+      const endpoint = readTenantKnowLoomEndpoint(join(root, "users", source.accountId));
+      if (endpoint.url === "") return null;
+      return { source, authorityId: `legacy:${source.accountId}`, issuerOrigin: `legacy:${source.accountId}`, mcpUrl: endpoint.url };
+    },
+    inspect: async () => ({ status: "unavailable" }),
+    issue: async () => sharedToken,
+    revoke: async () => "revoked",
+  };
+  const provisioner = new KnowledgeProvisioner({ paths, registry: platform, issuer });
+  const authorityFor = (writer: KnowledgeProvisioner, currentIssuer: KnowledgeProvisionIssuer) => new KnowledgeEntitlementAuthority({
+    paths, registry: platform, issuer: currentIssuer, entitlements: accountId => writer.entitlements(accountId),
+  });
+  const delegateAuthority = authorityFor(provisioner, issuer);
+  let snapshotCalls = 0, snapshotGate: ((call: number, pending: AuthoritySnapshot) => AuthoritySnapshot) | null = null;
+  const authority = { snapshot: (accountId: string): AuthoritySnapshot => {
+    const pending = delegateAuthority.snapshot(accountId), call = ++snapshotCalls;
+    return snapshotGate?.(call, pending) ?? pending;
+  } };
   const share = async (kbIds = ["manual"], sourceAccountId = owner, _url = ownerServer.url) => {
     writeProvisionsRoot(root, withKnowledgeProvision(readProvisionsRoot(root), { knowledgeId: "docs", label: "Docs", source: { accountId: sourceAccountId }, kbIds, groupIds: [group.groupId] }));
     await provisioner.reconcile();
   };
   let live = true, accessed = false;
   const prepare = async (userId = caller, requestedKbIds = kbs, beforeAccess: (access: { kbIds: readonly string[] | null }) => void | Promise<void> = () => { accessed = true; }) => {
-    const lease = await preparePersonalKnowledge({ platformPaths: paths, userId, agent, requestedKbIds, isLive: () => live, beforeAccess });
+    const lease = await preparePersonalKnowledge({ platformPaths: paths, userId, agent, requestedKbIds, isLive: () => live, beforeAccess, authority });
     cleanups.push(() => lease.close()); return lease;
   };
-  return { root, paths, platform, ownerPaths, callerPaths, accounts, registry, owner, caller, agent, group, ownerServer, callerServer, endpoint, share, prepare, accessed: () => accessed, stop: () => { live = false; } };
+  return { root, paths, platform, ownerPaths, callerPaths, accounts, registry, owner, caller, agent, group, ownerServer, callerServer, endpoint, share, prepare, authorityFor, provisioner, issuer, accessed: () => accessed, stop: () => { live = false; },
+    gateSnapshots: (gate: ((call: number, pending: AuthoritySnapshot) => AuthoritySnapshot) | null) => { snapshotCalls = 0; snapshotGate = gate; } };
 }
 async function rpc(grant: PersonalKnowledgeGrant, name = "list_kbs", args: Record<string, unknown> = { response_format: "json" }) {
   const response = await fetch(grant.url, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${grant.token}` }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) });
@@ -66,6 +95,14 @@ async function rpc(grant: PersonalKnowledgeGrant, name = "list_kbs", args: Recor
 const document = (grant: PersonalKnowledgeGrant, kb: string) => rpc(grant, "get_document", { kb, doc_id: "doc1" });
 const rows = (result: Awaited<ReturnType<typeof rpc>>) => JSON.parse(result.result!.content[0]!.text).knowledge_bases as Array<{ kb_id: string; name: string }>;
 const deferred = () => { let resolve!: () => void; const promise = new Promise<void>(done => { resolve = done; }); return { promise, resolve }; };
+const platformIssuer = (url: string) => ({
+  describe: async (source: KnowledgeProvisionSource) => source.kind === "platform"
+    ? { source, authorityId: "platform-authority", issuerOrigin: "https://issuer.example.test", mcpUrl: url }
+    : null,
+  inspect: async () => ({ status: "unavailable" as const }),
+  issue: async () => sharedToken,
+  revoke: async () => "revoked" as const,
+});
 
 test("cross-owner self binding uses caller's restricted provision without caller-self collision", async () => {
   const f = await fixture(); await f.share(); const lease = await f.prepare();
@@ -112,6 +149,22 @@ test("global source reassignment revokes stale distributed tokens", async () => 
   writeProvisionsRoot(f.root, withKnowledgeProvision(readProvisionsRoot(f.root), { knowledgeId: "docs", label: "Docs", source: { accountId: f.caller }, kbIds: ["manual"], groupIds: [f.group.groupId] }));
   expect((await document(lease.grant, "p:docs/manual")).error).toBeDefined();
 });
+test("source reassignment plus reconcile suppresses an identical in-flight response", async () => {
+  const f = await fixture(["p:docs/manual"]); await f.share();
+  const replacement = (await f.accounts.register({ username: "replacement", password: "a-secure-password" })).user.userId;
+  f.accounts.setGroupMembers(f.group.groupId, [f.owner, f.caller, replacement]);
+  f.endpoint(prepareAccountTenant(f.paths, replacement).paths.root, f.ownerServer.url, ownerToken);
+  await f.provisioner.reconcile();
+  const lease = await f.prepare(), started = deferred(), released = deferred();
+  f.ownerServer.block(async () => { started.resolve(); await released.promise; });
+  const pending = document(lease.grant, "p:docs/manual"); await started.promise;
+  await f.share(["manual"], replacement, f.ownerServer.url);
+  released.resolve();
+  const result = await pending;
+  expect(result.error).toBeDefined();
+  expect(JSON.stringify(result)).not.toContain("protected document");
+});
+
 test("endpoint replacement while reading suppresses the response", async () => {
   const f = await fixture(), lease = await f.prepare(f.owner), started = deferred(), released = deferred();
   f.ownerServer.block(async () => { started.resolve(); await released.promise; }); const pending = document(lease.grant, "manual"); await started.promise;
@@ -226,38 +279,125 @@ test.each(["direct", "group"] as const)("platform %s knowledge is scoped to the 
   expect((await rpc(lease.grant)).error).toBeDefined();
 });
 
-test("a platform source serves p: refs for a personal Agent without tenant provisioning", async () => {
+test("p:platform is denied without an explicit current provision", async () => {
   const f = await fixture(["p:platform/manual"]);
-  let refuseAccess = false;
-  const accesses: Array<readonly string[] | null> = [];
-  const lease = await preparePersonalKnowledge({ platformPaths: f.paths, userId: f.owner, agent: f.agent, requestedKbIds: ["p:platform/manual"], isLive: () => true, beforeAccess: access => {
-    accesses.push(access.kbIds);
-    if (refuseAccess) throw new Error("execution untrusted");
-  },
-    platform: { knowledgeId: "platform", label: "Platform KBs", url: f.ownerServer.url, token: ownerToken, kbIds: ["manual"] } });
-  cleanups.push(() => lease.close());
-  expect(lease.grant.kbIds).toEqual(["p:platform/manual"]);
-  expect(lease.grant.url).not.toBe(f.ownerServer.url);
-  expect(lease.grant.token).not.toBe(ownerToken);
-  expect(rows(await rpc(lease.grant)).map(row => row.kb_id)).toEqual(["p:platform/manual"]);
-  expect((await document(lease.grant, "p:platform/manual")).result?.content[0]?.text).toContain("owner manual");
-  expect((await document(lease.grant, "p:platform/other")).error).toBeDefined();
-  expect(accesses).toContainEqual(["p:platform/manual"]);
-  const upstreamAccesses = f.ownerServer.accesses();
-  refuseAccess = true;
-  expect((await document(lease.grant, "p:platform/manual")).error).toBeDefined();
-  expect(f.ownerServer.accesses()).toBe(upstreamAccesses);
-  await lease.close();
-  await expect(rpc(lease.grant)).rejects.toThrow();
+  writeSharedProvisionsRoot(f.callerPaths.root, { ...readSharedProvisionsRoot(f.callerPaths.root), knowledge: [
+    { knowledgeId: "platform", label: "Legacy platform", url: f.ownerServer.url, token: sharedToken, kbIds: ["manual"] },
+  ] });
+  await expect(f.prepare()).rejects.toThrow("personal_knowledge_not_entitled");
+  expect(f.ownerServer.accesses() + f.callerServer.accesses()).toBe(0);
 });
 
-test("a same-named platform KB cannot reinterpret a personal self binding", async () => {
-  const f = await fixture();
-  const platform = { knowledgeId: "platform", label: "Platform KBs", url: f.callerServer.url, token: callerToken, kbIds: ["manual"] };
-  const input = { platformPaths: f.paths, userId: f.owner, agent: f.agent, isLive: () => true, beforeAccess: () => {}, platform };
-  await expect(preparePersonalKnowledge({ ...input, requestedKbIds: ["p:platform/manual"] })).rejects.toThrow("personal_knowledge_binding_changed");
-  const lease = await preparePersonalKnowledge({ ...input, requestedKbIds: ["manual"] });
+test("a source change after response headers but before the body completes suppresses the old document", async () => {
+  const f = await fixture(["p:docs/manual"]);
+  await f.share();
+  const started = deferred(), released = deferred();
+  f.ownerServer.streamNext(text => {
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(JSON.stringify({ jsonrpc: "2.0", id: "body", result: { content: [{ type: "text", text }] } })));
+        started.resolve();
+        void released.promise.then(() => controller.close());
+      },
+    });
+    return new Response(stream, { headers: { "content-type": "application/json" } });
+  });
+  const lease = await f.prepare();
+  const pending = document(lease.grant, "p:docs/manual"); await started.promise;
+  f.accounts.setGroupMembers(f.group.groupId, []);
+  released.resolve();
+  const result = await pending;
+  expect(result.error).toBeDefined();
+  expect(JSON.stringify(result)).not.toContain("protected document");
+});
+
+test("an older entitlement refresh cannot overwrite a newer snapshot or retire the valid lease", async () => {
+  const f = await fixture(["p:docs/manual"]); await f.share(); const lease = await f.prepare();
+  const started = deferred(), release = deferred();
+  f.gateSnapshots((call, pending) => {
+    if (call !== 1) return pending;
+    return (async () => {
+      const snapshot = await pending; started.resolve(); await release.promise;
+      return { ...snapshot, status: "partial", entitlements: [], version: `stale-${snapshot.version}` };
+    })();
+  });
+  const stale = document(lease.grant, "p:docs/manual"); await started.promise;
+  expect((await document(lease.grant, "p:docs/manual")).result).toBeDefined();
+  release.resolve(); expect((await stale).error).toBeDefined();
+  expect((await document(lease.grant, "p:docs/manual")).result).toBeDefined();
+  f.gateSnapshots(null);
+});
+
+test("an older entitlement refresh rejection cannot retire a newer valid lease", async () => {
+  const f = await fixture(["p:docs/manual"]); await f.share(); const lease = await f.prepare();
+  const started = deferred(), release = deferred();
+  f.gateSnapshots((call, pending) => {
+    if (call !== 1) return pending;
+    void pending.catch(() => {});
+    return (async () => { started.resolve(); await release.promise; throw new Error("stale snapshot failure"); })();
+  });
+  const stale = document(lease.grant, "p:docs/manual"); await started.promise;
+  expect((await document(lease.grant, "p:docs/manual")).result).toBeDefined();
+  release.resolve(); expect((await stale).error).toBeDefined();
+  expect((await document(lease.grant, "p:docs/manual")).result).toBeDefined();
+  f.gateSnapshots(null);
+});
+
+test("an explicit platform provision serves members and suppresses a response revoked in flight", async () => {
+  const f = await fixture(["p:platform/manual"]);
+  const provisioner = new KnowledgeProvisioner({ paths: f.paths, registry: f.platform, issuer: platformIssuer(f.ownerServer.url) });
+  writeProvisionsRoot(f.root, withKnowledgeProvision(readProvisionsRoot(f.root), {
+    knowledgeId: "platform", label: "Platform knowledge", source: { kind: "platform" }, kbIds: ["manual"], groupIds: [f.group.groupId],
+  }));
+  await provisioner.reconcile();
+  const authority = f.authorityFor(provisioner, platformIssuer(f.ownerServer.url));
+  const current = await authority.snapshot(f.caller);
+  expect(current.issues).toEqual([]);
+  expect(current.status).toBe("ready");
+  expect(current.sourceVersions["p:platform"]).toBeString();
+  const lease = await preparePersonalKnowledge({ platformPaths: f.paths, userId: f.caller, agent: f.agent,
+    requestedKbIds: ["p:platform/manual"], isLive: () => true, beforeAccess: () => {}, authority });
   cleanups.push(() => lease.close());
-  expect((await document(lease.grant, "manual")).result?.content[0]?.text).toContain("owner manual");
-  expect(f.callerServer.accesses()).toBe(0);
+  expect(lease.grant.token).not.toBe(ownerToken);
+  expect((await document(lease.grant, "p:platform/manual")).result?.content[0]?.text).toContain("owner manual");
+  const started = deferred(), released = deferred();
+  f.ownerServer.block(async () => { started.resolve(); await released.promise; });
+  const pending = document(lease.grant, "p:platform/manual"); await started.promise;
+  f.accounts.setGroupMembers(f.group.groupId, []); released.resolve();
+  const result = await pending;
+  expect(result.error).toBeDefined();
+  expect(JSON.stringify(result)).not.toContain("protected document");
+});
+
+test("a platform provision does not extend to a non-member who can otherwise use the Agent", async () => {
+  const f = await fixture(["p:platform/manual"]);
+  const outsider = (await f.accounts.register({ username: "outsider", password: "a-secure-password" })).user.userId;
+  const agentGroup = f.accounts.createGroup({ name: "Agent only" });
+  f.accounts.setGroupMembers(agentGroup.groupId, [outsider]); f.accounts.setGroupAgents(agentGroup.groupId, [f.agent]);
+  const provisioner = new KnowledgeProvisioner({ paths: f.paths, registry: f.platform, issuer: platformIssuer(f.ownerServer.url) });
+  writeProvisionsRoot(f.root, withKnowledgeProvision(readProvisionsRoot(f.root), {
+    knowledgeId: "platform", label: "Platform knowledge", source: { kind: "platform" }, kbIds: ["manual"], groupIds: [f.group.groupId],
+  }));
+  await provisioner.reconcile();
+  await expect(preparePersonalKnowledge({ platformPaths: f.paths, userId: outsider, agent: f.agent,
+    requestedKbIds: ["p:platform/manual"], isLive: () => true, beforeAccess: () => {},
+    authority: f.authorityFor(provisioner, platformIssuer(f.ownerServer.url)) })).rejects.toThrow("personal_knowledge_not_entitled");
+  expect(f.ownerServer.accesses() + f.callerServer.accesses()).toBe(0);
+});
+
+test("a same-ID account provision cannot be reinterpreted as a platform source", async () => {
+  const f = await fixture(["p:platform/manual"]);
+  const accountProvisioner = new KnowledgeProvisioner({ paths: f.paths, registry: f.platform, issue: async () => sharedToken, revoke: async () => true });
+  writeProvisionsRoot(f.root, withKnowledgeProvision(readProvisionsRoot(f.root), {
+    knowledgeId: "platform", label: "Account knowledge", source: { accountId: f.owner }, kbIds: ["manual"], groupIds: [f.group.groupId],
+  }));
+  await accountProvisioner.reconcile();
+  writeProvisionsRoot(f.root, withKnowledgeProvision(readProvisionsRoot(f.root), {
+    knowledgeId: "platform", label: "Platform knowledge", source: { kind: "platform" }, kbIds: ["manual"], groupIds: [f.group.groupId],
+  }));
+  const before = f.ownerServer.accesses() + f.callerServer.accesses();
+  await expect(preparePersonalKnowledge({ platformPaths: f.paths, userId: f.caller, agent: f.agent,
+    requestedKbIds: ["p:platform/manual"], isLive: () => true, beforeAccess: () => {},
+    authority: f.authorityFor(accountProvisioner, f.issuer) })).rejects.toThrow("personal_knowledge_source_unavailable");
+  expect(f.ownerServer.accesses() + f.callerServer.accesses()).toBe(before);
 });

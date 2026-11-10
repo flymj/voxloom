@@ -19,6 +19,26 @@ test('knowledge sharing is optional, unique, bounded and part of the scope finge
  expect(()=>normalizeTwinShareScope({...selection(),knowledge:{items:Array.from({length:17},(_,i)=>'kb_'+i)}})).toThrow();
  expect(()=>normalizeTwinShareScope({...selection(),knowledge:{items:['bad ref']}})).toThrow();
 });
+test('legacy items-only knowledge keeps its exact JSON and golden fingerprint',()=>{
+ const legacy=normalizeTwinShareScope({...selection(),knowledge:{items:['kb_a','p:docs/manual']}});
+ expect(JSON.stringify(legacy)).toBe('{"plugins":[{"pluginId":"dws","confirmedLevel":"write","requestedLevel":"write"}],"mcp":[],"confirmations":[{"item":"dws","level":"write","confirmedBy":{"kind":"account","id":"11111111-1111-4111-8111-111111111111"},"confirmedAt":10,"fingerprint":"proof"}],"skills":{"items":[{"kind":"skill","name":"example-skill"}],"maxLevel":"read"},"knowledge":{"items":["kb_a","p:docs/manual"]},"fingerprint":"2db67537534f315ec096b2dfb8c9fdf9e91ed62887460b36e8d2893c1d07ec3a"}');
+ expect(legacy.knowledge).toEqual({items:['kb_a','p:docs/manual']});
+});
+test('explicit knowledge modes are strict, valid KB refs and fingerprinted without rewriting legacy data',()=>{
+ const legacy=normalizeTwinShareScope({...selection(),knowledge:{items:['kb_a']}});
+ const explicit=normalizeTwinShareScope({...selection(),knowledge:{items:['kb_a'],mode:'subset'}});
+ const follow=normalizeTwinShareScope({...selection(),knowledge:{items:[],mode:'follow_twin'}});
+ expect(explicit.knowledge).toEqual({items:['kb_a'],mode:'subset'});
+ expect(explicit.fingerprint).not.toBe(legacy.fingerprint);
+ expect(follow.knowledge).toEqual({items:[],mode:'follow_twin'});
+ expect(follow.fingerprint).not.toBe(legacy.fingerprint);
+ for(const knowledge of [
+  {items:['kb_a'],mode:'follow_twin'},
+  {items:['kb.bad']},
+  {items:['p:Team/shared']},
+  {items:['kb_a'],unknown:true},
+ ])expect(()=>normalizeTwinShareScope({...selection(),knowledge} as any)).toThrow();
+});
 test('scope update persists owner-selected knowledge and leaves a no-KB legacy scope byte-identical',()=>{
  const f=fixture();try{const before=normalizeTwinShareScope(selection()), saved=f.instances.updateShareScope(owner,f.b.id,f.group.id,1,{...selection(),knowledge:{items:['kb_a','p:docs/manual']}});
   expect(saved.shareScope.knowledge?.items).toEqual(['kb_a','p:docs/manual']);expect(saved.revision).toBe(2);

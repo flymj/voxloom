@@ -5,7 +5,7 @@ import { isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 
 import type { VoxLoomPaths } from "../config/paths.ts";
-import { readSharedSkillRoots, skillRootFailure } from "../config/skill-roots.ts";
+import { readSharedSkillRoots, skillRootFailure, type SkillRootEntry } from "../config/skill-roots.ts";
 import { readSettings } from "../config/settings.ts";
 import { confirmationKeys, mcpServerChangeItems } from "../admin/agent-change.ts";
 import { agentCreateObjectSchema, agentCreateSchema, agentSkillRefSchema, idSchema, type AgentCreateInput, type AgentDefinition, type AgentSkillRef } from "../domain.ts";
@@ -65,6 +65,7 @@ const failures = {
   revision_conflict: [409, "This Agent changed. Refresh and review before applying again."],
   apply_failed: [500, "The Skill selection could not be applied."],
   mcp_server_unknown: [400, "A selected MCP server is not configured."],
+  knowledge_source_unknown: [400, "Knowledge source is not available to this account."],
   confirmation_required: [409, "Mounting an MCP server on this Agent needs explicit confirmation."],
 } as const;
 export type AgentSkillCatalogErrorCode = keyof typeof failures;
@@ -124,14 +125,25 @@ function sameDirectory(a: Stats, b: Stats): boolean {
   return a.dev === b.dev && a.ino === b.ino && a.mode === b.mode && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
 }
 
+type AgentSkillMetadataPatch = Partial<Omit<AgentCreateInput, "skills">>;
+type AgentSkillUpdateCommit = (current: AgentDefinition, patch: AgentSkillMetadataPatch, commit: () => AgentDefinition) => Promise<AgentDefinition> | AgentDefinition;
+
 export class AgentSkillCatalogAdmin {
   readonly #paths: VoxLoomPaths;
   readonly #registry: Registry;
   readonly #accountWorker: boolean;
-  constructor(options: { paths: VoxLoomPaths; registry: Registry; accountWorker?: boolean }) {
+  readonly #commitAgentUpdate: AgentSkillUpdateCommit | null;
+  readonly #sharedRootSnapshot: (() => readonly SkillRootEntry[]) | null;
+  constructor(options: { paths: VoxLoomPaths; registry: Registry; accountWorker?: boolean; commitAgentUpdate?: AgentSkillUpdateCommit; sharedSkillRoots?: () => readonly SkillRootEntry[] }) {
     this.#paths = options.paths;
     this.#registry = options.registry;
     this.#accountWorker = options.accountWorker === true || process.env.VOXLOOM_ACCOUNT_WORKER === "1";
+    this.#commitAgentUpdate = options.commitAgentUpdate ?? null;
+    this.#sharedRootSnapshot = options.sharedSkillRoots ?? null;
+  }
+
+  #sharedRoots(): SkillRootEntry[] {
+    try { return [...(this.#sharedRootSnapshot?.() ?? readSharedSkillRoots())]; } catch { return []; }
   }
 
   #agent(agentId: string): AgentDefinition {
@@ -171,7 +183,7 @@ export class AgentSkillCatalogAdmin {
   #configuredRoots(): Array<{ id: string; label: string; path: string; failure: string | null }> {
     let configured: ReturnType<typeof readSettings>["skillRoots"] = [];
     try { configured = readSettings(this.#paths).skillRoots; } catch { /* a bad tenant file cannot hide approved shared sources */ }
-    const shared = this.#accountWorker ? readSharedSkillRoots() : [];
+    const shared = this.#accountWorker ? this.#sharedRoots() : [];
     const sharedPaths = new Set(shared.map(root => root.path));
     return [
       ...shared.map(root => ({ id: `shared-${root.id}`, label: root.label, path: root.path, failure: null })),
@@ -222,7 +234,7 @@ export class AgentSkillCatalogAdmin {
       .some(privatePath => inside(resolve(privatePath), path))) return false;
     const exception = inside(join(resolve(paths.root), "agents", agentId.toLowerCase(), "skill-sources"), path) ||
       inside(join(resolve(paths.root), "projects"), path);
-    if (this.#accountWorker) return exception || readSharedSkillRoots().some(root => inside(root.path, path));
+    if (this.#accountWorker) return exception || this.#sharedRoots().some(root => inside(root.path, path));
     const platform = process.env.VOXLOOM_PLATFORM_ROOT;
     if (platform && inside(resolve(platform), path) && !exception) return false;
     return !inside(resolve(paths.root), path) || exception;
@@ -266,7 +278,7 @@ export class AgentSkillCatalogAdmin {
       };
       checkRevision();
       cancelled(signal);
-      const agentPatch = Object.fromEntries(Object.entries(body.agentPatch ?? {}).filter(([, value]) => value !== undefined)) as Partial<Omit<AgentCreateInput, "skills" | "knowloomKb">>;
+      const agentPatch = Object.fromEntries(Object.entries(body.agentPatch ?? {}).filter(([, value]) => value !== undefined)) as AgentSkillMetadataPatch;
       if (agentPatch.kind !== undefined && agentPatch.kind !== "local" && (body.sources.length > 0 || body.retained.length > 0)) {
         throw new AgentSkillCatalogAdminError("local_skills_unsupported");
       }
@@ -368,7 +380,11 @@ export class AgentSkillCatalogAdmin {
       phase = "scope_invalid";
       store.scope(agent.agentId, skills);
       phase = "apply_failed";
-      const updated = this.#registry.updateAgent(agent.agentId, body.expectedRevision, { ...agentPatch, skills });
+      const commit = () => this.#registry.updateAgent(agent.agentId, body.expectedRevision, { ...agentPatch, skills });
+      if (agentPatch.knowloomKbs !== undefined && this.#commitAgentUpdate === null) throw new AgentSkillCatalogAdminError("knowledge_source_unknown");
+      // The host's commit hook performs its final refresh, validation and CAS in
+      // one synchronous continuation. No authority wait remains between them.
+      const updated = this.#commitAgentUpdate === null ? commit() : await this.#commitAgentUpdate(agent, agentPatch, commit);
       return { agentId: updated.agentId, revision: updated.revision, agent: updated, skills: updated.skills, installed, reused };
     } catch (error) {
       let failure: AgentSkillCatalogAdminError;

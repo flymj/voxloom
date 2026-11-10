@@ -44,6 +44,12 @@ export function validateWorkspaceDirectories(list: unknown): string | null {
   if (defaults !== 1) return "必须且只能有一个默认工作目录。";
   return null;
 }
+export interface KnowledgeConfirmation {
+  /** A complete visible DTO was refreshed after the current draft addition was made. */
+  confirmed: boolean;
+  /** Every added ref must occur here; failed-source history is excluded. */
+  freshRefs: string[];
+}
 export interface AgentDraft {
   /** Optional for pre-profile fixtures/drafts; parsed records always normalize it. */
   serviceProfile?: AgentServiceProfile;
@@ -62,6 +68,8 @@ export interface AgentDraft {
   readOnly: boolean;
   /** Editor-only provenance. Never part of an Agent create/PATCH payload. */
   pendingSkills?: SkillSelectionDraft | undefined;
+  /** Editor-only visible-catalog proof for save-and-leave as well as the save button. */
+  knowledgeConfirmation?: KnowledgeConfirmation | undefined;
 }
 export interface AgentRecord extends AgentDraft { agentId: string; enabled: boolean; revision: number; serviceProfile: AgentServiceProfile; a2aTokenConfigured: boolean; workspaceStatus?: WorkspaceStatus }
 export function validA2aCardUrl(raw: string): boolean {
@@ -80,9 +88,20 @@ export function qcaReady(catalog: ModelChoices): boolean {
 }
 export type AgentRequest = (path: string, options?: ApiOptions) => Promise<unknown>;
 
+export function validateKnowledgeSelection(draft: AgentDraft, original: AgentDraft | null, requireConfirmation = false): string | null {
+  const saved = original?.knowloomKbs ?? [], added = draft.knowloomKbs.filter(ref => !saved.includes(ref));
+  if (!added.length) return null;
+  const proof = draft.knowledgeConfirmation;
+  if (!proof && !requireConfirmation) return null;
+  const unconfirmed = "知识库目录为历史快照（stale），新增绑定的当前可用性与授权未确认；请成功刷新知识库后再保存。取消绑定和修改其他字段仍可保存。";
+  if (!proof || proof.confirmed !== true || !Array.isArray(proof.freshRefs)) return unconfirmed;
+  return added.every(ref => proof.freshRefs.includes(ref)) ? null : unconfirmed;
+}
 // Also used by controller validation, including save-and-leave. Only persisted
 // remote IDs are grandfathered; a vanished unsaved choice is not an archive.
-export function validateAgentSelection(draft: AgentDraft, catalog: ModelChoices, original: AgentDraft | null): string | null {
+export function validateAgentSelection(draft: AgentDraft, catalog: ModelChoices, original: AgentDraft | null, requireKnowledgeConfirmation = false): string | null {
+  const knowledgeError = validateKnowledgeSelection(draft, original, requireKnowledgeConfirmation);
+  if (knowledgeError) return knowledgeError;
   if (draft.backupModelId != null) {
     if (draft.kind !== "local" || draft.backupModelId === draft.modelId) return "备用模型必须是与主模型不同的本地模型。";
     if (!catalog.options.some(model => model.id === draft.backupModelId)) return "备用模型已不可用，请重新选择或关闭备用模型。";
@@ -214,6 +233,8 @@ export async function loadAgents(request: AgentRequest): Promise<AgentRecord[]> 
 }
 export interface AgentSaveOptions {
   guard?(): void;
+  /** Personal editors must prove every added KB ref against a fresh visible catalog. */
+  requireKnowledgeConfirmation?: boolean;
   confirmReplacement?(names: string[]): Promise<boolean>;
   /** Asked when the server demands acknowledgement for newly added MCP services; resolve true to retry with `acknowledged`. */
   confirmMcp?(serverIds: string[]): Promise<boolean>;
@@ -232,7 +253,7 @@ async function withMcpAck(run: (acknowledged?: string[]) => Promise<unknown>, op
   }
 }
 export async function saveAgent(request: AgentRequest, original: AgentRecord | null, draft: AgentDraft, options: AgentSaveOptions = {}): Promise<AgentRecord> {
-  const error = validateAgentDraft(draft, original === null);
+  const error = validateAgentDraft(draft, original === null) ?? validateKnowledgeSelection(draft, original, options.requireKnowledgeConfirmation === true);
   if (error) throw new ApiError(0, "invalid_request", error);
   const normalized = agentDraft(draft);
   normalized.displayName = normalized.displayName.trim(); normalized.modelId = normalized.modelId.trim(); normalized.instructions = normalized.instructions.trim();
@@ -286,12 +307,12 @@ export async function saveAgent(request: AgentRequest, original: AgentRecord | n
   const target = original === null ? "/agents" : "/agents/" + encodeURIComponent(original.agentId), method = original === null ? "POST" : "PATCH";
   const payload = await withMcpAck(acknowledged => request(target, { method, body: acknowledged ? { ...body, acknowledged } : body }), options);
   const saved = parseAgent(payload);
-  if (original !== null && (saved.agentId !== original.agentId || saved.revision < original.revision)) throw invalidResponse();
+  if (original !== null && (saved.agentId !== original.agentId || saved.revision <= original.revision)) throw invalidResponse();
   return saved;
 }
 export async function toggleAgent(request: AgentRequest, agent: AgentRecord, enabled: boolean): Promise<AgentRecord> {
   const saved = parseAgent(await request("/agents/" + encodeURIComponent(agent.agentId) + (enabled ? "/enable" : "/disable"), { method: "POST", body: { expectedRevision: agent.revision } }));
-  if (saved.agentId !== agent.agentId || saved.enabled !== enabled || saved.revision < agent.revision) throw invalidResponse();
+  if (saved.agentId !== agent.agentId || saved.enabled !== enabled || saved.revision <= agent.revision) throw invalidResponse();
   return saved;
 }
 async function loadLocalModels(request: AgentRequest): Promise<ModelChoices> {

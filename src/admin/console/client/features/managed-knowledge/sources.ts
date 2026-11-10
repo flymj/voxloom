@@ -2,9 +2,9 @@ import type { FeatureContext } from "../types.ts";
 import { ApiError } from "../../core/errors.ts";
 import { button, el, field, input, note } from "../../ui/dom.ts";
 import { describeError, drawer, fieldError, stepper, toast, type Drawer } from "../../ui/index.ts";
-import { parseVisibleKbs, type VisibleKb } from "../../ui/kb-picker.ts";
+import { mergeVisibleCatalog, parseVisibleCatalog, staleVisibleCatalog, type VisibleCatalog } from "../../ui/kb-picker.ts";
 import { ID_TAKEN_TEXT, REASON_TEXT } from "../mcp/messages.ts";
-import { hostLabel, knowledgeSourceUrlError, suggestId } from "../mcp/model.ts";
+import { hostLabel, suggestId } from "../mcp/model.ts";
 
 export interface KbSource { sourceId: string; label: string; url: string; tokenConfigured: boolean }
 /** Outcome of the last 测试连接 for one source; kept in memory only. */
@@ -12,24 +12,38 @@ export interface SourceTest { ok: boolean; text: string }
 const ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const SAVE_ERRORS: Record<string, string> = { token_required: "新建来源必须填写令牌。", invalid_request: "来源标识、名称、地址或令牌无效，请检查后重试。", limit_reached: "自加来源数量已达上限。" };
 const CONNECT_FAILED = "来源已保存，但连接未通过；可修改后重试，也可先关闭，稍后在列表中处理。";
+const MAX_SOURCE_URL_LENGTH = 2_000;
+
+/** Browser-side application of config/settings.ts normalizeKnowledgeSourceUrl and its schema length limit. */
+export function knowledgeSourceUrlError(raw: string): string | null {
+  if (raw.length > MAX_SOURCE_URL_LENGTH) return "地址最多 2000 个字符";
+  let url: URL;
+  try { url = new URL(raw.trim()); } catch { return "请填写完整的服务地址，例如 https://example.com/mcp"; }
+  const host = url.hostname.replace(/^\[|\]$/gu, "");
+  const loopback = host === "127.0.0.1" || host === "localhost" || host === "::1";
+  if (url.protocol === "http:") {
+    if (!loopback) return "地址须为 https（回环地址除外）";
+  } else if (url.protocol !== "https:") return "地址须为 https（回环地址除外）";
+  if (url.username !== "" || url.password !== "") return "地址不能包含账号或密码";
+  if (url.search !== "" || url.hash !== "") return "地址不能包含查询参数或片段";
+  if (!/\/mcp\/?$/u.test(url.pathname)) return "地址路径必须以 /mcp 结尾";
+  return null;
+}
 
 export function parseSources(value: unknown): KbSource[] | null {
-  const raw = (value as { sources?: unknown } | null)?.sources;
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const raw = (value as { sources?: unknown }).sources;
   if (!Array.isArray(raw)) return null;
-  const out: KbSource[] = [];
+  const out: KbSource[] = [], seen = new Set<string>();
   for (const item of raw) {
-    const r = item as Record<string, unknown> | null;
-    if (!r || typeof r.sourceId !== "string" || !r.sourceId) return null;
-    out.push({ sourceId: r.sourceId, label: String(r.label ?? r.sourceId), url: String(r.url ?? ""), tokenConfigured: r.tokenConfigured === true });
+    if (item === null || typeof item !== "object" || Array.isArray(item)) return null;
+    const r = item as Record<string, unknown>;
+    if (typeof r.sourceId !== "string" || !ID.test(r.sourceId) || seen.has(r.sourceId)
+      || typeof r.label !== "string" || !r.label.trim() || r.label.length > 200
+      || typeof r.url !== "string" || knowledgeSourceUrlError(r.url) !== null || typeof r.tokenConfigured !== "boolean") return null;
+    seen.add(r.sourceId);
+    out.push({ sourceId: r.sourceId, label: r.label, url: r.url, tokenConfigured: r.tokenConfigured });
   }
-  return out;
-}
-/** Which visible sources answered (`available`); null when the payload has no usable `sources` array. */
-function parseAvailability(value: unknown): Map<string, boolean> | null {
-  const raw = (value as { sources?: unknown } | null)?.sources;
-  if (!Array.isArray(raw)) return null;
-  const out = new Map<string, boolean>();
-  for (const item of raw) { const r = item as Record<string, unknown> | null; if (r && typeof r.sourceId === "string") out.set(r.sourceId, r.available === true); }
   return out;
 }
 export function hostOf(url: string): string { try { return new URL(url).host || url; } catch { return url; } }
@@ -54,7 +68,8 @@ export interface SourcesHooks {
 /** Own KnowLoom sources + the platform-shared view of /knowledge/visible, with the add / edit / rotate drawers
  *  (spec §6.9). No DOM of its own besides drawers: the library page renders rows and detail from these data. */
 export function createSourcesController(ctx: FeatureContext, hooks: SourcesHooks) {
-  let sources: KbSource[] | null = null, visibleKbs: VisibleKb[] | null = null, availability: Map<string, boolean> | null = null;
+  let sources: KbSource[] | null = null, catalog: VisibleCatalog | null = null;
+  let sourcesFailed = false, visibleFailed = false;
   let busy = false, disposed = false, epoch = 0, loaded = false;
   const tests = new Map<string, SourceTest>(), testing = new Set<string>();
   let panel: Drawer | null = null, dirty = () => false, drawerBusy = false;
@@ -66,9 +81,15 @@ export function createSourcesController(ctx: FeatureContext, hooks: SourcesHooks
     epoch++; const check = guarded();
     const [a, b] = await Promise.allSettled([ctx.request("/knowledge/sources"), ctx.request("/knowledge/visible")]);
     try { check(); } catch { return; }
-    sources = a.status === "fulfilled" ? parseSources(a.value) : null;
-    visibleKbs = b.status === "fulfilled" ? parseVisibleKbs(b.value) : null;
-    availability = b.status === "fulfilled" ? parseAvailability(b.value) : null;
+    if (a.status === "fulfilled") {
+      const parsed = parseSources(a.value);
+      if (parsed) { sources = parsed; sourcesFailed = false; } else sourcesFailed = true;
+    } else sourcesFailed = true;
+    if (b.status === "fulfilled") {
+      const parsed = parseVisibleCatalog(b.value);
+      if (parsed) { catalog = mergeVisibleCatalog(catalog, parsed); visibleFailed = false; }
+      else { visibleFailed = true; if (catalog) catalog = staleVisibleCatalog(catalog); }
+    } else { visibleFailed = true; if (catalog) catalog = staleVisibleCatalog(catalog); }
     loaded = true; hooks.changed();
   }
   function say(kind: "ok" | "error", text: string, retry?: () => void) { if (current()) toast(kind, text, retry ? { retry } : {}); }
@@ -199,10 +220,16 @@ export function createSourcesController(ctx: FeatureContext, hooks: SourcesHooks
   return {
     load, test, remove,
     openAdd: () => openDrawer("add", null), openEdit: (source: KbSource) => openDrawer("edit", source), openRotate: (source: KbSource) => openDrawer("rotate", source),
-    items: () => sources, visibleKbs: () => visibleKbs, availability: () => availability, tested: (id: string) => tests.get(id) ?? null, testing: (id: string) => testing.has(id),
-    loaded: () => loaded, failed: () => loaded && (sources === null || visibleKbs === null),
+    items: () => sources, visibleKbs: () => catalog?.kbs ?? null,
+    availability: () => catalog ? new Map(catalog.sources.map(source => [source.sourceId, source.available])) : null,
+    sourceStale: (id: string) => visibleFailed || (id !== "self" && sourcesFailed) || catalog?.sources.find(source => source.sourceId === id)?.stale === true,
+    tested: (id: string) => tests.get(id) ?? null, testing: (id: string) => testing.has(id),
+    loaded: () => loaded,
+    failed: () => loaded && (sourcesFailed || visibleFailed || sources === null || catalog === null),
+    stale: () => (sourcesFailed && sources !== null) || (visibleFailed && catalog !== null),
+    partial: () => catalog !== null && catalog.sources.some(source => !source.available),
     isBusy: () => busy || drawerBusy, isDirty: () => panel !== null && dirty(),
     async beforeLeave() { if (drawerBusy) return false; if (panel && dirty() && !(await confirmDiscard())) return false; if (panel) await closePanel(true); return true; },
-    dispose() { disposed = true; epoch++; const closing = panel; panel = null; closing?.close(); sources = null; visibleKbs = null; tests.clear(); },
+    dispose() { disposed = true; epoch++; const closing = panel; panel = null; closing?.close(); sources = null; catalog = null; sourcesFailed = false; visibleFailed = false; tests.clear(); },
   };
 }

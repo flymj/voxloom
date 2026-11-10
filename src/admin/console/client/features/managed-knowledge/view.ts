@@ -503,9 +503,13 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext, options
   }
   // --- rows, detail pane and the build stepper ---------------------------------------------------------------------
   const sourceOf = (row: LibraryRow) => sources.items()?.find(item => item.sourceId === row.sourceId) ?? null;
+  const historicalStatus: LibraryStatus = { kind: "warn", text: "历史快照" };
   function kbStatus(k: KBView, match: VisibleKb | undefined): LibraryStatus {
+    if (managedDown) return historicalStatus;
+    // Visibility/authorization snapshots outrank workflow progress in row and detail headers.
+    if (match?.stale || sources.sourceStale("self")) return historicalStatus;
+    if (k.kb_id === selected && kb && jobs?.some(activeJob)) return STATUS.building;
     if (k.kb_id === selected && kb) {
-      if (jobs?.some(activeJob)) return STATUS.building;
       if (publication?.candidate_id) return STATUS.ready;
       if (candidates?.some(c => c.status === "ready")) return STATUS.review;
       return STATUS.inactive;
@@ -526,24 +530,28 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext, options
       out.push({ id: "kb:" + k.kb_id, kind: "kb", name: k.name, origin: "本人", status: kbStatus(k, match), refs: [k.kb_id, ...(match ? [match.ref] : [])], updatedAt: timeOf(k.created_at), kbId: k.kb_id });
     }
     for (const s of sources.items() ?? []) {
-      const mine = (visible ?? []).filter(v => v.source === "user" && v.sourceId === s.sourceId), tested = sources.tested(s.sourceId), reachable = sources.availability()?.get(s.sourceId);
-      const status = tested && !tested.ok ? STATUS.down : reachable === false ? STATUS.down : !s.tokenConfigured ? STATUS.inactive : reachable === true || tested?.ok || mine.some(v => v.queryable) ? STATUS.ready : STATUS.inactive;
+      const mine = (visible ?? []).filter(v => v.source === "user" && v.sourceId === "u:" + s.sourceId), tested = sources.tested(s.sourceId), reachable = sources.availability()?.get("u:" + s.sourceId);
+      const stale = sources.sourceStale("u:" + s.sourceId);
+      const status = stale ? historicalStatus : tested && !tested.ok ? STATUS.down : reachable === false ? STATUS.down : !s.tokenConfigured ? STATUS.inactive : reachable === true || tested?.ok || mine.some(v => v.queryable) ? STATUS.ready : STATUS.inactive;
       out.push({ id: "source:" + s.sourceId, kind: "source", name: s.label, origin: "本人", status, refs: mine.map(v => v.ref), updatedAt: null, sourceId: s.sourceId });
     }
-    for (const v of visible ?? []) if (v.source === "provisioned") out.push({ id: "shared:" + v.ref, kind: "shared", name: v.name, origin: "平台共享", status: v.queryable ? STATUS.ready : STATUS.down, refs: [v.ref], updatedAt: null, kbId: v.kbId, label: v.label, docs: v.docs });
+    for (const v of visible ?? []) if (v.source === "provisioned") out.push({ id: "shared:" + v.ref, kind: "shared", name: v.name, origin: "平台共享", status: v.stale ? historicalStatus : v.queryable ? STATUS.ready : STATUS.down, refs: [v.ref], updatedAt: null, kbId: v.kbId, label: v.label, docs: v.docs });
     return out;
   }
   function paintEmpty() {
     emptyBox.replaceChildren();
     const loaded = kbs !== null || sources.loaded() || managedDown;
-    if (managedDown || sources.failed()) emptyBox.append(emptyState({ message: "未能读取知识库，请先按上方提示重试。" }));
+    if (managedDown || sources.failed() || sources.partial()) emptyBox.append(emptyState({ message: "未能完整读取知识库，请先按上方提示重试；失败或部分失败不等于空目录。" }));
     else if (!loaded) emptyBox.append(emptyState({ message: "正在读取知识库…" }));
     else emptyBox.append(emptyState({ message: "还没有知识库。可以直接从钉钉文档链接开始，或上传文件创建。", action: { label: "从钉钉文档新建知识库", onClick: () => { void openWizard(); } } }));
   }
   function paintError() {
     errorHost.replaceChildren();
-    if (!personal() || !(managedDown || sources.failed())) return;
-    errorHost.append(errorBar({ code: managedCode, message: "知识库服务暂不可用，部分内容未能读取；请稍后重试。", retry: () => { void refresh(); } }));
+    if (!personal() || !(managedDown || sources.failed() || sources.partial())) return;
+    const text = sources.stale() ? "知识库服务暂不可用，已保留最近成功读取的目录（stale）；历史快照的当前可用性与授权未确认，请稍后重试。"
+      : sources.partial() ? "知识库服务暂不可用，部分来源未能读取；失败来源保留历史快照，当前可用性与授权未确认，不把部分失败当作空目录或撤销。"
+      : "知识库服务暂不可用，部分内容未能读取；请稍后重试。";
+    errorHost.append(errorBar({ code: managedCode, message: text, retry: () => { void refresh(); } }));
   }
   function paintRows() {
     if (disposed) return;
@@ -586,6 +594,7 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext, options
   function head(row: LibraryRow): HTMLElement {
     const box = el("div", "vk-head"), meta = el("div", "vk-meta");
     meta.append(el("span", "muted", "来源：" + row.origin + (row.kind === "shared" && row.label ? "（" + row.label + "）" : "")), statusBadge(row.status.kind, row.status.text));
+    if (row.status.text === "历史快照") meta.append(el("span", "muted", "当前可用性与授权未确认"));
     box.append(el("h2", "", row.name), meta);
     return box;
   }
@@ -632,21 +641,24 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext, options
   function renderOther(row: LibraryRow) {
     otherPane.replaceChildren(head(row));
     if (row.kind === "shared") {
-      otherPane.append(note("平台共享给你的知识库 · " + (row.docs ?? 0) + " 篇" + (row.status.text === "可用" ? "" : " · 当前不可检索")), note("只读：平台共享的知识库不能在这里修改或删除。"), usedSection(row));
+      const stale = row.status.text === "历史快照";
+      otherPane.append(note((stale ? "历史快照中的平台共享知识库 · 当前可用性与平台授权未确认" : "平台共享给你的知识库") + " · " + (row.docs ?? 0) + " 篇" + (stale || row.status.text === "可用" ? "" : " · 当前不可检索")), note("只读：平台共享的知识库不能在这里修改或删除。"), usedSection(row));
       return;
     }
     const source = sourceOf(row);
     if (!source) { otherPane.append(note("这个来源已不存在，请刷新。")); return; }
+    const stale = sources.sourceStale("u:" + source.sourceId);
+    if (stale) otherPane.append(note("历史快照：该来源目录与配置的当前可用性与授权未确认；刷新成功前不代表当前已授权。"));
     const connection = el("section", "vk-connection");
     const address = el("div", "vk-line"); address.append(el("span", "", "地址：" + hostOf(source.url)));
-    const tokenLine = el("div", "vk-line"); tokenLine.dataset.part = "token"; tokenLine.append(el("span", "", "令牌：" + (source.tokenConfigured ? "已配置" : "未配置")), button(source.tokenConfigured ? "轮换" : "配置令牌", () => { void sources.openRotate(source); }, "button small"));
+    const tokenLine = el("div", "vk-line"); tokenLine.dataset.part = "token"; tokenLine.append(el("span", "", (stale ? "令牌（历史快照）：" : "令牌：") + (source.tokenConfigured ? "已配置" : "未配置")), button(source.tokenConfigured ? "轮换" : "配置令牌", () => { void sources.openRotate(source); }, "button small"));
     const probe = button("测试连接", () => { void sources.test(source); }, "button small"); probe.disabled = sources.testing(source.sourceId);
     const outcome = el("p", "vk-result", sources.testing(source.sourceId) ? "正在测试…" : sources.tested(source.sourceId)?.text ?? ""); outcome.setAttribute("role", "status");
     connection.append(el("h3", "", "连接"), address, tokenLine, probe, outcome);
-    const kbList = el("section", "vk-kbs"); kbList.append(el("h3", "", "可见知识库"));
-    const mine = (sources.visibleKbs() ?? []).filter(v => v.source === "user" && v.sourceId === source.sourceId);
-    if (!mine.length) kbList.append(note("暂时没有可见的知识库；点「测试连接」确认来源是否可达。"));
-    for (const v of mine) kbList.append(el("p", "vk-kb-row", v.name + " · " + v.docs + " 篇" + (v.queryable ? "" : " · 不可检索")));
+    const kbList = el("section", "vk-kbs"); kbList.append(el("h3", "", stale ? "可见知识库（历史快照）" : "可见知识库"));
+    const mine = (sources.visibleKbs() ?? []).filter(v => v.source === "user" && v.sourceId === "u:" + source.sourceId);
+    if (!mine.length) kbList.append(note(stale ? "当前目录读取未确认；没有可确认的新知识库，不把失败当作撤销。" : "暂时没有可见的知识库；点「测试连接」确认来源是否可达。"));
+    for (const v of mine) kbList.append(el("p", "vk-kb-row", v.name + " · " + v.docs + " 篇" + (v.stale ? " · 历史快照，当前可用性与授权未确认" : v.queryable ? "" : " · 不可检索")));
     otherPane.append(connection, kbList, usedSection(row));
   }
   function paintPane() {

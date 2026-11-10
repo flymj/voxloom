@@ -172,74 +172,60 @@ describe("正式平台分发", () => {
   });
 });
 describe("平台知识库供给", () => {
-  const users = [{ userId: "a1", username: "alice", displayName: "甲", enabled: true }, { userId: "b2", username: "bob", displayName: "乙", enabled: true }, { userId: "c3", username: "carol", enabled: false }];
+  const a1 = "11111111-1111-4111-8111-111111111111";
+  const b2 = "22222222-2222-4222-8222-222222222222";
+  const users = [{ userId: a1, username: "alice", displayName: "甲", enabled: true }, { userId: b2, username: "bob", displayName: "乙", enabled: true }];
   const groups = [{ groupId: "g1", name: "研发" }, { groupId: "g2", name: "运营" }];
-  const catalogs: Record<string, any> = { a1: { accountId: "a1", kbs: [{ kbId: "kb-1", name: "产品库", queryable: true, docs: 12 }, { kbId: "kb-2", name: "FAQ", queryable: true, docs: 3 }] }, b2: { accountId: "b2", kbs: [{ kbId: "kb-9", name: "乙的库", queryable: true, docs: 1 }] } };
-  const state = () => ({ ...data(), knowledge: [{ knowledgeId: "k1", label: "产品知识", sourceAccountId: "a1", kbIds: ["kb-1", "kb-gone"], groupIds: ["g1"], distributedAccounts: 4 }] });
+  const catalog = { source: { kind: "account", accountId: a1 }, kbs: [{ kbId: "kb-1", name: "产品库", queryable: true, docs: 12 }, { kbId: "kb-2", name: "FAQ", queryable: true, docs: 3 }], sharing: { available: true } };
+  const state = () => ({ ...data(), knowledge: [{ knowledgeId: "k1", label: "产品知识", source: { kind: "account", accountId: a1 }, kbIds: ["kb-1", "kb-gone"], groupIds: ["g1"], distributedAccounts: 4, distribution: { authorizedAccounts: 4, activeAccounts: 4, pendingIssueAccounts: 0, pendingRevokeCount: 0 } }] });
   const knowHarness = (override?: (p: string, o: any) => unknown) => harness((p, o) => {
     const r = override?.(p, o); if (r !== undefined) return r;
     if (p === "/users") return users; if (p === "/groups") return groups;
-    if (p.startsWith("/knowledge/catalog")) return catalogs[new URL("http://x" + p).searchParams.get("accountId")!];
-    return o?.method ? state() : state();
+    if (p === `/knowledge/catalog?source=account&accountId=${a1}`) return catalog;
+    if (p === "/knowledge/catalog?source=platform") return { ...catalog, source: { kind: "platform" } };
+    if (o?.method === "PUT" && p.startsWith("/provisions/knowledge/")) {
+      const body = o.body, source = body?.source;
+      const sourceValid = source?.kind === "platform" ? Object.keys(source).join() === "kind"
+        : source?.kind === "account" && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(source.accountId) && Object.keys(source).sort().join() === "accountId,kind";
+      if (!body || !Number.isSafeInteger(body.expectedRevision) || body.expectedRevision <= 0 || !sourceValid
+        || typeof body.label !== "string" || body.label.trim().length < 1 || body.label.trim().length > 200
+        || !Array.isArray(body.kbIds) || body.kbIds.length < 1 || body.kbIds.length > 64
+        || body.kbIds.some((id: unknown) => typeof id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,255}$/u.test(id))
+        || !Array.isArray(body.groupIds) || body.groupIds.length > 64
+        || body.groupIds.some((id: unknown) => typeof id !== "string" || id.length < 1 || id.length > 128)
+        || Object.keys(body).sort().join() !== "expectedRevision,groupIds,kbIds,label,source") {
+        throw Object.assign(new Error("backend schema rejected knowledge PUT"), { status: 400 });
+      }
+    }
+    return state();
   });
-  test("lists entries with resolved source, group names and distributed count", async () => {
+  test("lists the source and actual distribution state instead of equating saved with shared", async () => {
     const h = await knowHarness(); await h.page.refresh();
     const text = h.page.node.textContent;
-    for (const part of ["知识库", "产品知识 · k1", "甲", "2 个", "研发", "4 个"]) expect(text).toContain(part);
-    expect(text).not.toContain("a1"); h.dispose();
+    for (const part of ["产品知识 · k1", "甲", "2 个", "研发", "已共享 4"]) expect(text).toContain(part);
+    expect(text).not.toContain(a1); h.dispose();
   });
-  test("edit keeps ids missing from the catalog as checked rows and PUTs the exact payload", async () => {
+  test("edits KBs and groups together and PUTs source plus the root expectedRevision", async () => {
     const h = await knowHarness(); await h.page.refresh(); await click(h, "编辑知识库供给 k1");
-    expect(h.byId("provision-knowledge-knowledgeId").disabled).toBe(true);
-    expect(h.page.node.textContent).toContain("未在目录中");
-    expect(h.byId("provision-knowledge-kb:kb-gone").checked).toBe(true); expect(h.byId("provision-knowledge-kb:kb-1").checked).toBe(true); expect(h.byId("provision-knowledge-kb:kb-2").checked).toBe(false);
+    expect(h.byId("provision-knowledge-kb:kb-gone").checked).toBe(true);
     const faq = h.byId("provision-knowledge-kb:kb-2"); faq.checked = true; faq.dispatch("change");
-    // Groups are no longer a field of this form: the group grants provisions from 用户与授权, and saving keeps the current groups.
-    expect(h.page.node.querySelectorAll("input").some((n: any) => n.id.startsWith("provision-knowledge-group:"))).toBe(false);
+    const operations = h.byId("provision-knowledge-group:g2"); operations.checked = true; operations.dispatch("change");
     await click(h, "保存"); expect(writes(h)).toHaveLength(0); await click(h, "确认");
-    expect(writes(h)).toEqual([{ path: "/provisions/knowledge/k1", options: { method: "PUT", body: { label: "产品知识", sourceAccountId: "a1", kbIds: ["kb-1", "kb-2", "kb-gone"], groupIds: ["g1"] } } }]); h.dispose();
+    expect(writes(h)).toEqual([{ path: "/provisions/knowledge/k1", options: { method: "PUT", body: { expectedRevision: 9, label: "产品知识", source: { kind: "account", accountId: a1 }, kbIds: ["kb-1", "kb-2", "kb-gone"], groupIds: ["g1", "g2"] } } }]);
+    h.dispose();
   });
-  test("the editor shows the groups read-only with a link to 用户与授权", async () => {
-    const h = await knowHarness(); await h.page.refresh(); await click(h, "编辑知识库供给 k1");
-    expect(h.page.node.textContent).toContain("下发用户组"); expect(h.page.node.textContent).toContain("研发");
-    await click(h, "在用户与授权中管理用户组"); expect(h.navigations).toEqual(["#access/groups"]); h.dispose();
-  });
-  test("a new provision is written with no groups", async () => {
+  test("new editors load the explicit platform catalog and reject an empty KB selection", async () => {
     const h = await knowHarness(); await h.page.refresh(); await click(h, "新增知识库供给");
-    h.input("provision-knowledge-knowledgeId", "k9"); h.input("provision-knowledge-label", "新"); h.input("provision-knowledge-sourceAccountId", "a1", "change"); await flush();
-    const kb = h.byId("provision-knowledge-kb:kb-1"); kb.checked = true; kb.dispatch("change"); await click(h, "保存"); await click(h, "确认");
-    expect(writes(h).at(-1).options.body.groupIds).toEqual([]); h.dispose();
+    expect(h.calls.some(call => call.path === "/knowledge/catalog?source=platform")).toBe(true);
+    h.input("provision-knowledge-knowledgeId", "k3"); h.input("provision-knowledge-label", "第三");
+    await click(h, "保存"); expect(writes(h)).toHaveLength(0); expect(h.page.node.textContent).toContain("请勾选 1–64 个知识库");
+    h.dispose();
   });
-  test("changing the source reloads the catalog and keeps the draft label", async () => {
-    const h = await knowHarness(); await h.page.refresh(); await click(h, "新增知识库供给");
-    expect(h.calls.some(c => c.path.startsWith("/knowledge/catalog"))).toBe(false);
-    h.input("provision-knowledge-knowledgeId", "new-k"); h.input("provision-knowledge-label", "新供给");
-    h.input("provision-knowledge-sourceAccountId", "a1", "change"); await flush();
-    expect(h.calls.at(-1)!.path).toBe("/knowledge/catalog?accountId=a1");
-    expect(h.byId("provision-knowledge-knowledgeId").value).toBe("new-k"); expect(h.byId("provision-knowledge-label").value).toBe("新供给");
-    const kb = h.byId("provision-knowledge-kb:kb-1"); kb.checked = true; kb.dispatch("change");
-    h.input("provision-knowledge-sourceAccountId", "b2", "change"); await flush();
-    expect(h.calls.at(-1)!.path).toBe("/knowledge/catalog?accountId=b2");
-    expect(h.page.node.querySelector("#provision-knowledge-kb\\:kb-1") ?? null).toBeNull(); expect(h.byId("provision-knowledge-kb:kb-9").checked).toBe(false);
-    expect(h.byId("provision-knowledge-label").value).toBe("新供给");
-    // Disabled accounts are not offered as a new source.
-    expect(h.byId("provision-knowledge-sourceAccountId").options.map((o: any) => o.value)).toEqual(["", "a1", "b2"]); h.dispose();
-  });
-  test("503 shows the unavailable message with an empty picker and blocks saving without KBs", async () => {
-    const h = await knowHarness((p) => p.startsWith("/knowledge/catalog") ? Promise.reject(Object.assign(new Error("x"), { status: 503 })) : undefined);
-    await h.page.refresh(); await click(h, "新增知识库供给");
-    h.input("provision-knowledge-knowledgeId", "k2"); h.input("provision-knowledge-label", "L"); h.input("provision-knowledge-sourceAccountId", "a1", "change"); await flush();
-    expect(h.page.node.querySelectorAll("input").some((n: any) => n.id.startsWith("provision-knowledge-kb:"))).toBe(false);
-    expect(h.page.node.textContent).toContain("该账号的知识服务不可用");
-    await click(h, "保存"); expect(writes(h)).toHaveLength(0); h.dispose();
-  });
-  test("create PUTs a new entry and delete uses the delete route after confirmation", async () => {
-    const h = await knowHarness(); await h.page.refresh(); await click(h, "新增知识库供给");
-    h.input("provision-knowledge-knowledgeId", "k3"); h.input("provision-knowledge-label", "第三"); h.input("provision-knowledge-sourceAccountId", "b2", "change"); await flush();
-    const kb = h.byId("provision-knowledge-kb:kb-9"); kb.checked = true; kb.dispatch("change"); await click(h, "保存"); await click(h, "确认");
-    expect(writes(h).at(-1)).toEqual({ path: "/provisions/knowledge/k3", options: { method: "PUT", body: { label: "第三", sourceAccountId: "b2", kbIds: ["kb-9"], groupIds: [] } } });
-    await click(h, "删除知识库供给 k1"); expect(h.document.body.textContent).toContain("撤销"); await click(h, "确认");
-    expect(writes(h).at(-1)).toEqual({ path: "/provisions/knowledge/k1/delete", options: { method: "POST", body: {} } }); h.dispose();
+  test("delete uses the same root CAS after confirmation", async () => {
+    const h = await knowHarness(); await h.page.refresh(); await click(h, "删除知识库供给 k1");
+    expect(h.document.body.textContent).toContain("撤销"); await click(h, "确认");
+    expect(writes(h).at(-1)).toEqual({ path: "/provisions/knowledge/k1/delete", options: { method: "POST", body: { expectedRevision: 9 } } });
+    h.dispose();
   });
 });
 test("platform supply shows pending and only matching applied revisions as effective",async()=>{for(const modelSync of [{state:"pending",desiredRevision:"new",appliedRevision:"old"},{state:"applied",desiredRevision:"new",appliedRevision:"old"},{state:"applied",desiredRevision:"new",appliedRevision:"new"}]){const h=await harness(()=>({...data(),modelSync:{...modelSync,processAdoption:{state:"verified"}}}));await h.page.refresh();expect(h.page.node.textContent).toContain(modelSync.state==="applied"&&modelSync.desiredRevision===modelSync.appliedRevision?"模型配置已生效":"模型配置尚未生效");h.dispose();}});

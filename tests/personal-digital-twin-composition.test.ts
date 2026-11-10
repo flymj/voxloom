@@ -18,8 +18,20 @@ test("the owner group facade shows only the current identity without deleting hi
     const [old]=store.saveCandidates(first,[{conversationId:"room",name:"Old"}],1);store.selectGroups(first,[old!.id],2);
     const current={...first,generation:2};store.saveConfig(owner,{agentId:"own",identity:current},1);
     const [next]=store.saveCandidates(current,[{conversationId:"room",name:"New"}],3);store.selectGroups(current,[next!.id],4);
-    expect(await host.groups(owner)).toMatchObject([{name:"New"}]);expect(store.listGroups(owner)).toHaveLength(2);
+    expect(await host.groups(owner)).toMatchObject([{name:"New",share:{knowledge:{items:[]}}}]);expect(store.listGroups(owner)).toHaveLength(2);
   } finally {await host.stop();host.close();control.close();rmSync(path,{recursive:true,force:true});}
+});
+test("knowledge-only scopes are resources and legacy empty knowledge remains the only empty scope", () => {
+  const path=realpathSync(mkdtempSync(join(tmpdir(),"twin-host-knowledge-current-"))),control=PersonalControlStore.open(path,{isUserEnabled:()=>true});
+  const host=new TwinHost(control,{twinAdmissionPort:()=>{throw Error("unused");}},{list:()=>[]},{issue:()=>null} as never);
+  const base={id:"group",identity:{ownerAccountId:owner,organizationId:"org",subjectId:"self",generation:1},conversationId:"room",name:"群",enabled:true,replyMode:"approval" as const,hostExecutionAuthorized:true,selfTriggerEnabled:false,triggerAliases:[],instructions:"",monitorEnabled:false,monitorAction:"owner" as const,revision:1};
+  const empty={plugins:[],mcp:[],skills:{items:[],maxLevel:"read" as const},confirmations:[],fingerprint:"empty"};
+  try{
+    expect(host.resourcesCurrent(owner,{...base,shareScope:empty})).toBe(true);
+    expect(host.resourcesCurrent(owner,{...base,shareScope:{...empty,knowledge:{items:[]},fingerprint:"empty-subset"}})).toBe(true);
+    expect(host.resourcesCurrent(owner,{...base,shareScope:{...empty,knowledge:{items:["kb_a"]},fingerprint:"knowledge"}})).toBe(false);
+    expect(host.resourcesCurrent(owner,{...base,shareScope:{...empty,knowledge:{items:[],mode:"follow_twin"},fingerprint:"follow"}})).toBe(false);
+  }finally{host.close();control.close();rmSync(path,{recursive:true,force:true});}
 });
 test("resource preparation failures become terminal, visible admission refusals", async () => {
   const guard = (composition as any).guardTwinAdmission; expect(typeof guard).toBe("function");
@@ -81,4 +93,90 @@ test("shutdown joins an accepted asynchronous resource read before the store can
     await Bun.sleep(10); expect(stopped).toBe(false); expect(stoppedAgain).toBe(false);
     resolve({ skills: [], plugins: [], mcp: [] }); await reading; await stopping; await stoppingAgain; expect(stopped).toBe(true); expect(stoppedAgain).toBe(true);
   } finally { host.close(); control.close(); rmSync(path, { recursive: true, force: true }); }
+});
+
+test("instance catalog stop joins the real base-resource read and fences later reads", async () => {
+  const path=realpathSync(mkdtempSync(join(tmpdir(),"twin-host-instance-drain-"))),control=PersonalControlStore.open(path,{isUserEnabled:()=>true});
+  let release!:(value:{skills:never[];plugins:never[];mcp:never[]})=>void,entered!:()=>void;
+  const pending=new Promise<{skills:never[];plugins:never[];mcp:never[]}>(resolve=>{release=resolve;}),begun=new Promise<void>(resolve=>{entered=resolve;});
+  const agents={list:()=>[{ownerAccountId:owner,agentId:"agent",revision:1,kind:"local"}]};
+  const resources={catalog:async()=>{entered();return pending;}};
+  const host=new TwinHost(control,{twinAdmissionPort:()=>{throw Error("unused");}},agents,resources as never);
+  try{
+    installBuiltinFixture(control,owner,"dws");const claim=control.claimProvider(owner,"dws","auth"),attempt=randomUUID(),candidate=control.beginCandidate(claim,attempt);control.activateCandidate(claim,attempt,candidate.generation,{subjectId:"subject",organizationId:"org",displayName:"Owner"},[{id:"dws",ready:true,reason:null}]);control.releaseClaim(claim);
+    const instance=await host.instanceHttp.create(owner,{name:"A",agentId:"agent",defaultAliases:["a"]});
+    const reading=host.instanceHttp.catalog(owner,instance.id);await begun;
+    let stopped=false;const stopping=host.stop().then(()=>{stopped=true;});
+    await Promise.resolve();expect(stopped).toBe(false);
+    await expect(host.instanceHttp.catalog(owner,instance.id)).rejects.toThrow();
+    release({skills:[],plugins:[],mcp:[]});
+    await expect(reading).rejects.toThrow();await stopping;expect(stopped).toBe(true);
+  }finally{await host.stop();host.close();removeBuiltinFixture(path);control.close();rmSync(path,{recursive:true,force:true});}
+});
+
+test("production TwinHost forwards its optional knowledge reader to the instance host", async () => {
+  const path=realpathSync(mkdtempSync(join(tmpdir(),"twin-host-reader-injection-"))),control=PersonalControlStore.open(path,{isUserEnabled:()=>true});
+  const agents={list:()=>[{ownerAccountId:owner,agentId:"agent",revision:1,kind:"local"}]};const resources={prepare:async()=>({scope:{skills:{items:[],maxLevel:"read"},plugins:[],mcp:[],confirmations:[]},proof:"proof",preview:[]}),current:()=>true,issue:()=>null,catalog:async()=>({skills:[],plugins:[],mcp:[]})};
+  const host=new TwinHost(control,{twinAdmissionPort:()=>{throw Error("unused");}},agents,resources as never);
+  try{
+    installBuiltinFixture(control,owner,"dws");const claim=control.claimProvider(owner,"dws","auth"),attempt=randomUUID(),candidate=control.beginCandidate(claim,attempt);control.activateCandidate(claim,attempt,candidate.generation,{subjectId:"subject",organizationId:"org",displayName:"Owner"},[{id:"dws",ready:true,reason:null}]);control.releaseClaim(claim);
+    (host as any).knowledgeContext=async()=>({agentRevision:1,agentRefs:["kb_a"],catalog:{status:"ready",kbs:[{ref:"kb_b",source:"self",sourceId:"self",label:"B",kbId:"kb_b",name:"B",queryable:true,docs:1}],sourceVersions:{self:"v1"}}});
+    const instance=await host.instanceHttp.create(owner,{name:"A",agentId:"agent",defaultAliases:["a"]});const saved=await host.instanceHttp.saveConfig(owner,instance.id,{expectedRevision:1,knowledge:{mode:"custom",kbRefs:["kb_b"]}});expect(saved).toMatchObject({revision:2,knowledge:{mode:"custom",kbRefs:["kb_b"]}});
+  }finally{await host.stop();host.close();removeBuiltinFixture(path);control.close();rmSync(path,{recursive:true,force:true});}
+});
+
+test("legacy knowledge-only instance and group enabling reject Agent evidence changed during deferred drain", async () => {
+  for(const target of ["instance","group"] as const)for(const scenario of ["revision","defaults","source"] as const){
+    const path=realpathSync(mkdtempSync(join(tmpdir(),"twin-host-legacy-enable-"))),control=PersonalControlStore.open(path,{isUserEnabled:()=>true});
+    const kb=(ref:string)=>({ref,source:"self" as const,sourceId:"self",label:ref,kbId:ref,name:ref,queryable:true,docs:1});const value={agentRevision:1,agentRefs:["kb_a"],catalog:{status:"ready" as const,kbs:[kb("kb_a")],sourceVersions:{self:"v1"}}};
+    const agent={ownerAccountId:owner,agentId:"agent",revision:1,kind:"local"};const agents={list:()=>[agent],knowledge:()=>[...value.agentRefs]};const resources={prepare:async()=>({scope:{skills:{items:[],maxLevel:"read" as const},plugins:[],mcp:[],confirmations:[]},proof:"proof",preview:[]}),current:()=>true,issue:()=>null};
+    const host=new TwinHost(control,{twinAdmissionPort:()=>{throw Error("unused");}},agents,resources as never);let release!:()=>void,entered!:()=>void,defer=false,knowledgeReads=0;const gate=new Promise<void>(resolve=>{release=resolve;}),begun=new Promise<void>(resolve=>{entered=resolve;});
+    try{
+      installBuiltinFixture(control,owner,"dws");const claim=control.claimProvider(owner,"dws","auth"),attempt=randomUUID(),candidate=control.beginCandidate(claim,attempt);control.activateCandidate(claim,attempt,candidate.generation,{subjectId:"subject",organizationId:"org",displayName:"Owner"},[{id:"dws",ready:true,reason:null}]);control.releaseClaim(claim);(host as any).knowledgeContext=async()=>{knowledgeReads++;return structuredClone(value);};
+      const config=await host.saveConfig(owner,{agentId:"agent",enabled:false,expectedRevision:0}),store=control.digitalTwins(),current=store.getConfig(owner)!;const [candidateGroup]=store.saveCandidates(current.identity,[{conversationId:"room",name:"Room"}],1);store.selectGroups(current.identity,[candidateGroup!.id],2);const group=store.listGroups(owner)[0]!;
+      const plan=await host.sharePlan(owner,group.id,{expectedRevision:group.revision,skills:[],plugins:[],mcp:[],knowledge:{items:["kb_a"],mode:"subset"}});const confirmed=await host.confirmShare(owner,group.id,{expectedRevision:group.revision,token:plan.token});
+      if(target==="instance")await host.updateGroup(owner,group.id,{expectedRevision:confirmed.revision,enabled:true});
+      const original=host.drainOwner.bind(host);host.drainOwner=async(...args)=>{if(defer){entered();await gate;}return original(...args);};defer=true;
+      const readsBefore=knowledgeReads;const enabling=target==="instance"?host.saveConfig(owner,{agentId:"agent",enabled:true,expectedRevision:config.revision}):host.updateGroup(owner,group.id,{expectedRevision:confirmed.revision,enabled:true});
+      await begun;if(scenario==="revision"){agent.revision++;value.agentRevision++;}else if(scenario==="defaults"){value.agentRefs=["kb_b"];value.catalog.kbs=[kb("kb_b")];}else value.catalog.sourceVersions.self="v2";release();await expect(enabling).rejects.toThrow();
+      expect(knowledgeReads).toBeGreaterThan(readsBefore);expect(store.getConfig(owner)!.enabled).toBe(false);expect(store.listGroups(owner)[0]!.enabled).toBe(target==="instance");
+    }finally{release();await host.stop();host.close();removeBuiltinFixture(path);control.close();rmSync(path,{recursive:true,force:true});}
+  }
+});
+
+test("legacy empty subset stays empty when Agent defaults later appear without a reader", async () => {
+  const path=realpathSync(mkdtempSync(join(tmpdir(),"twin-host-legacy-empty-subset-"))),control=PersonalControlStore.open(path,{isUserEnabled:()=>true});let refs:readonly string[]|null=null;
+  const agents={list:()=>[{ownerAccountId:owner,agentId:"agent",revision:1,kind:"local"}],knowledge:()=>refs};const resources={prepare:async()=>({scope:{skills:{items:[],maxLevel:"read" as const},plugins:[],mcp:[],confirmations:[]},proof:"proof",preview:[]}),current:()=>true,issue:()=>null};const host=new TwinHost(control,{twinAdmissionPort:()=>{throw Error("unused");}},agents,resources as never);
+  try{
+    installBuiltinFixture(control,owner,"dws");const claim=control.claimProvider(owner,"dws","auth"),attempt=randomUUID(),candidate=control.beginCandidate(claim,attempt);control.activateCandidate(claim,attempt,candidate.generation,{subjectId:"subject",organizationId:"org",displayName:"Owner"},[{id:"dws",ready:true,reason:null}]);control.releaseClaim(claim);
+    const config=await host.saveConfig(owner,{agentId:"agent",enabled:false,expectedRevision:0}),store=control.digitalTwins(),current=store.getConfig(owner)!;const [candidateGroup]=store.saveCandidates(current.identity,[{conversationId:"room",name:"Room"}],1);store.selectGroups(current.identity,[candidateGroup!.id],2);const group=store.listGroups(owner)[0]!;
+    await expect(host.sharePlan(owner,group.id,{expectedRevision:group.revision,skills:[],plugins:[],mcp:[],knowledge:{items:["kb_a"],mode:"subset"}})).rejects.toThrow();await expect(host.sharePlan(owner,group.id,{expectedRevision:group.revision,skills:[],plugins:[],mcp:[],knowledge:{items:[],mode:"follow_twin"}})).rejects.toThrow();
+    const plan=await host.sharePlan(owner,group.id,{expectedRevision:group.revision,skills:[],plugins:[],mcp:[],knowledge:{items:[],mode:"subset"}}),confirmed=await host.confirmShare(owner,group.id,{expectedRevision:group.revision,token:plan.token});expect(confirmed.share.knowledge).toEqual({items:[],mode:"subset"});
+    refs=["kb_a"];const enabledGroup=await host.updateGroup(owner,group.id,{expectedRevision:confirmed.revision,enabled:true});expect(enabledGroup.share.knowledge).toEqual({items:[],mode:"subset"});expect((await host.saveConfig(owner,{agentId:"agent",enabled:true,expectedRevision:config.revision})).enabled).toBe(true);expect(store.listGroups(owner)[0]!.shareScope.knowledge).toEqual({items:[],mode:"subset"});
+  }finally{await host.stop();host.close();removeBuiltinFixture(path);control.close();rmSync(path,{recursive:true,force:true});}
+});
+
+test("real TwinHost instance catalog keeps base resources available when Agent knowledge fails",async()=>{
+  const path=realpathSync(mkdtempSync(join(tmpdir(),"twin-host-catalog-isolation-"))),control=PersonalControlStore.open(path,{isUserEnabled:()=>true});
+  let knowledgeThrows=true;const agents={list:()=>[{ownerAccountId:owner,agentId:"agent",revision:1,kind:"local"}],knowledge:()=>{if(knowledgeThrows)throw Error("knowledge read failed");return null;}};const resources={catalog:async()=>({skills:[{name:"skill",level:"read" as const}],plugins:[{id:"dws",name:"DWS"}],mcp:[]}),issue:()=>null};const host=new TwinHost(control,{twinAdmissionPort:()=>{throw Error("unused");}},agents,resources as never,[{id:"platform",name:"Platform"}]);
+  try{
+    installBuiltinFixture(control,owner,"dws");const claim=control.claimProvider(owner,"dws","auth"),attempt=randomUUID(),candidate=control.beginCandidate(claim,attempt);control.activateCandidate(claim,attempt,candidate.generation,{subjectId:"subject",organizationId:"org",displayName:"Owner"},[{id:"dws",ready:true,reason:null}]);control.releaseClaim(claim);
+    await host.saveConfig(owner,{agentId:"agent",enabled:false,expectedRevision:0});const instance=await host.instanceHttp.create(owner,{name:"A",agentId:"agent",defaultAliases:["a"]}),catalog=await host.instanceHttp.catalog(owner,instance.id);
+    expect(catalog).toMatchObject({skills:[{name:"skill",level:"read"}],plugins:[{id:"dws",name:"DWS"}],platformKnowledge:[{id:"platform",name:"Platform"}],knowledge:{agentRevision:1,agentRefs:null,selectedRefs:null,catalog:{status:"unavailable"}}});
+    await expect(host.catalog(owner)).rejects.toThrow("knowledge read failed");knowledgeThrows=false;await expect(host.catalog(owner)).rejects.toThrow();
+  }finally{await host.stop();host.close();removeBuiltinFixture(path);control.close();rmSync(path,{recursive:true,force:true});}
+});
+
+test("legacy enabling rechecks the enabled group set after a knowledge group appears during drain",async()=>{
+  const path=realpathSync(mkdtempSync(join(tmpdir(),"twin-host-legacy-group-race-"))),control=PersonalControlStore.open(path,{isUserEnabled:()=>true});
+  const kb=(ref:string)=>({ref,source:"self" as const,sourceId:"self",label:ref,kbId:ref,name:ref,queryable:true,docs:1}),value={agentRevision:1,agentRefs:["kb_a"],catalog:{status:"ready" as const,kbs:[kb("kb_a")],sourceVersions:{self:"v1"}}};
+  const agents={list:()=>[{ownerAccountId:owner,agentId:"agent",revision:1,kind:"local"}],knowledge:()=>[...value.agentRefs]};const resources={prepare:async()=>({scope:{skills:{items:[],maxLevel:"read" as const},plugins:[],mcp:[],confirmations:[]},proof:"proof",preview:[]}),current:()=>true,issue:()=>null};const host=new TwinHost(control,{twinAdmissionPort:()=>{throw Error("unused");}},agents,resources as never);let release!:()=>void,entered!:()=>void;const gate=new Promise<void>(resolve=>{release=resolve;}),begun=new Promise<void>(resolve=>{entered=resolve;});
+  try{
+    installBuiltinFixture(control,owner,"dws");const claim=control.claimProvider(owner,"dws","auth"),attempt=randomUUID(),candidate=control.beginCandidate(claim,attempt);control.activateCandidate(claim,attempt,candidate.generation,{subjectId:"subject",organizationId:"org",displayName:"Owner"},[{id:"dws",ready:true,reason:null}]);control.releaseClaim(claim);(host as any).knowledgeContext=async()=>structuredClone(value);
+    const config=await host.saveConfig(owner,{agentId:"agent",enabled:false,expectedRevision:0}),store=control.digitalTwins(),current=store.getConfig(owner)!,candidates=store.saveCandidates(current.identity,[{conversationId:"room-a",name:"A"},{conversationId:"room-b",name:"B"}],1),groups=store.selectGroups(current.identity,candidates.map(item=>item.id),2),ga=groups.find(group=>group.name==="A")!,gb=groups.find(group=>group.name==="B")!;
+    await host.updateGroup(owner,ga.id,{expectedRevision:ga.revision,enabled:true});const plan=await host.sharePlan(owner,gb.id,{expectedRevision:gb.revision,skills:[],plugins:[],mcp:[],knowledge:{items:["kb_a"],mode:"subset"}}),knowledgeB=await host.confirmShare(owner,gb.id,{expectedRevision:gb.revision,token:plan.token});
+    const original=host.drainOwner.bind(host);host.drainOwner=async(...args)=>{entered();await gate;return original(...args);};const enabling=host.saveConfig(owner,{agentId:"agent",enabled:true,expectedRevision:config.revision});await begun;
+    store.updateGroup(owner,gb.id,{enabled:true},knowledgeB.revision);value.agentRefs=["kb_b"];value.catalog.kbs=[kb("kb_b")];release();await expect(enabling).rejects.toThrow();
+    expect(store.getConfig(owner)!.enabled).toBe(false);expect(store.listGroups(owner).find(group=>group.id===gb.id)!.enabled).toBe(true);
+  }finally{release();await host.stop();host.close();removeBuiltinFixture(path);control.close();rmSync(path,{recursive:true,force:true});}
 });

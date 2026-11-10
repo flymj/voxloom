@@ -4,6 +4,10 @@ import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Registry } from "../src/storage/registry.ts";
+import { resolvePaths } from "../src/config/paths.ts";
+import { readSharedProvisionsRoot, writeSharedProvisionsRoot, type SharedKnowledgeProvision } from "../src/config/provisions.ts";
+import { CredentialStore } from "../src/secrets/credential-store.ts";
+import { resolveKnowLoomScopeSources } from "../src/knowledge/endpoint.ts";
 import { KNOWLOOM_SERVER_NAME } from "../src/knowledge/knowloom-runtime.ts";
 import { WEB_ACCESS_SERVER_NAME } from "../src/web/access-config.ts";
 import { retireLegacyPublicKnowloom, startup, normalizeReturnedRunScope, type RunKnowledgeScopeOptions, type RunKnowledgeScopeRequest, type RunKnowledgeScopeAdapter, type RunMcpInventory } from "../src/knowledge/run-knowledge-scope.ts";
@@ -14,7 +18,7 @@ const scope = (server_ids: string[]) => ({ schema_version: "flyclaw.runtime.mcp-
 const row = (id: string, run_scoped = false) => ({ id, enabled: true, run_scoped, status: "connected", available: true });
 function deferred() { let resolve!: () => void; const promise = new Promise<void>((r) => { resolve = r; }); return { promise, resolve }; }
 
-async function fixture(kbIds = ["kb_a", "kb_b"]) {
+async function fixture(kbIds = ["kb_a", "kb_b"], options: { legacyProvisioned?: boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), "vox-run-knowledge-"));
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   let registry = Registry.open(join(root, "registry.sqlite3"));
@@ -41,7 +45,14 @@ async function fixture(kbIds = ["kb_a", "kb_b"]) {
     if (connectionVersion !== undefined) source.version = connectionVersion;
     return source;
   };
-  let host = await startup({ root, registry, connection });
+  let entitlements: SharedKnowledgeProvision[] = [];
+  const cached: SharedKnowledgeProvision = { knowledgeId: "eng", label: "Engineering", url: `http://127.0.0.1:${upstream.port}/mcp`, token: "UPSTREAM-READ-SECRET", kbIds: ["kb_a"] };
+  const paths = resolvePaths(root);
+  const credentials = CredentialStore.open(paths.credentialsFile);
+  if (options.legacyProvisioned === true) writeSharedProvisionsRoot(root, { schemaVersion: 1, revision: 1, providers: [], channels: [], knowledge: [cached] });
+  const sources = () => resolveKnowLoomScopeSources(paths, credentials, { entitlements: () => entitlements });
+  const upstreamOptions = options.legacyProvisioned === true ? { sources } : { connection };
+  let host = await startup({ root, registry, ...upstreamOptions });
   cleanup.push(() => host.close());
   const records = new Map<string, RunMcpInventory["servers"][number]>();
   const configs = new Map<string, Record<string, unknown>>();
@@ -81,9 +92,10 @@ async function fixture(kbIds = ["kb_a", "kb_b"]) {
     onInventory: (hook: () => Promise<void>) => { inventoryHook = hook; },
     onUpstream: (hook: (name: string) => Promise<void>) => { upstreamHook = hook; },
     setConnectionVersion: (version: string | undefined) => { connectionVersion = version; },
+    setEntitlements: (value: SharedKnowledgeProvision[]) => { entitlements = value; },
     inventory: (value: unknown) => { inventoryOverride = value; },
     closeRegistry: () => { registry.close(); registryClosed = true; },
-    restart: async () => { await host.close(); if (registryClosed) { registry = Registry.open(join(root, "registry.sqlite3")); registryClosed = false; } host = await startup({ root, registry, connection }); return host; },
+    restart: async () => { await host.close(); if (registryClosed) { registry = Registry.open(join(root, "registry.sqlite3")); registryClosed = false; } host = await startup({ root, registry, ...upstreamOptions }); return host; },
   };
 }
 
@@ -118,6 +130,25 @@ test("two agents in the same repository get isolated private tools plus availabl
   expect(f.upstreamAuth.every((value) => value === "Bearer UPSTREAM-READ-SECRET")).toBe(true);
   // Runtime accepts 128-char canonical IDs; its gateway hashes provider names to 64.
   expect(`mcp.${first.serverId}.list_documents`.length).toBeLessThanOrEqual(128);
+});
+
+test("runtime p sources require current host entitlements, not only the legacy tenant cache", async () => {
+  const f = await fixture(["p:eng/kb_a"], { legacyProvisioned: true });
+  const request = f.request({ requestedKbIds: ["p:eng/kb_a"] });
+  // No root provision/state exists in this fixture. The cached tenant row alone
+  // must not make the coordinator's protected catalog or content read succeed.
+  await expect(f.host.prepare(request, f.adapter)).rejects.toThrow("Knowledge scope");
+
+  const cached = readSharedProvisionsRoot(f.root).knowledge[0]!;
+  f.setEntitlements([cached]);
+  const prepared = await f.host.prepare(request, f.adapter);
+  expect(prepared.kbIds).toEqual(["p:eng/kb_a"]);
+  expect((await tool(f, prepared.serverId!, "p:eng/kb_a")).error).toBeUndefined();
+
+  f.setEntitlements([]);
+  expect((await tool(f, prepared.serverId!, "p:eng/kb_a")).error).toBeDefined();
+  f.setEntitlements([{ ...cached, kbIds: ["kb_b"] }]);
+  expect((await tool(f, prepared.serverId!, "p:eng/kb_a")).error).toBeDefined();
 });
 
 for (const knowledgeRequested of [true, false]) {

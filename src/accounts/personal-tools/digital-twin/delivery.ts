@@ -18,6 +18,8 @@ export interface TwinDeliveryConsumer {
 }
 export interface TwinDeliveryAuthorityPort {
   snapshot(taskId:string): TwinDeliveryAuthority;
+  refresh?(taskId:string): Promise<boolean>;
+  release?(taskId:string): void;
   isCurrent(taskId:string): boolean;
   isResultCurrent(taskId:string,digest:string): boolean;
   isNoticeCurrent?(draft:TwinDraft): boolean;
@@ -26,6 +28,8 @@ export interface TwinDeliveryAuthorityPort {
 export function deliveryAuthorityFromAdmission(port:TwinAdmissionPort):TwinDeliveryAuthorityPort {
   return {
     snapshot(taskId) { if(!port.snapshot) throw Error("twin_authority_unavailable");return port.snapshot(taskId); },
+    async refresh(taskId) { try { return port.refresh === undefined || await port.refresh(taskId); } catch { return false; } },
+    release(taskId) { try { port.release?.(taskId); } catch { /* cleanup is best-effort; durable fences remain authoritative */ } },
     isCurrent(taskId) { try { return port.isCurrent?.(taskId) === true; } catch { return false; } },
     isResultCurrent(taskId,digest) { try { return port.isResultCurrent?.(taskId,digest) === true; } catch { return false; } },
     isNoticeCurrent(draft) { try { return port.isNoticeCurrent?.(draft) === true; } catch { return false; } },
@@ -64,16 +68,23 @@ export class TwinDelivery {
     this.permits = Object.freeze({ acquire: ({identity,input}:{identity:TwinIdentity;input:TwinSendInput}) => this.acquire(identity,input) });
     this.sender = makeSender(this.permits);
   }
-  private track<T>(operation:()=>Promise<T>):Promise<T> {
+  private track<T>(operation:()=>Promise<T>,taskIds?:()=>Iterable<string>):Promise<T> {
     if(this.stopped) return Promise.reject(Error("twin_delivery_stopped"));
     const promise=Promise.resolve().then(operation); this.work.add(promise);
-    void promise.finally(()=>this.work.delete(promise)).catch(()=>{}); return promise;
+    void promise.finally(()=>{
+      this.work.delete(promise);
+      if(taskIds) for(const taskId of taskIds()) { try { this.authority.release?.(taskId); } catch { /* proof cleanup never changes delivery outcome */ } }
+    }).catch(()=>{}); return promise;
   }
   private valid(draft:TwinDraft):boolean {
     return draft.expiresAt > this.now() && this.authorized(draft);
   }
   private authorized(draft:TwinDraft):boolean {
     try { return draft.kind === "resource_notice" ? this.store.noticeCurrent(draft) && this.authority.isNoticeCurrent?.(draft) === true : this.store.deliveryCurrent(draft) && this.authority.isCurrent(draft.taskId) && this.authority.isResultCurrent(draft.taskId,draft.digest); } catch { return false; }
+  }
+  private async refreshed(draft:TwinDraft):Promise<boolean> {
+    if (draft.kind === "resource_notice" || this.authority.refresh === undefined) return true;
+    try { return await this.authority.refresh(draft.taskId); } catch { return false; }
   }
   private acquire(identity:TwinIdentity,input:TwinSendInput):{isCurrent():boolean}|null {
     const invocation=this.invocation.getStore();
@@ -97,7 +108,7 @@ export class TwinDelivery {
   }
   /** Record terminal task fact before releasing the group's admission lock. */
   onTaskResult(taskId:string,result:TwinTaskResult):Promise<TwinDraft|null> {
-    return this.track(()=>this.processResult(taskId,result));
+    return this.track(()=>this.processResult(taskId,result),()=>[taskId]);
   }
   private async processResult(taskId:string,result:TwinTaskResult):Promise<TwinDraft|null> {
       const prior=this.store.deliveryForTask(taskId);
@@ -136,7 +147,7 @@ export class TwinDelivery {
       const at=this.now(), id=randomUUID();
       let draft:TwinDraft=prior ?? {id,taskId,authority:capture,text:actual.text,digest:hash(actual.text),revision:1,status:capture.replyMode==="approval"?"awaiting_approval":"pending",createdAt:at,updatedAt:at,expiresAt:at+DAY,idempotencyKey:id};
       if(prior && (!same(prior.authority,capture) || prior.text!==actual.text)) throw Error("twin_result_authority_mismatch");
-      if(!this.authorized(draft)) {this.cancelPending(taskId);throw Error("twin_authority_changed");}
+      if(!await this.refreshed(draft) || !this.authorized(draft)) {this.cancelPending(taskId);throw Error("twin_authority_changed");}
       if(prior && draft.expiresAt<=at && (draft.status==="pending" || draft.status==="awaiting_approval")) draft=this.store.transitionDelivery(draft.id,draft.revision,draft.status,"expired",at) ?? this.store.deliveryDraft(draft.id)!;
       draft=this.store.insertDelivery(draft);
       this.store.recordTwinResult(taskId,"completed",actual.reason ?? null,at);
@@ -166,42 +177,48 @@ export class TwinDelivery {
       this.store.recordTwinResult(taskId,result.status,result.reason ?? null,this.now());
       await this.consumer.complete(active.conversationId,taskId,result.status);
       return this.store.deliveryForTask(taskId);
-    });
+    },()=>[taskId]);
   }
   private cancelPending(taskId:string):void {
     const draft=this.store.deliveryForTask(taskId);
     if(draft && (draft.status==="pending" || draft.status==="awaiting_approval")) this.store.transitionDelivery(draft.id,draft.revision,draft.status,"cancelled",this.now());
   }
   decide(owner:string,id:string,input:{revision:number;digest:string;decision:"approve"|"reject"}):Promise<TwinDraft> {
+    let taskId:string|undefined;
     return this.track(async()=>{
       const draft=this.store.deliveryDraft(id);
       if(!draft || draft.authority.identity.ownerAccountId!==owner || draft.status!=="awaiting_approval" || draft.revision!==input.revision || draft.digest!==input.digest || !["approve","reject"].includes(input.decision)) throw Error("twin_decision_conflict");
-      if(draft.expiresAt<=this.now() || !this.valid(draft)) {
+      taskId=draft.taskId;
+      if(draft.expiresAt<=this.now() || (input.decision === "approve" && !await this.refreshed(draft)) || !this.valid(draft)) {
         const next=this.store.transitionDelivery(id,draft.revision,draft.status,draft.expiresAt<=this.now()?"expired":"cancelled",this.now());
         if(!next) throw Error("twin_decision_conflict");return next;
       }
       const next=this.store.transitionDelivery(id,draft.revision,draft.status,input.decision==="reject"?"rejected":"pending",this.now());
       if(!next) throw Error("twin_decision_conflict");
       return next.status==="pending"?this.send(next):next;
-    });
+    },()=>taskId===undefined?[]:[taskId]);
   }
   /** Resume only a persisted pre-launch pending draft; sending/unknown/accepted never retry. */
   resumePending(owner:string,id:string):Promise<TwinDraft> {
+    let taskId:string|undefined;
     return this.track(async()=>{
       const draft=this.store.deliveryDraft(id);
       if(!draft || draft.authority.identity.ownerAccountId!==owner) throw Error("twin_draft_not_found");
+      taskId=draft.taskId;
       if(draft.status!=="pending") return draft;
       return this.send(draft);
-    });
+    },()=>taskId===undefined?[]:[taskId]);
   }
   /** Host retention driver expires and invalidates pre-launch drafts without resending. */
   sweep(owner:string):Promise<void> {
+    const taskIds=new Set<string>();
     return this.track(async()=>{
       for(const draft of this.store.deliveryPending(owner)) {
-        const target=draft.expiresAt<=this.now()?"expired":!this.valid(draft)?"cancelled":null;
+        taskIds.add(draft.taskId);
+        const target=draft.expiresAt<=this.now()?"expired":!await this.refreshed(draft) || !this.valid(draft)?"cancelled":null;
         if(target) this.store.transitionDelivery(draft.id,draft.revision,draft.status,target,this.now());
       }
-    });
+    },()=>taskIds);
   }
   private send(draft:TwinDraft):Promise<TwinDraft> {
     const pending=this.sendInternal(draft).then(result=>{
@@ -214,6 +231,7 @@ export class TwinDelivery {
     return pending;
   }
   private async sendInternal(draft:TwinDraft):Promise<TwinDraft> {
+    if(!await this.refreshed(draft)) return this.store.transitionDelivery(draft.id,draft.revision,"pending","cancelled",this.now()) ?? this.store.deliveryDraft(draft.id)!;
     if(!this.valid(draft)) return this.store.transitionDelivery(draft.id,draft.revision,"pending",draft.expiresAt<=this.now()?"expired":"cancelled",this.now()) ?? this.store.deliveryDraft(draft.id)!;
     let receipt:TwinSendReceipt;const invocation:{token?:string}={};
     try {

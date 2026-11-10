@@ -86,8 +86,9 @@ import { AgentSkillStore } from "../skills/agent-skill-store.ts";
 import { SkillLibrary, SkillLibraryError } from "../skills/skill-library.ts";
 import { AgentSkillManagerService } from "../skills/agent-skill-manager.ts";
 import { effectiveSkillSourceHosts } from "../config/skill-source-hosts.ts";
+import type { SkillRootEntry } from "../config/skill-roots.ts";
 import { createAgentSkillSourceResolver } from "../skills/agent-skill-source.ts";
-import { AgentSkillCatalogAdmin, type AgentSkillApplyInput, type AgentSkillApplyResult } from "../skills/skill-catalog-admin.ts";
+import { AgentSkillCatalogAdmin, AgentSkillCatalogAdminError, type AgentSkillApplyInput, type AgentSkillApplyResult } from "../skills/skill-catalog-admin.ts";
 import type { SkillCatalogBrowseResult, SkillCatalogRoot, SkillCatalogScanResult } from "../skills/skill-catalog.ts";
 import { CodingTaskService } from "../coding/task-service.ts";
 import { createWaitingPromptAnchor } from "../coding/task-lineage.ts";
@@ -430,6 +431,11 @@ function revisionChecked<T>(
   }
 }
 
+export interface AdminKnowledgeEntitlement {
+  knowledgeId: string;
+  kbIds: readonly string[];
+}
+
 export interface AdminServiceOptions {
   registry: Registry;
   workspaces: WorkspaceManager;
@@ -440,6 +446,8 @@ export interface AdminServiceOptions {
   /** Owner account of this registry (A2A token refs); absent for the platform console. */
   ownerAccountId?: string;
   skillCatalogAccountWorker?: boolean;
+  /** Root-scoped workers use the operator's current approved roots instead of the leaf process projection. */
+  sharedSkillRoots?: () => readonly SkillRootEntry[];
   runtimeConfig?: RuntimeConfigDispatch;
   knowloomBridgeFactory?: KnowLoomBridgeFactory;
   // The QCA platform catalog behind the Agent dialog's two remote dropdowns. A
@@ -452,6 +460,10 @@ export interface AdminServiceOptions {
   agentAssistant?: AgentAssistantPort;
   /** Knowledge bases the owner can currently see; absent when this host has no such listing. */
   visibleKnowledge?: () => Promise<AssistantKnowledgeBase[]>;
+  /** Host-only live provisions used to authorize newly added p: refs. */
+  knowledgeEntitlements?: () => readonly AdminKnowledgeEntitlement[];
+  /** Refresh the proof immediately before the synchronous Registry write. */
+  refreshKnowledgeEntitlements?: () => Promise<readonly AdminKnowledgeEntitlement[]>;
   now?: () => number;
   /** Live MCP tool catalogue for group-shared tool validation; absent hosts can only clear shares. */
   sharedMcpTools?: SharedMcpToolsSource;
@@ -505,6 +517,7 @@ export class AdminService {
   readonly #paths: VoxLoomPaths | null;
   readonly #ownerAccountId: string;
   readonly #skillCatalogAccountWorker: boolean;
+  readonly #sharedSkillRoots: (() => readonly SkillRootEntry[]) | null;
   readonly #runtimeConfig: RuntimeConfigDispatch | null;
   readonly #qcaReadiness: (() => Promise<QcaReadinessReport>) | null;
   readonly #knowloomBridgeFactory: KnowLoomBridgeFactory;
@@ -513,6 +526,9 @@ export class AdminService {
   readonly #announcementDraft: AnnouncementDraftPort | null;
   readonly #agentAssistant: AgentAssistantPort | null;
   readonly #visibleKnowledge: (() => Promise<AssistantKnowledgeBase[]>) | null;
+  readonly #knowledgeEntitlements: (() => readonly AdminKnowledgeEntitlement[]) | null;
+  readonly #refreshKnowledgeEntitlements: (() => Promise<readonly AdminKnowledgeEntitlement[]>) | null;
+  #knowledgeEntitlementValues: readonly AdminKnowledgeEntitlement[];
   readonly #now: () => number;
   readonly #sharedMcpTools: SharedMcpToolsSource | undefined;
   readonly #groupSharing: GroupSharingPort | undefined;
@@ -534,6 +550,7 @@ export class AdminService {
     this.#paths = options.paths ?? null;
     this.#ownerAccountId = options.ownerAccountId ?? "platform";
     this.#skillCatalogAccountWorker = options.skillCatalogAccountWorker === true;
+    this.#sharedSkillRoots = options.sharedSkillRoots ?? null;
     this.#runtimeConfig = options.runtimeConfig ?? null;
     this.#qcaReadiness = options.qcaReadiness ?? null;
     this.#knowloomBridgeFactory =
@@ -547,6 +564,13 @@ export class AdminService {
     this.#announcementDraft = options.announcementDraft ?? null;
     this.#agentAssistant = options.agentAssistant ?? null;
     this.#visibleKnowledge = options.visibleKnowledge ?? null;
+    this.#knowledgeEntitlementValues = [...(options.knowledgeEntitlements?.() ?? [])];
+    this.#refreshKnowledgeEntitlements = options.refreshKnowledgeEntitlements ?? null;
+    // Direct account workers keep their live read port. Root Console instead
+    // consumes only the snapshot refreshed immediately before its CAS write.
+    this.#knowledgeEntitlements = this.#refreshKnowledgeEntitlements === null && options.knowledgeEntitlements !== undefined
+      ? options.knowledgeEntitlements
+      : () => this.#knowledgeEntitlementValues;
     this.#now = options.now ?? (() => Date.now());
     this.#opsRunLogs = options.opsRunLogs ?? null;
     this.#opsExecutionAvailable = options.opsExecutionAvailable === true;
@@ -810,10 +834,18 @@ export class AdminService {
     return created;
   }
 
+  /** Refresh only immediately before the synchronous Registry mutation. */
+  async refreshKnowledgeEntitlements(): Promise<void> {
+    if (this.#refreshKnowledgeEntitlements === null) return;
+    this.#knowledgeEntitlementValues = (await this.#refreshKnowledgeEntitlements())
+      .map(entry => ({ knowledgeId: entry.knowledgeId, kbIds: [...entry.kbIds] }));
+  }
+
   /** Newly bound non-self KB refs must name a source this account can currently resolve.
    * Refs already on the Agent are never re-checked or removed here. */
   #assertKnowledgeSources(refs: readonly string[], existing: readonly string[]): void {
     const fresh = refs.filter((ref) => !existing.includes(ref));
+    const entitlements = this.#knowledgeEntitlements?.() ?? [];
     const needed = new Set<string>();
     for (const ref of fresh) {
       const parsed = parseKbRef(ref);
@@ -824,13 +856,22 @@ export class AdminService {
     if (this.#paths !== null) {
       try {
         const resolved = resolveKnowLoomScopeSources(this.#paths, this.#credentials);
-        known = new Set(resolved.sources.keys());
+        known = new Set([...resolved.sources.keys()].filter(sourceId => !sourceId.startsWith("p:")));
+        for (const entry of entitlements) known.add(`p:${entry.knowledgeId}`);
         // K1: an `s:` ref is valid for a platform Agent while its share is active (platform or one installation's audience);
         // only the platform root store holds share documents, so tenants never match.
         for (const shareId of this.#credentials.listKnowledgeShares().keys()) known.add(`s:${shareId}`);
       } catch { /* unresolved sources are unknown */ }
     }
     for (const sourceId of needed) if (!known.has(sourceId)) throw new AdminKnowledgeSourceError(sourceId);
+    for (const ref of fresh) {
+      const parsed = parseKbRef(ref);
+      if (parsed === null || !parsed.sourceId.startsWith("p:")) continue;
+      const knowledgeId = parsed.sourceId.slice(2);
+      if (!entitlements.some(entry => entry.knowledgeId === knowledgeId && entry.kbIds.includes(parsed.kbId))) {
+        throw new AdminKnowledgeSourceError(ref);
+      }
+    }
   }
 
   /** Newly mounted MCP server ids must name a configured settings entry. Ids already on the Agent are not re-checked. */
@@ -1108,7 +1149,17 @@ export class AdminService {
   #hostSkillManager: AgentSkillManagerService | null = null;
 
   #skillCatalog(): AgentSkillCatalogAdmin {
-    return new AgentSkillCatalogAdmin({ paths: this.#requirePaths(), registry: this.#registry, accountWorker: this.#skillCatalogAccountWorker });
+    return new AgentSkillCatalogAdmin({ paths: this.#requirePaths(), registry: this.#registry, accountWorker: this.#skillCatalogAccountWorker,
+      ...(this.#sharedSkillRoots === null ? {} : { sharedSkillRoots: this.#sharedSkillRoots }),
+      commitAgentUpdate: async (current, patch, commit) => {
+        if (patch.knowloomKbs !== undefined) {
+          await this.refreshKnowledgeEntitlements();
+          try { this.#assertKnowledgeSources(patch.knowloomKbs, current.knowloomKbs); }
+          catch { throw new AgentSkillCatalogAdminError("knowledge_source_unknown"); }
+        }
+        // No await occurs between the refreshed assertion and the Registry CAS.
+        return commit();
+      } });
   }
 
   agentSkillSourceRoots(agentId: string): Promise<SkillCatalogRoot[]> {

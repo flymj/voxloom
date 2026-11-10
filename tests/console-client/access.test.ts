@@ -8,9 +8,10 @@ const row = (agentId: string, name: string, owner: string, extra: Record<string,
 const catalog = [row("a1", "文档助手", "o1"), row("a2", "代码助手", "o2", { enabled: false })];
 const group = { groupId: "g/1", name: "研发", description: "研发组", memberCount: 1, createdAt: 1 };
 const detail = (agents: unknown[]) => ({ ...group, memberIds: ["u1"], agents });
+const knowledgeOwner = "00000000-0000-4000-8000-000000000042";
 const knowledge = [
-  { knowledgeId: "kb-docs", label: "文档库", sourceAccountId: "o1", kbIds: ["k1"], groupIds: ["g/1"], distributedAccounts: 2 },
-  { knowledgeId: "kb-code", label: "代码库", sourceAccountId: "o2", kbIds: ["k2", "k3"], groupIds: [], distributedAccounts: 0 },
+  { knowledgeId: "kb-docs", label: "文档库", source: { kind: "account", accountId: knowledgeOwner }, kbIds: ["k1"], groupIds: ["g/1"], distributedAccounts: 2 },
+  { knowledgeId: "kb-code", label: "代码库", source: { kind: "account", accountId: knowledgeOwner }, kbIds: ["k2", "k3"], groupIds: [], distributedAccounts: 0 },
 ];
 const users = [{ userId: "u/1", username: "alice", displayName: "甲", enabled: true }];
 
@@ -82,7 +83,7 @@ describe("groups view: knowledge provisions edited from the group side", () => {
     await click(h, "知识库授权 研发");
     const code = h.byId("group-knowledge-k:kb-code"); code.checked = true; code.dispatch("change");
     await click(h, "保存"); await click(h, "确认");
-    expect(writes(h)).toEqual([{ path: "/provisions/knowledge/kb-code", options: { method: "PUT", body: { label: "代码库", sourceAccountId: "o2", kbIds: ["k2", "k3"], groupIds: ["g/1"] } } }]);
+    expect(writes(h)).toEqual([{ path: "/provisions/knowledge/kb-code", options: { method: "PUT", body: { expectedRevision: 4, label: "代码库", source: { kind: "account", accountId: knowledgeOwner }, kbIds: ["k2", "k3"], groupIds: ["g/1"] } } }]);
     h.dispose();
   });
   test("removing the group from a provision keeps its other groups", async () => {

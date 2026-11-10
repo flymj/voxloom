@@ -1,23 +1,37 @@
-import { createHash, randomUUID } from "node:crypto";
-import { lstatSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { fetchDirectLoopback, isLoopbackHttpUrl } from "@aerie/agent-core";
+import { lstatSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { PLATFORM_OWNER_ACCOUNT_ID } from "../accounts/personal-tools/channel-ledger.ts";
 import type { PersonalRequestAgent } from "../accounts/personal-tools/model.ts";
 import { prepareAccountTenant } from "../accounts/tenant-layout.ts";
 import { tenantRegistryFile } from "../chat/directory.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
-import { PROVISIONS_FILE, readProvisionsRoot, type KnowledgeProvision, type SharedKnowledgeProvision } from "../config/provisions.ts";
+import { PROVISIONS_FILE, readProvisionsRoot } from "../config/provisions.ts";
 import { CredentialStore } from "../secrets/credential-store.ts";
 import { Registry } from "../storage/registry.ts";
 import { installationKnowledgeRefs } from "../share-source.ts";
 import { resolveKnowLoomScopeSources } from "./endpoint.ts";
 import { KNOWLEDGE_STATE_FILE } from "./knowledge-provisioner.ts";
+import type { KnowledgeEntitlementAuthorityPort, KnowledgeEntitlementSnapshot } from "./knowledge-entitlement-authority.ts";
+import { normalizeTwinKnowledgeSnapshot, twinKnowledgeSnapshotsEqual, type TwinKnowledgeSnapshot } from "../accounts/personal-tools/digital-twin/knowledge-authority.ts";
 import { parseKbRef } from "./kb-ref.ts";
 import { startKnowloomScopeServer, type KnowLoomScopeServerHandle, type KnowLoomScopeSource, type KnowLoomScopeSources } from "./knowloom-scope-server.ts";
+import { MCP_MAX_RESPONSE_BYTES } from "../mcp/client.ts";
 
 /** The only knowledge authority sent over the executor link: never upstream credentials. */
 export interface PersonalKnowledgeGrant { serverId: string; url: string; token: string; kbIds: string[] }
 export interface PersonalKnowledgeLease { grant: PersonalKnowledgeGrant; close(): Promise<void> }
+/** Host-only proof bound to a persisted twin request; no HTTP or executor input can mint it. */
+export interface TwinKnowledgeBindingAuthority {
+  kind: "digital_twin";
+  requestId: string;
+  accountId: string;
+  agentId: string;
+  snapshot: TwinKnowledgeSnapshot;
+  current(): TwinKnowledgeSnapshot | null;
+  refresh?(): Promise<TwinKnowledgeSnapshot | null>;
+}
 export interface PersonalKnowledgeOptions {
   platformPaths: VoxLoomPaths;
   userId: string;
@@ -31,16 +45,17 @@ export interface PersonalKnowledgeOptions {
   beforeAccess: (access: { kbIds: readonly string[] | null }) => void | Promise<void>;
   /** Host verifies the original channel intake and its live sender binding. */
   platformChannel?: (() => { installationId: string; connectionId: string; conversationId: string } | null) | undefined;
-  entitlements?: (userId: string) => SharedKnowledgeProvision[];
-  /** Platform-level KBs (admin KnowLoom source), read-only; not a tenant provision. */
-  platform?: SharedKnowledgeProvision;
+  /** Required for p: bindings and cross-owner self mappings; absent means those bindings fail closed. */
+  authority?: KnowledgeEntitlementAuthorityPort;
+  /** Replaces only the twin Agent-KB binding gate; source, account and issuance checks still apply. */
+  bindingAuthority?: TwinKnowledgeBindingAuthority;
 }
 interface Binding {
   original: string;
   ref: string;
   sourceId: string;
   kbId: string;
-  sourceAccountId?: string;
+  sourceVersion?: string;
   url: string;
   token: string | null;
 }
@@ -50,9 +65,9 @@ type FailureCode = "personal_knowledge_unavailable" | "personal_knowledge_task_i
 class PersonalKnowledgeError extends Error {
   constructor(code: FailureCode) { super(code); }
 }
+class StaleAuthorityError extends Error {}
 const deny = (code: FailureCode = "personal_knowledge_unavailable"): never => { throw new PersonalKnowledgeError(code); };
 const rethrow = (error: unknown): never => { if (error instanceof PersonalKnowledgeError) throw error; return deny(); };
-const digest = (value: string): string => createHash("sha256").update(value).digest("hex");
 
 /** Filesystem generations catch an unobserved remove/restore while a request is in flight. */
 function fileVersion(path: string, identityOnly = false): string | null {
@@ -78,6 +93,44 @@ export async function preparePersonalKnowledge(options: PersonalKnowledgeOptions
   const platformAgent = agent.ownerAccountId === PLATFORM_OWNER_ACCOUNT_ID;
   if (requested.length === 0 || requested.length > 1000 || !requested.every(ref => parseKbRef(ref) !== null)) return deny();
   let closed = false, revoked = false;
+  const requiresAuthority = !platformAgent && (userId !== agent.ownerAccountId
+    || requested.some(ref => parseKbRef(ref)?.sourceId.startsWith("p:") === true));
+  let entitlementSnapshot: KnowledgeEntitlementSnapshot | null = null, entitlementGeneration = 0;
+  const refreshAuthority = async (): Promise<void> => {
+    const generation = ++entitlementGeneration;
+    try {
+      if (options.bindingAuthority?.refresh !== undefined) {
+        const refreshed = await options.bindingAuthority.refresh();
+        if (generation !== entitlementGeneration) throw new StaleAuthorityError();
+        if (refreshed === null) return deny("personal_knowledge_binding_changed");
+      }
+    } catch (error) {
+      if (error instanceof StaleAuthorityError || generation !== entitlementGeneration) throw new StaleAuthorityError();
+      revoked = true; return rethrow(error);
+    }
+    if (!requiresAuthority) return;
+    try {
+      if (options.authority === undefined) return deny("personal_knowledge_not_entitled");
+      const snapshot = await options.authority.snapshot(userId);
+      if (generation !== entitlementGeneration) throw new StaleAuthorityError();
+      if (snapshot.status === "unavailable") return deny("personal_knowledge_source_unavailable");
+      entitlementSnapshot = snapshot;
+    } catch (error) {
+      if (error instanceof StaleAuthorityError || generation !== entitlementGeneration) throw new StaleAuthorityError();
+      revoked = true; return rethrow(error);
+    }
+  };
+  const twinAuthority = (): TwinKnowledgeSnapshot | null => {
+    const proof = options.bindingAuthority;
+    if (proof === undefined) return null;
+    if (platformAgent || userId !== agent.ownerAccountId || proof.kind !== "digital_twin" || proof.requestId.trim() === ""
+      || proof.accountId !== userId || proof.agentId !== agent.agentId) return deny("personal_knowledge_binding_changed");
+    const pinned = normalizeTwinKnowledgeSnapshot(proof.snapshot), current = normalizeTwinKnowledgeSnapshot(proof.current());
+    if (!twinKnowledgeSnapshotsEqual(pinned, current) || JSON.stringify(requested) !== JSON.stringify(current.effectiveRefs)) {
+      return deny("personal_knowledge_binding_changed");
+    }
+    return current;
+  };
   let server: KnowLoomScopeServerHandle | undefined, root: string | undefined;
   try {
     const ownerFile = tenantRegistryFile(platformPaths, agent.ownerAccountId);
@@ -120,7 +173,9 @@ export async function preparePersonalKnowledge(options: PersonalKnowledgeOptions
           if (!installed?.enabled || installed.revision !== agent.revision || requested.some(ref => !installed.knowloomKbs.includes(ref) && !lent.has(ref))) return deny("personal_knowledge_binding_changed");
           channelVersion = [installation.installationId, installation.revision, installation.bindingEpoch, connection.revision, connection.secretGeneration];
         }
+        const twin = twinAuthority();
         const authorized = (ref: string): boolean => {
+          if (twin !== null) return twin.effectiveRefs.includes(ref);
           if (lent.has(ref)) return true;
           if (captured.knowloomKbs.includes(ref) && live.knowloomKbs.includes(ref)) return true;
           return false;
@@ -128,10 +183,11 @@ export async function preparePersonalKnowledge(options: PersonalKnowledgeOptions
         if (requested.some(ref => !authorized(ref))) return deny("personal_knowledge_binding_changed");
         const groups = new Set(accounts.groupsOf(userId).map(group => group.groupId));
         const provisions = readProvisionsRoot(platformPaths.root).knowledge.filter(entry =>
-          entry.groupIds.some(id => groups.has(id)) && accounts.getUser(entry.source.accountId)?.enabled === true);
+          entry.groupIds.some(id => groups.has(id))
+          && (entry.source.kind !== "account" || accounts.getUser(entry.source.accountId)?.enabled === true));
         if (stamps() !== version || accounts.authorizationVersion() !== authorizationVersion
           || owner.getAgent(agent.agentId)?.revision !== live.revision) return deny();
-        return { version: JSON.stringify([version, authorizationVersion, live.revision, channelVersion]), fileVersion: version, provisions, lent, installationId: lentInstallationId };
+        return { version: JSON.stringify([version, authorizationVersion, live.revision, channelVersion, twin?.fingerprint ?? null]), fileVersion: version, provisions, lent, installationId: lentInstallationId };
       } finally { owner?.close(); platform?.close(); }
     };
     authority();
@@ -144,49 +200,41 @@ export async function preparePersonalKnowledge(options: PersonalKnowledgeOptions
     const readSources = (): KnowLoomScopeSources => {
       let resolved: KnowLoomScopeSources;
       try { resolved = resolveKnowLoomScopeSources(sourcePaths, credentials, { allInstallationShares: true }); } catch { return deny("personal_knowledge_source_unavailable"); }
-      if (platformAgent || (!options.entitlements && !options.platform)) return resolved;
+      if (platformAgent) return resolved;
+      // Tenant files are only a credential cache. A p: row without a current
+      // independently verified host snapshot must never become an authority.
       const sources = new Map([...resolved.sources].filter(([id]) => !id.startsWith("p:")));
-      for (const entry of options.entitlements?.(userId) ?? []) sources.set(`p:${entry.knowledgeId}`, {
-        kind: "provisioned", label: entry.label, url: entry.url, token: entry.token, kbIds: [...entry.kbIds], version: resolved.version,
-      });
-      if (options.platform) sources.set(`p:${options.platform.knowledgeId}`, {
-        kind: "provisioned", label: options.platform.label, url: options.platform.url, token: options.platform.token,
-        kbIds: [...options.platform.kbIds], version: resolved.version,
-      });
+      for (const entry of entitlementSnapshot?.entitlements ?? []) {
+        const snapshot = entitlementSnapshot;
+        if (snapshot === null) return deny("personal_knowledge_not_entitled");
+        sources.set(`p:${entry.knowledgeId}`, {
+          kind: "provisioned", label: entry.label, url: entry.url, token: entry.token, kbIds: [...entry.kbIds],
+          version: snapshot.sourceVersions[`p:${entry.knowledgeId}`] ?? snapshot.version,
+        });
+      }
       return { ...resolved, sources };
     };
-    // Existing issuance records prove which account issued a distributed bearer.
-    // Matching only the current provision ID and KB names would accept a stale
-    // token after a provision's source account was reassigned before reconcile.
-    const issuedFor = (entry: KnowledgeProvision, source: KnowLoomScopeSource): boolean => {
-      const state = JSON.parse(readFileSync(join(platformPaths.root, KNOWLEDGE_STATE_FILE), "utf8")) as {
-        rows?: Record<string, { accountId?: string; knowledgeId?: string; sourceAccountId?: string; tokenDigest?: string; kbIdsDigest?: string }>;
-      };
-      const row = state.rows?.[`${userId}|${entry.knowledgeId}`];
-      return row?.accountId === userId && row.knowledgeId === entry.knowledgeId && row.sourceAccountId === entry.source.accountId
-        && row.tokenDigest === digest(source.token)
-        && row.kbIdsDigest === digest(JSON.stringify([entry.source.accountId, [...entry.kbIds].sort()]));
-    };
-    const platformSourceId = options.platform === undefined ? null : `p:${options.platform.knowledgeId}`;
-    const provision = (sourceId: string, kbId: string, live: ReturnType<typeof authority>, sources: KnowLoomScopeSources) => {
+    const provision = (sourceId: string, kbId: string, sources: KnowLoomScopeSources) => {
       const source = sources.sources.get(sourceId);
-      if (platformSourceId !== null && sourceId === platformSourceId) {
-        if (!source || source.kind !== "provisioned" || !source.kbIds?.includes(kbId)) return deny("personal_knowledge_not_entitled");
-        return { source, entry: undefined };
+      const entry = entitlementSnapshot?.entitlements.find(item => `p:${item.knowledgeId}` === sourceId && item.kbIds.includes(kbId));
+      const sourceVersion = entitlementSnapshot?.sourceVersions[sourceId];
+      if (!entry || !source || source.kind !== "provisioned" || !source.kbIds?.includes(kbId) || sourceVersion === undefined) {
+        return deny("personal_knowledge_not_entitled");
       }
-      const entry = live.provisions.find(item => `p:${item.knowledgeId}` === sourceId && item.kbIds.includes(kbId));
-      if (!entry || !source || source.kind !== "provisioned" || !source.kbIds?.includes(kbId) || !issuedFor(entry, source)) return deny("personal_knowledge_not_entitled");
-      return { entry, source };
+      return { entry, source, sourceVersion };
     };
-    const initial = authority(), initialSources = readSources();
+    const initial = authority();
+    await refreshAuthority();
+    const initialSources = readSources();
     const bindings: Binding[] = requested.map(original => {
       const parsed = parseKbRef(original)!;
       let sourceId = parsed.sourceId;
       if (sourceId === "self" && !platformAgent && userId !== agent.ownerAccountId) {
-        const matching = initial.provisions.filter(entry => entry.source.accountId === agent.ownerAccountId && entry.kbIds.includes(parsed.kbId))
+        const matching = initial.provisions.filter(entry => entry.source.kind === "account"
+          && entry.source.accountId === agent.ownerAccountId && entry.kbIds.includes(parsed.kbId))
           .sort((a, b) => a.knowledgeId.localeCompare(b.knowledgeId));
         sourceId = matching.map(entry => `p:${entry.knowledgeId}`).find(id => {
-          try { provision(id, parsed.kbId, initial, initialSources); return true; } catch { return false; }
+          try { provision(id, parsed.kbId, initialSources); return true; } catch { return false; }
         }) ?? deny("personal_knowledge_not_entitled");
       }
       if (sourceId === "self") {
@@ -206,8 +254,8 @@ export async function preparePersonalKnowledge(options: PersonalKnowledgeOptions
           || !source.kbIds?.includes(parsed.kbId)) return deny("personal_knowledge_not_entitled");
         return { original, ref: original, sourceId, kbId: parsed.kbId, url: source.url, token: source.token };
       }
-      const { entry, source } = provision(sourceId, parsed.kbId, initial, initialSources);
-      return { original, ref: `${sourceId}/${parsed.kbId}`, sourceId, kbId: parsed.kbId, ...(entry === undefined ? {} : { sourceAccountId: entry.source.accountId }), url: source.url, token: source.token };
+      const { source, sourceVersion } = provision(sourceId, parsed.kbId, initialSources);
+      return { original, ref: `${sourceId}/${parsed.kbId}`, sourceId, kbId: parsed.kbId, sourceVersion, url: source.url, token: source.token };
     });
     const kbIds = [...new Set(bindings.map(binding => binding.ref))];
     const current = () => {
@@ -219,8 +267,10 @@ export async function preparePersonalKnowledge(options: PersonalKnowledgeOptions
           const source = binding.sourceId === "self" ? resolved.self : resolved.sources.get(binding.sourceId);
           if (!source || source.url !== binding.url || source.token !== binding.token) return deny("personal_knowledge_source_changed");
           if (binding.sourceId.startsWith("p:")) {
-            const { entry } = provision(binding.sourceId, binding.kbId, live, resolved);
-            if (entry !== undefined && entry.source.accountId !== binding.sourceAccountId) return deny("personal_knowledge_source_changed");
+            provision(binding.sourceId, binding.kbId, resolved);
+            if (binding.sourceVersion === undefined || entitlementSnapshot?.sourceVersions[binding.sourceId] !== binding.sourceVersion) {
+              return deny("personal_knowledge_source_changed");
+            }
           }
           if (binding.sourceId.startsWith("s:")) {
             const shared = source as KnowLoomScopeSource;
@@ -233,19 +283,44 @@ export async function preparePersonalKnowledge(options: PersonalKnowledgeOptions
           }
         }
         if (stamps() !== live.fileVersion) return deny();
-        return { version: live.version, sources: { self, sources: selected, version: resolved.version } };
-      } catch (error) { revoked = true; return rethrow(error); }
+        return { version: JSON.stringify([live.version, entitlementSnapshot?.version ?? null]), sources: { self, sources: selected, version: resolved.version } };
+      } catch (error) { if (error instanceof StaleAuthorityError) throw error; revoked = true; return rethrow(error); }
     };
     current();
     root = mkdtempSync(join(callerPaths.root, ".personal-knowledge-"));
     server = await startKnowloomScopeServer({
       root, sources: () => current().sources,
       resolveScope: () => { current(); return kbIds; }, scopeVersion: () => current().version,
+      fetchImpl: async (url, init) => {
+        const response = await (isLoopbackHttpUrl(url) ? fetchDirectLoopback(url, init) : fetch(url, init));
+        const reader = response.body?.getReader(), chunks: Uint8Array[] = [];
+        let size = 0;
+        if (reader) {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value === undefined) continue;
+            size += value.byteLength;
+            if (size > MCP_MAX_RESPONSE_BYTES) { await reader.cancel(); return deny("personal_knowledge_source_unavailable"); }
+            chunks.push(value);
+          }
+        }
+        // Response headers do not prove the body is still authorized. Buffer first,
+        // then refresh before any protected bytes reach the scope consumer.
+        await refreshAuthority();
+        current();
+        return new Response(chunks.length === 0 ? null : new Blob(chunks), {
+          status: response.status, statusText: response.statusText, headers: response.headers,
+        });
+      },
       beforeAccess: async access => {
+        current();
+        await refreshAuthority();
         current();
         const originals = new Map(bindings.map(binding => [binding.ref, binding.original]));
         const named = access.kbIds.map(ref => originals.get(ref));
         await options.beforeAccess({ kbIds: named.length > 0 && named.every(id => id !== undefined) ? named as string[] : null });
+        await refreshAuthority();
         current();
       },
     });

@@ -1,10 +1,11 @@
 import {test,expect} from 'bun:test';
 import {Database} from 'bun:sqlite';
 import {randomUUID} from 'node:crypto';
-import {migrateTwins35To36,migrateTwins36To37,migrateTwins37To38} from '../src/accounts/personal-tools/digital-twin/multi-migration.ts';
+import {migrateTwins35To36,migrateTwins37To38} from '../src/accounts/personal-tools/digital-twin/multi-migration.ts';
+import {migrateTwins36To37WithKnowledge} from '../src/accounts/personal-tools/digital-twin/offline-upgrade-gate.ts';
 import {SCHEMA_V35} from '../src/accounts/personal-tools/control-store.ts';
 import {prepareQuarantine,applyQuarantineInTransaction,readQuarantineFacts,type TrustedReadContext,type ExactClaimKey} from '../src/accounts/personal-tools/digital-twin/runtime-quarantine-producer.ts';
-import {quarantineDigest,validateReceipt} from '../src/accounts/personal-tools/digital-twin/runtime-quarantine-validation.ts';
+import {quarantineDigest,validatePlan,validateReceipt} from '../src/accounts/personal-tools/digital-twin/runtime-quarantine-validation.ts';
 import {TwinInstances} from '../src/accounts/personal-tools/digital-twin/instances.ts';
 import {TwinMonitorStore} from '../src/accounts/personal-tools/digital-twin/monitor-store.ts';
 const now=1_000_000;
@@ -29,6 +30,15 @@ test('real schema35 readonly prepare; exact three revocations preserve slots/cla
  expect(f.db.query('SELECT * FROM personal_runtime_claims').all()).toEqual(claims);expect(f.db.query('SELECT * FROM personal_runtime_slots').all()).toEqual(slots);
  expect(f.db.query('SELECT revision,revoked_at FROM personal_requests').all()).toEqual(Array(3).fill({revision:2,revoked_at:now}));
  expect(()=>f.apply(plan)).toThrow();
+ }finally{f.db.close();}
+});
+test('schema36 quarantine prepares and applies toward38 without reopening legacy grants',()=>{
+ const f=fixture();try{
+  f.db.transaction(()=>migrateTwins35To36(f.db)).immediate();
+  f.context.session.targetSchema={version:38,digest:'c'.repeat(64)};
+  const plan=prepareQuarantine(f.db,f.context,f.selected);expect(plan.database.schema.version).toBe(36);
+  const receipt=f.apply(plan);expect(validateReceipt(receipt,f.facts())).toEqual({ok:true});
+  expect(receipt.plan.targetSchema.version).toBe(38);
  }finally{f.db.close();}
 });
 test('requires caller transaction, exact digest and rereads changed real rows instead of trusting cached facts',()=>{const f=fixture();try{
@@ -101,8 +111,8 @@ test('schema36 instance activity cannot hide behind the empty legacy active tabl
  f.db.exec('DROP TABLE twin_instance_context');expect(()=>f.facts()).toThrow();
  }finally{f.db.close();}});
 test('schema37 pending monitor work blocks closure and later invalidates a permanent receipt',()=>{const f=fixture();try{
- let target=f.context.session.targetSchema;try{f.db.transaction(()=>{f.apply();migrateTwins35To36(f.db);migrateTwins36To37(f.db);migrateTwins37To38(f.db);target=f.facts().database.schema;throw Error('preview_rollback');}).immediate();}catch(error){expect(String(error)).toContain('preview_rollback');}f.context.session.targetSchema=target;
- const receipt=f.apply();f.db.transaction(()=>{migrateTwins35To36(f.db);migrateTwins36To37(f.db);migrateTwins37To38(f.db);}).immediate();expect(validateReceipt(receipt,f.facts()).ok).toBe(true);
+ let target=f.context.session.targetSchema;try{f.db.transaction(()=>{f.apply();migrateTwins35To36(f.db);migrateTwins36To37WithKnowledge(f.db);migrateTwins37To38(f.db);target=f.facts().database.schema;throw Error('preview_rollback');}).immediate();}catch(error){expect(String(error)).toContain('preview_rollback');}f.context.session.targetSchema=target;
+ const receipt=f.apply();f.db.transaction(()=>{migrateTwins35To36(f.db);migrateTwins36To37WithKnowledge(f.db);migrateTwins37To38(f.db);}).immediate();expect(validateReceipt(receipt,f.facts()).ok).toBe(true);
  const owner=f.selected[0]!.userId,identity={ownerAccountId:owner,organizationId:'org',subjectId:'self',generation:1},instances=new TwinInstances(f.db,()=>true);
  const twin=instances.create(owner,{name:'Monitor',agentId:'agent',identity,defaultAliases:['helper']}),[candidate]=instances.saveCandidates(owner,twin.id,[{conversationId:'room',name:'Room'}],1),[selected]=instances.selectGroups(owner,twin.id,[candidate!.id],2);
  const group=instances.updateGroupRouting(owner,twin.id,selected!.id,1,{instructions:'incidents',monitorEnabled:true,monitorAction:'prompt'});f.db.query('UPDATE twin_instances SET enabled=1 WHERE id=?').run(twin.id);f.db.query('UPDATE twin_groups SET enabled=1,host_execution_authorized=1 WHERE id=?').run(group.id);
@@ -112,10 +122,50 @@ test('schema37 pending monitor work blocks closure and later invalidates a perma
 }finally{f.db.close();}});
 
 test('schema38 empty instance instructions preserve a permanent receipt',()=>{const f=fixture();try{
- let target=f.context.session.targetSchema;try{f.db.transaction(()=>{f.apply();migrateTwins35To36(f.db);migrateTwins36To37(f.db);migrateTwins37To38(f.db);target=f.facts().database.schema;throw Error('preview_rollback');}).immediate();}catch(error){expect(String(error)).toContain('preview_rollback');}f.context.session.targetSchema=target;
- const receipt=f.apply();f.db.transaction(()=>{migrateTwins35To36(f.db);migrateTwins36To37(f.db);migrateTwins37To38(f.db);}).immediate();expect(validateReceipt(receipt,f.facts()).ok).toBe(true);expect(f.db.query('SELECT count(*) AS n FROM twin_instance_instructions').get()).toEqual({n:0});
+ let target=f.context.session.targetSchema;try{f.db.transaction(()=>{f.apply();migrateTwins35To36(f.db);migrateTwins36To37WithKnowledge(f.db);migrateTwins37To38(f.db);target=f.facts().database.schema;throw Error('preview_rollback');}).immediate();}catch(error){expect(String(error)).toContain('preview_rollback');}f.context.session.targetSchema=target;
+ const receipt=f.apply();f.db.transaction(()=>{migrateTwins35To36(f.db);migrateTwins36To37WithKnowledge(f.db);migrateTwins37To38(f.db);}).immediate();expect(validateReceipt(receipt,f.facts()).ok).toBe(true);expect(f.db.query('SELECT count(*) AS n FROM twin_instance_instructions').get()).toEqual({n:0});
 }finally{f.db.close();}});
 
+test('schema37 quiescent facts preserve v36 effects, bound occupation and legacy group authority bytes',()=>{const f=fixture();try{
+ const bound=f.add(),identity={ownerAccountId:bound.userId,organizationId:'org',subjectId:'subject',generation:1},ident=JSON.stringify(identity);
+ const scope=JSON.stringify({plugins:[],mcp:[],confirmations:[],skills:{items:[],maxLevel:'read'},knowledge:{items:['kb_old'],mode:'subset'}});
+ f.db.query("UPDATE personal_runtime_slots SET phase='bound' WHERE request_id=?").run(bound.requestId);
+ f.db.query("UPDATE personal_runtime_claims SET phase='bound',process_ref='process-ref',connection_ref='connection-ref' WHERE ticket=?").run(bound.ticket);
+ f.db.query('UPDATE personal_requests SET runtime_json=?,runtime_run_id=? WHERE request_id=?').run('{"runtime":"binding"}','run-id',bound.requestId);
+ f.db.query('INSERT INTO twin_configs VALUES(?,?,?,?,?)').run(bound.userId,'agent',ident,1,1);
+ f.db.query("INSERT INTO twin_groups(id,owner,identity_json,organization_id,subject_id,generation,conversation_id,name,enabled,reply_mode,scope_json,revision) VALUES(?,?,?,?,?,?,?,?,1,'approval',?,1)").run('legacy-group',bound.userId,ident,'org','subject',1,'room','Room',scope);
+ f.db.transaction(()=>migrateTwins35To36(f.db)).immediate();
+ const twinId=f.db.query<{twin_id:string},[string]>('SELECT twin_id FROM twin_legacy_defaults WHERE owner=?').get(bound.userId)!.twin_id,draftId=randomUUID();
+ f.db.exec('ALTER TABLE twin_drafts ADD COLUMN twin_id TEXT; ALTER TABLE twin_resource_notices ADD COLUMN twin_id TEXT;');
+ f.db.query('INSERT INTO twin_drafts(id,task_id,owner,identity_json,conversation_id,trigger_message_id,status,revision,draft_json,twin_id) VALUES(?,?,?,?,?,?,?,?,?,?)').run(draftId,bound.requestId,bound.userId,ident,'room','trigger','unknown',1,'{"exact":"bytes"}',twinId);
+ f.db.query('INSERT INTO twin_resource_notices(notice_id,draft_id,identity_json,conversation_id,trigger_message_id,sender_id,reason,source,authority_json,twin_id) VALUES(?,?,?,?,?,?,?,?,?,?)').run(randomUUID(),draftId,ident,'room','trigger','sender','resource_changed','task','{"authority":true}',twinId);
+ const before=f.facts(),groups=f.db.query('SELECT * FROM twin_groups').all();expect(before.database.schema.version).toBe(36);expect(before.openClaims.some(e=>e.claim.phase==='bound')).toBe(true);expect(before.effects.pendingEffects).toBe(0);
+ f.db.transaction(()=>migrateTwins36To37WithKnowledge(f.db)).immediate();
+ const after=f.facts();expect(after.database.schema.version).toBe(37);expect(after.database.schema.digest).not.toBe(before.database.schema.digest);
+ expect(after.openClaims).toEqual(before.openClaims);expect(after.effects).toEqual(before.effects);expect(after.effects.digest).toBe(before.effects.digest);
+ expect(f.db.query('SELECT * FROM twin_groups').all()).toEqual(groups.map(group=>({...(group as Record<string,unknown>),monitor_enabled:0,monitor_action:'prompt'})));expect(f.db.query('SELECT scope_json FROM twin_groups').get()).toEqual({scope_json:scope});expect(scope).not.toContain('follow_twin');
+ expect(f.db.query('SELECT knowledge_json FROM twin_instances WHERE owner=?').get(bound.userId)).toEqual({knowledge_json:'{"mode":"inherit"}'});
+ }finally{f.db.close();}});
+test('schema35 to38 plan and permanent receipt accept only the 38 target with exact digest binding',()=>{const f=fixture();try{
+ let target=f.context.session.targetSchema;
+ try{f.db.transaction(()=>{f.apply();migrateTwins35To36(f.db);migrateTwins36To37WithKnowledge(f.db);migrateTwins37To38(f.db);target=f.facts().database.schema;throw Error('preview_rollback');}).immediate();}catch(e){expect(String(e)).toContain('preview_rollback');}
+ f.context.session.targetSchema=target;expect(target.version).toBe(38);
+ const p=prepareQuarantine(f.db,f.context,f.selected),confirmedDigest=quarantineDigest(p);
+ for(const version of [38]){
+  const candidate=structuredClone(p);candidate.targetSchema={version,digest:'b'.repeat(64)};
+  const facts=structuredClone(f.facts());facts.session.targetSchema=structuredClone(candidate.targetSchema);
+  expect(validatePlan(candidate,facts,now)).toEqual({ok:true});
+ }
+ for(const version of [25,26,34,35,36,37,39]){
+  const candidate=structuredClone(p);candidate.targetSchema={...candidate.targetSchema,version};
+  const facts=structuredClone(f.facts());facts.session.targetSchema=structuredClone(candidate.targetSchema);
+  expect(validatePlan(candidate,facts,now)).toEqual({ok:false,reason:'projection_invalid'});
+ }
+ const receipt=f.apply(p);expect(receipt.confirmedDigest).toBe(confirmedDigest);expect(validateReceipt(receipt,f.facts())).toEqual({ok:true});
+ f.db.transaction(()=>{migrateTwins35To36(f.db);migrateTwins36To37WithKnowledge(f.db);migrateTwins37To38(f.db);}).immediate();expect(f.facts().database.schema).toEqual(target);expect(validateReceipt(receipt,f.facts())).toEqual({ok:true});
+ const edited=structuredClone(receipt);edited.plan.targetSchema.digest='0'.repeat(64);expect(validateReceipt(edited,f.facts())).toEqual({ok:false,reason:'digest_mismatch'});
+ const unsupported=structuredClone(receipt);unsupported.plan.targetSchema.version=39;unsupported.confirmedDigest=quarantineDigest(unsupported.plan);expect(validateReceipt(unsupported,f.facts())).toEqual({ok:false,reason:'projection_invalid'});
+ }finally{f.db.close();}});
 test('terminal sibling history does not invalidate permanent receipt; pending sibling send still blocks',()=>{const f=fixture();try{
  const r=f.apply();f.db.query('INSERT INTO twin_drafts(id,task_id,owner,identity_json,conversation_id,trigger_message_id,status,revision,draft_json) VALUES(?,?,?,?,?,?,?,?,?)').run(randomUUID(),randomUUID(),randomUUID(),'{}','other','other','expired',1,'{}');
  expect(validateReceipt(r,f.facts()).ok).toBe(true);
@@ -135,9 +185,9 @@ test('source-linked resource notice is in immutable cohort closure independently
  }finally{f.db.close();}});
 test('permanent receipt survives real35-to36 migration and new unrelated terminal instance history',()=>{const f=fixture();try{
  let target=f.context.session.targetSchema;
- try{f.db.transaction(()=>{f.apply();migrateTwins35To36(f.db);migrateTwins36To37(f.db);migrateTwins37To38(f.db);target=f.facts().database.schema;throw Error('preview_rollback');}).immediate();}catch(e){expect(String(e)).toContain('preview_rollback');}
+ try{f.db.transaction(()=>{f.apply();migrateTwins35To36(f.db);migrateTwins36To37WithKnowledge(f.db);migrateTwins37To38(f.db);target=f.facts().database.schema;throw Error('preview_rollback');}).immediate();}catch(e){expect(String(e)).toContain('preview_rollback');}
  f.context.session.targetSchema=target;
- const r=f.apply();f.db.transaction(()=>{migrateTwins35To36(f.db);migrateTwins36To37(f.db);migrateTwins37To38(f.db);}).immediate();expect(validateReceipt(r,f.facts()).ok).toBe(true);
+ const r=f.apply();f.db.transaction(()=>{migrateTwins35To36(f.db);migrateTwins36To37WithKnowledge(f.db);migrateTwins37To38(f.db);}).immediate();expect(validateReceipt(r,f.facts()).ok).toBe(true);
  f.db.query('INSERT INTO twin_instance_trigger_history VALUES(?,?,?,?,?,?)').run(randomUUID(),'{}','other','other','settled',now);expect(validateReceipt(r,f.facts()).ok).toBe(true);
  }finally{f.db.close();}});
 test('unrelated prepared operation metadata is retained without pretending it is an executing provider',()=>{const f=fixture();try{
@@ -160,10 +210,10 @@ test('exact four quarantines bound runtime references and one associated legacy 
  f.db.query("INSERT INTO twin_groups(id,owner,identity_json,organization_id,subject_id,generation,conversation_id,name,enabled,reply_mode,scope_json,revision) VALUES(?,?,?,?,?,?,?, ?,1,'approval','{}',1)").run('legacy-group',fourth.userId,JSON.stringify(ident),'org','subject',2,'room','Room');
  f.db.query('INSERT INTO twin_active_tasks VALUES(?,?,?,?,?)').run(JSON.stringify(ident),'room','m','sender',fourth.requestId);
  const claims=f.db.query('SELECT * FROM personal_runtime_claims').all(),slots=f.db.query('SELECT * FROM personal_runtime_slots').all(),active=f.db.query('SELECT * FROM twin_active_tasks').all();
- let target=f.context.session.targetSchema;try{f.db.transaction(()=>{f.apply();migrateTwins35To36(f.db);migrateTwins36To37(f.db);migrateTwins37To38(f.db);target=f.facts().database.schema;throw Error('preview_rollback');}).immediate();}catch(e){expect(String(e)).toContain('preview_rollback');}f.context.session.targetSchema=target;
+ let target=f.context.session.targetSchema;try{f.db.transaction(()=>{f.apply();migrateTwins35To36(f.db);migrateTwins36To37WithKnowledge(f.db);migrateTwins37To38(f.db);target=f.facts().database.schema;throw Error('preview_rollback');}).immediate();}catch(e){expect(String(e)).toContain('preview_rollback');}f.context.session.targetSchema=target;
  const p=prepareQuarantine(f.db,f.context,f.selected);expect(p.effects.activeTasks).toBe(1);expect(p.effects.quarantinedActive).toHaveLength(1);const receipt=f.apply(p);
  expect(validateReceipt(receipt,f.facts())).toEqual({ok:true});expect(f.db.query('SELECT * FROM personal_runtime_claims').all()).toEqual(claims);expect(f.db.query('SELECT * FROM personal_runtime_slots').all()).toEqual(slots);expect(f.db.query('SELECT * FROM twin_active_tasks').all()).toEqual(active);
- f.db.transaction(()=>{migrateTwins35To36(f.db);migrateTwins36To37(f.db);migrateTwins37To38(f.db);}).immediate();expect(validateReceipt(receipt,f.facts())).toEqual({ok:true});expect(f.db.query('SELECT * FROM twin_active_tasks').all()).toEqual(active);expect(f.db.query('SELECT task_id FROM twin_legacy_task_owners WHERE task_id=?').get(fourth.requestId)).toEqual({task_id:fourth.requestId});
+ f.db.transaction(()=>{migrateTwins35To36(f.db);migrateTwins36To37WithKnowledge(f.db);migrateTwins37To38(f.db);}).immediate();expect(validateReceipt(receipt,f.facts())).toEqual({ok:true});expect(f.db.query('SELECT * FROM twin_active_tasks').all()).toEqual(active);expect(f.db.query('SELECT task_id FROM twin_legacy_task_owners WHERE task_id=?').get(fourth.requestId)).toEqual({task_id:fourth.requestId});
  f.db.query('UPDATE personal_runtime_claims SET connection_ref=? WHERE ticket=?').run('changed',fourth.ticket);expect(validateReceipt(receipt,f.facts()).ok).toBe(false);f.db.query('UPDATE personal_runtime_claims SET connection_ref=? WHERE ticket=?').run('connection-ref',fourth.ticket);
  f.db.query("UPDATE twin_active_tasks SET sender_id='changed'").run();expect(validateReceipt(receipt,f.facts()).ok).toBe(false);
  }finally{f.db.close();}});

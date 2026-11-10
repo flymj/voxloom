@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { resolvePaths } from "../src/config/paths.ts";
-import { writeProvisionsRoot, writeSharedProvisionsRoot } from "../src/config/provisions.ts";
+import { readSharedProvisionsRoot, writeProvisionsRoot, writeSharedProvisionsRoot } from "../src/config/provisions.ts";
 import { writeSettings } from "../src/config/settings.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
 import {
@@ -54,6 +54,31 @@ test("reads a loopback tenant endpoint and ignores a configured hatch when empty
   const paths = resolvePaths(root, {});
   writeFileSync(join(root, "settings.json"), `${JSON.stringify({ schemaVersion: 1, knowloomMcpUrl: "" })}\n`);
   expect(resolveKnowLoomEndpoint(paths).url).toBe("http://127.0.0.1:49152/mcp/");
+});
+
+test("tenant endpoint display trims and adds only the trailing slash, preserving an explicit default port", () => {
+  const root = tenant();
+  writeFileSync(join(root, "knowloom", "endpoint.json"), JSON.stringify({
+    schema: KNOWLOOM_ENDPOINT_SCHEMA,
+    url: "  http://127.0.0.1:80/mcp  ",
+    token: "a".repeat(32),
+  }));
+  expect(readTenantKnowLoomEndpoint(root)).toEqual({
+    url: "http://127.0.0.1:80/mcp/",
+    token: "a".repeat(32),
+  });
+});
+
+test("normalizes authority MCP endpoints without accepting credentials or redirects", () => {
+  const normalize = (endpoints as unknown as { normalizeKnowLoomMcpUrl(value: string): string | null }).normalizeKnowLoomMcpUrl;
+  expect(normalize("http://127.0.0.1:49152/mcp")).toBe("http://127.0.0.1:49152/mcp/");
+  expect(normalize("http://127.0.0.1:49152/mcp/")).toBe("http://127.0.0.1:49152/mcp/");
+  expect(normalize("http://127.0.0.1:80/mcp")).toBe("http://127.0.0.1:80/mcp/");
+  expect(normalize("http://127.0.0.1:49152/other")).toBeNull();
+  expect(normalize("http://user:pass@127.0.0.1:49152/mcp")).toBeNull();
+  expect(normalize("http://127.0.0.1:49152/mcp?next=https://example.test")).toBeNull();
+  expect(normalize("https://127.0.0.1:49152/mcp")).toBeNull();
+  expect(normalize("http://localhost:49152/mcp")).toBeNull();
 });
 
 test("explicit knowloomMcpUrl wins and does not send the tenant token", () => {
@@ -173,7 +198,7 @@ test("scope connection rejects symlinked authority sources with fixed public err
   expect(() => resolveKnowLoomScopeConnection(paths)).toThrow("Knowledge connection unavailable");
 });
 
-test("scope sources combine self, provisioned and user entries and version on provisions changes", () => {
+test("scope sources combine self, explicitly entitled provisioned and user entries and version on provisions changes", () => {
   const root = tenant();
   writeFileSync(join(root, "knowloom", "endpoint.json"), `${JSON.stringify({
     schema: KNOWLOOM_ENDPOINT_SCHEMA, url: "http://127.0.0.1:49152/mcp/", token: "a".repeat(32),
@@ -188,17 +213,38 @@ test("scope sources combine self, provisioned and user entries and version on pr
   provision(["kb1"]);
   writeSettings(paths, { knowloomMcpUrl: "", knowledgeSources: [{ sourceId: "mine", label: "Mine", url: "https://user.example.test/mcp" }] });
   credentials.putKnowledgeSourceToken("mine", "u".repeat(40));
-  const first = endpoints.resolveKnowLoomScopeSources(paths, credentials);
+  const hostEntitlements = () => readSharedProvisionsRoot(root).knowledge;
+  const first = endpoints.resolveKnowLoomScopeSources(paths, credentials, { entitlements: hostEntitlements });
   expect(first.self).toMatchObject({ url: "http://127.0.0.1:49152/mcp/", token: "a".repeat(32) });
   expect([...first.sources.keys()]).toEqual(["p:eng", "u:mine"]);
   expect(first.sources.get("p:eng")).toMatchObject({ kind: "provisioned", label: "Eng", token: "p".repeat(40), kbIds: ["kb1"] });
   expect(first.sources.get("u:mine")).toMatchObject({ kind: "user", token: "u".repeat(40), kbIds: null });
-  expect(endpoints.resolveKnowLoomScopeSources(paths, credentials).version).toBe(first.version);
+  expect(endpoints.resolveKnowLoomScopeSources(paths, credentials, { entitlements: hostEntitlements }).version).toBe(first.version);
   provision(["kb1"]);
-  const second = endpoints.resolveKnowLoomScopeSources(paths, credentials);
+  const second = endpoints.resolveKnowLoomScopeSources(paths, credentials, { entitlements: hostEntitlements });
   expect(second.version).not.toBe(first.version);
   expect(second.sources.get("p:eng")!.version).not.toBe(first.sources.get("p:eng")!.version);
   expect(second.sources.get("u:mine")!.version).toBe(first.sources.get("u:mine")!.version);
+});
+
+test("tenant provision cache never grants p sources without current host entitlements", () => {
+  const root = tenant(), paths = resolvePaths(root, {});
+  const cached = { knowledgeId: "platform", label: "Cached", url: "http://127.0.0.1:49153/mcp/", token: "old".repeat(20), kbIds: ["manual"] };
+  writeSharedProvisionsRoot(root, { schemaVersion: 1, revision: 1, providers: [], channels: [], knowledge: [cached] });
+  writeSettings(paths, { knowloomMcpUrl: "http://127.0.0.1:49152/mcp/", knowledgeSources: [{ sourceId: "mine", label: "Mine", url: "https://user.example.test/mcp" }] });
+  const credentials = CredentialStore.open(paths.credentialsFile);
+  credentials.putKnowledgeSourceToken("mine", "u".repeat(40));
+
+  const denied = endpoints.resolveKnowLoomScopeSources(paths, credentials);
+  expect(denied.self?.url).toBe("http://127.0.0.1:49152/mcp/");
+  expect([...denied.sources.keys()]).toEqual(["u:mine"]);
+  expect(denied.sources.has("p:platform")).toBe(false);
+
+  const current = { ...cached, label: "Current", url: "http://127.0.0.1:49154/mcp/", token: "new".repeat(20) };
+  const allowed = endpoints.resolveKnowLoomScopeSources(paths, credentials, { entitlements: () => [current] });
+  expect(allowed.sources.get("p:platform")).toMatchObject({ label: "Current", url: current.url, token: current.token, kbIds: ["manual"] });
+  expect(endpoints.resolveKnowLoomScopeSources(paths, credentials, { entitlements: () => [] }).sources.has("p:platform")).toBe(false);
+  expect(() => endpoints.resolveKnowLoomScopeSources(paths, credentials, { entitlements: () => { throw new Error("authority unavailable"); } })).toThrow("Knowledge connection unavailable");
 });
 
 test("scope sources: no tenant endpoint means no self source", () => {

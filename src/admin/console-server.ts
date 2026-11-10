@@ -120,7 +120,9 @@ import { createPersonalSharedMcp } from "../accounts/personal-tools/shared-mcp-l
 import { createPersonalSharedPlugins } from "../accounts/personal-tools/shared-plugin-layer.ts";
 import { handleKnowledgeAdminRequest, type KnowledgeCatalogLister } from "../knowledge/knowledge-admin-api.ts";
 import { KnowledgeProvisioner } from "../knowledge/knowledge-provisioner.ts";
+import { KnowledgeEntitlementAuthority } from "../knowledge/knowledge-entitlement-authority.ts";
 import { preparePersonalKnowledge } from "../knowledge/personal-knowledge.ts";
+import { attachTwinInstanceKnowledgeContext, createTwinInstanceKnowledgeReader } from "../accounts/personal-tools/digital-twin/knowledge-context-host.ts";
 import { createMcpHttpHandler } from "../mcp/servers-http.ts";
 import { CapabilityShares } from "../accounts/capability-shares.ts";
 import { KnowledgeOfferService, listOwnerKnowledge } from "../knowledge/knowledge-offers.ts";
@@ -141,8 +143,8 @@ import { createSkillLibraryHandler, isSkillLibraryPath, isSkillLibraryUploadRequ
 import { SharedMcpError } from "../mcp/shared-mcp.ts";
 import { createMcpMountHost, type McpMountHost, type McpScopeToolsResult } from "../mcp/mount-host.ts";
 import { handleKnowledgeSourcesRequest } from "../knowledge/knowledge-sources.ts";
-import { handleKnowledgeVisibleRequest, listVisibleKnowledge, queryVisibleKnowledge } from "../knowledge/knowledge-visible-api.ts";
-import { issueKnowLoomTenantToken, revokeKnowLoomTenantToken } from "../knowledge/supervise-client.ts";
+import { handleKnowledgeVisibleRequest, listVisibleKnowledge, queryVisibleKnowledge, type KnowledgeVisibleContext } from "../knowledge/knowledge-visible-api.ts";
+import { createKnowledgeProvisionIssuer, issueKnowLoomTenantToken, revokeKnowLoomTenantToken, type KnowledgeProvisionIssuer } from "../knowledge/supervise-client.ts";
 import { KnowLoomTenantReconciler } from "../knowledge/tenant-reconciler.ts";
 import { proxyAccountRequest } from "../accounts/gateway.ts";
 import { isManagedKnowledgePath, proxyManagedKnowledgeRequest } from "../knowledge/managed-control.ts";
@@ -605,6 +607,8 @@ export async function startAdminConsole(options: {
   publicOrigin?: string;
   accountWorker?: boolean;
   accountWorkers?: AccountWorkerPool;
+  /** Root knowledge issuer; tests may supply the same real issuer as their provisioner. */
+  knowledgeIssuer?: KnowledgeProvisionIssuer;
   /** Root only: overrides for the one-click knowledge base job service (DingTalk collector, tests). */
   kbCreate?: Partial<Omit<KbCreateOptions, "dataRoot">>;
   /** Explicit trusted host policy; Agent publication/access alone never grants personal actions. */
@@ -762,6 +766,9 @@ export async function startAdminConsole(options: {
     },
   });
   const knowledgeOffers = options.accountWorker === true ? null : new KnowledgeOfferService({ registry, listOwnKbs: owner => listOwnerKnowledge(options.paths, owner) });
+  const agentAssistant = options.agentAssistant === null ? null : options.agentAssistant ?? new RuntimeAgentAssistantPort({
+    completePrompt: async (input) => await (await ensureRuntime()).completePrompt(input),
+  });
   const admin = new AdminService({
     registry,
     workspaces,
@@ -814,11 +821,7 @@ export async function startAdminConsole(options: {
         run: async (input, runOptions) =>
           await (await ensureRuntime()).run(input, runOptions),
       }, agent => resolveAgentRuntimeModel(options.paths, agent, agent.modelId)),
-    ...(options.agentAssistant === null ? {} : {
-      agentAssistant: options.agentAssistant ?? new RuntimeAgentAssistantPort({
-        completePrompt: async (input) => await (await ensureRuntime()).completePrompt(input),
-      }),
-    }),
+    ...(agentAssistant === null ? {} : { agentAssistant }),
     ...(options.accountWorker === true ? {
       visibleKnowledge: async () => (await listVisibleKnowledge({ paths: options.paths, credentials })).kbs
         .map(kb => ({ ref: kb.ref, name: kb.name, label: kb.label, docs: kb.docs, queryable: kb.queryable })),
@@ -846,12 +849,64 @@ export async function startAdminConsole(options: {
   let pumpPending: Promise<void> | null = null;
   let workerReconcile: Promise<void> | null = null;
   const knowledge = options.accountWorker === true ? null : new KnowLoomTenantReconciler(options.paths, registry.accounts());
+  const knowledgeIssuer = options.knowledgeIssuer ?? createKnowledgeProvisionIssuer();
   const knowledgeProvisioner = options.accountWorker === true ? null : new KnowledgeProvisioner({
     paths: options.paths,
     registry,
-    issue: (accountId, principal, kbIds) => issueKnowLoomTenantToken(accountId, principal, kbIds),
-    revoke: (accountId, principal) => revokeKnowLoomTenantToken(accountId, principal),
+    issuer: knowledgeIssuer,
   });
+  const knowledgeAuthority = options.accountWorker === true || knowledgeProvisioner === null ? null : new KnowledgeEntitlementAuthority({
+    paths: options.paths,
+    registry,
+    issuer: knowledgeIssuer,
+    entitlements: accountId => knowledgeProvisioner.entitlements(accountId),
+  });
+  const visibleKnowledgeContextFor = (userId: string) => {
+    if (knowledgeAuthority === null) throw new Error("live knowledge authorization is unavailable");
+    const tenant = prepareAccountTenant(options.paths, userId).paths;
+    return {
+      paths: tenant,
+      credentials: CredentialStore.open(tenant.credentialsFile),
+      host: {
+        userId,
+        snapshot: () => knowledgeAuthority.snapshot(userId),
+      },
+    };
+  };
+  const accountAdminFor = async (userId: string) => {
+    if (knowledgeAuthority === null) throw new Error("live knowledge authorization is unavailable");
+    // Capture the complete authority before a knowledge-sensitive write. Only
+    // sanitized ids cross into AdminService; endpoints and bearer tokens stay
+    // inside the visible-knowledge host and never cross the worker boundary.
+    const snapshot = await knowledgeAuthority.snapshot(userId);
+    if (snapshot.status === "unavailable") throw new Error("live knowledge authorization is unavailable");
+    const tenant = prepareAccountTenant(options.paths, userId).paths;
+    const tenantRegistry = Registry.open(tenant.registryDb);
+    const tenantCredentials = CredentialStore.open(tenant.credentialsFile);
+    const scoped = new AdminService({
+      registry: tenantRegistry,
+      workspaces: new WorkspaceManager(tenant.workspacesDir),
+      credentials: tenantCredentials,
+      paths: tenant,
+      ownerAccountId: userId,
+      skillCatalogAccountWorker: true,
+      sharedSkillRoots: () => {
+        try { return readSettings(options.paths).skillRoots.filter(root => skillRootFailure(options.paths.root, root.path, { sharedRoot: true }) === null); }
+        catch { return []; }
+      },
+      runtimeConfig,
+      ...(agentAssistant === null ? {} : { agentAssistant }),
+      knowledgeEntitlements: () => snapshot.entitlements.map(entry => ({ knowledgeId: entry.knowledgeId, kbIds: [...entry.kbIds] })),
+      refreshKnowledgeEntitlements: async () => {
+        const current = await knowledgeAuthority.snapshot(userId);
+        if (current.status === "unavailable") throw new Error("live knowledge authorization is unavailable");
+        return current.entitlements.map(entry => ({ knowledgeId: entry.knowledgeId, kbIds: [...entry.kbIds] }));
+      },
+      visibleKnowledge: async () => (await listVisibleKnowledge(visibleKnowledgeContextFor(userId))).kbs
+        .map(kb => ({ ref: kb.ref, name: kb.name, label: kb.label, docs: kb.docs, queryable: kb.queryable })),
+    });
+    return { admin: scoped, registry: tenantRegistry, paths: tenant, close: () => tenantRegistry.close() };
+  };
   // K1: owner-lent KB read access (root only). Token issue/revoke reuse the provisioner's supervise client.
   const knowledgeShares = options.accountWorker === true ? null : new KnowledgeShareService({
     registry, paths: options.paths, credentials,
@@ -926,6 +981,7 @@ export async function startAdminConsole(options: {
     auth: null, personal: null, a2a: null, workers: null, worker: options.accountWorker === true,
     ...(options.accountWorker === true ? {} : { agentHasGroupGrant: (ownerAccountId: string, agentId: string) => registry.accounts().groupsGrantedAgent({ ownerAccountId, agentId }).length > 0 }),
     sources: { paths: options.paths, credentials },
+    ...(options.accountWorker === true ? {} : { visibleKnowledgeFor: visibleKnowledgeContextFor, accountAdminFor }),
     skillLibrary: createSkillLibraryHandler({
       ...(options.accountWorker === true
         ? { kind: "worker" as const, root: options.paths.root, accountId: basename(options.paths.root) }
@@ -1131,8 +1187,7 @@ export async function startAdminConsole(options: {
               // The sender's bound account must be the run's principal (input.userId); a run for any other account gets no platform channel.
               return bound?.userId === input.userId ? intake : null;
             },
-            entitlements: userId => knowledgeProvisioner?.entitlements(userId) ?? [],
-            ...(platformKnowledge === null ? {} : { platform: platformKnowledge }),
+            authority: knowledgeAuthority!,
           }),
           executor: {
           mode: options.executor?.mode ?? (process.env.VOXLOOM_EXECUTOR_MODE === "local" ? "local" : "isolated"),
@@ -1195,7 +1250,14 @@ export async function startAdminConsole(options: {
       for (const result of personalService.pluginBootstrapStatus()) {
         if (result.reason !== null) console.warn(`VoxLoom plugin ${result.pluginId}: ${result.reason}`);
       }
-      if (!rehearsal.enabled) twinHost = personalService.createTwinHost(resolver, options.paths, mcpMount, platformKnowledge === null ? [] : platformKbs.kbs.map(kb => ({ id: kb.kbId, name: kb.name })), { complete: async input => await (await ensureRuntime()).completePrompt(input) });
+      if (!rehearsal.enabled) {
+        twinHost = personalService.createTwinHost(resolver, options.paths, mcpMount, platformKnowledge === null ? [] : platformKbs.kbs.map(kb => ({ id: kb.kbId, name: kb.name })), { complete: async input => await (await ensureRuntime()).completePrompt(input) });
+        if (knowledgeProvisioner === null) throw new Error("live knowledge authorization is unavailable");
+        attachTwinInstanceKnowledgeContext(twinHost, createTwinInstanceKnowledgeReader({
+          platformPaths: options.paths,
+          authority: knowledgeAuthority!,
+        }));
+      }
       bindParentLinkRunEventsSink(personalService);
       accountContext.healthPersonal = { waitingForAccount: () => personalService!.waitingForAccount(), activeAuthProviders: (userId, at) => personalService!.activeAuthProviders(userId, at) };
       if (!rehearsal.enabled) {
@@ -1538,14 +1600,9 @@ export async function startAdminConsole(options: {
             } }),
             ...(principal.anonymous === true || principal.guest === true ? {} : { settingsPaths: prepareAccountTenant(options.paths, principal.userId).paths }),
             ...(principal.anonymous === true || principal.guest === true ? {} : { models: () => listTenantModels(options.paths, principal.userId), knowledge: {
-              list: async (userId: string) => {
-                const tenant = prepareAccountTenant(options.paths, userId).paths;
-                return await listVisibleKnowledge({ paths: tenant, credentials: CredentialStore.open(tenant.credentialsFile) });
-              },
-              query: async (userId: string, ref: string, question: string) => {
-                const tenant = prepareAccountTenant(options.paths, userId).paths;
-                return await queryVisibleKnowledge({ paths: tenant, credentials: CredentialStore.open(tenant.credentialsFile) }, ref, question);
-              },
+              list: async (userId: string) => await listVisibleKnowledge(visibleKnowledgeContextFor(userId)),
+              query: async (userId: string, ref: string, question: string) =>
+                await queryVisibleKnowledge(visibleKnowledgeContextFor(userId), ref, question),
             }, ownedAgents: () => {
               const file = tenantRegistryFile(options.paths, principal.userId);
               if (file === null) return [];
@@ -1894,6 +1951,10 @@ interface ConsoleAccountContext {
   knowledge?: { provisioner: KnowledgeProvisioner; reconcile: () => void; listKbs?: KnowledgeCatalogLister } | null;
   /** Account-worker only: the user's own KB MCP sources (settings + credential store). */
   sources?: { paths: VoxLoomPaths; credentials: CredentialStore };
+  /** Root only: binds a personal visible-catalog request to its authenticated account and live provisions. */
+  visibleKnowledgeFor?: (userId: string) => KnowledgeVisibleContext;
+  /** Root only: executes knowledge-sensitive Agent edits with live authority and the tenant Registry. */
+  accountAdminFor?: (userId: string) => Promise<{ admin: AdminService; registry: Registry; paths: VoxLoomPaths; close(): void }>;
   /** `/api/admin/v1/mcp/*` for this process's own settings: the platform's on the root console, the user's in a worker. */
   mcp?: (request: Request) => Promise<Response | null>;
   /** `/api/admin/v1/skill-library*`: any owner on the root console (operator), only the account's own library in a worker. */
@@ -2020,6 +2081,12 @@ function publicErrorMessage(error: unknown): string {
   return message;
 }
 
+function knowledgeSensitiveAgentRoute(path: string, method: string): boolean {
+  if (method === "POST" && path === "/api/admin/v1/agents") return true;
+  if (method === "PATCH" && /^\/api\/admin\/v1\/agents\/[^/]+$/u.test(path)) return true;
+  return method === "POST" && /^\/api\/admin\/v1\/agents\/[^/]+\/(?:assistant\/(?:apply|message)|owner-apply|self-apply|restore|skills\/apply)$/u.test(path);
+}
+
 async function handleRequest(
   request: Request,
   admin: AdminService,
@@ -2091,6 +2158,42 @@ async function handleRequest(
       if ((isOpsAdminPath(url.pathname) || isSkillLibraryPath(url.pathname)) && request.method !== "GET" && request.method !== "HEAD" &&
           accounts.auth.user(request) !== null && !originAllowed(request, origin, loopback)) {
         return jsonResponse(403, { code: "origin_rejected", message: "Request origin was rejected." });
+      }
+      const accountUser = accounts.auth.user(request);
+      if (request.method === "GET" && url.pathname === "/api/admin/v1/knowledge/visible" && accountUser !== null
+        && accounts.visibleKnowledgeFor !== undefined && request.headers.get("x-voxloom-account-id") === accountUser.userId) {
+        const visible = await handleKnowledgeVisibleRequest(request, accounts.visibleKnowledgeFor(accountUser.userId));
+        if (visible !== null) {
+          if (accounts.auth.user(request)?.userId !== accountUser.userId) {
+            return jsonResponse(401, { code: "unauthorized", message: "Sign in to continue." });
+          }
+          return visible;
+        }
+      }
+      if (accountUser !== null && accounts.accountAdminFor !== undefined && knowledgeSensitiveAgentRoute(url.pathname, request.method)) {
+        if (request.headers.get("x-voxloom-account-id") !== accountUser.userId) {
+          return jsonResponse(409, { code: "account_changed", message: "The active account changed. Reload before continuing." });
+        }
+        let scoped: Awaited<ReturnType<NonNullable<ConsoleAccountContext["accountAdminFor"]>>> | null = null;
+        try {
+          scoped = await accounts.accountAdminFor(accountUser.userId);
+          const headers = new Headers(request.headers);
+          headers.set("authorization", `Bearer ${token}`);
+          const scopedRequest = new Request(request, { headers });
+          const scopedAccounts: ConsoleAccountContext = { auth: null, personal: null, a2a: null, workers: null, worker: true };
+          const response = await handleRequest(
+            scopedRequest, scoped.admin, scoped.registry, token, origin, loopback,
+            scopedAccounts, scoped.paths.root, scoped.paths.root,
+          );
+          if (accounts.auth.user(request)?.userId !== accountUser.userId) {
+            return jsonResponse(401, { code: "unauthorized", message: "Sign in to continue." });
+          }
+          return response;
+        } catch {
+          return jsonResponse(503, { code: "knowledge_authority_unavailable", message: "Live knowledge authorization is unavailable." });
+        } finally {
+          scoped?.close();
+        }
       }
       return await proxyAccountRequest(request, { auth: accounts.auth, workers: accounts.workers, kind: "console", agentHasGroupGrant: accounts.agentHasGroupGrant });
     }
@@ -2428,6 +2531,7 @@ async function routeRequest(
     const created = agentCreateSchema.parse(fields) as AgentCreateInput;
     const ack = mcpAckRequired([], created.mcpServers, z.array(z.string().max(500)).max(200).optional().parse(acknowledged));
     if (ack !== null) return ack;
+    await admin.refreshKnowledgeEntitlements();
     return jsonResponse(201, { ...admin.agentView(admin.createAgent(created)), modelSource: model.modelSource,
       ...(model.modelSource === "platform_default" ? { effectiveModelId: model.effectiveModelId } : {}) });
   }
@@ -2541,6 +2645,7 @@ async function routeRequest(
     if (patch.limits !== undefined && rawLimits !== null && typeof rawLimits === "object") {
       patch.limits = Object.fromEntries(Object.entries(patch.limits).filter(([name]) => name in rawLimits)) as AgentCreateInput["limits"];
     }
+    await admin.refreshKnowledgeEntitlements();
     const result = admin.applyAgentAssistantPatch({
       agentId: decodeURIComponent(agentAssistantApply[1]!),
       expectedRevision: body.expectedRevision,
@@ -2565,6 +2670,7 @@ async function routeRequest(
       .filter(([, value]) => value !== undefined)) as Partial<AgentCreateInput>;
     const agentId = decodeURIComponent(agentOwnerApply[1]!);
     if (body.dryRun) return jsonResponse(200, { ...admin.previewAgentPatch(agentId, body.expectedRevision, patch), dryRun: true });
+    await admin.refreshKnowledgeEntitlements();
     const result = admin.updateAgentConfirmed({
       agentId, expectedRevision: body.expectedRevision, patch, acknowledged: body.acknowledged,
     });
@@ -2580,6 +2686,7 @@ async function routeRequest(
       .filter(([, value]) => value !== undefined)) as Partial<AgentCreateInput>;
     const agentId = decodeURIComponent(agentSelfApply[1]!);
     if (body.dryRun) return jsonResponse(200, { ...admin.previewAgentPatch(agentId, body.expectedRevision, patch), dryRun: true });
+    await admin.refreshKnowledgeEntitlements();
     const result = admin.applyAgentAssistantPatch({
       agentId, expectedRevision: body.expectedRevision, patch, acknowledged: body.acknowledged, source: "self", actor: body.actor,
     });
@@ -2593,6 +2700,7 @@ async function routeRequest(
   const agentRestore = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)\/restore$/u);
   if (agentRestore !== null && request.method === "POST") {
     const body = agentRestoreSchema.parse(await requestBody(request));
+    await admin.refreshKnowledgeEntitlements();
     const result = admin.restoreAgentRevision({ agentId: decodeURIComponent(agentRestore[1]!), ...body });
     return jsonResponse(200, { agent: admin.agentView(result.agent), items: result.items, skipped: result.skipped });
   }
@@ -2605,6 +2713,7 @@ async function routeRequest(
     ) as Partial<AgentCreateInput>;
     const ack = mcpAckRequired(admin.agent(decodeURIComponent(agentMatch[1]!)).mcpServers, patch.mcpServers, acknowledged);
     if (ack !== null) return ack;
+    await admin.refreshKnowledgeEntitlements();
     return jsonResponse(200, admin.agentView(admin.updateAgent(
       decodeURIComponent(agentMatch[1]!),
       expectedRevision,

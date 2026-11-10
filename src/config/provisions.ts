@@ -15,6 +15,11 @@ import { z } from "zod";
 import { llmGateway } from "@aerie/agent-core";
 
 import type { VoxLoomPaths } from "./paths.ts";
+import {
+  decodeKnowledgeProvisionSource,
+  knowledgeProvisionSourceSchema,
+  type KnowledgeProvisionSource,
+} from "../knowledge/knowledge-provision-source.ts";
 
 export const PROVISIONS_FILE = "provisions.json";
 export const PROVISIONS_STATE_FILE = "provisions-state.json";
@@ -84,17 +89,29 @@ const knowledgeIdSchema = z.string().regex(/^[a-z0-9][a-z0-9-]{0,63}$/u);
 const kbIdSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,255}$/u);
 const uniqueStrings = (values: readonly string[]) => new Set(values).size === values.length;
 
-// Root-only: which tenant hosts the KBs and which platform user groups may see
-// them. Only the {accountId} source form exists; external URLs are deferred.
-const knowledgeProvisionSchema = z
-  .object({
-    knowledgeId: knowledgeIdSchema,
-    label: z.string().trim().min(1).max(200),
-    source: z.object({ accountId: z.string().uuid() }).strict(),
-    kbIds: z.array(kbIdSchema).min(1).max(64).refine(uniqueStrings, "kbIds must be unique"),
-    groupIds: z.array(z.string().min(1).max(128)).max(64).refine(uniqueStrings, "groupIds must be unique"),
-  })
-  .strict();
+// Root-only: the platform registry or a tenant hosts the KBs, and platform
+// groups control distribution. Legacy disk sources are upgraded at the boundary.
+const knowledgeProvisionFields = {
+  knowledgeId: knowledgeIdSchema,
+  label: z.string().trim().min(1).max(200),
+  kbIds: z.array(kbIdSchema).min(1).max(64).refine(uniqueStrings, "kbIds must be unique"),
+  groupIds: z.array(z.string().min(1).max(128)).max(64).refine(uniqueStrings, "groupIds must be unique"),
+};
+const knowledgeProvisionSchema = z.object({
+  ...knowledgeProvisionFields,
+  source: knowledgeProvisionSourceSchema,
+}).strict();
+const compatibleKnowledgeProvisionSchema = z.object({
+  ...knowledgeProvisionFields,
+  source: z.unknown().transform((value, context) => {
+    try {
+      return decodeKnowledgeProvisionSource(value);
+    } catch {
+      context.addIssue({ code: z.ZodIssueCode.custom, message: "Invalid knowledge provision source" });
+      return z.NEVER;
+    }
+  }),
+}).strict();
 
 // Per-account view: carries the account-scoped KnowLoom token. Never present in
 // the root file or in any DTO.
@@ -118,6 +135,10 @@ const provisionsSchema = z
     defaultModel: defaultModelSchema.nullable().default(null),
   })
   .strict();
+
+const compatibleProvisionsSchema = provisionsSchema.extend({
+  knowledge: z.array(compatibleKnowledgeProvisionSchema).max(64).default([]),
+});
 
 const sharedProvisionsSchema = z
   .object({
@@ -146,6 +167,9 @@ export interface ProviderProvisionInput {
   sharedModels?: readonly string[];
 }
 export type KnowledgeProvision = z.output<typeof knowledgeProvisionSchema>;
+export type KnowledgeProvisionInput = Omit<KnowledgeProvision, "source"> & {
+  source: KnowledgeProvisionSource | { accountId: string };
+};
 export type SharedKnowledgeProvision = z.output<typeof sharedKnowledgeProvisionSchema>;
 export type ChannelProvision = z.output<typeof channelProvisionSchema>;
 export type VoxLoomProvisions = z.output<typeof provisionsSchema>;
@@ -187,13 +211,23 @@ export interface ChannelProvisionDTO {
   clientSecretConfigured: boolean;
 }
 
+export interface KnowledgeDistributionDTO {
+  authorizedAccounts: number;
+  activeAccounts: number;
+  pendingIssueAccounts: number;
+  pendingRevokeCount: number;
+  blockedReason?: string;
+}
+
 export interface KnowledgeProvisionDTO {
   knowledgeId: string;
   label: string;
-  sourceAccountId: string;
+  source: KnowledgeProvisionSource;
   kbIds: string[];
   groupIds: string[];
   distributedAccounts: number;
+  /** Present on lifecycle-aware admin responses; omitted by legacy presenters. */
+  distribution?: KnowledgeDistributionDTO;
 }
 
 export interface ProvisionsDTO {
@@ -242,7 +276,7 @@ export function readProvisionsRoot(root: string): VoxLoomProvisions {
   } catch {
     return invalid();
   }
-  const parsed = provisionsSchema.safeParse(payload);
+  const parsed = compatibleProvisionsSchema.safeParse(payload);
   if (!parsed.success) return invalid();
   return parsed.data;
 }
@@ -265,8 +299,9 @@ export function readSharedProvisionsRoot(root: string): SharedVoxLoomProvisions 
   return parsed.data;
 }
 
-/** Write input keeps the new field optional so existing callers and stored fixtures stay valid. */
-export type ProvisionsWriteInput = Omit<WithOptionalKnowledge<VoxLoomProvisions>, "defaultModel"> & {
+/** Existing internal fixtures may use the old source; persisted output is always canonical. */
+export type ProvisionsWriteInput = Omit<VoxLoomProvisions, "knowledge" | "defaultModel"> & {
+  knowledge?: KnowledgeProvisionInput[];
   defaultModel?: DefaultModelProvision | null;
 };
 export type SharedProvisionsWriteInput = Omit<WithOptionalKnowledge<SharedVoxLoomProvisions>, "defaultModel"> & {
@@ -274,7 +309,7 @@ export type SharedProvisionsWriteInput = Omit<WithOptionalKnowledge<SharedVoxLoo
 };
 
 export function writeProvisionsRoot(root: string, payload: ProvisionsWriteInput): VoxLoomProvisions {
-  const validated = provisionsSchema.parse(payload);
+  const validated = compatibleProvisionsSchema.parse(payload);
   const path = join(root, PROVISIONS_FILE);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const temporary = `${path}.${randomUUID().replaceAll("-", "")}.tmp`;
@@ -612,7 +647,7 @@ export function writeProvisionsStateRoot(root: string, state: ProvisionsState): 
 
 export function presentProvisions(
   payload: VoxLoomProvisions,
-  distributedAccounts: (knowledgeId: string) => number = () => 0,
+  distributionFor: (knowledgeId: string) => number | KnowledgeDistributionDTO = () => 0,
 ): ProvisionsDTO {
   return {
     revision: payload.revision,
@@ -632,14 +667,26 @@ export function presentProvisions(
       robotCode: channel.robotCode,
       clientSecretConfigured: channel.clientSecret !== "",
     })),
-    knowledge: payload.knowledge.map((entry) => ({
-      knowledgeId: entry.knowledgeId,
-      label: entry.label,
-      sourceAccountId: entry.source.accountId,
-      kbIds: [...entry.kbIds],
-      groupIds: [...entry.groupIds],
-      distributedAccounts: distributedAccounts(entry.knowledgeId),
-    })),
+    knowledge: payload.knowledge.map((entry) => {
+      const distribution = distributionFor(entry.knowledgeId);
+      return {
+        knowledgeId: entry.knowledgeId,
+        label: entry.label,
+        source: entry.source.kind === "platform"
+          ? { kind: "platform" }
+          : { kind: "account", accountId: entry.source.accountId },
+        kbIds: [...entry.kbIds],
+        groupIds: [...entry.groupIds],
+        distributedAccounts: typeof distribution === "number" ? distribution : distribution.activeAccounts,
+        ...(typeof distribution === "number" ? {} : { distribution: {
+          authorizedAccounts: distribution.authorizedAccounts,
+          activeAccounts: distribution.activeAccounts,
+          pendingIssueAccounts: distribution.pendingIssueAccounts,
+          pendingRevokeCount: distribution.pendingRevokeCount,
+          ...(distribution.blockedReason === undefined ? {} : { blockedReason: distribution.blockedReason }),
+        } }),
+      };
+    }),
     defaultModel: payload.defaultModel === null ? null : { ...payload.defaultModel },
   };
 }
@@ -748,9 +795,9 @@ export function withoutChannelProvision(
 
 export function withKnowledgeProvision(
   payload: VoxLoomProvisions,
-  entry: KnowledgeProvision,
+  entry: KnowledgeProvisionInput,
 ): VoxLoomProvisions {
-  const validated = knowledgeProvisionSchema.parse(entry);
+  const validated = compatibleKnowledgeProvisionSchema.parse(entry);
   const knowledge = payload.knowledge.filter((item) => item.knowledgeId !== validated.knowledgeId);
   return provisionsSchema.parse({
     ...payload,

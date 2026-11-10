@@ -1,13 +1,15 @@
 import {normalizeTwinShareScope} from './share-scope.ts';
+import {normalizeTwinKnowledgeSelection} from './knowledge-selection.ts';
 import type {Database} from 'bun:sqlite';
 import {randomUUID} from 'node:crypto';
 import {normalizeTwinAliases} from './aliases.ts';
-import type {TwinIdentity,TwinGroup,TwinCandidate,TwinCandidateInput,TwinShareScope,TwinShareSelection} from './model.ts';
+import type {TwinIdentity,TwinGroup,TwinCandidate,TwinCandidateInput,TwinShareScope,TwinShareSelection,TwinKnowledgeSelection} from './model.ts';
 import {fail, integer, text} from '../control-validation.ts';
 
-export interface TwinInstance {id:string;ownerAccountId:string;name:string;agentId:string;identity:TwinIdentity;enabled:boolean;revision:number;defaultAliases:string[];archivedAt:number|null;additionalInstructions:string}
-type Row={id:string;owner:string;name:string;agent_id:string;identity_json:string;enabled:number;revision:number;default_aliases_json:string;archived_at:number|null};
-const view=(r:Row,additionalInstructions=""):TwinInstance=>({id:r.id,ownerAccountId:r.owner,name:r.name,agentId:r.agent_id,identity:JSON.parse(r.identity_json),enabled:!!r.enabled,revision:r.revision,defaultAliases:JSON.parse(r.default_aliases_json),archivedAt:r.archived_at,additionalInstructions});
+export interface TwinInstance {id:string;ownerAccountId:string;name:string;agentId:string;identity:TwinIdentity;enabled:boolean;revision:number;defaultAliases:string[];archivedAt:number|null;additionalInstructions:string;knowledge:TwinKnowledgeSelection}
+type Row={id:string;owner:string;name:string;agent_id:string;identity_json:string;enabled:number;revision:number;default_aliases_json:string;archived_at:number|null;knowledge_json?:string};
+const view=(r:Row,additionalInstructions=""):TwinInstance=>({id:r.id,ownerAccountId:r.owner,name:r.name,agentId:r.agent_id,identity:JSON.parse(r.identity_json),enabled:!!r.enabled,revision:r.revision,defaultAliases:JSON.parse(r.default_aliases_json),archivedAt:r.archived_at,additionalInstructions,knowledge:normalizeTwinKnowledgeSelection(r.knowledge_json===undefined?undefined:JSON.parse(r.knowledge_json))});
+function hasKnowledge(db:Database):boolean {return db.query<{name:string},[]>('PRAGMA table_info(twin_instances)').all().some(column=>column.name==='knowledge_json');}
 function aliases(value:unknown):string[] {return normalizeTwinAliases(value);}
 export type TwinInstanceGroup = TwinGroup & {twinId:string;aliasOverride:string[]|null;defaultReceiver:boolean;instructions:string};
 type BindingRow={id:string;twin_id:string;identity_json:string;conversation_id:string;name:string;enabled:number;reply_mode:'approval'|'automatic';host_execution_authorized:number;self_trigger_enabled:number;trigger_aliases_json:string;alias_override_json:string|null;default_receiver:number;scope_json:string;revision:number;monitor_enabled?:number;monitor_action?:'owner'|'group'|'prompt'};
@@ -33,7 +35,7 @@ export class TwinInstances {
  create(owner:string,input:{name:string;agentId:string;identity:TwinIdentity;defaultAliases:string[];additionalInstructions?:string}):TwinInstance {
   this.owner(owner);text(input.name);text(input.agentId);if(!input.identity || Object.keys(input.identity).sort().join(',')!=='generation,organizationId,ownerAccountId,subjectId' || input.identity.ownerAccountId!==owner)fail('INVALID_INPUT');text(input.identity.organizationId);text(input.identity.subjectId);integer(input.identity.generation,1);const names=aliases(input.defaultAliases),id=randomUUID(),additional=input.additionalInstructions??'';
   if(typeof additional!=='string' || additional.length>4000)fail('INVALID_INPUT');
-  return this.db.transaction(()=>{if(this.db.query<{n:number},[string]>('SELECT count(*) AS n FROM twin_instances WHERE owner=?').get(owner)!.n>=500)fail('CONFLICT');this.db.query('INSERT INTO twin_instances VALUES(?,?,?,?,?,0,1,?,NULL)').run(id,owner,input.name,input.agentId,JSON.stringify({ownerAccountId:owner,organizationId:input.identity.organizationId,subjectId:input.identity.subjectId,generation:input.identity.generation}),JSON.stringify(names));if(additional!=='')this.writeInstanceInstructions(id,additional,Date.now());return this.get(owner,id)!;}).immediate();
+  return this.db.transaction(()=>{if(this.db.query<{n:number},[string]>('SELECT count(*) AS n FROM twin_instances WHERE owner=?').get(owner)!.n>=500)fail('CONFLICT');const ident=JSON.stringify({ownerAccountId:owner,organizationId:input.identity.organizationId,subjectId:input.identity.subjectId,generation:input.identity.generation}),storedAliases=JSON.stringify(names);if(hasKnowledge(this.db))this.db.query('INSERT INTO twin_instances(id,owner,name,agent_id,identity_json,enabled,revision,default_aliases_json,archived_at,knowledge_json) VALUES(?,?,?,?,?,0,1,?,NULL,?)').run(id,owner,input.name,input.agentId,ident,storedAliases,'{"mode":"inherit"}');else this.db.query('INSERT INTO twin_instances(id,owner,name,agent_id,identity_json,enabled,revision,default_aliases_json,archived_at) VALUES(?,?,?,?,?,0,1,?,NULL)').run(id,owner,input.name,input.agentId,ident,storedAliases);if(additional!=='')this.writeInstanceInstructions(id,additional,Date.now());return this.get(owner,id)!;}).immediate();
  }
  listGroups(owner:string,twinId:string):TwinInstanceGroup[] {
   const instance=this.get(owner,twinId);if(!instance)fail('NOT_FOUND');const prompts=new Map<string,string>(this.db.query<{group_id:string;instructions:string},[string,string]>('SELECT group_id,instructions FROM twin_group_instructions WHERE group_id IN (SELECT id FROM twin_groups WHERE owner=? AND twin_id=?)').all(owner,twinId).map(row=>[row.group_id,row.instructions]));return this.db.query<BindingRow,[string,string]>('SELECT * FROM twin_groups WHERE owner=? AND twin_id=? ORDER BY id').all(owner,twinId).map(row=>bindingView(row,instance,prompts.get(row.id)??''));
@@ -53,11 +55,13 @@ export class TwinInstances {
    if(this.db.query<{n:number},[string]>('SELECT count(*) AS n FROM twin_groups WHERE twin_id=?').get(twinId)!.n>500)fail('twin_group_limit');return result;
   }).immediate();
  }
- update(owner:string,id:string,expectedRevision:number,patch:{name?:string;agentId?:string;enabled?:boolean;defaultAliases?:string[];additionalInstructions?:string}):TwinInstance {
+ update(owner:string,id:string,expectedRevision:number,patch:{name?:string;agentId?:string;enabled?:boolean;defaultAliases?:string[];additionalInstructions?:string;knowledge?:TwinKnowledgeSelection}):TwinInstance {
   this.owner(owner);integer(expectedRevision,1);
-  if(!patch || typeof patch!=='object' || Object.keys(patch).some(k=>!['name','agentId','enabled','defaultAliases','additionalInstructions'].includes(k)) || (Object.hasOwn(patch,'enabled') && typeof patch.enabled!=='boolean') || (patch.additionalInstructions!==undefined && (typeof patch.additionalInstructions!=='string'||patch.additionalInstructions.length>4000))) fail('INVALID_INPUT');
+  if(!patch || typeof patch!=='object' || Object.keys(patch).some(k=>!['name','agentId','enabled','defaultAliases','additionalInstructions','knowledge'].includes(k)) || (Object.hasOwn(patch,'enabled') && typeof patch.enabled!=='boolean') || (patch.additionalInstructions!==undefined && (typeof patch.additionalInstructions!=='string'||patch.additionalInstructions.length>4000))) fail('INVALID_INPUT');
+  const selection=patch.knowledge===undefined?undefined:normalizeTwinKnowledgeSelection(patch.knowledge);
+  if(selection!==undefined&&!hasKnowledge(this.db))fail('UNAVAILABLE');
   return this.db.transaction(()=>{const old=this.get(owner,id);if(!old||old.archivedAt!==null||old.revision!==expectedRevision)fail('CONFLICT');
-   if(patch.name!==undefined)text(patch.name);if(patch.agentId!==undefined)text(patch.agentId);const names=patch.defaultAliases===undefined?old.defaultAliases:aliases(patch.defaultAliases);
+   if(patch.name!==undefined)text(patch.name);if(patch.agentId!==undefined)text(patch.agentId);const names=patch.defaultAliases===undefined?old.defaultAliases:aliases(patch.defaultAliases),knowledge=selection??old.knowledge;
    if(patch.enabled===true&&!old.enabled) {
     const account=this.db.query<{state:string;generation:number;identity_json:string|null},[string]>("SELECT state,generation,identity_json FROM personal_accounts WHERE user_id=? AND provider='dws'").get(owner);let principal:{organizationId?:string;subjectId?:string}|null=null;try{principal=account?.identity_json?JSON.parse(account.identity_json):null;}catch{}
     if(account?.state!=='connected'||account.generation!==old.identity.generation||principal?.organizationId!==old.identity.organizationId||principal?.subjectId!==old.identity.subjectId||this.authorizeEnable(old)!==true)fail('CONFLICT');
@@ -70,7 +74,12 @@ export class TwinInstances {
      for(const peer of peers) if(normalizeTwinAliases(JSON.parse(peer.alias_override_json ?? peer.default_aliases_json)).some(alias=>names.includes(alias))) fail('CONFLICT');
     }
    }
-   this.db.query('UPDATE twin_instances SET name=?,agent_id=?,enabled=?,revision=revision+1,default_aliases_json=? WHERE owner=? AND id=?').run(patch.name??old.name,patch.agentId??old.agentId,Number(patch.enabled??old.enabled),JSON.stringify(names),owner,id);
+   const name=patch.name??old.name,agentId=patch.agentId??old.agentId,enabled=patch.enabled??old.enabled;
+   if(Object.keys(patch).length===1&&patch.knowledge!==undefined&&JSON.stringify(knowledge)===JSON.stringify(old.knowledge))return old;
+   const result=hasKnowledge(this.db)
+    ?this.db.query('UPDATE twin_instances SET name=?,agent_id=?,enabled=?,revision=revision+1,default_aliases_json=?,knowledge_json=? WHERE owner=? AND id=? AND revision=?').run(name,agentId,Number(enabled),JSON.stringify(names),JSON.stringify(knowledge),owner,id,expectedRevision)
+    :this.db.query('UPDATE twin_instances SET name=?,agent_id=?,enabled=?,revision=revision+1,default_aliases_json=? WHERE owner=? AND id=? AND revision=?').run(name,agentId,Number(enabled),JSON.stringify(names),owner,id,expectedRevision);
+   if(result.changes!==1)fail('CONFLICT');
    if(patch.additionalInstructions!==undefined)this.writeInstanceInstructions(id,patch.additionalInstructions,Date.now());
    if(patch.defaultAliases!==undefined && JSON.stringify(names)!==JSON.stringify(old.defaultAliases)) this.db.query('UPDATE twin_groups SET trigger_aliases_json=?,revision=revision+1 WHERE owner=? AND twin_id=? AND alias_override_json IS NULL').run(JSON.stringify(names),owner,id);
    try{this.rebuildReservations(owner);}catch(error){if(error instanceof Error && /UNIQUE constraint failed/.test(error.message))fail('CONFLICT');throw error;}

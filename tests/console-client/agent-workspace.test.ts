@@ -116,7 +116,7 @@ test("the operator list keeps 删除 for a stopped Agent and the 平台 Agent ti
 const kbListing = { kbs: [
   { ref: "kb_alpha", source: "self", sourceId: "self", label: "本账号", kbId: "kb_alpha", name: "产品文档", queryable: true, docs: 4 },
   { ref: "kb_beta", source: "self", sourceId: "self", label: "本账号", kbId: "kb_beta", name: "运维手册", queryable: true, docs: 2 },
-] };
+], sources: [{ sourceId: "self", kind: "self", label: "本账号", available: true }] };
 const TEMPLATE = "只根据已绑定的知识库回答；知识库里没有的内容请直接说明没有，不要猜测，也不要使用外部信息。";
 
 test("the create drawer offers 通用 / 知识库问答; the latter shows the KB selection first, pre-fills the instructions and creates an ordinary Agent bound to the bases", async () => {
@@ -146,6 +146,42 @@ test("the create drawer offers 通用 / 知识库问答; the latter shows the KB
   const post = h.calls.find(call => call.init.method === "POST" && call.path.endsWith("/agents"))!;
   expect(post.body).toMatchObject({ displayName: "文档问答", readOnly: false, knowloomKbs: ["kb_alpha"], instructions: TEMPLATE + " 回答用中文。" });
   expect(post.body.workspaceDirectories.some((entry: any) => entry.access === "read_write")).toBe(true);
+  logout(h);
+});
+
+test("create drawer catalog failure offers a real refresh, never a raw ref editor, before a confirmed create", async () => {
+  let down = true;
+  const h = await list({ transport: path => path.endsWith("/knowledge/visible")
+    ? down ? Promise.resolve(Response.json({ error: "down" }, { status: 503 })) : Promise.resolve(Response.json(kbListing))
+    : undefined });
+  h.button("创建 Agent").click(); await tick();
+  h.input("create-preset", "kb", "change"); await tick(); await tick();
+  expect(h.root.ownerDocument.body.textContent).toContain("知识库列表读取失败");
+  expect(h.root.ownerDocument.body.querySelector("#create-knowloomKbs")).toBeNull();
+  expect(h.root.ownerDocument.body.querySelector("#kb-picker-manual")).toBeNull();
+  h.input("create-displayName", "文档问答"); h.input("create-modelId", "fake-model", "change");
+  h.button("刷新知识库").click(); await tick(); await tick();
+  expect(h.calls.filter(call => call.path.endsWith("/agents") && call.init.method === "POST")).toHaveLength(0);
+  down = false; h.button("刷新知识库").click(); await tick(); await tick();
+  const box = h.root.ownerDocument.body.querySelectorAll("input").find((node: any) => node.name === "kb-ref" && node.value === "kb_alpha")!;
+  box.checked = true; box.dispatch("change");
+  h.root.ownerDocument.body.querySelectorAll("button").filter((node: any) => node.textContent === "创建 Agent").at(-1)!.click(); await tick(); await tick();
+  const post = h.calls.find(call => call.path.endsWith("/agents") && call.init.method === "POST")!;
+  expect(post.body.knowloomKbs).toEqual(["kb_alpha"]);
+  expect(post.body).not.toHaveProperty("knowledgeConfirmation");
+  logout(h);
+});
+
+test("operator create keeps its independent legacy catalog fallback without personal confirmation metadata", async () => {
+  const h = await list({ operator: true, transport: path => path.endsWith("/knowledge/visible") ? Promise.resolve(Response.json({ error: "down" }, { status: 503 })) : undefined });
+  h.button("创建 Agent").click(); await tick();
+  h.input("create-preset", "kb", "change"); await tick(); await tick();
+  h.input("create-knowloomKbs", "operator-kb");
+  h.input("create-displayName", "Operator docs"); h.input("create-modelId", "fake-model", "change");
+  h.root.ownerDocument.body.querySelectorAll("button").filter((node: any) => node.textContent === "创建 Agent").at(-1)!.click(); await tick(); await tick();
+  const post = h.calls.find(call => call.path.endsWith("/agents") && call.init.method === "POST")!;
+  expect(post.body.knowloomKbs).toEqual(["operator-kb"]);
+  expect(post.body).not.toHaveProperty("knowledgeConfirmation");
   logout(h);
 });
 

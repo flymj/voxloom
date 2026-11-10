@@ -40,3 +40,22 @@ test('an unresolved routine uses its stable schedule source, not the global pers
    expect(scope({scheduleId:'plan-two',contextSource:source})).not.toEqual(first);
    expect(first).not.toEqual(scope());
  });
+
+test('digital twin snapshots partition workspaces without changing legacy identity', () => {
+  const digitalTwin = {
+    version: 2 as const, twinId: 'twin-a', identity: { ownerAccountId: 'owner', organizationId: 'org', subjectId: 'subject', generation: 1 },
+    configRevision: 1, groupId: 'group', groupRevision: 1, replyMode: 'approval' as const, agentId: 'agent', scopeFingerprint: 'group-scope',
+  };
+  const twinSource = { provider: 'digital_twin' as const, connectionScope: 'twin', conversationId: 'room', messageId: 'm1', digitalTwin };
+  const legacy = scope({ source: twinSource, installation: null });
+  expect(scope({ source: { ...twinSource, messageId: 'm2' }, installation: null })).toEqual(legacy);
+  const snapshot = (fingerprint: string) => ({
+    version: 1 as const, selectionMode: 'inherit' as const, selectedRefs: ['kb_a'], effectiveRefs: ['kb_a'],
+    sourceVersions: { self: 'a'.repeat(64) }, fingerprint,
+  });
+  const first = scope({ source: { ...twinSource, digitalTwin: { ...digitalTwin, knowledge: snapshot('b'.repeat(64)) } }, installation: null });
+  expect(first).not.toEqual(legacy);
+  expect(scope({ source: { ...twinSource, digitalTwin: { ...digitalTwin, twinId: 'twin-b', knowledge: snapshot('b'.repeat(64)) } }, installation: null })).not.toEqual(first);
+  expect(scope({ source: { ...twinSource, digitalTwin: { ...digitalTwin, knowledge: snapshot('c'.repeat(64)) } }, installation: null })).not.toEqual(first);
+  expect(scope({ source: { ...twinSource, messageId: 'm2', digitalTwin: { ...digitalTwin, knowledge: snapshot('b'.repeat(64)) } }, installation: null })).toEqual(first);
+});

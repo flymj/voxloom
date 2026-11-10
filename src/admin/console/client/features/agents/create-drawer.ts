@@ -1,8 +1,8 @@
 import { button, check, el, field, input, note, select } from "../../ui/dom.ts";
 import { describeError, drawer, errorBar } from "../../ui/index.ts";
-import { createKbPicker, parseVisibleKbs, type KbPicker } from "../../ui/kb-picker.ts";
+import { createKbPicker, mergeVisibleCatalog, parseOperatorInstallationVisibleKbs, parseVisibleCatalog, staleVisibleCatalog, type KbPicker, type VisibleCatalog } from "../../ui/kb-picker.ts";
 import { servicePortrait } from "./service-profile.ts";
-import { emptyAgentDraft, emptyServiceProfile, KB_QA_INSTRUCTIONS, validateAgentDraft, type AgentDraft, type AgentPreset, type ModelChoices } from "./model.ts";
+import { emptyAgentDraft, emptyServiceProfile, KB_QA_INSTRUCTIONS, validateAgentDraft, validateKnowledgeSelection, type AgentDraft, type AgentPreset, type ModelChoices } from "./model.ts";
 
 const portraits = [["engineering", "研发协作"], ["project", "项目协作"], ["research", "资料研究"], ["panda", "熊猫"], ["fox", "狐狸"], ["cat", "猫咪"], ["robot", "机器人"]] as const;
 type Portrait = typeof portraits[number][0];
@@ -16,7 +16,10 @@ export function openCreateAgentDrawer(options: {
   create(draft: AgentDraft): Promise<void>; onClose(): void;
   /** GET /knowledge/visible for the 「知识库问答」 preset's KB selection; absent means a manual list only. */
   loadKbs?(): Promise<unknown>;
+  /** Participant saves require fresh proof; the operator keeps its independent legacy editor path. */
+  requireKnowledgeConfirmation?: boolean;
 }): { close(): void; refreshModels(): void } {
+  const personalKnowledge = options.requireKnowledgeConfirmation === true;
   const draft = emptyAgentDraft();
   draft.serviceProfile = emptyServiceProfile();
   const panel = drawer({ title: "创建 Agent", width: 520, onClose: options.onClose });
@@ -52,24 +55,60 @@ export function openCreateAgentDrawer(options: {
   const presetNote = note("", "hint");
   const kbSection = el("div", "va-create-kb"); kbSection.id = "create-kb"; kbSection.hidden = true;
   const kbNote = note("", "hint warning");
-  let kbPicker: KbPicker | null = null, kbLoaded = false;
+  const refreshKbs = button("刷新知识库", () => { kbLoaded = false; void loadKbs(); }, "button small");
+  let kbPicker: KbPicker | null = null, kbLoaded = false, kbCatalog: VisibleCatalog | null = null, kbLastRefreshSucceeded = false;
   const manualKbs = el("textarea"); manualKbs.id = "create-knowloomKbs"; manualKbs.rows = 3; manualKbs.placeholder = "每行一个知识库标识";
   manualKbs.addEventListener("input", () => { draft.knowloomKbs = manualKbs.value.split(/\r?\n/).map(value => value.trim()).filter(Boolean); });
   kbSection.append(el("h3", "", "知识库"), kbNote);
+  function syncKnowledgeConfirmation() {
+    if (!personalKnowledge || !draft.knowloomKbs.length) { delete draft.knowledgeConfirmation; return; }
+    draft.knowledgeConfirmation = {
+      confirmed: kbLastRefreshSucceeded,
+      freshRefs: kbCatalog?.kbs.filter(row => !row.stale).map(row => row.ref) ?? [],
+    };
+  }
+  function mountPicker() {
+    if (!kbPicker) kbPicker = createKbPicker([], draft.knowloomKbs, refs => { draft.knowloomKbs = refs; syncKnowledgeConfirmation(); }, { stale: true, allowManual: false });
+    kbSection.replaceChildren(el("h3", "", "知识库"), refreshKbs, kbPicker.node, kbNote);
+  }
   async function loadKbs() {
     if (kbLoaded || closed) return;
-    kbLoaded = true;
+    if (!personalKnowledge) {
+      kbLoaded = true;
+      try {
+        const rows = options.loadKbs ? parseOperatorInstallationVisibleKbs(await options.loadKbs()) : null;
+        if (closed) return;
+        if (rows === null) throw new Error("no listing");
+        kbPicker = createKbPicker(rows, draft.knowloomKbs, refs => { draft.knowloomKbs = refs; });
+        kbSection.replaceChildren(el("h3", "", "知识库"), kbPicker.node, kbNote);
+      } catch {
+        if (closed) return;
+        kbLoaded = false;
+        kbNote.textContent = "知识库列表读取失败，可在下面手动填写知识库标识。";
+        kbSection.replaceChildren(el("h3", "", "知识库"), manualKbs, kbNote);
+      }
+      return;
+    }
+    if (!options.loadKbs) { mountPicker(); kbNote.textContent = "知识库目录不可用；不能手动新增标识。"; return; }
+    kbLoaded = true; refreshKbs.disabled = true; mountPicker();
     try {
-      const rows = options.loadKbs ? parseVisibleKbs(await options.loadKbs()) : null;
+      const parsed = parseVisibleCatalog(await options.loadKbs());
       if (closed) return;
-      if (rows === null) throw new Error("no listing");
-      kbPicker = createKbPicker(rows, draft.knowloomKbs, refs => { draft.knowloomKbs = refs; });
-      kbSection.replaceChildren(el("h3", "", "知识库"), kbPicker.node, kbNote);
+      if (!parsed) throw new Error("invalid catalog");
+      kbCatalog = mergeVisibleCatalog(kbCatalog, parsed); kbLastRefreshSucceeded = true;
+      const stale = kbCatalog.sources.some(source => source.stale);
+      kbPicker?.setCatalog(kbCatalog.kbs); kbPicker?.setStale(stale);
+      kbNote.textContent = stale ? "部分知识来源读取失败；历史快照不能用于新增绑定。" : "";
+      syncKnowledgeConfirmation();
     } catch {
       if (closed) return;
-      kbLoaded = false;
-      kbNote.textContent = "知识库列表读取失败，可在下面手动填写知识库标识。";
-      kbSection.replaceChildren(el("h3", "", "知识库"), manualKbs, kbNote);
+      kbLoaded = false; kbLastRefreshSucceeded = false;
+      if (kbCatalog) kbCatalog = staleVisibleCatalog(kbCatalog);
+      kbPicker?.setCatalog(kbCatalog?.kbs ?? []); kbPicker?.setStale(true);
+      kbNote.textContent = "知识库列表读取失败；已有选择保留为历史快照，可取消选择。请点击刷新知识库重试，不能手动新增标识。";
+      syncKnowledgeConfirmation();
+    } finally {
+      if (!closed) refreshKbs.disabled = false;
     }
   }
   const instructions = el("textarea", "instructions-input"); instructions.id = "create-instructions"; instructions.name = "create-instructions"; instructions.rows = 8; instructions.maxLength = 64000;
@@ -101,7 +140,8 @@ export function openCreateAgentDrawer(options: {
   async function run() {
     if (closed || busy) return;
     errors.replaceChildren();
-    const problem = validateAgentDraft(draft, true);
+    syncKnowledgeConfirmation();
+    const problem = validateAgentDraft(draft, true) ?? validateKnowledgeSelection(draft, null, personalKnowledge);
     if (problem) { errors.append(errorBar({ message: problem })); return; }
     busy = true; panel.setBusy(true);
     try { await options.create(structuredClone(draft)); }

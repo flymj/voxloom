@@ -128,6 +128,18 @@ test("Agent adapters reject malformed or wrong-identity responses instead of sho
   const agent = m.parseAgent({ ...m.emptyAgentDraft(), agentId: "a", enabled: true, revision: 2, displayName: "A", modelId: "fixture:model", instructions: "I" });
   await expect(m.toggleAgent(async () => ({ ...agent, agentId: "b" }), agent, false)).rejects.toHaveProperty("code", "invalid_response");
   await expect(m.saveAgent(async () => ({ ...agent, agentId: "b" }), agent, { ...m.agentDraft(agent), displayName: "B" })).rejects.toHaveProperty("code", "invalid_response");
+  await expect(m.saveAgent(async () => agent, agent, { ...m.agentDraft(agent), displayName: "Unsaved new name" })).rejects.toHaveProperty("code", "invalid_response");
+  await expect(m.toggleAgent(async () => ({ ...agent, enabled: false }), agent, false)).rejects.toHaveProperty("code", "invalid_response");
+});
+
+test("a same-revision stale save receipt preserves the editor draft and dirty state", async () => {
+  const m = await model(), original = m.parseAgent({ ...m.emptyAgentDraft(), agentId: "stale-receipt", revision: 7, enabled: true,
+    displayName: "Old", instructions: "Use the manuals", modelId: "fixture:model" });
+  const h = await editorHarness(m.agentDraft(original), { options: [], efforts: {} }, true, undefined, { original, request: async () => original });
+  h.input("field-displayName", "Unsaved new name"); h.button("保存配置").click();
+  expect(await h.saved()).toBe(false);
+  expect(h.controller.view()).toMatchObject({ dirty: true, revision: 7, draft: { displayName: "Unsaved new name" } });
+  expect(h.byId("field-displayName").value).toBe("Unsaved new name");
 });
 
 test("Agent responses never invent defaults for omitted configuration fields", async () => {
@@ -266,7 +278,7 @@ async function editorHarness(patch: Partial<AgentDraft> = {}, catalog: ModelChoi
   });
   controller.open({ objectId: original?.agentId ?? (existing ? "existing" : null), revision: original?.revision ?? (existing ? 2 : null), value: draft });
   const ui = window.createAgentEditor(controller.view(), catalog, catalog.modelMessage ?? "", {
-    change(value: AgentDraft) { draft = structuredClone(value); changes.push(draft); controller.change(draft); },
+    change(value: AgentDraft, options?: { preserveFeedback?: boolean }) { draft = structuredClone(value); changes.push(draft); controller.change(draft, options?.preserveFeedback === true); },
     save() { saves++; if (persistence) pendingSave = controller.save(); }, back() {}, reload() {}, reloadModels() {}, confirmInstructionReset,
     workspaceStatus: () => original?.workspaceStatus,
     ...(kbs ? { kbs: { isCurrent: () => true, guard() {}, request: kbs } } : {}),
@@ -507,13 +519,77 @@ const kbRows = [
   { ref: "p:k1/shared", source: "provisioned", sourceId: "p:k1", label: "Platform docs", kbId: "shared", name: "Shared KB", queryable: false, docs: 9 },
   { ref: "u:mine/remote", source: "user", sourceId: "u:mine", label: "My KL", kbId: "remote", name: "Remote KB", queryable: true, docs: 1 },
 ];
-async function kbEditor(refs: string[], kbs: (path: string) => Promise<unknown> = async () => ({ kbs: kbRows, sources: [] })) {
-  const h = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model", knowloomKbs: refs }, undefined, true, undefined, undefined, kbs);
+const kbSources = [
+  { sourceId: "self", kind: "self", label: "self", available: true },
+  { sourceId: "p:k1", kind: "provisioned", label: "Platform docs", available: true },
+  { sourceId: "u:mine", kind: "user", label: "My KL", available: true },
+];
+async function kbEditor(refs: string[], kbs: (path: string) => Promise<unknown> = async () => ({ kbs: kbRows, sources: kbSources })) {
+  const h = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model", knowloomKbs: refs }, undefined, true, undefined, undefined, kbs, undefined, undefined, undefined, undefined, { operator: false });
   await h.ui.load(); await flush(); return h;
 }
 const kbBoxes = (h: any) => h.document.body.querySelectorAll("input").filter((n: TestNode) => n.name === "kb-ref");
 const kbBox = (h: any, ref: string) => kbBoxes(h).find((n: TestNode) => n.value === ref)!;
 const kbChip = (h: any, ref: string) => h.document.body.querySelectorAll("label").find((n: TestNode) => n.children.includes(kbBox(h, ref)))!;
+const collidingKbRows = [
+  { ref: "manual", source: "self", sourceId: "self", label: "self", kbId: "manual", name: "My manual", queryable: true, docs: 1 },
+  { ref: "p:docs/manual", source: "provisioned", sourceId: "p:docs", label: "Platform docs", kbId: "manual", name: "Platform manual", queryable: true, docs: 2 },
+  { ref: "u:mine/manual", source: "user", sourceId: "u:mine", label: "My source", kbId: "manual", name: "Source manual", queryable: true, docs: 3 },
+];
+const collidingKbSources = [
+  { sourceId: "self", kind: "self", label: "self", available: true },
+  { sourceId: "p:docs", kind: "provisioned", label: "Platform docs", available: true },
+  { sourceId: "u:mine", kind: "user", label: "My source", available: true },
+];
+
+test("visible KB parsing atomically validates the complete source and KB DTO", async () => {
+  const { parseOperatorInstallationVisibleKbs, parseVisibleCatalog, parseVisibleKbs } = await import("../../src/admin/console/client/ui/kb-picker.ts");
+  const shared = { ref: "s:team/manual", source: "shared", sourceId: "s:team", label: "Team share", kbId: "manual", name: "Legacy shared manual", queryable: false, docs: 0 };
+  const sharedSource = { sourceId: "s:team", kind: "shared", label: "Team share", available: true };
+  const sources = [...collidingKbSources, sharedSource], kbs = [...collidingKbRows, shared];
+  expect(parseVisibleKbs({ kbs, sources })?.map(row => row.ref)).toEqual(["manual", "p:docs/manual", "u:mine/manual", "s:team/manual"]);
+  expect(parseVisibleCatalog({ kbs: [], sources: [] })).toBeNull();
+  expect(parseVisibleKbs({ kbs: [], sources: [] })).toBeNull();
+  expect(parseVisibleKbs({ kbs: collidingKbRows, sources: [] })).toBeNull();
+  // Only the explicitly named operator/installations adapter accepts the legacy empty-source DTO.
+  expect(parseOperatorInstallationVisibleKbs({ kbs: [], sources: [] })).toEqual([]);
+  expect(parseOperatorInstallationVisibleKbs({ kbs: collidingKbRows, sources: [] })?.map(row => row.ref)).toEqual(["manual", "p:docs/manual", "u:mine/manual"]);
+  const invalidRows: any[] = [
+    { ...collidingKbRows[0], source: "platform" },
+    { ...collidingKbRows[0], ref: "p:docs/manual" },
+    { ...collidingKbRows[1], sourceId: "p:other" },
+    { ...collidingKbRows[1], source: "user" },
+    { ...collidingKbRows[2], kbId: "other" },
+    { ...shared, sourceId: "u:team" },
+    { ...collidingKbRows[0], sourceId: 7 },
+    { ...collidingKbRows[0], label: null },
+    { ...collidingKbRows[0], name: {} },
+    { ...collidingKbRows[0], queryable: 1 },
+    { ...collidingKbRows[0], docs: "1" },
+  ];
+  for (const row of invalidRows) expect(parseVisibleKbs({ kbs: [row], sources })).toBeNull();
+  expect(parseVisibleKbs({ kbs: [collidingKbRows[1], { ...collidingKbRows[1] }], sources })).toBeNull();
+  expect(parseVisibleKbs({ kbs })).toBeNull();
+  expect(parseVisibleKbs([])).toBeNull();
+  expect(parseVisibleKbs({ kbs, sources: {} })).toBeNull();
+  expect(parseVisibleKbs({ kbs, sources: collidingKbSources })).toBeNull();
+  expect(parseVisibleKbs({ kbs: collidingKbRows, sources: collidingKbSources.map((source, index) => index === 1 ? { ...source, kind: "user" } : source) })).toBeNull();
+  expect(parseVisibleKbs({ kbs: collidingKbRows, sources: collidingKbSources.map((source, index) => index === 1 ? { ...source, available: 1 } : source) })).toBeNull();
+  expect(parseVisibleKbs({ kbs: collidingKbRows, sources: [...collidingKbSources, collidingKbSources[0]] })).toBeNull();
+  expect(parseVisibleKbs({ kbs: collidingKbRows, sources: collidingKbSources.map((source, index) => index === 1 ? { ...source, available: false } : source) })).toBeNull();
+  expect(parseVisibleKbs({ kbs: collidingKbRows, sources: collidingKbSources.map((source, index) => index === 1 ? { ...source, sourceId: "not a source" } : source) })).toBeNull();
+});
+
+test("same bare kbId from self, provisioned and user sources stays as three independent selections", async () => {
+  const h = await kbEditor([], async () => ({ kbs: collidingKbRows, sources: collidingKbSources }));
+  for (const ref of ["u:mine/manual", "p:docs/manual", "manual"]) { const box = kbBox(h, ref); box.checked = true; box.dispatch("change"); }
+  expect(h.draft().knowloomKbs).toEqual(["manual", "p:docs/manual", "u:mine/manual"]);
+  const group = (source: string) => h.document.body.querySelectorAll(".kb-group").find((node: TestNode) => node.getAttribute("data-source") === source)!;
+  expect(group("provisioned").textContent).toContain("Platform manual");
+  expect(group("user").textContent).toContain("Source manual");
+  expect(group("provisioned").textContent).not.toContain("Source manual");
+});
+
 test("KB picker groups compact KB chips by source and keeps metadata in tooltips", async () => {
   const h = await kbEditor(["own"]);
   const text = h.document.body.textContent;
@@ -536,19 +612,31 @@ test("refs missing from the listing render as unavailable and stay removable", a
   expect(kbBox(h, "p:gone/old").checked).toBe(true);
   const box = kbBox(h, "p:gone/old"); box.checked = false; box.dispatch("change"); expect(h.draft().knowloomKbs).toEqual(["own"]);
 });
-test("manual add validates bare kbId, uniqueness and the 16 cap", async () => {
+test("personal KB selection has no arbitrary ref input and retains the 16 cap", async () => {
   const h = await kbEditor(["own"]);
-  h.input("kb-picker-manual", "bad id!"); h.button("手动添加").click(); expect(h.draft().knowloomKbs).toEqual(["own"]); expect(h.document.body.textContent).toContain("知识库标识只能包含");
-  h.input("kb-picker-manual", "own"); h.button("手动添加").click(); expect(h.draft().knowloomKbs).toEqual(["own"]); expect(h.document.body.textContent).toContain("已绑定");
-  h.input("kb-picker-manual", "typed-kb"); h.button("手动添加").click(); expect(h.draft().knowloomKbs).toEqual(["own", "typed-kb"]);
+  expect(h.document.body.querySelector("#kb-picker-manual")).toBeNull();
+  expect(h.document.body.querySelector("#field-knowloomKbs")).toBeNull();
+  expect(h.document.body.textContent).not.toContain("手动添加");
   const many = Array.from({ length: 16 }, (_, i) => "kb" + i);
-  const full = await kbEditor(many); full.input("kb-picker-manual", "extra"); full.button("手动添加").click(); expect(full.draft().knowloomKbs).toEqual(many);
+  const full = await kbEditor(many);
+  expect(full.draft().knowloomKbs).toEqual(many);
   expect(kbBox(full, "own").disabled).toBe(true); expect(kbBox(full, "kb0").disabled).toBe(false);
 });
-test("a failed listing falls back to the textarea with a warning", async () => {
-  const h = await kbEditor(["a", "b"], async () => { throw new Error("down"); });
-  expect(h.byId("field-knowloomKbs").value).toBe("a\nb"); expect(h.document.body.textContent).toContain("读取失败");
-  h.input("field-knowloomKbs", "a\nc"); expect(h.draft().knowloomKbs).toEqual(["a", "c"]);
+test("an initially failed listing shows only visible unavailable bindings and a real retry, never a hidden ref editor", async () => {
+  let down = true;
+  const h = await kbEditor(["a", "b"], async () => { if (down) throw new Error("down"); return { kbs: kbRows, sources: kbSources }; });
+  expect(h.document.body.querySelector("#field-knowloomKbs")).toBeNull();
+  expect(h.document.body.textContent).toContain("读取失败");
+  expect(h.document.body.textContent).toContain("当前可用性与授权未确认");
+  expect(kbBoxes(h).map((box: TestNode) => box.value)).toEqual(["a", "b"]);
+  for (const box of kbBoxes(h)) { expect(box.checked).toBe(true); expect(box.disabled).toBe(false); expect(box.hidden).toBe(false); }
+  expect(h.document.body.querySelector("#kb-picker-manual")).toBeNull();
+  const retry = h.button("刷新知识库"); expect(retry.hidden).toBe(false); expect(retry.disabled).toBe(false);
+  const removed = kbBox(h, "a"); removed.checked = false; removed.dispatch("change");
+  expect(h.draft().knowloomKbs).toEqual(["b"]);
+  down = false; retry.click(); await flush();
+  expect(h.document.body.textContent).toContain("Own KB");
+  expect(kbBox(h, "own").disabled).toBe(false);
 });
 
  test("auto thinking selection persists as a Runtime policy even without fixed effort metadata", async () => {
@@ -601,7 +689,7 @@ test("Agent workspace directory validation and omitted-field handling", async ()
 
 test("knowledge listing can recover after failure without dropping saved bindings", async () => {
   let calls = 0, unavailable = true;
-  const h = await kbEditor(["own"], async () => { calls++; if (unavailable) throw new Error("unavailable"); return { kbs: kbRows, sources: [] }; });
+  const h = await kbEditor(["own"], async () => { calls++; if (unavailable) throw new Error("unavailable"); return { kbs: kbRows, sources: kbSources }; });
   expect(h.draft().knowloomKbs).toEqual(["own"]);
   expect(h.document.body.textContent).toContain("已有绑定已保留");
   unavailable = false; const before = calls;
@@ -609,6 +697,164 @@ test("knowledge listing can recover after failure without dropping saved binding
   expect(calls).toBe(before + 1);
   expect(h.document.body.textContent).toContain("Own KB");
   expect(kbBox(h, "own").checked).toBe(true);
+});
+
+test("503 and malformed refreshes retain last-known picker rows and selections instead of emptying them", async () => {
+  let mode: "ready" | "down" | "duplicate" = "ready";
+  const h = await kbEditor(["manual", "p:docs/manual"], async () => {
+    if (mode === "down") throw { status: 503 };
+    return { kbs: mode === "duplicate" ? [...collidingKbRows, { ...collidingKbRows[1] }] : collidingKbRows, sources: collidingKbSources };
+  });
+  expect(kbBoxes(h)).toHaveLength(3);
+  mode = "down"; h.button("刷新知识库").click(); await flush();
+  expect(kbBoxes(h)).toHaveLength(3);
+  expect(kbBox(h, "manual").checked).toBe(true);
+  expect(kbBox(h, "p:docs/manual").checked).toBe(true);
+  expect(h.document.body.textContent).toContain("读取失败；已有绑定已保留");
+  expect(h.document.body.querySelector("#field-knowloomKbs")).toBeNull();
+  mode = "duplicate"; h.button("刷新知识库").click(); await flush();
+  expect(kbBoxes(h)).toHaveLength(3);
+  expect(h.draft().knowloomKbs).toEqual(["manual", "p:docs/manual"]);
+  expect(h.document.body.textContent).toContain("读取失败；已有绑定已保留");
+  expect(h.document.body.textContent).toContain("当前可用性与授权未确认");
+  expect(h.document.body.querySelector("#field-knowloomKbs")).toBeNull();
+  expect(kbBox(h, "u:mine/manual").disabled).toBe(true);
+  expect(kbBox(h, "manual").disabled).toBe(false);
+  expect(h.document.body.querySelector("#kb-picker-manual")).toBeNull();
+});
+
+test("a partial picker disables only stale-source additions while fresh sources remain selectable", async () => {
+  let partial = false;
+  const h = await kbEditor(["p:docs/manual"], async () => ({
+    kbs: partial ? collidingKbRows.filter(row => row.sourceId !== "p:docs") : collidingKbRows,
+    sources: partial ? collidingKbSources.map(source => source.sourceId === "p:docs" ? { ...source, available: false } : source) : collidingKbSources,
+  }));
+  partial = true; h.button("刷新知识库").click(); await flush();
+  expect(kbBox(h, "p:docs/manual").checked).toBe(true);
+  expect(kbBox(h, "p:docs/manual").disabled).toBe(false);
+  expect(kbBox(h, "u:mine/manual").disabled).toBe(false);
+  expect(kbBox(h, "manual").disabled).toBe(false);
+  expect(h.document.body.querySelector("#kb-picker-manual")).toBeNull();
+  const fresh = kbBox(h, "u:mine/manual"); fresh.checked = true; fresh.dispatch("change");
+  expect(h.draft().knowloomKbs).toEqual(["p:docs/manual", "u:mine/manual"]);
+  expect(h.document.body.textContent).toContain("当前可用性与授权未确认");
+});
+
+test("stale KB additions cannot save until a real refresh, while removals and other fields retain diff plus CAS saves", async () => {
+  const m = await model();
+  const original = m.parseAgent({ ...m.emptyAgentDraft(), agentId: "stale-kbs", revision: 4, enabled: true,
+    displayName: "Reader", instructions: "Use the manuals", modelId: "fixture:model", knowloomKbs: ["manual", "p:gone/old"] });
+  let down = false;
+  const calls: Array<{ path: string; options: any }> = [];
+  const h = await editorHarness(m.agentDraft(original), undefined, true, undefined, {
+    original,
+    request: async (path: string, options: any) => { calls.push({ path, options }); return { ...original, ...options?.body, revision: original.revision + 1 }; },
+  }, async () => { if (down) throw { status: 503 }; return { kbs: collidingKbRows, sources: collidingKbSources }; }, undefined, undefined, undefined, undefined, { operator: false });
+  await h.ui.load(); await flush();
+  const added = kbBox(h, "p:docs/manual"); added.checked = true; added.dispatch("change");
+  down = true; h.button("刷新知识库").click(); await flush();
+  h.button("保存配置").click(); await flush();
+  expect(calls).toEqual([]);
+  expect(h.document.body.textContent).toContain("新增绑定");
+  expect(h.document.body.textContent).toContain("当前可用性与授权未确认");
+  expect(h.document.body.querySelector("#kb-picker-manual")).toBeNull();
+  expect(kbBox(h, "u:mine/manual").disabled).toBe(true);
+  expect(await h.controller.leave(async () => "save")).toBe(false);
+  expect(calls).toEqual([]);
+
+  down = false; h.button("刷新知识库").click(); await flush();
+  h.button("保存配置").click(); expect(await h.saved()).toBe(true);
+  expect(calls.at(-1)).toEqual({ path: "/agents/stale-kbs", options: { method: "PATCH", body: {
+    expectedRevision: 4, knowloomKbs: ["manual", "p:docs/manual", "p:gone/old"],
+  } } });
+
+  const removalOriginal = { ...original, revision: 5 };
+  const removalCalls: Array<{ path: string; options: any }> = [];
+  const removal = await editorHarness(m.agentDraft(removalOriginal), undefined, true, undefined, {
+    original: removalOriginal,
+    request: async (path: string, options: any) => { removalCalls.push({ path, options }); return { ...removalOriginal, ...options?.body, revision: 6 }; },
+  }, async () => { throw { status: 503 }; }, undefined, undefined, undefined, undefined, { operator: false });
+  await removal.ui.load(); await flush();
+  const gone = kbBox(removal, "p:gone/old"); gone.checked = false; gone.dispatch("change");
+  removal.input("field-displayName", "Renamed while stale");
+  removal.button("保存配置").click(); expect(await removal.saved()).toBe(true);
+  expect(removalCalls).toEqual([{ path: "/agents/stale-kbs", options: { method: "PATCH", body: {
+    expectedRevision: 5, displayName: "Renamed while stale", knowloomKbs: ["manual"],
+  } } }]);
+});
+
+test("a catalog response during save replaces stale proof before any retry after failure", async () => {
+  const m = await model(), original = m.parseAgent({ ...m.emptyAgentDraft(), agentId: "proof-race", revision: 4, enabled: true,
+    displayName: "Reader", instructions: "Use the manuals", modelId: "fixture:model", knowloomKbs: ["manual"] });
+  const refreshed = deferred<unknown>(), saved = deferred<unknown>(), calls: Array<{ path: string; options: any }> = [];
+  let catalogReads = 0;
+  const h = await editorHarness(m.agentDraft(original), { options: [], efforts: {} }, true, undefined, {
+    original, request: async (path: string, options: any) => { calls.push({ path, options }); return saved.promise; },
+  }, async () => {
+    catalogReads++;
+    if (catalogReads === 1) return { kbs: collidingKbRows, sources: collidingKbSources };
+    return refreshed.promise;
+  }, undefined, undefined, undefined, undefined, { operator: false });
+  await h.ui.load(); await flush();
+  const added = kbBox(h, "p:docs/manual"); added.checked = true; added.dispatch("change");
+  h.button("刷新知识库").click(); await flush();
+  h.button("保存配置").click(); await flush();
+  refreshed.resolve({ kbs: collidingKbRows.filter(row => row.ref !== "p:docs/manual"), sources: collidingKbSources });
+  await flush(); saved.resolve(original);
+  expect(await h.saved()).toBe(false);
+  expect(h.controller.view().dirty).toBe(true);
+  expect(h.draft().knowledgeConfirmation?.freshRefs).not.toContain("p:docs/manual");
+  const beforeRetry = calls.length;
+  h.button("保存配置").click(); await flush();
+  expect(calls).toHaveLength(beforeRetry);
+});
+
+test("a late catalog response preserves the conflict status and recovery actions", async () => {
+  const m = await model(), original = m.parseAgent({ ...m.emptyAgentDraft(), agentId: "conflict-catalog", revision: 7, enabled: true,
+    displayName: "Reader", instructions: "Use the manuals", modelId: "fixture:model", knowloomKbs: ["manual"] });
+  const visible = deferred<unknown>();
+  const h = await editorHarness(m.agentDraft(original), { options: [], efforts: {} }, true, undefined, {
+    original, request: async () => { throw new (await import("../../src/admin/console/client/core/errors.ts")).ApiError(409, "revision_conflict", "版本冲突"); },
+  }, () => visible.promise, undefined, undefined, undefined, undefined, { operator: false });
+  const loading = h.ui.load(); await flush();
+  h.input("field-displayName", "Changed while catalog pending"); h.button("保存配置").click();
+  expect(await h.saved()).toBe(false);
+  expect(h.controller.view().status).toBe("conflict");
+  visible.resolve({ kbs: collidingKbRows, sources: collidingKbSources }); await loading; await flush();
+  expect(h.controller.view().status).toBe("conflict");
+  expect(h.controller.view().error).not.toBe("");
+  expect(h.ui.node.textContent).toContain("查看差异"); expect(h.ui.node.textContent).toContain("载入最新");
+});
+
+test("real Agent editor and save use picker refs with only diff fields and expectedRevision", async () => {
+  const m = await model();
+  const original = m.parseAgent({ ...m.emptyAgentDraft(), agentId: "kb-editor", revision: 12, enabled: true,
+    displayName: "Reader", instructions: "Use the manuals", modelId: "fixture:model",
+    knowloomKbs: ["manual"], skills: [{ name: "existing", digest: "a".repeat(64) }], mcpServers: ["docs"] });
+  const calls: Array<{ path: string; options: any }> = [];
+  const h = await editorHarness(m.agentDraft(original), undefined, true, undefined, {
+    original,
+    request: async (path, options) => {
+      calls.push({ path, options });
+      const body = options?.body;
+      if (body === null || typeof body !== "object" || !("knowloomKbs" in body)
+        || !Array.isArray(body.knowloomKbs) || !body.knowloomKbs.every((ref): ref is string => typeof ref === "string")) {
+        throw new Error("Expected a knowledge ref PATCH body");
+      }
+      return { ...original, knowloomKbs: body.knowloomKbs, revision: 13 };
+    },
+  }, async () => ({ kbs: collidingKbRows, sources: collidingKbSources }), undefined, undefined, undefined, undefined, { operator: false });
+  await h.ui.load(); await flush();
+  expect(h.document.body.querySelector("#field-knowloomKbs")).toBeNull();
+  for (const ref of ["p:docs/manual", "u:mine/manual"]) { const box = kbBox(h, ref); box.checked = true; box.dispatch("change"); }
+  h.button("保存配置").click(); expect(await h.saved()).toBe(true);
+  expect(calls).toEqual([{ path: "/agents/kb-editor", options: { method: "PATCH", body: {
+    expectedRevision: 12,
+    knowloomKbs: ["manual", "p:docs/manual", "u:mine/manual"],
+  } } }]);
+  expect(calls[0]!.options.body).not.toHaveProperty("modelId");
+  expect(calls[0]!.options.body).not.toHaveProperty("skills");
+  expect(calls[0]!.options.body).not.toHaveProperty("mcpServers");
 });
 
 // --- MCP picker and write acknowledgement ---

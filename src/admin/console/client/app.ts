@@ -861,9 +861,10 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
     createUI = openCreateAgentDrawer({
       catalog: () => models, modelMessage: () => modelMessage,
       loadKbs: () => request("/knowledge/visible"),
+      requireKnowledgeConfirmation: audience === "participant",
       async create(draft) {
         if (!live()) throw staleScope();
-        const saved = await saveAgent(request, null, draft);
+        const saved = await saveAgent(request, null, draft, { requireKnowledgeConfirmation: audience === "participant" });
         if (!live()) return;
         upsert(saved); listMessage = "";
         const handle = createUI; createUI = null; handle?.close();
@@ -952,6 +953,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
         }
         assert(); loadEpoch++; loading = false;
         const saved = await saveAgent(request, original, input.value, {
+          requireKnowledgeConfirmation: audience === "participant",
           guard: assert,
           async confirmMcp(ids) {
             assert();
@@ -1039,7 +1041,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
           else notice(listMessage);
         });
       } } : {}),
-      change: draft => { if (valid()) { instance.change(draft); notice(""); } },
+      change: (draft, options) => { if (valid()) { instance.change(draft, options?.preserveFeedback === true); if (options?.preserveFeedback !== true) notice(""); } },
       save: () => { if (valid()) void instance.save(); },
       back: () => { if (valid()) void navigate(returnHash); },
       reload: () => { if (valid() && !contextualEditor?.isOpen()) void reloadEditor(instance); },

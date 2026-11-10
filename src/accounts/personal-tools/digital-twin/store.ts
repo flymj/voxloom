@@ -307,7 +307,9 @@ export class TwinStore {
         } else {
           if(old) fail('CONFLICT');
           const id=randomUUID();
-          this.db.query('INSERT INTO twin_instances VALUES(?,?,?,?,?,0,1,?,NULL)').run(id,owner,'数字分身',input.agentId,ident,JSON.stringify([`twin-${id.slice(0,8)}`]));
+          const aliases=JSON.stringify([`twin-${id.slice(0,8)}`]);
+          if(this.db.query<{name:string},[]>('PRAGMA table_info(twin_instances)').all().some(column=>column.name==='knowledge_json'))this.db.query('INSERT INTO twin_instances(id,owner,name,agent_id,identity_json,enabled,revision,default_aliases_json,archived_at,knowledge_json) VALUES(?,?,?,?,?,0,1,?,NULL,?)').run(id,owner,'数字分身',input.agentId,ident,aliases,'{"mode":"inherit"}');
+          else this.db.query('INSERT INTO twin_instances(id,owner,name,agent_id,identity_json,enabled,revision,default_aliases_json,archived_at) VALUES(?,?,?,?,?,0,1,?,NULL)').run(id,owner,'数字分身',input.agentId,ident,aliases);
           this.db.query('INSERT INTO twin_legacy_defaults VALUES(?,?)').run(owner,id);
         }
       } else {

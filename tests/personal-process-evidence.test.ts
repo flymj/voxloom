@@ -58,7 +58,7 @@ const recover = (root: string, d = deps(), dryRun = false) => runPersonalRecover
 const busy = (root: string) => { const s = open(root); try { s.claimProvider(A, "dws", "auth", NOW + 10); return false; } catch { return true; } finally { s.close(); stores.pop(); } };
 
 describe("schema v9", () => {
-  test("fresh database is v37 with nullable evidence columns", () => {
+  test("fresh database is v38 with nullable evidence columns", () => {
     const root = tmp(); open(root).accounts(A);
     const db = new Database(dbFile(root));
     try {

@@ -216,6 +216,13 @@ test("combined apply saves validated metadata and Skills in exactly one revision
   expect(f.registry.getAgentRevision(f.agent.agentId, saved.revision)).toEqual(saved);
 });
 
+test("combined apply rejects an unentitled provision ref instead of writing it through agentPatch", async () => {
+  const f = fixture(); process.env.VOXLOOM_ACCOUNT_WORKER = "1";
+  await expect(f.admin.applyAgentSkills(f.agent.agentId, { expectedRevision: 1, sources: [], retained: [], agentPatch: { knowloomKbs: ["p:unentitled/private"] } }))
+    .rejects.toMatchObject({ code: "knowledge_source_unknown", status: 400 });
+  expect(f.registry.getAgent(f.agent.agentId)).toMatchObject({ revision: 1, knowloomKbs: [] });
+});
+
 test("combined apply returns its CAS result rather than a racing newer Agent revision", async () => {
   const f = fixture(); const service = await helper(f);
   const original = f.registry.updateAgent.bind(f.registry);
