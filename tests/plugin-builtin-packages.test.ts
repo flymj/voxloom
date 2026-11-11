@@ -14,7 +14,7 @@ test('a1 and github work without dws configuration and builtin bootstrap preserv
         const registry = new PluginRegistry(store.plugins());
         for (const id of ['a1', 'github', 'dws', 'gerrit', 'gitlab']) {
             const captured = registry.capture(id);
-            expect(captured?.selection.ref.version).toBe(id === 'gerrit' || id === 'a1' ? '0.1.2' : '0.1.1');
+            expect(captured?.selection.ref.version).toBe('0.2.0');
             expect(captured?.commandsReady).toBe(false);
             const pkg = await registry.resolve(captured!.selection.ref);
             expect(pkg.definition.skills.map(s => s.name)).toContain('usage');
@@ -52,7 +52,7 @@ test('history-suppressed bootstrap restores hidden cleanup resources even with n
         builtins.bootstrapBuiltinPlugins(store, {});
         expect(registry.capture('dws')).toBe(null);
         const capture = store.bindingPluginResources(user, 'dws', candidate.generation)!;
-        expect(capture.selection.ref.version).toBe('0.1.1');
+        expect(capture.selection.ref.version).toBe('0.2.0');
         expect(capture.selection.dependencyBindingRef).toBe(null);
         expect(capture.commandsReady).toBe(false);
         expect(await new PluginReferences(store.plugins()).collectUnreferencedPluginPackages()).toEqual([]);
@@ -84,18 +84,46 @@ test('supplement import requires an explicit new version and verified source dig
     writeFileSync(join(bundle, 'a1', 'SKILL.md'), '# Synthetic pinned A1 usage\n');
     try {
         const digest = supplements.supplementalSourceDigest(bundle, ['a1']);
-        await expect(supplements.buildSupplementalBuiltinPackage({ pluginId: 'a1', version: '0.1.2', bundleRoot: bundle, expectedDigest: digest, outputRoot: join(root, 'out') })).rejects.toThrow();
-        await expect(supplements.buildSupplementalBuiltinPackage({ pluginId: 'a1', version: '0.1.3', bundleRoot: bundle, expectedDigest: '0'.repeat(64), outputRoot: join(root, 'out') })).rejects.toThrow();
-        const pkg = await supplements.buildSupplementalBuiltinPackage({ pluginId: 'a1', version: '0.1.3', bundleRoot: bundle, expectedDigest: digest, outputRoot: join(root, 'out') });
+        await expect(supplements.buildSupplementalBuiltinPackage({ pluginId: 'a1', version: '0.2.0', bundleRoot: bundle, expectedDigest: digest, outputRoot: join(root, 'out') })).rejects.toThrow();
+        await expect(supplements.buildSupplementalBuiltinPackage({ pluginId: 'a1', version: '0.2.1', bundleRoot: bundle, expectedDigest: '0'.repeat(64), outputRoot: join(root, 'out') })).rejects.toThrow();
+        const pkg = await supplements.buildSupplementalBuiltinPackage({ pluginId: 'a1', version: '0.2.1', bundleRoot: bundle, expectedDigest: digest, outputRoot: join(root, 'out') });
         expect(pkg.definition.skills.map(s => s.name)).toEqual(['usage', 'a1']);
-        expect(pkg.ref.version).toBe('0.1.3');
+        expect(pkg.ref.version).toBe('0.2.1');
     }
     finally {
         removeBuiltinFixture(root);
     }
 });
 import embeddedAssets from '../src/plugins/builtin-assets.json';
-import { stageEmbeddedPluginPackageSync } from '../src/plugins/package-store.ts';
+import { stageEmbeddedPluginPackageSync, type EmbeddedPluginPackage } from '../src/plugins/package-store.ts';
+import type { PluginPackageRef } from '../src/plugins/model.ts';
+test('a new builtin release starts beside immutable packages from the previous release', async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'plugin-upgrade-existing-')));
+    const store = PersonalControlStore.open(root, { isUserEnabled: () => true });
+    const previousVersions: Record<string, string> = { a1: '0.1.2', dws: '0.1.1', github: '0.1.1', gerrit: '0.1.2', gitlab: '0.1.1' };
+    const registry = new PluginRegistry(store.plugins());
+    const previous: PluginPackageRef[] = [];
+    try {
+        for (const current of embeddedAssets) {
+            const asset: EmbeddedPluginPackage = structuredClone(current);
+            const definition = JSON.parse(asset.files['plugin.json']!.text);
+            definition.version = previousVersions[definition.id];
+            asset.files['plugin.json']!.text = JSON.stringify(definition, null, 2) + '\n';
+            asset.files[definition.auth.adapter]!.text += '\n// Prior release compiler output.\n';
+            const pkg = stageEmbeddedPluginPackageSync(asset, store.plugins().packagesRoot);
+            registry.bootstrap(pkg);
+            previous.push(pkg.ref);
+        }
+        expect(() => builtins.bootstrapBuiltinPlugins(store, {})).not.toThrow();
+        for (const ref of previous) {
+            expect(registry.capture(ref.pluginId)!.selection.ref).toEqual(ref);
+            expect((await registry.resolve(ref)).ref).toEqual(ref);
+        }
+    } finally {
+        store.close();
+        removeBuiltinFixture(root);
+    }
+});
 test('bootstrap preserves a different administrator version when builtin version was never registered', async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'plugin-admin-selection-'))), store = PersonalControlStore.open(root, { isUserEnabled: () => true });
     try {
