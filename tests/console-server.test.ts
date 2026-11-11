@@ -11,6 +11,7 @@ import {
   CONSOLE_JS,
 } from "../src/admin/console-assets.ts";
 import { startAdminConsole } from "../src/admin/console-server.ts";
+import { readPublishedConsoleOrigin } from "../src/admin/console-origin.ts";
 import { startLlmProxy } from "../src/admin/llm-proxy.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { DynamicKnowledgeService } from "../src/knowledge/dynamic-service.ts";
@@ -1367,4 +1368,21 @@ test("operator can load the knowledge picker catalog without an account worker",
   expect(Array.isArray(catalog.kbs)).toBe(true);
   expect(Array.isArray(catalog.sources)).toBe(true);
   expect((await fetch(`${console.origin}/api/admin/v1/knowledge/visible`)).status).toBe(401);
+});
+
+test("console publishes only a public non-worker origin and removes it on stop", async () => {
+  const value = fixture();
+  const loopback = await startAdminConsole({ paths: value.paths, hostname: "127.0.0.1", port: 0, token: "test-console-token" });
+  stops.push(loopback.stop);
+  expect(readPublishedConsoleOrigin(value.paths.root)).toBeUndefined();
+
+  const worker = await startAdminConsole({ paths: value.paths, hostname: "127.0.0.1", port: 0, token: "test-console-token", publicOrigin: "https://worker.example", accountWorker: true });
+  stops.push(worker.stop);
+  expect(readPublishedConsoleOrigin(value.paths.root)).toBeUndefined();
+
+  const published = await startAdminConsole({ paths: value.paths, hostname: "127.0.0.1", port: 0, token: "test-console-token", publicOrigin: "https://console.example" });
+  stops.push(published.stop);
+  expect(readPublishedConsoleOrigin(value.paths.root)).toBe("https://console.example");
+  await published.stop();
+  expect(readPublishedConsoleOrigin(value.paths.root)).toBeUndefined();
 });

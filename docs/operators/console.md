@@ -76,6 +76,17 @@ console can run while `voxloom serve` is active. Both use the same durable,
 revision-checked operations; neither process owns a private configuration
 copy.
 
+Long DingTalk group answers carry a signed "打开完整报告" link to the console's
+`/reports/<taskId>` page. To make that link openable from a phone or any external
+client, start the console with `console --public-origin https://…` — the public
+HTTPS origin clients actually use. The console publishes that origin into the
+data directory and `voxloom serve` discovers it automatically when it signs
+links; no environment variable is needed, and the console may start before or
+after serve. Only a public origin is published: the default loopback address is
+not, so phones never get a dead link. Without `--public-origin`, long answers
+fall back to in-card truncation plus continuation messages and no report link is
+generated.
+
 ## Navigation: two shells
 
 The console shows one of two shells, chosen by who signed in. The principle is
