@@ -61,7 +61,7 @@ export const ASSISTANT_SYSTEM_PROMPT = `你是 VoxLoom 的「Agent 配置助手�
 
 patch 可用字段（${ASSISTANT_FIELDS.join("、")}）：
 - displayName: string，1-120 字符
-- serviceProfile: {portrait: "engineering"|"project"|"research"|"panda"|"fox"|"cat"|"robot", specialty: string≤60, tagline: string≤100, intro: string≤600, example: string≤250}，必须给出完整对象，纯文本不含 HTML
+- serviceProfile: {portrait: "engineering"|"project"|"research"|"panda"|"fox"|"cat"|"robot", specialty: string≤60, tagline: string≤100, intro: string≤600, example: string≤250, 可选 strengths: string[]≤8 项每项≤40, whenToCall: string≤300, notFor: string≤300, examples: string[]≤3 项每项≤250, cardFacts: "full"|"profile"}，必须给出完整对象（已有的可选项要原样带上），纯文本不含 HTML
 - instructions: string，1-64000 字符，必须是修改后的完整指令全文（不是片段）
 - dreamTime: "HH:mm" 或 null
 - modelId / memoryModelId / backupModelId: 只能取 context.availableModels 中的 id（memoryModelId / backupModelId 也可为 null）；备用模型必须与主模型不同

@@ -10,12 +10,15 @@ import { randomUUID } from "node:crypto";
 import { DEFAULT_AGENT_CALL_LIMITS, effectiveCallLimits } from "./agent-call-limits.ts";
 import { AGENT_ARTIFACT_LIMITS } from "./agent-artifact-protocol.ts";
 import {
-  AGENT_CALL_LIMITS, AgentCallError, agentCallArgsSchemas, agentCallListResultSchema, agentCallStatusSchema, isTerminalCallState,
+  AGENT_CALL_FIND_LIMIT_DEFAULT, AGENT_CALL_LIMITS, AGENT_CALL_LIST_BUDGET_BYTES, AgentCallError, agentCallArgsSchemas, agentCallDescribeResultSchema,
+  agentCallFindResultSchema, agentCallListResultSchema, agentCallStatusSchema, isTerminalCallState,
   type AgentCallErrorCode, type AgentCallExecutionPort, type AgentCallOperation, type AgentCallState, type AgentCallStatus,
 } from "./agent-call-protocol.ts";
 import type { ArtifactGrantSource, ArtifactRecord } from "./artifact-store.ts";
 import type { TeamRole, TeamSnapshot } from "./team-snapshot.ts";
 import { memberOf } from "./team-snapshot.ts";
+import { peerCardOf, type AgentPeerCard } from "../agent-capability.ts";
+import { rankPeers } from "../agent-peer-rank.ts";
 import { PersonalCollaborationError, type AgentCallRecord, type MessagePart, type PersonalCollaborationStore } from "./collaboration-store.ts";
 
 export interface CallableAgent {
@@ -26,6 +29,8 @@ export interface CallableAgent {
   kind?: "local" | "a2a"; a2aCardUrl?: string | null; a2aAuth?: "none" | "bearer";
   /** Team role view (design 2026-10-08 §2.2): present only for a coordinator's team members; shown by agent_call.list. */
   role?: string; whenToCall?: string; expectedOutputs?: string; suggestedWaitSeconds?: number | null;
+  /** The peer card as this caller may see it, built on demand (it can read the Agent's definition); absent: a card from the directory row alone. */
+  card?: () => AgentPeerCard;
 }
 /** Outbound side for remote (A2A) Agents. Implementations record every state change in the store and call back through `wake`. */
 export interface RemoteAgentCalls {
@@ -105,6 +110,8 @@ function renderInput(message: string, data: Record<string, unknown> | undefined)
   return data === undefined ? message : `${message}\n\n结构化数据（JSON）：\n\`\`\`json\n${JSON.stringify(data, null, 2)}\n\`\`\``;
 }
 
+const clip = (text: string, max: number): string => { const points = Array.from(text); return points.length <= max ? text : points.slice(0, max).join(""); };
+const jsonBytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value), "utf8");
 const fail = (code: AgentCallErrorCode): never => { throw new AgentCallError(code); };
 // "unknown" is settled too: the outcome of that submission will not change by waiting, and it is never resent.
 const settled = (state: AgentCallState): boolean => isTerminalCallState(state) || state === "input_required" || state === "auth_required" || state === "unknown";
@@ -139,16 +146,9 @@ export class AgentCallCoordinator {
     if (!parsed.success) return fail("agent_call_invalid_input");
     const args = parsed.data as Record<string, any>;
     switch (operation) {
-      case "list": {
-        const self = keyOf(parent.agent);
-        // Members whose configuration changed since the task started are not listed (the call itself says why).
-        const targets = this.#callable(parent).filter(agent => keyOf(agent) !== self && !changedMember(parent.team, agent))
-          .map(agent => ({ agent_id: agent.agentId, owner_account_id: agent.ownerAccountId, name: agent.name.slice(0, 400), summary: agent.summary.slice(0, 400), max_task_runtime_seconds: agent.maxTaskRuntimeSeconds,
-            ...(agent.role === undefined ? {} : { role: agent.role.slice(0, 60) }), ...(agent.whenToCall ? { when_to_call: agent.whenToCall.slice(0, 1000) } : {}),
-            ...(agent.expectedOutputs ? { expected_outputs: agent.expectedOutputs.slice(0, 1000) } : {}), ...(agent.suggestedWaitSeconds ? { suggested_wait_seconds: agent.suggestedWaitSeconds } : {}) }));
-        const result = agentCallListResultSchema.safeParse({ targets });
-        return result.success ? result.data : fail("agent_call_failed");
-      }
+      case "list": return this.#list(parent);
+      case "find": return this.#find(parent, args.query, args.limit ?? AGENT_CALL_FIND_LIMIT_DEFAULT);
+      case "describe": return this.#describe(parent, args.target);
       case "call": case "submit": {
         if (!parent.isLive()) fail("agent_call_unavailable");
         const record = await this.#create(parent, args.target, args.message, context.toolCallId, args.data, args.artifacts);
@@ -188,6 +188,86 @@ export class AgentCallCoordinator {
       }
       case "cancel": return await this.#cancel(parent, this.#own(parent, args.call_id));
     }
+  }
+
+  // ------------------------------------------------------------------ discovery
+
+  /** Targets the caller may call, minus itself and members whose configuration changed since the task started (the call itself says why). */
+  #listable(parent: AgentCallParent): CallableAgent[] {
+    const self = keyOf(parent.agent);
+    return this.#callable(parent).filter(agent => keyOf(agent) !== self && !changedMember(parent.team, agent));
+  }
+
+  #cardOf(agent: CallableAgent): AgentPeerCard {
+    try { const card = agent.card?.(); if (card !== undefined) return card; } catch { /* the directory row below still describes it */ }
+    return peerCardOf({ ownerAccountId: agent.ownerAccountId, agentId: agent.agentId, name: agent.name, kind: agent.kind ?? "local", serviceProfile: { intro: agent.summary },
+      maxTaskRuntimeSeconds: agent.maxTaskRuntimeSeconds }, { ownerDisplayName: "", viewer: "other" });
+  }
+
+  #teamFields(agent: CallableAgent) {
+    return { ...(agent.role === undefined ? {} : { role: agent.role.slice(0, 60) }), ...(agent.expectedOutputs ? { expected_outputs: agent.expectedOutputs.slice(0, 1000) } : {}),
+      ...(agent.suggestedWaitSeconds ? { suggested_wait_seconds: agent.suggestedWaitSeconds } : {}) };
+  }
+  #plainView(agent: CallableAgent) {
+    return { agent_id: agent.agentId, owner_account_id: agent.ownerAccountId, name: agent.name.slice(0, 400), summary: agent.summary.slice(0, 400), max_task_runtime_seconds: agent.maxTaskRuntimeSeconds,
+      ...(agent.role === undefined ? {} : { role: agent.role.slice(0, 60) }), ...(agent.whenToCall ? { when_to_call: agent.whenToCall.slice(0, 1000) } : {}),
+      ...(agent.expectedOutputs ? { expected_outputs: agent.expectedOutputs.slice(0, 1000) } : {}), ...(agent.suggestedWaitSeconds ? { suggested_wait_seconds: agent.suggestedWaitSeconds } : {}) };
+  }
+  /** The plain view plus the owner-written card fields; a team's own `when_to_call` for the member stays in place of the owner's. */
+  #richView(agent: CallableAgent, card: AgentPeerCard) {
+    const whenToCall = agent.whenToCall ? undefined : clip(card.whenToCall, 200);
+    return { ...this.#plainView(agent), ...(card.strengths.length === 0 ? {} : { strengths: card.strengths }),
+      ...(whenToCall ? { when_to_call: whenToCall } : {}), ...(card.notFor === "" ? {} : { not_for: clip(card.notFor, 200) }) };
+  }
+
+  /**
+   * Every callable target, with the card fields when they fit. A result must stay under what the Runtime accepts, so an
+   * oversized list first falls back to the plain rows and then drops trailing targets (reported as `omitted`; find reaches them).
+   */
+  #list(parent: AgentCallParent): unknown {
+    const agents = this.#listable(parent);
+    const rich = agents.map(agent => this.#richView(agent, this.#cardOf(agent)));
+    // Room for the wrapper and the `omitted` counter.
+    const budget = AGENT_CALL_LIST_BUDGET_BYTES - 64;
+    let targets: unknown[] = rich;
+    if (jsonBytes(targets) > budget) targets = agents.map(agent => this.#plainView(agent));
+    let omitted = 0;
+    if (jsonBytes(targets) > budget) {
+      let used = 0, kept = 0;
+      for (const item of targets) {
+        used += jsonBytes(item) + 1;
+        if (used > budget) break;
+        kept += 1;
+      }
+      omitted = targets.length - kept;
+      targets = targets.slice(0, kept);
+    }
+    const result = agentCallListResultSchema.safeParse({ targets, ...(omitted === 0 ? {} : { omitted }) });
+    return result.success ? result.data : fail("agent_call_failed");
+  }
+
+  /** Lexical ranking over the same set `list` shows; deterministic, no model call. */
+  #find(parent: AgentCallParent, query: string, limit: number): unknown {
+    const cards = this.#listable(parent).map(agent => ({ ...this.#cardOf(agent), agent }));
+    const matches = rankPeers(query, cards, limit);
+    const rich = matches.map(match => ({ ...this.#richView(match.card.agent, match.card), score: match.score, matched: match.matched }));
+    // At most eight rows, so the plain rows always fit.
+    const targets = jsonBytes(rich) > AGENT_CALL_LIST_BUDGET_BYTES - 64 ? matches.map(match => ({ ...this.#plainView(match.card.agent), score: match.score, matched: match.matched })) : rich;
+    const result = agentCallFindResultSchema.safeParse({ targets });
+    return result.success ? result.data : fail("agent_call_failed");
+  }
+
+  /** The full card of one target the caller could call; anything else fails exactly as `call` would. */
+  #describe(parent: AgentCallParent, targetArg: { agent_id: string; owner_account_id?: string }): unknown {
+    const agent = this.#resolveTarget(parent, targetArg);
+    const card = this.#cardOf(agent);
+    const result = agentCallDescribeResultSchema.safeParse({
+      agent_id: agent.agentId, owner_account_id: agent.ownerAccountId, name: agent.name.slice(0, 400), owner_name: card.ownerDisplayName.slice(0, 400), kind: card.kind,
+      specialty: card.specialty, tagline: card.tagline, intro: card.intro, strengths: card.strengths, when_to_call: card.whenToCall, not_for: card.notFor, examples: card.examples,
+      skills: card.skills, knowledge: card.knowledge, tools: card.tools, max_task_runtime_seconds: agent.maxTaskRuntimeSeconds,
+      ...this.#teamFields(agent), ...(agent.whenToCall ? { team_when_to_call: agent.whenToCall.slice(0, 1000) } : {}),
+    });
+    return result.success ? result.data : fail("agent_call_failed");
   }
 
   // ------------------------------------------------------------------ call / dedup / limits

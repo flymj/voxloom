@@ -597,7 +597,8 @@ export function makeDispatchFixture(
     createQcaDelegateAgent(displayName = "远端专家") {
       return registry.createAgent({
         displayName,
-        instructions: "在云端沙箱里执行独立的调研与验证任务。",
+        instructions: "Private remote instructions.",
+        serviceProfile: { portrait: "robot", specialty: "", tagline: "", intro: "在云端沙箱里执行独立的调研与验证任务。", example: "" },
         modelId: "fixture:model",
         kind: "qca",
         qcaAgentId: "agent_00o8tennlspa8gg24bn9",

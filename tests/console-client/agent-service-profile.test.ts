@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { autoRoleName, publicCapabilitySummary } from "../../src/admin/console/client/features/agents/capability.ts";
 import { publicCapabilitySummary as serverSummary, autoRoleName as serverRole } from "../../src/accounts/agent-capability.ts";
-import { agentDraft, emptyAgentDraft, parseAgent, saveAgent, validateAgentDraft } from "../../src/admin/console/client/features/agents/model.ts";
+import { agentDraft, emptyAgentDraft, parseAgent, parseListText, saveAgent, validateAgentDraft } from "../../src/admin/console/client/features/agents/model.ts";
 
 const empty = { portrait: "engineering", specialty: "", tagline: "", intro: "", example: "" };
 const profile = { portrait: "project", specialty: "项目协作", tagline: "明确下一步", intro: "梳理风险与未决问题。", example: "整理本周进展。" };
@@ -50,4 +50,20 @@ test("the client capability helpers follow the server rules exactly", () => {
   for (const item of cases) expect(publicCapabilitySummary(item)).toBe(serverSummary(item));
   expect(publicCapabilitySummary(null)).toBe("");
   for (const [name, taken] of [["研究员", []], ["研究员", ["研究员"]], [" 研究员 ", ["研究员", "研究员 2"]], ["x".repeat(80), ["x".repeat(60)]], ["Ab", ["aB"]]] as const) expect(autoRoleName(name, taken)).toBe(serverRole(name, taken));
+});
+
+test("collaboration card fields validate on the client and round-trip through parse and save", async () => {
+  const card = { strengths: ["SQL 调优", "合同审阅"], whenToCall: "第一段\n第二段", notFor: "不做前端", examples: ["问题一", "问题二"], cardFacts: "profile" as const };
+  const withCard = { ...profile, ...card };
+  const valid = (serviceProfile: unknown) => validateAgentDraft({ ...emptyAgentDraft(), displayName: "Valid", modelId: "m", serviceProfile } as any, true);
+  expect(valid(withCard)).toBeNull();
+  expect(valid(profile)).toBeNull(); // profiles without the card fields stay valid
+  for (const invalid of [{ strengths: Array.from({ length: 9 }, (_, i) => `s${i}`) }, { strengths: ["x".repeat(41)] }, { strengths: [" "] }, { strengths: "SQL" }, { whenToCall: "w".repeat(301) },
+    { notFor: "<b>x</b>" }, { examples: ["a", "b", "c", "d"] }, { examples: ["a\nb"] }, { cardFacts: "all" }, { surprise: "x" }]) expect(valid({ ...profile, ...invalid })).toBeString();
+  expect(parseAgent({ ...legacy(), serviceProfile: withCard }).serviceProfile).toEqual(withCard);
+  const original = parseAgent({ ...legacy(), serviceProfile: profile });
+  const calls: unknown[] = [];
+  await saveAgent(async (path, options) => { calls.push({ path, options }); return { ...original, revision: 5, serviceProfile: withCard }; }, original, { ...agentDraft(original), serviceProfile: withCard } as any);
+  expect(calls).toEqual([{ path: "/agents/legacy", options: { method: "PATCH", body: { expectedRevision: 4, serviceProfile: withCard } } }]);
+  expect(parseListText(" SQL 调优、合同审阅,，SQL 调优\n\n 慢查询 ")).toEqual(["SQL 调优", "合同审阅", "SQL 调优", "慢查询"]);
 });

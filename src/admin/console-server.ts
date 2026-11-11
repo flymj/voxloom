@@ -72,7 +72,7 @@ import { computeRequireDedicated, decideChannelAdmission, taskPermissionSource, 
 import { buildExecutorModelConfig, startExecutorLinkServer, type ExecutorLinkServer } from "../executor/link-server.ts";
 import { AccountHttp } from "../accounts/http.ts";
 import { PersonalAgentResolver } from "../accounts/personal-tools/agents.ts";
-import { CAPABILITY_MISSING_TEXT, publicCapabilitySummary } from "../accounts/agent-capability.ts";
+import { CAPABILITY_MISSING_TEXT, publicCapabilitySummary, type AgentPeerCard } from "../accounts/agent-capability.ts";
 import { narrowCallables, TeamResolver } from "../accounts/agent-teams.ts";
 import { AgentCatalog } from "../accounts/agent-catalog.ts";
 import { resolveWorkbenchGroupSource } from "../channels/workbench/group-sharing.ts";
@@ -120,7 +120,9 @@ import type { PersonalTaskPolicy } from "../accounts/personal-tools/model.ts";
 import { defaultPersonalTaskPolicy } from "../accounts/personal-tools/runtime-catalog.ts";
 import { resolvePersonalRehearsal } from "../accounts/personal-tools/rehearsal-driver.ts";
 import { tenantRegistryFile } from "../chat/directory.ts";
-import type { AgentRef } from "../chat/model.ts";
+import { PLATFORM_CHAT_OWNER_ID, type AgentRef } from "../chat/model.ts";
+import type { PersonalAgentView } from "../accounts/personal-tools/http-contract.ts";
+import { peerCardOfView, type PeerCardHost } from "../accounts/personal-tools/peer-card.ts";
 import { applyTenantProvisions } from "../accounts/provision-applier.ts";
 import { readManagedProviderProvisions } from "../accounts/provision-connection.ts";
 import { prepareAccountTenant } from "../accounts/tenant-layout.ts";
@@ -1097,13 +1099,21 @@ export async function startAdminConsole(options: {
       const machines = machineDirectory = new AccountMachineDirectory(options.paths, userId => registry.accounts().getUser(userId)?.enabled === true);
       if (rehearsal.warning !== null) console.warn(`VoxLoom ${rehearsal.warning}`);
       if (rehearsal.enabled) console.warn("VoxLoom 个人任务演练模式已开启：不连接 DWS，不执行任何真实个人操作。");
+      const peerCardHost: PeerCardHost = {
+        loadDefinition: ref => loadTenantAgentDefinition(options.paths, { ...ref, revision: 0 }),
+        ownerDisplayName: ownerAccountId => ownerAccountId === PLATFORM_CHAT_OWNER_ID ? "VoxLoom" : registry.accounts().getUser(ownerAccountId)?.displayName ?? "",
+      };
+      const peerCardOfViewFor = (viewerId: string, view: PersonalAgentView): AgentPeerCard => peerCardOfView(peerCardHost, viewerId, view);
       const teamAdmission: TeamAdmissionDeps = {
         teamsOfFresh: owner => teamResolver.teamsOfFresh(owner),
         coordinatedEnabledTeams: (owner, agentId) => teamResolver.coordinatedEnabledTeams(owner, agentId),
         usableAgents: id => resolver.list(id),
+        // Admission only asks for the initiator's own members, so the card is the owner's view of it.
         factsOf: view => {
-          const definition = loadTenantAgentDefinition(options.paths, { ownerAccountId: view.ownerAccountId, agentId: view.agentId, revision: 0 });
-          return definition === null ? undefined : { capabilities: [], skills: definition.skills.map(skill => skill.name) };
+          if (loadTenantAgentDefinition(options.paths, { ownerAccountId: view.ownerAccountId, agentId: view.agentId, revision: 0 }) === null) return undefined;
+          const card = peerCardOfViewFor(view.ownerAccountId, view);
+          return { skills: card.skills, ...(card.strengths.length === 0 ? {} : { strengths: card.strengths }), ...(card.whenToCall === "" ? {} : { whenToCall: card.whenToCall }),
+            ...(card.knowledge.length === 0 ? {} : { knowledge: card.knowledge }), ...(card.tools.length === 0 ? {} : { tools: card.tools }) };
         },
       };
       const platformKbs = await admin.knowloomKbs().catch(() => ({ markdown: "", kbs: [] }));
@@ -1252,7 +1262,8 @@ export async function startAdminConsole(options: {
         collaborationLink: requestId => publicOrigin === null ? null : `${publicOrigin}/#tasks/${requestId}/collab`,
         agentCalls: { callableAgents: (userId, parent) => narrowCallables(resolver.list(userId).map(view => ({ ownerAccountId: view.ownerAccountId, agentId: view.agentId, revision: view.revision,
           name: view.name.slice(0, 400), summary: (publicCapabilitySummary(view.serviceProfile) || CAPABILITY_MISSING_TEXT).slice(0, 400),
-          kind: view.kind, a2aCardUrl: view.a2aCardUrl, a2aAuth: view.a2aAuth, maxTaskRuntimeSeconds: view.maxTaskRuntimeSeconds })), { ref: parent.agent, team: parent.team, role: parent.role }),
+          kind: view.kind, a2aCardUrl: view.a2aCardUrl, a2aAuth: view.a2aAuth, maxTaskRuntimeSeconds: view.maxTaskRuntimeSeconds,
+          card: () => peerCardOfViewFor(userId, view) })), { ref: parent.agent, team: parent.team, role: parent.role }),
           // The owner's worker saved the token in the owner's tenant store; the parent reads that file (never the model) and
           // falls back to the platform store for a single-process deployment.
           a2a: { publicOrigin: publicOrigin ?? null, token: (owner, agentId) => {

@@ -486,6 +486,29 @@ test("service profile editor saves actual typed form values and reads back the p
   expect(h.controller.view().dirty).toBe(false);
 });
 
+test("collaboration card fields are typed, saved as one profile and read back; emptied fields are not stored", async () => {
+  const m = await model(), f = await fixture();
+  const original = await m.saveAgent(f.request, null, { ...m.emptyAgentDraft(), displayName: "Card owner", modelId: "fixture:model" });
+  const calls: Array<{ path: string; options: any }> = [];
+  const h = await editorHarness(m.agentDraft(original), { options: [], efforts: {} }, true, undefined, { original, request: async (path, options) => { calls.push({ path, options }); return f.request(path, options); } });
+  h.input("field-service-strengths", "SQL 调优、合同审阅, SQL 调优\n慢查询诊断");
+  h.input("field-service-whenToCall", "查询变慢、索引设计"); h.input("field-service-notFor", "不做前端页面");
+  h.input("field-service-examples", "这条 SQL 为什么慢？\n\n对比两周留存"); h.input("field-service-cardFacts", "profile", "change");
+  expect(h.controller.view().dirty).toBe(true);
+  h.button("保存配置").click(); expect(await h.saved()).toBe(true);
+  const profile = calls[0]!.options.body.serviceProfile;
+  expect(profile).toMatchObject({ whenToCall: "查询变慢、索引设计", notFor: "不做前端页面", examples: ["这条 SQL 为什么慢？", "对比两周留存"], cardFacts: "profile" });
+  // The server stores the de-duplicated tags.
+  const saved = (await m.loadAgents(f.request))[0]!.serviceProfile;
+  expect(saved.strengths).toEqual(["SQL 调优", "合同审阅", "慢查询诊断"]);
+  expect(h.byId("field-service-strengths").value).toBe("SQL 调优、合同审阅、慢查询诊断");
+  // Clearing a field removes the key; the default "full" is stored as no key at all.
+  h.input("field-service-whenToCall", ""); h.input("field-service-cardFacts", "full", "change");
+  const draft = h.draft().serviceProfile!;
+  expect(Object.hasOwn(draft, "whenToCall")).toBe(false);
+  expect(Object.hasOwn(draft, "cardFacts")).toBe(false);
+});
+
 test("service profile drafts survive refused and unknown saves and ignore late stale editor results", async () => {
   const m = await model();
   const original = m.parseAgent({ ...m.emptyAgentDraft(), agentId: "profile", revision: 1, enabled: true, displayName: "Profile", instructions: "Internal", modelId: "fixture:model" });

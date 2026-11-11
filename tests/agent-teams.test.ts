@@ -225,3 +225,21 @@ test("registry: teams created in the same millisecond list in creation order", (
     expect(registry.teamsCoordinatedBy(U1, "c").map(t => t.name)).toEqual(names);
   } finally { Date.now = realNow; }
 });
+
+test("the coordinator's roster shows what the card knows, not an empty capability line", () => {
+  const registry = open(join(tmp("voxloom-teams-facts-"), "registry.sqlite"));
+  const team = registry.createTeam({ name: "PM", coordinator: ref("c"), members: [member("a", "研究"), member("b", "写作")] });
+  const snapshot = buildTeamSnapshot(team, r => ({ agentRevision: 1, name: r.agentId, capability: `${r.agentId}能力`,
+    ...(r.agentId === "a" ? { facts: { skills: ["issue-tracker"], strengths: ["文献检索", "对比分析"], whenToCall: "需要查资料时", knowledge: ["kb-papers"], tools: ["scholar-mcp"] } }
+      : r.agentId === "b" ? { facts: { skills: [] } } : {}) }));
+  const text = renderTeamInstruction({ snapshot, role: "coordinator", self: ref("c") });
+  expect(text).toContain("擅长：文献检索、对比分析；已启用技能：issue-tracker；知识库：kb-papers；工具：scholar-mcp");
+  expect(text).toContain("自述适合：需要查资料时");
+  expect(text).not.toContain("能力类型");
+  expect(text).not.toContain("（无）；");
+  // A member with nothing to add gets no facts line at all.
+  expect(text).not.toMatch(/已启用技能：（无）/u);
+  // Snapshots frozen before the card existed (capabilities, skills only) still parse and render their old content.
+  const legacy = buildTeamSnapshot(team, r => ({ agentRevision: 1, name: r.agentId, capability: "x", ...(r.agentId === "a" ? { facts: { capabilities: ["assistant"], skills: ["s1"] } } : {}) }));
+  expect(renderTeamInstruction({ snapshot: legacy, role: "coordinator", self: ref("c") })).toContain("能力类型：assistant；已启用技能：s1");
+});

@@ -14,7 +14,10 @@ import {
   resolveWorkbenchTeammate,
   workbenchHandoffNote,
   workbenchPeerTaskText,
+  workbenchTeamInstruction,
+  workbenchTeamRouteInstruction,
 } from "../src/channels/workbench/team.ts";
+import { CAPABILITY_MISSING_TEXT } from "../src/accounts/agent-capability.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { Dispatcher } from "../src/dispatch/dispatcher.ts";
 import type { AgentDefinition, ChannelEvent } from "../src/domain.ts";
@@ -460,4 +463,19 @@ test("does not hand work to a remote Agent the team-route model named anyway", a
     )!,
   ).listConversationMessages();
   expect(leadMessages.some((message) => message.direction === "assistant")).toBe(true);
+});
+
+test("the teammate rosters describe peers from their public profile and never from their private instructions", () => {
+  const agent = (agentId: string, displayName: string, intro: string) => ({
+    agentId, displayName, instructions: `PRIVATE-${agentId} 绝不外传的内部指令`,
+    serviceProfile: { portrait: "engineering", specialty: "", tagline: "", intro, example: "" },
+  }) as unknown as AgentDefinition;
+  const current = agent("me", "幕僚长", "");
+  const mates = [agent("coder", "研发助手", "负责代码实现和评审。"), agent("blank", "空白同事", "")];
+  for (const text of [workbenchTeamInstruction(current, mates), workbenchTeamRouteInstruction(current, mates)]) {
+    expect(text).toContain("负责代码实现和评审。");
+    expect(text).toContain(CAPABILITY_MISSING_TEXT);
+    expect(text).not.toContain("PRIVATE-");
+    expect(text).not.toContain("绝不外传");
+  }
 });

@@ -12,6 +12,7 @@ import type { ExecutorWorkspaceScope } from "../src/executor/workspace-bindings.
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { peerCardOf } from "../src/accounts/agent-capability.ts";
 import { loadTenantAgentDefinition } from "../src/accounts/personal-tools/agent-run.ts";
 import { checkedDeliveryAnswer } from "./helpers/checked-delivery.ts";
 import type { PersonalActionDriver } from "../src/accounts/personal-tools/action-driver.ts";
@@ -139,7 +140,9 @@ async function fixture() {
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true,
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] as PersonalActionId[] }),
-    agentCalls: { callableAgents: () => AGENT_NAMES.map(n => ({ ownerAccountId: USER, agentId: agents[n].agentId, revision: agents[n].revision, name: n, summary: `${n} agent`, maxTaskRuntimeSeconds: 300 })) },
+    agentCalls: { callableAgents: () => AGENT_NAMES.map(n => ({ ownerAccountId: USER, agentId: agents[n].agentId, revision: agents[n].revision, name: n, summary: `${n} agent`, maxTaskRuntimeSeconds: 300,
+      card: () => peerCardOf({ ownerAccountId: USER, agentId: agents[n].agentId, name: n, serviceProfile: { intro: `${n} agent`, strengths: [`${n.toLowerCase()} specialty`], whenToCall: `${n} tasks only`, notFor: "payroll" }, maxTaskRuntimeSeconds: 300, facts: { skills: [`${n.toLowerCase()}-skill`] } },
+        { ownerDisplayName: "Owner", viewer: "owner" }) })) },
     execution: { paths, executor: { link: () => (server === null ? null : observed), boundaryVerified: () => true }, driver, loadAgent: (_p, ref) => registry.getAgent(ref.agentId) ?? loadTenantAgentDefinition(_p, ref) },
   });
   cleanups.push(() => service.close());
@@ -237,6 +240,30 @@ test("a) A calls B through the executor; B answers; A's next turn sees the resul
   expect(aView.collaboration?.children[0]).toMatchObject({ childRequestId: bId, state: "completed", targetAgentId: f.agents.BETA.agentId, depth: 1 });
   expect(f.runRefs).toHaveLength(2); // both runs went through the executor child
   expect(hostStarts!).toHaveBeenCalledTimes(0);
+}, 90_000);
+
+test("f) A finds and describes a peer through the executor: the card fields reach the model", async () => {
+  const f = await fixture();
+  f.upstream.scripts.ALPHA = [
+    () => ({ tool: "agent_call.find", args: { query: "who has beta specialty?", limit: 3 } }),
+    () => ({ tool: "agent_call.describe", args: { target: target(f, "BETA") } }),
+    () => ({ tool: "agent_call.find", args: { query: "zzqq nothing" } }),
+  ];
+  f.upstream.finals.ALPHA = "A-FINAL-ANSWER";
+  const aId = (await f.start("ALPHA", "look around")).request.requestId;
+  const done = await f.until(aId, v => v.status === "completed");
+  expect(f.upstream.seen.ALPHA.missing).toEqual([]);
+  expect(done.result?.text).toBe("A-FINAL-ANSWER");
+  const results = f.upstream.seen.ALPHA.results;
+  expect(results).toHaveLength(3);
+  const found = JSON.parse(results[0]!).output;
+  expect(found.targets[0]).toMatchObject({ agent_id: f.agents.BETA.agentId, owner_account_id: USER, name: "BETA", strengths: ["beta specialty"], when_to_call: "BETA tasks only", not_for: "payroll" });
+  expect(found.targets[0].matched).toContain("strengths");
+  expect(found.targets[0].score).toBeGreaterThan(0);
+  const described = JSON.parse(results[1]!).output;
+  expect(described).toMatchObject({ agent_id: f.agents.BETA.agentId, owner_name: "Owner", strengths: ["beta specialty"], skills: ["beta-skill"], not_for: "payroll", kind: "local" });
+  expect(JSON.parse(results[2]!).output).toEqual({ targets: [] });
+  expect(f.calls(aId)).toHaveLength(0); // discovery starts no child
 }, 90_000);
 
 test("b) B asks a question: A's call returns input_required, send_input resumes B, B completes", async () => {

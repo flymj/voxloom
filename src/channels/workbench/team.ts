@@ -1,4 +1,5 @@
 import type { AgentDefinition, ChannelEvent } from "../../domain.ts";
+import { CAPABILITY_MISSING_TEXT, publicCapabilitySummary } from "../../accounts/agent-capability.ts";
 import { canFrontConversation } from "../../qca/remote-agent.ts";
 import { WORKBENCH_SENDER_ID } from "./model.ts";
 
@@ -104,13 +105,19 @@ export function parseWorkbenchTeamDecision(text: string): WorkbenchTeamDecision 
   };
 }
 
+/** A teammate as the roster describes it: the public profile text only, never the private instructions. */
+function teammateSummary(agent: AgentDefinition, maximum: number): string {
+  const text = publicCapabilitySummary(agent.serviceProfile) || CAPABILITY_MISSING_TEXT;
+  return text.replace(/\s+/gu, " ").trim().slice(0, maximum);
+}
+
 export function workbenchTeamInstruction(
   current: AgentDefinition,
   teammates: readonly AgentDefinition[],
 ): string {
   if (teammates.length === 0) return "";
   const lines = teammates.map((agent) => {
-    const summary = agent.instructions.replace(/\s+/gu, " ").trim().slice(0, 120);
+    const summary = teammateSummary(agent, 120);
     return `- ${agent.displayName} (${agent.agentId})：${summary}`;
   });
   return [
@@ -130,7 +137,7 @@ export function workbenchTeamRouteInstruction(
     return {
       agentId: agent.agentId,
       displayName: agent.displayName,
-      summary: agent.instructions.replace(/\s+/gu, " ").trim().slice(0, 160),
+      summary: teammateSummary(agent, 160),
     };
   });
   return [

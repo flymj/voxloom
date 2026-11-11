@@ -8,6 +8,7 @@ import {
   pinRemoteDelegate,
   type QcaDelegateProbe,
 } from "../src/qca/delegate-roster.ts";
+import { CAPABILITY_MISSING_TEXT } from "../src/accounts/agent-capability.ts";
 import { DEFAULT_PUBLIC_PATH_POLICY } from "../src/presentation/public-path-policy.ts";
 import type { AgentDefinition } from "../src/domain.ts";
 import { Registry } from "../src/storage/registry.ts";
@@ -31,11 +32,13 @@ afterEach(() => {
 function qcaAgent(
   registry: Registry,
   displayName: string,
-  instructions: string,
+  intro: string,
+  instructions = "Private remote instructions.",
 ): AgentDefinition {
   return registry.createAgent({
     displayName,
     instructions,
+    serviceProfile: { portrait: "robot", specialty: "", tagline: "", intro: intro.slice(0, 600), example: "" },
     modelId: "fixture:model",
     kind: "qca",
     qcaAgentId: "agent_00o8tennlspa8gg24bn9",
@@ -74,11 +77,20 @@ describe("buildRemoteDelegateRoster", () => {
     );
   });
 
-  test("truncates a long instruction set into a bounded summary", () => {
+  test("truncates a long public profile into a bounded summary", () => {
     const registry = openRegistry();
-    qcaAgent(registry, "远端专家", "审".repeat(900));
+    qcaAgent(registry, "远端专家", "审".repeat(600));
     const roster = buildRemoteDelegateRoster(registry, DEFAULT_PUBLIC_PATH_POLICY);
     expect(Array.from(roster[0]!.summary)).toHaveLength(240);
+  });
+
+  test("summarises from the public profile and never from the private instructions", () => {
+    const registry = openRegistry();
+    qcaAgent(registry, "远端专家", "做许可证审查。", "SECRET-INSTRUCTIONS 只给本 Agent");
+    qcaAgent(registry, "空白专家", "", "SECRET-INSTRUCTIONS 只给本 Agent");
+    const roster = buildRemoteDelegateRoster(registry, DEFAULT_PUBLIC_PATH_POLICY);
+    expect(roster.map((entry) => entry.summary).sort()).toEqual(["做许可证审查。", CAPABILITY_MISSING_TEXT].sort());
+    expect(JSON.stringify(roster)).not.toContain("SECRET");
   });
 
   test("clips a display name that sanitization expanded past the bound", () => {

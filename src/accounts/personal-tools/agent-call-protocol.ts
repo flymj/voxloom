@@ -9,7 +9,7 @@
 import { z } from "zod";
 import { AGENT_CALL_LIMITS } from "./agent-call-limits.ts";
 
-export const AGENT_CALL_OPERATIONS = ["list", "call", "submit", "wait", "get", "send_input", "cancel"] as const;
+export const AGENT_CALL_OPERATIONS = ["list", "find", "describe", "call", "submit", "wait", "get", "send_input", "cancel"] as const;
 export type AgentCallOperation = (typeof AGENT_CALL_OPERATIONS)[number];
 
 export const AGENT_CALL_STATES = ["submitted", "running", "input_required", "auth_required", "completed", "failed", "cancelled", "unknown"] as const;
@@ -50,6 +50,8 @@ const artifactRefs = z.array(z.string().uuid()).max(32).optional();
 
 export const agentCallArgsSchemas = {
   list: z.object({}).strict(),
+  find: z.object({ query: z.string().min(1).max(500), limit: z.number().int().min(1).max(8).optional() }).strict(),
+  describe: z.object({ target: agentCallTargetSchema }).strict(),
   call: z.object({ target: agentCallTargetSchema, message, data, artifacts: artifactRefs, wait_seconds: waitSeconds }).strict(),
   submit: z.object({ target: agentCallTargetSchema, message, data, artifacts: artifactRefs }).strict(),
   wait: z.object({ call_id: callId, wait_seconds: waitSeconds }).strict(),
@@ -73,6 +75,8 @@ export const agentCallArtifactRefSchema = z.object({
 
 export const agentCallInvocationSchema = z.discriminatedUnion("operation", [
   z.object({ operation: z.literal("list"), args: agentCallArgsSchemas.list }).strict(),
+  z.object({ operation: z.literal("find"), args: agentCallArgsSchemas.find }).strict(),
+  z.object({ operation: z.literal("describe"), args: agentCallArgsSchemas.describe }).strict(),
   z.object({ operation: z.literal("call"), args: agentCallArgsSchemas.call }).strict(),
   z.object({ operation: z.literal("submit"), args: agentCallArgsSchemas.submit }).strict(),
   z.object({ operation: z.literal("wait"), args: agentCallArgsSchemas.wait }).strict(),
@@ -83,15 +87,39 @@ export const agentCallInvocationSchema = z.discriminatedUnion("operation", [
 export type AgentCallInvocation = z.infer<typeof agentCallInvocationSchema>;
 
 const short = z.string().max(400);
+export const AGENT_CALL_FIND_LIMIT_DEFAULT = 5;
+const strengthTag = z.string().max(40);
+/** Lists and finds stay within this many UTF-8 bytes (the Runtime refuses results over 64 KiB); see agent-calls.ts. */
+export const AGENT_CALL_LIST_BUDGET_BYTES = 32 * 1024;
 export const agentCallTargetViewSchema = z.object({
   agent_id: agentId, owner_account_id: accountId, name: short, summary: short,
   /** How long one run of the target may take at most; null means no time limit. */
   max_task_runtime_seconds: z.number().int().min(1).nullable(),
+  /** Owner-written card fields, present when filled in. `when_to_call` is the team's wording for a team member (below), else the owner's, cut to 200. */
+  strengths: z.array(strengthTag).max(8).optional(), not_for: z.string().max(200).optional(),
   /** Team role view; present only when the caller coordinates a team (design 2026-10-08 §2.2). */
   role: z.string().max(60).optional(), when_to_call: z.string().max(1000).optional(),
   expected_outputs: z.string().max(1000).optional(), suggested_wait_seconds: z.number().int().min(1).max(AGENT_CALL_LIMITS.maxWaitSeconds).optional(),
 }).strict();
-export const agentCallListResultSchema = z.object({ targets: z.array(agentCallTargetViewSchema).max(256) }).strict();
+export const agentCallListResultSchema = z.object({
+  targets: z.array(agentCallTargetViewSchema).max(256),
+  /** Callable targets left out to keep the result small; use find to reach them. */
+  omitted: z.number().int().min(1).optional(),
+}).strict();
+export const agentCallFindResultSchema = z.object({
+  targets: z.array(agentCallTargetViewSchema.extend({ score: z.number().int().min(1), matched: z.array(z.string().max(20)).max(12) }).strict()).max(8),
+}).strict();
+const labelList = (max: number) => z.array(z.string().max(80)).max(max);
+/** The full card of one callable target; team fields appear only for a coordinator's team members. */
+export const agentCallDescribeResultSchema = z.object({
+  agent_id: agentId, owner_account_id: accountId, name: short, owner_name: z.string().max(400), kind: z.enum(["local", "a2a"]),
+  specialty: z.string().max(60), tagline: z.string().max(100), intro: z.string().max(600),
+  strengths: z.array(strengthTag).max(8), when_to_call: z.string().max(300), not_for: z.string().max(300), examples: z.array(z.string().max(250)).max(4),
+  skills: labelList(64), knowledge: labelList(16), tools: labelList(16),
+  max_task_runtime_seconds: z.number().int().min(1).nullable(),
+  role: z.string().max(60).optional(), team_when_to_call: z.string().max(1000).optional(),
+  expected_outputs: z.string().max(1000).optional(), suggested_wait_seconds: z.number().int().min(1).max(AGENT_CALL_LIMITS.maxWaitSeconds).optional(),
+}).strict();
 
 /** What the calling model sees of one call: state, the child's committed answer or question, never ids beyond the call. */
 export const agentCallStatusSchema = z.object({
@@ -112,11 +140,12 @@ export const agentCallStatusSchema = z.object({
 }).strict();
 export type AgentCallStatus = z.infer<typeof agentCallStatusSchema>;
 
-export const agentCallResultSchema = z.union([agentCallListResultSchema, agentCallStatusSchema]);
+export const agentCallResultSchema = z.union([agentCallListResultSchema, agentCallFindResultSchema, agentCallDescribeResultSchema, agentCallStatusSchema]);
 export type AgentCallResult = z.infer<typeof agentCallResultSchema>;
 
 export function agentCallResultSchemaFor(operation: AgentCallOperation): z.ZodTypeAny {
-  return operation === "list" ? agentCallListResultSchema : agentCallStatusSchema;
+  return operation === "list" ? agentCallListResultSchema : operation === "find" ? agentCallFindResultSchema
+    : operation === "describe" ? agentCallDescribeResultSchema : agentCallStatusSchema;
 }
 
 /** The parent-side port the link server forwards executor invocations to. `toolCallId` is the model's tool call id: the idempotency key of call/submit. */
@@ -128,9 +157,11 @@ export interface AgentCallExecutionPort {
 
 export const AGENT_CALL_INSTRUCTION = [
   "你可以通过 agent_call.* 调用其他 Agent 完成子任务，然后用结果继续自己的工作：",
-  "agent_call.list 列出你当前可调用的 Agent；agent_call.call 把一项明确的任务交给某个 Agent 并等待结果（可设 wait_seconds）；",
+  "agent_call.list 列出你当前可调用的 Agent（含擅长、何时调用、不适合的任务）；agent_call.find 按任务描述找最合适的几位；agent_call.describe 查看某一位的完整名片；",
+  "agent_call.call 把一项明确的任务交给某个 Agent 并等待结果（可设 wait_seconds）；",
   "返回 still_waiting 时用 agent_call.wait 继续等；返回 input_required 时先根据已有信息用 agent_call.send_input 回答它的问题，答不了再向用户提问；",
   "agent_call.submit 只提交不等待，之后用 agent_call.get / wait 取结果；agent_call.cancel 取消。",
   "目标的 max_task_runtime_seconds 是它单次运行的时长上限，null 表示不限时；wait_seconds 只是本次观察窗口，必要时多次 wait。",
   "每次调用都由系统按你的身份和权限独立检查，调用深度、次数和总预算有限，预算不足时会明确告知；请把子任务写清楚范围、截止要求和完成标准，不要把同一件事重复提交。",
+  "要把任务交给擅长领域之外的 Agent 前，先用 find 或 list 看看谁合适：优先选 when_to_call 与任务相符的，不要把 not_for 里写明的任务交给它；list 返回 omitted 时说明还有未列出的，用 find 查找。回答时说明哪些部分由谁完成。",
 ].join("");

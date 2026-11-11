@@ -144,18 +144,36 @@ export const agentSkillsSchema = z
   .default([]);
 
 /** Plain public copy, independent of the Agent's private execution instructions. */
-const serviceProfileText = (max: number, paragraphs = false) => z.string().max(max).refine(
-  value => !(paragraphs ? /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u : /[\u0000-\u001f\u007f-\u009f]/u).test(value)
+const isPlainProfileText = (value: string, paragraphs: boolean): boolean =>
+  !(paragraphs ? /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u : /[\u0000-\u001f\u007f-\u009f]/u).test(value)
     && !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(value)
-    && !/<(?:\/?[a-z]|!|\?)[^>]*>/iu.test(value),
-  "Service profile must contain plain text without controls, malformed Unicode or HTML",
+    && !/<(?:\/?[a-z]|!|\?)[^>]*>/iu.test(value);
+const PLAIN_PROFILE_MESSAGE = "Service profile must contain plain text without controls, malformed Unicode or HTML";
+const serviceProfileText = (max: number, paragraphs = false) => z.string().max(max).refine(
+  value => isPlainProfileText(value, paragraphs), PLAIN_PROFILE_MESSAGE,
 );
+export const MAX_PROFILE_STRENGTHS = 8;
+export const MAX_PROFILE_EXAMPLES = 3;
+/** Short tags, trimmed and de-duplicated case-insensitively (first spelling wins). */
+const profileStrengths = z.array(z.string().trim().min(1).max(40).refine(value => isPlainProfileText(value, false), PLAIN_PROFILE_MESSAGE))
+  .max(MAX_PROFILE_STRENGTHS).transform(items => {
+    const seen = new Set<string>();
+    return items.filter(item => { const key = item.toLowerCase(); if (seen.has(key)) return false; seen.add(key); return true; });
+  });
+export const AGENT_CARD_FACTS = ["full", "profile"] as const;
+// The peer-card fields are optional: profiles stored before they existed parse unchanged and keep their exact stored JSON.
 export const agentServiceProfileSchema = z.object({
   portrait: z.enum(["engineering", "project", "research", "panda", "fox", "cat", "robot"]),
   specialty: serviceProfileText(60),
   tagline: serviceProfileText(100),
   intro: serviceProfileText(600, true),
   example: serviceProfileText(250),
+  strengths: profileStrengths.optional(),
+  whenToCall: serviceProfileText(300, true).optional(),
+  notFor: serviceProfileText(300, true).optional(),
+  examples: z.array(serviceProfileText(250)).max(MAX_PROFILE_EXAMPLES).optional(),
+  /** What other accounts see of the derived facts (skills, knowledge, tools): absent means "full". */
+  cardFacts: z.enum(AGENT_CARD_FACTS).optional(),
 }).strict();
 export type AgentServiceProfile = z.infer<typeof agentServiceProfileSchema>;
 export const DEFAULT_AGENT_SERVICE_PROFILE: AgentServiceProfile = {

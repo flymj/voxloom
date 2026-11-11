@@ -139,6 +139,7 @@ const RECONCILE_BOUND_MS = 30_000;
 import { AgentCallError } from "./agent-call-protocol.ts";
 import { AgentCallCoordinator, type AgentCallParentIdentity, type CallableAgent } from "./agent-calls.ts";
 import { narrowCallables } from "../agent-teams.ts";
+import { peerCardOf, peerFactsOf } from "../agent-capability.ts";
 import { PLATFORM_OWNER_ACCOUNT_ID } from "./channel-ledger.ts";
 import type { GrantResolver } from "../../grants/resolver.ts";
 import { builtinSkillIndex } from "../../skills/host-skills.ts";
@@ -903,7 +904,9 @@ export class PersonalToolsService implements PersonalHttpService {
           const agent = this.mcpEntryAgent(entry);
           return agent === null ? [] : [{ ownerAccountId: entry.ownerAccountId, agentId: entry.agentId, revision: agent.revision,
             kind: "local" as const, name: agent.displayName, summary: agent.serviceProfile.intro.slice(0, 400),
-            maxTaskRuntimeSeconds: agent.limits.maxTaskRuntimeSeconds }];
+            maxTaskRuntimeSeconds: agent.limits.maxTaskRuntimeSeconds,
+            card: () => peerCardOf({ ownerAccountId: entry.ownerAccountId, agentId: entry.agentId, name: agent.displayName, serviceProfile: agent.serviceProfile,
+              maxTaskRuntimeSeconds: agent.limits.maxTaskRuntimeSeconds, facts: peerFactsOf(agent) }, { ownerDisplayName: "", viewer: userId === entry.ownerAccountId ? "owner" : "other" }) }];
         });
         return [...ordinary, ...narrowCallables(entries, { ref: parent.agent, team: parent.team, role: parent.role })];
       };

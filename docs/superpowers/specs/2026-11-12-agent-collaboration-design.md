@@ -1,0 +1,213 @@
+# Agent collaboration: any Agent can lead, peers know each other
+
+Date: 2026-11-12. Status: architecture for implementation, slices C1–C5.
+
+## 1. Direction
+
+Set by the owner on 2026-11-12: **there is no fixed main Agent.** Organization
+is flexible and the user decides who they talk to. Whichever Agent the user
+addresses leads that request: it may do the work itself or dispatch parts of
+it to peers it can discover and judge by their strong points.
+
+Consequences:
+
+- "Main" is a property of a request (the Agent the user addressed), not of an
+  Agent or a team. Every Agent needs the same dispatch ability on every
+  surface where a user can address it.
+- A team stays what it is today: an optional, saved arrangement (roster,
+  roles, call policy) for people who want a fixed structure. It is never a
+  precondition for collaboration.
+- To choose well, a lead needs a faithful, comparable description of each
+  peer and evidence of how the peer has done. To choose whom to talk to, the
+  user needs the same information.
+
+## 2. Where the code is today (survey 2026-11-12)
+
+- `agent_call` (`src/accounts/personal-tools/agent-call-protocol.ts`,
+  `agent-calls.ts`) is the only real dispatch primitive: `list`, `call`,
+  `submit`, `wait`, `get`, `send_input`, `cancel`; persistent records; depth,
+  cycle and budget limits; results, questions and holds return to the caller.
+  It is not feature-gated. The callable set is the initiator's usable Agents
+  (own + granted to their groups), narrowed by a team when one applies.
+- Eight other paths exist with their own directories, identities, mention
+  parsers and loop guards: the legacy Workbench conversation-mode router
+  (`channels/workbench/team.ts`, dispatcher), Workbench rooms (human
+  `@handle` only), Chat API rooms (reply-mention relay), A2A in and out, QCA
+  remote delegates, MCP task tools, the task connector, Aerie advisors.
+- A caller sees a peer as a name and one string of at most 400 characters
+  (first non-empty of intro / tagline / specialty). Skills, knowledge bases,
+  examples and track record are not shown. Team `facts.capabilities` is
+  always empty. Two paths summarise peers from the first characters of their
+  **private instructions** (`team.ts`, `qca/delegate-roster.ts`).
+- Runs under a Workbench delegation (rooms, group-shared Agents) get no
+  `agent_call`, no knowledge bases and no MCP. Conversation-mode runs get no
+  `agent_call` either.
+- A dispatch cannot outlive the dispatcher's run: when the parent ends its
+  children are cancelled; one wait is at most 600 s.
+- Raw track-record data exists and is unused: `agent_calls`,
+  `personal_requests` outcomes, `telemetry_runs`.
+
+## 3. Principles
+
+1. **One collaboration core.** `agent_call` is the only way one Agent's run
+   starts another Agent's run. Other paths are folded into it or retired; none
+   gets a second loop guard or directory.
+2. **One peer description.** A single function builds the peer card from an
+   Agent's public profile and derived facts. Every surface that shows a peer
+   to a model or a person uses it. Private instructions never feed it.
+3. **The requester's rights bound the call.** A lead may call exactly the
+   Agents its requester may use, narrowed by the surface (room members) and by
+   a team policy when one applies. Dispatching never widens anyone's access.
+4. **The user stays in charge of addressing.** No hidden router picks an
+   Agent for a message. A message goes to whom the user addressed, or to a
+   default the user configured.
+5. **Evidence over self-description.** A card shows what the owner wrote and,
+   separately, what the system observed.
+
+## 4. Peer card
+
+```ts
+interface AgentPeerCard {
+  agentId; ownerAccountId; name; ownerDisplayName;
+  kind: "local" | "a2a";
+  // owner-written (serviceProfile)
+  specialty: string;            // ≤ 60
+  tagline: string;              // ≤ 100
+  intro: string;                // ≤ 600
+  strengths: string[];          // new, ≤ 8 × ≤ 40: short tags, e.g. "SQL 调优", "合同审阅"
+  whenToCall: string;           // new, ≤ 300: tasks to hand over
+  notFor: string;               // new, ≤ 300: tasks it should not get
+  examples: string[];           // from serviceProfile.example (+ new list, ≤ 3 × ≤ 250)
+  // derived facts, shown when the owner allows (cardFacts: "full" | "profile")
+  skills: string[];             // skill names
+  knowledge: string[];          // knowledge-base labels
+  tools: string[];              // MCP server labels / plugin names
+  maxTaskRuntimeSeconds: number | null;
+  // observed (C2)
+  record?: { windowDays: 30; handled: number; completed: number; failed: number;
+             medianSeconds: number | null; lastActiveAt: string | null };
+}
+```
+
+- Built by `peerCardOf(...)` in `src/accounts/personal-tools/agent-capability.ts`
+  (the module that already owns `publicCapabilitySummary` and the "never use
+  instructions" rule). `publicCapabilitySummary` becomes a projection of the
+  card.
+- New profile fields are optional; an Agent without them still has a card.
+  When `strengths`/`whenToCall` are empty the Console editor offers a draft
+  the owner can accept or edit (drafting uses the Agent's public profile and
+  skill names only, never its instructions, and never saves by itself).
+- `cardFacts` defaults to `"full"` for an owner's own Agents and applies to
+  what other accounts see of a shared Agent; `"profile"` hides skills,
+  knowledge and tools from non-owners.
+
+Where the card is used: `agent_call.list|find|describe`, the team roster
+instruction (replacing the empty "能力类型"), the A2A agent card (description,
+tags from `strengths`, real `examples`), the legacy roster summaries
+(`team.ts`, `qca/delegate-roster.ts` stop reading instructions), room rosters,
+and the Workbench/Console peer views.
+
+## 5. Discovery for the lead
+
+`agent_call` gains two read operations and a richer list:
+
+| Operation | Returns |
+|---|---|
+| `list {}` | every callable target, compact: name, summary, `strengths`, `when_to_call` (≤ 200), record one-liner; team role fields as today |
+| `find {query, limit ≤ 8}` | the best matches for a task description, each with match reasons; ranking is lexical over the card (name, specialty, strengths, whenToCall, skills, knowledge, examples) with CJK-aware tokenisation; no model call, deterministic |
+| `describe {target}` | the full card, including examples, facts and record |
+
+The run instruction tells the lead to `find` or `list` before delegating
+outside its own strengths, to prefer peers whose `when_to_call` fits, to
+respect `not_for`, and to say in its answer who did what.
+
+Ranking stays lexical on purpose: it is explainable, cheap, has no new
+dependency, and the lead model does the semantic judgement on the short list.
+
+## 6. Track record (C2)
+
+One aggregate per Agent over a 30-day window, computed from existing rows
+(`agent_calls` where the Agent was the target, `personal_requests` it ran):
+handled, completed, failed, median duration, last active. No new write path;
+a read-side query with a short cache.
+
+- Callers (people and leads who may call the Agent) see the coarse aggregate.
+- The owner sees detail in the Console: recent delegated tasks with outcome
+  and duration, and the same aggregate.
+- Caller feedback (a lead or user marking a result unhelpful) is a later
+  addition; the aggregate has a slot for it but C2 does not collect it.
+
+## 7. Leading from any surface (C3)
+
+The same rule everywhere: the addressed Agent's run gets `agent_call`, bound
+to the requester's usable set.
+
+| Surface | Today | Target |
+|---|---|---|
+| Personal task (Console, DingTalk/Workbench private task) | `agent_call` | unchanged |
+| Workbench 1:1, conversation mode | legacy router: `@name` or a router-model handoff | the Agent's run gets `agent_call`; the legacy router and its instruction-based roster are removed |
+| Workbench room | only human-mentioned Agents run, no dispatch | the mentioned Agent leads; callable set = room `agentRefs` ∩ requester's usable set; un-mentioned messages run nothing unless the room has a default addressee chosen by whoever manages the room |
+| Group-shared Agent (1:1) | no dispatch | callable set = the requester's usable set (their own Agents and Agents shared to their groups) |
+| Chat API room | reply-mention relay with its own chain caps | relay removed; the mentioned Agent dispatches through `agent_call` |
+| DingTalk group | one robot = one Agent | the robot's Agent leads for a registered sender exactly like a personal task; unregistered senders stay on the read-only route |
+
+Identity of a child run under a delegation: the child runs as today's shared
+runs do (owner's account, `account_share` delegation, the capabilities the
+owner shared), with the requester as initiator for authorization and
+attribution. A delegated run's children are therefore never more capable
+than opening that peer directly would be for the same requester.
+
+Limits (depth, children per task, tasks per chain, cycle check) are the
+existing ones; no surface gets its own guard.
+
+The Workbench shows who led and who helped: each child call appears in the
+lead's transcript as a collapsible activity row (peer, brief, state, result
+excerpt), fed by the existing collaboration records.
+
+## 8. Dispatch that outlives a turn (C4)
+
+`submit` gains `detached: true`: the child is not cancelled when the lead's
+run ends. When it settles, the result is delivered to the lead's conversation
+as a system-authored follow-up that wakes the lead for a short turn ("peer X
+finished: …"), using the wake path loops already use. Bounds: at most 4
+detached children per conversation, each with its own runtime limit; the
+user can see and cancel them in the conversation's activity list. Detached
+children of a cancelled conversation are cancelled.
+
+## 9. Addressing in the Workbench (C5)
+
+- The rail and the room member list show each Agent's card (strengths,
+  when to call, record) so the user can decide whom to talk to.
+- A room manager may set a default addressee for un-mentioned messages, or
+  leave it empty (today's behaviour).
+- The composer's `@` menu shows specialty and strengths next to each name.
+
+## 10. Slices
+
+| Slice | Content | Boundary change |
+|---|---|---|
+| C1 | Peer card: profile fields, `peerCardOf`, `list` enrichment, `find`, `describe`, lead instruction, team roster and A2A card on the card, instruction-derived summaries removed, Console editor fields | none: read-side only, same callable set |
+| C2 | Track record aggregate; shown in cards and the Console | none |
+| C3 | `agent_call` in conversation mode, rooms, shared Agents; legacy router and chat relay removed; transcript activity rows | **yes**: delegated runs may call peers within the requester's usable set |
+| C4 | Detached dispatch with wake-up | **yes**: children may outlive the lead's run |
+| C5 | Workbench: cards in rail/room/@ menu, room default addressee | none |
+
+C3 and C4 change run-time boundaries and each gets a real-executor e2e case
+and a box run before it is considered done (unit suites do not see Runtime
+capability registration).
+
+## 11. Decisions taken with the owner's direction, and defaults I chose
+
+- No fixed main; the addressed Agent leads (owner, 2026-11-12).
+- Un-mentioned room messages: nothing runs unless a default addressee is set
+  by the room's manager (follows "the user decides who they talk to").
+- Track record: coarse aggregate to callers, detail to the owner (my default).
+- Order C1 → C5 as above (my default): the card helps today's teams at once
+  and everything later depends on it.
+
+## 12. Not in scope
+
+Automatic content-based routing of messages to Agents, cross-robot
+coordination in DingTalk groups, reputation scores or rankings beyond the
+plain aggregate, model-written cards saved without the owner's review,
+changes to the task connector's fixed Agent per instance.
