@@ -1,0 +1,10 @@
+{
+  "wb.title": "VoxLoom Workbench",
+  "wb.rail.label": "会话",
+  "wb.rail.empty": "会话会显示在这里。",
+  "wb.stage.label": "对话",
+  "wb.stage.empty": "选择一个会话开始。",
+  "wb.skin.title": "外观",
+  "wb.skin.system": "跟随系统",
+  "wb.skin.systemHint": "随设备在浅色与深色之间切换。"
+}

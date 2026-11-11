@@ -42,6 +42,8 @@ import type { CredentialStore } from "../../secrets/credential-store.ts";
 import { RevisionConflictError, type Registry } from "../../storage/registry.ts";
 import type { WorkspaceManager } from "../../workspaces/workspace-manager.ts";
 import { canFrontConversation } from "../../qca/remote-agent.ts";
+import { renderWorkbenchAppHtml } from "./app-html.ts";
+import { WORKBENCH_APP_CSS, WORKBENCH_APP_JS } from "./client/generated.ts";
 import { isWorkbenchFontName, loadWorkbenchFontInfo, WORKBENCH_FONT_FILES, workbenchFontFaceCss, workbenchFontVersions } from "./fonts.ts";
 import {
   WORKBENCH_CSS,
@@ -261,6 +263,8 @@ export interface WorkbenchSessionTeam {
 export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration {
   #pageCss: Promise<string> | undefined;
   #pageHtml: Promise<string> | undefined;
+  #appHtml: Promise<string> | undefined;
+  #appCss: Promise<string> | undefined;
   #groupSharing: WorkbenchGroupSharing | null = null;
   #rooms: WorkbenchRooms | null = null;
   readonly #credentials: Pick<CredentialStore, "getDingTalkSecret">;
@@ -764,6 +768,17 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     if (request.method === "GET" && url.pathname === "/assets/workbench.css") {
       this.#pageCss ??= workbenchFontFaceCss().then((faces) => faces + WORKBENCH_CSS);
       return textResponse(await this.#pageCss, "text/css; charset=utf-8");
+    }
+    if (request.method === "GET" && url.pathname === "/next") {
+      this.#appHtml ??= workbenchFontVersions().then(renderWorkbenchAppHtml);
+      return textResponse(await this.#appHtml, "text/html; charset=utf-8");
+    }
+    if (request.method === "GET" && url.pathname === "/assets/workbench-app.css") {
+      this.#appCss ??= workbenchFontFaceCss().then((faces) => faces + WORKBENCH_APP_CSS);
+      return textResponse(await this.#appCss, "text/css; charset=utf-8");
+    }
+    if (request.method === "GET" && url.pathname === "/assets/workbench-app.js") {
+      return textResponse(WORKBENCH_APP_JS, "text/javascript; charset=utf-8");
     }
     if (url.pathname.startsWith("/assets/fonts/")) {
       if (request.method !== "GET" && request.method !== "HEAD") return imeMethodNotAllowed();

@@ -1,0 +1,10 @@
+{
+  "wb.title": "VoxLoom Workbench",
+  "wb.rail.label": "Conversations",
+  "wb.rail.empty": "Conversations will appear here.",
+  "wb.stage.label": "Conversation",
+  "wb.stage.empty": "Pick a conversation to start.",
+  "wb.skin.title": "Appearance",
+  "wb.skin.system": "Follow system",
+  "wb.skin.systemHint": "Light or dark, following your device."
+}
