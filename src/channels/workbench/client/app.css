@@ -1749,3 +1749,71 @@ button:disabled.bg-danger {
   }
 }
 
+
+/* Transcript, Markdown and code styles adapted from OpenMausBot src/styles.css: 1234-1301 (chat-md, bubble padding,
+   table and code outlines), 1303-1346 (rtl line height, code actions on touch), 2043-2063 (turn-answer) and
+   1882-1885 (chat-column). */
+.chat-md :is(p, li, h1, h2, h3, h4, blockquote) { overflow-wrap: anywhere; }
+.chat-text,
+.chat-md {
+  line-height: 1.75;
+  font-family: var(--font-sans);
+}
+.chat-md :is(strong, b) { font-weight: 600; }
+[data-chat-bubble="simple"] :is(.chat-md, .chat-text),
+[data-chat-bubble="simple"].chat-text { line-height: 22px; }
+[data-chat-bubble="simple"] .chat-md > * + * { margin-top: 10px; }
+/* No lone last word in a bubble or a reply's paragraphs. */
+[data-chat-bubble="simple"],
+.chat-md :is(p, li, blockquote) { text-wrap: pretty; }
+[data-chat-bubble="simple"] .chat-md > * + .md-heading { margin-top: 18px; }
+[data-chat-bubble="simple"] .chat-md > .md-heading:first-child { margin-top: 0; }
+/* A short line keeps the tight chat bubble; a structured reply gets room to breathe. */
+[data-chat-bubble="simple"]:has(> .chat-md > :is(.md-heading, ul, ol, blockquote), > .chat-md pre) { padding: 12px 16px; }
+/* A table or code block inside a bubble is drawn in lines on the bubble, not as another grey box. */
+[data-chat-bubble="simple"] [data-table-card] {
+  width: 100%;
+  border-radius: 12px;
+  background: transparent;
+  outline: 1px solid color-mix(in srgb, var(--color-ink) 10%, transparent);
+  outline-offset: -1px;
+}
+[data-chat-bubble="simple"] .chat-code-block {
+  background: color-mix(in srgb, var(--color-card), var(--color-ink) 3%);
+  outline: 1px solid color-mix(in srgb, var(--color-ink) 10%, transparent);
+  outline-offset: -1px;
+}
+[data-chat-bubble="simple"] [data-table-card] thead { background: color-mix(in srgb, var(--color-card), var(--color-ink) 4%); }
+:root[data-skin="daylight"] [data-chat-bubble="simple"] [data-table-card] thead { background: color-mix(in srgb, var(--color-card), var(--color-ink) 3%); }
+[data-chat-bubble="simple"] .chat-md [dir="rtl"] { line-height: 1.75; }
+.chat-code-actions > button:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}
+@media (width < 40rem), (hover: none), (pointer: coarse) {
+  .chat-code-actions { flex-basis: 100%; flex-wrap: wrap; }
+  .chat-code-actions > button {
+    min-width: 44px;
+    min-height: 44px;
+    max-width: 100%;
+    padding: 8px 10px;
+    font-size: 12px;
+    white-space: normal;
+  }
+  .chat-code-actions svg { width: 16px; height: 16px; flex-shrink: 0; }
+}
+.chat-column {
+  margin-inline: auto;
+  max-width: var(--chat-column-max);
+}
+@keyframes turn-answer-in {
+  from { opacity: 0; transform: translateY(8px) scale(0.84); }
+  to { opacity: 1; transform: none; }
+}
+.turn-answer {
+  transform-origin: 18px 100%;
+  animation: turn-answer-in 0.48s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+@media (prefers-reduced-motion: reduce) {
+  .turn-answer { animation: none; }
+}

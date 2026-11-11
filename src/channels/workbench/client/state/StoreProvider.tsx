@@ -1,5 +1,6 @@
 import { createContext, useContext, useMemo, useSyncExternalStore, type ReactNode } from "react";
 import { createWorkbenchApi, type ApiOptions, type WorkbenchApi } from "../transport/api.ts";
+import { createLiveController, type LiveController } from "../transport/stream.ts";
 import { sessionEnded, type ActionContext } from "./actions.ts";
 import { createWorkbenchStore, type Dispatch, type WorkbenchState, type WorkbenchStore } from "./store.ts";
 
@@ -8,12 +9,25 @@ export interface StoreValue {
   context: ActionContext;
 }
 
-const StoreContext = createContext<WorkbenchStore | null>(null);
-const ApiContext = createContext<WorkbenchApi | null>(null);
+export interface WorkbenchRuntime {
+  store: WorkbenchStore;
+  api: WorkbenchApi;
+  live: LiveController;
+  context: ActionContext;
+}
 
-/** Wires the transport to a store: the api reads the session from the store and a 401 or account change clears it. */
-export function createWorkbenchRuntime(store: WorkbenchStore = createWorkbenchStore(), options: ApiOptions = {}): { store: WorkbenchStore; api: WorkbenchApi; context: ActionContext } {
-  const dispatch: Dispatch = store.dispatch;
+const RuntimeContext = createContext<WorkbenchRuntime | null>(null);
+
+/**
+ * Wires the transport to a store: the api reads the session from the store, a 401 or account change clears it, and
+ * ending the session or closing the conversation stops its live updates.
+ */
+export function createWorkbenchRuntime(store: WorkbenchStore = createWorkbenchStore(), options: ApiOptions = {}): WorkbenchRuntime {
+  const live = createLiveController();
+  const dispatch: Dispatch = (action) => {
+    if (action.type === "session/cleared" || action.type === "conversation/closed") live.stop();
+    store.dispatch(action);
+  };
   const api = createWorkbenchApi({
     mode: () => store.getState().auth.mode,
     token: () => store.getState().auth.token,
@@ -22,23 +36,17 @@ export function createWorkbenchRuntime(store: WorkbenchStore = createWorkbenchSt
     unauthorized: (mode, message) => sessionEnded({ dispatch }, mode, message),
     accountChanged: (message) => dispatch({ type: "session/cleared", error: message }),
   }, options);
-  return { store, api, context: { dispatch, getState: store.getState, api } };
+  return { store, api, live, context: { dispatch, getState: store.getState, api, live } };
 }
 
-export function StoreProvider({ runtime, children }: { runtime?: ReturnType<typeof createWorkbenchRuntime>; children: ReactNode }) {
+export function StoreProvider({ runtime, children }: { runtime?: WorkbenchRuntime; children: ReactNode }) {
   const resolved = useMemo(() => runtime ?? createWorkbenchRuntime(), [runtime]);
-  return (
-    <StoreContext.Provider value={resolved.store}>
-      <ApiContext.Provider value={resolved.api}>{children}</ApiContext.Provider>
-    </StoreContext.Provider>
-  );
+  return <RuntimeContext.Provider value={resolved}>{children}</RuntimeContext.Provider>;
 }
 
 export function useStore(): StoreValue {
-  const store = useContext(StoreContext);
-  const api = useContext(ApiContext);
-  if (store === null || api === null) throw new Error("useStore needs a StoreProvider");
-  const state = useSyncExternalStore(store.subscribe, store.getState, store.getState);
-  const context = useMemo<ActionContext>(() => ({ dispatch: store.dispatch, getState: store.getState, api }), [store, api]);
-  return { state, context };
+  const runtime = useContext(RuntimeContext);
+  if (runtime === null) throw new Error("useStore needs a StoreProvider");
+  const state = useSyncExternalStore(runtime.store.subscribe, runtime.store.getState, runtime.store.getState);
+  return { state, context: runtime.context };
 }

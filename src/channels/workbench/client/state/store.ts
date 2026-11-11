@@ -1,6 +1,7 @@
-import type { WorkbenchLiveState } from "../../model.ts";
+import type { WorkbenchLiveState, WorkbenchPushEvent } from "../../model.ts";
 import type {
   AuthMode,
+  MessagesPayload,
   OpenedThread,
   SessionAgent,
   SessionResponse,
@@ -10,6 +11,7 @@ import type {
   WorkbenchStoredMessage,
   WorkbenchWorkspaceView,
 } from "../transport/types.ts";
+import { applySnapshot, foldEvent, hasVisibleAnswer } from "./events.ts";
 import { readRailCollapsed, type RailCollapsed } from "./storage.ts";
 
 export type AuthScreen = "login" | "register" | "operator";
@@ -20,6 +22,10 @@ export interface ConversationState {
   busy: WorkbenchLiveState["busy"];
   task: WorkbenchLiveState["task"];
   submitting: boolean;
+  /** Approval cards whose decision is on its way to the host. */
+  approving: Record<string, true>;
+  /** Counter for the ids of rows the client makes up. */
+  localSeq: number;
   taskMode: TaskMode;
   installationRevision: number | null;
   workspace: WorkbenchWorkspaceView | null;
@@ -73,6 +79,10 @@ export type Action =
   | { type: "session/loaded"; session: SessionResponse }
   | { type: "conversation/closed" }
   | { type: "thread/opened"; agentId: string; teamId: string | null; thread: OpenedThread }
+  | { type: "conversation/event"; conversationId: string; event: WorkbenchPushEvent; now: number }
+  | { type: "conversation/snapshot"; conversationId: string; payload: MessagesPayload; now: number }
+  | { type: "approval/deciding"; conversationId: string; approvalId: string; deciding: boolean }
+  | { type: "approval/expired"; conversationId: string; approvalId: string }
   | { type: "rail/filter"; filter: string }
   | { type: "rail/toggle"; kind: keyof RailCollapsed; id: string }
   | { type: "rail/drawer"; open: boolean }
@@ -103,6 +113,8 @@ function conversationFrom(thread: OpenedThread): ConversationState {
     busy: thread.busy ?? null,
     task: thread.task ?? null,
     submitting: false,
+    approving: {},
+    localSeq: 0,
     taskMode: thread.taskMode ?? "conversation",
     installationRevision: thread.installationRevision ?? null,
     workspace: thread.workspace ?? null,
@@ -126,6 +138,19 @@ function agentOpened(agent: SessionAgent, thread: OpenedThread): SessionAgent {
     ...(thread.agentRefs ? { agentRefs: thread.agentRefs } : {}),
     ...(typeof thread.canManage === "boolean" ? { canManage: thread.canManage } : {}),
   } as SessionAgent;
+}
+
+function actorOf(state: WorkbenchState, conversationId: string) {
+  const agent = state.session?.agents.find((item) => item.conversationId === conversationId);
+  return agent ? { agentId: agent.agentId, displayName: agent.displayName } : null;
+}
+
+/** Replaces one conversation, and leaves the state as it was when nothing in it changed. */
+function withConversation(state: WorkbenchState, conversationId: string, change: (conversation: ConversationState) => ConversationState): WorkbenchState {
+  const held = state.conversations[conversationId];
+  if (held === undefined) return state;
+  const next = change(held);
+  return next === held ? state : { ...state, conversations: { ...state.conversations, [conversationId]: next } };
 }
 
 function withSession(state: WorkbenchState, change: (session: SessionSnapshot) => SessionSnapshot): WorkbenchState {
@@ -200,6 +225,34 @@ export function reducer(state: WorkbenchState, action: Action): WorkbenchState {
         rail: { ...next.rail, drawerOpen: false },
       };
     }
+    case "conversation/event":
+      return withConversation(state, action.conversationId, (conversation) => foldEvent(conversation, action.event, actorOf(state, action.conversationId), action.now));
+    case "conversation/snapshot": {
+      const { payload } = action;
+      const next = withConversation(state, action.conversationId, (conversation) => ({
+        ...applySnapshot(conversation, payload.messages, payload),
+        ...(payload.members === undefined ? {} : { members: payload.members }),
+        ...(typeof payload.canManage === "boolean" ? { canManage: payload.canManage } : {}),
+      }));
+      if (!payload.members) return next;
+      return withSession(next, (session) => ({
+        ...session,
+        agents: session.agents.map((agent) => agent.isRoom && agent.conversationId === action.conversationId
+          ? { ...agent, members: payload.members!, memberIds: payload.memberIds || [], agentRefs: payload.agentRefs || [], canManage: Boolean(payload.canManage) }
+          : agent),
+      }));
+    }
+    case "approval/deciding":
+      return withConversation(state, action.conversationId, (conversation) => {
+        if (action.deciding === (action.approvalId in conversation.approving)) return conversation;
+        const { [action.approvalId]: _gone, ...rest } = conversation.approving;
+        return { ...conversation, approving: action.deciding ? { ...rest, [action.approvalId]: true } : rest };
+      });
+    case "approval/expired":
+      return withConversation(state, action.conversationId, (conversation) => ({
+        ...conversation,
+        messages: conversation.messages.map((message) => message.card?.approvalId === action.approvalId ? { ...message, card: { ...message.card, state: "expired" as const } } : message),
+      }));
     case "rail/filter":
       return { ...state, rail: { ...state.rail, filter: action.filter } };
     case "rail/toggle": {
@@ -259,12 +312,9 @@ export function activeConversation(state: WorkbenchState): ConversationState | n
   return agent === null ? null : state.conversations[agent.conversationId] ?? null;
 }
 
-const PLACEHOLDER_ANSWER = "正在整理答案…";
-
 /** True while a task runs, an activity label shows, or a stream has no visible answer yet. */
 export function conversationBusy(conversation: ConversationState | null): boolean {
   if (conversation === null) return false;
   if (conversation.task || conversation.busy) return true;
-  const text = conversation.stream ? conversation.stream.content.trim() : "";
-  return Boolean(conversation.stream && (text === "" || text === PLACEHOLDER_ANSWER));
+  return Boolean(conversation.stream && !hasVisibleAnswer(conversation.stream.content));
 }

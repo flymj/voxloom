@@ -20,6 +20,27 @@
 | `src/hooks/use-modal-dialog.ts` | `omb/hooks/use-modal-dialog.ts` | none (attribution line added) |
 | `src/components/MenuMotion.tsx` | `omb/components/MenuMotion.tsx` | none (attribution line added) |
 | `src/components/Avatar.tsx` (`InitialsAvatar` only) | `omb/components/InitialsAvatar.tsx` | dropped the picture branch (`avatarUrl`, load-failure fallback) and everything else in the file (mascot, Cursor, Carved avatars); added a `style` prop and `aria-hidden` |
+| `src/components/ChatMarkdown.tsx` | `omb/components/ChatMarkdown.tsx` | removed remark-math/KaTeX and its normalisation (`mdast-util-from-markdown`), mermaid, thread refs, GitHub refs and hover cards, attachment/file previews, local-file links, HTML preview, page opener, reveal-original menu, interface-mode hook, mentions, windows-path and plain-path plugins, `unwrapLinkedImages`; `chatUrlTransform` now composes `defaultUrlTransform` with an http(s)-only rule (a small inline `data:image` raster is allowed for images only); links open with `noopener noreferrer`; images are a plain hardened `<img>`; headings stay real `h1`-`h6`; `~~x~~` is strikethrough (upstream: spoiler); task-list items styled; props reduced to `text` |
+| `src/components/MarkdownTable.tsx` | `omb/components/MarkdownTable.tsx` | column alignment read from the cell's `style.textAlign` (react-markdown's output) as well as `align` |
+| `src/components/RichTable.tsx` | `omb/components/RichTable.tsx` | rewritten down to the card look: scroll region, hairline rows, copy as CSV; removed sorting, search, virtual rows (`@tanstack/react-virtual`), wrap, download, expand dialog, advanced-mode look |
+| `src/lib/markdown-tables.ts` | `omb/lib/markdown-tables.ts` | the `mdast-util-from-markdown` paragraph finder replaced by a fence-aware line scanner (`paragraphRuns`); the repair rules are unchanged |
+| `src/lib/markdown-render-cache.ts` | `omb/lib/markdown-render-cache.ts` | none (attribution line added) |
+| `src/lib/copy-text.ts` | `omb/lib/copy-text.ts` | removed the `window.ogb` desktop bridge |
+| `src/lib/code-block.ts` | `omb/lib/code-block.ts` | kept `parseFenceInfo`, language names, line counts; language table cut to the fixed list; removed file-extension table and download helpers |
+| `src/components/CodeBlock.tsx` | `omb/components/CodeBlock.tsx` and `omb/lib/highlight.ts` | `codeToHtml` + `dangerouslySetInnerHTML` replaced by `codeToTokensWithThemes` and `<span style={{color}}>`; every `import()` replaced by static imports of 16 grammars (typescript, javascript, json, bash, python, go, rust, java, c, sql, yaml, html, css, markdown, diff, xml; `tsx` and `jsx` fall back to the typescript and javascript grammars, `cpp` stays plain text: with `tsx`, `jsx` and `cpp` the bundle was 2.7 MB, without them 1.56 MB) and one light and one dark GitHub theme, the skin's `--code-color-scheme` picks the colours; grammars load on first use, tokenizing waits until the text is quiet for 80 ms; removed the hover plate, popover menu, save-as-file, near-screen gate, advanced-mode switch |
+| `src/components/chat-bubble.ts` | `omb/components/chat-bubble.ts` | kept the Simple-mode bubble constants and `joinedCorners`; removed everything that reads upstream `Message` |
+| `src/components/MessageActions.tsx` | `omb/components/MessageActions.tsx` | only the copy action; the long-press, menu and popover machinery is replaced by CSS reveal on hover, focus and touch |
+| `src/components/DaySeparator.tsx` | `omb/components/DaySeparator.tsx` | takes a ready label |
+| `src/components/NewMessagesDivider.tsx` | `omb/components/NewMessagesDivider.tsx` | fade duration constant inlined |
+| `src/components/JumpToLatestButton.tsx` | `omb/components/JumpToLatestButton.tsx` | none (attribution line added) |
+| `src/components/TranscriptAnnouncer.tsx`, `src/lib/transcript-announcer.ts` | `omb/components/TranscriptAnnouncer.tsx`, `omb/lib/transcript-announcer.ts` | removed the failure and cancelled-turn branches |
+| `src/components/GlassScrollFrame.tsx` | `omb/components/FadeScroller.tsx` | only the scroll-fade variant (`scrollFadeOf`, `watchScrollFade`, fade bands); glass bars and insets are not taken |
+| `src/components/StatusActivityRow.tsx`, `ToolActivity.tsx` | `omb/components/StatusActivityRow.tsx` | styling reference for the status pill; takes label, step and recent lines as props |
+| `src/components/WorkingIndicator.tsx` (`WorkingDots` only) | `omb/components/WorkingDots.tsx` | `WorkingTimer` dropped |
+| `src/components/ApprovalCard.tsx` | `omb/components/ApprovalCard.tsx` | layout and button recipes only (border, header icon, outcome line, `ui-button` pair); rewritten around props, none of the tool, routine, skill, profile or Composio card logic is kept |
+| `src/components/ChatErrorBanner.tsx` | `omb/components/ChatErrorBanner.tsx` | takes an action node, no `plainErrorLine` |
+| `src/hooks/use-transcript-viewport.ts`, `src/lib/bottom-follow.ts` | `omb/hooks/use-transcript-viewport.ts`, `omb/lib/bottom-follow.ts` | store, windowing, focus-message and older-page loading removed; resume threshold 4 px -> 24 px; `scrollTop` assignment instead of `scrollTo`; no-op without `ResizeObserver`; added `holdForPrepend` |
+| `src/locales/en.json`, `zh.json` (chat, code, table, common keys) | `omb/locales/en.json`, `zh.json` | 26 keys; `table.copyFailed` shortened (no download in this client) |
 
 ## `src/styles.css` -> `app.css`
 
@@ -47,14 +68,20 @@ Taken:
 - 3134-3168 disabled filled buttons, pointer cursor base rule (without the `omb-citation-source` highlight)
 - 3170-3345 wide-gamut (P3) skin values, `.menu-surface`, menu radius/shadow tokens, phone token overrides
 
+Used as reference only (no code copied): `components/ChatView.tsx` (`Bubble`, row grouping, the transcript scroller), `components/ChatLinks.tsx`, `lib/mentions.ts` (not store-free: it needs the shared mention-boundary, person and skill modules; mentions are not highlighted in rendered Markdown), `lib/transcript-derivations.ts`.
+
 Used as visual and behavioural reference only, nothing copied (new code in `shell/`, `rail/`, `conversation/` reuses the Tailwind class recipes and the row anatomy; no further `styles.css` range was taken for the rail or the sign-in card): `components/Sidebar.tsx`, `SidebarThreadRow.tsx`, `SidebarPopoverMenu.tsx`, `SidebarProfileMenu.tsx`, `LoginForm.tsx`, `pair/BrowserSignInPage.tsx`, `App.tsx` (shell layout), and the chat-list / sidebar / rail sections of `styles.css`.
+
+Taken for the conversation view:
+
+- 1234-1301 `.chat-md`, bubble padding, table and code outlines (with `[data-reply-bubble]` selectors renamed to `[data-chat-bubble="simple"]`, `omb-chat` font family replaced by `--font-sans`); 1303-1346 rtl line height and the touch layout of `.chat-code-actions`; 1882-1885 `.chat-column`; 2043-2063 `turn-answer` keyframes (and its reduced-motion rule)
 
 Not taken (later slices copy what they need; these ranges are what remains):
 
 - 1-4 font imports; 17-70 mention editor and `::highlight`; 84-111 table actions
-- 1165-1222 bot-button; 1223-1346 chat markdown, bubbles, code blocks, tables, `omb-chat` faces
+- 1165-1222 bot-button; the `omb-chat` font faces and `.chat-wide` rules inside 1223-1346
 - 1603-1899 glass surfaces/popups, settings look, glass bars, chat column; 1362-1378 `data-font` overrides
-- 2013-2064, 2069-2191, 2204-2766 mascot, turn/reply bubble, onboarding, cloud setup, thinking sheen, turn-now card, trace and `maus-*` motion
+- the rest of 2013-2064, 2069-2191, 2204-2766 mascot, turn/reply bubble, onboarding, cloud setup, thinking sheen, turn-now card, trace and `maus-*` motion
 - 2989-3133 Halloween, Diwali and Aurora decoration scopes (data-URI art, canvas field): the three skins keep their color tokens only
 - 3346-3474 window-drag regions, sidebar tiles, bot identity colours, user-bubble colouring, cloud night, trace bars
 

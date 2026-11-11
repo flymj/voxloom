@@ -111,6 +111,18 @@ export interface OpenedThread {
   canManage?: boolean;
 }
 
+/**
+ * GET /api/workbench/v1/conversations/:id/messages: the stored history plus what the host is doing now; a room adds
+ * its roster (WorkbenchRooms).
+ */
+export interface MessagesPayload extends Partial<WorkbenchLiveState> {
+  messages: WorkbenchStoredMessage[];
+  members?: ChatActor[];
+  memberIds?: string[];
+  agentRefs?: AgentGrantRef[];
+  canManage?: boolean;
+}
+
 /** Body of POST /api/auth/v1/login and /register (accounts/http.ts); a blank display name is omitted. */
 export interface AuthRequestBody {
   username: string;

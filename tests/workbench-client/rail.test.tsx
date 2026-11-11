@@ -12,7 +12,8 @@ const KEY = "voxloom.workbench.rail.collapsed";
 async function mountRail(session: SessionResponse, opened: (call: FetchCall) => Response = (call) => Response.json(threadOf((call.body as { agentId: string }).agentId))) {
   const recorded = mockFetch((call) => (call.path.endsWith("/session") ? Response.json(session) : call.path.endsWith("/threads") ? opened(call) : Response.json({}, { status: 404 })));
   const runtime = await app.mount(recorded.fetch);
-  return { ...runtime, calls: recorded.calls };
+  const calls = new Proxy(recorded.calls, { get: (list, key) => (key === "at" || key === "length" || typeof key === "symbol" || /^\d+$/.test(String(key)) || key in Array.prototype ? Reflect.get(list.filter((call) => !call.path.includes("/conversations/")), key) : undefined) });
+  return { ...runtime, calls };
 }
 const $ = (selector: string) => app.dom().document.querySelector(selector) as HElement | null;
 const $$ = (selector: string) => [...app.dom().document.querySelectorAll(selector)] as HElement[];

@@ -1,0 +1,58 @@
+import { Menu } from "lucide-react";
+import { t } from "@/lib/i18n";
+import { WorkingDots } from "@/components/WorkingDots";
+import { RAIL_ID } from "../rail/Rail.tsx";
+import { setDrawer } from "../state/actions.ts";
+import { useStore } from "../state/StoreProvider.tsx";
+import { activeAgent, activeConversation, activeTeam, conversationBusy } from "../state/store.ts";
+import { headerSubtitle } from "../state/view-models.ts";
+import { ConversationAvatar } from "./ConversationAvatar.tsx";
+import { useClock } from "./use-clock.ts";
+
+/** The stage's top bar: drawer button, avatar, title, the subtitle (fixed text, else the activity or the last time) and a slot for actions. */
+export function Header({ actions }: { actions?: React.ReactNode }) {
+  const { state, context } = useStore();
+  const agent = activeAgent(state);
+  const team = activeTeam(state);
+  const conversation = activeConversation(state);
+  const busy = conversationBusy(conversation);
+  const now = useClock(conversation?.task?.state === "running");
+  const title = !agent
+    ? t("wb.stage.titleNone")
+    : team
+      ? t("wb.stage.titleTeam", { name: team.name })
+      : agent.isRoom
+        ? t("wb.stage.titleRoom", { name: agent.displayName })
+        : agent.displayName;
+  const subtitle = agent ? headerSubtitle({ agent, team, agents: state.session?.agents ?? [], conversation, now }) : "";
+  const working = busy && agent !== null && !agent.isRoom && team === null;
+  return (
+    <header className="flex min-h-12 shrink-0 items-center gap-2 border-b border-edge px-3 py-1">
+      <button
+        type="button"
+        aria-label={t("wb.rail.label")}
+        aria-expanded={state.rail.drawerOpen}
+        aria-controls={RAIL_ID}
+        onClick={() => setDrawer(context, !state.rail.drawerOpen)}
+        className="hidden size-8 shrink-0 items-center justify-center rounded-lg text-ink-secondary outline-none hover:bg-raised hover:text-ink focus-visible:ring-2 focus-visible:ring-focus/70 max-[720px]:flex"
+      >
+        <Menu size={18} aria-hidden="true" />
+      </button>
+      {agent ? (
+        <ConversationAvatar kind={team ? "team" : agent.isRoom ? "room" : "agent"} id={team ? team.teamId : agent.agentId} name={team ? team.name : agent.displayName} busy={busy} size={28} />
+      ) : (
+        <ConversationAvatar kind="agent" id="" name="·" size={28} />
+      )}
+      <div className="min-w-0 flex-1">
+        <h1 className="truncate text-[15px] font-semibold leading-5">{title}</h1>
+        {subtitle && (
+          <p data-stage-status="" className="flex min-w-0 items-center gap-1.5 text-[12px] leading-4 text-ink-secondary">
+            {working && <WorkingDots size={3} />}
+            <span className="truncate">{subtitle}</span>
+          </p>
+        )}
+      </div>
+      <div data-stage-actions="" className="flex shrink-0 items-center gap-2">{actions}</div>
+    </header>
+  );
+}

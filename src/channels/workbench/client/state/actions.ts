@@ -1,13 +1,16 @@
 import { t } from "@/lib/i18n";
 import { isAbortError, staleSessionError, type WorkbenchApi, WorkbenchApiError } from "../transport/api.ts";
+import type { LiveController } from "../transport/stream.ts";
 import type { AuthRequestBody, OpenedThread, SessionResponse } from "../transport/types.ts";
-import { type AuthScreen, type Dispatch, type WorkbenchState } from "./store.ts";
+import { activeAgent, activeConversation, type AuthScreen, type Dispatch, type WorkbenchState } from "./store.ts";
 import { clearStoredToken, readStoredToken, writeRailCollapsed, writeStoredToken } from "./storage.ts";
 
 export interface ActionContext {
   dispatch: Dispatch;
   getState: () => WorkbenchState;
   api: WorkbenchApi;
+  /** Live updates of the open conversation; absent where nothing should stream. */
+  live?: LiveController;
 }
 
 interface ImeBridge {
@@ -59,6 +62,12 @@ export async function openAgent(context: ActionContext, agentId: string, teamId:
   guard(context, generation);
   if (selection !== getState().selection) return;
   dispatch({ type: "thread/opened", agentId, teamId, thread });
+  const agent = activeAgent(getState());
+  context.live?.start(context, thread.conversationId, agent?.shared ? "poll" : "events", () => {
+    // A shared Agent or room that is gone for this account: close it and reload the session.
+    dispatch({ type: "conversation/closed" });
+    boot(context, false).catch((error) => reportError(context, error));
+  });
 }
 
 export async function restoreSession(context: ActionContext): Promise<void> {
@@ -174,4 +183,31 @@ export function setDrawer({ dispatch }: Pick<ActionContext, "dispatch">, open: b
 
 export function openRoomEditor({ dispatch }: Pick<ActionContext, "dispatch">): void {
   dispatch({ type: "roomEditor/open" });
+}
+
+/**
+ * Answers a pending approval card. The host settles the card and the result arrives as an `approval` event; a 404 or 409
+ * means the card is gone or changed, so it reads as expired.
+ */
+export async function decideApproval(context: ActionContext, approvalId: string, decision: "approve" | "reject"): Promise<void> {
+  const { dispatch, getState, api } = context;
+  const state = getState();
+  const agent = activeAgent(state);
+  const conversation = activeConversation(state);
+  const card = conversation?.messages.find((message) => message.card?.approvalId === approvalId)?.card;
+  if (!agent || !conversation || !card || card.state !== "pending" || conversation.approving[approvalId]) return;
+  const { generation, selection } = state;
+  const conversationId = agent.conversationId;
+  dispatch({ type: "approval/deciding", conversationId, approvalId, deciding: true });
+  try {
+    await api.request(
+      `/conversations/${encodeURIComponent(conversationId)}/private-tasks/${encodeURIComponent(card.requestId)}/approvals/${encodeURIComponent(approvalId)}`,
+      { method: "POST", body: { decision, expectedRevision: card.revision } },
+    );
+  } catch (error) {
+    if (generation !== getState().generation || selection !== getState().selection) return;
+    dispatch({ type: "approval/deciding", conversationId, approvalId, deciding: false });
+    if (error instanceof WorkbenchApiError && (error.status === 404 || error.status === 409)) dispatch({ type: "approval/expired", conversationId, approvalId });
+    reportError(context, error);
+  }
 }

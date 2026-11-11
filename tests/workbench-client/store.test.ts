@@ -45,7 +45,8 @@ function runtimeFor(routes: Routes) {
     return route ? route(call) : Response.json({ code: "not_found", message: "no route" }, { status: 404 });
   });
   const runtime = createWorkbenchRuntime(createWorkbenchStore(), { fetch: recorded.fetch });
-  return { ...runtime, calls: recorded.calls };
+  const calls = new Proxy(recorded.calls, { get: (list, key) => (key === "at" || key === "length" || typeof key === "symbol" || /^\d+$/.test(String(key)) || key in Array.prototype ? Reflect.get(list.filter((call) => !call.path.includes("/conversations/")), key) : undefined) });
+  return { ...runtime, calls };
 }
 
 describe("reducer", () => {
@@ -108,7 +109,7 @@ describe("reducer", () => {
   });
 
   test("conversationBusy: a task, an activity label, or a stream without a visible answer", () => {
-    const base = { messages: [], stream: null, busy: null, task: null, submitting: false, taskMode: "conversation" as const, installationRevision: null, workspace: null, loaded: true };
+    const base = { messages: [], stream: null, busy: null, task: null, submitting: false, approving: {}, localSeq: 0, taskMode: "conversation" as const, installationRevision: null, workspace: null, loaded: true };
     expect(conversationBusy(null)).toBe(false);
     expect(conversationBusy(base)).toBe(false);
     expect(conversationBusy({ ...base, busy: { label: "x", since: 1 } })).toBe(true);

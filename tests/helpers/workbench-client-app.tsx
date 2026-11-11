@@ -47,7 +47,8 @@ export { ALICE } from "./workbench-client-fixtures.ts";
 export function useClientDom(): { dom(): WorkbenchDom; mount(fetchImpl: typeof fetch, options?: { url?: string; locale?: string }): Promise<ReturnType<typeof createWorkbenchRuntime>>; settle(): Promise<void> } {
   let dom: WorkbenchDom;
   let undo: () => void;
-  let root: Root | undefined;
+  const roots: Root[] = [];
+  const runtimes: Array<ReturnType<typeof createWorkbenchRuntime>> = [];
   beforeAll(() => {
     dom = createWorkbenchDom();
     undo = installDomGlobals(dom);
@@ -57,8 +58,8 @@ export function useClientDom(): { dom(): WorkbenchDom; mount(fetchImpl: typeof f
     await dom.destroy();
   });
   afterEach(() => {
-    if (root) act(() => root!.unmount());
-    root = undefined;
+    for (const runtime of runtimes.splice(0)) runtime.live.stop();
+    for (const mounted of roots.splice(0)) act(() => mounted.unmount());
     dom.document.body.innerHTML = "";
     dom.window.localStorage.clear();
     dom.window.happyDOM.setURL("http://127.0.0.1/");
@@ -77,11 +78,13 @@ export function useClientDom(): { dom(): WorkbenchDom; mount(fetchImpl: typeof f
       setLocale(options.locale ?? "zh-CN");
       const { createRoot } = await import("react-dom/client");
       const runtime = createWorkbenchRuntime(createWorkbenchStore(), { fetch: fetchImpl });
+      runtimes.push(runtime);
       const host = dom.document.createElement("div");
       host.id = "root";
       dom.document.body.append(host);
-      root = createRoot(host as unknown as HTMLElement);
-      act(() => root!.render(<App runtime={runtime} />));
+      const root = createRoot(host as unknown as HTMLElement);
+      roots.push(root);
+      act(() => root.render(<App runtime={runtime} />));
       await settle();
       return runtime;
     },
