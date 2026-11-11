@@ -481,6 +481,51 @@ describe("collect", () => {
     const result = await collector(dws).collect(job([NODE("R")]), spool(), () => {}, live);
     expect(result.sources.map(row => [row.nodeId, row.state, row.skipReason])).toEqual([["a", "active", null], ["b", "skipped", "unsupported"]]);
   });
+
+  for (const mode of ["preview", "collect"] as const) test(`sparse doc.list.v1 child records resolve metadata before ${mode}`, async () => {
+    const dws = new FakeDws([folder("R", "Root", [doc("A", "Child", "child", { children: [doc("B", "Grandchild", "grandchild")] }), { id: "S", name: "Sheet", ext: "axls" }])]);
+    const original = dws.run.bind(dws);
+    dws.run = async (user, argv, options) => {
+      const out = await original(user, argv, options);
+      if (argv[1] === "+list") {
+        const body = (out.value as any).body;
+        out.value = { contractVersion: "doc.list.v1", nodes: body.nodes.map((r: any) => ({ nodeId: r.nodeId, name: r.name, nodeType: r.nodeType })), hasMore: body.hasMore, nextCursor: body.nextCursor };
+      }
+      return out;
+    };
+    if (mode === "preview") {
+      const result = await collector(dws).preview(ACCOUNT, [NODE("R")], live);
+      expect(result.totals).toEqual({ docs: 2, skipped: 1 });
+      expect(result.roots[0]!.node!.children![0]).toMatchObject({ nodeId: "A", type: "doc", includable: true, children: [{ nodeId: "B", type: "doc", includable: true }] });
+      expect(result.roots[0]!.node!.children![1]).toMatchObject({ nodeId: "S", skipReason: "sheet" });
+    } else {
+      const dir = spool(), result = await collector(dws).collect(job([NODE("R")]), dir, () => {}, live);
+      expect(result.files.map(f => f.relPath)).toEqual(["Root/Child.md", "Root/Child/Grandchild.md"]);
+      expect(result.skipped).toEqual([{ path: "Root/Sheet.axls", reason: "sheet" }]);
+      expect(read(dir, "Root/Child/Grandchild.md").toString()).toContain("grandchild");
+    }
+  });
+
+  for (const failure of ["denied", "wrong_id", "expired"] as const) test(`sparse child metadata ${failure} is not accepted as a supported document`, async () => {
+    const dws = new FakeDws([folder("R", "Root", [doc("A", "Child", "child")])]);
+    const original = dws.run.bind(dws);
+    dws.run = async (user, argv, options) => {
+      if (argv[1] === "info" && argv.includes("A")) {
+        if (failure === "denied") throw new DwsExportError("dws_no_permission");
+        if (failure === "expired") throw new DwsExportError("dws_auth_expired");
+        return { value: { nodeId: "WRONG", name: "Wrong", extension: "adoc" }, scratchDir: null, dispose() {} };
+      }
+      const out = await original(user, argv, options);
+      if (argv[1] === "+list") for (const r of (out.value as any).body.nodes) { delete r.extension; delete r.contentType; }
+      return out;
+    };
+    if (failure === "expired") await expect(collector(dws).preview(ACCOUNT, [NODE("R")], live)).rejects.toThrow("dws_auth_expired");
+    else {
+      const result = await collector(dws).preview(ACCOUNT, [NODE("R")], live);
+      expect(result.roots[0]!.node!.children![0]).toMatchObject({ nodeId: "A", includable: false, skipReason: failure === "denied" ? "no_permission" : "unsupported" });
+    }
+    expect(dws.calls.some(c => c.argv[1] === "read")).toBe(false);
+  });
 });
 
 describe("rate limits, throttle, login and abort", () => {
