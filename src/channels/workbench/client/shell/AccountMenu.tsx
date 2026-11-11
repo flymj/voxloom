@@ -32,6 +32,7 @@ export function AccountMenu() {
       <PopoverMenu
         label={t("wb.who.menu")}
         placement="above"
+        align="end"
         entries={entries}
         footer={<><div role="separator" className="mx-1.5 h-px shrink-0 bg-hairline/50" /><SkinPicker /></>}
         trigger={<EllipsisVertical size={16} aria-hidden="true" />}

@@ -64,7 +64,7 @@ export async function workbenchFontVersions(): Promise<Record<FontName, string>>
 
 type ManifestEntry = { name: string; family: string; weightRange: string; unicodeRange: string };
 
-/** The `@font-face` block (served ahead of WORKBENCH_CSS); URLs carry `?v=<sha256[0..12]>`. */
+/** The `@font-face` block (served ahead of the app CSS); URLs carry `?v=<sha256[0..12]>`. */
 export async function workbenchFontFaceCss(): Promise<string> {
   const versions = await workbenchFontVersions();
   const entries = new Map<string, ManifestEntry>((manifest.files as ManifestEntry[]).map((file) => [file.name, file]));

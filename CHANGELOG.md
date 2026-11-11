@@ -8,6 +8,11 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+### Workbench client rebuilt on the OpenMausBot frontend
+
+- The Workbench page (`GET /`) is now a React application built on the chat frontend of OpenMausBot (Apache-2.0, `third_party/openmausbot`): new design tokens with thirteen skins (the account menu has a skin picker, light and dark follow the system), Markdown with syntax-highlighted code blocks and scrollable tables, the `@` mention menu in rooms and teams, approval cards, loops, sharing and room dialogs. The server contract is unchanged: every API route, header, SSE event and the CSP stay as they were; `/manifest.webmanifest`, `/assets/app.svg`, `/assets/fonts/*` and `/assets/workbench-ime.js` too. The bundle is built once and committed (`bun run workbench-client:build`; `bun run compile` refuses a stale one).
+- Removed: the hand-written client in `assets.ts`, `loop-client.ts`, the markdown-it/highlight.js bundle (`/assets/workbench-markdown.js`, `workbench-markdown:*` scripts) and the `/next` preview with its `/assets/workbench-app.*` routes (they answer 404 like any unknown path). `highlight.js` is no longer a dev dependency; `markdown-it` stays because the Console renders with it.
+
 ### Knowledge shares: owner-lent, read-only KB access (K1, K2)
 
 - New primitive `KnowledgeShare` (registry table `knowledge_shares`, schema 85): an account lends read/search access to some of its own knowledge bases to one receiver, either the platform or one group installation. Each share carries a per-share KnowLoom token (`voxloom:share:<shareId>`, allowlisted to the shared KB ids) stored only in the root credential store; the receiver uses refs `s:<shareId>/<kbId>`. Withdrawing deletes the credential first and the token right after, so the next retrieval is refused. Owner API `GET/POST /api/auth/v1/knowledge-shares`, `POST …/:id/withdraw`; `voxloom_knowledge` tools `list_knowledge_shares` / `withdraw_knowledge_share`; Console 「共享给群」 lists the shares. Shares are created only by the two explicit flows below, never "to anyone".

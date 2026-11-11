@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { WorkbenchAdapter } from "../src/channels/workbench/adapter.ts";
-import { WORKBENCH_HTML, WORKBENCH_IME_JS, WORKBENCH_JS } from "../src/channels/workbench/assets.ts";
+import { WORKBENCH_HTML } from "../src/channels/workbench/app-html.ts";
+import { WORKBENCH_IME_JS } from "../src/channels/workbench/ime/generated.ts";
 import { ensureWorkbenchConnection } from "../src/channels/workbench/ensure.ts";
 import {
   DEFAULT_WORKBENCH_PINYIN_DICTIONARY,
@@ -293,76 +294,24 @@ test("embedded dictionaries are the digests aerie pins, and the page loads the b
   const digest = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
   expect(digest(WORKBENCH_IME_INDEX_PATHS.pinyin)).toBe(PINYIN_SHA256);
   expect(digest(WORKBENCH_IME_INDEX_PATHS.wubi86)).toBe(WUBI_SHA256);
-  expect(WORKBENCH_HTML).toContain('src="/assets/workbench-ime.js"');
+  // The IME bundle defines window.voxloomWorkbenchIme; deferred scripts run in document order, so it must come first.
+  expect(WORKBENCH_HTML).toContain('<script src="/assets/workbench-ime.js" defer></script>');
+  expect(WORKBENCH_HTML.indexOf('src="/assets/workbench-ime.js"')).toBeLessThan(WORKBENCH_HTML.indexOf('src="/assets/workbench.js"'));
   expect(() => new Function(WORKBENCH_IME_JS)).not.toThrow();
   expect(WORKBENCH_IME_JS).toContain("voxloomWorkbenchIme");
-  expect(WORKBENCH_JS).toContain("voxloomWorkbenchIme.start(api)");
   const { origin } = await listening();
   const script = await fetch(`${origin}/assets/workbench-ime.js`);
   expect(script.status).toBe(200);
   expect(script.headers.get("content-type")).toContain("javascript");
+  expect(await script.text()).toBe(WORKBENCH_IME_JS);
+  const app = await fetch(`${origin}/assets/workbench.js`);
+  expect(await app.text()).toContain("voxloomWorkbenchIme");
 });
 
 test("the committed IME bundle matches the sibling Aerie sources", async () => {
   await checkWorkbenchImeBundle(join(import.meta.dir, ".."));
 });
 
-// The Enter-to-send block of the page script, executed against a fake document.
-function enterHarness() {
-  const start = WORKBENCH_JS.indexOf("// Same rule as aerie-web");
-  const end = WORKBENCH_JS.indexOf('composer.addEventListener("submit"');
-  expect(start).toBeGreaterThan(-1);
-  const listeners: Record<string, Array<(event: any) => void>> = {};
-  const draftListeners: Record<string, Array<(event: any) => void>> = {};
-  const documentStub = {
-    addEventListener: (type: string, fn: (event: any) => void) => (listeners[type] ??= []).push(fn),
-  };
-  const draft = { addEventListener: (type: string, fn: (event: any) => void) => (draftListeners[type] ??= []).push(fn) };
-  let sends = 0;
-  const composer = { requestSubmit: () => { sends++; } };
-  new Function("document", "draft", "composer", WORKBENCH_JS.slice(start, end))(documentStub, draft, composer);
-  const fire = (target: any, type: string, event: Record<string, unknown>) => {
-    const full = { key: "", shiftKey: false, isComposing: false, keyCode: 0, defaultPrevented: false, target,
-      preventDefault() { this.defaultPrevented = true; }, ...event };
-    for (const fn of listeners[type] ?? []) fn(full);
-    if (target === draft) for (const fn of draftListeners[type] ?? []) fn(full);
-    return full;
-  };
-  return { draft, fire, sends: () => sends };
-}
-
-test("Enter does not send while composing (isComposing, keyCode 229, compositionstart..end)", () => {
-  const h = enterHarness();
-  // A plain Enter sends; Shift+Enter does not.
-  expect(h.fire(h.draft, "keydown", { key: "Enter", keyCode: 13 }).defaultPrevented).toBe(true);
-  expect(h.sends()).toBe(1);
-  h.fire(h.draft, "keydown", { key: "Enter", keyCode: 13, shiftKey: true });
-  expect(h.sends()).toBe(1);
-  // isComposing
-  h.fire(h.draft, "keydown", { key: "Enter", keyCode: 13, isComposing: true });
-  expect(h.sends()).toBe(1);
-  // legacy IME keyCode
-  h.fire(h.draft, "keydown", { key: "Enter", keyCode: 229 });
-  expect(h.sends()).toBe(1);
-  // compositionstart..compositionend flag, even when the event reports neither
-  h.fire(h.draft, "compositionstart", {});
-  h.fire(h.draft, "keydown", { key: "Enter", keyCode: 13 });
-  expect(h.sends()).toBe(1);
-  h.fire(h.draft, "compositionend", {});
-  // Safari: the committing Enter lands right after compositionend with isComposing false, keyCode 229.
-  h.fire(h.draft, "keydown", { key: "Enter", keyCode: 229 });
-  expect(h.sends()).toBe(1);
-  // The next real Enter sends again.
-  h.fire(h.draft, "keydown", { key: "Enter", keyCode: 13 });
-  expect(h.sends()).toBe(2);
-});
-
-test("a composing Enter in another input (login) is kept from submitting its form", () => {
-  const h = enterHarness();
-  const other = {};
-  expect(h.fire(other, "keydown", { key: "Enter", keyCode: 229 }).defaultPrevented).toBe(true);
-  expect(h.fire(other, "keydown", { key: "Enter", isComposing: true }).defaultPrevented).toBe(true);
-  expect(h.fire(other, "keydown", { key: "Enter", keyCode: 13 }).defaultPrevented).toBe(false);
-  h.fire(other, "compositionstart", {});
-  expect(h.fire(other, "keydown", { key: "Enter", keyCode: 13 }).defaultPrevented).toBe(true);
-});
+// Enter while an input method composes is asserted behaviourally against the client: tests/workbench-client/composer.test.tsx
+// (composer: isComposing, keyCode 229, compositionstart..end, the late Safari Enter), tests/workbench-client/auth-ui.test.tsx
+// (login form), rail.test.tsx (search box) and room-dialog.test.tsx (title field).

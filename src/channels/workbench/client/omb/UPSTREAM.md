@@ -88,6 +88,8 @@ Taken for the conversation view:
 
 - 1234-1301 `.chat-md`, bubble padding, table and code outlines (with `[data-reply-bubble]` selectors renamed to `[data-chat-bubble="simple"]`, `omb-chat` font family replaced by `--font-sans`); 1303-1346 rtl line height and the touch layout of `.chat-code-actions`; 1882-1885 `.chat-column`; 2043-2063 `turn-answer` keyframes (and its reduced-motion rule)
 
+VoxLoom's own additions to `app.css` (not upstream): `[data-table-card] :is(th, td) > div` minimum width, so a table scrolls sideways instead of every column shrinking to one character; the narrow-screen bubble width (`calc(100% - 56px)` below 40rem instead of 82px); the `.wb-ime-*` rules.
+
 Taken for the composer: 17-70 `.mention-highlight`, `.mention-editor-mirror`, `.mention-editor textarea`, the coarse-pointer and forced-colors rules (appended to `app.css`; the `::highlight(search-result-text)` rule and the `.mention-you` / `.mention-person` variants are not taken). `Composer.tsx` is used as reference only (frame anatomy, class recipes, the @ menu key handling); no attachments, plus menu, slash commands, approval selector, place chip, call buttons, queued messages, dictation or drafts library are taken. The `.wb-ime-*` rules are VoxLoom's own and live at the end of `app.css`.
 
 Not taken (later slices copy what they need; these ranges are what remains):

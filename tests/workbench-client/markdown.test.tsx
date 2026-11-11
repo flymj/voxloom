@@ -126,6 +126,29 @@ describe("code", () => {
     expect(written).toEqual(["echo $HOME"]);
     expect(el.querySelector("[data-code-copy]")!.textContent).toBe("已复制");
   });
+
+  test("a clipboard that refuses, or no clipboard at all, falls back to the legacy copy command", async () => {
+    const document = dom.document as unknown as { execCommand?: (command: string) => boolean };
+    const commands: string[] = [];
+    document.execCommand = (command) => { commands.push(command); return true; };
+    try {
+      Object.defineProperty(dom.window.navigator, "clipboard", { value: { writeText: async () => { throw new Error("denied"); } }, configurable: true });
+      const refused = render("```sh\necho refused\n```");
+      await act(async () => { click(dom, refused.querySelector("[data-code-copy]")! as never); await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+      expect(commands).toEqual(["copy"]);
+      expect(refused.querySelector("[data-code-copy]")!.textContent).toBe("已复制");
+      act(() => root!.unmount());
+      root = undefined;
+
+      Object.defineProperty(dom.window.navigator, "clipboard", { value: undefined, configurable: true });
+      const absent = render("```sh\necho absent\n```");
+      await act(async () => { click(dom, absent.querySelector("[data-code-copy]")! as never); await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+      expect(commands).toEqual(["copy", "copy"]);
+      expect(absent.querySelector("[data-code-copy]")!.textContent).toBe("已复制");
+    } finally {
+      delete document.execCommand;
+    }
+  });
 });
 
 describe("security", () => {

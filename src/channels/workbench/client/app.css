@@ -1786,6 +1786,11 @@ button:disabled.bg-danger {
 [data-chat-bubble="simple"] [data-table-card] thead { background: color-mix(in srgb, var(--color-card), var(--color-ink) 4%); }
 :root[data-skin="daylight"] [data-chat-bubble="simple"] [data-table-card] thead { background: color-mix(in srgb, var(--color-card), var(--color-ink) 3%); }
 [data-chat-bubble="simple"] .chat-md [dir="rtl"] { line-height: 1.75; }
+/* Columns keep a readable width and the card scrolls sideways, instead of every column shrinking to one character. */
+[data-table-card] :is(th, td) > div { min-width: 4.5rem; }
+@media (width < 40rem) {
+  [data-chat-bubble="simple"] { max-width: calc(100% - 56px); }
+}
 .chat-code-actions > button:focus-visible {
   outline: 2px solid var(--color-focus);
   outline-offset: 2px;

@@ -252,6 +252,26 @@ try {
   ) {
     throw new Error("compiled Workbench font gate failed");
   }
+
+  // The page and its bundle come from the compiled binary: the React document at `/`, a real script at `/assets/workbench.js`.
+  const pageResponse = await fetch(`${workbenchOrigin}/`);
+  const pageBody = await pageResponse.text();
+  const appResponse = await fetch(`${workbenchOrigin}/assets/workbench.js`);
+  const appBody = await appResponse.text();
+  const retiredResponse = await fetch(`${workbenchOrigin}/next`);
+  await retiredResponse.arrayBuffer();
+  if (
+    pageResponse.status !== 200 ||
+    pageResponse.headers.get("content-type") !== "text/html; charset=utf-8" ||
+    !pageBody.includes('<div id="root"></div>') ||
+    !pageBody.includes('src="/assets/workbench.js"') ||
+    appResponse.status !== 200 ||
+    appResponse.headers.get("content-type") !== "text/javascript; charset=utf-8" ||
+    appBody.length < 10_000 ||
+    retiredResponse.status !== 404
+  ) {
+    throw new Error("compiled Workbench app gate failed");
+  }
 } finally {
   if (workbenchProcess.exitCode === null) workbenchProcess.kill("SIGTERM");
   await workbenchProcess.exited;

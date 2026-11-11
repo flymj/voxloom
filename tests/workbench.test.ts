@@ -211,30 +211,23 @@ test("workbench HTTP opens an agent thread and accepts a message", async () => {
     expect(homeCsp).toContain("script-src 'self'");
     expect(homeCsp).not.toContain("'unsafe-inline'");
     const homeHtml = await home.text();
-    expect(homeHtml).toContain("LOCAL APP");
-    expect(homeHtml).toContain("team-chips");
-    expect(homeHtml).toContain("busy-bar");
-    expect(homeHtml.indexOf("/assets/workbench-markdown.js")).toBeGreaterThan(-1);
-    expect(homeHtml.indexOf("/assets/workbench-markdown.js")).toBeLessThan(homeHtml.indexOf("/assets/workbench.js"));
+    expect(home.headers.get("content-type")).toBe("text/html; charset=utf-8");
+    expect(home.headers.get("cache-control")).toBe("no-store");
+    expect(homeHtml).toContain("<title>VoxLoom Workbench</title>");
+    expect(homeHtml).toContain('<div id="root"></div>');
+    expect(homeHtml).toContain('<link rel="stylesheet" href="/assets/workbench.css">');
+    expect(homeHtml).toContain('<script src="/assets/workbench.js" defer></script>');
+    expect(homeHtml.indexOf('src="/assets/workbench-ime.js"')).toBeGreaterThan(-1);
     expect(home.headers.get("content-security-policy")).toContain("img-src 'self' data: https: http:;");
-    const markdownScript = await fetch(`${origin}/assets/workbench-markdown.js`);
-    expect(markdownScript.status).toBe(200);
-    expect(markdownScript.headers.get("content-type")).toContain("text/javascript");
-    expect(await markdownScript.text()).toContain("voxloomWorkbenchMarkdown");
     const script = await fetch(`${origin}/assets/workbench.js`);
     expect(script.ok).toBe(true);
     expect(script.status).toBe(200);
     expect(script.headers.get("content-type")).toContain("text/javascript");
     const scriptText = await script.text();
+    expect(scriptText.length).toBeGreaterThan(10_000);
     expect(() => new Function(scriptText)).not.toThrow();
-    expect(scriptText).toContain("正在思考");
-    expect(scriptText).toContain("voxloomWorkbenchMarkdown");
-    expect(scriptText).toContain('class="md"');
-    expect(scriptText).toContain("syncConversation");
-    expect(scriptText).toContain("data-toggle-team");
-    expect(scriptText).toContain("event.type === \"snapshot\"");
-    expect(scriptText).toContain("restoreSession");
-    expect(scriptText).toContain("error.status === 401");
+    expect(scriptText).toContain("voxloomWorkbenchIme");
+    expect(scriptText).toContain("voxloom.workbench.token");
     const manifest = await fetch(`${origin}/manifest.webmanifest`);
     expect(manifest.ok).toBe(true);
     expect(manifest.status).toBe(200);
@@ -253,12 +246,19 @@ test("workbench HTTP opens an agent thread and accepts a message", async () => {
     const css = await fetch(`${origin}/assets/workbench.css`);
     expect(css.status).toBe(200);
     expect(css.headers.get("content-type")).toContain("text/css");
-    expect((await css.text())).toContain(".msg .md pre");
+    const cssText = await css.text();
+    expect(cssText.match(/@font-face/g)).toHaveLength(6);
+    expect(cssText).toContain("--color-app");
     const imeScript = await fetch(`${origin}/assets/workbench-ime.js`);
     expect(imeScript.status).toBe(200);
     expect(imeScript.headers.get("content-type")).toContain("text/javascript");
     const missing = await fetch(`${origin}/assets/not-found.js`);
     expect(missing.status).toBe(404);
+    const missingBody = await missing.text();
+    for (const retired of ["/next", "/assets/workbench-app.css", "/assets/workbench-app.js", "/assets/workbench-markdown.js"]) {
+      const gone = await fetch(`${origin}${retired}`);
+      expect([retired, gone.status, await gone.text()]).toEqual([retired, 404, missingBody]);
+    }
     const session = await fetch(`${origin}/api/workbench/v1/session`, {
       headers: { authorization: headers.authorization },
     });
@@ -472,14 +472,4 @@ test("workbench session and thread expose the Agent working directories in effec
     method: "POST", headers: { authorization, origin, "content-type": "application/json" }, body: JSON.stringify({ agentId: coder.agentId }),
   })).json() as { workspace: Workspace };
   expect(thread.workspace.source).toBe("agent");
-});
-
-test("the workbench page ships the head overflow menu, the rail backdrop and the leading thread toggle", async () => {
-  const { WORKBENCH_HTML } = await import("../src/channels/workbench/assets.ts");
-  expect(WORKBENCH_HTML).toContain('id="head-menu"');
-  expect(WORKBENCH_HTML).toContain('id="rail-backdrop"');
-  const toggle = WORKBENCH_HTML.indexOf('id="toggle-threads"');
-  expect(toggle).toBeGreaterThan(0);
-  expect(toggle).toBeLessThan(WORKBENCH_HTML.indexOf('class="stage-identity"'));
-  expect(WORKBENCH_HTML).toContain('aria-label="会话列表">☰');
 });

@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { WorkbenchAdapter } from "../src/channels/workbench/adapter.ts";
-import { renderWorkbenchHtml, WORKBENCH_CSS, WORKBENCH_HTML } from "../src/channels/workbench/assets.ts";
+import { renderWorkbenchHtml, WORKBENCH_HTML } from "../src/channels/workbench/app-html.ts";
+import { WORKBENCH_APP_CSS } from "../src/channels/workbench/client/generated.ts";
 import { ensureWorkbenchConnection } from "../src/channels/workbench/ensure.ts";
 import {
   isWorkbenchFontName,
@@ -97,6 +98,12 @@ test("rendered HTML preloads three fonts with the same ?v= as the CSS", async ()
   ].map((n) => `/assets/fonts/${n}?v=${sha(n).slice(0, 12)}`));
   const css = await workbenchFontFaceCss();
   for (const href of preloads) expect(css).toContain(`url("${href}")`);
+  expect(html.match(/rel="preload"/gu)).toHaveLength(3);
+  // The same rule as the page's CSP: no inline script or style, no handlers, nothing from another origin.
+  expect(html).not.toMatch(/\son\w+=|\sstyle=|<style[\s>]|<script(?![^>]*\bsrc=)/iu);
+  expect(html).not.toMatch(/(?:src|href)="https?:\/\//iu);
+  expect(html.indexOf('src="/assets/workbench-ime.js"')).toBeGreaterThan(-1);
+  expect(html.indexOf('src="/assets/workbench-ime.js"')).toBeLessThan(html.indexOf('src="/assets/workbench.js"'));
 });
 
 test("adapter serves the fonts: headers, etag/304, HEAD, 404", async () => {
@@ -135,7 +142,7 @@ test("the CSS route prepends the font faces and the page carries matching preloa
   const origin = await listening();
   const css = await (await fetch(`${origin}/assets/workbench.css`)).text();
   expect(css.startsWith("@font-face")).toBe(true);
-  expect(css.endsWith(WORKBENCH_CSS)).toBe(true);
+  expect(css.endsWith(WORKBENCH_APP_CSS)).toBe(true);
   expect(css).toContain("Noto Sans SC");
   const page = await fetch(`${origin}/`);
   expect(page.headers.get("content-security-policy")).toContain("font-src 'self'");

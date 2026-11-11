@@ -247,6 +247,15 @@ describe("a failed read", () => {
     expect(status(o)).toBe("Not found.");
   });
 
+  test("an unavailable service is worded in the panel, and nothing else is drawn", async () => {
+    const o = await open(() => Response.json({ code: "loop_unavailable", message: "Continuous tasks are unavailable." }, { status: 503 }));
+    await o.click(action(o));
+    await app.settle();
+    expect(status(o)).toBe("持续任务暂不可用，请稍后重试。");
+    expect(card(o)).toBeNull();
+    expect(strip(o)!.querySelector("form")).toBeNull();
+  });
+
   test("a malformed list says so", async () => {
     const o = await open(() => Response.json({ loops: [{ nope: true }], enabled: true }));
     await o.click(action(o));

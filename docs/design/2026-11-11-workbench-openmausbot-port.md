@@ -252,3 +252,62 @@ menu, message copy action, new-messages divider, tool/status activity styling.
 Attachments and file previews · model picker · slash commands/skills menu ·
 history search · reactions, edit, reply quote · unread counts · SSE for rooms
 and shared conversations · code-split bundle if size becomes a concern.
+
+## 12. Implementation status (2026-11-12)
+
+Cut over: `GET /` serves the React client; `/assets/workbench.css` is the font faces plus the app CSS, `/assets/workbench.js`
+the app bundle. `/next`, `/assets/workbench-app.*` and `/assets/workbench-markdown.js` are gone (404 like any unknown path).
+
+| Slice | Delivered |
+|---|---|
+| S1 | Toolchain, build script and compile gate, `third_party/openmausbot`, `omb/` design system, themed shell |
+| S2 | Transport, store, auth, login, shell, rail |
+| S3 | Conversation view: rows, Markdown and code, streaming, status, approvals |
+| S4 | Composer with the mention editor, IME bridge, send and retry |
+| S5 | Task mode, loops, share dialog, room editor, workspace line, header overflow, drawer, account menu, skin picker |
+| S6 | Cutover; deleted `assets.ts` templates (kept: manifest and icon), `loop-client.ts`, `markdown/**`, `scripts/build-workbench-markdown.ts`, `tsconfig.workbench-markdown.json`, `highlight.js`; tests rewritten; smoke extended; browser acceptance |
+
+Bundle: JS 1.60 MB, CSS 92 KB (plus 124 KB of font-face CSS in the served stylesheet).
+`markdown-it` stays as a dev dependency: the Console server renders with it. Only `highlight.js` was removed.
+
+### Acceptance run (headless Chrome over CDP, 1280x800 and 390x844)
+
+A seeded data dir (two accounts, three Agents, a Group with a shared Agent, a conversation with a long Markdown reply
+containing a table and two code blocks, rooms created through the dialog) served by `bun src/main.ts serve`; zh locale.
+Checked: signed-out login, signed-in shell and rail, a conversation with history, Markdown table and code, composer typing
+with Shift+Enter, the `@` menu in a room, header actions and the overflow menu, share and room dialogs, account menu,
+Daylight and Midnight skins, the mobile drawer, horizontal page scroll (none), embedded fonts (Inter, JetBrains Mono, Noto Sans SC
+loaded; no failed font request), no request leaving the origin, `window.voxloomWorkbenchIme` present with `start`, the composer
+form carrying `data-web-ime-anchor` with no ancestor under `transform`, `filter`, `will-change` or `contain`, the built-in pinyin
+panel next to the composer, and that Enter during candidate selection does not send. Console: no exception and no CSP
+violation; the only errors are the browser's own lines for the signed-out `/session` probe (401) and for loop reads that
+the seeded service answered 503 after its 10 s timeout.
+
+Fixed in the client because of it:
+
+- The composer's text box was shrink-wrapped and centred (the upstream wrapper is `self-center`, which centres horizontally in
+  the composer's column); it now fills the frame.
+- The account menu opened to the right of its trigger and ran off the screen at 390 px; it now aligns to the trigger's end.
+- A table in a narrow bubble crushed every column to one character (`overflow-wrap: anywhere` on the cells); cells now keep a
+  minimum width and the table card scrolls sideways.
+- The bubble kept 82 px free beside it on phones; it keeps 56 px below 40rem.
+
+Not checked here: a real model reply streaming in (no model is reachable from this machine), approval cards and a running
+private task in a real browser (covered by the happy-dom tests), the loop panel with live loops (the seeded service had no
+loop gateway; the empty strip while the 10 s read is pending is the existing no-spinner behaviour), the team tree
+(no team in the seed; covered by `rail.test.tsx`), Safari and Firefox, a real IME with an OS input method (only the built-in
+pinyin was driven), and `bun run verify` / the compiled-binary smoke script (the Console and IME bundles are stale on this
+machine; the shipped-binary routes were checked by compiling with the same `bun build --compile` flags and curling them).
+Headless Chrome reports `hover: none`, so desktop runs used `--blink-settings` hover and pointer overrides; without them the
+code block toolbar wraps to the touch layout, which is upstream's intended touch behaviour.
+
+### Known differences from the old client
+
+Skins and light/dark; `@` mention menu and message copy action; new-messages divider; syntax-highlighted code via shiki
+(16 grammars, `tsx`/`jsx` use the TypeScript/JavaScript grammars) instead of highlight.js; tables as cards with CSV copy; the
+dead attach button is gone; the Markdown language list is smaller than highlight.js's.
+
+### Follow-ups
+
+The list of section 11, plus: a loading line in the loop panel while the first read is pending; a team in the acceptance seed;
+re-running the browser acceptance against a deployment with a reachable model; lazy-loading the grammars to shrink the bundle.

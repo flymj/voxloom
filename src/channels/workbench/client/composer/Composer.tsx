@@ -112,6 +112,7 @@ export function Composer({ textareaRef }: { textareaRef?: RefObject<HTMLTextArea
             <MentionTextarea
               inputRef={inputRef}
               peers={peers}
+              wrapperClassName="self-stretch"
               dir="auto"
               rows={1}
               value={text}

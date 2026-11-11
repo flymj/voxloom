@@ -2,7 +2,8 @@ import type { FontName } from "./fonts.ts";
 
 const FONT_V = (name: FontName) => `{{font-v:${name}}}`;
 
-const APP_HTML = `<!doctype html>
+/** The page shell; `{{font-v:<file>}}` is replaced by the font's `?v=` digest in `renderWorkbenchHtml`. */
+export const WORKBENCH_HTML = `<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
@@ -14,15 +15,15 @@ const APP_HTML = `<!doctype html>
   <link rel="preload" as="font" type="font/woff2" crossorigin href="/assets/fonts/inter-latin.var.woff2?v=${FONT_V("inter-latin.var.woff2")}">
   <link rel="preload" as="font" type="font/woff2" crossorigin href="/assets/fonts/jetbrains-mono-latin.var.woff2?v=${FONT_V("jetbrains-mono-latin.var.woff2")}">
   <link rel="preload" as="font" type="font/woff2" crossorigin href="/assets/fonts/noto-sans-sc-400.a.woff2?v=${FONT_V("noto-sans-sc-400.a.woff2")}">
-  <link rel="stylesheet" href="/assets/workbench-app.css">
+  <link rel="stylesheet" href="/assets/workbench.css">
 </head>
 <body>
   <div id="root"></div>
   <script src="/assets/workbench-ime.js" defer></script>
-  <script src="/assets/workbench-app.js" defer></script>
+  <script src="/assets/workbench.js" defer></script>
 </body>
 </html>`;
 
-export function renderWorkbenchAppHtml(versions: Record<FontName, string>): string {
-  return APP_HTML.replace(/\{\{font-v:([^}]+)\}\}/gu, (_match, name: string) => versions[name as FontName] ?? "");
+export function renderWorkbenchHtml(versions: Record<FontName, string>): string {
+  return WORKBENCH_HTML.replace(/\{\{font-v:([^}]+)\}\}/gu, (_match, name: string) => versions[name as FontName] ?? "");
 }
