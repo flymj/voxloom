@@ -53,11 +53,14 @@ export function knowledgeJobPayload(view: JobView): Record<string, unknown> {
 
 function countNode(node: DtNode | undefined): { docs: number; skipped: number } {
   if (node === undefined) return { docs: 0, skipped: 0 };
-  if (node.children !== undefined && node.children.length > 0) {
-    return node.children.reduce((sum, child) => { const part = countNode(child); return { docs: sum.docs + part.docs, skipped: sum.skipped + part.skipped }; }, { docs: 0, skipped: 0 });
+  let docs = 0, skipped = 0;
+  if (node.type !== "folder" && node.type !== "space") {
+    if (node.skipReason !== undefined) skipped++;
+    else if (node.includable) docs++;
   }
-  if (node.skipReason !== undefined) return { docs: 0, skipped: 1 };
-  return node.includable ? { docs: 1, skipped: 0 } : { docs: 0, skipped: 0 };
+  if (node.listSkip !== undefined) skipped++;
+  for (const child of node.children ?? []) { const part = countNode(child); docs += part.docs; skipped += part.skipped; }
+  return { docs, skipped };
 }
 
 function previewPayload(preview: DtPreview): Record<string, unknown> {

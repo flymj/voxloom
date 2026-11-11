@@ -5,7 +5,7 @@ import { createPluginAuthPanel, type PluginAuthPanel } from "../personal-account
 import { parsePluginCatalog } from "../personal-account/plugin-contract.ts";
 import { parseAgents, type Agent } from "./model.ts";
 import {
-  LIMITS, PROBLEM_TEXT, errorCodeOf, errorExtraOf, TYPE_TEXT, classify, countSelection, defaultUploadName, dingtalkDefaultName, formatBytes, parseJob, parsePreview, reasonText, serverPath, totalsOf,
+  LIMITS, PROBLEM_TEXT, errorCodeOf, errorExtraOf, TYPE_TEXT, classify, countSelection, defaultUploadName, dingtalkDefaultName, formatBytes, listSkipText, parseJob, parsePreview, reasonText, serverPath, totalsOf,
   type DtNode, type FileProblem, type JobView, type PreviewRoot,
 } from "./create-model.ts";
 import { JOBS, pickedKey, type PickedFile } from "./create-upload.ts";
@@ -108,6 +108,7 @@ export function openCreateWizard(deps: WizardDeps): Wizard {
     const label = el("span", "vk-node-title", node.title); label.title = node.title;
     row.append(control, label, el("span", "muted", TYPE_TEXT[node.type] ?? "其他"));
     if (!node.includable) row.append(el("span", "vk-reason", reasonText(node.skipReason ?? "unsupported")));
+    if (node.listSkip !== undefined) row.append(el("span", "vk-reason", listSkipText(node.listSkip) + "，子页未导入"));
     return row;
   }
   function walkNodes(node: DtNode, depth: number, out: HTMLElement[]) { out.push(nodeRow(node, depth)); for (const child of node.children ?? []) walkNodes(child, depth + 1, out); }

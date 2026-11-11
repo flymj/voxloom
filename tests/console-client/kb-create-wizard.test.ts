@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { createConsoleApi } from "../../src/admin/console/client/core/api.ts";
 import { createScope } from "../../src/admin/console/client/core/scope.ts";
 import { responseError } from "../../src/admin/console/client/core/errors.ts";
-import { classify, countSelection, displayPercent, formatCount, parseJob, totalsOf } from "../../src/admin/console/client/features/managed-knowledge/create-model.ts";
+import { classify, countSelection, displayPercent, formatCount, parseJob, parsePreview, totalsOf } from "../../src/admin/console/client/features/managed-knowledge/create-model.ts";
 import { featureHarness, flush } from "./support/feature-harness.ts";
 import { catalogPath, plugin } from "./support/plugin-fixtures.ts";
 
@@ -109,6 +109,26 @@ describe("model", () => {
     expect(displayPercent({ ...done, agentIds: [] })).toBe(100);
     expect(displayPercent({ ...done, state: "building", percent: 99 })).toBe(95);
     expect(countSelection([{ link: "l", ok: true, node: { nodeId: "s", title: "s", type: "space", includable: true, children: [{ nodeId: "a", title: "a", type: "doc", includable: true }, { nodeId: "b", title: "b", type: "doc", includable: false }] } }], new Set(["a"]))).toEqual({ included: 0, skipped: 2 });
+    const nested = { link: "l", ok: true, node: { nodeId: "p", title: "p", type: "doc", includable: true, children: [
+      { nodeId: "c1", title: "c1", type: "doc", includable: true, children: [{ nodeId: "g1", title: "g1", type: "doc", includable: true }] },
+      { nodeId: "c2", title: "c2", type: "doc", includable: true },
+    ] } };
+    expect(countSelection([nested], new Set())).toEqual({ included: 4, skipped: 0 });
+    expect(countSelection([nested], new Set(["p"]))).toEqual({ included: 0, skipped: 4 });
+    expect(countSelection([nested], new Set(["c1"]))).toEqual({ included: 2, skipped: 2 });
+  });
+
+  test("a failed child listing (listSkip) is visible, counted once and follows exclusions", () => {
+    const roots = [{ link: "l", ok: true, node: { nodeId: "p", title: "p", type: "doc", includable: true, listSkip: "no_permission", children: [
+      { nodeId: "c1", title: "c1", type: "doc", includable: true },
+      { nodeId: "c2", title: "c2", type: "doc", includable: false, skipReason: "sheet" },
+    ] } }];
+    expect(countSelection(roots, new Set())).toEqual({ included: 2, skipped: 2 });
+    expect(countSelection(roots, new Set(["p"]))).toEqual({ included: 0, skipped: 4 });
+    expect(countSelection(roots, new Set(["c1"]))).toEqual({ included: 1, skipped: 3 });
+    const parsed = parsePreview({ roots });
+    expect(parsed![0]!.node).toMatchObject({ nodeId: "p", includable: true, listSkip: "no_permission" });
+    expect(parsed![0]!.node!.children).toHaveLength(2);
   });
 });
 
@@ -281,6 +301,26 @@ describe("wizard", () => {
     expect((h.byId("kb-create-name") as any).value).toBe("产品空间");
     h.button("创建").click(); await flush();
     expect(s.created.source).toEqual({ kind: "dingtalk", links: ["https://alidocs.dingtalk.com/i/nodes/abc"], excludeNodeIds: ["d1"] });
+    h.dispose();
+  });
+
+  test("a failed child listing shows its reason on the document row and counts in the summary", async () => {
+    const srv = server();
+    const inner = srv.handler;
+    const wrapped = { ...srv, handler: async (path: string, options?: any): Promise<any> => {
+      if (path === "/knowledge/dingtalk/preview") return { roots: [{ link: options.body.links[0], ok: true, node: { nodeId: "p", title: "总览", type: "doc", includable: true, listSkip: "no_permission", children: [{ nodeId: "c", title: "子页", type: "doc", includable: true }] } }], totals: { docs: 2, skipped: 1 } };
+      return inner(path, options);
+    } };
+    const { h } = await setup(wrapped);
+    h.button("新建知识库").click(); await flush();
+    h.input("kb-create-links", "https://alidocs.dingtalk.com/i/nodes/abc"); h.button("解析").click(); await flush();
+    const rows = body(h).querySelectorAll(".vk-node");
+    expect(rows).toHaveLength(2);
+    expect(rows[0].textContent).toContain("子页列表无权限，子页未导入");
+    expect(rows[0].className.includes("vk-grey")).toBe(false);
+    expect(text(h)).toContain("将收录 2 篇，跳过 1 项");
+    h.byId("kb-node-p").checked = false; h.byId("kb-node-p").dispatch("change");
+    expect(text(h)).toContain("将收录 0 篇，跳过 3 项");
     h.dispose();
   });
 
