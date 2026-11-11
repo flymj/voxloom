@@ -42,6 +42,7 @@ class FakeDws implements DwsExportRunner {
   }
   private record(node: FNode) {
     return { nodeId: node.id, name: node.name, extension: node.ext ?? "", nodeType: node.type ?? "file", contentType: node.ext === "adoc" || node.ext === "axls" ? "ALIDOC" : "DOCUMENT",
+      hasChildren: (node.children?.length ?? 0) > 0,
       ...(node.modified === undefined ? {} : { updateTime: node.modified }), ...(node.version === undefined ? {} : { version: node.version }), ...(node.size === undefined ? {} : { fileSize: node.size }) };
   }
   private page(children: FNode[], argv: string[]) {
@@ -284,6 +285,160 @@ describe("collect", () => {
     expect(ids).toContain("d8");
     expect(dws.calls.some(call => call.argv.includes("F2") && call.argv[1] === "+list")).toBe(false);
     expect(dws.calls.some(call => call.argv.includes("d7"))).toBe(false);
+  });
+
+  test("a document with child pages is walked depth-first and every document is collected", async () => {
+    const tree = doc("P1", "总览", "root", { children: [
+      doc("C1", "子一", "c1", { children: [doc("G1", "孙一", "g1")] }),
+      doc("C2", "子二", "c2"),
+      { id: "CS", name: "子表", ext: "axls" },
+      { id: "CP", name: "附件.pdf", ext: "pdf", size: 4, bytes: Buffer.from("%PDF") },
+    ] });
+    const dws = new FakeDws([tree]);
+    const dir = spool();
+    const result = await collector(dws).collect(job([NODE("P1")]), dir, () => {}, live);
+    const byNode = new Map(result.sources.map(row => [row.nodeId, row]));
+    expect(byNode.get("P1")).toMatchObject({ relPath: "总览.md", state: "active" });
+    expect(byNode.get("C1")).toMatchObject({ relPath: "总览/子一.md", state: "active" });
+    expect(byNode.get("G1")).toMatchObject({ relPath: "总览/子一/孙一.md", state: "active" });
+    expect(byNode.get("C2")).toMatchObject({ relPath: "总览/子二.md", state: "active" });
+    expect(byNode.get("CP")).toMatchObject({ relPath: "总览/附件.pdf", state: "active" });
+    expect(byNode.get("CS")).toMatchObject({ state: "skipped", skipReason: "sheet" });
+    expect(result.sources.map(row => row.nodeId)).toEqual(["P1", "C1", "G1", "C2", "CS", "CP"]);
+    expect(dws.calls.some(call => call.argv[0] === "doc" && call.argv[1] === "+list" && call.argv.includes("C1"))).toBe(true);
+    for (const file of result.files) expect(read(dir, file.relPath).length).toBe(file.size);
+  });
+
+  test("preview shows the child pages under their parent document; excluding the parent drops them", async () => {
+    const tree = doc("P1", "总览", "root", { children: [doc("C1", "子一", "c1", { children: [doc("G1", "孙一", "g1")] }), doc("C2", "子二", "c2")] });
+    const dws = new FakeDws([tree]);
+    const preview = await collector(dws).preview(ACCOUNT, [NODE("P1")], live);
+    const node = preview.roots[0]!.node!;
+    expect(node).toMatchObject({ nodeId: "P1", type: "doc", includable: true });
+    expect(node.children!.map(child => child.nodeId)).toEqual(["C1", "C2"]);
+    expect(node.children![0]!.children![0]).toMatchObject({ nodeId: "G1", type: "doc", includable: true });
+    expect(preview.totals).toEqual({ docs: 4, skipped: 0 });
+    const listedDuringPreview = dws.calls.filter(call => call.argv[0] === "doc" && call.argv[1] === "+list").length;
+    const result = await collector(dws).collect(job([NODE("P1")], ["P1"]), spool(), () => {}, live);
+    expect(result.sources).toEqual([]);
+    expect(dws.calls.filter(call => call.argv[0] === "doc" && call.argv[1] === "+list").length).toBe(listedDuringPreview);
+  });
+
+  test("child pages inside a wiki space are listed with the workspace", async () => {
+    const dws = new FakeDws([]);
+    dws.space = { id: "WS1", name: "团队库", children: [doc("W1", "章", "w1", { children: [doc("W2", "节", "w2", { children: [doc("W3", "深", "w3")] })] })] };
+    const result = await collector(dws).collect(job(["https://alidocs.dingtalk.com/i/spaces/WS1/overview"]), spool(), () => {}, live);
+    expect(result.sources.map(row => [row.relPath, row.rootNodeId])).toEqual([["团队库/章.md", "WS1"], ["团队库/章/节.md", "WS1"], ["团队库/章/节/深.md", "WS1"]]);
+    expect(dws.calls.some(call => call.argv.join(" ").startsWith("wiki node list --workspace WS1 --folder W2"))).toBe(true);
+  });
+
+  test("a failing child listing keeps the parent document and reports the lost subtree once", async () => {
+    const dws = new FakeDws([doc("P1", "总览", "root", { children: [doc("C1", "子一", "c1")] })]);
+    const original = dws.run.bind(dws);
+    dws.run = async (user, argv, options) => {
+      if (argv[0] === "doc" && argv[1] === "+list" && argv.includes("P1")) throw new DwsExportError("dws_no_permission");
+      return original(user, argv, options);
+    };
+    const result = await collector(dws).collect(job([NODE("P1")]), spool(), () => {}, live);
+    expect(result.sources.map(row => [row.nodeId, row.state, row.skipReason])).toEqual([["P1", "active", null]]);
+    expect(result.skipped).toEqual([{ path: "总览.md", reason: "no_permission" }]);
+  });
+
+  test("preview keeps a too-large document's children and surfaces the failed listing as listSkip", async () => {
+    const tree = doc("P1", "大文档", "root", { size: LIMITS.fileBytes + 1, children: [doc("C1", "子一", "c1"), doc("C2", "子二", "c2", { children: [doc("G1", "孙一", "g1")] })] });
+    const dws = new FakeDws([tree]);
+    const wrap = (fake: FakeDws) => {
+      const original = fake.run.bind(fake);
+      fake.run = async (user, argv, options) => {
+        if (argv[0] === "doc" && argv[1] === "+list" && argv.includes("C2")) throw new DwsExportError("dws_output_too_large");
+        if (argv[0] === "doc" && argv[1] === "+list" && argv.includes("Q2")) throw new DwsExportError("dws_rate_limited");
+        return original(user, argv, options);
+      };
+    };
+    wrap(dws);
+    const preview = await collector(dws).preview(ACCOUNT, [NODE("P1")], live);
+    const node = preview.roots[0]!.node!;
+    expect(node).toMatchObject({ nodeId: "P1", type: "doc", includable: false, skipReason: "too_large" });
+    expect(node.children!.map(child => child.nodeId)).toEqual(["C1", "C2"]);
+    expect(node.children![1]).toMatchObject({ includable: true, listSkip: "too_large" });
+    expect(preview.totals).toEqual({ docs: 2, skipped: 2 });
+
+    const listingFails = new FakeDws([tree, folder("Q1", "总览", [doc("Q2", "子文档", "q2", { children: [doc("K1", "子一", "k1")] })])]);
+    wrap(listingFails);
+    const second = await collector(listingFails).preview(ACCOUNT, [NODE("P1"), NODE("Q1")], live);
+    expect(second.roots[1]!.node!.children![0]).toMatchObject({ nodeId: "Q2", includable: true, listSkip: "rate_limited" });
+    expect(second.totals).toEqual({ docs: 3, skipped: 3 });
+    const collected = await collector(listingFails).collect(job([NODE("Q1")]), spool(), () => {}, live);
+    expect(collected.sources.map(row => [row.nodeId, row.state])).toEqual([["Q2", "active"]]);
+    expect(collected.skipped).toEqual([{ path: "总览/子文档.md", reason: "rate_limited" }]);
+  });
+
+  test("a root document whose listing fails is a per-link preview error, like a root folder", async () => {
+    const dws = new FakeDws([doc("R1", "根文档", "root", { children: [doc("C1", "子一", "c1")] })]);
+    const original = dws.run.bind(dws);
+    dws.run = async (user, argv, options) => {
+      if (argv[0] === "doc" && argv[1] === "+list" && argv.includes("R1")) throw new DwsExportError("dws_no_permission");
+      return original(user, argv, options);
+    };
+    const preview = await collector(dws).preview(ACCOUNT, [NODE("R1")], live);
+    expect(preview.roots.map(root => [root.ok, root.error])).toEqual([[false, "no_permission"]]);
+    const result = await collector(dws).collect(job([NODE("R1")]), spool(), () => {}, live);
+    expect(result.sources.map(row => [row.nodeId, row.state])).toEqual([["R1", "active"]]);
+    expect(result.skipped).toEqual([{ path: "根文档.md", reason: "no_permission" }]);
+  });
+
+  test("numeric hasChildren 0/1 count as a leaf/parent hint", async () => {
+    const dws = new FakeDws([doc("P1", "总览", "root", { children: [doc("C1", "子一", "c1")] }), doc("L1", "叶子", "leaf")]);
+    const original = dws.run.bind(dws);
+    dws.run = async (user, argv, options) => {
+      const out = await original(user, argv, options);
+      const numeric = (record: Record<string, unknown> | undefined) => { if (record && typeof record.hasChildren === "boolean") record.hasChildren = record.hasChildren ? 1 : 0; };
+      const body = (out.value as { body?: Record<string, unknown> & { nodes?: Array<Record<string, unknown>> } }).body;
+      if (body?.nodes) for (const record of body.nodes) numeric(record);
+      else numeric(body);
+      return out;
+    };
+    const result = await collector(dws).collect(job([NODE("P1"), NODE("L1")]), spool(), () => {}, live);
+    expect(result.sources.map(row => row.relPath)).toEqual(["总览.md", "总览/子一.md", "叶子.md"]);
+    expect(dws.calls.some(call => call.argv[1] === "+list" && call.argv.includes("L1"))).toBe(false);
+  });
+
+  test("hasChildren=true with an empty listing produces no phantom directory", async () => {
+    const tree = doc("P1", "总览", "root", { children: [doc("C1", "子一", "c1")] });
+    const dws = new FakeDws([tree]);
+    const original = dws.run.bind(dws);
+    dws.run = async (user, argv, options) => {
+      if (argv[0] === "doc" && argv[1] === "+list" && argv.includes("P1")) return { value: { success: true, body: { nodes: [], hasMore: false } }, scratchDir: null, dispose: () => {} };
+      return original(user, argv, options);
+    };
+    const dir = spool();
+    const result = await collector(dws).collect(job([NODE("P1")]), dir, () => {}, live);
+    expect(result.files.map(file => file.relPath)).toEqual(["总览.md"]);
+    expect(readdirSync(join(dir, "files"))).toEqual(["总览.md"]);
+    const preview = await collector(dws).preview(ACCOUNT, [NODE("P1")], live);
+    expect(preview.roots[0]!.node!.children).toBeUndefined();
+  });
+
+  test("listings without hasChildren still discover child pages; hasChildren=false leaves are not listed", async () => {
+    const dws = new FakeDws([doc("P1", "总览", "root", { children: [doc("C1", "子一", "c1"), doc("C2", "子二", "c2")] })]);
+    const original = dws.run.bind(dws);
+    const strip = (value: unknown): void => {
+      const body = (value as { body?: { nodes?: Array<Record<string, unknown>> } }).body;
+      if (body?.nodes) for (const node of body.nodes) delete node.hasChildren;
+      const record = (value as { body?: Record<string, unknown> }).body;
+      if (record && !Array.isArray(record)) delete record.hasChildren;
+    };
+    dws.run = async (user, argv, options) => {
+      const out = await original(user, argv, options);
+      if (argv[1] === "info" || argv[1] === "+list" || argv[1] === "node") strip(out.value);
+      return out;
+    };
+    const result = await collector(dws).collect(job([NODE("P1")]), spool(), () => {}, live);
+    expect(result.sources.map(row => row.relPath)).toEqual(["总览.md", "总览/子一.md", "总览/子二.md"]);
+
+    const leaf = new FakeDws([doc("L", "叶子", "x")]);
+    await collector(leaf).collect(job([NODE("L")]), spool(), () => {}, live);
+    expect(leaf.calls.some(call => call.argv[1] === "+list")).toBe(false);
   });
 
   test("a single document link lands at the top level; the same node twice is imported once", async () => {

@@ -11,7 +11,7 @@ import { type BatchCtx, type DingTalkSourceRow, type JobCtx, type JobPatch, type
 const CHUNK = 64 * 1024;
 const NODE_TYPES = ["doc", "folder", "space", "file", "other"] as const;
 export type DtNodeType = typeof NODE_TYPES[number];
-export interface DtNode { nodeId: string; title: string; type: DtNodeType; includable: boolean; skipReason?: "sheet" | "unsupported" | "no_permission" | "too_large"; children?: DtNode[] }
+export interface DtNode { nodeId: string; title: string; type: DtNodeType; includable: boolean; skipReason?: "sheet" | "unsupported" | "no_permission" | "too_large"; listSkip?: string; children?: DtNode[] }
 export interface DtPreview { roots: Array<{ link: string; ok: boolean; error?: string; node?: DtNode }>; totals: { docs: number; skipped: number } }
 
 export interface CollectJob { jobId: string; accountId: string; name: string; links: string[]; excludeNodeIds: string[] }

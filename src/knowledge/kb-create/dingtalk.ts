@@ -7,14 +7,15 @@ import { classifyFile, LIMITS, normalizeRelPath, removeSpoolFile, writeSpoolChun
 
 /**
  * DWS commands used by the import (pinned CLI 1.0.62). Every call runs as the signed-in user, `--profile` is added by the runner.
- * LIVE-CAPTURE: argv and JSON field names verified from 1.0.62 --help/docs only; verify output shapes with a logged-in account on the box
+ * LIVE-CAPTURE: verified against a signed-in account: wiki node list records carry a boolean hasChildren (folders and
+ * adoc leaves alike); doc info omits it, so a document link root keeps the unknown hint and is still listed.
  */
 export const DWS_COMMANDS = {
   /** Node metadata and type for an id, a /i/nodes/ URL or a document/edit?dentryKey= URL. Fields read: nodeId, name|title, contentType, extension, nodeType, modified time, version. */
   nodeInfo: (node: string): string[] => ["doc", "info", "--node", node, "--format", "json"],
   /** Space (knowledge base) name for /i/spaces/<id>/overview. */
   spaceInfo: (workspace: string): string[] => ["wiki", "space", "get", "--workspace", workspace, "--format", "json"],
-  /** Direct children of a document folder (not recursive); next page: --cursor <nextPageToken|nextCursor>. */
+  /** Direct children of a document folder or of a document with child pages (not recursive); next page: --cursor <nextPageToken|nextCursor>. */
   listFolder: (folder: string, cursor: string | null): string[] =>
     ["doc", "+list", "--folder", folder, "--limit", "50", ...(cursor === null ? [] : ["--cursor", cursor]), "--format", "json"],
   /** Direct children of a knowledge-base space root or of one of its folders. */
@@ -138,6 +139,15 @@ export function isoOf(value: Json): string | null {
 type Kind = "doc" | "folder" | "file" | "sheet" | "other";
 interface Item { nodeId: string; title: string; kind: Kind; ext: string; modifiedAt: string | null; version: string | null; size: number | null; spaceId: string | null }
 
+/** `hasChildren` from a listing record: false proves a leaf, true proves children, absent stays unknown. */
+function childHintOf(record: Record<string, Json> | null): boolean | undefined {
+  if (record === null) return undefined;
+  const value = record.hasChildren;
+  if (value === true || value === "true" || value === 1 || value === "1") return true;
+  if (value === false || value === "false" || value === 0 || value === "0") return false;
+  return undefined;
+}
+
 /** Classifies one DWS node record. Unknown shapes become `other` (reported `unsupported`), never an exception. */
 export function describe(record: Record<string, Json>): Item | null {
   const nodeId = firstString(record, ID_KEYS);
@@ -234,7 +244,11 @@ interface WNode extends Item {
   depth: number;
   /** `space` roots only. */
   isSpace: boolean;
+  /** Listing metadata: false means the node is a leaf and needs no child listing; undefined means unknown. */
+  childHint: boolean | undefined;
   skip?: string;
+  /** A document whose child listing failed: the document itself is still collected. */
+  listSkip?: string;
   children?: WNode[];
   relPath: string;
 }
@@ -324,7 +338,7 @@ export class DwsDingTalkCollector implements DingTalkCollector {
 
   // ---- tree
   private async loadRoot(link: ParsedLink, ctx: Ctx): Promise<WNode> {
-    const base = { parentWorkspace: link.workspaceId, depth: 0, relPath: "" };
+    const base = { parentWorkspace: link.workspaceId, depth: 0, relPath: "", childHint: undefined };
     if (link.kind === "space") {
       const record = unwrapRecord(await this.json(ctx.accountId, DWS_COMMANDS.spaceInfo(link.workspaceId!), ctx.signal));
       const title = record === null ? link.workspaceId! : (firstString(record, ["name", "title", "workspaceName"]) ?? link.workspaceId!);
@@ -336,7 +350,7 @@ export class DwsDingTalkCollector implements DingTalkCollector {
       if (link.nodeId === null) throw new DwsExportError("dws_output_unparsed");
       return { ...base, nodeId: link.nodeId, title: link.nodeId, kind: "other", ext: "", modifiedAt: null, version: null, size: null, spaceId: null, isSpace: false };
     }
-    return { ...base, ...item, isSpace: false };
+    return { ...base, ...item, isSpace: false, childHint: childHintOf(record) };
   }
 
   private async listChildren(parent: WNode, ctx: Ctx): Promise<WNode[]> {
@@ -356,7 +370,7 @@ export class DwsDingTalkCollector implements DingTalkCollector {
         if (ctx.excluded.has(item.nodeId)) continue;
         if (ctx.count >= DT_LIMITS.nodes) { ctx.truncated = true; return out; }
         ctx.count++;
-        out.push({ ...item, parentWorkspace: parent.parentWorkspace ?? (parent.isSpace ? parent.nodeId : null), depth: parent.depth + 1, isSpace: false, relPath: "" });
+        out.push({ ...item, parentWorkspace: parent.parentWorkspace ?? (parent.isSpace ? parent.nodeId : null), depth: parent.depth + 1, isSpace: false, relPath: "", childHint: childHintOf(record) });
       }
       if (page.more === false || page.next === null || seenCursor.has(page.next)) break;
       seenCursor.add(page.next);
@@ -366,15 +380,23 @@ export class DwsDingTalkCollector implements DingTalkCollector {
   }
 
   private async expand(node: WNode, ctx: Ctx): Promise<void> {
-    if (node.kind !== "folder") return;
-    if (node.depth >= DT_LIMITS.depth) { node.skip = "too_deep"; return; }
+    if (node.kind !== "folder" && node.kind !== "doc") return;
+    if (node.kind === "doc" && node.childHint === false) return;
+    // An excluded document drops its child pages with it, so the listing is never fetched.
+    if (node.kind === "doc" && ctx.excluded.has(node.nodeId)) return;
+    if (node.depth >= DT_LIMITS.depth) {
+      if (node.kind === "doc") node.listSkip = "too_deep";
+      else node.skip = "too_deep";
+      return;
+    }
     try {
       node.children = await this.listChildren(node, ctx);
     } catch (error) {
       if (!(error instanceof DwsExportError)) throw error;
       if (FATAL.has(error.code) || error.code === "dws_cancelled") this.asFailure(error);
       if (ctx.mode === "preview" && node.depth === 0) throw error;
-      node.skip = skipReasonOf(error.code);
+      if (node.kind === "doc") node.listSkip = skipReasonOf(error.code);
+      else node.skip = skipReasonOf(error.code);
       ctx.listErrors.set(node, error.code);
       return;
     }
@@ -458,6 +480,8 @@ export class DwsDingTalkCollector implements DingTalkCollector {
         result.skipped.push({ path: node.relPath, reason });
         result.sources.push(row({ state: "skipped", skipReason: reason }));
       };
+      // A document whose child listing failed keeps its own content; the lost subtree is reported once, without a second source row.
+      if (node.listSkip !== undefined) result.skipped.push({ path: node.relPath, reason: node.listSkip });
       const preset = node.skip ?? (node.kind === "sheet" ? "sheet" : node.kind === "other" || node.kind === "folder" ? "unsupported" : null);
       if (preset !== null) { skip(preset); continue; }
       const problem = node.kind === "doc" || node.kind === "file" ? classifyFile(node.relPath) : "unsupported_format";
@@ -487,15 +511,28 @@ export class DwsDingTalkCollector implements DingTalkCollector {
 
   /** Walks the tree in a stable order, assigning unique relative paths. */
   private layout(node: WNode, dir: string, names: NameBook, leaves: Array<{ node: WNode; rootNodeId: string }>, rootKey: string, seen: Set<string>): void {
-    if (node.kind !== "folder") { this.place(node, dir, names, leaves, rootKey, seen); return; }
-    for (const child of node.children ?? []) {
-      if (child.kind === "folder") {
-        const childDir = names.unique(dir, child.title, "", DT_LIMITS.dirNameBytes);
-        this.layout(child, dir === "" ? childDir : `${dir}/${childDir}`, names, leaves, rootKey, seen);
-      } else this.place(child, dir, names, leaves, rootKey, seen);
+    if (node.kind === "doc") {
+      this.place(node, dir, names, leaves, rootKey, seen);
+      if ((node.children?.length ?? 0) > 0) this.layoutChildren(node, this.childDir(node, dir, names), names, leaves, rootKey, seen);
+      return;
     }
+    if (node.kind !== "folder") { this.place(node, dir, names, leaves, rootKey, seen); return; }
+    this.layoutChildren(node, dir, names, leaves, rootKey, seen);
     // A folder that could not be listed (permission, rate limit, depth) is reported once, under its own path.
     if (node.skip !== undefined) leaves.push({ node: { ...node, relPath: dir === "" ? sanitizeName(node.title, DT_LIMITS.dirNameBytes) : dir }, rootNodeId: rootKey });
+  }
+
+  private layoutChildren(node: WNode, dir: string, names: NameBook, leaves: Array<{ node: WNode; rootNodeId: string }>, rootKey: string, seen: Set<string>): void {
+    for (const child of node.children ?? []) {
+      if (child.kind === "folder") this.layout(child, this.childDir(child, dir, names), names, leaves, rootKey, seen);
+      else this.layout(child, dir, names, leaves, rootKey, seen);
+    }
+  }
+
+  /** Children of a document live in a directory named after it, next to its own exported file. */
+  private childDir(node: WNode, dir: string, names: NameBook): string {
+    const name = names.unique(dir, node.title, "", DT_LIMITS.dirNameBytes);
+    return dir === "" ? name : `${dir}/${name}`;
   }
 
   private place(node: WNode, dir: string, names: NameBook, leaves: Array<{ node: WNode; rootNodeId: string }>, rootKey: string, seen: Set<string>): void {
@@ -581,18 +618,21 @@ export class DwsDingTalkCollector implements DingTalkCollector {
 
 function toDtNode(node: WNode, totals: { docs: number; skipped: number }): DtNode {
   const base = { nodeId: node.nodeId, title: node.title };
+  const children = (node.children ?? []).map(child => toDtNode(child, totals));
+  const subtree = children.length > 0 ? { children } : {};
   if (node.kind === "folder") {
     if (node.skip !== undefined) {
       totals.skipped++;
-      return { ...base, type: node.isSpace ? "space" : "folder", includable: false, skipReason: node.skip === "no_permission" ? "no_permission" : "unsupported" };
+      return { ...base, type: node.isSpace ? "space" : "folder", includable: false, skipReason: node.skip === "no_permission" ? "no_permission" : "unsupported", ...subtree };
     }
-    const children = (node.children ?? []).map(child => toDtNode(child, totals));
-    return { ...base, type: node.isSpace ? "space" : "folder", includable: true, children };
+    return { ...base, type: node.isSpace ? "space" : "folder", includable: true, ...subtree };
   }
   const type: DtNodeType = node.kind === "doc" ? "doc" : node.kind === "file" ? "file" : "other";
-  if (node.kind === "sheet") { totals.skipped++; return { ...base, type, includable: false, skipReason: "sheet" }; }
-  if (node.kind === "other") { totals.skipped++; return { ...base, type, includable: false, skipReason: "unsupported" }; }
-  if (node.size !== null && node.size > LIMITS.fileBytes) { totals.skipped++; return { ...base, type, includable: false, skipReason: "too_large" }; }
+  const listSkip = node.listSkip === undefined ? {} : { listSkip: node.listSkip };
+  if (node.listSkip !== undefined) totals.skipped++;
+  if (node.kind === "sheet") { totals.skipped++; return { ...base, type, includable: false, skipReason: "sheet", ...listSkip, ...subtree }; }
+  if (node.kind === "other") { totals.skipped++; return { ...base, type, includable: false, skipReason: "unsupported", ...listSkip, ...subtree }; }
+  if (node.size !== null && node.size > LIMITS.fileBytes) { totals.skipped++; return { ...base, type, includable: false, skipReason: "too_large", ...listSkip, ...subtree }; }
   totals.docs++;
-  return { ...base, type, includable: true };
+  return { ...base, type, includable: true, ...listSkip, ...subtree };
 }

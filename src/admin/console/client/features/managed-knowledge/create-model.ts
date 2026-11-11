@@ -121,8 +121,10 @@ export function displayPercent(job: JobView): number {
 export const PROBLEM_REASON: Record<string, string> = {
   sheet: "表格暂不支持", unsupported: "暂不支持的类型", no_permission: "无权限", too_large: "超过 16 MB", rate_limited: "钉钉限流",
   unsupported_format: "暂不支持的格式", hidden_path: "隐藏文件", invalid_path: "路径无效",
+  timeout: "读取超时", failed: "读取失败", too_deep: "层级过深", node_limit: "节点数超限",
 };
 export const reasonText = (reason: string) => PROBLEM_REASON[reason] ?? reason;
+export const listSkipText = (reason: string) => "子页列表" + reasonText(reason);
 
 const PHASE_NAME: Record<string, string> = { collect: "读取钉钉文档", upload: "上传", import: "导入", build: "建立索引", publish: "发布" };
 export const phaseName = (key: string, label: string) => label || PHASE_NAME[key] || key;
@@ -157,7 +159,7 @@ export const STATE_TEXT: Record<JobState, string> = {
 };
 
 // --- DingTalk preview ------------------------------------------------------------------------------------------------
-export interface DtNode { nodeId: string; title: string; type: string; includable: boolean; skipReason?: string; children?: DtNode[] }
+export interface DtNode { nodeId: string; title: string; type: string; includable: boolean; skipReason?: string; listSkip?: string; children?: DtNode[] }
 export interface PreviewRoot { link: string; ok: boolean; error?: string; node?: DtNode }
 export function parsePreview(raw: unknown): PreviewRoot[] | null {
   const roots = (raw as { roots?: unknown } | null)?.roots;
@@ -166,7 +168,7 @@ export function parsePreview(raw: unknown): PreviewRoot[] | null {
     const n = v as Record<string, unknown> | null;
     if (!n || !str(n.nodeId) || !str(n.title) || depth > 12) return null;
     const children = Array.isArray(n.children) ? n.children.flatMap(c => { const k = node(c, depth + 1); return k ? [k] : []; }) : undefined;
-    return { nodeId: n.nodeId, title: n.title, type: str(n.type) ? n.type : "other", includable: n.includable === true, ...(str(n.skipReason) ? { skipReason: n.skipReason } : {}), ...(children ? { children } : {}) };
+    return { nodeId: n.nodeId, title: n.title, type: str(n.type) ? n.type : "other", includable: n.includable === true, ...(str(n.skipReason) ? { skipReason: n.skipReason } : {}), ...(str(n.listSkip) ? { listSkip: n.listSkip } : {}), ...(children ? { children } : {}) };
   };
   return roots.flatMap(item => {
     const r = item as Record<string, unknown> | null;
@@ -176,16 +178,19 @@ export function parsePreview(raw: unknown): PreviewRoot[] | null {
   });
 }
 export const TYPE_TEXT: Record<string, string> = { doc: "文档", folder: "文件夹", space: "知识库空间", file: "文件", other: "其他" };
-/** Includable leaf documents under `node`, skipping excluded ids (and everything beneath an excluded folder). */
+/** Includable documents under `node`, skipping excluded ids (and everything beneath an excluded folder or document). */
 export function countSelection(roots: readonly PreviewRoot[], excluded: ReadonlySet<string>): { included: number; skipped: number } {
   let included = 0, skipped = 0;
   const walk = (n: DtNode) => {
-    if (excluded.has(n.nodeId)) { skipped += leaves(n); return; }
-    if (n.children && n.children.length > 0) { n.children.forEach(walk); return; }
-    if (n.type === "folder" || n.type === "space") { if (!n.includable) skipped++; return; }
-    if (n.includable) included++; else skipped++;
+    if (excluded.has(n.nodeId)) { skipped += leaves(n) + listSkips(n); return; }
+    if (n.type === "folder" || n.type === "space") {
+      if (!n.children || n.children.length === 0) { if (!n.includable) { skipped++; return; } }
+    } else if (n.includable) included++; else skipped++;
+    if (n.listSkip !== undefined) skipped++;
+    if (n.children && n.children.length > 0) n.children.forEach(walk);
   };
-  const leaves = (n: DtNode): number => n.children && n.children.length > 0 ? n.children.reduce((s, c) => s + leaves(c), 0) : (n.type === "folder" || n.type === "space") && n.includable ? 0 : 1;
+  const leaves = (n: DtNode): number => ((n.type === "folder" || n.type === "space") ? 0 : 1) + (n.children ?? []).reduce((s, c) => s + leaves(c), 0);
+  const listSkips = (n: DtNode): number => (n.listSkip === undefined ? 0 : 1) + (n.children ?? []).reduce((s, c) => s + listSkips(c), 0);
   for (const root of roots) if (root.ok && root.node) walk(root.node);
   return { included, skipped };
 }

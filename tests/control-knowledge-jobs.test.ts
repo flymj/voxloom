@@ -128,15 +128,16 @@ test("preview counts documents and skipped leaves by walking the tree", async ()
         { nodeId: "b", title: "B", type: "doc", includable: true },
         { nodeId: "c", title: "C", type: "other", includable: false, skipReason: "sheet" },
         { nodeId: "d", title: "D", type: "folder", includable: false, children: [{ nodeId: "e", title: "E", type: "doc", includable: true }, { nodeId: "f", title: "F", type: "file", includable: false, skipReason: "too_large" }] },
+        { nodeId: "g", title: "G", type: "doc", includable: true, listSkip: "no_permission" },
       ] } },
       { link: "https://alidocs.dingtalk.com/i/nodes/z", ok: false, error: "no_permission" },
     ],
-    totals: { docs: 3, skipped: 2 },
+    totals: { docs: 4, skipped: 3 },
   };
   const outcome = await f.run("preview_dingtalk_knowledge", { links: [LINK] });
   expect(outcome.payload).toEqual({
-    roots: [{ link: LINK, ok: true, title: "根", type: "space", docs: 3, skipped: 2 }, { link: "https://alidocs.dingtalk.com/i/nodes/z", ok: false, error: "no_permission", docs: 0, skipped: 0 }],
-    totals: { docs: 3, skipped: 2 },
+    roots: [{ link: LINK, ok: true, title: "根", type: "space", docs: 4, skipped: 3 }, { link: "https://alidocs.dingtalk.com/i/nodes/z", ok: false, error: "no_permission", docs: 0, skipped: 0 }],
+    totals: { docs: 4, skipped: 3 },
   });
   expect(f.calls[0]!.args[1]).toEqual({ links: [LINK] });
 });
