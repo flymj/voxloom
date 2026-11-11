@@ -365,12 +365,28 @@ export class DwsDingTalkCollector implements DingTalkCollector {
       if (page.items === null) throw new DwsExportError("dws_output_unparsed");
       for (const raw of page.items) {
         const record = isObject(raw) ? unwrapRecord(raw) : null;
-        const item = record === null ? null : describe(record);
+        let item = record === null ? null : describe(record);
         if (item === null) continue; // an element without a usable id cannot be fetched; reported through the count mismatch only
         if (ctx.excluded.has(item.nodeId)) continue;
         if (ctx.count >= DT_LIMITS.nodes) { ctx.truncated = true; return out; }
         ctx.count++;
-        out.push({ ...item, parentWorkspace: parent.parentWorkspace ?? (parent.isSpace ? parent.nodeId : null), depth: parent.depth + 1, isSpace: false, relPath: "", childHint: childHintOf(record) });
+        let childHint = childHintOf(record), skip: string | undefined;
+        // doc.list.v1 can omit extension/contentType even for ordinary adoc
+        // children. Resolve missing metadata before rejecting or traversing it.
+        if (item.kind === "other" && item.ext === "") {
+          try {
+            const detail = unwrapRecord(await this.json(ctx.accountId, DWS_COMMANDS.nodeInfo(item.nodeId), ctx.signal));
+            const resolved = detail === null ? null : describe(detail);
+            if (resolved === null || resolved.nodeId !== item.nodeId) throw new DwsExportError("dws_output_unparsed");
+            item = resolved;
+            childHint = childHintOf(detail) ?? childHint;
+          } catch (error) {
+            if (!(error instanceof DwsExportError)) throw error;
+            if (FATAL.has(error.code) || error.code === "dws_cancelled") this.asFailure(error);
+            skip = skipReasonOf(error.code);
+          }
+        }
+        out.push({ ...item, parentWorkspace: parent.parentWorkspace ?? (parent.isSpace ? parent.nodeId : null), depth: parent.depth + 1, isSpace: false, relPath: "", childHint, ...(skip === undefined ? {} : { skip }) });
       }
       if (page.more === false || page.next === null || seenCursor.has(page.next)) break;
       seenCursor.add(page.next);
@@ -631,7 +647,7 @@ function toDtNode(node: WNode, totals: { docs: number; skipped: number }): DtNod
   const listSkip = node.listSkip === undefined ? {} : { listSkip: node.listSkip };
   if (node.listSkip !== undefined) totals.skipped++;
   if (node.kind === "sheet") { totals.skipped++; return { ...base, type, includable: false, skipReason: "sheet", ...listSkip, ...subtree }; }
-  if (node.kind === "other") { totals.skipped++; return { ...base, type, includable: false, skipReason: "unsupported", ...listSkip, ...subtree }; }
+  if (node.kind === "other") { totals.skipped++; return { ...base, type, includable: false, skipReason: node.skip === "no_permission" ? "no_permission" : "unsupported", ...listSkip, ...subtree }; }
   if (node.size !== null && node.size > LIMITS.fileBytes) { totals.skipped++; return { ...base, type, includable: false, skipReason: "too_large", ...listSkip, ...subtree }; }
   totals.docs++;
   return { ...base, type, includable: true, ...listSkip, ...subtree };
