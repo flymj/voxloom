@@ -30,6 +30,7 @@ import { ChannelSupervisor } from "./channels/supervisor.ts";
 import { personalMemoryDir, type VoxLoomPaths } from "./config/paths.ts";
 import type { SharedKnowledgeProvision } from "./config/provisions.ts";
 import { artifactUrl, reportSigningKey, reportUrl } from "./admin/report-link.ts";
+import { readPublishedConsoleOrigin } from "./admin/console-origin.ts";
 import { PersonalMemoryManager } from "./knowledge/personal-memory.ts";
 import { effectiveRepoCache } from "./config/git-hosts.ts";
 import { pruneRepoCaches } from "./workspaces/repo-cache.ts";
@@ -46,6 +47,7 @@ import { inspectChannelSender } from "./accounts/channel-sender-context.ts";
 import { createLedgerIntakePort } from "./dispatch/private-task-intake.ts";
 import { CHANNEL_DELIVERY_CODES, createChannelDeliverySend, createRobotAnnouncementSend, PrivateTaskDeliveryPump } from "./dispatch/private-task-delivery.ts";
 import { StreamDeliveryPump, type StreamDeliveryPumpPorts, type StreamSendPort } from "./dispatch/stream-pump.ts";
+import { createAnswerSummaryPort } from "./dispatch/answer-summary.ts";
 import { personalRequestRevoked } from "./accounts/personal-tools/run-events/approval.ts";
 import { RunEventLog } from "./accounts/personal-tools/run-events/log-store.ts";
 import { loadTaskCardVerdict, taskCardPolicy } from "./accounts/personal-tools/run-events/e0-verdict.ts";
@@ -114,16 +116,6 @@ import { effectiveCodingCardTemplateId, type ChannelConnection } from "./domain.
 import { PersonalTraceStore } from "./trace/trace-store.ts";
 import { createMcpAuditSink } from "./mcp/audit-sink.ts";
 import { prunePersonalInboundFiles } from "./media/inbound-file-store.ts";
-
-/** Public entry point for owner-authenticated task pages, supplied only by host configuration. */
-export function trustedConsoleOrigin(value: string | undefined): string | undefined {
-  if (value === undefined) return undefined;
-  try {
-    const url = new URL(value);
-    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || (value !== url.origin && value !== url.origin + "/")) throw new Error();
-    return url.origin;
-  } catch { throw new Error("console_origin_invalid"); }
-}
 
 export async function createAppStreamSendPort(options: {
   adapter: Pick<ChannelRouter, "capabilities" | "startStream" | "updateStream" | "sendFinalized" | "sendPlain">;
@@ -207,6 +199,8 @@ export function createAppStreamDeliveryPump(options: Omit<StreamDeliveryPumpPort
   const safeCodes = new Set<string>([...CHANNEL_DELIVERY_CODES, "send_rejected", "send_timeout"]);
   // Serve writes only fixed delivery diagnostics into the same task trace the owner's Console reads.
   const traces = new PersonalTraceStore(options.dataRoot, { readonly: true });
+  // The console may start after serve; discover its published origin on every link build.
+  const origin = () => options.consoleUrl ?? readPublishedConsoleOrigin(options.dataRoot);
   return new StreamDeliveryPump({
     ...options,
     taskId: streamId => {
@@ -217,13 +211,15 @@ export function createAppStreamDeliveryPump(options: Omit<StreamDeliveryPumpPort
       const record = options.ledger.streamRecord(streamId);
       const intake = record === null ? null : options.ledger.getIntake(record.intakeId);
       const taskId = intake?.requestId ?? record?.intakeId ?? streamId;
-      return `${options.consoleUrl ?? "/"}#tasks/${encodeURIComponent(taskId)}`;
+      return `${origin() ?? "/"}#tasks/${encodeURIComponent(taskId)}`;
     },
-    ...(options.consoleUrl === undefined ? {} : {
-      reportUrl: (taskId: string) => reportUrl(options.consoleUrl!, reportSigningKey(options.dataRoot), taskId),
-    }),
+    reportUrl: (taskId: string) => {
+      const base = origin();
+      return base === undefined ? null : reportUrl(base, reportSigningKey(options.dataRoot), taskId);
+    },
     artifactLinks: (streamId: string, body: string) => {
-      if (options.consoleUrl === undefined) return [];
+      const base = origin();
+      if (base === undefined) return [];
       const record = options.ledger.streamRecord(streamId);
       const intake = record === null ? null : options.ledger.getIntake(record.intakeId);
       const userId = intake?.userId ?? null;
@@ -237,7 +233,7 @@ export function createAppStreamDeliveryPump(options: Omit<StreamDeliveryPumpPort
         if (seen.has(revision)) continue;
         seen.add(revision);
         if (!existsSync(join(options.dataRoot, "artifacts", userId, revision))) continue;
-        links.push({ label: name === null ? `打开产物报告（${revision.slice(0, 8)}）` : `打开产物 ${name}`, url: artifactUrl(options.consoleUrl, key, userId, revision), ...(name !== null && /\.(?:md|markdown|txt)$/iu.test(name) ? { report: true } : {}) });
+        links.push({ label: name === null ? `打开产物报告（${revision.slice(0, 8)}）` : `打开产物 ${name}`, url: artifactUrl(base, key, userId, revision), ...(name !== null && /\.(?:md|markdown|txt)$/iu.test(name) ? { report: true } : {}) });
         if (links.length >= 3) break;
       }
       return links;
@@ -685,8 +681,6 @@ function boundedShutdownStep(step: () => Promise<void>): Promise<void> {
 }
 
 export interface AppHostOptions {
-  /** Reachable Console origin; VOXLOOM_CONSOLE_ORIGIN supplies it for a separate serve process. */
-  consoleOrigin?: string;
   accountWorker?: boolean;
   chatWorker?: boolean;
   /** Trusted current host authority for p: sources. Without it (notably an isolated account worker), p: is denied. */
@@ -903,7 +897,6 @@ export class AppHost {
     paths: VoxLoomPaths,
     options: AppHostOptions = {},
   ): Promise<AppHost> {
-    const consoleOrigin = trustedConsoleOrigin(options.consoleOrigin ?? process.env.VOXLOOM_CONSOLE_ORIGIN);
     const registry = Registry.open(paths.registryDb);
     let runtime: RuntimeHost | null = null;
     let dispatcher: Dispatcher | null = null;
@@ -1434,12 +1427,12 @@ export class AppHost {
         streamPump = createAppStreamDeliveryPump({
           dataRoot: paths.root,
           ledger,
-          ...(consoleOrigin === undefined ? {} : { consoleUrl: consoleOrigin }),
           log: {
             readPage: (id, after, limit) => log.readPage(taskLogId(id), after, limit),
             finalBody: (id) => log.finalBody(taskLogId(id)),
           },
           send,
+          summarizeAnswer: createAnswerSummaryPort({ runtime: runtime!, paths, ledger }),
           scheduleFence: createScheduleStreamFence(paths, registry, ledger),
           replyStarted: (record, window) => replyReactions?.stream(record, window) ?? Promise.resolve(),
           // A workbench conversation's stream is a live preview of the answer; its stored messages are delivered separately.
