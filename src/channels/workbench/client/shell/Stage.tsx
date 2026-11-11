@@ -1,16 +1,26 @@
+import { useEffect, useState } from "react";
 import { t } from "@/lib/i18n";
 import { Composer } from "../composer/Composer.tsx";
 import { ConversationView } from "../conversation/ConversationView.tsx";
 import { Header } from "../conversation/Header.tsx";
+import { HeaderActions } from "../panels/HeaderActions.tsx";
+import { LoopPanel } from "../panels/LoopPanel.tsx";
+import { useLoops } from "../panels/use-loops.ts";
 import { useStore } from "../state/StoreProvider.tsx";
 import { activeAgent, activeConversation } from "../state/store.ts";
 
 export function Stage() {
   const { state } = useStore();
-  const open = activeAgent(state) !== null && activeConversation(state) !== null;
+  const agent = activeAgent(state);
+  const open = agent !== null && activeConversation(state) !== null;
+  const conversationId = open && state.auth.mode === "account" ? agent.conversationId : null;
+  const [loopsOpen, setLoopsOpen] = useState(false);
+  const loops = useLoops(conversationId, loopsOpen);
+  useEffect(() => setLoopsOpen(false), [conversationId]);
   return (
     <main aria-label={t("wb.stage.label")} className="flex min-w-0 flex-1 flex-col bg-app">
-      <Header />
+      <Header actions={open ? <HeaderActions loops={loops} loopsOpen={loopsOpen} onToggleLoops={() => setLoopsOpen((value) => !value)} /> : undefined} />
+      {open && loopsOpen && <LoopPanel loops={loops} />}
       {open ? (
         <ConversationView />
       ) : (

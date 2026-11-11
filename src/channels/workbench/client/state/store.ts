@@ -96,7 +96,9 @@ export type Action =
   | { type: "rail/drawer"; open: boolean }
   | { type: "toast/show"; text: string }
   | { type: "toast/dismiss"; id: number }
-  | { type: "roomEditor/open" };
+  | { type: "roomEditor/open" }
+  | { type: "roomEditor/close" }
+  | { type: "taskMode/set"; conversationId: string; taskMode: TaskMode; installationRevision: number };
 
 export function initialState(): WorkbenchState {
   return {
@@ -295,7 +297,17 @@ export function reducer(state: WorkbenchState, action: Action): WorkbenchState {
     case "toast/dismiss":
       return state.toast !== null && state.toast.id === action.id ? { ...state, toast: null } : state;
     case "roomEditor/open":
-      return { ...state, roomEditorOpen: true };
+      return state.roomEditorOpen ? state : { ...state, roomEditorOpen: true };
+    case "roomEditor/close":
+      return state.roomEditorOpen ? { ...state, roomEditorOpen: false } : state;
+    case "taskMode/set": {
+      const { taskMode, installationRevision } = action;
+      const next = withConversation(state, action.conversationId, (conversation) => ({ ...conversation, taskMode, installationRevision }));
+      return withSession(next, (session) => ({
+        ...session,
+        agents: session.agents.map((agent) => (agent.conversationId === action.conversationId ? { ...agent, taskMode, installationRevision } as SessionAgent : agent)),
+      }));
+    }
   }
 }
 

@@ -27,7 +27,7 @@ export function Header({ actions }: { actions?: React.ReactNode }) {
   const subtitle = agent ? headerSubtitle({ agent, team, agents: state.session?.agents ?? [], conversation, now }) : "";
   const working = busy && agent !== null && !agent.isRoom && team === null;
   return (
-    <header className="flex min-h-12 shrink-0 items-center gap-2 border-b border-edge px-3 py-1">
+    <header className="relative flex min-h-12 shrink-0 items-center gap-2 border-b border-edge px-3 py-1">
       <button
         type="button"
         aria-label={t("wb.rail.label")}
@@ -43,7 +43,7 @@ export function Header({ actions }: { actions?: React.ReactNode }) {
       ) : (
         <ConversationAvatar kind="agent" id="" name="·" size={28} />
       )}
-      <div className="min-w-0 flex-1">
+      <div className="min-w-[7rem] flex-[0_1_auto]">
         <h1 className="truncate text-[15px] font-semibold leading-5">{title}</h1>
         {subtitle && (
           <p data-stage-status="" className="flex min-w-0 items-center gap-1.5 text-[12px] leading-4 text-ink-secondary">
@@ -52,7 +52,8 @@ export function Header({ actions }: { actions?: React.ReactNode }) {
           </p>
         )}
       </div>
-      <div data-stage-actions="" className="flex shrink-0 items-center gap-2">{actions}</div>
+      <div data-stage-actions="" className="flex min-w-0 flex-[1_0_2rem] items-center justify-end">{actions}</div>
+      {busy && <div aria-hidden="true" data-busy-bar="" className="pointer-events-none absolute inset-x-0 -bottom-px h-0.5 animate-status-pulse bg-accent/70" />}
     </header>
   );
 }

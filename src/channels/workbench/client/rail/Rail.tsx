@@ -2,6 +2,7 @@ import { Search } from "lucide-react";
 import { useMemo } from "react";
 import { t } from "@/lib/i18n";
 import { enterIsComposing } from "../composer/ime-guard.ts";
+import { WorkspaceLine } from "../panels/WorkspaceLine.tsx";
 import { AccountMenu } from "../shell/AccountMenu.tsx";
 import { openAgent, openRoomEditor, reportError, setFilter, toggleRail } from "../state/actions.ts";
 import { buildRail, formatRailTime, roomSnippet, snippetOf } from "../state/selectors.ts";
@@ -141,6 +142,7 @@ export function Rail() {
         {session !== null && model.empty === "no-match" && <p className="px-2 py-6 text-center text-[13px] text-ink-secondary">{t("wb.rail.emptyNoMatch")}</p>}
       </div>
       <div className="border-t border-edge p-2">
+        <WorkspaceLine />
         <AccountMenu />
       </div>
     </aside>

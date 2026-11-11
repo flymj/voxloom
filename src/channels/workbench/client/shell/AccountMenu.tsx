@@ -1,9 +1,5 @@
 import { EllipsisVertical, ExternalLink, LogOut } from "lucide-react";
-import { useId, useRef, useState } from "react";
-import { useMenuMotion } from "@/components/MenuMotion";
-import { MENU_ITEM, MENU_ITEM_SEPARATOR, MENU_SHEET } from "@/components/menu-recipe";
-import { usePopoverDismiss } from "@/hooks/use-popover-dismiss";
-import { cn } from "@/lib/cn";
+import { PopoverMenu, type MenuEntry } from "@/components/PopoverMenu";
 import { t } from "@/lib/i18n";
 import { logout, reportError } from "../state/actions.ts";
 import { consoleUrl } from "../state/selectors.ts";
@@ -15,62 +11,32 @@ export function accountDisplayName(operator: boolean, user: { displayName: strin
   return (user && (user.displayName || user.username)) || t("wb.who.spacePersonal");
 }
 
+/** Who is signed in, and a menu with the Console link, the skin choice and sign-out. */
 export function AccountMenu() {
   const { state, context } = useStore();
-  const [open, setOpen] = useState(false);
-  const root = useRef<HTMLDivElement>(null);
-  const trigger = useRef<HTMLButtonElement>(null);
-  const popoverId = useId();
-  const motion = useMenuMotion(open);
-  usePopoverDismiss(open, root, () => {
-    setOpen(false);
-    trigger.current?.focus();
-  });
-  const operator = state.auth.mode === "operator";
-  const href = consoleUrl(window.location.href, state.session?.consoleOrigin ?? "");
-  const name = accountDisplayName(operator, state.auth.user);
+  const name = accountDisplayName(state.auth.mode === "operator", state.auth.user);
+  const entries: MenuEntry[] = [
+    { kind: "heading", key: "who", label: name },
+    { kind: "link", key: "console", id: "console-link", label: t("wb.who.console"), icon: <ExternalLink size={16} aria-hidden="true" />, href: consoleUrl(window.location.href, state.session?.consoleOrigin ?? "") },
+    {
+      kind: "item",
+      key: "logout",
+      label: t("wb.who.logout"),
+      icon: <LogOut size={16} aria-hidden="true" />,
+      onSelect: () => { logout(context).catch((error: unknown) => reportError(context, error)); },
+    },
+  ];
   return (
-    <div ref={root} className="relative flex items-center gap-1">
+    <div className="flex items-center gap-1">
       <span className="min-w-0 flex-1 truncate px-1 text-[13px] text-ink-secondary">{t("wb.who.label", { name })}</span>
-      <button
-        ref={trigger}
-        type="button"
-        aria-label={t("wb.who.menu")}
-        title={t("wb.who.menu")}
-        aria-expanded={open}
-        aria-controls={popoverId}
-        onClick={() => setOpen((value) => !value)}
-        className="flex size-8 shrink-0 items-center justify-center rounded-lg text-ink-secondary outline-none hover:bg-raised hover:text-ink focus-visible:ring-2 focus-visible:ring-focus/70 aria-expanded:bg-raised"
-      >
-        <EllipsisVertical size={16} aria-hidden="true" />
-      </button>
-      {motion.shown && (
-        <div
-          id={popoverId}
-          role="group"
-          aria-label={t("wb.who.menu")}
-          {...motion.exitProps}
-          className={cn("absolute bottom-full left-0 z-50 mb-1 max-h-[70vh] w-60 overflow-y-auto", MENU_SHEET, motion.className)}
-        >
-          <a className={cn(MENU_ITEM, "hover:bg-menu-hover")} href={href} id="console-link">
-            <ExternalLink size={16} aria-hidden="true" />
-            {t("wb.who.console")}
-          </a>
-          <button
-            type="button"
-            className={cn(MENU_ITEM, "hover:bg-menu-hover")}
-            onClick={() => {
-              setOpen(false);
-              logout(context).catch((error: unknown) => reportError(context, error));
-            }}
-          >
-            <LogOut size={16} aria-hidden="true" />
-            {t("wb.who.logout")}
-          </button>
-          <div role="separator" className={MENU_ITEM_SEPARATOR} />
-          <SkinPicker />
-        </div>
-      )}
+      <PopoverMenu
+        label={t("wb.who.menu")}
+        placement="above"
+        entries={entries}
+        footer={<><div role="separator" className="mx-1.5 h-px shrink-0 bg-hairline/50" /><SkinPicker /></>}
+        trigger={<EllipsisVertical size={16} aria-hidden="true" />}
+        triggerClassName="flex size-8 shrink-0 items-center justify-center rounded-lg text-ink-secondary outline-none hover:bg-raised hover:text-ink focus-visible:ring-2 focus-visible:ring-focus/70 aria-expanded:bg-raised"
+      />
     </div>
   );
 }

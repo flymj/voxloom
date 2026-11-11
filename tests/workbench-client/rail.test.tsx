@@ -141,11 +141,13 @@ describe("rail", () => {
     expect($("[data-room-create]")!.getAttribute("aria-label")).toBe("新建讨论");
   });
 
-  test("the + button only raises the room editor flag", async () => {
+  test("the + button raises the room editor flag; the dialog it opens asks for the options and nothing else", async () => {
     const { store, calls } = await mountRail(sessionOf([directAgent("a", "助手", 1)], { sharingAvailable: true }));
     act(() => click(app.dom(), $("[data-room-create]")!));
     expect(store.getState().roomEditorOpen).toBe(true);
-    expect(calls.filter((call) => call.path.includes("rooms"))).toEqual([]);
+    await app.settle();
+    expect(calls.filter((call) => call.path.includes("rooms")).map((call) => `${call.method} ${call.path}`)).toEqual(["GET /api/workbench/v1/rooms/options"]);
+    expect(store.getState().roomEditorOpen).toBe(false);
   });
 
   test("operator sessions never show the + button", async () => {

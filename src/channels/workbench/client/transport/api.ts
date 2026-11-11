@@ -1,4 +1,4 @@
-import { t } from "@/lib/i18n";
+import { t, type LocaleKey } from "@/lib/i18n";
 import type { AuthMode, ErrorPayload } from "./types.ts";
 
 export const WORKBENCH_API_BASE = "/api/workbench/v1";
@@ -53,11 +53,16 @@ export interface WorkbenchApi {
   call: ImeApi;
 }
 
-const CODE_TEXT: Readonly<Record<string, "wb.err.usernameTaken" | "wb.err.invalidCredentials" | "wb.err.invalidInput" | "wb.err.rateLimited">> = {
+const CODE_TEXT: Readonly<Record<string, LocaleKey>> = {
   USERNAME_TAKEN: "wb.err.usernameTaken",
   INVALID_CREDENTIALS: "wb.err.invalidCredentials",
   INVALID_INPUT: "wb.err.invalidInput",
   rate_limited: "wb.err.rateLimited",
+  revision_conflict: "wb.err.conflict",
+  invalid_transition: "wb.err.conflict",
+  loop_unavailable: "wb.err.loopUnavailable",
+  loop_disabled: "wb.err.loopDisabled",
+  loop_exists: "wb.err.loopExists",
 };
 
 function failureMessage(payload: ErrorPayload): string {

@@ -143,3 +143,53 @@ export interface ErrorPayload {
 
 /** Codes of AccountError (accounts/store.ts) the sign-in screen words itself. */
 export type AccountErrorCode = "USERNAME_TAKEN" | "INVALID_CREDENTIALS" | "INVALID_INPUT";
+
+/** Answer of POST /conversations/:id/task-mode (WorkbenchAdapter.#setTaskMode). */
+export interface TaskModeSaved {
+  taskMode: TaskMode;
+  installationRevision: number;
+}
+
+/** GET and PUT /shares/:agentId (WorkbenchGroupSharing): the saved choice plus what can be chosen. */
+export interface ShareConfig {
+  groupIds: string[];
+  pluginIds: string[];
+  groups: Array<{ groupId: string; name: string }>;
+  accounts: Array<{ provider: string; label: string }>;
+}
+
+export interface RoomOptionGroup {
+  groupId: string;
+  name: string;
+  members: Array<{ userId: string; displayName: string }>;
+  agents: Array<{ ownerAccountId: string; agentId: string; name: string; ownerDisplayName: string }>;
+}
+
+/** GET /rooms/options (WorkbenchRooms.optionsFor). */
+export interface RoomOptions {
+  groups: RoomOptionGroup[];
+}
+
+/** Body of POST /rooms and PUT /rooms/:id/members. */
+export interface RoomRoster {
+  memberIds: string[];
+  agentRefs: AgentGrantRef[];
+}
+
+/** One loop of GET /conversations/:id/loops (loopView in src/loops/execution-port.ts). */
+export interface LoopView {
+  loopId: string;
+  goal: string;
+  status: string;
+  revision: number;
+  nextWakeAt: number | null;
+  summary: string;
+  updatedAt: number;
+  lastError?: string | null;
+  resources?: string[];
+}
+
+export interface LoopList {
+  loops: LoopView[];
+  enabled: boolean;
+}

@@ -1,6 +1,7 @@
 import { useCallback, useEffect } from "react";
+import { RoomDialogHost } from "../panels/RoomDialog.tsx";
 import { Rail } from "../rail/Rail.tsx";
-import { setDrawer } from "../state/actions.ts";
+import { closeRoomEditor, setDrawer } from "../state/actions.ts";
 import { useStore } from "../state/StoreProvider.tsx";
 import { Stage } from "./Stage.tsx";
 import { Toast } from "./Toast.tsx";
@@ -31,6 +32,7 @@ export function Shell({ inert }: { inert: boolean }) {
         )}
         <Stage />
       </div>
+      {state.roomEditorOpen && state.auth.phase === "signed-in" && <RoomDialogHost room={null} onClose={() => closeRoomEditor(context)} />}
       <Toast toast={state.toast} onDismiss={dismiss} />
     </>
   );

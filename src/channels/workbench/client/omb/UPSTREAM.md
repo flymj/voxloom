@@ -47,6 +47,10 @@
 | `src/components/ChatErrorBanner.tsx` | `omb/components/ChatErrorBanner.tsx` | takes an action node, no `plainErrorLine` |
 | `src/hooks/use-transcript-viewport.ts`, `src/lib/bottom-follow.ts` | `omb/hooks/use-transcript-viewport.ts`, `omb/lib/bottom-follow.ts` | store, windowing, focus-message and older-page loading removed; resume threshold 4 px -> 24 px; `scrollTop` assignment instead of `scrollTo`; no-op without `ResizeObserver`; added `holdForPrepend` |
 | `src/locales/en.json`, `zh.json` (chat, code, table, common keys) | `omb/locales/en.json`, `zh.json` | 26 keys; `table.copyFailed` shortened (no download in this client) |
+| `src/components/BotInstructionsDialog.tsx`, `KeyboardShortcutsModal.tsx` | `omb/components/Dialog.tsx` | the modal shell only: portal, backdrop, `role="dialog"`/`aria-modal`/`aria-labelledby`, header with a close button, scrolling body, footer; focus trap and Escape come from the copied `use-modal-dialog` hook. Takes a title, a close label, an optional submit handler (the panel becomes a form) and a footer as props; `backdrop-blur` removed (a backdrop filter on an ancestor of a field would shift the IME panel), the backdrop click does not close, the dimming is the `ui-scrim` class, the panel the `ui-modal` class; no bot avatar, instructions or shortcut content |
+| `src/components/BotPickerList.tsx` | `omb/components/CheckRow.tsx` | the checkbox row (`role="checkbox"`, round tick, avatar slot, name) with an optional caption line, plus a small labelled group with an empty line; `Bot`, `useTeamPeople`, `BotAvatar` removed |
+| `src/components/SidebarPopoverMenu.tsx`, `ChatMoreMenu.tsx` | `omb/components/PopoverMenu.tsx` | a trigger button and a menu of rows built on `menu-recipe`, `MenuMotion` and `use-popover-dismiss`: item, link, heading and separator entries, `menuitemcheckbox` for switches, arrow/Home/End navigation (`nextMenuIndex` kept), Escape and outside press close with focus back on the trigger, first row focused when opened by keyboard, a footer slot; hover opening, submenus, tour ids, the store and the phone/advanced-mode branches removed |
+| `src/components/room-panel/RoomPanel.tsx` (field), `bot-panel/rows.tsx` (button, section label) | `omb/components/field.tsx` | the text-field class recipe, the `ui-button` recipes (default, primary, danger), a captioned field, a section and a hint line; nothing store-coupled |
 
 ## `src/styles.css` -> `app.css`
 
@@ -75,6 +79,8 @@ Taken:
 - 3170-3345 wide-gamut (P3) skin values, `.menu-surface`, menu radius/shadow tokens, phone token overrides
 
 Used as reference only (no code copied): `components/ChatView.tsx` (`Bubble`, row grouping, the transcript scroller), `components/ChatLinks.tsx`, `lib/transcript-derivations.ts`.
+
+Used as visual and behavioural reference only, nothing copied for the VoxLoom panels (`panels/`): `components/routines/RoutineList.tsx` (the card anatomy of the continuous-task list: title, state chip, next time, action buttons), `components/SettingsPrimitives.tsx` (`Switch`, not needed: the private-task switch is a pressed button), `components/AppSettingsRows.tsx`, `components/ChatMoreMenu.tsx` (the round header button). The `.ui-*` recipes the panels use were already taken with `styles.css` 1392-1601.
 
 Used as visual and behavioural reference only, nothing copied (new code in `shell/`, `rail/`, `conversation/` reuses the Tailwind class recipes and the row anatomy; no further `styles.css` range was taken for the rail or the sign-in card): `components/Sidebar.tsx`, `SidebarThreadRow.tsx`, `SidebarPopoverMenu.tsx`, `SidebarProfileMenu.tsx`, `LoginForm.tsx`, `pair/BrowserSignInPage.tsx`, `App.tsx` (shell layout), and the chat-list / sidebar / rail sections of `styles.css`.
 

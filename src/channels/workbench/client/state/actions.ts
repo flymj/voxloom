@@ -2,7 +2,7 @@ import { t } from "@/lib/i18n";
 import { startIme } from "../composer/ime.ts";
 import { isAbortError, staleSessionError, type WorkbenchApi, WorkbenchApiError } from "../transport/api.ts";
 import type { LiveController } from "../transport/stream.ts";
-import type { AuthRequestBody, OpenedThread, SessionResponse } from "../transport/types.ts";
+import type { AuthRequestBody, OpenedThread, SessionResponse, TaskModeSaved } from "../transport/types.ts";
 import { activeAgent, activeConversation, type AuthScreen, type Dispatch, type WorkbenchState } from "./store.ts";
 import { clearStoredToken, readStoredToken, writeRailCollapsed, writeStoredToken } from "./storage.ts";
 
@@ -39,6 +39,9 @@ export async function boot(context: ActionContext, autoOpen = true): Promise<voi
   const session = await api.request<SessionResponse>("/session");
   guard(context, generation);
   dispatch({ type: "session/loaded", session });
+  // The IME bundle reads the stored token for its own requests, so it must be there before the bundle starts.
+  const { mode, token } = getState().auth;
+  if (mode === "operator" && token) writeStoredToken(token);
   startIme(api);
   const agents = getState().session?.agents ?? [];
   const only = agents[0];
@@ -72,8 +75,6 @@ export async function restoreSession(context: ActionContext): Promise<void> {
   const generation = getState().generation;
   try {
     await boot(context);
-    guard(context, generation);
-    if (fromHash) writeStoredToken(fromHash);
   } catch (error) {
     const stale = getState().generation !== generation;
     if (error instanceof WorkbenchApiError && error.status === 401 && !fromHash && getState().generation === generation + 1 && !getState().auth.user) {
@@ -126,8 +127,6 @@ export async function submitLogin(context: ActionContext, values: LoginValues): 
       guard(context, generation);
     }
     await boot(context);
-    guard(context, generation);
-    if (screen === "operator") writeStoredToken(token);
   } catch (error) {
     if (getState().generation === generation && !isAbortError(error) && !(error instanceof WorkbenchApiError && error.status === 401)) {
       dispatch({ type: "auth/failed", error: (error as Error).message || t("wb.auth.enterFailed") });
@@ -175,6 +174,41 @@ export function setDrawer({ dispatch }: Pick<ActionContext, "dispatch">, open: b
 
 export function openRoomEditor({ dispatch }: Pick<ActionContext, "dispatch">): void {
   dispatch({ type: "roomEditor/open" });
+}
+
+export function closeRoomEditor({ dispatch }: Pick<ActionContext, "dispatch">): void {
+  dispatch({ type: "roomEditor/close" });
+}
+
+/** Reloads the session list; the open conversation stays open while it is still in it. */
+export function refreshSession(context: ActionContext): Promise<void> {
+  return boot(context, false);
+}
+
+/**
+ * Switches the open conversation's private-task mode. The screen follows what the server answers; a revision conflict
+ * means the conversation changed elsewhere, so the session is reloaded before the error is shown.
+ */
+export async function toggleTaskMode(context: ActionContext): Promise<void> {
+  const { dispatch, getState, api } = context;
+  const state = getState();
+  const agent = activeAgent(state);
+  if (!agent || !agent.conversationId) return;
+  const { generation, selection } = state;
+  const conversationId = agent.conversationId;
+  const taskMode = agent.taskMode === "private_task" ? "conversation" : "private_task";
+  try {
+    const saved = await api.request<TaskModeSaved>(`/conversations/${encodeURIComponent(conversationId)}/task-mode`, {
+      method: "POST",
+      body: { taskMode, expectedRevision: agent.installationRevision },
+    });
+    if (generation !== getState().generation) return;
+    dispatch({ type: "taskMode/set", conversationId, taskMode: saved.taskMode, installationRevision: saved.installationRevision });
+  } catch (error) {
+    if (generation !== getState().generation || selection !== getState().selection) return;
+    if (error instanceof WorkbenchApiError && error.status === 409) await refreshSession(context).catch(() => {});
+    reportError(context, error);
+  }
 }
 
 /** Sends the draft of the open conversation; a failure leaves a notice row that puts the text back. */
