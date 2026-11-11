@@ -140,7 +140,7 @@ export function validateAdmission(value: unknown, options: { allowEmptyPolicy?: 
   const obj = fields(value, hasTeam ? ["source", "agent", "input", "policy", "idempotencyKey", "team"] : ["source", "agent", "input", "policy", "idempotencyKey"]);
   const hasEntry = obj.source !== null && typeof obj.source === "object" && Object.hasOwn(obj.source, "mcpEntry");
   const src = fields(obj.source, hasEntry ? ["provider", "connectionScope", "conversationId", "messageId", "mcpEntry"] : ["provider", "connectionScope", "conversationId", "messageId"]);
-  if (src.provider !== "web" && src.provider !== "dingtalk" && src.provider !== "workbench" && src.provider !== "routine" && src.provider !== "agent" && src.provider !== "a2a" && src.provider !== "digital_twin" && src.provider !== "mcp") fail("INVALID_INPUT");
+  if (src.provider !== "web" && src.provider !== "dingtalk" && src.provider !== "workbench" && src.provider !== "routine" && src.provider !== "agent" && src.provider !== "a2a" && src.provider !== "digital_twin" && src.provider !== "mcp" && src.provider !== "connector") fail("INVALID_INPUT");
   let mcpEntry: PersonalRequestSource["mcpEntry"];
   if (hasEntry) {
     const entry = fields(src.mcpEntry, ["entryId", "ownerAccountId", "agentId", "revision", "fingerprint"]);

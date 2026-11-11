@@ -461,6 +461,8 @@ answer 404 `feature_disabled`, and `knowledge candidate|forget|digest|member-set
 exit 2 with 「该功能未在本构建中启用（VOXLOOM_FEATURES）」 (`knowledge candidate list|forget|forget-report` keep working with basic). Deployments that use group
 observation, Dream or candidate review must add `group-memory` to `VOXLOOM_FEATURES`.
 
+The `task-connector` feature (off by default) runs the external-task connector: the root process polls the instances in `task-connector.json`, runs claimed tasks as personal Agent tasks (shown on 个人任务 with source 外部任务连接器) and serves the read-only routes `/api/auth/v1/connector-tasks` and `/api/auth/v1/connector-instances`, which answer 404 `feature_disabled` when the feature is off. See `docs/operators/task-connector.md`.
+
 A conversation in the 仅问答 task mode (会话 detail → 任务模式, or
 `voxloom installation task-mode --mode answer_only`) answers every sender on the
 shared read route: no registration, no tasks, no plugin actions, MCP read tools

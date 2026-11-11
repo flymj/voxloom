@@ -33,7 +33,7 @@ export async function buildPluginResourceTransfer(pkg: StoredPluginPackage): Pro
   verifyPluginPackageSync(pkg);
   const d=pkg.definition;
   const declaration: PluginResourceDeclaration={skills:d.skills.map(s=>({id:`${pkg.ref.pluginId}:${s.name}`,description:s.description,entry:s.entry,resources:[...s.resources]})),scripts:[...d.scripts]};
-  const privatePaths=new Set(["plugin.json",...d.commands.map(c=>c.adapter),...(d.auth?[d.auth.adapter]:[]),...d.dependencies.flatMap(dep=>dep.source==="deployment"?[]:[dep.path])]);
+  const privatePaths=new Set(["plugin.json",...d.commands.map(c=>c.adapter),...(d.auth?[d.auth.adapter]:[]),...(d.taskConnector?[d.taskConnector.adapter]:[]),...d.dependencies.flatMap(dep=>dep.source==="deployment"?[]:[dep.path])]);
   const files=expectedPaths(declaration).map(path=>{
     if([...privatePaths].some(p=>path===p || path.startsWith(`${p}/`) || p.startsWith(`${path}/`))) fail();
     const bytes=readRegular(join(pkg.root,path));

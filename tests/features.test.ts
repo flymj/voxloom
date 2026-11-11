@@ -23,11 +23,12 @@ afterEach(() => {
 
 describe("feature registry", () => {
   test("lists the sixteen optional features and the personal-memory main line", () => {
-    expect(FEATURES).toHaveLength(16);
+    expect(FEATURES).toHaveLength(17);
     expect(FEATURES).toContain("coding-pipeline");
     expect(FEATURES).toContain("group-memory");
     expect(FEATURES).toContain("personal-memory");
     expect(FEATURES).toContain("outcome-memory");
+    expect(FEATURES).toContain("task-connector");
     expect(FEATURES).toContain("group-memory-basic");
     expect(MAIN_LINE).toEqual(["personal-memory", "outcome-memory", "group-memory-basic"]);
     expect([...ALL].sort()).toEqual([...FEATURES].sort());

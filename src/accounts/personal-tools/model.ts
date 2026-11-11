@@ -107,7 +107,7 @@ export interface PersonalRequestSource {
   ingressContext?: InstallationRunContext;
   /** Captured by the host; never accepted as browser or model authority. */
   digitalTwin?: { version?: 2; twinId?: string; identity: import("./digital-twin/model.ts").TwinIdentity; configRevision: number; groupId: string; groupRevision: number; replyMode: "approval" | "automatic"; agentId: string; scopeFingerprint: string; /** Trusted host snapshot; never accepted from task HTTP or model input. */ knowledge?: import("./digital-twin/knowledge-authority.ts").TwinKnowledgeSnapshot; triggerReason?: "platform_mention" | "text_alias" | "content_monitor"; monitorAction?: import("./digital-twin/monitor-model.ts").TwinMonitorAction; evaluationId?: string; batchMessageIds?: readonly string[]; batchFilesInboxId?: string; additionalInstructions?: string };
-  provider: "web" | "dingtalk" | "workbench" | "routine" | "agent" | "a2a" | "digital_twin" | "mcp";
+  provider: "web" | "dingtalk" | "workbench" | "routine" | "agent" | "a2a" | "digital_twin" | "mcp" | "connector";
   /** Configured application/organization namespace from trusted ingress; never a display-name lookup. */
   connectionScope: string;
   conversationId: string;

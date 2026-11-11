@@ -359,7 +359,7 @@ const pin = z.object({ provider, generation: positive.nullable(), identity: iden
 const taskRequest = z.object({
   requestId: personalUuidSchema, userId: personalUuidSchema,
   source: z.object({
-    provider: z.enum(["web", "dingtalk", "workbench", "routine", "agent", "a2a", "digital_twin", "mcp"]),
+    provider: z.enum(["web", "dingtalk", "workbench", "routine", "agent", "a2a", "digital_twin", "mcp", "connector"]),
     connectionScope: text(512), conversationId: text(), messageId: text(), correlationId: text(128).optional(),
     mcpEntry: z.object({ entryId: personalUuidSchema, ownerAccountId: personalUuidSchema, agentId: text(), revision: positive, fingerprint: digest }).strict().optional(),
   }).strict().refine(source => source.mcpEntry === undefined || source.provider === "mcp" || source.provider === "agent"),

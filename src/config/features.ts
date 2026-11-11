@@ -23,6 +23,8 @@ export const FEATURES = [
   "memory-observation-retrieval",
   // Host-observed tool/resource outcomes (failed/recovered) remembered per target and injected as MEMORY_OUTCOMES.
   "outcome-memory",
+  // External-task connector (default off): polls connector instances and runs claimed external tasks as personal Agent tasks.
+  "task-connector",
 ] as const;
 
 export type Feature = (typeof FEATURES)[number];

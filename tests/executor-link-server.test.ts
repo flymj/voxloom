@@ -1075,6 +1075,21 @@ describe('agent_loop bridge', () => {
     expect(calls).toEqual([{operation:'start',args:{goal:'follow'},toolCallId:'tc'}]);
   });
 });
+describe('task_connector bridge', () => {
+  test('only a bound granted run reaches the port; malformed args and released calls are refused', async () => {
+    const {server, dir} = await startServer(); const executor = await connectReady(server, dir); const calls: unknown[] = [];
+    const {runRef} = await server.dispatchRun({...dispatchArgs(), taskConnector:{async invoke(operation,args,context) { calls.push({operation,args,toolCallId:context.toolCallId}); return {status:'created'}; }}});
+    expect(executor.dispatches[0]!.taskConnector).toBe(true);
+    const invoke = (ref=runRef, args:Record<string,unknown>={title:'t',body:'b'}) => executor.channel.call('task_connector.invoke',{runRef:ref,toolCallId:'tc',operation:'create_task',args});
+    await expect(invoke()).rejects.toThrow('task_connector_unavailable');
+    await executor.channel.call('personal.bindRun',{runRef,...IDS});
+    expect(await invoke()).toEqual({status:'created'});
+    await expect(invoke(runRef,{title:'t',body:'b',user:'other'})).rejects.toThrow('task_connector_invalid_input');
+    await expect(invoke('unknown')).rejects.toThrow('task_connector_unavailable');
+    server.releaseRun(runRef); await expect(invoke()).rejects.toThrow('task_connector_unavailable');
+    expect(calls).toEqual([{operation:'create_task',args:{title:'t',body:'b'},toolCallId:'tc'}]);
+  });
+});
 test('a sent dispatch failure retains its exact cleanup handle until terminal acknowledgement',async()=>{
  const {server,dir}=await startServer();const executor=await connectReady(server,dir,{dispatchParams:linkSchemas.dispatchParams,dispatchError:'run_failed'});
  let error:unknown;try{await server.dispatchRun(dispatchArgs());}catch(e){error=e;}
