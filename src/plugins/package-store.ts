@@ -78,6 +78,7 @@ function definitionFrom(content: Snapshot): PluginDefinition {
   const paths = [
     ...definition.skills.flatMap(skill => [skill.entry, ...skill.resources]), ...definition.scripts,
     ...definition.commands.map(command => command.adapter), ...(definition.auth ? [definition.auth.adapter] : []),
+    ...(definition.taskConnector ? [definition.taskConnector.adapter] : []),
   ];
   for (const path of paths) if (!content.files.has(path)) throw new Error(`Missing declared plugin resource: ${path}`);
   for (const dependency of definition.dependencies) {

@@ -96,6 +96,12 @@ import { collectPlatformHealth, type PersonalHealthPort } from "./platform-healt
 import { logDroppedRepositoryBindings } from "./repository-bindings-notice.ts";
 import { createSchedulesPort } from "../accounts/personal-tools/schedule-views.ts";
 import { PersonalScheduleHost } from "../accounts/personal-tools/schedule-host.ts";
+import { readTaskConnectorConfig } from "../task-connector/config.ts";
+import { TaskConnectorRuntime } from "../task-connector/runtime.ts";
+import { createPersonalRunPort } from "../task-connector/personal-run-port.ts";
+import { createFeedbackPort } from "../task-connector/feedback-delivery.ts";
+import { ConnectorHttp } from "../task-connector/http.ts";
+import { createPluginConnectorResolver } from "../task-connector/plugin-connectors.ts";
 import type { FactExtractorPort } from "../knowledge/fact-extractor.ts";
 import { PLATFORM_DEFAULT_MODEL_ID } from "../config/managed-model-selection.ts";
 import { loadTenantAgentDefinition, resolveAgentRuntimeModel, resolveDispatchModel } from "../accounts/personal-tools/agent-run.ts";
@@ -955,6 +961,7 @@ export async function startAdminConsole(options: {
   let questionActionQueue: QuestionCardActionQueue | null = null;
   let questionActionConsumer: ReturnType<typeof createQuestionCardActionConsumer> | null = null;
   let scheduleHost: PersonalScheduleHost | null = null;
+  let taskConnector: TaskConnectorRuntime | null = null;
   const closeChannelTasks = async (): Promise<void> => {
     await workbenchLoopConsumer?.stop();
     workbenchLoopConsumer = null;
@@ -1302,6 +1309,30 @@ export async function startAdminConsole(options: {
           resolveModel: (ownerAccountId, modelId) => { resolveDispatchModel(options.paths, ownerAccountId, modelId); },
         });
         scheduleHost.start();
+        // Root only, default off: the external-task connector (instances in <data root>/task-connector.json).
+        if (options.accountWorker !== true && featureEnabled("task-connector")) {
+          const access = service.connectorPluginAccess();
+          try {
+            const config = readTaskConnectorConfig(options.paths.root);
+            if (config.instances.length > 0 && access !== null) {
+              const runtime = TaskConnectorRuntime.open({
+                root: options.paths.root, config,
+                runs: createPersonalRunPort(service),
+                feedback: createFeedbackPort({
+                  identities: accountId => staffIdentitiesOf(registry.accounts().dingtalkBindings(), accountId),
+                  notify: (identity, dedupeKey, text) => channelCoordinator?.notifyIdentity(identity, dedupeKey, text) ?? false,
+                }),
+                connectors: createPluginConnectorResolver({ store: access.store, runtime: access.runtime }),
+              });
+              taskConnector = runtime;
+              // "能派": ordinary Agent runs reach the same runtime to create external tasks.
+              service.setTaskConnectorCreatePort(runtime);
+              runtime.start();
+            }
+          } catch (error) {
+            console.warn(`VoxLoom task-connector not started: ${error instanceof Error ? error.message : "unknown error"}`);
+          }
+        }
       }
       const callbacks = personalService.executorCallbacks();
       if (callbacks !== null) {
@@ -1530,6 +1561,7 @@ export async function startAdminConsole(options: {
         agentGrantsFor: (userId, refs) => agentResolver!.grantsFor(userId, refs),
         schedules: createSchedulesPort(personalService!.schedules(), Date.now, (record, userId) => personalService!.assertScheduleGroupOwner(record, userId), (userId, agent) => personalService!.assertScheduleCreate(userId, agent)),
         runEvents: { log: personalService!.runEventLog, approvalActive: (taskId) => personalService!.runEventApproval(taskId) } });
+      if (taskConnector !== null) { const running = taskConnector; accountContext.connector = new ConnectorHttp({ auth: accountContext.auth, store: running.store, config: () => running.config, capabilities: id => running.router.declaredCapabilities.get(id) }); }
       if (personalService !== null && featureEnabled("a2a")) {
         const service = personalService;
         const resolver = agentResolver;
@@ -1791,6 +1823,7 @@ export async function startAdminConsole(options: {
         // The link goes first: its session end fails the in-flight personal runs through the (still open) service.
         await closeChannelTasks();
         await scheduleHost?.stop();
+        await taskConnector?.stop();
         executorLink?.stop();
         stopDedicatedLinks();
         await personalService?.shutdown();
@@ -1819,6 +1852,7 @@ export async function startAdminConsole(options: {
     try { await twinHost?.stop(); } catch { /* Preserve the startup error while completing shutdown. */ }
     await closeChannelTasks();
     await scheduleHost?.stop();
+    await taskConnector?.stop();
     executorLink?.stop();
     stopDedicatedLinks();
     await personalService?.shutdown();
@@ -1977,6 +2011,8 @@ export async function startPersonalExecutorLink(input: {
 interface ConsoleAccountContext {
   auth: AccountHttp | null;
   personal: PersonalHttp | null;
+  /** Root only, `task-connector` feature: read-only connector task views. */
+  connector?: ConnectorHttp | null;
   /** Inbound A2A endpoint (`/a2a/...`, API-key auth); null in an account worker or without a personal service. */
   a2a: A2aInboundServer | null;
   /** Inbound MCP endpoint (`/api/mcp/v1`, personal `mcp`-scoped bearer only). Parent and account workers each mount one. */
@@ -2167,6 +2203,8 @@ async function handleRequest(
   if (a2a != null) return a2a;
   const personal = await accounts.personal?.handle(request);
   if (personal != null) return personal;
+  const connector = await accounts.connector?.handle(request);
+  if (connector != null) return connector;
   const capabilityShares = await accounts.capabilityShares?.handle(request);
   if (capabilityShares != null) return capabilityShares;
   const knowledgeSharesResponse = await accounts.knowledgeShares?.handle(request);

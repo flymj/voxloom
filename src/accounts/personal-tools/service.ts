@@ -1,6 +1,7 @@
 import { OwnerMessageHost } from "./owner-message.ts";
 import { createPersonalMemoryService, type PersonalMemoryService, type PersonalMemoryServiceOptions } from "../../knowledge/personal-memory-service.ts";
 import type { MemoryStores } from "../../memory/memory-service.ts";
+import type { TaskConnectorCreatePort, TaskConnectorToolPort } from "../../task-connector/tool-protocol.ts";
 import { loopConversationKey } from "../../loops/channel-steering.ts";
 import { createLoopExecutionPort, loopView } from "../../loops/execution-port.ts";
 import { allowsTrustedTwinHostExecution } from "./digital-twin/execution-policy.ts";
@@ -698,6 +699,8 @@ function memoryBlockName(section: string): string {
 /** C2: narration-relevant trace steps read for one outline. */
 const PROCEDURE_OUTLINE_TRACE_STEPS = 400;
 
+/** Launch runtime of a command plugin: what the native CLI host hands a plugin command host. */
+export type ConnectorPluginRuntimes = (pluginId: string) => { host: DwsProviderRuntime["host"]; dirs: DwsProviderRuntime["dirs"]; policy: () => "unsandboxed" | "seatbelt" } | undefined;
 export class PersonalToolsService implements PersonalHttpService {
   readonly #store: PersonalControlStore;
   readonly #mcpEntries: McpEntryStore;
@@ -769,12 +772,15 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #ownerMessages: OwnerMessageHost | null = null;
   readonly #nativeCli: ReturnType<typeof createNativeCliHost> | null = null;
   readonly #nativeAccounts = new Map<PersonalProvider, NativeAccountLifecycle>();
+  /** Launch runtimes of the built-in command plugins (same shapes as the native CLI host), for the task-connector plugin resolver. */
+  #pluginRuntimes: ConnectorPluginRuntimes | null = null;
   readonly #parentPort: PersonalExecutionPort | null = null;
   /** Fixed at construction. */
   readonly #rehearsal: boolean;
   readonly #traces: PersonalTraceStore | null;
   readonly #correlations = new Map<string, string>();
   #loopLeaseGuard: (() => boolean) | null = null;
+  #taskConnectorCreatePort: TaskConnectorCreatePort | null = null;
   #scheduleConversations: ScheduleConversationDelivery | undefined;
   #admitScheduleConversation: ((userId: string, input: { scheduleId: string; scheduledFor: number; agent: PersonalRequestAgent; input: string }) => Promise<string | null>) | undefined;
   #channelPublisher: ChannelPublisherPort | null = null;
@@ -853,6 +859,7 @@ export class PersonalToolsService implements PersonalHttpService {
         for(const provider of ['a1','github'] as const)this.#nativeAccounts.set(provider,new NativeAccountLifecycle(this.#store,createNativeAccountRuntime({platformRoot:options.platformRoot,store:this.#store,provider}),inflight,beginTwinChange));
         this.#ownerMessages=new OwnerMessageHost(this.#store);
         this.#nativeCli=createNativeCliHost({store:this.#store,runtime,inflight,a1:()=>this.#nativeAccounts.get('a1')?.runtime,github:()=>this.#nativeAccounts.get('github')?.runtime,...(options.dws?.lifetimeMs===undefined?{}:{lifetimeMs:options.dws.lifetimeMs})});
+        this.#pluginRuntimes=(pluginId)=>pluginId==='dws'?{...runtime,host:runtime.capturedHost??runtime.host,policy:()=>{const mode=runtime.readiness();if(mode.reason==='dws_sandbox_unavailable'||mode.reason==='dws_sandbox_setting_invalid')throw Error(mode.reason);return mode.runMode==='sandboxed'?'seatbelt':'unsandboxed';}}:pluginId==='a1'||pluginId==='github'?this.#nativeAccounts.get(pluginId)?.runtime:undefined;
       }catch(error){this.#store.close();throw error;}
     }
     this.#inProcess = this.#execution?.inProcessForTests ?? null;
@@ -2137,6 +2144,26 @@ export class PersonalToolsService implements PersonalHttpService {
     }, undefined, undefined, undefined, { requester: { kind: "a2a_key", tokenId: a2aTokenId(input.source.connectionScope) } });
   }
 
+  /**
+   * Admits one Run of an external-task connector as an ordinary personal task of the Agent's owner. The idempotency key makes a
+   * replay return the original task. The Agent is the owner's own current revision; a missing or disabled Agent is NOT_FOUND.
+   */
+  async admitConnectorTask(userId: string, input: { agentId: string; input: string; idempotencyKey: string; origin: { instanceId: string; taskId: string; runSeq: number; externalUrl: string | null } }): Promise<PersonalTaskView> {
+    if (!featureEnabled("task-connector")) fail("UNAVAILABLE");
+    if (this.#rehearsal || this.#execution === null) fail("UNAVAILABLE");
+    if (!/^[a-z][a-z0-9-]{0,63}$/u.test(input.origin.instanceId) || !Number.isSafeInteger(input.origin.runSeq) || input.origin.runSeq < 0 || input.origin.taskId === "" || input.idempotencyKey === "") fail("INVALID_INPUT");
+    const current = (this.#execution.loadAgent ?? loadTenantAgentDefinition)(this.#execution.paths, { ownerAccountId: userId, agentId: input.agentId, revision: 0 });
+    if (current === null || !current.enabled || current.kind !== "local") fail("NOT_FOUND");
+    const agent: PersonalRequestAgent = { ownerAccountId: userId, agentId: input.agentId, revision: current.revision };
+    // Like a task created on the task page: an Agent with no personal actions is still a valid executor.
+    const allowEmptyPolicy = (this.#resolveAgent(userId, agent)?.actionIds.length ?? 1) === 0;
+    return this.#admitAndStart(userId, { agent, input: input.input, idempotencyKey: input.idempotencyKey }, (data) => {
+      const policy = this.#resolveAgent(userId, data.agent);
+      if (policy === null) fail("UNAVAILABLE");
+      return { policy, source: { provider: "connector", connectionScope: `connector:${input.origin.instanceId}`, conversationId: input.origin.taskId, messageId: `run:${input.origin.runSeq}` } };
+    }, undefined, undefined, undefined, allowEmptyPolicy ? { allowEmptyPolicy: true } : undefined);
+  }
+
   /** One page of the user-visible run events of a task of `userId`; a foreign or unknown task is NOT_FOUND. */
   taskEventsPage(userId: string, taskId: string, after: number, limit: number): ReturnType<RunEventLog["readPage"]> {
     userId = this.#historyOwner(userId, taskId);
@@ -2376,6 +2403,12 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   setChannelPublisher(publisher: ChannelPublisherPort | null): void { this.#channelPublisher = publisher; }
+  /** Control store and plugin launch runtimes for the task-connector plugin resolver (host composition only; null in rehearsal). */
+  connectorPluginAccess(): { store: PersonalControlStore; runtime: ConnectorPluginRuntimes } | null {
+    return this.#pluginRuntimes === null ? null : { store: this.#store, runtime: this.#pluginRuntimes };
+  }
+  /** The task-connector runtime; until it is set (and the feature is on) Agent runs are not offered task_connector.*. */
+  setTaskConnectorCreatePort(port: TaskConnectorCreatePort | null): void { this.#taskConnectorCreatePort = port; }
   /** The console builds the tenant client after this service; until it is set, voxloom_admin reports `unavailable`. */
   setAdmin(wiring: AdminWiring): void { this.#admin = wiring; }
 
@@ -3222,6 +3255,37 @@ export class PersonalToolsService implements PersonalHttpService {
     }
   }
 
+  /**
+   * `task_connector.*` for ordinary Agent runs. Withheld from the digital twin, rehearsal and connector-origin runs (no
+   * self-dispatch loops in phase one). Availability is re-checked on every call; creation itself is the runtime's.
+   */
+  #taskConnectorPort(tracked: Tracked, request: PersonalAdmittedRequest): TaskConnectorToolPort | undefined {
+    const provider = request.source.provider as string;
+    if (this.#execution === null || this.#rehearsal || provider === "digital_twin" || provider === "connector") return undefined;
+    const userId = request.userId;
+    const available = (): TaskConnectorCreatePort | null => {
+      const port = this.#taskConnectorCreatePort;
+      if (port === null || !featureEnabled("task-connector") || tracked.final !== null || tracked.retired || this.#revoked(tracked)) return null;
+      try { return port.targets(userId).length > 0 ? port : null; } catch { return null; }
+    };
+    if (available() === null) return undefined;
+    return {
+      invoke: async (operation, args, context) => {
+        const port = available();
+        if (port === null) throw Object.assign(new Error("task_connector_unavailable"), { code: "task_connector_unavailable" });
+        if (operation === "list_targets") return { targets: port.targets(userId).map(t => ({ id: t.id, connector: t.connector })) };
+        if (operation !== "create_task") throw Object.assign(new Error("task_connector_invalid_input"), { code: "task_connector_invalid_input" });
+        const outcome = await port.create({
+          target: typeof args.target === "string" ? args.target : null, title: String(args.title), body: String(args.body),
+          requester: { userId, agentId: request.agent.agentId, requestId: tracked.requestId, toolCallId: context.toolCallId },
+        });
+        if (outcome.status === "created") return { status: "created", task_id: outcome.taskId, external_id: outcome.externalId, url: outcome.url };
+        if (outcome.status === "refused") return { status: "refused", code: outcome.code, message: outcome.message };
+        return { status: outcome.status, task_id: outcome.taskId, message: outcome.message };
+      },
+    };
+  }
+
   /** The loop is bound solely from the trusted, already-admitted channel run. */
   #loopPort(tracked: Tracked, request: PersonalAdmittedRequest) {
     const principal = principalAccountId(tracked.authority);
@@ -3293,6 +3357,7 @@ export class PersonalToolsService implements PersonalHttpService {
     if (tracked.runRef === null) {
       const delegation = this.#workbenchDelegation(tracked);
       const loopPort = this.#loopPort(tracked, request);
+      const taskConnectorPort = this.#taskConnectorPort(tracked, request);
       tracked.deadlineAt = tracked.maxWallSeconds === null ? null : Date.now() + tracked.maxWallSeconds * 1000;
       if (allowBoundKnowledge && requestedKbIds.length > 0) {
         const prepare = this.#execution?.knowledge;
@@ -3649,6 +3714,7 @@ export class PersonalToolsService implements PersonalHttpService {
           }
         } } satisfies SkillsExecutionPort,
         ...(loopPort === undefined ? {} : { loop: loopPort }),
+        ...(taskConnectorPort === undefined ? {} : { taskConnector: taskConnectorPort }),
         // What the executor reports for this run lands on the task's trace; nothing else reads it.
         trace: (steps) => { if (!this.#shutdownStarted) this.#noteSteps(tracked, steps); },
         events: (batch) => this.#trackCallback(() => this.#acceptExecutorEvents(tracked, batch)),

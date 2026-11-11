@@ -69,6 +69,8 @@ export const pluginDefinitionSchema = z.object({
     sha256: pluginDigestSchema, executable: z.boolean(),
   }).strict(), z.object({ id: identifier, source: z.literal("deployment"), executable: z.boolean(), verification: z.literal("sha256") }).strict()])),
   credentialFormat: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/),
+  /** Optional third adapter kind: lets the host poll and write back an external task system (see task-connector-contract.ts). */
+  taskConnector: z.object({ adapter: pluginRelativePathSchema, executable: identifier }).strict().optional(),
 }).strict().superRefine((definition, context) => {
   function unique(values: readonly string[], label: string): void {
     if (new Set(values).size !== values.length) context.addIssue({ code: z.ZodIssueCode.custom, message: `Duplicate ${label}` });
@@ -92,6 +94,12 @@ export const pluginDefinitionSchema = z.object({
     unique(command.platforms, "command platform");
     if (!definition.dependencies.some(dependency => dependency.id === command.executable && dependency.executable)) {
       context.addIssue({ code: z.ZodIssueCode.custom, message: `Command ${command.alias} requires a declared executable dependency` });
+    }
+  }
+  if (definition.taskConnector) {
+    const { executable } = definition.taskConnector;
+    if (!definition.dependencies.some(dependency => dependency.id === executable && dependency.executable)) {
+      context.addIssue({ code: z.ZodIssueCode.custom, message: "Task connector requires a declared executable dependency" });
     }
   }
 });

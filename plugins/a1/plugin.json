@@ -1,6 +1,6 @@
 {
   "id": "a1",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "hostApiVersion": 1,
   "display": {
     "name": "A1",
@@ -49,5 +49,9 @@
       "verification": "sha256"
     }
   ],
-  "credentialFormat": "a1-v1"
+  "credentialFormat": "a1-v1",
+  "taskConnector": {
+    "adapter": "task-connector/adapter.ts",
+    "executable": "cli"
+  }
 }

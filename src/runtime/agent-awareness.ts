@@ -50,7 +50,8 @@ function managementEntries(input: AgentAwarenessInput): string[] {
   for (const grant of input.hostCapabilityBinding?.grants ?? []) {
     const namespace = grant.provider_id === "voxloom.agent-self" ? "agent_self"
       : grant.provider_id === "voxloom.routines" ? "schedule"
-      : grant.provider_id === "voxloom.agent-loop" ? "agent_loop" : null;
+      : grant.provider_id === "voxloom.agent-loop" ? "agent_loop"
+      : grant.provider_id === "voxloom.task-connector" ? "task_connector" : null;
     if (namespace !== null) entries.push(...grant.operations.map(op => `${namespace}.${op}`));
   }
   if (input.hostSkillBinding !== undefined) {
@@ -102,6 +103,7 @@ export function commonAgentAwareness(input: AgentAwarenessInput = {}): string {
     ...(mode === "runtime" ? [NARRATION_RULE] : []),
     `本轮管理工具入口：${entries.join("、") || "无"}。入口已绑定当前身份；宿主仍会逐次校验所有权、任务来源和操作权限。`,
     ...(entries.some(entry => entry.startsWith("agent_loop.")) ? ["本轮具备持续任务能力：只有用户要求持续跟进时才创建 Loop；由你自主查询已授权工具、决定行动和下次检查时间，并保存检查点。等待不会结束逻辑任务，结果继续回原会话；仅工具成功回执才能声称已启动、等待、暂停或完成。"] : []),
+    ...(entries.some(entry => entry.startsWith("task_connector.")) ? ["本轮可用 task_connector.create_task 在外部任务系统创建任务：由宿主记录并执行；返回 pending/unknown 时不要重复创建，只向用户如实说明状态。"] : []),
     ...(entries.includes("agent_self.describe") ? ["个人任务的最新可用/不可用操作以宿主“关于你自己”状态及 agent_self.describe 回执为准；已列出不可用的操作不要尝试。"] : []),
     ...(input.modelId === undefined ? [] : [`本轮模型：${JSON.stringify(input.modelId)}；Agent 修订：${input.revision ?? "未提供"}。`]),
     ...(input.skillNames === undefined ? [] : [`本轮选择的用户技能：${JSON.stringify(input.skillNames)}；内置说明独立提供，不占用户技能选择。`]),

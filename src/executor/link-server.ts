@@ -1,6 +1,7 @@
 import { ownerMessageArgsSchema } from "../accounts/personal-tools/self-protocol.ts";
 import { conversationFollowupSchema, followupRouteSchema, followupReceiptSchema, type ConversationFollowup, type FollowupReceipt, type FollowupRoute } from "../runtime/conversation-followups.ts";
 import { ADMIN_LINK_CODES, ADMIN_RESULT_MAX_BYTES, adminOutcomeSchema, type AdminExecutionPort } from "../accounts/personal-tools/admin-protocol.ts";
+import { TASK_CONNECTOR_ERROR_CODES, TASK_CONNECTOR_OPERATIONS, TaskConnectorToolError, taskConnectorArgsSchemas, taskConnectorResultSchema, type TaskConnectorToolPort } from "../task-connector/tool-protocol.ts";
 import { AGENT_LOOP_OPERATIONS, LOOP_ERROR_CODES, LoopExecutionError, loopArgsSchemas, loopResultSchema, type LoopExecutionPort } from "../loops/protocol.ts";
 import { executorWorkspaceScopeSchema, type ExecutorWorkspaceScope } from "./workspace-bindings.ts";
 import { nativeCliStdinSchema } from "./native-cli-stdin.ts";
@@ -83,6 +84,7 @@ export const PARENT_METHODS = Object.freeze({
   agentsInvoke: "agents.invoke",
   artifactsInvoke: "artifacts.invoke",
   loopsInvoke: "loops.invoke",
+  taskConnectorInvoke: "task_connector.invoke",
   skillsInvoke: "skills.invoke",
   skillsFetch: "skills.fetch",
 } as const);
@@ -162,6 +164,7 @@ export const linkSchemas = {
     /** Presence grants the forwarded host_skills.* tools; the parent retains the actual port. */
     skills: z.boolean().optional(),
     loop: z.boolean().optional(),
+    taskConnector: z.boolean().optional(),
     personal: z.object({ policyInput: jsonObject, deadlineAt: z.number().finite().nullable() }).strict().nullable(),
     privateModel: z.object({
       grantId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
@@ -230,6 +233,8 @@ export const linkSchemas = {
   artifactsResult: z.union([agentArtifactListResultSchema, agentArtifactPublishResultSchema, agentArtifactLinkReadResultSchema, agentArtifactHandoffResultSchema]),
   loopsParams: z.object({ runRef, toolCallId: callId, operation: z.enum(AGENT_LOOP_OPERATIONS), args: jsonObject }).strict(),
   loopsResult: loopResultSchema,
+  taskConnectorParams: z.object({ runRef, toolCallId: callId, operation: z.enum(TASK_CONNECTOR_OPERATIONS), args: jsonObject }).strict(),
+  taskConnectorResult: taskConnectorResultSchema,
   skillsParams: z.object({
     runRef,
     context: z.object({ subject_id: z.string().min(1).max(512), subject_revision: z.number().int().nonnegative(), session_id: z.string().min(1).max(512),
@@ -508,6 +513,8 @@ export interface ExecutorLinkServer {
     /** Host-only forwarded host_skills.* port bound to the tracked task. Never serialized to the executor. */
     skills?: SkillsExecutionPort;
     loop?: LoopExecutionPort;
+    /** Host-only task_connector port bound to the tracked task. Never serialized to the executor. */
+    taskConnector?: TaskConnectorToolPort;
     /**
      * Run inside this durable private session (same Runtime session and working directory across runs and executor
      * restarts). Personal runs only. Omitted on the wire when absent, so an executor from before this field still
@@ -581,6 +588,7 @@ interface RunEntry {
   artifacts: AgentArtifactExecutionPort | null;
   skills: SkillsExecutionPort | null;
   loop: LoopExecutionPort | null;
+  taskConnector: TaskConnectorToolPort | null;
   /** `<digest>/<name>` -> snapshot directory the executor may fetch for this run; absent entries are refused. */
   skillSources: ReadonlyMap<string, string>;
   machineAbort: AbortController;
@@ -827,6 +835,27 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
           if (error instanceof AgentArtifactError) throw new AgentArtifactError(error.code);
           throw new AgentArtifactError("agent_artifact_failed");
         } finally { if (timer !== null) clearTimeout(timer); }
+      },
+    });
+    channel.register(PARENT_METHODS.taskConnectorInvoke, {
+      params: linkSchemas.taskConnectorParams, result: linkSchemas.taskConnectorResult, codes: [...TASK_CONNECTOR_ERROR_CODES],
+      async handler(p, ctx) {
+        const entry = lookup(session, p.runRef);
+        if (!entry || entry.refused || entry.bound === null || entry.taskConnector === null || entry.machineAbort.signal.aborted) throw new TaskConnectorToolError("task_connector_unavailable");
+        if (entry.deadlineAt !== null && entry.deadlineAt <= Date.now()) throw new TaskConnectorToolError("task_connector_timed_out");
+        const parsed = taskConnectorArgsSchemas[p.operation].safeParse(p.args);
+        if (!parsed.success) throw new TaskConnectorToolError("task_connector_invalid_input");
+        const expiry = new AbortController();
+        const timer = entry.deadlineAt === null ? null : setTimeout(() => expiry.abort(), Math.min(entry.deadlineAt - Date.now(), 2_147_483_647));
+        timer?.unref?.();
+        const signal = AbortSignal.any([ctx.signal, entry.machineAbort.signal, expiry.signal]);
+        try {
+          const result = await entry.taskConnector.invoke(p.operation, parsed.data, { toolCallId: p.toolCallId, signal, deadlineAt: entry.deadlineAt });
+          if (lookup(session, p.runRef) !== entry || entry.machineAbort.signal.aborted || ctx.signal.aborted) throw new TaskConnectorToolError("task_connector_cancelled");
+          if (expiry.signal.aborted || (entry.deadlineAt !== null && entry.deadlineAt <= Date.now())) throw new TaskConnectorToolError("task_connector_timed_out");
+          return taskConnectorResultSchema.parse(result);
+        } catch (error) { if (error instanceof TaskConnectorToolError) throw error; throw new TaskConnectorToolError("task_connector_failed"); }
+        finally { if (timer !== null) clearTimeout(timer); }
       },
     });
     channel.register(PARENT_METHODS.loopsInvoke, {
@@ -1245,8 +1274,8 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
     async dispatchRun(args) {
       let dispatchSent = false;
       try {
-      const { plugins, input, nativeCliGuidance, personal, privateModel, backupPrivateModel, trace, events, machines, self, admin, adminOperator, agents, artifacts, skills, loop, workspace, session: privateSession, knowledge, mcp, skillPackages }=args;
-      if ((machines !== undefined || self !== undefined || admin !== undefined || agents !== undefined || artifacts !== undefined || skills !== undefined || loop !== undefined) && personal === null) throw new ExecutorLinkError("executor_call_failed");
+      const { plugins, input, nativeCliGuidance, personal, privateModel, backupPrivateModel, trace, events, machines, self, admin, adminOperator, agents, artifacts, skills, loop, taskConnector, workspace, session: privateSession, knowledge, mcp, skillPackages }=args;
+      if ((machines !== undefined || self !== undefined || admin !== undefined || agents !== undefined || artifacts !== undefined || skills !== undefined || loop !== undefined || taskConnector !== undefined) && personal === null) throw new ExecutorLinkError("executor_call_failed");
       const parsedKnowledge = knowledge == null ? null : personalKnowledgeGrantSchema.safeParse(knowledge);
       if (parsedKnowledge !== null && (personal === null || !parsedKnowledge.success)) throw new ExecutorLinkError("executor_call_failed");
       const parsedMcp = mcp == null ? null : mcpRunGrantSchema.safeParse(mcp);
@@ -1276,7 +1305,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
           backupGrantId = options.grantPrivateModel({ principal: "agent-executor", route: backupPrivateModel.route });
         }
       } catch (error) { if (grantId !== null) options.revokePrivateModel?.(grantId); throw error; }
-      const entry: RunEntry = { plugins: null, bind: personal?.bind ?? null, binding: null, bound: null, refused: false, deadlineAt: personal?.deadlineAt ?? null, grantId, backupGrantId, trace: trace ?? null, events: events ?? null, machines: machines ?? null, self: self ?? null, admin: admin ?? null, agents: agents ?? null, artifacts: artifacts ?? null, skills: skills ?? null, loop: loop ?? null, skillSources, machineAbort: new AbortController() };
+      const entry: RunEntry = { plugins: null, bind: personal?.bind ?? null, binding: null, bound: null, refused: false, deadlineAt: personal?.deadlineAt ?? null, grantId, backupGrantId, trace: trace ?? null, events: events ?? null, machines: machines ?? null, self: self ?? null, admin: admin ?? null, agents: agents ?? null, artifacts: artifacts ?? null, skills: skills ?? null, loop: loop ?? null, taskConnector: taskConnector ?? null, skillSources, machineAbort: new AbortController() };
       session.runs.set(ref, entry);
       followupBindings.set(entry, { inputs: new Map(), ...(args.followupRouted ? { routed: args.followupRouted } : {}) });
       try {
@@ -1309,6 +1338,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
           ...(artifacts === undefined ? {} : { artifacts: true }),
           ...(skills === undefined ? {} : { skills: true }),
           ...(loop === undefined ? {} : { loop: true }),
+          ...(taskConnector === undefined ? {} : { taskConnector: true }),
           personal: personal === null ? null : { policyInput: personal.policyInput, deadlineAt: personal.deadlineAt },
           ...(privateSession === undefined || privateSession === null ? {} : { session: { key: privateSession.key } }),
           ...(parsedKnowledge?.success === true ? { knowledge: parsedKnowledge.data } : {}),

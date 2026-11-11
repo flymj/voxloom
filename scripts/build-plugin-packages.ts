@@ -9,7 +9,7 @@ export async function compileBuiltinAssets(sourceRoot: string): Promise<Embedded
     for (const id of ['a1', 'github', 'dws', 'gerrit', 'gitlab']) {
         const root = join(sourceRoot, id), definition = JSON.parse(readFileSync(join(root, 'plugin.json'), 'utf8'));
         const files: EmbeddedPluginPackage['files'] = {};
-        for (const entry of [definition.auth, ...definition.commands].filter(Boolean)) {
+        for (const entry of [definition.auth, ...definition.commands, definition.taskConnector].filter(Boolean)) {
             const source = entry.adapter, target = source.replace(/\.ts$/, '.js');
             const result = await Bun.build({ entrypoints: [join(root, source)], root: sourceRoot, target: 'bun', format: 'esm', minify: true });
             if (!result.success || result.outputs.length !== 1)
