@@ -1,4 +1,5 @@
 import { t } from "@/lib/i18n";
+import { startIme } from "../composer/ime.ts";
 import { isAbortError, staleSessionError, type WorkbenchApi, WorkbenchApiError } from "../transport/api.ts";
 import type { LiveController } from "../transport/stream.ts";
 import type { AuthRequestBody, OpenedThread, SessionResponse } from "../transport/types.ts";
@@ -13,10 +14,6 @@ export interface ActionContext {
   live?: LiveController;
 }
 
-interface ImeBridge {
-  start(api: WorkbenchApi["call"]): Promise<unknown>;
-}
-
 /** Throws the abort error a request raises when the session changed after it started. */
 export function guard({ getState }: Pick<ActionContext, "getState">, generation: number): void {
   if (getState().generation !== generation) throw staleSessionError();
@@ -26,11 +23,6 @@ export function reportError({ dispatch }: Pick<ActionContext, "dispatch">, error
   if (isAbortError(error) || (error instanceof WorkbenchApiError && error.status === 401)) return;
   const message = error instanceof Error && error.message ? error.message : t("wb.err.requestRetry");
   dispatch({ type: "toast/show", text: message });
-}
-
-function startIme(api: WorkbenchApi): void {
-  const bridge = (globalThis as { voxloomWorkbenchIme?: ImeBridge }).voxloomWorkbenchIme;
-  if (bridge) void Promise.resolve(bridge.start(api.call)).catch(() => {});
 }
 
 export function captureTokenFromUrl(): string {
@@ -183,6 +175,37 @@ export function setDrawer({ dispatch }: Pick<ActionContext, "dispatch">, open: b
 
 export function openRoomEditor({ dispatch }: Pick<ActionContext, "dispatch">): void {
   dispatch({ type: "roomEditor/open" });
+}
+
+/** Sends the draft of the open conversation; a failure leaves a notice row that puts the text back. */
+export async function sendMessage(context: ActionContext, rawText: string): Promise<void> {
+  const { dispatch, getState, api } = context;
+  const state = getState();
+  const agent = activeAgent(state);
+  const text = rawText.trim();
+  if (!agent || !agent.conversationId || !text || activeConversation(state)?.submitting) return;
+  const { generation, selection } = state;
+  const conversationId = agent.conversationId;
+  dispatch({ type: "draft/set", conversationId, text: "" });
+  dispatch({ type: "send/started", conversationId, now: Date.now() });
+  try {
+    const accepted = await api.request<{ inboxId: string }>(`/conversations/${encodeURIComponent(conversationId)}/messages`, { method: "POST", body: { text } });
+    if (generation !== getState().generation || selection !== getState().selection) return;
+    dispatch({ type: "send/accepted", conversationId, inboxId: accepted.inboxId, text, now: Date.now() });
+  } catch (error) {
+    if (generation !== getState().generation || selection !== getState().selection || isAbortError(error) || (error instanceof WorkbenchApiError && error.status === 401)) return;
+    dispatch({ type: "send/failed", conversationId, text, reason: error instanceof Error ? error.message : "", now: Date.now() });
+  }
+}
+
+/** Takes a failed message's notice away and puts its text back as the draft. */
+export function retrySend({ dispatch, getState }: Pick<ActionContext, "dispatch" | "getState">, messageId: string): void {
+  const agent = activeAgent(getState());
+  if (agent) dispatch({ type: "send/retry", conversationId: agent.conversationId, messageId });
+}
+
+export function setDraft({ dispatch }: Pick<ActionContext, "dispatch">, conversationId: string, text: string): void {
+  dispatch({ type: "draft/set", conversationId, text });
 }
 
 /**

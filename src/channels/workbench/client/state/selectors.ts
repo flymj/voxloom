@@ -145,6 +145,11 @@ export function mentionMates(
   return mates;
 }
 
+/** Who the open conversation offers to hand work to: nobody in a shared Agent's one-to-one chat. */
+export function conversationMates(agent: SessionAgent, team: WorkbenchSessionTeam | null, agents: readonly SessionAgent[]): Array<{ displayName: string }> {
+  return agent.shared && !agent.isRoom ? [] : mentionMates(agent, team, agents);
+}
+
 /** The Console address: same host and protocol on port 47821, unless the session names an http(s) origin. */
 export function consoleUrl(pageHref: string, consoleOrigin: string): string {
   const url = new URL(pageHref);

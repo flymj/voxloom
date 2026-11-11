@@ -24,7 +24,7 @@ export function isNotice(message: WorkbenchStoredMessage): boolean {
   return message.messageType === "notice";
 }
 
-function pushMessage(conversation: ConversationState, message: Omit<WorkbenchStoredMessage, "messageId" | "occurredAt"> & { messageId?: string; occurredAt?: number }, now: number): ConversationState {
+export function pushMessage(conversation: ConversationState, message: Omit<WorkbenchStoredMessage, "messageId" | "occurredAt"> & { messageId?: string; occurredAt?: number }, now: number): ConversationState {
   const localSeq = conversation.localSeq + (message.messageId ? 0 : 1);
   const full: WorkbenchStoredMessage = {
     ...message,

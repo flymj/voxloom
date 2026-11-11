@@ -87,6 +87,11 @@ export function Transcript({ conversationId, conversation, agent, user, empty, o
     setDividerKey(null);
   }, [following]);
 
+  const { jumpToLatest } = viewport;
+  useEffect(() => {
+    if (conversation.submitting) jumpToLatest();
+  }, [conversation.submitting, jumpToLatest]);
+
   const snapshot = useMemo(() => snapshotOf(conversation, agent), [conversation, agent]);
 
   return (

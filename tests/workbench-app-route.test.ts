@@ -54,6 +54,10 @@ test("GET /next serves the app document with the page's security headers and no 
   expect(html).toContain('<div id="root"></div>');
   expect(html).toContain('<link rel="stylesheet" href="/assets/workbench-app.css">');
   expect(html).toContain('<script src="/assets/workbench-app.js" defer></script>');
+  // Deferred scripts run in document order: the IME bundle defines window.voxloomWorkbenchIme before the app signs in.
+  expect(html.indexOf('src="/assets/workbench-ime.js"')).toBeGreaterThan(-1);
+  expect(html.indexOf('src="/assets/workbench-ime.js"')).toBeLessThan(html.indexOf('src="/assets/workbench-app.js"'));
+  expect(html).toContain('<script src="/assets/workbench-ime.js" defer></script>');
   expect(html).not.toMatch(/\son\w+=|\sstyle=|<style[\s>]|<script(?![^>]*\bsrc=)/i);
   expect(html).not.toMatch(/(?:src|href)="https?:\/\//i);
   expect(html).not.toContain("{{font-v:");

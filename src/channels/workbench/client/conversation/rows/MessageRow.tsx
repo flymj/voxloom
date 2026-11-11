@@ -3,6 +3,7 @@ import { cn } from "@/lib/cn";
 import { ChatMarkdown } from "@/components/ChatMarkdown";
 import { joinedCorners, SIMPLE_BOT_BUBBLE, SIMPLE_BUBBLE_MAX, SIMPLE_STACKED, SIMPLE_USER_BUBBLE } from "@/components/chat-bubble";
 import { MessageActions } from "@/components/MessageActions";
+import { useMentionNames } from "../mention-names.ts";
 import { clockText, type MessageRowModel } from "../../state/view-models.ts";
 import { noteRender } from "./render-probe.ts";
 import { sameRow } from "./same-row.ts";
@@ -10,6 +11,7 @@ import { SenderLine } from "./SenderLine.tsx";
 
 function MessageRowView({ row }: { row: MessageRowModel }) {
   noteRender(row.key);
+  const mentions = useMentionNames();
   const { message } = row;
   const own = row.variant === "own";
   const bubble = cn(
@@ -25,7 +27,7 @@ function MessageRowView({ row }: { row: MessageRowModel }) {
       <div className={cn("flex w-full items-center gap-1.5", own ? "justify-end" : "justify-start")}>
         {own && <MessageActions text={message.text} />}
         <div data-chat-bubble="simple" className={bubble} title={row.at ? new Date(row.at).toLocaleString() : undefined}>
-          <ChatMarkdown text={message.text} />
+          <ChatMarkdown text={message.text} mentions={mentions} />
         </div>
         {!own && <MessageActions text={message.text} />}
       </div>

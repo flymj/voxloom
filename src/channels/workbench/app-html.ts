@@ -18,6 +18,7 @@ const APP_HTML = `<!doctype html>
 </head>
 <body>
   <div id="root"></div>
+  <script src="/assets/workbench-ime.js" defer></script>
   <script src="/assets/workbench-app.js" defer></script>
 </body>
 </html>`;

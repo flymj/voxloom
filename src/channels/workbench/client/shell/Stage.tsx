@@ -1,4 +1,5 @@
 import { t } from "@/lib/i18n";
+import { Composer } from "../composer/Composer.tsx";
 import { ConversationView } from "../conversation/ConversationView.tsx";
 import { Header } from "../conversation/Header.tsx";
 import { useStore } from "../state/StoreProvider.tsx";
@@ -13,9 +14,12 @@ export function Stage() {
       {open ? (
         <ConversationView />
       ) : (
-        <div className="flex min-h-0 flex-1 items-center justify-center p-6">
-          <p className="max-w-md text-center text-[14px] leading-relaxed text-ink-secondary">{t(state.activeAgentId === null ? "wb.stage.emptyNone" : "wb.stage.emptyAgent", { name: "" })}</p>
-        </div>
+        <>
+          <div className="flex min-h-0 flex-1 items-center justify-center p-6">
+            <p className="max-w-md text-center text-[14px] leading-relaxed text-ink-secondary">{t(state.activeAgentId === null ? "wb.stage.emptyNone" : "wb.stage.emptyAgent", { name: "" })}</p>
+          </div>
+          <Composer />
+        </>
       )}
     </main>
   );

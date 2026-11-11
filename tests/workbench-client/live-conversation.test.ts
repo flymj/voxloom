@@ -10,7 +10,7 @@ import { resolvePaths } from "../../src/config/paths.ts";
 import { CredentialStore } from "../../src/secrets/credential-store.ts";
 import { Registry } from "../../src/storage/registry.ts";
 import { WorkspaceManager } from "../../src/workspaces/workspace-manager.ts";
-import { openAgent, restoreSession } from "../../src/channels/workbench/client/state/actions.ts";
+import { openAgent, restoreSession, sendMessage } from "../../src/channels/workbench/client/state/actions.ts";
 import { createWorkbenchRuntime } from "../../src/channels/workbench/client/state/StoreProvider.tsx";
 import { activeConversation, createWorkbenchStore } from "../../src/channels/workbench/client/state/store.ts";
 import { useClientDom } from "../helpers/workbench-client-app.tsx";
@@ -139,5 +139,34 @@ describe("conversation updates over the real event stream", () => {
     adapter.hub.publish({ type: "inbound", conversationId: `agent:${agentId}`, inboxId: "x", text: "x", senderId: "s", senderDisplayName: "s" });
     await new Promise((resolve) => setTimeout(resolve, 150));
     expect(runtime.store.getState()).toBe(after);
+  });
+
+  test("a message sent through the client is accepted by the real adapter and lands once in the store", async () => {
+    const { openUrl, origin, agents, adapter } = await boot();
+    app.dom().window.happyDOM.setURL(openUrl);
+    const runtime = createWorkbenchRuntime(createWorkbenchStore(), { baseUrl: origin, fetch: browserFetch(origin) });
+    const { store, context } = runtime;
+    await restoreSession(context);
+    const agentId = agents[0]!.agentId;
+    const conversationId = `agent:${agentId}`;
+    await openAgent(context, agentId, null);
+    const conversation = () => activeConversation(store.getState())!;
+    const probe = setInterval(() => adapter.hub.publish({ type: "status", conversationId, phase: "thinking", label: "正在思考" }), 40);
+    try { await until(() => conversation().busy !== null, "the stream to connect"); } finally { clearInterval(probe); }
+
+    await sendMessage(context, "  你好，**世界**  ");
+    const sent = () => conversation().messages.filter((m) => m.direction === "inbound");
+    expect(conversation().submitting).toBe(false);
+    expect(sent()).toHaveLength(1);
+    expect(sent()[0]).toMatchObject({ text: "你好，**世界**", actorId: "local-operator", actorDisplayName: "我" });
+    expect(store.getState().drafts).toEqual({});
+
+    // The stream announcing the same inbox id changes nothing; a different one arrives through the real stream.
+    const inboxId = sent()[0]!.messageId;
+    adapter.hub.publish({ type: "inbound", conversationId, inboxId, text: "你好，**世界**", senderId: "local-operator", senderDisplayName: "我" });
+    adapter.hub.publish({ type: "inbound", conversationId, inboxId: "other", text: "另一条", senderId: "local-operator", senderDisplayName: "我" });
+    await until(() => conversation().messages.some((m) => m.messageId === "other"), "the other inbound message");
+    expect(conversation().messages.filter((m) => m.messageId === inboxId)).toHaveLength(1);
+    runtime.live.stop();
   });
 });

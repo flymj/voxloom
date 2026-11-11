@@ -1817,3 +1817,77 @@ button:disabled.bg-danger {
 @media (prefers-reduced-motion: reduce) {
   .turn-answer { animation: none; }
 }
+
+/* Mention editor and inline mentions: upstream styles.css 17-70. The marked text keeps the surrounding font metrics so
+   the mirror behind the textarea lines up with the caret. */
+.mention-highlight {
+  --mention-color: var(--color-ink-secondary);
+
+  color: color-mix(in srgb, var(--mention-color) 30%, var(--color-ink));
+  background: color-mix(in srgb, var(--mention-color) 24%, var(--color-inset));
+  border-radius: 3px;
+  text-decoration: underline;
+  text-decoration-color: var(--mention-color);
+  text-underline-offset: 3px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+.mention-editor-mirror {
+  /* Match the native textarea's direction independently for each paragraph. */
+  unicode-bidi: plaintext;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  color: var(--color-ink);
+}
+.mention-editor textarea {
+  position: relative;
+  color: transparent;
+  caret-color: var(--color-ink);
+}
+.mention-editor textarea::selection {
+  color: var(--color-ink);
+  background: var(--color-raised-hover);
+}
+/* Safari zooms smaller form text on focus; keep the native editor at a readable touch size. */
+@media (pointer: coarse) {
+  .mention-editor textarea { font-size: 16px; }
+}
+@media (forced-colors: active) {
+  .mention-editor-mirror { display: none; }
+  .mention-editor textarea { color: CanvasText; caret-color: CanvasText; }
+}
+
+/* The IME bundle appends its candidate panel and hint to <body> as fixed elements and places them from the caret's
+   viewport rect: no ancestor of the composer's textarea may carry transform, filter, contain: paint or will-change. */
+.wb-ime-panel {
+  position: fixed;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 32px;
+  max-width: calc(100vw - 16px);
+  overflow-x: auto;
+  white-space: nowrap;
+  scrollbar-width: thin;
+  border: 1px solid var(--color-hairline);
+  border-radius: 8px;
+  background: var(--color-menu);
+  color: var(--color-ink);
+  padding: 4px 8px;
+  font-size: 14px;
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.35);
+}
+.wb-ime-panel .wb-ime-muted { color: var(--color-ink-secondary); }
+.wb-ime-panel .wb-ime-pages { font-size: 12px; color: var(--color-ink-tertiary); }
+.wb-ime-list { display: flex; gap: 12px; margin: 0; padding: 0; list-style: none; }
+.wb-ime-list .is-active { font-weight: 600; color: var(--color-accent-text); }
+.wb-ime-hint {
+  position: fixed;
+  z-index: 55;
+  pointer-events: none;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--color-ink-tertiary);
+}
+body:has([data-drawer-open="true"]) > .wb-ime-hint { display: none; }

@@ -20,7 +20,13 @@
 | `src/hooks/use-modal-dialog.ts` | `omb/hooks/use-modal-dialog.ts` | none (attribution line added) |
 | `src/components/MenuMotion.tsx` | `omb/components/MenuMotion.tsx` | none (attribution line added) |
 | `src/components/Avatar.tsx` (`InitialsAvatar` only) | `omb/components/InitialsAvatar.tsx` | dropped the picture branch (`avatarUrl`, load-failure fallback) and everything else in the file (mascot, Cursor, Carved avatars); added a `style` prop and `aria-hidden` |
-| `src/components/ChatMarkdown.tsx` | `omb/components/ChatMarkdown.tsx` | removed remark-math/KaTeX and its normalisation (`mdast-util-from-markdown`), mermaid, thread refs, GitHub refs and hover cards, attachment/file previews, local-file links, HTML preview, page opener, reveal-original menu, interface-mode hook, mentions, windows-path and plain-path plugins, `unwrapLinkedImages`; `chatUrlTransform` now composes `defaultUrlTransform` with an http(s)-only rule (a small inline `data:image` raster is allowed for images only); links open with `noopener noreferrer`; images are a plain hardened `<img>`; headings stay real `h1`-`h6`; `~~x~~` is strikethrough (upstream: spoiler); task-list items styled; props reduced to `text` |
+| `src/components/ChatMarkdown.tsx` | `omb/components/ChatMarkdown.tsx` | removed remark-math/KaTeX and its normalisation (`mdast-util-from-markdown`), mermaid, thread refs, GitHub refs and hover cards, attachment/file previews, local-file links, HTML preview, page opener, reveal-original menu, interface-mode hook, mentions, windows-path and plain-path plugins, `unwrapLinkedImages`; `chatUrlTransform` now composes `defaultUrlTransform` with an http(s)-only rule (a small inline `data:image` raster is allowed for images only); links open with `noopener noreferrer`; images are a plain hardened `<img>`; headings stay real `h1`-`h6`; `~~x~~` is strikethrough (upstream: spoiler); task-list items styled; props reduced to `text` and `mentions` (names to mark, via `remarkMentions`; the cache variant is the name list) |
+| `src/components/MentionTextarea.tsx` | `omb/components/MentionTextarea.tsx` | the `everyone` prop dropped; the height cap reads the stylesheet's `max-height` (six lines only when it sets none); no-op without `ResizeObserver` |
+| `src/components/MentionText.tsx` | `omb/components/MentionText.tsx` | no colour, person or `you` variants |
+| `src/components/MentionMenu.tsx` | `omb/components/MentionMenu.tsx` | rows are `{id, name}`; the aria label and the kind label come as props (no `composer.mention.*` keys, no store, bots, teammates, devs row, descriptions or mascot avatars; initials avatar); row ids index based |
+| `src/components/ComposerMenuRow.tsx` | `omb/components/ComposerMenuRow.tsx` | no description line |
+| `src/components/ComposerSendButton.tsx` | `omb/components/ComposerSendButton.tsx` | only the round submit button with the arrow and a spinner while sending; follow-up menu, steer/queue/restart and the bot-coloured look removed |
+| `src/lib/mentions.ts`, `shared/mention-boundary.ts` | `omb/lib/mentions.ts`, `omb/lib/mention-boundary.ts` | `mentionQueryAt`, `mentionChoicesForQuery`, `mentionRanges`, `remarkMentions` over `{name}` peers; boundary rules kept verbatim; removed person, `@everyone`, devs, colour and skill-command (`blankCode`) handling; the remark node carries a class only (no style) |
 | `src/components/MarkdownTable.tsx` | `omb/components/MarkdownTable.tsx` | column alignment read from the cell's `style.textAlign` (react-markdown's output) as well as `align` |
 | `src/components/RichTable.tsx` | `omb/components/RichTable.tsx` | rewritten down to the card look: scroll region, hairline rows, copy as CSV; removed sorting, search, virtual rows (`@tanstack/react-virtual`), wrap, download, expand dialog, advanced-mode look |
 | `src/lib/markdown-tables.ts` | `omb/lib/markdown-tables.ts` | the `mdast-util-from-markdown` paragraph finder replaced by a fence-aware line scanner (`paragraphRuns`); the repair rules are unchanged |
@@ -68,7 +74,7 @@ Taken:
 - 3134-3168 disabled filled buttons, pointer cursor base rule (without the `omb-citation-source` highlight)
 - 3170-3345 wide-gamut (P3) skin values, `.menu-surface`, menu radius/shadow tokens, phone token overrides
 
-Used as reference only (no code copied): `components/ChatView.tsx` (`Bubble`, row grouping, the transcript scroller), `components/ChatLinks.tsx`, `lib/mentions.ts` (not store-free: it needs the shared mention-boundary, person and skill modules; mentions are not highlighted in rendered Markdown), `lib/transcript-derivations.ts`.
+Used as reference only (no code copied): `components/ChatView.tsx` (`Bubble`, row grouping, the transcript scroller), `components/ChatLinks.tsx`, `lib/transcript-derivations.ts`.
 
 Used as visual and behavioural reference only, nothing copied (new code in `shell/`, `rail/`, `conversation/` reuses the Tailwind class recipes and the row anatomy; no further `styles.css` range was taken for the rail or the sign-in card): `components/Sidebar.tsx`, `SidebarThreadRow.tsx`, `SidebarPopoverMenu.tsx`, `SidebarProfileMenu.tsx`, `LoginForm.tsx`, `pair/BrowserSignInPage.tsx`, `App.tsx` (shell layout), and the chat-list / sidebar / rail sections of `styles.css`.
 
@@ -76,9 +82,11 @@ Taken for the conversation view:
 
 - 1234-1301 `.chat-md`, bubble padding, table and code outlines (with `[data-reply-bubble]` selectors renamed to `[data-chat-bubble="simple"]`, `omb-chat` font family replaced by `--font-sans`); 1303-1346 rtl line height and the touch layout of `.chat-code-actions`; 1882-1885 `.chat-column`; 2043-2063 `turn-answer` keyframes (and its reduced-motion rule)
 
+Taken for the composer: 17-70 `.mention-highlight`, `.mention-editor-mirror`, `.mention-editor textarea`, the coarse-pointer and forced-colors rules (appended to `app.css`; the `::highlight(search-result-text)` rule and the `.mention-you` / `.mention-person` variants are not taken). `Composer.tsx` is used as reference only (frame anatomy, class recipes, the @ menu key handling); no attachments, plus menu, slash commands, approval selector, place chip, call buttons, queued messages, dictation or drafts library are taken. The `.wb-ime-*` rules are VoxLoom's own and live at the end of `app.css`.
+
 Not taken (later slices copy what they need; these ranges are what remains):
 
-- 1-4 font imports; 17-70 mention editor and `::highlight`; 84-111 table actions
+- 1-4 font imports; 17-70 only partly (see below: the `::highlight(search-result-text)` rule and the `.mention-you` / `.mention-person` variants are not taken); 84-111 table actions
 - 1165-1222 bot-button; the `omb-chat` font faces and `.chat-wide` rules inside 1223-1346
 - 1603-1899 glass surfaces/popups, settings look, glass bars, chat column; 1362-1378 `data-font` overrides
 - the rest of 2013-2064, 2069-2191, 2204-2766 mascot, turn/reply bubble, onboarding, cloud setup, thinking sheen, turn-now card, trace and `maus-*` motion

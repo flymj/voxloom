@@ -7,6 +7,7 @@ import remarkGfm from "remark-gfm";
 import { cn } from "@/lib/cn";
 import { parseFenceInfo } from "@/lib/code-block";
 import { createMarkdownRenderCache } from "@/lib/markdown-render-cache";
+import { remarkMentions } from "@/lib/mentions";
 import { repairMarkdownTables } from "@/lib/markdown-tables";
 import { CodeBlock } from "./CodeBlock";
 import { MarkdownTable } from "./MarkdownTable";
@@ -165,6 +166,21 @@ const MARKDOWN_COMPONENTS: Components = {
 
 const REMARK_PLUGINS: NonNullable<MarkdownOptions["remarkPlugins"]> = [[remarkGfm, GFM_OPTIONS], remarkSoftBreaks];
 
+const NO_MENTIONS: readonly string[] = [];
+const pluginsByMentions = new Map<string, NonNullable<MarkdownOptions["remarkPlugins"]>>();
+
+/** The plugins for a set of mentionable names; the same set shares one list. */
+function pluginsFor(mentions: readonly string[], variant: string): NonNullable<MarkdownOptions["remarkPlugins"]> {
+  if (mentions.length === 0) return REMARK_PLUGINS;
+  let plugins = pluginsByMentions.get(variant);
+  if (plugins === undefined) {
+    if (pluginsByMentions.size >= 64) pluginsByMentions.clear();
+    plugins = [[remarkGfm, GFM_OPTIONS], [remarkMentions, { peers: mentions.map((name) => ({ name })) }], remarkSoftBreaks];
+    pluginsByMentions.set(variant, plugins);
+  }
+  return plugins;
+}
+
 const markdownCache = createMarkdownRenderCache();
 
 /** Test seam: drops every cached message. */
@@ -172,12 +188,13 @@ export function clearChatMarkdownCache(): void {
   markdownCache.clear();
 }
 
-function ChatMarkdownComponent({ text }: { text: string }) {
+function ChatMarkdownComponent({ text, mentions = NO_MENTIONS }: { text: string; mentions?: readonly string[] }) {
   // Markdown is a plain function of its options (no hooks), so its elements can be kept and drawn again.
-  const markdown = markdownCache.render(text, "", () =>
-    Markdown({ children: repairMarkdownTables(text), remarkPlugins: REMARK_PLUGINS, urlTransform: chatUrlTransform, components: MARKDOWN_COMPONENTS }),
+  const variant = mentions.join("\u0000");
+  const markdown = markdownCache.render(text, variant, () =>
+    Markdown({ children: repairMarkdownTables(text), remarkPlugins: pluginsFor(mentions, variant), urlTransform: chatUrlTransform, components: MARKDOWN_COMPONENTS }),
   );
   return <div className="chat-md min-w-0 [&>*+*]:mt-2">{markdown}</div>;
 }
 
-export const ChatMarkdown = memo(ChatMarkdownComponent, (previous, next) => previous.text === next.text);
+export const ChatMarkdown = memo(ChatMarkdownComponent, (previous, next) => previous.text === next.text && previous.mentions === next.mentions);

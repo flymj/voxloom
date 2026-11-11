@@ -18,7 +18,7 @@ function signedOut(extra: FetchHandler = () => Response.json({}, { status: 404 }
 }
 
 function submit() {
-  const form = $("form") as HForm;
+  const form = $("[role=dialog] form") as HForm;
   act(() => { form.requestSubmit(); });
 }
 
@@ -48,7 +48,7 @@ describe("login screen", () => {
     expect(input("displayName")).not.toBeNull();
     expect(input("password").getAttribute("minlength")).toBe("10");
     expect(input("password").getAttribute("autocomplete")).toBe("new-password");
-    expect($("form")!.textContent).toContain("密码至少 10 个字符。");
+    expect($("[role=dialog] form")!.textContent).toContain("密码至少 10 个字符。");
     expect(button("注册并进入")).toBeDefined();
     act(() => click(app.dom(), button("已有帐号？登录")));
     expect($("#login-title")!.textContent).toBe("登录个人空间");

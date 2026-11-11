@@ -12,6 +12,7 @@ import type {
   WorkbenchWorkspaceView,
 } from "../transport/types.ts";
 import { applySnapshot, foldEvent, hasVisibleAnswer } from "./events.ts";
+import { sendAccepted, sendFailed, sendStarted, takeNotice } from "./outbox.ts";
 import { readRailCollapsed, type RailCollapsed } from "./storage.ts";
 
 export type AuthScreen = "login" | "register" | "operator";
@@ -64,6 +65,8 @@ export interface WorkbenchState {
   activeAgentId: string | null;
   activeTeamId: string | null;
   conversations: Record<string, ConversationState>;
+  /** What was typed and not sent, per conversation; kept while another conversation is open, never persisted. */
+  drafts: Record<string, string>;
   rail: { filter: string; collapsed: RailCollapsed; drawerOpen: boolean };
   toast: { id: number; text: string } | null;
   toastSeq: number;
@@ -81,6 +84,11 @@ export type Action =
   | { type: "thread/opened"; agentId: string; teamId: string | null; thread: OpenedThread }
   | { type: "conversation/event"; conversationId: string; event: WorkbenchPushEvent; now: number }
   | { type: "conversation/snapshot"; conversationId: string; payload: MessagesPayload; now: number }
+  | { type: "draft/set"; conversationId: string; text: string }
+  | { type: "send/started"; conversationId: string; now: number }
+  | { type: "send/accepted"; conversationId: string; inboxId: string; text: string; now: number }
+  | { type: "send/failed"; conversationId: string; text: string; reason: string; now: number }
+  | { type: "send/retry"; conversationId: string; messageId: string }
   | { type: "approval/deciding"; conversationId: string; approvalId: string; deciding: boolean }
   | { type: "approval/expired"; conversationId: string; approvalId: string }
   | { type: "rail/filter"; filter: string }
@@ -99,6 +107,7 @@ export function initialState(): WorkbenchState {
     activeAgentId: null,
     activeTeamId: null,
     conversations: {},
+    drafts: {},
     rail: { filter: "", collapsed: readRailCollapsed(), drawerOpen: false },
     toast: null,
     toastSeq: 0,
@@ -241,6 +250,25 @@ export function reducer(state: WorkbenchState, action: Action): WorkbenchState {
           ? { ...agent, members: payload.members!, memberIds: payload.memberIds || [], agentRefs: payload.agentRefs || [], canManage: Boolean(payload.canManage) }
           : agent),
       }));
+    }
+    case "draft/set": {
+      if ((state.drafts[action.conversationId] ?? "") === action.text) return state;
+      const { [action.conversationId]: _gone, ...rest } = state.drafts;
+      return { ...state, drafts: action.text === "" ? rest : { ...rest, [action.conversationId]: action.text } };
+    }
+    case "send/started":
+      return withConversation(state, action.conversationId, (conversation) => sendStarted(conversation, action.now));
+    case "send/accepted":
+      return withConversation(state, action.conversationId, (conversation) => sendAccepted(conversation, action.inboxId, action.text, action.now));
+    case "send/failed": {
+      const failed = withConversation(state, action.conversationId, (conversation) => sendFailed(conversation, action.text, action.reason, actorOf(state, action.conversationId), action.now));
+      return failed.drafts[action.conversationId] ? failed : reducer(failed, { type: "draft/set", conversationId: action.conversationId, text: action.text });
+    }
+    case "send/retry": {
+      const conversation = state.conversations[action.conversationId];
+      const taken = conversation === undefined ? null : takeNotice(conversation, action.messageId);
+      if (taken === null) return state;
+      return reducer({ ...state, conversations: { ...state.conversations, [action.conversationId]: taken.conversation } }, { type: "draft/set", conversationId: action.conversationId, text: taken.text });
     }
     case "approval/deciding":
       return withConversation(state, action.conversationId, (conversation) => {

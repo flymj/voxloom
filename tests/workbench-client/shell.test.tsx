@@ -89,7 +89,7 @@ describe("stage", () => {
     expect($("main")!.textContent).toContain("与群成员一起讨论，@Agent 时由它回复。");
     await act(async () => { await openAgent(context, "lead", "t1"); });
     expect($("main h1")!.textContent).toBe("团队 · 产品组");
-    expect($("main")!.textContent).toContain("给 幕僚长 发消息，或点右上角 @同事 把任务转交。");
+    expect($("main")!.textContent).toContain("给 幕僚长 发消息，或点输入框上方的 @同事 把任务转交。");
     expect($("main header svg")).not.toBeNull();
   });
 });
