@@ -3,7 +3,7 @@ import { mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as app from "../src/app.ts";
-import { trustedConsoleOrigin } from "../src/admin/console-origin.ts";
+import { publishConsoleOrigin, trustedConsoleOrigin } from "../src/admin/console-origin.ts";
 import { reportSigningKey, verifyReportSignature } from "../src/admin/report-link.ts";
 import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
 import { RunEventLog } from "../src/accounts/personal-tools/run-events/log-store.ts";
@@ -173,4 +173,46 @@ test('task-page origin accepts only a trusted http origin without credentials or
   expect(trustedConsoleOrigin(undefined)).toBeUndefined();
   for (const value of ['https://user:password@console.example', 'https://console.example/leak', 'https://console.example/?token=secret', 'javascript:alert(1)'])
     expect(() => trustedConsoleOrigin(value)).toThrow('console_origin_invalid');
+});
+
+test("production pump discovers a console origin published after it already started", async () => {
+  const dir = root();
+  const ledger = ChannelTaskLedger.open(dir);
+  cleanups.push(() => ledger.close());
+  const intakeId = ledger.submitIntake({ provider: "dingtalk", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "verified", installationId: "inst", conversationId: "cv", conversationKind: "group", messageId: "lazy-origin", sender: { clientId: "synthetic-client", corpId: "synthetic-corp", subjectKind: "staff", subjectId: "staff", displayName: "Fixture" }, agentOwnerId: USER, agentId: "agent", agentRevision: 1, text: "test" }).intakeId;
+  ledger.claimIntake("console", { limit: 1, staleAfterMs: 0 });
+  ledger.settleIntake("console", intakeId, { outcome: "task", userId: USER, requestId: TASK });
+  ledger.ensureStreamRecord({ streamId: intakeId, intakeId, targetKind: "conversation", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "verified", conversationId: "cv", conversationKind: "group", recipient: { subjectKind: "staff", subjectId: "staff" }, mode: "streaming" });
+  const log = new RunEventLog(dir);
+  const listeners = new Set<() => void>();
+  const now = Object.assign(() => 1000, { subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; } });
+  const contents: string[] = [];
+  const pump = app.createAppStreamDeliveryPump({
+    dataRoot: dir, ledger, now,
+    log: { readPage: (_id, after, limit) => log.readPage(TASK, after, limit), finalBody: () => log.finalBody(TASK) },
+    send: { capabilities: () => ({ ...caps, isolatesStaleUpdates: true }), startStream: async input => { contents.push(input.content); }, updateStream: async input => { contents.push(input.content); }, sendFinalized: async () => ({ providerMessageId: "unused", mode: "proactive" }) },
+    visibility: () => ({ conversationKind: "group", publicGroupResult: true, tainted: false, epoch: 1, approvalActive: true, recipientAddressable: true }),
+  });
+  cleanups.push(() => pump.stop());
+  log.appendBatch(TASK, USER, false, [{ source: { taskId: TASK, runRound: 1, sourceSeq: 1 }, event: { kind: "body.commit", outputId: "draft", text: "Starting work" } }]);
+  ledger.publishStreamVersion(intakeId, 1, "draft");
+  pump.start();
+  for (const listener of listeners) listener();
+  await Bun.sleep(10);
+  expect(contents.length).toBeGreaterThan(0);
+  expect(contents.every(content => !content.includes("/reports/"))).toBe(true);
+  publishConsoleOrigin(dir, "https://console.example", process.pid);
+  log.appendBatch(TASK, USER, true, [
+    { source: { taskId: TASK, runRound: 1, sourceSeq: 2 }, event: { kind: "body.commit", outputId: "long", text: "L".repeat(4000) + "RESULT-TAIL" } },
+    { source: { taskId: TASK, runRound: 1, sourceSeq: 3 }, event: { kind: "terminal", code: "completed", resultOutputId: "long" } },
+  ]);
+  ledger.publishStreamVersion(intakeId, 2, "final");
+  ledger.markStreamTerminal(intakeId, 2);
+  for (const listener of listeners) listener();
+  await Bun.sleep(10);
+  const card = contents.at(-1) ?? "";
+  const key = card.match(new RegExp(`https://console\\.example/reports/${TASK}\\?key=([0-9a-f]{32})`))?.[1];
+  if (key === undefined) throw new Error("missing signed report link after lazy origin discovery");
+  expect(verifyReportSignature(reportSigningKey(dir), TASK, key)).toBe(true);
+  expect(card).toContain("全文 4011 字");
 });
