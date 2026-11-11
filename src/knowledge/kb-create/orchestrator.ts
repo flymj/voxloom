@@ -52,6 +52,8 @@ const sleep = (ms: number, signal: AbortSignal) => new Promise<void>((resolve, r
 
 function omissionReason(reason: unknown): string {
   const text = typeof reason === "string" ? reason : "";
+  if (text === "conversion timed out") return "conversion_timeout";
+  if (/^Insufficient text \(\d+ chars\), likely scanned PDF$/.test(text)) return "scanned_pdf";
   if (text.startsWith("unsupported format")) return "unsupported_format";
   if (text.startsWith("hidden path")) return "hidden_path";
   if (text.startsWith("archive member exceeds")) return "too_large";

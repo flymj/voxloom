@@ -122,6 +122,7 @@ export const PROBLEM_REASON: Record<string, string> = {
   sheet: "表格暂不支持", unsupported: "暂不支持的类型", no_permission: "无权限", too_large: "超过 16 MB", rate_limited: "钉钉限流",
   unsupported_format: "暂不支持的格式", hidden_path: "隐藏文件", invalid_path: "路径无效",
   timeout: "读取超时", failed: "读取失败", too_deep: "层级过深", node_limit: "节点数超限",
+  conversion_timeout: "文档转换超时", scanned_pdf: "PDF 可提取文字不足，可能需要 OCR",
 };
 export const reasonText = (reason: string) => PROBLEM_REASON[reason] ?? reason;
 export const listSkipText = (reason: string) => "子页列表" + reasonText(reason);
