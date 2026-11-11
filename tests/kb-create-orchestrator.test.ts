@@ -1202,6 +1202,22 @@ test("report counts only distinct omissions of this import's document versions",
   expect(f.service.get(f.accountId, second)).toMatchObject({ state: "succeeded", report: { included: 1, omitted: [{ path: "new.md", reason: "unreadable" }] } });
 });
 
+test("conversion failures remain distinct omissions while the rest of a batch publishes", async () => {
+  const f = make({ manual: true });
+  const { orchestrator } = f.service.internals;
+  f.fake.state.candidateOmissions = docs => docs.filter(doc => doc.archive_path !== "included.md").map(doc => ({
+    document_id: doc.document_id, version_id: doc.version_id, filename: doc.filename,
+    reason: doc.archive_path === "slow.md" ? "conversion timed out" : "Insufficient text (92 chars), likely scanned PDF",
+  }));
+  const job = f.uploadJob([{ relPath: "slow.md", data: 10 }, { relPath: "scan.md", data: 10 }, { relPath: "included.md", data: 10 }]);
+  f.service.startJob(f.accountId, job);
+  await orchestrator.run(job, new AbortController().signal);
+  expect(f.service.get(f.accountId, job)).toMatchObject({ state: "succeeded", report: { included: 1, omitted: [
+    { path: "scan.md", reason: "scanned_pdf" },
+    { path: "slow.md", reason: "conversion_timeout" },
+  ] } });
+});
+
 test("candidate omissions use the uploaded path when packing renamed it", async () => {
   const f = make({ manual: true });
   const { orchestrator } = f.service.internals;
