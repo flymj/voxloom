@@ -27,6 +27,7 @@ import { z } from "zod";
 import { handleOpsAdminRequest, isOpsAdminPath } from "./ops-admin-api.ts";
 import MarkdownIt from "markdown-it";
 import { reportSigningKey, verifyArtifactSignature, verifyReportSignature } from "./report-link.ts";
+import { publishConsoleOrigin, removeConsoleOrigin } from "./console-origin.ts";
 import { RunLogStore } from "../runtime/run-log-store.ts";
 import { OpsRuntimeServices } from "../ops/runtime-services.ts";
 import { OpsTaskWorker } from "../ops/task-worker.ts";
@@ -857,6 +858,7 @@ export async function startAdminConsole(options: {
   let closed = false;
   let stopPromise: Promise<void> | null = null;
   let origin = "";
+  let originPublished = false;
   let reconcileTimer: ReturnType<typeof setInterval> | null = null;
   let pumpTimer: ReturnType<typeof setInterval> | null = null;
   let pumpPending: Promise<void> | null = null;
@@ -1462,6 +1464,11 @@ export async function startAdminConsole(options: {
     });
     stopServer = async () => { await server.stop(true); };
     origin = publicOrigin ?? `http://${hostname.includes(":") ? `[${hostname}]` : hostname}:${server.port}`;
+    // Only a public origin is useful to other processes; a loopback console would publish dead links for phones.
+    if (publicOrigin !== null && !accountContext.worker) {
+      publishConsoleOrigin(options.paths.root, origin, process.pid);
+      originPublished = true;
+    }
     if (!accountContext.worker) {
       accountContext.auth = new AccountHttp(registry.accounts(), origin, {
         resolveAgent: (userId, ref) => agentResolver?.get(userId, ref) ?? null,
@@ -1799,6 +1806,7 @@ export async function startAdminConsole(options: {
         await closeRuntime();
         workspaces.close();
         registry.close();
+        if (originPublished) removeConsoleOrigin(options.paths.root);
         if (twinStopError) throw twinStopError;
         })();
       },
@@ -1826,6 +1834,7 @@ export async function startAdminConsole(options: {
     await closeRuntime();
     workspaces.close();
     registry.close();
+    if (originPublished) removeConsoleOrigin(options.paths.root);
     throw error;
   }
 }

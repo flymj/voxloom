@@ -3,6 +3,8 @@ import { mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as app from "../src/app.ts";
+import { trustedConsoleOrigin } from "../src/admin/console-origin.ts";
+import { reportSigningKey, verifyReportSignature } from "../src/admin/report-link.ts";
 import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
 import { RunEventLog } from "../src/accounts/personal-tools/run-events/log-store.ts";
 import { PrivateTaskSendRejected } from "../src/dispatch/private-task-delivery.ts";
@@ -123,9 +125,14 @@ test.each([undefined, "https://console.example/personal"])("production full grou
     expect(contents[0]).not.toContain("/#tasks/");
     expect(contents[0]).toContain("Console「我的任务」");
   }
-  expect(contents[0]).toContain("L".repeat(4000) + "RESULT-TAIL");
+  if (consoleUrl) {
+    const card = contents[0] ?? "";
+    const key = card.match(new RegExp(`${consoleUrl}/reports/${TASK}\\?key=([0-9a-f]{32})`))?.[1];
+    if (key === undefined) throw new Error("missing signed report link");
+    expect(verifyReportSignature(reportSigningKey(dir), TASK, key)).toBe(true);
+    expect(card).toContain("全文 4011 字");
+  } else expect(contents[0]).toContain("L".repeat(4000) + "RESULT-TAIL");
   expect(contents[0]).not.toContain(`#tasks/${intakeId}`);
-  expect(contents[0]).toContain("RESULT-TAIL");
 });
 
 
@@ -161,9 +168,9 @@ test.each(["clean_shared", "private_shared", "missing_bound", "legacy"] as const
 });
 
 test('task-page origin accepts only a trusted http origin without credentials or a path', () => {
-  expect(app.trustedConsoleOrigin('http://30.21.200.104:47821')).toBe('http://30.21.200.104:47821');
-  expect(app.trustedConsoleOrigin('https://console.example/')).toBe('https://console.example');
-  expect(app.trustedConsoleOrigin(undefined)).toBeUndefined();
+  expect(trustedConsoleOrigin('http://30.21.200.104:47821')).toBe('http://30.21.200.104:47821');
+  expect(trustedConsoleOrigin('https://console.example/')).toBe('https://console.example');
+  expect(trustedConsoleOrigin(undefined)).toBeUndefined();
   for (const value of ['https://user:password@console.example', 'https://console.example/leak', 'https://console.example/?token=secret', 'javascript:alert(1)'])
-    expect(() => app.trustedConsoleOrigin(value)).toThrow('console_origin_invalid');
+    expect(() => trustedConsoleOrigin(value)).toThrow('console_origin_invalid');
 });
