@@ -93,6 +93,16 @@ export function parseAgentKnowledgePatch(value: unknown, agent: { agentId: strin
 }
 export interface Conversation { provider: string; connectionId: string; conversationId: string; displayName: string; conversationKind?: string; firstSeenAt?: number; lastSeenAt?: number }
 export interface InstallationMutationExpectation { installationId?: string; revision?: number; connectionId: string; conversationId: string; fields: Record<string, unknown> }
+/** API schemas may reorder object fields; array order and every value remain significant. */
+function sameReceiptValue(actual: unknown, expected: unknown): boolean {
+  if (actual === expected) return true;
+  if (actual === null || expected === null || typeof actual !== "object" || typeof expected !== "object") return false;
+  if (Array.isArray(actual) || Array.isArray(expected)) return Array.isArray(actual) && Array.isArray(expected)
+    && actual.length === expected.length && actual.every((value, index) => sameReceiptValue(value, expected[index]));
+  const a = actual as Record<string, unknown>, b = expected as Record<string, unknown>;
+  return Object.keys(a).length === Object.keys(b).length
+    && Object.keys(b).every(key => Object.hasOwn(a, key) && sameReceiptValue(a[key], b[key]));
+}
 export function parseInstallationMutation(value: unknown, expected: InstallationMutationExpectation): Installation {
   const v = value as Record<string, unknown>;
   const text = (value: unknown) => typeof value === "string" && value.trim().length > 0;
@@ -105,7 +115,7 @@ export function parseInstallationMutation(value: unknown, expected: Installation
     (v.agentRevisionPolicy === "pinned" ? !integer(v.pinnedAgentRevision, 1) : v.pinnedAgentRevision !== null) ||
     !(v.dreamTimeOverride === null || (typeof v.dreamTimeOverride === "string" && /^(none|([01]\d|2[0-3]):[0-5]\d)$/.test(v.dreamTimeOverride)))) throw new Error("安装操作回执不完整或不匹配；请重新读取核对。");
   for (const [key, wanted] of Object.entries(expected.fields)) {
-    if (JSON.stringify(v[key]) !== JSON.stringify(wanted)) throw new Error("安装操作未得到匹配的状态确认；请重新读取核对。");
+    if (!sameReceiptValue(v[key], wanted)) throw new Error("安装操作未得到匹配的状态确认；请重新读取核对。");
   }
   return value as Installation;
 }
