@@ -16,6 +16,10 @@
 | `src/components/elevated.ts` | `omb/components/elevated.ts` | none (attribution line added) |
 | `src/components/menu-recipe.ts` | `omb/components/menu-recipe.ts` | none (attribution line added) |
 | `src/styles.css` | `client/app.css` | see below |
+| `src/hooks/use-popover-dismiss.ts` | `omb/hooks/use-popover-dismiss.ts` | removed the `[data-tour-card]` exemption (no tours) |
+| `src/hooks/use-modal-dialog.ts` | `omb/hooks/use-modal-dialog.ts` | none (attribution line added) |
+| `src/components/MenuMotion.tsx` | `omb/components/MenuMotion.tsx` | none (attribution line added) |
+| `src/components/Avatar.tsx` (`InitialsAvatar` only) | `omb/components/InitialsAvatar.tsx` | dropped the picture branch (`avatarUrl`, load-failure fallback) and everything else in the file (mascot, Cursor, Carved avatars); added a `style` prop and `aria-hidden` |
 
 ## `src/styles.css` -> `app.css`
 
@@ -42,6 +46,8 @@ Taken:
 - 2796-2988 filled accent/danger/success ink, and the Daylight / Pop `@scope` blocks (their `.glass-*` rules are dropped)
 - 3134-3168 disabled filled buttons, pointer cursor base rule (without the `omb-citation-source` highlight)
 - 3170-3345 wide-gamut (P3) skin values, `.menu-surface`, menu radius/shadow tokens, phone token overrides
+
+Used as visual and behavioural reference only, nothing copied (new code in `shell/`, `rail/`, `conversation/` reuses the Tailwind class recipes and the row anatomy; no further `styles.css` range was taken for the rail or the sign-in card): `components/Sidebar.tsx`, `SidebarThreadRow.tsx`, `SidebarPopoverMenu.tsx`, `SidebarProfileMenu.tsx`, `LoginForm.tsx`, `pair/BrowserSignInPage.tsx`, `App.tsx` (shell layout), and the chat-list / sidebar / rail sections of `styles.css`.
 
 Not taken (later slices copy what they need; these ranges are what remains):
 

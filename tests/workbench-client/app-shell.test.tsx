@@ -5,7 +5,7 @@ import type { Root } from "react-dom/client";
 import { click, createWorkbenchDom, type WorkbenchDom } from "../helpers/workbench-dom.ts";
 
 const SKIN_KEY = "voxloom.workbench.skin";
-const GLOBALS = ["window", "document", "navigator", "localStorage", "matchMedia", "HTMLElement", "Node", "Element", "Event", "MouseEvent", "KeyboardEvent", "IS_REACT_ACT_ENVIRONMENT"] as const;
+const GLOBALS = ["history", "location", "getComputedStyle", "HTMLInputElement", "HTMLFormElement", "FormData", "InputEvent", "FocusEvent", "CompositionEvent", "MutationObserver", "window", "document", "navigator", "localStorage", "matchMedia", "HTMLElement", "Node", "Element", "Event", "MouseEvent", "KeyboardEvent", "IS_REACT_ACT_ENVIRONMENT"] as const;
 
 let dom: WorkbenchDom;
 const saved = new Map<string, PropertyDescriptor | undefined>();
@@ -19,6 +19,16 @@ beforeAll(() => {
     navigator: dom.window.navigator,
     localStorage: dom.window.localStorage,
     matchMedia: dom.window.matchMedia.bind(dom.window),
+    history: dom.window.history,
+    location: dom.window.location,
+    getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
+    HTMLInputElement: window["HTMLInputElement"],
+    HTMLFormElement: window["HTMLFormElement"],
+    FormData: window["FormData"],
+    InputEvent: window["InputEvent"],
+    FocusEvent: window["FocusEvent"],
+    CompositionEvent: window["CompositionEvent"],
+    MutationObserver: window["MutationObserver"],
     HTMLElement: window["HTMLElement"],
     Node: window["Node"],
     Element: window["Element"],
@@ -55,26 +65,30 @@ afterEach(() => {
 async function mountApp(): Promise<void> {
   const { createRoot } = await import("react-dom/client");
   const { App } = await import("../../src/channels/workbench/client/shell/App.tsx");
+  const { createWorkbenchRuntime } = await import("../../src/channels/workbench/client/state/StoreProvider.tsx");
+  const { createWorkbenchStore } = await import("../../src/channels/workbench/client/state/store.ts");
+  const runtime = createWorkbenchRuntime(createWorkbenchStore(), { fetch: (async () => Response.json({ connectionId: "c", user: { userId: "u", username: "u", displayName: "U", enabled: true }, operator: false, agents: [], teams: [] })) as unknown as typeof fetch });
   const host = dom.document.createElement("div");
   host.id = "root";
   dom.document.body.append(host);
   root = createRoot(host as unknown as HTMLElement);
-  act(() => root!.render(<App />));
+  await act(async () => { root!.render(<App runtime={runtime} />); await new Promise((resolve) => setTimeout(resolve, 0)); });
 }
 
 describe("workbench client shell", () => {
-  test("renders the product title and both panes", async () => {
+  test("renders both panes with the conversation title as the page heading", async () => {
     const { setLocale } = await import("../../src/channels/workbench/client/omb/lib/i18n.ts");
     setLocale("zh-CN");
     await mountApp();
-    expect(dom.document.querySelector("h1")?.textContent).toBe("VoxLoom Workbench");
-    expect(dom.document.querySelector("nav")?.getAttribute("aria-label")).toBe("会话");
-    expect(dom.document.querySelector("main")).not.toBeNull();
+    expect(dom.document.querySelector("h1")?.textContent).toBe("选择一个 Agent");
+    expect(dom.document.querySelector("aside")?.getAttribute("aria-label")).toBe("会话列表");
+    expect(dom.document.querySelector("main")?.getAttribute("aria-label")).toBe("对话");
     expect(dom.document.querySelector("svg")).not.toBeNull();
   });
 
   test("the skin picker paints and persists the chosen skin", async () => {
     await mountApp();
+    act(() => click(dom, dom.document.querySelector('button[aria-label="帐号菜单"]')!));
     const option = (id: string) => dom.document.querySelector(`[data-skin-option="${id}"]`)!;
     act(() => click(dom, option("daylight")));
     expect(dom.document.documentElement.dataset["skin"]).toBe("daylight");

@@ -1,0 +1,177 @@
+import { t } from "@/lib/i18n";
+import { isAbortError, staleSessionError, type WorkbenchApi, WorkbenchApiError } from "../transport/api.ts";
+import type { AuthRequestBody, OpenedThread, SessionResponse } from "../transport/types.ts";
+import { type AuthScreen, type Dispatch, type WorkbenchState } from "./store.ts";
+import { clearStoredToken, readStoredToken, writeRailCollapsed, writeStoredToken } from "./storage.ts";
+
+export interface ActionContext {
+  dispatch: Dispatch;
+  getState: () => WorkbenchState;
+  api: WorkbenchApi;
+}
+
+interface ImeBridge {
+  start(api: WorkbenchApi["call"]): Promise<unknown>;
+}
+
+/** Throws the abort error a request raises when the session changed after it started. */
+export function guard({ getState }: Pick<ActionContext, "getState">, generation: number): void {
+  if (getState().generation !== generation) throw staleSessionError();
+}
+
+export function reportError({ dispatch }: Pick<ActionContext, "dispatch">, error: unknown): void {
+  if (isAbortError(error) || (error instanceof WorkbenchApiError && error.status === 401)) return;
+  const message = error instanceof Error && error.message ? error.message : t("wb.err.requestRetry");
+  dispatch({ type: "toast/show", text: message });
+}
+
+function startIme(api: WorkbenchApi): void {
+  const bridge = (globalThis as { voxloomWorkbenchIme?: ImeBridge }).voxloomWorkbenchIme;
+  if (bridge) void Promise.resolve(bridge.start(api.call)).catch(() => {});
+}
+
+export function captureTokenFromUrl(): string {
+  const hash = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+  const token = hash.get("token");
+  if (!token) return "";
+  history.replaceState(null, "", window.location.pathname + window.location.search);
+  return token;
+}
+
+export async function boot(context: ActionContext, autoOpen = true): Promise<void> {
+  const { dispatch, getState, api } = context;
+  const generation = getState().generation;
+  const session = await api.request<SessionResponse>("/session");
+  guard(context, generation);
+  dispatch({ type: "session/loaded", session });
+  startIme(api);
+  const agents = getState().session?.agents ?? [];
+  const only = agents[0];
+  if (autoOpen && agents.length === 1 && only) await openAgent(context, only.agentId, null);
+}
+
+export async function openAgent(context: ActionContext, agentId: string, teamId: string | null): Promise<void> {
+  const { dispatch, getState, api } = context;
+  const generation = getState().generation;
+  dispatch({ type: "conversation/closed" });
+  const selection = getState().selection;
+  const thread = await api.request<OpenedThread>("/threads", { method: "POST", body: { agentId } });
+  guard(context, generation);
+  if (selection !== getState().selection) return;
+  dispatch({ type: "thread/opened", agentId, teamId, thread });
+}
+
+export async function restoreSession(context: ActionContext): Promise<void> {
+  const { dispatch, getState } = context;
+  const fromHash = captureTokenFromUrl();
+  const screen: AuthScreen = fromHash ? "operator" : "login";
+  dispatch({ type: "session/cleared", screen });
+  dispatch({ type: "auth/screen", screen, draftToken: screen === "operator" ? readStoredToken() : "" });
+  dispatch({ type: "auth/attempt", mode: fromHash ? "operator" : "account", token: fromHash, restoring: true });
+  const generation = getState().generation;
+  try {
+    await boot(context);
+    guard(context, generation);
+    if (fromHash) writeStoredToken(fromHash);
+  } catch (error) {
+    const stale = getState().generation !== generation;
+    if (error instanceof WorkbenchApiError && error.status === 401 && !fromHash && getState().generation === generation + 1 && !getState().auth.user) {
+      dispatch({ type: "auth/failed" });
+    } else if (!stale && !isAbortError(error) && !(error instanceof WorkbenchApiError && error.status === 401)) {
+      dispatch({ type: "auth/failed", error: (error as Error).message || t("wb.auth.enterFailed") });
+    }
+  } finally {
+    if (getState().generation === generation) dispatch({ type: "auth/settled" });
+  }
+}
+
+export function setAuthScreen({ dispatch }: Pick<ActionContext, "dispatch">, screen: AuthScreen): void {
+  dispatch({ type: "auth/screen", screen, draftToken: screen === "operator" ? readStoredToken() : "" });
+}
+
+export interface LoginValues {
+  username: string;
+  password: string;
+  displayName: string;
+  token: string;
+}
+
+export function authenticationBody(values: LoginValues, screen: AuthScreen): AuthRequestBody {
+  const body: AuthRequestBody = { username: values.username.trim(), password: values.password };
+  if (screen === "register") {
+    const displayName = values.displayName.trim();
+    if (displayName) body.displayName = displayName;
+  }
+  return body;
+}
+
+export async function submitLogin(context: ActionContext, values: LoginValues): Promise<void> {
+  const { dispatch, getState, api } = context;
+  const state = getState();
+  if (state.auth.busy) return;
+  const screen = state.auth.screen;
+  const token = values.token.trim();
+  const body = authenticationBody(values, screen);
+  if (screen === "register" && body.password.length < 10) {
+    dispatch({ type: "auth/failed", error: t("wb.auth.passwordShort") });
+    return;
+  }
+  dispatch({ type: "session/cleared" });
+  const generation = getState().generation;
+  dispatch({ type: "auth/attempt", mode: screen === "operator" ? "operator" : "account", token: screen === "operator" ? token : "", restoring: false });
+  try {
+    if (screen !== "operator") {
+      await api.request(`/api/auth/v1/${screen === "register" ? "register" : "login"}`, { method: "POST", body });
+      guard(context, generation);
+    }
+    await boot(context);
+    guard(context, generation);
+    if (screen === "operator") writeStoredToken(token);
+  } catch (error) {
+    if (getState().generation === generation && !isAbortError(error) && !(error instanceof WorkbenchApiError && error.status === 401)) {
+      dispatch({ type: "auth/failed", error: (error as Error).message || t("wb.auth.enterFailed") });
+    }
+  } finally {
+    if (getState().generation === generation) dispatch({ type: "auth/settled" });
+  }
+}
+
+export async function logout(context: ActionContext): Promise<void> {
+  const { dispatch, getState, api } = context;
+  const accountId = getState().auth.user?.userId;
+  clearStoredToken();
+  dispatch({ type: "session/cleared", screen: "login" });
+  const generation = getState().generation;
+  dispatch({ type: "auth/attempt", mode: "account", token: "", restoring: false });
+  try {
+    await api.request("/api/auth/v1/logout", { method: "POST", body: {}, ...(accountId === undefined ? {} : { accountId }) });
+    guard(context, generation);
+  } catch (error) {
+    if (getState().generation === generation && !isAbortError(error)) dispatch({ type: "auth/failed", error: t("wb.auth.logoutUnconfirmed") });
+  } finally {
+    if (getState().generation === generation) dispatch({ type: "auth/settled" });
+  }
+}
+
+/** The host callbacks of the transport: a 401 or a changed account ends the session. */
+export function sessionEnded(context: Pick<ActionContext, "dispatch">, mode: "account" | "operator", message: string): void {
+  if (mode === "operator") clearStoredToken();
+  context.dispatch({ type: "session/cleared", error: message });
+}
+
+export function setFilter({ dispatch }: Pick<ActionContext, "dispatch">, filter: string): void {
+  dispatch({ type: "rail/filter", filter });
+}
+
+export function toggleRail({ dispatch, getState }: Pick<ActionContext, "dispatch" | "getState">, kind: "sections" | "teams", id: string): void {
+  dispatch({ type: "rail/toggle", kind, id });
+  writeRailCollapsed(getState().rail.collapsed);
+}
+
+export function setDrawer({ dispatch }: Pick<ActionContext, "dispatch">, open: boolean): void {
+  dispatch({ type: "rail/drawer", open });
+}
+
+export function openRoomEditor({ dispatch }: Pick<ActionContext, "dispatch">): void {
+  dispatch({ type: "roomEditor/open" });
+}
