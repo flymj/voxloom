@@ -6,7 +6,7 @@ import { MentionTextarea } from "@/components/MentionTextarea";
 import { cn } from "@/lib/cn";
 import { t } from "@/lib/i18n";
 import { sendMessage, setDraft } from "../state/actions.ts";
-import { roomMentionNames } from "../state/selectors.ts";
+import { roomMentionRows } from "../state/cards.ts";
 import { useStore } from "../state/StoreProvider.tsx";
 import { activeAgent, activeConversation, activeTeam } from "../state/store.ts";
 import { composerPlaceholder, withMention } from "./composer-text.ts";
@@ -27,13 +27,13 @@ export function Composer({ textareaRef }: { textareaRef?: RefObject<HTMLTextArea
   const conversationId = open ? agent.conversationId : "";
   const text = open ? state.drafts[conversationId] ?? "" : "";
   const submitting = conversation?.submitting ?? false;
-  const names = useMemo(() => (agent ? roomMentionNames(agent) : []), [agent]);
-  const peers = useMemo(() => names.map((name) => ({ name })), [names]);
+  const rows = useMemo(() => (agent ? roomMentionRows(agent) : []), [agent]);
+  const peers = useMemo(() => rows.map((row) => ({ name: row.name })), [rows]);
   const [caret, setCaret] = useState(0);
   const ownRef = useRef<HTMLTextAreaElement>(null);
   const inputRef = textareaRef ?? ownRef;
   const pendingCaret = useRef<number | null>(null);
-  const picker = useMentionPicker(text, caret, names);
+  const picker = useMentionPicker(text, caret, rows);
   useEffect(() => trackComposition(), []);
 
   // A programmatic edit (a chip, a picked mention) puts the caret after what it added.
@@ -96,7 +96,7 @@ export function Composer({ textareaRef }: { textareaRef?: RefObject<HTMLTextArea
   return (
     <div data-composer-area="" className="shrink-0 px-5 pb-1 pt-1">
       <div className="chat-column">
-        <MentionChips names={names} disabled={!open} onPick={pickChip} />
+        <MentionChips rows={rows} disabled={!open} onPick={pickChip} />
         <form data-web-ime-anchor="" onSubmit={submit} className="relative">
           <MentionMenu
             listRef={picker.listRef}

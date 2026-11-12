@@ -5,9 +5,10 @@ import { BUTTON, BUTTON_PRIMARY, FIELD, Field, Hint, Section } from "@/component
 import { t } from "@/lib/i18n";
 import { enterIsComposing } from "../composer/ime-guard.ts";
 import { isAbortError } from "../transport/api.ts";
-import type { RoomOptions } from "../transport/types.ts";
+import type { RoomOptions, SessionRoom } from "../transport/types.ts";
 import { reportError } from "../state/actions.ts";
-import { loadRoomEditor, saveRoom, showRoom, type EditableRoom, type NewRoom } from "../state/panel-actions.ts";
+import { cardCaption, roomAgents } from "../state/cards.ts";
+import { loadRoomEditor, saveDefaultAgent, saveRoom, showRoom, type EditableRoom, type NewRoom } from "../state/panel-actions.ts";
 import { useStore } from "../state/StoreProvider.tsx";
 
 export const ROOM_TITLE_MAX = 120;
@@ -23,17 +24,21 @@ export interface RoomDialogProps {
   /** The signed-in account: always a member of a room it creates, never removable. */
   me: string;
   onSave: (input: NewRoom) => Promise<void>;
+  /** Sets or clears the room's default addressee (a change takes effect at once, apart from the roster form). */
+  onDefault?: (agentRef: { ownerAccountId: string; agentId: string } | null) => Promise<SessionRoom>;
   onClose: () => void;
 }
 
 /** Create a discussion in one of the account's groups, or change who is in one the account manages. */
-export function RoomDialog({ options, room, me, onSave, onClose }: RoomDialogProps) {
+export function RoomDialog({ options, room, me, onSave, onDefault, onClose }: RoomDialogProps) {
   const editable = room === null || room.canManage;
   const [title, setTitle] = useState(room?.displayName ?? "");
   const [groupId, setGroupId] = useState(room?.groupId ?? options.groups[0]?.groupId ?? "");
   const [members, setMembers] = useState<ReadonlySet<string>>(() => new Set(room?.memberIds ?? []));
   const [agents, setAgents] = useState<ReadonlySet<string>>(() => new Set((room?.agentRefs ?? []).map(agentKey)));
   const [saving, setSaving] = useState(false);
+  const [answerer, setAnswerer] = useState(room?.defaultAgentRef ?? null);
+  const [answererBusy, setAnswererBusy] = useState(false);
   const [error, setError] = useState(options.groups.length ? "" : t("wb.room.noGroups"));
   const group = options.groups.find((item) => item.groupId === groupId);
   const withMe = new Set(members).add(me);
@@ -57,6 +62,22 @@ export function RoomDialog({ options, room, me, onSave, onClose }: RoomDialogPro
       if (isAbortError(cause)) return;
       setError(cause instanceof Error && cause.message ? cause.message : t("wb.room.saveFailed"));
       setSaving(false);
+    }
+  };
+  const candidates = room === null ? [] : roomAgents({ members: room.members ?? [] });
+  const chosen = candidates.find((member) => answerer !== null && member.ownerAccountId === answerer.ownerAccountId && member.agentId === answerer.agentId);
+  const changeAnswerer = async (id: string) => {
+    if (!onDefault || answererBusy) return;
+    const member = candidates.find((item) => item.id === id);
+    setAnswererBusy(true);
+    setError("");
+    try {
+      const updated = await onDefault(member === undefined ? null : { ownerAccountId: member.ownerAccountId!, agentId: member.agentId! });
+      setAnswerer(updated.defaultAgentRef ?? null);
+    } catch (cause) {
+      if (!isAbortError(cause)) setError(t("wb.room.defaultFailed"));
+    } finally {
+      setAnswererBusy(false);
     }
   };
   const membersFull = withMe.size >= ROOM_MEMBERS_MAX;
@@ -128,6 +149,7 @@ export function RoomDialog({ options, room, me, onSave, onClose }: RoomDialogPro
               <CheckRow
                 key={agentKey(agent)}
                 label={`${agent.name} · ${agent.ownerDisplayName}`}
+                {...(cardCaption(agent.card, 3) ? { caption: cardCaption(agent.card, 3) } : {})}
                 checked={agents.has(agentKey(agent))}
                 disabled={!editable || (agentsFull && !agents.has(agentKey(agent)))}
                 onToggle={() => setAgents((set) => pick(set, agentKey(agent)))}
@@ -136,6 +158,22 @@ export function RoomDialog({ options, room, me, onSave, onClose }: RoomDialogPro
           </CheckList>
           {agentsFull && <Hint>{t("wb.room.limitAgents", { count: ROOM_AGENTS_MAX })}</Hint>}
         </Section>
+        {room !== null && (
+          <Section label={t("wb.room.defaultAgent")}>
+            <select
+              aria-label={t("wb.room.defaultAgent")}
+              data-room-default=""
+              disabled={!room.canManage || answererBusy}
+              value={chosen?.id ?? ""}
+              onChange={(event) => { changeAnswerer(event.target.value).catch(() => {}); }}
+              className={FIELD}
+            >
+              <option value="">{t("wb.room.defaultNone")}</option>
+              {candidates.map((member) => <option key={member.id} value={member.id}>{member.displayName}</option>)}
+            </select>
+            <Hint>{t("wb.room.defaultHint")}</Hint>
+          </Section>
+        )}
         <Hint tone="danger" live>{error}</Hint>
       </div>
     </Dialog>
@@ -168,5 +206,6 @@ export function RoomDialogHost({ room, onClose }: { room: { roomId: string } | n
     onClose();
     showRoom(context, agentId).catch((error: unknown) => reportError(context, error));
   };
-  return <RoomDialog options={loaded.options} room={loaded.room} me={state.auth.user.userId} onSave={save} onClose={onClose} />;
+  const setDefault = (agentRef: { ownerAccountId: string; agentId: string } | null) => saveDefaultAgent(context, loaded.room!.roomId, agentRef);
+  return <RoomDialog options={loaded.options} room={loaded.room} me={state.auth.user.userId} onSave={save} {...(loaded.room === null ? {} : { onDefault: setDefault })} onClose={onClose} />;
 }

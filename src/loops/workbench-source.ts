@@ -8,7 +8,7 @@ import type { SubmitIntakeInput } from '../accounts/personal-tools/channel-ledge
 import { PLATFORM_OWNER_ACCOUNT_ID } from '../accounts/personal-tools/channel-ledger.ts';
 import { loadTenantAgentDefinition } from '../accounts/personal-tools/agent-run.ts';
 import { loopConversationKey } from './channel-steering.ts';
-import type { LoopCommand } from './workbench-transport.ts';
+import type { LoopOnlyCommand as LoopCommand } from './workbench-transport.ts';
 import { AccountHttpError } from '../accounts/http.ts';
 
 /** Re-resolves tenant installation and live share; no caller-selected owner is trusted. */

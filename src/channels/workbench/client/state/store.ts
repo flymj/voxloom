@@ -5,6 +5,7 @@ import type {
   OpenedThread,
   SessionAgent,
   SessionResponse,
+  SessionRoom,
   SessionUser,
   TaskMode,
   WorkbenchSessionTeam,
@@ -98,6 +99,7 @@ export type Action =
   | { type: "toast/dismiss"; id: number }
   | { type: "roomEditor/open" }
   | { type: "roomEditor/close" }
+  | { type: "room/updated"; room: SessionRoom }
   | { type: "taskMode/set"; conversationId: string; taskMode: TaskMode; installationRevision: number };
 
 export function initialState(): WorkbenchState {
@@ -148,6 +150,8 @@ function agentOpened(agent: SessionAgent, thread: OpenedThread): SessionAgent {
     ...(thread.memberIds ? { memberIds: thread.memberIds } : {}),
     ...(thread.agentRefs ? { agentRefs: thread.agentRefs } : {}),
     ...(typeof thread.canManage === "boolean" ? { canManage: thread.canManage } : {}),
+    ...(thread.cards ? { cards: thread.cards } : {}),
+    ...(thread.defaultAgentRef !== undefined ? { defaultAgentRef: thread.defaultAgentRef } : {}),
   } as SessionAgent;
 }
 
@@ -249,7 +253,11 @@ export function reducer(state: WorkbenchState, action: Action): WorkbenchState {
       return withSession(next, (session) => ({
         ...session,
         agents: session.agents.map((agent) => agent.isRoom && agent.conversationId === action.conversationId
-          ? { ...agent, members: payload.members!, memberIds: payload.memberIds || [], agentRefs: payload.agentRefs || [], canManage: Boolean(payload.canManage) }
+          ? {
+            ...agent, members: payload.members!, memberIds: payload.memberIds || [], agentRefs: payload.agentRefs || [], canManage: Boolean(payload.canManage),
+            ...(payload.cards ? { cards: payload.cards } : {}),
+            ...(payload.defaultAgentRef !== undefined ? { defaultAgentRef: payload.defaultAgentRef } : {}),
+          }
           : agent),
       }));
     }
@@ -300,6 +308,13 @@ export function reducer(state: WorkbenchState, action: Action): WorkbenchState {
       return state.roomEditorOpen ? state : { ...state, roomEditorOpen: true };
     case "roomEditor/close":
       return state.roomEditorOpen ? { ...state, roomEditorOpen: false } : state;
+    case "room/updated":
+      return withSession(state, (session) => ({
+        ...session,
+        agents: session.agents.map((agent) => (agent.agentId === action.room.agentId && agent.isRoom
+          ? { ...agent, ...action.room, lastMessage: agent.lastMessage, conversationId: agent.conversationId }
+          : agent)),
+      }));
     case "taskMode/set": {
       const { taskMode, installationRevision } = action;
       const next = withConversation(state, action.conversationId, (conversation) => ({ ...conversation, taskMode, installationRevision }));

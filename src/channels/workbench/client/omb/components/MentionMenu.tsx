@@ -8,6 +8,7 @@ import type { MenuMotion } from "./MenuMotion";
 export interface MentionChoice {
   id: string;
   name: string;
+  caption?: string;
 }
 
 /** The @ list above the composer. The host owns the rows, the highlighted one and the labels. */
@@ -42,6 +43,7 @@ export function MentionMenu({ listRef, motion, choices, highlight, ariaLabel, ki
           selected={i === highlight}
           icon={<InitialsAvatar initials={Array.from(choice.name)[0] ?? "@"} size={24} />}
           name={choice.name}
+          {...(choice.caption ? { caption: choice.caption } : {})}
           kind={kindLabel}
         />
       ))}

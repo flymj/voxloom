@@ -1,10 +1,11 @@
-import { Ellipsis, Repeat2, Share2, Users } from "lucide-react";
+import { Ellipsis, Handshake, Repeat2, Share2, Users } from "lucide-react";
 import { useRef, useState } from "react";
 import { PopoverMenu, type MenuEntry } from "@/components/PopoverMenu";
 import { cn } from "@/lib/cn";
 import { t } from "@/lib/i18n";
 import { useStore } from "../state/StoreProvider.tsx";
 import { activeAgent } from "../state/store.ts";
+import type { Activity } from "./use-activity.ts";
 import type { Loops } from "./use-loops.ts";
 import { RoomDialogHost } from "./RoomDialog.tsx";
 import { ShareDialogHost } from "./ShareDialog.tsx";
@@ -50,13 +51,16 @@ export interface HeaderActionsProps {
   loops: Loops;
   loopsOpen: boolean;
   onToggleLoops: () => void;
+  activity: Activity;
+  activityOpen: boolean;
+  onToggleActivity: () => void;
 }
 
 /**
- * The conversation's actions: private-task switch, continuous tasks, group sharing and the room roster. They sit in the
+ * The conversation's actions: private-task switch, continuous tasks, collaboration, group sharing and the room roster. They sit in the
  * header while they fit; the ones that do not fit move into a "more" menu, last first.
  */
-export function HeaderActions({ loops, loopsOpen, onToggleLoops }: HeaderActionsProps) {
+export function HeaderActions({ loops, loopsOpen, onToggleLoops, activity, activityOpen, onToggleActivity }: HeaderActionsProps) {
   const { state } = useStore();
   const agent = activeAgent(state);
   const [dialog, setDialog] = useState<"share" | "room" | null>(null);
@@ -72,6 +76,15 @@ export function HeaderActions({ loops, loopsOpen, onToggleLoops }: HeaderActions
       icon: <Repeat2 size={15} aria-hidden="true" />,
       expanded: loopsOpen,
       onSelect: onToggleLoops,
+    });
+  }
+  if (agent && !operator && activity.calls.length > 0) {
+    actions.push({
+      key: "activity",
+      label: t("wb.head.activityCount", { count: activity.calls.length }),
+      icon: <Handshake size={15} aria-hidden="true" />,
+      expanded: activityOpen,
+      onSelect: onToggleActivity,
     });
   }
   if (agent && !agent.shared && !operator && state.session?.sharingAvailable) {

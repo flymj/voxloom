@@ -9,8 +9,13 @@ const input = z.discriminatedUnion('action', [
   z.object({...common, action:z.literal('list')}).strict(),
   z.object({...common, action:z.literal('create'),goal:z.string().trim().min(1).max(8192),resources:z.array(z.string().min(1).max(2048)).max(32).optional()}).strict(),
   ...(['pause','resume','stop','wake'] as const).map(action=>z.object({...common,action:z.literal(action),loopId:field,expectedRevision:z.number().int().positive().safe()}).strict()),
+  z.object({...common, action:z.literal('activity')}).strict(),
+  z.object({...common, action:z.literal('activity_cancel'), callId:z.string().uuid()}).strict(),
+  z.object({...common, action:z.literal('records'), refs:z.array(z.object({ownerAccountId:z.string().uuid(),agentId:field}).strict()).max(128)}).strict(),
 ]);
 export type LoopCommand = z.infer<typeof input>;
+/** The commands of the loop panel; the others of the union (activity, records) are answered by the same consumer. */
+export type LoopOnlyCommand = Exclude<LoopCommand, {action:'activity'|'activity_cancel'|'records'}>;
 type Row = {id:string; body:string; expires:number; generation:number; state:string; reply:string|null};
 /** Root-to-root transport only; receiving root must revalidate every identity and source. */
 export class WorkbenchLoopTransport {

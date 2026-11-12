@@ -35,7 +35,8 @@ import { narrationFromTrace } from "../../presentation/run-narration.ts";
 import { renderSkillDraftOffer, SKILL_DRAFT_OFFER_MAX } from "../../memory/skill-candidates.ts";
 import { knowledgeSignalKind } from "../../knowledge/conversation-observer.ts";
 import { isKnowledgeQuestion } from "../../knowledge/intent.ts";
-import { agentOwnerRecord, type AgentOwnerRecord } from "./agent-record.ts";
+import { agentOwnerRecord, AgentRecordReader, type AgentOwnerRecord, type AgentRecord } from "./agent-record.ts";
+import { topLevelConversationCalls, type ActivityItem, type TaskSource } from "./conversation-activity.ts";
 import { OutcomeMemory } from "../../knowledge/outcome-memory.ts";
 import { RunOutcomeCollector } from "../../knowledge/outcome-observer.ts";
 import type { WorkspaceStore } from "../../workspaces/workspace-store.ts";
@@ -4524,6 +4525,30 @@ export class PersonalToolsService implements PersonalHttpService {
       coordinator: { ref: { ...snapshot.coordinator.ref }, text: render("coordinator", snapshot.coordinator.ref) },
       members: snapshot.members.map(member => ({ ref: { ...member.ref }, role: member.role, text: render("member", member.ref) })),
     };
+  }
+
+  #recordReader: AgentRecordReader | null = null;
+  /** Observed delegation records of Agents (design 2026-11-12 §6) for the Workbench's cards; a store that cannot answer yields none. */
+  agentRecords(refs: ReadonlyArray<{ ownerAccountId: string; agentId: string }>): Array<AgentRecord | null> {
+    try { return (this.#recordReader ??= new AgentRecordReader(this.#store.collaboration())).recordsOf(refs); } catch { return refs.map(() => null); }
+  }
+
+  /**
+   * The helper calls the user's own Workbench tasks made: the newest `limit` top-level calls whose parent task came from a conversation
+   * `belongs` accepts, with the first request text each call carried. Only the user's own calls are read, whatever the conversation.
+   */
+  conversationCalls(userId: string, belongs: (source: TaskSource) => boolean, limit: number): ActivityItem[] {
+    if (this.#agentCalls === null || !this.#isUserEnabled(userId)) return [];
+    return topLevelConversationCalls(this.#store.collaboration(), userId, requestId => this.#store.readRequest(userId, requestId).source, belongs, limit);
+  }
+  /** Cancels one of the user's own calls when its parent task came from a conversation `belongs` accepts; null otherwise. */
+  async cancelConversationCall(userId: string, callId: string, belongs: (source: TaskSource) => boolean): Promise<ActivityItem | null> {
+    const calls = this.#agentCalls;
+    if (calls === null || !this.#isUserEnabled(userId)) return null;
+    const known = this.conversationCalls(userId, belongs, 200).find(item => item.call.callId === callId);
+    if (known === undefined) return null;
+    const settled = await calls.cancelOwned(userId, callId);
+    return settled === null ? null : { call: settled, brief: known.brief };
   }
 
   /** The delegation record page of an Agent for its owner; the caller has already established that `ownerId` owns it. */

@@ -6,9 +6,10 @@ import { NewMessagesDivider } from "@/components/NewMessagesDivider";
 import { TranscriptAnnouncer } from "@/components/TranscriptAnnouncer";
 import { useTranscriptViewport } from "@/hooks/use-transcript-viewport";
 import type { TranscriptSnapshot } from "@/lib/transcript-announcer";
-import type { SessionAgent, SessionUser } from "../transport/types.ts";
+import type { SessionAgent, SessionUser, WorkbenchActivityCall } from "../transport/types.ts";
 import { conversationBusy, type ConversationState } from "../state/store.ts";
 import { OPEN_WINDOW, transcriptRows, type TranscriptRow } from "../state/view-models.ts";
+import { ActivityRow } from "./rows/ActivityRow.tsx";
 import { ApprovalRow } from "./rows/ApprovalRow.tsx";
 import { DateRow } from "./rows/DateRow.tsx";
 import { MessageRow } from "./rows/MessageRow.tsx";
@@ -20,6 +21,7 @@ export interface TranscriptProps {
   conversationId: string;
   conversation: ConversationState;
   agent: SessionAgent;
+  activity?: readonly WorkbenchActivityCall[];
   user: SessionUser | null;
   empty: ReactNode;
   onDecide: (approvalId: string, decision: "approve" | "reject") => void;
@@ -53,10 +55,10 @@ function snapshotOf(conversation: ConversationState, agent: SessionAgent): Trans
   };
 }
 
-export function Transcript({ conversationId, conversation, agent, user, empty, onDecide, onRetry }: TranscriptProps) {
+export function Transcript({ conversationId, conversation, agent, activity, user, empty, onDecide, onRetry }: TranscriptProps) {
   // A long conversation paints its newest rows first; the rest is inserted above on the next frame.
   const [limit, setLimit] = useState(() => (conversation.messages.length > OPEN_WINDOW ? OPEN_WINDOW : 0));
-  const rows = useMemo(() => transcriptRows(conversation, { agent, user, limit }), [conversation, agent, user, limit]);
+  const rows = useMemo(() => transcriptRows(conversation, { agent, user, limit, ...(activity ? { activity } : {}) }), [conversation, agent, user, limit, activity]);
   const viewport = useTranscriptViewport({ viewKey: conversationId, pinOn: [rows] });
   const { following, followRef, holdForPrepend } = viewport;
   const [newBelow, setNewBelow] = useState(false);
@@ -125,6 +127,7 @@ function TranscriptItem({ row, divider, onDecide, onRetry }: { row: TranscriptRo
       case "message": return <MessageRow row={row} />;
       case "stream": return <StreamRow row={row} />;
       case "status": return <StatusRow row={row} />;
+      case "activity": return <ActivityRow row={row} />;
     }
   })();
   return divider ? <><NewMessagesDivider fading={false} />{body}</> : body;

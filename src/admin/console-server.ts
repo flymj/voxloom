@@ -1455,7 +1455,7 @@ export async function startAdminConsole(options: {
         questionActionConsumer.start();
         const loopSharing = new WorkbenchGroupSharing({registry, catalog:agentCatalog, ledger:()=>channelLedger, accountChoices:()=>[]});
         workbenchLoopTransport = new WorkbenchLoopTransport(personalRoot);
-        workbenchLoopConsumer = startWorkbenchLoopConsumer({transport:workbenchLoopTransport,ledger,coordinator,service:personalService,rooms:workbenchRooms,sharing:loopSharing,registry,paths:options.paths});
+        workbenchLoopConsumer = startWorkbenchLoopConsumer({transport:workbenchLoopTransport,ledger,coordinator,service:personalService,rooms:workbenchRooms,sharing:loopSharing,catalog:agentCatalog,registry,paths:options.paths});
         const loopService = personalService;
         const directLoop = (loop: import("../loops/store.ts").LoopRecord) => {
           const provider = (loop.source as { request?: { source?: { provider?: string } } } | null)?.request?.source?.provider;

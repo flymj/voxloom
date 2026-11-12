@@ -362,6 +362,11 @@ export class PersonalCollaborationStore {
     return this.#db.query<CallRow, [string, string]>("SELECT * FROM agent_calls WHERE user_id=? AND parent_request_id=? ORDER BY created_at,call_id")
       .all(userId, parentRequestId).map(callRecord);
   }
+  /** The calls a user's own top-level tasks made (depth 1), newest first. */
+  recentTopLevelCalls(userId: string, limit: number): AgentCallRecord[] {
+    return this.#db.query<CallRow, [string, number]>("SELECT * FROM agent_calls WHERE user_id=? AND depth=1 ORDER BY created_at DESC,call_id LIMIT ?")
+      .all(text(userId), Math.min(Math.max(int(limit, 1), 1), 500)).map(callRecord);
+  }
   findByChild(childRequestId: string): AgentCallRecord | null {
     const row = this.#db.query<CallRow, [string]>("SELECT * FROM agent_calls WHERE child_request_id=?").get(childRequestId);
     return row === null ? null : callRecord(row);

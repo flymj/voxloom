@@ -284,7 +284,7 @@ Decisions:
 | C3b conversation mode as a plain chat (decision 1) | done, 46e4eb21; follow-through (event union, client leftovers, `team.ts`, chips and `@` menu only in rooms, decision 4) finished with C6 |
 | Limit defaults and unrestricted new teams | done, 3be7e65c |
 | C6 Workbench room public turn-taking (decision 3) | implemented, uncommitted at the time of writing: relay in `rooms.ts`, caps in `src/chat/chain-limits.ts` shared with the Chat API relay, initiator is the human who started the chain |
-| C5 cards in rail/room/`@` menu, room default addressee | not started |
+| C5 cards in rail/room/`@` menu, room default addressee, activity | implemented, uncommitted at the time of writing: session cards (64 KiB budget), `GET /agents/:ref/card`, `GET /conversations/:cid/activity` + cancel (polled, no push event), room `default_agent_json` and `PUT /rooms/:id/default-agent`; remaining: a box run with a real lead making a call (the harness tests drive stored call rows, not a scripted model), push instead of polling if wanted |
 
 Defaults are budgets, not walls: the admin agentCallLimits default to the hard ceilings (12 child calls per task, depth 4), a stored admin value still wins, and the effective limit remains the minimum of ceiling, admin setting and team policy.
 

@@ -15,10 +15,10 @@ export function mentionQueryAt(text: string, caret: number): { start: number; qu
   return { start: at, query };
 }
 
-export function mentionChoicesForQuery<T extends { name: string }>(pool: readonly T[], query: string): T[] {
+export function mentionChoicesForQuery<T extends { name: string; match?: string }>(pool: readonly T[], query: string): T[] {
   const normalized = query.trim().toLowerCase();
   if (query.endsWith(" ") && pool.some((choice) => choice.name.toLowerCase() === normalized)) return [];
-  return pool.filter((choice) => !normalized || choice.name.toLowerCase().includes(normalized));
+  return pool.filter((choice) => !normalized || choice.name.toLowerCase().includes(normalized) || (choice.match ?? "").includes(normalized));
 }
 
 /** Where `@name` of a peer appears in the text; the longest name wins. */

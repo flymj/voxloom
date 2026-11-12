@@ -3,8 +3,10 @@ import type { ChatActor } from "../../../../chat/model.ts";
 import type { WorkbenchSessionTeam } from "../../adapter.ts";
 import type { WorkbenchLiveState, WorkbenchStoredMessage } from "../../model.ts";
 import type { WorkbenchWorkspaceView } from "../../workspace-view.ts";
+import type { WorkbenchActivity, WorkbenchActivityCall, WorkbenchCardCompact, WorkbenchCardFull, WorkbenchDefaultAgentRef, WorkbenchRoomCards } from "../../collaboration-wire.ts";
 
 export type { WorkbenchSessionTeam, WorkbenchStoredMessage, WorkbenchWorkspaceView };
+export type { WorkbenchActivity, WorkbenchActivityCall, WorkbenchCardCompact, WorkbenchCardFull, WorkbenchDefaultAgentRef, WorkbenchRoomCards };
 export type { WorkbenchSessionTeamMember } from "../../adapter.ts";
 
 export type SessionUser = AccountUser;
@@ -28,6 +30,7 @@ export interface SessionDirectAgent {
   installationRevision: number | null;
   lastMessage: RailLastMessage | null;
   workspace: WorkbenchWorkspaceView;
+  card?: WorkbenchCardCompact;
   shared?: undefined;
   isRoom?: undefined;
 }
@@ -48,6 +51,7 @@ export interface SessionSharedAgent {
   installationRevision: number;
   lastMessage: RailLastMessage | null;
   workspace: WorkbenchWorkspaceView;
+  card?: WorkbenchCardCompact;
 }
 
 /** WorkbenchRooms.entry: a discussion room. `ownerDisplayName` is the group name. */
@@ -64,6 +68,8 @@ export interface SessionRoom {
   agentRefs: AgentGrantRef[];
   members: ChatActor[];
   canManage: boolean;
+  cards?: WorkbenchRoomCards;
+  defaultAgentRef?: WorkbenchDefaultAgentRef;
   conversationId: string;
   installationId: string;
   taskMode: TaskMode;
@@ -109,6 +115,8 @@ export interface OpenedThread {
   memberIds?: string[];
   agentRefs?: AgentGrantRef[];
   canManage?: boolean;
+  cards?: WorkbenchRoomCards;
+  defaultAgentRef?: WorkbenchDefaultAgentRef;
 }
 
 /**
@@ -121,6 +129,8 @@ export interface MessagesPayload extends Partial<WorkbenchLiveState> {
   memberIds?: string[];
   agentRefs?: AgentGrantRef[];
   canManage?: boolean;
+  cards?: WorkbenchRoomCards;
+  defaultAgentRef?: WorkbenchDefaultAgentRef;
 }
 
 /** Body of POST /api/auth/v1/login and /register (accounts/http.ts); a blank display name is omitted. */
@@ -162,7 +172,7 @@ export interface RoomOptionGroup {
   groupId: string;
   name: string;
   members: Array<{ userId: string; displayName: string }>;
-  agents: Array<{ ownerAccountId: string; agentId: string; name: string; ownerDisplayName: string }>;
+  agents: Array<{ ownerAccountId: string; agentId: string; name: string; ownerDisplayName: string; card?: WorkbenchCardCompact }>;
 }
 
 /** GET /rooms/options (WorkbenchRooms.optionsFor). */

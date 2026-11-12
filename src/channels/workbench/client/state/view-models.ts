@@ -1,6 +1,8 @@
 import { t, type LocaleKey } from "@/lib/i18n";
 import type { WorkbenchApprovalCard, WorkbenchTaskStatus } from "../../private-store.ts";
-import type { SessionAgent, SessionUser, WorkbenchSessionTeam, WorkbenchStoredMessage } from "../transport/types.ts";
+import type { SessionAgent, SessionUser, WorkbenchActivityCall, WorkbenchSessionTeam, WorkbenchStoredMessage } from "../transport/types.ts";
+import { groupCalls, type ActivityGroup } from "./activity.ts";
+import { defaultAddressee } from "./cards.ts";
 import { hasVisibleAnswer, isNotice, type ConversationMessage } from "./events.ts";
 import { formatRailTime } from "./selectors.ts";
 import { conversationBusy, type ConversationState } from "./store.ts";
@@ -15,6 +17,8 @@ export interface RowContext {
   user: SessionUser | null;
   /** When above zero, only the newest `limit` messages are turned into rows. */
   limit?: number;
+  /** The helper calls the lead made in this conversation. */
+  activity?: readonly WorkbenchActivityCall[];
 }
 
 export interface DateRowModel {
@@ -79,7 +83,14 @@ export interface StatusRowModel {
   task: WorkbenchTaskStatus | null;
 }
 
-export type TranscriptRow = DateRowModel | NoticeRowModel | ApprovalRowModel | MessageRowModel | StreamRowModel | StatusRowModel;
+export interface ActivityRowModel {
+  kind: "activity";
+  key: string;
+  taskId: string;
+  calls: WorkbenchActivityCall[];
+}
+
+export type TranscriptRow = DateRowModel | NoticeRowModel | ApprovalRowModel | MessageRowModel | StreamRowModel | StatusRowModel | ActivityRowModel;
 
 function pad2(value: number): string {
   return value < 10 ? `0${value}` : String(value);
@@ -138,6 +149,26 @@ function isOwn(message: WorkbenchStoredMessage, user: SessionUser | null): boole
   return message.direction === "inbound" && (!message.actorId || message.actorId === "local-operator" || (user !== null && message.actorId === user.userId));
 }
 
+/**
+ * Where each task's helper calls go. A task that has a stored answer (an assistant text message carrying its id) shows them
+ * right after the last such message; one that has none yet shows them in time order, before the first message that is newer
+ * than its first call.
+ */
+export function placeActivity(messages: readonly WorkbenchStoredMessage[], calls: readonly WorkbenchActivityCall[]): { after: Map<number, ActivityGroup>; byTime: ActivityGroup[] } {
+  const last = new Map<string, number>();
+  messages.forEach((message, index) => {
+    if (message.direction === "assistant" && message.messageType === "text" && message.requestId) last.set(message.requestId, index);
+  });
+  const after = new Map<number, ActivityGroup>();
+  const byTime: ActivityGroup[] = [];
+  for (const group of groupCalls(calls)) {
+    const index = last.get(group.taskId);
+    if (index === undefined) byTime.push(group);
+    else after.set(index, group);
+  }
+  return { after, byTime };
+}
+
 /** Ordered row descriptors: stable keys, date separators, merged speakers, then the live stream or status row. */
 export function transcriptRows(conversation: ConversationState, context: RowContext, now: number = Date.now()): TranscriptRow[] {
   const { agent, user, limit = 0 } = context;
@@ -153,10 +184,20 @@ export function transcriptRows(conversation: ConversationState, context: RowCont
   const first = limit > 0 && all.length > limit ? all.length - limit : 0;
   let prev: { actorId: string; at: number; day: string } | null = null;
   let lastDay = "";
+  const placed = placeActivity(all, context.activity ?? []);
+  const floor = first > 0 ? validTime(all[first]!.occurredAt) : 0;
+  const waiting = placed.byTime.filter((group) => group.startedAt >= floor);
+  const addActivity = (group: ActivityGroup) => {
+    add({ kind: "activity", key: `activity:${group.taskId}`, taskId: group.taskId, calls: group.calls });
+    prev = null;
+  };
   for (let index = first; index < all.length; index += 1) {
     const message = all[index]!;
     const id = message.messageId || `index:${index}`;
     const at = validTime(message.occurredAt);
+    const before = index > first ? placed.after.get(index - 1) : undefined;
+    if (before) addActivity(before);
+    while (waiting.length > 0 && at > 0 && waiting[0]!.startedAt < at) addActivity(waiting.shift()!);
     const day = at ? dayText(at) : "";
     if (day && lastDay && day !== lastDay) add({ kind: "date", key: `date:${day}`, label: day });
     if (day) lastDay = day;
@@ -191,6 +232,9 @@ export function transcriptRows(conversation: ConversationState, context: RowCont
     });
     prev = { actorId, at, day };
   }
+  const tail = all.length > first ? placed.after.get(all.length - 1) : undefined;
+  if (tail) addActivity(tail);
+  for (const group of waiting) addActivity(group);
   const stream = conversation.stream;
   if (stream && hasVisibleAnswer(stream.content)) {
     const merged = Boolean(prev && prev.at && prev.actorId === (agent.agentId || "") && now - prev.at < MERGE_MS && prev.day === dayText(now));
@@ -214,7 +258,11 @@ export function idleSubtitle(agent: SessionAgent, team: WorkbenchSessionTeam | n
     const coordinator = agents.find((item) => item.agentId === team.coordinatorAgentId);
     return t("wb.conv.subtitleTeam", { name: coordinator?.displayName || team.name });
   }
-  if (agent.isRoom) return t("wb.conv.subtitleRoom", { count: (agent.members || []).length, owner: agent.ownerDisplayName || "" });
+  if (agent.isRoom) {
+    const answerer = defaultAddressee(agent);
+    const params = { count: (agent.members || []).length, owner: agent.ownerDisplayName || "" };
+    return answerer ? t("wb.conv.subtitleRoomDefault", { ...params, name: answerer.displayName }) : t("wb.conv.subtitleRoom", params);
+  }
   return "";
 }
 

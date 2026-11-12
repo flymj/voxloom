@@ -8,6 +8,7 @@ import { openAgent, openRoomEditor, reportError, setFilter, toggleRail } from ".
 import { buildRail, formatRailTime, roomSnippet, snippetOf } from "../state/selectors.ts";
 import { useStore } from "../state/StoreProvider.tsx";
 import { activeConversation, conversationBusy } from "../state/store.ts";
+import { cardHasContent, entryCard } from "../state/cards.ts";
 import { RailRow } from "./RailRow.tsx";
 import { RailSection } from "./RailSection.tsx";
 import { TeamTree } from "./TeamTree.tsx";
@@ -122,12 +123,15 @@ export function Rail() {
           >
             {model.direct.map((agent) => {
               const active = directActive(agent.agentId);
+              const compact = entryCard(agent);
               return (
                 <RailRow
                   key={agent.agentId}
                   avatar={{ kind: "agent", id: agent.agentId, name: agent.displayName, busy: active && busy }}
                   title={agent.displayName}
                   {...(agent.shared ? { pill: { text: t("wb.rail.shared") } } : {})}
+                  {...(compact?.specialty ? { specialty: compact.specialty } : {})}
+                  {...(cardHasContent(compact) ? { card: { compact, cardRef: agent.agentId, name: agent.displayName } } : {})}
                   snippet={agent.shared ? t("wb.rail.sharedSub", { owner: agent.ownerDisplayName || "" }) : snippetOf(agent.lastMessage, active && busy)}
                   time={agent.lastMessage ? formatRailTime(agent.lastMessage.occurredAt, now) : ""}
                   active={active}

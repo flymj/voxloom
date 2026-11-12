@@ -11,18 +11,21 @@ import { mentionedAgents } from "../../chat/mentions.ts";
 import { CHAIN_RUNS, CHAIN_RUNS_PER_AGENT } from "../../chat/chain-limits.ts";
 import type { ChatActor } from "../../chat/model.ts";
 import type { Registry } from "../../storage/registry.ts";
+import type { WorkbenchCards } from "./agent-cards.ts";
 import type { WorkbenchStoredMessage } from "./model.ts";
 
 interface Options {
   registry: Registry; catalog: Pick<AgentCatalog, "rowsOf" | "get">; ledger(): ChannelTaskLedger | null;
   shareInGroup(groupId: string, ref: AgentGrantRef): { pluginIds: string[]; revision: number } | null;
+  cards?: Pick<WorkbenchCards, "roomCards" | "compact">;
 }
-interface Room { room_id: string; group_id: string; creator_id: string; title: string; members_json: string; agents_json: string }
+interface Room { room_id: string; group_id: string; creator_id: string; title: string; members_json: string; agents_json: string; default_agent_json: string | null }
 interface Execution {
   room_id: string; connection_id: string; conversation_id: string; message_id: string; requester_id: string;
   owner_id: string; agent_id: string; agent_name: string; agent_revision: number; share_revision: number; plugins_json: string;
 }
 const roster = z.object({ memberIds: z.array(z.string().uuid()).max(64), agentRefs: z.array(z.object({ ownerAccountId: z.string().uuid(), agentId: z.string().min(1).max(128) }).strict()).max(16) }).strict();
+const defaultAgent = z.object({ agentRef: z.object({ ownerAccountId: z.string().uuid(), agentId: z.string().min(1).max(128) }).strict().nullable() }).strict();
 const creation = roster.extend({ groupId: z.string().uuid(), title: z.string().trim().min(1).max(120) });
 /** A room message is at most this long; a reply that exceeds it is never cut to fit a relayed run. */
 const MESSAGE_MAX = 16_000;
@@ -76,6 +79,26 @@ export class WorkbenchRooms {
       relay INTEGER NOT NULL, relayed INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY(connection_id,conversation_id,message_id));
       CREATE INDEX IF NOT EXISTS workbench_discussion_chain_runs_chain ON workbench_discussion_chain_runs(chain_id);`);
+    // Rooms created before the default addressee existed keep working: the column is added once, by whichever process opens the table first.
+    if (!(this.db.query("PRAGMA table_info(workbench_discussion_rooms)").all() as Array<{ name: string }>).some(column => column.name === "default_agent_json")) {
+      try { this.db.exec("ALTER TABLE workbench_discussion_rooms ADD COLUMN default_agent_json TEXT"); } catch (error) { if (!/duplicate column/iu.test(String(error))) throw error; }
+    }
+  }
+  /** Whether the person is a current member of the room (the Group still holds them and they are enabled). */
+  isMember(roomId: string, userId: string): boolean { return this.allowed(this.room(roomId), userId); }
+  /** The catalog row of an Agent on the roster of a room the person belongs to; null for anything else. */
+  roomAgentRow(roomId: string, userId: string, ref: AgentGrantRef): CatalogRow | null {
+    const room = this.room(roomId);
+    return this.allowed(room, userId) && this.agents(room).some(item => sameRef(item, ref)) ? this.options.catalog.get(ref) : null;
+  }
+  /** Every Agent of every room the person belongs to, for warming their cards. */
+  visibleAgentRefs(userId: string): AgentGrantRef[] {
+    return (this.db.query("SELECT * FROM workbench_discussion_rooms ORDER BY rowid").all() as Room[]).filter(room => this.allowed(room, userId)).flatMap(room => this.agents(room));
+  }
+  /** The room's default addressee while it is still a valid roster Agent whose share holds; otherwise none. */
+  private defaultAddressee(room: Room): AgentGrantRef | null {
+    if (room.default_agent_json === null) return null;
+    try { const ref = JSON.parse(room.default_agent_json) as AgentGrantRef; return this.agents(room).find(item => sameRef(item, ref)) ?? null; } catch { return null; }
   }
   private room(id: string): Room | null { return this.db.query("SELECT * FROM workbench_discussion_rooms WHERE room_id=?").get(id) as Room | null; }
   private humans(room: Room): string[] {
@@ -115,7 +138,7 @@ export class WorkbenchRooms {
     for (const execution of this.executions(room.room_id)) {
       const key = JSON.stringify([execution.connection_id, execution.conversation_id]); if (seen.has(key)) continue; seen.add(key);
       for (const row of this.options.registry.workbenchPrivate().list(execution.connection_id, execution.conversation_id)) {
-        messages.push({ messageId: `${execution.conversation_id}:${row.itemKey}`, direction: "assistant", actorId: `${execution.owner_id}:${execution.agent_id}`, actorDisplayName: execution.agent_name, text: row.text, occurredAt: row.occurredAt, messageType: row.card === null ? "text" : "approval_card", ...(row.card === null ? {} : { card: row.card }) });
+        messages.push({ messageId: `${execution.conversation_id}:${row.itemKey}`, direction: "assistant", actorId: `${execution.owner_id}:${execution.agent_id}`, actorDisplayName: execution.agent_name, text: row.text, occurredAt: row.occurredAt, messageType: row.card === null ? "text" : "approval_card", ...(row.card === null ? {} : { card: row.card }), ...(row.requestId === null ? {} : { requestId: row.requestId }) });
       }
     }
     return messages.sort((a, b) => a.occurredAt - b.occurredAt).slice(-500);
@@ -124,12 +147,16 @@ export class WorkbenchRooms {
     return this.executions(room.room_id).filter(row => this.live(row)).map(row => this.options.registry.workbenchPrivate().currentTask(row.connection_id, row.conversation_id)).filter(row => row !== null).sort((a, b) => b.since - a.since)[0] ?? null;
   }
   private entry(room: Room, userId: string) {
-    const id = `room:${room.room_id}`;
+    const id = `room:${room.room_id}`, agents = this.agents(room);
     return { agentId: id, roomId: room.room_id, isRoom: true as const, shared: true as const, displayName: room.title, title: room.title,
       ownerDisplayName: this.options.registry.accounts().getGroup(room.group_id)!.name, groupId: room.group_id,
-      memberIds: this.humans(room), agentRefs: this.agents(room), members: this.members(room), canManage: room.creator_id === userId,
+      memberIds: this.humans(room), agentRefs: agents, members: this.members(room), canManage: room.creator_id === userId,
+      cards: this.roomCards(userId, agents), defaultAgentRef: this.defaultAddressee(room),
       conversationId: id, installationId: installation(id), taskMode: "private_task" as const, installationRevision: 1, capabilityPacks: [],
       lastMessage: this.messages(room, userId).at(-1) ?? null, workspace: { source: "none", writeAllowed: false, sandbox: "", reason: "", directories: [] } };
+  }
+  private roomCards(userId: string, agents: AgentGrantRef[]) {
+    return this.options.cards?.roomCards(userId, agents.flatMap(ref => { const row = this.options.catalog.get(ref); return row === null ? [] : [row]; })) ?? {};
   }
   entries(userId: string, _connectionId: string) {
     const rooms = this.db.query("SELECT * FROM workbench_discussion_rooms ORDER BY rowid").all() as Room[];
@@ -201,7 +228,10 @@ export class WorkbenchRooms {
     const accounts = this.options.registry.accounts(); if (accounts.getUser(userId)?.enabled !== true) return { groups: [] };
     return { groups: accounts.groupsOf(userId).map(group => {
       const members = (accounts.getGroup(group.groupId)?.memberIds ?? []).flatMap(id => { const user = accounts.getUser(id); return user?.enabled ? [{ userId: id, displayName: user.displayName }] : []; });
-      const agents = members.flatMap(member => this.options.catalog.rowsOf(member.userId).filter(row => this.validAgent(group.groupId, row)).map(row => ({ ownerAccountId: row.ownerAccountId, agentId: row.agentId, name: row.name, ownerDisplayName: row.ownerDisplayName })));
+      const agents = members.flatMap(member => this.options.catalog.rowsOf(member.userId).filter(row => this.validAgent(group.groupId, row)).map(row => {
+        const card = this.options.cards?.compact(userId, row) ?? null;
+        return { ownerAccountId: row.ownerAccountId, agentId: row.agentId, name: row.name, ownerDisplayName: row.ownerDisplayName, ...(card === null ? {} : { card }) };
+      }));
       return { ...group, members, agents };
     }) };
   }
@@ -353,17 +383,24 @@ export class WorkbenchRooms {
       if (path === "/rooms" && request.method === "POST") {
         const body = creation.parse(await readAccountJson(request)); authenticate();
         const chosen = this.validateRoster(body.groupId, user.userId, body), roomId = randomUUID();
-        this.db.query("INSERT INTO workbench_discussion_rooms VALUES(?,?,?,?,?,?)").run(roomId, body.groupId, user.userId, body.title, JSON.stringify(chosen.memberIds), JSON.stringify(chosen.agentRefs));
+        this.db.query("INSERT INTO workbench_discussion_rooms(room_id,group_id,creator_id,title,members_json,agents_json) VALUES(?,?,?,?,?,?)").run(roomId, body.groupId, user.userId, body.title, JSON.stringify(chosen.memberIds), JSON.stringify(chosen.agentRefs));
         return accountJson(201, { room: this.entry(this.room(roomId)!, user.userId) });
       }
-      const roomRoute = /^\/rooms\/([^/]+)(\/members)?$/u.exec(path);
+      const roomRoute = /^\/rooms\/([^/]+)(\/members|\/default-agent)?$/u.exec(path);
       if (roomRoute !== null) {
         authenticate(); const room = this.room(roomRoute[1]!); if (!this.allowed(room, user.userId)) missing();
         if (!roomRoute[2] && request.method === "GET") return accountJson(200, { room: this.entry(room, user.userId) });
-        if (roomRoute[2] && request.method === "PUT") {
+        if (roomRoute[2] === "/default-agent" && request.method === "PUT") {
+          if (room.creator_id !== user.userId) missing(); const body = defaultAgent.parse(await readAccountJson(request)); authenticate();
+          if (body.agentRef !== null && !this.agents(room).some(ref => sameRef(ref, body.agentRef!))) missing();
+          this.db.query("UPDATE workbench_discussion_rooms SET default_agent_json=? WHERE room_id=?").run(body.agentRef === null ? null : JSON.stringify(body.agentRef), room.room_id);
+          return accountJson(200, { room: this.entry(this.room(room.room_id)!, user.userId) });
+        }
+        if (roomRoute[2] === "/members" && request.method === "PUT") {
           if (room.creator_id !== user.userId) missing(); const body = roster.parse(await readAccountJson(request)); authenticate();
           const chosen = this.validateRoster(room.group_id, room.creator_id, body);
-          this.db.query("UPDATE workbench_discussion_rooms SET members_json=?,agents_json=? WHERE room_id=?").run(JSON.stringify(chosen.memberIds), JSON.stringify(chosen.agentRefs), room.room_id);
+          const kept = room.default_agent_json !== null && chosen.agentRefs.some(ref => sameRef(ref, JSON.parse(room.default_agent_json!) as AgentGrantRef));
+          this.db.query("UPDATE workbench_discussion_rooms SET members_json=?,agents_json=?,default_agent_json=? WHERE room_id=?").run(JSON.stringify(chosen.memberIds), JSON.stringify(chosen.agentRefs), kept ? room.default_agent_json : null, room.room_id);
           return accountJson(200, { room: this.entry(this.room(room.room_id)!, user.userId) });
         }
         throw new AccountHttpError(405, "method_not_allowed", "Method not allowed.");
@@ -376,12 +413,19 @@ export class WorkbenchRooms {
       if (messageRoute !== null) { const value = decodeURIComponent(messageRoute[1]!); if (!value.startsWith("room:")) return null; id = value; }
       if (id === null) return null;
       authenticate(); const room = this.room(id.slice(5)); if (!this.allowed(room, user.userId)) missing();
-      if (path === "/threads" || request.method === "GET") return accountJson(200, { ...(path === "/threads" ? this.entry(room, user.userId) : {}), members: this.members(room), memberIds: this.humans(room), agentRefs: this.agents(room), canManage: room.creator_id === user.userId, messages: this.messages(room, user.userId), busy: null, task: this.task(room), stream: null });
+      if (path === "/threads" || request.method === "GET") return accountJson(200, { ...(path === "/threads" ? this.entry(room, user.userId) : {}), members: this.members(room), memberIds: this.humans(room), agentRefs: this.agents(room), canManage: room.creator_id === user.userId,
+        cards: this.roomCards(user.userId, this.agents(room)), defaultAgentRef: this.defaultAddressee(room), messages: this.messages(room, user.userId), busy: null, task: this.task(room), stream: null });
       if (request.method !== "POST") throw new AccountHttpError(405, "method_not_allowed", "Method not allowed.");
       const body = z.object({ text: z.string().trim().min(1).max(16_000) }).strict().parse(await readAccountJson(request)); authenticate();
       // Body reads yield: check both membership and roster again immediately before writing or dispatching.
       const current = this.room(room.room_id); if (!this.allowed(current, user.userId)) missing();
-      const members = this.members(current), selected = mentionedAgents(body.text, members), ledger = this.options.ledger();
+      const members = this.members(current), ledger = this.options.ledger();
+      let selected = mentionedAgents(body.text, members);
+      if (selected.length === 0) {
+        const fallback = this.defaultAddressee(current);
+        const actor = fallback === null ? undefined : members.find(member => member.kind === "agent" && sameRef({ ownerAccountId: member.ownerAccountId!, agentId: member.agentId! }, fallback));
+        if (actor !== undefined) selected = [actor];
+      }
       if (selected.length > 0 && ledger === null) throw new AccountHttpError(503, "service_unavailable", "Task service is unavailable.");
       const messageId = randomUUID(), now = Date.now();
       this.db.query("INSERT INTO workbench_discussion_messages VALUES(?,?,?,?,?,?)").run(messageId, current.room_id, user.userId, user.displayName, body.text, now);

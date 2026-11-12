@@ -6,6 +6,7 @@ import type { AccountStore, AccountUser, AgentGrantRef } from "../../accounts/st
 import { PLATFORM_OWNER_ACCOUNT_ID, type ChannelTaskLedger, type IntakeView } from "../../accounts/personal-tools/channel-ledger.ts";
 import type { Registry } from "../../storage/registry.ts";
 import type { ChildDelegation } from "../../accounts/personal-tools/delegated-surface.ts";
+import type { WorkbenchCards } from "./agent-cards.ts";
 import type { WorkbenchStoredMessage } from "./model.ts";
 
 const selection = z.object({ groupIds: z.array(z.string().uuid()).max(64), pluginIds: z.array(z.string().min(1).max(128)).max(64) }).strict();
@@ -60,6 +61,7 @@ export interface WorkbenchGroupSharingOptions {
   catalog: Pick<AgentCatalog, "rowsOf" | "get">;
   ledger(): ChannelTaskLedger | null;
   accountChoices(userId: string): Array<{ provider: string; label: string }>;
+  cards?: Pick<WorkbenchCards, "compact">;
 }
 
 /** Root-only gateway. Shared history never enters the owner's personal conversation or a tenant's Agent registry. */
@@ -68,8 +70,8 @@ export class WorkbenchGroupSharing {
 
   entries(userId: string, connectionId: string) {
     return sharedAgentsOf(this.options.registry.accounts(), this.options.catalog, userId).flatMap(({ ref, row }) => {
-      const id = conversation(userId, ref), messages = this.messages(connectionId, id, row.name);
-      return [{ agentId: sharedId(ref), sourceAgentId: ref.agentId, ownerAccountId: ref.ownerAccountId,
+      const id = conversation(userId, ref), messages = this.messages(connectionId, id, row.name), card = this.options.cards?.compact(userId, row) ?? null;
+      return [{ agentId: sharedId(ref), sourceAgentId: ref.agentId, ownerAccountId: ref.ownerAccountId, ...(card === null ? {} : { card }),
         ownerDisplayName: row.ownerDisplayName, displayName: row.name, shared: true, capabilityPacks: ["assistant"],
         conversationId: id, installationId: installation(id), taskMode: "private_task", installationRevision: row.revision,
         lastMessage: messages.at(-1) ?? null, workspace: { source: "none", writeAllowed: false, sandbox: "", reason: "", directories: [] } }];
@@ -86,7 +88,7 @@ export class WorkbenchGroupSharing {
       messageId: row.itemKey, direction: row.itemKey.startsWith("inbound:") ? "inbound" : "assistant",
       text: row.text, occurredAt: row.occurredAt, actorId: row.itemKey.startsWith("inbound:") ? "local-operator" : parseConversation(conversationId)!.agentId,
       actorDisplayName: row.itemKey.startsWith("inbound:") ? "我" : name,
-      messageType: row.card === null ? "text" : "approval_card", ...(row.card === null ? {} : { card: row.card }),
+      messageType: row.card === null ? "text" : "approval_card", ...(row.card === null ? {} : { card: row.card }), ...(row.requestId === null ? {} : { requestId: row.requestId }),
     }));
   }
 

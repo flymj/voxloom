@@ -676,6 +676,19 @@ export class AgentCallCoordinator {
     await this.#cancelAll(userId, records);
   }
 
+  /**
+   * A person cancels one call their own request made, through the same cancel the lead has. A detached call is cancelled silently
+   * (its lead's turn is over); an attached one settles as the lead's own cancel would. Null for a call the user does not own.
+   */
+  async cancelOwned(userId: string, callId: string): Promise<AgentCallRecord | null> {
+    let record: AgentCallRecord | null;
+    try { record = this.#o.store.get(userId, callId); } catch { return null; }
+    if (record === null || isTerminalCallState(record.state)) return record;
+    if (record.detached) await this.cancelDetached(userId, [callId]);
+    else await this.#cancel({ userId } as AgentCallParent, record).catch(() => undefined);
+    try { return this.#o.store.get(userId, callId); } catch { return null; }
+  }
+
   /** Cancels detached calls on the host's behalf (conversation cancelled, user command): the lead is not sent a follow-up about them. */
   async cancelDetached(userId: string, callIds: readonly string[]): Promise<void> {
     const records: AgentCallRecord[] = [];

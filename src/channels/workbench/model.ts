@@ -46,6 +46,8 @@ export interface WorkbenchStoredMessage {
   occurredAt: number;
   /** An approval card of a private task (messageType `approval_card`); host-rendered data, shown as text. */
   card?: WorkbenchApprovalCard;
+  /** The private task (request id) that delivered this message; absent on a person's message and on an ordinary conversation's. */
+  requestId?: string;
 }
 
 /** What a conversation is doing right now, so a reload shows it at once. */

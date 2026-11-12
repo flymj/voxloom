@@ -3,6 +3,7 @@ import { t } from "@/lib/i18n";
 import { Composer } from "../composer/Composer.tsx";
 import { decideApproval, retrySend } from "../state/actions.ts";
 import { roomMentionNames } from "../state/selectors.ts";
+import type { WorkbenchActivityCall } from "../transport/types.ts";
 import { useStore } from "../state/StoreProvider.tsx";
 import { activeAgent, activeConversation } from "../state/store.ts";
 import { ConversationAvatar } from "./ConversationAvatar.tsx";
@@ -20,7 +21,7 @@ function EmptyConversation({ text, agentId, name }: { text: string; agentId: str
 }
 
 /** The open conversation: its transcript with the composer below it. */
-export function ConversationView() {
+export function ConversationView({ activity }: { activity?: readonly WorkbenchActivityCall[] }) {
   const { state, context } = useStore();
   const agent = activeAgent(state);
   const conversation = activeConversation(state);
@@ -41,6 +42,7 @@ export function ConversationView() {
         key={agent.conversationId}
         conversationId={agent.conversationId}
         conversation={conversation}
+        {...(activity ? { activity } : {})}
         agent={agent}
         user={state.auth.user}
         empty={<EmptyConversation text={empty} agentId={agent.agentId} name={agent.displayName} />}
