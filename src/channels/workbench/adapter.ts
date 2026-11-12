@@ -72,15 +72,11 @@ import {
   WORKBENCH_TEMPLATE_ID,
   WorkbenchHub,
   workbenchConversationId,
+  type WorkbenchIngestInput,
   type WorkbenchLiveState,
   type WorkbenchPushEvent,
   type WorkbenchStoredMessage,
 } from "./model.ts";
-import type {
-  WorkbenchCollaboration,
-  WorkbenchIngestInput,
-  WorkbenchPeerAnnouncement,
-} from "./team.ts";
 
 const IME_ROUTE_PREFIX = "/api/workbench/v1/ime/";
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
@@ -253,7 +249,7 @@ export interface WorkbenchSessionTeam {
   members: WorkbenchSessionTeamMember[];
 }
 
-export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration {
+export class WorkbenchAdapter implements ChannelAdapter {
   #pageCss: Promise<string> | undefined;
   #pageHtml: Promise<string> | undefined;
   #groupSharing: WorkbenchGroupSharing | null = null;
@@ -573,17 +569,6 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     };
   }
 
-  announcePeer(conversationId: string, input: WorkbenchPeerAnnouncement): void {
-    this.#busy.delete(conversationId);
-    this.hub.publish({
-      type: "peer",
-      conversationId,
-      agentId: input.agentId,
-      displayName: input.displayName,
-      text: input.text,
-    });
-  }
-
   async ingest(input: WorkbenchIngestInput): Promise<{
     inboxId: string;
     duplicate: boolean;
@@ -596,7 +581,6 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     const transportEventId = crypto.randomUUID();
     const senderId = input.senderId?.trim() || WORKBENCH_SENDER_ID;
     const senderDisplayName = input.senderDisplayName?.trim() || WORKBENCH_SENDER_NAME;
-    const replyToConversationId = input.replyToConversationId?.trim() ?? "";
     const accepted = await this.#acceptInbound({
       provider: "workbench",
       connectionId: input.connectionId,
@@ -611,7 +595,6 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       text,
       occurredAt: now,
       receivedAt: now,
-      ...(replyToConversationId === "" ? {} : { replyToConversationId }),
     });
     this.hub.publish({
       type: "inbound",

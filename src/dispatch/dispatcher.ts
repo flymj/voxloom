@@ -119,7 +119,6 @@ import { conversationIdentityInstruction, senderIdentityInstruction, serializeUn
 import { recentConversationWindow, recentTurnsForRetrieval } from "./conversation-context.ts";
 import { InboundMediaError, inboundMediaDiagnostic, inboundMediaFailureHint, type InboundMediaDiagnostic, type InboundMediaStage } from "../media/inbound-media-error.ts";
 import type { QcaDelegateProbe } from "../qca/delegate-roster.ts";
-import { canFrontConversation } from "../qca/remote-agent.ts";
 import { renderCodingTaskStreamingUnavailableAcknowledgement } from "./task-admission-service.ts";
 import {
   PublicPathPolicy,
@@ -138,19 +137,6 @@ import {
   applyProcessingReaction,
   removeProcessingReaction,
 } from "./processing-reaction.ts";
-import type { WorkbenchCollaboration } from "../channels/workbench/team.ts";
-import {
-  isWorkbenchOperator,
-  parseWorkbenchMention,
-  parseWorkbenchTeamDecision,
-  resolveWorkbenchTeammate,
-  workbenchHandoffNote,
-  workbenchPeerTaskText,
-  workbenchReplyConversationId,
-  workbenchTeamInstruction,
-  workbenchTeamRouteInstruction,
-  WORKBENCH_TEAM_ROUTE_SCOPE,
-} from "../channels/workbench/team.ts";
 
 /** R6-2: why a message took the self-task or the shared read-only route (trace `route.decided`). */
 type RouteReason = "sender_registered" | "sender_provisionable" | "sender_open" | "provision_disabled" | "provision_capped" | "installation_answer_only" | "group_shared_only";
@@ -330,7 +316,6 @@ export interface DispatcherDependencies {
   codingBriefSettlementMarginMs?: number;
   qcaDelegateProbe?: QcaDelegateProbe;
   knownSecrets?: () => readonly string[];
-  workbench?: WorkbenchCollaboration;
   maxConcurrentInbox?: number | (() => number);
   /** P1-1: cheap-model completion for atomic fact extraction after a completed personal (direct chat) run; absent = transcript episode fallback. */
   factExtractor?: FactExtractorPort;
@@ -466,7 +451,6 @@ export class Dispatcher {
   readonly #intake: IntakeRouter | null;
   readonly #codingTasks: CodingTaskService | null;
   readonly #codingCoordinator: CodingTaskExecutionCoordinator | null;
-  readonly #workbench: WorkbenchCollaboration | undefined;
   readonly #admitInbox: DispatcherDependencies["admitInbox"];
   readonly #onRuntimeStarted: DispatcherDependencies["onRuntimeStarted"];
   readonly #privateTaskIntake: DispatcherDependencies["privateTaskIntake"];
@@ -516,7 +500,6 @@ export class Dispatcher {
     this.#workspaces = dependencies.workspaces;
     this.#knowledge = dependencies.knowledge ?? new WorkspaceKnowledgeContext();
     this.#knownSecrets = dependencies.knownSecrets ?? (() => []);
-    this.#workbench = dependencies.workbench;
     this.#admitInbox = dependencies.admitInbox;
     this.#onRuntimeStarted = dependencies.onRuntimeStarted;
     this.#privateTaskIntake = dependencies.privateTaskIntake;
@@ -1166,18 +1149,6 @@ export class Dispatcher {
           return;
         }
       }
-      if (
-        admission === null && await this.#handoffWorkbench({
-          inbox,
-          event,
-          installation,
-          agent,
-          now,
-        })
-      ) {
-        workspace?.markInboundMessageReplied(inbox.inboxId);
-        return;
-      }
       const blockedNonMention =
         admission === null && event.conversationKind === "group" &&
         installation.replyMode === "mention_only" &&
@@ -1331,7 +1302,6 @@ export class Dispatcher {
             sourceForgetEpoch: route.sourceForgetEpoch,
           });
           workspace?.markInboundMessageReplied(inbox.inboxId);
-          this.#echoWorkbenchPeer(event, agent, route.message, now);
           if (route.kind === "coding") {
             if (route.task.messageProtocolVersion === 1) {
               this.#enqueuePlain(inbox, route.message, now);
@@ -1758,7 +1728,6 @@ export class Dispatcher {
               ...(chatPushIntent === null && runPolicyInstruction(normalizeRunPolicy(installation.runPolicy)) !== null ? [{ name: "ingress_run_policy", text: runPolicyInstruction(normalizeRunPolicy(installation.runPolicy))! }] : []),
               ...(publicReadConversation ? [{ name: "public_read_notice", text: "当前为共享会话的只读问答：知识库问答和读取已绑定的共享代码仓库不需要注册或绑定个人帐号。你可以使用本轮提供的只读工具核对代码后回答。不得修改文件、运行命令或使用个人插件凭据；需要这些操作时，明确说明本轮具体的能力限制，请用户明确提出使用个人账号的后续请求；不要断言用户没有连接账号。不要将普通知识或代码问题引导到帐号绑定。" }, { name: "public_read_scope", text: sharedOnlyGroup ? "本群为仅共享群：群内消息不会创建个人任务，也不会使用或绑定成员的个人账号能力。仅使用本群已授权的共享 MCP 工具；共享范围不足时在原群说明缺少的能力和需要的授权，不要要求成员注册或绑定，不要静默切换个人帐号或改发私聊，也不要承诺稍后执行。" : answerOnly ? SHARED_READ_ANSWER_ONLY_SENTENCE : event.conversationKind === "group" ? SHARED_READ_GROUP_SENTENCE : SHARED_READ_DIRECT_SENTENCE }] : []),
               ...(agentWorkspaceScope === null ? [] : [{ name: "agent_workspace", text: agentWorkspaceInstruction(agentWorkspaceScope, { gitHosts: effectiveGitHosts(this.#paths!), taskId: inbox.inboxId }) }]),
-              ...this.#workbenchInstructions(event, agent).map((text) => ({ name: "workbench", text })),
               ...(sharedRun === null ? [] : [{ name: "shared_mcp", text: sharedRun.instruction }]),
               ...(sharedUnavailable ? [{ name: "shared_mcp_unavailable", text: SHARED_MCP_UNAVAILABLE_SENTENCE }] : []),
               ...(skillLayers === null ? [] : [{ name: "skill_layers", text: skillLayers.awareness }]),
@@ -1975,7 +1944,6 @@ export class Dispatcher {
           workspace.markInboundMessageReplied(inbox.inboxId);
         }
       }
-      this.#echoWorkbenchPeer(event, agent, outboundBody(run).text, now, answerPolicy);
       let candidate = null;
       const observeTurn = (factType?: "episode") => {
         const signalKind = knowledgeSignalKind(event.text);
@@ -2355,19 +2323,6 @@ export class Dispatcher {
     this.#registry.completeInbox(inbox.inboxId);
   }
 
-  // The peer handoff opens a thread for whoever it picks, and opening a thread
-  // binds that Agent as the conversation's facade — see canFrontConversation.
-  // Offering one here is worse than the 400 the console and session paths
-  // produce: openAgentThread throws inside the dispatch loop, so the operator's
-  // message is retried to exhaustion and dropped with no reply at all.
-  #workbenchTeammates(currentAgentId: string): AgentDefinition[] {
-    return this.#registry.listAgents().filter(
-      (item) => item.enabled &&
-        canFrontConversation(item) &&
-        item.agentId !== currentAgentId,
-    );
-  }
-
   /** Owner-library entries plus group grants for one foreground run; null for chat-only and push-intent turns. */
   #resolveSkillLayers(input: { agent: AgentDefinition; installation: ConversationInstallation; event: ChannelEvent; publicReadConversation: boolean; chatPushIntent: boolean }) {
     const deps = this.#sharedSkills;
@@ -2402,169 +2357,6 @@ export class Dispatcher {
       installationId: input.installation.installationId, hostAccountId: deps.hostAccountId,
       bindingEpoch: input.installation.bindingEpoch, accountId: groupSkillInstallAccount(groupGrants),
     } };
-  }
-
-  #workbenchInstructions(
-    event: ChannelEvent,
-    agent: AgentDefinition,
-  ): string[] {
-    if (event.provider !== "workbench") return [];
-    const teammates = this.#workbenchTeammates(agent.agentId);
-    const instruction = workbenchTeamInstruction(agent, teammates);
-    return instruction === "" ? [] : [instruction];
-  }
-
-  async #handoffWorkbench(input: {
-    inbox: InboxRecord;
-    event: ChannelEvent;
-    installation: ConversationInstallation;
-    agent: AgentDefinition;
-    now: number;
-  }): Promise<boolean> {
-    if (input.event.provider !== "workbench" || this.#workbench === undefined) {
-      return false;
-    }
-    if (!isWorkbenchOperator(input.event.senderId)) return false;
-    const teammates = this.#workbenchTeammates(input.agent.agentId);
-    const mentioned = parseWorkbenchMention(input.event.text);
-    const mentionedAgent = mentioned === null
-      ? null
-      : resolveWorkbenchTeammate(
-        teammates,
-        mentioned.token,
-        input.agent.agentId,
-      );
-    if (mentionedAgent !== null && mentioned !== null) {
-      await this.#delegateWorkbench({
-        inbox: input.inbox,
-        event: input.event,
-        installation: input.installation,
-        from: input.agent,
-        to: mentionedAgent,
-        brief: mentioned.rest,
-        note: workbenchHandoffNote(mentionedAgent.displayName, mentioned.rest),
-        now: input.now,
-      });
-      return true;
-    }
-    if (teammates.length === 0) return false;
-    let decision = parseWorkbenchTeamDecision("");
-    try {
-      const routed = await this.#runtime.run({
-        correlationId: `team:${input.inbox.inboxId}`,
-        sessionScopeId:
-          `${input.installation.installationId}:${WORKBENCH_TEAM_ROUTE_SCOPE}`,
-        workspaceId: input.installation.workspaceId,
-        instructionRevision: input.agent.revision,
-        agentId: input.agent.agentId,
-        telemetry: { source: "analysis", installationId: input.installation.installationId },
-        requestedCapabilities: ["read"],
-        instructions: [
-          workbenchTeamRouteInstruction(input.agent, teammates),
-        ],
-        modelId: this.#agentModelId(input.agent),
-        backupModelId: this.#agentBackupModelId(input.agent),
-        message: input.event.text,
-        intentMode: "fast",
-      });
-      if (routed.status === "completed") {
-        decision = parseWorkbenchTeamDecision(routed.resultText);
-      }
-    } catch {
-      decision = { action: "handle" };
-    }
-    if (decision.action !== "delegate") return false;
-    const target = resolveWorkbenchTeammate(
-      teammates,
-      decision.agentId,
-      input.agent.agentId,
-    );
-    if (target === null) return false;
-    await this.#delegateWorkbench({
-      inbox: input.inbox,
-      event: input.event,
-      installation: input.installation,
-      from: input.agent,
-      to: target,
-      brief: decision.brief,
-      note: decision.note,
-      now: input.now,
-    });
-    return true;
-  }
-
-  async #delegateWorkbench(input: {
-    inbox: InboxRecord;
-    event: ChannelEvent;
-    installation: ConversationInstallation;
-    from: AgentDefinition;
-    to: AgentDefinition;
-    brief: string;
-    note: string;
-    now: number;
-  }): Promise<void> {
-    const workbench = this.#workbench;
-    if (workbench === undefined) return;
-    const opened = workbench.openAgentThread(
-      input.event.connectionId,
-      input.to.agentId,
-    );
-    await workbench.ingest({
-      connectionId: input.event.connectionId,
-      conversationId: opened.conversationId,
-      text: workbenchPeerTaskText(input.from.displayName, input.brief),
-      conversationTitle: input.to.displayName,
-      senderId: input.from.agentId,
-      senderDisplayName: input.from.displayName,
-      replyToConversationId: input.event.conversationId,
-    });
-    this.#enqueuePlain(input.inbox, input.note, input.now);
-    this.#workspaces?.open(input.installation).retainAssistantMessage({
-      runtimeRunId: `handoff:${input.inbox.inboxId}`,
-      actorId: input.from.agentId,
-      actorDisplayName: input.from.displayName,
-      text: input.note,
-      recordedAt: input.now,
-      // Host-rendered handoff note.
-      sourceForgetEpoch: this.#workspaces?.open(input.installation).memory().forgetEpoch() ?? null,
-    });
-    this.#registry.completeInbox(input.inbox.inboxId);
-  }
-
-  #echoWorkbenchPeer(
-    event: ChannelEvent,
-    agent: AgentDefinition,
-    text: string,
-    now: number,
-    pathPolicy?: PublicPathPolicy,
-  ): void {
-    if (event.provider !== "workbench" || this.#workbench === undefined) return;
-    const replyTo = workbenchReplyConversationId(event);
-    if (replyTo === null || replyTo === event.conversationId) return;
-    const installation = this.#registry.findInstallation(
-      "workbench",
-      event.connectionId,
-      replyTo,
-    );
-    if (installation === null || this.#workspaces === undefined) return;
-    const publicText = (pathPolicy ?? this.#pathPolicy(installation)).sanitize(text).trim();
-    if (publicText === "") return;
-    try {
-      this.#workspaces.open(installation).retainAssistantMessage({
-        runtimeRunId: `peer:${event.transportEventId}`,
-        actorId: agent.agentId,
-        actorDisplayName: agent.displayName,
-        text: publicText,
-        recordedAt: now,
-      });
-    } catch {
-      return;
-    }
-    this.#workbench.announcePeer(replyTo, {
-      agentId: agent.agentId,
-      displayName: agent.displayName,
-      text: publicText,
-    });
   }
 
   async #resolveInboundAttachments(input: {

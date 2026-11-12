@@ -8,6 +8,10 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+### Workbench conversation mode is a plain chat
+
+- A message in a Workbench 1:1 conversation-mode thread is answered by the Agent it was sent to, in a single model run. The `@name` hand-off, the router-model dispatch that ran before every message, the answer copy-back to another Agent's thread and the teammate roster in the run instructions are removed. Dispatch to other Agents lives in private-task mode (`agent_call`). Existing "【X 委派】" rows in old transcripts still display.
+
 ### Detached agent_call dispatch with a follow-up turn (C4)
 
 - `agent_call.submit` accepts `detached: true`: the child keeps running after the lead's run ends (it is no longer cancelled with it) and, when it settles or needs an answer (`completed`, `failed`, `cancelled`, `input_required`, `auth_required`), the host starts one short follow-up turn of the same Agent in the same conversation. The turn's input is a system notice naming the peer, the call id and the state with a bounded excerpt of the peer's output quoted as untrusted content; the full result stays readable with `agent_call.get`, and that turn may `get`/`wait`/`send_input`/`cancel` exactly that call. No follow-up is owed when the running lead already read the terminal state, or when the host cancelled the child (lead cancelled, the user's 「取消」 command).

@@ -12,10 +12,12 @@ import {
   workbenchConversationId,
 } from "../src/channels/workbench/model.ts";
 import { resolvePaths } from "../src/config/paths.ts";
+import { Dispatcher } from "../src/dispatch/dispatcher.ts";
 import type { ChannelEvent } from "../src/domain.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
 import { REGISTRY_SCHEMA_VERSION, Registry } from "../src/storage/registry.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
+import { FakeRuntime } from "./helpers/dispatch-fixture.ts";
 
 const roots: string[] = [];
 const live: Array<{ adapter: WorkbenchAdapter; connectionId: string }> = [];
@@ -383,6 +385,63 @@ test("workbench session does not list a remote Agent as an openable thread", asy
     expect(body.agents.map((agent) => agent.conversationId)).toEqual([
       workbenchConversationId(facade.agentId),
     ]);
+  } finally {
+    value.workspaces.close();
+    value.registry.close();
+  }
+});
+
+test("a conversation-mode message runs once for its own Agent and never reaches a teammate", async () => {
+  const value = fixture();
+  const lead = value.registry.createAgent({ displayName: "幕僚长", instructions: "协调。", modelId: "fixture:model" });
+  const coder = value.registry.createAgent({ displayName: "研发助手", instructions: "处理代码。", modelId: "fixture:model" });
+  const connection = ensureWorkbenchConnection(value.registry, value.credentials);
+  const inbound: ChannelEvent[] = [];
+  const adapter = new WorkbenchAdapter({
+    credentials: value.credentials,
+    acceptInbound: async (event) => {
+      inbound.push(event);
+      const accepted = value.registry.acceptEvent(event);
+      return { inboxId: accepted.inboxId, duplicate: !accepted.inserted };
+    },
+    listen: { enabled: false },
+    registry: value.registry,
+    workspaces: value.workspaces,
+  });
+  try {
+    await adapter.connect(connection);
+    live.push({ adapter, connectionId: connection.connectionId });
+    adapter.openAgentThread(connection.connectionId, lead.agentId);
+    adapter.openAgentThread(connection.connectionId, coder.agentId);
+    const events: Array<{ type: string }> = [];
+    for (const agent of [lead, coder]) adapter.hub.subscribe(workbenchConversationId(agent.agentId), (event) => events.push(event));
+    const runtime = new FakeRuntime();
+    const dispatcher = new Dispatcher({
+      registry: value.registry,
+      runtime,
+      channels: adapter,
+      workerId: "workbench-plain-chat",
+      leaseMs: 1_000,
+      maxAttempts: 3,
+      workspaces: value.workspaces,
+    });
+    await adapter.ingest({
+      connectionId: connection.connectionId,
+      conversationId: workbenchConversationId(lead.agentId),
+      text: "@研发助手 检查发布流程",
+      conversationTitle: "幕僚长",
+    });
+    await dispatcher.tick();
+    await dispatcher.tick();
+    expect(runtime.calls).toHaveLength(1);
+    expect(runtime.calls[0]!.agentId).toBe(lead.agentId);
+    expect(runtime.calls[0]!.sessionScopeId.endsWith("team-route")).toBe(false);
+    expect(runtime.calls[0]!.message).toContain("@研发助手 检查发布流程");
+    expect(runtime.calls[0]!.instructions.join("\n")).not.toContain("WORKBENCH_TEAM");
+    expect(inbound.every((event) => event.conversationId === workbenchConversationId(lead.agentId))).toBe(true);
+    const other = value.registry.findInstallation("workbench", connection.connectionId, workbenchConversationId(coder.agentId));
+    if (other !== null) expect(value.workspaces.open(other).listConversationMessages()).toEqual([]);
+    expect(events.some((event) => event.type === "peer")).toBe(false);
   } finally {
     value.workspaces.close();
     value.registry.close();

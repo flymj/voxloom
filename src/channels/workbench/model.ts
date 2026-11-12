@@ -9,6 +9,19 @@ export const WORKBENCH_DEFAULT_PORT = 47_823;
 export const WORKBENCH_SENDER_ID = "local-operator";
 export const WORKBENCH_SENDER_NAME = "我";
 
+export function isWorkbenchOperator(senderId: string): boolean {
+  return senderId === WORKBENCH_SENDER_ID;
+}
+
+export interface WorkbenchIngestInput {
+  connectionId: string;
+  conversationId: string;
+  text: string;
+  conversationTitle?: string;
+  senderId?: string;
+  senderDisplayName?: string;
+}
+
 export function workbenchConversationId(agentId: string): string {
   return `agent:${agentId}`;
 }
@@ -109,6 +122,7 @@ export type WorkbenchPushEvent =
     conversationId: string;
     card: WorkbenchApprovalCard;
   }
+  // No longer emitted; kept so clients built against the event type still compile.
   | {
     type: "peer";
     conversationId: string;

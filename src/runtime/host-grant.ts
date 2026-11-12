@@ -1,4 +1,4 @@
-import { isWorkbenchOperator } from "../channels/workbench/team.ts";
+import { isWorkbenchOperator } from "../channels/workbench/model.ts";
 import type { ChannelEvent } from "../domain.ts";
 
 /**

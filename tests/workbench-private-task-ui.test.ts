@@ -148,10 +148,10 @@ describe("running state", () => {
     expect((await f.messages()).task).not.toHaveProperty("recent");
   });
 
-  test("an ordinary conversation stays busy across a reload until output arrives (message, stream end or peer)", async () => {
+  test("an ordinary conversation stays busy across a reload until output arrives (message or stream end)", async () => {
     const f = await fixture({ privateMode: false });
     const target = { connectionId: f.connection.connectionId, conversationId: f.conversationId, inboundTransportEventId: "t", conversationKind: "direct" as const, senderId: "local-operator" };
-    for (const finish of ["send", "finalized", "stream", "peer"] as const) {
+    for (const finish of ["send", "finalized", "stream"] as const) {
       await f.adapter.ingest({ connectionId: f.connection.connectionId, conversationId: f.conversationId, text: `hello ${finish}`, conversationTitle: "幕僚长" });
       // a reload (snapshot read) while the run is still going
       expect((await f.messages()).busy).toMatchObject({ label: "正在思考" });
@@ -164,7 +164,6 @@ describe("running state", () => {
         expect((await f.messages()).busy).not.toBeNull();
         await f.adapter.updateStream({ connectionId: f.connection.connectionId, streamId: "s1", operationId: "o", contentKey: "content", content: "answer", full: true, final: true, error: false });
       }
-      if (finish === "peer") f.adapter.announcePeer(f.conversationId, { agentId: "b", displayName: "B", text: "hi" });
       expect((await f.messages()).busy).toBeNull();
     }
   });

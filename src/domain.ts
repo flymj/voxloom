@@ -426,7 +426,7 @@ export const channelEventSchema = z
     attachments: z.array(channelAttachmentSchema).max(8).optional(),
     occurredAt: z.number().int().nonnegative(),
     receivedAt: z.number().int().nonnegative(),
-    // Workbench peer handoff only. DingTalk/Feishu events omit this.
+    // Accepted so stored inbox rows that carry it still parse; nothing reads it.
     replyToConversationId: z.string().min(1).max(512).optional(),
     // Chat only: a push-intent envelope the platform verified at ingest
     // (design 2026-09-28-aerie-robot-push-via-chat). Set by ChatAdapter alone;
