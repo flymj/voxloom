@@ -35,6 +35,7 @@ import { narrationFromTrace } from "../../presentation/run-narration.ts";
 import { renderSkillDraftOffer, SKILL_DRAFT_OFFER_MAX } from "../../memory/skill-candidates.ts";
 import { knowledgeSignalKind } from "../../knowledge/conversation-observer.ts";
 import { isKnowledgeQuestion } from "../../knowledge/intent.ts";
+import { agentOwnerRecord, type AgentOwnerRecord } from "./agent-record.ts";
 import { OutcomeMemory } from "../../knowledge/outcome-memory.ts";
 import { RunOutcomeCollector } from "../../knowledge/outcome-observer.ts";
 import type { WorkspaceStore } from "../../workspaces/workspace-store.ts";
@@ -4444,6 +4445,11 @@ export class PersonalToolsService implements PersonalHttpService {
       coordinator: { ref: { ...snapshot.coordinator.ref }, text: render("coordinator", snapshot.coordinator.ref) },
       members: snapshot.members.map(member => ({ ref: { ...member.ref }, role: member.role, text: render("member", member.ref) })),
     };
+  }
+
+  /** The delegation record page of an Agent for its owner; the caller has already established that `ownerId` owns it. */
+  agentCollaborationRecord(ownerId: string, agentId: string, callerName: (caller: { ownerAccountId: string; agentId: string }) => string | null): AgentOwnerRecord {
+    return agentOwnerRecord(this.#store.collaboration(), { ownerAccountId: ownerId, agentId, now: Date.now() }, callerName);
   }
 
   /**

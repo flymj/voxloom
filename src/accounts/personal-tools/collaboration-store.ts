@@ -126,6 +126,8 @@ export type MessagePart =
   | { kind: "artifact_ref"; revision_id: string; artifact_id?: string | undefined; name?: string | undefined; artifact_kind?: "text" | "json" | "file" | undefined; external_reference?: true | undefined; url?: string | undefined };
 export const MESSAGE_PARTS_MAX = 64;
 const PARTS_JSON_MAX = 1024 * 1024;
+/** Settled local calls of one target in a window (see `targetOutcomes`). */
+export interface TargetOutcomes { ownerAccountId: string; agentId: string; completed: number; failed: number; medianMs: number | null; lastActiveAt: number }
 export type AgentMessageDirection = "to_child" | "from_child";
 export type AgentMessagePurpose = "request" | "question" | "reply" | "result" | "rework" | "cancel";
 export interface AgentMessageRecord {
@@ -353,6 +355,40 @@ export class PersonalCollaborationStore {
   findByChild(childRequestId: string): AgentCallRecord | null {
     const row = this.#db.query<CallRow, [string]>("SELECT * FROM agent_calls WHERE child_request_id=?").get(childRequestId);
     return row === null ? null : callRecord(row);
+  }
+  /**
+   * Settled outcomes of local calls per target: the calls that ended `completed` or `failed` with their last update (the terminal
+   * transition, after which a row never changes) at or after `since`. `medianMs` is the median of `updated_at - created_at` over the
+   * completed ones (the mean of the two middle values for an even count). There is no index on the target columns, so each call is
+   * one scan of this table, which retention keeps small; targets are batched so a directory listing costs one scan per 200 targets.
+   */
+  targetOutcomes(targets: ReadonlyArray<{ ownerAccountId: string; agentId: string }>, since: number): TargetOutcomes[] {
+    const from = int(since);
+    const out: TargetOutcomes[] = [];
+    for (let at = 0; at < targets.length; at += 200) {
+      const chunk = targets.slice(at, at + 200);
+      const pairs = chunk.map(() => "(?,?)").join(",");
+      const args: Array<string | number> = [from, ...chunk.flatMap(target => [text(target.ownerAccountId), text(target.agentId)])];
+      const counts = this.#db.query<{ o: string; a: string; completed: number; failed: number; last: number }, Array<string | number>>(
+        `SELECT target_owner_account_id AS o, target_agent_id AS a, SUM(state='completed') AS completed, SUM(state='failed') AS failed, MAX(updated_at) AS last
+         FROM agent_calls WHERE child_kind='personal' AND state IN ('completed','failed') AND updated_at>=?
+         AND (target_owner_account_id,target_agent_id) IN (VALUES ${pairs}) GROUP BY o,a`).all(...args);
+      const medians = new Map(this.#db.query<{ o: string; a: string; median: number }, Array<string | number>>(
+        `SELECT o, a, AVG(d) AS median FROM (
+           SELECT o, a, d, ROW_NUMBER() OVER (PARTITION BY o,a ORDER BY d,call_id) AS rn, COUNT(*) OVER (PARTITION BY o,a) AS n FROM (
+             SELECT target_owner_account_id AS o, target_agent_id AS a, call_id, MAX(updated_at-created_at,0) AS d
+             FROM agent_calls WHERE child_kind='personal' AND state='completed' AND updated_at>=?
+             AND (target_owner_account_id,target_agent_id) IN (VALUES ${pairs})))
+         WHERE rn IN ((n+1)/2,(n+2)/2) GROUP BY o,a`).all(...args).map(row => [`${row.o}\u0000${row.a}`, row.median] as const));
+      for (const row of counts) out.push({ ownerAccountId: row.o, agentId: row.a, completed: row.completed, failed: row.failed, lastActiveAt: row.last, medianMs: medians.get(`${row.o}\u0000${row.a}`) ?? null });
+    }
+    return out;
+  }
+  /** Newest calls that went to a local target, whatever their state, for the target owner's own view; a full scan like `targetOutcomes`. */
+  recentCallsTo(target: { ownerAccountId: string; agentId: string }, limit: number): AgentCallRecord[] {
+    const n = Math.min(Math.max(int(limit, 1), 1), 100);
+    return this.#db.query<CallRow, [string, string, number]>(`SELECT * FROM agent_calls WHERE child_kind='personal' AND target_owner_account_id=? AND target_agent_id=?
+      ORDER BY created_at DESC,call_id LIMIT ?`).all(text(target.ownerAccountId), text(target.agentId), n).map(callRecord);
   }
   /** Calls in the chain plus the root task, which has no call row. */
   chainSize(chainId: string): number {

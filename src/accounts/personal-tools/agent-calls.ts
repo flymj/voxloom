@@ -18,6 +18,7 @@ import type { ArtifactGrantSource, ArtifactRecord } from "./artifact-store.ts";
 import type { TeamRole, TeamSnapshot } from "./team-snapshot.ts";
 import { memberOf } from "./team-snapshot.ts";
 import { peerCardOf, type AgentPeerCard } from "../agent-capability.ts";
+import { AgentRecordReader, agentRecordLine } from "./agent-record.ts";
 import { rankPeers } from "../agent-peer-rank.ts";
 import { PersonalCollaborationError, type AgentCallRecord, type MessagePart, type PersonalCollaborationStore } from "./collaboration-store.ts";
 
@@ -119,12 +120,16 @@ const settled = (state: AgentCallState): boolean => isTerminalCallState(state) |
 export class AgentCallCoordinator {
   readonly #o: AgentCallCoordinatorOptions;
   readonly #now: () => number;
+  readonly #records: AgentRecordReader;
   readonly #wakers = new Map<string, Set<() => void>>();
   /** Child events that arrived before their call row was bound to the child (a child that ends within its own admission). */
   readonly #early = new Map<string, EarlyEvent>();
   #starting = 0;
 
-  constructor(options: AgentCallCoordinatorOptions) { this.#o = options; this.#now = options.now ?? Date.now; }
+  constructor(options: AgentCallCoordinatorOptions) {
+    this.#o = options; this.#now = options.now ?? Date.now;
+    this.#records = new AgentRecordReader({ targetOutcomes: (targets, since) => options.store.targetOutcomes(targets, since) }, { now: this.#now });
+  }
 
   port(parent: AgentCallParent): AgentCallExecutionPort {
     return {
@@ -198,7 +203,17 @@ export class AgentCallCoordinator {
     return this.#callable(parent).filter(agent => keyOf(agent) !== self && !changedMember(parent.team, agent));
   }
 
-  #cardOf(agent: CallableAgent): AgentPeerCard {
+  /** The cards of `agents`, each with its observed record when it is a local Agent that handled delegated work recently. */
+  #cardsOf(agents: readonly CallableAgent[]): AgentPeerCard[] {
+    const cards = agents.map(agent => this.#profileCardOf(agent));
+    const local = cards.flatMap((card, index) => card.kind === "local" ? [index] : []);
+    const records = this.#records.recordsOf(local.map(index => ({ ownerAccountId: cards[index]!.ownerAccountId, agentId: cards[index]!.agentId })));
+    local.forEach((index, at) => { const record = records[at]; if (record !== null && record !== undefined) cards[index] = { ...cards[index]!, record }; });
+    return cards;
+  }
+  #cardOf(agent: CallableAgent): AgentPeerCard { return this.#cardsOf([agent])[0]!; }
+
+  #profileCardOf(agent: CallableAgent): AgentPeerCard {
     try { const card = agent.card?.(); if (card !== undefined) return card; } catch { /* the directory row below still describes it */ }
     return peerCardOf({ ownerAccountId: agent.ownerAccountId, agentId: agent.agentId, name: agent.name, kind: agent.kind ?? "local", serviceProfile: { intro: agent.summary },
       maxTaskRuntimeSeconds: agent.maxTaskRuntimeSeconds }, { ownerDisplayName: "", viewer: "other" });
@@ -214,22 +229,25 @@ export class AgentCallCoordinator {
       ...(agent.expectedOutputs ? { expected_outputs: agent.expectedOutputs.slice(0, 1000) } : {}), ...(agent.suggestedWaitSeconds ? { suggested_wait_seconds: agent.suggestedWaitSeconds } : {}) };
   }
   /** The plain view plus the owner-written card fields; a team's own `when_to_call` for the member stays in place of the owner's. */
-  #richView(agent: CallableAgent, card: AgentPeerCard) {
+  #richView(agent: CallableAgent, card: AgentPeerCard, withRecord = true) {
     const whenToCall = agent.whenToCall ? undefined : clip(card.whenToCall, 200);
     return { ...this.#plainView(agent), ...(card.strengths.length === 0 ? {} : { strengths: card.strengths }),
-      ...(whenToCall ? { when_to_call: whenToCall } : {}), ...(card.notFor === "" ? {} : { not_for: clip(card.notFor, 200) }) };
+      ...(whenToCall ? { when_to_call: whenToCall } : {}), ...(card.notFor === "" ? {} : { not_for: clip(card.notFor, 200) }),
+      ...(withRecord && card.record !== undefined ? { record: agentRecordLine(card.record) } : {}) };
   }
 
   /**
    * Every callable target, with the card fields when they fit. A result must stay under what the Runtime accepts, so an
-   * oversized list first falls back to the plain rows and then drops trailing targets (reported as `omitted`; find reaches them).
+   * oversized list first drops the record lines, then falls back to the plain rows, and then drops trailing targets (reported as
+   * `omitted`; find reaches them).
    */
   #list(parent: AgentCallParent): unknown {
     const agents = this.#listable(parent);
-    const rich = agents.map(agent => this.#richView(agent, this.#cardOf(agent)));
+    const cards = this.#cardsOf(agents);
     // Room for the wrapper and the `omitted` counter.
     const budget = AGENT_CALL_LIST_BUDGET_BYTES - 64;
-    let targets: unknown[] = rich;
+    let targets: unknown[] = agents.map((agent, index) => this.#richView(agent, cards[index]!));
+    if (jsonBytes(targets) > budget) targets = agents.map((agent, index) => this.#richView(agent, cards[index]!, false));
     if (jsonBytes(targets) > budget) targets = agents.map(agent => this.#plainView(agent));
     let omitted = 0;
     if (jsonBytes(targets) > budget) {
@@ -248,11 +266,15 @@ export class AgentCallCoordinator {
 
   /** Lexical ranking over the same set `list` shows; deterministic, no model call. */
   #find(parent: AgentCallParent, query: string, limit: number): unknown {
-    const cards = this.#listable(parent).map(agent => ({ ...this.#cardOf(agent), agent }));
+    const listable = this.#listable(parent);
+    const cards = this.#cardsOf(listable).map((card, index) => ({ ...card, agent: listable[index]! }));
     const matches = rankPeers(query, cards, limit);
-    const rich = matches.map(match => ({ ...this.#richView(match.card.agent, match.card), score: match.score, matched: match.matched }));
+    const view = (withRecord: boolean) => matches.map(match => ({ ...this.#richView(match.card.agent, match.card, withRecord), score: match.score, matched: match.matched }));
     // At most eight rows, so the plain rows always fit.
-    const targets = jsonBytes(rich) > AGENT_CALL_LIST_BUDGET_BYTES - 64 ? matches.map(match => ({ ...this.#plainView(match.card.agent), score: match.score, matched: match.matched })) : rich;
+    const budget = AGENT_CALL_LIST_BUDGET_BYTES - 64;
+    let targets = view(true);
+    if (jsonBytes(targets) > budget) targets = view(false);
+    if (jsonBytes(targets) > budget) targets = matches.map(match => ({ ...this.#plainView(match.card.agent), score: match.score, matched: match.matched }));
     const result = agentCallFindResultSchema.safeParse({ targets });
     return result.success ? result.data : fail("agent_call_failed");
   }
@@ -265,6 +287,7 @@ export class AgentCallCoordinator {
       agent_id: agent.agentId, owner_account_id: agent.ownerAccountId, name: agent.name.slice(0, 400), owner_name: card.ownerDisplayName.slice(0, 400), kind: card.kind,
       specialty: card.specialty, tagline: card.tagline, intro: card.intro, strengths: card.strengths, when_to_call: card.whenToCall, not_for: card.notFor, examples: card.examples,
       skills: card.skills, knowledge: card.knowledge, tools: card.tools, max_task_runtime_seconds: agent.maxTaskRuntimeSeconds,
+      ...(card.record === undefined ? {} : { record: card.record }),
       ...this.#teamFields(agent), ...(agent.whenToCall ? { team_when_to_call: agent.whenToCall.slice(0, 1000) } : {}),
     });
     return result.success ? result.data : fail("agent_call_failed");
@@ -596,6 +619,8 @@ export class AgentCallCoordinator {
     try {
       this.#o.store.transition(callId, state, { now: this.#now(), ...(reason === null ? {} : { reason }), ...(resultText === null || resultText === "" ? {} : { resultText }) });
     } catch (error) { if (!(error instanceof PersonalCollaborationError)) throw error; }
+    // The target's record changed with this settlement; a stale one would hide it from the next describe.
+    try { const call = this.#o.store.getById(callId); if (call !== null) this.#records.forget({ ownerAccountId: call.targetOwnerAccountId, agentId: call.targetAgentId }); } catch { /* the cache expires on its own */ }
     this.#wake(callId);
   }
 

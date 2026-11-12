@@ -540,6 +540,14 @@ export const personalScheduleRunsSchema = z.object({ runs: z.array(z.object({
 
 export const personalAgentGrantsSchema = z.object({ groups: z.array(z.object({ groupId: text(), name: text(80) }).strict()).max(200) }).strict();
 
+/** The owner's page of an Agent's delegation record (see agent-record.ts); the caller's name and the task id appear only for calls the owner started. */
+export const personalAgentRecordSchema = z.object({
+  record: z.object({ windowDays: z.literal(30), handled: z.number().int().min(1), completed: z.number().int().min(0), failed: z.number().int().min(0),
+    medianSeconds: z.number().int().min(0).nullable(), lastActiveAt: z.string().datetime().nullable() }).strict().nullable(),
+  recent: z.array(z.object({ callId: text(), at: z.number().int().min(0), state: z.enum(["submitted", "running", "input_required", "auth_required", "completed", "failed", "cancelled", "unknown"]),
+    durationSeconds: z.number().int().min(0).nullable(), callerAgentName: text(400).nullable(), taskId: text(128).nullable() }).strict()).max(20),
+}).strict();
+
 export const PERSONAL_AGENT_GRANTS_MAX_REFS = 32;
 export interface PersonalAgentGrants {
   groups: Array<{ groupId: string; name: string }>;

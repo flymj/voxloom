@@ -1,4 +1,5 @@
 import { servicePortrait } from "./service-profile.ts";
+import { parseAgentRecord, renderAgentRecord } from "./record.ts";
 import { featureOn } from "../../core/features.ts";
 import type { EditorView } from "../../core/editor.ts";
 import { button, check, el, field, input, note, select, status, tableScroll } from "../../ui/dom.ts";
@@ -17,7 +18,7 @@ import type { StatusKind } from "../../ui/index.ts";
 
 export { createAgentList, type ListFilters } from "./list.ts";
 
-const sections = [["basic", "基本与模型"], ["instructions", "指令"], ["capabilities", "能力"], ["workspaces", "工作目录"], ["intro", "介绍"], ["advanced", "高级"]] as const;
+const sections = [["basic", "基本与模型"], ["instructions", "指令"], ["capabilities", "能力"], ["workspaces", "工作目录"], ["intro", "介绍"], ["record", "协作记录"], ["advanced", "高级"]] as const;
 const limitLabels: Record<typeof limitKeys[number], string> = { maxConcurrentTasks: "并发任务数", maxChildAgentsPerTask: "每任务子 Agent 数", maxTaskRuntimeSeconds: "单任务执行上限（秒）", maxChildRuntimeSeconds: "子 Agent 执行上限（秒）", maxToolCallsPerTask: "每任务工具调用次数" };
 const CJK = /[㐀-鿿]/u;
 export interface AgentEditorActions {
@@ -34,6 +35,8 @@ export interface AgentEditorActions {
   manageMcp?(): void;
   /** Scope for GET /knowledge/visible; without it the plain textarea is used. */
   kbs?: SkillPickerContext;
+  /** The owner's 协作记录 section (GET /api/auth/v1/agents/:id/record); without it the section is not shown. */
+  record?: SkillPickerContext & { openTask(taskId: string): void };
   /** Scope for GET /mcp/available; without it no MCP section is shown. */
   mcp?: SkillPickerContext;
   /** 「已用于 N 个会话 [管理会话]」; absent for the operator. count() is null while unknown. */
@@ -109,10 +112,23 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     const section = el("section", "config-section va-section"); section.id = "section-" + id; section.append(el("h2", "", label)); sectionNodes.set(id, section);
     // R9: 介绍 (the service profile) is edited by the platform operator only.
     if (id === "intro" && actions.operator !== true) { section.hidden = true; continue; }
+    if (id === "record" && (!actions.record || !initial.objectId)) { section.hidden = true; continue; }
     const control = button(label, () => switchSection(id), ""); nav.append(control); navButtons.set(id, control); contents.append(section);
   }
   const basic = sectionNodes.get("basic")!, instructions = sectionNodes.get("instructions")!, resources = sectionNodes.get("capabilities")!, workspaces = sectionNodes.get("workspaces")!;
-  const introSection = sectionNodes.get("intro")!, advanced = sectionNodes.get("advanced")!;
+  const introSection = sectionNodes.get("intro")!, advanced = sectionNodes.get("advanced")!, recordSection = sectionNodes.get("record")!;
+  let recordLoaded = false;
+  async function loadRecord() {
+    const ctx = actions.record, agentId = state.objectId;
+    if (!ctx || !agentId || recordLoaded || disposed || !node.isConnected) return;
+    recordLoaded = true;
+    const body = el("div"); body.append(note("正在读取协作记录…")); recordSection.replaceChildren(el("h2", "", "协作记录"), body);
+    try {
+      ctx.guard(); const payload = await ctx.request(`/api/auth/v1/agents/${encodeURIComponent(agentId)}/record`); ctx.guard();
+      if (disposed || !ctx.isCurrent()) return;
+      recordSection.replaceChildren(el("h2", "", "协作记录"), renderAgentRecord(parseAgentRecord(payload), taskId => ctx.openTask(taskId)));
+    } catch { if (!disposed && ctx.isCurrent()) { recordLoaded = false; body.replaceChildren(note("协作记录读取失败，稍后重试。")); } }
+  }
   const operator = actions.operator === true;
   // The platform-only controls are built either way (their state machine is shared) but only mounted for the operator,
   // or in 基本与模型 for a participant who opened an existing non-local Agent (so it is never a trap).
@@ -633,7 +649,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   return {
     node,
     section: () => activeSection,
-    load: async () => { await Promise.all([loadSkills(), loadKbs()]); },
+    load: async () => { await Promise.all([loadSkills(), loadKbs(), loadRecord()]); },
     dispose() { disposed = true; disposeEffective(); },
     updateModels(next: ModelChoices, message: string) {
       catalog = next; modelMessage = message;

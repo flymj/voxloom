@@ -78,9 +78,14 @@ export class PersonalAgentResolver {
     return row !== null && row.enabled && row.kind === "local" && row.pzoneAccess === "public" ? view(row) : null;
   }
 
+  /** True when the enabled account itself owns the Agent (a granted or shared one does not count). */
+  ownsAgent(userId: string, agentId: string): boolean {
+    return this.accounts.getUser(userId)?.enabled === true && this.catalog.rowsOf(userId).some(row => row.agentId === agentId);
+  }
+
   /** Groups an Agent the caller owns is granted to (read-only for the owner); null when the caller does not own it. */
   grantsOfOwnAgent(userId: string, agentId: string): Array<{ groupId: string; name: string }> | null {
-    if (this.accounts.getUser(userId)?.enabled !== true || !this.catalog.rowsOf(userId).some(row => row.agentId === agentId)) return null;
+    if (!this.ownsAgent(userId, agentId)) return null;
     return this.accounts.groupsGrantedAgent({ ownerAccountId: userId, agentId });
   }
 

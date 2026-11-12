@@ -266,6 +266,27 @@ test("f) A finds and describes a peer through the executor: the card fields reac
   expect(f.calls(aId)).toHaveLength(0); // discovery starts no child
 }, 90_000);
 
+test("g) after a delegated child completes, a later describe of that target carries a record", async () => {
+  const f = await fixture();
+  f.upstream.scripts.ALPHA = [
+    () => ({ tool: "agent_call.describe", args: { target: target(f, "BETA") } }),
+    () => ({ tool: "agent_call.call", args: { target: target(f, "BETA"), message: `${marker("BETA")} ${REQ}` } }),
+    () => ({ tool: "agent_call.describe", args: { target: target(f, "BETA") } }),
+    () => ({ tool: "agent_call.list", args: {} }),
+  ];
+  f.upstream.finals.ALPHA = "A-FINAL-ANSWER"; f.upstream.finals.BETA = "B-RESULT-TEXT";
+  const aId = (await f.start("ALPHA", "delegate then look")).request.requestId;
+  await f.until(aId, v => v.status === "completed");
+  expect(f.upstream.seen.ALPHA.missing).toEqual([]);
+  const results = f.upstream.seen.ALPHA.results.map(result => JSON.parse(result).output);
+  expect(results).toHaveLength(4);
+  expect(results[0]).not.toHaveProperty("record");
+  expect(results[1]).toMatchObject({ state: "completed", result_text: "B-RESULT-TEXT" });
+  expect(results[2].record).toMatchObject({ windowDays: 30, handled: 1, completed: 1, failed: 0, medianSeconds: expect.any(Number), lastActiveAt: expect.any(String) });
+  const listed = results[3].targets.find((row: { agent_id: string }) => row.agent_id === f.agents.BETA.agentId);
+  expect(listed.record).toStartWith("近30天被委派 1 次，完成 1，失败 0");
+}, 90_000);
+
 test("b) B asks a question: A's call returns input_required, send_input resumes B, B completes", async () => {
   const f = await fixture();
   f.upstream.scripts.ALPHA = [

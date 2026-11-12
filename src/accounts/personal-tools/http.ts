@@ -13,11 +13,12 @@ import { PersonalControlError } from "./control-validation.ts";
 import { PersonalScheduleError } from "./schedule-store.ts";
 import {
   personalAccountsSchema, personalAccountSchema, personalAuthSessionSchema, personalCallbackSchema,
-  personalAgentsSchema, personalAgentGrantsSchema, personalAgentGrantsQuerySchema, PERSONAL_AGENT_GRANTS_MAX_REFS, type PersonalAgentGrants, PERSONAL_AGENTS_MAX, personalScheduleSchema, personalScheduleDetailSchema, personalScheduleUpdateSchema, personalScheduleCreateSchema, personalScheduleRunsSchema, personalSchedulesSchema, PERSONAL_SCHEDULE_RUNS_MAX, type PersonalSchedulesPort, personalDecisionSchema, personalEmptySchema, personalPublishBodySchema, personalPublishStateSchema, personalReplySchema, personalResumeSchema, personalTaskCreateSchema,
+  personalAgentsSchema, personalAgentGrantsSchema, personalAgentGrantsQuerySchema, personalAgentRecordSchema, PERSONAL_AGENT_GRANTS_MAX_REFS, type PersonalAgentGrants, PERSONAL_AGENTS_MAX, personalScheduleSchema, personalScheduleDetailSchema, personalScheduleUpdateSchema, personalScheduleCreateSchema, personalScheduleRunsSchema, personalSchedulesSchema, PERSONAL_SCHEDULE_RUNS_MAX, type PersonalSchedulesPort, personalDecisionSchema, personalEmptySchema, personalPublishBodySchema, personalPublishStateSchema, personalReplySchema, personalResumeSchema, personalTaskCreateSchema,
   personalCollaborationDetailSchema, personalTaskFilterSchema, personalTaskSchema, personalTaskSummarySchema, personalTeamCheckSchema, personalTeamLimitsSchema, personalTeamPreviewSchema, personalTraceSchema, personalUuidSchema, PERSONAL_TRACE_PAGE,
   type PersonalAgentView, type PersonalArtifactDownload, type PersonalHttpAuth, type PersonalHttpService, type PersonalTaskFilter, type PersonalTaskView, TeamRevisionConflict,
 } from "./http-contract.ts";
 import type { PersonalProvider } from "./model.ts";
+import type { AgentOwnerRecord } from "./agent-record.ts";
 import { mcpEntryInputSchema, mcpEntryViewSchema } from "./mcp-entry-store.ts";
 import type { RunEventLog } from "./run-events/log-store.ts";
 import { TERMINAL_CODES } from "./run-events/model.ts";
@@ -273,6 +274,7 @@ type Route =
   | { kind: "accounts" | "tasks" | "createTask" | "taskSummary" | "agents" | "models" | "schedules" | "scheduleCreate" }
   | { kind: "scheduleRuns" | "scheduleDetail" | "scheduleUpdate"; id: string }
   | { kind: "agentGrants"; agentId: string }
+  | { kind: "agentRecord"; agentId: string }
   | { kind: "agentGrantsQuery" }
   | { kind: "agentEntries" }
   | { kind: "agentEntry"; agentId: string }
@@ -352,6 +354,8 @@ function route(path: string, method: string): Route {
   if (team && method === "GET") return { kind: team[2] === "check" ? "teamCheck" : "teamPreview", id: input(personalUuidSchema, team[1]) };
   const grants = /^\/api\/auth\/v1\/agents\/([A-Za-z0-9._-]{1,128})\/grants$/.exec(path);
   if (grants && method === "GET") return { kind: "agentGrants", agentId: grants[1]! };
+  const record = /^\/api\/auth\/v1\/agents\/([A-Za-z0-9._-]{1,128})\/record$/.exec(path);
+  if (record && method === "GET") return { kind: "agentRecord", agentId: record[1]! };
   const scheduleDetail = /^\/api\/auth\/v1\/personal-schedules\/([^/]+)$/.exec(path);
   if (scheduleDetail && (method === "GET" || method === "PATCH")) return { kind: method === "GET" ? "scheduleDetail" : "scheduleUpdate", id: input(personalUuidSchema, scheduleDetail[1]) };
   const schedule = /^\/api\/auth\/v1\/personal-schedules\/([^/]+)\/(runs|pause|resume|delete)$/.exec(path);
@@ -531,6 +535,7 @@ export class PersonalHttp {
   private readonly schedules: PersonalSchedulesPort | null;
   private readonly agentGrantsFor: ((userId: string, refs: Array<{ ownerAccountId: string; agentId: string }>) => PersonalAgentGrants) | null;
   private readonly ownedAgentGrants: ((userId: string, agentId: string) => Array<{ groupId: string; name: string }> | null) | null;
+  private readonly ownedAgentRecord: ((userId: string, agentId: string) => AgentOwnerRecord | null) | null;
   private readonly twin: TwinHttpPort | null;
   private readonly twinInstances: TwinInstancesHttpPort | null;
 
@@ -539,7 +544,7 @@ export class PersonalHttp {
    * handler, because it shares this controller's cookie-only auth, account-marker checks, no-store headers and strict
    * output parsing. Without it the route answers 503.
    */
-  constructor(options: { origin: string; allowOrigin?: (request: Request) => boolean; auth: PersonalHttpAuth; service: PersonalHttpService; plugins?: PersonalPluginHttpService; agents?: (userId: string) => PersonalAgentView[]; models?: (userId: string) => Array<Record<string, unknown>>; runEvents?: PersonalRunEventsPort; schedules?: PersonalSchedulesPort; twin?: TwinHttpPort; twinInstances?: TwinInstancesHttpPort; ownedAgentGrants?: (userId: string, agentId: string) => Array<{ groupId: string; name: string }> | null; agentGrantsFor?: (userId: string, refs: Array<{ ownerAccountId: string; agentId: string }>) => PersonalAgentGrants }) {
+  constructor(options: { origin: string; allowOrigin?: (request: Request) => boolean; auth: PersonalHttpAuth; service: PersonalHttpService; plugins?: PersonalPluginHttpService; agents?: (userId: string) => PersonalAgentView[]; models?: (userId: string) => Array<Record<string, unknown>>; runEvents?: PersonalRunEventsPort; schedules?: PersonalSchedulesPort; twin?: TwinHttpPort; twinInstances?: TwinInstancesHttpPort; ownedAgentGrants?: (userId: string, agentId: string) => Array<{ groupId: string; name: string }> | null; ownedAgentRecord?: (userId: string, agentId: string) => AgentOwnerRecord | null; agentGrantsFor?: (userId: string, refs: Array<{ ownerAccountId: string; agentId: string }>) => PersonalAgentGrants }) {
     let canonical = false;
     try {
       const url = new URL(options.origin);
@@ -558,6 +563,7 @@ export class PersonalHttp {
     this.runEvents = options.runEvents ?? null;
     this.schedules = options.schedules ?? null;
     this.ownedAgentGrants = options.ownedAgentGrants ?? null;
+    this.ownedAgentRecord = options.ownedAgentRecord ?? null;
     this.agentGrantsFor = options.agentGrantsFor ?? null;
   }
 
@@ -761,6 +767,13 @@ export class PersonalHttp {
           if (groups === null) return fail("not_found");
           return { groups };
         }, personalAgentGrantsSchema);
+        case "agentRecord": return await reply(async () => {
+          if (this.ownedAgentRecord === null) throw new Error("record unavailable");
+          // An Agent the caller does not own looks exactly like a missing one.
+          const record = this.ownedAgentRecord(userId, selected.agentId);
+          if (record === null) return fail("not_found");
+          return record;
+        }, personalAgentRecordSchema);
         case "agentGrantsQuery": {
           const refs = grantsRefs(url);
           return await reply(async () => {

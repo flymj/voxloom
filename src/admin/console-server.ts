@@ -1569,6 +1569,11 @@ export async function startAdminConsole(options: {
         agents: userId => agentResolver!.list(userId),
         models: userId => listTenantModels(options.paths, userId),
         ownedAgentGrants: (userId, agentId) => agentResolver!.grantsOfOwnAgent(userId, agentId),
+        ownedAgentRecord: (userId, agentId) => {
+          if (!agentResolver!.ownsAgent(userId, agentId)) return null;
+          const names = new Map(agentResolver!.list(userId).map(view => [`${view.ownerAccountId}/${view.agentId}`, view.name] as const));
+          return personalService!.agentCollaborationRecord(userId, agentId, caller => names.get(`${caller.ownerAccountId}/${caller.agentId}`) ?? null);
+        },
         agentGrantsFor: (userId, refs) => agentResolver!.grantsFor(userId, refs),
         schedules: createSchedulesPort(personalService!.schedules(), Date.now, (record, userId) => personalService!.assertScheduleGroupOwner(record, userId), (userId, agent) => personalService!.assertScheduleCreate(userId, agent)),
         runEvents: { log: personalService!.runEventLog, approvalActive: (taskId) => personalService!.runEventApproval(taskId) } });

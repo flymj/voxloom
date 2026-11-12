@@ -1106,3 +1106,43 @@ test("an unavailable QCA choice preserves the local continuous-task capability",
   const kind = h.byId("field-kind"); kind.value = "qca"; kind.dispatch("change");
   expect(h.draft()).toMatchObject({ kind: "local", continuousTask: { enabled: true } });
 });
+
+test("协作记录 section: owner-only, read-only, aggregate plus recent delegated tasks, and only openable rows link", async () => {
+  const requests: string[] = [], opened: string[] = [];
+  const payload = {
+    record: { windowDays: 30, handled: 12, completed: 10, failed: 2, medianSeconds: 240, lastActiveAt: "2026-11-10T08:00:00.000Z" },
+    recent: [
+      { callId: "c1", at: Date.UTC(2026, 10, 10, 8, 0, 0), state: "completed", durationSeconds: 240, callerAgentName: "项目协调", taskId: "task-1" },
+      { callId: "c2", at: Date.UTC(2026, 10, 9, 8, 0, 0), state: "failed", durationSeconds: 5400, callerAgentName: null, taskId: null },
+      { callId: "c3", at: Date.UTC(2026, 10, 8, 8, 0, 0), state: "running", durationSeconds: null, callerAgentName: null, taskId: "task-3" },
+    ],
+  };
+  const record = { isCurrent: () => true, guard() {}, request: async (path: string) => { requests.push(path); return payload; }, openTask: (id: string) => { opened.push(id); } };
+  const h = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model" }, undefined, true, undefined, undefined, undefined, undefined, undefined, undefined, undefined, { operator: false, record });
+  await h.ui.load(); await flush();
+  expect(requests).toEqual(["/api/auth/v1/agents/existing/record"]);
+  const text = h.document.body.textContent as string;
+  for (const part of ["协作记录", "近 30 天被委派 12 次，完成 10，失败 2，完成任务的中位耗时 4 分钟", "项目协调", "已完成", "失败", "进行中", "1.5 小时", "其他账号"]) expect(text).toContain(part);
+  const links = h.document.body.querySelectorAll("button").filter((node: TestNode) => node.textContent === "查看协作");
+  expect(links).toHaveLength(2);
+  links[0]!.click(); expect(opened).toEqual(["task-1"]);
+  expect(h.document.body.querySelectorAll("button").filter((node: TestNode) => node.textContent === "协作记录")).toHaveLength(1);
+});
+
+test("协作记录 section is absent without the owner action or for an unsaved Agent, and a failed read says so", async () => {
+  const without = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model" }, undefined, true, undefined, undefined, undefined, undefined, undefined, undefined, undefined, { operator: false });
+  await without.ui.load();
+  expect(without.document.body.querySelectorAll("button").some((node: TestNode) => node.textContent === "协作记录")).toBe(false);
+  const fresh = await editorHarness({ displayName: "A" }, undefined, false, undefined, undefined, undefined, undefined, undefined, undefined, undefined, { operator: false, record: { isCurrent: () => true, guard() {}, request: async () => { throw new Error("must not be asked"); }, openTask() {} } });
+  await fresh.ui.load();
+  expect(fresh.document.body.querySelectorAll("button").some((node: TestNode) => node.textContent === "协作记录")).toBe(false);
+  const failing = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model" }, undefined, true, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+    { operator: false, record: { isCurrent: () => true, guard() {}, request: async () => { throw new Error("boom"); }, openTask() {} } });
+  await failing.ui.load(); await flush();
+  expect(failing.document.body.textContent as string).toContain("协作记录读取失败");
+  const empty = await editorHarness({ displayName: "A", instructions: "x", modelId: "fixture:model" }, undefined, true, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+    { operator: false, record: { isCurrent: () => true, guard() {}, request: async () => ({ record: null, recent: [] }), openTask() {} } });
+  await empty.ui.load(); await flush();
+  expect(empty.document.body.textContent as string).toContain("近 30 天没有被其他 Agent 委派并结束的任务");
+  expect(empty.document.body.textContent as string).toContain("还没有被委派过的任务");
+});

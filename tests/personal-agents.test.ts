@@ -7,6 +7,8 @@ import { AccountHttp } from "../src/accounts/http.ts";
 import { AgentCatalog } from "../src/accounts/agent-catalog.ts";
 import { PersonalAgentResolver } from "../src/accounts/personal-tools/agents.ts";
 import { PersonalHttp } from "../src/accounts/personal-tools/http.ts";
+import { agentOwnerRecord } from "../src/accounts/personal-tools/agent-record.ts";
+import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
 import type { PersonalHttpService } from "../src/accounts/personal-tools/http-contract.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { Registry } from "../src/storage/registry.ts";
@@ -41,11 +43,14 @@ async function fixture() {
   const resolver = new PersonalAgentResolver(new AgentCatalog(paths, accounts), accounts);
   const service = new Proxy({}, { get: () => () => { throw new Error("service must not be reached"); } }) as PersonalHttpService;
   const auth = new AccountHttp(accounts, origin);
-  const http = new PersonalHttp({ origin, auth, service, agents: userId => resolver.list(userId), ownedAgentGrants: (userId, agentId) => resolver.grantsOfOwnAgent(userId, agentId), agentGrantsFor: (userId, refs) => resolver.grantsFor(userId, refs) });
+  const control = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => control.close());
+  const ownedAgentRecord = (userId: string, agentId: string) => resolver.ownsAgent(userId, agentId)
+    ? agentOwnerRecord(control.collaboration(), { ownerAccountId: userId, agentId, now: Date.now() }, caller => resolver.list(userId).find(view => view.ownerAccountId === caller.ownerAccountId && view.agentId === caller.agentId)?.name ?? null) : null;
+  const http = new PersonalHttp({ origin, auth, service, agents: userId => resolver.list(userId), ownedAgentRecord, ownedAgentGrants: (userId, agentId) => resolver.grantsOfOwnAgent(userId, agentId), agentGrantsFor: (userId, refs) => resolver.grantsFor(userId, refs) });
   const get = (session: typeof alice | null) => http.handle(new Request(origin + AGENTS, {
     headers: session ? { cookie: `voxloom_session=${session.sessionToken}`, "x-voxloom-account-id": session.user.userId } : {},
   }));
-  return { alice, bob, aliceMine, aliceShared, bobPrivate, bobPublic, platformPublic, platformPrivate, resolver, http, get, accounts, aliceRegistry, bobRegistry };
+  return { control, alice, bob, aliceMine, aliceShared, bobPrivate, bobPublic, platformPublic, platformPrivate, resolver, http, get, accounts, aliceRegistry, bobRegistry };
 }
 
 test("the agents endpoint requires an authenticated session", async () => {
@@ -201,4 +206,42 @@ test("agent-grants: malformed or oversized lists are 400, and an unauthenticated
   expect((await grantsGet(f, f.alice, Array.from({ length: 32 }, (_, i) => `${uuid}/agent_${i}`).join(",")))!.status).toBe(200);
   expect((await grantsGet(f, null, good))!.status).toBe(401);
   expect((await grantsGet(f, f.alice, encodeURIComponent(good)))!.status).toBe(200);
+});
+
+test("owner record route: the owner sees the aggregate and recent calls, a caller of a shared Agent gets the same 404 as for a missing one", async () => {
+  const f = await fixture();
+  const group = f.accounts.createGroup({ name: "Team" });
+  f.accounts.setGroupMembers(group.groupId, [f.alice.user.userId]);
+  f.accounts.setGroupAgents(group.groupId, [{ ownerAccountId: f.bob.user.userId, agentId: f.bobPrivate.agentId }]);
+  const store = f.control.collaboration(), bobId = f.bob.user.userId, aliceId = f.alice.user.userId, now = Date.now();
+  const call = (userId: string, n: number, callerAgentId: string, state: "completed" | "failed") => {
+    const { record } = store.createCall({ userId, parentRequestId: `req-${n}`, parentToolCallId: `tool-${n}`, callerOwnerAccountId: userId, callerAgentId,
+      target: { ownerAccountId: bobId, agentId: f.bobPrivate.agentId }, chainId: `chain-${n}`, depth: 1, path: ["a", "b"], deadlineAt: null, now: now - 90_000 });
+    store.transition(record.callId, state, { now: now - 30_000, ...(state === "failed" ? { reason: "child_failed" } : {}) });
+  };
+  call(bobId, 1, f.bobPublic.agentId, "completed");
+  call(aliceId, 2, f.aliceMine.agentId, "failed");
+  const get = async (session: typeof f.alice | null, agentId: string, method = "GET") => (await f.http.handle(new Request(origin + AGENTS + "/" + agentId + "/record", {
+    method, headers: session ? { cookie: `voxloom_session=${session.sessionToken}`, "x-voxloom-account-id": session.user.userId, origin } : {} })))!;
+  const own = await get(f.bob, f.bobPrivate.agentId);
+  expect(own.status).toBe(200);
+  expect(own.headers.get("cache-control")).toBe("no-store");
+  const body = await own.json() as { record: { handled: number; completed: number; failed: number }; recent: Array<Record<string, unknown>> };
+  expect(body.record).toMatchObject({ handled: 2, completed: 1, failed: 1, windowDays: 30 });
+  expect(body.recent).toHaveLength(2);
+  const mine = body.recent.find(row => row.taskId === "req-1")!, theirs = body.recent.find(row => row.state === "failed")!;
+  expect(mine).toMatchObject({ callerAgentName: "Bob public", state: "completed", durationSeconds: 60 });
+  // A call another account started: state, time and duration only; neither the caller's Agent nor its task is named.
+  expect(theirs).toMatchObject({ callerAgentName: null, taskId: null, durationSeconds: 60 });
+  expect(JSON.stringify(body)).not.toContain(f.aliceMine.agentId);
+  expect(JSON.stringify(body)).not.toContain("req-2");
+  // The granted caller, another account's Agent, a missing Agent and an Agent id that exists only for someone else look alike.
+  const shared = await get(f.alice, f.bobPrivate.agentId), foreign = await get(f.alice, f.bobPublic.agentId), missing = await get(f.alice, "no-such-agent");
+  expect([shared.status, foreign.status, missing.status]).toEqual([404, 404, 404]);
+  expect(await shared.json()).toEqual(await missing.json());
+  expect((await get(null, f.bobPrivate.agentId)).status).toBe(401);
+  expect((await get(f.bob, f.bobPrivate.agentId, "POST")).status).toBe(404);
+  const query = await f.http.handle(new Request(origin + AGENTS + "/" + f.bobPrivate.agentId + "/record?x=1", { headers: { cookie: `voxloom_session=${f.bob.sessionToken}`, "x-voxloom-account-id": bobId } }));
+  expect(query!.status).toBe(400);
+  expect((await get(f.alice, f.aliceMine.agentId)).status).toBe(200);
 });

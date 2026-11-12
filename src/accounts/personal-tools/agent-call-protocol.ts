@@ -97,6 +97,8 @@ export const agentCallTargetViewSchema = z.object({
   max_task_runtime_seconds: z.number().int().min(1).nullable(),
   /** Owner-written card fields, present when filled in. `when_to_call` is the team's wording for a team member (below), else the owner's, cut to 200. */
   strengths: z.array(strengthTag).max(8).optional(), not_for: z.string().max(200).optional(),
+  /** One line of observed history (design 2026-11-12 §6); absent when the target has no recent delegated work, which is not a bad sign. */
+  record: z.string().max(120).optional(),
   /** Team role view; present only when the caller coordinates a team (design 2026-10-08 §2.2). */
   role: z.string().max(60).optional(), when_to_call: z.string().max(1000).optional(),
   expected_outputs: z.string().max(1000).optional(), suggested_wait_seconds: z.number().int().min(1).max(AGENT_CALL_LIMITS.maxWaitSeconds).optional(),
@@ -109,6 +111,11 @@ export const agentCallListResultSchema = z.object({
 export const agentCallFindResultSchema = z.object({
   targets: z.array(agentCallTargetViewSchema.extend({ score: z.number().int().min(1), matched: z.array(z.string().max(20)).max(12) }).strict()).max(8),
 }).strict();
+/** Observed delegation history of a target over the last 30 days; absent when it handled nothing in that window. */
+export const agentCallRecordSchema = z.object({
+  windowDays: z.literal(30), handled: z.number().int().min(1), completed: z.number().int().min(0), failed: z.number().int().min(0),
+  medianSeconds: z.number().int().min(0).nullable(), lastActiveAt: z.string().max(40).nullable(),
+}).strict();
 const labelList = (max: number) => z.array(z.string().max(80)).max(max);
 /** The full card of one callable target; team fields appear only for a coordinator's team members. */
 export const agentCallDescribeResultSchema = z.object({
@@ -117,6 +124,7 @@ export const agentCallDescribeResultSchema = z.object({
   strengths: z.array(strengthTag).max(8), when_to_call: z.string().max(300), not_for: z.string().max(300), examples: z.array(z.string().max(250)).max(4),
   skills: labelList(64), knowledge: labelList(16), tools: labelList(16),
   max_task_runtime_seconds: z.number().int().min(1).nullable(),
+  record: agentCallRecordSchema.optional(),
   role: z.string().max(60).optional(), team_when_to_call: z.string().max(1000).optional(),
   expected_outputs: z.string().max(1000).optional(), suggested_wait_seconds: z.number().int().min(1).max(AGENT_CALL_LIMITS.maxWaitSeconds).optional(),
 }).strict();
@@ -163,5 +171,5 @@ export const AGENT_CALL_INSTRUCTION = [
   "agent_call.submit 只提交不等待，之后用 agent_call.get / wait 取结果；agent_call.cancel 取消。",
   "目标的 max_task_runtime_seconds 是它单次运行的时长上限，null 表示不限时；wait_seconds 只是本次观察窗口，必要时多次 wait。",
   "每次调用都由系统按你的身份和权限独立检查，调用深度、次数和总预算有限，预算不足时会明确告知；请把子任务写清楚范围、截止要求和完成标准，不要把同一件事重复提交。",
-  "要把任务交给擅长领域之外的 Agent 前，先用 find 或 list 看看谁合适：优先选 when_to_call 与任务相符的，不要把 not_for 里写明的任务交给它；list 返回 omitted 时说明还有未列出的，用 find 查找。回答时说明哪些部分由谁完成。",
+  "record 是系统观察到的近 30 天被委派记录，没有 record 只表示近期没有记录、不是差评，选人时与擅长是否对口一起权衡。要把任务交给擅长领域之外的 Agent 前，先用 find 或 list 看看谁合适：优先选 when_to_call 与任务相符的，不要把 not_for 里写明的任务交给它；list 返回 omitted 时说明还有未列出的，用 find 查找。回答时说明哪些部分由谁完成。",
 ].join("");

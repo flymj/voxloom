@@ -71,7 +71,7 @@ export function createAgentCallCapabilityProvider(options: AgentCallCapabilityOp
     provider_id: AGENT_CALL_PROVIDER_ID, revision: "1", namespace: AGENT_CALL_NAMESPACE,
     operations: {
       list: {
-        description: "列出你当前可以调用的 Agent：agent_id、owner_account_id、名称、简介，以及填写过的擅长（strengths）、何时调用（when_to_call）和不适合的任务（not_for）。不接受任何参数；可调用范围由系统按你的身份和权限决定。结果带 omitted 时表示还有未列出的 Agent，用 find 查找。",
+        description: "列出你当前可以调用的 Agent：agent_id、owner_account_id、名称、简介，以及填写过的擅长（strengths）、何时调用（when_to_call）和不适合的任务（not_for），有近期委派记录时还有一行 record。不接受任何参数；可调用范围由系统按你的身份和权限决定。结果带 omitted 时表示还有未列出的 Agent，用 find 查找。",
         parameters: { type: "object", properties: {}, additionalProperties: false },
       },
       find: {
@@ -79,7 +79,7 @@ export function createAgentCallCapabilityProvider(options: AgentCallCapabilityOp
         parameters: { type: "object", additionalProperties: false, required: ["query"], properties: { query: { type: "string", minLength: 1, maxLength: 500 }, limit: { type: "integer", minimum: 1, maximum: 8 } } },
       },
       describe: {
-        description: "查看一位你可调用的 Agent 的完整名片：专长、一句话介绍、简介、擅长、何时调用、不适合的任务、示例任务，以及它的技能、知识库、工具和单次运行时长上限。target 来自 list 或 find；不可调用的 Agent 与 call 一样被拒绝。",
+        description: "查看一位你可调用的 Agent 的完整名片：专长、一句话介绍、简介、擅长、何时调用、不适合的任务、示例任务，以及它的技能、知识库、工具、单次运行时长上限和近 30 天的委派记录 record（没有则省略）。target 来自 list 或 find；不可调用的 Agent 与 call 一样被拒绝。",
         parameters: { type: "object", additionalProperties: false, required: ["target"], properties: { target } },
       },
       call: {
