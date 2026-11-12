@@ -437,3 +437,34 @@ for (const status of ["failed", "cancelled", "partial"] as const) {
     expect(f.service.runEventLog.finalBody(id)).toBeNull();
   });
 }
+
+test("a model-side fatal keeps the answer already produced and states the model error", async () => {
+  const f = await fixture({ call: null });
+  const gate = Promise.withResolvers<void>();
+  const runtime = {
+    run: async (input: { correlationId: string }, options?: { onEvent?: (event: Record<string, unknown>) => void }) => {
+      options?.onEvent?.({ type: "model.request.attempt.failed", sequence: 1, occurred_at: Date.now() / 1000, data: { status: 502, retry_decision: "no_retry" } });
+      await gate.promise;
+      return { correlationId: input.correlationId, runtimeSessionId: "s", runtimeRunId: "model-fatal-run", status: "failed" as const, resultText: "", errorText: "" };
+    },
+    runStatus: async () => "failed",
+    cancelCodingTask: async () => {},
+  };
+  const service = new PersonalToolsService({ platformRoot: f.root, isUserEnabled: () => true,
+    resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["a1.workitem.get"] }),
+    execution: { paths: f.paths, inProcessForTests: { runtime: async () => runtime }, driver: f.driver, loadAgent: (_p, ref) => f.registry.getAgent(ref.agentId) } });
+  cleanups.push(() => service.close());
+  try {
+    const created = await service.createTask(A, f.input());
+    const id = created.request.requestId;
+    // The model had already streamed this draft when the provider failed.
+    service.runEventLog.appendBatch(id, A, false, [{ source: { taskId: id, runRound: 1, sourceSeq: 900 }, event: { kind: "body.delta", outputId: "answer", delta: "已完成的分析" } }]);
+    gate.resolve();
+    for (let i = 0; i < 400 && (await service.task(A, id)).status !== "failed"; i += 1) await Bun.sleep(25);
+    expect((await service.task(A, id)).status).toBe("failed");
+    const outcome = await service.channelTaskOutcome(A, id);
+    expect(outcome).toMatchObject({ status: "failed", reason: "runtime_failed", resultText: "已完成的分析" });
+    expect(outcome.modelFailureLine).toContain("502");
+    expect(service.runEventLog.terminal(id)?.event).toMatchObject({ kind: "terminal", code: "failed", resultOutputId: "result" });
+  } finally { gate.resolve(); }
+}, 60_000);

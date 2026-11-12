@@ -95,3 +95,57 @@ test("prune keeps a retained task by age and by count, and prunes it once the ho
     expect(log.terminal("c0")).toBeNull();
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test("recoverableBody keeps the live answer draft and excludes progress", () => {
+  const root = mkdtempSync(join(tmpdir(), "run-event-partial-"));
+  try {
+    const log = new RunEventLog(root);
+    log.appendBatch("t1", "u1", false, [
+      { source: src(1), event: { kind: "body.commit", outputId: "host-progress:1", text: "正在检查", purpose: "progress" } },
+      { source: src(2), event: { kind: "body.start", outputId: "answer" } },
+      { source: src(3), event: { kind: "body.delta", outputId: "answer", delta: "已经完成的分析" } },
+    ]);
+    expect(log.recoverableBody("t1")).toBe("已经完成的分析");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("recoverableBody uses committed answers when no draft remains", () => {
+  const root = mkdtempSync(join(tmpdir(), "run-event-partial-"));
+  try {
+    const log = new RunEventLog(root);
+    log.appendBatch("t1", "u1", false, [
+      { source: src(1), event: { kind: "body.commit", outputId: "answer-1", text: "第一段结果" } },
+      { source: src(2), event: { kind: "body.commit", outputId: "answer-2", text: "第二段结果" } },
+    ]);
+    expect(log.recoverableBody("t1")).toBe("第一段结果\n第二段结果");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("recoverableBody never returns discarded or progress-only text", () => {
+  const root = mkdtempSync(join(tmpdir(), "run-event-partial-"));
+  try {
+    const log = new RunEventLog(root);
+    log.appendBatch("t1", "u1", false, [
+      { source: src(1), event: { kind: "body.commit", outputId: "host-progress:1", text: "正在检查", purpose: "progress" } },
+      { source: src(2), event: { kind: "body.delta", outputId: "answer", delta: "作废的草稿" } },
+      { source: src(3), event: { kind: "body.reset", outputId: "answer", reasonCode: "safety_rejected" } },
+    ]);
+    expect(log.recoverableBody("t1")).toBeNull();
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("a model-side fatal publishes the salvaged draft as the failed result and keeps the model line", async () => {
+  const root = mkdtempSync(join(tmpdir(), "run-event-partial-"));
+  try {
+    const log = new RunEventLog(root);
+    const sink = new ParentEventSink({ log, taskId: "t1", userId: "u1", isTerminal: () => false });
+    await sink.accept({ source: [src(1), src(2)], events: [
+      { kind: "body.commit", outputId: "host-progress:1", text: "正在检查", purpose: "progress" },
+      { kind: "body.delta", outputId: "answer", delta: "已完成的部分结果" },
+    ] });
+    await sink.writeFinal("failed", { taskStatus: "failed", text: log.recoverableBody("t1"), reasonCode: "runtime_failed", modelFailureLine: "模型服务返回 HTTP 502（未重试）" });
+    expect(log.finalBody("t1")).toBe("已完成的部分结果");
+    expect(log.terminal("t1")?.event).toMatchObject({ kind: "terminal", code: "failed", reasonCode: "runtime_failed",
+      modelFailureLine: "模型服务返回 HTTP 502（未重试）", resultOutputId: "result" });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
