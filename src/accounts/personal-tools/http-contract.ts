@@ -92,7 +92,7 @@ export interface PersonalTaskView {
 export interface PersonalAttentionSource { taskId: string; agentName: string; depth: number }
 export interface PersonalCollaborationView {
   parent: { callId: string; parentRequestId: string; callerAgentId: string } | null;
-  children: Array<{ callId: string; childRequestId: string | null; targetAgentId: string; targetOwnerAccountId: string; state: string; depth: number }>;
+  children: Array<{ callId: string; childRequestId: string | null; targetAgentId: string; targetOwnerAccountId: string; state: string; depth: number; detached?: true | undefined }>;
   /** Artifact revisions this task may read (own, handed in, returned by its children); metadata only. Optional for older producers. */
   artifacts?: Array<{ artifactId: string; revisionId: string; kind: "text" | "json" | "file"; name: string; mediaType: string; sizeBytes: number;
     state: "available" | "expired"; origin: "self" | "child" | "parent" | "external" }> | undefined;
@@ -105,7 +105,7 @@ export interface PersonalCollaborationCall {
   counterpartRequestId: string | null;
   targetAgentId: string; targetOwnerAccountId: string;
   childKind: "personal" | "a2a"; state: string; depth: number; deadlineAt: number | null; reason: string | null;
-  remoteTaskId?: string | undefined; createdAt: number; updatedAt: number;
+  remoteTaskId?: string | undefined; createdAt: number; updatedAt: number; detached?: true | undefined;
   externalRefs: Array<{ id: string; name: string; mediaType: string; sizeBytes: number }>;
 }
 export interface PersonalCollaborationDetail {
@@ -432,6 +432,8 @@ export const personalTaskSchema = z.object({
     children: z.array(z.object({
       callId: personalUuidSchema, childRequestId: personalUuidSchema.nullable(), targetAgentId: text(200), targetOwnerAccountId: text(64),
       state: z.enum(["submitted", "running", "input_required", "auth_required", "completed", "failed", "cancelled", "unknown"]), depth: integer,
+      /** Submitted with `detached: true`: it outlives the lead's run and can be cancelled like any child task. */
+      detached: z.literal(true).optional(),
     }).strict()).max(64),
     artifacts: z.array(z.object({
       artifactId: personalUuidSchema, revisionId: personalUuidSchema, kind: z.enum(["text", "json", "file"]), name: text(200), mediaType: text(120),
@@ -464,7 +466,7 @@ export const personalCollaborationDetailSchema = z.object({
   calls: z.array(z.object({
     callId: personalUuidSchema, direction: z.enum(["child", "parent"]), counterpartRequestId: personalUuidSchema.nullable(), targetAgentId: label(200),
     targetOwnerAccountId: label(64), childKind: z.enum(["personal", "a2a"]), state: callState, depth: integer, deadlineAt: integer.nullable(), reason: z.string().max(400).nullable(),
-    remoteTaskId: label(400).optional(), createdAt: integer, updatedAt: integer,
+    remoteTaskId: label(400).optional(), createdAt: integer, updatedAt: integer, detached: z.literal(true).optional(),
     externalRefs: z.array(z.object({ id: label(400), name: label(400), mediaType: label(200), sizeBytes: integer }).strict()).max(64),
   }).strict()).max(65),
   messages: z.array(z.object({
@@ -539,6 +541,14 @@ export const personalScheduleRunsSchema = z.object({ runs: z.array(z.object({
 }).strict() satisfies z.ZodType<PersonalScheduleRunView>).max(PERSONAL_SCHEDULE_RUNS_MAX) }).strict();
 
 export const personalAgentGrantsSchema = z.object({ groups: z.array(z.object({ groupId: text(), name: text(80) }).strict()).max(200) }).strict();
+
+/** The owner's page of an Agent's delegation record (see agent-record.ts); the caller's name and the task id appear only for calls the owner started. */
+export const personalAgentRecordSchema = z.object({
+  record: z.object({ windowDays: z.literal(30), handled: z.number().int().min(1), completed: z.number().int().min(0), failed: z.number().int().min(0),
+    medianSeconds: z.number().int().min(0).nullable(), lastActiveAt: z.string().datetime().nullable() }).strict().nullable(),
+  recent: z.array(z.object({ callId: text(), at: z.number().int().min(0), state: z.enum(["submitted", "running", "input_required", "auth_required", "completed", "failed", "cancelled", "unknown"]),
+    durationSeconds: z.number().int().min(0).nullable(), callerAgentName: text(400).nullable(), taskId: text(128).nullable() }).strict()).max(20),
+}).strict();
 
 export const PERSONAL_AGENT_GRANTS_MAX_REFS = 32;
 export interface PersonalAgentGrants {

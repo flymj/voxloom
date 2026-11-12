@@ -85,7 +85,7 @@ test("account-prefixed senders use ordinary intake, full Runtime authority and s
       requestedCapabilities: ["read", "write"], repositoryRoot: realpathSync(own.coding.rootPath),
       knowloomKbs: own.agent.knowloomKbs });
     const instructions = own.runtime.calls[0]!.instructions.join("\n");
-    expect(instructions).toContain(own.peer.displayName);
+    expect(instructions).not.toContain(own.peer.displayName);
     expect(instructions).toContain(own.agent.instructions);
     expect(instructions).not.toContain(other.peer.displayName);
     expect(instructions).not.toContain(other.agent.instructions);

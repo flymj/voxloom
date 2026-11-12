@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DEFAULT_AGENT_CALL_LIMITS } from "../src/accounts/personal-tools/agent-call-limits.ts";
 import { renderTeamInstruction } from "../src/accounts/personal-tools/agent-run.ts";
 import type { PersonalAgentGrants, PersonalAgentView } from "../src/accounts/personal-tools/http-contract.ts";
 import { TeamRevisionConflict } from "../src/accounts/personal-tools/http-contract.ts";
@@ -106,6 +107,25 @@ test("warning: budget is tight when the members' waits outgrow the coordinator's
   // Without a suggested wait, the member's own single-run limit stands in for it.
   const inherited = checkTeam(input({ team: team({ members: [member(A, "analyst", "分析员")] }), usable: [view(A, "lead", { maxTaskRuntimeSeconds: 100 }), view(A, "analyst", { maxTaskRuntimeSeconds: 500 })] }));
   expect(codes(inherited.warnings)).toEqual(["budget_tight"]);
+});
+
+test("under the default global limits (the ceilings): a team limit can never exceed them, and the budget sum covers up to twelve members", () => {
+  const defaults = { ...DEFAULT_AGENT_CALL_LIMITS };
+  // Team limits are bounded by the same ceilings as the default, so policy_above_global stays silent unless an admin lowered the setting.
+  const ceilingTeam = team({ policy: { restrictCalls: false, maxChildrenPerTask: 12, maxDepth: 4, allowMemberToMember: true } });
+  expect(checkTeam(input({ team: ceilingTeam, globalLimits: defaults })).warnings).toEqual([]);
+  expect(codes(checkTeam(input({ team: ceilingTeam, globalLimits: { maxChildrenPerTask: 6, maxDepth: 2 } })).warnings)).toEqual(["policy_above_global", "policy_above_global"]);
+  // An ordinary team (<= 6 members) is judged exactly as before: 6 x 100 s fits a 600 s coordinator.
+  const names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+  const mk = (count: number) => names.slice(0, count).map(id => member(A, id, "角色" + id, 100));
+  const usable = [view(A, "lead", { maxTaskRuntimeSeconds: 600 }), ...names.map(id => view(A, id))];
+  expect(codes(checkTeam(input({ team: team({ members: mk(6) }), usable, globalLimits: defaults })).warnings)).toEqual([]);
+  // Beyond six members the default no longer hides the sequential worst case: 8 x 100 s = 800 s > 600 s.
+  const eight = checkTeam(input({ team: team({ members: mk(8) }), usable, globalLimits: defaults }));
+  expect(codes(eight.warnings)).toEqual(["budget_tight"]);
+  expect(eight.warnings[0]!.message).toContain("800 秒");
+  // A stored admin cap of 6 keeps the old reading of the same team.
+  expect(codes(checkTeam(input({ team: team({ members: mk(8) }), usable, globalLimits: { maxChildrenPerTask: 6, maxDepth: 2 } })).warnings)).toEqual([]);
 });
 
 test("an unbounded coordinator has no tight runtime budget warning", () => {

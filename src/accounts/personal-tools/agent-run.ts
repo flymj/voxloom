@@ -52,14 +52,27 @@ export interface PersonalTeamContext {
 const oneLine = (text: string): string => text.replace(/\s+/gu, " ").trim();
 const refKey = (ref: { ownerAccountId: string; agentId: string }): string => `${ref.ownerAccountId}/${ref.agentId}`;
 const identity = (name: string, ref: { ownerAccountId: string; agentId: string }): string => `${name}（agent_id=${ref.agentId}，owner_account_id=${ref.ownerAccountId}）`;
-const factsLine = (member: TeamSnapshotMember): string | null => member.facts === undefined ? null
-  : `能力类型：${member.facts.capabilities.join("、") || "（无）"}；已启用技能：${member.facts.skills.join("、") || "（无）"}`;
+/** What the owner wrote about a member and what it has installed; absent parts are left out rather than printed as "（无）". */
+const factsLines = (member: TeamSnapshotMember): string[] => {
+  const facts = member.facts;
+  if (facts === undefined) return [];
+  const parts = [facts.capabilities?.length ? `能力类型：${facts.capabilities.join("、")}` : "", facts.strengths?.length ? `擅长：${facts.strengths.join("、")}` : "",
+    facts.skills.length > 0 ? `已启用技能：${facts.skills.join("、")}` : "", facts.knowledge?.length ? `知识库：${facts.knowledge.join("、")}` : "",
+    facts.tools?.length ? `工具：${facts.tools.join("、")}` : ""].filter(part => part !== "");
+  return [...(parts.length === 0 ? [] : [`   ${parts.join("；")}`]), ...(facts.whenToCall ? [`   自述适合：${oneLine(facts.whenToCall)}`] : [])];
+};
 
 /**
  * The host-generated team section (design 2026-10-10 §4.3), appended to the instructions after the Agent's own text so the
  * model cannot edit it. Pure, so the Console previews exactly what a run receives. The roster here is information; what the
  * Agent can actually call is whatever agent_call.list returns.
  */
+/** What a run without a team is told about the agent_call budget, from the limits that apply to it. */
+export function callLimitsInstruction(limits: { maxChildrenPerTask: number; maxDepth: number } = DEFAULT_AGENT_CALL_LIMITS): string {
+  const { maxChildrenPerTask: children, maxDepth: depth } = effectiveCallLimits(limits);
+  return `agent_call 限额：每个任务最多 ${children} 次子调用，调用深度最多 ${depth} 层，超出会被拒绝。`;
+}
+
 export function renderTeamInstruction(context: PersonalTeamContext): string {
   const { snapshot, role } = context;
   const link = context.deepLink ? [`本次协作记录：${context.deepLink}`] : [];
@@ -82,10 +95,10 @@ export function renderTeamInstruction(context: PersonalTeamContext): string {
   }
   const { maxChildrenPerTask: children, maxDepth: depth } = effectiveCallLimits(context.limits ?? DEFAULT_AGENT_CALL_LIMITS, snapshot.policy);
   const lines = [`## 团队工作流：${snapshot.name}`, "",
-    `你是这个团队的协调者，${snapshot.policy.restrictCalls ? "只能" : "优先"}通过 agent_call 调用下列成员完成工作，由你拆分任务、汇总结果并对最终答案负责。`, "", "团队成员："];
+    `你是这个团队的协调者，${snapshot.policy.restrictCalls ? "只能" : "优先"}通过 agent_call 调用下列成员完成工作，${snapshot.policy.restrictCalls ? "" : "成员无法胜任时也可以调用你有权使用的其他 Agent，"}由你拆分任务、汇总结果并对最终答案负责。`, "", "团队成员："];
   snapshot.members.forEach((member, index) => {
     lines.push(`${index + 1}. 角色「${member.role}」 Agent：${identity(member.name, member.ref)}`,
-      `   职责：${oneLine(member.effectiveBrief)}`, ...(factsLine(member) === null ? [] : [`   ${factsLine(member)}`]),
+      `   职责：${oneLine(member.effectiveBrief)}`, ...factsLines(member),
       `   何时调用：${oneLine(member.whenToCall) || "（未填写）"}`, `   期望产出：${oneLine(member.expectedOutputs) || "（未填写）"}`,
       `   建议等待：${member.suggestedWaitSeconds === null ? "参考 agent_call.list 的 max_task_runtime_seconds 选择有限观察窗口；null 表示任务不设时限，等待超时后继续观察同一调用" : `${member.suggestedWaitSeconds} 秒`}`);
   });

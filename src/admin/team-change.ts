@@ -5,8 +5,8 @@
 import type { AgentTeam, AgentTeamCreate } from "../domain.ts";
 import type { AgentChangeItem } from "./agent-change.ts";
 
-/** What a brand-new team is compared against: the default (narrowest) policy. */
-const DEFAULT_POLICY = { restrictCalls: true, maxChildrenPerTask: null, maxDepth: null, allowMemberToMember: false } as const;
+/** What a brand-new team is compared against: the create-time default policy (unrestricted, see agentTeamCreatePolicySchema). */
+const DEFAULT_POLICY = { restrictCalls: false, maxChildrenPerTask: null, maxDepth: null, allowMemberToMember: true } as const;
 
 const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
 

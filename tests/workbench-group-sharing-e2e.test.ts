@@ -13,19 +13,28 @@ import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
 import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
 import { ChannelTaskCoordinator } from "../src/accounts/personal-tools/channel-coordinator.ts";
 import { PersonalToolsService } from "../src/accounts/personal-tools/service.ts";
-import { resolveWorkbenchGroupSource } from "../src/channels/workbench/group-sharing.ts";
+import { resolveWorkbenchGroupSource, resolveWorkbenchShareChoices } from "../src/channels/workbench/group-sharing.ts";
+import { writeSettings } from "../src/config/settings.ts";
+import { startMockMcpServer } from "./fixtures/mcp-server.ts";
 import { createChannelDeliverySend, PrivateTaskDeliveryPump } from "../src/dispatch/private-task-delivery.ts";
 import { removeBuiltinFixture } from "./helpers/plugin-builtins.ts";
 import { WorkbenchRooms } from "../src/channels/workbench/rooms.ts";
 import { AgentCatalog } from "../src/accounts/agent-catalog.ts";
 
-test("signed-in Group members call an owner Agent through Workbench and receive isolated results", async () => {
+/** `lend`: the owner's share also lends the Agent's own knowledge base and the read tools of its own MCP server. */
+async function scenario(lend: boolean) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "wb-group-e2e-"))), paths = resolvePaths(root);
   const registry = Registry.open(paths.registryDb), accounts = registry.accounts();
   const register = async (username: string) => (await accounts.register({ username, password: "Password-123456" })).user;
   const owner = await register("owner"), member = await register("member"), other = await register("other");
   const tenant = prepareAccountTenant(paths, owner.userId), ownerRegistry = Registry.open(tenant.paths.registryDb);
-  const agent = ownerRegistry.createAgent({ displayName: "Release helper", instructions: "Keep the release identity.", modelId: "fixture.model" });
+  const agent = ownerRegistry.createAgent({ displayName: "Release helper", instructions: "Keep the release identity.", modelId: "fixture.model",
+    ...(lend ? { knowloomKbs: ["u:src/handbook"], mcpServers: ["quotes"] } : {}) });
+  const upstream = lend ? startMockMcpServer() : null;
+  if (upstream !== null) {
+    writeSettings(tenant.paths, { mcpServers: [{ serverId: "quotes", label: "Quotes", url: upstream.url, transport: "streamable-http", auth: { kind: "bearer" }, readOnly: false, timeoutMs: 5000, createdAt: new Date().toISOString() } as never] });
+    CredentialStore.open(tenant.paths.credentialsFile).putMcpCredential("quotes", { kind: "bearer", accessToken: upstream.accessToken });
+  }
   const group = accounts.createGroup({ name: "Engineering" });
   accounts.setGroupMembers(group.groupId, [owner.userId, member.userId, other.userId]);
   accounts.setWorkbenchAgentShare(owner.userId, agent.agentId, [group.groupId], []);
@@ -43,21 +52,28 @@ test("signed-in Group members call an owner Agent through Workbench and receive 
     privateTaskLedger: () => ledger, listen: { hostname: "127.0.0.1", port: 0 }, acceptInbound: async () => { throw new Error("Shared calls must use the task ledger"); } });
   const finish = Promise.withResolvers<{ status: string; resultText: string }>();
   const runs: Array<Record<string, any>> = [];
+  const lentKnowledge: Array<Record<string, any>> = [], lentMcp: Array<Record<string, any>> = [];
   const service = new PersonalToolsService({ platformRoot: root, isUserEnabled: id => accounts.getUser(id)?.enabled === true,
+    workbenchShareChoices: (request, delegation) => resolveWorkbenchShareChoices({ accounts, rooms }, request, delegation),
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: [] }),
-    execution: { paths, loadAgent: () => ownerRegistry.getAgent(agent.agentId), executor: { boundaryVerified: () => true, link: () => ({
+    execution: { paths, loadAgent: () => ownerRegistry.getAgent(agent.agentId),
+      // The knowledge and MCP hosts are recording doubles; the access the real preparer would make is reported to the real coordinator.
+      knowledge: async input => { lentKnowledge.push(input); await input.beforeAccess?.({ kbIds: [...input.requestedKbIds] } as never); return { grant: { kbIds: [...input.requestedKbIds] }, close: async () => {} } as never; },
+      mcp: { prepare: async (input: Record<string, any>) => { lentMcp.push(input); return null; }, list: () => [], tools: async () => ({ ok: false, reason: "failed" }), close: async () => {} } as never,
+      executor: { boundaryVerified: () => true, link: () => ({
       isLive: () => true, dispatchRun: async input => { runs.push(input); return { runRef: "shared-run", runtimeRunId: "rt-shared", taskId: "task-shared" }; },
       resumeRun: async () => ({ runtimeRunId: "rt-shared", taskId: "task-shared" }), runStatus: async () => ({ status: "completed" }),
       cancelRun: async () => {}, awaitRun: () => finish.promise, releaseRun: () => {},
     }) } },
   });
   service.executorCallbacks();
-  const coordinator = new ChannelTaskCoordinator({ ledger, tasks: service, resolveSender: () => null,
+  const coordinator: ChannelTaskCoordinator = new ChannelTaskCoordinator({ ledger, tasks: service, resolveSender: () => null,
     resolveCapabilitySource: resolveSource,
     workbenchRoomInput: intake => rooms.inputFor(intake),
     admission: ({ intake }) => "refused" in resolveSource(intake) ? { allowed: false, reason: "share_unavailable" } : { allowed: true },
     loadAgent: () => ownerRegistry.getAgent(agent.agentId), policyFor: () => ({ revision: 1, catalogRevision: 1, actionIds: [] }),
   });
+  service.setChannelPublisher(coordinator);
   const pump = new PrivateTaskDeliveryPump({ ledger, hostAccountId: PLATFORM_OWNER_ACCOUNT_ID,
     send: createChannelDeliverySend({} as never, undefined, adapter.privateTaskSink()!, id => registry.getConnection(id)) });
   const until = async (check: () => boolean | Promise<boolean>) => { for (let n = 0; n < 500; n++) { if (await check()) return; await Bun.sleep(10); } throw new Error("Shared task did not settle"); };
@@ -79,8 +95,9 @@ test("signed-in Group members call an owner Agent through Workbench and receive 
     const config = await call(`/shares/${agent.agentId}`, ownerHeaders);
     expect(config.status).toBe(200);
     expect(await config.json()).toMatchObject({ groupIds: [group.groupId], pluginIds: [], groups: [{ groupId: group.groupId, name: group.name }] });
-    const save = await fetch(`${origin}/api/workbench/v1/shares/${agent.agentId}`, { method: "PUT", headers: { ...ownerHeaders, origin, "content-type": "application/json" }, body: JSON.stringify({ groupIds: [group.groupId], pluginIds: [] }) });
+    const save = await fetch(`${origin}/api/workbench/v1/shares/${agent.agentId}`, { method: "PUT", headers: { ...ownerHeaders, origin, "content-type": "application/json" }, body: JSON.stringify({ groupIds: [group.groupId], pluginIds: [], ...(lend ? { knowledge: true, readTools: true } : {}) }) });
     expect(save.status).toBe(200);
+    expect(accounts.workbenchShareFor(member.userId, { ownerAccountId: owner.userId, agentId: agent.agentId })).toMatchObject({ knowledge: lend, readTools: lend });
     const opened = await call("/threads", memberHeaders, { agentId: session.agents[0]!.agentId });
     expect(opened.status).toBe(200);
     const { conversationId } = await opened.json() as { conversationId: string };
@@ -90,6 +107,10 @@ test("signed-in Group members call an owner Agent through Workbench and receive 
     const intake = ledger.listIntake({ limit: 10 })[0]!;
     expect(intake.userId).toBe(owner.userId);
     expect(runs[0]!.input.agentId).toBe(agent.agentId);
+    // The share decides what travels: both choices off, the run has neither; on, it has the Agent's own, under the owner's account.
+    expect(runs[0]!.input.knowloomKbs ?? []).toEqual(lend ? ["u:src/handbook"] : []);
+    expect(lentKnowledge.map(input => [input.userId, input.requestedKbIds])).toEqual(lend ? [[owner.userId, ["u:src/handbook"]]] : []);
+    expect(lentMcp.map(input => [input.ownerAccountId, input.serverIds, input.readCeiling])).toEqual(lend ? [[owner.userId, ["quotes"], true]] : []);
     finish.resolve({ status: "completed", resultText: "Release checked by the shared Agent." });
     await until(async () => {
       await coordinator.tick(); await pump.tick();
@@ -117,6 +138,9 @@ test("signed-in Group members call an owner Agent through Workbench and receive 
     expect(roomIntake.userId).toBe(owner.userId);
     expect(roomIntake.sender.subjectId).toBe(other.userId);
     expect(runs[1]!.input.instructions.join("\n")).toContain("本讨论群");
+    expect(runs[1]!.input.knowloomKbs ?? []).toEqual(lend ? ["u:src/handbook"] : []);
+    expect(lentKnowledge).toHaveLength(lend ? 2 : 0);
+    expect(lentMcp.map(input => [input.ownerAccountId, input.readCeiling])).toEqual(lend ? [[owner.userId, true], [owner.userId, true]] : []);
     await until(async () => { await coordinator.tick(); await pump.tick(); const view = await (await call(roomRoute, memberHeaders)).json() as { messages: Array<{ text: string }> }; return view.messages.some(row => row.text.includes("Release checked")); });
     const sharedHistory = await (await call(roomRoute, otherHeaders)).json() as { messages: Array<{ text: string }> };
     expect(sharedHistory.messages.some(row => row.text === "先一起讨论发布计划")).toBe(true);
@@ -132,6 +156,9 @@ test("signed-in Group members call an owner Agent through Workbench and receive 
   } finally {
     finish.resolve({ status: "cancelled", resultText: "" });
     await service.drain(); service.close(); await adapter.disconnect(connection.connectionId); leaf.stop(true);
-    ledger.close(); workspaces.close(); ownerRegistry.close(); registry.close(); removeBuiltinFixture(root);
+    ledger.close(); workspaces.close(); ownerRegistry.close(); registry.close(); upstream?.stop(); removeBuiltinFixture(root);
   }
-}, 20_000);
+}
+
+test("signed-in Group members call an owner Agent through Workbench and receive isolated results", () => scenario(false), 20_000);
+test("with the owner's share lending knowledge and read tools, a 1:1 shared run and a room run get the Agent's own, under the owner's account, and still deliver to the requester and the room", () => scenario(true), 20_000);

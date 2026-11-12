@@ -10,7 +10,7 @@
  *    bodies leave (body.start/delta/reset never do), questions become INPUT_REQUIRED, approvals become AUTH_REQUIRED.
  * Wire errors are the SDK's fixed ones; tokens, request ids and user ids never appear in a message.
  */
-import { publicCapabilitySummary } from "../agent-capability.ts";
+import { peerCardOf, publicCapabilitySummary } from "../agent-capability.ts";
 import { createHash } from "node:crypto";
 import { Role, Task, TaskState } from "@a2a-js/sdk";
 import type { AgentCard, Message, Part } from "@a2a-js/sdk";
@@ -456,7 +456,10 @@ export class A2aInboundServer {
   }
 
   #cardOf(agentId: string, view: PersonalAgentView): AgentCard {
-    const description = publicCapabilitySummary(view.serviceProfile);
+    // The remote caller is another party: the card carries the owner-written fields only, never skills, knowledge or tools.
+    const peer = peerCardOf({ ownerAccountId: view.ownerAccountId, agentId, name: view.name, serviceProfile: view.serviceProfile }, { ownerDisplayName: "", viewer: "other" });
+    const description = publicCapabilitySummary(peer);
+    const tags = [...new Set([peer.specialty, ...peer.strengths].filter(tag => tag !== ""))];
     return {
       name: view.name, description, version: String(view.revision), provider: undefined, documentationUrl: undefined,
       supportedInterfaces: [{ url: `${this.#options.origin}/a2a/agents/${agentId}`, protocolBinding: "JSONRPC", protocolVersion: "1.0", tenant: "" }],
@@ -464,8 +467,8 @@ export class A2aInboundServer {
       securitySchemes: { bearer: { scheme: { $case: "httpAuthSecurityScheme", value: { description: "VoxLoom A2A access key", scheme: "bearer", bearerFormat: "vlu" } } } },
       securityRequirements: [{ schemes: { bearer: { list: [] } } }],
       defaultInputModes: ["text/plain", "application/json", "application/octet-stream"], defaultOutputModes: ["text/plain"],
-      skills: [{ id: "default", name: view.name, description, tags: [view.serviceProfile?.specialty ?? ""].filter(tag => tag !== ""),
-        examples: [], inputModes: [], outputModes: [], securityRequirements: [] }],
+      skills: [{ id: "default", name: view.name, description, tags,
+        examples: peer.examples, inputModes: [], outputModes: [], securityRequirements: [] }],
       signatures: [],
     };
   }

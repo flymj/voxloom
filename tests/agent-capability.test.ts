@@ -35,7 +35,12 @@ test("autoRoleName trims, caps at 60 code points and suffixes collisions case-in
 });
 
 test("effectiveCallLimits is min(team, global, ceiling)", () => {
-  expect(effectiveCallLimits(DEFAULT_AGENT_CALL_LIMITS)).toEqual({ maxChildrenPerTask: 6, maxDepth: 2 });
+  expect(effectiveCallLimits(DEFAULT_AGENT_CALL_LIMITS)).toEqual({ maxChildrenPerTask: 12, maxDepth: 4 });
+  expect(DEFAULT_AGENT_CALL_LIMITS).toEqual({ maxChildrenPerTask: AGENT_CALL_LIMITS.maxChildrenPerTask, maxDepth: AGENT_CALL_LIMITS.maxDepth }); // budgets, not walls
+  // An explicitly stored admin value wins over the default; the team only tightens further.
+  expect(effectiveCallLimits({ maxChildrenPerTask: 6, maxDepth: 2 })).toEqual({ maxChildrenPerTask: 6, maxDepth: 2 });
+  expect(effectiveCallLimits({ maxChildrenPerTask: 6, maxDepth: 2 }, { maxChildrenPerTask: 9, maxDepth: 4 })).toEqual({ maxChildrenPerTask: 6, maxDepth: 2 });
+  expect(effectiveCallLimits(DEFAULT_AGENT_CALL_LIMITS, { maxChildrenPerTask: 3, maxDepth: 1 })).toEqual({ maxChildrenPerTask: 3, maxDepth: 1 });
   expect(effectiveCallLimits({ maxChildrenPerTask: 8, maxDepth: 3 }, { maxChildrenPerTask: 5, maxDepth: null })).toEqual({ maxChildrenPerTask: 5, maxDepth: 3 });
   expect(effectiveCallLimits({ maxChildrenPerTask: 4, maxDepth: 1 }, { maxChildrenPerTask: 9, maxDepth: 4 })).toEqual({ maxChildrenPerTask: 4, maxDepth: 1 });
   expect(effectiveCallLimits({ maxChildrenPerTask: 99, maxDepth: 99 })).toEqual({ maxChildrenPerTask: AGENT_CALL_LIMITS.maxChildrenPerTask, maxDepth: AGENT_CALL_LIMITS.maxDepth });

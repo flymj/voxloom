@@ -470,3 +470,12 @@ describe("KnowLoom KB reference grammar", () => {
     expect(parseKbRef("x/kb_a")).toBeNull();
   });
 });
+
+test("a stored channel event that still carries replyToConversationId parses", () => {
+  const stored = {
+    provider: "workbench", connectionId: "c", transportEventId: "t", conversationId: "agent:a",
+    conversationKind: "direct", senderId: "agent-b", mentioned: true, messageType: "text",
+    text: "【B 委派】\n任务", occurredAt: 1, receivedAt: 1, replyToConversationId: "agent:b",
+  };
+  expect(channelEventSchema.parse(stored)).toMatchObject({ text: "【B 委派】\n任务", conversationId: "agent:a" });
+});

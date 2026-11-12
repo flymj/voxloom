@@ -46,6 +46,8 @@ export interface WorkbenchPrivateTasksOptions {
   onOutput?(conversationId: string): void;
   /** True while the connection is this worker's own connected workbench connection (the only one a preview may belong to). */
   hasConnection?(connectionId: string): boolean;
+  /** A room execution's final reply was stored; called on every delivery of it, so the receiver must be idempotent. */
+  onRoomReply?(input: { connectionId: string; conversationId: string; messageId: string; text: string }): void;
 }
 
 interface Preview { connectionId: string; conversationId: string; content: string }
@@ -158,6 +160,9 @@ export class WorkbenchPrivateTasks implements WorkbenchPrivateTaskSink {
       hub.publish({ type: "finalized", conversationId, providerMessageId: input.deliveryId, presentation: { kind: "text", format: "text", text: input.text } });
     }
     this.#o.onOutput?.(conversationId);
+    if (input.kind === "result" && input.messageId !== undefined && conversationId.startsWith("roomtask:")) {
+      try { this.#o.onRoomReply?.({ connectionId, conversationId, messageId: input.messageId, text: input.text }); } catch { /* A relay that fails does not undo the stored reply. */ }
+    }
     // Result, failure and cancel end the task: the running state goes; a card still waiting stays decidable until its approval's own expiry.
     if ((input.kind === "result" || input.kind === "failure") && input.requestId !== null) {
       store.clearStatus(connectionId, conversationId, input.requestId);

@@ -48,7 +48,8 @@ async function fixture(options: { registry?: Registry; workspaces?: WorkspaceMan
 
   // The owner's Agent: a skill snapshot, one bearer-authenticated MCP server (secret in the tenant credential store),
   // one unauthenticated one, and a private model route whose key sits in the tenant runtime credentials.
-  const agent = tenantRegistry.createAgent({ displayName: "我的助手", instructions: "你是一个乐于助人的助手。", modelId: "my-private-model", thinkingEffort: "high" });
+  const agent = tenantRegistry.createAgent({ displayName: "我的助手", instructions: "你是一个乐于助人的助手。", modelId: "my-private-model", thinkingEffort: "high",
+    serviceProfile: { portrait: "robot", specialty: "助手", tagline: "", intro: "通用助手", example: "", strengths: ["答疑"], whenToCall: "日常问题", notFor: "不做法务", examples: ["解释一下"], cardFacts: "profile" } });
   const skillSource = join(root, "skill-src", "shout");
   mkdirSync(join(skillSource, "bin"), { recursive: true });
   writeFileSync(join(skillSource, "SKILL.md"), SKILL_MD);
@@ -219,6 +220,8 @@ test("import: model_missing needs a platform model; the Agent gets skills, MCP a
   expect(new AgentSkillStore(f.paths.root).list(agent.agentId).map(item => item.digest)).toEqual([f.skill.digest]);
   expect(agent.knowloomKbs).toEqual(view.knowledge.map(entry => entry.ref));
   expect(agent.mcpServers).toEqual(["gitlab", "docs"]);
+  // The card fields travel with the package and come back unchanged.
+  expect(agent.serviceProfile).toEqual({ portrait: "robot", specialty: "助手", tagline: "", intro: "通用助手", example: "", strengths: ["答疑"], whenToCall: "日常问题", notFor: "不做法务", examples: ["解释一下"], cardFacts: "profile" });
 
   // MCP: created on the platform with the same non-secret config; the bearer server has no credential => missing, and no bearer value exists.
   const servers = readSettings(f.paths).mcpServers;

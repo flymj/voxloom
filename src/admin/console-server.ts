@@ -71,11 +71,15 @@ import { resolveLocalExecution } from "../config/local-execution.ts";
 import { computeRequireDedicated, decideChannelAdmission, taskPermissionSource, decideWorkbenchAdmission, resolveWorkbenchSender } from "../accounts/personal-tools/channel-admission.ts";
 import { buildExecutorModelConfig, startExecutorLinkServer, type ExecutorLinkServer } from "../executor/link-server.ts";
 import { AccountHttp } from "../accounts/http.ts";
-import { PersonalAgentResolver } from "../accounts/personal-tools/agents.ts";
-import { CAPABILITY_MISSING_TEXT, publicCapabilitySummary } from "../accounts/agent-capability.ts";
+import { PersonalAgentResolver, personalAgentView } from "../accounts/personal-tools/agents.ts";
+import { CAPABILITY_MISSING_TEXT, publicCapabilitySummary, type AgentPeerCard } from "../accounts/agent-capability.ts";
 import { narrowCallables, TeamResolver } from "../accounts/agent-teams.ts";
+import type { CallableAgent } from "../accounts/personal-tools/agent-calls.ts";
+import { delegatedCallableAgents } from "../accounts/personal-tools/delegated-callables.ts";
 import { AgentCatalog } from "../accounts/agent-catalog.ts";
-import { resolveWorkbenchGroupSource } from "../channels/workbench/group-sharing.ts";
+import { resolveWorkbenchGroupSource, resolveWorkbenchShareChoices, sharedAgentsOf, sharedChildDelegation } from "../channels/workbench/group-sharing.ts";
+import { WorkbenchShareConsents } from "../channels/workbench/share-consents.ts";
+import { consultConversationId } from "../accounts/personal-tools/delegated-surface.ts";
 import { WorkbenchRooms } from "../channels/workbench/rooms.ts";
 import { PersonalHttp } from "../accounts/personal-tools/http.ts";
 import { LOGIN_LINK_REPLAY_DM, LoginLinkHttp } from "../accounts/login-link-http.ts";
@@ -120,7 +124,9 @@ import type { PersonalTaskPolicy } from "../accounts/personal-tools/model.ts";
 import { defaultPersonalTaskPolicy } from "../accounts/personal-tools/runtime-catalog.ts";
 import { resolvePersonalRehearsal } from "../accounts/personal-tools/rehearsal-driver.ts";
 import { tenantRegistryFile } from "../chat/directory.ts";
-import type { AgentRef } from "../chat/model.ts";
+import { PLATFORM_CHAT_OWNER_ID, type AgentRef } from "../chat/model.ts";
+import type { PersonalAgentView } from "../accounts/personal-tools/http-contract.ts";
+import { peerCardOfView, type PeerCardHost } from "../accounts/personal-tools/peer-card.ts";
 import { applyTenantProvisions } from "../accounts/provision-applier.ts";
 import { readManagedProviderProvisions } from "../accounts/provision-connection.ts";
 import { prepareAccountTenant } from "../accounts/tenant-layout.ts";
@@ -1090,6 +1096,7 @@ export async function startAdminConsole(options: {
       const agentCatalog = accountContext.catalog = new AgentCatalog(options.paths, registry.accounts());
       const workbenchRooms = new WorkbenchRooms({ registry, catalog: agentCatalog, ledger: () => channelLedger,
         shareInGroup: (groupId, ref) => registry.accounts().workbenchShareInGroup(groupId, ref) });
+      const shareConsents = new WorkbenchShareConsents({ registry, accounts: registry.accounts(), catalog: agentCatalog });
       const resolver = agentResolver = new PersonalAgentResolver(agentCatalog, registry.accounts());
       const teamResolver = new TeamResolver(options.paths, registry.accounts());
       const personalRoot = realpathSync(options.paths.root);
@@ -1097,13 +1104,25 @@ export async function startAdminConsole(options: {
       const machines = machineDirectory = new AccountMachineDirectory(options.paths, userId => registry.accounts().getUser(userId)?.enabled === true);
       if (rehearsal.warning !== null) console.warn(`VoxLoom ${rehearsal.warning}`);
       if (rehearsal.enabled) console.warn("VoxLoom 个人任务演练模式已开启：不连接 DWS，不执行任何真实个人操作。");
+      const peerCardHost: PeerCardHost = {
+        loadDefinition: ref => loadTenantAgentDefinition(options.paths, { ...ref, revision: 0 }),
+        ownerDisplayName: ownerAccountId => ownerAccountId === PLATFORM_CHAT_OWNER_ID ? "VoxLoom" : registry.accounts().getUser(ownerAccountId)?.displayName ?? "",
+      };
+      const peerCardOfViewFor = (viewerId: string, view: PersonalAgentView): AgentPeerCard => peerCardOfView(peerCardHost, viewerId, view);
+      const callableOfView = (viewerId: string, view: PersonalAgentView): CallableAgent => ({ ownerAccountId: view.ownerAccountId, agentId: view.agentId, revision: view.revision,
+        name: view.name.slice(0, 400), summary: (publicCapabilitySummary(view.serviceProfile) || CAPABILITY_MISSING_TEXT).slice(0, 400),
+        kind: view.kind, a2aCardUrl: view.a2aCardUrl, a2aAuth: view.a2aAuth, maxTaskRuntimeSeconds: view.maxTaskRuntimeSeconds,
+        card: () => peerCardOfViewFor(viewerId, view) });
       const teamAdmission: TeamAdmissionDeps = {
         teamsOfFresh: owner => teamResolver.teamsOfFresh(owner),
         coordinatedEnabledTeams: (owner, agentId) => teamResolver.coordinatedEnabledTeams(owner, agentId),
         usableAgents: id => resolver.list(id),
+        // Admission only asks for the initiator's own members, so the card is the owner's view of it.
         factsOf: view => {
-          const definition = loadTenantAgentDefinition(options.paths, { ownerAccountId: view.ownerAccountId, agentId: view.agentId, revision: 0 });
-          return definition === null ? undefined : { capabilities: [], skills: definition.skills.map(skill => skill.name) };
+          if (loadTenantAgentDefinition(options.paths, { ownerAccountId: view.ownerAccountId, agentId: view.agentId, revision: 0 }) === null) return undefined;
+          const card = peerCardOfViewFor(view.ownerAccountId, view);
+          return { skills: card.skills, ...(card.strengths.length === 0 ? {} : { strengths: card.strengths }), ...(card.whenToCall === "" ? {} : { whenToCall: card.whenToCall }),
+            ...(card.knowledge.length === 0 ? {} : { knowledge: card.knowledge }), ...(card.tools.length === 0 ? {} : { tools: card.tools }) };
         },
       };
       const platformKbs = await admin.knowloomKbs().catch(() => ({ markdown: "", kbs: [] }));
@@ -1121,11 +1140,20 @@ export async function startAdminConsole(options: {
         },
         isWorkbenchShareLive: (request, delegation) => {
           if (request.source.conversationId.startsWith("roomtask:")) return workbenchRooms.liveDelegation(request, delegation);
+          if (request.source.conversationId.startsWith("roomchild:")) return workbenchRooms.liveChildDelegation(request, delegation);
           if (delegation.requester.subjectKind !== "account") return false;
           const share = registry.accounts().workbenchShareFor(delegation.requester.subjectId, request.agent);
           const row = agentCatalog.get(request.agent);
           return share !== null && row?.enabled === true && share.revision === delegation.shareRevision
             && JSON.stringify([...share.pluginIds].sort()) === JSON.stringify([...delegation.pluginIds].sort());
+        },
+        workbenchShareChoices: (request, delegation) => resolveWorkbenchShareChoices({ accounts: registry.accounts(), rooms: workbenchRooms }, request, delegation),
+        workbenchConsult: {
+          revision: (requesterId, lead, ownAgentId) => {
+            const consent = shareConsents.read(requesterId, lead);
+            return consent !== null && consent.agentIds.includes(ownAgentId) ? registry.accounts().workbenchShareFor(requesterId, lead)?.revision ?? null : null;
+          },
+          count: (requesterId, lead) => shareConsents.read(requesterId, lead)?.agentIds.length ?? 0,
         },
         rehearsal: rehearsal.enabled,
         // R7: recorded on every task.admitted step.
@@ -1250,9 +1278,23 @@ export async function startAdminConsole(options: {
         // Check / preview / limits routes read through the very same deps, so a preview is the text the run would receive.
         teamTools: { admission: teamAdmission, grantsFor: (userId, refs) => resolver.grantsFor(userId, refs) },
         collaborationLink: requestId => publicOrigin === null ? null : `${publicOrigin}/#tasks/${requestId}/collab`,
-        agentCalls: { callableAgents: (userId, parent) => narrowCallables(resolver.list(userId).map(view => ({ ownerAccountId: view.ownerAccountId, agentId: view.agentId, revision: view.revision,
-          name: view.name.slice(0, 400), summary: (publicCapabilitySummary(view.serviceProfile) || CAPABILITY_MISSING_TEXT).slice(0, 400),
-          kind: view.kind, a2aCardUrl: view.a2aCardUrl, a2aAuth: view.a2aAuth, maxTaskRuntimeSeconds: view.maxTaskRuntimeSeconds })), { ref: parent.agent, team: parent.team, role: parent.role }),
+        agentCalls: { callableAgents: (userId, parent) => narrowCallables(resolver.list(userId).map(view => callableOfView(userId, view)), { ref: parent.agent, team: parent.team, role: parent.role }),
+          // A lead running under a delegation reaches only what its requester could open directly on that surface, and nothing else:
+          // never the lead owner's own Agents, never remote Agents, and a peer runs under the delegation a direct open would use.
+          delegatedCallables: (requesterId, surface, lead) => delegatedCallableAgents({
+            sharedPeers: id => sharedAgentsOf(registry.accounts(), agentCatalog, id).flatMap(({ ref, row }) => {
+              const delegation = sharedChildDelegation(registry.accounts(), id, ref);
+              return delegation === null ? [] : [{ view: personalAgentView(row), delegation }];
+            }),
+            roomPeers: (roomId, id) => workbenchRooms.peers(roomId, id).map(peer => ({ view: personalAgentView(peer.row), delegation: peer.delegation })),
+            consultPeers: (id, leadRef) => {
+              const consent = shareConsents.read(id, leadRef);
+              return consent === null ? [] : consent.agentIds.flatMap(agentId => {
+                const row = shareConsents.consultable(id, agentId);
+                return row === null ? [] : [{ view: personalAgentView(row), consult: { conversationId: consultConversationId(id, leadRef), consentRevision: consent.revision } }];
+              });
+            },
+            callableOf: callableOfView }, requesterId, surface, lead),
           // The owner's worker saved the token in the owner's tenant store; the parent reads that file (never the model) and
           // falls back to the platform store for a single-process deployment.
           a2a: { publicOrigin: publicOrigin ?? null, token: (owner, agentId) => {
@@ -1377,6 +1419,7 @@ export async function startAdminConsole(options: {
             return user === null ? null : { userId: user.userId };
           },
           workbenchRoomInput: intake => workbenchRooms.inputFor(intake),
+          workbenchRoomCancelled: intake => workbenchRooms.chainsCancelled(intake),
           deriveWorkbenchLoopIntake: (anchor, messageId, text) => workbenchRooms.deriveLoopSource(anchor, messageId, text),
           resolveCapabilitySource: intake => intake.provider === "workbench"
             ? intake.conversationId.startsWith("roomtask:") ? workbenchRooms.resolveSource(intake) : resolveWorkbenchGroupSource(registry.accounts(), intake)
@@ -1430,7 +1473,7 @@ export async function startAdminConsole(options: {
         questionActionConsumer.start();
         const loopSharing = new WorkbenchGroupSharing({registry, catalog:agentCatalog, ledger:()=>channelLedger, accountChoices:()=>[]});
         workbenchLoopTransport = new WorkbenchLoopTransport(personalRoot);
-        workbenchLoopConsumer = startWorkbenchLoopConsumer({transport:workbenchLoopTransport,ledger,coordinator,service:personalService,rooms:workbenchRooms,sharing:loopSharing,registry,paths:options.paths});
+        workbenchLoopConsumer = startWorkbenchLoopConsumer({transport:workbenchLoopTransport,ledger,coordinator,service:personalService,rooms:workbenchRooms,sharing:loopSharing,catalog:agentCatalog,registry,paths:options.paths});
         const loopService = personalService;
         const directLoop = (loop: import("../loops/store.ts").LoopRecord) => {
           const provider = (loop.source as { request?: { source?: { provider?: string } } } | null)?.request?.source?.provider;
@@ -1445,6 +1488,9 @@ export async function startAdminConsole(options: {
         loopScheduler.recover();
         const activeLoopScheduler = loopScheduler;
         personalService.setLoopLeaseGuard(() => activeLoopScheduler.ownsLease());
+        // Detached agent_call children report back to the conversation that dispatched them; calls that did not survive a restart settle first.
+        personalService.bindDetachedChannel({ conversationOf: requestId => coordinator.agentCallConversation(requestId), notify: callId => coordinator.notifyAgentCallSettled(callId) });
+        personalService.reconcileDetachedCalls();
         coordinator.start();
         loopScheduler.start();
       } catch {
@@ -1558,6 +1604,11 @@ export async function startAdminConsole(options: {
         agents: userId => agentResolver!.list(userId),
         models: userId => listTenantModels(options.paths, userId),
         ownedAgentGrants: (userId, agentId) => agentResolver!.grantsOfOwnAgent(userId, agentId),
+        ownedAgentRecord: (userId, agentId) => {
+          if (!agentResolver!.ownsAgent(userId, agentId)) return null;
+          const names = new Map(agentResolver!.list(userId).map(view => [`${view.ownerAccountId}/${view.agentId}`, view.name] as const));
+          return personalService!.agentCollaborationRecord(userId, agentId, caller => names.get(`${caller.ownerAccountId}/${caller.agentId}`) ?? null);
+        },
         agentGrantsFor: (userId, refs) => agentResolver!.grantsFor(userId, refs),
         schedules: createSchedulesPort(personalService!.schedules(), Date.now, (record, userId) => personalService!.assertScheduleGroupOwner(record, userId), (userId, agent) => personalService!.assertScheduleCreate(userId, agent)),
         runEvents: { log: personalService!.runEventLog, approvalActive: (taskId) => personalService!.runEventApproval(taskId) } });

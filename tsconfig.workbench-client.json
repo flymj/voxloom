@@ -1,0 +1,12 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2024", "DOM", "DOM.Iterable"],
+    "jsx": "react-jsx",
+    "types": ["bun"],
+    "baseUrl": ".",
+    "paths": { "@/*": ["src/channels/workbench/client/omb/*"] }
+  },
+  "include": ["src/skills/text-imports.d.ts", "src/channels/workbench/client/**/*.ts", "src/channels/workbench/client/**/*.tsx", "tests/workbench-client/**/*.ts", "tests/workbench-client/**/*.tsx", "tests/helpers/workbench-dom.ts", "tests/helpers/workbench-client-app.tsx", "tests/helpers/workbench-client-fixtures.ts", "tests/helpers/workbench-client-composer.tsx", "tests/helpers/workbench-client-css.ts", "tests/helpers/workbench-client-panels.tsx"],
+  "exclude": []
+}

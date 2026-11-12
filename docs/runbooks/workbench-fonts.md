@@ -19,13 +19,13 @@ Licences (SIL OFL 1.1) sit beside them: `LICENSE-Inter.txt`, `LICENSE-NotoSansSC
 
 - `src/channels/workbench/fonts.ts` imports each file with `with { type: "file" }` (embedded into the compiled binary as bunfs files; a source run reads the repository path) and imports `MANIFEST.json` as JSON (bundled inline).
 - `GET`/`HEAD /assets/fonts/<name>` (public, like the other `/assets/*` routes) serves one of exactly six whitelisted names, `content-type: font/woff2`, `cache-control: private, max-age=31536000, immutable`, `etag: "<sha256>"`, and 304 on a matching `if-none-match`. Any other name (unknown, `/`, `..`, `%`) is 404.
-- `GET /assets/workbench.css` returns the generated `@font-face` block followed by `WORKBENCH_CSS`. Each `src: url(...)` ends in `?v=<first 12 hex of the file sha256>`.
-- The page (`GET /`) is rendered with `renderWorkbenchHtml`, which fills the same `?v=` into the three `<link rel="preload" as="font">` tags (Inter, JetBrains Mono, Noto 400 a). Both come from `workbenchFontVersions()`, so CSS and HTML cannot disagree. Changing a font file changes its digest, hence its URL, hence the browser refetches.
+- `GET /assets/workbench.css` returns the generated `@font-face` block followed by the app stylesheet (`WORKBENCH_APP_CSS` from `src/channels/workbench/client/generated.ts`). The app stylesheet declares no `@font-face` of its own; the `--font-sans` and `--font-mono` tokens name the embedded families. Each `src: url(...)` ends in `?v=<first 12 hex of the file sha256>`.
+- The page (`GET /`) is rendered by `renderWorkbenchHtml` (`src/channels/workbench/app-html.ts`), which fills the same `?v=` into the three `<link rel="preload" as="font">` tags (Inter, JetBrains Mono, Noto 400 a). Both come from `workbenchFontVersions()`, so CSS and HTML cannot disagree. Changing a font file changes its digest, hence its URL, hence the browser refetches.
 - CSP is unchanged: `font-src 'self'` already covers it.
 
 ## Offline guarantee
 
-Every font is same-origin and comes from the VoxLoom binary; nothing is fetched from a CDN at build or run time. `scripts/smoke-compiled.ts` starts the compiled binary with `serve --workbench-port` and checks the font route (200, `font/woff2`, `immutable`, WOFF2 magic bytes) and that the CSS declares `@font-face` with `Noto Sans SC`.
+Every font is same-origin and comes from the VoxLoom binary; nothing is fetched from a CDN at build or run time. `scripts/smoke-compiled.ts` starts the compiled binary with `serve --workbench-port` and checks the font route (200, `font/woff2`, `immutable`, WOFF2 magic bytes), that the CSS declares `@font-face` with `Noto Sans SC`, that `/` serves the app document and `/assets/workbench.js` the app bundle, and that the retired `/next` is 404.
 
 ## Regenerating
 

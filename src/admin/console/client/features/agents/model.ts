@@ -12,8 +12,14 @@ export type AgentLimits = Record<typeof limitKeys[number], number | null>;
 export interface AgentServiceProfile {
   portrait: "engineering" | "project" | "research" | "panda" | "fox" | "cat" | "robot";
   specialty: string; tagline: string; intro: string; example: string;
+  /** Collaboration card fields; absent when never filled in (the server stores them only when present). */
+  strengths?: string[]; whenToCall?: string; notFor?: string; examples?: string[]; cardFacts?: "full" | "profile";
 }
 export const serviceProfileLimits = { specialty: 60, tagline: 100, intro: 600, example: 250 } as const;
+export const serviceProfileCardLimits = { strengths: 8, strengthChars: 40, whenToCall: 300, notFor: 300, examples: 3, exampleChars: 250 } as const;
+/** One entry per line or separated by commas (full- or half-width) or 、; blanks dropped. */
+export function parseListText(text: string): string[] { return text.split(/[\n,，、]/u).map(item => item.trim()).filter(item => item !== ""); }
+export const serviceProfileCardKeys = ["strengths", "whenToCall", "notFor", "examples", "cardFacts"] as const;
 export function emptyServiceProfile(): AgentServiceProfile {
   return { portrait: "engineering", specialty: "", tagline: "", intro: "", example: "" };
 }
@@ -135,15 +141,25 @@ function object(value: unknown): value is Record<string, unknown> { return value
 function invalidResponse(): ApiError { return new ApiError(502, "invalid_response", "Agent 数据格式异常，请重新加载。"); }
 const bounded = (value: unknown, min: number, max: number): value is string => typeof value === "string" && value.trim().length >= min && value.trim().length <= max;
 
+const plainProfileText = (text: string, paragraphs: boolean): boolean =>
+  !(paragraphs ? /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u : /[\u0000-\u001f\u007f-\u009f]/u).test(text)
+  && !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(text)
+  && !/<(?:\/?[a-z]|!|\?)[^>]*>/iu.test(text);
+const profileList = (value: unknown, items: number, chars: number): boolean => Array.isArray(value) && value.length <= items
+  && value.every(item => typeof item === "string" && item.trim().length >= 1 && item.length <= chars && plainProfileText(item, false));
 export function validServiceProfile(value: unknown): value is AgentServiceProfile {
+  const known = ["portrait", ...Object.keys(serviceProfileLimits), ...serviceProfileCardKeys];
   if (!object(value) || typeof value.portrait !== "string" || !["engineering", "project", "research", "panda", "fox", "cat", "robot"].includes(value.portrait)
-    || Object.keys(value).length !== 5 || Object.keys(value).some(key => key !== "portrait" && !Object.hasOwn(serviceProfileLimits, key))) return false;
+    || Object.keys(value).some(key => !known.includes(key)) || Object.keys(serviceProfileLimits).some(key => !Object.hasOwn(value, key))) return false;
+  const present = (key: string) => Object.hasOwn(value, key);
+  if ((present("strengths") && !profileList(value.strengths, serviceProfileCardLimits.strengths, serviceProfileCardLimits.strengthChars))
+    || (present("examples") && !profileList(value.examples, serviceProfileCardLimits.examples, serviceProfileCardLimits.exampleChars))
+    || (present("whenToCall") && !(typeof value.whenToCall === "string" && value.whenToCall.length <= serviceProfileCardLimits.whenToCall && plainProfileText(value.whenToCall, true)))
+    || (present("notFor") && !(typeof value.notFor === "string" && value.notFor.length <= serviceProfileCardLimits.notFor && plainProfileText(value.notFor, true)))
+    || (present("cardFacts") && value.cardFacts !== "full" && value.cardFacts !== "profile")) return false;
   return Object.entries(serviceProfileLimits).every(([key, max]) => {
     const text = value[key];
-    return typeof text === "string" && text.length <= max
-      && !(key === "intro" ? /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u : /[\u0000-\u001f\u007f-\u009f]/u).test(text)
-      && !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(text)
-      && !/<(?:\/?[a-z]|!|\?)[^>]*>/iu.test(text);
+    return typeof text === "string" && text.length <= max && plainProfileText(text, key === "intro");
   });
 }
 

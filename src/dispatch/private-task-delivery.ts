@@ -288,6 +288,8 @@ export interface WorkbenchPrivateTaskSink {
   deliver(input: {
     deliveryId: string; connectionId: string; conversationId: string; kind: DeliveryKind | null; dedupeKey: string | null;
     requestId: string | null; text: string; cardJson: string | null;
+    /** The intake the delivery belongs to, so a sink can tell which execution of a conversation produced it. */
+    messageId?: string;
   }): void | Promise<void>;
   /**
    * The live answer preview of a running private task (see `WorkbenchPrivateTasks`). Transient by design: nothing a preview shows
@@ -310,7 +312,7 @@ export function createChannelDeliverySend(
       if (delivery.targetKind === "robot") throw new PrivateTaskSendRejected("no direct recipient");
       try {
         await workbench.deliver({ deliveryId: delivery.deliveryId, connectionId: delivery.connectionId, conversationId: delivery.conversationId,
-          kind: delivery.kind ?? null, dedupeKey: delivery.dedupeKey ?? null, requestId: delivery.requestId ?? null, text: delivery.text, cardJson: delivery.cardJson ?? null });
+          kind: delivery.kind ?? null, dedupeKey: delivery.dedupeKey ?? null, requestId: delivery.requestId ?? null, text: delivery.text, cardJson: delivery.cardJson ?? null, messageId: intake.messageId });
       } catch (error) {
         if (error instanceof PrivateTaskSendRejected || error instanceof PrivateTaskSendRetry) throw error;
         throw new PrivateTaskSendRetry();

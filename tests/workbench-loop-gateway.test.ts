@@ -57,7 +57,7 @@ test('transport consumer scopes shared rows and rejects a revoked member and sta
     const coordinator:any={reserveWorkbenchLoop:async(anchor:any,_id:string,goal:string,resources:string[]|undefined,current:()=>boolean)=>{
       if(!current())throw Error('revoked'); const key=loopConversationKey({principal:owner.userId,provider:'workbench',connectionScope:anchor.connectionScope,conversationId:anchor.conversationId,ownerAccountId:anchor.agentOwnerId,agentId:anchor.agentId});
       return loopView(store.createQueued({conversationKey:key,agentId:anchor.agentId,goal,resources:resources??[],source:{intake:anchor,request:{userId:owner.userId}},sessionKey:'s',now:Date.now()}));}};
-    consumer=startWorkbenchLoopConsumer({transport:receiver,ledger,coordinator,service,rooms,sharing,registry,paths});
+    consumer=startWorkbenchLoopConsumer({transport:receiver,ledger,coordinator,service,rooms,sharing,catalog,registry,paths});
     const created:any=await requestWorkbenchLoop(sender,{...common,action:'create',goal:'follow'},()=>true);expect(created.loop.status).toBe('waiting');
     const list:any=await requestWorkbenchLoop(sender,{...common,action:'list'},()=>true);expect(list.loops).toHaveLength(1);
     await expect(requestWorkbenchLoop(sender,{...common,action:'pause',loopId:created.loop.loopId,expectedRevision:2},()=>true)).rejects.toMatchObject({status:409});

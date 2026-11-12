@@ -12,10 +12,12 @@ import {
   workbenchConversationId,
 } from "../src/channels/workbench/model.ts";
 import { resolvePaths } from "../src/config/paths.ts";
+import { Dispatcher } from "../src/dispatch/dispatcher.ts";
 import type { ChannelEvent } from "../src/domain.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
 import { REGISTRY_SCHEMA_VERSION, Registry } from "../src/storage/registry.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
+import { FakeRuntime } from "./helpers/dispatch-fixture.ts";
 
 const roots: string[] = [];
 const live: Array<{ adapter: WorkbenchAdapter; connectionId: string }> = [];
@@ -211,30 +213,23 @@ test("workbench HTTP opens an agent thread and accepts a message", async () => {
     expect(homeCsp).toContain("script-src 'self'");
     expect(homeCsp).not.toContain("'unsafe-inline'");
     const homeHtml = await home.text();
-    expect(homeHtml).toContain("LOCAL APP");
-    expect(homeHtml).toContain("team-chips");
-    expect(homeHtml).toContain("busy-bar");
-    expect(homeHtml.indexOf("/assets/workbench-markdown.js")).toBeGreaterThan(-1);
-    expect(homeHtml.indexOf("/assets/workbench-markdown.js")).toBeLessThan(homeHtml.indexOf("/assets/workbench.js"));
+    expect(home.headers.get("content-type")).toBe("text/html; charset=utf-8");
+    expect(home.headers.get("cache-control")).toBe("no-store");
+    expect(homeHtml).toContain("<title>VoxLoom Workbench</title>");
+    expect(homeHtml).toContain('<div id="root"></div>');
+    expect(homeHtml).toContain('<link rel="stylesheet" href="/assets/workbench.css">');
+    expect(homeHtml).toContain('<script src="/assets/workbench.js" defer></script>');
+    expect(homeHtml.indexOf('src="/assets/workbench-ime.js"')).toBeGreaterThan(-1);
     expect(home.headers.get("content-security-policy")).toContain("img-src 'self' data: https: http:;");
-    const markdownScript = await fetch(`${origin}/assets/workbench-markdown.js`);
-    expect(markdownScript.status).toBe(200);
-    expect(markdownScript.headers.get("content-type")).toContain("text/javascript");
-    expect(await markdownScript.text()).toContain("voxloomWorkbenchMarkdown");
     const script = await fetch(`${origin}/assets/workbench.js`);
     expect(script.ok).toBe(true);
     expect(script.status).toBe(200);
     expect(script.headers.get("content-type")).toContain("text/javascript");
     const scriptText = await script.text();
+    expect(scriptText.length).toBeGreaterThan(10_000);
     expect(() => new Function(scriptText)).not.toThrow();
-    expect(scriptText).toContain("正在思考");
-    expect(scriptText).toContain("voxloomWorkbenchMarkdown");
-    expect(scriptText).toContain('class="md"');
-    expect(scriptText).toContain("syncConversation");
-    expect(scriptText).toContain("data-toggle-team");
-    expect(scriptText).toContain("event.type === \"snapshot\"");
-    expect(scriptText).toContain("restoreSession");
-    expect(scriptText).toContain("error.status === 401");
+    expect(scriptText).toContain("voxloomWorkbenchIme");
+    expect(scriptText).toContain("voxloom.workbench.token");
     const manifest = await fetch(`${origin}/manifest.webmanifest`);
     expect(manifest.ok).toBe(true);
     expect(manifest.status).toBe(200);
@@ -253,12 +248,19 @@ test("workbench HTTP opens an agent thread and accepts a message", async () => {
     const css = await fetch(`${origin}/assets/workbench.css`);
     expect(css.status).toBe(200);
     expect(css.headers.get("content-type")).toContain("text/css");
-    expect((await css.text())).toContain(".msg .md pre");
+    const cssText = await css.text();
+    expect(cssText.match(/@font-face/g)).toHaveLength(6);
+    expect(cssText).toContain("--color-app");
     const imeScript = await fetch(`${origin}/assets/workbench-ime.js`);
     expect(imeScript.status).toBe(200);
     expect(imeScript.headers.get("content-type")).toContain("text/javascript");
     const missing = await fetch(`${origin}/assets/not-found.js`);
     expect(missing.status).toBe(404);
+    const missingBody = await missing.text();
+    for (const retired of ["/next", "/assets/workbench-app.css", "/assets/workbench-app.js", "/assets/workbench-markdown.js"]) {
+      const gone = await fetch(`${origin}${retired}`);
+      expect([retired, gone.status, await gone.text()]).toEqual([retired, 404, missingBody]);
+    }
     const session = await fetch(`${origin}/api/workbench/v1/session`, {
       headers: { authorization: headers.authorization },
     });
@@ -389,6 +391,63 @@ test("workbench session does not list a remote Agent as an openable thread", asy
   }
 });
 
+test("a conversation-mode message runs once for its own Agent and never reaches a teammate", async () => {
+  const value = fixture();
+  const lead = value.registry.createAgent({ displayName: "幕僚长", instructions: "协调。", modelId: "fixture:model" });
+  const coder = value.registry.createAgent({ displayName: "研发助手", instructions: "处理代码。", modelId: "fixture:model" });
+  const connection = ensureWorkbenchConnection(value.registry, value.credentials);
+  const inbound: ChannelEvent[] = [];
+  const adapter = new WorkbenchAdapter({
+    credentials: value.credentials,
+    acceptInbound: async (event) => {
+      inbound.push(event);
+      const accepted = value.registry.acceptEvent(event);
+      return { inboxId: accepted.inboxId, duplicate: !accepted.inserted };
+    },
+    listen: { enabled: false },
+    registry: value.registry,
+    workspaces: value.workspaces,
+  });
+  try {
+    await adapter.connect(connection);
+    live.push({ adapter, connectionId: connection.connectionId });
+    adapter.openAgentThread(connection.connectionId, lead.agentId);
+    adapter.openAgentThread(connection.connectionId, coder.agentId);
+    const events: Array<{ type: string }> = [];
+    for (const agent of [lead, coder]) adapter.hub.subscribe(workbenchConversationId(agent.agentId), (event) => events.push(event));
+    const runtime = new FakeRuntime();
+    const dispatcher = new Dispatcher({
+      registry: value.registry,
+      runtime,
+      channels: adapter,
+      workerId: "workbench-plain-chat",
+      leaseMs: 1_000,
+      maxAttempts: 3,
+      workspaces: value.workspaces,
+    });
+    await adapter.ingest({
+      connectionId: connection.connectionId,
+      conversationId: workbenchConversationId(lead.agentId),
+      text: "@研发助手 检查发布流程",
+      conversationTitle: "幕僚长",
+    });
+    await dispatcher.tick();
+    await dispatcher.tick();
+    expect(runtime.calls).toHaveLength(1);
+    expect(runtime.calls[0]!.agentId).toBe(lead.agentId);
+    expect(runtime.calls[0]!.sessionScopeId.endsWith("team-route")).toBe(false);
+    expect(runtime.calls[0]!.message).toContain("@研发助手 检查发布流程");
+    expect(runtime.calls[0]!.instructions.join("\n")).not.toContain("WORKBENCH_TEAM");
+    expect(inbound.every((event) => event.conversationId === workbenchConversationId(lead.agentId))).toBe(true);
+    const other = value.registry.findInstallation("workbench", connection.connectionId, workbenchConversationId(coder.agentId));
+    if (other !== null) expect(value.workspaces.open(other).listConversationMessages()).toEqual([]);
+    expect(events.some((event) => event.type === "peer")).toBe(false);
+  } finally {
+    value.workspaces.close();
+    value.registry.close();
+  }
+});
+
 test("workbench reuses one persisted access token", () => {
   const value = fixture();
   try {
@@ -472,14 +531,4 @@ test("workbench session and thread expose the Agent working directories in effec
     method: "POST", headers: { authorization, origin, "content-type": "application/json" }, body: JSON.stringify({ agentId: coder.agentId }),
   })).json() as { workspace: Workspace };
   expect(thread.workspace.source).toBe("agent");
-});
-
-test("the workbench page ships the head overflow menu, the rail backdrop and the leading thread toggle", async () => {
-  const { WORKBENCH_HTML } = await import("../src/channels/workbench/assets.ts");
-  expect(WORKBENCH_HTML).toContain('id="head-menu"');
-  expect(WORKBENCH_HTML).toContain('id="rail-backdrop"');
-  const toggle = WORKBENCH_HTML.indexOf('id="toggle-threads"');
-  expect(toggle).toBeGreaterThan(0);
-  expect(toggle).toBeLessThan(WORKBENCH_HTML.indexOf('class="stage-identity"'));
-  expect(WORKBENCH_HTML).toContain('aria-label="会话列表">☰');
 });

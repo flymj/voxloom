@@ -19,6 +19,7 @@ import {
 } from "./model.ts";
 import type { ChatPluginDocuments } from "./plugin-documents.ts";
 import type { PushIntentEnvelope } from "./push-intent.ts";
+import { CHAIN_RUNS, CHAIN_RUNS_PER_AGENT } from "./chain-limits.ts";
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS chat_actors(id TEXT PRIMARY KEY, payload TEXT NOT NULL);
@@ -461,9 +462,9 @@ export class ChatStore {
       const agents = [...new Map(targets.map(agent => [agent.id, agent])).values()].filter(agent =>
         agent.id !== row.actor_id && agent.id === agentActorId(agent) && agent.online && agent.pzoneAccess !== "off" && this.isActorMember(agent.id, row.room_id));
       const counts = this.db.query("SELECT owner_id,agent_id,count(*) AS count FROM chat_runs WHERE chain_id=? GROUP BY owner_id,agent_id").all(sourceRun.chainId) as { owner_id: string; agent_id: string; count: number }[];
-      let remaining = 12 - counts.reduce((total, count) => total + count.count, 0);
+      let remaining = CHAIN_RUNS - counts.reduce((total, count) => total + count.count, 0);
       const selected = agents.filter(agent => {
-        if (remaining <= 0 || (counts.find(count => count.owner_id === agent.ownerAccountId && count.agent_id === agent.agentId)?.count ?? 0) >= 3) return false;
+        if (remaining <= 0 || (counts.find(count => count.owner_id === agent.ownerAccountId && count.agent_id === agent.agentId)?.count ?? 0) >= CHAIN_RUNS_PER_AGENT) return false;
         remaining--; return true;
       });
       if (selected.length < agents.length) this.#chainNotice(source, sourceRun, "chain_run_limit", "本轮 Agent 对话已达到接话次数上限。发送新消息可开启新一轮。");

@@ -63,13 +63,14 @@ function connect(store: PersonalControlStore, userId = A, provider: PersonalProv
   store.releaseClaim(claim);
   return account;
 }
-function safeError(fn: () => unknown, status: number) {
+/** `storage`: a refusal of the data directory itself, which names the path and the rule so the operator can fix it. */
+function safeError(fn: () => unknown, status: number, storage = false) {
   let caught: unknown;
   try { fn(); } catch (error) { caught = error; }
   expect(caught).toBeInstanceOf(PersonalControlError);
   const error = caught as PersonalControlError;
   expect(error.status).toBe(status);
-  expect(error.message).not.toMatch(/SELECT|INSERT|sqlite|external-person|configured-app|personal-control-test/);
+  expect(error.message).not.toMatch(storage ? /SELECT|INSERT|external-person|configured-app/ : /SELECT|INSERT|sqlite|external-person|configured-app|personal-control-test/);
   return { code: error.code, status: error.status, message: error.message };
 }
 afterEach(() => {
@@ -105,7 +106,7 @@ describe("private SQLite control store", () => {
     mkdirSync(join(path, "users", A, "nested"), { recursive: true });
     mkdirSync(join(path, "chat-sandboxes", "chat", "nested"), { recursive: true });
     for (const invalid of ["relative", child + "/", child + "/../platform", join(path, "alias"), join(path, "alias", "sub"), join(path, "users", A), join(path, "users", A, "nested"), join(path, "chat-sandboxes"), join(path, "chat-sandboxes", "chat", "nested")]) {
-      safeError(() => PersonalControlStore.open(invalid, { isUserEnabled: () => true }), 400);
+      safeError(() => PersonalControlStore.open(invalid, { isUserEnabled: () => true }), 400, true);
     }
   });
 
@@ -120,13 +121,13 @@ describe("private SQLite control store", () => {
         if (kind === "symlink") symlinkSync(target, dbPath);
         else if (kind === "hardlink") linkSync(target, dbPath);
         else mkdirSync(dbPath);
-        safeError(() => PersonalControlStore.open(path, { isUserEnabled: () => true }), 400);
+        safeError(() => PersonalControlStore.open(path, { isUserEnabled: () => true }), 400, true);
       }
     }
     const path = root();
     mkdirSync(join(path, "outside"));
     symlinkSync(join(path, "outside"), join(path, "control"));
-    safeError(() => PersonalControlStore.open(path, { isUserEnabled: () => true }), 400);
+    safeError(() => PersonalControlStore.open(path, { isUserEnabled: () => true }), 400, true);
   });
 
   test.each([0o777, 0o775])("accepts shared mount ancestors with mode %s without changing permissions", mode => {
@@ -139,17 +140,25 @@ describe("private SQLite control store", () => {
     expect(lstatSync(parent).mode & 0o777).toBe(mode);
     expect(lstatSync(join(platform, 'control')).mode & 0o777).toBe(0o700);
     chmodSync(platform, 0o777);
-    safeError(() => PersonalControlStore.open(platform, { isUserEnabled: () => true }), 400);
+    safeError(() => PersonalControlStore.open(platform, { isUserEnabled: () => true }), 400, true);
   });
 
   test("rejects insecure private storage without repairing modes", () => {
     const path = root();
     mkdirSync(join(path, "control"), { mode: 0o755 }); chmodSync(join(path, "control"), 0o755);
-    safeError(() => PersonalControlStore.open(path, { isUserEnabled: () => true }), 400);
+    const unsafe = safeError(() => PersonalControlStore.open(path, { isUserEnabled: () => true }), 400, true);
+    // The refusal says which directory, what is required, what was found and how to fix it, and still repairs nothing.
+    expect(unsafe.message).toContain(join(path, "control"));
+    expect(unsafe.message).toContain("mode 0700");
+    expect(unsafe.message).toContain("found 0755");
+    expect(unsafe.message).toContain(`chmod 700 '${join(path, "control")}'`);
     expect(lstatSync(join(path, "control")).mode & 0o777).toBe(0o755);
     const second = fixture(); second.store.close();
     chmodSync(join(second.path, "control/personal-tools.sqlite"), 0o644);
-    safeError(() => PersonalControlStore.open(second.path, { isUserEnabled: () => true }), 400);
+    const file = safeError(() => PersonalControlStore.open(second.path, { isUserEnabled: () => true }), 400, true);
+    expect(file.message).toContain(join(second.path, "control/personal-tools.sqlite"));
+    expect(file.message).toContain("mode 0600 (found 0644)");
+    expect(file.message).toContain("chmod 600");
   });
 
   test.each([1, 2, 3, 36, 37, 39])("refuses schema version %s without clobbering the database", async (version) => {

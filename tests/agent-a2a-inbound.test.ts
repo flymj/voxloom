@@ -142,7 +142,7 @@ async function fixture() {
 
   const published = { value: true };
   const view = (): PersonalAgentView => ({ ownerAccountId: USER, agentId: agent.agentId, revision: agent.revision, name: "Assistant", access: "off",
-    serviceProfile: { ...DEFAULT_AGENT_SERVICE_PROFILE, intro: "Helps with tasks", specialty: "ops" }, kind: "local", a2aCardUrl: null, a2aAuth: "none", a2aPublished: published.value, maxTaskRuntimeSeconds: 300 });
+    serviceProfile: { ...DEFAULT_AGENT_SERVICE_PROFILE, intro: "Helps with tasks", specialty: "ops", strengths: ["incident triage", "ops"], example: "Why is the queue stuck?", examples: ["Summarise last night's alerts"] }, kind: "local", a2aCardUrl: null, a2aAuth: "none", a2aPublished: published.value, maxTaskRuntimeSeconds: 300 });
   const grant = [{ ownerAccountId: USER, agentId: agent.agentId }];
   const tokens: Record<string, A2aClientIdentity> = {
     "vlu_token-a": { tokenId: "tok-a", userId: USER, agents: grant },
@@ -218,7 +218,8 @@ test("1 the Card is public, names the real RPC URL, and carries no instructions,
   expect(card.description).toBe("Helps with tasks");
   expect(card.supportedInterfaces).toEqual([expect.objectContaining({ url: f.rpcUrl, protocolBinding: "JSONRPC", protocolVersion: "1.0" })]);
   expect(card.capabilities).toMatchObject({ streaming: true });
-  expect(card.skills[0]).toMatchObject({ id: "default", tags: ["ops"] });
+  // Tags: specialty first, then strengths without repeating it; examples: the single example, then the list.
+  expect(card.skills[0]).toMatchObject({ id: "default", tags: ["ops", "incident triage"], examples: ["Why is the queue stuck?", "Summarise last night's alerts"] });
   expect(JSON.stringify(card.securitySchemes)).toContain("bearer");
   for (const secret of ["SECRET-INSTRUCTIONS", "fixture:model", "Be brief", USER, tmpdir()]) expect(raw).not.toContain(secret);
   expect(await f.clientFor("vlu_token-a")).toBeDefined(); // the SDK client resolves the same Card and picks JSON-RPC

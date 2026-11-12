@@ -26,6 +26,8 @@ import { parseMcpConfirmationReply } from "./mcp-approvals.ts";
 import type { TaskDelegation } from "./team-snapshot.ts";
 import type { PersonalTaskPolicy } from "./model.ts";
 import type { PersonalToolsService } from "./service.ts";
+import { followupMessageId, followupOfMessageId } from "./agent-calls.ts";
+import { AGENT_CALL_LIMITS } from "./agent-call-limits.ts";
 import { PersonalTraceStore } from "../../trace/trace-store.ts";
 import type { TraceJson, TraceStep, TraceStepInput } from "../../trace/run-trace.ts";
 import { narrate, narrationFromTrace } from "../../presentation/run-narration.ts";
@@ -45,6 +47,13 @@ export interface PublishState { conversationKind: ConversationKind; tainted: boo
 export type RobotDecision = "queued" | "skipped_tainted" | "none";
 /** At most this many Workbench shared tasks of one installation run at the same time. */
 export const SHARED_TASKS_PER_INSTALLATION = 2;
+/** Detached-call follow-ups waiting for their conversation to be free: at most this many calls, each for at most an hour, a few per tick. */
+const FOLLOWUP_PENDING_MAX = 256;
+const FOLLOWUP_PENDING_TTL_MS = 3_600_000;
+const FOLLOWUP_PER_TICK = 8;
+const FOLLOWUP_BUSY = "agent_call_busy";
+/** The identity of a direct conversation as a lead sees it: what a later turn of the same Agent for the same requester must match. */
+const conversationKeyOf = (intake: IntakeView): string => JSON.stringify([intake.provider, intake.connectionScope, intake.conversationId, intake.agentOwnerId, intake.agentId, intake.sender.subjectKind, intake.sender.subjectId]);
 
 /**
  * Who sees what, decided by the host alone. A direct chat gets the full text. In a group, host-authored texts go to the
@@ -125,6 +134,8 @@ export interface ChannelTaskCoordinatorPorts {
   resolveCapabilitySource?(intake: IntakeView): { accountId: string; pluginIds: string[] } | { refused: string };
   deriveWorkbenchLoopIntake?(anchor:IntakeView, messageId:string, text:string):SubmitIntakeInput;
   workbenchRoomInput?(intake: IntakeView): { message: string; input: string } | null;
+  /** A requester cancelled their Agent task in a room: the chains it belongs to stop relaying. */
+  workbenchRoomCancelled?(intake: IntakeView): void;
   admission(ctx: { userId: string; intake: IntakeView }): { allowed: true } | { allowed: false; reason: string } | Promise<{ allowed: true } | { allowed: false; reason: string }>;
   loadAgent(ref: { ownerAccountId: string; agentId: string }): AgentDefinition | null;
   /** QA-lane S2: whether the intake's conversation is 「仅问答」 (`taskMode: answer_only`). Absent: only the deprecated Agent flag is consulted. */
@@ -138,7 +149,8 @@ export interface ChannelTaskCoordinatorPorts {
       classifyPausedChannelFollowup?(userId: string, requestId: string, followup: ConversationFollowup): Promise<FollowupReceipt>;
       classifyRetainedChannelFollowup?(userId: string, requestId: string, followup: ConversationFollowup): Promise<FollowupReceipt>;
     }
-    & Partial<Pick<PersonalToolsService, "task" | "decideApproval" | "trace" | "decideMcpConfirmation" | "decideSelfConfirmation" | "channelSessionPartition" | "loops" | "verifyLoopCycle">>;
+    & Partial<Pick<PersonalToolsService, "task" | "decideApproval" | "trace" | "decideMcpConfirmation" | "decideSelfConfirmation" | "channelSessionPartition" | "loops" | "verifyLoopCycle"
+      | "detachedFollowup" | "detachedCallInfo" | "detachedChain" | "unsettledDetachedCalls" | "cancelDetachedCalls">>;
   streaming?: ChannelStreamingPorts;
   /** Where deliveries without a task are traced (installation layout). Defaults to a trace store under the ledger's data root. */
   installationTrace?: Pick<PersonalTraceStore, "appendTo">;
@@ -279,6 +291,8 @@ export class ChannelTaskCoordinator {
   #timer: ReturnType<typeof setInterval> | null = null;
   #running = false;
   #installationTrace: Pick<PersonalTraceStore, "appendTo"> | null = null;
+  /** Settled detached calls whose follow-up is not yet delivered (call id -> first noted at); rebuilt from the collaboration store after a restart. */
+  readonly #followupPending = new Map<string, number>();
 
   constructor(ports: ChannelTaskCoordinatorPorts) {
     this.#p = ports;
@@ -302,6 +316,7 @@ export class ChannelTaskCoordinator {
     this.#running = true;
     try {
       if (!this.#rebuilt || (this.#overflow && this.#watch.size < WATCH_LIMIT)) { this.#overflow = false; this.#rebuild(); this.#rebuilt = true; }
+      await this.#followupDeliveryPass();
       await this.#claimPass();
       await this.#parkedPass();
       await this.#watchPass();
@@ -314,6 +329,100 @@ export class ChannelTaskCoordinator {
       // Repeated failures stay visible: at most one line a minute, not one for the process lifetime.
       if (rateLimited("channel_coordinator_tick_failed", 60_000)) log("warn", "channel-coordinator", "channel_coordinator_tick_failed", { error: error instanceof Error ? error.name : "unknown" });
     } finally { this.#running = false; }
+  }
+
+  /**
+   * The conversation a later turn of the lead can be started in, as an identity string; null for a request without one (a shared or room
+   * conversation, a group, a loop cycle, a schedule, a task that did not come in through a channel). Never throws.
+   */
+  agentCallConversation(requestId: string): string | null {
+    try {
+      const intake = this.#p.ledger.findIntakeByRequest(requestId);
+      if (intake === null || intake.conversationKind !== "direct" || intake.capabilitySource !== null || intake.loopOrigin || intake.scheduleOrigin
+        || /^(room|roomtask|shared):/u.test(intake.conversationId) || this.#answerOnly(intake)) return null;
+      return conversationKeyOf(intake);
+    } catch { return null; }
+  }
+
+  /** A detached call settled or needs its lead: its follow-up is delivered by a later tick once the conversation can take it. */
+  notifyAgentCallSettled(callId: string): void {
+    if (this.#followupPending.has(callId)) return;
+    if (this.#followupPending.size >= FOLLOWUP_PENDING_MAX) this.#followupPending.delete(this.#followupPending.keys().next().value!);
+    this.#followupPending.set(callId, (this.#p.now ?? Date.now)());
+  }
+
+  async #followupDeliveryPass(): Promise<void> {
+    if (this.#followupPending.size === 0 || this.#p.tasks.detachedFollowup === undefined) return;
+    const now = (this.#p.now ?? Date.now)();
+    let tried = 0;
+    for (const [callId, since] of [...this.#followupPending]) {
+      if (now - since > FOLLOWUP_PENDING_TTL_MS) { this.#followupPending.delete(callId); continue; }
+      if (tried >= FOLLOWUP_PER_TICK) break;
+      tried += 1;
+      let finished = false;
+      try { finished = await this.#deliverFollowup(callId); } catch { finished = false; }
+      if (finished) this.#followupPending.delete(callId);
+    }
+  }
+
+  /**
+   * Starts the lead's follow-up turn for one settled detached call: a system-authored intake in the lead's own conversation (same sender,
+   * same Agent, same session), so the turn has the earlier context and its answer goes to the conversation like any task's. True when
+   * nothing more is owed for the call now; false to try again on a later tick (the lead or the conversation is still busy).
+   */
+  async #deliverFollowup(callId: string): Promise<boolean> {
+    const tasks = this.#p.tasks;
+    const owed = tasks.detachedFollowup!(callId);
+    if (owed === "skip") return true;
+    if (owed === "wait") return false;
+    const anchor = this.#p.ledger.findIntakeByRequest(owed.parentRequestId);
+    if (anchor === null || this.agentCallConversation(owed.parentRequestId) === null || anchor.agentOwnerId !== owed.caller.ownerAccountId || anchor.agentId !== owed.caller.agentId) return true;
+    let sender: { userId: string } | null = null;
+    try { sender = this.#p.resolveSender(anchor.sender, anchor); } catch { /* the conversation is no longer valid for this requester */ }
+    const agent = this.#p.loadAgent({ ownerAccountId: anchor.agentOwnerId, agentId: anchor.agentId });
+    if (sender === null || sender.userId !== owed.userId || agent === null || !agent.enabled || agent.kind !== "local") return true;
+    const delivered = (id: string) => {
+      let count = 0, last: IntakeView | null = null;
+      for (let n = 1; n <= AGENT_CALL_LIMITS.maxFollowupTurnsPerChain; n += 1) {
+        const row = this.#p.ledger.findIntakeByMessage({ provider: anchor.provider, sender: anchor.sender, conversationId: anchor.conversationId,
+          messageId: followupMessageId(id, n), agentOwnerId: anchor.agentOwnerId, agentId: anchor.agentId });
+        if (row === null) break;
+        count = n; last = row;
+      }
+      return { count, last };
+    };
+    const own = delivered(callId);
+    // This settle was already delivered (a refused-as-busy delivery does not count: it is tried again with the next index).
+    if (own.last !== null && own.last.receivedAt >= owed.updatedAt && own.last.reason !== FOLLOWUP_BUSY) return true;
+    // No ping-pong: a call delivers at most three follow-ups (the last is kept for its end) and one original request at most eight turns in all
+    // (six before its end states), whoever settles the children its follow-up turns dispatch.
+    if (own.count + 1 > (owed.terminal ? 3 : 2)) return true;
+    const turns = tasks.detachedChain!(owed.chainId).reduce((total, id) => total + delivered(id).count, 0);
+    if (turns >= (owed.terminal ? AGENT_CALL_LIMITS.maxFollowupTurnsPerChain : AGENT_CALL_LIMITS.maxFollowupTurnsPerChain - 2)) return true;
+    if (!this.#laneFree(anchor, sender.userId)) return false;
+    this.#p.ledger.submitIntake({ provider: anchor.provider, hostAccountId: anchor.hostAccountId, connectionId: anchor.connectionId, installationId: anchor.installationId,
+      conversationId: anchor.conversationId, conversationKind: "direct", messageId: followupMessageId(callId, own.count + 1), sender: anchor.sender,
+      agentOwnerId: anchor.agentOwnerId, agentId: anchor.agentId, agentRevision: agent.revision, text: owed.text, ingressIsolated: anchor.ingressIsolated,
+      ...(anchor.ingressRobotCode ? { ingressRobotCode: anchor.ingressRobotCode } : {}) });
+    return true;
+  }
+
+  /** Whether the conversation's lane has nothing queued, claimed or running (a turn started now cannot run beside another one). `except` is an intake that is itself the candidate. */
+  #laneFree(intake: IntakeView, userId: string, except?: string): boolean {
+    const lane = conversationLaneKey(intake, authorityOfIntake(intake, userId));
+    if (this.#p.followups?.lanes().includes(lane)) return false;
+    const candidates = [...this.#p.ledger.listIntake({ limit: REBUILD_SCAN, state: "queued" }), ...this.#p.ledger.listIntake({ limit: REBUILD_SCAN, state: "claimed" })];
+    if (candidates.some(candidate => !candidate.loopOrigin && candidate.intakeId !== intake.intakeId && candidate.intakeId !== except
+      && conversationLaneKey(candidate, authorityOfIntake(candidate, userId)) === lane)) return false;
+    return ![...this.#watch.values()].some(w => !TERMINAL.has(w.last ?? "") && w.intake.intakeId !== except && conversationLaneKey(w.intake, w.authority) === lane);
+  }
+
+  /** The system follow-up intake of a detached call is valid only for the conversation, Agent and requester that dispatched it. */
+  #validFollowup(intake: IntakeView, callId: string, userId: string): boolean {
+    const info = this.#p.tasks.detachedCallInfo?.(userId, callId);
+    if (!info || info.callerOwnerAccountId !== intake.agentOwnerId || info.callerAgentId !== intake.agentId) return false;
+    const key = this.agentCallConversation(info.parentRequestId);
+    return key !== null && key === conversationKeyOf(intake) && intake.conversationKind === "direct" && intake.capabilitySource === null;
   }
 
   /** A scheduled prompt is a fresh task, never parsed as a chat command or a reply to another task. */
@@ -802,10 +911,18 @@ export class ChannelTaskCoordinator {
       return true;
     }
     if (cancel) {
+      if (intake.provider === "workbench" && intake.conversationId.startsWith("roomtask:")) { try { this.#p.workbenchRoomCancelled?.(intake); } catch { /* The task cancel below still runs. */ } }
       const store=this.#p.tasks.loops?.();
       const key=loopConversationKey({principal:userId,provider:intake.provider,connectionScope:intake.connectionScope,conversationId:intake.conversationId,ownerAccountId:intake.agentOwnerId,agentId:intake.agentId});
       const loop=live ? store?.byRequest(live.requestId) : store?.list(key).find(row=>!["completed","stopped"].includes(row.status));
-      if (live === null && !loop) { this.#notice(intake, "nothing_to_cancel"); settle("command", "nothing_to_cancel"); return true; }
+      // Background children of this conversation go with it: the command cancels them, and their leads are not told.
+      const here = conversationKeyOf(intake);
+      const detached = (this.#p.tasks.unsettledDetachedCalls?.(userId) ?? []).filter(call => this.agentCallConversation(call.parentRequestId) === here);
+      if (live === null && !loop && detached.length === 0) { this.#notice(intake, "nothing_to_cancel"); settle("command", "nothing_to_cancel"); return true; }
+      if (detached.length > 0) {
+        try { await this.#p.tasks.cancelDetachedCalls?.(userId, detached.map(call => call.callId)); } catch { this.#reject(intake, "service_unavailable"); return true; }
+        if (live === null && !loop) { this.#notice(intake, "detached_cancelled"); settle("command", "detached_cancelled"); return true; }
+      }
       try {
         if (loop && loop.status !== "stopping") store!.control(loop.loopId,loop.revision,"stop",(this.#p.now ?? Date.now)());
         const requestId=loop?.requestId ?? live?.requestId;
@@ -1175,7 +1292,18 @@ export class ChannelTaskCoordinator {
     if (this.#answerOnly(intake)) return this.#reject(intake, "answer_only");
     const delegation = authority.delegation;
     const userId = principalAccountId(authority);
-    if (!queued && delegation === undefined && !intake.scheduleOrigin && !intake.loopOrigin && await this.#privateQuestionReply(intake, authority, text, images)) return;
+    // A system follow-up of a detached call is never a chat command or a reply to a waiting task, and runs only when it is its conversation's only turn.
+    const followup = followupOfMessageId(intake.messageId);
+    if (followup !== null) {
+      if (delegation !== undefined || !this.#validFollowup(intake, followup.callId, userId)) {
+        this.#p.ledger.settleIntake(this.#owner, intake.intakeId, { outcome: "rejected", reason: "agent_call_followup_invalid" }); return;
+      }
+      if (!this.#laneFree(intake, userId, intake.intakeId)) {
+        this.#p.ledger.settleIntake(this.#owner, intake.intakeId, { outcome: "rejected", reason: FOLLOWUP_BUSY });
+        this.notifyAgentCallSettled(followup.callId); return;
+      }
+    }
+    if (!queued && followup === null && delegation === undefined && !intake.scheduleOrigin && !intake.loopOrigin && await this.#privateQuestionReply(intake, authority, text, images)) return;
     if (intake.loopOrigin) {
       const loop=this.#p.tasks.loops?.().get(intake.loopOrigin.loopId);
       if (!loop || !this.#p.tasks.verifyLoopCycle?.(intake.loopOrigin) || !await this.validateLoopSource(loop)) return this.#reject(intake,"loop_changed");
@@ -1200,7 +1328,7 @@ export class ChannelTaskCoordinator {
     }
     if (agent === null || !agent.enabled || agent.kind !== "local") return this.#reject(intake, "agent_unavailable");
     if (agent.revision !== intake.agentRevision) return this.#reject(intake, "agent_changed");
-    if (!queued && !intake.scheduleOrigin && !intake.loopOrigin && await this.#followUp(intake, authority, text, images)) return;
+    if (!queued && followup === null && !intake.scheduleOrigin && !intake.loopOrigin && await this.#followUp(intake, authority, text, images)) return;
     if (intake.scheduleOrigin && !this.#p.schedules?.check(intake)) {
       this.#p.ledger.settleIntake(this.#owner, intake.intakeId, { outcome: "rejected", reason: "schedule_changed" }); return;
     }
@@ -1210,12 +1338,17 @@ export class ChannelTaskCoordinator {
     }
     let requestId: string;
     let session: SessionView;
+    // The run begins inside the admission, before the intake below can name its task: a run that needs the intake waits on this.
+    const plannedId = queued?.admittedRequestId ?? intake.loopOrigin?.requestId ?? randomUUID();
+    const linked = Promise.withResolvers<void>();
+    this.#linking.set(plannedId, linked.promise);
+    const released = () => { this.#linking.delete(plannedId); linked.resolve(); };
     try {
       session = this.#sessionFor(authority, intake);
       this.#p.ledger.noteIntakeScope(intake.intakeId, session.scopeKey);
       const publicConversation = await collectPublicConversation({ ledger: this.#p.ledger, intake, scopeKey: session.scopeKey, tasks: this.#p.tasks });
       const admissionInput: Parameters<PersonalToolsService["admitChannelTask"]>[1] & { requestId?: string } = {
-        ...(queued?.admittedRequestId ? { requestId: queued.admittedRequestId } : {}),
+        requestId: plannedId,
         source: { provider: intake.scheduleOrigin ? "routine" : intake.provider, connectionScope: intake.connectionScope, conversationId: intake.conversationId, messageId: intake.messageId },
         agent: { ownerAccountId: intake.agentOwnerId, agentId: intake.agentId, revision: intake.agentRevision },
         resultDelivery: intake.resultRobot !== null ? "selected" : intake.resultRobotNote === "robot_ambiguous" ? "ambiguous" : intake.resultRobotNote === "robot_unknown" ? "unknown" : "none",
@@ -1235,13 +1368,14 @@ export class ChannelTaskCoordinator {
       requestId = view.request.requestId;
       if (queued && requestId !== queued.admittedRequestId) throw new Error("followup_admission_identity_changed");
     } catch (error) {
+      released();
       if (queued) return; // Admission may have committed: recover the same persisted request ID, never a fresh task.
       const code = error instanceof PersonalControlError ? error.code : null;
       // An Agent that coordinates several teams cannot be started without a choice, and chat has no way to make it.
       return this.#reject(intake, code === "INVALID_INPUT" ? "input_invalid" : code === "team_selection_required" ? "team_selection_required"
         : code === "team_unavailable" ? "team_unavailable" : "service_unavailable");
     }
-    this.#p.ledger.settleIntake(this.#owner, intake.intakeId, { outcome: "task", userId, requestId });
+    try { this.#p.ledger.settleIntake(this.#owner, intake.intakeId, { outcome: "task", userId, requestId }); } finally { released(); }
     this.#step(userId, requestId, "channel.ingress", `${channelLabel(intake.provider)}消息已转为任务`,
       { provider: intake.provider, conversation_kind: intake.conversationKind, subject_kind: intake.sender.subjectKind });
     if (claimedBack) this.#step(userId, requestId, "channel.binding_claimed", intake.parkReason?.startsWith("unconnected:") === true ? "工作帐号已连接，等待中的请求已继续" : "钉钉身份完成绑定，等待中的请求已继续", { subject_kind: intake.sender.subjectKind });
@@ -1945,6 +2079,14 @@ export class ChannelTaskCoordinator {
   }
 
   // ---- D. explicit publication (the initiator's own Console decision) ----
+  #linking = new Map<string, Promise<void>>();
+  /** Settles once the intake of a task being admitted has been settled with that task's id; bounded, so a run never waits on a stuck admission. */
+  whenLinked(requestId: string): Promise<void> {
+    const pending = this.#linking.get(requestId);
+    if (pending === undefined) return Promise.resolve();
+    return new Promise<void>(resolve => { const timer = setTimeout(resolve, 5_000); void pending.then(() => { clearTimeout(timer); resolve(); }); });
+  }
+
   /** Persist the visibility fence before a protected MCP result can reach the model. */
   protectKnowledge(userId: string, requestId: string, scope?: { groupAuthorized: true }): void {
     const intake = this.#ownIntake(userId, requestId);

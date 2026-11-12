@@ -1,9 +1,10 @@
 import { servicePortrait } from "./service-profile.ts";
+import { parseAgentRecord, renderAgentRecord } from "./record.ts";
 import { featureOn } from "../../core/features.ts";
 import type { EditorView } from "../../core/editor.ts";
 import { button, check, el, field, input, note, select, status, tableScroll } from "../../ui/dom.ts";
 import { conflictBar, describeError, errorBar, foldSection, statusBadge } from "../../ui/index.ts";
-import { advancedChangedCount, changedFieldLabels, emptyAgentDraft, emptyServiceProfile, serviceProfileLimits, limitKeys, qcaReady, sandboxHint, validWorkspacePath, validateAgentSelection, validateAgentSkills, workspaceLabel, type Effort, type AgentDraft, type AgentRecord, type ModelChoices, type WorkspaceDirectory } from "./model.ts";
+import { advancedChangedCount, changedFieldLabels, emptyAgentDraft, emptyServiceProfile, parseListText, serviceProfileCardLimits, serviceProfileLimits, limitKeys, qcaReady, sandboxHint, validWorkspacePath, validateAgentSelection, validateAgentSkills, workspaceLabel, type Effort, type AgentDraft, type AgentRecord, type ModelChoices, type WorkspaceDirectory } from "./model.ts";
 import { type SkillPickerContext } from "../extensions/skill-picker.ts";
 import { sameRefs } from "../extensions/model.ts";
 import { createSkillEffectiveView, type SkillEffectiveView } from "../skills/effective-view.ts";
@@ -17,7 +18,7 @@ import type { StatusKind } from "../../ui/index.ts";
 
 export { createAgentList, type ListFilters } from "./list.ts";
 
-const sections = [["basic", "基本与模型"], ["instructions", "指令"], ["capabilities", "能力"], ["workspaces", "工作目录"], ["intro", "介绍"], ["advanced", "高级"]] as const;
+const sections = [["basic", "基本与模型"], ["instructions", "指令"], ["capabilities", "能力"], ["workspaces", "工作目录"], ["intro", "介绍"], ["record", "协作记录"], ["advanced", "高级"]] as const;
 const limitLabels: Record<typeof limitKeys[number], string> = { maxConcurrentTasks: "并发任务数", maxChildAgentsPerTask: "每任务子 Agent 数", maxTaskRuntimeSeconds: "单任务执行上限（秒）", maxChildRuntimeSeconds: "子 Agent 执行上限（秒）", maxToolCallsPerTask: "每任务工具调用次数" };
 const CJK = /[㐀-鿿]/u;
 export interface AgentEditorActions {
@@ -34,6 +35,8 @@ export interface AgentEditorActions {
   manageMcp?(): void;
   /** Scope for GET /knowledge/visible; without it the plain textarea is used. */
   kbs?: SkillPickerContext;
+  /** The owner's 协作记录 section (GET /api/auth/v1/agents/:id/record); without it the section is not shown. */
+  record?: SkillPickerContext & { openTask(taskId: string): void };
   /** Scope for GET /mcp/available; without it no MCP section is shown. */
   mcp?: SkillPickerContext;
   /** 「已用于 N 个会话 [管理会话]」; absent for the operator. count() is null while unknown. */
@@ -98,7 +101,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     if (proof) draft.knowledgeConfirmation = proof; else delete draft.knowledgeConfirmation;
     if (draft.pendingSkills === undefined) delete draft.pendingSkills;
     actions.change(draft); save.disabled = state.status === "conflict" || fields.disabled || !!selectionError() || (state.objectId !== null && !state.dirty);
-    introFold.refresh(); advancedFold.refresh();
+    introFold.refresh(); cardFold.refresh(); advancedFold.refresh();
   }
   function switchSection(id: string) {
     activeSection = id;
@@ -109,10 +112,23 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     const section = el("section", "config-section va-section"); section.id = "section-" + id; section.append(el("h2", "", label)); sectionNodes.set(id, section);
     // R9: 介绍 (the service profile) is edited by the platform operator only.
     if (id === "intro" && actions.operator !== true) { section.hidden = true; continue; }
+    if (id === "record" && (!actions.record || !initial.objectId)) { section.hidden = true; continue; }
     const control = button(label, () => switchSection(id), ""); nav.append(control); navButtons.set(id, control); contents.append(section);
   }
   const basic = sectionNodes.get("basic")!, instructions = sectionNodes.get("instructions")!, resources = sectionNodes.get("capabilities")!, workspaces = sectionNodes.get("workspaces")!;
-  const introSection = sectionNodes.get("intro")!, advanced = sectionNodes.get("advanced")!;
+  const introSection = sectionNodes.get("intro")!, advanced = sectionNodes.get("advanced")!, recordSection = sectionNodes.get("record")!;
+  let recordLoaded = false;
+  async function loadRecord() {
+    const ctx = actions.record, agentId = state.objectId;
+    if (!ctx || !agentId || recordLoaded || disposed || !node.isConnected) return;
+    recordLoaded = true;
+    const body = el("div"); body.append(note("正在读取协作记录…")); recordSection.replaceChildren(el("h2", "", "协作记录"), body);
+    try {
+      ctx.guard(); const payload = await ctx.request(`/api/auth/v1/agents/${encodeURIComponent(agentId)}/record`); ctx.guard();
+      if (disposed || !ctx.isCurrent()) return;
+      recordSection.replaceChildren(el("h2", "", "协作记录"), renderAgentRecord(parseAgentRecord(payload), taskId => ctx.openTask(taskId)));
+    } catch { if (!disposed && ctx.isCurrent()) { recordLoaded = false; body.replaceChildren(note("协作记录读取失败，稍后重试。")); } }
+  }
   const operator = actions.operator === true;
   // The platform-only controls are built either way (their state machine is shared) but only mounted for the operator,
   // or in 基本与模型 for a participant who opened an existing non-local Agent (so it is never a trap).
@@ -144,6 +160,37 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     introFold.body.append(field(label, control, key === "intro" ? `说明擅长什么、能完成什么、通常交付什么（最多 ${serviceProfileLimits[key]} 个字符，纯文本，可分段）。` : `最多 ${serviceProfileLimits[key]} 个字符，仅限纯文本，请保持单行。`));
   }
   introSection.append(introFold.el);
+  // Collaboration card: what other Agents and teammates read when deciding whom to hand a task to. Empty values are not stored.
+  const setCard = (patch: Partial<Record<"strengths" | "whenToCall" | "notFor" | "examples" | "cardFacts", string[] | string | undefined>>) => {
+    const next: Record<string, unknown> = { ...(draft.serviceProfile ?? emptyServiceProfile()) };
+    for (const [key, value] of Object.entries(patch)) { if (value === undefined || (Array.isArray(value) && value.length === 0) || value === "") delete next[key]; else next[key] = value; }
+    change({ serviceProfile: next as unknown as NonNullable<AgentDraft["serviceProfile"]> });
+  };
+  const strengths = input("field-service-strengths", (draft.serviceProfile?.strengths ?? []).join("、")); strengths.maxLength = 400;
+  strengths.addEventListener("input", () => setCard({ strengths: parseListText(strengths.value) }));
+  const whenToCall = el("textarea"); whenToCall.id = "field-service-whenToCall"; whenToCall.rows = 3; whenToCall.maxLength = serviceProfileCardLimits.whenToCall; whenToCall.value = draft.serviceProfile?.whenToCall ?? "";
+  whenToCall.addEventListener("input", () => setCard({ whenToCall: whenToCall.value }));
+  const notFor = el("textarea"); notFor.id = "field-service-notFor"; notFor.rows = 3; notFor.maxLength = serviceProfileCardLimits.notFor; notFor.value = draft.serviceProfile?.notFor ?? "";
+  notFor.addEventListener("input", () => setCard({ notFor: notFor.value }));
+  const examples = el("textarea"); examples.id = "field-service-examples"; examples.rows = 3; examples.value = (draft.serviceProfile?.examples ?? []).join("\n");
+  examples.addEventListener("input", () => setCard({ examples: examples.value.split("\n").map(item => item.trim()).filter(item => item !== "") }));
+  const cardFacts = select("field-service-cardFacts", [["full", "展示技能、知识库和工具名称"], ["profile", "只展示上面的介绍"]], draft.serviceProfile?.cardFacts ?? "full");
+  cardFacts.addEventListener("change", () => setCard({ cardFacts: cardFacts.value === "profile" ? "profile" : undefined }));
+  const cardControls: Array<[HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement, (profile: NonNullable<AgentDraft["serviceProfile"]>) => string]> = [
+    [strengths, p => (p.strengths ?? []).join("、")], [whenToCall, p => p.whenToCall ?? ""], [notFor, p => p.notFor ?? ""], [examples, p => (p.examples ?? []).join("\n")], [cardFacts, p => p.cardFacts ?? "full"],
+  ];
+  const cardFold = foldSection({ title: "协作名片", summary: () => {
+    const profile = draft.serviceProfile ?? emptyServiceProfile();
+    const filled = [["擅长标签", (profile.strengths ?? []).length > 0], ["何时交给它", (profile.whenToCall ?? "") !== ""], ["不适合", (profile.notFor ?? "") !== ""], ["示例任务", (profile.examples ?? []).length > 0]].filter(([, on]) => on).map(([label]) => label);
+    return filled.length ? "已填 " + filled.join("、") : "未填写";
+  } });
+  cardFold.body.append(note("其他 Agent 和成员据此判断要不要把任务交给它。请勿填写内部指令或秘密。"),
+    field("擅长标签", strengths, `用顿号或逗号分隔，最多 ${serviceProfileCardLimits.strengths} 个，每个不超过 ${serviceProfileCardLimits.strengthChars} 字，例如：SQL 调优、合同审阅。`),
+    field("何时交给它", whenToCall, `适合交给它的任务（最多 ${serviceProfileCardLimits.whenToCall} 个字符，纯文本）。`),
+    field("不适合的任务", notFor, `不要交给它的任务（最多 ${serviceProfileCardLimits.notFor} 个字符，纯文本）。`),
+    field("示例任务", examples, `每行一个，最多 ${serviceProfileCardLimits.examples} 个，每个不超过 ${serviceProfileCardLimits.exampleChars} 个字符；上面的“示例提问”会排在最前。`),
+    field("向其他账号展示", cardFacts, "其他账号查看或调用此 Agent 时，能否看到它启用的技能、知识库和工具名称（只有名称，没有内容和地址）。你自己的账号始终可见。"));
+  introSection.append(cardFold.el);
   const name = input("field-displayName", draft.displayName); name.required = true; name.maxLength = 120;
   name.addEventListener("input", () => change({ displayName: name.value }));
   // Controls of features this build does not include stay out of the editor, unless the Agent already uses them.
@@ -602,7 +649,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   return {
     node,
     section: () => activeSection,
-    load: async () => { await Promise.all([loadSkills(), loadKbs()]); },
+    load: async () => { await Promise.all([loadSkills(), loadKbs(), loadRecord()]); },
     dispose() { disposed = true; disposeEffective(); },
     updateModels(next: ModelChoices, message: string) {
       catalog = next; modelMessage = message;
@@ -622,7 +669,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
       assistantButton.disabled = saving; toggleButton.disabled = saving || next.dirty;
       if (changedIdentity) {
         const profile = draft.serviceProfile ?? emptyServiceProfile(); portrait.value = profile.portrait;
-        for (const [key, control] of profileControls) control.value = profile[key]; renderPortrait();
+        for (const [key, control] of profileControls) control.value = profile[key]; for (const [control, read] of cardControls) control.value = read(profile); cardFold.refresh(); renderPortrait();
         renderSkills(); void loadSkills(); void loadKbs();
       }
       renderContinuous(); renderWorkspaces();
@@ -632,7 +679,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
       if (effective && effectiveBusy !== saving) { effectiveBusy = saving; effective.setBusy(saving); } else effective?.render();
       for (const control of navButtons.values()) control.disabled = false;
       saveState.textContent = saving ? "正在保存…" : next.dirty ? "有未保存更改" : "配置已同步";
-      introFold.refresh(); advancedFold.refresh(); paintHeader();
+      introFold.refresh(); cardFold.refresh(); advancedFold.refresh(); paintHeader();
       const message = next.error || selectionError() || "";
       if (next.status === "conflict") {
         showDiff = showDiff && next.dirty;

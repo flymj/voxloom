@@ -1,3 +1,5 @@
+> **Superseded (2026-11-12)** by `docs/design/2026-11-11-workbench-openmausbot-port.md`: the Workbench client is now a React application; the hand-written client, the markdown-it/highlight.js bundle and `loop-client.ts` described here are deleted.
+
 # VoxLoom Workbench 聊天界面重设计（设计稿）
 
 状态：**已实现（S1–S7，2026-10-30）**，验证记录见本稿末尾 §15。

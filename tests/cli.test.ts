@@ -252,7 +252,7 @@ test("config set carries the global agent call limits", async () => {
   roots.push(dataDir);
   expect((await runCli(["--data-dir", dataDir, "init", "--json"])).code).toBe(0);
   const shown = await runCli(["--data-dir", dataDir, "config", "show", "--json"]);
-  expect(JSON.parse(shown.stdout).agentCallLimits).toEqual({ maxChildrenPerTask: 6, maxDepth: 2 });
+  expect(JSON.parse(shown.stdout).agentCallLimits).toEqual({ maxChildrenPerTask: 12, maxDepth: 4 });
   const set = await runCli(["--data-dir", dataDir, "config", "set", "--agent-call-max-children", "10", "--agent-call-max-depth", "3", "--json"]);
   expect(set.code).toBe(0);
   expect(JSON.parse(set.stdout).agentCallLimits).toEqual({ maxChildrenPerTask: 10, maxDepth: 3 });

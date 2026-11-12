@@ -1264,7 +1264,6 @@ export class AppHost {
         registry,
         runtime: privateTaskWorker === null ? runtime : projectWorkerRunEvents(runtime, privateTaskWorker),
         channels,
-        workbench: workbenchAdapter,
         admitInbox: (inboxId) => chatAdapter.admitInbox(inboxId),
         onRuntimeStarted: (inboxId, started) => chatAdapter.onRuntimeStarted(inboxId, started),
         workerId: `voxloom:${process.pid}`,

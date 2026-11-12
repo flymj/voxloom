@@ -64,3 +64,30 @@ export function pressKey(dom: WorkbenchDom, target: Element, key: string): void 
 export function click(dom: WorkbenchDom, target: Element): void {
   target.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true, cancelable: true }));
 }
+
+const GLOBAL_NAMES = [
+  "window", "document", "navigator", "localStorage", "history", "location", "matchMedia", "getComputedStyle",
+  "HTMLElement", "HTMLInputElement", "HTMLFormElement", "HTMLTextAreaElement", "Node", "Element", "Event",
+  "MouseEvent", "KeyboardEvent", "InputEvent", "FocusEvent", "CompositionEvent", "FormData", "MutationObserver",
+  "IS_REACT_ACT_ENVIRONMENT",
+] as const;
+
+/** Makes the window's DOM the process globals (what React DOM and the client read) and returns the undo function. */
+export function installDomGlobals(dom: WorkbenchDom): () => void {
+  const window = dom.window as unknown as Record<string, unknown>;
+  const saved = new Map<string, PropertyDescriptor | undefined>();
+  const values: Record<string, unknown> = { window: dom.window, document: dom.document, IS_REACT_ACT_ENVIRONMENT: true };
+  for (const name of GLOBAL_NAMES) {
+    saved.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+    let value = name in values ? values[name] : window[name];
+    if (typeof value === "function" && !/^[A-Z]/.test(name)) value = (value as (...args: unknown[]) => unknown).bind(dom.window);
+    Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
+  }
+  return () => {
+    for (const name of GLOBAL_NAMES) {
+      const original = saved.get(name);
+      if (original) Object.defineProperty(globalThis, name, original);
+      else delete (globalThis as Record<string, unknown>)[name];
+    }
+  };
+}

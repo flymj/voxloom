@@ -1,0 +1,1898 @@
+/* Design system adapted from OpenMausBot src/styles.css @acb1159, Apache-2.0. See omb/UPSTREAM.md. */
+@import "tailwindcss" source(none);
+@source "./**/*.{ts,tsx}";
+@source not "./generated.ts";
+
+/* Phones and tablets have no hover, and Tailwind only applies `hover:` and
+   `group-hover:` under `@media (hover: hover)`. A control revealed on hover
+   (`opacity-0 group-hover:opacity-100`) is therefore invisible there. Pair
+   every such reveal with `touch:` so it stays visible on touch screens; mouse
+   users see no change. */
+@custom-variant touch {
+  @media (hover: none), (pointer: coarse) {
+    @slot;
+  }
+}
+
+@theme {
+  --animate-panel-in: panel-in 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+  --animate-sheet-in: sheet-in 0.26s cubic-bezier(0.22, 1, 0.36, 1);
+  --animate-workspace-in: workspace-in 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+  --animate-pop-in: pop-in 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+  --animate-pop-out: pop-out 0.2s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  --animate-caret: caret-blink 1s step-end infinite;
+  --animate-msg-in: msg-in 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+  --animate-status-pulse: status-pulse 1.6s steps(2, jump-none) infinite;
+
+  /* Defaults = Midnight. Kept here so the app is never unstyled. */
+  --color-app: #121212;
+  --color-panel: #0e0e0e;
+  --color-raised: #202020;
+  --color-raised-hover: #2c2c2c;
+  /* the composer pill. Every skin but Daylight paints it in `raised`; there
+     it is the page colour with a hairline ring, so it needs a tone (and a
+     ring, transparent everywhere else) of its own. */
+  --color-composer: #1f1f1f;
+  --color-composer-ring: #2a2a2a;
+  /* popover and right-click menus. Same story as the composer: every skin
+     but Daylight paints them in `card`, which there is the bot's bubble and
+     a shade too grey for a menu. */
+  --color-menu: #1f1f1f;
+  --color-menu-hover: #f5f5f50f;
+  --color-menu-active: #f5f5f514;
+  --color-card: #1f1f1f;
+  --color-inset: #1b1b1b;
+  /* a control ON a card. The dark skins take their `raised` value, so this
+     is a no-op for them; the light skins need a tone of their own, because
+     there `raised` is pure white and a card is too. */
+  --color-control: #282828;
+  --color-hairline: #383838;
+  /* the 0.5px line where two panes meet: the sidebar and the chat */
+  --color-edge: color-mix(in srgb, var(--color-ink) 8%, transparent);
+  /* the window's frame: its top bar and the rail of places, around the
+     app's pane (the sidebar and the chat). The app's own colour a step darker, so it
+     stays in the skin's family: --frame-shade of black. */
+  --color-frame: color-mix(in oklab, var(--color-app), black var(--frame-shade));
+  --color-ink: #f5f5f5;
+  --color-ink-secondary: #f5f5f5a8;
+  /* quiet text: timestamps, hints, placeholders, calendar hours. It used to
+     be `text-ink-secondary/70`, which fades an ink already tuned close to
+     AA and landed at 2.2–4:1. Each skin sets this to the quietest ink that
+     still clears 4.5:1 on every text surface, raised-hover included; on the
+     light skins that leaves little room below the secondary ink, so there
+     size carries the hierarchy. */
+  --color-ink-tertiary: #f5f5f591;
+  --color-accent: #1084fe;
+  --color-accent-border: #459ffe;
+  /* the ring a keyboard user follows; sits on the accent so focus reads as
+     "the app is talking to you", not as a browser default */
+  --color-focus: #459ffe;
+  --color-accent-text: #7fc0ff;
+  --color-bubble-user: #5a5a5a;
+  --color-success: #38d591;
+  --color-danger: #ff5667;
+  --color-warning: #ff9800;
+
+  --font-sans: "Inter", "Noto Sans SC", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+  --shadow-lg: 0 6px 16px -8px rgb(0 0 0 / 0.18), 0 1px 3px rgb(0 0 0 / 0.06);
+  --shadow-xl: 0 10px 28px -12px rgb(0 0 0 / 0.24), 0 2px 6px -2px rgb(0 0 0 / 0.08);
+  --shadow-2xl: 0 16px 40px -16px rgb(0 0 0 / 0.3), 0 4px 10px -4px rgb(0 0 0 / 0.1);
+
+  /* Add a rounded transition class.
+     For situations where multiple transition-properties need to be set simultaneously,
+     please use transition-[...], for example, transition-[color,background,border-radius] */
+  --transition-property-rounded: border-radius;
+}
+
+/* Tokens that no utility generates — declared outside `@theme` so Tailwind
+   can't tree-shake them away, and so a skin can redefine them freely. */
+:root {
+  --chat-bubble-max: 35rem;
+  --chat-bubble-pct: 80%;
+  --chat-card-pct: 88%;
+  --chat-prose-max: 44rem;
+  /* .chat-column: fills a narrow pane, then stops at this width and centers, so wider windows only grow the gutters. */
+  --chat-column-max: 60rem;
+  /* Menus; a phone rounds them like its sheets. */
+  --radius-menu: 12px;
+}
+
+:root {
+  --code-color-scheme: dark;
+  /* how far the frame steps from the app's colour toward black: further on
+     the dark skins, whose colours sit close to black, and a small step on the
+     light ones (2.5%), where the quiet ink must still clear 4.5:1 on it */
+  --frame-shade: 30%;
+  /* ink carried by a filled accent / danger surface (see the rule at the
+     bottom of this file, which is what makes them take effect) */
+  --color-accent-ink: #ffffff;
+  --color-danger-ink: #ffffff;
+  /* ink carried by the user's own bubble. A hex rather than the ink token so
+     the contrast check can measure it; every dark skin repeats its ink here. */
+  --color-bubble-user-ink: #f5f5f5;
+  --color-success-ink: #072114;
+  --color-scrollbar: #3d3d3d;
+  --shadow-float: 0 0 #0000;
+}
+
+[data-skin="midnight"] {
+  --code-color-scheme: dark;
+  --color-app: #121212;
+  --color-panel: #0e0e0e;
+  --color-raised: #202020;
+  --color-raised-hover: #2c2c2c;
+  --color-composer: #1f1f1f;
+  --color-composer-ring: #2a2a2a;
+  --color-card: #1f1f1f;
+  --color-menu: #1f1f1f;    /* = card: unchanged */
+  --color-menu-hover: #f5f5f50f;
+  --color-menu-active: #f5f5f514;
+  --color-inset: #1b1b1b;
+  --color-control: #282828;
+  --color-hairline: #383838;
+  --color-ink: #f5f5f5;
+  --color-ink-secondary: #f5f5f5a8;
+  --color-ink-tertiary: #f5f5f591;
+  --color-accent: #1084fe;
+  --color-accent-border: #459ffe;
+  --color-accent-text: #7fc0ff;
+  --color-accent-ink: #ffffff;
+  --color-bubble-user: #5a5a5a;
+  --color-bubble-user-ink: #f5f5f5;   /* = ink: unchanged */
+  --color-success: #38d591;
+  --color-danger: #ff5667;
+  --color-danger-ink: #ffffff;
+  --color-success-ink: #072114;
+  --color-warning: #ff9800;
+  --color-scrollbar: #3d3d3d;
+
+  --color-edge: #f5f5f50f;
+
+  /* One radius scale, shared with Daylight. What takes which step: buttons
+     and pills full; keycaps, chips and menu rows 6; fields, controls and
+     sidebar rows 8; cards and menus 12; dialogs 16; bubbles and the cards in
+     the transcript 18; the composer 22 (18 once it wraps); the window's panes 0. */
+  --radius-xs: 2px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-xl: 12px;
+  --radius-2xl: 16px;
+  --radius-3xl: 16px;
+  --radius-4xl: 18px;
+  --identity-green: #009957;
+  --identity-blue: #377FE6;
+  --identity-red: #D94B52;
+  --identity-orange: #E78531;
+  --identity-purple: #8d69ce;
+  --identity-cyan: #0EA5C6;
+  --identity-pink: #D84F8B;
+  --identity-yellow: #D8A729;
+  --identity-teal: #01A492;
+  --identity-coral: #E5634E;
+  --identity-silver: #A8ADB4;
+  --identity-chrome: #B3BAC4;
+}
+
+/* ── Atelier ───────────────────────────────────────────────────────────────
+   Daylight on paper, and the inverse of Midnight in every axis. Its one
+   structural idea: surfaces get BRIGHTER as they rise — rail, sidebar,
+   content — so the ground closest to the work is the lightest, the opposite
+   of a dark skin where raised means lighter-grey.
+
+   Four tones were darkened from the first draft to clear AA; the original
+   value is named next to each, so the drift stays auditable.
+   ───────────────────────────────────────────────────────────────────────── */
+[data-skin="atelier"] {
+  --code-color-scheme: light;
+  --frame-shade: 3%;
+  --color-app: #f5f1eb;           /* outermost ground */
+  --color-panel: #fbf8f2;         /* sidebar */
+  --color-raised: #ffffff;        /* content — raised means lighter here */
+  --color-raised-hover: #f2e9dc;  /* warm beige doubles as the hover fill */
+  --color-composer: #ffffff;    /* = raised: unchanged */
+  --color-composer-ring: transparent;
+  --color-card: #ffffff;
+  --color-menu: #ffffff;    /* = card: unchanged */
+  --color-menu-hover: color-mix(in srgb, var(--color-raised) 70%, transparent);
+  --color-menu-active: var(--color-raised);
+  --color-inset: #f5f1eb;         /* inset surfaces pick the rail tone back up */
+  --color-control: #ece4d6;       /* raised is white here and so is a card, so
+                                     a control needs its own tone: 1.26:1 on a
+                                     card, and raised-hover still lifts off it */
+  --color-hairline: #c8bda8;      /* #ece7dd was 1.11:1 on the rail → 1.65:1 */
+
+  --color-ink: #1a1a18;           /* 17.4:1 on white */
+  --color-ink-secondary: #6b6559; /* #8b8578 was 3.67:1 → 5.78:1 */
+  --color-ink-tertiary: #6d685c;
+
+  /* Two accent tones: the fill carries white, the text stands on white. */
+  --color-accent: #a05f25;        /* #b06a2c darkened → 5.05:1 */
+  --color-accent-border: #b06a2c; /* the original tone lives on as the border */
+  --color-accent-text: #96551f;   /* for links on a light ground — 5.81:1 */
+  --color-focus: #96551f;         /* the ring rides the accent, not the default blue */
+  --color-accent-ink: #ffffff;
+  --color-bubble-user: #f2e9dc;   /* your own messages in the badge beige */
+  --color-bubble-user-ink: #1a1a18;   /* = ink: unchanged */
+
+  --color-success: #3f6b47;
+  --color-danger: #a33a32;
+  --color-danger-ink: #ffffff;
+  --color-success-ink: #ffffff;
+  --color-warning: #7a5f31;       /* darkened → 4.98:1 */
+  --color-scrollbar: #c9c0ae;
+
+  --radius-lg: 6px;
+  --radius-xl: 10px;
+  --radius-xs: 2px; --radius-sm: 4px; --radius-md: 6px;
+  --radius-2xl: 16px; --radius-3xl: 24px; --radius-4xl: 32px;
+  --color-edge: color-mix(in srgb, var(--color-ink) 8%, transparent);
+  --identity-green: #007f48;
+  --identity-blue: #1b6adc;
+  --identity-red: #d12c34;
+  --identity-orange: #a95914;
+  --identity-purple: #8057C8;
+  --identity-cyan: #0a7891;
+  --identity-pink: #ca2d72;
+  --identity-yellow: #896a19;
+  --identity-teal: #017c6f;
+  --identity-coral: #cd361e;
+  --identity-silver: #686f79;
+  --identity-chrome: #646f80;
+}
+
+/* ── Foundry ───────────────────────────────────────────────────────────────
+   Night shift. The third corner of the grid: Midnight is dark and cool,
+   Atelier light and warm — this one is dark and warm, which is the register
+   most of this app's actual use falls into.
+
+   Its one structural idea, and the thing that makes it read as metal rather
+   than as "Atelier with the lights off": the accent is the brightest thing on
+   screen, not a darker patch of it. Brass at #d99a3e glows against the ground
+   at 7.9:1 and carries near-black lettering at 7.4:1 — so filled buttons read
+   as lit, not as painted. That inversion is only possible because
+   --color-accent-ink exists; with hardcoded white text the accent would have
+   to stay dark and the skin would lose its point.
+
+   Surfaces warm up as they rise (#100e0b → #262019), the way material does as
+   it comes closer to the lamp. Corners are tighter than Atelier's — 4px and
+   8px — because sheet metal doesn't round the way paper does.
+   ───────────────────────────────────────────────────────────────────────── */
+[data-skin="foundry"] {
+  --code-color-scheme: dark;
+  --color-app: #100e0b;           /* deepest ground, warm black */
+  --color-panel: #171410;         /* sidebar */
+  --color-raised: #262019;        /* raised means warmer, not just lighter */
+  --color-raised-hover: #322b21;
+  --color-composer: #262019;    /* = raised: unchanged */
+  --color-composer-ring: transparent;
+  --color-card: #1e1a14;
+  --color-menu: #1e1a14;    /* = card: unchanged */
+  --color-menu-hover: color-mix(in srgb, var(--color-raised) 70%, transparent);
+  --color-menu-active: var(--color-raised);
+  --color-inset: #0b0a08;         /* inset sinks below the ground */
+  --color-control: #262019;       /* = raised: Foundry is unchanged */
+  --color-hairline: #3d3529;      /* visible on purpose — this UI has edges */
+
+  --color-ink: #f4efe4;           /* warm off-white, never pure #fff */
+  --color-ink-secondary: #b0a696; /* 6.7:1 on raised, 5.9:1 on hover */
+  --color-ink-tertiary: #9c9384;
+
+  /* Brass. Bright fill, dark lettering — the inversion described above. */
+  --color-accent: #d99a3e;
+  --color-accent-border: #e8b25e;
+  --color-accent-text: #e0a44c;   /* 8.6:1 on the ground, for links */
+  --color-focus: #e0a44c;         /* the ring rides the accent, not the default blue */
+  --color-accent-ink: #1c150c;    /* 7.4:1 on the brass fill */
+  --color-bubble-user: #2a2318;   /* your own messages, one step out of the card */
+  --color-bubble-user-ink: #f4efe4;   /* = ink: unchanged */
+
+  --color-success: #57b078;
+  --color-danger: #e0685e;        /* a lamp, not a paint chip */
+  --color-danger-ink: #1c0d0b;
+  --color-success-ink: #1c150c;
+  --color-warning: #dfa441;
+  --color-scrollbar: #3d3529;
+
+  --radius-lg: 4px;
+  --radius-xl: 8px;
+  --radius-xs: 2px; --radius-sm: 4px; --radius-md: 6px;
+  --radius-2xl: 16px; --radius-3xl: 24px; --radius-4xl: 32px;
+  --color-edge: color-mix(in srgb, var(--color-ink) 8%, transparent);
+  --identity-green: #009957;
+  --identity-blue: #377FE6;
+  --identity-red: #D94B52;
+  --identity-orange: #E78531;
+  --identity-purple: #8c67cd;
+  --identity-cyan: #0EA5C6;
+  --identity-pink: #D84F8B;
+  --identity-yellow: #D8A729;
+  --identity-teal: #01A492;
+  --identity-coral: #E5634E;
+  --identity-silver: #A8ADB4;
+  --identity-chrome: #B3BAC4;
+}
+
+/* ── Lagoon ────────────────────────────────────────────────────────────────
+   Cool daylight — the fourth corner, and the one the grid was missing:
+   Midnight is dark and cool, Atelier light and warm, Foundry dark and warm.
+
+   Where Atelier is paper, this is glazed ceramic. The neutrals carry a green-
+   blue cast rather than a cream one (#eef2f2, not #f5f1eb), so the whole
+   surface reads cool without a single saturated pixel, and the deep teal
+   accent belongs to the ground instead of sitting on top of it. Even the ink
+   is a very dark petrol rather than a neutral black — on a tinted ground a
+   truly neutral black reads as a foreign object.
+
+   Corners are the most generous of the four (8px / 14px): glass and ceramic
+   round more than paper does, and far more than sheet metal.
+   ───────────────────────────────────────────────────────────────────────── */
+[data-skin="lagoon"] {
+  --code-color-scheme: light;
+  --frame-shade: 4%;
+  /* The tint is the point, so it is carried by the surfaces, not by a button:
+     the ground sits 13 points of green-blue above its red channel, roughly
+     three times Atelier's cream cast, which is what makes the skin read as
+     teal at a glance. Raised surfaces stay pure white as the contrast anchor —
+     tinting those too turns the whole thing to soup. */
+  --color-app: #dfeceb;
+  --color-panel: #ecf4f3;
+  --color-raised: #ffffff;
+  --color-raised-hover: #cfe4e1;
+  --color-composer: #ffffff;    /* = raised: unchanged */
+  --color-composer-ring: transparent;
+  --color-card: #ffffff;
+  --color-menu: #ffffff;    /* = card: unchanged */
+  --color-menu-hover: color-mix(in srgb, var(--color-raised) 70%, transparent);
+  --color-menu-active: var(--color-raised);
+  --color-inset: #d5e8e5;
+  --color-control: #c3dcd9;       /* Lagoon's surfaces climb white → panel →
+                                     app → inset → hover in small steps, so a
+                                     control has to sit below the lot to clear
+                                     every one it can land on: 1.44:1 on a
+                                     card, 1.29:1 on the panel, 1.13:1 on an
+                                     inset row, 1.09:1 under the hover tone. */
+  --color-hairline: #aebfbd;      /* 1.60:1 — level with the other three */
+
+  --color-ink: #14201f;           /* dark petrol; a neutral black would read
+                                     as a foreign object on a tinted ground */
+  --color-ink-secondary: #4d5c5b; /* 7.0:1 on white, 5.8:1 on the ground */
+  --color-ink-tertiary: #566564;
+
+  --color-accent: #11736d;        /* deep teal, carries white at 5.68:1 */
+  --color-accent-border: #14807a;
+  --color-accent-text: #0d5f5a;   /* 7.5:1 on a card */
+  --color-focus: #0d5f5a;         /* the ring rides the accent, not the default blue */
+  --color-accent-ink: #ffffff;
+  --color-bubble-user: #cfe4e1;
+  --color-bubble-user-ink: #14201f;   /* = ink: unchanged */
+
+  --color-success: #2f6b4f;
+  --color-danger: #a8382f;
+  --color-danger-ink: #ffffff;
+  --color-success-ink: #ffffff;
+  --color-warning: #7a5a2a;
+  --color-scrollbar: #a6b8b6;
+
+  --radius-lg: 8px;
+  --radius-xl: 14px;
+  --radius-xs: 2px; --radius-sm: 4px; --radius-md: 6px;
+  --radius-2xl: 16px; --radius-3xl: 24px; --radius-4xl: 32px;
+  --color-edge: color-mix(in srgb, var(--color-ink) 8%, transparent);
+  --identity-green: #007945;
+  --identity-blue: #1a65d1;
+  --identity-red: #c82a32;
+  --identity-orange: #a25513;
+  --identity-purple: #7c51c6;
+  --identity-cyan: #0a738b;
+  --identity-pink: #c12b6d;
+  --identity-yellow: #836518;
+  --identity-teal: #01776a;
+  --identity-coral: #c3341d;
+  --identity-silver: #646a73;
+  --identity-chrome: #5f6a7b;
+}
+
+/* ── Graphite ─────────────────────────────────────────────────────────────
+   Neutral charcoal for people who want a dark workspace without Midnight's
+   near-black contrast or Foundry's warmth. Steel blue stays deliberately
+   desaturated: it marks actions and focus without making the chrome glow.
+   ───────────────────────────────────────────────────────────────────────── */
+[data-skin="graphite"] {
+  --code-color-scheme: dark;
+  --color-app: #111214;
+  --color-panel: #181a1d;
+  --color-raised: #2a2d32;
+  --color-raised-hover: #353941;
+  --color-composer: #2a2d32;    /* = raised: unchanged */
+  --color-composer-ring: transparent;
+  --color-card: #22252a;
+  --color-menu: #22252a;    /* = card: unchanged */
+  --color-menu-hover: color-mix(in srgb, var(--color-raised) 70%, transparent);
+  --color-menu-active: var(--color-raised);
+  --color-inset: #0d0e10;
+  --color-control: #2a2d32;
+  --color-hairline: #3b4048;
+
+  --color-ink: #f2f4f7;
+  --color-ink-secondary: #b3b8c2;
+  --color-ink-tertiary: #9fa4ad;
+
+  --color-accent: #4f75a2;
+  --color-accent-border: #698fbb;
+  --color-accent-text: #8fb4df;
+  --color-focus: #8fb4df;
+  --color-accent-ink: #ffffff;
+  --color-bubble-user: #30343a;
+  --color-bubble-user-ink: #f2f4f7;   /* = ink: unchanged */
+
+  --color-success: #63b58a;
+  --color-danger: #dd6b73;
+  --color-danger-ink: #1e0b0e;
+  --color-success-ink: #101a14;
+  --color-warning: #d3a150;
+  --color-scrollbar: #464b54;
+
+  --radius-lg: 6px;
+  --radius-xl: 10px;
+  --radius-xs: 2px; --radius-sm: 4px; --radius-md: 6px;
+  --radius-2xl: 16px; --radius-3xl: 24px; --radius-4xl: 32px;
+  --color-edge: color-mix(in srgb, var(--color-ink) 8%, transparent);
+  --identity-green: #009957;
+  --identity-blue: #377FE6;
+  --identity-red: #D94B52;
+  --identity-orange: #E78531;
+  --identity-purple: #8d69ce;
+  --identity-cyan: #0EA5C6;
+  --identity-pink: #D84F8B;
+  --identity-yellow: #D8A729;
+  --identity-teal: #01A492;
+  --identity-coral: #E5634E;
+  --identity-silver: #A8ADB4;
+  --identity-chrome: #B3BAC4;
+}
+
+/* ── Linen ────────────────────────────────────────────────────────────────
+   A neutral daylight skin: less cream than Atelier and less blue-green than
+   Lagoon. Navy is used as ink rather than decoration, keeping the workspace
+   crisp and familiar instead of colourful.
+   ───────────────────────────────────────────────────────────────────────── */
+[data-skin="linen"] {
+  --code-color-scheme: light;
+  --frame-shade: 3.5%;
+  --color-app: #eceff3;
+  --color-panel: #f5f6f8;
+  --color-raised: #ffffff;
+  --color-raised-hover: #e1e6ed;
+  --color-composer: #ffffff;    /* = raised: unchanged */
+  --color-composer-ring: transparent;
+  --color-card: #ffffff;
+  --color-menu: #ffffff;    /* = card: unchanged */
+  --color-menu-hover: color-mix(in srgb, var(--color-raised) 70%, transparent);
+  --color-menu-active: var(--color-raised);
+  --color-inset: #e6e9ee;
+  --color-control: #d3d9e1;
+  --color-hairline: #b4bbc5;
+
+  --color-ink: #1d2229;
+  --color-ink-secondary: #59616c;
+  --color-ink-tertiary: #5f6671;
+
+  --color-accent: #355f8a;
+  --color-accent-border: #4978a6;
+  --color-accent-text: #2c5680;
+  --color-focus: #2c5680;
+  --color-accent-ink: #ffffff;
+  --color-bubble-user: #e1e6ed;
+  --color-bubble-user-ink: #1d2229;   /* = ink: unchanged */
+
+  --color-success: #2f704f;
+  --color-danger: #a83d48;
+  --color-danger-ink: #ffffff;
+  --color-success-ink: #ffffff;
+  --color-warning: #765b2b;
+  --color-scrollbar: #aeb6c0;
+
+  --radius-lg: 8px;
+  --radius-xl: 12px;
+  --radius-xs: 2px; --radius-sm: 4px; --radius-md: 6px;
+  --radius-2xl: 16px; --radius-3xl: 24px; --radius-4xl: 32px;
+  --color-edge: color-mix(in srgb, var(--color-ink) 8%, transparent);
+  --identity-green: #007d47;
+  --identity-blue: #1b68d7;
+  --identity-red: #ce2c34;
+  --identity-orange: #a75713;
+  --identity-purple: #7f55c8;
+  --identity-cyan: #0a778e;
+  --identity-pink: #c72c70;
+  --identity-yellow: #886819;
+  --identity-teal: #017a6d;
+  --identity-coral: #c9361e;
+  --identity-silver: #676d77;
+  --identity-chrome: #626d7e;
+}
+
+/* ── Dusk ─────────────────────────────────────────────────────────────────
+   A restrained plum-dark alternative. The violet lives in the neutrals as
+   much as the accent, so the skin feels cohesive rather than neon or themed.
+   ───────────────────────────────────────────────────────────────────────── */
+[data-skin="dusk"] {
+  --code-color-scheme: dark;
+  --color-app: #121014;
+  --color-panel: #19161c;
+  --color-raised: #2b2630;
+  --color-raised-hover: #37303d;
+  --color-composer: #2b2630;    /* = raised: unchanged */
+  --color-composer-ring: transparent;
+  --color-card: #231f27;
+  --color-menu: #231f27;    /* = card: unchanged */
+  --color-menu-hover: color-mix(in srgb, var(--color-raised) 70%, transparent);
+  --color-menu-active: var(--color-raised);
+  --color-inset: #0d0b0f;
+  --color-control: #2b2630;
+  --color-hairline: #403847;
+
+  --color-ink: #f4eff6;
+  --color-ink-secondary: #b9afbd;
+  --color-ink-tertiary: #a199a5;
+
+  --color-accent: #765683;
+  --color-accent-border: #9670a3;
+  --color-accent-text: #c49bd2;
+  --color-focus: #c49bd2;
+  --color-accent-ink: #ffffff;
+  --color-bubble-user: #332b38;
+  --color-bubble-user-ink: #f4eff6;   /* = ink: unchanged */
+
+  --color-success: #6fad83;
+  --color-danger: #db727a;
+  --color-danger-ink: #210c10;
+  --color-success-ink: #101812;
+  --color-warning: #d0a35d;
+  --color-scrollbar: #4a414f;
+
+  --radius-lg: 8px;
+  --radius-xl: 12px;
+  --radius-xs: 2px; --radius-sm: 4px; --radius-md: 6px;
+  --radius-2xl: 16px; --radius-3xl: 24px; --radius-4xl: 32px;
+  --color-edge: color-mix(in srgb, var(--color-ink) 8%, transparent);
+  --identity-green: #009957;
+  --identity-blue: #377FE6;
+  --identity-red: #D94B52;
+  --identity-orange: #E78531;
+  --identity-purple: #8d68ce;
+  --identity-cyan: #0EA5C6;
+  --identity-pink: #D84F8B;
+  --identity-yellow: #D8A729;
+  --identity-teal: #01A492;
+  --identity-coral: #E5634E;
+  --identity-silver: #A8ADB4;
+  --identity-chrome: #B3BAC4;
+}
+
+/* ── Daylight ─────────────────────────────────────────────────────────────
+   Midnight's twin in light: near-white chrome, a neutral sidebar, white
+   floating surfaces and translucent ink for text and hairlines, so every
+   step is the same #1c1c1c ink at a different strength.
+
+   Its structural quirk is the user's own bubble: ink on a near-white page,
+   the one place a light skin carries inverted ink. That is what
+   --color-bubble-user-ink exists for — see the rule at the bottom of the
+   file. The surfaces are a short ladder: page #fcfcfc, sidebar and the
+   window's frame #f5f5f5, selected row #e4e4e4, a bot's message #efefef,
+   and white for the composer and menus.
+
+   Where a measured value misses AA its nearest passing step is used: the
+   tertiary ink is stronger than its 56%, and the accent, danger, success
+   and warning fills are their deeper tones, so white and their text clear
+   4.5:1.
+   ───────────────────────────────────────────────────────────────────────── */
+[data-skin="daylight"] {
+  --code-color-scheme: light;
+  --frame-shade: 6%;
+  --color-app: #fcfcfc;           /* the thread */
+  --color-panel: #f5f5f5;         /* sidebar */
+  --color-frame: var(--color-panel);
+  --color-raised: #e4e4e4;        /* the sidebar's selected row: 8% ink on the panel */
+  --color-raised-hover: #d8d8d8;
+  --color-card: #efefef;          /* what a bot says: 6% ink on the page */
+  --color-inset: #e9e9e9;         /* the search field */
+  --color-control: #e3e3e3;       /* a chip on a card */
+  /* 24% ink: whole, the firm line; at /50, the 12% line between surfaces. */
+  --color-hairline: #1c1c1c3d;
+  --color-edge: #1c1c1c1f;
+
+  --color-ink: #1c1c1c;
+  --color-ink-secondary: #1c1c1cad;
+  --color-ink-tertiary: #1c1c1ca6;
+
+  --color-accent: #126fd4;
+  --color-accent-border: #1680f3;
+  --color-accent-text: #0b69cc;
+  --color-focus: #0b6dd3;
+  --color-accent-ink: #ffffff;
+  --color-composer: #ffffff;
+  --color-composer-ring: #1c1c1c1f;
+  --color-menu: #ffffff;
+  --color-menu-hover: #1c1c1c0f;
+  --color-menu-active: #1c1c1c14;
+  --color-bubble-user: #1c1c1c;   /* your own messages, inverted */
+  --color-bubble-user-ink: #fcfcfc;
+
+  --color-success: #007a44;
+  --color-danger: #cd2834;
+  --color-danger-ink: #ffffff;
+  --color-success-ink: #ffffff;
+  --color-warning: #9c5b00;
+  --color-scrollbar: #c4c4c4;
+
+  --radius-xs: 2px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-xl: 12px;
+  --radius-2xl: 16px;
+  --radius-3xl: 16px;
+  --radius-4xl: 18px;
+  --identity-green: #00864c;
+  --identity-blue: #2271e3;
+  --identity-red: #d63a42;
+  --identity-orange: #b35e15;
+  --identity-purple: #8057C8;
+  --identity-cyan: #0b7f99;
+  --identity-pink: #d2357a;
+  --identity-yellow: #91701b;
+  --identity-teal: #018375;
+  --identity-coral: #d83920;
+  --identity-silver: #6e7580;
+  --identity-chrome: #697688;
+  --shadow-float: 0 4px 12px -1px rgb(28 28 28 / 0.08), 0 2px 4px -2px rgb(28 28 28 / 0.06);
+}
+
+/* ── Meadow ───────────────────────────────────────────────────────────────
+   A white page, a sidebar washed in the faintest
+   green, mint for the selected row and a calm green accent. The base
+   green #1f8a52 carries white at only 4.3:1, so the filled accent is one
+   step deeper; the base green stays as the accent border.
+   ───────────────────────────────────────────────────────────────────────── */
+[data-skin="meadow"] {
+  --code-color-scheme: light;
+  --frame-shade: 6%;
+  --color-app: #ffffff;           /* the thread */
+  --color-panel: #f6f8f6;         /* sidebar */
+  --color-raised: #e9eeea;
+  --color-raised-hover: #d6efdf;  /* the selected row, mint */
+  --color-card: #f1f5f2;          /* what a bot says */
+  --color-inset: #e7ece8;         /* the search field */
+  --color-control: #dce3de;       /* a chip on a card */
+  --color-hairline: #c9d3cc;
+
+  --color-ink: #0f1a13;
+  --color-ink-secondary: #3e4a42;
+  --color-ink-tertiary: #4f5c54;
+
+  --color-accent: #1a7a48;
+  --color-accent-border: #1f8a52;
+  --color-accent-text: #176b3f;
+  --color-focus: #1a7a48;
+  --color-accent-ink: #ffffff;
+  --color-composer: #ffffff;
+  --color-composer-ring: #e3e9e4;
+  --color-menu: #ffffff;
+  --color-menu-hover: color-mix(in srgb, var(--color-raised) 70%, transparent);
+  --color-menu-active: var(--color-raised);
+  --color-bubble-user: #e1e9e3;   /* your own messages, a step under a bot's card */
+  --color-bubble-user-ink: #0f1a13;
+
+  --color-success: #1a7a48;
+  --color-danger: #c02b3a;
+  --color-danger-ink: #ffffff;
+  --color-success-ink: #ffffff;
+  --color-warning: #8a5a00;
+  --color-scrollbar: #c3cdc6;
+
+  --radius-lg: 10px;
+  --radius-xl: 16px;
+  --radius-xs: 2px; --radius-sm: 4px; --radius-md: 6px;
+  --radius-2xl: 16px; --radius-3xl: 24px; --radius-4xl: 32px;
+  --color-edge: color-mix(in srgb, var(--color-ink) 8%, transparent);
+  --identity-green: #00884e;
+  --identity-blue: #2573e4;
+  --identity-red: #d63f47;
+  --identity-orange: #b65f15;
+  --identity-purple: #8057C8;
+  --identity-cyan: #0b819b;
+  --identity-pink: #d3397d;
+  --identity-yellow: #93721b;
+  --identity-teal: #018577;
+  --identity-coral: #db3a20;
+  --identity-silver: #707782;
+  --identity-chrome: #6b778a;
+}
+
+/* ── Pop ──────────────────────────────────────────────────────────────────
+   Cream paper, white cards, ink outlines and hard offset shadows. Light-only,
+   with an ink bubble for your own messages, so it takes the same @scope
+   treatment as Daylight. The brand grape #8b5cf6 carries white at
+   only 4.2:1, so the filled accent is one step deeper; the brand grape stays
+   as the accent border. Mint, butter and coral are fills for ink text only.
+   ───────────────────────────────────────────────────────────────────────── */
+[data-skin="pop"] {
+  --code-color-scheme: light;
+  --frame-shade: 6%;
+  --color-app: #fdf5ea;           /* the page */
+  --color-panel: #f6ebdb;         /* sidebar */
+  --color-raised: #efe3d1;
+  --color-raised-hover: #e4d4bc;  /* the selected row */
+  --color-card: #ffffff;
+  --color-inset: #f2e8d7;
+  --color-control: #ece0cc;
+  --color-hairline: #1b1613;
+
+  --color-ink: #1b1613;
+  --color-ink-secondary: #3a322d;
+  --color-ink-tertiary: #5f5650;
+
+  --color-accent: #7f52f0;
+  --color-accent-border: #8b5cf6;
+  --color-accent-text: #6d28d9;
+  --color-focus: #7f52f0;
+  --color-accent-ink: #ffffff;
+  --color-composer: #ffffff;
+  --color-composer-ring: #1b1613;
+  --color-menu: #ffffff;
+  --color-menu-hover: color-mix(in srgb, var(--color-raised) 70%, transparent);
+  --color-menu-active: var(--color-raised);
+  --color-bubble-user: #1b1613;   /* your own messages, inverted */
+  --color-bubble-user-ink: #ffffff;
+
+  --color-success: #1f7a4d;
+  --color-danger: #d93a2b;
+  --color-danger-ink: #ffffff;
+  --color-success-ink: #ffffff;
+  --color-warning: #8a5a00;
+  --color-scrollbar: #d0bfa6;
+
+  --radius-lg: 12px;
+  --radius-xl: 18px;
+  --radius-xs: 2px; --radius-sm: 4px; --radius-md: 6px;
+  --radius-2xl: 16px; --radius-3xl: 24px; --radius-4xl: 32px;
+  --color-edge: color-mix(in srgb, var(--color-ink) 8%, transparent);
+  --identity-green: #00824a;
+  --identity-blue: #1c6de0;
+  --identity-red: #d4323a;
+  --identity-orange: #ae5b14;
+  --identity-purple: #8057C8;
+  --identity-cyan: #0a7b94;
+  --identity-pink: #cf2e75;
+  --identity-yellow: #8d6c1a;
+  --identity-teal: #017f72;
+  --identity-coral: #d1381f;
+  --identity-silver: #6a727c;
+  --identity-chrome: #667284;
+}
+
+[data-skin="halloween"] {
+  --code-color-scheme: dark;
+  --color-app: #110d16;
+  --color-panel: #17121e;
+  --color-raised: #262030;
+  --color-raised-hover: #2e2539;
+  --color-composer: #1d1725;
+  --color-composer-ring: #352a40;
+  --color-card: #201a29;
+  --color-menu: #1e1827;
+  --color-menu-hover: color-mix(in srgb, var(--color-raised) 70%, transparent);
+  --color-menu-active: var(--color-raised);
+  --color-inset: #1b1622;
+  --color-control: #262030;
+  --color-hairline: #3b3048;
+
+  --color-ink: #f8efe2;
+  --color-ink-secondary: #c2b3cc;
+  --color-ink-tertiary: #a898b4;
+
+  --color-accent: #ff7f1f;
+  --color-accent-border: #ff8f3a;
+  --color-accent-text: #ffa060;
+  --color-focus: #ff8f3a;
+  --color-accent-ink: #1d0e02;
+  --color-bubble-user: #3d2818;
+  --color-bubble-user-ink: #fff1e2;
+
+  --color-success: #7cc48f;
+  --color-danger: #f0727c;
+  --color-danger-ink: #240a0e;
+  --color-success-ink: #0d1a10;
+  --color-warning: #f2b45a;
+  --color-scrollbar: #3b3048;
+
+  --radius-lg: 8px;
+  --radius-xl: 12px;
+  --radius-xs: 2px; --radius-sm: 4px; --radius-md: 6px;
+  --radius-2xl: 16px; --radius-3xl: 24px; --radius-4xl: 32px;
+  --color-edge: color-mix(in srgb, var(--color-ink) 8%, transparent);
+  --identity-green: #009957;
+  --identity-blue: #377FE6;
+  --identity-red: #D94B52;
+  --identity-orange: #E78531;
+  --identity-purple: #8c67cd;
+  --identity-cyan: #0EA5C6;
+  --identity-pink: #D84F8B;
+  --identity-yellow: #D8A729;
+  --identity-teal: #01A492;
+  --identity-coral: #E5634E;
+  --identity-silver: #A8ADB4;
+  --identity-chrome: #B3BAC4;
+}
+
+[data-skin="diwali"] {
+  --code-color-scheme: dark;
+  --color-app: #100d1f;
+  --color-panel: #161229;
+  --color-raised: #282142;
+  --color-raised-hover: #30284d;
+  --color-composer: #1c1732;
+  --color-composer-ring: #342b52;
+  --color-card: #1f1936;
+  --color-menu: #1d1834;
+  --color-menu-hover: color-mix(in srgb, var(--color-raised) 70%, transparent);
+  --color-menu-active: var(--color-raised);
+  --color-inset: #1a1530;
+  --color-control: #282142;
+  --color-hairline: #392f5a;
+
+  --color-ink: #fff3e0;
+  --color-ink-secondary: #cdbfdc;
+  --color-ink-tertiary: #ab9dc0;
+
+  --color-accent: #ffb22e;
+  --color-accent-border: #ffc04f;
+  --color-accent-text: #ffc861;
+  --color-focus: #ffc04f;
+  --color-accent-ink: #231402;
+  --color-bubble-user: #43301a;
+  --color-bubble-user-ink: #fff3e0;
+
+  --color-success: #7cc48f;
+  --color-danger: #f0727c;
+  --color-danger-ink: #240a0e;
+  --color-success-ink: #0d1a10;
+  --color-warning: #f2b45a;
+  --color-scrollbar: #392f5a;
+
+  --radius-lg: 8px;
+  --radius-xl: 12px;
+  --radius-xs: 2px; --radius-sm: 4px; --radius-md: 6px;
+  --radius-2xl: 16px; --radius-3xl: 24px; --radius-4xl: 32px;
+  --color-edge: color-mix(in srgb, var(--color-ink) 8%, transparent);
+  --identity-green: #009957;
+  --identity-blue: #377FE6;
+  --identity-red: #D94B52;
+  --identity-orange: #E78531;
+  --identity-purple: #8c68cd;
+  --identity-cyan: #0EA5C6;
+  --identity-pink: #D84F8B;
+  --identity-yellow: #D8A729;
+  --identity-teal: #01A492;
+  --identity-coral: #E5634E;
+  --identity-silver: #A8ADB4;
+  --identity-chrome: #B3BAC4;
+}
+
+[data-skin="aurora"] {
+  --code-color-scheme: dark;
+  --color-app: #0b0c0b;
+  --color-panel: #131413;
+  --color-frame: var(--color-panel);
+  --color-raised: #1d1f1d;
+  --color-raised-hover: #272a27;
+  --color-composer: #161816;
+  --color-composer-ring: #2c302c;
+  --color-card: #1a1c1a;
+  --color-menu: #1a1c1a;
+  --color-menu-hover: color-mix(in srgb, var(--color-raised) 70%, transparent);
+  --color-menu-active: var(--color-raised);
+  --color-inset: #151715;
+  --color-control: #242724;
+  --color-hairline: #343834;
+
+  --color-ink: #f2f5f2;
+  --color-ink-secondary: #f2f5f2a8;
+  --color-ink-tertiary: #f2f5f291;
+
+  --color-accent: #3ccf73;
+  --color-accent-border: #5ad98a;
+  --color-accent-text: #6ee69a;
+  --color-focus: #5ad98a;
+  --color-accent-ink: #04170b;
+  --color-bubble-user: #18432c;
+  --color-bubble-user-ink: #ecfff2;
+
+  --color-success: #4ade80;
+  --color-danger: #ff5f6d;
+  --color-danger-ink: #2a0508;
+  --color-success-ink: #052e16;
+  --color-warning: #f5a524;
+  --color-scrollbar: #343834;
+
+  --color-edge: #f2f5f20f;
+
+  --radius-xs: 2px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-xl: 12px;
+  --radius-2xl: 14px;
+  --radius-3xl: 16px;
+  --radius-4xl: 18px;
+  --identity-green: #009957;
+  --identity-blue: #377FE6;
+  --identity-red: #D94B52;
+  --identity-orange: #E78531;
+  --identity-purple: #8a65cd;
+  --identity-cyan: #0EA5C6;
+  --identity-pink: #D84F8B;
+  --identity-yellow: #D8A729;
+  --identity-teal: #01A492;
+  --identity-coral: #E5634E;
+  --identity-silver: #A8ADB4;
+  --identity-chrome: #B3BAC4;
+}
+
+/* Every popover and menu in the menu tone, flat in Midnight and on a soft lift in Daylight. A popover's rim is its
+   border, never a ring, so clearing box-shadow leaves the rim. */
+.popover-surface {
+  background-color: var(--color-menu);
+}
+/* Lucide draws at 2px by default, heavy beside the UI font; one lighter stroke for every icon left at that default. */
+:where(svg.lucide[stroke-width="2"]) {
+  stroke-width: 1.75;
+}
+:root[data-skin="midnight"] .popover-surface {
+  box-shadow: 0 14px 32px -10px rgb(0 0 0 / 0.7), 0 2px 8px rgb(0 0 0 / 0.35);
+}
+:root[data-skin="daylight"] .popover-surface {
+  box-shadow: 0 10px 20px -3px rgb(28 28 28 / 0.1), 0 4px 6px -4px rgb(28 28 28 / 0.1);
+}
+
+/* In Midnight and Daylight a primary action is a neutral pill: white on dark, black on light. Unlayered, so it wins
+   over the accent fill a call site may still carry. */
+:root:is([data-skin="midnight"], [data-skin="daylight"]) .ui-button-primary {
+  border-color: transparent;
+  background: var(--color-ink);
+  color: var(--color-app);
+}
+:root:is([data-skin="midnight"], [data-skin="daylight"]) .ui-button-primary:not(:disabled):is(:hover, :active) {
+  background: color-mix(in srgb, var(--color-ink) 88.5%, var(--color-app));
+  color: var(--color-app);
+  filter: none;
+}
+:root:is([data-skin="midnight"], [data-skin="daylight"]) .ui-button-primary:disabled {
+  opacity: 1;
+  background: color-mix(in srgb, var(--color-ink) 13%, transparent);
+  color: color-mix(in srgb, var(--color-ink) 30%, transparent);
+}
+:root[data-skin="daylight"] .ui-button-primary:disabled {
+  background: color-mix(in srgb, var(--color-ink) 15%, transparent);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+/* Standalone phone windows can reach behind the notch and home indicator.
+   Keep the app's existing h-full layout inside the usable area. Desktop
+   browsers and Electron report zero insets. */
+#root {
+  padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px)
+    env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+}
+
+
+body {
+  background-color: var(--color-app);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  /* Chromium on macOS thickens every stem under the default (`auto`)
+     smoothing, so regular text reads close to semibold on dark skins.
+     Windows ignores both properties. */
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  overflow: hidden;
+}
+
+/* Shared action rhythm. Existing skin tokens supply the colors and radius;
+   use utilities for placement and the control scale below for size, rather
+   than inventing another button size. */
+@layer components {
+  .ui-button,
+  .ui-icon-button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    min-height: 2rem;
+    border-radius: var(--radius-lg, 0.5rem);
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1.25rem;
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+  .ui-button {
+    /* 4px + 20px line + 4px + a 1px border each side = 30px, so the 32px
+       min-height decides the box and the label sits on its center. */
+    padding: 0.25rem 0.75rem;
+    border: 1px solid var(--color-hairline);
+    background: var(--color-control);
+    color: var(--color-ink);
+  }
+  .ui-icon-button {
+    width: 2rem;
+    padding: 0.375rem;
+    color: var(--color-ink-secondary);
+  }
+  /* Control scale. `.ui-button` is the 32px default; the size classes step
+     it down for dense rows and inline actions. Every step keeps weight 500
+     and a line box equal to its text height plus leading, so the label sits
+     on the box center. Radii reuse the skin tokens: rounded-lg for buttons,
+     full for pills and chips. */
+  .ui-button-md {
+    min-height: 1.75rem;
+    gap: 0.375rem;
+    padding: 0.125rem 0.625rem;
+    font-size: 13px;
+    line-height: 1.25rem;
+  }
+  .ui-button-sm {
+    min-height: 1.5rem;
+    gap: 0.25rem;
+    padding: 0.125rem 0.5rem;
+    font-size: 12px;
+    line-height: 1rem;
+  }
+  /* Longhands only: the `font` shorthand would reset the family. */
+  .ui-button-pill {
+    border-radius: 9999px;
+    font-size: 14px;
+    font-weight: 400;
+    line-height: 1.25rem;
+  }
+  .ui-button-lg {
+    min-height: 2.25rem;
+    padding-inline: 1rem;
+  }
+  .ui-button-primary {
+    border-color: transparent;
+    background: var(--color-accent);
+    color: var(--color-accent-ink);
+  }
+  .ui-button-primary:enabled:hover,
+  a.ui-button-primary:hover {
+    background: var(--color-accent);
+    color: var(--color-accent-ink);
+    filter: brightness(1.1);
+  }
+  /* A pill-shaped action in the transcript: run and conversation chips,
+     "load earlier", the failed-turn Retry. Same 28px as `.ui-button-md`. */
+  .ui-pill {
+    display: inline-flex;
+    max-width: 100%;
+    min-width: 0;
+    align-items: center;
+    gap: 0.5rem;
+    min-height: 1.75rem;
+    padding: 0.125rem 0.75rem;
+    border: 1px solid color-mix(in srgb, var(--color-hairline) 40%, transparent);
+    border-radius: 9999px;
+    background: var(--color-panel);
+    color: var(--color-ink-secondary);
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1.25rem;
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+  button.ui-pill:enabled:hover,
+  a.ui-pill:hover {
+    background: var(--color-raised);
+    color: var(--color-ink);
+  }
+  button.ui-pill:disabled { opacity: 0.6; }
+  /* A static label: a digest, a count, a status. */
+  .ui-chip {
+    display: inline-flex;
+    max-width: 100%;
+    min-width: 0;
+    align-items: center;
+    gap: 0.25rem;
+    min-height: 1.375rem;
+    padding: 0.125rem 0.5rem;
+    border-radius: 9999px;
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1rem;
+  }
+  /* Inline code inside prose. Sized off the surrounding text so it reads at
+     the same optical size in a 15px bubble or a 13px note. It stays an
+     inline box, not inline-flex, so a long path can still wrap mid-line;
+     an inline background already centers on the glyphs, and `clone` keeps
+     the padding on every wrapped piece. */
+  .ui-code-chip {
+    padding: 0.125em 0.35em;
+    border-radius: 0.25rem;
+    background: color-mix(in srgb, var(--color-ink) 8%, transparent);
+    font-family: var(--font-mono);
+    font-size: 0.86em;
+    line-height: 1;
+    -webkit-box-decoration-break: clone;
+    box-decoration-break: clone;
+  }
+  /* One row of a popover menu: 30px, 14px, icon then label. */
+  .ui-menu-row {
+    display: flex;
+    width: 100%;
+    align-items: center;
+    gap: 0.5rem;
+    min-height: 30px;
+    padding: 0.375rem 0.5rem;
+    border-radius: 0.375rem;
+    text-align: left;
+    font-size: 14px;
+    font-weight: 400;
+    line-height: 18px;
+  }
+  .ui-menu-row:enabled:hover { background: var(--color-menu-hover); }
+  .ui-menu-row:disabled { opacity: 0.6; }
+  .ui-button:enabled:hover,
+  .ui-icon-button:enabled:hover {
+    background: var(--color-raised-hover);
+    color: var(--color-ink);
+  }
+  .ui-button:enabled:active,
+  .ui-icon-button:enabled:active {
+    background: var(--color-raised);
+  }
+  .ui-button:disabled,
+  .ui-icon-button:disabled {
+    cursor: not-allowed;
+    opacity: 0.45;
+  }
+  /* A secondary action in Midnight and Daylight: a faint ink wash with a hairline of ink. Layered, so a
+     call site's own fill (an ink pill, a danger outline) still wins. */
+  :root[data-skin="midnight"] .ui-button {
+    border-color: color-mix(in srgb, var(--color-ink) 10%, transparent);
+    background: color-mix(in srgb, var(--color-ink) 4%, transparent);
+  }
+  :root[data-skin="midnight"] .ui-button:enabled:is(:hover, :active) {
+    background: color-mix(in srgb, var(--color-ink) 8%, transparent);
+  }
+  :root:is([data-skin="midnight"], [data-skin="daylight"]) :is(.ui-button, .ui-icon-button) {
+    border-radius: 9999px;
+  }
+  :root[data-skin="daylight"] .ui-button {
+    border-color: color-mix(in srgb, var(--color-ink) 12%, transparent);
+    background: color-mix(in srgb, var(--color-ink) 6%, transparent);
+  }
+  :root[data-skin="daylight"] .ui-button:enabled:is(:hover, :active) {
+    background: color-mix(in srgb, var(--color-ink) 10%, transparent);
+  }
+  /* A dialog for the first-run surfaces: the menu tone on a hairline of ink, lifted only in Daylight. */
+  .ui-modal {
+    border: 0.5px solid color-mix(in srgb, var(--color-ink) 10%, transparent);
+    border-radius: 14px;
+    background: var(--color-menu);
+  }
+  .ui-modal-divider {
+    height: 0.5px;
+    background: color-mix(in srgb, var(--color-ink) 10%, transparent);
+  }
+  :root[data-skin="daylight"] .ui-modal {
+    border-color: color-mix(in srgb, var(--color-ink) 12%, transparent);
+    box-shadow: 0 20px 32px -5px rgb(28 28 28 / 0.1), 0 8px 12px -6px rgb(28 28 28 / 0.1);
+  }
+  :root[data-skin="daylight"] .ui-modal-divider {
+    background: color-mix(in srgb, var(--color-ink) 12%, transparent);
+  }
+  /* Dims the app under a first-run dialog as a sheet does: half in a light skin, deeper in a dark one. */
+  .ui-scrim {
+    background: rgb(0 0 0 / 0.5);
+    animation: fade-in 200ms ease-out both;
+  }
+  @container style(--code-color-scheme: dark) {
+    .ui-scrim { background: rgb(0 0 0 / 0.7); }
+  }
+  /* A lighter dim, for a dialog about the app behind it, which should still show through as it changes. */
+  .ui-scrim-light { background: rgb(0 0 0 / 0.2); }
+  @container style(--code-color-scheme: dark) {
+    .ui-scrim-light { background: rgb(0 0 0 / 0.4); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .ui-button,
+    .ui-icon-button,
+    .ui-pill { transition: none; }
+  }
+}
+
+/* Keep focus visible after components clear the browser outline. These
+   unlayered rules outrank Tailwind utilities without needing !important. */
+:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}
+/* A menu row shows keyboard focus as its hover fill. */
+[role="menu"] :is(button, [role^="menuitem"]):focus-visible {
+  outline: none;
+  background-color: var(--color-menu-hover);
+}
+
+/* Text fields already sit in a bordered card (the composer pill especially).
+   Chromium treats a pointer click as :focus-visible on inputs, so the
+   global ring above becomes a sharp blue rectangle inside the rounded
+   chrome. Buttons still use the :focus-visible ring. Checkboxes, radios,
+   sliders, colour wells and file pickers are not text fields: they have no
+   border to repaint, so they keep the ring, or a keyboard user tabbing onto
+   one sees nothing. */
+:is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"]), textarea, select):focus,
+:is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"]), textarea, select):focus-visible {
+  outline: none;
+}
+
+/* In its place a field shows focus on its own border, in the ring's colour.
+   Unlayered, so it wins over the resting `border-hairline/40` every field
+   carries as well as over a faint per-file `focus:border-*`. --color-focus
+   clears 3:1 on every field surface. A borderless
+   field has no border to paint and is left as it was: a find bar's rounded
+   wrapper takes `focus-within:border-focus`, and Simple mode's composer pill
+   shows focus as a stronger hairline (`focus-within:ring-ink/[0.22]`), not
+   in the focus colour.
+   A field reporting an error (aria-invalid) keeps its danger border, so the
+   red does not vanish while the user is fixing it. */
+:is(input, textarea, select):focus-visible:not([aria-invalid="true"]) {
+  border-color: var(--color-focus);
+}
+
+::selection {
+  background: color-mix(in oklab, var(--color-accent) 45%, transparent);
+  color: var(--color-ink);
+}
+
+/* Scrollbars: a slim pill in each skin's own --color-scrollbar, never a
+   full-height slab. At rest it is a 2px line, enough to say "this scrolls";
+   with the pointer on it (anywhere across the 8px gutter, since the
+   transparent border is part of the thumb) or while dragged it widens to a
+   6px pill and darkens, as macOS and Windows 11 scrollbars do. The gutter
+   never changes width, so nothing reflows, and the track stays clear, so no
+   gray rail runs down a panel. (Widening on hover of the scrolling area
+   instead, via `*:hover::-webkit-scrollbar-thumb`, does not repaint in
+   Chromium, so it is not used.) */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-thumb {
+  border: 3px solid transparent;
+  border-radius: 999px;
+  background-clip: padding-box;
+  background-color: var(--color-scrollbar);
+}
+::-webkit-scrollbar-thumb:vertical { min-height: 40px; }
+::-webkit-scrollbar-thumb:horizontal { min-width: 40px; }
+/* the thumb was inert — it never acknowledged the pointer */
+::-webkit-scrollbar-thumb:hover,
+::-webkit-scrollbar-thumb:active {
+  border-width: 1px;
+  background-color: color-mix(in srgb, var(--color-scrollbar) 55%, var(--color-ink));
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+@keyframes panel-in {
+  from { transform: translateX(28px); opacity: 0; }
+  to { transform: translateX(0); opacity: 1; }
+}
+@keyframes sheet-in {
+  from { transform: translateY(32px); opacity: 0; }
+  to { transform: translateY(0); opacity: 1; }
+}
+@keyframes workspace-in {
+  from { opacity: 0.92; }
+  to { opacity: 1; }
+}
+@keyframes pop-in {
+  from { transform: scale(0.96) translateY(6px); opacity: 0; }
+  to { transform: scale(1) translateY(0); opacity: 1; }
+}
+@keyframes pop-out {
+  from { transform: scale(1) translateY(0); opacity: 1; }
+  to { transform: scale(0.96) translateY(6px); opacity: 0; }
+}
+/* streaming caret: a true typing blink (step, not fade) */
+@keyframes caret-blink {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0; }
+}
+/* new message settle-in: subtle, fast, GPU-only */
+@keyframes msg-in {
+  from { transform: translateY(4px); opacity: 0; }
+  to { transform: translateY(0); opacity: 1; }
+}
+
+@keyframes fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes reduced-loader-pulse {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 1; }
+}
+
+/* Long-lived activity dots: steps() + holds draw a handful of compositor
+   frames per cycle instead of one per vsync. Indicators that run for
+   minutes must not continuously repaint; stagger via animation-delay. */
+@keyframes status-pulse {
+  0%, 100% { opacity: 0.25; }
+  30% { opacity: 1; }
+  60% { opacity: 0.25; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-caret, .animate-msg-in, .animate-pop-in, .animate-pop-out { animation: none; }
+  .animate-status-pulse { animation: none; opacity: 0.6; }
+  /* The drawer still moves, it just arrives instantly. */
+  aside { transition: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  /* Stop spatial motion instead of accelerating infinite animations. Loading
+     icons keep a slow opacity pulse, so progress remains visible without
+     rotation, bounce, or flicker. */
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition-duration: 0.01ms !important;
+    transition-delay: 0ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .animate-spin {
+    animation: reduced-loader-pulse 1.6s ease-in-out infinite !important;
+  }
+}
+
+/* ─────────────────────────────────────────────────────────────────────────
+   Filled accent / danger / success surfaces
+
+   Components hardcode `text-white` on these fills (~20 call sites). That works
+   only as long as every skin's accent is dark enough to carry white — which
+   rules out any skin whose accent is meant to glow. Rather than edit twenty
+   components, the ink is taken from a token here; `text-white` and this rule
+   have equal specificity, and this file is loaded after Tailwind's utilities.
+   Midnight sets the token to #ffffff, so its rendering is unchanged.
+   ───────────────────────────────────────────────────────────────────────── */
+.bg-accent {
+  color: var(--color-accent-ink);
+}
+/* The accent as text (links, senders, pills) reads the accent's text tone: the
+   accent is a fill colour and sinks below 4.5:1 as text on some dark skins,
+   while --color-accent-text clears it on app, panel and card in every skin. */
+.text-accent {
+  color: var(--color-accent-text);
+}
+@media (hover: hover) {
+  .hover\:text-accent:hover {
+    color: var(--color-accent-text);
+  }
+}
+.bg-danger {
+  color: var(--color-danger-ink);
+}
+.bg-success {
+  color: var(--color-success-ink);
+}
+/* Same mechanism, one skin deeper: Daylight paints the user's own bubble in
+   near-black on a near-white page, and the `text-ink` the composer and the
+   thread hardcode would be black on black. */
+.bg-bubble-user {
+  color: var(--color-bubble-user-ink);
+}
+
+/* Daylight's inverted bubble is a dark surface, including its editor,
+   quoted replies and attachment controls. Keep their normal semantic tokens
+   together; overriding only the parent's color leaves explicit child ink dark.
+   Stop at a nested skin so the picker previews retain their own palettes. */
+@scope ([data-skin="daylight"]) to ([data-skin]) {
+  .bg-bubble-user {
+    --color-ink: #fcfcfc;
+    --color-ink-secondary: #c4c4c4;
+    --color-ink-tertiary: #aaaaaa;
+    --color-panel: #111111;
+    --color-inset: #191919;
+    --color-raised: #2f2f2f;
+    --color-raised-hover: #3d3d3d;
+    --color-control: #2f2f2f;
+    --color-hairline: #666666;
+    --color-accent: #7fc0ff;
+    --color-accent-text: #7fc0ff;
+    --color-accent-ink: #070707;
+    --color-focus: #7fc0ff;
+    --color-danger: #ff7788;
+    --color-danger-ink: #070707;
+    --color-success: #63b58a;
+    --color-success-ink: #070707;
+  }
+}
+
+/* Pop's own bubble is ink on cream: the same inverted context, with butter,
+   coral and mint as the fills that carry ink text on it. */
+@scope ([data-skin="pop"]) to ([data-skin]) {
+  .bg-bubble-user {
+    --color-ink: #ffffff;
+    --color-ink-secondary: #e4dad0;
+    --color-ink-tertiary: #bdb1a6;
+    --color-panel: #2a221d;
+    --color-inset: #2f2722;
+    --color-raised: #3a322d;
+    --color-raised-hover: #4a4039;
+    --color-control: #3a322d;
+    --color-hairline: #8a7e74;
+    --color-accent: #ffd966;
+    --color-accent-text: #ffd966;
+    --color-accent-ink: #1b1613;
+    --color-focus: #ffd966;
+    --color-danger: #ff7a66;
+    --color-danger-ink: #1b1613;
+    --color-success: #8ee3b0;
+    --color-success-ink: #1b1613;
+  }
+}
+
+/* Pop's sticker look: ink outlines and hard offset shadows with no blur.
+   Unlayered, so it wins over the utilities it restyles. A picker miniature
+   is not a scope root, so its few pixels keep the plain palette. */
+@scope ([data-skin="pop"]:not([data-skin-preview])) to ([data-skin]) {
+  .bg-bubble-user {
+    box-shadow: 3px 3px 0 var(--color-accent-border);
+  }
+  .bg-app {
+    background-image: radial-gradient(
+      circle,
+      color-mix(in srgb, var(--color-raised-hover) 75%, transparent) 1.2px,
+      transparent 1.4px
+    );
+    background-size: 18px 18px;
+  }
+  .bg-card {
+    border: 2px solid var(--color-ink);
+    box-shadow: 3px 3px 0 var(--color-ink);
+  }
+  .shadow-sm { --tw-shadow: 2px 2px 0 var(--color-ink); }
+  .shadow-md { --tw-shadow: 3px 3px 0 var(--color-ink); }
+  .shadow-lg { --tw-shadow: 4px 4px 0 var(--color-ink); }
+  .shadow-xl { --tw-shadow: 6px 6px 0 var(--color-ink); }
+  .shadow-2xl { --tw-shadow: 8px 8px 0 var(--color-ink); }
+  .bg-menu,
+  [role="menu"],
+  [role="dialog"] {
+    border: 2px solid var(--color-ink);
+  }
+  .ui-button,
+  .ui-pill {
+    border: 2px solid var(--color-ink);
+    box-shadow: 2px 2px 0 var(--color-ink);
+    font-weight: 700;
+    transition: transform 90ms ease, box-shadow 90ms ease, background-color 120ms ease, color 120ms ease;
+  }
+  .ui-icon-button {
+    border: 2px solid var(--color-ink);
+    border-radius: 9999px;
+    box-shadow: 2px 2px 0 var(--color-ink);
+    background: var(--color-card);
+    color: var(--color-ink);
+  }
+  button.bg-accent.text-accent-ink,
+  button.bg-danger.text-danger-ink {
+    border: 2px solid var(--color-ink);
+    box-shadow: 2px 2px 0 var(--color-ink);
+  }
+  :is([role="progressbar"], [role="meter"]).overflow-hidden {
+    height: 0.75rem;
+    border: 2px solid var(--color-ink);
+    background:
+      repeating-linear-gradient(135deg, #efe4d4 0 4px, #e4d4bc 4px 6px);
+  }
+  :is([role="progressbar"], [role="meter"]).overflow-hidden > .bg-accent,
+  :is([role="progressbar"], [role="meter"]).overflow-hidden > .bg-success {
+    background-color: #8ee3b0;
+  }
+  :is([role="progressbar"], [role="meter"]).overflow-hidden > .bg-warning {
+    background-color: #ffd966;
+  }
+  :is([role="progressbar"], [role="meter"]).overflow-hidden > .bg-danger {
+    background-color: #ff7a66;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .ui-button:enabled:hover,
+    button.ui-pill:enabled:hover,
+    a.ui-pill:hover {
+      transform: translate(-1px, -1px);
+      box-shadow: 3px 3px 0 var(--color-ink);
+    }
+    .ui-button:enabled:active,
+    button.ui-pill:enabled:active,
+    a.ui-pill:active {
+      transform: translate(2px, 2px);
+      box-shadow: 0 0 0 var(--color-ink);
+    }
+  }
+}
+
+[data-skin="pop"][data-skin-preview] {
+  box-shadow: 0 0 0 1.5px var(--color-ink), 2px 2px 0 1.5px var(--color-ink);
+}
+[data-skin="pop"][data-skin-preview] .bg-card {
+  box-shadow: 0 0 0 1px var(--color-ink);
+}
+[data-skin="pop"][data-skin-preview] .bg-bubble-user {
+  box-shadow: 1.5px 1.5px 0 var(--color-accent-border);
+}
+
+/* Disabled buttons.
+   Upstream fades them with `disabled:opacity-40`. On a dark ground that holds:
+   the button stays darker than the page and the white label survives. On a
+   light ground it inverts — Atelier's #a05f25 at 40% over white lands on
+   #d9bfa8, where white lettering measures 1.75:1 and effectively disappears.
+   So the disabled state gets its own colours instead of transparency. */
+button:disabled.bg-accent,
+button:disabled.bg-danger {
+  background-color: var(--color-raised-hover);
+  color: var(--color-ink-secondary);
+  opacity: 1;
+}
+
+/* Tailwind v4 does not provide pointer cursors for buttons by default.
+   Restore them for enabled interactive controls across the app.
+   Keep specificity low so component cursor styles can override this. */
+
+@layer base {
+  :where(
+    button:not(:disabled, [aria-disabled="true"], [aria-busy="true"]),
+    [role="button"]:not(:disabled, [aria-disabled="true"], [aria-busy="true"]),
+    [role="link"]:not([aria-disabled="true"], [aria-busy="true"]),
+    summary:not([aria-disabled="true"], [aria-busy="true"])
+  ) {
+    cursor: pointer;
+  }
+  /* lucide writes stroke-width="2" as an attribute, which any CSS outranks; an explicit strokeWidth prop is left alone. */
+  :where(svg.lucide[stroke-width="2"]) {
+    stroke-width: 1.75;
+  }
+}
+
+/* Wide-gamut displays. The sRGB values above stay the fallback.
+   On Display P3 the same hue is a little more chromatic, with lightness
+   held, so the skin reads less dull without moving the neutrals. */
+@media (color-gamut: p3) {
+  :is([data-skin="midnight"]) {
+    --color-accent: color(display-p3 0.2062 0.5041 0.9917);
+    --color-accent-border: color(display-p3 0.3457 0.6136 0.9909);
+    --color-accent-text: color(display-p3 0.5417 0.7465 0.9948);
+    --color-success: color(display-p3 0.3728 0.8349 0.5737);
+    --color-danger: color(display-p3 0.9587 0.3424 0.3958);
+    --color-warning: color(display-p3 0.9705 0.5992 0.0744);
+  }
+  :is([data-skin="atelier"]) {
+    --color-accent: color(display-p3 0.6084 0.3747 0.1500);
+    --color-accent-border: color(display-p3 0.6696 0.4180 0.1773);
+    --color-accent-text: color(display-p3 0.5695 0.3354 0.1264);
+    --color-focus: color(display-p3 0.5695 0.3354 0.1264);
+    --color-success: color(display-p3 0.2751 0.4198 0.2805);
+    --color-danger: color(display-p3 0.6130 0.2306 0.1920);
+    --color-warning: color(display-p3 0.4699 0.3740 0.1945);
+  }
+  :is([data-skin="foundry"]) {
+    --color-accent: color(display-p3 0.8317 0.6065 0.2525);
+    --color-accent-border: color(display-p3 0.8928 0.7007 0.3733);
+    --color-accent-text: color(display-p3 0.8598 0.6457 0.3048);
+    --color-focus: color(display-p3 0.8598 0.6457 0.3048);
+    --color-success: color(display-p3 0.4046 0.6902 0.4742);
+    --color-danger: color(display-p3 0.8455 0.4114 0.3635);
+    --color-warning: color(display-p3 0.8564 0.6457 0.2655);
+  }
+  :is([data-skin="lagoon"]) {
+    --color-accent: color(display-p3 0.1708 0.4496 0.4300);
+    --color-accent-border: color(display-p3 0.1933 0.5005 0.4813);
+    --color-accent-text: color(display-p3 0.1370 0.3714 0.3551);
+    --color-focus: color(display-p3 0.1370 0.3714 0.3551);
+    --color-success: color(display-p3 0.2280 0.4194 0.3117);
+    --color-danger: color(display-p3 0.6315 0.2229 0.1802);
+    --color-warning: color(display-p3 0.4684 0.3544 0.1678);
+  }
+  :is([data-skin="graphite"]) {
+    --color-accent: color(display-p3 0.3280 0.4543 0.6408);
+    --color-accent-border: color(display-p3 0.4292 0.5567 0.7384);
+    --color-accent-text: color(display-p3 0.5770 0.7021 0.8792);
+    --color-focus: color(display-p3 0.5770 0.7021 0.8792);
+    --color-success: color(display-p3 0.4428 0.7097 0.5438);
+    --color-danger: color(display-p3 0.8343 0.4228 0.4455);
+    --color-warning: color(display-p3 0.8118 0.6338 0.3191);
+  }
+  :is([data-skin="linen"]) {
+    --color-accent: color(display-p3 0.2306 0.3679 0.5469);
+    --color-accent-border: color(display-p3 0.3109 0.4658 0.6570);
+    --color-accent-text: color(display-p3 0.1963 0.3325 0.5077);
+    --color-focus: color(display-p3 0.1963 0.3325 0.5077);
+    --color-success: color(display-p3 0.2332 0.4391 0.3120);
+    --color-danger: color(display-p3 0.6315 0.2423 0.2772);
+    --color-warning: color(display-p3 0.4543 0.3583 0.1717);
+  }
+  :is([data-skin="dusk"]) {
+    --color-accent: color(display-p3 0.4495 0.3350 0.5154);
+    --color-accent-border: color(display-p3 0.5725 0.4369 0.6409);
+    --color-accent-text: color(display-p3 0.7511 0.6056 0.8251);
+    --color-focus: color(display-p3 0.7511 0.6056 0.8251);
+    --color-success: color(display-p3 0.4731 0.6785 0.5159);
+    --color-danger: color(display-p3 0.8279 0.4499 0.4734);
+    --color-warning: color(display-p3 0.8014 0.6416 0.3675);
+  }
+  :is([data-skin="daylight"]) {
+    --color-accent: color(display-p3 0.1269 0.3689 0.7837);
+    --color-accent-border: color(display-p3 0.2062 0.5041 0.9917);
+    --color-accent-text: color(display-p3 0.1193 0.3464 0.7357);
+    --color-focus: color(display-p3 0.1269 0.3689 0.7837);
+    --color-success: color(display-p3 0.2075 0.4783 0.3054);
+    --color-danger: color(display-p3 0.7202 0.1738 0.2207);
+    --color-warning: color(display-p3 0.5270 0.3546 0.0278);
+  }
+  :is([data-skin="meadow"]) {
+    --color-accent: color(display-p3 0.1985 0.4783 0.2864);
+    --color-accent-border: color(display-p3 0.2288 0.5411 0.3261);
+    --color-accent-text: color(display-p3 0.1731 0.4195 0.2506);
+    --color-focus: color(display-p3 0.1985 0.4783 0.2864);
+    --color-success: color(display-p3 0.1985 0.4783 0.2864);
+    --color-danger: color(display-p3 0.7202 0.1738 0.2207);
+    --color-warning: color(display-p3 0.5270 0.3546 0.0278);
+  }
+  :is([data-skin="pop"]) {
+    --color-accent: color(display-p3 0.4751 0.2990 0.9505);
+    --color-accent-border: color(display-p3 0.5215 0.3418 0.9730);
+    --color-accent-text: color(display-p3 0.4002 0.1038 0.8623);
+    --color-focus: color(display-p3 0.4751 0.2990 0.9505);
+    --color-success: color(display-p3 0.2127 0.4772 0.3073);
+    --color-danger: color(display-p3 0.8102 0.2412 0.1727);
+    --color-warning: color(display-p3 0.5248 0.3557 0.0473);
+  }
+  :is([data-skin="halloween"]) {
+    --color-accent: color(display-p3 0.9556 0.5098 0.1754);
+    --color-accent-border: color(display-p3 0.9592 0.5706 0.2597);
+    --color-accent-text: color(display-p3 0.9634 0.6355 0.3925);
+    --color-focus: color(display-p3 0.9592 0.5706 0.2597);
+  }
+}
+
+.menu-surface {
+  background: var(--color-menu);
+  border-radius: var(--radius-menu);
+  box-shadow: 0 0 0 0.5px color-mix(in srgb, var(--color-ink) 10%, transparent), var(--menu-shadow);
+}
+.menu-surface:focus-visible {
+  outline: none;
+}
+.menu-surface :focus-visible {
+  outline-width: 1.5px;
+  outline-offset: -1.5px;
+}
+:root,
+:is([data-skin="midnight"], [data-skin="foundry"], [data-skin="graphite"], [data-skin="dusk"], [data-skin="halloween"], [data-skin="diwali"], [data-skin="aurora"]) {
+  --radius-menu: 12px;
+  --menu-shadow: 0 14px 32px -10px rgb(0 0 0 / 0.7), 0 2px 8px rgb(0 0 0 / 0.35);
+}
+:is([data-skin="atelier"], [data-skin="lagoon"], [data-skin="linen"], [data-skin="meadow"], [data-skin="pop"]) {
+  --menu-shadow: 0 8px 24px -6px rgb(0 0 0 / 0.12), 0 1px 2px rgb(0 0 0 / 0.04);
+}
+:is([data-skin="daylight"]) {
+  --menu-shadow: 0 10px 20px -3px rgb(28 28 28 / 0.1), 0 4px 6px -4px rgb(28 28 28 / 0.1);
+}
+
+/* ── Phone ─────────────────────────────────────────────────────────────────
+   Below the width where the sidebar stops being inline (768px), Midnight and Meadow take softer ground,
+   a firmer outline on the composer and rounder corners. Only tokens move, so
+   every surface follows without a component change; wider windows and the
+   other skins keep the values above.
+
+   Midnight lifts its near-black ground to a charcoal ramp; the ink tokens stay
+   as they are. Meadow's ground goes from white to the sidebar's pale green and
+   bot messages, menus and the composer stay white on it. */
+@media (max-width: 767.98px) {
+  /* The window's frame keeps the desktop ground at any width: the rail of places is a page 36px wide beside a full
+     page, and both draw the frame's top bar or rail in one colour. */
+  :is([data-skin="midnight"]) {
+    --color-frame: color-mix(in oklab, #121212, black var(--frame-shade));
+    --color-app: #141414;
+    --color-panel: #1c1c1e;
+    --color-raised: #2c2c2e;
+    --color-raised-hover: #3a3a3c;
+    --color-composer: #2c2c2e;
+    --color-composer-ring: #3a3a3c;
+    --color-card: #242426;
+    --color-menu: #2c2c2e;
+    --color-inset: #1c1c1e;
+    --color-control: #2c2c2e;
+    --color-hairline: #3a3a3c;
+    --radius-lg: 12px;
+    --radius-xl: 18px;
+    --radius-2xl: 22px;
+    --radius-3xl: 28px;
+    --radius-menu: 22px;
+  }
+  :is([data-skin="meadow"]) {
+    --color-frame: color-mix(in oklab, #ffffff, black var(--frame-shade));
+    --color-app: #f6f8f6;
+    --color-panel: #fcfdfc;
+    --color-card: #ffffff;
+    --color-inset: #e9eeea;
+    --color-composer-ring: #cfd8d1;
+    --color-hairline: #c1ccc4;
+    --radius-lg: 12px;
+    --radius-xl: 18px;
+    --radius-2xl: 22px;
+    --radius-3xl: 28px;
+    --radius-menu: 22px;
+  }
+}
+
+
+/* Transcript, Markdown and code styles adapted from OpenMausBot src/styles.css: 1234-1301 (chat-md, bubble padding,
+   table and code outlines), 1303-1346 (rtl line height, code actions on touch), 2043-2063 (turn-answer) and
+   1882-1885 (chat-column). */
+.chat-md :is(p, li, h1, h2, h3, h4, blockquote) { overflow-wrap: anywhere; }
+.chat-text,
+.chat-md {
+  line-height: 1.75;
+  font-family: var(--font-sans);
+}
+.chat-md :is(strong, b) { font-weight: 600; }
+[data-chat-bubble="simple"] :is(.chat-md, .chat-text),
+[data-chat-bubble="simple"].chat-text { line-height: 22px; }
+[data-chat-bubble="simple"] .chat-md > * + * { margin-top: 10px; }
+/* No lone last word in a bubble or a reply's paragraphs. */
+[data-chat-bubble="simple"],
+.chat-md :is(p, li, blockquote) { text-wrap: pretty; }
+[data-chat-bubble="simple"] .chat-md > * + .md-heading { margin-top: 18px; }
+[data-chat-bubble="simple"] .chat-md > .md-heading:first-child { margin-top: 0; }
+/* A short line keeps the tight chat bubble; a structured reply gets room to breathe. */
+[data-chat-bubble="simple"]:has(> .chat-md > :is(.md-heading, ul, ol, blockquote), > .chat-md pre) { padding: 12px 16px; }
+/* A table or code block inside a bubble is drawn in lines on the bubble, not as another grey box. */
+[data-chat-bubble="simple"] [data-table-card] {
+  width: 100%;
+  border-radius: 12px;
+  background: transparent;
+  outline: 1px solid color-mix(in srgb, var(--color-ink) 10%, transparent);
+  outline-offset: -1px;
+}
+[data-chat-bubble="simple"] .chat-code-block {
+  background: color-mix(in srgb, var(--color-card), var(--color-ink) 3%);
+  outline: 1px solid color-mix(in srgb, var(--color-ink) 10%, transparent);
+  outline-offset: -1px;
+}
+[data-chat-bubble="simple"] [data-table-card] thead { background: color-mix(in srgb, var(--color-card), var(--color-ink) 4%); }
+:root[data-skin="daylight"] [data-chat-bubble="simple"] [data-table-card] thead { background: color-mix(in srgb, var(--color-card), var(--color-ink) 3%); }
+[data-chat-bubble="simple"] .chat-md [dir="rtl"] { line-height: 1.75; }
+/* Columns keep a readable width and the card scrolls sideways, instead of every column shrinking to one character. */
+[data-table-card] :is(th, td) > div { min-width: 4.5rem; }
+@media (width < 40rem) {
+  [data-chat-bubble="simple"] { max-width: calc(100% - 56px); }
+}
+.chat-code-actions > button:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}
+@media (width < 40rem), (hover: none), (pointer: coarse) {
+  .chat-code-actions { flex-basis: 100%; flex-wrap: wrap; }
+  .chat-code-actions > button {
+    min-width: 44px;
+    min-height: 44px;
+    max-width: 100%;
+    padding: 8px 10px;
+    font-size: 12px;
+    white-space: normal;
+  }
+  .chat-code-actions svg { width: 16px; height: 16px; flex-shrink: 0; }
+}
+.chat-column {
+  margin-inline: auto;
+  max-width: var(--chat-column-max);
+}
+@keyframes turn-answer-in {
+  from { opacity: 0; transform: translateY(8px) scale(0.84); }
+  to { opacity: 1; transform: none; }
+}
+.turn-answer {
+  transform-origin: 18px 100%;
+  animation: turn-answer-in 0.48s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+@media (prefers-reduced-motion: reduce) {
+  .turn-answer { animation: none; }
+}
+
+/* Mention editor and inline mentions: upstream styles.css 17-70. The marked text keeps the surrounding font metrics so
+   the mirror behind the textarea lines up with the caret. */
+.mention-highlight {
+  --mention-color: var(--color-ink-secondary);
+
+  color: color-mix(in srgb, var(--mention-color) 30%, var(--color-ink));
+  background: color-mix(in srgb, var(--mention-color) 24%, var(--color-inset));
+  border-radius: 3px;
+  text-decoration: underline;
+  text-decoration-color: var(--mention-color);
+  text-underline-offset: 3px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+.mention-editor-mirror {
+  /* Match the native textarea's direction independently for each paragraph. */
+  unicode-bidi: plaintext;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  color: var(--color-ink);
+}
+.mention-editor textarea {
+  position: relative;
+  color: transparent;
+  caret-color: var(--color-ink);
+}
+.mention-editor textarea::selection {
+  color: var(--color-ink);
+  background: var(--color-raised-hover);
+}
+/* Safari zooms smaller form text on focus; keep the native editor at a readable touch size. */
+@media (pointer: coarse) {
+  .mention-editor textarea { font-size: 16px; }
+}
+@media (forced-colors: active) {
+  .mention-editor-mirror { display: none; }
+  .mention-editor textarea { color: CanvasText; caret-color: CanvasText; }
+}
+
+/* The IME bundle appends its candidate panel and hint to <body> as fixed elements and places them from the caret's
+   viewport rect: no ancestor of the composer's textarea may carry transform, filter, contain: paint or will-change. */
+.wb-ime-panel {
+  position: fixed;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 32px;
+  max-width: calc(100vw - 16px);
+  overflow-x: auto;
+  white-space: nowrap;
+  scrollbar-width: thin;
+  border: 1px solid var(--color-hairline);
+  border-radius: 8px;
+  background: var(--color-menu);
+  color: var(--color-ink);
+  padding: 4px 8px;
+  font-size: 14px;
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.35);
+}
+.wb-ime-panel .wb-ime-muted { color: var(--color-ink-secondary); }
+.wb-ime-panel .wb-ime-pages { font-size: 12px; color: var(--color-ink-tertiary); }
+.wb-ime-list { display: flex; gap: 12px; margin: 0; padding: 0; list-style: none; }
+.wb-ime-list .is-active { font-weight: 600; color: var(--color-accent-text); }
+.wb-ime-hint {
+  position: fixed;
+  z-index: 55;
+  pointer-events: none;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--color-ink-tertiary);
+}
+body:has([data-drawer-open="true"]) > .wb-ime-hint { display: none; }

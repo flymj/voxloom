@@ -317,8 +317,8 @@ export type KnowledgeSourceSetting = z.output<typeof knowledgeSourceSchema>;
 
 const agentCallLimitsSchema = z
   .object({
-    maxChildrenPerTask: z.number().int().min(1).max(12).default(6),
-    maxDepth: z.number().int().min(1).max(4).default(2),
+    maxChildrenPerTask: z.number().int().min(1).max(12).default(12),
+    maxDepth: z.number().int().min(1).max(4).default(4),
   })
   .strict();
 
@@ -407,7 +407,7 @@ const settingsSchema = z
      */
     isolation: isolationSchema.default({ mode: "shared_host", localExecution: "allowed" }),
     /** Global agent_call limits (per task); a team policy can only tighten them. Hard ceilings live in agent-call-limits.ts. */
-    agentCallLimits: agentCallLimitsSchema.default({ maxChildrenPerTask: 6, maxDepth: 2 }),
+    agentCallLimits: agentCallLimitsSchema.default({ maxChildrenPerTask: 12, maxDepth: 4 }),
     dingtalkAutoProvision: dingtalkAutoProvisionSchema.default({ enabled: true, maxAccountsPerCorp: null }),
     /** Account ids that may use the platform-scope operator tools (`voxloom_operator`) in chat and over MCP. Platform root only; replaced as a whole. */
     operatorAccounts: z.array(z.string().min(1).max(128)).max(64).default([])

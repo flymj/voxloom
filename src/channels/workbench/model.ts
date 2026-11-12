@@ -9,6 +9,19 @@ export const WORKBENCH_DEFAULT_PORT = 47_823;
 export const WORKBENCH_SENDER_ID = "local-operator";
 export const WORKBENCH_SENDER_NAME = "我";
 
+export function isWorkbenchOperator(senderId: string): boolean {
+  return senderId === WORKBENCH_SENDER_ID;
+}
+
+export interface WorkbenchIngestInput {
+  connectionId: string;
+  conversationId: string;
+  text: string;
+  conversationTitle?: string;
+  senderId?: string;
+  senderDisplayName?: string;
+}
+
 export function workbenchConversationId(agentId: string): string {
   return `agent:${agentId}`;
 }
@@ -33,6 +46,8 @@ export interface WorkbenchStoredMessage {
   occurredAt: number;
   /** An approval card of a private task (messageType `approval_card`); host-rendered data, shown as text. */
   card?: WorkbenchApprovalCard;
+  /** The private task (request id) that delivered this message; absent on a person's message and on an ordinary conversation's. */
+  requestId?: string;
 }
 
 /** What a conversation is doing right now, so a reload shows it at once. */
@@ -108,13 +123,6 @@ export type WorkbenchPushEvent =
     type: "approval";
     conversationId: string;
     card: WorkbenchApprovalCard;
-  }
-  | {
-    type: "peer";
-    conversationId: string;
-    agentId: string;
-    displayName: string;
-    text: string;
   }
   | {
     type: "finalized";

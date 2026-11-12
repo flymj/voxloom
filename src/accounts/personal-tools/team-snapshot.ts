@@ -9,7 +9,13 @@ import { agentGrantRefSchema, agentTeamPolicySchema, type AgentTeam } from "../.
 import { PersonalControlError } from "./control-validation.ts";
 
 const ref = agentGrantRefSchema;
-const facts = z.object({ capabilities: z.array(z.string().max(64)).max(8), skills: z.array(z.string().max(200)).max(64) }).strict();
+/** Card-derived facts of an initiator-owned member. `capabilities` is only read from snapshots frozen before the card existed. */
+const facts = z.object({
+  capabilities: z.array(z.string().max(64)).max(8).optional(), skills: z.array(z.string().max(200)).max(64),
+  strengths: z.array(z.string().max(40)).max(8).optional(), whenToCall: z.string().max(300).optional(),
+  knowledge: z.array(z.string().max(80)).max(16).optional(), tools: z.array(z.string().max(80)).max(16).optional(),
+}).strict();
+export type TeamMemberFacts = z.output<typeof facts>;
 
 export const teamSnapshotSchema = z.object({
   schemaVersion: z.literal(1),
@@ -36,7 +42,8 @@ export type TeamSnapshotMember = TeamSnapshot["members"][number];
  * envelope for owner execution with explicitly selected plugin accounts; DingTalk shares remain per-call.
  */
 export const taskDelegationSchema = z.object({
-  kind: z.literal("account_share"),
+  // account_share: a shared Agent run under its owner's account. own_consult: the requester's own Agent consulted by a shared lead, as the requester, read-only.
+  kind: z.enum(["account_share", "own_consult"]),
   shareRevision: z.number().int().positive().optional(),
   installationId: z.string().min(1).max(512),
   pluginIds: z.array(z.string().min(1).max(128)).max(64),
@@ -92,7 +99,7 @@ export function teamSummary(snapshot: TeamSnapshot): { ownerAccountId: string; t
 
 /** What the host knows about one configured Agent when a snapshot is built (current revision, name and public capability text). */
 export interface SnapshotAgentFacts {
-  agentRevision: number; name: string; capability: string; facts?: { capabilities: string[]; skills: string[] } | undefined;
+  agentRevision: number; name: string; capability: string; facts?: TeamMemberFacts | undefined;
 }
 
 /**

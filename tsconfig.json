@@ -15,5 +15,5 @@
     "types": ["bun"]
   },
   "include": ["src/**/*.ts", "tests/**/*.ts", "scripts/**/*.ts"],
-  "exclude": ["src/admin/console/client/**", "src/channels/workbench/ime/client/**", "tests/workbench-ime-controller.test.ts", "src/channels/workbench/markdown/client/**", "tests/workbench-markdown.test.ts", "tests/console-client/**"]
+  "exclude": ["src/admin/console/client/**", "src/channels/workbench/ime/client/**", "tests/workbench-ime-controller.test.ts", "src/channels/workbench/client/**", "tests/console-client/**", "tests/workbench-client/**", "tests/helpers/workbench-client-app.tsx", "tests/helpers/workbench-client-fixtures.ts"]
 }

@@ -87,3 +87,37 @@ test("intro permits ordinary paragraphs while the other profile fields remain si
   expect(agentCreateSchema.safeParse({ displayName: "Paragraphs", modelId: "m", serviceProfile: { ...profile, intro: "第一段\n第二段\r\n\t补充说明" } }).success).toBe(true);
   for (const field of ["specialty", "tagline", "example"]) expect(agentCreateSchema.safeParse({ displayName: "Single line", modelId: "m", serviceProfile: { ...profile, [field]: "a\nb" } }).success).toBe(false);
 });
+
+const card = { strengths: ["SQL 调优", "合同审阅"], whenToCall: "慢查询、索引设计", notFor: "不做前端", examples: ["这条 SQL 为什么慢？"], cardFacts: "profile" as const };
+
+test("peer card fields persist across reopen and revision snapshots; profiles stored before them read back byte-identical", () => {
+  const file = join(root(), "registry.sqlite"); let registry = Registry.open(file);
+  const plain = registry.createAgent({ displayName: "Plain", modelId: "m", serviceProfile: profile } as any);
+  const rich = registry.createAgent({ displayName: "Rich", modelId: "m", serviceProfile: { ...profile, ...card } } as any);
+  registry.close();
+  // A row written by an older build holds exactly the five-field JSON; it must still parse and never gain keys.
+  const db = new Database(file);
+  expect((db.query("SELECT service_profile_json AS json FROM agents WHERE agent_id=?").get(plain.agentId) as { json: string }).json).toBe(JSON.stringify(profile));
+  db.close();
+  registry = Registry.open(file);
+  try {
+    expect(registry.getAgent(plain.agentId)!.serviceProfile).toEqual(profile);
+    expect(Object.keys(registry.getAgent(plain.agentId)!.serviceProfile)).toEqual(["portrait", "specialty", "tagline", "intro", "example"]);
+    expect(registry.getAgent(rich.agentId)!.serviceProfile).toEqual({ ...profile, ...card });
+    const changed = registry.updateAgent(rich.agentId, 1, { serviceProfile: { ...profile, strengths: ["新标签"] } } as any);
+    expect(changed.serviceProfile).toEqual({ ...profile, strengths: ["新标签"] });
+    expect(registry.getAgentRevision(rich.agentId, 1)!.serviceProfile).toEqual({ ...profile, ...card });
+  } finally { registry.close(); }
+});
+
+test("peer card fields: strengths are trimmed and de-duplicated, bounds and plain-text rules apply", () => {
+  const parse = (extra: Record<string, unknown>) => agentCreateSchema.safeParse({ displayName: "X", modelId: "m", serviceProfile: { ...profile, ...extra } });
+  expect(parse({ strengths: ["  SQL 调优 ", "sql 调优", "合同审阅"] })).toMatchObject({ success: true, data: { serviceProfile: { strengths: ["SQL 调优", "合同审阅"] } } });
+  expect(parse({ strengths: Array.from({ length: 8 }, (_, i) => `s${i}`), whenToCall: "w".repeat(300), notFor: "n".repeat(300), examples: ["e".repeat(250), "b", "c"], cardFacts: "full" }).success).toBe(true);
+  for (const invalid of [
+    { strengths: Array.from({ length: 9 }, (_, i) => `s${i}`) }, { strengths: ["x".repeat(41)] }, { strengths: [""] }, { strengths: ["   "] }, { strengths: ["a\nb"] }, { strengths: ["<b>x</b>"] },
+    { whenToCall: "w".repeat(301) }, { notFor: "n".repeat(301) }, { whenToCall: "<script>x</script>" }, { examples: ["a", "b", "c", "d"] }, { examples: ["e".repeat(251)] }, { examples: ["a\nb"] },
+    { cardFacts: "all" }, { strengths: "SQL" },
+  ]) expect(parse(invalid).success).toBe(false);
+  expect(parse({ whenToCall: "第一段\n第二段" }).success).toBe(true);
+});

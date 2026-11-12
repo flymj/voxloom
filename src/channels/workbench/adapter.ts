@@ -16,6 +16,14 @@ import { AccountError } from "../../accounts/store.ts";
 import { AgentCatalog } from "../../accounts/agent-catalog.ts";
 import { PersonalControlStore } from "../../accounts/personal-tools/control-store.ts";
 import { WorkbenchGroupSharing } from "./group-sharing.ts";
+import { WorkbenchShareConsents } from "./share-consents.ts";
+import { WorkbenchCards, type CardRow } from "./agent-cards.ts";
+import type { WorkbenchCardCompact } from "./collaboration-wire.ts";
+import { PLATFORM_CHAT_OWNER_ID } from "../../chat/model.ts";
+import { boundSessionCards, decorateSession, resolveCardRow, warmSessionCards, type CardRouteDeps } from "./agent-card-routes.ts";
+import { loadTenantAgentDefinition } from "../../accounts/personal-tools/agent-run.ts";
+import type { AgentRecord } from "../../accounts/personal-tools/agent-record.ts";
+import type { AgentGrantRef } from "../../accounts/store.ts";
 import { openWorkbenchAgentInstallation } from "./open-thread.ts";
 import { WorkbenchRooms } from "./rooms.ts";
 import { proxyAccountRequest } from "../../accounts/gateway.ts";
@@ -38,20 +46,17 @@ import type {
 } from "../contracts.ts";
 import { ChannelSendError } from "../contracts.ts";
 import type { ChannelConnection, OutboundMessage } from "../../domain.ts";
-import type { CredentialStore } from "../../secrets/credential-store.ts";
+import { CredentialStore } from "../../secrets/credential-store.ts";
+import { createMcpMountHost, type McpMountHost } from "../../mcp/mount-host.ts";
+import { credentialFreeServers, shareCapabilitiesOf } from "./share-capabilities.ts";
 import { RevisionConflictError, type Registry } from "../../storage/registry.ts";
 import type { WorkspaceManager } from "../../workspaces/workspace-manager.ts";
 import { canFrontConversation } from "../../qca/remote-agent.ts";
+import { renderWorkbenchHtml } from "./app-html.ts";
+import { WORKBENCH_APP_CSS, WORKBENCH_APP_JS } from "./client/generated.ts";
 import { isWorkbenchFontName, loadWorkbenchFontInfo, WORKBENCH_FONT_FILES, workbenchFontFaceCss, workbenchFontVersions } from "./fonts.ts";
-import {
-  WORKBENCH_CSS,
-  renderWorkbenchHtml,
-  WORKBENCH_ICON_SVG,
-  WORKBENCH_IME_JS,
-  WORKBENCH_MARKDOWN_JS,
-  WORKBENCH_JS,
-  WORKBENCH_MANIFEST,
-} from "./assets.ts";
+import { WORKBENCH_ICON_SVG, WORKBENCH_MANIFEST } from "./assets.ts";
+import { WORKBENCH_IME_JS } from "./ime/generated.ts";
 import {
   isWorkbenchImeScheme,
   isWorkbenchPinyinDictionary,
@@ -77,15 +82,11 @@ import {
   WORKBENCH_TEMPLATE_ID,
   WorkbenchHub,
   workbenchConversationId,
+  type WorkbenchIngestInput,
   type WorkbenchLiveState,
   type WorkbenchPushEvent,
   type WorkbenchStoredMessage,
 } from "./model.ts";
-import type {
-  WorkbenchCollaboration,
-  WorkbenchIngestInput,
-  WorkbenchPeerAnnouncement,
-} from "./team.ts";
 
 const IME_ROUTE_PREFIX = "/api/workbench/v1/ime/";
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
@@ -143,11 +144,19 @@ interface StreamState {
 
 /** An ordinary conversation counts as "still waiting for its reply" for at most this long after the message was accepted. */
 const BUSY_MAX_MS = 6 * 60 * 60_000;
+/** The operator is the owner of the platform registry's Agents, so their cards are the owner's view. */
+const OPERATOR_OWNER_ID = PLATFORM_CHAT_OWNER_ID;
+function operatorCardRow(agent: { agentId: string; displayName: string; serviceProfile: CardRow["serviceProfile"]; kind: string; limits: { maxTaskRuntimeSeconds: number | null } }): CardRow {
+  return { ownerAccountId: OPERATOR_OWNER_ID, ownerDisplayName: "", agentId: agent.agentId, name: agent.displayName, serviceProfile: agent.serviceProfile,
+    kind: agent.kind === "a2a" ? "a2a" : "local", maxTaskRuntimeSeconds: agent.limits.maxTaskRuntimeSeconds };
+}
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 /** The worker's way to hand an owner decision to the serve root (set once the private-task IPC is attached). */
 export type WorkbenchLoopGatewayInput = {
   accountId: string; sessionDigest: string; connectionId: string; conversationId: string; isCurrent: () => boolean;
-} & ({action: "list"} | {action: "create"; goal: string; resources?: string[]} | {action: "pause" | "resume" | "stop" | "wake"; loopId: string; expectedRevision: number});
+} & ({action: "list"} | {action: "create"; goal: string; resources?: string[]} | {action: "pause" | "resume" | "stop" | "wake"; loopId: string; expectedRevision: number}
+  | {action: "activity"} | {action: "activity_cancel"; callId: string} | {action: "records"; refs: AgentGrantRef[]}
+  | {action: "consult_revoked"; leadOwnerId: string; leadAgentId: string; allowed: string[]});
 /** The root gateway must independently revalidate current source, membership, and loop ownership. */
 export type WorkbenchLoopGateway = (input: WorkbenchLoopGatewayInput) => Promise<Record<string, unknown>>;
 
@@ -258,7 +267,7 @@ export interface WorkbenchSessionTeam {
   members: WorkbenchSessionTeamMember[];
 }
 
-export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration {
+export class WorkbenchAdapter implements ChannelAdapter {
   #pageCss: Promise<string> | undefined;
   #pageHtml: Promise<string> | undefined;
   #groupSharing: WorkbenchGroupSharing | null = null;
@@ -300,6 +309,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
   #privateTasks: WorkbenchPrivateTasks | null = null;
   #decider: WorkbenchPrivateTaskDecider | null = null;
   #loopGateway: WorkbenchLoopGateway | null = null;
+  #cardDeps: CardRouteDeps | null = null;
   #server: ReturnType<typeof Bun.serve> | null = null;
   #accountHttp: AccountHttp | null = null;
   #origin = "";
@@ -344,6 +354,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
         try { this.#requireConversation(connectionId, conversationId); return this.#connections.has(connectionId); } catch { return false; }
       },
       onOutput: (conversationId) => { this.#busy.delete(conversationId); },
+      onRoomReply: (reply) => this.#rooms?.relayReply(reply.connectionId, reply.conversationId, reply.messageId, reply.text),
       hasConnection: (connectionId) => this.#connections.has(connectionId),
     });
     return this.#privateTasks;
@@ -578,17 +589,6 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     };
   }
 
-  announcePeer(conversationId: string, input: WorkbenchPeerAnnouncement): void {
-    this.#busy.delete(conversationId);
-    this.hub.publish({
-      type: "peer",
-      conversationId,
-      agentId: input.agentId,
-      displayName: input.displayName,
-      text: input.text,
-    });
-  }
-
   async ingest(input: WorkbenchIngestInput): Promise<{
     inboxId: string;
     duplicate: boolean;
@@ -601,7 +601,6 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     const transportEventId = crypto.randomUUID();
     const senderId = input.senderId?.trim() || WORKBENCH_SENDER_ID;
     const senderDisplayName = input.senderDisplayName?.trim() || WORKBENCH_SENDER_NAME;
-    const replyToConversationId = input.replyToConversationId?.trim() ?? "";
     const accepted = await this.#acceptInbound({
       provider: "workbench",
       connectionId: input.connectionId,
@@ -616,7 +615,6 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       text,
       occurredAt: now,
       receivedAt: now,
-      ...(replyToConversationId === "" ? {} : { replyToConversationId }),
     });
     this.hub.publish({
       type: "inbound",
@@ -701,9 +699,25 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     if (!this.#accountWorker) {
       if (this.#paths !== undefined && this.#registry !== undefined) {
         const paths = this.#paths, registry = this.#registry;
-        this.#rooms = new WorkbenchRooms({ registry, catalog: new AgentCatalog(paths, registry.accounts()), ledger: () => this.#privateTaskLedger?.() ?? null,
+        const catalog = new AgentCatalog(paths, registry.accounts());
+        const cards = new WorkbenchCards({ definition: ref => loadTenantAgentDefinition(paths, { ...ref, revision: 0 }),
+          shareChoices: (viewerId, ref) => registry.accounts().workbenchShareFor(viewerId, ref) });
+        this.#rooms = new WorkbenchRooms({ registry, catalog, cards, ledger: () => this.#privateTaskLedger?.() ?? null,
           shareInGroup: (groupId, ref) => registry.accounts().workbenchShareInGroup(groupId, ref) });
-        this.#groupSharing = new WorkbenchGroupSharing({ registry, catalog: new AgentCatalog(paths, registry.accounts()),
+        this.#cardDeps = { cards, catalog, accounts: registry.accounts(), rooms: this.#rooms };
+        let listing: McpMountHost | null = null;
+        const mcp = (): McpMountHost => listing ??= createMcpMountHost({ paths, credentials: CredentialStore.open(paths.credentialsFile) });
+        const consents = new WorkbenchShareConsents({ registry, accounts: registry.accounts(), catalog });
+        this.#groupSharing = new WorkbenchGroupSharing({ registry, catalog, cards, consents,
+          onConsentWritten: async ({ request, user, connectionId, shared, allowed }) => {
+            const auth = this.#accountHttp, gateway = this.#loopGateway, token = auth?.sessionToken(request) ?? null;
+            if (auth === null || gateway === null || token === null) return;
+            await gateway({ accountId: user.userId, sessionDigest: createHash("sha256").update(token).digest("hex"), connectionId, conversationId: `shared:${user.userId}:${shared.ownerAccountId}:${encodeURIComponent(shared.agentId)}`,
+              isCurrent: () => auth.user(request)?.userId === user.userId, action: "consult_revoked", leadOwnerId: shared.ownerAccountId, leadAgentId: shared.agentId, allowed: [...allowed] });
+          },
+          capabilities: (ownerId, agentId) => shareCapabilitiesOf({ definition: ref => loadTenantAgentDefinition(paths, { ...ref, revision: 0 }),
+            servers: id => mcp().list(id), tools: (id, serverId, signal) => mcp().tools(id, serverId, signal),
+            openServers: id => credentialFreeServers(paths, id) }, ownerId, agentId),
           ledger: () => this.#privateTaskLedger?.() ?? null,
           accountChoices: userId => {
             let store: PersonalControlStore | null = null;
@@ -762,7 +776,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       return textResponse(WORKBENCH_ICON_SVG, "image/svg+xml; charset=utf-8");
     }
     if (request.method === "GET" && url.pathname === "/assets/workbench.css") {
-      this.#pageCss ??= workbenchFontFaceCss().then((faces) => faces + WORKBENCH_CSS);
+      this.#pageCss ??= workbenchFontFaceCss().then((faces) => faces + WORKBENCH_APP_CSS);
       return textResponse(await this.#pageCss, "text/css; charset=utf-8");
     }
     if (url.pathname.startsWith("/assets/fonts/")) {
@@ -773,10 +787,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       return await this.#staticBinary(request, await loadWorkbenchFontInfo(name), WORKBENCH_FONT_FILES[name], "font/woff2");
     }
     if (request.method === "GET" && url.pathname === "/assets/workbench.js") {
-      return textResponse(WORKBENCH_JS, "text/javascript; charset=utf-8");
-    }
-    if (request.method === "GET" && url.pathname === "/assets/workbench-markdown.js") {
-      return textResponse(WORKBENCH_MARKDOWN_JS, "text/javascript; charset=utf-8");
+      return textResponse(WORKBENCH_APP_JS, "text/javascript; charset=utf-8");
     }
     if (request.method === "GET" && url.pathname === "/assets/workbench-ime.js") {
       return textResponse(WORKBENCH_IME_JS, "text/javascript; charset=utf-8");
@@ -843,11 +854,15 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
         if (!body || !Number.isSafeInteger(body.expectedRevision) || (body.expectedRevision as number) < 1 || Object.keys(body).some(k => k !== "expectedRevision")) throw new AccountHttpError(400, "invalid_request", "Invalid revision.");
         return jsonResponse(200, await gateway({...common, action: loopPath[3] as "pause" | "resume" | "stop" | "wake", loopId, expectedRevision: body.expectedRevision as number}));
       }
+      const activityPath = url.pathname.match(/^\/api\/workbench\/v1\/conversations\/([^/]+)\/activity(?:\/([^/]+)\/cancel)?$/u);
+      if (activityPath !== null) return await this.#activityRoute(request, auth, user, connectionId, loopback, activityPath);
       if (this.#groupSharing !== null) {
         const mutation = request.method !== "GET" && request.method !== "HEAD";
         if (mutation && !originAllowed(request, this.#origin, loopback)) return jsonResponse(403, { code: "origin_rejected" });
         const bootstrap = request.method === "GET" && url.pathname === "/api/workbench/v1/session";
         if ((!bootstrap || request.headers.has("x-voxloom-account-id")) && request.headers.get("x-voxloom-account-id") !== user.userId) return jsonResponse(409, { code: "account_changed" });
+        const cardPath = url.pathname.match(/^\/api\/workbench\/v1\/agents\/([^/]+)\/card$/u);
+        if (cardPath !== null) return await this.#cardRoute(request, auth, user.userId, connectionId, cardPath[1]!);
         const room = await this.#rooms?.handle(request, user, connectionId, () => auth.user(request)?.userId === user.userId);
         if (room != null) return room;
         const shared = await this.#groupSharing.handle(request, user, connectionId, () => auth.user(request)?.userId === user.userId);
@@ -857,8 +872,12 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
         auth, workers: this.#accountWorkers, kind: "serve",
       });
       if (response.ok && request.method === "GET" && url.pathname === "/api/workbench/v1/session" && this.#groupSharing !== null) {
-        const session = await response.json() as { agents?: unknown[] };
-        return jsonResponse(200, { ...session, sharingAvailable: true, agents: [...(session.agents ?? []), ...(this.#rooms?.entries(user.userId, connectionId) ?? []), ...this.#groupSharing.entries(user.userId, connectionId)] });
+        const session = await response.json() as { agents?: Array<{ agentId: string }> };
+        const own = session.agents ?? [], deps = this.#cardDeps;
+        if (deps !== null) await warmSessionCards(deps, user.userId, own.map(agent => agent.agentId), refs => this.#recordsOf(request, auth, user.userId, connectionId, refs));
+        const agents = [...(deps === null ? own : decorateSession(deps, user.userId, own)), ...(this.#rooms?.entries(user.userId, connectionId) ?? []), ...this.#groupSharing.entries(user.userId, connectionId)];
+        boundSessionCards(agents as Parameters<typeof boundSessionCards>[0]);
+        return jsonResponse(200, { ...session, sharingAvailable: true, agents });
       }
       return response;
     }
@@ -879,6 +898,55 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       });
     }
     return await this.#route(request, url, connectionId);
+  }
+
+  async #cardRoute(request: Request, auth: AccountHttp, userId: string, connectionId: string, encodedRef: string): Promise<Response> {
+    let row = null;
+    try { row = this.#cardDeps === null || request.method !== "GET" ? null : resolveCardRow(this.#cardDeps, userId, decodeURIComponent(encodedRef)); } catch { row = null; }
+    if (row === null || this.#cardDeps === null) return jsonResponse(404, { code: "not_found", message: "Not found." });
+    // The record is read when it is not cached yet, so a card read before any session read still carries it.
+    await this.#cardDeps.cards.warm([{ ownerAccountId: row.ownerAccountId, agentId: row.agentId }], refs => this.#recordsOf(request, auth, userId, connectionId, refs));
+    return jsonResponse(200, { card: this.#cardDeps.cards.full(userId, row) });
+  }
+
+  /** An operator session has no account: it reads cards of the platform registry's own Agents, with no observed record. */
+  #operatorCard(encodedRef: string): Response {
+    let id = "";
+    try { id = decodeURIComponent(encodedRef); } catch { /* an undecodable id is unknown */ }
+    const agent = this.#registry?.getAgent(id) ?? null;
+    if (agent === null || !agent.enabled || !canFrontConversation(agent)) return jsonResponse(404, { code: "not_found", message: "Not found." });
+    return jsonResponse(200, { card: this.#operatorCards().full(OPERATOR_OWNER_ID, operatorCardRow(agent)) });
+  }
+  #operatorCardsHost: WorkbenchCards | null = null;
+  #operatorCards(): WorkbenchCards { return this.#operatorCardsHost ??= new WorkbenchCards({ definition: () => null }); }
+
+  /** Observed records live in the process that owns the collaboration store; a slow or absent one simply yields none. */
+  async #recordsOf(request: Request, auth: AccountHttp, userId: string, connectionId: string, refs: AgentGrantRef[]): Promise<Array<AgentRecord | null>> {
+    const gateway = this.#loopGateway, token = auth.sessionToken(request);
+    if (gateway === null || token === null) return refs.map(() => null);
+    const deadline = Date.now() + 1500;
+    const result = await gateway({ accountId: userId, sessionDigest: createHash("sha256").update(token).digest("hex"), connectionId, conversationId: "session",
+      isCurrent: () => Date.now() < deadline && auth.user(request)?.userId === userId, action: "records", refs });
+    return result.records as Array<AgentRecord | null>;
+  }
+
+  /** The helper-call activity of a conversation, answered by the process that owns the collaboration store. */
+  async #activityRoute(request: Request, auth: AccountHttp, user: { userId: string }, connectionId: string, loopback: boolean, match: RegExpMatchArray): Promise<Response> {
+    if (request.headers.get("x-voxloom-account-id") !== user.userId) return jsonResponse(409, { code: "account_changed" });
+    const cancel = match[2] !== undefined;
+    if (request.method !== (cancel ? "POST" : "GET")) return jsonResponse(404, { code: "not_found" });
+    if (cancel && !originAllowed(request, this.#origin, loopback)) return jsonResponse(403, { code: "origin_rejected" });
+    if (cancel && !/^application\/json(?:;|$)/iu.test(request.headers.get("content-type") ?? "")) return jsonResponse(415, { code: "json_required" });
+    const gateway = this.#loopGateway, token = auth.sessionToken(request);
+    if (gateway === null) throw new AccountHttpError(503, "activity_unavailable", "Collaboration activity is unavailable.");
+    if (token === null) throw new AccountHttpError(401, "unauthorized", "Workbench authorization is required.");
+    let conversationId: string, callId: string | undefined;
+    try { conversationId = decodeURIComponent(match[1]!); callId = match[2] === undefined ? undefined : decodeURIComponent(match[2]); }
+    catch { throw new AccountHttpError(400, "invalid_request", "Invalid identifier."); }
+    if (!conversationId || conversationId.length > 512 || (callId !== undefined && !UUID_PATTERN.test(callId))) throw new AccountHttpError(400, "invalid_request", "Invalid identifier.");
+    if (cancel) await readAccountJson(request);
+    const common = { accountId: user.userId, sessionDigest: createHash("sha256").update(token).digest("hex"), connectionId, conversationId, isCurrent: () => auth.user(request)?.userId === user.userId };
+    return jsonResponse(200, await gateway(callId === undefined ? { ...common, action: "activity" } : { ...common, action: "activity_cancel", callId }));
   }
 
   async #imeRoute(request: Request, url: URL): Promise<Response> {
@@ -961,6 +1029,8 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
     if (request.method === "GET" && path === "/api/workbench/v1/session") {
       return jsonResponse(200, this.#session(connectionId));
     }
+    const operatorCard = path.match(/^\/api\/workbench\/v1\/agents\/([^/]+)\/card$/u);
+    if (operatorCard !== null && request.method === "GET") return this.#operatorCard(operatorCard[1]!);
     if (request.method === "POST" && path === "/api/workbench/v1/threads") {
       const body = await readAccountJson(request) as { agentId?: unknown };
       const agentId = typeof body.agentId === "string" ? body.agentId.trim() : "";
@@ -1179,6 +1249,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       installationRevision: number | null;
       lastMessage: { text: string; direction: string; occurredAt: number } | null;
       workspace: WorkbenchWorkspaceView;
+      card?: WorkbenchCardCompact;
     }>;
     teams: WorkbenchSessionTeam[];
   } {
@@ -1195,6 +1266,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       operator: true,
       agents: agents.map((agent) => {
         const summary = this.#threadSummary(connectionId, agent.agentId);
+        const card = this.#operatorCards().compact(OPERATOR_OWNER_ID, operatorCardRow(agent));
         return {
           agentId: agent.agentId,
           displayName: agent.displayName,
@@ -1204,6 +1276,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
           installationRevision: summary.installationRevision,
           lastMessage: summary.lastMessage,
           workspace: workbenchWorkspaceView(this.#paths, agent),
+          ...(card === null ? {} : { card }),
         };
       }),
       teams: this.#sessionTeams(connectionId),
@@ -1299,6 +1372,7 @@ export class WorkbenchAdapter implements ChannelAdapter, WorkbenchCollaboration 
       messageType: row.kind === "approval" ? "approval_card" : "text",
       occurredAt: row.occurredAt,
       ...(row.card === null ? {} : { card: row.card }),
+      ...(row.requestId === null ? {} : { requestId: row.requestId }),
     }));
     // Stable merge: the transcript keeps its order, private rows slot in by time.
     return [...transcript, ...privateMessages]

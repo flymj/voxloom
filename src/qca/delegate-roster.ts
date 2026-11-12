@@ -1,3 +1,4 @@
+import { CAPABILITY_MISSING_TEXT, publicCapabilitySummary } from "../accounts/agent-capability.ts";
 import type { CodingTaskDelegate } from "../coding/task-model.ts";
 import { featureEnabled } from "../config/features.ts";
 import type { AgentDefinition } from "../domain.ts";
@@ -35,7 +36,7 @@ export function buildRemoteDelegateRoster(
     .map((agent) => ({
       agentId: agent.agentId,
       displayName: clip(policy.sanitize(agent.displayName), DISPLAY_NAME_MAXIMUM),
-      summary: clip(policy.sanitize(agent.instructions), SUMMARY_MAXIMUM),
+      summary: clip(policy.sanitize(publicCapabilitySummary(agent.serviceProfile) || CAPABILITY_MISSING_TEXT), SUMMARY_MAXIMUM),
     }));
 }
 

@@ -144,18 +144,36 @@ export const agentSkillsSchema = z
   .default([]);
 
 /** Plain public copy, independent of the Agent's private execution instructions. */
-const serviceProfileText = (max: number, paragraphs = false) => z.string().max(max).refine(
-  value => !(paragraphs ? /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u : /[\u0000-\u001f\u007f-\u009f]/u).test(value)
+const isPlainProfileText = (value: string, paragraphs: boolean): boolean =>
+  !(paragraphs ? /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u : /[\u0000-\u001f\u007f-\u009f]/u).test(value)
     && !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(value)
-    && !/<(?:\/?[a-z]|!|\?)[^>]*>/iu.test(value),
-  "Service profile must contain plain text without controls, malformed Unicode or HTML",
+    && !/<(?:\/?[a-z]|!|\?)[^>]*>/iu.test(value);
+const PLAIN_PROFILE_MESSAGE = "Service profile must contain plain text without controls, malformed Unicode or HTML";
+const serviceProfileText = (max: number, paragraphs = false) => z.string().max(max).refine(
+  value => isPlainProfileText(value, paragraphs), PLAIN_PROFILE_MESSAGE,
 );
+export const MAX_PROFILE_STRENGTHS = 8;
+export const MAX_PROFILE_EXAMPLES = 3;
+/** Short tags, trimmed and de-duplicated case-insensitively (first spelling wins). */
+const profileStrengths = z.array(z.string().trim().min(1).max(40).refine(value => isPlainProfileText(value, false), PLAIN_PROFILE_MESSAGE))
+  .max(MAX_PROFILE_STRENGTHS).transform(items => {
+    const seen = new Set<string>();
+    return items.filter(item => { const key = item.toLowerCase(); if (seen.has(key)) return false; seen.add(key); return true; });
+  });
+export const AGENT_CARD_FACTS = ["full", "profile"] as const;
+// The peer-card fields are optional: profiles stored before they existed parse unchanged and keep their exact stored JSON.
 export const agentServiceProfileSchema = z.object({
   portrait: z.enum(["engineering", "project", "research", "panda", "fox", "cat", "robot"]),
   specialty: serviceProfileText(60),
   tagline: serviceProfileText(100),
   intro: serviceProfileText(600, true),
   example: serviceProfileText(250),
+  strengths: profileStrengths.optional(),
+  whenToCall: serviceProfileText(300, true).optional(),
+  notFor: serviceProfileText(300, true).optional(),
+  examples: z.array(serviceProfileText(250)).max(MAX_PROFILE_EXAMPLES).optional(),
+  /** What other accounts see of the derived facts (skills, knowledge, tools): absent means "full". */
+  cardFacts: z.enum(AGENT_CARD_FACTS).optional(),
 }).strict();
 export type AgentServiceProfile = z.infer<typeof agentServiceProfileSchema>;
 export const DEFAULT_AGENT_SERVICE_PROFILE: AgentServiceProfile = {
@@ -408,7 +426,7 @@ export const channelEventSchema = z
     attachments: z.array(channelAttachmentSchema).max(8).optional(),
     occurredAt: z.number().int().nonnegative(),
     receivedAt: z.number().int().nonnegative(),
-    // Workbench peer handoff only. DingTalk/Feishu events omit this.
+    // Accepted so stored inbox rows that carry it still parse; nothing reads it.
     replyToConversationId: z.string().min(1).max(512).optional(),
     // Chat only: a push-intent envelope the platform verified at ingest
     // (design 2026-09-28-aerie-robot-push-via-chat). Set by ChatAdapter alone;
@@ -885,6 +903,18 @@ export const agentTeamPolicySchema = z.object({
   maxDepth: teamPolicyFields.maxDepth.default(null),
   allowMemberToMember: teamPolicyFields.allowMemberToMember.default(false),
 }).strict();
+/**
+ * Policy of a team being CREATED: unrestricted by default (the coordinator prefers the team's members but may call any Agent
+ * it can use; members may call each other). `agentTeamPolicySchema` above keeps the original defaults on purpose: it is the
+ * READ shape of stored rows and frozen task snapshots, and a field missing there must keep its pre-2026-11-12 meaning.
+ * (Registry always wrote all four fields, so in practice nothing relies on it; the split is a guard.)
+ */
+export const agentTeamCreatePolicySchema = z.object({
+  restrictCalls: teamPolicyFields.restrictCalls.default(false),
+  maxChildrenPerTask: teamPolicyFields.maxChildrenPerTask.default(null),
+  maxDepth: teamPolicyFields.maxDepth.default(null),
+  allowMemberToMember: teamPolicyFields.allowMemberToMember.default(true),
+}).strict();
 /** PATCH shape: only named fields change (no defaults, so an omitted field keeps its stored value). */
 export const agentTeamPolicyPatchSchema = z.object(teamPolicyFields).partial().strict();
 const refKey = (ref: { ownerAccountId: string; agentId: string }): string => `${ref.ownerAccountId}\u0000${ref.agentId}`;
@@ -908,13 +938,17 @@ const agentTeamFields = {
   enabled: z.boolean().default(true),
   coordinator: agentGrantRefSchema,
   members: z.array(agentTeamMemberSchema).max(12).default([]),
-  policy: agentTeamPolicySchema.default({ restrictCalls: true, maxChildrenPerTask: null, maxDepth: null, allowMemberToMember: false }),
   instructionsAddendum: z.string().max(8000).default(""),
 };
-export const agentTeamCreateObjectSchema = z.object(agentTeamFields).strict();
+export const agentTeamCreateObjectSchema = z.object({
+  ...agentTeamFields,
+  policy: agentTeamCreatePolicySchema.default({ restrictCalls: false, maxChildrenPerTask: null, maxDepth: null, allowMemberToMember: true }),
+}).strict();
 export const agentTeamCreateSchema = agentTeamCreateObjectSchema.superRefine(validateTeamShape);
 export const agentTeamSchema = z.object({
   teamId: z.string().uuid(), ...agentTeamFields,
+  /** Read shape: a missing field keeps its original (restricted) meaning; see agentTeamCreatePolicySchema. */
+  policy: agentTeamPolicySchema.default({ restrictCalls: true, maxChildrenPerTask: null, maxDepth: null, allowMemberToMember: false }),
   revision: z.number().int().min(1), createdAt: z.number().int(), updatedAt: z.number().int(),
 }).strict().superRefine(validateTeamShape);
 export type AgentTeamMember = z.output<typeof agentTeamMemberSchema>;

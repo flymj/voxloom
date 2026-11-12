@@ -19,6 +19,8 @@ const messages: Record<AgentCallErrorCode, string> = {
   agent_call_failed: "对其他 Agent 的调用失败。",
   agent_call_artifact_too_large: "文件太大，无法发送给外部 Agent（未配置公网地址时最大 8 MiB）。",
   agent_call_target_changed: "成员配置已更新，目标不可用，请发起新任务。",
+  agent_call_detached_unavailable: "这次对话不支持后台派发，请去掉 detached 改用普通调用。",
+  agent_call_detached_limit: "后台派发数量已达上限，请等待已有的后台任务结束或先取消一个。",
   feature_disabled: "该功能未在本构建中启用（VOXLOOM_FEATURES）。",
 };
 export function agentCallRefusalMessage(code: AgentCallErrorCode): string { return messages[code]; }
@@ -71,16 +73,24 @@ export function createAgentCallCapabilityProvider(options: AgentCallCapabilityOp
     provider_id: AGENT_CALL_PROVIDER_ID, revision: "1", namespace: AGENT_CALL_NAMESPACE,
     operations: {
       list: {
-        description: "列出你当前可以调用的 Agent（agent_id、owner_account_id、名称和简介）。不接受任何参数；可调用范围由系统按你的身份和权限决定。",
+        description: "列出你当前可以调用的 Agent：agent_id、owner_account_id、名称、简介，以及填写过的擅长（strengths）、何时调用（when_to_call）和不适合的任务（not_for），有近期委派记录时还有一行 record。不接受任何参数；可调用范围由系统按你的身份和权限决定。结果带 omitted 时表示还有未列出的 Agent，用 find 查找。",
         parameters: { type: "object", properties: {}, additionalProperties: false },
+      },
+      find: {
+        description: "按任务描述在你可调用的 Agent 中找最合适的几位。query 写要完成的任务（1–500 字符，中英文均可）；limit 为返回数量（默认 5，最大 8）。每项带 score 和 matched（命中了名片的哪些字段，如 strengths、skills），按匹配度从高到低；没有匹配时返回空列表。范围与 list 相同，只是排序筛选，不调用模型。",
+        parameters: { type: "object", additionalProperties: false, required: ["query"], properties: { query: { type: "string", minLength: 1, maxLength: 500 }, limit: { type: "integer", minimum: 1, maximum: 8 } } },
+      },
+      describe: {
+        description: "查看一位你可调用的 Agent 的完整名片：专长、一句话介绍、简介、擅长、何时调用、不适合的任务、示例任务，以及它的技能、知识库、工具、单次运行时长上限和近 30 天的委派记录 record（没有则省略）。target 来自 list 或 find；不可调用的 Agent 与 call 一样被拒绝。",
+        parameters: { type: "object", additionalProperties: false, required: ["target"], properties: { target } },
       },
       call: {
         description: "把一项明确的子任务交给另一个 Agent 并等待结果。target 来自 list；message 要写清范围和完成标准；wait_seconds 为最长等待秒数（默认 120，最大 600）。返回 call_id 与 state：completed 时 result_text 是对方的答复；still_waiting 为 true 表示尚未完成，请用 wait 继续等；input_required 时 question 是对方的问题，用 send_input 回答。",
         parameters: { type: "object", additionalProperties: false, required: ["target", "message"], properties: { target, message, data, artifacts, wait_seconds: waitSeconds } },
       },
       submit: {
-        description: "把子任务交给另一个 Agent 但不等待，立即返回 call_id；之后用 get 或 wait 取结果。适合并行委派多个互不依赖的子任务。",
-        parameters: { type: "object", additionalProperties: false, required: ["target", "message"], properties: { target, message, data, artifacts } },
+        description: "把子任务交给另一个 Agent 但不等待，立即返回 call_id；之后用 get 或 wait 取结果。适合并行委派多个互不依赖的子任务。detached 为 true 时是后台派发：本轮结束后子任务继续运行，完成或需要你回答时系统会以「系统通知」开启新的一轮告诉你；只用于用户不必等的长任务（先告知用户已转入后台再结束本轮），当前回答要用的结果不要后台派发；仅部分会话支持，同一会话最多 4 个，后台任务不能再后台派发。",
+        parameters: { type: "object", additionalProperties: false, required: ["target", "message"], properties: { target, message, data, artifacts, detached: { type: "boolean" } } },
       },
       wait: {
         description: "继续等待一次之前的调用，最多 wait_seconds 秒（默认 120，最大 600）。返回当前 state；仍未完成时 still_waiting 为 true。",

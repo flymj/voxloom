@@ -77,3 +77,13 @@ test("roleOf and memberOf: coordinator, member, and anyone else is a temporary c
 test("teamSummary exposes only owner, id, revision and name", () => {
   expect(teamSummary(snapshot())).toEqual({ ownerAccountId: OWNER, teamId: TEAM_ID, revision: 4, name: "PM 团队" });
 });
+
+test("card-derived facts round-trip through the stored envelope, and envelopes frozen with the old facts shape still parse", () => {
+  const rich = buildTeamSnapshot(team, r => ({ agentRevision: 1, name: r.agentId, capability: "能力",
+    ...(r.agentId === "analyst" ? { facts: { skills: ["s"], strengths: ["检索"], whenToCall: "查资料", knowledge: ["kb"], tools: ["mcp"] } } : {}) }));
+  expect(parseTeamContext(serializeTeamContext(rich))!.team!.members[0]!.facts).toEqual({ skills: ["s"], strengths: ["检索"], whenToCall: "查资料", knowledge: ["kb"], tools: ["mcp"] });
+  const old = buildTeamSnapshot(team, r => ({ agentRevision: 1, name: r.agentId, capability: "能力", ...(r.agentId === "analyst" ? { facts: { capabilities: [], skills: ["s"] } } : {}) }));
+  expect(parseTeamContext(serializeTeamContext(old))!.team!.members[0]!.facts).toEqual({ capabilities: [], skills: ["s"] });
+  const tooMany = buildTeamSnapshot(team, r => ({ agentRevision: 1, name: r.agentId, capability: "能力", ...(r.agentId === "analyst" ? { facts: { skills: [], strengths: Array.from({ length: 9 }, () => "x") } } : {}) }));
+  expect(() => parseTeamContext(serializeTeamContext(tooMany))).toThrow();
+});

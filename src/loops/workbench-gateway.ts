@@ -1,17 +1,17 @@
 import { AccountHttpError } from '../accounts/http.ts';
 import { loopView } from './execution-port.ts';
 import type { LoopStore, LoopRecord } from './store.ts';
-import type { LoopCommand } from './workbench-transport.ts';
+import type { LoopCommand, LoopOnlyCommand } from './workbench-transport.ts';
 export interface ResolvedWorkbenchLoopSource {key:string;enabled:boolean;allowed():boolean; anchor?:unknown}
 export function createWorkbenchLoopGateway(options:{
   store:LoopStore;
-  resolve(command:LoopCommand):Promise<ResolvedWorkbenchLoopSource>;
+  resolve(command:LoopOnlyCommand):Promise<ResolvedWorkbenchLoopSource>;
   reserve(source:ResolvedWorkbenchLoopSource, command:Extract<LoopCommand,{action:'create'}>, current:()=>boolean):Promise<ReturnType<typeof loopView>>;
   cancel(loop:LoopRecord):Promise<void>;
-  allowLoop?(loop:LoopRecord, source:ResolvedWorkbenchLoopSource, command:LoopCommand):boolean;
+  allowLoop?(loop:LoopRecord, source:ResolvedWorkbenchLoopSource, command:LoopOnlyCommand):boolean;
 }) {
   const missing=()=>new AccountHttpError(404,'not_found','Not found.');
-  return async (command:LoopCommand,current:()=>boolean):Promise<Record<string,unknown>> => {
+  return async (command:LoopOnlyCommand,current:()=>boolean):Promise<Record<string,unknown>> => {
     const source=await options.resolve(command), valid=()=>current() && source.allowed();
     if(!valid()) throw missing();
     const visible=(row:LoopRecord)=>options.allowLoop?.(row,source,command) ?? true;
@@ -42,9 +42,11 @@ import type { Registry } from '../storage/registry.ts';
 import type { VoxLoomPaths } from '../config/paths.ts';
 import { resolveWorkbenchLoopSource } from './workbench-source.ts';
 import { loadTenantAgentDefinition } from '../accounts/personal-tools/agent-run.ts';
+import type { AgentCatalog } from '../accounts/agent-catalog.ts';
+import { runActivityCommand } from '../channels/workbench/activity.ts';
 
 /** Console root owns the only consumer and the business store. */
-export function startWorkbenchLoopConsumer(o:{transport:WorkbenchLoopTransport;ledger:ChannelTaskLedger;coordinator:ChannelTaskCoordinator;service:PersonalToolsService;rooms:WorkbenchRooms;sharing:WorkbenchGroupSharing;registry:Registry;paths:VoxLoomPaths}) {
+export function startWorkbenchLoopConsumer(o:{transport:WorkbenchLoopTransport;ledger:ChannelTaskLedger;coordinator:ChannelTaskCoordinator;service:PersonalToolsService;rooms:WorkbenchRooms;sharing:WorkbenchGroupSharing;catalog:Pick<AgentCatalog,'get'>;registry:Registry;paths:VoxLoomPaths}) {
   const store=o.service.loops(); let stopped=false,busy=false;
   const principal=(loop:LoopRecord)=>{const source=loop.source as {request?:{userId?:string}};return source.request?.userId ?? null;};
   const sourceIntake=(loop:LoopRecord):IntakeView|null=>{const source=loop.source as {intake?:IntakeView;request?:{requestId?:string}};return source.request?.requestId ? o.ledger.findIntakeByRequest(source.request.requestId) : source.intake ?? null;};
@@ -57,6 +59,9 @@ export function startWorkbenchLoopConsumer(o:{transport:WorkbenchLoopTransport;l
       return before===null ? now===null : now!==null && before.accountId===now.accountId && before.bindingEpoch===now.bindingEpoch && JSON.stringify([...before.pluginIds].sort())===JSON.stringify([...now.pluginIds].sort());
     }});
   const execute=async(c:LoopCommand,current:()=>boolean):Promise<Record<string,unknown>>=>{
+    if(c.action==='activity'||c.action==='activity_cancel') return runActivityCommand({service:o.service,catalog:o.catalog,rooms:o.rooms,sharing:o.sharing},c);
+    if(c.action==='consult_revoked') return {cancelled:await o.service.cancelConsultedRuns(c.accountId,{ownerAccountId:c.leadOwnerId,agentId:c.leadAgentId},new Set(c.allowed))};
+    if(c.action==='records') return {records:o.service.agentRecords(c.refs)};
     if(!c.conversationId.startsWith('room:')) return gateway(c,current);
     const account=o.registry.accounts().getSessionByDigest(c.sessionDigest);
     if(!account || account.userId!==c.accountId || !current())throw new AccountHttpError(404,'not_found','Not found.');

@@ -7,7 +7,7 @@ import { featureEnabled } from "../../config/features.ts";
 import type { AgentTeam } from "../../domain.ts";
 import { PersonalControlError } from "./control-validation.ts";
 import type { PersonalAgentView } from "./http-contract.ts";
-import { buildTeamSnapshot, type TeamSnapshot } from "./team-snapshot.ts";
+import { buildTeamSnapshot, type TeamMemberFacts, type TeamSnapshot } from "./team-snapshot.ts";
 import { publicCapabilitySummary } from "../agent-capability.ts";
 
 export interface TeamAdmissionDeps {
@@ -17,7 +17,7 @@ export interface TeamAdmissionDeps {
   /** The Agents the initiator may use right now (own plus granted, enabled). */
   usableAgents(userId: string): PersonalAgentView[];
   /** Structured facts of an initiator-owned member; best effort, absent when unknown. */
-  factsOf?(view: PersonalAgentView): { capabilities: string[]; skills: string[] } | undefined;
+  factsOf?(view: PersonalAgentView): TeamMemberFacts | undefined;
 }
 
 export function resolveAdmissionTeam(deps: TeamAdmissionDeps, userId: string, agent: { ownerAccountId: string; agentId: string },
@@ -58,6 +58,6 @@ export function resolveAdmissionTeam(deps: TeamAdmissionDeps, userId: string, ag
   });
 }
 
-function safeFacts(deps: TeamAdmissionDeps, view: PersonalAgentView): { capabilities: string[]; skills: string[] } | undefined {
+function safeFacts(deps: TeamAdmissionDeps, view: PersonalAgentView): TeamMemberFacts | undefined {
   try { return deps.factsOf?.(view); } catch { return undefined; }
 }
