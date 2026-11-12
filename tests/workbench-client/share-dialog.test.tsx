@@ -95,7 +95,7 @@ describe("the dialog", () => {
     const abilities = rows(o).slice(4);
     expect(abilities.map((row) => [row.getAttribute("aria-checked"), (row as unknown as HTMLButtonElement).disabled])).toEqual([["false", true], ["false", true]]);
     expect(dialog(o)!.textContent).toContain("这个 Agent 没有知识库");
-    expect(dialog(o)!.textContent).toContain("这个 Agent 没有只读工具");
+    expect(dialog(o)!.textContent).toContain("这个 Agent 没有可开放的 MCP 服务（未挂载，或需要凭据但尚未配置）");
     await o.click(abilities[0]!);
     expect(abilities[0]!.getAttribute("aria-checked")).toBe("false");
     await o.click(o.byText('[role="dialog"] button', "保存"));
@@ -105,7 +105,7 @@ describe("the dialog", () => {
   test("a server that predates the abilities (no fields) opens with both off", async () => {
     const o = await open({}, [shares({ get: () => Response.json({ groupIds: [], pluginIds: [], groups: [], accounts: [] }) })]);
     await o.click(share(o));
-    expect(rows(o).map((row) => [row.textContent, row.getAttribute("aria-checked")])).toEqual([["知识库这个 Agent 没有知识库", "false"], ["只读工具这个 Agent 没有只读工具", "false"]]);
+    expect(rows(o).map((row) => [row.textContent, row.getAttribute("aria-checked")])).toEqual([["知识库这个 Agent 没有知识库", "false"], ["只读工具这个 Agent 没有可开放的 MCP 服务（未挂载，或需要凭据但尚未配置）", "false"]]);
   });
 
   test("a failed save keeps the dialog open with the server's words and lets the owner retry", async () => {

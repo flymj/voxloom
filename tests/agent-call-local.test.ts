@@ -807,3 +807,18 @@ test("local child tasks inherit the frozen group prompt, Web off and none Skills
   expect(personalTaskSchema.safeParse(childView).success).toBe(true);
   expect(JSON.stringify(childView.request.source)).not.toContain("ingressContext");
 });
+
+test("an ordinary task is told the effective agent_call budget from the configured limits; a team coordinator gets its own team line and no second one", async () => {
+  const f = await fixture();
+  f.callLimits.maxChildrenPerTask = 5; f.callLimits.maxDepth = 2;
+  f.makeTeam("ALPHA", ["BETA"], { restrictCalls: true });
+  const plain = (await f.start("DELTA")).request.requestId;
+  await f.until(plain, v => v.status === "completed");
+  const delta = JSON.stringify(f.requests.get("DELTA")![0]!.messages);
+  expect(delta).toContain("agent_call 限额：每个任务最多 5 次子调用，调用深度最多 2 层");
+  const lead = (await f.start("ALPHA")).request.requestId;
+  await f.until(lead, v => v.status === "completed");
+  const alpha = JSON.stringify(f.requests.get("ALPHA")![0]!.messages);
+  expect(alpha).toContain("本团队限额：每个任务最多 5 次子调用，调用深度最多 2 层");
+  expect(alpha).not.toContain("agent_call 限额");
+}, 60_000);

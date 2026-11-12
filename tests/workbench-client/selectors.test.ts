@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 
 import { setLocale } from "../../src/channels/workbench/client/omb/lib/i18n.ts";
+import { markdownToPlain } from "../../src/channels/workbench/client/state/plain-text.ts";
 import {
   avatarMark,
   avatarTone,
@@ -179,5 +180,43 @@ describe("snippets, tones, console link", () => {
     expect(roomMentionNames(room("r", "群", null))).toEqual(["bot"]);
     expect(roomMentionNames(teamAgents[0]!)).toEqual([]);
     expect(roomMentionNames(agent("sh", "共享", 1, { shared: true }))).toEqual([]);
+  });
+});
+
+describe("plain-text previews of Markdown", () => {
+  test("headings, emphasis, code, links, lists and quotes read as plain text", () => {
+    expect(markdownToPlain("## 慢查询优化建议\n针对 `orders` 表，**先**加索引，见 [文档](https://x.example/a)。")).toBe("慢查询优化建议 针对 orders 表，先加索引，见 文档。");
+    expect(markdownToPlain("- [ ] 第一项\n- [x] 第二项\n1. 三\n2) 四\n> 引用 *斜体* 与 _另一种_ 和 ~~删除~~")).toBe("第一项 第二项 三 四 引用 斜体 与 另一种 和 删除");
+    expect(markdownToPlain("![图](https://x.example/i.png) 与 <https://x.example/z>")).toBe("图 与 https://x.example/z");
+    expect(markdownToPlain("a\\*b\\*c \\# not a heading")).toBe("a*b*c # not a heading");
+  });
+
+  test("identifiers and arithmetic keep their underscores and asterisks", () => {
+    expect(markdownToPlain("use user_id and created_at, 2*3*4 = 24, snake_case_name")).toBe("use user_id and created_at, 2*3*4 = 24, snake_case_name");
+  });
+
+  test("a code fence previews as its first code line, or a placeholder when it is empty; an unterminated one still does", () => {
+    expect(markdownToPlain("先看这个：\n```sql\n\nSELECT * FROM orders;\nSELECT 2;\n```\n然后重试")).toBe("先看这个： SELECT * FROM orders; 然后重试");
+    expect(markdownToPlain("```\n```\n好")).toBe("[代码] 好");
+    expect(markdownToPlain("~~~ts\nconst a = 1;")).toBe("const a = 1;");
+  });
+
+  test("tables show their cells and drop the rule row; rules and blank lines vanish", () => {
+    expect(markdownToPlain("| 列 | 说明 |\n| --- | :---: |\n| id | 主键 |\n\n---\n结束")).toBe("列 说明 id 主键 结束");
+  });
+
+  test("HTML is left as text, nothing is interpreted, a markup-only message still shows, and the output is bounded", () => {
+    expect(markdownToPlain("<img src=x onerror=alert(1)> **b**")).toBe("<img src=x onerror=alert(1)> b");
+    expect(markdownToPlain("---")).toBe("---");
+    const long = markdownToPlain("字".repeat(5_000));
+    expect(Array.from(long)).toHaveLength(200);
+    expect(long.endsWith("…")).toBe(true);
+    expect(markdownToPlain("x".repeat(50), 10)).toBe("xxxxxxxxx…");
+  });
+
+  test("the rail snippets use it for agents and rooms, and a room's own messages keep the 我: prefix", () => {
+    expect(snippetOf(last("## 标题\n`code`", 1), false)).toBe("标题 code");
+    expect(roomSnippet(room("r", "群", 1, { lastMessage: last("**好**", 1, "inbound") }))).toBe("我：好");
+    expect(roomSnippet(room("r", "群", 1, { lastMessage: last("**好**", 1, "assistant") }))).toBe("好");
   });
 });

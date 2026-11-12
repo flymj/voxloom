@@ -107,27 +107,38 @@ function statIfPresent(path: string) {
     throw error;
   }
 }
+/** Startup refusals of the personal storage name the path and the rule, never anything from inside it. The HTTP layer never reads this message. */
+function unsafeStorage(path: string, problem: string, fix?: string): never {
+  throw new PersonalControlError("INVALID_INPUT", `Unsafe personal storage ${path}: ${problem}.${fix === undefined ? "" : ` Fix: ${fix}`}`);
+}
+const modeOf = (stat: { mode: number }): string => `0${(stat.mode & 0o777).toString(8)}`;
 function privateFile(path: string): void {
   const stat = statIfPresent(path);
-  if (stat && (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.uid !== process.getuid?.()
-    || (stat.mode & 0o777) !== 0o600)) fail("INVALID_INPUT");
+  if (stat === null) return;
+  const uid = process.getuid?.();
+  if (stat.isSymbolicLink() || !stat.isFile()) unsafeStorage(path, "must be a regular file, not a symlink or directory");
+  if (stat.nlink !== 1) unsafeStorage(path, `must have exactly one hard link (found ${stat.nlink})`);
+  if (stat.uid !== uid) unsafeStorage(path, `must be owned by uid ${uid} (found uid ${stat.uid})`, `chown ${uid} '${path}'`);
+  if ((stat.mode & 0o777) !== 0o600) unsafeStorage(path, `must have mode 0600 (found ${modeOf(stat)})`, `chmod 600 '${path}'`);
 }
 export function assertPersonalPlatformStorageRoot(platformRoot: string): void {
   // Root must already exist. Never normalize request input into a trusted root or repair permissions.
   text(platformRoot, 4096);
-  if (!isAbsolute(platformRoot) || normalize(platformRoot) !== platformRoot || platformRoot === parse(platformRoot).root) fail("INVALID_INPUT");
+  if (!isAbsolute(platformRoot) || normalize(platformRoot) !== platformRoot || platformRoot === parse(platformRoot).root) unsafeStorage(platformRoot, "the data directory must be a normalized absolute path other than the filesystem root");
   const segments = platformRoot.slice(parse(platformRoot).root.length).split("/");
-  if (segments.includes("users") || segments.includes("chat-sandboxes")) fail("INVALID_INPUT");
+  if (segments.includes("users") || segments.includes("chat-sandboxes")) unsafeStorage(platformRoot, "the platform data directory path must not contain a 'users' or 'chat-sandboxes' segment");
   let prefix = parse(platformRoot).root;
   for (const segment of segments) {
     prefix = join(prefix, segment);
     const stat = statIfPresent(prefix);
-    if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) fail("INVALID_INPUT");
+    if (!stat) unsafeStorage(prefix, "does not exist");
+    if (stat.isSymbolicLink() || !stat.isDirectory()) unsafeStorage(prefix, "must be a real directory; a symlink or file is not accepted anywhere on the data directory path");
     // Shared mount ancestors are valid. Ownership and permissions apply to the storage root itself below.
   }
-  if (realpathSync(platformRoot) !== platformRoot) fail("INVALID_INPUT");
-  const rootStat = lstatSync(platformRoot);
-  if (rootStat.uid !== process.getuid?.() || (rootStat.mode & 0o022) !== 0) fail("INVALID_INPUT");
+  if (realpathSync(platformRoot) !== platformRoot) unsafeStorage(platformRoot, `must be given by its real path (it resolves to ${realpathSync(platformRoot)})`);
+  const rootStat = lstatSync(platformRoot), uid = process.getuid?.();
+  if (rootStat.uid !== uid) unsafeStorage(platformRoot, `must be owned by uid ${uid} (found uid ${rootStat.uid})`, `chown ${uid} '${platformRoot}'`);
+  if ((rootStat.mode & 0o022) !== 0) unsafeStorage(platformRoot, `must not be group- or world-writable (found mode ${modeOf(rootStat)})`, `chmod go-w '${platformRoot}'`);
 }
 function storagePath(platformRoot: string, readOnly = false): string {
   assertPersonalPlatformStorageRoot(platformRoot);
@@ -138,9 +149,10 @@ function storagePath(platformRoot: string, readOnly = false): string {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     }
   }
-  const controlStat = lstatSync(control);
-  if (controlStat.isSymbolicLink() || !controlStat.isDirectory() || controlStat.uid !== process.getuid?.()
-    || (controlStat.mode & 0o777) !== 0o700) fail("INVALID_INPUT");
+  const controlStat = lstatSync(control), uid = process.getuid?.();
+  if (controlStat.isSymbolicLink() || !controlStat.isDirectory()) unsafeStorage(control, "must be a real directory, not a symlink or file");
+  if (controlStat.uid !== uid) unsafeStorage(control, `must be owned by uid ${uid} (found uid ${controlStat.uid})`, `chown ${uid} '${control}'`);
+  if ((controlStat.mode & 0o777) !== 0o700) unsafeStorage(control, `must have mode 0700 (found ${modeOf(controlStat)})`, `chmod 700 '${control}'`);
   const path = join(control, "personal-tools.sqlite");
   for (const suffix of ["", "-wal", "-shm", "-journal"]) privateFile(path + suffix);
   if (!statIfPresent(path) && readOnly) fail("UNAVAILABLE");

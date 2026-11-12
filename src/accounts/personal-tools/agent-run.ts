@@ -67,6 +67,12 @@ const factsLines = (member: TeamSnapshotMember): string[] => {
  * model cannot edit it. Pure, so the Console previews exactly what a run receives. The roster here is information; what the
  * Agent can actually call is whatever agent_call.list returns.
  */
+/** What a run without a team is told about the agent_call budget, from the limits that apply to it. */
+export function callLimitsInstruction(limits: { maxChildrenPerTask: number; maxDepth: number } = DEFAULT_AGENT_CALL_LIMITS): string {
+  const { maxChildrenPerTask: children, maxDepth: depth } = effectiveCallLimits(limits);
+  return `agent_call 限额：每个任务最多 ${children} 次子调用，调用深度最多 ${depth} 层，超出会被拒绝。`;
+}
+
 export function renderTeamInstruction(context: PersonalTeamContext): string {
   const { snapshot, role } = context;
   const link = context.deepLink ? [`本次协作记录：${context.deepLink}`] : [];

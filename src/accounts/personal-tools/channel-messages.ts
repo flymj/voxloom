@@ -75,6 +75,8 @@ const REASONS: Record<string, Reason> = {
   executor_knowledge_unsupported: { sentence: "执行服务不支持本次知识库接入，请更新执行服务后重试。", resumable: false },
   executor_mcp_unsupported: { sentence: "执行服务不支持本次 MCP 服务挂载，请更新执行服务后重试。", resumable: false },
   personal_mcp_unavailable: { sentence: "本次任务的 MCP 服务挂载不可用，请检查 MCP 服务配置后重试。", resumable: false },
+  personal_mcp_visibility_unavailable: { sentence: "无法记录本次任务读取了私有 MCP 数据，为避免结果被公开，任务没有开始。请稍后重试。", resumable: true },
+  personal_mcp_mount_failed: { sentence: "MCP 服务挂载失败，任务没有开始；失败详情见 Console「我的任务」的执行轨迹。", resumable: false },
   personal_knowledge_unavailable: { sentence: "本次任务的知识库接入不可用，请检查知识库配置后重试。", resumable: false },
   personal_knowledge_agent_unavailable: { sentence: "这个 Agent 或你对它的访问权限已不可用，知识库接入被拒绝。", resumable: false },
   personal_knowledge_not_entitled: { sentence: "你的帐号未获准访问 Agent 绑定的知识库，请检查知识库共享范围。", resumable: false },

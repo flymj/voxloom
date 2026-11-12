@@ -48,7 +48,7 @@ import { ChannelSendError } from "../contracts.ts";
 import type { ChannelConnection, OutboundMessage } from "../../domain.ts";
 import { CredentialStore } from "../../secrets/credential-store.ts";
 import { createMcpMountHost, type McpMountHost } from "../../mcp/mount-host.ts";
-import { shareCapabilitiesOf } from "./share-capabilities.ts";
+import { credentialFreeServers, shareCapabilitiesOf } from "./share-capabilities.ts";
 import { RevisionConflictError, type Registry } from "../../storage/registry.ts";
 import type { WorkspaceManager } from "../../workspaces/workspace-manager.ts";
 import { canFrontConversation } from "../../qca/remote-agent.ts";
@@ -716,7 +716,8 @@ export class WorkbenchAdapter implements ChannelAdapter {
               isCurrent: () => auth.user(request)?.userId === user.userId, action: "consult_revoked", leadOwnerId: shared.ownerAccountId, leadAgentId: shared.agentId, allowed: [...allowed] });
           },
           capabilities: (ownerId, agentId) => shareCapabilitiesOf({ definition: ref => loadTenantAgentDefinition(paths, { ...ref, revision: 0 }),
-            servers: id => mcp().list(id), tools: (id, serverId, signal) => mcp().tools(id, serverId, signal) }, ownerId, agentId),
+            servers: id => mcp().list(id), tools: (id, serverId, signal) => mcp().tools(id, serverId, signal),
+            openServers: id => credentialFreeServers(paths, id) }, ownerId, agentId),
           ledger: () => this.#privateTaskLedger?.() ?? null,
           accountChoices: userId => {
             let store: PersonalControlStore | null = null;
@@ -861,7 +862,7 @@ export class WorkbenchAdapter implements ChannelAdapter {
         const bootstrap = request.method === "GET" && url.pathname === "/api/workbench/v1/session";
         if ((!bootstrap || request.headers.has("x-voxloom-account-id")) && request.headers.get("x-voxloom-account-id") !== user.userId) return jsonResponse(409, { code: "account_changed" });
         const cardPath = url.pathname.match(/^\/api\/workbench\/v1\/agents\/([^/]+)\/card$/u);
-        if (cardPath !== null) return this.#cardRoute(request.method, user.userId, cardPath[1]!);
+        if (cardPath !== null) return await this.#cardRoute(request, auth, user.userId, connectionId, cardPath[1]!);
         const room = await this.#rooms?.handle(request, user, connectionId, () => auth.user(request)?.userId === user.userId);
         if (room != null) return room;
         const shared = await this.#groupSharing.handle(request, user, connectionId, () => auth.user(request)?.userId === user.userId);
@@ -899,10 +900,12 @@ export class WorkbenchAdapter implements ChannelAdapter {
     return await this.#route(request, url, connectionId);
   }
 
-  #cardRoute(method: string, userId: string, encodedRef: string): Response {
+  async #cardRoute(request: Request, auth: AccountHttp, userId: string, connectionId: string, encodedRef: string): Promise<Response> {
     let row = null;
-    try { row = this.#cardDeps === null || method !== "GET" ? null : resolveCardRow(this.#cardDeps, userId, decodeURIComponent(encodedRef)); } catch { row = null; }
+    try { row = this.#cardDeps === null || request.method !== "GET" ? null : resolveCardRow(this.#cardDeps, userId, decodeURIComponent(encodedRef)); } catch { row = null; }
     if (row === null || this.#cardDeps === null) return jsonResponse(404, { code: "not_found", message: "Not found." });
+    // The record is read when it is not cached yet, so a card read before any session read still carries it.
+    await this.#cardDeps.cards.warm([{ ownerAccountId: row.ownerAccountId, agentId: row.agentId }], refs => this.#recordsOf(request, auth, userId, connectionId, refs));
     return jsonResponse(200, { card: this.#cardDeps.cards.full(userId, row) });
   }
 

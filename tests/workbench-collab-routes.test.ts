@@ -216,6 +216,44 @@ test("observed records reach the cards through the owning process, and a gateway
   } finally { await f.close(); }
 });
 
+test("a card read before any session read carries the record, reads it once, and is the same 404 for whoever may not see the Agent", async () => {
+  const f = await boot();
+  try {
+    const asked: Array<Array<{ ownerAccountId: string; agentId: string }>> = [];
+    let broken = false;
+    const record = { windowDays: 30, handled: 6, completed: 5, failed: 1, medianSeconds: 90, lastActiveAt: "2026-11-11T00:00:00.000Z" };
+    f.adapter.setLoopGateway(async input => {
+      if (input.action !== "records") return {};
+      asked.push(input.refs);
+      if (broken) throw new Error("console down");
+      return { records: input.refs.map(ref => ref.agentId === f.sql.agentId ? record : null) };
+    });
+    const sharedRef = `shared:${f.owner.userId}:${encodeURIComponent(f.sql.agentId)}`;
+    const cold = await f.card(sharedRef, f.as.member);
+    expect(cold.body.card).toMatchObject({ recordLine: "近30天被委派 6 次，完成 5（83%），失败 1，中位 2 分钟", record: { handled: 6 } });
+    expect(asked).toEqual([[{ ownerAccountId: f.owner.userId, agentId: f.sql.agentId }]]);
+    await f.card(sharedRef, f.as.other);
+    expect(asked).toHaveLength(1);
+    // An Agent without a record has none, and asking for it is not repeated within the window.
+    expect((await f.card(f.mine.agentId, f.as.member)).body.card.record).toBeUndefined();
+    // A caller who may not see the Agent causes no read of its record.
+    asked.length = 0;
+    expect((await f.card(`shared:${f.owner.userId}:${encodeURIComponent(f.hidden.agentId)}`, f.as.member)).status).toBe(404);
+    expect((await f.card(sharedRef, f.as.outsider)).status).toBe(404);
+    expect(asked).toEqual([]);
+  } finally { await f.close(); }
+});
+
+test("a card is still served, without a record, when the owning process cannot answer", async () => {
+  const f = await boot();
+  try {
+    f.adapter.setLoopGateway(async () => { throw new Error("console down"); });
+    const card = await f.card(f.mine.agentId, f.as.member);
+    expect(card.status).toBe(200);
+    expect(card.body.card.record).toBeUndefined();
+  } finally { await f.close(); }
+});
+
 test("the consent routes belong to the requester alone: validation, one 404 for everything unknown, and the rules of every other mutation", async () => {
   const f = await boot();
   try {

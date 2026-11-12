@@ -152,7 +152,7 @@
   "wb.share.noKnowledge": "这个 Agent 没有知识库",
   "wb.share.readTools": "只读工具",
   "wb.share.readToolsHint": "它可以用自己的只读工具查询数据，使用的是你的帐号凭据；写入和高风险操作不会开放。",
-  "wb.share.noReadTools": "这个 Agent 没有只读工具",
+  "wb.share.noReadTools": "这个 Agent 没有可开放的 MCP 服务（未挂载，或需要凭据但尚未配置）",
   "wb.share.toolCount": "{label}（{count} 个只读工具）",
   "wb.share.toolUnknown": "{label}（只读工具数暂不可知）",
   "wb.share.noGroups": "你还没有加入 Group，请联系管理员在控制台添加成员。",

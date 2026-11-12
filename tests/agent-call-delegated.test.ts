@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { llmGateway } from "@aerie/agent-core";
+import { runActivityCommand } from "../src/channels/workbench/activity.ts";
 import { sharedAgentsOf, sharedChildDelegation } from "../src/channels/workbench/group-sharing.ts";
 import { personalAgentView } from "../src/accounts/personal-tools/agents.ts";
 import { AgentCallCoordinator } from "../src/accounts/personal-tools/agent-calls.ts";
@@ -333,6 +334,7 @@ test("a delegated surface with an unknown conversation id gets no agent_call", a
   const lead = await f.startLead("shared", { conversationId: "something:else" });
   await f.until(LEAD_OWNER, lead.request.requestId, v => v.status === "completed");
   expect(toolNames(f, "LEAD").some(n => flat(n).startsWith("agentcall"))).toBe(false);
+  expect(JSON.stringify(f.requests.get("LEAD")![0]!.messages)).not.toContain("agent_call 限额");
 }, 60_000);
 
 test("a child can itself lead under the same requester, and a call back to an ancestor is refused as a cycle", async () => {
@@ -473,3 +475,58 @@ test("delegatedCallableAgents: the surface's directory only, minus the lead and 
   expect(delegatedCallableAgents(deps, PEER_OWNER, { kind: "room", roomId: ROOM }, lead)).toEqual([]);
   expect(delegatedCallableAgents(deps, PEER_OWNER, { kind: "shared" }, lead)).toEqual([]);
 });
+
+const OTHER = "55555555-5555-4555-8555-555555555555";
+function activityOf(f: F, accountId: string, conversationId: string) {
+  const named = (ref: { ownerAccountId: string; agentId: string }) => { const n = NAMES.find(x => f.agents[x].agentId === ref.agentId); return n === undefined ? null : { name: n, ownerDisplayName: "Owner", enabled: true, kind: "local" } as never; };
+  return runActivityCommand({ service: f.service, catalog: { get: named }, rooms: { isMember: (room, user) => room === ROOM && user === REQUESTER }, sharing: { available: () => true } },
+    { action: "activity", accountId, connectionId: "c", conversationId }) as Promise<{ calls: Array<{ callId: string; taskId: string; targetName: string; result?: string; brief: string }> }>;
+}
+
+test("activity of a group-shared lead's calls reaches the requester, not the lead's owner, and not a requester who did not ask", async () => {
+  const f = await fixture();
+  f.scripts.LEAD = [{ tool: "call", args: { target: f.target("SHARED"), message: "shared work" } }];
+  f.finals.SHARED = "SHARED-RESULT";
+  const lead = await f.startLead("shared");
+  const leadId = lead.request.requestId;
+  await f.until(LEAD_OWNER, leadId, v => v.status === "completed");
+  const conversation = `shared:${REQUESTER}:${LEAD_OWNER}:${f.agents.LEAD.agentId}`;
+  const mine = await activityOf(f, REQUESTER, conversation);
+  expect(mine.calls).toHaveLength(1);
+  expect(mine.calls[0]).toMatchObject({ callId: f.calls(leadId)[0]!.callId, taskId: leadId, targetName: "SHARED", brief: "shared work", result: "SHARED-RESULT" });
+  // The lead's owner learns nothing of the requester's calls, asking for the requester's conversation or their own.
+  await expect(activityOf(f, LEAD_OWNER, conversation)).rejects.toMatchObject({ status: 404 });
+  expect((await activityOf(f, LEAD_OWNER, `agent:${f.agents.LEAD.agentId}`)).calls).toEqual([]);
+  // Another requester of the same Agent sees none of it, even with a call row of their own that names the first requester's task as its parent.
+  const store = f.side.collaboration();
+  expect((await activityOf(f, OTHER, `shared:${OTHER}:${LEAD_OWNER}:${f.agents.LEAD.agentId}`)).calls).toEqual([]);
+  const forged = store.createCall({ userId: OTHER, parentRequestId: leadId, parentToolCallId: "forged", callerOwnerAccountId: LEAD_OWNER, callerAgentId: f.agents.LEAD.agentId,
+    target: { ownerAccountId: PEER_OWNER, agentId: f.agents.SHARED.agentId }, chainId: "forged", depth: 1, path: [f.agents.LEAD.agentId], deadlineAt: null, now: Date.now() }).record;
+  expect((await activityOf(f, OTHER, `shared:${OTHER}:${LEAD_OWNER}:${f.agents.LEAD.agentId}`)).calls.map(c => c.callId)).not.toContain(forged.callId);
+  expect((await activityOf(f, REQUESTER, conversation)).calls.map(c => c.callId)).not.toContain(forged.callId);
+  // Nobody else may cancel it.
+  expect(await f.service.cancelConversationCall(LEAD_OWNER, mine.calls[0]!.callId, () => true)).toBeNull();
+}, 60_000);
+
+test("activity of a room lead's calls reaches the member who asked, and no other member or the lead's owner", async () => {
+  const f = await fixture();
+  f.scripts.LEAD = [{ tool: "call", args: { target: f.target("SHARED"), message: "room work" } }];
+  const lead = await f.startLead("room");
+  const leadId = lead.request.requestId;
+  await f.until(LEAD_OWNER, leadId, v => v.status === "completed");
+  const room = `room:${ROOM}`;
+  expect((await activityOf(f, REQUESTER, room)).calls.map(c => c.taskId)).toEqual([leadId]);
+  expect((await activityOf(f, LEAD_OWNER, room).catch(() => ({ calls: [] }))).calls).toEqual([]);
+  f.state.roomHumans.add(OTHER);
+  const other = await runActivityCommand({ service: f.service, catalog: { get: () => null }, rooms: { isMember: () => true }, sharing: { available: () => true } },
+    { action: "activity", accountId: OTHER, connectionId: "c", conversationId: room }) as { calls: unknown[] };
+  expect(other.calls).toEqual([]);
+}, 60_000);
+
+test("a delegated lead is told the effective agent_call budget", async () => {
+  const f = await fixture();
+  f.state.limits = { maxChildrenPerTask: 4, maxDepth: 3 };
+  const lead = await f.startLead("shared");
+  await f.until(LEAD_OWNER, lead.request.requestId, v => v.status === "completed");
+  expect(JSON.stringify(f.requests.get("LEAD")![0]!.messages)).toContain("agent_call 限额：每个任务最多 4 次子调用，调用深度最多 3 层");
+}, 60_000);

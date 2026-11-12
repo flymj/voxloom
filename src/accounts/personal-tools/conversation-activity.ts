@@ -11,14 +11,14 @@ const SCAN = 200;
  */
 export function topLevelConversationCalls(
   store: Pick<PersonalCollaborationStore, "recentTopLevelCalls" | "listMessages">, userId: string,
-  readSource: (requestId: string) => TaskSource | null, belongs: (source: TaskSource) => boolean, limit: number,
+  readSource: (requestId: string, call: AgentCallRecord) => TaskSource | null, belongs: (source: TaskSource) => boolean, limit: number,
 ): ActivityItem[] {
   const verdicts = new Map<string, boolean>(), found: ActivityItem[] = [];
   for (const call of store.recentTopLevelCalls(userId, SCAN)) {
     let ok = verdicts.get(call.parentRequestId);
     if (ok === undefined) {
       let source: TaskSource | null = null;
-      try { source = readSource(call.parentRequestId); } catch { source = null; }
+      try { source = readSource(call.parentRequestId, call); } catch { source = null; }
       ok = source !== null && belongs(source);
       verdicts.set(call.parentRequestId, ok);
     }

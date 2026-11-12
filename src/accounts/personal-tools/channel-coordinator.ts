@@ -1338,12 +1338,17 @@ export class ChannelTaskCoordinator {
     }
     let requestId: string;
     let session: SessionView;
+    // The run begins inside the admission, before the intake below can name its task: a run that needs the intake waits on this.
+    const plannedId = queued?.admittedRequestId ?? intake.loopOrigin?.requestId ?? randomUUID();
+    const linked = Promise.withResolvers<void>();
+    this.#linking.set(plannedId, linked.promise);
+    const released = () => { this.#linking.delete(plannedId); linked.resolve(); };
     try {
       session = this.#sessionFor(authority, intake);
       this.#p.ledger.noteIntakeScope(intake.intakeId, session.scopeKey);
       const publicConversation = await collectPublicConversation({ ledger: this.#p.ledger, intake, scopeKey: session.scopeKey, tasks: this.#p.tasks });
       const admissionInput: Parameters<PersonalToolsService["admitChannelTask"]>[1] & { requestId?: string } = {
-        ...(queued?.admittedRequestId ? { requestId: queued.admittedRequestId } : {}),
+        requestId: plannedId,
         source: { provider: intake.scheduleOrigin ? "routine" : intake.provider, connectionScope: intake.connectionScope, conversationId: intake.conversationId, messageId: intake.messageId },
         agent: { ownerAccountId: intake.agentOwnerId, agentId: intake.agentId, revision: intake.agentRevision },
         resultDelivery: intake.resultRobot !== null ? "selected" : intake.resultRobotNote === "robot_ambiguous" ? "ambiguous" : intake.resultRobotNote === "robot_unknown" ? "unknown" : "none",
@@ -1363,13 +1368,14 @@ export class ChannelTaskCoordinator {
       requestId = view.request.requestId;
       if (queued && requestId !== queued.admittedRequestId) throw new Error("followup_admission_identity_changed");
     } catch (error) {
+      released();
       if (queued) return; // Admission may have committed: recover the same persisted request ID, never a fresh task.
       const code = error instanceof PersonalControlError ? error.code : null;
       // An Agent that coordinates several teams cannot be started without a choice, and chat has no way to make it.
       return this.#reject(intake, code === "INVALID_INPUT" ? "input_invalid" : code === "team_selection_required" ? "team_selection_required"
         : code === "team_unavailable" ? "team_unavailable" : "service_unavailable");
     }
-    this.#p.ledger.settleIntake(this.#owner, intake.intakeId, { outcome: "task", userId, requestId });
+    try { this.#p.ledger.settleIntake(this.#owner, intake.intakeId, { outcome: "task", userId, requestId }); } finally { released(); }
     this.#step(userId, requestId, "channel.ingress", `${channelLabel(intake.provider)}消息已转为任务`,
       { provider: intake.provider, conversation_kind: intake.conversationKind, subject_kind: intake.sender.subjectKind });
     if (claimedBack) this.#step(userId, requestId, "channel.binding_claimed", intake.parkReason?.startsWith("unconnected:") === true ? "工作帐号已连接，等待中的请求已继续" : "钉钉身份完成绑定，等待中的请求已继续", { subject_kind: intake.sender.subjectKind });
@@ -2073,6 +2079,14 @@ export class ChannelTaskCoordinator {
   }
 
   // ---- D. explicit publication (the initiator's own Console decision) ----
+  #linking = new Map<string, Promise<void>>();
+  /** Settles once the intake of a task being admitted has been settled with that task's id; bounded, so a run never waits on a stuck admission. */
+  whenLinked(requestId: string): Promise<void> {
+    const pending = this.#linking.get(requestId);
+    if (pending === undefined) return Promise.resolve();
+    return new Promise<void>(resolve => { const timer = setTimeout(resolve, 5_000); void pending.then(() => { clearTimeout(timer); resolve(); }); });
+  }
+
   /** Persist the visibility fence before a protected MCP result can reach the model. */
   protectKnowledge(userId: string, requestId: string, scope?: { groupAuthorized: true }): void {
     const intake = this.#ownIntake(userId, requestId);

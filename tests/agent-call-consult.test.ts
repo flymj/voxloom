@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { llmGateway } from "@aerie/agent-core";
+import { runActivityCommand } from "../src/channels/workbench/activity.ts";
 import { sharedAgentsOf, sharedChildDelegation } from "../src/channels/workbench/group-sharing.ts";
 import { personalAgentView } from "../src/accounts/personal-tools/agents.ts";
 import { AgentCallCoordinator } from "../src/accounts/personal-tools/agent-calls.ts";
@@ -386,4 +387,31 @@ test("the self-context section of a consulted Agent says it is read-only and ans
   const afterSelf = self.slice(self.indexOf("关于你自己\n"));
   expect(afterSelf.slice(0, afterSelf.indexOf("在用户同意下转来的问题") + 20)).not.toContain("本轮插件");
   expect(afterSelf).toContain("在用户同意下转来的问题");
+}, 60_000);
+
+test("a consulted own Agent shows in the requester's shared conversation flagged own, and the requester can cancel it", async () => {
+  const f = await fixture();
+  f.state.consented.add("OWN");
+  f.scripts.LEAD = [{ tool: "call", args: { target: f.target("OWN"), message: "What do my notes say?" } }];
+  f.hold.OWN = "block";
+  const lead = await f.startLead("shared");
+  const leadId = lead.request.requestId;
+  let record = f.calls(leadId)[0];
+  for (let i = 0; i < 400 && (record === undefined || record.state !== "running"); i += 1) { await Bun.sleep(25); record = f.calls(leadId)[0]; }
+  expect(record?.state).toBe("running");
+  const conversation = `shared:${REQUESTER}:${LEAD_OWNER}:${f.agents.LEAD.agentId}`;
+  const deps = { service: f.service, catalog: { get: (ref: { ownerAccountId: string; agentId: string }) => ({ name: ref.agentId === f.agents.OWN.agentId ? "OWN" : "Agent", ownerDisplayName: "Owner", enabled: true, kind: "local" }) as never },
+    rooms: { isMember: () => false }, sharing: { available: () => true } };
+  const command = (accountId: string, action: "activity" | "activity_cancel" = "activity") => ({ action, accountId, connectionId: "c", conversationId: conversation, callId: record!.callId });
+  const listed = (await runActivityCommand(deps, command(REQUESTER)) as { calls: Array<Record<string, unknown>> }).calls;
+  expect(listed).toHaveLength(1);
+  expect(listed[0]).toMatchObject({ callId: record!.callId, taskId: leadId, own: true, canCancel: true, targetName: "OWN", brief: "What do my notes say?" });
+  await expect(runActivityCommand(deps, command(LEAD_OWNER))).rejects.toMatchObject({ status: 404 });
+  await expect(runActivityCommand(deps, command(LEAD_OWNER, "activity_cancel"))).rejects.toMatchObject({ status: 404 });
+  const cancelled = await runActivityCommand(deps, command(REQUESTER, "activity_cancel")) as { call: { state: string; own?: boolean } };
+  expect(cancelled.call.own).toBe(true);
+  await f.until(REQUESTER, record!.childRequestId!, v => v.status === "cancelled");
+  for (let i = 0; i < 400 && f.calls(leadId)[0]!.state !== "cancelled"; i += 1) await Bun.sleep(25);
+  expect(f.calls(leadId)[0]!.state).toBe("cancelled");
+  f.released.add("OWN"); f.released.add("LEAD");
 }, 60_000);

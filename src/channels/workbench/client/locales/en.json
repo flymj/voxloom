@@ -152,7 +152,7 @@
   "wb.share.noKnowledge": "This Agent has no knowledge bases",
   "wb.share.readTools": "Read-only tools",
   "wb.share.readToolsHint": "It may use its own read-only tools to look up data with your account credentials; writes and high-risk actions are never opened.",
-  "wb.share.noReadTools": "This Agent has no read-only tools",
+  "wb.share.noReadTools": "This Agent has no MCP server that is ready to lend",
   "wb.share.toolCount": "{label} ({count} read-only tools)",
   "wb.share.toolUnknown": "{label} (read-only tool count unavailable)",
   "wb.share.noGroups": "You are not in a group yet. Ask an administrator to add you in the Console.",

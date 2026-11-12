@@ -81,7 +81,7 @@ import { AGENT_CALL_LIMITS, DEFAULT_AGENT_CALL_LIMITS } from "./agent-call-limit
 import { isTerminalCallState } from "./agent-call-protocol.ts";
 import { checkTeam as checkTeamFacts, type TeamCheckResult } from "./team-check.ts";
 import { resolveAdmissionTeam, type TeamAdmissionDeps } from "./team-admission.ts";
-import { buildPersonalAgentRun, loadTenantAgentDefinition, renderTeamInstruction, resolveDispatchModel, type PersonalAgentLoader, type PersonalTeamContext, type ResultDeliveryHint } from "./agent-run.ts";
+import { buildPersonalAgentRun, callLimitsInstruction, loadTenantAgentDefinition, renderTeamInstruction, resolveDispatchModel, type PersonalAgentLoader, type PersonalTeamContext, type ResultDeliveryHint } from "./agent-run.ts";
 import { PersonalControlError, PersonalControlStore, type PersonalRunScope } from "./control-store.ts";
 import { catalogAction, fail, guarded, shareLevelOfAction } from "./control-validation.ts";
 import { preparePersonalAction } from "./actions.ts";
@@ -461,6 +461,8 @@ export interface ChannelPublisherPort {
   /** Persist visibility restrictions before protected content can enter the model context. */
   /** `groupAuthorized`: the access is only to knowledge bases the group's installation binds; the publisher honors it for group conversations only. */
   protectKnowledge?(userId: string, requestId: string, scope?: { groupAuthorized: true }): void;
+  /** Settles once the channel intake of a task that is being admitted names that task, which is what {@link protectKnowledge} looks the fence up by. */
+  whenLinked?(requestId: string): Promise<void>;
   publishState(userId: string, requestId: string): { conversationKind: "direct" | "group"; tainted: boolean; targets: PersonalPublishStateView["targets"] } | null;
   publish(userId: string, requestId: string, input: { target: "conversation" | "robot"; text: string }): unknown;
 }
@@ -2838,6 +2840,13 @@ export class PersonalToolsService implements PersonalHttpService {
         try { deepLink = this.#collaborationLink?.(request.requestId) ?? null; } catch { /* the link is optional */ }
         teamContext = { snapshot, role: roleOf(snapshot, request.agent), self: { ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId }, ...(limits === undefined ? {} : { limits }), deepLink };
       }
+      // A run with agent_call and no team is told the budget the way a team run is, from the same limits the calls are checked against.
+      let callLimitsLine: string | null = null;
+      if (snapshot === null && this.#agentCallsFor(tracked) && !this.#consulted(tracked)) {
+        let limits: PersonalTeamContext["limits"];
+        try { limits = this.#callLimits(); } catch { /* defaults apply */ }
+        callLimitsLine = callLimitsInstruction(limits);
+      }
       const built = buildPersonalAgentRun({ paths: execution.paths, requestId: request.requestId, correlationId,
         agent: request.agent, message, source: request.source, ...(resultDelivery === undefined ? {} : { resultDelivery }), adminWorkspace: this.#inProcess !== null,
         // gateOpen was true at this dispatch (the early return above), so a real executor-mode start is executor-verified.
@@ -2859,7 +2868,7 @@ export class PersonalToolsService implements PersonalHttpService {
       if (!twinSnapshot && requestedTwinKbs.length > 0 && twinKbs.length !== requestedTwinKbs.length) throw new Error("twin_knowledge_unavailable");
       // A delegated run has no knowledge and no MCP unless the owner's share opts in; then it gets the Agent's own, nothing of the requester's.
       const granted = delegation === null ? NO_SHARE_CHOICES : this.#shareChoicesOf(request, delegation);
-      input = { ...built.input, ...(images?.length ? { attachments: images } : {}), ...(options?.files?.length ? { files: options.files } : {}), ...(delegation === null && request.source.provider !== "digital_twin" ? {} : { knowloomKbs: request.source.provider === "digital_twin" ? twinKbs : granted.knowledge ? agentKbs : [], mcpServers: request.source.provider !== "digital_twin" && granted.readTools ? built.input.mcpServers ?? [] : [] }) }; tracked.maxWallSeconds = built.maxWallSeconds;
+      input = { ...built.input, ...(callLimitsLine === null ? {} : { instructions: [...built.input.instructions, callLimitsLine] }), ...(images?.length ? { attachments: images } : {}), ...(options?.files?.length ? { files: options.files } : {}), ...(delegation === null && request.source.provider !== "digital_twin" ? {} : { knowloomKbs: request.source.provider === "digital_twin" ? twinKbs : granted.knowledge ? agentKbs : [], mcpServers: request.source.provider !== "digital_twin" && granted.readTools ? built.input.mcpServers ?? [] : [] }) }; tracked.maxWallSeconds = built.maxWallSeconds;
       // One decision per run: the operator setting read now, then (DingTalk) the coordinator's authenticated installation.
       const inheritedIngress = request.source.ingressContext === undefined ? null : installationRunContextSchema.parse(request.source.ingressContext);
       let ingressPolicy = inheritedIngress?.policy ?? normalizeRunPolicy(undefined);
@@ -3583,12 +3592,16 @@ export class PersonalToolsService implements PersonalHttpService {
       const basicWeb = input.webAccessEnabled === true && host?.supportsWebAccess === true;
       if (!this.#rehearsal && (ownIds.length > 0 || basicWeb || shared !== null)) {
         if (!host) throw new Error("personal_mcp_unavailable");
+        let stage: "visibility" | "mount" = "visibility";
         try {
           // Public web lookups and the group's shared reads do not mark the conversation as containing private MCP data; the member's own servers do.
           if (ownIds.length > 0 && (request.source.provider === "dingtalk" || request.source.schedule !== undefined || request.source.provider === "workbench")) {
             if (!this.#channelPublisher?.protectKnowledge) throw new Error("personal_mcp_unavailable");
+            // The run starts while the channel is still recording which task the message became; the fence is written against that record.
+            await this.#channelPublisher.whenLinked?.(tracked.requestId);
             this.#channelPublisher.protectKnowledge(principalAccountId(tracked.authority), tracked.requestId);
           }
+          stage = "mount";
           const requesterSubject = requesterDetail(tracked.authority.requester).subject_id ?? requesterAccountId(tracked.authority) ?? undefined;
           const lease = await host.prepare({ runRef: tracked.requestId, correlationId: tracked.correlationId,
             principalAccountId: principalAccountId(tracked.authority), requesterSubjectId: requesterSubject,
@@ -3614,7 +3627,13 @@ export class PersonalToolsService implements PersonalHttpService {
           if (shared !== null && lease?.skippedShared !== undefined && lease.skippedShared.length > 0) {
             this.#note(tracked, "mcp.shared_skipped", "同名的共享服务未挂载，使用你本人的服务", { servers: lease.skippedShared }, "info");
           }
-        } catch { throw new Error("personal_mcp_unavailable"); }
+        } catch (error) {
+          // Only the stage and the error's class and code leave this block: messages can carry paths, URLs or credentials.
+          const reason = stage === "visibility" ? "personal_mcp_visibility_unavailable" : "personal_mcp_mount_failed";
+          const code = (error as { code?: unknown } | null)?.code;
+          this.#note(tracked, "mcp.mount_failed", "MCP 服务挂载失败", { reason, error: error instanceof Error ? error.name.slice(0, 64) : "unknown", ...(typeof code === "string" && /^[A-Za-z0-9_.-]{1,64}$/u.test(code) ? { code } : {}) }, "error");
+          throw new Error(reason);
+        }
         if (tracked.retired || this.#revoked(tracked)) { await this.#closeScoped(tracked); return null; }
         if (tracked.mcp) this.#note(tracked, "mcp.attached", "已接入本次任务获准的 MCP 服务", { count: tracked.mcp.grant.servers.length, write_enabled: tracked.mcp.grant.servers.some(server => !server.readOnly),
           ...(shared === null ? {} : { shared_servers: tracked.mcp.grant.servers.filter(server => server.identity === "shared").map(server => server.serverId) }) });
@@ -4636,7 +4655,19 @@ export class PersonalToolsService implements PersonalHttpService {
    */
   conversationCalls(userId: string, belongs: (source: TaskSource) => boolean, limit: number): ActivityItem[] {
     if (this.#agentCalls === null || !this.#isUserEnabled(userId)) return [];
-    return topLevelConversationCalls(this.#store.collaboration(), userId, requestId => this.#store.readRequest(userId, requestId).source, belongs, limit);
+    return topLevelConversationCalls(this.#store.collaboration(), userId, (requestId, call) => this.#parentSource(userId, requestId, call.callerOwnerAccountId), belongs, limit);
+  }
+  /**
+   * Where a call's parent task came from. A delegated lead (group-shared Agent, room) lives in its owner's account while the call record
+   * belongs to the requester, so the owner's row counts only when it names this user as the account that asked.
+   */
+  #parentSource(userId: string, requestId: string, leadOwner: string): TaskSource {
+    try { return this.#store.readRequest(userId, requestId).source; } catch (error) {
+      if (leadOwner === userId) throw error;
+      const asked = this.#store.readRequester(leadOwner, requestId);
+      if (asked?.kind !== "account" || asked.account_id !== userId) throw error;
+      return this.#store.readRequest(leadOwner, requestId).source;
+    }
   }
   /** Cancels one of the user's own calls when its parent task came from a conversation `belongs` accepts; null otherwise. */
   async cancelConversationCall(userId: string, callId: string, belongs: (source: TaskSource) => boolean): Promise<ActivityItem | null> {

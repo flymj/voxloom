@@ -440,6 +440,28 @@ If the local API becomes unavailable, the console keeps the last successful
 read-only state, marks it stale, disables mutations, and retries with bounded
 backoff. It never falls back to editing SQLite or credential files directly.
 
+## Moving or copying the data directory
+
+A data directory is bound to the absolute path it was created at, so it cannot
+simply be copied or restored to another path. Two things are known to break
+when a copy runs at a different path:
+
+- Each coding journal (`coding.sqlite3`) derives its state namespace from the
+  path of its own database and records it as `state_namespace_id` in
+  `journal_metadata`. A journal whose recorded namespace no longer matches its
+  location is not accepted.
+- Steering snapshots (`steering_resource_snapshots` and the matching source
+  cache rows in the same databases) store the absolute `root` they were
+  published from. At the new path a run that loads such a snapshot fails with
+  `skill_scope_invalid`, which the user sees as `executor_run_failed`.
+
+Restore a backup to the path it was taken from (or mount it there) and stop
+every VoxLoom process first. A copy at another path is only suitable for
+throwaway inspection: the personal control directory `control/` must also be
+mode 0700 and owned by the process user, and the first start reports the path,
+the required and the actual mode if it is not. There is no supported procedure
+for repairing the namespace or snapshot rows in place.
+
 ## Acceptance boundary
 
 The local console tests prove loopback serving, token and Origin enforcement,

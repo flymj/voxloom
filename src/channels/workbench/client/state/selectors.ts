@@ -8,6 +8,7 @@ import type {
   WorkbenchSessionTeam,
   WorkbenchSessionTeamMember,
 } from "../transport/types.ts";
+import { markdownToPlain } from "./plain-text.ts";
 
 const WEEKDAY_KEYS: readonly LocaleKey[] = [
   "wb.time.sun", "wb.time.mon", "wb.time.tue", "wb.time.wed", "wb.time.thu", "wb.time.fri", "wb.time.sat",
@@ -58,12 +59,13 @@ export function byRecent(left: SessionAgent, right: SessionAgent): number {
 
 export function snippetOf(lastMessage: RailLastMessage | null, busy: boolean): string {
   if (busy) return t("wb.rail.thinking");
-  return lastMessage && lastMessage.text ? lastMessage.text : t("wb.rail.noMessages");
+  return (lastMessage && lastMessage.text ? markdownToPlain(lastMessage.text) : "") || t("wb.rail.noMessages");
 }
 
 export function roomSnippet(room: SessionRoom): string {
   const last = room.lastMessage;
-  if (last && last.text) return (last.direction === "inbound" ? t("wb.rail.mine") : "") + last.text;
+  const plain = last && last.text ? markdownToPlain(last.text) : "";
+  if (last && plain) return (last.direction === "inbound" ? t("wb.rail.mine") : "") + plain;
   return t("wb.rail.roomSub", { count: (room.members || []).length, owner: room.ownerDisplayName || "" });
 }
 
