@@ -117,6 +117,18 @@ describe("foldEvent", () => {
     expect(changed.messages[1]!.text).toBe("edited");
   });
 
+  test("a notice the host stores comes back in every snapshot and stays one row, the same object, beside a client notice", () => {
+    const stored = { messageId: "notice:chain", direction: "assistant" as const, actorId: "system", actorDisplayName: "系统", text: "本轮 Agent 对话已达到接话次数上限。", messageType: "notice", occurredAt: 3 };
+    const local = { messageId: "local:1", direction: "assistant" as const, actorId: "", actorDisplayName: "", text: "failed", messageType: "notice", occurredAt: 4 };
+    const first = applySnapshot(base, [msg("m1", "inbound"), stored]);
+    const withLocal = { ...first, messages: [...first.messages, local] };
+    const again = applySnapshot(withLocal, [msg("m1", "inbound"), { ...stored }]);
+    expect(again).toBe(withLocal);
+    let latest = again;
+    for (let round = 0; round < 3; round += 1) latest = applySnapshot(latest, [msg("m1", "inbound"), { ...stored }]);
+    expect(latest.messages.filter((m) => m.messageType === "notice").map((m) => m.messageId)).toEqual(["notice:chain", "local:1"]);
+  });
+
   test("sequences of the private-task stream: question, waiting state, final answer, done", () => {
     let c = fold(base, { type: "inbound", inboxId: "i", senderId: "local-operator", senderDisplayName: "我", text: "go" });
     c = fold(c, { type: "status", phase: "task", requestId: "r1", state: "waiting_for_input", since: 1, step: "" });

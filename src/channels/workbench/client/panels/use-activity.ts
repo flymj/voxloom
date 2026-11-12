@@ -75,6 +75,8 @@ export function useActivity(conversationId: string | null, taskKey: string, work
       if (validCall(result?.call)) {
         const call = result.call;
         setCalls((current) => mergeCall(current, call));
+        // The server answered but the call is still open: the stop did not take, and a silent button would look broken.
+        if (call.canCancel) reportError(context, new Error(t("wb.activity.cancelFailed")));
       }
     } catch (error) {
       if (mine === epoch.current && !isAbortError(error)) reportError(context, error instanceof WorkbenchApiError ? error : new Error(t("wb.activity.cancelFailed")));

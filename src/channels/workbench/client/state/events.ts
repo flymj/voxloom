@@ -72,13 +72,17 @@ function sameMessage(a: WorkbenchStoredMessage, b: WorkbenchStoredMessage): bool
     && a.text === b.text && a.messageType === b.messageType && a.occurredAt === b.occurredAt && sameJson(a.card, b.card);
 }
 
-/** The stored history, keeping the objects of rows that did not change and the client's own notices after them. */
+/**
+ * The stored history, keeping the objects of rows that did not change and the client's own notices after them. A notice the host
+ * stores (a room's chain notice) arrives in every snapshot, so only held notices the snapshot does not carry are the client's own.
+ */
 function mergeMessages(held: readonly WorkbenchStoredMessage[], incoming: readonly WorkbenchStoredMessage[]): WorkbenchStoredMessage[] {
-  const heldById = new Map(held.filter((message) => !isNotice(message)).map((message) => [message.messageId, message]));
+  const incomingIds = new Set(incoming.map((message) => message.messageId));
+  const heldById = new Map(held.filter((message) => !isNotice(message) || incomingIds.has(message.messageId)).map((message) => [message.messageId, message]));
   const merged = [...incoming.map((message) => {
     const before = heldById.get(message.messageId);
     return before !== undefined && sameMessage(before, message) ? before : message;
-  }), ...held.filter(isNotice)];
+  }), ...held.filter((message) => isNotice(message) && !incomingIds.has(message.messageId))];
   return merged.length === held.length && merged.every((message, index) => message === held[index]) ? held as WorkbenchStoredMessage[] : merged;
 }
 

@@ -95,6 +95,12 @@ export function HeaderActions({ loops, loopsOpen, onToggleLoops, activity, activ
   }
   const { inline } = useActionFit(slot, actions.map((action) => action.key));
   const hidden = actions.slice(inline);
+  // A panel toggled from the menu has no dialog to take the focus; the menu button does, so the keyboard keeps its place.
+  const fromMenu = (action: StageAction): MenuEntry => {
+    const entry = menuEntry(action);
+    if (entry.kind !== "item" || action.expanded === undefined) return entry;
+    return { ...entry, onSelect: () => { action.onSelect(); queueMicrotask(() => { if (!document.activeElement || document.activeElement === document.body) slot.current?.querySelector<HTMLElement>(`[${MORE_ATTRIBUTE}]`)?.focus(); }); } };
+  };
   const close = () => {
     const key = dialog === "room" ? "members" : "share";
     setDialog(null);
@@ -112,7 +118,7 @@ export function HeaderActions({ loops, loopsOpen, onToggleLoops, activity, activ
           <PopoverMenu
             label={t("wb.head.more")}
             align="end"
-            entries={hidden.map(menuEntry)}
+            entries={hidden.map(fromMenu)}
             trigger={<Ellipsis size={18} aria-hidden="true" />}
             triggerAttributes={{ [MORE_ATTRIBUTE]: "" }}
             triggerClassName="flex size-8 shrink-0 items-center justify-center rounded-lg text-ink-secondary outline-none hover:bg-raised hover:text-ink focus-visible:ring-2 focus-visible:ring-focus/70 aria-expanded:bg-raised"

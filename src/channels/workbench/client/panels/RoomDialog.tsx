@@ -171,7 +171,7 @@ export function RoomDialog({ options, room, me, onSave, onDefault, onClose }: Ro
               <option value="">{t("wb.room.defaultNone")}</option>
               {candidates.map((member) => <option key={member.id} value={member.id}>{member.displayName}</option>)}
             </select>
-            <Hint>{t("wb.room.defaultHint")}</Hint>
+            <Hint>{t("wb.room.defaultHint")}{room.canManage ? ` ${t("wb.room.defaultNow")}` : ""}</Hint>
           </Section>
         )}
         <Hint tone="danger" live>{error}</Hint>

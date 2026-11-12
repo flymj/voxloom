@@ -132,4 +132,22 @@ describe("notice rows", () => {
     expect(retried).toEqual(["n1"]);
     act(() => root.unmount());
   });
+
+  test("a notice the host stores (a room's chain cap) is calm information, not an error with a retry", () => {
+    app.dom();
+    const state: ConversationState = {
+      messages: [{ messageId: "notice:chain", direction: "assistant", actorId: "system", actorDisplayName: "系统", text: "本轮 Agent 对话已达到接话次数上限。", messageType: "notice", occurredAt: 1 } as never],
+      stream: null, busy: null, task: null, submitting: false, approving: {}, localSeq: 0, taskMode: "conversation", installationRevision: null, workspace: WORKSPACE, loaded: true,
+    };
+    const host = app.dom().document.createElement("div");
+    app.dom().document.body.append(host);
+    const root = createRoot(host as unknown as HTMLElement);
+    act(() => root.render(<Transcript conversationId="agent:a" conversation={state} agent={directAgent("a", "甲")} user={null} empty={null} onDecide={() => {}} onRetry={() => {}} />));
+    const row = host.querySelector("[data-row=notice]") as HElement;
+    expect(row.dataset["tone"]).toBe("info");
+    expect(row.textContent).toContain("接话次数上限");
+    expect(row.querySelector("button")).toBeNull();
+    expect(row.querySelector('[role="alert"]')).toBeNull();
+    act(() => root.unmount());
+  });
 });

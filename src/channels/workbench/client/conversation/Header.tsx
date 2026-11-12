@@ -50,7 +50,7 @@ export function Header({ actions }: { actions?: React.ReactNode }) {
         <Menu size={18} aria-hidden="true" />
       </button>
       {agent ? (
-        <button type="button" data-header-card="" aria-label={cardLabel} onClick={openCard} className="shrink-0 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-focus/70">
+        <button type="button" data-header-card="" tabIndex={-1} aria-hidden="true" onClick={openCard} className="shrink-0 rounded-full outline-none focus-visible:ring-2 focus-visible:ring-focus/70">
           <ConversationAvatar kind={team ? "team" : agent.isRoom ? "room" : "agent"} id={team ? team.teamId : agent.agentId} name={team ? team.name : agent.displayName} busy={busy} size={28} />
         </button>
       ) : (

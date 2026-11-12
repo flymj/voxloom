@@ -14,10 +14,10 @@ export function MentionChips({ rows, disabled, onPick }: { rows: readonly Mentio
           disabled={disabled}
           title={row.caption || undefined}
           onClick={() => onPick(row.name)}
-          className="ui-chip max-w-64 cursor-pointer truncate bg-raised text-ink-secondary outline-none hover:bg-raised-hover hover:text-ink focus-visible:ring-2 focus-visible:ring-focus/70 disabled:cursor-default disabled:opacity-50"
+          className="ui-chip max-w-64 cursor-pointer bg-raised text-ink-secondary outline-none hover:bg-raised-hover hover:text-ink focus-visible:ring-2 focus-visible:ring-focus/70 disabled:cursor-default disabled:opacity-50"
         >
-          @{row.name}
-          {row.caption ? <span data-chip-caption="" className="ms-1 text-ink-tertiary">{row.caption}</span> : null}
+          <span className="max-w-36 shrink-0 truncate">@{row.name}</span>
+          {row.caption ? <span data-chip-caption="" className="min-w-0 truncate text-ink-tertiary max-[520px]:hidden">{row.caption}</span> : null}
         </button>
       ))}
     </div>

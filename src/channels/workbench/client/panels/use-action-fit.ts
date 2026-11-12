@@ -16,13 +16,20 @@ export interface ActionFit {
 export function useActionFit(slot: RefObject<HTMLElement | null>, keys: readonly string[]): ActionFit {
   const widths = useRef(new Map<string, number>());
   const [fitted, setFitted] = useState(keys.length);
+  const [, learned] = useState(0);
   const measure = useCallback(() => {
     const element = slot.current;
     if (!element) return;
+    let added = false;
     for (const button of element.querySelectorAll<HTMLElement>("[data-action-key]")) {
       const width = button.getBoundingClientRect().width;
-      if (width > 0) widths.current.set(button.dataset["actionKey"]!, width);
+      if (width <= 0) continue;
+      if (!widths.current.has(button.dataset["actionKey"]!)) added = true;
+      widths.current.set(button.dataset["actionKey"]!, width);
     }
+    // The count rendered below depends on which widths are known, so a newly learned width needs a render even when `fitted` stays as it was
+    // (an action that arrives after the first fit is shown unmeasured, and would otherwise stay in the header beside the ones that fit).
+    if (added) learned((count) => count + 1);
     const available = element.clientWidth;
     if (!available) return setFitted(keys.length);
     const known = keys.map((key) => widths.current.get(key));

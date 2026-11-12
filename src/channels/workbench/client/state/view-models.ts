@@ -33,6 +33,8 @@ export interface NoticeRowModel {
   messageId: string;
   text: string;
   retryText: string;
+  /** The client's own notice (a failed send); a notice the host stores, such as a room's chain cap, is information and not a failure. */
+  local: boolean;
 }
 
 export interface ApprovalRowModel {
@@ -202,7 +204,7 @@ export function transcriptRows(conversation: ConversationState, context: RowCont
     if (day && lastDay && day !== lastDay) add({ kind: "date", key: `date:${day}`, label: day });
     if (day) lastDay = day;
     if (isNotice(message)) {
-      add({ kind: "notice", key: `notice:${id}`, messageId: id, text: message.text, retryText: message.retryText ?? "" });
+      add({ kind: "notice", key: `notice:${id}`, messageId: id, text: message.text, retryText: message.retryText ?? "", local: message.retryText !== undefined || id.startsWith("local:") });
       prev = null;
       continue;
     }

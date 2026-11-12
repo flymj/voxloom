@@ -160,6 +160,27 @@ describe("the header action and the panel", () => {
     expect($("[data-activity-call=\"c2\"]")!.dataset["state"]).toBe("running");
   });
 
+  test("协作 arriving after the header was fitted moves into the menu instead of pushing the other actions out of the header", async () => {
+    restore = stubHeaderLayout(app, { width: 150 }, 100);
+    const o = await openPanels(app, { agents: [directAgent("a", "甲")], routes: [list([callOf("c1", { state: "completed" })])] });
+    await waitFor(() => o.store.getState().session !== null && $('[data-stage-more]') !== null, "the menu button");
+    await o.click($("[data-stage-more]"));
+    await waitFor(() => $$('[role="menu"] [role^="menuitem"]').some((item) => item.textContent === "协作 · 1"), "协作 in the menu");
+    expect($$("[data-action-key]")).toHaveLength(1);
+  });
+
+  test("a cancel the server answers without settling the call is reported too", async () => {
+    widen();
+    const calls = [callOf("c2", { state: "running", canCancel: true, result: undefined as never })];
+    const o = await openPanels(app, { agents: [directAgent("a", "甲")], routes: [(call) => (call.path.endsWith("/cancel") ? Response.json({ call: calls[0] }) : undefined), list(calls)] });
+    await waitFor(() => $('[data-action-key="activity"]') !== null, "the action");
+    await o.click($('[data-action-key="activity"]'));
+    await o.click($("[data-call-cancel]"));
+    await waitFor(() => o.store.getState().toast !== null, "the toast");
+    expect(o.store.getState().toast?.text).toContain("取消失败");
+    expect($("[data-activity-call=\"c2\"]")!.dataset["state"]).toBe("running");
+  });
+
   test("the list is read when the conversation opens, and again only while something is open", async () => {
     const seen: string[] = [];
     await openPanels(app, { agents: [directAgent("a", "甲"), directAgent("b", "乙")], routes: [list([callOf("c1")], seen)] });

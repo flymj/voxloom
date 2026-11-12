@@ -30,19 +30,19 @@ function resolveSourceFile(base: string): string {
 
 // Client sources may value-import only other client files and bare packages.
 // Type-only imports of server modules are erased before resolution.
+// The hook sees relative, `@/` and absolute specifiers only. Bun 1.3.14 mis-bundles packages that re-export from another module
+// (shiki's `export { default } from "./shellscript.mjs"`, hast-util-to-html's `export { toHtml } from "./lib/index.js"`) when a plugin
+// resolves their bare imports too: the namespace object is referenced but never defined, and the bundle throws at load. Bare
+// specifiers therefore never pass through the hook; dynamic imports are refused by `refuseDynamicImports` instead.
 function clientBoundary(clientRoot: string, aliasRoot: string): Bun.BunPlugin {
   return {
     name: "workbench-client-boundary",
     setup(build) {
-      build.onResolve({ filter: /.*/ }, (args) => {
+      build.onResolve({ filter: /^(\.|@\/|\/)/ }, (args) => {
         if (!args.importer || !inside(clientRoot, args.importer)) return undefined;
-        if (args.kind === "dynamic-import") {
-          throw new Error(`Workbench client dynamic import is forbidden: ${args.path} (in ${relative(clientRoot, args.importer)})`);
-        }
         let base: string;
         if (args.path.startsWith("@/")) base = join(aliasRoot, args.path.slice(2));
-        else if (args.path.startsWith(".") || isAbsolute(args.path)) base = resolve(dirname(args.importer), args.path);
-        else return undefined;
+        else base = resolve(dirname(args.importer), args.path);
         const file = resolveSourceFile(base);
         if (!inside(clientRoot, file)) {
           throw new Error(`Workbench client value import leaves the client directory: ${args.path} (in ${relative(clientRoot, args.importer)})`);
@@ -51,6 +51,17 @@ function clientBoundary(clientRoot: string, aliasRoot: string): Bun.BunPlugin {
       });
     },
   };
+}
+
+/** Client sources may not use `import()`: the bundle is one file and the CSP forbids loading code at run time. */
+async function refuseDynamicImports(clientRoot: string): Promise<void> {
+  for await (const entry of new Bun.Glob("**/*.{ts,tsx}").scan({ cwd: clientRoot, absolute: true })) {
+    if (entry.endsWith("generated.ts")) continue;
+    const loader = entry.endsWith(".tsx") ? "tsx" : "ts";
+    const imports = new Bun.Transpiler({ loader }).scanImports(await readFile(entry, "utf8"));
+    const dynamic = imports.find((item) => item.kind === "dynamic-import");
+    if (dynamic) throw new Error(`Workbench client dynamic import is forbidden: ${dynamic.path} (in ${relative(clientRoot, entry)})`);
+  }
 }
 
 function refuseJs(js: string, roots: string[]): void {
@@ -75,6 +86,7 @@ function refuseCss(css: string, roots: string[]): void {
 }
 
 async function buildJs(projectRoot: string, clientRoot: string): Promise<string> {
+  await refuseDynamicImports(clientRoot);
   const config = {
     entrypoints: [join(clientRoot, "main.tsx")],
     target: "browser",

@@ -6,7 +6,7 @@ export function StrengthTags({ strengths, max }: { strengths: readonly string[];
   return (
     <ul data-card-strengths="" className="flex flex-wrap gap-1">
       {(max === undefined ? strengths : strengths.slice(0, max)).map((tag) => (
-        <li key={tag} className="ui-chip bg-raised text-ink-secondary">{tag}</li>
+        <li key={tag} className="ui-chip rounded-lg bg-ink/[0.08] text-start text-ink-secondary [overflow-wrap:anywhere]">{tag}</li>
       ))}
     </ul>
   );

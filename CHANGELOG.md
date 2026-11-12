@@ -8,6 +8,12 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+### Workbench client: fixes from the first browser run of the collaboration screens
+
+- The shipped client bundle threw at load in a real browser (`Hd is not defined`): Bun 1.3.14 drops the namespace object of packages that only re-export (shiki's language aliases, `hast-util-to-html`) when a build plugin resolves their bare imports. The build hook now sees relative, `@/` and absolute specifiers only, dynamic imports are refused by a source scan instead, and `tests/workbench-client/bundle.test.ts` runs the generated bundle.
+- The compact-card popover is positioned against the viewport (under the info button, over it when there is no room, scrolling inside when taller) instead of being clipped by the rail; Escape and the full-card dialog return the focus to the info button; strength tags are visible on the popover and wrap.
+- A room's chain-cap notice no longer multiplies with every refresh and is shown as information, not as a red failure. The header actions no longer overflow at phone width when 协作 arrives after the first layout, and a panel opened from the overflow menu keeps the focus. A cancel the server answers without settling the call now says so. Mention chips truncate their caption with an ellipsis (and drop it on phones); card titles read "名片 · name"; the default addressee control says a change applies at once.
+
 ### Workbench: peer cards, who helped, and a room's default addressee (C5)
 
 - Every Agent a Workbench session lists (your own, shared to your Groups, and the Agents of your rooms, also in the room creation dialog) carries a compact card: specialty, tagline, up to eight strengths, when to call, what it is not for, and the observed record line the leads see. Cards are built only by `peerCardOf` with the viewer's relation to the owner (`cardFacts: "profile"` hides skills, knowledge and tools from other accounts) and never from instructions. The rail, the conversation header, the room dialogs and the room `@` menu show them.

@@ -17,7 +17,7 @@ function ListSection({ label, items }: { label: string; items: readonly string[]
   if (items.length === 0) return null;
   return (
     <Section label={label}>
-      <ul className="flex flex-col gap-0.5 text-[13px] leading-relaxed text-ink">{items.map((item) => <li key={item}>{item}</li>)}</ul>
+      <ul className="flex list-disc flex-col gap-1.5 ps-4 text-[13px] leading-relaxed text-ink marker:text-ink-tertiary">{items.map((item) => <li key={item}>{item}</li>)}</ul>
     </Section>
   );
 }
