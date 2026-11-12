@@ -10,7 +10,7 @@ import { ChannelTaskLedger } from "../src/accounts/personal-tools/channel-ledger
 const cleanup: Array<() => void> = [];
 afterEach(() => { for (const fn of cleanup.splice(0).reverse()) fn(); });
 
-async function fixture() {
+async function fixture(choices: { knowledge?: boolean; readTools?: boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), "voxloom-room-default-")), registry = Registry.open(join(root, "registry.db"));
   const ledger = ChannelTaskLedger.open(root);
   cleanup.push(() => { ledger.close(); registry.close(); rmSync(root, { recursive: true, force: true }); });
@@ -23,7 +23,7 @@ async function fixture() {
   let shared = new Set(agents.map(row => row.agentId));
   const rooms = new WorkbenchRooms({ registry, ledger: () => ledger,
     catalog: { rowsOf: id => agents.filter(row => row.ownerAccountId === id) as never, get: r => agents.find(row => row.ownerAccountId === r.ownerAccountId && row.agentId === r.agentId) as never ?? null },
-    shareInGroup: (id, r) => id === group.groupId && shared.has(r.agentId) ? { pluginIds: ["github"], revision: 3 } : null });
+    shareInGroup: (id, r) => id === group.groupId && shared.has(r.agentId) ? { pluginIds: ["github"], revision: 3, ...choices } : null });
   const call = (path: string, body?: unknown, user = owner, method?: string) => rooms.handle(new Request(`http://localhost/api/workbench/v1${path}`,
     { method: method ?? (body === undefined ? "GET" : "POST"), ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }) }), user, "connection");
   const created = await call("/rooms", { groupId: group.groupId, title: "Planning", memberIds: [member.userId], agentRefs: [ref("Alpha"), ref("Beta")] });
@@ -130,4 +130,16 @@ test("the column is added to a room table that predates it, once, whichever proc
   const columns = (db.query("PRAGMA table_info(workbench_discussion_rooms)").all() as Array<{ name: string }>).map(row => row.name);
   expect(columns.filter(name => name === "default_agent_json")).toHaveLength(1);
   expect(db.query("SELECT title,default_agent_json FROM workbench_discussion_rooms WHERE room_id='r1'").get()).toEqual({ title: "Old room", default_agent_json: null });
+});
+
+test("a default-addressed run gets the choices of the room Group's share like a mention does", async () => {
+  for (const choices of [{}, { knowledge: true }]) {
+    const f = await fixture(choices);
+    await f.setDefault(f.ref("Alpha"));
+    await f.say("请看下这个 bug", f.member);
+    const run = f.intakes()[0]!;
+    const request = { agent: { ownerAccountId: run.agentOwnerId, agentId: run.agentId, revision: 2 }, source: { provider: "workbench" as const, connectionScope: run.connectionScope, conversationId: run.conversationId, messageId: run.messageId } };
+    const delegation = { kind: "account_share" as const, installationId: run.installationId, requester: { subjectKind: "account" as const, subjectId: f.member.userId, displayName: "M" }, pluginIds: ["github"], shareRevision: 3 };
+    expect(f.rooms.shareChoices(request, delegation)).toEqual({ knowledge: choices.knowledge === true, readTools: false });
+  }
 });

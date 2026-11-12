@@ -99,6 +99,14 @@ export function peerCardOf(source: PeerCardSource, context: { ownerDisplayName: 
   };
 }
 
+/**
+ * A card shown to someone who reaches the Agent through a Workbench share lists the knowledge and tools a shared run actually
+ * has: knowledge only when the owner shares it, tools only when the owner shares the read tools. Skills are the Agent's own and stay.
+ */
+export function limitFactsToShare(card: AgentPeerCard, choices: { knowledge: boolean; readTools: boolean }): AgentPeerCard {
+  return { ...card, knowledge: choices.knowledge ? card.knowledge : [], tools: choices.readTools ? card.tools : [] };
+}
+
 /** First non-empty of intro, tagline, specialty after trimming; "" when none (callers decide the missing text). A projection of the card's text fields. */
 export function publicCapabilitySummary(profile: PublicCapabilityProfile | null | undefined): string {
   if (profile === null || profile === undefined) return "";

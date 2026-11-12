@@ -107,6 +107,8 @@ export interface McpMountHost {
     restrict?: McpGrantRestriction | undefined;
     /** R13: a read-only Agent. The base servers are mounted with a read ceiling: tools judged above read are refused (`refused_level`). */
     readCeiling?: boolean | undefined;
+    /** Re-checked on every list and call of the base servers; false revokes the run's access at once. */
+    guard?: ((serverId: string, tool: string | null) => boolean) | undefined;
     /** Identity of the base servers when the grant is restricted (`shared`). */
     identity?: "shared" | undefined;
     /**
@@ -290,7 +292,7 @@ export function createMcpMountHost(options: {
         return { ok: false, reason: error instanceof McpError && error.code === "unauthorized" ? "unauthorized" : error instanceof McpError && error.code === "unreachable" ? "unreachable" : "failed" };
       }
     },
-    async prepare({ runRef, correlationId, principalAccountId, requesterSubjectId, serverIds, confirmation, ownerAccountId, restrict, readCeiling, identity, layers, onRoute }) {
+    async prepare({ runRef, correlationId, principalAccountId, requesterSubjectId, serverIds, confirmation, ownerAccountId, restrict, readCeiling, guard, identity, layers, onRoute }) {
       const scope = scopeOf(ownerAccountId);
       if (supportsWebAccess && serverIds.includes(WEB_ACCESS_SERVER_NAME)) await ensureWeb(ownerAccountId, scope);
       const configured = configs(ownerAccountId, scope).filter(item => serverIds.includes(item.serverId));
@@ -309,6 +311,7 @@ export function createMcpMountHost(options: {
       const issued = handle.issueGrant({
         runRef, correlationId, principalAccountId, requesterSubjectId, serverIds: configured.map((item) => item.serverId), scope: ownerAccountId, restrict,
         ...(readCeiling === true ? { readCeiling: true } : {}),
+        ...(guard === undefined ? {} : { guard }),
         ...(layered ? { identity: "self" as const } : identity === undefined ? {} : { identity }),
         ...(layered ? { layers: layerPlans.map(plan => ({ serverIds: plan.items.map(item => item.serverId), scope: plan.layer.ownerAccountId, principalAccountId: plan.layer.principalAccountId,
           restrict: plan.layer.restrict, confirmation: plan.layer.confirmation })) } : {}),

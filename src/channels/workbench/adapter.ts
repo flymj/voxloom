@@ -45,7 +45,9 @@ import type {
 } from "../contracts.ts";
 import { ChannelSendError } from "../contracts.ts";
 import type { ChannelConnection, OutboundMessage } from "../../domain.ts";
-import type { CredentialStore } from "../../secrets/credential-store.ts";
+import { CredentialStore } from "../../secrets/credential-store.ts";
+import { createMcpMountHost, type McpMountHost } from "../../mcp/mount-host.ts";
+import { shareCapabilitiesOf } from "./share-capabilities.ts";
 import { RevisionConflictError, type Registry } from "../../storage/registry.ts";
 import type { WorkspaceManager } from "../../workspaces/workspace-manager.ts";
 import { canFrontConversation } from "../../qca/remote-agent.ts";
@@ -696,11 +698,16 @@ export class WorkbenchAdapter implements ChannelAdapter {
       if (this.#paths !== undefined && this.#registry !== undefined) {
         const paths = this.#paths, registry = this.#registry;
         const catalog = new AgentCatalog(paths, registry.accounts());
-        const cards = new WorkbenchCards({ definition: ref => loadTenantAgentDefinition(paths, { ...ref, revision: 0 }) });
+        const cards = new WorkbenchCards({ definition: ref => loadTenantAgentDefinition(paths, { ...ref, revision: 0 }),
+          shareChoices: (viewerId, ref) => registry.accounts().workbenchShareFor(viewerId, ref) });
         this.#rooms = new WorkbenchRooms({ registry, catalog, cards, ledger: () => this.#privateTaskLedger?.() ?? null,
           shareInGroup: (groupId, ref) => registry.accounts().workbenchShareInGroup(groupId, ref) });
         this.#cardDeps = { cards, catalog, accounts: registry.accounts(), rooms: this.#rooms };
+        let listing: McpMountHost | null = null;
+        const mcp = (): McpMountHost => listing ??= createMcpMountHost({ paths, credentials: CredentialStore.open(paths.credentialsFile) });
         this.#groupSharing = new WorkbenchGroupSharing({ registry, catalog, cards,
+          capabilities: (ownerId, agentId) => shareCapabilitiesOf({ definition: ref => loadTenantAgentDefinition(paths, { ...ref, revision: 0 }),
+            servers: id => mcp().list(id), tools: (id, serverId, signal) => mcp().tools(id, serverId, signal) }, ownerId, agentId),
           ledger: () => this.#privateTaskLedger?.() ?? null,
           accountChoices: userId => {
             let store: PersonalControlStore | null = null;

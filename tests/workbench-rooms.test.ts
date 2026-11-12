@@ -19,12 +19,12 @@ async function fixture(twoAgents = false) {
   const agent = { ...ref, enabled: true, kind: "local", revision: 2, name: "Helper", ownerDisplayName: "Owner" };
   const ref2 = { ownerAccountId: member.userId, agentId: "other-helper" };
   const agents = [agent, ...(twoAgents ? [{ ...agent, ...ref2 }] : [])];
-  let share: { pluginIds: string[]; revision: number } | null = { pluginIds: ["github"], revision: 3 };
+  let share: { pluginIds: string[]; revision: number; knowledge?: boolean; readTools?: boolean } | null = { pluginIds: ["github"], revision: 3 };
   const rooms = new WorkbenchRooms({ registry, ledger: () => ledger, catalog: { rowsOf: id => agents.filter(row => row.ownerAccountId === id) as never, get: r => agents.find(row => row.ownerAccountId === r.ownerAccountId && row.agentId === r.agentId) as never ?? null }, shareInGroup: (id, r) => id === group.groupId && agents.some(row => row.ownerAccountId === r.ownerAccountId && row.agentId === r.agentId) ? share : null });
   const req = (path: string, body?: unknown, method = body === undefined ? "GET" : "POST") => new Request(`http://localhost/api/workbench/v1${path}`, { method, ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }) });
   const call = (path: string, body?: unknown, user = owner, method?: string) => rooms.handle(req(path, body, method), user, "connection");
   const create = async () => { const response = await call("/rooms", { groupId: group.groupId, title: "Planning", memberIds: [member.userId], agentRefs: [ref] }); expect(response?.status).toBe(201); return ((await response!.json()) as any).room; };
-  return { registry, ledger, accounts, owner, member, outsider, ref, ref2, group, rooms, call, create, revoke: () => { share = null; } };
+  return { registry, ledger, accounts, owner, member, outsider, ref, ref2, group, rooms, call, create, revoke: () => { share = null; }, choose: (choices: { knowledge?: boolean; readTools?: boolean }, revision = 3) => { share = { pluginIds: ["github"], revision, ...choices }; } };
 }
 test("rooms create human and agent rosters, share history, and enforce creator management", async () => {
   const f = await fixture(), room = await f.create();
@@ -219,4 +219,43 @@ test("a peer started by a room lead is live only while membership, roster and th
   // Removing the member from the room or the Group ends the child's liveness.
   f.accounts.setGroupMembers(f.group.groupId, [f.owner.userId]);
   expect(f.rooms.liveChildDelegation(request, delegation)).toBe(false);
+});
+
+test("a room run and a peer a room lead starts get the choices of the room Group's share, only for the revision they were admitted with", async () => {
+  const f = await fixture(), room = await f.create();
+  f.choose({ knowledge: true, readTools: true });
+  const route = `/conversations/${encodeURIComponent(room.conversationId)}/messages`;
+  expect((await f.call(route, { text: "@Helper help" }, f.member))?.status).toBe(202);
+  const intake = f.ledger.listIntake({ limit: 10 })[0]!;
+  const request = { agent: { ...f.ref, revision: 2 }, source: { provider: "workbench" as const, connectionScope: intake.connectionScope, conversationId: intake.conversationId, messageId: intake.messageId } };
+  const delegation = { kind: "account_share" as const, installationId: intake.installationId, requester: { subjectKind: "account" as const, subjectId: f.member.userId, displayName: "M" }, pluginIds: ["github"], shareRevision: 3 };
+  expect(f.rooms.shareChoices(request, delegation)).toEqual({ knowledge: true, readTools: true });
+  const [peer] = f.rooms.peers(room.roomId, f.member.userId);
+  expect(peer!.delegation.shareChoices).toEqual({ knowledge: true, readTools: true });
+  const childRequest = { agent: { ...f.ref, revision: 2 }, source: { provider: "workbench" as const, connectionScope: "agent:parent", conversationId: peer!.delegation.conversationId, messageId: "call-1" } };
+  const childDelegation = { ...delegation, installationId: peer!.delegation.installationId };
+  expect(f.rooms.shareChoices(childRequest, childDelegation)).toEqual({ knowledge: true, readTools: true });
+  // Refusals: a forged delegation, another requester, a revision the run was not admitted with.
+  expect(f.rooms.shareChoices(request, { ...delegation, installationId: "wbroom:forged" })).toEqual({ knowledge: false, readTools: false });
+  expect(f.rooms.shareChoices(request, { ...delegation, requester: { ...delegation.requester, subjectId: f.outsider.userId } })).toEqual({ knowledge: false, readTools: false });
+  expect(f.rooms.shareChoices(childRequest, { ...childDelegation, installationId: "wbroom:forged" })).toEqual({ knowledge: false, readTools: false });
+  // The owner narrows the share (a new revision): the same runs no longer get anything, exactly as a changed plugin set no longer runs.
+  f.choose({ knowledge: true }, 4);
+  expect(f.rooms.liveDelegation(request, delegation)).toBe(false);
+  expect(f.rooms.shareChoices(request, delegation)).toEqual({ knowledge: false, readTools: false });
+  expect(f.rooms.shareChoices(childRequest, childDelegation)).toEqual({ knowledge: false, readTools: false });
+  expect(f.rooms.peers(room.roomId, f.member.userId)[0]!.delegation.shareChoices).toEqual({ knowledge: true, readTools: false });
+  f.revoke();
+  expect(f.rooms.shareChoices(request, delegation)).toEqual({ knowledge: false, readTools: false });
+});
+
+test("a share that opts into nothing hands a room run no choices at all", async () => {
+  const f = await fixture(), room = await f.create();
+  const route = `/conversations/${encodeURIComponent(room.conversationId)}/messages`;
+  await f.call(route, { text: "@Helper help" }, f.member);
+  const intake = f.ledger.listIntake({ limit: 10 })[0]!;
+  const request = { agent: { ...f.ref, revision: 2 }, source: { provider: "workbench" as const, connectionScope: intake.connectionScope, conversationId: intake.conversationId, messageId: intake.messageId } };
+  const delegation = { kind: "account_share" as const, installationId: intake.installationId, requester: { subjectKind: "account" as const, subjectId: f.member.userId, displayName: "M" }, pluginIds: ["github"], shareRevision: 3 };
+  expect(f.rooms.shareChoices(request, delegation)).toEqual({ knowledge: false, readTools: false });
+  expect(f.rooms.peers(room.roomId, f.member.userId)[0]!.delegation.shareChoices).toEqual({ knowledge: false, readTools: false });
 });

@@ -37,7 +37,8 @@ const until = async (check: () => boolean | Promise<boolean>) => { for (let i = 
 type Dispatch = Parameters<PersonalExecutorLink["dispatchRun"]>[0];
 
 /** A world with account X (plugins `example` and `other` installed), an Agent owned by X with MCP and knowledge configured, and a recording executor. */
-async function world(options: { agentOwner?: string; basicWeb?: boolean; shareLive?: () => boolean; privateMcp?: boolean; ready?: () => Promise<boolean> } = {}) {
+async function world(options: { agentOwner?: string; basicWeb?: boolean; shareLive?: () => boolean; privateMcp?: boolean; ready?: () => Promise<boolean>;
+  choices?: (request: { source: { conversationId: string } }) => { knowledge: boolean; readTools: boolean }; mcpLease?: boolean } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "account-share-run-")));
   cleanups.push(() => removeBuiltinFixture(root));
   const paths = resolvePaths(root);
@@ -74,10 +75,11 @@ async function world(options: { agentOwner?: string; basicWeb?: boolean; shareLi
     awaitRun: () => state.await.promise,
     releaseRun: () => {},
   };
-  const calls = { knowledge: 0, knowledgeSources: [] as unknown[], mcp: 0, machines: 0, mcpIds: [] as string[][] };
+  const calls = { knowledge: 0, knowledgeSources: [] as unknown[], knowledgeInputs: [] as Array<Record<string, any>>, mcp: 0, machines: 0, mcpIds: [] as string[][], mcpInputs: [] as Array<Record<string, any>> };
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true,
     ...(options.shareLive === undefined ? {} : { isWorkbenchShareLive: options.shareLive }),
+    ...(options.choices === undefined ? {} : { workbenchShareChoices: (request: { source: { conversationId: string } }) => options.choices!(request) }),
     ownerDisplayName: id => id === X ? "Xavier" : null,
     sharedPlugins: createPersonalSharedPlugins({installation: (_host,id) => registry.getInstallation(id),accountEnabled:()=>true,record:()=>{}}),
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }),
@@ -86,8 +88,8 @@ async function world(options: { agentOwner?: string; basicWeb?: boolean; shareLi
     execution: {
       paths, loadAgent: (_p, ref) => registry.getAgent(ref.agentId),
       executor: { link: () => link, boundaryVerified: options.ready ?? (() => true) },
-      knowledge: async input => { calls.knowledge += 1; calls.knowledgeSources.push(input.source); return { grant: { kbIds: ["kb-1"] }, close: async () => {} } as never; },
-      mcp: { supportsWebAccess: options.basicWeb === true, prepare: async (input: {serverIds: readonly string[]}) => { calls.mcp += 1; calls.mcpIds.push([...input.serverIds]); return null; }, list: () => options.privateMcp ? [{ serverId: "private-owner-mcp", label: "Owner private service", readOnly: true }] : [], tools: async () => ({ ok: false, reason: "failed" }), close: async () => {} } as never,
+      knowledge: async input => { calls.knowledge += 1; calls.knowledgeSources.push(input.source); calls.knowledgeInputs.push(input as never); return { grant: { kbIds: ["kb-1"] }, close: async () => {} } as never; },
+      mcp: { supportsWebAccess: options.basicWeb === true, prepare: async (input: {serverIds: readonly string[]}) => { calls.mcp += 1; calls.mcpIds.push([...input.serverIds]); calls.mcpInputs.push(input as never); return options.mcpLease === true ? { grant: { url: "http://127.0.0.1:9/mcp", token: "t".repeat(43), servers: [{ serverId: "notes", label: "Notes", readOnly: true }] }, close: async () => {} } as never : null; }, list: () => options.privateMcp ? [{ serverId: "private-owner-mcp", label: "Owner private service", readOnly: true }] : [], tools: async () => ({ ok: false, reason: "failed" }), close: async () => {} } as never,
     },
   });
   cleanups.push(() => service.close());
@@ -231,6 +233,94 @@ describe("a delegated run through the service", () => {
     for await (const event of callbacks.parentPort.execute(binding, { ...context, attemptId: "attempt", leaseGeneration: 1, cancellationRevision: 0 }, action)) events.push(event);
     expect(events).toMatchObject([{ kind: "failed", payload: { error_code: "personal_request_revoked" } }]);
     await expect(callbacks.nativeCli!({ runRef: "ref-1" }, "gh", ["issue", "list"], { signal: context.signal })).rejects.toThrow("personal_request_revoked");
+  });
+});
+
+describe("what a delegated run's share lends", () => {
+  const OFF = { knowledge: false, readTools: false };
+  const through = (w: World, conversationId = `shared:${U1}:${X}:${w.agent.agentId}`) => w.service.admitChannelTask(X, {
+    source: { provider: "workbench", connectionScope: "workbench:shared", conversationId, messageId: randomUUID() },
+    agent: { ownerAccountId: X, agentId: w.agent.agentId, revision: w.agent.revision }, input: "check release",
+    policy: { revision: 1, catalogRevision: 1, actionIds: ALL_ACTIONS }, idempotencyKey: randomUUID(),
+    delegation: delegation({ requester: { subjectKind: "account", subjectId: U1, displayName: "Ada" } }),
+  });
+  const text = (run: Dispatch) => (run.input.instructions as string[]).join("\n");
+
+  test("a share that opts into nothing, and a host that cannot say, run exactly as before", async () => {
+    for (const options of [{}, { choices: () => OFF }, { choices: () => { throw new Error("lookup failed"); } }]) {
+      const w = await world(options);
+      await through(w);
+      const run = await waitDispatch(w, 1);
+      expect(run.input.knowloomKbs ?? []).toEqual([]);
+      expect(run.input.mcpServers ?? []).toEqual([]);
+      expect(run.knowledge).toBeUndefined();
+      expect(run.mcp).toBeUndefined();
+      expect(w.calls.knowledge).toBe(0);
+      expect(w.calls.mcp).toBe(0);
+      expect(text(run)).not.toContain("共享人开放了");
+      expect(text(run)).toContain("只可使用明确共享的账号与插件：example。结果只回到发起人的 Workbench 私有会话");
+    }
+  });
+
+  test("knowledge on: the Agent's own knowledge bases are attached under the owner's account and nothing else is", async () => {
+    const w = await world({ choices: () => ({ knowledge: true, readTools: false }) });
+    await through(w);
+    const run = await waitDispatch(w, 1);
+    expect(w.calls.knowledge).toBe(1);
+    expect(w.calls.knowledgeInputs[0]).toMatchObject({ userId: X, requestedKbIds: ["kb-1"], agent: { ownerAccountId: X, agentId: w.agent.agentId } });
+    expect(JSON.stringify(w.calls.knowledgeInputs[0]!.userId)).not.toContain(U1);
+    expect(run.input.knowloomKbs).toEqual(["kb-1"]);
+    expect(run.knowledge).toBeDefined();
+    expect(w.calls.mcp).toBe(0);
+    expect(run.input.mcpServers ?? []).toEqual([]);
+    expect(text(run)).toContain("共享人开放了本 Agent 自己的 1 个知识库（只读）");
+    expect(text(run)).not.toContain("MCP 服务（");
+  });
+
+  test("read tools on: the Agent's own MCP servers are mounted for the owner under a read ceiling that dies with the share", async () => {
+    let live = true;
+    const w = await world({ choices: () => ({ knowledge: false, readTools: true }), mcpLease: true, shareLive: () => live, privateMcp: true });
+    await through(w);
+    const run = await waitDispatch(w, 1);
+    expect(w.calls.knowledge).toBe(0);
+    expect(w.calls.mcp).toBe(1);
+    const input = w.calls.mcpInputs[0]!;
+    expect(input.serverIds).toEqual(["notes"]);
+    expect(input).toMatchObject({ ownerAccountId: X, principalAccountId: X, readCeiling: true });
+    expect(input.restrict).toBeUndefined();
+    expect(input.layers).toBeUndefined();
+    expect(JSON.stringify(input.serverIds)).not.toContain("private-owner-mcp");
+    expect(text(run)).toContain("共享人开放了本 Agent 自己的 MCP 服务（notes）中的只读工具");
+    expect(text(run)).toContain("写入和高风险操作不可用");
+    expect(text(run)).toContain("MCP 服务：已挂载 1 个");
+    expect(run.input.knowloomKbs ?? []).toEqual([]);
+    expect(input.guard("notes", null)).toBe(true);
+    expect(input.guard("notes", "get_quote")).toBe(true);
+    live = false;
+    expect(input.guard("notes", null)).toBe(false);
+    expect(input.guard("notes", "get_quote")).toBe(false);
+  });
+
+  test("each run is shaped by its own share: a peer a lead starts does not inherit the lead's choices", async () => {
+    const w = await world({ choices: request => request.source.conversationId.startsWith("sharedchild:") ? OFF : { knowledge: true, readTools: true }, mcpLease: true });
+    await through(w);
+    const lead = await waitDispatch(w, 1);
+    expect(lead.input.knowloomKbs).toEqual(["kb-1"]);
+    expect(w.calls.mcpIds).toEqual([["notes"]]);
+    await through(w, `sharedchild:${U1}:${X}:${w.agent.agentId}`);
+    const peer = await waitDispatch(w, 2);
+    expect(peer.input.knowloomKbs ?? []).toEqual([]);
+    expect(w.calls.knowledge).toBe(1);
+    expect(w.calls.mcp).toBe(1);
+  });
+
+  test("the requester's own knowledge and MCP never enter the run, whatever the share lends", async () => {
+    const w = await world({ choices: () => ({ knowledge: true, readTools: true }), mcpLease: true, privateMcp: true });
+    await through(w);
+    await waitDispatch(w, 1);
+    expect(w.calls.knowledgeInputs.every(input => input.userId === X)).toBe(true);
+    expect(w.calls.mcpInputs.every(input => input.ownerAccountId === X && input.principalAccountId === X)).toBe(true);
+    expect(JSON.stringify([w.calls.knowledgeInputs.map(input => input.requestedKbIds), w.calls.mcpIds])).toBe(JSON.stringify([[["kb-1"]], [["notes"]]]));
   });
 });
 

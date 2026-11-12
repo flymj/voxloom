@@ -104,7 +104,7 @@ import { RUN_EVENT_BODY_MAX_CHARS, RunEventBodyLimitError } from "../../admin/co
 import { projectOutputEvent, projectRunEnvelope } from "./run-events/projection.ts";
 import type { QuestionEventInteraction, UserRunEvent } from "./run-events/model.ts";
 import { PRODUCTION_PERSONAL_ACTION_IDS, defaultPersonalTaskPolicy, generalPolicyInput, registerVoxPersonalInspection } from "./runtime-catalog.ts";
-import { surfaceOfConversation, type DelegatedSurface } from "./delegated-surface.ts";
+import { NO_SHARE_CHOICES, surfaceOfConversation, type DelegatedSurface, type ShareChoices } from "./delegated-surface.ts";
 import {
   OPERATION_RESULT_MAX_BYTES, OPERATIONS_PER_TASK_MAX, personalTaskCreateSchema, RESULT_TEXT_MAX, SUMMARY_SCAN_LIMIT, taskAttention, taskMatchesFilter, taskTitle,
   type PersonalAuthSessionView, type PersonalHttpService, type PersonalOperationJson, type PersonalOperationView, type PersonalTaskCreateInput, type PersonalTaskFilter, type PersonalTaskSummary, type PersonalTaskView, type PersonalAgentGrants, type PersonalAgentView, type PersonalTeamLimits, type PersonalTeamPreview, PERSONAL_AGENT_GRANTS_MAX_REFS, TeamRevisionConflict,
@@ -139,6 +139,13 @@ import { AWAITING_APPROVAL_MESSAGE, type SelfAwaitingApproval } from "./self-pro
 import { A2aCallAdapter } from "./a2a-client.ts";
 /** Overall bound of the startup reconciliation of remote calls. */
 const RECONCILE_BOUND_MS = 30_000;
+/** What the owner's share lent to a delegated run besides plugins; empty when nothing was lent, so an old share reads exactly as before. */
+function lentSentence(lent: { knowledgeBases: number; mcpServers: readonly string[] }): string {
+  return [
+    lent.knowledgeBases > 0 ? `共享人开放了本 Agent 自己的 ${lent.knowledgeBases} 个知识库（只读），可检索并引用。` : "",
+    lent.mcpServers.length > 0 ? `共享人开放了本 Agent 自己的 MCP 服务（${lent.mcpServers.join("、")}）中的只读工具，使用所有者的凭据；写入和高风险操作不可用，被拒绝时说明原因，不要换其他方式绕过。` : "",
+  ].join("");
+}
 /** How a room Agent involves a peer: a mention is public turn-taking, agent_call is private work folded into the answer. */
 const ROOM_MENTION_SENTENCE = "在回答里写 @名称 提到群里的某个 Agent，会让它在群里公开接话作答（所有人可见，用它自己的口吻）。只为致谢或确认而 @ 同伴会引发来回接话，不要这样做。";
 const ROOM_CALL_SENTENCE = "需要同伴完成一块工作、再并入你自己的回答时，用 agent_call，不要用 @。";
@@ -478,6 +485,11 @@ export interface PersonalToolsServiceOptions {
   linkedHistoryOwners?: (userId: string) => string[];
   /** Root-host live consent check for Workbench Group sharing; checked before executor tools and continuation. */
   isWorkbenchShareLive?: (request: PersonalAdmittedRequest, delegation: TaskDelegation) => boolean;
+  /**
+   * What the owner's share lets travel with a delegated run (the Agent's own knowledge, the read tools of its own MCP servers).
+   * Answers only for the revision the task was admitted with; absent, or any failure, means neither.
+   */
+  workbenchShareChoices?: (request: PersonalAdmittedRequest, delegation: TaskDelegation) => ShareChoices;
   resolveAgent: (userId: string, agent: PersonalRequestAgent) => PersonalTaskPolicy | null;
   /** Run-event logs of these tasks are exempt from pruning (see {@link PersonalToolsService.setRunEventRetain} for late binding). */
   retainRunEvents?: (taskId: string) => boolean;
@@ -764,6 +776,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #isUserEnabled: (userId: string) => boolean;
   readonly #linkedHistoryOwners: (userId: string) => string[];
   readonly #isWorkbenchShareLive: PersonalToolsServiceOptions["isWorkbenchShareLive"];
+  readonly #workbenchShareChoices: PersonalToolsServiceOptions["workbenchShareChoices"];
   readonly #machines: PersonalToolsServiceOptions["machines"];
   readonly #ownerDisplayName: PersonalToolsServiceOptions["ownerDisplayName"];
   readonly #updateAgent: PersonalToolsServiceOptions["updateAgent"];
@@ -834,6 +847,7 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#traces = traces;
     this.#linkedHistoryOwners = options.linkedHistoryOwners ?? (() => []);
     this.#isWorkbenchShareLive = options.isWorkbenchShareLive;
+    this.#workbenchShareChoices = options.workbenchShareChoices;
     this.#resolveTeam = options.resolveTeam ?? null;
     this.#collaborationLink = options.collaborationLink ?? null;
     this.#teamTools = options.teamTools ?? null;
@@ -1031,6 +1045,13 @@ export class PersonalToolsService implements PersonalHttpService {
     const request = this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId);
     return request.source.provider === "workbench" ? tracked.teamEnvelope?.delegation ?? null : null;
   }
+  /** The single place a delegated run learns what the owner's share lets travel with it; anything unverifiable is off. */
+  #shareChoicesOf(request: PersonalAdmittedRequest, delegation: TaskDelegation): ShareChoices {
+    try {
+      const choices = this.#workbenchShareChoices?.(request, delegation);
+      return choices === undefined ? NO_SHARE_CHOICES : { knowledge: choices.knowledge === true, readTools: choices.readTools === true };
+    } catch { return NO_SHARE_CHOICES; }
+  }
   /** Workbench consent must still hold after asynchronous preparation and before disclosing command output. */
   #workbenchCommandAuthorization(tracked: Tracked, signal: AbortSignal): (() => boolean) | undefined {
     if (this.#workbenchDelegation(tracked) === null) return undefined;
@@ -1042,10 +1063,10 @@ export class PersonalToolsService implements PersonalHttpService {
     return { status: "failed", stdout: "", stderr: "", returncode: null, truncated: false, reason: "personal_request_revoked" };
   }
   /** The single sentence that replaces the shared-Agent note in a delegated run's instructions. */
-  #delegationSentence(userId: string, delegation: TaskDelegation, peers = false, publicRoom = false): string {
+  #delegationSentence(userId: string, delegation: TaskDelegation, peers = false, publicRoom = false, lent: { knowledgeBases: number; mcpServers: readonly string[] } = { knowledgeBases: 0, mcpServers: [] }): string {
     const account = this.#ownerDisplayName?.(userId) ?? userId;
     const requester = delegation.requester.displayName.trim() === "" ? `成员 ${delegation.requester.subjectId.slice(-4)}` : delegation.requester.displayName;
-    if (delegation.requester.subjectKind === "account") return `本轮以共享 Agent 所有者 ${account} 的身份运行，发起人是 ${requester}。只可使用明确共享的账号与插件：${delegation.pluginIds.join("、") || "无"}。${delegation.installationId.startsWith("wbroom:") ? `本轮是 Workbench 讨论群任务，结果面向本讨论群成员，返回本讨论群；不要引用单聊或其他群的历史。${peers ? "本讨论群里的其他 Agent 可以通过 agent_call 调用；群里的其他成员只会看到你最终的回答，子任务的过程不会出现在群里。" : ""}${publicRoom ? ROOM_MENTION_SENTENCE + (peers ? ROOM_CALL_SENTENCE : "") : ""}` : "结果只回到发起人的 Workbench 私有会话，不发送到群。"}不要要求发起人连接自己的账号来替代共享账号。共享能力不可用时说明实际原因。`;
+    if (delegation.requester.subjectKind === "account") return `本轮以共享 Agent 所有者 ${account} 的身份运行，发起人是 ${requester}。只可使用明确共享的账号与插件：${delegation.pluginIds.join("、") || "无"}。${lentSentence(lent)}${delegation.installationId.startsWith("wbroom:") ? `本轮是 Workbench 讨论群任务，结果面向本讨论群成员，返回本讨论群；不要引用单聊或其他群的历史。${peers ? "本讨论群里的其他 Agent 可以通过 agent_call 调用；群里的其他成员只会看到你最终的回答，子任务的过程不会出现在群里。" : ""}${publicRoom ? ROOM_MENTION_SENTENCE + (peers ? ROOM_CALL_SENTENCE : "") : ""}` : "结果只回到发起人的 Workbench 私有会话，不发送到群。"}不要要求发起人连接自己的账号来替代共享账号。共享能力不可用时说明实际原因。`;
     return `本轮以共享账号 ${account} 的身份运行，发起人是 ${requester}；只可使用共享插件 ${delegation.pluginIds.join("、")}；结果公开在本群。网页访问按本轮实际提供的联网工具执行，不因群成员未绑定账号而禁用。需要查阅 CI 日志时，先检查并使用已共享的 a1 能力和实际工具回执；不能仅凭链接格式断言无法读取。不要要求群成员注册、绑定个人账号或安装个人插件来使用本群已共享的能力。若共享能力不可用，明确说明共享账号未连接、未共享、权限不足或实际访问失败；无法确认时先检查，不猜测。`;
   }
   /** Operations this deployment can actually perform; the rest are reported as self_unavailable. */
@@ -2781,7 +2802,9 @@ export class PersonalToolsService implements PersonalHttpService {
       // Snapshot refs were authorized by the trusted visible catalog; legacy rows keep the old Agent/group intersection.
       const twinKbs = request.source.provider === "digital_twin" ? twinSnapshot ? [...twinSnapshot.effectiveRefs] : requestedTwinKbs.filter(id => agentKbs.includes(id)) : [];
       if (!twinSnapshot && requestedTwinKbs.length > 0 && twinKbs.length !== requestedTwinKbs.length) throw new Error("twin_knowledge_unavailable");
-      input = { ...built.input, ...(images?.length ? { attachments: images } : {}), ...(options?.files?.length ? { files: options.files } : {}), ...(delegation === null && request.source.provider !== "digital_twin" ? {} : { knowloomKbs: request.source.provider === "digital_twin" ? twinKbs : [], mcpServers: [] }) }; tracked.maxWallSeconds = built.maxWallSeconds;
+      // A delegated run has no knowledge and no MCP unless the owner's share opts in; then it gets the Agent's own, nothing of the requester's.
+      const granted = delegation === null ? NO_SHARE_CHOICES : this.#shareChoicesOf(request, delegation);
+      input = { ...built.input, ...(images?.length ? { attachments: images } : {}), ...(options?.files?.length ? { files: options.files } : {}), ...(delegation === null && request.source.provider !== "digital_twin" ? {} : { knowloomKbs: request.source.provider === "digital_twin" ? twinKbs : granted.knowledge ? agentKbs : [], mcpServers: request.source.provider !== "digital_twin" && granted.readTools ? built.input.mcpServers ?? [] : [] }) }; tracked.maxWallSeconds = built.maxWallSeconds;
       // One decision per run: the operator setting read now, then (DingTalk) the coordinator's authenticated installation.
       const inheritedIngress = request.source.ingressContext === undefined ? null : installationRunContextSchema.parse(request.source.ingressContext);
       let ingressPolicy = inheritedIngress?.policy ?? normalizeRunPolicy(undefined);
@@ -3515,6 +3538,9 @@ export class PersonalToolsService implements PersonalHttpService {
             principalAccountId: principalAccountId(tracked.authority), requesterSubjectId: requesterSubject,
             serverIds: [...new Set([...ownIds, ...(basicWeb ? [WEB_ACCESS_SERVER_NAME] : [])])],
             confirmation: this.#mcpConfirmation, ownerAccountId: principalAccountId(tracked.authority),
+            // A delegated run's own servers are the owner's, lent for reading only: anything above read is refused when called,
+            // and every call re-checks that the share it was admitted under still holds.
+            ...(delegation === null ? {} : { readCeiling: true, guard: () => tracked.final === null && !tracked.retired && !this.#revoked(tracked) }),
             ...(shared === null ? {} : {
               layers: [{ ownerAccountId: shared.ownerAccountId, principalAccountId: shared.principalAccountId, serverIds: shared.serverIds, restrict: shared.restrict,
                 sourceLabel: shared.sourceLabel, confirmation: this.#sharedConfirmation(shared) }],
@@ -3525,6 +3551,10 @@ export class PersonalToolsService implements PersonalHttpService {
               },
             }) });
           if (lease !== null) tracked.mcp = lease;
+          if (lease !== null && delegation !== null && tracked.self !== null) {
+            tracked.self.mcpServerIds = lease.grant.servers.filter(server => server.serverId !== WEB_ACCESS_SERVER_NAME).map(server => server.serverId);
+            wire.instructions = wire.instructions.map(section => section.startsWith("关于你自己\n") ? selfContextSection(tracked.self!) : section);
+          }
           if (shared !== null && lease?.skippedShared !== undefined && lease.skippedShared.length > 0) {
             this.#note(tracked, "mcp.shared_skipped", "同名的共享服务未挂载，使用你本人的服务", { servers: lease.skippedShared }, "info");
           }
@@ -3555,7 +3585,8 @@ export class PersonalToolsService implements PersonalHttpService {
         nativeBridge: sharedScope!==null || (nativeBridge && this.#nativeBridgeRefusal(principalAccountId(tracked.authority), tracked.target) === null),
         allowedActionIds: actionIds, rehearsal: this.#rehearsal,
       });
-      wire.instructions = [...wire.instructions, connectedAccountContext(accountAwareness(), delegation === null ? this.#sharedPluginSentence(tracked) : this.#delegationSentence(principalAccountId(tracked.authority), delegation, this.#agentCallsFor(tracked), this.#inPublicRoom(tracked))),
+      wire.instructions = [...wire.instructions, connectedAccountContext(accountAwareness(), delegation === null ? this.#sharedPluginSentence(tracked) : this.#delegationSentence(principalAccountId(tracked.authority), delegation, this.#agentCallsFor(tracked), this.#inPublicRoom(tracked),
+          { knowledgeBases: tracked.knowledge?.grant.kbIds.length ?? 0, mcpServers: tracked.mcp?.grant.servers.filter(server => server.serverId !== WEB_ACCESS_SERVER_NAME).map(server => server.serverId) ?? [] })),
         "多步骤任务开始时，先用一到两句公开进展说明本轮要解决什么、准备从哪个方向推进、希望得到什么结论或交付物。发现重要事实、改变方案或遇到影响目标的阻碍时，再说明这一发现意味着什么，以及下一步将核对或完成什么。进展要让用户知道我们在做什么、接下来做什么、要达到什么，不是工具流水账。不要发送“已开始处理”“当前步骤已完成”“命令执行已完成”“没有返回结果”“返回 N 条结果”等无方向、无实质发现的状态文案；工具完成和空结果本身不值得播报。失败只有在影响目标、需要改变方向或需要用户处理时才说明实际影响和下一步。长时间排查时，每隔几步（大约三到五个工具批次）至少给一句方向说明：现在在核对什么、为什么值得核对、还差什么结论；即使暂时没有结论，也要说清还在查什么、下一步要拿到什么，不能连续只做工具调用不发声。这类说明讲的是问题和剩余工作，不是工具有没有跑完。不要逐条播报工具，不输出内部推理，不编造计划、发现或成功；同一阶段没有新的方向变化就保持安静，由卡片动态提示表示仍在运行。最终答案直接给出结果，不重复过程日志。只描述本轮获准向当前会话公开的信息。"
       ];
       let plugins: PluginDispatch | undefined;

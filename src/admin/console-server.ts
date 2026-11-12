@@ -77,7 +77,7 @@ import { narrowCallables, TeamResolver } from "../accounts/agent-teams.ts";
 import type { CallableAgent } from "../accounts/personal-tools/agent-calls.ts";
 import { delegatedCallableAgents } from "../accounts/personal-tools/delegated-callables.ts";
 import { AgentCatalog } from "../accounts/agent-catalog.ts";
-import { resolveWorkbenchGroupSource, sharedAgentsOf, sharedChildDelegation } from "../channels/workbench/group-sharing.ts";
+import { resolveWorkbenchGroupSource, resolveWorkbenchShareChoices, sharedAgentsOf, sharedChildDelegation } from "../channels/workbench/group-sharing.ts";
 import { WorkbenchRooms } from "../channels/workbench/rooms.ts";
 import { PersonalHttp } from "../accounts/personal-tools/http.ts";
 import { LOGIN_LINK_REPLAY_DM, LoginLinkHttp } from "../accounts/login-link-http.ts";
@@ -1144,6 +1144,7 @@ export async function startAdminConsole(options: {
           return share !== null && row?.enabled === true && share.revision === delegation.shareRevision
             && JSON.stringify([...share.pluginIds].sort()) === JSON.stringify([...delegation.pluginIds].sort());
         },
+        workbenchShareChoices: (request, delegation) => resolveWorkbenchShareChoices({ accounts: registry.accounts(), rooms: workbenchRooms }, request, delegation),
         rehearsal: rehearsal.enabled,
         // R7: recorded on every task.admitted step.
         admissionFacts: userId => ({ isolationMode: readSettings(options.paths).isolation.mode, taskPermission: taskPermissionSource(registry.accounts().channelTaskPermission(userId)) }),

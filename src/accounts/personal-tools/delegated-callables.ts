@@ -1,6 +1,7 @@
 import type { PersonalAgentView } from "./http-contract.ts";
 import type { CallableAgent } from "./agent-calls.ts";
-import type { ChildDelegation, DelegatedSurface } from "./delegated-surface.ts";
+import { limitFactsToShare } from "../agent-capability.ts";
+import { NO_SHARE_CHOICES, type ChildDelegation, type DelegatedSurface } from "./delegated-surface.ts";
 
 type AgentKey = { ownerAccountId: string; agentId: string };
 export interface DelegatedPeer { view: PersonalAgentView; delegation: ChildDelegation }
@@ -23,5 +24,9 @@ export interface DelegatedCallableDeps {
 export function delegatedCallableAgents(deps: DelegatedCallableDeps, requesterId: string, surface: DelegatedSurface, lead: AgentKey): CallableAgent[] {
   const peers = surface.kind === "room" ? deps.roomPeers(surface.roomId, requesterId) : deps.sharedPeers(requesterId);
   return peers.filter(({ view }) => view.kind === "local" && !(view.ownerAccountId === lead.ownerAccountId && view.agentId === lead.agentId))
-    .map(({ view, delegation }) => ({ ...deps.callableOf(requesterId, view), delegation }));
+    .map(({ view, delegation }) => {
+      const callable = deps.callableOf(requesterId, view), card = callable.card;
+      // The peer runs under its own share, so its card lists the knowledge and tools that share actually gives it.
+      return { ...callable, delegation, ...(card === undefined ? {} : { card: () => limitFactsToShare(card(), delegation.shareChoices ?? NO_SHARE_CHOICES) }) };
+    });
 }

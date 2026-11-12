@@ -7,7 +7,8 @@ import { useClientDom } from "../helpers/workbench-client-app.tsx";
 
 const app = useClientDom();
 const CONFIG = {
-  groupIds: ["g1"], pluginIds: ["github"],
+  groupIds: ["g1"], pluginIds: ["github"], knowledge: false, readTools: true,
+  capabilities: { knowledge: ["handbook", "faq"], tools: [{ serverId: "docs", label: "Docs", readTools: 3 }, { serverId: "wiki", label: "Wiki", readTools: null }] },
   groups: [{ groupId: "g1", name: "产研组" }, { groupId: "g2", name: "设计组" }],
   accounts: [{ provider: "github", label: "GitHub" }, { provider: "jira", label: "Jira" }],
 };
@@ -50,7 +51,7 @@ describe("the dialog", () => {
     expect(dialog(o)!.getAttribute("aria-modal")).toBe("true");
     expect(o.$('[role="dialog"] h2')!.textContent).toBe("共享 甲");
     expect(rows(o).map((row) => [row.textContent, row.getAttribute("aria-checked")])).toEqual([
-      ["产研组", "true"], ["设计组", "false"], ["GitHub", "true"], ["Jira", "false"],
+      ["产研组", "true"], ["设计组", "false"], ["GitHub", "true"], ["Jira", "false"], ["知识库", "false"], ["只读工具", "true"],
     ]);
     expect(dialog(o)!.textContent).toContain("组成员可以在 Workbench 调用这个 Agent");
     expect(dialog(o)!.textContent).toContain("未选账号时仅共享 Agent");
@@ -65,9 +66,46 @@ describe("the dialog", () => {
     await o.click(rows(o)[2]!);
     await o.click(rows(o)[3]!);
     await o.click(o.byText('[role="dialog"] button', "保存"));
-    expect(bodies).toEqual([{ groupIds: ["g1", "g2"], pluginIds: ["jira"] }]);
+    expect(bodies).toEqual([{ groupIds: ["g1", "g2"], pluginIds: ["jira"], knowledge: false, readTools: true }]);
     expect(dialog(o)).toBeNull();
     expect(o.to("/session").length).toBe(sessionCalls);
+  });
+
+  test("the abilities that travel with the share list what would be lent and are sent as the owner set them", async () => {
+    const bodies: unknown[] = [];
+    const o = await open({}, [shares({ put: (body) => { bodies.push(body); return Response.json(CONFIG); } })]);
+    await o.click(share(o));
+    const text = dialog(o)!.textContent!;
+    expect(text).toContain("随共享提供的能力");
+    expect(text).toContain("群成员通过这个 Agent 提问时，它可以查阅它的知识库。知识库内容可能出现在回答里。");
+    expect(text).toContain("它可以用自己的只读工具查询数据，使用的是你的帐号凭据；写入和高风险操作不会开放。");
+    expect(o.$$('[role="dialog"] li').map((item) => item.textContent)).toEqual(["handbook", "faq", "Docs（3 个只读工具）", "Wiki（只读工具数暂不可知）"]);
+    await o.click(rows(o)[4]!);
+    await o.click(rows(o)[5]!);
+    expect(rows(o).slice(4).map((row) => row.getAttribute("aria-checked"))).toEqual(["true", "false"]);
+    await o.click(o.byText('[role="dialog"] button', "保存"));
+    expect(bodies).toEqual([{ groupIds: ["g1"], pluginIds: ["github"], knowledge: true, readTools: false }]);
+  });
+
+  test("an Agent without knowledge or read tools shows the switches disabled and never claims them, even if the saved share did", async () => {
+    const bodies: unknown[] = [];
+    const bare = { ...CONFIG, knowledge: true, readTools: true, capabilities: { knowledge: [], tools: [] } };
+    const o = await open({}, [shares({ get: () => Response.json(bare), put: (body) => { bodies.push(body); return Response.json(bare); } })]);
+    await o.click(share(o));
+    const abilities = rows(o).slice(4);
+    expect(abilities.map((row) => [row.getAttribute("aria-checked"), (row as unknown as HTMLButtonElement).disabled])).toEqual([["false", true], ["false", true]]);
+    expect(dialog(o)!.textContent).toContain("这个 Agent 没有知识库");
+    expect(dialog(o)!.textContent).toContain("这个 Agent 没有只读工具");
+    await o.click(abilities[0]!);
+    expect(abilities[0]!.getAttribute("aria-checked")).toBe("false");
+    await o.click(o.byText('[role="dialog"] button', "保存"));
+    expect(bodies).toEqual([{ groupIds: ["g1"], pluginIds: ["github"], knowledge: false, readTools: false }]);
+  });
+
+  test("a server that predates the abilities (no fields) opens with both off", async () => {
+    const o = await open({}, [shares({ get: () => Response.json({ groupIds: [], pluginIds: [], groups: [], accounts: [] }) })]);
+    await o.click(share(o));
+    expect(rows(o).map((row) => [row.textContent, row.getAttribute("aria-checked")])).toEqual([["知识库这个 Agent 没有知识库", "false"], ["只读工具这个 Agent 没有只读工具", "false"]]);
   });
 
   test("a failed save keeps the dialog open with the server's words and lets the owner retry", async () => {

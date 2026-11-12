@@ -229,6 +229,36 @@ CREATE TABLE IF NOT EXISTS account_channel_task_permissions (
 
 /** A grant references an Agent by owner and id; it never copies the Agent and never pins a revision. */
 export interface AgentGrantRef { ownerAccountId: string; agentId: string }
+
+/**
+ * What an owner lets travel with a Workbench share beyond the Agent itself. Both default to off: a row stored before these existed
+ * (a bare JSON array of plugin ids) decodes to neither.
+ */
+export interface WorkbenchShareChoices { knowledge: boolean; readTools: boolean }
+/** A reader treats an absent choice as off, so a caller that knows nothing of them keeps the old behaviour. */
+export type WorkbenchShareView = { pluginIds: string[]; revision: number } & Partial<WorkbenchShareChoices>;
+
+/** A share with neither choice on is stored exactly as before, a bare array, so only an opt-in changes the stored shape. */
+function encodeWorkbenchShare(pluginIds: string[], choices: WorkbenchShareChoices): string {
+  return choices.knowledge || choices.readTools ? JSON.stringify({ pluginIds, knowledge: choices.knowledge, readTools: choices.readTools }) : JSON.stringify(pluginIds);
+}
+
+/** Anything that is not a plugin array or a well-formed object decodes to a share that opens nothing. */
+function decodeWorkbenchShare(json: string): { pluginIds: string[] } & WorkbenchShareChoices {
+  const closed = { pluginIds: [], knowledge: false, readTools: false };
+  let value: unknown;
+  try { value = JSON.parse(json); } catch { return closed; }
+  if (Array.isArray(value)) return { pluginIds: value.filter((item): item is string => typeof item === "string"), knowledge: false, readTools: false };
+  if (typeof value !== "object" || value === null) return closed;
+  const record = value as { pluginIds?: unknown; knowledge?: unknown; readTools?: unknown };
+  if (!Array.isArray(record.pluginIds)) return closed;
+  return { pluginIds: record.pluginIds.filter((item): item is string => typeof item === "string"), knowledge: record.knowledge === true, readTools: record.readTools === true };
+}
+
+/** One record is written to every group of a share, so the rows agree; a choice counts only if every row has it. */
+function combinedChoices(rows: ReadonlyArray<WorkbenchShareChoices>): WorkbenchShareChoices {
+  return { knowledge: rows.length > 0 && rows.every(row => row.knowledge), readTools: rows.length > 0 && rows.every(row => row.readTools) };
+}
 export const GROUP_AGENT_LIMIT = 64;
 
 export interface AccountGroup {
@@ -625,11 +655,12 @@ export class AccountStore {
   }
 
   /** Owner consent is independent of administrator grants. Only groups the owner belongs to may receive it. */
-  setWorkbenchAgentShare(ownerAccountId: string, agentId: string, groupIds: string[], pluginIds: string[]): void {
+  setWorkbenchAgentShare(ownerAccountId: string, agentId: string, groupIds: string[], pluginIds: string[], choices: Partial<WorkbenchShareChoices> = {}): void {
     guarded(() => {
       identifier(ownerAccountId); identifier(agentId);
       if (!Array.isArray(groupIds) || !Array.isArray(pluginIds) || groupIds.length > 64 || pluginIds.length > 64) throw new AccountError("INVALID_INPUT");
       const groups = [...new Set(groupIds.map(identifier))], plugins = [...new Set(pluginIds.map(identifier))];
+      const stored = encodeWorkbenchShare(plugins, { knowledge: choices.knowledge === true, readTools: choices.readTools === true });
       this.db.transaction(() => {
         if (this.getUser(ownerAccountId)?.enabled !== true || groups.some(id => !this.groupsOf(ownerAccountId).some(group => group.groupId === id))) throw new AccountError("INVALID_INPUT");
         this.db.query("DELETE FROM workbench_agent_shares WHERE owner_account_id=? AND agent_id=?").run(ownerAccountId, agentId);
@@ -637,18 +668,19 @@ export class AccountStore {
         const revision = this.authorizationVersion();
         const insert = this.db.query("INSERT INTO workbench_agent_shares(owner_account_id,agent_id,group_id,plugin_ids_json,revision) VALUES(?,?,?,?,?)");
         for (const groupId of groups) {
-          insert.run(ownerAccountId, agentId, groupId, JSON.stringify(plugins), revision);
+          insert.run(ownerAccountId, agentId, groupId, stored, revision);
         }
         this.db.query("UPDATE account_authorization_version SET revision=revision+1 WHERE singleton=1").run();
       }).immediate();
     });
   }
 
-  workbenchAgentShare(ownerAccountId: string, agentId: string): { groupIds: string[]; pluginIds: string[] } {
+  workbenchAgentShare(ownerAccountId: string, agentId: string): { groupIds: string[]; pluginIds: string[] } & WorkbenchShareChoices {
     return guarded(() => {
       const rows = this.db.query("SELECT group_id,plugin_ids_json FROM workbench_agent_shares WHERE owner_account_id=? AND agent_id=? ORDER BY group_id")
         .all(identifier(ownerAccountId), identifier(agentId)) as Array<{ group_id: string; plugin_ids_json: string }>;
-      return { groupIds: rows.map(row => row.group_id), pluginIds: [...new Set(rows.flatMap(row => JSON.parse(row.plugin_ids_json) as string[]))] };
+      const decoded = rows.map(row => decodeWorkbenchShare(row.plugin_ids_json));
+      return { groupIds: rows.map(row => row.group_id), pluginIds: [...new Set(decoded.flatMap(item => item.pluginIds))], ...combinedChoices(decoded) };
     });
   }
 
@@ -665,7 +697,7 @@ export class AccountStore {
     });
   }
 
-  workbenchShareFor(userId: string, ref: AgentGrantRef): { pluginIds: string[]; revision: number } | null {
+  workbenchShareFor(userId: string, ref: AgentGrantRef): WorkbenchShareView | null {
     return guarded(() => {
       if (this.getUser(userId)?.enabled !== true || this.getUser(ref.ownerAccountId)?.enabled !== true) return null;
       const rows = this.db.query(`SELECT s.plugin_ids_json,s.revision FROM workbench_agent_shares s
@@ -673,19 +705,23 @@ export class AccountStore {
         JOIN account_group_members o ON o.group_id=s.group_id AND o.user_id=s.owner_account_id
         WHERE m.user_id=? AND s.owner_account_id=? AND s.agent_id=?`)
         .all(identifier(userId), identifier(ref.ownerAccountId), identifier(ref.agentId)) as Array<{ plugin_ids_json: string; revision: number }>;
-      return rows.length === 0 ? null : { pluginIds: [...new Set(rows.flatMap(row => JSON.parse(row.plugin_ids_json) as string[]))].sort(), revision: Math.max(...rows.map(row => row.revision)) };
+      if (rows.length === 0) return null;
+      const decoded = rows.map(row => decodeWorkbenchShare(row.plugin_ids_json));
+      return { pluginIds: [...new Set(decoded.flatMap(item => item.pluginIds))].sort(), revision: Math.max(...rows.map(row => row.revision)), ...combinedChoices(decoded) };
     });
   }
 
   /** Room calls must use the consent of the room's exact Group, never a different Group the caller belongs to. */
-  workbenchShareInGroup(groupId: string, ref: AgentGrantRef): { pluginIds: string[]; revision: number } | null {
+  workbenchShareInGroup(groupId: string, ref: AgentGrantRef): WorkbenchShareView | null {
     return guarded(() => {
       if (this.getUser(ref.ownerAccountId)?.enabled !== true) return null;
       const row = this.db.query(`SELECT s.plugin_ids_json,s.revision FROM workbench_agent_shares s
         JOIN account_group_members o ON o.group_id=s.group_id AND o.user_id=s.owner_account_id
         WHERE s.group_id=? AND s.owner_account_id=? AND s.agent_id=?`)
         .get(identifier(groupId), identifier(ref.ownerAccountId), identifier(ref.agentId)) as { plugin_ids_json: string; revision: number } | null;
-      return row === null ? null : { pluginIds: JSON.parse(row.plugin_ids_json) as string[], revision: row.revision };
+      if (row === null) return null;
+      const decoded = decodeWorkbenchShare(row.plugin_ids_json);
+      return { pluginIds: decoded.pluginIds, revision: row.revision, knowledge: decoded.knowledge, readTools: decoded.readTools };
     });
   }
 

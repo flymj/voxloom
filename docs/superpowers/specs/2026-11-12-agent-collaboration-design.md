@@ -182,6 +182,22 @@ an explicit consent step; it is not part of this program.
 Limits (depth, children per task, tasks per chain, cycle check) are the
 existing ones; no surface gets its own guard.
 
+**The share decides what travels** (owner decision, 2026-11-12: a shared Agent
+is not stripped by a hard-coded rule). A Workbench share carries two owner
+choices, `knowledge` and `readTools`, both off by default, so a stored share
+keeps its behaviour. A delegated run (1:1, room mention, default addressee,
+public turn-taking, and a peer a delegated lead starts, one code path) gets the
+Agent's own knowledge bases and the read-level tools of its own MCP servers
+under the owner's account only when its own share says so; each run reads its
+own Agent's share, never the lead's. Read level only: write, high-risk and
+unclassified tools stay closed, refused by the host at call time, and the
+requester's data and other accounts' data never enter. The choices are checked
+through the same revision as the plugin set, so changing them ends running
+tasks like a withdrawn plugin does. Peer cards show a shared viewer only the
+knowledge and tools the share lends. Letting the owner also open write tools
+after an explicit confirmation is a possible later addition, not part of this
+rule.
+
 The Workbench shows who led and who helped: each child call appears in the
 lead's transcript as a collapsible activity row (peer, brief, state, result
 excerpt), fed by the existing collaboration records.
@@ -283,6 +299,7 @@ Decisions:
 | C4 detached dispatch | done, e91f3fd6 |
 | C3b conversation mode as a plain chat (decision 1) | done, 46e4eb21; follow-through (event union, client leftovers, `team.ts`, chips and `@` menu only in rooms, decision 4) finished with C6 |
 | Limit defaults and unrestricted new teams | done, 3be7e65c |
+| Workbench share lends knowledge and read tools (§7, owner choice, default off) | implemented, uncommitted at the time of writing: `knowledge`/`readTools` on the share record, one run-shaping path in `service.ts`, read ceiling + live guard in the mount host, honest instruction and card facts, ShareDialog; knowledge through a real KnowLoom endpoint is not exercised (host gate and the coordinator path are) |
 | C6 Workbench room public turn-taking (decision 3) | implemented, uncommitted at the time of writing: relay in `rooms.ts`, caps in `src/chat/chain-limits.ts` shared with the Chat API relay, initiator is the human who started the chain |
 | C5 cards in rail/room/`@` menu, room default addressee, activity | implemented, uncommitted at the time of writing: session cards (64 KiB budget), `GET /agents/:ref/card`, `GET /conversations/:cid/activity` + cancel (polled, no push event), room `default_agent_json` and `PUT /rooms/:id/default-agent`; remaining: a box run with a real lead making a call (the harness tests drive stored call rows, not a scripted model), push instead of polling if wanted |
 

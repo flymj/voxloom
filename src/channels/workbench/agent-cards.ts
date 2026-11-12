@@ -4,7 +4,7 @@
  * owner, so `cardFacts: "profile"` hides facts from other accounts. The private instructions are never an input.
  */
 import { agentRecordLine, type AgentRecord } from "../../accounts/personal-tools/agent-record.ts";
-import { peerCardOf, peerFactsOf, type AgentPeerCard, type PeerFactsDefinition } from "../../accounts/agent-capability.ts";
+import { limitFactsToShare, peerCardOf, peerFactsOf, type AgentPeerCard, type PeerFactsDefinition } from "../../accounts/agent-capability.ts";
 import type { CatalogRow } from "../../accounts/agent-catalog.ts";
 import type { AgentGrantRef } from "../../accounts/store.ts";
 import type { WorkbenchCardCompact, WorkbenchCardFull, WorkbenchRoomCards } from "./collaboration-wire.ts";
@@ -23,6 +23,11 @@ const clip = (text: string, max: number): string => Array.from(text).slice(0, ma
 export interface WorkbenchCardsOptions {
   /** The derived facts of an Agent's definition (skill names, knowledge-base labels, MCP server ids); never its instructions. */
   definition(ref: AgentGrantRef): PeerFactsDefinition | null;
+  /**
+   * What the owner's Workbench share lends a run when `viewerId` reaches the Agent through it; null when the viewer has no such share
+   * (then the card follows the owner's `cardFacts` alone). Without it a shared Agent's card is not narrowed.
+   */
+  shareChoices?(viewerId: string, ref: AgentGrantRef): { knowledge?: boolean | undefined; readTools?: boolean | undefined } | null;
   now?: () => number;
 }
 
@@ -52,8 +57,10 @@ export class WorkbenchCards {
     const card = peerCardOf({ ownerAccountId: row.ownerAccountId, agentId: row.agentId, name: row.name, kind: row.kind, serviceProfile: row.serviceProfile,
       maxTaskRuntimeSeconds: row.maxTaskRuntimeSeconds, ...(definition === null ? {} : { facts: peerFactsOf(definition) }) },
     { ownerDisplayName: row.ownerDisplayName, viewer: viewerId === row.ownerAccountId ? "owner" : "other" });
+    const shared = !withFacts || viewerId === row.ownerAccountId ? null : this.options.shareChoices?.(viewerId, { ownerAccountId: row.ownerAccountId, agentId: row.agentId }) ?? null;
+    const shown = shared === null ? card : limitFactsToShare(card, { knowledge: shared.knowledge === true, readTools: shared.readTools === true });
     const record = this.#records.get(keyOf(row))?.record ?? null;
-    return record === null ? card : { ...card, record };
+    return record === null ? shown : { ...shown, record };
   }
 
   /** Null when the Agent has nothing to show, so its row carries no extra. */

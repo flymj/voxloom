@@ -17,6 +17,8 @@ import { PersonalControlStore } from "../../src/accounts/personal-tools/control-
 import { LoopScheduler } from "../../src/loops/scheduler.ts";
 import { CredentialStore } from "../../src/secrets/credential-store.ts";
 import { Registry } from "../../src/storage/registry.ts";
+import { writeSettings } from "../../src/config/settings.ts";
+import { startMockMcpServer } from "../fixtures/mcp-server.ts";
 import { removeBuiltinFixture } from "../helpers/plugin-builtins.ts";
 import { useClientDom, waitFor } from "../helpers/workbench-client-app.tsx";
 
@@ -24,7 +26,7 @@ const app = useClientDom();
 const closers: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const close of closers.splice(0).reverse()) await close(); });
 
-async function boot() {
+async function boot(options: { withCapabilities?: boolean } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "workbench-client-real-")));
   const paths = resolvePaths(root);
   const registry = Registry.open(paths.registryDb);
@@ -35,7 +37,13 @@ async function boot() {
   const layout = prepareAccountTenant(paths, owner.user.userId);
   const tenant = Registry.open(layout.paths.registryDb);
   const credentials = CredentialStore.open(layout.paths.credentialsFile);
+  const upstream = options.withCapabilities === true ? startMockMcpServer() : null;
+  if (upstream !== null) {
+    writeSettings(layout.paths, { mcpServers: [{ serverId: "quotes", label: "Quotes", url: upstream.url, transport: "streamable-http", auth: { kind: "bearer" }, readOnly: false, timeoutMs: 5000, createdAt: new Date().toISOString() } as never] });
+    credentials.putMcpCredential("quotes", { kind: "bearer", accessToken: upstream.accessToken });
+  }
   const agent = tenant.createAgent({ displayName: "Loop agent", modelId: "fixture:model", continuousTask: { enabled: true },
+    ...(upstream === null ? {} : { knowloomKbs: ["u:src/handbook"], mcpServers: ["quotes"] }),
     serviceProfile: { portrait: "engineering", specialty: "持续跟进", tagline: "盯住一件事", intro: "", example: "", strengths: ["跟踪进展", "定时汇报"], whenToCall: "需要长期盯的事项", notFor: "一次性问答" } });
   const connection = ensureWorkbenchConnection(tenant, credentials);
   const conversation = workbenchConversationId(agent.agentId);
@@ -49,7 +57,7 @@ async function boot() {
   const console_ = await startAdminConsole({ paths, port: 0, token: "console-e2e-token" });
   const host = await AppHost.start(paths, { workbench: { hostname: "127.0.0.1", port: 0 } });
   closers.push(async () => {
-    try { await host.close(); await console_.stop(); registry.close(); removeBuiltinFixture(root); } finally { scheduler.mockRestore(); }
+    try { await host.close(); await console_.stop(); upstream?.stop(); registry.close(); removeBuiltinFixture(root); } finally { scheduler.mockRestore(); }
   });
   const origin = new URL(host.workbenchOpenUrl!).origin;
   /** What the browser adds: the session cookie and the page's origin; paths are made absolute. */
@@ -187,6 +195,46 @@ describe("the client against a real Workbench", () => {
       const listed = await server.direct(`/conversations/${encodeURIComponent(server.conversation)}/loops`);
       expect(listed.body["loops"][0]).toMatchObject({ goal: "Track this issue", status: "paused", revision: 2 });
       expect(loops().textContent).toBe("持续任务 · 1");
+    } finally {
+      (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    }
+  }, 60000);
+
+  test("the owner sets what travels with the share through the dialog, and the server holds and returns exactly that", async () => {
+    const server = await boot({ withCapabilities: true });
+    const o = await mountOwner(server);
+    try {
+      const state = () => o.store.getState();
+      await until(() => state().session !== null, "session");
+      if (state().activeAgentId === null) await o.click(o.$(`[data-agent="${server.agent.agentId}"]`));
+      await until(() => state().activeAgentId === server.agent.agentId, "agent open");
+      const ownerId = server.owner.user.userId, agentId = server.agent.agentId;
+      expect((await server.direct(`/shares/${agentId}`)).body).toMatchObject({ knowledge: false, readTools: false,
+        capabilities: { knowledge: ["handbook"], tools: [{ serverId: "quotes", label: "Quotes", readTools: 2 }] } });
+      await o.click(o.$('[data-action-key="share"]'));
+      await until(() => o.$('[role="dialog"] h2')?.textContent === "共享 Loop agent", "share dialog");
+      expect(o.$$('[role="dialog"] li').map((item) => item.textContent)).toEqual(["handbook", "Quotes（2 个只读工具）"]);
+      const abilities = () => o.$$('[role="dialog"] [role="checkbox"]').slice(-2);
+      expect(abilities().map((row) => row.getAttribute("aria-checked"))).toEqual(["false", "false"]);
+      await o.click(abilities()[0]!);
+      await o.click(abilities()[1]!);
+      await o.click(o.byText('[role="dialog"] button', "保存"));
+      await until(() => server.accounts.workbenchAgentShare(ownerId, agentId).knowledge, "share saved");
+      expect(server.accounts.workbenchAgentShare(ownerId, agentId)).toMatchObject({ groupIds: [server.group.groupId], knowledge: true, readTools: true });
+      expect(server.accounts.workbenchShareFor(server.member.user.userId, { ownerAccountId: ownerId, agentId })).toMatchObject({ knowledge: true, readTools: true });
+      expect((await server.direct(`/shares/${agentId}`)).body).toMatchObject({ knowledge: true, readTools: true });
+      // Reopened, the dialog shows what is held; turning one off and saving narrows the stored share.
+      await until(() => o.$('[role="dialog"]') === null, "dialog closed");
+      await o.click(o.$('[data-action-key="share"]'));
+      await until(() => o.$('[role="dialog"] h2')?.textContent === "共享 Loop agent", "share dialog again");
+      expect(abilities().map((row) => row.getAttribute("aria-checked"))).toEqual(["true", "true"]);
+      await o.click(abilities()[1]!);
+      await o.click(o.byText('[role="dialog"] button', "保存"));
+      await until(() => !server.accounts.workbenchAgentShare(ownerId, agentId).readTools, "share narrowed");
+      expect(server.accounts.workbenchAgentShare(ownerId, agentId)).toMatchObject({ knowledge: true, readTools: false });
+      // The server refuses a choice for something the Agent does not have, whoever asks.
+      const bare = await server.direct(`/shares/${agentId}`, "PUT", { groupIds: [server.group.groupId], pluginIds: [], knowledge: "yes" });
+      expect(bare.status).toBe(400);
     } finally {
       (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     }

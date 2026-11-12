@@ -535,3 +535,51 @@ test("R13 read ceiling: a read-only Agent's writable server lists only read tool
   expect(asked).toEqual([]);
   expect(audit.filter(line => line.runRef === "ro" && line.tool === "submit_order").map(line => line.outcome)).toEqual(["refused_level"]);
 });
+
+test("a delegated share's read ceiling refuses write, high-risk and unclassified tools when they are called, not only in the list", async () => {
+  const upstream = startMockMcpServer({ extraTools: [
+    { name: "drop_everything", annotations: { readOnlyHint: false, destructiveHint: true } },
+    { name: "mystery" },
+    { name: "read_declared", annotations: { readOnlyHint: true } },
+  ] });
+  cleanup.push(() => upstream.stop());
+  const dir = mkdtempSync(join(tmpdir(), "voxloom-mcp-share-ceiling-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const store = CredentialStore.open(resolvePaths(dir).credentialsFile);
+  store.putMcpCredential("quotes", { kind: "bearer", accessToken: upstream.accessToken });
+  const configs = new Map<string, McpServerConfig>([["quotes", config(upstream, { readOnly: false })]]);
+  const audit: McpAuditLine[] = [];
+  const asked: string[] = [];
+  const mount = await startMcpMountServer({
+    resolveServer: (id) => configs.get(id) ?? null,
+    createClient: (c) => createMcpClient(store, c),
+    confirmation: { request: async (input) => { asked.push(input.tool); return "approved"; } },
+    audit: (line) => void audit.push(line),
+  });
+  cleanup.push(() => mount.close());
+  const rpc = async (token: string, method: string, params: unknown = {}) => {
+    const response = await fetch(mount.url, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+    return (await response.json()) as any;
+  };
+  let live = true;
+  const grant = mount.issueGrant({ runRef: "shared-read", serverIds: ["quotes"], readCeiling: true, guard: () => live });
+  const names = (await rpc(grant.token, "tools/list")).result.tools.map((tool: { name: string }) => tool.name).sort();
+  expect(names).toEqual(["quotes__broken", "quotes__get_quote", "quotes__read_declared"]);
+  // Calling an unlisted tool directly must be refused by the host, never forwarded upstream.
+  for (const tool of ["submit_order", "drop_everything", "mystery"]) {
+    const refused = await rpc(grant.token, "tools/call", { name: `quotes__${tool}`, arguments: {} });
+    expect(refused.result.isError).toBe(true);
+    expect(refused.result.content[0].text).toBe("只读 Agent 不能执行写操作");
+  }
+  expect(upstream.rpcCalls("tools/call").map((call) => call.tool)).toEqual([]);
+  expect(asked).toEqual([]);
+  expect(audit.filter((line) => line.runRef === "shared-read" && line.outcome === "refused_level").map((line) => line.tool).sort()).toEqual(["drop_everything", "mystery", "submit_order"]);
+  expect((await rpc(grant.token, "tools/call", { name: "quotes__read_declared", arguments: {} })).result.content[0].text).toBe("done read_declared");
+  // The share it was admitted under no longer holds: the next call is refused at once.
+  live = false;
+  expect((await rpc(grant.token, "tools/list")).result.tools).toEqual([]);
+  const revoked = await rpc(grant.token, "tools/call", { name: "quotes__get_quote", arguments: { symbol: "AAPL" } });
+  expect(revoked.result.isError).toBe(true);
+  expect(revoked.result.content[0].text).toBe("shared access revoked");
+  expect(upstream.rpcCalls("tools/call").map((call) => call.tool)).toEqual(["read_declared"]);
+});

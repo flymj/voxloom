@@ -120,6 +120,8 @@ export interface McpGrantLayerInput {
   restrict?: McpGrantRestriction | undefined;
   /** R13: read ceiling (a read-only Agent): tools judged above read are refused as `refused_level`. */
   readCeiling?: boolean | undefined;
+  /** Re-evaluated on every tools/list (tool = null) and tools/call of this layer's servers; false or a throw means revoked. */
+  guard?: ((serverId: string, tool: string | null) => boolean) | undefined;
   /** Held write calls of this layer wait on this port instead of the server's own. */
   confirmation?: McpConfirmationPort | undefined;
 }
@@ -138,6 +140,8 @@ export interface McpMountGrantInput {
   restrict?: McpGrantRestriction | undefined;
   /** R13: read ceiling for the base servers (a read-only Agent). */
   readCeiling?: boolean | undefined;
+  /** Re-evaluated on every tools/list (tool = null) and tools/call of the base servers; false or a throw means revoked. */
+  guard?: ((serverId: string, tool: string | null) => boolean) | undefined;
   /** Identity of the base servers for `onRoute`: a restricted group grant is `shared`, a member's own servers beside shared layers are `self`. */
   identity?: "shared" | "self" | undefined;
   /** More servers served under another identity; a serverId already in the base set is skipped (the base, i.e. the member's own copy, wins). */
@@ -211,6 +215,7 @@ interface Layer {
   principalAccountId: string | undefined;
   restrict: McpGrantRestriction | undefined;
   readCeiling: boolean;
+  guard: ((serverId: string, tool: string | null) => boolean) | undefined;
   confirmation: McpConfirmationPort | undefined;
   identity: "shared" | "self" | undefined;
   calls: number;
@@ -344,10 +349,9 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
 
   /** Restricted grants re-check their guard each time; a throwing guard counts as revoked. */
   const guarded = (grant: Grant, serverId: string, tool: string | null): boolean => {
-    const guard = layerOf(grant, serverId).restrict?.guard;
-    if (guard === undefined) return true;
+    const layer = layerOf(grant, serverId);
     try {
-      return guard(serverId, tool) === true;
+      return (layer.restrict?.guard?.(serverId, tool) ?? true) === true && (layer.guard?.(serverId, tool) ?? true) === true;
     } catch {
       return false;
     }
@@ -607,11 +611,11 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
       const add = (spec: McpGrantLayerInput, identity: Layer["identity"], fallbackConfirmation: McpConfirmationPort | undefined): void => {
         // One server id belongs to one layer: a duplicate keeps the earlier (the member's own) copy.
         const ids = [...new Set(spec.serverIds)].filter((id) => !byServer.has(id));
-        const layer: Layer = { serverIds: new Set(ids), scope: spec.scope, principalAccountId: spec.principalAccountId, restrict: spec.restrict, readCeiling: spec.readCeiling === true, confirmation: spec.confirmation ?? fallbackConfirmation, identity, calls: 0, writeCalls: 0, highCalls: 0 };
+        const layer: Layer = { serverIds: new Set(ids), scope: spec.scope, principalAccountId: spec.principalAccountId, restrict: spec.restrict, readCeiling: spec.readCeiling === true, guard: spec.guard, confirmation: spec.confirmation ?? fallbackConfirmation, identity, calls: 0, writeCalls: 0, highCalls: 0 };
         layers.push(layer);
         for (const id of ids) byServer.set(id, layer);
       };
-      add({ serverIds: input.serverIds, scope: input.scope, principalAccountId: input.principalAccountId, restrict: input.restrict, readCeiling: input.readCeiling }, input.identity, undefined);
+      add({ serverIds: input.serverIds, scope: input.scope, principalAccountId: input.principalAccountId, restrict: input.restrict, readCeiling: input.readCeiling, guard: input.guard }, input.identity, undefined);
       for (const extra of input.layers ?? []) add(extra, "shared", undefined);
       const grant: Grant = {
         grantId: randomUUID(), token, runRef: input.runRef, correlationId: input.correlationId, requesterSubjectId: input.requesterSubjectId,

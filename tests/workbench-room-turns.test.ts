@@ -16,7 +16,7 @@ const cleanup: Array<() => void> = [];
 afterEach(() => { for (const fn of cleanup.splice(0).reverse()) fn(); });
 const NAMES = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon"];
 
-async function fixture(agentCount = 3) {
+async function fixture(agentCount = 3, choices: { knowledge?: boolean; readTools?: boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), "voxloom-room-turns-")), registry = Registry.open(join(root, "registry.db"));
   const ledger = ChannelTaskLedger.open(root);
   cleanup.push(() => { ledger.close(); registry.close(); rmSync(root, { recursive: true, force: true }); });
@@ -28,7 +28,7 @@ async function fixture(agentCount = 3) {
   const refs = agents.map(({ ownerAccountId, agentId }) => ({ ownerAccountId, agentId }));
   const rooms = new WorkbenchRooms({ registry, ledger: () => ledger,
     catalog: { rowsOf: id => agents.filter(row => row.ownerAccountId === id) as never, get: r => agents.find(row => row.ownerAccountId === r.ownerAccountId && row.agentId === r.agentId) as never ?? null },
-    shareInGroup: (id, r) => id === group.groupId && agents.some(row => row.ownerAccountId === r.ownerAccountId && row.agentId === r.agentId) ? { pluginIds: ["github"], revision: 3 } : null });
+    shareInGroup: (id, r) => id === group.groupId && agents.some(row => row.ownerAccountId === r.ownerAccountId && row.agentId === r.agentId) ? { pluginIds: ["github"], revision: 3, ...choices } : null });
   const call = (path: string, body?: unknown, user = owner, method?: string) => rooms.handle(new Request(`http://localhost/api/workbench/v1${path}`,
     { method: method ?? (body === undefined ? "GET" : "POST"), ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }) }), user, "connection");
   const created = await call("/rooms", { groupId: group.groupId, title: "Planning", memberIds: [member.userId], agentRefs: refs });
@@ -194,4 +194,16 @@ test("nothing but a room execution's own result is parsed: other conversations, 
   expect(seen).toEqual([]);
   deliver({});
   expect(seen).toEqual([`${first!.conversationId}:${first!.messageId}:@Beta 你说`]);
+});
+
+test("a relayed run gets the choices of its own Agent's share, never the speaker's, and none when the share opts into nothing", async () => {
+  for (const choices of [{}, { knowledge: true, readTools: true }]) {
+    const f = await fixture(3, choices);
+    await f.say("@Alpha 请协调", f.member);
+    f.settle({ Alpha: "我先答。@Beta 请补充细节。" });
+    const relayed = named(f, "Beta")[0]!;
+    const request = { agent: { ownerAccountId: relayed.agentOwnerId, agentId: relayed.agentId, revision: 2 }, source: { provider: "workbench" as const, connectionScope: relayed.connectionScope, conversationId: relayed.conversationId, messageId: relayed.messageId } };
+    const delegation = { kind: "account_share" as const, installationId: relayed.installationId, requester: { subjectKind: "account" as const, subjectId: f.member.userId, displayName: "M" }, pluginIds: ["github"], shareRevision: relayed.capabilitySource!.bindingEpoch };
+    expect(f.rooms.shareChoices(request, delegation)).toEqual({ knowledge: choices.knowledge === true, readTools: choices.readTools === true });
+  }
 });

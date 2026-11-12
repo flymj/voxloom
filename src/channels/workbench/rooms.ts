@@ -2,11 +2,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { AgentCatalog, CatalogRow } from "../../accounts/agent-catalog.ts";
 import { accountFailure, accountJson, AccountHttpError, readAccountJson } from "../../accounts/http.ts";
-import type { AccountUser, AgentGrantRef } from "../../accounts/store.ts";
+import type { AccountUser, AgentGrantRef, WorkbenchShareView } from "../../accounts/store.ts";
 import { PLATFORM_OWNER_ACCOUNT_ID, type ChannelTaskLedger, type IntakeView, type SubmitIntakeInput } from "../../accounts/personal-tools/channel-ledger.ts";
 import type { PersonalAdmittedRequest } from "../../accounts/personal-tools/model.ts";
 import type { TaskDelegation } from "../../accounts/personal-tools/team-snapshot.ts";
-import type { ChildDelegation } from "../../accounts/personal-tools/delegated-surface.ts";
+import { NO_SHARE_CHOICES, shareChoicesOf, type ChildDelegation, type ShareChoices } from "../../accounts/personal-tools/delegated-surface.ts";
 import { mentionedAgents } from "../../chat/mentions.ts";
 import { CHAIN_RUNS, CHAIN_RUNS_PER_AGENT } from "../../chat/chain-limits.ts";
 import type { ChatActor } from "../../chat/model.ts";
@@ -16,7 +16,7 @@ import type { WorkbenchStoredMessage } from "./model.ts";
 
 interface Options {
   registry: Registry; catalog: Pick<AgentCatalog, "rowsOf" | "get">; ledger(): ChannelTaskLedger | null;
-  shareInGroup(groupId: string, ref: AgentGrantRef): { pluginIds: string[]; revision: number } | null;
+  shareInGroup(groupId: string, ref: AgentGrantRef): WorkbenchShareView | null;
   cards?: Pick<WorkbenchCards, "roomCards" | "compact">;
 }
 interface Room { room_id: string; group_id: string; creator_id: string; title: string; members_json: string; agents_json: string; default_agent_json: string | null }
@@ -273,6 +273,25 @@ export class WorkbenchRooms {
       && samePlugins(delegation.pluginIds, JSON.parse(row.plugins_json) as string[]) && this.live(row));
   }
   /**
+   * What the owner's share to the room's Group lets travel with this run. Read from the share as it is now, and only while the
+   * run is still live under the revision it was admitted with: any change to the share bumps that revision, so what is returned is
+   * what the owner agreed to when the run was admitted. Anything unverifiable is off.
+   */
+  shareChoices(request: Pick<PersonalAdmittedRequest, "agent" | "source">, delegation: TaskDelegation): ShareChoices {
+    const conversationId = request.source.conversationId;
+    if (conversationId.startsWith("roomchild:")) {
+      if (!this.liveChildDelegation(request, delegation)) return NO_SHARE_CHOICES;
+      const room = this.room(conversationId.split(":")[1]!);
+      const share = room === null ? null : this.options.shareInGroup(room.group_id, request.agent);
+      return share !== null && share.revision === delegation.shareRevision ? shareChoicesOf(share) : NO_SHARE_CHOICES;
+    }
+    if (!this.liveDelegation(request, delegation)) return NO_SHARE_CHOICES;
+    const row = (this.db.query("SELECT * FROM workbench_discussion_executions WHERE conversation_id=? AND message_id=?").all(conversationId, request.source.messageId) as Execution[])[0];
+    if (row === undefined) return NO_SHARE_CHOICES;
+    const room = this.room(row.room_id), share = room === null ? null : this.options.shareInGroup(room.group_id, request.agent);
+    return share !== null && share.revision === delegation.shareRevision ? shareChoicesOf(share) : NO_SHARE_CHOICES;
+  }
+  /**
    * The Agents a lead running for `requesterId` in this room may dispatch to, read from the current room and share state:
    * nothing unless the requester is still a member, and only roster Agents whose share to the room's Group still holds.
    * Each peer carries the delegation a direct @mention of it in this room would run under.
@@ -284,7 +303,7 @@ export class WorkbenchRooms {
       const share = this.options.shareInGroup(room.group_id, ref), row = this.options.catalog.get(ref);
       if (share === null || row === null) return [];
       const conversationId = `roomchild:${room.room_id}:${requesterId}:${ref.ownerAccountId}:${encodeURIComponent(ref.agentId)}`;
-      return [{ ref, row, delegation: { conversationId, installationId: installation(conversationId), pluginIds: share.pluginIds, shareRevision: share.revision } }];
+      return [{ ref, row, delegation: { conversationId, installationId: installation(conversationId), pluginIds: share.pluginIds, shareRevision: share.revision, shareChoices: shareChoicesOf(share) } }];
     });
   }
   /** The liveness of a peer started by a room lead: same membership, roster and share rules as a direct room task, with no execution row of its own. */

@@ -30,6 +30,11 @@ import { writeProvisionsRoot } from "../src/config/provisions.ts";
 import type { ExecutorLinkServer } from "../src/executor/link-server.ts";
 import { RuntimeHost } from "../src/runtime/runtime-host.ts";
 import { Registry } from "../src/storage/registry.ts";
+import { prepareAccountTenant } from "../src/accounts/tenant-layout.ts";
+import { writeSettings } from "../src/config/settings.ts";
+import { CredentialStore } from "../src/secrets/credential-store.ts";
+import { createMcpMountHost, type McpMountHost } from "../src/mcp/mount-host.ts";
+import { startMockMcpServer, type MockMcpServer } from "./fixtures/mcp-server.ts";
 
 const USER = "11111111-1111-4111-8111-111111111111";
 const LEAD_OWNER = "22222222-2222-4222-8222-222222222222";
@@ -67,6 +72,7 @@ function fakeUpstream() {
     ALPHA: { results: [], requests: 0, resolved: [], missing: [] }, BETA: { results: [], requests: 0, resolved: [], missing: [] },
   };
   const allNames = new Set<string>();
+  const hold = { released: false };
   const server = Bun.serve({
     hostname: "127.0.0.1", port: 0, idleTimeout: 0,
     async fetch(request) {
@@ -106,7 +112,7 @@ function fakeUpstream() {
       if (make === undefined) return respond({ role: "assistant", content: finals[who] ?? "Done." }, "stop");
       const turn = make({ results, userText: texts[markerIndex]!, names });
       if (turn === "block") {
-        for (let i = 0; i < 3200 && !request.signal.aborted; i += 1) await Bun.sleep(25);
+        for (let i = 0; i < 3200 && !request.signal.aborted && !hold.released; i += 1) await Bun.sleep(25);
         return new Response("aborted", { status: 499 });
       }
       const wanted = flat(turn.tool);
@@ -117,10 +123,10 @@ function fakeUpstream() {
     },
   });
   cleanups.push(() => server.stop(true));
-  return { url: `http://127.0.0.1:${server.port}`, scripts, finals, seen, allNames };
+  return { url: `http://127.0.0.1:${server.port}`, scripts, finals, seen, allNames, hold };
 }
 
-async function fixture(options: { delegated?: boolean; markInstructions?: boolean } = {}) {
+async function fixture(options: { delegated?: boolean; markInstructions?: boolean; mcp?: { choices: { knowledge: boolean; readTools: boolean } } } = {}) {
   hostStarts = spyOn(RuntimeHost, "start"); // the parent process must never start a Runtime for a personal task
   const root = tmp("a2a-exec-");
   const paths = resolvePaths(root);
@@ -131,17 +137,28 @@ async function fixture(options: { delegated?: boolean; markInstructions?: boolea
   const proxy = ensureLlmProxy(root); cleanups.push(() => proxy.stop());
   const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
   const agents = {} as Record<AgentName, { agentId: string; revision: number }>;
+  // The lead's owner has a writable MCP server in its own tenant, with its own credential; the mock upstream serves a read tool and a write tool.
+  let mcpHost: McpMountHost | undefined, mock: MockMcpServer | undefined;
+  if (options.mcp !== undefined) {
+    mock = startMockMcpServer(); cleanups.push(() => mock!.stop());
+    const tenant = prepareAccountTenant(paths, LEAD_OWNER).paths;
+    writeSettings(tenant, { mcpServers: [{ serverId: "quotes", label: "Quotes", url: mock.url, transport: "streamable-http", auth: { kind: "bearer" }, readOnly: false, timeoutMs: 5000, createdAt: new Date().toISOString() } as never] });
+    CredentialStore.open(tenant.credentialsFile).putMcpCredential("quotes", { kind: "bearer", accessToken: mock.accessToken });
+    mcpHost = createMcpMountHost({ paths, credentials: CredentialStore.open(paths.credentialsFile) }); cleanups.push(() => mcpHost!.close());
+  }
   for (const name of AGENT_NAMES) {
-    const created = registry.createAgent({ displayName: name[0] + name.slice(1).toLowerCase(), modelId: "fixture.model", instructions: options.markInstructions === true ? `Be brief. ${marker(name)}` : "Be brief." });
+    const created = registry.createAgent({ displayName: name[0] + name.slice(1).toLowerCase(), modelId: "fixture.model", instructions: options.markInstructions === true ? `Be brief. ${marker(name)}` : "Be brief.",
+      ...(options.mcp === undefined ? {} : { mcpServers: ["quotes"] }) });
     agents[name] = { agentId: created.agentId, revision: created.revision };
   }
   const driver: PersonalActionDriver = { async *execute() { yield { kind: "completed", payload: { ok: true } }; } };
   let server: ExecutorLinkServer | null = null;
   const runRefs: string[] = [];
   const runScopes = new Map<string, ExecutorWorkspaceScope>();
+  const dispatched: Array<Parameters<PersonalExecutorLink["dispatchRun"]>[0]> = [];
   const observed: PersonalExecutorLink = {
     isLive: () => server?.isLive() === true,
-    dispatchRun: input => { const p = server!.dispatchRun(input); void p.then(r => { runRefs.push(r.runRef); if (input.workspace !== undefined) runScopes.set(r.runRef, input.workspace); }, () => undefined); return p; },
+    dispatchRun: input => { dispatched.push(input); const p = server!.dispatchRun(input); void p.then(r => { runRefs.push(r.runRef); if (input.workspace !== undefined) runScopes.set(r.runRef, input.workspace); }, () => undefined); return p; },
     resumeRun: (ref, input) => server!.resumeRun(ref, input),
     runStatus: ref => server!.runStatus(ref),
     cancelRun: ref => server!.cancelRun(ref),
@@ -159,9 +176,12 @@ async function fixture(options: { delegated?: boolean; markInstructions?: boolea
         .map(n => ({ ownerAccountId: PEER_OWNER, agentId: agents[n].agentId, revision: agents[n].revision, name: n, summary: `${n} agent`, maxTaskRuntimeSeconds: 300,
           delegation: { conversationId: `sharedchild:${requesterId}:${PEER_OWNER}:${agents[n].agentId}`, installationId: "wbshare:peer", pluginIds: [], shareRevision: 1 } })) }) },
     ...(options.delegated === true ? { isWorkbenchShareLive: () => true } : {}),
-    execution: { paths, executor: { link: () => (server === null ? null : observed), boundaryVerified: () => true }, driver, loadAgent: (_p, ref) => registry.getAgent(ref.agentId) ?? loadTenantAgentDefinition(_p, ref) },
+    ...(options.mcp === undefined ? {} : { workbenchShareChoices: () => options.mcp!.choices }),
+    execution: { paths, executor: { link: () => (server === null ? null : observed), boundaryVerified: () => true }, driver, ...(mcpHost === undefined ? {} : { mcp: mcpHost }), loadAgent: (_p, ref) => registry.getAgent(ref.agentId) ?? loadTenantAgentDefinition(_p, ref) },
   });
   cleanups.push(() => service.close());
+  // Reading the owner's own MCP data marks the run's visibility; the real coordinator does this in production (see the Workbench group-sharing e2e).
+  if (mcpHost !== undefined) service.setChannelPublisher({ protectKnowledge: () => {} } as never);
 
   const linkDir = tmp("exe-link-"); chmodSync(linkDir, 0o750);
   const executorRoot = tmp("exe-root-"); chmodSync(executorRoot, 0o700);
@@ -233,7 +253,7 @@ async function fixture(options: { delegated?: boolean; markInstructions?: boolea
       return row.physical_path;
     } finally { bindings.close(); }
   };
-  return { root, executorRoot, registry, upstream, service, side, agents, runRefs, start, startShared, untilShared, until, calls, untilCall, workspaceOf, stderr };
+  return { root, executorRoot, registry, upstream, service, side, agents, runRefs, dispatched, mock, start, startShared, untilShared, until, calls, untilCall, workspaceOf, stderr };
 }
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 const target = (f: Fixture, name: AgentName) => ({ agent_id: f.agents[name].agentId, owner_account_id: USER });
@@ -496,4 +516,50 @@ test("h) a detached child outlives its Workbench lead and the follow-up turn arr
   // Lead turn, child, follow-up turn: three runs through the executor.
   expect(f.runRefs).toHaveLength(3);
   expect(hostStarts!).toHaveBeenCalledTimes(0);
+}, 120_000);
+
+const rpcAt = async (grant: { url: string; token: string }, method: string, params: unknown = {}) => {
+  const response = await fetch(grant.url, { method: "POST", headers: { authorization: `Bearer ${grant.token}`, "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+  return await response.json() as any;
+};
+
+test("i) a shared run whose owner lends read tools sees the read tool through the executor, and the host refuses the write tool when it is called", async () => {
+  const f = await fixture({ delegated: true, mcp: { choices: { knowledge: false, readTools: true } } });
+  f.upstream.scripts.ALPHA = [ctx => ({ tool: ctx.names.find(n => n.includes("quotes__get_quote")) ?? "quotes__get_quote", args: { symbol: "AAPL" } }), () => "block"];
+  const lead = await f.startShared("ALPHA", "look up");
+  for (let i = 0; i < 2400 && f.upstream.seen.ALPHA.results.length < 1; i += 1) await Bun.sleep(25);
+  expect(f.upstream.seen.ALPHA.missing).toEqual([]);
+  expect(f.upstream.seen.ALPHA.results[0]).toContain("quote AAPL 123.45");
+  const names = [...f.upstream.allNames];
+  expect(names.some(n => n.includes("quotes__get_quote"))).toBe(true);
+  expect(names.some(n => n.includes("quotes__submit_order"))).toBe(false);
+  // The grant the executor holds for this run: the owner's server, read tools only, enforced by the host when the tool is called.
+  const grant = f.dispatched[0]!.mcp!;
+  expect(grant.servers.map(server => server.serverId)).toEqual(["quotes"]);
+  const listed = (await rpcAt(grant, "tools/list")).result.tools.map((tool: { name: string }) => tool.name).sort();
+  expect(listed).toEqual(["quotes__broken", "quotes__get_quote"]);
+  const write = await rpcAt(grant, "tools/call", { name: "quotes__submit_order", arguments: { symbol: "AAPL", quantity: 1 } });
+  expect(write.result.isError).toBe(true);
+  expect(write.result.content[0].text).toBe("只读 Agent 不能执行写操作");
+  expect(f.mock!.rpcCalls("tools/call").map(call => call.tool)).toEqual(["get_quote"]);
+  // The record under the owner's account shows the shared run attached the MCP service and what it called.
+  const trace = await f.service.trace(LEAD_OWNER, lead.request.requestId, { after: 0, limit: 500 });
+  expect(trace.steps.map(step => step.kind)).toContain("mcp.attached");
+  await f.service.cancelTask(LEAD_OWNER, lead.request.requestId);
+  for (let i = 0; i < 400 && (await f.service.task(LEAD_OWNER, lead.request.requestId)).status !== "cancelled"; i += 1) await Bun.sleep(25);
+  f.upstream.hold.released = true;
+  expect((await f.service.task(LEAD_OWNER, lead.request.requestId)).status).toBe("cancelled");
+}, 120_000);
+
+test("j) a shared run whose owner lends nothing has no MCP grant and no such tool, though the Agent has the server configured", async () => {
+  const f = await fixture({ delegated: true, mcp: { choices: { knowledge: false, readTools: false } } });
+  f.upstream.scripts.ALPHA = [() => ({ tool: "quotes__get_quote", args: { symbol: "AAPL" } })];
+  f.upstream.finals.ALPHA = "A-FINAL-ANSWER";
+  const lead = await f.startShared("ALPHA", "look up");
+  const done = await f.untilShared(lead.request.requestId);
+  expect(done.status).toBe("completed");
+  expect(f.dispatched[0]!.mcp).toBeUndefined();
+  expect(f.upstream.seen.ALPHA.missing).toEqual(["quotes__get_quote"]);
+  expect([...f.upstream.allNames].some(n => n.includes("quotes__"))).toBe(false);
+  expect(f.mock!.rpcCalls("tools/call")).toEqual([]);
 }, 120_000);

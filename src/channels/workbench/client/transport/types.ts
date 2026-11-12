@@ -164,8 +164,21 @@ export interface TaskModeSaved {
 export interface ShareConfig {
   groupIds: string[];
   pluginIds: string[];
+  /** What travels with the share besides the Agent; absent from an older server, which means off. */
+  knowledge?: boolean;
+  readTools?: boolean;
   groups: Array<{ groupId: string; name: string }>;
   accounts: Array<{ provider: string; label: string }>;
+  /** What the owner would be lending with each choice: the Agent's knowledge-base labels and MCP servers (read-tool count when known). */
+  capabilities?: { knowledge: string[]; tools: Array<{ serverId: string; label: string; readTools: number | null }> };
+}
+
+/** What the owner chose to share, as PUT /shares/:agentId takes it. */
+export interface ShareChoice {
+  groupIds: string[];
+  pluginIds: string[];
+  knowledge: boolean;
+  readTools: boolean;
 }
 
 export interface RoomOptionGroup {

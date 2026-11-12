@@ -21,6 +21,20 @@ test("compact and full cards follow the viewer's relation to the owner and the o
   expect(Object.keys(compact).sort()).toEqual(["notFor", "specialty", "strengths", "tagline", "whenToCall"]);
 });
 
+test("through a Workbench share a card lists only the knowledge and tools a shared run will have; the owner and a viewer with no share keep the owner's cardFacts", () => {
+  const through = (choices: { knowledge?: boolean; readTools?: boolean } | null) => new WorkbenchCards({ definition: () => ({ skills: [{ name: "sql-lint" }], knowloomKbs: ["u:me/handbook"], mcpServers: ["docs-mcp"] } as never),
+    shareChoices: (viewer) => viewer === VIEWER ? choices : null });
+  expect(through({}).full(VIEWER, row())).toMatchObject({ skills: ["sql-lint"], knowledge: [], tools: [] });
+  expect(through({ knowledge: true }).full(VIEWER, row())).toMatchObject({ knowledge: ["handbook"], tools: [] });
+  expect(through({ readTools: true }).full(VIEWER, row())).toMatchObject({ knowledge: [], tools: ["docs-mcp"] });
+  expect(through({ knowledge: true, readTools: true }).full(VIEWER, row())).toMatchObject({ knowledge: ["handbook"], tools: ["docs-mcp"] });
+  // cardFacts "profile" still hides everything, whatever the share lends.
+  expect(through({ knowledge: true, readTools: true }).full(VIEWER, row({ cardFacts: "profile" }))).toMatchObject({ skills: [], knowledge: [], tools: [] });
+  // The owner sees the Agent as it is; a viewer who has no share for it is not narrowed by one.
+  expect(through({}).full(OWNER, row())).toMatchObject({ knowledge: ["handbook"], tools: ["docs-mcp"] });
+  expect(through(null).full(VIEWER, row())).toMatchObject({ knowledge: ["handbook"], tools: ["docs-mcp"] });
+});
+
 test("an Agent without profile text has no compact card and a full card that says so", () => {
   const empty = row({ specialty: "", intro: "", strengths: [], whenToCall: "", notFor: "" });
   expect(cards().compact(VIEWER, empty)).toBeNull();

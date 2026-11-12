@@ -16,4 +16,10 @@ export function surfaceOfConversation(conversationId: string): DelegatedSurface 
 }
 
 /** How a peer is opened from a delegated surface: exactly the delegation a direct open of that peer on the same surface would carry. */
-export interface ChildDelegation { conversationId: string; installationId: string; pluginIds: string[]; shareRevision: number }
+export interface ChildDelegation { conversationId: string; installationId: string; pluginIds: string[]; shareRevision: number; shareChoices?: ShareChoices }
+
+/** What the owner's share lets travel with a delegated run besides the Agent itself. An absent value means off. */
+export interface ShareChoices { knowledge: boolean; readTools: boolean }
+export const NO_SHARE_CHOICES: ShareChoices = { knowledge: false, readTools: false };
+export const shareChoicesOf = (share: { knowledge?: boolean | undefined; readTools?: boolean | undefined } | null): ShareChoices =>
+  share === null ? NO_SHARE_CHOICES : { knowledge: share.knowledge === true, readTools: share.readTools === true };

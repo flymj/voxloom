@@ -1,4 +1,4 @@
-import type { RoomOptions, RoomRoster, SessionRoom, ShareConfig, WorkbenchCardFull } from "../transport/types.ts";
+import type { RoomOptions, RoomRoster, SessionRoom, ShareChoice, ShareConfig, WorkbenchCardFull } from "../transport/types.ts";
 import { guard, openAgent, refreshSession, type ActionContext } from "./actions.ts";
 
 /** The share choices of one of the signed-in account's own Agents, and what can be chosen. */
@@ -6,7 +6,7 @@ export function loadShare(context: ActionContext, agentId: string): Promise<Shar
   return context.api.request<ShareConfig>(`/shares/${encodeURIComponent(agentId)}`);
 }
 
-export async function saveShare(context: ActionContext, agentId: string, choice: { groupIds: string[]; pluginIds: string[] }): Promise<void> {
+export async function saveShare(context: ActionContext, agentId: string, choice: ShareChoice): Promise<void> {
   const generation = context.getState().generation;
   await context.api.request(`/shares/${encodeURIComponent(agentId)}`, { method: "PUT", body: choice });
   guard(context, generation);
