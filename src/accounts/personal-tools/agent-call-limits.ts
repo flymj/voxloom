@@ -15,6 +15,14 @@ export const AGENT_CALL_LIMITS = Object.freeze({
   defaultWaitSeconds: 120,
   maxWaitSeconds: 600,
   /** Bounds of the text the model may send and the text it gets back. */
+  /** Unsettled detached children per lead conversation; a fifth is refused. */
+  maxDetachedPerConversation: 4,
+  /** Detached children one original request (its whole chain, follow-up turns included) may create, and so the follow-up turns it can cause. */
+  maxDetachedPerChain: 8,
+  /** Follow-up turns one original request may cause in total (every delivered system follow-up counts, a re-delivery after send_input included). */
+  maxFollowupTurnsPerChain: 8,
+  /** Wall-clock ceiling of one detached child (seconds); the target's own limit applies below it, an unlimited target is held to it. No admin runtime limit exists to take it from. */
+  detachedRuntimeCeilingSeconds: 6 * 3_600,
   messageMaxChars: 32_000,
   resultMaxChars: 60_000,
 } as const);

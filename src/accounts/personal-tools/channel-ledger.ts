@@ -1544,6 +1544,14 @@ export class ChannelTaskLedger {
       return row ? intakeView(row) : null;
     });
   }
+  /** The intake a sender's message of this exact id produced in one conversation (null when none); the identity `submitIntake` dedupes on. */
+  findIntakeByMessage(input: { provider: ChannelProvider; sender: ChannelSender; conversationId: string; messageId: string; agentOwnerId: string; agentId: string }): IntakeView | null {
+    const sourceKey = JSON.stringify([oneOf(input.provider, PROVIDERS), connectionScope(input.provider, sender(input.sender)), ident(input.conversationId), ident(input.messageId), uuid(input.agentOwnerId), ident(input.agentId)]);
+    return this.#read(() => {
+      const row = this.#db.query<IntakeRow, [string]>(`SELECT ${INTAKE_COLS} FROM intake WHERE source_key=?`).get(sourceKey);
+      return row ? intakeView(row) : null;
+    });
+  }
   /** Accepted answers of this task, in receipt order; no unrelated conversation can be selected by recency. */
   listTaskReplies(requestId: string): IntakeView[] {
     const id = uuid(requestId);

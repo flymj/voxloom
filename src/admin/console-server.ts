@@ -1469,6 +1469,9 @@ export async function startAdminConsole(options: {
         loopScheduler.recover();
         const activeLoopScheduler = loopScheduler;
         personalService.setLoopLeaseGuard(() => activeLoopScheduler.ownsLease());
+        // Detached agent_call children report back to the conversation that dispatched them; calls that did not survive a restart settle first.
+        personalService.bindDetachedChannel({ conversationOf: requestId => coordinator.agentCallConversation(requestId), notify: callId => coordinator.notifyAgentCallSettled(callId) });
+        personalService.reconcileDetachedCalls();
         coordinator.start();
         loopScheduler.start();
       } catch {

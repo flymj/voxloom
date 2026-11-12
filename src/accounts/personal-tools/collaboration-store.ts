@@ -99,6 +99,13 @@ ALTER TABLE agent_artifact_grants_v16 RENAME TO agent_artifact_grants;
 CREATE INDEX agent_artifact_grants_grantee ON agent_artifact_grants(grantee_request_id);
 `;
 
+/**
+ * A detached call (design 2026-11-12 §8) is marked by this first element of its `path_json`; the schema has no column for it and gains none.
+ * Descendants inherit their parent's path, so everything below a detached call carries the marker and can itself never be detached.
+ * It cannot collide with an agent key (`owner/agent`).
+ */
+export const DETACHED_PATH_MARKER = "~detached";
+
 export type PersonalCollaborationErrorCode = "invalid_input" | "not_found" | "conflict" | "terminal";
 export class PersonalCollaborationError extends Error {
   constructor(readonly code: PersonalCollaborationErrorCode) { super(code); this.name = "PersonalCollaborationError"; }
@@ -111,6 +118,8 @@ export interface AgentCallRecord {
   callerOwnerAccountId: string; callerAgentId: string; targetOwnerAccountId: string; targetAgentId: string;
   depth: number; path: string[]; state: AgentCallState; reason: string | null; resultText: string | null; question: string | null;
   deadlineAt: number | null; createdAt: number; updatedAt: number;
+  /** Submitted with `detached: true` (see DETACHED_PATH_MARKER). */
+  detached: boolean;
   /** Remote artifacts this call saw but did not import (v13); never backed by a store revision. */
   externalRefs: ExternalArtifactRef[];
   /** Where the remote Agent card lives and how to authenticate (v14); null before the target was recorded. */
@@ -162,6 +171,7 @@ const callRecord = (r: CallRow): AgentCallRecord => ({
   callerOwnerAccountId: r.caller_owner_account_id, callerAgentId: r.caller_agent_id, targetOwnerAccountId: r.target_owner_account_id,
   targetAgentId: r.target_agent_id, depth: r.depth, path: JSON.parse(r.path_json) as string[], state: r.state, reason: r.reason,
   resultText: r.result_text, question: r.question, deadlineAt: r.deadline_at === 0 ? null : r.deadline_at, createdAt: r.created_at, updatedAt: r.updated_at,
+  detached: (JSON.parse(r.path_json) as string[])[0] === DETACHED_PATH_MARKER,
   externalRefs: parseRefs(r.external_refs_json),
   remoteCardUrl: r.remote_card_url ?? null, remoteAuth: r.remote_auth ?? null,
   remoteReconciledAt: r.remote_reconciled_at ?? null, remoteReconcileReason: r.remote_reconcile_reason ?? null,
@@ -389,6 +399,31 @@ export class PersonalCollaborationStore {
     const n = Math.min(Math.max(int(limit, 1), 1), 100);
     return this.#db.query<CallRow, [string, string, number]>(`SELECT * FROM agent_calls WHERE child_kind='personal' AND target_owner_account_id=? AND target_agent_id=?
       ORDER BY created_at DESC,call_id LIMIT ?`).all(text(target.ownerAccountId), text(target.agentId), n).map(callRecord);
+  }
+  /** Detached calls of one user that are not terminal yet, oldest first; bounded because a conversation may hold only a few. */
+  unsettledDetached(userId: string, limit = 200): AgentCallRecord[] {
+    return this.#db.query<CallRow, [string, string, number]>(`SELECT * FROM agent_calls WHERE user_id=? AND json_extract(path_json,'$[0]')=? AND state NOT IN (${TERMINAL_SQL})
+      ORDER BY created_at,call_id LIMIT ?`).all(text(userId), DETACHED_PATH_MARKER, Math.min(Math.max(int(limit, 1), 1), 500)).map(callRecord);
+  }
+  /** Detached calls of one user whose last change is at or after `since`, newest first (the window in which a follow-up may still be owed). */
+  recentDetached(userId: string, since: number, limit = 100): AgentCallRecord[] {
+    return this.#db.query<CallRow, [string, string, number, number]>(`SELECT * FROM agent_calls WHERE user_id=? AND json_extract(path_json,'$[0]')=? AND updated_at>=?
+      ORDER BY updated_at DESC,call_id LIMIT ?`).all(text(userId), DETACHED_PATH_MARKER, int(since), Math.min(Math.max(int(limit, 1), 1), 500)).map(callRecord);
+  }
+  /** Not-terminal detached calls of every user (startup reconciliation only). */
+  unsettledDetachedAll(limit = 500): AgentCallRecord[] {
+    return this.#db.query<CallRow, [string, number]>(`SELECT * FROM agent_calls WHERE json_extract(path_json,'$[0]')=? AND state NOT IN (${TERMINAL_SQL}) ORDER BY created_at,call_id LIMIT ?`)
+      .all(DETACHED_PATH_MARKER, Math.min(Math.max(int(limit, 1), 1), 1_000)).map(callRecord);
+  }
+  /** Detached calls of every user that changed at or after `since` (startup reconciliation only). */
+  recentDetachedAll(since: number, limit = 500): AgentCallRecord[] {
+    return this.#db.query<CallRow, [string, number, number]>(`SELECT * FROM agent_calls WHERE json_extract(path_json,'$[0]')=? AND updated_at>=? ORDER BY updated_at DESC,call_id LIMIT ?`)
+      .all(DETACHED_PATH_MARKER, int(since), Math.min(Math.max(int(limit, 1), 1), 1_000)).map(callRecord);
+  }
+  /** Every detached call of one chain (a chain holds at most 12 calls). */
+  detachedInChain(chainId: string): AgentCallRecord[] {
+    return this.#db.query<CallRow, [string, string]>("SELECT * FROM agent_calls WHERE chain_id=? AND json_extract(path_json,'$[0]')=? ORDER BY created_at,call_id")
+      .all(text(chainId), DETACHED_PATH_MARKER).map(callRecord);
   }
   /** Calls in the chain plus the root task, which has no call row. */
   chainSize(chainId: string): number {

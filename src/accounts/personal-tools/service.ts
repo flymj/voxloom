@@ -139,7 +139,7 @@ import { A2aCallAdapter } from "./a2a-client.ts";
 /** Overall bound of the startup reconciliation of remote calls. */
 const RECONCILE_BOUND_MS = 30_000;
 import { AgentCallError } from "./agent-call-protocol.ts";
-import { AgentCallCoordinator, type AgentCallParentIdentity, type CallableAgent } from "./agent-calls.ts";
+import { AgentCallCoordinator, followupOfMessageId, type AgentCallParentIdentity, type CallableAgent, type DetachedFollowup } from "./agent-calls.ts";
 import { narrowCallables } from "../agent-teams.ts";
 import { peerCardOf, peerFactsOf } from "../agent-capability.ts";
 import { PLATFORM_OWNER_ACCOUNT_ID } from "./channel-ledger.ts";
@@ -338,6 +338,15 @@ type ActionRoute = { route: "shared"; actionDigest: string; provider: string; le
 const DELEGATED_CALL_LIMIT = 16;
 const DELEGATED_WRITE_LIMIT = 4;
 const DELEGATED_HIGH_LIMIT = 2;
+/** The conversation side of detached dispatch, as the service needs it. */
+export interface DetachedChannel {
+  /** Identity of the conversation a later turn of the same Agent can be started in; null for a request that has none. */
+  conversationOf(requestId: string): string | null;
+  /** A detached call settled (or needs its lead); deliver the follow-up when the conversation can take it. */
+  notify(callId: string): void;
+}
+/** How long after its last change a settled detached call may still be offered for a follow-up (restart scan). */
+export const DETACHED_FOLLOWUP_WINDOW_MS = 24 * 3_600_000;
 interface Tracked {
   ingressContext: InstallationRunContext | null;
   /** Host-observed tool/resource outcomes of this run (outcome memory). */
@@ -795,6 +804,8 @@ export class PersonalToolsService implements PersonalHttpService {
   #channelPublisher: ChannelPublisherPort | null = null;
   #admin: AdminWiring | null = null;
   readonly #agentCalls: AgentCallCoordinator | null = null;
+  /** The conversation side of detached dispatch (set by the host that runs channel tasks); null: `detached` is refused. */
+  #detachedChannel: DetachedChannel | null = null;
   readonly #delegatedCalls: boolean = false;
   readonly #callLimits: () => { maxChildrenPerTask: number; maxDepth: number };
   readonly #hostCapabilityExtensions: NonNullable<PersonalToolsServiceOptions["hostCapabilityExtensions"]>;
@@ -920,7 +931,7 @@ export class PersonalToolsService implements PersonalHttpService {
           const agent = this.mcpEntryAgent(entry);
           return agent === null ? [] : [{ ownerAccountId: entry.ownerAccountId, agentId: entry.agentId, revision: agent.revision,
             kind: "local" as const, name: agent.displayName, summary: agent.serviceProfile.intro.slice(0, 400),
-            maxTaskRuntimeSeconds: agent.limits.maxTaskRuntimeSeconds,
+            maxTaskRuntimeSeconds: agent.limits.maxTaskRuntimeSeconds, noDetach: true as const,
             card: () => peerCardOf({ ownerAccountId: entry.ownerAccountId, agentId: entry.agentId, name: agent.displayName, serviceProfile: agent.serviceProfile,
               maxTaskRuntimeSeconds: agent.limits.maxTaskRuntimeSeconds, facts: peerFactsOf(agent) }, { ownerDisplayName: "", viewer: userId === entry.ownerAccountId ? "owner" : "other" }) }];
         });
@@ -939,10 +950,16 @@ export class PersonalToolsService implements PersonalHttpService {
       // A restarted parent asks each remote about the calls it lost track of; never blocks construction and never throws.
       if (adapter !== undefined) void adapter.reconcile({ signal: AbortSignal.timeout(RECONCILE_BOUND_MS) }).catch(() => undefined);
       this.#agentCalls = new AgentCallCoordinator({
+        detached: {
+          conversationOf: requestId => this.#detachedChannel?.conversationOf(requestId) ?? null,
+          isRunLive: requestId => { const run = this.#tracked.get(requestId); return run !== undefined && run.final === null && !run.retired; },
+          notify: callId => this.#detachedChannel?.notify(callId),
+          peerName: ref => (this.#execution?.loadAgent ?? loadTenantAgentDefinition)(this.#execution!.paths, { ...ref, revision: 0 })?.displayName ?? null,
+        },
         store: this.#store.collaboration(), callableAgents: callable, globalLimits: this.#callLimits, ...(this.#artifacts === null ? {} : { artifacts: this.#artifacts }), ...(adapter === undefined ? {} : { remote: adapter }),
         ...(a2a === undefined || this.#artifacts === null ? {} : { outboundFiles: { publicOrigin: a2a.publicOrigin ?? null,
           issueLink: (revisionId, callId, now) => this.#store.a2aArtifactLinks().issue({ revisionId, clientTokenId: `outbound:${callId}`, taskId: callId, ttlMs: 3_600_000, now }).token } }),
-        startChild: async ({ userId, parent, callId, target, message, requestId }) => {
+        startChild: async ({ userId, parent, callId, target, message, requestId, detached }) => {
           const parentRun = this.#tracked.get(parent.requestId);
           if (!parentRun || this.#revoked(parentRun)) throw new Error("personal_request_revoked");
           const entry = callable(userId, parent).find(agent => agent.ownerAccountId === target.ownerAccountId && agent.agentId === target.agentId);
@@ -951,8 +968,8 @@ export class PersonalToolsService implements PersonalHttpService {
           const view = parentDelegation === null
             ? await this.#startOrdinaryChild(userId, parent, parentRun, entry, callId, message, requestId,
               // The child inherits the parent's stored envelope verbatim: no re-resolution, so the team cannot change mid-chain.
-              guarded(() => this.#store.authoritativeRequest(userId, parent.requestId)).teamContext ?? serializeTeamContext(null))
-            : await this.#startDelegatedChild(userId, parent, parentRun, parentDelegation, entry, callId, message, requestId);
+              guarded(() => this.#store.authoritativeRequest(userId, parent.requestId)).teamContext ?? serializeTeamContext(null), detached === true)
+            : detached === true ? fail("UNAVAILABLE") : await this.#startDelegatedChild(userId, parent, parentRun, parentDelegation, entry, callId, message, requestId);
           // Admitted but not started (gate closed, preparation refused): nothing will ever answer the call.
           if (view.status === "unavailable" || view.status === "failed" || view.status === "cancelled") return fail("UNAVAILABLE");
           return { childRequestId: view.request.requestId };
@@ -2218,6 +2235,53 @@ export class PersonalToolsService implements PersonalHttpService {
   activeAuthProviders(userId: string, now: number): ReadonlySet<string> { return this.#store.activeAuthProviders(userId, now); }
 
   setLoopLeaseGuard(guard: (() => boolean) | null): void { this.#loopLeaseGuard=guard; }
+
+  /** Binds the conversation side of detached dispatch (the channel coordinator); without it `agent_call.submit` refuses `detached`. */
+  bindDetachedChannel(channel: DetachedChannel | null): void { this.#detachedChannel = channel; }
+  /** The follow-up owed for one detached call, `wait` while its lead still runs, or `skip` when none is owed. */
+  detachedFollowup(callId: string): DetachedFollowup | "wait" | "skip" { return this.#agentCalls?.followupFor(callId) ?? "skip"; }
+  /** The identity of a detached call for validating its follow-up; null for any other call. */
+  detachedCallInfo(userId: string, callId: string): { parentRequestId: string; chainId: string; callerOwnerAccountId: string; callerAgentId: string; state: string } | null {
+    try {
+      const call = this.#store.collaboration().get(userId, callId);
+      return call === null || !call.detached ? null : { parentRequestId: call.parentRequestId, chainId: call.chainId, callerOwnerAccountId: call.callerOwnerAccountId, callerAgentId: call.callerAgentId, state: call.state };
+    } catch { return null; }
+  }
+  /** Detached calls of one chain, for counting the follow-up turns it has caused. */
+  detachedChain(chainId: string): string[] {
+    try { return this.#store.collaboration().detachedInChain(chainId).map(call => call.callId); } catch { return []; }
+  }
+  /** The user's detached calls that are still running (any lead conversation), for the conversation to pick its own out. */
+  unsettledDetachedCalls(userId: string): Array<{ callId: string; parentRequestId: string }> {
+    try { return this.#store.collaboration().unsettledDetached(userId, 200).map(call => ({ callId: call.callId, parentRequestId: call.parentRequestId })); } catch { return []; }
+  }
+  /** Cancels detached calls on the host's behalf; their leads are not sent a follow-up. */
+  async cancelDetachedCalls(userId: string, callIds: readonly string[]): Promise<void> { await this.#agentCalls?.cancelDetached(userId, callIds); }
+  /**
+   * After a restart: detached calls whose child run this process no longer has settle as failed (the same outcome a read of such a task
+   * reports), and calls that settled recently are offered to the conversation again; its ledger decides whether a follow-up is still owed.
+   */
+  reconcileDetachedCalls(now: number = Date.now()): void {
+    const calls = this.#agentCalls;
+    if (calls === null) return;
+    try {
+      const store = this.#store.collaboration();
+      for (const call of store.unsettledDetachedAll(500)) {
+        const child = call.childRequestId;
+        if (call.childKind !== "personal" || (child !== null && this.#tracked.has(child))) continue;
+        if (child === null) { calls.settleLost(call.callId, "child_start_failed"); continue; }
+        let view: PersonalTaskView | null = null;
+        try { view = this.#view(call.userId, child, false, false); } catch { /* an unreadable child is lost */ }
+        const status = view?.status;
+        if (status === "completed") calls.onChildFinal(child, "completed", view?.result?.text ?? null, null);
+        else if (status === "cancelled") calls.onChildFinal(child, "cancelled", null, null);
+        else calls.onChildFinal(child, "failed", null, "console_restarted");
+      }
+      for (const call of store.recentDetachedAll(now - DETACHED_FOLLOWUP_WINDOW_MS, 500)) {
+        if (call.state !== "running" && call.state !== "submitted") calls.onChildSettledAgain(call.callId);
+      }
+    } catch { /* reconciliation is best effort; a later read of the call still reports the truth */ }
+  }
   /** Parent-only loop storage; callers must independently authorize the conversation. */
   loops(): import("../../loops/store.ts").LoopStore { return this.#store.loops(); }
 
@@ -3992,7 +4056,7 @@ export class PersonalToolsService implements PersonalHttpService {
     try { this.#agentCalls?.onChildFinal(tracked.requestId, final, tracked.result?.text ?? null, reason); } catch { /* the call stays as recorded */ }
     const initiator = this.#initiatorOf(tracked);
     const followup = Promise.all([
-      this.#agentCalls?.onParentFinished(initiator, tracked.requestId),
+      this.#agentCalls?.onParentFinished(initiator, tracked.requestId, final === "cancelled"),
       this.#cancelRunningDescendants(initiator, tracked.requestId),
     ]).then(() => undefined).catch(() => undefined);
     this.#terminalFollowups.add(followup); void followup.finally(() => this.#terminalFollowups.delete(followup));
@@ -4358,7 +4422,7 @@ export class PersonalToolsService implements PersonalHttpService {
     return {
       parent: parent !== null && parent.userId === userId ? { callId: parent.callId, parentRequestId: parent.parentRequestId, callerAgentId: parent.callerAgentId } : null,
       children: store.listByParent(userId, taskId).map(call => ({ callId: call.callId, childRequestId: call.childRequestId, targetAgentId: call.targetAgentId,
-        targetOwnerAccountId: call.targetOwnerAccountId, state: call.state, depth: call.depth })),
+        targetOwnerAccountId: call.targetOwnerAccountId, state: call.state, depth: call.depth, ...(call.detached ? { detached: true as const } : {}) })),
       // The readable set of this task, as the model sees it (metadata only: no storage reference).
       artifacts: this.#artifacts === null ? [] : this.#artifacts.list(taskId, { limit: 200 }).filter(record => record.userId === userId).map(record => ({
         artifactId: record.artifactId, revisionId: record.revisionId, kind: record.kind, name: record.name, mediaType: record.mediaType,
@@ -4481,7 +4545,7 @@ export class PersonalToolsService implements PersonalHttpService {
       // The counterpart's identity: the callee of a child call, the caller of the parent call.
       targetAgentId: direction === "parent" ? call.callerAgentId : call.targetAgentId,
       targetOwnerAccountId: direction === "parent" ? call.callerOwnerAccountId : call.targetOwnerAccountId,
-      childKind: call.childKind, state: call.state, depth: call.depth, deadlineAt: call.deadlineAt, reason: call.reason,
+      childKind: call.childKind, state: call.state, depth: call.depth, deadlineAt: call.deadlineAt, reason: call.reason, ...(call.detached ? { detached: true as const } : {}),
       ...(call.remoteTaskId === null ? {} : { remoteTaskId: call.remoteTaskId }), createdAt: call.createdAt, updatedAt: call.updatedAt,
       // Remote file links may carry capability tokens: only names and sizes leave the store.
       externalRefs: call.externalRefs.map(ref => ({ id: ref.id, name: ref.name, mediaType: ref.mediaType, sizeBytes: ref.sizeBytes })),
@@ -5318,14 +5382,16 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** The one admission of a peer as the initiator's own personal task (ordinary parents only). */
   async #startOrdinaryChild(userId: string, parent: AgentCallParentIdentity & { requestId: string; deadlineAt: number | null }, parentRun: Tracked, entry: CallableAgent,
-    callId: string, message: string, requestId: string, teamContext: string): Promise<PersonalTaskView> {
+    callId: string, message: string, requestId: string, teamContext: string, detached = false): Promise<PersonalTaskView> {
     // The child is the caller's own task (same initiator); it carries no session key, so it never contends with the parent's private session.
     const input = { agent: { ownerAccountId: entry.ownerAccountId, agentId: entry.agentId, revision: entry.revision }, input: message, idempotencyKey: callId };
+    // A detached child must outlive the parent's run, so it is not a `parent_task` (that requester is revoked with its parent and cancelled with it);
+    // `parent.deadlineAt` is then the child's own runtime ceiling, not the parent's clock.
     const admission = { deadlineCapAt: parent.deadlineAt, requestId, teamContext,
       ...(parentRun.ingressContext === null ? {} : { ingressContext: parentRun.ingressContext }),
-      requester: { kind: "parent_task" as const, requestId: parent.requestId } };
+      requester: detached ? { kind: "account" as const, accountId: userId } : { kind: "parent_task" as const, requestId: parent.requestId } };
     const publication = this.mcpEntry(entry.ownerAccountId, entry.agentId);
-    if (publication !== null) return await this.createMcpEntryTask(userId, publication, input, admission);
+    if (publication !== null) return detached ? fail("UNAVAILABLE") : await this.createMcpEntryTask(userId, publication, input, admission);
     return await this.#admitAndStart(userId, input, data => {
       if (this.#revoked(parentRun)) fail("UNAVAILABLE");
       const policy = this.#resolveAgent(userId, data.agent);
@@ -5354,7 +5420,8 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** The port one tracked parent hands to the executor (or the in-process capability) for agent_call. */
   #agentCallPort(tracked: Tracked, request?: PersonalTaskRequest) {
-    const agent = request?.agent ?? this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId).agent;
+    const stored = request ?? this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId);
+    const agent = stored.agent;
     // No proof of the task's team context (a pre-v17 row): Agent calls are refused rather than falling into the ordinary directory.
     if (tracked.teamEnvelope === null || !this.#agentCallsFor(tracked)) return { invoke: async () => { throw new AgentCallError("agent_call_unavailable"); } };
     const key = { ownerAccountId: agent.ownerAccountId, agentId: agent.agentId };
@@ -5370,9 +5437,15 @@ export class PersonalToolsService implements PersonalHttpService {
       });
     }
     const team = tracked.teamEnvelope.team;
+    const channel = stored.source.provider === "dingtalk" || stored.source.provider === "workbench";
+    // Only an ordinary conversation lead (not a loop cycle, a schedule, a restricted ingress or a child) may dispatch detached children; the follow-up
+    // turn of such a lead is recognised by the message id the host gave it (the coordinator verifies the call and the conversation).
+    const detachedLead = this.#detachedChannel !== null && channel && tracked.authority.requester.kind === "channel_member" && tracked.ingressContext?.restricted !== true
+      && this.#store.loops().byRequest(tracked.requestId) === null;
+    const follows = channel ? followupOfMessageId(stored.source.messageId)?.callId : undefined;
     return this.#agentCalls!.port({
       userId: principalAccountId(tracked.authority), requestId: tracked.requestId, agent: key, team, role: team === null ? null : roleOf(team, key),
-      allowRemote: tracked.ingressContext?.restricted !== true,
+      allowRemote: tracked.ingressContext?.restricted !== true, ...(detachedLead ? { detachedLead } : {}), ...(follows === undefined ? {} : { followsCall: follows }),
       deadlineAt: () => tracked.deadlineAt, runRound: () => tracked.runRound,
       isLive: () => tracked.final === null && !tracked.retired && !this.#revoked(tracked),
     });

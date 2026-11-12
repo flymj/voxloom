@@ -19,6 +19,8 @@ const messages: Record<AgentCallErrorCode, string> = {
   agent_call_failed: "对其他 Agent 的调用失败。",
   agent_call_artifact_too_large: "文件太大，无法发送给外部 Agent（未配置公网地址时最大 8 MiB）。",
   agent_call_target_changed: "成员配置已更新，目标不可用，请发起新任务。",
+  agent_call_detached_unavailable: "这次对话不支持后台派发，请去掉 detached 改用普通调用。",
+  agent_call_detached_limit: "后台派发数量已达上限，请等待已有的后台任务结束或先取消一个。",
   feature_disabled: "该功能未在本构建中启用（VOXLOOM_FEATURES）。",
 };
 export function agentCallRefusalMessage(code: AgentCallErrorCode): string { return messages[code]; }
@@ -87,8 +89,8 @@ export function createAgentCallCapabilityProvider(options: AgentCallCapabilityOp
         parameters: { type: "object", additionalProperties: false, required: ["target", "message"], properties: { target, message, data, artifacts, wait_seconds: waitSeconds } },
       },
       submit: {
-        description: "把子任务交给另一个 Agent 但不等待，立即返回 call_id；之后用 get 或 wait 取结果。适合并行委派多个互不依赖的子任务。",
-        parameters: { type: "object", additionalProperties: false, required: ["target", "message"], properties: { target, message, data, artifacts } },
+        description: "把子任务交给另一个 Agent 但不等待，立即返回 call_id；之后用 get 或 wait 取结果。适合并行委派多个互不依赖的子任务。detached 为 true 时是后台派发：本轮结束后子任务继续运行，完成或需要你回答时系统会以「系统通知」开启新的一轮告诉你；只用于用户不必等的长任务（先告知用户已转入后台再结束本轮），当前回答要用的结果不要后台派发；仅部分会话支持，同一会话最多 4 个，后台任务不能再后台派发。",
+        parameters: { type: "object", additionalProperties: false, required: ["target", "message"], properties: { target, message, data, artifacts, detached: { type: "boolean" } } },
       },
       wait: {
         description: "继续等待一次之前的调用，最多 wait_seconds 秒（默认 120，最大 600）。返回当前 state；仍未完成时 still_waiting 为 true。",

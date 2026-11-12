@@ -17,6 +17,9 @@ import { loadTenantAgentDefinition } from "../src/accounts/personal-tools/agent-
 import { checkedDeliveryAnswer } from "./helpers/checked-delivery.ts";
 import type { PersonalActionDriver } from "../src/accounts/personal-tools/action-driver.ts";
 import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
+import { ChannelTaskCoordinator } from "../src/accounts/personal-tools/channel-coordinator.ts";
+import { ChannelTaskLedger } from "../src/accounts/personal-tools/channel-ledger.ts";
+import { decideWorkbenchAdmission, resolveWorkbenchSender } from "../src/accounts/personal-tools/channel-admission.ts";
 import type { PersonalTaskView } from "../src/accounts/personal-tools/http-contract.ts";
 import type { PersonalActionId } from "../src/accounts/personal-tools/model.ts";
 import { PersonalToolsService, type PersonalExecutorLink } from "../src/accounts/personal-tools/service.ts";
@@ -78,8 +81,14 @@ function fakeUpstream() {
         return new Response(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
       }
       const texts = body.messages.map(message => JSON.stringify(message));
-      const markerIndex = body.messages.findLastIndex((message, i) => message.role === "user" && AGENT_NAMES.some(name => texts[i]!.includes(marker(name))));
-      const who = markerIndex < 0 ? undefined : AGENT_NAMES.find(name => texts[markerIndex]!.includes(marker(name)));
+      let markerIndex = body.messages.findLastIndex((message, i) => message.role === "user" && AGENT_NAMES.some(name => texts[i]!.includes(marker(name))));
+      let who = markerIndex < 0 ? undefined : AGENT_NAMES.find(name => texts[markerIndex]!.includes(marker(name)));
+      // A system follow-up turn carries no marker of its own: the Agent is named by its instructions and the turn starts at the notice.
+      if (who === undefined) {
+        const notice = body.messages.findLastIndex((message, i) => message.role === "user" && texts[i]!.includes("【系统通知】"));
+        const named = AGENT_NAMES.find(name => texts.some(text => text.includes(marker(name))));
+        if (notice >= 0 && named !== undefined) { markerIndex = notice; who = named; }
+      }
       const names = (body.tools ?? []).map(tool => String(tool.function?.name ?? ""));
       for (const name of names) allNames.add(name);
       const chunk = (delta: Record<string, unknown>, finish: string | null) => ({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta, finish_reason: finish }] });
@@ -111,7 +120,7 @@ function fakeUpstream() {
   return { url: `http://127.0.0.1:${server.port}`, scripts, finals, seen, allNames };
 }
 
-async function fixture(options: { delegated?: boolean } = {}) {
+async function fixture(options: { delegated?: boolean; markInstructions?: boolean } = {}) {
   hostStarts = spyOn(RuntimeHost, "start"); // the parent process must never start a Runtime for a personal task
   const root = tmp("a2a-exec-");
   const paths = resolvePaths(root);
@@ -123,7 +132,7 @@ async function fixture(options: { delegated?: boolean } = {}) {
   const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
   const agents = {} as Record<AgentName, { agentId: string; revision: number }>;
   for (const name of AGENT_NAMES) {
-    const created = registry.createAgent({ displayName: name[0] + name.slice(1).toLowerCase(), modelId: "fixture.model", instructions: "Be brief." });
+    const created = registry.createAgent({ displayName: name[0] + name.slice(1).toLowerCase(), modelId: "fixture.model", instructions: options.markInstructions === true ? `Be brief. ${marker(name)}` : "Be brief." });
     agents[name] = { agentId: created.agentId, revision: created.revision };
   }
   const driver: PersonalActionDriver = { async *execute() { yield { kind: "completed", payload: { ok: true } }; } };
@@ -224,7 +233,7 @@ async function fixture(options: { delegated?: boolean } = {}) {
       return row.physical_path;
     } finally { bindings.close(); }
   };
-  return { root, executorRoot, upstream, service, side, agents, runRefs, start, startShared, untilShared, until, calls, untilCall, workspaceOf, stderr };
+  return { root, executorRoot, registry, upstream, service, side, agents, runRefs, start, startShared, untilShared, until, calls, untilCall, workspaceOf, stderr };
 }
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 const target = (f: Fixture, name: AgentName) => ({ agent_id: f.agents[name].agentId, owner_account_id: USER });
@@ -440,4 +449,51 @@ test("g) a group-shared lead running under a delegation gets agent_call through 
   await expect(f.service.task(USER, call!.childRequestId!)).rejects.toMatchObject({ code: "NOT_FOUND" });
   expect(f.runRefs).toHaveLength(2);
   expect(f.upstream.seen.BETA.requests).toBeGreaterThan(0);
+}, 120_000);
+
+test("h) a detached child outlives its Workbench lead and the follow-up turn arrives through real executor runs and reads the result", async () => {
+  const f = await fixture({ markInstructions: true });
+  const ledger = ChannelTaskLedger.open(f.root); cleanups.push(() => ledger.close());
+  const coordinator = new ChannelTaskCoordinator({
+    ledger, tasks: f.service, owner: "executor-detached", pollMs: 25,
+    resolveSender: (sender, intake) => intake.provider === "workbench" ? resolveWorkbenchSender(sender, intake, id => id === USER) : null,
+    admission: ({ userId, intake }) => decideWorkbenchAdmission({ userId, intake, userEnabled: true }),
+    loadAgent: ref => f.registry.getAgent(ref.agentId),
+    policyFor: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] as PersonalActionId[] }),
+  });
+  f.service.bindDetachedChannel({ conversationOf: id => coordinator.agentCallConversation(id), notify: id => coordinator.notifyAgentCallSettled(id) });
+  let pumping = true;
+  const timer = setInterval(() => {
+    if (!pumping) return;
+    void coordinator.tick().catch(() => undefined);
+    for (const d of ledger.claimDeliveries("pump", { hostAccountId: USER, limit: 50 })) ledger.settleDelivery("pump", d.deliveryId, { status: "sent" });
+  }, 25);
+  cleanups.push(() => { pumping = false; clearInterval(timer); coordinator.stop(); });
+  const NOTICE = "【系统通知】";
+  f.upstream.scripts.ALPHA = [ctx => ctx.userText.includes(NOTICE)
+    ? { tool: "agent_call.get", args: { call_id: /call_id=([0-9a-f-]{36})/.exec(ctx.userText)![1]! } }
+    : { tool: "agent_call.submit", args: { target: target(f, "BETA"), message: `${marker("BETA")} ${REQ}`, detached: true } }];
+  f.upstream.finals.ALPHA = "A-FINAL-ANSWER"; f.upstream.finals.BETA = "B-DETACHED-RESULT";
+  const intake = ledger.submitIntake({ provider: "workbench", hostAccountId: USER, connectionId: "c1", installationId: "inst", conversationId: "priv", conversationKind: "direct", messageId: "m-1",
+    sender: { clientId: "c1", corpId: USER, subjectKind: "account", subjectId: USER, displayName: "Op" }, agentOwnerId: USER, agentId: f.agents.ALPHA.agentId, agentRevision: f.agents.ALPHA.revision,
+    text: `${marker("ALPHA")} run this in the background` } as never).intakeId;
+  let lead = "";
+  for (let i = 0; i < 2400 && lead === ""; i += 1) { lead = ledger.getIntake(intake)?.requestId ?? ""; if (lead === "") await Bun.sleep(25); }
+  expect(lead).not.toBe("");
+  await f.until(lead, v => v.status === "completed");
+  const call = f.calls(lead)[0]!;
+  expect(call.detached).toBe(true);
+  const followup = (): ReturnType<typeof ledger.listIntake>[number] | undefined => ["settled", "claimed", "queued"].flatMap(state => ledger.listIntake({ limit: 50, state: state as never }))
+    .find(row => row.messageId.startsWith("agentcall:") && row.outcome === "task");
+  let row = followup();
+  for (let i = 0; i < 2400 && row === undefined; i += 1) { await Bun.sleep(25); row = followup(); }
+  expect(row?.messageId).toBe(`agentcall:${call.callId}:1`);
+  const done = await f.until(row!.requestId!, v => v.status === "completed");
+  expect(done.result?.text).toBe("A-FINAL-ANSWER");
+  expect(f.upstream.seen.ALPHA.missing).toEqual([]);
+  expect(f.upstream.seen.ALPHA.results.at(-1)).toContain("B-DETACHED-RESULT");
+  expect(f.calls(lead)[0]).toMatchObject({ state: "completed", resultText: "B-DETACHED-RESULT", detached: true });
+  // Lead turn, child, follow-up turn: three runs through the executor.
+  expect(f.runRefs).toHaveLength(3);
+  expect(hostStarts!).toHaveBeenCalledTimes(0);
 }, 120_000);

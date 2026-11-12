@@ -6,7 +6,7 @@ export type ChannelRejectionCode =
   | "sender_not_allowed" | "agent_unavailable" | "agent_changed" | "input_invalid" | "rehearsal_mode" | "service_unavailable"
   | "local_execution_enabled" | "console_not_isolated" | "ingress_not_isolated" | "dedicated_executor_required"
   | "dedicated_executor_unavailable" | "dedicated_executor_unverified"
-  | "task_in_progress" | "task_in_progress_approval" | "task_in_progress_account" | "nothing_to_cancel" | "session_reset" | "reply_refused" | "question_images_unsupported"
+  | "task_in_progress" | "task_in_progress_approval" | "task_in_progress_account" | "nothing_to_cancel" | "detached_cancelled" | "session_reset" | "reply_refused" | "question_images_unsupported"
   | "team_selection_required" | "team_unavailable" | "workbench_identity_unavailable" | "workbench_agent_not_own" | "workbench_user_disabled" | "answer_only";
 
 /** A sender whose Agent coordinates several teams must pick one; only Console and the CLI can. */
@@ -39,6 +39,7 @@ const REJECTIONS: Record<ChannelRejectionCode, string> = {
   task_in_progress_approval: "上一个任务正在等你在 Console 确认一项操作。发送“取消”可以终止它。",
   task_in_progress_account: "上一个任务正在等你在 Console 连接工作账号。发送“取消”可以终止它。",
   nothing_to_cancel: "当前没有进行中的任务。",
+  detached_cancelled: "已取消后台任务。",
   session_reset: "已开始新会话，之前的上下文不再使用。",
   reply_refused: "这条回复没能送达：任务的状态刚刚变了。请稍后再发。",
 };
