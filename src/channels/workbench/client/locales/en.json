@@ -263,5 +263,14 @@
   "wb.activity.state.completed": "Done",
   "wb.activity.state.failed": "Failed",
   "wb.activity.state.cancelled": "Cancelled",
-  "wb.activity.state.unknown": "Unknown"
+  "wb.activity.state.unknown": "Unknown",
+  "wb.head.consent": "My Agents",
+  "wb.head.consentCount": "My Agents · {count}",
+  "wb.consent.title": "Let it consult my Agents",
+  "wb.consent.intro": "{name} can ask the Agents you choose questions: they answer using your knowledge and read-only tools. They cannot change anything or act for you.",
+  "wb.consent.where": "Their answers go back to {name}, and {owner} can see them in their task records. You can turn this off at any time; it takes effect at once and cancels a consultation in progress.",
+  "wb.consent.list": "Agents it may consult",
+  "wb.consent.none": "You have no Agents of your own, so there is nothing to choose.",
+  "wb.consent.saveFailed": "Could not save. Try again.",
+  "wb.activity.own": "My Agent"
 }

@@ -41,12 +41,14 @@ function excerpt(text: string, max: number): string {
   return points.length <= max ? points.join("") : `${points.slice(0, max - 1).join("")}…`;
 }
 
-function project(deps: ActivityDeps, accountId: string, item: { call: AgentCallRecord; brief: string }): WorkbenchActivityCall {
+/** `shared`: the conversation is a group-shared Agent's, where a call to the viewer's own Agent is a consultation the viewer agreed to. */
+function project(deps: ActivityDeps, accountId: string, item: { call: AgentCallRecord; brief: string }, shared: boolean): WorkbenchActivityCall {
   const { call } = item, settled = isTerminalCallState(call.state);
   const target = call.childKind === "personal" ? deps.catalog.get({ ownerAccountId: call.targetOwnerAccountId, agentId: call.targetAgentId }) : null;
   const result = call.state === "completed" && call.resultText !== null ? excerpt(call.resultText, ACTIVITY_LIMITS.result) : "";
   return { callId: call.callId, taskId: call.parentRequestId, targetName: target?.name ?? "Agent",
     targetOwnerName: call.targetOwnerAccountId === accountId ? null : target?.ownerDisplayName ?? null,
+    ...(shared && call.targetOwnerAccountId === accountId ? { own: true as const } : {}),
     state: call.state, brief: excerpt(item.brief, ACTIVITY_LIMITS.brief), ...(result === "" ? {} : { result }),
     detached: call.detached, startedAt: call.createdAt, settledAt: settled ? call.updatedAt : null, canCancel: !settled };
 }
@@ -55,10 +57,10 @@ export async function runActivityCommand(deps: ActivityDeps, command: ActivityCo
   const belongs = belongsTo(deps, command);
   if (belongs === null) throw notFound();
   if (command.action === "activity") {
-    const calls = deps.service.conversationCalls(command.accountId, belongs, ACTIVITY_LIMITS.calls).reverse().map(item => project(deps, command.accountId, item));
+    const calls = deps.service.conversationCalls(command.accountId, belongs, ACTIVITY_LIMITS.calls).reverse().map(item => project(deps, command.accountId, item, command.conversationId.startsWith("shared:")));
     return { calls } satisfies WorkbenchActivity;
   }
   const settled = command.callId === undefined ? null : await deps.service.cancelConversationCall(command.accountId, command.callId, belongs);
   if (settled === null) throw notFound();
-  return { call: project(deps, command.accountId, settled) };
+  return { call: project(deps, command.accountId, settled, command.conversationId.startsWith("shared:")) };
 }

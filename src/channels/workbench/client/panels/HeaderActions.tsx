@@ -1,4 +1,4 @@
-import { Ellipsis, Handshake, Repeat2, Share2, Users } from "lucide-react";
+import { Bot, Ellipsis, Handshake, Repeat2, Share2, Users } from "lucide-react";
 import { useRef, useState } from "react";
 import { PopoverMenu, type MenuEntry } from "@/components/PopoverMenu";
 import { cn } from "@/lib/cn";
@@ -8,7 +8,9 @@ import { activeAgent } from "../state/store.ts";
 import type { Activity } from "./use-activity.ts";
 import type { Loops } from "./use-loops.ts";
 import { RoomDialogHost } from "./RoomDialog.tsx";
+import { ConsentDialogHost } from "./ConsentDialog.tsx";
 import { ShareDialogHost } from "./ShareDialog.tsx";
+import { useConsentCount } from "./use-consent.ts";
 import type { StageAction } from "./stage-action.ts";
 import { useActionFit } from "./use-action-fit.ts";
 import { useTaskModeAction } from "./TaskModeToggle.tsx";
@@ -63,10 +65,13 @@ export interface HeaderActionsProps {
 export function HeaderActions({ loops, loopsOpen, onToggleLoops, activity, activityOpen, onToggleActivity }: HeaderActionsProps) {
   const { state } = useStore();
   const agent = activeAgent(state);
-  const [dialog, setDialog] = useState<"share" | "room" | null>(null);
+  const [dialog, setDialog] = useState<"share" | "room" | "consent" | null>(null);
   const slot = useRef<HTMLDivElement>(null);
   const task = useTaskModeAction();
   const operator = state.auth.mode === "operator";
+  // Only the person who opened a group-shared Agent decides which of their own Agents it may consult.
+  const consultable = agent !== null && agent !== undefined && agent.shared === true && !agent.isRoom && !operator && agent.agentId.startsWith("shared:");
+  const consent = useConsentCount(consultable ? agent.agentId : null);
   const actions: StageAction[] = [];
   if (task) actions.push(task);
   if (agent && !operator) {
@@ -90,6 +95,9 @@ export function HeaderActions({ loops, loopsOpen, onToggleLoops, activity, activ
   if (agent && !agent.shared && !operator && state.session?.sharingAvailable) {
     actions.push({ key: "share", label: t("wb.head.share"), icon: <Share2 size={15} aria-hidden="true" />, onSelect: () => setDialog("share") });
   }
+  if (consultable) {
+    actions.push({ key: "consent", label: consent.count === null ? t("wb.head.consent") : t("wb.head.consentCount", { count: consent.count }), icon: <Bot size={15} aria-hidden="true" />, onSelect: () => setDialog("consent") });
+  }
   if (agent?.isRoom) {
     actions.push({ key: "members", label: t("wb.head.members"), icon: <Users size={15} aria-hidden="true" />, onSelect: () => setDialog("room") });
   }
@@ -102,7 +110,7 @@ export function HeaderActions({ loops, loopsOpen, onToggleLoops, activity, activ
     return { ...entry, onSelect: () => { action.onSelect(); queueMicrotask(() => { if (!document.activeElement || document.activeElement === document.body) slot.current?.querySelector<HTMLElement>(`[${MORE_ATTRIBUTE}]`)?.focus(); }); } };
   };
   const close = () => {
-    const key = dialog === "room" ? "members" : "share";
+    const key = dialog === "room" ? "members" : dialog === "consent" ? "consent" : "share";
     setDialog(null);
     // A dialog opened from the menu has no row to return to; the menu button takes the focus.
     queueMicrotask(() => {
@@ -126,6 +134,7 @@ export function HeaderActions({ loops, loopsOpen, onToggleLoops, activity, activ
         )}
       </div>
       {dialog === "share" && agent && <ShareDialogHost agentId={agent.agentId} name={agent.displayName} onClose={close} />}
+      {dialog === "consent" && consultable && <ConsentDialogHost sharedRef={agent.agentId} name={agent.displayName} owner={agent.ownerDisplayName} onSaved={consent.set} onClose={close} />}
       {dialog === "room" && agent?.isRoom && <RoomDialogHost room={agent} onClose={close} />}
     </>
   );

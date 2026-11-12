@@ -41,6 +41,7 @@ export function ActivityCall({ call, onCancel, cancelling = false }: { call: Wor
             <span className="flex min-w-0 items-center gap-1.5">
               <span dir="auto" className="min-w-0 truncate text-[13px] font-medium text-ink">{name}</span>
               <StateChip state={call.state} />
+              {call.own && <em data-call-own="" className="shrink-0 rounded-full bg-accent/15 px-1.5 text-[10px] font-semibold not-italic leading-4 text-accent-text">{t("wb.activity.own")}</em>}
               {call.detached && <em data-call-background="" className="shrink-0 rounded-full bg-ink/[0.08] px-1.5 text-[10px] font-semibold not-italic leading-4 text-ink-secondary">{t("wb.activity.background")}</em>}
               {callIsWorking(call) && <span className="shrink-0 text-ink-secondary" data-call-working=""><WorkingDots size={3} /></span>}
             </span>

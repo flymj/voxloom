@@ -11,6 +11,7 @@ import type { TaskDelegation } from "../../accounts/personal-tools/team-snapshot
 import type { WorkbenchRooms } from "./rooms.ts";
 import type { WorkbenchCards } from "./agent-cards.ts";
 import type { WorkbenchStoredMessage } from "./model.ts";
+import { CONSENT_LIMIT, type WorkbenchShareConsents } from "./share-consents.ts";
 
 const selection = z.object({
   groupIds: z.array(z.string().uuid()).max(64), pluginIds: z.array(z.string().min(1).max(128)).max(64),
@@ -88,6 +89,18 @@ export interface WorkbenchGroupSharingOptions {
   /** What the Agent's knowledge and read tools are, for the owner's share dialog; absent or failing means nothing is offered. */
   capabilities?(ownerId: string, agentId: string): Promise<ShareCapabilities>;
   cards?: Pick<WorkbenchCards, "compact">;
+  /** The requester's consent for a shared Agent to consult their own Agents. Absent: the consent routes answer 404. */
+  consents?: WorkbenchShareConsents;
+  /** Told after a consent was written, with the Agents that remain allowed, so runs of the others stop at once. Failures are ignored. */
+  onConsentWritten?(change: { request: Request; user: AccountUser; connectionId: string; shared: AgentGrantRef; allowed: readonly string[] }): Promise<void>;
+}
+
+const consentBody = z.object({ agentIds: z.array(z.string().min(1).max(128)).max(CONSENT_LIMIT) }).strict();
+/** `shared:<owner>:<encoded agent id>`, the id the requester's shared entry carries in the session. */
+function parseSharedRef(value: string): AgentGrantRef | null {
+  const parts = value.split(":");
+  if (parts.length !== 3 || parts[0] !== "shared" || parts[1]!.length === 0 || parts[2]!.length === 0) return null;
+  try { return { ownerAccountId: parts[1]!, agentId: decodeURIComponent(parts[2]!) }; } catch { return null; }
 }
 
 /** Root-only gateway. Shared history never enters the owner's personal conversation or a tenant's Agent registry. */
@@ -102,6 +115,30 @@ export class WorkbenchGroupSharing {
         conversationId: id, installationId: installation(id), taskMode: "private_task", installationRevision: row.revision,
         lastMessage: messages.at(-1) ?? null, workspace: { source: "none", writeAllowed: false, sandbox: "", reason: "", directories: [] } }];
     });
+  }
+
+  /** Only the requester reads or writes this, and only for an Agent shared to them; everything else is the same 404 as an unknown Agent. */
+  private async consent(request: Request, user: AccountUser, connectionId: string, encodedRef: string, requireUser: () => void): Promise<Response> {
+    const consents = this.options.consents;
+    let shared: AgentGrantRef | null = null;
+    try { shared = parseSharedRef(decodeURIComponent(encodedRef)); } catch { shared = null; }
+    if (consents === undefined || shared === null
+      || !sharedAgentsOf(this.options.registry.accounts(), this.options.catalog, user.userId).some(({ ref }) => ref.ownerAccountId === shared!.ownerAccountId && ref.agentId === shared!.agentId)) {
+      throw new AccountHttpError(404, "not_found", "Shared Agent is unavailable.");
+    }
+    if (request.method === "PUT") {
+      const body = consentBody.parse(await readAccountJson(request));
+      requireUser();
+      const before = consents.read(user.userId, shared)?.agentIds ?? [];
+      const stored = consents.write(user.userId, shared, body.agentIds);
+      if (stored === null) throw new AccountHttpError(400, "invalid_agent", "Choose only your own enabled Agents.");
+      if (before.some(id => !stored.agentIds.includes(id))) try { await this.options.onConsentWritten?.({ request, user, connectionId, shared, allowed: stored.agentIds }); } catch { /* a run that cannot be stopped here is refused at its next call */ }
+    } else if (request.method !== "GET") throw new AccountHttpError(405, "method_not_allowed", "Method not allowed.");
+    const current = consents.read(user.userId, shared);
+    return accountJson(200, { agents: consents.choices(user.userId).map(row => {
+      const specialty = this.options.cards?.compact(user.userId, row)?.specialty ?? "";
+      return { agentId: row.agentId, name: row.name, ...(specialty === "" ? {} : { specialty }), allowed: current?.agentIds.includes(row.agentId) === true };
+    }), revision: current?.revision ?? 0 });
   }
 
   private async capabilities(ownerId: string, agentId: string): Promise<ShareCapabilities> {
@@ -126,6 +163,8 @@ export class WorkbenchGroupSharing {
     const path = new URL(request.url).pathname.replace("/api/workbench/v1", "");
     const requireUser = () => { if (!stillAuthenticated()) throw new AccountHttpError(401, "unauthorized", "Sign in to continue."); };
     try {
+      const consentRoute = /^\/shares\/consent\/([^/]+)$/u.exec(path);
+      if (consentRoute !== null) return await this.consent(request, user, connectionId, consentRoute[1]!, requireUser);
       const config = /^\/shares\/([^/]+)$/u.exec(path);
       if (config !== null) {
         const agentId = decodeURIComponent(config[1]!);

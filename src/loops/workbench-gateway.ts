@@ -60,6 +60,7 @@ export function startWorkbenchLoopConsumer(o:{transport:WorkbenchLoopTransport;l
     }});
   const execute=async(c:LoopCommand,current:()=>boolean):Promise<Record<string,unknown>>=>{
     if(c.action==='activity'||c.action==='activity_cancel') return runActivityCommand({service:o.service,catalog:o.catalog,rooms:o.rooms,sharing:o.sharing},c);
+    if(c.action==='consult_revoked') return {cancelled:await o.service.cancelConsultedRuns(c.accountId,{ownerAccountId:c.leadOwnerId,agentId:c.leadAgentId},new Set(c.allowed))};
     if(c.action==='records') return {records:o.service.agentRecords(c.refs)};
     if(!c.conversationId.startsWith('room:')) return gateway(c,current);
     const account=o.registry.accounts().getSessionByDigest(c.sessionDigest);

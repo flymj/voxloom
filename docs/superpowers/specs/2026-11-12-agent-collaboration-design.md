@@ -175,9 +175,40 @@ Agent callable from a delegated lead, and no ordinary grant is required for
 an Agent that is Workbench-shared or in the room.
 
 A2A and MCP-published targets are excluded for delegated leads, and artifact
-hand-over from a delegated lead is refused. Letting a requester opt in to
-"this shared Agent may use my own Agents" is a possible later addition with
-an explicit consent step; it is not part of this program.
+hand-over from a delegated lead is refused.
+
+**Requester consent: a shared Agent may consult the requester's own Agents**
+(owner decision, 2026-11-12). The requester, not the shared Agent's owner,
+chooses, per shared Agent and per own Agent, which of their own enabled local
+Agents it may consult; the default is none. It applies to the requester's
+shared 1:1 conversation only (rooms are unchanged) and only to the shared
+lead itself, not to a peer it started. The choice is stored in
+`workbench_share_consents` and reads as none unless the share it was given
+under still holds at the same revision, the requester joined the Group no
+later than the consent, and the Agent is still their enabled local Agent, so
+a withdrawn or changed share, a left Group or a disabled Agent ends it and a
+later return does not bring it back. The set is evaluated at every list, find,
+describe and call, in the requester's own request only; the shared Agent's
+owner can neither grant, enumerate nor see it.
+
+A consulted Agent is a consult, not an act. It runs as the requester's own
+task (their account, their knowledge; source `workbench`, conversation
+`consult:<requester>:<owner>:<agent>`, delegation kind `own_consult`) under a
+read ceiling, because its brief is written by another account's Agent. The
+ceiling is one policy, `CONSULT_POLICY` in `run-restrictions.ts`: knowledge
+read-only; MCP read-level tools only (write, high-risk and unclassified tools
+are refused by the mount host at call time, with no approval raised); no plugin
+or account operations; workspace read capability only; `agent_self` describe
+only; schedules, loops, task connector, artifacts, `agent_call`, machines,
+admin, host skills and messaging on the user's behalf withheld; personal memory
+withheld (read and write are not separable in the host). Deny by default: the
+run's dispatch carries only the keys the policy allows, and every key of an
+ordinary dispatch must be classified in `DISPATCH_KEYS` (a test fails until a
+new one is). The run stands on the consent and on the share revision it was
+admitted under; revoking cancels it at once, and the next call is refused
+anyway. The requester sees these calls in their activity with a "我的 Agent"
+tag and can cancel them, and the consent dialog states that the answers go back
+to the shared Agent and its owner can see them in their task records.
 
 Limits (depth, children per task, tasks per chain, cycle check) are the
 existing ones; no surface gets its own guard.
@@ -300,6 +331,7 @@ Decisions:
 | C3b conversation mode as a plain chat (decision 1) | done, 46e4eb21; follow-through (event union, client leftovers, `team.ts`, chips and `@` menu only in rooms, decision 4) finished with C6 |
 | Limit defaults and unrestricted new teams | done, 3be7e65c |
 | Workbench share lends knowledge and read tools (§7, owner choice, default off) | implemented, uncommitted at the time of writing: `knowledge`/`readTools` on the share record, one run-shaping path in `service.ts`, read ceiling + live guard in the mount host, honest instruction and card facts, ShareDialog; knowledge through a real KnowLoom endpoint is not exercised (host gate and the coordinator path are) |
+| Requester consent: a shared Agent may consult the requester's own Agents (§7) | implemented, uncommitted at the time of writing: `workbench_share_consents` + `GET`/`PUT /shares/consent/:sharedRef`, `own_consult` delegation kind with the single `CONSULT_POLICY` (read ceiling, deny-by-default dispatch keys), live guard on consent and share revision, `consult_revoked` cancel through the loop transport, activity `own` flag, header action and dialog in the client; not yet verified on a running box, and the Runtime's own `agent_task_*` tools are not covered by a host-side proof |
 | C6 Workbench room public turn-taking (decision 3) | implemented, uncommitted at the time of writing: relay in `rooms.ts`, caps in `src/chat/chain-limits.ts` shared with the Chat API relay, initiator is the human who started the chain |
 | C5 cards in rail/room/`@` menu, room default addressee, activity | implemented, uncommitted at the time of writing: session cards (64 KiB budget), `GET /agents/:ref/card`, `GET /conversations/:cid/activity` + cancel (polled, no push event), room `default_agent_json` and `PUT /rooms/:id/default-agent`; remaining: a box run with a real lead making a call (the harness tests drive stored call rows, not a scripted model), push instead of polling if wanted |
 

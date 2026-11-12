@@ -42,7 +42,8 @@ export type TeamSnapshotMember = TeamSnapshot["members"][number];
  * envelope for owner execution with explicitly selected plugin accounts; DingTalk shares remain per-call.
  */
 export const taskDelegationSchema = z.object({
-  kind: z.literal("account_share"),
+  // account_share: a shared Agent run under its owner's account. own_consult: the requester's own Agent consulted by a shared lead, as the requester, read-only.
+  kind: z.enum(["account_share", "own_consult"]),
   shareRevision: z.number().int().positive().optional(),
   installationId: z.string().min(1).max(512),
   pluginIds: z.array(z.string().min(1).max(128)).max(64),

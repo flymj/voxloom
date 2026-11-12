@@ -263,5 +263,14 @@
   "wb.activity.state.completed": "已完成",
   "wb.activity.state.failed": "失败",
   "wb.activity.state.cancelled": "已取消",
-  "wb.activity.state.unknown": "状态未知"
+  "wb.activity.state.unknown": "状态未知",
+  "wb.head.consent": "我的 Agent",
+  "wb.head.consentCount": "我的 Agent · {count}",
+  "wb.consent.title": "允许它咨询我的 Agent",
+  "wb.consent.intro": "{name} 可以向你选定的 Agent 提问：这些 Agent 会用你的知识库和只读工具回答。它们不能修改任何东西，也不能替你执行操作。",
+  "wb.consent.where": "回答会交给 {name}，{owner} 可以在任务记录中看到。你可以随时关闭，关闭后立即生效，进行中的咨询会被取消。",
+  "wb.consent.list": "允许咨询的 Agent",
+  "wb.consent.none": "你还没有自己的 Agent，没有可选择的内容。",
+  "wb.consent.saveFailed": "保存失败，请重试。",
+  "wb.activity.own": "我的 Agent"
 }

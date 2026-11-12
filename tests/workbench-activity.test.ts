@@ -163,3 +163,19 @@ test("cancel runs the lead's own cancel with the requester's authority, only for
   expect(result.call).toMatchObject({ callId: live, state: "cancelled", canCancel: false });
   await expect(runActivityCommand(deps(f, { service }), { ...command("agent:lead", { accountId: OTHER }), action: "activity_cancel", callId: live })).rejects.toMatchObject({ status: 404 });
 });
+
+test("in a group-shared conversation a call to the viewer's own Agent is flagged, and nowhere else", async () => {
+  const f = setup();
+  const shared = `shared:${REQUESTER}:${LEAD_OWNER}:lead`, parent = f.requestIn(shared), own = f.requestIn("agent:lead");
+  const consulted = f.call({ userId: REQUESTER, parent, target: { ownerAccountId: REQUESTER, agentId: "peer" } });
+  const foreign = f.call({ userId: REQUESTER, parent });
+  f.call({ userId: REQUESTER, parent: own, target: { ownerAccountId: REQUESTER, agentId: "peer" } });
+  const { calls } = await runActivityCommand(deps(f), command(shared)) as { calls: any[] };
+  expect(calls.map(c => [c.callId, c.own])).toEqual([[consulted, true], [foreign, undefined]]);
+  const ordinary = await runActivityCommand(deps(f), command("agent:lead")) as { calls: any[] };
+  expect(ordinary.calls.map(c => c.own)).toEqual([undefined]);
+  // Cancelling goes through the same projection.
+  const cancelled = await runActivityCommand(deps(f, { service: { conversationCalls: () => [], cancelConversationCall: async () => ({ call: f.store.get(REQUESTER, consulted)!, brief: "x" }) } }),
+    { action: "activity_cancel", accountId: REQUESTER, connectionId: "c", conversationId: shared, callId: consulted }) as { call: any };
+  expect(cancelled.call.own).toBe(true);
+});

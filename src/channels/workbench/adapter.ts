@@ -16,6 +16,7 @@ import { AccountError } from "../../accounts/store.ts";
 import { AgentCatalog } from "../../accounts/agent-catalog.ts";
 import { PersonalControlStore } from "../../accounts/personal-tools/control-store.ts";
 import { WorkbenchGroupSharing } from "./group-sharing.ts";
+import { WorkbenchShareConsents } from "./share-consents.ts";
 import { WorkbenchCards, type CardRow } from "./agent-cards.ts";
 import type { WorkbenchCardCompact } from "./collaboration-wire.ts";
 import { PLATFORM_CHAT_OWNER_ID } from "../../chat/model.ts";
@@ -154,7 +155,8 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 export type WorkbenchLoopGatewayInput = {
   accountId: string; sessionDigest: string; connectionId: string; conversationId: string; isCurrent: () => boolean;
 } & ({action: "list"} | {action: "create"; goal: string; resources?: string[]} | {action: "pause" | "resume" | "stop" | "wake"; loopId: string; expectedRevision: number}
-  | {action: "activity"} | {action: "activity_cancel"; callId: string} | {action: "records"; refs: AgentGrantRef[]});
+  | {action: "activity"} | {action: "activity_cancel"; callId: string} | {action: "records"; refs: AgentGrantRef[]}
+  | {action: "consult_revoked"; leadOwnerId: string; leadAgentId: string; allowed: string[]});
 /** The root gateway must independently revalidate current source, membership, and loop ownership. */
 export type WorkbenchLoopGateway = (input: WorkbenchLoopGatewayInput) => Promise<Record<string, unknown>>;
 
@@ -705,7 +707,14 @@ export class WorkbenchAdapter implements ChannelAdapter {
         this.#cardDeps = { cards, catalog, accounts: registry.accounts(), rooms: this.#rooms };
         let listing: McpMountHost | null = null;
         const mcp = (): McpMountHost => listing ??= createMcpMountHost({ paths, credentials: CredentialStore.open(paths.credentialsFile) });
-        this.#groupSharing = new WorkbenchGroupSharing({ registry, catalog, cards,
+        const consents = new WorkbenchShareConsents({ registry, accounts: registry.accounts(), catalog });
+        this.#groupSharing = new WorkbenchGroupSharing({ registry, catalog, cards, consents,
+          onConsentWritten: async ({ request, user, connectionId, shared, allowed }) => {
+            const auth = this.#accountHttp, gateway = this.#loopGateway, token = auth?.sessionToken(request) ?? null;
+            if (auth === null || gateway === null || token === null) return;
+            await gateway({ accountId: user.userId, sessionDigest: createHash("sha256").update(token).digest("hex"), connectionId, conversationId: `shared:${user.userId}:${shared.ownerAccountId}:${encodeURIComponent(shared.agentId)}`,
+              isCurrent: () => auth.user(request)?.userId === user.userId, action: "consult_revoked", leadOwnerId: shared.ownerAccountId, leadAgentId: shared.agentId, allowed: [...allowed] });
+          },
           capabilities: (ownerId, agentId) => shareCapabilitiesOf({ definition: ref => loadTenantAgentDefinition(paths, { ...ref, revision: 0 }),
             servers: id => mcp().list(id), tools: (id, serverId, signal) => mcp().tools(id, serverId, signal) }, ownerId, agentId),
           ledger: () => this.#privateTaskLedger?.() ?? null,

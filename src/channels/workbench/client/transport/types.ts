@@ -173,6 +173,12 @@ export interface ShareConfig {
   capabilities?: { knowledge: string[]; tools: Array<{ serverId: string; label: string; readTools: number | null }> };
 }
 
+/** GET and PUT /shares/consent/:sharedRef: the caller's own enabled Agents and which of them the shared Agent may consult. */
+export interface ConsentConfig {
+  agents: Array<{ agentId: string; name: string; specialty?: string; allowed: boolean }>;
+  revision: number;
+}
+
 /** What the owner chose to share, as PUT /shares/:agentId takes it. */
 export interface ShareChoice {
   groupIds: string[];

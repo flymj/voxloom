@@ -17,7 +17,7 @@ import {
 import type { ArtifactGrantSource, ArtifactRecord } from "./artifact-store.ts";
 import type { TeamRole, TeamSnapshot } from "./team-snapshot.ts";
 import { memberOf } from "./team-snapshot.ts";
-import type { ChildDelegation, DelegatedSurface } from "./delegated-surface.ts";
+import type { ChildDelegation, ConsultTarget, DelegatedSurface } from "./delegated-surface.ts";
 import { peerCardOf, type AgentPeerCard } from "../agent-capability.ts";
 import { AgentRecordReader, agentRecordLine } from "./agent-record.ts";
 import { rankPeers } from "../agent-peer-rank.ts";
@@ -35,6 +35,8 @@ export interface CallableAgent {
   card?: () => AgentPeerCard;
   /** Set only on a delegated surface, for a peer that must run under its owner's shared account; absent means the initiator's own personal task. */
   delegation?: ChildDelegation;
+  /** Set only for the requester's OWN Agent offered to a delegated lead under the requester's consent; it then runs read-only as the requester's task, never under a share. */
+  consult?: ConsultTarget;
   /** The peer cannot run detached (a published MCP entry runs under its publisher's capabilities and has no standalone task of the lead's). */
   noDetach?: true;
 }

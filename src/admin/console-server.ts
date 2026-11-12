@@ -78,6 +78,8 @@ import type { CallableAgent } from "../accounts/personal-tools/agent-calls.ts";
 import { delegatedCallableAgents } from "../accounts/personal-tools/delegated-callables.ts";
 import { AgentCatalog } from "../accounts/agent-catalog.ts";
 import { resolveWorkbenchGroupSource, resolveWorkbenchShareChoices, sharedAgentsOf, sharedChildDelegation } from "../channels/workbench/group-sharing.ts";
+import { WorkbenchShareConsents } from "../channels/workbench/share-consents.ts";
+import { consultConversationId } from "../accounts/personal-tools/delegated-surface.ts";
 import { WorkbenchRooms } from "../channels/workbench/rooms.ts";
 import { PersonalHttp } from "../accounts/personal-tools/http.ts";
 import { LOGIN_LINK_REPLAY_DM, LoginLinkHttp } from "../accounts/login-link-http.ts";
@@ -1094,6 +1096,7 @@ export async function startAdminConsole(options: {
       const agentCatalog = accountContext.catalog = new AgentCatalog(options.paths, registry.accounts());
       const workbenchRooms = new WorkbenchRooms({ registry, catalog: agentCatalog, ledger: () => channelLedger,
         shareInGroup: (groupId, ref) => registry.accounts().workbenchShareInGroup(groupId, ref) });
+      const shareConsents = new WorkbenchShareConsents({ registry, accounts: registry.accounts(), catalog: agentCatalog });
       const resolver = agentResolver = new PersonalAgentResolver(agentCatalog, registry.accounts());
       const teamResolver = new TeamResolver(options.paths, registry.accounts());
       const personalRoot = realpathSync(options.paths.root);
@@ -1145,6 +1148,13 @@ export async function startAdminConsole(options: {
             && JSON.stringify([...share.pluginIds].sort()) === JSON.stringify([...delegation.pluginIds].sort());
         },
         workbenchShareChoices: (request, delegation) => resolveWorkbenchShareChoices({ accounts: registry.accounts(), rooms: workbenchRooms }, request, delegation),
+        workbenchConsult: {
+          revision: (requesterId, lead, ownAgentId) => {
+            const consent = shareConsents.read(requesterId, lead);
+            return consent !== null && consent.agentIds.includes(ownAgentId) ? registry.accounts().workbenchShareFor(requesterId, lead)?.revision ?? null : null;
+          },
+          count: (requesterId, lead) => shareConsents.read(requesterId, lead)?.agentIds.length ?? 0,
+        },
         rehearsal: rehearsal.enabled,
         // R7: recorded on every task.admitted step.
         admissionFacts: userId => ({ isolationMode: readSettings(options.paths).isolation.mode, taskPermission: taskPermissionSource(registry.accounts().channelTaskPermission(userId)) }),
@@ -1277,6 +1287,13 @@ export async function startAdminConsole(options: {
               return delegation === null ? [] : [{ view: personalAgentView(row), delegation }];
             }),
             roomPeers: (roomId, id) => workbenchRooms.peers(roomId, id).map(peer => ({ view: personalAgentView(peer.row), delegation: peer.delegation })),
+            consultPeers: (id, leadRef) => {
+              const consent = shareConsents.read(id, leadRef);
+              return consent === null ? [] : consent.agentIds.flatMap(agentId => {
+                const row = shareConsents.consultable(id, agentId);
+                return row === null ? [] : [{ view: personalAgentView(row), consult: { conversationId: consultConversationId(id, leadRef), consentRevision: consent.revision } }];
+              });
+            },
             callableOf: callableOfView }, requesterId, surface, lead),
           // The owner's worker saved the token in the owner's tenant store; the parent reads that file (never the model) and
           // falls back to the platform store for a single-process deployment.

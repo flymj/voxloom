@@ -53,6 +53,8 @@ export interface WorkbenchActivityCall {
   targetName: string;
   /** Set only when the helper belongs to another account than the viewer. */
   targetOwnerName: string | null;
+  /** The helper is one of the viewer's own Agents, consulted by a shared Agent with the viewer's consent. */
+  own?: true;
   state: AgentCallState;
   /** At most 200 characters of the message the lead sent. */
   brief: string;

@@ -1,4 +1,4 @@
-import type { RoomOptions, RoomRoster, SessionRoom, ShareChoice, ShareConfig, WorkbenchCardFull } from "../transport/types.ts";
+import type { ConsentConfig, RoomOptions, RoomRoster, SessionRoom, ShareChoice, ShareConfig, WorkbenchCardFull } from "../transport/types.ts";
 import { guard, openAgent, refreshSession, type ActionContext } from "./actions.ts";
 
 /** The share choices of one of the signed-in account's own Agents, and what can be chosen. */
@@ -10,6 +10,20 @@ export async function saveShare(context: ActionContext, agentId: string, choice:
   const generation = context.getState().generation;
   await context.api.request(`/shares/${encodeURIComponent(agentId)}`, { method: "PUT", body: choice });
   guard(context, generation);
+}
+
+const consentPath = (sharedRef: string) => `/shares/consent/${encodeURIComponent(sharedRef)}`;
+
+/** Which of the signed-in account's own Agents the shared Agent `sharedRef` may consult. */
+export function loadConsent(context: ActionContext, sharedRef: string): Promise<ConsentConfig> {
+  return context.api.request<ConsentConfig>(consentPath(sharedRef));
+}
+
+export async function saveConsent(context: ActionContext, sharedRef: string, agentIds: string[]): Promise<ConsentConfig> {
+  const generation = context.getState().generation;
+  const saved = await context.api.request<ConsentConfig>(consentPath(sharedRef), { method: "PUT", body: { agentIds } });
+  guard(context, generation);
+  return saved;
 }
 
 /** The room as the roster editor needs it. */

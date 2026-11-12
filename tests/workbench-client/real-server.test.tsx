@@ -26,7 +26,7 @@ const app = useClientDom();
 const closers: Array<() => Promise<void> | void> = [];
 afterEach(async () => { for (const close of closers.splice(0).reverse()) await close(); });
 
-async function boot(options: { withCapabilities?: boolean } = {}) {
+async function boot(options: { withCapabilities?: boolean; memberAgent?: boolean; as?: "owner" | "member" } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "workbench-client-real-")));
   const paths = resolvePaths(root);
   const registry = Registry.open(paths.registryDb);
@@ -51,6 +51,11 @@ async function boot(options: { withCapabilities?: boolean } = {}) {
   const installed = tenant.bindGroup(connection.connectionId, conversation, agent.agentId, null);
   tenant.setInstallationTaskMode(installed.installationId, "private_task", installed.revision);
   tenant.close();
+  if (options.memberAgent === true) {
+    const own = Registry.open(prepareAccountTenant(paths, member.user.userId).paths.registryDb);
+    own.createAgent({ displayName: "My helper", modelId: "fixture:model", serviceProfile: { portrait: "engineering", specialty: "写作", tagline: "", intro: "", example: "", strengths: [], whenToCall: "", notFor: "" } } as never);
+    own.close();
+  }
   const group = accounts.createGroup({ name: "Engineering" });
   accounts.setGroupMembers(group.groupId, [owner.user.userId, member.user.userId]);
   accounts.setWorkbenchAgentShare(owner.user.userId, agent.agentId, [group.groupId], []);
@@ -63,12 +68,12 @@ async function boot(options: { withCapabilities?: boolean } = {}) {
   /** What the browser adds: the session cookie and the page's origin; paths are made absolute. */
   const browserFetch = ((input: RequestInfo | URL, init?: RequestInit) => {
     const headers = new Headers(init?.headers);
-    headers.set("cookie", `voxloom_session=${owner.sessionToken}`);
+    headers.set("cookie", `voxloom_session=${(options.as === "member" ? member : owner).sessionToken}`);
     headers.set("origin", origin);
     return fetch(origin + String(input), { ...init, headers, signal: init?.signal ?? AbortSignal.timeout(15000) });
   }) as typeof fetch;
   const direct = async (path: string, method = "GET", body?: unknown) => {
-    const response = await browserFetch(`/api/workbench/v1${path}`, { method, ...(body === undefined ? {} : { headers: { "content-type": "application/json", "x-voxloom-account-id": owner.user.userId }, body: JSON.stringify(body) }), ...(body === undefined ? { headers: { "x-voxloom-account-id": owner.user.userId } } : {}) });
+    const response = await browserFetch(`/api/workbench/v1${path}`, { method, ...(body === undefined ? {} : { headers: { "content-type": "application/json", "x-voxloom-account-id": (options.as === "member" ? member : owner).user.userId }, body: JSON.stringify(body) }), ...(body === undefined ? { headers: { "x-voxloom-account-id": (options.as === "member" ? member : owner).user.userId } } : {}) });
     return { status: response.status, body: (await response.json()) as Record<string, any> };
   };
   return { root, paths, accounts, owner, member, agent, group, conversation, browserFetch, direct };
@@ -235,6 +240,42 @@ describe("the client against a real Workbench", () => {
       // The server refuses a choice for something the Agent does not have, whoever asks.
       const bare = await server.direct(`/shares/${agentId}`, "PUT", { groupIds: [server.group.groupId], pluginIds: [], knowledge: "yes" });
       expect(bare.status).toBe(400);
+    } finally {
+      (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    }
+  }, 60000);
+
+  test("the requester lets a shared Agent consult their own Agent through the dialog; the server holds it for them alone and the header counts it", async () => {
+    const server = await boot({ memberAgent: true, as: "member" });
+    const o = await mountOwner(server);
+    try {
+      const state = () => o.store.getState();
+      const ownerId = server.owner.user.userId, ref = `shared:${ownerId}:${encodeURIComponent(server.agent.agentId)}`;
+      await until(() => state().session !== null, "session");
+      await o.click(o.$(`[data-agent="${ref}"]`));
+      await until(() => state().activeAgentId === ref, "shared Agent open");
+      await until(() => o.$('[data-action-key="consent"]')?.textContent === "我的 Agent · 0", "the header count");
+      const path = `/shares/consent/${encodeURIComponent(ref)}`;
+      expect((await server.direct(path)).body).toMatchObject({ revision: 0, agents: [{ name: "My helper", specialty: "写作", allowed: false }] });
+      await o.click(o.$('[data-action-key="consent"]'));
+      await until(() => o.$('[role="dialog"] h2')?.textContent === "允许它咨询我的 Agent", "consent dialog");
+      expect(o.$('[role="dialog"]')!.textContent).toContain("它们不能修改任何东西");
+      expect(o.$('[role="dialog"]')!.textContent).toContain("Olive 可以在任务记录中看到");
+      const rows = () => o.$$('[role="dialog"] [role="checkbox"]');
+      expect(rows().map((row) => [row.textContent, row.getAttribute("aria-checked")])).toEqual([["My helper写作", "false"]]);
+      await o.click(rows()[0]!);
+      await o.click(o.byText('[role="dialog"] button', "保存"));
+      await until(() => o.$('[data-action-key="consent"]')?.textContent === "我的 Agent · 1", "the header count after saving");
+      const held = (await server.direct(path)).body;
+      expect(held).toMatchObject({ revision: 1, agents: [{ name: "My helper", allowed: true }] });
+      // Turning it off narrows the stored choice.
+      await o.click(o.$('[data-action-key="consent"]'));
+      await until(() => o.$('[role="dialog"] h2')?.textContent === "允许它咨询我的 Agent", "consent dialog again");
+      expect(rows().map((row) => row.getAttribute("aria-checked"))).toEqual(["true"]);
+      await o.click(rows()[0]!);
+      await o.click(o.byText('[role="dialog"] button', "保存"));
+      await until(() => o.$('[data-action-key="consent"]')?.textContent === "我的 Agent · 0", "the header count after turning it off");
+      expect((await server.direct(path)).body).toMatchObject({ revision: 2, agents: [{ allowed: false }] });
     } finally {
       (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     }

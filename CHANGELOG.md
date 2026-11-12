@@ -8,6 +8,12 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+### Workbench sharing: the requester can let a shared Agent consult their own Agents
+
+- In a group-shared 1:1 chat the requester (not the Agent's owner) may allow the shared Agent to consult chosen Agents of their own, per shared Agent and per own Agent, default none, revocable at any time; header action "我的 Agent · n" and a consent dialog that says the answers go back to the shared Agent and its owner can see them in their task records. Rooms are unchanged. `GET`/`PUT /api/workbench/v1/shares/consent/:sharedRef`, stored additively in `workbench_share_consents` (no schema-version bump); the consent reads as none once the share changed, the requester left the Group or the Agent was disabled.
+- A consulted Agent runs as the requester's own task under a read ceiling (new delegation kind `own_consult`, one policy in `run-restrictions.ts`): read-level knowledge and MCP only; write, high-risk and unclassified tools refused at call time without any approval card; no plugin or account operations, workspace write, self-configuration, schedules, loops, artifacts, further dispatch, messaging or memory. Only the dispatch keys the policy lists are carried. Revoking cancels a running consultation; its next call is refused anyway. These calls show in the requester's activity with a "我的 Agent" tag.
+- Not verified on a running box; the Runtime's own `agent_task_*` tools in a consulted run are not covered by a host-side proof.
+
 ### Workbench sharing: the owner's share decides what travels
 
 - A Workbench Group share can now also lend the Agent's own **knowledge bases** and the **read-level tools of its own MCP servers** to the runs made through it (1:1 shared chat, room mentions, the default addressee, public turn-taking and the peers a delegated lead starts). Both are owner choices in the share dialog (「随共享提供的能力」), default off, and every existing share stays exactly as it was: its runs get no knowledge and no MCP. `PUT /shares/:agentId` takes `knowledge` and `readTools` (booleans, absent means off; a choice for something the Agent does not have is refused with `capability_unavailable`); `GET` returns them with the Agent's knowledge-base labels and MCP servers (read-tool counts when the upstream answers).

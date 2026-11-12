@@ -215,3 +215,63 @@ test("observed records reach the cards through the owning process, and a gateway
     expect(((await other.json()) as { agents: any[] }).agents.length).toBeGreaterThan(0);
   } finally { await f.close(); }
 });
+
+test("the consent routes belong to the requester alone: validation, one 404 for everything unknown, and the rules of every other mutation", async () => {
+  const f = await boot();
+  try {
+    const sent: Array<Record<string, any>> = [];
+    f.adapter.setLoopGateway(async input => { sent.push(input); return { cancelled: 0 }; });
+    const ref = `shared:${f.owner.userId}:${encodeURIComponent(f.sql.agentId)}`;
+    const path = `/shares/consent/${encodeURIComponent(ref)}`;
+    const read = async (headers: Record<string, string>, target = path) => { const r = await f.call(target, headers); return { status: r.status, body: await r.json() as any }; };
+    const put = (headers: Record<string, string>, body: unknown, target = path) => f.call(target, headers, body, "PUT");
+    const listed = await read(f.as.member);
+    expect(listed.status).toBe(200);
+    expect(listed.body.revision).toBe(0);
+    expect([...listed.body.agents].sort((a: any, b: any) => a.name.localeCompare(b.name, "zh"))).toEqual([
+      { agentId: f.mine.agentId, name: "我的助手", specialty: "写作", allowed: false }, { agentId: f.bare.agentId, name: "无名片", allowed: false }].sort((a, b) => a.name.localeCompare(b.name, "zh")));
+    // Choosing: the response is the new state, and nothing is told to the running-task process because nothing was withdrawn.
+    const saved = await put(f.as.member, { agentIds: [f.mine.agentId, f.bare.agentId] });
+    expect(saved.status).toBe(200);
+    const after = await saved.json() as any;
+    expect(after.revision).toBe(1);
+    expect(after.agents.filter((a: any) => a.allowed).map((a: any) => a.agentId).sort()).toEqual([f.mine.agentId, f.bare.agentId].sort());
+    expect(sent).toEqual([]);
+    // Withdrawing one tells the process that owns the running tasks which Agents remain allowed.
+    expect((await put(f.as.member, { agentIds: [f.bare.agentId] })).status).toBe(200);
+    expect(sent.at(-1)).toMatchObject({ action: "consult_revoked", accountId: f.member.userId, leadOwnerId: f.owner.userId, leadAgentId: f.sql.agentId, allowed: [f.bare.agentId] });
+    expect((await read(f.as.member)).body.agents.filter((a: any) => a.allowed).map((a: any) => a.agentId)).toEqual([f.bare.agentId]);
+    // Another member with no Agents of their own sees an empty list; their choice is theirs alone.
+    expect((await read(f.as.other)).body).toEqual({ agents: [], revision: 0 });
+    // Validation: only the caller's own enabled Agents, at most sixteen, nothing extra. Nothing is stored by a refused write.
+    const before = (await read(f.as.member)).body;
+    for (const bad of [{ agentIds: [f.sql.agentId] }, { agentIds: [f.hidden.agentId] }, { agentIds: ["nope"] }, { agentIds: Array.from({ length: 17 }, (_, i) => `a${i}`) },
+      { agentIds: [f.mine.agentId], extra: 1 }, { agentIds: "x" }, {}, { agentIds: [""] }]) expect((await put(f.as.member, bad)).status).toBe(400);
+    expect((await read(f.as.member)).body).toEqual(before);
+    // The same 404 for an unknown Agent, a malformed reference, an Agent not shared to the caller, an outsider, and the shared Agent's owner.
+    const unknown = await read(f.as.member, `/shares/consent/${encodeURIComponent(`shared:${f.owner.userId}:nope`)}`);
+    expect(unknown.status).toBe(404);
+    for (const probe of [read(f.as.member, `/shares/consent/${encodeURIComponent("shared:x")}`), read(f.as.member, `/shares/consent/${encodeURIComponent(`shared:${f.owner.userId}:${encodeURIComponent(f.hidden.agentId)}`)}`),
+      read(f.as.member, `/shares/consent/${encodeURIComponent(`agent:${f.mine.agentId}`)}`), read(f.as.outsider), read(f.as.owner)]) expect(await probe).toEqual(unknown);
+    expect((await put(f.as.owner, { agentIds: [] })).status).toBe(404);
+    expect((await put(f.as.outsider, { agentIds: [] })).status).toBe(404);
+    expect((await f.call(path, f.as.member, {}, "POST")).status).toBe(405);
+    expect((await f.call(path, f.as.member, undefined, "DELETE")).status).toBe(405);
+    // The rules of any cookie mutation: account header, origin, JSON, a session.
+    expect((await put({ ...f.as.member, "x-voxloom-account-id": f.owner.userId }, { agentIds: [] })).status).toBe(409);
+    expect((await fetch(`${f.origin}/api/workbench/v1${path}`, { method: "PUT", headers: { ...f.as.member, origin: "http://evil.invalid", "content-type": "application/json" }, body: JSON.stringify({ agentIds: [] }) })).status).toBe(403);
+    expect((await fetch(`${f.origin}/api/workbench/v1${path}`, { method: "PUT", headers: { ...f.as.member, origin: f.origin, "content-type": "text/plain" }, body: "{}" })).status).toBe(415);
+    expect((await fetch(`${f.origin}/api/workbench/v1${path}`, { method: "PUT", headers: { origin: f.origin, "content-type": "application/json" }, body: "{}" })).status).toBe(401);
+    // An operator token has no account and so no consent.
+    expect((await fetch(`${f.origin}/api/workbench/v1${path}`, { headers: { authorization: `Bearer ${f.token}`, origin: f.origin } })).status).toBe(404);
+    expect((await fetch(`${f.origin}/api/workbench/v1${path}`, { method: "PUT", headers: { authorization: `Bearer ${f.token}`, origin: f.origin, "content-type": "application/json" }, body: JSON.stringify({ agentIds: [] }) })).status).toBe(404);
+    // The owner neither sees nor changes the member's consent.
+    expect((await read(f.as.member)).body.agents.filter((a: any) => a.allowed).map((a: any) => a.agentId)).toEqual([f.bare.agentId]);
+    // Withdrawing the share makes the consent unreachable, and a new share does not revive it.
+    f.accounts.setWorkbenchAgentShare(f.owner.userId, f.sql.agentId, [], []);
+    expect((await read(f.as.member)).status).toBe(404);
+    f.accounts.setWorkbenchAgentShare(f.owner.userId, f.sql.agentId, [f.group.groupId], []);
+    expect((await read(f.as.member)).body).toMatchObject({ revision: 0, agents: expect.any(Array) });
+    expect((await read(f.as.member)).body.agents.some((a: any) => a.allowed)).toBe(false);
+  } finally { await f.close(); }
+});
