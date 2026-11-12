@@ -138,12 +138,27 @@ describe("团队页：新建", () => {
     expect(writes(h)).toEqual([{ path: "/teams", options: { method: "POST", body: {
       name: "新团队", description: "", enabled: true, coordinator: ref("agent_c"),
       members: [{ ref: ref("agent_r"), role: "研究员", brief: "", whenToCall: "", expectedOutputs: "", suggestedWaitSeconds: null }],
-      policy: policy(), instructionsAddendum: "先问题单，后回帖",
+      policy: policy({ restrictCalls: false, allowMemberToMember: true }), instructionsAddendum: "先问题单，后回帖", // a new team starts unrestricted
     } } }]);
     expect(hashes).toEqual(["#teams/" + TEAM]);
     expect(h.calls.some((c: any) => c.path === checkPath(TEAM))).toBe(true);
     expect(h.page.isDirty()).toBe(false); expect(text(h)).toContain("v1"); expect(text(h)).toContain("已保存。");
     expect(h.calls.some((call: any) => call.path.startsWith("/api/auth/v1/personal-tasks"))).toBe(false);
+    h.dispose();
+  });
+  test("a new team starts unrestricted, the switches explain the choice, and the owner can still restrict it", async () => {
+    expect(emptyTeamDraft().policy).toEqual({ restrictCalls: false, maxChildrenPerTask: null, maxDepth: null, allowMemberToMember: true });
+    const saved = team({ revision: 1 });
+    const h = await open((path, options) => path === "/teams" && options?.method === "POST" ? saved : path === checkPath(TEAM) ? ready(1) : undefined, [], "new");
+    expect(h.byId("team-restrict").checked).toBe(false); expect(h.byId("team-member-to-member").checked).toBe(true);
+    expect(h.page.node.querySelectorAll("summary").find((s: any) => s.textContent.startsWith("高级设置")).textContent).toContain("限定调用 关 · 成员互调 开");
+    expect(text(h)).toContain("协调者优先调用团队成员，也可以调用它有权使用的其他 Agent"); expect(text(h)).toContain("协调者只能调用团队成员");
+    expect(text(h)).toContain("成员可以直接找其他成员协助");
+    h.input("team-name", "严格团队"); choose(h, "team-coordinator", "agent_c"); choose(h, "team-member-agent-0", agentValue("agent_r"));
+    h.byId("team-restrict").checked = true; h.byId("team-restrict").dispatch("change");
+    h.byId("team-member-to-member").checked = false; h.byId("team-member-to-member").dispatch("change");
+    await click(h, "保存并启用");
+    expect((writes(h)[0] as any).options.body.policy).toEqual(policy({ restrictCalls: true, allowMemberToMember: false }));
     h.dispose();
   });
   test("each picker excludes the coordinator and other selected members, and offers granted foreign Agents", async () => {

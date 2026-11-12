@@ -147,7 +147,7 @@ test("serves and updates knowloom settings with strict validation", async () => 
     codingBriefTimeoutMs: 30_000,
     codingBriefSettlementMarginMs: 5_000,
     maxConcurrentInbox: 4,
-    agentCallLimits: { maxChildrenPerTask: 6, maxDepth: 2 },
+    agentCallLimits: { maxChildrenPerTask: 12, maxDepth: 4 },
   });
 
   const limitsRejected = await fetch(`${origin}/api/admin/v1/settings`, {
@@ -162,9 +162,9 @@ test("serves and updates knowloom settings with strict validation", async () => 
     body: JSON.stringify({ agentCallLimits: { maxDepth: 3 } }),
   });
   expect(limitsUpdated.status).toBe(200);
-  expect(await limitsUpdated.json()).toMatchObject({ agentCallLimits: { maxChildrenPerTask: 6, maxDepth: 3 } });
+  expect(await limitsUpdated.json()).toMatchObject({ agentCallLimits: { maxChildrenPerTask: 12, maxDepth: 3 } });
   await fetch(`${origin}/api/admin/v1/settings`, {
-    method: "PATCH", headers: headers(origin), body: JSON.stringify({ agentCallLimits: { maxDepth: 2 } }),
+    method: "PATCH", headers: headers(origin), body: JSON.stringify({ agentCallLimits: { maxDepth: 4 } }),
   });
 
   const rejected = await fetch(`${origin}/api/admin/v1/settings`, {

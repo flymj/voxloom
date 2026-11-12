@@ -8,6 +8,12 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+### Agent teams and agent_call limits are budgets, not walls
+
+- The administrator defaults for `agent_call` are now the hard ceilings: 12 child calls per task and depth 4 (were 6 and 2). The ceilings, the 12-task chain cap, the cycle check, the wait caps and the rule that the effective limit is the minimum of ceiling, administrator setting and team policy are unchanged. A value already stored in `settings.json` (`agentCallLimits`) keeps winning; only the fallback for an unset setting changed.
+- A newly created team is unrestricted: `restrictCalls` false (the coordinator prefers its members but may call any Agent it can use) and `allowMemberToMember` true. The Console team editor starts with those values and explains both switches; creating a team with the default policy no longer needs an acknowledgement (restricting is narrowing, so it is direct). Stored teams and the frozen team snapshots of running tasks are not reinterpreted: the read schema keeps the original defaults for a missing field, and the owner can still restrict a team in the editor or the API.
+- The team pre-flight `budget_tight` warning now sums the waits of up to twelve members instead of six under the default limits, so a team of seven or more members with a bounded coordinator may now be flagged.
+
 ### Workbench conversation mode is a plain chat
 
 - A message in a Workbench 1:1 conversation-mode thread is answered by the Agent it was sent to, in a single model run. The `@name` hand-off, the router-model dispatch that ran before every message, the answer copy-back to another Agent's thread and the teammate roster in the run instructions are removed. Dispatch to other Agents lives in private-task mode (`agent_call`). Existing "【X 委派】" rows in old transcripts still display.

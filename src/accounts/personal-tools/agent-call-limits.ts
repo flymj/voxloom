@@ -27,8 +27,8 @@ export const AGENT_CALL_LIMITS = Object.freeze({
   resultMaxChars: 60_000,
 } as const);
 
-/** Defaults of the administrator-configurable global limits (settings.json `agentCallLimits`). */
-export const DEFAULT_AGENT_CALL_LIMITS = Object.freeze({ maxChildrenPerTask: 6, maxDepth: 2 } as const);
+/** Defaults of the administrator-configurable global limits (settings.json `agentCallLimits`): the ceilings, i.e. limits are budgets, not walls. A stored setting wins over them. */
+export const DEFAULT_AGENT_CALL_LIMITS = Object.freeze({ maxChildrenPerTask: 12, maxDepth: 4 } as const);
 
 export interface AgentCallLimitValues { maxChildrenPerTask: number; maxDepth: number }
 

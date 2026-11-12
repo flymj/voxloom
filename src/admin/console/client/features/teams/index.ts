@@ -244,7 +244,9 @@ export function createTeamsPage(ctx: FeatureContext, routeId?: string): FeatureP
     limitFields.append(childrenField, depthField);
     panel.append(
       check("team-restrict", "限定调用：协调者只能调用团队成员", draft.policy.restrictCalls, value => { draft.policy.restrictCalls = value; touched(); }),
-      check("team-member-to-member", "允许成员互相调用（默认关闭，避免绕过协调者）", draft.policy.allowMemberToMember, value => { draft.policy.allowMemberToMember = value; touched(); }),
+      note("关闭（新团队默认）：协调者优先调用团队成员，也可以调用它有权使用的其他 Agent。开启：协调者只能调用团队成员。"),
+      check("team-member-to-member", "允许成员互相调用", draft.policy.allowMemberToMember, value => { draft.policy.allowMemberToMember = value; touched(); }),
+      note("开启（新团队默认）：成员可以直接找其他成员协助，不必经过协调者。关闭：成员只把需求写进结果，由协调者安排。"),
       limitFields,
       check("team-enabled", "启用团队", draft.enabled, value => { draft.enabled = value; paintHead(); touched(); }),
       field("团队说明", description, "显示在团队列表里；留空则显示协调者的能力说明。"),

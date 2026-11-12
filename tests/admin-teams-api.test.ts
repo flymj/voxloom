@@ -39,14 +39,14 @@ test("create, list, get, patch (partial policy, members replaced), CAS 409, dele
   const member = (id: string, role: string, owner = OWNER) => ({ ref: { ownerAccountId: owner, agentId: id }, role, brief: `${role}职责` });
   const created = await call("POST", "/teams", { name: "PM", coordinator: { ownerAccountId: OWNER, agentId: c.agentId }, members: [member(a.agentId, "研究"), member("remote-agent", "外部", FOREIGN)] });
   expect(created.status).toBe(201);
-  expect(created.body).toMatchObject({ revision: 1, enabled: true, policy: { restrictCalls: true, allowMemberToMember: false } });
+  expect(created.body).toMatchObject({ revision: 1, enabled: true, policy: { restrictCalls: false, allowMemberToMember: true } });
   const teamId = created.body.teamId as string;
   expect((await call("GET", "/teams")).body).toHaveLength(1);
   expect((await call("GET", `/teams/${teamId}`)).body.teamId).toBe(teamId);
 
   const patched = await call("PATCH", `/teams/${teamId}`, { expectedRevision: 1, members: [member(b.agentId, "写作")], policy: { maxChildrenPerTask: 1 } });
   expect(patched.status).toBe(200);
-  expect(patched.body).toMatchObject({ revision: 2, policy: { restrictCalls: true, maxChildrenPerTask: 1, allowMemberToMember: false } });
+  expect(patched.body).toMatchObject({ revision: 2, policy: { restrictCalls: false, maxChildrenPerTask: 1, allowMemberToMember: true } });
   expect(patched.body.members).toHaveLength(1);
   const stale = await call("PATCH", `/teams/${teamId}`, { expectedRevision: 1, name: "late" });
   expect(stale.status).toBe(409);
@@ -114,15 +114,16 @@ test("dryRun validates and classifies without writing, for create and patch", as
   const { call, agent } = await worker();
   const [c, a] = [await agent("协调"), await agent("研究")];
   const coordinator = { ownerAccountId: OWNER, agentId: c.agentId };
-  const dry = await call("POST", "/teams?dryRun=1", { name: "Dry", coordinator, members: [{ ref: { ownerAccountId: OWNER, agentId: a.agentId }, role: "研究" }], policy: { restrictCalls: false } });
+  const dry = await call("POST", "/teams?dryRun=1", { name: "Dry", coordinator, members: [{ ref: { ownerAccountId: OWNER, agentId: a.agentId }, role: "研究" }], policy: { restrictCalls: true } });
   expect(dry.status).toBe(200);
-  expect(dry.body).toMatchObject({ dryRun: true, before: null, after: { name: "Dry", policy: { restrictCalls: false } } });
-  expect(dry.body.items.map((item: any) => [item.key, item.tier])).toContainEqual(["policy~:restrictCalls", "confirm"]);
+  // A create is compared with the create-time default (unrestricted): restricting is narrowing, so direct.
+  expect(dry.body).toMatchObject({ dryRun: true, before: null, after: { name: "Dry", policy: { restrictCalls: true, allowMemberToMember: true } } });
+  expect(dry.body.items.map((item: any) => [item.key, item.tier])).toContainEqual(["policy~:restrictCalls", "direct"]);
   expect((await call("GET", "/teams")).body).toEqual([]);
   // Validation still applies on a dry run.
   expect((await call("POST", "/teams?dryRun=1", { name: "T", coordinator: { ownerAccountId: OWNER, agentId: "missing" } })).body.code).toBe("team_coordinator_invalid");
 
-  const created = await call("POST", "/teams", { name: "Real", coordinator });
+  const created = await call("POST", "/teams", { name: "Real", coordinator, policy: { restrictCalls: true, allowMemberToMember: false } });
   const teamId = created.body.teamId as string;
   const patch = await call("PATCH", `/teams/${teamId}?dryRun=1`, { expectedRevision: 1, name: "Renamed", policy: { allowMemberToMember: true } });
   expect(patch.status).toBe(200);
@@ -140,36 +141,37 @@ test("widening the call policy needs acknowledgement by key; narrowing and other
   const { call, agent } = await worker();
   const c = await agent("协调");
   const coordinator = { ownerAccountId: OWNER, agentId: c.agentId };
-  // Create with a widened policy.
-  const refused = await call("POST", "/teams", { name: "W", coordinator, policy: { restrictCalls: false } });
-  expect(refused.status).toBe(409);
-  expect(refused.body.code).toBe("confirmation_required");
-  expect(refused.body.items.find((item: any) => item.tier === "confirm").key).toBe("policy~:restrictCalls");
-  expect((await call("GET", "/teams")).body).toEqual([]);
-  expect((await call("POST", "/teams", { name: "W", coordinator, policy: { restrictCalls: false }, acknowledged: ["policy~:allowMemberToMember"] })).status).toBe(400);
-  const created = await call("POST", "/teams", { name: "W", coordinator, policy: { restrictCalls: false }, acknowledged: ["policy~:restrictCalls"] });
-  expect(created.status).toBe(201);
+  // A create with no policy is the unrestricted default and needs no acknowledgement; asking for the default explicitly is the same.
+  const plain = await call("POST", "/teams", { name: "Plain", coordinator });
+  expect(plain.status).toBe(201);
+  expect(plain.body.policy).toEqual({ restrictCalls: false, maxChildrenPerTask: null, maxDepth: null, allowMemberToMember: true });
+  expect((await call("POST", "/teams", { name: "Plain2", coordinator, policy: { restrictCalls: false, allowMemberToMember: true } })).status).toBe(201);
+  // The owner can still restrict at create time (narrowing is direct); a partial policy takes the create default for the rest.
+  const restricted = await call("POST", "/teams", { name: "R", coordinator, policy: { restrictCalls: true } });
+  expect(restricted.status).toBe(201);
+  expect(restricted.body.policy).toMatchObject({ restrictCalls: true, allowMemberToMember: true });
+  const both = await call("POST", "/teams", { name: "R2", coordinator, policy: { restrictCalls: true, allowMemberToMember: false } });
+  expect(both.status).toBe(201);
+  expect(both.body.policy).toMatchObject({ restrictCalls: true, allowMemberToMember: false });
+  const created = both;
   const teamId = created.body.teamId as string;
 
-  // Narrowing back is direct.
-  const narrowed = await call("PATCH", `/teams/${teamId}`, { expectedRevision: 1, policy: { restrictCalls: true } });
-  expect(narrowed.status).toBe(200);
-
-  // Widening again, and member-to-member, need acks.
-  const widen = { expectedRevision: 2, policy: { restrictCalls: false, allowMemberToMember: true } };
+  // Widening a restricted team, and member-to-member, need acks.
+  const widen = { expectedRevision: 1, policy: { restrictCalls: false, allowMemberToMember: true } };
   const need = await call("PATCH", `/teams/${teamId}`, widen);
   expect(need.status).toBe(409);
   expect(need.body.code).toBe("confirmation_required");
   expect(need.body.items.filter((item: any) => item.tier === "confirm").map((item: any) => item.key).sort()).toEqual(["policy~:allowMemberToMember", "policy~:restrictCalls"]);
   const partial = await call("PATCH", `/teams/${teamId}`, { ...widen, acknowledged: ["policy~:restrictCalls"] });
   expect(partial.status).toBe(409);
-  expect((await call("GET", `/teams/${teamId}`)).body.revision).toBe(2);
+  expect((await call("GET", `/teams/${teamId}`)).body.revision).toBe(1);
   const blanket = await call("PATCH", `/teams/${teamId}`, { ...widen, acknowledged: ["policy~:restrictCalls", "policy~:allowMemberToMember", "name"] });
   expect(blanket.status).toBe(400);
   expect(blanket.body.code).toBe("team_ack_invalid");
   const ok = await call("PATCH", `/teams/${teamId}`, { ...widen, acknowledged: ["policy~:restrictCalls", "policy~:allowMemberToMember"] });
   expect(ok.status).toBe(200);
-  expect(ok.body).toMatchObject({ revision: 3, policy: { restrictCalls: false, allowMemberToMember: true } });
-  // A non-policy edit while already wide needs no ack.
-  expect((await call("PATCH", `/teams/${teamId}`, { expectedRevision: 3, name: "W2" })).status).toBe(200);
+  expect(ok.body).toMatchObject({ revision: 2, policy: { restrictCalls: false, allowMemberToMember: true } });
+  // A non-policy edit while already wide needs no ack; narrowing back is direct.
+  expect((await call("PATCH", `/teams/${teamId}`, { expectedRevision: 2, name: "W2" })).status).toBe(200);
+  expect((await call("PATCH", `/teams/${teamId}`, { expectedRevision: 3, policy: { restrictCalls: true } })).status).toBe(200);
 });

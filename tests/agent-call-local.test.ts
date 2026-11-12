@@ -691,7 +691,7 @@ test("T1 four successful calls under a global limit of 6 all go through and the 
 
 test("T1 the coordinator's run input carries the rendered team section; a member's carries the roster and its role note", async () => {
   const f = await fixture();
-  const team = f.makeTeam("ALPHA", ["BETA"], {}, { instructionsAddendum: "ADDENDUM-VERBATIM" });
+  const team = f.makeTeam("ALPHA", ["BETA"], { allowMemberToMember: false }, { instructionsAddendum: "ADDENDUM-VERBATIM" });
   f.scripts.ALPHA = [{ tool: "call", args: { target: target(f, "BETA"), message: REQ } }];
   const started = await f.start("ALPHA", { team });
   const aId = started.request.requestId;

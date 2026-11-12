@@ -287,6 +287,21 @@ Check marks beside members come from the server's pre-flight check; blocking
 items disable 运行, warnings do not. Skills are not edited here: manage them on the
 Agent page. The same flow is available from the terminal with `voxloom my team ...`.
 
+Call rules. A new team is **unrestricted** by default: 限定调用 is off (the
+coordinator prefers the team's members but may call any Agent it can use) and
+成员互调 is on (members may ask each other for help). The owner can turn
+限定调用 on so that only team members can be called, and 成员互调 off so that
+members hand needs back to the coordinator. Teams already saved keep the policy
+they were saved with; only newly created teams get the new default, and tasks
+that are already running keep their frozen team snapshot. The per-task limits
+default to the hard ceilings (12 child calls per task, depth 4); an
+administrator can lower them with `voxloom config set --agent-call-max-children N
+--agent-call-max-depth N`, a team can only tighten them further, and a value
+already stored in `settings.json` is not changed by the new defaults. Note that
+any earlier `config set` or Console settings save wrote the then-default 6 / 2
+into `settings.json`; an operator who wants the new defaults there sets 12 / 4
+explicitly.
+
 ## Agent configuration assistant
 
 The Agent workspace has a **配置助手** button (`#agents/<id>/assistant`). It

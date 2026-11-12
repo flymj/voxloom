@@ -21,8 +21,9 @@ export function apiErrorOf(error: unknown): { status: number; code: string; mess
   return error !== null && typeof error === "object" && typeof (error as ApiError).code === "string" && typeof (error as ApiError).status === "number" ? error as ApiError : null;
 }
 export const refKey = (ref: TeamRef): string => ref.ownerAccountId + "\u0000" + ref.agentId;
+/** A NEW team starts unrestricted (the server's create default); stored teams always keep what they saved. */
 export function emptyTeamDraft(): TeamDraft {
-  return { name: "", description: "", enabled: true, coordinator: null, members: [], policy: { restrictCalls: true, maxChildrenPerTask: null, maxDepth: null, allowMemberToMember: false }, instructionsAddendum: "" };
+  return { name: "", description: "", enabled: true, coordinator: null, members: [], policy: { restrictCalls: false, maxChildrenPerTask: null, maxDepth: null, allowMemberToMember: true }, instructionsAddendum: "" };
 }
 export function emptyMember(ref: TeamRef): TeamMember { return { ref: { ...ref }, role: "", brief: "", whenToCall: "", expectedOutputs: "", suggestedWaitSeconds: null }; }
 
