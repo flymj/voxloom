@@ -17,6 +17,7 @@ import {
 import type { ArtifactGrantSource, ArtifactRecord } from "./artifact-store.ts";
 import type { TeamRole, TeamSnapshot } from "./team-snapshot.ts";
 import { memberOf } from "./team-snapshot.ts";
+import type { ChildDelegation, DelegatedSurface } from "./delegated-surface.ts";
 import { peerCardOf, type AgentPeerCard } from "../agent-capability.ts";
 import { AgentRecordReader, agentRecordLine } from "./agent-record.ts";
 import { rankPeers } from "../agent-peer-rank.ts";
@@ -32,6 +33,8 @@ export interface CallableAgent {
   role?: string; whenToCall?: string; expectedOutputs?: string; suggestedWaitSeconds?: number | null;
   /** The peer card as this caller may see it, built on demand (it can read the Agent's definition); absent: a card from the directory row alone. */
   card?: () => AgentPeerCard;
+  /** Set only on a delegated surface, for a peer that must run under its owner's shared account; absent means the initiator's own personal task. */
+  delegation?: ChildDelegation;
 }
 /** Outbound side for remote (A2A) Agents. Implementations record every state change in the store and call back through `wake`. */
 export interface RemoteAgentCalls {
@@ -91,11 +94,16 @@ export interface AgentCallCoordinatorOptions {
   outboundFiles?: AgentCallOutboundFiles;
   now?: () => number;
 }
-/** Who is calling and under which team: the identity every directory decision is made from. `role` is null exactly when `team` is. */
-export interface AgentCallParentIdentity { agent: AgentKey; team: TeamSnapshot | null; role: TeamRole | null }
+/**
+ * Who is calling and under which team: the identity every directory decision is made from. `role` is null exactly when `team` is.
+ * `surface` is set when the caller runs under a delegation (a room or a group-shared Agent): the directory then narrows to what the
+ * initiator could reach on that surface and the caller's team never applies.
+ */
+export interface AgentCallParentIdentity { agent: AgentKey; team: TeamSnapshot | null; role: TeamRole | null; surface?: DelegatedSurface }
 export interface AgentCallParent extends AgentCallParentIdentity {
   /** A restricted ingress cannot be delegated to a peer that cannot attest the same policy. */
   allowRemote?: boolean;
+  /** The initiating account: the requester behind a delegated run, otherwise the task's own account. Records and the directory are keyed by it. */
   userId: string; requestId: string;
   deadlineAt: () => number | null; runRound: () => number; isLive: () => boolean;
 }
@@ -350,7 +358,7 @@ export class AgentCallCoordinator {
       const childRequestId = randomUUID();
       grantedFor = childRequestId;
       this.#grantInput(revisions, childRequestId, record.callId);
-      const child = await this.#o.startChild({ userId: parent.userId, parent: { requestId: parent.requestId, agent: parent.agent, team: parent.team, role: parent.role, deadlineAt }, callId: record.callId, target, message, requestId: childRequestId });
+      const child = await this.#o.startChild({ userId: parent.userId, parent: { requestId: parent.requestId, agent: parent.agent, team: parent.team, role: parent.role, deadlineAt, ...(parent.surface === undefined ? {} : { surface: parent.surface }) }, callId: record.callId, target, message, requestId: childRequestId });
       if (child.childRequestId !== childRequestId) throw new Error("child_request_id_mismatch");
       this.#guard(() => { store.bindChild(record.callId, child.childRequestId, this.#now()); store.transition(record.callId, "running", { now: this.#now() }); });
       this.#replayEarly(record.callId, child.childRequestId);
@@ -366,6 +374,8 @@ export class AgentCallCoordinator {
   #handOver(parent: AgentCallParent, requested: string[] | undefined, remote: boolean): string[] {
     const revisions = [...new Set(requested ?? [])];
     if (revisions.length === 0) return revisions;
+    // A delegated caller and its peers can sit in different accounts' artifact stores; nothing is handed over across that line.
+    if (parent.surface !== undefined) return fail("agent_call_not_permitted");
     const artifacts = this.#o.artifacts;
     if (artifacts === undefined) return fail("agent_call_not_permitted");
     for (const id of revisions) {
@@ -458,7 +468,7 @@ export class AgentCallCoordinator {
   /** The set this parent may call right now. A member without member-to-member permission and a temporary collaborator get none: the roster in their instructions is not a grant. */
   #callable(parent: AgentCallParent): CallableAgent[] {
     if (parent.role === "collaborator" || (parent.role === "member" && parent.team?.policy.allowMemberToMember === false)) return [];
-    return this.#o.callableAgents(parent.userId, { agent: parent.agent, team: parent.team, role: parent.role }).filter(agent => parent.allowRemote !== false || agent.kind !== "a2a");
+    return this.#o.callableAgents(parent.userId, { agent: parent.agent, team: parent.team, role: parent.role, ...(parent.surface === undefined ? {} : { surface: parent.surface }) }).filter(agent => parent.allowRemote !== false || agent.kind !== "a2a");
   }
 
   #resolveTarget(parent: AgentCallParent, target: { agent_id: string; owner_account_id?: string }): CallableAgent {

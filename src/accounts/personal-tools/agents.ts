@@ -2,7 +2,7 @@ import type { AgentCatalog, CatalogRow } from "../agent-catalog.ts";
 import type { AccountStore, AgentGrantRef } from "../store.ts";
 import type { PersonalAgentGrants, PersonalAgentView } from "./http-contract.ts";
 
-const view = (row: CatalogRow): PersonalAgentView => ({
+export const personalAgentView = (row: CatalogRow): PersonalAgentView => ({
   ownerAccountId: row.ownerAccountId, agentId: row.agentId, revision: row.revision, name: row.name, access: row.pzoneAccess, serviceProfile: { ...row.serviceProfile },
   kind: row.kind, a2aCardUrl: row.kind === "a2a" ? row.a2aCardUrl : null, a2aAuth: row.a2aAuth, a2aPublished: row.a2aPublished, readOnly: row.readOnly,
   maxTaskRuntimeSeconds: row.maxTaskRuntimeSeconds,
@@ -35,7 +35,7 @@ export class PersonalAgentResolver {
       granted.push(row);
     }
     granted.sort((a, b) => a.name.localeCompare(b.name) || a.agentId.localeCompare(b.agentId));
-    return [...own, ...granted].map(view);
+    return [...own, ...granted].map(personalAgentView);
   }
 
   get(userId: string, ref: AgentGrantRef): PersonalAgentView | null {
@@ -67,7 +67,7 @@ export class PersonalAgentResolver {
     if (this.#publicCache !== null && at - this.#publicCache.at < 5_000) return this.#publicCache.rows.slice();
     const rows = this.catalog.rows()
       .filter(row => row.enabled && row.kind === "local" && row.pzoneAccess === "public")
-      .map(view);
+      .map(personalAgentView);
     this.#publicCache = { at, rows };
     return rows.slice();
   }
@@ -75,7 +75,7 @@ export class PersonalAgentResolver {
   /** A public Agent summary by stable ref, discoverable without a grant but not thereby callable. */
   getPublic(ref: AgentGrantRef): PersonalAgentView | null {
     const row = this.catalog.get(ref);
-    return row !== null && row.enabled && row.kind === "local" && row.pzoneAccess === "public" ? view(row) : null;
+    return row !== null && row.enabled && row.kind === "local" && row.pzoneAccess === "public" ? personalAgentView(row) : null;
   }
 
   /** True when the enabled account itself owns the Agent (a granted or shared one does not count). */

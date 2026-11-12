@@ -157,6 +157,28 @@ owner shared), with the requester as initiator for authorization and
 attribution. A delegated run's children are therefore never more capable
 than opening that peer directly would be for the same requester.
 
+**A delegated lead calls only peers that themselves run delegated**
+(decided in review of C3a, 2026-11-12). A shared Agent is written by another
+account and its run and records live under that account; if it could call
+the requester's own Agents, which run with the requester's accounts,
+knowledge bases and MCP, an owner-written Agent could pull the requester's
+private data into the owner's records. So the two rows above narrow to:
+
+- group-shared Agent (1:1): callable set = the Agents in the requester's
+  group-shared list (Workbench shares), never the requester's own Agents;
+- room: callable set = the room's current roster for that member; every
+  child runs under the room share, including an Agent the requester owns,
+  because the lead's answer is shown to every member.
+
+The surface defines the set. An ordinary admin grant alone does not make an
+Agent callable from a delegated lead, and no ordinary grant is required for
+an Agent that is Workbench-shared or in the room.
+
+A2A and MCP-published targets are excluded for delegated leads, and artifact
+hand-over from a delegated lead is refused. Letting a requester opt in to
+"this shared Agent may use my own Agents" is a possible later addition with
+an explicit consent step; it is not part of this program.
+
 Limits (depth, children per task, tasks per chain, cycle check) are the
 existing ones; no surface gets its own guard.
 

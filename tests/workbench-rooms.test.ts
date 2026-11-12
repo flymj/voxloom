@@ -186,3 +186,37 @@ test("derived loop cycles preserve room provenance and never reinterpret wake da
   expect(() => f.rooms.deriveLoopSource(anchor, messageId, "changed replay")).toThrow();
   f.revoke(); expect(() => f.rooms.deriveLoopSource(anchor, `loop:${crypto.randomUUID()}:3`, "again")).toThrow();
 });
+test("room peers: only a current member gets the roster, each Agent under the room's own share; removal and revoked shares drop out", async () => {
+  const f = await fixture(true), room = await f.create();
+  await (await f.call(`/rooms/${room.roomId}/members`, { memberIds: [f.member.userId], agentRefs: [f.ref, f.ref2] }, f.owner, "PUT"))!.json();
+  const peers = f.rooms.peers(room.roomId, f.member.userId);
+  expect(peers.map(peer => peer.ref)).toEqual([f.ref, f.ref2]);
+  expect(peers[0]!.delegation).toMatchObject({ pluginIds: ["github"], shareRevision: 3, conversationId: `roomchild:${room.roomId}:${f.member.userId}:${f.ref.ownerAccountId}:helper` });
+  expect(f.rooms.peers(room.roomId, f.outsider.userId)).toEqual([]);
+  expect(f.rooms.peers("00000000-0000-4000-8000-000000000000", f.member.userId)).toEqual([]);
+  await f.call(`/rooms/${room.roomId}/members`, { memberIds: [f.member.userId], agentRefs: [f.ref] }, f.owner, "PUT");
+  expect(f.rooms.peers(room.roomId, f.member.userId).map(peer => peer.ref)).toEqual([f.ref]);
+  f.revoke();
+  expect(f.rooms.peers(room.roomId, f.member.userId)).toEqual([]);
+});
+test("a peer started by a room lead is live only while membership, roster and the exact share hold; forged ids are refused; its execution is never merged into the room history", async () => {
+  const f = await fixture(), room = await f.create();
+  const [peer] = f.rooms.peers(room.roomId, f.member.userId);
+  const request = { agent: { ...f.ref, revision: 2 }, source: { provider: "workbench" as const, connectionScope: "agent:parent", conversationId: peer!.delegation.conversationId, messageId: "call-1" } };
+  const delegation = { kind: "account_share" as const, installationId: peer!.delegation.installationId, requester: { subjectKind: "account" as const, subjectId: f.member.userId, displayName: "M" }, pluginIds: ["github"], shareRevision: 3 };
+  expect(f.rooms.liveChildDelegation(request, delegation)).toBe(true);
+  // Another requester, another installation, another share revision or plugin set, a non-room id: all refused.
+  expect(f.rooms.liveChildDelegation(request, { ...delegation, requester: { ...delegation.requester, subjectId: f.outsider.userId } })).toBe(false);
+  expect(f.rooms.liveChildDelegation(request, { ...delegation, installationId: "wbroom:forged" })).toBe(false);
+  expect(f.rooms.liveChildDelegation(request, { ...delegation, shareRevision: 4 })).toBe(false);
+  expect(f.rooms.liveChildDelegation(request, { ...delegation, pluginIds: ["admin"] })).toBe(false);
+  expect(f.rooms.liveChildDelegation({ ...request, source: { ...request.source, conversationId: `roomtask:${room.roomId}:${f.member.userId}:${f.ref.ownerAccountId}:helper` } }, delegation)).toBe(false);
+  // A child leaves no execution row and no private transcript: the room history shows only what humans and the lead wrote.
+  const route = `/conversations/${encodeURIComponent(room.conversationId)}/messages`;
+  f.registry.workbenchPrivate().addMessage({ connectionId: "connection", conversationId: peer!.delegation.conversationId, itemKey: "result:child", requestId: null, text: "CHILD-RESULT", now: Date.now() });
+  const history = await (await f.call(route))!.json() as any;
+  expect(history.messages.map((row: { text: string }) => row.text)).not.toContain("CHILD-RESULT");
+  // Removing the member from the room or the Group ends the child's liveness.
+  f.accounts.setGroupMembers(f.group.groupId, [f.owner.userId]);
+  expect(f.rooms.liveChildDelegation(request, delegation)).toBe(false);
+});

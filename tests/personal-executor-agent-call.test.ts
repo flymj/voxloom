@@ -29,6 +29,8 @@ import { RuntimeHost } from "../src/runtime/runtime-host.ts";
 import { Registry } from "../src/storage/registry.ts";
 
 const USER = "11111111-1111-4111-8111-111111111111";
+const LEAD_OWNER = "22222222-2222-4222-8222-222222222222";
+const PEER_OWNER = "33333333-3333-4333-8333-333333333333";
 const identity = { subjectId: "person", organizationId: "org", displayName: "Alice" };
 const SECRET = "executor-agent-call-secret-0123456789abcdef";
 const UPSTREAM_KEY = "sk-live-UPSTREAM-KEY-a2a-h6-1716";
@@ -109,7 +111,7 @@ function fakeUpstream() {
   return { url: `http://127.0.0.1:${server.port}`, scripts, finals, seen, allNames };
 }
 
-async function fixture() {
+async function fixture(options: { delegated?: boolean } = {}) {
   hostStarts = spyOn(RuntimeHost, "start"); // the parent process must never start a Runtime for a personal task
   const root = tmp("a2a-exec-");
   const paths = resolvePaths(root);
@@ -142,7 +144,12 @@ async function fixture() {
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] as PersonalActionId[] }),
     agentCalls: { callableAgents: () => AGENT_NAMES.map(n => ({ ownerAccountId: USER, agentId: agents[n].agentId, revision: agents[n].revision, name: n, summary: `${n} agent`, maxTaskRuntimeSeconds: 300,
       card: () => peerCardOf({ ownerAccountId: USER, agentId: agents[n].agentId, name: n, serviceProfile: { intro: `${n} agent`, strengths: [`${n.toLowerCase()} specialty`], whenToCall: `${n} tasks only`, notFor: "payroll" }, maxTaskRuntimeSeconds: 300, facts: { skills: [`${n.toLowerCase()}-skill`] } },
-        { ownerDisplayName: "Owner", viewer: "owner" }) })) },
+        { ownerDisplayName: "Owner", viewer: "owner" }) })),
+      // A delegated lead reaches the Workbench-shared peers of its requester (owned by another account, shared to the requester's Group), never itself.
+      ...(options.delegated !== true ? {} : { delegatedCallables: (requesterId, _surface, lead) => AGENT_NAMES.filter(n => agents[n].agentId !== lead.agentId)
+        .map(n => ({ ownerAccountId: PEER_OWNER, agentId: agents[n].agentId, revision: agents[n].revision, name: n, summary: `${n} agent`, maxTaskRuntimeSeconds: 300,
+          delegation: { conversationId: `sharedchild:${requesterId}:${PEER_OWNER}:${agents[n].agentId}`, installationId: "wbshare:peer", pluginIds: [], shareRevision: 1 } })) }) },
+    ...(options.delegated === true ? { isWorkbenchShareLive: () => true } : {}),
     execution: { paths, executor: { link: () => (server === null ? null : observed), boundaryVerified: () => true }, driver, loadAgent: (_p, ref) => registry.getAgent(ref.agentId) ?? loadTenantAgentDefinition(_p, ref) },
   });
   cleanups.push(() => service.close());
@@ -187,6 +194,17 @@ async function fixture() {
       await Bun.sleep(25);
     }
   };
+  /** Opens `name` the way the coordinator opens a group-shared Agent: under its owner's account with the account_share delegation; USER is the requester. */
+  const startShared = (name: AgentName, text: string) => service.admitChannelTask(LEAD_OWNER, {
+    source: { provider: "workbench", connectionScope: `workbench:c:${USER}`, conversationId: `shared:${USER}:${LEAD_OWNER}:${agents[name].agentId}`, messageId: randomUUID() },
+    agent: { ownerAccountId: LEAD_OWNER, agentId: agents[name].agentId, revision: agents[name].revision }, input: `${marker(name)} ${text}`,
+    policy: { revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] as PersonalActionId[] }, idempotencyKey: randomUUID(),
+    delegation: { kind: "account_share", installationId: "wbshare:lead", pluginIds: [], shareRevision: 1, requester: { subjectKind: "account", subjectId: USER, displayName: "Alice" } },
+  });
+  const untilShared = async (id: string): Promise<PersonalTaskView> => {
+    const limit = Date.now() + 80_000;
+    for (;;) { const view = await service.task(LEAD_OWNER, id); if (view.status === "completed" || view.status === "failed") return view; if (Date.now() > limit) throw new Error("timeout " + view.status + stderr.text.slice(0, 300)); await Bun.sleep(25); }
+  };
   const calls = (parentId: string) => side.collaboration().listByParent(USER, parentId);
   const untilCall = async (parentId: string, pick: (state: string) => boolean) => {
     const limit = Date.now() + 60_000;
@@ -206,7 +224,7 @@ async function fixture() {
       return row.physical_path;
     } finally { bindings.close(); }
   };
-  return { root, executorRoot, upstream, service, side, agents, runRefs, start, until, calls, untilCall, workspaceOf, stderr };
+  return { root, executorRoot, upstream, service, side, agents, runRefs, start, startShared, untilShared, until, calls, untilCall, workspaceOf, stderr };
 }
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 const target = (f: Fixture, name: AgentName) => ({ agent_id: f.agents[name].agentId, owner_account_id: USER });
@@ -399,3 +417,27 @@ test("e) cancelling A while B runs cancels B and the call", async () => {
   const [call] = await f.untilCall(aId, state => state === "cancelled");
   expect(call!.state).toBe("cancelled");
 }, 90_000);
+
+test("g) a group-shared lead running under a delegation gets agent_call through the executor and completes a call to a Workbench-shared peer", async () => {
+  const f = await fixture({ delegated: true });
+  f.upstream.scripts.ALPHA = [() => ({ tool: "agent_call.list", args: {} }), () => ({ tool: "agent_call.call", args: { target: { agent_id: f.agents.BETA.agentId, owner_account_id: PEER_OWNER }, message: `${marker("BETA")} ${REQ}` } })];
+  f.upstream.finals.ALPHA = "A-FINAL-ANSWER"; f.upstream.finals.BETA = "B-RESULT-TEXT";
+  const lead = await f.startShared("ALPHA", "delegate");
+  const done = await f.untilShared(lead.request.requestId);
+  expect(f.upstream.seen.ALPHA.missing).toEqual([]);
+  expect(done.status).toBe("completed");
+  expect(done.result?.text).toBe("A-FINAL-ANSWER");
+  const results = f.upstream.seen.ALPHA.results;
+  expect(JSON.parse(results[0]!).output.targets.map((t: { name: string }) => t.name)).toEqual(["BETA"]);
+  expect(results[1]).toContain("B-RESULT-TEXT");
+  const [call] = f.calls(lead.request.requestId);
+  expect(call).toMatchObject({ userId: USER, state: "completed", resultText: "B-RESULT-TEXT", targetAgentId: f.agents.BETA.agentId });
+  // The peer runs under its own owner's account with the share delegation, not as the requester's personal task and not under the lead's owner.
+  const child = await f.service.task(PEER_OWNER, call!.childRequestId!);
+  expect(child.request.userId).toBe(PEER_OWNER);
+  expect(child.request.source.provider).toBe("workbench");
+  expect(child.request.source.conversationId).toStartWith("sharedchild:");
+  await expect(f.service.task(USER, call!.childRequestId!)).rejects.toMatchObject({ code: "NOT_FOUND" });
+  expect(f.runRefs).toHaveLength(2);
+  expect(f.upstream.seen.BETA.requests).toBeGreaterThan(0);
+}, 120_000);

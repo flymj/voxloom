@@ -1,11 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
-import type { AgentCatalog } from "../../accounts/agent-catalog.ts";
+import type { AgentCatalog, CatalogRow } from "../../accounts/agent-catalog.ts";
 import { accountFailure, accountJson, AccountHttpError, readAccountJson } from "../../accounts/http.ts";
 import type { AccountUser, AgentGrantRef } from "../../accounts/store.ts";
 import { PLATFORM_OWNER_ACCOUNT_ID, type ChannelTaskLedger, type IntakeView, type SubmitIntakeInput } from "../../accounts/personal-tools/channel-ledger.ts";
 import type { PersonalAdmittedRequest } from "../../accounts/personal-tools/model.ts";
 import type { TaskDelegation } from "../../accounts/personal-tools/team-snapshot.ts";
+import type { ChildDelegation } from "../../accounts/personal-tools/delegated-surface.ts";
 import { mentionedAgents } from "../../chat/mentions.ts";
 import type { ChatActor } from "../../chat/model.ts";
 import type { Registry } from "../../storage/registry.ts";
@@ -220,6 +221,32 @@ export class WorkbenchRooms {
       && request.agent.revision === row.agent_revision && delegation.requester.subjectKind === "account" && delegation.requester.subjectId === row.requester_id
       && delegation.installationId === installation(row.conversation_id) && delegation.shareRevision === row.share_revision
       && samePlugins(delegation.pluginIds, JSON.parse(row.plugins_json) as string[]) && this.live(row));
+  }
+  /**
+   * The Agents a lead running for `requesterId` in this room may dispatch to, read from the current room and share state:
+   * nothing unless the requester is still a member, and only roster Agents whose share to the room's Group still holds.
+   * Each peer carries the delegation a direct @mention of it in this room would run under.
+   */
+  peers(roomId: string, requesterId: string): Array<{ ref: AgentGrantRef; row: CatalogRow; delegation: ChildDelegation }> {
+    const room = this.room(roomId);
+    if (!this.allowed(room, requesterId)) return [];
+    return this.agents(room).flatMap(ref => {
+      const share = this.options.shareInGroup(room.group_id, ref), row = this.options.catalog.get(ref);
+      if (share === null || row === null) return [];
+      const conversationId = `roomchild:${room.room_id}:${requesterId}:${ref.ownerAccountId}:${encodeURIComponent(ref.agentId)}`;
+      return [{ ref, row, delegation: { conversationId, installationId: installation(conversationId), pluginIds: share.pluginIds, shareRevision: share.revision } }];
+    });
+  }
+  /** The liveness of a peer started by a room lead: same membership, roster and share rules as a direct room task, with no execution row of its own. */
+  liveChildDelegation(request: Pick<PersonalAdmittedRequest, "agent" | "source">, delegation: TaskDelegation): boolean {
+    const parts = request.source.conversationId.split(":");
+    if (request.source.provider !== "workbench" || parts[0] !== "roomchild" || parts.length !== 5 || delegation.kind !== "account_share" || delegation.requester.subjectKind !== "account") return false;
+    const [, roomId, requesterId, ownerId, encodedAgent] = parts as [string, string, string, string, string];
+    let agentId: string; try { agentId = decodeURIComponent(encodedAgent); } catch { return false; }
+    if (delegation.requester.subjectId !== requesterId || request.agent.ownerAccountId !== ownerId || request.agent.agentId !== agentId
+      || delegation.installationId !== installation(request.source.conversationId)) return false;
+    const peer = this.peers(roomId, requesterId).find(item => sameRef(item.ref, request.agent));
+    return peer !== undefined && peer.delegation.shareRevision === delegation.shareRevision && samePlugins(peer.delegation.pluginIds, delegation.pluginIds);
   }
   async handle(request: Request, user: AccountUser, connectionId: string, stillAuthenticated = () => true): Promise<Response | null> {
     const path = new URL(request.url).pathname.replace("/api/workbench/v1", "");

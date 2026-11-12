@@ -102,7 +102,8 @@ import { RunEventProducer } from "./run-events/producer.ts";
 import { RUN_EVENT_BODY_MAX_CHARS, RunEventBodyLimitError } from "../../admin/console/client/shared/run-event-body-bounds.ts";
 import { projectOutputEvent, projectRunEnvelope } from "./run-events/projection.ts";
 import type { QuestionEventInteraction, UserRunEvent } from "./run-events/model.ts";
-import { PRODUCTION_PERSONAL_ACTION_IDS, generalPolicyInput, registerVoxPersonalInspection } from "./runtime-catalog.ts";
+import { PRODUCTION_PERSONAL_ACTION_IDS, defaultPersonalTaskPolicy, generalPolicyInput, registerVoxPersonalInspection } from "./runtime-catalog.ts";
+import { surfaceOfConversation, type DelegatedSurface } from "./delegated-surface.ts";
 import {
   OPERATION_RESULT_MAX_BYTES, OPERATIONS_PER_TASK_MAX, personalTaskCreateSchema, RESULT_TEXT_MAX, SUMMARY_SCAN_LIMIT, taskAttention, taskMatchesFilter, taskTitle,
   type PersonalAuthSessionView, type PersonalHttpService, type PersonalOperationJson, type PersonalOperationView, type PersonalTaskCreateInput, type PersonalTaskFilter, type PersonalTaskSummary, type PersonalTaskView, type PersonalAgentGrants, type PersonalAgentView, type PersonalTeamLimits, type PersonalTeamPreview, PERSONAL_AGENT_GRANTS_MAX_REFS, TeamRevisionConflict,
@@ -537,6 +538,12 @@ export interface PersonalToolsServiceOptions {
   hostCapabilityExtensions?: ReadonlyArray<{ provider: inProcess.HostCapabilityProvider; operations: readonly string[] }>;
   /** Enables agent_call: the Agents the initiating user may call (the resolver's list, with the current revision). Absent: no agent_call. */
   agentCalls?: { callableAgents: (userId: string, parent: AgentCallParentIdentity) => Array<CallableAgent>;
+    /**
+     * Enables agent_call for runs under a Workbench delegation (rooms, group-shared Agents). Receives the initiating account, the surface
+     * and the lead; returns only local peers the initiator could open directly on that surface, each with the Workbench share delegation
+     * it runs under. Absent: delegated runs get no agent_call.
+     */
+    delegatedCallables?: (requesterId: string, surface: DelegatedSurface, lead: { ownerAccountId: string; agentId: string }) => Array<CallableAgent>;
     /** Enables calling remote A2A Agents; absent: A2A targets are unavailable. */
     a2a?: { token: (ownerAccountId: string, agentId: string) => string | null; /** Polling cadence override (tests). */ pollMs?: number;
       /** Explicitly configured public origin of this deployment; files for remote Agents go out as download links on it, else inline (<= 8 MiB). */
@@ -788,6 +795,7 @@ export class PersonalToolsService implements PersonalHttpService {
   #channelPublisher: ChannelPublisherPort | null = null;
   #admin: AdminWiring | null = null;
   readonly #agentCalls: AgentCallCoordinator | null = null;
+  readonly #delegatedCalls: boolean = false;
   readonly #callLimits: () => { maxChildrenPerTask: number; maxDepth: number };
   readonly #hostCapabilityExtensions: NonNullable<PersonalToolsServiceOptions["hostCapabilityExtensions"]>;
   readonly #resolveTeam: NonNullable<PersonalToolsServiceOptions["resolveTeam"]> | null;
@@ -898,7 +906,14 @@ export class PersonalToolsService implements PersonalHttpService {
     }
     if (options.agentCalls !== undefined && this.#execution !== null && !this.#rehearsal) {
       const ordinaryCallables = options.agentCalls.callableAgents;
+      const delegatedCallables = options.agentCalls.delegatedCallables;
+      this.#delegatedCalls = delegatedCallables !== undefined;
       const callable = (userId: string, parent: AgentCallParentIdentity): CallableAgent[] => {
+        // A delegated surface never sees published MCP entries (delegated runs carry no MCP), remote Agents or a team.
+        if (parent.surface !== undefined) {
+          return delegatedCallables === undefined ? [] : delegatedCallables(userId, parent.surface, parent.agent)
+            .filter(agent => agent.delegation !== undefined && agent.kind !== "a2a" && this.mcpEntry(agent.ownerAccountId, agent.agentId) === null);
+        }
         const ordinary = ordinaryCallables(userId, parent).filter(agent => this.mcpEntry(agent.ownerAccountId, agent.agentId) === null);
         const entries: CallableAgent[] = this.mcpEntriesVisibleTo(userId).flatMap(entry => {
           if (this.#mcpEntries.isGuest(userId) && (entry.audience !== "public" || !entry.anonymousExecution)) return [];
@@ -932,30 +947,22 @@ export class PersonalToolsService implements PersonalHttpService {
           if (!parentRun || this.#revoked(parentRun)) throw new Error("personal_request_revoked");
           const entry = callable(userId, parent).find(agent => agent.ownerAccountId === target.ownerAccountId && agent.agentId === target.agentId);
           if (entry === undefined) return fail("NOT_FOUND");
-          // The child is the caller's own task (same initiator); it carries no session key, so it never contends with the parent's private session.
-          // The child inherits the parent's stored envelope verbatim: no re-resolution, so the team cannot change mid-chain.
-          const teamContext = guarded(() => this.#store.authoritativeRequest(userId, parent.requestId)).teamContext ?? serializeTeamContext(null);
-          const input = { agent: { ownerAccountId: entry.ownerAccountId, agentId: entry.agentId, revision: entry.revision }, input: message, idempotencyKey: callId };
-          const admission = { deadlineCapAt: parent.deadlineAt, requestId, teamContext,
-            ...(parentRun.ingressContext === null ? {} : { ingressContext: parentRun.ingressContext }),
-            requester: { kind: "parent_task" as const, requestId: parent.requestId } };
-          const publication = this.mcpEntry(entry.ownerAccountId, entry.agentId);
-          const view = publication !== null ? await this.createMcpEntryTask(userId, publication, input, admission)
-            : await this.#admitAndStart(userId, input, data => {
-              if (this.#revoked(parentRun)) fail("UNAVAILABLE");
-              const policy = this.#resolveAgent(userId, data.agent);
-              if (policy === null) fail("UNAVAILABLE");
-              return { policy, source: { provider: "agent", connectionScope: `agent:${parent.requestId}`, conversationId: parent.requestId, messageId: callId } };
-            }, undefined, undefined, undefined, admission);
+          const parentDelegation = this.#workbenchDelegation(parentRun);
+          const view = parentDelegation === null
+            ? await this.#startOrdinaryChild(userId, parent, parentRun, entry, callId, message, requestId,
+              // The child inherits the parent's stored envelope verbatim: no re-resolution, so the team cannot change mid-chain.
+              guarded(() => this.#store.authoritativeRequest(userId, parent.requestId)).teamContext ?? serializeTeamContext(null))
+            : await this.#startDelegatedChild(userId, parent, parentRun, parentDelegation, entry, callId, message, requestId);
           // Admitted but not started (gate closed, preparation refused): nothing will ever answer the call.
           if (view.status === "unavailable" || view.status === "failed" || view.status === "cancelled") return fail("UNAVAILABLE");
           return { childRequestId: view.request.requestId };
         },
         replyChild: async (userId, childRequestId, message) => {
-          const revision = guarded(() => this.#store.readRequest(userId, childRequestId)).revision;
-          await this.replyTask(userId, childRequestId, revision, message);
+          const owner = this.#childPrincipal(userId, childRequestId);
+          const revision = guarded(() => this.#store.readRequest(owner, childRequestId)).revision;
+          await this.replyTask(owner, childRequestId, revision, message);
         },
-        cancelChild: (userId, childRequestId) => this.cancelTask(userId, childRequestId),
+        cancelChild: (userId, childRequestId) => this.cancelTask(this.#childPrincipal(userId, childRequestId), childRequestId),
       });
       if (this.#inProcess !== null && this.#hostOptions !== null) {
         const provider = createAgentCallCapabilityProvider({
@@ -1014,10 +1021,10 @@ export class PersonalToolsService implements PersonalHttpService {
     return { status: "failed", stdout: "", stderr: "", returncode: null, truncated: false, reason: "personal_request_revoked" };
   }
   /** The single sentence that replaces the shared-Agent note in a delegated run's instructions. */
-  #delegationSentence(userId: string, delegation: TaskDelegation): string {
+  #delegationSentence(userId: string, delegation: TaskDelegation, peers = false): string {
     const account = this.#ownerDisplayName?.(userId) ?? userId;
     const requester = delegation.requester.displayName.trim() === "" ? `成员 ${delegation.requester.subjectId.slice(-4)}` : delegation.requester.displayName;
-    if (delegation.requester.subjectKind === "account") return `本轮以共享 Agent 所有者 ${account} 的身份运行，发起人是 ${requester}。只可使用明确共享的账号与插件：${delegation.pluginIds.join("、") || "无"}。${delegation.installationId.startsWith("wbroom:") ? "本轮是 Workbench 讨论群任务，结果面向本讨论群成员，返回本讨论群；不要引用单聊或其他群的历史。" : "结果只回到发起人的 Workbench 私有会话，不发送到群。"}不要要求发起人连接自己的账号来替代共享账号。共享能力不可用时说明实际原因。`;
+    if (delegation.requester.subjectKind === "account") return `本轮以共享 Agent 所有者 ${account} 的身份运行，发起人是 ${requester}。只可使用明确共享的账号与插件：${delegation.pluginIds.join("、") || "无"}。${delegation.installationId.startsWith("wbroom:") ? `本轮是 Workbench 讨论群任务，结果面向本讨论群成员，返回本讨论群；不要引用单聊或其他群的历史。${peers ? "本讨论群里的其他 Agent 可以通过 agent_call 调用；群里的其他成员只会看到你最终的回答，子任务的过程不会出现在群里。" : ""}` : "结果只回到发起人的 Workbench 私有会话，不发送到群。"}不要要求发起人连接自己的账号来替代共享账号。共享能力不可用时说明实际原因。`;
     return `本轮以共享账号 ${account} 的身份运行，发起人是 ${requester}；只可使用共享插件 ${delegation.pluginIds.join("、")}；结果公开在本群。网页访问按本轮实际提供的联网工具执行，不因群成员未绑定账号而禁用。需要查阅 CI 日志时，先检查并使用已共享的 a1 能力和实际工具回执；不能仅凭链接格式断言无法读取。不要要求群成员注册、绑定个人账号或安装个人插件来使用本群已共享的能力。若共享能力不可用，明确说明共享账号未连接、未共享、权限不足或实际访问失败；无法确认时先检查，不猜测。`;
   }
   /** Operations this deployment can actually perform; the rest are reported as self_unavailable. */
@@ -2104,7 +2111,10 @@ export class PersonalToolsService implements PersonalHttpService {
     /** The group installation the task came from (trusted coordinator only); enables that installation's skill grants. */
     installation?: { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" };
     /** The ledger intake's correlation id (one per inbound message); recorded on the new task's source. */
-    correlationId?: string; scheduleOrigin?: ScheduleOrigin; loopRequestId?: string; requestId?: string }): Promise<PersonalTaskView> {
+    correlationId?: string; scheduleOrigin?: ScheduleOrigin; loopRequestId?: string; requestId?: string;
+    /** Trusted agent_call only: the run is a peer a delegated lead started, so the lead's task (not the requester account) is its requester and the lead's deadline caps it. */
+    childOf?: { requestId: string; deadlineCapAt: number | null } }): Promise<PersonalTaskView> {
+    if (input.childOf !== undefined && input.delegation === undefined) fail("INVALID_INPUT");
     if (input.source.provider !== "dingtalk" && input.source.provider !== "workbench" && !(input.source.provider === "routine" && input.scheduleOrigin)) fail("INVALID_INPUT");
     if (input.correlationId !== undefined && !CORRELATION_ID.test(input.correlationId)) fail("INVALID_INPUT");
     let delegation: TaskDelegation | undefined;
@@ -2124,7 +2134,8 @@ export class PersonalToolsService implements PersonalHttpService {
     return this.#admitAndStart(userId, { agent: input.agent, input: input.input, idempotencyKey: input.idempotencyKey }, () => ({ policy: delegation === undefined ? input.policy : { ...input.policy, actionIds: input.policy.actionIds.filter(id => delegation!.pluginIds.includes(catalogAction(id).provider) && catalogAction(id).approvalClass !== "caller_exact") }, source: input.source }), session, input.resultDelivery, taskImages(input.images ?? []),
       {
         ...(input.files?.length ? { files: taskFiles(input.files) } : {}),
-        ...(delegation === undefined ? {} : { delegation, requester: { kind: "account" as const, accountId: delegation.requester.subjectId } }),
+        ...(delegation === undefined ? {} : { delegation, requester: input.childOf === undefined ? { kind: "account" as const, accountId: delegation.requester.subjectId } : { kind: "parent_task" as const, requestId: input.childOf.requestId } }),
+        ...(input.childOf === undefined ? {} : { deadlineCapAt: input.childOf.deadlineCapAt }),
         ...(input.scheduleOrigin === undefined ? {} : { schedule: input.scheduleOrigin }),
         ...(input.publicConversation === undefined ? {} : { publicConversation: input.publicConversation }),
         ...(delegation !== undefined || input.requester === undefined ? {} : { requester: input.requester }),
@@ -3149,8 +3160,8 @@ export class PersonalToolsService implements PersonalHttpService {
       snapshot:this.#runPluginSnapshot(tracked),
       accounts: this.#store.accounts(principalAccountId(tracked.authority)).map(account => this.#withRuntime(account)),
       nativeBridge: false, allowedActionIds: request.policy.actionIds, rehearsal: this.#rehearsal,
-    }), delegation === null ? undefined : this.#delegationSentence(principalAccountId(tracked.authority), delegation)),`本轮插件（说明不是授权）：${JSON.stringify(this.#runPluginAwareness(tracked))}`] };
-    if (this.#agentCalls !== null && this.#workbenchDelegation(tracked) === null) input = this.#withAgentCalls(tracked, input);
+    }), delegation === null ? undefined : this.#delegationSentence(principalAccountId(tracked.authority), delegation, this.#agentCallsFor(tracked))),`本轮插件（说明不是授权）：${JSON.stringify(this.#runPluginAwareness(tracked))}`] };
+    if (this.#agentCallsFor(tracked)) input = this.#withAgentCalls(tracked, input);
     input = reconcileInstructionBlocks(input);
     tracked.executionAttempted=true;
     const result = await runtime.run(input, { onStarted: async ({ runtimeRunId }) => {
@@ -3469,7 +3480,7 @@ export class PersonalToolsService implements PersonalHttpService {
         nativeBridge: sharedScope!==null || (nativeBridge && this.#nativeBridgeRefusal(principalAccountId(tracked.authority), tracked.target) === null),
         allowedActionIds: actionIds, rehearsal: this.#rehearsal,
       });
-      wire.instructions = [...wire.instructions, connectedAccountContext(accountAwareness(), delegation === null ? this.#sharedPluginSentence(tracked) : this.#delegationSentence(principalAccountId(tracked.authority), delegation)),
+      wire.instructions = [...wire.instructions, connectedAccountContext(accountAwareness(), delegation === null ? this.#sharedPluginSentence(tracked) : this.#delegationSentence(principalAccountId(tracked.authority), delegation, this.#agentCallsFor(tracked))),
         "多步骤任务开始时，先用一到两句公开进展说明本轮要解决什么、准备从哪个方向推进、希望得到什么结论或交付物。发现重要事实、改变方案或遇到影响目标的阻碍时，再说明这一发现意味着什么，以及下一步将核对或完成什么。进展要让用户知道我们在做什么、接下来做什么、要达到什么，不是工具流水账。不要发送“已开始处理”“当前步骤已完成”“命令执行已完成”“没有返回结果”“返回 N 条结果”等无方向、无实质发现的状态文案；工具完成和空结果本身不值得播报。失败只有在影响目标、需要改变方向或需要用户处理时才说明实际影响和下一步。长时间排查时，每隔几步（大约三到五个工具批次）至少给一句方向说明：现在在核对什么、为什么值得核对、还差什么结论；即使暂时没有结论，也要说清还在查什么、下一步要拿到什么，不能连续只做工具调用不发声。这类说明讲的是问题和剩余工作，不是工具有没有跑完。不要逐条播报工具，不输出内部推理，不编造计划、发现或成功；同一阶段没有新的方向变化就保持安静，由卡片动态提示表示仍在运行。最终答案直接给出结果，不重复过程日志。只描述本轮获准向当前会话公开的信息。"
       ];
       let plugins: PluginDispatch | undefined;
@@ -3668,7 +3679,7 @@ export class PersonalToolsService implements PersonalHttpService {
           }) };
         })(),
         // agent_call: identity, permission, limits and the child task are the parent's; the executor only relays.
-        ...(this.#agentCalls === null || delegation !== null ? {} : { agents: this.#agentCallPort(tracked, request) }),
+        ...(!this.#agentCallsFor(tracked) ? {} : { agents: this.#agentCallPort(tracked, request) }),
         ...(this.#artifactService === null || request.source.provider === "digital_twin" ? {} : { artifacts: this.#artifactPort(tracked) }),
         // The Runtime's own host_skills.* tools, forwarded to the owner's worker. Identity comes from the tracked run only.
         skills: { invoke: async (operation, args, context) => {
@@ -3979,9 +3990,10 @@ export class PersonalToolsService implements PersonalHttpService {
     tracked.final = final;
     // Collaboration is best effort here: it must never keep the task from retiring.
     try { this.#agentCalls?.onChildFinal(tracked.requestId, final, tracked.result?.text ?? null, reason); } catch { /* the call stays as recorded */ }
+    const initiator = this.#initiatorOf(tracked);
     const followup = Promise.all([
-      this.#agentCalls?.onParentFinished(principalAccountId(tracked.authority), tracked.requestId),
-      this.#cancelRunningDescendants(principalAccountId(tracked.authority), tracked.requestId),
+      this.#agentCalls?.onParentFinished(initiator, tracked.requestId),
+      this.#cancelRunningDescendants(initiator, tracked.requestId),
     ]).then(() => undefined).catch(() => undefined);
     this.#terminalFollowups.add(followup); void followup.finally(() => this.#terminalFollowups.delete(followup));
     this.#note(tracked, "task.finished", final === "completed" ? "本轮运行已结束" : final === "cancelled" ? `任务已取消：${reason}` : `任务失败：${reason}`,
@@ -5272,28 +5284,91 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#note({ userId, requestId: taskId }, "task.cancel_requested", "你取消了任务", undefined, "warn");
     this.#waiters?.rejectAll(taskId, ownerRevoked);
     const tracked = this.#tracked.get(taskId);
+    const initiator = tracked === undefined ? userId : this.#initiatorOf(tracked);
     if (tracked && tracked.final === null && (tracked.runtimeRunId !== null || tracked.runRef !== null) && this.#execution !== null) {
       await this.#cancelRun(tracked);
       // A parked run has no awaiting #execute to end the task: finish it here.
       if (tracked.waitingForInput && tracked.final === null) await this.#finish(tracked, "cancelled", "owner_cancelled");
     }
     // Children this task called are cancelled with it (best effort; the coordinator swallows their failures).
-    try { await this.#agentCalls?.cancelChildrenOf(userId, taskId); } catch { /* cancellation is best effort */ }
-    await this.#cancelRunningDescendants(userId, taskId);
+    try { await this.#agentCalls?.cancelChildrenOf(initiator, taskId); } catch { /* cancellation is best effort */ }
+    await this.#cancelRunningDescendants(initiator, taskId);
   }
   /** A child's later loop generation has a new request id; cover it on cancellation and natural parent termination. */
-  async #cancelRunningDescendants(userId: string, taskId: string): Promise<void> {
+  async #cancelRunningDescendants(initiator: string, taskId: string): Promise<void> {
     const descendants = [...this.#tracked.values()].filter(run => run.final === null && !run.retired
-      && principalAccountId(run.authority) === userId && run.authority.requester.kind === "parent_task" && run.authority.requester.requestId === taskId);
-    await Promise.all(descendants.map(run => this.cancelTask(userId, run.requestId).catch(() => undefined)));
+      && this.#initiatorOf(run) === initiator && run.authority.requester.kind === "parent_task" && run.authority.requester.requestId === taskId);
+    await Promise.all(descendants.map(run => this.cancelTask(principalAccountId(run.authority), run.requestId).catch(() => undefined)));
+  }
+  /** The account that asked for the run: the requester behind a delegated run, otherwise the task's own account. */
+  #initiatorOf(tracked: Tracked): string {
+    try {
+      const delegation = this.#workbenchDelegation(tracked);
+      if (delegation !== null && delegation.requester.subjectKind === "account") return delegation.requester.subjectId;
+    } catch { /* an unreadable row has no delegation to speak of */ }
+    return principalAccountId(tracked.authority);
+  }
+  /** The account whose store holds a child this initiator started; a child of someone else's chain is never reachable through it. */
+  #childPrincipal(initiator: string, childRequestId: string): string {
+    const child = this.#tracked.get(childRequestId);
+    if (child === undefined) return initiator;
+    if (this.#initiatorOf(child) !== initiator) return fail("NOT_FOUND");
+    return principalAccountId(child.authority);
+  }
+
+  /** The one admission of a peer as the initiator's own personal task (ordinary parents only). */
+  async #startOrdinaryChild(userId: string, parent: AgentCallParentIdentity & { requestId: string; deadlineAt: number | null }, parentRun: Tracked, entry: CallableAgent,
+    callId: string, message: string, requestId: string, teamContext: string): Promise<PersonalTaskView> {
+    // The child is the caller's own task (same initiator); it carries no session key, so it never contends with the parent's private session.
+    const input = { agent: { ownerAccountId: entry.ownerAccountId, agentId: entry.agentId, revision: entry.revision }, input: message, idempotencyKey: callId };
+    const admission = { deadlineCapAt: parent.deadlineAt, requestId, teamContext,
+      ...(parentRun.ingressContext === null ? {} : { ingressContext: parentRun.ingressContext }),
+      requester: { kind: "parent_task" as const, requestId: parent.requestId } };
+    const publication = this.mcpEntry(entry.ownerAccountId, entry.agentId);
+    if (publication !== null) return await this.createMcpEntryTask(userId, publication, input, admission);
+    return await this.#admitAndStart(userId, input, data => {
+      if (this.#revoked(parentRun)) fail("UNAVAILABLE");
+      const policy = this.#resolveAgent(userId, data.agent);
+      if (policy === null) fail("UNAVAILABLE");
+      return { policy, source: { provider: "agent", connectionScope: `agent:${parent.requestId}`, conversationId: parent.requestId, messageId: callId } };
+    }, undefined, undefined, undefined, admission);
+  }
+  /**
+   * A peer started by a delegated lead runs exactly as a direct open of that peer by the same requester on the same surface would:
+   * under its owner's account with the delegation the owner shared. It never inherits the lead's delegation, plugins, workspace or history.
+   */
+  async #startDelegatedChild(userId: string, parent: AgentCallParentIdentity & { requestId: string; deadlineAt: number | null }, parentRun: Tracked, parentDelegation: TaskDelegation,
+    entry: CallableAgent, callId: string, message: string, requestId: string): Promise<PersonalTaskView> {
+    if (parentDelegation.requester.subjectKind !== "account" || parentDelegation.requester.subjectId !== userId) return fail("UNAVAILABLE");
+    // Every peer of a delegated lead runs under a Workbench share; there is no path to the requester's ordinary personal task from here.
+    if (entry.delegation === undefined) return fail("NOT_FOUND");
+    const delegation: TaskDelegation = { kind: "account_share", installationId: entry.delegation.installationId, pluginIds: entry.delegation.pluginIds,
+      shareRevision: entry.delegation.shareRevision, requester: { subjectKind: "account", subjectId: userId, displayName: parentDelegation.requester.displayName } };
+    return await this.admitChannelTask(entry.ownerAccountId, {
+      source: { provider: "workbench", connectionScope: `agent:${parent.requestId}`, conversationId: entry.delegation.conversationId, messageId: callId },
+      agent: { ownerAccountId: entry.ownerAccountId, agentId: entry.agentId, revision: entry.revision },
+      input: message, policy: defaultPersonalTaskPolicy(), idempotencyKey: callId, delegation, requestId,
+      childOf: { requestId: parent.requestId, deadlineCapAt: parent.deadlineAt },
+    });
   }
 
   /** The port one tracked parent hands to the executor (or the in-process capability) for agent_call. */
   #agentCallPort(tracked: Tracked, request?: PersonalTaskRequest) {
     const agent = request?.agent ?? this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId).agent;
     // No proof of the task's team context (a pre-v17 row): Agent calls are refused rather than falling into the ordinary directory.
-    if (tracked.teamEnvelope === null || this.#workbenchDelegation(tracked) !== null) return { invoke: async () => { throw new AgentCallError("agent_call_unavailable"); } };
+    if (tracked.teamEnvelope === null || !this.#agentCallsFor(tracked)) return { invoke: async () => { throw new AgentCallError("agent_call_unavailable"); } };
     const key = { ownerAccountId: agent.ownerAccountId, agentId: agent.agentId };
+    const delegation = this.#workbenchDelegation(tracked);
+    if (delegation !== null) {
+      // The requester, not the lead's owner, is the initiator: the directory, the records and every limit are theirs. Remote Agents are never reachable from here.
+      const surface = this.#surfaceOf(tracked);
+      if (surface === null || delegation.requester.subjectKind !== "account") return { invoke: async () => { throw new AgentCallError("agent_call_unavailable"); } };
+      return this.#agentCalls!.port({
+        userId: delegation.requester.subjectId, requestId: tracked.requestId, agent: key, team: null, role: null, surface, allowRemote: false,
+        deadlineAt: () => tracked.deadlineAt, runRound: () => tracked.runRound,
+        isLive: () => tracked.final === null && !tracked.retired && !this.#revoked(tracked),
+      });
+    }
     const team = tracked.teamEnvelope.team;
     return this.#agentCalls!.port({
       userId: principalAccountId(tracked.authority), requestId: tracked.requestId, agent: key, team, role: team === null ? null : roleOf(team, key),
@@ -5301,6 +5376,15 @@ export class PersonalToolsService implements PersonalHttpService {
       deadlineAt: () => tracked.deadlineAt, runRound: () => tracked.runRound,
       isLive: () => tracked.final === null && !tracked.retired && !this.#revoked(tracked),
     });
+  }
+  /** Whether this run gets agent_call: ordinary runs always, delegated runs only on a known surface and when delegated peers are configured. */
+  #agentCallsFor(tracked: Tracked): boolean {
+    if (this.#agentCalls === null) return false;
+    const delegation = this.#workbenchDelegation(tracked);
+    return delegation === null || (this.#delegatedCalls && delegation.requester.subjectKind === "account" && this.#surfaceOf(tracked) !== null);
+  }
+  #surfaceOf(tracked: Tracked): DelegatedSurface | null {
+    try { return surfaceOfConversation(this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId).source.conversationId); } catch { return null; }
   }
   /** The binding the in-process (test) path injects; the executor builds its own from the same function. */
   #agentCallBinding(tracked: Tracked, input: GenericRunInput) {
@@ -5317,6 +5401,8 @@ export class PersonalToolsService implements PersonalHttpService {
     const calls = this.#agentCallBinding(tracked, input), artifacts = this.#artifactBinding(tracked, input);
     if (calls === null) return input;
     // One binding per run: same subject, grants concatenated.
+    // A delegated run gets the dispatch capability alone; artifacts and host extensions stay with ordinary runs.
+    if (this.#workbenchDelegation(tracked) !== null) return { ...input, hostCapabilityBinding: calls, instructions: [...input.instructions, AGENT_CALL_INSTRUCTION] };
     const extensionGrants = this.#hostCapabilityExtensions.map(extension => ({ provider_id: extension.provider.provider_id, operations: [...extension.operations] }));
     const binding = artifacts === null && extensionGrants.length === 0 ? calls : { ...calls, grants: [...calls.grants, ...(artifacts?.grants ?? []), ...extensionGrants] };
     return { ...input, hostCapabilityBinding: binding, instructions: [...input.instructions, AGENT_CALL_INSTRUCTION, ...(artifacts === null ? [] : [AGENT_ARTIFACT_INSTRUCTION])] };
@@ -5337,7 +5423,7 @@ export class PersonalToolsService implements PersonalHttpService {
   /** One stable object per task (the capability compares runs by identity); the live fields are read through getters. */
   readonly #agentCallRuns = new WeakMap<Tracked, AgentCallCapabilityRun>();
   #agentCallRun(tracked: Tracked | undefined): AgentCallCapabilityRun | undefined {
-    if (tracked === undefined || tracked.input === null || this.#workbenchDelegation(tracked) !== null) return undefined;
+    if (tracked === undefined || tracked.input === null || !this.#agentCallsFor(tracked)) return undefined;
     let run = this.#agentCallRuns.get(tracked);
     if (run === undefined) {
       const binding = this.#agentCallBinding(tracked, tracked.input);

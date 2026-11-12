@@ -71,11 +71,13 @@ import { resolveLocalExecution } from "../config/local-execution.ts";
 import { computeRequireDedicated, decideChannelAdmission, taskPermissionSource, decideWorkbenchAdmission, resolveWorkbenchSender } from "../accounts/personal-tools/channel-admission.ts";
 import { buildExecutorModelConfig, startExecutorLinkServer, type ExecutorLinkServer } from "../executor/link-server.ts";
 import { AccountHttp } from "../accounts/http.ts";
-import { PersonalAgentResolver } from "../accounts/personal-tools/agents.ts";
+import { PersonalAgentResolver, personalAgentView } from "../accounts/personal-tools/agents.ts";
 import { CAPABILITY_MISSING_TEXT, publicCapabilitySummary, type AgentPeerCard } from "../accounts/agent-capability.ts";
 import { narrowCallables, TeamResolver } from "../accounts/agent-teams.ts";
+import type { CallableAgent } from "../accounts/personal-tools/agent-calls.ts";
+import { delegatedCallableAgents } from "../accounts/personal-tools/delegated-callables.ts";
 import { AgentCatalog } from "../accounts/agent-catalog.ts";
-import { resolveWorkbenchGroupSource } from "../channels/workbench/group-sharing.ts";
+import { resolveWorkbenchGroupSource, sharedAgentsOf, sharedChildDelegation } from "../channels/workbench/group-sharing.ts";
 import { WorkbenchRooms } from "../channels/workbench/rooms.ts";
 import { PersonalHttp } from "../accounts/personal-tools/http.ts";
 import { LOGIN_LINK_REPLAY_DM, LoginLinkHttp } from "../accounts/login-link-http.ts";
@@ -1104,6 +1106,10 @@ export async function startAdminConsole(options: {
         ownerDisplayName: ownerAccountId => ownerAccountId === PLATFORM_CHAT_OWNER_ID ? "VoxLoom" : registry.accounts().getUser(ownerAccountId)?.displayName ?? "",
       };
       const peerCardOfViewFor = (viewerId: string, view: PersonalAgentView): AgentPeerCard => peerCardOfView(peerCardHost, viewerId, view);
+      const callableOfView = (viewerId: string, view: PersonalAgentView): CallableAgent => ({ ownerAccountId: view.ownerAccountId, agentId: view.agentId, revision: view.revision,
+        name: view.name.slice(0, 400), summary: (publicCapabilitySummary(view.serviceProfile) || CAPABILITY_MISSING_TEXT).slice(0, 400),
+        kind: view.kind, a2aCardUrl: view.a2aCardUrl, a2aAuth: view.a2aAuth, maxTaskRuntimeSeconds: view.maxTaskRuntimeSeconds,
+        card: () => peerCardOfViewFor(viewerId, view) });
       const teamAdmission: TeamAdmissionDeps = {
         teamsOfFresh: owner => teamResolver.teamsOfFresh(owner),
         coordinatedEnabledTeams: (owner, agentId) => teamResolver.coordinatedEnabledTeams(owner, agentId),
@@ -1131,6 +1137,7 @@ export async function startAdminConsole(options: {
         },
         isWorkbenchShareLive: (request, delegation) => {
           if (request.source.conversationId.startsWith("roomtask:")) return workbenchRooms.liveDelegation(request, delegation);
+          if (request.source.conversationId.startsWith("roomchild:")) return workbenchRooms.liveChildDelegation(request, delegation);
           if (delegation.requester.subjectKind !== "account") return false;
           const share = registry.accounts().workbenchShareFor(delegation.requester.subjectId, request.agent);
           const row = agentCatalog.get(request.agent);
@@ -1260,10 +1267,16 @@ export async function startAdminConsole(options: {
         // Check / preview / limits routes read through the very same deps, so a preview is the text the run would receive.
         teamTools: { admission: teamAdmission, grantsFor: (userId, refs) => resolver.grantsFor(userId, refs) },
         collaborationLink: requestId => publicOrigin === null ? null : `${publicOrigin}/#tasks/${requestId}/collab`,
-        agentCalls: { callableAgents: (userId, parent) => narrowCallables(resolver.list(userId).map(view => ({ ownerAccountId: view.ownerAccountId, agentId: view.agentId, revision: view.revision,
-          name: view.name.slice(0, 400), summary: (publicCapabilitySummary(view.serviceProfile) || CAPABILITY_MISSING_TEXT).slice(0, 400),
-          kind: view.kind, a2aCardUrl: view.a2aCardUrl, a2aAuth: view.a2aAuth, maxTaskRuntimeSeconds: view.maxTaskRuntimeSeconds,
-          card: () => peerCardOfViewFor(userId, view) })), { ref: parent.agent, team: parent.team, role: parent.role }),
+        agentCalls: { callableAgents: (userId, parent) => narrowCallables(resolver.list(userId).map(view => callableOfView(userId, view)), { ref: parent.agent, team: parent.team, role: parent.role }),
+          // A lead running under a delegation reaches only what its requester could open directly on that surface, and nothing else:
+          // never the lead owner's own Agents, never remote Agents, and a peer runs under the delegation a direct open would use.
+          delegatedCallables: (requesterId, surface, lead) => delegatedCallableAgents({
+            sharedPeers: id => sharedAgentsOf(registry.accounts(), agentCatalog, id).flatMap(({ ref, row }) => {
+              const delegation = sharedChildDelegation(registry.accounts(), id, ref);
+              return delegation === null ? [] : [{ view: personalAgentView(row), delegation }];
+            }),
+            roomPeers: (roomId, id) => workbenchRooms.peers(roomId, id).map(peer => ({ view: personalAgentView(peer.row), delegation: peer.delegation })),
+            callableOf: callableOfView }, requesterId, surface, lead),
           // The owner's worker saved the token in the owner's tenant store; the parent reads that file (never the model) and
           // falls back to the platform store for a single-process deployment.
           a2a: { publicOrigin: publicOrigin ?? null, token: (owner, agentId) => {

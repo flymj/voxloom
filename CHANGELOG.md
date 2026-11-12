@@ -8,6 +8,10 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+### Agent calls from group-shared Agents and Workbench rooms (C3a)
+
+- A group-shared Agent (single chat) and the Agent addressed in a Workbench room now lead their request with `agent_call`, but only toward Agents that themselves run under a Workbench share for the requester: a shared chat reaches the other Agents in the requester's group-shared list; a room reaches its current roster, re-read at every call. It never reaches the requester's own Agents (they would run as the requester's personal task, with their accounts, knowledge bases and MCP, driven by another account's instructions and recorded under it), nor Agents only the lead's owner can use, admin-granted-only Agents, remote Agents or MCP entries. Each peer runs under its owner's account with the shared plugins only (no knowledge bases, MCP or team), never inheriting the lead's delegation, plugins, workspace or history. Depth, fan-out and cycle limits are the existing ones. Peers post nothing into the room; call records carry the requester as `user_id`. Needs the Console wiring `agentCalls.delegatedCallables`; without it delegated runs behave as before. No schema change.
+
 ### Workbench client rebuilt on the OpenMausBot frontend
 
 - The Workbench page (`GET /`) is now a React application built on the chat frontend of OpenMausBot (Apache-2.0, `third_party/openmausbot`): new design tokens with thirteen skins (the account menu has a skin picker, light and dark follow the system), Markdown with syntax-highlighted code blocks and scrollable tables, the `@` mention menu in rooms and teams, approval cards, loops, sharing and room dialogs. The server contract is unchanged: every API route, header, SSE event and the CSP stay as they were; `/manifest.webmanifest`, `/assets/app.svg`, `/assets/fonts/*` and `/assets/workbench-ime.js` too. The bundle is built once and committed (`bun run workbench-client:build`; `bun run compile` refuses a stale one).

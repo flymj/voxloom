@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
-import type { AgentCatalog } from "../../accounts/agent-catalog.ts";
+import type { AgentCatalog, CatalogRow } from "../../accounts/agent-catalog.ts";
 import { accountFailure, accountJson, AccountHttpError, readAccountJson } from "../../accounts/http.ts";
 import type { AccountStore, AccountUser, AgentGrantRef } from "../../accounts/store.ts";
 import { PLATFORM_OWNER_ACCOUNT_ID, type ChannelTaskLedger, type IntakeView } from "../../accounts/personal-tools/channel-ledger.ts";
 import type { Registry } from "../../storage/registry.ts";
+import type { ChildDelegation } from "../../accounts/personal-tools/delegated-surface.ts";
 import type { WorkbenchStoredMessage } from "./model.ts";
 
 const selection = z.object({ groupIds: z.array(z.string().uuid()).max(64), pluginIds: z.array(z.string().min(1).max(128)).max(64) }).strict();
@@ -31,6 +32,29 @@ export function resolveWorkbenchGroupSource(accounts: AccountStore, intake: Inta
   return { accountId: ref.ownerAccountId, pluginIds: share.pluginIds };
 }
 
+/**
+ * The delegation a peer shared to `requesterId` runs under when a group-shared lead dispatches to it: the one a direct open of that
+ * peer in the requester's Workbench would use. Null when the owner has not shared it to a Group the requester is in.
+ */
+export function sharedChildDelegation(accounts: Pick<AccountStore, "workbenchShareFor">, requesterId: string, ref: AgentGrantRef): ChildDelegation | null {
+  const share = accounts.workbenchShareFor(requesterId, ref);
+  if (share === null) return null;
+  const conversationId = `sharedchild:${requesterId}:${ref.ownerAccountId}:${encodeURIComponent(ref.agentId)}`;
+  return { conversationId, installationId: installation(conversationId), pluginIds: share.pluginIds, shareRevision: share.revision };
+}
+
+/**
+ * The Agents shared to `userId`'s Groups that appear in their group-shared list: another account's enabled local Agents with a live
+ * Workbench share covering the user. The user's own Agents never appear, and the list is the only enumeration of this surface.
+ */
+export function sharedAgentsOf(accounts: Pick<AccountStore, "workbenchAgentsGrantedTo" | "workbenchShareFor">, catalog: Pick<AgentCatalog, "get">, userId: string): Array<{ ref: AgentGrantRef; row: CatalogRow }> {
+  return accounts.workbenchAgentsGrantedTo(userId).flatMap(ref => {
+    if (ref.ownerAccountId === userId || accounts.workbenchShareFor(userId, ref) === null) return [];
+    const row = catalog.get(ref);
+    return row === null || !row.enabled || row.kind !== "local" ? [] : [{ ref, row }];
+  });
+}
+
 export interface WorkbenchGroupSharingOptions {
   registry: Registry;
   catalog: Pick<AgentCatalog, "rowsOf" | "get">;
@@ -43,11 +67,7 @@ export class WorkbenchGroupSharing {
   constructor(private readonly options: WorkbenchGroupSharingOptions) {}
 
   entries(userId: string, connectionId: string) {
-    const accounts = this.options.registry.accounts();
-    return accounts.workbenchAgentsGrantedTo(userId).flatMap(ref => {
-      if (ref.ownerAccountId === userId || accounts.workbenchShareFor(userId, ref) === null) return [];
-      const row = this.options.catalog.get(ref);
-      if (row === null || !row.enabled || row.kind !== "local") return [];
+    return sharedAgentsOf(this.options.registry.accounts(), this.options.catalog, userId).flatMap(({ ref, row }) => {
       const id = conversation(userId, ref), messages = this.messages(connectionId, id, row.name);
       return [{ agentId: sharedId(ref), sourceAgentId: ref.agentId, ownerAccountId: ref.ownerAccountId,
         ownerDisplayName: row.ownerDisplayName, displayName: row.name, shared: true, capabilityPacks: ["assistant"],
