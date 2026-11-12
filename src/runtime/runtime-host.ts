@@ -13,6 +13,7 @@ import { existsSync, mkdirSync, realpathSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 
 import {
+  agentRun,
   contracts,
   inProcess,
   intentResolution,
@@ -1905,6 +1906,9 @@ export class RuntimeHost implements CodingRuntimePort {
                   ...(input.attachments === undefined ? {} : { attachments: input.attachments }),
                   });
                   if (answer.trim() === "") throw new RuntimeHostError("model_empty_response", "The model returned no answer", true);
+                  if (input.backupModelId != null && agentRun.isNonAnswerDelivery(answer)) {
+                    throw new RuntimeHostError(llmGateway.isRefusalOnlyAnswer(answer) ? "model_refusal" : "model_empty_response", "The model returned no deliverable", true);
+                  }
                   return answer;
                 } finally { unsubscribe(); }
               };
