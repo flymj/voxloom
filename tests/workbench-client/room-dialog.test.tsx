@@ -113,14 +113,16 @@ describe("creating", () => {
     const o = await withRoom([options({ groups: [{ groupId: "g1", name: "大组", members: [{ userId: ME, displayName: "Alice" }, ...members], agents }] })]);
     await o.click(create(o));
     const people = () => o.$$('[role="group"][aria-label="成员"] [role="checkbox"]');
-    for (const row of people().slice(1, 63)) await o.click(row);
+    for (const row of people().slice(1, 63)) o.tap(row);
+    await app.settle();
     expect(people().filter((row) => row.getAttribute("aria-checked") === "true")).toHaveLength(63);
     await o.click(people()[63]!);
     expect(people().filter((row) => row.getAttribute("aria-checked") === "true")).toHaveLength(64);
     expect((people()[65] as unknown as HTMLButtonElement).disabled).toBe(true);
     expect(o.$('[role="dialog"]')!.textContent).toContain("最多 64 位成员。");
     const bots = () => o.$$('[role="group"][aria-label="Agent"] [role="checkbox"]');
-    for (const row of bots().slice(0, 16)) await o.click(row);
+    for (const row of bots().slice(0, 16)) o.tap(row);
+    await app.settle();
     expect(bots().filter((row) => row.getAttribute("aria-checked") === "true")).toHaveLength(16);
     expect((bots()[16] as unknown as HTMLButtonElement).disabled).toBe(true);
     expect(o.$('[role="dialog"]')!.textContent).toContain("最多 16 个 Agent。");

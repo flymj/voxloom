@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test as bunTest } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,6 +14,9 @@ import { openAgent, restoreSession, sendMessage } from "../../src/channels/workb
 import { createWorkbenchRuntime } from "../../src/channels/workbench/client/state/StoreProvider.tsx";
 import { activeConversation, createWorkbenchStore } from "../../src/channels/workbench/client/state/store.ts";
 import { useClientDom } from "../helpers/workbench-client-app.tsx";
+
+/** Each test boots a real adapter on a loopback port; a cold or loaded machine needs longer than the 5 s default, and a timeout would also tear the server down under a still-running test. */
+const test = (name: string, fn: () => Promise<void>) => bunTest(name, fn, 30_000);
 
 // A real WorkbenchAdapter on a loopback port, driven by the client's own transport and store actions.
 const app = useClientDom();

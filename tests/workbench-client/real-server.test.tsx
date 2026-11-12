@@ -16,7 +16,7 @@ import { LoopScheduler } from "../../src/loops/scheduler.ts";
 import { CredentialStore } from "../../src/secrets/credential-store.ts";
 import { Registry } from "../../src/storage/registry.ts";
 import { removeBuiltinFixture } from "../helpers/plugin-builtins.ts";
-import { useClientDom } from "../helpers/workbench-client-app.tsx";
+import { useClientDom, waitFor } from "../helpers/workbench-client-app.tsx";
 
 const app = useClientDom();
 const closers: Array<() => Promise<void> | void> = [];
@@ -72,6 +72,7 @@ type El = { textContent: string | null; getAttribute(name: string): string | nul
  */
 async function mountOwner(server: Awaited<ReturnType<typeof boot>>) {
   const runtime = await app.mount(server.browserFetch);
+  await waitFor(() => runtime.store.getState().auth.user !== null, "the page to restore the session over real HTTP");
   await app.settle();
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = false;
   const document = app.dom().document;

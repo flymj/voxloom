@@ -56,6 +56,8 @@ export async function openPanels(app: App, options: PanelOptions = {}) {
     /** The first element matching `selector` whose text is exactly `text`. */
     byText: (selector: string, text: string) => $$(selector).find((node) => node.textContent?.trim() === text) ?? null,
     press: (target: HElement, key: string) => act(() => { target.dispatchEvent(new (app.dom().window.KeyboardEvent)("keydown", { key, bubbles: true, cancelable: true })); }),
+    /** A click for a handler that only changes local state: flushed by act alone, with no wait for the network. For long runs of clicks. */
+    tap: (target: HElement) => { act(() => click(app.dom(), target)); },
     click: async (target: HElement | null) => {
       if (target === null) throw new Error("nothing to click");
       act(() => click(app.dom(), target));

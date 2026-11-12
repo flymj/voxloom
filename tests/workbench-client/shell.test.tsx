@@ -1,10 +1,10 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 
 import { Toast, TOAST_MS } from "../../src/channels/workbench/client/shell/Toast.tsx";
 import { click } from "../helpers/workbench-dom.ts";
-import { mockFetch, useClientDom, type HElement, type HForm, type HInput } from "../helpers/workbench-client-app.tsx";
+import { mockFetch, useClientDom, waitFor, type HElement, type HForm, type HInput } from "../helpers/workbench-client-app.tsx";
 import { directAgent, roomEntry, sessionOf, TEAM_AGENTS, teamEntry, threadOf } from "../helpers/workbench-client-fixtures.ts";
 import type { SessionResponse } from "../../src/channels/workbench/client/transport/types.ts";
 
@@ -106,24 +106,42 @@ describe("toast", () => {
     expect(host.querySelector('[role="status"]')!.textContent).toBe("");
     act(() => root.render(<Toast toast={{ id: 1, text: "出错了" }} onDismiss={(id) => dismissed.push(id)} durationMs={15} />));
     expect(host.querySelector('[role="status"]')!.textContent).toBe("出错了");
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 60)); });
+    await waitFor(() => dismissed.length > 0, "the toast to be dismissed");
     expect(dismissed).toEqual([1]);
     act(() => root.unmount());
   });
 
   test("a new message restarts the timer instead of inheriting the old one", async () => {
+    // The toast's timers are held by hand, so which one is still armed does not depend on how fast this machine runs.
+    const MS = 4321;
+    const armed: Array<{ fn: () => void; cancelled: boolean }> = [];
+    const realSet = globalThis.setTimeout, realClear = globalThis.clearTimeout;
+    const spies = [
+      spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void, ms?: number, ...rest: unknown[]) => {
+        if (ms !== MS) return realSet(fn, ms, ...rest);
+        const timer = { fn, cancelled: false };
+        armed.push(timer);
+        return timer as never;
+      }) as never),
+      spyOn(globalThis, "clearTimeout").mockImplementation(((handle: unknown) => {
+        if (handle && typeof handle === "object" && "cancelled" in handle) (handle as { cancelled: boolean }).cancelled = true;
+        else realClear(handle as never);
+      }) as never),
+    ];
     const dismissed: number[] = [];
     const host = app.dom().document.createElement("div");
     app.dom().document.body.append(host);
     const root = createRoot(host as unknown as HTMLElement);
-    act(() => root.render(<Toast toast={{ id: 1, text: "a" }} onDismiss={(id) => dismissed.push(id)} durationMs={40} />));
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
-    act(() => root.render(<Toast toast={{ id: 2, text: "b" }} onDismiss={(id) => dismissed.push(id)} durationMs={40} />));
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 25)); });
-    expect(dismissed).toEqual([]);
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 40)); });
-    expect(dismissed).toEqual([2]);
-    act(() => root.unmount());
+    try {
+      act(() => root.render(<Toast toast={{ id: 1, text: "a" }} onDismiss={(id) => dismissed.push(id)} durationMs={MS} />));
+      act(() => root.render(<Toast toast={{ id: 2, text: "b" }} onDismiss={(id) => dismissed.push(id)} durationMs={MS} />));
+      expect(armed.map((timer) => timer.cancelled)).toEqual([true, false]);
+      for (const timer of armed.filter((t) => !t.cancelled)) act(() => timer.fn());
+      expect(dismissed).toEqual([2]);
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+      act(() => root.unmount());
+    }
   });
 
   test("the store raises the toast the shell shows and a dismissal clears it", async () => {

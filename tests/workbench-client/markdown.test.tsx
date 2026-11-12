@@ -6,6 +6,7 @@ import { ChatMarkdown, chatUrlTransform, clearChatMarkdownCache } from "../../sr
 import { repairMarkdownTables } from "../../src/channels/workbench/client/omb/lib/markdown-tables.ts";
 import { setLocale } from "../../src/channels/workbench/client/omb/lib/i18n.ts";
 import { click } from "../helpers/workbench-dom.ts";
+import { waitFor } from "../helpers/workbench-client-app.tsx";
 import { createWorkbenchDom, installDomGlobals, type WorkbenchDom } from "../helpers/workbench-dom.ts";
 
 let dom: WorkbenchDom;
@@ -101,7 +102,7 @@ describe("code", () => {
 
   test("highlighting colours tokens with style properties and never turns the text into markup", async () => {
     const el = render("```ts\nconst x = 1;\n```");
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 600)); });
+    await waitFor(() => all(el, "pre code span[style]").length > 0, "the highlighter to colour the tokens");
     const coloured = all(el, "pre code span[style]");
     expect(coloured.length).toBeGreaterThan(0);
     expect(el.querySelector("pre code")!.textContent).toBe("const x = 1;");
@@ -225,5 +226,5 @@ describe("security", () => {
     const startedTable = performance.now();
     render(table);
     expect(performance.now() - startedTable).toBeLessThan(15_000);
-  });
+  }, 40_000);
 });

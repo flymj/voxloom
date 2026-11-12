@@ -43,21 +43,45 @@ export function mockFetch(handler: FetchHandler): { fetch: typeof fetch; calls: 
 export type { HElement, HForm, HInput };
 export { ALICE } from "./workbench-client-fixtures.ts";
 
+/**
+ * Waits for an asynchronous effect: re-checks `condition` every few milliseconds, each time inside `act` so React flushes what the
+ * wait caused, and fails with `what` once `timeoutMs` has passed. A fast machine returns at once; a loaded one just takes longer.
+ */
+export async function waitFor(condition: () => boolean, what: string, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    let met = false;
+    await act(async () => {
+      met = condition();
+      if (!met) await new Promise((resolve) => setTimeout(resolve, 5));
+    });
+    if (met || condition()) return;
+    if (Date.now() > deadline) throw new Error(`timed out after ${timeoutMs} ms waiting for ${what}`);
+  }
+}
+
 /** One DOM per test file: installs the globals once and empties the page between tests. */
 export function useClientDom(): { dom(): WorkbenchDom; mount(fetchImpl: typeof fetch, options?: { url?: string; locale?: string }): Promise<ReturnType<typeof createWorkbenchRuntime>>; settle(): Promise<void> } {
   let dom: WorkbenchDom;
   let undo: () => void;
   const roots: Root[] = [];
   const runtimes: Array<ReturnType<typeof createWorkbenchRuntime>> = [];
-  beforeAll(() => {
+  // Bumped by every teardown. A test that outlives its timeout resumes after teardown; mount() then refuses to touch the dead DOM
+  // (React would throw "window is not defined" from a stray task, reported as an unhandled error against whatever runs next).
+  let generation = 0;
+  beforeAll(async () => {
     dom = createWorkbenchDom();
     undo = installDomGlobals(dom);
-  });
+    // React DOM must load after the globals exist; loading it here keeps that one-time cost out of the first test's own time limit.
+    await import("react-dom/client");
+  }, 30_000);
   afterAll(async () => {
+    generation += 1;
     undo();
     await dom.destroy();
   });
   afterEach(() => {
+    generation += 1;
     for (const runtime of runtimes.splice(0)) runtime.live.stop();
     for (const mounted of roots.splice(0)) act(() => mounted.unmount());
     dom.document.body.innerHTML = "";
@@ -74,9 +98,11 @@ export function useClientDom(): { dom(): WorkbenchDom; mount(fetchImpl: typeof f
     dom: () => dom,
     settle,
     async mount(fetchImpl, options = {}) {
+      const mountedIn = generation;
       if (options.url) dom.window.happyDOM.setURL(options.url);
       setLocale(options.locale ?? "zh-CN");
       const { createRoot } = await import("react-dom/client");
+      if (generation !== mountedIn) throw new Error("mount() resumed after its test was torn down (the test timed out)");
       const runtime = createWorkbenchRuntime(createWorkbenchStore(), { fetch: fetchImpl });
       runtimes.push(runtime);
       const host = dom.document.createElement("div");

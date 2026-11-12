@@ -5,7 +5,7 @@ import { parseWorkbenchMention } from "../../src/channels/workbench/team.ts";
 import { mentionChoicesForQuery, mentionQueryAt, mentionRanges } from "../../src/channels/workbench/client/omb/lib/mentions.ts";
 import type { WorkbenchStoredMessage } from "../../src/channels/workbench/client/transport/types.ts";
 import { click } from "../helpers/workbench-dom.ts";
-import { useClientDom, type HElement } from "../helpers/workbench-client-app.tsx";
+import { useClientDom, waitFor, type HElement } from "../helpers/workbench-client-app.tsx";
 import { composition, keyDown, nativeInput, openComposer } from "../helpers/workbench-client-composer.tsx";
 import { directAgent, roomEntry, teamEntry, TEAM_AGENTS } from "../helpers/workbench-client-fixtures.ts";
 
@@ -87,8 +87,7 @@ describe("the @ menu", () => {
     expect(keyDown(app, o.textarea(), { key: "ArrowDown" }).defaultPrevented).toBe(true);
     expect(options()[0]!.getAttribute("aria-selected")).toBe("true");
     expect(keyDown(app, o.textarea(), { key: "Escape" }).defaultPrevented).toBe(true);
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 260)); });
-    expect($('[role="listbox"]')).toBeNull();
+    await waitFor(() => $('[role="listbox"]') === null, "the dismissed list to leave the page");
     nativeInput(app, o.textarea(), "@研");
     expect(options()).toHaveLength(1);
     expect(keyDown(app, o.textarea(), { key: "Enter", keyCode: 13 }).defaultPrevented).toBe(true);
@@ -97,7 +96,7 @@ describe("the @ menu", () => {
     nativeInput(app, o.textarea(), "说 @");
     keyDown(app, o.textarea(), { key: "Tab" });
     expect(o.textarea().value).toBe("说 @研发助手 ");
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 260)); });
+    await waitFor(() => $('[role="listbox"]') === null, "the picked list to leave the page");
   });
 
   test("while an input method composes, Enter and the arrows are left to it", async () => {

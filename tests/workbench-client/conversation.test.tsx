@@ -218,13 +218,25 @@ describe("approvals", () => {
 
 describe("transcript", () => {
   test("a long conversation paints the newest 60 rows first and the rest on the next frame", async () => {
-    const many = Array.from({ length: 130 }, (_, i) => msg(`m${i}`, "assistant", `text ${i}`, { occurredAt: stamp(29, 10, 0) + i * 400_000 }));
-    await open({ messages: many });
-    expect($$("[data-row=message]")).toHaveLength(60);
-    expect($$("[data-row=message]")[0]!.textContent).toContain("text 70");
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 60)); });
-    expect($$("[data-row=message]")).toHaveLength(130);
-    expect($$("[data-row=message]")[0]!.textContent).toContain("text 0");
+    // The next frame is held by hand: the window is observed before it and after it, whatever the machine's speed.
+    const frames: Array<() => void> = [];
+    const saved = { raf: Object.getOwnPropertyDescriptor(globalThis, "requestAnimationFrame"), caf: Object.getOwnPropertyDescriptor(globalThis, "cancelAnimationFrame") };
+    Object.defineProperty(globalThis, "requestAnimationFrame", { configurable: true, writable: true, value: (run: () => void) => frames.push(run) });
+    Object.defineProperty(globalThis, "cancelAnimationFrame", { configurable: true, writable: true, value: (id: number) => { frames[id - 1] = () => {}; } });
+    try {
+      const many = Array.from({ length: 130 }, (_, i) => msg(`m${i}`, "assistant", `text ${i}`, { occurredAt: stamp(29, 10, 0) + i * 400_000 }));
+      await open({ messages: many });
+      expect($$("[data-row=message]")).toHaveLength(60);
+      expect($$("[data-row=message]")[0]!.textContent).toContain("text 70");
+      await act(async () => { for (const run of frames.splice(0)) run(); });
+      expect($$("[data-row=message]")).toHaveLength(130);
+      expect($$("[data-row=message]")[0]!.textContent).toContain("text 0");
+    } finally {
+      // The transcript's unmount cleanup still calls cancelAnimationFrame after this test, so it stays callable (a no-op when the runtime has none).
+      if (saved.raf) Object.defineProperty(globalThis, "requestAnimationFrame", saved.raf);
+      else delete (globalThis as Record<string, unknown>)["requestAnimationFrame"];
+      Object.defineProperty(globalThis, "cancelAnimationFrame", saved.caf ?? { configurable: true, writable: true, value: () => {} });
+    }
   });
 
   test("the jump button appears when news arrives away from the bottom and hides after use", async () => {
