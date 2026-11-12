@@ -8,7 +8,7 @@ import {
   byRecent,
   consoleUrl,
   formatRailTime,
-  mentionMates,
+  roomMentionNames,
   roomSnippet,
   snippetOf,
 } from "../../src/channels/workbench/client/state/selectors.ts";
@@ -175,13 +175,9 @@ describe("snippets, tones, console link", () => {
     expect(consoleUrl("https://vox.example:47823/", "not a url")).toBe("https://vox.example:47821/");
   });
 
-  test("mention mates: room agents, team openable members, own Agents otherwise", () => {
-    const roomEntry = room("r", "群", null);
-    expect(mentionMates(roomEntry, null, [roomEntry])).toEqual([{ displayName: "bot" }]);
-    const lead = teamAgents[0]!;
-    expect(mentionMates(lead, team(), teamAgents).map((mate) => mate.displayName)).toEqual(["研发助手"]);
-    const coder = teamAgents[1]!;
-    const withShared = [...teamAgents, agent("sh", "共享", 1, { shared: true })];
-    expect(mentionMates(coder, null, withShared).map((mate) => mate.displayName)).toEqual(["幕僚长", "独行侠"]);
+  test("mention names: a room's Agent handles, none in a one-to-one chat", () => {
+    expect(roomMentionNames(room("r", "群", null))).toEqual(["bot"]);
+    expect(roomMentionNames(teamAgents[0]!)).toEqual([]);
+    expect(roomMentionNames(agent("sh", "共享", 1, { shared: true }))).toEqual([]);
   });
 });

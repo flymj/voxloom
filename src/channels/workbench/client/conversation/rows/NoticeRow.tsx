@@ -11,7 +11,7 @@ function NoticeRowView({ row, onRetry }: { row: NoticeRowModel; onRetry?: (messa
     <div data-row="notice" className="flex w-full justify-center">
       <ChatErrorBanner
         message={row.text}
-        {...(onRetry ? { action: <button type="button" data-retry={row.messageId} onClick={() => onRetry(row.messageId)} className="ui-button ui-button-sm shrink-0">{t("wb.conv.retry")}</button> } : {})}
+        {...(onRetry && row.retryText !== "" ? { action: <button type="button" data-retry={row.messageId} onClick={() => onRetry(row.messageId)} className="ui-button ui-button-sm shrink-0">{t("wb.conv.retry")}</button> } : {})}
       />
     </div>
   );

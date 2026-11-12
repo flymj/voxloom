@@ -138,6 +138,9 @@ import { AWAITING_APPROVAL_MESSAGE, type SelfAwaitingApproval } from "./self-pro
 import { A2aCallAdapter } from "./a2a-client.ts";
 /** Overall bound of the startup reconciliation of remote calls. */
 const RECONCILE_BOUND_MS = 30_000;
+/** How a room Agent involves a peer: a mention is public turn-taking, agent_call is private work folded into the answer. */
+const ROOM_MENTION_SENTENCE = "在回答里写 @名称 提到群里的某个 Agent，会让它在群里公开接话作答（所有人可见，用它自己的口吻）。只为致谢或确认而 @ 同伴会引发来回接话，不要这样做。";
+const ROOM_CALL_SENTENCE = "需要同伴完成一块工作、再并入你自己的回答时，用 agent_call，不要用 @。";
 import { AgentCallError } from "./agent-call-protocol.ts";
 import { AgentCallCoordinator, followupOfMessageId, type AgentCallParentIdentity, type CallableAgent, type DetachedFollowup } from "./agent-calls.ts";
 import { narrowCallables } from "../agent-teams.ts";
@@ -1038,10 +1041,10 @@ export class PersonalToolsService implements PersonalHttpService {
     return { status: "failed", stdout: "", stderr: "", returncode: null, truncated: false, reason: "personal_request_revoked" };
   }
   /** The single sentence that replaces the shared-Agent note in a delegated run's instructions. */
-  #delegationSentence(userId: string, delegation: TaskDelegation, peers = false): string {
+  #delegationSentence(userId: string, delegation: TaskDelegation, peers = false, publicRoom = false): string {
     const account = this.#ownerDisplayName?.(userId) ?? userId;
     const requester = delegation.requester.displayName.trim() === "" ? `成员 ${delegation.requester.subjectId.slice(-4)}` : delegation.requester.displayName;
-    if (delegation.requester.subjectKind === "account") return `本轮以共享 Agent 所有者 ${account} 的身份运行，发起人是 ${requester}。只可使用明确共享的账号与插件：${delegation.pluginIds.join("、") || "无"}。${delegation.installationId.startsWith("wbroom:") ? `本轮是 Workbench 讨论群任务，结果面向本讨论群成员，返回本讨论群；不要引用单聊或其他群的历史。${peers ? "本讨论群里的其他 Agent 可以通过 agent_call 调用；群里的其他成员只会看到你最终的回答，子任务的过程不会出现在群里。" : ""}` : "结果只回到发起人的 Workbench 私有会话，不发送到群。"}不要要求发起人连接自己的账号来替代共享账号。共享能力不可用时说明实际原因。`;
+    if (delegation.requester.subjectKind === "account") return `本轮以共享 Agent 所有者 ${account} 的身份运行，发起人是 ${requester}。只可使用明确共享的账号与插件：${delegation.pluginIds.join("、") || "无"}。${delegation.installationId.startsWith("wbroom:") ? `本轮是 Workbench 讨论群任务，结果面向本讨论群成员，返回本讨论群；不要引用单聊或其他群的历史。${peers ? "本讨论群里的其他 Agent 可以通过 agent_call 调用；群里的其他成员只会看到你最终的回答，子任务的过程不会出现在群里。" : ""}${publicRoom ? ROOM_MENTION_SENTENCE + (peers ? ROOM_CALL_SENTENCE : "") : ""}` : "结果只回到发起人的 Workbench 私有会话，不发送到群。"}不要要求发起人连接自己的账号来替代共享账号。共享能力不可用时说明实际原因。`;
     return `本轮以共享账号 ${account} 的身份运行，发起人是 ${requester}；只可使用共享插件 ${delegation.pluginIds.join("、")}；结果公开在本群。网页访问按本轮实际提供的联网工具执行，不因群成员未绑定账号而禁用。需要查阅 CI 日志时，先检查并使用已共享的 a1 能力和实际工具回执；不能仅凭链接格式断言无法读取。不要要求群成员注册、绑定个人账号或安装个人插件来使用本群已共享的能力。若共享能力不可用，明确说明共享账号未连接、未共享、权限不足或实际访问失败；无法确认时先检查，不猜测。`;
   }
   /** Operations this deployment can actually perform; the rest are reported as self_unavailable. */
@@ -3224,7 +3227,7 @@ export class PersonalToolsService implements PersonalHttpService {
       snapshot:this.#runPluginSnapshot(tracked),
       accounts: this.#store.accounts(principalAccountId(tracked.authority)).map(account => this.#withRuntime(account)),
       nativeBridge: false, allowedActionIds: request.policy.actionIds, rehearsal: this.#rehearsal,
-    }), delegation === null ? undefined : this.#delegationSentence(principalAccountId(tracked.authority), delegation, this.#agentCallsFor(tracked))),`本轮插件（说明不是授权）：${JSON.stringify(this.#runPluginAwareness(tracked))}`] };
+    }), delegation === null ? undefined : this.#delegationSentence(principalAccountId(tracked.authority), delegation, this.#agentCallsFor(tracked), this.#inPublicRoom(tracked))),`本轮插件（说明不是授权）：${JSON.stringify(this.#runPluginAwareness(tracked))}`] };
     if (this.#agentCallsFor(tracked)) input = this.#withAgentCalls(tracked, input);
     input = reconcileInstructionBlocks(input);
     tracked.executionAttempted=true;
@@ -3544,7 +3547,7 @@ export class PersonalToolsService implements PersonalHttpService {
         nativeBridge: sharedScope!==null || (nativeBridge && this.#nativeBridgeRefusal(principalAccountId(tracked.authority), tracked.target) === null),
         allowedActionIds: actionIds, rehearsal: this.#rehearsal,
       });
-      wire.instructions = [...wire.instructions, connectedAccountContext(accountAwareness(), delegation === null ? this.#sharedPluginSentence(tracked) : this.#delegationSentence(principalAccountId(tracked.authority), delegation, this.#agentCallsFor(tracked))),
+      wire.instructions = [...wire.instructions, connectedAccountContext(accountAwareness(), delegation === null ? this.#sharedPluginSentence(tracked) : this.#delegationSentence(principalAccountId(tracked.authority), delegation, this.#agentCallsFor(tracked), this.#inPublicRoom(tracked))),
         "多步骤任务开始时，先用一到两句公开进展说明本轮要解决什么、准备从哪个方向推进、希望得到什么结论或交付物。发现重要事实、改变方案或遇到影响目标的阻碍时，再说明这一发现意味着什么，以及下一步将核对或完成什么。进展要让用户知道我们在做什么、接下来做什么、要达到什么，不是工具流水账。不要发送“已开始处理”“当前步骤已完成”“命令执行已完成”“没有返回结果”“返回 N 条结果”等无方向、无实质发现的状态文案；工具完成和空结果本身不值得播报。失败只有在影响目标、需要改变方向或需要用户处理时才说明实际影响和下一步。长时间排查时，每隔几步（大约三到五个工具批次）至少给一句方向说明：现在在核对什么、为什么值得核对、还差什么结论；即使暂时没有结论，也要说清还在查什么、下一步要拿到什么，不能连续只做工具调用不发声。这类说明讲的是问题和剩余工作，不是工具有没有跑完。不要逐条播报工具，不输出内部推理，不编造计划、发现或成功；同一阶段没有新的方向变化就保持安静，由卡片动态提示表示仍在运行。最终答案直接给出结果，不重复过程日志。只描述本轮获准向当前会话公开的信息。"
       ];
       let plugins: PluginDispatch | undefined;
@@ -5455,6 +5458,10 @@ export class PersonalToolsService implements PersonalHttpService {
     if (this.#agentCalls === null) return false;
     const delegation = this.#workbenchDelegation(tracked);
     return delegation === null || (this.#delegatedCalls && delegation.requester.subjectKind === "account" && this.#surfaceOf(tracked) !== null);
+  }
+  /** A room task the members asked directly: its reply is public, unlike a peer's reply to its lead. */
+  #inPublicRoom(tracked: Tracked): boolean {
+    try { return this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId).source.conversationId.startsWith("roomtask:"); } catch { return false; }
   }
   #surfaceOf(tracked: Tracked): DelegatedSurface | null {
     try { return surfaceOfConversation(this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId).source.conversationId); } catch { return null; }

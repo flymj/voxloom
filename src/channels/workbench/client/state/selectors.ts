@@ -123,31 +123,10 @@ export function buildRail({ agents, teams, filter, operator, sharingAvailable }:
   };
 }
 
-/** The Agents an `@` chip offers: a room's agents, a team's other openable members, otherwise every other own Agent. */
-export function mentionMates(
-  agent: SessionAgent,
-  team: WorkbenchSessionTeam | null,
-  agents: readonly SessionAgent[],
-): Array<{ displayName: string }> {
-  if (agent.isRoom) {
-    return (agent.members || []).filter((member) => member.kind === "agent").map((member) => ({ displayName: member.handle }));
-  }
-  if (!team) return agents.filter((item) => !item.shared && item.agentId !== agent.agentId);
-  const seen = new Set<string>();
-  const mates: SessionAgent[] = [];
-  for (const member of team.members) {
-    if (!member.openable || member.agentId === agent.agentId || seen.has(member.agentId)) continue;
-    const known = agents.find((item) => item.agentId === member.agentId);
-    if (!known) continue;
-    seen.add(member.agentId);
-    mates.push(known);
-  }
-  return mates;
-}
-
-/** Who the open conversation offers to hand work to: nobody in a shared Agent's one-to-one chat. */
-export function conversationMates(agent: SessionAgent, team: WorkbenchSessionTeam | null, agents: readonly SessionAgent[]): Array<{ displayName: string }> {
-  return agent.shared && !agent.isRoom ? [] : mentionMates(agent, team, agents);
+/** The names a mention can address: a room's Agent handles. A one-to-one conversation acts on no mention, so it offers none. */
+export function roomMentionNames(agent: SessionAgent): string[] {
+  if (!agent.isRoom) return [];
+  return (agent.members || []).filter((member) => member.kind === "agent").map((member) => member.handle);
 }
 
 /** The Console address: same host and protocol on port 47821, unless the session names an http(s) origin. */

@@ -1,6 +1,6 @@
 import { t } from "@/lib/i18n";
 
-/** One chip per colleague the open conversation can hand work to; a chip appends `@name ` to the draft. */
+/** One chip per Agent a room can address; a chip appends `@name ` to the draft. */
 export function MentionChips({ names, disabled, onPick }: { names: readonly string[]; disabled: boolean; onPick: (name: string) => void }) {
   if (names.length === 0) return null;
   return (

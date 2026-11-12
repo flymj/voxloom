@@ -64,11 +64,13 @@ describe("foldEvent", () => {
     expect(fold(optimistic, event)).toBe(optimistic);
   });
 
-  test("peer, message and finalized add the Agent's text and end the stream and busy state", () => {
+  test("a retired or unknown event kind changes nothing", () => {
     const working = { ...base, stream: { streamId: "s", content: "x" }, busy: { label: "b", since: 1 } };
-    const peer = fold(working, { type: "peer", agentId: "b", displayName: "B", text: "hello" });
-    expect(peer.messages[0]).toMatchObject({ actorId: "b", actorDisplayName: "B", text: "hello" });
-    expect([peer.stream, peer.busy]).toEqual([null, null]);
+    expect(fold(working, { type: "peer", agentId: "b", displayName: "B", text: "hello" })).toBe(working);
+  });
+
+  test("message and finalized add the Agent's text and end the stream and busy state", () => {
+    const working = { ...base, stream: { streamId: "s", content: "x" }, busy: { label: "b", since: 1 } };
     expect(fold(working, { type: "message", content: "plain", format: "text" }).messages[0]).toMatchObject({ text: "plain", actorId: "a" });
     expect(fold(working, { type: "finalized", presentation: { kind: "text", text: "T", format: "text" } }).messages[0]!.text).toBe("T");
     expect(fold(working, { type: "finalized", presentation: { kind: "result_card", title: "t", body: "B", responseId: "r", feedback: ["positive", "negative"] } }).messages[0]!.text).toBe("B");

@@ -2,14 +2,14 @@ import { useCallback, useMemo, useRef } from "react";
 import { t } from "@/lib/i18n";
 import { Composer } from "../composer/Composer.tsx";
 import { decideApproval, retrySend } from "../state/actions.ts";
-import { conversationMates } from "../state/selectors.ts";
+import { roomMentionNames } from "../state/selectors.ts";
 import { useStore } from "../state/StoreProvider.tsx";
-import { activeAgent, activeConversation, activeTeam } from "../state/store.ts";
+import { activeAgent, activeConversation } from "../state/store.ts";
 import { ConversationAvatar } from "./ConversationAvatar.tsx";
 import { MentionNames } from "./mention-names.ts";
 import { Transcript } from "./Transcript.tsx";
 
-/** What a conversation with no rows says; the room and the Agent with colleagues to hand work to each read differently. */
+/** What a conversation with no rows says; a room reads differently from a one-to-one chat. */
 function EmptyConversation({ text, agentId, name }: { text: string; agentId: string; name: string }) {
   return (
     <div data-conversation-empty="" className="flex flex-1 flex-col items-center justify-center gap-3 py-16 text-center">
@@ -23,7 +23,6 @@ function EmptyConversation({ text, agentId, name }: { text: string; agentId: str
 export function ConversationView() {
   const { state, context } = useStore();
   const agent = activeAgent(state);
-  const team = activeTeam(state);
   const conversation = activeConversation(state);
   const input = useRef<HTMLTextAreaElement>(null);
   const decide = useCallback((approvalId: string, decision: "approve" | "reject") => {
@@ -33,15 +32,11 @@ export function ConversationView() {
     retrySend(context, messageId);
     input.current?.focus();
   }, [context]);
-  const mates = useMemo(() => (agent ? conversationMates(agent, team, state.session?.agents ?? []).map((mate) => mate.displayName) : []), [agent, team, state.session?.agents]);
+  const names = useMemo(() => (agent ? roomMentionNames(agent) : []), [agent]);
   if (!agent || !conversation) return null;
-  const empty = agent.isRoom
-    ? t("wb.stage.emptyRoom")
-    : mates.length
-      ? t("wb.stage.emptyMates", { name: agent.displayName })
-      : t("wb.stage.emptyAgent", { name: agent.displayName });
+  const empty = agent.isRoom ? t("wb.stage.emptyRoom") : t("wb.stage.emptyAgent", { name: agent.displayName });
   return (
-    <MentionNames value={mates}>
+    <MentionNames value={names}>
       <Transcript
         key={agent.conversationId}
         conversationId={agent.conversationId}

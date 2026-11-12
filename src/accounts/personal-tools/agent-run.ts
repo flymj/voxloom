@@ -89,7 +89,7 @@ export function renderTeamInstruction(context: PersonalTeamContext): string {
   }
   const { maxChildrenPerTask: children, maxDepth: depth } = effectiveCallLimits(context.limits ?? DEFAULT_AGENT_CALL_LIMITS, snapshot.policy);
   const lines = [`## 团队工作流：${snapshot.name}`, "",
-    `你是这个团队的协调者，${snapshot.policy.restrictCalls ? "只能" : "优先"}通过 agent_call 调用下列成员完成工作，由你拆分任务、汇总结果并对最终答案负责。`, "", "团队成员："];
+    `你是这个团队的协调者，${snapshot.policy.restrictCalls ? "只能" : "优先"}通过 agent_call 调用下列成员完成工作，${snapshot.policy.restrictCalls ? "" : "成员无法胜任时也可以调用你有权使用的其他 Agent，"}由你拆分任务、汇总结果并对最终答案负责。`, "", "团队成员："];
   snapshot.members.forEach((member, index) => {
     lines.push(`${index + 1}. 角色「${member.role}」 Agent：${identity(member.name, member.ref)}`,
       `   职责：${oneLine(member.effectiveBrief)}`, ...factsLines(member),

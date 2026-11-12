@@ -53,10 +53,27 @@ describe("rows", () => {
     expect($("[data-transcript]")!.getAttribute("aria-label")).toBe("与 甲 的对话");
   });
 
-  test("date separators and delegated peers", async () => {
-    await open({ messages: [msg("m1", "assistant", "x", { occurredAt: stamp(28, 9, 0) }), msg("m2", "inbound", "Delegate", { actorId: "b", actorDisplayName: "B", occurredAt: stamp(29, 9, 0) })] });
+  test("date separators and a stored hand-off row", async () => {
+    await open({ messages: [msg("m1", "assistant", "x", { occurredAt: stamp(28, 9, 0) }), msg("m2", "inbound", "【B 委派】\nDelegate", { actorId: "b", actorDisplayName: "B", occurredAt: stamp(29, 9, 0) })] });
     expect($("[role=separator]")!.textContent).toBe("2026-10-29");
-    expect($("[data-peer-label]")!.textContent).toBe("B 委派");
+    expect($("[data-forwarded-label]")!.textContent).toBe("B 委派");
+  });
+
+  test("a stored hand-off and its copied-back answer still render as ordinary messages", async () => {
+    await open({ messages: [msg("m1", "inbound", "帮我看下"), msg("m2", "inbound", "【乙 委派】\n请看", { actorId: "b", actorDisplayName: "乙" }), msg("m3", "assistant", "乙的回答", { actorId: "b", actorDisplayName: "乙" })] });
+    const rows = $$("[data-transcript] > article");
+    expect(rows).toHaveLength(3);
+    expect(rows[1]!.textContent).toContain("【乙 委派】");
+    expect(rows[1]!.textContent).toContain("请看");
+    expect(rows[2]!.textContent).toContain("乙的回答");
+    expect($$("[data-forwarded-label]").map((node) => node.textContent)).toEqual(["乙 委派", "乙"]);
+  });
+
+  test("a notice the server stored in a room has no retry action", async () => {
+    const room = roomEntry("room:r", "R", null);
+    await open({ agent: { ...room, agentId: "a" } as never, messages: [msg("notice:c1", "assistant", "本轮 Agent 对话已达到接话次数上限。", { actorId: "system", actorDisplayName: "系统", messageType: "notice" })] });
+    expect($("[data-row=notice]")!.textContent).toContain("接话次数上限");
+    expect($("[data-retry]")).toBeNull();
   });
 
   test("room Agents carry an AI badge, people do not", async () => {

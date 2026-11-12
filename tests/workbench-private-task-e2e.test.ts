@@ -683,11 +683,10 @@ describe("streamed answers in the workbench conversation (real executor child, r
     expect(h.streamOps).not.toContain("finalized");
     expect(h.streamOps.at(-1)).toBe("final");
 
-    // privacy: not in the workspace transcript, no peer announcement, not in any shared room
+    // privacy: not in the workspace transcript, not in any shared room
     const installation = h.registry.findInstallation("workbench", s.w.connectionId, s.w.conversationId)!;
     const transcript = h.dispatch.workspaceManager.open(installation).listConversationMessages();
     expect(transcript.some((m) => m.direction !== "inbound" && (m.text.includes("Let me") || m.text.includes("world")))).toBe(false);
-    expect(s.w.events.some((e) => e.type === "peer")).toBe(false);
     expect(h.dispatch.runtime.calls).toHaveLength(0);
   }, 240_000);
 

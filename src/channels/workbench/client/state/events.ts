@@ -149,8 +149,6 @@ export function foldEvent(conversation: ConversationState, event: WorkbenchPushE
         actorId: event.senderId || "",
         actorDisplayName: event.senderDisplayName || "",
       }, now);
-    case "peer":
-      return { ...pushMessage(conversation, { direction: "assistant", text: event.text || "", messageType: "text", actorId: event.agentId || "", actorDisplayName: event.displayName || "" }, now), stream: null, busy: null };
     case "message":
     case "finalized": {
       const text = event.type === "finalized"
@@ -159,5 +157,8 @@ export function foldEvent(conversation: ConversationState, event: WorkbenchPushE
       const next = text ? pushMessage(conversation, assistantText(actor, text), now) : conversation;
       return { ...next, stream: null, busy: null };
     }
+    default:
+      // An event kind this client does not know (a server older or newer than the bundle) changes nothing.
+      return conversation;
   }
 }

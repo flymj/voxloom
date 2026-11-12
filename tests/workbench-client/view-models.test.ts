@@ -33,7 +33,7 @@ describe("transcriptRows", () => {
     expect(split[2]!.merged).toBe(false);
   });
 
-  test("own messages (operator id, account id or no actor) and peers", () => {
+  test("own messages (operator id, account id or no actor) and stored rows another Agent authored", () => {
     const r = rows([
       m("o1", { direction: "inbound", actorId: "local-operator" }),
       m("o2", { direction: "inbound", actorId: ALICE.userId }),
@@ -41,12 +41,12 @@ describe("transcriptRows", () => {
       m("p1", { direction: "inbound", actorId: "b", actorDisplayName: "B" }),
       m("p2", { actorId: "b", actorDisplayName: "B" }),
     ]) as Array<{ variant: string; name: string }>;
-    expect(r.map((row) => row.variant)).toEqual(["own", "own", "own", "peer", "peer"]);
+    expect(r.map((row) => row.variant)).toEqual(["own", "own", "own", "forwarded", "forwarded"]);
     expect(r[3]!.name).toBe("B 委派");
     expect(r[4]!.name).toBe("B");
   });
 
-  test("room speakers: AI badge for Agent actors only, and no peer rows", () => {
+  test("room speakers: AI badge for Agent actors only, and no forwarded rows", () => {
     const room = roomEntry("room:r", "R", null, { members: [{ id: "u2", kind: "human", handle: "u2", displayName: "李雷" }, { id: "o:bot", kind: "agent", handle: "bot", displayName: "Bot" }] });
     const r = rows([m("m1", { actorId: "u2", actorDisplayName: "李雷" }), m("m2", { actorId: "o:bot", actorDisplayName: "Bot", occurredAt: stamp(29, 10, 20) }), m("m3", { direction: "inbound", actorId: "u3" })], {}, room) as Array<{ isAgent: boolean; variant: string }>;
     expect(r.map((row) => row.isAgent)).toEqual([false, true, false]);

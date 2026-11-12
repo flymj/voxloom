@@ -280,8 +280,10 @@ test("a team created without a policy is unrestricted and its coordinator may li
   expect(narrowCallables(all, parentOf(snapshot, "a")).map(x => x.agentId)).toEqual(["b"]);
   const text = renderTeamInstruction({ snapshot, role: "coordinator", self: ref("c") });
   expect(text).toContain("优先通过 agent_call 调用下列成员");
+  expect(text).toContain("成员无法胜任时也可以调用你有权使用的其他 Agent");
   expect(text).toContain("每个任务最多 12 次子调用，调用深度最多 4 层");
   const restricted = registry.createTeam({ name: "Strict", coordinator: ref("c"), members: [member("a", "研究")], policy: { restrictCalls: true } });
   expect(restricted.policy.restrictCalls).toBe(true);
   expect(renderTeamInstruction({ snapshot: snapshotOf(restricted), role: "coordinator", self: ref("c") })).toContain("只能通过 agent_call 调用下列成员");
+  expect(renderTeamInstruction({ snapshot: snapshotOf(restricted), role: "coordinator", self: ref("c") })).not.toContain("其他 Agent");
 });

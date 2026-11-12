@@ -134,6 +134,8 @@ export interface ChannelTaskCoordinatorPorts {
   resolveCapabilitySource?(intake: IntakeView): { accountId: string; pluginIds: string[] } | { refused: string };
   deriveWorkbenchLoopIntake?(anchor:IntakeView, messageId:string, text:string):SubmitIntakeInput;
   workbenchRoomInput?(intake: IntakeView): { message: string; input: string } | null;
+  /** A requester cancelled their Agent task in a room: the chains it belongs to stop relaying. */
+  workbenchRoomCancelled?(intake: IntakeView): void;
   admission(ctx: { userId: string; intake: IntakeView }): { allowed: true } | { allowed: false; reason: string } | Promise<{ allowed: true } | { allowed: false; reason: string }>;
   loadAgent(ref: { ownerAccountId: string; agentId: string }): AgentDefinition | null;
   /** QA-lane S2: whether the intake's conversation is 「仅问答」 (`taskMode: answer_only`). Absent: only the deprecated Agent flag is consulted. */
@@ -909,6 +911,7 @@ export class ChannelTaskCoordinator {
       return true;
     }
     if (cancel) {
+      if (intake.provider === "workbench" && intake.conversationId.startsWith("roomtask:")) { try { this.#p.workbenchRoomCancelled?.(intake); } catch { /* The task cancel below still runs. */ } }
       const store=this.#p.tasks.loops?.();
       const key=loopConversationKey({principal:userId,provider:intake.provider,connectionScope:intake.connectionScope,conversationId:intake.conversationId,ownerAccountId:intake.agentOwnerId,agentId:intake.agentId});
       const loop=live ? store?.byRequest(live.requestId) : store?.list(key).find(row=>!["completed","stopped"].includes(row.status));

@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { act } from "react";
 
-import { parseWorkbenchMention } from "../../src/channels/workbench/team.ts";
+import { mentionedAgents } from "../../src/chat/mentions.ts";
+import type { ChatActor } from "../../src/chat/model.ts";
 import { mentionChoicesForQuery, mentionQueryAt, mentionRanges } from "../../src/channels/workbench/client/omb/lib/mentions.ts";
 import type { WorkbenchStoredMessage } from "../../src/channels/workbench/client/transport/types.ts";
 import { click } from "../helpers/workbench-dom.ts";
@@ -14,7 +15,11 @@ const $ = (selector: string) => app.dom().document.querySelector(selector) as HE
 const $$ = (selector: string) => [...app.dom().document.querySelectorAll(selector)] as HElement[];
 const chips = () => $$("[data-mention]").map((chip) => chip.dataset["mention"]);
 const options = () => $$('[role="option"]');
-const teamOpen = () => openComposer(app, { agents: TEAM_AGENTS, teams: [teamEntry()], open: "lead", team: "t1" });
+const roomMembers = (...handles: string[]) => [
+  { id: "u", kind: "human" as const, handle: "u", displayName: "u" },
+  ...handles.map((handle) => ({ id: `o:${handle}`, kind: "agent" as const, handle, displayName: handle })),
+];
+const roomOpen = (...handles: string[]) => openComposer(app, { agents: [roomEntry("r1", "周会", 1, { members: roomMembers(...handles) })], open: "r1" });
 
 describe("mention logic", () => {
   test("query at the caret needs a boundary before the at-sign and stays short", () => {
@@ -27,50 +32,56 @@ describe("mention logic", () => {
     expect(mentionChoicesForQuery([{ name: "幕僚长" }], "幕僚长 ")).toEqual([]);
   });
 
-  test("ranges: longest name wins, a longer word does not match, agrees with the server's leading mention", () => {
+  test("ranges: longest name wins, a longer word does not match, agrees with the room parser", () => {
     const peers = [{ name: "研发" }, { name: "研发助手" }];
     expect(mentionRanges("@研发助手 看", peers)).toEqual([{ start: 0, end: 5 }]);
     expect(mentionRanges("@研发助手们", [{ name: "研发助手" }])).toEqual([]);
     expect(mentionRanges("x@研发", peers)).toEqual([]);
-    for (const text of ["@研发助手 请看", "@Bot_1 hi", "  @幕僚长\n做事"]) {
-      const parsed = parseWorkbenchMention(text)!;
+    for (const text of ["@研发助手 请看", "@Bot_1 hi", "  @幕僚长\n做事", "请 @研发助手，看看"]) {
+      const handle = ["研发助手", "Bot_1", "幕僚长"].find((name) => text.includes(`@${name}`))!;
+      const actor: ChatActor = { id: `o:${handle}`, kind: "agent", handle, displayName: handle };
       const at = text.indexOf("@");
-      expect(mentionRanges(text, [{ name: parsed.token }])[0]).toEqual({ start: at, end: at + parsed.token.length + 1 });
+      expect(mentionedAgents(text, [actor])).toHaveLength(1);
+      expect(mentionRanges(text, [{ name: handle }])[0]).toEqual({ start: at, end: at + handle.length + 1 });
     }
   });
 });
 
 describe("mention chips", () => {
-  test("a team offers its other openable members; a click appends @name and a space, focusing the box", async () => {
-    const o = await teamOpen();
-    expect(chips()).toEqual(["研发助手"]);
-    act(() => click(app.dom(), $("[data-mention]")!));
-    expect(o.textarea().value).toBe("@研发助手 ");
-    expect(app.dom().document.activeElement).toBe(o.textarea());
-    nativeInput(app, o.textarea(), "请看");
-    act(() => click(app.dom(), $("[data-mention]")!));
-    expect(o.textarea().value).toBe("请看 @研发助手 ");
-    expect(o.store.getState().drafts["agent:lead"]).toBe("请看 @研发助手 ");
-  });
-
-  test("a plain Agent offers every other own Agent; a room offers its Agent handles", async () => {
-    await openComposer(app, { agents: [directAgent("a", "甲"), directAgent("b", "乙"), directAgent("c", "丙")] });
-    expect(chips()).toEqual(["乙", "丙"]);
-  });
-
-  test("room chips are the Agent members' handles", async () => {
-    const o = await openComposer(app, { agents: [roomEntry("r1", "周会", 1)], open: "r1" });
-    expect(chips()).toEqual(["bot"]);
+  test("a room offers its Agent members' handles; a click appends @name and a space, focusing the box", async () => {
+    const o = await roomOpen("bot", "研发助手");
+    expect(chips()).toEqual(["bot", "研发助手"]);
     act(() => click(app.dom(), $("[data-mention]")!));
     expect(o.textarea().value).toBe("@bot ");
+    expect(app.dom().document.activeElement).toBe(o.textarea());
+    nativeInput(app, o.textarea(), "请看");
+    act(() => click(app.dom(), $$("[data-mention]")[1]!));
+    expect(o.textarea().value).toBe("请看 @研发助手 ");
+    expect(o.store.getState().drafts["r1"]).toBe("请看 @研发助手 ");
+  });
+
+  test("a one-to-one chat in conversation mode offers no chips", async () => {
+    await openComposer(app, { agents: [directAgent("a", "甲"), directAgent("b", "乙"), directAgent("c", "丙")] });
+    expect(chips()).toEqual([]);
+    expect($("[data-mention-chips]")).toBeNull();
+  });
+
+  test("a one-to-one chat in private-task mode offers no chips", async () => {
+    await openComposer(app, { agents: [{ ...directAgent("a", "甲"), taskMode: "private_task" }, directAgent("b", "乙")] });
+    expect(chips()).toEqual([]);
+  });
+
+  test("a team conversation offers no chips", async () => {
+    await openComposer(app, { agents: TEAM_AGENTS, teams: [teamEntry()], open: "lead", team: "t1" });
+    expect(chips()).toEqual([]);
   });
 });
 
 describe("the @ menu", () => {
-  test("typing @ opens it with the colleagues; typing narrows it; a click picks", async () => {
-    const o = await openComposer(app, { agents: [...TEAM_AGENTS.slice(0, 2), directAgent("q", "乙乙")], teams: [], open: "lead" });
+  test("typing @ in a room opens it with the Agents; typing narrows it; a click picks", async () => {
+    const o = await roomOpen("研发助手", "乙乙");
     nativeInput(app, o.textarea(), "你好 @");
-    expect($('[role="listbox"]')!.getAttribute("aria-label")).toBe("提及同事");
+    expect($('[role="listbox"]')!.getAttribute("aria-label")).toBe("提及 Agent");
     expect(options().map((option) => option.querySelector("span span")!.textContent)).toEqual(["研发助手", "乙乙"]);
     nativeInput(app, o.textarea(), "你好 @乙");
     expect(options().map((option) => option.querySelector("span span")!.textContent)).toEqual(["乙乙"]);
@@ -80,8 +91,7 @@ describe("the @ menu", () => {
   });
 
   test("arrows move and wrap, Enter and Tab pick without sending, Escape dismisses until the next edit", async () => {
-    const o = await teamOpen();
-    o.context.dispatch({ type: "draft/set", conversationId: "agent:lead", text: "" });
+    const o = await roomOpen("研发助手");
     nativeInput(app, o.textarea(), "@");
     expect(options()).toHaveLength(1);
     expect(keyDown(app, o.textarea(), { key: "ArrowDown" }).defaultPrevented).toBe(true);
@@ -100,7 +110,7 @@ describe("the @ menu", () => {
   });
 
   test("while an input method composes, Enter and the arrows are left to it", async () => {
-    const o = await teamOpen();
+    const o = await roomOpen("研发助手");
     nativeInput(app, o.textarea(), "@");
     keyDown(app, o.textarea(), { key: "Enter", keyCode: 229 });
     composition(app, o.textarea(), "compositionstart");
@@ -111,19 +121,25 @@ describe("the @ menu", () => {
     expect(o.posts()).toHaveLength(0);
   });
 
-  test("a direct Agent with no colleagues opens no menu", async () => {
-    const o = await openComposer(app, { agents: [directAgent("a", "甲")] });
+  test("a one-to-one chat opens no menu, whatever its task mode", async () => {
+    const o = await openComposer(app, { agents: [{ ...directAgent("a", "甲"), taskMode: "private_task" }, directAgent("b", "乙")] });
+    nativeInput(app, o.textarea(), "@");
+    expect($('[role="listbox"]')).toBeNull();
+  });
+
+  test("a team conversation opens no menu", async () => {
+    const o = await openComposer(app, { agents: TEAM_AGENTS, teams: [teamEntry()], open: "lead", team: "t1" });
     nativeInput(app, o.textarea(), "@");
     expect($('[role="listbox"]')).toBeNull();
   });
 });
 
 describe("mentions in rendered messages", () => {
-  const msg = (text: string): WorkbenchStoredMessage => ({ messageId: "m1", direction: "assistant", actorId: "lead", actorDisplayName: "幕僚长", text, messageType: "text", occurredAt: Date.now() });
+  const msg = (text: string): WorkbenchStoredMessage => ({ messageId: "m1", direction: "assistant", actorId: "o:研发助手", actorDisplayName: "研发助手", text, messageType: "text", occurredAt: Date.now() });
 
-  test("a colleague's name after an at-sign is marked as a text element; code, links and mid-word are not", async () => {
+  test("in a room an Agent's name after an at-sign is marked as a text element; code, links and mid-word are not", async () => {
     await openComposer(app, {
-      agents: TEAM_AGENTS, teams: [teamEntry()], open: "lead", team: "t1",
+      agents: [roomEntry("r1", "周会", 1, { members: roomMembers("研发助手") })], open: "r1",
       messages: [msg("@研发助手 请看 (@研发助手) `@研发助手` [@研发助手](https://x.y/) a@研发助手 <b>x</b>")],
     });
     const marked = $$("[data-transcript] .mention-highlight");
@@ -133,7 +149,7 @@ describe("mentions in rendered messages", () => {
     expect($("[data-transcript]")!.textContent).toContain("<b>x</b>");
   });
 
-  test("with no colleagues nothing is marked", async () => {
+  test("in a one-to-one chat nothing is marked", async () => {
     await openComposer(app, { agents: [directAgent("a", "甲")], messages: [msg("@甲 你好")] });
     expect($$(".mention-highlight")).toHaveLength(0);
   });

@@ -1401,6 +1401,7 @@ export async function startAdminConsole(options: {
             return user === null ? null : { userId: user.userId };
           },
           workbenchRoomInput: intake => workbenchRooms.inputFor(intake),
+          workbenchRoomCancelled: intake => workbenchRooms.chainsCancelled(intake),
           deriveWorkbenchLoopIntake: (anchor, messageId, text) => workbenchRooms.deriveLoopSource(anchor, messageId, text),
           resolveCapabilitySource: intake => intake.provider === "workbench"
             ? intake.conversationId.startsWith("roomtask:") ? workbenchRooms.resolveSource(intake) : resolveWorkbenchGroupSource(registry.accounts(), intake)

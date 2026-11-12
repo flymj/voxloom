@@ -92,10 +92,9 @@ describe("persistence of private-task output", () => {
     }
     abort.abort();
     expect(snapshot!.messages.map(m => m.text)).toContain("PRIVATE RESULT BODY");
-    // nothing reached the workspace transcript (memory and Dream read it), the peer path or the registry's inbox
+    // nothing reached the workspace transcript (memory and Dream read it) or the registry's inbox
     const installation = f.registry.findInstallation("workbench", f.connection.connectionId, f.conversationId)!;
     expect(f.workspaces.open(installation).listConversationMessages()).toEqual([]);
-    expect(f.events.some(e => e.type === "peer")).toBe(false);
   });
 
   test("a redelivered message is stored once", async () => {

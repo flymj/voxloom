@@ -8,6 +8,14 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+### Workbench rooms: Agents take turns in public (C6)
+
+- In a Workbench discussion room, an Agent's published reply that @mentions another Agent of the room now makes that Agent answer in the room, visible to everyone. Only the reply's own words count: quoted lines, code, the Agent's own name, people and a plain reply start nothing, and neither a dispatch child's result nor any private-task step is ever parsed. Names resolve with the room's handle rules against the current roster.
+- The relayed run is the same kind of run as a human @mention of that Agent, for the human whose message started the chain (they stay the initiator for authorization): same room share, same delegation, same capabilities, an `agent_call` roster of the room. If that human left the room or the Group, or the Agent was removed or its share changed, nothing is triggered and queued relayed runs stop. A cancel command by the requester for that Agent's task also ends the chain.
+- One chain guard with the Chat API relay's caps, now defined once in `src/chat/chain-limits.ts`: at most 12 runs per chain (the directly mentioned ones included), 3 per Agent, no self-mention, and a reply too large for a room message stops the chain. A cap or size stop leaves a visible notice in the room. A new human message starts a new chain; a human message does not reset the chain in progress. The relay is recorded in the rooms store (`CREATE TABLE IF NOT EXISTS`, no schema version change). Room Agents are told that @ means public turn-taking and `agent_call` means private work.
+- Mention chips and the `@` menu are offered only in rooms, the one place the server acts on a mention; one-to-one chats (both task modes) and team conversations no longer show them. The `peer` push event is gone from the event type (a client that meets an unknown event kind ignores it), old "【X 委派】" rows still render, `src/channels/workbench/team.ts` and the unused client mention helpers and locale keys are removed. Notices stored by the server carry no retry button.
+- A team coordinator of an unrestricted team is told it may call other Agents it can use when its members cannot do the work.
+
 ### Agent teams and agent_call limits are budgets, not walls
 
 - The administrator defaults for `agent_call` are now the hard ceilings: 12 child calls per task and depth 4 (were 6 and 2). The ceilings, the 12-task chain cap, the cycle check, the wait caps and the rule that the effective limit is the minimum of ceiling, administrator setting and team policy are unchanged. A value already stored in `settings.json` (`agentCallLimits`) keeps winning; only the fallback for an unset setting changed.

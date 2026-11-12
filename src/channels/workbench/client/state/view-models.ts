@@ -42,8 +42,11 @@ export interface ApprovalRowModel {
 export interface MessageRowModel {
   kind: "message";
   key: string;
-  /** own: sent by this account; peer: another Agent's message in a 1:1 conversation; other: everything else. */
-  variant: "own" | "peer" | "other";
+  /**
+   * own: sent by this account; forwarded: a row another Agent authored in a 1:1 thread, which only stored transcripts hold
+   * (an inbound "【X 委派】brief" row whose actor is the forwarding Agent, or that Agent's copied-back answer); other: everything else.
+   */
+  variant: "own" | "forwarded" | "other";
   message: WorkbenchStoredMessage;
   name: string;
   actorId: string;
@@ -170,14 +173,14 @@ export function transcriptRows(conversation: ConversationState, context: RowCont
     }
     const actorId = message.actorId || "";
     const own = isOwn(message, user);
-    const peer = !agent.isRoom && !own && Boolean(actorId) && actorId !== agent.agentId;
-    if (own || peer) {
-      const name = peer
+    const forwarded = !agent.isRoom && !own && Boolean(actorId) && actorId !== agent.agentId;
+    if (own || forwarded) {
+      const name = forwarded
         ? message.direction === "inbound"
           ? t("wb.conv.delegated", { name: message.actorDisplayName || t("wb.conv.colleague") })
           : message.actorDisplayName || agent.displayName
         : "";
-      add({ kind: "message", key: id, variant: own ? "own" : "peer", message, name, actorId, at, merged: false, joinBelow: false, showSender: peer, isAgent: false });
+      add({ kind: "message", key: id, variant: own ? "own" : "forwarded", message, name, actorId, at, merged: false, joinBelow: false, showSender: forwarded, isAgent: false });
       prev = null;
       continue;
     }

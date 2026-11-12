@@ -22,7 +22,7 @@ function MessageRowView({ row }: { row: MessageRowModel }) {
   );
   return (
     <article data-row="message" data-variant={row.variant} className={cn("group flex w-full flex-col", own ? "animate-msg-in items-end" : "items-start", row.merged && SIMPLE_STACKED)}>
-      {row.variant === "peer" && <p data-peer-label="" className="mb-1 px-0.5 text-[12px] font-medium text-ink-secondary">{row.name}</p>}
+      {row.variant === "forwarded" && <p data-forwarded-label="" className="mb-1 px-0.5 text-[12px] font-medium text-ink-secondary">{row.name}</p>}
       {row.variant === "other" && row.showSender && <SenderLine actorId={row.actorId} name={row.name} isAgent={row.isAgent} at={row.at} />}
       <div className={cn("flex w-full items-center gap-1.5", own ? "justify-end" : "justify-start")}>
         {own && <MessageActions text={message.text} />}

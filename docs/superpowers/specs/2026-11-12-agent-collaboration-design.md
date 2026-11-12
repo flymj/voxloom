@@ -272,3 +272,20 @@ Decisions:
    stays for work the lead folds into its own answer.
 4. Mention chips and the `@` menu are offered only where the server acts on
    a mention: rooms.
+
+## 14. Implementation status
+
+| Slice | State |
+|---|---|
+| C1 peer card | done, b67bab00 |
+| C2 track record | done, 32e3f854 |
+| C3a leading from shared Agents and rooms | done, eaa0179b |
+| C4 detached dispatch | done, e91f3fd6 |
+| C3b conversation mode as a plain chat (decision 1) | done, 46e4eb21; follow-through (event union, client leftovers, `team.ts`, chips and `@` menu only in rooms, decision 4) finished with C6 |
+| Limit defaults and unrestricted new teams | done, 3be7e65c |
+| C6 Workbench room public turn-taking (decision 3) | implemented, uncommitted at the time of writing: relay in `rooms.ts`, caps in `src/chat/chain-limits.ts` shared with the Chat API relay, initiator is the human who started the chain |
+| C5 cards in rail/room/`@` menu, room default addressee | not started |
+
+Defaults are budgets, not walls: the admin agentCallLimits default to the hard ceilings (12 child calls per task, depth 4), a stored admin value still wins, and the effective limit remains the minimum of ceiling, admin setting and team policy.
+
+A newly created team is unrestricted (restrictCalls=false, allowMemberToMember=true): the coordinator prefers its members but may call any Agent it can use, the owner can restrict it explicitly, and stored teams and the frozen team snapshots of running tasks keep the policy they were saved with.

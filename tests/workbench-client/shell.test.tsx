@@ -78,10 +78,10 @@ describe("stage", () => {
   test("with several Agents nothing is open at first", async () => {
     await mountSession();
     expect($("main h1")!.textContent).toBe("选择一个 Agent");
-    expect($("main")!.textContent).toContain("从左侧选择一个 Agent，开始对话。同事之间可以 @转交。通过管理控制台管理模型、Agents、渠道与知识库。");
+    expect($("main")!.textContent).toContain("从左侧选择一个 Agent，开始对话。通过管理控制台管理模型、Agents、渠道与知识库。");
   });
 
-  test("room, team and mate wording", async () => {
+  test("room and team wording", async () => {
     const { context } = await mountSession(sessionOf([...TEAM_AGENTS, roomEntry("room:r", "周会", null)], { teams: [teamEntry()] }));
     const { openAgent } = await import("../../src/channels/workbench/client/state/actions.ts");
     await act(async () => { await openAgent(context, "room:r", null); });
@@ -89,7 +89,8 @@ describe("stage", () => {
     expect($("main")!.textContent).toContain("与群成员一起讨论，@Agent 时由它回复。");
     await act(async () => { await openAgent(context, "lead", "t1"); });
     expect($("main h1")!.textContent).toBe("团队 · 产品组");
-    expect($("main")!.textContent).toContain("给 幕僚长 发消息，或点输入框上方的 @同事 把任务转交。");
+    expect($("main")!.textContent).toContain("给 幕僚长 发一条消息。");
+    expect($("main")!.textContent).not.toContain("转交");
     expect($("main header svg")).not.toBeNull();
   });
 });

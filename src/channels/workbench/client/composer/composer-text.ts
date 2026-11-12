@@ -7,9 +7,9 @@ export function withMention(text: string, name: string): string {
   return `${text}${prefix}@${name} `;
 }
 
-export function composerPlaceholder(agent: SessionAgent | null, team: WorkbenchSessionTeam | null, hasMates: boolean): string {
+export function composerPlaceholder(agent: SessionAgent | null, team: WorkbenchSessionTeam | null): string {
   if (!agent) return t("wb.composer.placeholderNone");
   if (agent.isRoom) return t("wb.composer.placeholderRoom", { name: agent.displayName });
   const target = team ? t("wb.composer.targetTeam", { name: team.name }) : agent.displayName;
-  return t(hasMates ? "wb.composer.placeholderMates" : "wb.composer.placeholderPlain", { target });
+  return t("wb.composer.placeholderPlain", { target });
 }

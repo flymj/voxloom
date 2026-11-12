@@ -212,19 +212,14 @@ describe("drafts and states", () => {
     expect(o.sendButton().disabled).toBe(false);
   });
 
-  test("placeholder of an Agent with no colleagues", async () => {
-    const o = await openComposer(app, { agents: [directAgent("a", "甲")] });
-    expect(o.textarea().placeholder).toBe("给 甲 发消息");
-  });
-
-  test("placeholder of an Agent with colleagues", async () => {
+  test("placeholder of an Agent does not depend on how many other Agents exist", async () => {
     const o = await openComposer(app, { agents: [directAgent("a", "甲"), directAgent("b", "乙")] });
-    expect(o.textarea().placeholder).toBe("给 甲 发消息，或 @同事 转交");
+    expect(o.textarea().placeholder).toBe("给 甲 发消息");
   });
 
   test("placeholder of a team", async () => {
     const o = await openComposer(app, { agents: TEAM_AGENTS, teams: [teamEntry()], open: "lead", team: "t1" });
-    expect(o.textarea().placeholder).toBe("给 团队 产品组 发消息，或 @同事 转交");
+    expect(o.textarea().placeholder).toBe("给 团队 产品组 发消息");
   });
 
   test("placeholder of a room", async () => {
@@ -232,7 +227,7 @@ describe("drafts and states", () => {
     expect(o.textarea().placeholder).toBe("在 周会 讨论，@Agent 请它回复");
   });
 
-  test("a shared Agent offers no colleagues", async () => {
+  test("a shared Agent offers no mentions", async () => {
     const shared = directAgent("s", "共享甲", null, { shared: true, ownerDisplayName: "产研组", groupId: "g" });
     const o = await openComposer(app, { agents: [shared, directAgent("b", "乙")], open: "s" });
     expect(o.textarea().placeholder).toBe("给 共享甲 发消息");

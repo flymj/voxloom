@@ -335,6 +335,7 @@ export class WorkbenchAdapter implements ChannelAdapter {
         try { this.#requireConversation(connectionId, conversationId); return this.#connections.has(connectionId); } catch { return false; }
       },
       onOutput: (conversationId) => { this.#busy.delete(conversationId); },
+      onRoomReply: (reply) => this.#rooms?.relayReply(reply.connectionId, reply.conversationId, reply.messageId, reply.text),
       hasConnection: (connectionId) => this.#connections.has(connectionId),
     });
     return this.#privateTasks;

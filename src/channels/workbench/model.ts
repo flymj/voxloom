@@ -122,14 +122,6 @@ export type WorkbenchPushEvent =
     conversationId: string;
     card: WorkbenchApprovalCard;
   }
-  // No longer emitted; kept so clients built against the event type still compile.
-  | {
-    type: "peer";
-    conversationId: string;
-    agentId: string;
-    displayName: string;
-    text: string;
-  }
   | {
     type: "finalized";
     conversationId: string;

@@ -7,7 +7,7 @@ import { WORKBENCH_APP_CSS } from "../../src/channels/workbench/client/generated
 import { forbiddenOnAncestor, parseCss } from "../helpers/workbench-client-css.ts";
 import { useClientDom, type HElement } from "../helpers/workbench-client-app.tsx";
 import { nativeInput, openComposer } from "../helpers/workbench-client-composer.tsx";
-import { directAgent, teamEntry, TEAM_AGENTS } from "../helpers/workbench-client-fixtures.ts";
+import { directAgent, roomEntry, teamEntry, TEAM_AGENTS } from "../helpers/workbench-client-fixtures.ts";
 
 const app = useClientDom();
 const $ = (selector: string) => app.dom().document.querySelector(selector) as HElement | null;
@@ -53,7 +53,7 @@ describe("the IME anchor and its ancestors", () => {
   });
 
   test("no class on the way up to <html> applies a transform, filter, will-change or containment, with the menu open too", async () => {
-    const o = await openComposer(app, { agents: TEAM_AGENTS, teams: [teamEntry()], open: "lead", team: "t1" });
+    const o = await openComposer(app, { agents: [roomEntry("r1", "周会", 1)], open: "r1" });
     nativeInput(app, o.textarea(), "@");
     expect($('[role="listbox"]')).not.toBeNull();
     const chain = ancestors(o.textarea());
