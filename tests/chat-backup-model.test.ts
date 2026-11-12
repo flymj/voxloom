@@ -82,6 +82,15 @@ test("a successful question stays on primary and backup failure never switches a
   }
   finally { await failed.close(); }
 });
+test.each(["很抱歉，我无法回答您的问题", "TODO", "正在查询资料，请稍候。"])("a normal stop with no deliverable %j continues on the configured backup", async content => {
+  const f = chatFixture({ content, stop_reason: "stop" });
+  try {
+    expect((await f.host.run(f.input)).resultText).toBe("完整回答");
+    expect(f.calls).toEqual(["primary", "backup"]);
+    expect((await f.host.run(f.input)).resultText).toBe("完整回答");
+    expect(f.calls).toHaveLength(2);
+  } finally { await f.close(); }
+});
 
 test.each(["authentication_error", "invalid_api_key", "insufficient_quota", "provider_unavailable"])("another provider can recover primary %s", async code => {
   const f = chatFixture({ errorCode: code });
