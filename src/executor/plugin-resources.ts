@@ -117,7 +117,9 @@ export async function preparePluginResources(input: {root:string;preparationId:s
   if(!existsSync(destination)) {
     const staging=mkdtempSync(join(root,".prepare-"));
     try {
-      for(const [path,bytes] of files) { const full=join(staging,path);mkdirSync(dirname(full),{recursive:true,mode:0o700});writeFileSync(full,bytes,{flag:"wx",mode:0o444}); }
+      // writeFileSync modes pass through the process umask (the executor unit uses 0077), so pin the
+      // exact modes verifyTree expects instead of relying on the requested creation mode.
+      for(const [path,bytes] of files) { const full=join(staging,path);mkdirSync(dirname(full),{recursive:true,mode:0o700});writeFileSync(full,bytes,{flag:"wx",mode:0o444});chmodSync(full,0o444); }
       // Empty selections still expose one usable discovery container.
       for(const path of emptyDirectories) mkdirSync(join(staging,path),{recursive:true,mode:0o700});
       const freeze=(dir:string):void=>{for(const e of readdirSync(dir,{withFileTypes:true})) if(e.isDirectory()) freeze(join(dir,e.name));chmodSync(dir,0o555);};freeze(staging);
