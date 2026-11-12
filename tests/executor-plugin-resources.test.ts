@@ -48,6 +48,25 @@ test("verified packages yield qualified wrappers retaining original nested bytes
   expect((await prep(root,packages)).projectionRoot).toBe(result.projectionRoot);
 });
 
+test("preparation pins exact file modes under a restrictive process umask", async () => {
+  const root = temp(); const packages = await Promise.all(["a1","fourth"].map(id => transfer(root,id)));
+  const previous = process.umask(0o077);
+  try {
+    const result = await prep(root,packages);
+    const walk = (dir: string): void => {
+      for (const entry of readdirSync(dir,{withFileTypes:true})) {
+        const full = join(dir,entry.name);
+        if (entry.isDirectory()) { expect(statSync(full).mode & 0o777).toBe(0o555); walk(full); }
+        else expect(statSync(full).mode & 0o777).toBe(0o444);
+      }
+    };
+    walk(result.projectionRoot);
+    for (const pkg of result.packages) walk(pkg.root);
+    // Reusing the published tree must pass verification again under the same umask.
+    expect((await prep(root,packages)).projectionRoot).toBe(result.projectionRoot);
+  } finally { process.umask(previous); }
+});
+
 test("canonical digest uses fixed fields, declaration metadata and sorted inventories", () => {
   const declaration = {skills:[{id:"fourth:usage",description:"Guide",entry:"SKILL.md",resources:[]}],scripts:[]};
   const files = [{path:"SKILL.md",sha256:"a".repeat(64)}];
