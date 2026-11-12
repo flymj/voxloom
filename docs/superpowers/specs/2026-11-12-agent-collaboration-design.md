@@ -233,3 +233,42 @@ Automatic content-based routing of messages to Agents, cross-robot
 coordination in DingTalk groups, reputation scores or rankings beyond the
 plain aggregate, model-written cards saved without the owner's review,
 changes to the task connector's fixed Agent per instance.
+
+## 13. Decisions after the conversation-mode investigation (2026-11-12)
+
+Findings from the code: a conversation-mode run is not a personal task (no
+initiator account, no request row, no capability binding), so `agent_call`
+cannot be bound to it without re-implementing private-task mode; an
+operator-token session has no account at all. The legacy hand-off applies to
+every Workbench message in conversation mode (account users too), runs one
+extra hidden router-model call per message whenever another Agent exists,
+writes no call record, and builds on a second mention parser. The composer
+advertises "@同事 转交" in private-task mode as well, where the server never
+parses it.
+
+Decisions:
+
+1. **Workbench 1:1 conversation mode becomes a plain chat.** The legacy
+   hand-off (explicit `@name`, the router-model run, answer copy-back, the
+   `peer` push event) is removed. Collaboration lives in private-task mode,
+   which is the default for signed-in accounts and has `agent_call`, teams and
+   the peer card. This supersedes the "conversation mode" row of §7. An
+   operator-token session, which has no account, talks to each Agent directly
+   from the rail; no option could give it recorded, bounded dispatch.
+   Persisted "【X 委派】" rows in old transcripts keep rendering.
+2. **The Chat API room relay stays.** In a group room an Agent's published
+   reply that @mentions another Agent makes that Agent answer publicly, with
+   the existing chain caps (12 runs per chain, 3 per Agent, context bound).
+   That is conversation between Agents in front of the room, not dispatch:
+   nothing is delegated, no result is returned to a caller, and the runs are
+   tool-free. Principle 1 is therefore read as "one *dispatch* core":
+   `agent_call` is the only way to hand work to another Agent and get the
+   result back; public turn-taking by mention is a separate, bounded,
+   visible mechanism. This supersedes the "Chat API room" row of §7.
+3. **Workbench rooms get the same public turn-taking** (slice C6, after C5):
+   an Agent's room reply that @mentions another room Agent makes that Agent
+   answer in the room, under one shared chain guard with the same caps, so
+   people can watch Agents talk to each other. Private dispatch from C3a
+   stays for work the lead folds into its own answer.
+4. Mention chips and the `@` menu are offered only where the server acts on
+   a mention: rooms.
