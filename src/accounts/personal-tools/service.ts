@@ -2546,9 +2546,16 @@ export class PersonalToolsService implements PersonalHttpService {
   #partialFinalBody(taskId: string, status: string): string | null {
     if (status !== "failed") return null;
     const terminal = this.#runEventLog.terminal(taskId)?.event;
-    if (terminal?.kind !== "terminal" || terminal.code !== "failed" || terminal.resultOutputId === undefined ||
-      !PARTIAL_FINAL_REASONS.has(terminal.reasonCode ?? "")) return null;
+    if (terminal?.kind !== "terminal" || terminal.code !== "failed" || terminal.resultOutputId === undefined) return null;
+    // A model-side failure keeps the text the run had already produced; its reason rides on the same terminal.
+    if (!PARTIAL_FINAL_REASONS.has(terminal.reasonCode ?? "") && terminal.modelFailureLine === undefined) return null;
     return this.#runEventLog.finalBody(taskId);
+  }
+
+  /** The text a run already produced when a model-side failure ended it, so the person keeps the work that exists. */
+  #salvagedFinalBody(tracked: Tracked): string | null {
+    if (tracked.modelFailures.line() === null) return null;
+    try { return this.#runEventLog.recoverableBody(tracked.requestId); } catch { return null; }
   }
 
   /** New group-shared sessions must not inherit a member's earlier private transcript. */
@@ -4052,7 +4059,9 @@ export class PersonalToolsService implements PersonalHttpService {
     const sink = tracked.sink ?? this.taskEventSink(tracked.requestId, principalAccountId(tracked.authority));
     try {
       // The authoritative completed result can rebuild the final snapshot even when interim batches were lost.
-      const text = final === "completed" || (final === "failed" && PARTIAL_FINAL_REASONS.has(reason)) ? tracked.finalBody : null;
+      // A model-side failure still publishes what the run had produced: the failure reason is the terminal's own line.
+      const salvaged = final === "failed" ? this.#salvagedFinalBody(tracked) : null;
+      const text = final === "completed" || (final === "failed" && PARTIAL_FINAL_REASONS.has(reason)) ? tracked.finalBody ?? salvaged : salvaged;
       await sink?.writeFinal(tracked.streamLost && text === null ? "stream_lost" : final, { taskStatus: final, text, ...(final === "completed" ? {} : { reasonCode: /^[a-z][a-z0-9_]{0,63}$/.test(reason) ? reason : "unexpected_error" }), ...(final === "failed" ? { modelFailureLine: tracked.modelFailures.line() } : {}) });
     } catch { this.#lostEvents(tracked); }
     tracked.final = final;

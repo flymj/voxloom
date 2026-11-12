@@ -134,6 +134,29 @@ export class RunEventLog {
     return visible.size === 0 ? null : [...visible.values()].join("\n");
   }
 
+  /**
+   * What the run had already produced when it stopped without a final answer: the live draft of the model turn that
+   * was streaming, or the answers it committed before. Progress notes and discarded drafts never count. A run that
+   * dies on a model-side failure keeps this text, so the person still gets the work that exists plus the reason.
+   */
+  recoverableBody(taskId: string): string | null {
+    const jsonl = this.jsonlPath(taskId);
+    if (jsonl === null) return null;
+    const parts = new Map<string, string>();
+    for (const logged of this.readEvents(jsonl)) {
+      const event = logged.event;
+      if (event.kind === "body.start") { parts.delete(event.outputId); continue; }
+      if (event.kind === "body.delta") { parts.set(event.outputId, `${parts.get(event.outputId) ?? ""}${event.delta}`); continue; }
+      if (event.kind === "body.reset") { parts.delete(event.outputId); continue; }
+      if (event.kind !== "body.commit") continue;
+      if (event.purpose === "progress") { parts.delete(event.outputId); continue; }
+      if (event.text.trim() === "") { parts.delete(event.outputId); continue; }
+      parts.set(event.outputId, event.text);
+    }
+    const texts = [...parts.values()].filter(text => text.trim() !== "");
+    return texts.length === 0 ? null : texts.join("\n");
+  }
+
   terminal(taskId: string): LoggedEvent | null {
     const jsonl = this.jsonlPath(taskId);
     if (jsonl === null) return null;
