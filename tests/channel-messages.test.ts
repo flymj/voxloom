@@ -41,6 +41,14 @@ test("every reason has a specific sentence with the code, the short id and the t
   expect(unknown).toContain("继续");
 });
 
+test("model refusal explains the missing answer without claiming backup or completion", () => {
+  const text = failureText("model_refusal", "abcd1234");
+  expect(text).toContain("模型拒绝回答，未生成有效答案");
+  expect(text).toContain("备用模型配置");
+  expect(text).toContain("（model_refusal）");
+  expect(text).not.toContain("已切换");
+});
+
 test("rejections are fixed texts and an unknown code still shows the code", () => {
   for (const code of ["sender_not_allowed", "agent_unavailable", "agent_changed", "input_invalid", "rehearsal_mode", "service_unavailable"]) {
     expect(rejectionText(code)).not.toContain("undefined");

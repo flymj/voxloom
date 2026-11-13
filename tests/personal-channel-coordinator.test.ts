@@ -238,7 +238,7 @@ test("a failing run queues one failure delivery with the reason code and the res
   const out = f.deliveries(id).filter((d) => d.kind === "failure");
   expect(out).toHaveLength(1);
   const text = f.bodyOf(id, "failure");
-  expect(text).toContain("runtime_failed");
+  expect(text).toContain("provider_stream_failed");
   expect(text).toContain("继续");
   expect(text).not.toContain("upstream broke");
 }, 60_000);
@@ -252,7 +252,7 @@ test("a failing run whose model connection died appends one reason line to the f
   const c = fresh(f.ports({ tasks }));
   await f.pump(c, () => f.deliveries(id).some((d) => d.kind === "failure"));
   const text = f.bodyOf(id, "failure");
-  expect(text).toContain("任务执行失败。");
+  expect(text).toContain("模型连接中断，任务未完成。");
   expect(text).toContain("\n模型流中断：本地代理 ECONNRESET @12.0s，0 token（已重试 2 次）");
 }, 60_000);
 

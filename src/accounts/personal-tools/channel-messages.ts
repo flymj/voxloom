@@ -65,6 +65,8 @@ const REASONS: Record<string, Reason> = {
   machine_target_unknown: { sentence: "机器 ID 不存在，需要重新读取可用机器列表。", resumable: true },
   machine_timed_out: { sentence: "远端机器操作超时，执行结果尚未确认。", resumable: true },
   runtime_failed: { sentence: "任务执行失败。", resumable: true },
+  model_refusal: { sentence: "模型拒绝回答，未生成有效答案。请检查备用模型配置后重试。", resumable: true },
+  provider_stream_failed: { sentence: "模型连接中断，任务未完成。", resumable: true },
   runtime_partial: { sentence: "任务只完成了一部分就结束了。", resumable: true },
   runtime_cancelled: { sentence: "任务被中止了。", resumable: true },
   executor_disconnected: { sentence: "执行服务中途断开，任务被中断。", resumable: true },

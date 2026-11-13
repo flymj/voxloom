@@ -37,7 +37,7 @@ const answer: llmGateway.ModelStreamEvent[] = [
 ];
 const schemaName = (schema: unknown): string => { const s = schema as { function?: { name?: string }; name?: string }; return String(s.function?.name ?? s.name ?? ""); };
 
-async function fixture(options: { call?: { actionId: string; arguments: Record<string, unknown> } | null; connect?: PersonalProvider[]; noRuntimeCancel?: boolean; settlement?: { status: "partial" | "failed" | "cancelled"; reason: string; text: string } } = {}) {
+async function fixture(options: { call?: { actionId: string; arguments: Record<string, unknown> } | null; connect?: PersonalProvider[]; noRuntimeCancel?: boolean; settlement?: { status: "partial" | "failed" | "cancelled"; reason: string; text: string; reasonField?: "code" } } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "personal-service-runtime-")));
   cleanups.push(() => removeBuiltinFixture(root));
   const paths = resolvePaths(root);
@@ -69,7 +69,7 @@ async function fixture(options: { call?: { actionId: string; arguments: Record<s
     execution: { paths, inProcessForTests: { runtime: async () => options.settlement ? {
       run: async (input: { correlationId: string }, opts: { onEvent?: (event: Record<string, unknown>) => void }) => {
         const value = options.settlement!;
-        opts.onEvent?.({ type: `run.${value.status}`, sequence: 1, occurred_at: Date.now() / 1000, data: { reason: value.reason, final_answer: value.text } });
+        opts.onEvent?.({ type: `run.${value.status}`, sequence: 1, occurred_at: Date.now() / 1000, data: { [value.reasonField ?? "reason"]: value.reason, final_answer: value.text } });
         return { correlationId: input.correlationId, runtimeSessionId: "settled-session", runtimeRunId: "settled-run", status: value.status === "cancelled" ? "failed" as const : value.status, resultText: value.text, errorText: "" };
       }, runStatus: async () => options.settlement!.status, cancelCodingTask: async () => {},
     } : options.noRuntimeCancel ? { run: (...a: Parameters<RuntimeHost["run"]>) => host!.run(...a), runStatus: (id: string) => host!.runStatus(id), cancelCodingTask: async () => {} } : host! }, driver, loadAgent: (_paths, ref) => registry.getAgent(ref.agentId) },
@@ -427,6 +427,14 @@ for (const reason of ["no_effective_progress", "run_work_budget_exhausted", "for
     expect((await restarted.task(A, id)).result).toBeNull();
   });
 }
+test("Runtime run.failed code survives in the durable channel outcome", async () => {
+  const f = await fixture({ call: null, settlement: { status: "failed", reason: "model_refusal", reasonField: "code", text: "" } });
+  const created = await f.service.createTask(A, f.input());
+  const id = created.request.requestId;
+  await f.until(id, view => view.status === "failed");
+  expect(await f.service.channelTaskOutcome(A, id)).toMatchObject({ status: "failed", reason: "model_refusal", resultText: null });
+});
+
 for (const status of ["failed", "cancelled", "partial"] as const) {
   test(`unapproved ${status} final body is never published`, async () => {
     const f = await fixture({ call: null, settlement: { status, reason: status === "partial" ? "completion_gate_rejected" : "no_effective_progress", text: "UNAPPROVED BODY" } });
