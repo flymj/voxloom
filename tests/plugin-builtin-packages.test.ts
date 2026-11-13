@@ -12,9 +12,10 @@ test('a1 and github work without dws configuration and builtin bootstrap preserv
     try {
         builtins.bootstrapBuiltinPlugins(store, {});
         const registry = new PluginRegistry(store.plugins());
+        const shippedVersions: Record<string, string> = { a1: '0.2.1', github: '0.2.0', dws: '0.2.1', gerrit: '0.2.0', gitlab: '0.2.0' };
         for (const id of ['a1', 'github', 'dws', 'gerrit', 'gitlab']) {
             const captured = registry.capture(id);
-            expect(captured?.selection.ref.version).toBe('0.2.0');
+            expect(captured?.selection.ref.version).toBe(shippedVersions[id]);
             expect(captured?.commandsReady).toBe(false);
             const pkg = await registry.resolve(captured!.selection.ref);
             expect(pkg.definition.skills.map(s => s.name)).toContain('usage');
@@ -32,7 +33,7 @@ test('a1 and github work without dws configuration and builtin bootstrap preserv
         store.close();
     }
 });
-import { writeFileSync, mkdirSync } from 'node:fs';
+import { writeFileSync, mkdirSync, chmodSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { installBuiltinFixture, removeBuiltinFixture } from './helpers/plugin-builtins.ts';
 import { PluginReferences } from '../src/plugins/references.ts';
@@ -52,7 +53,7 @@ test('history-suppressed bootstrap restores hidden cleanup resources even with n
         builtins.bootstrapBuiltinPlugins(store, {});
         expect(registry.capture('dws')).toBe(null);
         const capture = store.bindingPluginResources(user, 'dws', candidate.generation)!;
-        expect(capture.selection.ref.version).toBe('0.2.0');
+        expect(capture.selection.ref.version).toBe('0.2.1');
         expect(capture.selection.dependencyBindingRef).toBe(null);
         expect(capture.commandsReady).toBe(false);
         expect(await new PluginReferences(store.plugins()).collectUnreferencedPluginPackages()).toEqual([]);
@@ -83,12 +84,13 @@ test('supplement import requires an explicit new version and verified source dig
     mkdirSync(join(bundle, 'a1'), { recursive: true });
     writeFileSync(join(bundle, 'a1', 'SKILL.md'), '# Synthetic pinned A1 usage\n');
     try {
+        // The embedded builtin a1 ships at 0.2.1, so only an explicitly newer version may be imported.
         const digest = supplements.supplementalSourceDigest(bundle, ['a1']);
-        await expect(supplements.buildSupplementalBuiltinPackage({ pluginId: 'a1', version: '0.2.0', bundleRoot: bundle, expectedDigest: digest, outputRoot: join(root, 'out') })).rejects.toThrow();
-        await expect(supplements.buildSupplementalBuiltinPackage({ pluginId: 'a1', version: '0.2.1', bundleRoot: bundle, expectedDigest: '0'.repeat(64), outputRoot: join(root, 'out') })).rejects.toThrow();
-        const pkg = await supplements.buildSupplementalBuiltinPackage({ pluginId: 'a1', version: '0.2.1', bundleRoot: bundle, expectedDigest: digest, outputRoot: join(root, 'out') });
+        await expect(supplements.buildSupplementalBuiltinPackage({ pluginId: 'a1', version: '0.2.1', bundleRoot: bundle, expectedDigest: digest, outputRoot: join(root, 'out') })).rejects.toThrow();
+        await expect(supplements.buildSupplementalBuiltinPackage({ pluginId: 'a1', version: '0.2.2', bundleRoot: bundle, expectedDigest: '0'.repeat(64), outputRoot: join(root, 'out') })).rejects.toThrow();
+        const pkg = await supplements.buildSupplementalBuiltinPackage({ pluginId: 'a1', version: '0.2.2', bundleRoot: bundle, expectedDigest: digest, outputRoot: join(root, 'out') });
         expect(pkg.definition.skills.map(s => s.name)).toEqual(['usage', 'a1']);
-        expect(pkg.ref.version).toBe('0.2.1');
+        expect(pkg.ref.version).toBe('0.2.2');
     }
     finally {
         removeBuiltinFixture(root);
@@ -150,4 +152,28 @@ test('every builtin package yields a transferable plugin resource set', async ()
     expect(packages.map(pkg => pkg.ref.pluginId).sort()).toEqual(['a1', 'dws', 'gerrit', 'github', 'gitlab']);
     for (const pkg of packages) expect((await buildPluginResourceTransfers([pkg])).map(transfer => transfer.ref.pluginId)).toEqual([pkg.ref.pluginId]);
     expect((await buildPluginResourceTransfers(packages)).map(transfer => transfer.ref.pluginId)).toEqual(packages.map(pkg => pkg.ref.pluginId));
+});
+test('builtin bootstrap exposes the manifest CLI build pin only where the manifest declares one', async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'plugin-version-pin-')));
+    const store = PersonalControlStore.open(root, { isUserEnabled: () => true });
+    const binary = join(root, 'cli');
+    const script = '#!/bin/sh\necho "a1 version 0.2.72 (2026-09-22)"\n';
+    writeFileSync(binary, script);
+    chmodSync(binary, 0o755);
+    try {
+        const results = builtins.bootstrapBuiltinPlugins(store, { VOXLOOM_A1_BINARY: binary, VOXLOOM_A1_SHA256: createHash('sha256').update(script).digest('hex') });
+        const byId = new Map(results.map(result => [result.pluginId, result]));
+        expect(byId.get('a1')!.cliProbe).toEqual({ pluginId: 'a1', path: binary, sha256: createHash('sha256').update(script).digest('hex'), expectedVersions: ['0.2.72'] });
+        // dws pins builds but has no configured binary here; github has neither.
+        expect(byId.get('dws')!.cliProbe).toBe(null);
+        expect(byId.get('github')!.cliProbe).toBe(null);
+        const pinned = builtins.stageBuiltinPlugins(store.plugins().platformRoot)
+            .filter(pkg => builtins.cliVersionPin(pkg).length > 0)
+            .map(pkg => `${pkg.ref.pluginId}@${pkg.ref.version}`);
+        expect(pinned).toEqual(['a1@0.2.1', 'dws@0.2.1']);
+    }
+    finally {
+        store.close();
+        removeBuiltinFixture(root);
+    }
 });

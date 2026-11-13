@@ -1,6 +1,6 @@
 {
   "id": "dws",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "hostApiVersion": 1,
   "display": {
     "name": "DingTalk DWS",
@@ -45,7 +45,11 @@
       "id": "cli",
       "source": "deployment",
       "executable": true,
-      "verification": "sha256"
+      "verification": "sha256",
+      "versions": [
+        "1.0.62",
+        "1.0.67"
+      ]
     }
   ],
   "credentialFormat": "dws-v1"

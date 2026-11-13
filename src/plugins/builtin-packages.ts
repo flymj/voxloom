@@ -6,6 +6,7 @@ import { PluginRegistry } from './registry.ts';
 import type { PersonalControlStore } from '../accounts/personal-tools/control-store.ts';
 import { verifyFixedFile, type DwsBinaryResult } from '../accounts/personal-tools/dws-binary.ts';
 import { createDependencyBinding, verifyDeploymentDependencies } from './dependencies.ts';
+import type { DeploymentCliVersionProbe } from './deployment-version-probe.ts';
 import type { PluginPackageRef, StoredPluginPackage } from './model.ts';
 export function stageBuiltinPlugins(platformRoot: string): StoredPluginPackage[] { return assets.map(asset => stageEmbeddedPluginPackageSync(asset, join(platformRoot, 'plugins', 'packages'))); }
 export async function materializeBuiltinPlugins(platformRoot: string): Promise<PluginPackageRef[]> { return stageBuiltinPlugins(platformRoot).map(pkg => pkg.ref); }
@@ -13,6 +14,13 @@ export interface BuiltinBootstrapResult {
     pluginId: string;
     state: 'introduced' | 'suppressed';
     reason: string | null;
+    /** Null unless the manifest pins CLI builds and the operator-provided binary verified. The startup probe is its only consumer. */
+    cliProbe: DeploymentCliVersionProbe | null;
+}
+/** The builtin bootstrap binds exactly one deployment slot named `cli`; its pin is the release's CLI build contract. */
+export function cliVersionPin(pkg: StoredPluginPackage): string[] {
+    const slot = pkg.definition.dependencies.find(dependency => dependency.source === 'deployment' && dependency.id === 'cli');
+    return slot?.source === 'deployment' ? slot.versions ?? [] : [];
 }
 /** All package bytes are materialized before the one shared transaction and before lifecycle construction.
  * Pins are copied only on first introduction. Later environment drift is reported, never selected. */
@@ -21,22 +29,24 @@ export function bootstrapBuiltinPlugins(store: PersonalControlStore, env: Readon
     const mappings = new Map<string, {
         bindings?: unknown;
         reason: string | null;
+        cliProbe: DeploymentCliVersionProbe | null;
     }>();
     for (const pkg of packages) {
         const prefix = ({ a1: 'A1', github: 'GH', dws: 'DWS', gerrit: 'GERRIT', gitlab: 'GITLAB' } as Record<string, string>)[pkg.ref.pluginId]!;
         const previous = verified[pkg.ref.pluginId];
         const result = previous?.ok ? verifyFixedFile({ path: previous.path, sha256: previous.sha256, executable: true, canonical: true }) : verifyFixedFile({ path: env[`VOXLOOM_${prefix}_BINARY`], sha256: env[`VOXLOOM_${prefix}_SHA256`], executable: true, canonical: true });
         if (!result.ok) {
-            mappings.set(pkg.ref.pluginId, { reason: `${pkg.ref.pluginId}_binary_${result.reason}` });
+            mappings.set(pkg.ref.pluginId, { reason: `${pkg.ref.pluginId}_binary_${result.reason}`, cliProbe: null });
             continue;
         }
         const bindings = { cli: { source: 'external', path: result.path, sha256: result.sha256, executable: true, platform: process.platform, arch: process.arch } };
+        const expectedVersions = cliVersionPin(pkg);
         try {
             verifyDeploymentDependencies(pkg, createDependencyBinding(pkg, bindings), store.plugins().managedRoot);
-            mappings.set(pkg.ref.pluginId, { bindings, reason: null });
+            mappings.set(pkg.ref.pluginId, { bindings, reason: null, cliProbe: expectedVersions.length ? { pluginId: pkg.ref.pluginId, path: result.path, sha256: result.sha256, expectedVersions } : null });
         }
         catch {
-            mappings.set(pkg.ref.pluginId, { reason: `${pkg.ref.pluginId}_binary_invalid` });
+            mappings.set(pkg.ref.pluginId, { reason: `${pkg.ref.pluginId}_binary_invalid`, cliProbe: null });
         }
     }
     const generations = store.legacyPluginGenerations();
@@ -93,6 +103,6 @@ export function bootstrapBuiltinPlugins(store: PersonalControlStore, env: Readon
             if (selected !== desired)
                 reason = 'plugin_binding_selection_required';
         }
-        return { pluginId: pkg.ref.pluginId, state, reason };
+        return { pluginId: pkg.ref.pluginId, state, reason, cliProbe: mapping.cliProbe };
     }));
 }
