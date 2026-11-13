@@ -281,7 +281,7 @@ describe("DingTalk private tasks end to end (real executor child)", () => {
     h.say("d-alice", "direct", "alice", "M-BREAK now");
     await h.settle(() => results("d-alice").some((t) => t.includes("继续")));
     const failure = results("d-alice").find((t) => t.includes("继续"))!;
-    expect(failure).toContain("runtime_failed");
+    expect(failure).toContain("provider_http_error");
     const before = h.taskIds().length;
     h.say("d-alice", "direct", "alice", "M-RECOVER again");
     await h.settle(() => results("d-alice").some((t) => t.includes("Done M-RECOVER")));
