@@ -196,3 +196,31 @@ test("bootstrap rejects an ordinary callback's native rejected promise without a
   const child=Bun.spawn([process.execPath,"-e",script,root,path],{stdout:"pipe",stderr:"pipe"});
   expect(await child.exited).toBe(0);expect(await new Response(child.stderr).text()).toBe("");
 });
+
+test("version pins validate but never gate execution", async () => {
+  const { root, registry } = fixture();
+  const dir = source(root);
+  const definition = JSON.parse(readFileSync(join(dir, "plugin.json"), "utf8"));
+  const pinned = (versions: unknown) => { const copy = structuredClone(definition); copy.dependencies[0].versions = versions; return copy; };
+  expect(() => parsePluginDefinition(pinned(["0.2.72"]))).not.toThrow();
+  expect(() => parsePluginDefinition(pinned(["1.0.62", "1.0.67"]))).not.toThrow();
+  expect(() => parsePluginDefinition(structuredClone(definition))).not.toThrow();
+  // Rejects: empty allow-list, a v-prefix, a partial number, duplicates, over the cap and a non-semver token.
+  for (const bad of [[], ["v0.2.72"], ["0.2"], ["0.2.72", "0.2.72"], ["1.2.3.4"], Array.from({ length: 17 }, (_, i) => `1.0.${i}`)])
+    expect(() => parsePluginDefinition(pinned(bad))).toThrow();
+  // Only deployment slots carry a build contract; in-package assets are pinned by their own digest.
+  const packageArm = structuredClone(definition);
+  packageArm.dependencies[0] = { id: "cli", source: "package", path: "adapter.ts", sha256: "a".repeat(64), executable: true, versions: ["1.0.0"] };
+  expect(() => parsePluginDefinition(packageArm)).toThrow();
+
+  // Advisory only: a pin naming builds no CLI reports still binds, activates and resolves.
+  writeFileSync(join(dir, "plugin.json"), JSON.stringify(pinned(["0.2.72", "9.9.9"])));
+  const pkg = await registry.installDirectory(dir);
+  expect(pkg.definition.dependencies[0]).toMatchObject({ id: "cli", versions: ["0.2.72", "9.9.9"] });
+  expect(await registry.admitDocuments(pkg.ref, 0)).toMatchObject({ documentsAdmitted: true });
+  registry.bind(pkg.ref, bindings(root), 0);
+  await registry.activate(pkg.ref, 1);
+  const captured = registry.capture("fourth")!;
+  expect(captured.commandsReady).toBe(true);
+  expect(Object.keys(registry.resolveDependencies(captured.selection)).sort()).toEqual(["cli", "support"]);
+});

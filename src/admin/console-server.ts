@@ -106,6 +106,7 @@ import { createPersonalRunPort } from "../task-connector/personal-run-port.ts";
 import { createFeedbackPort } from "../task-connector/feedback-delivery.ts";
 import { ConnectorHttp } from "../task-connector/http.ts";
 import { createPluginConnectorResolver } from "../task-connector/plugin-connectors.ts";
+import { deploymentCliVersionWarning, probeDeploymentCliVersions } from "../plugins/deployment-version-probe.ts";
 import type { FactExtractorPort } from "../knowledge/fact-extractor.ts";
 import { PLATFORM_DEFAULT_MODEL_ID } from "../config/managed-model-selection.ts";
 import { loadTenantAgentDefinition, resolveAgentRuntimeModel, resolveDispatchModel } from "../accounts/personal-tools/agent-run.ts";
@@ -1327,9 +1328,21 @@ export async function startAdminConsole(options: {
           return policy;
         },
       });
-      for (const result of personalService.pluginBootstrapStatus()) {
+      const bootstrapStatus = personalService.pluginBootstrapStatus();
+      for (const result of bootstrapStatus) {
         if (result.reason !== null) console.warn(`VoxLoom plugin ${result.pluginId}: ${result.reason}`);
       }
+      // Advisory manifest pin only: never awaited before serve, and unpinned plugins spawn nothing.
+      const cliProbes = bootstrapStatus.flatMap(result => result.cliProbe ? [result.cliProbe] : []);
+      if (cliProbes.length) void probeDeploymentCliVersions(cliProbes)
+        .then(reports => {
+          for (const report of reports) {
+            const line = `VoxLoom plugin ${report.pluginId}: ${deploymentCliVersionWarning(report)}`;
+            if (report.state === "match") console.info(line);
+            else console.warn(line);
+          }
+        })
+        .catch(error => console.warn(`VoxLoom plugin CLI version probe failed: ${error instanceof Error ? error.message : String(error)}`));
       if (!rehearsal.enabled) {
         twinHost = personalService.createTwinHost(resolver, options.paths, mcpMount, platformKnowledge === null ? [] : platformKbs.kbs.map(kb => ({ id: kb.kbId, name: kb.name })), { complete: async input => await (await ensureRuntime()).completePrompt(input) });
         if (knowledgeProvisioner === null) throw new Error("live knowledge authorization is unavailable");

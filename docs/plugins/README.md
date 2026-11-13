@@ -41,7 +41,7 @@ voxloom --data-dir <数据根> plugin remove ID --expected-revision N --json
 | --- | --- |
 | `package` | 包内文件，清单固定相对 `path`、`sha256` 和 `executable`。 |
 | `managed` | 管理员预先准备在 `<数据根>/plugins/managed/` 下的文件，清单固定相对路径、hash 和可执行要求。 |
-| `deployment` | 清单只声明逻辑槽 `id`、`executable`、`verification: "sha256"`；管理员用 `bind` 提供确切资产。 |
+| `deployment` | 清单只声明逻辑槽 `id`、`executable`、`verification: "sha256"`；管理员用 `bind` 提供确切资产。可选 `versions` 列出本插件开发验证时所依据的 CLI 版本（标准 semver，1 到 16 项，不接受 `v` 前缀，不得重复）。 |
 
 绑定文件是以 deployment 槽 ID 为键的 JSON 对象，最多 128 项，文件最大 1 MiB。每个值严格包含 `source/path/sha256/executable/platform/arch`，不接受额外字段或未声明的槽。示意模板（必须替换占位符后再使用）：
 
@@ -61,6 +61,10 @@ voxloom --data-dir <数据根> plugin remove ID --expected-revision N --json
 `external.path` 必须是规范的绝对文件路径；`source: "managed"` 时使用相对 `<数据根>/plugins/managed/` 的规范路径。平台和架构必须与实际宿主一致，可执行要求必须匹配清单槽。CLI 的 `bind` 会验证所有 deployment 槽完整、文件内容及目标一致后才选择映射；保存候选的内部接口不代表允许选择不完整绑定。依赖不会从 PATH 猜测，也没有个人配置路径字段。
 
 运行、认证和账号清理捕获独立的不可变绑定引用，每次使用核验原路径和原 hash。后来重新绑定不改变旧运行；捕获的空绑定不会补用当前绑定。保留旧引用所需的外部文件，避免原位覆盖；变化或缺失会明确失败。宿主回收不会删除管理员的原始外部文件。
+
+`versions` 是发布契约，不是执行闸门。控制台启动之后对已配置的 deployment CLI 各运行一次 `version`：替换式最小环境、2 秒上限、超时即终止整个进程组，输出只用于提取第一个 semver 记号，原文（可能含授权地址等信息）不进入日志。观测版本落在白名单内记为一致，否则记为漂移；两者都只写日志（`VoxLoom plugin a1: cli version ...`），不改变 `dependencies.ready`、不阻塞连接与执行，也不参与绑定哈希——真正的边界仍是绑定中的 `sha256`。无法解析出合法 semver 时报告为「不可读」，绝不视为匹配。
+
+内置包当前只钉住协议敏感的 `a1`（`0.2.72`）与 `dws`（`1.0.62`、`1.0.67`，数字员工两种 build 均受支持）；`github`/`gerrit`/`gitlab` 未声明即不探测。清单字节参与包 digest，所以修改 `versions` 必须同时提升插件 `version`：新包与旧包同级共存，既有部署不会自动采纳，仍需管理员 `bind` / `enable`。
 
 ## 最小目录包
 

@@ -67,7 +67,9 @@ export const pluginDefinitionSchema = z.object({
   dependencies: z.array(z.union([z.object({
     id: identifier, source: z.enum(["package", "managed"]), path: pluginRelativePathSchema,
     sha256: pluginDigestSchema, executable: z.boolean(),
-  }).strict(), z.object({ id: identifier, source: z.literal("deployment"), executable: z.boolean(), verification: z.literal("sha256") }).strict()])),
+  }).strict(), z.object({ id: identifier, source: z.literal("deployment"), executable: z.boolean(), verification: z.literal("sha256"),
+    /** Advisory build contract: which CLI releases this plugin was developed against. The sha256 binding remains the enforcement boundary. */
+    versions: z.array(semver).min(1).max(16).optional() }).strict()])),
   credentialFormat: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/),
   /** Optional third adapter kind: lets the host poll and write back an external task system (see task-connector-contract.ts). */
   taskConnector: z.object({ adapter: pluginRelativePathSchema, executable: identifier }).strict().optional(),
@@ -80,6 +82,7 @@ export const pluginDefinitionSchema = z.object({
   unique(definition.commands.map(command => command.alias), "command alias");
   unique(definition.dependencies.map(dependency => dependency.id), "dependency ID");
   unique(definition.dependencies.filter(dependency => dependency.source !== "deployment").map(dependency => `${dependency.source}:${dependency.path}`), "dependency path");
+  for (const dependency of definition.dependencies) if (dependency.source === "deployment" && dependency.versions) unique(dependency.versions, "dependency version");
   unique(definition.configFields.map(field => field.key), "configuration key");
   unique(definition.capabilities, "capability");
   unique(definition.scripts, "script");

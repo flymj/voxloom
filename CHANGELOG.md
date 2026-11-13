@@ -8,6 +8,10 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+### Builtin CLI builds pinned in the plugin manifest
+
+- The `deployment` dependency slot accepts an optional `versions` allow-list of semver builds: builtin `a1` pins `0.2.72` and `dws` pins `1.0.62`/`1.0.67` (both supported digital-twin builds), so those two packages move to `0.2.1` and the others stay `0.2.0`. After the Console serves, each pinned CLI runs one isolated `version` probe (2 s cap, whole process group killed on timeout, only the parsed semver reaches the log, never the raw banner) and reports 「matches / does not match the manifest pin」. It is advisory only: it cannot block boot, connect or execute, and it never enters the dependency-binding hash, because the bound `sha256` remains the enforcement boundary. A build whose version is unreadable is reported unreadable rather than matched. Existing installs keep their current builtin package until an administrator `bind`/`enable`s the new version. See `docs/plugins/README.md`.
+
 ### Workbench sharing: the requester can let a shared Agent consult their own Agents
 
 - In a group-shared 1:1 chat the requester (not the Agent's owner) may allow the shared Agent to consult chosen Agents of their own, per shared Agent and per own Agent, default none, revocable at any time; header action "我的 Agent · n" and a consent dialog that says the answers go back to the shared Agent and its owner can see them in their task records. Rooms are unchanged. `GET`/`PUT /api/workbench/v1/shares/consent/:sharedRef`, stored additively in `workbench_share_consents` (no schema-version bump); the consent reads as none once the share changed, the requester left the Group or the Agent was disabled.
