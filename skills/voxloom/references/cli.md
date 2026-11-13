@@ -201,8 +201,9 @@ voxloom --data-dir DATA mcp test --id ID [--json]
 ```
 
 - **Server entry.** `--id` is a lowercase slug (same rule as knowledge
-  sources); at most 32 servers. `--url` is HTTPS (HTTP only for loopback) with
-  no credentials, query or fragment; the path is kept as given. `--auth`
+  sources); at most 32 servers. `--url` is http or https on any host (KnowLoom
+  endpoints are plain http) with no credentials, query or fragment; the path is
+  kept as given. `--auth`
   defaults to `none`, or to `bearer` when a bearer flag is present. `--header`
   adds a static, **non-secret** request header (for example
   `x-example-mode=demo`); `Authorization`, `Cookie` and protocol headers are
@@ -217,8 +218,8 @@ voxloom --data-dir DATA mcp test --id ID [--json]
   `credentialConfigured`, `auth.kind` and `readOnly`.
 - **`--profile knowloom`.** Registers a KnowLoom knowledge source (what
   `knowledge source add` did): bearer auth (the default under this profile),
-  read-only, URL path ending in `/mcp` (normalized to `/mcp/`; HTTP only on
-  loopback), no `--allow-write`, tool filters or `--header`; at most 32 such
+  read-only, URL path ending in `/mcp` (normalized to `/mcp/`; http or https on
+  any host), no `--allow-write`, tool filters or `--header`; at most 32 such
   servers, counted apart from the 32 generic ones. The source is offered to
   knowledge scopes as `u:<id>` (federated retrieval); it is never mounted into
   Agent runs by `--mcp-server` and not accepted there. `mcp list` shows the

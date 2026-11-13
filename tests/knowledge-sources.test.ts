@@ -43,7 +43,7 @@ test("settings URL validation matrix", () => {
   expect(set("http://127.0.0.1:8100/mcp/").knowledgeSources[0]?.url).toBe("http://127.0.0.1:8100/mcp/");
   expect(set("http://localhost:1/x/mcp").knowledgeSources[0]?.url).toBe("http://localhost:1/x/mcp/");
   expect(set("http://[::1]:1/mcp").knowledgeSources).toHaveLength(1);
-  expect(() => set("http://kb.example.com/mcp")).toThrow();
+  expect(set("http://kb.example.com:8100/mcp").knowledgeSources[0]?.url).toBe("http://kb.example.com:8100/mcp/");
   expect(() => set("ftp://kb.example.com/mcp")).toThrow();
   expect(() => set("https://u:p@kb.example.com/mcp")).toThrow();
   expect(() => set("https://kb.example.com/mcp?x=1")).toThrow();
@@ -94,8 +94,9 @@ test("create without token is 400; bad token and bad body rejected", async () =>
   expect((await send({ label: "T", url: URL_OK }))?.status).toBe(400);
   expect((await send({ label: "T", url: URL_OK, token: "short" }))?.status).toBe(400);
   expect((await send({ label: "T", url: URL_OK, token: TOKEN, extra: 1 }))?.status).toBe(400);
-  expect((await send({ label: "T", url: "http://evil.example.com/mcp", token: TOKEN }))?.status).toBe(400);
-  expect(readSettings(paths).knowledgeSources).toHaveLength(0);
+  expect((await send({ label: "T", url: "ftp://kb.example.com/mcp", token: TOKEN }))?.status).toBe(400);
+  expect((await send({ label: "T", url: "http://kb.example.com:8100/mcp", token: TOKEN }))?.status).toBe(201);
+  expect(readSettings(paths).knowledgeSources).toHaveLength(1);
 });
 
 test("remove deletes the token", async () => {

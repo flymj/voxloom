@@ -158,10 +158,14 @@ test("mcp add --profile knowloom enforces the KnowLoom shape", async () => {
     (error: Error) => ({ code: 2, stdout: "", stderr: error.message }),
   );
   expect((await add("--url", "https://kb.example.internal/other")).code).not.toBe(0);
-  expect((await add("--url", "http://kb.example.internal/mcp")).code).not.toBe(0);
   expect((await add("--url", URL_OK, "--auth", "none")).code).not.toBe(0);
   expect((await add("--url", URL_OK, "--allow-write")).code).not.toBe(0);
   expect((await add("--url", URL_OK, "--allow", "query")).code).not.toBe(0);
   expect(readSettings(f.paths).mcpServers).toEqual([]);
+  const bearerFile = join(f.dir, "bearer.txt");
+  writeFileSync(bearerFile, "test-bearer-token-123", "utf8");
+  expect((await add("--url", "http://kb.example.internal/mcp", "--bearer-file", bearerFile)).code).toBe(0);
+  expect(readSettings(f.paths).mcpServers).toHaveLength(1);
+  expect(readSettings(f.paths).mcpServers[0]).toMatchObject({ serverId: "p", profile: "knowloom", url: "http://kb.example.internal/mcp/", readOnly: true });
   expect((await runCli(["--data-dir", f.dir, "mcp", "add", "--id", "p", "--label", "P", "--url", URL_OK, "--profile", "other"]).catch((error: Error) => ({ code: 2, stdout: "", stderr: error.message }))).code).not.toBe(0);
 });

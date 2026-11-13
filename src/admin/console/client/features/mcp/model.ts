@@ -125,13 +125,11 @@ export function urlError(raw: string): string | null {
   if (u.protocol === "https:" || u.protocol === "http:") return null;
   return "地址须为 http 或 https";
 }
-const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 export function knowledgeSourceUrlError(raw: string): string | null {
   let u: URL;
   try { u = new URL(raw.trim()); } catch { return "请填写完整的服务地址，例如 https://example.com/mcp"; }
-  if (u.protocol === "https:") return null;
-  if (u.protocol === "http:" && LOOPBACK.has(u.hostname)) return null;
-  return "地址须为 https（回环地址除外）";
+  if (u.protocol === "https:" || u.protocol === "http:") return null;
+  return "地址须为 http 或 https";
 }
 export const hostLabel = (raw: string): string => { try { return new URL(raw.trim()).hostname.replace(/^\[|\]$/g, ""); } catch { return ""; } };
 export function kebab(text: string): string {

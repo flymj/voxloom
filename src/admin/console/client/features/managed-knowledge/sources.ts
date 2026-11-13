@@ -20,11 +20,7 @@ export function knowledgeSourceUrlError(raw: string): string | null {
   if (raw.length > MAX_SOURCE_URL_LENGTH) return "地址最多 2000 个字符";
   let url: URL;
   try { url = new URL(raw.trim()); } catch { return "请填写完整的服务地址，例如 https://example.com/mcp"; }
-  const host = url.hostname.replace(/^\[|\]$/gu, "");
-  const loopback = host === "127.0.0.1" || host === "localhost" || host === "::1";
-  if (url.protocol === "http:") {
-    if (!loopback) return "地址须为 https（回环地址除外）";
-  } else if (url.protocol !== "https:") return "地址须为 https（回环地址除外）";
+  if (url.protocol !== "http:" && url.protocol !== "https:") return "地址须为 http 或 https";
   if (url.username !== "" || url.password !== "") return "地址不能包含账号或密码";
   if (url.search !== "" || url.hash !== "") return "地址不能包含查询参数或片段";
   if (!/\/mcp\/?$/u.test(url.pathname)) return "地址路径必须以 /mcp 结尾";
@@ -154,7 +150,7 @@ export function createSourcesController(ctx: FeatureContext, hooks: SourcesHooks
     const body = el("div", "vk-form");
     if (rotate) body.append(note("「" + source!.label + "」的令牌将被替换；原值不会显示，保存后立即用新令牌连接。"), field("新令牌", token, "仅保存在服务端，不会回显。"));
     else {
-      body.append(field("KnowLoom MCP 地址", url, "https 地址；回环地址可用 http。"), field("名称", label, "默认取主机名。"), field("访问令牌", token, tokenHint));
+      body.append(field("KnowLoom MCP 地址", url, "http 或 https 地址，本机或远程均可。"), field("名称", label, "默认取主机名。"), field("访问令牌", token, tokenHint));
       const advanced = el("details", "vk-advanced"); advanced.append(el("summary", "", "高级：来源标识"), field("来源标识", idInput, mode === "add" ? "从名称自动生成，小写字母、数字和连字符，创建后不可修改。" : "标识创建后不可修改。"));
       body.append(advanced);
     }
