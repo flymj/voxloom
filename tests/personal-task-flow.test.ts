@@ -585,7 +585,7 @@ test("18 trace: a failing run keeps its reason: the Runtime's error, the masked 
   expect(failed).toMatchObject({ origin: "runtime", level: "error", title: "运行失败：provider_stream_failed" });
   expect(String(failed.detail!.message)).toContain("upstream 502");
   expect(JSON.stringify(steps)).not.toContain("abcdefgh12345678XYZ");
-  expect(steps.at(-1)).toMatchObject({ kind: "task.finished", level: "error", title: "任务失败：runtime_failed", detail: { final: "failed", reason: "runtime_failed" } });
+  expect(steps.at(-1)).toMatchObject({ kind: "task.finished", level: "error", title: "任务失败：provider_stream_failed", detail: { final: "failed", reason: "provider_stream_failed" } });
 }, 60_000);
 
 test("19 trace: a task that cannot start says why (Agent revision no longer runnable)", async () => {

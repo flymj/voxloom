@@ -1170,7 +1170,8 @@ export class PersonalToolsService implements PersonalHttpService {
       tracked?.modelFailures.observe(step.kind, step.detail);
       // The model's call step is observed too: it carries the arguments (host name, KB ref) the result packet lacks.
       if (tracked && (step.kind.startsWith("tool.") || step.kind === "model.tool.request.completed")) { try { tracked.outcomes.observeTraceStep(step); } catch { /* observation never affects the run */ } }
-      const code = step.detail?.reason;
+      // Runtime run.failed carries `code`; run.partial carries `reason`.
+      const code = step.kind === "run.failed" ? step.detail?.code ?? step.detail?.reason : step.detail?.reason ?? step.detail?.code;
       if (tracked && (step.kind === "run.failed" || step.kind === "run.partial") && typeof code === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(code)) tracked.diagnosticReason = code;
     }
     if (this.#traces === null || steps.length === 0) return;
