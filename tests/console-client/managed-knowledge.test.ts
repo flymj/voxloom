@@ -682,21 +682,25 @@ test("add drawer: address and write-only token, tested before it closes; the tok
 test("add drawer validates locally and maps a failed connection beside the field in Chinese", async () => {
   const h = await sourcesSetup({ test: { ok: false, reason: "unauthorized" } });
   h.button("接入 KnowLoom 来源").click(); await flush();
-  h.input("kb-source-url", "http://example.org/mcp"); h.input("kb-source-token", "x"); h.button("保存并测试连接").click(); await flush();
-  expect(writes(h)).toHaveLength(0); expect(drawerText(h)).toContain("地址须为 https");
+  h.input("kb-source-url", "ftp://example.org/mcp"); h.input("kb-source-token", "x"); h.button("保存并测试连接").click(); await flush();
+  expect(writes(h)).toHaveLength(0); expect(drawerText(h)).toContain("地址须为 http 或 https");
+  h.input("kb-source-url", "http://example.org/mcp"); h.button("保存并测试连接").click(); await flush();
+  expect(writes(h).map(c => c.options.method)).toEqual(["PUT", "POST"]);
+  h.button("取消").click(); await flush();
+  h.button("接入 KnowLoom 来源").click(); await flush();
   for (const url of ["https://example.com/mcp?x=1", "https://example.com/other", "https://user@example.com/mcp", "https://example.com/mcp#x"]) {
     h.input("kb-source-url", url); h.button("保存并测试连接").click(); await flush();
-    expect(writes(h), url).toHaveLength(0);
+    expect(writes(h), url).toHaveLength(2);
   }
   h.input("kb-source-url", "https://x.example.org/mcp"); h.input("kb-source-token", ""); h.button("保存并测试连接").click(); await flush();
-  expect(writes(h)).toHaveLength(0); expect(drawerText(h)).toContain("必须填写令牌");
+  expect(writes(h)).toHaveLength(2); expect(drawerText(h)).toContain("必须填写令牌");
   h.input("kb-source-token", SECRET); h.button("保存并测试连接").click(); await flush();
   // Saved, but the probe was refused: the drawer stays open on the failing step with the fixed reason text.
-  expect(writes(h).map(c => c.options.method)).toEqual(["PUT", "POST"]); expect(h.document.body.querySelector(".vl-drawer")).toBeTruthy();
+  expect(writes(h).map(c => c.options.method)).toEqual(["PUT", "POST", "PUT", "POST"]); expect(h.document.body.querySelector(".vl-drawer")).toBeTruthy();
   expect(drawerText(h)).toContain("凭据被拒绝，请重新填写或重新授权"); expect(drawerText(h)).toContain("来源已保存，但连接未通过"); expect(h.document.body.textContent).not.toContain(SECRET);
   expect(rowOf(h, "source:x-example-org").querySelectorAll("td")[2].textContent).toBe("不可用");
   // A retry reuses the same source id instead of creating a duplicate.
-  h.input("kb-source-token", SECRET + "2"); h.button("保存并测试连接").click(); await flush(); expect(writes(h).filter(c => c.options.method === "PUT").every(c => c.path === "/knowledge/sources/x-example-org")).toBe(true);
+  h.input("kb-source-token", SECRET + "2"); h.button("保存并测试连接").click(); await flush(); expect(writes(h).slice(-2).every(c => c.path.startsWith("/knowledge/sources/x-example-org"))).toBe(true);
   h.dispose();
 });
 

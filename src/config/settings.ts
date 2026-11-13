@@ -25,9 +25,9 @@ export const MAX_KNOWLEDGE_SOURCES = 32;
 export const MAX_KNOWLEDGE_SOURCE_URL_LENGTH = 2_000;
 
 /**
- * Normalize a user KB source MCP URL. http is only for loopback hosts; every
- * other host must use https. No credentials, query or hash; the path must end
- * with /mcp (normalized to /mcp/).
+ * Normalize a user KB source MCP URL. KnowLoom endpoints speak plain http on any
+ * host, loopback or remote, so http and https are both accepted. No credentials,
+ * query or hash; the path must end with /mcp (normalized to /mcp/).
  */
 export function normalizeKnowledgeSourceUrl(value: string): string {
   let url: URL;
@@ -36,11 +36,7 @@ export function normalizeKnowledgeSourceUrl(value: string): string {
   } catch {
     throw new Error("knowledge source URL must be a valid URL");
   }
-  const host = url.hostname.replace(/^\[|\]$/gu, "");
-  const loopback = host === "127.0.0.1" || host === "localhost" || host === "::1";
-  if (url.protocol === "http:") {
-    if (!loopback) throw new Error("knowledge source URL must use https unless it is loopback");
-  } else if (url.protocol !== "https:") {
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
     throw new Error("knowledge source URL must use http or https");
   }
   if (url.username !== "" || url.password !== "") {
