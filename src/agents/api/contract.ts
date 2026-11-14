@@ -1,0 +1,56 @@
+/**
+ * Agent API v1 constants (design 2026-11-14-self-contained-agent-design.md D3-D5). The generated contract
+ * `docs/contracts/voxloom-agent-api.v1.json` is built from these; changing one without regenerating fails its test.
+ */
+export const AGENT_API_PATH = "/api/agent/v1";
+export const AGENT_API_VERSION = { major: 1, revision: 1 } as const;
+export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true } as const;
+
+export const AGENT_API_ROUTES = [
+  { method: "GET", path: "/meta", auth: false },
+  { method: "GET", path: "/agents", auth: true },
+  { method: "POST", path: "/runs", auth: true },
+  { method: "GET", path: "/runs/:id", auth: true },
+  { method: "GET", path: "/runs/:id/events", auth: true },
+  { method: "POST", path: "/runs/:id/reply", auth: true },
+  { method: "POST", path: "/runs/:id/approvals/:approvalId", auth: true },
+  { method: "POST", path: "/runs/:id/cancel", auth: true },
+] as const;
+
+/** Closed code set: removing or renaming one needs `v2`. */
+export const AGENT_API_ERRORS = [
+  { code: "unauthorized", status: 401 },
+  { code: "not_found", status: 404 },
+  { code: "invalid_request", status: 400 },
+  { code: "payload_too_large", status: 413 },
+  { code: "unsupported_media_type", status: 415 },
+  { code: "method_not_allowed", status: 405 },
+  { code: "not_granted", status: 403 },
+  { code: "idempotency_conflict", status: 409 },
+  { code: "revision_conflict", status: 409 },
+  { code: "confirmation_required", status: 409 },
+  { code: "events_expired", status: 410 },
+  { code: "unavailable", status: 503 },
+  { code: "internal_error", status: 500 },
+] as const;
+export type AgentApiErrorCode = typeof AGENT_API_ERRORS[number]["code"];
+export const AGENT_API_ERROR_CODES: readonly AgentApiErrorCode[] = AGENT_API_ERRORS.map(item => item.code);
+
+export class AgentApiError extends Error {
+  constructor(readonly code: AgentApiErrorCode, message: string) {
+    super(message);
+    this.name = "AgentApiError";
+  }
+  get status(): number { return AGENT_API_ERRORS.find(item => item.code === this.code)!.status; }
+}
+
+export const AGENT_API_CONTEXT_KINDS = ["selection", "file", "note"] as const;
+export const AGENT_API_LIMITS = {
+  input: { maxChars: 64_000 },
+  idempotencyKey: { maxChars: 200 },
+  reply: { maxChars: 4_000 },
+  context: { maxItems: 8, maxLabelChars: 200, maxTextChars: 32_000, maxTotalTextChars: 64_000 },
+  /** The Runtime admits at most this many UTF-8 bytes of task input; input plus rendered context must fit. */
+  renderedInputMaxBytes: 65_536,
+} as const;
+export const AGENT_API_SSE = { runEvent: "run", errorEvent: "error", keepaliveMs: 8_000, pollMs: 250, statusMs: 1_000 } as const;

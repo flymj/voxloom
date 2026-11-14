@@ -1,0 +1,48 @@
+/**
+ * Executable Agent API contract (design 2026-11-14-self-contained-agent-design.md D3).
+ *
+ * Pure builder from the constants the server uses; no reads of the file system, no writes, no network. The committed
+ * JSON `docs/contracts/voxloom-agent-api.v1.json` must equal its output (tests/agent-api-contract.test.ts).
+ */
+import {
+  AGENT_API_CAPABILITIES, AGENT_API_CONTEXT_KINDS, AGENT_API_ERRORS, AGENT_API_LIMITS, AGENT_API_PATH, AGENT_API_ROUTES, AGENT_API_SSE, AGENT_API_VERSION,
+} from "../agents/api/contract.ts";
+import { agentPayload } from "../control/catalog.ts";
+import { SUBMIT_FILE_MAX_BYTES, SUBMIT_FILES_MAX, SUBMIT_FILES_MAX_TOTAL } from "../control/task-ops.ts";
+import { STAGE_CODES, STATUS_CODES, TERMINAL_CODES, type UserRunEvent } from "../accounts/personal-tools/run-events/model.ts";
+import { sortKeys, taskPayloadKeys } from "./aerie-bridge-contract.ts";
+
+/** Exhaustive over the event union: adding a kind to run-events/model.ts fails the typecheck until it is listed here. */
+const RUN_EVENT_KINDS: Record<UserRunEvent["kind"], true> = { status: true, stage: true, "body.start": true, "body.delta": true, "body.reset": true, "body.commit": true, question: true, terminal: true };
+
+const sorted = (values: Iterable<string>): string[] => [...new Set(values)].sort();
+
+function agentRowKeys(): string[] {
+  const view = { ownerAccountId: "o", agentId: "a", revision: 1, name: "n", access: "private", serviceProfile: "general", kind: "local", a2aCardUrl: null, a2aAuth: "none", a2aPublished: false, readOnly: false, maxTaskRuntimeSeconds: 1 };
+  return sorted(Object.keys(agentPayload(view as never, "o")));
+}
+
+export function buildAgentApiContract() {
+  return sortKeys({
+    version: 1,
+    revision: AGENT_API_VERSION.revision,
+    basePath: AGENT_API_PATH,
+    capabilities: AGENT_API_CAPABILITIES,
+    routes: AGENT_API_ROUTES.map(route => ({ method: route.method, path: route.path, auth: route.auth }))
+      .sort((a, b) => a.path === b.path ? (a.method < b.method ? -1 : 1) : a.path < b.path ? -1 : 1),
+    errors: AGENT_API_ERRORS.map(item => ({ code: item.code, status: item.status })).sort((a, b) => a.code < b.code ? -1 : 1),
+    sse: { eventNames: sorted([AGENT_API_SSE.runEvent, AGENT_API_SSE.errorEvent]), keepaliveMs: AGENT_API_SSE.keepaliveMs, resume: ["Last-Event-ID", "after"] },
+    runEvents: {
+      kinds: sorted(Object.keys(RUN_EVENT_KINDS)),
+      statusCodes: sorted(STATUS_CODES),
+      stageCodes: sorted(STAGE_CODES),
+      terminalCodes: sorted(TERMINAL_CODES),
+    },
+    runViewKeys: taskPayloadKeys(),
+    agentRowKeys: agentRowKeys(),
+    agentRowOptionalKeys: ["entry", "modelSource", "ownerLabel"],
+    context: { kinds: [...AGENT_API_CONTEXT_KINDS].sort(), ...AGENT_API_LIMITS.context, renderedInputMaxBytes: AGENT_API_LIMITS.renderedInputMaxBytes },
+    files: { maxFiles: SUBMIT_FILES_MAX, maxFileBytes: SUBMIT_FILE_MAX_BYTES, maxTotalBytes: SUBMIT_FILES_MAX_TOTAL },
+    limits: { input: AGENT_API_LIMITS.input.maxChars, idempotencyKey: AGENT_API_LIMITS.idempotencyKey.maxChars, reply: AGENT_API_LIMITS.reply.maxChars },
+  });
+}

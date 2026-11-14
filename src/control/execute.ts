@@ -15,6 +15,7 @@ import { executeMemoryTool, MEMORY_TOOLS } from "./memory-tools.ts";
 import type { PersonalMemoryService } from "../knowledge/personal-memory-service.ts";
 import { executeOperatorTool, type PlatformPort } from "./operator-tools.ts";
 import { AGENT_EXPORT_TOOLS, executeAgentExportTool, type AgentExportOwnerPort } from "./agent-export-tools.ts";
+import { cancelTaskView, decideTaskApproval, listAgentPayloads, isTerminalTask, parseSubmitFiles, submitTask } from "./task-ops.ts";
 import { executeKnowledgeJobTool, KNOWLEDGE_JOB_TOOLS, type KnowledgeJobDeps } from "./knowledge-jobs.ts";
 
 /** A structured request for the owner's confirmation, rendered by the host (never model text). */
@@ -93,10 +94,6 @@ export function mapControlError(error: unknown): ToolOutcome {
   return toolError("internal_error", "The operation could not be completed.");
 }
 
-function isTerminalTask(status: string): boolean {
-  return status === "completed" || status === "failed" || status === "cancelled";
-}
-
 function serverInfo(context: ControlContext): unknown {
   return {
     server: { name: "voxloom-inbound-mcp", version: "1.0.0" },
@@ -150,34 +147,7 @@ export async function executeControlTool(name: string, args: Record<string, unkn
     }
     switch (name) {
       case "server_info": return ok(serverInfo(context));
-      case "list_agents": {
-        const entries = context.service.mcpEntriesVisibleTo(principal.userId, principal.anonymous === true)
-          .flatMap(entry => { const agent = context.service.mcpEntryAgent(entry); return agent === null ? [] : [{ entry, agent }]; });
-        if (principal.anonymous === true) {
-          const published = context.agents.discoverPublic?.() ?? [];
-          const entryRefs = new Set(entries.map(item => `${item.entry.ownerAccountId}\u0000${item.entry.agentId}`));
-          return ok({ agents: [
-            ...entries.map(item => publishedAgentPayload(item.entry, item.agent, "", context.ownerLabel?.(item.entry.ownerAccountId), true)),
-            ...published.filter(view => !entryRefs.has(`${view.ownerAccountId}\u0000${view.agentId}`))
-              .map(view => agentPayload(view, "", { submitTask: false, reason: "anonymous_execution_required" })),
-          ] });
-        }
-        const owned = context.ownedAgents?.();
-        const usable = context.agents.list(principal.userId);
-        const publicOnly = context.agents.publicList?.(principal.userId) ?? [];
-        const entryRefs = new Set(entries.map(item => `${item.entry.ownerAccountId}\u0000${item.entry.agentId}`));
-        return ok({ agents: [
-          ...(owned?.filter(agent => !entryRefs.has(`${principal.userId}\u0000${agent.agentId}`))
-            .map(agent => ownedAgentPayload(principal.userId, agent, false, context.ownerLabel?.(principal.userId))) ?? []),
-          ...usable.filter(view => !entryRefs.has(`${view.ownerAccountId}\u0000${view.agentId}`))
-            .filter(view => owned === undefined || view.ownerAccountId !== principal.userId)
-            .map(view => agentPayload(view, principal.userId, undefined, context.ownerLabel?.(view.ownerAccountId))),
-          ...entries.map(item => publishedAgentPayload(item.entry, item.agent, principal.userId, context.ownerLabel?.(item.entry.ownerAccountId), principal.guest === true)),
-          // Discovery of a public Agent is not an invocation grant; say why it cannot be called yet.
-          ...publicOnly.filter(view => !entryRefs.has(`${view.ownerAccountId}\u0000${view.agentId}`))
-            .map(view => agentPayload(view, principal.userId, { submitTask: false, reason: "not_granted" }, context.ownerLabel?.(view.ownerAccountId))),
-        ] });
-      }
+      case "list_agents": return ok({ agents: listAgentPayloads(context, principal) });
       case "list_agent_entries": {
         return ok({ entries: context.service.mcpEntriesVisibleTo(principal.userId, principal.anonymous === true)
           .map(entry => entryPayload(entry, context.ownerLabel?.(entry.ownerAccountId))) });
@@ -270,50 +240,7 @@ export async function executeControlTool(name: string, args: Record<string, unkn
           return toolError("auth_required", "Attachments require a personal mcp-scoped token.");
         }
         if (team !== undefined && !featureEnabled("teams")) return toolError("team_unavailable", "Teams are not enabled in this build.");
-        const entry = context.service.mcpEntry(ref.ownerAccountId, ref.agentId);
-        // An owner calling their own Agent uses the current owned definition, not a possibly stale published entry.
-        const ownerCall = principal.userId === ref.ownerAccountId && principal.anonymous !== true && principal.guest !== true;
-        if (entry !== null && !ownerCall) {
-          if (uploads.length > 0) throw new McpToolError("invalid_arguments", "files are not supported when calling a published entry; call an Agent you own or were granted.");
-          if (principal.guest === true && (entry.audience !== "public" || !entry.anonymousExecution)) {
-            return toolError("anonymous_execution_required", "This entry does not enable anonymous execution. Sign in with a personal mcp-scoped token.");
-          }
-          const usable = context.service.mcpEntryUsable(entry, principal.userId, principal.anonymous === true);
-          if (!usable.ok) {
-            return toolError(usable.reason === "not_granted" ? "not_granted" : usable.reason === "anonymous_execution_required" ? "auth_required" : "not_found",
-              usable.reason === "not_granted" ? "This entry is not open to your account. Ask the publisher for a grant."
-                : usable.reason === "anonymous_execution_required" ? "This entry requires a personal token or does not enable anonymous execution."
-                : "Published entry not found.");
-          }
-          try {
-            return ok(taskPayload(await context.service.createMcpEntryTask(principal.userId, entry, {
-              agent: { ownerAccountId: ref.ownerAccountId, agentId: ref.agentId, revision: entry.agentRevision }, input, idempotencyKey,
-              ...(team === undefined ? {} : { team }),
-            })));
-          } catch (error) {
-            if (error instanceof PersonalControlError && error.code === "CONFLICT") return toolError("revision_conflict", "The published entry or Agent changed; reload before submitting.");
-            throw error;
-          }
-        }
-        const view = context.agents.get(principal.userId, ref);
-        if (view === null || view.kind !== "local") {
-          const published = context.agents.getPublic?.(ref) ?? null;
-          if (published !== null) {
-            return toolError("not_granted", "This public Agent is discoverable but not granted to you. Ask its owner to grant it to your account or group.");
-          }
-          return toolError("not_found", "Agent not found or not callable by this principal.");
-        }
-        let task;
-        try {
-          const files = uploads.length === 0 ? [] : service.storeTaskFiles(principal.userId, idempotencyKey, uploads);
-          task = await service.createTask(principal.userId, { agent: { ...ref, revision: view.revision }, input, idempotencyKey, ...(team === undefined ? {} : { team }), ...(files.length === 0 ? {} : { files }) }, "mcp");
-        } catch (error) {
-          if (error instanceof PersonalControlError && error.code === "CONFLICT") {
-            return toolError("idempotency_conflict", "This idempotencyKey was already used for a different request.");
-          }
-          throw error;
-        }
-        return ok(taskPayload(task));
+        return ok(taskPayload(await submitTask(service, context.agents, principal, { ref, input, idempotencyKey, ...(team === undefined ? {} : { team }), uploads })));
       }
       case "get_task": {
         const taskId = requireString(args.taskId, "taskId", 1, 128);
@@ -401,8 +328,7 @@ export async function executeControlTool(name: string, args: Record<string, unkn
       case "cancel_task": {
         const taskId = requireString(args.taskId, "taskId", 1, 128);
         const actor = guestTaskActor(principal, args, taskId, service);
-        await service.cancelTask(actor, taskId);
-        return ok(taskPayload(await service.task(actor, taskId)));
+        return ok(taskPayload(await cancelTaskView(service, actor, taskId)));
       }
       case "approve_task": {
         const taskId = requireString(args.taskId, "taskId", 1, 128);
@@ -411,14 +337,7 @@ export async function executeControlTool(name: string, args: Record<string, unkn
         // Never default an approval: an omitted decision is not consent.
         const decision = requireString(args.decision, "decision", 1, 16);
         if (decision !== "approve" && decision !== "reject") throw new McpToolError("invalid_arguments", "decision must be approve or reject.");
-        // An MCP host may decide a task's operation approval, but never the Agent's own configuration proposal or a
-        // write-tier MCP confirmation: those require the person's own host/Console decision.
-        const task = await service.task(principal.userId, taskId);
-        const hostOnly = [...(task.selfApprovals ?? []), ...(task.mcpApprovals ?? [])].some(item => item.approvalId === approvalId);
-        if (hostOnly) {
-          return toolError("confirmation_required", "This approval must be decided by the person in the host; an Agent cannot approve its own configuration or a write-tier MCP call.");
-        }
-        return ok(taskPayload(await service.decideApproval(principal.userId, taskId, approvalId, expectedRevision, decision)));
+        return ok(taskPayload(await decideTaskApproval(service, principal.userId, taskId, approvalId, expectedRevision, decision)));
       }
       case "control_loop": {
         if (principal.anonymous === true || principal.guest === true) return toolError("auth_required", "Continuous tasks require a personal mcp-scoped token.");
@@ -549,32 +468,3 @@ export async function executeControlTool(name: string, args: Record<string, unkn
 /** Former names, kept so existing importers keep working. */
 export type InboundToolContext = ControlContext;
 export const executeInboundTool = executeControlTool;
-
-const SUBMIT_FILE_MAX_BYTES = 512 * 1024;
-const SUBMIT_FILES_MAX_TOTAL = 2 * 1024 * 1024;
-const MEDIA_TYPE = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/iu;
-const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u;
-
-/** Validates and decodes submit_task.files; shape errors are invalid_arguments, size violations payload_too_large. */
-function parseSubmitFiles(value: unknown): Array<{ filename: string; mime: string; bytes: Uint8Array }> {
-  if (value === undefined) return [];
-  if (!Array.isArray(value) || value.length > 8) throw new McpToolError("invalid_arguments", "files must be an array of at most 8 items.");
-  let total = 0;
-  return value.map((item, index) => {
-    const entry = item as Record<string, unknown> | null;
-    if (typeof entry !== "object" || entry === null || Array.isArray(entry) || Object.keys(entry).some(key => !["name", "mediaType", "contentBase64"].includes(key))) {
-      throw new McpToolError("invalid_arguments", `files[${index}] must be {name, mediaType, contentBase64}.`);
-    }
-    const name = requireString(entry.name, `files[${index}].name`, 1, 255);
-    if (/[\/\\\u0000-\u001f\u007f]/u.test(name) || name === "." || name === "..") throw new McpToolError("invalid_arguments", `files[${index}].name must not contain path separators.`);
-    const mime = requireString(entry.mediaType, `files[${index}].mediaType`, 1, 128);
-    if (!MEDIA_TYPE.test(mime)) throw new McpToolError("invalid_arguments", `files[${index}].mediaType must be a type/subtype token.`);
-    const encoded = requireString(entry.contentBase64, `files[${index}].contentBase64`, 0, Number.MAX_SAFE_INTEGER);
-    if (!BASE64.test(encoded)) throw new McpToolError("invalid_arguments", `files[${index}].contentBase64 must be valid base64.`);
-    const bytes = new Uint8Array(Buffer.from(encoded, "base64"));
-    if (bytes.byteLength > SUBMIT_FILE_MAX_BYTES) throw new McpToolError("payload_too_large", `files[${index}] exceeds 512 KiB.`);
-    total += bytes.byteLength;
-    if (total > SUBMIT_FILES_MAX_TOTAL) throw new McpToolError("payload_too_large", "files exceed 2 MiB in total.");
-    return { filename: name, mime, bytes };
-  });
-}

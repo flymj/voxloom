@@ -35,6 +35,24 @@ const rpcResult = (id: string | number | null, result: unknown): Response => jso
 const rpcError = (id: string | number | null, code: number, message: string): Response =>
   json({ jsonrpc: "2.0", id, error: { code, message } });
 
+/** Bound the bytes actually read: chunked requests have no usable content-length and must not be buffered unbounded. Null means over the limit. */
+export async function readBoundedBody(request: Request, limit: number): Promise<Buffer | null> {
+  const reader = request.body?.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  while (reader !== undefined) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > limit) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks);
+}
+
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
@@ -60,21 +78,9 @@ export class McpInboundHttp {
     }
     let text: string;
     try {
-      // Bound the bytes actually read: chunked requests have no usable content-length and must not be buffered unbounded.
-      const reader = request.body?.getReader();
-      const chunks: Uint8Array[] = [];
-      let size = 0;
-      while (reader !== undefined) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        size += value.byteLength;
-        if (size > MCP_MAX_REQUEST_BYTES) {
-          await reader.cancel();
-          return json({ code: "payload_too_large", message: "Request body is too large." }, 413);
-        }
-        chunks.push(value);
-      }
-      text = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
+      const bytes = await readBoundedBody(request, MCP_MAX_REQUEST_BYTES);
+      if (bytes === null) return json({ code: "payload_too_large", message: "Request body is too large." }, 413);
+      text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
     } catch {
       return rpcError(null, -32700, "Invalid JSON");
     }
