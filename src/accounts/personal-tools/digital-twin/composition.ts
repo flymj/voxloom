@@ -590,8 +590,9 @@ export class TwinHost implements TwinHttpPort {
         if (this.accountFences.get(owner)?.count || this.accountFences.get(owner)?.revoked) continue;
         const groupById=(id:string)=>this.control.twinInstances().list(owner).flatMap(instance=>this.control.twinInstances().listGroups(owner,instance.id)).find(group=>group.id===id);
         try {
-          // A stopped stream clears its task/controller; unchanged config must still restart it.
-          await state.shared?.reconcile();
+          // Listener recovery must not strand admitted tasks when subscription cleanup is held.
+          // The listener retains its degraded status and fence; delivery checks its own authority.
+          try { await state.shared?.reconcile(); } catch { /* Continue task and delivery reconciliation. */ }
           state.consumer.reconcilePending(); await state.consumer.reconcileActive();
           for (const active of state.consumer.recoverActive()) {
             const result = await state.consumer.result(active.taskId);
