@@ -110,10 +110,17 @@ export interface ConversationTurn { input: string; run: RunView }
 
 export interface ConversationHistory { conversation: { id: string; agent: AgentRef }; runs: ConversationTurn[] }
 
+/**
+ * What a backend reports about its peer. Both backends set `backend`; a server that predates the field is an Agent API
+ * server. `api.agent` is present for the Agent API only, `api.a2a` for an A2A peer, so test `backend` (or use
+ * checkCompatible) before reading either.
+ */
 export interface Meta {
+  /** `agent-api` (VoxLoom's `/api/agent/v1`) or `a2a`. Added by createAgentClient when the server omits it. */
+  backend?: "agent-api" | "a2a";
   product: string;
   version: string;
-  api: { agent: { major: number; revision: number } };
+  api: { agent?: { major: number; revision: number }; a2a?: { protocolVersion: string } };
   capabilities: Record<string, unknown>;
 }
 

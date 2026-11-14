@@ -170,7 +170,9 @@ A running VoxLoom serves the Agent API at `/api/agent/v1`: list your Agents, sta
 token deltas), answer questions and approvals, cancel. It takes the personal access key that `voxloom login` stores, as a
 bearer only. The generated contract is `docs/contracts/voxloom-agent-api.v1.json`.
 
-- Library: `sdk/agent-client` (`@voxloom/agent-client`, no dependencies; Bun, Node, Electron main process).
+- Library: `sdk/agent-client` (`@voxloom/agent-client`, no dependencies; Bun, Node, Electron main process). The same SDK can
+  also talk to any A2A agent (`@voxloom/agent-client/a2a`); VoxLoom's own A2A door stays an opt-in feature: set
+  `VOXLOOM_FEATURES` to include `a2a` (for example `VOXLOOM_FEATURES=a2a bun src/main.ts`, or compile with it).
 - Command: `voxloom ask [--agent NAME] [--conversation ID] [--context-file PATH] [--json] "question"` streams the answer to stdout; piped stdin
   is the prompt, or context when a prompt is given. Exit codes: 0 done, 1 failed, 2 usage, 3 needs input, 4 needs
   approval, 5 not connected, 130 cancelled.

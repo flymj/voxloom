@@ -23,7 +23,7 @@ test("error codes, event kinds, base path, version and SSE names equal the contr
 test("the package version is apiMajor.revision.patch of the contract it was written for", () => {
   const pkg = JSON.parse(readFileSync(join(root, "sdk/agent-client/package.json"), "utf8"));
   expect(pkg.version.split(".").slice(0, 2).join(".")).toBe(`${contract.version}.${contract.revision}`);
-  expect(pkg).toMatchObject({ name: "@voxloom/agent-client", type: "module", private: true, exports: { ".": "./src/index.ts", "./node": "./src/node.ts" } });
+  expect(pkg).toMatchObject({ name: "@voxloom/agent-client", type: "module", private: true, exports: { ".": "./src/index.ts", "./a2a": "./src/a2a.ts", "./node": "./src/node.ts" } });
   expect(pkg.dependencies).toBeUndefined();
 });
 
@@ -41,9 +41,11 @@ function reachable(entry: string): string[] {
   return [...seen];
 }
 
-test("index.ts and everything it imports use no Node or Bun API and import nothing from the repository", () => {
+test("index.ts, a2a.ts and everything they import use no Node or Bun API and import nothing from the repository", () => {
   const sdkSrc = join(root, "sdk/agent-client/src");
-  const files = reachable(join(sdkSrc, "index.ts"));
+  const a2a = reachable(join(sdkSrc, "a2a.ts"));
+  expect(a2a.map(file => file.slice(sdkSrc.length + 1)).sort()).toEqual(["a2a-wire.ts", "a2a.ts", "context-render.ts", "errors.ts", "constants.ts", "sse.ts", "types.ts", "util.ts"].sort());
+  const files = [...new Set([...reachable(join(sdkSrc, "index.ts")), ...a2a])];
   expect(files.length).toBeGreaterThan(4);
   expect(files).not.toContain(join(sdkSrc, "node.ts"));
   for (const file of files) {
@@ -53,9 +55,11 @@ test("index.ts and everything it imports use no Node or Bun API and import nothi
     expect(text, file).not.toMatch(/\brequire\(|\bBun\.|\bprocess\.|\bBuffer\b/u);
     expect(text, file).not.toMatch(/^\s*(?:enum|namespace)\s|\bconstructor\([^)]*\b(?:public|private|protected|readonly)\s/mu);
     expect(text, file).not.toMatch(/from\s+"(?:\.\.\/){2,}/u);
+    expect(text, file).not.toMatch(/from\s+"(?!\.\/)/u); // relative imports only: zero dependencies, nothing from src/ or @a2a-js/sdk
   }
   // Only node.ts may use Node APIs.
-  for (const name of ["index", "client", "constants", "errors", "run", "sse", "types"]) {
+  for (const name of ["index", "client", "constants", "errors", "run", "sse", "types", "a2a", "a2a-wire", "context-render", "util"]) {
     expect(readFileSync(join(sdkSrc, `${name}.ts`), "utf8")).not.toContain("node:");
   }
 });
+

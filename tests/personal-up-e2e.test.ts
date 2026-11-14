@@ -141,7 +141,7 @@ test("conversations: a second turn sees the first through the real executor sess
 
   const first = await boot();
   const meta = await first.client.meta();
-  expect(meta.api.agent.revision).toBeGreaterThanOrEqual(2);
+  expect(meta.api.agent?.revision).toBeGreaterThanOrEqual(2);
   expect(meta.capabilities.conversations).toBe(true);
   const chat = conversation(first.client, first.agent, "C");
   const a = await chat.send("My codeword is PINEAPPLE-7. Just acknowledge it.");
