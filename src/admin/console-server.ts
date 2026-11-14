@@ -183,6 +183,8 @@ import {
 } from "../config/provisions.ts";
 import type { AccountWorkerPool } from "../accounts/worker-manager.ts";
 import { applyAgentModelDefault } from "./agent-model-defaults.ts";
+import { AgentApiHttp } from "../agents/api/http.ts";
+import { AGENT_API_PATH } from "../agents/api/contract.ts";
 import { McpInboundHttp, type McpAuthResult } from "../mcp/inbound/http.ts";
 import { executeControlTool, type ControlContext } from "../control/execute.ts";
 import type { PlatformPort } from "../control/operator-tools.ts";
@@ -1521,7 +1523,8 @@ export async function startAdminConsole(options: {
         const peer = typeof bunServer?.requestIP === "function" ? bunServer.requestIP(request)?.address : undefined;
         if (!isSkillLibraryUploadRequest(request) && !isKbCreatePath(new URL(request.url).pathname) && request.body !== null) {
           // The inbound MCP endpoint carries base64 task attachments (submit_task.files) and keeps its own, larger bound.
-          const bodyLimit = new URL(request.url).pathname === MCP_INBOUND_PATH ? MCP_MAX_REQUEST_BYTES : MAX_BODY_BYTES;
+          const bodyPath = new URL(request.url).pathname;
+          const bodyLimit = bodyPath === MCP_INBOUND_PATH || bodyPath === `${AGENT_API_PATH}/runs` ? MCP_MAX_REQUEST_BYTES : MAX_BODY_BYTES;
           const declared = request.headers.get("content-length");
           if (declared !== null && (!Number.isSafeInteger(Number(declared)) || Number(declared) < 0 || Number(declared) > bodyLimit)) {
             return jsonResponse(413, { code: "payload_too_large", message: "Request body is too large." });
@@ -1790,6 +1793,20 @@ export async function startAdminConsole(options: {
         return operator ? { ...base, platform: platformPort() } : base;
       };
       service.setAdmin({ context: principal => controlContextFor(principal), tenant: tenantClient, isOperator: isOperatorAccount });
+      /** The one resolver of a personal `mcp`-scoped bearer, shared by inbound MCP and the Agent API. Only the bearer is a credential: a cookie session, even a valid one, never authenticates either. */
+      const mcpBearerPrincipal = (authorization: string | null): McpPrincipal | null => {
+        const bearer = /^Bearer (vlu_[A-Za-z0-9_-]{43})$/u.exec(authorization ?? "")?.[1];
+        const access = bearer === undefined ? null : registry.accounts().getMcpAccessPrincipal(bearer, origin);
+        if (bearer === undefined || access === null) return null;
+        const expiresAt = registry.accounts().getAccessTokenExpiry(bearer, origin, "mcp");
+        return { userId: access.user.userId, displayName: access.user.displayName, preset: access.preset,
+          ...(expiresAt === null ? {} : { credentialExpiresAt: expiresAt }), ...(isOperatorAccount(access.user.userId) ? { operator: true as const } : {}) };
+      };
+      accountContext.agentApi = new AgentApiHttp({
+        authenticate: request => mcpBearerPrincipal(request.headers.get("authorization")),
+        service,
+        context: principal => baseContextFor(principal),
+      });
       accountContext.mcpInbound = new McpInboundHttp({
         authenticate: (request): McpAuthResult => {
           const authorization = request.headers.get("authorization");
@@ -1802,12 +1819,10 @@ export async function startAdminConsole(options: {
             }
             return { ok: true, principal: { userId: "", displayName: "anonymous", anonymous: true } };
           }
-          const bearer = /^Bearer (vlu_[A-Za-z0-9_-]{43})$/u.exec(authorization)?.[1];
-          // Only the bearer is a credential: a cookie session, even a valid one, never authenticates MCP.
-          const access = bearer === undefined ? null : registry.accounts().getMcpAccessPrincipal(bearer, origin);
-          return access === null
+          const principal = mcpBearerPrincipal(authorization);
+          return principal === null
             ? { ok: false, status: 401, code: "unauthorized", message: "A personal mcp-scoped access token is required." }
-            : { ok: true, principal: { userId: access.user.userId, displayName: access.user.displayName, preset: access.preset, ...(() => { const at = registry.accounts().getAccessTokenExpiry(bearer!, origin, "mcp"); return at === null ? {} : { credentialExpiresAt: at }; })(), ...(isOperatorAccount(access.user.userId) ? { operator: true as const } : {}) } };
+            : { ok: true, principal };
         },
         createAnonymousSession: (recoveryCode?: string) => {
           const session = recoveryCode === undefined ? service.createGuestSession() : service.recoverGuestSession(recoveryCode);
@@ -2081,6 +2096,8 @@ interface ConsoleAccountContext {
   a2a: A2aInboundServer | null;
   /** Inbound MCP endpoint (`/api/mcp/v1`, personal `mcp`-scoped bearer only). Parent and account workers each mount one. */
   mcpInbound?: McpInboundHttp | null;
+  /** Owner-door Agent API (`/api/agent/v1`), parent only; same bearer as MCP. */
+  agentApi?: AgentApiHttp | null;
   /** Root-only reference check shared by personal HTTP/CLI and MCP deletion. */
   agentHasGroupGrant?: ((ownerAccountId: string, agentId: string) => boolean) | undefined;
   workers: AccountWorkerPool | null;
@@ -2259,6 +2276,8 @@ async function handleRequest(
     const artifact = await handleArtifactRequest(url, dataRoot);
     if (artifact !== null) return artifact;
   }
+  const agentApi = await accounts.agentApi?.handle(request);
+  if (agentApi != null) return agentApi;
   const mcpInbound = await accounts.mcpInbound?.handle(request);
   if (mcpInbound != null) return mcpInbound;
   const loginLink = await accounts.loginLinks?.handle(request);

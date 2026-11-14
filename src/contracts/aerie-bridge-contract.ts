@@ -77,7 +77,7 @@ async function chatExport(name: "CHAT_SESSION_CAPABILITY_KEYS" | "CHAT_AGENT_ROW
   } catch { return null; }
 }
 
-function taskPayloadKeys(): string[] {
+export function taskPayloadKeys(): string[] {
   const agent = { ownerAccountId: "o", agentId: "a", revision: 1 };
   const view = {
     request: { requestId: "t", revision: 1, agent, createdAt: 0, revokedAt: null, team: null },
@@ -86,7 +86,7 @@ function taskPayloadKeys(): string[] {
   return uniq(Object.keys(taskPayload(view as never)));
 }
 
-function sortKeys<T>(value: T): T {
+export function sortKeys<T>(value: T): T {
   if (Array.isArray(value) || value === null || typeof value !== "object") return value;
   return Object.fromEntries(Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
     .map(([key, item]) => [key, sortKeys(item)])) as T;

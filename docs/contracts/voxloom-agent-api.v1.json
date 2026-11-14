@@ -1,0 +1,212 @@
+{
+  "agentRowKeys": [
+    "access",
+    "agentId",
+    "callable",
+    "enabled",
+    "kind",
+    "name",
+    "ownerAccountId",
+    "ref",
+    "revision",
+    "serviceProfile"
+  ],
+  "agentRowOptionalKeys": [
+    "entry",
+    "modelSource",
+    "ownerLabel"
+  ],
+  "basePath": "/api/agent/v1",
+  "capabilities": {
+    "approvals": true,
+    "context": true,
+    "events": "sse",
+    "files": true,
+    "runs": true,
+    "tokenStreaming": true
+  },
+  "context": {
+    "kinds": [
+      "file",
+      "note",
+      "selection"
+    ],
+    "maxItems": 8,
+    "maxLabelChars": 200,
+    "maxTextChars": 32000,
+    "maxTotalTextChars": 64000,
+    "renderedInputMaxBytes": 65536
+  },
+  "errors": [
+    {
+      "code": "confirmation_required",
+      "status": 409
+    },
+    {
+      "code": "events_expired",
+      "status": 410
+    },
+    {
+      "code": "idempotency_conflict",
+      "status": 409
+    },
+    {
+      "code": "internal_error",
+      "status": 500
+    },
+    {
+      "code": "invalid_request",
+      "status": 400
+    },
+    {
+      "code": "method_not_allowed",
+      "status": 405
+    },
+    {
+      "code": "not_found",
+      "status": 404
+    },
+    {
+      "code": "not_granted",
+      "status": 403
+    },
+    {
+      "code": "payload_too_large",
+      "status": 413
+    },
+    {
+      "code": "revision_conflict",
+      "status": 409
+    },
+    {
+      "code": "unauthorized",
+      "status": 401
+    },
+    {
+      "code": "unavailable",
+      "status": 503
+    },
+    {
+      "code": "unsupported_media_type",
+      "status": 415
+    }
+  ],
+  "files": {
+    "maxFileBytes": 524288,
+    "maxFiles": 8,
+    "maxTotalBytes": 2097152
+  },
+  "limits": {
+    "idempotencyKey": 200,
+    "input": 64000,
+    "reply": 4000
+  },
+  "revision": 1,
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/agents",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/meta",
+      "auth": false
+    },
+    {
+      "method": "POST",
+      "path": "/runs",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/runs/:id",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/runs/:id/approvals/:approvalId",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/runs/:id/cancel",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/runs/:id/events",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/runs/:id/reply",
+      "auth": true
+    }
+  ],
+  "runEvents": {
+    "kinds": [
+      "body.commit",
+      "body.delta",
+      "body.reset",
+      "body.start",
+      "question",
+      "stage",
+      "status",
+      "terminal"
+    ],
+    "stageCodes": [
+      "reply_started",
+      "run_started",
+      "tool_batch",
+      "tool_batch_done"
+    ],
+    "statusCodes": [
+      "received",
+      "running",
+      "waiting_account",
+      "waiting_approval",
+      "waiting_input"
+    ],
+    "terminalCodes": [
+      "cancelled",
+      "completed",
+      "failed",
+      "not_started",
+      "partial",
+      "stream_lost"
+    ]
+  },
+  "runViewKeys": [
+    "agent",
+    "approvals",
+    "attention",
+    "attentionSource",
+    "cancellationRequested",
+    "collaboration",
+    "createdAt",
+    "input",
+    "mcpApprovals",
+    "question",
+    "result",
+    "revision",
+    "revokedAt",
+    "selfApprovals",
+    "status",
+    "taskId",
+    "team",
+    "title"
+  ],
+  "sse": {
+    "eventNames": [
+      "error",
+      "run"
+    ],
+    "keepaliveMs": 8000,
+    "resume": [
+      "Last-Event-ID",
+      "after"
+    ]
+  },
+  "version": 1
+}

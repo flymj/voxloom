@@ -1,0 +1,204 @@
+import type { PersonalToolsService } from "../../accounts/personal-tools/service.ts";
+import { PersonalControlError } from "../../accounts/personal-tools/control-validation.ts";
+import type { LoggedEvent } from "../../accounts/personal-tools/run-events/model.ts";
+import { BUILD_INFO } from "../../build-info.ts";
+import { McpToolError, MCP_MAX_REQUEST_BYTES, optionalInteger, parseAgentRef, requireRevision, requireString, taskPayload, type McpPrincipal } from "../../control/catalog.ts";
+import { cancelTaskView, decideTaskApproval, isTerminalTask, listAgentPayloads, parseSubmitFiles, submitTask, type AgentListContext } from "../../control/task-ops.ts";
+import { readBoundedBody } from "../../mcp/inbound/http.ts";
+import { parseContext, renderRunInput } from "./context.ts";
+import {
+  AGENT_API_CAPABILITIES, AGENT_API_ERRORS, AGENT_API_LIMITS, AGENT_API_PATH, AGENT_API_SSE, AGENT_API_VERSION, AgentApiError, type AgentApiErrorCode,
+} from "./contract.ts";
+
+export interface AgentApiOptions {
+  /** Bearer only: a cookie, even a valid session, is never an Agent API credential. Null means unauthenticated. */
+  authenticate(request: Request): McpPrincipal | null;
+  service: PersonalToolsService;
+  /** Agent catalog and publication context for a principal (the same one `list_agents` / `submit_task` use). */
+  context(principal: McpPrincipal): AgentListContext;
+}
+
+const SECURITY_HEADERS = { "cache-control": "no-store", "x-content-type-options": "nosniff" } as const;
+const json = (body: unknown, status = 200): Response => Response.json(body, { status, headers: SECURITY_HEADERS });
+const failure = (error: AgentApiError): Response => json({ code: error.code, message: error.message }, error.status);
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** Maps core and MCP-tool failures onto the closed code set; internal messages never reach the wire. */
+export function toAgentApiError(error: unknown): AgentApiError {
+  if (error instanceof AgentApiError) return error;
+  if (error instanceof McpToolError) {
+    const codes = new Set<string>(AGENT_API_ERRORS.map(item => item.code));
+    if (error.code === "invalid_arguments") return new AgentApiError("invalid_request", error.message);
+    if (error.code === "anonymous_execution_required") return new AgentApiError("not_granted", "This Agent is not open to your account.");
+    if (error.code === "team_unavailable" || error.code === "team_selection_required") return new AgentApiError("unavailable", "The Agent cannot run this request now.");
+    if (error.code === "auth_required") return new AgentApiError("unauthorized", "A personal mcp-scoped access token is required.");
+    if (codes.has(error.code)) return new AgentApiError(error.code as AgentApiErrorCode, error.message);
+    return new AgentApiError("internal_error", "The operation could not be completed.");
+  }
+  if (error instanceof PersonalControlError) {
+    switch (error.code) {
+      case "NOT_FOUND": return new AgentApiError("not_found", "The requested object does not exist for this account.");
+      case "CONFLICT": return new AgentApiError("revision_conflict", "The object changed since the expected revision.");
+      case "INVALID_INPUT": return new AgentApiError("invalid_request", "The request was refused as invalid.");
+      case "UNAVAILABLE": return new AgentApiError("unavailable", "The service is unavailable right now.");
+      default: return new AgentApiError("unavailable", "The Agent cannot run this request now.");
+    }
+  }
+  return new AgentApiError("internal_error", "The operation could not be completed.");
+}
+
+function rejectUnknown(body: Record<string, unknown>, allowed: readonly string[]): void {
+  if (Object.keys(body).some(key => !allowed.includes(key))) throw new AgentApiError("invalid_request", "The request has unknown fields.");
+}
+
+/**
+ * Owner-door Agent API (`/api/agent/v1`): a projection of the personal-task core for the account's own apps. Parent
+ * process only. Runs are admitted exactly like MCP `submit_task` for an authenticated principal.
+ */
+export class AgentApiHttp {
+  constructor(private readonly options: AgentApiOptions) {}
+
+  async handle(request: Request): Promise<Response | null> {
+    const url = new URL(request.url);
+    if (url.pathname !== AGENT_API_PATH && !url.pathname.startsWith(`${AGENT_API_PATH}/`)) return null;
+    try {
+      const rest = url.pathname.slice(AGENT_API_PATH.length).split("/").slice(1).map(part => { try { return decodeURIComponent(part); } catch { return "\u0000"; } });
+      if (rest.length === 1 && rest[0] === "meta") {
+        if (request.method !== "GET") throw new AgentApiError("method_not_allowed", "GET is required.");
+        return json({ product: "voxloom", version: BUILD_INFO.version, api: { agent: AGENT_API_VERSION }, capabilities: AGENT_API_CAPABILITIES });
+      }
+      const principal = this.options.authenticate(request);
+      if (principal === null) throw new AgentApiError("unauthorized", "A personal mcp-scoped access token is required.");
+      const [head, id, action, approvalId] = rest;
+      const allow = (method: string): void => { if (request.method !== method) throw new AgentApiError("method_not_allowed", `${method} is required.`); };
+      if (rest.length === 1 && head === "agents") {
+        allow("GET");
+        return json({ agents: listAgentPayloads(this.options.context(principal), principal) });
+      }
+      if (head === "runs") {
+        if (rest.length === 1) { allow("POST"); return await this.create(request, principal); }
+        if (id === undefined || id === "" || id.length > 128 || id.includes("\u0000")) throw new AgentApiError("not_found", "Run not found.");
+        if (rest.length === 2) { allow("GET"); return json({ run: taskPayload(await this.options.service.task(principal.userId, id)) }); }
+        if (rest.length === 3 && action === "events") { allow("GET"); return await this.events(request, principal, id, url); }
+        if (rest.length === 3 && action === "reply") {
+          allow("POST");
+          const body = await this.body(request, ["expectedRevision", "message"]);
+          const view = await this.options.service.replyTask(principal.userId, id, requireRevision(body.expectedRevision, "expectedRevision"),
+            requireString(body.message, "message", 1, AGENT_API_LIMITS.reply.maxChars));
+          return json({ run: taskPayload(view) });
+        }
+        if (rest.length === 3 && action === "cancel") {
+          allow("POST");
+          return json({ run: taskPayload(await cancelTaskView(this.options.service, principal.userId, id)) });
+        }
+        if (rest.length === 4 && action === "approvals" && approvalId !== undefined && approvalId !== "" && approvalId.length <= 200) {
+          allow("POST");
+          const body = await this.body(request, ["expectedRevision", "decision"]);
+          // Never default an approval: an omitted decision is not consent.
+          if (body.decision !== "approve" && body.decision !== "reject") throw new AgentApiError("invalid_request", "decision must be approve or reject.");
+          const view = await decideTaskApproval(this.options.service, principal.userId, id, approvalId, requireRevision(body.expectedRevision, "expectedRevision"), body.decision);
+          return json({ run: taskPayload(view) });
+        }
+      }
+      throw new AgentApiError("not_found", "Unknown Agent API route.");
+    } catch (error) {
+      return failure(toAgentApiError(error));
+    }
+  }
+
+  private async body(request: Request, allowed: readonly string[]): Promise<Record<string, unknown>> {
+    if (request.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json") {
+      throw new AgentApiError("unsupported_media_type", "application/json is required.");
+    }
+    const declared = Number(request.headers.get("content-length") ?? "0");
+    if (Number.isFinite(declared) && declared > MCP_MAX_REQUEST_BYTES) throw new AgentApiError("payload_too_large", "Request body is too large.");
+    let parsed: unknown;
+    try {
+      const bytes = await readBoundedBody(request, MCP_MAX_REQUEST_BYTES);
+      if (bytes === null) throw new AgentApiError("payload_too_large", "Request body is too large.");
+      parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    } catch (error) {
+      if (error instanceof AgentApiError) throw error;
+      throw new AgentApiError("invalid_request", "The request body must be valid JSON.");
+    }
+    if (!isRecord(parsed)) throw new AgentApiError("invalid_request", "The request body must be a JSON object.");
+    rejectUnknown(parsed, allowed);
+    return parsed;
+  }
+
+  private async create(request: Request, principal: McpPrincipal): Promise<Response> {
+    const body = await this.body(request, ["agent", "input", "idempotencyKey", "context", "files"]);
+    if (!isRecord(body.agent)) throw new AgentApiError("invalid_request", "agent must be {ownerAccountId, agentId}.");
+    rejectUnknown(body.agent, ["ownerAccountId", "agentId"]);
+    const ref = parseAgentRef(body.agent);
+    if (ref === null) throw new AgentApiError("invalid_request", "agent must be a stable Agent reference.");
+    const input = requireString(body.input, "input", 1, AGENT_API_LIMITS.input.maxChars);
+    const idempotencyKey = requireString(body.idempotencyKey, "idempotencyKey", 1, AGENT_API_LIMITS.idempotencyKey.maxChars);
+    const rendered = renderRunInput(input, parseContext(body.context));
+    // The Runtime refuses larger task input; say so as a size error rather than a generic invalid request.
+    if (Buffer.byteLength(rendered, "utf8") > AGENT_API_LIMITS.renderedInputMaxBytes) throw new AgentApiError("payload_too_large", "Input and context exceed the task input limit.");
+    const uploads = parseSubmitFiles(body.files);
+    const context = this.options.context(principal);
+    const view = await submitTask(this.options.service, context.agents, principal, { ref, input: rendered, idempotencyKey, uploads });
+    return json({ run: taskPayload(view) }, 201);
+  }
+
+  private async events(request: Request, principal: McpPrincipal, taskId: string, url: URL): Promise<Response> {
+    const { service } = this.options;
+    await service.task(principal.userId, taskId); // ownership, mapped to not_found
+    const resume = request.headers.get("last-event-id") ?? url.searchParams.get("after");
+    let after = 0;
+    if (resume !== null) {
+      if (!/^\d{1,15}$/u.test(resume)) throw new AgentApiError("invalid_request", "The resume position must be a non-negative integer.");
+      after = optionalInteger(Number(resume), "after", 0, Number.MAX_SAFE_INTEGER) ?? 0;
+    }
+    const encoder = new TextEncoder();
+    let closed = false;
+    const stream = new ReadableStream<Uint8Array>({
+      start: (controller) => {
+        const send = (text: string): void => { if (!closed) controller.enqueue(encoder.encode(text)); };
+        const stop = (): void => { closed = true; };
+        request.signal.addEventListener("abort", stop, { once: true });
+        void (async () => {
+          let cursor = after;
+          let lastWrite = Date.now();
+          let statusAt = 0;
+          try {
+            while (!closed) {
+              let page = service.taskEventsPage(principal.userId, taskId, cursor, 500);
+              if (page.expired) { send(`event: ${AGENT_API_SSE.errorEvent}\ndata: ${JSON.stringify({ code: "events_expired" })}\n\n`); break; }
+              // The task view is a heavier read than a log page: while idle, look for a terminal status once a second.
+              if (page.events.length === 0 && Date.now() - statusAt >= AGENT_API_SSE.statusMs && (statusAt = Date.now()) > 0
+                && isTerminalTask((await service.task(principal.userId, taskId)).status)) {
+                // The status is read before the log: events written before it turned terminal are visible now.
+                page = service.taskEventsPage(principal.userId, taskId, cursor, 500);
+                if (page.events.length === 0) break;
+              }
+              let terminal = false;
+              for (const logged of page.events) {
+                const { readSeq, at, event } = logged as LoggedEvent;
+                send(`id: ${readSeq}\nevent: ${AGENT_API_SSE.runEvent}\ndata: ${JSON.stringify({ readSeq, at, event })}\n\n`);
+                cursor = readSeq;
+                if (event.kind === "terminal") terminal = true;
+              }
+              if (page.events.length > 0) lastWrite = Date.now();
+              if (terminal) break;
+              if (page.next !== null) continue;
+              if (Date.now() - lastWrite >= AGENT_API_SSE.keepaliveMs) { send(": keepalive\n\n"); lastWrite = Date.now(); }
+              await Bun.sleep(AGENT_API_SSE.pollMs);
+            }
+          } catch {
+            send(`event: ${AGENT_API_SSE.errorEvent}\ndata: ${JSON.stringify({ code: "internal_error" })}\n\n`);
+          } finally {
+            request.signal.removeEventListener("abort", stop);
+            if (!closed) { closed = true; try { controller.close(); } catch { /* already cancelled */ } }
+          }
+        })();
+      },
+      cancel: () => { closed = true; },
+    });
+    return new Response(stream, {
+      headers: { ...SECURITY_HEADERS, "content-type": "text/event-stream; charset=utf-8", "x-accel-buffering": "no" },
+    });
+  }
+}
