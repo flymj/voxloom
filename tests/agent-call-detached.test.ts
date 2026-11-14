@@ -13,7 +13,7 @@ const NOW = Date.parse("2026-11-12T00:00:00Z");
 const cleanups: Array<() => void> = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });
 
-function fixture(options: { host?: boolean; targets?: Partial<CallableAgent>[] } = {}) {
+function fixture(options: { host?: boolean; targets?: Partial<CallableAgent>[]; maxChildrenPerTask?: number } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "agent-call-detached-unit-")));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const control = PersonalControlStore.open(root, { isUserEnabled: () => true });
@@ -29,6 +29,7 @@ function fixture(options: { host?: boolean; targets?: Partial<CallableAgent>[] }
     ownerAccountId: USER, agentId: i === 0 ? "child" : `child${i}`, revision: 1, name: `Child${i}`, summary: "", maxTaskRuntimeSeconds: 300, ...t }));
   const coordinator = new AgentCallCoordinator({
     store, now: () => NOW, ...(options.host === false ? {} : { detached: host }),
+    ...(options.maxChildrenPerTask === undefined ? {} : { globalLimits: () => ({ maxChildrenPerTask: options.maxChildrenPerTask!, maxDepth: 4 }) }),
     callableAgents: () => targets,
     startChild: async input => { started.push({ requestId: input.requestId, detached: input.detached === true, deadlineAt: input.parent.deadlineAt }); return { childRequestId: input.requestId }; },
     replyChild: async () => undefined, cancelChild: async (_user, id) => { cancelled.push(id); },
@@ -86,7 +87,7 @@ test("a detached call is recorded as detached, runs on its own clock under the h
 });
 
 test("detached children count toward the per-task budget and the cycle check", async () => {
-  const f = fixture();
+  const f = fixture({ maxChildrenPerTask: 6 });
   for (let i = 0; i < 6; i += 1) {
     await f.submit("lead-b", "child");
     // Settle each one: the conversation bound of four must not be what stops the sixth.
