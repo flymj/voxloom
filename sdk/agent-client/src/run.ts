@@ -34,6 +34,7 @@ export async function run(backend: AgentBackend, input: StartRunInput, options: 
 
 /** Major must match; the server's revision may be higher or lower, so read `meta.api.agent.revision` before using newer features. */
 export function checkCompatible(meta: Meta): { ok: true } | { ok: false; reason: string } {
+  if (meta?.backend === "a2a") return { ok: false, reason: "This peer speaks A2A, not the VoxLoom Agent API." };
   const major = meta?.api?.agent?.major;
   if (typeof major !== "number") return { ok: false, reason: "The server does not report an Agent API version." };
   if (major !== API_MAJOR) return { ok: false, reason: `The server speaks Agent API v${major}; this client speaks v${API_MAJOR}.` };

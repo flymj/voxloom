@@ -1,6 +1,6 @@
 import { ERROR_CODES } from "./constants.ts";
 
-/** A failed Agent API call. `code` is one of ERROR_CODES for anything the server sent; unknown codes pass through. */
+/** A failed call. `code` is one of ERROR_CODES for anything the server sent, or CLIENT_ERROR_CODES for what the SDK raised itself; unknown codes pass through. */
 export class AgentApiError extends Error {
   code: string;
   /** The HTTP status; 0 when no response was received (network failure, lost event stream). */

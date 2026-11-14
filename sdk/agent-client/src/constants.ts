@@ -23,3 +23,10 @@ export const CONTEXT_KINDS = ["selection", "file", "note"] as const;
 export const BUNDLE_MEDIA_TYPE = "application/vnd.voxloom.agent-bundle+zip";
 export const BUNDLE_MEMORY_MODES = ["none", "agent", "agent+person"] as const;
 export const BUNDLE_KNOWLEDGE_MODES = ["none", "describe"] as const;
+
+/**
+ * Codes the SDK itself raises on the client, outside the server contract (which stays closed). `unsupported`: the
+ * backend cannot do what was asked (the A2A backend has no approvals, files or bundles). `unavailable` with status 0 is
+ * the existing transport-failure convention and is part of ERROR_CODES.
+ */
+export const CLIENT_ERROR_CODES = ["unsupported"] as const;

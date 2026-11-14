@@ -110,8 +110,8 @@ standing repository rule); knowledge is simply absent until an endpoint is confi
 skills, optionally memory (opt-in per export, off by default), knowledge by reference (a share) by default.
 Credentials never travel; missing model/credential states stay explicit on import.
 
-**D10 — Network.** A2A enters the default build with agent-card listing; scoped keys and the existing share and
-consent rules govern it. No new protocol.
+**D10 — Network.** A2A stays opt-in on the server (decided by the owner 2026-11-14); the SDK ships an A2A backend. Agent-card listing, scoped keys and the existing share and
+consent rules govern it when the feature is enabled. No new protocol.
 
 **D11 — A standalone desktop app is a shell around a sidecar.** (Added 2026-11-14 on the owner's request: an Electron
 app that works with VoxLoom, and with other bots.) The app does not embed VoxLoom's code; it starts the `voxloom`
@@ -142,7 +142,7 @@ every other consumer. What this requires of VoxLoom, and nothing more:
 | S3 | Personal mode (implicit owner, supervised same-user executor, local key) | S1 |
 | S4 | Consumers: Aerie `@agent` through the SDK (replacing its diverged client for task runs); Prism external-agent preset | S2 |
 | S5 | Portable bundle with opt-in memory; import on another instance | — |
-| S6 | A2A in the default build, card listing; A2A backend in the SDK | S2 |
+| S6 | A2A stays opt-in on the server (decided by the owner 2026-11-14); A2A backend in the SDK (`@voxloom/agent-client/a2a`) | S2 |
 | S7 | Conversations on the Agent API (additive revision) | S1 |
 | S8 | Desktop shell (separate repository): sidecar launch, IPC bridge, hotkey/tray, Workbench window | S2, S3 |
 

@@ -1,6 +1,7 @@
 import { API_BASE_PATH, BUNDLE_MEDIA_TYPE, SSE_EVENT_NAMES } from "./constants.ts";
 import { AgentApiError, errorFromResponse } from "./errors.ts";
 import { readSse } from "./sse.ts";
+import { abortError, sleep } from "./util.ts";
 import type { AgentBackend, AgentInfo, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunView, StartRunInput } from "./types.ts";
 
 export interface AgentClientOptions {
@@ -16,22 +17,6 @@ export interface AgentClientOptions {
 /** Consecutive failed attempts after which an event stream gives up. */
 export const MAX_STREAM_FAILURES = 5;
 const defaultDelay = (attempt: number): number => Math.min(5_000, 200 * 2 ** (attempt - 1));
-
-function abortError(signal: AbortSignal): Error {
-  if (signal.reason instanceof Error) return signal.reason;
-  const error = new Error("aborted");
-  error.name = "AbortError";
-  return error;
-}
-
-function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) { reject(abortError(signal)); return; }
-    const onAbort = (): void => { clearTimeout(timer); reject(abortError(signal!)); };
-    const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, ms);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-}
 
 const lost = (reason: string): AgentApiError => new AgentApiError("unavailable", `The event stream was lost: ${reason}`, 0);
 
@@ -124,7 +109,7 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
   }
 
   return {
-    meta: async () => await json<Meta>("/meta", { auth: false }),
+    meta: async () => ({ backend: "agent-api", ...await json<Meta>("/meta", { auth: false }) }),
     agents: async () => (await json<{ agents: AgentInfo[] }>("/agents")).agents,
     startRun: async (input: StartRunInput) => (await json<{ run: RunView }>("/runs", {
       method: "POST",
