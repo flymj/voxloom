@@ -102,6 +102,8 @@ export class AccountHttp {
       accountHasData?: (userId: string) => Promise<boolean> | boolean;
       /** Platform paths: the merged auto account's seeded tenant directory is removed from here. */
       platformPaths?: VoxLoomPaths;
+      /** Personal mode only: refuse `POST /api/auth/v1/register` with `registration_closed`. Absent keeps registration as it is. */
+      registrationClosed?: boolean;
       /** Display names of the enabled DingTalk robots, for the "no identity yet" instruction of 我的账号. */
       robotNames?: () => string[];
       /** DMs a staff identity (the coordinator's `notifyIdentity`). */
@@ -112,11 +114,13 @@ export class AccountHttp {
     this.#resolveAgent = options.resolveAgent;
     this.#accountHasData = options.accountHasData;
     this.#platformPaths = options.platformPaths;
+    this.#registrationClosed = options.registrationClosed === true;
     this.#robotNames = options.robotNames;
     this.#notifyIdentity = options.notifyIdentity;
   }
 
   readonly #platformPaths: VoxLoomPaths | undefined;
+  readonly #registrationClosed: boolean;
   readonly #robotNames: (() => string[]) | undefined;
   readonly #notifyIdentity: ((identity: { clientId: string; corpId: string; subjectId: string }, dedupeKey: string, text: string) => boolean) | undefined;
 
@@ -237,6 +241,7 @@ export class AccountHttp {
         return new Response(null, { status: 204, headers: { "cache-control": "no-store", "set-cookie": this.#cookie("", 0) } });
       }
       const registering = path === "/api/auth/v1/register";
+      if (registering && this.#registrationClosed) throw new AccountHttpError(403, "registration_closed", "Registration is closed while VoxLoom runs in personal mode.");
       const parsed = registering ? registerSchema.parse(body) : loginSchema.parse(body);
       const key = `${registering ? "register" : "login"}:${parsed.username.toLowerCase()}`;
       if (!this.#admit(key)) {

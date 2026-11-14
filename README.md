@@ -177,6 +177,27 @@ bearer only. The generated contract is `docs/contracts/voxloom-agent-api.v1.json
 - Discovery: a running server writes `<data dir>/endpoint.json`; `voxloom endpoint [--json]` prints it with the saved
   login (`--with-token` also prints the key).
 
+### Personal mode
+
+`voxloom [--data-dir PATH] up [--port N] [--exit-with-parent] [--json]` is the one-command setup for one owner on one
+machine. It starts only the console server, bound to 127.0.0.1 (`--port 0` takes any free port), and then: creates the
+owner account on a fresh data directory (named after your OS user, with a random password nobody sees) or reuses the single
+existing one (more than one enabled account is refused: that is a server); mints a fresh local access key for the actual
+port and saves it as the CLI login, so `voxloom ask`, `voxloom endpoint` and the SDK work with no login step; starts and
+supervises a same-user `agent-executor` (restarted with backoff, ended with `up`, never left behind if `up` dies); and
+creates a default "Assistant" Agent when the owner has none. It prints the endpoint and the state of executor, model and
+Agent. A missing shared model is reported with the `provisions` commands that fix it, never hidden. Registration is closed
+while it runs, and only one `up` runs per data directory (a second one exits with code 7 and names the running endpoint).
+
+The trade-off, stated plainly: in personal mode the Agent's tools run **with your OS user's rights**, not behind the
+isolated executor account. Use it on your own machine for your own Agents; a multi-account server keeps the isolated
+executor, and `up` refuses a data directory configured for dedicated executors. An executor link configured through the
+environment (an installed executor) is used as is, and `up` starts none.
+
+For apps that spawn VoxLoom as a sidecar: `--exit-with-parent` stops `up` (executor included) when its stdin closes, so a
+crashed shell leaves no server behind; `--json` prints one `{"event":"ready","origin",...}` line on stdout when ready;
+SIGINT/SIGTERM stop it cleanly and remove `endpoint.json` and the lock.
+
 ## Terminal chat and shared rooms
 
 `pzone-chat` can use VoxLoom accounts and Agents without a PZone server or

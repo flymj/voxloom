@@ -235,6 +235,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] robot policy|unbind --binding ID --expected-revision N [--confirm intent|always] [--hourly N] [--daily N] [--enable|--disable] [--json]
   voxloom [--data-dir PATH] coding projection verify --installation ID [--json]
   voxloom [--data-dir PATH] console [--port N] [--host ADDR] [--public-origin ORIGIN]
+  voxloom [--data-dir PATH] up [--port N] [--exit-with-parent] [--json]  # personal mode: one owner on this machine. Starts the console on 127.0.0.1 (--port 0 = any free port), creates or reuses the single owner account, mints a local key for voxloom ask/endpoint, starts and supervises a same-user executor and creates a default Agent; prints endpoint, executor/model/agent state. The Agent's tools run with YOUR OS rights (multi-account servers use the isolated executor). Registration is closed while it runs; one instance per data directory (exit 7 if running). --exit-with-parent stops when stdin closes (for apps that spawn it); --json prints one {"event":"ready",...} line
   voxloom [--data-dir PATH] app [--port N] [--host ADDR] [--public-origin ORIGIN] [--no-open]
   voxloom [--data-dir PATH] serve [--workbench-port N] [--workbench-host ADDR] [--public-origin ORIGIN]
   voxloom [--data-dir PATH] tick [--until-idle] [--max-jobs N] [--json]
@@ -3320,6 +3321,19 @@ export async function runCli(
         await console.stop();
       }
       return success("VoxLoom console stopped", false);
+    }
+    if (command === "up") {
+      // Personal mode: one owner, one machine. Everything is in src/personal/; only the console server starts (never `serve`).
+      installRootProcessLogging(invocation.paths);
+      const options = parseOptions(args, ["--port"], ["--exit-with-parent", "--json"]);
+      const rawPort = options.values.get("--port");
+      if (rawPort !== undefined && (!/^\d+$/u.test(rawPort) || Number(rawPort) > 65_535)) throw new Error("--port must be an integer from 0 to 65535");
+      const { runUp } = await import("./personal/up.ts");
+      const result = await runUp({
+        paths: invocation.paths, json: invocation.json || options.flags.has("--json"), exitWithParent: options.flags.has("--exit-with-parent"),
+        ...(rawPort === undefined ? {} : { port: Number(rawPort) }), shutdown: waitForShutdownSignal,
+      });
+      return { code: result.code, stdout: "", stderr: "" };
     }
     if (command === "tick") {
       const options = parseOptions(args, ["--max-jobs"], ["--until-idle"]);
