@@ -28,6 +28,7 @@ import { handleOpsAdminRequest, isOpsAdminPath } from "./ops-admin-api.ts";
 import MarkdownIt from "markdown-it";
 import { reportSigningKey, verifyArtifactSignature, verifyReportSignature } from "./report-link.ts";
 import { publishConsoleOrigin, removeConsoleOrigin } from "./console-origin.ts";
+import { connectableOrigin, removeEndpointFile, writeEndpointFile } from "./endpoint-file.ts";
 import { RunLogStore } from "../runtime/run-log-store.ts";
 import { OpsRuntimeServices } from "../ops/runtime-services.ts";
 import { OpsTaskWorker } from "../ops/task-worker.ts";
@@ -874,6 +875,7 @@ export async function startAdminConsole(options: {
   let stopPromise: Promise<void> | null = null;
   let origin = "";
   let originPublished = false;
+  let endpointPublished = false;
   let reconcileTimer: ReturnType<typeof setInterval> | null = null;
   let pumpTimer: ReturnType<typeof setInterval> | null = null;
   let pumpPending: Promise<void> | null = null;
@@ -1882,6 +1884,11 @@ export async function startAdminConsole(options: {
       pumpTimer = setInterval(pumpTick, 5000);
       pumpTimer.unref?.();
     }
+    // Last, so a client that finds the file can already use every route it advertises. Root process only.
+    if (!accountContext.worker && server.port !== undefined) {
+      writeEndpointFile(options.paths.root, { origin: connectableOrigin(hostname, server.port), audience: origin, pid: process.pid });
+      endpointPublished = true;
+    }
     return {
       origin,
       openUrl: `${origin}/#token=${encodeURIComponent(token)}`,
@@ -1919,6 +1926,7 @@ export async function startAdminConsole(options: {
         workspaces.close();
         registry.close();
         if (originPublished) removeConsoleOrigin(options.paths.root);
+        if (endpointPublished) removeEndpointFile(options.paths.root, process.pid);
         if (twinStopError) throw twinStopError;
         })();
       },
@@ -1948,6 +1956,7 @@ export async function startAdminConsole(options: {
     workspaces.close();
     registry.close();
     if (originPublished) removeConsoleOrigin(options.paths.root);
+    if (endpointPublished) removeEndpointFile(options.paths.root, process.pid);
     throw error;
   }
 }

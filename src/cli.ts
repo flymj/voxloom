@@ -258,6 +258,8 @@ const HELP = `Usage:
   voxloom mcp serve [--server URL] [--account ID]  # stdio bridge; rechecks the bound profile on every request, never starts local VoxLoom; explicit VOXLOOM_MCP_TOKEN requires matching VOXLOOM_MCP_ORIGIN and cannot combine with --account
   voxloom mcp serve --server URL --anonymous  # discovery only, no profile/env identity fallback; conflicts with --account or an explicit token
   voxloom [--data-dir PATH] mcp profiles [--json]  # read-only local discovery: {profiles:[{origin,accountId,username?}]}; no tokens, registry or business-directory creation
+  voxloom ask [--agent NAME] [--server URL] [--context-file PATH]... [--note TEXT]... [--json] [--no-input] [PROMPT...]  # run one of your Agents from the shell and stream the answer; piped stdin is the prompt (or context); exit 0 done, 1 failed, 2 usage, 3 needs input, 4 needs approval, 5 not connected, 130 cancelled
+  voxloom [--data-dir PATH] endpoint [--json] [--with-token] [--server URL]  # the running local server from endpoint.json and the saved login for it; the key is printed only with --with-token; exit 5 when no server runs or no login exists for the key
   voxloom my status|logout [--server URL] [--json]  # logout clears locally even offline; warns/nonzero if remote revocation is unconfirmed
   voxloom my team list|show --team ID|add --coordinator ID --member ID [--member ID ...] [--name NAME]|export --team ID|apply --file team.json [--team ID] [--expected-revision N] [--dry-run] [--ack KEY]|enable|disable|delete --team ID [--expected-revision N]
   voxloom my team check --team ID|preview --team ID [--revision N]|run --team ID --input TEXT [--expected-revision N] [--idempotency-key KEY]|runs --team ID [--limit N]|limits  # check exits 1 unless the team is ready
@@ -3243,6 +3245,16 @@ export async function runCli(
       return args[0] === "serve"
         ? await runMcpServe(args.slice(1), { paths: invocation.paths })
         : runMcpProfiles(args.slice(1), { paths: invocation.paths, json: invocation.json });
+    }
+    if (command === "endpoint") {
+      // Reads endpoint.json and the saved login only; never opens the Registry.
+      const { runEndpoint } = await import("./cli/endpoint.ts");
+      return runEndpoint(args, { paths: invocation.paths, json: invocation.json });
+    }
+    if (command === "ask") {
+      // Streams live to the process streams, so nothing is left for main.ts to print.
+      const { runAskCommand } = await import("./cli/ask-command.ts");
+      return { code: await runAskCommand(args, { paths: invocation.paths, json: invocation.json }), stdout: "", stderr: "" };
     }
     if (command === "my") {
       // Signed-in personal commands: talk to a running service, keep the session under the data dir. Creates the root itself (0700).

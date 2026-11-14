@@ -1,0 +1,132 @@
+import { API_BASE_PATH, SSE_EVENT_NAMES } from "./constants.ts";
+import { AgentApiError, errorFromResponse } from "./errors.ts";
+import { readSse } from "./sse.ts";
+import type { AgentBackend, AgentInfo, EventsOptions, LoggedRunEvent, Meta, RunView, StartRunInput } from "./types.ts";
+
+export interface AgentClientOptions {
+  /** Server origin such as `http://127.0.0.1:47821`. */
+  origin: string;
+  /** An account access key (`vlu_…`, scope `mcp`). Sent as a bearer, never anywhere else. */
+  token: string;
+  fetch?: typeof fetch;
+  /** Delay before reconnect number `attempt` (1-based) of an event stream. Default: 200 ms doubling, at most 5 s. */
+  retryDelayMs?: (attempt: number) => number;
+}
+
+/** Consecutive failed attempts after which an event stream gives up. */
+export const MAX_STREAM_FAILURES = 5;
+const defaultDelay = (attempt: number): number => Math.min(5_000, 200 * 2 ** (attempt - 1));
+
+function abortError(signal: AbortSignal): Error {
+  if (signal.reason instanceof Error) return signal.reason;
+  const error = new Error("aborted");
+  error.name = "AbortError";
+  return error;
+}
+
+function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(abortError(signal)); return; }
+    const onAbort = (): void => { clearTimeout(timer); reject(abortError(signal!)); };
+    const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+const lost = (reason: string): AgentApiError => new AgentApiError("unavailable", `The event stream was lost: ${reason}`, 0);
+
+/** The Agent API (`/api/agent/v1`) as an AgentBackend. */
+export function createAgentClient(options: AgentClientOptions): AgentBackend {
+  const base = `${options.origin.replace(/\/+$/u, "")}${API_BASE_PATH}`;
+  const doFetch = options.fetch ?? ((input: Request | string | URL, init?: RequestInit) => fetch(input, init));
+  const delayFor = options.retryDelayMs ?? defaultDelay;
+  const authorization = { authorization: `Bearer ${options.token}` };
+
+  async function send(path: string, init: { method?: string; auth?: boolean; body?: unknown; headers?: Record<string, string>; signal?: AbortSignal }): Promise<Response> {
+    let response: Response;
+    try {
+      response = await doFetch(`${base}${path}`, {
+        method: init.method ?? "GET",
+        headers: { ...(init.auth === false ? {} : authorization), ...(init.body === undefined ? {} : { "content-type": "application/json" }), ...init.headers },
+        ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
+        ...(init.signal === undefined ? {} : { signal: init.signal }),
+      });
+    } catch (error) {
+      if (init.signal?.aborted) throw abortError(init.signal);
+      throw new AgentApiError("unavailable", `The server could not be reached: ${error instanceof Error ? error.message : String(error)}`, 0);
+    }
+    if (!response.ok) throw await errorFromResponse(response);
+    return response;
+  }
+  async function json<T>(path: string, init: Parameters<typeof send>[1] = {}): Promise<T> {
+    const response = await send(path, init);
+    try { return await response.json() as T; } catch { throw new AgentApiError("internal_error", "The server answered with an unreadable body.", response.status); }
+  }
+  const runPath = (id: string): string => `/runs/${encodeURIComponent(id)}`;
+
+  async function* events(id: string, opts: EventsOptions = {}): AsyncGenerator<LoggedRunEvent> {
+    const { signal } = opts;
+    let cursor = opts.after ?? 0;
+    let failures = 0;
+    for (;;) {
+      if (signal?.aborted) throw abortError(signal);
+      let reason: string | null = null;
+      let verdict: AgentApiError | null = null;
+      let lastError: AgentApiError | null = null;
+      try {
+        const response = await send(`${runPath(id)}/events`, {
+          headers: { accept: "text/event-stream", ...(cursor > 0 ? { "last-event-id": String(cursor) } : {}) },
+          ...(signal === undefined ? {} : { signal }),
+        });
+        if (response.body === null) throw lost("the response has no body");
+        let progressed = false;
+        for await (const message of readSse(response.body)) {
+          if (message.event === SSE_EVENT_NAMES.error) {
+            let code = "internal_error";
+            try { const parsed = JSON.parse(message.data) as { code?: unknown }; if (typeof parsed.code === "string") code = parsed.code; } catch { /* keep the default */ }
+            verdict = new AgentApiError(code, `The event stream reported ${code}.`, code === "events_expired" ? 410 : 500);
+            break;
+          }
+          if (message.event !== SSE_EVENT_NAMES.run) continue; // unknown event names are ignored
+          let logged: LoggedRunEvent;
+          try { logged = JSON.parse(message.data) as LoggedRunEvent; } catch { continue; }
+          if (typeof logged?.readSeq !== "number" || typeof logged.event?.kind !== "string" || logged.readSeq <= cursor) continue;
+          cursor = logged.readSeq;
+          progressed = true;
+          yield logged;
+          if (logged.event.kind === "terminal") return;
+        }
+        if (progressed) failures = 0;
+        // A clean close that delivered nothing new from a finished run means the log was already complete (a resume past the end).
+        else if (verdict === null && ["completed", "failed", "cancelled"].includes((await json<{ run: RunView }>(runPath(id), signal === undefined ? {} : { signal })).run.status)) return;
+        reason = "the connection closed before the run finished";
+        if (verdict !== null) throw verdict;
+      } catch (error) {
+        if (signal?.aborted) throw abortError(signal);
+        // A server verdict (an error event, a 4xx) is final; only transport trouble and 5xx are retried.
+        if (error === verdict || (error instanceof AgentApiError && error.status > 0 && error.status < 500)) throw error;
+        reason = error instanceof Error ? error.message : String(error);
+        lastError = error instanceof AgentApiError ? error : null;
+      }
+      failures += 1;
+      if (failures >= MAX_STREAM_FAILURES) throw lastError ?? lost(reason ?? "unknown");
+      await sleep(delayFor(failures), signal);
+    }
+  }
+
+  return {
+    meta: async () => await json<Meta>("/meta", { auth: false }),
+    agents: async () => (await json<{ agents: AgentInfo[] }>("/agents")).agents,
+    startRun: async (input: StartRunInput) => (await json<{ run: RunView }>("/runs", {
+      method: "POST",
+      body: { agent: input.agent, input: input.input, idempotencyKey: input.idempotencyKey ?? crypto.randomUUID(),
+        ...(input.context === undefined ? {} : { context: input.context }), ...(input.files === undefined ? {} : { files: input.files }) },
+    })).run,
+    getRun: async (id) => (await json<{ run: RunView }>(runPath(id))).run,
+    events,
+    reply: async (id, input) => (await json<{ run: RunView }>(`${runPath(id)}/reply`, { method: "POST", body: { expectedRevision: input.expectedRevision, message: input.message } })).run,
+    approve: async (id, approvalId, input) => (await json<{ run: RunView }>(`${runPath(id)}/approvals/${encodeURIComponent(approvalId)}`,
+      { method: "POST", body: { expectedRevision: input.expectedRevision, decision: input.decision } })).run,
+    cancel: async (id) => (await json<{ run: RunView }>(`${runPath(id)}/cancel`, { method: "POST" })).run,
+  };
+}

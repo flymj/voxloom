@@ -1,0 +1,60 @@
+// The SDK duplicates a few constants so it stays copyable; this pins them to the generated Agent API contract, and
+// keeps the portable entry point free of Node and Bun APIs.
+import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { API_BASE_PATH, API_MAJOR, API_REVISION, CONTEXT_KINDS, ERROR_CODES, RUN_EVENT_KINDS, SSE_EVENT_NAMES } from "../sdk/agent-client/src/index.ts";
+
+const root = resolve(import.meta.dir, "..");
+const contract = JSON.parse(readFileSync(join(root, "docs/contracts/voxloom-agent-api.v1.json"), "utf8"));
+const sorted = (values: readonly string[]): string[] => [...values].sort();
+
+test("error codes, event kinds, base path, version and SSE names equal the contract", () => {
+  expect(sorted(ERROR_CODES)).toEqual(contract.errors.map((item: { code: string }) => item.code));
+  expect(sorted(RUN_EVENT_KINDS)).toEqual(contract.runEvents.kinds);
+  expect(sorted(CONTEXT_KINDS)).toEqual(contract.context.kinds);
+  expect(API_BASE_PATH).toBe(contract.basePath);
+  expect(API_MAJOR).toBe(contract.version);
+  expect(API_REVISION).toBe(contract.revision);
+  expect(sorted(Object.values(SSE_EVENT_NAMES))).toEqual(contract.sse.eventNames);
+});
+
+test("the package version is apiMajor.revision.patch of the contract it was written for", () => {
+  const pkg = JSON.parse(readFileSync(join(root, "sdk/agent-client/package.json"), "utf8"));
+  expect(pkg.version.split(".").slice(0, 2).join(".")).toBe(`${contract.version}.${contract.revision}`);
+  expect(pkg).toMatchObject({ name: "@voxloom/agent-client", type: "module", private: true, exports: { ".": "./src/index.ts", "./node": "./src/node.ts" } });
+  expect(pkg.dependencies).toBeUndefined();
+});
+
+/** Every file reachable from `entry` through relative imports/exports. */
+function reachable(entry: string): string[] {
+  const seen = new Set<string>();
+  const visit = (file: string): void => {
+    if (seen.has(file)) return;
+    seen.add(file);
+    for (const match of readFileSync(file, "utf8").matchAll(/(?:import|export)\s[^;]*?from\s+"([^"]+)"/gu)) {
+      if (match[1]!.startsWith(".")) visit(resolve(dirname(file), match[1]!));
+    }
+  };
+  visit(entry);
+  return [...seen];
+}
+
+test("index.ts and everything it imports use no Node or Bun API and import nothing from the repository", () => {
+  const sdkSrc = join(root, "sdk/agent-client/src");
+  const files = reachable(join(sdkSrc, "index.ts"));
+  expect(files.length).toBeGreaterThan(4);
+  expect(files).not.toContain(join(sdkSrc, "node.ts"));
+  for (const file of files) {
+    expect(file.startsWith(sdkSrc)).toBe(true);
+    const text = readFileSync(file, "utf8");
+    expect(text, file).not.toMatch(/from\s+"(?:node:|bun)/u);
+    expect(text, file).not.toMatch(/\brequire\(|\bBun\.|\bprocess\.|\bBuffer\b/u);
+    expect(text, file).not.toMatch(/^\s*(?:enum|namespace)\s|\bconstructor\([^)]*\b(?:public|private|protected|readonly)\s/mu);
+    expect(text, file).not.toMatch(/from\s+"(?:\.\.\/){2,}/u);
+  }
+  // Only node.ts may use Node APIs.
+  for (const name of ["index", "client", "constants", "errors", "run", "sse", "types"]) {
+    expect(readFileSync(join(sdkSrc, `${name}.ts`), "utf8")).not.toContain("node:");
+  }
+});
