@@ -47,6 +47,20 @@ await (await chat.send("What is my name?")).text();
 const turns = await chat.history();                               // client.conversations() lists them all
 ```
 
+## Portable Agent bundles (revision 3)
+
+```ts
+import { supportsBundles } from "@voxloom/agent-client";
+if (supportsBundles(await client.meta())) {                       // needs a management-preset key; export needs you to own the Agent
+  const file = await client.exportBundle!(agent, { memory: "agent", knowledge: "describe" });   // { bytes, bundleId, sha256, filename }
+  const plan = await other.previewBundle!(file.bytes);             // what will be created / missing, plus plan.confirm
+  const imported = await other.importBundle!(file.bytes, { confirm: plan.confirm });           // a NEW Agent in the caller's account
+}
+```
+
+A bundle is integrity-checked (sha256-pinned) but not signed; it never contains credentials. See the VoxLoom README, "Moving an
+Agent between machines".
+
 ## Versioning
 
 The version is `<apiMajor>.<revision>.<patch>`. The major is the `v1` in the path; every additive server change bumps the

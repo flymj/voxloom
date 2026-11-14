@@ -57,7 +57,7 @@ const mcpToolsSchema = z.object({
   levels: z.record(z.string(), z.enum(["read", "write", "high"])).optional(),
 }).strict();
 
-const snapshotSchema = z.object({
+export const snapshotSchema = z.object({
   schema: z.literal(AGENT_EXPORT_SCHEMA_ID),
   exportId: z.string().regex(EXPORT_ID),
   sourceAgentId: z.string().min(1).max(200),
@@ -169,7 +169,7 @@ function crc32(data: Uint8Array): number {
 }
 
 /** A minimal zip writer (deflate, unix modes) for one skill package; the reader is `extractSkillArchive`. */
-function buildZip(entries: Array<{ name: string; data: Buffer; executable: boolean }>): Buffer {
+export function buildZip(entries: Array<{ name: string; data: Buffer; executable: boolean }>): Buffer {
   const locals: Buffer[] = [];
   const central: Buffer[] = [];
   let offset = 0;
@@ -199,7 +199,7 @@ function buildZip(entries: Array<{ name: string; data: Buffer; executable: boole
 }
 
 /** Every regular file of a skill snapshot directory; a symbolic link or special file refuses the whole skill. */
-function packageEntries(root: string, name: string): Array<{ name: string; data: Buffer; executable: boolean }> {
+export function packageEntries(root: string, name: string): Array<{ name: string; data: Buffer; executable: boolean }> {
   const out: Array<{ name: string; data: Buffer; executable: boolean }> = [];
   const walk = (directory: string): void => {
     for (const entry of readdirSync(directory, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name, "en"))) {
@@ -215,7 +215,7 @@ function packageEntries(root: string, name: string): Array<{ name: string; data:
   return out;
 }
 
-function defaultResolveModel(paths: VoxLoomPaths, ownerAccountId: string, modelId: string): ModelResolution {
+export function defaultResolveModel(paths: VoxLoomPaths, ownerAccountId: string, modelId: string): ModelResolution {
   if (modelId === PLATFORM_DEFAULT_MODEL_ID) return { kind: "platform-default", modelId };
   try {
     const resolved = resolveDispatchModel(paths, ownerAccountId, modelId);
@@ -224,7 +224,7 @@ function defaultResolveModel(paths: VoxLoomPaths, ownerAccountId: string, modelI
   } catch { return { kind: "model_missing" }; }
 }
 
-function mcpEntry(server: McpServerConfig): AgentExportSnapshot["mcp"][number] {
+export function mcpEntry(server: McpServerConfig): AgentExportSnapshot["mcp"][number] {
   const secretHeaderNames = [...(server.secretHeaderNames ?? [])];
   // Plain headers are dropped (their values are not known to be harmless); losing them counts as a missing credential.
   const needsCredential = server.auth.kind !== "none" || secretHeaderNames.length > 0 || Object.keys(server.headers ?? {}).length > 0;
@@ -248,6 +248,66 @@ function missingOf(snapshot: AgentExportSnapshot): AgentExportMissing[] {
     ...snapshot.mcp.filter(server => server.credentialState === "credential_missing").map(server => ({ kind: "credential" as const, id: server.serverId })),
     ...snapshot.skills.filter(skill => skill.archive === null).map(skill => ({ kind: "skill" as const, id: skill.name })),
   ];
+}
+
+export interface AssembleOptions {
+  paths: VoxLoomPaths;
+  resolveModel?: (ownerAccountId: string, modelId: string) => ModelResolution;
+  loadAgent?: (ownerAccountId: string, agentId: string) => AgentDefinition | null;
+}
+
+function loadOwnedAgent(options: AssembleOptions, ownerAccountId: string, agentId: string): AgentDefinition | null {
+  if (options.loadAgent !== undefined) return options.loadAgent(ownerAccountId, agentId);
+  const file = tenantRegistryFile(options.paths, ownerAccountId);
+  if (file === null) throw new AgentExportError(503, "unavailable", "The account Agent registry is unavailable.");
+  const registry = Registry.openReadOnly(file);
+  if (registry === null) throw new AgentExportError(503, "unavailable", "The account Agent registry is unavailable.");
+  try { return registry.getAgent(agentId); } finally { registry.close(); }
+}
+
+/**
+ * The root-side read of one local Agent of an owner's tenant, shared by the operator export and the portable bundle: the
+ * definition, its model resolution, its skill snapshot directories and its MCP servers (secrets dropped).
+ */
+export function assembleAgent(options: AssembleOptions, ownerAccountId: string, agentId: string) {
+  const agent = loadOwnedAgent(options, ownerAccountId, agentId);
+  if (agent === null) throw new AgentExportError(404, "not_found", "Agent not found.");
+  if (agent.kind !== "local") throw new AgentExportError(400, "unsupported_kind", "Only local Agents can be exported.");
+  const tenant = prepareAccountTenant(options.paths, ownerAccountId).paths;
+  const resolveModel = options.resolveModel ?? ((owner, model) => defaultResolveModel(options.paths, owner, model));
+  const resolved = resolveModel(ownerAccountId, agent.modelId);
+  const skillStore = new AgentSkillStore(tenant.root);
+  const skills = agent.skills.map((ref: AgentSkillRef) => {
+    let directory: string | null = null;
+    try {
+      skillStore.scope(agentId, [ref]);
+      directory = join(skillStore.locations(agentId).snapshotsDir, ref.digest, ref.name);
+    } catch { directory = null; }
+    return { name: ref.name, digest: ref.digest, directory };
+  });
+  const configured = readSettings(tenant).mcpServers.filter(server => server.profile !== "knowloom");
+  const mcp = agent.mcpServers.flatMap(id => {
+    const server = configured.find(item => item.serverId === id);
+    return server === undefined ? [] : [mcpEntry(server)];
+  });
+  const backupModel = agent.backupModelId === null ? null : { modelId: agent.backupModelId, resolved: resolveModel(ownerAccountId, agent.backupModelId) };
+  return { agent, model: { modelId: agent.modelId, resolved }, backupModel, skills, mcp };
+}
+
+/** The owner's own (self-source) knowledge bases as the visible-knowledge view lists them. */
+export async function listOwnKnowledgeBases(paths: VoxLoomPaths, ownerAccountId: string): Promise<Array<{ kbId: string; name: string }>> {
+  const tenant = prepareAccountTenant(paths, ownerAccountId).paths;
+  const visible = await listVisibleKnowledge({ paths: tenant, credentials: CredentialStore.open(tenant.credentialsFile) });
+  return visible.kbs.filter(kb => kb.source === "self").map(kb => ({ kbId: kb.kbId, name: kb.name }));
+}
+
+/** Undoes `AdminService.createAgent` (+ installed skills) after a failed import; an Agent that cannot be removed stays disabled and unreferenced. */
+export function removeCreatedAgent(admin: Pick<AdminService, "agent" | "setAgentEnabled" | "deleteAgent">, root: string, agentId: string): void {
+  try {
+    const disabled = admin.setAgentEnabled(agentId, false, admin.agent(agentId).revision);
+    admin.deleteAgent(agentId, disabled.revision);
+  } catch { /* an Agent that cannot be removed stays disabled and unreferenced */ }
+  try { rmSync(join(root, "agents", agentId), { recursive: true, force: true }); } catch { /* best effort */ }
 }
 
 // ---- service -------------------------------------------------------------------------------------------------
@@ -491,13 +551,7 @@ export class AgentExportService {
   // -- internals -----------------------------------------------------------------------------------------------
 
   #rollback(agentId: string | null, servers: readonly string[]): void {
-    if (agentId !== null) {
-      try {
-        const disabled = this.#options.admin.setAgentEnabled(agentId, false, this.#options.admin.agent(agentId).revision);
-        this.#options.admin.deleteAgent(agentId, disabled.revision);
-      } catch { /* an Agent that cannot be removed stays disabled and unreferenced */ }
-      try { rmSync(join(this.#options.paths.root, "agents", agentId), { recursive: true, force: true }); } catch { /* best effort */ }
-    }
+    if (agentId !== null) removeCreatedAgent(this.#options.admin, this.#options.paths.root, agentId);
     for (const serverId of servers) {
       try { removeMcpServer(this.#options.paths, this.#options.credentials, serverId); } catch { /* best effort */ }
     }
@@ -535,42 +589,14 @@ export class AgentExportService {
 
   async #listOwnKbs(ownerAccountId: string): Promise<Array<{ kbId: string; name: string }>> {
     if (this.#options.listOwnKbs !== undefined) return await this.#options.listOwnKbs(ownerAccountId);
-    const tenant = prepareAccountTenant(this.#options.paths, ownerAccountId).paths;
-    const visible = await listVisibleKnowledge({ paths: tenant, credentials: CredentialStore.open(tenant.credentialsFile) });
-    return visible.kbs.filter(kb => kb.source === "self").map(kb => ({ kbId: kb.kbId, name: kb.name }));
-  }
-
-  #loadAgent(ownerAccountId: string, agentId: string): AgentDefinition | null {
-    if (this.#options.loadAgent !== undefined) return this.#options.loadAgent(ownerAccountId, agentId);
-    const file = tenantRegistryFile(this.#options.paths, ownerAccountId);
-    if (file === null) throw new AgentExportError(503, "unavailable", "The account Agent registry is unavailable.");
-    const registry = Registry.openReadOnly(file);
-    if (registry === null) throw new AgentExportError(503, "unavailable", "The account Agent registry is unavailable.");
-    try { return registry.getAgent(agentId); } finally { registry.close(); }
+    return await listOwnKnowledgeBases(this.#options.paths, ownerAccountId);
   }
 
   #assemble(ownerAccountId: string, agentId: string) {
-    const agent = this.#loadAgent(ownerAccountId, agentId);
-    if (agent === null) throw new AgentExportError(404, "not_found", "Agent not found.");
-    if (agent.kind !== "local") throw new AgentExportError(400, "unsupported_kind", "Only local Agents can be exported.");
-    const tenant = prepareAccountTenant(this.#options.paths, ownerAccountId).paths;
-    const resolved = (this.#options.resolveModel ?? ((owner, model) => defaultResolveModel(this.#options.paths, owner, model)))(ownerAccountId, agent.modelId);
-    const skillStore = new AgentSkillStore(tenant.root);
-    const skills = agent.skills.map((ref: AgentSkillRef) => {
-      let directory: string | null = null;
-      try {
-        skillStore.scope(agentId, [ref]);
-        directory = join(skillStore.locations(agentId).snapshotsDir, ref.digest, ref.name);
-      } catch { directory = null; }
-      return { name: ref.name, digest: ref.digest, directory };
-    });
-    const configured = readSettings(tenant).mcpServers.filter(server => server.profile !== "knowloom");
-    const mcp = agent.mcpServers.flatMap(id => {
-      const server = configured.find(item => item.serverId === id);
-      return server === undefined ? [] : [mcpEntry(server)];
-    });
-    const backupModel = agent.backupModelId === null ? null : { modelId: agent.backupModelId, resolved: (this.#options.resolveModel ?? ((owner, model) => defaultResolveModel(this.#options.paths, owner, model)))(ownerAccountId, agent.backupModelId) };
-    return { agent, model: { modelId: agent.modelId, resolved }, backupModel, skills, mcp };
+    return assembleAgent({
+      paths: this.#options.paths, ...(this.#options.resolveModel === undefined ? {} : { resolveModel: this.#options.resolveModel }),
+      ...(this.#options.loadAgent === undefined ? {} : { loadAgent: this.#options.loadAgent }),
+    }, ownerAccountId, agentId);
   }
 
   /** `agent-exports/` under the canonical data root, a real directory; the id is validated before it becomes a path component. */

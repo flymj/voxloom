@@ -7,11 +7,16 @@ import { Registry } from "../storage/registry.ts";
 import { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import { registryWorkbenchOpener } from "./installation-writes.ts";
 import { executeTenantTool } from "./tenant-tools.ts";
-import { MCP_INBOUND_PATH, TENANT_TOOLS, toolError, type ToolOutcome } from "./catalog.ts";
+import { MCP_INBOUND_PATH, TENANT_INTERNAL_TOOLS, TENANT_TOOLS, toolError, type ToolOutcome } from "./catalog.ts";
 import type { ControlPrincipal } from "./principal.ts";
 
 export interface TenantToolClient {
   invoke(principal: ControlPrincipal, name: string, args: Record<string, unknown>): Promise<ToolOutcome>;
+}
+
+export interface InternalTenantToolClient extends TenantToolClient {
+  /** Root only: a tenant tool that is not an MCP tool (the portable-bundle import). Same routing as `invoke`. */
+  invokeInternal(principal: ControlPrincipal, name: string, args: Record<string, unknown>): Promise<ToolOutcome>;
 }
 
 export interface TenantToolClientOptions {
@@ -33,7 +38,7 @@ const unavailable = () => toolError("account_service_unavailable", "Account serv
  * user's credential never leaves the parent); without one it opens the tenant Registry in-process. Transport failures
  * collapse to one stable code so no path, port or token detail can leak.
  */
-export function createTenantToolClient(options: TenantToolClientOptions): TenantToolClient {
+export function createTenantToolClient(options: TenantToolClientOptions): InternalTenantToolClient {
   const direct = async (principal: ControlPrincipal, name: string, args: Record<string, unknown>): Promise<ToolOutcome> => {
     const tenant = prepareAccountTenant(options.paths, principal.userId);
     const registry = Registry.open(tenant.paths.registryDb);
@@ -90,6 +95,10 @@ export function createTenantToolClient(options: TenantToolClientOptions): Tenant
   };
 
   return {
+    async invokeInternal(principal, name, args) {
+      if (!TENANT_INTERNAL_TOOLS.has(name)) return toolError("unknown_tool", "Unknown tool.");
+      return options.workers === null ? await direct(principal, name, args) : await viaWorker(options.workers, principal, name, args);
+    },
     async invoke(principal, name, args) {
       if (!TENANT_TOOLS.has(name)) return toolError("unknown_tool", "Unknown tool.");
       const refused = options.platformRefusal?.(name, args, principal) ?? null;

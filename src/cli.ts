@@ -260,6 +260,7 @@ const HELP = `Usage:
   voxloom mcp serve --server URL --anonymous  # discovery only, no profile/env identity fallback; conflicts with --account or an explicit token
   voxloom [--data-dir PATH] mcp profiles [--json]  # read-only local discovery: {profiles:[{origin,accountId,username?}]}; no tokens, registry or business-directory creation
   voxloom ask [--agent NAME] [--server URL] [--context-file PATH]... [--note TEXT]... [--json] [--no-input] [PROMPT...]  # run one of your Agents from the shell and stream the answer; piped stdin is the prompt (or context); exit 0 done, 1 failed, 2 usage, 3 needs input, 4 needs approval, 5 not connected, 130 cancelled
+  voxloom agent-bundle export --agent NAME --out FILE [--memory none|agent|agent+person] [--knowledge none|describe] | inspect FILE [--json] | import FILE [--model ID] [--kb INDEX=REF]... [--yes] [--json]  # move an Agent between machines as one .vxagent file (instructions, skills, MCP server definitions, optional memory; never credentials, knowledge content or sensitive memory); integrity-checked, not signed; import shows the plan first and always creates a NEW Agent; inspect is offline; needs a management key; exit 0 done, 1 failed, 2 usage, 5 not connected, 6 plan shown but not imported (add --yes)
   voxloom [--data-dir PATH] endpoint [--json] [--with-token] [--server URL]  # the running local server from endpoint.json and the saved login for it; the key is printed only with --with-token; exit 5 when no server runs or no login exists for the key
   voxloom my status|logout [--server URL] [--json]  # logout clears locally even offline; warns/nonzero if remote revocation is unconfirmed
   voxloom my team list|show --team ID|add --coordinator ID --member ID [--member ID ...] [--name NAME]|export --team ID|apply --file team.json [--team ID] [--expected-revision N] [--dry-run] [--ack KEY]|enable|disable|delete --team ID [--expected-revision N]
@@ -3256,6 +3257,11 @@ export async function runCli(
       // Streams live to the process streams, so nothing is left for main.ts to print.
       const { runAskCommand } = await import("./cli/ask-command.ts");
       return { code: await runAskCommand(args, { paths: invocation.paths, json: invocation.json }), stdout: "", stderr: "" };
+    }
+    if (command === "agent-bundle") {
+      // Streams to the process streams like `ask`; `inspect` needs no server and no login.
+      const { runAgentBundleCommand } = await import("./cli/agent-bundle-command.ts");
+      return { code: await runAgentBundleCommand(args, { paths: invocation.paths, json: invocation.json }), stdout: "", stderr: "" };
     }
     if (command === "my") {
       // Signed-in personal commands: talk to a running service, keep the session under the data dir. Creates the root itself (0700).

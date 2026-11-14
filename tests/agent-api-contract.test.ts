@@ -11,12 +11,12 @@ test("the committed Agent API contract equals the builder output", async () => {
 test("the contract lists the closed error set and the owner-door routes", () => {
   const contract = buildAgentApiContract();
   expect(contract.errors.map(item => item.code)).toEqual([
-    "confirmation_required", "conversation_busy", "events_expired", "idempotency_conflict", "internal_error", "invalid_request", "method_not_allowed", "not_found",
-    "not_granted", "payload_too_large", "revision_conflict", "unauthorized", "unavailable", "unsupported_media_type",
+    "confirmation_mismatch", "confirmation_required", "conversation_busy", "events_expired", "idempotency_conflict", "internal_error", "invalid_request", "method_not_allowed", "not_found",
+    "not_granted", "payload_too_large", "revision_conflict", "scope_required", "unauthorized", "unavailable", "unsupported_media_type",
   ]);
   expect(contract.routes.filter(route => !route.auth).map(route => route.path)).toEqual(["/meta"]);
   expect(contract.runViewKeys).toContain("taskId");
   expect(contract.runViewKeys).toContain("conversation");
-  expect(contract.revision).toBe(2);
-  expect(contract.routes.map(route => route.path)).toEqual(expect.arrayContaining(["/conversations", "/conversations/:id/runs"]));
+  expect(contract.revision).toBe(3);
+  expect(contract.routes.map(route => route.path)).toEqual(expect.arrayContaining(["/conversations", "/conversations/:id/runs", "/agents/:ownerAccountId/:agentId/bundle", "/bundles/preview", "/bundles/import"]));
 });

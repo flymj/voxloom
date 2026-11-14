@@ -184,6 +184,34 @@ restarts. A conversation belongs to one Agent and runs one turn at a time (a sec
 records; only the newest 1000 conversation runs are scanned). Needs the executor path that `voxloom up` and server
 deployments use. SDK: `conversation(client, agent, id?).send(...)`; CLI: `voxloom ask --conversation ID`.
 
+### Moving an Agent between machines
+
+`voxloom agent-bundle export --agent NAME --out FILE [--memory none|agent|agent+person] [--knowledge none|describe]` writes one
+`.vxagent` file (a zip, format `voxloom.agent-bundle.v1`); `voxloom agent-bundle inspect FILE` verifies it and shows what it
+holds without any server; `voxloom agent-bundle import FILE [--model ID] [--kb INDEX=REF]... [--yes]` on the other machine
+prints exactly what would be created and what is missing, asks (or `--yes`; without a terminal and without `--yes` it exits
+6 having imported nothing), and then creates a **new** Agent in your own account. Nothing is ever overwritten. The same
+operations are `GET /agents/:owner/:agent/bundle`, `POST /bundles/preview` and `POST /bundles/import?confirm=...` in the Agent
+API (API revision 3) and `exportBundle` / `previewBundle` / `importBundle` in the SDK; they need a management-preset key, and
+export needs you to own the Agent.
+
+- What travels: instructions, service profile, model choice (replaced by the platform default, reported `model_substituted`,
+  when the model does not exist on the other side, or by `--model`), limits, thinking effort, behaviour flags (knowledge-source
+  and code-path disclosure, dream time), the installed skills (verified by digest), MCP server definitions, and, only if you
+  ask, active non-sensitive memory records (`--memory agent`, plus your cross-Agent layer with `agent+person`) and
+  descriptions of your own knowledge bases (`--knowledge describe`: name, kind and, for DingTalk-built bases, the link set).
+- What does not travel: credentials, tokens and header values (an MCP server that had one arrives `credential_missing` and you
+  add it yourself), knowledge content (descriptions are reported `knowledge_missing`; bind one with `--kb INDEX=REF` or leave it
+  off), sensitive memory, outcome memory, pending or retired memory, raw conversations, Dream journals, and any id of the
+  source account, Agent, run or message.
+- Imported memory goes through the normal memory rules (secret check, forgotten-text tombstones, duplicates); confirmed records
+  arrive active, automatically learned ones arrive pending for you to confirm; importing the same file twice adds nothing to
+  the same Agent. Without the `personal-memory` feature the Agent is imported and memory is reported as skipped.
+- Trust: a bundle is **integrity-checked but not signed**. Every file is pinned by sha256 in its manifest, which detects damage
+  and tampering with a file, not a forged bundle: it can carry skills and MCP servers, so import only files from a source you
+  trust. That is why import is two steps: the preview prints a `confirm` value over the exact plan and the file, and the
+  import must repeat it.
+
 ### Personal mode
 
 `voxloom [--data-dir PATH] up [--port N] [--exit-with-parent] [--json]` is the one-command setup for one owner on one

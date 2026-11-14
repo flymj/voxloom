@@ -1,7 +1,7 @@
-import { API_BASE_PATH, SSE_EVENT_NAMES } from "./constants.ts";
+import { API_BASE_PATH, BUNDLE_MEDIA_TYPE, SSE_EVENT_NAMES } from "./constants.ts";
 import { AgentApiError, errorFromResponse } from "./errors.ts";
 import { readSse } from "./sse.ts";
-import type { AgentBackend, AgentInfo, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunView, StartRunInput } from "./types.ts";
+import type { AgentBackend, AgentInfo, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunView, StartRunInput } from "./types.ts";
 
 export interface AgentClientOptions {
   /** Server origin such as `http://127.0.0.1:47821`. */
@@ -42,13 +42,13 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
   const delayFor = options.retryDelayMs ?? defaultDelay;
   const authorization = { authorization: `Bearer ${options.token}` };
 
-  async function send(path: string, init: { method?: string; auth?: boolean; body?: unknown; headers?: Record<string, string>; signal?: AbortSignal }): Promise<Response> {
+  async function send(path: string, init: { method?: string; auth?: boolean; body?: unknown; bytes?: Uint8Array; headers?: Record<string, string>; signal?: AbortSignal }): Promise<Response> {
     let response: Response;
     try {
       response = await doFetch(`${base}${path}`, {
         method: init.method ?? "GET",
-        headers: { ...(init.auth === false ? {} : authorization), ...(init.body === undefined ? {} : { "content-type": "application/json" }), ...init.headers },
-        ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
+        headers: { ...(init.auth === false ? {} : authorization), ...(init.body === undefined ? {} : { "content-type": "application/json" }), ...(init.bytes === undefined ? {} : { "content-type": BUNDLE_MEDIA_TYPE }), ...init.headers },
+        ...(init.body === undefined ? (init.bytes === undefined ? {} : { body: init.bytes as never }) : { body: JSON.stringify(init.body) }),
         ...(init.signal === undefined ? {} : { signal: init.signal }),
       });
     } catch (error) {
@@ -63,6 +63,14 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
     try { return await response.json() as T; } catch { throw new AgentApiError("internal_error", "The server answered with an unreadable body.", response.status); }
   }
   const limitQuery = (limit: number | undefined): string => limit === undefined ? "" : `?limit=${encodeURIComponent(String(limit))}`;
+  const importQuery = (options: BundleImportOptions & { confirm?: string }): string => {
+    const query = new URLSearchParams();
+    if (options.confirm !== undefined) query.set("confirm", options.confirm);
+    if (options.model !== undefined) query.set("model", options.model);
+    for (const [index, ref] of Object.entries(options.knowledge ?? {})) query.set(`kb.${index}`, ref);
+    const text = query.toString();
+    return text === "" ? "" : `?${text}`;
+  };
   const runPath = (id: string): string => `/runs/${encodeURIComponent(id)}`;
 
   async function* events(id: string, opts: EventsOptions = {}): AsyncGenerator<LoggedRunEvent> {
@@ -131,6 +139,19 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
       { method: "POST", body: { expectedRevision: input.expectedRevision, decision: input.decision } })).run,
     conversations: async (opts) => (await json<{ conversations: ConversationInfo[] }>(`/conversations${limitQuery(opts?.limit)}`)).conversations,
     conversationRuns: async (id, opts) => await json<ConversationHistory>(`/conversations/${encodeURIComponent(id)}/runs${limitQuery(opts?.limit)}`),
+    exportBundle: async (agent, opts = {}) => {
+      const query = new URLSearchParams();
+      if (opts.memory !== undefined) query.set("memory", opts.memory);
+      if (opts.knowledge !== undefined) query.set("knowledge", opts.knowledge);
+      const text = query.toString();
+      const response = await send(`/agents/${encodeURIComponent(agent.ownerAccountId)}/${encodeURIComponent(agent.agentId)}/bundle${text === "" ? "" : `?${text}`}`, {});
+      const bundleId = response.headers.get("x-voxloom-bundle-id"), sha256 = response.headers.get("x-voxloom-bundle-sha256");
+      if (bundleId === null || sha256 === null) throw new AgentApiError("internal_error", "The server answered without the bundle headers.", response.status);
+      const filename = /filename="([^"]+)"/u.exec(response.headers.get("content-disposition") ?? "")?.[1] ?? "agent.vxagent";
+      return { bytes: new Uint8Array(await response.arrayBuffer()), bundleId, sha256, filename };
+    },
+    previewBundle: async (bytes, opts = {}) => (await json<{ plan: BundlePlan }>(`/bundles/preview${importQuery(opts)}`, { method: "POST", bytes })).plan,
+    importBundle: async (bytes, opts) => (await json<{ imported: BundleImportResult }>(`/bundles/import${importQuery(opts)}`, { method: "POST", bytes })).imported,
     cancel: async (id) => (await json<{ run: RunView }>(`${runPath(id)}/cancel`, { method: "POST" })).run,
   };
 }

@@ -45,6 +45,11 @@ export function supportsConversations(meta: Meta): boolean {
   return meta?.capabilities?.conversations === true || (meta?.api?.agent?.revision ?? 0) >= 2;
 }
 
+/** True when the server offers portable Agent bundles (API revision 3 or the `bundles` capability). */
+export function supportsBundles(meta: Meta): boolean {
+  return meta?.capabilities?.bundles === true || (meta?.api?.agent?.revision ?? 0) >= 3;
+}
+
 export interface Conversation {
   id: string;
   /** Sends the next turn. The server runs one turn at a time: a send while the previous run is unfinished throws `conversation_busy`. */

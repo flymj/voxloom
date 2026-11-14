@@ -17,8 +17,38 @@
     "ownerLabel"
   ],
   "basePath": "/api/agent/v1",
+  "bundles": {
+    "exportHeaders": [
+      "content-disposition",
+      "x-voxloom-bundle-id",
+      "x-voxloom-bundle-sha256"
+    ],
+    "extension": ".vxagent",
+    "importQuery": [
+      "confirm",
+      "model",
+      "kb.<index>"
+    ],
+    "knowledgeModes": [
+      "none",
+      "describe"
+    ],
+    "maxBytes": 75497472,
+    "mediaType": "application/vnd.voxloom.agent-bundle+zip",
+    "memoryModes": [
+      "none",
+      "agent",
+      "agent+person"
+    ],
+    "requestMediaTypes": [
+      "application/octet-stream",
+      "application/vnd.voxloom.agent-bundle+zip"
+    ],
+    "schema": "voxloom.agent-bundle.v1"
+  },
   "capabilities": {
     "approvals": true,
+    "bundles": true,
     "context": true,
     "conversations": true,
     "events": "sse",
@@ -61,6 +91,10 @@
     "titleMaxChars": 80
   },
   "errors": [
+    {
+      "code": "confirmation_mismatch",
+      "status": 409
+    },
     {
       "code": "confirmation_required",
       "status": 409
@@ -106,6 +140,10 @@
       "status": 409
     },
     {
+      "code": "scope_required",
+      "status": 403
+    },
+    {
       "code": "unauthorized",
       "status": 401
     },
@@ -128,11 +166,26 @@
     "input": 64000,
     "reply": 4000
   },
-  "revision": 2,
+  "revision": 3,
   "routes": [
     {
       "method": "GET",
       "path": "/agents",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/agents/:ownerAccountId/:agentId/bundle",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/bundles/import",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/bundles/preview",
       "auth": true
     },
     {
