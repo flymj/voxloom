@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { parseContext, renderRunInput } from "../src/agents/api/context.ts";
+import { parseContext, renderRunInput, stripRenderedContext } from "../src/agents/api/context.ts";
 
 test("without context the input is unchanged", () => {
   expect(renderRunInput("hello", [])).toBe("hello");
@@ -33,4 +33,12 @@ test("parseContext validates kinds, labels, text and limits", () => {
   expect(() => parseContext([{ kind: "note", label: "a b", text: "t" }])).toThrow();
   expect(() => parseContext([{ kind: "note", label: "l", text: "a\u0000b" }])).toThrow();
   expect(parseContext([{ kind: "note", label: "l", text: "tab\tand\nnewline" }])).toHaveLength(1);
+});
+
+test("stripRenderedContext inverts renderRunInput, including inputs that contain separators or backticks", () => {
+  const context = [{ kind: "file" as const, label: "a.ts", text: "x\n---\ny ``` z" }, { kind: "note" as const, label: "n", text: "---" }];
+  for (const input of ["plain", "", "a\n\n---\nnot a preamble", "---", "ends with newline\n", "multi\nline\n\n---\n---\n", "`code` and ```fences```", "中文 🙂 input"]) {
+    expect(stripRenderedContext(renderRunInput(input, context))).toBe(input);
+    expect(stripRenderedContext(renderRunInput(input, []))).toBe(input);
+  }
 });

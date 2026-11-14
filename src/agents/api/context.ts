@@ -50,3 +50,13 @@ export function renderRunInput(input: string, context: readonly RunContext[]): s
   });
   return `${input}\n\n---\n${CONTEXT_PREAMBLE}\n\n${blocks.join("\n\n")}\n`;
 }
+
+/**
+ * The inverse of `renderRunInput`: the input as the user typed it, without the rendered context section. The section
+ * starts at the first fixed separator-plus-preamble marker, which is the one the renderer wrote unless the user's own
+ * text contains the whole preamble sentence; a lone `---` in the input never matches.
+ */
+export function stripRenderedContext(rendered: string): string {
+  const at = rendered.indexOf(`\n\n---\n${CONTEXT_PREAMBLE}\n\n`);
+  return at < 0 ? rendered : rendered.slice(0, at);
+}

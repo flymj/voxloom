@@ -3,7 +3,7 @@
 // are pinned with the fake fetch below.
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import {
-  AgentApiError, API_BASE_PATH, checkCompatible, createAgentClient, createSseParser, ERROR_CODES, isKind, MAX_STREAM_FAILURES, readSse, run,
+  AgentApiError, API_BASE_PATH, checkCompatible, conversation, createAgentClient, supportsConversations, createSseParser, ERROR_CODES, isKind, MAX_STREAM_FAILURES, readSse, run,
   type AgentBackend, type LoggedRunEvent,
 } from "../sdk/agent-client/src/index.ts";
 import { runFixtureCleanups, setup } from "./agent-api-fixture.ts";
@@ -198,6 +198,42 @@ test("unparseable error bodies become internal_error; requests carry the documen
   expect(headerOf(ok.calls[0]!.init, "content-type")).toBe("application/json");
   const unreachable = fakeClient(() => Promise.reject(new TypeError("connect ECONNREFUSED")));
   await expect(unreachable.backend.meta()).rejects.toMatchObject({ code: "unavailable", status: 0 });
+});
+
+test("conversation calls use the documented paths, bodies and query; the helper sends into one conversation and tolerates an unknown history", async () => {
+  const { backend, calls } = fakeClient(({ url }) => {
+    const path = new URL(url).pathname;
+    if (path.includes("/conversations/nope/")) return Response.json({ code: "not_found", message: "x" }, { status: 404 });
+    if (/\/conversations\/[^/]+\/runs$/u.test(path)) return Response.json({ conversation: { id: "chat-1", agent: { ownerAccountId: "o", agentId: "a" } }, runs: [{ input: "hi", run: { taskId: "t1" } }] });
+    if (path.endsWith("/runs")) return Response.json({ run: { taskId: "t1", revision: 1, conversation: "chat-1" } }, { status: 201 });
+    if (path.endsWith("/events")) return sse(logged(1, { kind: "terminal", code: "completed" } as never));
+    return Response.json({ conversations: [{ id: "chat-1" }] });
+  });
+  expect(await backend.conversations()).toEqual([{ id: "chat-1" } as never]);
+  await backend.conversations({ limit: 5 });
+  expect((await backend.conversationRuns("chat 1/x", { limit: 3 })).runs).toHaveLength(1);
+  expect(calls.map(call => { const u = new URL(call.url); return [call.init.method ?? "GET", u.pathname + u.search]; })).toEqual([
+    ["GET", `${API_BASE_PATH}/conversations`], ["GET", `${API_BASE_PATH}/conversations?limit=5`], ["GET", `${API_BASE_PATH}/conversations/chat%201%2Fx/runs?limit=3`]]);
+  const agent = { ownerAccountId: "o", agentId: "a" };
+  const chat = conversation(backend, agent, "chat-1");
+  expect(chat.id).toBe("chat-1");
+  await chat.send("hi");
+  expect(JSON.parse(calls.at(-1)!.init.body as string)).toMatchObject({ agent, input: "hi", conversation: "chat-1" });
+  expect((await chat.history()).map(turn => turn.input)).toEqual(["hi"]);
+  expect(await conversation(backend, agent, "nope").history()).toEqual([]); // not_found: nothing sent yet
+  expect(conversation(backend, agent).id).toMatch(/^[0-9a-f-]{36}$/u);
+  const busy = fakeClient(() => Response.json({ code: "conversation_busy", message: "busy" }, { status: 409 }));
+  await expect(conversation(busy.backend, agent, "c").send("x")).rejects.toMatchObject({ code: "conversation_busy", status: 409 });
+  expect(ERROR_CODES).toContain("conversation_busy");
+});
+
+test("supportsConversations reads the revision or the capability; checkCompatible stays major-only", () => {
+  const meta = (revision: number, capabilities: Record<string, unknown> = {}) => ({ product: "voxloom", version: "x", api: { agent: { major: 1, revision } }, capabilities }) as never;
+  expect(supportsConversations(meta(1))).toBe(false);
+  expect(supportsConversations(meta(2))).toBe(true);
+  expect(supportsConversations(meta(1, { conversations: true }))).toBe(true);
+  expect(supportsConversations({} as never)).toBe(false);
+  expect(checkCompatible(meta(1))).toEqual({ ok: true });
 });
 
 test("checkCompatible requires the same major and tolerates any revision", () => {

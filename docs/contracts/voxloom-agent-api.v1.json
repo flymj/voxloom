@@ -20,6 +20,7 @@
   "capabilities": {
     "approvals": true,
     "context": true,
+    "conversations": true,
     "events": "sse",
     "files": true,
     "runs": true,
@@ -37,9 +38,35 @@
     "maxTotalTextChars": 64000,
     "renderedInputMaxBytes": 65536
   },
+  "conversations": {
+    "historyRowKeys": [
+      "input",
+      "run"
+    ],
+    "idPattern": "^[A-Za-z0-9._-]{1,64}$",
+    "listRowKeys": [
+      "agent",
+      "busy",
+      "createdAt",
+      "id",
+      "lastActivityAt",
+      "runCount",
+      "title"
+    ],
+    "page": {
+      "default": 50,
+      "max": 200
+    },
+    "scanRuns": 1000,
+    "titleMaxChars": 80
+  },
   "errors": [
     {
       "code": "confirmation_required",
+      "status": 409
+    },
+    {
+      "code": "conversation_busy",
       "status": 409
     },
     {
@@ -101,11 +128,21 @@
     "input": 64000,
     "reply": 4000
   },
-  "revision": 1,
+  "revision": 2,
   "routes": [
     {
       "method": "GET",
       "path": "/agents",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/conversations",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/conversations/:id/runs",
       "auth": true
     },
     {
@@ -184,6 +221,7 @@
     "attentionSource",
     "cancellationRequested",
     "collaboration",
+    "conversation",
     "createdAt",
     "input",
     "mcpApprovals",

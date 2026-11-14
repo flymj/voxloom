@@ -3,8 +3,8 @@
  * `docs/contracts/voxloom-agent-api.v1.json` is built from these; changing one without regenerating fails its test.
  */
 export const AGENT_API_PATH = "/api/agent/v1";
-export const AGENT_API_VERSION = { major: 1, revision: 1 } as const;
-export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true } as const;
+export const AGENT_API_VERSION = { major: 1, revision: 2 } as const;
+export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true } as const;
 
 export const AGENT_API_ROUTES = [
   { method: "GET", path: "/meta", auth: false },
@@ -15,6 +15,8 @@ export const AGENT_API_ROUTES = [
   { method: "POST", path: "/runs/:id/reply", auth: true },
   { method: "POST", path: "/runs/:id/approvals/:approvalId", auth: true },
   { method: "POST", path: "/runs/:id/cancel", auth: true },
+  { method: "GET", path: "/conversations", auth: true },
+  { method: "GET", path: "/conversations/:id/runs", auth: true },
 ] as const;
 
 /** Closed code set: removing or renaming one needs `v2`. */
@@ -29,6 +31,7 @@ export const AGENT_API_ERRORS = [
   { code: "idempotency_conflict", status: 409 },
   { code: "revision_conflict", status: 409 },
   { code: "confirmation_required", status: 409 },
+  { code: "conversation_busy", status: 409 },
   { code: "events_expired", status: 410 },
   { code: "unavailable", status: 503 },
   { code: "internal_error", status: 500 },
@@ -52,5 +55,11 @@ export const AGENT_API_LIMITS = {
   context: { maxItems: 8, maxLabelChars: 200, maxTextChars: 32_000, maxTotalTextChars: 64_000 },
   /** The Runtime admits at most this many UTF-8 bytes of task input; input plus rendered context must fit. */
   renderedInputMaxBytes: 65_536,
+  conversationId: { pattern: "^[A-Za-z0-9._-]{1,64}$", maxChars: 64 },
+  conversationTitleMaxChars: 80,
+  /** `GET /conversations` and `/conversations/:id/runs`: page size. */
+  conversationPage: { default: 50, max: 200 },
+  /** `GET /conversations` reads the caller's newest this-many conversation runs; older conversations are not listed. */
+  conversationScanRuns: 1000,
 } as const;
 export const AGENT_API_SSE = { runEvent: "run", errorEvent: "error", keepaliveMs: 8_000, pollMs: 250, statusMs: 1_000 } as const;

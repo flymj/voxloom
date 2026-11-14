@@ -4,15 +4,17 @@
 export const API_BASE_PATH = "/api/agent/v1";
 export const API_MAJOR = 1;
 /** The contract revision this SDK was written against; a server may report a higher or lower one. */
-export const API_REVISION = 1;
+export const API_REVISION = 2;
 
 /** Closed error code set of v1: removing or renaming one needs v2, additions bump the revision. */
 export const ERROR_CODES = [
   "unauthorized", "not_found", "invalid_request", "payload_too_large", "unsupported_media_type", "method_not_allowed", "not_granted",
-  "idempotency_conflict", "revision_conflict", "confirmation_required", "events_expired", "unavailable", "internal_error",
+  "idempotency_conflict", "revision_conflict", "confirmation_required", "conversation_busy", "events_expired", "unavailable", "internal_error",
 ] as const;
 export type ErrorCode = typeof ERROR_CODES[number];
 
 export const RUN_EVENT_KINDS = ["status", "stage", "body.start", "body.delta", "body.reset", "body.commit", "question", "terminal"] as const;
 export const SSE_EVENT_NAMES = { run: "run", error: "error" } as const;
+/** Conversation ids: the server refuses anything else with invalid_request. */
+export const CONVERSATION_ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/u;
 export const CONTEXT_KINDS = ["selection", "file", "note"] as const;

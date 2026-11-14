@@ -61,6 +61,7 @@ import { McpEntryStore, mcpEntryInputSchema, type McpEntryDeclaration, type McpE
 import { isShareLevel, shareLevelRank } from "../../share-source.ts";
 import type { PersonalPluginHttpService } from "./plugin-http-contract.ts";
 import { createHash, randomUUID } from "node:crypto";
+import { API_CONVERSATION_ID, apiConversationSessionKey, apiConversationSourceId } from "./api-conversation.ts";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import {
@@ -1852,17 +1853,49 @@ export class PersonalToolsService implements PersonalHttpService {
     return view;
   }
 
-  async createTask(userId: string, input: PersonalTaskCreateInput, provider: "web" | "mcp" = "web"): Promise<PersonalTaskView> {
+  /**
+   * `options.conversation` (provider "mcp" only) admits the task into the named Agent API conversation: the source records
+   * `api:<id>` and the executor gets the conversation's durable session key, exactly as a channel turn does. The check
+   * (same Agent, no other run in progress) and the admission run in one synchronous step, so two concurrent submits
+   * cannot both pass it; the executor's one-live-run-per-session rule stays the backstop.
+   */
+  async createTask(userId: string, input: PersonalTaskCreateInput, provider: "web" | "mcp" = "web", options?: { conversation?: string }): Promise<PersonalTaskView> {
     const { files: rawFiles, ...rest } = input;
     const files = rawFiles?.length ? taskFiles(rawFiles) : [];
     if (files.length > 0 && provider !== "mcp") fail("INVALID_INPUT");
+    const conversation = options?.conversation;
+    let session: { key: string } | undefined;
+    if (conversation !== undefined) {
+      const agent = rest.agent as { ownerAccountId?: unknown; agentId?: unknown } | undefined;
+      if (provider !== "mcp" || this.#rehearsal || !API_CONVERSATION_ID.test(conversation) || typeof agent?.ownerAccountId !== "string" || typeof agent.agentId !== "string") fail("INVALID_INPUT");
+      session = { key: apiConversationSessionKey(userId, agent.ownerAccountId, agent.agentId, conversation) };
+    }
     return this.#admitAndStart(userId, rest, (data) => {
       const policy = this.#resolveAgent(userId, data.agent);
       if (policy === null) fail("UNAVAILABLE");
+      const messageId = mcpTaskMessageId(data.idempotencyKey, files);
+      if (conversation !== undefined) this.#checkConversationTurn(userId, data.agent, conversation, messageId);
       // The rehearsal prefix is part of the immutable admission: the durable mark of a rehearsal task.
-      return { policy, source: { provider, connectionScope: (this.#rehearsal ? REHEARSAL_SCOPE_PREFIX : "") + (provider === "mcp" ? `mcp:${userId}` : `web:${userId}`), conversationId: provider === "mcp" ? `mcp:${userId}` : userId,
-        messageId: mcpTaskMessageId(data.idempotencyKey, files) } };
-    }, undefined, undefined, undefined, files.length > 0 ? { files } : undefined);
+      return { policy, source: { provider, connectionScope: (this.#rehearsal ? REHEARSAL_SCOPE_PREFIX : "") + (provider === "mcp" ? `mcp:${userId}` : `web:${userId}`),
+        conversationId: conversation !== undefined ? apiConversationSourceId(conversation) : provider === "mcp" ? `mcp:${userId}` : userId, messageId } };
+    }, session, undefined, undefined, files.length > 0 ? { files } : undefined);
+  }
+
+  /** A conversation belongs to one Agent and runs one turn at a time. The idempotent replay of a run (same message id) is never "another" run. */
+  #checkConversationTurn(userId: string, agent: PersonalRequestAgent, conversation: string, messageId: string): void {
+    const runs = this.#store.listApiConversationRequests(userId, 50, conversation);
+    if (runs.some(run => run.agent.ownerAccountId !== agent.ownerAccountId || run.agent.agentId !== agent.agentId)) throw new PersonalControlError("conversation_agent_mismatch");
+    // One turn at a time makes the newest other run the only one that can still be in progress.
+    const latest = runs.find(run => run.source.messageId !== messageId);
+    if (latest !== undefined && !["completed", "failed", "cancelled"].includes(this.#status(userId, latest, this.#store.listApprovals(userId, latest.requestId, 100)))) {
+      throw new PersonalControlError("conversation_busy");
+    }
+  }
+
+  /** The caller's Agent API conversation runs, newest first (all conversations, or the one named); bounded by `limit` rows. */
+  apiConversationRequests(userId: string, limit: number, conversation?: string): PersonalAdmittedRequest[] {
+    if (!this.#isUserEnabled(userId)) return fail("NOT_FOUND");
+    return guarded(() => this.#store.listApiConversationRequests(userId, limit, conversation));
   }
 
   /**

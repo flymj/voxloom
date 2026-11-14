@@ -5,7 +5,9 @@ import { BUILD_INFO } from "../../build-info.ts";
 import { McpToolError, MCP_MAX_REQUEST_BYTES, optionalInteger, parseAgentRef, requireRevision, requireString, taskPayload, type McpPrincipal } from "../../control/catalog.ts";
 import { cancelTaskView, decideTaskApproval, isTerminalTask, listAgentPayloads, parseSubmitFiles, submitTask, type AgentListContext } from "../../control/task-ops.ts";
 import { readBoundedBody } from "../../mcp/inbound/http.ts";
-import { parseContext, renderRunInput } from "./context.ts";
+import { apiConversationOf, API_CONVERSATION_ID } from "../../accounts/personal-tools/api-conversation.ts";
+import type { PersonalTaskView } from "../../accounts/personal-tools/http-contract.ts";
+import { parseContext, renderRunInput, stripRenderedContext } from "./context.ts";
 import {
   AGENT_API_CAPABILITIES, AGENT_API_ERRORS, AGENT_API_LIMITS, AGENT_API_PATH, AGENT_API_SSE, AGENT_API_VERSION, AgentApiError, type AgentApiErrorCode,
 } from "./contract.ts";
@@ -38,6 +40,8 @@ export function toAgentApiError(error: unknown): AgentApiError {
   if (error instanceof PersonalControlError) {
     switch (error.code) {
       case "NOT_FOUND": return new AgentApiError("not_found", "The requested object does not exist for this account.");
+      case "conversation_busy": return new AgentApiError("conversation_busy", "A run of this conversation is still in progress; wait for it to finish or cancel it.");
+      case "conversation_agent_mismatch": return new AgentApiError("invalid_request", "This conversation belongs to a different Agent; use a new conversation id for another Agent.");
       case "CONFLICT": return new AgentApiError("revision_conflict", "The object changed since the expected revision.");
       case "INVALID_INPUT": return new AgentApiError("invalid_request", "The request was refused as invalid.");
       case "UNAVAILABLE": return new AgentApiError("unavailable", "The service is unavailable right now.");
@@ -45,6 +49,17 @@ export function toAgentApiError(error: unknown): AgentApiError {
     }
   }
   return new AgentApiError("internal_error", "The operation could not be completed.");
+}
+
+/** The shared task payload plus the Agent API's own `conversation` (id or null); `taskPayload` itself is the MCP shape and stays as it is. */
+const runView = (view: PersonalTaskView, userId: string): Record<string, unknown> => ({ ...taskPayload(view), conversation: view.request.source === undefined ? null : apiConversationOf(view.request.source, userId) });
+
+function pageLimit(url: URL): number {
+  const raw = url.searchParams.get("limit");
+  const { default: fallback, max } = AGENT_API_LIMITS.conversationPage;
+  if (raw === null) return fallback;
+  if (!/^\d{1,6}$/u.test(raw) || Number(raw) < 1 || Number(raw) > max) throw new AgentApiError("invalid_request", `limit must be an integer between 1 and ${max}.`);
+  return Number(raw);
 }
 
 function rejectUnknown(body: Record<string, unknown>, allowed: readonly string[]): void {
@@ -78,18 +93,18 @@ export class AgentApiHttp {
       if (head === "runs") {
         if (rest.length === 1) { allow("POST"); return await this.create(request, principal); }
         if (id === undefined || id === "" || id.length > 128 || id.includes("\u0000")) throw new AgentApiError("not_found", "Run not found.");
-        if (rest.length === 2) { allow("GET"); return json({ run: taskPayload(await this.options.service.task(principal.userId, id)) }); }
+        if (rest.length === 2) { allow("GET"); return json({ run: runView(await this.options.service.task(principal.userId, id), principal.userId) }); }
         if (rest.length === 3 && action === "events") { allow("GET"); return await this.events(request, principal, id, url); }
         if (rest.length === 3 && action === "reply") {
           allow("POST");
           const body = await this.body(request, ["expectedRevision", "message"]);
           const view = await this.options.service.replyTask(principal.userId, id, requireRevision(body.expectedRevision, "expectedRevision"),
             requireString(body.message, "message", 1, AGENT_API_LIMITS.reply.maxChars));
-          return json({ run: taskPayload(view) });
+          return json({ run: runView(view, principal.userId) });
         }
         if (rest.length === 3 && action === "cancel") {
           allow("POST");
-          return json({ run: taskPayload(await cancelTaskView(this.options.service, principal.userId, id)) });
+          return json({ run: runView(await cancelTaskView(this.options.service, principal.userId, id), principal.userId) });
         }
         if (rest.length === 4 && action === "approvals" && approvalId !== undefined && approvalId !== "" && approvalId.length <= 200) {
           allow("POST");
@@ -97,8 +112,14 @@ export class AgentApiHttp {
           // Never default an approval: an omitted decision is not consent.
           if (body.decision !== "approve" && body.decision !== "reject") throw new AgentApiError("invalid_request", "decision must be approve or reject.");
           const view = await decideTaskApproval(this.options.service, principal.userId, id, approvalId, requireRevision(body.expectedRevision, "expectedRevision"), body.decision);
-          return json({ run: taskPayload(view) });
+          return json({ run: runView(view, principal.userId) });
         }
+      }
+      if (head === "conversations" && rest.length === 1) { allow("GET"); return await this.conversations(principal, url); }
+      if (head === "conversations" && rest.length === 3 && action === "runs") {
+        allow("GET");
+        if (id === undefined || !API_CONVERSATION_ID.test(id)) throw new AgentApiError("not_found", "Conversation not found.");
+        return await this.conversationRuns(principal, id, url);
       }
       throw new AgentApiError("not_found", "Unknown Agent API route.");
     } catch (error) {
@@ -127,20 +148,63 @@ export class AgentApiHttp {
   }
 
   private async create(request: Request, principal: McpPrincipal): Promise<Response> {
-    const body = await this.body(request, ["agent", "input", "idempotencyKey", "context", "files"]);
+    const body = await this.body(request, ["agent", "input", "idempotencyKey", "context", "files", "conversation"]);
     if (!isRecord(body.agent)) throw new AgentApiError("invalid_request", "agent must be {ownerAccountId, agentId}.");
     rejectUnknown(body.agent, ["ownerAccountId", "agentId"]);
     const ref = parseAgentRef(body.agent);
     if (ref === null) throw new AgentApiError("invalid_request", "agent must be a stable Agent reference.");
     const input = requireString(body.input, "input", 1, AGENT_API_LIMITS.input.maxChars);
     const idempotencyKey = requireString(body.idempotencyKey, "idempotencyKey", 1, AGENT_API_LIMITS.idempotencyKey.maxChars);
+    const conversation = body.conversation;
+    if (conversation !== undefined && (typeof conversation !== "string" || !API_CONVERSATION_ID.test(conversation))) {
+      throw new AgentApiError("invalid_request", "conversation must be 1-64 characters from A-Z a-z 0-9 . _ -.");
+    }
     const rendered = renderRunInput(input, parseContext(body.context));
     // The Runtime refuses larger task input; say so as a size error rather than a generic invalid request.
     if (Buffer.byteLength(rendered, "utf8") > AGENT_API_LIMITS.renderedInputMaxBytes) throw new AgentApiError("payload_too_large", "Input and context exceed the task input limit.");
     const uploads = parseSubmitFiles(body.files);
     const context = this.options.context(principal);
-    const view = await submitTask(this.options.service, context.agents, principal, { ref, input: rendered, idempotencyKey, uploads });
-    return json({ run: taskPayload(view) }, 201);
+    const view = await submitTask(this.options.service, context.agents, principal, { ref, input: rendered, idempotencyKey, uploads, ...(conversation === undefined ? {} : { conversation }) });
+    return json({ run: runView(view, principal.userId) }, 201);
+  }
+
+  /** The caller's conversations, most recently active first, derived from the task records (no table of its own). */
+  private async conversations(principal: McpPrincipal, url: URL): Promise<Response> {
+    const { service } = this.options;
+    const limit = pageLimit(url);
+    const groups = new Map<string, ReturnType<PersonalToolsService["apiConversationRequests"]>>();
+    for (const request of service.apiConversationRequests(principal.userId, AGENT_API_LIMITS.conversationScanRuns)) {
+      const id = apiConversationOf(request.source, principal.userId);
+      if (id !== null) { const runs = groups.get(id); if (runs === undefined) groups.set(id, [request]); else runs.push(request); }
+    }
+    const conversations: Array<Record<string, unknown>> = [];
+    for (const [id, runs] of groups) { // newest first: Map order is the order of each conversation's newest run
+      if (conversations.length >= limit) break;
+      const newest = runs[0]!, oldest = runs[runs.length - 1]!;
+      const first = await service.task(principal.userId, oldest.requestId);
+      conversations.push({
+        id, agent: { ownerAccountId: oldest.agent.ownerAccountId, agentId: oldest.agent.agentId },
+        title: [...stripRenderedContext(first.input)].slice(0, AGENT_API_LIMITS.conversationTitleMaxChars).join(""),
+        runCount: runs.length, createdAt: oldest.createdAt, lastActivityAt: newest.createdAt,
+        busy: !isTerminalTask((newest === oldest ? first : await service.task(principal.userId, newest.requestId)).status),
+      });
+    }
+    return json({ conversations });
+  }
+
+  /** The newest `limit` runs of one conversation, oldest first. */
+  private async conversationRuns(principal: McpPrincipal, id: string, url: URL): Promise<Response> {
+    const { service } = this.options;
+    const limit = pageLimit(url);
+    const requests = service.apiConversationRequests(principal.userId, AGENT_API_LIMITS.conversationScanRuns, id);
+    if (requests.length === 0) throw new AgentApiError("not_found", "Conversation not found.");
+    const runs: Array<{ input: string; run: Record<string, unknown> }> = [];
+    for (const request of requests.slice(0, limit).reverse()) {
+      const view = await service.task(principal.userId, request.requestId);
+      runs.push({ input: stripRenderedContext(view.input), run: runView(view, principal.userId) });
+    }
+    const agent = requests[requests.length - 1]!.agent;
+    return json({ conversation: { id, agent: { ownerAccountId: agent.ownerAccountId, agentId: agent.agentId } }, runs });
   }
 
   private async events(request: Request, principal: McpPrincipal, taskId: string, url: URL): Promise<Response> {

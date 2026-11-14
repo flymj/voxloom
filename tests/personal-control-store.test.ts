@@ -292,6 +292,25 @@ describe("private SQLite control store", () => {
     expect(store.listRequests(B, 10, { teamId: "team-1" })).toEqual([]);
   });
 
+  test("listApiConversationRequests returns only the caller's own api: conversation runs, newest first, bounded", () => {
+    const { store } = fixture();
+    const source = (conversationId: string, over: { provider?: PersonalAdmissionInput["source"]["provider"]; connectionScope?: string } = {}): PersonalAdmissionInput["source"] =>
+      ({ provider: over.provider ?? "mcp", connectionScope: over.connectionScope ?? `mcp:${A}`, conversationId, messageId: randomUUID() });
+    const c1a = store.admitRequest(A, input({ idempotencyKey: "a1", source: source("api:c1") }), NOW);
+    const c2 = store.admitRequest(A, input({ idempotencyKey: "b1", source: source("api:c2") }), NOW + 1);
+    const c1b = store.admitRequest(A, input({ idempotencyKey: "a2", source: source("api:c1") }), NOW + 2);
+    store.admitRequest(A, input({ idempotencyKey: "plain", source: source(`mcp:${A}`) }), NOW + 3);
+    store.admitRequest(A, input({ idempotencyKey: "web", source: source("api:c1", { provider: "web", connectionScope: `web:${A}` }) }), NOW + 4);
+    store.admitRequest(A, input({ idempotencyKey: "foreign-scope", source: source("api:c1", { connectionScope: "mcp:someone-else" }) }), NOW + 5);
+    store.admitRequest(B, input({ idempotencyKey: "other-user", agent: { ownerAccountId: B, agentId: "assistant", revision: 1 }, source: source("api:c1", { connectionScope: `mcp:${B}` }) }), NOW + 6);
+    expect(store.listApiConversationRequests(A, 100).map(r => r.requestId)).toEqual([c1b.requestId, c2.requestId, c1a.requestId]);
+    expect(store.listApiConversationRequests(A, 100, "c1").map(r => r.requestId)).toEqual([c1b.requestId, c1a.requestId]);
+    expect(store.listApiConversationRequests(A, 2).map(r => r.requestId)).toEqual([c1b.requestId, c2.requestId]);
+    expect(store.listApiConversationRequests(A, 100, "c")).toEqual([]);
+    expect(store.listApiConversationRequests(B, 100, "c2")).toEqual([]);
+    expect(() => store.listApiConversationRequests(A, 1001)).toThrow();
+  });
+
   test.each(["sentinel", "sqlitex"])("does not initialize an unversioned nonempty database containing %s", async (table) => {
     const path = root(); mkdirSync(join(path, "control"), { mode: 0o700 });
     const dbPath = join(path, "control/personal-tools.sqlite"); writeFileSync(dbPath, "", { mode: 0o600 });

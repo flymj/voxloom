@@ -33,6 +33,20 @@ Events are the server's run-event log, in order and without duplicates; a droppe
 `Last-Event-ID`. Unknown event kinds are passed through, so test `event.kind` and ignore what you do not know.
 Failures throw `AgentApiError` with a `code` from the closed `ERROR_CODES` list.
 
+## Conversations
+
+Runs that name the same conversation continue one Agent session (the Agent remembers earlier turns). The id is yours
+(`[A-Za-z0-9._-]{1,64}`); a conversation belongs to one Agent and runs one turn at a time (`conversation_busy`).
+
+```ts
+import { conversation, supportsConversations } from "@voxloom/agent-client";
+if (!supportsConversations(await client.meta())) throw new Error("update VoxLoom");
+const chat = conversation(client, { ownerAccountId, agentId });   // pass an id to continue an earlier one
+await (await chat.send("My name is Ada")).text();
+await (await chat.send("What is my name?")).text();
+const turns = await chat.history();                               // client.conversations() lists them all
+```
+
 ## Versioning
 
 The version is `<apiMajor>.<revision>.<patch>`. The major is the `v1` in the path; every additive server change bumps the

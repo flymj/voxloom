@@ -3,7 +3,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { API_BASE_PATH, API_MAJOR, API_REVISION, CONTEXT_KINDS, ERROR_CODES, RUN_EVENT_KINDS, SSE_EVENT_NAMES } from "../sdk/agent-client/src/index.ts";
+import { API_BASE_PATH, API_MAJOR, API_REVISION, CONTEXT_KINDS, CONVERSATION_ID_PATTERN, ERROR_CODES, RUN_EVENT_KINDS, SSE_EVENT_NAMES } from "../sdk/agent-client/src/index.ts";
 
 const root = resolve(import.meta.dir, "..");
 const contract = JSON.parse(readFileSync(join(root, "docs/contracts/voxloom-agent-api.v1.json"), "utf8"));
@@ -13,6 +13,7 @@ test("error codes, event kinds, base path, version and SSE names equal the contr
   expect(sorted(ERROR_CODES)).toEqual(contract.errors.map((item: { code: string }) => item.code));
   expect(sorted(RUN_EVENT_KINDS)).toEqual(contract.runEvents.kinds);
   expect(sorted(CONTEXT_KINDS)).toEqual(contract.context.kinds);
+  expect(CONVERSATION_ID_PATTERN.source).toBe(contract.conversations.idPattern);
   expect(API_BASE_PATH).toBe(contract.basePath);
   expect(API_MAJOR).toBe(contract.version);
   expect(API_REVISION).toBe(contract.revision);

@@ -2449,6 +2449,21 @@ export class PersonalControlStore {
         .all(userId, limit).map((row) => this.#requestView(row));
     });
   }
+  /**
+   * Newest first: the caller's own Agent API conversation runs (source provider mcp, conversation id `api:<id>`), all
+   * conversations or the one named. Bounded by `limit` rows, so older runs of a very busy account are simply not seen.
+   */
+  listApiConversationRequests(userId: string, limit: number, conversationId?: string): PersonalAdmittedRequest[] {
+    return this.#decision(userId, undefined, () => {
+      integer(limit, 1); if (limit > 1000) fail("INVALID_INPUT");
+      const match = conversationId === undefined ? "LIKE 'api:%'" : "=?";
+      const params = conversationId === undefined ? [] : [`api:${text(conversationId, 64)}`];
+      return this.#db.query<RequestRow, (string | number)[]>(`SELECT * FROM personal_requests WHERE user_id=?
+        AND json_extract(requester_json,'$.delegated_for') IS NULL AND json_extract(source_json,'$.provider')='mcp'
+        AND json_extract(source_json,'$.connectionScope')=? AND json_extract(source_json,'$.conversationId') ${match}
+        ORDER BY created_at DESC,rowid DESC LIMIT ?`).all(userId, `mcp:${userId}`, ...params, limit).map((row) => this.#requestView(row));
+    });
+  }
   authoritativeRequest(userId: string, requestId: string): PersonalAuthoritativeRequest {
     return this.#decision(userId, undefined, () => {
       const row = this.#request(userId, requestId);

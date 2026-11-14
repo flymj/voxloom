@@ -190,7 +190,106 @@ Boundary statement: same-user execution means the Agent's tools run with the own
 trade of personal mode and is confined to it by (3) and (5); the isolated executor remains the default everywhere
 else, and nothing here changes its gates.
 
-## 6. Not in scope
+## 6. S7 design note — conversations (Agent API revision 2)
+
+Facts (read from source 2026-11-14): every `submit_task` / Agent API run opens a fresh Runtime session; the source's
+`conversationId` plays no part in choosing it. Multi-turn continuity exists only on the channel path, where
+`admitChannelTask({session: {key}})` hands the executor a durable session key (hex, 32–64 chars) that becomes Runtime
+scope `executor:s:<key>` and a stable workspace; the executor allows one live run per session key and keeps durable
+sessions across restarts. `replyTask` answers a parked question and cannot continue a finished task. The source fields
+live in `personal_requests.source_json` (no column, no index on the conversation); `taskPayload` exposes none of them.
+
+Design — a conversation is a name for a Runtime session, not a second history store:
+
+- **Identity.** The client chooses the conversation id (`[A-Za-z0-9._-]{1,64}`, typically a UUID; a launcher may use a
+  fixed name). There is no create call and no conversation table: a conversation exists once a run names it. This keeps
+  the control database schema untouched.
+- **Admission.** `POST /runs` takes an optional `conversation`. The run's source records it
+  (`conversationId = "api:<id>"`, a prefix no other surface uses) and the task is admitted with session key
+  `sha256(JSON["agent-api", userId, agentOwnerId, agentId, id])`. Runs of one conversation therefore share the Runtime
+  session and workspace, exactly as channel turns do. A conversation belongs to one Agent: naming it with a different
+  Agent is refused. Without `conversation`, behaviour is unchanged (a fresh session per run).
+- **One turn at a time.** While a run of the conversation is not terminal, a new run is refused with
+  `conversation_busy` (409); a run parked on a question is answered through `reply`, as today.
+- **History.** `GET /conversations` lists the caller's conversations (id, agent, first input as title, run count,
+  last activity); `GET /conversations/:id/runs` returns its runs oldest first, each with the user's input and the run
+  view. History is derived from the task records the core already keeps; token-level replay of a turn uses that run's
+  event stream (subject to its existing retention).
+- **Run view.** Agent API run views gain `conversation` (id or null). The shared `taskPayload` used by MCP is not
+  changed.
+- **Compatibility.** Additive: API `revision` 2, capability `conversations: true`, one new error code. The SDK
+  (1.2.0) adds `conversation` to `startRun`, the two listing calls and a small `conversation(backend, agent, id?)`
+  helper with `send(input)`; `voxloom ask --conversation ID` continues one.
+
+Not included: deleting or renaming a conversation, forking, and server-side pruning of old sessions (the executor's
+durable session store has no eviction today; that is a core follow-up, not an API matter). Continuity needs the
+executor path; the test-only in-process runtime ignores session keys.
+
+## 7. S5 design note — portable Agent bundle (Agent API revision 3)
+
+Facts (read from source 2026-11-14): the existing export is an in-instance hand-off to the operator
+(`voxloom.agent-export.v1` snapshot + skill zips, no download route). Its pieces are reusable: the snapshot assembly
+from the owner's tenant registry, the deterministic zip writer, the hardened archive reader, the portable skill digest,
+`AgentSkillStore.stage/installPrepared`, `AdminService.createAgent/updateAgent`. Personal memory is a per-(account,
+Agent) SQLite workspace whose identity is derived from the account and Agent ids, so a store cannot be copied; the
+memory text itself (`dynamic_candidates`: kind, title, content, fact type, subject, validity, confidence, tier, use)
+is plain values, and `MemoryLifecycleService.create` can insert records. No memory export exists. Knowledge-base ids
+are local to a KnowLoom instance, share references (`s:`) are local to an installation, and VoxLoom has no KB content
+export; the only installation-independent description is a DingTalk link set kept by the KB-create job store. The repo
+has no asymmetric signing — only sha256 pins.
+
+**Format.** One file, `<name>.vxagent`: a zip written by the existing deterministic writer.
+
+```
+manifest.json   { schema: "voxloom.agent-bundle.v1", bundleId, createdAt, producer: {product, version},
+                  agent: {displayName, sourceRevision}, includes: {skills, memory, knowledge},
+                  files: [{path, sha256, size}] }
+agent.json      the definition: the export snapshot's fields (instructions, service profile, model + resolution
+                state, thinking effort, limits, MCP servers without secrets, skill names + digests) plus the portable
+                behaviour flags the snapshot drops (disclosure flags, dream time)
+skills/<name>.zip
+memory.jsonl    optional; one record per line
+knowledge.json  optional; descriptions, never content
+```
+
+The manifest pins every other file by sha256. That is integrity, not authenticity: a bundle is as trustworthy as
+where it came from, and the import preview says so. Signing waits for a key story worth having.
+
+**Memory (opt-in, off by default).** Exported: active records of the Agent's own store — kind, fact type, title,
+content, subject, validity, confidence, tier, use, created time. Never exported: pending, rejected, retired and
+forgotten records; records marked sensitive; outcome records (they name MCP servers and KBs of the source
+installation); raw conversation messages, Dream journals, skill candidates, audit and usage tables; any actor, run or
+message id. The person-level store (`_person`, facts about the owner rather than the Agent) is a second, separate
+opt-in. Import re-creates records through the memory lifecycle service — so the secret check, tombstones and the
+learning gate apply — with provenance `bundle:<bundleId>` and an idempotent source id per record, so importing the
+same bundle twice adds nothing. A build without the `personal-memory` feature imports the Agent and reports the
+memory part as skipped.
+
+**Knowledge.** Content does not travel (no export exists on the KnowLoom side). With the option on, each of the
+Agent's own KBs is described — name and, when the KB-create job store has it, the DingTalk link set — so the receiver
+can re-create or bind it. Import shows each as `knowledge_missing` and lets the importer map it to a local KB or
+leave it off; nothing is bound silently.
+
+**Model, MCP servers, credentials.** As in the existing export: no secrets; servers that had one arrive
+`credential_missing`; a model id that does not resolve on the receiving side is reported and replaced by the platform
+default unless the importer names another.
+
+**Surface.** Part of the Agent API, so the SDK, the CLI and the desktop app use one path, and it works in personal
+mode (which has no browser session):
+
+```
+GET  /api/agent/v1/agents/:owner/:agentId/bundle?memory=none|agent|agent+person&knowledge=none|describe
+POST /api/agent/v1/bundles/preview      (the file)  → what it contains, what will be missing, confirm digest
+POST /api/agent/v1/bundles/import       (the file + the confirm digest + optional model / KB mapping) → the new Agent
+```
+
+Export is owner-only (the caller must own the Agent). Both need a management-preset key. Import creates a new Agent
+in the caller's own account and never overwrites one. Because a bundle can carry skills and MCP servers — a capability
+widening — import is two steps: preview returns a digest of exactly what will be created, and import must echo it, the
+same acknowledgement pattern `my team apply --ack` uses. CLI: `voxloom agent-bundle export|inspect|import`
+(`inspect` reads a file with no server).
+
+## 8. Not in scope
 
 Token-level streaming over A2A, bundling KnowLoom, credential transfer, and browser pages calling the Agent API
 directly (no CORS; a page goes through its own host process).
