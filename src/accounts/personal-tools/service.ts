@@ -1859,11 +1859,14 @@ export class PersonalToolsService implements PersonalHttpService {
    * (same Agent, no other run in progress) and the admission run in one synchronous step, so two concurrent submits
    * cannot both pass it; the executor's one-live-run-per-session rule stays the backstop.
    */
-  async createTask(userId: string, input: PersonalTaskCreateInput, provider: "web" | "mcp" = "web", options?: { conversation?: string }): Promise<PersonalTaskView> {
+  async createTask(userId: string, input: PersonalTaskCreateInput, provider: "web" | "mcp" = "web", options?: { conversation?: string; agentApi?: { management: true } }): Promise<PersonalTaskView> {
     const { files: rawFiles, ...rest } = input;
     const files = rawFiles?.length ? taskFiles(rawFiles) : [];
     if (files.length > 0 && provider !== "mcp") fail("INVALID_INPUT");
     const conversation = options?.conversation;
+    // Recorded only by the Agent API door (task-ops submitTask); only a plain "mcp" admission can carry it.
+    const agentApi = options?.agentApi;
+    if (agentApi !== undefined && (provider !== "mcp" || this.#rehearsal)) fail("INVALID_INPUT");
     let session: { key: string } | undefined;
     if (conversation !== undefined) {
       const agent = rest.agent as { ownerAccountId?: unknown; agentId?: unknown } | undefined;
@@ -1877,7 +1880,8 @@ export class PersonalToolsService implements PersonalHttpService {
       if (conversation !== undefined) this.#checkConversationTurn(userId, data.agent, conversation, messageId);
       // The rehearsal prefix is part of the immutable admission: the durable mark of a rehearsal task.
       return { policy, source: { provider, connectionScope: (this.#rehearsal ? REHEARSAL_SCOPE_PREFIX : "") + (provider === "mcp" ? `mcp:${userId}` : `web:${userId}`),
-        conversationId: conversation !== undefined ? apiConversationSourceId(conversation) : provider === "mcp" ? `mcp:${userId}` : userId, messageId } };
+        conversationId: conversation !== undefined ? apiConversationSourceId(conversation) : provider === "mcp" ? `mcp:${userId}` : userId, messageId,
+        ...(agentApi === undefined ? {} : { agentApi }) } };
     }, session, undefined, undefined, files.length > 0 ? { files } : undefined);
   }
 
@@ -2607,15 +2611,15 @@ export class PersonalToolsService implements PersonalHttpService {
   setAdmin(wiring: AdminWiring): void { this.#admin = wiring; }
 
   /** voxloom_admin eligibility of a run, shared by the dispatch port and the self-knowledge rows so both always agree. */
-  #adminRefusal(tracked: Tracked, provider: PersonalRequestSource["provider"], delegated: boolean): AdminRefusal | null {
-    return adminRefusal({ provider, authority: tracked.authority, delegated, sharedPlugins: tracked.sharedPlugins !== null, rehearsal: this.#rehearsal, wired: this.#admin !== null });
+  #adminRefusal(tracked: Tracked, source: PersonalRequestSource, delegated: boolean): AdminRefusal | null {
+    return adminRefusal({ provider: source.provider, agentApiManagement: source.agentApi?.management === true, authority: tracked.authority, delegated, sharedPlugins: tracked.sharedPlugins !== null, rehearsal: this.#rehearsal, wired: this.#admin !== null });
   }
   /** Whether `accountId` is a platform operator right now (fresh read of the platform setting; a read failure means no). */
   #isOperatorAccount(accountId: string): boolean {
     try { return this.#admin?.isOperator?.(accountId) === true; } catch { return false; }
   }
-  #adminStatusInput(tracked: Tracked, provider: PersonalRequestSource["provider"], delegated: boolean): { refusal: AdminRefusal | null; tools: readonly string[]; operatorTools: readonly string[]; operator: boolean } {
-    return { refusal: this.#adminRefusal(tracked, provider, delegated), tools: chatControlTools().map(tool => tool.name),
+  #adminStatusInput(tracked: Tracked, source: PersonalRequestSource, delegated: boolean): { refusal: AdminRefusal | null; tools: readonly string[]; operatorTools: readonly string[]; operator: boolean } {
+    return { refusal: this.#adminRefusal(tracked, source, delegated), tools: chatControlTools().map(tool => tool.name),
       operatorTools: chatOperatorTools().map(tool => tool.name), operator: this.#isOperatorAccount(principalAccountId(tracked.authority)) };
   }
 
@@ -2888,7 +2892,7 @@ export class PersonalToolsService implements PersonalHttpService {
         // A consulted Agent never gets the write capability, whatever its directories allow.
         executorVerified: this.#inProcess === null && gateOpen && verified && (consultPolicyOf(delegation)?.workspaceWrite ?? true),
         self: { userId, ...(this.#scheduleConversations?.availability(request, userId) ?? { scheduleConversationKind: null }), ownerDisplayName: request.agent.ownerAccountId === userId ? null : this.#ownerDisplayName?.(request.agent.ownerAccountId) ?? null, machinesAvailable: this.#machines !== undefined && !this.#rehearsal && delegation === null && request.source.provider !== "digital_twin", implementedOperations: delegation === null ? this.#implementedSelfOperations(undefined, userId) : new Set(["describe"]),
-          adminTools: chatControlTools().map(tool => tool.name), adminRefusal: this.#adminRefusal(tracked, request.source.provider, delegation !== null),
+          adminTools: chatControlTools().map(tool => tool.name), adminRefusal: this.#adminRefusal(tracked, request.source, delegation !== null),
           adminOperatorTools: chatOperatorTools().map(tool => tool.name), adminOperator: this.#isOperatorAccount(userId) },
         ...(execution.loadAgent ? { load: execution.loadAgent } : {}),
         ...(teamContext === null ? {} : { team: teamContext }) });
@@ -2980,7 +2984,7 @@ export class PersonalToolsService implements PersonalHttpService {
       tracked.sharedPlugins = this.#sharedPluginLayer(tracked, request);
       if (tracked.sharedPlugins !== null) {
         if (tracked.self !== null) {
-          tracked.self.operations = selfOperationStatuses({ owned: tracked.self.owned, sourceProvider: tracked.self.sourceProvider, implemented: this.#implementedSelfOperations(tracked), admin: this.#adminStatusInput(tracked, request.source.provider, this.#workbenchDelegation(tracked) !== null) });
+          tracked.self.operations = selfOperationStatuses({ owned: tracked.self.owned, sourceProvider: tracked.self.sourceProvider, implemented: this.#implementedSelfOperations(tracked), admin: this.#adminStatusInput(tracked, request.source, this.#workbenchDelegation(tracked) !== null) });
           input = { ...input, instructions: input.instructions.map(section => section.startsWith("关于你自己\n") ? this.#selfSection(tracked) : section) };
           tracked.input = input;
         }
@@ -3101,7 +3105,7 @@ export class PersonalToolsService implements PersonalHttpService {
    * `tracked.sharedPlugins` is still null here; it only exists for group-member runs, which were returned earlier.
    */
   #holdsAdminTools(tracked: Tracked, request: PersonalAdmittedRequest): boolean {
-    try { return this.#admin !== null && this.#adminRefusal(tracked, request.source.provider, false) === null; } catch { return false; }
+    try { return this.#admin !== null && this.#adminRefusal(tracked, request.source, false) === null; } catch { return false; }
   }
 
   #skillDraftOffer(tracked: Tracked, request: PersonalAdmittedRequest, store: WorkspaceStore): { section: string; ids: string[] } | null {
@@ -3867,12 +3871,12 @@ export class PersonalToolsService implements PersonalHttpService {
             connectedAccounts: accountAwareness(),plugins:currentRequest.source.provider === "digital_twin" ? { plugins: [] } : this.#runPluginAwareness(tracked),
             ownerDisplayName: owned ? null : tracked.self.ownerDisplayName,
             ...(tracked.latestRevision === null ? {} : { latestRevision: tracked.latestRevision }),
-            operations: selfOperationStatuses({ owned, sourceProvider, implemented: delegation !== null ? new Set(["describe"]) : this.#implementedSelfOperations(tracked), admin: this.#adminStatusInput(tracked, sourceProvider, delegation !== null) }),
+            operations: selfOperationStatuses({ owned, sourceProvider, implemented: delegation !== null ? new Set(["describe"]) : this.#implementedSelfOperations(tracked), admin: this.#adminStatusInput(tracked, currentRequest.source, delegation !== null) }),
           });
         } } satisfies SelfExecutionPort,
         // voxloom_admin: the control plane as the run's own account. Present only when the run is eligible; the port re-checks liveness per call.
         ...(() => {
-          if (this.#adminRefusal(tracked, request.source.provider, delegation !== null) !== null || this.#admin === null) return {};
+          if (this.#adminRefusal(tracked, request.source, delegation !== null) !== null || this.#admin === null) return {};
           const wiring = this.#admin;
           const accountId = principalAccountId(tracked.authority);
           const operator = this.#isOperatorAccount(accountId);

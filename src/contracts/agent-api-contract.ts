@@ -38,6 +38,9 @@ export function buildAgentApiContract() {
       stageCodes: sorted(STAGE_CODES),
       terminalCodes: sorted(TERMINAL_CODES),
     },
+    // POST /runs body. `management` (revision 4): management-preset credential only (else `scope_required`); an owned or
+    // granted Agent only; the run may then use the in-conversation control plane (voxloom_admin) if every other rule holds.
+    runRequest: { fields: ["agent", "context", "conversation", "files", "idempotencyKey", "input", "management"], management: { type: "boolean", requiresPreset: "management", refusalCode: "scope_required" } },
     runViewKeys: sorted([...taskPayloadKeys(), "conversation"]),
     agentRowKeys: agentRowKeys(),
     agentRowOptionalKeys: ["entry", "modelSource", "ownerLabel"],

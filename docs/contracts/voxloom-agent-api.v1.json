@@ -53,6 +53,7 @@
     "conversations": true,
     "events": "sse",
     "files": true,
+    "management": true,
     "runs": true,
     "tokenStreaming": true
   },
@@ -166,7 +167,7 @@
     "input": 64000,
     "reply": 4000
   },
-  "revision": 3,
+  "revision": 4,
   "routes": [
     {
       "method": "GET",
@@ -266,6 +267,22 @@
       "partial",
       "stream_lost"
     ]
+  },
+  "runRequest": {
+    "fields": [
+      "agent",
+      "context",
+      "conversation",
+      "files",
+      "idempotencyKey",
+      "input",
+      "management"
+    ],
+    "management": {
+      "refusalCode": "scope_required",
+      "requiresPreset": "management",
+      "type": "boolean"
+    }
   },
   "runViewKeys": [
     "agent",

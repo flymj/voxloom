@@ -16,7 +16,7 @@ import type { ControlContext } from "../src/control/execute.ts";
 import type { TenantToolClient } from "../src/control/tenant-client.ts";
 
 const own = authorityForAccount("alice");
-const eligible = { provider: "workbench" as const, authority: own, delegated: false, sharedPlugins: false, rehearsal: false, wired: true };
+const eligible = { provider: "workbench" as const, agentApiManagement: false, authority: own, delegated: false, sharedPlugins: false, rehearsal: false, wired: true };
 
 test("adminRefusal checks in a fixed order", () => {
   expect(adminRefusal(eligible)).toBeNull();

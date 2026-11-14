@@ -413,10 +413,10 @@ test("C3: skillRevisionTool is set on the run input exactly when the draft tools
 test("C1: scheduled, agent_call, A2A, MCP and twin runs fail the voxloom_admin eligibility the offer block reuses", () => {
   const authority = { principal: { kind: "account", accountId: A }, requester: { kind: "account", accountId: A } } as never;
   for (const provider of ["routine", "agent", "a2a", "digital_twin", "mcp"] as const) {
-    expect(adminRefusal({ provider, authority, delegated: false, sharedPlugins: false, rehearsal: false, wired: true })).not.toBeNull();
+    expect(adminRefusal({ provider, agentApiManagement: false, authority, delegated: false, sharedPlugins: false, rehearsal: false, wired: true })).not.toBeNull();
   }
-  expect(adminRefusal({ provider: "dingtalk", authority, delegated: true, sharedPlugins: false, rehearsal: false, wired: true })).not.toBeNull();
-  expect(adminRefusal({ provider: "dingtalk", authority, delegated: false, sharedPlugins: false, rehearsal: false, wired: true })).toBeNull();
+  expect(adminRefusal({ provider: "dingtalk", agentApiManagement: false, authority, delegated: true, sharedPlugins: false, rehearsal: false, wired: true })).not.toBeNull();
+  expect(adminRefusal({ provider: "dingtalk", agentApiManagement: false, authority, delegated: false, sharedPlugins: false, rehearsal: false, wired: true })).toBeNull();
 });
 
 const toolSteps = (n: number) => Array.from({ length: n }, (_, i) => ({ at: 10 + i, origin: "runtime" as const, kind: "model.tool.request.completed", level: "info" as const, title: "t",

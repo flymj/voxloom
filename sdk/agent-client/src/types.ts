@@ -90,6 +90,11 @@ export interface StartRunInput {
   files?: RunFile[];
   /** Continue (or start) the named conversation: runs of one conversation share the Agent's session. One turn at a time (conversation_busy). */
   conversation?: string;
+  /**
+   * Ask for the in-conversation control plane (revision 4, `capabilities.management`; see supportsManagement). Needs a
+   * management-preset key (else `scope_required`) and an Agent you own or were granted. Sent only when true.
+   */
+  management?: boolean;
 }
 
 /** One row of `GET /conversations`. */

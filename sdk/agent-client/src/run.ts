@@ -51,6 +51,11 @@ export function supportsBundles(meta: Meta): boolean {
   return meta?.capabilities?.bundles === true || (meta?.api?.agent?.revision ?? 0) >= 3;
 }
 
+/** True when the server accepts `management` on run creation (API revision 4 or the `management` capability). */
+export function supportsManagement(meta: Meta): boolean {
+  return meta?.capabilities?.management === true || (meta?.api?.agent?.revision ?? 0) >= 4;
+}
+
 export interface Conversation {
   id: string;
   /** Sends the next turn. The server runs one turn at a time: a send while the previous run is unfinished throws `conversation_busy`. */

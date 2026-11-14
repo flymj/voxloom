@@ -4,7 +4,7 @@
 export const API_BASE_PATH = "/api/agent/v1";
 export const API_MAJOR = 1;
 /** The contract revision this SDK was written against; a server may report a higher or lower one. */
-export const API_REVISION = 3;
+export const API_REVISION = 4;
 
 /** Closed error code set of v1: removing or renaming one needs v2, additions bump the revision. */
 export const ERROR_CODES = [

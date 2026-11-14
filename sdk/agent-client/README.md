@@ -61,6 +61,17 @@ if (supportsBundles(await client.meta())) {                       // needs a man
 A bundle is integrity-checked (sha256-pinned) but not signed; it never contains credentials. See the VoxLoom README, "Moving an
 Agent between machines".
 
+## Managing VoxLoom from a conversation (revision 4)
+
+`management: true` on a run asks for the in-conversation control plane (`voxloom_admin`). It needs a management-preset key
+(a usage key is refused with `scope_required`), an Agent you own or were granted, and the usual rules (not a delegated,
+shared-group or rehearsal run). Without the flag a run never gets it. The A2A backend refuses the option (`unsupported`).
+
+```ts
+import { supportsManagement } from "@voxloom/agent-client";
+if (supportsManagement(await client.meta())) await run(client, { agent, input: "Which models do I have?", management: true });
+```
+
 ## Talking to an A2A agent
 
 `@voxloom/agent-client/a2a` is a second backend behind the same `AgentBackend` interface, so `run()`, `conversation()` and

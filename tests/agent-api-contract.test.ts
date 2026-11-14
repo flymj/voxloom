@@ -17,6 +17,8 @@ test("the contract lists the closed error set and the owner-door routes", () => 
   expect(contract.routes.filter(route => !route.auth).map(route => route.path)).toEqual(["/meta"]);
   expect(contract.runViewKeys).toContain("taskId");
   expect(contract.runViewKeys).toContain("conversation");
-  expect(contract.revision).toBe(3);
+  expect(contract.revision).toBe(4);
+  expect(contract.capabilities.management).toBe(true);
+  expect(contract.runRequest.fields).toContain("management");
   expect(contract.routes.map(route => route.path)).toEqual(expect.arrayContaining(["/conversations", "/conversations/:id/runs", "/agents/:ownerAccountId/:agentId/bundle", "/bundles/preview", "/bundles/import"]));
 });

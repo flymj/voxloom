@@ -142,7 +142,8 @@ export function validateAdmission(value: unknown, options: { allowEmptyPolicy?: 
   const hasTeam = value !== null && typeof value === "object" && Object.hasOwn(value, "team");
   const obj = fields(value, hasTeam ? ["source", "agent", "input", "policy", "idempotencyKey", "team"] : ["source", "agent", "input", "policy", "idempotencyKey"]);
   const hasEntry = obj.source !== null && typeof obj.source === "object" && Object.hasOwn(obj.source, "mcpEntry");
-  const src = fields(obj.source, hasEntry ? ["provider", "connectionScope", "conversationId", "messageId", "mcpEntry"] : ["provider", "connectionScope", "conversationId", "messageId"]);
+  const hasAgentApi = obj.source !== null && typeof obj.source === "object" && Object.hasOwn(obj.source, "agentApi");
+  const src = fields(obj.source, ["provider", "connectionScope", "conversationId", "messageId", ...(hasEntry ? ["mcpEntry"] : []), ...(hasAgentApi ? ["agentApi"] : [])]);
   if (src.provider !== "web" && src.provider !== "dingtalk" && src.provider !== "workbench" && src.provider !== "routine" && src.provider !== "agent" && src.provider !== "a2a" && src.provider !== "digital_twin" && src.provider !== "mcp" && src.provider !== "connector") fail("INVALID_INPUT");
   let mcpEntry: PersonalRequestSource["mcpEntry"];
   if (hasEntry) {
@@ -151,8 +152,14 @@ export function validateAdmission(value: unknown, options: { allowEmptyPolicy?: 
     mcpEntry = { entryId: uuid(entry.entryId), ownerAccountId: uuid(entry.ownerAccountId), agentId: text(entry.agentId),
       revision: integer(entry.revision, 1), fingerprint: /^[a-f0-9]{64}$/u.test(String(entry.fingerprint)) ? String(entry.fingerprint) : fail("INVALID_INPUT") };
   }
+  let agentApi: PersonalRequestSource["agentApi"];
+  if (hasAgentApi) {
+    const marker = fields(src.agentApi, ["management"]);
+    if (src.provider !== "mcp" || marker.management !== true || hasEntry) fail("INVALID_INPUT");
+    agentApi = { management: true };
+  }
   const source: PersonalRequestSource = { provider: src.provider, connectionScope: text(src.connectionScope, 512),
-    conversationId: text(src.conversationId), messageId: text(src.messageId), ...(mcpEntry === undefined ? {} : { mcpEntry }) };
+    conversationId: text(src.conversationId), messageId: text(src.messageId), ...(mcpEntry === undefined ? {} : { mcpEntry }), ...(agentApi === undefined ? {} : { agentApi }) };
   const ag = fields(obj.agent, ["ownerAccountId", "agentId", "revision"]);
   const agent: PersonalRequestAgent = { ownerAccountId: uuid(ag.ownerAccountId), agentId: text(ag.agentId), revision: integer(ag.revision) };
   const policyObj = fields(obj.policy, ["revision", "catalogRevision", "actionIds"]);
