@@ -164,6 +164,19 @@ replying 「确认 码」 in DingTalk, in the Workbench card or on the Console t
 page within 10 minutes. The Console and CLI remain the place for operator-scope
 administration and for widening confirmations such as publishing to a wider audience.
 
+## Calling an Agent from other applications
+
+A running VoxLoom serves the Agent API at `/api/agent/v1`: list your Agents, start a run, stream its events (including
+token deltas), answer questions and approvals, cancel. It takes the personal access key that `voxloom login` stores, as a
+bearer only. The generated contract is `docs/contracts/voxloom-agent-api.v1.json`.
+
+- Library: `sdk/agent-client` (`@voxloom/agent-client`, no dependencies; Bun, Node, Electron main process).
+- Command: `voxloom ask [--agent NAME] [--context-file PATH] [--json] "question"` streams the answer to stdout; piped stdin
+  is the prompt, or context when a prompt is given. Exit codes: 0 done, 1 failed, 2 usage, 3 needs input, 4 needs
+  approval, 5 not connected, 130 cancelled.
+- Discovery: a running server writes `<data dir>/endpoint.json`; `voxloom endpoint [--json]` prints it with the saved
+  login (`--with-token` also prints the key).
+
 ## Terminal chat and shared rooms
 
 `pzone-chat` can use VoxLoom accounts and Agents without a PZone server or

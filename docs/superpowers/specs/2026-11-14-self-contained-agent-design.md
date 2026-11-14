@@ -149,7 +149,48 @@ every other consumer. What this requires of VoxLoom, and nothing more:
 S1–S2 make every later slice testable from a consumer's seat, so they go first. S3 is the only slice that touches the
 host security boundary and gets its own design note before code.
 
-## 5. Not in scope
+## 5. S3 design note — personal mode (`voxloom up`)
+
+Facts this rests on (read from source 2026-11-14): the console process alone hosts the personal service, the executor
+link server and the Agent API; nothing in production spawns an executor (only tests do, with
+`agent-executor --data-dir --link --secret-file` as the same user); `VOXLOOM_EXECUTOR_MODE=local` relaxes exactly one
+executor check (link directory owned by its own uid) and skips the boundary report on the console side; no code refuses
+Linux in local mode, there is just no installer; registration is open; an access key is bound to the console's origin
+including its port; there is no per-data-dir instance lock and no parent-death handling. The single-user trial guide
+is about 13 manual steps.
+
+`voxloom up [--data-dir P] [--port N] [--exit-with-parent] [--json]` is one foreground process tree:
+
+1. **Instance lock.** One `up` per data directory (lock file with pid, checked for liveness); a second start reports
+   the running endpoint and exits.
+2. **Console server on loopback.** `--port 0` is allowed here; the real port is published through the discovery
+   file. Only the console server starts — not `serve`, so no channel (DingTalk) connects as a side effect.
+3. **Owner account.** With no account in the registry, one owner account is created (username from the OS user, a
+   random password never shown) and listed in `operatorAccounts`. With exactly one enabled account, that is the owner.
+   With more than one, `up` refuses: a multi-account data directory is a server, not a personal install. While `up`
+   runs, registration is closed, so the single-owner premise cannot change underneath a same-user executor.
+4. **Local key.** Each start mints a fresh `mcp` key for the owner against the current origin, revokes the previous
+   local key, and stores it as the CLI login profile for that origin, so `voxloom ask`, `voxloom endpoint`,
+   `voxloom mcp serve` and the SDK's `connect()` work with no login step and a changed port costs nothing. Browser
+   access to the Console uses the existing login-link mechanism, printed on start.
+5. **Supervised executor.** Unless an executor link is already configured by environment (an installed executor wins),
+   `up` creates the local link directory (0750), secret (0600) and executor root (0700) under the data directory, starts
+   the link server in local mode and spawns `agent-executor` as a child with restart-with-backoff. It refuses when
+   isolation is `dedicated_executors`. The child ends with its parent: the executor gains a supervised mode in which a
+   closed lifeline (stdin) means exit, so no orphan keeps credentials alive.
+6. **Default Agent.** If the owner has none, one general Agent is created on the platform default model, so the first
+   `voxloom ask` has something to call.
+7. **Readiness, stated not guessed.** On start `up` prints (or, with `--json`, emits one line with) the endpoint and
+   an explicit state for executor, model and Agent. A missing shared model is reported with the command that fixes it;
+   it is never papered over. Runs against a missing model fail with the existing `personal_model_unavailable` code.
+8. **`--exit-with-parent`.** `up` exits cleanly when its own stdin closes (the desktop shell's sidecar contract, D11).
+   SIGINT/SIGTERM stop the executor, remove the discovery file and release the lock.
+
+Boundary statement: same-user execution means the Agent's tools run with the owner's OS rights. That is the explicit
+trade of personal mode and is confined to it by (3) and (5); the isolated executor remains the default everywhere
+else, and nothing here changes its gates.
+
+## 6. Not in scope
 
 Token-level streaming over A2A, bundling KnowLoom, credential transfer, and browser pages calling the Agent API
 directly (no CORS; a page goes through its own host process).
