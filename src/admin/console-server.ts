@@ -599,6 +599,8 @@ export interface AdminConsoleHost {
   origin: string;
   openUrl: string;
   token: string;
+  /** Whether the shared executor link currently has a live executor connected (false when none is configured). */
+  executorLive(): boolean;
   stop(): Promise<void>;
 }
 
@@ -650,6 +652,11 @@ export async function startAdminConsole(options: {
    * configuration, or no live executor, makes personal tasks `unavailable`; they never run in this process.
    */
   executor?: ExecutorConsoleOptions;
+  /**
+   * `voxloom up` (personal mode) only: `"closed"` makes `POST /api/auth/v1/register` refuse with `registration_closed`, so the
+   * single-owner premise cannot change while a same-user executor runs. Default (absent) leaves registration as it is.
+   */
+  registration?: "closed";
   /**
    * TEST ONLY. Runs personal tasks in an in-process RuntimeHost started by the caller (the production path is the
    * executor link above). The callback receives the service's host ports so the caller can start the Runtime; the
@@ -1573,6 +1580,7 @@ export async function startAdminConsole(options: {
           return knowledge?.reconcile();
         },
         platformPaths: options.paths,
+        ...(options.registration === "closed" ? { registrationClosed: true } : {}),
         robotNames: () => registry.listConnections().filter(item => item.provider === "dingtalk" && item.enabled).map(item => item.displayName),
         notifyIdentity: (identity, dedupeKey, text) => channelCoordinator?.notifyIdentity(identity, dedupeKey, text) ?? false,
         // Retain the source unconditionally: no asynchronous empty-account check can race with new task admission.
@@ -1893,6 +1901,7 @@ export async function startAdminConsole(options: {
       origin,
       openUrl: `${origin}/#token=${encodeURIComponent(token)}`,
       token,
+      executorLive: () => executorLink?.isLive() === true,
       stop() {
         if (stopPromise) return stopPromise;
         closed = true;

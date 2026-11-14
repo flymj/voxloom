@@ -317,6 +317,26 @@ function reconnectBudgetMs(): number {
 /** After a run's final result is delivered the parent may still ask for its projected status once; then it is forgotten. */
 const FINAL_RUN_GRACE_MS = 30_000;
 
+/** Set by `voxloom up` only: the executor's stdin is a pipe held by its supervisor; EOF means the supervisor is gone. */
+export const EXECUTOR_LIFELINE_ENV = "VOXLOOM_EXECUTOR_LIFELINE";
+
+/**
+ * Supervised mode (personal mode, design 2026-11-14 D11): when stdin reaches EOF the executor shuts down exactly as on
+ * SIGTERM (the process signals itself, so the existing handler or the default action applies). A no-op unless the
+ * supervisor explicitly set {@link EXECUTOR_LIFELINE_ENV}`=stdin`; otherwise stdin is never read.
+ */
+export function watchExecutorLifeline(environment: Readonly<Record<string, string | undefined>> = process.env, signal: () => void = () => { process.kill(process.pid, "SIGTERM"); }): boolean {
+  if (environment[EXECUTOR_LIFELINE_ENV] !== "stdin") return false;
+  void (async () => {
+    try {
+      const reader = Bun.stdin.stream().getReader();
+      for (;;) { if ((await reader.read()).done) break; }
+    } catch { /* an unreadable lifeline counts as closed */ }
+    signal();
+  })();
+  return true;
+}
+
 export async function runAgentExecutor(argv: readonly string[]): Promise<number> {
   const fatal = (code: string, exit: number): number => { process.stderr.write(`agent-executor: ${code}\n`); return exit; };
   let relay: ModelRelay | null = null;
@@ -326,6 +346,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
   try {
     const args = parseExecutorArgs(argv);
     const secret = checkStartup(args);
+    watchExecutorLifeline();
     const paths = resolvePaths(args["--data-dir"], {});
     mkdirSync(paths.workspacesDir, { recursive: true, mode: 0o700 });
     workspaceBindings = new ExecutorWorkspaceBindings(paths.root);

@@ -1,0 +1,196 @@
+// `voxloom up`: personal mode (design 2026-11-14 section 5). One foreground process tree on one data directory: the
+// console server on loopback, the owner's account and local key, a supervised same-user executor, a default Agent.
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import type { VoxLoomPaths } from "../config/paths.ts";
+import { PLATFORM_DEFAULT_MODEL_ID } from "../config/managed-model-selection.ts";
+import { readSettings } from "../config/settings.ts";
+import { startAdminConsole, resolveExecutorConfig, type AdminConsoleHost } from "../admin/console-server.ts";
+import { readEndpointFile } from "../admin/endpoint-file.ts";
+import { computeRequireDedicated } from "../accounts/personal-tools/channel-admission.ts";
+import { resolveDispatchModel } from "../accounts/personal-tools/agent-run.ts";
+import { readExecutorPool } from "../executor/executor-pool.ts";
+import { Registry } from "../storage/registry.ts";
+import { acquireInstanceLock, InstanceLockHeld, type InstanceLock } from "./instance-lock.ts";
+import { executorCommand, executorEnvironment, ExecutorSupervisor, LocalExecutorRefused, planLocalExecutor, prepareLocalExecutor, type ExecutorState, type LocalExecutorLayout } from "./local-executor.ts";
+import { rotateLocalKey } from "./local-key.ts";
+import { OwnerRefused, resolveOwner, type PersonalOwner } from "./owner.ts";
+
+export const UP_EXIT = Object.freeze({ ok: 0, failed: 1, refused: 2, alreadyRunning: 7 } as const);
+export const DEFAULT_CONSOLE_PORT = 47_821;
+export const DEFAULT_AGENT_NAME = "Assistant";
+const READY_WAIT_MS = 30_000;
+const MODEL_GRACE_MS = 5_000;
+
+export type UpExecutorState = ExecutorState | "external";
+export interface UpReady {
+  event: "ready";
+  origin: string;
+  pid: number;
+  owner: { accountId: string; username: string };
+  executor: UpExecutorState;
+  model: "ready" | "missing";
+  agent: string | null;
+}
+export interface UpOptions {
+  paths: VoxLoomPaths;
+  /** 0 picks a free port. */
+  port?: number;
+  json?: boolean;
+  exitWithParent?: boolean;
+  /** Resolves when the process should stop (signals); `exitWithParent` adds stdin EOF to it. */
+  shutdown: () => Promise<void>;
+  /** Environment for the executor link lookup and the child's inherited settings. */
+  env?: Record<string, string | undefined>;
+  readyTimeoutMs?: number;
+  out?: (text: string) => void;
+  err?: (text: string) => void;
+  /** Receives the ready report as soon as it is known (tests). */
+  onReady?: (ready: UpReady) => void;
+}
+export interface UpResult { code: number }
+
+function stdinEof(): Promise<void> {
+  return (async () => {
+    try { const reader = Bun.stdin.stream().getReader(); for (;;) if ((await reader.read()).done) return; } catch { /* closed */ }
+  })();
+}
+
+export function modelReady(paths: VoxLoomPaths, ownerAccountId: string): boolean {
+  try { resolveDispatchModel(paths, ownerAccountId, PLATFORM_DEFAULT_MODEL_ID); return true; } catch { return false; }
+}
+
+export function modelFixText(paths: VoxLoomPaths): string {
+  const base = `voxloom --data-dir "${paths.root}" provisions`;
+  return `${base} add-provider --provider ID --label TEXT --base-url URL --api-key KEY --models ID,ID\n    then restart voxloom up`;
+}
+
+async function api(origin: string, token: string, path: string, init: RequestInit = {}): Promise<Response> {
+  return await fetch(`${origin}${path}`, { ...init, headers: { authorization: `Bearer ${token}`, ...(init.body === undefined ? {} : { "content-type": "application/json" }), ...(init.headers as Record<string, string> | undefined) } });
+}
+
+/** The name of the owner's Agent, creating the default one (through the MCP `create_agent` tool) when there is none. */
+async function ensureDefaultAgent(origin: string, token: string, ownerAccountId: string, modelIsReady: boolean): Promise<string | null> {
+  const listed = await api(origin, token, "/api/agent/v1/agents");
+  if (listed.status !== 200) return null; // never create a second Agent because a listing failed
+  {
+    const agents = ((await listed.json()) as { agents?: Array<Record<string, any>> }).agents ?? [];
+    const own = agents.find(agent => agent.ownerAccountId === ownerAccountId);
+    if (own !== undefined) return String(own.name ?? own.displayName ?? own.agentId);
+  }
+  // Omitting the model takes the platform default; without a shared model that is refused, so name the sentinel: the Agent
+  // follows the default once it exists and its runs fail with `personal_model_unavailable` until then.
+  const args: Record<string, unknown> = { idempotencyKey: crypto.randomUUID(), name: DEFAULT_AGENT_NAME, ...(modelIsReady ? {} : { model: PLATFORM_DEFAULT_MODEL_ID }) };
+  const response = await api(origin, token, "/api/mcp/v1", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "create_agent", arguments: args } }) });
+  const result = ((await response.json().catch(() => null)) as { result?: { isError?: boolean; content?: Array<{ text?: string }> } } | null)?.result;
+  if (response.status !== 200 || result === undefined || result.isError === true) return null;
+  try { return String((JSON.parse(result.content?.[0]?.text ?? "{}") as { name?: string }).name ?? DEFAULT_AGENT_NAME); } catch { return DEFAULT_AGENT_NAME; }
+}
+
+export async function runUp(options: UpOptions): Promise<UpResult> {
+  const { paths } = options;
+  const env = options.env ?? process.env;
+  const out = options.out ?? ((text: string) => { process.stdout.write(text); });
+  const err = options.err ?? ((text: string) => { process.stderr.write(text); });
+  mkdirSync(paths.root, { recursive: true, mode: 0o700 });
+
+  // 1. One instance per data directory. `voxloom console` does not take the lock, so a live endpoint file also refuses.
+  let lock: InstanceLock;
+  const running = (pid: number) => {
+    const endpoint = readEndpointFile(paths.root);
+    err(`voxloom up: already running on ${paths.root} (pid ${pid})${endpoint === null ? `; if no such process exists, remove ${join(paths.root, "up.lock")}` : `; endpoint ${endpoint.origin}`}\n`);
+    if (endpoint !== null && options.json === true) out(`${JSON.stringify({ event: "already_running", origin: endpoint.origin, pid })}\n`);
+    return { code: UP_EXIT.alreadyRunning };
+  };
+  try { lock = acquireInstanceLock(paths.root); } catch (error) {
+    if (error instanceof InstanceLockHeld) return running(error.holder.pid);
+    throw error;
+  }
+  const endpointHolder = readEndpointFile(paths.root);
+  if (endpointHolder !== null) { lock.release(); return running(endpointHolder.pid); }
+
+  let host: AdminConsoleHost | null = null;
+  let supervisor: ExecutorSupervisor | null = null;
+  const shutdown = options.exitWithParent === true ? Promise.race([options.shutdown(), stdinEof()]) : options.shutdown();
+  try {
+    // 5. The executor: an installed one (link configured by options/env) wins; otherwise ours, never beside dedicated isolation.
+    const external = resolveExecutorConfig(undefined, env) !== null;
+    let layout: LocalExecutorLayout | null = null;
+    if (!external) {
+      if (computeRequireDedicated({ isolationMode: readSettings(paths).isolation.mode, poolReason: readExecutorPool(paths.root).reason })) {
+        err("voxloom up: this data directory requires dedicated executors (isolation mode dedicated_executors or an executor pool); personal mode runs the Agent as your own OS user and is refused here.\n");
+        return { code: UP_EXIT.refused };
+      }
+      planLocalExecutor(paths.root); // refuses an over-long socket path before anything is created
+    }
+    // 3. The owner. (Registry handles here are short-lived: the console opens its own.)
+    let owner: PersonalOwner;
+    {
+      const registry = Registry.open(paths.registryDb);
+      try { owner = await resolveOwner(paths, registry.accounts()); } finally { registry.close(); }
+    }
+    if (!external) layout = prepareLocalExecutor(paths.root);
+    // 2. Console on loopback only, registration closed while we run.
+    host = await startAdminConsole({
+      paths, hostname: "127.0.0.1", port: options.port ?? DEFAULT_CONSOLE_PORT, registration: "closed",
+      ...(layout === null ? {} : { executor: { mode: "local" as const, linkDir: layout.linkDir, linkGroupGid: layout.linkGroupGid, secretFile: layout.secretFile } }),
+    });
+    const origin = host.origin;
+    if (layout !== null) {
+      supervisor = new ExecutorSupervisor({ command: executorCommand(layout), env: executorEnvironment(env), isLive: () => host!.executorLive() });
+      supervisor.start();
+    }
+    const executorState = (): UpExecutorState => external ? "external" : supervisor!.state;
+
+    // 4. The local key. (No account login link: that mechanism is addressed to a staff identity. The browser Console is
+    // reached with the operator URL `voxloom console` prints too; it is shown in the human output only.)
+    let key: ReturnType<typeof rotateLocalKey>;
+    {
+      const registry = Registry.open(paths.registryDb);
+      try { key = rotateLocalKey(paths, registry.accounts(), { accountId: owner.accountId, origin }); } finally { registry.close(); }
+    }
+
+    // 7. Readiness, bounded: the executor connects (or fails), the model resolves (a short grace, then "missing").
+    const started = Date.now();
+    const budget = Math.min(options.readyTimeoutMs ?? READY_WAIT_MS, READY_WAIT_MS);
+    let model = modelReady(paths, owner.accountId);
+    for (;;) {
+      const elapsed = Date.now() - started;
+      const executorSettled = executorState() !== "starting";
+      model = model || modelReady(paths, owner.accountId);
+      if (executorSettled && (model || elapsed >= MODEL_GRACE_MS)) break;
+      if (elapsed >= budget) break;
+      await Bun.sleep(100);
+    }
+    // 6. The default Agent.
+    const agent = await ensureDefaultAgent(origin, key.token, owner.accountId, model).catch(() => null);
+
+    const ready: UpReady = { event: "ready", origin, pid: process.pid, owner: { accountId: owner.accountId, username: owner.username }, executor: executorState(), model: model ? "ready" : "missing", agent };
+    if (options.json === true) out(`${JSON.stringify(ready)}\n`);
+    else {
+      out([
+        "VoxLoom personal mode is up",
+        `  endpoint: ${origin}`,
+        `  owner:    ${owner.username}${owner.created ? " (created)" : ""}`,
+        `  executor: ${ready.executor}${ready.executor === "starting" ? " (not connected yet)" : ready.executor === "failed" ? " (the executor child keeps exiting; see its messages above)" : ""}`,
+        `  model:    ${ready.model}${model ? "" : `\n    no shared model yet; add one with:\n    ${modelFixText(paths)}`}`,
+        `  agent:    ${agent ?? "none (could not create the default Agent)"}`,
+        `  console:  ${host.openUrl}`,
+        "  try:      voxloom ask \"hello\"",
+        "",
+      ].join("\n"));
+    }
+    options.onReady?.(ready);
+    await shutdown;
+    return { code: UP_EXIT.ok };
+  } catch (error) {
+    if (error instanceof OwnerRefused || error instanceof LocalExecutorRefused) { err(`voxloom up: ${error.message}\n`); return { code: UP_EXIT.refused }; }
+    err(`voxloom up: ${error instanceof Error ? error.message : String(error)}\n`);
+    return { code: UP_EXIT.failed };
+  } finally {
+    // The executor first (it holds credentials), then the console (removes endpoint.json), then the lock.
+    try { await supervisor?.stop(); } catch { /* best effort */ }
+    try { await host?.stop(); } catch (error) { err(`voxloom up: console stop reported ${error instanceof Error ? error.message : String(error)}\n`); }
+    lock.release();
+  }
+}
