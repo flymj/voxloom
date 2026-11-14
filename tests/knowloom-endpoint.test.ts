@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -140,9 +140,14 @@ test("scope connection versions detect token ABA without exposing credential-der
   const root = tenant(), paths = resolvePaths(root, {});
   writeSettings(paths, { knowloomMcpUrl: "" });
   const path = join(root, "knowloom", "endpoint.json");
-  const write = (token: string) => writeFileSync(path, JSON.stringify({
-    schema: KNOWLOOM_ENDPOINT_SCHEMA, url: "http://127.0.0.1:49152/mcp/", token,
-  }), { mode: 0o600 });
+  let version = 1;
+  const write = (token: string) => {
+    writeFileSync(path, JSON.stringify({
+      schema: KNOWLOOM_ENDPOINT_SCHEMA, url: "http://127.0.0.1:49152/mcp/", token,
+    }), { mode: 0o600 });
+    // Give each fixture mutation a distinct filesystem stamp even on coarse clocks.
+    utimesSync(path, version, version++);
+  };
   write("a".repeat(32));
   const first = resolveKnowLoomScopeConnection(paths);
   expect(resolveKnowLoomScopeConnection(paths)).toEqual(first);
