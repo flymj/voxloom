@@ -475,6 +475,8 @@ export const TENANT_AGENT_WRITE_TOOLS: ReadonlySet<string> = new Set(["create_ag
 /** Conversation (installation) tools of the account's own tenant Registry. */
 export const TENANT_CONVERSATION_TOOLS: ReadonlySet<string> = new Set(["list_conversations", "open_conversation", "set_conversation_state", "set_conversation_mode"]);
 export const TENANT_TOOLS: ReadonlySet<string> = new Set([...TENANT_AGENT_WRITE_TOOLS, ...TENANT_CONVERSATION_TOOLS]);
+/** Tenant-executed tools only the root process invokes (never listed, never reachable from an MCP client): the portable-bundle import. */
+export const TENANT_INTERNAL_TOOLS: ReadonlySet<string> = new Set(["import_agent_bundle"]);
 /** Compatibility alias: every call site that routes "tenant tools" now means agent writes plus conversation tools. */
 export const TENANT_AGENT_TOOLS: ReadonlySet<string> = TENANT_TOOLS;
 

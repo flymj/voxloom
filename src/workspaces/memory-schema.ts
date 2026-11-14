@@ -17,7 +17,7 @@ import { TERMS_VERSION, indexTerms } from "../knowledge/tokenizer.ts";
 export const MEMORY_ORIGINS = [
   "observer", "observer_fallback", "qa_accumulator", "explicit_distill",
   "explicit_remember", "feedback", "dream", "operator", "agent_tool",
-  "legacy_unknown", "host_outcome", "extractor",
+  "legacy_unknown", "host_outcome", "extractor", "bundle_import",
 ] as const;
 export type MemoryOrigin = (typeof MEMORY_ORIGINS)[number];
 

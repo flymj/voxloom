@@ -318,7 +318,7 @@ test("end to end: ask streams the committed answer from the real server and disc
   expect(() => resolveAskBackend(f.paths, {}, undefined)).toThrow(/Not logged in/);
   const endpoint = runEndpoint(["--json"], { paths: f.paths, json: true });
   expect(endpoint.code).toBe(0);
-  expect(JSON.parse(endpoint.stdout)).toEqual({ origin: f.parent.origin, api: { agent: { major: 1, revision: 2 } }, account: null });
+  expect(JSON.parse(endpoint.stdout)).toEqual({ origin: f.parent.origin, audience: f.parent.origin, api: { agent: { major: 1, revision: 3 } }, account: null });
   expect(runEndpoint(["--with-token"], { paths: f.paths, json: false }).code).toBe(5);
 });
 
@@ -345,7 +345,7 @@ test("endpoint finds the saved login by the canonical (public) origin and prints
   writeMcpSession(paths, "https://vox.example", { token, accountId: "acct-1", expiresAt: Date.now() + 60_000 });
   const plain = runEndpoint(["--json"], { paths, json: true });
   expect(plain.stdout).not.toContain(token);
-  expect(JSON.parse(plain.stdout)).toEqual({ origin: "http://127.0.0.1:47821", api: { agent: { major: 1, revision: 2 } }, account: { accountId: "acct-1", username: null } });
+  expect(JSON.parse(plain.stdout)).toEqual({ origin: "http://127.0.0.1:47821", audience: "https://vox.example", api: { agent: { major: 1, revision: 3 } }, account: { accountId: "acct-1", username: null } });
   const full = JSON.parse(runEndpoint(["--with-token", "--json"], { paths, json: true }).stdout);
   expect(full).toMatchObject({ token, tokenExpiresAt: expect.any(Number), account: { accountId: "acct-1" } });
   expect(runEndpoint([], { paths, json: false }).stdout).not.toContain(token);

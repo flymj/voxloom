@@ -123,6 +123,41 @@ export interface EventsOptions {
   signal?: AbortSignal;
 }
 
+export type BundleMemoryMode = "none" | "agent" | "agent+person";
+export type BundleKnowledgeMode = "none" | "describe";
+
+/** The Agent bundle as the server built it; `bytes` is the `.vxagent` file, saved or sent as is. */
+export interface BundleExport { bytes: Uint8Array; bundleId: string; sha256: string; filename: string }
+
+export interface BundleWarning { code: string; [key: string]: unknown }
+/** What an import would create and what will be missing; `confirm` must be sent back to import exactly this. */
+export interface BundlePlan {
+  agent: { displayName: string };
+  skills: Array<{ name: string; digest: string }>;
+  mcpServers: Array<{ serverId: string; url: string; credentialState: "none" | "credential_missing"; readOnly: boolean; localServerId: string; action: "create" | "reuse" | "rename" }>;
+  model: { requested: string; effective: string; resolution: "same" | "substituted" | "override"; backup: string | null };
+  memory: { records: number; layers: { agent: number; person: number } } | null;
+  knowledge: Array<{ index: number; name: string; source: string; state: "knowledge_missing" | "mapped"; ref?: string }>;
+  warnings: BundleWarning[];
+  integrity: string;
+  confirm: string;
+  [key: string]: unknown;
+}
+
+export interface BundleImportResult {
+  agent: { ownerAccountId: string; agentId: string; ref: string; name: string; revision: number };
+  skills: Array<{ name: string; digest: string }>;
+  mcpServers: Array<{ serverId: string; localServerId: string; created: boolean; credentialState: "none" | "credential_missing" }>;
+  model: BundlePlan["model"];
+  memory: { state: "imported" | "skipped_feature_disabled" | "failed"; created: number; active: number; pending: number; alreadyPresent: number; refused: Array<{ index: number; layer: string; reason: string }> } | null;
+  knowledge: BundlePlan["knowledge"];
+  warnings: BundleWarning[];
+  [key: string]: unknown;
+}
+
+/** Options of a preview or import: the model to use instead of the bundle's, and bundle knowledge index -> a local KB reference. */
+export interface BundleImportOptions { model?: string; knowledge?: Record<number, string> }
+
 export interface AgentBackend {
   meta(): Promise<Meta>;
   agents(): Promise<AgentInfo[]>;
@@ -137,4 +172,8 @@ export interface AgentBackend {
   conversations(options?: { limit?: number }): Promise<ConversationInfo[]>;
   /** The newest `limit` runs of one conversation, oldest first; an unknown conversation is `not_found`. */
   conversationRuns(id: string, options?: { limit?: number }): Promise<ConversationHistory>;
+  /** Portable Agent bundles (revision 3, `capabilities.bundles`; see supportsBundles). Need a management-preset key. Optional: another backend may not have them. */
+  exportBundle?(agent: AgentRef, options?: { memory?: BundleMemoryMode; knowledge?: BundleKnowledgeMode }): Promise<BundleExport>;
+  previewBundle?(bytes: Uint8Array, options?: BundleImportOptions): Promise<BundlePlan>;
+  importBundle?(bytes: Uint8Array, options: BundleImportOptions & { confirm: string }): Promise<BundleImportResult>;
 }

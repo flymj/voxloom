@@ -321,6 +321,17 @@ export class MemoryService {
     });
   }
 
+  /**
+   * Every active entry of exactly this scope's store that is not expired and still within its validity, uncapped, with its
+   * text; empty (and nothing created) for a person layer that does not exist. The portable bundle export reads through this.
+   */
+  activeEntries(scope: MemoryScope): MemoryEntry[] {
+    if (this.#personAbsent(scope)) return [];
+    const at = this.#now();
+    return this.#guard(() => this.open(scope).memory().list({ status: "active" })
+      .filter(entry => (entry.expiresAt === null || entry.expiresAt > at) && !isPastValidity(entry, at)));
+  }
+
   /** P1-4: counts and injection usage of one store (no entry text beyond titles). */
   metrics(scope: MemoryScope): MemoryMetrics {
     const store = this.open(scope);

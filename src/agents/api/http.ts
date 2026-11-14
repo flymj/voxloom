@@ -7,9 +7,11 @@ import { cancelTaskView, decideTaskApproval, isTerminalTask, listAgentPayloads, 
 import { readBoundedBody } from "../../mcp/inbound/http.ts";
 import { apiConversationOf, API_CONVERSATION_ID } from "../../accounts/personal-tools/api-conversation.ts";
 import type { PersonalTaskView } from "../../accounts/personal-tools/http-contract.ts";
+import { BUNDLE_MEDIA_TYPE, BundleError, KNOWLEDGE_MODES, MEMORY_MODES, type KnowledgeMode, type MemoryMode } from "../bundle/format.ts";
+import { BundleServiceError, type AgentBundleService } from "../bundle/service.ts";
 import { parseContext, renderRunInput, stripRenderedContext } from "./context.ts";
 import {
-  AGENT_API_CAPABILITIES, AGENT_API_ERRORS, AGENT_API_LIMITS, AGENT_API_PATH, AGENT_API_SSE, AGENT_API_VERSION, AgentApiError, type AgentApiErrorCode,
+  AGENT_API_BUNDLE, AGENT_API_CAPABILITIES, AGENT_API_ERRORS, AGENT_API_LIMITS, AGENT_API_PATH, AGENT_API_SSE, AGENT_API_VERSION, AgentApiError, type AgentApiErrorCode,
 } from "./contract.ts";
 
 export interface AgentApiOptions {
@@ -18,7 +20,13 @@ export interface AgentApiOptions {
   service: PersonalToolsService;
   /** Agent catalog and publication context for a principal (the same one `list_agents` / `submit_task` use). */
   context(principal: McpPrincipal): AgentListContext;
+  /** Portable Agent bundles (export, preview, import). Absent: those routes answer `unavailable`. */
+  bundles?: AgentBundleService;
 }
+
+/** Requests of the bundle upload routes carry up to 72 MiB; the console's small body cap must not apply to them. */
+export const isAgentBundleUpload = (request: Request, pathname: string): boolean =>
+  request.method === "POST" && (pathname === `${AGENT_API_PATH}/bundles/preview` || pathname === `${AGENT_API_PATH}/bundles/import`);
 
 const SECURITY_HEADERS = { "cache-control": "no-store", "x-content-type-options": "nosniff" } as const;
 const json = (body: unknown, status = 200): Response => Response.json(body, { status, headers: SECURITY_HEADERS });
@@ -28,6 +36,10 @@ const isRecord = (value: unknown): value is Record<string, unknown> => typeof va
 /** Maps core and MCP-tool failures onto the closed code set; internal messages never reach the wire. */
 export function toAgentApiError(error: unknown): AgentApiError {
   if (error instanceof AgentApiError) return error;
+  if (error instanceof BundleError) {
+    return new AgentApiError(error.code === "bundle_too_large" ? "payload_too_large" : "invalid_request", `${error.code}: ${error.message}`);
+  }
+  if (error instanceof BundleServiceError) return new AgentApiError(error.code, error.message);
   if (error instanceof McpToolError) {
     const codes = new Set<string>(AGENT_API_ERRORS.map(item => item.code));
     if (error.code === "invalid_arguments") return new AgentApiError("invalid_request", error.message);
@@ -60,6 +72,19 @@ function pageLimit(url: URL): number {
   if (raw === null) return fallback;
   if (!/^\d{1,6}$/u.test(raw) || Number(raw) < 1 || Number(raw) > max) throw new AgentApiError("invalid_request", `limit must be an integer between 1 and ${max}.`);
   return Number(raw);
+}
+
+/** Single-valued query parameters of a route; `kb.<index>` pairs are collected when `withKb`. Anything else, or a repeat, is refused. */
+function queryOf(url: URL, allowed: readonly string[], withKb = false): { values: Map<string, string>; kb: Array<[number, string]> } {
+  const out = { values: new Map<string, string>(), kb: [] as Array<[number, string]> };
+  for (const [key, value] of url.searchParams) {
+    if (out.values.has(key) || out.kb.some(([index]) => `kb.${index}` === key)) throw new AgentApiError("invalid_request", `${key.slice(0, 40)} may be given once.`);
+    const kb = withKb ? /^kb\.(\d{1,3})$/u.exec(key) : null;
+    if (kb !== null) { if (value === "" || value.length > 300) throw new AgentApiError("invalid_request", `${key} must be a knowledge reference.`); out.kb.push([Number(kb[1]), value]); continue; }
+    if (!allowed.includes(key)) throw new AgentApiError("invalid_request", `Unknown query parameter ${key.slice(0, 40)}.`);
+    out.values.set(key, value);
+  }
+  return out;
 }
 
 function rejectUnknown(body: Record<string, unknown>, allowed: readonly string[]): void {
@@ -115,6 +140,8 @@ export class AgentApiHttp {
           return json({ run: runView(view, principal.userId) });
         }
       }
+      if (head === "agents" && rest.length === 4 && approvalId === "bundle") { allow("GET"); return await this.exportBundle(principal, id, action, url); }
+      if (head === "bundles" && rest.length === 2 && (id === "preview" || id === "import")) { allow("POST"); return await this.uploadBundle(request, principal, id, url); }
       if (head === "conversations" && rest.length === 1) { allow("GET"); return await this.conversations(principal, url); }
       if (head === "conversations" && rest.length === 3 && action === "runs") {
         allow("GET");
@@ -166,6 +193,50 @@ export class AgentApiHttp {
     const context = this.options.context(principal);
     const view = await submitTask(this.options.service, context.agents, principal, { ref, input: rendered, idempotencyKey, uploads, ...(conversation === undefined ? {} : { conversation }) });
     return json({ run: runView(view, principal.userId) }, 201);
+  }
+
+  /** Bundles can carry skills and MCP servers: a usage-preset key never touches them. */
+  private bundleService(principal: McpPrincipal): AgentBundleService {
+    if (principal.preset !== "management") throw new AgentApiError("scope_required", "This operation requires a management-preset credential.");
+    if (this.options.bundles === undefined) throw new AgentApiError("unavailable", "Agent bundles are unavailable in this deployment.");
+    return this.options.bundles;
+  }
+
+  private async exportBundle(principal: McpPrincipal, ownerAccountId: string | undefined, agentId: string | undefined, url: URL): Promise<Response> {
+    const service = this.bundleService(principal);
+    // Owner only: another account's Agent (or none) is not found, whatever the credential.
+    if (ownerAccountId === undefined || agentId === undefined || ownerAccountId !== principal.userId || agentId === "" || agentId.length > 128 || agentId.includes("\u0000")) throw new AgentApiError("not_found", "Agent not found.");
+    const query = queryOf(url, ["memory", "knowledge"]).values;
+    const memory = query.get("memory") ?? "none", knowledge = query.get("knowledge") ?? "none";
+    if (!(MEMORY_MODES as readonly string[]).includes(memory)) throw new AgentApiError("invalid_request", `memory must be ${MEMORY_MODES.join(", ")}.`);
+    if (!(KNOWLEDGE_MODES as readonly string[]).includes(knowledge)) throw new AgentApiError("invalid_request", `knowledge must be ${KNOWLEDGE_MODES.join(", ")}.`);
+    const built = await service.export(principal.userId, agentId, { memory: memory as MemoryMode, knowledge: knowledge as KnowledgeMode });
+    return new Response(built.bytes as Uint8Array<ArrayBuffer>, {
+      headers: {
+        ...SECURITY_HEADERS, "content-type": BUNDLE_MEDIA_TYPE, "content-length": String(built.bytes.length),
+        "content-disposition": `attachment; filename="${built.filename}"`, "x-voxloom-bundle-id": built.bundleId, "x-voxloom-bundle-sha256": built.sha256,
+      },
+    });
+  }
+
+  private async uploadBundle(request: Request, principal: McpPrincipal, action: "preview" | "import", url: URL): Promise<Response> {
+    const service = this.bundleService(principal);
+    const type = request.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+    if (!(AGENT_API_BUNDLE.requestMediaTypes as readonly string[]).includes(type)) throw new AgentApiError("unsupported_media_type", `${BUNDLE_MEDIA_TYPE} or application/octet-stream is required.`);
+    const declared = Number(request.headers.get("content-length") ?? "0");
+    if (Number.isFinite(declared) && declared > AGENT_API_BUNDLE.maxBytes) throw new AgentApiError("payload_too_large", "The bundle is too large.");
+    const parsed = queryOf(url, action === "import" ? ["confirm", "model"] : ["model"], true);
+    const knowledge: Record<number, string> = {};
+    for (const [key, value] of parsed.kb) knowledge[key] = value;
+    const model = parsed.values.get("model"), confirm = parsed.values.get("confirm");
+    if (model !== undefined && (model === "" || model.length > 200)) throw new AgentApiError("invalid_request", "model must be 1-200 characters.");
+    const bytes = await readBoundedBody(request, AGENT_API_BUNDLE.maxBytes);
+    if (bytes === null) throw new AgentApiError("payload_too_large", "The bundle is too large.");
+    if (bytes.length === 0) throw new AgentApiError("invalid_request", "The request body must be a bundle file.");
+    const options = { ...(model === undefined ? {} : { model }), knowledge };
+    if (action === "preview") return json({ plan: await service.preview(principal.userId, bytes, options) });
+    if (confirm !== undefined && !/^[0-9a-f]{64}$/u.test(confirm)) throw new AgentApiError("confirmation_mismatch", "confirm does not match the previewed plan.");
+    return json({ imported: await service.import(principal, bytes, { ...options, confirm }) }, 201);
   }
 
   /** The caller's conversations, most recently active first, derived from the task records (no table of its own). */

@@ -1,0 +1,323 @@
+/**
+ * The root-side service of the portable Agent bundle: export an owned Agent, preview a bundle, import it as a NEW Agent
+ * of the caller's own account. Tenant writes (Agent, skills) go through the internal tenant tool, so they run in the
+ * account's worker when there is a worker pool and in-process otherwise; the root writes only what the root already
+ * writes for an account (its MCP server settings, its personal-memory stores).
+ */
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+import { prepareAccountTenant } from "../../accounts/tenant-layout.ts";
+import { resolveDispatchModel } from "../../accounts/personal-tools/agent-run.ts";
+import { BUILD_INFO } from "../../build-info.ts";
+import type { VoxLoomPaths } from "../../config/paths.ts";
+import { PLATFORM_DEFAULT_MODEL_ID } from "../../config/managed-model-selection.ts";
+import { readSettings } from "../../config/settings.ts";
+import type { McpPrincipal, ToolOutcome } from "../../control/catalog.ts";
+import { parseKbRef } from "../../knowledge/kb-ref.ts";
+import type { MemoryService } from "../../memory/memory-service.ts";
+import { addMcpServer, removeMcpServer } from "../../mcp/servers.ts";
+import { CredentialStore } from "../../secrets/credential-store.ts";
+import { AgentExportError, assembleAgent, buildZip, defaultResolveModel, packageEntries, type ModelResolution } from "../agent-export.ts";
+import { BUNDLE_EXTENSION, BundleError, buildBundle, readBundle, type BundleAgent, type KnowledgeMode, type MemoryMode, type VerifiedBundle } from "./format.ts";
+import { describeKnowledge, type KnowledgeSources } from "./knowledge.ts";
+import { exportMemoryRecords, importMemoryRecords, type MemoryImportReport } from "./memory.ts";
+import { IMPORT_TOOL, STAGING_DIRECTORY } from "./tenant-import.ts";
+
+/** A failure the HTTP layer maps onto the closed Agent API code set. */
+export class BundleServiceError extends Error {
+  constructor(readonly code: "not_found" | "invalid_request" | "unavailable" | "confirmation_required" | "confirmation_mismatch" | "internal_error", message: string) {
+    super(message); this.name = "BundleServiceError";
+  }
+}
+
+export const INTEGRITY_NOTE = "sha256-pinned, unsigned";
+
+export interface BundleServiceDeps {
+  /** The platform paths. */
+  paths: VoxLoomPaths;
+  /** Runs the internal tenant tool for the caller's own account (worker or in-process). */
+  tenantImport(principal: McpPrincipal, args: Record<string, unknown>): Promise<ToolOutcome>;
+  /** Null when the `personal-memory` feature is off. */
+  memory(): MemoryService | null;
+  knowledge: KnowledgeSources;
+  now?: () => number;
+  newId?: () => string;
+  /** Test seams. */
+  resolveModel?: (accountId: string, modelId: string) => ModelResolution;
+  platformDefaultAvailable?: (accountId: string) => boolean;
+}
+
+export interface ImportOptions {
+  /** A model id to use instead of the bundle's. */
+  model?: string | undefined;
+  /** Bundle knowledge index -> the importer's local KB reference. */
+  knowledge?: Readonly<Record<number, string>> | undefined;
+}
+
+export interface PlanWarning { code: string; [key: string]: unknown }
+export interface BundlePlan {
+  agent: { displayName: string };
+  skills: Array<{ name: string; digest: string }>;
+  mcpServers: Array<{ serverId: string; url: string; credentialState: "none" | "credential_missing"; readOnly: boolean; localServerId: string; action: "create" | "reuse" | "rename" }>;
+  model: { requested: string; effective: string; resolution: "same" | "substituted" | "override"; backup: string | null };
+  memory: { records: number; layers: { agent: number; person: number } } | null;
+  knowledge: Array<{ index: number; name: string; source: string; state: "knowledge_missing" | "mapped"; ref?: string }>;
+  warnings: PlanWarning[];
+  integrity: typeof INTEGRITY_NOTE;
+  confirm: string;
+}
+
+export interface ImportResult {
+  agent: { ownerAccountId: string; agentId: string; ref: string; name: string; revision: number };
+  skills: Array<{ name: string; digest: string }>;
+  mcpServers: Array<{ serverId: string; localServerId: string; created: boolean; credentialState: "none" | "credential_missing" }>;
+  model: BundlePlan["model"];
+  memory: MemoryImportReport | null;
+  knowledge: BundlePlan["knowledge"];
+  warnings: PlanWarning[];
+}
+
+const canonical = (value: unknown): string => JSON.stringify(value, (_key, item) =>
+  item !== null && typeof item === "object" && !Array.isArray(item)
+    ? Object.fromEntries(Object.entries(item as Record<string, unknown>).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) : item);
+
+/** A query-carried token must not travel: the URL keeps scheme, host and path only, and the server then needs its credential again. */
+function portableUrl(url: string): { url: string; stripped: boolean } {
+  try {
+    const parsed = new URL(url);
+    if (parsed.search === "" && parsed.username === "" && parsed.password === "" && parsed.hash === "") return { url, stripped: false };
+    return { url: `${parsed.protocol}//${parsed.host}${parsed.pathname}`, stripped: true };
+  } catch { return { url, stripped: false }; }
+}
+
+const safeFilename = (name: string): string => `${name.replace(/[^A-Za-z0-9._-]+/gu, "-").replace(/^[.-]+|-+$/gu, "").slice(0, 60) || "agent"}${BUNDLE_EXTENSION}`;
+
+export class AgentBundleService {
+  readonly #deps: BundleServiceDeps;
+  readonly #now: () => number;
+  readonly #newId: () => string;
+
+  constructor(deps: BundleServiceDeps) {
+    this.#deps = deps;
+    this.#now = deps.now ?? Date.now;
+    this.#newId = deps.newId ?? randomUUID;
+  }
+
+  /** Verifies untrusted bytes; the one place a bundle becomes data. */
+  verify(bytes: Uint8Array): VerifiedBundle {
+    try { return readBundle(bytes); } catch (error) {
+      if (error instanceof BundleError) throw error;
+      throw new BundleServiceError("invalid_request", "bundle_invalid: The bundle could not be read.");
+    }
+  }
+
+  // ---- export ---------------------------------------------------------------------------------------------------
+
+  async export(accountId: string, agentId: string, options: { memory?: MemoryMode; knowledge?: KnowledgeMode } = {}): Promise<{ bytes: Uint8Array; bundleId: string; sha256: string; filename: string }> {
+    const memoryMode = options.memory ?? "none";
+    const knowledgeMode = options.knowledge ?? "none";
+    let assembly: ReturnType<typeof assembleAgent>;
+    try {
+      assembly = assembleAgent({ paths: this.#deps.paths, ...(this.#deps.resolveModel === undefined ? {} : { resolveModel: this.#deps.resolveModel }) }, accountId, agentId);
+    } catch (error) {
+      if (error instanceof AgentExportError) {
+        throw new BundleServiceError(error.code === "not_found" ? "not_found" : error.code === "unavailable" ? "unavailable" : "invalid_request", error.message);
+      }
+      throw error;
+    }
+    const skills = new Map<string, Uint8Array>();
+    const skillRefs: BundleAgent["skills"] = [];
+    for (const skill of assembly.skills) {
+      if (skill.directory === null) throw new BundleServiceError("unavailable", `The installed snapshot of skill ${skill.name} is not available, so the Agent cannot be exported.`);
+      try { skills.set(skill.name, buildZip(packageEntries(skill.directory, skill.name))); } catch { throw new BundleServiceError("unavailable", `Skill ${skill.name} could not be packaged.`); }
+      skillRefs.push({ name: skill.name, digest: skill.digest, archive: `skills/${skill.name}.zip` });
+    }
+    let memory: { records: ReturnType<typeof exportMemoryRecords>["records"]; skipped: number } = { records: [], skipped: 0 };
+    if (memoryMode !== "none") {
+      const service = this.#deps.memory();
+      if (service === null) throw new BundleServiceError("unavailable", "Personal memory is not enabled on this installation.");
+      memory = exportMemoryRecords(service, { accountId, agentId }, memoryMode);
+    }
+    let bases: Awaited<ReturnType<typeof describeKnowledge>>["bases"] = [];
+    if (knowledgeMode === "describe") bases = (await describeKnowledge(this.#deps.knowledge, accountId, assembly.agent.knowloomKbs)).bases;
+    const agent: BundleAgent = {
+      displayName: assembly.agent.displayName, instructions: assembly.agent.instructions, serviceProfile: assembly.agent.serviceProfile,
+      model: assembly.model, backupModel: assembly.backupModel, thinkingEffort: assembly.agent.thinkingEffort, limits: assembly.agent.limits,
+      skills: skillRefs,
+      mcp: assembly.mcp.map(server => {
+        const portable = portableUrl(server.url);
+        return portable.stripped ? { ...server, url: portable.url, credentialState: "credential_missing" as const } : server;
+      }),
+      discloseKnowledgeSources: assembly.agent.discloseKnowledgeSources, discloseCodePaths: assembly.agent.discloseCodePaths, dreamTime: assembly.agent.dreamTime,
+    };
+    const built = buildBundle({
+      bundleId: this.#newId(), createdAt: this.#now(), producerVersion: BUILD_INFO.version, sourceRevision: assembly.agent.revision, agent, skills,
+      memory: { mode: memoryMode, records: memory.records, skipped: memory.skipped }, knowledge: { mode: knowledgeMode, bases },
+    });
+    return { ...built, filename: safeFilename(agent.displayName) };
+  }
+
+  // ---- plan -----------------------------------------------------------------------------------------------------
+
+  #resolveModel(accountId: string, modelId: string): ModelResolution {
+    return (this.#deps.resolveModel ?? ((account, model) => defaultResolveModel(this.#deps.paths, account, model)))(accountId, modelId);
+  }
+  #defaultAvailable(accountId: string): boolean {
+    if (this.#deps.platformDefaultAvailable !== undefined) return this.#deps.platformDefaultAvailable(accountId);
+    try { resolveDispatchModel(this.#deps.paths, accountId, PLATFORM_DEFAULT_MODEL_ID); return true; } catch { return false; }
+  }
+
+  /** Pure over (bundle, this installation's state, the options): recomputed at import time and compared through `confirm`. */
+  async plan(accountId: string, bundle: VerifiedBundle, options: ImportOptions = {}): Promise<BundlePlan> {
+    const warnings: PlanWarning[] = [];
+    const requested = bundle.agent.model.modelId;
+    let effective: string;
+    let resolution: BundlePlan["model"]["resolution"];
+    if (options.model !== undefined) {
+      if (this.#resolveModel(accountId, options.model).kind === "model_missing") throw new BundleServiceError("invalid_request", "model is not available to this account.");
+      effective = options.model; resolution = "override";
+    } else if (this.#resolveModel(accountId, requested).kind !== "model_missing") {
+      effective = requested; resolution = "same";
+    } else {
+      if (!this.#defaultAvailable(accountId)) throw new BundleServiceError("invalid_request", `The model ${requested} is not available here and no platform default model is; pass model.`);
+      effective = PLATFORM_DEFAULT_MODEL_ID; resolution = "substituted";
+      warnings.push({ code: "model_substituted", requested, effective });
+    }
+    let backup: string | null = null;
+    if (bundle.agent.backupModel !== null) {
+      const wanted = bundle.agent.backupModel.modelId;
+      if (wanted !== effective && this.#resolveModel(accountId, wanted).kind !== "model_missing") backup = wanted;
+      else warnings.push({ code: "backup_model_dropped", requested: wanted });
+    }
+
+    const tenant = prepareAccountTenant(this.#deps.paths, accountId).paths;
+    const existing = readSettings(tenant).mcpServers;
+    const mcpServers: BundlePlan["mcpServers"] = bundle.agent.mcp.map(server => {
+      const same = existing.find(item => item.serverId === server.serverId);
+      let localServerId = server.serverId;
+      let action: "create" | "reuse" | "rename" = "create";
+      if (same !== undefined) {
+        if (same.url === server.url) action = "reuse";
+        else {
+          // The same id with another URL is another service: never attach the importer's server to this Agent by accident.
+          localServerId = `${server.serverId.slice(0, 55)}-x${bundle.manifest.bundleId.slice(0, 6)}`;
+          const renamed = existing.find(item => item.serverId === localServerId);
+          action = renamed !== undefined && renamed.url === server.url ? "reuse" : "rename";
+        }
+      }
+      if (server.credentialState === "credential_missing") warnings.push({ code: "credential_missing", serverId: server.serverId });
+      return { serverId: server.serverId, url: server.url, credentialState: server.credentialState, readOnly: server.readOnly, localServerId, action };
+    });
+
+    const mapping = options.knowledge ?? {};
+    const bases = bundle.knowledge ?? [];
+    for (const key of Object.keys(mapping)) {
+      const index = Number(key);
+      if (!Number.isInteger(index) || index < 0 || index >= bases.length) throw new BundleServiceError("invalid_request", `kb.${key} does not name a knowledge description of this bundle.`);
+    }
+    const refs = Object.values(mapping);
+    if (refs.some(ref => parseKbRef(ref) === null) || new Set(refs).size !== refs.length) throw new BundleServiceError("invalid_request", "A knowledge mapping is not a valid, distinct knowledge reference.");
+    if (refs.some(ref => parseKbRef(ref)!.sourceId === "self")) {
+      let own: Set<string> | null = null;
+      // An empty or unavailable listing (no knowledge service here) cannot disprove a reference, so it is not checked against it.
+      try { const listed = (await this.#deps.knowledge.listOwnKbs(accountId)).map(kb => kb.kbId); own = listed.length === 0 ? null : new Set(listed); } catch { own = null; }
+      if (own !== null && refs.some(ref => parseKbRef(ref)!.sourceId === "self" && !own!.has(ref))) throw new BundleServiceError("invalid_request", "A knowledge mapping names a knowledge base this account does not have.");
+    }
+    const knowledge: BundlePlan["knowledge"] = bases.map((base, index) => {
+      const ref = mapping[index];
+      if (ref === undefined) warnings.push({ code: "knowledge_missing", index, name: base.name });
+      return { index, name: base.name, source: base.source, state: ref === undefined ? "knowledge_missing" as const : "mapped" as const, ...(ref === undefined ? {} : { ref }) };
+    });
+
+    let memory: BundlePlan["memory"] = null;
+    if (bundle.memory !== null) {
+      memory = { records: bundle.memory.length, layers: { agent: bundle.memory.filter(r => r.layer === "agent").length, person: bundle.memory.filter(r => r.layer === "person").length } };
+      if (this.#deps.memory() === null) warnings.push({ code: "memory_skipped_feature_disabled" });
+    }
+
+    const body: Omit<BundlePlan, "confirm"> = {
+      agent: { displayName: bundle.agent.displayName },
+      skills: bundle.agent.skills.map(skill => ({ name: skill.name, digest: skill.digest })),
+      mcpServers, model: { requested, effective, resolution, backup }, memory, knowledge, warnings, integrity: INTEGRITY_NOTE,
+    };
+    const confirm = createHash("sha256").update(canonical({ plan: body, account: accountId })).update("\n").update(bundle.sha256).digest("hex");
+    return { ...body, confirm };
+  }
+
+  async preview(accountId: string, bytes: Uint8Array, options: ImportOptions = {}): Promise<BundlePlan> {
+    return await this.plan(accountId, this.verify(bytes), options);
+  }
+
+  // ---- import ---------------------------------------------------------------------------------------------------
+
+  async import(principal: McpPrincipal, bytes: Uint8Array, options: ImportOptions & { confirm?: string | undefined } = {}): Promise<ImportResult> {
+    const accountId = principal.userId;
+    const bundle = this.verify(bytes);
+    const plan = await this.plan(accountId, bundle, options);
+    if (options.confirm === undefined) throw new BundleServiceError("confirmation_required", "Preview the bundle and send its confirm value to import it.");
+    if (options.confirm !== plan.confirm) throw new BundleServiceError("confirmation_mismatch", "The bundle or this installation changed since the preview, or the options differ; preview again.");
+
+    const tenant = prepareAccountTenant(this.#deps.paths, accountId);
+    const stageDir = join(tenant.temporary, STAGING_DIRECTORY, randomUUID());
+    const createdServers: string[] = [];
+    const credentials = CredentialStore.open(tenant.paths.credentialsFile);
+    const removeServers = (): void => { for (const id of createdServers) { try { removeMcpServer(tenant.paths, credentials, id); } catch { /* best effort */ } } };
+    try {
+      mkdirSync(stageDir, { recursive: true, mode: 0o700 });
+      const staged = join(stageDir, "bundle.vxagent");
+      writeFileSync(staged, bytes, { flag: "wx", mode: 0o600 });
+
+      const byId = new Map(bundle.agent.mcp.map(server => [server.serverId, server]));
+      for (const entry of plan.mcpServers) {
+        if (entry.action === "reuse") continue;
+        const server = byId.get(entry.serverId)!;
+        try {
+          addMcpServer(tenant.paths, credentials, {
+            serverId: entry.localServerId, label: server.label, url: server.url, auth: server.auth as never, readOnly: server.readOnly, timeoutMs: server.timeoutMs,
+            ...(server.tools === undefined ? {} : { tools: server.tools }),
+            ...(server.secretHeaderNames.length === 0 ? {} : { secretHeaderNames: [...server.secretHeaderNames] }),
+          });
+        } catch { removeServers(); throw new BundleServiceError("invalid_request", `The MCP server ${entry.serverId} of the bundle cannot be added here.`); }
+        createdServers.push(entry.localServerId);
+      }
+
+      const outcome = await this.#deps.tenantImport(principal, {
+        stagedPath: staged, bundleSha256: bundle.sha256, modelId: plan.model.effective, backupModelId: plan.model.backup,
+        mcpServers: plan.mcpServers.map(server => server.localServerId),
+        knowloomKbs: plan.knowledge.flatMap(base => base.ref === undefined ? [] : [base.ref]),
+      });
+      if (outcome.isError) {
+        removeServers();
+        const code = (outcome.payload as { code?: unknown }).code;
+        if (code === "account_service_unavailable") throw new BundleServiceError("unavailable", "The account service is unavailable.");
+        if (typeof code === "string" && (code.startsWith("bundle_") || code.startsWith("skill_") || code === "knowledge_ref_invalid" || code === "invalid_arguments")) {
+          throw new BundleServiceError("invalid_request", `${code}: ${String((outcome.payload as { message?: unknown }).message ?? "The bundle could not be imported.")}`);
+        }
+        throw new BundleServiceError("internal_error", "The Agent could not be imported.");
+      }
+      const created = outcome.payload as { agentId: string; revision: number; name: string; skills: Array<{ name: string; digest: string }> };
+
+      let memory: MemoryImportReport | null = null;
+      if (bundle.memory !== null) {
+        // A memory failure never undoes the Agent: the new Agent is complete and the report says what did not arrive.
+        try {
+          memory = importMemoryRecords(this.#deps.memory(), { accountId, agentId: created.agentId, bundleId: bundle.manifest.bundleId, records: bundle.memory, now: this.#now() });
+        } catch { memory = { state: "failed", created: 0, active: 0, pending: 0, alreadyPresent: 0, refused: [] }; }
+      }
+      return {
+        agent: { ownerAccountId: accountId, agentId: created.agentId, ref: `${accountId}/${created.agentId}`, name: created.name, revision: created.revision },
+        skills: created.skills,
+        mcpServers: plan.mcpServers.map(server => ({ serverId: server.serverId, localServerId: server.localServerId, created: server.action !== "reuse", credentialState: server.credentialState })),
+        model: plan.model, memory, knowledge: plan.knowledge, warnings: plan.warnings,
+      };
+    } catch (error) {
+      if (error instanceof BundleServiceError) throw error;
+      removeServers();
+      throw error;
+    } finally {
+      try { rmSync(stageDir, { recursive: true, force: true }); } catch { /* best effort */ }
+    }
+  }
+}

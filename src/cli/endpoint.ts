@@ -21,7 +21,7 @@ export function runEndpoint(args: readonly string[], context: { paths: VoxLoomPa
   for (const origin of candidates) { login = savedLogin(context.paths, origin); if (login !== null) break; }
   if (withToken && login === null) return fail(`Not logged in for ${candidates[0]}; run: voxloom login --server ${candidates[0]} --username USER`);
   const view = {
-    origin: endpoint.origin, api: endpoint.api,
+    origin: endpoint.origin, audience: endpoint.audience, api: endpoint.api,
     account: login === null ? null : { accountId: login.accountId, username: login.username },
     ...(withToken && login !== null ? { token: login.token, ...(login.expiresAt === null ? {} : { tokenExpiresAt: login.expiresAt }) } : {}),
   };

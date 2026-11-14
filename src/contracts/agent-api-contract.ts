@@ -5,7 +5,7 @@
  * JSON `docs/contracts/voxloom-agent-api.v1.json` must equal its output (tests/agent-api-contract.test.ts).
  */
 import {
-  AGENT_API_CAPABILITIES, AGENT_API_CONTEXT_KINDS, AGENT_API_ERRORS, AGENT_API_LIMITS, AGENT_API_PATH, AGENT_API_ROUTES, AGENT_API_SSE, AGENT_API_VERSION,
+  AGENT_API_BUNDLE, AGENT_API_CAPABILITIES, AGENT_API_CONTEXT_KINDS, AGENT_API_ERRORS, AGENT_API_LIMITS, AGENT_API_PATH, AGENT_API_ROUTES, AGENT_API_SSE, AGENT_API_VERSION,
 } from "../agents/api/contract.ts";
 import { agentPayload } from "../control/catalog.ts";
 import { SUBMIT_FILE_MAX_BYTES, SUBMIT_FILES_MAX, SUBMIT_FILES_MAX_TOTAL } from "../control/task-ops.ts";
@@ -51,6 +51,7 @@ export function buildAgentApiContract() {
       page: AGENT_API_LIMITS.conversationPage,
       scanRuns: AGENT_API_LIMITS.conversationScanRuns,
     },
+    bundles: { ...AGENT_API_BUNDLE, memoryModes: [...AGENT_API_BUNDLE.memoryModes], knowledgeModes: [...AGENT_API_BUNDLE.knowledgeModes], exportHeaders: [...AGENT_API_BUNDLE.exportHeaders], importQuery: [...AGENT_API_BUNDLE.importQuery], requestMediaTypes: [...AGENT_API_BUNDLE.requestMediaTypes] },
     limits: { input: AGENT_API_LIMITS.input.maxChars, idempotencyKey: AGENT_API_LIMITS.idempotencyKey.maxChars, reply: AGENT_API_LIMITS.reply.maxChars },
   });
 }

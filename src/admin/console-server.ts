@@ -145,7 +145,7 @@ import { CapabilityShares } from "../accounts/capability-shares.ts";
 import { KnowledgeOfferService, listOwnerKnowledge } from "../knowledge/knowledge-offers.ts";
 import { KnowledgeShareService } from "../knowledge/knowledge-shares.ts";
 import { KnowledgeSharesHttp } from "../knowledge/knowledge-shares-http.ts";
-import { AgentExportService } from "../agents/agent-export.ts";
+import { AgentExportService, listOwnKnowledgeBases } from "../agents/agent-export.ts";
 import { AgentExportsHttp, createAgentExportAdminHandler } from "../agents/agent-export-http.ts";
 import { createShareNotice, staffIdentitiesOf } from "../accounts/share-notice.ts";
 import { installationKnowledgeRefs, pendingShareItems } from "../share-source.ts";
@@ -184,7 +184,9 @@ import {
 } from "../config/provisions.ts";
 import type { AccountWorkerPool } from "../accounts/worker-manager.ts";
 import { applyAgentModelDefault } from "./agent-model-defaults.ts";
-import { AgentApiHttp } from "../agents/api/http.ts";
+import { AgentApiHttp, isAgentBundleUpload } from "../agents/api/http.ts";
+import { AgentBundleService } from "../agents/bundle/service.ts";
+import { kbJobSource } from "../agents/bundle/knowledge.ts";
 import { AGENT_API_PATH } from "../agents/api/contract.ts";
 import { McpInboundHttp, type McpAuthResult } from "../mcp/inbound/http.ts";
 import { executeControlTool, type ControlContext } from "../control/execute.ts";
@@ -1530,7 +1532,7 @@ export async function startAdminConsole(options: {
       fetch: async (request, bunServer) => {
         // Informational only (login-link used_ip); test doubles may not implement requestIP.
         const peer = typeof bunServer?.requestIP === "function" ? bunServer.requestIP(request)?.address : undefined;
-        if (!isSkillLibraryUploadRequest(request) && !isKbCreatePath(new URL(request.url).pathname) && request.body !== null) {
+        if (!isSkillLibraryUploadRequest(request) && !isKbCreatePath(new URL(request.url).pathname) && !isAgentBundleUpload(request, new URL(request.url).pathname) && request.body !== null) {
           // The inbound MCP endpoint carries base64 task attachments (submit_task.files) and keeps its own, larger bound.
           const bodyPath = new URL(request.url).pathname;
           const bodyLimit = bodyPath === MCP_INBOUND_PATH || bodyPath === `${AGENT_API_PATH}/runs` ? MCP_MAX_REQUEST_BYTES : MAX_BODY_BYTES;
@@ -1816,6 +1818,12 @@ export async function startAdminConsole(options: {
         authenticate: request => mcpBearerPrincipal(request.headers.get("authorization")),
         service,
         context: principal => baseContextFor(principal),
+        bundles: new AgentBundleService({
+          paths: options.paths,
+          tenantImport: (principal, args) => tenantClient.invokeInternal(principal, "import_agent_bundle", args),
+          memory: () => service.personalMemoryService()?.memory ?? null,
+          knowledge: { listOwnKbs: accountId => listOwnKnowledgeBases(options.paths, accountId), jobsForKb: kbJobSource(options.paths.root) },
+        }),
       });
       accountContext.mcpInbound = new McpInboundHttp({
         authenticate: (request): McpAuthResult => {

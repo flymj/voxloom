@@ -3,8 +3,8 @@
  * `docs/contracts/voxloom-agent-api.v1.json` is built from these; changing one without regenerating fails its test.
  */
 export const AGENT_API_PATH = "/api/agent/v1";
-export const AGENT_API_VERSION = { major: 1, revision: 2 } as const;
-export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true } as const;
+export const AGENT_API_VERSION = { major: 1, revision: 3 } as const;
+export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true } as const;
 
 export const AGENT_API_ROUTES = [
   { method: "GET", path: "/meta", auth: false },
@@ -17,6 +17,9 @@ export const AGENT_API_ROUTES = [
   { method: "POST", path: "/runs/:id/cancel", auth: true },
   { method: "GET", path: "/conversations", auth: true },
   { method: "GET", path: "/conversations/:id/runs", auth: true },
+  { method: "GET", path: "/agents/:ownerAccountId/:agentId/bundle", auth: true },
+  { method: "POST", path: "/bundles/preview", auth: true },
+  { method: "POST", path: "/bundles/import", auth: true },
 ] as const;
 
 /** Closed code set: removing or renaming one needs `v2`. */
@@ -31,6 +34,8 @@ export const AGENT_API_ERRORS = [
   { code: "idempotency_conflict", status: 409 },
   { code: "revision_conflict", status: 409 },
   { code: "confirmation_required", status: 409 },
+  { code: "confirmation_mismatch", status: 409 },
+  { code: "scope_required", status: 403 },
   { code: "conversation_busy", status: 409 },
   { code: "events_expired", status: 410 },
   { code: "unavailable", status: 503 },
@@ -63,3 +68,17 @@ export const AGENT_API_LIMITS = {
   conversationScanRuns: 1000,
 } as const;
 export const AGENT_API_SSE = { runEvent: "run", errorEvent: "error", keepaliveMs: 8_000, pollMs: 250, statusMs: 1_000 } as const;
+
+/** Portable Agent bundle (`voxloom.agent-bundle.v1`) over HTTP; the format limits live in src/agents/bundle/format.ts. */
+export const AGENT_API_BUNDLE = {
+  schema: "voxloom.agent-bundle.v1",
+  mediaType: "application/vnd.voxloom.agent-bundle+zip",
+  extension: ".vxagent",
+  /** Import bodies are read up to this many bytes. */
+  maxBytes: 72 * 1024 * 1024,
+  memoryModes: ["none", "agent", "agent+person"],
+  knowledgeModes: ["none", "describe"],
+  exportHeaders: ["content-disposition", "x-voxloom-bundle-id", "x-voxloom-bundle-sha256"],
+  importQuery: ["confirm", "model", "kb.<index>"],
+  requestMediaTypes: ["application/octet-stream", "application/vnd.voxloom.agent-bundle+zip"],
+} as const;

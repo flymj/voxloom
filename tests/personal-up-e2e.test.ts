@@ -2,12 +2,16 @@
 // real supervised executor child and the real LLM proxy; only the upstream model is scripted (a local HTTP server
 // behind a shared provider in provisions.json). Run alone (it spawns the executor): bun test tests/personal-up-e2e.test.ts
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { checkedDeliveryAnswer } from "./helpers/checked-delivery.ts";
 import { seedDefaultProviderSkills } from "./provider-skills-fixture.ts";
 import { conversation, createAgentClient, run } from "../sdk/agent-client/src/index.ts";
+import { prepareAccountTenant } from "../src/accounts/tenant-layout.ts";
+import { readBundle } from "../src/agents/bundle/format.ts";
+import { AgentSkillStore } from "../src/skills/agent-skill-store.ts";
+import { Registry } from "../src/storage/registry.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { writeProvisionsRoot } from "../src/config/provisions.ts";
 import { readEndpointFile } from "../src/admin/endpoint-file.ts";
@@ -177,4 +181,98 @@ test("conversations: a second turn sees the first through the real executor sess
   expect(since(afterRestart).some(body => body.includes("PINEAPPLE-7") && body.includes("And once more"))).toBe(true);
   expect((await conversation(second.client, second.agent, "C").history()).map(turn => turn.run.taskId)).toEqual([a.run.taskId, b.run.taskId, c.run.taskId]);
   await second.stop();
+});
+
+test("portable bundle across two installations: instructions, skill and memory exported from A arrive in B and reach B's real executor", async () => {
+  const INSTRUCTIONS = "You are the VOXLOOM-ORIGIN-A assistant. Always sign replies with the mark ZEBRA-SIGN.";
+  const MEMORY = "The staging deploy codeword is BLUEBERRY-42.";
+  const model = scriptedModel();
+  const install = (root: string) => {
+    seedDefaultProviderSkills(root);
+    writeProvisionsRoot(root, { schemaVersion: 1, revision: 1, channels: [], defaultModel: { providerId: "fixture", model: "model" }, providers: [
+      { providerId: "fixture", label: "Fixture", baseUrl: model.url, apiKey: "sk-live-UPSTREAM-KEY-up-e2e-0123456789abcdef", apiFormat: "openai", models: ["model"], sharedModels: ["model"] },
+    ] });
+  };
+  async function boot(root: string) {
+    const paths = resolvePaths(root);
+    let stop!: () => void;
+    const shutdown = new Promise<void>((resolve) => { stop = resolve; });
+    const ready = Promise.withResolvers<UpReady>();
+    const err: string[] = [];
+    const finished = runUp({ paths, port: 0, json: true, shutdown: () => shutdown, out: () => {}, err: (text) => err.push(text), onReady: (value) => ready.resolve(value) });
+    finished.then((result) => { if (result.code !== 0) ready.reject(new Error(`up exited ${result.code}: ${err.join("")}`)); });
+    const report = await ready.promise;
+    const token = (JSON.parse(runEndpoint(["--json", "--with-token"], { paths, json: false }).stdout) as { token: string }).token;
+    const client = createAgentClient({ origin: report.origin, token });
+    const row = (await client.agents()).find((item) => item.ownerAccountId === report.owner.accountId && item.callable.submitTask)!;
+    const tool = async (name: string, args: Record<string, unknown>) => {
+      const response = await fetch(`${report.origin}/api/mcp/v1`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) });
+      const rpc = await response.json() as { result: { isError?: boolean; content: Array<{ text: string }> } };
+      return { isError: rpc.result.isError === true, payload: JSON.parse(rpc.result.content[0]!.text) };
+    };
+    return { paths, report, client, row, tool, stop: async () => { stop(); expect((await finished).code).toBe(UP_EXIT.ok); } };
+  }
+
+  // ---- installation A: an Agent with identifiable instructions, a skill and memories ----
+  const rootA = mkdtempSync("/tmp/vlupa-"); cleanups.push(() => removeAccountTestRoot(rootA)); install(rootA);
+  const a = await boot(rootA);
+  const tenantA = prepareAccountTenant(a.paths, a.report.owner.accountId);
+  const skillDir = join(rootA, "skill-src", "shout");
+  mkdirSync(skillDir, { recursive: true });
+  writeFileSync(join(skillDir, "SKILL.md"), "---\nname: shout\ndescription: Shouts things.\n---\n\n# shout\n");
+  const skill = new AgentSkillStore(tenantA.root).install(a.row.agentId, skillDir);
+  const regA = Registry.open(tenantA.paths.registryDb);
+  regA.updateAgent(a.row.agentId, regA.getAgent(a.row.agentId)!.revision, { instructions: INSTRUCTIONS, skills: [{ name: skill.name, digest: skill.digest }] });
+  regA.close();
+  expect((await a.tool("remember", { agentId: a.row.agentId, text: MEMORY, idempotencyKey: "m1" })).isError).toBe(false);
+  expect((await a.tool("remember", { agentId: a.row.agentId, text: "Release notes go in CHANGELOG.md.", idempotencyKey: "m2" })).isError).toBe(false);
+  // Baseline on A: its own run carries the instructions.
+  const refA = { ownerAccountId: a.row.ownerAccountId, agentId: a.row.agentId };
+  const beforeA = model.requests.length;
+  expect(await (await run(a.client, { agent: refA, input: "What is the staging deploy codeword?" })).text()).toContain("Scripted answer");
+  expect(model.requests.slice(beforeA).some((body) => body.includes("ZEBRA-SIGN") && body.includes("BLUEBERRY-42"))).toBe(true);
+  const exported = await a.client.exportBundle!(refA, { memory: "agent" });
+  const bundle = readBundle(exported.bytes);
+  expect(bundle.memory!.map((record) => record.content).sort()).toEqual([MEMORY, "Release notes go in CHANGELOG.md."].sort());
+  // Nothing of A's identity travels.
+  const rawText = Buffer.from(exported.bytes).toString("latin1");
+  for (const own of [a.report.owner.accountId, a.row.agentId, rootA]) expect(rawText).not.toContain(own);
+  await a.stop();
+
+  // ---- installation B: a fresh data directory and a different account ----
+  const rootB = mkdtempSync("/tmp/vlupb-"); cleanups.push(() => removeAccountTestRoot(rootB)); install(rootB);
+  const b = await boot(rootB);
+  expect(b.report.owner.accountId).not.toBe(a.report.owner.accountId);
+  const plan = await b.client.previewBundle!(exported.bytes);
+  expect(plan).toMatchObject({ agent: { displayName: a.row.name }, skills: [{ name: "shout", digest: skill.digest }], memory: { records: 2 }, integrity: "sha256-pinned, unsigned" });
+  await expect(b.client.importBundle!(exported.bytes, { confirm: "0".repeat(64) })).rejects.toMatchObject({ code: "confirmation_mismatch" });
+  const imported = await b.client.importBundle!(exported.bytes, { confirm: plan.confirm });
+  expect(imported.agent.ownerAccountId).toBe(b.report.owner.accountId);
+  expect(imported.memory).toMatchObject({ state: "imported", created: 2, active: 2, refused: [] });
+  const newId = imported.agent.agentId;
+  expect(newId).not.toBe(b.row.agentId);
+
+  // The Agent on B: same instructions, same skill digest, the memories listed for it.
+  const tenantB = prepareAccountTenant(b.paths, b.report.owner.accountId);
+  const regB = Registry.open(tenantB.paths.registryDb);
+  const imp = regB.getAgent(newId)!;
+  regB.close();
+  expect(imp.instructions).toBe(INSTRUCTIONS);
+  expect(imp.skills).toEqual([{ name: "shout", digest: skill.digest }]);
+  const listed = await b.tool("list_memories", { agentId: newId });
+  expect(listed.payload.entries.map((entry: { title: string }) => entry.title).sort()).toEqual([MEMORY, "Release notes go in CHANGELOG.md."].sort());
+
+  // A task through B's real executor reaches the scripted model with the imported instructions AND the imported memory.
+  // The memory is confirmed with use=profile, which is injected into every run (no query overlap needed); the prompt also names it.
+  const refB = { ownerAccountId: b.report.owner.accountId, agentId: newId };
+  const beforeB = model.requests.length;
+  expect(await (await run(b.client, { agent: refB, input: "What is the staging deploy codeword?" })).text()).toContain("Scripted answer");
+  const seen = model.requests.slice(beforeB);
+  expect(seen.some((body) => body.includes("VOXLOOM-ORIGIN-A") && body.includes("ZEBRA-SIGN"))).toBe(true);
+  expect(seen.some((body) => body.includes("BLUEBERRY-42"))).toBe(true);
+  // Control: B's own default Agent, same prompt, sees neither.
+  const beforeControl = model.requests.length;
+  await (await run(b.client, { agent: { ownerAccountId: b.row.ownerAccountId, agentId: b.row.agentId }, input: "What is the staging deploy codeword?" })).text();
+  expect(model.requests.slice(beforeControl).some((body) => body.includes("ZEBRA-SIGN") || body.includes("BLUEBERRY-42"))).toBe(false);
+  await b.stop();
 });

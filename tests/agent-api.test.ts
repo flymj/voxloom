@@ -13,8 +13,8 @@ test("meta needs no credential and discloses neither paths nor accounts", async 
   const f = await setup();
   const meta = await f.api(null, "GET", "/meta");
   expect(meta.status).toBe(200);
-  expect(meta.body).toMatchObject({ product: "voxloom", api: { agent: { major: 1, revision: 2 } },
-    capabilities: { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true } });
+  expect(meta.body).toMatchObject({ product: "voxloom", api: { agent: { major: 1, revision: 3 } },
+    capabilities: { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true } });
   expect(typeof meta.body.version).toBe("string");
   expect(meta.headers.get("cache-control")).toBe("no-store");
   expect(meta.headers.get("x-content-type-options")).toBe("nosniff");
