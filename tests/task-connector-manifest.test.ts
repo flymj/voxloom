@@ -39,7 +39,7 @@ test("the a1 builtin package declares a compiled task connector adapter", async 
   try {
     bootstrapBuiltinPlugins(store, {});
     const pkg = await new PluginRegistry(store.plugins()).resolve(new PluginRegistry(store.plugins()).capture("a1")!.selection.ref);
-    expect(pkg.definition.version).toBe("0.2.0");
+    expect(pkg.definition.version).toBe("0.2.1");
     expect(pkg.definition.taskConnector).toEqual({ adapter: "task-connector/adapter.js", executable: "cli" });
     const module = await import(join(pkg.root, pkg.definition.taskConnector!.adapter));
     expect(typeof module.createTaskConnector).toBe("function");
