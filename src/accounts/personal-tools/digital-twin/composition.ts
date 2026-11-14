@@ -590,6 +590,8 @@ export class TwinHost implements TwinHttpPort {
         if (this.accountFences.get(owner)?.count || this.accountFences.get(owner)?.revoked) continue;
         const groupById=(id:string)=>this.control.twinInstances().list(owner).flatMap(instance=>this.control.twinInstances().listGroups(owner,instance.id)).find(group=>group.id===id);
         try {
+          // A stopped stream clears its task/controller; unchanged config must still restart it.
+          await state.shared?.reconcile();
           state.consumer.reconcilePending(); await state.consumer.reconcileActive();
           for (const active of state.consumer.recoverActive()) {
             const result = await state.consumer.result(active.taskId);

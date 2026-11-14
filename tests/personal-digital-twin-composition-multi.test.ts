@@ -16,6 +16,35 @@ import {Registry} from '../src/storage/registry.ts';
 
 function seedEnabledAgent(root:string,owner:string){const paths=prepareAccountTenant(resolvePaths(root),owner).paths,registry=Registry.open(paths.registryDb);try{return registry.createAgent({displayName:'Twin Agent',modelId:'fixture.model',knowloomKbs:[]});}finally{registry.close();}}
 
+test('a stopped enabled subscription is reconnected by the host tick',async()=>{
+ const path=realpathSync(mkdtempSync(join(tmpdir(),'twin-host-reconnect-'))),owner='11111111-1111-4111-8111-111111111111';
+ const identity={ownerAccountId:owner,organizationId:'org',subjectId:'person',generation:1};
+ const control=PersonalControlStore.open(path,{isUserEnabled:()=>true});
+ const definition=seedEnabledAgent(path,owner),service=new PersonalToolsService({platformRoot:path,isUserEnabled:()=>true,nativeCliOwner:()=>owner,resolveAgent:()=>({revision:1,catalogRevision:1,actionIds:['dws.doc.search']}),execution:{paths:resolvePaths(path),executor:{mode:'local',link:()=>({isLive:()=>true} as never),boundaryVerified:()=>true}}});
+ const host=new TwinHost(control,{admitDigitalTwinInstanceTask:service.admitDigitalTwinInstanceTask.bind(service),twinAdmissionPort:service.twinAdmissionPort.bind(service)},{list:()=>[{ownerAccountId:owner,agentId:definition.agentId,revision:definition.revision,kind:'local'}]});
+ const original=ManagedTwinDwsPort.prototype.listen;let listeners=0,ready!:()=>void;
+ const reconnected=new Promise<void>(resolve=>{ready=resolve;});
+ try{
+  installBuiltinFixture(control,owner,'dws');const claim=control.claimProvider(owner,'dws','auth'),attempt=randomUUID(),candidate=control.beginCandidate(claim,attempt);
+  control.activateCandidate(claim,attempt,candidate.generation,{subjectId:'person',organizationId:'org',displayName:'Owner'},[{id:'dws',ready:true,reason:null}]);control.releaseClaim(claim);
+  const instances=control.twinInstances(()=>true),twin=instances.create(owner,{name:'Reconnect',agentId:definition.agentId,identity,defaultAliases:['helper']});
+  const [candidateGroup]=instances.saveCandidates(owner,twin.id,[{conversationId:'room',name:'Room'}],Date.now());
+  const [group]=instances.selectGroups(owner,twin.id,[candidateGroup!.id],Date.now());
+  instances.updateGroupRouting(owner,twin.id,group!.id,1,{enabled:true,hostExecutionAuthorized:true,replyMode:'approval'});
+  instances.update(owner,twin.id,1,{enabled:true});
+  (host as any).managed.resolveSelf=async()=> 'self';
+  ManagedTwinDwsPort.prototype.listen=async function*(_identity,_groups,signal){listeners++;if(listeners===1){yield {type:'error' as const,reason:'stream_bus_unavailable',retryable:true};return;}yield {type:'ready' as const};ready();await new Promise<void>(resolve=>signal.addEventListener('abort',()=>resolve(),{once:true}));};
+  await host.start();
+  expect(listeners).toBe(1);
+  await new Promise(resolve=>setTimeout(resolve,1100));
+  await (host as any).tick();
+  await reconnected;
+  expect(listeners).toBe(2);
+  expect((await host.status(owner)).state).toBe('ready');
+  await (host as any).tick();
+  expect(listeners).toBe(2);
+ }finally{await host.stop();host.close();control.close();ManagedTwinDwsPort.prototype.listen=original;removeBuiltinFixture(path);rmSync(path,{recursive:true,force:true});}
+});
 test('one shared physical listener routes one message to two instance tasks',async()=>{
  const path=realpathSync(mkdtempSync(join(tmpdir(),'twin-host-multi-'))),owner='11111111-1111-4111-8111-111111111111';
  const identity={ownerAccountId:owner,organizationId:'org',subjectId:'person',generation:1};
