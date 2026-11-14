@@ -38,11 +38,19 @@ export function buildAgentApiContract() {
       stageCodes: sorted(STAGE_CODES),
       terminalCodes: sorted(TERMINAL_CODES),
     },
-    runViewKeys: taskPayloadKeys(),
+    runViewKeys: sorted([...taskPayloadKeys(), "conversation"]),
     agentRowKeys: agentRowKeys(),
     agentRowOptionalKeys: ["entry", "modelSource", "ownerLabel"],
     context: { kinds: [...AGENT_API_CONTEXT_KINDS].sort(), ...AGENT_API_LIMITS.context, renderedInputMaxBytes: AGENT_API_LIMITS.renderedInputMaxBytes },
     files: { maxFiles: SUBMIT_FILES_MAX, maxFileBytes: SUBMIT_FILE_MAX_BYTES, maxTotalBytes: SUBMIT_FILES_MAX_TOTAL },
+    conversations: {
+      idPattern: AGENT_API_LIMITS.conversationId.pattern,
+      listRowKeys: ["agent", "busy", "createdAt", "id", "lastActivityAt", "runCount", "title"],
+      historyRowKeys: ["input", "run"],
+      titleMaxChars: AGENT_API_LIMITS.conversationTitleMaxChars,
+      page: AGENT_API_LIMITS.conversationPage,
+      scanRuns: AGENT_API_LIMITS.conversationScanRuns,
+    },
     limits: { input: AGENT_API_LIMITS.input.maxChars, idempotencyKey: AGENT_API_LIMITS.idempotencyKey.maxChars, reply: AGENT_API_LIMITS.reply.maxChars },
   });
 }

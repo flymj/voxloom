@@ -52,6 +52,8 @@ export interface SubmitTaskInput {
   input: string;
   idempotencyKey: string;
   team?: { teamId: string; revision: number };
+  /** Agent API conversation id (already validated); only for an Agent the caller owns or was granted. */
+  conversation?: string;
   uploads: Array<{ filename: string; mime: string; bytes: Uint8Array }>;
 }
 
@@ -59,11 +61,12 @@ export interface SubmitTaskInput {
 export async function submitTask(
   service: PersonalToolsService, agents: TaskOpsAgents, principal: TaskCaller, args: SubmitTaskInput,
 ): Promise<PersonalTaskView> {
-  const { ref, input, idempotencyKey, team, uploads } = args;
+  const { ref, input, idempotencyKey, team, uploads, conversation } = args;
   const entry = service.mcpEntry(ref.ownerAccountId, ref.agentId);
   // An owner calling their own Agent uses the current owned definition, not a possibly stale published entry.
   const ownerCall = principal.userId === ref.ownerAccountId && principal.anonymous !== true && principal.guest !== true;
   if (entry !== null && !ownerCall) {
+    if (conversation !== undefined) throw new McpToolError("invalid_arguments", "conversation is not supported when calling a published entry; call an Agent you own or were granted.");
     if (uploads.length > 0) throw new McpToolError("invalid_arguments", "files are not supported when calling a published entry; call an Agent you own or were granted.");
     if (principal.guest === true && (entry.audience !== "public" || !entry.anonymousExecution)) {
       throw new McpToolError("anonymous_execution_required", "This entry does not enable anonymous execution. Sign in with a personal mcp-scoped token.");
@@ -94,7 +97,8 @@ export async function submitTask(
   }
   try {
     const files = uploads.length === 0 ? [] : service.storeTaskFiles(principal.userId, idempotencyKey, uploads);
-    return await service.createTask(principal.userId, { agent: { ...ref, revision: view.revision }, input, idempotencyKey, ...(team === undefined ? {} : { team }), ...(files.length === 0 ? {} : { files }) }, "mcp");
+    const created = { agent: { ...ref, revision: view.revision }, input, idempotencyKey, ...(team === undefined ? {} : { team }), ...(files.length === 0 ? {} : { files }) };
+    return await (conversation === undefined ? service.createTask(principal.userId, created, "mcp") : service.createTask(principal.userId, created, "mcp", { conversation }));
   } catch (error) {
     if (error instanceof PersonalControlError && error.code === "CONFLICT") {
       throw new McpToolError("idempotency_conflict", "This idempotencyKey was already used for a different request.");

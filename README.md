@@ -171,11 +171,18 @@ token deltas), answer questions and approvals, cancel. It takes the personal acc
 bearer only. The generated contract is `docs/contracts/voxloom-agent-api.v1.json`.
 
 - Library: `sdk/agent-client` (`@voxloom/agent-client`, no dependencies; Bun, Node, Electron main process).
-- Command: `voxloom ask [--agent NAME] [--context-file PATH] [--json] "question"` streams the answer to stdout; piped stdin
+- Command: `voxloom ask [--agent NAME] [--conversation ID] [--context-file PATH] [--json] "question"` streams the answer to stdout; piped stdin
   is the prompt, or context when a prompt is given. Exit codes: 0 done, 1 failed, 2 usage, 3 needs input, 4 needs
   approval, 5 not connected, 130 cancelled.
 - Discovery: a running server writes `<data dir>/endpoint.json`; `voxloom endpoint [--json]` prints it with the saved
   login (`--with-token` also prints the key).
+
+Conversations (API revision 2): a run may name a `conversation` (`[A-Za-z0-9._-]{1,64}`, chosen by the client, e.g. a
+UUID). Runs of one conversation continue the same Agent session, so the Agent remembers earlier turns, also across
+restarts. A conversation belongs to one Agent and runs one turn at a time (a second run while one is unfinished is
+`conversation_busy`, 409). `GET /conversations` and `GET /conversations/:id/runs` list them (derived from the task
+records; only the newest 1000 conversation runs are scanned). Needs the executor path that `voxloom up` and server
+deployments use. SDK: `conversation(client, agent, id?).send(...)`; CLI: `voxloom ask --conversation ID`.
 
 ### Personal mode
 

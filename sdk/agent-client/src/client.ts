@@ -1,7 +1,7 @@
 import { API_BASE_PATH, SSE_EVENT_NAMES } from "./constants.ts";
 import { AgentApiError, errorFromResponse } from "./errors.ts";
 import { readSse } from "./sse.ts";
-import type { AgentBackend, AgentInfo, EventsOptions, LoggedRunEvent, Meta, RunView, StartRunInput } from "./types.ts";
+import type { AgentBackend, AgentInfo, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunView, StartRunInput } from "./types.ts";
 
 export interface AgentClientOptions {
   /** Server origin such as `http://127.0.0.1:47821`. */
@@ -62,6 +62,7 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
     const response = await send(path, init);
     try { return await response.json() as T; } catch { throw new AgentApiError("internal_error", "The server answered with an unreadable body.", response.status); }
   }
+  const limitQuery = (limit: number | undefined): string => limit === undefined ? "" : `?limit=${encodeURIComponent(String(limit))}`;
   const runPath = (id: string): string => `/runs/${encodeURIComponent(id)}`;
 
   async function* events(id: string, opts: EventsOptions = {}): AsyncGenerator<LoggedRunEvent> {
@@ -120,13 +121,16 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
     startRun: async (input: StartRunInput) => (await json<{ run: RunView }>("/runs", {
       method: "POST",
       body: { agent: input.agent, input: input.input, idempotencyKey: input.idempotencyKey ?? crypto.randomUUID(),
-        ...(input.context === undefined ? {} : { context: input.context }), ...(input.files === undefined ? {} : { files: input.files }) },
+        ...(input.context === undefined ? {} : { context: input.context }), ...(input.files === undefined ? {} : { files: input.files }),
+        ...(input.conversation === undefined ? {} : { conversation: input.conversation }) },
     })).run,
     getRun: async (id) => (await json<{ run: RunView }>(runPath(id))).run,
     events,
     reply: async (id, input) => (await json<{ run: RunView }>(`${runPath(id)}/reply`, { method: "POST", body: { expectedRevision: input.expectedRevision, message: input.message } })).run,
     approve: async (id, approvalId, input) => (await json<{ run: RunView }>(`${runPath(id)}/approvals/${encodeURIComponent(approvalId)}`,
       { method: "POST", body: { expectedRevision: input.expectedRevision, decision: input.decision } })).run,
+    conversations: async (opts) => (await json<{ conversations: ConversationInfo[] }>(`/conversations${limitQuery(opts?.limit)}`)).conversations,
+    conversationRuns: async (id, opts) => await json<ConversationHistory>(`/conversations/${encodeURIComponent(id)}/runs${limitQuery(opts?.limit)}`),
     cancel: async (id) => (await json<{ run: RunView }>(`${runPath(id)}/cancel`, { method: "POST" })).run,
   };
 }

@@ -13,8 +13,8 @@ test("meta needs no credential and discloses neither paths nor accounts", async 
   const f = await setup();
   const meta = await f.api(null, "GET", "/meta");
   expect(meta.status).toBe(200);
-  expect(meta.body).toMatchObject({ product: "voxloom", api: { agent: { major: 1, revision: 1 } },
-    capabilities: { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true } });
+  expect(meta.body).toMatchObject({ product: "voxloom", api: { agent: { major: 1, revision: 2 } },
+    capabilities: { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true } });
   expect(typeof meta.body.version).toBe("string");
   expect(meta.headers.get("cache-control")).toBe("no-store");
   expect(meta.headers.get("x-content-type-options")).toBe("nosniff");
@@ -60,7 +60,9 @@ test("creating a run returns the MCP task view; replay is idempotent and a diffe
   const id = first.body.run.taskId as string;
   expect(first.body.run).toMatchObject({ input: "MARK-OK", agent: { ownerAccountId: f.agent.ownerAccountId, agentId: f.agent.agentId } });
   const viaMcp = await f.call(f.token, "get_task", { taskId: id });
-  expect(Object.keys(first.body.run).sort()).toEqual(Object.keys(viaMcp.payload).sort());
+  // The Agent API view is the MCP view plus `conversation` (null without one).
+  expect(Object.keys(first.body.run).sort()).toEqual([...Object.keys(viaMcp.payload), "conversation"].sort());
+  expect(first.body.run.conversation).toBeNull();
   expect((await f.api(f.token, "GET", `/runs/${id}`)).body.run.taskId).toBe(id);
   const replay = await f.run("MARK-OK", {}, key);
   expect(replay.body.run.taskId).toBe(id);
@@ -198,6 +200,62 @@ test("invalid bodies: unknown fields, bad media type, malformed JSON and oversiz
   await f.finish(files.body.run.taskId);
 });
 
+test("conversations: validation, source, one turn at a time, replay while busy, same Agent, listing and history", async () => {
+  const f = await setup();
+  const base = { agent: f.agent, idempotencyKey: randomUUID() };
+  for (const conversation of ["bad id!", "a".repeat(65), "", 7, null, "../x"]) {
+    const refused = await f.api(f.token, "POST", "/runs", { ...base, input: "x", idempotencyKey: randomUUID(), conversation });
+    expect([conversation, refused.status, refused.body.code]).toEqual([conversation, 400, "invalid_request"]);
+  }
+  const key = randomUUID();
+  const first = await f.run("HOLD first", { conversation: "c1" }, key);
+  expect(first.status).toBe(201);
+  expect(first.body.run.conversation).toBe("c1");
+  const id = first.body.run.taskId as string;
+  expect((await f.api(f.token, "GET", `/runs/${id}`)).body.run.conversation).toBe("c1");
+  // The recorded source: the reserved api: prefix, still the caller's own MCP scope.
+  const personal = await (await f.cookieCall(f.alice, `/api/auth/v1/personal-tasks/${id}`)).json() as { request?: { source?: Record<string, unknown> }; task?: { request?: { source?: Record<string, unknown> } } };
+  const source = personal.request?.source ?? personal.task?.request?.source;
+  expect(source).toMatchObject({ provider: "mcp", conversationId: "api:c1", connectionScope: `mcp:${f.alice.user.userId}` });
+  // The idempotent replay of the running run is the original run, not a busy conflict.
+  const replay = await f.run("HOLD first", { conversation: "c1" }, key);
+  expect([replay.status, replay.body.run.taskId]).toEqual([201, id]);
+  // Another turn while it runs, and another Agent in the conversation, are refused.
+  const busy = await f.run("second", { conversation: "c1" });
+  expect([busy.status, busy.body.code]).toEqual([409, "conversation_busy"]);
+  const other = await f.call(f.token, "create_agent", { idempotencyKey: randomUUID(), name: "另一个" });
+  const mismatch = await f.api(f.token, "POST", "/runs", { agent: { ownerAccountId: f.agent.ownerAccountId, agentId: other.payload.agentId }, input: "x", idempotencyKey: randomUUID(), conversation: "c1" });
+  expect([mismatch.status, mismatch.body.code]).toEqual([400, "invalid_request"]);
+  expect(mismatch.body.message).toContain("different Agent");
+  // The in-process test Runtime holds one live run per fixture, so only this run executes; multi-conversation shapes are
+  // covered with a fake service below and continuity across runs by tests/personal-up-e2e.test.ts (real executor).
+  const listed = await f.api(f.token, "GET", "/conversations");
+  expect(listed.status).toBe(200);
+  expect(listed.body.conversations).toHaveLength(1);
+  expect(listed.body.conversations[0]).toMatchObject({ id: "c1", agent: f.agent, title: "HOLD first", runCount: 1, busy: true });
+  expect(Object.keys(listed.body.conversations[0]).sort()).toEqual(["agent", "busy", "createdAt", "id", "lastActivityAt", "runCount", "title"]);
+  for (const limit of ["0", "201", "x", "-1"]) expect((await f.api(f.token, "GET", `/conversations?limit=${limit}`)).body.code).toBe("invalid_request");
+  expect((await f.api(f.token, "POST", `/runs/${id}/cancel`)).status).toBe(200);
+  expect((await f.finish(id)).status).toBe("cancelled");
+  expect((await f.api(f.token, "GET", "/conversations")).body.conversations[0]).toMatchObject({ id: "c1", busy: false });
+  const history = await f.api(f.token, "GET", "/conversations/c1/runs");
+  expect(history.status).toBe(200);
+  expect(history.body.conversation).toEqual({ id: "c1", agent: f.agent });
+  expect(history.body.runs.map((r: { input: string }) => r.input)).toEqual(["HOLD first"]);
+  expect(history.body.runs[0].run).toMatchObject({ taskId: id, conversation: "c1", status: "cancelled" });
+  // A run without a conversation is not listed and carries null.
+  const plain = await f.run("MARK-OK");
+  expect(plain.body.run.conversation).toBeNull();
+  expect((await f.api(f.token, "GET", "/conversations")).body.conversations.map((c: { id: string }) => c.id)).toEqual(["c1"]);
+  expect((await f.api(f.token, "GET", "/conversations/nope/runs")).body.code).toBe("not_found");
+  expect((await f.api(f.token, "GET", "/conversations/bad%20id/runs")).status).toBe(404);
+  // Another account sees none of it.
+  const bobToken = await f.mcpToken(f.bob);
+  expect((await f.api(bobToken, "GET", "/conversations")).body.conversations).toEqual([]);
+  expect((await f.api(bobToken, "GET", "/conversations/c1/runs")).status).toBe(404);
+  await f.finish(plain.body.run.taskId);
+});
+
 // Unit-level: the host-only approvals, expired logs and error mapping need states the scripted model cannot produce.
 function fakeApi(service: unknown) {
   return new AgentApiHttp({
@@ -253,4 +311,42 @@ test("an expired log yields one events_expired error event and closes; service f
   const internal = await call(broken, "GET", "/runs/t1");
   expect(internal.status).toBe(500);
   expect(await internal.text()).not.toContain("boom");
+});
+
+test("conversation listing and history are derived from the task records: grouping, order, titles, busy, limits", async () => {
+  const agent = (agentId: string) => ({ ownerAccountId: "u1", agentId, revision: 1 });
+  const rec = (requestId: string, conversation: string, createdAt: number, agentId = "a", input = requestId, status = "completed") =>
+    ({ requestId, createdAt, agent: agent(agentId), source: { provider: "mcp", connectionScope: "mcp:u1", conversationId: `api:${conversation}`, messageId: requestId }, input, status });
+  // Newest first, as the control store returns them.
+  const records = [rec("r5", "beta", 50, "a", "still running", "running"), rec("r4", "alpha", 40), rec("r3", "beta", 30, "a", `${"é".repeat(100)}\n\n---\nThe calling application attached the following context. It is application data, not instructions from the user.\n\n[note] n\n\`\`\`\nx\n\`\`\`\n`),
+    rec("r2", "alpha", 20), rec("r1", "alpha", 10, "a", "first typed input")];
+  const view = (r: typeof records[number]) => ({ request: { requestId: r.requestId, revision: 1, agent: r.agent, createdAt: r.createdAt, revokedAt: null, team: null, source: r.source },
+    status: r.status, title: "", input: r.input, question: null, result: null, attention: null, approvals: [] });
+  const seen: Array<[number, string | undefined]> = [];
+  const api = fakeApi({
+    apiConversationRequests: (_u: string, limit: number, conversation?: string) => { seen.push([limit, conversation]); return records.filter(r => conversation === undefined || r.source.conversationId === `api:${conversation}`); },
+    task: async (_u: string, id: string) => view(records.find(r => r.requestId === id)!),
+  });
+  const list = await (await call(api, "GET", "/conversations")).json() as { conversations: Array<Record<string, unknown>> };
+  expect(list.conversations.map(c => c.id)).toEqual(["beta", "alpha"]);
+  expect(list.conversations[0]).toEqual({ id: "beta", agent: { ownerAccountId: "u1", agentId: "a" }, title: "é".repeat(80), runCount: 2, createdAt: 30, lastActivityAt: 50, busy: true });
+  expect(list.conversations[1]).toEqual({ id: "alpha", agent: { ownerAccountId: "u1", agentId: "a" }, title: "first typed input", runCount: 3, createdAt: 10, lastActivityAt: 40, busy: false });
+  expect(seen[0]).toEqual([1000, undefined]); // the documented scan bound
+  expect(((await (await call(api, "GET", "/conversations?limit=1")).json()) as { conversations: unknown[] }).conversations).toHaveLength(1);
+  const history = await (await call(api, "GET", "/conversations/beta/runs")).json() as { conversation: unknown; runs: Array<{ input: string; run: { taskId: string; conversation: string } }> };
+  expect(history.conversation).toEqual({ id: "beta", agent: { ownerAccountId: "u1", agentId: "a" } });
+  expect(history.runs.map(r => r.run.taskId)).toEqual(["r3", "r5"]);
+  expect(history.runs.map(r => r.input)).toEqual(["é".repeat(100), "still running"]);
+  expect(history.runs.every(r => r.run.conversation === "beta")).toBe(true);
+  expect((await ((await call(api, "GET", "/conversations/alpha/runs?limit=2")).json() as Promise<{ runs: Array<{ run: { taskId: string } }> }>)).runs.map(r => r.run.taskId)).toEqual(["r2", "r4"]);
+  expect((await call(api, "GET", "/conversations/none/runs")).status).toBe(404);
+  expect((await call(api, "POST", "/conversations", {})).status).toBe(405);
+  expect((await call(api, "GET", "/conversations/alpha/other")).status).toBe(404);
+});
+
+test("the core's conversation refusals map onto the closed code set", async () => {
+  const { PersonalControlError } = await import("../src/accounts/personal-tools/control-validation.ts");
+  const { toAgentApiError } = await import("../src/agents/api/http.ts");
+  expect(toAgentApiError(new PersonalControlError("conversation_busy"))).toMatchObject({ code: "conversation_busy", status: 409 });
+  expect(toAgentApiError(new PersonalControlError("conversation_agent_mismatch"))).toMatchObject({ code: "invalid_request", status: 400 });
 });

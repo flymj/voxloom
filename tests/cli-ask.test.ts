@@ -26,7 +26,7 @@ const row = (name: string, extra: Partial<AgentInfo> = {}): AgentInfo => ({
 });
 const view = (extra: Partial<RunView> = {}): RunView => ({
   taskId: "run-1", status: "running", revision: 2, title: "t", input: "x", agent: { ref: "own/a-id", ownerAccountId: "own", agentId: "a-id", revision: 1 }, createdAt: 1, revokedAt: null,
-  question: null, result: null, attention: null, attentionSource: null, team: null, collaboration: null, approvals: [], selfApprovals: [], mcpApprovals: [], cancellationRequested: false, ...extra,
+  question: null, result: null, attention: null, attentionSource: null, team: null, collaboration: null, approvals: [], selfApprovals: [], mcpApprovals: [], cancellationRequested: false, conversation: null, ...extra,
 });
 const terminal = (code = "completed", extra: Record<string, unknown> = {}): RunEvent => ({ kind: "terminal", code, ...extra }) as RunEvent;
 
@@ -38,6 +38,7 @@ interface Options {
   stdoutTTY?: boolean; stderrTTY?: boolean;
   lines?: Array<string | null>;
   approveError?: AgentApiError;
+  startError?: AgentApiError;
   interrupt?: AbortSignal;
 }
 
@@ -64,6 +65,9 @@ function harness(options: Options) {
       return current;
     },
     cancel: async () => { calls.cancelled += 1; return current; },
+    conversations: async () => [],
+    conversationRuns: async (id) => ({ conversation: { id, agent: { ownerAccountId: "own", agentId: "helper-id" } }, runs: [] }),
+    ...(options.startError === undefined ? {} : { startRun: async () => { throw options.startError; } }),
   };
   const io: AskIo = {
     env: {}, stdout: text => out.push(text), stderr: text => err.push(text),
@@ -119,6 +123,22 @@ test("piped stdin is the prompt when no words are given, else a stdin context it
 
   const tty = harness({ events: [terminal()], stdin: null });
   expect(await runAsk(["hello"], tty.io)).toBe(0); // a TTY stdin is never read
+});
+
+test("--conversation is validated and passed to the run; a busy conversation exits 1 with a clear message", async () => {
+  expect(parseAskArgs(["--conversation", "chat-1", "hi"]).conversation).toBe("chat-1");
+  for (const bad of [["--conversation", "bad id"], ["--conversation", "a".repeat(65)], ["--conversation", "a", "--conversation", "b"], ["--conversation"]]) expect(() => parseAskArgs(bad)).toThrow(AskError);
+  const ok = harness({ events: [terminal()] });
+  expect(await runAsk(["--conversation", "chat-1", "hi"], ok.io)).toBe(0);
+  expect(ok.calls.started[0]).toMatchObject({ input: "hi", conversation: "chat-1" });
+  const plain = harness({ events: [terminal()] });
+  await runAsk(["hi"], plain.io);
+  expect(plain.calls.started[0].conversation).toBeUndefined();
+  const busy = harness({ events: [terminal()], startError: new AgentApiError("conversation_busy", "busy", 409) });
+  expect(await runAsk(["--conversation", "chat-1", "again"], busy.io)).toBe(ASK_EXIT.failed);
+  expect(busy.err()).toContain("still has a run in progress");
+  expect(busy.err()).toContain("conversation_busy");
+  expect(busy.out()).toBe("");
 });
 
 test("usage errors exit 2 before anything is run", async () => {
@@ -298,7 +318,7 @@ test("end to end: ask streams the committed answer from the real server and disc
   expect(() => resolveAskBackend(f.paths, {}, undefined)).toThrow(/Not logged in/);
   const endpoint = runEndpoint(["--json"], { paths: f.paths, json: true });
   expect(endpoint.code).toBe(0);
-  expect(JSON.parse(endpoint.stdout)).toEqual({ origin: f.parent.origin, api: { agent: { major: 1, revision: 1 } }, account: null });
+  expect(JSON.parse(endpoint.stdout)).toEqual({ origin: f.parent.origin, api: { agent: { major: 1, revision: 2 } }, account: null });
   expect(runEndpoint(["--with-token"], { paths: f.paths, json: false }).code).toBe(5);
 });
 
@@ -325,7 +345,7 @@ test("endpoint finds the saved login by the canonical (public) origin and prints
   writeMcpSession(paths, "https://vox.example", { token, accountId: "acct-1", expiresAt: Date.now() + 60_000 });
   const plain = runEndpoint(["--json"], { paths, json: true });
   expect(plain.stdout).not.toContain(token);
-  expect(JSON.parse(plain.stdout)).toEqual({ origin: "http://127.0.0.1:47821", api: { agent: { major: 1, revision: 1 } }, account: { accountId: "acct-1", username: null } });
+  expect(JSON.parse(plain.stdout)).toEqual({ origin: "http://127.0.0.1:47821", api: { agent: { major: 1, revision: 2 } }, account: { accountId: "acct-1", username: null } });
   const full = JSON.parse(runEndpoint(["--with-token", "--json"], { paths, json: true }).stdout);
   expect(full).toMatchObject({ token, tokenExpiresAt: expect.any(Number), account: { accountId: "acct-1" } });
   expect(runEndpoint([], { paths, json: false }).stdout).not.toContain(token);

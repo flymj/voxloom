@@ -8,9 +8,10 @@ import {
 /** Exit codes of `voxloom ask`, listed in its help. */
 export const ASK_EXIT = { completed: 0, failed: 1, usage: 2, needsInput: 3, needsApproval: 4, notConnected: 5, cancelled: 130 } as const;
 
-export const ASK_HELP = `voxloom ask [--agent NAME] [--server ORIGIN] [--context-file PATH]... [--note TEXT]... [--json] [--no-input] [PROMPT...]
+export const ASK_HELP = `voxloom ask [--agent NAME] [--conversation ID] [--server ORIGIN] [--context-file PATH]... [--note TEXT]... [--json] [--no-input] [PROMPT...]
 Runs one of your Agents and streams the answer to stdout. With piped stdin: the prompt when none is given, else context.
   --agent NAME      agent id, exact name or owner/name (optional when exactly one Agent is callable)
+  --conversation ID continue (or start) a conversation: the Agent remembers earlier turns; one turn at a time
   --context-file P  attach a file's text (repeatable)        --note TEXT   attach a note (repeatable)
   --json            one JSON event per line, then {"kind":"result","run":...}
   --no-input        never prompt: a question exits 3, an approval exits 4
@@ -39,11 +40,11 @@ export class AskError extends Error {
   constructor(code: number, message: string) { super(message); this.name = "AskError"; this.code = code; }
 }
 
-interface AskArgs { agent?: string; server?: string; contextFiles: string[]; notes: string[]; json: boolean; noInput: boolean; words: string[] }
+interface AskArgs { agent?: string; conversation?: string; server?: string; contextFiles: string[]; notes: string[]; json: boolean; noInput: boolean; words: string[] }
 
 export function parseAskArgs(argv: readonly string[]): AskArgs & { help: boolean } {
   const out: AskArgs & { help: boolean } = { contextFiles: [], notes: [], json: false, noInput: false, words: [], help: false };
-  const values = ["--agent", "--server", "--context-file", "--note"];
+  const values = ["--agent", "--conversation", "--server", "--context-file", "--note"];
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i]!;
     if (token === "--") { out.words.push(...argv.slice(i + 1)); break; }
@@ -59,7 +60,11 @@ export function parseAskArgs(argv: readonly string[]): AskArgs & { help: boolean
     if (value === undefined || value === "") throw new AskError(ASK_EXIT.usage, `${name} requires a value`);
     if (name === "--context-file") out.contextFiles.push(value);
     else if (name === "--note") out.notes.push(value);
-    else {
+    else if (name === "--conversation") {
+      if (out.conversation !== undefined) throw new AskError(ASK_EXIT.usage, `duplicate option ${name}`);
+      if (!/^[A-Za-z0-9._-]{1,64}$/u.test(value)) throw new AskError(ASK_EXIT.usage, "--conversation must be 1-64 characters from A-Z a-z 0-9 . _ -");
+      out.conversation = value;
+    } else {
       if (out[name === "--agent" ? "agent" : "server"] !== undefined) throw new AskError(ASK_EXIT.usage, `duplicate option ${name}`);
       if (name === "--agent") out.agent = value; else out.server = value;
     }
@@ -117,7 +122,7 @@ export async function runAsk(argv: readonly string[], io: AskIo): Promise<number
     backend = await io.connect(args.server === undefined ? {} : { server: args.server });
     const agent = selectAgent(await backend.agents(), args.agent);
     const interactive = io.stdinIsTTY && !args.noInput;
-    const handle = await run(backend, { agent: { ownerAccountId: agent.ownerAccountId, agentId: agent.agentId }, input: prompt, ...(context.length === 0 ? {} : { context }) },
+    const handle = await run(backend, { agent: { ownerAccountId: agent.ownerAccountId, agentId: agent.agentId }, input: prompt, ...(context.length === 0 ? {} : { context }), ...(args.conversation === undefined ? {} : { conversation: args.conversation }) },
       io.interrupt === undefined ? {} : { signal: io.interrupt });
     runId = handle.run.taskId;
     return await follow(backend, handle.run, handle.events, args.json, interactive, io);
@@ -129,6 +134,7 @@ export async function runAsk(argv: readonly string[], io: AskIo): Promise<number
     }
     if (error instanceof AskError) { io.stderr(`${error.message}\n`); return error.code; }
     if (error instanceof AgentApiError) {
+      if (error.code === "conversation_busy") { io.stderr(`error: this conversation still has a run in progress; wait for it to finish or cancel it, then ask again (conversation_busy)\n`); return ASK_EXIT.failed; }
       io.stderr(`error: ${error.message} (${error.code})${runId === null ? "" : `\nrun: ${runId}`}\n`);
       return error.code === "unauthorized" || error.status === 0 ? ASK_EXIT.notConnected : ASK_EXIT.failed;
     }

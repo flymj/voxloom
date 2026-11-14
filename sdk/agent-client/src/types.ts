@@ -53,6 +53,8 @@ export interface RunView {
   selfApprovals: ApprovalInfo[];
   mcpApprovals: ApprovalInfo[];
   cancellationRequested: boolean;
+  /** The conversation this run belongs to, or null (Agent API revision 2). */
+  conversation: string | null;
   files?: Array<{ name: string; mediaType: string; sizeBytes: number }>;
   [key: string]: unknown;
 }
@@ -86,7 +88,27 @@ export interface StartRunInput {
   idempotencyKey?: string;
   context?: RunContextItem[];
   files?: RunFile[];
+  /** Continue (or start) the named conversation: runs of one conversation share the Agent's session. One turn at a time (conversation_busy). */
+  conversation?: string;
 }
+
+/** One row of `GET /conversations`. */
+export interface ConversationInfo {
+  id: string;
+  agent: AgentRef;
+  /** The first run's input as typed, at most 80 characters. */
+  title: string;
+  runCount: number;
+  createdAt: number;
+  lastActivityAt: number;
+  /** A run of the conversation has not finished. */
+  busy: boolean;
+}
+
+/** One turn of a conversation: what the user typed and the run that answered. */
+export interface ConversationTurn { input: string; run: RunView }
+
+export interface ConversationHistory { conversation: { id: string; agent: AgentRef }; runs: ConversationTurn[] }
 
 export interface Meta {
   product: string;
@@ -111,4 +133,8 @@ export interface AgentBackend {
   reply(id: string, input: { expectedRevision: number; message: string }): Promise<RunView>;
   approve(id: string, approvalId: string, input: { expectedRevision: number; decision: "approve" | "reject" }): Promise<RunView>;
   cancel(id: string): Promise<RunView>;
+  /** Most recently active first; needs a server with `capabilities.conversations` (see supportsConversations). */
+  conversations(options?: { limit?: number }): Promise<ConversationInfo[]>;
+  /** The newest `limit` runs of one conversation, oldest first; an unknown conversation is `not_found`. */
+  conversationRuns(id: string, options?: { limit?: number }): Promise<ConversationHistory>;
 }
