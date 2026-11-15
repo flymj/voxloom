@@ -3,7 +3,7 @@ import { chatControlNamespaces } from "../control/catalog.ts";
 import { ADMIN_LINK_CODES, adminOutcomeSchema, type AdminOutcome } from "../accounts/personal-tools/admin-protocol.ts";
 
 export const ADMIN_PROVIDER_ID: string = chatControlNamespaces()[0]!.providerId;
-export const ADMIN_INSTRUCTION = "voxloom_admin.*（Agent、模型、MCP 服务、持续任务）与 voxloom_knowledge.*（知识库与建库任务）以你的使用者本人账号执行，工具名与参数同 VoxLoom MCP；先读「关于你自己」里的账号管理一行确认可用范围。voxloom_operator.*（平台账号、账号组、渠道、平台会话与默认模型）只有平台 operator 账号的运行才有，同样先读「关于你自己」里的平台管理一行。写操作前先向用户确认意图。需要本人确认的变更（awaiting_user_approval 或 confirmation_required）不要声称已生效，也不要重复提交。";
+export const ADMIN_INSTRUCTION = "voxloom_admin.*（Agent、模型、MCP 服务、持续任务）与 voxloom_knowledge.*（知识库与建库任务）以你的使用者本人账号执行，工具名与参数同 VoxLoom MCP；先读「关于你自己」里的账号管理一行确认可用范围。voxloom_operator.*（平台账号、账号组、渠道、平台会话与默认模型）只有平台 operator 账号的运行才有，同样先读「关于你自己」里的平台管理一行。不在列表里的管理工具（例如添加模型提供方）先用 voxloom_admin.search 查找，再用 voxloom_admin.invoke 调用。密钥（API key 等）永远不是参数，也不要让用户在对话里发送，由用户在应用或 Console 的确认表单里填写。写操作前先向用户确认意图。需要本人确认的变更（awaiting_user_approval 或 confirmation_required）不要声称已生效，也不要重复提交。";
 
 export interface AdminCapabilityRun {
   runRef: string;
@@ -41,7 +41,7 @@ export function adminBindingForDispatch(input: {
   };
 }
 
-/** One provider per chat namespace: the Runtime caps a provider at 16 operations. */
+/** One provider per chat namespace: the Runtime caps a provider at 32 operations (CHAT_NAMESPACE_MAX_OPERATIONS); search and invoke are two of voxloom_admin's. */
 export function createAdminCapabilityProviders(options: AdminCapabilityOptions): inProcess.HostCapabilityProvider[] {
   return chatControlNamespaces().map(group => createNamespaceProvider(options, group));
 }

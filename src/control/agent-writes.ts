@@ -4,6 +4,8 @@ import { AdminAgentDeleteError, AdminConfirmationRequiredError, AdminKnowledgeSo
 import { applyAgentModelDefault } from "../admin/agent-model-defaults.ts";
 import type { AccountStore } from "../accounts/store.ts";
 import type { AgentCreateInput } from "../domain.ts";
+import { SkillLibraryError } from "../skills/skill-library.ts";
+import type { ControlProposal } from "./execute.ts";
 import {
   agentRef, McpToolError, ok, optionalBoolean, optionalString, parseAgentRef, requireRevision, requireString, toolError, type McpPrincipal, type ToolOutcome,
 } from "./catalog.ts";
@@ -171,6 +173,11 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
       return tenantError(error);
     }
   }
+  if (name === "list_library_skills") {
+    // The owner's own library, as the app and the model may see it: names, descriptions and levels. Never a path or a digest of the files.
+    return ok({ skills: deps.admin.listLibrarySkills().map(({ name: skill, description, level }) => ({ name: skill, description, level })) });
+  }
+  if (name === "attach_agent_skills") return await attachAgentSkills(args, principal, deps);
   if (name === "delete_agent") {
     const ref = parseAgentRef(args.ref);
     if (ref === null) throw new McpToolError("invalid_arguments", "ref must be `<ownerAccountId>/<agentId>`.");
@@ -184,6 +191,56 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
     }
   }
   return toolError("unknown_tool", `Unknown tool: ${name}`);
+}
+
+const LEVEL_LABEL: Record<string, string> = { read: "只读", write: "可写", high: "高风险" };
+
+/**
+ * Attaches library skills to an owned Agent. Giving an Agent a skill widens it, so a call the owner has not approved only builds the
+ * host-written proposal (names and access levels read from the library, never from the arguments); the owner's approval re-runs
+ * the frozen call with `principal.ownerConfirmed`, which only the parent can set. The frozen call carries the library digests the
+ * owner saw, so a skill that changed in between is refused rather than attached.
+ */
+async function attachAgentSkills(args: Record<string, unknown>, principal: McpPrincipal, deps: TenantAgentWriteDeps): Promise<ToolOutcome> {
+  try {
+    const ref = parseAgentRef(args.ref);
+    if (ref === null) throw new McpToolError("invalid_arguments", "ref must be `<ownerAccountId>/<agentId>`.");
+    if (ref.ownerAccountId !== deps.ownerAccountId) return toolError("not_found", "Agent not found or not owned by this principal.");
+    const expectedRevision = requireRevision(args.expectedRevision, "expectedRevision");
+    if (!Array.isArray(args.skills) || args.skills.length < 1 || args.skills.length > 16) throw new McpToolError("invalid_arguments", "skills must list 1-16 library skill names.");
+    const names = [...new Set((args.skills as unknown[]).map(item => requireString(item, "skills[]", 1, 128)))];
+    const agent = deps.admin.agent(ref.agentId);
+    if (agent.kind !== "local") throw new McpToolError("invalid_arguments", "Only a local Agent can be given skills.");
+    if (agent.revision !== expectedRevision) throw new AdminRevisionConflictError(agent.revision);
+    const library = new Map(deps.admin.listLibrarySkills().map(entry => [entry.name, entry] as const));
+    const missing = names.filter(item => !library.has(item));
+    if (missing.length > 0) return toolError("skill_not_found", `Not in the skill library: ${missing.slice(0, 8).join(", ")}. Call list_library_skills for the names.`);
+    const attached = new Set((agent.skills ?? []).map(skill => skill.name));
+    const toAdd = names.filter(item => !attached.has(item));
+    if (toAdd.length === 0) return ok({ agentId: agent.agentId, revision: agent.revision, ref: agentRef(ref), attached: [], unchanged: true, skills: [...attached] });
+    if (principal.ownerConfirmed !== true) {
+      const proposal: ControlProposal = {
+        tool: "attach_agent_skills", agentId: agent.agentId,
+        args: { ref: args.ref, expectedRevision, skills: toAdd, libraryDigests: Object.fromEntries(toAdd.map(item => [item, library.get(item)!.digest])) },
+        summary: `为 Agent ${agent.displayName} 添加技能：${toAdd.slice(0, 5).join("、")}${toAdd.length > 5 ? " 等" : ""}`,
+        items: toAdd.map(item => ({ key: `skills+:${item}`, label: `技能 ${item}`, before: "未启用", after: `启用（访问级别：${LEVEL_LABEL[library.get(item)!.level] ?? library.get(item)!.level}）` })),
+      };
+      return toolError("confirmation_required", "Giving an Agent a skill needs the owner's approval; it is applied after they approve the listed skills.", { proposal });
+    }
+    // The owner approved exactly these skills at these digests.
+    const frozen = typeof args.libraryDigests === "object" && args.libraryDigests !== null ? args.libraryDigests as Record<string, unknown> : null;
+    if (frozen === null || toAdd.some(item => frozen[item] !== library.get(item)!.digest)) return toolError("skill_changed", "A skill in the library changed after it was shown to the owner; ask again.");
+    const installed = new Map(deps.admin.listAgentSkills(agent.agentId).map(item => [item.name, item.digest] as const));
+    for (const item of toAdd) if (installed.get(item) !== library.get(item)!.digest) deps.admin.installAgentSkillFromLibrary(agent.agentId, item);
+    const refs = [...(agent.skills ?? []), ...deps.admin.resolveAgentSkills(agent.agentId, toAdd)];
+    const { agent: updated } = deps.admin.applyAgentAssistantPatch({
+      agentId: agent.agentId, expectedRevision, patch: { skills: refs }, acknowledged: toAdd.map(item => `skills+:${item}`), source: "assistant", actor: principal.userId,
+    });
+    return ok({ agentId: updated.agentId, revision: updated.revision, ref: agentRef(ref), attached: toAdd, skills: updated.skills.map(skill => skill.name) });
+  } catch (error) {
+    if (error instanceof SkillLibraryError) return toolError(error.code === "skill_exists" ? "skill_conflict" : error.code, error.message);
+    return tenantError(error);
+  }
 }
 
 function tenantError(error: unknown): ToolOutcome {

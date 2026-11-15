@@ -61,6 +61,91 @@ if (supportsBundles(await client.meta())) {                       // needs a man
 A bundle is integrity-checked (sha256-pinned) but not signed; it never contains credentials. See the VoxLoom README, "Moving an
 Agent between machines".
 
+## Managing VoxLoom from a conversation (revision 4)
+
+`management: true` on a run asks for the in-conversation control plane (`voxloom_admin`). It needs a management-preset key
+(a usage key is refused with `scope_required`), an Agent you own or were granted, and the usual rules (not a delegated,
+shared-group or rehearsal run). Without the flag a run never gets it. The A2A backend refuses the option (`unsupported`).
+
+```ts
+import { supportsManagement } from "@voxloom/agent-client";
+if (supportsManagement(await client.meta())) await run(client, { agent, input: "Which models do I have?", management: true });
+```
+
+## Changes: configuration writes you can show, confirm and undo (revision 4)
+
+A **Change** is the host-held, frozen record of one configuration write. Everything in it is written by the host (never by a
+model): `summary`, `items` (`label`, `action`, `before`, `after`, and `text` = the full value where `after` was clipped, such as an
+Agent's instructions), `tier` (`direct` applied at once, `confirm` waits for you), `state`, `digest`, `expiresAt` (10 minutes while
+pending) and `undoable`. `fields` is reserved and always empty. Needs a management-preset key and your own account
+(`supportsChanges(meta)`); a usage key gets `scope_required`.
+
+```ts
+import { supportsChanges } from "@voxloom/agent-client";
+if (supportsChanges(await client.meta())) {
+  // The app's own button: one catalog write tool (never task tools, never reads).
+  const { result, change } = await client.createChange!({ tool: "update_agent", args: { ref: `${owner}/${agentId}`, expectedRevision: 3, name: "Scout" } });
+  if (change.state === "pending") {
+    // Show change.summary and change.items; the digest binds your decision to exactly what was shown.
+    await client.decideChange!(change.changeId, { decision: "approve", digest: change.digest }); // confirmation_mismatch if it changed
+  } else if (change.undoable) {
+    await client.undoChange!(change.changeId); // revision_conflict once the Agent has moved on
+  }
+  const waiting = await client.listChanges!({ state: "pending" });
+}
+```
+
+`update_agent` through a Change takes the fields a conversation may change (name, model, instructions, serviceProfile,
+thinkingEffort, knowloomKbs, mcpServers, enabled). Only an applied Agent definition change is undoable; others report
+`undoable: false`. Applied Changes are kept for 24 hours and pending ones expire after 10 minutes; they live in the server's
+memory, so a server restart forgets them. A run that asked for `management` also reports the Changes its model proposed as
+`run.changes` (the older `run.selfApprovals` is unchanged); the model never sees a Change id or digest.
+
+**Instructions need you, skills need you.** A model's change to an Agent's `instructions` (in a conversation, or the Agent editing
+itself) is never applied by the model: it becomes a pending Change whose item carries the full proposed text (`item.text`), and the
+digest you send binds your approval to exactly that text. The same call from your own app (`createChange` with `update_agent`)
+is your click, so it applies at once and stays undoable. Tools that cannot be undone (deleting an Agent, forgetting a memory,
+withdrawing a share, unbinding a conversation, ...) are pending Changes too, and a direct write a model made in a run appears in
+`run.changes` as an applied receipt, with `undoable` where the write has an inverse (restoring the Agent revision, or
+pausing and resuming, enabling and disabling, retiring and restoring a memory).
+
+**Attaching library skills.** `client.listLibrarySkills!()` (`supportsLibrarySkills(meta)`) lists the owner's installed library
+skills as `{ name, description, level }`; there is never a path. Attaching them is a Change that waits for you:
+
+```ts
+const { change } = await client.createChange!({ tool: "attach_agent_skills", args: { ref: `${owner}/${agentId}`, expectedRevision: 3, skills: ["pdf-reader"] } });
+// change.state === "pending"; change.items name each skill with its access level; approve with the digest.
+await client.decideChange!(change.changeId, { decision: "approve", digest: change.digest }); // stale if the Agent or the skill moved
+```
+
+**Machine-readable Changes.** Match on stable fields, never on Chinese labels: each `change.items[]` carries `key` and `field` next to
+`label` (`key: "skills+:pdf"`, `field: "skills"` for an attached skill; `field: "instructions"` for an instructions change), and
+`change.agent` is `{ ownerAccountId, agentId }` when the change targets an Agent (absent for platform tools). A refused
+`createChange` keeps the message as is and adds `error.toolCode` (the body's `details.toolCode`), for example `default_model_unavailable`
+on `create_agent` without a default model, although the `code` stays inside the closed set (`invalid_request`).
+
+**Secret fields: adding a model provider.** Some Changes need a value only you can type, such as the API key of a model provider
+(`add_model_provider`, an operator tool). With `supportsChangeFields(meta)` the Change lists them as `change.fields`
+(`{ name, label, secret: true }`): a model in a chat, or your app through `createChange`, never carries the key (a call that
+does is refused), and the Change is always pending. You supply the values when you approve, and only there:
+
+```ts
+const tools = await client.listChangeTools!(); // name, description, area, tier, inputSchema, fields: build the dialog from these
+const { change } = await client.createChange!({ tool: "add_model_provider",
+  args: { providerId: "openai", label: "OpenAI", baseUrl: "https://api.openai.com/v1", models: ["gpt-4o"] } });
+// change.fields === [{ name: "apiKey", label: "API 密钥", secret: true }]; change.items never show a value.
+await client.decideChange!(change.changeId, { decision: "approve", digest: change.digest, fields: { apiKey } });
+```
+
+All declared fields are required on approve, unknown names are refused, a value is a string of 1-8192 characters, and a rejection
+carries none. The value reaches the executor once and is never stored on the Change, listed, logged or echoed in an error. The run
+approval route, a DingTalk confirm code, the Workbench card and the Console task page cannot approve such a Change
+(`confirmation_required`: finish it in the app or Console). The digest covers the arguments and the field declarations, not the values.
+
+**Host approvals.** With `supportsHostApprovals(meta)` a management-preset key may decide `run.selfApprovals` and
+`run.mcpApprovals` with `client.approve(runId, approvalId, { expectedRevision: item.revision, decision })`. A usage key, or any
+decision at all from remote MCP `approve_task`, is still refused with `confirmation_required`.
+
 ## Talking to an A2A agent
 
 `@voxloom/agent-client/a2a` is a second backend behind the same `AgentBackend` interface, so `run()`, `conversation()` and

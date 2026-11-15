@@ -180,6 +180,7 @@ import {
   withChannelProvision,
   withDefaultModel,
   withProviderProvision,
+  addSharedProviderRoot,
   withoutChannelProvision,
 } from "../config/provisions.ts";
 import type { AccountWorkerPool } from "../accounts/worker-manager.ts";
@@ -197,7 +198,7 @@ import { createTenantToolClient } from "../control/tenant-client.ts";
 import { listTenantModels } from "../mcp/inbound/models.ts";
 import { McpToolError, parseAgentRef, toolError, type McpPrincipal, type ToolOutcome } from "../control/catalog.ts";
 import { MCP_INBOUND_PATH, MCP_MAX_REQUEST_BYTES, TENANT_AGENT_TOOLS } from "../control/catalog.ts";
-import type { SelfUpdateAgent } from "../accounts/personal-tools/self-config.ts";
+import type { SelfRestoreAgent, SelfUpdateAgent } from "../accounts/personal-tools/self-config.ts";
 import { SELF_CONFIG_KEYS } from "../accounts/personal-tools/self-protocol.ts";
 import type { InvokeAgentSkills } from "../accounts/personal-tools/self-skills.ts";
 import { ASSISTANT_FIELDS, confirmationKeys, mcpServerChangeItems } from "./agent-change.ts";
@@ -281,6 +282,10 @@ function workerAgentCall(workers: AccountWorkerPool, method: "PATCH" | "POST", s
 }
 function workerAgentUpdater(workers: AccountWorkerPool): SelfUpdateAgent {
   const call = workerAgentCall(workers, "POST", "/self-apply");
+  return (ownerAccountId, agentId, body) => call(ownerAccountId, agentId, body);
+}
+function workerAgentRestorer(workers: AccountWorkerPool): SelfRestoreAgent {
+  const call = workerAgentCall(workers, "POST", "/restore");
   return (ownerAccountId, agentId, body) => call(ownerAccountId, agentId, body);
 }
 function workerAgentSkills(workers: AccountWorkerPool): InvokeAgentSkills {
@@ -1250,7 +1255,7 @@ export async function startAdminConsole(options: {
         }),
         machines: userId => machines.forUser(userId),
         ownerDisplayName: accountId => registry.accounts().getUser(accountId)?.displayName ?? null,
-        ...(accountContext.workers === null ? {} : { updateAgent: workerAgentUpdater(accountContext.workers), invokeAgentSkills: workerAgentSkills(accountContext.workers) }),
+        ...(accountContext.workers === null ? {} : { updateAgent: workerAgentUpdater(accountContext.workers), restoreAgent: workerAgentRestorer(accountContext.workers), invokeAgentSkills: workerAgentSkills(accountContext.workers) }),
         // DWS accounts: the runtime shares the service's own store. An unconfigured/mismatched binary only shows as "not ready".
         dws: { create: (store) => createDwsProviderRuntime({ platformRoot: personalRoot, store }) },
         execution: { paths: options.paths,
@@ -1701,7 +1706,8 @@ export async function startAdminConsole(options: {
             if (ownAccountId === null || header !== ownAccountId) return { ok: false, status: 403, code: "forbidden", message: "The trusted principal does not match this account." };
             if (bearer !== token) return { ok: false, status: 401, code: "unauthorized", message: "Worker authorization is required." };
             const user = registry.accounts().getUser(ownAccountId);
-            return { ok: true, principal: { userId: ownAccountId, displayName: user?.displayName ?? ownAccountId, worker: true } };
+            // The parent marks a frozen call the owner approved; only the worker token above can carry it.
+            return { ok: true, principal: { userId: ownAccountId, displayName: user?.displayName ?? ownAccountId, worker: true, ...(request.headers.get("x-voxloom-owner-confirmed") === "1" ? { ownerConfirmed: true as const } : {}) } };
           }
           // Workers are internal: only the parent's worker token plus its trusted principal header are accepted.
           // A personal vlu_ token is validated by the parent (platform audience), never here.
@@ -1789,6 +1795,18 @@ export async function startAdminConsole(options: {
           import: (exportId, input) => agentExports.import(exportId, input), reject: (exportId, reason) => agentExports.reject(exportId, reason),
         } }),
         defaultModel: () => readProvisionsRoot(options.paths.root).defaultModel,
+        modelProvider: (providerId) => {
+          const found = readProvisionsRoot(options.paths.root).providers.find(provider => provider.providerId === providerId);
+          return found === undefined ? null : { label: found.label, models: [...found.models] };
+        },
+        addModelProvider: async (input) => {
+          const added = await addSharedProviderRoot(options.paths.root, input);
+          if (!added.ok) return added;
+          // The supervised local executor (`voxloom up`) replaces itself when the model configuration changes; any other executor
+          // (a service-managed one, `voxloom console`) reads it when it starts or reconnects, so the owner has to restart it.
+          return { ok: true as const, created: added.created, defaultModel: added.defaultModel === null ? null : { providerId: added.defaultModel.providerId, model: added.defaultModel.model },
+            defaultModelSet: added.defaultModelSet, restartRequired: options.executor?.mode !== "local" };
+        },
         setDefaultModel: async (selection) => {
           const result = await mutateProvisionsRoot(options.paths.root, (current) => {
             try { return { status: 200 as const, payload: withDefaultModel(current, selection) }; } catch (error) {

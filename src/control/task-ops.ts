@@ -15,7 +15,7 @@ export interface TaskOpsAgents {
   get(userId: string, ref: { ownerAccountId: string; agentId: string }): PersonalAgentView | null;
   getPublic?(ref: { ownerAccountId: string; agentId: string }): PersonalAgentView | null;
 }
-export interface TaskCaller { userId: string; anonymous?: boolean; guest?: boolean }
+export interface TaskCaller { userId: string; anonymous?: boolean; guest?: boolean; /** The credential's preset (McpPrincipal.preset); absent for a session or guest. */ preset?: "usage" | "management" }
 
 export const SUBMIT_FILE_MAX_BYTES = 512 * 1024;
 export const SUBMIT_FILES_MAX_TOTAL = 2 * 1024 * 1024;
@@ -54,6 +54,11 @@ export interface SubmitTaskInput {
   team?: { teamId: string; revision: number };
   /** Agent API conversation id (already validated); only for an Agent the caller owns or was granted. */
   conversation?: string;
+  /**
+   * Set only by the Agent API door (never by `submit_task`): the caller asked for the in-conversation control plane.
+   * Honoured only for an owned or granted Agent and a management-preset credential; anything else is refused, not dropped.
+   */
+  management?: boolean;
   uploads: Array<{ filename: string; mime: string; bytes: Uint8Array }>;
 }
 
@@ -61,12 +66,16 @@ export interface SubmitTaskInput {
 export async function submitTask(
   service: PersonalToolsService, agents: TaskOpsAgents, principal: TaskCaller, args: SubmitTaskInput,
 ): Promise<PersonalTaskView> {
-  const { ref, input, idempotencyKey, team, uploads, conversation } = args;
+  const { ref, input, idempotencyKey, team, uploads, conversation, management } = args;
+  if (management === true && (principal.preset !== "management" || principal.anonymous === true || principal.guest === true)) {
+    throw new McpToolError("scope_required", "management requires a management-preset credential.");
+  }
   const entry = service.mcpEntry(ref.ownerAccountId, ref.agentId);
   // An owner calling their own Agent uses the current owned definition, not a possibly stale published entry.
   const ownerCall = principal.userId === ref.ownerAccountId && principal.anonymous !== true && principal.guest !== true;
   if (entry !== null && !ownerCall) {
     if (conversation !== undefined) throw new McpToolError("invalid_arguments", "conversation is not supported when calling a published entry; call an Agent you own or were granted.");
+    if (management === true) throw new McpToolError("invalid_arguments", "management is not supported when calling a published entry; call an Agent you own or were granted.");
     if (uploads.length > 0) throw new McpToolError("invalid_arguments", "files are not supported when calling a published entry; call an Agent you own or were granted.");
     if (principal.guest === true && (entry.audience !== "public" || !entry.anonymousExecution)) {
       throw new McpToolError("anonymous_execution_required", "This entry does not enable anonymous execution. Sign in with a personal mcp-scoped token.");
@@ -98,7 +107,8 @@ export async function submitTask(
   try {
     const files = uploads.length === 0 ? [] : service.storeTaskFiles(principal.userId, idempotencyKey, uploads);
     const created = { agent: { ...ref, revision: view.revision }, input, idempotencyKey, ...(team === undefined ? {} : { team }), ...(files.length === 0 ? {} : { files }) };
-    return await (conversation === undefined ? service.createTask(principal.userId, created, "mcp") : service.createTask(principal.userId, created, "mcp", { conversation }));
+    const options = { ...(conversation === undefined ? {} : { conversation }), ...(management === true ? { agentApi: { management: true as const } } : {}) };
+    return await (Object.keys(options).length === 0 ? service.createTask(principal.userId, created, "mcp") : service.createTask(principal.userId, created, "mcp", options));
   } catch (error) {
     if (error instanceof PersonalControlError && error.code === "CONFLICT") {
       throw new McpToolError("idempotency_conflict", "This idempotencyKey was already used for a different request.");
@@ -109,14 +119,17 @@ export async function submitTask(
 
 /**
  * Decides a task's operation approval. An MCP host or app may decide an operation approval, but never the Agent's own
- * configuration proposal or a write-tier MCP confirmation: those require the person's own host/Console decision.
+ * configuration proposal or a write-tier MCP confirmation: those require the person's own host/Console decision. The one
+ * exception is the Agent API's owner door with a management-preset key (`ownerDoor`): there the person is the app's user.
+ * Remote MCP `approve_task` never passes it.
  */
 export async function decideTaskApproval(
   service: PersonalToolsService, userId: string, taskId: string, approvalId: string, expectedRevision: number, decision: "approve" | "reject",
+  options: { ownerDoor?: boolean } = {},
 ): Promise<PersonalTaskView> {
   const task = await service.task(userId, taskId);
   const hostOnly = [...(task.selfApprovals ?? []), ...(task.mcpApprovals ?? [])].some(item => item.approvalId === approvalId);
-  if (hostOnly) {
+  if (hostOnly && options.ownerDoor !== true) {
     throw new McpToolError("confirmation_required", "This approval must be decided by the person in the host; an Agent cannot approve its own configuration or a write-tier MCP call.");
   }
   return await service.decideApproval(userId, taskId, approvalId, expectedRevision, decision);

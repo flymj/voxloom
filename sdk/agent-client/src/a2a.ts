@@ -265,6 +265,7 @@ export function createA2aBackend(options: A2aBackendOptions): AgentBackend {
     agents: async () => [await agentInfo()],
     async startRun(input: StartRunInput): Promise<RunView> {
       if (input.files !== undefined && input.files.length > 0) throw unsupported("Sending files");
+      if (input.management === true) throw unsupported("Management runs");
       await loadCard();
       const text = renderRunInput(input.input, input.context ?? []);
       const message = {

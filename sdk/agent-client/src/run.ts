@@ -51,6 +51,31 @@ export function supportsBundles(meta: Meta): boolean {
   return meta?.capabilities?.bundles === true || (meta?.api?.agent?.revision ?? 0) >= 3;
 }
 
+/** True when the server accepts `management` on run creation (API revision 4 or the `management` capability). */
+export function supportsManagement(meta: Meta): boolean {
+  return meta?.capabilities?.management === true || (meta?.api?.agent?.revision ?? 0) >= 4;
+}
+
+/** True when the server offers Changes (the `changes` capability). */
+export function supportsChanges(meta: Meta): boolean {
+  return meta?.capabilities?.changes === true;
+}
+
+/** True when a Change can carry owner-supplied fields (an API key) and the server lists the tools an app may call as Changes (the `changeFields` capability). */
+export function supportsChangeFields(meta: Meta): boolean {
+  return meta?.capabilities?.changeFields === true;
+}
+
+/** True when the server lists the owner's skill library (the `librarySkills` capability). */
+export function supportsLibrarySkills(meta: Meta): boolean {
+  return meta?.capabilities?.librarySkills === true;
+}
+
+/** True when a management-preset key may decide the Agent's own configuration proposals and held MCP calls on the owner door (the `hostApprovals` capability). */
+export function supportsHostApprovals(meta: Meta): boolean {
+  return meta?.capabilities?.hostApprovals === true;
+}
+
 export interface Conversation {
   id: string;
   /** Sends the next turn. The server runs one turn at a time: a send while the previous run is unfinished throws `conversation_busy`. */

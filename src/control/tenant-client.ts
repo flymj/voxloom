@@ -68,7 +68,7 @@ export function createTenantToolClient(options: TenantToolClientOptions): Intern
           target.username !== "" || target.password !== "" || target.pathname !== "/" || target.search !== "" || target.hash !== "") return unavailable();
       const response = await fetch(new URL(MCP_INBOUND_PATH, worker.origin), {
         method: "POST",
-        headers: { authorization: `Bearer ${worker.token}`, "x-voxloom-mcp-principal": principal.userId, "content-type": "application/json", accept: "application/json" },
+        headers: { authorization: `Bearer ${worker.token}`, "x-voxloom-mcp-principal": principal.userId, ...(principal.ownerConfirmed === true ? { "x-voxloom-owner-confirmed": "1" } : {}), "content-type": "application/json", accept: "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
         signal: abort.signal, redirect: "manual",
       });

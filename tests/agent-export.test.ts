@@ -327,10 +327,13 @@ test("control tools: owner export/list/withdraw and operator list/import/reject 
   const imported = payload(await executeControlTool("import_agent_export", { exportId: id, modelId: "fixture:model" }, { ...ctx(operator), ownerConfirmed: true }));
   expect(imported.agent.modelId).toBe("fixture:model");
   expect(imported.mcp.find((item: any) => item.serverId === "gitlab").credentialState).toBe("credential_missing");
-  const rejected = payload(await executeControlTool("reject_agent_export", { exportId: withKb.export.exportId, reason: "no" }, ctx(operator)));
+  // D3: rejecting an export cannot be put back, so from a chat door it first answers with the owner's proposal (it was applied directly before).
+  expect(await executeControlTool("reject_agent_export", { exportId: withKb.export.exportId, reason: "no" }, ctx(operator))).toMatchObject({ isError: true, payload: { code: "confirmation_required", details: { proposal: { tool: "reject_agent_export" } } } });
+  const rejected = payload(await executeControlTool("reject_agent_export", { exportId: withKb.export.exportId, reason: "no" }, { ...ctx(operator), ownerConfirmed: true }));
   expect(rejected.export.state).toBe("rejected");
-  expect(payload(await executeControlTool("withdraw_agent_export", { exportId: id }, ctx(owner)))).toMatchObject({ code: "invalid_state" });
-  expect(await executeControlTool("withdraw_agent_export", { exportId: "00000000-0000-4000-8000-000000000000" }, ctx(owner))).toMatchObject({ isError: true, payload: { code: "not_found" } });
+  // withdraw is confirm tier from a chat door (D3); these two check the tool's own refusals once the owner has approved.
+  expect(payload(await executeControlTool("withdraw_agent_export", { exportId: id }, { ...ctx(owner), ownerConfirmed: true }))).toMatchObject({ code: "invalid_state" });
+  expect(await executeControlTool("withdraw_agent_export", { exportId: "00000000-0000-4000-8000-000000000000" }, { ...ctx(owner), ownerConfirmed: true })).toMatchObject({ isError: true, payload: { code: "not_found" } });
 });
 
 test("HTTP: owner API (session, origin, ownership) and operator API (preview models, import, reject)", async () => {
