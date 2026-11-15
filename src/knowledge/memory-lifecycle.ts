@@ -125,6 +125,20 @@ export interface MemoryEntry extends DynamicKnowledgeCandidate {
   useCount: number;
   lastUsedAt: number | null;
   statementDigest: string | null;
+  /** Verified support for an extracted fact (stored in `evidence_excerpt`, cleared with the statement); null when none was recorded. */
+  evidence: MemoryEvidence | null;
+}
+
+/** `user_message`: a verbatim quote of the user's own words; `outline`: the host-recorded way the task was done. */
+export interface MemoryEvidence { source: "user_message" | "outline"; quote: string }
+
+function parseEvidence(raw: string | undefined): MemoryEvidence | null {
+  if (raw === undefined || raw === "") return null;
+  try {
+    const value = JSON.parse(raw) as { source?: unknown; quote?: unknown };
+    if ((value.source === "user_message" || value.source === "outline") && typeof value.quote === "string") return { source: value.source, quote: value.quote };
+  } catch { /* legacy or foreign text: no evidence */ }
+  return null;
 }
 
 export interface SourceRef {
@@ -241,6 +255,8 @@ export interface CreateMemoryInput {
   validUntil?: number | null;
   confidence?: number | null;
   statementDigest?: string | null;
+  /** Verified support for an extracted fact; the quote goes through the same secret scan as the body. */
+  evidence?: MemoryEvidence | null;
   createdAt: number;
 }
 
@@ -309,7 +325,7 @@ export interface CandidateRow {
   content: string;
   content_digest: string;
   title_digest: string;
-  evidence_excerpt: string;
+  evidence_excerpt?: string;
   content_form: "summary" | "transcript";
   status: MemoryStatus;
   tier: MemoryTier | null;
@@ -417,6 +433,7 @@ export function entryFromRow(row: CandidateRow): MemoryEntry {
     useCount: row.use_count ?? 0,
     lastUsedAt: row.last_used_at ?? null,
     statementDigest: row.statement_digest ?? null,
+    evidence: parseEvidence(row.evidence_excerpt),
   };
 }
 
@@ -1017,7 +1034,7 @@ export class MemoryLifecycleService {
       const kind = input.kind ?? "solution";
       const scope = input.scope ?? "group";
       // P1-5: a credential never enters memory, whatever the origin. The audit names rules only, never text.
-      const secrets = secretRules(title, content);
+      const secrets = secretRules(title, input.evidence?.quote === undefined ? content : `${content}\n${input.evidence.quote}`);
       if (secrets.length > 0) {
         this.#audit("create", "rejected", { reason: "secret_detected", detail: { origin: input.origin, rules: secrets } });
         return { outcome: "suppressed", reason: "secret_detected" };
@@ -1103,8 +1120,8 @@ export class MemoryLifecycleService {
           title_digest,content_form,status,tier,use,scope,subject_actor_id,origin,proposer_actor_id,
           confirmed_by_actor_id,confirmed_via,created_by_agent_id,restored_from,source_refs_json,expires_at,revision,
           created_at,updated_at,activated_at,claimed_by,verified,norm_digest,
-          fact_type,subject,valid_from,valid_until,confidence,sensitive,statement_digest)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'group',NULL,?,?,?,?,?,?,?,?,1,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+          fact_type,subject,valid_from,valid_until,confidence,sensitive,statement_digest,evidence_excerpt)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'group',NULL,?,?,?,?,?,?,?,?,1,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
         .run(candidateId, this.#shortCode(this.#db), input.sourceRuntimeRunId, kind,
           JSON.stringify(refs.map(ref => ref.message_id)), title, content, rawDigest(content), memoryDigest(title),
           input.contentForm ?? "summary", status, activate?.tier ?? null,
@@ -1114,7 +1131,8 @@ export class MemoryLifecycleService {
           input.createdByAgentId ?? null, restoredFrom, JSON.stringify(refs), expiresAt,
           input.createdAt, input.createdAt, activate === undefined ? null : input.createdAt, claimedBy, verified, memoryDigest(content),
           input.factType ?? null, input.subject ?? null, input.factType === undefined ? null : input.createdAt, input.validUntil ?? null,
-          input.confidence ?? null, this.#sensitiveFlag(input.origin, title, content) ? 1 : 0, input.statementDigest ?? null);
+          input.confidence ?? null, this.#sensitiveFlag(input.origin, title, content) ? 1 : 0, input.statementDigest ?? null,
+          input.evidence === undefined || input.evidence === null ? "" : JSON.stringify(input.evidence));
       if (activate !== undefined) this.#insertTerms(candidateId, title, content);
       if (confirmer !== null) this.#freezeConfirmerRole(candidateId, confirmer);
       this.#audit("create", "applied", {
@@ -1393,7 +1411,7 @@ export class MemoryLifecycleService {
       // later Dream that reproduces it is dropped.
       this.#writeTombstone(row, "edited", actor);
       this.#db.query(`UPDATE dynamic_candidates SET title=?,content=?,content_digest=?,title_digest=?,content_form='summary',
-          norm_digest=?,sensitive=?,statement_digest=NULL,revision=revision+1,content_revised_at=?,updated_at=? WHERE candidate_id=?`)
+          norm_digest=?,sensitive=?,statement_digest=NULL,evidence_excerpt='',revision=revision+1,content_revised_at=?,updated_at=? WHERE candidate_id=?`)
         .run(nextTitle, nextContent, rawDigest(nextContent), memoryDigest(nextTitle), memoryDigest(nextContent), this.#sensitiveFlag(row.origin, nextTitle, nextContent) ? 1 : 0, now, now, candidateId);
       this.#insertTerms(candidateId, nextTitle, nextContent);
       this.#audit("edit", "applied", { candidateId, actor });

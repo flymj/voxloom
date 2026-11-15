@@ -176,8 +176,8 @@ test("the extractor lists the injected memories, parses corrects against that li
   const port: FactExtractorPort = { complete: async input => {
     seen.push({ system: input.system, user: input.user });
     return JSON.stringify({ facts: [
-      { type: "fact", statement: "用户的周报改在周一发给团队", corrects: [code, "ZZZZ"] },
-      { type: "preference", statement: "用户喜欢简洁的周报", corrects: ["NOPE"] },
+      { type: "fact", statement: "用户的周报改在周一发给团队", corrects: [code, "ZZZZ"], evidence: "周报现在是每周一发" },
+      { type: "preference", statement: "用户喜欢简洁的周报", corrects: ["NOPE"], evidence: "不对，周报现在" },
     ] });
   } };
   const facts = await extractFacts({ question: "不对，周报现在是每周一发", answer: "好的", port, modelId: null, ownerAccountId: "acc-1", injected });
