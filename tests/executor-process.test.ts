@@ -118,7 +118,7 @@ function fakePort() {
   return { port, log, state };
 }
 
-async function fixture(options: { script: Step[]; modelTokens?: string[]; deadUrlFirst?: boolean; accept?: () => string; env?: Record<string, string>; skipSpawn?: boolean; bySession?: SessionScripts; slow?: { hold: boolean }; delayStarted?: boolean; failPrimary?: boolean } = { script: [] }) {
+async function fixture(options: { script: Step[]; modelTokens?: string[]; deadUrlFirst?: boolean; accept?: () => string; env?: Record<string, string>; skipSpawn?: boolean; bySession?: SessionScripts; slow?: { hold: boolean }; delayStarted?: boolean; preloadSource?: string; failPrimary?: boolean } = { script: [] }) {
   const linkDir = tmp("exe-link-"); chmodSync(linkDir, 0o750);
   const root = tmp("exe-root-"); chmodSync(root, 0o700);
   const secretFile = join(tmp("exe-sec-"), "secret"); writeFileSync(secretFile, SECRET, { mode: 0o400 });
@@ -156,7 +156,9 @@ async function fixture(options: { script: Step[]; modelTokens?: string[]; deadUr
   const reachedStarted = join(root, "reached-started");
   const runtimeSettled = join(root, "runtime-settled");
   const preload = join(root, "delay-started.ts");
-  if (options.delayStarted) writeFileSync(preload, `
+  const withPreload = options.delayStarted === true || options.preloadSource !== undefined;
+  if (withPreload) writeFileSync(preload, `${options.preloadSource ?? ""}
+${options.delayStarted ? `
 import { RuntimeHost } from ${JSON.stringify(join(REPO, "src/runtime/runtime-host.ts"))};
 import { existsSync, writeFileSync } from "node:fs";
 const original = RuntimeHost.prototype.run;
@@ -170,9 +172,9 @@ RuntimeHost.prototype.run = async function(input, options = {}) {
     } });
   } finally { writeFileSync(${JSON.stringify(runtimeSettled)}, "settled"); }
 };
-`);
+` : ""}`);
   const spawn = async () => {
-    const child = Bun.spawn([process.execPath, ...(options.delayStarted ? ["--preload", preload] : []), join(REPO, "src/main.ts"), ...args], { cwd: REPO, env, stdout: "pipe", stderr: "pipe" });
+    const child = Bun.spawn([process.execPath, ...(withPreload ? ["--preload", preload] : []), join(REPO, "src/main.ts"), ...args], { cwd: REPO, env, stdout: "pipe", stderr: "pipe" });
     proc = child;
     cleanup.push(() => { child.kill("SIGKILL"); });
     void (async () => { for await (const c of child.stderr as ReadableStream<Uint8Array>) stderr.text += new TextDecoder().decode(c); })();
@@ -864,5 +866,81 @@ describe("agent-executor park release and continuation", () => {
     await expect(f.server.dispatchRun({ input: f.input({ allowQuestionReply: true }), personal: f.personal(), session: { key: "f".repeat(40) },
       continuation: { baseCorrelationId: "never-ran" } })).rejects.toThrow("executor_run_failed");
     expect(f.llm.log.requests).toBe(before);
+  }, 240_000);
+});
+
+describe("agent-executor parked runs after release (C1.2)", () => {
+  const KEY = "a".repeat(40);
+  const ASK = [{ tool: "ask" as const, args: { prompt: "Which project?", choices: [{ label: "Project X" }] } }, { tool: "personal" as const, args: READ }];
+  const reply = (input: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
+    ({ ...input, correlationId: `${String(input.correlationId)}:reply:1`, message: "Project X", allowQuestionReply: true, ...extra });
+
+  test("a continuation may reuse the reference of the round that parked; a keyless task keeps its session scope only with it", async () => {
+    const f = await fixture({ script: ASK });
+    const input = f.input();
+    const first = await f.server.dispatchRun({ input, personal: f.personal() });
+    expect((await finalOf(f, first.runRef)).waitingStatus).toBe("waiting_user");
+    // Reusing a reference that is still live is refused before anything is sent.
+    await expect(f.server.dispatchRun({ input: reply(input), personal: f.personal(), continuation: { baseCorrelationId: String(input.correlationId), runRef: first.runRef } })).rejects.toThrow("executor_call_failed");
+    await f.server.releaseParkedRun(first.runRef);
+    // The same reference reaches the same scope and the same private model id: the same Runtime run takes the answer.
+    const second = await f.server.dispatchRun({ input: reply(input), personal: f.personal(), continuation: { baseCorrelationId: String(input.correlationId), instructionRevision: 1, runRef: first.runRef } });
+    expect(second.runRef).toBe(first.runRef);
+    expect(second.runtimeRunId).toBe(first.runtimeRunId);
+    const final = await finalOf(f, second.runRef);
+    expect(final.status, JSON.stringify(final)).toBe("completed");
+  }, 240_000);
+
+  test("a keyless continuation under a fresh reference finds no pending question: it fails before any model request", async () => {
+    const f = await fixture({ script: ASK });
+    const input = f.input();
+    const first = await f.server.dispatchRun({ input, personal: f.personal() });
+    expect((await finalOf(f, first.runRef)).waitingStatus).toBe("waiting_user");
+    await f.server.releaseParkedRun(first.runRef);
+    // A fresh reference lands on another keyless session scope (`executor:<runRef>`): the Runtime has no pending question there.
+    const before = f.llm.log.requests;
+    await expect(f.server.dispatchRun({ input: reply(input), personal: f.personal(), continuation: { baseCorrelationId: String(input.correlationId) } })).rejects.toThrow("executor_run_failed");
+    expect(f.llm.log.requests).toBe(before);
+  }, 240_000);
+
+  test("cancelParkedRun cancels a released run by its Runtime run id, only for ids this executor released; its session is held until then", async () => {
+    const f = await fixture({ script: ASK });
+    const input = f.input();
+    const first = await f.server.dispatchRun({ input, personal: f.personal(), session: { key: KEY } });
+    expect((await finalOf(f, first.runRef)).waitingStatus).toBe("waiting_user");
+    // Not released yet: this executor did not release it, so the by-id door stays shut (a live run is cancelled through its reference).
+    await expect(f.server.cancelParkedRun("runtime-run-that-was-never-released")).rejects.toThrow("executor_run_unknown");
+    await f.server.releaseParkedRun(first.runRef);
+    // A released park keeps its private session busy for every dispatch that is not its own continuation.
+    await expect(f.server.dispatchRun({ input: f.input(), personal: f.personal(), session: { key: KEY } })).rejects.toThrow("executor_run_failed");
+    await f.server.cancelParkedRun(first.runtimeRunId);
+    // The id is forgotten after the cancel, the session is free again, and the cancelled run takes no continuation.
+    await expect(f.server.cancelParkedRun(first.runtimeRunId)).rejects.toThrow("executor_run_unknown");
+    await expect(f.server.dispatchRun({ input: reply(input), personal: f.personal(), session: { key: KEY }, continuation: { baseCorrelationId: String(input.correlationId) } })).rejects.toThrow("executor_run_failed");
+    const next = await f.server.dispatchRun({ input: f.input({ message: "unrelated" }), personal: f.personal(), session: { key: KEY } });
+    expect(next.runtimeRunId).not.toBe(first.runtimeRunId);
+  }, 240_000);
+
+  test("releasing a parked run does not forget its loop run control; cancelling it afterwards does", async () => {
+    const log = "forget-log";
+    const f = await fixture({ script: ASK, preloadSource: `
+import { appendFileSync } from "node:fs";
+import { inProcess } from ${JSON.stringify(join(REPO, "node_modules/@aerie/agent-core/src/index.ts"))};
+const original = inProcess.HostRunControl.prototype.forget;
+inProcess.HostRunControl.prototype.forget = function(key) { appendFileSync(process.env.FORGET_LOG, key + "\\n"); return original.call(this, key); };
+`, env: { FORGET_LOG: "" } });
+    // The env is fixed at spawn; the fixture root is only known now, so restart the executor with the log path in place.
+    (f.env as Record<string, string>).FORGET_LOG = join(f.root, log);
+    await f.restart();
+    const input = f.input();
+    const first = await f.server.dispatchRun({ input, personal: f.personal(), session: { key: KEY } });
+    expect((await finalOf(f, first.runRef)).waitingStatus).toBe("waiting_user");
+    await f.server.releaseParkedRun(first.runRef);
+    await tick(300);
+    const forgotten = () => existsSync(join(f.root, log)) ? readFileSync(join(f.root, log), "utf8").split("\n").filter(Boolean) : [];
+    expect(forgotten()).toEqual([]);
+    // Cancelling the parked run is what ends it: only then does its run control go.
+    await f.server.cancelParkedRun(first.runtimeRunId);
+    await until(() => forgotten().includes(`voxloom:${String(input.correlationId)}`), 10_000);
   }, 240_000);
 });

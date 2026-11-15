@@ -109,7 +109,7 @@ function fakeUpstream(scripts: Record<string, Step[]>) {
   return { url: `http://127.0.0.1:${server.port}`, log };
 }
 
-async function fixture(options: { scripts?: Record<string, Step[]>; maxTaskRuntimeSeconds?: number | null; connect?: PersonalProvider[]; spawn?: boolean; mode?: "local" | "isolated"; boundary?: PersonalBoundaryVerifier; knowloomKbs?: string[]; mcpServers?: string[]; mcpHost?: import("../src/mcp/mount-host.ts").McpMountHost; mcpTtlMs?: number; realKnowledge?: boolean; knowledgeCloseFails?: boolean; machines?: (userId: string) => MachineExecutionPort; invokeAgentSkills?: InvokeAgentSkills; mutateDispatch?: (input: Record<string, unknown>) => Record<string, unknown>; nativeCliOwner?: string | null | (() => string | null); nativeCliMultiUser?: boolean; userId?: string; actionIds?: string[]; dwsHost?: boolean; dedicated?: () => boolean } = {}) {
+async function fixture(options: { scripts?: Record<string, Step[]>; maxTaskRuntimeSeconds?: number | null; connect?: PersonalProvider[]; spawn?: boolean; mode?: "local" | "isolated"; boundary?: PersonalBoundaryVerifier; knowloomKbs?: string[]; mcpServers?: string[]; mcpHost?: import("../src/mcp/mount-host.ts").McpMountHost; mcpTtlMs?: number; realKnowledge?: boolean; knowledgeCloseFails?: boolean; machines?: (userId: string) => MachineExecutionPort; invokeAgentSkills?: InvokeAgentSkills; mutateDispatch?: (input: Record<string, unknown>) => Record<string, unknown>; nativeCliOwner?: string | null | (() => string | null); nativeCliMultiUser?: boolean; userId?: string; actionIds?: string[]; dwsHost?: boolean; dedicated?: () => boolean; park?: boolean } = {}) {
   hostStarts = spyOn(RuntimeHost, "start"); // the parent process must never start a Runtime for a personal task
   const root = tmp("personal-exec-");
   const paths = resolvePaths(root);
@@ -148,7 +148,7 @@ async function fixture(options: { scripts?: Record<string, Step[]>; maxTaskRunti
     async *execute(input) { driverCalls.push({ userId: input.userId, action: input.action }); yield { kind: "completed", payload: { ok: true } }; },
   };
   let server: ExecutorLinkServer | null = null;
-  const calls = { dispatch: [] as Array<Record<string, unknown>>, dispatchArgs: [] as Array<Record<string, unknown>>, resume: 0, resumeDeadlines: [] as Array<number | null | undefined>, cancel: 0, runRefs: [] as string[] };
+  const calls = { dispatch: [] as Array<Record<string, unknown>>, dispatchArgs: [] as Array<Record<string, unknown>>, resume: 0, resumeDeadlines: [] as Array<number | null | undefined>, cancel: 0, runRefs: [] as string[], release: [] as string[], cancelParked: [] as string[] };
   // Observation only: forwards to the real link server.
   const observed: PersonalExecutorLink = {
     isLive: () => server?.isLive() === true,
@@ -165,6 +165,12 @@ async function fixture(options: { scripts?: Record<string, Step[]>; maxTaskRunti
     cancelRun: (ref) => { calls.cancel += 1; return server!.cancelRun(ref); },
     awaitRun: (ref) => server!.awaitRun(ref),
     releaseRun: (ref) => server!.releaseRun(ref),
+    // C1.2: only a fixture that asks for it advertises park support; every other scenario keeps exercising the legacy shape.
+    ...(options.park !== true ? {} : {
+      parkSupport: () => server!.parkSupport(),
+      releaseParkedRun: (ref: string) => { calls.release.push(ref); return server!.releaseParkedRun(ref); },
+      cancelParkedRun: (runtimeRunId: string) => { calls.cancelParked.push(runtimeRunId); return server!.cancelParkedRun(runtimeRunId); },
+    }),
   };
   const service = new PersonalToolsService({
     platformRoot: root, isUserEnabled: () => true,
@@ -210,6 +216,7 @@ async function fixture(options: { scripts?: Record<string, Step[]>; maxTaskRunti
     while (!server!.isLive()) { if (Date.now() > end) throw new Error("executor did not connect: " + stderr.text.slice(0, 300)); await Bun.sleep(25); }
   };
   if (options.spawn !== false) await spawnExecutor();
+  if (options.park === true && options.spawn !== false) { const end = Date.now() + 30_000; while (server!.parkSupport() !== true) { if (Date.now() > end) throw new Error("park support was not reported"); await Bun.sleep(25); } }
 
   const side = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => side.close());
   const connect = (provider: PersonalProvider) => {
@@ -496,6 +503,36 @@ describe("personal tasks over the executor link (real executor child)", () => {
     expect(f.kbCalls).toContain("search");
   }, 120_000);
 
+  test("with park support the knowledge scope survives the park: the continuation reuses the same grant and still retrieves evidence", async () => {
+    const f = await fixture({ park: true, realKnowledge: true, knowloomKbs: ["manual"], scripts: { "MARK-KB-PARK": [
+      ASK, { tool: "knowledge", operation: "search", args: { kb: "manual", question: "frost" } },
+    ] } });
+    const task = await f.service.createTask(f.userId, f.input("MARK-KB-PARK"));
+    const waiting = await f.until(task.request.requestId, waitingInput);
+    expect(f.kbCalls).not.toContain("search");
+    await f.service.replyTask(f.userId, task.request.requestId, (await f.service.task(f.userId, task.request.requestId)).request.revision, "The frost project");
+    const done = await f.until(task.request.requestId, v => ["completed", "failed"].includes(v.status));
+    expect(done.status).toBe("completed");
+    expect(done.result?.text).toContain("[Design source]");
+    expect(f.calls.dispatch).toHaveLength(2); expect(f.calls.resume).toBe(0);
+    expect((f.calls.dispatchArgs[1]!.knowledge as { token: string }).token).toBe((f.calls.dispatchArgs[0]!.knowledge as { token: string }).token);
+    expect(f.kbCalls).toContain("search");
+    expect(waiting.status).toBe("waiting_for_input");
+  }, 120_000);
+
+  test("with park support, cancelling a parked task cancels the released Runtime run by id and frees its session", async () => {
+    const f = await fixture({ scripts: { "MARK-CANCEL-PARK": [ASK, SEARCH] }, park: true });
+    const created = await f.service.createTask(A, f.input("MARK-CANCEL-PARK"));
+    const id = created.request.requestId;
+    await f.until(id, waitingInput);
+    await f.service.cancelTask(A, id);
+    await f.until(id, (v) => v.status === "cancelled");
+    expect(f.calls.cancelParked).toHaveLength(1);
+    expect(f.calls.cancel).toBe(0);
+    expect(f.side.runtimeSlotPhase(A, id)).toBe("closed");
+    expect(f.driverCalls).toHaveLength(0);
+  }, 180_000);
+
   test("channel tasks automatically renew KB access; removing a binding prevents reuse of an expired task credential", async () => {
     const f = await fixture({ realKnowledge: true, knowloomKbs: ["manual"], scripts: { "MARK-KB-CHANNEL": [
       { tool: "knowledge", operation: "search", args: { kb: "manual", question: "frost" } },
@@ -781,6 +818,35 @@ describe("personal tasks over the executor link (real executor child)", () => {
     expect(f.calls.resumeDeadlines).toEqual([null]);
     expect(slotCount(f.root, id)).toBe(1);
     expect(f.driverCalls).toHaveLength(1);
+    expect(f.side.runtimeSlotPhase(A, id)).toBe("closed");
+    noInProcessRuntime();
+  }, 180_000);
+
+  test("with park support the question closes the round and the reply continues the SAME run (two dispatches, one release, slot generations 1 and 2)", async () => {
+    const f = await fixture({ scripts: { "MARK-6P": [ASK, SEARCH] }, park: true });
+    const created = await f.service.createTask(A, f.input("MARK-6P"));
+    const id = created.request.requestId;
+    const waiting = await f.until(id, waitingInput);
+    expect(waiting.question).toContain("Which project?");
+    expect(f.side.runtimeSlotPhase(A, id)).toBe("closed");
+    expect(f.calls.release).toEqual(f.calls.runRefs);
+    expect(f.driverCalls).toHaveLength(0);
+    const claims = () => { const db = new Database(join(f.root, "control/personal-tools.sqlite"), { readonly: true }); try { return db.query("SELECT generation,phase FROM personal_runtime_claims WHERE request_id=? ORDER BY generation").all(id); } finally { db.close(); } };
+    expect(claims()).toEqual([{ generation: 1, phase: "closed" }]);
+    await f.service.replyTask(A, id, (await f.service.task(A, id)).request.revision, "Project Orion");
+    const done = await f.until(id, (v) => v.status === "completed");
+    expect(done.question).toBeNull();
+    expect(f.calls.dispatch).toHaveLength(2);
+    expect(f.calls.resume).toBe(0);
+    expect(f.calls.runRefs[1]).toBe(f.calls.runRefs[0]);
+    const base = String((f.calls.dispatch[0] as { correlationId: string }).correlationId);
+    expect(f.calls.dispatchArgs[0]!.continuation).toBeUndefined();
+    expect(f.calls.dispatchArgs[1]!.continuation).toMatchObject({ baseCorrelationId: base, runRef: f.calls.runRefs[0] });
+    expect(f.calls.cancel).toBe(0);
+    expect(f.calls.cancelParked).toEqual([]);
+    expect(f.driverCalls).toHaveLength(1);
+    for (let i = 0; i < 400 && !claims().every(c => (c as { phase: string }).phase === "closed"); i += 1) await Bun.sleep(25);
+    expect(claims()).toEqual([{ generation: 1, phase: "closed" }, { generation: 2, phase: "closed" }]);
     expect(f.side.runtimeSlotPhase(A, id)).toBe("closed");
     noInProcessRuntime();
   }, 180_000);

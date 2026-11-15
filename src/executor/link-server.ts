@@ -69,7 +69,7 @@ import { readSkillPackagePage, skillFetchParamsSchema, skillFetchResultSchema, s
 import { joinedArgvBytes, NATIVE_CLI_MAX_ARG_BYTES, NATIVE_CLI_MAX_ARGV_COUNT, NATIVE_CLI_MAX_JOINED_ARGV_BYTES, NATIVE_CLI_MAX_OUTPUT_BYTES, NATIVE_CLI_NAMES, NATIVE_CLI_STATUSES, nativeCliArgTooLong } from "./native-cli-contract.ts";
 
 export const EXECUTOR_METHODS = Object.freeze({
-  dispatch: "run.dispatch", resume: "run.resume", release: "run.release", parkSupport: "run.parkSupport", status: "run.status", cancel: "run.cancel", await: "run.await",
+  dispatch: "run.dispatch", resume: "run.resume", release: "run.release", cancelParked: "run.cancelParked", classifyParked: "run.classifyParked", parkSupport: "run.parkSupport", status: "run.status", cancel: "run.cancel", await: "run.await",
   eventSupport: "run.eventSupport", pluginSupport: "plugins.support", pluginPrepare: "plugins.prepare",
   seedWorkspace: "workspace.seed",
   followupSupport: "run.followupSupport", steer: "run.steer", classifyFollowup: "run.classifyFollowup", recoverFollowup: "run.recoverFollowup",
@@ -203,6 +203,8 @@ export const linkSchemas = {
   }).strict(),
   workspaceSeedResult: z.object({ workspaceId: z.string().min(1).max(128).nullable(), copied: z.array(z.string().min(1).max(512)).max(16) }).strict(),
   resumeParams: z.object({ runRef, input: jsonObject }).strict(),
+  /** Cancel a Runtime run this executor released at its park, by Runtime run id (no run record exists any more). */
+  cancelParkedParams: z.object({ runtimeRunId: id256 }).strict(),
   parkSupport: z.object({ supported: z.literal(true) }).strict(),
   followupSupport: z.object({ supported: z.boolean() }).strict(),
   followupParams: z.object({ runRef, followup: conversationFollowupSchema }).strict(),
@@ -528,8 +530,13 @@ export interface ExecutorLinkServer {
     loop?: LoopExecutionPort;
     /** Host-only task_connector port bound to the tracked task. Never serialized to the executor. */
     taskConnector?: TaskConnectorToolPort;
-    /** Continue a run released at its park (see {@link ExecutorLinkServer.releaseParkedRun}); needs {@link ExecutorLinkServer.parkSupport}. */
-    continuation?: { baseCorrelationId: string; instructionRevision?: number };
+    /**
+     * Continue a run released at its park (see {@link ExecutorLinkServer.releaseParkedRun}); needs {@link ExecutorLinkServer.parkSupport}.
+     * `runRef` (parent side only, never sent: the wire carries it as the dispatch's own runRef) asks for exactly the reference of the
+     * round that parked, so every identity the executor derived from it (private model id, keyless session scope) stays the same.
+     * Refused when that reference is live in the session or belonged to a run its session lost.
+     */
+    continuation?: { baseCorrelationId: string; instructionRevision?: number; runRef?: string };
     /**
      * Run inside this durable private session (same Runtime session and working directory across runs and executor
      * restarts). Personal runs only. Omitted on the wire when absent, so an executor from before this field still
@@ -586,6 +593,14 @@ export interface ExecutorLinkServer {
    * the parent has no entry for the ref (a repeat call), so repeating is safe. Other failures leave the parent entry untouched.
    */
   releaseParkedRun(runRef: string): Promise<void>;
+  /**
+   * Cancel, by Runtime run id, a run this executor released at its park (there is no run record to cancel through any more).
+   * The executor only accepts ids it released itself for this parent: `executor_run_unknown` for any other id, including after an
+   * executor restart (nothing then proves the run is the caller's). Also releases the run's knowledge scope and MCP mount.
+   */
+  cancelParkedRun(runtimeRunId: string): Promise<void>;
+  /** Classify a follow-up against a run this executor released at its park, by Runtime run id (the paused-run classification, without a record). */
+  classifyParkedFollowup(runtimeRunId: string, followup: ConversationFollowup): Promise<FollowupReceipt>;
   /** "executor_disconnected" when the run died with its session (bounded memory); else null. */
   failureOf(runRef: string): "executor_disconnected" | null;
   stop(): void;
@@ -1284,6 +1299,23 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
     return checkedFollowupReceipt(receipt, followup.id);
   }
 
+  async function parkedClassifyCall(runtimeRunId: string, value: ConversationFollowup): Promise<FollowupReceipt> {
+    const session = liveSession();
+    const params = linkSchemas.followupRecoveryParams.parse({ runtimeRunId, followup: value });
+    if (!await followupSupported(session)) return { status: "unsupported", followupId: params.followup.id };
+    try {
+      const raw = await session.channel!.call(EXECUTOR_METHODS.classifyParked, params, { result: linkSchemas.followupReceipt, deadlineAt: Date.now() + 60_000 });
+      assertFollowupSession(session);
+      const receipt = checkedFollowupReceipt(linkSchemas.followupReceipt.parse(raw), params.followup.id);
+      if (receipt.status === "accepted" && !receipt.route) throw new ExecutorLinkError("executor_call_failed");
+      return receipt;
+    } catch (error) {
+      assertFollowupSession(session);
+      if (error instanceof LinkError && error.code === "link_method_unknown") return { status: "unsupported", followupId: params.followup.id };
+      throw mapError(session, error);
+    }
+  }
+
   async function retainedFollowupCall(runtimeRunId: string, value: ConversationFollowup, classify: boolean): Promise<FollowupReceipt> {
     const session = liveSession();
     const params = linkSchemas.followupRecoveryParams.parse({ runtimeRunId, followup: value });
@@ -1350,7 +1382,11 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
       }
       if (workspace !== undefined && (personal === null || !executorWorkspaceScopeSchema.safeParse(workspace).success)) throw new ExecutorLinkError("executor_call_failed");
       const session = liveSession();
-      const ref = randomBytes(24).toString("base64url");
+      // A continuation may ask for the reference of the round that parked; any other dispatch mints a fresh one.
+      const reuse = continuation?.runRef;
+      if (reuse !== undefined && (!runRef.safeParse(reuse).success || session.runs.has(reuse) || tombstones.has(reuse))) throw new ExecutorLinkError("executor_call_failed");
+      const ref = reuse ?? randomBytes(24).toString("base64url");
+      const wireContinuation = continuation === undefined ? undefined : { baseCorrelationId: continuation.baseCorrelationId, ...(continuation.instructionRevision === undefined ? {} : { instructionRevision: continuation.instructionRevision }) };
       let grantId: string | null = null;
       let backupGrantId: string | null = null;
       if (privateModel !== undefined && privateModel !== null) {
@@ -1396,7 +1432,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
           ...(artifacts === undefined ? {} : { artifacts: true }),
           ...(skills === undefined ? {} : { skills: true }),
           ...(loop === undefined ? {} : { loop: true }),
-          ...(continuation === undefined ? {} : { continuation }),
+          ...(wireContinuation === undefined ? {} : { continuation: wireContinuation }),
           ...(taskConnector === undefined ? {} : { taskConnector: true }),
           personal: personal === null ? null : { policyInput: personal.policyInput, deadlineAt: personal.deadlineAt },
           ...(privateSession === undefined || privateSession === null ? {} : { session: { key: privateSession.key } }),
@@ -1464,6 +1500,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
     classifyFollowup: (ref, followup) => followupCall(ref, followup, true),
     recoverFollowup: (runtimeRunId, followup) => retainedFollowupCall(runtimeRunId, followup, false),
     classifyRetainedFollowup: (runtimeRunId, followup) => retainedFollowupCall(runtimeRunId, followup, true),
+    classifyParkedFollowup: (runtimeRunId, followup) => parkedClassifyCall(runtimeRunId, followup),
     async runStatus(ref) {
       const { session } = ownRun(ref);
       return await rpc(session, "run.status", { runRef: ref }, linkSchemas.status);
@@ -1487,6 +1524,10 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
         if (!(error instanceof ExecutorLinkError && error.code === "executor_run_unknown")) throw error;
       }
       dropParentRun(ref);
+    },
+    async cancelParkedRun(runtimeRunId) {
+      const session = liveSession();
+      await rpc(session, EXECUTOR_METHODS.cancelParked, { runtimeRunId }, linkSchemas.empty);
     },
     releaseRun: dropParentRun,
     failureOf: (ref) => tombstones.get(ref) ?? null,
