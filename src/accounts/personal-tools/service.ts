@@ -196,7 +196,7 @@ export interface PersonalRuntimePort {
 }
 /** The parent end of the executor link, as far as the service needs it. */
 export type PersonalExecutorLink = Pick<ExecutorLinkServer,
-  "isLive" | "dispatchRun" | "resumeRun" | "runStatus" | "cancelRun" | "awaitRun" | "releaseRun"> & Partial<Pick<ExecutorLinkServer, "eventSupport" | "pluginSupport" | "probePluginSupport" | "seedWorkspace" | "steerRun" | "classifyFollowup" | "classifyRetainedFollowup" | "recoverFollowup">>;
+  "isLive" | "dispatchRun" | "resumeRun" | "runStatus" | "cancelRun" | "awaitRun" | "releaseRun"> & Partial<Pick<ExecutorLinkServer, "eventSupport" | "parkSupport" | "releaseParkedRun" | "pluginSupport" | "probePluginSupport" | "seedWorkspace" | "steerRun" | "classifyFollowup" | "classifyRetainedFollowup" | "recoverFollowup">>;
 /**
  * E6 seam. Resolves true only when the stored boundary verification report for THIS installation passed.
  * The default is false: until E6 supplies a verifier no installation is reported ready.

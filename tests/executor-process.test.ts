@@ -807,3 +807,62 @@ test("a delayed Runtime start retains its workspace lease after dispatch timeout
   const next = await dispatch("AFTER-SETTLEMENT");
   expect((await finalOf(f, next.runRef)).status).toBe("completed");
 }, 90_000);
+
+describe("agent-executor park release and continuation", () => {
+  const KEY = "d".repeat(40);
+  const ASK = [{ tool: "ask" as const, args: { prompt: "Which project?", choices: [{ label: "Project X" }] } }, { tool: "personal" as const, args: READ }];
+  const reply = (input: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
+    ({ ...input, correlationId: `${String(input.correlationId)}:reply:1`, message: "Project X", allowQuestionReply: true, ...extra });
+
+  test("release drops the parked record without cancelling the Runtime run; a continuation dispatch registers the base id and finishes the same run", async () => {
+    const f = await fixture({ script: ASK });
+    const input = f.input();
+    const first = await f.server.dispatchRun({ input, personal: f.personal(), session: { key: KEY } });
+    expect((await finalOf(f, first.runRef)).waitingStatus).toBe("waiting_user");
+    // While parked, a second dispatch on the key is refused.
+    await expect(f.server.dispatchRun({ input: f.input(), personal: f.personal(), session: { key: KEY } })).rejects.toThrow("executor_run_failed");
+    await f.server.releaseParkedRun(first.runRef);
+    // The parent forgot the run, and so did the executor (a repeat is a no-op).
+    await expect(f.server.runStatus(first.runRef)).rejects.toThrow("executor_run_unknown");
+    await f.server.releaseParkedRun(first.runRef);
+    // Not cancelled: the same Runtime run takes the reply in a new execution round.
+    const steps: TraceWireStep[] = [];
+    const second = await f.server.dispatchRun({
+      input: reply(input), personal: f.personal(), session: { key: KEY },
+      continuation: { baseCorrelationId: String(input.correlationId), instructionRevision: 1 }, trace: s => steps.push(...s),
+    });
+    expect(second.runtimeRunId).toBe(first.runtimeRunId);
+    const final = await finalOf(f, second.runRef);
+    expect(final.status, JSON.stringify(final)).toBe("completed");
+    // The personal-tools hook resolved under the base client request id: the personal action reached the parent.
+    expect(f.fp.log.filter(entry => entry.op === "execute")).toHaveLength(1);
+    expect(f.fp.log.every(entry => entry.args.runtimeRunId === first.runtimeRunId)).toBe(true);
+    expect(steps.some(s => s.kind === "personal.hook.ready")).toBe(true);
+  }, 240_000);
+
+  test("release is refused for a running run and for a finished run, and keeps the run usable", async () => {
+    const slow = { hold: true };
+    const f = await fixture({ script: [], slow, bySession: { "MARK-SLOW": [] } });
+    const first = await f.server.dispatchRun({ input: f.input({ message: "MARK-SLOW" }), personal: f.personal(), session: { key: KEY } });
+    await expect(f.server.releaseParkedRun(first.runRef)).rejects.toThrow("executor_run_not_parked");
+    slow.hold = false;
+    expect((await finalOf(f, first.runRef)).status).toBe("completed");
+    await expect(f.server.releaseParkedRun(first.runRef)).rejects.toThrow("executor_run_not_parked");
+  }, 240_000);
+
+  test("a continuation is refused while another record holds its base id, and one with no pending question never starts a new run", async () => {
+    const f = await fixture({ script: ASK });
+    const input = f.input();
+    const parked = await f.server.dispatchRun({ input, personal: f.personal(), session: { key: KEY } });
+    expect((await finalOf(f, parked.runRef)).waitingStatus).toBe("waiting_user");
+    const other = "e".repeat(40);
+    await expect(f.server.dispatchRun({ input: reply(input), personal: f.personal(), session: { key: other },
+      continuation: { baseCorrelationId: String(input.correlationId) } })).rejects.toThrow("executor_run_failed");
+    expect(await f.server.runStatus(parked.runRef)).toEqual({ status: "waiting_user" });
+    // Unknown base on a session that does not exist: fails before any model request.
+    const before = f.llm.log.requests;
+    await expect(f.server.dispatchRun({ input: f.input({ allowQuestionReply: true }), personal: f.personal(), session: { key: "f".repeat(40) },
+      continuation: { baseCorrelationId: "never-ran" } })).rejects.toThrow("executor_run_failed");
+    expect(f.llm.log.requests).toBe(before);
+  }, 240_000);
+});
