@@ -11,6 +11,7 @@ import { historyArgv } from './digital-twin/history-parser.ts';
 import {TWIN_CATCHUP_SCHEMA, type TwinCatchupWindow} from "./digital-twin/catchup-store.ts";
 import { LoopStore } from "../../loops/store.ts";
 import { TaskParkStore } from "./park-store.ts";
+import { ChangeStore } from "./change-store.ts";
 import { TWIN_SCHEMA, TWIN_TRANSPORT_SCHEMA, TWIN_DELIVERY_SCHEMA, TWIN_NOTICE_SCHEMA, TwinStore } from "./digital-twin/store.ts";
 import { DWS_CONTRACT_PROBES } from "./digital-twin/contract-probes.ts";
 import type { TwinSendInput } from "./digital-twin/dws-port.ts";
@@ -824,6 +825,7 @@ export class PersonalControlStore {
   #schedules: PersonalScheduleStore | null = null;
   #loops: LoopStore | null = null;
   #parks: TaskParkStore | null = null;
+  #changes: ChangeStore | null = null;
   #plugins: PluginRegistryStore | null = null;
   #collaboration: PersonalCollaborationStore | null = null;
   #a2aInbound: A2aInboundStore | null = null;
@@ -1121,6 +1123,13 @@ export class PersonalControlStore {
     return guarded(() => {
       if (this.#closed || this.#readOnly) fail("UNAVAILABLE");
       return this.#parks ??= new TaskParkStore(this.#db);
+    });
+  }
+  /** Durable records of the owner's Changes (pending and recently ended); same database, additive table. */
+  changes(): ChangeStore {
+    return guarded(() => {
+      if (this.#closed || this.#readOnly) fail("UNAVAILABLE");
+      return this.#changes ??= new ChangeStore(this.#db);
     });
   }
   /**

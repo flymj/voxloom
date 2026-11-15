@@ -845,8 +845,8 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #updateAgent: PersonalToolsServiceOptions["updateAgent"];
   readonly #restoreAgent: PersonalToolsServiceOptions["restoreAgent"];
   readonly #invokeAgentSkills: PersonalToolsServiceOptions["invokeAgentSkills"];
-  /** Owner approvals of capability-widening self changes (config / skills). In memory, like a held DWS approval. */
-  readonly #selfApprovals = new SelfApprovals();
+  /** The owner's Changes (self-change approvals and receipts): in memory, written through to the control database, loaded at start. */
+  readonly #selfApprovals: SelfApprovals;
   readonly #mcpApprovals: McpApprovals;
   /** Held write-tier MCP calls ask the user here; the answer comes from the approvals route or the DingTalk reply. */
   readonly #mcpConfirmation: McpConfirmationPort = { request: input => this.#confirmMcpTool(input) };
@@ -929,6 +929,11 @@ export class PersonalToolsService implements PersonalHttpService {
     const accountEnabled = (id: string) => options.isUserEnabled(id) || this.#mcpEntries.isGuest(id);
     this.#isUserEnabled = accountEnabled;
     this.#store = PersonalControlStore.open(options.platformRoot, { isUserEnabled: accountEnabled, ...(this.#rehearsal ? { rehearsal: true as const } : {}) });
+    // Changes are durable like parks. A store that cannot be opened (read-only, rehearsal) leaves them in memory only, as before.
+    let changeStore: ReturnType<PersonalControlStore["changes"]> | null = null;
+    try { changeStore = this.#store.changes(); } catch { changeStore = null; }
+    this.#selfApprovals = new SelfApprovals(Date.now, changeStore);
+    try { this.sweepChanges(); } catch { /* the periodic pass retries */ }
     this.#mcpEntryAudit = options.mcpEntryAudit;
     this.#runEventLog = new RunEventLog(options.platformRoot, { retain: taskId => this.#store.digitalTwins().retainsRun(taskId) || options.retainRunEvents?.(taskId) === true || this.#parkOf(taskId) !== null });
     try { this.#runEventLog.prune(Date.now()); } catch { /* retention is best effort */ }
@@ -937,6 +942,7 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#pruneTimer = setInterval(() => {
       passes += 1;
       void this.sweepParks().catch(() => {});
+      try { this.sweepChanges(); } catch { /* retried on the next pass */ }
       if (passes % 60 !== 0) return;
       try { this.#runEventLog.prune(Date.now()); } catch { /* retention is best effort */ }
       try { this.#artifacts?.expire(Date.now()); } catch { /* retention is best effort */ }
@@ -4810,6 +4816,19 @@ export class PersonalToolsService implements PersonalHttpService {
     void work.finally(() => { if (this.#parkSweep === work) this.#parkSweep = null; }).catch(() => {});
     return work;
   }
+  /**
+   * Ends what time or the request decided for the owner's Changes: a pending Change past its expiry becomes `expired` (nothing is applied),
+   * one whose run's request is gone or was revoked is expired too (it can no longer be decided), and ended ones past their retention go.
+   * In memory and cheap; runs at start and from the periodic pass.
+   */
+  sweepChanges(now: number = Date.now()): number {
+    const expired = this.#selfApprovals.sweep(now);
+    for (const { userId, requestId } of this.#selfApprovals.pendingRuns()) {
+      try { if (this.#store.readRequest(userId, requestId).revokedAt !== null) this.#selfApprovals.expireTask(requestId); }
+      catch (error) { if (error instanceof PersonalControlError && error.code === "NOT_FOUND") this.#selfApprovals.expireTask(requestId); }
+    }
+    return expired;
+  }
   /** The live park record of a task, or null (also when the record store is unreadable: a read never fails the caller). */
   #parkOf(requestId: string): ParkRecord | null {
     try { return this.#store.parks().get(requestId); } catch { return null; }
@@ -5605,13 +5624,18 @@ export class PersonalToolsService implements PersonalHttpService {
       throw error;
     }
     const ids = { userId, requestId: taskId };
+    // The frozen call the owner approved needs no run to be applied. A run that has ended (or a process that restarted) cannot be told about it:
+    // the run-side trace notes and the run's revision tracking are skipped, and the Change's outcome says so.
+    const liveRun = this.#tracked.get(taskId);
+    const runLive = liveRun !== undefined && liveRun.final === null;
     if (apply === null) {
-      this.#note(ids, "approval.rejected", "你拒绝了 Agent 提议的变更，未做任何修改", { approval: approvalId }, "warn");
+      if (runLive) this.#note(ids, "approval.rejected", "你拒绝了 Agent 提议的变更，未做任何修改", { approval: approvalId }, "warn");
       return guarded(() => this.#view(userId, taskId));
     }
     const done = await this.#runApproved(userId, apply, fields);
     const { outcome, revision } = done;
-    this.#selfApprovals.finish(apply.approvalId, outcome, { ...(revision === undefined ? {} : { revision }), ...(done.failureCode === undefined ? {} : { failureCode: done.failureCode }) });
+    this.#selfApprovals.finish(apply.approvalId, outcome, { ...(revision === undefined ? {} : { revision }), ...(done.failureCode === undefined ? {} : { failureCode: done.failureCode }), ...(runLive ? {} : { runEnded: true }) });
+    if (!runLive) return guarded(() => this.#view(userId, taskId));
     if (apply.control !== undefined) {
       this.#note(ids, "task.self_management", outcome === "applied" ? "你批准了 Agent 提议的操作，已执行" : `Agent 提议的操作未执行：${outcome}`,
         { operation: "approval", tool: apply.control.tool, outcome }, outcome === "applied" ? "info" : "warn");
@@ -6044,6 +6068,15 @@ export class PersonalToolsService implements PersonalHttpService {
     try { await this.#decideSelfApproval(userId, taskId, found.approvalId, found.revision, decision); } catch { return "unknown"; }
     const state = this.#selfApprovals.stateOf(found.approvalId);
     return state === "applied" || state === "rejected" || state === "stale" || state === "failed" ? state : "unknown";
+  }
+
+  /**
+   * Whether a reply code names a still-pending self-change approval of this task. The channel uses it when the task is no longer live
+   * (finished, or the Console restarted): a code is only honoured in a live conversation, so the sender is told to use the app instead.
+   */
+  hasPendingSelfCode(userId: string, taskId: string, code: string): boolean {
+    try { guarded(() => this.#store.readRequest(userId, taskId)); } catch { return false; }
+    return this.#selfApprovals.findPendingByCode(userId, taskId, code) !== null;
   }
 
   async decideApproval(userId: string, taskId: string, approvalId: string, expectedRevision: number, decision: "approve" | "reject"): Promise<PersonalTaskView> {

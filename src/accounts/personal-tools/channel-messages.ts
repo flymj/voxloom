@@ -143,8 +143,12 @@ export function mcpConfirmationGroupSafeText(taskShortId: string, level?: "write
 }
 /** A self-change approval (install/enable skill, change config) waiting for the Agent owner in the conversation. */
 export function selfConfirmationText(input: { summary: string; code: string; minutes: number }): string {
-  return `Agent 请求：${input.summary}，回复「确认 ${input.code}」同意，「取消 ${input.code}」拒绝，${input.minutes} 分钟内有效。`;
+  const base = `Agent 请求：${input.summary}，回复「确认 ${input.code}」同意，「取消 ${input.code}」拒绝，`;
+  // A long window outlives the conversation: say where the change can still be decided once the task has ended or the Console restarted.
+  return input.minutes >= 120 ? `${base}${Math.ceil(input.minutes / 60)} 小时内有效；任务结束或 Console 重启后请到应用或 Console 的变更确认里处理。` : `${base}${input.minutes} 分钟内有效。`;
 }
+/** A reply code whose task is no longer live (it finished, or the Console restarted): the change still waits, but not in this conversation. */
+export const SELF_CODE_ENDED_TEXT = "这项变更仍在等你确认，但对应的任务已结束或 Console 已重启，不能再用对话里的确认码处理；请在应用或 Console 的变更确认里完成。";
 /** A change that needs a value only the owner can supply (an API key): no reply code, and never type the value into the conversation. */
 export function selfFieldsText(input: { summary: string }): string {
   return `Agent 请求：${input.summary}。这项变更需要你亲自填写密钥等信息，请在应用或 Console 的变更确认里完成，不要在对话里发送密钥。`;
