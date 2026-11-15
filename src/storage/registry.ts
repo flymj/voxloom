@@ -91,7 +91,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 87;
+export const REGISTRY_SCHEMA_VERSION = 88;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -1000,10 +1000,11 @@ export interface InstallationBindingOptions {
 }
 
 /** Fencing token of one claim: the claiming owner and the attempt_count that claim produced. */
-export interface InboxLease {
+export interface RowLease {
   owner: string;
   attempt: number;
 }
+export type InboxLease = RowLease;
 
 export interface InboxRecord {
   inboxId: string;
@@ -1185,6 +1186,8 @@ export interface OutboundRecord extends OutboundCreate {
   leaseUntil: number | null;
   providerReceipt: string;
   lastError: string;
+  /** How many times a claim took over a `processing` row whose lease had expired, i.e. the earlier send's outcome was unknown. */
+  resentAfterUnknown: number;
 }
 
 interface AgentRow {
@@ -1525,6 +1528,7 @@ interface OutboundRow {
   available_at: number;
   provider_receipt: string;
   last_error: string;
+  resent_after_unknown?: number | null;
 }
 
 interface MessageEffectRow {
@@ -2020,6 +2024,7 @@ function outboundFromRow(row: OutboundRow): OutboundRecord {
     availableAt: row.available_at,
     providerReceipt: row.provider_receipt,
     lastError: row.last_error,
+    resentAfterUnknown: row.resent_after_unknown ?? 0,
     ...(row.reply_inbox_id === null || row.reply_inbox_id === undefined ? {} : { replyToInboxId: row.reply_inbox_id }),
   };
 }
@@ -3429,6 +3434,11 @@ export class Registry {
           addColumnIfMissing(db, "agents", "backup_model_id", "TEXT DEFAULT NULL");
           addColumnIfMissing(db, "agent_revisions", "backup_model_id", "TEXT DEFAULT NULL");
           current = 87;
+        }
+        if (current === 87) {
+          // Outbound re-claims of an expired `processing` row are counted: the earlier send may have reached the channel.
+          addColumnIfMissing(db, "outbound", "resent_after_unknown", "INTEGER NOT NULL DEFAULT 0");
+          current = 88;
         }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
@@ -8793,49 +8803,58 @@ export class Registry {
       if (row === null) return null;
       this.db
         .query(
-          "UPDATE outbound SET status='processing',lease_owner=?,lease_until=?,attempt_count=attempt_count+1,updated_at=? WHERE outbound_id=?",
+          `UPDATE outbound SET resent_after_unknown=resent_after_unknown+(CASE WHEN status='processing' THEN 1 ELSE 0 END),
+             status='processing',lease_owner=?,lease_until=?,attempt_count=attempt_count+1,updated_at=? WHERE outbound_id=?`,
         )
         .run(owner, now + leaseMs, now, row.outbound_id);
       return this.getOutbound(row.outbound_id);
     }).immediate();
   }
 
-  retryOutbound(outboundId: string, error: string, availableAt: number): void {
-    const changed = this.db
-      .query(
-        "UPDATE outbound SET status='retry',last_error=?,available_at=?,lease_owner=NULL,lease_until=NULL,updated_at=? WHERE outbound_id=?",
-      )
-      .run(error.slice(0, 2_000), availableAt, Date.now(), outboundId);
-    if (Number(changed.changes) !== 1) throw new Error(`outbound ${outboundId} not found`);
+  /**
+   * Writes by the holder of a claim are fenced by (lease_owner, attempt_count), as for the inbox. They return false
+   * and change nothing when the lease was lost (expired and re-claimed); callers must not treat that as an error.
+   */
+  retryOutbound(outboundId: string, lease: RowLease, error: string, availableAt: number): boolean {
+    return this.#fencedOutboundWrite(outboundId, lease, "status='retry',last_error=?,available_at=?", [error.slice(0, 2_000), availableAt]);
   }
 
-  deferOutbound(outboundId: string, reason: string, availableAt: number): void {
-    const changed = this.db
-      .query(
-        "UPDATE outbound SET status='retry',attempt_count=MAX(0,attempt_count-1),last_error=?,available_at=?,lease_owner=NULL,lease_until=NULL,updated_at=? WHERE outbound_id=? AND status='processing'",
-      )
-      .run(reason.slice(0, 2_000), availableAt, Date.now(), outboundId);
-    if (Number(changed.changes) !== 1) {
-      throw new Error(`processing outbound ${outboundId} not found`);
-    }
+  /** Puts a claimed row back without counting the attempt (the channel was not tried). Fenced like the other writes. */
+  deferOutbound(outboundId: string, lease: RowLease, reason: string, availableAt: number): boolean {
+    return this.#fencedOutboundWrite(outboundId, lease, "status='retry',attempt_count=MAX(0,attempt_count-1),last_error=?,available_at=?", [reason.slice(0, 2_000), availableAt]);
   }
 
-  completeOutbound(outboundId: string, providerReceipt: string): void {
-    const changed = this.db
-      .query(
-        "UPDATE outbound SET status='completed',provider_receipt=?,last_error='',lease_owner=NULL,lease_until=NULL,updated_at=? WHERE outbound_id=?",
-      )
-      .run(providerReceipt.slice(0, 1_000), Date.now(), outboundId);
-    if (Number(changed.changes) !== 1) throw new Error(`outbound ${outboundId} not found`);
+  completeOutbound(outboundId: string, lease: RowLease, providerReceipt: string): boolean {
+    return this.#fencedOutboundWrite(outboundId, lease, "status='completed',provider_receipt=?,last_error=''", [providerReceipt.slice(0, 1_000)]);
   }
 
-  deadLetterOutbound(outboundId: string, error: string): void {
+  deadLetterOutbound(outboundId: string, lease: RowLease, error: string): boolean {
+    return this.#fencedOutboundWrite(outboundId, lease, "status='dead',last_error=?", [error.slice(0, 2_000)]);
+  }
+
+  /**
+   * Fixture/diagnostic entry point for a row that was never claimed through `claimOutbound` (or whose claim the
+   * caller does not hold): completes a `pending`/`retry` row, or a `processing` row whose lease has expired.
+   * Refuses a row under a live lease and any terminal row. Returns false then.
+   */
+  completeOutboundWithoutLease(outboundId: string, providerReceipt: string, now: number = Date.now()): boolean {
     const changed = this.db
       .query(
-        "UPDATE outbound SET status='dead',last_error=?,lease_owner=NULL,lease_until=NULL,updated_at=? WHERE outbound_id=?",
+        `UPDATE outbound SET status='completed',provider_receipt=?,last_error='',lease_owner=NULL,lease_until=NULL,updated_at=?
+         WHERE outbound_id=? AND (status IN ('pending','retry') OR (status='processing' AND lease_until<?))`,
       )
-      .run(error.slice(0, 2_000), Date.now(), outboundId);
-    if (Number(changed.changes) !== 1) throw new Error(`outbound ${outboundId} not found`);
+      .run(providerReceipt.slice(0, 1_000), Date.now(), outboundId, now);
+    return Number(changed.changes) === 1;
+  }
+
+  #fencedOutboundWrite(outboundId: string, lease: RowLease, set: string, args: Array<string | number>): boolean {
+    const changed = this.db
+      .query(
+        `UPDATE outbound SET ${set},lease_owner=NULL,lease_until=NULL,updated_at=?
+         WHERE outbound_id=? AND status='processing' AND lease_owner=? AND attempt_count=?`,
+      )
+      .run(...args, Date.now(), outboundId, lease.owner, lease.attempt);
+    return Number(changed.changes) === 1;
   }
 
   #validateBinding(

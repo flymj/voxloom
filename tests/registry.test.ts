@@ -1822,15 +1822,85 @@ describe("registry", () => {
       availableAt: 10,
     });
 
-    expect(registry.claimOutbound("sender-a", 10, 100)?.outboundId).toBe(
-      outbound.outboundId,
-    );
-    registry.retryOutbound(outbound.outboundId, "timeout", 20);
+    const first = registry.claimOutbound("sender-a", 10, 100)!;
+    expect(first.outboundId).toBe(outbound.outboundId);
+    expect(registry.retryOutbound(outbound.outboundId, { owner: "sender-a", attempt: first.attemptCount }, "timeout", 20)).toBe(true);
     expect(registry.claimOutbound("sender-b", 19, 100)).toBeNull();
     expect(registry.claimOutbound("sender-b", 20, 100, ["c1"])).toBeNull();
-    expect(registry.claimOutbound("sender-b", 20, 100)?.body.text).toBe("answer");
-    registry.completeOutbound(outbound.outboundId, "provider-1");
+    const second = registry.claimOutbound("sender-b", 20, 100)!;
+    expect(second.body.text).toBe("answer");
+    expect(second.resentAfterUnknown).toBe(0); // a normal retry is not an uncertain resend
+    expect(registry.completeOutbound(outbound.outboundId, { owner: "sender-b", attempt: second.attemptCount }, "provider-1")).toBe(true);
     expect(registry.getInbox(accepted.inboxId)?.status).toBe("completed");
+  });
+
+  test("outbound terminal writes are fenced by the claim; an expired processing row is re-claimed and counted", () => {
+    const registry = createRegistry();
+    const accepted = registry.acceptEvent(mentionedEvent());
+    registry.completeUnclaimedInbox(accepted.inboxId);
+    {
+      const outbound = registry.enqueueOutbound({
+        inboxId: accepted.inboxId, connectionId: "c1", conversationId: "g1", inboundTransportEventId: "m1",
+        body: { text: "answer", format: "text" }, availableAt: 10,
+      });
+      expect(outbound.resentAfterUnknown).toBe(0);
+      const a = registry.claimOutbound("sender-a", 10, 100)!;
+      const leaseA = { owner: "sender-a", attempt: a.attemptCount };
+      expect(registry.claimOutbound("sender-b", 50, 100)).toBeNull(); // live lease
+      const b = registry.claimOutbound("sender-b", 111, 100)!; // expired: re-claimed
+      expect(b).toMatchObject({ attemptCount: 2, resentAfterUnknown: 1, leaseOwner: "sender-b" });
+      // The stale holder changes nothing, whatever it tries.
+      expect(registry.completeOutbound(outbound.outboundId, leaseA, "late")).toBe(false);
+      expect(registry.retryOutbound(outbound.outboundId, leaseA, "late", 0)).toBe(false);
+      expect(registry.deadLetterOutbound(outbound.outboundId, leaseA, "late")).toBe(false);
+      expect(registry.deferOutbound(outbound.outboundId, leaseA, "late", 0)).toBe(false);
+      expect(registry.getOutbound(outbound.outboundId)).toMatchObject({ status: "processing", leaseOwner: "sender-b", attemptCount: 2 });
+      // Same owner string re-claiming: the attempt number still tells the claims apart.
+      const c = registry.claimOutbound("sender-b", 300, 100)!;
+      expect(c).toMatchObject({ attemptCount: 3, resentAfterUnknown: 2 });
+      expect(registry.completeOutbound(outbound.outboundId, { owner: "sender-b", attempt: b.attemptCount }, "late")).toBe(false);
+      expect(registry.completeOutbound(outbound.outboundId, { owner: "sender-b", attempt: c.attemptCount }, "ok")).toBe(true);
+      expect(registry.getOutbound(outbound.outboundId)).toMatchObject({ status: "completed", providerReceipt: "ok", resentAfterUnknown: 2 });
+      // Terminal rows accept nothing, including the unleased entry point.
+      expect(registry.retryOutbound(outbound.outboundId, { owner: "sender-b", attempt: c.attemptCount }, "x", 0)).toBe(false);
+      expect(registry.completeOutboundWithoutLease(outbound.outboundId, "again")).toBe(false);
+    }
+  });
+
+  test("v87 outbound rows gain the resend counter at zero on upgrade", () => {
+    const root = mkdtempSync(join(tmpdir(), "voxloom-registry-"));
+    roots.push(root);
+    const file = join(root, "registry.sqlite");
+    const first = Registry.open(file);
+    const accepted = first.acceptEvent(mentionedEvent());
+    first.completeUnclaimedInbox(accepted.inboxId);
+    const outbound = first.enqueueOutbound({
+      inboxId: accepted.inboxId, connectionId: "c1", conversationId: "g1", inboundTransportEventId: "m1",
+      body: { text: "answer", format: "text" }, availableAt: 10,
+    });
+    first.close();
+    const old = new Database(file);
+    old.exec("ALTER TABLE outbound DROP COLUMN resent_after_unknown; UPDATE schema_meta SET version=87 WHERE singleton=1");
+    old.close();
+    const upgraded = Registry.open(file);
+    registries.push(upgraded);
+    expect(upgraded.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
+    expect(upgraded.getOutbound(outbound.outboundId)).toMatchObject({ status: "pending", resentAfterUnknown: 0 });
+  });
+
+  test("a deferred outbound claim is not counted as an attempt or as an uncertain resend", () => {
+    const registry = createRegistry();
+    const accepted = registry.acceptEvent(mentionedEvent());
+    registry.completeUnclaimedInbox(accepted.inboxId);
+    {
+      const outbound = registry.enqueueOutbound({
+        inboxId: accepted.inboxId, connectionId: "c1", conversationId: "g1", inboundTransportEventId: "m1",
+        body: { text: "answer", format: "text" }, availableAt: 10,
+      });
+      const a = registry.claimOutbound("s", 10, 100)!;
+      expect(registry.deferOutbound(outbound.outboundId, { owner: "s", attempt: a.attemptCount }, "channel down", 20)).toBe(true);
+      expect(registry.claimOutbound("s", 20, 100)).toMatchObject({ attemptCount: 1, resentAfterUnknown: 0 });
+    }
   });
 
   test("treats outbound scheduling time as retry metadata, not message identity", () => {

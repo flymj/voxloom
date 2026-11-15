@@ -2839,3 +2839,24 @@ test("S1: a Runtime run never carries the host's KnowLoom pre-search (the run-sc
   expect(text).not.toContain("内部背景事实不足");
   expect(fixture.runtime.calls[0]!.instructionBlocks?.map((block) => block.name) ?? []).not.toContain("knowledge");
 });
+
+test("an outbound row whose earlier send outcome is unknown is sent again, recorded and logged", async () => {
+  const fixture = makeDispatchFixture();
+  fixture.bind("group-resend", "Agent", "Instruction");
+  const inboxId = fixture.acceptMention("group-resend", "event-resend", "question");
+  fixture.registry.completeUnclaimedInbox(inboxId);
+  const inbox = fixture.registry.getInbox(inboxId)!;
+  const outbound = fixture.registry.enqueueOutbound({
+    inboxId, connectionId: inbox.event.connectionId, conversationId: "group-resend",
+    inboundTransportEventId: "event-resend", body: { text: "the answer", format: "text" }, availableAt: 500,
+  });
+  // A worker claimed it and vanished mid-send: the lease expires with the row still processing.
+  fixture.registry.claimOutbound("lost-worker", 500, 50);
+  const warnings: string[] = [];
+  const original = console.warn;
+  console.warn = (...args: unknown[]) => { warnings.push(args.map(String).join(" ")); };
+  try { await new Dispatcher(fixture.dependencies).tick(1_000); } finally { console.warn = original; }
+  expect(fixture.channel.sent.map((s) => s.message.text)).toEqual(["the answer"]); // no marker in the text
+  expect(fixture.registry.getOutbound(outbound.outboundId)).toMatchObject({ status: "completed", attemptCount: 2, resentAfterUnknown: 1 });
+  expect(warnings.some((line) => line.includes("sent again after an earlier send whose outcome is unknown"))).toBe(true);
+});

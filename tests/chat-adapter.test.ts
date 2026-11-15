@@ -177,7 +177,7 @@ test("completion waits for the inbox and queued outbound delivery", async () => 
   const outbound = f.registry.enqueueOutbound({ inboxId: accepted.inboxId, connectionId: f.connection.connectionId, conversationId: f.target(run).conversationId, inboundTransportEventId: run.messageId, body: { text: "Result", format: "text" }, availableAt: Date.now() });
   f.registry.completeUnclaimedInbox(accepted.inboxId);
   expect((await events(f.adapter, run)).complete).toBe(false);
-  f.registry.completeOutbound(outbound.outboundId, "receipt");
+  f.registry.completeOutboundWithoutLease(outbound.outboundId, "receipt");
   expect((await events(f.adapter, run)).complete).toBe(true);
 });
 

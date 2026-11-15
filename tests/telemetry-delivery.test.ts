@@ -46,8 +46,8 @@ test("detail defaults unavailable and never interprets model completion as deliv
 test("Registry latest snapshots expose receipts, not bodies/errors or physical send counts; detail only", async () => {
   const { TelemetryDeliveryReader } = await module();
   const f = fixture(), trace = f.register(); f.recordRun(); const outbound = f.outbound();
-  f.registry.claimOutbound("worker", 2, 30); f.registry.retryOutbound(outbound.outboundId, "PRIVATE ERROR", 3);
-  f.registry.claimOutbound("worker", 3, 30); f.registry.completeOutbound(outbound.outboundId, "provider-123");
+  const first = f.registry.claimOutbound("worker", 2, 30)!; f.registry.retryOutbound(outbound.outboundId, { owner: "worker", attempt: first.attemptCount }, "PRIVATE ERROR", 3);
+  const second = f.registry.claimOutbound("worker", 3, 30)!; f.registry.completeOutbound(outbound.outboundId, { owner: "worker", attempt: second.attemptCount }, "provider-123");
   f.registry.ensureMessageEffect(f.inboxId);
   const before = readFileSync(join(f.root, "registry.sqlite"));
   const plain = new TelemetryQuery(f.telemetry), query = new TelemetryQuery(f.telemetry, new TelemetryDeliveryReader(f.root));
@@ -98,7 +98,7 @@ test("chat completion UUID maps through actual invocation request and host corre
   cleanups.push(() => collector.close());
   const observation = collector.prepare({ source: "chat", startedAt: 1, agentId: f.agent.agentId, installationId: f.installation.installationId, correlationId: f.inboxId });
   events.push({ schema_version: "flyclaw.runtime.complete-prompt-observation.v1", invocation_id: invocation, observation_id: observation, request_id: "chat-run:host-key", model_id: "fixture:model", sequence: 1, cursor: 1, occurred_at: 1, type: "completed", data: {} });
-  await collector.flush(); f.recordRun("chat-run:host-key"); const outbound = f.outbound(); f.registry.completeOutbound(outbound.outboundId, "worker-local-receipt");
+  await collector.flush(); f.recordRun("chat-run:host-key"); const outbound = f.outbound(); f.registry.completeOutboundWithoutLease(outbound.outboundId, "worker-local-receipt");
   const run = f.telemetry.runs()[0]!, reader = new TelemetryDeliveryReader(f.root);
   expect(run.publicRunId).toBe(`complete-prompt:${invocation}`);
   expect(reader.read(run, f.telemetry)).toMatchObject({ association: { conversation: "completion_request" }, coverage: "partial", notes: expect.arrayContaining(["worker_dispatcher_projection_not_platform_publication"]) });
@@ -299,7 +299,7 @@ test("coding attempts beyond the report cap are truncated globally, never emitte
 test("source and installation provider must agree; a chat installation never serves conversation runs", async () => {
   const { TelemetryDeliveryReader } = await module();
   const chat = fixture("chat"), trace = chat.register();
-  chat.recordRun(); const outbound = chat.outbound(); chat.registry.completeOutbound(outbound.outboundId, "worker-local-receipt");
+  chat.recordRun(); const outbound = chat.outbound(); chat.registry.completeOutboundWithoutLease(outbound.outboundId, "worker-local-receipt");
   const crossed = new TelemetryDeliveryReader(chat.root).read(chat.telemetry.run(trace)!, chat.telemetry);
   expect(crossed.records).toEqual([]);
   expect(crossed.coverage).toBe("unavailable");
@@ -309,7 +309,7 @@ test("source and installation provider must agree; a chat installation never ser
   // path carries the worker-projection caveat.
   const worker = fixture("chat"), workerTrace = worker.register({ source: "chat" });
   worker.recordRun(); const workerOutbound = worker.outbound();
-  worker.registry.completeOutbound(workerOutbound.outboundId, "worker-local-receipt");
+  worker.registry.completeOutboundWithoutLease(workerOutbound.outboundId, "worker-local-receipt");
   const chatReport = new TelemetryDeliveryReader(worker.root).read(worker.telemetry.run(workerTrace)!, worker.telemetry);
   expect(chatReport.association.conversation).toBe("run");
   expect(chatReport.records.find(r => r.source === "outbound")).toMatchObject({ receipt: "worker-local-receipt", receiptKind: "provider_id" });
@@ -317,7 +317,7 @@ test("source and installation provider must agree; a chat installation never ser
   // Mirror image: a chat-sourced run must not borrow a platform installation's receipts.
   const platform = fixture(), platformTrace = platform.register({ source: "chat" });
   platform.recordRun(); const platformOutbound = platform.outbound();
-  platform.registry.completeOutbound(platformOutbound.outboundId, "provider-123");
+  platform.registry.completeOutboundWithoutLease(platformOutbound.outboundId, "provider-123");
   const reversed = new TelemetryDeliveryReader(platform.root).read(platform.telemetry.run(platformTrace)!, platform.telemetry);
   expect(reversed.records).toEqual([]);
   expect(JSON.stringify(reversed)).not.toContain("provider-123");
@@ -347,7 +347,7 @@ test("host correlation is limited to pending/running runs; terminal runs without
 test("a symlinked account root still serves telemetry; interior symlinks and directories stay refused", async () => {
   const { TelemetryDeliveryReader, recordRoutineExecution } = await module();
   const f = fixture(), other = fixture(), trace = f.register();
-  f.recordRun(); const outbound = f.outbound(); f.registry.completeOutbound(outbound.outboundId, "provider-123");
+  f.recordRun(); const outbound = f.outbound(); f.registry.completeOutboundWithoutLease(outbound.outboundId, "provider-123");
   const link = join(dirname(f.root), `delivery-root-link-${crypto.randomUUID()}`);
   symlinkSync(f.root, link, "dir"); cleanups.push(() => rmSync(link, { force: true }));
   const url = new URL(`https://test/api/admin/v1/telemetry/runs/${trace}`);
@@ -388,7 +388,7 @@ test("association is per source: an ambiguous conversation cannot borrow announc
   expect(new TelemetryDeliveryReader(both.root).read(both.telemetry.run(bothTrace)!, both.telemetry).association)
     .toEqual({ conversation: "run", coding: "unavailable", routine: "unavailable", announcement: "announcement" });
   const ambiguous = fixture(), ambiguousTrace = ambiguous.register();
-  ambiguous.recordRun(); const outbound = ambiguous.outbound(); ambiguous.registry.completeOutbound(outbound.outboundId, "provider-123");
+  ambiguous.recordRun(); const outbound = ambiguous.outbound(); ambiguous.registry.completeOutboundWithoutLease(outbound.outboundId, "provider-123");
   // A second Registry run row claiming the same runtime run makes the conversation link ambiguous.
   const { inboxId: secondInbox } = ambiguous.registry.acceptEvent({ provider: "dingtalk", connectionId: "c", conversationId: "room", conversationKind: "group", conversationTitle: "Test", transportEventId: "msg-2", senderId: "sender", senderDisplayName: "Test", mentioned: true, messageType: "text", text: "PRIVATE CONTENT", occurredAt: 1, receivedAt: 1 });
   ambiguous.registry.recordRun({ inboxId: secondInbox, installationId: ambiguous.installation.installationId, runtimeSessionId: "s", runtimeRunId: "public-run", status: "completed", resultText: "PRIVATE RESULT", errorText: "" });
