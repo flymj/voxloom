@@ -175,7 +175,7 @@ test("completion waits for the inbox and queued outbound delivery", async () => 
   const accepted = await submit(f.adapter, run);
   expect((await events(f.adapter, run)).complete).toBe(false);
   const outbound = f.registry.enqueueOutbound({ inboxId: accepted.inboxId, connectionId: f.connection.connectionId, conversationId: f.target(run).conversationId, inboundTransportEventId: run.messageId, body: { text: "Result", format: "text" }, availableAt: Date.now() });
-  f.registry.completeInbox(accepted.inboxId);
+  f.registry.completeUnclaimedInbox(accepted.inboxId);
   expect((await events(f.adapter, run)).complete).toBe(false);
   f.registry.completeOutbound(outbound.outboundId, "receipt");
   expect((await events(f.adapter, run)).complete).toBe(true);
@@ -264,7 +264,7 @@ test("background coding keeps the run open until execution and its delivery both
   const run = f.run();
   const accepted = await submit(f.adapter, run);
   const { task, workspace } = await codingTask(f, run, accepted.inboxId);
-  f.registry.completeInbox(accepted.inboxId);
+  f.registry.completeUnclaimedInbox(accepted.inboxId);
   expect((await events(f.adapter, run)).complete).toBe(false);
   const finished = workspace.transitionCodingTask({ taskId: task.taskId, expectedRevision: task.revision,
     expectedStatus: "queued", nextStatus: "completed", updatedAt: Date.now(), eventType: "fixture.completed", detail: {} });
@@ -292,7 +292,7 @@ test("terminal runs remain incomplete while an output page is truncated", async 
   const run = f.run();
   const accepted = await submit(f.adapter, run);
   for (let index = 0; index < 101; index += 1) await f.adapter.send(f.target(run), { text: `Output ${index}`, format: "text" });
-  f.registry.completeInbox(accepted.inboxId);
+  f.registry.completeUnclaimedInbox(accepted.inboxId);
   const first = await events(f.adapter, run);
   expect(first.events).toHaveLength(100);
   expect(first.complete).toBe(false);

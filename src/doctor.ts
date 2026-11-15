@@ -1062,7 +1062,7 @@ async function deepCodingChecks(input: {
     if (claimed?.inboxId !== inbox.inboxId) {
       throw new Error("doctor coding source inbox was not claimable");
     }
-    registry.completeInbox(inbox.inboxId);
+    registry.completeInbox(inbox.inboxId, { owner: "doctor-coding-source", attempt: claimed.attemptCount });
     return task;
   };
 
@@ -1413,7 +1413,10 @@ async function deepCodingChecks(input: {
   if (foregroundSource?.inboxId !== foregroundTaskInbox.inboxId) {
     throw new Error("doctor foreground recovery inbox was not claimable");
   }
-  registry.completeInbox(foregroundTaskInbox.inboxId);
+  registry.completeInbox(foregroundTaskInbox.inboxId, {
+    owner: "doctor-coding-source",
+    attempt: foregroundSource.attemptCount,
+  });
   let foregroundRecoveryExecutions = 0;
   const foregroundRecoveryScheduler = new CodingTaskScheduler({
     registry,
@@ -2056,7 +2059,7 @@ function prepareDoctorProcessRestart(paths: VoxLoomPaths): void {
       resultText: "doctor restart answer",
       errorText: "",
     });
-    registry.retryInbox(inboxId, "doctor fixture process interruption", 0);
+    registry.requeueInboxWithoutLease(inboxId, "doctor fixture process interruption", 0);
     const manifest: DoctorRestartManifest = {
       schemaVersion: "voxloom.doctor-process-restart.v1",
       inboxId,

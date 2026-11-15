@@ -372,7 +372,7 @@ export class ChatAdapter implements ChannelAdapter {
   #markCancelled(row: RunRow): void {
     this.#db.query("UPDATE worker_chat_runs SET cancelled=1 WHERE run_id=?").run(row.run_id);
     const inbox = this.options.registry.getInbox(row.inbox_id);
-    if (inbox?.status === "pending" || inbox?.status === "retry") this.options.registry.completeInbox(row.inbox_id);
+    if (inbox?.status === "pending" || inbox?.status === "retry") this.options.registry.completeUnclaimedInbox(row.inbox_id);
   }
 
   async #cancelRuntime(row: RunRow): Promise<void> {

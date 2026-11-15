@@ -45,6 +45,7 @@ import {
 import { parseRunUserEventsEnvelope, personalRunUserEventsSchema, RUN_USER_EVENTS_ENVELOPE_TYPE } from "./personal-tools/parent-port.ts";
 import type { AccountTenantLayout } from "./tenant-layout.ts";
 import { isOnboardingPrivateKey } from "./personal-tools/registration-help.ts";
+import { PersonalControlError } from "./personal-tools/control-validation.ts";
 
 const INSPECT = "private_task_sender_context";
 const INSPECT_RESULT = "private_task_sender_context_result";
@@ -717,7 +718,11 @@ export function handlePrivateTaskIntake(message: unknown, context: PrivateTaskIn
         }
       }
     }
-  } catch { answer = { result: "refused", code: "intake_failed" }; }
+  } catch (error) {
+    // The ledger refusing the input itself (malformed, or the same message with a different body) is final; anything else may be retried.
+    const refused = error instanceof PersonalControlError && (error.code === "INVALID_INPUT" || error.code === "CONFLICT");
+    answer = { result: "refused", code: refused ? "intake_invalid" : "intake_failed" };
+  }
   try { context.send({ type: INTAKE_RESULT, requestId: id, ...answer }); } catch { /* the worker times out */ }
   return true;
 }
