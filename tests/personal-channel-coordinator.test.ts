@@ -6,6 +6,7 @@ import { decideChannelAdmission, decideWorkbenchAdmission, resolveWorkbenchSende
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
+import { LoopScheduler } from "../src/loops/scheduler.ts";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -2018,3 +2019,82 @@ test("a loop wake in a direct chat cannot answer a pending private group questio
   expect(f.ledger.getIntake(wake)?.outcome).not.toBe("reply");
   expect((await f.service.task(U1,groupRequest)).status).toBe("waiting_for_input");
 },60_000);
+
+describe("a blocked continuous task is announced once per block event", () => {
+  async function blockedSetup(source: (intake: NonNullable<ReturnType<ChannelTaskLedger["getIntake"]>>) => unknown) {
+    const f = await fixture({}, { "MARK-LB": "RESULT-LB" });
+    const id = f.submit("please MARK-LB");
+    const w = watched(f);
+    const c = fresh(f.ports({ tasks: { ...w.tasks, loops: () => f.service.loops() } }));
+    await f.pump(c, () => f.deliveries(id).some((d) => d.kind === "result"));
+    const intake = f.ledger.getIntake(id)!;
+    const store = f.service.loops();
+    const requestId = crypto.randomUUID();
+    const loop = store.start({ conversationKey: "lane", agentId: f.agent.agentId, goal: "watch", source: source(intake), sessionKey: "s", requestId, now: Date.now() });
+    return { f, id, c, store, loop, requestId, intake };
+  }
+  const attributed = (intake: { requestId: string | null; connectionScope: string; conversationId: string; agentId: string }, userId = U1) => ({ request: { requestId: intake.requestId, userId, agent: { ownerAccountId: U1, agentId: intake.agentId }, source: { provider: "dingtalk", connectionScope: intake.connectionScope, conversationId: intake.conversationId } } });
+  const loopNotices = (f: Awaited<ReturnType<typeof fixture>>, id: string) => f.deliveries(id).filter((d) => d.dedupeKey.startsWith("loop_blocked:"));
+
+  test("scheduler takeover, then resume and block again: two notices with distinct keys, none repeated", async () => {
+    const f0 = await fixture({}, { "MARK-LB": "RESULT-LB" });
+    const agentId = f0.agent.agentId;
+    const id = f0.submit("please MARK-LB");
+    const w = watched(f0);
+    const c = fresh(f0.ports({ tasks: { ...w.tasks, loops: () => f0.service.loops() } }));
+    await f0.pump(c, () => f0.deliveries(id).some((d) => d.kind === "result"));
+    const intake = f0.ledger.getIntake(id)!;
+    const store = f0.service.loops();
+    const source = attributed(intake);
+    const requestId = crypto.randomUUID();
+    const loop = store.start({ conversationKey: "lane", agentId, goal: "watch", source, sessionKey: "s", requestId, now: Date.now() });
+    // A restart finds the cycle unfinished: the scheduler blocks it (no live task, no intake of its own).
+    new LoopScheduler(store, { authorize: async () => true, admit: async () => undefined }).recover();
+    expect(store.get(loop.loopId)!.status).toBe("blocked");
+    await c.tick(); await c.tick();
+    const first = loopNotices(f0, id);
+    expect(first).toHaveLength(1);
+    expect(first[0]).toMatchObject({ kind: "notice", dedupeKey: `loop_blocked:${loop.loopId}:${store.get(loop.loopId)!.revision}` });
+    const text = f0.bodyOf(id, first[0]!.dedupeKey);
+    expect(text).toContain("没有任何操作被自动重复");
+    expect(text).toContain("上一轮运行的结果无法确认");
+    expect(text).toContain("继续持续任务");
+    expect(text).not.toContain("Run outcome");
+    expect(store.get(loop.loopId)!.blockNotifiedRevision).toBe(store.get(loop.loopId)!.revision);
+    // Resume, run another cycle, block again: a new event.
+    store.control(loop.loopId, store.get(loop.loopId)!.revision, "resume", Date.now());
+    const cycle = store.claimDue(Date.now() + 1)!;
+    store.block(cycle.loopId, cycle.generation, cycle.requestId!, "Execution authority revoked", Date.now());
+    await c.tick(); await c.tick();
+    const second = loopNotices(f0, id);
+    expect(second).toHaveLength(2);
+    expect(new Set(second.map((d) => d.dedupeKey)).size).toBe(2);
+    expect(f0.bodyOf(id, second[1]!.dedupeKey)).toContain("执行授权曾被撤销");
+  }, 60_000);
+
+  test("two coordinators over one ledger enqueue a single notice", async () => {
+    const { f, id, store, loop, requestId, intake } = await blockedSetup((i) => ({ ...attributed(i) }));
+    void intake; void requestId;
+    store.block(loop.loopId, loop.generation, loop.requestId!, "Run admission requires reconciliation", Date.now());
+    const w = watched(f);
+    const a = fresh(f.ports({ tasks: { ...w.tasks, loops: () => store } })), b = new ChannelTaskCoordinator({ ...f.ports({ tasks: { ...w.tasks, loops: () => store } }), owner: "t2" });
+    await Promise.all([a.tick(), b.tick()]); await a.tick(); await b.tick();
+    expect(loopNotices(f, id)).toHaveLength(1);
+  }, 60_000);
+
+  test("a loop whose conversation attribution fails gets no notice and is not retried", async () => {
+    const { f, id, c, store, loop } = await blockedSetup((i) => attributed(i, U2));
+    store.block(loop.loopId, loop.generation, loop.requestId!, "Run ended without a wait or completion intent", Date.now());
+    await c.tick();
+    expect(loopNotices(f, id)).toHaveLength(0);
+    expect(store.unnotifiedBlocked()).toHaveLength(0);
+  }, 60_000);
+
+  test("a direct task loop has no conversation and is skipped, not announced anywhere", async () => {
+    const { f, id, c, store, loop } = await blockedSetup(() => ({ request: { requestId: crypto.randomUUID(), userId: U1, agent: { ownerAccountId: U1, agentId: "x" }, source: { provider: "agent", connectionScope: "agent", conversationId: "task:1" } } }));
+    store.block(loop.loopId, loop.generation, loop.requestId!, "Run outcome requires reconciliation", Date.now());
+    await c.tick();
+    expect(loopNotices(f, id)).toHaveLength(0);
+    expect(store.unnotifiedBlocked()).toHaveLength(0);
+  }, 60_000);
+});

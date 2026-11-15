@@ -1,17 +1,17 @@
 import { inProcess } from '@aerie/agent-core';
-import { AGENT_LOOP_NAMESPACE, AGENT_LOOP_OPERATIONS, AGENT_LOOP_PROVIDER_ID, LOOP_ERROR_CODES, loopArgsSchemas, loopResultSchema, type LoopOperation, type LoopErrorCode } from '../loops/protocol.ts';
+import { AGENT_LOOP_NAMESPACE, AGENT_LOOP_OPERATIONS, AGENT_LOOP_PROVIDER_ID, LOOP_ERROR_CODES, LOOP_WAIT_DESCRIPTION, LOOP_WAIT_STRUCTURED_PARAMETERS, loopArgsSchemas, loopResultSchema, type LoopOperation, type LoopErrorCode } from '../loops/protocol.ts';
 export interface AgentLoopCapabilityRun { runRef: string; personal: unknown | null; loopEnabled: boolean; loopBinding: inProcess.HostCapabilityBinding | null; final: boolean; cancelled: boolean; deadlineAt: number | null }
 export function agentLoopBindingForDispatch(input: {enabled: boolean; personal: unknown | null; clientRequestId: string; instructionRevision: number}): inProcess.HostCapabilityBinding | null {
  if (!input.enabled || input.personal === null || !Number.isSafeInteger(input.instructionRevision) || input.instructionRevision < 1) return null;
  return { schema_version: 'flyclaw.runtime.host-capability-binding.v1', subject_id: `voxloom.personal:${input.clientRequestId}`, subject_revision: input.instructionRevision, grants: [{ provider_id: AGENT_LOOP_PROVIDER_ID, operations: [...AGENT_LOOP_OPERATIONS] }] };
 }
-const descriptions: Record<LoopOperation, string> = { start:'Start a continuous task explicitly requested by the user.', wait:'Finish this cycle and schedule a future check.', complete:'Finish the continuous task.', state:'Read the current task.', list:'List tasks in the current conversation.', pause:'Pause the current task.', resume:'Resume the current task.', stop:'Stop the current task.' };
+const descriptions: Record<LoopOperation, string> = { start:'Start a continuous task explicitly requested by the user.', wait:LOOP_WAIT_DESCRIPTION, complete:'Finish the continuous task.', state:'Read the current task.', list:'List tasks in the current conversation.', pause:'Pause the current task.', resume:'Resume the current task.', stop:'Stop the current task.' };
 const str = {type:'string', minLength:1, maxLength:8192};
 const empty = {type:'object', properties:{}, additionalProperties:false};
 const revision = {type:'object', properties:{expected_revision:{type:'integer',minimum:1}}, required:['expected_revision'], additionalProperties:false};
 const parameters: Record<LoopOperation, Record<string, unknown>> = {
  start:{type:'object', properties:{goal:str,resources:{type:'array',maxItems:32,items:{type:'string',maxLength:2048}}},required:['goal'],additionalProperties:false},
- wait:{type:'object',properties:{wake_at:{type:'number'},delay_seconds:{type:'number'},checkpoint:{type:'string',maxLength:32768},summary:{type:'string',maxLength:8192}},required:['checkpoint','summary'],additionalProperties:false},
+ wait:{type:'object',properties:{wake_at:{type:'number'},delay_seconds:{type:'number'},checkpoint:{type:'string',maxLength:32768},summary:{type:'string',maxLength:8192},...LOOP_WAIT_STRUCTURED_PARAMETERS},required:['checkpoint','summary'],additionalProperties:false},
  complete:{type:'object',properties:{summary:{type:'string',maxLength:8192}},required:['summary'],additionalProperties:false},state:empty,list:empty,pause:revision,resume:revision,stop:revision,
 };
 function refusal(code: LoopErrorCode) { return new inProcess.HostCapabilityError(code, code); }

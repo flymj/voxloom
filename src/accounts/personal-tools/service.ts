@@ -4,7 +4,7 @@ import type { MemoryStores } from "../../memory/memory-service.ts";
 import type { TaskConnectorCreatePort, TaskConnectorToolPort } from "../../task-connector/tool-protocol.ts";
 import { loopConversationKey } from "../../loops/channel-steering.ts";
 import { createLoopExecutionPort, loopView } from "../../loops/execution-port.ts";
-import { loopResumeNotice } from "../../loops/resume-notice.ts";
+import { loopCycleInput } from "../../loops/checkpoint-state.ts";
 import { allowsTrustedTwinHostExecution } from "./digital-twin/execution-policy.ts";
 import { buildTwinBatchInput, readTwinBatchInput } from "./digital-twin/batch-input.ts";
 import { TwinAdmissionInvalidError } from "./digital-twin/admission.ts";
@@ -2462,7 +2462,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const deadlineCapAt = (loop.source as { deadlineCapAt?: number | null }).deadlineCapAt ?? null;
     if (deadlineCapAt !== null && deadlineCapAt <= Date.now()) throw new Error("loop_deadline_expired");
     const steering = this.#store.loops().pendingSteering(loop.loopId);
-    const text = `持续任务目标：${loop.goal}\n资源：${JSON.stringify(loop.resources)}\n检查点：${loop.checkpoint ?? ""}\n上轮摘要：${loop.summary}\n用户补充：${JSON.stringify(steering.map(item => item.text))}${loopResumeNotice(loop.resumedBlockReason)}`;
+    const text = loopCycleInput(loop, steering.map(item => item.text));
     const idempotencyKey = `loop:${loop.loopId}:${loop.generation}`;
     const source: PersonalRequestSource = {
       provider: request.source.provider, connectionScope: request.source.connectionScope, conversationId: request.source.conversationId,

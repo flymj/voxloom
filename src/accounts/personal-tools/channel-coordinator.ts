@@ -1,4 +1,7 @@
 import { loopView } from "../../loops/execution-port.ts";
+import { loopCheckpointBlock } from "../../loops/checkpoint-state.ts";
+import { blockedLoopNotice, loopBlockDedupeKey } from "../../loops/block-notice.ts";
+import { loopResumeNotice } from "../../loops/resume-notice.ts";
 import type { LoopRecord } from "../../loops/store.ts";
 import { loopConversationKey, queueChannelSteering } from "../../loops/channel-steering.ts";
 import { isSilentResult } from "./run-outcome-kind.ts";
@@ -323,6 +326,7 @@ export class ChannelTaskCoordinator {
       await this.#watchPass();
       await this.#followupPass();
       this.#syncLoopStreams();
+      this.#loopBlockPass();
       await this.#decisionPass();
       this.#registrationReceiptPass();
       this.#receiptPass();
@@ -507,7 +511,7 @@ export class ChannelTaskCoordinator {
     const agent=this.#p.loadAgent(frozen.request.agent);
     if (!anchor || !agent || !this.#p.tasks.verifyLoopCycle?.({loopId:loop.loopId,generation:loop.generation,requestId:loop.requestId})) throw new Error("loop_source_changed");
     const steering=this.#p.tasks.loops().takeSteering(loop.loopId,loop.generation);
-    const text = `继续执行持续任务。目标：${loop.goal}\n资源：${JSON.stringify(loop.resources)}\n上次检查点：${loop.checkpoint ?? ""}\n上次摘要：${loop.summary}\n人的补充说明：${JSON.stringify(steering.map(item=>item.text))}\n请自主检查并使用 agent_loop.wait 或 agent_loop.complete 结束本轮。`;
+    const text = `继续执行持续任务。目标：${loop.goal}\n资源：${JSON.stringify(loop.resources)}\n${loopCheckpointBlock(loop.checkpoint,loop.checkpointState,"上次检查点：")}\n上次摘要：${loop.summary}\n人的补充说明：${JSON.stringify(steering.map(item=>item.text))}\n请自主检查并使用 agent_loop.wait 或 agent_loop.complete 结束本轮。${loopResumeNotice(loop.resumedBlockReason)}`;
     const messageId=`loop:${loop.loopId}:${loop.generation}`;
     const origin={loopId:loop.loopId,generation:loop.generation,requestId:loop.requestId};
     if (anchor.provider === "workbench" && anchor.conversationId.startsWith("roomtask:")) {
@@ -1540,6 +1544,52 @@ export class ChannelTaskCoordinator {
         this.#p.ledger.publishLoopStreamState(stream.streamId,{loopId:loop.loopId,status:loop.status,summary:loop.summary,nextWakeAt:loop.nextWakeAt},loop.status === "stopped");
       } catch { /* A concurrent publish or terminal is retried on the next pass. */ }
     }
+  }
+
+  /**
+   * The conversation a blocked loop must be reported to: the intake that admitted (or anchored) it, accepted only when it is
+   * attributed to the same principal, Agent and conversation the loop was frozen with. Static attribution only: a block is often
+   * caused by revoked authority, and the owner is still told where they were already talking.
+   */
+  #loopNoticeAnchor(loop: LoopRecord): IntakeView | null {
+    const frozen = loop.source as { request?: { requestId?: string; userId?: string; agent?: { ownerAccountId: string; agentId: string }; source?: { provider: string; connectionScope: string; conversationId: string } }; intake?: IntakeView } | null;
+    const request = frozen?.request;
+    if (!request?.userId || !request.agent || !request.source) return null;
+    const intake = request.requestId ? this.#p.ledger.findIntakeByRequest(request.requestId) : frozen?.intake ? this.#p.ledger.getIntake(frozen.intake.intakeId) : null;
+    if (!intake || (intake.userId !== null && intake.userId !== request.userId) || intake.agentOwnerId !== request.agent.ownerAccountId || intake.agentId !== request.agent.agentId
+      || intake.provider !== request.source.provider || intake.connectionScope !== request.source.connectionScope || intake.conversationId !== request.source.conversationId || intake.scheduleOrigin) return null;
+    return intake;
+  }
+
+  /**
+   * Tells the owner once per block event that a continuous task stopped. State-based on purpose: every block site (scheduler,
+   * store, settlement, admission) only flips the row, and this pass finds "blocked and not yet told". The delivery is idempotent
+   * on (loop, revision), so two processes may both reach it and only one notice exists; the marker is written after the enqueue.
+   */
+  #loopBlockPass(): void {
+    const store = this.#p.tasks.loops?.();
+    if (!store || typeof store.unnotifiedBlocked !== "function") return;
+    try {
+      for (const loop of store.unnotifiedBlocked()) {
+        let anchor: IntakeView | null = null;
+        try { anchor = this.#loopNoticeAnchor(loop); } catch { continue; /* ledger unreadable: retried next pass */ }
+        if (anchor === null) {
+          // Direct (web/mcp/agent) loops have no conversation, and an unattributable or pruned anchor must not be guessed at.
+          store.markBlockNotified(loop.loopId, loop.revision);
+          const request = (loop.source as { request?: { requestId?: string; userId?: string } } | null)?.request;
+          if (request?.userId && request.requestId) this.#step(request.userId, request.requestId, "channel.loop_block_notice_skipped", "持续任务已停下，但没有可通知的会话", { loop_id: loop.loopId, revision: loop.revision });
+          log("info", "channel-coordinator", "loop_block_notice_skipped", { loopId: loop.loopId, revision: loop.revision });
+          continue;
+        }
+        try {
+          this.#p.ledger.enqueueDelivery({ intakeId: anchor.intakeId, dedupeKey: loopBlockDedupeKey(loop.loopId, loop.revision), kind: "notice", audience: "conversation", targetKind: "conversation",
+            text: blockedLoopNotice(anchor.provider, loop.lastError) });
+        } catch (error) {
+          if (!(error instanceof ChannelLedgerError && error.code === "CONFLICT")) continue; // retried next pass
+        }
+        store.markBlockNotified(loop.loopId, loop.revision);
+      }
+    } catch { /* retried on the next pass */ }
   }
 
   // ---- B. watch ----
