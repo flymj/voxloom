@@ -33,6 +33,8 @@ bun run compile                 # writes dist/voxloom for this host
 VOXLOOM_BUILD_TARGET=bun-linux-x64 bun run compile   # dist/voxloom-linux-x64
 ```
 
+Executor env: a personal-tool approval or account wait parks the run (no held executor slot) whenever the Runtime advertises `personal_authority_resume`; set `VOXLOOM_PERSONAL_AUTHORITY_PARK=0` on the executor to force the older hold path.
+
 OS sandboxing is optional and disabled by default for account and Chat workers.
 Set `VOXLOOM_ACCOUNT_SANDBOX=1` to enable Bubblewrap on Linux or `sandbox-exec`
 on macOS. Only this mode requires executable `/usr/bin/bwrap` and enabled

@@ -4964,16 +4964,17 @@ export class PersonalToolsService implements PersonalHttpService {
    * The wait outlived its window: the call is denied (the model is told and the run goes on) and the person is told through the trace; when the
    * run cannot be continued (executor gone, authority changed) the task ends with a stable reason instead. Never executes anything.
    */
-  async #expireAuthorityPark(request: PersonalAdmittedRequest, park: ParkRecord): Promise<void> {
+  async #expireAuthorityPark(request: PersonalAdmittedRequest, park: ParkRecord, withdrawn = false): Promise<void> {
     const kind = park.authority?.kind ?? "approval";
-    const reason = kind === "approval" ? "approval_expired" : "account_wait_expired";
+    // `withdrawn`: the pending approval was cleared while the call was parked (the account was disconnected or re-validated): nothing can decide it any more.
+    const reason = withdrawn ? "authority_changed" : kind === "approval" ? "approval_expired" : "account_wait_expired";
     try {
       const state: { ended: Promise<void> | null } = { ended: null };
       const live = this.#tracked.get(park.requestId);
       if (live?.finishing != null) { await live.finishing; return; }
       const tracked = this.#authorityTracker(park.userId, request, park, state);
       if (tracked === null) { await state.ended; return; }
-      this.#note(tracked, "task.authority_expired", `${kind === "approval" ? "审批" : "账号连接"}在 ${PARK_TTL_HOURS} 小时内没有处理，已取消这一步`, { reason }, "warn");
+      this.#note(tracked, "task.authority_expired", withdrawn ? "等待确认的操作已失效（工作账号已断开或重新验证），已取消这一步" : `${kind === "approval" ? "审批" : "账号连接"}在 ${PARK_TTL_HOURS} 小时内没有处理，已取消这一步`, { reason }, "warn");
       this.#startAuthorityContinuation(park.userId, tracked, park, "deny_call", reason);
     } catch {
       try {
@@ -4982,6 +4983,11 @@ export class PersonalToolsService implements PersonalHttpService {
         await this.#endParked(tracked, "failed", reason);
       } catch { /* the next sweep tries again */ }
     }
+  }
+
+  /** Whether the approval a parked call waits on no longer exists (cleared by an account change). An unreadable store is not a withdrawal. */
+  #approvalWithdrawn(park: ParkRecord): boolean {
+    try { return !this.#store.listApprovals(park.userId, park.requestId, 100).some(item => item.approvalId === park.authority?.approvalId); } catch { return false; }
   }
 
   /** Whether the task is durably parked on a question (it is waiting for its owner, not lost). */
@@ -5008,6 +5014,8 @@ export class PersonalToolsService implements PersonalHttpService {
           try { request = this.#store.readRequest(park.userId, park.requestId); }
           catch (error) { if (error instanceof PersonalControlError && error.code === "NOT_FOUND") this.#store.parks().remove(park.requestId); continue; }
           const revoked = request.revokedAt !== null;
+          // A pending approval is deleted when its account is disconnected or re-validated: end the parked call now (deny path), not at the TTL.
+          if (!revoked && park.expiresAt > now && park.authority?.kind === "approval" && this.#approvalWithdrawn(park)) { await this.#expireAuthorityPark(request, park, true); ended += 1; continue; }
           if (!revoked && park.expiresAt > now) continue;
           if (!revoked && park.authority !== undefined) { await this.#expireAuthorityPark(request, park); ended += 1; continue; }
           const tracked = live ?? this.#adoptPark(park.userId, request, park, "end").tracked;
