@@ -121,9 +121,57 @@ test("pause cannot turn an uncertain or stopping run into a resumable loop",()=>
  store.recoverUncertain(blocked.loopId,1,"r1",1);
  const current=store.get(blocked.loopId)!;
  expect(()=>store.control(current.loopId,current.revision,"pause",2)).toThrow();
- expect(()=>store.control(current.loopId,current.revision,"resume",2)).toThrow();
  const running=store.start({conversationKey:"b",agentId:"a",goal:"g",source:{},sessionKey:"s",requestId:"r2",now:0});
  const stopping=store.control(running.loopId,running.revision,"stop",1);
  expect(()=>store.control(stopping.loopId,stopping.revision,"pause",2)).toThrow();
  expect(()=>store.control(stopping.loopId,stopping.revision,"resume",2)).toThrow();
+});
+
+test("an owner resume turns a blocked loop into an immediately due waiting loop and keeps its checkpoint and reason", () => {
+ const store=new LoopStore(new Database(":memory:"));
+ const loop=store.start({conversationKey:"a",agentId:"a",goal:"g",source:{},sessionKey:"s",requestId:"r1",now:0});
+ store.wait(loop.loopId,1,{wakeAt:100_000,checkpoint:"cp1",summary:"sum1"},1); store.settle(loop.loopId,1,"r1",2);
+ const claimed=store.claimDue(100_000)!;
+ store.recoverUncertain(claimed.loopId,claimed.generation,claimed.requestId!,100_001);
+ const blocked=store.get(loop.loopId)!;
+ expect(blocked).toMatchObject({status:"blocked",lastError:"Run outcome requires reconciliation",resumedBlockReason:null});
+ expect(()=>store.control(loop.loopId,blocked.revision-1,"resume",100_002)).toThrow("stale_revision");
+ const resumed=store.control(loop.loopId,blocked.revision,"resume",100_002);
+ expect(resumed).toMatchObject({status:"waiting",nextWakeAt:100_002,checkpoint:"cp1",summary:"sum1",goal:"g",revision:blocked.revision+1,
+   lastError:"Run outcome requires reconciliation",resumedBlockReason:"Run outcome requires reconciliation"});
+ // A deferred admission is not a settled cycle: the reason must still reach the next one.
+ const again=store.claimDue(100_003)!;
+ store.deferAdmission(again.loopId,again.generation,again.requestId!,100_004);
+ expect(store.get(loop.loopId)?.resumedBlockReason).toBe("Run outcome requires reconciliation");
+ const next=store.claimDue(100_005)!;
+ expect(next.resumedBlockReason).toBe("Run outcome requires reconciliation");
+ store.wait(next.loopId,next.generation,{wakeAt:200_000,checkpoint:"cp2",summary:"sum2"},100_006);
+ expect(store.settle(next.loopId,next.generation,next.requestId!,100_007)).toMatchObject({status:"waiting",lastError:null,resumedBlockReason:null,checkpoint:"cp2"});
+});
+
+test("a blocked loop can still be stopped, and stopping drops the retained reason; other invalid resumes still throw", () => {
+ const store=new LoopStore(new Database(":memory:"));
+ const loop=store.start({conversationKey:"a",agentId:"a",goal:"g",source:{},sessionKey:"s",requestId:"r1",now:0});
+ store.recoverUncertain(loop.loopId,1,"r1",1);
+ const blocked=store.get(loop.loopId)!;
+ const resumed=store.control(loop.loopId,blocked.revision,"resume",2);
+ const stopped=store.control(loop.loopId,resumed.revision,"stop",3);
+ expect(stopped).toMatchObject({status:"stopped",resumedBlockReason:null});
+ expect(()=>store.control(loop.loopId,stopped.revision,"resume",4)).toThrow("terminal_loop");
+ const running=store.start({conversationKey:"b",agentId:"a",goal:"g",source:{},sessionKey:"s",requestId:"r2",now:0});
+ expect(()=>store.control(running.loopId,running.revision,"resume",1)).toThrow("invalid_transition");
+ const waiting=store.createQueued({conversationKey:"c",agentId:"a",goal:"g",source:{},sessionKey:"s",now:0});
+ expect(()=>store.control(waiting.loopId,waiting.revision,"resume",1)).toThrow("invalid_transition");
+});
+
+test("a block after a resumed cycle replaces the retained reason, and a legacy database gains the column", () => {
+ const db=new Database(":memory:");
+ db.exec("CREATE TABLE agent_loops (loop_id TEXT PRIMARY KEY, conversation_key TEXT NOT NULL, agent_id TEXT NOT NULL, goal TEXT NOT NULL, resources TEXT NOT NULL, source TEXT NOT NULL, session_key TEXT NOT NULL, status TEXT NOT NULL, revision INTEGER NOT NULL, generation INTEGER NOT NULL, request_id TEXT, next_wake_at INTEGER, summary TEXT NOT NULL, checkpoint TEXT, last_error TEXT, updated_at INTEGER NOT NULL, intent TEXT, wake_requested INTEGER NOT NULL DEFAULT 0)");
+ const store=new LoopStore(db);
+ const loop=store.start({conversationKey:"a",agentId:"a",goal:"g",source:{},sessionKey:"s",requestId:"r1",now:0});
+ store.recoverUncertain(loop.loopId,1,"r1",1);
+ store.control(loop.loopId,store.get(loop.loopId)!.revision,"resume",2);
+ const next=store.claimDue(3)!;
+ store.settle(next.loopId,next.generation,next.requestId!,4); // no intent: blocked again
+ expect(store.get(loop.loopId)).toMatchObject({status:"blocked",lastError:"Run ended without a wait or completion intent",resumedBlockReason:null});
 });

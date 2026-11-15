@@ -19,7 +19,8 @@ export function validLoop(value: unknown): value is LoopView {
 /** What a loop in this state can be told to do. A stopping or pausing loop is waiting for the host, so its buttons are off. */
 export function loopActions(status: string): LoopAction[] {
   if (status === "completed" || status === "stopped") return [];
-  if (status === "blocked" || status === "failed") return ["stop"];
+  if (status === "failed") return ["stop"];
+  if (status === "blocked") return ["resume", "stop"];
   if (status === "paused") return ["resume", "stop"];
   return ["wake", "pause", "stop"];
 }

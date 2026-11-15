@@ -117,3 +117,31 @@ test("an expired owner cannot silently renew an old running cycle",()=>{
  scheduler.recover(30001);
  expect(store.get(loop.loopId)?.status).toBe("blocked");
 });
+
+test("a takeover blocks, the scheduler never resumes it, and an explicit resume makes it claimable", async () => {
+ const store=new LoopStore(new Database(":memory:"));
+ const admitted:string[]=[];
+ const scheduler=new LoopScheduler(store,{authorize:async()=>true,admit:async loop=>{admitted.push(loop.loopId);}});
+ scheduler.recover(0);
+ const loop=store.start({conversationKey:"c",agentId:"a",goal:"g",source:{},sessionKey:"s",requestId:"r",now:1});
+ scheduler.recover(30001);
+ expect(store.get(loop.loopId)?.status).toBe("blocked");
+ for (const t of [30002,60_000,200_000]) expect(await scheduler.tick(t)).toBe(false);
+ expect(admitted).toEqual([]);
+ expect(store.get(loop.loopId)?.status).toBe("blocked");
+ store.control(loop.loopId,store.get(loop.loopId)!.revision,"resume",200_001);
+ expect(await scheduler.tick(200_002)).toBe(true);
+ expect(admitted).toEqual([loop.loopId]);
+});
+
+test("a resumed loop whose authority is still revoked is paused, not run", async () => {
+ const store=new LoopStore(new Database(":memory:"));
+ let admitted=0;
+ const scheduler=new LoopScheduler(store,{authorize:async()=>false,admit:async()=>{admitted++;}});
+ const loop=store.start({conversationKey:"c",agentId:"a",goal:"g",source:{},sessionKey:"s",requestId:"r",now:1});
+ store.recoverUncertain(loop.loopId,1,"r",2);
+ store.control(loop.loopId,store.get(loop.loopId)!.revision,"resume",3);
+ await scheduler.tick(4);
+ expect(admitted).toBe(0);
+ expect(store.get(loop.loopId)).toMatchObject({status:"paused",lastError:"Execution authority revoked"});
+});
