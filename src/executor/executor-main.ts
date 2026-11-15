@@ -1223,11 +1223,9 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       });
       created.register(EXECUTOR_METHODS.authoritySupport, {
         params: linkSchemas.empty, result: linkSchemas.authoritySupport, codes: [],
-        // The Runtime advertises it once started; an executor whose Runtime does not (an old one) answers false and the parent keeps the hold path.
-        // OPT-IN (VOXLOOM_PERSONAL_AUTHORITY_PARK=1) until the Runtime can park a personal-authority wait on a run submitted with irrevocable final
-        // delivery (every executor run that streams): today that park fails the run with `personal_authority_wait_conflict` (the delivery decoration
-        // copies the suspension event and drops its private wait evidence). See tests/runtime-host-personal-authority.test.ts (todo).
-        handler: async () => ({ supported: process.env.VOXLOOM_PERSONAL_AUTHORITY_PARK === "1" && (await runtimeFor()).capabilities.personalAuthorityResume === true }),
+        // Answers true when the executor's Runtime advertises `personal_authority_resume`; an old Runtime answers false and the parent keeps the
+        // hold path. VOXLOOM_PERSONAL_AUTHORITY_PARK=0 is the kill switch (forces the hold path).
+        handler: async () => ({ supported: process.env.VOXLOOM_PERSONAL_AUTHORITY_PARK !== "0" && (await runtimeFor()).capabilities.personalAuthorityResume === true }),
       });
       adopt(created);
       return created;

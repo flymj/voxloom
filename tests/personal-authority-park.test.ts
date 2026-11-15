@@ -13,6 +13,7 @@ import { PersonalControlStore } from "../src/accounts/personal-tools/control-sto
 import type { PersonalActionDriver } from "../src/accounts/personal-tools/action-driver.ts";
 import type { PersonalProvider } from "../src/accounts/personal-tools/model.ts";
 import { PARK_TTL_MS } from "../src/accounts/personal-tools/park-store.ts";
+import { failureText } from "../src/accounts/personal-tools/channel-messages.ts";
 import { PersonalToolsService, type PersonalExecutorLink } from "../src/accounts/personal-tools/service.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { writeProvisionsRoot } from "../src/config/provisions.ts";
@@ -232,6 +233,37 @@ test("an approval that waits past the park window is swept: the call is denied (
   expect(await f.service.sweepParks(Date.now() + PARK_TTL_MS + 1_000)).toBe(1);
   await until(async () => (await f.status()) === "completed");
   expect(f.rt.denied).toEqual(["approval_expired"]);
+  expect(f.rt.executed).toBe(0);
+  expect(f.parkRows()).toHaveLength(0);
+});
+
+// Risk (a): a pending approval is deleted when its account is disconnected while the call is parked; nothing could decide it any more.
+test("the account disconnects while the approval is pending: the next sweep ends the parked call through the deny path (authority_changed), not at the park window", async () => {
+  const f = await fixture();
+  await parked(f);
+  expect(await f.service.sweepParks()).toBe(0); // nothing withdrawn yet
+  const revoke = f.side.beginRevoke(f.user, "dws"); f.side.finishRevoke(f.user, "dws", revoke.generation);
+  expect(await f.approvals()).toEqual([]); // the pending approval went with the account
+  expect(await f.service.sweepParks()).toBe(1);
+  await until(async () => (await f.status()) === "completed");
+  expect(f.calls.dispatch[1]!.continuation!.personalAuthority).toMatchObject({ op: "deny_call", code: "authority_changed" });
+  expect(f.rt.denied).toEqual(["authority_changed"]);
+  expect(f.rt.executed).toBe(0);
+  expect(f.parkRows()).toHaveLength(0);
+  expect((await f.service.trace(f.user, f.id, { after: 0, limit: 500 })).steps).toContainEqual(expect.objectContaining({ kind: "task.authority_expired", detail: expect.objectContaining({ reason: "authority_changed" }) }));
+});
+
+// Risk (b): when the continuation cannot start, the task ends with a stable reason that the normal failure delivery turns into the person's text.
+test("an expired approval whose run cannot be continued (executor gone) ends the task failed with approval_expired, the code the failure notice carries", async () => {
+  const f = await fixture();
+  await parked(f);
+  f.state.live = false;
+  expect(await f.service.sweepParks(Date.now() + PARK_TTL_MS + 1_000)).toBe(1);
+  await until(async () => (await f.status()) === "failed");
+  await until(() => f.service.runEventLog.terminal(f.id) !== null);
+  expect(f.service.runEventLog.readPage(f.id, 0, 1000).events.map(entry => entry.event).at(-1)).toEqual({ kind: "terminal", code: "failed", reasonCode: "approval_expired" });
+  expect(failureText("approval_expired", "t1")).toContain("审批");
+  expect(failureText("authority_changed", "t1")).toContain("已失效");
   expect(f.rt.executed).toBe(0);
   expect(f.parkRows()).toHaveLength(0);
 });

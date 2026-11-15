@@ -192,11 +192,23 @@ Slices, in order:
 1. Runtime: host-only resume and cancel for general runs — DONE, Runtime `c14ac6aa` (`personal_authority_waits`,
    `resume_personal_authority`, `cancel_personal_authority`; plain `cancel_run` ends a parked run without re-binding).
 2. VoxLoom: park records of kind approval and account, status reads, `waiting_personal_authority` surfaced instead of
-   failed as unanswerable.
+   failed as unanswerable — DONE (e835fbd4).
 3. VoxLoom: `pre()` answers `wait` instead of holding, behind an executor capability; today's hold stays as the
-   fallback.
-4. VoxLoom: a decision on a parked approval triggers the resume dispatch; expiry, revoke and cancel end it.
-5. VoxLoom: the account-wait variant, with its own expiry.
+   fallback — DONE (e835fbd4). Gate decision (2026-11-16): `run.authoritySupport` answers true whenever the Runtime
+   advertises `personal_authority_resume` (Runtime 8f2b4972 keeps the wait proof through irrevocable final delivery, so
+   streamed executor runs park). `VOXLOOM_PERSONAL_AUTHORITY_PARK=0` on the executor is an opt-out kill switch; a Runtime
+   without the capability keeps the hold path.
+4. VoxLoom: a decision on a parked approval triggers the resume dispatch; expiry, revoke and cancel end it — DONE
+   (e835fbd4), proven with the real executor child and real Runtime (approve, reject, Console restart between park and
+   approve). A real-stack run found that the link schema rejected the Runtime's call ids (`native:<run>:...`) in the park
+   result and the continuation, which failed every real park with `executor_call_failed`; fixed. A pending approval
+   that an account disconnect or re-validation deletes while parked now ends through the deny path at the next sweep
+   (`authority_changed`) instead of waiting for the park window.
+5. VoxLoom: the account-wait variant, with its own expiry — plumbing DONE (park kind `account`, expiry, resume after
+   connect), but the wait is deliberately not produced: a run's plugin snapshot is frozen with the account generation at
+   admission and a reconnect makes a new generation, so a parked call could never pass the grant check again. A missing or
+   disconnected account is denied (`personal_authority_changed`) as before and the owner starts a fresh task after
+   connecting. Revisit only together with re-freezing the snapshot on reconnect.
 
 Rules kept: no automatic re-execution after an unknown outcome; a resume may wait again, so the park record tracks the
 wait revision.

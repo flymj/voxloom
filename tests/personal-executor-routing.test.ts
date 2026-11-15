@@ -174,7 +174,7 @@ async function fixture(options: { scripts?: Record<string, Step[]>; maxTaskRunti
       cancelParkedRun: (runtimeRunId: string) => { calls.cancelParked.push(runtimeRunId); return server!.cancelParkedRun(runtimeRunId); },
     }),
   };
-  const service = new PersonalToolsService({
+  const serviceOptions: ConstructorParameters<typeof PersonalToolsService>[0] = {
     platformRoot: root, isUserEnabled: () => true,
     ...(options.mcpTtlMs === undefined ? {} : { mcpConfirmationTtlMs: options.mcpTtlMs }),
     ...(options.machines === undefined ? {} : { machines: options.machines }),
@@ -191,17 +191,21 @@ async function fixture(options: { scripts?: Record<string, Step[]>; maxTaskRunti
       executor: { link: () => (server === null ? null : observed), ...(options.mode ? { mode: options.mode } : {}),
       ...(options.dedicated === undefined ? {} : { dedicated: () => options.dedicated!() ? { link: () => server === null ? null : observed, boundaryVerified: options.boundary ?? (() => true) } : null }),
       boundaryVerified: options.boundary ?? (() => true) /* explicit test seam: production default is never-verified */ }, driver, loadAgent: (_p, ref) => registry.getAgent(ref.agentId) ?? loadTenantAgentDefinition(_p, ref) },
-  });
+  };
+  let service = new PersonalToolsService(serviceOptions as never);
   cleanups.push(() => service.close());
 
   const linkDir = tmp("exe-link-"); chmodSync(linkDir, 0o750);
   const executorRoot = tmp("exe-root-"); chmodSync(executorRoot, 0o700);
   const secretFile = join(tmp("exe-sec-"), "secret"); writeFileSync(secretFile, `${SECRET}\n`, { mode: 0o600 });
-  server = await startPersonalExecutorLink({
-    config: { linkDir, linkGroupGid: GID, secretFile },
-    callbacks: service.executorCallbacks()!, platformRoot: root,
-  });
-  expect(server).not.toBeNull();
+  const startLink = async () => {
+    server = await startPersonalExecutorLink({
+      config: { linkDir, linkGroupGid: GID, secretFile },
+      callbacks: service.executorCallbacks()!, platformRoot: root,
+    });
+    expect(server).not.toBeNull();
+  };
+  await startLink();
   cleanups.push(() => server!.stop());
 
   const stderr = { text: "" };
@@ -243,7 +247,20 @@ async function fixture(options: { scripts?: Record<string, Step[]>; maxTaskRunti
       await Bun.sleep(25);
     }
   };
-  return { root, paths, executorRoot, secretFile, linkDir, proxy, upstream, service, server: server!, side, driverCalls, calls, connect, input, until, spawnExecutor, stderr, proc: () => proc!, registry, agentRegistry, userId, kbCalls, kbSecret };
+  /**
+   * A Console restart: the service stops (its in-memory tasks are gone) and a new one starts on the same data root with a new link server; the real
+   * executor child, which holds nothing for a parked run, reconnects. Everything the new service knows comes from the durable records.
+   */
+  const restartService = async () => {
+    await service.shutdown(); service.close();
+    await server!.stop();
+    service = new PersonalToolsService(serviceOptions as never);
+    cleanups.push(() => service.close());
+    await startLink();
+    const end = Date.now() + 60_000;
+    while (!server!.isLive() || server!.parkSupport() !== true || server!.authoritySupport?.() === null) { if (Date.now() > end) throw new Error("executor did not reconnect: " + stderr.text.slice(0, 300)); await Bun.sleep(25); }
+  };
+  return { root, paths, executorRoot, secretFile, linkDir, proxy, upstream, get service() { return service; }, restartService, get server() { return server!; }, side, driverCalls, calls, connect, input, until, spawnExecutor, stderr, proc: () => proc!, registry, agentRegistry, userId, kbCalls, kbSecret };
 }
 
 const waitingApproval = (v: PersonalTaskView) => v.status === "waiting_for_approval" && v.approvals.length === 1;
@@ -258,6 +275,10 @@ function* files(dir: string): Generator<string> {
     if (entry.isDirectory()) yield* files(full); else if (entry.isFile()) yield full;
   }
 }
+const parkRows = (root: string, id: string) => {
+  const db = new Database(join(root, "control/personal-tools.sqlite"), { readonly: true });
+  try { return db.query("SELECT * FROM personal_task_parks WHERE request_id=?").all(id) as Array<Record<string, unknown>>; } finally { db.close(); }
+};
 const noInProcessRuntime = () => expect(hostStarts!).toHaveBeenCalledTimes(0);
 
 describe("personal tasks over the executor link (real executor child)", () => {
@@ -798,11 +819,84 @@ describe("personal tasks over the executor link (real executor child)", () => {
     noInProcessRuntime();
   }, 180_000);
 
-  // BLOCKED by a Runtime defect: with irrevocable final delivery (every streaming executor run) a personal-authority park fails the run with
-  // personal_authority_wait_conflict, so the executor does not advertise the park path unless VOXLOOM_PERSONAL_AUTHORITY_PARK=1. The park-path
-  // scenarios (approve resumes the same run once; reject denies the call) are covered with the real Runtime in-process
-  // (tests/runtime-host-personal-authority.test.ts) and through the service with a contract-faithful link (tests/personal-authority-park.test.ts).
-  test.todo("park path (real executor + real Runtime): approval parks the run, approve resumes the same run and executes exactly once", () => {});
+  test("park path (real executor + real Runtime): approval parks the run, approve resumes the same run and executes exactly once", async () => {
+    const f = await fixture({ scripts: { "MARK-PARK-2": [create("MARK-PARK-2")] }, park: true });
+    const created = await f.service.createTask(A, f.input("MARK-PARK-2"));
+    const id = created.request.requestId;
+    const waiting = await f.until(id, waitingApproval);
+    // Parked, not held: the round closed, the executor released the run, nothing executed.
+    // The approval is visible the moment the port answers wait; the round closes when the run result reaches the parent.
+    for (let i = 0; i < 400 && f.side.runtimeSlotPhase(A, id) !== "closed"; i += 1) await Bun.sleep(25);
+    expect(f.side.runtimeSlotPhase(A, id)).toBe("closed");
+    expect(f.calls.release).toEqual(f.calls.runRefs);
+    expect(f.driverCalls).toHaveLength(0);
+    expect(f.server.authoritySupport?.()).toBe(true);
+    expect(parkRows(f.root, id)).toMatchObject([{ kind: "approval", wait_revision: 1, approval_id: waiting.approvals[0]!.approvalId }]);
+    const approval = waiting.approvals[0]!;
+    await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "approve");
+    const done = await f.until(id, (v) => v.status === "completed");
+    expect(f.driverCalls).toHaveLength(1);
+    expect(f.driverCalls[0]!.action).toMatchObject({ actionId: "dws.todo.self.create" });
+    // One continuation dispatch for the SAME Runtime run; no executor resume, no cancel.
+    expect(f.calls.dispatch).toHaveLength(2);
+    expect(f.calls.resume).toBe(0);
+    expect(f.calls.runRefs[1]).toBe(f.calls.runRefs[0]);
+    expect(f.calls.dispatchArgs[1]!.continuation).toMatchObject({ runRef: f.calls.runRefs[0], personalAuthority: { op: "resume" } });
+    expect(f.calls.cancel).toBe(0);
+    expect(f.calls.cancelParked).toEqual([]);
+    expect(done.approvals.map((a) => a.state)).not.toContain("pending");
+    await expect(f.service.decideApproval(A, id, approval.approvalId, approval.revision, "approve")).rejects.toMatchObject({ code: "CONFLICT" });
+    await quiet(() => f.driverCalls.length === 1, 100);
+    expect(f.driverCalls).toHaveLength(1);
+    for (let i = 0; i < 400 && f.side.runtimeSlotPhase(A, id) !== "closed"; i += 1) await Bun.sleep(25);
+    expect(f.side.runtimeSlotPhase(A, id)).toBe("closed");
+    noInProcessRuntime();
+  }, 180_000);
+
+  test("park path (real executor): reject denies the call over the same run, the model sees the denial, nothing executes", async () => {
+    const f = await fixture({ scripts: { "MARK-PARK-3": [create("MARK-PARK-3")] }, park: true });
+    const created = await f.service.createTask(A, f.input("MARK-PARK-3"));
+    const id = created.request.requestId;
+    const waiting = await f.until(id, waitingApproval);
+    for (let i = 0; i < 400 && f.side.runtimeSlotPhase(A, id) !== "closed"; i += 1) await Bun.sleep(25);
+    expect(f.side.runtimeSlotPhase(A, id)).toBe("closed");
+    const approval = waiting.approvals[0]!;
+    
+    await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "reject");
+    const done = await f.until(id, (v) => v.status === "completed" || v.status === "failed");
+    expect(done.status).toBe("completed");
+    expect(done.approvals.map((a) => a.state)).toEqual(["rejected"]);
+    expect(f.driverCalls).toHaveLength(0);
+    expect(f.calls.dispatch).toHaveLength(2);
+    expect(f.calls.runRefs[1]).toBe(f.calls.runRefs[0]);
+    expect(f.calls.dispatchArgs[1]!.continuation).toMatchObject({ personalAuthority: { op: "deny_call" } });
+    expect(f.upstream.log.toolResults.join(" ")).toMatch(/denied/u);
+    noInProcessRuntime();
+  }, 180_000);
+
+  test("park path (real executor): a Console restart between the park and the approval loses nothing; the approval resumes the same Runtime run once", async () => {
+    const f = await fixture({ scripts: { "MARK-PARK-4": [create("MARK-PARK-4")] }, park: true });
+    const created = await f.service.createTask(A, f.input("MARK-PARK-4"));
+    const id = created.request.requestId;
+    const waiting = await f.until(id, waitingApproval);
+    for (let i = 0; i < 400 && f.side.runtimeSlotPhase(A, id) !== "closed"; i += 1) await Bun.sleep(25);
+    expect(f.side.runtimeSlotPhase(A, id)).toBe("closed");
+    expect(parkRows(f.root, id)).toHaveLength(1);
+    const approval = waiting.approvals[0]!;
+    await f.restartService();
+    // Not in memory any more, but the durable record says what it waits for.
+    const after = await f.until(id, waitingApproval);
+    expect(after.approvals[0]!.approvalId).toBe(approval.approvalId);
+    expect(f.driverCalls).toHaveLength(0);
+    await f.service.decideApproval(A, id, approval.approvalId, after.approvals[0]!.revision, "approve");
+    await f.until(id, (v) => v.status === "completed");
+    expect(f.driverCalls).toHaveLength(1);
+    expect(f.calls.runRefs[1]).toBe(f.calls.runRefs[0]);
+    expect(f.calls.resume).toBe(0);
+    expect(f.calls.cancel).toBe(0);
+    expect(parkRows(f.root, id)).toHaveLength(0);
+    noInProcessRuntime();
+  }, 180_000);
 
   test("reject: zero driver calls, the run ends normally", async () => {
     const f = await fixture({ scripts: { "MARK-3": [create("MARK-3")] } });
@@ -848,6 +942,23 @@ describe("personal tasks over the executor link (real executor child)", () => {
     const fresh = await f.service.createTask(A, f.input("MARK-5"));
     await f.until(fresh.request.requestId, (v) => v.status === "completed");
     expect(f.driverCalls).toHaveLength(1);
+    noInProcessRuntime();
+  }, 180_000);
+
+  // Decided (Step 3, S3.5): an account wait is NOT parked. The run's plugin snapshot is frozen at admission with the account generation, and a
+  // reconnect always creates a new generation, so a parked call could never pass the grant check again; denying now is the honest answer and the
+  // owner starts a fresh task after connecting. The hold path's order (grant check first) is unchanged.
+  test("park path (real executor): an absent account is denied for the captured run, it does not park (no wait record, the task ends)", async () => {
+    const f = await fixture({ scripts: { "MARK-PARK-ACCT": [SEARCH] }, connect: [], park: true });
+    const created = await f.service.createTask(A, f.input("MARK-PARK-ACCT"));
+    const id = created.request.requestId;
+    await f.until(id, (v) => v.status === "completed");
+    expect(f.driverCalls).toHaveLength(0);
+    expect(parkRows(f.root, id)).toHaveLength(0);
+    expect(f.calls.dispatch).toHaveLength(1);
+    const steps = (await f.service.trace(A, id, { after: 0, limit: 500 })).steps;
+    expect(steps).toContainEqual(expect.objectContaining({ kind: "authorize.deny", detail: expect.objectContaining({ code: "personal_authority_changed" }) }));
+    expect(steps.map((step) => step.kind)).not.toContain("task.waiting_for_account");
     noInProcessRuntime();
   }, 180_000);
 

@@ -149,8 +149,49 @@ test("a resume the host port refuses leaves the call parked with nothing execute
   } finally { await second.close(); }
 }, 60_000);
 
-// BLOCKER (Runtime): a run submitted with irrevocable final delivery (RuntimeHost does this whenever onOutput is given, i.e. for every executor run)
-// fails with `personal_authority_wait_conflict` when it parks on a personal-authority wait: the delivery decoration copies the run.suspended payload,
-// so the private wait evidence keyed by that payload object is lost. Until that is fixed the executor does not advertise the park path
-// (VOXLOOM_PERSONAL_AUTHORITY_PARK=1 opts in). Enable this test when the Runtime keeps the evidence through the decoration.
-test.todo("a run submitted with a live output stream (irrevocable final delivery, as the executor does) can park on a personal-authority wait", () => {});
+// The executor submits every run with a live output stream, which makes the Runtime use irrevocable final delivery. The park must survive that
+// (Runtime 8f2b4972 decorates the suspension payload in place, so the private wait proof is kept), and the final delivery is still honoured.
+const streamed = (out: unknown[]) => ({ onOutput: async (event: unknown) => { out.push(event); } });
+
+test("a run submitted with a live output stream (irrevocable final delivery, as the executor does) parks, resumes in a fresh host and delivers once", async () => {
+  const root = newRoot();
+  const first = await boot(root, [WAIT("approval-1")]);
+  const out1: unknown[] = [];
+  const parked = await first.host.run(base("pa-5"), streamed(out1));
+  expect(parked).toMatchObject({ waitingForInput: true, waitingStatus: "waiting_personal_authority", personalAuthority: { revision: 1, waitRef: "approval-1", reason: "approval" } });
+  expect(typeof parked.personalAuthority!.callId).toBe("string");
+  expect(first.p.executes()).toBe(0);
+  await first.close();
+  const second = await boot(root, []);
+  const out2: Array<{ type?: string; data?: Record<string, unknown>; text?: string }> = [];
+  try {
+    const done = await second.host.run(settle(parked, "resume", "res-s", "pa-5"), streamed(out2));
+    expect(done.runtimeRunId).toBe(parked.runtimeRunId);
+    expect(done.status).toBe("completed");
+    expect(done.waitingForInput).toBeUndefined();
+    expect(done.errorText).toBe("");
+    expect(second.p.executes()).toBe(1);
+    expect(JSON.stringify(out2)).toContain("Done.");
+    // A retried dispatch with the same resume id replays: nothing executes twice.
+    await second.host.run(settle(parked, "resume", "res-s", "pa-5"), streamed([])).catch(() => undefined);
+    expect(second.p.executes()).toBe(1);
+  } finally { await second.close(); }
+}, 90_000);
+
+test("streamed run: deny_call ends the parked wait, nothing executes and the final delivery completes", async () => {
+  const root = newRoot();
+  const requests: llmGateway.ModelRequest[] = [];
+  const first = await boot(root, [WAIT("approval-1")], requests);
+  const parked = await first.host.run(base("pa-6"), streamed([]));
+  expect(parked.waitingStatus).toBe("waiting_personal_authority");
+  await first.close();
+  const second = await boot(root, [], requests);
+  try {
+    const done = await second.host.run(settle(parked, "deny_call", "can-s", "pa-6"), streamed([]));
+    expect(done.status).toBe("completed");
+    expect(done.errorText).toBe("");
+    expect(second.p.executes()).toBe(0);
+    const tool = requests.findLast(r => r.messages.some(m => m.role === "tool"))!.messages.filter(m => m.role === "tool").map(m => String(m.content)).join("\n");
+    expect(tool).toContain("\"status\": \"denied\"");
+  } finally { await second.close(); }
+}, 90_000);

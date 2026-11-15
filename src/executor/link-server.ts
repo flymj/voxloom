@@ -197,8 +197,8 @@ export const linkSchemas = {
     continuation: z.object({ baseCorrelationId: z.string().min(1).max(512), instructionRevision: z.number().int().nonnegative().optional(),
       /** Step 3: settle a parked personal-authority wait (resume / deny the call / cancel the run) instead of answering a question. */
       personalAuthority: z.discriminatedUnion("op", [
-        z.object({ op: z.literal("resume"), callId: id256, expectedWaitRevision: z.number().int().min(1), resumeId: id256 }).strict(),
-        z.object({ op: z.enum(["deny_call", "cancel_run"]), callId: id256, expectedWaitRevision: z.number().int().min(1), cancelId: id256, code: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/) }).strict(),
+        z.object({ op: z.literal("resume"), callId, expectedWaitRevision: z.number().int().min(1), resumeId: id256 }).strict(),
+        z.object({ op: z.enum(["deny_call", "cancel_run"]), callId, expectedWaitRevision: z.number().int().min(1), cancelId: id256, code: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/) }).strict(),
       ]).optional() }).strict().optional(),
   }).strict(),
   workspaceSeedParams: z.object({
@@ -274,7 +274,7 @@ export const linkSchemas = {
     resultText: z.string().max(RUN_EVENT_BODY_MAX_CHARS).optional(),
     questionInteraction: z.object({ questionId: z.string().min(1).max(512), choices: questionChoiceLabelsSchema }).strict().optional(),
     /** Step 3: with `waitingStatus: "waiting_personal_authority"`, what the parent needs to resume or end that call. */
-    personalAuthority: z.object({ callId: id256, revision: z.number().int().min(1), waitRef: id256, reason: z.enum(["approval", "account"]),
+    personalAuthority: z.object({ callId, revision: z.number().int().min(1), waitRef: id256, reason: z.enum(["approval", "account"]),
       denied: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).optional() }).strict().optional(),
     eventDelivery: z.object({
       state: z.literal("lost"), runRound: z.number().int().min(1).max(10_000),

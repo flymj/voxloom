@@ -94,6 +94,7 @@ const REASONS: Record<string, Reason> = {
   question_expired: { sentence: `这个问题在 ${PARK_TTL_HOURS} 小时内没有收到回复，任务已结束。`, resumable: false },
   approval_expired: { sentence: `审批在 ${PARK_TTL_HOURS} 小时内没有处理，已取消这一步，任务已结束。`, resumable: false },
   account_wait_expired: { sentence: `等待连接工作账号超过 ${PARK_TTL_HOURS} 小时，已取消这一步，任务已结束。`, resumable: false },
+  authority_changed: { sentence: "等待确认的操作已失效（工作账号已断开或重新验证），已取消这一步，任务已结束。", resumable: false },
   park_scope_lost: { sentence: "等待你回复期间 Console 重启了，任务用到的知识库或工具连接已失效，无法接着做，任务已结束。请重新发起。", resumable: false },
   park_continuation_lost: { sentence: "等待回复的运行已无法继续（执行服务已丢失它），任务已结束。", resumable: false },
   park_record_failed: { sentence: "无法保存任务的等待状态，任务已结束。", resumable: true },
