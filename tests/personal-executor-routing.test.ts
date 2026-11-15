@@ -168,6 +168,8 @@ async function fixture(options: { scripts?: Record<string, Step[]>; maxTaskRunti
     // C1.2: only a fixture that asks for it advertises park support; every other scenario keeps exercising the legacy shape.
     ...(options.park !== true ? {} : {
       parkSupport: () => server!.parkSupport(),
+      // Step 3: the executor's real Runtime advertises personal_authority_resume, so an approval wait parks instead of holding.
+      authoritySupport: () => server!.authoritySupport?.() ?? null,
       releaseParkedRun: (ref: string) => { calls.release.push(ref); return server!.releaseParkedRun(ref); },
       cancelParkedRun: (runtimeRunId: string) => { calls.cancelParked.push(runtimeRunId); return server!.cancelParkedRun(runtimeRunId); },
     }),
@@ -216,7 +218,7 @@ async function fixture(options: { scripts?: Record<string, Step[]>; maxTaskRunti
     while (!server!.isLive()) { if (Date.now() > end) throw new Error("executor did not connect: " + stderr.text.slice(0, 300)); await Bun.sleep(25); }
   };
   if (options.spawn !== false) await spawnExecutor();
-  if (options.park === true && options.spawn !== false) { const end = Date.now() + 30_000; while (server!.parkSupport() !== true) { if (Date.now() > end) throw new Error("park support was not reported"); await Bun.sleep(25); } }
+  if (options.park === true && options.spawn !== false) { const end = Date.now() + 30_000; while (server!.parkSupport() !== true || server!.authoritySupport?.() === null) { if (Date.now() > end) throw new Error("park support was not reported"); await Bun.sleep(25); } }
 
   const side = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => side.close());
   const connect = (provider: PersonalProvider) => {
@@ -795,6 +797,12 @@ describe("personal tasks over the executor link (real executor child)", () => {
     expect(f.driverCalls).toHaveLength(1);
     noInProcessRuntime();
   }, 180_000);
+
+  // BLOCKED by a Runtime defect: with irrevocable final delivery (every streaming executor run) a personal-authority park fails the run with
+  // personal_authority_wait_conflict, so the executor does not advertise the park path unless VOXLOOM_PERSONAL_AUTHORITY_PARK=1. The park-path
+  // scenarios (approve resumes the same run once; reject denies the call) are covered with the real Runtime in-process
+  // (tests/runtime-host-personal-authority.test.ts) and through the service with a contract-faithful link (tests/personal-authority-park.test.ts).
+  test.todo("park path (real executor + real Runtime): approval parks the run, approve resumes the same run and executes exactly once", () => {});
 
   test("reject: zero driver calls, the run ends normally", async () => {
     const f = await fixture({ scripts: { "MARK-3": [create("MARK-3")] } });

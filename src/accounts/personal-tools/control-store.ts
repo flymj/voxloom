@@ -101,6 +101,11 @@ export interface PersonalRecoveryResult { generations: number[]; sessionId: stri
 export interface PersonalRecoveryDryRun extends PersonalRecoveryResult { sessionsExpiredOnOpen: number }
 
 const APPROVAL_TTL = 600_000;
+/**
+ * Step 3: a request whose run does not wait live (the park path) may be pending longer than a held run would be. Only the PENDING
+ * review gets this window; once the owner approves, validity is clamped to APPROVAL_TTL from the decision (see `approve`).
+ */
+const MAX_PENDING_APPROVAL_TTL = 72 * 3_600_000;
 // Bun/Node isAsyncFunction misses bound async functions, which retain this prototype.
 const ASYNC_FUNCTION_PROTOTYPE: object = Object.getPrototypeOf(async () => {});
 function statIfPresent(path: string) {
@@ -1363,8 +1368,9 @@ export class PersonalControlStore {
     if (!operation) fail("NOT_FOUND");
     return operation;
   }
-  #activeOperation(row: RequestRow, operation: OperationRow): void {
-    this.#boundRuntime(row);
+  /** `parked`: the call's round is closed (Step 3), so no runtime slot is bound; every other check stays. */
+  #activeOperation(row: RequestRow, operation: OperationRow, parked = false): void {
+    if (parked) this.#live(row); else this.#boundRuntime(row);
     const descriptor = this.#operationDescriptor(row, operation);
     const pin = this.#pin(row.request_id, descriptor.provider);
     this.#usable(row, descriptor, pin);
@@ -2547,7 +2553,8 @@ export class PersonalControlStore {
    * Parent captures the actual connection object, NEVER a browser/worker JSON object. First bound
    * logical IDs are immutable. Capture survives COMMIT uncertainty and cannot switch connections.
    */
-  bindReservedRuntime(handle: PersonalRuntimeClaim, connection: object, logical: PersonalRuntimeLogicalIds, now?: number): PersonalAdmittedRequest {
+  bindReservedRuntime(handle: PersonalRuntimeClaim, connection: object, logical: PersonalRuntimeLogicalIds, now?: number,
+    options?: { keepApprovalForCall?: string }): PersonalAdmittedRequest {
     const owner = this.#runtimeOwner(handle);
     return this.#decision(owner.userId, now, () => {
       if (!connection || typeof connection !== "object" || isProxy(connection)) fail("INVALID_INPUT");
@@ -2580,7 +2587,14 @@ export class PersonalControlStore {
       for (const operation of operations) {
         this.#changed(this.#db.query("UPDATE personal_operations SET runtime_json=?,revision=? WHERE operation_id=? AND revision=? AND released_at IS NULL")
           .run(value, next(operation.revision), operation.operation_id, operation.revision).changes);
-        this.#db.query("DELETE FROM personal_approvals WHERE operation_id=? AND state NOT IN ('consumed','rejected')").run(operation.operation_id);
+        // Step 3: the review of the call a PARKED run waits on survives the new generation. It is re-stamped to the same tuple under the
+        // new assignment (call, action and arguments digest are unchanged; state, revision and expiry are kept), so it is still single-use,
+        // still expires and is still matched against the exact operation. Every other open review of an unreleased operation is dropped.
+        if (options?.keepApprovalForCall !== undefined && operation.call_id === options.keepApprovalForCall) {
+          const restamped = this.#operation(this.#request(owner.userId, owner.requestId), operation.operation_id);
+          this.#db.query("UPDATE personal_approvals SET operation_revision=?,operation_json=? WHERE operation_id=? AND state IN ('pending','approved')")
+            .run(restamped.revision, operationTuple(restamped), operation.operation_id);
+        } else this.#db.query("DELETE FROM personal_approvals WHERE operation_id=? AND state NOT IN ('consumed','rejected')").run(operation.operation_id);
       }
       this.#changed(this.#db.query("UPDATE personal_runtime_claims SET connection_ref=? WHERE ticket=? AND phase='starting'")
         .run(owner.capture.ref, owner.ticket).changes);
@@ -2771,6 +2785,14 @@ export class PersonalControlStore {
   readOperation(userId: string, requestId: string, operationId: string): PersonalOperationView {
     return this.#decision(userId, undefined, () => operationView(this.#operation(this.#request(userId, requestId), operationId)));
   }
+  /** Step 3: the operation a Runtime call id registered for this request (the parked call), or null. Read-only. */
+  operationForCall(userId: string, requestId: string, callId: string): PersonalOperationView | null {
+    return this.#decision(userId, undefined, () => {
+      const row = this.#request(userId, requestId);
+      const operation = this.#db.query<OperationRow, [string, string]>("SELECT * FROM personal_operations WHERE request_id=? AND call_id=?").get(row.request_id, callId);
+      return operation === null ? null : operationView(operation);
+    });
+  }
   /** How many operations of this owner's request the parent has let execute (released), i.e. whether the task touched personal data. */
   countReleasedOperations(userId: string, requestId: string): number {
     return this.#decision(userId, undefined, () => {
@@ -2823,8 +2845,9 @@ export class PersonalControlStore {
       || approval.operation_json !== operationTuple(operation) || time < approval.created_at || time >= approval.expires_at) fail("CONFLICT");
   }
   /** One unconsumed review per write; expired reviews may be replaced only before release. */
-  createApproval(userId: string, requestId: string, operationId: string, assignment: PersonalRuntimeAssignment, now?: number): PersonalApprovalView {
+  createApproval(userId: string, requestId: string, operationId: string, assignment: PersonalRuntimeAssignment, now?: number, pendingTtlMs?: number): PersonalApprovalView {
     return this.#decision(userId, now, (time) => {
+      if (pendingTtlMs !== undefined) { integer(pendingTtlMs, 1); if (pendingTtlMs > MAX_PENDING_APPROVAL_TTL) fail("INVALID_INPUT"); }
       const row = this.#request(userId, requestId); const operation = this.#operation(row, operationId);
       this.#assigned(row, assignment); this.#activeOperation(row, operation);
       if (operation.approval_class !== "caller_exact" || operation.released_at !== null) fail("CONFLICT");
@@ -2834,7 +2857,7 @@ export class PersonalControlStore {
         if (time < existing.expires_at) { this.#matchApproval(operation, existing, time); return approvalView(existing); }
         this.#changed(this.#db.query("DELETE FROM personal_approvals WHERE approval_id=? AND state NOT IN ('consumed','rejected')").run(existing.approval_id).changes);
       }
-      const approvalId = randomUUID(); const expiresAt = integer(time + APPROVAL_TTL);
+      const approvalId = randomUUID(); const expiresAt = integer(time + (pendingTtlMs ?? APPROVAL_TTL));
       this.#db.query(`INSERT INTO personal_approvals(approval_id,request_id,operation_id,operation_revision,operation_json,created_at,expires_at)
         VALUES(?,?,?,?,?,?,?)`).run(approvalId, requestId, operationId, operation.revision, operationTuple(operation), time, expiresAt);
       return approvalView(this.#approval(row, approvalId));
@@ -2851,16 +2874,18 @@ export class PersonalControlStore {
     });
   }
   /** Browser-authenticated caller CAS, never a model confirmation flag. Clock is sampled inside lock. */
-  approve(userId: string, requestId: string, approvalId: string, expectedApprovalRevision: number, now?: number): PersonalApprovalView {
+  approve(userId: string, requestId: string, approvalId: string, expectedApprovalRevision: number, now?: number, parked = false): PersonalApprovalView {
     return this.#decision(userId, now, (time) => {
       integer(expectedApprovalRevision);
       const row = this.#request(userId, requestId); this.#live(row);
       const approval = this.#approval(row, approvalId); const operation = this.#operation(row, approval.operation_id);
-      this.#activeOperation(row, operation); this.#matchApproval(operation, approval, time);
+      this.#activeOperation(row, operation, parked); this.#matchApproval(operation, approval, time);
       if (approval.state !== "pending" || approval.revision !== expectedApprovalRevision) fail("CONFLICT");
-      this.#changed(this.#db.query("UPDATE personal_approvals SET state='approved',revision=? WHERE approval_id=? AND revision=? AND state='pending'")
-        .run(next(approval.revision), approvalId, expectedApprovalRevision).changes);
-      return approvalView({ ...approval, state: "approved", revision: next(approval.revision) });
+      // A granted approval is valid for APPROVAL_TTL from the decision at most: a long-pending review (parked run) does not buy a long-lived grant.
+      const grantedUntil = Math.min(approval.expires_at, integer(time + APPROVAL_TTL));
+      this.#changed(this.#db.query("UPDATE personal_approvals SET state='approved',revision=?,expires_at=? WHERE approval_id=? AND revision=? AND state='pending'")
+        .run(next(approval.revision), grantedUntil, approvalId, expectedApprovalRevision).changes);
+      return approvalView({ ...approval, state: "approved", revision: next(approval.revision), expires_at: grantedUntil });
     });
   }
   /** Caller CAS pending -> rejected. Durable: never re-approved, replaced, or cleared by repin/revoke cleanup. */

@@ -18,6 +18,21 @@ const MAX_FROZEN_INPUT_BYTES = 8 * 1024;
 
 export interface ParkInteraction { token: string; choices: string[] }
 
+/**
+ * Step 3: what a park of kind `approval` / `account` waits on (a Runtime `waiting_personal_authority` call). Absent on a question park.
+ * `callId` and `waitRevision` are the Runtime's; `operationId` / `approvalId` are this host's ids for an approval wait, `provider` the
+ * account an account wait needs. Ids only: nothing here grants anything.
+ */
+export interface ParkAuthority {
+  kind: "approval" | "account";
+  callId: string;
+  waitRevision: number;
+  waitRef: string;
+  operationId: string | null;
+  approvalId: string | null;
+  provider: string | null;
+}
+
 export interface ParkRecord {
   requestId: string;
   userId: string;
@@ -52,6 +67,8 @@ export interface ParkRecord {
   rehearsal: boolean;
   rehearsalWrite: boolean;
   frozenInput: FrozenContinuationInput;
+  /** Step 3: set for an approval / account park (the question is then ""). */
+  authority?: ParkAuthority;
 }
 
 /**
@@ -85,6 +102,7 @@ interface Row {
   executor_dedicated: number; session_key: string | null; slot_generation: number; question: string; token: string | null; choices_json: string | null;
   question_round: number; question_seq: number | null; replies: number; run_round: number; max_wall_seconds: number | null; deadline_cap_at: number | null;
   parked_at: number; expires_at: number; scope_held: number; rehearsal: number; rehearsal_write: number; input_json: string;
+  kind: string | null; call_id: string | null; wait_revision: number | null; wait_ref: string | null; operation_id: string | null; approval_id: string | null; provider: string | null;
 }
 
 function record(row: Row): ParkRecord {
@@ -95,6 +113,9 @@ function record(row: Row): ParkRecord {
     questionRound: row.question_round, questionSeq: row.question_seq, replies: row.replies, runRound: row.run_round,
     maxWallSeconds: row.max_wall_seconds, deadlineCapAt: row.deadline_cap_at, parkedAt: row.parked_at, expiresAt: row.expires_at,
     scopeHeld: row.scope_held === 1, rehearsal: row.rehearsal === 1, rehearsalWrite: row.rehearsal_write === 1, frozenInput: JSON.parse(row.input_json) as FrozenContinuationInput,
+    ...((row.kind === "approval" || row.kind === "account") && row.call_id !== null && row.wait_revision !== null && row.wait_ref !== null
+      ? { authority: { kind: row.kind, callId: row.call_id, waitRevision: row.wait_revision, waitRef: row.wait_ref, operationId: row.operation_id, approvalId: row.approval_id, provider: row.provider } }
+      : {}),
   };
 }
 
@@ -115,16 +136,22 @@ export class TaskParkStore {
       rehearsal_write INTEGER NOT NULL CHECK(rehearsal_write IN (0,1)), input_json TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS personal_task_parks_expiry ON personal_task_parks(expires_at);`);
+    // Step 3: additive columns for approval / account parks (an older table is upgraded in place; the schema version does not move).
+    const have = new Set(db.query<{ name: string }, []>("PRAGMA table_info(personal_task_parks)").all().map(column => column.name));
+    for (const [name, type] of [["kind", "TEXT"], ["call_id", "TEXT"], ["wait_revision", "INTEGER"], ["wait_ref", "TEXT"], ["operation_id", "TEXT"], ["approval_id", "TEXT"], ["provider", "TEXT"]] as const) {
+      if (!have.has(name)) db.exec(`ALTER TABLE personal_task_parks ADD COLUMN ${name} ${type}`);
+    }
   }
 
   /** Writes (or replaces: a second question of the same run is a new park) the record of a parked task. */
   put(p: ParkRecord): void {
     this.db.query(`INSERT OR REPLACE INTO personal_task_parks(request_id,user_id,runtime_run_id,execution_run_id,run_ref,base_correlation_id,executor_dedicated,session_key,
       slot_generation,question,token,choices_json,question_round,question_seq,replies,run_round,max_wall_seconds,deadline_cap_at,parked_at,expires_at,scope_held,rehearsal,
-      rehearsal_write,input_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      rehearsal_write,input_json,kind,call_id,wait_revision,wait_ref,operation_id,approval_id,provider) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
       .run(p.requestId, p.userId, p.runtimeRunId, p.executionRunId, p.runRef, p.baseCorrelationId, p.executorDedicated ? 1 : 0, p.sessionKey, p.slotGeneration, p.question,
         p.interaction?.token ?? null, p.interaction === null ? null : JSON.stringify(p.interaction.choices), p.questionRound, p.questionSeq, p.replies, p.runRound,
-        p.maxWallSeconds, p.deadlineCapAt, p.parkedAt, p.expiresAt, p.scopeHeld ? 1 : 0, p.rehearsal ? 1 : 0, p.rehearsalWrite ? 1 : 0, JSON.stringify(p.frozenInput));
+        p.maxWallSeconds, p.deadlineCapAt, p.parkedAt, p.expiresAt, p.scopeHeld ? 1 : 0, p.rehearsal ? 1 : 0, p.rehearsalWrite ? 1 : 0, JSON.stringify(p.frozenInput),
+        p.authority?.kind ?? null, p.authority?.callId ?? null, p.authority?.waitRevision ?? null, p.authority?.waitRef ?? null, p.authority?.operationId ?? null, p.authority?.approvalId ?? null, p.authority?.provider ?? null);
   }
   get(requestId: string): ParkRecord | null {
     const row = this.db.query<Row, [string]>("SELECT * FROM personal_task_parks WHERE request_id=?").get(requestId);
@@ -133,6 +160,10 @@ export class TaskParkStore {
   /** Whether a live record exists, without parsing it. */
   has(requestId: string): boolean {
     return this.db.query("SELECT 1 FROM personal_task_parks WHERE request_id=?").get(requestId) !== null;
+  }
+  /** Step 3: a re-park of the same call under a new wait revision / approval. */
+  setAuthorityWait(requestId: string, wait: { waitRevision: number; waitRef: string; approvalId: string | null }): void {
+    this.db.query("UPDATE personal_task_parks SET wait_revision=?,wait_ref=?,approval_id=? WHERE request_id=? AND kind IS NOT NULL").run(wait.waitRevision, wait.waitRef, wait.approvalId, requestId);
   }
   setQuestionSeq(requestId: string, seq: number): void {
     this.db.query("UPDATE personal_task_parks SET question_seq=? WHERE request_id=?").run(seq, requestId);

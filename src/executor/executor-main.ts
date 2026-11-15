@@ -229,7 +229,7 @@ interface RunRecord extends MachineCapabilityRun, Omit<AgentLoopCapabilityRun, "
    * Set by a dispatch that continues a run released at its park: the Runtime run keeps the client request id and
    * instruction revision it was created with, so identity stamps and lookups use these, not this dispatch's own.
    */
-  continuation: { clientRequestId: string; instructionRevision: number | null } | null;
+  continuation: { clientRequestId: string; instructionRevision: number | null; personalAuthority?: PersonalAuthorityDispatch } | null;
   /** executionVersion whose execution settled parked on a question; null while running, final or never parked. */
   parkedVersion: number | null;
   runtimeRunId: string | null;
@@ -293,7 +293,8 @@ export async function awaitExecutorExecution(
   return settled;
 }
 
-const FORBIDDEN_INPUT = ["workspace","pluginSnapshot", "pluginPreparationId", "pluginResources", "hostProcessPath", "host_process_path", "pluginBinding", "pluginRoot", "workspaceRoot", "repositoryRoot", "repositories", "defaultRepositoryId", "hostGrant", "hostCapabilityBinding", "host_capability_binding", "hostSkillBinding", "host_skill_binding", "forgetEpoch", "sessionGuard", "memory", "chatIsolation", "externalKnowledge", "externalMcp", "mcpServers", "knowledgeInstallationId", "extraSkillScope", "answerLane", "requireQuestionContinuation"] as const;
+type PersonalAuthorityDispatch = NonNullable<NonNullable<z.infer<typeof linkSchemas.dispatchParams>["continuation"]>["personalAuthority"]>;
+const FORBIDDEN_INPUT = ["workspace","pluginSnapshot", "pluginPreparationId", "pluginResources", "hostProcessPath", "host_process_path", "pluginBinding", "pluginRoot", "workspaceRoot", "repositoryRoot", "repositories", "defaultRepositoryId", "hostGrant", "hostCapabilityBinding", "host_capability_binding", "hostSkillBinding", "host_skill_binding", "forgetEpoch", "sessionGuard", "memory", "chatIsolation", "externalKnowledge", "externalMcp", "mcpServers", "knowledgeInstallationId", "extraSkillScope", "answerLane", "requireQuestionContinuation", "personalAuthority"] as const;
 // extraSkillScope is re-added only from the authenticated dispatch record (record.skillScope, fetched into skill-cache); never from input.
 const MAX_RESULT_TEXT = 1_048_576;
 const LEGACY_MAX_RESULT_TEXT = 400_000;
@@ -650,6 +651,8 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       const stampClientId = record.continuation?.clientRequestId ?? `voxloom:${input.correlationId}`;
       const stampRevision = record.continuation?.instructionRevision ?? (typeof input.instructionRevision === "number" ? input.instructionRevision : 0);
       if (record.continuation !== null) { input.allowQuestionReply = true; input.requireQuestionContinuation = true; }
+      // Step 3: the parent's validated instruction (never raw input) settles the parked call; the Runtime run's own client id travels with it.
+      if (record.continuation?.personalAuthority !== undefined) input.personalAuthority = { ...record.continuation.personalAuthority, clientRequestId: record.continuation.clientRequestId } as never;
       record.machineBinding ??= machineBindingForDispatch({
         enabled: record.machinesEnabled, personal: record.personal, clientRequestId: stampClientId,
         instructionRevision: stampRevision,
@@ -836,7 +839,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
           await record.tracer.flush();
           record.final = waiting === null && !result.status.startsWith("waiting_");
           if (record.final) await releaseScoped(runtime, record);
-          else if (result.waitingForInput === true && result.waitingStatus === "waiting_user" && record.executionVersion === version) record.parkedVersion = version;
+          else if (result.waitingForInput === true && (result.waitingStatus === "waiting_user" || result.waitingStatus === "waiting_personal_authority") && record.executionVersion === version) record.parkedVersion = version;
           return { ok: true as const, result, legacyParent: events.legacyParent,
             ...(events.deliveryLoss === undefined ? {} : { eventDelivery: events.deliveryLoss }) };
         }, async (error) => {
@@ -1016,7 +1019,8 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
           }
           // A continuation takes the base client request id the Runtime run was created with; two live records never share it.
           const continuation = p.continuation === undefined ? null
-            : { clientRequestId: `voxloom:${p.continuation.baseCorrelationId}`, instructionRevision: p.continuation.instructionRevision ?? null };
+            : { clientRequestId: `voxloom:${p.continuation.baseCorrelationId}`, instructionRevision: p.continuation.instructionRevision ?? null,
+              ...(p.continuation.personalAuthority === undefined ? {} : { personalAuthority: p.continuation.personalAuthority }) };
           if (continuation !== null && byClient.has(continuation.clientRequestId)) throw new Error("run_failed");
           // The park this dispatch continues: it stops counting as released only once the Runtime execution has started, so a
           // continuation that is refused leaves the entry (and with it the parent's way to cancel the run) in place.
@@ -1211,9 +1215,19 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
             ...(closureStatus===undefined && result.waitingForInput === true && result.waitingStatus ? { waitingStatus: result.waitingStatus } : {}),
             ...(closureStatus === undefined && result.waitingForInput === true && result.waitingStatus === "waiting_user" && result.questionInteraction !== undefined
               ? { questionInteraction: result.questionInteraction } : {}),
+            ...(closureStatus === undefined && result.waitingForInput === true && result.waitingStatus === "waiting_personal_authority" && result.personalAuthority !== undefined
+              ? { personalAuthority: result.personalAuthority } : {}),
             ...(resultText ? { resultText } : {}),
           };
         },
+      });
+      created.register(EXECUTOR_METHODS.authoritySupport, {
+        params: linkSchemas.empty, result: linkSchemas.authoritySupport, codes: [],
+        // The Runtime advertises it once started; an executor whose Runtime does not (an old one) answers false and the parent keeps the hold path.
+        // OPT-IN (VOXLOOM_PERSONAL_AUTHORITY_PARK=1) until the Runtime can park a personal-authority wait on a run submitted with irrevocable final
+        // delivery (every executor run that streams): today that park fails the run with `personal_authority_wait_conflict` (the delivery decoration
+        // copies the suspension event and drops its private wait evidence). See tests/runtime-host-personal-authority.test.ts (todo).
+        handler: async () => ({ supported: process.env.VOXLOOM_PERSONAL_AUTHORITY_PARK === "1" && (await runtimeFor()).capabilities.personalAuthorityResume === true }),
       });
       adopt(created);
       return created;

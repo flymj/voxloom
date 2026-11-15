@@ -6,6 +6,7 @@ import { STAGE_CODES, STATUS_CODES, TERMINAL_CODES, type UserRunEvent } from "./
 import { PersonalControlError, type PersonalControlStore } from "./control-store.ts";
 import { catalogAction } from "./control-validation.ts";
 import type { PersonalActionId, PersonalOperationView, PersonalRuntimeAssignment } from "./model.ts";
+import { PARK_TTL_MS } from "./park-store.ts";
 
 /**
  * Fixed machine codes. No ref, digest, credential, argument or store detail ever reaches a decision or error.
@@ -29,7 +30,11 @@ export interface PersonalWaiters {
 }
 export interface PersonalRunRegistry {
   /** Parent-only. The ref is random and opaque; it is never an authority by itself. */
-  register(input: { userId: string; requestId: string; assignment: PersonalRuntimeAssignment }): { admissionRef: string };
+  /**
+   * `wait` (Step 3): this run's `pre` answers `wait` for an approval or an account instead of holding, because the run parks and a
+   * later decision resumes it. Decided once per task by the service (Runtime capability + park support), never per call.
+   */
+  register(input: { userId: string; requestId: string; assignment: PersonalRuntimeAssignment; wait?: boolean }): { admissionRef: string };
   /** Run end or cancel: forget the ref and settle its holds. */
   end(admissionRef: string): void;
 }
@@ -58,6 +63,8 @@ interface Call { operationId: string; actionId: string; }
 interface RunRecord {
   userId: string; requestId: string; assignment: PersonalRuntimeAssignment;
   calls: Map<string, Call>; executed: Set<string>;
+  /** Step 3: `pre` returns `wait` instead of holding. */
+  wait: boolean;
 }
 interface Waiter { ref: string; kind: PersonalWaitKind; settle(result: Hold): void; }
 const MAX_TIMER = 2_147_483_647;
@@ -73,8 +80,10 @@ function defaultSchedule(fn: () => void, ms: number): () => void {
 }
 
 /**
- * Parent end of the personal execution port. Vox never returns `wait`: during `pre` it HOLDS the promise until the
- * account is ready and (for caller_exact) the owner approves, or until reject, expiry, revoke, abort or deadline.
+ * Parent end of the personal execution port. By default Vox never returns `wait`: during `pre` it HOLDS the promise until the
+ * account is ready and (for caller_exact) the owner approves, or until reject, expiry, revoke, abort or deadline. A run registered
+ * with `wait: true` (Step 3, the park path) never holds: `pre` answers `wait` (reason approval or account, with an opaque waitRef)
+ * and the run parks; the decision later resumes the SAME call, and the Runtime re-runs `pre` and `post` through this port first.
  * Runtime authorize sequence for one call is pre, post (broker), post (execute-time), then execute; `post` and
  * `replay` never hold, never create approvals and never release. A hold does not survive a Vox restart.
  */
@@ -88,9 +97,9 @@ export function createPersonalParentPort(options: PersonalParentPortOptions): {
   const held = new Map<string, Set<Waiter>>();
 
   const runs: PersonalRunRegistry = {
-    register({ userId, requestId, assignment }) {
+    register({ userId, requestId, assignment, wait }) {
       const admissionRef = randomBytes(24).toString("base64url");
-      records.set(admissionRef, { userId, requestId, assignment: { ...assignment }, calls: new Map(), executed: new Set() });
+      records.set(admissionRef, { userId, requestId, assignment: { ...assignment }, calls: new Map(), executed: new Set(), wait: wait === true });
       return { admissionRef };
     },
     end(admissionRef) {
@@ -218,6 +227,49 @@ export function createPersonalParentPort(options: PersonalParentPortOptions): {
     }
   }
 
+  /** An opaque, non-secret identity of what a wait is for: the Runtime stores it with the parked call. Never parsed. */
+  function waitRefOf(kind: "approval" | "account", record: RunRecord, callId: string, detail: string): string {
+    return `${kind}-${createHash("sha256").update(JSON.stringify([kind, record.requestId, callId, detail])).digest("hex").slice(0, 40)}`;
+  }
+
+  /**
+   * Step 3. Same checks and order as `pre`, but a need is an answer, not a hold. `allow` only for an approved, unexpired approval of
+   * exactly this call; a rejected, consumed or expired approval is a `deny` (never a new ask: an expired grant is not silently renewed);
+   * `wait` for an account that is not ready, or for a review the owner has not decided yet (created here, once, with the long pending
+   * window; it is clamped to the normal validity when granted). Runs again on every resume, so every check below is re-made then.
+   */
+  function preWait(ref: string, record: RunRecord, ctx: Parameters<PersonalExecutionPort["authorize"]>[1], action: PersonalAction): PersonalAuthorityDecision {
+    if (ctx.signal.aborted) return deny("personal_authorization_aborted");
+    if (ctx.deadlineAt !== null && clock() >= ctx.deadlineAt) return deny("personal_deadline_exceeded");
+    if (records.get(ref) !== record) return deny("personal_run_ended");
+    if (isRevoked(record)) return deny("personal_request_revoked");
+    try {store.assertRunActionGrant(record.userId,record.requestId,action.actionId as PersonalActionId);}catch{return deny("personal_authority_changed");}
+    if (!accountReady(record, action.actionId as PersonalActionId)) {
+      return { status: "wait", reason: "account", waitRef: waitRefOf("account", record, ctx.callId, catalogAction(action.actionId as PersonalActionId).provider) };
+    }
+    let operation: PersonalOperationView;
+    try { operation = store.registerOperation(record.userId, record.requestId, record.assignment, tuple(ctx, action), clock()); }
+    catch { return deny("personal_operation_conflict"); }
+    record.calls.set(ctx.callId, { operationId: operation.operationId, actionId: action.actionId });
+    if (operation.releasedAt !== null) return deny("personal_operation_released");
+    try { store.assertOperationActive(record.userId, record.requestId, operation.operationId, record.assignment); }
+    catch { return deny("personal_authority_changed"); }
+    if (operation.approvalClass === "admission") return proof(operation, "pre");
+    const now = clock();
+    let approval = store.approvalForOperation(record.userId, record.requestId, operation.operationId);
+    if (approval === null) {
+      try { store.createApproval(record.userId, record.requestId, operation.operationId, record.assignment, now, PARK_TTL_MS); }
+      catch { return deny("personal_authority_changed"); }
+      approval = store.approvalForOperation(record.userId, record.requestId, operation.operationId);
+      if (approval === null) return deny("personal_authority_changed");
+    }
+    if (approval.state === "rejected") return deny("personal_approval_rejected");
+    if (approval.state === "consumed") return deny("personal_operation_released");
+    if (now >= approval.expiresAt) return deny("personal_approval_expired");
+    if (approval.state === "approved") return proof(operation, "pre");
+    return { status: "wait", reason: "approval", waitRef: waitRefOf("approval", record, ctx.callId, approval.approvalId) };
+  }
+
   /** post and replay: re-read only. Never holds, never creates an approval, never releases. */
   function recheck(record: RunRecord, ctx: Parameters<PersonalExecutionPort["authorize"]>[1], action: PersonalAction, phase: "post" | "replay"): PersonalAuthorityDecision {
     try {store.assertRunActionGrant(record.userId,record.requestId,action.actionId as PersonalActionId);}catch{return deny("personal_authority_changed");}
@@ -251,7 +303,7 @@ export function createPersonalParentPort(options: PersonalParentPortOptions): {
         const found = lookup(binding, ctx);
         if (!found) return deny("personal_binding_invalid");
         try { catalogAction(action.actionId); } catch { return deny("personal_action_invalid"); }
-        if (phase === "pre") return await pre(found.ref, found.record, ctx, action);
+        if (phase === "pre") return found.record.wait ? preWait(found.ref, found.record, ctx, action) : await pre(found.ref, found.record, ctx, action);
         if (phase === "post" || phase === "replay") return recheck(found.record, ctx, action, phase);
         return deny("personal_authority_changed");
       } catch (error) {

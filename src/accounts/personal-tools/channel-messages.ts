@@ -92,6 +92,8 @@ const REASONS: Record<string, Reason> = {
   console_restarted: { sentence: "Console 重启时任务仍在进行，已被中断。", resumable: true },
   interrupted_by_restart: { sentence: "Console 重启时任务仍在进行，已被中断；部分步骤可能已经生效，系统没有自动重做任何步骤，请先核对结果。", resumable: true },
   question_expired: { sentence: `这个问题在 ${PARK_TTL_HOURS} 小时内没有收到回复，任务已结束。`, resumable: false },
+  approval_expired: { sentence: `审批在 ${PARK_TTL_HOURS} 小时内没有处理，已取消这一步，任务已结束。`, resumable: false },
+  account_wait_expired: { sentence: `等待连接工作账号超过 ${PARK_TTL_HOURS} 小时，已取消这一步，任务已结束。`, resumable: false },
   park_scope_lost: { sentence: "等待你回复期间 Console 重启了，任务用到的知识库或工具连接已失效，无法接着做，任务已结束。请重新发起。", resumable: false },
   park_continuation_lost: { sentence: "等待回复的运行已无法继续（执行服务已丢失它），任务已结束。", resumable: false },
   park_record_failed: { sentence: "无法保存任务的等待状态，任务已结束。", resumable: true },
