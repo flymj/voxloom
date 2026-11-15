@@ -231,7 +231,7 @@ test("run events across a park: the continuation does not re-show earlier body t
   expect(order).toEqual(["body.delta", "question", "body.delta", "terminal"]);
 });
 
-test("stopping the service leaves a parked, closed-round task non-final; what a new process reports for it is pinned here", async () => {
+test("stopping the service leaves a parked, closed-round task non-final; a new process reports it as waiting (C1b)", async () => {
   const f = await fixture({ rounds: 1 });
   await f.park(1);
   await f.service.shutdown();
@@ -240,9 +240,11 @@ test("stopping the service leaves a parked, closed-round task non-final; what a 
   f.service.close();
   const reopened = new PersonalToolsService(f.serviceOptions as never);
   cleanup.push(() => reopened.close());
-  // Until the park record exists (next slice) the new process has no tracker, no final event and a closed slot: "unknown",
-  // not "failed" and not "waiting_for_input". Nothing was cancelled and nothing was finalized.
-  expect((await reopened.task(f.user, f.id)).status).toBe("unknown");
+  // C1b: the new process has no tracker, no final event and a closed slot, but the park record says the task waits for its owner.
+  // Nothing was cancelled and nothing was finalized.
+  const view = await reopened.task(f.user, f.id);
+  expect(view.status).toBe("waiting_for_input");
+  expect(view.question).toBe("Question 1?");
   expect(reopened.runEventLog.terminal(f.id)).toBeNull();
   expect(f.calls.cancel).toEqual([]);
   expect(f.calls.cancelParked).toEqual([]);

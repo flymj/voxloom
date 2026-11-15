@@ -7,6 +7,8 @@ export interface LoopAdmissionPort {
   ready?(loop:LoopRecord):Promise<boolean>;
   canClaimNow?(loop:LoopRecord):boolean;
   admit(loop:LoopRecord):Promise<void>;
+  /** The cycle's task is durably parked on a question (C1b): it waits for its owner and is not recovered as uncertain. */
+  parked?(loop:LoopRecord):boolean;
 }
 export class LoopScheduler {
   readonly #owner=randomUUID();
@@ -22,6 +24,7 @@ export class LoopScheduler {
   ownsLease(now=Date.now()):boolean { return this.store.ownsScheduler(this.#owner,now); }
   #recoverUnfinished(now:number):void {
     for (const loop of this.store.unfinished()) if (loop.requestId) {
+      try { if (this.port.parked?.(loop) === true) continue; } catch { /* an unreadable record is treated as not parked */ }
       try { this.store.recoverUncertain(loop.loopId,loop.generation,loop.requestId,now); } catch { /* another owner has changed the generation */ }
     }
   }

@@ -8,6 +8,12 @@ export interface QuestionCardActionConsumerOptions extends QuestionCardActionVal
   isUserEnabled(userId: string): boolean;
   resolveSender(sender: ChannelSender): { userId: string } | null;
   intervalMs?: number;
+  /**
+   * How long a click may stay pending while the service cannot take it yet (the executor link is not connected right after a restart, the
+   * task is not rehydrated yet). Past it the click is rejected: the card's question is stale by then. Default 30 minutes.
+   */
+  retryWindowMs?: number;
+  now?: () => number;
 }
 
 /** Console-side durable handoff. The service owns the final token CAS and resumes the original Run. */
@@ -19,6 +25,10 @@ export function createQuestionCardActionConsumer(options: QuestionCardActionCons
   let active: Promise<void> | null = null;
   let timer: ReturnType<typeof setInterval> | null = null;
   let stopped = false;
+  const retryWindowMs = options.retryWindowMs ?? 30 * 60_000;
+  const now = options.now ?? Date.now;
+  /** First time each pending click met a transient failure; kept in memory (a restart grants a fresh window, never a longer one than a restart took). */
+  const firstTransient = new Map<string, number>();
 
   async function consume(): Promise<void> {
     for (const row of options.queue.listPending()) {
@@ -32,11 +42,18 @@ export function createQuestionCardActionConsumer(options: QuestionCardActionCons
         }
         await options.replyChoice(row.userId, row.requestId, row.token, row.choiceIndex);
         options.queue.settle(row.actionId, "consumed");
+        firstTransient.delete(row.actionId);
       } catch (error) {
         if (error instanceof PersonalControlError && ["CONFLICT", "NOT_FOUND", "INVALID_INPUT"].includes(error.code)) {
           options.queue.settle(row.actionId, "rejected");
+          firstTransient.delete(row.actionId);
+          continue;
         }
-        // Service unavailability and ambiguous failures stay pending. A subsequent tick rechecks identity and token.
+        // Service unavailability (the link is not connected yet, the task is not rehydrated yet) and ambiguous failures stay pending
+        // and are retried, for a bounded window. A subsequent tick rechecks identity and token.
+        const first = firstTransient.get(row.actionId) ?? now();
+        firstTransient.set(row.actionId, first);
+        if (now() - first > retryWindowMs) { options.queue.settle(row.actionId, "rejected"); firstTransient.delete(row.actionId); }
       }
     }
   }

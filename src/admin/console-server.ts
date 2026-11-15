@@ -1510,12 +1510,16 @@ export async function startAdminConsole(options: {
           canClaimNow: loop => directLoop(loop) || coordinator.canClaimLoopCycleNow(loop),
           authorize: async loop => directLoop(loop) ? loopService.personalLoopAuthorized(loop) : coordinator.validateLoopSource(loop),
           admit: loop => directLoop(loop) ? loopService.admitPersonalLoopCycle(loop) : coordinator.admitLoopCycle(loop),
+          // A cycle durably parked on a question is waiting for its owner, not an uncertain run to block at takeover.
+          parked: loop => loop.requestId !== null && loopService.hasParkedTask(loop.requestId),
         });
         loopScheduler.recover();
         const activeLoopScheduler = loopScheduler;
         personalService.setLoopLeaseGuard(() => activeLoopScheduler.ownsLease());
         // Detached agent_call children report back to the conversation that dispatched them; calls that did not survive a restart settle first.
         personalService.bindDetachedChannel({ conversationOf: requestId => coordinator.agentCallConversation(requestId), notify: callId => coordinator.notifyAgentCallSettled(callId) });
+        // C3: runs a previous process left executing are settled once as interrupted (the lazy read path stays as the fallback), then detached calls reconcile.
+        personalService.settleInterruptedRuns();
         personalService.reconcileDetachedCalls();
         coordinator.start();
         loopScheduler.start();

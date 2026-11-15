@@ -412,7 +412,8 @@ test("after a restart a detached child that lost its run settles as failed and s
     restarted.bindDetachedChannel({ conversationOf: id => f.coordinator.agentCallConversation(id), notify: id => f.coordinator.notifyAgentCallSettled(id) });
     restarted.reconcileDetachedCalls();
     const settled = f.side.collaboration().get(USER, call.callId)!;
-    expect(settled).toMatchObject({ state: "failed", reason: "console_restarted" });
+    // C3: the child was executing when the process went away, so its failure is the distinct, uncertain "interrupted_by_restart" (not the old generic code).
+    expect(settled).toMatchObject({ state: "failed", reason: "interrupted_by_restart" });
     const row = await f.wait(() => f.followupIntakes().find(r => r.outcome === "task"), "follow-up after restart");
     await f.done(row.requestId!);
     expect(lastUserText(followupTurns(f)[0]!)).toContain("失败");

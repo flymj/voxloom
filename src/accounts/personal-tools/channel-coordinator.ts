@@ -178,6 +178,8 @@ export interface ChannelTaskCoordinatorPorts {
   resumeConnected?(ctx: { userId: string; requestId: string }): Promise<boolean>;
   owner?: string;
   now?: () => number;
+  /** Pause between attempts to hand an answer to a parked task whose service is not ready yet (executor link reconnecting after a restart). Default 1000 ms. */
+  replyRetryDelayMs?: number;
   /** How long an intake of a not-yet-bound sender waits for the binding (default 30 minutes). */
   bindingTtlMs?: number;
   pollMs?: number;
@@ -953,7 +955,7 @@ export class ChannelTaskCoordinator {
       // Native question answers currently accept text only; never discard a new image silently.
       if (images?.length) { this.#reject(intake, "reply_refused", "question_images_unsupported"); return true; }
       const replyReason = this.#questionReplyReason(live.requestId);
-      try { await this.#p.tasks.replyChannelTask(userId, live.requestId, text); } catch (error) {
+      try { await this.#replyWhenReady(userId, live.requestId, text); } catch (error) {
         const code = error instanceof PersonalControlError ? error.code : null;
         if (code === "INVALID_INPUT") this.#reject(intake, "input_invalid");
         else this.#reject(intake, "reply_refused");
@@ -1256,6 +1258,20 @@ export class ChannelTaskCoordinator {
     } catch { return undefined; }
   }
 
+  /**
+   * An answer to a parked question. A service that is not ready yet (UNAVAILABLE: the executor link is still reconnecting after a restart)
+   * is retried a few times before the answer is refused, so an answer that races the restart is not lost to a transient gap.
+   */
+  async #replyWhenReady(userId: string, requestId: string, text: string): Promise<unknown> {
+    for (let attempt = 0; ; attempt += 1) {
+      try { return await this.#p.tasks.replyChannelTask(userId, requestId, text); }
+      catch (error) {
+        if (!(error instanceof PersonalControlError && error.code === "UNAVAILABLE") || attempt >= 5) throw error;
+        await new Promise<void>(resolve => setTimeout(resolve, this.#p.replyRetryDelayMs ?? 1000));
+      }
+    }
+  }
+
   /** The private chat's default Agent is not the owner of a group task's clarification. */
   async #privateQuestionReply(intake: IntakeView, authority: RunAuthority, text: string, images?: readonly RuntimeImageAttachment[]): Promise<boolean> {
     const userId = principalAccountId(authority);
@@ -1280,7 +1296,7 @@ export class ChannelTaskCoordinator {
     if (agent === null || !agent.enabled) { this.#reject(intake, "agent_unavailable"); return true; }
     if (images?.length) { this.#reject(intake, "reply_refused", "question_images_unsupported"); return true; }
     const replyReason = this.#questionReplyReason(source.requestId!);
-    try { await this.#p.tasks.replyChannelTask(userId, source.requestId!, text); }
+    try { await this.#replyWhenReady(userId, source.requestId!, text); }
     catch { this.#reject(intake, "reply_refused"); return true; }
     this.#p.ledger.settleIntake(this.#owner, intake.intakeId, { outcome: "reply", userId, requestId: source.requestId!, ...(replyReason === undefined ? {} : { reason: replyReason }) });
     this.#step(userId, source.requestId!, "channel.reply", "私聊回复已送回群中原任务", { chars: Array.from(text).length });

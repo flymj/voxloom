@@ -78,7 +78,7 @@ import { dispatchNeverReachedExecutor, dispatchCleanupOf } from "../../executor/
 import type { RuntimeHost, GenericRunInput, RuntimeOutputEvent, RuntimeRunOptions, RuntimeRunResult } from "../../runtime/runtime-host.ts";
 import { unavailablePersonalActionDriver, type PersonalActionDriver, type PersonalExecutionEvent } from "./action-driver.ts";
 import { reconcileInstructionBlocks } from "../../runtime/instruction-blocks.ts";
-import { decideOutcomeKind, isSilentResult, silenceAllowed, type RunOutcomeKind } from "./run-outcome-kind.ts";
+import { INTERRUPTED_BY_RESTART, decideOutcomeKind, isInterruptedReason, isSilentResult, silenceAllowed, type RunOutcomeKind } from "./run-outcome-kind.ts";
 import { silentRunInstructions } from "./silent-run-instructions.ts";
 import { enabledTextGuards, orderInstructionBlocks, type AgentTeam, type InstallationTextGuards } from "../../domain.ts";
 import { AGENT_CALL_LIMITS, DEFAULT_AGENT_CALL_LIMITS } from "./agent-call-limits.ts";
@@ -102,6 +102,7 @@ import type { DwsProviderRuntime } from "./provider-runtime.ts";
 import { personalToolsDeadline } from "../../runtime/run-deadline.ts";
 import { createPersonalParentPort, parseRunUserEventsEnvelope, type PersonalRunRegistry, type PersonalWaiters } from "./parent-port.ts";
 import { RunEventLog } from "./run-events/log-store.ts";
+import { PARK_TTL_MS, freezeContinuationInput, parkExpiry, thawContinuationInput, type ParkRecord } from "./park-store.ts";
 import { ParentEventSink } from "./run-events/parent-sink.ts";
 import { RunEventProducer } from "./run-events/producer.ts";
 import { RUN_EVENT_BODY_MAX_CHARS, RunEventBodyLimitError } from "../../admin/console/client/shared/run-event-body-bounds.ts";
@@ -419,6 +420,11 @@ interface Tracked {
    * round only and is what allows the slot to close; it says nothing about the Runtime run ending (that stays `runtimeClosureProven`).
    */
   roundQuiescent?: boolean;
+  /**
+   * Rebuilt from a park record in a process that did not create the park: the slot is already closed and this process holds no owner
+   * handle for it, so `claim` is a placeholder and fencing/closing the slot is skipped until a reply reserves a real next generation.
+   */
+  detachedClaim?: boolean;
   /** A continuation dispatch failed: the task ends `park_continuation_lost`, never as a new run. */
   continuationLost?: boolean;
   /** Model-output ids already shown in this round / in earlier rounds. The Runtime replays earlier turns when a parked run resumes. */
@@ -834,6 +840,7 @@ export class PersonalToolsService implements PersonalHttpService {
   #shutdownStarted = false;
   #shutdownPromise: Promise<void> | null = null;
   #pruneTimer: ReturnType<typeof setInterval> | null = null;
+  #parkSweep: Promise<number> | null = null;
   readonly #operations = new OperationRecords();
   readonly #dws: DwsAccountLifecycle | null = null;
   readonly #dwsExport: DwsExportRunner | null = null;
@@ -901,12 +908,17 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#isUserEnabled = accountEnabled;
     this.#store = PersonalControlStore.open(options.platformRoot, { isUserEnabled: accountEnabled, ...(this.#rehearsal ? { rehearsal: true as const } : {}) });
     this.#mcpEntryAudit = options.mcpEntryAudit;
-    this.#runEventLog = new RunEventLog(options.platformRoot, { retain: taskId => this.#store.digitalTwins().retainsRun(taskId) || options.retainRunEvents?.(taskId) === true });
+    this.#runEventLog = new RunEventLog(options.platformRoot, { retain: taskId => this.#store.digitalTwins().retainsRun(taskId) || options.retainRunEvents?.(taskId) === true || this.#parkOf(taskId) !== null });
     try { this.#runEventLog.prune(Date.now()); } catch { /* retention is best effort */ }
+    // One periodic pass: parked tasks are checked every minute (a chain-capped park must not outlive its chain by long), retention hourly.
+    let passes = 0;
     this.#pruneTimer = setInterval(() => {
+      passes += 1;
+      void this.sweepParks().catch(() => {});
+      if (passes % 60 !== 0) return;
       try { this.#runEventLog.prune(Date.now()); } catch { /* retention is best effort */ }
       try { this.#artifacts?.expire(Date.now()); } catch { /* retention is best effort */ }
-    }, 3_600_000);
+    }, 60_000);
     this.#pruneTimer.unref?.();
     this.#execution = options.execution ?? null;
     this.#admissionFactsOf = options.admissionFacts;
@@ -997,7 +1009,7 @@ export class PersonalToolsService implements PersonalHttpService {
       {
         const root = join(options.agentArtifacts?.platformRoot ?? options.platformRoot, "artifacts");
         // Live = the task is still tracked and not final; anything else (finished, forgotten after a restart) may be retired by retention.
-        this.#artifacts = this.#store.artifacts({ root, isRequestLive: id => { const t = this.#tracked.get(id); return t !== undefined && t.final === null && !t.retired; } });
+        this.#artifacts = this.#store.artifacts({ root, isRequestLive: id => { const t = this.#tracked.get(id); return t !== undefined ? t.final === null && !t.retired : this.#parkOf(id) !== null; } });
         this.#artifactService = new AgentArtifactService({ store: this.#artifacts });
       }
       const adapter = a2a === undefined ? undefined : new A2aCallAdapter({ store: this.#store.collaboration(), token: a2a.token, artifacts: this.#artifacts,
@@ -1008,7 +1020,7 @@ export class PersonalToolsService implements PersonalHttpService {
       this.#agentCalls = new AgentCallCoordinator({
         detached: {
           conversationOf: requestId => this.#detachedChannel?.conversationOf(requestId) ?? null,
-          isRunLive: requestId => { const run = this.#tracked.get(requestId); return run !== undefined && run.final === null && !run.retired; },
+          isRunLive: requestId => { const run = this.#tracked.get(requestId); return run !== undefined ? run.final === null && !run.retired : this.#parkOf(requestId) !== null; },
           notify: callId => this.#detachedChannel?.notify(callId),
           peerName: ref => (this.#execution?.loadAgent ?? loadTenantAgentDefinition)(this.#execution!.paths, { ...ref, revision: 0 })?.displayName ?? null,
         },
@@ -2405,14 +2417,15 @@ export class PersonalToolsService implements PersonalHttpService {
       const store = this.#store.collaboration();
       for (const call of store.unsettledDetachedAll(500)) {
         const child = call.childRequestId;
-        if (call.childKind !== "personal" || (child !== null && this.#tracked.has(child))) continue;
+        // A child that is durably parked on a question is alive: it waits for its answer (C1b), it is not lost.
+        if (call.childKind !== "personal" || (child !== null && (this.#tracked.has(child) || this.#parkOf(child) !== null))) continue;
         if (child === null) { calls.settleLost(call.callId, "child_start_failed"); continue; }
         let view: PersonalTaskView | null = null;
         try { view = this.#view(call.userId, child, false, false); } catch { /* an unreadable child is lost */ }
         const status = view?.status;
         if (status === "completed") calls.onChildFinal(child, "completed", view?.result?.text ?? null, null);
         else if (status === "cancelled") calls.onChildFinal(child, "cancelled", null, null);
-        else calls.onChildFinal(child, "failed", null, "console_restarted");
+        else calls.onChildFinal(child, "failed", null, isInterruptedReason(this.#terminalReason(child)) ? INTERRUPTED_BY_RESTART : "console_restarted");
       }
       for (const call of store.recentDetachedAll(now - DETACHED_FOLLOWUP_WINDOW_MS, 500)) {
         if (call.state !== "running" && call.state !== "submitted") calls.onChildSettledAgain(call.callId);
@@ -2868,53 +2881,13 @@ export class PersonalToolsService implements PersonalHttpService {
     const installationRef = request.source.ingressContext?.installation ?? options?.installation ?? installationOfSource(request.source);
     const authority: RunAuthority = { ...authorityForAccount(userId), ...(requester === undefined ? {} : { requester }) };
     this.#note(ids, "authority.resolved", `运行身份已确定 ${describeAuthority(authority)}`, authorityDetail(authority) as unknown as Record<string, unknown>);
-    const tracked: Tracked = {
-      ingressContext: null,
-      target: target === "required" ? null : target,
-      authority, sharedPlugins: null, routes: new Map(), delegatedCalls: { total: 0, write: 0, high: 0 }, installationRef, requestId: request.requestId, correlationId, clientRequestId: `voxloom:${correlationId}`, claim, connection: {},
-      maxWallSeconds: null, runtimeRunId: null, ref: null, hook: null, runRef: null, dispatching: null, bound: false, retired: false, final: null,
-      parkMode: null, roundClosed: false, parkRunRef: null,
-      input: null, deadlineAt: null, waitingForInput: false, question: null, questionInteraction: null, result: null, finalBody: null, diagnosticReason: null, modelFailures: new ModelFailureTracker(), outcomes: new RunOutcomeCollector(), streamLost: false, finishing: null, replies: 0,
-      rehearsalWrite: this.#rehearsal && this.#inProcess === null && verified,
-      sessionKey: session?.key ?? null, privateRoute: null, backupPrivateRoute: null, self: null, latestRevision: null, groupSkillInstall: null, projector: new RunTraceProjector(this.#traceMasks),
-      deadlineCapAt: options?.deadlineCapAt ?? null,
-      runRound: 0, producer: null, sink: null, teamEnvelope: null,
-    };
+    const tracked = this.#newTracked({ request, authority, claim, correlationId, target: target === "required" ? null : target, installationRef, sessionKey: session?.key ?? null,
+      deadlineCapAt: options?.deadlineCapAt ?? null, rehearsalWrite: this.#rehearsal && this.#inProcess === null && verified });
     this.#tracked.set(tracked.requestId, tracked);
     this.#byClient.set(tracked.clientRequestId, tracked);
     let input: GenericRunInput;
     try {
-      // The team comes only from the envelope stored at admission. A malformed one fails the run (UNAVAILABLE); a pre-v17 NULL runs
-      // as before but gets no team section and no agent_call (it is not proof of an ordinary task).
-      tracked.teamEnvelope = parseTeamContext(request.teamContext);
-      let teamContext: PersonalTeamContext | null = null;
-      const delegation = this.#workbenchDelegation(tracked);
-      const snapshot = delegation === null ? tracked.teamEnvelope?.team ?? null : null;
-      if (snapshot !== null) {
-        let limits: PersonalTeamContext["limits"];
-        try { limits = this.#callLimits(); } catch { /* defaults apply */ }
-        let deepLink: string | null = null;
-        try { deepLink = this.#collaborationLink?.(request.requestId) ?? null; } catch { /* the link is optional */ }
-        teamContext = { snapshot, role: roleOf(snapshot, request.agent), self: { ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId }, ...(limits === undefined ? {} : { limits }), deepLink };
-      }
-      // A run with agent_call and no team is told the budget the way a team run is, from the same limits the calls are checked against.
-      let callLimitsLine: string | null = null;
-      if (snapshot === null && this.#agentCallsFor(tracked) && !this.#consulted(tracked)) {
-        let limits: PersonalTeamContext["limits"];
-        try { limits = this.#callLimits(); } catch { /* defaults apply */ }
-        callLimitsLine = callLimitsInstruction(limits);
-      }
-      const built = buildPersonalAgentRun({ paths: execution.paths, requestId: request.requestId, correlationId,
-        agent: request.agent, message, source: request.source, ...(resultDelivery === undefined ? {} : { resultDelivery }), adminWorkspace: this.#inProcess !== null,
-        // gateOpen was true at this dispatch (the early return above), so a real executor-mode start is executor-verified.
-        // A rehearsal start is read+write only if the boundary was verified too (`verified`), otherwise read-only.
-        // A consulted Agent never gets the write capability, whatever its directories allow.
-        executorVerified: this.#inProcess === null && gateOpen && verified && (consultPolicyOf(delegation)?.workspaceWrite ?? true),
-        self: { userId, ...(this.#scheduleConversations?.availability(request, userId) ?? { scheduleConversationKind: null }), ownerDisplayName: request.agent.ownerAccountId === userId ? null : this.#ownerDisplayName?.(request.agent.ownerAccountId) ?? null, machinesAvailable: this.#machines !== undefined && !this.#rehearsal && delegation === null && request.source.provider !== "digital_twin", implementedOperations: delegation === null ? this.#implementedSelfOperations(undefined, userId) : new Set(["describe"]),
-          adminTools: chatControlTools().map(tool => tool.name), adminRefusal: this.#adminRefusal(tracked, request.source.provider, delegation !== null),
-          adminOperatorTools: chatOperatorTools().map(tool => tool.name), adminOperator: this.#isOperatorAccount(userId) },
-        ...(execution.loadAgent ? { load: execution.loadAgent } : {}),
-        ...(teamContext === null ? {} : { team: teamContext }) });
+      const { built, delegation, callLimitsLine } = this.#buildAgentRun(tracked, userId, request, message, resultDelivery, gateOpen && verified);
       const twinGroup = request.source.provider === "digital_twin" && request.source.digitalTwin ? this.#resolveTwinGroup(request.source.digitalTwin) : undefined;
       if (request.source.provider === "digital_twin" && !twinGroup) throw new Error("digital_twin_authority_changed");
       const twinSnapshot=request.source.digitalTwin?.knowledge;
@@ -2981,11 +2954,7 @@ export class PersonalToolsService implements PersonalHttpService {
         this.#note(ids, "guards.source", "文本守卫来源", { source: "installation", installationId: installationRef.installationId, enabled });
         if (guards !== null && enabled.length > 0) input = { ...input, textGuards: guards };
       }
-      const group = this.#skillSharing?.groupInstallation?.(request) ?? null;
-      if (group !== null && installationRef?.installationId === group.installationId && installationRef.hostAccountId === group.hostAccountId) {
-        const grants = this.#skillSharing?.grants?.forRun(tracked.authority, group, "skill") ?? [];
-        if (grants.length > 0) tracked.groupSkillInstall = { ...group, accountId: groupSkillInstallAccount(grants) };
-      }
+      this.#adoptGroupSkillInstall(tracked, request);
       if (tracked.groupSkillInstall !== null) input = { ...input, instructions: [...input.instructions,
         "本群 host_skills.install 默认安装到当前群共享 Skill 的来源账号技能库，不修改本 Agent；多来源账号时须在 Console 指定。新技能下条消息起生效，子集授权外的技能须在 Console 共享。host_skills.enable 不用于账号库。"] };
       if (delegation === null) input = this.#withPersonalMemory(tracked, ids, userId, request, message, input);
@@ -2993,7 +2962,7 @@ export class PersonalToolsService implements PersonalHttpService {
         // A child never outlives the chain it belongs to: its own wall clock is the smaller of its definition and the chain's remainder.
         tracked.maxWallSeconds = Math.max(5, Math.min(tracked.maxWallSeconds ?? Infinity, Math.floor((tracked.deadlineCapAt - Date.now()) / 1000)));
         input = { ...input, limits: { ...input.limits, max_wall_seconds: tracked.maxWallSeconds } };
-      } tracked.input = input; tracked.privateRoute = built.privateRoute ?? null; tracked.backupPrivateRoute = built.backupPrivateRoute ?? null; tracked.self = built.self === undefined ? null : delegation === null && request.source.provider !== "digital_twin" ? built.self : { ...built.self, knowledgeBaseCount: 0, mcpServerIds: [] };
+      } tracked.input = input; this.#adoptBuilt(tracked, request, built, delegation);
       if (delegation !== null && tracked.self !== null) {
         input = { ...input, instructions: input.instructions.map(section => section.startsWith("关于你自己\n") ? this.#selfSection(tracked) : section) };
         tracked.input = input;
@@ -3004,7 +2973,7 @@ export class PersonalToolsService implements PersonalHttpService {
       tracked.sharedPlugins = this.#sharedPluginLayer(tracked, request);
       if (tracked.sharedPlugins !== null) {
         if (tracked.self !== null) {
-          tracked.self.operations = selfOperationStatuses({ owned: tracked.self.owned, sourceProvider: tracked.self.sourceProvider, implemented: this.#implementedSelfOperations(tracked), admin: this.#adminStatusInput(tracked, request.source.provider, this.#workbenchDelegation(tracked) !== null) });
+          this.#refreshSelfOperations(tracked, request);
           input = { ...input, instructions: input.instructions.map(section => section.startsWith("关于你自己\n") ? this.#selfSection(tracked) : section) };
           tracked.input = input;
         }
@@ -3022,6 +2991,83 @@ export class PersonalToolsService implements PersonalHttpService {
       return;
     }
     this.#scheduleExecution(tracked, input);
+  }
+
+  /** The tracker of a task as it exists before any round ran. Shared by the first start and by the rehydration of a parked task. */
+  #newTracked(p: { request: PersonalAdmittedRequest; authority: RunAuthority; claim: PersonalRuntimeClaim; correlationId: string; target: ExecTarget | null;
+    installationRef: Tracked["installationRef"]; sessionKey: string | null; deadlineCapAt: number | null; rehearsalWrite: boolean }): Tracked {
+    return {
+      ingressContext: null,
+      target: p.target,
+      authority: p.authority, sharedPlugins: null, routes: new Map(), delegatedCalls: { total: 0, write: 0, high: 0 }, installationRef: p.installationRef, requestId: p.request.requestId, correlationId: p.correlationId, clientRequestId: `voxloom:${p.correlationId}`, claim: p.claim, connection: {},
+      maxWallSeconds: null, runtimeRunId: null, ref: null, hook: null, runRef: null, dispatching: null, bound: false, retired: false, final: null,
+      parkMode: null, roundClosed: false, parkRunRef: null,
+      input: null, deadlineAt: null, waitingForInput: false, question: null, questionInteraction: null, result: null, finalBody: null, diagnosticReason: null, modelFailures: new ModelFailureTracker(), outcomes: new RunOutcomeCollector(), streamLost: false, finishing: null, replies: 0,
+      rehearsalWrite: p.rehearsalWrite,
+      sessionKey: p.sessionKey, privateRoute: null, backupPrivateRoute: null, self: null, latestRevision: null, groupSkillInstall: null, projector: new RunTraceProjector(this.#traceMasks),
+      deadlineCapAt: p.deadlineCapAt,
+      runRound: 0, producer: null, sink: null, teamEnvelope: null,
+    };
+  }
+  /** The host-side results of the Agent's run that the tracker keeps: private model routes and the self context (shared by start and rehydration). */
+  #adoptBuilt(tracked: Tracked, request: PersonalAdmittedRequest, built: ReturnType<typeof buildPersonalAgentRun>, delegation: TaskDelegation | null): void {
+    tracked.privateRoute = built.privateRoute ?? null; tracked.backupPrivateRoute = built.backupPrivateRoute ?? null;
+    tracked.self = built.self === undefined ? null : delegation === null && request.source.provider !== "digital_twin" ? built.self : { ...built.self, knowledgeBaseCount: 0, mcpServerIds: [] };
+  }
+  #adoptGroupSkillInstall(tracked: Tracked, request: PersonalAdmittedRequest): void {
+    const group = this.#skillSharing?.groupInstallation?.(request) ?? null;
+    const installationRef = tracked.installationRef;
+    if (group !== null && installationRef?.installationId === group.installationId && installationRef.hostAccountId === group.hostAccountId) {
+      const grants = this.#skillSharing?.grants?.forRun(tracked.authority, group, "skill") ?? [];
+      if (grants.length > 0) tracked.groupSkillInstall = { ...group, accountId: groupSkillInstallAccount(grants) };
+    }
+  }
+  #refreshSelfOperations(tracked: Tracked, request: PersonalAdmittedRequest): void {
+    if (tracked.self === null) return;
+    tracked.self.operations = selfOperationStatuses({ owned: tracked.self.owned, sourceProvider: tracked.self.sourceProvider, implemented: this.#implementedSelfOperations(tracked), admin: this.#adminStatusInput(tracked, request.source.provider, this.#workbenchDelegation(tracked) !== null) });
+  }
+
+  /**
+   * The team envelope, the call-limit line and the Agent's run for a request: shared by the first start and by the rehydration of a
+   * parked task (which asks only for the host-side parts it needs: self context, private routes). Pure: nothing is written, no
+   * directory is created in executor mode. `agent` is the definition to resolve (the admitted one unless a continuation passes the
+   * current revision).
+   */
+  #buildAgentRun(tracked: Tracked, userId: string, request: PersonalAdmittedRequest, message: string, resultDelivery: ResultDeliveryHint | undefined, executorVerified: boolean,
+    agent: PersonalAdmittedRequest["agent"] = request.agent): { built: ReturnType<typeof buildPersonalAgentRun>; delegation: TaskDelegation | null; callLimitsLine: string | null } {
+    const execution = this.#execution!;
+    // The team comes only from the envelope stored at admission. A malformed one fails the run (UNAVAILABLE); a pre-v17 NULL runs
+    // as before but gets no team section and no agent_call (it is not proof of an ordinary task).
+    tracked.teamEnvelope = parseTeamContext(request.teamContext);
+    let teamContext: PersonalTeamContext | null = null;
+    const delegation = this.#workbenchDelegation(tracked);
+    const snapshot = delegation === null ? tracked.teamEnvelope?.team ?? null : null;
+    if (snapshot !== null) {
+      let limits: PersonalTeamContext["limits"];
+      try { limits = this.#callLimits(); } catch { /* defaults apply */ }
+      let deepLink: string | null = null;
+      try { deepLink = this.#collaborationLink?.(request.requestId) ?? null; } catch { /* the link is optional */ }
+      teamContext = { snapshot, role: roleOf(snapshot, request.agent), self: { ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId }, ...(limits === undefined ? {} : { limits }), deepLink };
+    }
+    // A run with agent_call and no team is told the budget the way a team run is, from the same limits the calls are checked against.
+    let callLimitsLine: string | null = null;
+    if (snapshot === null && this.#agentCallsFor(tracked) && !this.#consulted(tracked)) {
+      let limits: PersonalTeamContext["limits"];
+      try { limits = this.#callLimits(); } catch { /* defaults apply */ }
+      callLimitsLine = callLimitsInstruction(limits);
+    }
+    const built = buildPersonalAgentRun({ paths: execution.paths, requestId: request.requestId, correlationId: tracked.correlationId,
+      agent, message, source: request.source, ...(resultDelivery === undefined ? {} : { resultDelivery }), adminWorkspace: this.#inProcess !== null,
+      // The gate was open at this dispatch (a real executor-mode start is executor-verified), or the continuation re-derives it.
+      // A rehearsal start is read+write only if the boundary was verified too (`verified`), otherwise read-only.
+      // A consulted Agent never gets the write capability, whatever its directories allow.
+      executorVerified: this.#inProcess === null && executorVerified && (consultPolicyOf(delegation)?.workspaceWrite ?? true),
+      self: { userId, ...(this.#scheduleConversations?.availability(request, userId) ?? { scheduleConversationKind: null }), ownerDisplayName: request.agent.ownerAccountId === userId ? null : this.#ownerDisplayName?.(request.agent.ownerAccountId) ?? null, machinesAvailable: this.#machines !== undefined && !this.#rehearsal && delegation === null && request.source.provider !== "digital_twin", implementedOperations: delegation === null ? this.#implementedSelfOperations(undefined, userId) : new Set(["describe"]),
+        adminTools: chatControlTools().map(tool => tool.name), adminRefusal: this.#adminRefusal(tracked, request.source.provider, delegation !== null),
+        adminOperatorTools: chatOperatorTools().map(tool => tool.name), adminOperator: this.#isOperatorAccount(userId) },
+      ...(execution.loadAgent ? { load: execution.loadAgent } : {}),
+      ...(teamContext === null ? {} : { team: teamContext }) });
+    return { built, delegation, callLimitsLine };
   }
 
   #scheduleExecution(tracked: Tracked, input: GenericRunInput): void {
@@ -3327,9 +3373,15 @@ export class PersonalToolsService implements PersonalHttpService {
         const closing = await this.#closeParkedRound(tracked);
         if (closing === "lost") { final = "failed"; reason = "park_close_failed"; await this.#cancelRun(tracked); return; }
         if (this.#revoked(tracked)) { final = "cancelled"; reason = "owner_cancelled"; await this.#cancelRun(tracked); return; }
+        // The durable record is part of the step that makes the park effective: a wait no other process could answer is not a wait.
+        if (closing === "closed") {
+          try { this.#persistPark(tracked, question ?? "", interaction); }
+          catch (error) { this.#noteFailure(tracked, "park.record_failed", "无法保存等待状态，任务结束", error, "error"); final = "failed"; reason = "park_record_failed"; await this.#cancelRun(tracked); return; }
+        }
         tracked.waitingForInput = true; tracked.question = question; tracked.questionInteraction = interaction; parked = true;
         try {
-          await tracked.sink?.writeParentEvent({ kind: "question", text: question ?? "", ...(interaction === null ? {} : { interaction }) }, { taskId: tracked.requestId, runRound: tracked.runRound, sourceSeq: 0 });
+          const logged = await tracked.sink?.writeParentEvent({ kind: "question", text: question ?? "", ...(interaction === null ? {} : { interaction }) }, { taskId: tracked.requestId, runRound: tracked.runRound, sourceSeq: 0 });
+          if (logged !== undefined && closing === "closed") { try { this.#store.parks().setQuestionSeq(tracked.requestId, logged.readSeq); } catch { /* the log still holds the question */ } }
         } catch { this.#lostEvents(tracked); }
         this.#note(tracked, "task.waiting_for_input", "等待你的回复", undefined, "warn");
         // A child's question goes to the calling Agent (ignored for tasks that are not agent_call children).
@@ -4237,6 +4289,10 @@ export class PersonalToolsService implements PersonalHttpService {
       this.schedules().markDeliveryTraced(origin.scheduleId, origin.scheduledFor);
     } catch { /* the occurrence stays recorded as delivered: its result is on the task page */ }
   }
+  /** The reason code the task's terminal event carries (a failed task's `reasonCode`); null when there is none or the log is unreadable. */
+  #terminalReason(taskId: string): string | null {
+    try { const event = this.#runEventLog.terminal(taskId)?.event; return event?.kind === "terminal" ? event.reasonCode ?? null : null; } catch { return null; }
+  }
   /** The final answer of a task that ended `completed`, from the durable event log; null for any other end. */
   #completedText(taskId: string): string | null {
     try { return this.#runEventLog.finalStatus(taskId) === "completed" ? this.#runEventLog.finalBody(taskId) : null; } catch { return null; }
@@ -4246,7 +4302,8 @@ export class PersonalToolsService implements PersonalHttpService {
     let loopCycle = false;
     if (status === "completed" && source.schedule === undefined) { try { loopCycle = this.#store.loops().byCycleRequest(taskId) !== null; } catch { /* not a loop cycle */ } }
     const kind = decideOutcomeKind({ status, text, silenceAllowed: silenceAllowed({ schedule: source.schedule, loopCycle, provider: source.provider }),
-      unproven: status === "completed" && this.#operations.list(taskId).some(operation => operation.outcome === "unknown") });
+      unproven: status === "completed" && this.#operations.list(taskId).some(operation => operation.outcome === "unknown"),
+      interrupted: status === "failed" && isInterruptedReason(this.#terminalReason(taskId)) });
     return kind === null ? {} : { outcomeKind: kind };
   }
   #finish(tracked: Tracked, final: Final, reason: string = final): Promise<void> {
@@ -4262,6 +4319,8 @@ export class PersonalToolsService implements PersonalHttpService {
     tracked.retired = true;
     this.#fenceTracked(tracked);
     tracked.final=final;
+    // The task leaves the park for good: the durable record goes with it (idempotent; a reply already removed it).
+    try { this.#store.parks().remove(tracked.requestId); } catch { /* an unreadable record is ended by the sweep */ }
     await this.#closeScoped(tracked);
     // A loop intent is committed only after the executor proves the entire run closed.
     try {
@@ -4323,12 +4382,13 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** Commit the execution/consumer fence before any terminal cleanup await. */
   #fenceTracked(tracked:Tracked):void {
+    if(tracked.detachedClaim===true)return; // the slot of a park rehydrated here is already closed; there is no owner handle to fence
     this.#store.fenceRuntimeConsumers(tracked.claim);
   }
   #retryCleanup(tracked:Tracked):void {
     if(tracked.final===null || this.#tracked.get(tracked.requestId)!==tracked)return;
     try {
-      const phase=this.#store.runtimeClaimPhase(tracked.claim);
+      const phase=tracked.detachedClaim===true?"closed":this.#store.runtimeClaimPhase(tracked.claim);
       if(phase!=="closed"){
         if(!tracked.bound && (!tracked.executionAttempted || tracked.runtimeClosureProven))this.#store.cancelReservedRuntime(tracked.claim);
         else if(tracked.runtimeClosureProven)this.#store.acknowledgeRuntimeClosed(tracked.claim);
@@ -4556,6 +4616,161 @@ export class PersonalToolsService implements PersonalHttpService {
     return "closed";
   }
 
+  /**
+   * C1b: the durable record of a park whose round was just closed. Everything a process that did not create the park needs to read,
+   * answer or end it; nothing secret (see park-store.ts). `scopeHeld` marks the state that lives in this process's memory only.
+   */
+  #persistPark(tracked: Tracked, question: string, interaction: QuestionEventInteraction | null): void {
+    const userId = principalAccountId(tracked.authority);
+    if (tracked.input === null || tracked.runtimeRunId === null || tracked.parkRunRef === null) throw new Error("park_state_incomplete");
+    const assignment = this.#store.authoritativeRequest(userId, tracked.requestId).runtimeAssignment;
+    const parkedAt = Date.now();
+    this.#store.parks().put({
+      requestId: tracked.requestId, userId, runtimeRunId: tracked.runtimeRunId, executionRunId: assignment?.executionRunId ?? null,
+      runRef: tracked.parkRunRef, baseCorrelationId: tracked.correlationId, executorDedicated: tracked.target?.dedicated === true, sessionKey: tracked.sessionKey,
+      slotGeneration: assignment?.processGeneration ?? 1, question, interaction: interaction === null ? null : { token: interaction.token, choices: [...interaction.choices] },
+      questionRound: tracked.runRound, questionSeq: null, replies: tracked.replies, runRound: tracked.runRound, maxWallSeconds: tracked.maxWallSeconds,
+      deadlineCapAt: tracked.deadlineCapAt, parkedAt, expiresAt: parkExpiry(parkedAt, tracked.deadlineCapAt),
+      scopeHeld: tracked.knowledge !== undefined || tracked.mcp !== undefined, rehearsal: this.#rehearsal, rehearsalWrite: tracked.rehearsalWrite,
+      frozenInput: freezeContinuationInput(tracked.input),
+    });
+  }
+  /**
+   * C1b: the tracker of a task whose park this process did not create (the record is the only thing that remembers it).
+   * "end": just enough to finish the task (expiry, cancel); no authorization, because ending is always allowed.
+   * "reply": re-authorizes exactly like an admission (mode, revocation, account, parent task, schedule and twin authority, executor
+   * target) and rebuilds the host-side state a round needs from the stored request, the current Agent definition and the record.
+   * What is frozen (the Runtime-visible input subset, the question, counters, deadlines) comes from the record; what is re-derived live
+   * (private model routes, self context, shared plugin layer, group skill install) is never stored. Throws a control error
+   * (CONFLICT: refused, UNAVAILABLE: not ready yet) leaving the record untouched; `lost` names a stable reason when the record says the
+   * run can no longer continue. The tracker is registered only when it is usable.
+   */
+  #adoptPark(userId: string, request: PersonalAdmittedRequest, park: ParkRecord, mode: "reply" | "end"): { tracked: Tracked; lost: "park_scope_lost" | "park_continuation_lost" | null } {
+    const requester = requesterFromStored(this.#store, userId, request.requestId);
+    const installationRef = request.source.ingressContext?.installation ?? installationOfSource(request.source);
+    const authority: RunAuthority = { ...authorityForAccount(userId), ...(requester === undefined ? {} : { requester }) };
+    const target = this.#target(userId);
+    const tracked = this.#newTracked({ request, authority, claim: Object.freeze({}) as PersonalRuntimeClaim, correlationId: park.baseCorrelationId,
+      target: target === "required" ? null : target, installationRef, sessionKey: park.sessionKey, deadlineCapAt: park.deadlineCapAt, rehearsalWrite: park.rehearsalWrite });
+    tracked.detachedClaim = true;
+    tracked.runtimeRunId = park.runtimeRunId; tracked.parkMode = "close"; tracked.roundClosed = true; tracked.roundQuiescent = true; tracked.parkRunRef = park.runRef;
+    tracked.runRound = park.runRound; tracked.replies = park.replies; tracked.maxWallSeconds = park.maxWallSeconds;
+    tracked.waitingForInput = true; tracked.question = park.question; tracked.questionInteraction = park.interaction === null ? null : { token: park.interaction.token, choices: [...park.interaction.choices] };
+    tracked.input = thawContinuationInput(park.frozenInput);
+    try { tracked.teamEnvelope = parseTeamContext(request.teamContext); } catch { if (mode === "reply") fail("CONFLICT"); }
+    if (request.source.ingressContext !== undefined) { try { tracked.ingressContext = installationRunContextSchema.parse(request.source.ingressContext); } catch { if (mode === "reply") fail("CONFLICT"); } }
+    let lost: "park_scope_lost" | "park_continuation_lost" | null = null;
+    if (mode === "reply") {
+      if (park.rehearsal !== this.#rehearsal || this.#revoked(tracked) || !this.#scheduledAuthorityLive(request)
+        || (request.source.provider === "digital_twin" && !this.#twinAuthorityLive(request))) fail("CONFLICT");
+      if (target === null || target === "required") fail("UNAVAILABLE");
+      // Round state that lives in this process's memory only (knowledge scope, MCP mount) is gone with the old process.
+      if (park.scopeHeld) lost = "park_scope_lost";
+      // The Runtime run lives in the executor the task was parked on; another executor cannot continue it.
+      else if (target.dedicated !== park.executorDedicated) lost = "park_continuation_lost";
+      if (lost === null) {
+        this.#restoreRoundsFromLog(tracked, park);
+        const execution = this.#execution!;
+        // The Agent must still exist and be runnable. Its revision may have moved while the question waited (an edit, or the run's own
+        // update_config): the Runtime run replays the instructions it was created with, so only the self context is pinned back to the admitted revision.
+        const current = (execution.loadAgent ?? loadTenantAgentDefinition)(execution.paths, { ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId, revision: 0 });
+        if (current === null || !current.enabled || current.kind !== "local") fail("CONFLICT");
+        try {
+          const { built, delegation } = this.#buildAgentRun(tracked, userId, request, "", undefined, false, { ...request.agent, revision: current.revision });
+          this.#adoptBuilt(tracked, request, built, delegation);
+          if (tracked.self !== null) tracked.self.revision = request.agent.revision;
+          tracked.sharedPlugins = this.#sharedPluginLayer(tracked, request);
+          this.#refreshSelfOperations(tracked, request);
+          this.#adoptGroupSkillInstall(tracked, request);
+        } catch (error) { if (error instanceof PersonalControlError) throw error; return fail("CONFLICT"); }
+      }
+    }
+    this.#tracked.set(tracked.requestId, tracked);
+    this.#byClient.set(tracked.clientRequestId, tracked);
+    this.#rememberCorrelation(tracked.requestId, tracked.correlationId);
+    this.#note(tracked, "park.rehydrated", mode === "reply" ? "等待回复的任务已在新进程中接续" : "等待回复的任务已在新进程中接管", { run_id: park.runtimeRunId, round: park.runRound, ...(lost === null ? {} : { lost }) }, lost === null ? "info" : "warn");
+    return { tracked, lost };
+  }
+  /**
+   * Restores what only the run-event log remembers: the round counter (a new round's events are deduplicated by round, so it must continue
+   * past the last logged one) and the output ids already shown (the Runtime replays earlier turns on a continuation). A task whose log
+   * already ended is refused: its record is stale.
+   */
+  #restoreRoundsFromLog(tracked: Tracked, park: ParkRecord): void {
+    const shown = new Set<string>();
+    let round = park.runRound;
+    let question: QuestionEventInteraction | null | undefined;
+    for (let after = 0, guard = 0; guard < 200; guard += 1) {
+      const page = this.#runEventLog.readPage(tracked.requestId, after, 1000);
+      if (page.expired) break;
+      for (const logged of page.events) {
+        const event = logged.event;
+        if (event.kind === "terminal") fail("CONFLICT");
+        if (logged.source.runRound > round) round = logged.source.runRound;
+        if (event.kind.startsWith("body.")) { const id = (event as { outputId?: unknown }).outputId; if (typeof id === "string") shown.add(id); }
+        if (event.kind === "question") question = (event as { interaction?: QuestionEventInteraction }).interaction ?? null;
+      }
+      if (page.next === null) break;
+      after = page.next;
+    }
+    // The click token must be the one of the latest question the log shows (the log is what the card was issued from).
+    if (question !== undefined && park.interaction !== null && question?.token !== park.interaction.token) fail("CONFLICT");
+    tracked.runRound = round;
+    tracked.outputsThisRound = shown;
+  }
+  /** Ends a parked task: cancels its Runtime run by id (unconfirmed is traced, never blocking), then finishes it through the one finish path. */
+  async #endParked(tracked: Tracked, final: Final, reason: string): Promise<void> {
+    if (tracked.final === null && !tracked.retired) await this.#cancelParkedRun(tracked);
+    await this.#finish(tracked, final, reason);
+  }
+  async #endExpiredPark(request: PersonalAdmittedRequest, park: ParkRecord): Promise<void> {
+    try {
+      const tracked = this.#tracked.get(park.requestId) ?? this.#adoptPark(park.userId, request, park, "end").tracked;
+      if (tracked.finishing !== null) { await tracked.finishing; return; }
+      await this.#endParked(tracked, "failed", "question_expired");
+    } catch { /* the next sweep tries again */ }
+  }
+  /** Whether the task is durably parked on a question (it is waiting for its owner, not lost). */
+  hasParkedTask(requestId: string): boolean { return this.#tracked.get(requestId)?.roundClosed === true || this.#parkOf(requestId) !== null; }
+
+  /**
+   * C1d: ends every parked task whose wait is over (its `expiresAt` passed) or whose request was revoked without the owner's cancel
+   * reaching it. Runs from the service's periodic pass; serialized, bounded and safe at shutdown. A task a reply is already running
+   * (no record any more) is not touched.
+   */
+  sweepParks(now: number = Date.now()): Promise<number> {
+    if (this.#parkSweep !== null) return this.#parkSweep;
+    if (this.#shutdownStarted || this.#execution === null) return Promise.resolve(0);
+    const work = (async (): Promise<number> => {
+      let ended = 0;
+      let records: ParkRecord[];
+      try { records = this.#store.parks().list(1_000); } catch { return 0; }
+      for (const park of records) {
+        if (this.#shutdownStarted) break;
+        try {
+          const live = this.#tracked.get(park.requestId);
+          if (live !== undefined && (live.finishing !== null || !live.roundClosed)) continue;
+          let request: PersonalAdmittedRequest;
+          try { request = this.#store.readRequest(park.userId, park.requestId); }
+          catch (error) { if (error instanceof PersonalControlError && error.code === "NOT_FOUND") this.#store.parks().remove(park.requestId); continue; }
+          const revoked = request.revokedAt !== null;
+          if (!revoked && park.expiresAt > now) continue;
+          const tracked = live ?? this.#adoptPark(park.userId, request, park, "end").tracked;
+          await this.#endParked(tracked, revoked ? "cancelled" : "failed", revoked ? "owner_cancelled" : "question_expired");
+          ended += 1;
+        } catch { /* a record that cannot be ended now is retried on the next pass */ }
+      }
+      return ended;
+    })();
+    this.#parkSweep = work;
+    void work.finally(() => { if (this.#parkSweep === work) this.#parkSweep = null; }).catch(() => {});
+    return work;
+  }
+  /** The live park record of a task, or null (also when the record store is unreadable: a read never fails the caller). */
+  #parkOf(requestId: string): ParkRecord | null {
+    try { return this.#store.parks().get(requestId); } catch { return null; }
+  }
+
   /** Cancels, by Runtime run id, a run whose round is closed. Unconfirmed cancellation never keeps the task alive; the trace says so. */
   async #cancelParkedRun(tracked: Tracked): Promise<void> {
     const link = tracked.ownerLink ?? tracked.target?.link() ?? null, runId = tracked.runtimeRunId;
@@ -4623,6 +4838,8 @@ export class PersonalToolsService implements PersonalHttpService {
       const persisted = this.#runEventLog.finalStatus(request.requestId);
       if (persisted !== null) return revoked && persisted !== "completed" ? "cancelled" : persisted;
       if (revoked) return "cancelled";
+      // Parked with a durable record (C1b): the task waits for its owner; this process simply has not tracked it yet.
+      if (this.#parkOf(request.requestId) !== null) return "waiting_for_input";
       // Not tracked here, not ended here: a slot that was reserved/started/bound belonged to a run this process no longer has.
       if (this.#interrupted(userId, request.requestId)) return "failed";
       // Executor mode: no slot at all means the request was admitted while no executor was connected and never started.
@@ -4637,23 +4854,53 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   /** A run of a previous process (or one that lost its tracker): fence its slot once and drop its open approvals. */
-  #interrupted(userId: string, requestId: string): boolean {
+  #interrupted(userId: string, requestId: string): boolean { return this.#settleInterrupted(userId, requestId) !== "none"; }
+
+  /**
+   * C3: settles a run that was executing when its process went away. The task ends `failed` (every consumer keeps reading that) with the
+   * reason `interrupted_by_restart`, kept distinct from other failures, and an `uncertain` outcome kind: steps may already have taken
+   * effect and nothing is repeated automatically. A new process can only FENCE the old owner's slot (`beginRuntimeRecovery`), never
+   * close it, so the slot stays `cleanup_pending`; the terminal event is written once. Idempotent: "settled" the first time,
+   * "already" afterwards, "none" when there is nothing to settle (no slot, a closed slot, or a live park record).
+   */
+  #settleInterrupted(userId: string, requestId: string): "settled" | "already" | "none" {
     try {
+      // A task with a live park record is waiting, not interrupted: its slot is closed and its Runtime run waits for the owner.
+      if (this.#parkOf(requestId) !== null) return "none";
       const phase = this.#store.runtimeSlotPhase(userId, requestId);
-      if (phase === null || phase === "closed") return false;
+      if (phase === null || phase === "closed") return "none";
+      let outcome: "settled" | "already" = "already";
       if (phase !== "cleanup_pending") {
         const request = this.#store.readRequest(userId, requestId);
         const assignment = this.#store.authoritativeRequest(userId, requestId).runtimeAssignment;
         this.#store.beginRuntimeRecovery(userId, requestId, assignment?.processGeneration ?? 1, request.revision);
-        this.#note({ userId, requestId }, "task.finished", "任务失败：console_restarted（Console 重启时运行仍在进行，已中断）",
-          { final: "failed", reason: "console_restarted", slot_phase: phase }, "error");
+        this.#note({ userId, requestId }, "task.finished", "任务被中断：Console 重启时运行仍在进行；部分步骤可能已经生效，系统没有自动重做任何步骤",
+          { final: "failed", reason: INTERRUPTED_BY_RESTART, outcome_kind: "uncertain", slot_phase: phase }, "error");
+        outcome = "settled";
       }
       this.#store.clearOpenApprovals(userId, requestId);
       if (this.#runEventLog.terminal(requestId) === null) {
-        try { this.#runEventLog.appendBatch(requestId, userId, true, [{ source: { taskId: requestId, runRound: 0, sourceSeq: 0 }, event: { kind: "terminal", code: "stream_lost" } }], "failed"); } catch { /* interrupted state remains visible even if the event disk is unavailable */ }
+        try { this.#runEventLog.appendBatch(requestId, userId, true, [{ source: { taskId: requestId, runRound: 0, sourceSeq: 0 }, event: { kind: "terminal", code: "failed", reasonCode: INTERRUPTED_BY_RESTART } }], "failed"); } catch { /* interrupted state remains visible even if the event disk is unavailable */ }
       }
-      return true;
-    } catch { return false; }
+      return outcome;
+    } catch { return "none"; }
+  }
+
+  /**
+   * C3, startup pass of the Console that owns the control database: every task whose runtime slot a previous process left open is
+   * settled once as interrupted, so the person is told without anybody opening the task. The lazy read path stays as the fallback.
+   * Not run from the constructor: other entry points open this service against a database a live Console owns.
+   */
+  settleInterruptedRuns(): number {
+    if (this.#execution === null || this.#shutdownStarted) return 0;
+    let settled = 0;
+    try {
+      for (const slot of this.#store.openRuntimeSlots(5_000)) {
+        if (this.#tracked.has(slot.requestId)) continue;
+        if (this.#settleInterrupted(slot.userId, slot.requestId) === "settled") settled += 1;
+      }
+    } catch { /* the lazy path settles each task when it is read */ }
+    return settled;
   }
 
   /** `detail` adds the owner-only operation summaries; list and summary reads never carry them. */
@@ -4672,7 +4919,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const request: PersonalTaskRequest = { ...stored, source: publicSource, ...(team === undefined ? {} : { team }) };
     // Status first: it may retire an interrupted run and drop its open approvals.
     const status = this.#status(userId, request, this.#store.listApprovals(userId, taskId, 100));
-    const question = status === "waiting_for_input" ? this.#tracked.get(taskId)?.question ?? null : null;
+    const question = status === "waiting_for_input" ? this.#tracked.get(taskId)?.question ?? this.#parkOf(taskId)?.question ?? null : null;
     let result = status === "completed" ? (this.#tracked.get(taskId)?.result ?? this.#finals.get(taskId)?.result ?? null) : null;
     if (status === "completed" && result === null) {
       const full = this.#runEventLog.finalBody(taskId);
@@ -5065,14 +5312,38 @@ export class PersonalToolsService implements PersonalHttpService {
     return (producer?.pendingBatches().length ?? 0) === 0;
   }
 
-  /** Owner answer to the question the run is parked on. Resumes the SAME Runtime run in the same session scope. */
+  /**
+   * Owner answer to the question the run is parked on. Resumes the SAME Runtime run in the same session scope. A task parked by an earlier
+   * process (no tracker here, a live park record) is re-authorized like a fresh admission, its tracker rebuilt, and then answered through the
+   * same path as a task parked in this process (C1b).
+   */
   async replyTask(userId: string, taskId: string, expectedRevision: number, message: string): Promise<PersonalTaskView> {
-    return guarded(() => {
+    const state: { ended: Promise<void> | null } = { ended: null };
+    const view = guarded(() => {
       const request = this.#store.readRequest(userId, taskId);
       this.#sameMode(request);
       if (this.#execution === null) return fail("UNAVAILABLE");
-      const tracked = this.#tracked.get(taskId);
-      if (request.revokedAt !== null || !tracked || tracked.final !== null || !tracked.waitingForInput
+      let tracked = this.#tracked.get(taskId);
+      if (tracked === undefined) {
+        const park = this.#parkOf(taskId);
+        if (park === null || request.revokedAt !== null || request.revision !== expectedRevision || !this.#isUserEnabled(userId)) fail("CONFLICT");
+        const answerLength = Array.from(message.trim()).length;
+        if (answerLength === 0 || answerLength > 4_000) fail("INVALID_INPUT");
+        if (park.expiresAt <= Date.now()) {
+          // The wait is over: the reply that found it expired ends the task now instead of waiting for the sweep.
+          void this.#endExpiredPark(request, park);
+          fail("CONFLICT");
+        }
+        const adopted = this.#adoptPark(userId, request, park, "reply");
+        if (adopted.lost !== null) {
+          // Nothing can continue this run: it ends with a stable reason and the person is told through the normal failure delivery.
+          this.#note(adopted.tracked, "park.unrecoverable", "等待回复的任务无法继续", { reason: adopted.lost }, "error");
+          state.ended = this.#endParked(adopted.tracked, "failed", adopted.lost);
+          return this.#view(userId, taskId);
+        }
+        tracked = adopted.tracked;
+      }
+      if (request.revokedAt !== null || tracked.final !== null || !tracked.waitingForInput
         || tracked.input === null || request.revision !== expectedRevision) fail("CONFLICT");
       const answer = message.trim();
       // The Runtime accepts at most 4000 characters for a question answer; refuse here so a long reply cannot fail the live task.
@@ -5084,17 +5355,22 @@ export class PersonalToolsService implements PersonalHttpService {
         const link = tracked.ownerLink ?? tracked.target?.link() ?? null;
         if (link === null || !link.isLive()) fail("UNAVAILABLE");
         nextClaim = this.#store.reserveRuntimeStart(userId, taskId, request.revision);
+        // The wait ends with this reply: the record goes in the same synchronous step that reserves the next generation, so a second
+        // reply (in this process or after a restart) finds neither a record nor a waiting tracker.
+        try { this.#store.parks().remove(taskId); } catch { /* the sweep or the finish removes it */ }
       }
       tracked.replies += 1;
       this.#note(tracked, "task.reply", `收到你的回复（第 ${tracked.replies} 次）`, { text: answer });
       tracked.waitingForInput = false; tracked.question = null; tracked.questionInteraction = null; // Synchronously: a second reply sees a running task and conflicts.
-      if (nextClaim !== null) { tracked.claim = nextClaim; tracked.connection = {}; tracked.roundClosed = false; tracked.roundQuiescent = false; }
+      if (nextClaim !== null) { tracked.claim = nextClaim; tracked.connection = {}; tracked.roundClosed = false; tracked.roundQuiescent = false; delete tracked.detachedClaim; }
       tracked.deadlineAt = tracked.maxWallSeconds === null ? null : Date.now() + tracked.maxWallSeconds * 1000;
       if (tracked.deadlineCapAt !== null) tracked.deadlineAt = Math.min(tracked.deadlineAt ?? Infinity, tracked.deadlineCapAt);
       const { attachments: _initialImages, files: _initialFiles, ...base } = tracked.input;
       this.#scheduleExecution(tracked, { ...base, correlationId: `${base.correlationId}:reply:${tracked.replies}`, message: answer, allowQuestionReply: true });
       return this.#view(userId, taskId);
     });
+    if (state.ended !== null) { await state.ended; return guarded(() => this.#view(userId, taskId)); }
+    return view;
   }
 
   /** A native card click can answer only the exact host-issued question token, never a newer wait. */
@@ -5102,8 +5378,10 @@ export class PersonalToolsService implements PersonalHttpService {
     return guarded(() => {
       const request = this.#store.readRequest(userId, taskId);
       const tracked = this.#tracked.get(taskId);
-      const interaction = tracked?.questionInteraction;
-      if (!tracked || !tracked.waitingForInput || interaction == null || interaction.token !== token) fail("CONFLICT");
+      // A task this process does not track is waiting exactly when its park record says so; the record holds the same token.
+      const interaction = tracked !== undefined ? tracked.questionInteraction : this.#parkOf(taskId)?.interaction ?? null;
+      const waiting = tracked !== undefined ? tracked.waitingForInput : interaction !== null;
+      if (!waiting || interaction == null || interaction.token !== token) fail("CONFLICT");
       if (!Number.isSafeInteger(choiceIndex) || choiceIndex < 0 || choiceIndex >= interaction.choices.length) fail("INVALID_INPUT");
       // replyTask clears the wait synchronously, fencing concurrent clicks before any resume awaits.
       return this.replyTask(userId, taskId, request.revision, interaction.choices[choiceIndex]!);
@@ -5716,6 +5994,16 @@ export class PersonalToolsService implements PersonalHttpService {
       await this.#cancelRun(tracked);
       // A parked run has no awaiting #execute to end the task: finish it here.
       if (tracked.waitingForInput && tracked.final === null) await this.#finish(tracked, "cancelled", "owner_cancelled");
+    }
+    else if (tracked === undefined && this.#execution !== null) {
+      // A task parked by an earlier process: no tracker here, only the record. Its Runtime run is cancelled by id and the task ends cancelled.
+      const park = this.#parkOf(taskId);
+      if (park !== null) {
+        try {
+          const request = this.#store.readRequest(userId, taskId);
+          await this.#endParked(this.#adoptPark(userId, request, park, "end").tracked, "cancelled", "owner_cancelled");
+        } catch { /* the sweep ends a revoked record on its next pass */ }
+      }
     }
     // Children this task called are cancelled with it (best effort; the coordinator swallows their failures).
     try { await this.#agentCalls?.cancelChildrenOf(initiator, taskId); } catch { /* cancellation is best effort */ }

@@ -921,6 +921,46 @@ describe("agent-executor parked runs after release (C1.2)", () => {
     expect(next.runtimeRunId).not.toBe(first.runtimeRunId);
   }, 240_000);
 
+  test("a keyless released park after an executor restart: the continuation is refused (its session scope is memory-only), the run is still cancellable by id", async () => {
+    const f = await fixture({ script: ASK });
+    const input = f.input();
+    const first = await f.server.dispatchRun({ input, personal: f.personal() });
+    expect((await finalOf(f, first.runRef)).waitingStatus).toBe("waiting_user");
+    await f.server.releaseParkedRun(first.runRef);
+    // The executor dies and a new one starts on the same data directory.
+    await f.restart();
+    // A keyless run's session scope (`executor:<runRef>`) is memory-only, so the continuation finds no session. The service ends such a task
+    // park_continuation_lost and cancels the run by id.
+    const steps: TraceWireStep[] = [];
+    await expect(f.server.dispatchRun({ input: reply(input), personal: f.personal(), continuation: { baseCorrelationId: String(input.correlationId), instructionRevision: 1, runRef: first.runRef }, trace: s => steps.push(...s) })).rejects.toThrow("executor_run_failed");
+    expect(JSON.stringify(steps)).toContain("the session does not exist");
+    // The park record survived, so the parent's cancel by Runtime run id works (it used to answer run_unknown after a restart).
+    await f.server.cancelParkedRun(first.runtimeRunId);
+    await expect(f.server.cancelParkedRun(first.runtimeRunId)).rejects.toThrow("executor_run_unknown");
+  }, 240_000);
+
+  test("a released park survives an executor restart: cancelParkedRun still cancels it by its Runtime run id, once", async () => {
+    const f = await fixture({ script: ASK });
+    const input = f.input();
+    const first = await f.server.dispatchRun({ input, personal: f.personal(), session: { key: KEY } });
+    expect((await finalOf(f, first.runRef)).waitingStatus).toBe("waiting_user");
+    await f.server.releaseParkedRun(first.runRef);
+    await f.restart();
+    // Known limit: even a keyed (durable-session) run cannot be continued after an EXECUTOR restart, because the Runtime host keeps a run's
+    // public MCP scope in memory only ("Run has no saved knowledge scope"). Console restarts are unaffected (the executor keeps running).
+    const steps: TraceWireStep[] = [];
+    await expect(f.server.dispatchRun({ input: reply(input), personal: f.personal(), session: { key: KEY }, continuation: { baseCorrelationId: String(input.correlationId), instructionRevision: 1, runRef: first.runRef }, trace: s => steps.push(...s) })).rejects.toThrow("executor_run_failed");
+    expect(JSON.stringify(steps)).toContain("no saved knowledge scope");
+    // Only ids this executor's own data proves it released are cancellable; an unknown one is still refused.
+    await expect(f.server.cancelParkedRun("runtime-run-that-was-never-released")).rejects.toThrow("executor_run_unknown");
+    await f.server.cancelParkedRun(first.runtimeRunId);
+    await expect(f.server.cancelParkedRun(first.runtimeRunId)).rejects.toThrow("executor_run_unknown");
+    // The cancelled run takes no continuation, and the persisted park is gone after another restart too.
+    await expect(f.server.dispatchRun({ input: reply(input), personal: f.personal(), session: { key: KEY }, continuation: { baseCorrelationId: String(input.correlationId) } })).rejects.toThrow("executor_run_failed");
+    await f.restart();
+    await expect(f.server.cancelParkedRun(first.runtimeRunId)).rejects.toThrow("executor_run_unknown");
+  }, 240_000);
+
   test("releasing a parked run does not forget its loop run control; cancelling it afterwards does", async () => {
     const log = "forget-log";
     const f = await fixture({ script: ASK, preloadSource: `

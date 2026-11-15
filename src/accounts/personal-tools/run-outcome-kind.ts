@@ -33,6 +33,13 @@ export function silenceInstruction(source: SilenceSource): string | null {
   return source.provider !== "digital_twin" && (source.schedule !== undefined || source.loopCycle === true) ? SILENCE_INSTRUCTION : null;
 }
 
+/**
+ * Reason code of a task that was executing when its process went away (C3). The task's final status stays `failed`; the outcome is
+ * `uncertain` because steps may already have taken effect. `console_restarted` is the earlier code and stays readable in old data.
+ */
+export const INTERRUPTED_BY_RESTART = "interrupted_by_restart";
+export function isInterruptedReason(reason: string | null | undefined): boolean { return reason === INTERRUPTED_BY_RESTART || reason === "console_restarted"; }
+
 export interface OutcomeFacts {
   /** The task status (PersonalTaskView.status) or a Runtime final status such as `partial`. */
   status: string;
@@ -43,6 +50,8 @@ export interface OutcomeFacts {
   held?: boolean;
   /** An operation of unknown outcome, or a run whose closure was not proven. Wins over everything else. */
   unproven?: boolean;
+  /** The run was cut off by a restart: its effects are unknown, so it is never reported as an ordinary failure. */
+  interrupted?: boolean;
 }
 
 /**
@@ -50,7 +59,7 @@ export interface OutcomeFacts {
  */
 export function decideOutcomeKind(facts: OutcomeFacts): RunOutcomeKind | null {
   if (facts.status === "queued" || facts.status === "running") return null;
-  if (facts.unproven === true || facts.status === "unknown" || facts.status === "unavailable") return "uncertain";
+  if (facts.unproven === true || (facts.interrupted === true && facts.status === "failed") || facts.status === "unknown" || facts.status === "unavailable") return "uncertain";
   if (facts.status === "failed" || facts.status === "cancelled" || facts.status === "partial") return "failed";
   if (facts.status.startsWith("waiting_") || facts.held === true) return "needs_decision";
   if (facts.status !== "completed") return "uncertain";
