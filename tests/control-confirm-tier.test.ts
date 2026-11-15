@@ -63,11 +63,10 @@ describe("the confirm tier gate", () => {
   const sample: Record<string, Record<string, unknown>> = {
     delete_agent: { ref: "alice/x", expectedRevision: 1 }, unpublish_agent: { ref: "alice/x", expectedRevision: 1 },
     withdraw_agent_export: { exportId: "e" }, withdraw_knowledge_share: { shareId: "s" }, remove_mcp_server: { serverId: "m" },
-    set_conversation_mode: { installationId: "i", expectedRevision: 1, taskMode: "answer_only" }, set_conversation_state: { installationId: "i", expectedRevision: 1, action: "unbind" },
+    set_conversation_state: { installationId: "i", expectedRevision: 1, action: "unbind" },
     control_loop: { loopId: "l", expectedRevision: 1, action: "stop" }, connect_account: { provider: "github", action: "revoke" },
     forget_memory: { candidateId: "m", expectedRevision: 1 }, dismiss_skill_candidate: { candidateId: "c" }, revert_skill_revision: { candidateId: "c" }, dream_now: { agentId: "a" },
-    set_channel_task_permission: { userId: "u", allowed: false }, update_group: { groupId: "g", name: "n" }, set_channel_default_agent: { connectionId: "c", expectedRevision: 1, defaultAgentId: null },
-    set_installation_mode: { installationId: "i", expectedRevision: 1, taskMode: "answer_only" }, reject_agent_export: { exportId: "e" },
+    update_group: { groupId: "g", name: "n" }, reject_agent_export: { exportId: "e" },
     publish_agent: { ref: "alice/x", expectedRevision: 1, audience: "granted", plugins: [{ pluginId: "p", level: "read" }] },
   };
   const principal = (channel?: "chat" | "app") => ({ userId: "alice", displayName: "a", preset: "management" as const, ...(channel === undefined ? {} : { channel }) });
@@ -106,6 +105,20 @@ describe("the confirm tier gate", () => {
     expect(gateConfirmTier("publish_agent", { ref: "alice/x", expectedRevision: 1, audience: "granted" }, context("chat"))).toBeNull();
     // An Agent the account does not have is for the tenant to report.
     expect(gateConfirmTier("delete_agent", { ref: "alice/ghost", expectedRevision: 1 }, context("chat"))).toBeNull();
+  });
+
+  test("the simple setters undone by their recorded prior value are not gated; update_group stays confirm tier", () => {
+    const direct: Record<string, Record<string, unknown>> = {
+      set_conversation_mode: { installationId: "i", expectedRevision: 1, taskMode: "answer_only" }, set_installation_mode: { installationId: "i", expectedRevision: 1, taskMode: "answer_only" },
+      set_channel_default_agent: { connectionId: "c", expectedRevision: 1, defaultAgentId: null }, set_channel_task_permission: { userId: "u", allowed: false },
+    };
+    for (const [name, args] of Object.entries(direct)) {
+      expect(GATED_TOOLS.has(name), name).toBe(false);
+      expect(offered.find(tool => tool.name === name)?.reversal, name).toMatchObject({ kind: "inverse", via: name });
+      for (const channel of ["chat", "app"] as const) expect(gateConfirmTier(name, args, context(channel)), `${name} on ${channel}`).toBeNull();
+    }
+    expect(offered.find(tool => tool.name === "update_group")?.reversal?.kind).toBe("confirm");
+    expect(gateConfirmTier("update_group", sample.update_group!, context("chat"))).not.toBeNull();
   });
 
   test("a builder that fails still holds the call (fails closed)", () => {

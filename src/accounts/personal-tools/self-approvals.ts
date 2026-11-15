@@ -7,6 +7,7 @@
  * confirm-tier keys. The item list is rendered here from the classifier's items; no model text reaches it. In memory only,
  * like a held DWS approval: a restart drops it and nothing is written.
  */
+import type { UndoGuard } from "../../control/prior-state.ts";
 import { createHash, randomUUID } from "node:crypto";
 import type { AgentChangeItem } from "../../admin/agent-change.ts";
 import { AGENT_REVISION_TOOLS } from "../../control/catalog.ts";
@@ -101,7 +102,7 @@ export type ChangeOrigin = "model" | "app";
 /** The Agent revisions an applied Agent definition change produced; what an undo restores. */
 export interface AgentRevisionUndo { ownerAccountId: string; agentId: string; before: number; after: number }
 /** An existing catalog tool, called with the arguments that put the change back; no other state. Run as the owner when they ask for the undo. */
-export interface ToolUndo { tool: string; args: Record<string, unknown> }
+export interface ToolUndo { tool: string; args: Record<string, unknown>; /** Host-checked before the call: the setting must still hold the value the Change wrote (a setting with no revision of its own). */ guard?: UndoGuard }
 export type ChangeUndo = AgentRevisionUndo | ToolUndo;
 export const isToolUndo = (undo: ChangeUndo): undo is ToolUndo => "tool" in undo;
 /** One Change as the Agent API reports it. Host-written; no secret, URL, token or path. */

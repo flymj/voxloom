@@ -452,7 +452,7 @@ const REVERSALS: Record<string, Reversal> = {
   control_loop: inverse("control_loop", "stop"),
   open_conversation: create(),
   set_conversation_state: inverse("set_conversation_state", "unbind"),
-  set_conversation_mode: confirm(),
+  set_conversation_mode: inverse("set_conversation_mode"),
   // Knowledge jobs and memory
   create_knowledge_base: create(),
   cancel_knowledge_job: inverse("retry_knowledge_job"),
@@ -468,15 +468,15 @@ const REVERSALS: Record<string, Reversal> = {
   dream_now: confirm(),
   // Platform (operator accounts)
   set_user_enabled: inverse("set_user_enabled", "disabling an account"),
-  set_channel_task_permission: confirm(),
+  set_channel_task_permission: inverse("set_channel_task_permission"),
   create_group: create(),
-  update_group: confirm(),
+  update_group: confirm(), // name, description, members and grants are three separate writes with no revision to compare against and a member change reconciles knowledge: no atomic restore
   delete_group: confirm(),
   set_channel_enabled: inverse("set_channel_enabled"),
-  set_channel_default_agent: confirm(),
+  set_channel_default_agent: inverse("set_channel_default_agent"),
   bind_installation: confirm(),
   set_installation_state: inverse("set_installation_state", "unbind"),
-  set_installation_mode: confirm(),
+  set_installation_mode: inverse("set_installation_mode"),
   set_default_model: confirm(),
   set_operator_accounts: confirm(),
   add_model_provider: confirm(),
