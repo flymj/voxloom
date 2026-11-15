@@ -2403,7 +2403,9 @@ export class RuntimeHost implements CodingRuntimePort {
   }
 
   /** Retire only this host's captured private entry; parent revocation remains the access fence. */
-  async releaseExternalKnowledge(serverId: string): Promise<void> {
+  async releaseExternalKnowledge(serverId: string, repositoryId?: string): Promise<void> {
+    // C1e: after a restart this process does not remember which repository holds the entry; the caller may name it (from a persisted park).
+    if (repositoryId !== undefined && !this.#externalKnowledgeServers.has(serverId)) this.#externalKnowledgeServers.set(serverId, new Set([repositoryId]));
     const repositories = this.#externalKnowledgeServers.get(serverId);
     if (repositories === undefined) return;
     for (const repositoryId of [...repositories]) {
@@ -2727,6 +2729,7 @@ export class RuntimeHost implements CodingRuntimePort {
       if (JSON.stringify(question.answer) !== JSON.stringify([[input.message.trim()]])) {
         throw runtimeContractError("Runtime question reply differs from its recorded content");
       }
+      await this.#refreshContinuationScope(input, record(parent.run, "question run"), repositoryId);
       return { runtimeRunId: requiredText(question.run_id, "question run_id"), questionContinuation: true,
         assertScope: await this.#knowledgeRunCheck(input, record(parent.run, "question run"), false) };
     }
@@ -2748,6 +2751,7 @@ export class RuntimeHost implements CodingRuntimePort {
       if (answer === "" || Array.from(answer).length > 4_000) {
         throw new RuntimeHostError("runtime_question_reply_invalid", "A Runtime question needs a text answer of at most 4000 characters", false);
       }
+      await this.#refreshContinuationScope(input, record(parent.run, "question run"), repositoryId);
       const assertScope = await this.#knowledgeRunCheck(input, record(parent.run, "question run"), true);
       beforeSubmission();
       const replied = await this.#dispatchResult("runtime.coding.reply_question", {
@@ -3443,8 +3447,8 @@ export class RuntimeHost implements CodingRuntimePort {
     }
   }
 
-  async #prepareKnowledgeScope(input: GenericRunInput, repositoryId: string): Promise<PreparedRunKnowledgeScope> {
-    const identity = this.#knowledgeIdentity(input);
+  async #prepareKnowledgeScope(input: GenericRunInput, repositoryId: string, origin?: string): Promise<PreparedRunKnowledgeScope> {
+    const identity = this.#knowledgeIdentity(input, origin);
     if (this.#mcpScopeSupported === null) this.#mcpScopeSupported = this.#supportsMcpScope(
       await this.#dispatchResult("runtime.coding.capabilities", { contract_version: sessionManager.AGENT_RUN_CODING_CONTRACT_VERSION }),
     );
@@ -3535,6 +3539,37 @@ export class RuntimeHost implements CodingRuntimePort {
     const prepared: PreparedRunKnowledgeScope = { scopeId: digest(JSON.stringify(identity)), kbIds: [], mcp_scope };
     this.#publicScopes.set(JSON.stringify([identity.sessionScopeId, identity.correlationId]), { identity: JSON.stringify(identity), prepared });
     return prepared;
+  }
+
+  /**
+   * C1e: a question continuation re-establishes the run-scoped catalog entries this process may no longer hold (an executor restart
+   * forgets `#publicScopes`; a Console restart leaves entries that point at dead listeners). The parent re-sends the grants it prepared
+   * under CURRENT authority; they are registered again and the run's FROZEN scope (what the Runtime holds, by server name) must be
+   * satisfiable by them: every run-scoped name the run froze must be present again, else the continuation is refused
+   * (`park_scope_revoked`) and never runs on a stale or missing scope. Names of public servers are not re-checked (an unavailable
+   * public server is hidden exactly as it would be mid-run). The scope that is checked on every returned run stays the frozen one, so a
+   * server the run did not freeze can never join it. A host with its own coordinator keeps its durable lookup and is left alone.
+   */
+  async #refreshContinuationScope(input: GenericRunInput, run: Record<string, unknown>, repositoryId: string): Promise<void> {
+    if (input.requireQuestionContinuation !== true) return;
+    const frozen = normalizeReturnedRunScope(run);
+    if (frozen === null || await this.#knowledgeCoordinator() !== undefined) return;
+    const clientRequestId = run.client_request_id;
+    const origin = typeof clientRequestId === "string" && clientRequestId.startsWith("voxloom:")
+      ? clientRequestId.slice("voxloom:".length).replace(/:epoch:\d+$/, "") : undefined;
+    if (!origin) throw runtimeContractError("Runtime knowledge scope has a different or missing origin");
+    const identity = this.#knowledgeIdentity(input, origin);
+    const key = JSON.stringify([identity.sessionScopeId, identity.correlationId]);
+    const grants = input.externalKnowledge !== undefined || input.externalMcp !== undefined;
+    const runScoped = frozen.server_ids.filter(id => isScopeServerId(id) || /^mcp-mount-[0-9a-f]{24}$/.test(id));
+    if (!grants && this.#publicScopes.has(key) && runScoped.length === 0) return;
+    if (!grants && runScoped.length > 0) throw new RuntimeHostError("park_scope_revoked", "The parked run's knowledge or MCP scope is no longer granted", false);
+    this.#publicScopes.delete(key);
+    const fresh = await this.#prepareKnowledgeScope(input, repositoryId, origin);
+    if (runScoped.some(id => !fresh.mcp_scope.server_ids.includes(id))) {
+      throw new RuntimeHostError("park_scope_revoked", "The parked run's knowledge or MCP scope could not be restored under the same names", false);
+    }
+    this.#publicScopes.set(key, { identity: JSON.stringify(identity), prepared: { ...fresh, mcp_scope: frozen } });
   }
 
   async #knowledgeRunCheck(input: GenericRunInput, run: Record<string, unknown>, requireSaved: boolean,

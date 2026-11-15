@@ -32,6 +32,8 @@ export class ExecutorSessionStore implements RuntimeSessionStore {
     chmodSync(tmp, 0o600);
     renameSync(tmp, this.file);
   }
+  /** Drops a per-run (memory only) scope once its run ended or its park was cancelled; durable scopes are never dropped here. */
+  forgetEphemeral(scope: string): void { if (!scope.startsWith(DURABLE_SESSION_PREFIX)) this.#sessions.delete(scope); }
   getForegroundBindingEpoch(): number | null { return null; }
   getRuntimeSession(scope: string): RuntimeSessionRecord | null { return this.#sessions.get(scope) ?? null; }
   recordRuntimeSession(record: RuntimeSessionRecord): RuntimeSessionRecord {

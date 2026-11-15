@@ -43,7 +43,11 @@ export interface ParkRecord {
   deadlineCapAt: number | null;
   parkedAt: number;
   expiresAt: number;
-  /** The round held a knowledge scope or an MCP mount: both live in process memory only, so the park cannot continue after a restart. */
+  /**
+   * The round held a knowledge scope or an MCP mount: their leases live in the Console's memory only, so the park cannot continue after a
+   * CONSOLE restart (the re-prepared grant would carry a new URL and bearer, which the Runtime rejects for a frozen scope: C1e design note).
+   * An EXECUTOR restart is fine: the Console still holds the leases and re-sends the identical grant.
+   */
   scopeHeld: boolean;
   rehearsal: boolean;
   rehearsalWrite: boolean;
