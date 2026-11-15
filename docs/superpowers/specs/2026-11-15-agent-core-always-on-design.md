@@ -97,10 +97,32 @@ Runtime answers and is specified when those are in.
 
 ### Step 2 — core lifecycle
 
-- **C1 Parked tasks survive a restart.** A durable park record (task, Runtime run and session, question, click token,
-  reply count, deadline policy, expiry). At startup or first read, a task whose run is still parked in the Runtime is
-  rehydrated instead of failed; the reply path is unchanged. Questions get an expiry, after which the task ends with a
-  clear reason and the session is released.
+- **C1 Parked tasks survive a restart.** Reading the code for this showed that a park is destroyed in three places
+  before the lazy "interrupted" check is ever reached, so C1 is four sub-slices that only pay off together:
+  - **C1a Stop destroying parks.** A graceful Console stop finishes every tracked task as failed
+    (`executor_disconnected` when the link stops first, `service_stopped` at shutdown); a link drop does the same while
+    the Console stays up; and the executor, on losing its link, cancels every Runtime run it knows, parked ones
+    included. Parked tasks are exempted on all three paths. A run that may park must use a durable session scope
+    (today a task without a session key gets a scope derived from its per-connection run reference, which no later
+    process can find); otherwise the park is refused explicitly.
+  - **C1b A durable park record, and reads that honour it.** Identity (task, account, Runtime run, executor target,
+    session key, slot generation), the question (text, click token, choices, event sequence), counters (replies, run
+    round), deadlines (wall-clock policy, chain cap, parked-at, expiry) and a frozen copy of the run input, so a resume
+    does not re-derive the input from Agent, skill or policy state that changed meanwhile. Status reads return
+    `waiting_for_input` from the record instead of failing the task; the places that treat "not tracked" as dead
+    (artifact retention, detached-call reconciliation, the revoked branch) check it first.
+  - **C1c Takeover.** The runtime slot is owned by a per-process nonce and has no adoption path by design; the fences
+    exist so that no second process acts on a run its old owner may still be executing. C1 adds one narrow primitive:
+    re-own a `bound` slot under a new generation for the same Runtime run, allowed only when the executor reports that
+    run as `waiting_user` (nothing is executing, which is what the fence protects). The answer path then re-authorizes
+    (mode, revocation, Agent revision, account enabled, gate), rehydrates the task from the record, and dispatches
+    with the reply correlation id; the executor registers the run's original client request id so the resumed run
+    keeps its personal tools and capability bindings. The Runtime's own `reply_question` continues the same run.
+  - **C1d Expiry and cancel.** A sweep ends a parked task whose expiry passed or whose Runtime run is no longer
+    parked, through a new link method that cancels by Runtime run id, and closes the slot. Card clicks and channel
+    replies that arrive between restart and rehydration are held, not rejected for good.
+  - Compatibility: the executor is a separately refreshed binary. Park survival is on only when the connected executor
+    advertises it; with an older executor the behaviour is today's.
 - **C2 Typed outcomes with silence.** The outcome kinds of decision 6 on the core's result path. Schedules and
   continuous tasks may end `silent`. A recurring task's next run receives a short record of what was last delivered,
   derived from delivery records, so it can report only what changed.
