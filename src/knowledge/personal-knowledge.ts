@@ -49,6 +49,8 @@ export interface PersonalKnowledgeOptions {
   authority?: KnowledgeEntitlementAuthorityPort;
   /** Replaces only the twin Agent-KB binding gate; source, account and issuance checks still apply. */
   bindingAuthority?: TwinKnowledgeBindingAuthority;
+  /** The Runtime-visible server id for this task's scope (derived from the task id, see stable-scope-names.ts); absent: a random one. */
+  serverId?: string;
 }
 interface Binding {
   original: string;
@@ -326,7 +328,7 @@ export async function preparePersonalKnowledge(options: PersonalKnowledgeOptions
     });
     current();
     const issued = server.issueScope({ scopeId: randomUUID(), agentId: agent.agentId, revision: agent.revision, kbIds,
-      ...(initial.installationId === undefined ? {} : { installationId: initial.installationId }) });
+      ...(initial.installationId === undefined ? {} : { installationId: initial.installationId }) }, options.serverId);
     const listener = server, storeRoot = root;
     let closing: Promise<void> | undefined;
     return {

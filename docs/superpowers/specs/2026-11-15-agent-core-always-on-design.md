@@ -155,8 +155,24 @@ Runtime answers and is specified when those are in.
     Continuation after a Console restart while a scope or mount is held was blocked in the Runtime: it pinned each
     run-scoped server by a digest covering URL and bearer, which are new after a restart. Runtime `5f8d16dc` relaxes
     that pin for servers admitted as run-scoped (identity and tool surface stay pinned; public servers and runs
-    admitted earlier keep the full pin). VoxLoom follow-up C1e-2: drop `park_scope_lost` for adopted parks once the
-    embedded Runtime includes `5f8d16dc`, re-preparing scopes under the frozen names; until then the limit stands.
+    admitted earlier keep the full pin).
+  - **C1e-2 status (2026-11-16).** Done: a task parked on a question while holding a knowledge scope or MCP mount
+    continues after a Console restart. Names are derived from the task id, never stored with a secret: the knowledge
+    scope server id (`knowloom-scope-<36 hex>`, `stableScopeServerId`) and the MCP grant's `mount` key (24 hex,
+    `stableMountKey`, which names the Runtime server `mcp-mount-<key>` and its tool prefix). The park record keeps only
+    those names (`scope_names_json`); listener URL, bearer and grant are rebuilt fresh on the reply. The reply resolves
+    what the Agent, installation and shares grant NOW with the same function the first start used
+    (`#runScopeSelection`, shared by twin, delegated and plain tasks), re-prepares only the scopes the run froze, and
+    sends the grants like a first dispatch; the Runtime host then requires every frozen name to come back. A grant that
+    is gone (KB unbound or unshared, MCP server removed, source or entitlement changed, share withdrawn) ends the task
+    `park_scope_revoked` (new link code `executor_park_scope_revoked`, and `failureCode` on `run.await` for a
+    continuation the Runtime fails after it started, e.g. a changed tool surface) with the person told the access was
+    withdrawn; scopes re-prepared for a continuation are released with the task by the existing single close path.
+    The MCP `mount` key is sent only to an executor that advertises `stableScopes` on `run.parkSupport`. Still cannot
+    continue after a Console restart (`park_scope_lost`): a park recorded before names were kept, a park whose MCP
+    mount was made on an executor without `stableScopes`, and a run admitted by a Runtime older than `5f8d16dc`
+    (its pins lack `run_scoped`, so a moved transport fails `mcp_scope_invalid`; it surfaces as a failed continuation
+    with the Runtime message in the trace, `park_scope_revoked` when the executor reports it).
   - **C1d Expiry and cancel.** A sweep ends a parked task whose expiry passed or whose Runtime run is no longer
     parked, through a new link method that cancels by Runtime run id, and closes the slot. Card clicks and channel
     replies that arrive between restart and rehydration are held, not rejected for good.

@@ -6,7 +6,7 @@
 // The record is what lets a process that did not create the park read it (`waiting_for_input` with the question), answer it
 // (re-authorize, rebuild the tracker, continue the same Runtime run) and end it (expiry, cancel). It carries NO credentials: no
 // private-model route, no knowledge or MCP grant, no attachments and no instruction text. Those are re-derived live at the reply
-// or are the reason the park cannot continue (`scopeHeld`).
+// or are the reason the park cannot continue (`scopeHeld` without `scopeNames`).
 import type { Database } from "bun:sqlite";
 import type { GenericRunInput } from "../../runtime/runtime-host.ts";
 
@@ -59,11 +59,18 @@ export interface ParkRecord {
   parkedAt: number;
   expiresAt: number;
   /**
-   * The round held a knowledge scope or an MCP mount: their leases live in the Console's memory only, so the park cannot continue after a
-   * CONSOLE restart (the re-prepared grant would carry a new URL and bearer, which the Runtime rejects for a frozen scope: C1e design note).
-   * An EXECUTOR restart is fine: the Console still holds the leases and re-sends the identical grant.
+   * The round held a knowledge scope or an MCP mount: their leases (listener, bearer, grant) live in the Console's memory only. After a CONSOLE
+   * restart they are re-prepared under CURRENT authority with the names in `scopeNames` (C1e-2); a record without names cannot continue
+   * (`park_scope_lost`). An EXECUTOR restart is fine: the Console still holds the leases and re-sends the identical grant.
    */
   scopeHeld: boolean;
+  /**
+   * C1e-2: the Runtime-visible names of the scoped servers the run froze (`knowloom-scope-<36 hex>`, `mcp-mount-<24 hex>`), derived from the task
+   * id (see knowledge/stable-scope-names.ts), so a reply after a Console restart can re-prepare the scopes under the same names. Identifiers
+   * only: no URL, no bearer. Empty or absent on a held scope: the park predates names (or the executor could not take stable names) and
+   * cannot continue after a Console restart (`park_scope_lost`).
+   */
+  scopeNames?: readonly string[];
   rehearsal: boolean;
   rehearsalWrite: boolean;
   frozenInput: FrozenContinuationInput;
@@ -101,7 +108,7 @@ interface Row {
   request_id: string; user_id: string; runtime_run_id: string; execution_run_id: string | null; run_ref: string; base_correlation_id: string;
   executor_dedicated: number; session_key: string | null; slot_generation: number; question: string; token: string | null; choices_json: string | null;
   question_round: number; question_seq: number | null; replies: number; run_round: number; max_wall_seconds: number | null; deadline_cap_at: number | null;
-  parked_at: number; expires_at: number; scope_held: number; rehearsal: number; rehearsal_write: number; input_json: string;
+  parked_at: number; expires_at: number; scope_held: number; rehearsal: number; rehearsal_write: number; input_json: string; scope_names_json?: string | null;
   kind: string | null; call_id: string | null; wait_revision: number | null; wait_ref: string | null; operation_id: string | null; approval_id: string | null; provider: string | null;
 }
 
@@ -112,7 +119,7 @@ function record(row: Row): ParkRecord {
     question: row.question, interaction: row.token === null ? null : { token: row.token, choices: row.choices_json === null ? [] : JSON.parse(row.choices_json) as string[] },
     questionRound: row.question_round, questionSeq: row.question_seq, replies: row.replies, runRound: row.run_round,
     maxWallSeconds: row.max_wall_seconds, deadlineCapAt: row.deadline_cap_at, parkedAt: row.parked_at, expiresAt: row.expires_at,
-    scopeHeld: row.scope_held === 1, rehearsal: row.rehearsal === 1, rehearsalWrite: row.rehearsal_write === 1, frozenInput: JSON.parse(row.input_json) as FrozenContinuationInput,
+    scopeHeld: row.scope_held === 1, scopeNames: row.scope_names_json ? (JSON.parse(row.scope_names_json) as string[]) : [], rehearsal: row.rehearsal === 1, rehearsalWrite: row.rehearsal_write === 1, frozenInput: JSON.parse(row.input_json) as FrozenContinuationInput,
     ...((row.kind === "approval" || row.kind === "account") && row.call_id !== null && row.wait_revision !== null && row.wait_ref !== null
       ? { authority: { kind: row.kind, callId: row.call_id, waitRevision: row.wait_revision, waitRef: row.wait_ref, operationId: row.operation_id, approvalId: row.approval_id, provider: row.provider } }
       : {}),
@@ -136,9 +143,9 @@ export class TaskParkStore {
       rehearsal_write INTEGER NOT NULL CHECK(rehearsal_write IN (0,1)), input_json TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS personal_task_parks_expiry ON personal_task_parks(expires_at);`);
-    // Step 3: additive columns for approval / account parks (an older table is upgraded in place; the schema version does not move).
+    // Step 3 (approval / account parks) and C1e-2 (scope_names_json: NULL = no names): additive columns (an older table is upgraded in place; the schema version does not move).
     const have = new Set(db.query<{ name: string }, []>("PRAGMA table_info(personal_task_parks)").all().map(column => column.name));
-    for (const [name, type] of [["kind", "TEXT"], ["call_id", "TEXT"], ["wait_revision", "INTEGER"], ["wait_ref", "TEXT"], ["operation_id", "TEXT"], ["approval_id", "TEXT"], ["provider", "TEXT"]] as const) {
+    for (const [name, type] of [["kind", "TEXT"], ["call_id", "TEXT"], ["wait_revision", "INTEGER"], ["wait_ref", "TEXT"], ["operation_id", "TEXT"], ["approval_id", "TEXT"], ["provider", "TEXT"], ["scope_names_json", "TEXT"]] as const) {
       if (!have.has(name)) db.exec(`ALTER TABLE personal_task_parks ADD COLUMN ${name} ${type}`);
     }
   }
@@ -147,11 +154,12 @@ export class TaskParkStore {
   put(p: ParkRecord): void {
     this.db.query(`INSERT OR REPLACE INTO personal_task_parks(request_id,user_id,runtime_run_id,execution_run_id,run_ref,base_correlation_id,executor_dedicated,session_key,
       slot_generation,question,token,choices_json,question_round,question_seq,replies,run_round,max_wall_seconds,deadline_cap_at,parked_at,expires_at,scope_held,rehearsal,
-      rehearsal_write,input_json,kind,call_id,wait_revision,wait_ref,operation_id,approval_id,provider) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      rehearsal_write,input_json,kind,call_id,wait_revision,wait_ref,operation_id,approval_id,provider,scope_names_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
       .run(p.requestId, p.userId, p.runtimeRunId, p.executionRunId, p.runRef, p.baseCorrelationId, p.executorDedicated ? 1 : 0, p.sessionKey, p.slotGeneration, p.question,
         p.interaction?.token ?? null, p.interaction === null ? null : JSON.stringify(p.interaction.choices), p.questionRound, p.questionSeq, p.replies, p.runRound,
         p.maxWallSeconds, p.deadlineCapAt, p.parkedAt, p.expiresAt, p.scopeHeld ? 1 : 0, p.rehearsal ? 1 : 0, p.rehearsalWrite ? 1 : 0, JSON.stringify(p.frozenInput),
-        p.authority?.kind ?? null, p.authority?.callId ?? null, p.authority?.waitRevision ?? null, p.authority?.waitRef ?? null, p.authority?.operationId ?? null, p.authority?.approvalId ?? null, p.authority?.provider ?? null);
+        p.authority?.kind ?? null, p.authority?.callId ?? null, p.authority?.waitRevision ?? null, p.authority?.waitRef ?? null, p.authority?.operationId ?? null, p.authority?.approvalId ?? null, p.authority?.provider ?? null,
+        p.scopeNames === undefined || p.scopeNames.length === 0 ? null : JSON.stringify([...p.scopeNames]));
   }
   get(requestId: string): ParkRecord | null {
     const row = this.db.query<Row, [string]>("SELECT * FROM personal_task_parks WHERE request_id=?").get(requestId);

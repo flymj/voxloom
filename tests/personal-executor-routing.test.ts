@@ -40,6 +40,7 @@ import { RuntimeHost, type RuntimeRunResult } from "../src/runtime/runtime-host.
 import { Registry } from "../src/storage/registry.ts";
 import type { MachineExecutionPort } from "../src/accounts/machine-protocol.ts";
 import { preparePersonalKnowledge } from "../src/knowledge/personal-knowledge.ts";
+import { stableMountKey, stableScopeServerId } from "../src/knowledge/stable-scope-names.ts";
 import { prepareAccountTenant } from "../src/accounts/tenant-layout.ts";
 
 const A = "11111111-1111-4111-8111-111111111111";
@@ -170,6 +171,7 @@ async function fixture(options: { scripts?: Record<string, Step[]>; maxTaskRunti
       parkSupport: () => server!.parkSupport(),
       // Step 3: the executor's real Runtime advertises personal_authority_resume, so an approval wait parks instead of holding.
       authoritySupport: () => server!.authoritySupport?.() ?? null,
+      parkStableScopes: () => server!.parkStableScopes(),
       releaseParkedRun: (ref: string) => { calls.release.push(ref); return server!.releaseParkedRun(ref); },
       cancelParkedRun: (runtimeRunId: string) => { calls.cancelParked.push(runtimeRunId); return server!.cancelParkedRun(runtimeRunId); },
     }),
@@ -280,6 +282,10 @@ const parkRows = (root: string, id: string) => {
   try { return db.query("SELECT * FROM personal_task_parks WHERE request_id=?").all(id) as Array<Record<string, unknown>>; } finally { db.close(); }
 };
 const noInProcessRuntime = () => expect(hostStarts!).toHaveBeenCalledTimes(0);
+const parkRecordText = (root: string, id: string): string => {
+  const db = new Database(join(root, "control/personal-tools.sqlite"), { readonly: true });
+  try { return JSON.stringify(db.query("SELECT * FROM personal_task_parks WHERE request_id=?").all(id)); } finally { db.close(); }
+};
 
 describe("personal tasks over the executor link (real executor child)", () => {
   test("forged input host bindings cannot enable saved machine tools", async () => {
@@ -585,6 +591,63 @@ describe("personal tasks over the executor link (real executor child)", () => {
     expect(f.kbCalls).toContain("search");
     expect((f.calls.dispatchArgs[1]!.knowledge as { token: string }).token).toBe((f.calls.dispatchArgs[0]!.knowledge as { token: string }).token);
   }, 240_000);
+
+  const parkedKnowledgeTask = async (f: Awaited<ReturnType<typeof fixture>>, marker: string) => {
+    const task = await f.service.createTask(f.userId, f.input(marker));
+    const id = task.request.requestId;
+    await f.until(id, waitingInput);
+    expect(f.kbCalls).not.toContain("search");
+    return id;
+  };
+
+  for (const alsoExecutor of [false, true]) {
+    test(`C1e-2: a task parked on a question while holding a real knowledge scope continues after the Console SERVICE restarts (executor child ${alsoExecutor ? "killed and restarted too" : "kept alive"}): same server id, fresh bearer and URL, same Runtime run, evidence retrieved`, async () => {
+      const f = await fixture({ park: true, realKnowledge: true, knowloomKbs: ["manual"], scripts: { "MARK-KB-SVC": [
+        ASK, { tool: "knowledge", operation: "search", args: { kb: "manual", question: "frost" } },
+      ] } });
+      const id = await parkedKnowledgeTask(f, "MARK-KB-SVC");
+      const first = f.calls.dispatchArgs[0]!.knowledge as { serverId: string; token: string; url: string };
+      expect(first.serverId).toBe(stableScopeServerId(id));
+      // Identifiers only in the durable record: no bearer, no listener URL.
+      expect(parkRecordText(f.root, id)).toContain(first.serverId);
+      expect(parkRecordText(f.root, id)).not.toContain(first.token);
+      expect(parkRecordText(f.root, id)).not.toContain(first.url);
+      await f.restartService();
+      if (alsoExecutor) await restartExecutor(f);
+      expect((await f.service.task(f.userId, id)).status).toBe("waiting_for_input");
+      await f.service.replyTask(f.userId, id, (await f.service.task(f.userId, id)).request.revision, "The frost project");
+      const done = await f.until(id, v => ["completed", "failed"].includes(v.status), 90_000);
+      expect(done.status, JSON.stringify(done)).toBe("completed");
+      expect(done.result?.text).toContain("[Design source]");
+      expect(f.kbCalls).toContain("search");
+      expect(f.calls.dispatch).toHaveLength(2);
+      expect(f.calls.runRefs[1]).toBe(f.calls.runRefs[0]);
+      const second = f.calls.dispatchArgs[1]!.knowledge as { serverId: string; token: string; url: string };
+      expect(second.serverId).toBe(first.serverId);
+      expect(second.token).not.toBe(first.token);
+      expect(second.url).not.toBe(first.url);
+      expect(f.calls.cancelParked).toEqual([]);
+      noInProcessRuntime();
+    }, 300_000);
+  }
+
+  test("C1e-2: the knowledge base is unbound from the Agent after the Console service restarted: the reply ends the task park_scope_revoked (the real Runtime host refuses), the parked run is cancelled by id", async () => {
+    const f = await fixture({ park: true, realKnowledge: true, knowloomKbs: ["manual"], scripts: { "MARK-KB-REVOKE": [
+      ASK, { tool: "knowledge", operation: "search", args: { kb: "manual", question: "frost" } },
+    ] } });
+    const id = await parkedKnowledgeTask(f, "MARK-KB-REVOKE");
+    await f.restartService();
+    const agent = f.agentRegistry.listAgents().find(candidate => candidate.displayName === "Assistant")!;
+    f.agentRegistry.updateAgent(agent.agentId, agent.revision, { knowloomKbs: [] });
+    await f.service.replyTask(f.userId, id, (await f.service.task(f.userId, id)).request.revision, "The frost project");
+    const done = await f.until(id, v => ["completed", "failed"].includes(v.status), 90_000);
+    expect(done.status).toBe("failed");
+    expect((await f.service.channelTaskOutcome(f.userId, id)).reason).toBe("park_scope_revoked");
+    expect(f.kbCalls).not.toContain("search");
+    await f.until(id, v => v.status === "failed");
+    for (let i = 0; i < 200 && f.calls.cancelParked.length === 0 && f.calls.cancel === 0; i += 1) await Bun.sleep(25);
+    expect(f.calls.cancelParked.length + f.calls.cancel).toBeGreaterThanOrEqual(1);
+  }, 300_000);
 
   test("with park support, cancelling a parked task cancels the released Runtime run by id and frees its session", async () => {
     const f = await fixture({ scripts: { "MARK-CANCEL-PARK": [ASK, SEARCH] }, park: true });
@@ -1898,6 +1961,34 @@ describe("cancelled executor execution closure",()=>{
       expect(trace).not.toContain(grant.token); expect(trace).not.toContain(m.mock.accessToken);
       noInProcessRuntime();
     }, 180_000);
+
+    test("C1e-2: a parked task holding a real MCP mount continues after the Console SERVICE restarts: same mount name and tool prefix, fresh bearer, the tool is called after the reply; the grant of the ended task is revoked", async () => {
+      const m = await mount(true);
+      const host = lateHost(m.make);
+      const f = await fixture({ park: true, mcpServers: ["quotes"], mcpHost: host, scripts: { "MARK-MCP-SVC": [ASK, { tool: "named", match: /quotes__get_quote/u, args: () => ({ symbol: "AAPL" }) }] } });
+      host.bind(f.paths);
+      const task = await f.service.createTask(A, f.input("MARK-MCP-SVC"));
+      const id = task.request.requestId;
+      await f.until(id, waitingInput);
+      const first = f.calls.dispatchArgs[0]!.mcp as { token: string; mount?: string };
+      expect(first.mount).toBe(stableMountKey(id));
+      expect(parkRecordText(f.root, id)).toContain(`mcp-mount-${first.mount}`);
+      expect(parkRecordText(f.root, id)).not.toContain(first.token);
+      expect(f.upstream.log.toolResults.join(" ")).not.toContain("123.45");
+      await f.restartService();
+      await f.service.replyTask(A, id, (await f.service.task(A, id)).request.revision, "Project Orion");
+      const done = await f.until(id, v => ["completed", "failed"].includes(v.status), 90_000);
+      expect(done.status, JSON.stringify(done)).toBe("completed");
+      const second = f.calls.dispatchArgs[1]!.mcp as { token: string; mount?: string; url: string };
+      expect(second.mount).toBe(first.mount);
+      expect(second.token).not.toBe(first.token);
+      expect(f.upstream.log.toolResults.join(" ")).toContain("123.45");
+      expect(f.calls.runRefs[1]).toBe(f.calls.runRefs[0]);
+      // The re-prepared grant is revoked when the task ends.
+      const probe = await fetch(second.url, { method: "POST", headers: { Authorization: `Bearer ${second.token}`, "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) }).catch(() => null);
+      expect(probe === null || probe.status === 401).toBe(true);
+      noInProcessRuntime();
+    }, 300_000);
 
     test("a write-tier call waits for the user, executes only after approval and never auto-approves", async () => {
       const m = await mount(false);

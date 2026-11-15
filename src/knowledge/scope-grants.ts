@@ -100,8 +100,10 @@ export class ScopeGrantStore {
     if (this.closed) throw new Error("scope grant store is closed");
   }
 
-  issueScope(input: ScopeGrant): IssuedScope {
+  /** `serverId`: a caller-derived id (see stable-scope-names.ts) so a re-preparation of the same task keeps the Runtime-visible name; the token is always fresh. */
+  issueScope(input: ScopeGrant, serverId?: string): IssuedScope {
     this.assertOpen();
+    if (serverId !== undefined && !isScopeServerId(serverId)) throw new Error("invalid scope server id");
     const grant = normalizeGrant(input);
     const encoded = JSON.stringify(grant);
     return this.db.transaction(() => {
@@ -113,10 +115,10 @@ export class ScopeGrantStore {
         return { scopeId: grant.scopeId, token: row.token, serverId: row.server_id };
       }
       const token = randomBytes(32).toString("base64url");
-      const serverId = `knowloom-scope-${randomBytes(18).toString("hex")}`;
+      const issuedId = serverId ?? `knowloom-scope-${randomBytes(18).toString("hex")}`;
       this.db.query("INSERT INTO scope_grants (scope_id, grant_json, token, server_id) VALUES (?, ?, ?, ?)")
-        .run(grant.scopeId, encoded, token, serverId);
-      return { scopeId: grant.scopeId, token, serverId };
+        .run(grant.scopeId, encoded, token, issuedId);
+      return { scopeId: grant.scopeId, token, serverId: issuedId };
     }).immediate();
   }
 

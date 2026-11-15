@@ -14,7 +14,7 @@ const directUpstreamFetch: ScopeFetch = (url, init) =>
 export type { ScopeGrant, IssuedScope } from "./scope-grants.ts";
 export interface KnowLoomScopeServerHandle {
   url: string;
-  issueScope(grant: ScopeGrant): IssuedScope;
+  issueScope(grant: ScopeGrant, serverId?: string): IssuedScope;
   close(): Promise<void>;
 }
 export interface KnowLoomScopeConnection {
@@ -525,9 +525,9 @@ export async function startKnowloomScopeServer(options: KnowLoomScopeServerOptio
   const listener = server;
   return {
     url: `http://127.0.0.1:${listener.port}/mcp`,
-    issueScope: (grant) => {
+    issueScope: (grant, serverId) => {
       if (closed) throw new Error("scope server is closed");
-      return store.issueScope(grant);
+      return store.issueScope(grant, serverId);
     },
     close: async () => {
       if (closed) return;

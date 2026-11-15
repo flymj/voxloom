@@ -989,13 +989,13 @@ describe("agent-executor parked runs after release (C1.2)", () => {
   }, 240_000);
 
   /** A loopback MCP endpoint that answers discovery (initialize, tools/list), standing in for the parent's scoped proxy. */
-  const scopeEndpoint = () => {
+  const scopeEndpoint = (tools: string[] = []) => {
     const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
       if (request.method !== "POST") return new Response(null, { status: 405 });
       const body = await request.json() as { id?: string | number; method: string };
       if (body.id === undefined) return new Response(null, { status: 202 });
       const result = body.method === "initialize" ? { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "scope-fixture", version: "1" } }
-        : body.method === "tools/list" ? { tools: [] } : {};
+        : body.method === "tools/list" ? { tools: tools.map(name => ({ name, description: name, inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } })) } : {};
       return Response.json({ jsonrpc: "2.0", id: body.id, result });
     } });
     return { server, url: `${server.url.origin}/mcp` };
@@ -1006,6 +1006,55 @@ describe("agent-executor parked runs after release (C1.2)", () => {
     { name: "knowledge scope", grants: (url: string) => ({ knowledge: knowledgeGrant(url) }), names: () => [`knowloom-scope-${"a".repeat(36)}`] },
     { name: "MCP mount", grants: (url: string) => ({ mcp: mcpGrant(url) }), names: () => [mcpMountServerName(mcpGrant("http://127.0.0.1:1/mcp"))] },
   ];
+  // C1e-2: after a Console restart the parent re-prepares the scopes under the SAME names with a new listener URL and bearer; the Runtime
+  // (5f8d16dc) pins a server admitted as run-scoped by id and tool surface only. Executed against the real executor and real Runtime.
+  const movedCases = [
+    { name: "knowledge scope", grants: (url: string, token: string) => ({ knowledge: { ...knowledgeGrant(url), token: token.repeat(43) } }) },
+    { name: "MCP mount", grants: (url: string, token: string) => ({ mcp: { ...mcpGrant(url), token: token.repeat(43), mount: "d".repeat(24) } }) },
+  ];
+  for (const moved of movedCases) for (const executorRestart of [false, true]) {
+    test(`a parked task holding a ${moved.name} continues when the parent re-sends it under the same name on a NEW URL and bearer (executor restarted: ${executorRestart})`, async () => {
+      const f = await fixture({ script: ASK });
+      const before = scopeEndpoint(), after = scopeEndpoint();
+      try {
+        const input = f.input();
+        const first = await f.server.dispatchRun({ input, personal: f.personal(), session: { key: KEY }, ...moved.grants(before.url, "b") });
+        expect((await finalOf(f, first.runRef)).waitingStatus).toBe("waiting_user");
+        await f.server.releaseParkedRun(first.runRef);
+        if (executorRestart) await f.restart();
+        // The old listener is gone, as after a Console restart.
+        before.server.stop(true);
+        const second = await f.server.dispatchRun({ input: reply(input), personal: f.personal(), session: { key: KEY }, ...moved.grants(after.url, "f"),
+          continuation: { baseCorrelationId: String(input.correlationId), instructionRevision: 1, runRef: first.runRef } });
+        expect(second.runtimeRunId).toBe(first.runtimeRunId);
+        const final = await finalOf(f, second.runRef);
+        expect(final.status, JSON.stringify(final)).toBe("completed");
+        expect(final.failureCode).toBeUndefined();
+      } finally { after.server.stop(true); before.server.stop(true); }
+    }, 240_000);
+    test(`a changed tool surface under the frozen ${moved.name} name fails the continuation with the scope-revoked code (executor restarted: ${executorRestart}); the Runtime code is in the trace and nothing hangs`, async () => {
+      const f = await fixture({ script: ASK });
+      const before = scopeEndpoint(), changed = scopeEndpoint(["extra_tool"]);
+      try {
+        const input = f.input();
+        const first = await f.server.dispatchRun({ input, personal: f.personal(), session: { key: KEY }, ...moved.grants(before.url, "b") });
+        expect((await finalOf(f, first.runRef)).waitingStatus).toBe("waiting_user");
+        await f.server.releaseParkedRun(first.runRef);
+        if (executorRestart) await f.restart();
+        before.server.stop(true);
+        const steps: Array<{ kind?: string; detail?: unknown }> = [];
+        const startedAt = Date.now();
+        const second = await f.server.dispatchRun({ input: reply(input), personal: f.personal(), session: { key: KEY }, ...moved.grants(changed.url, "e"),
+          trace: batch => steps.push(...(batch as typeof steps)),
+          continuation: { baseCorrelationId: String(input.correlationId), instructionRevision: 1, runRef: first.runRef } });
+        const final = await finalOf(f, second.runRef);
+        expect(Date.now() - startedAt).toBeLessThan(60_000);
+        expect(final.status).toBe("failed");
+        expect(final.failureCode).toBe("park_scope_revoked");
+        expect(JSON.stringify(steps)).toContain("Selected MCP scope is invalid or unavailable");
+      } finally { changed.server.stop(true); before.server.stop(true); }
+    }, 240_000);
+  }
   for (const scoped of scopedCases) for (const keyed of [true, false]) {
     test(`a parked ${keyed ? "keyed" : "keyless"} task holding a ${scoped.name} continues after an executor restart when the parent re-sends the same grant; park file names the scope without any credential`, async () => {
       const f = await fixture({ script: ASK });
@@ -1039,7 +1088,7 @@ describe("agent-executor parked runs after release (C1.2)", () => {
         await f.restart();
         const requestsBefore = f.llm.log.requests;
         await expect(f.server.dispatchRun({ input: reply(input), personal: f.personal(), ...session,
-          continuation: { baseCorrelationId: String(input.correlationId), instructionRevision: 1, runRef: first.runRef } })).rejects.toThrow("executor_run_failed");
+          continuation: { baseCorrelationId: String(input.correlationId), instructionRevision: 1, runRef: first.runRef } })).rejects.toThrow("executor_park_scope_revoked");
         expect(f.llm.log.requests).toBe(requestsBefore);
         // The refused continuation left the park in place: the parent's cancel by id still ends the run (and retires the scoped entry by name).
         await f.server.cancelParkedRun(first.runtimeRunId);

@@ -73,6 +73,8 @@ import type { VoxLoomPaths } from "../../config/paths.ts";
 import { platformWebAccessEnabled } from "../../web/platform-web-access.ts";
 import { resolveWebAccess, type InstallationWebAccess, type WebAccessResolution } from "../../web/resolve-web-access.ts";
 import type { ExecutorLinkServer } from "../../executor/link-server.ts";
+import { mcpMountServerName } from "../../executor/mcp-mount.ts";
+import { stableMountKey, stableScopeServerId } from "../../knowledge/stable-scope-names.ts";
 import { AgentSkillStore } from "../../skills/agent-skill-store.ts";
 import { dispatchNeverReachedExecutor, dispatchCleanupOf } from "../../executor/link-server.ts";
 import type { RuntimeHost, GenericRunInput, RuntimeOutputEvent, RuntimeRunOptions, RuntimeRunResult } from "../../runtime/runtime-host.ts";
@@ -209,7 +211,7 @@ export interface PersonalRuntimePort {
 }
 /** The parent end of the executor link, as far as the service needs it. */
 export type PersonalExecutorLink = Pick<ExecutorLinkServer,
-  "isLive" | "dispatchRun" | "resumeRun" | "runStatus" | "cancelRun" | "awaitRun" | "releaseRun"> & Partial<Pick<ExecutorLinkServer, "eventSupport" | "parkSupport" | "authoritySupport" | "releaseParkedRun" | "cancelParkedRun" | "classifyParkedFollowup" | "pluginSupport" | "probePluginSupport" | "seedWorkspace" | "steerRun" | "classifyFollowup" | "classifyRetainedFollowup" | "recoverFollowup">>;
+  "isLive" | "dispatchRun" | "resumeRun" | "runStatus" | "cancelRun" | "awaitRun" | "releaseRun"> & Partial<Pick<ExecutorLinkServer, "eventSupport" | "parkSupport" | "parkStableScopes" | "authoritySupport" | "releaseParkedRun" | "cancelParkedRun" | "classifyParkedFollowup" | "pluginSupport" | "probePluginSupport" | "seedWorkspace" | "steerRun" | "classifyFollowup" | "classifyRetainedFollowup" | "recoverFollowup">>;
 /**
  * E6 seam. Resolves true only when the stored boundary verification report for THIS installation passed.
  * The default is false: until E6 supplies a verifier no installation is reported ready.
@@ -228,6 +230,8 @@ export interface PersonalExecutionWiring {
   knowledge?: (input: {
     userId: string; agent: PersonalRequestAgent; source: PersonalRequestSource; requestedKbIds: readonly string[];
     isLive: () => boolean; beforeAccess: PersonalKnowledgeOptions["beforeAccess"];
+    /** C1e-2: the task-derived Runtime server id of a task that may park (see knowledge/stable-scope-names.ts). */
+    serverId?: string;
   }) => Promise<PersonalKnowledgeLease>;
   /**
    * Parent-owned MCP mounting: the Agent's `mcpServers` become one loopback proxy grant per run. Only that revocable grant
@@ -452,6 +456,13 @@ interface Tracked {
   authorityNext?: AuthorityInstruction;
   /** Step 3: the call whose open approval must survive the next generation's bind (it is the parked call). */
   authorityKeepCall?: string;
+  /**
+   * C1e-2: the continuation could not re-establish the scopes the run froze (a knowledge base unshared, an MCP server removed, a share
+   * withdrawn): the task ends `park_scope_revoked`. Set by the parent's own re-preparation or by the executor's refusal over the link.
+   */
+  scopeRevoked?: boolean;
+  /** C1e-2: rebuilt from a park record whose run held scopes this process no longer has; the continuation re-prepares them under the frozen names. */
+  reprepareScopes?: { knowledge: boolean; mcp: boolean };
   /** Model-output ids already shown in this round / in earlier rounds. The Runtime replays earlier turns when a parked run resumes. */
   outputsThisRound?: Set<string>;
   outputsEarlier?: Set<string>;
@@ -2939,17 +2950,9 @@ export class PersonalToolsService implements PersonalHttpService {
     let input: GenericRunInput;
     try {
       const { built, delegation, callLimitsLine } = this.#buildAgentRun(tracked, userId, request, message, resultDelivery, gateOpen && verified);
-      const twinGroup = request.source.provider === "digital_twin" && request.source.digitalTwin ? this.#resolveTwinGroup(request.source.digitalTwin) : undefined;
-      if (request.source.provider === "digital_twin" && !twinGroup) throw new Error("digital_twin_authority_changed");
-      const twinSnapshot=request.source.digitalTwin?.knowledge;
-      const requestedTwinKbs = twinSnapshot?.effectiveRefs ?? twinGroup?.shareScope.knowledge?.items ?? [];
-      const agentKbs = built.input.knowloomKbs ?? [];
-      // Snapshot refs were authorized by the trusted visible catalog; legacy rows keep the old Agent/group intersection.
-      const twinKbs = request.source.provider === "digital_twin" ? twinSnapshot ? [...twinSnapshot.effectiveRefs] : requestedTwinKbs.filter(id => agentKbs.includes(id)) : [];
-      if (!twinSnapshot && requestedTwinKbs.length > 0 && twinKbs.length !== requestedTwinKbs.length) throw new Error("twin_knowledge_unavailable");
-      // A delegated run has no knowledge and no MCP unless the owner's share opts in; then it gets the Agent's own, nothing of the requester's.
-      const granted = delegation === null ? NO_SHARE_CHOICES : this.#shareChoicesOf(request, delegation);
-      input = { ...built.input, ...(callLimitsLine === null ? {} : { instructions: [...built.input.instructions, callLimitsLine] }), ...(images?.length ? { attachments: images } : {}), ...(options?.files?.length ? { files: options.files } : {}), ...(delegation === null && request.source.provider !== "digital_twin" ? {} : { knowloomKbs: request.source.provider === "digital_twin" ? twinKbs : granted.knowledge ? agentKbs : [], mcpServers: request.source.provider !== "digital_twin" && granted.readTools ? built.input.mcpServers ?? [] : [] }) }; tracked.maxWallSeconds = built.maxWallSeconds;
+      // One resolution of what this run may mount, shared with the continuation of a parked task (a Console restart re-prepares scopes).
+      const selection = this.#runScopeSelection(request, built, delegation);
+      input = { ...built.input, ...(callLimitsLine === null ? {} : { instructions: [...built.input.instructions, callLimitsLine] }), ...(images?.length ? { attachments: images } : {}), ...(options?.files?.length ? { files: options.files } : {}), ...(selection === null ? {} : selection) }; tracked.maxWallSeconds = built.maxWallSeconds;
       // One decision per run: the operator setting read now, then (DingTalk) the coordinator's authenticated installation.
       const inheritedIngress = request.source.ingressContext === undefined ? null : installationRunContextSchema.parse(request.source.ingressContext);
       let ingressPolicy = inheritedIngress?.policy ?? normalizeRunPolicy(undefined);
@@ -3044,6 +3047,25 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#scheduleExecution(tracked, input);
   }
 
+  /**
+   * What a run may mount (knowledge refs and MCP server ids) under CURRENT authority. Null: the Agent's own lists stand. The first start and
+   * the continuation of a parked task after a Console restart both call this, so twin and delegated re-selection never drifts from the
+   * first-start rules. Throws exactly what the first start threw (`digital_twin_authority_changed`, `twin_knowledge_unavailable`).
+   */
+  #runScopeSelection(request: PersonalAdmittedRequest, built: ReturnType<typeof buildPersonalAgentRun>, delegation: TaskDelegation | null): { knowloomKbs: readonly string[]; mcpServers: readonly string[] } | null {
+    const twinGroup = request.source.provider === "digital_twin" && request.source.digitalTwin ? this.#resolveTwinGroup(request.source.digitalTwin) : undefined;
+    if (request.source.provider === "digital_twin" && !twinGroup) throw new Error("digital_twin_authority_changed");
+    const twinSnapshot=request.source.digitalTwin?.knowledge;
+    const requestedTwinKbs = twinSnapshot?.effectiveRefs ?? twinGroup?.shareScope.knowledge?.items ?? [];
+    const agentKbs = built.input.knowloomKbs ?? [];
+    // Snapshot refs were authorized by the trusted visible catalog; legacy rows keep the old Agent/group intersection.
+    const twinKbs = request.source.provider === "digital_twin" ? twinSnapshot ? [...twinSnapshot.effectiveRefs] : requestedTwinKbs.filter(id => agentKbs.includes(id)) : [];
+    if (!twinSnapshot && requestedTwinKbs.length > 0 && twinKbs.length !== requestedTwinKbs.length) throw new Error("twin_knowledge_unavailable");
+    // A delegated run has no knowledge and no MCP unless the owner's share opts in; then it gets the Agent's own, nothing of the requester's.
+    const granted = delegation === null ? NO_SHARE_CHOICES : this.#shareChoicesOf(request, delegation);
+    return delegation === null && request.source.provider !== "digital_twin" ? null
+      : { knowloomKbs: request.source.provider === "digital_twin" ? twinKbs : granted.knowledge ? agentKbs : [], mcpServers: request.source.provider !== "digital_twin" && granted.readTools ? built.input.mcpServers ?? [] : [] };
+  }
   /** The tracker of a task as it exists before any round ran. Shared by the first start and by the rehydration of a parked task. */
   #newTracked(p: { request: PersonalAdmittedRequest; authority: RunAuthority; claim: PersonalRuntimeClaim; correlationId: string; target: ExecTarget | null;
     installationRef: Tracked["installationRef"]; sessionKey: string | null; deadlineCapAt: number | null; rehearsalWrite: boolean }): Tracked {
@@ -3477,7 +3499,7 @@ export class PersonalToolsService implements PersonalHttpService {
       }
       final = status === "completed" ? "completed" : status === "cancelled" ? "cancelled" : "failed";
       // `partial` is how the Runtime reports a run cut short, most often by the wall-clock limit of the Agent definition.
-      reason = final === "completed" ? "completed" : final === "cancelled" ? "runtime_cancelled" : `runtime_${status}`;
+      reason = final === "completed" ? "completed" : final === "cancelled" ? "runtime_cancelled" : tracked.scopeRevoked === true ? "park_scope_revoked" : `runtime_${status}`;
       if (status === "partial" && result.status === "partial" && PARTIAL_FINAL_REASONS.has(tracked.diagnosticReason ?? "")) {
         try { tracked.finalBody = safeFinalBody(result.resultText); } catch { this.#lostEvents(tracked); }
       }
@@ -3492,7 +3514,8 @@ export class PersonalToolsService implements PersonalHttpService {
       final = "failed";
       // A task already ended elsewhere (its session dropped) has recorded why; `task.finished` stays the last step.
       reason = tracked.retired ? traceFailure(error).code : this.#noteFailure(tracked, "run.error", "运行出错", error);
-      if (tracked.continuationLost === true) reason = "park_continuation_lost";
+      if (tracked.continuationLost === true) reason = tracked.scopeRevoked === true ? "park_scope_revoked" : "park_continuation_lost";
+      else if (tracked.scopeRevoked === true) reason = "park_scope_revoked";
       this.#fenceTracked(tracked);
       // A parked run whose resume failed (gate closed, link lost, bad reply) is still alive in the executor: stop it before the task is retired.
       await this.#cancelRun(tracked);
@@ -3749,7 +3772,9 @@ export class PersonalToolsService implements PersonalHttpService {
         if (!reuseKnowledge && (!prepare || this.#rehearsal)) throw new Error("personal_knowledge_unavailable");
         if (!reuseKnowledge) {
         const twinBinding = request.source.provider === "digital_twin" ? request.source.digitalTwin?.knowledge : undefined;
-        tracked.knowledge = await prepare!({
+        const preparing = prepare!({
+          // A task that may park keeps its Runtime-visible server id across re-preparation (C1e-2); the listener and bearer stay fresh.
+          ...(tracked.parkMode === "close" ? { serverId: stableScopeServerId(tracked.requestId) } : {}),
           userId: entryKnowledge?.ownerAccountId ?? principalAccountId(tracked.authority), agent: request.agent, source: request.source, requestedKbIds,
           ...(twinBinding === undefined ? {} : { bindingAuthority: {
             kind: "digital_twin" as const, requestId: tracked.requestId, accountId: principalAccountId(tracked.authority), agentId: request.agent.agentId,
@@ -3780,6 +3805,17 @@ export class PersonalToolsService implements PersonalHttpService {
             }
           },
         });
+        try { tracked.knowledge = await preparing; }
+        catch (error) {
+          // A continuation after a Console restart that cannot get the knowledge the run froze (unshared, binding or source changed) is not a
+          // generic failure: the person is told the access they relied on was withdrawn.
+          if (continuing) {
+            tracked.scopeRevoked = true;
+            const code = error instanceof Error && /^personal_[a-z_]{1,64}$/.test(error.message) ? error.message : "unavailable";
+            this.#note(tracked, "park.scope_revoked", "等待回复期间，任务用到的知识库访问已无法恢复", { reason: "park_scope_revoked", code }, "error");
+          }
+          throw error;
+        }
         // Cancellation can race listener startup. Never dispatch a grant after the task ended.
         if (tracked.retired || this.#revoked(tracked)) { await this.#closeKnowledge(tracked); return null; }
         }
@@ -3799,7 +3835,8 @@ export class PersonalToolsService implements PersonalHttpService {
       const ownIds = tracked.sharedPlugins === null ? [...selectedMcp, ...ownCopies] : [];
       const host = this.#execution?.mcp;
       const basicWeb = input.webAccessEnabled === true && host?.supportsWebAccess === true;
-      if (continuing) {
+      const remount = continuing && tracked.mcp === undefined && tracked.reprepareScopes?.mcp === true;
+      if (continuing && !remount) {
         // The mount survives the park in this process: same lease (or none), same grant; only the delegated run's self section is restated.
         if (tracked.mcp !== undefined && delegation !== null && tracked.self !== null) {
           tracked.self.mcpServerIds = tracked.mcp.grant.servers.filter(server => server.serverId !== WEB_ACCESS_SERVER_NAME).map(server => server.serverId);
@@ -3834,7 +3871,10 @@ export class PersonalToolsService implements PersonalHttpService {
                 this.#note(tracked, "tool.route", step.title, step.detail, step.level);
               },
             }) });
-          if (lease !== null) tracked.mcp = lease;
+          // A task that may park keeps its mount name across re-preparation (C1e-2). Only an executor that advertises it accepts the key; any
+          // other keeps the token-derived name and its park then cannot continue after a Console restart (`#heldScopeNames`).
+          if (lease !== null) tracked.mcp = tracked.parkMode === "close" && link.parkStableScopes?.() === true
+            ? { ...lease, grant: { ...lease.grant, mount: stableMountKey(tracked.requestId) } } : lease;
           if (lease !== null && delegation !== null && tracked.self !== null) {
             tracked.self.mcpServerIds = lease.grant.servers.filter(server => server.serverId !== WEB_ACCESS_SERVER_NAME).map(server => server.serverId);
             wire.instructions = wire.instructions.map(section => section.startsWith("关于你自己\n") ? this.#selfSection(tracked) : section);
@@ -3845,6 +3885,7 @@ export class PersonalToolsService implements PersonalHttpService {
         } catch (error) {
           // Only the stage and the error's class and code leave this block: messages can carry paths, URLs or credentials.
           const reason = stage === "visibility" ? "personal_mcp_visibility_unavailable" : "personal_mcp_mount_failed";
+          if (remount) tracked.scopeRevoked = true;
           const code = (error as { code?: unknown } | null)?.code;
           this.#note(tracked, "mcp.mount_failed", "MCP 服务挂载失败", { reason, error: error instanceof Error ? error.name.slice(0, 64) : "unknown", ...(typeof code === "string" && /^[A-Za-z0-9_.-]{1,64}$/u.test(code) ? { code } : {}) }, "error");
           throw new Error(reason);
@@ -4169,7 +4210,11 @@ export class PersonalToolsService implements PersonalHttpService {
       try { started = await dispatch; }
       catch (error) {
         // A refused continuation is never answered with a new run: the task ends with a stable reason.
-        if (continuing) { tracked.continuationLost = true; this.#note(tracked, "park.continuation_failed", "挂起的运行无法继续（续接被拒绝或执行服务已丢失该运行）", { reason: "park_continuation_lost" }, "error"); }
+        if (continuing && (error as { code?: unknown } | null)?.code === "executor_park_scope_revoked") {
+          // The executor's Runtime host could not restore every scoped server the run froze (a grant is gone): a distinct, final reason.
+          tracked.continuationLost = true; tracked.scopeRevoked = true;
+          this.#note(tracked, "park.scope_revoked", "等待回复期间，任务用到的知识库或工具访问已被撤回，无法继续", { reason: "park_scope_revoked" }, "error");
+        } else if (continuing) { tracked.continuationLost = true; this.#note(tracked, "park.continuation_failed", "挂起的运行无法继续（续接被拒绝或执行服务已丢失该运行）", { reason: "park_continuation_lost" }, "error"); }
         // Refused or revoked while the executor was still preparing: no run was ever dispatched, so there is nothing whose
         // closure could be observed. Without this the slot would stay cleanup_pending (no runRef to await) until a restart.
         if (dispatchNeverReachedExecutor(error)) tracked.executionAttempted = false;
@@ -4199,6 +4244,10 @@ export class PersonalToolsService implements PersonalHttpService {
     const done = await link.awaitRun(runRef);
     if(!done.waitingStatus && ["completed","failed","cancelled","partial","timeout"].includes(done.status)){tracked.runtimeClosureProven=true;this.#fenceTracked(tracked);}
     if (done.eventDelivery?.state === "lost") this.#lostEvents(tracked);
+    if (done.failureCode === "park_scope_revoked") {
+      tracked.scopeRevoked = true;
+      this.#note(tracked, "park.scope_revoked", "等待回复期间，任务用到的知识库或工具访问已不再匹配，无法继续", { reason: "park_scope_revoked" }, "error");
+    }
     await this.#drainProducer(tracked);
     return {
       runtimeRunId: tracked.runtimeRunId ?? runRef, status: done.status, resultText: done.resultText ?? "",
@@ -4705,6 +4754,22 @@ export class PersonalToolsService implements PersonalHttpService {
    * C1b: the durable record of a park whose round was just closed. Everything a process that did not create the park needs to read,
    * answer or end it; nothing secret (see park-store.ts). `scopeHeld` marks the state that lives in this process's memory only.
    */
+  /**
+   * The Runtime-visible names of the scopes this task holds, for the park record; empty when nothing is held or when a held scope carries a
+   * random name (a re-preparation could not reproduce it). Derived names only, never a URL or bearer.
+   */
+  #heldScopeNames(tracked: Tracked): string[] {
+    const names: string[] = [];
+    if (tracked.knowledge !== undefined) {
+      if (tracked.knowledge.grant.serverId !== stableScopeServerId(tracked.requestId)) return [];
+      names.push(tracked.knowledge.grant.serverId);
+    }
+    if (tracked.mcp !== undefined) {
+      if (tracked.mcp.grant.mount !== stableMountKey(tracked.requestId)) return [];
+      names.push(mcpMountServerName(tracked.mcp.grant));
+    }
+    return names;
+  }
   #persistPark(tracked: Tracked, question: string, interaction: QuestionEventInteraction | null): void {
     const userId = principalAccountId(tracked.authority);
     if (tracked.input === null || tracked.runtimeRunId === null || tracked.parkRunRef === null) throw new Error("park_state_incomplete");
@@ -4716,7 +4781,7 @@ export class PersonalToolsService implements PersonalHttpService {
       slotGeneration: assignment?.processGeneration ?? 1, question, interaction: interaction === null ? null : { token: interaction.token, choices: [...interaction.choices] },
       questionRound: tracked.runRound, questionSeq: null, replies: tracked.replies, runRound: tracked.runRound, maxWallSeconds: tracked.maxWallSeconds,
       deadlineCapAt: tracked.deadlineCapAt, parkedAt, expiresAt: parkExpiry(parkedAt, tracked.deadlineCapAt),
-      scopeHeld: tracked.knowledge !== undefined || tracked.mcp !== undefined, rehearsal: this.#rehearsal, rehearsalWrite: tracked.rehearsalWrite,
+      scopeHeld: tracked.knowledge !== undefined || tracked.mcp !== undefined, scopeNames: this.#heldScopeNames(tracked), rehearsal: this.#rehearsal, rehearsalWrite: tracked.rehearsalWrite,
       frozenInput: freezeContinuationInput(tracked.input),
     });
   }
@@ -4750,8 +4815,9 @@ export class PersonalToolsService implements PersonalHttpService {
       if (park.rehearsal !== this.#rehearsal || this.#revoked(tracked) || !this.#scheduledAuthorityLive(request)
         || (request.source.provider === "digital_twin" && !this.#twinAuthorityLive(request))) fail("CONFLICT");
       if (target === null || target === "required") fail("UNAVAILABLE");
-      // Round state that lives in this process's memory only (knowledge scope, MCP mount) is gone with the old process.
-      if (park.scopeHeld) lost = "park_scope_lost";
+      // Round state that lives in this process's memory only (knowledge scope listener, MCP mount grant) is gone with the old process. A park
+      // that recorded the scoped server names can re-prepare them under CURRENT authority (below); an older record cannot.
+      if (park.scopeHeld && (park.scopeNames ?? []).length === 0) lost = "park_scope_lost";
       // The Runtime run lives in the executor the task was parked on; another executor cannot continue it.
       else if (target.dedicated !== park.executorDedicated) lost = "park_continuation_lost";
       if (lost === null) {
@@ -4768,6 +4834,15 @@ export class PersonalToolsService implements PersonalHttpService {
           tracked.sharedPlugins = this.#sharedPluginLayer(tracked, request);
           this.#refreshSelfOperations(tracked, request);
           this.#adoptGroupSkillInstall(tracked, request);
+          if (park.scopeHeld) {
+            // What the run held is what the continuation re-prepares, resolved by the SAME function the first start used, from the CURRENT Agent.
+            // Nothing is added: a scope the run did not freeze cannot join it. An empty re-selection means no grant is sent and the host refuses.
+            const names = park.scopeNames ?? [];
+            const held = { knowledge: names.some(name => name.startsWith("knowloom-scope-")), mcp: names.some(name => name.startsWith("mcp-mount-")) };
+            const selection = this.#runScopeSelection(request, built, delegation) ?? { knowloomKbs: built.input.knowloomKbs ?? [], mcpServers: built.input.mcpServers ?? [] };
+            tracked.input = { ...tracked.input, knowloomKbs: held.knowledge ? [...selection.knowloomKbs] : [], mcpServers: held.mcp ? [...selection.mcpServers] : [] };
+            tracked.reprepareScopes = held;
+          }
         } catch (error) { if (error instanceof PersonalControlError) throw error; return fail("CONFLICT"); }
       }
     }

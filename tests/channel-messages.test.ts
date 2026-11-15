@@ -42,7 +42,7 @@ test("every reason has a specific sentence with the code, the short id and the t
 });
 
 test("parked-task endings have their own honest sentences and offer no resume (the Runtime run is gone)", () => {
-  for (const reason of ["question_expired", "park_scope_lost", "park_continuation_lost"]) {
+  for (const reason of ["question_expired", "park_scope_lost", "park_scope_revoked", "park_continuation_lost"]) {
     const text = failureText(reason, "abcd1234");
     expect(text).toContain(`（${reason}）`);
     expect(text.replace(reason, "")).not.toBe(GENERIC);

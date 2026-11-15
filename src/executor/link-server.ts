@@ -37,7 +37,8 @@ import { validatePluginPreparationReceipts, validatePluginResourceTransfers } fr
  *   run.status   {runRef} -> {status}
  *   run.cancel   {runRef} -> {}
  *   run.await    {runRef} -> {status, waitingStatus?, resultText?}   resolves when the current execution ends or parks
- *   Errors the executor may throw (declared codes): run_unknown, run_failed.
+ *   Errors the executor may throw (declared codes): run_unknown, run_failed, plugin_namespace_conflict, run_not_parked, park_scope_revoked
+ *       (a continuation whose frozen run-scoped knowledge/MCP servers could not be restored).
  * Parent-side methods the executor calls (see {@link PARENT_METHODS}): personal.bindRun, personal.authorize,
  *   personal.execute (stream), inspection.readiness, model.token, model.config (non-secret Runtime model config the
  *   executor writes into its own root; see {@link buildExecutorModelConfig}), run.trace (a batch of step-trace
@@ -93,12 +94,12 @@ export const PARENT_METHODS = Object.freeze({
   skillsFetch: "skills.fetch",
 } as const);
 /** Codes an executor handler may throw; anything else surfaces to callers as executor_call_failed. */
-export const EXECUTOR_HANDLER_CODES = ["run_unknown", "run_failed", "plugin_namespace_conflict", "run_not_parked"] as const;
+export const EXECUTOR_HANDLER_CODES = ["run_unknown", "run_failed", "plugin_namespace_conflict", "run_not_parked", "park_scope_revoked"] as const;
 
 export type ExecutorLinkCode =
   | "executor_link_dir_invalid" | "executor_link_socket_invalid" | "executor_link_listen_failed"
   | "executor_unavailable" | "executor_disconnected" | "executor_run_unknown" | "executor_run_failed" | "executor_run_not_parked" | "executor_call_failed"
-  | "executor_knowledge_unsupported" | "executor_mcp_unsupported" | "executor_plugin_namespace_conflict";
+  | "executor_knowledge_unsupported" | "executor_mcp_unsupported" | "executor_plugin_namespace_conflict" | "executor_park_scope_revoked";
 /** Message is exactly the fixed code. */
 /** Errors thrown by {@link ExecutorLinkServer.dispatchRun} before `run.dispatch` was sent: the executor never saw the run. */
 const dispatchNotSent = new WeakSet<object>();
@@ -210,7 +211,8 @@ export const linkSchemas = {
   resumeParams: z.object({ runRef, input: jsonObject }).strict(),
   /** Cancel a Runtime run this executor released at its park, by Runtime run id (no run record exists any more). */
   cancelParkedParams: z.object({ runtimeRunId: id256 }).strict(),
-  parkSupport: z.object({ supported: z.literal(true) }).strict(),
+  /** `stableScopes`: the executor accepts the grant `mount` key (task-derived names for run-scoped MCP mounts; C1e-2). */
+  parkSupport: z.object({ supported: z.literal(true), stableScopes: z.literal(true).optional() }).strict(),
   /** Step 3: whether the executor's Runtime advertises `personal_authority_resume` (a parked approval/account wait can be resumed by id). */
   authoritySupport: z.object({ supported: z.boolean() }).strict(),
   followupSupport: z.object({ supported: z.boolean() }).strict(),
@@ -280,6 +282,8 @@ export const linkSchemas = {
       state: z.literal("lost"), runRound: z.number().int().min(1).max(10_000),
       batchSeq: z.number().int().min(1).max(1_000_000_000), reasonCode: z.literal("run_event_delivery_lost"),
     }).strict().optional(),
+    /** C1e-2: a continuation failed because a frozen run-scoped knowledge/MCP server no longer matches (see executor-main). */
+    failureCode: z.literal("park_scope_revoked").optional(),
   }).strict(),
   bindParams: z.object({ runRef, runtimeRunId: id256, executionRunId: id256 }).strict(),
   authorizeParams: z.object({ ...authContext, action: personalAction, phase: z.enum(["pre", "post", "replay"]) }).strict(),
@@ -495,6 +499,8 @@ export interface ExecutorLinkServer {
   parkSupport(): boolean | null;
   /** Step 3: true when the executor's Runtime can resume a parked approval/account wait; false for an old executor or Runtime; null while probing. */
   authoritySupport?(): boolean | null;
+  /** True when the connected executor accepts the MCP grant `mount` key (probed with parkSupport). */
+  parkStableScopes(): boolean;
   pluginSupport(): boolean | null;
   probePluginSupport(): Promise<boolean>;
   /**
@@ -653,6 +659,7 @@ interface Session {
   eventSupportRetry: ReturnType<typeof setTimeout> | null;
   parkSupport: boolean | null;
   authoritySupport?: boolean | null;
+  parkStableScopes?: boolean;
   parkSupportRetry: ReturnType<typeof setTimeout> | null;
 }
 
@@ -1150,8 +1157,8 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
   async function probeParkSupport(session: Session): Promise<void> {
     if (session.ended || !session.live || session.channel === null) return;
     try {
-      await session.channel.call(EXECUTOR_METHODS.parkSupport, {}, { result: linkSchemas.parkSupport, deadlineAt: Date.now() + 2_000 });
-      if (!session.ended) session.parkSupport = true;
+      const probed = await session.channel.call(EXECUTOR_METHODS.parkSupport, {}, { result: linkSchemas.parkSupport, deadlineAt: Date.now() + 2_000 });
+      if (!session.ended) { session.parkStableScopes = (probed as { stableScopes?: unknown } | undefined)?.stableScopes === true; session.parkSupport = true; }
       // Step 3: only asked of an executor that parks; an old one answers link_method_unknown (= false).
       try {
         const answer = await session.channel.call(EXECUTOR_METHODS.authoritySupport, {}, { result: linkSchemas.authoritySupport, deadlineAt: Date.now() + 5_000 });
@@ -1260,6 +1267,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
       if (error.code === "run_failed") return new ExecutorLinkError("executor_run_failed");
       if (error.code === "run_not_parked") return new ExecutorLinkError("executor_run_not_parked");
       if (error.code === "plugin_namespace_conflict") return new ExecutorLinkError("executor_plugin_namespace_conflict");
+      if (error.code === "park_scope_revoked") return new ExecutorLinkError("executor_park_scope_revoked");
     }
     return new ExecutorLinkError("executor_call_failed");
   }
@@ -1379,6 +1387,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
     eventSupport: () => current !== null && current.live && !current.ended ? current.eventSupport : null,
     parkSupport: () => current !== null && current.live && !current.ended ? current.parkSupport : null,
     authoritySupport: () => current !== null && current.live && !current.ended ? current.authoritySupport ?? null : null,
+    parkStableScopes: () => current !== null && current.live && !current.ended && current.parkStableScopes === true,
     pluginSupport:()=>current!==null&&current.live&&!current.ended?current.pluginSupported??null:null,
     probePluginSupport:()=>probePluginSupport(liveSession()),
     async seedWorkspace(input) {

@@ -210,7 +210,7 @@ export function checkStartup(args: Record<(typeof OPTIONS)[number], string>): st
 
 // ------------------------------------------------------------------ runs
 
-type Settled = { ok: true; result: RuntimeRunResult; legacyParent: boolean; eventDelivery?: RunEventDeliveryLoss } | { ok: false };
+type Settled = { ok: true; result: RuntimeRunResult; legacyParent: boolean; eventDelivery?: RunEventDeliveryLoss; failureCode?: "park_scope_revoked" } | { ok: false };
 type PrivateModelWire = NonNullable<z.infer<typeof linkSchemas.dispatchParams>["privateModel"]>;
 interface RunRecord extends MachineCapabilityRun, Omit<AgentLoopCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<TaskConnectorCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<SelfCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<AdminCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<AgentCallCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<AgentArtifactCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled"> {
   /** The run's workspace directory once computed (the only place agent_artifacts reads or writes files); null before. */
@@ -383,6 +383,21 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         parkFile.save([...releasedParks].map(([runtimeRunId, park]) => ({ runtimeRunId, runRef: park.runRef, sessionKey: park.sessionKey, clientRequestIds: park.clientRequestIds, releasedAt: park.releasedAt,
           scopeNames: park.scopeNames, session: park.session })));
       } catch { /* a park that cannot be persisted is answered run_unknown after a restart, as before */ }
+    };
+    /** Ends a released park's bookkeeping after its run was cancelled: the entry goes, its scoped catalog entries are retired (by grant, or by persisted name after an executor restart), its session is forgotten. */
+    const retireParked = async (runtime: RuntimeHost, runtimeRunId: string, park: { runRef: string; sessionKey: string | null; knowledge: PersonalKnowledgeGrant | null; mcp: McpRunGrant | null; clientRequestIds: string[]; scopeNames: string[]; session: RuntimeSessionRecord | null }): Promise<void> => {
+      releasedParks.delete(runtimeRunId);
+      persistParks();
+      try {
+        if (park.knowledge !== null || park.mcp !== null) await releaseScoped(runtime, park);
+        else {
+          // After an executor restart only the names survive: retire them in the repository of the run's own Runtime session.
+          const repositoryId = (park.sessionKey === null ? park.session : sessionStore.getRuntimeSession(`${DURABLE_SESSION_PREFIX}${park.sessionKey}`))?.repositoryId;
+          if (repositoryId !== undefined) for (const name of park.scopeNames) await runtime.releaseExternalKnowledge(name, repositoryId);
+        }
+      } catch { /* the grant revocation on the parent is the access fence */ }
+      if (park.sessionKey === null) sessionStore.forgetEphemeral(`executor:${park.runRef}`);
+      for (const id of park.clientRequestIds) loopRunControl.forget(id);
     };
     for (const park of parkFile.load(Date.now())) {
       releasedParks.set(park.runtimeRunId, { runRef: park.runRef, sessionKey: park.sessionKey, knowledge: null, mcp: null, clientRequestIds: park.clientRequestIds, releasedAt: park.releasedAt,
@@ -840,11 +855,18 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
           record.final = waiting === null && !result.status.startsWith("waiting_");
           if (record.final) await releaseScoped(runtime, record);
           else if (result.waitingForInput === true && (result.waitingStatus === "waiting_user" || result.waitingStatus === "waiting_personal_authority") && record.executionVersion === version) record.parkedVersion = version;
+          // C1e-2: a continuation the Runtime refused because a frozen run-scoped server no longer matches (a changed tool surface, or a pin
+          // admitted before run-scoped pins relaxed) fails AFTER the run started; the parent is told apart from any other failure.
+          const failureCode = record.continuation !== null && result.status === "failed" && /Selected MCP scope is invalid or unavailable/.test(result.errorText ?? "")
+            ? "park_scope_revoked" as const : undefined;
           return { ok: true as const, result, legacyParent: events.legacyParent,
-            ...(events.deliveryLoss === undefined ? {} : { eventDelivery: events.deliveryLoss }) };
+            ...(events.deliveryLoss === undefined ? {} : { eventDelivery: events.deliveryLoss }),
+            ...(failureCode === undefined ? {} : { failureCode }) };
         }, async (error) => {
           rejected = true;
           if(error instanceof Error && error.message === "plugin_skill_conflict") startFailure = "plugin_namespace_conflict";
+          // C1e-2: a continuation whose frozen run-scoped servers could not all be restored is told apart from any other start failure.
+          if ((error as { code?: unknown } | null)?.code === "park_scope_revoked") startFailure = "park_scope_revoked";
           record.final = true;
           await releaseScoped(runtime, record);
           await events.flush();
@@ -1089,7 +1111,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         },
       });
       created.register(EXECUTOR_METHODS.parkSupport, {
-        params: linkSchemas.empty, result: linkSchemas.parkSupport, codes: [], handler: () => ({ supported: true as const }),
+        params: linkSchemas.empty, result: linkSchemas.parkSupport, codes: [], handler: () => ({ supported: true as const, stableScopes: true as const }),
       });
       created.register(EXECUTOR_METHODS.release, {
         params: linkSchemas.runRefParams, result: linkSchemas.empty, codes,
@@ -1144,6 +1166,10 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
             if (host !== null && !live.workspaceActive) await releaseScoped(host, live);
             const runtime = await runtimeFor();
             try { await runtime.cancelCodingTask({ runtimeRunId: p.runtimeRunId, operationId: `executor-cancel:${live.runRef}` }); } catch { throw new Error("run_failed"); }
+            // C1e-2: a continuation that was refused leaves the park entry (it stops counting only once the execution started): its scoped
+            // catalog entries, which the refused record never held, are retired here, once.
+            const leftover = releasedParks.get(p.runtimeRunId);
+            if (leftover !== undefined) await retireParked(runtime, p.runtimeRunId, leftover);
             return {};
           }
           // Only a run this process released at its park: nothing else proves the run belongs to the calling parent's task.
@@ -1152,18 +1178,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
           const runtime = await runtimeFor();
           try { await runtime.cancelCodingTask({ runtimeRunId: p.runtimeRunId, operationId: `executor-cancel:${park.runRef}` }); } catch { throw new Error("run_failed"); }
           // Cancelled: the scoped resources the release kept are retired now, once, and the park no longer holds its session.
-          releasedParks.delete(p.runtimeRunId);
-          persistParks();
-          try {
-            if (park.knowledge !== null || park.mcp !== null) await releaseScoped(runtime, park);
-            else {
-              // After an executor restart only the names survive: retire them in the repository of the run's own Runtime session.
-              const repositoryId = (park.sessionKey === null ? park.session : sessionStore.getRuntimeSession(`${DURABLE_SESSION_PREFIX}${park.sessionKey}`))?.repositoryId;
-              if (repositoryId !== undefined) for (const name of park.scopeNames) await runtime.releaseExternalKnowledge(name, repositoryId);
-            }
-          } catch { /* the grant revocation on the parent is the access fence */ }
-          if (park.sessionKey === null) sessionStore.forgetEphemeral(`executor:${park.runRef}`);
-          for (const id of park.clientRequestIds) loopRunControl.forget(id);
+          await retireParked(runtime, p.runtimeRunId, park);
           return {};
         },
       });
@@ -1212,6 +1227,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
           return {
             status: closureStatus??result.status,
             ...(settled.eventDelivery === undefined ? {} : { eventDelivery: settled.eventDelivery }),
+            ...(settled.failureCode === undefined ? {} : { failureCode: settled.failureCode }),
             ...(closureStatus===undefined && result.waitingForInput === true && result.waitingStatus ? { waitingStatus: result.waitingStatus } : {}),
             ...(closureStatus === undefined && result.waitingForInput === true && result.waitingStatus === "waiting_user" && result.questionInteraction !== undefined
               ? { questionInteraction: result.questionInteraction } : {}),
