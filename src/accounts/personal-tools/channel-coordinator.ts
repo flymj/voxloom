@@ -27,9 +27,11 @@ import { MCP_CANCELLED_TEXT, MCP_CONFIRMATION_UNKNOWN_TEXT, SELF_CANCELLED_TEXT,
 import { buildRegistrationGuide, buildRegistrationGroupReply, isOnboardingPrivateKey, isOnboardingReceiptKey, ONBOARDING_PRIVATE_KEY, ONBOARDING_RECEIPT_KEY } from "./registration-help.ts";
 import { PersonalControlError } from "./control-store.ts";
 import { parseMcpConfirmationReply } from "./mcp-approvals.ts";
+import { acceptedOrThrow, createAnswerCollector, type AnswerCollector } from "./delivery-port.ts";
 import type { TaskDelegation } from "./team-snapshot.ts";
 import type { PersonalTaskPolicy } from "./model.ts";
 import type { PersonalToolsService } from "./service.ts";
+import type { PersonalTaskView } from "./http-contract.ts";
 import { followupMessageId, followupOfMessageId } from "./agent-calls.ts";
 import { AGENT_CALL_LIMITS } from "./agent-call-limits.ts";
 import { PersonalTraceStore } from "../../trace/trace-store.ts";
@@ -300,9 +302,16 @@ export class ChannelTaskCoordinator {
   /** Settled detached calls whose follow-up is not yet delivered (call id -> first noted at); rebuilt from the collaboration store after a restart. */
   readonly #followupPending = new Map<string, number>();
 
+  /** Channel answers and the owner's Workbench decisions go through the delivery port's answer funnel; the service keeps every check. */
+  readonly #answers: AnswerCollector<PersonalTaskView>;
+
   constructor(ports: ChannelTaskCoordinatorPorts) {
     this.#p = ports;
     this.#owner = ports.owner ?? `console:${randomUUID()}`;
+    this.#answers = createAnswerCollector<PersonalTaskView>({
+      reply: (userId, taskId, _revision, text) => this.#p.tasks.replyChannelTask(userId, taskId, text),
+      decide: input => this.#p.tasks.decideApproval!(input.userId, input.taskId, input.approvalId, input.expectedRevision, input.decision),
+    });
   }
 
   start(): void {
@@ -659,7 +668,7 @@ export class ChannelTaskCoordinator {
       }
       if (receipt.route) await consumed(receipt.route);
       const latest = await this.#p.tasks.channelTaskOutcome(userId, row.targetRequestId);
-      if (latest.status === "waiting_for_input") await this.#p.tasks.replyChannelTask(userId, row.targetRequestId, route.steer_text ?? row.payload.text);
+      if (latest.status === "waiting_for_input") acceptedOrThrow(await this.#answers.collect({ kind: "reply", userId, taskId: row.targetRequestId, text: route.steer_text ?? row.payload.text, source: "channel_message" }));
       return;
     }
     if (paused && current.deliveryState !== "sent") store.markSent(row.id, row.targetRequestId);
@@ -1280,11 +1289,11 @@ export class ChannelTaskCoordinator {
    */
   async #replyWhenReady(userId: string, requestId: string, text: string): Promise<unknown> {
     for (let attempt = 0; ; attempt += 1) {
-      try { return await this.#p.tasks.replyChannelTask(userId, requestId, text); }
-      catch (error) {
-        if (!(error instanceof PersonalControlError && error.code === "UNAVAILABLE") || attempt >= 5) throw error;
-        await new Promise<void>(resolve => setTimeout(resolve, this.#p.replyRetryDelayMs ?? 1000));
-      }
+      const result = await this.#answers.collect({ kind: "reply", userId, taskId: requestId, text, source: "channel_message" });
+      if (result.outcome === "accepted") return result.view;
+      // Only "the service cannot take it yet" is waited out; every other refusal is final, exactly as before.
+      if (!(result.outcome === "retry_later" && result.reason === "UNAVAILABLE") || attempt >= 5) throw result.error;
+      await new Promise<void>(resolve => setTimeout(resolve, this.#p.replyRetryDelayMs ?? 1000));
     }
   }
 
@@ -2150,7 +2159,7 @@ export class ChannelTaskCoordinator {
     }
     let outcome: "approved" | "rejected" | "expired";
     try {
-      const view = await this.#p.tasks.decideApproval!(row.userId, row.requestId, row.approvalId, row.expectedRevision, row.decision);
+      const view = acceptedOrThrow(await this.#answers.collect({ kind: "decision", userId: row.userId, taskId: row.requestId, approvalId: row.approvalId, expectedRevision: row.expectedRevision, decision: row.decision, source: "workbench" }));
       // An approved self change that could not be written (the Agent moved on, or the write failed) is not an approval the person gave effect to.
       const own = view.selfApprovals?.find((a) => a.approvalId === row.approvalId);
       outcome = row.decision === "reject" ? "rejected" : own !== undefined && own.state !== "applied" ? "expired" : "approved";

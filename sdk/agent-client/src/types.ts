@@ -159,6 +159,14 @@ export interface RunView {
    * Unknown values may appear; treat them as `notify`.
    */
   outcomeKind?: "notify" | "silent" | "needs_decision" | "failed" | "uncertain";
+  /**
+   * What the channel can prove about this run's outcome (Agent API revision 4, additive; present only on a final or waiting run, and only when the
+   * server can ask its delivery records). `queued`: held or in flight; `accepted`: the channel (or this API's own view) took it, which is not
+   * "read"; `uncertain`: a send may have happened and its result is lost, so check before assuming either way; `failed`: nothing reached the
+   * channel; `suppressed`: the host chose to send nothing (a silent or repeated result). `resentAfterUnknown`: an earlier send was in doubt and
+   * the result was offered again, so the channel may hold a duplicate. Unknown states may appear; treat them as `uncertain`.
+   */
+  delivery?: { state: "queued" | "accepted" | "uncertain" | "failed" | "suppressed"; resentAfterUnknown: boolean };
   files?: Array<{ name: string; mediaType: string; sizeBytes: number }>;
   [key: string]: unknown;
 }

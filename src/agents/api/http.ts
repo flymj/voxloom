@@ -1,5 +1,7 @@
 import type { PersonalToolsService } from "../../accounts/personal-tools/service.ts";
 import { PersonalControlError } from "../../accounts/personal-tools/control-validation.ts";
+import { acceptedOrThrow, createAnswerCollector, deliveryStatus, type DeliveryAdapter } from "../../accounts/personal-tools/delivery-port.ts";
+import { createAgentApiDeliveryAdapter } from "./delivery-adapter.ts";
 import type { LoggedEvent } from "../../accounts/personal-tools/run-events/model.ts";
 import { BUILD_INFO } from "../../build-info.ts";
 import { changeToolViews } from "../../control/discovery.ts";
@@ -25,6 +27,12 @@ export interface AgentApiOptions {
   context(principal: McpPrincipal): AgentListContext;
   /** Portable Agent bundles (export, preview, import). Absent: those routes answer `unavailable`. */
   bundles?: AgentBundleService;
+  /**
+   * The channel-side delivery adapters (outbox, task card, schedule) that can tell whether a run's result reached its channel. When
+   * given, a final or waiting run view carries the optional `delivery: { state, resentAfterUnknown }` (revision 4, additive); when
+   * absent the field is never present. The Agent API's own view is always one of the adapters asked.
+   */
+  deliveryAdapters?: () => readonly DeliveryAdapter[];
 }
 
 /** Requests of the bundle upload routes carry up to 72 MiB; the console's small body cap must not apply to them. */
@@ -118,7 +126,25 @@ export class AgentApiHttp {
   private run(view: PersonalTaskView, userId: string): Record<string, unknown> {
     // Optional call: services stubbed without Changes (older embedders, tests) simply report none.
     const changes = this.options.service.changesOfRun?.(userId, view.request.requestId) ?? [];
-    return { ...runView(view, userId), ...(changes.length === 0 ? {} : { changes }) };
+    return { ...runView(view, userId), ...(changes.length === 0 ? {} : { changes }), ...this.delivery(view) };
+  }
+
+  /** `delivery` of a run that is final or waiting: what the channel can prove (queued, accepted, uncertain, failed, suppressed). */
+  private delivery(view: PersonalTaskView): { delivery?: { state: string; resentAfterUnknown: boolean } } {
+    if (this.options.deliveryAdapters === undefined || view.outcomeKind === undefined) return {};
+    try {
+      const found = deliveryStatus(view.request.requestId, [createAgentApiDeliveryAdapter({ view: () => view }), ...this.options.deliveryAdapters()]);
+      return found === null ? {} : { delivery: found };
+    } catch { return {}; }
+  }
+
+  /** Replies and approvals reach the core through the delivery port's answer funnel; errors are rethrown unchanged for the usual mapping. */
+  private answers(userId: string) {
+    const service = this.options.service;
+    return createAnswerCollector<PersonalTaskView>({
+      reply: (_user, taskId, expectedRevision, text) => service.replyTask(userId, taskId, expectedRevision!, text),
+      decide: input => decideTaskApproval(service, userId, input.taskId, input.approvalId, input.expectedRevision, input.decision, { ownerDoor: input.ownerDoor === true }),
+    });
   }
 
   async handle(request: Request): Promise<Response | null> {
@@ -146,8 +172,9 @@ export class AgentApiHttp {
         if (rest.length === 3 && action === "reply") {
           allow("POST");
           const body = await this.body(request, ["expectedRevision", "message"]);
-          const view = await this.options.service.replyTask(principal.userId, id, requireRevision(body.expectedRevision, "expectedRevision"),
-            requireString(body.message, "message", 1, AGENT_API_LIMITS.reply.maxChars));
+          const expectedRevision = requireRevision(body.expectedRevision, "expectedRevision");
+          const message = requireString(body.message, "message", 1, AGENT_API_LIMITS.reply.maxChars);
+          const view = acceptedOrThrow(await this.answers(principal.userId).collect({ kind: "reply", userId: principal.userId, taskId: id, expectedRevision, text: message, source: "agent_api" }));
           return json({ run: this.run(view, principal.userId) });
         }
         if (rest.length === 3 && action === "cancel") {
@@ -161,8 +188,8 @@ export class AgentApiHttp {
           if (body.decision !== "approve" && body.decision !== "reject") throw new AgentApiError("invalid_request", "decision must be approve or reject.");
           // A management-preset key is the person's own app: it may decide the Agent's own configuration proposals and held MCP calls.
           // A usage key still gets confirmation_required for those, and remote MCP `approve_task` never reaches this call.
-          const view = await decideTaskApproval(this.options.service, principal.userId, id, approvalId, requireRevision(body.expectedRevision, "expectedRevision"), body.decision,
-            { ownerDoor: principal.preset === "management" });
+          const view = acceptedOrThrow(await this.answers(principal.userId).collect({ kind: "decision", userId: principal.userId, taskId: id, approvalId,
+            expectedRevision: requireRevision(body.expectedRevision, "expectedRevision"), decision: body.decision, ownerDoor: principal.preset === "management", source: "agent_api" }));
           return json({ run: this.run(view, principal.userId) });
         }
       }
