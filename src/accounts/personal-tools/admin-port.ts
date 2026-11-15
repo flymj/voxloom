@@ -16,12 +16,13 @@ import {
   ADMIN_RESULT_MAX_BYTES, CHAT_UPDATE_AGENT_KEYS, CHAT_UPDATE_AGENT_REFUSAL, CHAT_UPDATE_TO_AGENT_FIELD, type AdminExecutionPort, type AdminOutcome,
 } from "./admin-protocol.ts";
 import type { RuntimeFileAttachment } from "../../intake/intake-model.ts";
+import { PRIOR_STATE_TOOLS, PRIOR_UNREADABLE_MESSAGE, readPriorState, type PriorState } from "../../control/prior-state.ts";
 import { classifiedItems } from "./self-config.ts";
 import type { FrozenSelfChange } from "./self-approvals.ts";
 import { AWAITING_APPROVAL_MESSAGE } from "./self-protocol.ts";
 
 /** A direct write that was applied: what the host records as a Change receipt (the model learns nothing of it). */
-export interface AdminAppliedFacts { tool: string; args: Record<string, unknown>; result: Record<string, unknown>; agentId?: string }
+export interface AdminAppliedFacts { tool: string; args: Record<string, unknown>; result: Record<string, unknown>; agentId?: string; /** What the host read just before a simple setter wrote (host-held; never shown to the model). */ prior?: PriorState | null }
 export interface AdminReceiptFacts { tool: string; outcome: "applied" | "refused" | "awaiting_approval"; code?: string; agentId?: string; jobId?: string }
 export interface AdminPortDeps {
   principal: ControlPrincipal;
@@ -138,6 +139,17 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
         }
       }
     }
+    // A simple setter is direct because it is undone by writing the previous value back: read it now, immediately before the write. A setting
+    // that cannot be read is not written (no way back would break "undoable or confirmed").
+    let prior: PriorState | null = null;
+    if (PRIOR_STATE_TOOLS.has(name)) {
+      const read = await readPriorState(name, args, {
+        platform: deps.context()?.platform,
+        listConversations: deps.tenant === null ? undefined : () => deps.tenant!.invoke(chatPrincipal, "list_conversations", {}),
+      });
+      if (read.kind === "unreadable") return fail("unavailable", PRIOR_UNREADABLE_MESSAGE);
+      prior = read.prior;
+    }
     let outcome: ToolOutcome;
     if (TENANT_AGENT_TOOLS.has(name)) {
       if (deps.tenant === null) return fail("admin_unavailable", "账号管理在本次运行中不可用。");
@@ -202,7 +214,7 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
     if (write) {
       deps.receipt({ tool: name, outcome: "applied", ...idFacts() });
       // The owner's receipt of this direct write; a failure to record never changes what the model is told.
-      try { deps.record?.({ tool: name, args, result, ...idFacts() }); } catch { /* the write already happened */ }
+      try { deps.record?.({ tool: name, args, result, ...idFacts(), ...(prior === null ? {} : { prior }) }); } catch { /* the write already happened */ }
     }
     return { ok: true, payload: result };
   };

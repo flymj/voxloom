@@ -236,7 +236,11 @@ test("a private run's host-bound current Agent opens only the initiating account
 
 test("set_conversation_* default to the run's own installation only when the port was given one", async () => {
   const seen: Array<Record<string, unknown>> = [];
-  const tenant: TenantToolClient = { async invoke(_p, _name, args) { seen.push(args); return ok({ revision: 2 }); } };
+  const tenant: TenantToolClient = { async invoke(_p, name, args) {
+    // set_conversation_mode is undone by its recorded prior value (D3): the host reads the conversation just before the write.
+    if (name === "list_conversations") return ok({ conversations: [{ installationId: "inst-1", taskMode: "conversation", replyMode: "mention_only", revision: 1 }] });
+    seen.push(args); return ok({ revision: 2 });
+  } };
   const proposed: Array<Record<string, unknown>> = [];
   const make = (currentInstallation: { installationId: string } | null) => createAdminPort({
     principal, tenant, currentAgent: { ownerAccountId: "alice", agentId: "current" }, currentInstallation,
@@ -244,12 +248,12 @@ test("set_conversation_* default to the run's own installation only when the por
     proposeControl: proposal => { proposed.push(proposal.args); return {}; },
   });
   await make({ installationId: "inst-1" }).invoke("set_conversation_state", { expectedRevision: 1, action: "pause" }, signal());
-  // set_conversation_mode is confirm tier (D3): it is held as a proposal that carries the defaulted installation, not forwarded.
+  // set_conversation_mode is direct: forwarded with the defaulted installation, not held as a proposal.
   await make({ installationId: "inst-1" }).invoke("set_conversation_mode", { expectedRevision: 1, taskMode: "answer_only" }, signal());
   await make({ installationId: "inst-1" }).invoke("set_conversation_state", { installationId: "other", expectedRevision: 1, action: "pause" }, signal());
   await make(null).invoke("set_conversation_state", { expectedRevision: 1, action: "pause" }, signal());
-  expect(seen.map(args => args.installationId)).toEqual(["inst-1", "other", undefined]);
-  expect(proposed.map(args => args.installationId)).toEqual(["inst-1"]);
+  expect(seen.map(args => args.installationId)).toEqual(["inst-1", "inst-1", "other", undefined]);
+  expect(proposed).toEqual([]);
 });
 
 test("operator tools are refused with operator_required unless the run's principal is an operator; then they run on the root executor", async () => {

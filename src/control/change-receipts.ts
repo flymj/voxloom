@@ -4,6 +4,7 @@
  * An inverse is an existing catalog tool called with arguments taken from the receipt; there is no other state.
  */
 import { inverseOf } from "./catalog.ts";
+import type { PriorState, UndoGuard } from "./prior-state.ts";
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const int = (value: unknown): number | null => Number.isSafeInteger(value) && (value as number) >= 1 ? value as number : null;
@@ -23,14 +24,15 @@ const SUMMARY: Record<string, string> = {
   set_conversation_state: "修改会话状态", create_knowledge_base: "创建知识库", cancel_knowledge_job: "取消知识库任务", retry_knowledge_job: "重试知识库任务",
   remember: "记住一条记忆", retire_memory: "停用一条记忆", restore_memory: "恢复一条记忆", promote_skill_candidate: "采纳一份技能候选",
   propose_skill_revision: "提出一份技能修订", set_user_enabled: "修改账号启用状态", create_group: "创建账号组", set_channel_enabled: "修改渠道启用状态",
-  set_installation_state: "修改会话状态",
+  set_installation_state: "修改会话状态", set_conversation_mode: "修改会话模式", set_installation_mode: "修改会话模式",
+  set_channel_default_agent: "修改渠道的默认 Agent", set_channel_task_permission: "修改渠道任务权限",
 };
 const FIELD_LABEL: Record<string, string> = {
   name: "名称", model: "模型", instructions: "指令", thinkingEffort: "思考强度", serviceProfile: "服务简介", knowloomKbs: "知识库", mcpServers: "MCP 服务", enabled: "启用",
 };
 
 /** Host summary and rows for one applied write. */
-export function describeApplied(tool: string, args: Record<string, unknown>, result: Record<string, unknown>): AppliedReceipt {
+export function describeApplied(tool: string, args: Record<string, unknown>, result: Record<string, unknown>, prior?: PriorState | null): AppliedReceipt {
   const summary = SUMMARY[tool] ?? `执行 ${tool}`;
   const display: AppliedReceipt["display"] = [];
   if (tool === "update_agent") {
@@ -43,11 +45,20 @@ export function describeApplied(tool: string, args: Record<string, unknown>, res
     const agentName = str(result.name);
     return { summary: agentName === null ? summary : `${summary}：${agentName}`, display };
   }
+  // The simple setters show what the host read just before the write, next to what it wrote.
+  if (prior?.kind === "mode") {
+    if (typeof args.taskMode === "string") display.push({ key: "taskMode", label: "任务模式", before: prior.taskMode, after: args.taskMode });
+    if (typeof args.replyMode === "string") display.push({ key: "replyMode", label: "回复模式", before: prior.replyMode, after: args.replyMode });
+  } else if (prior?.kind === "default_agent") {
+    display.push({ key: "defaultAgent", label: "默认 Agent", before: prior.defaultAgentId ?? "无", after: typeof args.defaultAgentId === "string" ? args.defaultAgentId : "无" });
+  } else if (prior?.kind === "task_permission") {
+    display.push({ key: "channelTaskPermission", label: "渠道任务", before: prior.allowed ? "允许" : "禁止", after: args.allowed === true ? "允许" : "禁止" });
+  }
   return { summary, display };
 }
 
 /** The tool call that puts one applied write back, or null when the call has none (a creation, or a result that does not name what it needs). */
-export function inverseCall(tool: string, args: Record<string, unknown>, result: Record<string, unknown>): { tool: string; args: Record<string, unknown> } | null {
+export function inverseCall(tool: string, args: Record<string, unknown>, result: Record<string, unknown>, prior?: PriorState | null): { tool: string; args: Record<string, unknown>; guard?: UndoGuard } | null {
   const via = inverseOf(tool);
   if (via === null) return null;
   const flip = <T extends string>(value: unknown, a: T, b: T): T | null => value === a ? b : value === b ? a : null;
@@ -73,6 +84,26 @@ export function inverseCall(tool: string, args: Record<string, unknown>, result:
     case "set_channel_enabled": {
       const revision = int(result.revision), connectionId = str(args.connectionId);
       return typeof args.enabled !== "boolean" || revision === null || connectionId === null ? null : { tool, args: { connectionId, expectedRevision: revision, enabled: !args.enabled } };
+    }
+    // Simple setters: the previous value the host read just before the write is written back. A setting with a revision is put back
+    // expecting the revision this write produced, so a setting that changed again is refused by the tool (stale).
+    case "set_conversation_mode": case "set_installation_mode": {
+      const installation = tool === "set_installation_mode" ? (isRecord(result.installation) ? result.installation : {}) : result;
+      const revision = int(installation.revision), installationId = str(args.installationId);
+      if (prior?.kind !== "mode" || revision === null || installationId === null || prior.installationId !== installationId) return null;
+      const taskMode = args.taskMode !== undefined ? { taskMode: prior.taskMode } : {}, replyMode = args.replyMode !== undefined ? { replyMode: prior.replyMode } : {};
+      return { tool, args: { installationId, expectedRevision: revision, ...taskMode, ...replyMode } };
+    }
+    case "set_channel_default_agent": {
+      const revision = int(result.revision), connectionId = str(args.connectionId);
+      if (prior?.kind !== "default_agent" || revision === null || connectionId === null || prior.connectionId !== connectionId) return null;
+      return { tool, args: { connectionId, expectedRevision: revision, defaultAgentId: prior.defaultAgentId } };
+    }
+    case "set_channel_task_permission": {
+      // No revision exists: the host compares the current value with the one this Change wrote before it puts the old one back.
+      const userId = str(args.userId);
+      if (prior?.kind !== "task_permission" || userId === null || prior.userId !== userId || typeof args.allowed !== "boolean") return null;
+      return { tool, args: { userId, allowed: prior.allowed }, guard: { kind: "task_permission", userId, allowed: args.allowed } };
     }
     case "set_user_enabled": {
       const userId = str(args.userId);

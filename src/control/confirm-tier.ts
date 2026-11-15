@@ -17,9 +17,9 @@ const clip = (value: string, max = 80): string => { const chars = Array.from(val
 /** Tools this gate decides for. Others are confirm tier inside their own executor (`ownerConfirmed`) or in the tenant (`attach_agent_skills`). */
 export const GATED_TOOLS: ReadonlySet<string> = new Set([
   "delete_agent", "unpublish_agent", "publish_agent", "withdraw_agent_export", "withdraw_knowledge_share", "remove_mcp_server",
-  "set_conversation_mode", "set_conversation_state", "control_loop", "connect_account",
+  "set_conversation_state", "control_loop", "connect_account",
   "forget_memory", "dismiss_skill_candidate", "revert_skill_revision", "dream_now",
-  "set_channel_task_permission", "update_group", "set_channel_default_agent", "set_installation_mode", "reject_agent_export",
+  "update_group", "reject_agent_export",
 ]);
 /** Confirm-tier tools whose proposal is built by their own executor, whatever the door (the platform tools and `attach_agent_skills`). */
 export const EXECUTOR_CONFIRMED_TOOLS: ReadonlySet<string> = new Set([
@@ -120,12 +120,6 @@ function proposalFor(name: string, args: Record<string, unknown>, context: Contr
       if (args.action !== "unbind") return null;
       return make("解除一个会话与 Agent 的绑定", [{ key: "conversation", label: `会话 ${clip(text(args.installationId) ?? "", 40)}`, before: "已绑定", after: "解除绑定" }]);
     }
-    case "set_conversation_mode": {
-      const items: ControlProposal["items"] = [];
-      if (text(args.taskMode) !== null) items.push({ key: "taskMode", label: "任务模式", before: "当前设置", after: clip(String(args.taskMode)) });
-      if (text(args.replyMode) !== null) items.push({ key: "replyMode", label: "回复模式", before: "当前设置", after: clip(String(args.replyMode)) });
-      return items.length === 0 ? null : make("修改一个会话的行为模式", items);
-    }
     case "control_loop": {
       if (args.action !== "stop") return null;
       const id = text(args.loopId) ?? "";
@@ -153,10 +147,6 @@ function proposalFor(name: string, args: Record<string, unknown>, context: Contr
     case "dream_now": {
       return make("立即整理这个 Agent 的记忆", [{ key: "dream", label: "记忆整理", before: "按计划在夜间进行", after: "现在运行（会合并或取代重复的记忆，无法撤销）" }]);
     }
-    case "set_channel_task_permission": {
-      const userId = text(args.userId) ?? "";
-      return make(`${args.allowed === true ? "允许" : "禁止"}账号 ${clip(userId, 40)} 通过渠道提交任务`, [{ key: "channelTaskPermission", label: `账号 ${clip(userId, 40)}`, before: "当前设置", after: args.allowed === true ? "允许渠道任务" : "禁止渠道任务" }]);
-    }
     case "update_group": {
       const items: ControlProposal["items"] = [];
       if (text(args.name) !== null) items.push({ key: "name", label: "名称", before: "当前名称", after: clip(String(args.name)) });
@@ -164,16 +154,6 @@ function proposalFor(name: string, args: Record<string, unknown>, context: Contr
       if (Array.isArray(args.memberIds)) items.push({ key: "memberIds", label: "成员", before: "当前成员", after: `${args.memberIds.length} 名成员` });
       if (Array.isArray(args.agentRefs)) items.push({ key: "agentRefs", label: "授权的 Agent", before: "当前授权", after: `${args.agentRefs.length} 个 Agent` });
       return items.length === 0 ? null : make(`修改账号组 ${clip(text(args.groupId) ?? "", 40)}`, items);
-    }
-    case "set_channel_default_agent": {
-      const target = args.defaultAgentId === null ? "无默认 Agent" : clip(text(args.defaultAgentId) ?? "", 80);
-      return make(`修改渠道 ${clip(text(args.connectionId) ?? "", 60)} 的默认 Agent`, [{ key: "defaultAgent", label: "默认 Agent", before: "当前设置", after: target }]);
-    }
-    case "set_installation_mode": {
-      const items: ControlProposal["items"] = [];
-      if (text(args.taskMode) !== null) items.push({ key: "taskMode", label: "任务模式", before: "当前设置", after: clip(String(args.taskMode)) });
-      if (text(args.replyMode) !== null) items.push({ key: "replyMode", label: "回复模式", before: "当前设置", after: clip(String(args.replyMode)) });
-      return items.length === 0 ? null : make(`修改会话 ${clip(text(args.installationId) ?? "", 40)} 的模式`, items);
     }
     case "reject_agent_export": {
       const id = text(args.exportId) ?? "";
