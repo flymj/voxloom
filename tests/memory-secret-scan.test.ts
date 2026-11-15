@@ -68,7 +68,7 @@ test("extracted facts that contain a credential are dropped, clean ones are writ
 test("the same statement again renews instead of duplicating; a group store refuses origin extractor", () => {
   const store = personal();
   const ctx = { sourceRuntimeRunId: "run-a", sourceForgetEpoch: store.memory().forgetEpoch(), createdByAgentId: "agent-1", now: 10 };
-  const fact = [{ type: "fact" as const, statement: "用户在杭州工作", confidence: 0.8 }];
+  const fact = [{ type: "fact" as const, statement: "用户在杭州工作", confidence: 0.8, evidence: { source: "user_message" as const, quote: "我在杭州工作" } }];
   recordExtractedFacts(store.memory(), fact, ctx);
   const again = recordExtractedFacts(store.memory(), fact, { ...ctx, sourceRuntimeRunId: "run-b", now: 20 });
   expect(again).toMatchObject({ created: 0, renewed: 1 });

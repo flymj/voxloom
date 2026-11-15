@@ -236,7 +236,7 @@ const extractorReturning = (body: string | Error, seen: Array<Record<string, unk
 
 test("with an extractor the facts are recorded with fact_type, the transcript chunk is not, and the next task injects the fact", async () => {
   const seen: Array<Record<string, unknown>> = [];
-  const json = JSON.stringify({ facts: [{ type: "fact", statement: STATEMENT, subject: "发布", confidence: 0.9 }] });
+  const json = JSON.stringify({ facts: [{ type: "fact", statement: STATEMENT, subject: "发布", confidence: 0.9, evidence: "根因是缓存配置过期" }] });
   const w = await world(true, { factExtractor: extractorReturning(json, seen), memoryModelFor: () => "fixture.model" });
   const first = await w.ask(A, w.agent1, ASK);
   const store = w.manager.open({ accountId: A, agentId: w.agent1.agentId });
@@ -266,7 +266,7 @@ test("an extractor that throws falls back to the transcript chunk as an episode 
 
 test("a sensitive fact is stored flagged and injected in the owner's own run, but dropped when allowSensitive is false", async () => {
   const sensitive = "用户的家庭住址在杭州西湖区";
-  const json = JSON.stringify({ facts: [{ type: "fact", statement: sensitive, confidence: 0.8 }, { type: "fact", statement: "用户的 token=sk-abcdefghijklmnopqrstuvwx1234", confidence: 0.9 }] });
+  const json = JSON.stringify({ facts: [{ type: "fact", statement: sensitive, confidence: 0.8, evidence: "根因是缓存配置过期" }, { type: "fact", statement: "用户的 token=sk-abcdefghijklmnopqrstuvwx1234", confidence: 0.9, evidence: "根因是缓存配置过期" }] });
   const w = await world(true, { factExtractor: extractorReturning(json) });
   const first = await w.ask(A, w.agent1, ASK);
   const store = w.manager.open({ accountId: A, agentId: w.agent1.agentId });
@@ -286,7 +286,7 @@ test("a sensitive fact is stored flagged and injected in the owner's own run, bu
 });
 
 const PERSON_FACT = "用户希望被称呼为小罗";
-const personJson = JSON.stringify({ facts: [{ type: "preference", statement: PERSON_FACT, confidence: 0.9 }, { type: "procedure", statement: "用户发布前总是先跑冒烟脚本 smoke-all", confidence: 0.8 }] });
+const personJson = JSON.stringify({ facts: [{ type: "preference", statement: PERSON_FACT, confidence: 0.9, evidence: "根因是缓存配置过期" }, { type: "procedure", statement: "用户发布前总是先跑冒烟脚本 smoke-all", confidence: 0.8, evidence: "根因是缓存配置过期" }] });
 
 test("P2-3: a preference learned under Agent 1 goes to the person store and is injected into Agent 2's run, not another account's", async () => {
   const w = await world(true, { factExtractor: extractorReturning(personJson) });

@@ -79,7 +79,9 @@ describe("routing", () => {
   test("the same fact again renews instead of duplicating, in the person store; no openPerson keeps everything in the Agent store", () => {
     const { manager } = setup();
     extract(manager, "alice", "helper", [fact("preference", "用户希望被称呼为小罗")]);
-    const again = extract(manager, "alice", "writer", [fact("preference", "用户希望被称呼为小罗")]);
+    const unverified = extract(manager, "alice", "writer", [fact("preference", "用户希望被称呼为小罗")]);
+    expect(unverified).toMatchObject({ renewed: 0, created: 0, droppedEvidence: 1 });
+    const again = extract(manager, "alice", "writer", [{ ...fact("preference", "用户希望被称呼为小罗"), evidence: { source: "user_message", quote: "叫我小罗就行" } }]);
     expect(again).toMatchObject({ renewed: 1, created: 0 });
     expect(manager.openPerson("alice").memory().list()).toHaveLength(1);
     const store = manager.open({ accountId: "bob", agentId: "helper" });
