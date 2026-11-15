@@ -30,6 +30,10 @@ import { validatePluginPreparationReceipts, validatePluginResourceTransfers } fr
  *       runtimeRunId/executionRunId) makes the parent mint the real admissionRef; later calls must repeat the same ids.
  *       So the executor must call personal.bindRun (and await it) before authorize/execute/readiness.
  *   run.resume   {runRef, input} -> {runtimeRunId, taskId}   continue a parked run (owner reply), same runRef
+ *   run.release  {runRef} -> {}   drop the executor's record of a run whose execution settled PARKED (waiting_user) without
+ *       touching the Runtime run, which stays durably parked. Errors: run_not_parked (still running, final, cancelled or
+ *       not waiting for the owner), run_unknown (no such record; the postcondition already holds).
+ *   run.parkSupport {} -> {supported: true}   capability probe for run.release / dispatch `continuation`.
  *   run.status   {runRef} -> {status}
  *   run.cancel   {runRef} -> {}
  *   run.await    {runRef} -> {status, waitingStatus?, resultText?}   resolves when the current execution ends or parks
@@ -65,7 +69,7 @@ import { readSkillPackagePage, skillFetchParamsSchema, skillFetchResultSchema, s
 import { joinedArgvBytes, NATIVE_CLI_MAX_ARG_BYTES, NATIVE_CLI_MAX_ARGV_COUNT, NATIVE_CLI_MAX_JOINED_ARGV_BYTES, NATIVE_CLI_MAX_OUTPUT_BYTES, NATIVE_CLI_NAMES, NATIVE_CLI_STATUSES, nativeCliArgTooLong } from "./native-cli-contract.ts";
 
 export const EXECUTOR_METHODS = Object.freeze({
-  dispatch: "run.dispatch", resume: "run.resume", status: "run.status", cancel: "run.cancel", await: "run.await",
+  dispatch: "run.dispatch", resume: "run.resume", release: "run.release", parkSupport: "run.parkSupport", status: "run.status", cancel: "run.cancel", await: "run.await",
   eventSupport: "run.eventSupport", pluginSupport: "plugins.support", pluginPrepare: "plugins.prepare",
   seedWorkspace: "workspace.seed",
   followupSupport: "run.followupSupport", steer: "run.steer", classifyFollowup: "run.classifyFollowup", recoverFollowup: "run.recoverFollowup",
@@ -89,11 +93,11 @@ export const PARENT_METHODS = Object.freeze({
   skillsFetch: "skills.fetch",
 } as const);
 /** Codes an executor handler may throw; anything else surfaces to callers as executor_call_failed. */
-export const EXECUTOR_HANDLER_CODES = ["run_unknown", "run_failed", "plugin_namespace_conflict"] as const;
+export const EXECUTOR_HANDLER_CODES = ["run_unknown", "run_failed", "plugin_namespace_conflict", "run_not_parked"] as const;
 
 export type ExecutorLinkCode =
   | "executor_link_dir_invalid" | "executor_link_socket_invalid" | "executor_link_listen_failed"
-  | "executor_unavailable" | "executor_disconnected" | "executor_run_unknown" | "executor_run_failed" | "executor_call_failed"
+  | "executor_unavailable" | "executor_disconnected" | "executor_run_unknown" | "executor_run_failed" | "executor_run_not_parked" | "executor_call_failed"
   | "executor_knowledge_unsupported" | "executor_mcp_unsupported" | "executor_plugin_namespace_conflict";
 /** Message is exactly the fixed code. */
 /** Errors thrown by {@link ExecutorLinkServer.dispatchRun} before `run.dispatch` was sent: the executor never saw the run. */
@@ -185,6 +189,12 @@ export const linkSchemas = {
     mcp: mcpRunGrantSchema.nullable().optional(),
     /** Trusted skill refs (Agent-selected + shared library) the executor may fetch with `skills.fetch`; no paths. */
     skillScope: skillScopeWireSchema.optional(),
+    /**
+     * This dispatch continues a run that parked in an earlier round (run.release). The Runtime run keeps the client
+     * request id and instruction revision it was created with; the executor registers and stamps this run under them.
+     * Requires the question to still be pending: it never starts a new Runtime run.
+     */
+    continuation: z.object({ baseCorrelationId: z.string().min(1).max(512), instructionRevision: z.number().int().nonnegative().optional() }).strict().optional(),
   }).strict(),
   workspaceSeedParams: z.object({
     from: executorWorkspaceScopeSchema,
@@ -193,6 +203,7 @@ export const linkSchemas = {
   }).strict(),
   workspaceSeedResult: z.object({ workspaceId: z.string().min(1).max(128).nullable(), copied: z.array(z.string().min(1).max(512)).max(16) }).strict(),
   resumeParams: z.object({ runRef, input: jsonObject }).strict(),
+  parkSupport: z.object({ supported: z.literal(true) }).strict(),
   followupSupport: z.object({ supported: z.boolean() }).strict(),
   followupParams: z.object({ runRef, followup: conversationFollowupSchema }).strict(),
   followupRecoveryParams: z.object({ runtimeRunId: id256, followup: conversationFollowupSchema }).strict(),
@@ -466,6 +477,8 @@ export interface ExecutorLinkServer {
   isLive(): boolean;
   /** Per authenticated connection: true verified, false explicit old executor, null probe still pending. */
   eventSupport(): boolean | null;
+  /** Per authenticated connection: true when the executor knows run.release and dispatch `continuation`; false for an old one; null while probing. */
+  parkSupport(): boolean | null;
   pluginSupport(): boolean | null;
   probePluginSupport(): Promise<boolean>;
   /**
@@ -515,6 +528,8 @@ export interface ExecutorLinkServer {
     loop?: LoopExecutionPort;
     /** Host-only task_connector port bound to the tracked task. Never serialized to the executor. */
     taskConnector?: TaskConnectorToolPort;
+    /** Continue a run released at its park (see {@link ExecutorLinkServer.releaseParkedRun}); needs {@link ExecutorLinkServer.parkSupport}. */
+    continuation?: { baseCorrelationId: string; instructionRevision?: number };
     /**
      * Run inside this durable private session (same Runtime session and working directory across runs and executor
      * restarts). Personal runs only. Omitted on the wire when absent, so an executor from before this field still
@@ -563,6 +578,14 @@ export interface ExecutorLinkServer {
   awaitRun(runRef: string): Promise<ExecutorFinal>;
   /** Forget a finished run: the executor can no longer use its runRef. Does not call endRun. */
   releaseRun(runRef: string): void;
+  /**
+   * Ask the executor to drop its record of a run whose execution settled parked (waiting for the owner) WITHOUT
+   * cancelling the Runtime run, then forget the parent-side entry exactly like {@link releaseRun}. Rejects
+   * `executor_run_not_parked` when the execution is running, final or cancelled (the parent entry is kept);
+   * resolves when the executor has no such record (`run_unknown` means the postcondition already holds) and also when
+   * the parent has no entry for the ref (a repeat call), so repeating is safe. Other failures leave the parent entry untouched.
+   */
+  releaseParkedRun(runRef: string): Promise<void>;
   /** "executor_disconnected" when the run died with its session (bounded memory); else null. */
   failureOf(runRef: string): "executor_disconnected" | null;
   stop(): void;
@@ -599,6 +622,8 @@ interface Session {
   pluginSupported?: boolean;
   eventSupport: boolean | null;
   eventSupportRetry: ReturnType<typeof setTimeout> | null;
+  parkSupport: boolean | null;
+  parkSupportRetry: ReturnType<typeof setTimeout> | null;
 }
 
 const SOCKET_NAME = "executor.sock";
@@ -640,6 +665,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
     if (session.ended) return;
     session.ended = true;
     if (session.eventSupportRetry !== null) { clearTimeout(session.eventSupportRetry); session.eventSupportRetry = null; }
+    if (session.parkSupportRetry !== null) { clearTimeout(session.parkSupportRetry); session.parkSupportRetry = null; }
     const wasLive = session.live;
     session.live = false;
     if (current === session) current = null;
@@ -1090,6 +1116,20 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
     }
   }
 
+  /** Same pattern as the event probe: an executor that does not know run.parkSupport is an old one. */
+  async function probeParkSupport(session: Session): Promise<void> {
+    if (session.ended || !session.live || session.channel === null) return;
+    try {
+      await session.channel.call(EXECUTOR_METHODS.parkSupport, {}, { result: linkSchemas.parkSupport, deadlineAt: Date.now() + 2_000 });
+      if (!session.ended) session.parkSupport = true;
+    } catch (error) {
+      if (session.ended) return;
+      if (error instanceof LinkError && error.code === "link_method_unknown") { session.parkSupport = false; return; }
+      session.parkSupportRetry = setTimeout(() => { session.parkSupportRetry = null; void probeParkSupport(session); }, 1_000);
+      (session.parkSupportRetry as { unref?: () => void }).unref?.();
+    }
+  }
+
   function probePluginSupport(session:Session):Promise<boolean> {
     if(session.ended || !session.live || session.channel===null)return Promise.reject(new ExecutorLinkError("executor_disconnected"));
     session.pluginSupport ??= (async()=>{
@@ -1105,7 +1145,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
   }
 
   const handlers = bunLinkSocketHandlers((transport) => {
-    const session: Session = { channel: null, admitted: false, live: false, ended: false, runs: new Map(), eventSupport: null, eventSupportRetry: null };
+    const session: Session = { channel: null, admitted: false, live: false, ended: false, runs: new Map(), eventSupport: null, eventSupportRetry: null, parkSupport: null, parkSupportRetry: null };
     const channel = new LinkChannel({
       side: "server", secret: options.secret, transport, maxQueuedWriteBytes: MAX_FRAME_BYTES + 4,
       admit: () => {
@@ -1147,6 +1187,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
       channel.startHeartbeat(heartbeat.intervalMs, heartbeat.missLimit);
       try { options.onSessionChange?.(true); } catch { /* observer failure never blocks the session */ }
       void probeEventSupport(session);
+      void probeParkSupport(session);
     }, () => { clearTimeout(timer); });
     return channel;
   });
@@ -1180,6 +1221,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
       if (error.code === "link_closed" || error.code === "link_heartbeat_lost") return new ExecutorLinkError("executor_disconnected");
       if (error.code === "run_unknown") return new ExecutorLinkError("executor_run_unknown");
       if (error.code === "run_failed") return new ExecutorLinkError("executor_run_failed");
+      if (error.code === "run_not_parked") return new ExecutorLinkError("executor_run_not_parked");
       if (error.code === "plugin_namespace_conflict") return new ExecutorLinkError("executor_plugin_namespace_conflict");
     }
     return new ExecutorLinkError("executor_call_failed");
@@ -1262,9 +1304,25 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
     }
   }
 
+  /** Parent-side bookkeeping for a run the executor no longer holds (shared by releaseRun and releaseParkedRun). */
+  function dropParentRun(ref: string): void {
+    const entry = current?.runs.get(ref);
+    entry?.machineAbort.abort();
+    if (entry?.backupGrantId) {
+      try { options.revokePrivateModel?.(entry.backupGrantId); } catch { /* best effort */ }
+      entry.backupGrantId = null;
+  }
+  if (entry?.grantId) {
+    try { options.revokePrivateModel?.(entry.grantId); } catch { /* best effort */ }
+    entry.grantId = null;
+  }
+  current?.runs.delete(ref);
+  }
+
   return {
     isLive: () => current !== null && current.live && !current.ended,
     eventSupport: () => current !== null && current.live && !current.ended ? current.eventSupport : null,
+    parkSupport: () => current !== null && current.live && !current.ended ? current.parkSupport : null,
     pluginSupport:()=>current!==null&&current.live&&!current.ended?current.pluginSupported??null:null,
     probePluginSupport:()=>probePluginSupport(liveSession()),
     async seedWorkspace(input) {
@@ -1274,7 +1332,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
     async dispatchRun(args) {
       let dispatchSent = false;
       try {
-      const { plugins, input, nativeCliGuidance, personal, privateModel, backupPrivateModel, trace, events, machines, self, admin, adminOperator, agents, artifacts, skills, loop, taskConnector, workspace, session: privateSession, knowledge, mcp, skillPackages }=args;
+      const { plugins, input, nativeCliGuidance, personal, privateModel, backupPrivateModel, trace, events, machines, self, admin, adminOperator, agents, artifacts, skills, loop, taskConnector, workspace, session: privateSession, knowledge, mcp, skillPackages, continuation }=args;
       if ((machines !== undefined || self !== undefined || admin !== undefined || agents !== undefined || artifacts !== undefined || skills !== undefined || loop !== undefined || taskConnector !== undefined) && personal === null) throw new ExecutorLinkError("executor_call_failed");
       const parsedKnowledge = knowledge == null ? null : personalKnowledgeGrantSchema.safeParse(knowledge);
       if (parsedKnowledge !== null && (personal === null || !parsedKnowledge.success)) throw new ExecutorLinkError("executor_call_failed");
@@ -1338,6 +1396,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
           ...(artifacts === undefined ? {} : { artifacts: true }),
           ...(skills === undefined ? {} : { skills: true }),
           ...(loop === undefined ? {} : { loop: true }),
+          ...(continuation === undefined ? {} : { continuation }),
           ...(taskConnector === undefined ? {} : { taskConnector: true }),
           personal: personal === null ? null : { policyInput: personal.policyInput, deadlineAt: personal.deadlineAt },
           ...(privateSession === undefined || privateSession === null ? {} : { session: { key: privateSession.key } }),
@@ -1364,7 +1423,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
         const hasMcp = parsedMcp?.success === true;
         // A peer rejecting a locally valid knowledge dispatch has an incompatible
         // contract. Never retry by dropping the grant, or label malformed local fields as a version fault.
-        if ((hasKnowledge || hasMcp || "skillScope" in params || pluginFields !== undefined) && !(pluginFields === undefined ? linkSchemas.dispatchParams : pluginDispatchParamsSchema).safeParse(params).success) throw new ExecutorLinkError("executor_call_failed");
+        if ((hasKnowledge || hasMcp || "skillScope" in params || "continuation" in params || pluginFields !== undefined) && !(pluginFields === undefined ? linkSchemas.dispatchParams : pluginDispatchParamsSchema).safeParse(params).success) throw new ExecutorLinkError("executor_call_failed");
         dispatchSent = true;
         const started = await rpc(session, "run.dispatch", params, linkSchemas.dispatched,
           hasMcp ? "executor_mcp_unsupported" : hasKnowledge ? "executor_knowledge_unsupported" : undefined);
@@ -1418,19 +1477,18 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
       const { session } = ownRun(ref);
       return await rpc(session, "run.await", { runRef: ref }, linkSchemas.final);
     },
-    releaseRun(ref) {
-      const entry = current?.runs.get(ref);
-      entry?.machineAbort.abort();
-      if (entry?.backupGrantId) {
-        try { options.revokePrivateModel?.(entry.backupGrantId); } catch { /* best effort */ }
-        entry.backupGrantId = null;
+    async releaseParkedRun(ref) {
+      const session = liveSession();
+      // Already released on this side (a repeat call): nothing left to do.
+      if (lookup(session, ref) === null) return;
+      try { await rpc(session, EXECUTOR_METHODS.release, { runRef: ref }, linkSchemas.empty); }
+      catch (error) {
+        // run_unknown: the executor no longer has the record, which is what the caller asked for.
+        if (!(error instanceof ExecutorLinkError && error.code === "executor_run_unknown")) throw error;
       }
-      if (entry?.grantId) {
-        try { options.revokePrivateModel?.(entry.grantId); } catch { /* best effort */ }
-        entry.grantId = null;
-      }
-      current?.runs.delete(ref);
+      dropParentRun(ref);
     },
+    releaseRun: dropParentRun,
     failureOf: (ref) => tombstones.get(ref) ?? null,
     stop() {
       const session = current;

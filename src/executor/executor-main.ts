@@ -223,6 +223,13 @@ interface RunRecord extends MachineCapabilityRun, Omit<AgentLoopCapabilityRun, "
   personal: { policyInput: Record<string, unknown>; durationMs: number | null } | null;
   deadlineAt: number | null;
   clientRequestIds: Set<string>;
+  /**
+   * Set by a dispatch that continues a run released at its park: the Runtime run keeps the client request id and
+   * instruction revision it was created with, so identity stamps and lookups use these, not this dispatch's own.
+   */
+  continuation: { clientRequestId: string; instructionRevision: number | null } | null;
+  /** executionVersion whose execution settled parked on a question; null while running, final or never parked. */
+  parkedVersion: number | null;
   runtimeRunId: string | null;
   taskId: string | null;
   hookSeen: PromiseWithResolvers<void>;
@@ -284,7 +291,7 @@ export async function awaitExecutorExecution(
   return settled;
 }
 
-const FORBIDDEN_INPUT = ["workspace","pluginSnapshot", "pluginPreparationId", "pluginResources", "hostProcessPath", "host_process_path", "pluginBinding", "pluginRoot", "workspaceRoot", "repositoryRoot", "repositories", "defaultRepositoryId", "hostGrant", "hostCapabilityBinding", "host_capability_binding", "hostSkillBinding", "host_skill_binding", "forgetEpoch", "sessionGuard", "memory", "chatIsolation", "externalKnowledge", "externalMcp", "mcpServers", "knowledgeInstallationId", "extraSkillScope", "answerLane"] as const;
+const FORBIDDEN_INPUT = ["workspace","pluginSnapshot", "pluginPreparationId", "pluginResources", "hostProcessPath", "host_process_path", "pluginBinding", "pluginRoot", "workspaceRoot", "repositoryRoot", "repositories", "defaultRepositoryId", "hostGrant", "hostCapabilityBinding", "host_capability_binding", "hostSkillBinding", "host_skill_binding", "forgetEpoch", "sessionGuard", "memory", "chatIsolation", "externalKnowledge", "externalMcp", "mcpServers", "knowledgeInstallationId", "extraSkillScope", "answerLane", "requireQuestionContinuation"] as const;
 // extraSkillScope is re-added only from the authenticated dispatch record (record.skillScope, fetched into skill-cache); never from input.
 const MAX_RESULT_TEXT = 1_048_576;
 const LEGACY_MAX_RESULT_TEXT = 400_000;
@@ -613,30 +620,34 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         input.externalMcp = record.mcp;
         appendInstruction(input as unknown as InstructionCarrier, "mcp_mount", mcpMountInstruction(record.mcp));
       }
+      // A continuation is stamped with the identity the Runtime run was created with, not this dispatch's own.
+      const stampClientId = record.continuation?.clientRequestId ?? `voxloom:${input.correlationId}`;
+      const stampRevision = record.continuation?.instructionRevision ?? (typeof input.instructionRevision === "number" ? input.instructionRevision : 0);
+      if (record.continuation !== null) { input.allowQuestionReply = true; input.requireQuestionContinuation = true; }
       record.machineBinding ??= machineBindingForDispatch({
-        enabled: record.machinesEnabled, personal: record.personal, clientRequestId: `voxloom:${input.correlationId}`,
-        instructionRevision: typeof input.instructionRevision === "number" ? input.instructionRevision : 0,
+        enabled: record.machinesEnabled, personal: record.personal, clientRequestId: stampClientId,
+        instructionRevision: stampRevision,
       });
       record.selfBinding ??= selfBindingForDispatch({
-        enabled: record.selfEnabled, personal: record.personal, clientRequestId: `voxloom:${input.correlationId}`,
-        instructionRevision: typeof input.instructionRevision === "number" ? input.instructionRevision : 0,
+        enabled: record.selfEnabled, personal: record.personal, clientRequestId: stampClientId,
+        instructionRevision: stampRevision,
       });
       record.adminBinding ??= adminBindingForDispatch({
-        enabled: record.adminEnabled, operator: record.adminOperatorEnabled, personal: record.personal, clientRequestId: `voxloom:${input.correlationId}`,
-        instructionRevision: typeof input.instructionRevision === "number" ? input.instructionRevision : 0,
+        enabled: record.adminEnabled, operator: record.adminOperatorEnabled, personal: record.personal, clientRequestId: stampClientId,
+        instructionRevision: stampRevision,
       });
       record.agentsBinding ??= agentCallBindingForDispatch({
-        enabled: record.agentsEnabled, personal: record.personal, clientRequestId: `voxloom:${input.correlationId}`,
-        instructionRevision: typeof input.instructionRevision === "number" ? input.instructionRevision : 0,
+        enabled: record.agentsEnabled, personal: record.personal, clientRequestId: stampClientId,
+        instructionRevision: stampRevision,
       });
       record.artifactsBinding ??= agentArtifactBindingForDispatch({
-        enabled: record.artifactsEnabled, personal: record.personal, clientRequestId: `voxloom:${input.correlationId}`,
-        instructionRevision: typeof input.instructionRevision === "number" ? input.instructionRevision : 0,
+        enabled: record.artifactsEnabled, personal: record.personal, clientRequestId: stampClientId,
+        instructionRevision: stampRevision,
       });
-      record.loopBinding ??= agentLoopBindingForDispatch({ enabled: record.loopEnabled, personal: record.personal, clientRequestId: `voxloom:${input.correlationId}`, instructionRevision: typeof input.instructionRevision === "number" ? input.instructionRevision : 0 });
-      record.taskConnectorBinding ??= taskConnectorBindingForDispatch({ enabled: record.taskConnectorEnabled, personal: record.personal, clientRequestId: `voxloom:${input.correlationId}`, instructionRevision: typeof input.instructionRevision === "number" ? input.instructionRevision : 0 });
+      record.loopBinding ??= agentLoopBindingForDispatch({ enabled: record.loopEnabled, personal: record.personal, clientRequestId: stampClientId, instructionRevision: stampRevision });
+      record.taskConnectorBinding ??= taskConnectorBindingForDispatch({ enabled: record.taskConnectorEnabled, personal: record.personal, clientRequestId: stampClientId, instructionRevision: stampRevision });
       // The skill-management identity is the run's own Agent; set here after the raw input was stripped, never accepted from it.
-      const skillBinding = hostSkillBindingForDispatch({ enabled: record.skillsEnabled, personal: record.personal, agentId: input.agentId, instructionRevision: input.instructionRevision });
+      const skillBinding = hostSkillBindingForDispatch({ enabled: record.skillsEnabled, personal: record.personal, agentId: input.agentId, instructionRevision: record.continuation?.instructionRevision ?? input.instructionRevision });
       if (skillBinding !== null) input.hostSkillBinding = skillBinding;
       // Both providers share one subject, so their grants merge into the single binding the Runtime accepts.
       const bindings = [record.machineBinding, record.selfBinding, record.adminBinding, record.agentsBinding, record.artifactsBinding, record.loopBinding, record.taskConnectorBinding].filter(binding => binding !== null);
@@ -720,8 +731,13 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         const clientRequestId = `voxloom:${input.correlationId}`;
         const existing = byClient.get(clientRequestId);
         if (existing !== undefined && existing !== record) throw new Error("run_failed");
+        const baseId = record.continuation?.clientRequestId;
+        const baseHolder = baseId === undefined ? undefined : byClient.get(baseId);
+        if (baseHolder !== undefined && baseHolder !== record) throw new Error("run_failed");
         record.clientRequestIds.add(clientRequestId);
         byClient.set(clientRequestId, record);
+        if (baseId !== undefined) { record.clientRequestIds.add(baseId); byClient.set(baseId, record); }
+        record.parkedVersion = null;
         record.hookSeen = Promise.withResolvers<void>();
         record.final = false;
         const stampedRound = raw.runRound;
@@ -794,6 +810,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
           await record.tracer.flush();
           record.final = waiting === null && !result.status.startsWith("waiting_");
           if (record.final) await releaseScoped(runtime, record);
+          else if (result.waitingForInput === true && result.waitingStatus === "waiting_user" && record.executionVersion === version) record.parkedVersion = version;
           return { ok: true as const, result, legacyParent: events.legacyParent,
             ...(events.deliveryLoss === undefined ? {} : { eventDelivery: events.deliveryLoss }) };
         }, async (error) => {
@@ -849,6 +866,9 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       (timer as { unref?: () => void }).unref?.();
     };
 
+    // Link loss cancels every Runtime run this process still knows. A run parked on a question is expected to have been
+    // released (run.release) by the parent when it parked, so none is left here; a parked record that still exists
+    // (an old parent, or release not yet confirmed) is cancelled like any other.
     const cancelAll = async (): Promise<void> => {
       for (const record of runs.values()) {
         record.cancelled = true;
@@ -962,6 +982,10 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
             await tracer.flush();
             throw new Error("run_failed");
           }
+          // A continuation takes the base client request id the Runtime run was created with; two live records never share it.
+          const continuation = p.continuation === undefined ? null
+            : { clientRequestId: `voxloom:${p.continuation.baseCorrelationId}`, instructionRevision: p.continuation.instructionRevision ?? null };
+          if (continuation !== null && byClient.has(continuation.clientRequestId)) throw new Error("run_failed");
           let pluginResources:PreparedPluginRunResources|null=null;
           let pluginSnapshot:PluginRunSnapshot|null=null;
           if("pluginPreparationId" in p) {
@@ -979,13 +1003,14 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
             pluginSnapshot,pluginResources,pluginBin:null,pluginIdentity:null,pluginResourceDigest:null,
             runRef: p.runRef, kind: p.personal === null ? "general" : "personal",
             personal: p.personal === null ? null : { policyInput: p.personal.policyInput, durationMs: p.personal.deadlineAt === null ? null : Math.max(1, p.personal.deadlineAt - now) },
-            deadlineAt: p.personal?.deadlineAt ?? null, clientRequestIds: new Set(), runtimeRunId: null, taskId: null,
+            deadlineAt: p.personal?.deadlineAt ?? null, clientRequestIds: new Set(), continuation: null, parkedVersion: null, runtimeRunId: null, taskId: null,
             hookSeen: Promise.withResolvers<void>(), current: null, executionVersion:0, currentVersion:0, policy: null,
             privateModel: p.privateModel ?? null, backupPrivateModel: p.backupPrivateModel ?? null, sessionKey, workspace: p.workspace ?? null, knowledge, mcp, skillScope: p.personal === null ? null : p.skillScope ?? null, skillRoots: null, final: false, tracer,
             nativeCliGuidance: typeof p.nativeCliGuidance === "string" ? p.nativeCliGuidance : null,
             machinesEnabled: p.machines === true && p.personal !== null, machineBinding: null, cancelled: false,
             selfEnabled: p.self === true && p.personal !== null, selfBinding: null, adminEnabled: p.admin === true && p.personal !== null, adminOperatorEnabled: p.admin === true && p.adminOperator === true && p.personal !== null, adminBinding: null, agentsEnabled: p.agents === true && p.personal !== null, agentsBinding: null, artifactsEnabled: p.artifacts === true && p.personal !== null, artifactsBinding: null, workspaceDir: null, workspaceWrite: false, workspaceActive: false, skillsEnabled: p.skills === true && p.personal !== null, loopEnabled: p.loop === true && p.personal !== null, loopBinding: null, taskConnectorEnabled: p.taskConnector === true && p.personal !== null, taskConnectorBinding: null,
           };
+          record.continuation = continuation;
           if(pluginSnapshot!==null) {
             record.pluginBin=materializePluginCliBin({executorRoot:paths.root,socketPath:nativeCli!.socketPath,bun:process.execPath,runRef:p.runRef,bindings:pluginSnapshot.flatMap(e=>e.commandBindings)});
             preparations.delete((p as {pluginPreparationId:string}).pluginPreparationId);
@@ -1020,6 +1045,29 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
             }
             throw error;
           }
+        },
+      });
+      created.register(EXECUTOR_METHODS.parkSupport, {
+        params: linkSchemas.empty, result: linkSchemas.parkSupport, codes: [], handler: () => ({ supported: true as const }),
+      });
+      created.register(EXECUTOR_METHODS.release, {
+        params: linkSchemas.runRefParams, result: linkSchemas.empty, codes,
+        async handler(p) {
+          const record = find(p.runRef); // run_unknown: nothing to release
+          // Settled parked = the current execution ended waiting for the owner (parkedVersion, set when it settled),
+          // it is still the latest execution, and the run was neither cancelled nor finished.
+          const parked = (): boolean => record.current !== null && record.parkedVersion !== null &&
+            record.parkedVersion === record.executionVersion && record.currentVersion === record.executionVersion &&
+            !record.final && !record.cancelled;
+          if (!parked()) throw new Error("run_not_parked");
+          // The settled promise resolves after the execution's own cleanup (workspace lease), so quiescence is certain.
+          await record.current;
+          if (!parked() || record.workspaceActive || runs.get(p.runRef) !== record) throw new Error("run_not_parked");
+          record.tracer.note("executor.run.released", "执行服务释放了已挂起的运行记录（Runtime 运行保持等待）");
+          await record.tracer.flush();
+          // Never touches the Runtime run: no cancel, no scope release; only this process's bookkeeping goes.
+          prune(record);
+          return {};
         },
       });
       created.register(EXECUTOR_METHODS.resume, {

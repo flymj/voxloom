@@ -323,6 +323,13 @@ export interface GenericRunInput {
   // Only a fresh human conversation message may settle a durable question.
   allowQuestionReply?: boolean;
   /**
+   * A continuation of a parked run: the call must settle an existing durable
+   * question on the existing session. When it would instead create or rotate a
+   * session or submit a new run, it throws `question_continuation_not_found`
+   * before any such side effect. Implies allowQuestionReply.
+   */
+  requireQuestionContinuation?: boolean;
+  /**
    * Group memory L4 (plan 2.10.2): the forget epoch the input was assembled
    * under and a reader of the current epoch. Foreground sessions are selected,
    * frozen and submitted only while both agree; otherwise the run throws
@@ -626,6 +633,10 @@ export class RuntimeHostError extends Error {
     super(message);
     this.name = "RuntimeHostError";
   }
+}
+
+function questionContinuationNotFound(why: string): RuntimeHostError {
+  return new RuntimeHostError("question_continuation_not_found", `The parked run cannot be continued: ${why}`, false);
 }
 
 function runtimeContractError(message: string): RuntimeHostError {
@@ -1459,6 +1470,7 @@ export class RuntimeHost implements CodingRuntimePort {
   ): Promise<RuntimeRunResult> {
     if (this.#closed) throw new Error("VoxLoom RuntimeHost is closed");
     if (this.#localExecutionDisabled && input.requestedCapabilities.includes("write")) this.#refuseLocalExecution();
+    if (input.requireQuestionContinuation === true && input.allowQuestionReply !== true) input = { ...input, allowQuestionReply: true };
     if (input.chatIsolation === true || input.answerLane !== undefined) return await this.#runIsolatedChat(input, options);
     input = this.#continueConsumedQaBackup(input);
     const registry = this.#sessionStore instanceof Registry ? this.#sessionStore : null;
@@ -2533,6 +2545,7 @@ export class RuntimeHost implements CodingRuntimePort {
             createdForgetEpoch: existing.createdForgetEpoch ?? null, trackingMode: existing.trackingMode ?? "legacy" }) ?? { reusable: true, reason: "" };
         if (guard.reusable && "observedChange" in guard && guard.observedChange !== undefined) memoryChange = guard.observedChange;
         if (!guard.reusable) {
+          if (input.requireQuestionContinuation === true) throw questionContinuationNotFound("the session is no longer reusable");
           replaceReason = guard.reason === "" ? "session_guard" : guard.reason;
           this.#sessionStore.invalidateRuntimeSession?.(input.sessionScopeId, Date.now());
           existing = this.#sessionStore.getRuntimeSession(input.sessionScopeId);
@@ -2592,6 +2605,10 @@ export class RuntimeHost implements CodingRuntimePort {
       }
     }
 
+    // Past this point the session would be created or rotated.
+    if (input.requireQuestionContinuation === true) {
+      throw questionContinuationNotFound(existing === null ? "the session does not exist" : "the session would be rotated");
+    }
     const registered = await this.#dispatchResult(
       "runtime.coding.register_repository",
       { path: runtimeRoot },
@@ -2758,6 +2775,9 @@ export class RuntimeHost implements CodingRuntimePort {
       return { runtimeRunId, assertScope, questionContinuation: true };
     }
 
+    if (input.requireQuestionContinuation === true) {
+      throw questionContinuationNotFound("no pending question takes this reply");
+    }
     // Lookup missed and no question takes the reply: this is a submission.
     input = prepare?.() ?? withMemorySections(input, []);
     await this.#assertThinkingEffortSupported(input.modelId, input.thinkingEffort);
