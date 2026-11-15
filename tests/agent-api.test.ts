@@ -61,7 +61,9 @@ test("creating a run returns the MCP task view; replay is idempotent and a diffe
   expect(first.body.run).toMatchObject({ input: "MARK-OK", agent: { ownerAccountId: f.agent.ownerAccountId, agentId: f.agent.agentId } });
   const viaMcp = await f.call(f.token, "get_task", { taskId: id });
   // The Agent API view is the MCP view plus `conversation` (null without one).
-  expect(Object.keys(first.body.run).sort()).toEqual([...Object.keys(viaMcp.payload), "conversation"].sort());
+  // `outcomeKind` appears once the run is final or waiting, so the two reads may differ by exactly that optional key.
+  const withoutOutcome = (keys: string[]) => keys.filter(key => key !== "outcomeKind").sort();
+  expect(withoutOutcome(Object.keys(first.body.run))).toEqual(withoutOutcome([...Object.keys(viaMcp.payload), "conversation"]));
   expect(first.body.run.conversation).toBeNull();
   expect((await f.api(f.token, "GET", `/runs/${id}`)).body.run.taskId).toBe(id);
   const replay = await f.run("MARK-OK", {}, key);
@@ -349,4 +351,29 @@ test("the core's conversation refusals map onto the closed code set", async () =
   const { toAgentApiError } = await import("../src/agents/api/http.ts");
   expect(toAgentApiError(new PersonalControlError("conversation_busy"))).toMatchObject({ code: "conversation_busy", status: 409 });
   expect(toAgentApiError(new PersonalControlError("conversation_agent_mismatch"))).toMatchObject({ code: "invalid_request", status: 400 });
+});
+
+// The fixture's in-process runtime admits one finished run per setup (a second independent run fails on a clean checkout too),
+// so each outcome gets its own setup.
+test("outcomeKind: notify for a finished answer, on the Agent API and on the MCP view alike", async () => {
+  const f = await setup();
+  const done = await f.run("MARK-OK");
+  const finished = await f.finish(done.body.run.taskId);
+  expect(finished).toMatchObject({ status: "completed", outcomeKind: "notify", result: { text: "Done." } });
+  expect((await f.call(f.token, "get_task", { taskId: done.body.run.taskId })).payload.outcomeKind).toBe("notify");
+});
+
+test("outcomeKind: a task a person asked for is never silent, so a literal NO_REPLY answer is delivered unchanged", async () => {
+  const f = await setup();
+  const quiet = await f.run("NOREPLY-MARK");
+  expect(await f.finish(quiet.body.run.taskId)).toMatchObject({ status: "completed", outcomeKind: "notify", result: { text: "NO_REPLY" } });
+});
+
+test("outcomeKind: absent while running, failed once cancelled", async () => {
+  const f = await setup();
+  const held = await f.run("HOLD");
+  const id = held.body.run.taskId as string;
+  expect((await f.api(f.token, "GET", `/runs/${id}`)).body.run.outcomeKind).toBeUndefined();
+  await f.api(f.token, "POST", `/runs/${id}/cancel`, {});
+  expect(await f.finish(id)).toMatchObject({ status: "cancelled", outcomeKind: "failed" });
 });

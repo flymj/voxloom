@@ -600,6 +600,7 @@ export function taskPayload(view: PersonalTaskView): Record<string, unknown> {
     ...(view.files?.length ? { files: view.files.map(file => ({ name: file.filename, mediaType: file.mime, sizeBytes: file.sizeBytes })) } : {}),
     approvals: view.approvals, selfApprovals: view.selfApprovals ?? [], mcpApprovals: view.mcpApprovals ?? [],
     attentionSource: view.attentionSource ?? null, collaboration: view.collaboration ?? null,
+    ...(view.outcomeKind === undefined ? {} : { outcomeKind: view.outcomeKind }),
     cancellationRequested: view.request.revokedAt !== null && !["completed", "failed", "cancelled"].includes(view.status),
     ...(typeof (view as unknown as { guestReceipt?: unknown }).guestReceipt === "string"
       ? { receipt: (view as unknown as { guestReceipt: string }).guestReceipt } : {}),

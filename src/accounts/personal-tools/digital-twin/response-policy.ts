@@ -1,3 +1,5 @@
-/** Only the entire final answer can suppress delivery; mentions in prose are ordinary replies. */
-export const TWIN_NO_REPLY = "NO_REPLY";
-export function isTwinSilentResult(text: string): boolean { return text.trim() === TWIN_NO_REPLY; }
+import { NO_REPLY, isSilentResult } from "../run-outcome-kind.ts";
+
+/** Only the entire final answer can suppress delivery; mentions in prose are ordinary replies. The rule lives in the core's outcome vocabulary. */
+export const TWIN_NO_REPLY = NO_REPLY;
+export const isTwinSilentResult = isSilentResult;

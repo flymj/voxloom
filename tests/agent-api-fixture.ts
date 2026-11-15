@@ -91,7 +91,7 @@ export async function fixture() {
         return;
       }
       // STREAM scripts several deltas so a client can be seen assembling the answer.
-      for (const delta of text.includes("STREAM") ? ["Hel", "lo ", "wor", "ld."] : ["Done."]) yield { kind: "model.content.delta", payload: { delta } };
+      for (const delta of text.includes("STREAM") ? ["Hel", "lo ", "wor", "ld."] : text.includes("NOREPLY-MARK") ? ["NO_REPLY"] : ["Done."]) yield { kind: "model.content.delta", payload: { delta } };
       yield { kind: "model.stop", payload: { reason: "stop" } };
     },
   };

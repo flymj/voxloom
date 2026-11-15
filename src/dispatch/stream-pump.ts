@@ -1,4 +1,5 @@
 import type { scheduleStreamFence } from "../accounts/personal-tools/schedule-conversation.ts";
+import { isSilentResult } from "../accounts/personal-tools/run-outcome-kind.ts";
 import type { ReplyWindow } from "./personal-reply-reaction.ts";
 import { cardPage, cardStartSeq } from "../accounts/personal-tools/run-events/card-segment.ts";
 import { failureText } from "../accounts/personal-tools/channel-messages.ts";
@@ -293,6 +294,12 @@ export class StreamDeliveryPump {
   #tickStream(streamId: string, now: number): void {
     const record = this.#ledger.streamRecord(streamId);
     if (record === null || record.mode !== "streaming") return;
+    // A scheduled run is proactive: no card exists until the run ends or needs a person, so a silent end leaves nothing behind.
+    if (this.#scheduleFence?.matches(record) && record.createState !== "created" && !this.#created.has(streamId)) {
+      const hold = this.#scheduleHold(record);
+      if (hold === "wait") return;
+      if (hold === "silent") { this.#endSilently(record); return; }
+    }
     if (this.#scheduleFence?.matches(record) && !this.#scheduleFence.allowed(record)) return;
     // The card that promised a tail is delivered: its chunks live in the ledger, so a restart or a failed send resumes here.
     if (record.terminalVersion !== null && record.ackedVersion >= record.terminalVersion && record.fallbackState === "none" && !this.#tailSettled.has(streamId)) void this.#sendAnswerMessages(streamId);
@@ -454,6 +461,27 @@ export class StreamDeliveryPump {
         error: !preview && claim.terminal && this.#terminalError(record),
       })), "updated", hasReply, record, card?.publicReply, card?.tail);
     }
+  }
+
+  /** `wait`: the run is still working quietly; `silent`: it ended with the no-reply sentinel; `send`: show it (question, approval, any other end). */
+  #scheduleHold(record: StreamRecordView): "wait" | "silent" | "send" {
+    const events = this.#cardPage(record).events;
+    const terminal = events.findLast(e => e.event.kind === "terminal")?.event;
+    if (terminal === undefined) return events.some(e => e.event.kind === "question" || (e.event.kind === "status" && e.event.code.startsWith("waiting_"))) ? "send" : "wait";
+    if (terminal.kind !== "terminal" || terminal.code !== "completed" || terminal.resultOutputId === undefined || events.some(e => e.event.kind === "question")) return "send";
+    let body: string | null = null;
+    try { body = this.#log.finalBody(record.intakeId); } catch { body = null; }
+    return body !== null && isSilentResult(body) ? "silent" : "send";
+  }
+
+  /** Records `silent` through the fence, then closes the stream without sending. A rejected binding leaves the usual fence outcome. */
+  #endSilently(record: StreamRecordView): void {
+    if (record.terminalVersion === null || this.#scheduleFence?.silent(record) !== true) return;
+    const claim = this.#ledger.claimStreamSend(OWNER, record.streamId);
+    if (claim === null) return;
+    this.#ledger.settleStreamSend(OWNER, record.streamId, claim.version, { status: "created" });
+    if (claim.terminal) this.#markTerminal(record.streamId, claim.version);
+    this.#trace({ kind: "channel.schedule_silent", title: "定时任务无需通知，未发送消息", detail: { stream_id: record.streamId }, level: "info" });
   }
 
   #scheduledSend<T>(record: StreamRecordView, key: string, terminal: boolean, send: () => Promise<T>): Promise<T> {

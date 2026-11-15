@@ -31,7 +31,8 @@ export const scheduleDestinationSchema = z.discriminatedUnion("kind", [
 });
 export type ScheduleDestination = z.infer<typeof scheduleDestinationSchema>;
 export type ConversationDestination = Extract<ScheduleDestination, { kind: "conversation" }>;
-export type ScheduleDeliveryOutcome = "pending" | "delivered" | `fallback:${string}`;
+/** `silent`: the run ended with nothing worth the person's attention, so nothing was sent (design 2026-11-15, decision 6). */
+export type ScheduleDeliveryOutcome = "pending" | "delivered" | "silent" | `fallback:${string}`;
 /** Public projections disclose only the conversation kind and last four characters, never addressing identities. */
 export const scheduleDestinationViewSchema = z.discriminatedUnion("kind", [z.object({ kind: z.literal("task_page") }).strict(),
   z.object({ kind: z.literal("conversation"), provider: z.literal("dingtalk"), conversationKind: z.enum(["direct", "group"]), deliveryTarget: z.literal("initiator").optional(), conversationId: z.string().regex(/^…[\s\S]{1,8}$/u).max(9), consentAt: z.number().int().nonnegative() }).strict()]);
@@ -289,6 +290,22 @@ export class PersonalScheduleStore {
   recordDelivery(scheduleId: string, scheduledFor: number, outcome: Exclude<ScheduleDeliveryOutcome, "pending">): boolean {
     return this.#db.query("UPDATE personal_schedule_runs SET delivery_outcome=?,reason=CASE WHEN ? LIKE 'fallback:%' THEN substr(?,10) ELSE reason END,send_key=NULL WHERE schedule_id=? AND scheduled_for=? AND delivery_outcome='pending'")
       .run(outcome, outcome, outcome, scheduleId, scheduledFor).changes === 1;
+  }
+  /**
+   * A task-page occurrence is recorded `delivered` when admitted, because its result is simply on the task page; a silent end
+   * replaces that. A conversation occurrence can only become silent while still pending (nothing was sent).
+   */
+  recordSilent(scheduleId: string, scheduledFor: number): boolean {
+    return this.#db.query(`UPDATE personal_schedule_runs SET delivery_outcome='silent',send_key=NULL WHERE schedule_id=? AND scheduled_for=? AND send_key IS NULL
+      AND (delivery_outcome='pending' OR (delivery_outcome='delivered' AND (destination_json IS NULL OR json_extract(destination_json,'$.kind')='task_page')))`).run(scheduleId, scheduledFor).changes === 1;
+  }
+  /** The newest occurrences of a schedule before `scheduledFor` whose result was delivered, newest first. */
+  deliveredBefore(scheduleId: string, scheduledFor: number, limit: number): Array<{ scheduledFor: number; requestId: string | null; destination: ScheduleDestination; executionSource: ScheduleExecutionSource | null }> {
+    return this.#db.query<{ scheduled_for: number; request_id: string | null; destination_json: string | null; execution_source_json: string | null }, [string, number, number]>(
+      "SELECT scheduled_for,request_id,destination_json,execution_source_json FROM personal_schedule_runs WHERE schedule_id=? AND scheduled_for<? AND delivery_outcome='delivered' AND request_id IS NOT NULL ORDER BY scheduled_for DESC LIMIT ?")
+      .all(scheduleId, scheduledFor, Math.max(1, Math.min(20, Math.trunc(limit)))).map(row => ({ scheduledFor: row.scheduled_for, requestId: row.request_id,
+        destination: row.destination_json === null ? { kind: "task_page" as const } : checkedDestination(JSON.parse(row.destination_json)),
+        executionSource: row.execution_source_json === null ? null : scheduleExecutionSourceSchema.parse(JSON.parse(row.execution_source_json)) }));
   }
   deliveryNeedsTrace(scheduleId: string, scheduledFor: number): boolean {
     return this.#db.query<{ delivery_traced: number }, [string, number]>("SELECT delivery_traced FROM personal_schedule_runs WHERE schedule_id=? AND scheduled_for=? AND delivery_outcome!='pending'").get(scheduleId, scheduledFor)?.delivery_traced === 0;

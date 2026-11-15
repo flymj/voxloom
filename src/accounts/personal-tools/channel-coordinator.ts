@@ -1,6 +1,7 @@
 import { loopView } from "../../loops/execution-port.ts";
 import type { LoopRecord } from "../../loops/store.ts";
 import { loopConversationKey, queueChannelSteering } from "../../loops/channel-steering.ts";
+import { isSilentResult } from "./run-outcome-kind.ts";
 import { ConversationFollowupStore, conversationLaneKey, type ConversationFollowupRow, type RetainedFollowupIntent } from "./conversation-followups.ts";
 import type { ConversationFollowup, FollowupReceipt, FollowupRoute } from "../../runtime/conversation-followups.ts";
 import { collectPublicConversation } from "./channel-public-context.ts";
@@ -1640,7 +1641,10 @@ export class ChannelTaskCoordinator {
     if (loop && TERMINAL.has(outcome.status) && loop.requestId === w.requestId && ["running", "pausing", "stopping"].includes(loop.status)) return false;
     // A clean cycle that entered durable waiting is not a completed conversation task.
     if (loop && TERMINAL.has(outcome.status) && !["completed", "stopped"].includes(loop.status)) {
-      if (w.mode === "streaming" && w.intake.provider === "dingtalk") {
+      // A cycle that found nothing to report ends silently: the loop's own state is already settled, and nothing is posted or updated.
+      const quiet = loop.status === "waiting" && outcome.status === "completed" && outcome.resultText !== null && isSilentResult(outcome.resultText);
+      if (quiet) this.#step(w.userId, w.requestId, "channel.loop_cycle_silent", "本轮检查无需通知，未发送消息", { loop_id: loop.loopId });
+      if (!quiet && w.mode === "streaming" && w.intake.provider === "dingtalk") {
         const record = this.#p.ledger.streamRecord(w.streamId);
         if (record && record.terminalVersion === null) this.#p.ledger.publishLoopStreamState(w.streamId,{loopId:loop.loopId,status:loop.status,summary:loop.summary,nextWakeAt:loop.nextWakeAt});
       }

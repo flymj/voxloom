@@ -1364,6 +1364,49 @@ describe("bind lifecycle (stub link)", () => {
     expect(f.state.dispatches[5]!.workspace).toEqual(f.state.dispatches[4]!.workspace);
   });
 
+  test("a recurring schedule run is told it may end silent and what was last delivered; a requested task is not", async () => {
+    const f = stubFixture();
+    const instructionsOf = (index: number) => ((f.state.dispatches[index] as unknown as { input: { instructions: string[] } }).input.instructions).join("\n---\n");
+    const creator = await f.service.createTask(A, f.input());
+    await until(() => f.state.dispatches.length === 1);
+    expect(instructionsOf(0)).not.toContain("NO_REPLY");
+    const schedule = f.service.schedules().create({ userId: A, ownerAccountId: A, agentId: f.input().agent.agentId, message: "monitor", schedule: { kind: "interval", everySeconds: 900 }, destination: { kind: "task_page" }, createdFromRequestId: creator.request.requestId, now: 1_000 });
+    const occur = async (at: number, expected: number) => {
+      f.service.schedules().materializeDue(at);
+      const view = await f.service.admitScheduledTask(A, { scheduleId: schedule.scheduleId, scheduledFor: at, agent: f.input().agent, input: "monitor" });
+      await until(() => f.state.dispatches.length === expected);
+      // The schedule host records the created task after admission; later occurrences read earlier ones through it.
+      f.service.schedules().resolveRun(schedule.scheduleId, at, "created", { requestId: view.request.requestId }, at);
+      return view.request.requestId;
+    };
+    const finish = async (id: string, text: string) => {
+      f.state.await.resolve({ status: "completed", resultText: text });
+      await until(async () => (await f.service.task(A, id)).status === "completed");
+      // The stub link refuses further awaits once a run was released; a fresh run needs a fresh slate.
+      f.state.released = 0;
+      f.state.await = Promise.withResolvers();
+    };
+    const outcome = (at: number) => f.service.schedules().occurrence(schedule.scheduleId, at)?.deliveryOutcome;
+    const first = await occur(schedule.nextRunAt!, 2);
+    expect(instructionsOf(1)).toContain("NO_REPLY");
+    expect(instructionsOf(1)).not.toContain("上次已告知");
+    await finish(first, "构建失败 3 个");
+    expect((await f.service.task(A, first)).outcomeKind).toBe("notify");
+    expect(outcome(schedule.nextRunAt!)).toBe("delivered");
+
+    const secondAt = schedule.nextRunAt! + 900_000;
+    const second = await occur(secondAt, 3);
+    expect(instructionsOf(2)).toContain("上次已告知");
+    expect(instructionsOf(2)).toContain("构建失败 3 个");
+    await finish(second, "NO_REPLY");
+    expect((await f.service.task(A, second)).outcomeKind).toBe("silent");
+    expect(outcome(secondAt)).toBe("silent");
+
+    await occur(secondAt + 900_000, 4);
+    expect(instructionsOf(3)).toContain("构建失败 3 个");
+    expect(instructionsOf(3)).not.toContain("NO_REPLY\n</previously_delivered>");
+  });
+
   test("channelTaskOutcome.usedPersonalData is false until an operation is released, then true", async () => {
     const f = stubFixture();
     const view = await f.service.admitChannelTask(A, channelInput(f));

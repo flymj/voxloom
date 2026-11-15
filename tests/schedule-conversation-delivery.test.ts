@@ -1,7 +1,7 @@
 import { DingTalkAdapter } from "../src/channels/dingtalk/adapter.ts";
 import type { DingTalkOpenApiPort } from "../src/channels/dingtalk/openapi.ts";
 import type { StreamSendPort } from "../src/dispatch/stream-pump.ts";
-import { afterEach, expect, test } from 'bun:test';
+import { afterEach, describe, expect, test } from 'bun:test';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -35,7 +35,7 @@ function fixture(kind: 'direct' | 'group' = 'direct') {
   const installation = { installationId: 'installation', provider: 'dingtalk', connectionId: 'connection', conversationId: 'conversation-1234', agentId: 'agent', enabled: true, state: 'active', bindingEpoch: 1, groupShareMode: 'account', shareSourceAccountId: A } as ConversationInstallation;
   const connection = { connectionId: 'connection', provider: 'dingtalk', clientId: 'app', robotCode: 'fake-robot', enabled: true } as ChannelConnection;
   const installations = new Map([[installation.installationId, installation]]);
-  const state = { userEnabled: true, bound: true, tainted: false, status: 'completed', reject: false, gate: null as Promise<void> | null };
+  const state = { userEnabled: true, bound: true, tainted: false, status: 'completed', resultText: 'digest result', question: null as string | null, reject: false, gate: null as Promise<void> | null };
   const traces: unknown[] = [], admissions: { source: PersonalRequestSource; installation?: unknown; scheduleOrigin?: unknown }[] = [];
   const facts = { isUserEnabled: () => state.userEnabled, installation: (_host: string, id: string) => installations.get(id) ?? null, connection: () => connection, resolveSender: (sender: { subjectId: string }) => state.bound ? { userId: sender.subjectId === 'staff-a' ? A : B } : null,
     trace: (userId: string, requestId: string, outcome: unknown) => { traces.push({ userId, requestId, outcome }); } };
@@ -74,7 +74,7 @@ function fixture(kind: 'direct' | 'group' = 'direct') {
       sinks.set(requestId, new ParentEventSink({ log, taskId: requestId, userId: A, isTerminal: () => false }));
       return { request: { requestId } };
     },
-    channelTaskOutcome: async () => ({ status: state.status, resultText: 'digest result', usedPersonalData: state.tainted }),
+    channelTaskOutcome: async () => ({ status: state.status, resultText: state.status === 'completed' ? state.resultText : null, question: state.question, usedPersonalData: state.tainted }),
     recordChannelStep: () => {}, replyChannelTask: async () => { throw new Error('unexpected reply'); }, cancelTask: async () => {},
     channelSessionPartition: () => kind === 'group' ? 'a'.repeat(64) : null,
   };
@@ -467,4 +467,51 @@ test.each(["withdraw", "replace", "epoch"] as const)("private scheduled delivery
   expect(await f.occur(schedule)).toBeNull();
   expect(f.admissions).toEqual([]);
   expect(f.outcome(schedule)?.reason).toBe("binding_invalid:execution_source:execution_binding_changed");
+});
+
+describe('typed outcomes: a scheduled run that has nothing to report ends silent', () => {
+  test('NO_REPLY sends no card, no message, records silent once and traces it; a restart sends nothing either', async () => {
+    const f = fixture(), s = await f.create(); f.state.resultText = 'NO_REPLY'; await f.occur(s);
+    const p = f.pump(); await f.send(); await f.send();
+    expect(f.starts).toEqual([]); expect(f.updates).toEqual([]); expect(f.plain).toEqual([]);
+    expect(f.outcome(s)?.deliveryOutcome).toBe('silent');
+    expect(f.traces.filter(t => (t as { outcome: unknown }).outcome === 'silent')).toHaveLength(1);
+    p.stop(); f.pump(); await f.send();
+    expect(f.starts).toEqual([]); expect(f.outcome(s)?.deliveryOutcome).toBe('silent');
+  });
+  test('the sentinel inside a longer answer is an ordinary answer', async () => {
+    const f = fixture(), s = await f.create(); f.state.resultText = 'NO_REPLY 以外还有变化'; await f.occur(s);
+    f.pump(); await f.send(); await f.send();
+    expect(f.starts).toHaveLength(1); expect(f.outcome(s)?.deliveryOutcome).toBe('delivered');
+  });
+  test('a normal answer creates no card while the run works, then exactly one final card', async () => {
+    const f = fixture(), s = await f.create(); f.state.status = 'running'; await f.occur(s);
+    f.pump(); await f.send(); await f.send();
+    expect(f.starts).toEqual([]); expect(f.updates).toEqual([]); expect(f.outcome(s)?.deliveryOutcome).toBeUndefined();
+    f.state.status = 'completed'; await f.c.tick(); await f.send(); await f.send();
+    expect(f.starts).toHaveLength(1); expect(f.starts[0]?.content ?? '').not.toContain('NO_REPLY');
+    expect(f.updates).toHaveLength(1); expect(f.updates[0]?.final).toBe(true); expect(f.updates[0]?.content).toContain('digest result');
+    expect(f.outcome(s)?.deliveryOutcome).toBe('delivered');
+  });
+  test.each(['failed', 'cancelled'] as const)('a %s occurrence is delivered as before, even when its text is the sentinel', async status => {
+    const f = fixture(), s = await f.create(); f.state.resultText = 'NO_REPLY'; f.state.status = status; await f.occur(s);
+    f.pump(); await f.send(); await f.send();
+    expect(f.starts).toHaveLength(1); expect(f.updates.at(-1)?.final).toBe(true);
+    expect(f.outcome(s)?.deliveryOutcome).toBe('delivered');
+  });
+  test('a question from a scheduled run is shown on a card created at that moment', async () => {
+    const f = fixture(), s = await f.create(); f.state.status = 'waiting_for_input'; f.state.question = '要继续吗？'; await f.occur(s);
+    f.pump(); await f.send(); await f.send();
+    expect(f.starts).toHaveLength(1);
+    expect([...f.starts, ...f.updates].map(item => item.content ?? '').join('\n')).toContain('要继续吗？');
+    expect(f.outcome(s)?.deliveryOutcome).toBeUndefined();
+  });
+  test('a crash after the send began keeps the uncertain semantics, silent never overrides a started send', async () => {
+    const f = fixture(), s = await f.create(); await f.occur(s);
+    expect(f.store.beginSend(s.scheduleId, s.nextRunAt!, 'k1')).toBe(true);
+    f.state.resultText = 'NO_REPLY';
+    expect(f.store.recordSilent(s.scheduleId, s.nextRunAt!)).toBe(false);
+    f.pump(); await f.send(); await f.send();
+    expect(f.starts).toEqual([]); expect(f.outcome(s)?.deliveryOutcome).toBe('fallback:send_rejected:send_uncertain');
+  });
 });

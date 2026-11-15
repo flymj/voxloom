@@ -145,7 +145,7 @@ function checkedEffectRows(db:Database,table:string,version:number):Row[]{
   if(table==='twin_drafts')state(r,'status',['pending','awaiting_approval','sending','accepted','sent','rejected','cancelled','expired','failed','unknown']);
   if(table==='agent_calls')state(r,'state',['submitted','running','input_required','auth_required','completed','failed','cancelled','unknown']);
   if(table==='agent_waiters')state(r,'state',['pending','consumed','expired','invalidated']);
-  if(table==='personal_schedule_runs'){state(r,'outcome',['pending','created','skipped']);if(r.delivery_outcome!=='pending'&&r.delivery_outcome!=='delivered'&&!(typeof r.delivery_outcome==='string'&&r.delivery_outcome.startsWith('fallback:')&&r.delivery_outcome.length>9))fail('effect_state');}
+  if(table==='personal_schedule_runs'){state(r,'outcome',['pending','created','skipped']);if(r.delivery_outcome!=='pending'&&r.delivery_outcome!=='delivered'&&r.delivery_outcome!=='silent'&&!(typeof r.delivery_outcome==='string'&&r.delivery_outcome.startsWith('fallback:')&&r.delivery_outcome.length>9))fail('effect_state');}
   if(table==='a2a_inbound_tasks')state(r,'state',['submitted','working','input-required','auth-required','completed','failed','canceled','rejected','unknown']);
   if(table==='twin_monitor_evaluations'){state(r,'state',['pending','ignored','skipped_triggered','skipped_stale','matched','queued','failed','overflow']);time(r,'lease_until');}
  }

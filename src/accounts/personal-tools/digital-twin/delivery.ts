@@ -6,7 +6,7 @@ import type { TwinDwsPort, TwinSendInput, TwinSendReceipt } from "./dws-port.ts"
 import type { TwinSendPermitSource } from "./managed-port.ts";
 import type { TwinDeliveryAuthority, TwinDraft, TwinIdentity } from "./model.ts";
 import type { TwinStore } from "./store.ts";
-import { isTwinSilentResult } from "./response-policy.ts";
+import { isSilentResult } from "../run-outcome-kind.ts";
 import type { Receipt as OwnerMessageReceipt } from "../owner-message.ts";
 
 type Terminal = "completed" | "failed" | "cancelled";
@@ -121,7 +121,7 @@ export class TwinDelivery {
       if(capture.monitorAction === "owner") {
         if(prior) throw Error("twin_result_authority_mismatch");
         const evaluationId = capture.evaluationId ?? "";
-        if(isTwinSilentResult(actual.text) || actual.text.trim() === "") {
+        if(isSilentResult(actual.text) || actual.text.trim() === "") {
           this.store.recordTwinResult(taskId,"failed","empty_result",this.now());
           await this.consumer.complete(active.conversationId,taskId,"failed");
           return null;
@@ -137,7 +137,7 @@ export class TwinDelivery {
         await this.consumer.complete(active.conversationId,taskId,"completed");
         return null;
       }
-      if(isTwinSilentResult(actual.text)) {
+      if(isSilentResult(actual.text)) {
         if(prior) throw Error("twin_result_authority_mismatch");
         if(!this.authority.isCurrent(taskId) || !this.authority.isResultCurrent(taskId,hash(actual.text))) throw Error("twin_authority_changed");
         this.store.recordTwinResult(taskId,"completed","observed_without_reply",this.now());

@@ -481,7 +481,7 @@ test('schedule revocation while resolving a worker budget prevents every provide
   const budget=Promise.withResolvers<number>();let live=true;
   led.publish({version:1,body:'private answer'});led.publishTerminal(2);
   const pump=new StreamDeliveryPump({ledger:led,log:led.log,send:{...port,streamingMaxChars:()=>budget.promise},visibility:()=>led.facts,now:led.now,
-    scheduleFence:{matches:()=>true,allowed:()=>live,before:()=>live,sent:()=>{},failed:()=>{}}});
+    scheduleFence:{matches:()=>true,allowed:()=>live,before:()=>live,silent:()=>false,sent:()=>{},failed:()=>{}}});
   pump.start();live=false;budget.resolve(3000);for(let i=0;i<20;i++)await Promise.resolve();pump.stop();
   expect(port.calls).toEqual([]);
 });
