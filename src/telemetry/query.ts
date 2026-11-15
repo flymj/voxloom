@@ -136,6 +136,13 @@ export interface TelemetryDetail extends TelemetryTotals {
   delivery: DeliveryReport;
 }
 
+export interface CacheUsageRow {
+  agentId: string | null; providerId: string | null; apiFormat: string | null; modelBinding: string | null;
+  upstreamModel: string | null; purpose: string | null; usage: UsageFact;
+}
+export interface CacheUsageScan { window: TelemetryWindow; rows: CacheUsageRow[]; truncated: boolean }
+const cacheIdentityKeys = ["provider_id", "model_binding", "upstream_model", "api_format", "purpose"] as const;
+const CACHE_SCAN_LIMIT = 200_000;
 const EVENT_SCAN_LIMIT = 5000, SCAN_PAGE_SIZE = 256, AGENT_GROUP_LIMIT = 100, DIAGNOSTIC_LIMIT = 32;
 const MAX_WINDOW_MS = 366 * 86400000, MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
 const modelKinds = new Set(["model.request.receipt", "model.request.started", "model.request.attempt.failed", "model.request.attempt.completed", "model.usage", "model.stop", "model.error"]);
@@ -284,6 +291,55 @@ export class TelemetryQuery {
         ...this.#finish(aggregate.byAgent.get(agentId) ?? emptyAggregateEntry(), value, retentionReason) })),
       agentGroupLimit: AGENT_GROUP_LIMIT, agentGroupsTruncated: ids.length > AGENT_GROUP_LIMIT,
       sources: this.#sources(scope) };
+  }
+
+  /** Read-only per-request cache facts for the window (one row per persisted model.usage fact).
+   * Identity dimensions come from the usage fact itself and fall back to the latest earlier
+   * model event of the same (stream, request_id) that carries the field. Identifiers and
+   * counters only; the scan is capped and reports truncation instead of a silent partial. */
+  cacheUsage(input: TelemetryWindow, limit = CACHE_SCAN_LIMIT): CacheUsageScan {
+    const window = this.#window(input), sql = this.#scope({ window, agent: window.agentId });
+    const requestEvents = new Map<string, Array<{ sequence: number; data: TelemetryEvent["data"] }>>();
+    const identityOf = (row: EventRow, data: TelemetryEvent["data"]) => {
+      const out: Record<typeof cacheIdentityKeys[number], string | null> = { provider_id: null, model_binding: null, upstream_model: null, api_format: null, purpose: null };
+      const requestId = text(data.request_id);
+      let earlier: Array<{ sequence: number; data: TelemetryEvent["data"] }> = [];
+      if (requestId !== null) {
+        const key = `${row.runtime_identity}\u0000${row.raw_run_id}\u0000${requestId}`;
+        let cached = requestEvents.get(key);
+        if (cached === undefined) {
+          cached = (this.store.db.query(`SELECT sequence,event_json FROM telemetry_events WHERE runtime_identity=? AND raw_run_id=? AND request_id=?
+            AND unsupported_contract=0 AND kind IN ('model.request.receipt','model.request.started','model.request.attempt.completed','model.usage') ORDER BY sequence`)
+            .all(row.runtime_identity, row.raw_run_id, requestId) as Array<{ sequence: number; event_json: string }>)
+            .map(item => ({ sequence: item.sequence, data: (JSON.parse(item.event_json) as TelemetryEvent).data }));
+          requestEvents.set(key, cached);
+        }
+        earlier = cached.filter(item => item.sequence < row.sequence);
+      }
+      for (const name of cacheIdentityKeys) {
+        out[name] = text(data[name]);
+        for (let index = earlier.length - 1; out[name] === null && index >= 0; index--) out[name] = text(earlier[index]!.data[name]);
+      }
+      return out;
+    };
+    const rows: CacheUsageRow[] = [];
+    let last: EventRow | undefined, truncated = false;
+    while (true) {
+      const page = this.store.db.query(`${sql.sql} SELECT * FROM event_scope WHERE kind='model.usage'
+        ${last ? "AND (occurred_at,runtime_identity,raw_run_id,sequence)>(?,?,?,?)" : ""}
+        ORDER BY occurred_at,runtime_identity,raw_run_id,sequence LIMIT ?`).all(...sql.args,
+        ...(last ? [last.occurred_at, last.runtime_identity, last.raw_run_id, last.sequence] : []), SCAN_PAGE_SIZE) as EventRow[];
+      for (const row of page) {
+        if (rows.length >= limit) { truncated = true; break; }
+        const event = this.#parse(row), data = event.unsupportedContract ? {} : event.data;
+        const identity = identityOf(row, data);
+        rows.push({ agentId: row.effective_agent_id, providerId: identity.provider_id, apiFormat: identity.api_format,
+          modelBinding: identity.model_binding, upstreamModel: identity.upstream_model, purpose: identity.purpose, usage: normalizeUsage(data) });
+      }
+      last = page.at(-1);
+      if (truncated || page.length < SCAN_PAGE_SIZE) break;
+    }
+    return { window, rows, truncated };
   }
 
   runs(input: TelemetryRunsOptions): TelemetryRunsPage {

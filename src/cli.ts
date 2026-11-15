@@ -287,6 +287,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] personal intake [--limit N] [--json]  # read-only; recent DingTalk private-task intake rows with reason codes, intake/correlation/delivery ids and deliveries, never message text or sender/conversation ids
   voxloom [--data-dir PATH] channel users list|enable ID|disable ID [--json]  # the DingTalk task permission of each account (default enabled; the account row is the only source)
   voxloom [--data-dir PATH] isolation show|set [--mode shared_host|dedicated_executors] [--local-execution allowed|disabled] [--json]  # operator isolation; dedicated_executors applies the technical gates to DingTalk private tasks; restart serve and Console after set
+  voxloom [--data-dir PATH] ops cache-report [--since 90m|24h|7d] [--json]  # read-only prompt-cache report: per agent/provider/model requests, cache read/write tokens, hit ratio, unavailable share, and stable-prefix reuse rate of consecutive runs; counters and identifiers only
   voxloom [--data-dir PATH] doctor [--deep] [--json]
   voxloom version [--json]
   voxloom update [--check] [--yes] [--url URL] [--family-root PATH] [--set-url URL] [--json]`;
@@ -3135,6 +3136,13 @@ export async function runCli(
       const { runAccountWorker } = await import("./accounts/worker-entry.ts");
       await runAccountWorker(invocation.paths, kind);
       return { code: 0, stdout: "", stderr: "" };
+    }
+    if (command === "ops" && args[0] === "cache-report") {
+      // Read-only: opens telemetry.sqlite and the registry read-only and creates nothing.
+      const options = parseOptions(args.slice(1), ["--since"], []);
+      const { parseSince, runCacheReport, renderCacheReport } = await import("./telemetry/cache-report.ts");
+      const report = runCacheReport({ root: invocation.paths.root, registryDb: invocation.paths.registryDb, sinceMs: parseSince(options.values.get("--since")) });
+      return success(invocation.json ? report : renderCacheReport(report), invocation.json);
     }
     if (command === "trial") {
       // Before the mkdir below: the preflight is strictly read-only and must not create the data directory.
