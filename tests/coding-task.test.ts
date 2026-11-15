@@ -6437,10 +6437,9 @@ test("brief-bearing protocol-v1 completion waits for its acknowledgement", async
     "retry",
   );
 
-  expect(value.registry.claimOutbound("outbound-a", 40, 1_000)?.outboundId).toBe(
-    acknowledgement.outboundId,
-  );
-  value.registry.completeOutbound(acknowledgement.outboundId, "ack-receipt");
+  const claimedAck = value.registry.claimOutbound("outbound-a", 40, 1_000);
+  expect(claimedAck?.outboundId).toBe(acknowledgement.outboundId);
+  expect(value.registry.completeOutbound(acknowledgement.outboundId, { owner: "outbound-a", attempt: claimedAck!.attemptCount }, "ack-receipt")).toBe(true);
   await scheduler.tick(41);
 
   expect(sent).toEqual([expect.stringContaining("完成")]);

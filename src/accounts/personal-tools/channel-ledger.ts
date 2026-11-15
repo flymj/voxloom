@@ -31,7 +31,7 @@ export class ChannelLedgerError extends Error {
 function fail(code: ChannelLedgerErrorCode): never { throw new ChannelLedgerError(code); }
 
 export const PLATFORM_OWNER_ACCOUNT_ID = "00000000-0000-4000-8000-000000000000";
-export const CHANNEL_LEDGER_SCHEMA_VERSION = 21;
+export const CHANNEL_LEDGER_SCHEMA_VERSION = 22;
 /** Largest card a delivery may carry (host-rendered approval items); the text body has its own bound. */
 export const CHANNEL_CARD_MAX_BYTES = 64 * 1024;
 /** Parked (unbound-sender) intake rows kept per exact identity; older ones expire at once. */
@@ -187,6 +187,8 @@ export interface DeliveryView {
   sentAt: number | null;
   /** The intake's correlation id; null on rows written before v13. */
   correlationId: string | null;
+  /** Times a stale `sending` claim was released and the row queued again: the earlier send's outcome is unknown. */
+  resentAfterUnknown: number;
 }
 export interface DeliveryAttemptInput { attempt: number; httpStatus?: number | null; dingtalkCode?: string | null; errorCode?: string | null; detail?: string | null }
 export interface DeliveryAttemptView { deliveryId: string; attempt: number; at: number; httpStatus: number | null; dingtalkCode: string | null; errorCode: string | null; detail: string | null }
@@ -393,6 +395,7 @@ CREATE TABLE outbox (
   card_json TEXT,
   correlation_id TEXT,
   traced_at INTEGER,
+  resent_after_unknown INTEGER NOT NULL DEFAULT 0,
   UNIQUE (intake_id, seq),
   UNIQUE (intake_id, dedupe_key),
   CHECK (target_kind <> 'direct' OR (recipient_subject_kind IS NOT NULL AND recipient_subject_id IS NOT NULL)),
@@ -573,6 +576,10 @@ function migrateLegacySchema(db: Database): void {
     db.exec("ALTER TABLE intake ADD COLUMN resume_count INTEGER NOT NULL DEFAULT 0;");
     db.exec("UPDATE intake SET parked_at=updated_at, park_reason='unregistered' WHERE outcome='pending_binding' OR reason='binding_expired';");
   }
+  // v22: stale-claim releases of a `sending` delivery are counted (the earlier send's outcome is unknown). Self-contained step.
+  if (!db.query<{ name: string }, []>("PRAGMA table_info(outbox)").all().some(column => column.name === "resent_after_unknown")) {
+    db.exec("ALTER TABLE outbox ADD COLUMN resent_after_unknown INTEGER NOT NULL DEFAULT 0;");
+  }
   db.exec(DECISION_SCHEMA);
   db.exec(PUBLIC_REPLIES_SCHEMA);
   db.exec(STREAM_TAIL_SCHEMA);
@@ -632,7 +639,7 @@ interface OutboxRow {
   conversation_kind: ConversationKind; recipient_subject_kind: SubjectKind | null; recipient_subject_id: string | null;
   robot_id: string | null; audience: DeliveryAudience; body: string | null; body_digest: string; state: DeliveryState;
   claim_owner: string | null; claimed_at: number | null; attempts: number; next_attempt_at: number; error_code: string | null;
-  created_at: number; sent_at: number | null; card_json: string | null; correlation_id: string | null;
+  created_at: number; sent_at: number | null; card_json: string | null; correlation_id: string | null; resent_after_unknown: number;
 }
 interface DecisionRow {
   decision_id: string; request_id: string; approval_id: string; user_id: string; conversation_id: string; decision: "approve" | "reject";
@@ -690,7 +697,7 @@ function deliveryView(r: OutboxRow): DeliveryView {
       ? { subjectKind: r.recipient_subject_kind, subjectId: r.recipient_subject_id } : null,
     robotId: r.robot_id, audience: r.audience, bodyDigest: r.body_digest, state: r.state, claimOwner: r.claim_owner,
     claimedAt: r.claimed_at, attempts: r.attempts, nextAttemptAt: r.next_attempt_at, errorCode: r.error_code,
-    createdAt: r.created_at, sentAt: r.sent_at, correlationId: r.correlation_id,
+    createdAt: r.created_at, sentAt: r.sent_at, correlationId: r.correlation_id, resentAfterUnknown: r.resent_after_unknown ?? 0,
   };
 }
 function streamRecordView(r: StreamRecordRow): StreamRecordView {
@@ -706,7 +713,7 @@ function streamRecordView(r: StreamRecordRow): StreamRecordView {
 }
 // Column lists without `body`, so a view can never leak it.
 const INTAKE_COLS = "capability_source_json,intake_id,source_key,provider,connection_scope,host_account_id,connection_id,installation_id,conversation_id,conversation_kind,message_id,client_id,corp_id,subject_kind,subject_id,display_name,agent_owner_id,agent_id,agent_revision,body_digest,state,claim_owner,claimed_at,outcome,reason,user_id,request_id,received_at,updated_at,expires_at,result_robot_id,result_robot_binding_id,result_robot_note,ingress_isolated,ingress_robot_code,inbox_id,correlation_id,scope_key,parked_at,park_reason,resume_count,schedule_origin_json,loop_origin_json";
-const OUTBOX_COLS = "delivery_id,intake_id,request_id,seq,dedupe_key,kind,target_kind,host_account_id,connection_id,conversation_id,conversation_kind,recipient_subject_kind,recipient_subject_id,robot_id,audience,body_digest,state,claim_owner,claimed_at,attempts,next_attempt_at,error_code,created_at,sent_at,correlation_id";
+const OUTBOX_COLS = "delivery_id,intake_id,request_id,seq,dedupe_key,kind,target_kind,host_account_id,connection_id,conversation_id,conversation_kind,recipient_subject_kind,recipient_subject_id,robot_id,audience,body_digest,state,claim_owner,claimed_at,attempts,next_attempt_at,error_code,created_at,sent_at,correlation_id,resent_after_unknown";
 
 function guarded<T>(fn: () => T): T {
   try { return fn(); } catch (error) {
@@ -1161,8 +1168,13 @@ export class ChannelTaskLedger {
     });
   }
 
-  settleDelivery(owner: string, deliveryId: string, result: DeliveryResult): void {
+  /**
+   * `claimAttempt` is the `attempts` value of the claim being settled (the per-claim token; `claimDeliveries` raises it on every
+   * claim). With it, a late settle by a superseded claim of the same owner is refused (CONFLICT). The send pump always passes it.
+   */
+  settleDelivery(owner: string, deliveryId: string, result: DeliveryResult, claimAttempt?: number): void {
     const who = ident(owner);
+    const token = claimAttempt === undefined ? undefined : int(claimAttempt, 0);
     const id = uuid(deliveryId);
     const r = obj(result, ["status", "errorCode", "nextAttemptAt"]);
     const status = oneOf(r.status, ["sent", "retry", "failed"] as const);
@@ -1180,6 +1192,7 @@ export class ChannelTaskLedger {
         fail("CONFLICT");
       }
       if (row.state !== "sending") fail("CONFLICT");
+      if (token !== undefined && row.attempts !== token) fail("CONFLICT");
       if (status === "sent") {
         if (row.kind === "result" && row.target_kind === "conversation" && row.conversation_kind === "group" && row.audience === "conversation" && row.body) {
           this.#db.query("INSERT OR REPLACE INTO public_replies(intake_id,body,sent_at) VALUES(?,?,?)").run(row.intake_id, publicReplyPrefix(row.body), now);
@@ -1196,7 +1209,7 @@ export class ChannelTaskLedger {
     const who = owner === undefined ? undefined : ident(owner);
     const stale = int(obj(options, ["staleAfterMs"]).staleAfterMs, 0);
     return this.#tx((now) => {
-      const sql = "UPDATE outbox SET state='queued',claim_owner=NULL,claimed_at=NULL WHERE state='sending' AND claimed_at<=?";
+      const sql = "UPDATE outbox SET state='queued',claim_owner=NULL,claimed_at=NULL,resent_after_unknown=resent_after_unknown+1 WHERE state='sending' AND claimed_at<=?";
       return who === undefined
         ? this.#db.query(sql).run(now - stale).changes
         : this.#db.query(`${sql} AND claim_owner=?`).run(now - stale, who).changes;

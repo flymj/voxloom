@@ -61,6 +61,13 @@ export function isRetryableSendError(error: unknown): boolean {
   return !(error instanceof ChannelSendError && error.classification === "permanent");
 }
 
+/** Appends the unknown-outcome marker to an attempt detail token, keeping the whole within the 120 character token bound. */
+function withResendMark(detail: string, resent: number): string {
+  if (resent <= 0) return detail;
+  const mark = `:resent_after_unknown_${resent}`;
+  return detail.slice(0, 120 - mark.length) + mark;
+}
+
 export class PrivateTaskDeliveryPump {
   readonly #p: PrivateTaskDeliveryPumpPorts;
   readonly #owner: string;
@@ -107,8 +114,13 @@ export class PrivateTaskDeliveryPump {
   async #deliver(delivery: ClaimedDelivery): Promise<void> {
     const ledger = this.#p.ledger;
     const intake = ledger.getIntake(delivery.intakeId);
-    if (intake === null) return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "failed", errorCode: "send_rejected" });
-    if (intake.scheduleOrigin) return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "failed", errorCode: "schedule_card_only" });
+    if (intake === null) return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "failed", errorCode: "send_rejected" }, delivery.attempts);
+    if (intake.scheduleOrigin) return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "failed", errorCode: "schedule_card_only" }, delivery.attempts);
+    // A stale release re-queued this row after a send whose outcome is unknown; it is sent again (a lost message is worse
+    // than a duplicate) and the attempt record says so. Providers dedupe only sends that carry an idempotency key.
+    if (delivery.resentAfterUnknown > 0 && rateLimited("private_task_delivery_resent_after_unknown", 60_000)) {
+      log("warn", "private-task-delivery", "private_task_delivery_resent_after_unknown", { deliveryId: delivery.deliveryId, kind: delivery.kind, attempt: delivery.attempts, count: delivery.resentAfterUnknown });
+    }
     try {
       assertRegistrationHelpDelivery(delivery, intake);
       // Taint wins: re-read at send time, because the session may have touched personal data after the delivery was queued.
@@ -117,13 +129,13 @@ export class PrivateTaskDeliveryPump {
     } catch (error) {
       const max = this.#p.maxAttempts ?? 5;
       this.#recordAttempt(delivery, error);
-      if (!isRetryableSendError(error)) return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "failed", errorCode: rejectionCode(error) });
-      if (delivery.attempts >= max) return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "failed", errorCode: channelDeliveryCode(error) ?? "send_failed" });
+      if (!isRetryableSendError(error)) return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "failed", errorCode: rejectionCode(error) }, delivery.attempts);
+      if (delivery.attempts >= max) return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "failed", errorCode: channelDeliveryCode(error) ?? "send_failed" }, delivery.attempts);
       const delay = BACKOFF_MS[Math.min(delivery.attempts, BACKOFF_MS.length) - 1]!;
-      return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "retry", errorCode: channelDeliveryCode(error) ?? "send_failed", nextAttemptAt: (this.#p.now ?? Date.now)() + delay });
+      return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "retry", errorCode: channelDeliveryCode(error) ?? "send_failed", nextAttemptAt: (this.#p.now ?? Date.now)() + delay }, delivery.attempts);
     }
     this.#recordAttempt(delivery, null);
-    ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "sent" });
+    ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "sent" }, delivery.attempts);
   }
 
   /** One row per send attempt: the HTTP status and DingTalk's own error code when the adapter reported them. Never throws. */
@@ -135,7 +147,7 @@ export class PrivateTaskDeliveryPump {
         httpStatus: send?.httpStatus ?? null,
         dingtalkCode: send?.providerCode ?? null,
         errorCode: error === null ? null : channelDeliveryCode(error) ?? (isRetryableSendError(error) ? "send_failed" : "send_rejected"),
-        detail: error === null ? "sent" : `${send?.classification ?? (isRetryableSendError(error) ? "retry" : "rejected")}:${error instanceof Error ? error.name : "unknown"}`,
+        detail: withResendMark(error === null ? "sent" : `${send?.classification ?? (isRetryableSendError(error) ? "retry" : "rejected")}:${error instanceof Error ? error.name : "unknown"}`, delivery.resentAfterUnknown),
       });
     } catch { /* attempt records are diagnostics; they never change the delivery outcome */ }
   }

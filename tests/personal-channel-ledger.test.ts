@@ -321,6 +321,50 @@ describe("outbox", () => {
     expect(again[0]).toMatchObject({ attempts: 2, text: "t" });
     expect(code(() => l.settleDelivery("p1", again[0]!.deliveryId, { status: "sent" }))).toBe("CONFLICT");
   });
+  test("a late settle by a superseded claim of the same owner is refused; the current claim settles", () => {
+    const l = ledger(tmp());
+    const id = settled(l);
+    l.enqueueDelivery({ intakeId: id, dedupeKey: "k", kind: "ack", audience: "initiator", text: "t" });
+    const first = l.claimDeliveries("p1", { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, limit: 1 })[0]!;
+    clock += 1000;
+    expect(l.releaseStale(undefined, { staleAfterMs: 1000 })).toBe(1);
+    const second = l.claimDeliveries("p1", { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, limit: 1 })[0]!;
+    expect([first.attempts, second.attempts]).toEqual([1, 2]);
+    expect(code(() => l.settleDelivery("p1", first.deliveryId, { status: "sent" }, first.attempts))).toBe("CONFLICT");
+    expect(l.listDeliveries({ intakeId: id })[0]).toMatchObject({ state: "sending", attempts: 2 });
+    l.settleDelivery("p1", second.deliveryId, { status: "sent" }, second.attempts);
+    expect(l.listDeliveries({ intakeId: id })[0]).toMatchObject({ state: "sent" });
+  });
+  test("releaseStale marks the row as resent after an unknown outcome; a plain retry does not", () => {
+    const l = ledger(tmp());
+    const id = settled(l);
+    l.enqueueDelivery({ intakeId: id, dedupeKey: "k", kind: "ack", audience: "initiator", text: "t" });
+    const first = l.claimDeliveries("p1", { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, limit: 1 })[0]!;
+    expect(first.resentAfterUnknown).toBe(0);
+    l.settleDelivery("p1", first.deliveryId, { status: "retry", errorCode: "send_failed", nextAttemptAt: 0 }, first.attempts);
+    const second = l.claimDeliveries("p1", { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, limit: 1 })[0]!;
+    expect(second.resentAfterUnknown).toBe(0);
+    clock += 1000;
+    l.releaseStale(undefined, { staleAfterMs: 1000 });
+    const third = l.claimDeliveries("p2", { hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, limit: 1 })[0]!;
+    expect(third).toMatchObject({ attempts: 3, resentAfterUnknown: 1 });
+    expect(l.listDeliveries({ intakeId: id })[0]).toMatchObject({ resentAfterUnknown: 1 });
+  });
+  test("a schema 21 database gains the resend counter, keeping its rows", () => {
+    const root = tmp(); const l = ledger(root);
+    const id = settled(l);
+    const { deliveryId } = l.enqueueDelivery({ intakeId: id, dedupeKey: "k", kind: "ack", audience: "initiator", text: "t" });
+    l.close();
+    const db = new Database(dbPath(root));
+    db.exec("ALTER TABLE outbox DROP COLUMN resent_after_unknown; PRAGMA user_version=21;");
+    db.close();
+    const upgraded = ledger(root);
+    expect(upgraded.listDeliveries({ intakeId: id })).toMatchObject([{ deliveryId, state: "queued", resentAfterUnknown: 0 }]);
+    upgraded.close();
+    const check = raw(root);
+    expect(check.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version).toBe(CHANNEL_LEDGER_SCHEMA_VERSION);
+    check.close();
+  });
 });
 
 describe("views and prune", () => {

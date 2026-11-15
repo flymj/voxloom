@@ -167,7 +167,8 @@ describe("PrivateTaskDeliveryPump", () => {
     // releaseStale only releases this pump's own claims, so the crashed owner is the same identity on restart.
     await f.pump({ owner: "crashed", staleAfterMs: 60_000 }).tick();
     expect(f.sent).toEqual([{ text: "body-s", key: "s" }]);
-    expect(f.ledger.listDeliveries({ intakeId: id })[0]).toMatchObject({ state: "sent", attempts: 2 });
+    expect(f.ledger.listDeliveries({ intakeId: id })[0]).toMatchObject({ state: "sent", attempts: 2, resentAfterUnknown: 1 });
+    expect(f.ledger.listDeliveryAttempts({ intakeId: id }).map((a) => a.detail)).toEqual(["sent:resent_after_unknown_1"]);
   });
 
   test("only deliveries of its own host account are taken", async () => {

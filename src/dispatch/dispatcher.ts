@@ -809,15 +809,15 @@ export class Dispatcher {
     outbound: OutboundRecord,
     now: number,
   ): Promise<void> {
+    const lease: InboxLease = { owner: this.#workerId, attempt: outbound.attemptCount };
+    const warnStale = (write: string): void =>
+      console.warn(`outbound ${outbound.outboundId} attempt ${outbound.attemptCount}: ${write} skipped, lease no longer held`);
     const health = this.#channels.health(outbound.connectionId);
     if (health.state !== "ready") {
-      this.#registry.deferOutbound(
-        outbound.outboundId,
-        `channel ${health.state}`,
-        now + 1_000,
-      );
+      if (!this.#registry.deferOutbound(outbound.outboundId, lease, `channel ${health.state}`, now + 1_000)) warnStale("defer");
       return;
     }
+    if (outbound.resentAfterUnknown > 0) this.#noteUncertainResend(outbound);
     try {
       const inbox = this.#registry.getInbox(outbound.replyToInboxId ?? outbound.inboxId);
       if (
@@ -825,10 +825,7 @@ export class Dispatcher {
         (inbox.event.conversationKind !== "group" &&
           inbox.event.conversationKind !== "direct")
       ) {
-        this.#registry.deadLetterOutbound(
-          outbound.outboundId,
-          "outbound source conversation is unavailable",
-        );
+        if (!this.#registry.deadLetterOutbound(outbound.outboundId, lease, "outbound source conversation is unavailable")) warnStale("dead-letter");
         return;
       }
       const receipt = await this.#channels.send(
@@ -841,17 +838,33 @@ export class Dispatcher {
         },
         outbound.body,
       );
-      this.#registry.completeOutbound(outbound.outboundId, receipt.providerMessageId);
+      if (!this.#registry.completeOutbound(outbound.outboundId, lease, receipt.providerMessageId)) warnStale("complete");
     } catch (error) {
       if (outbound.attemptCount >= this.#maxAttempts) {
-        this.#registry.deadLetterOutbound(outbound.outboundId, errorText(error));
-      } else {
-        this.#registry.retryOutbound(
-          outbound.outboundId,
-          errorText(error),
-          now + retryDelay(outbound.attemptCount),
-        );
+        if (!this.#registry.deadLetterOutbound(outbound.outboundId, lease, errorText(error))) warnStale("dead-letter");
+      } else if (
+        !this.#registry.retryOutbound(outbound.outboundId, lease, errorText(error), now + retryDelay(outbound.attemptCount))
+      ) {
+        warnStale("retry");
       }
+    }
+  }
+
+  /**
+   * The previous claim of this row expired while it was sending, so the channel may already hold the reply. A reply
+   * to the person who asked is sent again (a lost answer is worse than a duplicate); the fact is logged and, when a
+   * group run trace exists for the inbox, recorded there. The message text is not marked.
+   */
+  #noteUncertainResend(outbound: OutboundRecord): void {
+    console.warn(`outbound ${outbound.outboundId} (inbox ${outbound.inboxId}): sent again after an earlier send whose outcome is unknown (${outbound.resentAfterUnknown}x)`);
+    try {
+      const installationId = this.#registry.getRun(outbound.inboxId)?.installationId;
+      if (installationId === undefined) return;
+      const trace = new GroupRunTrace(this.#traceSink, installationId, outbound.inboxId);
+      trace.step("channel.resent_after_unknown", "回复在一次未确认的发送之后再次发送", { outbound_id: outbound.outboundId, attempt: outbound.attemptCount, count: outbound.resentAfterUnknown }, "warn");
+      trace.commit();
+    } catch {
+      // Diagnostics must not block the delivery.
     }
   }
 
