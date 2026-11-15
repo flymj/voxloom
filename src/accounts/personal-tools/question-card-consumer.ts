@@ -1,5 +1,6 @@
 import type { ChannelSender } from "./channel-ledger.ts";
 import { PersonalControlError } from "./control-validation.ts";
+import { createAnswerCollector } from "./delivery-port.ts";
 import { validateQuestionCardAction, type QuestionCardActionQueue, type QuestionCardActionValidationPorts } from "../../dispatch/question-card-actions.ts";
 
 export interface QuestionCardActionConsumerOptions extends QuestionCardActionValidationPorts {
@@ -29,6 +30,15 @@ export function createQuestionCardActionConsumer(options: QuestionCardActionCons
   const now = options.now ?? Date.now;
   /** First time each pending click met a transient failure; kept in memory (a restart grants a fresh window, never a longer one than a restart took). */
   const firstTransient = new Map<string, number>();
+  /** The click is routed through the delivery port's answer funnel; the service still owns the token compare-and-swap. */
+  const answers = createAnswerCollector({ choice: (userId, requestId, token, choiceIndex) => options.replyChoice(userId, requestId, token, choiceIndex) });
+
+  /** Pending or rejected after a failed attempt, for a bounded window (a subsequent tick rechecks identity and token). */
+  function transient(row: { actionId: string }): void {
+    const first = firstTransient.get(row.actionId) ?? now();
+    firstTransient.set(row.actionId, first);
+    if (now() - first > retryWindowMs) { options.queue.settle(row.actionId, "rejected"); firstTransient.delete(row.actionId); }
+  }
 
   async function consume(): Promise<void> {
     for (const row of options.queue.listPending()) {
@@ -40,9 +50,14 @@ export function createQuestionCardActionConsumer(options: QuestionCardActionCons
           options.queue.settle(row.actionId, "rejected");
           continue;
         }
-        await options.replyChoice(row.userId, row.requestId, row.token, row.choiceIndex);
-        options.queue.settle(row.actionId, "consumed");
-        firstTransient.delete(row.actionId);
+        const result = await answers.collect({ kind: "choice", userId: row.userId, taskId: row.requestId, token: row.token, choiceIndex: row.choiceIndex, source: "card_click" });
+        if (result.outcome === "accepted") {
+          options.queue.settle(row.actionId, "consumed");
+          firstTransient.delete(row.actionId);
+        } else if (result.outcome === "conflict") {
+          options.queue.settle(row.actionId, "rejected");
+          firstTransient.delete(row.actionId);
+        } else transient(row);
       } catch (error) {
         if (error instanceof PersonalControlError && ["CONFLICT", "NOT_FOUND", "INVALID_INPUT"].includes(error.code)) {
           options.queue.settle(row.actionId, "rejected");
@@ -50,10 +65,8 @@ export function createQuestionCardActionConsumer(options: QuestionCardActionCons
           continue;
         }
         // Service unavailability (the link is not connected yet, the task is not rehydrated yet) and ambiguous failures stay pending
-        // and are retried, for a bounded window. A subsequent tick rechecks identity and token.
-        const first = firstTransient.get(row.actionId) ?? now();
-        firstTransient.set(row.actionId, first);
-        if (now() - first > retryWindowMs) { options.queue.settle(row.actionId, "rejected"); firstTransient.delete(row.actionId); }
+        // and are retried, for a bounded window (`retry_later` of the answer funnel takes the same branch).
+        transient(row);
       }
     }
   }

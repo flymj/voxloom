@@ -10,6 +10,7 @@
  *    bodies leave (body.start/delta/reset never do), questions become INPUT_REQUIRED, approvals become AUTH_REQUIRED.
  * Wire errors are the SDK's fixed ones; tokens, request ids and user ids never appear in a message.
  */
+import { createAnswerCollector } from "./delivery-port.ts";
 import { peerCardOf, publicCapabilitySummary } from "../agent-capability.ts";
 import { createHash } from "node:crypto";
 import { Role, Task, TaskState } from "@a2a-js/sdk";
@@ -801,7 +802,10 @@ class Projector implements AgentExecutor {
     }
     let accepted = false;
     if (waiting && text !== "") {
-      try { await this.server.service.replyChannelTask(record.userId, record.requestId, text); accepted = true; } catch { /* a concurrent reply won, or the task moved on */ }
+      // Through the delivery port's answer funnel; whatever is not accepted (a concurrent reply won, the task moved on, the service
+      // cannot take it yet) is answered with the same "not accepting" status as before.
+      accepted = (await createAnswerCollector({ reply: (userId, taskId, _revision, message) => this.server.service.replyChannelTask(userId, taskId, message) })
+        .collect({ kind: "reply", userId: record.userId, taskId: record.requestId, text, source: "a2a" })).outcome === "accepted";
     }
     if (accepted) {
       this.#status(bus, ctx.taskId, ctx.contextId, TaskState.TASK_STATE_WORKING);

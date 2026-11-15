@@ -4,6 +4,9 @@ import { WorkbenchGroupSharing } from '../channels/workbench/group-sharing.ts';
 import { LoopScheduler } from '../loops/scheduler.ts';
 import { QuestionCardActionQueue } from "../dispatch/question-card-actions.ts";
 import { createQuestionCardActionConsumer } from "../accounts/personal-tools/question-card-consumer.ts";
+import { createChannelDeliveryAdapter } from "../dispatch/private-task-delivery-adapter.ts";
+import { createStreamDeliveryAdapter } from "../dispatch/stream-delivery-adapter.ts";
+import { createScheduleDeliveryAdapter } from "../accounts/personal-tools/schedule-delivery-adapter.ts";
 import { RunEventLog } from "../accounts/personal-tools/run-events/log-store.ts";
 import { ScheduleConversationDelivery } from "../accounts/personal-tools/schedule-conversation.ts";
 import { scheduleRegistryFacts } from "../accounts/personal-tools/schedule-registry.ts";
@@ -1859,6 +1862,9 @@ export async function startAdminConsole(options: {
         authenticate: request => mcpBearerPrincipal(request.headers.get("authorization")),
         service,
         context: principal => baseContextFor(principal),
+        // Whether a run's result reached its channel (outbox, task card, schedule record), read-only; the ledger exists only on the root console.
+        deliveryAdapters: () => channelLedger === null ? [] : [createChannelDeliveryAdapter({ ledger: channelLedger }), createStreamDeliveryAdapter({ ledger: channelLedger }),
+          createScheduleDeliveryAdapter({ store: service.schedules(), ledger: channelLedger })],
         bundles: new AgentBundleService({
           paths: options.paths,
           tenantImport: (principal, args) => tenantClient.invokeInternal(principal, "import_agent_bundle", args),

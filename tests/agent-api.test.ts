@@ -377,3 +377,14 @@ test("outcomeKind: absent while running, failed once cancelled", async () => {
   await f.api(f.token, "POST", `/runs/${id}/cancel`, {});
   expect(await f.finish(id)).toMatchObject({ status: "cancelled", outcomeKind: "failed" });
 });
+
+// Delivery state (revision 4, additive): the Agent API's own view is the delivery of an API-submitted run, so a final run says `accepted`
+// (what the channel can prove, never "read"), and the field is absent while the run goes on.
+test("delivery: absent while running, accepted once the view carries the outcome", async () => {
+  const f = await setup();
+  const held = await f.run("HOLD");
+  const id = held.body.run.taskId as string;
+  expect((await f.api(f.token, "GET", `/runs/${id}`)).body.run.delivery).toBeUndefined();
+  await f.api(f.token, "POST", `/runs/${id}/cancel`, {});
+  expect(await f.finish(id)).toMatchObject({ status: "cancelled", outcomeKind: "failed", delivery: { state: "accepted", resentAfterUnknown: false } });
+});

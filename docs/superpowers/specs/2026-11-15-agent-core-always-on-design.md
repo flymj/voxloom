@@ -244,10 +244,48 @@ A merged result becomes final only when the lead's send is confirmed; if it fail
 task), and task-page destinations. Continuous-task cycles are quiet in place already and have no other notify, so they are untouched; the twin
 keeps its own behaviour. Each decision writes `attention.deferred`, `attention.suppressed` or `attention.merged` to the request trace.
 
+### Delivery port (slice C, `src/accounts/personal-tools/delivery-port.ts`)
+
+One contract for every adapter, as a projection: each mechanism keeps its own durable record, retry rules and fences, and nothing
+on any wire changed. `DeliveryIntent { kind: progress | outcome | decision_request | notice, outcomeKind?, audience, idempotencyKey,
+body, urgency, route }`; `DeliveryReceipt { state, providerReceipt?, attempts, resentAfterUnknown, at, reason? }`; `DeliveryPort
+{ present, deliver, receipt, collect }`. States record what the channel can prove: **queued** (held, in flight, deferred, awaiting a
+decision), **accepted** (the send returned success; not "delivered", not "read"), **uncertain** (a send may have happened and its
+result is lost), **failed** (given up, nothing known to have reached the channel), **suppressed** (the host chose to send nothing).
+`planDelivery` holds the rule table once: `silent` sends nothing and is recorded `suppressed`; `failed`, `uncertain` and
+`needs_decision` (a `decision_request`) bypass pacing whatever the caller asks; only a proactive, unrequested `notify` is paced.
+
+| Adapter | Mechanism projected | queued | uncertain | accepted | suppressed | failed |
+|---|---|---|---|---|---|---|
+| `channel` | ledger outbox row | queued, sending (fresh) | sending past the stale threshold; queued with `resent_after_unknown`; failed with `resent_after_unknown` | sent | (port keeps it) | failed |
+| `group_reply` | registry `outbound` | pending, retry, processing (lease valid) | processing with an expired lease or `resent_after_unknown`; dead with `resent_after_unknown` | completed | (port keeps it) | dead |
+| `task_card` | `stream_record` + `stream_tail` | no terminal yet, terminal unacked, fallback required, tail open | none exists (see below) | terminal acked and created, tail done, fallback sent | not distinguishable (see below) | card not created, a failed tail chunk |
+| `schedule` | occurrence `delivery_outcome` | pending, deferred, send key set | `fallback:*send_uncertain*` | delivered | silent, suppressed, `merged:N` | other `fallback:*` |
+| `twin` | `twin_drafts` + result facts | pending, awaiting_approval, sending | unknown | accepted, sent | rejected, cancelled, expired, `observed_without_reply` | failed, failed fact |
+| `agent_api` | the task view | (no outcome yet: none) | none exists | any final or waiting status | outcomeKind `silent` | none exists |
+
+`deliveryStatus(taskId, adapters)` is the one read-only answer to "did the result reach the channel": `suppressed` from any adapter wins
+(the schedule and twin records know the host chose not to send; a card record cannot tell a silent end from a sent card), otherwise the
+least proven state wins (uncertain, failed, queued, accepted). The Agent API run view carries it as the optional
+`delivery: { state, resentAfterUnknown }` on a final or waiting run, only when the server wires the channel adapters.
+
+Answers: `collect` is the single funnel for `reply`, `choice` and `decision`, returning `accepted | retry_later | conflict`. It adds no check:
+token, revision and permission rules stay in the service entry points. A stale token or revision, a task not waiting, invalid input or
+a missing task is a `conflict`; an unavailable service (the executor link not connected, the task not yet rehydrated) or an unknown failure is
+`retry_later`. Wired through it today: the question-card consumer (choice), the channel answer path and the Workbench decision pass in the
+coordinator, the A2A reply, and the Agent API reply and approval. Each keeps its own retry policy on `retry_later` (the consumer's bounded
+window, the coordinator's five tries on `UNAVAILABLE`, the API's 503, A2A's "not accepting" status).
+
+Still adapter-specific, by design: the retry and backoff rules of each mechanism; who sends (the pump, the dispatcher, `TwinDelivery`, the
+client polling the view); `ack` and provider receipts the outbox does not store; and three gaps stated rather than papered over. The task
+card has no `uncertain` (a card update is versioned and idempotent, a lost tail chunk is resent labelled with no stored marker); the
+outbox marks only a crash-lost send, so a send that timed out is retried as an ordinary `queued` without `resent_after_unknown`; the
+Agent API view has no send to lose, so `result.text` being process memory (lost on restart) is not a delivery state. Within one intake the
+outbox keeps order, so a deferred row holds back later rows of that intake.
+
 ### Later
 
-- One delivery port shared by twin, channel, card and API adapters, with the `uncertain` state on the two main
-  outboxes.
+- (Done, see "Delivery port".) One delivery port shared by twin, channel, card and API adapters.
 - Evidence for extracted memory facts: a quoted span that the host verifies is in the user's message.
 - A minimal structure for the continuous-task checkpoint, aligned with the Runtime's existing summary slots.
 - Prompt-cache measurement before any change to how instruction blocks are submitted.
@@ -275,3 +313,6 @@ keeps its own behaviour. Each decision writes `attention.deferred`, `attention.s
 | Question never answered | Task ends at expiry with a clear reason |
 | Recurring check, nothing changed | No message; when something changes, only the change is reported |
 | Permission revoked while waiting | The answer is refused; the old approval grants nothing |
+| A send whose result is lost, on any adapter that can lose one | Reported `uncertain`, never `accepted`; a later success is `accepted` with `resentAfterUnknown` (tests/delivery-adapters.test.ts: channel, group reply, twin, schedule) |
+| A silent outcome | No send and a `suppressed` record, on every adapter (tests/delivery-port.test.ts, tests/delivery-adapters.test.ts) |
+| An answer arrives while the task cannot be rehydrated yet | `retry_later`, not `conflict`; a bad token or revision is `conflict` (tests/delivery-port.test.ts) |
