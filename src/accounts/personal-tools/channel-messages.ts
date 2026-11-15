@@ -145,6 +145,11 @@ export function mcpConfirmationGroupSafeText(taskShortId: string, level?: "write
 export function selfConfirmationText(input: { summary: string; code: string; minutes: number }): string {
   return `Agent 请求：${input.summary}，回复「确认 ${input.code}」同意，「取消 ${input.code}」拒绝，${input.minutes} 分钟内有效。`;
 }
+/** A change that needs a value only the owner can supply (an API key): no reply code, and never type the value into the conversation. */
+export function selfFieldsText(input: { summary: string }): string {
+  return `Agent 请求：${input.summary}。这项变更需要你亲自填写密钥等信息，请在应用或 Console 的变更确认里完成，不要在对话里发送密钥。`;
+}
+export const SELF_NEEDS_APP_TEXT = "这项变更需要你亲自填写密钥等信息，不能在对话里确认；请在应用或 Console 的变更确认里完成，不要在对话里发送密钥。";
 export function selfConfirmationGroupSafeText(taskShortId: string): string {
   return `任务 ${taskShortId} 的 Agent 请求修改自身配置或技能，等待发起人确认，详情已私信发给发起人。`;
 }

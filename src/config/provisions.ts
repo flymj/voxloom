@@ -727,6 +727,50 @@ export function withProviderProvision(
   });
 }
 
+/**
+ * One provider with all its models shared (what `add_model_provider` and a first-time operator setup mean), and the first model made the
+ * platform default when no default is effective. The same `withProviderProvision` / `withDefaultModel` the CLI and Console use.
+ */
+export function withSharedProvider(
+  payload: VoxLoomProvisions,
+  provider: Omit<ProviderProvisionInput, "sharedModels">,
+): { payload: VoxLoomProvisions; created: boolean; defaultModelSet: boolean } {
+  const created = !payload.providers.some(item => item.providerId === provider.providerId);
+  let next = withProviderProvision(payload, { ...provider, sharedModels: provider.models ?? [] });
+  const first = provider.models?.[0];
+  const defaultModelSet = effectiveDefaultModel(next) === null && first !== undefined;
+  if (defaultModelSet) next = withDefaultModel(next, { providerId: provider.providerId, model: first! });
+  return { payload: next, created, defaultModelSet };
+}
+
+export type AddSharedProviderResult =
+  | { ok: true; created: boolean; defaultModelSet: boolean; defaultModel: DefaultModelProvision | null }
+  | { ok: false; code: string; message: string };
+
+/**
+ * {@link withSharedProvider} under the provisions lock, the way the CLI and Console write: one mutation, then the platform model
+ * projection when the data directory is managed. A failure never quotes the input (it can hold a key).
+ */
+export async function addSharedProviderRoot(root: string, provider: Omit<ProviderProvisionInput, "sharedModels">): Promise<AddSharedProviderResult> {
+  const outcome = { created: false, defaultModelSet: false };
+  const result = await mutateProvisionsRoot(root, (current) => {
+    try {
+      const applied = withSharedProvider(current, provider);
+      outcome.created = applied.created; outcome.defaultModelSet = applied.defaultModelSet;
+      return { status: 200 as const, payload: applied.payload };
+    } catch {
+      return { status: 400 as const, failure: { code: "invalid_provider", message: "The provider was rejected: check the id, label, base URL and model ids." } };
+    }
+  });
+  if (!("payload" in result)) {
+    const failure = result.failure as { code?: unknown; message?: unknown };
+    const code = typeof failure.code === "string" && /^[a-z0-9_]{1,64}$/u.test(failure.code) ? failure.code : "invalid_provider";
+    return { ok: false, code, message: code === "platform_model_in_use" ? "A model that is still in use would be removed from this provider; nothing was changed."
+      : typeof failure.message === "string" && code === "invalid_provider" ? failure.message.slice(0, 300) : "The provider could not be saved; nothing was changed." };
+  }
+  return { ok: true, ...outcome, defaultModel: readProvisionsRoot(root).defaultModel };
+}
+
 /** Sets or clears the platform default model; the provider must currently share that model. */
 export function withDefaultModel(
   payload: VoxLoomProvisions,

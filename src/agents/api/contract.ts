@@ -3,8 +3,8 @@
  * `docs/contracts/voxloom-agent-api.v1.json` is built from these; changing one without regenerating fails its test.
  */
 export const AGENT_API_PATH = "/api/agent/v1";
-export const AGENT_API_VERSION = { major: 1, revision: 3 } as const;
-export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true } as const;
+export const AGENT_API_VERSION = { major: 1, revision: 4 } as const;
+export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, changeFields: true } as const;
 
 export const AGENT_API_ROUTES = [
   { method: "GET", path: "/meta", auth: false },
@@ -20,6 +20,13 @@ export const AGENT_API_ROUTES = [
   { method: "GET", path: "/agents/:ownerAccountId/:agentId/bundle", auth: true },
   { method: "POST", path: "/bundles/preview", auth: true },
   { method: "POST", path: "/bundles/import", auth: true },
+  { method: "POST", path: "/changes", auth: true },
+  { method: "GET", path: "/changes", auth: true },
+  { method: "GET", path: "/changes/tools", auth: true },
+  { method: "GET", path: "/changes/:id", auth: true },
+  { method: "POST", path: "/changes/:id", auth: true },
+  { method: "POST", path: "/changes/:id/undo", auth: true },
+  { method: "GET", path: "/skills", auth: true },
 ] as const;
 
 /** Closed code set: removing or renaming one needs `v2`. */
@@ -45,13 +52,15 @@ export type AgentApiErrorCode = typeof AGENT_API_ERRORS[number]["code"];
 export const AGENT_API_ERROR_CODES: readonly AgentApiErrorCode[] = AGENT_API_ERRORS.map(item => item.code);
 
 export class AgentApiError extends Error {
-  constructor(readonly code: AgentApiErrorCode, message: string) {
+  constructor(readonly code: AgentApiErrorCode, message: string, readonly toolCode?: string) {
     super(message);
     this.name = "AgentApiError";
   }
   get status(): number { return AGENT_API_ERRORS.find(item => item.code === this.code)!.status; }
 }
 
+/** Error body: `{code, message}` plus, when a tool refused a Change, `details: {toolCode}` carrying the tool's own machine code (additive; the closed `code` set is unchanged). */
+export const AGENT_API_ERROR_BODY = { keys: ["code", "message"], optionalKeys: ["details"], detailsKeys: ["toolCode"] } as const;
 export const AGENT_API_CONTEXT_KINDS = ["selection", "file", "note"] as const;
 export const AGENT_API_LIMITS = {
   input: { maxChars: 64_000 },
@@ -67,6 +76,42 @@ export const AGENT_API_LIMITS = {
   /** `GET /conversations` reads the caller's newest this-many conversation runs; older conversations are not listed. */
   conversationScanRuns: 1000,
 } as const;
+/**
+ * Changes (revision 4, `capabilities.changes`): the host-held frozen record of one configuration write. Management-preset
+ * credential only. `fields` (capability `changeFields`) lists the owner-supplied inputs a Change needs (name, host-written label, `secret`):
+ * an approval supplies all of them as `fields: {name: value}` and a rejection none. A value is used once and is never stored or shown.
+ * `GET /changes/tools` lists the writes an app may call as Changes, with their argument schema and the fields the owner fills in.
+ */
+export const AGENT_API_CHANGES = {
+  origins: ["model", "app"],
+  states: ["pending", "approved", "applied", "rejected", "expired", "stale", "failed"],
+  tiers: ["direct", "confirm"],
+  itemActions: ["set", "add", "change", "remove"],
+  keys: ["changeId", "createdAt", "digest", "expiresAt", "fields", "items", "origin", "outcome", "state", "summary", "tier", "tool", "undoable", "undoneAt"],
+  optionalKeys: ["failure", "runId"],
+  itemKeys: ["action", "after", "before", "field", "key", "label"],
+  /** A change names the Agent it targets here when it has one (absent for platform tools). */
+  optionalAgentKey: "agent",
+  itemOptionalKeys: ["text"],
+  createFields: ["args", "tool"],
+  decideFields: ["decision", "digest", "fields"],
+  fieldKeys: ["label", "name", "secret"],
+  /** Each supplied value is a string of 1 to this many characters; a change declares at most `fieldsMax` fields. */
+  fieldValueMaxChars: 8192,
+  fieldsMax: 8,
+  toolKeys: ["area", "description", "fields", "inputSchema", "name", "scope", "tier", "undo"],
+  toolOptionalKeys: ["confirmFor"],
+  toolTiers: ["read", "direct", "confirm"],
+  toolUndo: ["confirm", "create", "inverse"],
+  pendingTtlMs: 600_000,
+  retentionMs: 24 * 60 * 60_000,
+  page: { default: 50, max: 200 },
+} as const;
+/**
+ * The owner's skill library (revision 4, `capabilities.librarySkills`): `GET /skills` lists what an Agent can be given. Attaching is a
+ * Change (`attach_agent_skills`, confirm tier). Management-preset credential only; a row never carries a path.
+ */
+export const AGENT_API_LIBRARY_SKILLS = { rowKeys: ["description", "level", "name"], levels: ["read", "write", "high"] } as const;
 export const AGENT_API_SSE = { runEvent: "run", errorEvent: "error", keepaliveMs: 8_000, pollMs: 250, statusMs: 1_000 } as const;
 
 /** Portable Agent bundle (`voxloom.agent-bundle.v1`) over HTTP; the format limits live in src/agents/bundle/format.ts. */

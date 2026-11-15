@@ -1,5 +1,6 @@
 // `voxloom up`: personal mode (design 2026-11-14 section 5). One foreground process tree on one data directory: the
 // console server on loopback, the owner's account and local key, a supervised same-user executor, a default Agent.
+import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { VoxLoomPaths } from "../config/paths.ts";
@@ -10,6 +11,7 @@ import { readEndpointFile } from "../admin/endpoint-file.ts";
 import { computeRequireDedicated } from "../accounts/personal-tools/channel-admission.ts";
 import { resolveDispatchModel } from "../accounts/personal-tools/agent-run.ts";
 import { readExecutorPool } from "../executor/executor-pool.ts";
+import { buildExecutorModelConfig } from "../executor/link-server.ts";
 import { Registry } from "../storage/registry.ts";
 import { acquireInstanceLock, InstanceLockHeld, type InstanceLock } from "./instance-lock.ts";
 import { executorCommand, executorEnvironment, ExecutorSupervisor, LocalExecutorRefused, planLocalExecutor, prepareLocalExecutor, type ExecutorState, type LocalExecutorLayout } from "./local-executor.ts";
@@ -54,6 +56,16 @@ function stdinEof(): Promise<void> {
   return (async () => {
     try { const reader = Bun.stdin.stream().getReader(); for (;;) if ((await reader.read()).done) return; } catch { /* closed */ }
   })();
+}
+
+const MODEL_WATCH_MS = 2_000;
+
+/** A digest of what the executor is told about models (providers, shared models); null when it cannot be read right now. Never a key or an address. */
+export function modelConfigDigest(root: string): string | null {
+  try {
+    const config = buildExecutorModelConfig(root);
+    return createHash("sha256").update(JSON.stringify({ models: config.runtimeModels, provisions: config.provisions })).digest("hex");
+  } catch { return null; }
 }
 
 export function modelReady(paths: VoxLoomPaths, ownerAccountId: string): boolean {
@@ -111,6 +123,7 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
 
   let host: AdminConsoleHost | null = null;
   let supervisor: ExecutorSupervisor | null = null;
+  let watcher: ReturnType<typeof setInterval> | null = null;
   const shutdown = options.exitWithParent === true ? Promise.race([options.shutdown(), stdinEof()]) : options.shutdown();
   try {
     // 5. The executor: an installed one (link configured by options/env) wins; otherwise ours, never beside dedicated isolation.
@@ -138,7 +151,17 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
     const origin = host.origin;
     if (layout !== null) {
       supervisor = new ExecutorSupervisor({ command: executorCommand(layout), env: executorEnvironment(env), isLive: () => host!.executorLive() });
+      let seenModelConfig = modelConfigDigest(paths.root);
       supervisor.start();
+      // The executor reads its model configuration (providers and models) once, when it starts. A provider added while we run (the
+      // add_model_provider Change, the Console, the CLI) would otherwise stay invisible to it until up is restarted: replace the child.
+      watcher = setInterval(() => {
+        const now = modelConfigDigest(paths.root);
+        if (now === null || now === seenModelConfig) return;
+        seenModelConfig = now;
+        void supervisor?.restart();
+      }, MODEL_WATCH_MS);
+      watcher.unref?.();
     }
     const executorState = (): UpExecutorState => external ? "external" : supervisor!.state;
 
@@ -189,6 +212,7 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
     return { code: UP_EXIT.failed };
   } finally {
     // The executor first (it holds credentials), then the console (removes endpoint.json), then the lock.
+    if (watcher !== null) clearInterval(watcher);
     try { await supervisor?.stop(); } catch { /* best effort */ }
     try { await host?.stop(); } catch (error) { err(`voxloom up: console stop reported ${error instanceof Error ? error.message : String(error)}\n`); }
     lock.release();

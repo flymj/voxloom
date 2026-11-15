@@ -49,12 +49,119 @@
   "capabilities": {
     "approvals": true,
     "bundles": true,
+    "changeFields": true,
+    "changes": true,
     "context": true,
     "conversations": true,
     "events": "sse",
     "files": true,
+    "hostApprovals": true,
+    "librarySkills": true,
+    "management": true,
     "runs": true,
     "tokenStreaming": true
+  },
+  "changes": {
+    "createFields": [
+      "args",
+      "tool"
+    ],
+    "decideFields": [
+      "decision",
+      "digest",
+      "fields"
+    ],
+    "fieldKeys": [
+      "label",
+      "name",
+      "secret"
+    ],
+    "fieldValueMaxChars": 8192,
+    "fieldsMax": 8,
+    "itemActions": [
+      "set",
+      "add",
+      "change",
+      "remove"
+    ],
+    "itemKeys": [
+      "action",
+      "after",
+      "before",
+      "field",
+      "key",
+      "label"
+    ],
+    "itemOptionalKeys": [
+      "text"
+    ],
+    "keys": [
+      "changeId",
+      "createdAt",
+      "digest",
+      "expiresAt",
+      "fields",
+      "items",
+      "origin",
+      "outcome",
+      "state",
+      "summary",
+      "tier",
+      "tool",
+      "undoable",
+      "undoneAt"
+    ],
+    "optionalAgentKey": "agent",
+    "optionalKeys": [
+      "failure",
+      "runId"
+    ],
+    "origins": [
+      "model",
+      "app"
+    ],
+    "page": {
+      "default": 50,
+      "max": 200
+    },
+    "pendingTtlMs": 600000,
+    "retentionMs": 86400000,
+    "states": [
+      "pending",
+      "approved",
+      "applied",
+      "rejected",
+      "expired",
+      "stale",
+      "failed"
+    ],
+    "tiers": [
+      "direct",
+      "confirm"
+    ],
+    "toolKeys": [
+      "area",
+      "description",
+      "fields",
+      "inputSchema",
+      "name",
+      "scope",
+      "tier",
+      "undo"
+    ],
+    "toolOptionalKeys": [
+      "confirmFor"
+    ],
+    "toolTiers": [
+      "read",
+      "direct",
+      "confirm"
+    ],
+    "toolUndo": [
+      "confirm",
+      "create",
+      "inverse"
+    ]
   },
   "context": {
     "kinds": [
@@ -89,6 +196,18 @@
     },
     "scanRuns": 1000,
     "titleMaxChars": 80
+  },
+  "errorBody": {
+    "detailsKeys": [
+      "toolCode"
+    ],
+    "keys": [
+      "code",
+      "message"
+    ],
+    "optionalKeys": [
+      "details"
+    ]
   },
   "errors": [
     {
@@ -161,12 +280,24 @@
     "maxFiles": 8,
     "maxTotalBytes": 2097152
   },
+  "librarySkills": {
+    "levels": [
+      "read",
+      "write",
+      "high"
+    ],
+    "rowKeys": [
+      "description",
+      "level",
+      "name"
+    ]
+  },
   "limits": {
     "idempotencyKey": 200,
     "input": 64000,
     "reply": 4000
   },
-  "revision": 3,
+  "revision": 4,
   "routes": [
     {
       "method": "GET",
@@ -186,6 +317,36 @@
     {
       "method": "POST",
       "path": "/bundles/preview",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/changes",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/changes",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/changes/:id",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/changes/:id",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/changes/:id/undo",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/changes/tools",
       "auth": true
     },
     {
@@ -232,6 +393,11 @@
       "method": "POST",
       "path": "/runs/:id/reply",
       "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/skills",
+      "auth": true
     }
   ],
   "runEvents": {
@@ -267,6 +433,22 @@
       "stream_lost"
     ]
   },
+  "runRequest": {
+    "fields": [
+      "agent",
+      "context",
+      "conversation",
+      "files",
+      "idempotencyKey",
+      "input",
+      "management"
+    ],
+    "management": {
+      "refusalCode": "scope_required",
+      "requiresPreset": "management",
+      "type": "boolean"
+    }
+  },
   "runViewKeys": [
     "agent",
     "approvals",
@@ -287,6 +469,9 @@
     "taskId",
     "team",
     "title"
+  ],
+  "runViewOptionalKeys": [
+    "changes"
   ],
   "sse": {
     "eventNames": [

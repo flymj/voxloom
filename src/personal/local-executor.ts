@@ -101,6 +101,8 @@ export class ExecutorSupervisor {
   #failed = false;
   #failures = 0;
   #timer: ReturnType<typeof setTimeout> | null = null;
+  /** The child a {@link restart} is replacing: its exit is not a failure and the next one starts at once. */
+  #replacing: Child | null = null;
 
   constructor(options: SupervisorOptions) {
     this.#options = {
@@ -123,7 +125,28 @@ export class ExecutorSupervisor {
     try { child = this.#options.spawn(this.#options.command, this.#options.env, this.#options.cwd); }
     catch { this.#afterExit(startedAt); return; }
     this.#child = child;
-    void child.exited.then(() => undefined, () => undefined).then(() => { if (this.#child === child) this.#child = null; this.#afterExit(startedAt); });
+    void child.exited.then(() => undefined, () => undefined).then(() => {
+      if (this.#child === child) this.#child = null;
+      if (this.#replacing === child) { this.#replacing = null; this.#failures = 0; this.#launch(); return; }
+      this.#afterExit(startedAt);
+    });
+  }
+
+  /**
+   * Replaces the running child with a fresh one (SIGTERM, SIGKILL after the grace period). The executor reads its model configuration when
+   * it starts, so a provider added since needs this. Runs in flight end as `executor_disconnected`; not a failure, no backoff. A child that
+   * is not running (starting, in backoff) is left to its own next start, which reads the current configuration anyway.
+   */
+  async restart(): Promise<void> {
+    const child = this.#child;
+    if (this.#stopping || this.#failed || child === null || this.#replacing !== null) return;
+    this.#replacing = child;
+    try { child.kill("SIGTERM"); } catch { /* already gone */ }
+    try { (child.stdin as { end?: () => unknown } | undefined)?.end?.(); } catch { /* closed */ }
+    const killed = new Promise<"timeout">((done) => { const timer = setTimeout(() => done("timeout"), this.#options.graceMs); timer.unref?.(); });
+    if ((await Promise.race([child.exited.then(() => "exited" as const, () => "exited" as const), killed])) === "timeout") {
+      try { child.kill("SIGKILL"); } catch { /* gone */ }
+    }
   }
 
   #afterExit(startedAt: number): void {

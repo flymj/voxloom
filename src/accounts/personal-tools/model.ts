@@ -118,6 +118,13 @@ export interface PersonalRequestSource {
   installation?: { installationId: string; hostAccountId: string; /** Recorded by the channel at admission; "group" tasks never receive the member's personal memory. */ conversationKind?: "direct" | "group" } | undefined;
   /** Trusted host-frozen published entry; identifies the publisher's capability binding, never a fabricated group. */
   mcpEntry?: { entryId: string; ownerAccountId: string; agentId: string; revision: number; fingerprint: string } | undefined;
+  /**
+   * Set by the server at admission, only for a run admitted through the Agent API door (`/api/agent/v1`) with a
+   * management-preset credential that asked for `management: true`. Never taken from a caller, model or remote MCP
+   * `submit_task`. Absent on every other run and on rows written before it existed: "not the owner door, no management".
+   * It is written only when management was granted, so the admission identity of an ordinary run is unchanged.
+   */
+  agentApi?: { management: true } | undefined;
 }
 /**
  * Rehearsal marker. A rehearsal task is admitted with this `connectionScope` prefix and the `web` provider. The source

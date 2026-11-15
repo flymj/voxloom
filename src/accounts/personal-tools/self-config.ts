@@ -12,6 +12,9 @@ import { SELF_CONFIG_KEYS, SelfExecutionError, selfUpdateConfigArgsSchema, type 
  * item, and the worker re-classifies against the current definition, so a stale or widened patch is refused there too.
  */
 export interface SelfApplyBody { expectedRevision: number; patch: Record<string, unknown>; acknowledged: string[]; actor: string; dryRun: boolean }
+/** The owner worker's revision restore (the Console's route): old revision's allowed fields become a new revision, CAS on `expectedRevision`. */
+export interface SelfRestoreBody { revision: number; expectedRevision: number; acknowledged: string[] }
+export type SelfRestoreAgent = (ownerAccountId: string, agentId: string, body: SelfRestoreBody) => Promise<{ status: number; body: unknown }>;
 export type SelfUpdateAgent = (ownerAccountId: string, agentId: string, body: SelfApplyBody) => Promise<{ status: number; body: unknown }>;
 
 /** Run origins that are not the owner's own interactive conversation: another Agent's agent_call or an external A2A caller. */
@@ -57,6 +60,18 @@ export async function updateAgentConfig(input: {
   if (input.updateAgent === undefined) throw new SelfExecutionError("self_unavailable");
   let response: { status: number; body: unknown };
   try {
+    // A model's change to the Agent's own instructions is the owner's call (D3): preview first, and a changed instructions item
+    // becomes an approval carrying the full text, whatever the classifier's tier for the Console's own edit is.
+    if (Object.hasOwn(patch, "instructions")) {
+      const preview = await input.updateAgent(request.agent.ownerAccountId, request.agent.agentId,
+        { expectedRevision: parsed.data.expected_revision, patch, acknowledged: [], actor: input.userId, dryRun: true });
+      const previewBody = typeof preview.body === "object" && preview.body !== null ? preview.body as Record<string, unknown> : {};
+      const previewItems = preview.status === 200 ? classifiedItems(previewBody.items) : null;
+      if (previewItems !== null && previewItems.some(item => item.field === "instructions")) {
+        const items = previewItems.map(item => item.field === "instructions" ? { ...item, tier: "confirm" as const } : item);
+        return { pending: { kind: "agent_config", expectedRevision: parsed.data.expected_revision, patch, items } };
+      }
+    }
     // Nothing is acknowledged here: a confirm-tier item is refused by the worker and becomes an owner approval instead.
     response = await input.updateAgent(request.agent.ownerAccountId, request.agent.agentId,
       { expectedRevision: parsed.data.expected_revision, patch, acknowledged: [], actor: input.userId, dryRun: false });

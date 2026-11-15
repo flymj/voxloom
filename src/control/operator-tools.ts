@@ -15,6 +15,7 @@ import {
   McpToolError, ok, optionalBoolean, optionalString, parseAgentRef, requireRevision, requireString, toolError, type ControlPrincipal, type ToolOutcome,
 } from "./catalog.ts";
 import type { ControlProposal } from "./execute.ts";
+import { executeAddModelProvider } from "./model-provider-tool.ts";
 import { mapAgentExportError } from "./agent-export-tools.ts";
 import type { AgentExportState } from "../agents/agent-export-store.ts";
 import type { AgentExportView, AgentImportResult } from "../agents/agent-export.ts";
@@ -39,6 +40,15 @@ export interface PlatformPort {
   defaultModel(): DefaultModelSelection | null;
   /** Sets (or clears with null) the platform default model under the provisions lock. */
   setDefaultModel(selection: DefaultModelSelection | null): Promise<DefaultModelResult>;
+  /** The provisioned provider with this id (label and registered models; never its endpoint or key), or null. */
+  modelProvider?(providerId: string): { label: string; models: string[] } | null;
+  /**
+   * Adds or updates one provider provision, shares all its models and, when no default model is effective, makes the first model the
+   * default: the provisions core the CLI and Console use, under the provisions lock. `apiKey` is the owner's; it is written to the
+   * provisions store like any other provider key and returned nowhere.
+   */
+  addModelProvider(input: { providerId: string; label: string; baseUrl: string; apiFormat: "openai" | "openai-responses" | "anthropic"; models: string[]; apiKey: string }): Promise<
+    { ok: true; created: boolean; defaultModel: DefaultModelSelection | null; defaultModelSet: boolean; restartRequired: boolean } | { ok: false; code: string; message: string }>;
   /** Agent exports accounts handed to the platform (E1). Absent where the deployment has no export service. */
   agentExports?: {
     list(state?: AgentExportState): AgentExportView[];
@@ -106,7 +116,7 @@ const installationView = (platform: PlatformPort, item: ReturnType<AdminService[
 });
 
 export async function executeOperatorTool(
-  name: string, args: Record<string, unknown>, principal: ControlPrincipal, platform: PlatformPort | undefined, context: { ownerConfirmed?: true } = {},
+  name: string, args: Record<string, unknown>, principal: ControlPrincipal, platform: PlatformPort | undefined, context: { ownerConfirmed?: true; ownerFields?: Readonly<Record<string, string>> } = {},
 ): Promise<ToolOutcome> {
   if (principal.operator !== true || platform === undefined) return toolError("operator_required", OPERATOR_REQUIRED_MESSAGE);
   const confirmed = context.ownerConfirmed === true;
@@ -319,6 +329,11 @@ export async function executeOperatorTool(
         }
         const settings = platform.writeSettings({ operatorAccounts: accountIds });
         return ok({ operatorAccounts: settings.operatorAccounts });
+      }
+      case "add_model_provider": {
+        // Reached only with the owner's approval and values (the field gate holds every other call); a call without them is refused again here.
+        if (!confirmed || context.ownerFields === undefined) return toolError("fields_required", "This operation needs a value only the owner can supply; use the app or Console.");
+        return await executeAddModelProvider(args, context.ownerFields, platform);
       }
       case "list_submitted_agent_exports": {
         if (platform.agentExports === undefined) return toolError("unavailable", "Agent export is unavailable in this deployment.");

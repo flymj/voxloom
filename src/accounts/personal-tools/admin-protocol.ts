@@ -37,12 +37,17 @@ export const ADMIN_REFUSAL_REASONS: Record<AdminRefusal, string> = {
 /** The `SELF_ERROR_CODES` entry that reports a refusal in describe and the 关于你自己 section. */
 export const adminRefusalCode = (refusal: AdminRefusal): `admin_${AdminRefusal}` => `admin_${refusal}`;
 
-/** Who may use voxloom_admin: the account itself, in a run it started, outside scheduled, delegated, shared-group and rehearsal runs. */
+/** Who may use voxloom_admin: the account itself, in a run it started (an MCP-provider run only when the Agent API door recorded management), outside scheduled, delegated, shared-group and rehearsal runs. */
 export function adminRefusal(input: {
-  provider: PersonalRequestSource["provider"]; authority: RunAuthority; delegated: boolean; sharedPlugins: boolean; rehearsal: boolean; wired: boolean;
+  provider: PersonalRequestSource["provider"];
+  /** The source's server-written marker: admitted through the Agent API door with a management credential that asked for it (`source.agentApi.management`). */
+  agentApiManagement: boolean;
+  authority: RunAuthority; delegated: boolean; sharedPlugins: boolean; rehearsal: boolean; wired: boolean;
 }): AdminRefusal | null {
   if (input.provider === "routine") return "scheduled_run";
-  if (input.provider === "agent" || input.provider === "a2a" || input.provider === "digital_twin" || input.provider === "mcp") return "delegated_run";
+  if (input.provider === "agent" || input.provider === "a2a" || input.provider === "digital_twin") return "delegated_run";
+  // A remote MCP run is delegated; only the Agent API's owner door with a management key and an explicit ask is not.
+  if (input.provider === "mcp" && !input.agentApiManagement) return "delegated_run";
   if (input.delegated) return "delegated_run";
   const { principal } = input.authority;
   if (principal.kind !== "account" || requesterAccountId(input.authority) !== principal.accountId) return "not_account_owner";

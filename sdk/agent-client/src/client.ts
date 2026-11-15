@@ -2,7 +2,7 @@ import { API_BASE_PATH, BUNDLE_MEDIA_TYPE, SSE_EVENT_NAMES } from "./constants.t
 import { AgentApiError, errorFromResponse } from "./errors.ts";
 import { readSse } from "./sse.ts";
 import { abortError, sleep } from "./util.ts";
-import type { AgentBackend, AgentInfo, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunView, StartRunInput } from "./types.ts";
+import type { AgentBackend, AgentInfo, ChangeInfo, ChangeTool, LibrarySkill, ChangeState, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunView, StartRunInput } from "./types.ts";
 
 export interface AgentClientOptions {
   /** Server origin such as `http://127.0.0.1:47821`. */
@@ -115,7 +115,8 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
       method: "POST",
       body: { agent: input.agent, input: input.input, idempotencyKey: input.idempotencyKey ?? crypto.randomUUID(),
         ...(input.context === undefined ? {} : { context: input.context }), ...(input.files === undefined ? {} : { files: input.files }),
-        ...(input.conversation === undefined ? {} : { conversation: input.conversation }) },
+        ...(input.conversation === undefined ? {} : { conversation: input.conversation }),
+        ...(input.management === undefined ? {} : { management: input.management }) },
     })).run,
     getRun: async (id) => (await json<{ run: RunView }>(runPath(id))).run,
     events,
@@ -137,6 +138,19 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
     },
     previewBundle: async (bytes, opts = {}) => (await json<{ plan: BundlePlan }>(`/bundles/preview${importQuery(opts)}`, { method: "POST", bytes })).plan,
     importBundle: async (bytes, opts) => (await json<{ imported: BundleImportResult }>(`/bundles/import${importQuery(opts)}`, { method: "POST", bytes })).imported,
+    createChange: async (input) => await json<{ result?: Record<string, unknown>; change: ChangeInfo }>("/changes", { method: "POST", body: { tool: input.tool, args: input.args ?? {} } }),
+    listChanges: async (opts) => {
+      const query = new URLSearchParams();
+      if (opts?.state !== undefined) query.set("state", opts.state satisfies ChangeState);
+      if (opts?.limit !== undefined) query.set("limit", String(opts.limit));
+      const text = query.toString();
+      return (await json<{ changes: ChangeInfo[] }>(`/changes${text === "" ? "" : `?${text}`}`)).changes;
+    },
+    getChange: async (id) => (await json<{ change: ChangeInfo }>(`/changes/${encodeURIComponent(id)}`)).change,
+    decideChange: async (id, input) => (await json<{ change: ChangeInfo }>(`/changes/${encodeURIComponent(id)}`, { method: "POST", body: { decision: input.decision, digest: input.digest, ...(input.fields === undefined ? {} : { fields: input.fields }) } })).change,
+    listChangeTools: async () => (await json<{ tools: ChangeTool[] }>("/changes/tools")).tools,
+    undoChange: async (id) => await json<{ change: ChangeInfo; agentRevision: number | null }>(`/changes/${encodeURIComponent(id)}/undo`, { method: "POST" }),
+    listLibrarySkills: async () => (await json<{ skills: LibrarySkill[] }>("/skills")).skills,
     cancel: async (id) => (await json<{ run: RunView }>(`${runPath(id)}/cancel`, { method: "POST" })).run,
   };
 }

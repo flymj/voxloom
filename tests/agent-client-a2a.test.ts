@@ -106,6 +106,7 @@ test("approve, conversations(), files and bundles are `unsupported` (client-side
   expect(await rejects(backend.approve("t", "a", { expectedRevision: 1, decision: "approve" }))).toMatchObject({ code: "unsupported", status: 0 });
   expect(await rejects(backend.conversations())).toMatchObject({ code: "unsupported" });
   expect(await rejects(backend.startRun({ agent: ref, input: "MARK-1 x", files: [{ name: "a.txt", mediaType: "text/plain", contentBase64: "YQ==" }] }))).toMatchObject({ code: "unsupported" });
+  expect(await rejects(backend.startRun({ agent: ref, input: "MARK-1 x", management: true }))).toMatchObject({ code: "unsupported" });
   expect(backend.exportBundle).toBeUndefined();
   expect(backend.previewBundle).toBeUndefined();
   expect(backend.importBundle).toBeUndefined();

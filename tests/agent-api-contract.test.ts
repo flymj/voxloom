@@ -17,6 +17,15 @@ test("the contract lists the closed error set and the owner-door routes", () => 
   expect(contract.routes.filter(route => !route.auth).map(route => route.path)).toEqual(["/meta"]);
   expect(contract.runViewKeys).toContain("taskId");
   expect(contract.runViewKeys).toContain("conversation");
-  expect(contract.revision).toBe(3);
+  expect(contract.revision).toBe(4);
+  expect(contract.capabilities.management).toBe(true);
+  // V2: Changes and owner-door host approvals ride on revision 4 with no new error code.
+  expect(contract.capabilities).toMatchObject({ changes: true, hostApprovals: true });
+  expect(contract.routes.filter(route => route.path.startsWith("/changes")).map(route => `${route.method} ${route.path}`)).toEqual([
+    "GET /changes", "POST /changes", "GET /changes/:id", "POST /changes/:id", "POST /changes/:id/undo", "GET /changes/tools",
+  ]);
+  expect(contract.changes.decideFields).toContain("digest");
+  expect(contract.runViewOptionalKeys).toEqual(["changes"]);
+  expect(contract.runRequest.fields).toContain("management");
   expect(contract.routes.map(route => route.path)).toEqual(expect.arrayContaining(["/conversations", "/conversations/:id/runs", "/agents/:ownerAccountId/:agentId/bundle", "/bundles/preview", "/bundles/import"]));
 });
