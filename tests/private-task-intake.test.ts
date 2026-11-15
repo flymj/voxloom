@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
+import { PersonalControlError } from "../src/accounts/personal-tools/control-validation.ts";
 import { Dispatcher } from "../src/dispatch/dispatcher.ts";
 import {
   PRIVATE_TASK_ACCOUNT_REQUIRED_TEXT,
@@ -163,7 +164,7 @@ test("redelivery keeps one intake and leaves acknowledgement to its single task 
   const inboxId = f.accept("e1");
   const dispatcher = new Dispatcher(f.dependencies());
   await dispatcher.tick();
-  f.fixture.registry.retryInbox(inboxId, "simulated lease expiry", 0);
+  f.fixture.registry.requeueInboxWithoutLease(inboxId, "simulated lease expiry", 0);
   await dispatcher.tick();
   await dispatcher.tick();
   expect(f.claim()).toHaveLength(1);
@@ -228,7 +229,7 @@ test("no port, or a throwing port, answers unavailable and never runs the conver
 
   const broken = taskFixture();
   broken.accept("e1");
-  await new Dispatcher(broken.dependencies({ async submit() { throw new Error("secret path /x"); } })).tick();
+  await new Dispatcher(broken.dependencies({ async submit() { throw new PersonalControlError("INVALID_INPUT", "secret path /x"); } })).tick();
   expect(broken.texts()).toEqual([PRIVATE_TASK_UNAVAILABLE_TEXT]);
   expect(broken.fixture.runtime.calls).toHaveLength(0);
   expect(broken.claim()).toHaveLength(0);
@@ -451,4 +452,63 @@ test("a private-task file message without a data root is answered with the media
   dependencies.channels.fetchInboundMedia = async () => ({ mime: "text/markdown", bytes: new Uint8Array([1]) });
   await new Dispatcher(dependencies).tick();
   expect(f.claim()).toHaveLength(0);
+});
+
+test("a retryable submit failure is retried with backoff: one intake, no unavailable reply, inbox completed", async () => {
+  const f = taskFixture();
+  const inboxId = f.accept("e1");
+  let calls = 0;
+  const port = createLedgerIntakePort(f.ledger);
+  const flaky: PrivateTaskIntakePort = { ...port, async submit(input) { calls += 1; if (calls <= 2) throw new Error("intake_timeout"); return port.submit(input); } };
+  const dispatcher = new Dispatcher(f.dependencies(flaky));
+  const base = Date.now();
+  await dispatcher.tick(base);
+  expect(f.fixture.registry.getInbox(inboxId)).toMatchObject({ status: "retry", attemptCount: 1 });
+  expect(f.texts()).toEqual([]);
+  await dispatcher.tick(base + 10_000);
+  expect(f.fixture.registry.getInbox(inboxId)).toMatchObject({ status: "retry", attemptCount: 2 });
+  await dispatcher.tick(base + 20_000);
+  expect(f.fixture.registry.getInbox(inboxId)).toMatchObject({ status: "completed", attemptCount: 3 });
+  expect(calls).toBe(3);
+  expect(f.claim()).toHaveLength(1);
+  expect(f.texts()).toEqual([]);
+  expect(f.fixture.runtime.calls).toHaveLength(0);
+});
+
+test("a permanently refused submit gets the unavailable reply at once", async () => {
+  for (const error of [new PersonalControlError("CONFLICT"), new PersonalControlError("INVALID_INPUT"), new Error("intake_invalid")]) {
+    const f = taskFixture();
+    const inboxId = f.accept("e1");
+    await new Dispatcher(f.dependencies({ async submit() { throw error; } })).tick();
+    expect(f.fixture.registry.getInbox(inboxId)).toMatchObject({ status: "completed", attemptCount: 1 });
+    expect(f.texts()).toEqual([PRIVATE_TASK_UNAVAILABLE_TEXT]);
+  }
+});
+
+test("exhausted submit attempts send the unavailable reply once and complete", async () => {
+  const f = taskFixture();
+  const inboxId = f.accept("e1");
+  let calls = 0;
+  const dispatcher = new Dispatcher(f.dependencies({ async submit() { calls += 1; throw new Error("intake_unavailable"); } }));
+  const base = Date.now();
+  for (let i = 0; i < 5; i++) await dispatcher.tick(base + i * 10_000);
+  expect(calls).toBe(3);
+  expect(f.fixture.registry.getInbox(inboxId)).toMatchObject({ status: "completed", attemptCount: 3 });
+  expect(f.texts()).toEqual([PRIVATE_TASK_UNAVAILABLE_TEXT]);
+});
+
+test("a pass whose lease was taken over cannot complete the inbox", async () => {
+  const f = taskFixture();
+  const inboxId = f.accept("e1");
+  const registry = f.fixture.registry;
+  const base = Date.now();
+  const dispatcher = new Dispatcher(f.dependencies({
+    async submit() {
+      // Lease expires and another worker re-claims while this pass is in flight.
+      expect(registry.claimInbox("other-worker", base + 1_000, 100)?.attemptCount).toBe(2);
+      return { created: true };
+    },
+  }));
+  await dispatcher.tick(base);
+  expect(registry.getInbox(inboxId)).toMatchObject({ status: "processing", leaseOwner: "other-worker", attemptCount: 2 });
 });

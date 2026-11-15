@@ -1558,6 +1558,81 @@ describe("registry", () => {
     );
   });
 
+  describe("inbox terminal writes are fenced by the lease", () => {
+    const lease = (owner: string, attempt: number) => ({ owner, attempt });
+
+    test("the current holder completes, retries and dead-letters its own claim", () => {
+      const registry = createRegistry();
+      const accepted = registry.acceptEvent(mentionedEvent());
+      const claimed = registry.claimInbox("worker-a", 10, 100)!;
+      expect(registry.retryInbox(accepted.inboxId, lease("worker-a", claimed.attemptCount), "e", 0)).toBe(true);
+      expect(registry.getInbox(accepted.inboxId)?.status).toBe("retry");
+      const second = registry.claimInbox("worker-a", 20, 100)!;
+      expect(registry.completeInbox(accepted.inboxId, lease("worker-a", second.attemptCount))).toBe(true);
+      expect(registry.getInbox(accepted.inboxId)?.status).toBe("completed");
+      const other = registry.acceptEvent({ ...mentionedEvent(), transportEventId: "m-dead" });
+      const third = registry.claimInbox("worker-a", 30, 100)!;
+      expect(third.inboxId).toBe(other.inboxId);
+      expect(registry.deadLetterInbox(other.inboxId, lease("worker-a", third.attemptCount), "boom")).toBe(true);
+      expect(registry.getInbox(other.inboxId)?.status).toBe("dead");
+    });
+
+    test.each([
+      ["a different owner re-claimed", "worker-b"],
+      ["the same owner re-claimed", "worker-a"],
+    ])("a stale holder cannot write after %s", (_name, secondOwner) => {
+      const registry = createRegistry();
+      const accepted = registry.acceptEvent(mentionedEvent());
+      const first = registry.claimInbox("worker-a", 10, 100)!;
+      const second = registry.claimInbox(secondOwner, 111, 100)!;
+      expect(second.attemptCount).toBe(first.attemptCount + 1);
+      const stale = lease("worker-a", first.attemptCount);
+      expect(registry.completeInbox(accepted.inboxId, stale)).toBe(false);
+      expect(registry.retryInbox(accepted.inboxId, stale, "late", 0)).toBe(false);
+      expect(registry.deadLetterInbox(accepted.inboxId, stale, "late")).toBe(false);
+      expect(registry.getInbox(accepted.inboxId)).toMatchObject({
+        status: "processing", leaseOwner: secondOwner, attemptCount: second.attemptCount, lastError: "",
+      });
+      expect(registry.completeInbox(accepted.inboxId, lease(secondOwner, second.attemptCount))).toBe(true);
+    });
+
+    test("a terminal write on a row that is not processing changes nothing", () => {
+      const registry = createRegistry();
+      const accepted = registry.acceptEvent(mentionedEvent());
+      expect(registry.completeInbox(accepted.inboxId, lease("worker-a", 0))).toBe(false);
+      expect(registry.getInbox(accepted.inboxId)?.status).toBe("pending");
+    });
+
+    test("the unclaimed entry point completes pending and retry rows and refuses processing ones", () => {
+      const registry = createRegistry();
+      const pending = registry.acceptEvent(mentionedEvent());
+      expect(registry.completeUnclaimedInbox(pending.inboxId)).toBe(true);
+      expect(registry.getInbox(pending.inboxId)?.status).toBe("completed");
+      expect(registry.completeUnclaimedInbox(pending.inboxId)).toBe(false);
+
+      const retry = registry.acceptEvent({ ...mentionedEvent(), transportEventId: "m-retry" });
+      const claimed = registry.claimInbox("worker-a", 10, 100)!;
+      registry.retryInbox(retry.inboxId, lease("worker-a", claimed.attemptCount), "e", 0);
+      expect(registry.completeUnclaimedInbox(retry.inboxId)).toBe(true);
+
+      const leased = registry.acceptEvent({ ...mentionedEvent(), transportEventId: "m-leased" });
+      const held = registry.claimInbox("worker-a", 10, 100)!;
+      expect(held.inboxId).toBe(leased.inboxId);
+      expect(registry.completeUnclaimedInbox(leased.inboxId)).toBe(false);
+      expect(registry.getInbox(leased.inboxId)).toMatchObject({ status: "processing", leaseOwner: "worker-a" });
+    });
+
+    test("the lease-less requeue refuses a live lease and accepts an expired one", () => {
+      const registry = createRegistry();
+      const accepted = registry.acceptEvent(mentionedEvent());
+      registry.claimInbox("worker-a", 10, 100);
+      expect(registry.requeueInboxWithoutLease(accepted.inboxId, "x", 0, 50)).toBe(false);
+      expect(registry.getInbox(accepted.inboxId)?.status).toBe("processing");
+      expect(registry.requeueInboxWithoutLease(accepted.inboxId, "x", 0, 111)).toBe(true);
+      expect(registry.getInbox(accepted.inboxId)).toMatchObject({ status: "retry", leaseOwner: null });
+    });
+  });
+
   test("foreground claim admission is atomic and capacity bounded", () => {
     const registry = createRegistry();
     const first = registry.admitCodingTaskSchedule({
@@ -1737,7 +1812,7 @@ describe("registry", () => {
   test("retries outbound without reopening the completed inbox", () => {
     const registry = createRegistry();
     const accepted = registry.acceptEvent(mentionedEvent());
-    registry.completeInbox(accepted.inboxId);
+    registry.completeUnclaimedInbox(accepted.inboxId);
     const outbound = registry.enqueueOutbound({
       inboxId: accepted.inboxId,
       connectionId: "c1",

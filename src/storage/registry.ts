@@ -999,6 +999,12 @@ export interface InstallationBindingOptions {
   dreamTimeOverride?: string | null;
 }
 
+/** Fencing token of one claim: the claiming owner and the attempt_count that claim produced. */
+export interface InboxLease {
+  owner: string;
+  attempt: number;
+}
+
 export interface InboxRecord {
   inboxId: string;
   event: ChannelEvent;
@@ -6669,30 +6675,65 @@ export class Registry {
     return this.getInbox(inboxId)!;
   }
 
-  retryInbox(inboxId: string, error: string, availableAt: number): void {
-    this.updateInboxStatus(inboxId, "retry", error, availableAt);
+  /**
+   * Terminal writes by a lease holder are fenced by (lease_owner, attempt_count): attempt_count rises on
+   * every claim, so it is the fencing token even when the same owner string re-claims. They return false
+   * (and change nothing) when the lease was lost; callers must not treat that as an error.
+   */
+  retryInbox(inboxId: string, lease: InboxLease, error: string, availableAt: number): boolean {
+    return this.#fencedInboxWrite(inboxId, lease, "retry", error, availableAt);
   }
 
-  completeInbox(inboxId: string, options: { diagnostic?: string } = {}): void {
-    this.updateInboxStatus(inboxId, "completed", options.diagnostic ?? "", Date.now());
+  completeInbox(inboxId: string, lease: InboxLease, options: { diagnostic?: string } = {}): boolean {
+    return this.#fencedInboxWrite(inboxId, lease, "completed", options.diagnostic ?? "", Date.now());
   }
 
-  deadLetterInbox(inboxId: string, error: string): void {
-    this.updateInboxStatus(inboxId, "dead", error, Date.now());
+  deadLetterInbox(inboxId: string, lease: InboxLease, error: string): boolean {
+    return this.#fencedInboxWrite(inboxId, lease, "dead", error, Date.now());
   }
 
-  private updateInboxStatus(
+  /**
+   * Completes a row that was never claimed (status pending or retry), e.g. an event answered by the channel
+   * adapter itself. Returns false when the row is in any other state, including processing.
+   */
+  completeUnclaimedInbox(inboxId: string, options: { diagnostic?: string } = {}): boolean {
+    const changed = this.db
+      .query(
+        `UPDATE inbox SET status='completed',last_error=?,available_at=?,lease_owner=NULL,lease_until=NULL,updated_at=?
+         WHERE inbox_id=? AND status IN ('pending','retry') AND lease_until IS NULL`,
+      )
+      .run((options.diagnostic ?? "").slice(0, 2_000), Date.now(), Date.now(), inboxId);
+    return Number(changed.changes) === 1;
+  }
+
+  /**
+   * Fixture/diagnostic entry point that puts a row back to retry without holding its lease (simulating a
+   * lost worker). Refuses a row that is processing under a live lease; an expired lease is allowed.
+   */
+  requeueInboxWithoutLease(inboxId: string, error: string, availableAt: number, now: number = Date.now()): boolean {
+    const changed = this.db
+      .query(
+        `UPDATE inbox SET status='retry',last_error=?,available_at=?,lease_owner=NULL,lease_until=NULL,updated_at=?
+         WHERE inbox_id=? AND NOT (status='processing' AND lease_until>=?)`,
+      )
+      .run(error.slice(0, 2_000), availableAt, Date.now(), inboxId, now);
+    return Number(changed.changes) === 1;
+  }
+
+  #fencedInboxWrite(
     inboxId: string,
+    lease: InboxLease,
     status: InboxRecord["status"],
     error: string,
     availableAt: number,
-  ): void {
+  ): boolean {
     const changed = this.db
       .query(
-        "UPDATE inbox SET status=?,last_error=?,available_at=?,lease_owner=NULL,lease_until=NULL,updated_at=? WHERE inbox_id=?",
+        `UPDATE inbox SET status=?,last_error=?,available_at=?,lease_owner=NULL,lease_until=NULL,updated_at=?
+         WHERE inbox_id=? AND status='processing' AND lease_owner=? AND attempt_count=?`,
       )
-      .run(status, error.slice(0, 2_000), availableAt, Date.now(), inboxId);
-    if (Number(changed.changes) !== 1) throw new Error(`inbox ${inboxId} not found`);
+      .run(status, error.slice(0, 2_000), availableAt, Date.now(), inboxId, lease.owner, lease.attempt);
+    return Number(changed.changes) === 1;
   }
 
   #revokeHostCapabilityGrants(installationId: string, now: number): void {

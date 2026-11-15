@@ -5,6 +5,7 @@ import { resolveWebAccess, type WebAccessResolution } from "../web/resolve-web-a
 import { GroupRunTrace, type GroupTraceSink } from "./group-run-trace.ts";
 import { authorityDetail } from "../accounts/run-authority.ts";
 import { PLATFORM_OWNER_ACCOUNT_ID } from "../accounts/personal-tools/channel-ledger.ts";
+import { PersonalControlError } from "../accounts/personal-tools/control-validation.ts";
 import { traceFailure } from "../trace/run-trace.ts";
 import { groupSkillInstallAccount } from "../skills/group-skill-install.ts";
 import type { SharedMcpPrompt } from "./shared-mcp-confirm.ts";
@@ -52,6 +53,7 @@ import {
   type InboxRecord,
   type OutboundRecord,
   type Registry,
+  type InboxLease,
 } from "../storage/registry.ts";
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import type { ConversationMessageRecord, WorkspaceStore } from "../workspaces/workspace-store.ts";
@@ -332,6 +334,18 @@ export interface DispatcherDependencies {
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Whether a failed private-task submit was a refusal of the input itself (never worth retrying). The local ledger
+ * port throws PersonalControlError (INVALID_INPUT, CONFLICT); the worker port rejects with Error(message = the
+ * refusal code). Everything else (ledger busy or unavailable, IPC timeout, link down, intake_failed, unknown) is retryable.
+ */
+function privateTaskSubmitRefused(error: unknown): boolean {
+  if (error instanceof PersonalControlError) return error.code === "INVALID_INPUT" || error.code === "CONFLICT";
+  return error instanceof Error && [
+    "intake_invalid", "intake_account_mismatch", "intake_connection_invalid", "intake_installation_invalid",
+  ].includes(error.message);
 }
 
 function retryDelay(attemptCount: number): number {
@@ -661,7 +675,7 @@ export class Dispatcher {
       body: { text, format: "text" },
       availableAt: now,
     });
-    this.#registry.completeInbox(inbox.inboxId);
+    this.#completeInbox(inbox);
     return true;
   }
 
@@ -841,6 +855,33 @@ export class Dispatcher {
     }
   }
 
+  /** Fenced terminal writes: the lease is the claim this worker is processing. A stale write changes nothing. */
+  #lease(inbox: InboxRecord): InboxLease {
+    return { owner: this.#workerId, attempt: inbox.attemptCount };
+  }
+
+  #warnStale(inbox: InboxRecord, write: string): void {
+    console.warn(`inbox ${inbox.inboxId} attempt ${inbox.attemptCount}: ${write} skipped, lease no longer held`);
+  }
+
+  #completeInbox(inbox: InboxRecord, options: { diagnostic?: string } = {}): boolean {
+    const ok = this.#registry.completeInbox(inbox.inboxId, this.#lease(inbox), options);
+    if (!ok) this.#warnStale(inbox, "complete");
+    return ok;
+  }
+
+  #retryInbox(inbox: InboxRecord, error: string, availableAt: number): boolean {
+    const ok = this.#registry.retryInbox(inbox.inboxId, this.#lease(inbox), error, availableAt);
+    if (!ok) this.#warnStale(inbox, "retry");
+    return ok;
+  }
+
+  #deadLetterInbox(inbox: InboxRecord, error: string): boolean {
+    const ok = this.#registry.deadLetterInbox(inbox.inboxId, this.#lease(inbox), error);
+    if (!ok) this.#warnStale(inbox, "dead-letter");
+    return ok;
+  }
+
   async #processInbox(inbox: InboxRecord, now: number): Promise<void> {
     const event = inbox.event;
     // Step trace of this message's run (null until its installation is known); counters of the shared-MCP grant at close.
@@ -848,6 +889,16 @@ export class Dispatcher {
     const modelFailures = new ModelFailureTracker();
     let mcpBudget: { write_calls: number; high_calls: number; total_calls: number } | null = null;
     try {
+      // A lease lost since the claim (re-claimed in or out of process) means another pass owns this inbox.
+      const current = this.#registry.getInbox(inbox.inboxId);
+      if (
+        current === null ||
+        current.status !== "processing" ||
+        current.leaseOwner !== this.#workerId ||
+        current.attemptCount !== inbox.attemptCount
+      ) {
+        return;
+      }
       if (this.#admitInbox?.(inbox.inboxId) === false) return;
       const roomPrompt = event.provider === "chat" ? chatRoomPrompt(this.#registry, inbox.inboxId) : null;
       // Aerie → VoxLoom push intent (design 2026-09-28): a Chat turn carrying
@@ -885,12 +936,12 @@ export class Dispatcher {
               event.conversationId,
             seenAt: event.receivedAt,
           });
-          this.#registry.completeInbox(inbox.inboxId);
+          this.#completeInbox(inbox);
           return;
         }
         this.#registry.discoverAndInstallDirect(event);
       } else {
-        this.#registry.completeInbox(inbox.inboxId);
+        this.#completeInbox(inbox);
         return;
       }
 
@@ -920,7 +971,7 @@ export class Dispatcher {
         ) {
           this.#enqueuePlain(inbox, hint, now);
         }
-        this.#registry.completeInbox(inbox.inboxId);
+        this.#completeInbox(inbox);
         return;
       }
 
@@ -991,7 +1042,7 @@ export class Dispatcher {
       if (channelConversation && !publicReadConversation) {
         const channelAgent = this.#registry.resolveInstallationAgent(installation);
         if (!installation.enabled || channelAgent === null || !channelAgent.enabled) {
-          this.#registry.completeInbox(inbox.inboxId);
+          this.#completeInbox(inbox);
           return;
         }
         await this.#handlePrivateTaskInbox(inbox, installation, channelAgent, now, trace);
@@ -1025,7 +1076,7 @@ export class Dispatcher {
       const agent = admission === null ? this.#registry.resolveInstallationAgent(installation)
         : this.#registry.getAgentRevision(admission.agentId, admission.agentRevision);
       if (!installation.enabled || agent === null || !agent.enabled) {
-        this.#registry.completeInbox(inbox.inboxId);
+        this.#completeInbox(inbox);
         return;
       }
       if (!publicReadConversation && installation.taskMode === "private_task" && admission === null) {
@@ -1096,7 +1147,7 @@ export class Dispatcher {
           }
           workspace?.markInboundMessageReplied(inbox.inboxId);
           personalStore?.markInboundMessageReplied(inbox.inboxId);
-          this.#registry.completeInbox(inbox.inboxId);
+          this.#completeInbox(inbox);
           return;
         }
       }
@@ -1120,7 +1171,7 @@ export class Dispatcher {
             this.#enqueuePlain(inbox, pushReply.text, now);
           }
           workspace?.markInboundMessageReplied(inbox.inboxId);
-          this.#registry.completeInbox(inbox.inboxId);
+          this.#completeInbox(inbox);
           return;
         }
         const controlReply = pushReply !== null ? pushReply.text
@@ -1145,7 +1196,7 @@ export class Dispatcher {
             sourceForgetEpoch: workspace?.memory().forgetEpoch() ?? null,
           });
           workspace?.markInboundMessageReplied(inbox.inboxId);
-          this.#registry.completeInbox(inbox.inboxId);
+          this.#completeInbox(inbox);
           return;
         }
       }
@@ -1172,7 +1223,7 @@ export class Dispatcher {
         event.messageType === "unsupported" ||
         (event.text.trim() === "" && (event.attachments ?? []).length === 0)
       ) {
-        this.#registry.completeInbox(inbox.inboxId);
+        this.#completeInbox(inbox);
         return;
       }
 
@@ -1180,7 +1231,7 @@ export class Dispatcher {
       if (!imageInputSupported && (event.attachments ?? []).some(attachment => attachment.kind === "image")) {
         this.#enqueuePlain(inbox, IMAGE_INPUT_UNSUPPORTED_HINT, now);
         workspace?.markInboundMessageReplied(inbox.inboxId);
-        this.#registry.completeInbox(inbox.inboxId);
+        this.#completeInbox(inbox);
         return;
       }
       const inboundAttachments = roomPrompt === null ? await this.#resolveInboundAttachments({
@@ -1193,14 +1244,14 @@ export class Dispatcher {
 
       const connection = this.#registry.getConnection(event.connectionId);
       if (connection === null || !connection.enabled) {
-        this.#registry.completeInbox(inbox.inboxId);
+        this.#completeInbox(inbox);
         return;
       }
       const capabilities = this.#channels.capabilities(event.connectionId);
       if (event.conversationKind === "direct" && !capabilities.directSend) {
         this.#enqueuePlain(inbox, STREAMING_SETUP_HINT, now);
         workspace?.markInboundMessageReplied(inbox.inboxId);
-        this.#registry.completeInbox(inbox.inboxId);
+        this.#completeInbox(inbox);
         return;
       }
 
@@ -1305,7 +1356,7 @@ export class Dispatcher {
           if (route.kind === "coding") {
             if (route.task.messageProtocolVersion === 1) {
               this.#enqueuePlain(inbox, route.message, now);
-              this.#registry.completeInbox(inbox.inboxId);
+              this.#completeInbox(inbox);
               return;
             }
             if (route.ownership === "terminal" || route.ownership === "foreign_owned") {
@@ -1315,7 +1366,7 @@ export class Dispatcher {
                 inboxId: inbox.inboxId,
                 target: processingTarget,
               });
-              this.#registry.completeInbox(inbox.inboxId);
+              this.#completeInbox(inbox);
               return;
             }
             if (route.ownership === "foreground_owned") {
@@ -1337,7 +1388,7 @@ export class Dispatcher {
                   acknowledgement: fallback,
                   now,
                 });
-                this.#registry.completeInbox(inbox.inboxId);
+                this.#completeInbox(inbox);
                 try {
                   await deliverCodingTaskMessageNow({
                     registry: this.#registry,
@@ -1384,7 +1435,7 @@ export class Dispatcher {
                 now,
               });
             }
-            this.#registry.completeInbox(inbox.inboxId);
+            this.#completeInbox(inbox);
             try {
               const taskStore = this.#workspaces!.open(installation);
               const eventSourced = taskStore
@@ -1454,7 +1505,7 @@ export class Dispatcher {
           } else {
             this.#enqueuePlain(inbox, route.message, now);
           }
-          this.#registry.completeInbox(inbox.inboxId);
+          this.#completeInbox(inbox);
           return;
         }
       }
@@ -1466,7 +1517,7 @@ export class Dispatcher {
       ) {
         this.#enqueuePlain(inbox, STREAMING_SETUP_HINT, now);
         workspace?.markInboundMessageReplied(inbox.inboxId);
-        this.#registry.completeInbox(inbox.inboxId);
+        this.#completeInbox(inbox);
         return;
       }
 
@@ -2024,7 +2075,7 @@ export class Dispatcher {
         this.#enqueueRunResult(inbox, deliveredRun, now, answerPolicy);
         trace.step("channel.delivered", "最终回复已入发送队列", { kind: "final", via: "outbox", delivery_id: this.#registry.getOutboundByInbox(inbox.inboxId)?.outboundId ?? null });
       } else {
-        this.#registry.completeInbox(inbox.inboxId);
+        this.#completeInbox(inbox);
         trace.step("channel.delivered", "最终回复已投递", { kind: "final", via: "stream" });
       }
       trace.flush(true);
@@ -2042,8 +2093,7 @@ export class Dispatcher {
           effect.reactionState === "removal_failed" ||
           effect.reactionState === "removal_requested")
       ) {
-        this.#registry.retryInbox(
-          inbox.inboxId,
+        this.#retryInbox(inbox,
           errorText(error),
           now + retryDelay(inbox.attemptCount),
         );
@@ -2082,8 +2132,7 @@ export class Dispatcher {
                 recoveryEffect.reactionState === "removal_failed" ||
                 recoveryEffect.reactionState === "removal_requested")
             ) {
-              this.#registry.retryInbox(
-                inbox.inboxId,
+              this.#retryInbox(inbox,
                 errorText(recoveryError),
                 now + retryDelay(inbox.attemptCount),
               );
@@ -2092,7 +2141,7 @@ export class Dispatcher {
             presented = false;
           }
         }
-        if (presented) this.#registry.completeInbox(inbox.inboxId);
+        if (presented) this.#completeInbox(inbox);
         else {
           this.#enqueueRunResult(
             inbox,
@@ -2104,8 +2153,7 @@ export class Dispatcher {
         }
         trace?.flush(true);
       } else {
-        this.#registry.retryInbox(
-          inbox.inboxId,
+        this.#retryInbox(inbox,
           errorText(error),
           now + retryDelay(inbox.attemptCount),
         );
@@ -2154,7 +2202,7 @@ export class Dispatcher {
     let task = store.getCodingTask(input.task.taskId);
     const schedule = this.#registry.getCodingTaskSchedule(input.task.taskId);
     if (task === null || schedule === null) {
-      this.#registry.completeInbox(input.inbox.inboxId);
+      this.#completeInbox(input.inbox);
       return;
     }
     const terminal =
@@ -2222,7 +2270,7 @@ export class Dispatcher {
             messageType: "coding",
             sourceForgetEpoch: store.getCodingTaskSourceForgetEpoch(task.taskId),
           });
-          this.#registry.completeInbox(input.inbox.inboxId);
+          this.#completeInbox(input.inbox);
           return;
         }
       } catch {
@@ -2247,7 +2295,7 @@ export class Dispatcher {
         task,
         Date.now(),
       );
-      this.#registry.completeInbox(input.inbox.inboxId);
+      this.#completeInbox(input.inbox);
       return;
     }
     if (
@@ -2266,7 +2314,7 @@ export class Dispatcher {
         patch: { completionDelivery: "proactive_required" },
       });
     }
-    this.#registry.completeInbox(input.inbox.inboxId);
+    this.#completeInbox(input.inbox);
   }
 
   #terminalFailure(inbox: InboxRecord, error: unknown): RunReceipt {
@@ -2276,7 +2324,7 @@ export class Dispatcher {
       inbox.event.conversationId,
     );
     if (installation === null) {
-      this.#registry.deadLetterInbox(inbox.inboxId, errorText(error));
+      this.#deadLetterInbox(inbox, errorText(error));
       throw error;
     }
     const existing = this.#registry.getRun(inbox.inboxId);
@@ -2320,7 +2368,7 @@ export class Dispatcher {
     pathPolicy?: PublicPathPolicy,
   ): void {
     this.#enqueuePlain(inbox, outboundBody(run).text, now, pathPolicy);
-    this.#registry.completeInbox(inbox.inboxId);
+    this.#completeInbox(inbox);
   }
 
   /** Owner-library entries plus group grants for one foreground run; null for chat-only and push-intent turns. */
@@ -2446,7 +2494,7 @@ export class Dispatcher {
       // Keep the failure visible even when the callback also contains user text.
       this.#enqueuePlain(input.inbox, inboundMediaFailureHint(failure, failureSubject), input.now);
       input.workspace?.markInboundMessageReplied(input.inbox.inboxId);
-      this.#registry.completeInbox(input.inbox.inboxId, { diagnostic: JSON.stringify(failure) });
+      this.#completeInbox(input.inbox, { diagnostic: JSON.stringify(failure) });
       return null;
     }
     return images;
@@ -2640,6 +2688,7 @@ export class Dispatcher {
       workbenchAccountId: configured?.workbenchAccountId ?? null,
       robots: this.#registry.notifyRobots().activeRobotsForAgent(agent.agentId),
     });
+    let retryHandoff: string | null = null;
     if (decision.action === "refuse") {
       handoff = { ...handoff, outcome: "refused" };
       this.#enqueuePlain(inbox, decision.text, now);
@@ -2655,17 +2704,29 @@ export class Dispatcher {
         }
       } catch (error) {
         created = null;
-        handoff = { ...handoff, outcome: "failed", code: traceFailure(error).code };
+        const code = traceFailure(error).code;
+        // Submission is idempotent on the message identity, so an unknown or transient failure is safe to retry;
+        // only input the intake refuses ends the hand-off at once. No unavailable reply is queued while retrying.
+        if (!privateTaskSubmitRefused(error) && inbox.attemptCount < this.#maxAttempts) {
+          handoff = { ...handoff, outcome: "retry", attempt: inbox.attemptCount, code };
+          retryHandoff = errorText(error);
+        } else {
+          handoff = { ...handoff, outcome: "failed", code };
+        }
       }
       // The task card owns acceptance, progress and the final state. A separate acknowledgement would create a second card.
-      if (created === null) this.#enqueuePlain(inbox, PRIVATE_TASK_UNAVAILABLE_TEXT, now);
+      if (created === null && retryHandoff === null) this.#enqueuePlain(inbox, PRIVATE_TASK_UNAVAILABLE_TEXT, now);
     }
     if (trace !== null) {
-      trace.step("run.handoff", "已移交私人任务", handoff, handoff.outcome === "failed" ? "error" : "info");
+      trace.step("run.handoff", "已移交私人任务", handoff, handoff.outcome === "failed" ? "error" : handoff.outcome === "retry" ? "warn" : "info");
       trace.commit();
       trace.flush(true);
     }
-    this.#registry.completeInbox(inbox.inboxId);
+    if (retryHandoff !== null) {
+      this.#retryInbox(inbox, retryHandoff, now + retryDelay(inbox.attemptCount));
+      return;
+    }
+    this.#completeInbox(inbox);
   }
 
   #enqueuePlain(
