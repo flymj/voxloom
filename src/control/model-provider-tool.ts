@@ -72,10 +72,22 @@ export async function executeAddModelProvider(
     return toolError("unavailable", "The model provider could not be saved; nothing was changed. Try again, or use `voxloom provisions add-provider`.");
   }
   if (!result.ok) return toolError(result.code, result.message.split(apiKey).join("[redacted]").split(apiKey.trim()).join("[redacted]"));
+  // Truthful about when the executor can use it: now (replaced within seconds), after current tasks finish, or when the operator restarts it.
+  const refresh = result.executorRefresh ?? (result.restartRequired ? "restart_required" : "immediate");
+  const busy = result.executorBusy;
+  const executorNote = refresh === "immediate"
+    ? "Nothing is running, so the executor is replaced within a few seconds and the new models are usable then. (If a task starts in those seconds the replacement waits for it.)"
+    : refresh === "deferred"
+      ? `The provider is saved, but the running executor has not picked it up: it is replaced only when no task is running and none is waiting on a question, so no work is ended${busy === undefined ? "" : ` (now: ${busy.liveRuns} running, ${busy.parkedTasks} waiting on a question)`}. The new models become usable after those tasks finish, are answered, or are cancelled; a task waiting for an answer expires after 72 hours.`
+      : "The provider is saved, but the executor reads models only when it starts: the operator must restart it before the new models are usable.";
   return ok({
     providerId: checked.value.providerId, models: checked.value.models, shared: true, created: result.created,
     defaultModel: result.defaultModel, defaultModelSet: result.defaultModelSet,
-    // The running server re-reads provisions on its own; `restartRequired` is true only if that were not so.
+    // `restartRequired` is true only when the operator must restart the executor (one that `voxloom up` does not supervise).
     restartRequired: result.restartRequired,
+    // Additive: which of the three cases holds (see executorNote).
+    executorRefresh: refresh,
+    ...(busy === undefined ? {} : { executorBusy: busy }),
+    executorNote,
   });
 }

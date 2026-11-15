@@ -6,7 +6,7 @@ import { join } from "node:path";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import { PLATFORM_DEFAULT_MODEL_ID } from "../config/managed-model-selection.ts";
 import { readSettings } from "../config/settings.ts";
-import { startAdminConsole, resolveExecutorConfig, type AdminConsoleHost } from "../admin/console-server.ts";
+import { startAdminConsole, resolveExecutorConfig, type AdminConsoleHost, type ExecutorWork } from "../admin/console-server.ts";
 import { readEndpointFile } from "../admin/endpoint-file.ts";
 import { computeRequireDedicated } from "../accounts/personal-tools/channel-admission.ts";
 import { resolveDispatchModel } from "../accounts/personal-tools/agent-run.ts";
@@ -66,6 +66,43 @@ export function modelConfigDigest(root: string): string | null {
     const config = buildExecutorModelConfig(root);
     return createHash("sha256").update(JSON.stringify({ models: config.runtimeModels, provisions: config.provisions })).digest("hex");
   } catch { return null; }
+}
+
+export interface ModelRefreshOptions {
+  digest: () => string | null;
+  initial: string | null;
+  work: () => ExecutorWork;
+  restart: () => Promise<void> | void;
+  onDeferred?: (work: ExecutorWork) => void;
+  onReplaced?: () => void;
+}
+
+/**
+ * Replace-when-idle for the supervised executor. A changed model digest sets a pending replacement that survives until it is carried out;
+ * each tick carries it out only when the executor holds no run and has no task parked on it (`work()`, whose `unknown` counts as busy).
+ * A busy executor is never replaced: the replacement waits, however long that is, so no work is silently lost (a parked question expires on
+ * its own after PARK_TTL_HOURS, which bounds the wait for parks; runs end by their own limits).
+ */
+export function createModelRefresh(options: ModelRefreshOptions): { tick(): void; readonly pending: boolean } {
+  let seen = options.initial;
+  let pending = false;
+  let announced = false;
+  return {
+    get pending() { return pending; },
+    tick() {
+      const now = options.digest();
+      if (now !== null && now !== seen) { seen = now; pending = true; announced = false; }
+      if (!pending) return;
+      const work = options.work();
+      if (work.unknown || work.liveRuns > 0 || work.parkedTasks > 0) {
+        if (!announced) { announced = true; try { options.onDeferred?.(work); } catch { /* diagnostics only */ } }
+        return;
+      }
+      pending = false;
+      try { options.onReplaced?.(); } catch { /* diagnostics only */ }
+      void Promise.resolve(options.restart()).catch(() => undefined);
+    },
+  };
 }
 
 export function modelReady(paths: VoxLoomPaths, ownerAccountId: string): boolean {
@@ -151,16 +188,17 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
     const origin = host.origin;
     if (layout !== null) {
       supervisor = new ExecutorSupervisor({ command: executorCommand(layout), env: executorEnvironment(env), isLive: () => host!.executorLive() });
-      let seenModelConfig = modelConfigDigest(paths.root);
-      supervisor.start();
       // The executor reads its model configuration (providers and models) once, when it starts. A provider added while we run (the
-      // add_model_provider Change, the Console, the CLI) would otherwise stay invisible to it until up is restarted: replace the child.
-      watcher = setInterval(() => {
-        const now = modelConfigDigest(paths.root);
-        if (now === null || now === seenModelConfig) return;
-        seenModelConfig = now;
-        void supervisor?.restart();
-      }, MODEL_WATCH_MS);
+      // add_model_provider Change, the Console, the CLI) would otherwise stay invisible to it until up is restarted: replace the child, but
+      // only when it is idle. Replacing it ends its runs (`executor_disconnected`) and makes every parked task non-continuable.
+      const refresh = createModelRefresh({
+        digest: () => modelConfigDigest(paths.root), initial: modelConfigDigest(paths.root), work: () => host!.executorWork(),
+        restart: () => supervisor?.restart(),
+        onDeferred: (work) => err(`voxloom up: the model configuration changed; the executor is replaced once its ${work.unknown ? "work can be read and finishes" : `${work.liveRuns} running and ${work.parkedTasks} parked task(s) finish`}\n`),
+        onReplaced: () => err("voxloom up: the model configuration changed; replacing the executor (nothing is running)\n"),
+      });
+      supervisor.start();
+      watcher = setInterval(() => refresh.tick(), MODEL_WATCH_MS);
       watcher.unref?.();
     }
     const executorState = (): UpExecutorState => external ? "external" : supervisor!.state;
