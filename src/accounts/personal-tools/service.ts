@@ -198,7 +198,7 @@ export interface PersonalRuntimePort {
 }
 /** The parent end of the executor link, as far as the service needs it. */
 export type PersonalExecutorLink = Pick<ExecutorLinkServer,
-  "isLive" | "dispatchRun" | "resumeRun" | "runStatus" | "cancelRun" | "awaitRun" | "releaseRun"> & Partial<Pick<ExecutorLinkServer, "eventSupport" | "parkSupport" | "releaseParkedRun" | "pluginSupport" | "probePluginSupport" | "seedWorkspace" | "steerRun" | "classifyFollowup" | "classifyRetainedFollowup" | "recoverFollowup">>;
+  "isLive" | "dispatchRun" | "resumeRun" | "runStatus" | "cancelRun" | "awaitRun" | "releaseRun"> & Partial<Pick<ExecutorLinkServer, "eventSupport" | "parkSupport" | "releaseParkedRun" | "cancelParkedRun" | "classifyParkedFollowup" | "pluginSupport" | "probePluginSupport" | "seedWorkspace" | "steerRun" | "classifyFollowup" | "classifyRetainedFollowup" | "recoverFollowup">>;
 /**
  * E6 seam. Resolves true only when the stored boundary verification report for THIS installation passed.
  * The default is false: until E6 supplies a verifier no installation is reported ready.
@@ -403,6 +403,24 @@ interface Tracked {
   pluginPreparation?: PluginPreparationFact;
   runtimeClosureProven?: boolean;
   executionAttempted?: boolean;
+  /**
+   * Executor mode, fixed at the task's first dispatch from the link's `parkSupport()` so one task never mixes paths.
+   * "close": a park closes the execution round (the executor releases its run record, the slot is closed) and a reply starts a new
+   * round that continues the same Runtime run. "legacy": the slot stays bound while parked and a reply resumes through `run.resume`.
+   * Null until the first dispatch (and always null in-process, which stays legacy).
+   */
+  parkMode: "close" | "legacy" | null;
+  /** "close" mode: the task is parked on a question and its execution round is closed (no run record, no admission, slot closed). */
+  roundClosed: boolean;
+  /** "close" mode: the run reference of the round that parked; a continuation dispatch asks for exactly this reference. */
+  parkRunRef: string | null;
+  /**
+   * "close" mode: the round's execution settled parked and the executor confirmed the release. This is the quiescence proof of one
+   * round only and is what allows the slot to close; it says nothing about the Runtime run ending (that stays `runtimeClosureProven`).
+   */
+  roundQuiescent?: boolean;
+  /** A continuation dispatch failed: the task ends `park_continuation_lost`, never as a new run. */
+  continuationLost?: boolean;
   /** Model-output ids already shown in this round / in earlier rounds. The Runtime replays earlier turns when a parked run resumes. */
   outputsThisRound?: Set<string>;
   outputsEarlier?: Set<string>;
@@ -1430,7 +1448,8 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#shutdownStarted = true;
     return this.#shutdownPromise = (async () => {
       await this.drain().catch(() => {});
-      await Promise.allSettled([...this.#tracked.values()].map(tracked => tracked.finishing ?? this.#finish(tracked, "failed", "service_stopped")));
+      // A task parked with its round closed has nothing running: stopping must not end it (its Runtime run waits for the owner).
+      await Promise.allSettled([...this.#tracked.values()].filter(tracked => !(tracked.roundClosed && tracked.final === null && !tracked.retired)).map(tracked => tracked.finishing ?? this.#finish(tracked, "failed", "service_stopped")));
       while (this.#executionWork.size || this.#finalizers.size || this.#terminalFollowups.size || this.#callbackWork.size) {
         await Promise.allSettled([...this.#executionWork, ...this.#finalizers, ...this.#terminalFollowups, ...this.#callbackWork]);
       }
@@ -2854,6 +2873,7 @@ export class PersonalToolsService implements PersonalHttpService {
       target: target === "required" ? null : target,
       authority, sharedPlugins: null, routes: new Map(), delegatedCalls: { total: 0, write: 0, high: 0 }, installationRef, requestId: request.requestId, correlationId, clientRequestId: `voxloom:${correlationId}`, claim, connection: {},
       maxWallSeconds: null, runtimeRunId: null, ref: null, hook: null, runRef: null, dispatching: null, bound: false, retired: false, final: null,
+      parkMode: null, roundClosed: false, parkRunRef: null,
       input: null, deadlineAt: null, waitingForInput: false, question: null, questionInteraction: null, result: null, finalBody: null, diagnosticReason: null, modelFailures: new ModelFailureTracker(), outcomes: new RunOutcomeCollector(), streamLost: false, finishing: null, replies: 0,
       rehearsalWrite: this.#rehearsal && this.#inProcess === null && verified,
       sessionKey: session?.key ?? null, privateRoute: null, backupPrivateRoute: null, self: null, latestRevision: null, groupSkillInstall: null, projector: new RunTraceProjector(this.#traceMasks),
@@ -3284,7 +3304,12 @@ export class PersonalToolsService implements PersonalHttpService {
       tracked.runRound += 1;
       this.#openRunRound(tracked);
       const result = this.#inProcess !== null ? await this.#runInProcess(tracked, input) : await this.#runViaExecutor(tracked, input);
-      if (result === null) { final = "cancelled"; reason = "owner_cancelled"; return; }
+      if (result === null) {
+        final = "cancelled"; reason = "owner_cancelled";
+        // A continuation that was cancelled before it dispatched: the Runtime run is still parked and no record can reach it.
+        await this.#cancelRun(tracked);
+        return;
+      }
       tracked.runtimeRunId ??= result.runtimeRunId;
       this.#bindPersonalMemory(tracked);
       // A suspension is reported before the Run row's status projection, so the wait kind comes from the result.
@@ -3298,6 +3323,10 @@ export class PersonalToolsService implements PersonalHttpService {
         // The only wait with a reply path here: the owner answers through replyTask. The task stays live.
         const question = safeQuestion(result.resultText);
         const interaction = result.questionInteraction === undefined ? null : { token: randomUUID(), choices: [...result.questionInteraction.choices] };
+        // "close" mode: end this execution round before the task is shown as waiting, so a reply can never race the close.
+        const closing = await this.#closeParkedRound(tracked);
+        if (closing === "lost") { final = "failed"; reason = "park_close_failed"; await this.#cancelRun(tracked); return; }
+        if (this.#revoked(tracked)) { final = "cancelled"; reason = "owner_cancelled"; await this.#cancelRun(tracked); return; }
         tracked.waitingForInput = true; tracked.question = question; tracked.questionInteraction = interaction; parked = true;
         try {
           await tracked.sink?.writeParentEvent({ kind: "question", text: question ?? "", ...(interaction === null ? {} : { interaction }) }, { taskId: tracked.requestId, runRound: tracked.runRound, sourceSeq: 0 });
@@ -3333,6 +3362,7 @@ export class PersonalToolsService implements PersonalHttpService {
       final = "failed";
       // A task already ended elsewhere (its session dropped) has recorded why; `task.finished` stays the last step.
       reason = tracked.retired ? traceFailure(error).code : this.#noteFailure(tracked, "run.error", "运行出错", error);
+      if (tracked.continuationLost === true) reason = "park_continuation_lost";
       this.#fenceTracked(tracked);
       // A parked run whose resume failed (gate closed, link lost, bad reply) is still alive in the executor: stop it before the task is retired.
       await this.#cancelRun(tracked);
@@ -3571,16 +3601,24 @@ export class PersonalToolsService implements PersonalHttpService {
     // A declared entry lease must actually be requested; otherwise the Agent would silently run without the shared KB.
     if (entryKnowledge !== null && entryKnowledge.kbIds.length > 0 && requestedKbIds.length === 0) throw new Error("personal_knowledge_scope_mismatch");
     if (tracked.runRef === null) {
+      // "close" mode: a reply to a parked task whose round was closed dispatches again, as a continuation of the same Runtime run.
+      // Everything a dispatch builds (ports, leases of the round, plugin preparation) is rebuilt; what outlives a park in the same
+      // process is the knowledge scope and the MCP mount (`tracked.knowledge` / `tracked.mcp`), which are reused, not prepared again.
+      const continuing = tracked.parkRunRef !== null;
+      if (!continuing && tracked.parkMode === null) tracked.parkMode = link.parkSupport?.() === true ? "close" : "legacy";
       const delegation = this.#workbenchDelegation(tracked);
       const consult = consultPolicyOf(delegation);
       const loopPort = consult?.loops === false ? undefined : this.#loopPort(tracked, request);
       const taskConnectorPort = consult?.taskConnector === false ? undefined : this.#taskConnectorPort(tracked, request);
-      tracked.deadlineAt = tracked.maxWallSeconds === null ? null : Date.now() + tracked.maxWallSeconds * 1000;
+      // A continuation keeps the deadline replyTask computed for this execution.
+      if (!continuing) tracked.deadlineAt = tracked.maxWallSeconds === null ? null : Date.now() + tracked.maxWallSeconds * 1000;
       if (allowBoundKnowledge && requestedKbIds.length > 0) {
         const prepare = this.#execution?.knowledge;
-        if (!prepare || this.#rehearsal) throw new Error("personal_knowledge_unavailable");
+        const reuseKnowledge = continuing && tracked.knowledge !== undefined;
+        if (!reuseKnowledge && (!prepare || this.#rehearsal)) throw new Error("personal_knowledge_unavailable");
+        if (!reuseKnowledge) {
         const twinBinding = request.source.provider === "digital_twin" ? request.source.digitalTwin?.knowledge : undefined;
-        tracked.knowledge = await prepare({
+        tracked.knowledge = await prepare!({
           userId: entryKnowledge?.ownerAccountId ?? principalAccountId(tracked.authority), agent: request.agent, source: request.source, requestedKbIds,
           ...(twinBinding === undefined ? {} : { bindingAuthority: {
             kind: "digital_twin" as const, requestId: tracked.requestId, accountId: principalAccountId(tracked.authority), agentId: request.agent.agentId,
@@ -3613,13 +3651,14 @@ export class PersonalToolsService implements PersonalHttpService {
         });
         // Cancellation can race listener startup. Never dispatch a grant after the task ended.
         if (tracked.retired || this.#revoked(tracked)) { await this.#closeKnowledge(tracked); return null; }
-        wire.knowloomKbs = [...tracked.knowledge.grant.kbIds];
+        }
+        wire.knowloomKbs = [...tracked.knowledge!.grant.kbIds];
         if (tracked.self) {
           tracked.self.knowledgeAttached = true;
           tracked.self.knowledgeBaseCount = wire.knowloomKbs.length;
           wire.instructions = wire.instructions.map(section => section.startsWith("关于你自己\n") ? this.#selfSection(tracked) : section);
         }
-        this.#note(tracked, "knowledge.attached", "已接入本次任务获准的知识库", { count: wire.knowloomKbs.length });
+        if (!reuseKnowledge) this.#note(tracked, "knowledge.attached", "已接入本次任务获准的知识库", { count: wire.knowloomKbs.length });
       }
       const selectedMcp = request.agent.ownerAccountId === principalAccountId(tracked.authority)
         ? (input.mcpServers ?? []).filter(id => id !== WEB_ACCESS_SERVER_NAME) : [];
@@ -3629,7 +3668,13 @@ export class PersonalToolsService implements PersonalHttpService {
       const ownIds = tracked.sharedPlugins === null ? [...selectedMcp, ...ownCopies] : [];
       const host = this.#execution?.mcp;
       const basicWeb = input.webAccessEnabled === true && host?.supportsWebAccess === true;
-      if (!this.#rehearsal && (ownIds.length > 0 || basicWeb || shared !== null)) {
+      if (continuing) {
+        // The mount survives the park in this process: same lease (or none), same grant; only the delegated run's self section is restated.
+        if (tracked.mcp !== undefined && delegation !== null && tracked.self !== null) {
+          tracked.self.mcpServerIds = tracked.mcp.grant.servers.filter(server => server.serverId !== WEB_ACCESS_SERVER_NAME).map(server => server.serverId);
+          wire.instructions = wire.instructions.map(section => section.startsWith("关于你自己\n") ? this.#selfSection(tracked) : section);
+        }
+      } else if (!this.#rehearsal && (ownIds.length > 0 || basicWeb || shared !== null)) {
         if (!host) throw new Error("personal_mcp_unavailable");
         let stage: "visibility" | "mount" = "visibility";
         try {
@@ -3752,6 +3797,9 @@ export class PersonalToolsService implements PersonalHttpService {
       tracked.executionAttempted=true;
       tracked.ownerLink=link;
       const dispatch = link.dispatchRun(this.#restrictDispatch(delegation, {
+        // The run's original correlation id (and instruction revision) and exactly the run reference of the round that parked.
+        ...(!continuing ? {} : { continuation: { baseCorrelationId: tracked.correlationId, runRef: tracked.parkRunRef!,
+          ...(typeof tracked.input?.instructionRevision === "number" ? { instructionRevision: tracked.input.instructionRevision } : {}) } }),
         ...(skillPackages === undefined ? {} : { skillPackages }),
         ...(plugins===undefined?{}:{plugins}),
         ...(tracked.knowledge ? { knowledge: tracked.knowledge.grant } : {}),
@@ -3986,12 +4034,21 @@ export class PersonalToolsService implements PersonalHttpService {
       let started: Awaited<typeof dispatch>;
       try { started = await dispatch; }
       catch (error) {
+        // A refused continuation is never answered with a new run: the task ends with a stable reason.
+        if (continuing) { tracked.continuationLost = true; this.#note(tracked, "park.continuation_failed", "挂起的运行无法继续（续接被拒绝或执行服务已丢失该运行）", { reason: "park_continuation_lost" }, "error"); }
         // Refused or revoked while the executor was still preparing: no run was ever dispatched, so there is nothing whose
         // closure could be observed. Without this the slot would stay cleanup_pending (no runRef to await) until a restart.
         if (dispatchNeverReachedExecutor(error)) tracked.executionAttempted = false;
         const cleanup=dispatchCleanupOf(error);
         if(cleanup){tracked.runRef=cleanup.runRef;this.#byRunRef.set(cleanup.runRef,tracked);}
         throw error;
+      }
+      if (continuing && started.runtimeRunId !== tracked.runtimeRunId) {
+        // The continuation must land on the Runtime run that parked, never on another one.
+        tracked.runRef = started.runRef; this.#byRunRef.set(started.runRef, tracked);
+        tracked.continuationLost = true;
+        await this.#cancelRun(tracked);
+        throw new Error("park_continuation_mismatch");
       }
       tracked.runRef = started.runRef; tracked.runtimeRunId ??= started.runtimeRunId;
       this.#byRunRef.set(started.runRef, tracked);
@@ -4143,6 +4200,11 @@ export class PersonalToolsService implements PersonalHttpService {
   async #bind(tracked: Tracked, ids: { runtimeRunId: string; executionRunId: string }): Promise<string> {
     if (tracked.bound || tracked.final !== null || this.#revoked(tracked)) {
       this.#note(tracked, "run.bind_refused", "运行绑定被拒绝", { reason: tracked.bound ? "already_bound" : tracked.final !== null ? "task_ended" : "request_revoked" }, "error");
+      throw new Error("personal_tools_unavailable");
+    }
+    // A later round of a parked task may only bind the Runtime run the task already holds.
+    if (tracked.parkRunRef !== null && tracked.runtimeRunId !== null && ids.runtimeRunId !== tracked.runtimeRunId) {
+      this.#note(tracked, "run.bind_refused", "运行绑定被拒绝", { reason: "runtime_run_mismatch" }, "error");
       throw new Error("personal_tools_unavailable");
     }
     tracked.bound = true;
@@ -4447,6 +4509,62 @@ export class PersonalToolsService implements PersonalHttpService {
       catch { this.#note(tracked, "knowledge.cleanup_failed", "知识库任务接入清理未完成", undefined, "warn"); }
     })();
   }
+  /**
+   * "close" mode: the task parked on a question and its execution round ends here. The executor drops its run record WITHOUT
+   * cancelling the Runtime run, the round's admission ends, and the slot moves bound -> cleanup_pending -> closed through the
+   * owner-only path. The proof of quiescence is the executor's settled-parked result plus the confirmed release
+   * (`roundQuiescent`), not `runtimeClosureProven`. Per-round fields are reset; the Runtime run id, round counter, replies, input,
+   * question fields and the knowledge/MCP leases stay (they are released only when the task ends).
+   * "legacy": nothing changes (the record stays in the executor, the slot stays bound).
+   * "lost": the release was confirmed but the slot could not be closed (an open provider process intent); the task must end.
+   */
+  async #closeParkedRound(tracked: Tracked): Promise<"closed" | "legacy" | "lost"> {
+    const link = tracked.ownerLink, runRef = tracked.runRef;
+    if (this.#inProcess !== null || tracked.parkMode !== "close" || link?.releaseParkedRun === undefined || runRef === null || tracked.runtimeRunId === null) return "legacy";
+    // Decide closability BEFORE anything irreversible (the release, the fence): a round that cannot close waits the old way.
+    let closable = false;
+    try { closable = this.#store.runtimeRoundClosable(tracked.claim); } catch { closable = false; }
+    if (!closable) { this.#note(tracked, "park.round_kept", "本次等待沿用原有方式：仍有未结束的进程", undefined, "info"); return "legacy"; }
+    try { await link.releaseParkedRun(runRef); }
+    catch (error) {
+      // Not released (run_not_parked, link trouble): the executor still holds the record, so this park stays on the legacy shape.
+      this.#noteFailure(tracked, "park.release_failed", "执行服务未能释放已挂起的运行记录，沿用原有等待方式", error, "warn");
+      return "legacy";
+    }
+    tracked.roundQuiescent = true;
+    this.#byRunRef.delete(runRef);
+    if (tracked.ref !== null) { this.#runs!.end(tracked.ref); tracked.ref = null; }
+    tracked.parkRunRef = runRef;
+    const wasBound = tracked.bound;
+    // Reset the round: the next one starts from a clean slate (its claim and fresh connection come with the reply).
+    tracked.runRef = null; tracked.dispatching = null; tracked.bound = false; tracked.hook = null;
+    tracked.executionAttempted = false; tracked.runtimeClosureProven = false; delete tracked.pluginPreparation;
+    const claim = tracked.claim;
+    tracked.roundClosed = true;
+    try {
+      this.#store.fenceRuntimeConsumers(claim);
+      if (this.#store.runtimeClaimPhase(claim) !== "closed") {
+        if (tracked.roundQuiescent !== true) throw new Error("round_not_quiescent");
+        // Bound rounds acknowledge the closure; a round that never reached bind was never started and is simply cancelled.
+        if (wasBound) this.#store.acknowledgeRuntimeClosed(claim); else this.#store.cancelReservedRuntime(claim);
+      }
+    } catch (error) {
+      this.#noteFailure(tracked, "park.close_failed", "挂起轮次的运行槽位未能关闭", error, "error");
+      return "lost";
+    }
+    this.#note(tracked, "park.round_closed", "等待回复：本轮执行已结束，运行槽位已关闭（回复后开始新一轮）", { run_id: tracked.runtimeRunId, round: tracked.runRound }, "info");
+    return "closed";
+  }
+
+  /** Cancels, by Runtime run id, a run whose round is closed. Unconfirmed cancellation never keeps the task alive; the trace says so. */
+  async #cancelParkedRun(tracked: Tracked): Promise<void> {
+    const link = tracked.ownerLink ?? tracked.target?.link() ?? null, runId = tracked.runtimeRunId;
+    if (runId === null) return;
+    if (link?.cancelParkedRun === undefined) { this.#note(tracked, "park.cancel_unconfirmed", "无法确认取消挂起的运行：Runtime 运行可能仍在等待", { reason: "unsupported" }, "warn"); return; }
+    try { await link.cancelParkedRun(runId); this.#note(tracked, "park.cancelled", "已取消挂起的运行", { run_id: runId }, "warn"); }
+    catch (error) { this.#noteFailure(tracked, "park.cancel_unconfirmed", "无法确认取消挂起的运行：Runtime 运行可能仍在等待", error, "warn"); }
+  }
+
   async #cancelRun(tracked: Tracked): Promise<void> {
     await this.#closeScoped(tracked);
     try {
@@ -4454,8 +4572,14 @@ export class PersonalToolsService implements PersonalHttpService {
         if (tracked.runtimeRunId === null) return;
         await tracked.ownerRuntime?.cancelCodingTask({ runtimeRunId: tracked.runtimeRunId, operationId: `personal-cancel:${tracked.requestId}` });
       } else {
-        if (tracked.runRef === null) return;
+        if (tracked.runRef === null) {
+          // No round is open but the Runtime run may be parked (released) or about to be continued: cancel it by its own id.
+          if (tracked.parkRunRef !== null) await this.#cancelParkedRun(tracked);
+          return;
+        }
         await tracked.ownerLink?.cancelRun(tracked.runRef);
+        // A continuation that failed may have left the parked Runtime run untouched: end it by its id too.
+        if (tracked.continuationLost === true) await this.#cancelParkedRun(tracked);
       }
     } catch { /* The request is already revoked: every held authorization is denied and the run ends on its own. */ }
   }
@@ -4953,9 +5077,18 @@ export class PersonalToolsService implements PersonalHttpService {
       const answer = message.trim();
       // The Runtime accepts at most 4000 characters for a question answer; refuse here so a long reply cannot fail the live task.
       if (answer === "" || Array.from(answer).length > 4_000) fail("INVALID_INPUT");
+      // "close" mode: the parked round is closed, so the reply opens the next one. Everything that can refuse it happens before any
+      // task state changes: no live executor link leaves the task parked, and the next slot generation is reserved here.
+      let nextClaim: PersonalRuntimeClaim | null = null;
+      if (tracked.roundClosed) {
+        const link = tracked.ownerLink ?? tracked.target?.link() ?? null;
+        if (link === null || !link.isLive()) fail("UNAVAILABLE");
+        nextClaim = this.#store.reserveRuntimeStart(userId, taskId, request.revision);
+      }
       tracked.replies += 1;
       this.#note(tracked, "task.reply", `收到你的回复（第 ${tracked.replies} 次）`, { text: answer });
       tracked.waitingForInput = false; tracked.question = null; tracked.questionInteraction = null; // Synchronously: a second reply sees a running task and conflicts.
+      if (nextClaim !== null) { tracked.claim = nextClaim; tracked.connection = {}; tracked.roundClosed = false; tracked.roundQuiescent = false; }
       tracked.deadlineAt = tracked.maxWallSeconds === null ? null : Date.now() + tracked.maxWallSeconds * 1000;
       if (tracked.deadlineCapAt !== null) tracked.deadlineAt = Math.min(tracked.deadlineAt ?? Infinity, tracked.deadlineCapAt);
       const { attachments: _initialImages, files: _initialFiles, ...base } = tracked.input;
@@ -5068,6 +5201,16 @@ export class PersonalToolsService implements PersonalHttpService {
         }
       } else {
         const link = tracked.ownerLink;
+        if (tracked.roundClosed) {
+          // The round is closed: the executor holds no record to address. A paused classification goes by Runtime run id; a steer
+          // cannot land on a parked run, so it is retried once the pass sees the task as waiting.
+          if (!paused) return { status: "retry", followupId: followup.id };
+          if (!link?.classifyParkedFollowup) return unsupported();
+          receipt = await link.classifyParkedFollowup(tracked.runtimeRunId, followup);
+          receipt = followupReceiptSchema.parse(receipt);
+          if (receipt.followupId !== followup.id) throw new Error("followup_receipt_invalid");
+          return receipt;
+        }
         const method = paused ? link?.classifyFollowup : link?.steerRun;
         if (!method || !link || !tracked.runRef) return unsupported();
         if (!paused) binding.dispatched = true;

@@ -406,6 +406,28 @@ describe("verified Runtime closure and same-logical-run recovery", () => {
     });
   });
 
+  test("runtimeRoundClosable is read-only and mirrors the closure precondition", () => {
+    const f = connectedTask();
+    expect(f.store.runtimeRoundClosable(f.claim)).toBe(true);
+    expect(f.store.runtimeRoundClosable(f.claim)).toBe(true); // no side effect
+    expect(f.store.runtimeClaimPhase(f.claim)).toBe("bound");
+    // An open process intent of the request (armed, not closed) makes the round unclosable, without touching it.
+    const provider = f.store.claimProvider(A, "dws", "operation", NOW);
+    const op = f.store.registerOperation(A, f.request.requestId, f.assignment, { ...write, callId: "open-intent" }, NOW);
+    const review = f.store.createApproval(A, f.request.requestId, op.operationId, f.assignment, NOW);
+    f.store.approve(A, f.request.requestId, review.approvalId, review.revision, NOW);
+    const intent = f.store.armOperation(provider, f.request.requestId, op.operationId, f.assignment, op.revision, review.approvalId, NOW);
+    expect(f.store.runtimeRoundClosable(f.claim)).toBe(false);
+    expect(f.store.runtimeClaimPhase(f.claim)).toBe("bound");
+    inspect(f.path, (db) => expect(db.query("SELECT cancel FROM personal_process_intents WHERE request_id=?").all(f.request.requestId)).toEqual([{ cancel: 0 }]));
+    f.store.startClaimedProcess(intent, randomUUID, NOW); f.store.acknowledgeClaimClosed(intent); f.store.releaseClaim(provider);
+    expect(f.store.runtimeRoundClosable(f.claim)).toBe(true);
+    f.store.fenceRuntimeConsumers(f.claim);
+    expect(f.store.runtimeRoundClosable(f.claim)).toBe(false); // cleanup_pending
+    f.store.acknowledgeRuntimeClosed(f.claim);
+    expect(f.store.runtimeRoundClosable(f.claim)).toBe(false); // closed
+  });
+
   test("disabled cleanup can fence and close, but cannot start, bind, reserve or assert", () => {
     const f = connectedTask(); f.disable();
     for (const fn of [() => f.store.startReservedRuntime(f.claim, randomUUID, NOW),

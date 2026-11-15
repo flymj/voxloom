@@ -363,6 +363,14 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     const runs = new Map<string, RunRecord>();
     const byClient = new Map<string, RunRecord>();
     const revokedPluginClients = new Set<string>();
+    /**
+     * Runs this process released at their park (run.release): the Runtime run lives on, waiting for the owner, and no record
+     * exists. Keyed by Runtime run id. It is what lets the parent cancel such a run by id (run.cancelParked: only ids this
+     * process released itself), keeps the private session busy for everyone but the run's own continuation, and keeps the scoped
+     * resources (knowledge scope, MCP mount, loop run control) that the release deliberately did not touch. Bounded, memory only.
+     */
+    const releasedParks = new Map<string, { runRef: string; sessionKey: string | null; knowledge: PersonalKnowledgeGrant | null; mcp: McpRunGrant | null; clientRequestIds: string[] }>();
+    const RELEASED_PARKS_MAX = 1024;
     const preparations = new Map<string, PreparedPluginRunResources>();
     const hostProcessPath = {forRun(context:{runId:string;clientRequestId:string;sessionId:string}) {
       const record=byClient.get(context.clientRequestId);
@@ -558,7 +566,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     const runtimeFor = (): Promise<RuntimeHost> => bounded(hostReady.promise, RUNTIME_START_WAIT_MS).catch(() => { throw new Error("run_failed"); });
 
     // Retire the run-scoped Runtime entries this run created (knowledge scope and MCP mount); the parent's grant revocation is the access fence.
-    const releaseScoped = async (host: RuntimeHost, record: RunRecord): Promise<void> => {
+    const releaseScoped = async (host: RuntimeHost, record: Pick<RunRecord, "knowledge" | "mcp">): Promise<void> => {
       if (record.knowledge !== null) await host.releaseExternalKnowledge(record.knowledge.serverId);
       if (record.mcp !== null) await host.releaseExternalKnowledge(mcpMountServerName(record.mcp));
     };
@@ -853,13 +861,15 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     };
 
     /** Forget a run that reached a final state, so `runs` and `byClient` stay bounded by live runs. */
-    const prune = (record: RunRecord): void => {
+    const prune = (record: RunRecord, options: { parked?: boolean } = {}): void => {
       if (record.backupPrivateModel !== null) unregisterPrivateModel(paths, `${record.runRef}:backup`);
       if (record.privateModel !== null) {
         unregisterPrivateModel(paths, record.runRef);
       }
       if (runs.get(record.runRef) === record) runs.delete(record.runRef);
-      for (const id of record.clientRequestIds) { loopRunControl.forget(id); if (byClient.get(id) === record) { if(record.pluginSnapshot!==null)revokedPluginClients.add(id); byClient.delete(id); } }
+      // A parked release keeps the run alive in the Runtime: its loop run control (closed / unverified-effect state) and its plugin
+      // client ids must survive until the run really ends, so neither is forgotten nor revoked here.
+      for (const id of record.clientRequestIds) { if (options.parked !== true) loopRunControl.forget(id); if (byClient.get(id) === record) { if(record.pluginSnapshot!==null && options.parked !== true)revokedPluginClients.add(id); byClient.delete(id); } }
     };
     const pruneSoon = (record: RunRecord): void => {
       const timer = setTimeout(() => prune(record), FINAL_RUN_GRACE_MS);
@@ -977,7 +987,9 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
           if (mcp !== null && p.personal === null) throw new Error("run_failed");
           const tracer = tracerFor(p.runRef, knowledge, mcp);
           // One live run per session: a run that has not reached a final state (parked on a question included) holds it.
-          if (sessionKey !== null && [...runs.values()].some((r) => r.sessionKey === sessionKey && !r.final)) {
+          // A run released at its park keeps holding its session until it is continued or cancelled; only its own continuation may use it.
+          if (sessionKey !== null && ([...runs.values()].some((r) => r.sessionKey === sessionKey && !r.final)
+            || [...releasedParks.values()].some((park) => park.sessionKey === sessionKey && (p.continuation === undefined || !park.clientRequestIds.includes(`voxloom:${p.continuation.baseCorrelationId}`))))) {
             tracer.note("executor.session_busy", "同一私有会话已有运行未结束", undefined, "error");
             await tracer.flush();
             throw new Error("run_failed");
@@ -986,6 +998,9 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
           const continuation = p.continuation === undefined ? null
             : { clientRequestId: `voxloom:${p.continuation.baseCorrelationId}`, instructionRevision: p.continuation.instructionRevision ?? null };
           if (continuation !== null && byClient.has(continuation.clientRequestId)) throw new Error("run_failed");
+          // The park this dispatch continues: it stops counting as released only once the Runtime execution has started, so a
+          // continuation that is refused leaves the entry (and with it the parent's way to cancel the run) in place.
+          const continued = continuation === null ? undefined : [...releasedParks].find(([, park]) => park.clientRequestIds.includes(continuation.clientRequestId));
           let pluginResources:PreparedPluginRunResources|null=null;
           let pluginSnapshot:PluginRunSnapshot|null=null;
           if("pluginPreparationId" in p) {
@@ -1021,7 +1036,9 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
             if (record.privateModel !== null) {
               registerPrivateModel(paths, record.runRef, record.privateModel);
             }
-            return await execute(record, p.input);
+            const started = await execute(record, p.input);
+            if (continued !== undefined) releasedParks.delete(continued[0]);
+            return started;
           }
           catch (error) {
             record.dispatchFailed=true;
@@ -1066,7 +1083,51 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
           record.tracer.note("executor.run.released", "执行服务释放了已挂起的运行记录（Runtime 运行保持等待）");
           await record.tracer.flush();
           // Never touches the Runtime run: no cancel, no scope release; only this process's bookkeeping goes.
-          prune(record);
+          if (record.runtimeRunId !== null) {
+            if (releasedParks.size >= RELEASED_PARKS_MAX) releasedParks.delete(releasedParks.keys().next().value!);
+            releasedParks.set(record.runtimeRunId, { runRef: record.runRef, sessionKey: record.sessionKey, knowledge: record.knowledge, mcp: record.mcp, clientRequestIds: [...record.clientRequestIds] });
+          }
+          prune(record, { parked: true });
+          return {};
+        },
+      });
+      created.register(EXECUTOR_METHODS.classifyParked, {
+        params: linkSchemas.followupRecoveryParams, result: linkSchemas.followupReceipt, codes,
+        async handler(p) {
+          // Same rule as cancelParked: only a run this process released itself; a live continuation round defers the message.
+          if ([...runs.values()].some(record => record.runtimeRunId === p.runtimeRunId)) return { status: "deferred" as const, followupId: p.followup.id };
+          if (!releasedParks.has(p.runtimeRunId)) throw new Error("run_unknown");
+          const runtime = await runtimeFor();
+          if (!runtime.conversationFollowupsSupported) return { status: "unsupported" as const, followupId: p.followup.id };
+          try { return { status: "accepted" as const, followupId: p.followup.id, route: await runtime.classifyPausedFollowup(p.runtimeRunId, p.followup) }; }
+          catch (error) {
+            if (error instanceof Error && error.message === "followup_target_changed") return { status: "deferred" as const, followupId: p.followup.id };
+            throw new Error("run_failed");
+          }
+        },
+      });
+      created.register(EXECUTOR_METHODS.cancelParked, {
+        params: linkSchemas.cancelParkedParams, result: linkSchemas.empty, codes,
+        async handler(p) {
+          // A live record (a continuation round already started) is cancelled like any run.
+          const live = [...runs.values()].find(record => record.runtimeRunId === p.runtimeRunId);
+          if (live !== undefined) {
+            live.cancelled = true;
+            live.tracer.note("executor.run.cancel", "执行服务收到取消请求（按 Runtime 运行号）", undefined, "warn");
+            if (host !== null && !live.workspaceActive) await releaseScoped(host, live);
+            const runtime = await runtimeFor();
+            try { await runtime.cancelCodingTask({ runtimeRunId: p.runtimeRunId, operationId: `executor-cancel:${live.runRef}` }); } catch { throw new Error("run_failed"); }
+            return {};
+          }
+          // Only a run this process released at its park: nothing else proves the run belongs to the calling parent's task.
+          const park = releasedParks.get(p.runtimeRunId);
+          if (park === undefined) throw new Error("run_unknown");
+          const runtime = await runtimeFor();
+          try { await runtime.cancelCodingTask({ runtimeRunId: p.runtimeRunId, operationId: `executor-cancel:${park.runRef}` }); } catch { throw new Error("run_failed"); }
+          // Cancelled: the scoped resources the release kept are retired now, once, and the park no longer holds its session.
+          releasedParks.delete(p.runtimeRunId);
+          try { await releaseScoped(runtime, park); } catch { /* the grant revocation on the parent is the access fence */ }
+          for (const id of park.clientRequestIds) loopRunControl.forget(id);
           return {};
         },
       });

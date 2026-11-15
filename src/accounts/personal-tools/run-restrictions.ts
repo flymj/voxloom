@@ -33,7 +33,7 @@ export const DISPATCH_KEYS = {
   skillPackages: "plumbing", plugins: "port", knowledge: "port", mcp: "port", machines: "port", self: "port", admin: "port", adminOperator: "port",
   agents: "port", artifacts: "port", skills: "port", loop: "port", taskConnector: "port",
   trace: "plumbing", events: "plumbing", followupRouted: "plumbing", input: "plumbing", workspace: "plumbing", nativeCliGuidance: "plumbing",
-  session: "plumbing", personal: "plumbing", privateModel: "plumbing", backupPrivateModel: "plumbing",
+  session: "plumbing", personal: "plumbing", privateModel: "plumbing", backupPrivateModel: "plumbing", continuation: "plumbing",
 } as const;
 
 const CONSULT_PORTS = new Set(["knowledge", "mcp", "self"]);

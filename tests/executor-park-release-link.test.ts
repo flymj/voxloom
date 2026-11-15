@@ -29,7 +29,7 @@ async function fixture() {
     grantPrivateModel: () => "grant-1", revokePrivateModel: id => { revoked.push(id); },
   });
   cleanup.push(() => server.stop());
-  const calls = { dispatch: [] as Array<Record<string, unknown>>, release: [] as string[] };
+  const calls = { dispatch: [] as Array<Record<string, unknown>>, release: [] as string[], cancelParked: [] as string[] };
   const connect = async (options: { park: boolean; release?: (runRef: string) => unknown }) => {
     let channel!: LinkChannel;
     const socket = await Bun.connect({ unix: join(linkDir, "executor.sock"), socket: bunLinkSocketHandlers(transport => {
@@ -38,6 +38,11 @@ async function fixture() {
         handler: p => { calls.dispatch.push(p); return { runtimeRunId: "rt-1", taskId: "task-1" }; } });
       if (options.park) {
         channel.register("run.parkSupport", { params: empty, result: z.object({ supported: z.literal(true) }).strict(), codes: [], handler: () => ({ supported: true }) });
+        channel.register("run.cancelParked", { params: z.object({ runtimeRunId: z.string() }).strict(), result: empty, codes: ["run_unknown", "run_failed"],
+          handler: p => { calls.cancelParked.push(p.runtimeRunId); if (p.runtimeRunId === "unknown-run") throw new Error("run_unknown"); return {}; } });
+        channel.register("run.classifyParked", { params: z.object({ runtimeRunId: z.string(), followup: z.any() }).strict(), result: z.any(), codes: ["run_unknown"],
+          handler: p => ({ status: "accepted", followupId: p.followup.id, route: { followup_id: p.followup.id, kind: "steer", steer_text: "x" } }) });
+        channel.register("run.followupSupport", { params: empty, result: z.object({ supported: z.boolean() }).strict(), codes: [], handler: () => ({ supported: true }) });
         channel.register("run.release", { params: z.object({ runRef: z.string() }).strict(), result: empty, codes: ["run_unknown", "run_not_parked"],
           handler: p => { calls.release.push(p.runRef); options.release?.(p.runRef); return {}; } });
       }
@@ -92,4 +97,38 @@ test("continuation travels on run.dispatch only when given", async () => {
   await f.server.dispatchRun({ input: { message: "hi" }, continuation: { baseCorrelationId: "base-1", instructionRevision: 3 },
     personal: { policyInput: {}, deadlineAt: null, bind: async () => "admission-ref-0000000000000000" } });
   expect(f.calls.dispatch[1]!.continuation).toEqual({ baseCorrelationId: "base-1", instructionRevision: 3 });
+});
+
+test("a continuation may ask for the reference of the round that parked; it is never sent as a continuation field and is refused while live", async () => {
+  const f = await fixture();
+  await f.connect({ park: true });
+  const first = await f.dispatch();
+  const again = { input: { message: "hi" }, continuation: { baseCorrelationId: "base-1", runRef: first.runRef },
+    personal: { policyInput: {}, deadlineAt: null, bind: async () => "admission-ref-0000000000000000" } };
+  // Live on this side: refused before anything is sent.
+  await expect(f.server.dispatchRun(again)).rejects.toThrow("executor_call_failed");
+  expect(f.calls.dispatch).toHaveLength(1);
+  await f.server.releaseParkedRun(first.runRef);
+  const second = await f.server.dispatchRun(again);
+  expect(second.runRef).toBe(first.runRef);
+  expect(f.calls.dispatch[1]!.runRef).toBe(first.runRef);
+  expect(f.calls.dispatch[1]!.continuation).toEqual({ baseCorrelationId: "base-1" });
+  // A malformed reference is refused without being sent.
+  await expect(f.server.dispatchRun({ ...again, continuation: { baseCorrelationId: "base-1", runRef: "not a ref!" } })).rejects.toThrow("executor_call_failed");
+  expect(f.calls.dispatch).toHaveLength(2);
+});
+
+test("cancelParkedRun asks the executor by Runtime run id and maps run_unknown", async () => {
+  const f = await fixture();
+  await f.connect({ park: true });
+  await f.server.cancelParkedRun("rt-1");
+  expect(f.calls.cancelParked).toEqual(["rt-1"]);
+  await expect(f.server.cancelParkedRun("unknown-run")).rejects.toThrow("executor_run_unknown");
+});
+
+test("classifyParkedFollowup asks the executor by Runtime run id and requires a route", async () => {
+  const f = await fixture();
+  await f.connect({ park: true });
+  const receipt = await f.server.classifyParkedFollowup("rt-1", { id: "fu-1", text: "hello" });
+  expect(receipt).toMatchObject({ status: "accepted", followupId: "fu-1", route: { kind: "steer" } });
 });

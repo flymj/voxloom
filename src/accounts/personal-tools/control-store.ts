@@ -2600,6 +2600,19 @@ export class PersonalControlStore {
     return this.#cleanupDecision(owner.userId,undefined,()=>this.#ownedRuntime(owner).slot.phase);
   }
   /**
+   * Read-only: whether this owner's round can be closed right now, i.e. the precondition `acknowledgeRuntimeClosed` (bound / starting)
+   * or `cancelReservedRuntime` (never started) will check after the fence: the claim is this owner's, still open, and no process
+   * intent of the request is open. Decide with this BEFORE fencing: the fence cancels open intents and cannot be undone.
+   */
+  runtimeRoundClosable(handle: PersonalRuntimeClaim): boolean {
+    const owner = this.#runtimeOwner(handle);
+    return this.#cleanupDecision(owner.userId, undefined, () => {
+      const { slot } = this.#ownedRuntime(owner);
+      if (slot.phase !== "reserved" && slot.phase !== "starting" && slot.phase !== "bound") return false;
+      return !this.#db.query("SELECT nonce FROM personal_process_intents WHERE (request_id=? OR consumer_request_id=?) AND closed_at IS NULL").get(owner.requestId, owner.requestId);
+    });
+  }
+  /**
    * TRUSTED MANAGER ONLY: positive wait/IPC closure assertion for THIS retained process, after ALL
    * task effects are positively closed. Never expose as an HTTP boolean. New stores cannot assert
    * an old owner's closure, even after a guardian physically killed it; attestation is a future gate.
