@@ -135,6 +135,19 @@ Runtime answers and is specified when those are in.
       name from the Runtime run. They are kept across a park in the same process. After a restart they are gone, so a
       parked task that holds them ends with a clear reason instead of continuing. Making those scopes re-preparable
       is a follow-up slice (C1e).
+  - **C1c status (2026-11-15).** The link groundwork is in: `run.release`, `run.parkSupport`, `continuation` on
+    `run.dispatch`, and `requireQuestionContinuation` in the Runtime host. Nothing uses it yet. Points the service
+    slice must settle, found while building it:
+    - Several executor identities derive from the per-dispatch run reference, not from the client request id: the
+      private model registration (`private:<runRef>`, frozen in the Runtime run as its model id), the session scope
+      of a task without a session key (`executor:<runRef>`), and plugin client revocation at prune. The simplest
+      rule that covers all of them is that a continuation dispatch reuses the original run reference, kept in the
+      park record, instead of minting a new one. Evaluate that first; it may also remove the need for a derived
+      per-task session key.
+    - Releasing a record forgets the continuous-task run control for its client ids; a parked cycle must keep it.
+    - Cancelling a parked task can no longer go through a run reference, because the executor holds no record.
+      Cancel by Runtime run id therefore belongs to this slice, not to C1d.
+    - Knowledge and MCP scopes are not released by `run.release`; they must be released when the task ends.
   - **C1d Expiry and cancel.** A sweep ends a parked task whose expiry passed or whose Runtime run is no longer
     parked, through a new link method that cancels by Runtime run id, and closes the slot. Card clicks and channel
     replies that arrive between restart and rehydration are held, not rejected for good.
