@@ -522,7 +522,7 @@ export interface PersonalSchedulesPort {
   act(userId: string, scheduleId: string, action: "pause" | "resume" | "delete", expectedRevision: number): PersonalScheduleView;
 }
 const isoWithZone = z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$/);
-const scheduleDeliveryOutcomeSchema = z.union([z.enum(["pending", "delivered", "silent"]), z.custom<`fallback:${string}`>(value => typeof value === "string" && /^fallback:[a-z0-9_]+(?::[a-z0-9_]+)*$/.test(value) && value.length <= 256)]);
+const scheduleDeliveryOutcomeSchema = z.union([z.enum(["pending", "delivered", "silent", "suppressed", "deferred"]), z.custom<`merged:${number}`>(value => typeof value === "string" && /^merged:[0-9]{1,16}$/.test(value)), z.custom<`fallback:${string}`>(value => typeof value === "string" && /^fallback:[a-z0-9_]+(?::[a-z0-9_]+)*$/.test(value) && value.length <= 256)]);
 export const personalScheduleSchema = z.object({
   scheduleId: personalUuidSchema, summary: text(400),
   agent: z.object({ ownerAccountId: text(), agentId: text(), name: text(120).nullable() }).strict(),

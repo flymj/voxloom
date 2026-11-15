@@ -120,7 +120,8 @@ export interface StreamTraceStep {
 }
 
 export interface StreamDeliveryPumpPorts {
-  scheduleFence?: ReturnType<typeof scheduleStreamFence>;
+  /** `pace` and `combinedBody` (pacing policy) are optional: a fence without them delivers every result as soon as it is ready. */
+  scheduleFence?: Omit<ReturnType<typeof scheduleStreamFence>, "pace" | "combinedBody"> & Partial<Pick<ReturnType<typeof scheduleStreamFence>, "pace" | "combinedBody">>;
   ledger: StreamLedgerPort;
   log: RunEventLogProjection;
   send: StreamSendPort;
@@ -212,6 +213,7 @@ export class StreamDeliveryPump {
   readonly #fallbackReceipts = new Map<string, SendReceipt & { publicReply?: string }>();
   readonly #tailInflight = new Set<string>();
   readonly #tailSettled = new Set<string>();
+  readonly #paceUntil = new Map<string, number>();
   readonly #summaryCache = new Map<string, { body: string; summary: string | null }>();
   readonly #summaryFailures = new Map<string, number>();
   readonly #summaryInflight = new Map<string, Promise<string | null>>();
@@ -299,6 +301,11 @@ export class StreamDeliveryPump {
       const hold = this.#scheduleHold(record);
       if (hold === "wait") return;
       if (hold === "silent") { this.#endSilently(record); return; }
+      if (hold === "notify") {
+        const pace = this.#pace(record, now);
+        if (pace === "wait") return;
+        if (pace === "end") { this.#endPaced(record); return; }
+      }
     }
     if (this.#scheduleFence?.matches(record) && !this.#scheduleFence.allowed(record)) return;
     // The card that promised a tail is delivered: its chunks live in the ledger, so a restart or a failed send resumes here.
@@ -464,14 +471,43 @@ export class StreamDeliveryPump {
   }
 
   /** `wait`: the run is still working quietly; `silent`: it ended with the no-reply sentinel; `send`: show it (question, approval, any other end). */
-  #scheduleHold(record: StreamRecordView): "wait" | "silent" | "send" {
+  #scheduleHold(record: StreamRecordView): "wait" | "silent" | "send" | "notify" {
     const events = this.#cardPage(record).events;
     const terminal = events.findLast(e => e.event.kind === "terminal")?.event;
     if (terminal === undefined) return events.some(e => e.event.kind === "question" || (e.event.kind === "status" && e.event.code.startsWith("waiting_"))) ? "send" : "wait";
     if (terminal.kind !== "terminal" || terminal.code !== "completed" || terminal.resultOutputId === undefined || events.some(e => e.event.kind === "question")) return "send";
     let body: string | null = null;
     try { body = this.#log.finalBody(record.intakeId); } catch { body = null; }
-    return body !== null && isSilentResult(body) ? "silent" : "send";
+    return body !== null && isSilentResult(body) ? "silent" : "notify";
+  }
+
+  /**
+   * Pacing of a clean, non-silent scheduled result (quiet hours, repeat of what was told, merge window). `wait` holds the stream
+   * (durable: the ledger record and the run log persist, and a restart asks again); `end` means the occurrence is already recorded
+   * as suppressed or merged and the stream closes without a send. The fence fails open: an unavailable policy delivers as before.
+   */
+  #pace(record: StreamRecordView, now: number): "send" | "wait" | "end" {
+    const until = this.#paceUntil.get(record.streamId);
+    if (until !== undefined && now < until) return "wait";
+    let verdict: ReturnType<ReturnType<typeof scheduleStreamFence>["pace"]> | undefined;
+    try {
+      let body: string | null = null;
+      try { body = this.#log.finalBody(record.intakeId); } catch { body = null; }
+      verdict = this.#scheduleFence?.pace?.(record, body ?? "", now);
+    } catch { verdict = undefined; }
+    if (verdict === undefined || verdict.action === "deliver") { this.#paceUntil.delete(record.streamId); return "send"; }
+    if (verdict.action === "wait") { this.#paceUntil.set(record.streamId, verdict.recheckAt); return "wait"; }
+    this.#paceUntil.delete(record.streamId);
+    return "end";
+  }
+
+  #endPaced(record: StreamRecordView): void {
+    if (record.terminalVersion === null) return;
+    const claim = this.#ledger.claimStreamSend(OWNER, record.streamId);
+    if (claim === null) return;
+    this.#ledger.settleStreamSend(OWNER, record.streamId, claim.version, { status: "created" });
+    if (claim.terminal) this.#markTerminal(record.streamId, claim.version);
+    this.#trace({ kind: "channel.schedule_paced", title: "定时任务结果已按节奏策略处理，未单独发送", detail: { stream_id: record.streamId }, level: "info" });
   }
 
   /** Records `silent` through the fence, then closes the stream without sending. A rejected binding leaves the usual fence outcome. */
@@ -839,6 +875,8 @@ export class StreamDeliveryPump {
   }
 
   #cardFinalBody(record: StreamRecordView): string | null {
+    // A scheduled result that took other results into one combined message (pacing) shows that text instead of its own.
+    if (this.#scheduleFence?.matches(record)) { const combined = this.#scheduleFence.combinedBody?.(record); if (combined !== null && combined !== undefined) return combined; }
     if (record.conversationKind === "group") {
       const terminal = this.#cardPage(record).events.findLast(e => e.event.kind === "terminal")?.event;
       return terminal?.kind === "terminal" && terminal.resultOutputId !== undefined ? this.#log.finalBody(record.intakeId) : null;

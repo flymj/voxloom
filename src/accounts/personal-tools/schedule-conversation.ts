@@ -5,6 +5,8 @@ import type { ChannelSender, ChannelTaskLedger, IntakeView } from './channel-led
 import { SelfExecutionError } from './self-protocol.ts';
 import type { ConversationDestination, PersonalScheduleStore, ScheduleDeliveryOutcome, ScheduleRecord } from './schedule-store.ts';
 import { type ScheduleExecutionSource, type ScheduleConversationSource } from './schedule-source.ts';
+import { contentDigest, decide, mergeNotification, type AttentionPolicy } from './attention-policy.ts';
+import { destinationKey, type AttentionItem } from './attention-store.ts';
 
 export class ScheduleAdmissionPending extends Error {}
 
@@ -17,7 +19,15 @@ export interface ScheduleConversationPorts {
   isUserEnabled?(userId: string): boolean;
   resolveSender(sender: ChannelSender): { userId: string } | null;
   trace?(userId: string, requestId: string, outcome: ScheduleDeliveryOutcome): void;
+  /** Turns the pacing policy on for recurring conversation schedules. Off (absent) keeps every result going out as soon as it is ready. */
+  attention?: boolean;
+  now?: () => number;
+  /** Step trace of one pacing decision: `attention.deferred`, `attention.suppressed`, `attention.merged`. */
+  attentionTrace?(userId: string, requestId: string, kind: 'attention.deferred' | 'attention.suppressed' | 'attention.merged', detail: Record<string, string | number | boolean>): void;
 }
+/** What the stream pump does with a completed, non-silent result of a scheduled run. `end`: the occurrence is already recorded; close without sending. */
+export type SchedulePace = { action: 'deliver' } | { action: 'wait'; recheckAt: number } | { action: 'end' };
+const PACE_RECHECK_MS = 3_000, PACE_IDLE_RECHECK_MS = 60_000;
 export class ScheduleConversationDelivery {
   constructor(readonly ports: ScheduleConversationPorts) {}
   /** Capture only an authenticated execution scene, independently of where a result will be sent. */
@@ -261,16 +271,101 @@ export function scheduleStreamFence(delivery: ScheduleConversationDelivery) {
       delivery.record(intake, 'silent');
       return delivery.ports.store.occurrence(origin.scheduleId, origin.scheduledFor)?.deliveryOutcome === 'silent';
     },
+    /**
+     * Pacing (attention-policy.ts) for a completed, non-silent result of a recurring conversation schedule. Never reached for a
+     * question, an approval, a failure or an uncertain end: the pump only asks about a clean `notify`. Returns `deliver` when pacing is off.
+     */
+    pace: (record: { intakeId: string }, body: string, now: number): SchedulePace => {
+      const intake = intakeFor(record), origin = intake?.scheduleOrigin;
+      if (!delivery.ports.attention || !intake || !origin || body.trim() === '') return { action: 'deliver' };
+      const store = delivery.ports.store, attention = store.attention();
+      const occurrence = store.occurrence(origin.scheduleId, origin.scheduledFor);
+      const schedule = occurrence?.schedule;
+      // A one-shot is something the person asked for at that moment; a task page has nothing to notify; a private result is never merged.
+      if (!occurrence || !schedule || occurrence.destination.kind !== 'conversation' || schedule.schedule.kind === 'once' || tainted(intake)) return { action: 'deliver' };
+      if (!delivery.check(intake, false)) return { action: 'wait', recheckAt: now + PACE_IDLE_RECHECK_MS };
+      const policy = attention.policyFor(schedule.ownerAccountId, schedule.agentId, schedule.scheduleId);
+      const trace = (kind: 'attention.deferred' | 'attention.suppressed' | 'attention.merged', row: { intakeId: string }, detail: Record<string, string | number | boolean>) => {
+        const target = delivery.ports.ledger.getIntake(row.intakeId);
+        if (target?.requestId && target.userId) delivery.ports.attentionTrace?.(target.userId, target.requestId, kind, detail);
+      };
+      const mine = attention.arrive({ scheduleId: origin.scheduleId, scheduledFor: origin.scheduledFor, userId: origin.userId, destinationKey: destinationKey(occurrence.destination),
+        family: schedule.scheduleId, digest: contentDigest(body), body, label: schedule.message, intakeId: record.intakeId, now });
+      if (mine.state === 'suppressed' || mine.state === 'merged') { delivery.traceOutcome(intake, store.occurrence(origin.scheduleId, origin.scheduledFor)?.deliveryOutcome ?? 'pending'); return { action: 'end' }; }
+      if (mine.state === 'delivered') return { action: 'deliver' };
+      if (mine.state === 'claimed' && attention.resolveClaim(mine) === 'claimed') return { action: 'wait', recheckAt: now + PACE_RECHECK_MS };
+      if (attention.members(mine, ['claimed']).length > 0) return { action: 'deliver' };
+      const windowMs = policy.mergeWindow.windowMinutes * 60_000;
+      const peers = attention.peers(mine, windowMs, now);
+      const decision = decide(policy, { kind: 'notify', proactive: true }, { now, timezone: schedule.timezone, digest: mine.digest,
+        told: attention.told(mine.destinationKey, mine.family), arrivedAt: mine.arrivedAt, deferredUntil: mine.until,
+        peers: { inFlight: peers.inFlight, ready: peers.ready.length } });
+      const next = (until: number) => Math.min(until, now + PACE_RECHECK_MS);
+      if (decision.action === 'suppress') {
+        delivery.record(intake, 'suppressed');
+        if (store.occurrence(origin.scheduleId, origin.scheduledFor)?.deliveryOutcome !== 'suppressed') return { action: 'wait', recheckAt: now + PACE_IDLE_RECHECK_MS };
+        attention.suppress(origin.scheduleId, origin.scheduledFor);
+        trace('attention.suppressed', record, { reason: decision.reason, window_hours: policy.repeatSuppression.windowHours });
+        return { action: 'end' };
+      }
+      if (decision.action === 'defer_until') {
+        if (decision.reason === 'quiet_hours') {
+          if (attention.defer(origin.scheduleId, origin.scheduledFor, decision.until)) trace('attention.deferred', record, { reason: 'quiet_hours', until: decision.until });
+          return { action: 'wait', recheckAt: Math.min(decision.until, now + PACE_IDLE_RECHECK_MS) };
+        }
+        if (attention.markWaitTraced(origin.scheduleId, origin.scheduledFor)) trace('attention.deferred', record, { reason: 'merge_window', until: decision.until });
+        return { action: 'wait', recheckAt: next(decision.until) };
+      }
+      if (decision.action === 'merge') {
+        // The earliest waiting result leads; the others wait to be taken into its message.
+        if (peers.ready.some(peer => peer.arrivedAt < mine.arrivedAt || (peer.arrivedAt === mine.arrivedAt && peer.scheduleId < mine.scheduleId))) return { action: 'wait', recheckAt: now + PACE_RECHECK_MS };
+        const members = peers.ready.filter(member => {
+          const memberIntake = delivery.ports.ledger.getIntake(member.intakeId);
+          if (!memberIntake || tainted(memberIntake) || !delivery.check(memberIntake, false)) return false;
+          const owner = store.occurrence(member.scheduleId, member.scheduledFor)?.schedule;
+          if (!owner) return false;
+          const memberPolicy = attention.policyFor(owner.ownerAccountId, owner.agentId, owner.scheduleId);
+          return decide(memberPolicy, { kind: 'notify', proactive: true }, { now, timezone: owner.timezone, digest: member.digest,
+            told: attention.told(member.destinationKey, member.family), arrivedAt: member.arrivedAt, deferredUntil: member.until, peers: { inFlight: 0, ready: 0 } }).action === 'deliver';
+        });
+        if (members.length === 0) return { action: 'deliver' };
+        attention.claim(mine, members);
+        for (const member of attention.members(mine, ['claimed'])) trace('attention.merged', member, { into: mine.scheduledFor, count: members.length + 1 });
+        trace('attention.merged', record, { into: mine.scheduledFor, count: members.length + 1 });
+      }
+      return { action: 'deliver' };
+    },
+    /** The combined text of a lead that took other results into its message; null for an ordinary result. */
+    combinedBody: (record: { intakeId: string }): string | null => {
+      const origin = intakeFor(record)?.scheduleOrigin;
+      if (!origin || !delivery.ports.attention) return null;
+      try {
+        const attention = delivery.ports.store.attention(), lead = attention.get(origin.scheduleId, origin.scheduledFor);
+        const members = lead === null ? [] : attention.members(lead);
+        if (lead === null || members.length === 0) return null;
+        return mergeNotification([lead, ...members].sort((a: AttentionItem, b: AttentionItem) => a.arrivedAt - b.arrivedAt || (a.scheduleId < b.scheduleId ? -1 : 1))
+          .map(entry => ({ label: entry.label, text: entry.body })));
+      } catch { return null; }
+    },
     sent: (record: { intakeId: string }, key: string, terminal: boolean) => {
       const intake = intakeFor(record);
       if (!intake?.scheduleOrigin) return;
       const { scheduleId, scheduledFor } = intake.scheduleOrigin;
       delivery.ports.store.finishSend(scheduleId, scheduledFor, key);
-      if (terminal) delivery.record(intake, 'delivered');
+      if (terminal) {
+        delivery.record(intake, 'delivered');
+        // The send is confirmed: only now does the text count as told, and only now are merged results final.
+        if (delivery.ports.attention) {
+          try { delivery.ports.store.attention().confirmDelivered(scheduleId, scheduledFor, (delivery.ports.now ?? Date.now)()); } catch { /* the delivery itself stands */ }
+        }
+      }
     },
     failed: (record: { intakeId: string }, code: string) => {
       const intake = intakeFor(record);
-      if (intake) delivery.record(intake, `fallback:send_rejected:${code}`);
+      if (!intake) return;
+      delivery.record(intake, `fallback:send_rejected:${code}`);
+      const origin = intake.scheduleOrigin;
+      if (origin && delivery.ports.attention) { try { delivery.ports.store.attention().release(origin); } catch { /* members time out of their claim on their own */ } }
     },
   };
 }

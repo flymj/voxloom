@@ -263,7 +263,10 @@ function createScheduleStreamFence(paths: VoxLoomPaths, registry: Registry, ledg
     try {
       const traces = new PersonalTraceStore(paths.root, { readonly: true });
       return run(scheduleStreamFence(new ScheduleConversationDelivery({ ledger, store: handle.store, ...scheduleRegistryFacts(paths, registry),
-        trace: (userId, requestId, outcome) => traces.append(userId, requestId, [{ at: Date.now(), origin: "host", level: "info", kind: "channel.schedule_delivery", title: "定时任务投递结果", detail: { outcome } }]) })));
+        trace: (userId, requestId, outcome) => traces.append(userId, requestId, [{ at: Date.now(), origin: "host", level: "info", kind: "channel.schedule_delivery", title: "定时任务投递结果", detail: { outcome } }]),
+        attention: true,
+        attentionTrace: (userId, requestId, kind, detail) => traces.append(userId, requestId, [{ at: Date.now(), origin: "host", level: "info", kind,
+          title: kind === "attention.deferred" ? "按节奏策略推迟发送" : kind === "attention.suppressed" ? "与上次已告知内容相同，未重复发送" : "合并为一条消息发送", detail }]) })));
     } finally { handle.close(); }
   };
   return {
@@ -271,6 +274,9 @@ function createScheduleStreamFence(paths: VoxLoomPaths, registry: Registry, ledg
     allowed: record => { try { return call(f => f.allowed(record)); } catch { return false; } },
     before: (record, key) => { try { return call(f => f.before(record, key)); } catch { return false; } },
     silent: record => { try { return call(f => f.silent(record)); } catch { return false; } },
+    // Pacing fails open: an unreadable policy store delivers the result as it would have been delivered without one.
+    pace: (record, body, now) => { try { return call(f => f.pace(record, body, now)); } catch { return { action: "deliver" as const }; } },
+    combinedBody: record => { try { return call(f => f.combinedBody(record)); } catch { return null; } },
     sent: (record, key, terminal) => call(f => f.sent(record, key, terminal)),
     failed: (record, code) => call(f => f.failed(record, code)),
   };
