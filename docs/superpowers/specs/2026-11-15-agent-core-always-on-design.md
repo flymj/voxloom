@@ -148,6 +148,15 @@ Runtime answers and is specified when those are in.
     - Cancelling a parked task can no longer go through a run reference, because the executor holds no record.
       Cancel by Runtime run id therefore belongs to this slice, not to C1d.
     - Knowledge and MCP scopes are not released by `run.release`; they must be released when the task ends.
+  - **C1e status (2026-11-16).** Continuation after an executor restart works for keyed and keyless tasks, with or
+    without a knowledge scope or MCP mount: the executor's park file keeps the run's scoped server names and, for a
+    keyless task, its Runtime session record; the Runtime host re-registers the grants the parent re-sends under
+    current authority and requires every run-scoped name the run froze to come back (`park_scope_revoked` otherwise).
+    Continuation after a Console restart while a scope or mount is held was blocked in the Runtime: it pinned each
+    run-scoped server by a digest covering URL and bearer, which are new after a restart. Runtime `5f8d16dc` relaxes
+    that pin for servers admitted as run-scoped (identity and tool surface stay pinned; public servers and runs
+    admitted earlier keep the full pin). VoxLoom follow-up C1e-2: drop `park_scope_lost` for adopted parks once the
+    embedded Runtime includes `5f8d16dc`, re-preparing scopes under the frozen names; until then the limit stands.
   - **C1d Expiry and cancel.** A sweep ends a parked task whose expiry passed or whose Runtime run is no longer
     parked, through a new link method that cancels by Runtime run id, and closes the slot. Card clicks and channel
     replies that arrive between restart and rehydration are held, not rejected for good.
@@ -180,8 +189,8 @@ Answers from reading the Runtime (2026-11-15), which settle the design:
 
 Slices, in order:
 
-1. Runtime: host-only `resumePersonalAuthority(run, call, expectedWaitRevision)` and a matching cancel for general
-   runs, with restart and revoke-between-approve-and-resume tests.
+1. Runtime: host-only resume and cancel for general runs — DONE, Runtime `c14ac6aa` (`personal_authority_waits`,
+   `resume_personal_authority`, `cancel_personal_authority`; plain `cancel_run` ends a parked run without re-binding).
 2. VoxLoom: park records of kind approval and account, status reads, `waiting_personal_authority` surfaced instead of
    failed as unanswerable.
 3. VoxLoom: `pre()` answers `wait` instead of holding, behind an executor capability; today's hold stays as the
