@@ -520,6 +520,49 @@ describe("personal tasks over the executor link (real executor child)", () => {
     expect(waiting.status).toBe("waiting_for_input");
   }, 120_000);
 
+  const restartExecutor = async (f: Awaited<ReturnType<typeof fixture>>) => {
+    f.proc().kill("SIGKILL");
+    for (let i = 0; i < 1200 && f.server.isLive(); i += 1) await Bun.sleep(25);
+    expect(f.server.isLive()).toBe(false);
+    await f.spawnExecutor();
+    const end = Date.now() + 30_000;
+    while (f.server.parkSupport() !== true) { if (Date.now() > end) throw new Error("park support was not reported"); await Bun.sleep(25); }
+  };
+
+  test("C1e: the real executor child is killed and restarted while the task is parked: the reply continues the SAME Runtime run", async () => {
+    const f = await fixture({ scripts: { "MARK-RESTART-PARK": [ASK, SEARCH] }, park: true });
+    const created = await f.service.createTask(A, f.input("MARK-RESTART-PARK"));
+    const id = created.request.requestId;
+    await f.until(id, waitingInput);
+    await restartExecutor(f);
+    // The parked task is still waiting: the executor's loss did not end it.
+    expect((await f.service.task(A, id)).status).toBe("waiting_for_input");
+    await f.service.replyTask(A, id, (await f.service.task(A, id)).request.revision, "Project Orion");
+    const done = await f.until(id, (v) => ["completed", "failed"].includes(v.status), 60_000);
+    expect(done.status, JSON.stringify(done)).toBe("completed");
+    expect(f.calls.dispatch).toHaveLength(2);
+    expect(f.calls.runRefs[1]).toBe(f.calls.runRefs[0]);
+    expect(f.calls.cancel).toBe(0);
+    expect(f.calls.cancelParked).toEqual([]);
+    noInProcessRuntime();
+  }, 240_000);
+
+  test("C1e: a parked task that holds a knowledge scope continues after the executor child restarts (the same grant is re-registered) and still retrieves evidence", async () => {
+    const f = await fixture({ park: true, realKnowledge: true, knowloomKbs: ["manual"], scripts: { "MARK-KB-RESTART": [
+      ASK, { tool: "knowledge", operation: "search", args: { kb: "manual", question: "frost" } },
+    ] } });
+    const task = await f.service.createTask(f.userId, f.input("MARK-KB-RESTART"));
+    await f.until(task.request.requestId, waitingInput);
+    expect(f.kbCalls).not.toContain("search");
+    await restartExecutor(f);
+    await f.service.replyTask(f.userId, task.request.requestId, (await f.service.task(f.userId, task.request.requestId)).request.revision, "The frost project");
+    const done = await f.until(task.request.requestId, v => ["completed", "failed"].includes(v.status), 60_000);
+    expect(done.status, JSON.stringify(done)).toBe("completed");
+    expect(done.result?.text).toContain("[Design source]");
+    expect(f.kbCalls).toContain("search");
+    expect((f.calls.dispatchArgs[1]!.knowledge as { token: string }).token).toBe((f.calls.dispatchArgs[0]!.knowledge as { token: string }).token);
+  }, 240_000);
+
   test("with park support, cancelling a parked task cancels the released Runtime run by id and frees its session", async () => {
     const f = await fixture({ scripts: { "MARK-CANCEL-PARK": [ASK, SEARCH] }, park: true });
     const created = await f.service.createTask(A, f.input("MARK-CANCEL-PARK"));

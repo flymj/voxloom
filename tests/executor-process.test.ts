@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { PersonalExecutionPort } from "@aerie/agent-core/general-personal-tools";
 import { startExecutorLinkServer, dispatchCleanupOf, type ExecutorLinkServer } from "../src/executor/link-server.ts";
+import { mcpMountServerName } from "../src/executor/mcp-mount.ts";
 import { writeProvisionsStateRoot, writeSharedProvisionsRoot } from "../src/config/provisions.ts";
 import { defaultPersonalTaskPolicy, generalPolicyInput } from "../src/accounts/personal-tools/runtime-catalog.ts";
 import type { TraceWireStep } from "../src/trace/run-trace.ts";
@@ -921,22 +922,53 @@ describe("agent-executor parked runs after release (C1.2)", () => {
     expect(next.runtimeRunId).not.toBe(first.runtimeRunId);
   }, 240_000);
 
-  test("a keyless released park after an executor restart: the continuation is refused (its session scope is memory-only), the run is still cancellable by id", async () => {
+  test("a keyless released park survives an executor restart: the SAME Runtime run takes the answer; its session mapping lives only in the park entry", async () => {
     const f = await fixture({ script: ASK });
     const input = f.input();
     const first = await f.server.dispatchRun({ input, personal: f.personal() });
     expect((await finalOf(f, first.runRef)).waitingStatus).toBe("waiting_user");
     await f.server.releaseParkedRun(first.runRef);
+    const parksFile = join(f.root, "runtime", "executor-parks.json"), sessionsFile = join(f.root, "runtime", "executor-sessions.json");
+    const readParks = () => (JSON.parse(readFileSync(parksFile, "utf8")) as { parks: Array<{ session: { sessionScopeId: string } | null; scopeNames: string[] }> }).parks;
+    expect(readParks()).toHaveLength(1);
+    expect(readParks()[0]!.session?.sessionScopeId).toBe(`executor:${first.runRef}`);
+    // No token or credential in the park file.
+    expect(readFileSync(parksFile, "utf8")).not.toMatch(/token|bearer|secret/i);
     // The executor dies and a new one starts on the same data directory.
     await f.restart();
-    // A keyless run's session scope (`executor:<runRef>`) is memory-only, so the continuation finds no session. The service ends such a task
-    // park_continuation_lost and cancels the run by id.
-    const steps: TraceWireStep[] = [];
-    await expect(f.server.dispatchRun({ input: reply(input), personal: f.personal(), continuation: { baseCorrelationId: String(input.correlationId), instructionRevision: 1, runRef: first.runRef }, trace: s => steps.push(...s) })).rejects.toThrow("executor_run_failed");
-    expect(JSON.stringify(steps)).toContain("the session does not exist");
-    // The park record survived, so the parent's cancel by Runtime run id works (it used to answer run_unknown after a restart).
+    const second = await f.server.dispatchRun({ input: reply(input), personal: f.personal(), continuation: { baseCorrelationId: String(input.correlationId), instructionRevision: 1, runRef: first.runRef } });
+    expect(second.runtimeRunId).toBe(first.runtimeRunId);
+    const final = await finalOf(f, second.runRef);
+    expect(final.status, JSON.stringify(final)).toBe("completed");
+    // The park ended: neither file keeps a record for the keyless task.
+    expect(readParks()).toHaveLength(0);
+    if (existsSync(sessionsFile)) expect(readFileSync(sessionsFile, "utf8")).not.toContain("executor:");
+  }, 240_000);
+
+  test("a keyless park cancelled by id after an executor restart leaves no session record behind", async () => {
+    const f = await fixture({ script: ASK });
+    const input = f.input();
+    const first = await f.server.dispatchRun({ input, personal: f.personal() });
+    expect((await finalOf(f, first.runRef)).waitingStatus).toBe("waiting_user");
+    await f.server.releaseParkedRun(first.runRef);
+    await f.restart();
     await f.server.cancelParkedRun(first.runtimeRunId);
-    await expect(f.server.cancelParkedRun(first.runtimeRunId)).rejects.toThrow("executor_run_unknown");
+    await expect(f.server.dispatchRun({ input: reply(input), personal: f.personal(), continuation: { baseCorrelationId: String(input.correlationId), runRef: first.runRef } })).rejects.toThrow("executor_run_failed");
+    const parks = JSON.parse(readFileSync(join(f.root, "runtime", "executor-parks.json"), "utf8")) as { parks: unknown[] };
+    expect(parks.parks).toHaveLength(0);
+  }, 240_000);
+
+  test("a keyed released park survives an executor restart: the SAME Runtime run takes the answer", async () => {
+    const f = await fixture({ script: ASK });
+    const input = f.input();
+    const first = await f.server.dispatchRun({ input, personal: f.personal(), session: { key: KEY } });
+    expect((await finalOf(f, first.runRef)).waitingStatus).toBe("waiting_user");
+    await f.server.releaseParkedRun(first.runRef);
+    await f.restart();
+    const second = await f.server.dispatchRun({ input: reply(input), personal: f.personal(), session: { key: KEY }, continuation: { baseCorrelationId: String(input.correlationId), instructionRevision: 1, runRef: first.runRef } });
+    expect(second.runtimeRunId).toBe(first.runtimeRunId);
+    const final = await finalOf(f, second.runRef);
+    expect(final.status, JSON.stringify(final)).toBe("completed");
   }, 240_000);
 
   test("a released park survives an executor restart: cancelParkedRun still cancels it by its Runtime run id, once", async () => {
@@ -946,11 +978,6 @@ describe("agent-executor parked runs after release (C1.2)", () => {
     expect((await finalOf(f, first.runRef)).waitingStatus).toBe("waiting_user");
     await f.server.releaseParkedRun(first.runRef);
     await f.restart();
-    // Known limit: even a keyed (durable-session) run cannot be continued after an EXECUTOR restart, because the Runtime host keeps a run's
-    // public MCP scope in memory only ("Run has no saved knowledge scope"). Console restarts are unaffected (the executor keeps running).
-    const steps: TraceWireStep[] = [];
-    await expect(f.server.dispatchRun({ input: reply(input), personal: f.personal(), session: { key: KEY }, continuation: { baseCorrelationId: String(input.correlationId), instructionRevision: 1, runRef: first.runRef }, trace: s => steps.push(...s) })).rejects.toThrow("executor_run_failed");
-    expect(JSON.stringify(steps)).toContain("no saved knowledge scope");
     // Only ids this executor's own data proves it released are cancellable; an unknown one is still refused.
     await expect(f.server.cancelParkedRun("runtime-run-that-was-never-released")).rejects.toThrow("executor_run_unknown");
     await f.server.cancelParkedRun(first.runtimeRunId);
@@ -960,6 +987,66 @@ describe("agent-executor parked runs after release (C1.2)", () => {
     await f.restart();
     await expect(f.server.cancelParkedRun(first.runtimeRunId)).rejects.toThrow("executor_run_unknown");
   }, 240_000);
+
+  /** A loopback MCP endpoint that answers discovery (initialize, tools/list), standing in for the parent's scoped proxy. */
+  const scopeEndpoint = () => {
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+      if (request.method !== "POST") return new Response(null, { status: 405 });
+      const body = await request.json() as { id?: string | number; method: string };
+      if (body.id === undefined) return new Response(null, { status: 202 });
+      const result = body.method === "initialize" ? { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "scope-fixture", version: "1" } }
+        : body.method === "tools/list" ? { tools: [] } : {};
+      return Response.json({ jsonrpc: "2.0", id: body.id, result });
+    } });
+    return { server, url: `${server.url.origin}/mcp` };
+  };
+  const knowledgeGrant = (url: string) => ({ serverId: `knowloom-scope-${"a".repeat(36)}`, url, token: "b".repeat(43), kbIds: ["kb_a"] });
+  const mcpGrant = (url: string) => ({ url, token: "c".repeat(43), servers: [{ serverId: "notes", label: "Notes", readOnly: true }] });
+  const scopedCases = [
+    { name: "knowledge scope", grants: (url: string) => ({ knowledge: knowledgeGrant(url) }), names: () => [`knowloom-scope-${"a".repeat(36)}`] },
+    { name: "MCP mount", grants: (url: string) => ({ mcp: mcpGrant(url) }), names: () => [mcpMountServerName(mcpGrant("http://127.0.0.1:1/mcp"))] },
+  ];
+  for (const scoped of scopedCases) for (const keyed of [true, false]) {
+    test(`a parked ${keyed ? "keyed" : "keyless"} task holding a ${scoped.name} continues after an executor restart when the parent re-sends the same grant; park file names the scope without any credential`, async () => {
+      const f = await fixture({ script: ASK });
+      const endpoint = scopeEndpoint();
+      try {
+        const input = f.input();
+        const session = keyed ? { session: { key: KEY } } : {};
+        const first = await f.server.dispatchRun({ input, personal: f.personal(), ...session, ...scoped.grants(endpoint.url) });
+        expect((await finalOf(f, first.runRef)).waitingStatus).toBe("waiting_user");
+        await f.server.releaseParkedRun(first.runRef);
+        const parksText = readFileSync(join(f.root, "runtime", "executor-parks.json"), "utf8");
+        for (const name of scoped.names()) expect(parksText).toContain(name);
+        expect(parksText).not.toMatch(/b{43}|c{43}|bearer/i);
+        await f.restart();
+        const second = await f.server.dispatchRun({ input: reply(input), personal: f.personal(), ...session, ...scoped.grants(endpoint.url),
+          continuation: { baseCorrelationId: String(input.correlationId), instructionRevision: 1, runRef: first.runRef } });
+        expect(second.runtimeRunId).toBe(first.runtimeRunId);
+        const final = await finalOf(f, second.runRef);
+        expect(final.status, JSON.stringify(final)).toBe("completed");
+      } finally { endpoint.server.stop(true); }
+    }, 240_000);
+    test(`a ${keyed ? "keyed" : "keyless"} continuation after an executor restart WITHOUT its ${scoped.name} grant is refused, never run unscoped; the run is then cancelled by id and its scoped entry retired`, async () => {
+      const f = await fixture({ script: ASK });
+      const endpoint = scopeEndpoint();
+      try {
+        const input = f.input();
+        const session = keyed ? { session: { key: KEY } } : {};
+        const first = await f.server.dispatchRun({ input, personal: f.personal(), ...session, ...scoped.grants(endpoint.url) });
+        expect((await finalOf(f, first.runRef)).waitingStatus).toBe("waiting_user");
+        await f.server.releaseParkedRun(first.runRef);
+        await f.restart();
+        const requestsBefore = f.llm.log.requests;
+        await expect(f.server.dispatchRun({ input: reply(input), personal: f.personal(), ...session,
+          continuation: { baseCorrelationId: String(input.correlationId), instructionRevision: 1, runRef: first.runRef } })).rejects.toThrow("executor_run_failed");
+        expect(f.llm.log.requests).toBe(requestsBefore);
+        // The refused continuation left the park in place: the parent's cancel by id still ends the run (and retires the scoped entry by name).
+        await f.server.cancelParkedRun(first.runtimeRunId);
+        await expect(f.server.cancelParkedRun(first.runtimeRunId)).rejects.toThrow("executor_run_unknown");
+      } finally { endpoint.server.stop(true); }
+    }, 240_000);
+  }
 
   test("releasing a parked run does not forget its loop run control; cancelling it afterwards does", async () => {
     const log = "forget-log";

@@ -70,6 +70,7 @@ import { appendInstruction, reconcileInstructionBlocks, type InstructionCarrier 
 import { RuntimeHost, type GenericRunInput, type RuntimeRunResult } from "../runtime/runtime-host.ts";
 import { DURABLE_SESSION_PREFIX, ExecutorSessionStore } from "./session-store.ts";
 import { ExecutorParkFile } from "./park-file.ts";
+import type { RuntimeSessionRecord } from "../storage/registry.ts";
 import type { PersonalKnowledgeGrant } from "./knowledge.ts";
 import { mcpMountInstruction, mcpMountServerName, type McpRunGrant } from "./mcp-mount.ts";
 import { LinkChannel, bunLinkSocketHandlers } from "./link-channel.ts";
@@ -370,17 +371,23 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
      * process released itself), keeps the private session busy for everyone but the run's own continuation, and keeps the scoped
      * resources (knowledge scope, MCP mount, loop run control) that the release deliberately did not touch. Bounded, memory only.
      */
-    const releasedParks = new Map<string, { runRef: string; sessionKey: string | null; knowledge: PersonalKnowledgeGrant | null; mcp: McpRunGrant | null; clientRequestIds: string[]; releasedAt: number }>();
+    const releasedParks = new Map<string, { runRef: string; sessionKey: string | null; knowledge: PersonalKnowledgeGrant | null; mcp: McpRunGrant | null; clientRequestIds: string[]; releasedAt: number;
+      /** Names of the run's scoped catalog entries and (keyless task) its Runtime session record: both are persisted with the park. */
+      scopeNames: string[]; session: RuntimeSessionRecord | null }>();
     const RELEASED_PARKS_MAX = 1024;
-    // Kept across an executor restart (ids only; the knowledge/MCP scopes of a parked run belong to the parent process).
+    // Kept across an executor restart (ids only, never a grant or token): see park-file.ts for what each field buys.
     const parkFile = new ExecutorParkFile(join(paths.runtimeDataDir, "executor-parks.json"));
     const persistParks = (): void => {
       try {
-        parkFile.save([...releasedParks].map(([runtimeRunId, park]) => ({ runtimeRunId, runRef: park.runRef, sessionKey: park.sessionKey, clientRequestIds: park.clientRequestIds, releasedAt: park.releasedAt })));
+        parkFile.save([...releasedParks].map(([runtimeRunId, park]) => ({ runtimeRunId, runRef: park.runRef, sessionKey: park.sessionKey, clientRequestIds: park.clientRequestIds, releasedAt: park.releasedAt,
+          scopeNames: park.scopeNames, session: park.session })));
       } catch { /* a park that cannot be persisted is answered run_unknown after a restart, as before */ }
     };
     for (const park of parkFile.load(Date.now())) {
-      releasedParks.set(park.runtimeRunId, { runRef: park.runRef, sessionKey: park.sessionKey, knowledge: null, mcp: null, clientRequestIds: park.clientRequestIds, releasedAt: park.releasedAt });
+      releasedParks.set(park.runtimeRunId, { runRef: park.runRef, sessionKey: park.sessionKey, knowledge: null, mcp: null, clientRequestIds: park.clientRequestIds, releasedAt: park.releasedAt,
+        scopeNames: park.scopeNames, session: park.session });
+      // A keyless task's Runtime session lives only in its park entry: put it back so the continuation finds the same session.
+      if (park.session !== null && park.sessionKey === null) sessionStore.recordRuntimeSession(park.session);
     }
     const preparations = new Map<string, PreparedPluginRunResources>();
     const hostProcessPath = {forRun(context:{runId:string;clientRequestId:string;sessionId:string}) {
@@ -878,6 +885,8 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         unregisterPrivateModel(paths, record.runRef);
       }
       if (runs.get(record.runRef) === record) runs.delete(record.runRef);
+      // A keyless run's Runtime session (memory only) ends with the run; a parked release keeps it (it goes into the park entry).
+      if (options.parked !== true && record.sessionKey === null && ![...releasedParks.values()].some(park => park.runRef === record.runRef)) sessionStore.forgetEphemeral(`executor:${record.runRef}`);
       // A parked release keeps the run alive in the Runtime: its loop run control (closed / unverified-effect state) and its plugin
       // client ids must survive until the run really ends, so neither is forgotten nor revoked here.
       for (const id of record.clientRequestIds) { if (options.parked !== true) loopRunControl.forget(id); if (byClient.get(id) === record) { if(record.pluginSnapshot!==null && options.parked !== true)revokedPluginClients.add(id); byClient.delete(id); } }
@@ -1096,7 +1105,9 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
           // Never touches the Runtime run: no cancel, no scope release; only this process's bookkeeping goes.
           if (record.runtimeRunId !== null) {
             if (releasedParks.size >= RELEASED_PARKS_MAX) releasedParks.delete(releasedParks.keys().next().value!);
-            releasedParks.set(record.runtimeRunId, { runRef: record.runRef, sessionKey: record.sessionKey, knowledge: record.knowledge, mcp: record.mcp, clientRequestIds: [...record.clientRequestIds], releasedAt: Date.now() });
+            releasedParks.set(record.runtimeRunId, { runRef: record.runRef, sessionKey: record.sessionKey, knowledge: record.knowledge, mcp: record.mcp, clientRequestIds: [...record.clientRequestIds], releasedAt: Date.now(),
+              scopeNames: [...(record.knowledge === null ? [] : [record.knowledge.serverId]), ...(record.mcp === null ? [] : [mcpMountServerName(record.mcp)])],
+              session: record.sessionKey === null ? sessionStore.getRuntimeSession(`executor:${record.runRef}`) : null });
             persistParks();
           }
           prune(record, { parked: true });
@@ -1139,7 +1150,15 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
           // Cancelled: the scoped resources the release kept are retired now, once, and the park no longer holds its session.
           releasedParks.delete(p.runtimeRunId);
           persistParks();
-          try { await releaseScoped(runtime, park); } catch { /* the grant revocation on the parent is the access fence */ }
+          try {
+            if (park.knowledge !== null || park.mcp !== null) await releaseScoped(runtime, park);
+            else {
+              // After an executor restart only the names survive: retire them in the repository of the run's own Runtime session.
+              const repositoryId = (park.sessionKey === null ? park.session : sessionStore.getRuntimeSession(`${DURABLE_SESSION_PREFIX}${park.sessionKey}`))?.repositoryId;
+              if (repositoryId !== undefined) for (const name of park.scopeNames) await runtime.releaseExternalKnowledge(name, repositoryId);
+            }
+          } catch { /* the grant revocation on the parent is the access fence */ }
+          if (park.sessionKey === null) sessionStore.forgetEphemeral(`executor:${park.runRef}`);
           for (const id of park.clientRequestIds) loopRunControl.forget(id);
           return {};
         },
