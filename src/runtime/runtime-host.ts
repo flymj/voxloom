@@ -330,6 +330,13 @@ export interface GenericRunInput {
    */
   requireQuestionContinuation?: boolean;
   /**
+   * Step 3: settle a parked personal-authority wait instead of answering a question. Only valid with `requireQuestionContinuation`
+   * (never creates a session or a run). `clientRequestId` is the one the Runtime run was created with; the call is resumed, or denied,
+   * or the run cancelled, through the Runtime's durable personal-authority requests. The id is deterministic per decision, so a
+   * retried dispatch replays instead of executing twice.
+   */
+  personalAuthority?: PersonalAuthorityInstruction;
+  /**
    * Group memory L4 (plan 2.10.2): the forget epoch the input was assembled
    * under and a reader of the current epoch. Foreground sessions are selected,
    * frozen and submitted only while both agree; otherwise the run throws
@@ -430,6 +437,20 @@ export function conversationRunAuthority(input: {
   return { requestedCapabilities: ["read"] };
 }
 
+export type PersonalAuthorityInstruction =
+  | { op: "resume"; clientRequestId: string; callId: string; expectedWaitRevision: number; resumeId: string }
+  | { op: "deny_call" | "cancel_run"; clientRequestId: string; callId: string; expectedWaitRevision: number; cancelId: string; code: string };
+
+/** What a run parked on a personal-authority wait needs from the parent to resume or end that call. */
+export interface PersonalAuthorityWait {
+  callId: string; revision: number; waitRef: string; reason: "approval" | "account";
+  /**
+   * Set when this park is the outcome of a RESUME whose host-port `authorize` answered deny: nothing executed and the call stays parked in the
+   * Runtime until the host ends it with a deny_call. The value is the port's stable deny code.
+   */
+  denied?: string;
+}
+
 export interface RuntimeQuestionInteraction { questionId: string; choices: string[] }
 
 /** QA lane: the model asked for the general run. Nothing was emitted or recorded for the lane attempt. */
@@ -460,6 +481,8 @@ export interface RuntimeRunResult {
   /** The Runtime wait kind behind `waitingForInput` (`waiting_user`, `waiting_approval`, ...). */
   waitingStatus?: string;
   questionInteraction?: RuntimeQuestionInteraction;
+  /** Set with `waitingStatus: "waiting_personal_authority"`. */
+  personalAuthority?: PersonalAuthorityWait;
 }
 
 export interface KnowledgeAnalysisInput {
@@ -1144,6 +1167,7 @@ export class RuntimeHost implements CodingRuntimePort {
           host.capabilities.repositoryScopeV1 = { maxRepositories: 16 };
         }
         host.capabilities.sessionConcurrency = optionalRecord(advertised.lifecycle_capabilities).session_concurrency === true;
+        host.capabilities.personalAuthorityResume = optionalRecord(advertised.lifecycle_capabilities).personal_authority_resume === true;
         host.#mcpScopeSupported = host.#supportsMcpScope(advertised);
         if (host.#knowledgeScopes === undefined && options.sessionStore instanceof Registry) {
           host.#knowledgeScopeFallback = {
@@ -1572,7 +1596,9 @@ export class RuntimeHost implements CodingRuntimePort {
     // submission to scope-check; the assertion is a no-op on that path. The
     // ledger `accepted` upsert below is idempotent for the same key and run.
     let submitted: { runtimeRunId: string; assertScope: (actual: unknown) => void; questionContinuation?: boolean };
-    if (frozen?.acceptedRunId != null) {
+    if (input.personalAuthority !== undefined) {
+      submitted = await this.#settlePersonalAuthority(session.runtimeSessionId, input, input.personalAuthority);
+    } else if (frozen?.acceptedRunId != null) {
       submitted = { runtimeRunId: frozen.acceptedRunId, assertScope: () => {}, questionContinuation: frozen.allowQuestionReply };
     } else {
       // A submission needs the repository binding to prepare the per-Run
@@ -1622,6 +1648,10 @@ export class RuntimeHost implements CodingRuntimePort {
         errorText: "",
       };
     };
+    const suspendedPersonal = (wait: PersonalAuthorityWait): RuntimeRunResult => ({
+      correlationId: input.correlationId, runtimeSessionId: session.runtimeSessionId, runtimeRunId, status: "partial",
+      waitingForInput: true, waitingStatus: "waiting_personal_authority", resultText: "", errorText: "", personalAuthority: wait,
+    });
     const suspended = async (status: string, state: Record<string, unknown>): Promise<RuntimeRunResult> => {
       if (status === "waiting_user") await this.#bindSuspendedQuestions(input, session.runtimeSessionId, runtimeRunId);
       return suspendedResult(status, state);
@@ -1643,6 +1673,10 @@ export class RuntimeHost implements CodingRuntimePort {
       pluginResourceDigest=scope.resource_digest;
     }
     await options.onStarted?.({ runtimeSessionId: session.runtimeSessionId, runtimeRunId, ...(pluginResourceDigest===undefined?{}:{pluginResourceDigest}) });
+    if (initialTask.status === "waiting_personal_authority") {
+      const wait = await this.#personalAuthorityParked(session.runtimeSessionId, runtimeRunId);
+      if (wait !== null) return suspendedPersonal(wait);
+    }
     if (isHostInputWait(initialTask.status)) {
       const snapshot = await this.#dispatchResult("runtime.coding.delivery_state", {
         run_id: runtimeRunId,
@@ -1650,6 +1684,16 @@ export class RuntimeHost implements CodingRuntimePort {
       const state = record(snapshot.delivery_state, "delivery state");
       if (isHostInputWait(state.status)) {
         return await suspended(String(state.status), state);
+      }
+    }
+    if (input.personalAuthority !== undefined) {
+      // The settle request is processed asynchronously by the Runtime. Until it is settled the delivery state is stale, so wait for the
+      // outcome: parked again (re-park or a refused call), or moved on (then the events below carry the rest of the run).
+      for (let attempt = 0; attempt < 6_000; attempt += 1) {
+        const probe = await this.#personalAuthorityProbe(session.runtimeSessionId, runtimeRunId);
+        if (probe.state === "parked") return suspendedPersonal(probe.wait);
+        if (probe.state !== "pending") break;
+        await new Promise<void>((resolve) => setTimeout(resolve, 100));
       }
     }
     let finalDeliveryInterrupted = false;
@@ -1671,6 +1715,17 @@ export class RuntimeHost implements CodingRuntimePort {
       const deliveryData = optionalRecord(envelope.data);
       if (deliveryData.delivery_policy === "irrevocable_v1" && deliveryData.delivery_status === "interrupted") finalDeliveryInterrupted = true;
       if (options.onEvent !== undefined) { try { options.onEvent(envelope); } catch { /* observation only */ } }
+      if (envelope.type === "run.suspended" && optionalRecord(envelope.data).status === "waiting_personal_authority") {
+        // Never decided from the delivery state: it still reads waiting_personal_authority after a resume until the request settles,
+        // and the stream replays the earlier park. Parked means: the run row waits AND no request for it is still open.
+        for (let attempt = 0; attempt < 50; attempt += 1) {
+          const probe = await this.#personalAuthorityProbe(session.runtimeSessionId, runtimeRunId);
+          if (probe.state === "parked") return suspendedPersonal(probe.wait);
+          if (probe.state === "terminal") break;
+          await new Promise<void>((resolve) => setTimeout(resolve, 10));
+        }
+        continue;
+      }
       if (envelope.type === "run.suspended") {
         const data = record(envelope.data, "suspension data");
         if (isHostInputWait(data.status)) {
@@ -2677,6 +2732,53 @@ export class RuntimeHost implements CodingRuntimePort {
       : (existing.maxParallelRuns ?? null) !== maxParallelRuns && existing.repositoryRootDigest === rootDigest &&
         existing.requestedCapabilitiesDigest === capabilitiesDigest ? "concurrency_changed" : "scope_changed");
     return decided("replaced", reason, this.#sessionStore.replaceRuntimeSession(recordToPersist, existing.generation));
+  }
+
+  /**
+   * Step 3. Where a run stands relative to a personal-authority wait, from the run row plus the wait and its request, never from the
+   * delivery state (which still says waiting_personal_authority after a resume until the request settles).
+   *   parked   the row waits, the wait exists and no request for it is open
+   *   pending  a request is open, or the run was just re-queued for one
+   *   idle     running / queued with nothing to wait for
+   *   terminal the run ended
+   */
+  async #personalAuthorityProbe(runtimeSessionId: string, runtimeRunId: string):
+    Promise<{ state: "parked"; wait: PersonalAuthorityWait } | { state: "pending" | "idle" | "terminal" }> {
+    const got = await this.#dispatchResult("runtime.coding.get_run", { run_id: runtimeRunId });
+    const status = String(optionalRecord(got.run).status ?? optionalRecord(got.task).status ?? "");
+    if (["completed", "failed", "cancelled", "partial", "timeout"].includes(status)) return { state: "terminal" };
+    const listed = await this.#dispatchResult("runtime.coding.personal_authority_waits", { session_id: runtimeSessionId });
+    const waits = Array.isArray(listed.waits) ? listed.waits.map(optionalRecord).filter(wait => wait.run_id === runtimeRunId) : [];
+    if (waits.length === 0) return { state: status === "queued" ? "pending" : "idle" };
+    const wait = waits[0]!;
+    if (optionalRecord(wait.request).status === "requested") return { state: "pending" };
+    if (status !== "waiting_personal_authority") return { state: status === "queued" ? "pending" : "idle" };
+    const reason = wait.reason === "account" ? "account" : "approval";
+    const request = optionalRecord(wait.request), outcome = optionalRecord(request.outcome);
+    const denied = request.op === "resume" && request.status === "settled" && outcome.status === "denied" && typeof outcome.code === "string" && /^[A-Za-z0-9_-]{1,128}$/u.test(outcome.code)
+      ? { denied: outcome.code } : {};
+    return { state: "parked", wait: { callId: requiredText(wait.call_id, "wait call_id"), revision: requiredInteger(wait.revision, "wait revision"),
+      waitRef: requiredText(wait.wait_ref, "wait_ref"), reason, ...denied } };
+  }
+  async #personalAuthorityParked(runtimeSessionId: string, runtimeRunId: string): Promise<PersonalAuthorityWait | null> {
+    const probe = await this.#personalAuthorityProbe(runtimeSessionId, runtimeRunId);
+    return probe.state === "parked" ? probe.wait : null;
+  }
+
+  /** Step 3: records the durable resume / deny / cancel request on the parked run. Never creates a session or a run. */
+  async #settlePersonalAuthority(runtimeSessionId: string, input: GenericRunInput, instruction: PersonalAuthorityInstruction):
+    Promise<{ runtimeRunId: string; assertScope: (actual: unknown) => void; questionContinuation?: boolean }> {
+    const lookup = await this.#dispatch("runtime.coding.lookup_submission", { session_id: runtimeSessionId, client_request_id: instruction.clientRequestId });
+    if (lookup.status !== 200) throw questionContinuationNotFound("the parked run is not in this session");
+    const found = record(record(lookup.payload.result, "lookup_submission result").run, "lookup run");
+    this.#assertHostSkillIdentity(found, input);
+    this.#assertRepositoryScope(found, input);
+    const runtimeRunId = requiredText(found.run_id, "parked run id");
+    const params = instruction.op === "resume"
+      ? { run_id: runtimeRunId, call_id: instruction.callId, expected_wait_revision: instruction.expectedWaitRevision, resume_id: instruction.resumeId }
+      : { run_id: runtimeRunId, call_id: instruction.callId, expected_wait_revision: instruction.expectedWaitRevision, cancel_id: instruction.cancelId, mode: instruction.op, code: instruction.code };
+    await this.#dispatchResult(instruction.op === "resume" ? "runtime.coding.resume_personal_authority" : "runtime.coding.cancel_personal_authority", params);
+    return { runtimeRunId, questionContinuation: true, assertScope: await this.#knowledgeRunCheck(input, found, false) };
   }
 
   async #lookupOrSubmit(

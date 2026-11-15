@@ -102,7 +102,7 @@ import type { DwsProviderRuntime } from "./provider-runtime.ts";
 import { personalToolsDeadline } from "../../runtime/run-deadline.ts";
 import { createPersonalParentPort, parseRunUserEventsEnvelope, type PersonalRunRegistry, type PersonalWaiters } from "./parent-port.ts";
 import { RunEventLog } from "./run-events/log-store.ts";
-import { PARK_TTL_MS, freezeContinuationInput, parkExpiry, thawContinuationInput, type ParkRecord } from "./park-store.ts";
+import { PARK_TTL_HOURS, PARK_TTL_MS, freezeContinuationInput, parkExpiry, thawContinuationInput, type ParkAuthority, type ParkRecord } from "./park-store.ts";
 import { ParentEventSink } from "./run-events/parent-sink.ts";
 import { RunEventProducer } from "./run-events/producer.ts";
 import { RUN_EVENT_BODY_MAX_CHARS, RunEventBodyLimitError } from "../../admin/console/client/shared/run-event-body-bounds.ts";
@@ -209,7 +209,7 @@ export interface PersonalRuntimePort {
 }
 /** The parent end of the executor link, as far as the service needs it. */
 export type PersonalExecutorLink = Pick<ExecutorLinkServer,
-  "isLive" | "dispatchRun" | "resumeRun" | "runStatus" | "cancelRun" | "awaitRun" | "releaseRun"> & Partial<Pick<ExecutorLinkServer, "eventSupport" | "parkSupport" | "releaseParkedRun" | "cancelParkedRun" | "classifyParkedFollowup" | "pluginSupport" | "probePluginSupport" | "seedWorkspace" | "steerRun" | "classifyFollowup" | "classifyRetainedFollowup" | "recoverFollowup">>;
+  "isLive" | "dispatchRun" | "resumeRun" | "runStatus" | "cancelRun" | "awaitRun" | "releaseRun"> & Partial<Pick<ExecutorLinkServer, "eventSupport" | "parkSupport" | "authoritySupport" | "releaseParkedRun" | "cancelParkedRun" | "classifyParkedFollowup" | "pluginSupport" | "probePluginSupport" | "seedWorkspace" | "steerRun" | "classifyFollowup" | "classifyRetainedFollowup" | "recoverFollowup">>;
 /**
  * E6 seam. Resolves true only when the stored boundary verification report for THIS installation passed.
  * The default is false: until E6 supplies a verifier no installation is reported ready.
@@ -298,8 +298,11 @@ const PARTIAL_FINAL_REASONS = new Set(["no_effective_progress", "run_work_budget
  * schedule's own workspace, so a scheduled run reads the same spec instead of falling back to "spec missing".
  */
 const SCHEDULE_WORKSPACE_SPEC_FILES = ["sail_sync/SPEC.md", "SPEC.md"] as const;
+type AuthorityInstruction = NonNullable<NonNullable<Parameters<ExecutorLinkServer["dispatchRun"]>[0]["continuation"]>["personalAuthority"]>;
 /** One finished-or-parked Runtime execution, whichever path ran it. */
 interface ExecutionOutcome {
+  /** Set with `waitingStatus: "waiting_personal_authority"`. */
+  personalAuthority?: { callId: string; revision: number; waitRef: string; reason: "approval" | "account"; denied?: string | undefined };
   runtimeRunId: string; status: string; resultText: string;
   /** Non-null when the execution is parked on a Runtime wait (the wait kind). */
   waitingStatus: string | null;
@@ -437,6 +440,18 @@ interface Tracked {
   detachedClaim?: boolean;
   /** A continuation dispatch failed: the task ends `park_continuation_lost`, never as a new run. */
   continuationLost?: boolean;
+  /**
+   * Step 3, fixed at the task's first dispatch (never mixed): "wait" = `pre` answers wait for an approval / account, the run parks and a
+   * later decision resumes the same call; "hold" = today's in-memory hold. "wait" needs park mode "close" and an executor whose Runtime
+   * advertises `personal_authority_resume`.
+   */
+  authorityMode?: "wait" | "hold";
+  /** Step 3: the task is parked on this approval / account wait with its round closed (the park record says the same). */
+  authorityPark?: ParkAuthority;
+  /** Step 3: the settle instruction the next continuation dispatch carries (resume / deny the call / cancel). */
+  authorityNext?: AuthorityInstruction;
+  /** Step 3: the call whose open approval must survive the next generation's bind (it is the parked call). */
+  authorityKeepCall?: string;
   /** Model-output ids already shown in this round / in earlier rounds. The Runtime replays earlier turns when a parked run resumes. */
   outputsThisRound?: Set<string>;
   outputsEarlier?: Set<string>;
@@ -3424,6 +3439,33 @@ export class PersonalToolsService implements PersonalHttpService {
         this.#agentCalls?.onChildQuestion(tracked.requestId, question ?? "");
         return;
       }
+      if (status === "waiting_personal_authority" && tracked.authorityMode === "wait" && result.personalAuthority !== undefined) {
+        // Step 3: the run waits on an approval / account. The round ends here exactly like a question park; a later decision resumes the call.
+        const closing = await this.#closeParkedRound(tracked);
+        if (closing !== "closed") {
+          // The wait cannot be answered through the legacy path: end explicitly instead of leaving a call parked for nobody.
+          this.#fenceTracked(tracked); await this.#cancelRun(tracked);
+          final = "failed"; reason = closing === "lost" ? "park_close_failed" : "unanswerable_wait_waiting_personal_authority";
+          return;
+        }
+        if (this.#revoked(tracked)) { final = "cancelled"; reason = "owner_cancelled"; await this.#cancelRun(tracked); return; }
+        try { tracked.authorityPark = this.#persistAuthorityPark(tracked, result.personalAuthority); }
+        catch (error) { this.#noteFailure(tracked, "park.record_failed", "无法保存等待状态，任务结束", error, "error"); final = "failed"; reason = "park_record_failed"; await this.#cancelRun(tracked); return; }
+        parked = true;
+        const kind = tracked.authorityPark.kind;
+        this.#note(tracked, kind === "approval" ? "task.waiting_for_approval" : "task.waiting_for_account", kind === "approval" ? "等待你确认一项操作" : "等待连接工作账号", undefined, "warn");
+        try { this.#agentCalls?.onChildHold(tracked.requestId, kind === "approval" ? "waiting_for_approval" : "waiting_for_account"); } catch { /* observation only */ }
+        // A resume that the host port refused (revoked, grant withdrawn, approval rejected or expired meanwhile) leaves the call parked in the
+        // Runtime with nothing executed: end it as denied now so the run moves on, instead of waiting for a decision that cannot come.
+        if (result.personalAuthority.denied !== undefined) {
+          const park = this.#parkOf(tracked.requestId);
+          if (park !== null && park.authority !== undefined) {
+            try { this.#startAuthorityContinuation(principalAccountId(tracked.authority), tracked, park, "deny_call", this.#denyReason(tracked, park)); }
+            catch (error) { this.#noteFailure(tracked, "park.deny_failed", "无法结束被拒绝的等待，任务保持等待", error, "warn"); }
+          }
+        }
+        return;
+      }
       if (result.waitingStatus !== null || status.startsWith("waiting_")) {
         // waiting_approval / waiting_plan_approval / waiting_workspace(_binding) are Runtime-side waits that this
         // flow has no way to answer (personal confirmations go through the parent port, and tasks have no workspace
@@ -3694,6 +3736,7 @@ export class PersonalToolsService implements PersonalHttpService {
       // process is the knowledge scope and the MCP mount (`tracked.knowledge` / `tracked.mcp`), which are reused, not prepared again.
       const continuing = tracked.parkRunRef !== null;
       if (!continuing && tracked.parkMode === null) tracked.parkMode = link.parkSupport?.() === true ? "close" : "legacy";
+      if (!continuing && tracked.authorityMode === undefined) tracked.authorityMode = tracked.parkMode === "close" && link.authoritySupport?.() === true ? "wait" : "hold";
       const delegation = this.#workbenchDelegation(tracked);
       const consult = consultPolicyOf(delegation);
       const loopPort = consult?.loops === false ? undefined : this.#loopPort(tracked, request);
@@ -3887,7 +3930,8 @@ export class PersonalToolsService implements PersonalHttpService {
       const dispatch = link.dispatchRun(this.#restrictDispatch(delegation, {
         // The run's original correlation id (and instruction revision) and exactly the run reference of the round that parked.
         ...(!continuing ? {} : { continuation: { baseCorrelationId: tracked.correlationId, runRef: tracked.parkRunRef!,
-          ...(typeof tracked.input?.instructionRevision === "number" ? { instructionRevision: tracked.input.instructionRevision } : {}) } }),
+          ...(typeof tracked.input?.instructionRevision === "number" ? { instructionRevision: tracked.input.instructionRevision } : {}),
+          ...(tracked.authorityNext === undefined ? {} : { personalAuthority: tracked.authorityNext }) } }),
         ...(skillPackages === undefined ? {} : { skillPackages }),
         ...(plugins===undefined?{}:{plugins}),
         ...(tracked.knowledge ? { knowledge: tracked.knowledge.grant } : {}),
@@ -4119,6 +4163,7 @@ export class PersonalToolsService implements PersonalHttpService {
           entry: tracked.backupPrivateRoute.entry,
         } }),
       }));
+      delete tracked.authorityNext; // the dispatch carries its own copy
       tracked.dispatching = dispatch.then(() => undefined, () => undefined);
       let started: Awaited<typeof dispatch>;
       try { started = await dispatch; }
@@ -4159,6 +4204,7 @@ export class PersonalToolsService implements PersonalHttpService {
       runtimeRunId: tracked.runtimeRunId ?? runRef, status: done.status, resultText: done.resultText ?? "",
       waitingStatus: done.waitingStatus ?? null,
       ...(done.questionInteraction === undefined ? {} : { questionInteraction: done.questionInteraction }),
+      ...(done.personalAuthority === undefined ? {} : { personalAuthority: done.personalAuthority }),
       projectedStatus: async () => (await link.runStatus(runRef)).status,
     };
   }
@@ -4299,9 +4345,11 @@ export class PersonalToolsService implements PersonalHttpService {
     tracked.bound = true;
     try {
       this.#store.startReservedRuntime(tracked.claim, () => `vox-${this.#inProcess !== null ? "inprocess" : "executor"}-${randomUUID().replaceAll("-", "")}`);
-      this.#store.bindReservedRuntime(tracked.claim, tracked.connection, { runtimeRunId: ids.runtimeRunId, executionRunId: ids.executionRunId });
+      this.#store.bindReservedRuntime(tracked.claim, tracked.connection, { runtimeRunId: ids.runtimeRunId, executionRunId: ids.executionRunId }, undefined,
+        tracked.authorityKeepCall === undefined ? undefined : { keepApprovalForCall: tracked.authorityKeepCall });
+      delete tracked.authorityKeepCall;
       const { assignment } = this.#store.assertRuntimeConnection(tracked.claim, tracked.connection);
-      const { admissionRef } = this.#runs!.register({ userId: principalAccountId(tracked.authority), requestId: tracked.requestId, assignment });
+      const { admissionRef } = this.#runs!.register({ userId: principalAccountId(tracked.authority), requestId: tracked.requestId, assignment, ...(tracked.authorityMode === "wait" ? { wait: true } : {}) });
       tracked.ref = admissionRef; tracked.runtimeRunId = ids.runtimeRunId;
       this.#note(tracked, "run.bound", "运行已绑定到任务（个人工具可用）", { run_id: ids.runtimeRunId });
       return admissionRef;
@@ -4694,6 +4742,7 @@ export class PersonalToolsService implements PersonalHttpService {
     tracked.runRound = park.runRound; tracked.replies = park.replies; tracked.maxWallSeconds = park.maxWallSeconds;
     tracked.waitingForInput = true; tracked.question = park.question; tracked.questionInteraction = park.interaction === null ? null : { token: park.interaction.token, choices: [...park.interaction.choices] };
     tracked.input = thawContinuationInput(park.frozenInput);
+    if (park.authority !== undefined) { tracked.waitingForInput = false; tracked.question = null; tracked.questionInteraction = null; tracked.authorityPark = park.authority; tracked.authorityMode = "wait"; }
     try { tracked.teamEnvelope = parseTeamContext(request.teamContext); } catch { if (mode === "reply") fail("CONFLICT"); }
     if (request.source.ingressContext !== undefined) { try { tracked.ingressContext = installationRunContextSchema.parse(request.source.ingressContext); } catch { if (mode === "reply") fail("CONFLICT"); } }
     let lost: "park_scope_lost" | "park_continuation_lost" | null = null;
@@ -4780,6 +4829,161 @@ export class PersonalToolsService implements PersonalHttpService {
     for (const tracked of this.#tracked.values()) if (tracked.roundClosed && tracked.final === null && !tracked.retired && tracked.target?.dedicated !== true) ids.add(tracked.requestId);
     return ids.size;
   }
+  // ---- Step 3: approval / account parks (a Runtime `waiting_personal_authority` call; the run waits, nothing holds) ----------------
+
+  /**
+   * The durable record of a park on an approval or an account, written after the round was closed. The approval (or the account need) it
+   * waits on is looked up by the Runtime's call id; the record carries ids only. Throws when the wait cannot be made durable.
+   */
+  #persistAuthorityPark(tracked: Tracked, wait: { callId: string; revision: number; waitRef: string; reason: "approval" | "account"; denied?: string | undefined }): ParkAuthority {
+    const userId = principalAccountId(tracked.authority);
+    if (tracked.input === null || tracked.runtimeRunId === null || tracked.parkRunRef === null) throw new Error("park_state_incomplete");
+    const assignment = this.#store.authoritativeRequest(userId, tracked.requestId).runtimeAssignment;
+    let operationId: string | null = null, approvalId: string | null = null, provider: string | null = null;
+    if (wait.reason === "approval") {
+      const operation = this.#store.operationForCall(userId, tracked.requestId, wait.callId);
+      const approval = operation === null ? null : this.#store.approvalForOperation(userId, tracked.requestId, operation.operationId);
+      // A park that merely records a refused resume (about to be denied) may find the approval rejected, expired or cleared; any other must be live.
+      if (wait.denied === undefined && (operation === null || approval === null || (approval.state !== "pending" && approval.state !== "approved"))) throw new Error("park_approval_missing");
+      operationId = operation?.operationId ?? null; approvalId = approval?.approvalId ?? null;
+    } else {
+      const request = this.#store.readRequest(userId, tracked.requestId), accounts = this.#store.accounts(userId);
+      provider = request.accountPins.find(pin => { const a = accounts.find(item => item.provider === pin.provider); return pin.generation === null || a === undefined || a.state !== "connected" || a.generation !== pin.generation; })?.provider ?? null;
+    }
+    const authority: ParkAuthority = { kind: wait.reason, callId: wait.callId, waitRevision: wait.revision, waitRef: wait.waitRef, operationId, approvalId, provider };
+    const parkedAt = Date.now();
+    this.#store.parks().put({
+      requestId: tracked.requestId, userId, runtimeRunId: tracked.runtimeRunId, executionRunId: assignment?.executionRunId ?? null,
+      runRef: tracked.parkRunRef, baseCorrelationId: tracked.correlationId, executorDedicated: tracked.target?.dedicated === true, sessionKey: tracked.sessionKey,
+      slotGeneration: assignment?.processGeneration ?? 1, question: "", interaction: null, questionRound: tracked.runRound, questionSeq: null, replies: tracked.replies,
+      runRound: tracked.runRound, maxWallSeconds: tracked.maxWallSeconds, deadlineCapAt: tracked.deadlineCapAt, parkedAt, expiresAt: parkExpiry(parkedAt, tracked.deadlineCapAt),
+      scopeHeld: tracked.knowledge !== undefined || tracked.mcp !== undefined, rehearsal: this.#rehearsal, rehearsalWrite: tracked.rehearsalWrite,
+      frozenInput: freezeContinuationInput(tracked.input), authority,
+    });
+    return authority;
+  }
+
+  /**
+   * Why the host port refused a resume, as a stable code for the model-facing denial. The Runtime reports only that authority was missing,
+   * so the reason is re-derived from the store: a revoked request, a rejected or expired approval, otherwise a changed authority.
+   */
+  #denyReason(tracked: Tracked, park: ParkRecord): string {
+    const userId = principalAccountId(tracked.authority);
+    try {
+      if (this.#revoked(tracked)) return "authority_revoked";
+      const approval = this.#store.listApprovals(userId, tracked.requestId, 100).find(item => item.approvalId === park.authority?.approvalId);
+      if (approval?.state === "rejected") return "approval_rejected";
+      if (approval !== undefined && approval.expiresAt <= Date.now()) return "approval_expired";
+    } catch { /* fall through */ }
+    return "authority_changed";
+  }
+
+  /** Deterministic per park record (so a replayed decision or a retried dispatch replays in the Runtime) and different per re-park. */
+  #authorityRequestId(kind: "res" | "can", park: ParkRecord): string {
+    const a = park.authority!;
+    return `${kind}-${createHash("sha256").update(JSON.stringify([park.requestId, a.callId, a.waitRevision, park.replies, kind])).digest("hex").slice(0, 40)}`;
+  }
+
+  /** Everything that can refuse a continuation, before any state changes (same rule as a reply). */
+  #assertAuthorityContinuable(tracked: Tracked): void {
+    const link = tracked.ownerLink ?? tracked.target?.link() ?? null;
+    if (link === null || !link.isLive()) fail("UNAVAILABLE");
+  }
+
+  /**
+   * Opens the next round of a parked task with an instruction for its parked call: the continuation dispatch carries it and the Runtime
+   * re-runs the host port's `pre` / `post` before the call executes (resume), or settles the call as denied (deny_call). The park record
+   * goes in the same synchronous step that reserves the next slot generation, so a second decision finds neither record nor parked tracker.
+   */
+  #startAuthorityContinuation(userId: string, tracked: Tracked, park: ParkRecord, op: "resume" | "deny_call", code: string): void {
+    const a = park.authority!;
+    this.#assertAuthorityContinuable(tracked);
+    const nextClaim = this.#store.reserveRuntimeStart(userId, tracked.requestId, this.#store.readRequest(userId, tracked.requestId).revision);
+    try { this.#store.parks().remove(tracked.requestId); } catch { /* the sweep or the finish removes it */ }
+    tracked.replies += 1;
+    delete tracked.authorityPark;
+    tracked.authorityKeepCall = a.callId;
+    tracked.authorityNext = op === "resume"
+      ? { op, callId: a.callId, expectedWaitRevision: a.waitRevision, resumeId: this.#authorityRequestId("res", park) }
+      : { op, callId: a.callId, expectedWaitRevision: a.waitRevision, cancelId: this.#authorityRequestId("can", park), code };
+    tracked.claim = nextClaim; tracked.connection = {}; tracked.roundClosed = false; tracked.roundQuiescent = false; delete tracked.detachedClaim;
+    tracked.deadlineAt = tracked.maxWallSeconds === null ? null : Date.now() + tracked.maxWallSeconds * 1000;
+    if (tracked.deadlineCapAt !== null) tracked.deadlineAt = Math.min(tracked.deadlineAt ?? Infinity, tracked.deadlineCapAt);
+    this.#note(tracked, op === "resume" ? "task.authority_resume" : "task.authority_denied", op === "resume" ? "继续被暂停的操作（再次检查授权后执行）" : "这一步已取消，运行继续", { call: a.callId, kind: a.kind, ...(op === "resume" ? {} : { code }) }, op === "resume" ? "info" : "warn");
+    try { this.#agentCalls?.onChildResumed(tracked.requestId); } catch { /* observation only */ }
+    const { attachments: _images, files: _files, ...base } = tracked.input!;
+    this.#scheduleExecution(tracked, { ...base, correlationId: `${base.correlationId}:reply:${tracked.replies}`, message: "", allowQuestionReply: true });
+  }
+
+  /** The tracker that can continue a park on this process: the live one when it holds the closed round, else one rebuilt from the record. */
+  #authorityTracker(userId: string, request: PersonalAdmittedRequest, park: ParkRecord, state: { ended: Promise<void> | null }): Tracked | null {
+    const live = this.#tracked.get(request.requestId);
+    if (live !== undefined) return live;
+    const adopted = this.#adoptPark(userId, request, park, "reply");
+    if (adopted.lost !== null) {
+      this.#note(adopted.tracked, "park.unrecoverable", "等待中的任务无法继续", { reason: adopted.lost }, "error");
+      state.ended = this.#endParked(adopted.tracked, "failed", adopted.lost);
+      return null;
+    }
+    return adopted.tracked;
+  }
+
+  /** Whether a decision for this task belongs to the park path: no round is open and a record of kind approval / account says what waits. */
+  #parkedAuthority(taskId: string, kind: "approval" | "account"): ParkRecord | null {
+    const live = this.#tracked.get(taskId);
+    if (live !== undefined && !(live.authorityPark !== undefined && live.roundClosed)) return null;
+    const park = this.#parkOf(taskId);
+    return park?.authority?.kind === kind ? park : null;
+  }
+
+  #decideParkedApproval(userId: string, taskId: string, approvalId: string, expectedRevision: number, decision: "approve" | "reject", park: ParkRecord, state: { ended: Promise<void> | null }): PersonalTaskView {
+    const request = this.#store.readRequest(userId, taskId);
+    this.#sameMode(request);
+    if (this.#execution === null) return fail("UNAVAILABLE");
+    if (park.authority?.approvalId !== approvalId) fail("CONFLICT");
+    if (request.revokedAt !== null || !this.#isUserEnabled(userId)) fail("CONFLICT");
+    if (park.expiresAt <= Date.now()) { void this.#expireAuthorityPark(request, park); fail("CONFLICT"); }
+    const tracked = this.#authorityTracker(userId, request, park, state);
+    if (tracked === null) return this.#view(userId, taskId);
+    this.#assertAuthorityContinuable(tracked);
+    // Validated exactly like a live decision (owner, revision CAS, expiry, live request, same account and action grant); a replay of the
+    // same decision (the continuation could not start before) is accepted, and its Runtime request id is the same.
+    const row = this.#store.listApprovals(userId, taskId, 100).find(item => item.approvalId === approvalId);
+    if (row === undefined) return fail("NOT_FOUND");
+    if (decision === "approve") {
+      if (row.state === "pending") this.#store.approve(userId, taskId, approvalId, expectedRevision, undefined, true);
+      else if (row.state !== "approved") fail("CONFLICT");
+    } else if (row.state === "pending") this.#store.rejectApproval(userId, taskId, approvalId, expectedRevision);
+    else if (row.state !== "rejected") fail("CONFLICT");
+    this.#note({ userId, requestId: taskId }, `approval.${decision === "approve" ? "approved" : "rejected"}`, decision === "approve" ? "你批准了一项操作" : "你拒绝了一项操作", { approval: approvalId }, decision === "approve" ? "info" : "warn");
+    this.#startAuthorityContinuation(userId, tracked, park, decision === "approve" ? "resume" : "deny_call", "approval_rejected");
+    return this.#view(userId, taskId);
+  }
+
+  /**
+   * The wait outlived its window: the call is denied (the model is told and the run goes on) and the person is told through the trace; when the
+   * run cannot be continued (executor gone, authority changed) the task ends with a stable reason instead. Never executes anything.
+   */
+  async #expireAuthorityPark(request: PersonalAdmittedRequest, park: ParkRecord): Promise<void> {
+    const kind = park.authority?.kind ?? "approval";
+    const reason = kind === "approval" ? "approval_expired" : "account_wait_expired";
+    try {
+      const state: { ended: Promise<void> | null } = { ended: null };
+      const live = this.#tracked.get(park.requestId);
+      if (live?.finishing != null) { await live.finishing; return; }
+      const tracked = this.#authorityTracker(park.userId, request, park, state);
+      if (tracked === null) { await state.ended; return; }
+      this.#note(tracked, "task.authority_expired", `${kind === "approval" ? "审批" : "账号连接"}在 ${PARK_TTL_HOURS} 小时内没有处理，已取消这一步`, { reason }, "warn");
+      this.#startAuthorityContinuation(park.userId, tracked, park, "deny_call", reason);
+    } catch {
+      try {
+        const tracked = this.#tracked.get(park.requestId) ?? this.#adoptPark(park.userId, request, park, "end").tracked;
+        if (tracked.finishing !== null) { await tracked.finishing; return; }
+        await this.#endParked(tracked, "failed", reason);
+      } catch { /* the next sweep tries again */ }
+    }
+  }
+
   /** Whether the task is durably parked on a question (it is waiting for its owner, not lost). */
   hasParkedTask(requestId: string): boolean { return this.#tracked.get(requestId)?.roundClosed === true || this.#parkOf(requestId) !== null; }
 
@@ -4805,6 +5009,7 @@ export class PersonalToolsService implements PersonalHttpService {
           catch (error) { if (error instanceof PersonalControlError && error.code === "NOT_FOUND") this.#store.parks().remove(park.requestId); continue; }
           const revoked = request.revokedAt !== null;
           if (!revoked && park.expiresAt > now) continue;
+          if (!revoked && park.authority !== undefined) { await this.#expireAuthorityPark(request, park); ended += 1; continue; }
           const tracked = live ?? this.#adoptPark(park.userId, request, park, "end").tracked;
           await this.#endParked(tracked, revoked ? "cancelled" : "failed", revoked ? "owner_cancelled" : "question_expired");
           ended += 1;
@@ -4902,7 +5107,8 @@ export class PersonalToolsService implements PersonalHttpService {
       if (persisted !== null) return revoked && persisted !== "completed" ? "cancelled" : persisted;
       if (revoked) return "cancelled";
       // Parked with a durable record (C1b): the task waits for its owner; this process simply has not tracked it yet.
-      if (this.#parkOf(request.requestId) !== null) return "waiting_for_input";
+      const parkedHere = this.#parkOf(request.requestId);
+      if (parkedHere !== null) return parkedHere.authority === undefined ? "waiting_for_input" : parkedHere.authority.kind === "approval" ? "waiting_for_approval" : "waiting_for_account";
       // Not tracked here, not ended here: a slot that was reserved/started/bound belonged to a run this process no longer has.
       if (this.#interrupted(userId, request.requestId)) return "failed";
       // Executor mode: no slot at all means the request was admitted while no executor was connected and never started.
@@ -4910,6 +5116,7 @@ export class PersonalToolsService implements PersonalHttpService {
     }
     if (tracked.final !== null) return tracked.final;
     if (revoked) return "cancelled";
+    if (tracked.authorityPark !== undefined && tracked.roundClosed) return tracked.authorityPark.kind === "approval" ? "waiting_for_approval" : "waiting_for_account";
     if (tracked.waitingForInput) return "waiting_for_input";
     const waiting = this.#waiters!.pending(request.requestId);
     if (waiting !== null) return waiting;
@@ -5255,12 +5462,18 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   async resumeTask(userId: string, taskId: string, expectedRevision: number): Promise<PersonalTaskView> {
-    return guarded(() => {
+    const state: { ended: Promise<void> | null } = { ended: null };
+    const resumed = guarded(() => {
       const request = this.#store.readRequest(userId, taskId);
       this.#sameMode(request);
       if (isRehearsalSource(request.source)) fail("CONFLICT"); // a rehearsal task never waits for an account: nothing to resume
       if (this.#execution === null) return fail("UNAVAILABLE");
-      const tracked = this.#tracked.get(taskId);
+      // Step 3: a task parked on an account has no live round; connecting continues the parked call (its authority is re-checked by `pre`).
+      const parkedAccount = this.#parkedAuthority(taskId, "account");
+      const tracked = parkedAccount !== null ? this.#authorityTracker(userId, request, parkedAccount, state) ?? undefined : this.#tracked.get(taskId);
+      if (parkedAccount !== null && tracked === undefined) return this.#view(userId, taskId);
+      if (parkedAccount !== null && (parkedAccount.expiresAt <= Date.now() || !this.#isUserEnabled(userId))) fail("CONFLICT");
+      if (parkedAccount !== null) this.#assertAuthorityContinuable(tracked!);
       if (request.revokedAt !== null || !tracked || tracked.final !== null || request.revision !== expectedRevision) fail("CONFLICT");
       const policy = this.#resolveAgent(userId, request.agent); // Agent revision must still be the admitted one.
       if (policy === null) fail("UNAVAILABLE");
@@ -5278,9 +5491,12 @@ export class PersonalToolsService implements PersonalHttpService {
       }
       if (!changed) fail("CONFLICT");
       this.#note({ userId, requestId: taskId }, "task.resumed", "工作账号已就绪，继续任务");
-      this.#waiters!.wake(taskId);
+      if (parkedAccount !== null) this.#startAuthorityContinuation(userId, tracked, parkedAccount, "resume", "");
+      else this.#waiters!.wake(taskId);
       return this.#view(userId, taskId);
     });
+    if (state.ended !== null) { await state.ended; return guarded(() => this.#view(userId, taskId)); }
+    return resumed;
   }
 
   /**
@@ -5291,7 +5507,7 @@ export class PersonalToolsService implements PersonalHttpService {
    */
   connectionNeeded(userId: string, requestId: string): string | null {
     try {
-      if (this.#waiters?.pending(requestId) === "waiting_for_account") {
+      if (this.#waiters?.pending(requestId) === "waiting_for_account" || this.#parkOf(requestId)?.authority?.kind === "account") {
         const request = this.#store.readRequest(userId, requestId);
         const accounts = this.#store.accounts(userId);
         for (const pin of request.accountPins) {
@@ -6082,6 +6298,14 @@ export class PersonalToolsService implements PersonalHttpService {
   async decideApproval(userId: string, taskId: string, approvalId: string, expectedRevision: number, decision: "approve" | "reject"): Promise<PersonalTaskView> {
     if (this.#selfApprovals.has(userId, taskId, approvalId)) return await this.#decideSelfApproval(userId, taskId, approvalId, expectedRevision, decision);
     if (this.#mcpApprovals.has(userId, taskId, approvalId)) return this.#decideMcpApproval(userId, taskId, approvalId, expectedRevision, decision);
+    const parked = this.#parkedAuthority(taskId, "approval");
+    if (parked !== null) {
+      // Step 3: no round is open; the decision continues the parked call (approve) or denies it (reject).
+      const state: { ended: Promise<void> | null } = { ended: null };
+      const decided = guarded(() => this.#decideParkedApproval(userId, taskId, approvalId, expectedRevision, decision, parked, state));
+      if (state.ended !== null) { await state.ended; return guarded(() => this.#view(userId, taskId)); }
+      return decided;
+    }
     return guarded(() => {
       this.#sameMode(this.#store.readRequest(userId, taskId));
       if (this.#execution === null) return fail("UNAVAILABLE");
@@ -6346,7 +6570,7 @@ export class PersonalToolsService implements PersonalHttpService {
     if (tracked && tracked.final === null && (tracked.runtimeRunId !== null || tracked.runRef !== null) && this.#execution !== null) {
       await this.#cancelRun(tracked);
       // A parked run has no awaiting #execute to end the task: finish it here.
-      if (tracked.waitingForInput && tracked.final === null) await this.#finish(tracked, "cancelled", "owner_cancelled");
+      if ((tracked.waitingForInput || tracked.authorityPark !== undefined) && tracked.final === null) await this.#finish(tracked, "cancelled", "owner_cancelled");
     }
     else if (tracked === undefined && this.#execution !== null) {
       // A task parked by an earlier process: no tracker here, only the record. Its Runtime run is cancelled by id and the task ends cancelled.

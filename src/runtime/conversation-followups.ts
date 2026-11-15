@@ -50,7 +50,7 @@ interface CompletionRequest {
   requestId: string; modelId: string; systemPrompt: string; message: string;
   attachments?: ReadonlyArray<RuntimeImageAttachment>; history?: readonly Record<string, unknown>[]; requireComplete: true;
 }
-const WAITING = new Set(["waiting_user", "waiting_for_input", "waiting_approval", "waiting_plan_approval", "waiting_for_approval", "waiting_account", "waiting_for_account", "waiting_process", "waiting_review"]);
+const WAITING = new Set(["waiting_user", "waiting_for_input", "waiting_approval", "waiting_plan_approval", "waiting_personal_authority", "waiting_for_approval", "waiting_account", "waiting_for_account", "waiting_process", "waiting_review"]);
 const codeOf = (error: unknown): string => error && typeof error === "object" && "code" in error ? String(error.code) : "";
 
 export class RuntimeFollowupBridge {

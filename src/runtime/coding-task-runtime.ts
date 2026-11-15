@@ -28,6 +28,8 @@ export interface CodingRuntimeRepository {
 export interface CodingRuntimeCapabilities {
   /** The Runtime accepts `concurrency.max_parallel_runs` on sessions and `asker_subject_id` on Runs. */
   sessionConcurrency?: boolean;
+  /** Step 3: the Runtime can resume or deny a parked personal-authority wait by id (`personal_authority_resume`). */
+  personalAuthorityResume?: boolean;
   repositoryScopeV1?: {
     maxRepositories: number;
   };

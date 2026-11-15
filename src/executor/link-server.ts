@@ -69,7 +69,7 @@ import { readSkillPackagePage, skillFetchParamsSchema, skillFetchResultSchema, s
 import { joinedArgvBytes, NATIVE_CLI_MAX_ARG_BYTES, NATIVE_CLI_MAX_ARGV_COUNT, NATIVE_CLI_MAX_JOINED_ARGV_BYTES, NATIVE_CLI_MAX_OUTPUT_BYTES, NATIVE_CLI_NAMES, NATIVE_CLI_STATUSES, nativeCliArgTooLong } from "./native-cli-contract.ts";
 
 export const EXECUTOR_METHODS = Object.freeze({
-  dispatch: "run.dispatch", resume: "run.resume", release: "run.release", cancelParked: "run.cancelParked", classifyParked: "run.classifyParked", parkSupport: "run.parkSupport", status: "run.status", cancel: "run.cancel", await: "run.await",
+  dispatch: "run.dispatch", resume: "run.resume", release: "run.release", cancelParked: "run.cancelParked", classifyParked: "run.classifyParked", parkSupport: "run.parkSupport", authoritySupport: "run.authoritySupport", status: "run.status", cancel: "run.cancel", await: "run.await",
   eventSupport: "run.eventSupport", pluginSupport: "plugins.support", pluginPrepare: "plugins.prepare",
   seedWorkspace: "workspace.seed",
   followupSupport: "run.followupSupport", steer: "run.steer", classifyFollowup: "run.classifyFollowup", recoverFollowup: "run.recoverFollowup",
@@ -194,7 +194,12 @@ export const linkSchemas = {
      * request id and instruction revision it was created with; the executor registers and stamps this run under them.
      * Requires the question to still be pending: it never starts a new Runtime run.
      */
-    continuation: z.object({ baseCorrelationId: z.string().min(1).max(512), instructionRevision: z.number().int().nonnegative().optional() }).strict().optional(),
+    continuation: z.object({ baseCorrelationId: z.string().min(1).max(512), instructionRevision: z.number().int().nonnegative().optional(),
+      /** Step 3: settle a parked personal-authority wait (resume / deny the call / cancel the run) instead of answering a question. */
+      personalAuthority: z.discriminatedUnion("op", [
+        z.object({ op: z.literal("resume"), callId: id256, expectedWaitRevision: z.number().int().min(1), resumeId: id256 }).strict(),
+        z.object({ op: z.enum(["deny_call", "cancel_run"]), callId: id256, expectedWaitRevision: z.number().int().min(1), cancelId: id256, code: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/) }).strict(),
+      ]).optional() }).strict().optional(),
   }).strict(),
   workspaceSeedParams: z.object({
     from: executorWorkspaceScopeSchema,
@@ -206,6 +211,8 @@ export const linkSchemas = {
   /** Cancel a Runtime run this executor released at its park, by Runtime run id (no run record exists any more). */
   cancelParkedParams: z.object({ runtimeRunId: id256 }).strict(),
   parkSupport: z.object({ supported: z.literal(true) }).strict(),
+  /** Step 3: whether the executor's Runtime advertises `personal_authority_resume` (a parked approval/account wait can be resumed by id). */
+  authoritySupport: z.object({ supported: z.boolean() }).strict(),
   followupSupport: z.object({ supported: z.boolean() }).strict(),
   followupParams: z.object({ runRef, followup: conversationFollowupSchema }).strict(),
   followupRecoveryParams: z.object({ runtimeRunId: id256, followup: conversationFollowupSchema }).strict(),
@@ -266,6 +273,9 @@ export const linkSchemas = {
     status: z.string().min(1).max(64), waitingStatus: z.string().min(1).max(64).optional(),
     resultText: z.string().max(RUN_EVENT_BODY_MAX_CHARS).optional(),
     questionInteraction: z.object({ questionId: z.string().min(1).max(512), choices: questionChoiceLabelsSchema }).strict().optional(),
+    /** Step 3: with `waitingStatus: "waiting_personal_authority"`, what the parent needs to resume or end that call. */
+    personalAuthority: z.object({ callId: id256, revision: z.number().int().min(1), waitRef: id256, reason: z.enum(["approval", "account"]),
+      denied: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).optional() }).strict().optional(),
     eventDelivery: z.object({
       state: z.literal("lost"), runRound: z.number().int().min(1).max(10_000),
       batchSeq: z.number().int().min(1).max(1_000_000_000), reasonCode: z.literal("run_event_delivery_lost"),
@@ -483,6 +493,8 @@ export interface ExecutorLinkServer {
   eventSupport(): boolean | null;
   /** Per authenticated connection: true when the executor knows run.release and dispatch `continuation`; false for an old one; null while probing. */
   parkSupport(): boolean | null;
+  /** Step 3: true when the executor's Runtime can resume a parked approval/account wait; false for an old executor or Runtime; null while probing. */
+  authoritySupport?(): boolean | null;
   pluginSupport(): boolean | null;
   probePluginSupport(): Promise<boolean>;
   /**
@@ -538,7 +550,7 @@ export interface ExecutorLinkServer {
      * round that parked, so every identity the executor derived from it (private model id, keyless session scope) stays the same.
      * Refused when that reference is live in the session or belonged to a run its session lost.
      */
-    continuation?: { baseCorrelationId: string; instructionRevision?: number; runRef?: string };
+    continuation?: { baseCorrelationId: string; instructionRevision?: number; runRef?: string; personalAuthority?: z.infer<typeof linkSchemas.dispatchParams>["continuation"] extends infer C ? C extends { personalAuthority?: infer P } ? P : never : never };
     /**
      * Run inside this durable private session (same Runtime session and working directory across runs and executor
      * restarts). Personal runs only. Omitted on the wire when absent, so an executor from before this field still
@@ -640,6 +652,7 @@ interface Session {
   eventSupport: boolean | null;
   eventSupportRetry: ReturnType<typeof setTimeout> | null;
   parkSupport: boolean | null;
+  authoritySupport?: boolean | null;
   parkSupportRetry: ReturnType<typeof setTimeout> | null;
 }
 
@@ -1139,6 +1152,13 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
     try {
       await session.channel.call(EXECUTOR_METHODS.parkSupport, {}, { result: linkSchemas.parkSupport, deadlineAt: Date.now() + 2_000 });
       if (!session.ended) session.parkSupport = true;
+      // Step 3: only asked of an executor that parks; an old one answers link_method_unknown (= false).
+      try {
+        const answer = await session.channel.call(EXECUTOR_METHODS.authoritySupport, {}, { result: linkSchemas.authoritySupport, deadlineAt: Date.now() + 5_000 });
+        if (!session.ended) session.authoritySupport = (answer as { supported: boolean }).supported;
+      } catch (error) {
+        if (error instanceof LinkError && error.code === "link_method_unknown") session.authoritySupport = false;
+      }
     } catch (error) {
       if (session.ended) return;
       if (error instanceof LinkError && error.code === "link_method_unknown") { session.parkSupport = false; return; }
@@ -1358,6 +1378,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
     activeRunCount: () => current !== null && !current.ended ? current.runs.size : 0,
     eventSupport: () => current !== null && current.live && !current.ended ? current.eventSupport : null,
     parkSupport: () => current !== null && current.live && !current.ended ? current.parkSupport : null,
+    authoritySupport: () => current !== null && current.live && !current.ended ? current.authoritySupport ?? null : null,
     pluginSupport:()=>current!==null&&current.live&&!current.ended?current.pluginSupported??null:null,
     probePluginSupport:()=>probePluginSupport(liveSession()),
     async seedWorkspace(input) {
@@ -1389,7 +1410,8 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
       const reuse = continuation?.runRef;
       if (reuse !== undefined && (!runRef.safeParse(reuse).success || session.runs.has(reuse) || tombstones.has(reuse))) throw new ExecutorLinkError("executor_call_failed");
       const ref = reuse ?? randomBytes(24).toString("base64url");
-      const wireContinuation = continuation === undefined ? undefined : { baseCorrelationId: continuation.baseCorrelationId, ...(continuation.instructionRevision === undefined ? {} : { instructionRevision: continuation.instructionRevision }) };
+      const wireContinuation = continuation === undefined ? undefined : { baseCorrelationId: continuation.baseCorrelationId, ...(continuation.instructionRevision === undefined ? {} : { instructionRevision: continuation.instructionRevision }),
+        ...(continuation.personalAuthority === undefined ? {} : { personalAuthority: continuation.personalAuthority }) };
       let grantId: string | null = null;
       let backupGrantId: string | null = null;
       if (privateModel !== undefined && privateModel !== null) {
