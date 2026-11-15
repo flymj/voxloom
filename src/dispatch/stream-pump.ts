@@ -24,13 +24,16 @@ import type {
 } from "../channels/contracts.ts";
 import { replyPathPolicy } from "../presentation/public-path-policy.ts";
 import { narrate, narrationFromRunEvents, narrationRecap } from "../presentation/run-narration.ts";
-import { channelDeliveryCode } from "./private-task-delivery.ts";
-import { CHANNEL_OUTBOX_BODY_MAX_CHARS } from "../accounts/personal-tools/channel-ledger.ts";
+import { channelDeliveryCode, isRetryableSendError } from "./private-task-delivery.ts";
+import { CHANNEL_OUTBOX_BODY_MAX_CHARS, type StreamTailClaim, type TailKind } from "../accounts/personal-tools/channel-ledger.ts";
 import { ANSWER_MESSAGE_CHARS, GROUP_CARD_BODY_MAX_CHARS, GROUP_CARD_KEY_ANSWER_CHARS, splitAnswerMessages, splitCardBody } from "../channels/delivery-limits.ts";
 
 export const PROGRESS_UNAVAILABLE_TEXT = "进度暂不可用，任务状态与结果仍会送达。";
 
 const OWNER = "stream-delivery-pump";
+/** A long-answer chunk is tried this many times, with the delivery pump's backoff between tries. */
+const TAIL_MAX_ATTEMPTS = 5;
+const TAIL_BACKOFF_MS = [2_000, 10_000, 30_000, 120_000] as const;
 const DEFAULT_THROTTLE_MS = 1000;
 const DEFAULT_UPDATE_TIMEOUT_MS = 5000;
 export const GROUP_PROGRESS_LIMIT = 5;
@@ -95,6 +98,12 @@ export interface StreamLedgerPort {
   requireStreamFallback?(streamId: string): void;
   pendingStreamIds?(): readonly string[];
   releaseStreamClaims?(owner: string): void;
+  /** Durable chunks of a long answer's tail and of the plain-message fallback. Absent on ledgers that cannot keep them. */
+  syncStreamTail?(streamId: string, kind: TailKind, chunks: readonly string[]): void;
+  claimStreamTailChunk?(owner: string, streamId: string, kind: TailKind, now: number): StreamTailClaim;
+  settleStreamTailChunk?(owner: string, streamId: string, kind: TailKind, idx: number, attempts: number, result: { status: "sent"; receipt?: string } | { status: "retry"; errorCode: string; nextAttemptAt: number } | { status: "failed"; errorCode: string }): void;
+  abandonStreamTail?(streamId: string, kind: TailKind, reason: string): number;
+  streamTailState?(streamId: string, kind: TailKind): { total: number; sent: number; failed: number; open: number; firstReceipt: string | null } | null;
 }
 
 export interface RunEventLogProjection {
@@ -200,7 +209,8 @@ export class StreamDeliveryPump {
   readonly #fallbackSent = new Set<string>();
   readonly #fallbackInflight = new Set<string>();
   readonly #fallbackReceipts = new Map<string, SendReceipt & { publicReply?: string }>();
-  readonly #pendingAnswerMessages = new Map<string, string>();
+  readonly #tailInflight = new Set<string>();
+  readonly #tailSettled = new Set<string>();
   readonly #summaryCache = new Map<string, { body: string; summary: string | null }>();
   readonly #summaryFailures = new Map<string, number>();
   readonly #summaryInflight = new Map<string, Promise<string | null>>();
@@ -252,7 +262,6 @@ export class StreamDeliveryPump {
       clearInterval(this.#timer);
       this.#timer = null;
     }
-    this.#pendingAnswerMessages.clear();
   }
 
   #rotated(): string[] {
@@ -285,6 +294,8 @@ export class StreamDeliveryPump {
     const record = this.#ledger.streamRecord(streamId);
     if (record === null || record.mode !== "streaming") return;
     if (this.#scheduleFence?.matches(record) && !this.#scheduleFence.allowed(record)) return;
+    // The card that promised a tail is delivered: its chunks live in the ledger, so a restart or a failed send resumes here.
+    if (record.terminalVersion !== null && record.ackedVersion >= record.terminalVersion && record.fallbackState === "none" && !this.#tailSettled.has(streamId)) void this.#sendAnswerMessages(streamId);
     if (this.#quarantined.has(streamId) || record.fallbackState === "required" || record.fallbackState === "sent") {
       if (record.terminalVersion !== null && record.fallbackState !== "sent" && !this.#fallbackSent.has(streamId)) void this.#sendFallback(streamId, record.terminalVersion);
       return;
@@ -426,7 +437,7 @@ export class StreamDeliveryPump {
           operationId: stableOperationId(streamId, claim.version), contentKey: "content", content: text, ...(card?.progress === undefined ? {} : { progress: card.progress }), full: true, final: true, ...(card?.waitingForInput ? { waitingForInput: true } : {}),
           ...(card?.questionInteraction ? { questionInteraction: card.questionInteraction } : {}), error: !preview && this.#terminalError(record) })) ?? receipt;
       }) : create;
-      void this.#deliver(streamId, claim, gen, finalizedCreate, "created", hasReply, record, card?.publicReply);
+      void this.#deliver(streamId, claim, gen, finalizedCreate, "created", hasReply, record, card?.publicReply, card?.tail);
     } else {
       this.#lastUpdateAt.set(streamId, now);
       void this.#deliver(streamId, claim, gen, this.#scheduledSend(record, `${claim.version}:update`, claim.terminal, () => this.#send.updateStream({
@@ -441,7 +452,7 @@ export class StreamDeliveryPump {
         ...(card?.waitingForInput ? { waitingForInput: true } : {}),
         ...(card?.questionInteraction ? { questionInteraction: card.questionInteraction } : {}),
         error: !preview && claim.terminal && this.#terminalError(record),
-      })), "updated", hasReply, record, card?.publicReply);
+      })), "updated", hasReply, record, card?.publicReply, card?.tail);
     }
   }
 
@@ -470,6 +481,7 @@ export class StreamDeliveryPump {
     hasReply: boolean,
     record: StreamRecordView,
     publicReply?: string,
+    tail?: readonly string[],
   ): Promise<void> {
     try {
       const receipt = await call;
@@ -478,6 +490,7 @@ export class StreamDeliveryPump {
       this.#ledger.settleStreamSend(OWNER, streamId, claim.version, {
         status,
         ...(publicReply === undefined ? {} : { publicReply }),
+        ...(claim.terminal && tail !== undefined && tail.length > 0 ? { tail } : {}),
         ...(receiptId === undefined ? {} : { receipt: receiptId }),
       });
       this.#inflight.delete(streamId);
@@ -485,7 +498,7 @@ export class StreamDeliveryPump {
       if (status === "created") this.#created.add(streamId);
       if (hasReply) this.#notifyReplyStarted(record);
       if (claim.terminal) this.#markTerminal(streamId, claim.version);
-      if (claim.terminal) void this.#sendAnswerMessages(streamId, record);
+      if (claim.terminal) void this.#sendAnswerMessages(streamId);
     } catch (error) {
       if (this.#generation.get(streamId) !== gen) return;
       const code = channelDeliveryCode(error);
@@ -576,35 +589,69 @@ export class StreamDeliveryPump {
     return `\n\n[查看完整执行过程](${url})`;
   }
 
-  /** Deliver the card's tail as plain messages; the task keeps one card. */
-  async #sendAnswerMessages(streamId: string, record: StreamRecordView): Promise<void> {
-    const answer = this.#pendingAnswerMessages.get(streamId);
-    if (answer === undefined) return;
-    this.#pendingAnswerMessages.delete(streamId);
-    const sendPlain = this.#send.sendPlain;
-    if (sendPlain === undefined) {
-      this.#trace({ kind: "channel.answer_messages_unavailable", title: "通道不支持长答案后续消息", detail: { stream_id: streamId }, level: "warn" });
-      return;
-    }
-    const chunks = splitAnswerMessages(answer, ANSWER_MESSAGE_CHARS);
-    for (let index = 0; index < chunks.length; index += 1) {
-      // Each provider call can outlive the permissions used to build the card.
-      try {
-        const facts = this.#visibility(streamId);
-        if (!this.#committedAllowed(record, facts, this.#bodyBlocked(streamId, facts), true)) return;
-      } catch {
-        this.#trace({ kind: "channel.answer_messages_visibility_failed", title: "长答案后续消息可见性复核失败，按受限处理", detail: { stream_id: streamId }, level: "warn" });
-        return;
+  /** Deliver the card's tail as plain messages from the ledger: in order, one at a time, resuming at the first chunk not yet sent. */
+  async #sendAnswerMessages(streamId: string): Promise<void> {
+    if (this.#tailInflight.has(streamId)) return;
+    const ledger = this.#ledger;
+    if (ledger.claimStreamTailChunk === undefined || ledger.settleStreamTailChunk === undefined || ledger.abandonStreamTail === undefined) return;
+    this.#tailInflight.add(streamId);
+    try {
+      for (;;) {
+        const record = ledger.streamRecord(streamId);
+        if (record === null) return;
+        const sendPlain = this.#send.sendPlain;
+        const probe = ledger.streamTailState?.(streamId, "tail") ?? null;
+        if (probe === null || probe.open === 0) { this.#tailSettled.add(streamId); return; }
+        if (sendPlain === undefined) {
+          ledger.abandonStreamTail(streamId, "tail", "channel_unsupported");
+          this.#trace({ kind: "channel.answer_messages_unavailable", title: "通道不支持长答案后续消息", detail: { stream_id: streamId }, level: "warn" });
+          this.#tailSettled.add(streamId);
+          return;
+        }
+        // Each provider call can outlive the permissions used to build the card; check right before the claim and send.
+        try {
+          const facts = this.#visibility(streamId);
+          if (!this.#committedAllowed(record, facts, this.#bodyBlocked(streamId, facts), true)) {
+            ledger.abandonStreamTail(streamId, "tail", "visibility_denied");
+            this.#trace({ kind: "channel.answer_messages_visibility_denied", title: "长答案后续消息不再可见，已停止", detail: { stream_id: streamId }, level: "warn" });
+            this.#tailSettled.add(streamId);
+            return;
+          }
+        } catch {
+          ledger.abandonStreamTail(streamId, "tail", "visibility_check_failed");
+          this.#trace({ kind: "channel.answer_messages_visibility_failed", title: "长答案后续消息可见性复核失败，按受限处理", detail: { stream_id: streamId }, level: "warn" });
+          this.#tailSettled.add(streamId);
+          return;
+        }
+        const now = this.#now();
+        const claimed = ledger.claimStreamTailChunk(OWNER, streamId, "tail", now);
+        if (claimed.status === "done") { this.#tailSettled.add(streamId); return; }
+        if (claimed.status === "wait") return;
+        const prefix = claimed.total === 1 ? "（接上文）\n\n" : `（接上文 ${claimed.idx + 1}/${claimed.total}）\n\n`;
+        try {
+          const receipt = await sendPlain.call(this.#send, streamId, this.#target(record), prefix + claimed.text);
+          ledger.settleStreamTailChunk(OWNER, streamId, "tail", claimed.idx, claimed.attempts, { status: "sent", ...(typeof receipt === "object" && receipt !== null ? { receipt: receipt.providerMessageId } : {}) });
+        } catch (error) {
+          const errorCode = channelDeliveryCode(error) ?? "send_rejected";
+          this.#trace({ kind: "channel.answer_message_failed", title: "长答案后续消息投递失败", detail: { stream_id: streamId, index: claimed.idx, attempt: claimed.attempts, error_code: errorCode }, level: "warn" });
+          try {
+            if (!isRetryableSendError(error) || claimed.attempts >= TAIL_MAX_ATTEMPTS) {
+              ledger.settleStreamTailChunk(OWNER, streamId, "tail", claimed.idx, claimed.attempts, { status: "failed", errorCode });
+              this.#trace({ kind: "channel.answer_messages_failed", title: "长答案后续消息放弃投递", detail: { stream_id: streamId, from_index: claimed.idx, error_code: errorCode }, level: "error" });
+              this.#tailSettled.add(streamId);
+            } else {
+              const delay = TAIL_BACKOFF_MS[Math.min(claimed.attempts, TAIL_BACKOFF_MS.length) - 1]!;
+              ledger.settleStreamTailChunk(OWNER, streamId, "tail", claimed.idx, claimed.attempts, { status: "retry", errorCode, nextAttemptAt: now + delay });
+            }
+          } catch { /* a missed settle leaves the chunk 'sending'; the next start releases and resends it */ }
+          return;
+        }
+        // A settle that fails here leaves the chunk 'sending' and is resent after the next start: a duplicate, never a hole.
+        this.#trace({ kind: "channel.answer_message_sent", title: "长答案后续消息已投递", detail: { stream_id: streamId, index: claimed.idx, count: claimed.total }, level: "info" });
       }
-      const prefix = chunks.length === 1 ? "（接上文）\n\n" : `（接上文 ${index + 1}/${chunks.length}）\n\n`;
-      try {
-        await sendPlain.call(this.#send, streamId, this.#target(record), prefix + chunks[index]!);
-      } catch (error) {
-        this.#trace({ kind: "channel.answer_message_failed", title: "长答案后续消息投递失败", detail: { stream_id: streamId, index, error_code: channelDeliveryCode(error) ?? "send_rejected" }, level: "warn" });
-        return;
-      }
-    }
-    this.#trace({ kind: "channel.answer_messages_sent", title: "长答案后续内容已作为消息投递", detail: { stream_id: streamId, count: chunks.length }, level: "info" });
+    } catch (error) {
+      this.#trace({ kind: "channel.answer_messages_failed", title: "长答案后续消息这一轮失败", detail: { stream_id: streamId, error: error instanceof Error ? error.name : "error" }, level: "error" });
+    } finally { this.#tailInflight.delete(streamId); }
   }
 
   async #fallback(streamId: string): Promise<(SendReceipt & { publicReply?: string }) | null> {
@@ -642,13 +689,35 @@ export class StreamDeliveryPump {
     if (cardExists && this.#send.sendPlain !== undefined && text.trim() !== "") {
       try {
         const chunks = splitAnswerMessages(text, ANSWER_MESSAGE_CHARS);
-        let providerMessageId = `${streamId}:plain`;
-        for (let index = 0; index < chunks.length; index += 1) {
-          const prefix = chunks.length === 1 ? "（完整回答）\n\n" : `（完整回答 ${index + 1}/${chunks.length}）\n\n`;
-          const receipt = await this.#send.sendPlain(streamId, this.#target(record), prefix + chunks[index]!);
-          if (index === 0 && typeof receipt === "object" && receipt !== null) providerMessageId = receipt.providerMessageId;
+        const ledger = this.#ledger;
+        if (ledger.syncStreamTail === undefined || ledger.claimStreamTailChunk === undefined || ledger.settleStreamTailChunk === undefined || ledger.streamTailState === undefined) {
+          // A ledger without durable chunks cannot say what was accepted; keep the old whole-answer behaviour.
+          let providerMessageId = `${streamId}:plain`;
+          for (let index = 0; index < chunks.length; index += 1) {
+            const prefix = chunks.length === 1 ? "（完整回答）\n\n" : `（完整回答 ${index + 1}/${chunks.length}）\n\n`;
+            const receipt = await this.#send.sendPlain(streamId, this.#target(record), prefix + chunks[index]!);
+            if (index === 0 && typeof receipt === "object" && receipt !== null) providerMessageId = receipt.providerMessageId;
+          }
+          return { providerMessageId, mode: "proactive", ...publicReply };
         }
-        return { providerMessageId, mode: "proactive", ...publicReply };
+        // Chunks the channel already accepted stay accepted: a retry continues after them instead of sending them again.
+        ledger.syncStreamTail(streamId, "fallback", chunks);
+        for (;;) {
+          const now = this.#now();
+          const claimed = ledger.claimStreamTailChunk(OWNER, streamId, "fallback", now);
+          if (claimed.status === "done") break;
+          if (claimed.status === "wait") return null;
+          const prefix = claimed.total === 1 ? "（完整回答）\n\n" : `（完整回答 ${claimed.idx + 1}/${claimed.total}）\n\n`;
+          try {
+            const receipt = await this.#send.sendPlain(streamId, this.#target(record), prefix + claimed.text);
+            ledger.settleStreamTailChunk(OWNER, streamId, "fallback", claimed.idx, claimed.attempts, { status: "sent", ...(typeof receipt === "object" && receipt !== null ? { receipt: receipt.providerMessageId } : {}) });
+          } catch (error) {
+            // The fallback's own retry owns the schedule; hand the chunk back at once.
+            try { ledger.settleStreamTailChunk(OWNER, streamId, "fallback", claimed.idx, claimed.attempts, { status: "retry", errorCode: channelDeliveryCode(error) ?? "send_rejected", nextAttemptAt: 0 }); } catch { /* released on the next start */ }
+            throw error;
+          }
+        }
+        return { providerMessageId: ledger.streamTailState(streamId, "fallback")?.firstReceipt ?? `${streamId}:plain`, mode: "proactive", ...publicReply };
       } catch (error) {
         this.#trace({
           kind: "channel.stream_fallback_failed",
@@ -853,7 +922,7 @@ export class StreamDeliveryPump {
     return eventAudience({ kind: "body.commit", outputId: "o", text: "" }, facts) !== null;
   }
 
-  #cardContent(record: StreamRecordView, claim: StreamClaimView, facts: VisibilityFacts, blocked: boolean, maxChars?: number, summary?: string | null): { text: string; hasReply: boolean; publicReply?: string; waitingForInput: boolean; questionInteraction?: StreamStart["questionInteraction"]; progress?: readonly string[] } {
+  #cardContent(record: StreamRecordView, claim: StreamClaimView, facts: VisibilityFacts, blocked: boolean, maxChars?: number, summary?: string | null): { text: string; hasReply: boolean; publicReply?: string; tail?: string[]; waitingForInput: boolean; questionInteraction?: StreamStart["questionInteraction"]; progress?: readonly string[] } {
     const loop = this.#ledger.loopStreamState?.(record.streamId);
     if (loop && ((!claim.terminal && ["waiting", "paused", "pausing", "stopping", "blocked"].includes(loop.status)) || (claim.terminal && loop.status === "stopped"))) {
       const labels: Record<string,string> = {waiting:"等待下次检查",paused:"持续任务已暂停",pausing:"正在暂停",stopping:"正在停止",stopped:"持续任务已停止",blocked:"持续任务需要处理，请查看 Console"};
@@ -866,7 +935,7 @@ export class StreamDeliveryPump {
     const page = this.#cardPage(record);
     const logMissing = page.expired || page.events.length === 0;
     const allowsCommitted = this.#committedAllowed(record, facts, blocked, claim.terminal);
-    this.#pendingAnswerMessages.delete(record.streamId);
+    let tailChunks: string[] = [];
     const committed: string[] = [];
     let candidate: string | null = null;
     let status: StatusCode | null = null;
@@ -914,7 +983,7 @@ export class StreamDeliveryPump {
           const { head, tail } = record.targetKind === "conversation" ? splitCardBody(final) : { head: final, tail: "" };
           fullAnswerShown = tail === "";
           display = tail === "" ? final : `${head}\n\n…（全文较长，后续内容见下方消息）`;
-          if (tail !== "" && allowsCommitted) this.#pendingAnswerMessages.set(record.streamId, tail);
+          if (tail !== "" && allowsCommitted) tailChunks = splitAnswerMessages(tail, ANSWER_MESSAGE_CHARS);
         }
         // Resolve the model's artifact references in place instead of adding a
         // second report section. Only host-verified revision links may replace them.
@@ -1012,6 +1081,6 @@ export class StreamDeliveryPump {
     }
     if (questionInteraction?.token !== activeToken) questionInteraction = undefined;
     const waitingForInput = allowsQuestion && !page.events.some(e => e.event.kind === "terminal");
-    return { text: clean, hasReply, waitingForInput, ...(claim.terminal && groupReply && !degraded && page.events.some(e => e.event.kind === "terminal" && e.event.code === "completed") ? { publicReply: publicClean } : {}), ...(progress === undefined ? {} : { progress }), ...(waitingForInput && questionInteraction ? { questionInteraction } : {}) };
+    return { text: clean, hasReply, waitingForInput, ...(tailChunks.length > 0 ? { tail: tailChunks } : {}), ...(claim.terminal && groupReply && !degraded && page.events.some(e => e.event.kind === "terminal" && e.event.code === "completed") ? { publicReply: publicClean } : {}), ...(progress === undefined ? {} : { progress }), ...(waitingForInput && questionInteraction ? { questionInteraction } : {}) };
   }
 }
