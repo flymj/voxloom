@@ -159,15 +159,38 @@ Runtime answers and is specified when those are in.
 - **C3 Interrupted is not failed.** A task that was executing at restart becomes `interrupted` with the Runtime's
   reconciliation state surfaced; the owner can continue or end it.
 
-### Step 3 — waiting for approval without a live call (needs Runtime answers)
+### Step 3 — waiting for approval without a live call
 
-Open questions for the Runtime before this is specified:
+Answers from reading the Runtime (2026-11-15), which settle the design:
 
-1. Does a `personal_authority` wait (the execution port returning `wait`) survive a process restart?
-2. What does embedded mode need in place of the missing checkpoint coordinator that forces `full_access`?
-3. The submission digest includes a build-derived `activation_id`; does a replay after an upgrade conflict?
-4. With the `agent_loop` program and no backup model, the snapshot is not written before tool dispatch; how does a
-   crash recovery line up with "do not redo an executed step"?
+- VoxLoom personal tasks run the coding program, not `agent_loop`. It saves a snapshot with the pending tool calls
+  before every tool batch, so an approval park never loses the call.
+- The Runtime has two mechanisms. Its own approval continuation (`decide_checkpoint`, `resume_run`) is built for
+  workspace effects under a `host_user` boundary and gives the host no authorize callback before the effect. The
+  personal-authority wait is the right base: the host's execution port may answer `wait`, the call is suspended as
+  `personal_authority` with a durable wait row and sealed request, and a resume re-runs `pre` and `post` through the
+  host port before the call executes, so revocation and grants are re-checked at that moment.
+- What is missing is in the Runtime: the only resume entry (`resumePersonalCall`) is reachable from the dedicated
+  personal assembly's in-memory controller, not from a general run, and `waiting_personal_authority` is not surfaced
+  to VoxLoom. A host-callable durable resume and cancel for general runs is a moderate change in a heavily fenced
+  area.
+- Upgrades: a run's `activation_id` is build-derived. `submit_run` replays and `resume_run` refuse a run created by
+  another build. `reply_question` has no such check, so a question park is expected to survive an upgrade (not
+  confirmed end to end). Approvals routed through `resume_run` would not.
+
+Slices, in order:
+
+1. Runtime: host-only `resumePersonalAuthority(run, call, expectedWaitRevision)` and a matching cancel for general
+   runs, with restart and revoke-between-approve-and-resume tests.
+2. VoxLoom: park records of kind approval and account, status reads, `waiting_personal_authority` surfaced instead of
+   failed as unanswerable.
+3. VoxLoom: `pre()` answers `wait` instead of holding, behind an executor capability; today's hold stays as the
+   fallback.
+4. VoxLoom: a decision on a parked approval triggers the resume dispatch; expiry, revoke and cancel end it.
+5. VoxLoom: the account-wait variant, with its own expiry.
+
+Rules kept: no automatic re-execution after an unknown outcome; a resume may wait again, so the park record tracks the
+wait revision.
 
 ### Later
 
