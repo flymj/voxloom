@@ -2,6 +2,8 @@ import type { PersonalToolsService } from "../../accounts/personal-tools/service
 import { PersonalControlError } from "../../accounts/personal-tools/control-validation.ts";
 import type { LoggedEvent } from "../../accounts/personal-tools/run-events/model.ts";
 import { BUILD_INFO } from "../../build-info.ts";
+import { changeToolViews } from "../../control/discovery.ts";
+import { ownerFieldsProblem } from "../../control/owner-fields.ts";
 import { McpToolError, MCP_MAX_REQUEST_BYTES, optionalInteger, parseAgentRef, requireRevision, requireString, taskPayload, type McpPrincipal } from "../../control/catalog.ts";
 import { cancelTaskView, decideTaskApproval, isTerminalTask, listAgentPayloads, parseSubmitFiles, submitTask, type AgentListContext } from "../../control/task-ops.ts";
 import { readBoundedBody } from "../../mcp/inbound/http.ts";
@@ -31,7 +33,7 @@ export const isAgentBundleUpload = (request: Request, pathname: string): boolean
 
 const SECURITY_HEADERS = { "cache-control": "no-store", "x-content-type-options": "nosniff" } as const;
 const json = (body: unknown, status = 200): Response => Response.json(body, { status, headers: SECURITY_HEADERS });
-const failure = (error: AgentApiError): Response => json({ code: error.code, message: error.message }, error.status);
+const failure = (error: AgentApiError): Response => json({ code: error.code, message: error.message, ...(error.toolCode === undefined ? {} : { details: { toolCode: error.toolCode } }) }, error.status);
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
 /** Maps core and MCP-tool failures onto the closed code set; internal messages never reach the wire. */
@@ -56,6 +58,7 @@ export function toAgentApiError(error: unknown): AgentApiError {
       case "conversation_busy": return new AgentApiError("conversation_busy", "A run of this conversation is still in progress; wait for it to finish or cancel it.");
       case "conversation_agent_mismatch": return new AgentApiError("invalid_request", "This conversation belongs to a different Agent; use a new conversation id for another Agent.");
       case "CONFLICT": return new AgentApiError("revision_conflict", "The object changed since the expected revision.");
+      case "fields_required": return new AgentApiError("confirmation_required", "This change needs values only you can supply (an API key); finish it in the app's change dialog or the Console, not here.");
       case "INVALID_INPUT": return new AgentApiError("invalid_request", "The request was refused as invalid.");
       case "UNAVAILABLE": return new AgentApiError("unavailable", "The service is unavailable right now.");
       default: return new AgentApiError("unavailable", "The Agent cannot run this request now.");
@@ -67,11 +70,13 @@ export function toAgentApiError(error: unknown): AgentApiError {
 /** A tool's own refusal on a Change, mapped onto the closed code set; a code outside it says so in the message. */
 function changeRefusal(code: string, message: string): AgentApiError {
   const closed = new Set<string>(AGENT_API_ERRORS.map(item => item.code));
-  if (code === "invalid_arguments") return new AgentApiError("invalid_request", message);
-  if (code === "operator_required") return new AgentApiError("scope_required", message);
-  if (code === "account_service_unavailable") return new AgentApiError("unavailable", message);
-  if (closed.has(code)) return new AgentApiError(code as AgentApiErrorCode, message);
-  return new AgentApiError("invalid_request", `${code.slice(0, 64)}: ${message}`.slice(0, 400));
+  // The tool's own code rides along as `details.toolCode`, so a client matches a field, not a message prefix.
+  const toolCode = /^[a-z0-9_]{1,64}$/u.test(code) ? code : "internal_error";
+  if (code === "invalid_arguments") return new AgentApiError("invalid_request", message, toolCode);
+  if (code === "operator_required") return new AgentApiError("scope_required", message, toolCode);
+  if (code === "account_service_unavailable") return new AgentApiError("unavailable", message, toolCode);
+  if (closed.has(code)) return new AgentApiError(code as AgentApiErrorCode, message, toolCode);
+  return new AgentApiError("invalid_request", `${code.slice(0, 64)}: ${message}`.slice(0, 400), toolCode);
 }
 
 /** The shared task payload plus the Agent API's own `conversation` (id or null); `taskPayload` itself is the MCP shape and stays as it is. */
@@ -251,6 +256,12 @@ export class AgentApiHttp {
       if (result.kind === "refused") throw changeRefusal(result.code, result.message);
       return json(result.kind === "applied" ? { result: result.result, change: result.change } : { change: result.change }, 201);
     }
+    if (rest.length === 2 && id === "tools") {
+      // The writes this account may call as Changes, with their arguments and the fields the owner fills in: an app needs no hard-coded dialog.
+      only("GET");
+      queryOf(url, []);
+      return json({ tools: changeToolViews(principal.operator === true) });
+    }
     if (id === undefined || id === "" || id.length > 128 || id.includes("\u0000")) throw new AgentApiError("not_found", "Change not found.");
     if (rest.length === 2) {
       only("GET", "POST");
@@ -260,11 +271,22 @@ export class AgentApiHttp {
       const body = await this.body(request, [...AGENT_API_CHANGES.decideFields]);
       // Never default a decision: an omitted one is not consent.
       if (body.decision !== "approve" && body.decision !== "reject") throw new AgentApiError("invalid_request", "decision must be approve or reject.");
-      if (body.fields !== undefined) throw new AgentApiError("invalid_request", "fields are not supported by this server yet.");
       const digest = requireString(body.digest, "digest", 1, 128);
       if (digest !== current.digest) throw new AgentApiError("confirmation_mismatch", "digest does not match the change as it was frozen; read it again.");
       if (current.state !== "pending") throw new AgentApiError("revision_conflict", `This change is ${current.state}; it can no longer be decided.`);
-      return json({ change: await service.decideChange(principal.userId, id, body.decision) });
+      // The owner's values for the fields the change declared: all of them on approve, none on reject. They go to the executor once and are
+      // never put in a view, a log or an error; a refusal here names the field, never what was typed.
+      let fields: Record<string, string> | undefined;
+      if (body.fields !== undefined) {
+        if (body.decision === "reject") throw new AgentApiError("invalid_request", "A rejection must not carry fields.");
+        if (!isRecord(body.fields)) throw new AgentApiError("invalid_request", "fields must be an object of name to value.");
+        const problem = ownerFieldsProblem(current.fields, body.fields);
+        if (problem !== null) throw new AgentApiError("invalid_request", problem);
+        fields = body.fields as Record<string, string>;
+      } else if (body.decision === "approve" && current.fields.length > 0) {
+        throw new AgentApiError("invalid_request", `Approving this change needs fields: ${current.fields.map(field => field.name).join(", ")}.`);
+      }
+      return json({ change: await service.decideChange(principal.userId, id, body.decision, fields) });
     }
     if (rest.length === 3 && action === "undo") {
       only("POST");

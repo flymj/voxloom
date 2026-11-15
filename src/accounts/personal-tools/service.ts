@@ -134,7 +134,7 @@ import type { TenantToolClient } from "../../control/tenant-client.ts";
 import { SelfExecutionError, type SelfExecutionPort, type SkillsExecutionPort } from "./self-protocol.ts";
 import { classifiedItems, updateAgentConfig, type SelfRestoreAgent, type SelfUpdateAgent } from "./self-config.ts";
 import { annotateMcpApprovalItems, runMcpOperation } from "./self-mcp.ts";
-import { APP_CHANGE_REQUEST, isToolUndo, SelfApprovalError, SelfApprovals, type ChangeUndo, type ChangeView, type FrozenSelfChange, type SelfApprovalState } from "./self-approvals.ts";
+import { APP_CHANGE_REQUEST, isToolUndo, SelfApprovalError, type SelfApprovalErrorCode, SelfApprovals, type ChangeUndo, type ChangeView, type FrozenSelfChange, type SelfApprovalState } from "./self-approvals.ts";
 import { runScheduleOperation } from "./self-schedule.ts";
 import type { PersonalScheduleStore } from "./schedule-store.ts";
 import { twinContextArgsSchema } from "./self-protocol.ts";
@@ -146,6 +146,10 @@ import { A2aCallAdapter } from "./a2a-client.ts";
 /** Overall bound of the startup reconciliation of remote calls. */
 const RECONCILE_BOUND_MS = 30_000;
 /** What the owner's share lent to a delegated run besides plugins; empty when nothing was lent, so an old share reads exactly as before. */
+/** The control error a refused self-approval decision becomes: not found, a conflict, values only the app can collect, or values that do not fit. */
+function selfApprovalFailure(code: SelfApprovalErrorCode): "NOT_FOUND" | "CONFLICT" | "INVALID_INPUT" | "fields_required" {
+  return code === "not_found" ? "NOT_FOUND" : code === "fields_required" ? "fields_required" : code === "invalid_fields" ? "INVALID_INPUT" : "CONFLICT";
+}
 function lentSentence(lent: { knowledgeBases: number; mcpServers: readonly string[] }): string {
   return [
     lent.knowledgeBases > 0 ? `共享人开放了本 Agent 自己的 ${lent.knowledgeBases} 个知识库（只读），可检索并引用。` : "",
@@ -748,7 +752,7 @@ function publicSource(source: Record<string, unknown> | null): Record<string, un
 /** The pending write-tier MCP confirmation a channel must put in front of the requester (owner-private; includes the reply code). */
 export interface ChannelMcpConfirmation { approvalId: string; agentName: string; serverId: string; tool: string; argsSummary: string; code: string; minutes: number; level?: "write" | "high"; reason?: "destructive" | "external_send" }
 /** The pending self-change approval (Agent config / skills) a channel puts in front of the owner; owner-private, includes the reply code. */
-export interface ChannelSelfConfirmation { approvalId: string; kind: "agent_config" | "agent_skills" | "control_tool"; summary: string; code: string; expiresAt: number; minutes: number }
+export interface ChannelSelfConfirmation { approvalId: string; kind: "agent_config" | "agent_skills" | "control_tool"; summary: string; code: string; expiresAt: number; minutes: number; needsFields?: true }
 export interface ChannelChildAttention { taskId: string; agentName: string; depth: number; attention: NonNullable<PersonalTaskView["attention"]>; question: string | null }
 
 /** `MEMORY_PROFILE ...` -> `memory_profile`; an unrecognised header falls back to `memory_section`. */
@@ -2736,6 +2740,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const selfConfirmation: ChannelSelfConfirmation | null = pendingSelf === null ? null : {
       approvalId: pendingSelf.approvalId, kind: pendingSelf.kind, summary: pendingSelf.summary, code: pendingSelf.code, expiresAt: pendingSelf.expiresAt,
       minutes: Math.max(1, Math.ceil((pendingSelf.expiresAt - Date.now()) / 60_000)),
+      ...(pendingSelf.needsFields ? { needsFields: true as const } : {}),
     };
     return { status: view.status, reason, question: view.question, resultText: view.result?.text ?? this.#partialFinalBody(taskId, view.status), usedPersonalData, finishedFinal, child, mcpConfirmation, selfConfirmation, modelFailureLine: modelFailures.line() };
   }
@@ -3906,7 +3911,7 @@ export class PersonalToolsService implements PersonalHttpService {
             record: facts => this.#recordModelChange(tracked, accountId, facts),
             confirm: (agentId, change) => this.#proposeSelfChange(tracked, live(), "voxloom_admin.update_agent", change, agentId, accountId),
             proposeControl: (proposal, expectedRevision) => this.#proposeSelfChange(tracked, live(), chatOperationName(proposal.tool),
-              { kind: "control_tool", control: proposal, expectedRevision, patch: {}, items: [] }, proposal.agentId ?? request.agent.agentId, accountId),
+              { kind: "control_tool", control: proposal, expectedRevision, patch: {}, items: [] }, proposal.agentId ?? "", accountId),
             receipt: facts => this.#note(tracked, "task.self_management", facts.outcome === "applied" ? "账号管理操作已执行" : facts.outcome === "refused" ? `账号管理操作未执行：${facts.code ?? "refused"}` : "账号管理变更等待你确认",
               { operation: chatOperationName(facts.tool), outcome: facts.outcome, ...(facts.code === undefined ? {} : { code: facts.code }), ...(facts.agentId === undefined ? {} : { agent_id: facts.agentId }), ...(facts.jobId === undefined ? {} : { job_id: facts.jobId }) },
               facts.outcome === "applied" ? "info" : "warn"),
@@ -5114,7 +5119,7 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   /** The owner decides a self-change approval. Owner session only (the HTTP route), unexpired, CAS on the approval and on the Agent revision. */
-  async #decideSelfApproval(userId: string, taskId: string, approvalId: string, expectedRevision: number, decision: "approve" | "reject"): Promise<PersonalTaskView> {
+  async #decideSelfApproval(userId: string, taskId: string, approvalId: string, expectedRevision: number, decision: "approve" | "reject", fields?: Record<string, string>): Promise<PersonalTaskView> {
     const request = guarded(() => this.#store.readRequest(userId, taskId));
     guarded(() => this.#sameMode(request));
     if (this.#execution === null || request.revokedAt !== null || !this.#isUserEnabled(userId)) fail("CONFLICT");
@@ -5124,8 +5129,8 @@ export class PersonalToolsService implements PersonalHttpService {
     if (owner === null) fail("NOT_FOUND");
     if (owner !== userId) fail("CONFLICT");
     let apply;
-    try { apply = this.#selfApprovals.decide(userId, taskId, approvalId, expectedRevision, decision); } catch (error) {
-      if (error instanceof SelfApprovalError) fail(error.code === "not_found" ? "NOT_FOUND" : "CONFLICT");
+    try { apply = this.#selfApprovals.decide(userId, taskId, approvalId, expectedRevision, decision, fields); } catch (error) {
+      if (error instanceof SelfApprovalError) fail(selfApprovalFailure(error.code));
       throw error;
     }
     const ids = { userId, requestId: taskId };
@@ -5133,7 +5138,7 @@ export class PersonalToolsService implements PersonalHttpService {
       this.#note(ids, "approval.rejected", "你拒绝了 Agent 提议的变更，未做任何修改", { approval: approvalId }, "warn");
       return guarded(() => this.#view(userId, taskId));
     }
-    const done = await this.#runApproved(userId, apply);
+    const done = await this.#runApproved(userId, apply, fields);
     const { outcome, revision } = done;
     this.#selfApprovals.finish(apply.approvalId, outcome, { ...(revision === undefined ? {} : { revision }), ...(done.failureCode === undefined ? {} : { failureCode: done.failureCode }) });
     if (apply.control !== undefined) {
@@ -5149,7 +5154,7 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   /** Performs what an owner approved: re-runs a frozen control call as the owner, or writes the frozen Agent patch with its confirm keys. Never throws. */
-  async #runApproved(userId: string, apply: NonNullable<ReturnType<SelfApprovals["decide"]>>): Promise<{ outcome: "applied" | "stale" | "failed"; revision?: number; failureCode?: string }> {
+  async #runApproved(userId: string, apply: NonNullable<ReturnType<SelfApprovals["decide"]>>, fields?: Record<string, string>): Promise<{ outcome: "applied" | "stale" | "failed"; revision?: number; failureCode?: string }> {
     if (apply.control !== undefined) {
       // Re-run the frozen call as the owner with the host-only confirmation flag; a tenant tool carries it in the principal the worker
       // trusts only from this parent.
@@ -5163,7 +5168,8 @@ export class PersonalToolsService implements PersonalHttpService {
         } else {
           const base = wiring?.context(principal) ?? null;
           if (base === null) throw new Error("admin_unavailable");
-          result = await executeControlTool(apply.control.tool, apply.control.args, { ...base, ownerConfirmed: true });
+          // The owner's values ride only in this call's context: used once by the executor, never stored on the record, never in a note.
+          result = await executeControlTool(apply.control.tool, apply.control.args, { ...base, ownerConfirmed: true, ...(fields === undefined ? {} : { ownerFields: fields }) });
         }
         const payload = typeof result.payload === "object" && result.payload !== null ? result.payload as Record<string, unknown> : {};
         const code = result.isError ? payload.code : undefined;
@@ -5556,12 +5562,14 @@ export class PersonalToolsService implements PersonalHttpService {
    * The requester's channel reply 「确认 CODE」/「取消 CODE」 for a pending self-change approval of this task. Same decision path as the
    * Console (CAS on the approval's current revision, owner only). "unknown" when nothing matches or the decision is refused.
    */
-  async decideSelfConfirmation(userId: string, taskId: string, code: string, decision: "approve" | "reject"): Promise<"applied" | "rejected" | "stale" | "failed" | "unknown"> {
+  async decideSelfConfirmation(userId: string, taskId: string, code: string, decision: "approve" | "reject"): Promise<"applied" | "rejected" | "stale" | "failed" | "needs_app" | "unknown"> {
     try { guarded(() => this.#store.readRequest(userId, taskId)); } catch { return "unknown"; }
     const live = this.#tracked.get(taskId);
     if (!live || live.final !== null) return "unknown";
     const found = this.#selfApprovals.findPendingByCode(userId, taskId, code);
     if (found === null) return "unknown";
+    // A change that needs values only the app or Console collects is never approved by a reply in the conversation.
+    if (found.needsFields && decision === "approve") return "needs_app";
     try { await this.#decideSelfApproval(userId, taskId, found.approvalId, found.revision, decision); } catch { return "unknown"; }
     const state = this.#selfApprovals.stateOf(found.approvalId);
     return state === "applied" || state === "rejected" || state === "stale" || state === "failed" ? state : "unknown";
@@ -5722,19 +5730,19 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   /** The owner's decision on a Change of either origin. The caller has already matched the digest. Returns the Change as it stands after. */
-  async decideChange(userId: string, changeId: string, decision: "approve" | "reject"): Promise<ChangeView> {
+  async decideChange(userId: string, changeId: string, decision: "approve" | "reject", fields?: Record<string, string>): Promise<ChangeView> {
     const target = this.#selfApprovals.decisionTarget(userId, changeId);
     if (target === null) fail("NOT_FOUND");
-    if (target.origin === "model") await this.#decideSelfApproval(userId, target.requestId, changeId, target.revision, decision);
+    if (target.origin === "model") await this.#decideSelfApproval(userId, target.requestId, changeId, target.revision, decision, fields);
     else {
       if (target.ownerAccountId !== userId) fail("CONFLICT");
       let apply;
-      try { apply = this.#selfApprovals.decide(userId, APP_CHANGE_REQUEST, changeId, target.revision, decision); } catch (error) {
-        if (error instanceof SelfApprovalError) fail(error.code === "not_found" ? "NOT_FOUND" : "CONFLICT");
+      try { apply = this.#selfApprovals.decide(userId, APP_CHANGE_REQUEST, changeId, target.revision, decision, fields); } catch (error) {
+        if (error instanceof SelfApprovalError) fail(selfApprovalFailure(error.code));
         throw error;
       }
       if (apply !== null) {
-        const done = await this.#runApproved(userId, apply);
+        const done = await this.#runApproved(userId, apply, fields);
         this.#selfApprovals.finish(apply.approvalId, done.outcome, { ...(done.revision === undefined ? {} : { revision: done.revision }), ...(done.failureCode === undefined ? {} : { failureCode: done.failureCode }) });
       }
     }

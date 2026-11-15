@@ -118,6 +118,30 @@ const { change } = await client.createChange!({ tool: "attach_agent_skills", arg
 await client.decideChange!(change.changeId, { decision: "approve", digest: change.digest }); // stale if the Agent or the skill moved
 ```
 
+**Machine-readable Changes.** Match on stable fields, never on Chinese labels: each `change.items[]` carries `key` and `field` next to
+`label` (`key: "skills+:pdf"`, `field: "skills"` for an attached skill; `field: "instructions"` for an instructions change), and
+`change.agent` is `{ ownerAccountId, agentId }` when the change targets an Agent (absent for platform tools). A refused
+`createChange` keeps the message as is and adds `error.toolCode` (the body's `details.toolCode`), for example `default_model_unavailable`
+on `create_agent` without a default model, although the `code` stays inside the closed set (`invalid_request`).
+
+**Secret fields: adding a model provider.** Some Changes need a value only you can type, such as the API key of a model provider
+(`add_model_provider`, an operator tool). With `supportsChangeFields(meta)` the Change lists them as `change.fields`
+(`{ name, label, secret: true }`): a model in a chat, or your app through `createChange`, never carries the key (a call that
+does is refused), and the Change is always pending. You supply the values when you approve, and only there:
+
+```ts
+const tools = await client.listChangeTools!(); // name, description, area, tier, inputSchema, fields: build the dialog from these
+const { change } = await client.createChange!({ tool: "add_model_provider",
+  args: { providerId: "openai", label: "OpenAI", baseUrl: "https://api.openai.com/v1", models: ["gpt-4o"] } });
+// change.fields === [{ name: "apiKey", label: "API 密钥", secret: true }]; change.items never show a value.
+await client.decideChange!(change.changeId, { decision: "approve", digest: change.digest, fields: { apiKey } });
+```
+
+All declared fields are required on approve, unknown names are refused, a value is a string of 1-8192 characters, and a rejection
+carries none. The value reaches the executor once and is never stored on the Change, listed, logged or echoed in an error. The run
+approval route, a DingTalk confirm code, the Workbench card and the Console task page cannot approve such a Change
+(`confirmation_required`: finish it in the app or Console). The digest covers the arguments and the field declarations, not the values.
+
 **Host approvals.** With `supportsHostApprovals(meta)` a management-preset key may decide `run.selfApprovals` and
 `run.mcpApprovals` with `client.approve(runId, approvalId, { expectedRevision: item.revision, decision })`. A usage key, or any
 decision at all from remote MCP `approve_task`, is still refused with `confirmation_required`.

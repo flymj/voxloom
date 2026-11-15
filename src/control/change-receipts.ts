@@ -14,7 +14,7 @@ const pick = (from: Record<string, unknown>, keys: readonly string[]): Record<st
 export interface AppliedReceipt {
   summary: string;
   /** Rendered rows; `before` is empty where the call does not report one. */
-  display: Array<{ label: string; before: string; after: string }>;
+  display: Array<{ key?: string; label: string; before: string; after: string }>;
 }
 
 const SUMMARY: Record<string, string> = {
@@ -38,7 +38,7 @@ export function describeApplied(tool: string, args: Record<string, unknown>, res
       const value = args[key];
       if (value === undefined || key === "ref" || key === "expectedRevision") continue;
       const after = typeof value === "string" ? value : typeof value === "boolean" ? (value ? "是" : "否") : Array.isArray(value) ? `${value.length} 项` : "已更新";
-      display.push({ label: FIELD_LABEL[key]!, before: "", after });
+      display.push({ key, label: FIELD_LABEL[key]!, before: "", after });
     }
     const agentName = str(result.name);
     return { summary: agentName === null ? summary : `${summary}：${agentName}`, display };

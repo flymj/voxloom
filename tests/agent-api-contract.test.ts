@@ -22,7 +22,7 @@ test("the contract lists the closed error set and the owner-door routes", () => 
   // V2: Changes and owner-door host approvals ride on revision 4 with no new error code.
   expect(contract.capabilities).toMatchObject({ changes: true, hostApprovals: true });
   expect(contract.routes.filter(route => route.path.startsWith("/changes")).map(route => `${route.method} ${route.path}`)).toEqual([
-    "GET /changes", "POST /changes", "GET /changes/:id", "POST /changes/:id", "POST /changes/:id/undo",
+    "GET /changes", "POST /changes", "GET /changes/:id", "POST /changes/:id", "POST /changes/:id/undo", "GET /changes/tools",
   ]);
   expect(contract.changes.decideFields).toContain("digest");
   expect(contract.runViewOptionalKeys).toEqual(["changes"]);

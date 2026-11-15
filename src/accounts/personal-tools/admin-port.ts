@@ -4,7 +4,10 @@
  * chat surface, routes Agent-definition tools to the tenant and the rest to the control executor, and turns a
  * capability-widening update into an owner approval. It never throws.
  */
-import { chatControlTools, chatOperatorTools, parseAgentRef, TENANT_AGENT_TOOLS, toolError, type ControlPrincipal, type ToolOutcome } from "../../control/catalog.ts";
+import { chatControlTools, chatOperatorTools, DISCOVERY_TOOLS, invocableTools, parseAgentRef, TENANT_AGENT_TOOLS, toolError, type ControlPrincipal, type ToolOutcome } from "../../control/catalog.ts";
+import { searchTools } from "../../control/discovery.ts";
+import { declaredFields, SECRET_ARGUMENT_MESSAGE, secretInArguments } from "../../control/owner-fields.ts";
+import { validateAgainstSchema } from "../../control/schema-validate.ts";
 import { gateConfirmTier, GATED_TOOLS } from "../../control/confirm-tier.ts";
 import { executeControlTool, type ControlContext, type ControlProposal } from "../../control/execute.ts";
 import { MEMORY_TOOLS } from "../../control/memory-tools.ts";
@@ -52,20 +55,33 @@ export function proposalOf(value: unknown, tool: string): ControlProposal | null
     if (!isRecord(item) || typeof item.key !== "string" || typeof item.label !== "string" || typeof item.before !== "string" || typeof item.after !== "string") return null;
     items.push({ key: item.key, label: item.label, before: item.before, after: item.after });
   }
-  return { tool, args: value.args, summary: value.summary, items, ...(typeof value.agentId === "string" ? { agentId: value.agentId } : {}) };
+  // The field declarations come from the catalog, not from whoever built the proposal: a proposal that names others is not accepted.
+  const spec = invocableTools().find(item => item.name === tool);
+  const declared = spec?.fields === undefined || spec.fields.length === 0 ? [] : declaredFields(spec);
+  if (JSON.stringify(Array.isArray(value.fields) ? value.fields : []) !== JSON.stringify(declared)) return null;
+  return { tool, args: value.args, summary: value.summary, items, ...(declared.length === 0 ? {} : { fields: declared }), ...(typeof value.agentId === "string" ? { agentId: value.agentId } : {}) };
 }
 
 export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
-  const specs = new Map([...chatControlTools(), ...chatOperatorTools()].map(spec => [spec.name, spec] as const));
+  // Every tool a chat run may call: its own operations, and the ones reachable only through `invoke`.
+  const specs = new Map(invocableTools().map(spec => [spec.name, spec] as const));
 
   /** The chat port is the chat door: the confirm tier applies to every call that goes through it. */
   const chatPrincipal: ControlPrincipal = { ...deps.principal, channel: "chat" };
 
-  const run = async (name: string, rawArgs: Record<string, unknown>, signal: AbortSignal): Promise<AdminOutcome> => {
+  const run = async (name: string, rawArgs: Record<string, unknown>, signal: AbortSignal, viaInvoke = false): Promise<AdminOutcome> => {
+    if (name === "search") return await search(rawArgs);
+    if (name === "invoke") return await invoke(rawArgs, signal);
     const spec = specs.get(name);
     if (spec === undefined) return fail("unknown_tool", "未知的账号管理工具。");
     // Platform tools exist only for an operator account's run; the executor repeats the check against a fresh read of the setting.
     if (spec.scope === "operator" && deps.principal.operator !== true) return fail("operator_required", "本账号不是平台 operator，不能使用平台管理。");
+    // A tool with owner-supplied fields never takes the secret from a model: a property named like it, or a credential-looking value, is refused.
+    if (spec.fields !== undefined && spec.fields.length > 0 && secretInArguments(spec, rawArgs, true) !== null) return fail("secret_detected", SECRET_ARGUMENT_MESSAGE);
+    if (viaInvoke || spec.firstClass === false) {
+      const problem = validateAgainstSchema(rawArgs, spec.inputSchema);
+      if (problem !== null) return fail("invalid_arguments", problem);
+    }
     // Personal memory addresses the Agent that is answering unless the model names another one of the account's Agents.
     let args = MEMORY_TOOLS.has(name) && rawArgs.agentId === undefined ? { ...rawArgs, agentId: deps.currentAgent.agentId } : rawArgs;
     if ((name === "set_conversation_state" || name === "set_conversation_mode") && rawArgs.installationId === undefined && deps.currentInstallation != null) {
@@ -189,6 +205,26 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
       try { deps.record?.({ tool: name, args, result, ...idFacts() }); } catch { /* the write already happened */ }
     }
     return { ok: true, payload: result };
+  };
+
+  /** `search`: the catalog tools this run may call, by a few words and/or an area. Reads nothing of the account. */
+  const search = async (rawArgs: Record<string, unknown>): Promise<AdminOutcome> => {
+    const found = searchTools(rawArgs, deps.principal.operator === true);
+    return found.ok ? { ok: true, payload: found.payload } : fail("invalid_arguments", found.message);
+  };
+
+  /**
+   * `invoke {tool, args}`: the named catalog tool through exactly the path a first-class call takes (eligibility, operator check, secret
+   * rule, confirm tier, receipts), after the arguments are checked against the tool's own catalog schema.
+   */
+  const invoke = async (rawArgs: Record<string, unknown>, signal: AbortSignal): Promise<AdminOutcome> => {
+    const extra = Object.keys(rawArgs).find(key => key !== "tool" && key !== "args");
+    if (extra !== undefined) return fail("invalid_arguments", "invoke takes tool and args only.");
+    const { tool, args } = rawArgs;
+    if (typeof tool !== "string" || tool === "" || tool.length > 64) return fail("invalid_arguments", "tool must be a tool name from search.");
+    if (args !== undefined && !isRecord(args)) return fail("invalid_arguments", "args must be an object.");
+    if (DISCOVERY_TOOLS.has(tool) || !specs.has(tool)) return fail("unknown_tool", "未知的账号管理工具；先用 search 查找。");
+    return await run(tool, args ?? {}, signal, true);
   };
 
   return {

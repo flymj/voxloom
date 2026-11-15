@@ -180,6 +180,7 @@ import {
   withChannelProvision,
   withDefaultModel,
   withProviderProvision,
+  addSharedProviderRoot,
   withoutChannelProvision,
 } from "../config/provisions.ts";
 import type { AccountWorkerPool } from "../accounts/worker-manager.ts";
@@ -1790,6 +1791,18 @@ export async function startAdminConsole(options: {
           import: (exportId, input) => agentExports.import(exportId, input), reject: (exportId, reason) => agentExports.reject(exportId, reason),
         } }),
         defaultModel: () => readProvisionsRoot(options.paths.root).defaultModel,
+        modelProvider: (providerId) => {
+          const found = readProvisionsRoot(options.paths.root).providers.find(provider => provider.providerId === providerId);
+          return found === undefined ? null : { label: found.label, models: [...found.models] };
+        },
+        addModelProvider: async (input) => {
+          const added = await addSharedProviderRoot(options.paths.root, input);
+          if (!added.ok) return added;
+          // The supervised local executor (`voxloom up`) replaces itself when the model configuration changes; any other executor
+          // (a service-managed one, `voxloom console`) reads it when it starts or reconnects, so the owner has to restart it.
+          return { ok: true as const, created: added.created, defaultModel: added.defaultModel === null ? null : { providerId: added.defaultModel.providerId, model: added.defaultModel.model },
+            defaultModelSet: added.defaultModelSet, restartRequired: options.executor?.mode !== "local" };
+        },
         setDefaultModel: async (selection) => {
           const result = await mutateProvisionsRoot(options.paths.root, (current) => {
             try { return { status: 200 as const, payload: withDefaultModel(current, selection) }; } catch (error) {

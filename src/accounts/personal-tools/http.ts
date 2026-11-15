@@ -62,6 +62,7 @@ const FAILURES = {
   NOT_FOUND: [404, "Personal control resource not found."],
   CONFLICT: [409, "Personal control operation conflicts with current state."],
   UNAVAILABLE: [503, "Personal control operation unavailable."],
+  fields_required: [409, "这项变更需要你亲自填写密钥等信息，请在应用或 Console 的变更确认里完成，这里不能批准。"],
   team_selection_required: [409, "该 Agent 协调多个团队，请选择一个团队运行。"],
   team_unavailable: [409, "所选团队当前不可用，请刷新后重试。"],
   twin_group_limit: [409, "当前身份的数字分身群数量已达上限。"],
@@ -118,6 +119,7 @@ function failure(error: unknown): Response {
         case "NOT_FOUND": code = "NOT_FOUND"; break;
         case "CONFLICT": code = "CONFLICT"; break;
         case "UNAVAILABLE": code = "UNAVAILABLE"; break;
+        case "fields_required": code = "fields_required"; break;
         case "team_selection_required": code = "team_selection_required"; break;
         case "team_unavailable": code = "team_unavailable"; break;
         case "twin_group_limit": code = "twin_group_limit"; break;

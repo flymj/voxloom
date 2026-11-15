@@ -10,6 +10,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { AgentChangeItem } from "../../admin/agent-change.ts";
 import { AGENT_REVISION_TOOLS } from "../../control/catalog.ts";
+import { ownerFieldsProblem, OWNER_FIELDS_MAX } from "../../control/owner-fields.ts";
 import { newMcpConfirmationCode, normalizeMcpConfirmationCode } from "./mcp-approvals.ts";
 
 export const SELF_APPROVAL_TTL_MS = 600_000;
@@ -55,7 +56,11 @@ export interface FrozenControlCall {
   args: Record<string, unknown>;
   summary: string;
   items: Array<{ key: string; label: string; before: string; after: string }>;
+  /** What the owner must supply to approve (design D4): names and host-written labels, never values. */
+  fields?: ChangeField[];
 }
+/** One input the owner supplies when approving a Change. The value is never part of any record or view. */
+export interface ChangeField { name: string; label: string; secret: true }
 export interface FrozenSelfChange {
   kind: SelfApprovalKind;
   /** Present exactly for kind `control_tool`; such a change needs no classifier items. */
@@ -67,7 +72,9 @@ export interface FrozenSelfChange {
   installed?: boolean;
 }
 /** What a channel shows the requester for a pending approval. Owner-private: carries the reply code, never part of a view. */
-export interface SelfApprovalConfirmation { approvalId: string; kind: SelfApprovalKind; summary: string; code: string; revision: number; expiresAt: number }
+export interface SelfApprovalConfirmation { approvalId: string; kind: SelfApprovalKind; summary: string; code: string; revision: number; expiresAt: number;
+  /** True when approving needs values only the app or Console can collect: no door that quotes a reply code may decide it. */
+  needsFields: boolean }
 interface Record_ extends SelfApprovalView {
   code: string;
   summary: string;
@@ -77,6 +84,7 @@ interface Record_ extends SelfApprovalView {
   patch: Record<string, unknown>;
   confirmKeys: string[];
   control?: FrozenControlCall;
+  fields: ChangeField[];
   origin: ChangeOrigin;
   tool: string;
   tier: "direct" | "confirm";
@@ -103,8 +111,11 @@ export interface ChangeView {
   runId?: string;
   tool: string;
   summary: string;
-  items: Array<{ label: string; action: SelfApprovalItemView["action"]; before: string; after: string; text?: string }>;
-  fields: [];
+  /** `key` and `field` are stable machine names (never a value the owner typed); `label` is host wording for display only. */
+  items: Array<{ key: string; field: string; label: string; action: SelfApprovalItemView["action"]; before: string; after: string; text?: string }>;
+  /** The Agent this change targets, when there is one; absent for platform tools. */
+  agent?: { ownerAccountId: string; agentId: string };
+  fields: ChangeField[];
   tier: "direct" | "confirm";
   state: SelfApprovalState;
   digest: string;
@@ -121,7 +132,8 @@ export interface SelfApprovalApply {
   patch: Record<string, unknown>; confirmKeys: string[];
   control?: FrozenControlCall;
 }
-export type SelfApprovalErrorCode = "not_found" | "conflict";
+/** `fields_required`: a Change with fields is decided only where the owner can supply them. `invalid_fields`: the supplied values do not fit what it asks for. */
+export type SelfApprovalErrorCode = "not_found" | "conflict" | "fields_required" | "invalid_fields";
 export class SelfApprovalError extends Error {
   constructor(readonly code: SelfApprovalErrorCode) { super(code); this.name = "SelfApprovalError"; }
 }
@@ -166,10 +178,13 @@ export function renderChangeItems(items: readonly AgentChangeItem[]): SelfApprov
   });
 }
 
+/** The stable field name of a proposal item key: `skills+:pdf` is field `skills`, `audience` is `audience`. */
+export const fieldOfKey = (key: string): string => (key.split(":", 1)[0] ?? key).replace(/[+~-]+$/u, "").replace(CONTROL, " ").slice(0, 64);
+
 function renderControlItems(control: FrozenControlCall): SelfApprovalItemView[] {
   const clip = (text: string, max: number): string => Array.from(text.replace(CONTROL, " ").trim()).slice(0, max).join("");
   return control.items.slice(0, 64).map((item): SelfApprovalItemView => ({
-    key: clip(item.key, 200), field: clip(item.key, 64), label: clip(item.label, 80), action: "change", tier: "confirm",
+    key: clip(item.key, 200), field: fieldOfKey(item.key), label: clip(item.label, 80), action: "change", tier: "confirm",
     before: clip(item.before, VALUE_MAX) || "（无）", after: clip(item.after, VALUE_MAX) || "（无）",
   }));
 }
@@ -229,6 +244,7 @@ export class SelfApprovals {
     const origin = input.origin ?? "model";
     const time = this.#now();
     this.#sweep(time);
+    const fields: ChangeField[] = (control?.fields ?? []).slice(0, OWNER_FIELDS_MAX).map(field => ({ name: field.name, label: field.label.replace(CONTROL, " ").slice(0, 80), secret: true as const }));
     const patchJson = JSON.stringify(input.change.patch);
     for (const record of this.#records.values()) {
       if (record.userId === input.userId && record.requestId === input.requestId && record.state === "pending" && time < record.expiresAt
@@ -255,8 +271,9 @@ export class SelfApprovals {
       agentRevision: input.change.expectedRevision, items, createdAt: time, expiresAt: time + SELF_APPROVAL_TTL_MS, outcome: null,
       userId: input.userId, ownerAccountId: input.ownerAccountId, agentId: input.agentId, patch: structuredClone(input.change.patch), confirmKeys,
       ...(control === undefined ? {} : { control: structuredClone(control) }),
-      origin, tool, tier: "confirm", texts, undoStale: false, undoneAt: null, endedAt: null,
-      digest: changeDigest({ kind: input.change.kind, tool, summary, agentId: input.agentId, expectedRevision: input.change.expectedRevision, items, texts, patch: input.change.patch, args: control?.args ?? null }),
+      fields, origin, tool, tier: "confirm", texts, undoStale: false, undoneAt: null, endedAt: null,
+      // The digest covers the frozen arguments and the field declarations; the values are not known yet and never will be stored.
+      digest: changeDigest({ kind: input.change.kind, tool, summary, agentId: input.agentId, expectedRevision: input.change.expectedRevision, items, texts, patch: input.change.patch, args: control?.args ?? null, ...(fields.length === 0 ? {} : { fields }) }),
     };
     this.#records.set(record.approvalId, record);
     return this.#view(record);
@@ -267,7 +284,7 @@ export class SelfApprovals {
    * owner's own click through `/changes`. Model origin: a direct write a model made in an eligible run (`requestId` is that run).
    */
   recordApplied(input: { userId: string; kind: SelfApprovalKind; tool: string; summary: string; ownerAccountId: string; agentId: string; items?: readonly AgentChangeItem[]; undo?: ChangeUndo;
-    origin?: ChangeOrigin; requestId?: string; display?: ReadonlyArray<{ label: string; before: string; after: string }> }): ChangeView {
+    origin?: ChangeOrigin; requestId?: string; display?: ReadonlyArray<{ key?: string; label: string; before: string; after: string }> }): ChangeView {
     const time = this.#now();
     this.#sweep(time);
     const origin = input.origin ?? "app";
@@ -282,7 +299,7 @@ export class SelfApprovals {
     }
     const classified = input.items ?? [];
     const items = [...renderChangeItems(classified), ...(input.display ?? []).slice(0, 16).map((item): SelfApprovalItemView => ({
-      key: item.label.slice(0, 200), field: "display", label: item.label.replace(CONTROL, " ").slice(0, 80), action: "change", tier: "direct",
+      key: (item.key ?? item.label).slice(0, 200), field: item.key === undefined ? "display" : fieldOfKey(item.key), label: item.label.replace(CONTROL, " ").slice(0, 80), action: "change", tier: "direct",
       before: item.before.replace(CONTROL, " ").slice(0, VALUE_MAX), after: item.after.replace(CONTROL, " ").slice(0, VALUE_MAX),
     }))];
     const texts = [...fullChangeTexts(classified, items.slice(0, classified.length)), ...items.slice(classified.length).map(() => undefined)];
@@ -292,7 +309,7 @@ export class SelfApprovals {
       code: "", summary, approvalId: randomUUID(), requestId, kind: input.kind, state: "applied", revision: 1,
       agentRevision: revisionBefore, items, createdAt: time, expiresAt: time + CHANGE_RETENTION_MS, outcome: OUTCOMES.applied,
       userId: input.userId, ownerAccountId: input.ownerAccountId, agentId: input.agentId, patch: {}, confirmKeys: [],
-      origin, tool: input.tool, tier: "direct", texts, undoStale: false, undoneAt: null, endedAt: time,
+      fields: [], origin, tool: input.tool, tier: "direct", texts, undoStale: false, undoneAt: null, endedAt: time,
       ...(input.undo === undefined ? {} : { undo: structuredClone(input.undo) }),
       digest: changeDigest({ kind: input.kind, tool: input.tool, summary, agentId: input.agentId, expectedRevision: revisionBefore, items, texts, patch: {}, args: null }),
     };
@@ -330,6 +347,12 @@ export class SelfApprovals {
     const time = this.#now();
     return [...this.#records.values()].filter(record => record.userId === userId && record.requestId === requestId && requestId !== APP_CHANGE_REQUEST)
       .map(record => { this.#expire(record, time); return this.#changeView(record); });
+  }
+
+  /** Whether approving this approval needs owner-supplied values (decidable only through `/changes/:id`). */
+  needsFields(userId: string, requestId: string, approvalId: string): boolean {
+    const record = this.#records.get(approvalId);
+    return record !== undefined && record.userId === userId && record.requestId === requestId && record.fields.length > 0;
   }
 
   /** What an owner decision needs about a Change: the id of the record's run (or the app sentinel) and its current CAS revision. */
@@ -373,7 +396,7 @@ export class SelfApprovals {
     for (const record of this.#records.values()) {
       if (record.userId !== userId || record.requestId !== requestId) continue;
       this.#expire(record, time);
-      if (record.state === "pending") return { approvalId: record.approvalId, kind: record.kind, summary: record.summary, code: record.code, revision: record.revision, expiresAt: record.expiresAt };
+      if (record.state === "pending") return { approvalId: record.approvalId, kind: record.kind, summary: record.summary, code: record.code, revision: record.revision, expiresAt: record.expiresAt, needsFields: record.fields.length > 0 };
     }
     return null;
   }
@@ -386,7 +409,7 @@ export class SelfApprovals {
     for (const record of this.#records.values()) {
       if (record.userId !== userId || record.requestId !== requestId || record.code !== normalized) continue;
       this.#expire(record, time);
-      if (record.state === "pending") return { approvalId: record.approvalId, kind: record.kind, summary: record.summary, code: record.code, revision: record.revision, expiresAt: record.expiresAt };
+      if (record.state === "pending") return { approvalId: record.approvalId, kind: record.kind, summary: record.summary, code: record.code, revision: record.revision, expiresAt: record.expiresAt, needsFields: record.fields.length > 0 };
     }
     return null;
   }
@@ -407,11 +430,18 @@ export class SelfApprovals {
    * The owner's decision. Throws `conflict` unless the record is pending, unexpired and `expectedRevision` is its current CAS
    * revision. Approve returns what to write (the record is then `approved` until {@link finish}); reject ends it.
    */
-  decide(userId: string, requestId: string, approvalId: string, expectedRevision: number, decision: "approve" | "reject"): SelfApprovalApply | null {
+  decide(userId: string, requestId: string, approvalId: string, expectedRevision: number, decision: "approve" | "reject", supplied?: Record<string, string>): SelfApprovalApply | null {
     const record = this.#records.get(approvalId);
     if (record === undefined || record.userId !== userId || record.requestId !== requestId) throw new SelfApprovalError("not_found");
     this.#expire(record, this.#now());
     if (record.state !== "pending" || record.revision !== expectedRevision) throw new SelfApprovalError("conflict");
+    // The values are checked here and dropped: the record keeps only what the owner was asked for. A Change with fields cannot be approved
+    // by any door that does not carry them (run approvals, chat reply codes, the Workbench card, the Console task page).
+    if (supplied !== undefined && (decision === "reject" || record.fields.length === 0)) throw new SelfApprovalError("invalid_fields");
+    if (decision === "approve" && record.fields.length > 0) {
+      if (supplied === undefined) throw new SelfApprovalError("fields_required");
+      if (ownerFieldsProblem(record.fields, supplied) !== null) throw new SelfApprovalError("invalid_fields");
+    }
     record.revision += 1;
     if (decision === "reject") { this.#end(record, "rejected"); return null; }
     record.state = "approved";
@@ -450,8 +480,9 @@ export class SelfApprovals {
   #changeView(record: Record_): ChangeView {
     return {
       changeId: record.approvalId, origin: record.origin, ...(record.origin === "model" ? { runId: record.requestId } : {}), tool: record.tool, summary: record.summary,
-      items: record.items.map((item, index) => ({ label: item.label, action: item.action, before: item.before, after: item.after, ...(record.texts[index] === undefined ? {} : { text: record.texts[index]! }) })),
-      fields: [], tier: record.tier, state: record.state, digest: record.digest, createdAt: record.createdAt, expiresAt: record.expiresAt,
+      ...(record.agentId === "" ? {} : { agent: { ownerAccountId: record.ownerAccountId, agentId: record.agentId } }),
+      items: record.items.map((item, index) => ({ key: item.key, field: item.field, label: item.label, action: item.action, before: item.before, after: item.after, ...(record.texts[index] === undefined ? {} : { text: record.texts[index]! }) })),
+      fields: record.fields.map(field => ({ ...field })), tier: record.tier, state: record.state, digest: record.digest, createdAt: record.createdAt, expiresAt: record.expiresAt,
       undoable: record.undo !== undefined && record.state === "applied" && !record.undoStale && record.undoneAt === null,
       undoneAt: record.undoneAt, outcome: record.outcome, ...(record.failureCode === undefined ? {} : { failure: { code: record.failureCode } }),
     };

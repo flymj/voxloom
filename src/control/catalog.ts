@@ -330,10 +330,34 @@ const TOOL_SPECS: McpToolSpec[] = [
   { name: "set_operator_accounts", description: "Operator only. Replace the list of operator account ids. You cannot remove yourself. Needs the operator's confirmation.", inputSchema: { type: "object", properties: {
     accountIds: { type: "array", maxItems: 64, items: operatorIdProperty },
   }, required: ["accountIds"], additionalProperties: false } },
+  { name: "add_model_provider", description: "Operator only. Add (or update) one model provider with its models and share the models with every account, so the platform default model can resolve; the default is set to the first model when the platform has none. The provider's API key is NOT an argument: never ask for it or put it in a message. The owner types it into the approval form in the app or Console, and the call is applied only after they approve.", inputSchema: { type: "object", properties: {
+    providerId: { type: "string", minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", description: "Short id of the provider, for example `openai`." },
+    label: { type: "string", minLength: 1, maxLength: 200 },
+    baseUrl: { type: "string", minLength: 1, maxLength: 2000, description: "The provider's API base URL, http or https, without credentials." },
+    apiFormat: { type: "string", enum: ["openai", "openai-responses", "anthropic"], description: "Wire format; default openai." },
+    models: { type: "array", minItems: 1, maxItems: 32, items: { type: "string", minLength: 1, maxLength: 200 }, description: "Upstream model ids to register and share." },
+  }, required: ["providerId", "label", "baseUrl", "models"], additionalProperties: false } },
 ];
 
+/** The two meta operations that make the rest of the catalog reachable in chat without one operation per tool (design D6). */
+const DISCOVERY_SPECS: McpToolSpec[] = [
+  { name: "search", description: "Find control-plane tools that are not listed as operations: pass a few words about what you want to do (and optionally an area). Returns up to 8 matching tools with their arguments, whether they need the owner's confirmation and whether they can be undone. Then call `invoke` with the tool name and its arguments.", inputSchema: { type: "object", properties: {
+    query: { type: "string", maxLength: 200, description: "Words about the goal, such as `add a model provider`." },
+    area: { type: "string", enum: ["agents", "skills", "models", "knowledge", "memory", "mcp", "schedules", "conversations", "account", "users", "groups", "channels", "installations", "platform", "exports"] },
+  }, additionalProperties: false } },
+  { name: "invoke", description: "Run one control-plane tool found with `search` (or any other catalog tool) by name. `args` are that tool's arguments exactly as `search` reported them; the call goes through the same checks as calling the tool directly, including the owner's approval for changes that need it. Secrets are never arguments.", inputSchema: { type: "object", properties: {
+    tool: { type: "string", minLength: 1, maxLength: 64 }, args: { type: "object" },
+  }, required: ["tool"], additionalProperties: false } },
+];
+TOOL_SPECS.push(...DISCOVERY_SPECS);
+
 export type ControlSurface = "mcp" | "chat";
-export type ControlDomain = "agents" | "knowledge" | "mcp" | "loops" | "tasks" | "server" | "conversations" | "account" | "platform";
+export type ControlDomain = "agents" | "knowledge" | "mcp" | "loops" | "tasks" | "server" | "conversations" | "account" | "platform" | "discovery";
+/** What a person would call the part of the product a tool belongs to; `search` filters by it. */
+export const CONTROL_AREAS = ["agents", "skills", "models", "knowledge", "memory", "mcp", "schedules", "conversations", "account", "users", "groups", "channels", "installations", "platform", "exports"] as const;
+export type ControlArea = (typeof CONTROL_AREAS)[number];
+/** An input only the owner can supply, outside the model-visible arguments (design D4). The value never enters a record, view or log. */
+export interface OwnerField { name: string; label: string; secret: true }
 export interface ControlToolSpec extends McpToolSpec {
   /** Which chat namespace (see {@link CHAT_NAMESPACES}) carries the tool when it is surfaced to chat. */
   domain: ControlDomain;
@@ -347,6 +371,15 @@ export interface ControlToolSpec extends McpToolSpec {
    * one way a change can be taken back or must be approved; {@link reversalViolations} is the guard. Reads carry none.
    */
   reversal?: Reversal;
+  /** Product area, for `search`. Every tool offered in chat declares one. */
+  area?: ControlArea;
+  /**
+   * Owner-supplied secret inputs, declared apart from `inputSchema` (the model never sees or sends them). A call to such a tool is always
+   * a pending Change whose `fields` the owner fills in when approving; the values reach the executor once, as `ownerFields`.
+   */
+  fields?: readonly OwnerField[];
+  /** False: not one of the chat namespace's own operations; reachable in chat only through `search` and `invoke`. */
+  firstClass?: false;
 }
 
 /**
@@ -363,6 +396,7 @@ export const REVERSAL_KINDS = ["inverse", "confirm", "create"] as const;
 
 const MCP_ONLY: ReadonlySet<ControlSurface> = new Set(["mcp"]);
 const BOTH: ReadonlySet<ControlSurface> = new Set(["mcp", "chat"]);
+const CHAT_ONLY: ReadonlySet<ControlSurface> = new Set(["chat"]);
 const annotation = (effect: ControlToolSpec["effect"], surfaces: ReadonlySet<ControlSurface>) => ({ scope: "account" as const, effect, surfaces });
 const DOMAINS: Record<string, ControlDomain> = {
   server_info: "server",
@@ -384,6 +418,7 @@ const DOMAINS: Record<string, ControlDomain> = {
   approve_task: "tasks", revoke_task_receipt: "tasks",
   list_conversations: "conversations", open_conversation: "conversations", set_conversation_state: "conversations",
   set_conversation_mode: "conversations", connect_account: "account",
+  search: "discovery", invoke: "discovery", add_model_provider: "platform",
   list_users: "platform", set_user_enabled: "platform", set_channel_task_permission: "platform", list_groups: "platform", create_group: "platform",
   update_group: "platform", delete_group: "platform", list_channels: "platform", set_channel_enabled: "platform", set_channel_default_agent: "platform",
   list_installations: "platform", bind_installation: "platform", set_installation_state: "platform", set_installation_mode: "platform",
@@ -444,6 +479,7 @@ const REVERSALS: Record<string, Reversal> = {
   set_installation_mode: confirm(),
   set_default_model: confirm(),
   set_operator_accounts: confirm(),
+  add_model_provider: confirm(),
   import_agent_export: confirm(),
   reject_agent_export: confirm(),
 };
@@ -459,6 +495,12 @@ export function reversalViolations(tools: readonly ControlToolSpec[] = CONTROL_T
     if (!offered) continue;
     if (declared === undefined) { out.push(`${tool.name}: a write offered in chat must declare an inverse, the confirm tier or the create exception`); continue; }
     if (!(REVERSAL_KINDS as readonly string[]).includes(declared.kind)) { out.push(`${tool.name}: unknown reversal ${String((declared as { kind?: unknown }).kind)}`); continue; }
+    if (tool.fields !== undefined && tool.fields.length > 0) {
+      // A call that needs a secret is the owner's own act: it can only be confirm tier, and it runs in the root process (the tenant bridge never carries one).
+      if (declared.kind !== "confirm") out.push(`${tool.name}: a tool with owner-supplied fields is confirm tier`);
+      if (tool.fields.some(field => field.secret !== true || field.label === "" || Object.hasOwn(tool.inputSchema.properties, field.name))) out.push(`${tool.name}: a secret field is declared apart from the model-visible arguments, with a label`);
+      if (!offered || tool.surfaces.has("mcp")) out.push(`${tool.name}: a tool with owner-supplied fields is offered in chat and as a Change only`);
+    }
     if (declared.kind === "inverse") {
       if (typeof declared.via !== "string" || declared.via === "") out.push(`${tool.name}: an inverse names how it is undone`);
       else if (declared.via !== "agent_revision" && !names.has(declared.via)) out.push(`${tool.name}: inverse ${declared.via} is not a catalog tool`);
@@ -476,7 +518,7 @@ export function inverseOf(name: string): string | null {
   const reversal = REVERSALS[name];
   return reversal?.kind === "inverse" ? reversal.via : null;
 }
-const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "surfaces">> = {
+const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "surfaces" | "fields" | "firstClass">> = {
   server_info: annotation("read", MCP_ONLY),
   list_agents: annotation("read", BOTH), get_agent: annotation("read", BOTH), list_agent_entries: annotation("read", BOTH),
   list_models: annotation("read", BOTH), list_mcp_servers: annotation("read", BOTH), test_mcp_server: annotation("read", BOTH),
@@ -501,6 +543,9 @@ const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "su
   list_conversations: annotation("read", BOTH), open_conversation: annotation("write", BOTH),
   set_conversation_state: annotation("write", BOTH), set_conversation_mode: annotation("write", BOTH),
   connect_account: annotation("write", BOTH),
+  search: annotation("read", CHAT_ONLY), invoke: annotation("read", CHAT_ONLY),
+  add_model_provider: { scope: "operator" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const,
+    fields: [{ name: "apiKey", label: "API 密钥", secret: true as const }] as readonly OwnerField[] },
   ...Object.fromEntries([
     ["list_users", "read"], ["set_user_enabled", "write"], ["set_channel_task_permission", "write"], ["list_groups", "read"], ["create_group", "write"],
     ["update_group", "write"], ["delete_group", "write"], ["list_channels", "read"], ["set_channel_enabled", "write"], ["set_channel_default_agent", "write"],
@@ -510,6 +555,26 @@ const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "su
   ].map(([name, effect]) => [name, { scope: "operator" as const, effect: effect as ControlToolSpec["effect"], surfaces: BOTH }])),
 };
 
+
+const AREA_OF: Record<string, ControlArea> = {
+  list_agents: "agents", get_agent: "agents", list_agent_entries: "agents", create_agent: "agents", update_agent: "agents", delete_agent: "agents", publish_agent: "agents", unpublish_agent: "agents",
+  list_library_skills: "skills", attach_agent_skills: "skills", list_skill_candidates: "skills", promote_skill_candidate: "skills", dismiss_skill_candidate: "skills", propose_skill_revision: "skills", revert_skill_revision: "skills",
+  list_models: "models", set_default_model: "models", add_model_provider: "models",
+  list_knowledge_bases: "knowledge", query_knowledge: "knowledge", preview_dingtalk_knowledge: "knowledge", create_knowledge_base: "knowledge", get_knowledge_job: "knowledge", list_knowledge_jobs: "knowledge",
+  cancel_knowledge_job: "knowledge", retry_knowledge_job: "knowledge", list_knowledge_shares: "knowledge", withdraw_knowledge_share: "knowledge",
+  list_memories: "memory", get_memory: "memory", remember: "memory", recall_memory: "memory", memory_metrics: "memory", retire_memory: "memory", restore_memory: "memory", forget_memory: "memory", dream_report: "memory", dream_now: "memory",
+  list_mcp_servers: "mcp", test_mcp_server: "mcp", add_mcp_server: "mcp", remove_mcp_server: "mcp",
+  list_loops: "schedules", control_loop: "schedules",
+  list_conversations: "conversations", open_conversation: "conversations", set_conversation_state: "conversations", set_conversation_mode: "conversations",
+  connect_account: "account",
+  list_users: "users", set_user_enabled: "users", set_channel_task_permission: "users", set_operator_accounts: "users",
+  list_groups: "groups", create_group: "groups", update_group: "groups", delete_group: "groups",
+  list_channels: "channels", set_channel_enabled: "channels", set_channel_default_agent: "channels",
+  list_installations: "installations", bind_installation: "installations", set_installation_state: "installations", set_installation_mode: "installations",
+  get_platform_settings: "platform",
+  export_agent_to_operator: "exports", list_agent_exports: "exports", withdraw_agent_export: "exports", list_submitted_agent_exports: "exports", import_agent_export: "exports", reject_agent_export: "exports",
+};
+
 /** The full control-plane catalog. A tool without an annotation is a load-time error, never a silently exposed surface. */
 export const CONTROL_TOOLS: ControlToolSpec[] = TOOL_SPECS.map((spec) => {
   const note = ANNOTATIONS[spec.name];
@@ -517,7 +582,9 @@ export const CONTROL_TOOLS: ControlToolSpec[] = TOOL_SPECS.map((spec) => {
   const domain = DOMAINS[spec.name];
   if (domain === undefined) throw new Error(`control tool ${spec.name} has no domain`);
   const reversal = REVERSALS[spec.name];
-  return { ...spec, ...note, domain, ...(reversal === undefined ? {} : { reversal }) };
+  const area = AREA_OF[spec.name];
+  if (note.surfaces.has("chat") && spec.name !== "search" && spec.name !== "invoke" && area === undefined) throw new Error(`control tool ${spec.name} is offered in chat without an area`);
+  return { ...spec, ...note, domain, ...(area === undefined ? {} : { area }), ...(reversal === undefined ? {} : { reversal }) };
 });
 const violations = reversalViolations(CONTROL_TOOLS);
 if (violations.length > 0) throw new Error(`control catalog: ${violations.join("; ")}`);
@@ -526,10 +593,14 @@ if (violations.length > 0) throw new Error(`control catalog: ${violations.join("
 export const MCP_TOOLS: McpToolSpec[] = CONTROL_TOOLS.filter(spec => spec.surfaces.has("mcp"))
   .map(({ name, description, inputSchema }) => ({ name, description, inputSchema }));
 
-/** Tools an in-chat caller may use: account-scoped and explicitly surfaced to chat. */
-export const chatControlTools = (): ControlToolSpec[] => CONTROL_TOOLS.filter(spec => spec.scope === "account" && spec.surfaces.has("chat"));
-/** Platform-scope tools surfaced to chat; only a run of an operator account is granted them. */
-export const chatOperatorTools = (): ControlToolSpec[] => CONTROL_TOOLS.filter(spec => spec.scope === "operator" && spec.surfaces.has("chat"));
+/** Operations an in-chat caller has of its own: account-scoped, surfaced to chat, and first-class (not reached only through `search` / `invoke`). */
+export const chatControlTools = (): ControlToolSpec[] => CONTROL_TOOLS.filter(spec => spec.scope === "account" && spec.surfaces.has("chat") && spec.firstClass !== false);
+/** Platform-scope operations surfaced to chat; only a run of an operator account is granted them. */
+export const chatOperatorTools = (): ControlToolSpec[] => CONTROL_TOOLS.filter(spec => spec.scope === "operator" && spec.surfaces.has("chat") && spec.firstClass !== false);
+/** The two meta operations of the discovery domain: they are never a catalog tool a model can search for or invoke. */
+export const DISCOVERY_TOOLS: ReadonlySet<string> = new Set(["search", "invoke"]);
+/** Every tool a chat run may call, first-class or only through `invoke`, both scopes (the caller still needs the operator check for operator tools). */
+export const invocableTools = (): ControlToolSpec[] => CONTROL_TOOLS.filter(spec => spec.surfaces.has("chat") && !DISCOVERY_TOOLS.has(spec.name));
 /** Every operator-scope tool name (chat and MCP). */
 export const OPERATOR_TOOLS: ReadonlySet<string> = new Set(CONTROL_TOOLS.filter(spec => spec.scope === "operator").map(spec => spec.name));
 
@@ -539,7 +610,7 @@ export const OPERATOR_TOOLS: ReadonlySet<string> = new Set(CONTROL_TOOLS.filter(
  * (both raised from 16 / 8 on 2026-11-04 for the control-plane namespaces).
  */
 export const CHAT_NAMESPACES = [
-  { namespace: "voxloom_admin", providerId: "voxloom.admin", domains: ["agents", "mcp", "loops", "conversations", "account"] },
+  { namespace: "voxloom_admin", providerId: "voxloom.admin", domains: ["agents", "mcp", "loops", "conversations", "account", "discovery"] },
   { namespace: "voxloom_knowledge", providerId: "voxloom.knowledge", domains: ["knowledge"] },
   { namespace: "voxloom_operator", providerId: "voxloom.operator", domains: ["platform"] },
 ] as const;
@@ -560,9 +631,10 @@ export function chatControlNamespaces(): Array<{ namespace: string; providerId: 
   }));
 }
 
-/** The chat namespace carrying a tool, or null when the tool is not surfaced to chat. */
+/** The chat namespace a tool belongs to, or null when the tool is not surfaced to chat. A search-only tool belongs to the namespace of its domain although it has no operation there. */
 export function chatNamespaceOf(toolName: string): string | null {
-  return chatControlNamespaces().find(group => group.tools.some(tool => tool.name === toolName))?.namespace ?? null;
+  const spec = CONTROL_TOOLS.find(tool => tool.name === toolName && tool.surfaces.has("chat"));
+  return spec === undefined ? null : CHAT_NAMESPACES.find(group => (group.domains as readonly ControlDomain[]).includes(spec.domain))?.namespace ?? null;
 }
 
 /** Load-time guard: a chat tool outside every namespace, or a namespace the Runtime would refuse, is a startup error. */

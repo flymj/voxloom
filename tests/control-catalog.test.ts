@@ -16,7 +16,9 @@ test("every control tool is annotated and names are unique", () => {
 });
 
 test("MCP_TOOLS is the unannotated catalog in order, and the legacy path re-exports it", () => {
-  expect(MCP_TOOLS).toEqual(CONTROL_TOOLS.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })));
+  // search, invoke and add_model_provider are chat-only (V4): the remote MCP door never lists them.
+  expect(MCP_TOOLS).toEqual(CONTROL_TOOLS.filter(tool => tool.surfaces.has("mcp")).map(({ name, description, inputSchema }) => ({ name, description, inputSchema })));
+  expect(MCP_TOOLS.some(tool => ["search", "invoke", "add_model_provider"].includes(tool.name))).toBe(false);
   for (const tool of MCP_TOOLS) expect(Object.keys(tool).sort()).toEqual(["description", "inputSchema", "name"]);
   expect(SHIM_TOOLS).toBe(MCP_TOOLS);
 });
@@ -48,8 +50,8 @@ test("voxloom_admin carries Agents, models, MCP servers and loops; voxloom_knowl
   const [admin, knowledge] = chatControlNamespaces();
   expect(admin).toMatchObject({ namespace: "voxloom_admin", providerId: "voxloom.admin" });
   expect(knowledge).toMatchObject({ namespace: "voxloom_knowledge", providerId: "voxloom.knowledge" });
-  expect(admin!.tools.map(tool => tool.name).sort()).toEqual(["add_mcp_server", "attach_agent_skills", "connect_account", "control_loop", "create_agent", "delete_agent", "export_agent_to_operator", "get_agent",
-    "list_agent_entries", "list_agent_exports", "list_agents", "list_conversations", "list_library_skills", "list_loops", "list_mcp_servers", "list_models", "open_conversation", "publish_agent", "remove_mcp_server",
+  expect(admin!.tools.map(tool => tool.name).sort()).toEqual(["add_mcp_server", "attach_agent_skills", "connect_account", "control_loop", "create_agent", "delete_agent", "export_agent_to_operator", "get_agent", "invoke",
+    "list_agent_entries", "list_agent_exports", "list_agents", "list_conversations", "list_library_skills", "list_loops", "list_mcp_servers", "list_models", "open_conversation", "publish_agent", "remove_mcp_server", "search",
     "set_conversation_mode", "set_conversation_state", "test_mcp_server", "unpublish_agent", "update_agent", "withdraw_agent_export"]);
   expect(knowledge!.tools.map(tool => tool.name).sort()).toEqual(["cancel_knowledge_job", "create_knowledge_base", "dismiss_skill_candidate", "dream_now", "dream_report", "forget_memory", "get_knowledge_job",
     "get_memory", "list_knowledge_bases", "list_knowledge_jobs", "list_knowledge_shares", "list_memories", "list_skill_candidates", "memory_metrics", "preview_dingtalk_knowledge", "promote_skill_candidate", "propose_skill_revision", "query_knowledge",

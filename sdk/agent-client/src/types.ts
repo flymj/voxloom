@@ -60,9 +60,32 @@ export interface McpApprovalInfo extends ApprovalInfo {
   outcome: string | null;
 }
 
+/** One owner-supplied input of a Change. `secret` is always true: show a masked input and never keep the value. */
+export interface ChangeField { name: string; label: string; secret: true }
+/** A tool an app may call as a Change (`listChangeTools`), in the shape the model's `search` reports: no hard-coded dialog needed. */
+export interface ChangeTool {
+  name: string;
+  description: string;
+  area: string;
+  scope: "account" | "operator";
+  /** `confirm`: the call waits for the owner (always so for a tool with `fields`). */
+  tier: "read" | "direct" | "confirm";
+  /** How a change is taken back: an inverse call, the owner's approval first, or none (it only creates). */
+  undo: "inverse" | "confirm" | "create" | null;
+  confirmFor?: string;
+  /** What the owner fills in when approving; never an argument of the call. */
+  fields: ChangeField[];
+  /** JSON schema of the call's `args` (the model-visible arguments only). */
+  inputSchema: { type: "object"; properties: Record<string, unknown>; required?: string[]; additionalProperties: false };
+}
 export type ChangeState = "pending" | "approved" | "applied" | "rejected" | "expired" | "stale" | "failed";
 export type ChangeItemAction = "set" | "add" | "change" | "remove";
 export interface ChangeItem {
+  /** Stable machine name of the item (`skills+:pdf`, `instructions`, `audience`): match on this, never on `label`. Never a value the owner typed. */
+  key: string;
+  /** The field the item concerns (`skills`, `instructions`, ...), without any per-item suffix. */
+  field: string;
+  /** Host wording for display only; it may be in Chinese and may change. */
   label: string;
   action: ChangeItemAction;
   before: string;
@@ -81,10 +104,15 @@ export interface ChangeInfo {
   /** The run whose model proposed it (origin `model`). */
   runId?: string;
   tool: string;
+  /** The Agent this change targets, when it has one; absent for platform tools such as add_model_provider. */
+  agent?: { ownerAccountId: string; agentId: string };
   summary: string;
   items: ChangeItem[];
-  /** Reserved for owner-supplied inputs; always empty in this revision. */
-  fields: [];
+  /**
+   * The inputs only the owner can supply to approve this Change (`capabilities.changeFields`; see supportsChangeFields): a secret such as a
+   * provider's API key. Name and host-written label only, never a value. `decideChange(..., { fields })` supplies them on approve.
+   */
+  fields: ChangeField[];
   /** `direct`: applied at once; `confirm`: waits for the owner. */
   tier: "direct" | "confirm";
   state: ChangeState;
@@ -266,7 +294,9 @@ export interface AgentBackend {
   listChanges?(options?: { state?: ChangeState; limit?: number }): Promise<ChangeInfo[]>;
   getChange?(id: string): Promise<ChangeInfo>;
   /** `digest` must be the Change's own (else `confirmation_mismatch`); a decision is never defaulted. */
-  decideChange?(id: string, input: { decision: "approve" | "reject"; digest: string }): Promise<ChangeInfo>;
+  decideChange?(id: string, input: { decision: "approve" | "reject"; digest: string; fields?: Record<string, string> }): Promise<ChangeInfo>;
+  /** The writes this account may call as Changes, with their argument schema and owner fields (`capabilities.changeFields`; see supportsChangeFields). Management-preset key. */
+  listChangeTools?(): Promise<ChangeTool[]>;
   /** Restores the Agent revision before an applied Agent definition change; `revision_conflict` once the Agent moved. */
   undoChange?(id: string): Promise<{ change: ChangeInfo; agentRevision: number | null }>;
   /** The skills in the owner's library an Agent can be given (revision 4, `capabilities.librarySkills`; see supportsLibrarySkills). Management-preset key. */

@@ -19,7 +19,7 @@ import { SelfExecutionError } from './self-protocol.ts';
 import type { AgentDefinition } from "../../domain.ts";
 import type { EnqueueDeliveryInput, SubmitIntakeInput } from "./channel-ledger.ts";
 import { ChannelLedgerError, type DecisionView, type ChannelSender, type ChannelTaskLedger, type ConversationKind, type DeliveryAudience, type DeliveryKind, type DeliveryTargetKind, type DeliveryView, type IntakeView, type ResultRobotNote, type SessionScope, type SessionView } from "./channel-ledger.ts";
-import { MCP_CANCELLED_TEXT, MCP_CONFIRMATION_UNKNOWN_TEXT, SELF_CANCELLED_TEXT, SELF_CONFIRMED_TEXT, SELF_CONFIRM_FAILED_TEXT, selfConfirmationConsoleText, selfConfirmationGroupSafeText, selfConfirmationText, MCP_CONFIRMED_TEXT, mcpConfirmationGroupSafeText, mcpConfirmationText, accountNeededText, childAccountNeededText, childApprovalNeededText, childGroupSafeText, childQuestionText, approvalNeededText, BINDING_EXPIRED_TEXT, WORKBENCH_APPROVAL_TEXT, WORKBENCH_DECISION_TEXT, failureText, groupAcceptedText, groupProgressText, groupSafeStatus, questionText, rejectionText, resultText, robotNoteLine, ROBOT_SKIPPED_TAINTED_LINE } from "./channel-messages.ts";
+import { MCP_CANCELLED_TEXT, MCP_CONFIRMATION_UNKNOWN_TEXT, SELF_CANCELLED_TEXT, SELF_CONFIRMED_TEXT, SELF_CONFIRM_FAILED_TEXT, SELF_NEEDS_APP_TEXT, selfConfirmationConsoleText, selfFieldsText, selfConfirmationGroupSafeText, selfConfirmationText, MCP_CONFIRMED_TEXT, mcpConfirmationGroupSafeText, mcpConfirmationText, accountNeededText, childAccountNeededText, childApprovalNeededText, childGroupSafeText, childQuestionText, approvalNeededText, BINDING_EXPIRED_TEXT, WORKBENCH_APPROVAL_TEXT, WORKBENCH_DECISION_TEXT, failureText, groupAcceptedText, groupProgressText, groupSafeStatus, questionText, rejectionText, resultText, robotNoteLine, ROBOT_SKIPPED_TAINTED_LINE } from "./channel-messages.ts";
 import { buildRegistrationGuide, buildRegistrationGroupReply, isOnboardingPrivateKey, isOnboardingReceiptKey, ONBOARDING_PRIVATE_KEY, ONBOARDING_RECEIPT_KEY } from "./registration-help.ts";
 import { PersonalControlError } from "./control-store.ts";
 import { parseMcpConfirmationReply } from "./mcp-approvals.ts";
@@ -897,17 +897,17 @@ export class ChannelTaskCoordinator {
       let decided = false;
       try { decided = this.#p.tasks.decideMcpConfirmation !== undefined && await this.#p.tasks.decideMcpConfirmation(userId, live.requestId, mcpReply.code, mcpReply.decision); } catch { decided = false; }
       // Not an MCP code: try the task's self-change approvals (same sender and owner are already enforced by the live-task match and the decision path).
-      let selfResult: "applied" | "rejected" | "stale" | "failed" | "unknown" = "unknown";
+      let selfResult: "applied" | "rejected" | "stale" | "failed" | "needs_app" | "unknown" = "unknown";
       if (!decided && this.#p.tasks.decideSelfConfirmation !== undefined) {
         try { selfResult = await this.#p.tasks.decideSelfConfirmation(userId, live.requestId, mcpReply.code, mcpReply.decision); } catch { selfResult = "unknown"; }
       }
       const selfDecided = selfResult !== "unknown";
       this.#p.ledger.enqueueDelivery({ intakeId: intake.intakeId, requestId: live.requestId, dedupeKey: "mcp_reply", kind: "notice", audience: "conversation", targetKind: "conversation",
-        text: selfDecided ? (selfResult === "applied" ? SELF_CONFIRMED_TEXT : selfResult === "rejected" ? SELF_CANCELLED_TEXT : SELF_CONFIRM_FAILED_TEXT)
+        text: selfDecided ? (selfResult === "applied" ? SELF_CONFIRMED_TEXT : selfResult === "rejected" ? SELF_CANCELLED_TEXT : selfResult === "needs_app" ? SELF_NEEDS_APP_TEXT : SELF_CONFIRM_FAILED_TEXT)
           : !decided ? MCP_CONFIRMATION_UNKNOWN_TEXT : mcpReply.decision === "approve" ? MCP_CONFIRMED_TEXT : MCP_CANCELLED_TEXT });
       if (decided) this.#step(userId, live.requestId, "channel.mcp_confirmation", mcpReply.decision === "approve" ? "你在对话中确认了一项写操作" : "你在对话中取消了一项写操作", { decision: mcpReply.decision });
-      if (selfDecided) this.#step(userId, live.requestId, "channel.self_confirmation", mcpReply.decision === "approve" ? "你在对话中确认了 Agent 提议的变更" : "你在对话中取消了 Agent 提议的变更", { decision: mcpReply.decision, outcome: selfResult });
-      settle("command", selfDecided ? (mcpReply.decision === "approve" ? "self_confirmed" : "self_cancelled") : decided ? (mcpReply.decision === "approve" ? "mcp_confirmed" : "mcp_cancelled") : "mcp_code_unknown", live.requestId);
+      if (selfDecided && selfResult !== "needs_app") this.#step(userId, live.requestId, "channel.self_confirmation", mcpReply.decision === "approve" ? "你在对话中确认了 Agent 提议的变更" : "你在对话中取消了 Agent 提议的变更", { decision: mcpReply.decision, outcome: selfResult });
+      settle("command", selfResult === "needs_app" ? "self_needs_app" : selfDecided ? (mcpReply.decision === "approve" ? "self_confirmed" : "self_cancelled") : decided ? (mcpReply.decision === "approve" ? "mcp_confirmed" : "mcp_cancelled") : "mcp_code_unknown", live.requestId);
       return true;
     }
     if (cancel) {
@@ -1850,7 +1850,7 @@ export class ChannelTaskCoordinator {
     const dedupeKey = `self:${self.approvalId}`;
     if (w.childHinted.has(dedupeKey)) return;
     const shortId = w.requestId.slice(0, 8);
-    const full = selfConfirmationText(self);
+    const full = self.needsFields === true ? selfFieldsText(self) : selfConfirmationText(self);
     const addressable = w.intake.sender.subjectKind === "staff";
     const name = w.intake.sender.displayName.trim();
     const plans: DeliveryPlan[] = w.intake.conversationKind === "direct"

@@ -49,6 +49,7 @@
   "capabilities": {
     "approvals": true,
     "bundles": true,
+    "changeFields": true,
     "changes": true,
     "context": true,
     "conversations": true,
@@ -70,6 +71,13 @@
       "digest",
       "fields"
     ],
+    "fieldKeys": [
+      "label",
+      "name",
+      "secret"
+    ],
+    "fieldValueMaxChars": 8192,
+    "fieldsMax": 8,
     "itemActions": [
       "set",
       "add",
@@ -80,6 +88,8 @@
       "action",
       "after",
       "before",
+      "field",
+      "key",
       "label"
     ],
     "itemOptionalKeys": [
@@ -101,6 +111,7 @@
       "undoable",
       "undoneAt"
     ],
+    "optionalAgentKey": "agent",
     "optionalKeys": [
       "failure",
       "runId"
@@ -127,6 +138,29 @@
     "tiers": [
       "direct",
       "confirm"
+    ],
+    "toolKeys": [
+      "area",
+      "description",
+      "fields",
+      "inputSchema",
+      "name",
+      "scope",
+      "tier",
+      "undo"
+    ],
+    "toolOptionalKeys": [
+      "confirmFor"
+    ],
+    "toolTiers": [
+      "read",
+      "direct",
+      "confirm"
+    ],
+    "toolUndo": [
+      "confirm",
+      "create",
+      "inverse"
     ]
   },
   "context": {
@@ -162,6 +196,18 @@
     },
     "scanRuns": 1000,
     "titleMaxChars": 80
+  },
+  "errorBody": {
+    "detailsKeys": [
+      "toolCode"
+    ],
+    "keys": [
+      "code",
+      "message"
+    ],
+    "optionalKeys": [
+      "details"
+    ]
   },
   "errors": [
     {
@@ -296,6 +342,11 @@
     {
       "method": "POST",
       "path": "/changes/:id/undo",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/changes/tools",
       "auth": true
     },
     {

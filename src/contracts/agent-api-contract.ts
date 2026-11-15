@@ -5,7 +5,7 @@
  * JSON `docs/contracts/voxloom-agent-api.v1.json` must equal its output (tests/agent-api-contract.test.ts).
  */
 import {
-  AGENT_API_BUNDLE, AGENT_API_CAPABILITIES, AGENT_API_CHANGES, AGENT_API_CONTEXT_KINDS, AGENT_API_ERRORS, AGENT_API_LIBRARY_SKILLS, AGENT_API_LIMITS, AGENT_API_PATH, AGENT_API_ROUTES, AGENT_API_SSE, AGENT_API_VERSION,
+  AGENT_API_BUNDLE, AGENT_API_CAPABILITIES, AGENT_API_CHANGES, AGENT_API_CONTEXT_KINDS, AGENT_API_ERROR_BODY, AGENT_API_ERRORS, AGENT_API_LIBRARY_SKILLS, AGENT_API_LIMITS, AGENT_API_PATH, AGENT_API_ROUTES, AGENT_API_SSE, AGENT_API_VERSION,
 } from "../agents/api/contract.ts";
 import { agentPayload } from "../control/catalog.ts";
 import { SUBMIT_FILE_MAX_BYTES, SUBMIT_FILES_MAX, SUBMIT_FILES_MAX_TOTAL } from "../control/task-ops.ts";
@@ -30,6 +30,7 @@ export function buildAgentApiContract() {
     capabilities: AGENT_API_CAPABILITIES,
     routes: AGENT_API_ROUTES.map(route => ({ method: route.method, path: route.path, auth: route.auth }))
       .sort((a, b) => a.path === b.path ? (a.method < b.method ? -1 : 1) : a.path < b.path ? -1 : 1),
+    errorBody: { keys: [...AGENT_API_ERROR_BODY.keys], optionalKeys: [...AGENT_API_ERROR_BODY.optionalKeys], detailsKeys: [...AGENT_API_ERROR_BODY.detailsKeys] },
     errors: AGENT_API_ERRORS.map(item => ({ code: item.code, status: item.status })).sort((a, b) => a.code < b.code ? -1 : 1),
     sse: { eventNames: sorted([AGENT_API_SSE.runEvent, AGENT_API_SSE.errorEvent]), keepaliveMs: AGENT_API_SSE.keepaliveMs, resume: ["Last-Event-ID", "after"] },
     runEvents: {

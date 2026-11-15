@@ -220,7 +220,7 @@ describe("a model's direct write is recorded as a Change of its run", () => {
     expect(await run.admin.invoke("update_agent", { ref: ref(f), expectedRevision: 1, name: "Scout" }, ctx())).toMatchObject({ ok: true });
     const [change] = f.service.changesOfRun(A, run.id);
     expect(change).toMatchObject({ origin: "model", runId: run.id, tool: "update_agent", tier: "direct", state: "applied", undoable: true, fields: [] });
-    expect(change!.items).toEqual([{ label: "名称", action: "change", before: "", after: "Scout" }]);
+    expect(change!.items).toEqual([{ key: "name", field: "name", label: "名称", action: "change", before: "", after: "Scout" }]);
     expect((await f.service.task(A, run.id)).selfApprovals).toBeUndefined();
     const undone = await f.service.undoChange(A, change!.changeId);
     expect(undone.change).toMatchObject({ undoable: false });

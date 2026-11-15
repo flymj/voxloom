@@ -61,6 +61,11 @@ export function supportsChanges(meta: Meta): boolean {
   return meta?.capabilities?.changes === true;
 }
 
+/** True when a Change can carry owner-supplied fields (an API key) and the server lists the tools an app may call as Changes (the `changeFields` capability). */
+export function supportsChangeFields(meta: Meta): boolean {
+  return meta?.capabilities?.changeFields === true;
+}
+
 /** True when the server lists the owner's skill library (the `librarySkills` capability). */
 export function supportsLibrarySkills(meta: Meta): boolean {
   return meta?.capabilities?.librarySkills === true;

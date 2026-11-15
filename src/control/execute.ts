@@ -13,6 +13,7 @@ import type { AgentTeam } from "../domain.ts";
 import { featureEnabled } from "../config/features.ts";
 import { executeMemoryTool, MEMORY_TOOLS } from "./memory-tools.ts";
 import { gateConfirmTier } from "./confirm-tier.ts";
+import { gateOwnerFields } from "./owner-fields.ts";
 import type { PersonalMemoryService } from "../knowledge/personal-memory-service.ts";
 import { executeOperatorTool, type PlatformPort } from "./operator-tools.ts";
 import { AGENT_EXPORT_TOOLS, executeAgentExportTool, type AgentExportOwnerPort } from "./agent-export-tools.ts";
@@ -26,12 +27,19 @@ export interface ControlProposal {
   agentId?: string;
   summary: string;
   items: Array<{ key: string; label: string; before: string; after: string }>;
+  /** The owner-supplied inputs the approval must collect (host-written from the catalog's declaration; never values). */
+  fields?: Array<{ name: string; label: string; secret: true }>;
 }
 
 export interface ControlContext {
   principal: McpPrincipal;
   /** Host-only: the owner approved exactly this call in the channel. Never derived from tool arguments. */
   ownerConfirmed?: true;
+  /**
+   * Host-only: the values the owner typed for the fields a tool declares (design D4), present only on the re-run of an approved
+   * Change. Used once by the executor; never derived from tool arguments, never stored, logged or echoed.
+   */
+  ownerFields?: Readonly<Record<string, string>>;
   /** Platform port (accounts, groups, channels, settings). Wired by the root process for operator principals only. */
   platform?: PlatformPort;
   agents: {
@@ -149,6 +157,9 @@ export async function executeControlTool(name: string, args: Record<string, unkn
     // Undoable or confirmed (D3): an irreversible call from a chat or app door waits for the owner.
     const held = gateConfirmTier(name, args, context);
     if (held !== null) return held;
+    // A tool that needs a value only the owner can supply is held as a Change; the secret never rides in the arguments.
+    const fieldsHeld = gateOwnerFields(name, args, context);
+    if (fieldsHeld !== null) return fieldsHeld;
     switch (name) {
       case "server_info": return ok(serverInfo(context));
       case "list_agents": return ok({ agents: listAgentPayloads(context, principal) });
@@ -453,7 +464,9 @@ export async function executeControlTool(name: string, args: Record<string, unkn
       default:
         if (OPERATOR_TOOLS.has(name)) {
           if (principal.guest === true) return toolError("auth_required", "Operator tools require a personal mcp-scoped token.");
-          return await executeOperatorTool(name, args, principal, context.platform, context.ownerConfirmed === true ? { ownerConfirmed: true } : {});
+          return await executeOperatorTool(name, args, principal, context.platform, {
+            ...(context.ownerConfirmed === true ? { ownerConfirmed: true as const } : {}), ...(context.ownerFields === undefined ? {} : { ownerFields: context.ownerFields }),
+          });
         }
         if (AGENT_EXPORT_TOOLS.has(name)) return await executeAgentExportTool(name, args, principal, context.agentExports, context.ownerConfirmed === true);
         if (MEMORY_TOOLS.has(name)) return executeMemoryTool(name, args, context);
