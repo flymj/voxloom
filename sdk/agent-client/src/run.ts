@@ -61,6 +61,11 @@ export function supportsChanges(meta: Meta): boolean {
   return meta?.capabilities?.changes === true;
 }
 
+/** True when the server lists the owner's skill library (the `librarySkills` capability). */
+export function supportsLibrarySkills(meta: Meta): boolean {
+  return meta?.capabilities?.librarySkills === true;
+}
+
 /** True when a management-preset key may decide the Agent's own configuration proposals and held MCP calls on the owner door (the `hostApprovals` capability). */
 export function supportsHostApprovals(meta: Meta): boolean {
   return meta?.capabilities?.hostApprovals === true;

@@ -269,4 +269,9 @@ export interface AgentBackend {
   decideChange?(id: string, input: { decision: "approve" | "reject"; digest: string }): Promise<ChangeInfo>;
   /** Restores the Agent revision before an applied Agent definition change; `revision_conflict` once the Agent moved. */
   undoChange?(id: string): Promise<{ change: ChangeInfo; agentRevision: number | null }>;
+  /** The skills in the owner's library an Agent can be given (revision 4, `capabilities.librarySkills`; see supportsLibrarySkills). Management-preset key. */
+  listLibrarySkills?(): Promise<LibrarySkill[]>;
 }
+
+/** A skill in the owner's library: never a path. `level` is its effective access level. */
+export interface LibrarySkill { name: string; description: string; level: "read" | "write" | "high" }

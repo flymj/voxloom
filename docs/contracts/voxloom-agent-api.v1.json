@@ -55,6 +55,7 @@
     "events": "sse",
     "files": true,
     "hostApprovals": true,
+    "librarySkills": true,
     "management": true,
     "runs": true,
     "tokenStreaming": true
@@ -233,6 +234,18 @@
     "maxFiles": 8,
     "maxTotalBytes": 2097152
   },
+  "librarySkills": {
+    "levels": [
+      "read",
+      "write",
+      "high"
+    ],
+    "rowKeys": [
+      "description",
+      "level",
+      "name"
+    ]
+  },
   "limits": {
     "idempotencyKey": 200,
     "input": 64000,
@@ -328,6 +341,11 @@
     {
       "method": "POST",
       "path": "/runs/:id/reply",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/skills",
       "auth": true
     }
   ],

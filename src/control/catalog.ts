@@ -91,7 +91,7 @@ const TOOL_SPECS: McpToolSpec[] = [
     access: { type: "string", enum: ["off", "registered", "public"] }, a2aPublished: { type: "boolean" },
     ...agentConfigurationProperties,
   }, required: ["name", "idempotencyKey"], additionalProperties: false } },
-  { name: "update_agent", description: "Update an owned Agent's name/model/instructions/resources with an expected revision. Preview with dryRun. Capability-widening keys are proposed only: they need the owner's confirmation in an interactive `voxloom my agent configure` session or the Console. Never retries a conflict.", inputSchema: { type: "object", properties: {
+  { name: "update_agent", description: "Update an owned Agent's name/model/instructions/resources with an expected revision. Preview with dryRun. Capability-widening keys are proposed only: they need the owner's confirmation in an interactive `voxloom my agent configure` session or the Console. In a conversation, a change to instructions is proposed too and applied only after the owner approves the full text. Never retries a conflict.", inputSchema: { type: "object", properties: {
     ref: refProperty, expectedRevision: { type: "integer", minimum: 1 }, name: { type: "string", minLength: 1, maxLength: 120 },
     model: { type: "string", minLength: 1, maxLength: 200 }, instructions: { type: "string", minLength: 1, maxLength: 64000 },
     access: { type: "string", enum: ["off", "registered", "public"] }, a2aPublished: { type: "boolean" },
@@ -99,9 +99,14 @@ const TOOL_SPECS: McpToolSpec[] = [
     skills: skillsProperty, ...agentConfigurationProperties,
     dryRun: { type: "boolean", description: "Preview configuration changes without applying them; not applicable to enabled." },
   }, required: ["ref", "expectedRevision"], additionalProperties: false } },
-  { name: "delete_agent", description: "Delete an Agent owned by the principal. expectedRevision is required.", inputSchema: { type: "object", properties: {
+  { name: "delete_agent", description: "Delete an Agent owned by the principal. expectedRevision is required. In a conversation the deletion waits for the owner's approval.", inputSchema: { type: "object", properties: {
     ref: refProperty, expectedRevision: { type: "integer", minimum: 1 },
   }, required: ["ref", "expectedRevision"], additionalProperties: false } },
+  { name: "list_library_skills", description: "The skills installed in the account's skill library that an Agent can be given: name, description and access level (read, write or high). Never paths or file contents.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
+  { name: "attach_agent_skills", description: "Attach skills from the account's skill library to an owned Agent (names from list_library_skills); skills already attached stay. Giving an Agent a skill widens what it can do, so the call is proposed only: it is applied after the owner approves the listed skills. expectedRevision is the Agent revision.", inputSchema: { type: "object", properties: {
+    ref: refProperty, expectedRevision: { type: "integer", minimum: 1 },
+    skills: { type: "array", minItems: 1, maxItems: 16, items: { type: "string", minLength: 1, maxLength: 128 }, description: "Library skill names to attach." },
+  }, required: ["ref", "expectedRevision", "skills"], additionalProperties: false } },
   { name: "publish_agent", description: "Publish an owned Agent and the capabilities its owner explicitly shares with callers. expectedRevision is the Agent revision. A first entry may be granted, and narrowing or keeping the existing audience is allowed; widening to registered/public or enabling anonymous execution needs the owner's interactive confirmation.", inputSchema: { type: "object", properties: {
     ref: refProperty, expectedRevision: { type: "integer", minimum: 1 },
     audience: { type: "string", enum: ["granted", "registered", "public"] },
@@ -337,7 +342,24 @@ export interface ControlToolSpec extends McpToolSpec {
   /** read: no state change. write: narrowing or ordinary mutation. widening: can grant capabilities (needs owner confirmation). */
   effect: "read" | "write" | "widening";
   surfaces: ReadonlySet<ControlSurface>;
+  /**
+   * Undoable or confirmed (design D3). Every tool that is not a read and is offered in chat or through `/changes` declares exactly
+   * one way a change can be taken back or must be approved; {@link reversalViolations} is the guard. Reads carry none.
+   */
+  reversal?: Reversal;
 }
+
+/**
+ * - `inverse`: the host can undo the call by running `via` (a catalog tool called with the receipt's own arguments and result), or
+ *   by restoring the Agent revision (`agent_revision`). `confirmFor` names the calls of this tool that are confirm tier anyway.
+ * - `confirm`: the call answers `confirmation_required` with a host-written proposal and is applied only after the owner approves.
+ * - `create`: the call only creates something and destroys nothing; allowed without undo (the one declared exception category).
+ */
+export type Reversal =
+  | { kind: "inverse"; via: "agent_revision" | string; confirmFor?: string }
+  | { kind: "confirm"; confirmFor?: string }
+  | { kind: "create"; confirmFor?: string };
+export const REVERSAL_KINDS = ["inverse", "confirm", "create"] as const;
 
 const MCP_ONLY: ReadonlySet<ControlSurface> = new Set(["mcp"]);
 const BOTH: ReadonlySet<ControlSurface> = new Set(["mcp", "chat"]);
@@ -346,6 +368,7 @@ const DOMAINS: Record<string, ControlDomain> = {
   server_info: "server",
   list_agents: "agents", get_agent: "agents", list_agent_entries: "agents", create_agent: "agents", update_agent: "agents",
   delete_agent: "agents", publish_agent: "agents", unpublish_agent: "agents", list_models: "agents",
+  list_library_skills: "agents", attach_agent_skills: "agents",
   list_mcp_servers: "mcp", test_mcp_server: "mcp", add_mcp_server: "mcp", remove_mcp_server: "mcp",
   list_loops: "loops", control_loop: "loops",
   list_knowledge_bases: "knowledge", query_knowledge: "knowledge", preview_dingtalk_knowledge: "knowledge",
@@ -367,6 +390,92 @@ const DOMAINS: Record<string, ControlDomain> = {
   get_platform_settings: "platform", set_default_model: "platform", set_operator_accounts: "platform",
   list_submitted_agent_exports: "platform", import_agent_export: "platform", reject_agent_export: "platform",
 };
+const inverse = (via: string, confirmFor?: string): Reversal => ({ kind: "inverse", via, ...(confirmFor === undefined ? {} : { confirmFor }) });
+const confirm = (confirmFor?: string): Reversal => ({ kind: "confirm", ...(confirmFor === undefined ? {} : { confirmFor }) });
+const create = (confirmFor?: string): Reversal => ({ kind: "create", ...(confirmFor === undefined ? {} : { confirmFor }) });
+/**
+ * The D3 declaration of every write offered in chat or through `/changes`. Tools that are confirm tier for some calls only say which
+ * (`confirmFor`); the tests prove each of them. MCP-only tools (submit_task, reply_task, ...) are not in scope of the rule.
+ */
+const REVERSALS: Record<string, Reversal> = {
+  // Agents
+  create_agent: create(),
+  update_agent: inverse("agent_revision", "widening fields; instructions when a model proposes them; enable/disable is its own inverse"),
+  delete_agent: confirm(),
+  publish_agent: create("widening the audience, anonymous execution, or changing an existing entry"),
+  unpublish_agent: confirm(),
+  attach_agent_skills: confirm(),
+  // Sharing and export
+  export_agent_to_operator: create("lending knowledge bases to the platform"),
+  withdraw_agent_export: confirm(),
+  withdraw_knowledge_share: confirm(),
+  // MCP servers and accounts
+  add_mcp_server: create("write access or a private address"),
+  remove_mcp_server: confirm(),
+  connect_account: create("revoking a connection"),
+  // Loops and conversations
+  control_loop: inverse("control_loop", "stop"),
+  open_conversation: create(),
+  set_conversation_state: inverse("set_conversation_state", "unbind"),
+  set_conversation_mode: confirm(),
+  // Knowledge jobs and memory
+  create_knowledge_base: create(),
+  cancel_knowledge_job: inverse("retry_knowledge_job"),
+  retry_knowledge_job: inverse("cancel_knowledge_job"),
+  remember: inverse("retire_memory"),
+  retire_memory: inverse("restore_memory"),
+  restore_memory: inverse("retire_memory"),
+  forget_memory: confirm(),
+  promote_skill_candidate: inverse("revert_skill_revision"),
+  dismiss_skill_candidate: confirm(),
+  propose_skill_revision: create(),
+  revert_skill_revision: confirm(),
+  dream_now: confirm(),
+  // Platform (operator accounts)
+  set_user_enabled: inverse("set_user_enabled", "disabling an account"),
+  set_channel_task_permission: confirm(),
+  create_group: create(),
+  update_group: confirm(),
+  delete_group: confirm(),
+  set_channel_enabled: inverse("set_channel_enabled"),
+  set_channel_default_agent: confirm(),
+  bind_installation: confirm(),
+  set_installation_state: inverse("set_installation_state", "unbind"),
+  set_installation_mode: confirm(),
+  set_default_model: confirm(),
+  set_operator_accounts: confirm(),
+  import_agent_export: confirm(),
+  reject_agent_export: confirm(),
+};
+
+/** What the D3 guard finds wrong with a catalog: a write offered in chat or as a Change with no declaration, a malformed one, or one on a read. */
+export function reversalViolations(tools: readonly ControlToolSpec[] = CONTROL_TOOLS): string[] {
+  const names = new Set(tools.map(tool => tool.name));
+  const out: string[] = [];
+  for (const tool of tools) {
+    const offered = tool.surfaces.has("chat");
+    const declared = tool.reversal;
+    if (tool.effect === "read") { if (declared !== undefined) out.push(`${tool.name}: a read declares no reversal`); continue; }
+    if (!offered) continue;
+    if (declared === undefined) { out.push(`${tool.name}: a write offered in chat must declare an inverse, the confirm tier or the create exception`); continue; }
+    if (!(REVERSAL_KINDS as readonly string[]).includes(declared.kind)) { out.push(`${tool.name}: unknown reversal ${String((declared as { kind?: unknown }).kind)}`); continue; }
+    if (declared.kind === "inverse") {
+      if (typeof declared.via !== "string" || declared.via === "") out.push(`${tool.name}: an inverse names how it is undone`);
+      else if (declared.via !== "agent_revision" && !names.has(declared.via)) out.push(`${tool.name}: inverse ${declared.via} is not a catalog tool`);
+      else if (declared.via !== "agent_revision" && tools.find(tool_ => tool_.name === declared.via)?.effect === "read") out.push(`${tool.name}: inverse ${declared.via} is a read`);
+    }
+  }
+  return out;
+}
+
+/** Tools that edit the Agent definition: an applied one is undone by restoring the revision it started from (the Console's restore route). */
+export const AGENT_REVISION_TOOLS: ReadonlySet<string> = new Set(["update_agent", "attach_agent_skills"]);
+
+/** The tool a write is undone with, or null (a confirm or create tool, or a read). */
+export function inverseOf(name: string): string | null {
+  const reversal = REVERSALS[name];
+  return reversal?.kind === "inverse" ? reversal.via : null;
+}
 const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "surfaces">> = {
   server_info: annotation("read", MCP_ONLY),
   list_agents: annotation("read", BOTH), get_agent: annotation("read", BOTH), list_agent_entries: annotation("read", BOTH),
@@ -375,6 +484,7 @@ const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "su
   create_agent: annotation("write", BOTH), delete_agent: annotation("write", BOTH), unpublish_agent: annotation("write", BOTH),
   add_mcp_server: annotation("write", BOTH), remove_mcp_server: annotation("write", BOTH), control_loop: annotation("write", BOTH),
   update_agent: annotation("widening", BOTH), publish_agent: annotation("widening", BOTH),
+  list_library_skills: annotation("read", BOTH), attach_agent_skills: annotation("widening", BOTH),
   submit_task: annotation("write", MCP_ONLY), list_teams: annotation("read", MCP_ONLY), get_task: annotation("read", MCP_ONLY),
   list_tasks: annotation("read", MCP_ONLY), task_events: annotation("read", MCP_ONLY), list_task_artifacts: annotation("read", MCP_ONLY),
   get_task_artifact: annotation("read", MCP_ONLY), reply_task: annotation("write", MCP_ONLY), cancel_task: annotation("write", MCP_ONLY),
@@ -406,8 +516,11 @@ export const CONTROL_TOOLS: ControlToolSpec[] = TOOL_SPECS.map((spec) => {
   if (note === undefined) throw new Error(`control tool ${spec.name} has no annotation`);
   const domain = DOMAINS[spec.name];
   if (domain === undefined) throw new Error(`control tool ${spec.name} has no domain`);
-  return { ...spec, ...note, domain };
+  const reversal = REVERSALS[spec.name];
+  return { ...spec, ...note, domain, ...(reversal === undefined ? {} : { reversal }) };
 });
+const violations = reversalViolations(CONTROL_TOOLS);
+if (violations.length > 0) throw new Error(`control catalog: ${violations.join("; ")}`);
 
 /** The MCP-visible tool list: the annotations are control-plane metadata and never appear on the wire. */
 export const MCP_TOOLS: McpToolSpec[] = CONTROL_TOOLS.filter(spec => spec.surfaces.has("mcp"))
@@ -472,9 +585,11 @@ export function chatNamespaceOf(toolName: string): string | null {
 
 /** The tools whose state lives in an account's own Registry and therefore run in that account's worker. */
 export const TENANT_AGENT_WRITE_TOOLS: ReadonlySet<string> = new Set(["create_agent", "update_agent", "delete_agent"]);
+/** The account's skill library and attaching its skills to an Agent: both live in the account's tenant. */
+export const TENANT_SKILL_TOOLS: ReadonlySet<string> = new Set(["list_library_skills", "attach_agent_skills"]);
 /** Conversation (installation) tools of the account's own tenant Registry. */
 export const TENANT_CONVERSATION_TOOLS: ReadonlySet<string> = new Set(["list_conversations", "open_conversation", "set_conversation_state", "set_conversation_mode"]);
-export const TENANT_TOOLS: ReadonlySet<string> = new Set([...TENANT_AGENT_WRITE_TOOLS, ...TENANT_CONVERSATION_TOOLS]);
+export const TENANT_TOOLS: ReadonlySet<string> = new Set([...TENANT_AGENT_WRITE_TOOLS, ...TENANT_SKILL_TOOLS, ...TENANT_CONVERSATION_TOOLS]);
 /** Tenant-executed tools only the root process invokes (never listed, never reachable from an MCP client): the portable-bundle import. */
 export const TENANT_INTERNAL_TOOLS: ReadonlySet<string> = new Set(["import_agent_bundle"]);
 /** Compatibility alias: every call site that routes "tenant tools" now means agent writes plus conversation tools. */
@@ -482,7 +597,7 @@ export const TENANT_AGENT_TOOLS: ReadonlySet<string> = TENANT_TOOLS;
 
 /** A usage preset may execute and manage its own tasks, but never alter persistent definitions or publications. */
 export const MANAGEMENT_MCP_TOOLS: ReadonlySet<string> = new Set([
-  "create_agent", "update_agent", "delete_agent", "publish_agent", "unpublish_agent",
+  "create_agent", "update_agent", "delete_agent", "publish_agent", "unpublish_agent", "attach_agent_skills", "list_library_skills",
   "add_mcp_server", "remove_mcp_server", "create_knowledge_base", "cancel_knowledge_job", "retry_knowledge_job", "withdraw_knowledge_share",
   "export_agent_to_operator", "withdraw_agent_export",
   "remember", "retire_memory", "restore_memory", "forget_memory", "promote_skill_candidate", "dismiss_skill_candidate", "propose_skill_revision", "revert_skill_revision", "dream_now",

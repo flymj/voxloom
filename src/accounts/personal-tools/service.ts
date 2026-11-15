@@ -123,16 +123,18 @@ import { PersonalTraceStore, type TracePage } from "../../trace/trace-store.ts";
 import { MachineExecutionError, type MachineExecutionPort } from "../machine-protocol.ts";
 import { chatOperationName, describeSelf, selfContextSection, selfOperationStatuses, type SelfContextInput } from "./self-context.ts";
 import { adminRefusal, type AdminRefusal } from "./admin-protocol.ts";
-import { createAdminPort, proposalOf } from "./admin-port.ts";
+import { createAdminPort, proposalOf, type AdminAppliedFacts } from "./admin-port.ts";
 import { CHAT_UPDATE_AGENT_REFUSAL, CHAT_UPDATE_TO_AGENT_FIELD } from "./admin-protocol.ts";
 import { chatControlTools, chatOperatorTools, McpToolError, parseAgentRef, TENANT_AGENT_TOOLS, type ControlPrincipal } from "../../control/catalog.ts";
 import { changeTool, CHANGE_UPDATE_AGENT_KEYS } from "../../control/change-tools.ts";
+import { describeApplied, inverseCall } from "../../control/change-receipts.ts";
+import { gateConfirmTier, GATED_TOOLS } from "../../control/confirm-tier.ts";
 import { executeControlTool, type ControlContext } from "../../control/execute.ts";
 import type { TenantToolClient } from "../../control/tenant-client.ts";
 import { SelfExecutionError, type SelfExecutionPort, type SkillsExecutionPort } from "./self-protocol.ts";
 import { classifiedItems, updateAgentConfig, type SelfRestoreAgent, type SelfUpdateAgent } from "./self-config.ts";
 import { annotateMcpApprovalItems, runMcpOperation } from "./self-mcp.ts";
-import { APP_CHANGE_REQUEST, SelfApprovalError, SelfApprovals, type ChangeView, type FrozenSelfChange, type SelfApprovalState } from "./self-approvals.ts";
+import { APP_CHANGE_REQUEST, isToolUndo, SelfApprovalError, SelfApprovals, type ChangeUndo, type ChangeView, type FrozenSelfChange, type SelfApprovalState } from "./self-approvals.ts";
 import { runScheduleOperation } from "./self-schedule.ts";
 import type { PersonalScheduleStore } from "./schedule-store.ts";
 import { twinContextArgsSchema } from "./self-protocol.ts";
@@ -3901,6 +3903,7 @@ export class PersonalToolsService implements PersonalHttpService {
             currentInstallation: tracked.installationRef !== null && tracked.installationRef.hostAccountId === accountId ? { installationId: tracked.installationRef.installationId } : null,
             currentFiles: () => tracked.input?.files ?? [],
             usable: () => this.#selfUsable(tracked),
+            record: facts => this.#recordModelChange(tracked, accountId, facts),
             confirm: (agentId, change) => this.#proposeSelfChange(tracked, live(), "voxloom_admin.update_agent", change, agentId, accountId),
             proposeControl: (proposal, expectedRevision) => this.#proposeSelfChange(tracked, live(), chatOperationName(proposal.tool),
               { kind: "control_tool", control: proposal, expectedRevision, patch: {}, items: [] }, proposal.agentId ?? request.agent.agentId, accountId),
@@ -5073,6 +5076,28 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   /**
+   * A direct write a model made through the chat port is recorded as an applied Change of its run (origin `model`), so the run view's
+   * `changes` can show a receipt with undo. Host-written summary and rows; the model is told nothing of ids or digests.
+   */
+  #recordModelChange(tracked: Tracked, accountId: string, facts: AdminAppliedFacts): void {
+    const spec = chatControlTools().concat(chatOperatorTools()).find(item => item.name === facts.tool);
+    if (spec === undefined || spec.effect === "read") return;
+    const { summary, display } = describeApplied(facts.tool, facts.args, facts.result);
+    const ref = parseAgentRef(facts.args.ref);
+    const revision = facts.result.revision;
+    // A definition edit is undone by restoring the revision it started from; every other undo is an existing tool call.
+    const byRevision = facts.tool === "update_agent" && facts.args.enabled === undefined && ref !== null && Number.isSafeInteger(facts.args.expectedRevision)
+      && Number.isSafeInteger(revision) && (revision as number) > (facts.args.expectedRevision as number);
+    const inverse = inverseCall(facts.tool, facts.args, facts.result);
+    const undo: ChangeUndo | undefined = byRevision ? { ownerAccountId: accountId, agentId: ref!.agentId, before: facts.args.expectedRevision as number, after: revision as number }
+      : inverse === null ? undefined : { tool: inverse.tool, args: inverse.args };
+    this.#selfApprovals.recordApplied({
+      userId: this.#requesterUserId(tracked), requestId: tracked.requestId, origin: "model", kind: facts.tool === "update_agent" ? "agent_config" : "control_tool",
+      tool: facts.tool, summary, display, ownerAccountId: accountId, agentId: facts.agentId ?? ref?.agentId ?? "", ...(undo === undefined ? {} : { undo }),
+    });
+  }
+
+  /**
    * A self change the worker refused to write without the owner's acknowledgement becomes an approval of this task. The result
    * the model gets is fixed host text: no approval id, no token, and no path from the model to approve.
    */
@@ -5126,17 +5151,24 @@ export class PersonalToolsService implements PersonalHttpService {
   /** Performs what an owner approved: re-runs a frozen control call as the owner, or writes the frozen Agent patch with its confirm keys. Never throws. */
   async #runApproved(userId: string, apply: NonNullable<ReturnType<SelfApprovals["decide"]>>): Promise<{ outcome: "applied" | "stale" | "failed"; revision?: number; failureCode?: string }> {
     if (apply.control !== undefined) {
-      // Re-run the frozen call as the owner with the host-only confirmation flag. Only root tools are confirmable today
-      // (publish_agent, add_mcp_server); tenant-executed tools have no confirmable path, so they fail closed.
+      // Re-run the frozen call as the owner with the host-only confirmation flag; a tenant tool carries it in the principal the worker
+      // trusts only from this parent.
       try {
         const wiring = this.#admin;
         const principal: ControlPrincipal = { userId, displayName: this.#ownerDisplayName?.(userId) ?? userId, preset: "management", channel: "chat", ...(this.#isOperatorAccount(userId) ? { operator: true as const } : {}) };
-        const base = wiring?.context(principal) ?? null;
-        if (base === null || TENANT_AGENT_TOOLS.has(apply.control.tool)) throw new Error("admin_unavailable");
-        const result = await executeControlTool(apply.control.tool, apply.control.args, { ...base, ownerConfirmed: true });
-        const code = result.isError && typeof result.payload === "object" && result.payload !== null ? (result.payload as { code?: unknown }).code : undefined;
-        if (!result.isError) return { outcome: "applied" };
-        return code === "revision_conflict" ? { outcome: "stale" } : { outcome: "failed", ...(typeof code === "string" ? { failureCode: code } : {}) };
+        let result: { isError: boolean; payload: unknown };
+        if (TENANT_AGENT_TOOLS.has(apply.control.tool)) {
+          if (wiring === null || wiring.tenant === null) throw new Error("admin_unavailable");
+          result = await wiring.tenant.invoke({ ...principal, ownerConfirmed: true }, apply.control.tool, apply.control.args);
+        } else {
+          const base = wiring?.context(principal) ?? null;
+          if (base === null) throw new Error("admin_unavailable");
+          result = await executeControlTool(apply.control.tool, apply.control.args, { ...base, ownerConfirmed: true });
+        }
+        const payload = typeof result.payload === "object" && result.payload !== null ? result.payload as Record<string, unknown> : {};
+        const code = result.isError ? payload.code : undefined;
+        if (!result.isError) return { outcome: "applied", ...(Number.isSafeInteger(payload.revision) ? { revision: payload.revision as number } : {}) };
+        return code === "revision_conflict" || code === "skill_changed" ? { outcome: "stale" } : { outcome: "failed", ...(typeof code === "string" ? { failureCode: code } : {}) };
       } catch { return { outcome: "failed" }; }
     }
     try {
@@ -5567,9 +5599,19 @@ export class PersonalToolsService implements PersonalHttpService {
     const wiring = this.#admin;
     if (wiring === null) return refuse("unavailable", "Account management is unavailable.");
     const userId = caller.userId;
-    const principal: ControlPrincipal = { userId, displayName: caller.displayName, preset: "management", ...(this.#isOperatorAccount(userId) ? { operator: true as const } : {}) };
+    // The app door: the confirm tier applies (the owner's own click is the approval), the Agent-definition path stays direct.
+    const principal: ControlPrincipal = { userId, displayName: caller.displayName, preset: "management", channel: "app", ...(this.#isOperatorAccount(userId) ? { operator: true as const } : {}) };
     const run = async (name: string, toolArgs: Record<string, unknown>) => {
-      if (TENANT_AGENT_TOOLS.has(name)) return wiring.tenant === null ? null : await wiring.tenant.invoke(principal, name, toolArgs);
+      if (TENANT_AGENT_TOOLS.has(name)) {
+        if (wiring.tenant === null) return null;
+        if (GATED_TOOLS.has(name)) {
+          const gateContext = wiring.context(principal);
+          if (gateContext === null) return null;
+          const held = gateConfirmTier(name, toolArgs, gateContext);
+          if (held !== null) return held;
+        }
+        return await wiring.tenant.invoke(principal, name, toolArgs);
+      }
       const base = wiring.context(principal);
       return base === null ? null : await executeControlTool(name, toolArgs, base);
     };
@@ -5611,8 +5653,9 @@ export class PersonalToolsService implements PersonalHttpService {
         const revision = result.revision;
         const undo = ref !== null && args.enabled === undefined && Number.isSafeInteger(args.expectedRevision) && Number.isSafeInteger(revision) && (revision as number) > (args.expectedRevision as number)
           ? { ownerAccountId: userId, agentId: ref.agentId, before: args.expectedRevision as number, after: revision as number } : undefined;
+        const flip = undo === undefined ? inverseCall(tool, args, result) : null;
         const change = this.#selfApprovals.recordApplied({ userId, kind: "agent_config", tool, summary: "修改 Agent 配置", ownerAccountId: userId, agentId: ref?.agentId ?? "",
-          ...(items === null ? {} : { items }), ...(undo === undefined ? {} : { undo }) });
+          ...(items === null ? {} : { items }), ...(undo !== undefined ? { undo } : flip === null ? {} : { undo: { tool: flip.tool, args: flip.args } }) });
         return { kind: "applied", result, change };
       }
       const outcome = await run(tool, args);
@@ -5629,9 +5672,26 @@ export class PersonalToolsService implements PersonalHttpService {
       if (outcome.isError) return refuse(code ?? "internal_error", messageOf(outcome));
       const result = typeof outcome.payload === "object" && outcome.payload !== null && !Array.isArray(outcome.payload) ? outcome.payload as Record<string, unknown> : { result: outcome.payload };
       const agent = parseAgentRef(args.ref);
-      const change = this.#selfApprovals.recordApplied({ userId, kind: "control_tool", tool, summary: `执行 ${tool}`, ownerAccountId: userId, agentId: agent?.agentId ?? "" });
+      const receipt = describeApplied(tool, args, result);
+      const inverse = inverseCall(tool, args, result);
+      const change = this.#selfApprovals.recordApplied({ userId, kind: "control_tool", tool, summary: receipt.summary, display: receipt.display, ownerAccountId: userId, agentId: agent?.agentId ?? "",
+        ...(inverse === null ? {} : { undo: { tool: inverse.tool, args: inverse.args } }) });
       return { kind: "applied", result, change };
     } catch { return refuse("internal_error", "The operation could not be completed."); }
+  }
+
+  /**
+   * The skills in the owner's library that an Agent can be given (name, description, access level; never a path). Management preset
+   * and the owner's own account only; read through the same tenant tool the model has (`list_library_skills`).
+   */
+  async librarySkills(caller: ControlPrincipal): Promise<{ kind: "ok"; skills: Array<{ name: string; description: string; level: string }> } | { kind: "refused"; code: string; message: string }> {
+    if (caller.preset !== "management" || caller.anonymous === true || caller.guest === true || caller.userId === "") return { kind: "refused", code: "scope_required", message: "This operation requires a management-preset credential." };
+    const wiring = this.#admin;
+    if (wiring === null || wiring.tenant === null) return { kind: "refused", code: "unavailable", message: "Account management is unavailable." };
+    const outcome = await wiring.tenant.invoke({ userId: caller.userId, displayName: caller.displayName, preset: "management", channel: "app" }, "list_library_skills", {});
+    const payload = typeof outcome.payload === "object" && outcome.payload !== null ? outcome.payload as { skills?: unknown; code?: unknown; message?: unknown } : {};
+    if (outcome.isError || !Array.isArray(payload.skills)) return { kind: "refused", code: typeof payload.code === "string" ? payload.code : "unavailable", message: typeof payload.message === "string" ? payload.message : "The skill library could not be read." };
+    return { kind: "ok", skills: (payload.skills as Array<Record<string, unknown>>).map(item => ({ name: String(item.name), description: String(item.description ?? ""), level: String(item.level) })) };
   }
 
   /** The owner's current view of a Change; an undoable one is re-checked against the Agent's live revision (a moved target is stale for good). */
@@ -5644,11 +5704,11 @@ export class PersonalToolsService implements PersonalHttpService {
     const found = this.#selfApprovals.undoOf(userId, view.changeId);
     let current: number | null = null;
     try {
-      const context = found === null ? null : this.#admin?.context({ userId, displayName: userId, preset: "management" }) ?? null;
-      current = found === null || context === null ? null : context.agents.get(userId, { ownerAccountId: found.undo.ownerAccountId, agentId: found.undo.agentId })?.revision ?? null;
+      const context = found === null || isToolUndo(found.undo) ? null : this.#admin?.context({ userId, displayName: userId, preset: "management" }) ?? null;
+      current = found === null || isToolUndo(found.undo) || context === null ? null : context.agents.get(userId, { ownerAccountId: found.undo.ownerAccountId, agentId: found.undo.agentId })?.revision ?? null;
     } catch { current = null; }
     // Unreadable: the restore's own CAS still guards it. Moved: stale for good.
-    if (found === null || current === null || current === found.undo.after) return view;
+    if (found === null || isToolUndo(found.undo) || current === null || current === found.undo.after) return view;
     this.#selfApprovals.markUndoStale(view.changeId);
     return { ...view, undoable: false };
   }
@@ -5692,8 +5752,9 @@ export class PersonalToolsService implements PersonalHttpService {
     const view = this.#changeOf(userId, changeId);
     if (view === null) fail("NOT_FOUND");
     if (!view.undoable) fail("CONFLICT");
-    if (this.#restoreAgent === undefined) fail("UNAVAILABLE");
     const { undo } = found;
+    if (isToolUndo(undo)) return await this.#undoByTool(userId, changeId, undo);
+    if (this.#restoreAgent === undefined) fail("UNAVAILABLE");
     let response: { status: number; body: unknown };
     try { response = await this.#restoreAgent(undo.ownerAccountId, undo.agentId, { revision: undo.before, expectedRevision: undo.after, acknowledged: [] }); } catch { return fail("UNAVAILABLE"); }
     const body = typeof response.body === "object" && response.body !== null ? response.body as Record<string, unknown> : {};
@@ -5706,6 +5767,33 @@ export class PersonalToolsService implements PersonalHttpService {
     if (response.status === 409 && body.code === "confirmation_required") {
       throw new McpToolError("confirmation_required", "Undoing this change would restore capabilities that need your confirmation; use the Console.");
     }
+    return fail("UNAVAILABLE");
+  }
+
+  /**
+   * Undoes an applied Change by running its inverse: an existing catalog tool, called as the owner (their undo click is the approval).
+   * The inverse carries the revision it expects, so a target that moved since is refused (`revision_conflict`) and the Change is stale.
+   */
+  async #undoByTool(userId: string, changeId: string, undo: { tool: string; args: Record<string, unknown> }): Promise<{ change: ChangeView; agentRevision: number | null }> {
+    const wiring = this.#admin;
+    if (wiring === null) fail("UNAVAILABLE");
+    const principal: ControlPrincipal = { userId, displayName: this.#ownerDisplayName?.(userId) ?? userId, preset: "management", channel: "app", ...(this.#isOperatorAccount(userId) ? { operator: true as const } : {}) };
+    let outcome: { isError: boolean; payload: unknown } | null;
+    try {
+      if (TENANT_AGENT_TOOLS.has(undo.tool)) outcome = wiring!.tenant === null ? null : await wiring!.tenant.invoke({ ...principal, ownerConfirmed: true }, undo.tool, undo.args);
+      else {
+        const base = wiring!.context(principal);
+        outcome = base === null ? null : await executeControlTool(undo.tool, undo.args, { ...base, ownerConfirmed: true });
+      }
+    } catch { return fail("UNAVAILABLE"); }
+    if (outcome === null) return fail("UNAVAILABLE");
+    if (!outcome.isError) {
+      this.#selfApprovals.markUndone(changeId);
+      return { change: this.#changeOf(userId, changeId) ?? fail("NOT_FOUND"), agentRevision: null };
+    }
+    const code = typeof outcome.payload === "object" && outcome.payload !== null ? (outcome.payload as { code?: unknown }).code : undefined;
+    // The thing moved on (another revision, a state the inverse no longer fits): this Change can never be undone.
+    if (code === "revision_conflict" || code === "invalid_state" || code === "not_found" || code === "conflict") { this.#selfApprovals.markUndoStale(changeId); return fail("CONFLICT"); }
     return fail("UNAVAILABLE");
   }
 

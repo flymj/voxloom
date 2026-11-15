@@ -1,0 +1,115 @@
+// V3 part A: every catalog write offered in chat or as a Change declares an inverse, the confirm tier or the create exception.
+import { describe, expect, test } from "bun:test";
+import { CONTROL_TOOLS, chatControlTools, chatOperatorTools, inverseOf, reversalViolations, type ControlToolSpec } from "../src/control/catalog.ts";
+import { describeApplied, inverseCall } from "../src/control/change-receipts.ts";
+import { EXECUTOR_CONFIRMED_TOOLS, GATED_TOOLS, gateConfirmTier } from "../src/control/confirm-tier.ts";
+import type { ControlContext } from "../src/control/execute.ts";
+
+const offered = [...chatControlTools(), ...chatOperatorTools()];
+const writes = offered.filter(tool => tool.effect !== "read");
+
+describe("the undoable-or-confirmed guard", () => {
+  test("the real catalog passes, and every write offered in chat declares exactly one of the three", () => {
+    expect(reversalViolations()).toEqual([]);
+    expect(writes.length).toBeGreaterThan(40);
+    for (const tool of writes) expect(["inverse", "confirm", "create"].includes(tool.reversal?.kind ?? ""), tool.name).toBe(true);
+    for (const tool of CONTROL_TOOLS.filter(item => item.effect === "read")) expect(tool.reversal, tool.name).toBeUndefined();
+  });
+
+  test("a write that declares nothing, or something malformed, fails the guard", () => {
+    const strip = (name: string): ControlToolSpec[] => CONTROL_TOOLS.map(tool => tool.name === name ? { ...tool, reversal: undefined } as unknown as ControlToolSpec : tool);
+    expect(reversalViolations(strip("forget_memory"))).toEqual([expect.stringContaining("forget_memory")]);
+    expect(reversalViolations(strip("update_agent"))).toEqual([expect.stringContaining("update_agent")]);
+    const swap = (name: string, reversal: unknown): ControlToolSpec[] => CONTROL_TOOLS.map(tool => tool.name === name ? { ...tool, reversal } as unknown as ControlToolSpec : tool);
+    expect(reversalViolations(swap("remember", { kind: "inverse", via: "no_such_tool" }))).toEqual([expect.stringContaining("not a catalog tool")]);
+    expect(reversalViolations(swap("remember", { kind: "inverse", via: "list_memories" }))).toEqual([expect.stringContaining("is a read")]);
+    expect(reversalViolations(swap("remember", { kind: "maybe" }))).toEqual([expect.stringContaining("unknown reversal")]);
+    expect(reversalViolations(swap("list_agents", { kind: "create" }))).toEqual([expect.stringContaining("a read declares no reversal")]);
+    // MCP-only writes (task submission and approval) are outside the rule: they are not offered in chat or as Changes.
+    for (const tool of CONTROL_TOOLS.filter(item => item.effect !== "read" && !item.surfaces.has("chat"))) expect(reversalViolations([{ ...tool, reversal: undefined } as unknown as ControlToolSpec])).toEqual([]);
+  });
+
+  test("the irreversible tools are confirm tier, and the create exception is only for creations", () => {
+    const kind = (name: string) => offered.find(tool => tool.name === name)?.reversal?.kind;
+    for (const name of ["forget_memory", "delete_agent", "delete_group", "unpublish_agent", "withdraw_agent_export", "withdraw_knowledge_share", "remove_mcp_server",
+      "reject_agent_export", "dismiss_skill_candidate", "revert_skill_revision", "attach_agent_skills", "bind_installation", "set_default_model", "set_operator_accounts", "import_agent_export"]) {
+      expect(kind(name), name).toBe("confirm");
+    }
+    for (const name of ["create_agent", "create_knowledge_base", "create_group", "open_conversation", "propose_skill_revision"]) expect(kind(name), name).toBe("create");
+    for (const name of ["retire_memory", "restore_memory", "set_channel_enabled", "set_installation_state", "control_loop", "set_conversation_state", "cancel_knowledge_job", "retry_knowledge_job", "update_agent"]) expect(kind(name), name).toBe("inverse");
+  });
+
+  test("an inverse is its own pair: retire <-> restore, pause <-> resume, enable <-> disable", () => {
+    expect(inverseOf("retire_memory")).toBe("restore_memory");
+    expect(inverseOf("restore_memory")).toBe("retire_memory");
+    expect(inverseOf("cancel_knowledge_job")).toBe("retry_knowledge_job");
+    expect(inverseOf("update_agent")).toBe("agent_revision");
+    expect(inverseOf("forget_memory")).toBeNull();
+    expect(inverseCall("control_loop", { loopId: "l", expectedRevision: 1, action: "pause" }, { revision: 2 })).toEqual({ tool: "control_loop", args: { loopId: "l", expectedRevision: 2, action: "resume" } });
+    expect(inverseCall("control_loop", { loopId: "l", expectedRevision: 1, action: "stop" }, { revision: 2 })).toBeNull();
+    expect(inverseCall("set_channel_enabled", { connectionId: "c", expectedRevision: 1, enabled: false }, { revision: 2 })).toEqual({ tool: "set_channel_enabled", args: { connectionId: "c", expectedRevision: 2, enabled: true } });
+    expect(inverseCall("set_installation_state", { installationId: "i", expectedRevision: 1, action: "resume" }, { installation: { revision: 5 } })).toEqual({ tool: "set_installation_state", args: { installationId: "i", expectedRevision: 5, action: "pause" } });
+    expect(inverseCall("retire_memory", { candidateId: "m", agentId: "a", expectedRevision: 1 }, { revision: 2 })).toEqual({ tool: "restore_memory", args: { agentId: "a", candidateId: "m" } });
+    expect(inverseCall("promote_skill_candidate", { candidateId: "c" }, { kind: "new" })).toBeNull();
+    expect(inverseCall("promote_skill_candidate", { candidateId: "c" }, { kind: "revision" })).toEqual({ tool: "revert_skill_revision", args: { candidateId: "c" } });
+    expect(inverseCall("create_agent", { name: "x" }, { revision: 1 })).toBeNull();
+    // A receipt names no argument value of a creation, and never a secret-looking one.
+    expect(JSON.stringify(describeApplied("remember", { text: "sk-secret" }, {}))).not.toContain("sk-secret");
+  });
+});
+
+describe("the confirm tier gate", () => {
+  // Minimal arguments that make each gated call a real one.
+  const sample: Record<string, Record<string, unknown>> = {
+    delete_agent: { ref: "alice/x", expectedRevision: 1 }, unpublish_agent: { ref: "alice/x", expectedRevision: 1 },
+    withdraw_agent_export: { exportId: "e" }, withdraw_knowledge_share: { shareId: "s" }, remove_mcp_server: { serverId: "m" },
+    set_conversation_mode: { installationId: "i", expectedRevision: 1, taskMode: "answer_only" }, set_conversation_state: { installationId: "i", expectedRevision: 1, action: "unbind" },
+    control_loop: { loopId: "l", expectedRevision: 1, action: "stop" }, connect_account: { provider: "github", action: "revoke" },
+    forget_memory: { candidateId: "m", expectedRevision: 1 }, dismiss_skill_candidate: { candidateId: "c" }, revert_skill_revision: { candidateId: "c" }, dream_now: { agentId: "a" },
+    set_channel_task_permission: { userId: "u", allowed: false }, update_group: { groupId: "g", name: "n" }, set_channel_default_agent: { connectionId: "c", expectedRevision: 1, defaultAgentId: null },
+    set_installation_mode: { installationId: "i", expectedRevision: 1, taskMode: "answer_only" }, reject_agent_export: { exportId: "e" },
+    publish_agent: { ref: "alice/x", expectedRevision: 1, audience: "granted", plugins: [{ pluginId: "p", level: "read" }] },
+  };
+  const principal = (channel?: "chat" | "app") => ({ userId: "alice", displayName: "a", preset: "management" as const, ...(channel === undefined ? {} : { channel }) });
+  const context = (channel?: "chat" | "app", extra: Partial<ControlContext> = {}) => ({
+    principal: principal(channel), ownedAgents: () => [{ agentId: "x", displayName: "Xavier", enabled: false }],
+    service: { mcpEntry: () => ({ audience: "granted", anonymousExecution: false, capabilities: { plugins: [], mcp: [] }, knowledge: [] }), listLoops: () => [] }, ...extra,
+  }) as unknown as ControlContext;
+
+  test("the gate and the declared confirm tier agree: a confirm tool is gated here, in its executor or in the tenant, and nothing else is", () => {
+    const declared = new Set(offered.filter(tool => tool.reversal?.kind === "confirm").map(tool => tool.name));
+    for (const name of declared) expect(GATED_TOOLS.has(name) || EXECUTOR_CONFIRMED_TOOLS.has(name), name).toBe(true);
+    // Tools gated only for some calls (revoke, stop, unbind, widening) declare it in confirmFor instead.
+    for (const name of GATED_TOOLS) expect(declared.has(name) || offered.find(tool => tool.name === name)?.reversal?.confirmFor !== undefined || name === "set_conversation_state", name).toBe(true);
+    for (const name of GATED_TOOLS) expect(sample[name], name).toBeDefined();
+  });
+
+  test.each([...GATED_TOOLS])("%s answers confirmation_required with a host-written proposal on a chat or app door only", (name) => {
+    for (const channel of ["chat", "app"] as const) {
+      const held = gateConfirmTier(name, sample[name]!, context(channel));
+      expect(held, `${name} on ${channel}`).not.toBeNull();
+      const payload = held!.payload as { code: string; details: { proposal: { tool: string; items: unknown[]; summary: string; args: Record<string, unknown> } } };
+      expect([held!.isError, payload.code, payload.details.proposal.tool]).toEqual([true, "confirmation_required", name]);
+      expect(payload.details.proposal.items.length).toBeGreaterThan(0);
+      expect(payload.details.proposal.summary.length).toBeGreaterThan(0);
+      expect(payload.details.proposal.args).toEqual(sample[name]!);
+    }
+    // The remote MCP door, the CLI and an owner-approved re-run keep what they have.
+    expect(gateConfirmTier(name, sample[name]!, context(undefined))).toBeNull();
+    expect(gateConfirmTier(name, sample[name]!, { ...context("chat"), ownerConfirmed: true })).toBeNull();
+  });
+
+  test("only the destructive variants of a mixed tool are held: pause, a read-only revoke-free call, an identical republish", () => {
+    expect(gateConfirmTier("control_loop", { loopId: "l", expectedRevision: 1, action: "pause" }, context("chat"))).toBeNull();
+    expect(gateConfirmTier("set_conversation_state", { installationId: "i", expectedRevision: 1, action: "pause" }, context("chat"))).toBeNull();
+    expect(gateConfirmTier("connect_account", { provider: "github", action: "begin" }, context("chat"))).toBeNull();
+    expect(gateConfirmTier("publish_agent", { ref: "alice/x", expectedRevision: 1, audience: "granted" }, context("chat"))).toBeNull();
+    // An Agent the account does not have is for the tenant to report.
+    expect(gateConfirmTier("delete_agent", { ref: "alice/ghost", expectedRevision: 1 }, context("chat"))).toBeNull();
+  });
+
+  test("a builder that fails still holds the call (fails closed)", () => {
+    const broken = context("chat", { ownedAgents: () => { throw new Error("boom"); } });
+    expect(gateConfirmTier("delete_agent", sample.delete_agent!, broken)).toMatchObject({ isError: true, payload: { code: "confirmation_required" } });
+  });
+});

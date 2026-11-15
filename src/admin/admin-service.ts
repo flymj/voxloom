@@ -1205,6 +1205,11 @@ export class AdminService {
     return new AgentSkillStore(paths.root).install(agentId, authorizedSource, options);
   }
 
+  /** The skills this account's library holds, as a host-written view: name, description, effective access level and digest. Never a path. */
+  listLibrarySkills(): Array<{ name: string; description: string; level: "read" | "write" | "high"; digest: string }> {
+    return SkillLibrary.open(this.#requirePaths().root).list().map(entry => ({ name: entry.name, description: entry.description, level: entry.level, digest: entry.digest }));
+  }
+
   /** Install a skill already held in this account's library onto one owned Agent. */
   installAgentSkillFromLibrary(agentId: string, name: string, options: { force?: boolean | undefined } = {}) {
     const agent = this.agent(agentId);

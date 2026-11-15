@@ -82,8 +82,9 @@ test("deleting the answering Agent is refused before anything is forwarded", asy
   expect(await port.invoke("delete_agent", { ref: "alice/current", expectedRevision: 2 }, signal())).toMatchObject({ ok: false, code: "agent_in_use" });
   expect(log.tenant).toEqual([]);
   expect(log.receipts).toEqual([]);
-  expect(await port.invoke("delete_agent", { ref: "alice/other", expectedRevision: 2 }, signal())).toMatchObject({ ok: true });
-  expect(log.tenant).toEqual(["delete_agent"]);
+  // D3: deleting another Agent cannot be undone, so it waits for the owner instead of being forwarded (it was applied directly before).
+  expect(await port.invoke("delete_agent", { ref: "alice/other", expectedRevision: 2 }, signal())).toMatchObject({ ok: false, code: "confirmation_required" });
+  expect(log.tenant).toEqual([]);
 });
 
 test("Agent-definition tools go to the tenant client and the rest to the control executor under the chat principal", async () => {
@@ -151,13 +152,14 @@ test("a proposal from any tool becomes a control approval; a confirmation withou
 });
 
 test("receipts are written for write and widening tools only, with agent and job ids", async () => {
-  const tenant: TenantToolClient = { async invoke(_p, name) { return name === "delete_agent" ? toolError("not_found", "gone") : ok({ agent: { agentId: "n1" } }); } };
+  const tenant: TenantToolClient = { async invoke(_p, name) { return name === "update_agent" ? toolError("not_found", "gone") : ok({ agent: { agentId: "n1" } }); } };
   const { port, log } = harness({ tenant });
   await port.invoke(serverInfo, {}, signal());
   expect(log.receipts).toEqual([]);
   await port.invoke("create_agent", { name: "x", idempotencyKey: "k" }, signal());
-  await port.invoke("delete_agent", { ref: "alice/zzz", expectedRevision: 1 }, signal());
-  expect(log.receipts).toEqual([{ tool: "create_agent", outcome: "applied", agentId: "n1" }, { tool: "delete_agent", outcome: "refused", code: "not_found", agentId: "zzz" }]);
+  // The refusal case used delete_agent, which is confirm tier now (it would answer confirmation_required first); update_agent still reaches the tenant.
+  await port.invoke("update_agent", { ref: "alice/zzz", expectedRevision: 1, name: "q" }, signal());
+  expect(log.receipts).toEqual([{ tool: "create_agent", outcome: "applied", agentId: "n1" }, { tool: "update_agent", outcome: "refused", code: "not_found", agentId: "zzz" }]);
   const effects = new Map(chatControlTools().map(t => [t.name, t.effect] as const));
   expect(effects.get("create_agent")).not.toBe("read");
   expect(effects.get(serverInfo)).toBe("read");
@@ -235,15 +237,19 @@ test("a private run's host-bound current Agent opens only the initiating account
 test("set_conversation_* default to the run's own installation only when the port was given one", async () => {
   const seen: Array<Record<string, unknown>> = [];
   const tenant: TenantToolClient = { async invoke(_p, _name, args) { seen.push(args); return ok({ revision: 2 }); } };
+  const proposed: Array<Record<string, unknown>> = [];
   const make = (currentInstallation: { installationId: string } | null) => createAdminPort({
     principal, tenant, currentAgent: { ownerAccountId: "alice", agentId: "current" }, currentInstallation,
     usable: async () => true, context: () => fakeContext, confirm: () => ({}), receipt: () => {},
+    proposeControl: proposal => { proposed.push(proposal.args); return {}; },
   });
   await make({ installationId: "inst-1" }).invoke("set_conversation_state", { expectedRevision: 1, action: "pause" }, signal());
+  // set_conversation_mode is confirm tier (D3): it is held as a proposal that carries the defaulted installation, not forwarded.
   await make({ installationId: "inst-1" }).invoke("set_conversation_mode", { expectedRevision: 1, taskMode: "answer_only" }, signal());
   await make({ installationId: "inst-1" }).invoke("set_conversation_state", { installationId: "other", expectedRevision: 1, action: "pause" }, signal());
   await make(null).invoke("set_conversation_state", { expectedRevision: 1, action: "pause" }, signal());
-  expect(seen.map(args => args.installationId)).toEqual(["inst-1", "inst-1", "other", undefined]);
+  expect(seen.map(args => args.installationId)).toEqual(["inst-1", "other", undefined]);
+  expect(proposed.map(args => args.installationId)).toEqual(["inst-1"]);
 });
 
 test("operator tools are refused with operator_required unless the run's principal is an operator; then they run on the root executor", async () => {

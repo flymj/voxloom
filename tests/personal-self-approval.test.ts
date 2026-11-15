@@ -98,8 +98,8 @@ describe("agent_self.update_config", () => {
   test("a direct-only change writes immediately and creates no approval", async () => {
     const f = fixture();
     const { id, self } = await f.start();
-    const result = await self.invoke("update_config", { expected_revision: 1, patch: { displayName: "Renamed", instructions: "New", thinkingEffort: null } }, ctx());
-    expect(result).toEqual({ agent_revision: 2, effective: "future_run", changed: ["displayName", "instructions", "thinkingEffort"] });
+    const result = await self.invoke("update_config", { expected_revision: 1, patch: { displayName: "Renamed", thinkingEffort: null } }, ctx());
+    expect(result).toEqual({ agent_revision: 2, effective: "future_run", changed: ["displayName", "thinkingEffort"] });
     expect(f.worker.state.writes).toHaveLength(1);
     expect((await f.service.task(A, id)).selfApprovals).toBeUndefined();
   });

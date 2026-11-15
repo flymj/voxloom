@@ -162,6 +162,14 @@ export class AgentApiHttp {
         }
       }
       if (head === "changes") return await this.changes(request, principal, url, rest);
+      if (head === "skills" && rest.length === 1) {
+        allow("GET");
+        // The owner's skill library, for attaching skills to an Agent through a Change: management preset only; never a path.
+        if (principal.preset !== "management") throw new AgentApiError("scope_required", "This operation requires a management-preset credential.");
+        const listed = await this.options.service.librarySkills(principal);
+        if (listed.kind === "refused") throw changeRefusal(listed.code, listed.message);
+        return json({ skills: listed.skills });
+      }
       if (head === "agents" && rest.length === 4 && approvalId === "bundle") { allow("GET"); return await this.exportBundle(principal, id, action, url); }
       if (head === "bundles" && rest.length === 2 && (id === "preview" || id === "import")) { allow("POST"); return await this.uploadBundle(request, principal, id, url); }
       if (head === "conversations" && rest.length === 1) { allow("GET"); return await this.conversations(principal, url); }

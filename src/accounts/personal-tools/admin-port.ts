@@ -4,7 +4,8 @@
  * chat surface, routes Agent-definition tools to the tenant and the rest to the control executor, and turns a
  * capability-widening update into an owner approval. It never throws.
  */
-import { chatControlTools, chatOperatorTools, parseAgentRef, TENANT_AGENT_TOOLS, type ControlPrincipal, type ToolOutcome } from "../../control/catalog.ts";
+import { chatControlTools, chatOperatorTools, parseAgentRef, TENANT_AGENT_TOOLS, toolError, type ControlPrincipal, type ToolOutcome } from "../../control/catalog.ts";
+import { gateConfirmTier, GATED_TOOLS } from "../../control/confirm-tier.ts";
 import { executeControlTool, type ControlContext, type ControlProposal } from "../../control/execute.ts";
 import { MEMORY_TOOLS } from "../../control/memory-tools.ts";
 import type { TenantToolClient } from "../../control/tenant-client.ts";
@@ -16,6 +17,8 @@ import { classifiedItems } from "./self-config.ts";
 import type { FrozenSelfChange } from "./self-approvals.ts";
 import { AWAITING_APPROVAL_MESSAGE } from "./self-protocol.ts";
 
+/** A direct write that was applied: what the host records as a Change receipt (the model learns nothing of it). */
+export interface AdminAppliedFacts { tool: string; args: Record<string, unknown>; result: Record<string, unknown>; agentId?: string }
 export interface AdminReceiptFacts { tool: string; outcome: "applied" | "refused" | "awaiting_approval"; code?: string; agentId?: string; jobId?: string }
 export interface AdminPortDeps {
   principal: ControlPrincipal;
@@ -34,6 +37,8 @@ export interface AdminPortDeps {
   /** Records an owner approval for a refused control-plane call; same host-text result as {@link confirm}. */
   proposeControl?: (proposal: ControlProposal, expectedRevision: number) => Record<string, unknown>;
   receipt: (facts: AdminReceiptFacts) => void;
+  /** Records a direct write the model made as an applied Change of this run (origin `model`). Must not throw; the port ignores a failure. */
+  record?: (facts: AdminAppliedFacts) => void;
 }
 
 const fail = (code: string, message: string, details?: Record<string, unknown>): AdminOutcome => ({ ok: false, code, message, ...(details === undefined ? {} : { details }) });
@@ -52,6 +57,9 @@ export function proposalOf(value: unknown, tool: string): ControlProposal | null
 
 export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
   const specs = new Map([...chatControlTools(), ...chatOperatorTools()].map(spec => [spec.name, spec] as const));
+
+  /** The chat port is the chat door: the confirm tier applies to every call that goes through it. */
+  const chatPrincipal: ControlPrincipal = { ...deps.principal, channel: "chat" };
 
   const run = async (name: string, rawArgs: Record<string, unknown>, signal: AbortSignal): Promise<AdminOutcome> => {
     const spec = specs.get(name);
@@ -90,10 +98,41 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
         return fail("agent_in_use", "不能删除正在回答的这个 Agent；先停用它，换一个 Agent 再删除。");
       }
     }
+    // A change to an Agent's instructions that a model proposes is the owner's call on every chat door (D3): standing instructions
+    // that injected text rewrote would keep working until someone noticed. Other items keep the classifier's own tier.
+    const ownerTier = (items: ReturnType<typeof classifiedItems>) => items === null ? null : items.map(item => item.field === "instructions" ? { ...item, tier: "confirm" as const } : item);
+    const proposeAgentChange = (rawItems: ReturnType<typeof classifiedItems>): AdminOutcome | null => {
+      const items = ownerTier(rawItems);
+      const ref = parseAgentRef(args.ref);
+      if (items === null || !items.some(item => item.tier === "confirm") || ref === null || !Number.isSafeInteger(args.expectedRevision)) return null;
+      const patch: Record<string, unknown> = {};
+      for (const [key, field] of Object.entries(CHAT_UPDATE_TO_AGENT_FIELD)) if (Object.hasOwn(args, key)) patch[field] = args[key];
+      const needsApproval = [...new Set(items.filter(item => item.tier === "confirm").map(item => item.field))].slice(0, 16);
+      deps.confirm(ref.agentId, { kind: "agent_config", expectedRevision: args.expectedRevision as number, patch, items });
+      deps.receipt({ tool: name, outcome: "awaiting_approval", agentId: ref.agentId });
+      return { ok: true, payload: { status: "awaiting_user_approval", effective: "after_user_approval", message: AWAITING_APPROVAL_MESSAGE, needsApproval } };
+    };
+    if (name === "update_agent" && typeof args.instructions === "string" && args.dryRun !== true && args.enabled === undefined && deps.tenant !== null) {
+      const preview = await deps.tenant.invoke(chatPrincipal, name, { ...args, dryRun: true });
+      if (!preview.isError && isRecord(preview.payload)) {
+        const items = classifiedItems(preview.payload.items);
+        if (items !== null && items.some(item => item.field === "instructions")) {
+          const proposed = proposeAgentChange(items);
+          if (proposed !== null) return proposed;
+        }
+      }
+    }
     let outcome: ToolOutcome;
     if (TENANT_AGENT_TOOLS.has(name)) {
       if (deps.tenant === null) return fail("admin_unavailable", "账号管理在本次运行中不可用。");
-      outcome = await deps.tenant.invoke(deps.principal, name, args);
+      // Tenant tools never reach the control executor, so the confirm tier is decided here, with the root's read of the account.
+      let held: ToolOutcome | null = null;
+      if (GATED_TOOLS.has(name)) {
+        const gateContext = deps.context();
+        if (gateContext === null) return fail("admin_unavailable", "账号管理在本次运行中不可用。");
+        held = gateConfirmTier(name, args, { ...gateContext, principal: chatPrincipal });
+      }
+      outcome = held ?? await deps.tenant.invoke(chatPrincipal, name, args);
     } else {
       const base = deps.context();
       if (base === null) return fail("admin_unavailable", "账号管理在本次运行中不可用。");
@@ -105,6 +144,7 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
       const { currentMemoryAgent: _ambientMemoryAgent, ...baseContext } = base;
       const context: ControlContext = {
         ...baseContext,
+        principal: { ...baseContext.principal, channel: "chat" },
         ...(currentMemoryAgent === undefined ? {} : { currentMemoryAgent }),
         ...(base.knowledgeJobs === undefined ? {} : { knowledgeJobs: { ...base.knowledgeJobs, signal, hostFiles: true } }),
       };
@@ -123,16 +163,8 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
     // A widening update becomes an owner approval; the model gets fixed host text, never an approval id.
     if (code === "confirmation_required" && name === "update_agent" && isRecord(payload)) {
       const details = isRecord(payload.details) ? payload.details : {};
-      const items = classifiedItems(details.items);
-      const ref = parseAgentRef(args.ref);
-      if (items !== null && items.some(item => item.tier === "confirm") && ref !== null && Number.isSafeInteger(args.expectedRevision)) {
-        const patch: Record<string, unknown> = {};
-        for (const [key, field] of Object.entries(CHAT_UPDATE_TO_AGENT_FIELD)) if (Object.hasOwn(args, key)) patch[field] = args[key];
-        const needsApproval = [...new Set(items.filter(item => item.tier === "confirm").map(item => item.field))].slice(0, 16);
-        deps.confirm(ref.agentId, { kind: "agent_config", expectedRevision: args.expectedRevision as number, patch, items });
-        deps.receipt({ tool: name, outcome: "awaiting_approval", agentId: ref.agentId });
-        return { ok: true, payload: { status: "awaiting_user_approval", effective: "after_user_approval", message: AWAITING_APPROVAL_MESSAGE, needsApproval } };
-      }
+      const proposed = proposeAgentChange(classifiedItems(details.items));
+      if (proposed !== null) return proposed;
     }
     // Any tool may answer with a structured proposal; the host turns it into an approval that re-runs the call once the owner agrees.
     if (code === "confirmation_required" && isRecord(payload) && deps.proposeControl !== undefined) {
@@ -151,7 +183,11 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
       return fail(code ?? "internal_error", message, details);
     }
     const result: Record<string, unknown> = isRecord(payload) ? payload : { result: payload };
-    if (write) deps.receipt({ tool: name, outcome: "applied", ...idFacts() });
+    if (write) {
+      deps.receipt({ tool: name, outcome: "applied", ...idFacts() });
+      // The owner's receipt of this direct write; a failure to record never changes what the model is told.
+      try { deps.record?.({ tool: name, args, result, ...idFacts() }); } catch { /* the write already happened */ }
+    }
     return { ok: true, payload: result };
   };
 

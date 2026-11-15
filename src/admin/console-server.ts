@@ -1701,7 +1701,8 @@ export async function startAdminConsole(options: {
             if (ownAccountId === null || header !== ownAccountId) return { ok: false, status: 403, code: "forbidden", message: "The trusted principal does not match this account." };
             if (bearer !== token) return { ok: false, status: 401, code: "unauthorized", message: "Worker authorization is required." };
             const user = registry.accounts().getUser(ownAccountId);
-            return { ok: true, principal: { userId: ownAccountId, displayName: user?.displayName ?? ownAccountId, worker: true } };
+            // The parent marks a frozen call the owner approved; only the worker token above can carry it.
+            return { ok: true, principal: { userId: ownAccountId, displayName: user?.displayName ?? ownAccountId, worker: true, ...(request.headers.get("x-voxloom-owner-confirmed") === "1" ? { ownerConfirmed: true as const } : {}) } };
           }
           // Workers are internal: only the parent's worker token plus its trusted principal header are accepted.
           // A personal vlu_ token is validated by the parent (platform audience), never here.

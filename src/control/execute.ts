@@ -12,6 +12,7 @@ import type { McpEntryInput } from "../accounts/personal-tools/mcp-entry-store.t
 import type { AgentTeam } from "../domain.ts";
 import { featureEnabled } from "../config/features.ts";
 import { executeMemoryTool, MEMORY_TOOLS } from "./memory-tools.ts";
+import { gateConfirmTier } from "./confirm-tier.ts";
 import type { PersonalMemoryService } from "../knowledge/personal-memory-service.ts";
 import { executeOperatorTool, type PlatformPort } from "./operator-tools.ts";
 import { AGENT_EXPORT_TOOLS, executeAgentExportTool, type AgentExportOwnerPort } from "./agent-export-tools.ts";
@@ -145,6 +146,9 @@ export async function executeControlTool(name: string, args: Record<string, unkn
     if (principal.anonymous === true && !receiptCall && !["server_info", "list_agents", "get_agent", "list_agent_entries"].includes(name)) {
       return toolError("auth_required", "This operation needs a personal mcp-scoped token. Run `voxloom login` and connect with that profile.");
     }
+    // Undoable or confirmed (D3): an irreversible call from a chat or app door waits for the owner.
+    const held = gateConfirmTier(name, args, context);
+    if (held !== null) return held;
     switch (name) {
       case "server_info": return ok(serverInfo(context));
       case "list_agents": return ok({ agents: listAgentPayloads(context, principal) });

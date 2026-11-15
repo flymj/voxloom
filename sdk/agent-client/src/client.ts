@@ -2,7 +2,7 @@ import { API_BASE_PATH, BUNDLE_MEDIA_TYPE, SSE_EVENT_NAMES } from "./constants.t
 import { AgentApiError, errorFromResponse } from "./errors.ts";
 import { readSse } from "./sse.ts";
 import { abortError, sleep } from "./util.ts";
-import type { AgentBackend, AgentInfo, ChangeInfo, ChangeState, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunView, StartRunInput } from "./types.ts";
+import type { AgentBackend, AgentInfo, ChangeInfo, LibrarySkill, ChangeState, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunView, StartRunInput } from "./types.ts";
 
 export interface AgentClientOptions {
   /** Server origin such as `http://127.0.0.1:47821`. */
@@ -149,6 +149,7 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
     getChange: async (id) => (await json<{ change: ChangeInfo }>(`/changes/${encodeURIComponent(id)}`)).change,
     decideChange: async (id, input) => (await json<{ change: ChangeInfo }>(`/changes/${encodeURIComponent(id)}`, { method: "POST", body: { decision: input.decision, digest: input.digest } })).change,
     undoChange: async (id) => await json<{ change: ChangeInfo; agentRevision: number | null }>(`/changes/${encodeURIComponent(id)}/undo`, { method: "POST" }),
+    listLibrarySkills: async () => (await json<{ skills: LibrarySkill[] }>("/skills")).skills,
     cancel: async (id) => (await json<{ run: RunView }>(`${runPath(id)}/cancel`, { method: "POST" })).run,
   };
 }

@@ -101,6 +101,23 @@ thinkingEffort, knowloomKbs, mcpServers, enabled). Only an applied Agent definit
 memory, so a server restart forgets them. A run that asked for `management` also reports the Changes its model proposed as
 `run.changes` (the older `run.selfApprovals` is unchanged); the model never sees a Change id or digest.
 
+**Instructions need you, skills need you.** A model's change to an Agent's `instructions` (in a conversation, or the Agent editing
+itself) is never applied by the model: it becomes a pending Change whose item carries the full proposed text (`item.text`), and the
+digest you send binds your approval to exactly that text. The same call from your own app (`createChange` with `update_agent`)
+is your click, so it applies at once and stays undoable. Tools that cannot be undone (deleting an Agent, forgetting a memory,
+withdrawing a share, unbinding a conversation, ...) are pending Changes too, and a direct write a model made in a run appears in
+`run.changes` as an applied receipt, with `undoable` where the write has an inverse (restoring the Agent revision, or
+pausing and resuming, enabling and disabling, retiring and restoring a memory).
+
+**Attaching library skills.** `client.listLibrarySkills!()` (`supportsLibrarySkills(meta)`) lists the owner's installed library
+skills as `{ name, description, level }`; there is never a path. Attaching them is a Change that waits for you:
+
+```ts
+const { change } = await client.createChange!({ tool: "attach_agent_skills", args: { ref: `${owner}/${agentId}`, expectedRevision: 3, skills: ["pdf-reader"] } });
+// change.state === "pending"; change.items name each skill with its access level; approve with the digest.
+await client.decideChange!(change.changeId, { decision: "approve", digest: change.digest }); // stale if the Agent or the skill moved
+```
+
 **Host approvals.** With `supportsHostApprovals(meta)` a management-preset key may decide `run.selfApprovals` and
 `run.mcpApprovals` with `client.approve(runId, approvalId, { expectedRevision: item.revision, decision })`. A usage key, or any
 decision at all from remote MCP `approve_task`, is still refused with `confirmation_required`.

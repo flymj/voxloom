@@ -9,6 +9,7 @@
  */
 import { createHash, randomUUID } from "node:crypto";
 import type { AgentChangeItem } from "../../admin/agent-change.ts";
+import { AGENT_REVISION_TOOLS } from "../../control/catalog.ts";
 import { newMcpConfirmationCode, normalizeMcpConfirmationCode } from "./mcp-approvals.ts";
 
 export const SELF_APPROVAL_TTL_MS = 600_000;
@@ -90,7 +91,11 @@ interface Record_ extends SelfApprovalView {
 }
 export type ChangeOrigin = "model" | "app";
 /** The Agent revisions an applied Agent definition change produced; what an undo restores. */
-export interface ChangeUndo { ownerAccountId: string; agentId: string; before: number; after: number }
+export interface AgentRevisionUndo { ownerAccountId: string; agentId: string; before: number; after: number }
+/** An existing catalog tool, called with the arguments that put the change back; no other state. Run as the owner when they ask for the undo. */
+export interface ToolUndo { tool: string; args: Record<string, unknown> }
+export type ChangeUndo = AgentRevisionUndo | ToolUndo;
+export const isToolUndo = (undo: ChangeUndo): undo is ToolUndo => "tool" in undo;
 /** One Change as the Agent API reports it. Host-written; no secret, URL, token or path. */
 export interface ChangeView {
   changeId: string;
@@ -175,7 +180,8 @@ function fullChangeTexts(raw: readonly AgentChangeItem[], shown: readonly SelfAp
     const source = raw[index];
     if (source === undefined) return undefined;
     const full = renderChangeValue(source.field, source.after, TEXT_MAX);
-    return full !== item.after ? full : undefined;
+    // The owner reads standing instructions in full (D3), however short; other values only when the item clip hid part of them.
+    return full !== item.after || (source.field === "instructions" && typeof source.after === "string") ? full : undefined;
   });
 }
 function fullControlTexts(control: FrozenControlCall, shown: readonly SelfApprovalItemView[]): Array<string | undefined> {
@@ -256,22 +262,39 @@ export class SelfApprovals {
     return this.#view(record);
   }
 
-  /** Records an app-origin write that was applied at once (direct tier) so it can be listed and, for an Agent definition, undone. */
-  recordApplied(input: { userId: string; kind: SelfApprovalKind; tool: string; summary: string; ownerAccountId: string; agentId: string; items?: readonly AgentChangeItem[]; undo?: ChangeUndo }): ChangeView {
+  /**
+   * Records a write that was applied at once (direct tier) so it can be listed and, where it has an inverse, undone. App origin: the
+   * owner's own click through `/changes`. Model origin: a direct write a model made in an eligible run (`requestId` is that run).
+   */
+  recordApplied(input: { userId: string; kind: SelfApprovalKind; tool: string; summary: string; ownerAccountId: string; agentId: string; items?: readonly AgentChangeItem[]; undo?: ChangeUndo;
+    origin?: ChangeOrigin; requestId?: string; display?: ReadonlyArray<{ label: string; before: string; after: string }> }): ChangeView {
     const time = this.#now();
     this.#sweep(time);
-    const mine = [...this.#records.values()].filter(record => record.origin === "app" && record.userId === input.userId);
-    if (mine.length >= APP_PER_USER_MAX) this.#drop((mine.find(record => record.state !== "pending") ?? mine[0]!).approvalId);
-    const items = renderChangeItems(input.items ?? []);
-    const texts = fullChangeTexts(input.items ?? [], items);
+    const origin = input.origin ?? "app";
+    const requestId = origin === "app" ? APP_CHANGE_REQUEST : input.requestId ?? "";
+    if (origin === "model" && requestId === APP_CHANGE_REQUEST) throw new SelfApprovalError("conflict");
+    if (origin === "app") {
+      const mine = [...this.#records.values()].filter(record => record.origin === "app" && record.userId === input.userId);
+      if (mine.length >= APP_PER_USER_MAX) this.#drop((mine.find(record => record.state !== "pending") ?? mine[0]!).approvalId);
+    } else {
+      const mine = [...this.#records.values()].filter(record => record.requestId === requestId);
+      if (mine.length >= PER_TASK_MAX) this.#drop((mine.find(record => record.state !== "pending") ?? mine[0]!).approvalId);
+    }
+    const classified = input.items ?? [];
+    const items = [...renderChangeItems(classified), ...(input.display ?? []).slice(0, 16).map((item): SelfApprovalItemView => ({
+      key: item.label.slice(0, 200), field: "display", label: item.label.replace(CONTROL, " ").slice(0, 80), action: "change", tier: "direct",
+      before: item.before.replace(CONTROL, " ").slice(0, VALUE_MAX), after: item.after.replace(CONTROL, " ").slice(0, VALUE_MAX),
+    }))];
+    const texts = [...fullChangeTexts(classified, items.slice(0, classified.length)), ...items.slice(classified.length).map(() => undefined)];
     const summary = input.summary.replace(CONTROL, " ").slice(0, 300);
+    const revisionBefore = input.undo !== undefined && !isToolUndo(input.undo) ? input.undo.before : 0;
     const record: Record_ = {
-      code: "", summary, approvalId: randomUUID(), requestId: APP_CHANGE_REQUEST, kind: input.kind, state: "applied", revision: 1,
-      agentRevision: input.undo?.before ?? 0, items, createdAt: time, expiresAt: time + CHANGE_RETENTION_MS, outcome: OUTCOMES.applied,
+      code: "", summary, approvalId: randomUUID(), requestId, kind: input.kind, state: "applied", revision: 1,
+      agentRevision: revisionBefore, items, createdAt: time, expiresAt: time + CHANGE_RETENTION_MS, outcome: OUTCOMES.applied,
       userId: input.userId, ownerAccountId: input.ownerAccountId, agentId: input.agentId, patch: {}, confirmKeys: [],
-      origin: "app", tool: input.tool, tier: "direct", texts, undoStale: false, undoneAt: null, endedAt: time,
-      ...(input.undo === undefined ? {} : { undo: { ...input.undo } }),
-      digest: changeDigest({ kind: input.kind, tool: input.tool, summary, agentId: input.agentId, expectedRevision: input.undo?.before ?? 0, items, texts, patch: {}, args: null }),
+      origin, tool: input.tool, tier: "direct", texts, undoStale: false, undoneAt: null, endedAt: time,
+      ...(input.undo === undefined ? {} : { undo: structuredClone(input.undo) }),
+      digest: changeDigest({ kind: input.kind, tool: input.tool, summary, agentId: input.agentId, expectedRevision: revisionBefore, items, texts, patch: {}, args: null }),
     };
     this.#records.set(record.approvalId, record);
     return this.#changeView(record);
@@ -319,7 +342,7 @@ export class SelfApprovals {
   undoOf(userId: string, changeId: string): { undo: ChangeUndo; usable: boolean } | null {
     const record = this.#records.get(changeId);
     if (record === undefined || record.userId !== userId || record.undo === undefined) return null;
-    return { undo: { ...record.undo }, usable: record.state === "applied" && !record.undoStale && record.undoneAt === null };
+    return { undo: structuredClone(record.undo), usable: record.state === "applied" && !record.undoStale && record.undoneAt === null };
   }
   /** The target moved: this Change can never be undone. */
   markUndoStale(changeId: string): void { const record = this.#records.get(changeId); if (record !== undefined) record.undoStale = true; }
@@ -339,7 +362,8 @@ export class SelfApprovals {
 
   list(userId: string, requestId: string): SelfApprovalView[] {
     const time = this.#now();
-    return [...this.#records.values()].filter(record => record.userId === userId && record.requestId === requestId)
+    // A run's direct-write receipts are Changes (changesOfRun), not approvals: older clients that read `selfApprovals` never see them.
+    return [...this.#records.values()].filter(record => record.userId === userId && record.requestId === requestId && record.tier === "confirm")
       .map(record => { this.#expire(record, time); return this.#view(record); });
   }
 
@@ -401,7 +425,9 @@ export class SelfApprovals {
     this.#end(record, state);
     if (state === "failed" && detail.failureCode !== undefined && /^[a-z0-9_]{1,64}$/u.test(detail.failureCode)) record.failureCode = detail.failureCode;
     // Only an Agent definition write has an inverse: the revision before is the one the approval was frozen at.
-    if (state === "applied" && record.kind === "agent_config" && detail.revision !== undefined) {
+    // An approved control call that edits the Agent definition (attaching skills) is undone the same way.
+    const revisionTool = record.kind === "control_tool" && record.control !== undefined && AGENT_REVISION_TOOLS.has(record.control.tool);
+    if (state === "applied" && (record.kind === "agent_config" || revisionTool) && detail.revision !== undefined && record.agentId !== "") {
       record.undo = { ownerAccountId: record.ownerAccountId, agentId: record.agentId, before: record.agentRevision, after: detail.revision };
     }
   }
