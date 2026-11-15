@@ -249,6 +249,18 @@ export function scheduleStreamFence(delivery: ScheduleConversationDelivery) {
       }
       return true;
     },
+    /** The run ended with nothing to say: record `silent` (once, only while nothing was sent) and let the pump skip the send. */
+    silent: (record: { intakeId: string }): boolean => {
+      const intake = intakeFor(record);
+      const origin = intake?.scheduleOrigin;
+      if (!intake || !origin) return false;
+      const current = delivery.ports.store.occurrence(origin.scheduleId, origin.scheduledFor)?.deliveryOutcome;
+      if (current === 'silent') return true;
+      // Nothing is sent, so the private-result rule has nothing to guard; binding changes still decide through check().
+      if (current !== 'pending' || !delivery.check(intake, false)) return false;
+      delivery.record(intake, 'silent');
+      return delivery.ports.store.occurrence(origin.scheduleId, origin.scheduledFor)?.deliveryOutcome === 'silent';
+    },
     sent: (record: { intakeId: string }, key: string, terminal: boolean) => {
       const intake = intakeFor(record);
       if (!intake?.scheduleOrigin) return;

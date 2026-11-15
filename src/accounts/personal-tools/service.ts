@@ -78,6 +78,8 @@ import { dispatchNeverReachedExecutor, dispatchCleanupOf } from "../../executor/
 import type { RuntimeHost, GenericRunInput, RuntimeOutputEvent, RuntimeRunOptions, RuntimeRunResult } from "../../runtime/runtime-host.ts";
 import { unavailablePersonalActionDriver, type PersonalActionDriver, type PersonalExecutionEvent } from "./action-driver.ts";
 import { reconcileInstructionBlocks } from "../../runtime/instruction-blocks.ts";
+import { decideOutcomeKind, isSilentResult, silenceAllowed, type RunOutcomeKind } from "./run-outcome-kind.ts";
+import { silentRunInstructions } from "./silent-run-instructions.ts";
 import { enabledTextGuards, orderInstructionBlocks, type AgentTeam, type InstallationTextGuards } from "../../domain.ts";
 import { AGENT_CALL_LIMITS, DEFAULT_AGENT_CALL_LIMITS } from "./agent-call-limits.ts";
 import { isTerminalCallState } from "./agent-call-protocol.ts";
@@ -2938,6 +2940,7 @@ export class PersonalToolsService implements PersonalHttpService {
         webAccess = { effective: false, source: "binding_inactive" };
       }
       if (ingressWeb === "off" || inheritedIngress?.webAccessEnabled === false) input = { ...input, instructions: [...input.instructions, INGRESS_WEB_OFF_INSTRUCTION] };
+      input = { ...input, instructions: [...input.instructions, ...silentRunInstructions({ schedule: request.source.schedule, requestId: request.requestId, loops: this.#store.loops(), schedules: this.schedules(), completedText: id => this.#completedText(id) })] };
       if (installationRef !== null && (ingressActive || inheritedIngress !== null)) {
         const frozen = this.#store.freezeIngressContext(userId, request.requestId, inheritedIngress ?? {
           policy: ingressPolicy, webAccessEnabled: webAccess.effective, installation: { installationId: installationRef.installationId, hostAccountId: installationRef.hostAccountId }, bindingEpoch: ingressEpoch,
@@ -3324,6 +3327,7 @@ export class PersonalToolsService implements PersonalHttpService {
         tracked.result = text === null ? null : { text, completedAt: Date.now() };
         if (text !== null) this.#learnPersonalMemory(tracked, text);
         try { tracked.finalBody = safeFinalBody(result.resultText); } catch { this.#lostEvents(tracked); }
+        this.#settleSilentSchedule(tracked, text);
       }
     } catch (error) {
       final = "failed";
@@ -4159,6 +4163,30 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   /** Terminal: nothing is decidable, resumable or answerable from here. Idempotent. */
+  /** A task-page occurrence that ended with the no-reply sentinel is recorded silent instead of delivered (conversation ones settle in the stream pump). */
+  #settleSilentSchedule(tracked: Tracked, text: string | null): void {
+    if (text === null || !isSilentResult(text) || tracked.authority.requester.kind !== "schedule") return;
+    try {
+      const userId = principalAccountId(tracked.authority);
+      const origin = this.#store.readRequest(userId, tracked.requestId).source.schedule;
+      if (origin === undefined || this.schedules().occurrence(origin.scheduleId, origin.scheduledFor)?.destination.kind !== "task_page") return;
+      if (!this.schedules().recordSilent(origin.scheduleId, origin.scheduledFor)) return;
+      this.recordChannelStep(userId, tracked.requestId, { kind: "channel.schedule_delivery", title: "定时任务投递结果", detail: { outcome: "silent" } });
+      this.schedules().markDeliveryTraced(origin.scheduleId, origin.scheduledFor);
+    } catch { /* the occurrence stays recorded as delivered: its result is on the task page */ }
+  }
+  /** The final answer of a task that ended `completed`, from the durable event log; null for any other end. */
+  #completedText(taskId: string): string | null {
+    try { return this.#runEventLog.finalStatus(taskId) === "completed" ? this.#runEventLog.finalBody(taskId) : null; } catch { return null; }
+  }
+  /** Present once the task is final or waiting; absent while it is queued or running. */
+  #outcomeKindOf(taskId: string, source: PersonalRequestSource, status: PersonalTaskView["status"], text: string | null): { outcomeKind?: RunOutcomeKind } {
+    let loopCycle = false;
+    if (status === "completed" && source.schedule === undefined) { try { loopCycle = this.#store.loops().byCycleRequest(taskId) !== null; } catch { /* not a loop cycle */ } }
+    const kind = decideOutcomeKind({ status, text, silenceAllowed: silenceAllowed({ schedule: source.schedule, loopCycle, provider: source.provider }),
+      unproven: status === "completed" && this.#operations.list(taskId).some(operation => operation.outcome === "unknown") });
+    return kind === null ? {} : { outcomeKind: kind };
+  }
   #finish(tracked: Tracked, final: Final, reason: string = final): Promise<void> {
     if (tracked.finishing !== null) return tracked.finishing;
     tracked.finishing = this.#persistAndRetire(tracked, final, reason);
@@ -4545,6 +4573,7 @@ export class PersonalToolsService implements PersonalHttpService {
       ...(selfApprovals.length === 0 ? {} : { selfApprovals }),
       ...(mcpApprovals.length === 0 ? {} : { mcpApprovals }),
       ...(isRehearsalSource(request.source) ? { rehearsal: true as const } : {}),
+      ...this.#outcomeKindOf(taskId, stored.source, status, result?.text ?? null),
       ...(this.#agentCalls === null ? {} : { collaboration: this.#collaborationView(userId, taskId) }) };
   }
   /**

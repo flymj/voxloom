@@ -270,6 +270,7 @@ function createScheduleStreamFence(paths: VoxLoomPaths, registry: Registry, ledg
     matches: record => ledger.getIntake(record.intakeId)?.scheduleOrigin !== undefined,
     allowed: record => { try { return call(f => f.allowed(record)); } catch { return false; } },
     before: (record, key) => { try { return call(f => f.before(record, key)); } catch { return false; } },
+    silent: record => { try { return call(f => f.silent(record)); } catch { return false; } },
     sent: (record, key, terminal) => call(f => f.sent(record, key, terminal)),
     failed: (record, code) => call(f => f.failed(record, code)),
   };

@@ -1982,6 +1982,27 @@ test('a two-cycle loop updates one group card without announcing a wait as compl
  expect(f.ledger.streamRecord(first)?.terminalVersion).not.toBeNull();
 }, 15000);
 
+test.each([
+ ['NO_REPLY','waiting',false],['NO_REPLY','blocked',true],['有新变化','waiting',true],
+] as const)('a loop cycle answering %s ending %s publishes to the card: %s', async (text,status,published) => {
+ const f=await fixture({}, {'LOOP-QUIET':'first'}), w=watched(f);
+ let loop:any=null, waiting=false;
+ const store={byCycleRequest: (_id:string) => loop, get:(_id:string)=>loop, list:()=>[],steerAndWake:()=>null};
+ const tasks={...w.tasks,loops:()=>store,channelTaskOutcome:async (u:string,t:string)=>({...await w.tasks.channelTaskOutcome(u,t),...(waiting?{status:'completed' as const,resultText:text}:{}),usedPersonalData:false})};
+ const ports=f.ports({tasks:tasks as never,streaming:groupStreaming(f)}), c=fresh(ports);
+ const first=f.submit('LOOP-QUIET',GROUP);
+ await f.pump(c,()=>!!f.ledger.getIntake(first)?.requestId && (f.ledger.streamRecord(first)?.targetVersion??0)>0);
+ const request=f.ledger.getIntake(first)!.requestId!, before=f.ledger.streamRecord(first)!.targetVersion;
+ loop={loopId:'22222222-2222-4222-8222-222222222222',status,summary:'checked',nextWakeAt:status==='waiting'?Date.now()+15000:null,source:{request:{requestId:request}}}; waiting=true;
+ await c.tick();
+ const after=f.ledger.streamRecord(first)!;
+ expect(after.targetVersion>before).toBe(published);
+ expect(after.terminalVersion).toBeNull();
+ expect(f.deliveries(first).filter(d=>d.kind==='result')).toHaveLength(0);
+ // The loop's own state is recorded either way; only the card update is withheld.
+ expect(f.ledger.loopStreamState(first)).toMatchObject({loopId:loop.loopId,status,summary:'checked'});
+}, 15000);
+
 test("a loop wake in a direct chat cannot answer a pending private group question", async () => {
   const f=await fixture({"TAINT-LOOP-WAKE":"ask"});
   const w=watched(f);

@@ -73,6 +73,11 @@ export interface PersonalTaskView {
    * nothing: the first descendant, depth-first, that needs the owner. Its own status is then not an attention status.
    */
   attentionSource?: PersonalAttentionSource | undefined;
+  /**
+   * What this run came to once it is final or waiting (`notify`, `silent`, `needs_decision`, `failed`, `uncertain`); absent while it is
+   * queued or running. `silent` is only ever reported for proactive work (schedule occurrences, continuous-task cycles, the digital twin).
+   */
+  outcomeKind?: import("./run-outcome-kind.ts").RunOutcomeKind | undefined;
   /** Short display title derived from `input` with {@link taskTitle}. */
   title: string;
   /**
@@ -424,6 +429,7 @@ export const personalTaskSchema = z.object({
     .refine(value => value.isWellFormed() && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(value)), completedAt: integer }).strict().nullable(),
   attention: z.enum(["reply", "confirm", "account"]).nullable(),
   attentionSource: z.object({ taskId: personalUuidSchema, agentName: z.string().min(1).max(400), depth: positive }).strict().optional(),
+  outcomeKind: z.enum(["notify", "silent", "needs_decision", "failed", "uncertain"]).optional(),
   title: text(TITLE_MAX * 2),
   operations: z.array(operation).max(OPERATIONS_PER_TASK_MAX).optional(),
   rehearsal: z.literal(true).optional(),
@@ -516,7 +522,7 @@ export interface PersonalSchedulesPort {
   act(userId: string, scheduleId: string, action: "pause" | "resume" | "delete", expectedRevision: number): PersonalScheduleView;
 }
 const isoWithZone = z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$/);
-const scheduleDeliveryOutcomeSchema = z.union([z.enum(["pending", "delivered"]), z.custom<`fallback:${string}`>(value => typeof value === "string" && /^fallback:[a-z0-9_]+(?::[a-z0-9_]+)*$/.test(value) && value.length <= 256)]);
+const scheduleDeliveryOutcomeSchema = z.union([z.enum(["pending", "delivered", "silent"]), z.custom<`fallback:${string}`>(value => typeof value === "string" && /^fallback:[a-z0-9_]+(?::[a-z0-9_]+)*$/.test(value) && value.length <= 256)]);
 export const personalScheduleSchema = z.object({
   scheduleId: personalUuidSchema, summary: text(400),
   agent: z.object({ ownerAccountId: text(), agentId: text(), name: text(120).nullable() }).strict(),

@@ -55,6 +55,13 @@ export interface RunView {
   cancellationRequested: boolean;
   /** The conversation this run belongs to, or null (Agent API revision 2). */
   conversation: string | null;
+  /**
+   * What the run came to, once it is final or waiting; absent while it runs. `notify`: something worth the person's attention;
+   * `silent`: done with nothing to interrupt for (only proactive work, such as a schedule occurrence, ends this way: do not show it);
+   * `needs_decision`: a question or approval is open; `failed` and `uncertain` must be checked and are never silent success.
+   * Unknown values may appear; treat them as `notify`.
+   */
+  outcomeKind?: "notify" | "silent" | "needs_decision" | "failed" | "uncertain";
   files?: Array<{ name: string; mediaType: string; sizeBytes: number }>;
   [key: string]: unknown;
 }
