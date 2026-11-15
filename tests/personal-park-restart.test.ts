@@ -6,13 +6,16 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
 import { DETACHED_PATH_MARKER } from "../src/accounts/personal-tools/collaboration-store.ts";
 import { PersonalToolsService, type PersonalExecutorLink } from "../src/accounts/personal-tools/service.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { PARK_TTL_MS, freezeContinuationInput, parkExpiry, thawContinuationInput } from "../src/accounts/personal-tools/park-store.ts";
 import { failureText } from "../src/accounts/personal-tools/channel-messages.ts";
+import { ExecutorLinkError } from "../src/executor/link-server.ts";
+import { mcpMountServerName } from "../src/executor/mcp-mount.ts";
+import { stableMountKey, stableScopeServerId } from "../src/knowledge/stable-scope-names.ts";
 
 import { writeProvisionsRoot } from "../src/config/provisions.ts";
 
@@ -22,10 +25,10 @@ async function until(check: () => boolean | Promise<boolean>, what = "fixture di
   for (let i = 0; i < 300; i++) { if (await check()) return; await Bun.sleep(5); }
   throw new Error(what);
 }
-type Done = { status: string; resultText: string; waitingStatus?: string };
+type Done = { status: string; resultText: string; waitingStatus?: string; failureCode?: "park_scope_revoked" };
 type Dispatch = Parameters<PersonalExecutorLink["dispatchRun"]>[0];
 
-async function fixture(options: { park?: boolean; rounds: number; knowledge?: boolean; calls?: boolean }) {
+async function fixture(options: { park?: boolean; rounds: number; knowledge?: boolean; mcp?: boolean; stableScopes?: boolean; calls?: boolean }) {
   const flags = { enabled: true, agentEnabled: true };
   const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-park-round-")));
   cleanup.push(() => removeBuiltinFixture(root));
@@ -33,13 +36,17 @@ async function fixture(options: { park?: boolean; rounds: number; knowledge?: bo
   const done = Array.from({ length: options.rounds }, () => Promise.withResolvers<Done>());
   const calls = { dispatch: [] as Dispatch[], resume: 0, release: [] as string[], cancel: [] as string[], cancelParked: [] as string[], classified: [] as string[] };
   const state = { live: true, refuseContinuation: null as string | null, awaiting: 0, cancelParkedError: null as string | null };
-  const knowledge = { prepared: 0, closed: 0 };
+  const knowledge = { prepared: 0, closed: 0, serverIds: [] as Array<string | undefined>, tokens: [] as string[], fail: null as string | null };
+  const mcp = { prepared: 0, closed: 0, tokens: [] as string[], fail: false };
+  // What the Runtime host would enforce on a continuation: every run-scoped name the run froze must come back with the grants.
+  const runtime = { frozen: [] as string[] };
+  const agent = { knowloomKbs: options.knowledge ? ["kb-1"] : [] as string[], mcpServers: options.mcp ? ["srv-1"] : [] as string[] };
   let sentEvents: NonNullable<Dispatch["events"]> | undefined;
   let projected = "completed";
   const link: PersonalExecutorLink = {
     isLive: () => state.live,
     ...(options.park === false ? {} : {
-      parkSupport: () => true,
+      parkSupport: () => true, parkStableScopes: () => options.stableScopes !== false,
       releaseParkedRun: async (ref: string) => { calls.release.push(ref); },
       cancelParkedRun: async (runtimeRunId: string) => { calls.cancelParked.push(runtimeRunId); if (state.cancelParkedError !== null) throw new Error(state.cancelParkedError); },
       classifyParkedFollowup: async (runtimeRunId: string, followup: { id: string }) => { calls.classified.push(runtimeRunId); return { status: "accepted" as const, followupId: followup.id, route: { followup_id: followup.id, kind: "steer" as const, steer_text: "x" } }; },
@@ -47,6 +54,11 @@ async function fixture(options: { park?: boolean; rounds: number; knowledge?: bo
     dispatchRun: async (p) => {
       calls.dispatch.push(p); sentEvents = p.events;
       if (p.continuation !== undefined && state.refuseContinuation !== null) throw new Error(state.refuseContinuation);
+      if (p.continuation !== undefined && runtime.frozen.length > 0) {
+        const returned = [...(p.knowledge == null ? [] : [p.knowledge.serverId]), ...(p.mcp == null ? [] : [mcpMountServerName(p.mcp)])];
+        if (runtime.frozen.some(name => !returned.includes(name))) throw new ExecutorLinkError("executor_park_scope_revoked");
+      }
+      if (p.continuation === undefined) runtime.frozen = [...(p.knowledge == null ? [] : [p.knowledge.serverId]), ...(p.mcp == null ? [] : [mcpMountServerName(p.mcp)])];
       await p.personal?.bind({ runtimeRunId: "rt-1", executionRunId: "tk-1" });
       return { runRef: p.continuation?.runRef ?? `ref-${calls.dispatch.length}`, runtimeRunId: "rt-1", taskId: "tk-1" };
     },
@@ -62,8 +74,22 @@ async function fixture(options: { park?: boolean; rounds: number; knowledge?: bo
     ...(options.calls ? { agentCalls: { callableAgents: () => [] } } : {}),
     execution: {
       paths: resolvePaths(root, {}), executor: { link: () => link, boundaryVerified: () => true },
-      loadAgent: () => ({ agentId: "agent-1", revision: 1, enabled: flags.agentEnabled, kind: "local", workspaceDirectories: [], instructions: "Be brief.", skills: [], modelId: "fixture.model", limits: {}, knowloomKbs: options.knowledge ? ["kb-1"] : [] }) as never,
-      ...(options.knowledge ? { knowledge: async () => { knowledge.prepared++; return { grant: { serverId: "kb-server", url: "http://127.0.0.1:9", token: "t", kbIds: ["kb-1"] }, close: async () => { knowledge.closed++; } }; } } : {}),
+      loadAgent: () => ({ agentId: "agent-1", revision: 1, enabled: flags.agentEnabled, kind: "local", workspaceDirectories: [], instructions: "Be brief.", skills: [], modelId: "fixture.model", limits: {}, knowloomKbs: agent.knowloomKbs, mcpServers: agent.mcpServers }) as never,
+      ...(options.knowledge ? { knowledge: async (input: { serverId?: string }) => {
+        knowledge.prepared++; knowledge.serverIds.push(input.serverId);
+        if (knowledge.fail !== null) throw new Error(knowledge.fail);
+        const token = `tok-${randomUUID()}`; knowledge.tokens.push(token);
+        return { grant: { serverId: input.serverId ?? "kb-server", url: `http://127.0.0.1:${9000 + knowledge.prepared}/mcp`, token, kbIds: ["kb-1"] }, close: async () => { knowledge.closed++; } };
+      } } : {}),
+      ...(options.mcp ? { mcp: {
+        supportsWebAccess: false, list: () => [], tools: async () => ({ ok: false, reason: "failed" }), close: async () => {},
+        prepare: async () => {
+          mcp.prepared++;
+          if (mcp.fail) return null;
+          const token = randomBytes(32).toString("base64url"); mcp.tokens.push(token);
+          return { grant: { url: `http://127.0.0.1:${9100 + mcp.prepared}/mcp`, token, servers: [{ serverId: "srv-1", label: "Server one", readOnly: true }] }, close: async () => { mcp.closed++; } };
+        },
+      } } : {}),
     },
   };
   let service = new PersonalToolsService(serviceOptions as never);
@@ -97,7 +123,7 @@ async function fixture(options: { park?: boolean; rounds: number; knowledge?: bo
   };
   const view = () => service.task(user, id);
   const events = () => service.runEventLog.readPage(id, 0, 1000).events.map(entry => entry.event);
-  return { root, get service() { return service; }, restart, flags, serviceOptions, user, id, done, calls, state, knowledge, claims, status, park, parkRows, view, events, send: (batch: Parameters<NonNullable<typeof sentEvents>>[0]) => sentEvents!(batch) };
+  return { root, get service() { return service; }, restart, flags, serviceOptions, user, id, done, calls, state, knowledge, mcp, runtime, agent, claims, status, park, parkRows, view, events, send: (batch: Parameters<NonNullable<typeof sentEvents>>[0]) => sentEvents!(batch) };
 }
 
 const tokenOf = (f: Awaited<ReturnType<typeof fixture>>): string => {
@@ -227,32 +253,197 @@ test("restart -> cancel: the Runtime run is cancelled by its id, the task ends c
   expect(f.service.hasParkedTask(f.id)).toBe(false);
 });
 
-// (e)
-test("a park that held a knowledge scope: the same-process reply works; after a restart the reply ends the task park_scope_lost and cancels by id", async () => {
-  const same = await fixture({ rounds: 2, knowledge: true });
-  await same.park(1);
-  expect(same.parkRows()[0]).toMatchObject({ scope_held: 1 });
-  await same.service.replyChannelTask(same.user, same.id, "Answer");
-  await until(() => same.calls.dispatch.length === 2);
-  expect(same.knowledge.prepared).toBe(1);
-  same.done[1]!.resolve({ status: "completed", resultText: "FINAL" });
-  await until(async () => (await same.status()) === "completed");
+// (e) C1e-2: a park that holds a knowledge scope and an MCP mount survives a Console restart.
+const rowText = (f: Awaited<ReturnType<typeof fixture>>): string => JSON.stringify(f.parkRows());
+test("a park that held scopes: the same-process reply reuses them (prepared once, names recorded, no URL or bearer in the record)", async () => {
+  const f = await fixture({ rounds: 2, knowledge: true, mcp: true });
+  await f.park(1);
+  const names = [stableScopeServerId(f.id), `mcp-mount-${stableMountKey(f.id)}`];
+  expect(f.parkRows()[0]).toMatchObject({ scope_held: 1 });
+  expect(JSON.parse(f.parkRows()[0]!.scope_names_json as string)).toEqual(names);
+  // Identifiers only: neither bearer, nor any listener URL, is in the durable record.
+  for (const secret of [...f.knowledge.tokens, ...f.mcp.tokens, "127.0.0.1"]) expect(rowText(f)).not.toContain(secret);
+  await f.service.replyChannelTask(f.user, f.id, "Answer");
+  await until(() => f.calls.dispatch.length === 2);
+  expect({ knowledge: f.knowledge.prepared, mcp: f.mcp.prepared }).toEqual({ knowledge: 1, mcp: 1 });
+  expect(f.calls.dispatch[1]!.knowledge!.token).toBe(f.knowledge.tokens[0]!);
+  f.done[1]!.resolve({ status: "completed", resultText: "FINAL" });
+  await until(async () => (await f.status()) === "completed");
+  await until(() => f.knowledge.closed === 1 && f.mcp.closed === 1);
+});
 
+test("a Console restart while scopes are held: the reply re-prepares them under the frozen names with fresh bearers, the task completes, each scope is released once", async () => {
+  const f = await fixture({ rounds: 2, knowledge: true, mcp: true });
+  await f.park(1, "Which KB?", ["A"]);
+  const names = [stableScopeServerId(f.id), `mcp-mount-${stableMountKey(f.id)}`];
+  expect(f.runtime.frozen).toEqual(names);
+  const first = { knowledge: f.calls.dispatch[0]!.knowledge!, mcp: f.calls.dispatch[0]!.mcp! };
+  expect(first.knowledge.serverId).toBe(names[0]!);
+  expect(mcpMountServerName(first.mcp)).toBe(names[1]!);
+  await f.restart();
+  expect((await f.view()).status).toBe("waiting_for_input");
+  const closedBefore = { knowledge: f.knowledge.closed, mcp: f.mcp.closed };
+  const view = await f.service.replyChannelTask(f.user, f.id, "Answer");
+  expect(view.status).toBe("running");
+  await until(() => f.calls.dispatch.length === 2);
+  const second = f.calls.dispatch[1]!;
+  // Same names, new transport, new bearers; the grant is what a first dispatch would carry.
+  expect(second.knowledge!.serverId).toBe(first.knowledge.serverId);
+  expect(mcpMountServerName(second.mcp!)).toBe(mcpMountServerName(first.mcp));
+  expect(second.knowledge!.token).not.toBe(first.knowledge.token);
+  expect(second.mcp!.token).not.toBe(first.mcp.token);
+  expect(second.knowledge!.url).not.toBe(first.knowledge.url);
+  expect(second.knowledge!.kbIds).toEqual(["kb-1"]);
+  expect(second.mcp!.servers.map(server => server.serverId)).toEqual(["srv-1"]);
+  expect(second.continuation).toMatchObject({ runRef: "ref-1" });
+  expect(f.knowledge.serverIds).toEqual([names[0], names[0]]);
+  f.done[1]!.resolve({ status: "completed", resultText: "FINAL" });
+  await until(async () => (await f.status()) === "completed");
+  // The re-prepared leases (and only they) are released when the task ends, once each.
+  await until(() => f.knowledge.closed === closedBefore.knowledge + 1 && f.mcp.closed === closedBefore.mcp + 1);
+  await Bun.sleep(30);
+  expect({ knowledge: f.knowledge.closed - closedBefore.knowledge, mcp: f.mcp.closed - closedBefore.mcp }).toEqual({ knowledge: 1, mcp: 1 });
+  expect(f.calls.cancelParked).toEqual([]);
+  expect(f.parkRows()).toHaveLength(0);
+  expect(rowText(f)).not.toContain(second.knowledge!.token);
+});
+
+test("a re-prepared task parks again: the second park records the same names and survives a second Console restart", async () => {
+  const f = await fixture({ rounds: 3, knowledge: true });
+  await f.park(1);
+  await f.restart();
+  await f.service.replyChannelTask(f.user, f.id, "A1");
+  await until(() => f.calls.dispatch.length === 2);
+  await f.park(2, "Again?");
+  expect(JSON.parse(f.parkRows()[0]!.scope_names_json as string)).toEqual([stableScopeServerId(f.id)]);
+  await f.restart();
+  await f.service.replyChannelTask(f.user, f.id, "A2");
+  await until(() => f.calls.dispatch.length === 3);
+  expect(f.calls.dispatch[2]!.knowledge!.serverId).toBe(stableScopeServerId(f.id));
+  f.done[2]!.resolve({ status: "completed", resultText: "FINAL" });
+  await until(async () => (await f.status()) === "completed");
+});
+
+const revoked = async (f: Awaited<ReturnType<typeof fixture>>, expectDispatches: number) => {
+  const view = await f.service.replyChannelTask(f.user, f.id, "Answer");
+  await until(async () => (await f.status()) === "failed");
+  expect(view.status === "running" || view.status === "failed").toBe(true);
+  expect(f.calls.dispatch).toHaveLength(expectDispatches);
+  // The Runtime run is cancelled by id (nothing else can reach it), the record is gone, the slot is closed.
+  await until(() => f.calls.cancelParked.length + f.calls.cancel.length >= 1);
+  expect(f.events().at(-1)).toEqual({ kind: "terminal", code: "failed", reasonCode: "park_scope_revoked" });
+  expect((await f.service.channelTaskOutcome(f.user, f.id)).reason).toBe("park_scope_revoked");
+  expect(failureText("park_scope_revoked", "abcd1234")).toContain("撤回");
+  expect(f.parkRows()).toHaveLength(0);
+  // The refused continuation's slot stays cleanup_pending until the executor proves closure (the fake link never settles it): the existing shape of a refused continuation.
+  expect(f.claims().map(claim => claim.generation)).toEqual([1, 2]);
+  await expect(f.service.replyChannelTask(f.user, f.id, "again")).rejects.toMatchObject({ code: "CONFLICT" });
+};
+
+test("a knowledge base unbound from the Agent between park and reply: nothing is granted, the host refuses (park_scope_revoked), the run is cancelled, both scopes are released once", async () => {
+  const f = await fixture({ rounds: 2, knowledge: true, mcp: true });
+  await f.park(1);
+  await f.restart();
+  f.agent.knowloomKbs = [];
+  await revoked(f, 2);
+  expect(f.knowledge.prepared).toBe(1);
+  // The MCP mount was re-prepared for the continuation and is released with the task, once.
+  await until(() => f.mcp.closed === 1);
+  expect(f.mcp.prepared).toBe(2);
+});
+
+test("an MCP server removed from the Agent between park and reply: park_scope_revoked, knowledge lease released once", async () => {
+  const f = await fixture({ rounds: 2, knowledge: true, mcp: true });
+  await f.park(1);
+  await f.restart();
+  f.agent.mcpServers = [];
+  await revoked(f, 2);
+  await until(() => f.knowledge.closed === 2 - 1);
+  expect(f.mcp.prepared).toBe(1);
+});
+
+test("the parent cannot re-prepare the knowledge (source or entitlement gone): park_scope_revoked before anything is dispatched; nothing leaks", async () => {
+  const f = await fixture({ rounds: 2, knowledge: true, mcp: true });
+  await f.park(1);
+  await f.restart();
+  const closedBefore = { knowledge: f.knowledge.closed, mcp: f.mcp.closed };
+  f.knowledge.fail = "personal_knowledge_not_entitled";
+  await revoked(f, 1);
+  // The knowledge preparation failed before the MCP mount was built: no lease was created, so none can leak.
+  expect(f.mcp.prepared).toBe(1);
+  expect({ knowledge: f.knowledge.closed - closedBefore.knowledge, mcp: f.mcp.closed - closedBefore.mcp }).toEqual({ knowledge: 0, mcp: 0 });
+});
+
+test("the MCP re-preparation fails after the knowledge scope was prepared: park_scope_revoked and the knowledge lease is released once (the leak case)", async () => {
+  const f = await fixture({ rounds: 2, knowledge: true, mcp: true });
+  await f.park(1);
+  await f.restart();
+  const closedBefore = f.knowledge.closed;
+  f.mcp.fail = true;
+  await revoked(f, 2);
+  expect(f.knowledge.prepared).toBe(2);
+  await until(() => f.knowledge.closed === closedBefore + 1);
+  await Bun.sleep(30);
+  expect(f.knowledge.closed).toBe(closedBefore + 1);
+});
+
+test("an executor that refuses the continuation with the scope-revoked code (a grant could not be restored) ends the task park_scope_revoked, not park_continuation_lost; any other refusal stays park_continuation_lost", async () => {
+  const f = await fixture({ rounds: 2, knowledge: true });
+  await f.park(1);
+  f.runtime.frozen = ["knowloom-scope-" + "0".repeat(36)];
+  await f.service.replyChannelTask(f.user, f.id, "Answer");
+  await until(async () => (await f.status()) === "failed");
+  expect(f.events().at(-1)).toEqual({ kind: "terminal", code: "failed", reasonCode: "park_scope_revoked" });
+  expect(f.calls.cancel.length + f.calls.cancelParked.length).toBeGreaterThanOrEqual(1);
+  await until(() => f.knowledge.closed === 1);
+
+  const g = await fixture({ rounds: 2, knowledge: true });
+  await g.park(1);
+  g.state.refuseContinuation = "executor_run_failed";
+  await g.service.replyChannelTask(g.user, g.id, "Answer");
+  await until(async () => (await g.status()) === "failed");
+  expect(g.events().at(-1)).toEqual({ kind: "terminal", code: "failed", reasonCode: "park_continuation_lost" });
+});
+
+test("a continuation the Runtime fails after it started because a frozen scope no longer matches (changed tool surface, or a pin from before run-scoped pins relaxed) ends park_scope_revoked, not runtime_failed", async () => {
+  const f = await fixture({ rounds: 2, knowledge: true });
+  await f.park(1);
+  await f.restart();
+  await f.service.replyChannelTask(f.user, f.id, "Answer");
+  await until(() => f.calls.dispatch.length === 2);
+  f.done[1]!.resolve({ status: "failed", resultText: "", failureCode: "park_scope_revoked" });
+  await until(async () => (await f.status()) === "failed");
+  expect(f.events().at(-1)).toEqual({ kind: "terminal", code: "failed", reasonCode: "park_scope_revoked" });
+  await until(() => f.knowledge.closed === 1);
+});
+
+test("a park record from before scope names were kept (held scope, no names) still ends park_scope_lost after a restart and cancels by id", async () => {
   const f = await fixture({ rounds: 2, knowledge: true });
   await f.park(1, "Which KB?", ["A"]);
+  const db = new Database(join(f.root, "control/personal-tools.sqlite"));
+  try { db.query("UPDATE personal_task_parks SET scope_names_json=NULL WHERE request_id=?").run(f.id); } finally { db.close(); }
   await f.restart();
   expect((await f.view()).status).toBe("waiting_for_input");
   const view = await f.service.replyChannelTask(f.user, f.id, "Answer");
   expect(view.status).toBe("failed");
   expect(f.calls.dispatch).toHaveLength(1);
   expect(f.calls.cancelParked).toEqual(["rt-1"]);
-  const terminal = f.events().at(-1);
-  expect(terminal).toEqual({ kind: "terminal", code: "failed", reasonCode: "park_scope_lost" });
+  expect(f.events().at(-1)).toEqual({ kind: "terminal", code: "failed", reasonCode: "park_scope_lost" });
   expect(f.parkRows()).toHaveLength(0);
   expect((await f.service.channelTaskOutcome(f.user, f.id)).reason).toBe("park_scope_lost");
   expect(f.claims()).toEqual([{ generation: 1, phase: "closed" }]);
-  // A second reply finds nothing to answer.
   await expect(f.service.replyChannelTask(f.user, f.id, "again")).rejects.toMatchObject({ code: "CONFLICT" });
+});
+
+test("an executor that does not take stable mount names: an MCP park records no names and ends park_scope_lost after a Console restart", async () => {
+  const f = await fixture({ rounds: 2, mcp: true, stableScopes: false });
+  await f.park(1);
+  expect(f.parkRows()[0]).toMatchObject({ scope_held: 1, scope_names_json: null });
+  expect(f.calls.dispatch[0]!.mcp!.mount).toBeUndefined();
+  await f.restart();
+  const view = await f.service.replyChannelTask(f.user, f.id, "Answer");
+  expect(view.status).toBe("failed");
+  expect(f.events().at(-1)).toEqual({ kind: "terminal", code: "failed", reasonCode: "park_scope_lost" });
 });
 
 // (f)

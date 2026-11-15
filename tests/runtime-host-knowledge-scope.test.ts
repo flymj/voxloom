@@ -8,6 +8,7 @@ import { resolvePaths } from "../src/config/paths.ts";
 import { Registry } from "../src/storage/registry.ts";
 import { startup, type RunKnowledgeScopeCoordinator, type RunKnowledgeScopeIdentity } from "../src/knowledge/run-knowledge-scope.ts";
 import { mcpMountServerName, mcpMountToolPrefix, type McpRunGrant } from "../src/executor/mcp-mount.ts";
+import { stableMountKey } from "../src/knowledge/stable-scope-names.ts";
 import { startWebAccessServer } from "../src/web/access-server.ts";
 import { resolveWebAccessConfig } from "../src/web/access-config.ts";
 import { RuntimeHost, type GenericRunInput } from "../src/runtime/runtime-host.ts";
@@ -425,6 +426,59 @@ test("a run MCP mount joins the coordinator selection, is checked as merged, and
   const retired = f.calls.filter(call => call.method === "runtime.coding.upsert_mcp" && call.params.name === name).at(-1)!;
   expect(retired.params.config).toMatchObject({ enabled: false, run_scoped: true });
   expect(JSON.stringify(f.calls.filter(call => call.method === "runtime.coding.upsert_mcp" && call.params.name !== name))).not.toContain("A".repeat(43));
+});
+
+// C1e-2: the Runtime pins a server admitted as run-scoped by its id and tool surface only, so a task re-prepared after a Console restart
+// (same names, new listener URL and bearer) continues; a changed tool surface or a missing server does not.
+function mountServer(tools: string[]): string {
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+    const body = await req.json() as { id?: string; method: string };
+    if (body.id === undefined) return new Response(null, { status: 202 });
+    let result: unknown = {};
+    if (body.method === "initialize") result = { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "mount", version: "1" } };
+    else if (body.method === "tools/list") result = { tools: tools.map(name => ({ name, description: name, inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } })) };
+    return Response.json({ jsonrpc: "2.0", id: body.id, result });
+  } });
+  cleanup.push(() => server.stop(true));
+  return `http://127.0.0.1:${server.port}/mcp`;
+}
+const stableGrant = (url: string, token: string): McpRunGrant => ({ url, token: token.repeat(43), mount: stableMountKey("task-c1e2"), servers: [{ serverId: "shared", label: "Shared", readOnly: true }] });
+
+test("C1e-2: a continuation re-sent with a new URL and bearer but the same mount name and tools is accepted by the Runtime", async () => {
+  const f = await fixture({ standalone: true, scripts: [ask(), answer("Continued")] });
+  const first = stableGrant(mountServer(["read_note"]), "A");
+  const second = stableGrant(mountServer(["read_note"]), "B");
+  expect(mcpMountServerName(second)).toBe(mcpMountServerName(first));
+  expect(second.token).not.toBe(first.token);
+  const input = f.input({ allowQuestionReply: true, externalMcp: first, knowloomKbs: [] });
+  const waiting = await f.host.run(input);
+  expect(waiting.waitingForInput).toBe(true);
+  // A second host call carries only the new grant: the old URL is dead, as after a Console restart.
+  const resumed = await f.host.run({ ...input, correlationId: "reply", message: "The first one", externalMcp: second, requireQuestionContinuation: true });
+  expect(resumed.runtimeRunId).toBe(waiting.runtimeRunId);
+  expect(resumed.status).toBe("completed");
+  const upserts = f.calls.filter(call => call.method === "runtime.coding.upsert_mcp" && call.params.name === mcpMountServerName(first));
+  expect(upserts.map(call => (call.params.config as { url: string }).url)).toEqual([first.url, second.url]);
+});
+
+test("C1e-2: a continuation whose tool surface changed, or that brings no grant for the frozen mount, is refused", async () => {
+  const f = await fixture({ standalone: true, scripts: [ask(), answer("Continued"), answer("Continued")] });
+  const first = stableGrant(mountServer(["read_note"]), "A");
+  const input = f.input({ allowQuestionReply: true, externalMcp: first, knowloomKbs: [] });
+  const waiting = await f.host.run(input);
+  expect(waiting.waitingForInput).toBe(true);
+  const changed = stableGrant(mountServer(["read_note", "delete_note"]), "B");
+  // The Runtime refuses the changed tool surface (mcp_scope_invalid) when it assembles the continued turn: the run FAILS, it never continues on it.
+  const refused = await f.host.run({ ...input, correlationId: "reply", message: "x", externalMcp: changed, requireQuestionContinuation: true });
+  expect(refused.status).toBe("failed");
+  expect(refused.errorText).toBe("Selected MCP scope is invalid or unavailable");
+  // No grant at all: the frozen run-scoped name cannot be restored.
+  const { externalMcp: _grant, ...withoutGrant } = input;
+  await expect(f.host.run({ ...withoutGrant, correlationId: "reply", message: "x", requireQuestionContinuation: true })).rejects.toMatchObject({ code: "park_scope_revoked" });
+  // A different mount key is a different name: the frozen one is missing.
+  const renamed: McpRunGrant = { ...stableGrant(mountServer(["read_note"]), "C"), mount: stableMountKey("another-task") };
+  await expect(f.host.run({ ...input, correlationId: "reply", message: "x", externalMcp: renamed, requireQuestionContinuation: true })).rejects.toMatchObject({ code: "park_scope_revoked" });
+  expect(waiting.runtimeRunId).toBeDefined();
 });
 
 test("VoxLoom host omits native web tools when web access is disabled", async () => {

@@ -20,6 +20,12 @@ export const mcpRunGrantSchema = z.object({
     return match !== null && Number(match[1]) <= 65535;
   }),
   token: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+  /**
+   * Stable mount key (24 hex, derived from the task id by the parent, see stable-scope-names.ts). When present it names the Runtime server
+   * and tool prefix instead of the token, so a parked task re-prepared after a Console restart (new token, same task) keeps the names the
+   * Runtime run froze. Absent: the name derives from the token, as before.
+   */
+  mount: z.string().regex(/^[0-9a-f]{24}$/).optional(),
   servers: z.array(z.object({
     serverId: z.string().regex(MCP_SERVER_ID_PATTERN),
     label: z.string().min(1).max(200),
@@ -40,12 +46,12 @@ export const mcpRunGrantSchema = z.object({
 export type McpRunGrant = z.infer<typeof mcpRunGrantSchema>;
 
 /** Deterministic, secret-free Runtime server name for a grant. */
-export function mcpMountServerName(grant: Pick<McpRunGrant, "token">): string {
-  return `mcp-mount-${createHash("sha256").update(grant.token).digest("hex").slice(0, 24)}`;
+export function mcpMountServerName(grant: Pick<McpRunGrant, "token"> & { mount?: string | undefined }): string {
+  return `mcp-mount-${grant.mount ?? createHash("sha256").update(grant.token).digest("hex").slice(0, 24)}`;
 }
 
 /** Secret-free, stable tool namespace for exactly one captured grant. */
-export function mcpMountToolPrefix(grant: Pick<McpRunGrant, "token">): string {
+export function mcpMountToolPrefix(grant: Pick<McpRunGrant, "token"> & { mount?: string | undefined }): string {
   return `${MCP_MOUNT_TOOL_PREFIX}_${mcpMountServerName(grant).slice("mcp-mount-".length, "mcp-mount-".length + 16)}`;
 }
 
