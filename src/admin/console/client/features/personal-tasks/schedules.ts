@@ -3,7 +3,7 @@ import { statusBadge } from "../../ui/badges.ts";
 import { integer, oneOf, record, text } from "../personal-account/metadata.ts";
 
 export const SCHEDULES_MAX = 20;
-export type ScheduleDeliveryOutcome = "pending" | "delivered" | `fallback:${string}`;
+export type ScheduleDeliveryOutcome = "pending" | "delivered" | "silent" | "suppressed" | "deferred" | `merged:${number}` | `fallback:${string}`;
 export type ScheduleDestination = { kind: "task_page" } | { kind: "conversation"; provider: "dingtalk"; conversationKind: "direct" | "group"; conversationId: string; consentAt: number };
 export interface ScheduleItem {
   id: string; summary: string; ownerAccountId: string; agentId: string; agentName: string | null; message: string; enabled: boolean; revision: number; nextRunAt: string | null; destination: ScheduleDestination; lastDeliveryOutcome: ScheduleDeliveryOutcome;
@@ -14,7 +14,7 @@ const id = (value: unknown): string => { const v = text(value); if (!/^[0-9a-f]{
 
 function deliveryOutcome(value: unknown): ScheduleDeliveryOutcome {
   const v = text(value);
-  if (v !== "pending" && v !== "delivered" && !/^fallback:[a-z0-9_]+(?::[a-z0-9_]+)*$/.test(v)) throw new Error("Invalid schedule");
+  if (v !== "pending" && v !== "delivered" && v !== "silent" && v !== "suppressed" && v !== "deferred" && !/^merged:[0-9]{1,16}$/.test(v) && !/^fallback:[a-z0-9_]+(?::[a-z0-9_]+)*$/.test(v)) throw new Error("Invalid schedule");
   return v as ScheduleDeliveryOutcome;
 }
 function destination(value: unknown): ScheduleDestination {
@@ -79,6 +79,10 @@ export function destinationText(value: ScheduleDestination): string {
 export function deliveryText(outcome: ScheduleDeliveryOutcome): string {
   if (outcome === "delivered") return "已投递";
   if (outcome === "pending") return "等待投递";
+  if (outcome === "silent") return "无需通知，未发送";
+  if (outcome === "suppressed") return "与上次已告知内容相同，未重复发送";
+  if (outcome === "deferred") return "已推迟，稍后发送";
+  if (outcome.startsWith("merged:")) return "已合并到另一条消息发送";
   const [, category, detail] = outcome.split(":");
   const reason = category === "binding_invalid" ? "绑定已失效：" + (reasons[detail ?? ""] ?? "会话绑定不可用")
     : category === "send_rejected" ? "发送被拒绝" + (detail && reasons[detail] ? "：" + reasons[detail] : "")

@@ -8,6 +8,7 @@ import { randomUUID } from "node:crypto";
 import { nextRoutineOccurrence, normalizeRoutineSchedule, summarizeRoutineSchedule, type RoutineSchedule } from "../../automation/schedule.ts";
 import { executionSourceFromBinding, scheduleExecutionSourceSchema, type ScheduleExecutionSource } from "./schedule-source.ts";
 import type { PersonalRequestAgent, PersonalRequestSource } from "./model.ts";
+import { AttentionStore } from "./attention-store.ts";
 
 export const SCHEDULE_LIMIT = 20;
 export const SCHEDULE_MESSAGE_MAX = 8_192;
@@ -32,7 +33,12 @@ export const scheduleDestinationSchema = z.discriminatedUnion("kind", [
 export type ScheduleDestination = z.infer<typeof scheduleDestinationSchema>;
 export type ConversationDestination = Extract<ScheduleDestination, { kind: "conversation" }>;
 /** `silent`: the run ended with nothing worth the person's attention, so nothing was sent (design 2026-11-15, decision 6). */
-export type ScheduleDeliveryOutcome = "pending" | "delivered" | "silent" | `fallback:${string}`;
+export type ScheduleDeliveryOutcome = "pending" | "delivered" | "silent" | "suppressed" | `merged:${number}` | "deferred" | `fallback:${string}`;
+/**
+ * Pacing (attention-policy.ts): `suppressed` repeats what was already told; `merged:<lead scheduledFor>` was delivered inside a combined
+ * message; `deferred` is only ever a READ-time overlay of a pending occurrence that waits for quiet hours or a merge (the column stays
+ * `pending`, so every send fence keeps working) and is never written.
+ */
 /** Public projections disclose only the conversation kind and last four characters, never addressing identities. */
 export const scheduleDestinationViewSchema = z.discriminatedUnion("kind", [z.object({ kind: z.literal("task_page") }).strict(),
   z.object({ kind: z.literal("conversation"), provider: z.literal("dingtalk"), conversationKind: z.enum(["direct", "group"]), deliveryTarget: z.literal("initiator").optional(), conversationId: z.string().regex(/^…[\s\S]{1,8}$/u).max(9), consentAt: z.number().int().nonnegative() }).strict()]);
@@ -119,6 +125,8 @@ function finishedOneShot(db: Database): string {
 export class PersonalScheduleStore {
   readonly #db: Database;
   constructor(db: Database) { this.#db = db; }
+  /** The pacing store on the same database (created on first use). */
+  attention(): AttentionStore { return new AttentionStore(this.#db); }
 
   #row(userId: string, scheduleId: string): Row | null {
     return this.#db.query<Row, [string, string]>("SELECT * FROM personal_schedules WHERE schedule_id=? AND user_id=? AND deleted_at IS NULL").get(scheduleId, userId);
@@ -302,7 +310,7 @@ export class PersonalScheduleStore {
   /** The newest occurrences of a schedule before `scheduledFor` whose result was delivered, newest first. */
   deliveredBefore(scheduleId: string, scheduledFor: number, limit: number): Array<{ scheduledFor: number; requestId: string | null; destination: ScheduleDestination; executionSource: ScheduleExecutionSource | null }> {
     return this.#db.query<{ scheduled_for: number; request_id: string | null; destination_json: string | null; execution_source_json: string | null }, [string, number, number]>(
-      "SELECT scheduled_for,request_id,destination_json,execution_source_json FROM personal_schedule_runs WHERE schedule_id=? AND scheduled_for<? AND delivery_outcome='delivered' AND request_id IS NOT NULL ORDER BY scheduled_for DESC LIMIT ?")
+      "SELECT scheduled_for,request_id,destination_json,execution_source_json FROM personal_schedule_runs WHERE schedule_id=? AND scheduled_for<? AND (delivery_outcome='delivered' OR delivery_outcome LIKE 'merged:%') AND request_id IS NOT NULL ORDER BY scheduled_for DESC LIMIT ?")
       .all(scheduleId, scheduledFor, Math.max(1, Math.min(20, Math.trunc(limit)))).map(row => ({ scheduledFor: row.scheduled_for, requestId: row.request_id,
         destination: row.destination_json === null ? { kind: "task_page" as const } : checkedDestination(JSON.parse(row.destination_json)),
         executionSource: row.execution_source_json === null ? null : scheduleExecutionSourceSchema.parse(JSON.parse(row.execution_source_json)) }));
@@ -319,12 +327,20 @@ export class PersonalScheduleStore {
   finishSend(scheduleId: string, scheduledFor: number, key: string): void {
     this.#db.query("UPDATE personal_schedule_runs SET send_key=NULL WHERE schedule_id=? AND scheduled_for=? AND send_key=?").run(scheduleId, scheduledFor, key);
   }
+  /** A pending occurrence whose result waits in the pacing store (quiet hours, merge window or a combined message). */
+  #waiting(scheduleId: string, scheduledFor: number): boolean {
+    try { return this.#db.query("SELECT 1 FROM attention_items WHERE schedule_id=? AND scheduled_for=? AND state IN ('ready','deferred','claimed')").get(scheduleId, scheduledFor) !== null; }
+    catch { return false; }
+  }
   listRuns(userId: string, scheduleId: string, limit: number): ScheduleRun[] {
     if (this.#row(userId, scheduleId) === null) return [];
     const bounded = Math.min(Math.max(1, Math.trunc(limit)), 50);
     return this.#db.query<{ scheduled_for: number; outcome: ScheduleRunOutcome; reason: string | null; request_id: string | null; created_at: number; delivery_outcome: ScheduleDeliveryOutcome }, [string, number]>(
       "SELECT scheduled_for,outcome,reason,request_id,created_at,delivery_outcome FROM personal_schedule_runs WHERE schedule_id=? ORDER BY scheduled_for DESC LIMIT ?").all(scheduleId, bounded)
-      .map(row => ({ scheduledFor: row.scheduled_for, outcome: row.outcome, reason: row.reason, requestId: row.request_id, createdAt: row.created_at, ...(row.delivery_outcome === "pending" ? {} : { deliveryOutcome: row.delivery_outcome }) }));
+      .map(row => {
+        const outcome = row.delivery_outcome === "pending" && this.#waiting(scheduleId, row.scheduled_for) ? "deferred" as const : row.delivery_outcome;
+        return { scheduledFor: row.scheduled_for, outcome: row.outcome, reason: row.reason, requestId: row.request_id, createdAt: row.created_at, ...(outcome === "pending" ? {} : { deliveryOutcome: outcome }) };
+      });
   }
 }
 

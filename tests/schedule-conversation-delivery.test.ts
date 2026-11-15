@@ -26,7 +26,8 @@ const cleanups: (() => void)[] = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); });
 const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
 
-function fixture(kind: 'direct' | 'group' = 'direct') {
+function fixture(kind: 'direct' | 'group' = 'direct', pacing = false) {
+  const clock = { at: NOW };
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'schedule-conversation-'))); cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   let control = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => control.close());
   let ledger = ChannelTaskLedger.open(root); cleanups.push(() => ledger.close());
@@ -36,9 +37,10 @@ function fixture(kind: 'direct' | 'group' = 'direct') {
   const connection = { connectionId: 'connection', provider: 'dingtalk', clientId: 'app', robotCode: 'fake-robot', enabled: true } as ChannelConnection;
   const installations = new Map([[installation.installationId, installation]]);
   const state = { userEnabled: true, bound: true, tainted: false, status: 'completed', resultText: 'digest result', question: null as string | null, reject: false, gate: null as Promise<void> | null };
-  const traces: unknown[] = [], admissions: { source: PersonalRequestSource; installation?: unknown; scheduleOrigin?: unknown }[] = [];
+  const traces: unknown[] = [], attentionTraces: { userId?: string; requestId?: string; kind: string; detail: unknown }[] = [], admissions: { source: PersonalRequestSource; installation?: unknown; scheduleOrigin?: unknown }[] = [];
   const facts = { isUserEnabled: () => state.userEnabled, installation: (_host: string, id: string) => installations.get(id) ?? null, connection: () => connection, resolveSender: (sender: { subjectId: string }) => state.bound ? { userId: sender.subjectId === 'staff-a' ? A : B } : null,
-    trace: (userId: string, requestId: string, outcome: unknown) => { traces.push({ userId, requestId, outcome }); } };
+    trace: (userId: string, requestId: string, outcome: unknown) => { traces.push({ userId, requestId, outcome }); },
+    ...(pacing ? { attention: true, now: () => clock.at, attentionTrace: (userId: string, requestId: string, kind: string, detail: unknown) => { attentionTraces.push({ userId, requestId, kind, detail }); } } : {}) };
   let conversations = new ScheduleConversationDelivery({ ledger, store, ...facts });
   const submitOrigin = (userId = A, subjectKind: "staff" | "open" = "staff") => {
     const { intakeId } = ledger.submitIntake({ provider: 'dingtalk', hostAccountId: A, connectionId: 'connection', installationId: 'installation', conversationId: installation.conversationId, conversationKind: kind,
@@ -95,7 +97,7 @@ function fixture(kind: 'direct' | 'group' = 'direct') {
   };
   const starts: StreamStart[] = [], updates: StreamUpdate[] = [], plain: unknown[] = [];
   let tick = () => {};
-  const now = Object.assign(() => NOW, { subscribe: (listener: () => void) => { tick = listener; return () => { tick = () => {}; }; } });
+  const now = Object.assign(() => clock.at, { subscribe: (listener: () => void) => { tick = listener; return () => { tick = () => {}; }; } });
   const activePumps: StreamDeliveryPump[] = [];
   const pump = (sendOverride?: StreamSendPort) => {
     const p = new StreamDeliveryPump({ ledger, scheduleFence: scheduleStreamFence(conversations), now,
@@ -108,7 +110,7 @@ function fixture(kind: 'direct' | 'group' = 'direct') {
     activePumps.push(p); p.start(); cleanups.push(() => p.stop()); return p;
   };
   const restart = () => { for (const pump of activePumps.splice(0)) pump.stop(); control.close(); ledger.close(); control = PersonalControlStore.open(root, { isUserEnabled: () => true }); ledger = ChannelTaskLedger.open(root); store = control.schedules(); conversations = new ScheduleConversationDelivery({ ledger, store, ...facts }); c = coordinator(); };
-  return { get store() { return store; }, get ledger() { return ledger; }, get conversations() { return conversations; }, get c() { return c; }, run, create, occur, pump, starts, updates, plain, state, installation, connection, traces, admissions, request, submitOrigin, otherConversation, restart,
+  return { clock, attentionTraces, get store() { return store; }, get ledger() { return ledger; }, get conversations() { return conversations; }, get c() { return c; }, run, create, occur, pump, starts, updates, plain, state, installation, connection, traces, admissions, request, submitOrigin, otherConversation, restart,
     send: async () => { tick(); await flush(); await Bun.sleep(0); }, outcome: (schedule: Awaited<ReturnType<typeof create>>) => store.listRuns(A, schedule.scheduleId, 1)[0] };
 }
 
@@ -513,5 +515,121 @@ describe('typed outcomes: a scheduled run that has nothing to report ends silent
     expect(f.store.recordSilent(s.scheduleId, s.nextRunAt!)).toBe(false);
     f.pump(); await f.send(); await f.send();
     expect(f.starts).toEqual([]); expect(f.outcome(s)?.deliveryOutcome).toBe('fallback:send_rejected:send_uncertain');
+  });
+});
+
+describe('pacing policy: proactive results earn attention', () => {
+  const next = (f: ReturnType<typeof fixture>, id: string) => f.store.get(A, id)!;
+  const kinds = (f: ReturnType<typeof fixture>) => f.attentionTraces.map(t => t.kind);
+
+  test('a recurring notify that repeats what was already told is suppressed, recorded and traced; changed content is delivered', async () => {
+    const f = fixture('direct', true), s = await f.create(); await f.occur(s);
+    f.pump(); await f.send(); await f.send();
+    expect(f.starts).toHaveLength(1); expect(f.outcome(s)?.deliveryOutcome).toBe('delivered');
+    const second = next(f, s.scheduleId); expect(second.nextRunAt).not.toBe(s.nextRunAt);
+    f.clock.at += 900_000; await f.occur(second); await f.send(); await f.send(); await f.send();
+    expect(f.starts).toHaveLength(1);
+    expect(f.store.listRuns(A, s.scheduleId, 1)[0]?.deliveryOutcome).toBe('suppressed');
+    expect(kinds(f)).toEqual(['attention.suppressed']);
+    expect(f.attentionTraces[0]?.detail).toMatchObject({ reason: 'repeat' });
+    // The next one says something new: it goes out.
+    const third = next(f, s.scheduleId); f.state.resultText = '有了新的变化'; f.clock.at += 900_000; await f.occur(third); await f.send(); await f.send(); await f.send();
+    expect(f.starts).toHaveLength(2); expect(f.store.listRuns(A, s.scheduleId, 1)[0]?.deliveryOutcome).toBe('delivered');
+  });
+
+  test('repeat suppression expires with its window', async () => {
+    const f = fixture('direct', true), s = await f.create(); await f.occur(s);
+    f.pump(); await f.send(); await f.send();
+    f.store.attention().setPolicy('schedule', s.scheduleId, A, { repeatSuppression: { enabled: true, windowHours: 1 } }, NOW);
+    f.clock.at += 2 * 3_600_000; await f.occur(next(f, s.scheduleId)); await f.send(); await f.send(); await f.send();
+    expect(f.starts).toHaveLength(2);
+  });
+
+  test('two results for the same destination inside the merge window become one combined message', async () => {
+    const f = fixture('direct', true), one = await f.create(), two = await f.create();
+    await f.occur(one); f.state.status = 'running'; await f.occur(two);
+    f.pump(); await f.send(); await f.send();
+    expect(f.starts).toEqual([]);                       // the first waits for the other, which is still running
+    expect(f.store.listRuns(A, one.scheduleId, 1)[0]?.deliveryOutcome).toBe('deferred');
+    f.state.status = 'completed'; await f.c.tick(); f.clock.at += 5_000; await f.send(); await f.send(); await f.send(); f.clock.at += 5_000; await f.send(); await f.send(); await f.send();
+    expect(f.starts).toHaveLength(1);
+    const text = [f.starts[0]?.content ?? '', ...f.updates.map(u => u.content ?? '')].join('\n');
+    expect(text).toContain('合并 2 条检查结果'); expect(text.match(/digest result/g)?.length).toBeGreaterThanOrEqual(2);
+    const outcomes = [one, two].map(s => f.store.listRuns(A, s.scheduleId, 1)[0]!.deliveryOutcome);
+    expect(outcomes.filter(o => o === 'delivered')).toHaveLength(1);
+    expect(outcomes.filter(o => typeof o === 'string' && o.startsWith('merged:'))).toHaveLength(1);
+    expect(kinds(f)).toContain('attention.merged');
+  });
+
+  test('results that are both ready are combined at once, one message, the other occurrence recorded as merged', async () => {
+    const f = fixture('direct', true), one = await f.create(), two = await f.create();
+    await f.occur(one); await f.occur(two);
+    f.pump();
+    for (let i = 0; i < 4; i++) { f.clock.at += 5_000; await f.send(); await f.send(); await f.send(); }   // ids are random: whichever leads, a few rechecks suffice
+    expect(f.starts).toHaveLength(1); expect(f.starts[0]?.content).toContain('合并 2 条检查结果');
+    expect([one, two].map(s => f.store.listRuns(A, s.scheduleId, 1)[0]!.deliveryOutcome).sort()[0]).toBe('delivered');
+    f.restart(); f.pump(); await f.send(); await f.send();
+    expect(f.starts).toHaveLength(1);
+  });
+
+  test('a merge never outlives its window: a sibling that never finishes does not hold the result forever', async () => {
+    const f = fixture('direct', true), one = await f.create(), two = await f.create();
+    await f.occur(one); f.state.status = 'running'; await f.occur(two);
+    f.pump(); await f.send(); await f.send();
+    expect(f.starts).toEqual([]);
+    f.clock.at += 11 * 60_000; await f.send(); await f.send(); await f.send();
+    expect(f.starts).toHaveLength(1); expect(f.store.listRuns(A, one.scheduleId, 1)[0]?.deliveryOutcome).toBe('delivered');
+  });
+
+  test('a notify during quiet hours is deferred to the window end, survives a restart, and is then delivered', async () => {
+    const f = fixture('direct', true), s = await f.create();
+    // 08:00 in Asia/Shanghai is NOW; the window ends at 09:00 local.
+    f.store.attention().setPolicy('schedule', s.scheduleId, A, { quietHours: { start: '07:00', end: '09:00' } }, NOW);
+    await f.occur(s); f.pump(); await f.send(); await f.send();
+    expect(f.starts).toEqual([]); expect(f.store.listRuns(A, s.scheduleId, 1)[0]?.deliveryOutcome).toBe('deferred');
+    const item = f.store.attention().get(s.scheduleId, s.nextRunAt!)!; expect(item.state).toBe('deferred'); expect(item.until).toBe(NOW + 3_600_000);
+    expect(f.attentionTraces).toMatchObject([{ kind: 'attention.deferred', detail: { reason: 'quiet_hours', until: NOW + 3_600_000 } }]);
+    f.restart(); f.pump(); f.clock.at += 30 * 60_000; await f.send(); await f.send();
+    expect(f.starts).toEqual([]); expect(f.attentionTraces).toHaveLength(1);
+    f.clock.at = NOW + 3_600_000 + 1_000; await f.send(); await f.send(); await f.send();
+    expect(f.starts).toHaveLength(1); expect(f.store.listRuns(A, s.scheduleId, 1)[0]?.deliveryOutcome).toBe('delivered');
+  });
+
+  test('failed, uncertain and needs_decision outcomes go out at once, inside quiet hours and ahead of a told digest', async () => {
+    for (const status of ['failed', 'unknown', 'waiting_for_input'] as const) {
+      const f = fixture('direct', true), s = await f.create();
+      f.store.attention().setPolicy('schedule', s.scheduleId, A, { quietHours: { start: '07:00', end: '09:00' } }, NOW);
+      f.state.status = status; f.state.question = status === 'waiting_for_input' ? '要继续吗？' : null; await f.occur(s);
+      f.pump(); await f.send(); await f.send();
+      expect(f.starts.length).toBeGreaterThanOrEqual(1);
+      expect(f.store.attention().get(s.scheduleId, s.nextRunAt!)).toBeNull();
+      expect(f.attentionTraces).toEqual([]);
+    }
+  });
+
+  test('a one-shot the person asked for is not paced', async () => {
+    const f = fixture('direct', true);
+    const receipt = await f.run('schedule_create', { message: 'remind me', schedule: { kind: 'once', at: new Date(NOW + 900_000).toISOString() }, destination: 'conversation' });
+    const s = f.store.get(A, receipt.schedule_id as string)!;
+    f.store.attention().setPolicy('agent', `${A}:agent`, A, { quietHours: { start: '07:00', end: '09:00' } }, NOW);
+    await f.occur(s); f.pump(); await f.send(); await f.send();
+    expect(f.starts).toHaveLength(1); expect(f.attentionTraces).toEqual([]);
+  });
+
+  test('the Agent setting applies to its schedules and a schedule override wins over it', async () => {
+    const f = fixture('direct', true), s = await f.create(), attention = f.store.attention();
+    attention.setPolicy('agent', `${A}:agent`, A, { quietHours: { start: '07:00', end: '09:00' } }, NOW);
+    expect(attention.policyFor(A, 'agent', s.scheduleId).quietHours).toEqual({ start: '07:00', end: '09:00' });
+    attention.setPolicy('schedule', s.scheduleId, A, { quietHours: null }, NOW);
+    expect(attention.policyFor(A, 'agent', s.scheduleId).quietHours).toBeNull();
+    await f.occur(s); f.pump(); await f.send(); await f.send();
+    expect(f.starts).toHaveLength(1);
+  });
+
+  test('with pacing off (no attention port) every result goes out as before', async () => {
+    const f = fixture('direct', false), s = await f.create(); await f.occur(s);
+    f.store.attention().setPolicy('schedule', s.scheduleId, A, { quietHours: { start: '07:00', end: '09:00' } }, NOW);
+    f.pump(); await f.send(); await f.send();
+    expect(f.starts).toHaveLength(1);
   });
 });

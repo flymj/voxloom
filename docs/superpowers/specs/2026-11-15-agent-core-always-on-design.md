@@ -201,6 +201,21 @@ Slices, in order:
 Rules kept: no automatic re-execution after an unknown outcome; a resume may wait again, so the park record tracks the
 wait revision.
 
+### Pacing policy
+
+Proactive work earns attention rather than claiming it (`attention-policy.ts`, `attention-store.ts`; pure `decide`, durable state in additive
+control-database tables, no schema version move). It applies to a `notify` of a RECURRING schedule delivered to a conversation, at the stream
+pump's schedule hold. Defaults: quiet hours off; repeat suppression on, 24 h (same text digest as the last CONFIRMED delivery for the same
+schedule and destination); merge window on, 10 min (results for the same destination that are ready together, or while a sibling is still
+running, go out as one host-written message headed `合并 N 条检查结果`, never model-summarised). Quiet hours (local `HH:MM`–`HH:MM` in the
+schedule's timezone, start inclusive, end exclusive) hold a `notify` until the window ends. Settings layer default, then per Agent, then per
+schedule. Deferral and merge are durable: the occurrence stays pending, its stream record and run log persist, the hold state lives in
+`attention_items`, and a restart asks again; occurrences record `suppressed` or `merged:<lead scheduledFor>` (a waiting one reads as `deferred`).
+A merged result becomes final only when the lead's send is confirmed; if it fails, members return to waiting. Exempt, never paced: `needs_decision`,
+`failed`, `uncertain` (including the loop block notice), anything a person asked for (a one-shot schedule, `run_in_background`, every ordinary
+task), and task-page destinations. Continuous-task cycles are quiet in place already and have no other notify, so they are untouched; the twin
+keeps its own behaviour. Each decision writes `attention.deferred`, `attention.suppressed` or `attention.merged` to the request trace.
+
 ### Later
 
 - One delivery port shared by twin, channel, card and API adapters, with the `uncertain` state on the two main
@@ -208,7 +223,9 @@ wait revision.
 - Evidence for extracted memory facts: a quoted span that the host verifies is in the user's message.
 - A minimal structure for the continuous-task checkpoint, aligned with the Runtime's existing summary slots.
 - Prompt-cache measurement before any change to how instruction blocks are submitted.
-- Pacing policy (quiet hours, digests) once `silent` exists.
+- Digests or daily summaries of what pacing suppressed or merged (the first slice only suppresses, merges and defers; nothing summarises).
+- Per-Agent pacing setting on the Agent definition itself (a registry column, revision snapshot, config CLI and control-tool field); today it lives in `attention_policies`.
+- Pacing for the twin's own notices (they keep their trigger-message uniqueness) and for a continuous task's block notice if it ever becomes non-urgent.
 
 ## 6. Out of scope
 

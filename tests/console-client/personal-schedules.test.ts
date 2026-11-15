@@ -175,6 +175,11 @@ for (const [outcome, label] of [
   expect(detail).toContain(label); expect(detail).toContain("不重试"); expect(detail).not.toContain("http_400");
   h.dispose();
 });
+for (const [outcome, label] of [["silent", "无需通知"], ["suppressed", "未重复发送"], ["deferred", "已推迟"], ["merged:1792368900000", "已合并"]] as const) test(`pacing outcome ${outcome} is a readable delivery state, not a fallback`, async () => {
+  const h = await open({ schedules: [schedule({ lastDeliveryOutcome: outcome })], runs: [{ scheduledFor: "2026-10-07T09:00:00+08:00", outcome: "created", reason: null, requestId: other, deliveryOutcome: outcome }] });
+  expect(rowsOf(h)[0].textContent).toContain(label); expect(rowsOf(h)[0].textContent).not.toContain("已回退任务页");
+  h.dispose();
+});
 test("unredacted conversation ids are rejected before rendering", async () => {
   const h = await open({ schedules: [schedule({ destination: { kind: "conversation", provider: "dingtalk", conversationKind: "direct", conversationId: "private-conversation-id", consentAt: 1791331200000 } })] });
   expect(h.page.node.textContent).toContain("定时任务暂时无法读取");
