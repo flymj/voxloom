@@ -197,7 +197,7 @@ import { createTenantToolClient } from "../control/tenant-client.ts";
 import { listTenantModels } from "../mcp/inbound/models.ts";
 import { McpToolError, parseAgentRef, toolError, type McpPrincipal, type ToolOutcome } from "../control/catalog.ts";
 import { MCP_INBOUND_PATH, MCP_MAX_REQUEST_BYTES, TENANT_AGENT_TOOLS } from "../control/catalog.ts";
-import type { SelfUpdateAgent } from "../accounts/personal-tools/self-config.ts";
+import type { SelfRestoreAgent, SelfUpdateAgent } from "../accounts/personal-tools/self-config.ts";
 import { SELF_CONFIG_KEYS } from "../accounts/personal-tools/self-protocol.ts";
 import type { InvokeAgentSkills } from "../accounts/personal-tools/self-skills.ts";
 import { ASSISTANT_FIELDS, confirmationKeys, mcpServerChangeItems } from "./agent-change.ts";
@@ -281,6 +281,10 @@ function workerAgentCall(workers: AccountWorkerPool, method: "PATCH" | "POST", s
 }
 function workerAgentUpdater(workers: AccountWorkerPool): SelfUpdateAgent {
   const call = workerAgentCall(workers, "POST", "/self-apply");
+  return (ownerAccountId, agentId, body) => call(ownerAccountId, agentId, body);
+}
+function workerAgentRestorer(workers: AccountWorkerPool): SelfRestoreAgent {
+  const call = workerAgentCall(workers, "POST", "/restore");
   return (ownerAccountId, agentId, body) => call(ownerAccountId, agentId, body);
 }
 function workerAgentSkills(workers: AccountWorkerPool): InvokeAgentSkills {
@@ -1250,7 +1254,7 @@ export async function startAdminConsole(options: {
         }),
         machines: userId => machines.forUser(userId),
         ownerDisplayName: accountId => registry.accounts().getUser(accountId)?.displayName ?? null,
-        ...(accountContext.workers === null ? {} : { updateAgent: workerAgentUpdater(accountContext.workers), invokeAgentSkills: workerAgentSkills(accountContext.workers) }),
+        ...(accountContext.workers === null ? {} : { updateAgent: workerAgentUpdater(accountContext.workers), restoreAgent: workerAgentRestorer(accountContext.workers), invokeAgentSkills: workerAgentSkills(accountContext.workers) }),
         // DWS accounts: the runtime shares the service's own store. An unconfigured/mismatched binary only shows as "not ready".
         dws: { create: (store) => createDwsProviderRuntime({ platformRoot: personalRoot, store }) },
         execution: { paths: options.paths,

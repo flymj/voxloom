@@ -123,14 +123,16 @@ import { PersonalTraceStore, type TracePage } from "../../trace/trace-store.ts";
 import { MachineExecutionError, type MachineExecutionPort } from "../machine-protocol.ts";
 import { chatOperationName, describeSelf, selfContextSection, selfOperationStatuses, type SelfContextInput } from "./self-context.ts";
 import { adminRefusal, type AdminRefusal } from "./admin-protocol.ts";
-import { createAdminPort } from "./admin-port.ts";
-import { chatControlTools, chatOperatorTools, TENANT_AGENT_TOOLS, type ControlPrincipal } from "../../control/catalog.ts";
+import { createAdminPort, proposalOf } from "./admin-port.ts";
+import { CHAT_UPDATE_AGENT_REFUSAL, CHAT_UPDATE_TO_AGENT_FIELD } from "./admin-protocol.ts";
+import { chatControlTools, chatOperatorTools, McpToolError, parseAgentRef, TENANT_AGENT_TOOLS, type ControlPrincipal } from "../../control/catalog.ts";
+import { changeTool, CHANGE_UPDATE_AGENT_KEYS } from "../../control/change-tools.ts";
 import { executeControlTool, type ControlContext } from "../../control/execute.ts";
 import type { TenantToolClient } from "../../control/tenant-client.ts";
 import { SelfExecutionError, type SelfExecutionPort, type SkillsExecutionPort } from "./self-protocol.ts";
-import { updateAgentConfig, type SelfUpdateAgent } from "./self-config.ts";
+import { classifiedItems, updateAgentConfig, type SelfRestoreAgent, type SelfUpdateAgent } from "./self-config.ts";
 import { annotateMcpApprovalItems, runMcpOperation } from "./self-mcp.ts";
-import { SelfApprovalError, SelfApprovals, type FrozenSelfChange } from "./self-approvals.ts";
+import { APP_CHANGE_REQUEST, SelfApprovalError, SelfApprovals, type ChangeView, type FrozenSelfChange, type SelfApprovalState } from "./self-approvals.ts";
 import { runScheduleOperation } from "./self-schedule.ts";
 import type { PersonalScheduleStore } from "./schedule-store.ts";
 import { twinContextArgsSchema } from "./self-protocol.ts";
@@ -469,6 +471,12 @@ export interface ChannelPublisherPort {
 }
 
 /** The control plane as seen from a chat: built by the console after this service exists (see {@link PersonalToolsService.setAdmin}). */
+/** The outcome of an app-origin Change call. `refused` carries the tool's own code and message. */
+export type ChangeSubmitResult =
+  | { kind: "applied"; result: Record<string, unknown>; change: ChangeView }
+  | { kind: "pending"; change: ChangeView }
+  | { kind: "refused"; code: string; message: string };
+
 export interface AdminWiring {
   context: (principal: ControlPrincipal) => ControlContext | null;
   tenant: TenantToolClient | null;
@@ -514,6 +522,8 @@ export interface PersonalToolsServiceOptions {
   ownerDisplayName?: (ownerAccountId: string) => string | null;
   /** Host-only write of one Agent in its owner's account worker (agent_self.update_config). Absent: the operation is unavailable. */
   updateAgent?: SelfUpdateAgent;
+  /** Host-only restore of an old Agent revision in its owner's account worker (undo of an applied Change). Absent: undo is unavailable. */
+  restoreAgent?: SelfRestoreAgent;
   /** Host-only forward of the Runtime's host_skills.* tools to the Agent owner's account worker. Absent: unavailable. */
   invokeAgentSkills?: InvokeAgentSkills;
   /**
@@ -796,6 +806,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #machines: PersonalToolsServiceOptions["machines"];
   readonly #ownerDisplayName: PersonalToolsServiceOptions["ownerDisplayName"];
   readonly #updateAgent: PersonalToolsServiceOptions["updateAgent"];
+  readonly #restoreAgent: PersonalToolsServiceOptions["restoreAgent"];
   readonly #invokeAgentSkills: PersonalToolsServiceOptions["invokeAgentSkills"];
   /** Owner approvals of capability-widening self changes (config / skills). In memory, like a held DWS approval. */
   readonly #selfApprovals = new SelfApprovals();
@@ -873,6 +884,7 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#machines = options.machines;
     this.#ownerDisplayName = options.ownerDisplayName;
     this.#updateAgent = options.updateAgent;
+    this.#restoreAgent = options.restoreAgent;
     this.#invokeAgentSkills = options.invokeAgentSkills;
     this.#mcpEntries = McpEntryStore.open(options.platformRoot);
     // Anonymous guests are bounded by the entry session table, not registered accounts.
@@ -5069,7 +5081,7 @@ export class PersonalToolsService implements PersonalHttpService {
     if (change.items.some(item => item.field === "mcpServers")) {
       try { labels = new Map(this.#execution?.mcp?.list(request.agent.ownerAccountId).map(server => [server.serverId, server.label]) ?? []); } catch { /* ids are shown as is */ }
     }
-    const approval = this.#selfApprovals.create({ userId: this.#requesterUserId(tracked), requestId: tracked.requestId, ownerAccountId, agentId,
+    const approval = this.#selfApprovals.create({ userId: this.#requesterUserId(tracked), requestId: tracked.requestId, ownerAccountId, agentId, origin: "model", tool: operation,
       change: { ...change, items: annotateMcpApprovalItems(change.items, id => labels.get(id)) } });
     const fields = [...new Set(change.items.filter(item => item.tier === "confirm").map(item => item.field))].slice(0, 16);
     this.#note(tracked, "task.self_approval", "Agent 提议的变更会扩大它的能力，等待你在任务页确认", { operation, outcome: "awaiting_approval", approval: approval.approvalId, fields, expires_at: approval.expiresAt }, "warn");
@@ -5096,8 +5108,23 @@ export class PersonalToolsService implements PersonalHttpService {
       this.#note(ids, "approval.rejected", "你拒绝了 Agent 提议的变更，未做任何修改", { approval: approvalId }, "warn");
       return guarded(() => this.#view(userId, taskId));
     }
-    let outcome: "applied" | "stale" | "failed" = "failed";
-    let revision: number | undefined;
+    const done = await this.#runApproved(userId, apply);
+    const { outcome, revision } = done;
+    this.#selfApprovals.finish(apply.approvalId, outcome, { ...(revision === undefined ? {} : { revision }), ...(done.failureCode === undefined ? {} : { failureCode: done.failureCode }) });
+    if (apply.control !== undefined) {
+      this.#note(ids, "task.self_management", outcome === "applied" ? "你批准了 Agent 提议的操作，已执行" : `Agent 提议的操作未执行：${outcome}`,
+        { operation: "approval", tool: apply.control.tool, outcome }, outcome === "applied" ? "info" : "warn");
+      return guarded(() => this.#view(userId, taskId));
+    }
+    const tracked = this.#tracked.get(taskId);
+    if (revision !== undefined && tracked && (tracked.latestRevision === null || revision > tracked.latestRevision)) tracked.latestRevision = revision;
+    this.#note(ids, "task.self_management", outcome === "applied" ? "你批准了 Agent 提议的变更，已写入，对之后的运行生效" : `Agent 提议的变更未写入：${outcome}`,
+      { operation: "approval", outcome, ...(revision === undefined ? {} : { agent_revision: revision }) }, outcome === "applied" ? "info" : "warn");
+    return guarded(() => this.#view(userId, taskId));
+  }
+
+  /** Performs what an owner approved: re-runs a frozen control call as the owner, or writes the frozen Agent patch with its confirm keys. Never throws. */
+  async #runApproved(userId: string, apply: NonNullable<ReturnType<SelfApprovals["decide"]>>): Promise<{ outcome: "applied" | "stale" | "failed"; revision?: number; failureCode?: string }> {
     if (apply.control !== undefined) {
       // Re-run the frozen call as the owner with the host-only confirmation flag. Only root tools are confirmable today
       // (publish_agent, add_mcp_server); tenant-executed tools have no confirmable path, so they fail closed.
@@ -5108,27 +5135,19 @@ export class PersonalToolsService implements PersonalHttpService {
         if (base === null || TENANT_AGENT_TOOLS.has(apply.control.tool)) throw new Error("admin_unavailable");
         const result = await executeControlTool(apply.control.tool, apply.control.args, { ...base, ownerConfirmed: true });
         const code = result.isError && typeof result.payload === "object" && result.payload !== null ? (result.payload as { code?: unknown }).code : undefined;
-        outcome = !result.isError ? "applied" : code === "revision_conflict" ? "stale" : "failed";
-      } catch { outcome = "failed"; }
-      this.#selfApprovals.finish(apply.approvalId, outcome);
-      this.#note(ids, "task.self_management", outcome === "applied" ? "你批准了 Agent 提议的操作，已执行" : `Agent 提议的操作未执行：${outcome}`,
-        { operation: "approval", tool: apply.control.tool, outcome }, outcome === "applied" ? "info" : "warn");
-      return guarded(() => this.#view(userId, taskId));
+        if (!result.isError) return { outcome: "applied" };
+        return code === "revision_conflict" ? { outcome: "stale" } : { outcome: "failed", ...(typeof code === "string" ? { failureCode: code } : {}) };
+      } catch { return { outcome: "failed" }; }
     }
     try {
       if (this.#updateAgent === undefined) throw new Error("self_unavailable");
       const response = await this.#updateAgent(apply.ownerAccountId, apply.agentId,
         { expectedRevision: apply.expectedRevision, patch: apply.patch, acknowledged: apply.confirmKeys, actor: userId, dryRun: false });
       const body = typeof response.body === "object" && response.body !== null ? response.body as Record<string, unknown> : {};
-      if (response.status === 200 && Number.isSafeInteger(body.revision) && (body.revision as number) >= 1) { outcome = "applied"; revision = body.revision as number; }
-      else if (response.status === 409 && body.code === "revision_conflict") outcome = "stale";
-    } catch { outcome = "failed"; }
-    this.#selfApprovals.finish(apply.approvalId, outcome);
-    const tracked = this.#tracked.get(taskId);
-    if (revision !== undefined && tracked && (tracked.latestRevision === null || revision > tracked.latestRevision)) tracked.latestRevision = revision;
-    this.#note(ids, "task.self_management", outcome === "applied" ? "你批准了 Agent 提议的变更，已写入，对之后的运行生效" : `Agent 提议的变更未写入：${outcome}`,
-      { operation: "approval", outcome, ...(revision === undefined ? {} : { agent_revision: revision }) }, outcome === "applied" ? "info" : "warn");
-    return guarded(() => this.#view(userId, taskId));
+      if (response.status === 200 && Number.isSafeInteger(body.revision) && (body.revision as number) >= 1) return { outcome: "applied", revision: body.revision as number };
+      if (response.status === 409 && body.code === "revision_conflict") return { outcome: "stale" };
+      return { outcome: "failed", ...(typeof body.code === "string" ? { failureCode: body.code } : {}) };
+    } catch { return { outcome: "failed" }; }
   }
 
   /** The owner's declared MCP servers for one published entry; never a fabricated group or installation. */
@@ -5530,6 +5549,164 @@ export class PersonalToolsService implements PersonalHttpService {
       this.#waiters!.wake(taskId);
       return this.#view(userId, taskId);
     });
+  }
+
+  // ---- Changes: the host-held, frozen record of one configuration write (Agent API `/changes`) ----
+
+  /**
+   * An app's own configuration write (its buttons), through the same catalog executor the MCP door uses. Applied: recorded as a
+   * Change so it can be listed and (for an Agent definition) undone. Needing the owner: a pending Change with no run attached.
+   * Never throws for a tool outcome; a refusal carries the tool's own code and message.
+   */
+  async submitChange(caller: ControlPrincipal, tool: string, args: Record<string, unknown>): Promise<ChangeSubmitResult> {
+    const refuse = (code: string, message: string): ChangeSubmitResult => ({ kind: "refused", code, message });
+    const spec = changeTool(tool);
+    if (spec === null) return refuse("invalid_arguments", "This tool is not available as a change.");
+    if (caller.preset !== "management" || caller.anonymous === true || caller.guest === true || caller.userId === "") return refuse("scope_required", "This operation requires a management-preset credential.");
+    if (spec.scope === "operator" && !this.#isOperatorAccount(caller.userId)) return refuse("scope_required", "This tool is for operator accounts.");
+    const wiring = this.#admin;
+    if (wiring === null) return refuse("unavailable", "Account management is unavailable.");
+    const userId = caller.userId;
+    const principal: ControlPrincipal = { userId, displayName: caller.displayName, preset: "management", ...(this.#isOperatorAccount(userId) ? { operator: true as const } : {}) };
+    const run = async (name: string, toolArgs: Record<string, unknown>) => {
+      if (TENANT_AGENT_TOOLS.has(name)) return wiring.tenant === null ? null : await wiring.tenant.invoke(principal, name, toolArgs);
+      const base = wiring.context(principal);
+      return base === null ? null : await executeControlTool(name, toolArgs, base);
+    };
+    const codeOf = (outcome: { isError: boolean; payload: unknown }): string | undefined =>
+      outcome.isError && typeof outcome.payload === "object" && outcome.payload !== null && typeof (outcome.payload as { code?: unknown }).code === "string" ? (outcome.payload as { code: string }).code : undefined;
+    const messageOf = (outcome: { payload: unknown }): string =>
+      typeof outcome.payload === "object" && outcome.payload !== null && typeof (outcome.payload as { message?: unknown }).message === "string" ? (outcome.payload as { message: string }).message : "The operation could not be completed.";
+    const pendingAgent = (items: ReturnType<typeof classifiedItems>, ref: { agentId: string }): ChangeSubmitResult | null => {
+      if (items === null || !items.some(item => item.tier === "confirm") || !Number.isSafeInteger(args.expectedRevision)) return null;
+      const patch: Record<string, unknown> = {};
+      for (const [key, field] of Object.entries(CHAT_UPDATE_TO_AGENT_FIELD)) if (Object.hasOwn(args, key)) patch[field] = args[key];
+      const view = this.#selfApprovals.create({ userId, requestId: APP_CHANGE_REQUEST, ownerAccountId: userId, agentId: ref.agentId, origin: "app", tool,
+        change: { kind: "agent_config", expectedRevision: args.expectedRevision as number, patch, items } });
+      return { kind: "pending", change: this.#changeOf(userId, view.approvalId)! };
+    };
+    try {
+      if (tool === "update_agent") {
+        const refused = Object.keys(args).find(key => !CHANGE_UPDATE_AGENT_KEYS.has(key));
+        if (refused !== undefined) return refuse("invalid_arguments", refused === "dryRun" ? "dryRun is not supported for a change." : CHAT_UPDATE_AGENT_REFUSAL);
+        const ref = parseAgentRef(args.ref);
+        let items: ReturnType<typeof classifiedItems> = null;
+        if (ref !== null && args.enabled === undefined) {
+          // The preview carries the classified before/after the Change shows, and tells a confirm-tier patch before anything is written.
+          const preview = await run(tool, { ...args, dryRun: true });
+          if (preview === null) return refuse("unavailable", "Account management is unavailable.");
+          if (preview.isError) return refuse(codeOf(preview) ?? "internal_error", messageOf(preview));
+          items = classifiedItems(typeof preview.payload === "object" && preview.payload !== null ? (preview.payload as { items?: unknown }).items : undefined);
+          const pending = pendingAgent(items, ref);
+          if (pending !== null) return pending;
+        }
+        const outcome = await run(tool, args);
+        if (outcome === null) return refuse("unavailable", "Account management is unavailable.");
+        if (outcome.isError) {
+          const details = typeof outcome.payload === "object" && outcome.payload !== null ? (outcome.payload as { details?: { items?: unknown } }).details : undefined;
+          const pending = codeOf(outcome) === "confirmation_required" && ref !== null ? pendingAgent(classifiedItems(details?.items), ref) : null;
+          return pending ?? refuse(codeOf(outcome) ?? "internal_error", messageOf(outcome));
+        }
+        const result = typeof outcome.payload === "object" && outcome.payload !== null ? outcome.payload as Record<string, unknown> : {};
+        const revision = result.revision;
+        const undo = ref !== null && args.enabled === undefined && Number.isSafeInteger(args.expectedRevision) && Number.isSafeInteger(revision) && (revision as number) > (args.expectedRevision as number)
+          ? { ownerAccountId: userId, agentId: ref.agentId, before: args.expectedRevision as number, after: revision as number } : undefined;
+        const change = this.#selfApprovals.recordApplied({ userId, kind: "agent_config", tool, summary: "修改 Agent 配置", ownerAccountId: userId, agentId: ref?.agentId ?? "",
+          ...(items === null ? {} : { items }), ...(undo === undefined ? {} : { undo }) });
+        return { kind: "applied", result, change };
+      }
+      const outcome = await run(tool, args);
+      if (outcome === null) return refuse("unavailable", "Account management is unavailable.");
+      const code = codeOf(outcome);
+      if (code === "confirmation_required") {
+        const details = typeof outcome.payload === "object" && outcome.payload !== null ? (outcome.payload as { details?: { proposal?: unknown } }).details : undefined;
+        const proposal = proposalOf(details?.proposal, tool);
+        if (proposal === null) return refuse("confirmation_required", messageOf(outcome));
+        const view = this.#selfApprovals.create({ userId, requestId: APP_CHANGE_REQUEST, ownerAccountId: userId, agentId: proposal.agentId ?? "", origin: "app", tool,
+          change: { kind: "control_tool", control: proposal, expectedRevision: Number.isSafeInteger(args.expectedRevision) ? args.expectedRevision as number : 0, patch: {}, items: [] } });
+        return { kind: "pending", change: this.#changeOf(userId, view.approvalId)! };
+      }
+      if (outcome.isError) return refuse(code ?? "internal_error", messageOf(outcome));
+      const result = typeof outcome.payload === "object" && outcome.payload !== null && !Array.isArray(outcome.payload) ? outcome.payload as Record<string, unknown> : { result: outcome.payload };
+      const agent = parseAgentRef(args.ref);
+      const change = this.#selfApprovals.recordApplied({ userId, kind: "control_tool", tool, summary: `执行 ${tool}`, ownerAccountId: userId, agentId: agent?.agentId ?? "" });
+      return { kind: "applied", result, change };
+    } catch { return refuse("internal_error", "The operation could not be completed."); }
+  }
+
+  /** The owner's current view of a Change; an undoable one is re-checked against the Agent's live revision (a moved target is stale for good). */
+  #changeOf(userId: string, changeId: string): ChangeView | null {
+    const view = this.#selfApprovals.change(userId, changeId);
+    return view === null ? null : this.#refreshUndo(userId, view);
+  }
+  #refreshUndo(userId: string, view: ChangeView): ChangeView {
+    if (!view.undoable) return view;
+    const found = this.#selfApprovals.undoOf(userId, view.changeId);
+    let current: number | null = null;
+    try {
+      const context = found === null ? null : this.#admin?.context({ userId, displayName: userId, preset: "management" }) ?? null;
+      current = found === null || context === null ? null : context.agents.get(userId, { ownerAccountId: found.undo.ownerAccountId, agentId: found.undo.agentId })?.revision ?? null;
+    } catch { current = null; }
+    // Unreadable: the restore's own CAS still guards it. Moved: stale for good.
+    if (found === null || current === null || current === found.undo.after) return view;
+    this.#selfApprovals.markUndoStale(view.changeId);
+    return { ...view, undoable: false };
+  }
+  change(userId: string, changeId: string): ChangeView | null { return this.#changeOf(userId, changeId); }
+  changes(userId: string, filter: { state?: SelfApprovalState; limit?: number } = {}): ChangeView[] {
+    return this.#selfApprovals.changes(userId, filter).map(view => this.#refreshUndo(userId, view));
+  }
+  /** The Changes the run's model proposed (Agent API run view only). */
+  changesOfRun(userId: string, taskId: string): ChangeView[] {
+    return this.#selfApprovals.changesOfRun(userId, taskId).map(view => this.#refreshUndo(userId, view));
+  }
+
+  /** The owner's decision on a Change of either origin. The caller has already matched the digest. Returns the Change as it stands after. */
+  async decideChange(userId: string, changeId: string, decision: "approve" | "reject"): Promise<ChangeView> {
+    const target = this.#selfApprovals.decisionTarget(userId, changeId);
+    if (target === null) fail("NOT_FOUND");
+    if (target.origin === "model") await this.#decideSelfApproval(userId, target.requestId, changeId, target.revision, decision);
+    else {
+      if (target.ownerAccountId !== userId) fail("CONFLICT");
+      let apply;
+      try { apply = this.#selfApprovals.decide(userId, APP_CHANGE_REQUEST, changeId, target.revision, decision); } catch (error) {
+        if (error instanceof SelfApprovalError) fail(error.code === "not_found" ? "NOT_FOUND" : "CONFLICT");
+        throw error;
+      }
+      if (apply !== null) {
+        const done = await this.#runApproved(userId, apply);
+        this.#selfApprovals.finish(apply.approvalId, done.outcome, { ...(done.revision === undefined ? {} : { revision: done.revision }), ...(done.failureCode === undefined ? {} : { failureCode: done.failureCode }) });
+      }
+    }
+    return this.#changeOf(userId, changeId) ?? fail("NOT_FOUND");
+  }
+
+  /** Restores the Agent revision before an applied Agent definition Change, only while the Agent is still at the revision the Change produced. */
+  async undoChange(userId: string, changeId: string): Promise<{ change: ChangeView; agentRevision: number | null }> {
+    const found = this.#selfApprovals.undoOf(userId, changeId);
+    if (found === null) {
+      if (this.#selfApprovals.change(userId, changeId) === null) fail("NOT_FOUND");
+      fail("INVALID_INPUT"); // only an applied Agent definition change has an inverse
+    }
+    // Refresh first: a target that moved marks the Change stale for good.
+    const view = this.#changeOf(userId, changeId);
+    if (view === null) fail("NOT_FOUND");
+    if (!view.undoable) fail("CONFLICT");
+    if (this.#restoreAgent === undefined) fail("UNAVAILABLE");
+    const { undo } = found;
+    let response: { status: number; body: unknown };
+    try { response = await this.#restoreAgent(undo.ownerAccountId, undo.agentId, { revision: undo.before, expectedRevision: undo.after, acknowledged: [] }); } catch { return fail("UNAVAILABLE"); }
+    const body = typeof response.body === "object" && response.body !== null ? response.body as Record<string, unknown> : {};
+    if (response.status === 200) {
+      this.#selfApprovals.markUndone(changeId);
+      const agent = typeof body.agent === "object" && body.agent !== null ? (body.agent as { revision?: unknown }).revision : undefined;
+      return { change: this.#changeOf(userId, changeId) ?? fail("NOT_FOUND"), agentRevision: Number.isSafeInteger(agent) ? agent as number : null };
+    }
+    if (response.status === 409 && body.code === "revision_conflict") { this.#selfApprovals.markUndoStale(changeId); fail("CONFLICT"); }
+    if (response.status === 409 && body.code === "confirmation_required") {
+      throw new McpToolError("confirmation_required", "Undoing this change would restore capabilities that need your confirmation; use the Console.");
+    }
+    return fail("UNAVAILABLE");
   }
 
   async cancelTask(userId: string, taskId: string): Promise<void> {

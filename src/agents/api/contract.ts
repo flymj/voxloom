@@ -4,7 +4,7 @@
  */
 export const AGENT_API_PATH = "/api/agent/v1";
 export const AGENT_API_VERSION = { major: 1, revision: 4 } as const;
-export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true } as const;
+export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true } as const;
 
 export const AGENT_API_ROUTES = [
   { method: "GET", path: "/meta", auth: false },
@@ -20,6 +20,11 @@ export const AGENT_API_ROUTES = [
   { method: "GET", path: "/agents/:ownerAccountId/:agentId/bundle", auth: true },
   { method: "POST", path: "/bundles/preview", auth: true },
   { method: "POST", path: "/bundles/import", auth: true },
+  { method: "POST", path: "/changes", auth: true },
+  { method: "GET", path: "/changes", auth: true },
+  { method: "GET", path: "/changes/:id", auth: true },
+  { method: "POST", path: "/changes/:id", auth: true },
+  { method: "POST", path: "/changes/:id/undo", auth: true },
 ] as const;
 
 /** Closed code set: removing or renaming one needs `v2`. */
@@ -66,6 +71,25 @@ export const AGENT_API_LIMITS = {
   conversationPage: { default: 50, max: 200 },
   /** `GET /conversations` reads the caller's newest this-many conversation runs; older conversations are not listed. */
   conversationScanRuns: 1000,
+} as const;
+/**
+ * Changes (revision 4, `capabilities.changes`): the host-held frozen record of one configuration write. Management-preset
+ * credential only. `fields` is reserved for owner-supplied secret inputs and is always empty; a decision carrying it is refused.
+ */
+export const AGENT_API_CHANGES = {
+  origins: ["model", "app"],
+  states: ["pending", "approved", "applied", "rejected", "expired", "stale", "failed"],
+  tiers: ["direct", "confirm"],
+  itemActions: ["set", "add", "change", "remove"],
+  keys: ["changeId", "createdAt", "digest", "expiresAt", "fields", "items", "origin", "outcome", "state", "summary", "tier", "tool", "undoable", "undoneAt"],
+  optionalKeys: ["failure", "runId"],
+  itemKeys: ["action", "after", "before", "label"],
+  itemOptionalKeys: ["text"],
+  createFields: ["args", "tool"],
+  decideFields: ["decision", "digest", "fields"],
+  pendingTtlMs: 600_000,
+  retentionMs: 24 * 60 * 60_000,
+  page: { default: 50, max: 200 },
 } as const;
 export const AGENT_API_SSE = { runEvent: "run", errorEvent: "error", keepaliveMs: 8_000, pollMs: 250, statusMs: 1_000 } as const;
 

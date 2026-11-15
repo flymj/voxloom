@@ -7,13 +7,19 @@
  * confirm-tier keys. The item list is rendered here from the classifier's items; no model text reaches it. In memory only,
  * like a held DWS approval: a restart drops it and nothing is written.
  */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { AgentChangeItem } from "../../admin/agent-change.ts";
 import { newMcpConfirmationCode, normalizeMcpConfirmationCode } from "./mcp-approvals.ts";
 
 export const SELF_APPROVAL_TTL_MS = 600_000;
 const PER_TASK_MAX = 20;
 const TOTAL_MAX = 500;
+/** App-origin Changes belong to no run. Their records carry this request id, never a real task id. */
+export const APP_CHANGE_REQUEST = "";
+/** An app-origin Change that has ended (applied, decided, expired) stays listable and undoable this long. */
+export const CHANGE_RETENTION_MS = 24 * 60 * 60_000;
+const APP_PER_USER_MAX = 100;
+const TEXT_MAX = 64_000;
 
 export type SelfApprovalKind = "agent_config" | "agent_skills" | "control_tool";
 export type SelfApprovalState = "pending" | "approved" | "applied" | "rejected" | "expired" | "stale" | "failed";
@@ -70,6 +76,39 @@ interface Record_ extends SelfApprovalView {
   patch: Record<string, unknown>;
   confirmKeys: string[];
   control?: FrozenControlCall;
+  origin: ChangeOrigin;
+  tool: string;
+  tier: "direct" | "confirm";
+  digest: string;
+  /** Full untruncated `after` per item, only where the item clip hides part of it. */
+  texts: Array<string | undefined>;
+  failureCode?: string;
+  undo?: ChangeUndo;
+  undoStale: boolean;
+  undoneAt: number | null;
+  endedAt: number | null;
+}
+export type ChangeOrigin = "model" | "app";
+/** The Agent revisions an applied Agent definition change produced; what an undo restores. */
+export interface ChangeUndo { ownerAccountId: string; agentId: string; before: number; after: number }
+/** One Change as the Agent API reports it. Host-written; no secret, URL, token or path. */
+export interface ChangeView {
+  changeId: string;
+  origin: ChangeOrigin;
+  runId?: string;
+  tool: string;
+  summary: string;
+  items: Array<{ label: string; action: SelfApprovalItemView["action"]; before: string; after: string; text?: string }>;
+  fields: [];
+  tier: "direct" | "confirm";
+  state: SelfApprovalState;
+  digest: string;
+  createdAt: number;
+  expiresAt: number;
+  undoable: boolean;
+  undoneAt: number | null;
+  outcome: string | null;
+  failure?: { code: string };
 }
 /** What the apply step needs; never exposed through a view. */
 export interface SelfApprovalApply {
@@ -97,7 +136,7 @@ const CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/gu;
 const VALUE_MAX = 300;
 
 /** Host rendering of one classifier value. Bounded, control characters removed, never JSON of a secret-shaped object. */
-export function renderChangeValue(field: string, value: unknown): string {
+export function renderChangeValue(field: string, value: unknown, max: number = VALUE_MAX): string {
   if (value === null || value === undefined) return "（无）";
   let text: string;
   if (typeof value === "string") text = value;
@@ -109,7 +148,7 @@ export function renderChangeValue(field: string, value: unknown): string {
   text = text.replace(CONTROL, " ").trim();
   if (text === "") return "（空）";
   const chars = Array.from(text);
-  return chars.length > VALUE_MAX ? `${chars.slice(0, VALUE_MAX).join("")}…` : text;
+  return chars.length > max ? `${chars.slice(0, max).join("")}…` : text;
 }
 export function renderChangeItems(items: readonly AgentChangeItem[]): SelfApprovalItemView[] {
   return items.slice(0, 64).map((item): SelfApprovalItemView => {
@@ -130,6 +169,34 @@ function renderControlItems(control: FrozenControlCall): SelfApprovalItemView[] 
   }));
 }
 
+/** The full `after` of an item whose displayed value was clipped (instructions, long lists); undefined when the clip hid nothing. */
+function fullChangeTexts(raw: readonly AgentChangeItem[], shown: readonly SelfApprovalItemView[]): Array<string | undefined> {
+  return shown.map((item, index) => {
+    const source = raw[index];
+    if (source === undefined) return undefined;
+    const full = renderChangeValue(source.field, source.after, TEXT_MAX);
+    return full !== item.after ? full : undefined;
+  });
+}
+function fullControlTexts(control: FrozenControlCall, shown: readonly SelfApprovalItemView[]): Array<string | undefined> {
+  return shown.map((item, index) => {
+    const source = control.items[index];
+    if (source === undefined) return undefined;
+    const full = Array.from(source.after.replace(CONTROL, " ").trim()).slice(0, TEXT_MAX).join("");
+    return full !== "" && full !== item.after ? full : undefined;
+  });
+}
+
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (typeof value === "object" && value !== null) {
+    return `{${Object.keys(value).sort().filter(key => (value as Record<string, unknown>)[key] !== undefined).map(key => `${JSON.stringify(key)}:${canonical((value as Record<string, unknown>)[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+/** Stable sha256 of the frozen proposal: what is shown plus what will be written. A decision names it, so it binds to exactly this. */
+export function changeDigest(frozen: Record<string, unknown>): string { return createHash("sha256").update(canonical(frozen)).digest("hex"); }
+
 /** Host wording of what the owner is asked to allow; skill names come from the classifier keys, never from model text. */
 function summarize(change: FrozenSelfChange, items: readonly SelfApprovalItemView[]): string {
   if (change.kind === "control_tool" && change.control !== undefined) return change.control.summary.replace(CONTROL, " ").slice(0, 300);
@@ -148,34 +215,115 @@ export class SelfApprovals {
   constructor(now: () => number = Date.now) { this.#now = now; }
 
   /** Creates (or returns the identical still-pending) approval. Only confirm-tier items make an approval; others ride along for context. */
-  create(input: { userId: string; requestId: string; ownerAccountId: string; agentId: string; change: FrozenSelfChange }): SelfApprovalView {
+  create(input: { userId: string; requestId: string; ownerAccountId: string; agentId: string; change: FrozenSelfChange; origin?: ChangeOrigin; tool?: string }): SelfApprovalView {
     const control = input.change.control;
     if ((input.change.kind === "control_tool") !== (control !== undefined) || (control !== undefined && control.items.length === 0)) throw new SelfApprovalError("conflict");
     const confirmKeys = control !== undefined ? control.items.map(item => item.key) : input.change.items.filter(item => item.tier === "confirm").map(item => item.key);
     if (confirmKeys.length === 0) throw new SelfApprovalError("conflict");
+    const origin = input.origin ?? "model";
     const time = this.#now();
+    this.#sweep(time);
     const patchJson = JSON.stringify(input.change.patch);
     for (const record of this.#records.values()) {
       if (record.userId === input.userId && record.requestId === input.requestId && record.state === "pending" && time < record.expiresAt
         && record.agentId === input.agentId && record.agentRevision === input.change.expectedRevision && JSON.stringify(record.patch) === patchJson
         && JSON.stringify(record.control ?? null) === JSON.stringify(control ?? null)) return this.#view(record);
     }
-    const mine = [...this.#records.values()].filter(record => record.requestId === input.requestId);
-    if (mine.length >= PER_TASK_MAX) this.#drop(mine[0]!.approvalId);
-    if (this.#records.size >= TOTAL_MAX) this.#drop(this.#records.keys().next().value!);
+    if (origin === "app") {
+      const mine = [...this.#records.values()].filter(record => record.origin === "app" && record.userId === input.userId);
+      if (mine.length >= APP_PER_USER_MAX) this.#drop((mine.find(record => record.state !== "pending") ?? mine[0]!).approvalId);
+    } else {
+      const mine = [...this.#records.values()].filter(record => record.requestId === input.requestId);
+      if (mine.length >= PER_TASK_MAX) this.#drop(mine[0]!.approvalId);
+    }
+    if (this.#records.size >= TOTAL_MAX) this.#drop(([...this.#records.values()].find(record => record.origin === "model") ?? [...this.#records.values()][0]!).approvalId);
     let code = newMcpConfirmationCode();
     while ([...this.#records.values()].some(record => record.requestId === input.requestId && record.state === "pending" && record.code === code)) code = newMcpConfirmationCode();
     const items = control !== undefined ? renderControlItems(control) : renderChangeItems(input.change.items);
+    const texts = control !== undefined ? fullControlTexts(control, items) : fullChangeTexts(input.change.items, items);
+    const summary = summarize(input.change, items);
+    const tool = input.tool ?? (input.change.kind === "control_tool" ? control!.tool : "update_agent");
     const record: Record_ = {
-      code, summary: summarize(input.change, items),
+      code, summary,
       approvalId: randomUUID(), requestId: input.requestId, kind: input.change.kind, state: "pending", revision: 1,
       agentRevision: input.change.expectedRevision, items, createdAt: time, expiresAt: time + SELF_APPROVAL_TTL_MS, outcome: null,
       userId: input.userId, ownerAccountId: input.ownerAccountId, agentId: input.agentId, patch: structuredClone(input.change.patch), confirmKeys,
       ...(control === undefined ? {} : { control: structuredClone(control) }),
+      origin, tool, tier: "confirm", texts, undoStale: false, undoneAt: null, endedAt: null,
+      digest: changeDigest({ kind: input.change.kind, tool, summary, agentId: input.agentId, expectedRevision: input.change.expectedRevision, items, texts, patch: input.change.patch, args: control?.args ?? null }),
     };
     this.#records.set(record.approvalId, record);
     return this.#view(record);
   }
+
+  /** Records an app-origin write that was applied at once (direct tier) so it can be listed and, for an Agent definition, undone. */
+  recordApplied(input: { userId: string; kind: SelfApprovalKind; tool: string; summary: string; ownerAccountId: string; agentId: string; items?: readonly AgentChangeItem[]; undo?: ChangeUndo }): ChangeView {
+    const time = this.#now();
+    this.#sweep(time);
+    const mine = [...this.#records.values()].filter(record => record.origin === "app" && record.userId === input.userId);
+    if (mine.length >= APP_PER_USER_MAX) this.#drop((mine.find(record => record.state !== "pending") ?? mine[0]!).approvalId);
+    const items = renderChangeItems(input.items ?? []);
+    const texts = fullChangeTexts(input.items ?? [], items);
+    const summary = input.summary.replace(CONTROL, " ").slice(0, 300);
+    const record: Record_ = {
+      code: "", summary, approvalId: randomUUID(), requestId: APP_CHANGE_REQUEST, kind: input.kind, state: "applied", revision: 1,
+      agentRevision: input.undo?.before ?? 0, items, createdAt: time, expiresAt: time + CHANGE_RETENTION_MS, outcome: OUTCOMES.applied,
+      userId: input.userId, ownerAccountId: input.ownerAccountId, agentId: input.agentId, patch: {}, confirmKeys: [],
+      origin: "app", tool: input.tool, tier: "direct", texts, undoStale: false, undoneAt: null, endedAt: time,
+      ...(input.undo === undefined ? {} : { undo: { ...input.undo } }),
+      digest: changeDigest({ kind: input.kind, tool: input.tool, summary, agentId: input.agentId, expectedRevision: input.undo?.before ?? 0, items, texts, patch: {}, args: null }),
+    };
+    this.#records.set(record.approvalId, record);
+    return this.#changeView(record);
+  }
+
+  /** One of this owner's Changes by id (either origin); another owner's reads as absent. */
+  change(userId: string, changeId: string): ChangeView | null {
+    const record = this.#records.get(changeId);
+    if (record === undefined || record.userId !== userId) return null;
+    this.#sweep(this.#now());
+    if (!this.#records.has(changeId)) return null;
+    this.#expire(record, this.#now());
+    return this.#changeView(record);
+  }
+
+  /** The owner's Changes, newest first, optionally of one state. */
+  changes(userId: string, filter: { state?: SelfApprovalState; limit?: number } = {}): ChangeView[] {
+    const time = this.#now();
+    this.#sweep(time);
+    const out: ChangeView[] = [];
+    for (const record of [...this.#records.values()].reverse()) {
+      if (record.userId !== userId) continue;
+      this.#expire(record, time);
+      if (filter.state !== undefined && record.state !== filter.state) continue;
+      out.push(this.#changeView(record));
+      if (filter.limit !== undefined && out.length >= filter.limit) break;
+    }
+    return out;
+  }
+
+  /** The Changes a run's model proposed, oldest first. */
+  changesOfRun(userId: string, requestId: string): ChangeView[] {
+    const time = this.#now();
+    return [...this.#records.values()].filter(record => record.userId === userId && record.requestId === requestId && requestId !== APP_CHANGE_REQUEST)
+      .map(record => { this.#expire(record, time); return this.#changeView(record); });
+  }
+
+  /** What an owner decision needs about a Change: the id of the record's run (or the app sentinel) and its current CAS revision. */
+  decisionTarget(userId: string, changeId: string): { requestId: string; revision: number; origin: ChangeOrigin; ownerAccountId: string } | null {
+    const record = this.#records.get(changeId);
+    if (record === undefined || record.userId !== userId) return null;
+    return { requestId: record.requestId, revision: record.revision, origin: record.origin, ownerAccountId: record.ownerAccountId };
+  }
+
+  undoOf(userId: string, changeId: string): { undo: ChangeUndo; usable: boolean } | null {
+    const record = this.#records.get(changeId);
+    if (record === undefined || record.userId !== userId || record.undo === undefined) return null;
+    return { undo: { ...record.undo }, usable: record.state === "applied" && !record.undoStale && record.undoneAt === null };
+  }
+  /** The target moved: this Change can never be undone. */
+  markUndoStale(changeId: string): void { const record = this.#records.get(changeId); if (record !== undefined) record.undoStale = true; }
+  markUndone(changeId: string): void { const record = this.#records.get(changeId); if (record !== undefined && record.undoneAt === null) record.undoneAt = this.#now(); }
 
   /** Whether `approvalId` is a self-change approval of this owner and task (a different task or owner reads as absent). */
   has(userId: string, requestId: string, approvalId: string): boolean {
@@ -247,9 +395,15 @@ export class SelfApprovals {
       patch: structuredClone(record.patch), confirmKeys: [...record.confirmKeys], ...(record.control === undefined ? {} : { control: structuredClone(record.control) }) };
   }
 
-  finish(approvalId: string, state: "applied" | "stale" | "failed"): void {
+  finish(approvalId: string, state: "applied" | "stale" | "failed", detail: { revision?: number; failureCode?: string } = {}): void {
     const record = this.#records.get(approvalId);
-    if (record !== undefined && record.state === "approved") this.#end(record, state);
+    if (record === undefined || record.state !== "approved") return;
+    this.#end(record, state);
+    if (state === "failed" && detail.failureCode !== undefined && /^[a-z0-9_]{1,64}$/u.test(detail.failureCode)) record.failureCode = detail.failureCode;
+    // Only an Agent definition write has an inverse: the revision before is the one the approval was frozen at.
+    if (state === "applied" && record.kind === "agent_config" && detail.revision !== undefined) {
+      record.undo = { ownerAccountId: record.ownerAccountId, agentId: record.agentId, before: record.agentRevision, after: detail.revision };
+    }
   }
 
   /** Ends every open approval of a task (cancelled / revoked): nothing is written. */
@@ -258,7 +412,24 @@ export class SelfApprovals {
   }
 
   #expire(record: Record_, time: number): void { if (record.state === "pending" && time >= record.expiresAt) this.#end(record, "expired"); }
-  #end(record: Record_, state: Exclude<SelfApprovalState, "pending" | "approved">): void { record.state = state; record.outcome = OUTCOMES[state]; }
+  #end(record: Record_, state: Exclude<SelfApprovalState, "pending" | "approved">): void {
+    record.state = state; record.outcome = OUTCOMES[state]; record.endedAt = this.#now();
+    // An app-origin Change that ended is listed for the retention window, counted from its end.
+    if (record.origin === "app") record.expiresAt = Math.max(record.expiresAt, record.endedAt + CHANGE_RETENTION_MS);
+  }
+  /** Forgets ended app-origin Changes past their retention; model-origin records keep the run-scoped lifetime they always had. */
+  #sweep(time: number): void {
+    for (const record of this.#records.values()) if (record.origin === "app" && record.endedAt !== null && time >= record.endedAt + CHANGE_RETENTION_MS) this.#records.delete(record.approvalId);
+  }
+  #changeView(record: Record_): ChangeView {
+    return {
+      changeId: record.approvalId, origin: record.origin, ...(record.origin === "model" ? { runId: record.requestId } : {}), tool: record.tool, summary: record.summary,
+      items: record.items.map((item, index) => ({ label: item.label, action: item.action, before: item.before, after: item.after, ...(record.texts[index] === undefined ? {} : { text: record.texts[index]! }) })),
+      fields: [], tier: record.tier, state: record.state, digest: record.digest, createdAt: record.createdAt, expiresAt: record.expiresAt,
+      undoable: record.undo !== undefined && record.state === "applied" && !record.undoStale && record.undoneAt === null,
+      undoneAt: record.undoneAt, outcome: record.outcome, ...(record.failureCode === undefined ? {} : { failure: { code: record.failureCode } }),
+    };
+  }
   #drop(approvalId: string): void { this.#records.delete(approvalId); }
   #view(record: Record_): SelfApprovalView {
     return { approvalId: record.approvalId, requestId: record.requestId, kind: record.kind, state: record.state, revision: record.revision,

@@ -31,6 +31,73 @@ export interface ApprovalInfo {
   [key: string]: unknown;
 }
 
+/** The Agent's own configuration proposal as the run view reports it (`selfApprovals`). Host-written; decided by the owner. */
+export interface SelfApprovalInfo extends ApprovalInfo {
+  kind: "agent_config" | "agent_skills" | "control_tool";
+  state: ChangeState;
+  /** CAS revision of this approval; send it as `expectedRevision` when deciding on the owner door (revision 4, `hostApprovals`). */
+  revision: number;
+  agentRevision: number;
+  items: Array<{ key: string; field: string; label: string; action: ChangeItemAction; tier: "direct" | "confirm"; before: string; after: string }>;
+  createdAt: number;
+  expiresAt: number;
+  outcome: string | null;
+}
+
+/** A write-tier MCP tool call held for the owner's confirmation (`mcpApprovals`). */
+export interface McpApprovalInfo extends ApprovalInfo {
+  kind: "mcp_tool";
+  agentName: string;
+  state: "pending" | "approved" | "rejected" | "expired";
+  revision: number;
+  serverId: string;
+  tool: string;
+  argsSummary: string;
+  level: "write" | "high";
+  reason?: "destructive" | "external_send";
+  createdAt: number;
+  expiresAt: number;
+  outcome: string | null;
+}
+
+export type ChangeState = "pending" | "approved" | "applied" | "rejected" | "expired" | "stale" | "failed";
+export type ChangeItemAction = "set" | "add" | "change" | "remove";
+export interface ChangeItem {
+  label: string;
+  action: ChangeItemAction;
+  before: string;
+  after: string;
+  /** The full untruncated value written, present only where `after` was clipped (an Agent's instructions, for one). */
+  text?: string;
+}
+/**
+ * A host-held, frozen record of one configuration write (revision 4, `capabilities.changes`; see supportsChanges). Everything in it
+ * is host-written. `digest` is what a decision must quote: it binds the decision to exactly what was shown.
+ */
+export interface ChangeInfo {
+  changeId: string;
+  /** `model`: an Agent's run proposed it; `app`: created through `createChange`. */
+  origin: "model" | "app";
+  /** The run whose model proposed it (origin `model`). */
+  runId?: string;
+  tool: string;
+  summary: string;
+  items: ChangeItem[];
+  /** Reserved for owner-supplied inputs; always empty in this revision. */
+  fields: [];
+  /** `direct`: applied at once; `confirm`: waits for the owner. */
+  tier: "direct" | "confirm";
+  state: ChangeState;
+  digest: string;
+  createdAt: number;
+  expiresAt: number;
+  /** True only for an applied Agent definition change whose Agent is still at the revision it produced. */
+  undoable: boolean;
+  undoneAt: number | null;
+  outcome: string | null;
+  failure?: { code: string };
+}
+
 /** The run view (the server's task payload). Nested objects the SDK cannot pin are left permissive. */
 export interface RunView {
   taskId: string;
@@ -49,9 +116,11 @@ export interface RunView {
   team: unknown;
   collaboration: unknown;
   approvals: ApprovalInfo[];
-  /** Host-only approvals: the Agent's own configuration and write-tier MCP calls. Deciding them here returns confirmation_required. */
-  selfApprovals: ApprovalInfo[];
-  mcpApprovals: ApprovalInfo[];
+  /** Host-only approvals: the Agent's own configuration and write-tier MCP calls. A management-preset key decides them with `approve()` (`hostApprovals`); a usage key gets confirmation_required. */
+  selfApprovals: SelfApprovalInfo[];
+  mcpApprovals: McpApprovalInfo[];
+  /** The Changes this run's model proposed; present only when there are any (revision 4). */
+  changes?: ChangeInfo[];
   cancellationRequested: boolean;
   /** The conversation this run belongs to, or null (Agent API revision 2). */
   conversation: string | null;
@@ -188,4 +257,16 @@ export interface AgentBackend {
   exportBundle?(agent: AgentRef, options?: { memory?: BundleMemoryMode; knowledge?: BundleKnowledgeMode }): Promise<BundleExport>;
   previewBundle?(bytes: Uint8Array, options?: BundleImportOptions): Promise<BundlePlan>;
   importBundle?(bytes: Uint8Array, options: BundleImportOptions & { confirm: string }): Promise<BundleImportResult>;
+  /**
+   * Changes (revision 4, `capabilities.changes`; see supportsChanges). Management-preset key, the owner's own account. Optional:
+   * another backend does not have them.
+   * `createChange` runs one catalog write tool: applied (`result` present, the Change recorded) or pending (no `result`; the owner decides).
+   */
+  createChange?(input: { tool: string; args?: Record<string, unknown> }): Promise<{ result?: Record<string, unknown>; change: ChangeInfo }>;
+  listChanges?(options?: { state?: ChangeState; limit?: number }): Promise<ChangeInfo[]>;
+  getChange?(id: string): Promise<ChangeInfo>;
+  /** `digest` must be the Change's own (else `confirmation_mismatch`); a decision is never defaulted. */
+  decideChange?(id: string, input: { decision: "approve" | "reject"; digest: string }): Promise<ChangeInfo>;
+  /** Restores the Agent revision before an applied Agent definition change; `revision_conflict` once the Agent moved. */
+  undoChange?(id: string): Promise<{ change: ChangeInfo; agentRevision: number | null }>;
 }

@@ -40,7 +40,7 @@ const fail = (code: string, message: string, details?: Record<string, unknown>):
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
 /** Re-validates a proposal the executor returned (it is host-built, but the port is the boundary the approval trusts). */
-function proposalOf(value: unknown, tool: string): ControlProposal | null {
+export function proposalOf(value: unknown, tool: string): ControlProposal | null {
   if (!isRecord(value) || value.tool !== tool || !isRecord(value.args) || typeof value.summary !== "string" || !Array.isArray(value.items) || value.items.length === 0) return null;
   const items: ControlProposal["items"] = [];
   for (const item of value.items) {

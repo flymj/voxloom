@@ -9,6 +9,7 @@ import {
   type AgentBackend, type AgentInfo, type LoggedRunEvent, type RunEvent, type RunView,
 } from "../sdk/agent-client/src/index.ts";
 import { ASK_EXIT, AskError, parseAskArgs, runAsk, selectAgent, type AskIo } from "../src/cli/ask.ts";
+import type { McpApprovalInfo } from "../sdk/agent-client/src/index.ts";
 import { resolveAskBackend } from "../src/cli/ask-command.ts";
 import { runEndpoint } from "../src/cli/endpoint.ts";
 import { writeEndpointFile } from "../src/admin/endpoint-file.ts";
@@ -272,7 +273,7 @@ test("approvals: interactive y approves, anything else rejects; non-interactive 
 });
 
 test("host-only approvals and confirmation_required exit 4", async () => {
-  const hostOnly = harness({ ...approving({ stdin: null, lines: ["y"] }), state: { status: "waiting_for_approval", approvals: [], mcpApprovals: [{ approvalId: "m1" }] } });
+  const hostOnly = harness({ ...approving({ stdin: null, lines: ["y"] }), state: { status: "waiting_for_approval", approvals: [], mcpApprovals: [{ approvalId: "m1" } as McpApprovalInfo] } });
   expect(await runAsk(["q"], hostOnly.io)).toBe(4);
   expect(hostOnly.err()).toContain("Console");
   const refused = harness(approving({ stdin: null, lines: ["y"], approveError: new AgentApiError("confirmation_required", "host only", 409) }));

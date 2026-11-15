@@ -6,12 +6,13 @@ import { McpToolError, MCP_MAX_REQUEST_BYTES, optionalInteger, parseAgentRef, re
 import { cancelTaskView, decideTaskApproval, isTerminalTask, listAgentPayloads, parseSubmitFiles, submitTask, type AgentListContext } from "../../control/task-ops.ts";
 import { readBoundedBody } from "../../mcp/inbound/http.ts";
 import { apiConversationOf, API_CONVERSATION_ID } from "../../accounts/personal-tools/api-conversation.ts";
+import type { SelfApprovalState } from "../../accounts/personal-tools/self-approvals.ts";
 import type { PersonalTaskView } from "../../accounts/personal-tools/http-contract.ts";
 import { BUNDLE_MEDIA_TYPE, BundleError, KNOWLEDGE_MODES, MEMORY_MODES, type KnowledgeMode, type MemoryMode } from "../bundle/format.ts";
 import { BundleServiceError, type AgentBundleService } from "../bundle/service.ts";
 import { parseContext, renderRunInput, stripRenderedContext } from "./context.ts";
 import {
-  AGENT_API_BUNDLE, AGENT_API_CAPABILITIES, AGENT_API_ERRORS, AGENT_API_LIMITS, AGENT_API_PATH, AGENT_API_SSE, AGENT_API_VERSION, AgentApiError, type AgentApiErrorCode,
+  AGENT_API_BUNDLE, AGENT_API_CAPABILITIES, AGENT_API_CHANGES, AGENT_API_ERRORS, AGENT_API_LIMITS, AGENT_API_PATH, AGENT_API_SSE, AGENT_API_VERSION, AgentApiError, type AgentApiErrorCode,
 } from "./contract.ts";
 
 export interface AgentApiOptions {
@@ -63,6 +64,16 @@ export function toAgentApiError(error: unknown): AgentApiError {
   return new AgentApiError("internal_error", "The operation could not be completed.");
 }
 
+/** A tool's own refusal on a Change, mapped onto the closed code set; a code outside it says so in the message. */
+function changeRefusal(code: string, message: string): AgentApiError {
+  const closed = new Set<string>(AGENT_API_ERRORS.map(item => item.code));
+  if (code === "invalid_arguments") return new AgentApiError("invalid_request", message);
+  if (code === "operator_required") return new AgentApiError("scope_required", message);
+  if (code === "account_service_unavailable") return new AgentApiError("unavailable", message);
+  if (closed.has(code)) return new AgentApiError(code as AgentApiErrorCode, message);
+  return new AgentApiError("invalid_request", `${code.slice(0, 64)}: ${message}`.slice(0, 400));
+}
+
 /** The shared task payload plus the Agent API's own `conversation` (id or null); `taskPayload` itself is the MCP shape and stays as it is. */
 const runView = (view: PersonalTaskView, userId: string): Record<string, unknown> => ({ ...taskPayload(view), conversation: view.request.source === undefined ? null : apiConversationOf(view.request.source, userId) });
 
@@ -98,6 +109,13 @@ function rejectUnknown(body: Record<string, unknown>, allowed: readonly string[]
 export class AgentApiHttp {
   constructor(private readonly options: AgentApiOptions) {}
 
+  /** The run view, plus the Changes the run's model proposed when there are any (additive; `selfApprovals` is unchanged). */
+  private run(view: PersonalTaskView, userId: string): Record<string, unknown> {
+    // Optional call: services stubbed without Changes (older embedders, tests) simply report none.
+    const changes = this.options.service.changesOfRun?.(userId, view.request.requestId) ?? [];
+    return { ...runView(view, userId), ...(changes.length === 0 ? {} : { changes }) };
+  }
+
   async handle(request: Request): Promise<Response | null> {
     const url = new URL(request.url);
     if (url.pathname !== AGENT_API_PATH && !url.pathname.startsWith(`${AGENT_API_PATH}/`)) return null;
@@ -118,28 +136,32 @@ export class AgentApiHttp {
       if (head === "runs") {
         if (rest.length === 1) { allow("POST"); return await this.create(request, principal); }
         if (id === undefined || id === "" || id.length > 128 || id.includes("\u0000")) throw new AgentApiError("not_found", "Run not found.");
-        if (rest.length === 2) { allow("GET"); return json({ run: runView(await this.options.service.task(principal.userId, id), principal.userId) }); }
+        if (rest.length === 2) { allow("GET"); return json({ run: this.run(await this.options.service.task(principal.userId, id), principal.userId) }); }
         if (rest.length === 3 && action === "events") { allow("GET"); return await this.events(request, principal, id, url); }
         if (rest.length === 3 && action === "reply") {
           allow("POST");
           const body = await this.body(request, ["expectedRevision", "message"]);
           const view = await this.options.service.replyTask(principal.userId, id, requireRevision(body.expectedRevision, "expectedRevision"),
             requireString(body.message, "message", 1, AGENT_API_LIMITS.reply.maxChars));
-          return json({ run: runView(view, principal.userId) });
+          return json({ run: this.run(view, principal.userId) });
         }
         if (rest.length === 3 && action === "cancel") {
           allow("POST");
-          return json({ run: runView(await cancelTaskView(this.options.service, principal.userId, id), principal.userId) });
+          return json({ run: this.run(await cancelTaskView(this.options.service, principal.userId, id), principal.userId) });
         }
         if (rest.length === 4 && action === "approvals" && approvalId !== undefined && approvalId !== "" && approvalId.length <= 200) {
           allow("POST");
           const body = await this.body(request, ["expectedRevision", "decision"]);
           // Never default an approval: an omitted decision is not consent.
           if (body.decision !== "approve" && body.decision !== "reject") throw new AgentApiError("invalid_request", "decision must be approve or reject.");
-          const view = await decideTaskApproval(this.options.service, principal.userId, id, approvalId, requireRevision(body.expectedRevision, "expectedRevision"), body.decision);
-          return json({ run: runView(view, principal.userId) });
+          // A management-preset key is the person's own app: it may decide the Agent's own configuration proposals and held MCP calls.
+          // A usage key still gets confirmation_required for those, and remote MCP `approve_task` never reaches this call.
+          const view = await decideTaskApproval(this.options.service, principal.userId, id, approvalId, requireRevision(body.expectedRevision, "expectedRevision"), body.decision,
+            { ownerDoor: principal.preset === "management" });
+          return json({ run: this.run(view, principal.userId) });
         }
       }
+      if (head === "changes") return await this.changes(request, principal, url, rest);
       if (head === "agents" && rest.length === 4 && approvalId === "bundle") { allow("GET"); return await this.exportBundle(principal, id, action, url); }
       if (head === "bundles" && rest.length === 2 && (id === "preview" || id === "import")) { allow("POST"); return await this.uploadBundle(request, principal, id, url); }
       if (head === "conversations" && rest.length === 1) { allow("GET"); return await this.conversations(principal, url); }
@@ -194,7 +216,54 @@ export class AgentApiHttp {
     const uploads = parseSubmitFiles(body.files);
     const context = this.options.context(principal);
     const view = await submitTask(this.options.service, context.agents, principal, { ref, input: rendered, idempotencyKey, uploads, ...(conversation === undefined ? {} : { conversation }), ...(management === true ? { management } : {}) });
-    return json({ run: runView(view, principal.userId) }, 201);
+    return json({ run: this.run(view, principal.userId) }, 201);
+  }
+
+  /** Changes: host-held frozen configuration writes. Management preset and the owner's own account only. */
+  private async changes(request: Request, principal: McpPrincipal, url: URL, rest: string[]): Promise<Response> {
+    if (principal.preset !== "management") throw new AgentApiError("scope_required", "This operation requires a management-preset credential.");
+    const { service } = this.options;
+    const [, id, action] = rest;
+    const only = (...methods: string[]): void => { if (!methods.includes(request.method)) throw new AgentApiError("method_not_allowed", `${methods.join(" or ")} is required.`); };
+    if (rest.length === 1) {
+      only("GET", "POST");
+      if (request.method === "GET") {
+        const query = queryOf(url, ["state", "limit"]).values;
+        const state = query.get("state");
+        if (state !== undefined && !(AGENT_API_CHANGES.states as readonly string[]).includes(state)) throw new AgentApiError("invalid_request", `state must be ${AGENT_API_CHANGES.states.join(", ")}.`);
+        const rawLimit = query.get("limit");
+        const { default: fallback, max } = AGENT_API_CHANGES.page;
+        if (rawLimit !== undefined && (!/^\d{1,6}$/u.test(rawLimit) || Number(rawLimit) < 1 || Number(rawLimit) > max)) throw new AgentApiError("invalid_request", `limit must be an integer between 1 and ${max}.`);
+        return json({ changes: service.changes(principal.userId, { ...(state === undefined ? {} : { state: state as SelfApprovalState }), limit: rawLimit === undefined ? fallback : Number(rawLimit) }) });
+      }
+      const body = await this.body(request, ["tool", "args"]);
+      const tool = requireString(body.tool, "tool", 1, 64);
+      if (body.args !== undefined && !isRecord(body.args)) throw new AgentApiError("invalid_request", "args must be an object.");
+      const result = await service.submitChange(principal, tool, (body.args as Record<string, unknown> | undefined) ?? {});
+      if (result.kind === "refused") throw changeRefusal(result.code, result.message);
+      return json(result.kind === "applied" ? { result: result.result, change: result.change } : { change: result.change }, 201);
+    }
+    if (id === undefined || id === "" || id.length > 128 || id.includes("\u0000")) throw new AgentApiError("not_found", "Change not found.");
+    if (rest.length === 2) {
+      only("GET", "POST");
+      const current = service.change(principal.userId, id);
+      if (current === null) throw new AgentApiError("not_found", "Change not found.");
+      if (request.method === "GET") return json({ change: current });
+      const body = await this.body(request, [...AGENT_API_CHANGES.decideFields]);
+      // Never default a decision: an omitted one is not consent.
+      if (body.decision !== "approve" && body.decision !== "reject") throw new AgentApiError("invalid_request", "decision must be approve or reject.");
+      if (body.fields !== undefined) throw new AgentApiError("invalid_request", "fields are not supported by this server yet.");
+      const digest = requireString(body.digest, "digest", 1, 128);
+      if (digest !== current.digest) throw new AgentApiError("confirmation_mismatch", "digest does not match the change as it was frozen; read it again.");
+      if (current.state !== "pending") throw new AgentApiError("revision_conflict", `This change is ${current.state}; it can no longer be decided.`);
+      return json({ change: await service.decideChange(principal.userId, id, body.decision) });
+    }
+    if (rest.length === 3 && action === "undo") {
+      only("POST");
+      const undone = await service.undoChange(principal.userId, id);
+      return json({ change: undone.change, agentRevision: undone.agentRevision });
+    }
+    throw new AgentApiError("not_found", "Unknown Agent API route.");
   }
 
   /** Bundles can carry skills and MCP servers: a usage-preset key never touches them. */
@@ -274,7 +343,7 @@ export class AgentApiHttp {
     const runs: Array<{ input: string; run: Record<string, unknown> }> = [];
     for (const request of requests.slice(0, limit).reverse()) {
       const view = await service.task(principal.userId, request.requestId);
-      runs.push({ input: stripRenderedContext(view.input), run: runView(view, principal.userId) });
+      runs.push({ input: stripRenderedContext(view.input), run: this.run(view, principal.userId) });
     }
     const agent = requests[requests.length - 1]!.agent;
     return json({ conversation: { id, agent: { ownerAccountId: agent.ownerAccountId, agentId: agent.agentId } }, runs });

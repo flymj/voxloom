@@ -119,14 +119,17 @@ export async function submitTask(
 
 /**
  * Decides a task's operation approval. An MCP host or app may decide an operation approval, but never the Agent's own
- * configuration proposal or a write-tier MCP confirmation: those require the person's own host/Console decision.
+ * configuration proposal or a write-tier MCP confirmation: those require the person's own host/Console decision. The one
+ * exception is the Agent API's owner door with a management-preset key (`ownerDoor`): there the person is the app's user.
+ * Remote MCP `approve_task` never passes it.
  */
 export async function decideTaskApproval(
   service: PersonalToolsService, userId: string, taskId: string, approvalId: string, expectedRevision: number, decision: "approve" | "reject",
+  options: { ownerDoor?: boolean } = {},
 ): Promise<PersonalTaskView> {
   const task = await service.task(userId, taskId);
   const hostOnly = [...(task.selfApprovals ?? []), ...(task.mcpApprovals ?? [])].some(item => item.approvalId === approvalId);
-  if (hostOnly) {
+  if (hostOnly && options.ownerDoor !== true) {
     throw new McpToolError("confirmation_required", "This approval must be decided by the person in the host; an Agent cannot approve its own configuration or a write-tier MCP call.");
   }
   return await service.decideApproval(userId, taskId, approvalId, expectedRevision, decision);

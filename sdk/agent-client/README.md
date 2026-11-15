@@ -72,6 +72,39 @@ import { supportsManagement } from "@voxloom/agent-client";
 if (supportsManagement(await client.meta())) await run(client, { agent, input: "Which models do I have?", management: true });
 ```
 
+## Changes: configuration writes you can show, confirm and undo (revision 4)
+
+A **Change** is the host-held, frozen record of one configuration write. Everything in it is written by the host (never by a
+model): `summary`, `items` (`label`, `action`, `before`, `after`, and `text` = the full value where `after` was clipped, such as an
+Agent's instructions), `tier` (`direct` applied at once, `confirm` waits for you), `state`, `digest`, `expiresAt` (10 minutes while
+pending) and `undoable`. `fields` is reserved and always empty. Needs a management-preset key and your own account
+(`supportsChanges(meta)`); a usage key gets `scope_required`.
+
+```ts
+import { supportsChanges } from "@voxloom/agent-client";
+if (supportsChanges(await client.meta())) {
+  // The app's own button: one catalog write tool (never task tools, never reads).
+  const { result, change } = await client.createChange!({ tool: "update_agent", args: { ref: `${owner}/${agentId}`, expectedRevision: 3, name: "Scout" } });
+  if (change.state === "pending") {
+    // Show change.summary and change.items; the digest binds your decision to exactly what was shown.
+    await client.decideChange!(change.changeId, { decision: "approve", digest: change.digest }); // confirmation_mismatch if it changed
+  } else if (change.undoable) {
+    await client.undoChange!(change.changeId); // revision_conflict once the Agent has moved on
+  }
+  const waiting = await client.listChanges!({ state: "pending" });
+}
+```
+
+`update_agent` through a Change takes the fields a conversation may change (name, model, instructions, serviceProfile,
+thinkingEffort, knowloomKbs, mcpServers, enabled). Only an applied Agent definition change is undoable; others report
+`undoable: false`. Applied Changes are kept for 24 hours and pending ones expire after 10 minutes; they live in the server's
+memory, so a server restart forgets them. A run that asked for `management` also reports the Changes its model proposed as
+`run.changes` (the older `run.selfApprovals` is unchanged); the model never sees a Change id or digest.
+
+**Host approvals.** With `supportsHostApprovals(meta)` a management-preset key may decide `run.selfApprovals` and
+`run.mcpApprovals` with `client.approve(runId, approvalId, { expectedRevision: item.revision, decision })`. A usage key, or any
+decision at all from remote MCP `approve_task`, is still refused with `confirmation_required`.
+
 ## Talking to an A2A agent
 
 `@voxloom/agent-client/a2a` is a second backend behind the same `AgentBackend` interface, so `run()`, `conversation()` and

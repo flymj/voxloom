@@ -56,6 +56,16 @@ export function supportsManagement(meta: Meta): boolean {
   return meta?.capabilities?.management === true || (meta?.api?.agent?.revision ?? 0) >= 4;
 }
 
+/** True when the server offers Changes (the `changes` capability). */
+export function supportsChanges(meta: Meta): boolean {
+  return meta?.capabilities?.changes === true;
+}
+
+/** True when a management-preset key may decide the Agent's own configuration proposals and held MCP calls on the owner door (the `hostApprovals` capability). */
+export function supportsHostApprovals(meta: Meta): boolean {
+  return meta?.capabilities?.hostApprovals === true;
+}
+
 export interface Conversation {
   id: string;
   /** Sends the next turn. The server runs one turn at a time: a send while the previous run is unfinished throws `conversation_busy`. */

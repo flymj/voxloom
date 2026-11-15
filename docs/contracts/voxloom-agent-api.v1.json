@@ -49,13 +49,84 @@
   "capabilities": {
     "approvals": true,
     "bundles": true,
+    "changes": true,
     "context": true,
     "conversations": true,
     "events": "sse",
     "files": true,
+    "hostApprovals": true,
     "management": true,
     "runs": true,
     "tokenStreaming": true
+  },
+  "changes": {
+    "createFields": [
+      "args",
+      "tool"
+    ],
+    "decideFields": [
+      "decision",
+      "digest",
+      "fields"
+    ],
+    "itemActions": [
+      "set",
+      "add",
+      "change",
+      "remove"
+    ],
+    "itemKeys": [
+      "action",
+      "after",
+      "before",
+      "label"
+    ],
+    "itemOptionalKeys": [
+      "text"
+    ],
+    "keys": [
+      "changeId",
+      "createdAt",
+      "digest",
+      "expiresAt",
+      "fields",
+      "items",
+      "origin",
+      "outcome",
+      "state",
+      "summary",
+      "tier",
+      "tool",
+      "undoable",
+      "undoneAt"
+    ],
+    "optionalKeys": [
+      "failure",
+      "runId"
+    ],
+    "origins": [
+      "model",
+      "app"
+    ],
+    "page": {
+      "default": 50,
+      "max": 200
+    },
+    "pendingTtlMs": 600000,
+    "retentionMs": 86400000,
+    "states": [
+      "pending",
+      "approved",
+      "applied",
+      "rejected",
+      "expired",
+      "stale",
+      "failed"
+    ],
+    "tiers": [
+      "direct",
+      "confirm"
+    ]
   },
   "context": {
     "kinds": [
@@ -191,6 +262,31 @@
     },
     {
       "method": "GET",
+      "path": "/changes",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/changes",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/changes/:id",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/changes/:id",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/changes/:id/undo",
+      "auth": true
+    },
+    {
+      "method": "GET",
       "path": "/conversations",
       "auth": true
     },
@@ -304,6 +400,9 @@
     "taskId",
     "team",
     "title"
+  ],
+  "runViewOptionalKeys": [
+    "changes"
   ],
   "sse": {
     "eventNames": [
