@@ -40,3 +40,14 @@ test("a model stop request invokes the host cancellation of its running cycle",a
  await port.invoke("stop",{expected_revision:1},{toolCallId:"x",signal:new AbortController().signal,deadlineAt:null});
  expect(stopped).toBe(true);
 });
+
+test("a structured wait is stored with the loop and shown read-only in the view", async () => {
+  const store = new LoopStore(new Database(":memory:"));
+  const loop = store.start({conversationKey:"c",agentId:"a",goal:"g",source:{},sessionKey:"s",requestId:"r",now:0});
+  const port = createLoopExecutionPort({store,conversationKey:"c",agentId:"a",source:{},sessionKey:"s",requestId:"r",authorize:()=>true,now:()=>1});
+  const ctx={toolCallId:"x",signal:new AbortController().signal,deadlineAt:null};
+  await port.invoke("wait",{delay_seconds:60,checkpoint:"c",summary:"s",remaining:["next"],unconfirmed:["sent mail"]},ctx);
+  store.settle(loop.loopId,1,"r",2);
+  const state=(await port.invoke("state",{},ctx)).loop as {checkpointState:{remaining:string[];unconfirmed:string[]}};
+  expect(state.checkpointState).toMatchObject({remaining:["next"],unconfirmed:["sent mail"]});
+});

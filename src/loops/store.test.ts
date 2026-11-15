@@ -175,3 +175,62 @@ test("a block after a resumed cycle replaces the retained reason, and a legacy d
  store.settle(next.loopId,next.generation,next.requestId!,4); // no intent: blocked again
  expect(store.get(loop.loopId)).toMatchObject({status:"blocked",lastError:"Run ended without a wait or completion intent",resumedBlockReason:null});
 });
+
+describe("block notice marker and structured checkpoint", () => {
+  const blocked = (store: LoopStore, key = "k") => {
+    const loop = store.start({ conversationKey: key, agentId: "a", goal: "g", source: {}, sessionKey: "s", requestId: `r-${key}`, now: 0 });
+    store.block(loop.loopId, 1, `r-${key}`, "Run outcome requires reconciliation", 1);
+    return store.get(loop.loopId)!;
+  };
+  test("a block is unnotified until marked once; a later block after resume is a new event", () => {
+    const db = new Database(":memory:"), store = new LoopStore(db);
+    const first = blocked(store);
+    expect(store.unnotifiedBlocked().map(l => l.loopId)).toEqual([first.loopId]);
+    expect(store.markBlockNotified(first.loopId, first.revision)).toBe(true);
+    expect(store.markBlockNotified(first.loopId, first.revision)).toBe(false);
+    expect(store.unnotifiedBlocked()).toEqual([]);
+    store.control(first.loopId, first.revision, "resume", 2);
+    expect(store.unnotifiedBlocked()).toEqual([]);
+    const cycle = store.claimDue(3)!;
+    store.block(cycle.loopId, cycle.generation, cycle.requestId!, "Execution authority revoked", 4);
+    const again = store.get(first.loopId)!;
+    expect(again.revision).toBeGreaterThan(first.revision);
+    expect(store.unnotifiedBlocked()).toHaveLength(1);
+    expect(store.markBlockNotified(first.loopId, first.revision)).toBe(false);
+    expect(store.markBlockNotified(first.loopId, again.revision)).toBe(true);
+  });
+  test("two reconcilers: exactly one wins the marker, and a stale revision never marks", () => {
+    const db = new Database(":memory:"), a = new LoopStore(db), b = new LoopStore(db);
+    const loop = blocked(a);
+    expect([a.markBlockNotified(loop.loopId, loop.revision), b.markBlockNotified(loop.loopId, loop.revision)].filter(Boolean)).toHaveLength(1);
+    expect(a.markBlockNotified(loop.loopId, loop.revision - 1)).toBe(false);
+  });
+  test("loops blocked before the column existed are not announced after migration", () => {
+    const db = new Database(":memory:");
+    db.exec("CREATE TABLE agent_loops (loop_id TEXT PRIMARY KEY, conversation_key TEXT NOT NULL, agent_id TEXT NOT NULL, goal TEXT NOT NULL, resources TEXT NOT NULL, source TEXT NOT NULL, session_key TEXT NOT NULL, status TEXT NOT NULL, revision INTEGER NOT NULL, generation INTEGER NOT NULL, request_id TEXT, next_wake_at INTEGER, summary TEXT NOT NULL, checkpoint TEXT, last_error TEXT, updated_at INTEGER NOT NULL, intent TEXT, wake_requested INTEGER NOT NULL DEFAULT 0)");
+    db.exec("INSERT INTO agent_loops VALUES('old','k','a','g','[]','{}','s','blocked',5,2,NULL,NULL,'',NULL,'x',0,NULL,0)");
+    const store = new LoopStore(db);
+    expect(store.unnotifiedBlocked()).toEqual([]);
+    expect(store.get("old")!.checkpointState).toBeNull();
+  });
+  test("structured checkpoint is replaced on each wait, kept across block and resume, and never leaks from a bare wait", () => {
+    const db = new Database(":memory:"), store = new LoopStore(db);
+    const loop = store.start({ conversationKey: "k", agentId: "a", goal: "g", source: {}, sessionKey: "s", requestId: "r1", now: 0 });
+    store.wait(loop.loopId, 1, { wakeAt: 100_000, checkpoint: "c1", summary: "s", state: { done: ["a"], remaining: ["b"], artifacts: [], unconfirmed: ["mail"] } }, 1);
+    store.settle(loop.loopId, 1, "r1", 2);
+    expect(new LoopStore(db).get(loop.loopId)!.checkpointState).toEqual({ done: ["a"], remaining: ["b"], artifacts: [], unconfirmed: ["mail"] });
+    const c2 = store.claimDue(200_000)!;
+    store.block(c2.loopId, c2.generation, c2.requestId!, "Run outcome requires reconciliation", 200_001);
+    expect(store.get(loop.loopId)!.checkpointState?.unconfirmed).toEqual(["mail"]);
+    store.control(loop.loopId, store.get(loop.loopId)!.revision, "resume", 200_002);
+    expect(store.get(loop.loopId)!.checkpointState?.unconfirmed).toEqual(["mail"]);
+    const c3 = store.claimDue(200_003)!;
+    store.wait(c3.loopId, c3.generation, { wakeAt: 400_000, checkpoint: "c3", summary: "s" }, 200_004);
+    store.settle(c3.loopId, c3.generation, c3.requestId!, 200_005);
+    expect(store.get(loop.loopId)!.checkpointState).toBeNull();
+    const c4 = store.claimDue(500_000)!;
+    store.complete(c4.loopId, c4.generation, "done", 500_001);
+    store.settle(c4.loopId, c4.generation, c4.requestId!, 500_002);
+    expect(store.get(loop.loopId)!.status).toBe("completed");
+  });
+});

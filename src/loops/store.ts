@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Database } from "bun:sqlite";
+import { checkpointStateOf, parseCheckpointState } from "./checkpoint-state.ts";
+import type { CheckpointState } from "./protocol.ts";
 
 export type LoopStatus = "running" | "waiting" | "pausing" | "paused" | "stopping" | "stopped" | "completed" | "blocked";
 export interface LoopRecord {
@@ -8,9 +10,13 @@ export interface LoopRecord {
   summary: string; checkpoint: string | null; lastError: string | null; updatedAt: number;
   /** Host-written reason this loop was blocked, retained from an owner resume until the next cycle settles, blocks or stops. */
   resumedBlockReason: string | null;
+  /** Structured part of the last `wait` checkpoint (replaced on each wait, retained like the checkpoint). */
+  checkpointState: CheckpointState | null;
+  /** Revision at which the owner was last told this loop is blocked; null before the first notice. */
+  blockNotifiedRevision: number | null;
 }
-type Row = { loop_id: string; conversation_key: string; agent_id: string; goal: string; resources: string; source: string; session_key: string; status: LoopStatus; revision: number; generation: number; request_id: string | null; next_wake_at: number | null; summary: string; checkpoint: string | null; last_error: string | null; updated_at: number; intent: string | null; wake_requested: number; resumed_block_reason: string | null };
-function record(r: Row): LoopRecord { return { loopId: r.loop_id, conversationKey: r.conversation_key, agentId: r.agent_id, goal: r.goal, resources: JSON.parse(r.resources), source: JSON.parse(r.source), sessionKey: r.session_key, status: r.status, revision: r.revision, generation: r.generation, requestId: r.request_id, nextWakeAt: r.next_wake_at, summary: r.summary, checkpoint: r.checkpoint, lastError: r.last_error, updatedAt: r.updated_at, resumedBlockReason: r.resumed_block_reason ?? null }; }
+type Row = { loop_id: string; conversation_key: string; agent_id: string; goal: string; resources: string; source: string; session_key: string; status: LoopStatus; revision: number; generation: number; request_id: string | null; next_wake_at: number | null; summary: string; checkpoint: string | null; last_error: string | null; updated_at: number; intent: string | null; wake_requested: number; resumed_block_reason: string | null; checkpoint_state: string | null; block_notified_revision: number | null };
+function record(r: Row): LoopRecord { return { loopId: r.loop_id, conversationKey: r.conversation_key, agentId: r.agent_id, goal: r.goal, resources: JSON.parse(r.resources), source: JSON.parse(r.source), sessionKey: r.session_key, status: r.status, revision: r.revision, generation: r.generation, requestId: r.request_id, nextWakeAt: r.next_wake_at, summary: r.summary, checkpoint: r.checkpoint, lastError: r.last_error, updatedAt: r.updated_at, resumedBlockReason: r.resumed_block_reason ?? null, checkpointState: parseCheckpointState(r.checkpoint_state ?? null), blockNotifiedRevision: r.block_notified_revision ?? null }; }
 const terminal = ["completed", "stopped"];
 export class LoopStore {
   constructor(private readonly db: Database) {
@@ -22,6 +28,12 @@ export class LoopStore {
     const columns = db.query<{name:string},[]>("PRAGMA table_info(agent_loops)").all();
     if (!columns.some(c => c.name === "wake_requested")) db.exec("ALTER TABLE agent_loops ADD COLUMN wake_requested INTEGER NOT NULL DEFAULT 0");
     if (!columns.some(c => c.name === "resumed_block_reason")) db.exec("ALTER TABLE agent_loops ADD COLUMN resumed_block_reason TEXT");
+    if (!columns.some(c => c.name === "checkpoint_state")) db.exec("ALTER TABLE agent_loops ADD COLUMN checkpoint_state TEXT");
+    if (!columns.some(c => c.name === "block_notified_revision")) {
+      db.exec("ALTER TABLE agent_loops ADD COLUMN block_notified_revision INTEGER");
+      // Loops blocked before this column existed are not new events; only later blocks are announced.
+      db.exec("UPDATE agent_loops SET block_notified_revision=revision WHERE status='blocked'");
+    }
   }
   private row(id: string): Row | null { return this.db.query<Row, [string]>("SELECT * FROM agent_loops WHERE loop_id=?").get(id); }
   get(id: string): LoopRecord | null { const row = this.row(id); return row ? record(row) : null; }
@@ -57,6 +69,14 @@ export class LoopStore {
     const lease=this.schedulerLease();
     return !!lease && lease.owner===owner && lease.expires_at>now;
   }
+  /** Blocked loops whose current block (revision) the owner has not been told about. A resumed-then-blocked-again loop has a new revision. */
+  unnotifiedBlocked(limit = 50): LoopRecord[] {
+    return this.db.query<Row,[number]>("SELECT * FROM agent_loops WHERE status='blocked' AND (block_notified_revision IS NULL OR block_notified_revision<revision) ORDER BY updated_at LIMIT ?").all(limit).map(record);
+  }
+  /** True for exactly one caller per block event, so a second reconciler observes false. Only a still-blocked revision can be marked. */
+  markBlockNotified(id: string, revision: number): boolean {
+    return this.db.query("UPDATE agent_loops SET block_notified_revision=? WHERE loop_id=? AND status='blocked' AND revision=? AND (block_notified_revision IS NULL OR block_notified_revision<?)").run(revision,id,revision,revision).changes === 1;
+  }
   /** Parent-only enumeration; callers must authorize each source before exposing it. */
   all(): LoopRecord[] { return this.db.query<Row,[]>("SELECT * FROM agent_loops ORDER BY updated_at DESC").all().map(record); }
   unfinished(): LoopRecord[] { return this.db.query<Row,[]>("SELECT * FROM agent_loops WHERE status IN ('running','pausing','stopping')").all().map(record); }
@@ -90,10 +110,10 @@ export class LoopStore {
       return this.get(id)!;
     }).immediate();
   }
-  wait(id: string, generation: number, intent: { wakeAt: number; checkpoint: string; summary: string }, now: number): number {
+  wait(id: string, generation: number, intent: { wakeAt: number; checkpoint: string; summary: string; state?: CheckpointState | null }, now: number): number {
     if (!Number.isFinite(intent.wakeAt) || intent.wakeAt <= now || !Number.isFinite(now)) throw new Error("invalid_wake");
     const wakeAt = Math.max(intent.wakeAt, now + 15000);
-    const changed = this.db.query("UPDATE agent_loops SET intent=?,updated_at=? WHERE loop_id=? AND generation=? AND status='running' AND intent IS NULL").run(JSON.stringify({ kind: "wait", wakeAt, checkpoint: intent.checkpoint, summary: intent.summary }), now,id,generation).changes;
+    const changed = this.db.query("UPDATE agent_loops SET intent=?,updated_at=? WHERE loop_id=? AND generation=? AND status='running' AND intent IS NULL").run(JSON.stringify({ kind: "wait", wakeAt, checkpoint: intent.checkpoint, summary: intent.summary, state: checkpointStateOf(intent.state ?? {}) }), now,id,generation).changes;
     if (!changed) throw new Error("cycle_not_active"); return wakeAt;
   }
   complete(id: string, generation: number, summary: string, now: number): void {
@@ -102,9 +122,9 @@ export class LoopStore {
   settle(id: string, generation: number, requestId: string, now: number): LoopRecord {
     return this.db.transaction(() => {
       const row = this.row(id); if (!row || row.generation !== generation || row.request_id !== requestId || !["running","pausing","stopping"].includes(row.status)) throw new Error("stale_cycle");
-      const intent = row.intent ? JSON.parse(row.intent) as {kind:string; wakeAt?:number; checkpoint?:string; summary?:string} : null;
+      const intent = row.intent ? JSON.parse(row.intent) as {kind:string; wakeAt?:number; checkpoint?:string; summary?:string; state?:CheckpointState|null} : null;
       let status: LoopStatus = row.status === "pausing" ? "paused" : row.status === "stopping" ? "stopped" : intent?.kind === "wait" ? "waiting" : intent?.kind === "complete" ? "completed" : "blocked";
-      this.db.query("UPDATE agent_loops SET status=?,revision=revision+1,request_id=NULL,next_wake_at=?,summary=?,checkpoint=?,last_error=?,intent=NULL,wake_requested=0,resumed_block_reason=NULL,updated_at=? WHERE loop_id=?").run(status,status === "waiting" ? (row.wake_requested ? now : intent!.wakeAt!) : null,intent?.summary ?? row.summary,intent?.checkpoint ?? row.checkpoint,status === "blocked" ? "Run ended without a wait or completion intent" : status === "paused" ? row.last_error : null,now,id);
+      this.db.query("UPDATE agent_loops SET status=?,revision=revision+1,request_id=NULL,next_wake_at=?,summary=?,checkpoint=?,checkpoint_state=?,last_error=?,intent=NULL,wake_requested=0,resumed_block_reason=NULL,updated_at=? WHERE loop_id=?").run(status,status === "waiting" ? (row.wake_requested ? now : intent!.wakeAt!) : null,intent?.summary ?? row.summary,intent?.checkpoint ?? row.checkpoint,intent?.kind === "wait" ? (intent.state ? JSON.stringify(intent.state) : null) : row.checkpoint_state,status === "blocked" ? "Run ended without a wait or completion intent" : status === "paused" ? row.last_error : null,now,id);
       this.db.query("UPDATE agent_loop_cycles SET ended_at=? WHERE loop_id=? AND generation=? AND request_id=? AND ended_at IS NULL").run(now,id,generation,requestId);
       return this.get(id)!;
     }).immediate();
