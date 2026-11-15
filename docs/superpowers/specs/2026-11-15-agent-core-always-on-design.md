@@ -111,13 +111,30 @@ Runtime answers and is specified when those are in.
     does not re-derive the input from Agent, skill or policy state that changed meanwhile. Status reads return
     `waiting_for_input` from the record instead of failing the task; the places that treat "not tracked" as dead
     (artifact retention, detached-call reconciliation, the revoked branch) check it first.
-  - **C1c Takeover.** The runtime slot is owned by a per-process nonce and has no adoption path by design; the fences
-    exist so that no second process acts on a run its old owner may still be executing. C1 adds one narrow primitive:
-    re-own a `bound` slot under a new generation for the same Runtime run, allowed only when the executor reports that
-    run as `waiting_user` (nothing is executing, which is what the fence protects). The answer path then re-authorizes
-    (mode, revocation, Agent revision, account enabled, gate), rehydrates the task from the record, and dispatches
-    with the reply correlation id; the executor registers the run's original client request id so the resumed run
-    keeps its personal tools and capability bindings. The Runtime's own `reply_question` continues the same run.
+  - **C1c A park closes the execution round; a reply starts a new one.** The runtime slot is owned by a per-process
+    nonce and has no adoption path by design, so that no second process acts on a run its old owner may still be
+    executing. We keep that rule. Instead of re-owning a slot, the original owner closes the round when the run parks:
+    the executor releases its run record without cancelling the Runtime run (new link method), the parent ends the
+    round's admission and closes the slot through the existing owner-only path. The task stays non-final, represented
+    by the park record. A reply, in the same process or after a restart, reserves the next slot generation and sends
+    a fresh dispatch on the same durable session; the Runtime's `reply_question` continues the same run and the store
+    already accepts a new generation binding the same logical ids. There is one path, not a normal one and a restart
+    one. Requirements that follow from the code:
+    - The dispatch carries the run's original correlation id and instruction revision, so the new executor record is
+      registered under the client request id the Runtime run was created with. Without it the resumed run silently
+      loses personal tools and capability bindings.
+    - Every run that may park has a durable session key. Where the admission supplies none, a per-task key is derived
+      and sent on the wire only.
+    - Round state on the task (claim, connection, binding, hook, admission ref, run ref) is reset per round; the
+      Runtime run id, round counter and reply count are kept. Operations and approvals become per round.
+    - The round counter and already-shown output ids are restored from the run-event log, whose dedupe is keyed by
+      round.
+    - A missing base id, a missing session, or a rotated session fails the reply loudly. It must never fall through
+      to a brand-new run.
+    - Known limit of the first version: knowledge scopes and MCP mounts are prepared once per run and referenced by
+      name from the Runtime run. They are kept across a park in the same process. After a restart they are gone, so a
+      parked task that holds them ends with a clear reason instead of continuing. Making those scopes re-preparable
+      is a follow-up slice (C1e).
   - **C1d Expiry and cancel.** A sweep ends a parked task whose expiry passed or whose Runtime run is no longer
     parked, through a new link method that cancels by Runtime run id, and closes the slot. Card clicks and channel
     replies that arrive between restart and rehydration are held, not rejected for good.
