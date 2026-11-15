@@ -76,8 +76,8 @@ if (supportsManagement(await client.meta())) await run(client, { agent, input: "
 
 A **Change** is the host-held, frozen record of one configuration write. Everything in it is written by the host (never by a
 model): `summary`, `items` (`label`, `action`, `before`, `after`, and `text` = the full value where `after` was clipped, such as an
-Agent's instructions), `tier` (`direct` applied at once, `confirm` waits for you), `state`, `digest`, `expiresAt` (10 minutes while
-pending) and `undoable`. `fields` is reserved and always empty. Needs a management-preset key and your own account
+Agent's instructions), `tier` (`direct` applied at once, `confirm` waits for you), `state`, `digest`, `expiresAt` (72 hours while
+pending: as long as a parked question waits) and `undoable`. `fields` is reserved and always empty. Needs a management-preset key and your own account
 (`supportsChanges(meta)`); a usage key gets `scope_required`.
 
 ```ts
@@ -97,8 +97,11 @@ if (supportsChanges(await client.meta())) {
 
 `update_agent` through a Change takes the fields a conversation may change (name, model, instructions, serviceProfile,
 thinkingEffort, knowloomKbs, mcpServers, enabled). Only an applied Agent definition change is undoable; others report
-`undoable: false`. Applied Changes are kept for 24 hours and pending ones expire after 10 minutes; they live in the server's
-memory, so a server restart forgets them. A run that asked for `management` also reports the Changes its model proposed as
+`undoable: false`. Changes are kept in the server's database, so a server restart keeps them: pending ones stay decidable
+(by id, with their digest) for 72 hours and then end `expired`, never applied; ended ones stay listable and undoable for 24 hours
+(your own app's) or 72 hours (those a run's model proposed). A Change can be decided after the run that proposed it has ended or
+the server restarted: it is applied as frozen, with the same stale and digest checks, and its `outcome` says the run was not told.
+A run that asked for `management` also reports the Changes its model proposed as
 `run.changes` (the older `run.selfApprovals` is unchanged); the model never sees a Change id or digest.
 
 **Instructions need you, skills need you.** A model's change to an Agent's `instructions` (in a conversation, or the Agent editing
