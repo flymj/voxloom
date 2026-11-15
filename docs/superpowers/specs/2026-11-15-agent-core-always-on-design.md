@@ -1,0 +1,148 @@
+# One Agent core that stays alive — design
+
+Date: 2026-11-15. Status: accepted (owner decision delegated), slices below.
+
+## 1. Goal
+
+A VoxLoom Agent is reached through several form factors: the digital twin, a DingTalk agent, Flybots and Aerie TUI
+(both through the Agent API and `@voxloom/agent-client`), plus A2A, the task connector, schedules and continuous tasks.
+They should share one core whose tasks survive waiting, restarts and hand-offs, so that a reliability or behaviour
+improvement is made once and every form factor gets it.
+
+"Always-on" here means: a task may live for days as a chain of short runs; waiting is a durable state, not a live call
+stack; and "done", "handed to the channel" and "accepted by the channel" are separate recorded facts.
+
+## 2. Where we are (2026-11-15, `50153e5f`)
+
+**One admission funnel already exists.** `PersonalToolsService.#admitAndStart` → `#scheduleExecution` in
+`src/accounts/personal-tools/service.ts` is entered by `createTask` (Console, MCP, Agent API and therefore the SDK),
+`admitDigitalTwinTask`, `admitDigitalTwinInstanceTask`, `admitChannelTask` (DingTalk private tasks, Workbench),
+`admitA2aTask`, `admitConnectorTask`, `admitPersonalLoopCycle` and `admitScheduledTask`. This is the Agent core.
+
+**What is not shared:**
+
+| Area | Today |
+|---|---|
+| Live task state | The in-memory `Tracked` record holds the parked question, its click token, the reply count and the deadline. A restart loses it; the task is failed (`console_restarted`) the next time its status is read. |
+| Waiting | Questions end the run and resume the same Runtime run, but only while the process lives. Tool approvals hold a Promise inside the authorize call (`parent-port.ts`). Runtime-side waits the host cannot answer are failed as `unanswerable_wait_*`. |
+| Outcome | Only the digital twin can finish silently (`NO_REPLY`) or hold a result for approval. Every other completion is delivered. |
+| Delivery | Twin drafts, the channel-ledger outbox, task cards (stream pump) and Agent API events each have their own retry and "uncertain send" rules. The long-answer tail is sent from memory. |
+| Continuous tasks | `agent_loops` is durable and well fenced, but `blocked` has no exit other than stop. |
+| A second engine | `Dispatcher.#processInbox` runs DingTalk group/direct conversation installations and the chat provider straight on the Runtime, with its own inbox, outbox and cards. Its inbox terminal updates carry no lease fence. |
+
+**The Runtime already supports durable suspension.** Run statuses `waiting_user`, `waiting_approval`, `waiting_process`,
+`waiting_review`; pending tool calls stored in the transcript snapshot and re-dispatched under their original request
+ids on resume; a journal-backed approval continuation store with a resume lease; `reply_question` re-queues the same
+run. Startup recovery leaves parked runs alone. VoxLoom uses this only for questions and creates sessions with
+`approval_mode: "full_access"`. The gap is on the host side.
+
+## 3. Decisions
+
+1. **The task service is the one Agent core.** Form factors are adapters with three jobs: turn their input into an
+   admission, present run events, and deliver the outcome or collect an answer. No adapter keeps its own notion of
+   waiting or of "what happened to this task".
+2. **The dispatcher stays a short-answer lane.** It is not migrated into the core now. Its runs are expected to end
+   within one turn; anything that waits or lives long goes through the core. It gets the inbox lease fence and nothing
+   else from this program. Folding it in is a separate decision.
+3. **Three kinds of waiting, three carriers, one host record.**
+   - Waiting for time or the next check: the continuous-task store (`agent_loops`).
+   - Waiting mid-run for a person: the Runtime's parked run.
+   - Waiting to release a finished result: a held outcome (today's twin draft).
+   The host keeps one durable record of "this task is parked, on what, who may answer, until when" for the second
+   kind, instead of fields on `Tracked`. It does not re-implement the Runtime's continuation.
+4. **Every non-terminal state has an exit, and every wait has an expiry.** No state may be reachable from which the
+   only move is to abandon the task.
+5. **A restart never decides a task's fate by itself.** A parked task stays parked. A task that was executing becomes
+   "interrupted, needs reconciliation", which the owner (or, where provably safe, the host) can continue.
+6. **Outcomes are typed.** Every run ends as one of: `notify` (there is something worth the person's attention),
+   `silent` (done, nothing worth interrupting for), `needs_decision` (question or held result), `failed` or
+   `uncertain` (must be checked, never reported as silent success). Adapters map these to their channel; the twin's
+   `NO_REPLY` and draft approval become instances.
+7. **Delivery records what the channel can prove:** queued, accepted, uncertain. No "read" state without a receipt.
+   A send that may have happened is not blindly repeated when a repeat could mislead; a labelled continuation chunk is
+   the one place a duplicate is preferred to a hole.
+8. **Fences follow the existing house pattern** (owner or generation on every terminal write), as in
+   `ChannelTaskLedger.settleIntake`, `LoopStore.settle` and the twin draft's revision + digest.
+
+## 4. Invariants (the shared contract)
+
+1. An upstream stage finishes its hand-off only after the downstream stage holds a durable, queryable receipt.
+2. A worker that lost its lease cannot change state owned by its successor.
+3. A retry distinguishes "certainly not executed" from "possibly executed".
+4. "Event consumed", "task finished" and "result accepted by the channel" are recorded separately.
+5. Every non-terminal state has an exit.
+6. A wait can be answered by a process that did not create it.
+7. An answer is re-authorized when it arrives; an old approval never revives a revoked permission.
+
+## 5. Slices
+
+Step 1 is local repairs that hold regardless of the later shape. Step 2 is the core lifecycle. Step 3 depends on
+Runtime answers and is specified when those are in.
+
+### Step 1 — reliability repairs
+
+- **R1 Long-answer tail is durable.** The continuation of an answer that does not fit the card is recorded before the
+  terminal card is considered delivered, sent chunk by chunk with retry, and resumed after a restart from the first
+  chunk not accepted. The visibility re-check stays at send time. A chunk whose send outcome is unknown is sent again
+  (decision 7). The plain-message fallback stops resending chunks that were already accepted.
+- **R2 Continuous tasks can leave `blocked`.** The owner can continue a blocked task; it returns to `waiting` with its
+  checkpoint, and the next cycle is told that the previous one ended without a confirmed outcome and why, so it checks
+  before repeating anything. No automatic replay.
+- **R3 Inbox terminal writes are fenced.** `complete`, `retry` and `dead` succeed only for the current lease
+  (`lease_owner` + `attempt_count`). A stale holder's write is a no-op that it can detect. Unleased callers get a
+  separate, explicit entry point.
+- **R4 A failed private-task hand-off is retried.** Submission is idempotent on the message identity, so "unknown" and
+  "transient" are handled the same way: retry with backoff up to the attempt limit, then tell the person. Only invalid
+  input ends the hand-off immediately.
+
+### Step 2 — core lifecycle
+
+- **C1 Parked tasks survive a restart.** A durable park record (task, Runtime run and session, question, click token,
+  reply count, deadline policy, expiry). At startup or first read, a task whose run is still parked in the Runtime is
+  rehydrated instead of failed; the reply path is unchanged. Questions get an expiry, after which the task ends with a
+  clear reason and the session is released.
+- **C2 Typed outcomes with silence.** The outcome kinds of decision 6 on the core's result path. Schedules and
+  continuous tasks may end `silent`. A recurring task's next run receives a short record of what was last delivered,
+  derived from delivery records, so it can report only what changed.
+- **C3 Interrupted is not failed.** A task that was executing at restart becomes `interrupted` with the Runtime's
+  reconciliation state surfaced; the owner can continue or end it.
+
+### Step 3 — waiting for approval without a live call (needs Runtime answers)
+
+Open questions for the Runtime before this is specified:
+
+1. Does a `personal_authority` wait (the execution port returning `wait`) survive a process restart?
+2. What does embedded mode need in place of the missing checkpoint coordinator that forces `full_access`?
+3. The submission digest includes a build-derived `activation_id`; does a replay after an upgrade conflict?
+4. With the `agent_loop` program and no backup model, the snapshot is not written before tool dispatch; how does a
+   crash recovery line up with "do not redo an executed step"?
+
+### Later
+
+- One delivery port shared by twin, channel, card and API adapters, with the `uncertain` state on the two main
+  outboxes.
+- Evidence for extracted memory facts: a quoted span that the host verifies is in the user's message.
+- A minimal structure for the continuous-task checkpoint, aligned with the Runtime's existing summary slots.
+- Prompt-cache measurement before any change to how instruction blocks are submitted.
+- Pacing policy (quiet hours, digests) once `silent` exists.
+
+## 6. Out of scope
+
+- A generic `defer` protocol. The Runtime's wait model already covers more than it.
+- Merging ledgers or adding a message broker.
+- Extending the twin draft store into step continuation.
+- "Delivered" and "read" delivery states.
+- A separate "already told" system; it is derived from delivery records.
+
+## 7. Acceptance scenarios
+
+| Scenario | Must hold |
+|---|---|
+| Long answer, send fails or process exits mid-tail | Accepted chunks are known; the rest are sent after recovery; the answer is not resent whole |
+| Continuous task, restart during a cycle | Task is blocked with a reason; the owner continues it from its checkpoint |
+| Event loop stalls past the inbox lease | The re-claimed inbox produces no second visible effect; the stale completion is a no-op |
+| Private-task ledger briefly unavailable | The message becomes a task once the ledger is back, exactly once |
+| Question asked, overnight, restart in between | Task still waits; the answer continues the same run |
+| Question never answered | Task ends at expiry with a clear reason |
+| Recurring check, nothing changed | No message; when something changes, only the change is reported |
+| Permission revoked while waiting | The answer is refused; the old approval grants nothing |
