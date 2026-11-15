@@ -109,6 +109,22 @@ test("another live scheduler cannot fence a running cycle; expired owner takeove
  } finally {a.close();b.close();require("node:fs").rmSync(root,{force:true});}
 });
 
+test("takeover leaves a cycle whose task is durably parked on a question, and still blocks one that is not",()=>{
+ const root=import.meta.dir + "/.loop-parked-test-"+crypto.randomUUID()+".sqlite";
+ const a=new Database(root), b=new Database(root);
+ try {
+  const first=new LoopStore(a), second=new LoopStore(b);
+  const s1=new LoopScheduler(first,{authorize:async()=>true,admit:async()=>{}});
+  s1.recover(0);
+  const parked=first.start({conversationKey:"parked",agentId:"a",goal:"g",source:{},sessionKey:"s1",requestId:"r-parked",now:1});
+  const lost=first.start({conversationKey:"lost",agentId:"a",goal:"g",source:{},sessionKey:"s2",requestId:"r-lost",now:1});
+  const s2=new LoopScheduler(second,{authorize:async()=>true,admit:async()=>{},parked:loop=>loop.requestId==="r-parked"});
+  s2.recover(30001);
+  expect(second.get(parked.loopId)?.status).toBe("running");
+  expect(second.get(lost.loopId)?.status).toBe("blocked");
+ } finally {a.close();b.close();require("node:fs").rmSync(root,{force:true});}
+});
+
 test("an expired owner cannot silently renew an old running cycle",()=>{
  const store=new LoopStore(new Database(":memory:"));
  const scheduler=new LoopScheduler(store,{authorize:async()=>true,admit:async()=>{}});

@@ -2,6 +2,7 @@
  * Fixed, host-authored Chinese texts a channel sends back. Pure, no I/O. No model text passes through this module except
  * the explicit `result` / `question` bodies the caller hands in; reason codes are fixed identifiers, shown in parentheses.
  */
+import { PARK_TTL_HOURS } from "./park-store.ts";
 export type ChannelRejectionCode =
   | "sender_not_allowed" | "agent_unavailable" | "agent_changed" | "input_invalid" | "rehearsal_mode" | "service_unavailable"
   | "local_execution_enabled" | "console_not_isolated" | "ingress_not_isolated" | "dedicated_executor_required"
@@ -89,6 +90,11 @@ const REASONS: Record<string, Reason> = {
   personal_agent_unavailable: { sentence: "这个 Agent 当前不可运行，任务没有开始。", resumable: true },
   personal_model_unavailable: { sentence: "模型当前不可用，任务没有开始。", resumable: true },
   console_restarted: { sentence: "Console 重启时任务仍在进行，已被中断。", resumable: true },
+  interrupted_by_restart: { sentence: "Console 重启时任务仍在进行，已被中断；部分步骤可能已经生效，系统没有自动重做任何步骤，请先核对结果。", resumable: true },
+  question_expired: { sentence: `这个问题在 ${PARK_TTL_HOURS} 小时内没有收到回复，任务已结束。`, resumable: false },
+  park_scope_lost: { sentence: "等待你回复期间 Console 重启了，任务用到的知识库或工具连接已失效，无法接着做，任务已结束。请重新发起。", resumable: false },
+  park_continuation_lost: { sentence: "等待回复的运行已无法继续（执行服务已丢失它），任务已结束。", resumable: false },
+  park_record_failed: { sentence: "无法保存任务的等待状态，任务已结束。", resumable: true },
   owner_cancelled: { sentence: "任务已取消。", resumable: false },
   execution_not_configured: { sentence: "此实例没有配置任务执行功能。", resumable: false },
   personal_executor_unavailable: { sentence: "执行服务未连接，任务没有开始。", resumable: true },

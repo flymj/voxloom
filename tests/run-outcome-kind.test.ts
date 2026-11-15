@@ -5,13 +5,22 @@ import { join } from "node:path";
 import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
 import { TWIN_NO_REPLY, isTwinSilentResult } from "../src/accounts/personal-tools/digital-twin/response-policy.ts";
 import {
-  NO_REPLY, PREVIOUS_DELIVERY_MAX_CHARS, SILENCE_INSTRUCTION, canonicalJson, decideOutcomeKind, isSilentResult, previousDeliveryBlock, silenceAllowed, silenceInstruction,
+  NO_REPLY, PREVIOUS_DELIVERY_MAX_CHARS, SILENCE_INSTRUCTION, canonicalJson, decideOutcomeKind, isInterruptedReason, isSilentResult, previousDeliveryBlock, silenceAllowed, silenceInstruction,
 } from "../src/accounts/personal-tools/run-outcome-kind.ts";
 import { silentRunInstructions } from "../src/accounts/personal-tools/silent-run-instructions.ts";
 
 const A = "11111111-1111-4111-8111-111111111111";
 const NOW = Date.parse("2026-10-07T00:00:00Z");
 const DAY = 86_400_000;
+
+test("an interrupted failure is uncertain, never an ordinary failure; an ordinary failure stays failed", () => {
+  expect(decideOutcomeKind({ status: "failed", text: null, silenceAllowed: false, interrupted: true })).toBe("uncertain");
+  expect(decideOutcomeKind({ status: "failed", text: null, silenceAllowed: true, interrupted: true })).toBe("uncertain");
+  expect(decideOutcomeKind({ status: "failed", text: null, silenceAllowed: false })).toBe("failed");
+  expect(isInterruptedReason("interrupted_by_restart")).toBe(true);
+  expect(isInterruptedReason("console_restarted")).toBe(true);
+  expect(isInterruptedReason("runtime_failed")).toBe(false);
+});
 
 describe("sentinel", () => {
   test("only the entire trimmed answer is silent; the twin shares the same rule", () => {

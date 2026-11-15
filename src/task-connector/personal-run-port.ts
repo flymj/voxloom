@@ -1,5 +1,6 @@
 import type { PersonalToolsService } from "../accounts/personal-tools/service.ts";
 import { PersonalControlError } from "../accounts/personal-tools/control-validation.ts";
+import { isInterruptedReason } from "../accounts/personal-tools/run-outcome-kind.ts";
 import { RunAdmissionError, type RunSnapshot, type TaskRunPort } from "./ports.ts";
 
 type RunService = Pick<PersonalToolsService, "admitConnectorTask" | "task" | "channelTaskOutcome" | "taskEventsPage" | "replyChannelTask" | "cancelTask">;
@@ -38,7 +39,7 @@ export function createPersonalRunPort(service: RunService): TaskRunPort {
         case "completed": return snapshot("completed", { resultText: outcome.resultText });
         case "cancelled": return snapshot("cancelled", { reason: outcome.reason });
         case "failed":
-          if (outcome.reason === "console_restarted" || outcome.reason === "stream_lost") return snapshot("interrupted", { reason: outcome.reason });
+          if (isInterruptedReason(outcome.reason) || outcome.reason === "stream_lost") return snapshot("interrupted", { reason: outcome.reason });
           return snapshot("failed", { reason: outcome.reason });
         case "unknown":
         case "unavailable": return snapshot("unknown", { reason: outcome.reason ?? outcome.status });

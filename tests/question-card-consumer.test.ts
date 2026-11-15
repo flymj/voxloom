@@ -40,6 +40,12 @@ test("consumer rejects a stale choice after a crash already resumed its question
  try{await consumer.tick();expect(calls).toBe(0);expect(f.queue.listPending()).toHaveLength(0);}finally{await consumer.stop();f.clean();}
 });
 
+test("consumer keeps retrying a transient failure inside the retry window and rejects the click once the window is over",async()=>{
+ const f=fixture();let calls=0;const clock={t:1_000};
+ const consumer=createQuestionCardActionConsumer({...f.ports,retryWindowMs:10_000,now:()=>clock.t,replyChoice:async()=>{calls++;throw new PersonalControlError("UNAVAILABLE");}});
+ try{await consumer.tick();clock.t+=9_000;await consumer.tick();expect(f.queue.listPending()).toHaveLength(1);clock.t+=2_000;await consumer.tick();expect(calls).toBe(3);expect(f.queue.listPending()).toHaveLength(0);}finally{await consumer.stop();f.clean();}
+});
+
 for (const code of ["CONFLICT","NOT_FOUND","INVALID_INPUT"] as const) test(`consumer permanently rejects ${code} choices`,async()=>{
  const f=fixture();const consumer=createQuestionCardActionConsumer({...f.ports,replyChoice:async()=>{throw new PersonalControlError(code);}});
  try{await consumer.tick();expect(f.queue.listPending()).toHaveLength(0);}finally{await consumer.stop();f.clean();}

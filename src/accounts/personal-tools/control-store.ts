@@ -10,6 +10,7 @@ import { twin36MigrationPolicy } from './digital-twin/knowledge-migration.ts';
 import { historyArgv } from './digital-twin/history-parser.ts';
 import {TWIN_CATCHUP_SCHEMA, type TwinCatchupWindow} from "./digital-twin/catchup-store.ts";
 import { LoopStore } from "../../loops/store.ts";
+import { TaskParkStore } from "./park-store.ts";
 import { TWIN_SCHEMA, TWIN_TRANSPORT_SCHEMA, TWIN_DELIVERY_SCHEMA, TWIN_NOTICE_SCHEMA, TwinStore } from "./digital-twin/store.ts";
 import { DWS_CONTRACT_PROBES } from "./digital-twin/contract-probes.ts";
 import type { TwinSendInput } from "./digital-twin/dws-port.ts";
@@ -822,6 +823,7 @@ export class PersonalControlStore {
   readonly #db: Database;
   #schedules: PersonalScheduleStore | null = null;
   #loops: LoopStore | null = null;
+  #parks: TaskParkStore | null = null;
   #plugins: PluginRegistryStore | null = null;
   #collaboration: PersonalCollaborationStore | null = null;
   #a2aInbound: A2aInboundStore | null = null;
@@ -1113,6 +1115,22 @@ export class PersonalControlStore {
       if (this.#closed || this.#readOnly) fail("UNAVAILABLE");
       return this.#loops ??= new LoopStore(this.#db);
     });
+  }
+  /** Durable records of tasks parked on a question with their round closed (C1b); same database, additive table. */
+  parks(): TaskParkStore {
+    return guarded(() => {
+      if (this.#closed || this.#readOnly) fail("UNAVAILABLE");
+      return this.#parks ??= new TaskParkStore(this.#db);
+    });
+  }
+  /**
+   * Requests whose runtime slot is not closed: the runs a previous process left open (C3). Plain read, no account gate: the caller
+   * only fences (`beginRuntimeRecovery`), which a disabled owner may also undergo.
+   */
+  openRuntimeSlots(limit: number): Array<{ userId: string; requestId: string; phase: "reserved" | "starting" | "bound" | "cleanup_pending" }> {
+    return guarded(() => this.#db.query<{ user_id: string; request_id: string; phase: "reserved" | "starting" | "bound" | "cleanup_pending" }, [number]>(
+      "SELECT user_id,request_id,phase FROM personal_runtime_slots WHERE phase<>'closed' ORDER BY rowid LIMIT ?").all(Math.max(1, Math.min(10_000, limit)))
+      .map(row => ({ userId: row.user_id, requestId: row.request_id, phase: row.phase })));
   }
   /** Personal schedules share this database; every method of the returned store is scoped by user id. */
   schedules(): PersonalScheduleStore {

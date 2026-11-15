@@ -45,6 +45,7 @@ describe("personal run port", () => {
     expect(await phase("waiting_for_input", { question: "which?" })).toMatchObject({ phase: "waiting_input", question: "which?" });
     expect(await phase("completed", { resultText: "done" })).toMatchObject({ phase: "completed", resultText: "done" });
     expect((await phase("failed", { reason: "console_restarted" })).phase).toBe("interrupted");
+    expect((await phase("failed", { reason: "interrupted_by_restart" })).phase).toBe("interrupted");
     expect((await phase("failed", { reason: "stream_lost" })).phase).toBe("interrupted");
     expect(await phase("failed", { reason: "model_error" })).toMatchObject({ phase: "failed", reason: "model_error" });
     expect((await phase("cancelled")).phase).toBe("cancelled");

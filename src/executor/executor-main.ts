@@ -69,6 +69,7 @@ import { LinkError } from "./link-protocol.ts";
 import { appendInstruction, reconcileInstructionBlocks, type InstructionCarrier } from "../runtime/instruction-blocks.ts";
 import { RuntimeHost, type GenericRunInput, type RuntimeRunResult } from "../runtime/runtime-host.ts";
 import { DURABLE_SESSION_PREFIX, ExecutorSessionStore } from "./session-store.ts";
+import { ExecutorParkFile } from "./park-file.ts";
 import type { PersonalKnowledgeGrant } from "./knowledge.ts";
 import { mcpMountInstruction, mcpMountServerName, type McpRunGrant } from "./mcp-mount.ts";
 import { LinkChannel, bunLinkSocketHandlers } from "./link-channel.ts";
@@ -369,8 +370,18 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
      * process released itself), keeps the private session busy for everyone but the run's own continuation, and keeps the scoped
      * resources (knowledge scope, MCP mount, loop run control) that the release deliberately did not touch. Bounded, memory only.
      */
-    const releasedParks = new Map<string, { runRef: string; sessionKey: string | null; knowledge: PersonalKnowledgeGrant | null; mcp: McpRunGrant | null; clientRequestIds: string[] }>();
+    const releasedParks = new Map<string, { runRef: string; sessionKey: string | null; knowledge: PersonalKnowledgeGrant | null; mcp: McpRunGrant | null; clientRequestIds: string[]; releasedAt: number }>();
     const RELEASED_PARKS_MAX = 1024;
+    // Kept across an executor restart (ids only; the knowledge/MCP scopes of a parked run belong to the parent process).
+    const parkFile = new ExecutorParkFile(join(paths.runtimeDataDir, "executor-parks.json"));
+    const persistParks = (): void => {
+      try {
+        parkFile.save([...releasedParks].map(([runtimeRunId, park]) => ({ runtimeRunId, runRef: park.runRef, sessionKey: park.sessionKey, clientRequestIds: park.clientRequestIds, releasedAt: park.releasedAt })));
+      } catch { /* a park that cannot be persisted is answered run_unknown after a restart, as before */ }
+    };
+    for (const park of parkFile.load(Date.now())) {
+      releasedParks.set(park.runtimeRunId, { runRef: park.runRef, sessionKey: park.sessionKey, knowledge: null, mcp: null, clientRequestIds: park.clientRequestIds, releasedAt: park.releasedAt });
+    }
     const preparations = new Map<string, PreparedPluginRunResources>();
     const hostProcessPath = {forRun(context:{runId:string;clientRequestId:string;sessionId:string}) {
       const record=byClient.get(context.clientRequestId);
@@ -1037,7 +1048,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
               registerPrivateModel(paths, record.runRef, record.privateModel);
             }
             const started = await execute(record, p.input);
-            if (continued !== undefined) releasedParks.delete(continued[0]);
+            if (continued !== undefined) { releasedParks.delete(continued[0]); persistParks(); }
             return started;
           }
           catch (error) {
@@ -1085,7 +1096,8 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
           // Never touches the Runtime run: no cancel, no scope release; only this process's bookkeeping goes.
           if (record.runtimeRunId !== null) {
             if (releasedParks.size >= RELEASED_PARKS_MAX) releasedParks.delete(releasedParks.keys().next().value!);
-            releasedParks.set(record.runtimeRunId, { runRef: record.runRef, sessionKey: record.sessionKey, knowledge: record.knowledge, mcp: record.mcp, clientRequestIds: [...record.clientRequestIds] });
+            releasedParks.set(record.runtimeRunId, { runRef: record.runRef, sessionKey: record.sessionKey, knowledge: record.knowledge, mcp: record.mcp, clientRequestIds: [...record.clientRequestIds], releasedAt: Date.now() });
+            persistParks();
           }
           prune(record, { parked: true });
           return {};
@@ -1126,6 +1138,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
           try { await runtime.cancelCodingTask({ runtimeRunId: p.runtimeRunId, operationId: `executor-cancel:${park.runRef}` }); } catch { throw new Error("run_failed"); }
           // Cancelled: the scoped resources the release kept are retired now, once, and the park no longer holds its session.
           releasedParks.delete(p.runtimeRunId);
+          persistParks();
           try { await releaseScoped(runtime, park); } catch { /* the grant revocation on the parent is the access fence */ }
           for (const id of park.clientRequestIds) loopRunControl.forget(id);
           return {};

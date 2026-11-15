@@ -4,7 +4,7 @@ import {
 } from "../src/accounts/personal-tools/channel-messages.ts";
 
 const REASONS = ["runtime_failed", "runtime_partial", "runtime_cancelled", "executor_disconnected", "executor_unavailable", "executor_run_failed",
-  "personal_agent_unavailable", "personal_model_unavailable", "unanswerable_wait_waiting_approval", "bind_failed_refused", "console_restarted",
+  "personal_agent_unavailable", "personal_model_unavailable", "unanswerable_wait_waiting_approval", "bind_failed_refused", "console_restarted", "interrupted_by_restart", "park_record_failed",
   "owner_cancelled", "execution_not_configured", "personal_executor_unavailable", "personal_boundary_unverified", "unexpected_error"];
 const GENERIC = failureText("zzz_unknown", "abcd1234").replace("zzz_unknown", "");
 
@@ -39,6 +39,17 @@ test("every reason has a specific sentence with the code, the short id and the t
   const unknown = failureText("zzz_unknown", "abcd1234");
   expect(unknown).toContain("zzz_unknown");
   expect(unknown).toContain("继续");
+});
+
+test("parked-task endings have their own honest sentences and offer no resume (the Runtime run is gone)", () => {
+  for (const reason of ["question_expired", "park_scope_lost", "park_continuation_lost"]) {
+    const text = failureText(reason, "abcd1234");
+    expect(text).toContain(`（${reason}）`);
+    expect(text.replace(reason, "")).not.toBe(GENERIC);
+    expect(text).not.toContain("回“继续”");
+  }
+  expect(failureText("question_expired", "abcd1234")).toContain("72 小时内没有收到回复");
+  expect(failureText("interrupted_by_restart", "abcd1234")).toContain("部分步骤可能已经生效");
 });
 
 test("model refusal explains the missing answer without claiming backup or completion", () => {
