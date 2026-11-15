@@ -477,6 +477,8 @@ export interface ExecutorLinkServerOptions {
 
 export interface ExecutorLinkServer {
   isLive(): boolean;
+  /** Runs the connected executor currently holds for this host (dispatched and not yet released); 0 when none is connected. A run parked on a question is released and not counted. */
+  activeRunCount(): number;
   /** Per authenticated connection: true verified, false explicit old executor, null probe still pending. */
   eventSupport(): boolean | null;
   /** Per authenticated connection: true when the executor knows run.release and dispatch `continuation`; false for an old one; null while probing. */
@@ -1353,6 +1355,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
 
   return {
     isLive: () => current !== null && current.live && !current.ended,
+    activeRunCount: () => current !== null && !current.ended ? current.runs.size : 0,
     eventSupport: () => current !== null && current.live && !current.ended ? current.eventSupport : null,
     parkSupport: () => current !== null && current.live && !current.ended ? current.parkSupport : null,
     pluginSupport:()=>current!==null&&current.live&&!current.ended?current.pluginSupported??null:null,

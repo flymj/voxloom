@@ -48,7 +48,9 @@ export interface PlatformPort {
    * provisions store like any other provider key and returned nowhere.
    */
   addModelProvider(input: { providerId: string; label: string; baseUrl: string; apiFormat: "openai" | "openai-responses" | "anthropic"; models: string[]; apiKey: string }): Promise<
-    { ok: true; created: boolean; defaultModel: DefaultModelSelection | null; defaultModelSet: boolean; restartRequired: boolean } | { ok: false; code: string; message: string }>;
+    { ok: true; created: boolean; defaultModel: DefaultModelSelection | null; defaultModelSet: boolean; restartRequired: boolean;
+      /** When the executor starts using the provider: "immediate" (replaced within seconds, nothing is running), "deferred" (replaced once running and parked tasks finish: `executorBusy` counts them), "restart_required" (the operator restarts it). Absent: unknown, treated as `restartRequired`. */
+      executorRefresh?: "immediate" | "deferred" | "restart_required"; executorBusy?: { liveRuns: number; parkedTasks: number } } | { ok: false; code: string; message: string }>;
   /** Agent exports accounts handed to the platform (E1). Absent where the deployment has no export service. */
   agentExports?: {
     list(state?: AgentExportState): AgentExportView[];

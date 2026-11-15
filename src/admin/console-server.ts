@@ -602,12 +602,19 @@ function stripUndefined<T extends Record<string, unknown>>(value: T): { [K in ke
   return Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined)) as { [K in keyof T]: Exclude<T[K], undefined> };
 }
 
+export interface ExecutorWork { liveRuns: number; parkedTasks: number; unknown: boolean }
+
 export interface AdminConsoleHost {
   origin: string;
   openUrl: string;
   token: string;
   /** Whether the shared executor link currently has a live executor connected (false when none is configured). */
   executorLive(): boolean;
+  /**
+   * What the shared executor process is doing for this host right now: runs it holds and tasks parked on a question (both end or become
+   * non-continuable if the process is replaced). `unknown` when either count cannot be read: callers treat that as busy, never idle.
+   */
+  executorWork(): ExecutorWork;
   stop(): Promise<void>;
 }
 
@@ -1008,6 +1015,12 @@ export async function startAdminConsole(options: {
   };
   // Personal tasks run only in the agent executor behind this link; null (not configured / refused) means `unavailable`.
   let executorLink: ExecutorLinkServer | null = null;
+  // The single authoritative reading of "is the shared executor busy": the link's held runs (every dispatch, whoever made it) and the
+  // personal service's parked tasks. `unknown` (a count cannot be read) is reported as such so a caller never mistakes it for idle.
+  const currentExecutorWork = (): ExecutorWork => {
+    const parked = personalService === null ? 0 : personalService.parkedTasksOnSharedExecutor();
+    return { liveRuns: executorLink?.activeRunCount() ?? 0, parkedTasks: parked ?? 0, unknown: parked === null };
+  };
   // Per-user dedicated executors (design §6A.3). A pool that is present but unreadable/invalid is empty AND closes the
   // shared executor (fail closed): nothing half-loaded, and no silent fall back to the one shared account.
   const executorPool = readExecutorPool(options.paths.root);
@@ -1804,8 +1817,14 @@ export async function startAdminConsole(options: {
           if (!added.ok) return added;
           // The supervised local executor (`voxloom up`) replaces itself when the model configuration changes; any other executor
           // (a service-managed one, `voxloom console`) reads it when it starts or reconnects, so the owner has to restart it.
+          // For the supervised executor the replacement waits until nothing runs and nothing is parked on it (up.ts): say which case this is.
+          const supervised = options.executor?.mode === "local";
+          const work = currentExecutorWork();
+          const busy = work.unknown || work.liveRuns > 0 || work.parkedTasks > 0;
           return { ok: true as const, created: added.created, defaultModel: added.defaultModel === null ? null : { providerId: added.defaultModel.providerId, model: added.defaultModel.model },
-            defaultModelSet: added.defaultModelSet, restartRequired: options.executor?.mode !== "local" };
+            defaultModelSet: added.defaultModelSet, restartRequired: !supervised,
+            executorRefresh: !supervised ? "restart_required" as const : busy ? "deferred" as const : "immediate" as const,
+            ...(supervised && busy ? { executorBusy: { liveRuns: work.liveRuns, parkedTasks: work.parkedTasks } } : {}) };
         },
         setDefaultModel: async (selection) => {
           const result = await mutateProvisionsRoot(options.paths.root, (current) => {
@@ -1932,6 +1951,7 @@ export async function startAdminConsole(options: {
       openUrl: `${origin}/#token=${encodeURIComponent(token)}`,
       token,
       executorLive: () => executorLink?.isLive() === true,
+      executorWork: () => currentExecutorWork(),
       stop() {
         if (stopPromise) return stopPromise;
         closed = true;
