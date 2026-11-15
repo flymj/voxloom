@@ -1,26 +1,37 @@
 /**
  * Owner approval of a capability-widening change an Agent proposed to itself (agent_self.update_config, host_skills.install /
- * enable). Same shape as the DWS write approval: a per-task record with a 10 minute TTL, decided by the owner over
- * POST /api/auth/v1/personal-tasks/:id/approvals/:aid with the record's CAS revision.
+ * enable). A per-task record that lives as long as a parked question (`PARK_TTL_MS`), decided by the owner over
+ * POST /api/auth/v1/personal-tasks/:id/approvals/:aid or the Agent API `/changes/:id` with the record's CAS revision.
  *
  * The record freezes what the owner sees AND what is written: the exact patch, the Agent revision it was classified at and the
- * confirm-tier keys. The item list is rendered here from the classifier's items; no model text reaches it. In memory only,
- * like a held DWS approval: a restart drops it and nothing is written.
+ * confirm-tier keys. The item list is rendered here from the classifier's items; no model text reaches it.
+ *
+ * Durable when given a {@link ChangeStore}: every change of a record is written through, the store is loaded when the object is
+ * built, and a restart therefore keeps pending Changes decidable and ended ones undoable for their retention. Nothing the owner types
+ * into a `fields` input is ever on a record (only the declarations are), so none of it can reach the store. A record that was
+ * `approved` when the process went away (apply in flight) is ended `failed` / `interrupted_by_restart` on load: it is never applied
+ * again and never left decidable.
  */
 import type { UndoGuard } from "../../control/prior-state.ts";
 import { createHash, randomUUID } from "node:crypto";
 import type { AgentChangeItem } from "../../admin/agent-change.ts";
 import { AGENT_REVISION_TOOLS } from "../../control/catalog.ts";
 import { ownerFieldsProblem, OWNER_FIELDS_MAX } from "../../control/owner-fields.ts";
+import type { ChangeStore } from "./change-store.ts";
 import { newMcpConfirmationCode, normalizeMcpConfirmationCode } from "./mcp-approvals.ts";
+import { PARK_TTL_MS } from "./park-store.ts";
 
-export const SELF_APPROVAL_TTL_MS = 600_000;
+/** A pending Change waits as long as a parked question does (one number, owned by the park store). */
+export const SELF_APPROVAL_TTL_MS = PARK_TTL_MS;
 const PER_TASK_MAX = 20;
 const TOTAL_MAX = 500;
 /** App-origin Changes belong to no run. Their records carry this request id, never a real task id. */
 export const APP_CHANGE_REQUEST = "";
 /** An app-origin Change that has ended (applied, decided, expired) stays listable and undoable this long. */
 export const CHANGE_RETENTION_MS = 24 * 60 * 60_000;
+/** A model-origin Change that has ended keeps its receipt (and Undo) this long: as long as the conversation it came from may still be resumed. */
+export const MODEL_CHANGE_RETENTION_MS = PARK_TTL_MS;
+const retentionOf = (origin: "model" | "app"): number => (origin === "app" ? CHANGE_RETENTION_MS : MODEL_CHANGE_RETENTION_MS);
 const APP_PER_USER_MAX = 100;
 const TEXT_MAX = 64_000;
 
@@ -143,6 +154,9 @@ const LABELS: Record<string, string> = {
   displayName: "显示名称", serviceProfile: "服务简介", instructions: "指令", modelId: "模型", memoryModelId: "记忆模型", backupModelId: "备用模型",
   thinkingEffort: "思考强度", knowloomKbs: "知识库", skills: "技能", mcpServers: "MCP 服务", limits: "额度", pzoneAccess: "P-Zone 访问",
 };
+/** The outcome of an applied model-origin Change decided after its run ended: the write is done, the run was not told. */
+const APPLIED_RUN_ENDED = "你已批准，操作已执行；提议它的运行已结束，没有收到通知。";
+const INTERRUPTED_OUTCOME = "Console 重启时这项操作正在执行，结果不确定；请检查配置后再决定是否让 Agent 重新提出。";
 const OUTCOMES: Record<Exclude<SelfApprovalState, "pending" | "approved">, string> = {
   applied: "你已批准，操作已执行；配置类变更对之后的运行生效。",
   rejected: "你已拒绝，未做任何修改。",
@@ -234,7 +248,35 @@ function summarize(change: FrozenSelfChange, items: readonly SelfApprovalItemVie
 export class SelfApprovals {
   readonly #records = new Map<string, Record_>();
   readonly #now: () => number;
-  constructor(now: () => number = Date.now) { this.#now = now; }
+  readonly #store: ChangeStore | null;
+  constructor(now: () => number = Date.now, store: ChangeStore | null = null) {
+    this.#now = now; this.#store = store;
+    if (store !== null) this.#load(store);
+  }
+
+  /** Reads the durable records back, then settles what time and the restart decided: overdue pending end `expired`, in-flight `approved` end `failed`, old ended ones go. */
+  #load(store: ChangeStore): void {
+    const time = this.#now();
+    for (const row of store.load()) {
+      let record: Record_;
+      try {
+        const parsed = JSON.parse(row.recordJson) as Record_ & { texts: Array<string | null | undefined> };
+        if (typeof parsed.approvalId !== "string" || parsed.approvalId !== row.approvalId || typeof parsed.userId !== "string") continue;
+        record = { ...parsed, texts: (parsed.texts ?? []).map(text => text ?? undefined) };
+      } catch { continue; }
+      this.#records.set(record.approvalId, record);
+      if (record.state === "approved") { this.#end(record, "failed"); record.failureCode = "interrupted_by_restart"; record.outcome = INTERRUPTED_OUTCOME; this.#save(record); }
+    }
+    this.sweep(time);
+  }
+  /** Writes a record through. A failed write never throws here (the memory copy stays authoritative for this process); callers that must not lose the write use {@link #saveStrict}. */
+  #save(record: Record_): void {
+    try { this.#saveStrict(record); } catch { /* the next change of the record writes it again */ }
+  }
+  #saveStrict(record: Record_): void {
+    this.#store?.put({ approvalId: record.approvalId, userId: record.userId, requestId: record.requestId, origin: record.origin, state: record.state,
+      createdAt: record.createdAt, expiresAt: record.expiresAt, endedAt: record.endedAt, recordJson: JSON.stringify(record) });
+  }
 
   /** Creates (or returns the identical still-pending) approval. Only confirm-tier items make an approval; others ride along for context. */
   create(input: { userId: string; requestId: string; ownerAccountId: string; agentId: string; change: FrozenSelfChange; origin?: ChangeOrigin; tool?: string }): SelfApprovalView {
@@ -252,14 +294,18 @@ export class SelfApprovals {
         && record.agentId === input.agentId && record.agentRevision === input.change.expectedRevision && JSON.stringify(record.patch) === patchJson
         && JSON.stringify(record.control ?? null) === JSON.stringify(control ?? null)) return this.#view(record);
     }
+    // At a cap the oldest ENDED record goes first: a Change still waiting for the owner is only dropped when nothing else can be.
     if (origin === "app") {
       const mine = [...this.#records.values()].filter(record => record.origin === "app" && record.userId === input.userId);
       if (mine.length >= APP_PER_USER_MAX) this.#drop((mine.find(record => record.state !== "pending") ?? mine[0]!).approvalId);
     } else {
       const mine = [...this.#records.values()].filter(record => record.requestId === input.requestId);
-      if (mine.length >= PER_TASK_MAX) this.#drop(mine[0]!.approvalId);
+      if (mine.length >= PER_TASK_MAX) this.#drop((mine.find(record => record.state !== "pending") ?? mine[0]!).approvalId);
     }
-    if (this.#records.size >= TOTAL_MAX) this.#drop(([...this.#records.values()].find(record => record.origin === "model") ?? [...this.#records.values()][0]!).approvalId);
+    if (this.#records.size >= TOTAL_MAX) {
+      const all = [...this.#records.values()];
+      this.#drop((all.find(record => record.state !== "pending") ?? all[0]!).approvalId);
+    }
     let code = newMcpConfirmationCode();
     while ([...this.#records.values()].some(record => record.requestId === input.requestId && record.state === "pending" && record.code === code)) code = newMcpConfirmationCode();
     const items = control !== undefined ? renderControlItems(control) : renderChangeItems(input.change.items);
@@ -277,6 +323,8 @@ export class SelfApprovals {
       digest: changeDigest({ kind: input.change.kind, tool, summary, agentId: input.agentId, expectedRevision: input.change.expectedRevision, items, texts, patch: input.change.patch, args: control?.args ?? null, ...(fields.length === 0 ? {} : { fields }) }),
     };
     this.#records.set(record.approvalId, record);
+    // A pending Change that cannot be stored would vanish at the next restart: refuse it now instead.
+    try { this.#saveStrict(record); } catch (error) { this.#records.delete(record.approvalId); throw error; }
     return this.#view(record);
   }
 
@@ -308,13 +356,14 @@ export class SelfApprovals {
     const revisionBefore = input.undo !== undefined && !isToolUndo(input.undo) ? input.undo.before : 0;
     const record: Record_ = {
       code: "", summary, approvalId: randomUUID(), requestId, kind: input.kind, state: "applied", revision: 1,
-      agentRevision: revisionBefore, items, createdAt: time, expiresAt: time + CHANGE_RETENTION_MS, outcome: OUTCOMES.applied,
+      agentRevision: revisionBefore, items, createdAt: time, expiresAt: time + retentionOf(origin), outcome: OUTCOMES.applied,
       userId: input.userId, ownerAccountId: input.ownerAccountId, agentId: input.agentId, patch: {}, confirmKeys: [],
       fields: [], origin, tool: input.tool, tier: "direct", texts, undoStale: false, undoneAt: null, endedAt: time,
       ...(input.undo === undefined ? {} : { undo: structuredClone(input.undo) }),
       digest: changeDigest({ kind: input.kind, tool: input.tool, summary, agentId: input.agentId, expectedRevision: revisionBefore, items, texts, patch: {}, args: null }),
     };
     this.#records.set(record.approvalId, record);
+    this.#save(record);
     return this.#changeView(record);
   }
 
@@ -369,8 +418,8 @@ export class SelfApprovals {
     return { undo: structuredClone(record.undo), usable: record.state === "applied" && !record.undoStale && record.undoneAt === null };
   }
   /** The target moved: this Change can never be undone. */
-  markUndoStale(changeId: string): void { const record = this.#records.get(changeId); if (record !== undefined) record.undoStale = true; }
-  markUndone(changeId: string): void { const record = this.#records.get(changeId); if (record !== undefined && record.undoneAt === null) record.undoneAt = this.#now(); }
+  markUndoStale(changeId: string): void { const record = this.#records.get(changeId); if (record !== undefined && !record.undoStale) { record.undoStale = true; this.#save(record); } }
+  markUndone(changeId: string): void { const record = this.#records.get(changeId); if (record !== undefined && record.undoneAt === null) { record.undoneAt = this.#now(); this.#save(record); } }
 
   /** Whether `approvalId` is a self-change approval of this owner and task (a different task or owner reads as absent). */
   has(userId: string, requestId: string, approvalId: string): boolean {
@@ -443,17 +492,22 @@ export class SelfApprovals {
       if (supplied === undefined) throw new SelfApprovalError("fields_required");
       if (ownerFieldsProblem(record.fields, supplied) !== null) throw new SelfApprovalError("invalid_fields");
     }
+    // The approval is written BEFORE anything is applied: a restart mid-apply finds `approved` (ended failed on load), never a decidable record.
+    const before = { state: record.state, revision: record.revision, outcome: record.outcome, endedAt: record.endedAt, expiresAt: record.expiresAt };
     record.revision += 1;
-    if (decision === "reject") { this.#end(record, "rejected"); return null; }
-    record.state = "approved";
+    if (decision === "reject") this.#end(record, "rejected"); else record.state = "approved";
+    try { this.#saveStrict(record); } catch { Object.assign(record, before); throw new SelfApprovalError("conflict"); }
+    if (decision === "reject") return null;
     return { approvalId, ownerAccountId: record.ownerAccountId, agentId: record.agentId, expectedRevision: record.agentRevision,
       patch: structuredClone(record.patch), confirmKeys: [...record.confirmKeys], ...(record.control === undefined ? {} : { control: structuredClone(record.control) }) };
   }
 
-  finish(approvalId: string, state: "applied" | "stale" | "failed", detail: { revision?: number; failureCode?: string } = {}): void {
+  /** `runEnded`: the run that proposed this Change was gone when it was decided, so the outcome says it was not told. */
+  finish(approvalId: string, state: "applied" | "stale" | "failed", detail: { revision?: number; failureCode?: string; runEnded?: boolean } = {}): void {
     const record = this.#records.get(approvalId);
     if (record === undefined || record.state !== "approved") return;
     this.#end(record, state);
+    if (state === "applied" && detail.runEnded === true) record.outcome = APPLIED_RUN_ENDED;
     if (state === "failed" && detail.failureCode !== undefined && /^[a-z0-9_]{1,64}$/u.test(detail.failureCode)) record.failureCode = detail.failureCode;
     // Only an Agent definition write has an inverse: the revision before is the one the approval was frozen at.
     // An approved control call that edits the Agent definition (attaching skills) is undone the same way.
@@ -461,22 +515,41 @@ export class SelfApprovals {
     if (state === "applied" && (record.kind === "agent_config" || revisionTool) && detail.revision !== undefined && record.agentId !== "") {
       record.undo = { ownerAccountId: record.ownerAccountId, agentId: record.agentId, before: record.agentRevision, after: detail.revision };
     }
+    this.#save(record);
   }
 
   /** Ends every open approval of a task (cancelled / revoked): nothing is written. */
   expireTask(requestId: string): void {
-    for (const record of this.#records.values()) if (record.requestId === requestId && record.state === "pending") this.#end(record, "expired");
+    for (const record of this.#records.values()) if (record.requestId === requestId && record.state === "pending") { this.#end(record, "expired"); this.#save(record); }
+  }
+  /** Pending model-origin Changes and the runs they belong to (for the service's check that the run's request still exists). */
+  pendingRuns(): Array<{ userId: string; requestId: string }> {
+    const seen = new Map<string, { userId: string; requestId: string }>();
+    for (const record of this.#records.values()) if (record.origin === "model" && record.state === "pending") seen.set(`${record.userId}\u0000${record.requestId}`, { userId: record.userId, requestId: record.requestId });
+    return [...seen.values()];
+  }
+  /**
+   * The periodic pass: pending Changes past their expiry end `expired` (nothing is applied), ended ones past their retention are forgotten.
+   * Returns how many Changes expired.
+   */
+  sweep(time: number = this.#now()): number {
+    let expired = 0;
+    for (const record of [...this.#records.values()]) {
+      if (record.state === "pending" && time >= record.expiresAt) { this.#end(record, "expired"); this.#save(record); expired += 1; }
+      else if (record.endedAt !== null && time >= record.endedAt + retentionOf(record.origin)) this.#drop(record.approvalId);
+    }
+    return expired;
   }
 
-  #expire(record: Record_, time: number): void { if (record.state === "pending" && time >= record.expiresAt) this.#end(record, "expired"); }
+  #expire(record: Record_, time: number): void { if (record.state === "pending" && time >= record.expiresAt) { this.#end(record, "expired"); this.#save(record); } }
   #end(record: Record_, state: Exclude<SelfApprovalState, "pending" | "approved">): void {
     record.state = state; record.outcome = OUTCOMES[state]; record.endedAt = this.#now();
     // An app-origin Change that ended is listed for the retention window, counted from its end.
     if (record.origin === "app") record.expiresAt = Math.max(record.expiresAt, record.endedAt + CHANGE_RETENTION_MS);
   }
-  /** Forgets ended app-origin Changes past their retention; model-origin records keep the run-scoped lifetime they always had. */
+  /** Forgets ended Changes past their retention (24 h app origin, `MODEL_CHANGE_RETENTION_MS` model origin). Pending ones are left to {@link sweep} and the lazy expiry. */
   #sweep(time: number): void {
-    for (const record of this.#records.values()) if (record.origin === "app" && record.endedAt !== null && time >= record.endedAt + CHANGE_RETENTION_MS) this.#records.delete(record.approvalId);
+    for (const record of [...this.#records.values()]) if (record.endedAt !== null && time >= record.endedAt + retentionOf(record.origin)) this.#drop(record.approvalId);
   }
   #changeView(record: Record_): ChangeView {
     return {
@@ -488,7 +561,10 @@ export class SelfApprovals {
       undoneAt: record.undoneAt, outcome: record.outcome, ...(record.failureCode === undefined ? {} : { failure: { code: record.failureCode } }),
     };
   }
-  #drop(approvalId: string): void { this.#records.delete(approvalId); }
+  #drop(approvalId: string): void {
+    this.#records.delete(approvalId);
+    try { this.#store?.remove(approvalId); } catch { /* a stale row is dropped by the next sweep after load */ }
+  }
   #view(record: Record_): SelfApprovalView {
     return { approvalId: record.approvalId, requestId: record.requestId, kind: record.kind, state: record.state, revision: record.revision,
       agentRevision: record.agentRevision, items: record.items.map(item => ({ ...item })), createdAt: record.createdAt, expiresAt: record.expiresAt, outcome: record.outcome };

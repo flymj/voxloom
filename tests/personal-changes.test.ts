@@ -183,7 +183,7 @@ describe("app-origin records", () => {
   const control = { tool: "add_mcp_server", args: { serverId: "s" }, summary: "为 MCP 服务 s 开启写权限", items: [{ key: "readOnly", label: "写权限", before: "只读", after: "可写" }] };
   const frozen = { kind: "control_tool" as const, control, expectedRevision: 0, patch: {}, items: [] };
 
-  test("retention: a pending record lives 10 minutes, an ended one 24 hours from its end, and neither is shared across owners", () => {
+  test("retention: a pending record lives the park TTL, an ended one 24 hours from its end, and neither is shared across owners", () => {
     let now = 1_000_000;
     const store = new SelfApprovals(() => now);
     const pending = store.create({ userId: A, requestId: APP_CHANGE_REQUEST, ownerAccountId: A, agentId: "", origin: "app", tool: "add_mcp_server", change: frozen });
@@ -192,10 +192,10 @@ describe("app-origin records", () => {
     expect(store.change(B, pending.approvalId)).toBeNull();
     // Re-submitting the identical pending proposal returns the same record.
     expect(store.create({ userId: A, requestId: APP_CHANGE_REQUEST, ownerAccountId: A, agentId: "", origin: "app", tool: "add_mcp_server", change: frozen }).approvalId).toBe(pending.approvalId);
-    const applied = store.recordApplied({ userId: A, kind: "control_tool", tool: "remove_mcp_server", summary: "执行 remove_mcp_server", ownerAccountId: A, agentId: "" });
-    expect(applied).toMatchObject({ state: "applied", tier: "direct", undoable: false });
     now += SELF_APPROVAL_TTL_MS + 1;
     expect(store.change(A, pending.approvalId)).toMatchObject({ state: "expired" });
+    const applied = store.recordApplied({ userId: A, kind: "control_tool", tool: "remove_mcp_server", summary: "执行 remove_mcp_server", ownerAccountId: A, agentId: "" });
+    expect(applied).toMatchObject({ state: "applied", tier: "direct", undoable: false });
     expect(store.change(A, applied.changeId)).toMatchObject({ state: "applied" });
     now += CHANGE_RETENTION_MS;
     expect(store.change(A, applied.changeId)).toBeNull();

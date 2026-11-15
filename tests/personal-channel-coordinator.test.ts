@@ -1460,14 +1460,16 @@ describe("self-change approval confirmation by DingTalk reply", () => {
     const f = await fixture({ "MARK-S": "hold" });
     const w = watched(f);
     const approvals = new SelfApprovals();
+    const flags = { ended: false };
     const tasks = {
       ...w.tasks,
       channelTaskOutcome: async (u: string, id: string) => {
         const outcome = await w.tasks.channelTaskOutcome(u, id);
         const pending = approvals.firstPending(u, id);
-        if (pending === null) return outcome;
+        if (pending === null || flags.ended) return outcome;
         return { ...outcome, status: "waiting_for_approval" as const, selfConfirmation: { ...pending, minutes: 10 } };
       },
+      hasPendingSelfCode: (u: string, id: string, code: string) => approvals.findPendingByCode(u, id, code) !== null,
       decideSelfConfirmation: async (u: string, id: string, code: string, decision: "approve" | "reject") => {
         const found = approvals.findPendingByCode(u, id, code);
         if (found === null) return "unknown" as const;
@@ -1483,7 +1485,7 @@ describe("self-change approval confirmation by DingTalk reply", () => {
     const view = approvals.create({ userId: U1, requestId, ownerAccountId: U1, agentId: f.agent.agentId, change });
     const code = approvals.firstPending(U1, requestId)!.code;
     const text = selfConfirmationText({ summary: "安装并启用 skill demo", code, minutes: 10 });
-    return { f, c, first, requestId, approvals, view, code, text, safe: selfConfirmationGroupSafeText(requestId.slice(0, 8)) };
+    return { f, c, w, first, requestId, approvals, view, code, text, flags, safe: selfConfirmationGroupSafeText(requestId.slice(0, 8)) };
   }
 
   test("group live card retains private self confirmation without another group notice", async () => {
@@ -1510,6 +1512,21 @@ describe("self-change approval confirmation by DingTalk reply", () => {
     expect(p.f.bodyOf(confirm, "mcp_reply")).toContain("下一条消息");
     expect(p.approvals.stateOf(p.view.approvalId)).toBe("applied");
     p.f.release();
+  }, 60_000);
+
+  test("a code quoted after the task ended (finished or the Console restarted) decides nothing and points to the app", async () => {
+    const { SELF_CODE_ENDED_TEXT } = await import("../src/accounts/personal-tools/channel-messages.ts");
+    const p = await parked();
+    p.f.release();
+    p.flags.ended = true;
+    for (let i = 0; i < 300 && !["completed", "failed", "cancelled"].includes((await p.w.tasks.channelTaskOutcome(U1, p.requestId)).status); i += 1) await Bun.sleep(10);
+    expect(["completed", "failed", "cancelled"]).toContain((await p.w.tasks.channelTaskOutcome(U1, p.requestId)).status);
+    p.flags.ended = true; // the task is over; the Change (kept by the durable store) still waits
+    const late = p.f.submit(`确认 ${p.code}`);
+    await p.f.pump(p.c, settled(p.f, late));
+    expect(p.f.ledger.getIntake(late)).toMatchObject({ outcome: "command", reason: "self_code_ended", userId: U1, requestId: p.requestId });
+    expect(p.f.bodyOf(late, "mcp_reply")).toBe(SELF_CODE_ENDED_TEXT);
+    expect(p.approvals.stateOf(p.view.approvalId)).toBe("pending");
   }, 60_000);
 
   test("取消 CODE rejects; an unknown code decides nothing", async () => {

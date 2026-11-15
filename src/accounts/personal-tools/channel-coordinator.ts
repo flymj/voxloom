@@ -23,7 +23,7 @@ import { SelfExecutionError } from './self-protocol.ts';
 import type { AgentDefinition } from "../../domain.ts";
 import type { EnqueueDeliveryInput, SubmitIntakeInput } from "./channel-ledger.ts";
 import { ChannelLedgerError, type DecisionView, type ChannelSender, type ChannelTaskLedger, type ConversationKind, type DeliveryAudience, type DeliveryKind, type DeliveryTargetKind, type DeliveryView, type IntakeView, type ResultRobotNote, type SessionScope, type SessionView } from "./channel-ledger.ts";
-import { MCP_CANCELLED_TEXT, MCP_CONFIRMATION_UNKNOWN_TEXT, SELF_CANCELLED_TEXT, SELF_CONFIRMED_TEXT, SELF_CONFIRM_FAILED_TEXT, SELF_NEEDS_APP_TEXT, selfConfirmationConsoleText, selfFieldsText, selfConfirmationGroupSafeText, selfConfirmationText, MCP_CONFIRMED_TEXT, mcpConfirmationGroupSafeText, mcpConfirmationText, accountNeededText, childAccountNeededText, childApprovalNeededText, childGroupSafeText, childQuestionText, approvalNeededText, BINDING_EXPIRED_TEXT, WORKBENCH_APPROVAL_TEXT, WORKBENCH_DECISION_TEXT, failureText, groupAcceptedText, groupProgressText, groupSafeStatus, questionText, rejectionText, resultText, robotNoteLine, ROBOT_SKIPPED_TAINTED_LINE } from "./channel-messages.ts";
+import { MCP_CANCELLED_TEXT, MCP_CONFIRMATION_UNKNOWN_TEXT, SELF_CANCELLED_TEXT, SELF_CODE_ENDED_TEXT, SELF_CONFIRMED_TEXT, SELF_CONFIRM_FAILED_TEXT, SELF_NEEDS_APP_TEXT, selfConfirmationConsoleText, selfFieldsText, selfConfirmationGroupSafeText, selfConfirmationText, MCP_CONFIRMED_TEXT, mcpConfirmationGroupSafeText, mcpConfirmationText, accountNeededText, childAccountNeededText, childApprovalNeededText, childGroupSafeText, childQuestionText, approvalNeededText, BINDING_EXPIRED_TEXT, WORKBENCH_APPROVAL_TEXT, WORKBENCH_DECISION_TEXT, failureText, groupAcceptedText, groupProgressText, groupSafeStatus, questionText, rejectionText, resultText, robotNoteLine, ROBOT_SKIPPED_TAINTED_LINE } from "./channel-messages.ts";
 import { buildRegistrationGuide, buildRegistrationGroupReply, isOnboardingPrivateKey, isOnboardingReceiptKey, ONBOARDING_PRIVATE_KEY, ONBOARDING_RECEIPT_KEY } from "./registration-help.ts";
 import { PersonalControlError } from "./control-store.ts";
 import { parseMcpConfirmationReply } from "./mcp-approvals.ts";
@@ -153,7 +153,7 @@ export interface ChannelTaskCoordinatorPorts {
       classifyPausedChannelFollowup?(userId: string, requestId: string, followup: ConversationFollowup): Promise<FollowupReceipt>;
       classifyRetainedChannelFollowup?(userId: string, requestId: string, followup: ConversationFollowup): Promise<FollowupReceipt>;
     }
-    & Partial<Pick<PersonalToolsService, "task" | "decideApproval" | "trace" | "decideMcpConfirmation" | "decideSelfConfirmation" | "channelSessionPartition" | "loops" | "verifyLoopCycle"
+    & Partial<Pick<PersonalToolsService, "task" | "decideApproval" | "trace" | "decideMcpConfirmation" | "decideSelfConfirmation" | "hasPendingSelfCode" | "channelSessionPartition" | "loops" | "verifyLoopCycle"
       | "detachedFollowup" | "detachedCallInfo" | "detachedChain" | "unsettledDetachedCalls" | "cancelDetachedCalls">>;
   streaming?: ChannelStreamingPorts;
   /** Where deliveries without a task are traced (installation layout). Defaults to a trace store under the ledger's data root. */
@@ -916,6 +916,22 @@ export class ChannelTaskCoordinator {
       if (selfDecided && selfResult !== "needs_app") this.#step(userId, live.requestId, "channel.self_confirmation", mcpReply.decision === "approve" ? "你在对话中确认了 Agent 提议的变更" : "你在对话中取消了 Agent 提议的变更", { decision: mcpReply.decision, outcome: selfResult });
       settle("command", selfResult === "needs_app" ? "self_needs_app" : selfDecided ? (mcpReply.decision === "approve" ? "self_confirmed" : "self_cancelled") : decided ? (mcpReply.decision === "approve" ? "mcp_confirmed" : "mcp_cancelled") : "mcp_code_unknown", live.requestId);
       return true;
+    }
+    // 「确认 CODE」/「取消 CODE」 with no live task: when the code belongs to a Change that still waits for this sender's most recent task here (it
+    // finished, or the Console restarted), say so and point to the app. Anything else is an ordinary message, as before.
+    if (mcpReply !== null && live === null && this.#p.tasks.hasPendingSelfCode !== undefined) {
+      const s = intake.sender;
+      const last = this.#p.ledger.findOpenIntakeBySender({ clientId: s.clientId, corpId: s.corpId, subjectKind: s.subjectKind, subjectId: s.subjectId,
+        conversationId: intake.conversationId, agentOwnerId: intake.agentOwnerId, agentId: intake.agentId })
+        .find(r => r.intakeId !== intake.intakeId && r.outcome === "task" && r.userId === userId && r.requestId !== null
+          && conversationLaneKey(r, authorityOfIntake(r, userId)) === conversationLaneKey(intake, authority));
+      let pending = false;
+      if (last?.requestId != null) { try { pending = this.#p.tasks.hasPendingSelfCode(userId, last.requestId, mcpReply.code); } catch { pending = false; } }
+      if (pending) {
+        this.#p.ledger.enqueueDelivery({ intakeId: intake.intakeId, requestId: last!.requestId!, dedupeKey: "mcp_reply", kind: "notice", audience: "conversation", targetKind: "conversation", text: SELF_CODE_ENDED_TEXT });
+        settle("command", "self_code_ended", last!.requestId!);
+        return true;
+      }
     }
     if (cancel) {
       if (intake.provider === "workbench" && intake.conversationId.startsWith("roomtask:")) { try { this.#p.workbenchRoomCancelled?.(intake); } catch { /* The task cancel below still runs. */ } }

@@ -3,6 +3,7 @@
 // scope, and undo of an Agent definition change.
 import { afterEach, expect, setDefaultTimeout, setSystemTime, test } from "bun:test";
 import { runFixtureCleanups, setup } from "./agent-api-fixture.ts";
+import { PARK_TTL_MS } from "../src/accounts/personal-tools/park-store.ts";
 
 setDefaultTimeout(90_000);
 afterEach(() => { setSystemTime(); return runFixtureCleanups(); });
@@ -68,7 +69,7 @@ test("a widening agent change is pending with no run, approved with its digest, 
   expect(made.body.result).toBeUndefined();
   const c = made.body.change;
   expect(c).toMatchObject({ origin: "app", tier: "confirm", state: "pending", undoable: false, tool: "update_agent" });
-  expect(c.expiresAt - c.createdAt).toBe(600_000);
+  expect(c.expiresAt - c.createdAt).toBe(PARK_TTL_MS);
   expect(await revisionOf(f)).toBe(before); // nothing written yet
   expect((await f.api(f.token, "GET", "/changes?state=pending")).body.changes).toHaveLength(1);
   // The decision is never defaulted, a bad digest is a mismatch, and fields are not accepted in V2.
@@ -97,7 +98,7 @@ test("reject writes nothing; an expired change cannot be decided; a moved Agent 
   expect(await revisionOf(f)).toBe(before);
 
   const expiring = (await update(f, { thinkingEffort: "high", name: "过期" })).body.change;
-  setSystemTime(new Date(Date.now() + 601_000));
+  setSystemTime(new Date(Date.now() + PARK_TTL_MS + 1_000));
   const late = await decide(f, expiring.changeId, expiring.digest);
   expect([late.status, late.body.code]).toEqual([409, "revision_conflict"]);
   expect((await f.api(f.token, "GET", `/changes/${expiring.changeId}`)).body.change.state).toBe("expired");
