@@ -56,7 +56,7 @@ function rejectionCode(error: unknown): string {
   return code !== undefined && (CHANNEL_DELIVERY_CODES as readonly string[]).includes(code) ? code : "send_rejected";
 }
 
-function retryable(error: unknown): boolean {
+export function isRetryableSendError(error: unknown): boolean {
   if (typeof error === "object" && error !== null && (error as { retryable?: unknown }).retryable === false) return false;
   return !(error instanceof ChannelSendError && error.classification === "permanent");
 }
@@ -117,7 +117,7 @@ export class PrivateTaskDeliveryPump {
     } catch (error) {
       const max = this.#p.maxAttempts ?? 5;
       this.#recordAttempt(delivery, error);
-      if (!retryable(error)) return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "failed", errorCode: rejectionCode(error) });
+      if (!isRetryableSendError(error)) return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "failed", errorCode: rejectionCode(error) });
       if (delivery.attempts >= max) return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "failed", errorCode: channelDeliveryCode(error) ?? "send_failed" });
       const delay = BACKOFF_MS[Math.min(delivery.attempts, BACKOFF_MS.length) - 1]!;
       return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "retry", errorCode: channelDeliveryCode(error) ?? "send_failed", nextAttemptAt: (this.#p.now ?? Date.now)() + delay });
@@ -134,8 +134,8 @@ export class PrivateTaskDeliveryPump {
         attempt: delivery.attempts,
         httpStatus: send?.httpStatus ?? null,
         dingtalkCode: send?.providerCode ?? null,
-        errorCode: error === null ? null : channelDeliveryCode(error) ?? (retryable(error) ? "send_failed" : "send_rejected"),
-        detail: error === null ? "sent" : `${send?.classification ?? (retryable(error) ? "retry" : "rejected")}:${error instanceof Error ? error.name : "unknown"}`,
+        errorCode: error === null ? null : channelDeliveryCode(error) ?? (isRetryableSendError(error) ? "send_failed" : "send_rejected"),
+        detail: error === null ? "sent" : `${send?.classification ?? (isRetryableSendError(error) ? "retry" : "rejected")}:${error instanceof Error ? error.name : "unknown"}`,
       });
     } catch { /* attempt records are diagnostics; they never change the delivery outcome */ }
   }

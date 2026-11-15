@@ -1,0 +1,210 @@
+import { afterEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { CHANNEL_LEDGER_SCHEMA_VERSION, ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
+import { RunEventLog } from "../src/accounts/personal-tools/run-events/log-store.ts";
+import type { VisibilityFacts } from "../src/accounts/personal-tools/run-events/visibility.ts";
+import { StreamDeliveryPump, type StreamSendPort, type StreamTraceStep } from "../src/dispatch/stream-pump.ts";
+import { PrivateTaskSendRejected } from "../src/dispatch/private-task-delivery.ts";
+
+const cleanup: Array<() => void> = [];
+afterEach(() => { for (const fn of cleanup.splice(0).reverse()) fn(); });
+
+/** A group card whose final answer overflows the card: head on the card, tail durable and sent as plain messages. */
+function fixture(answerChars = 19_000) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-pump-tail-")));
+  cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+  const ledger = ChannelTaskLedger.open(root); cleanup.push(() => ledger.close());
+  const log = new RunEventLog(root), user = randomUUID();
+  const { intakeId: id } = ledger.submitIntake({ provider: "dingtalk", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn", installationId: "inst", conversationId: "cv", conversationKind: "group", messageId: "m", sender: { clientId: "app", corpId: "corp", subjectKind: "staff", subjectId: "staff", displayName: "T" }, agentOwnerId: user, agentId: "agent", agentRevision: 1, text: "Synthetic" });
+  ledger.ensureStreamRecord({ streamId: id, intakeId: id, targetKind: "conversation", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn", conversationId: "cv", conversationKind: "group", recipient: null, mode: "streaming" });
+  let time = 0, seq = 0;
+  const listeners = new Set<() => void>();
+  const now = Object.assign(() => time, { subscribe: (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn); }; } });
+  const state = {
+    plain: [] as string[], cards: [] as string[], traces: [] as StreamTraceStep[], visible: true,
+    plainHook: (_call: number, _text: string): Promise<void> | void => {},
+    cardHook: (_final: boolean): void => {},
+  };
+  const send: StreamSendPort = {
+    capabilities: () => ({ reaction: false, streamingMessage: true, directSend: true, nativeReply: false, finalizedResultCard: true, feedbackActions: false, templateRevision: null, templateDigest: null, isolatesStaleUpdates: false, structuredProgress: false }),
+    startStream: async p => { state.cards.push(p.content); return { providerMessageId: "card", mode: "proactive" }; },
+    updateStream: async p => { state.cardHook(p.final === true); state.cards.push(p.content); return { providerMessageId: "card", mode: "proactive" }; },
+    sendFinalized: async () => ({ providerMessageId: "finalized", mode: "proactive" }),
+    sendPlain: async (_s, _t, text) => { const call = state.plain.length; state.plain.push(text); await state.plainHook(call, text); return { providerMessageId: `plain-${call}`, mode: "proactive" }; },
+  };
+  const pump = (opts: { plain?: boolean; visibility?: () => VisibilityFacts } = {}) => {
+    const channel: StreamSendPort = opts.plain === false ? (({ sendPlain: _omit, ...rest }) => rest)(send) : send;
+    const p = new StreamDeliveryPump({ ledger, log, send: channel, consoleUrl: "https://console.example.test/", now, throttleMs: 1000, updateTimeoutMs: 500, trace: s => state.traces.push(s),
+      visibility: opts.visibility ?? (() => ({ conversationKind: "group", publicGroupResult: state.visible, tainted: false, epoch: 1, approvalActive: true, recipientAddressable: false })) });
+    cleanup.push(() => p.stop()); p.start(); return p;
+  };
+  async function tick(ms = 1000) { time += ms; for (const fn of listeners) fn(); await Bun.sleep(5); }
+  function publish(version: number, text: string, terminal = false) {
+    log.appendBatch(id, user, false, [{ source: { taskId: id, runRound: 1, sourceSeq: ++seq }, event: { kind: "body.commit", outputId: `o${version}`, text } }]);
+    ledger.publishStreamVersion(id, version, `digest${version}`);
+    if (terminal) {
+      log.appendBatch(id, user, true, [{ source: { taskId: id, runRound: 1, sourceSeq: ++seq }, event: { kind: "terminal", code: "completed", resultOutputId: `o${version}` } }]);
+      ledger.markStreamTerminal(id, version);
+    }
+  }
+  // Distinct lines so every chunk is recognisable.
+  const answer = Array.from({ length: Math.ceil(answerChars / 100) }, (_, i) => `L${String(i).padStart(4, "0")} ${"x".repeat(93)}`).join("\n");
+  const tailRows = () => { const raw = new Database(join(root, "control", "channel-tasks.sqlite")); try { return raw.query("SELECT idx,total,state,attempts,next_attempt_at AS next,length(text) AS len,reason FROM stream_tail WHERE kind='tail' ORDER BY idx").all() as Array<{ idx: number; total: number; state: string; attempts: number; next: number; len: number; reason: string | null }>; } finally { raw.close(); } };
+  return { root, id, ledger, state, pump, time: () => time, tick, publish, answer, tailRows };
+}
+async function finish(f: ReturnType<typeof fixture>) {
+  f.publish(1, "draft"); await f.tick();
+  f.publish(2, f.answer, true); await f.tick(); await f.tick();
+}
+
+test("the tail is recorded when the terminal card settles, then sent in order and its text cleared", async () => {
+  const f = fixture();
+  let seen = null as { acked: number; rows: number } | null;
+  f.state.plainHook = call => { if (call === 0) seen = { acked: f.ledger.streamRecord(f.id)!.ackedVersion, rows: f.tailRows().length }; };
+  f.pump(); await finish(f);
+  expect(f.state.cards.at(-1)).toContain("后续内容见下方消息");
+  expect(f.state.plain.length).toBeGreaterThan(1);
+  const total = f.state.plain.length;
+  expect(seen).toEqual({ acked: 2, rows: total });
+  f.state.plain.forEach((text, i) => expect(text.startsWith(`（接上文 ${i + 1}/${total}）`)).toBe(true));
+  // Reassembled, head + tail is the whole answer, in order.
+  const body = f.state.plain.map(t => t.replace(/^（接上文 \d+\/\d+）\n\n/u, "")).join("\n");
+  const lines = [...body.matchAll(/L(\d{4})/g)].map(m => Number(m[1]));
+  expect(lines).toEqual([...lines].sort((a, b) => a - b));
+  expect(lines.at(-1)).toBe(Math.ceil(19_000 / 100) - 1);
+  expect(f.tailRows().every(r => r.state === "sent" && r.len === 0)).toBe(true);
+  expect(f.ledger.pendingStreamIds()).toEqual([]);
+  expect(f.ledger.streamRecord(f.id)).toMatchObject({ ackedVersion: 2, fallbackState: "none" });
+});
+
+test("a failed chunk is retried with backoff and chunks already sent are not sent again", async () => {
+  const f = fixture();
+  let failed = false, failedAt = -1;
+  f.state.plainHook = call => { if (call === 1 && !failed) { failed = true; failedAt = f.time(); throw new Error("provider hiccup"); } };
+  f.pump(); await finish(f);
+  expect(f.state.plain.length).toBe(2); // chunk 1 ok, chunk 2 failed
+  expect(f.tailRows().slice(0, 2).map(r => [r.state, r.attempts])).toEqual([["sent", 1], ["pending", 1]]);
+  expect(f.tailRows()[1]!.next).toBe(failedAt + 2000); // the delivery pump's first backoff step
+  while (f.time() < failedAt + 1999) await f.tick(Math.min(500, failedAt + 1999 - f.time()));
+  expect(f.state.plain.length).toBe(2); // still inside the backoff
+  await f.tick(2000);
+  const labels = f.state.plain.map(t => /^（接上文 (\d+)\//u.exec(t)![1]);
+  expect(labels.slice(0, 4)).toEqual(["1", "2", "2", "3"]);
+  expect(labels.filter(l => l === "1")).toHaveLength(1);
+  expect(f.tailRows().every(r => r.state === "sent")).toBe(true);
+});
+
+test("a permanent or exhausted failure fails the chunk and every later one, clears text and traces", async () => {
+  const f = fixture();
+  f.state.plainHook = call => { if (call === 1) throw new PrivateTaskSendRejected("no", "robot_content_rejected"); };
+  f.pump(); await finish(f);
+  const rows = f.tailRows();
+  expect(rows[0]!.state).toBe("sent");
+  expect(rows.slice(1).every(r => r.state === "failed" && r.len === 0 && r.reason === "robot_content_rejected")).toBe(true);
+  expect(f.state.traces.some(s => s.kind === "channel.answer_messages_failed")).toBe(true);
+  await f.tick(5000); expect(f.state.plain.length).toBe(2);
+  expect(f.ledger.pendingStreamIds()).toEqual([]);
+
+  const g = fixture();
+  g.state.plainHook = call => { if (call >= 1) throw new Error("down"); };
+  g.pump(); await finish(g);
+  for (let i = 0; i < 6; i += 1) await g.tick(130_000);
+  expect(g.state.plain.length).toBe(1 + 5); // chunk 1, then chunk 2 five times
+  expect(g.tailRows().slice(1).every(r => r.state === "failed" && r.len === 0)).toBe(true);
+});
+
+test("a new pump resumes at the first chunk that is not sent; a chunk left sending is sent again", async () => {
+  const f = fixture();
+  const hang = Promise.withResolvers<void>();
+  f.state.plainHook = call => call === 1 ? hang.promise : undefined; // the process "dies" inside chunk 2
+  const first = f.pump(); await finish(f);
+  expect(f.tailRows().slice(0, 2).map(r => r.state)).toEqual(["sent", "sending"]);
+  first.stop();
+  const before = f.state.plain.length;
+  f.state.plainHook = () => {};
+  f.pump(); await f.tick();
+  const labels = f.state.plain.slice(before).map(t => /^（接上文 (\d+)\//u.exec(t)![1]);
+  expect(labels[0]).toBe("2"); // duplicate of the unknown chunk, never chunk 1 again
+  expect(labels).not.toContain("1");
+  expect(f.tailRows().every(r => r.state === "sent")).toBe(true);
+  hang.resolve();
+  await Bun.sleep(5); // the stale instance finishing late changes nothing
+  expect(f.tailRows().every(r => r.state === "sent")).toBe(true);
+});
+
+test("a stale claim token cannot settle a chunk the newer owner is sending", async () => {
+  const f = fixture();
+  f.pump(); f.state.plainHook = () => new Promise(() => {}); await finish(f);
+  const stale = f.tailRows()[0]!;
+  expect(stale.state).toBe("sending");
+  f.ledger.releaseStreamClaims("stream-delivery-pump");
+  const again = f.ledger.claimStreamTailChunk("stream-delivery-pump", f.id, "tail", 1e9);
+  expect(again).toMatchObject({ status: "chunk", idx: 0, attempts: 2 });
+  expect(() => f.ledger.settleStreamTailChunk("stream-delivery-pump", f.id, "tail", 0, 1, { status: "sent" })).toThrow();
+  expect(f.tailRows()[0]!.state).toBe("sending");
+});
+
+test("visibility denied between chunks stops the tail and clears the rest", async () => {
+  const f = fixture();
+  let denied = false;
+  f.state.plainHook = () => { denied = true; };
+  f.pump({ visibility: () => ({ conversationKind: "group", publicGroupResult: true, tainted: false, epoch: 1, approvalActive: !denied, recipientAddressable: false }) });
+  await finish(f);
+  expect(f.state.plain).toHaveLength(1);
+  const rows = f.tailRows();
+  expect(rows[0]!.state).toBe("sent");
+  expect(rows.slice(1).every(r => r.state === "failed" && r.len === 0 && r.reason === "visibility_denied")).toBe(true);
+  expect(f.ledger.pendingStreamIds()).toEqual([]);
+});
+
+test("a channel without sendPlain settles the tail failed and says so", async () => {
+  const f = fixture();
+  f.pump({ plain: false });
+  await finish(f);
+  expect(f.state.traces.some(s => s.kind === "channel.answer_messages_unavailable")).toBe(true);
+  expect(f.tailRows().every(r => r.state === "failed" && r.len === 0 && r.reason === "channel_unsupported")).toBe(true);
+});
+
+test("a retried plain-message fallback does not resend chunks the channel already accepted", async () => {
+  const f = fixture(7_000);
+  // The terminal card update is rejected, so the whole answer goes out as plain messages.
+  let failedOnce = false;
+  f.state.cardHook = final => { if (final) throw new PrivateTaskSendRejected("card rejected", "robot_content_rejected"); };
+  f.state.plainHook = call => { if (call === 1 && !failedOnce) { failedOnce = true; throw new Error("provider hiccup"); } };
+  f.pump(); await finish(f);
+  for (let i = 0; i < 4; i += 1) await f.tick(2000);
+  const labels = f.state.plain.map(t => /^（完整回答 (\d+)\//u.exec(t)?.[1]);
+  expect(labels.slice(0, 4)).toEqual(["1", "2", "2", "3"]);
+  expect(labels.filter(l => l === "1")).toHaveLength(1);
+  expect(f.ledger.streamRecord(f.id)).toMatchObject({ fallbackState: "sent" });
+});
+
+test("a ledger from the previous schema version gains stream_tail and keeps its stream rows", () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-tail-migrate-")));
+  cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+  const user = randomUUID();
+  const before = ChannelTaskLedger.open(root);
+  const { intakeId } = before.submitIntake({ provider: "dingtalk", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn", installationId: "inst", conversationId: "cv", conversationKind: "group", messageId: "m", sender: { clientId: "app", corpId: "corp", subjectKind: "staff", subjectId: "staff", displayName: "T" }, agentOwnerId: user, agentId: "agent", agentRevision: 1, text: "x" });
+  before.ensureStreamRecord({ streamId: intakeId, intakeId, targetKind: "conversation", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn", conversationId: "cv", conversationKind: "group", recipient: null, mode: "streaming" });
+  before.publishStreamVersion(intakeId, 1, "d");
+  const stream = before.streamRecord(intakeId);
+  before.close();
+  const file = join(root, "control", "channel-tasks.sqlite");
+  const old = new Database(file);
+  old.exec(`DROP TABLE stream_tail; PRAGMA user_version=${CHANNEL_LEDGER_SCHEMA_VERSION - 1}`);
+  old.close();
+  const after = ChannelTaskLedger.open(root);
+  const check = new Database(file);
+  expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: CHANNEL_LEDGER_SCHEMA_VERSION });
+  expect(check.query("SELECT name FROM sqlite_master WHERE name='stream_tail'").all()).toHaveLength(1);
+  expect(check.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  check.close();
+  expect(after.streamRecord(intakeId)).toEqual(stream);
+  after.syncStreamTail(intakeId, "tail", ["a", "b"]);
+  expect(after.streamTailState(intakeId, "tail")).toMatchObject({ total: 2, open: 2 });
+  after.close();
+});

@@ -31,7 +31,7 @@ export class ChannelLedgerError extends Error {
 function fail(code: ChannelLedgerErrorCode): never { throw new ChannelLedgerError(code); }
 
 export const PLATFORM_OWNER_ACCOUNT_ID = "00000000-0000-4000-8000-000000000000";
-export const CHANNEL_LEDGER_SCHEMA_VERSION = 20;
+export const CHANNEL_LEDGER_SCHEMA_VERSION = 21;
 /** Largest card a delivery may carry (host-rendered approval items); the text body has its own bound. */
 export const CHANNEL_CARD_MAX_BYTES = 64 * 1024;
 /** Parked (unbound-sender) intake rows kept per exact identity; older ones expire at once. */
@@ -233,7 +233,15 @@ export interface StreamRecordView {
   updatedAt: number;
 }
 export interface StreamClaimView { streamId: string; version: number; mode: "legacy" | "streaming"; degraded: boolean; terminal: boolean }
-export interface SettleStreamSendInput { publicReply?: string; status: "created" | "updated" | "finalized" | "retry" | "failed"; receipt?: string; errorCode?: string }
+export type TailKind = "tail" | "fallback";
+const TAIL_KINDS = ["tail", "fallback"] as const;
+export type StreamTailClaim = { status: "done" } | { status: "wait" } | { status: "chunk"; idx: number; total: number; text: string; attempts: number };
+interface StreamTailRow { stream_id: string; kind: string; idx: number; total: number; text: string; state: string; attempts: number; next_attempt_at: number; owner: string | null; receipt: string | null }
+function tailChunks(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length > 2000) fail("INVALID_INPUT");
+  return value.map(chunk => text(chunk, undefined, 100_000));
+}
+export interface SettleStreamSendInput { tail?: readonly string[]; publicReply?: string; status: "created" | "updated" | "finalized" | "retry" | "failed"; receipt?: string; errorCode?: string }
 export interface FindSenderInput {
   clientId: string; corpId: string; subjectKind: SubjectKind; subjectId: string;
   conversationId: string; agentOwnerId: string; agentId: string;
@@ -426,6 +434,25 @@ const PUBLIC_REPLIES_SCHEMA = `CREATE TABLE IF NOT EXISTS public_replies (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS intake_public_context ON intake(connection_scope,installation_id,conversation_id,agent_owner_id,agent_id,agent_revision,received_at);`;
 
+/** v21: the continuation of an answer that did not fit its card ('tail'), and the chunks of a plain-message fallback ('fallback').
+ * One row per chunk, sent strictly in idx order. `attempts` doubles as the claim token of a send; `text` is cleared once a chunk is sent or failed. */
+const STREAM_TAIL_SCHEMA = `CREATE TABLE IF NOT EXISTS stream_tail (
+  stream_id TEXT NOT NULL REFERENCES stream_record(stream_id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK (kind IN ('tail','fallback')),
+  idx INTEGER NOT NULL CHECK (idx >= 0),
+  total INTEGER NOT NULL CHECK (total >= 1),
+  text TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('pending','sending','sent','failed')),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at INTEGER NOT NULL DEFAULT 0,
+  owner TEXT,
+  receipt TEXT,
+  reason TEXT,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (stream_id, kind, idx)
+) STRICT;
+CREATE INDEX IF NOT EXISTS stream_tail_open ON stream_tail(state) WHERE state IN ('pending','sending');`;
+
 /** v14: one row per send attempt of an outbox delivery (the outbox row itself keeps only the last error code). `detail` is a short fixed token, never provider text. */
 const DELIVERY_ATTEMPTS_SCHEMA = `
 CREATE TABLE IF NOT EXISTS delivery_attempts (
@@ -548,6 +575,7 @@ function migrateLegacySchema(db: Database): void {
   }
   db.exec(DECISION_SCHEMA);
   db.exec(PUBLIC_REPLIES_SCHEMA);
+  db.exec(STREAM_TAIL_SCHEMA);
 }
 /**
  * v9: `workbench` provider and `account` subject kind widen CHECK constraints, which SQLite cannot alter in place. Rebuild
@@ -740,6 +768,7 @@ export class ChannelTaskLedger {
             database.exec(DECISION_SCHEMA);
             database.exec(DELIVERY_ATTEMPTS_SCHEMA);
             database.exec(PUBLIC_REPLIES_SCHEMA);
+            database.exec(STREAM_TAIL_SCHEMA);
             database.exec(`PRAGMA user_version=${CHANNEL_LEDGER_SCHEMA_VERSION}`);
           } else if (again >= 1 && again < CHANNEL_LEDGER_SCHEMA_VERSION) {
             migrateLegacySchema(database);
@@ -1253,7 +1282,7 @@ export class ChannelTaskLedger {
   /** Streaming rows that still owe a send, or hold a claim. The delivery pump discovers work from this list. */
   pendingStreamIds(): string[] {
     return this.#read(() => this.#db.query<{ stream_id: string }, []>(
-      "SELECT stream_id FROM stream_record WHERE mode='streaming' AND (target_version > acked_version OR inflight_owner IS NOT NULL OR (fallback_state='required' AND terminal_version IS NOT NULL)) ORDER BY updated_at, stream_id",
+      "SELECT stream_id FROM stream_record WHERE mode='streaming' AND (target_version > acked_version OR inflight_owner IS NOT NULL OR (fallback_state='required' AND terminal_version IS NOT NULL) OR EXISTS (SELECT 1 FROM stream_tail t WHERE t.stream_id=stream_record.stream_id AND t.state IN ('pending','sending'))) ORDER BY updated_at, stream_id",
     ).all().map((row) => row.stream_id));
   }
 
@@ -1262,6 +1291,8 @@ export class ChannelTaskLedger {
     const who = ident(owner);
     this.#tx((now) => {
       this.#db.query("UPDATE stream_record SET inflight_owner=NULL, updated_at=? WHERE inflight_owner=?").run(now, who);
+      // A chunk left 'sending' has an unknown outcome: send it again (a labelled duplicate beats a hole in the answer).
+      this.#db.query("UPDATE stream_tail SET state='pending',owner=NULL,next_attempt_at=0,updated_at=? WHERE state='sending' AND owner=?").run(now, who);
     });
   }
 
@@ -1308,7 +1339,7 @@ export class ChannelTaskLedger {
     const who = ident(owner);
     const id = ident(streamId);
     const v = int(version, 0);
-    const r = obj(result, ["status", "receipt", "errorCode", "publicReply"]);
+    const r = obj(result, ["status", "receipt", "errorCode", "publicReply", "tail"]);
     const status = oneOf(r.status, ["created", "updated", "finalized", "retry", "failed"] as const);
     if ((status === "created" || status === "updated" || status === "finalized") && r.errorCode !== undefined) fail("INVALID_INPUT");
     if ((status === "retry" || status === "failed") && r.receipt !== undefined) fail("INVALID_INPUT");
@@ -1316,6 +1347,8 @@ export class ChannelTaskLedger {
     if (r.errorCode !== undefined) code(r.errorCode);
     const publicReply = r.publicReply === undefined ? null : text(r.publicReply, undefined, 1_048_576);
     if (publicReply !== null && status !== "created" && status !== "updated" && status !== "finalized") fail("INVALID_INPUT");
+    const tail = r.tail === undefined ? null : tailChunks(r.tail);
+    if (tail !== null && status !== "created" && status !== "updated") fail("INVALID_INPUT");
     this.#tx((now) => {
       const row = this.#db.query<StreamRecordRow, [string]>("SELECT * FROM stream_record WHERE stream_id=?").get(id);
       if (!row) fail("NOT_FOUND");
@@ -1330,6 +1363,8 @@ export class ChannelTaskLedger {
           if (row.terminal_version !== v || row.target_kind !== "conversation" || row.conversation_kind !== "group") fail("CONFLICT");
           this.#db.query("INSERT OR REPLACE INTO public_replies(intake_id,body,sent_at) VALUES(?,?,?)").run(row.intake_id, publicReplyPrefix(publicReply), now);
         }
+        // The tail is recorded in the same transaction that settles the card that promises it.
+        if (tail !== null && tail.length > 0 && row.terminal_version === v) this.#insertTail(id, "tail", tail, now);
         this.#db.query(`UPDATE stream_record SET create_state='created',provider_receipt=?,acked_version=MAX(acked_version,?),
           inflight_owner=NULL,updated_at=? WHERE stream_id=?`).run(receipt ?? row.provider_receipt, v, now, id);
       } else if (status === "retry") {
@@ -1337,6 +1372,90 @@ export class ChannelTaskLedger {
       } else {
         this.#db.query("UPDATE stream_record SET acked_version=MAX(acked_version,?),inflight_owner=NULL,updated_at=? WHERE stream_id=?").run(v, now, id);
       }
+    });
+  }
+
+  #insertTail(streamId: string, kind: TailKind, chunks: readonly string[], now: number): void {
+    const insert = this.#db.query("INSERT OR IGNORE INTO stream_tail(stream_id,kind,idx,total,text,state,updated_at) VALUES(?,?,?,?,?,'pending',?)");
+    chunks.forEach((chunk, idx) => insert.run(streamId, kind, idx, chunks.length, chunk, now));
+  }
+
+  /** Make the unsent part of a chunk set equal to `chunks`; chunks already accepted by the channel are kept. Used by the plain-message fallback, whose text is recomputed on every attempt. */
+  syncStreamTail(streamId: string, kind: TailKind, chunks: readonly string[]): void {
+    const id = ident(streamId);
+    const k = oneOf(kind, TAIL_KINDS);
+    const list = tailChunks(chunks);
+    this.#tx((now) => {
+      if (!this.#db.query("SELECT 1 FROM stream_record WHERE stream_id=?").get(id)) fail("NOT_FOUND");
+      const sent = this.#db.query<{ n: number }, [string, string]>("SELECT COUNT(*) AS n FROM stream_tail WHERE stream_id=? AND kind=? AND state='sent'").get(id, k)?.n ?? 0;
+      this.#db.query("DELETE FROM stream_tail WHERE stream_id=? AND kind=? AND state<>'sent'").run(id, k);
+      const total = Math.max(list.length, sent);
+      this.#db.query("UPDATE stream_tail SET total=?,updated_at=? WHERE stream_id=? AND kind=?").run(total, now, id, k);
+      const insert = this.#db.query("INSERT INTO stream_tail(stream_id,kind,idx,total,text,state,updated_at) VALUES(?,?,?,?,?,'pending',?)");
+      for (let idx = sent; idx < list.length; idx += 1) insert.run(id, k, idx, total, list[idx]!, now);
+    });
+  }
+
+  /** The next chunk in index order, marked 'sending' under this owner; `attempts` is the token to settle it with. */
+  claimStreamTailChunk(owner: string, streamId: string, kind: TailKind, now: number): StreamTailClaim {
+    const who = ident(owner);
+    const id = ident(streamId);
+    const k = oneOf(kind, TAIL_KINDS);
+    const at = int(now, 0);
+    return this.#tx((stamp) => {
+      const row = this.#db.query<StreamTailRow, [string, string]>("SELECT * FROM stream_tail WHERE stream_id=? AND kind=? AND state IN ('pending','sending') ORDER BY idx LIMIT 1").get(id, k);
+      if (row === null || row === undefined) return { status: "done" };
+      if (row.state === "sending" || row.next_attempt_at > at) return { status: "wait" };
+      this.#db.query("UPDATE stream_tail SET state='sending',owner=?,attempts=attempts+1,updated_at=? WHERE stream_id=? AND kind=? AND idx=? AND state='pending'").run(who, stamp, id, k, row.idx);
+      return { status: "chunk", idx: row.idx, total: row.total, text: row.text, attempts: row.attempts + 1 };
+    });
+  }
+
+  /** Settles the chunk this owner claimed with this token; a stale owner gets CONFLICT and changes nothing. `failed` also fails every later chunk. */
+  settleStreamTailChunk(owner: string, streamId: string, kind: TailKind, idx: number, attempts: number, result: { status: "sent"; receipt?: string } | { status: "retry"; errorCode: string; nextAttemptAt: number } | { status: "failed"; errorCode: string }): void {
+    const who = ident(owner);
+    const id = ident(streamId);
+    const k = oneOf(kind, TAIL_KINDS);
+    const i = int(idx, 0);
+    const token = int(attempts, 1);
+    const status = oneOf(result.status, ["sent", "retry", "failed"] as const);
+    const reason = result.status === "sent" ? null : code(result.errorCode);
+    this.#tx((now) => {
+      const row = this.#db.query<StreamTailRow, [string, string, number]>("SELECT * FROM stream_tail WHERE stream_id=? AND kind=? AND idx=?").get(id, k, i);
+      if (!row || row.state !== "sending" || row.owner !== who || row.attempts !== token) fail("CONFLICT");
+      if (status === "sent") {
+        const receipt = result.status === "sent" && result.receipt !== undefined ? ident(result.receipt) : null;
+        this.#db.query("UPDATE stream_tail SET state='sent',text='',owner=NULL,receipt=?,reason=NULL,updated_at=? WHERE stream_id=? AND kind=? AND idx=?").run(receipt, now, id, k, i);
+      } else if (status === "retry") {
+        this.#db.query("UPDATE stream_tail SET state='pending',owner=NULL,reason=?,next_attempt_at=?,updated_at=? WHERE stream_id=? AND kind=? AND idx=?").run(reason, result.status === "retry" ? int(result.nextAttemptAt, 0) : 0, now, id, k, i);
+      } else {
+        this.#db.query("UPDATE stream_tail SET state='failed',text='',owner=NULL,reason=?,updated_at=? WHERE stream_id=? AND kind=? AND idx>=? AND state IN ('pending','sending')").run(reason, now, id, k, i);
+      }
+    });
+  }
+
+  /** Fail every chunk that is not yet sent (visibility denied, channel cannot send); their text is cleared. Returns how many were closed. */
+  abandonStreamTail(streamId: string, kind: TailKind, reason: string): number {
+    const id = ident(streamId);
+    const k = oneOf(kind, TAIL_KINDS);
+    const why = code(reason);
+    return this.#tx((now) => this.#db.query("UPDATE stream_tail SET state='failed',text='',owner=NULL,reason=?,updated_at=? WHERE stream_id=? AND kind=? AND state IN ('pending','sending')").run(why, now, id, k).changes);
+  }
+
+  /** Progress of one chunk set; the first chunk's provider receipt stands for the whole fallback. */
+  streamTailState(streamId: string, kind: TailKind): { total: number; sent: number; failed: number; open: number; firstReceipt: string | null } | null {
+    const id = ident(streamId);
+    const k = oneOf(kind, TAIL_KINDS);
+    return this.#read(() => {
+      const rows = this.#db.query<StreamTailRow, [string, string]>("SELECT * FROM stream_tail WHERE stream_id=? AND kind=? ORDER BY idx").all(id, k);
+      if (rows.length === 0) return null;
+      return {
+        total: rows[0]!.total,
+        sent: rows.filter(row => row.state === "sent").length,
+        failed: rows.filter(row => row.state === "failed").length,
+        open: rows.filter(row => row.state === "pending" || row.state === "sending").length,
+        firstReceipt: rows[0]!.receipt,
+      };
     });
   }
 
@@ -1728,6 +1847,8 @@ export class ChannelTaskLedger {
       const deliveries = this.#db.query(`DELETE FROM outbox WHERE intake_id IN (${eligible})`).run(cutoff, now).changes;
       const intake = this.#db.query(`DELETE FROM intake WHERE intake_id IN (${eligible})`).run(cutoff, now).changes;
       this.#db.query("DELETE FROM decision WHERE state='settled' AND updated_at<=?").run(cutoff);
+      // Tail rows leave with their stream_record (ON DELETE CASCADE); settled ones of a kept stream have no text left to protect and age out here.
+      this.#db.query("DELETE FROM stream_tail WHERE state IN ('sent','failed') AND updated_at<=?").run(cutoff);
       return { intake, deliveries };
     });
   }
