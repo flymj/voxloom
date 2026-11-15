@@ -190,6 +190,7 @@
   "wb.loop.action.wake": "立即检查",
   "wb.loop.action.pause": "暂停",
   "wb.loop.action.resume": "继续",
+  "wb.loop.action.resumeBlocked": "核对后继续",
   "wb.loop.action.stop": "停止",
   "wb.loop.status.active": "执行中",
   "wb.loop.status.running": "正在检查",

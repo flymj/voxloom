@@ -76,10 +76,21 @@ describe("the action and its panel", () => {
     expect(links[0]!.getAttribute("target")).toBe("_blank");
     expect(card(o)!.querySelector("script, img")).toBeNull();
   });
+  test("a blocked card offers a distinct resume label", async () => {
+    const o = await open(list([row({ lastError: "Run outcome requires reconciliation", status: "blocked" })]));
+    await o.click(action(o));
+    expect(button(o, "resume")!.textContent).toBe("核对后继续");
+  });
+
+  test("a resumed waiting card does not show the retained old error", async () => {
+    const o = await open(list([row({ lastError: "Run outcome requires reconciliation", status: "waiting" })]));
+    await o.click(action(o));
+    expect(card(o)!.textContent).not.toContain("Run outcome requires reconciliation");
+  });
 
   test.each([
     ["waiting", ["wake", "pause", "stop"]], ["sleeping", ["wake", "pause", "stop"]], ["active", ["wake", "pause", "stop"]],
-    ["paused", ["resume", "stop"]], ["blocked", ["stop"]], ["failed", ["stop"]], ["completed", []], ["stopped", []],
+    ["paused", ["resume", "stop"]], ["blocked", ["resume", "stop"]], ["failed", ["stop"]], ["completed", []], ["stopped", []],
   ])("a %s loop offers %j", async (state, expected) => {
     const o = await open(list([row({ status: state })]));
     await o.click(action(o));

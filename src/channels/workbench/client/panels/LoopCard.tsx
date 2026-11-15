@@ -21,7 +21,7 @@ export function LoopCard({ loop, busy, onControl }: { loop: LoopView; busy: bool
       </div>
       {loop.summary && <p className="whitespace-pre-wrap break-words text-[12px] leading-relaxed text-ink-secondary">{loop.summary}</p>}
       {loop.nextWakeAt !== null && <small className="text-[12px] text-ink-secondary">{t("wb.loop.nextCheck", { time: new Date(loop.nextWakeAt).toLocaleString() })}</small>}
-      {loop.lastError && <p className="break-words text-[12px] text-danger">{t("wb.loop.attention", { error: loop.lastError })}</p>}
+      {loop.lastError && (attention || loop.status === "paused") && <p className="break-words text-[12px] text-danger">{t("wb.loop.attention", { error: loop.lastError })}</p>}
       {links.map(({ resource, href }) => (
         <a key={resource} href={href} target="_blank" rel="noopener noreferrer" className="truncate text-[12px] text-accent-text hover:underline">{resource}</a>
       ))}
@@ -35,7 +35,7 @@ export function LoopCard({ loop, busy, onControl }: { loop: LoopView; busy: bool
             onClick={() => onControl(action)}
             className={cn(BUTTON, "ui-button-sm")}
           >
-            {t(`wb.loop.action.${action}`)}
+            {action === "resume" && loop.status === "blocked" ? t("wb.loop.action.resumeBlocked") : t(`wb.loop.action.${action}`)}
           </button>
         ))}
       </div>

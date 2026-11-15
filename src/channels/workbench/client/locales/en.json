@@ -190,6 +190,7 @@
   "wb.loop.action.wake": "Check now",
   "wb.loop.action.pause": "Pause",
   "wb.loop.action.resume": "Resume",
+  "wb.loop.action.resumeBlocked": "Check and resume",
   "wb.loop.action.stop": "Stop",
   "wb.loop.status.active": "Running",
   "wb.loop.status.running": "Checking",
