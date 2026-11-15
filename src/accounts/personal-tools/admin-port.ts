@@ -207,7 +207,8 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
       const known = isRecord(payload) && code !== undefined;
       const message = known && typeof payload.message === "string" ? payload.message : "操作未能完成。";
       const details = known && isRecord(payload.details) ? payload.details : undefined;
-      if (write) deps.receipt({ tool: name, outcome: "refused", code: code ?? "internal_error", ...idFacts() });
+      // A refusal for a secret records no argument-derived fact at all (ids included): nothing of the arguments is written.
+      if (write) deps.receipt({ tool: name, outcome: "refused", code: code ?? "internal_error", ...(code === "secret_detected" ? {} : idFacts()) });
       return fail(code ?? "internal_error", message, details);
     }
     const result: Record<string, unknown> = isRecord(payload) ? payload : { result: payload };

@@ -46,6 +46,26 @@ export function secretInArguments(spec: { fields?: readonly OwnerField[] | undef
   return walk(args, 0);
 }
 
+/**
+ * Whether a model's call to `operation` (the Runtime's tool name, e.g. `voxloom_admin.invoke`, or a bare catalog name) is one the control plane
+ * refuses with `secret_detected`: the same predicate the chat port applies to the arguments of a tool that declares owner fields, including a
+ * call wrapped in `invoke {tool, args}`. Pure; reports yes or no, never a value.
+ */
+export function secretRefusedCall(operation: string, args: unknown): boolean {
+  if (!isRecord(args)) return false;
+  const wrapped = typeof args.tool === "string" ? fieldsToolSpec(args.tool) : null;
+  if (wrapped !== null) {
+    const inner = isRecord(args.args) ? args.args : {};
+    // The port checks the inner arguments; a secret placed beside them is just as unwelcome in a record.
+    return secretInArguments(wrapped, inner, true) !== null || secretInArguments(wrapped, args, true) !== null;
+  }
+  const spec = fieldsToolSpec(operation.split(/[.:/]|__/u).at(-1) ?? "");
+  return spec !== null && secretInArguments(spec, args, true) !== null;
+}
+
+/** Names of the tools that take owner-supplied fields (a call to one may carry a secret; its arguments are never recorded when it does). */
+export const fieldsToolNames = (): string[] => CONTROL_TOOLS.filter(tool => tool.fields !== undefined && tool.fields.length > 0).map(tool => tool.name);
+
 export const SECRET_ARGUMENT_MESSAGE = "A secret such as an API key is never an argument and must not appear in a message. Call again without it: the owner types it into the approval form in the app or Console.";
 
 /** Why a set of supplied values is not exactly what the Change asks for (names only, never a value); null when it fits. */

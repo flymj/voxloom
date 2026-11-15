@@ -133,6 +133,7 @@ import { chatControlTools, chatOperatorTools, McpToolError, parseAgentRef, TENAN
 import { changeTool, CHANGE_UPDATE_AGENT_KEYS } from "../../control/change-tools.ts";
 import { describeApplied, inverseCall } from "../../control/change-receipts.ts";
 import { gateConfirmTier, GATED_TOOLS } from "../../control/confirm-tier.ts";
+import { SecretCallRedactor } from "./secret-trace-redactor.ts";
 import { PRIOR_STATE_TOOLS, PRIOR_UNREADABLE_MESSAGE, readPriorState, undoGuardHolds, type PriorState } from "../../control/prior-state.ts";
 import { executeControlTool, type ControlContext } from "../../control/execute.ts";
 import type { TenantToolClient } from "../../control/tenant-client.ts";
@@ -481,6 +482,8 @@ interface Tracked {
   groupSkillInstall: GroupSkillInstallScope | null;
   /** In-process (test) path only: projects the Runtime stream this process follows itself. The executor projects its own. */
   projector: RunTraceProjector;
+  /** Drops the argument values of a call the control plane refused with `secret_detected` from every trace step (see secret-trace-redactor.ts). */
+  secretCalls: SecretCallRedactor;
   /** Child of an agent_call: the chain's absolute deadline; no resume may extend the run past it. */
   deadlineCapAt: number | null;
   /** Execution round counter: every dispatch and every reply resume increments it; the event source identity carries it. */
@@ -1217,8 +1220,11 @@ export class PersonalToolsService implements PersonalHttpService {
     } catch { /* best effort */ }
   }
   /** Steps another observer produced (the executor over the link, or the in-process projector). Re-bounded and masked by the store. */
-  #noteSteps(ids: TraceIds, steps: readonly TraceStepInput[]): void {
+  #noteSteps(ids: TraceIds, rawSteps: readonly TraceStepInput[]): void {
     const tracked = this.#tracked.get(ids.requestId);
+    // First: nothing below (the failure and outcome observers, the trace store) sees the arguments of a call refused as `secret_detected`.
+    const redactor = tracked?.secretCalls ?? new SecretCallRedactor();
+    const steps = rawSteps.map(step => redactor.apply(step));
     for (const step of steps) {
       tracked?.modelFailures.observe(step.kind, step.detail);
       // The model's call step is observed too: it carries the arguments (host name, KB ref) the result packet lacks.
@@ -3028,7 +3034,7 @@ export class PersonalToolsService implements PersonalHttpService {
       parkMode: null, roundClosed: false, parkRunRef: null,
       input: null, deadlineAt: null, waitingForInput: false, question: null, questionInteraction: null, result: null, finalBody: null, diagnosticReason: null, modelFailures: new ModelFailureTracker(), outcomes: new RunOutcomeCollector(), streamLost: false, finishing: null, replies: 0,
       rehearsalWrite: p.rehearsalWrite,
-      sessionKey: p.sessionKey, privateRoute: null, backupPrivateRoute: null, self: null, latestRevision: null, groupSkillInstall: null, projector: new RunTraceProjector(this.#traceMasks),
+      sessionKey: p.sessionKey, privateRoute: null, backupPrivateRoute: null, self: null, latestRevision: null, groupSkillInstall: null, projector: new RunTraceProjector(this.#traceMasks), secretCalls: new SecretCallRedactor(),
       deadlineCapAt: p.deadlineCapAt,
       runRound: 0, producer: null, sink: null, teamEnvelope: null,
     };
