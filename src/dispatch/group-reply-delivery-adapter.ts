@@ -4,7 +4,8 @@
  *
  * | outbound row                                                   | port state | note |
  * |---|---|---|
- * | pending, retry                                                 | queued     | `reason` = last error of a clear failed attempt |
+ * | pending, retry with `resent_after_unknown = 0`                 | queued     | `reason` = last error of a clear failed attempt |
+ * | retry with `resent_after_unknown > 0`                          | uncertain  | `send_outcome_unknown`: a lost lease or a send with no definite answer (`ChannelSendError.outcomeUnknown`); it is sent again |
  * | processing, lease still valid, `resent_after_unknown = 0`      | queued     | in flight |
  * | processing, lease expired (nobody finished it)                 | uncertain  | `send_outcome_unknown`; the next claim sends again |
  * | processing with `resent_after_unknown > 0`                     | uncertain  | re-sent after an unknown; result not known yet |
@@ -28,7 +29,8 @@ export function outboundState(row: Pick<OutboundRecord, "status" | "leaseUntil" 
     const expired = row.leaseUntil !== null && row.leaseUntil < now;
     state = expired || resent ? "uncertain" : "queued";
     if (state === "uncertain") reason = "send_outcome_unknown";
-  } else state = "queued";
+  } else if (row.status === "retry" && resent) { state = "uncertain"; reason = "send_outcome_unknown"; }
+  else state = "queued";
   return { state, attempts: row.attemptCount, resentAfterUnknown: resent, at: now,
     ...(row.status === "completed" && row.providerReceipt !== "" ? { providerReceipt: row.providerReceipt } : {}), ...(reason === undefined ? {} : { reason }) };
 }

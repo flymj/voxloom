@@ -110,11 +110,18 @@ export interface SendReceipt {
 }
 
 /** Raw provider outcome of a failed send, for the delivery attempt record: HTTP status and the provider's own error code. */
-export interface ChannelSendFailureInfo { httpStatus?: number | undefined; providerCode?: string | undefined }
+export interface ChannelSendFailureInfo {
+  httpStatus?: number | undefined;
+  providerCode?: string | undefined;
+  /** The request left the process and no definite answer came back: the message may have been delivered (never set for a call that provably sent nothing). */
+  outcomeUnknown?: boolean | undefined;
+}
 
 export class ChannelSendError extends Error {
   readonly httpStatus: number | undefined;
   readonly providerCode: string | undefined;
+  /** True when the send may have reached the channel although it reported failure. A permanent classification is never unknown. */
+  readonly outcomeUnknown: boolean;
   constructor(
     readonly classification: "transient" | "permanent",
     message: string,
@@ -125,6 +132,7 @@ export class ChannelSendError extends Error {
     this.name = "ChannelSendError";
     this.httpStatus = info.httpStatus;
     this.providerCode = info.providerCode;
+    this.outcomeUnknown = info.outcomeUnknown === true && classification === "transient";
   }
 }
 

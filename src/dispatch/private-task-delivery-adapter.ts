@@ -7,7 +7,7 @@
  * | queued, never sent unknown                                        | queued     | includes backoff after a clear failure (`retry`) |
  * | sending, claim younger than `staleAfterMs`                        | queued     | in flight; nothing is proven yet |
  * | sending, claim older than `staleAfterMs`                          | uncertain  | the sender is gone; the pump will release it and send again |
- * | queued with `resent_after_unknown > 0`                            | uncertain  | an earlier attempt may have reached the channel |
+ * | queued with `resent_after_unknown > 0`                            | uncertain  | an earlier attempt may have reached the channel: a crash-lost send (stale release) or a send with no definite answer (`ChannelSendError.outcomeUnknown`: timeout or transport error after dispatch, unreadable 200, 5xx), settled `retry` with `outcomeUnknown`; the next attempt's `delivery_attempts.detail` carries `:resent_after_unknown_N` |
  * | sent                                                              | accepted   | `resentAfterUnknown` = the row was resent after an unknown |
  * | failed, `resent_after_unknown = 0`                                | failed     | `reason` = the stored fixed error code |
  * | failed, `resent_after_unknown > 0`                                | uncertain  | the host gave up, but an earlier send may have gone out |

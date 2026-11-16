@@ -44,6 +44,7 @@ import {
   DingTalkOpenApi,
   DINGTALK_OTO_NOT_ALLOWED,
   DingTalkDeliveryError,
+  isOutcomeUnknown,
   loopArrayParam,
   type DingTalkOpenApiPort,
 } from "./openapi.ts";
@@ -75,8 +76,11 @@ import {
 } from "./stream-diagnostics.ts";
 
 /** The raw HTTP status and DingTalk error code of a failed call, for the delivery attempt record. */
-function providerInfo(error: unknown): { httpStatus?: number | undefined; providerCode?: string | undefined } {
-  return error instanceof DingTalkDeliveryError ? { httpStatus: error.httpStatus, providerCode: error.providerCode } : {};
+function providerInfo(error: unknown): { httpStatus?: number | undefined; providerCode?: string | undefined; outcomeUnknown?: boolean | undefined } {
+  // The unknown-outcome mark is set by the OpenAPI client on any error of a call that left the process and was not answered
+  // definitely (transport error or timeout after dispatch, unreadable 200, 5xx); a plain transport Error carries only the mark.
+  const unknown = isOutcomeUnknown(error) ? { outcomeUnknown: true } : {};
+  return error instanceof DingTalkDeliveryError ? { httpStatus: error.httpStatus, providerCode: error.providerCode, ...unknown } : unknown;
 }
 
 const TOKEN_CACHE_MS = 90 * 60 * 1_000;

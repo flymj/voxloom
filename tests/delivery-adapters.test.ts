@@ -153,6 +153,27 @@ describe("group reply (registry outbound) adapter", () => {
     f.registry.deadLetterOutbound(resent.outboundId, { owner: "w2", attempt: resent.attemptCount }, "gave up");
     expect(f.adapter.receipt(b)).toMatchObject({ state: "uncertain", resentAfterUnknown: true });
   });
+  test("a send with no definite answer is retried as uncertain until a retry is accepted (the lease is not involved)", () => {
+    const f = fixture();
+    const handle = f.adapter.deliver(f.intent())!;
+    const row = f.registry.claimOutbound("w", f.clock.t, 50)!;
+    expect(f.registry.retryOutbound(row.outboundId, { owner: "w", attempt: row.attemptCount }, "timeout", f.clock.t, { outcomeUnknown: true })).toBe(true);
+    expect(f.adapter.receipt(handle)).toMatchObject({ state: "uncertain", reason: "send_outcome_unknown", resentAfterUnknown: true });
+    const again = f.registry.claimOutbound("w", f.clock.t, 50)!;
+    expect(again.resentAfterUnknown).toBe(1);
+    f.registry.completeOutbound(again.outboundId, { owner: "w", attempt: again.attemptCount }, "p-1");
+    expect(f.adapter.receipt(handle)).toMatchObject({ state: "accepted", resentAfterUnknown: true });
+  });
+  test("a clear retry stays queued and a give-up after an unknown send is uncertain", () => {
+    const f = fixture();
+    const a = f.adapter.deliver(f.intent())!;
+    const row = f.registry.claimOutbound("w", f.clock.t, 50)!;
+    f.registry.retryOutbound(row.outboundId, { owner: "w", attempt: row.attemptCount }, "refused", f.clock.t);
+    expect(f.adapter.receipt(a)).toMatchObject({ state: "queued", resentAfterUnknown: false });
+    const again = f.registry.claimOutbound("w", f.clock.t, 50)!;
+    f.registry.deadLetterOutbound(again.outboundId, { owner: "w", attempt: again.attemptCount }, "gave up", { outcomeUnknown: true });
+    expect(f.adapter.receipt(a)).toMatchObject({ state: "uncertain", resentAfterUnknown: true });
+  });
   test("an intent without the group address facts is not taken", () => {
     const f = fixture();
     expect(f.adapter.deliver(f.intent({ route: { adapter: "group_reply", ref: "inbox-9" } }))).toBeNull();
@@ -191,7 +212,7 @@ describe("task card (stream record) adapter", () => {
     f.adapter.present!({ route: { adapter: "task_card", ref: id }, text: "late progress" }); // ignored once terminal
     expect(f.ledger.streamRecord(id)!.targetVersion).toBe(2);
   });
-  test("a tail still being sent is queued (accepted chunks are known), a failed chunk is failed, and a lost chunk send has no uncertain state", () => {
+  test("a tail still being sent is queued (accepted chunks are known), a chunk lost to a crash is uncertain until sent, and a failed chunk is failed", () => {
     const f = fixture();
     const id = f.stream("s2");
     f.adapter.deliver(f.intent(id));
@@ -200,9 +221,11 @@ describe("task card (stream record) adapter", () => {
     expect(f.adapter.receipt(handle)).toMatchObject({ state: "queued", reason: "tail_open" });
     const first = f.ledger.claimStreamTailChunk("pump", id, "tail", f.clock.t);
     expect(first.status).toBe("chunk");
-    // the chunk was handed to the channel and the process died: the row stays `sending`; the adapter must not claim success or invent uncertainty
+    // in flight: nothing is lost yet, so it stays queued (unchanged)
     expect(f.adapter.receipt(handle)?.state).toBe("queued");
+    // the process died with the chunk `sending`; the release hands it back marked, and the adapter now says so (was: queued)
     f.ledger.releaseStreamClaims("pump");
+    expect(f.adapter.receipt(handle)).toMatchObject({ state: "uncertain", reason: "tail_send_unknown", resentAfterUnknown: true });
     const retried = f.ledger.claimStreamTailChunk("pump", id, "tail", f.clock.t);
     if (retried.status !== "chunk") throw new Error("expected a chunk");
     f.ledger.settleStreamTailChunk("pump", id, "tail", retried.idx, retried.attempts, { status: "sent", receipt: "t0" });
@@ -211,6 +234,40 @@ describe("task card (stream record) adapter", () => {
     if (next.status !== "chunk") throw new Error("expected a chunk");
     f.ledger.settleStreamTailChunk("pump", id, "tail", next.idx, next.attempts, { status: "failed", errorCode: "send_rejected" });
     expect(f.adapter.receipt(handle)).toMatchObject({ state: "failed", reason: "tail_failed" });
+  });
+  test("a terminal send with no definite answer is uncertain until a later send is acknowledged, then accepted with the duplicate flag", () => {
+    const f = fixture();
+    const id = f.stream("s5");
+    const handle = f.adapter.deliver(f.intent(id))!;
+    const claim = f.ledger.claimStreamSend("pump", id)!;
+    f.ledger.settleStreamSend("pump", id, claim.version, { status: "retry", sendUnknown: true });
+    expect(f.adapter.receipt(handle)).toMatchObject({ state: "uncertain", reason: "card_send_unknown", resentAfterUnknown: true });
+    f.send(id);
+    expect(f.adapter.receipt(handle)).toMatchObject({ state: "accepted", resentAfterUnknown: true, providerReceipt: "card-1" });
+    expect(f.ledger.streamRecord(id)).toMatchObject({ sendUncertain: false, unknownSends: 1 });
+  });
+  test("an unknown outcome on a non-terminal version is not recorded; a clean retry stays queued", () => {
+    const f = fixture();
+    const id = f.stream("s6");
+    f.adapter.present!({ route: { adapter: "task_card", ref: id }, text: "working" });
+    const claim = f.ledger.claimStreamSend("pump", id)!;
+    f.ledger.settleStreamSend("pump", id, claim.version, { status: "retry", sendUnknown: true });
+    expect(f.ledger.streamRecord(id)).toMatchObject({ sendUncertain: false, unknownSends: 0 });
+    expect(f.adapter.receipt({ adapter: "task_card", ref: id, key: id })?.state).toBe("queued");
+  });
+  test("a card given up on after an unknown send reads uncertain, not failed, and a plain fallback that is accepted settles it", () => {
+    const f = fixture();
+    const id = f.stream("s7");
+    f.adapter.deliver(f.intent(id));
+    const claim = f.ledger.claimStreamSend("pump", id)!;
+    f.ledger.settleStreamSend("pump", id, claim.version, { status: "failed", errorCode: "send_rejected", sendUnknown: true });
+    const handle = { adapter: "task_card" as const, ref: id, key: id };
+    expect(f.adapter.receipt(handle)).toMatchObject({ state: "uncertain", reason: "card_send_unknown" });
+    f.ledger.requireStreamFallback(id);
+    expect(f.adapter.receipt(handle)).toMatchObject({ state: "uncertain", reason: "card_send_unknown" });
+    const again = f.ledger.claimStreamSend("pump", id)!;
+    f.ledger.settleStreamSend("pump", id, again.version, { status: "finalized", receipt: "plain-1" });
+    expect(f.adapter.receipt(handle)).toMatchObject({ state: "accepted", resentAfterUnknown: true });
   });
   test("a finished tail is accepted", () => {
     const f = fixture();

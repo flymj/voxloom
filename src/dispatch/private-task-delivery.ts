@@ -61,6 +61,15 @@ export function isRetryableSendError(error: unknown): boolean {
   return !(error instanceof ChannelSendError && error.classification === "permanent");
 }
 
+/**
+ * A failed send that may nevertheless have reached the channel: the request left the process and no definite answer came back
+ * (the channel layer sets `outcomeUnknown` on a `ChannelSendError`: a transport error or timeout after dispatch, an unreadable
+ * 200, a 5xx). A permanent rejection or a call that provably sent nothing is never unknown.
+ */
+export function isUnknownOutcomeSendError(error: unknown): boolean {
+  return isRetryableSendError(error) && typeof error === "object" && error !== null && (error as { outcomeUnknown?: unknown }).outcomeUnknown === true;
+}
+
 /** Appends the unknown-outcome marker to an attempt detail token, keeping the whole within the 120 character token bound. */
 function withResendMark(detail: string, resent: number): string {
   if (resent <= 0) return detail;
@@ -130,9 +139,12 @@ export class PrivateTaskDeliveryPump {
       const max = this.#p.maxAttempts ?? 5;
       this.#recordAttempt(delivery, error);
       if (!isRetryableSendError(error)) return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "failed", errorCode: rejectionCode(error) }, delivery.attempts);
-      if (delivery.attempts >= max) return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "failed", errorCode: channelDeliveryCode(error) ?? "send_failed" }, delivery.attempts);
+      // No definite answer: the message may be at the channel already. It is still sent again (a lost answer is worse than a
+      // duplicate), but the row counts it like a crash-lost send, so the attempt record and the delivery port say so.
+      const unknown = isUnknownOutcomeSendError(error) ? { outcomeUnknown: true } : {};
+      if (delivery.attempts >= max) return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "failed", errorCode: channelDeliveryCode(error) ?? "send_failed", ...unknown }, delivery.attempts);
       const delay = BACKOFF_MS[Math.min(delivery.attempts, BACKOFF_MS.length) - 1]!;
-      return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "retry", errorCode: channelDeliveryCode(error) ?? "send_failed", nextAttemptAt: (this.#p.now ?? Date.now)() + delay }, delivery.attempts);
+      return ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "retry", errorCode: channelDeliveryCode(error) ?? "send_failed", nextAttemptAt: (this.#p.now ?? Date.now)() + delay, ...unknown }, delivery.attempts);
     }
     this.#recordAttempt(delivery, null);
     ledger.settleDelivery(this.#owner, delivery.deliveryId, { status: "sent" }, delivery.attempts);
@@ -147,7 +159,7 @@ export class PrivateTaskDeliveryPump {
         httpStatus: send?.httpStatus ?? null,
         dingtalkCode: send?.providerCode ?? null,
         errorCode: error === null ? null : channelDeliveryCode(error) ?? (isRetryableSendError(error) ? "send_failed" : "send_rejected"),
-        detail: withResendMark(error === null ? "sent" : `${send?.classification ?? (isRetryableSendError(error) ? "retry" : "rejected")}:${error instanceof Error ? error.name : "unknown"}`, delivery.resentAfterUnknown),
+        detail: withResendMark(error === null ? "sent" : `${send?.classification ?? (isRetryableSendError(error) ? "retry" : "rejected")}:${error instanceof Error ? error.name : "unknown"}${isUnknownOutcomeSendError(error) ? ":outcome_unknown" : ""}`, delivery.resentAfterUnknown),
       });
     } catch { /* attempt records are diagnostics; they never change the delivery outcome */ }
   }
