@@ -63,6 +63,7 @@ import {
   extractAcks,
   previewOf,
 } from "./agent-config-cli.ts";
+import { agentAttentionCommand } from "./agent-attention-cli.ts";
 import {
   agentWorkspaceCommand,
   parseBooleanOption,
@@ -132,6 +133,7 @@ const HELP = `Usage:
   voxloom [--data-dir PATH] agent update --agent ID --expected-revision N [config options] [--ack KEY ...] [--dry-run] [--json]  # changes that widen capabilities (new KB/skill/MCP server, wider PZone, a2a publish, model, higher effort/limits, ...) need each key acknowledged with --ack; without it a preview is printed with the exact --ack flags, nothing is written, exit 3; --dry-run only previews (exit 0)
   voxloom [--data-dir PATH] agent revisions ID [--limit N] [--json]  # revision history, newest first: revision, time, source (CLI/console/assistant/restore), changed keys
   voxloom [--data-dir PATH] agent revision ID REV [--json]  # the stored definition of one revision
+  voxloom [--data-dir PATH] agent attention get|set AGENT|OWNER/AGENT [--schedule ID] [--quiet-hours HH:MM-HH:MM|off] [--timezone TZ] [--repeat-window 24h|off] [--merge-window 10m|off] [--inherit FIELD,...|--reset] [--expected-revision N] [--json]  # pacing policy (通知节奏) of proactive schedule notifications; layered default, Agent, schedule; "agents attention" is an alias
   voxloom [--data-dir PATH] agent restore ID REV [--expected-revision N] [--ack KEY ...] [--json]  # restore a revision's configuration as a new revision; same --ack rule (preview + exit 3 when confirmation is missing); kind/qca/a2a connection/enabled are never restored and are listed as skipped
   voxloom [--data-dir PATH] agent workspace list --agent ID [--json]  # the Agent's working directories: label, path, configured->effective access, default, whether created, plus the sandbox state and why writes are or are not in effect
   voxloom [--data-dir PATH] agent workspace add --agent ID --path PATH [--access read_write|read_only] [--default] --expected-revision N [--ack KEY ...] [--dry-run] [--json]  # adding a directory needs --ack workspaceDirectories+:PATH; without it a preview is printed, nothing is written, exit 3; the directory is created if missing
@@ -654,6 +656,7 @@ async function agentCommand(
   admin: AdminService,
   args: readonly string[],
   json: boolean,
+  paths: VoxLoomPaths,
 ): Promise<CliResult> {
   const action = args[0] ?? "";
   if (action === "add") {
@@ -710,6 +713,9 @@ async function agentCommand(
       { ...admin.agent(agentId), workspaceStatus: admin.agentWorkspaceStatus(agentId) },
       json,
     );
+  }
+  if (action === "attention") {
+    return agentAttentionCommand(admin, paths, args.slice(1), json);
   }
   if (action === "workspace") {
     return agentWorkspaceCommand(admin, args.slice(1), json);
@@ -3417,8 +3423,8 @@ export async function runCli(
           invocation.json,
         );
       }
-      if (command === "agent") {
-        return await agentCommand(admin, args, invocation.json);
+      if (command === "agent" || (command === "agents" && args[0] === "attention")) {
+        return await agentCommand(admin, args, invocation.json, invocation.paths);
       }
       if (command === "connect") {
         return await connectCommand(invocation.paths, registry, admin, args, invocation.json);

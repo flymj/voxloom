@@ -122,3 +122,26 @@ describe("configuration", () => {
     expect(s.policyFor("owner", "a", "sched").quietHours).not.toBeNull();
   });
 });
+
+describe("quiet hours with their own timezone and layer revisions", () => {
+  test("a window's own timezone wins over the schedule's; an invalid one is rejected", () => {
+    // 00:00Z is 08:00 in Asia/Shanghai and 00:00 UTC.
+    const own = { ...DEFAULT_ATTENTION_POLICY, quietHours: { start: "00:00", end: "02:00", timezone: "UTC" } };
+    expect(decide(own, notify, ctx({ timezone: "Asia/Shanghai" }))).toEqual({ action: "defer_until", until: NOW + 2 * 3_600_000, reason: "quiet_hours" });
+    expect(decide({ ...own, quietHours: { start: "00:00", end: "02:00" } }, notify, ctx({ timezone: "Asia/Shanghai" }))).toEqual({ action: "deliver" });
+    expect(() => applyAttentionPolicy(DEFAULT_ATTENTION_POLICY, { quietHours: { start: "22:00", end: "07:00", timezone: "Not/AZone" } })).toThrow(AttentionPolicyError);
+  });
+  test("writeLayer is a compare-and-set with strictly increasing revisions; a clear reads as unset", () => {
+    const s = new AttentionStore(new Database(":memory:"));
+    expect(s.layer("agent", "o:a")).toBeNull();
+    const first = s.writeLayer("agent", "o:a", "o", { mergeWindow: { enabled: false, windowMinutes: 10 } }, 100, 0) as { revision: number };
+    expect(first.revision).toBe(100);
+    expect(s.writeLayer("agent", "o:a", "o", { mergeWindow: { enabled: true, windowMinutes: 20 } }, 100, 0)).toBe("conflict");
+    expect(s.writeLayer("agent", "o:a", "o", { mergeWindow: { enabled: true, windowMinutes: 20 } }, 50, 100)).toEqual({ revision: 101 });
+    expect(s.writeLayer("agent", "o:a", "intruder", { mergeWindow: { enabled: false, windowMinutes: 1 } }, 500)).toBe("conflict");
+    expect(() => s.writeLayer("agent", "o:a", "o", { mergeWindow: { enabled: true, windowMinutes: 999 } }, 200)).toThrow(AttentionPolicyError);
+    expect(s.layer("agent", "o:a")).toEqual({ patch: { mergeWindow: { enabled: true, windowMinutes: 20 } }, revision: 101 });
+    expect(s.writeLayer("agent", "o:a", "o", null, 300, 101)).toEqual({ revision: 0 });
+    expect(s.layer("agent", "o:a")).toBeNull();
+  });
+});

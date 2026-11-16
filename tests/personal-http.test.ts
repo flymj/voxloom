@@ -21,6 +21,12 @@ const dwsUrl = "https://login.dingtalk.com/oauth2/device/verify.htm";
 const databases: Database[] = [];
 afterEach(() => { for (const db of databases.splice(0)) db.close(); });
 
+const attentionView = (agentId: string, scheduleId?: string) => {
+  const policy = { quietHours: null, repeatSuppression: { enabled: true, windowHours: 24 }, mergeWindow: { enabled: true, windowMinutes: 10 } };
+  const layer = { revision: 0, settings: null };
+  return { scope: scheduleId === undefined ? "agent" : "schedule", ref: `owner/${agentId}`, agentId, ...(scheduleId === undefined ? {} : { scheduleId }), revision: 0, policy,
+    sources: { quietHours: "default", repeatSuppression: "default", mergeWindow: "default" }, layers: { agent: layer, ...(scheduleId === undefined ? {} : { schedule: layer }) }, defaults: policy };
+};
 type Call = { method: keyof PersonalHttpService; args: unknown[] };
 async function fixture() {
   const db = new Database(":memory:"); databases.push(db);
@@ -97,6 +103,14 @@ async function fixture() {
       loopId: otherId, goal: "Watch", status: args[3] === "pause" ? "paused" : args[3] === "resume" ? "waiting" : "stopped",
       revision: Number(args[2]) + 1, nextWakeAt: null, summary: "", updatedAt: 200, resources: [],
     }),
+    attentionPolicy: async (...args) => {
+      if (args[1].agentId === "missing") throw new PersonalControlError("NOT_FOUND", "SECRET-DETAIL");
+      return record("attentionPolicy" as keyof PersonalHttpService, args, attentionView(args[1].agentId ?? "agent", args[1].scheduleId));
+    },
+    setAttentionPolicy: async (...args) => {
+      if (args[2].expectedRevision === 9) throw new PersonalControlError("CONFLICT", "SECRET-DETAIL");
+      return record("setAttentionPolicy" as keyof PersonalHttpService, args, { ...attentionView(args[1].agentId ?? "agent", args[1].scheduleId), changeId: "change-1" });
+    },
     checkTeam: async (...args) => {
       if (args[1] === otherId) throw new PersonalControlError("NOT_FOUND", "SECRET-DETAIL");
       return record("checkTeam", args, { revision: 2, status: "ready" as const, blocking: [],
@@ -1289,4 +1303,29 @@ test("schedules: create is cookie-owned, accepts the complete prompt, validates 
     }
     const wrong=await response(f.http,request(f.bob,schedules,"POST",body));expect(wrong.status).not.toBe(201);expect(f.store.list(f.bob.user.userId)).toHaveLength(0);
   } finally { f.close(); }
+});
+
+test("attention: the pacing policy of an Agent or a schedule is read and written through the service, with strict bodies", async () => {
+  const f = await fixture();
+  const agentPath = `${root}agents/assistant/attention`, schedulePath = `${root}personal-schedules/${otherId}/attention`;
+  expect((await response(f.http, request(null, agentPath))).status).toBe(401);
+  const read = await response(f.http, request(f.alice, agentPath));
+  expect(read.status).toBe(200);
+  expect(await read.json()).toMatchObject({ scope: "agent", agentId: "assistant", revision: 0 });
+  expect(f.calls.at(-1)).toEqual({ method: "attentionPolicy", args: [f.alice.user.userId, { agentId: "assistant" }] });
+  expect((await response(f.http, request(f.alice, schedulePath))).status).toBe(200);
+  expect(f.calls.at(-1)).toEqual({ method: "attentionPolicy", args: [f.alice.user.userId, { scheduleId: otherId }] });
+  const change = { expectedRevision: 0, quietHours: { start: "22:00", end: "07:00" }, inherit: ["mergeWindow"] };
+  const written = await response(f.http, request(f.alice, schedulePath, "PUT", change));
+  expect(written.status).toBe(200);
+  expect(await written.json()).toMatchObject({ scope: "schedule", changeId: "change-1" });
+  expect(f.calls.at(-1)).toEqual({ method: "setAttentionPolicy", args: [f.alice.user.userId, { scheduleId: otherId }, change] });
+  for (const bad of [{ quietHours: { start: "25:00", end: "07:00" } }, { surprise: 1 }, { mergeWindow: { enabled: true, windowMinutes: 500 } }, { inherit: ["nope"] }])
+    expect((await response(f.http, request(f.alice, agentPath, "PUT", bad))).status, JSON.stringify(bad)).toBe(400);
+  expect((await response(f.http, request(f.alice, `${root}personal-schedules/not-a-uuid/attention`))).status).toBe(400);
+  expect((await response(f.http, request(f.alice, agentPath + "?x=1"))).status).toBe(400);
+  expect((await response(f.http, request(f.alice, `${root}agents/missing/attention`))).status).toBe(404);
+  const conflict = await response(f.http, request(f.alice, agentPath, "PUT", { expectedRevision: 9, inherit: ["mergeWindow"] }));
+  expect(conflict.status).toBe(409);
+  expect(JSON.stringify(await conflict.json())).not.toContain("SECRET-DETAIL");
 });

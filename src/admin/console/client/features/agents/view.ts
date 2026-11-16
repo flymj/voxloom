@@ -1,5 +1,6 @@
 import { servicePortrait } from "./service-profile.ts";
 import { parseAgentRecord, renderAgentRecord } from "./record.ts";
+import { createAttentionPanel } from "./attention.ts";
 import { featureOn } from "../../core/features.ts";
 import type { EditorView } from "../../core/editor.ts";
 import { button, check, el, field, input, note, select, status, tableScroll } from "../../ui/dom.ts";
@@ -18,7 +19,7 @@ import type { StatusKind } from "../../ui/index.ts";
 
 export { createAgentList, type ListFilters } from "./list.ts";
 
-const sections = [["basic", "基本与模型"], ["instructions", "指令"], ["capabilities", "能力"], ["workspaces", "工作目录"], ["intro", "介绍"], ["record", "协作记录"], ["advanced", "高级"]] as const;
+const sections = [["basic", "基本与模型"], ["instructions", "指令"], ["capabilities", "能力"], ["workspaces", "工作目录"], ["intro", "介绍"], ["record", "协作记录"], ["attention", "通知节奏"], ["advanced", "高级"]] as const;
 const limitLabels: Record<typeof limitKeys[number], string> = { maxConcurrentTasks: "并发任务数", maxChildAgentsPerTask: "每任务子 Agent 数", maxTaskRuntimeSeconds: "单任务执行上限（秒）", maxChildRuntimeSeconds: "子 Agent 执行上限（秒）", maxToolCallsPerTask: "每任务工具调用次数" };
 const CJK = /[㐀-鿿]/u;
 export interface AgentEditorActions {
@@ -37,6 +38,8 @@ export interface AgentEditorActions {
   kbs?: SkillPickerContext;
   /** The owner's 协作记录 section (GET /api/auth/v1/agents/:id/record); without it the section is not shown. */
   record?: SkillPickerContext & { openTask(taskId: string): void };
+  /** The owner's 通知节奏 section (GET/PUT /api/auth/v1/agents/:id/attention); without it the section is not shown. */
+  attention?: SkillPickerContext;
   /** Scope for GET /mcp/available; without it no MCP section is shown. */
   mcp?: SkillPickerContext;
   /** 「已用于 N 个会话 [管理会话]」; absent for the operator. count() is null while unknown. */
@@ -113,6 +116,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
     // R9: 介绍 (the service profile) is edited by the platform operator only.
     if (id === "intro" && actions.operator !== true) { section.hidden = true; continue; }
     if (id === "record" && (!actions.record || !initial.objectId)) { section.hidden = true; continue; }
+    if (id === "attention" && (!actions.attention || !initial.objectId)) { section.hidden = true; continue; }
     const control = button(label, () => switchSection(id), ""); nav.append(control); navButtons.set(id, control); contents.append(section);
   }
   const basic = sectionNodes.get("basic")!, instructions = sectionNodes.get("instructions")!, resources = sectionNodes.get("capabilities")!, workspaces = sectionNodes.get("workspaces")!;
@@ -128,6 +132,15 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
       if (disposed || !ctx.isCurrent()) return;
       recordSection.replaceChildren(el("h2", "", "协作记录"), renderAgentRecord(parseAgentRecord(payload), taskId => ctx.openTask(taskId)));
     } catch { if (!disposed && ctx.isCurrent()) { recordLoaded = false; body.replaceChildren(note("协作记录读取失败，稍后重试。")); } }
+  }
+  let attentionLoaded = false;
+  async function loadAttention() {
+    const ctx = actions.attention, agentId = state.objectId;
+    if (!ctx || !agentId || attentionLoaded || disposed || !node.isConnected) return;
+    attentionLoaded = true;
+    const panel = createAttentionPanel(ctx, `/api/auth/v1/agents/${encodeURIComponent(agentId)}/attention`, "agent");
+    sectionNodes.get("attention")!.replaceChildren(el("h2", "", "通知节奏"), panel.node);
+    await panel.load();
   }
   const operator = actions.operator === true;
   // The platform-only controls are built either way (their state machine is shared) but only mounted for the operator,
@@ -649,7 +662,7 @@ export function createAgentEditor(initial: EditorView<AgentDraft>, catalog: Mode
   return {
     node,
     section: () => activeSection,
-    load: async () => { await Promise.all([loadSkills(), loadKbs(), loadRecord()]); },
+    load: async () => { await Promise.all([loadSkills(), loadKbs(), loadRecord(), loadAttention()]); },
     dispose() { disposed = true; disposeEffective(); },
     updateModels(next: ModelChoices, message: string) {
       catalog = next; modelMessage = message;

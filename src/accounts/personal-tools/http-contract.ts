@@ -249,6 +249,10 @@ export interface PersonalHttpService {
   listLoops?(userId: string): Array<Record<string, unknown>>;
   /** Pause/resume/stop one attributed continuous task. Absent in fakes: 503. */
   controlLoop?(userId: string, loopId: string, expectedRevision: number, action: "pause" | "resume" | "stop"): Promise<Record<string, unknown>>;
+  /** The pacing policy of one of the caller's Agents or schedules, through the control plane's `get_attention_policy`. Absent in fakes: 503. */
+  attentionPolicy?(userId: string, target: { agentId?: string; scheduleId?: string }): Promise<Record<string, unknown>>;
+  /** Changes it through the Changes path (`set_attention_policy`: authority, validation, recorded prior state for undo). Absent in fakes: 503. */
+  setAttentionPolicy?(userId: string, target: { agentId?: string; scheduleId?: string }, change: Record<string, unknown>): Promise<Record<string, unknown>>;
   /** The account's personal-memory service (one instance per host); absent or null: the memory routes answer 503. */
   personalMemoryService?(): import("../../knowledge/personal-memory-service.ts").PersonalMemoryService | null;
   teamLimits?(): PersonalTeamLimits;
@@ -554,6 +558,21 @@ export const personalAgentRecordSchema = z.object({
     medianSeconds: z.number().int().min(0).nullable(), lastActiveAt: z.string().datetime().nullable() }).strict().nullable(),
   recent: z.array(z.object({ callId: text(), at: z.number().int().min(0), state: z.enum(["submitted", "running", "input_required", "auth_required", "completed", "failed", "cancelled", "unknown"]),
     durationSeconds: z.number().int().min(0).nullable(), callerAgentName: text(400).nullable(), taskId: text(128).nullable() }).strict()).max(20),
+}).strict();
+
+const attentionPolicy = z.object({
+  quietHours: z.object({ start: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/u), end: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/u), timezone: z.string().min(1).max(64).optional() }).strict().nullable(),
+  repeatSuppression: z.object({ enabled: z.boolean(), windowHours: z.number().int().min(1).max(168) }).strict(),
+  mergeWindow: z.object({ enabled: z.boolean(), windowMinutes: z.number().int().min(1).max(120) }).strict(),
+}).strict();
+const attentionLayer = z.object({ revision: z.number().int().min(0), settings: z.record(z.string(), z.unknown()).nullable() }).strict();
+const attentionSource = z.enum(["default", "agent", "schedule"]);
+/** The pacing policy (通知节奏) of an Agent or one schedule: the resolved values, where each came from, and the layers (see control/attention-tools.ts). */
+export const personalAttentionSchema = z.object({
+  scope: z.enum(["agent", "schedule"]), ref: text(300), agentId: text(128), scheduleId: text(128).optional(), revision: z.number().int().min(0),
+  policy: attentionPolicy, sources: z.object({ quietHours: attentionSource, repeatSuppression: attentionSource, mergeWindow: attentionSource }).strict(),
+  layers: z.object({ agent: attentionLayer.nullable(), schedule: attentionLayer.optional() }).strict(), defaults: attentionPolicy, scheduleTimezone: text(64).optional(),
+  changeId: text(128).optional(),
 }).strict();
 
 export const PERSONAL_AGENT_GRANTS_MAX_REFS = 32;

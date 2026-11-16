@@ -13,7 +13,7 @@ import { PersonalControlError } from "./control-validation.ts";
 import { PersonalScheduleError } from "./schedule-store.ts";
 import {
   personalAccountsSchema, personalAccountSchema, personalAuthSessionSchema, personalCallbackSchema,
-  personalAgentsSchema, personalAgentGrantsSchema, personalAgentGrantsQuerySchema, personalAgentRecordSchema, PERSONAL_AGENT_GRANTS_MAX_REFS, type PersonalAgentGrants, PERSONAL_AGENTS_MAX, personalScheduleSchema, personalScheduleDetailSchema, personalScheduleUpdateSchema, personalScheduleCreateSchema, personalScheduleRunsSchema, personalSchedulesSchema, PERSONAL_SCHEDULE_RUNS_MAX, type PersonalSchedulesPort, personalDecisionSchema, personalEmptySchema, personalPublishBodySchema, personalPublishStateSchema, personalReplySchema, personalResumeSchema, personalTaskCreateSchema,
+  personalAgentsSchema, personalAgentGrantsSchema, personalAgentGrantsQuerySchema, personalAgentRecordSchema, personalAttentionSchema, PERSONAL_AGENT_GRANTS_MAX_REFS, type PersonalAgentGrants, PERSONAL_AGENTS_MAX, personalScheduleSchema, personalScheduleDetailSchema, personalScheduleUpdateSchema, personalScheduleCreateSchema, personalScheduleRunsSchema, personalSchedulesSchema, PERSONAL_SCHEDULE_RUNS_MAX, type PersonalSchedulesPort, personalDecisionSchema, personalEmptySchema, personalPublishBodySchema, personalPublishStateSchema, personalReplySchema, personalResumeSchema, personalTaskCreateSchema,
   personalCollaborationDetailSchema, personalTaskFilterSchema, personalTaskSchema, personalTaskSummarySchema, personalTeamCheckSchema, personalTeamLimitsSchema, personalTeamPreviewSchema, personalTraceSchema, personalUuidSchema, PERSONAL_TRACE_PAGE,
   type PersonalAgentView, type PersonalArtifactDownload, type PersonalHttpAuth, type PersonalHttpService, type PersonalTaskFilter, type PersonalTaskView, TeamRevisionConflict,
 } from "./http-contract.ts";
@@ -277,6 +277,7 @@ type Route =
   | { kind: "scheduleRuns" | "scheduleDetail" | "scheduleUpdate"; id: string }
   | { kind: "agentGrants"; agentId: string }
   | { kind: "agentRecord"; agentId: string }
+  | { kind: "attention"; agentId?: string; scheduleId?: string; write: boolean }
   | { kind: "agentGrantsQuery" }
   | { kind: "agentEntries" }
   | { kind: "agentEntry"; agentId: string }
@@ -358,6 +359,10 @@ function route(path: string, method: string): Route {
   if (grants && method === "GET") return { kind: "agentGrants", agentId: grants[1]! };
   const record = /^\/api\/auth\/v1\/agents\/([A-Za-z0-9._-]{1,128})\/record$/.exec(path);
   if (record && method === "GET") return { kind: "agentRecord", agentId: record[1]! };
+  const attentionAgent = /^\/api\/auth\/v1\/agents\/([A-Za-z0-9._-]{1,128})\/attention$/.exec(path);
+  if (attentionAgent && (method === "GET" || method === "PUT")) return { kind: "attention", agentId: attentionAgent[1]!, write: method === "PUT" };
+  const attentionSchedule = /^\/api\/auth\/v1\/personal-schedules\/([^/]+)\/attention$/.exec(path);
+  if (attentionSchedule && (method === "GET" || method === "PUT")) return { kind: "attention", scheduleId: input(personalUuidSchema, attentionSchedule[1]), write: method === "PUT" };
   const scheduleDetail = /^\/api\/auth\/v1\/personal-schedules\/([^/]+)$/.exec(path);
   if (scheduleDetail && (method === "GET" || method === "PATCH")) return { kind: method === "GET" ? "scheduleDetail" : "scheduleUpdate", id: input(personalUuidSchema, scheduleDetail[1]) };
   const schedule = /^\/api\/auth\/v1\/personal-schedules\/([^/]+)\/(runs|pause|resume|delete)$/.exec(path);
@@ -469,6 +474,7 @@ function listQuery(url: URL, selected: Route): { limit: number; filter?: Persona
   if (selected.kind === "agentGrantsQuery" || selected.kind === "teamPreview") return { limit: 20 }; // grantsRefs / previewRevision validate their own query.
   if (selected.kind === "teamLimits" || selected.kind === "teamCheck") { if (url.href.includes("?")) fail("invalid_request"); return { limit: 20 }; }
   if (selected.kind === "taskTrace" || selected.kind === "taskEvents" || selected.kind === "scheduleRuns") return { limit: 20 };
+  if (selected.kind === "attention") { if (url.href.includes("?")) fail("invalid_request"); return { limit: 20 }; }
   // URL.search is empty for a bare '?'; that is still an unapproved query.
   if (!url.href.includes("?")) return { limit: 20 };
   if (selected.kind !== "tasks") fail("invalid_request");
@@ -776,6 +782,25 @@ export class PersonalHttp {
           if (record === null) return fail("not_found");
           return record;
         }, personalAgentRecordSchema);
+        case "attention": {
+          const target = { ...(selected.agentId === undefined ? {} : { agentId: selected.agentId }), ...(selected.scheduleId === undefined ? {} : { scheduleId: selected.scheduleId }) };
+          if (!selected.write) {
+            const read = this.service.attentionPolicy?.bind(this.service);
+            if (read === undefined) return fail("unavailable");
+            return await reply(() => read(userId, target), personalAttentionSchema);
+          }
+          const write = this.service.setAttentionPolicy?.bind(this.service);
+          if (write === undefined) return fail("unavailable");
+          const clock = z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/u);
+          const data = input(z.object({
+            expectedRevision: z.number().int().min(0).optional(),
+            quietHours: z.object({ start: clock, end: clock, timezone: z.string().min(1).max(64).optional() }).strict().nullable().optional(),
+            repeatSuppression: z.object({ enabled: z.boolean(), windowHours: z.number().int().min(1).max(168) }).strict().optional(),
+            mergeWindow: z.object({ enabled: z.boolean(), windowMinutes: z.number().int().min(1).max(120) }).strict().optional(),
+            inherit: z.array(z.enum(["quietHours", "repeatSuppression", "mergeWindow"])).max(3).optional(),
+          }).strict(), body);
+          return await reply(() => write(userId, target, data), personalAttentionSchema);
+        }
         case "agentGrantsQuery": {
           const refs = grantsRefs(url);
           return await reply(async () => {

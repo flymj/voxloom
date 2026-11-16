@@ -59,6 +59,31 @@ export class AttentionStore {
     this.db.query("INSERT INTO attention_policies(scope,key,user_id,policy_json,updated_at) VALUES(?,?,?,?,?) ON CONFLICT(scope,key) DO UPDATE SET policy_json=excluded.policy_json,updated_at=excluded.updated_at WHERE user_id=excluded.user_id")
       .run(scope, key, userId, JSON.stringify(patch), now);
   }
+  /** One layer's stored partial setting and its revision (the write time, strictly increasing per layer); null when the layer is unset. A stored value that no longer parses reads as unset. */
+  layer(scope: "agent" | "schedule", key: string): { patch: Record<string, unknown>; revision: number } | null {
+    const row = this.db.query<{ policy_json: string; updated_at: number }, [string, string]>("SELECT policy_json,updated_at FROM attention_policies WHERE scope=? AND key=?").get(scope, key);
+    if (row === null) return null;
+    try {
+      const patch = JSON.parse(row.policy_json) as unknown;
+      applyAttentionPolicy(DEFAULT_ATTENTION_POLICY, patch);
+      return { patch: patch as Record<string, unknown>, revision: row.updated_at };
+    } catch { return null; }
+  }
+  /**
+   * Replaces one layer (null clears it) only while it is still at `expectedRevision` (0 = unset). Returns the layer's new revision (0 after a
+   * clear), or "conflict" when it moved. The new revision is always above the previous one, so a stale expectation can never match again.
+   */
+  writeLayer(scope: "agent" | "schedule", key: string, userId: string, patch: Record<string, unknown> | null, now: number, expectedRevision?: number): { revision: number } | "conflict" {
+    return this.db.transaction(() => {
+      const current = this.db.query<{ updated_at: number; user_id: string }, [string, string]>("SELECT updated_at,user_id FROM attention_policies WHERE scope=? AND key=?").get(scope, key);
+      if (current !== null && current.user_id !== userId) return "conflict" as const;
+      if (expectedRevision !== undefined && expectedRevision !== (current?.updated_at ?? 0)) return "conflict" as const;
+      if (patch === null) { this.setPolicy(scope, key, userId, null, now); return { revision: 0 }; }
+      const revision = Math.max(now, (current?.updated_at ?? 0) + 1);
+      this.setPolicy(scope, key, userId, patch, revision);
+      return { revision };
+    }).immediate();
+  }
   /** defaults, then the Agent's setting, then the schedule's own. A stored value that no longer parses is skipped, never trusted. */
   policyFor(ownerAccountId: string, agentId: string, scheduleId: string): AttentionPolicy {
     let policy = DEFAULT_ATTENTION_POLICY;

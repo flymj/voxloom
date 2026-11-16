@@ -172,6 +172,12 @@ tr[data-new="1"] td { background: var(--vl-ok-bg); }
 .va-sections { display: flex; flex-direction: column; gap: 12px; padding: 0; }
 .va-section { padding: 12px; border: 1px solid var(--line); background: var(--surface); border-radius: var(--radius); margin: 0; }
 .va-section h2 { margin: 0 0 10px; font-size: 13px; }
+.va-attention-row { margin: 0 0 6px; }
+.va-attention-fields { margin-top: 10px; display: flex; flex-direction: column; gap: 8px; }
+.va-attention-form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.va-attention-form input[type="number"] { width: 5em; }
+.va-attention-actions { display: flex; gap: 8px; margin-top: 10px; }
+.vt-schedule-pace { margin-top: 12px; }
 .va-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 16px; align-items: start; }
 .va-operator { margin-top: 12px; padding-top: 8px; border-top: 1px solid var(--line, rgba(127, 127, 127, 0.25)); }
 .va-grid3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px 16px; align-items: start; }
