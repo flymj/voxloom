@@ -42,13 +42,16 @@ test("every reason has a specific sentence with the code, the short id and the t
 });
 
 test("parked-task endings have their own honest sentences and offer no resume (the Runtime run is gone)", () => {
-  for (const reason of ["question_expired", "park_scope_lost", "park_scope_revoked", "park_continuation_lost"]) {
+  for (const reason of ["question_expired", "park_scope_lost", "park_scope_revoked", "park_scope_pinned_before_upgrade", "park_continuation_lost"]) {
     const text = failureText(reason, "abcd1234");
     expect(text).toContain(`（${reason}）`);
     expect(text.replace(reason, "")).not.toBe(GENERIC);
     expect(text).not.toContain("回“继续”");
   }
   expect(failureText("question_expired", "abcd1234")).toContain("72 小时内没有收到回复");
+  expect(failureText("park_scope_pinned_before_upgrade", "abcd1234")).toContain("升级前");
+  expect(failureText("park_scope_pinned_before_upgrade", "abcd1234")).toContain("重新发起");
+  expect(failureText("park_scope_pinned_before_upgrade", "abcd1234")).not.toContain("撤回");
   expect(failureText("interrupted_by_restart", "abcd1234")).toContain("部分步骤可能已经生效");
 });
 

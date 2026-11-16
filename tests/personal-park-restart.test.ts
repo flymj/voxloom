@@ -53,7 +53,7 @@ async function fixture(options: { park?: boolean; rounds: number; knowledge?: bo
     }),
     dispatchRun: async (p) => {
       calls.dispatch.push(p); sentEvents = p.events;
-      if (p.continuation !== undefined && state.refuseContinuation !== null) throw new Error(state.refuseContinuation);
+      if (p.continuation !== undefined && state.refuseContinuation !== null) throw state.refuseContinuation.startsWith("executor_park_") ? new ExecutorLinkError(state.refuseContinuation as never) : new Error(state.refuseContinuation);
       if (p.continuation !== undefined && runtime.frozen.length > 0) {
         const returned = [...(p.knowledge == null ? [] : [p.knowledge.serverId]), ...(p.mcp == null ? [] : [mcpMountServerName(p.mcp)])];
         if (runtime.frozen.some(name => !returned.includes(name))) throw new ExecutorLinkError("executor_park_scope_revoked");
@@ -403,6 +403,21 @@ test("an executor that refuses the continuation with the scope-revoked code (a g
   await g.service.replyChannelTask(g.user, g.id, "Answer");
   await until(async () => (await g.status()) === "failed");
   expect(g.events().at(-1)).toEqual({ kind: "terminal", code: "failed", reasonCode: "park_continuation_lost" });
+});
+
+test("an executor that refuses the continuation because the run was admitted before run-scoped pins relaxed ends the task park_scope_pinned_before_upgrade (not park_scope_revoked), cancels the parked run by id and releases the scopes once", async () => {
+  const f = await fixture({ rounds: 2, knowledge: true });
+  await f.park(1);
+  await f.restart();
+  f.state.refuseContinuation = "executor_park_scope_pinned_before_upgrade";
+  await f.service.replyChannelTask(f.user, f.id, "Answer");
+  await until(async () => (await f.status()) === "failed");
+  expect(f.events().at(-1)).toEqual({ kind: "terminal", code: "failed", reasonCode: "park_scope_pinned_before_upgrade" });
+  expect((await f.service.channelTaskOutcome(f.user, f.id)).reason).toBe("park_scope_pinned_before_upgrade");
+  expect(failureText("park_scope_pinned_before_upgrade", "abcd1234")).toContain("升级");
+  expect(f.calls.cancel.length + f.calls.cancelParked.length).toBeGreaterThanOrEqual(1);
+  await until(() => f.knowledge.closed === 1);
+  expect(f.knowledge.closed).toBe(1);
 });
 
 test("a continuation the Runtime fails after it started because a frozen scope no longer matches (changed tool surface, or a pin from before run-scoped pins relaxed) ends park_scope_revoked, not runtime_failed", async () => {

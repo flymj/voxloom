@@ -97,6 +97,7 @@ const REASONS: Record<string, Reason> = {
   authority_changed: { sentence: "等待确认的操作已失效（工作账号已断开或重新验证），已取消这一步，任务已结束。", resumable: false },
   park_scope_lost: { sentence: "等待你回复期间 Console 重启了，任务用到的知识库或工具连接已失效，无法接着做，任务已结束。请重新发起。", resumable: false },
   park_scope_revoked: { sentence: "等待你回复期间，任务用到的知识库或工具访问已被撤回（取消共享、移除或权限变化），无法接着做，任务已结束。请确认权限后重新发起。", resumable: false },
+  park_scope_pinned_before_upgrade: { sentence: "这个任务是在系统升级前开始等待你回复的，升级后它用到的知识库或工具接入无法恢复，没法接着做，任务已结束。请重新发起。", resumable: false },
   park_continuation_lost: { sentence: "等待回复的运行已无法继续（执行服务已丢失它），任务已结束。", resumable: false },
   park_record_failed: { sentence: "无法保存任务的等待状态，任务已结束。", resumable: true },
   owner_cancelled: { sentence: "任务已取消。", resumable: false },
