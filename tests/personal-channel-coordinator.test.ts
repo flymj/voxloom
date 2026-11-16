@@ -2001,7 +2001,7 @@ test('a two-cycle loop updates one group card without announcing a wait as compl
 }, 15000);
 
 test.each([
- ['NO_REPLY','waiting',false],['NO_REPLY','blocked',true],['有新变化','waiting',true],
+ ['NO_REPLY','waiting',true],['NO_REPLY','blocked',true],['有新变化','waiting',true],
 ] as const)('a loop cycle answering %s ending %s publishes to the card: %s', async (text,status,published) => {
  const f=await fixture({}, {'LOOP-QUIET':'first'}), w=watched(f);
  let loop:any=null, waiting=false;
@@ -2017,8 +2017,25 @@ test.each([
  expect(after.targetVersion>before).toBe(published);
  expect(after.terminalVersion).toBeNull();
  expect(f.deliveries(first).filter(d=>d.kind==='result')).toHaveLength(0);
- // The loop's own state is recorded either way; only the card update is withheld.
+ // A silent waiting cycle refreshes the existing card in place and posts nothing (no result delivery above).
  expect(f.ledger.loopStreamState(first)).toMatchObject({loopId:loop.loopId,status,summary:'checked'});
+}, 15000);
+
+test('a silent waiting cycle updates the card to the waiting state without a message, and posts no message', async () => {
+ const f=await fixture({}, {'LOOP-QUIET-B':'first'}), w=watched(f);
+ let loop:any=null, waiting=false;
+ const store={byCycleRequest: (_id:string) => loop, get:(_id:string)=>loop, list:()=>[],steerAndWake:()=>null};
+ const tasks={...w.tasks,loops:()=>store,channelTaskOutcome:async (u:string,t:string)=>({...await w.tasks.channelTaskOutcome(u,t),...(waiting?{status:'completed' as const,resultText:'NO_REPLY'}:{}),usedPersonalData:false})};
+ const c=fresh(f.ports({tasks:tasks as never,streaming:groupStreaming(f)}));
+ const first=f.submit('LOOP-QUIET-B',GROUP);
+ await f.pump(c,()=>!!f.ledger.getIntake(first)?.requestId && (f.ledger.streamRecord(first)?.targetVersion??0)>0);
+ const request=f.ledger.getIntake(first)!.requestId!, before=f.ledger.streamRecord(first)!;
+ expect(before.targetVersion).toBeGreaterThan(0);
+ loop={loopId:'22222222-2222-4222-8222-222222222222',status:'waiting',summary:'nothing new',nextWakeAt:Date.now()+15000,source:{request:{requestId:request}}}; waiting=true;
+ await c.tick();
+ expect(f.ledger.streamRecord(first)!.targetVersion).toBeGreaterThan(before.targetVersion);
+ expect(f.ledger.loopStreamState(first)).toMatchObject({status:'waiting',summary:'nothing new'});
+ expect(f.deliveries(first).filter(d=>d.kind==='result'||d.kind==='notice')).toHaveLength(0);
 }, 15000);
 
 test("a loop wake in a direct chat cannot answer a pending private group question", async () => {

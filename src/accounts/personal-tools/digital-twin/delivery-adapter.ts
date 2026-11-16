@@ -40,6 +40,18 @@ export function twinDraftState(draft: Pick<TwinDraft, "status" | "receipt" | "up
   }
 }
 
+/**
+ * What the task view's `outcomeKind` takes from the twin store, so the view and the port agree: a draft awaiting the owner's
+ * approval is a held result (`needs_decision`); a draft the host chose not to send (rejected, cancelled, expired) or a completed
+ * `observed_without_reply` fact is `silent`; anything else leaves the ordinary decision (a sent draft is a `notify`).
+ */
+export function twinOutcomeHint(store: Pick<TwinStore, "deliveryForTask" | "deliveryResultFacts">, taskId: string): { held: boolean; silent: boolean } {
+  const draft = store.deliveryForTask(taskId);
+  if (draft !== null) return { held: draft.status === "awaiting_approval", silent: draft.status === "rejected" || draft.status === "cancelled" || draft.status === "expired" };
+  const fact = store.deliveryResultFacts(taskId).at(-1);
+  return { held: false, silent: fact !== undefined && fact.status === "completed" && fact.reason === "observed_without_reply" };
+}
+
 export function createTwinDeliveryAdapter(ports: { store: Pick<TwinStore, "deliveryForTask" | "deliveryResultFacts" | "recordTwinResult">; now?: () => number }): DeliveryAdapter {
   const now = ports.now ?? Date.now;
   const read = (taskId: string): DeliveryReceipt | null => {
