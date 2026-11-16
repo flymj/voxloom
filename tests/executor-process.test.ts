@@ -1,6 +1,7 @@
 // E3: the agent-executor process, spawned for real against an E2 link server with a fake parent port and a fake LLM proxy.
 import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { Database } from "bun:sqlite";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { PersonalExecutionPort } from "@aerie/agent-core/general-personal-tools";
@@ -1053,6 +1054,38 @@ describe("agent-executor parked runs after release (C1.2)", () => {
         expect(final.failureCode).toBe("park_scope_revoked");
         expect(JSON.stringify(steps)).toContain("Selected MCP scope is invalid or unavailable");
       } finally { changed.server.stop(true); before.server.stop(true); }
+    }, 240_000);
+  }
+  // A run admitted before Runtime 5f8d16dc holds pins without `run_scoped`. Fabricated here by editing the executor's own stored admission
+  // record (the real Runtime wrote it with the flag); the continuation is refused before anything reaches the model.
+  for (const moved of movedCases.filter(m => m.name === "MCP mount")) for (const executorRestart of [false, true]) {
+    test(`a parked task whose frozen ${moved.name} pin predates run-scoped pins is refused before dispatch with park_scope_pinned_before_upgrade (executor restarted: ${executorRestart}); the parked run is then cancelled by id`, async () => {
+      const f = await fixture({ script: ASK });
+      const before = scopeEndpoint(), after = scopeEndpoint();
+      try {
+        const input = f.input();
+        const first = await f.server.dispatchRun({ input, personal: f.personal(), session: { key: KEY }, ...moved.grants(before.url, "b") });
+        expect((await finalOf(f, first.runRef)).waitingStatus).toBe("waiting_user");
+        await f.server.releaseParkedRun(first.runRef);
+        const db = new Database(join(f.root, "runtime", "coding", "coding.sqlite3"));
+        let stripped = 0;
+        try {
+          for (const row of db.query("SELECT kind, entity_id, payload FROM journal_projections WHERE kind = 'agent_run'").all() as { kind: string; entity_id: string; payload: string }[]) {
+            const state = JSON.parse(row.payload) as { admission?: { mcp_scope_servers?: { id: string; run_scoped?: true }[] } };
+            for (const pin of state.admission?.mcp_scope_servers ?? []) if (pin.run_scoped === true && pin.id.startsWith("mcp-mount-")) { delete pin.run_scoped; stripped++; }
+            if (stripped > 0) { db.query("UPDATE journal_projections SET payload = ? WHERE kind = ? AND entity_id = ?").run(JSON.stringify(state), row.kind, row.entity_id); break; }
+          }
+        } finally { db.close(); }
+        expect(stripped).toBe(1);
+        if (executorRestart) await f.restart();
+        before.server.stop(true);
+        const requestsBefore = f.llm.log.requests;
+        await expect(f.server.dispatchRun({ input: reply(input), personal: f.personal(), session: { key: KEY }, ...moved.grants(after.url, "f"),
+          continuation: { baseCorrelationId: String(input.correlationId), instructionRevision: 1, runRef: first.runRef } })).rejects.toThrow("executor_park_scope_pinned_before_upgrade");
+        expect(f.llm.log.requests).toBe(requestsBefore);
+        await f.server.cancelParkedRun(first.runtimeRunId);
+        await expect(f.server.cancelParkedRun(first.runtimeRunId)).rejects.toThrow("executor_run_unknown");
+      } finally { after.server.stop(true); before.server.stop(true); }
     }, 240_000);
   }
   for (const scoped of scopedCases) for (const keyed of [true, false]) {

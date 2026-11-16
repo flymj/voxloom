@@ -462,6 +462,8 @@ interface Tracked {
    * withdrawn): the task ends `park_scope_revoked`. Set by the parent's own re-preparation or by the executor's refusal over the link.
    */
   scopeRevoked?: boolean;
+  /** The continuation's run was admitted before run-scoped MCP pins were relaxed (see `park_scope_pinned_before_upgrade`). */
+  scopePinnedBeforeUpgrade?: boolean;
   /** C1e-2: rebuilt from a park record whose run held scopes this process no longer has; the continuation re-prepares them under the frozen names. */
   reprepareScopes?: { knowledge: boolean; mcp: boolean };
   /** Model-output ids already shown in this round / in earlier rounds. The Runtime replays earlier turns when a parked run resumes. */
@@ -3528,7 +3530,7 @@ export class PersonalToolsService implements PersonalHttpService {
       }
       final = status === "completed" ? "completed" : status === "cancelled" ? "cancelled" : "failed";
       // `partial` is how the Runtime reports a run cut short, most often by the wall-clock limit of the Agent definition.
-      reason = final === "completed" ? "completed" : final === "cancelled" ? "runtime_cancelled" : tracked.scopeRevoked === true ? "park_scope_revoked" : `runtime_${status}`;
+      reason = final === "completed" ? "completed" : final === "cancelled" ? "runtime_cancelled" : tracked.scopePinnedBeforeUpgrade === true ? "park_scope_pinned_before_upgrade" : tracked.scopeRevoked === true ? "park_scope_revoked" : `runtime_${status}`;
       if (status === "partial" && result.status === "partial" && PARTIAL_FINAL_REASONS.has(tracked.diagnosticReason ?? "")) {
         try { tracked.finalBody = safeFinalBody(result.resultText); } catch { this.#lostEvents(tracked); }
       }
@@ -3543,7 +3545,8 @@ export class PersonalToolsService implements PersonalHttpService {
       final = "failed";
       // A task already ended elsewhere (its session dropped) has recorded why; `task.finished` stays the last step.
       reason = tracked.retired ? traceFailure(error).code : this.#noteFailure(tracked, "run.error", "运行出错", error);
-      if (tracked.continuationLost === true) reason = tracked.scopeRevoked === true ? "park_scope_revoked" : "park_continuation_lost";
+      if (tracked.scopePinnedBeforeUpgrade === true) reason = "park_scope_pinned_before_upgrade";
+      else if (tracked.continuationLost === true) reason = tracked.scopeRevoked === true ? "park_scope_revoked" : "park_continuation_lost";
       else if (tracked.scopeRevoked === true) reason = "park_scope_revoked";
       this.#fenceTracked(tracked);
       // A parked run whose resume failed (gate closed, link lost, bad reply) is still alive in the executor: stop it before the task is retired.
@@ -4243,6 +4246,10 @@ export class PersonalToolsService implements PersonalHttpService {
           // The executor's Runtime host could not restore every scoped server the run froze (a grant is gone): a distinct, final reason.
           tracked.continuationLost = true; tracked.scopeRevoked = true;
           this.#note(tracked, "park.scope_revoked", "等待回复期间，任务用到的知识库或工具访问已被撤回，无法继续", { reason: "park_scope_revoked" }, "error");
+        } else if (continuing && (error as { code?: unknown } | null)?.code === "executor_park_scope_pinned_before_upgrade") {
+          // Detected before anything was dispatched: the run was admitted by a Runtime that pinned run-scoped transports, which a restart moved.
+          tracked.continuationLost = true; tracked.scopePinnedBeforeUpgrade = true;
+          this.#note(tracked, "park.scope_pinned_before_upgrade", "任务在升级前就在等待回复，其知识库或工具接入无法恢复，无法继续", { reason: "park_scope_pinned_before_upgrade" }, "error");
         } else if (continuing) { tracked.continuationLost = true; this.#note(tracked, "park.continuation_failed", "挂起的运行无法继续（续接被拒绝或执行服务已丢失该运行）", { reason: "park_continuation_lost" }, "error"); }
         // Refused or revoked while the executor was still preparing: no run was ever dispatched, so there is nothing whose
         // closure could be observed. Without this the slot would stay cleanup_pending (no runRef to await) until a restart.

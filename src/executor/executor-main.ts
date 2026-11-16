@@ -866,7 +866,8 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
           rejected = true;
           if(error instanceof Error && error.message === "plugin_skill_conflict") startFailure = "plugin_namespace_conflict";
           // C1e-2: a continuation whose frozen run-scoped servers could not all be restored is told apart from any other start failure.
-          if ((error as { code?: unknown } | null)?.code === "park_scope_revoked") startFailure = "park_scope_revoked";
+          const startCode = (error as { code?: unknown } | null)?.code;
+          if (startCode === "park_scope_revoked" || startCode === "park_scope_pinned_before_upgrade") startFailure = startCode;
           record.final = true;
           await releaseScoped(runtime, record);
           await events.flush();

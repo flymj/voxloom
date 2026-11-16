@@ -2831,7 +2831,7 @@ export class RuntimeHost implements CodingRuntimePort {
       if (JSON.stringify(question.answer) !== JSON.stringify([[input.message.trim()]])) {
         throw runtimeContractError("Runtime question reply differs from its recorded content");
       }
-      await this.#refreshContinuationScope(input, record(parent.run, "question run"), repositoryId);
+      await this.#refreshContinuationScope(input, record(parent.run, "question run"), repositoryId, parent.task);
       return { runtimeRunId: requiredText(question.run_id, "question run_id"), questionContinuation: true,
         assertScope: await this.#knowledgeRunCheck(input, record(parent.run, "question run"), false) };
     }
@@ -2853,7 +2853,7 @@ export class RuntimeHost implements CodingRuntimePort {
       if (answer === "" || Array.from(answer).length > 4_000) {
         throw new RuntimeHostError("runtime_question_reply_invalid", "A Runtime question needs a text answer of at most 4000 characters", false);
       }
-      await this.#refreshContinuationScope(input, record(parent.run, "question run"), repositoryId);
+      await this.#refreshContinuationScope(input, record(parent.run, "question run"), repositoryId, parent.task);
       const assertScope = await this.#knowledgeRunCheck(input, record(parent.run, "question run"), true);
       beforeSubmission();
       const replied = await this.#dispatchResult("runtime.coding.reply_question", {
@@ -3652,7 +3652,7 @@ export class RuntimeHost implements CodingRuntimePort {
    * public server is hidden exactly as it would be mid-run). The scope that is checked on every returned run stays the frozen one, so a
    * server the run did not freeze can never join it. A host with its own coordinator keeps its durable lookup and is left alone.
    */
-  async #refreshContinuationScope(input: GenericRunInput, run: Record<string, unknown>, repositoryId: string): Promise<void> {
+  async #refreshContinuationScope(input: GenericRunInput, run: Record<string, unknown>, repositoryId: string, task?: unknown): Promise<void> {
     if (input.requireQuestionContinuation !== true) return;
     const frozen = normalizeReturnedRunScope(run);
     if (frozen === null || await this.#knowledgeCoordinator() !== undefined) return;
@@ -3666,12 +3666,39 @@ export class RuntimeHost implements CodingRuntimePort {
     const runScoped = frozen.server_ids.filter(id => isScopeServerId(id) || /^mcp-mount-[0-9a-f]{24}$/.test(id));
     if (!grants && this.#publicScopes.has(key) && runScoped.length === 0) return;
     if (!grants && runScoped.length > 0) throw new RuntimeHostError("park_scope_revoked", "The parked run's knowledge or MCP scope is no longer granted", false);
+    // Before anything is prepared or dispatched: a pin admitted before the Runtime relaxed run-scoped pins still carries the full transport
+    // digest, which a Console restart has moved; the Runtime would fail the continuation with `mcp_scope_invalid` after a wasted request.
+    if (runScoped.length > 0 && this.#runScopedPinsPredateRelaxation(task, runScoped)) {
+      throw new RuntimeHostError("park_scope_pinned_before_upgrade", "The parked run was admitted before run-scoped MCP pins were relaxed and cannot continue", false);
+    }
     this.#publicScopes.delete(key);
     const fresh = await this.#prepareKnowledgeScope(input, repositoryId, origin);
     if (runScoped.some(id => !fresh.mcp_scope.server_ids.includes(id))) {
       throw new RuntimeHostError("park_scope_revoked", "The parked run's knowledge or MCP scope could not be restored under the same names", false);
     }
     this.#publicScopes.set(key, { identity: JSON.stringify(identity), prepared: { ...fresh, mcp_scope: frozen } });
+  }
+
+  /**
+   * True when the Runtime's admission record of the run holds a pin for one of the given run-scoped servers WITHOUT `run_scoped: true`
+   * (admitted by a Runtime older than `5f8d16dc`). The pins are private to the Runtime (not in the public run), so this reads the run's
+   * delivery state projection from the coding store read-only. Anything unreadable or absent answers false: the continuation then runs
+   * and any Runtime refusal keeps its own mapping.
+   */
+  #runScopedPinsPredateRelaxation(task: unknown, runScoped: readonly string[]): boolean {
+    const taskId = task !== null && typeof task === "object" ? (task as { task_id?: unknown }).task_id : undefined;
+    if (typeof taskId !== "string" || taskId === "") return false;
+    const path = join(this.#paths.runtimeDataDir, "coding", "coding.sqlite3");
+    if (!existsSync(path)) return false;
+    let db: Database | undefined;
+    try {
+      db = new Database(path, { readonly: true });
+      const row = db.query("SELECT payload FROM journal_projections WHERE kind = 'agent_run' AND entity_id = ?").get(taskId) as { payload: string } | null;
+      if (!row) return false;
+      const admission = (JSON.parse(row.payload) as { admission?: { mcp_scope_servers?: unknown } } | null)?.admission;
+      const pins = Array.isArray(admission?.mcp_scope_servers) ? admission.mcp_scope_servers as { id?: unknown; run_scoped?: unknown }[] : [];
+      return pins.some(pin => typeof pin?.id === "string" && runScoped.includes(pin.id) && pin.run_scoped !== true);
+    } catch { return false; } finally { try { db?.close(); } catch { /* read-only handle */ } }
   }
 
   async #knowledgeRunCheck(input: GenericRunInput, run: Record<string, unknown>, requireSaved: boolean,

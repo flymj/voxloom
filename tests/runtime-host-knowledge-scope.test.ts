@@ -1,4 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -524,4 +525,31 @@ test("two run MCP grants coexist in one repository while each Run selects only i
   expect(new Set(upserts.map(call => call.params.repository_id)).size).toBe(1);
   expect(new Set(upserts.map(call => (call.params.config as { tool_prefix: string }).tool_prefix)).size).toBe(2);
   expect((await f.host.run({ ...firstInput, correlationId: "reply", message: "Continue" })).runtimeRunId).toBe(parked.runtimeRunId);
+});
+
+// A run admitted before Runtime 5f8d16dc holds pins WITHOUT `run_scoped`: after a Console restart (new URL and bearer) the Runtime would fail
+// such a continuation with mcp_scope_invalid after a wasted model request. The host reads the admission pins and refuses it before dispatch.
+test("a frozen run-scoped pin without run_scoped (admitted before the relaxation) is refused before dispatch; a pin with it continues", async () => {
+  const f = await fixture({ standalone: true, scripts: [ask(), answer("Continued")] });
+  const first = stableGrant(mountServer(["read_note"]), "A");
+  const input = f.input({ allowQuestionReply: true, externalMcp: first, knowloomKbs: [] });
+  const waiting = await f.host.run(input);
+  expect(waiting.waitingForInput).toBe(true);
+  const name = mcpMountServerName(first);
+  // Fabricate the old format: strip `run_scoped` from the mount's pin in the Runtime's own stored admission record.
+  const db = new Database(join(f.root, "runtime/coding/coding.sqlite3"));
+  let stripped = 0;
+  try {
+    for (const row of db.query("SELECT kind, entity_id, payload FROM journal_projections WHERE kind = 'agent_run'").all() as { kind: string; entity_id: string; payload: string }[]) {
+      const state = JSON.parse(row.payload) as { admission?: { mcp_scope_servers?: { id: string; run_scoped?: true }[] } };
+      for (const pin of state.admission?.mcp_scope_servers ?? []) if (pin.id === name && pin.run_scoped === true) { delete pin.run_scoped; stripped++; }
+      if (stripped > 0) { db.query("UPDATE journal_projections SET payload = ? WHERE kind = ? AND entity_id = ?").run(JSON.stringify(state), row.kind, row.entity_id); break; }
+    }
+  } finally { db.close(); }
+  expect(stripped).toBe(1);
+  const before = f.calls.length;
+  const second = stableGrant(mountServer(["read_note"]), "B");
+  await expect(f.host.run({ ...input, correlationId: "reply", message: "The first one", externalMcp: second, requireQuestionContinuation: true })).rejects.toMatchObject({ code: "park_scope_pinned_before_upgrade" });
+  // Nothing was prepared, mounted or submitted for the refused continuation.
+  expect(f.calls.slice(before).some(call => /upsert_mcp|submit_run|reply_question/.test(call.method))).toBe(false);
 });

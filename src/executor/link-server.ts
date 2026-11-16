@@ -37,7 +37,7 @@ import { validatePluginPreparationReceipts, validatePluginResourceTransfers } fr
  *   run.status   {runRef} -> {status}
  *   run.cancel   {runRef} -> {}
  *   run.await    {runRef} -> {status, waitingStatus?, resultText?}   resolves when the current execution ends or parks
- *   Errors the executor may throw (declared codes): run_unknown, run_failed, plugin_namespace_conflict, run_not_parked, park_scope_revoked
+ *   Errors the executor may throw (declared codes): run_unknown, run_failed, plugin_namespace_conflict, run_not_parked, park_scope_revoked, park_scope_pinned_before_upgrade
  *       (a continuation whose frozen run-scoped knowledge/MCP servers could not be restored).
  * Parent-side methods the executor calls (see {@link PARENT_METHODS}): personal.bindRun, personal.authorize,
  *   personal.execute (stream), inspection.readiness, model.token, model.config (non-secret Runtime model config the
@@ -94,12 +94,12 @@ export const PARENT_METHODS = Object.freeze({
   skillsFetch: "skills.fetch",
 } as const);
 /** Codes an executor handler may throw; anything else surfaces to callers as executor_call_failed. */
-export const EXECUTOR_HANDLER_CODES = ["run_unknown", "run_failed", "plugin_namespace_conflict", "run_not_parked", "park_scope_revoked"] as const;
+export const EXECUTOR_HANDLER_CODES = ["run_unknown", "run_failed", "plugin_namespace_conflict", "run_not_parked", "park_scope_revoked", "park_scope_pinned_before_upgrade"] as const;
 
 export type ExecutorLinkCode =
   | "executor_link_dir_invalid" | "executor_link_socket_invalid" | "executor_link_listen_failed"
   | "executor_unavailable" | "executor_disconnected" | "executor_run_unknown" | "executor_run_failed" | "executor_run_not_parked" | "executor_call_failed"
-  | "executor_knowledge_unsupported" | "executor_mcp_unsupported" | "executor_plugin_namespace_conflict" | "executor_park_scope_revoked";
+  | "executor_knowledge_unsupported" | "executor_mcp_unsupported" | "executor_plugin_namespace_conflict" | "executor_park_scope_revoked" | "executor_park_scope_pinned_before_upgrade";
 /** Message is exactly the fixed code. */
 /** Errors thrown by {@link ExecutorLinkServer.dispatchRun} before `run.dispatch` was sent: the executor never saw the run. */
 const dispatchNotSent = new WeakSet<object>();
@@ -1268,6 +1268,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
       if (error.code === "run_not_parked") return new ExecutorLinkError("executor_run_not_parked");
       if (error.code === "plugin_namespace_conflict") return new ExecutorLinkError("executor_plugin_namespace_conflict");
       if (error.code === "park_scope_revoked") return new ExecutorLinkError("executor_park_scope_revoked");
+      if (error.code === "park_scope_pinned_before_upgrade") return new ExecutorLinkError("executor_park_scope_pinned_before_upgrade");
     }
     return new ExecutorLinkError("executor_call_failed");
   }

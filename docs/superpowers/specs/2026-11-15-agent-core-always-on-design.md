@@ -170,9 +170,14 @@ Runtime answers and is specified when those are in.
     withdrawn; scopes re-prepared for a continuation are released with the task by the existing single close path.
     The MCP `mount` key is sent only to an executor that advertises `stableScopes` on `run.parkSupport`. Still cannot
     continue after a Console restart (`park_scope_lost`): a park recorded before names were kept, a park whose MCP
-    mount was made on an executor without `stableScopes`, and a run admitted by a Runtime older than `5f8d16dc`
-    (its pins lack `run_scoped`, so a moved transport fails `mcp_scope_invalid`; it surfaces as a failed continuation
-    with the Runtime message in the trace, `park_scope_revoked` when the executor reports it).
+    mount was made on an executor without `stableScopes`. A run admitted by a Runtime older than `5f8d16dc` (its pins
+    lack `run_scoped`, so a moved transport would fail `mcp_scope_invalid`) is now detected and named: before anything
+    is prepared or dispatched, the Runtime host reads the run's admission pins (the `agent_run` delivery-state
+    projection in the coding store, read-only; the pins are not in the public run) and refuses the continuation
+    `park_scope_pinned_before_upgrade` (link code `executor_park_scope_pinned_before_upgrade`) when a frozen run-scoped
+    server's pin lacks `run_scoped`. The task ends failed with that reason, the parked run is cancelled by id, scopes are
+    released once, and the person is told the task was waiting from before an upgrade and must be started again.
+    A genuinely changed tool surface still ends `park_scope_revoked`.
   - **C1d Expiry and cancel.** A sweep ends a parked task whose expiry passed or whose Runtime run is no longer
     parked, through a new link method that cancels by Runtime run id, and closes the slot. Card clicks and channel
     replies that arrive between restart and rehydration are held, not rejected for good.
