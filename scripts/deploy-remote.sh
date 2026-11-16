@@ -14,8 +14,8 @@ REMOTE_TMPDIR="${VOXLOOM_REMOTE_TMPDIR:-/home/flymj/tmp}"
 BUN_VERSION="${VOXLOOM_BUILD_BUN_VERSION:-1.3.14}"
 # Use an independent clean checkout through VOXLOOM_REMOTE_AERIE_DIR when the
 # operator checkout has untracked work. Never clean/reset that checkout.
-PIN_AERIE="${VOXLOOM_DEPLOY_AERIE_REVISION:-eee8ec7f32b2a09b6852fec0ea0fc3576d4b7a26}"
-REQUIRED_RUNTIME="${VOXLOOM_DEPLOY_RUNTIME_REVISION:-f8b917a3962276490b52dd66c2fc9758b38d323c}"
+PIN_AERIE="${VOXLOOM_DEPLOY_AERIE_REVISION:-29b9b1e7ac252d045f2095a554a96b8c4b4c7008}"
+REQUIRED_RUNTIME="${VOXLOOM_DEPLOY_RUNTIME_REVISION:-92094476ab0aa36f57b4c6025c44813f9700b6dd}"
 SSH_OPTS="-o ConnectTimeout=15 -o ControlPath=none -o ServerAliveInterval=10"
 
 info() { printf '\033[1;34m[deploy]\033[0m %s\n' "$*"; }
