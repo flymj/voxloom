@@ -181,6 +181,16 @@ Runtime answers and is specified when those are in.
 - **C2 Typed outcomes with silence.** The outcome kinds of decision 6 on the core's result path. Schedules and
   continuous tasks may end `silent`. A recurring task's next run receives a short record of what was last delivered,
   derived from delivery records, so it can report only what changed.
+  Closed 2026-11-16 (two gaps the first slice left): (1) a twin task whose result is a draft in `awaiting_approval` reports
+  `needs_decision` (the `held` input of `decideOutcomeKind`, derived by `twinOutcomeHint` from `twin_drafts`, read only and only for
+  `digital_twin` sources); `notify` once sent or accepted; `silent` for rejected, cancelled, expired drafts and the
+  `observed_without_reply` fact, matching the twin delivery adapter's `suppressed`. The Agent API view and `delivery` use the same
+  `outcomeKind`. A `failed` or `unknown` draft still reads `notify` on the view (the adapter says failed or uncertain); not unified.
+  (2) A continuous task's silent waiting cycle now updates the DingTalk loop card in place to the loop's current waiting state
+  (status, next check, summary) and posts no message. Evidence that an update does not notify: it is `PUT /v1.0/card/streaming` on the
+  existing `outTrackId` with no recipient or alert field (only the card creation and delivery call addresses a person), and the same
+  call already carries every progress chunk and every non-silent waiting cycle without being treated as a notification. This is a code
+  reading, not a device observation. A stream with no card content yet (target version 0) gets nothing from a silent cycle.
 - **C3 Interrupted is not failed.** A task that was executing at restart becomes `interrupted` with the Runtime's
   reconciliation state surfaced; the owner can continue or end it.
 

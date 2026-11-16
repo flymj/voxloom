@@ -1732,13 +1732,17 @@ export class ChannelTaskCoordinator {
     if (loop && TERMINAL.has(outcome.status) && loop.requestId === w.requestId && ["running", "pausing", "stopping"].includes(loop.status)) return false;
     // A clean cycle that entered durable waiting is not a completed conversation task.
     if (loop && TERMINAL.has(outcome.status) && !["completed", "stopped"].includes(loop.status)) {
-      // A cycle that found nothing to report ends silently: the loop's own state is already settled, and nothing is posted or updated.
+      // A cycle that found nothing to report ends silently: nothing is posted. The loop's one in-place card is still brought to the loop's
+      // current waiting state, because a DingTalk card update (PUT /v1.0/card/streaming on the existing outTrackId) carries no recipient or
+      // alert and is how every progress chunk and waiting cycle already reaches the card; otherwise it would keep the in-progress rendering.
+      // A stream that has produced no card content yet (target version 0) gets none from a silent cycle, since that would post a message.
       const quiet = loop.status === "waiting" && outcome.status === "completed" && outcome.resultText !== null && isSilentResult(outcome.resultText);
-      if (quiet) this.#step(w.userId, w.requestId, "channel.loop_cycle_silent", "本轮检查无需通知，未发送消息", { loop_id: loop.loopId });
-      if (!quiet && w.mode === "streaming" && w.intake.provider === "dingtalk") {
+      if (w.mode === "streaming" && w.intake.provider === "dingtalk") {
         const record = this.#p.ledger.streamRecord(w.streamId);
-        if (record && record.terminalVersion === null) this.#p.ledger.publishLoopStreamState(w.streamId,{loopId:loop.loopId,status:loop.status,summary:loop.summary,nextWakeAt:loop.nextWakeAt});
+        const refresh = !quiet || (record !== null && record.targetVersion > 0);
+        if (record && record.terminalVersion === null && refresh) this.#p.ledger.publishLoopStreamState(w.streamId,{loopId:loop.loopId,status:loop.status,summary:loop.summary,nextWakeAt:loop.nextWakeAt});
       }
+      if (quiet) this.#step(w.userId, w.requestId, "channel.loop_cycle_silent", "本轮检查无需通知，未发送消息；卡片已更新为等待状态", { loop_id: loop.loopId });
       if (this.#preview(w)) this.#closePreview(w.streamId);
       return true;
     }

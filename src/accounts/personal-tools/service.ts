@@ -8,6 +8,7 @@ import { loopCycleInput } from "../../loops/checkpoint-state.ts";
 import { allowsTrustedTwinHostExecution } from "./digital-twin/execution-policy.ts";
 import { buildTwinBatchInput, readTwinBatchInput } from "./digital-twin/batch-input.ts";
 import { TwinAdmissionInvalidError } from "./digital-twin/admission.ts";
+import { twinOutcomeHint } from "./digital-twin/delivery-adapter.ts";
 import { TwinHost } from "./digital-twin/composition.ts";
 import type { MonitorCompletionInput, MonitorModelResolution } from "./digital-twin/monitor-model.ts";
 import { TwinResourceAuthority } from "./digital-twin/resource-authority.ts";
@@ -4435,9 +4436,13 @@ export class PersonalToolsService implements PersonalHttpService {
   #outcomeKindOf(taskId: string, source: PersonalRequestSource, status: PersonalTaskView["status"], text: string | null): { outcomeKind?: RunOutcomeKind } {
     let loopCycle = false;
     if (status === "completed" && source.schedule === undefined) { try { loopCycle = this.#store.loops().byCycleRequest(taskId) !== null; } catch { /* not a loop cycle */ } }
-    const kind = decideOutcomeKind({ status, text, silenceAllowed: silenceAllowed({ schedule: source.schedule, loopCycle, provider: source.provider }),
+    // A twin task's result may be held as a draft for the owner, or deliberately not sent (the twin store is the authority).
+    let twin = { held: false, silent: false };
+    if (status === "completed" && source.provider === "digital_twin") { try { twin = twinOutcomeHint(this.#store.digitalTwins(), taskId); } catch { /* an unreadable store leaves the ordinary outcome */ } }
+    const decided = decideOutcomeKind({ status, text, silenceAllowed: silenceAllowed({ schedule: source.schedule, loopCycle, provider: source.provider }), held: twin.held,
       unproven: status === "completed" && this.#operations.list(taskId).some(operation => operation.outcome === "unknown"),
       interrupted: status === "failed" && isInterruptedReason(this.#terminalReason(taskId)) });
+    const kind = decided === "notify" && twin.silent ? "silent" : decided;
     return kind === null ? {} : { outcomeKind: kind };
   }
   #finish(tracked: Tracked, final: Final, reason: string = final): Promise<void> {
