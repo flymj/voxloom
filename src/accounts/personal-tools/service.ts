@@ -5595,15 +5595,27 @@ export class PersonalToolsService implements PersonalHttpService {
       if (policy === null) fail("UNAVAILABLE");
       if (policy.revision !== request.policy.revision) fail("CONFLICT");
       let current: PersonalTaskRequest = request;
-      let changed = false;
+      let changed = false, identityChanged = false;
       for (const pin of request.accountPins) {
         const account = this.#store.accounts(userId).find((a) => a.provider === pin.provider);
         if (!account || account.state !== "connected") continue;
         if (pin.generation === null) {
           current = this.#store.bindRequestAccount(userId, taskId, current.revision, pin.provider, account.generation); changed = true;
         } else if (pin.generation !== account.generation) {
-          current = this.#store.revalidateRequestAccount(userId, taskId, current.revision, pin.provider, account.generation); changed = true;
+          if (parkedAccount !== null) {
+            // A parked call: the pin and the run's plugin-snapshot binding move together, for the same principal only.
+            const repin = this.#store.repinParkedAccount(userId, taskId, current.revision, pin.provider);
+            if (repin.status === "repinned") { current = repin.request; changed = true; }
+            else if (repin.status === "identity_changed") identityChanged = true;
+          } else {
+            current = this.#store.revalidateRequestAccount(userId, taskId, current.revision, pin.provider, account.generation); changed = true;
+          }
         }
+      }
+      if (identityChanged && !changed) {
+        // Another person's account is connected now: the call keeps none of the task's authority. It ends as denied; the run goes on.
+        this.#startAuthorityContinuation(userId, tracked, parkedAccount!, "deny_call", "account_identity_changed");
+        return this.#view(userId, taskId);
       }
       if (!changed) fail("CONFLICT");
       this.#note({ userId, requestId: taskId }, "task.resumed", "工作账号已就绪，继续任务");

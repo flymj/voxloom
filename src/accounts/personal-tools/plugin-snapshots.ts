@@ -56,11 +56,55 @@ CREATE TABLE personal_plugin_preparations (
 );
 `;
 interface SnapshotRow {request_id:string;user_id:string;snapshot_json:string;released_at:number|null}
+/**
+ * The snapshot row is immutable (trigger), so a reconnect cannot rewrite the account generation it froze at admission. The only way that
+ * generation moves is this side table, written by `repinAccount` alone: one row per (run, plugin) with the generation the snapshot
+ * captured (the lineage anchor) and the generation the run is bound to now. A row counts only while its anchor still equals the frozen
+ * generation, and `get` overlays it, so every consumer sees one effective generation. A run without a row reads exactly as before.
+ * Additive and created idempotently (like the attention tables), so the pinned control schema version does not move.
+ */
+const REPINS_DDL=`CREATE TABLE IF NOT EXISTS personal_snapshot_account_repins (
+ request_id TEXT NOT NULL, plugin_id TEXT NOT NULL, captured_generation INTEGER NOT NULL, generation INTEGER NOT NULL, repinned_at INTEGER NOT NULL,
+ PRIMARY KEY(request_id,plugin_id));`;
+const repinTables=new WeakSet<Database>();
+function ensureRepins(db:Database):boolean {
+  if(repinTables.has(db))return true;
+  // Inside a transaction the DDL may be rolled back with it, so only a statement run outside one is remembered.
+  try {db.exec(REPINS_DDL);if(!db.inTransaction)repinTables.add(db);return true;}catch{return false;}
+}
 /** Durable facts share the control transaction; reading/recovery never chooses current resources. */
 export class PluginSnapshotStore {
   constructor(private readonly db:Database,private readonly registry:PluginRegistryStore,private readonly installations:PluginInstallationStore){}
   private row(runId:string){uuid(runId);return this.db.query<SnapshotRow,[string]>("SELECT * FROM personal_plugin_snapshots WHERE request_id=?").get(runId);}
-  get(runId:string):RunPluginSnapshot|null {const row=this.row(runId);return row && row.released_at===null?JSON.parse(row.snapshot_json):null;}
+  get(runId:string):RunPluginSnapshot|null {
+    const row=this.row(runId);if(!row || row.released_at!==null)return null;
+    const snapshot=JSON.parse(row.snapshot_json) as RunPluginSnapshot;
+    // Effective generation: a re-pin recorded for this exact frozen generation. Absent table or row: the frozen value, unchanged.
+    if(ensureRepins(this.db)) for(const entry of snapshot.entries) {
+      if(entry.accountGeneration===null)continue;
+      const repin=this.db.query<{captured_generation:number;generation:number},[string,string]>("SELECT captured_generation,generation FROM personal_snapshot_account_repins WHERE request_id=? AND plugin_id=?").get(runId,entry.ref.pluginId);
+      if(repin && repin.captured_generation===entry.accountGeneration)entry.accountGeneration=repin.generation;
+    }
+    return snapshot;
+  }
+  /**
+   * Re-binds one entry of a live run to the account generation `to`, only from the effective generation `from` (CAS) and only while the
+   * installation grant still holds. The caller (the control store, in one transaction with the request's account pin) has already proved
+   * the same principal. Never touches the frozen snapshot, never applies to an entry that froze no account.
+   */
+  repinAccount(runId:string,pluginId:PluginId,from:number,to:number,now:number):void {
+    this.registry.transaction(()=>{
+      const row=this.row(runId);if(!row || row.released_at!==null || !ensureRepins(this.db))fail("CONFLICT");
+      const frozen=(JSON.parse(row.snapshot_json) as RunPluginSnapshot).entries.find(e=>e.ref.pluginId===pluginId);
+      if(!frozen || frozen.accountGeneration===null || !Number.isSafeInteger(to) || to<1)fail("CONFLICT");
+      const effective=this.get(runId)!.entries.find(e=>e.ref.pluginId===pluginId)!.accountGeneration;
+      if(effective!==from || to===from)fail("CONFLICT");
+      this.installations.assertGrant(row.user_id,pluginId,this.get(runId)!.entries.find(e=>e.ref.pluginId===pluginId)!.installationGrantGeneration);
+      this.db.query(`INSERT INTO personal_snapshot_account_repins VALUES(?,?,?,?,?)
+        ON CONFLICT(request_id,plugin_id) DO UPDATE SET generation=excluded.generation,repinned_at=excluded.repinned_at WHERE captured_generation=excluded.captured_generation`)
+        .run(runId,pluginId,frozen.accountGeneration,to,now);
+    });
+  }
   /** Called only after authenticated link correlation and full receipt validation. */
   recordPreparation(runId:string,expected:readonly PluginResourceTransfer[],fact:PluginPreparationFact):void {
     this.registry.transaction(()=>{
@@ -121,6 +165,10 @@ export class PluginSnapshotStore {
   release(runId:string):void {
     this.registry.transaction(()=>{
       const snapshot=this.row(runId);if(!snapshot||snapshot.released_at!==null)return;
+      // A run parked on a question, an approval or an account has no open slot, so the checks below would pass, but its continuation still
+      // runs `pre`/`post` against this snapshot: it is released when the park record goes (resume, expiry, cancel, end), never before.
+      let parked=false;try{parked=this.db.query("SELECT 1 FROM personal_task_parks WHERE request_id=?").get(runId)!==null;}catch{/* no park table: nothing is parked */}
+      if(parked)fail("CONFLICT");
       const resource=this.db.query("SELECT 1 FROM personal_requests q JOIN personal_runtime_slots s ON s.request_id=q.request_id AND s.user_id=q.user_id JOIN personal_runtime_claims c ON c.request_id=s.request_id AND c.generation=s.generation AND c.user_id=s.user_id WHERE q.request_id=? AND q.user_id=? AND s.phase='closed' AND c.phase='closed' AND c.closed_at IS NOT NULL").get(runId,snapshot.user_id);
       if(!resource || this.db.query("SELECT 1 FROM personal_process_intents WHERE (consumer_request_id=? OR request_id=?) AND closed_at IS NULL").get(runId,runId)
         || this.db.query("SELECT 1 FROM personal_provider_claims WHERE consumer_request_id=? AND released_at IS NULL").get(runId)

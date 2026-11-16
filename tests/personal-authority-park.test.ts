@@ -29,7 +29,7 @@ const WRITE = { actionId: "dws.todo.self.create", arguments: { title: "Review WI
 type Dispatch = Parameters<PersonalExecutorLink["dispatchRun"]>[0];
 type Done = Awaited<ReturnType<PersonalExecutorLink["awaitRun"]>>;
 
-async function fixture(options: { park?: boolean; authority?: boolean; connect?: PersonalProvider[]; accountWait?: boolean } = {}) {
+async function fixture(options: { park?: boolean; authority?: boolean; connect?: PersonalProvider[]; accountWait?: boolean; disconnectAtPre?: boolean } = {}) {
   const flags = { enabled: true };
   const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-authority-park-")));
   cleanup.push(() => removeBuiltinFixture(root));
@@ -60,6 +60,7 @@ async function fixture(options: { park?: boolean; authority?: boolean; connect?:
     // `accountWait`: the Runtime parks on an account without asking pre (see the S3.5 note in the report: pre cannot reach that answer today).
     if (options.accountWait === true && pa === undefined) return { status: "partial", waitingStatus: "waiting_personal_authority", personalAuthority: { callId, revision: 1, waitRef: "account-x", reason: "account" } } as Done;
     if (options.accountWait === true && pa?.op === "resume") return done({ resultText: "continued" });
+    if (options.disconnectAtPre === true && pa === undefined) { const revoke = side.beginRevoke(user, "dws"); side.finishRevoke(user, "dws", revoke.generation); }
     const decision = await port.authorize(binding, ctx, WRITE as never, "pre");
     let result: Done;
     if (decision.status === "allow") {
@@ -112,10 +113,12 @@ async function fixture(options: { park?: boolean; authority?: boolean; connect?:
   cleanup.push(() => holder.service.close());
   const side = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanup.push(() => side.close());
   const user = randomUUID();
-  const connect = (provider: PersonalProvider) => {
-    installBuiltinFixture(side, user, provider);
+  const installed = new Set<string>();
+  const connect = (provider: PersonalProvider, who: typeof identity = identity) => {
+    // Installing again would bump the installation grant (a different, legitimately refused change); a reconnect keeps the install.
+    if (!installed.has(provider)) { installBuiltinFixture(side, user, provider); installed.add(provider); }
     const claim = side.claimProvider(user, provider, "auth"); const attempt = randomUUID(); const candidate = side.beginCandidate(claim, attempt);
-    side.activateCandidate(claim, attempt, candidate.generation, identity, (provider === "a1" ? ["a1", "acode"] as const : ["dws"] as const).map(id => ({ id, ready: true, reason: null })));
+    side.activateCandidate(claim, attempt, candidate.generation, who, (provider === "a1" ? ["a1", "acode"] as const : ["dws"] as const).map(id => ({ id, ready: true, reason: null })));
     side.releaseClaim(claim);
   };
   for (const provider of options.connect ?? ["dws"]) connect(provider);
@@ -287,8 +290,9 @@ test("a granted approval is valid for 10 minutes from the decision at most, howe
   await until(async () => (await f.status()) === "completed");
 });
 
-// (e3)
-test("the account disconnects between approval and resume: pre denies on resume (authority changed), nothing executes, and the host ends the parked call with deny_call", async () => {
+// (e3) Changed by C1: a disconnect between approval and resume used to deny the resumed call (authority_changed). The call now parks on the
+// account instead; the reconnect re-pins the same principal, the approval that belonged to the old generation is gone, so a fresh one is asked.
+test("the account disconnects between approval and resume: the resumed call parks on the account, nothing executes; after the reconnect a fresh approval is needed", async () => {
   const f = await fixture();
   await parked(f);
   let open!: () => void;
@@ -298,12 +302,17 @@ test("the account disconnects between approval and resume: pre denies on resume 
   const revoke = f.side.beginRevoke(f.user, "dws");
   f.side.finishRevoke(f.user, "dws", revoke.generation);
   open();
-  await until(async () => (await f.status()) === "completed");
-  expect(f.rt.reparks).toBe(1);
-  expect(f.rt.denied).toEqual(["authority_changed"]);
-  expect(f.calls.dispatch).toHaveLength(3);
-  expect(f.calls.dispatch[2]!.continuation!.personalAuthority).toMatchObject({ op: "deny_call", code: "authority_changed" });
+  await until(async () => (await f.status()) === "waiting_for_account");
+  expect(f.rt.denied).toEqual([]);
   expect(f.rt.executed).toBe(0);
+  expect(f.parkRows()[0]).toMatchObject({ kind: "account", provider: "dws" });
+  f.connect("dws");
+  expect(await f.service.resumeAfterConnect(f.user, f.id)).toBe(true);
+  await until(async () => (await f.status()) === "waiting_for_approval");
+  expect(f.rt.executed).toBe(0);
+  await f.decide("approve");
+  await until(async () => (await f.status()) === "completed");
+  expect(f.rt.executed).toBe(1);
 });
 
 // (h)
@@ -332,6 +341,64 @@ test("an account wait that nobody resolves expires: the call is denied with acco
   expect(await f.service.sweepParks(Date.now() + PARK_TTL_MS + 1_000)).toBe(1);
   await until(async () => (await f.status()) === "completed");
   expect(f.rt.denied).toEqual(["account_wait_expired"]);
+});
+
+// C1: the real port parks on a disconnected pinned account (no fake wait), and the owner's reconnect continues the SAME call.
+test("a disconnected pinned account parks (pre answers wait), the prompt is owed once, the reconnect re-pins and the call executes once", async () => {
+  const f = await fixture({ disconnectAtPre: true });
+  await parked(f, "waiting_for_account");
+  expect(f.parkRows()[0]).toMatchObject({ kind: "account", call_id: "call-1", provider: "dws" });
+  expect(f.service.connectionNeeded(f.user, f.id)).toBe("dws");
+  const steps = JSON.stringify(await f.service.trace(f.user, f.id, { after: 0, limit: 500 }));
+  expect(steps.match(/task\.waiting_for_account/g)?.length).toBe(1);
+  expect(f.rt.executed).toBe(0);
+  f.connect("dws", { ...identity, displayName: "Alice (renamed)" });
+  expect(await f.service.resumeAfterConnect(f.user, f.id)).toBe(true);
+  await until(async () => (await f.status()) === "waiting_for_approval"); // the write still needs the owner's exact approval
+  expect(f.rt.executed).toBe(0);
+  await f.decide("approve");
+  await until(async () => (await f.status()) === "completed");
+  expect(f.rt.executed).toBe(1);
+  expect(f.calls.dispatch).toHaveLength(3);
+  expect(f.calls.dispatch[1]!.continuation).toMatchObject({ runRef: "ref-1", personalAuthority: { op: "resume", callId: "call-1" } });
+  expect(f.parkRows()).toHaveLength(0);
+  expect(f.service.connectionNeeded(f.user, f.id)).toBeNull();
+});
+
+test("the service restarts between the account park and the reconnect: the same call still executes once", async () => {
+  const f = await fixture({ disconnectAtPre: true });
+  await parked(f, "waiting_for_account");
+  await f.restart();
+  expect(await f.status()).toBe("waiting_for_account");
+  expect(f.service.hasParkedTask(f.id)).toBe(true);
+  f.connect("dws");
+  expect(await f.service.resumeAfterConnect(f.user, f.id)).toBe(true);
+  await until(async () => (await f.status()) === "waiting_for_approval");
+  await f.decide("approve");
+  await until(async () => (await f.status()) === "completed");
+  expect(f.rt.executed).toBe(1);
+  expect(f.parkRows()).toHaveLength(0);
+});
+
+test("a reconnect as another principal never inherits the task: the call is denied (account_identity_changed) and nothing executes", async () => {
+  const f = await fixture({ disconnectAtPre: true });
+  await parked(f, "waiting_for_account");
+  f.connect("dws", { subjectId: "someone-else", organizationId: "org", displayName: "Mallory" });
+  expect(await f.service.resumeAfterConnect(f.user, f.id)).toBe(true);
+  await until(async () => (await f.status()) === "completed");
+  expect(f.rt.denied).toEqual(["account_identity_changed"]);
+  expect(f.rt.executed).toBe(0);
+  expect(f.calls.dispatch[1]!.continuation!.personalAuthority).toMatchObject({ op: "deny_call", code: "account_identity_changed" });
+  const pin = f.service.task(f.user, f.id); expect((await pin).request.accountPins[0]!.identity).toMatchObject({ subjectId: "person" });
+});
+
+test("an account park nobody reconnects expires: the call is denied with account_wait_expired and nothing executes", async () => {
+  const f = await fixture({ disconnectAtPre: true });
+  await parked(f, "waiting_for_account");
+  expect(await f.service.sweepParks(Date.now() + PARK_TTL_MS + 1_000)).toBe(1);
+  await until(async () => (await f.status()) === "completed");
+  expect(f.rt.denied).toEqual(["account_wait_expired"]);
+  expect(f.rt.executed).toBe(0);
 });
 
 // (i)

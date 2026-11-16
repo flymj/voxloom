@@ -227,10 +227,13 @@ async function fixture(options: { scripts?: Record<string, Step[]>; maxTaskRunti
   if (options.park === true && options.spawn !== false) { const end = Date.now() + 30_000; while (server!.parkSupport() !== true || server!.authoritySupport?.() === null) { if (Date.now() > end) throw new Error("park support was not reported"); await Bun.sleep(25); } }
 
   const side = PersonalControlStore.open(root, { isUserEnabled: () => true }); cleanups.push(() => side.close());
-  const connect = (provider: PersonalProvider) => {
-    installBuiltinFixture(side,userId,provider);    const claim = side.claimProvider(userId, provider, "auth");
+  const installedProviders = new Set<string>();
+  const connect = (provider: PersonalProvider, who: typeof identity = identity) => {
+    // A reconnect keeps the installation (installing again would bump the grant, a different and legitimately refused change).
+    if (!installedProviders.has(provider)) { installBuiltinFixture(side,userId,provider); installedProviders.add(provider); }
+    const claim = side.claimProvider(userId, provider, "auth");
     const attempt = randomUUID(); const candidate = side.beginCandidate(claim, attempt);
-    side.activateCandidate(claim, attempt, candidate.generation, identity,
+    side.activateCandidate(claim, attempt, candidate.generation, who,
       (provider === "a1" ? ["a1", "acode"] as const : ["dws"] as const).map((id) => ({ id, ready: true, reason: null })));
     side.releaseClaim(claim);
   };
@@ -1008,10 +1011,55 @@ describe("personal tasks over the executor link (real executor child)", () => {
     noInProcessRuntime();
   }, 180_000);
 
-  // Decided (Step 3, S3.5): an account wait is NOT parked. The run's plugin snapshot is frozen at admission with the account generation, and a
-  // reconnect always creates a new generation, so a parked call could never pass the grant check again; denying now is the honest answer and the
-  // owner starts a fresh task after connecting. The hold path's order (grant check first) is unchanged.
-  test("park path (real executor): an absent account is denied for the captured run, it does not park (no wait record, the task ends)", async () => {
+  // C1 reverses the S3.5 decision for an account that WAS pinned: it parks, and a reconnect as the same principal continues the call. An account that
+  // was never connected at admission (null pin, nothing says whose account it would be) is still denied, as the next test pins.
+  const disconnectDws = (f: { side: PersonalControlStore }) => { const r = f.side.beginRevoke(A, "dws"); f.side.finishRevoke(A, "dws", r.generation); };
+  test("park path (real executor + real Runtime): a pinned account disconnected before the call parks on the account; the same-principal reconnect continues the SAME run and the write executes once", async () => {
+    const f = await fixture({ scripts: { "MARK-PARK-RECONNECT": [ASK, create("MARK-PARK-RECONNECT")] }, park: true });
+    const created = await f.service.createTask(A, f.input("MARK-PARK-RECONNECT"));
+    const id = created.request.requestId;
+    const asked = await f.until(id, waitingInput);
+    disconnectDws(f);
+    await f.service.replyTask(A, id, asked.request.revision, "Project Orion");
+    await f.until(id, (v) => v.status === "waiting_for_account");
+    expect(parkRows(f.root, id)).toMatchObject([{ kind: "account", provider: "dws" }]);
+    expect(f.driverCalls).toHaveLength(0);
+    expect(f.service.connectionNeeded(A, id)).toBe("dws");
+    f.connect("dws");
+    expect(await f.service.resumeAfterConnect(A, id)).toBe(true);
+    const waiting = await f.until(id, waitingApproval); // the write still needs the owner's exact approval, now for the new generation
+    expect(f.driverCalls).toHaveLength(0);
+    for (let i = 0; i < 400 && (f.side.runtimeSlotPhase(A, id) !== "closed" || parkRows(f.root, id).length === 0); i += 1) await Bun.sleep(25); // the second park record exists
+    expect(parkRows(f.root, id)).toMatchObject([{ kind: "approval" }]);
+    const approval = waiting.approvals[0]!;
+    await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "approve");
+    await f.until(id, (v) => v.status === "completed");
+    expect(f.driverCalls).toHaveLength(1);
+    expect(f.driverCalls[0]!.action).toMatchObject({ actionId: "dws.todo.self.create" });
+    await quiet(() => f.driverCalls.length === 1, 100);
+    expect(f.driverCalls).toHaveLength(1);
+    expect(f.calls.cancel).toBe(0);
+    noInProcessRuntime();
+  }, 240_000);
+
+  test("park path (real executor + real Runtime): a reconnect as ANOTHER principal never inherits the call: it is denied (account_identity_changed) and nothing executes", async () => {
+    const f = await fixture({ scripts: { "MARK-PARK-OTHER": [ASK, create("MARK-PARK-OTHER")] }, park: true });
+    const created = await f.service.createTask(A, f.input("MARK-PARK-OTHER"));
+    const id = created.request.requestId;
+    const asked = await f.until(id, waitingInput);
+    disconnectDws(f);
+    await f.service.replyTask(A, id, asked.request.revision, "Project Orion");
+    await f.until(id, (v) => v.status === "waiting_for_account");
+    f.connect("dws", { subjectId: "someone-else", organizationId: "org", displayName: "Mallory" });
+    expect(await f.service.resumeAfterConnect(A, id)).toBe(true);
+    await f.until(id, (v) => v.status === "completed");
+    expect(f.driverCalls).toHaveLength(0);
+    expect(parkRows(f.root, id)).toHaveLength(0);
+    expect(JSON.stringify((await f.service.trace(A, id, { after: 0, limit: 500 })).steps)).toContain("account_identity_changed");
+    noInProcessRuntime();
+  }, 240_000);
+
+  test("park path (real executor): an account never connected at admission (null pin) is still denied for the captured run, it does not park (no wait record, the task ends)", async () => {
     const f = await fixture({ scripts: { "MARK-PARK-ACCT": [SEARCH] }, connect: [], park: true });
     const created = await f.service.createTask(A, f.input("MARK-PARK-ACCT"));
     const id = created.request.requestId;
