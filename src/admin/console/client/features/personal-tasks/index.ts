@@ -4,6 +4,7 @@ import { button, el, note, status } from "../../ui/dom.ts";
 import { dataTable, describeError, emptyState, errorBar, masterDetail, pageShell, relativeTime } from "../../ui/index.ts";
 import { newCommandId } from "../../core/command-id.ts";
 import { ApiError } from "../../core/errors.ts";
+import { createAttentionPanel, type AttentionPanel } from "../agents/attention.ts";
 import { scrub, uuid } from "../personal-account/metadata.ts";
 import { agentKey, homeAgents } from "../home/model.ts";
 import { TASK_LIST_MAX, taskCounts, taskList, taskRehearsalMode, taskView, type TaskCounts, type TaskView } from "./model.ts";
@@ -173,6 +174,13 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string, in
       return;
     }
     const box = scheduleDetail(scheduleRecordValue, openSchedule.runs);
+    // 通知节奏 of this schedule: built once per schedule (its form state survives repaints) and loaded when first shown.
+    let panel = attentionPanels.get(openSchedule.id);
+    if (panel === undefined) {
+      panel = createAttentionPanel({ request: (path, options) => ctx.request(path, options as never), guard: () => { if (!current()) throw new Error("view closed"); }, isCurrent: current }, schedulesPath + "/" + openSchedule.id + "/attention", "schedule");
+      attentionPanels.set(openSchedule.id, panel); void panel.load();
+    }
+    const pace = el("div", "vt-schedule-pace"); pace.append(el("h3", "", "通知节奏"), panel.node); box.append(pace);
     const prompt = box.querySelector("pre")!, promptHost = prompt.parentNode as HTMLElement;
     if (editing) {
       const input = el("textarea", "vt-schedule-editor"); input.value = draft; input.setAttribute("aria-label", "完整提示词"); input.rows = 16;
@@ -219,6 +227,7 @@ export function createPersonalTasksPage(ctx: FeatureContext, taskId?: string, in
     if (await ctx.dialogs.ask("确认删除定时任务", "删除后不再自动运行：" + item.summary + "。已创建的任务不受影响。", [["cancel", "返回"], ["yes", "确认删除"]] as const, "cancel") !== "yes") return;
     await scheduleAct(item, "delete");
   }
+  const attentionPanels = new Map<string, AttentionPanel>();
   async function scheduleHistory(item: ScheduleItem) {
     if (!current() || acting || loading || selecting || openSchedule.id === item.id) return;
     if (!await discardSchedule() || !current()) { scheduleTable?.select(openSchedule.id); return; }

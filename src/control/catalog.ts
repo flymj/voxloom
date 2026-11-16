@@ -254,6 +254,16 @@ const TOOL_SPECS: McpToolSpec[] = [
   { name: "dream_now", description: "Start tidying this Agent's personal memory now (the nightly Dream, on request): it returns at once with state started, already_running or limit_reached (2 manual runs per day per Agent); read the outcome with dream_report a few minutes later. Does not replace tonight's scheduled run. Only when the owner asks. In chat agentId defaults to the current Agent.", inputSchema: { type: "object", properties: {
     agentId: memoryAgentIdProperty,
   }, additionalProperties: false } },
+  { name: "get_attention_policy", description: "Read the pacing policy (通知节奏) of one of the account's Agents, or of one of its schedules: quiet hours (a proactive notify waits for the window's end), repeat suppression (the same text is not sent again within N hours) and the merge window (results ready together go out as one message), each resolved with the layer it came from (default, agent or schedule) and the layer's revision. Only recurring schedule notifications are paced; needs_decision, failed, uncertain and anything a person asked for always go out at once. Read-only.", inputSchema: { type: "object", properties: {
+    ref: refProperty, agentId: { type: "string", minLength: 1, maxLength: 128, description: "The account's own Agent id, instead of ref." }, scheduleId: { type: "string", minLength: 1, maxLength: 128, description: "A schedule of this account; the answer then also shows the schedule's own layer." },
+  }, additionalProperties: false } },
+  { name: "set_attention_policy", description: "Change the pacing policy (通知节奏) of one of the account's Agents (ref or agentId) or of one schedule (scheduleId, an override of the Agent's). Name only the fields to change: quietHours {start,end,timezone?} in HH:MM (start inclusive, end exclusive; timezone defaults to the schedule's own; null turns quiet hours off), repeatSuppression {enabled,windowHours 1-168}, mergeWindow {enabled,windowMinutes 1-120}; inherit lists fields to return to the layer below. expectedRevision (from get_attention_policy; 0 = unset) refuses a setting that moved. It can be undone from the change receipt. Only when the owner asks to change how often or when they are notified.", inputSchema: { type: "object", properties: {
+    ref: refProperty, agentId: { type: "string", minLength: 1, maxLength: 128 }, scheduleId: { type: "string", minLength: 1, maxLength: 128 }, expectedRevision: { type: "integer", minimum: 0 },
+    quietHours: { type: ["object", "null"], properties: { start: { type: "string", pattern: "^([01][0-9]|2[0-3]):[0-5][0-9]$" }, end: { type: "string", pattern: "^([01][0-9]|2[0-3]):[0-5][0-9]$" }, timezone: { type: "string", minLength: 1, maxLength: 64 } }, required: ["start", "end"], additionalProperties: false },
+    repeatSuppression: { type: "object", properties: { enabled: { type: "boolean" }, windowHours: { type: "integer", minimum: 1, maximum: 168 } }, required: ["enabled", "windowHours"], additionalProperties: false },
+    mergeWindow: { type: "object", properties: { enabled: { type: "boolean" }, windowMinutes: { type: "integer", minimum: 1, maximum: 120 } }, required: ["enabled", "windowMinutes"], additionalProperties: false },
+    inherit: { type: "array", maxItems: 3, items: { type: "string", enum: ["quietHours", "repeatSuppression", "mergeWindow"] } },
+  }, additionalProperties: false } },
   { name: "list_conversations", description: "The account's OWN conversations: its Workbench threads (one thread per Agent, conversationId `agent:<agentId>`) and any other installation in the account's tenant, with state, task/reply mode and the revision the setters need. DingTalk groups and DMs are platform conversations managed by the operator and are not listed here.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
   { name: "open_conversation", description: "Open (creating or re-activating) the Workbench thread of one of the account's Agents. This is how \"let Agent X answer here\" works in the Workbench: there is one thread per Agent. Returns the installationId and revision; tell the user to open that Agent's conversation in the Workbench. It does not bind a DingTalk group or DM (the operator does that).", inputSchema: { type: "object", properties: {
     agentId: { type: "string", minLength: 1, maxLength: 128 },
@@ -404,7 +414,7 @@ const DOMAINS: Record<string, ControlDomain> = {
   delete_agent: "agents", publish_agent: "agents", unpublish_agent: "agents", list_models: "agents",
   list_library_skills: "agents", attach_agent_skills: "agents",
   list_mcp_servers: "mcp", test_mcp_server: "mcp", add_mcp_server: "mcp", remove_mcp_server: "mcp",
-  list_loops: "loops", control_loop: "loops",
+  list_loops: "loops", control_loop: "loops", get_attention_policy: "loops", set_attention_policy: "loops",
   list_knowledge_bases: "knowledge", query_knowledge: "knowledge", preview_dingtalk_knowledge: "knowledge",
   create_knowledge_base: "knowledge", get_knowledge_job: "knowledge", list_knowledge_jobs: "knowledge",
   cancel_knowledge_job: "knowledge", retry_knowledge_job: "knowledge",
@@ -450,6 +460,7 @@ const REVERSALS: Record<string, Reversal> = {
   connect_account: create("revoking a connection"),
   // Loops and conversations
   control_loop: inverse("control_loop", "stop"),
+  set_attention_policy: inverse("set_attention_policy"),
   open_conversation: create(),
   set_conversation_state: inverse("set_conversation_state", "unbind"),
   set_conversation_mode: inverse("set_conversation_mode"),
@@ -540,6 +551,7 @@ const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "su
   forget_memory: annotation("write", BOTH),
   list_skill_candidates: annotation("read", BOTH), promote_skill_candidate: annotation("write", BOTH), dismiss_skill_candidate: annotation("write", BOTH), propose_skill_revision: annotation("write", BOTH), revert_skill_revision: annotation("write", BOTH),
   dream_report: annotation("read", BOTH), dream_now: annotation("write", BOTH),
+  get_attention_policy: annotation("read", BOTH), set_attention_policy: annotation("write", BOTH),
   list_conversations: annotation("read", BOTH), open_conversation: annotation("write", BOTH),
   set_conversation_state: annotation("write", BOTH), set_conversation_mode: annotation("write", BOTH),
   connect_account: annotation("write", BOTH),
@@ -564,7 +576,7 @@ const AREA_OF: Record<string, ControlArea> = {
   cancel_knowledge_job: "knowledge", retry_knowledge_job: "knowledge", list_knowledge_shares: "knowledge", withdraw_knowledge_share: "knowledge",
   list_memories: "memory", get_memory: "memory", remember: "memory", recall_memory: "memory", memory_metrics: "memory", retire_memory: "memory", restore_memory: "memory", forget_memory: "memory", dream_report: "memory", dream_now: "memory",
   list_mcp_servers: "mcp", test_mcp_server: "mcp", add_mcp_server: "mcp", remove_mcp_server: "mcp",
-  list_loops: "schedules", control_loop: "schedules",
+  list_loops: "schedules", control_loop: "schedules", get_attention_policy: "schedules", set_attention_policy: "schedules",
   list_conversations: "conversations", open_conversation: "conversations", set_conversation_state: "conversations", set_conversation_mode: "conversations",
   connect_account: "account",
   list_users: "users", set_user_enabled: "users", set_channel_task_permission: "users", set_operator_accounts: "users",
@@ -673,7 +685,7 @@ export const MANAGEMENT_MCP_TOOLS: ReadonlySet<string> = new Set([
   "add_mcp_server", "remove_mcp_server", "create_knowledge_base", "cancel_knowledge_job", "retry_knowledge_job", "withdraw_knowledge_share",
   "export_agent_to_operator", "withdraw_agent_export",
   "remember", "retire_memory", "restore_memory", "forget_memory", "promote_skill_candidate", "dismiss_skill_candidate", "propose_skill_revision", "revert_skill_revision", "dream_now",
-  "open_conversation", "set_conversation_state", "set_conversation_mode", "connect_account",
+  "open_conversation", "set_conversation_state", "set_conversation_mode", "connect_account", "set_attention_policy",
   ...OPERATOR_TOOLS,
 ]);
 

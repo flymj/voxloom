@@ -13,7 +13,7 @@ import type { RunOutcomeKind } from "./run-outcome-kind.ts";
 const clock = z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/u);
 export const attentionPolicySchema = z.object({
   /** Local-time window (the schedule's own timezone) in which a proactive `notify` waits for the window's end. start is inclusive, end exclusive. */
-  quietHours: z.object({ start: clock, end: clock }).strict().refine(window => window.start !== window.end, "empty_quiet_window").nullable(),
+  quietHours: z.object({ start: clock, end: clock, /** IANA zone the window is read in; absent means the schedule's own timezone. */ timezone: z.string().min(1).max(64).refine(zone => validTimezone(zone), "invalid_timezone").optional() }).strict().refine(window => window.start !== window.end, "empty_quiet_window").nullable(),
   repeatSuppression: z.object({ enabled: z.boolean(), windowHours: z.number().int().min(1).max(168) }).strict(),
   mergeWindow: z.object({ enabled: z.boolean(), windowMinutes: z.number().int().min(1).max(120) }).strict(),
 }).strict();
@@ -105,7 +105,7 @@ export function decide(policy: AttentionPolicy, outcome: AttentionOutcome, conte
   if (context.deferredUntil !== null) {
     if (context.now < context.deferredUntil) return { action: "defer_until", until: context.deferredUntil, reason: "quiet_hours" };
   } else if (policy.quietHours !== null) {
-    const quiet = quietWindowAt(policy.quietHours, context.now, context.timezone);
+    const quiet = quietWindowAt(policy.quietHours, context.now, policy.quietHours.timezone ?? context.timezone);
     if (quiet.inside) return { action: "defer_until", until: quiet.endsAt, reason: "quiet_hours" };
   }
   if (policy.mergeWindow.enabled) {

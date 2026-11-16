@@ -4,6 +4,7 @@
  * An inverse is an existing catalog tool called with arguments taken from the receipt; there is no other state.
  */
 import { inverseOf } from "./catalog.ts";
+import { attentionInverse } from "./attention-tools.ts";
 import type { PriorState, UndoGuard } from "./prior-state.ts";
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -25,7 +26,7 @@ const SUMMARY: Record<string, string> = {
   remember: "记住一条记忆", retire_memory: "停用一条记忆", restore_memory: "恢复一条记忆", promote_skill_candidate: "采纳一份技能候选",
   propose_skill_revision: "提出一份技能修订", set_user_enabled: "修改账号启用状态", create_group: "创建账号组", set_channel_enabled: "修改渠道启用状态",
   set_installation_state: "修改会话状态", set_conversation_mode: "修改会话模式", set_installation_mode: "修改会话模式",
-  set_channel_default_agent: "修改渠道的默认 Agent", set_channel_task_permission: "修改渠道任务权限",
+  set_channel_default_agent: "修改渠道的默认 Agent", set_channel_task_permission: "修改渠道任务权限", set_attention_policy: "修改通知节奏",
 };
 const FIELD_LABEL: Record<string, string> = {
   name: "名称", model: "模型", instructions: "指令", thinkingEffort: "思考强度", serviceProfile: "服务简介", knowloomKbs: "知识库", mcpServers: "MCP 服务", enabled: "启用",
@@ -44,6 +45,12 @@ export function describeApplied(tool: string, args: Record<string, unknown>, res
     }
     const agentName = str(result.name);
     return { summary: agentName === null ? summary : `${summary}：${agentName}`, display };
+  }
+  if (tool === "set_attention_policy") {
+    // The tool reports the before/after it read around its own write (host text built from fixed labels and validated values).
+    const rows = Array.isArray(result.changes) ? result.changes : [];
+    for (const row of rows) if (isRecord(row) && str(row.key) !== null && str(row.label) !== null && typeof row.before === "string" && typeof row.after === "string") display.push({ key: row.key as string, label: row.label as string, before: row.before, after: row.after });
+    return { summary: typeof args.scheduleId === "string" ? "修改日程的通知节奏" : summary, display };
   }
   // The simple setters show what the host read just before the write, next to what it wrote.
   if (prior?.kind === "mode") {
@@ -105,6 +112,7 @@ export function inverseCall(tool: string, args: Record<string, unknown>, result:
       if (prior?.kind !== "task_permission" || userId === null || prior.userId !== userId || typeof args.allowed !== "boolean") return null;
       return { tool, args: { userId, allowed: prior.allowed }, guard: { kind: "task_permission", userId, allowed: args.allowed } };
     }
+    case "set_attention_policy": return attentionInverse(args, result);
     case "set_user_enabled": {
       const userId = str(args.userId);
       return args.enabled === true && userId !== null ? { tool, args: { userId, enabled: false } } : null;

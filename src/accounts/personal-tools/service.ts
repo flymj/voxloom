@@ -536,6 +536,13 @@ export interface ChannelPublisherPort {
 
 /** The control plane as seen from a chat: built by the console after this service exists (see {@link PersonalToolsService.setAdmin}). */
 /** The outcome of an app-origin Change call. `refused` carries the tool's own code and message. */
+/** A control tool's outcome as the Console route reports it: the tool's own code mapped onto the stable control errors. */
+function attentionResult(isError: boolean, payload: unknown): Record<string, unknown> {
+  if (!isError) return typeof payload === "object" && payload !== null ? payload as Record<string, unknown> : fail("UNAVAILABLE");
+  const code = typeof payload === "object" && payload !== null ? (payload as { code?: unknown }).code : undefined;
+  return code === "not_found" ? fail("NOT_FOUND") : code === "revision_conflict" ? fail("CONFLICT") : code === "invalid_arguments" ? fail("INVALID_INPUT") : fail("UNAVAILABLE");
+}
+
 export type ChangeSubmitResult =
   | { kind: "applied"; result: Record<string, unknown>; change: ChangeView }
   | { kind: "pending"; change: ChangeView }
@@ -2604,6 +2611,27 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   /** Pause/resume/stop one attributed loop. The revision is mandatory; a stale one never guesses intent. */
+  /** The pacing policy (通知节奏) of the caller's own Agent or schedule: the control plane's `get_attention_policy` as the account's app door. */
+  async attentionPolicy(userId: string, target: { agentId?: string; scheduleId?: string }): Promise<Record<string, unknown>> {
+    const wiring = this.#admin;
+    if (wiring === null) fail("UNAVAILABLE");
+    const principal: ControlPrincipal = { userId, displayName: this.#ownerDisplayName?.(userId) ?? userId, preset: "management", channel: "app" };
+    const base = wiring!.context(principal);
+    if (base === null) fail("UNAVAILABLE");
+    const outcome = await executeControlTool("get_attention_policy", { ...(target.agentId === undefined ? {} : { ref: `${userId}/${target.agentId}` }), ...(target.scheduleId === undefined ? {} : { scheduleId: target.scheduleId }) }, base!);
+    return attentionResult(outcome.isError, outcome.payload);
+  }
+  /** Changes it as an applied Change of the owner's app door (undoable from the receipt); the validation and authority are the tool's own. */
+  async setAttentionPolicy(userId: string, target: { agentId?: string; scheduleId?: string }, change: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const caller: ControlPrincipal = { userId, displayName: this.#ownerDisplayName?.(userId) ?? userId, preset: "management", channel: "app" };
+    const args = { ...change, ...(target.agentId === undefined ? {} : { ref: `${userId}/${target.agentId}` }), ...(target.scheduleId === undefined ? {} : { scheduleId: target.scheduleId }) };
+    const done = await this.submitChange(caller, "set_attention_policy", args);
+    if (done.kind === "refused") return attentionResult(true, { code: done.code, message: done.message });
+    if (done.kind === "pending") fail("UNAVAILABLE");
+    const { previous: _previous, changed: _changed, changes: _changes, ...view } = (done as { result: Record<string, unknown> }).result;
+    return { ...view, changeId: done.change.changeId };
+  }
+
   async controlLoop(userId: string, loopId: string, expectedRevision: number, action: "pause" | "resume" | "stop"): Promise<Record<string, unknown>> {
     guarded(() => this.#store.accounts(userId));
     const loop = this.#store.loops().get(loopId);

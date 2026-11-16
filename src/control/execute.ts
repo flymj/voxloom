@@ -13,6 +13,7 @@ import type { AgentTeam } from "../domain.ts";
 import { featureEnabled } from "../config/features.ts";
 import { executeMemoryTool, MEMORY_TOOLS } from "./memory-tools.ts";
 import { gateConfirmTier } from "./confirm-tier.ts";
+import { ATTENTION_TOOLS, executeAttentionTool } from "./attention-tools.ts";
 import { gateOwnerFields } from "./owner-fields.ts";
 import type { PersonalMemoryService } from "../knowledge/personal-memory-service.ts";
 import { executeOperatorTool, type PlatformPort } from "./operator-tools.ts";
@@ -470,6 +471,7 @@ export async function executeControlTool(name: string, args: Record<string, unkn
         }
         if (AGENT_EXPORT_TOOLS.has(name)) return await executeAgentExportTool(name, args, principal, context.agentExports, context.ownerConfirmed === true);
         if (MEMORY_TOOLS.has(name)) return executeMemoryTool(name, args, context);
+        if (ATTENTION_TOOLS.has(name)) return executeAttentionTool(name, args, context);
         if (KNOWLEDGE_JOB_TOOLS.has(name)) {
           if (principal.guest === true) return toolError("auth_required", "Knowledge jobs require a personal mcp-scoped token.");
           if (context.knowledgeJobs === undefined) return toolError("unavailable", "Knowledge base creation is unavailable in this deployment.");

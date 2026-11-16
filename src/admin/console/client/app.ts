@@ -1029,6 +1029,7 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       } : {}),
       ...(agentId ? { openAssistant: () => { if (valid()) openAssistant(agentId); } } : {}),
       ...(agentId && participant ? { record: { ...scope(), openTask: (taskId: string) => { if (valid()) void navigate("#tasks/" + encodeURIComponent(taskId) + "/collab"); } } } : {}),
+      ...(agentId && participant ? { attention: scope() } : {}),
       ...(agentId && participant ? { exportToOperator: () => { if (valid()) openAgentExport(agentId); } } : {}),
       ...(historyNode ? { history: historyNode } : {}),
       ...(agentId ? { enabled: () => savedRecord()?.enabled ?? null, toggle: () => {

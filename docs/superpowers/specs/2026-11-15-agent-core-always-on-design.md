@@ -254,6 +254,15 @@ A merged result becomes final only when the lead's send is confirmed; if it fail
 task), and task-page destinations. Continuous-task cycles are quiet in place already and have no other notify, so they are untouched; the twin
 keeps its own behaviour. Each decision writes `attention.deferred`, `attention.suppressed` or `attention.merged` to the request trace.
 
+How it is set (slice B follow-up): storage is unchanged (the control database's `attention_policies`, no registry or Agent-definition field, no
+schema bump). A layer's setting is a partial patch; quiet hours may carry their own IANA `timezone` (absent: the schedule's own). The control
+tools `get_attention_policy` (resolved policy, the layer each field came from, each layer's revision) and `set_attention_policy` (per Agent via
+`ref`/`agentId`, or per schedule via `scheduleId`; named fields replace, `inherit` returns fields to the layer below) are direct, owner-scoped
+writes whose previous fields are written back by the Change receipt's undo, compared against the layer revision like the other revisioned
+setters. They are chat/app/MCP tools only: scheduled, delegated and shared runs have no control plane, and the Agent's own self tools expose no
+setter. Other doors: `voxloom agent attention get|set` (operator CLI, alias `agents attention`) and the Console's 通知节奏 section in the Agent
+settings and the schedule detail, which write through the same Changes path. See `docs/operators/attention-policy.md`.
+
 ### Delivery port (slice C, `src/accounts/personal-tools/delivery-port.ts`)
 
 One contract for every adapter, as a projection: each mechanism keeps its own durable record, retry rules and fences, and nothing
@@ -309,7 +318,7 @@ outbox keeps order, so a deferred row holds back later rows of that intake.
 - A minimal structure for the continuous-task checkpoint, aligned with the Runtime's existing summary slots.
 - Prompt-cache measurement before any change to how instruction blocks are submitted.
 - Digests or daily summaries of what pacing suppressed or merged (the first slice only suppresses, merges and defers; nothing summarises).
-- Per-Agent pacing setting on the Agent definition itself (a registry column, revision snapshot, config CLI and control-tool field); today it lives in `attention_policies`.
+- Per-Agent pacing setting on the Agent definition itself (a registry column, revision snapshot, config CLI and control-tool field); it lives in `attention_policies` and is set through the pacing tools, CLI and Console (see Pacing policy).
 - Pacing for the twin's own notices (they keep their trigger-message uniqueness) and for a continuous task's block notice if it ever becomes non-urgent.
 
 ## 6. Out of scope

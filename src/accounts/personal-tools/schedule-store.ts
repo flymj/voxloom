@@ -170,6 +170,11 @@ export class PersonalScheduleStore {
     ).get(userId, prefix.length, prefix);
     return row ? { schedule: record(row), deleted: row.deleted_at !== null } : null;
   }
+  /** A live schedule by id alone, for the operator CLI that holds no account. */
+  find(scheduleId: string): ScheduleRecord | null {
+    const row = this.#db.query<Row, [string]>("SELECT * FROM personal_schedules WHERE schedule_id=? AND deleted_at IS NULL").get(scheduleId);
+    return row === null ? null : record(row);
+  }
   get(userId: string, scheduleId: string): ScheduleRecord | null {
     const row = this.#row(userId, scheduleId);
     return row === null ? null : record(row);
