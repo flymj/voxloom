@@ -12,7 +12,9 @@ test("authenticated Runtime and Aerie knowledge requests bypass inherited proxie
   });
   const proxyUrl = `http://127.0.0.1:${proxy.port}`;
   const child = Bun.spawn([
-    process.execPath, "test", "tests/knowloom-tenant-runtime.test.ts",
+    // The real Runtime fixture can exceed Bun's 5s default; the outer 20s
+    // deadline still bounds the complete proxy-isolation check.
+    process.execPath, "test", "--timeout", "15000", "tests/knowloom-tenant-runtime.test.ts",
     "tests/aerie-coding-runtime.test.ts",
   ], {
     cwd: join(import.meta.dir, ".."),
