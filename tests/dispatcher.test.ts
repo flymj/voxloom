@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolvePaths } from "../src/config/paths.ts";
 import { writeSettings } from "../src/config/settings.ts";
+import { ChannelSendError } from "../src/channels/contracts.ts";
 import { Dispatcher, conversationSessionScopeId } from "../src/dispatch/dispatcher.ts";
 import { SERVICE_FAILURE_CONTENT } from "../src/dispatch/stream-delivery.ts";
 import {
@@ -2859,4 +2860,32 @@ test("an outbound row whose earlier send outcome is unknown is sent again, recor
   expect(fixture.channel.sent.map((s) => s.message.text)).toEqual(["the answer"]); // no marker in the text
   expect(fixture.registry.getOutbound(outbound.outboundId)).toMatchObject({ status: "completed", attemptCount: 2, resentAfterUnknown: 1 });
   expect(warnings.some((line) => line.includes("sent again after an earlier send whose outcome is unknown"))).toBe(true);
+});
+
+test("an outbound send that fails with no definite answer is retried and counted as unknown; a definite failure is not", async () => {
+  const fixture = makeDispatchFixture();
+  fixture.bind("group-unknown", "Agent", "Instruction");
+  const inboxId = fixture.acceptMention("group-unknown", "event-unknown", "question");
+  fixture.registry.completeUnclaimedInbox(inboxId);
+  const inbox = fixture.registry.getInbox(inboxId)!;
+  const outbound = fixture.registry.enqueueOutbound({
+    inboxId, connectionId: inbox.event.connectionId, conversationId: "group-unknown",
+    inboundTransportEventId: "event-unknown", body: { text: "the answer", format: "text" }, availableAt: 500,
+  });
+  const realSend = fixture.channel.send.bind(fixture.channel);
+  let calls = 0;
+  fixture.channel.send = async (target, message) => {
+    calls += 1;
+    if (calls === 1) throw new ChannelSendError("transient", "timed out after the request was written", undefined, { outcomeUnknown: true });
+    if (calls === 2) throw new ChannelSendError("transient", "429", undefined, { httpStatus: 429 });
+    return realSend(target, message);
+  };
+  const dispatcher = new Dispatcher(fixture.dependencies);
+  await dispatcher.tick(1_000);
+  expect(fixture.registry.getOutbound(outbound.outboundId)).toMatchObject({ status: "retry", attemptCount: 1, resentAfterUnknown: 1 });
+  await dispatcher.tick(60_000);
+  // the clear failure adds nothing; the count stays at the one unknown send
+  expect(fixture.registry.getOutbound(outbound.outboundId)).toMatchObject({ status: "retry", attemptCount: 2, resentAfterUnknown: 1 });
+  await dispatcher.tick(600_000);
+  expect(fixture.registry.getOutbound(outbound.outboundId)).toMatchObject({ status: "completed", resentAfterUnknown: 1 });
 });

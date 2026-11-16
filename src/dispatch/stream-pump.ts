@@ -25,8 +25,8 @@ import type {
 } from "../channels/contracts.ts";
 import { replyPathPolicy } from "../presentation/public-path-policy.ts";
 import { narrate, narrationFromRunEvents, narrationRecap } from "../presentation/run-narration.ts";
-import { channelDeliveryCode, isRetryableSendError } from "./private-task-delivery.ts";
-import { CHANNEL_OUTBOX_BODY_MAX_CHARS, type StreamTailClaim, type TailKind } from "../accounts/personal-tools/channel-ledger.ts";
+import { channelDeliveryCode, isRetryableSendError, isUnknownOutcomeSendError } from "./private-task-delivery.ts";
+import { CHANNEL_OUTBOX_BODY_MAX_CHARS, type StreamTailClaim, type StreamTailState, type TailKind } from "../accounts/personal-tools/channel-ledger.ts";
 import { ANSWER_MESSAGE_CHARS, GROUP_CARD_BODY_MAX_CHARS, GROUP_CARD_KEY_ANSWER_CHARS, splitAnswerMessages, splitCardBody } from "../channels/delivery-limits.ts";
 
 export const PROGRESS_UNAVAILABLE_TEXT = "进度暂不可用，任务状态与结果仍会送达。";
@@ -102,9 +102,9 @@ export interface StreamLedgerPort {
   /** Durable chunks of a long answer's tail and of the plain-message fallback. Absent on ledgers that cannot keep them. */
   syncStreamTail?(streamId: string, kind: TailKind, chunks: readonly string[]): void;
   claimStreamTailChunk?(owner: string, streamId: string, kind: TailKind, now: number): StreamTailClaim;
-  settleStreamTailChunk?(owner: string, streamId: string, kind: TailKind, idx: number, attempts: number, result: { status: "sent"; receipt?: string } | { status: "retry"; errorCode: string; nextAttemptAt: number } | { status: "failed"; errorCode: string }): void;
+  settleStreamTailChunk?(owner: string, streamId: string, kind: TailKind, idx: number, attempts: number, result: { status: "sent"; receipt?: string } | { status: "retry"; errorCode: string; nextAttemptAt: number; outcomeUnknown?: boolean } | { status: "failed"; errorCode: string; outcomeUnknown?: boolean }): void;
   abandonStreamTail?(streamId: string, kind: TailKind, reason: string): number;
-  streamTailState?(streamId: string, kind: TailKind): { total: number; sent: number; failed: number; open: number; firstReceipt: string | null } | null;
+  streamTailState?(streamId: string, kind: TailKind): StreamTailState | null;
 }
 
 export interface RunEventLogProjection {
@@ -204,6 +204,8 @@ export class StreamDeliveryPump {
   readonly #lastUpdateAt = new Map<string, number>();
   readonly #facts = new Map<string, VisibilityFacts>();
   readonly #quarantined = new Set<string>();
+  /** Streams whose last whole-message fallback (no card exists) ended without a definite answer; consumed by the settle that follows. */
+  readonly #fallbackUnknown = new Set<string>();
   readonly #created = new Set<string>();
   readonly #generation = new Map<string, number>();
   readonly #retries = new Map<string, number>();
@@ -568,23 +570,28 @@ export class StreamDeliveryPump {
       const code = channelDeliveryCode(error);
       this.#trace({ kind: "channel.stream_send_failed", title: "任务卡片投递失败", detail: { stream_id: streamId, error_code: code ?? "send_rejected" }, level: "error" });
       this.#inflight.delete(streamId);
+      // The send left the process and no definite answer came back: the card (or its final content) may be there. Recorded
+      // for the terminal version only; nothing about what is sent or when changes.
+      const unknown = isUnknownOutcomeSendError(error) ? { sendUnknown: true } : {};
       if (this.#scheduleFence?.matches(record)) {
         this.#scheduleFence.failed(record, code ?? "send_rejected");
-        this.#ledger.settleStreamSend(OWNER, streamId, claim.version, { status: "failed", errorCode: "send_rejected" });
+        this.#ledger.settleStreamSend(OWNER, streamId, claim.version, { status: "failed", errorCode: "send_rejected", ...unknown });
         return;
       }
       if (code === undefined) {
         const retries = (this.#retries.get(streamId) ?? 0) + 1;
         this.#retries.set(streamId, retries);
         if (retries >= 8) {
+          // The give-up path settles nothing itself (the fallback releases the claim); the doubt is written first, only when there is one.
+          if (unknown.sendUnknown === true) { try { this.#ledger.settleStreamSend(OWNER, streamId, claim.version, { status: "retry", sendUnknown: true }); } catch { /* the quarantine path below handles the claim as before */ } }
           this.#quarantine(streamId, claim);
           return;
         }
-        try { this.#ledger.settleStreamSend(OWNER, streamId, claim.version, { status: "retry" }); }
+        try { this.#ledger.settleStreamSend(OWNER, streamId, claim.version, { status: "retry", ...unknown }); }
         catch (settleError) { this.#trace({ kind: "channel.stream_settle_failed", title: "流式投递回写失败", detail: { stream_id: streamId, error: settleError instanceof Error ? settleError.name : "error" }, level: "error" }); }
         return;
       }
-      try { this.#ledger.settleStreamSend(OWNER, streamId, claim.version, { status: "failed", errorCode: code }); }
+      try { this.#ledger.settleStreamSend(OWNER, streamId, claim.version, { status: "failed", errorCode: code, ...unknown }); }
       catch { /* the claim stays until releaseStreamClaims on the next start */ }
       this.#quarantine(streamId, claim);
     }
@@ -610,9 +617,10 @@ export class StreamDeliveryPump {
       if (claim === null) return;
       const receipt = this.#fallbackReceipts.get(streamId) ?? await this.#fallback(streamId);
       if (receipt === null) {
-        this.#ledger.settleStreamSend(OWNER, streamId, version, { status: "retry" });
+        this.#ledger.settleStreamSend(OWNER, streamId, version, { status: "retry", ...(this.#fallbackUnknown.delete(streamId) ? { sendUnknown: true } : {}) });
         return;
       }
+      this.#fallbackUnknown.delete(streamId);
       this.#fallbackReceipts.set(streamId, receipt);
       this.#ledger.settleStreamSend(OWNER, streamId, version, { status: "finalized", receipt: receipt.providerMessageId, ...(receipt.publicReply === undefined ? {} : { publicReply: receipt.publicReply }) });
       this.#fallbackSent.add(streamId);
@@ -628,7 +636,7 @@ export class StreamDeliveryPump {
       this.#scheduleFence.failed(record, "send_timeout");
       this.#generation.set(streamId, (this.#generation.get(streamId) ?? 0) + 1);
       this.#inflight.delete(streamId);
-      this.#ledger.settleStreamSend(OWNER, streamId, inflight.version, { status: "failed", errorCode: "send_rejected" });
+      this.#ledger.settleStreamSend(OWNER, streamId, inflight.version, { status: "failed", errorCode: "send_rejected", sendUnknown: true });
       return;
     }
     this.#trace({ kind: "channel.stream_timeout", title: "任务卡片投递超时", detail: { stream_id: streamId, error_code: "send_timeout" }, level: "warn" });
@@ -637,11 +645,11 @@ export class StreamDeliveryPump {
     this.#generation.set(streamId, (this.#generation.get(streamId) ?? 0) + 1);
     this.#inflight.delete(streamId);
     if (isolatesStaleUpdates) {
-      try { this.#ledger.settleStreamSend(OWNER, streamId, inflight.version, { status: "retry" }); }
+      try { this.#ledger.settleStreamSend(OWNER, streamId, inflight.version, { status: "retry", sendUnknown: true }); }
       catch { /* the next start releases a claim that this settle missed */ }
       return;
     }
-    try { this.#ledger.settleStreamSend(OWNER, streamId, inflight.version, { status: "failed", errorCode: "send_rejected" }); }
+    try { this.#ledger.settleStreamSend(OWNER, streamId, inflight.version, { status: "failed", errorCode: "send_rejected", sendUnknown: true }); }
     catch { /* same as a missed settle: releaseStreamClaims retries it */ }
     this.#quarantine(streamId, { streamId, version: record.terminalVersion ?? inflight.version, mode: record.mode, degraded: true, terminal: record.terminalVersion !== null });
   }
@@ -699,13 +707,14 @@ export class StreamDeliveryPump {
           const errorCode = channelDeliveryCode(error) ?? "send_rejected";
           this.#trace({ kind: "channel.answer_message_failed", title: "长答案后续消息投递失败", detail: { stream_id: streamId, index: claimed.idx, attempt: claimed.attempts, error_code: errorCode }, level: "warn" });
           try {
+            const unknown = isUnknownOutcomeSendError(error) ? { outcomeUnknown: true } : {};
             if (!isRetryableSendError(error) || claimed.attempts >= TAIL_MAX_ATTEMPTS) {
-              ledger.settleStreamTailChunk(OWNER, streamId, "tail", claimed.idx, claimed.attempts, { status: "failed", errorCode });
+              ledger.settleStreamTailChunk(OWNER, streamId, "tail", claimed.idx, claimed.attempts, { status: "failed", errorCode, ...unknown });
               this.#trace({ kind: "channel.answer_messages_failed", title: "长答案后续消息放弃投递", detail: { stream_id: streamId, from_index: claimed.idx, error_code: errorCode }, level: "error" });
               this.#tailSettled.add(streamId);
             } else {
               const delay = TAIL_BACKOFF_MS[Math.min(claimed.attempts, TAIL_BACKOFF_MS.length) - 1]!;
-              ledger.settleStreamTailChunk(OWNER, streamId, "tail", claimed.idx, claimed.attempts, { status: "retry", errorCode, nextAttemptAt: now + delay });
+              ledger.settleStreamTailChunk(OWNER, streamId, "tail", claimed.idx, claimed.attempts, { status: "retry", errorCode, nextAttemptAt: now + delay, ...unknown });
             }
           } catch { /* a missed settle leaves the chunk 'sending'; the next start releases and resends it */ }
           return;
@@ -777,7 +786,7 @@ export class StreamDeliveryPump {
             ledger.settleStreamTailChunk(OWNER, streamId, "fallback", claimed.idx, claimed.attempts, { status: "sent", ...(typeof receipt === "object" && receipt !== null ? { receipt: receipt.providerMessageId } : {}) });
           } catch (error) {
             // The fallback's own retry owns the schedule; hand the chunk back at once.
-            try { ledger.settleStreamTailChunk(OWNER, streamId, "fallback", claimed.idx, claimed.attempts, { status: "retry", errorCode: channelDeliveryCode(error) ?? "send_rejected", nextAttemptAt: 0 }); } catch { /* released on the next start */ }
+            try { ledger.settleStreamTailChunk(OWNER, streamId, "fallback", claimed.idx, claimed.attempts, { status: "retry", errorCode: channelDeliveryCode(error) ?? "send_rejected", nextAttemptAt: 0, ...(isUnknownOutcomeSendError(error) ? { outcomeUnknown: true } : {}) }); } catch { /* released on the next start */ }
             throw error;
           }
         }
@@ -807,6 +816,7 @@ export class StreamDeliveryPump {
         detail: { stream_id: streamId, error_code: channelDeliveryCode(error) ?? "unknown" },
         level: "error",
       });
+      if (isUnknownOutcomeSendError(error)) this.#fallbackUnknown.add(streamId);
       return null;
     }
   }

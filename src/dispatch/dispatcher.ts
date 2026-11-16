@@ -19,7 +19,7 @@ import { join as joinPath } from "node:path";
 import { toolRouteStep } from "../mcp/mount-server.ts";
 import { currentSharedEntries, prepareSharedMcpRun, sharedMcpPrincipal, staleSharedServerIds, type SharedMcpDependency, type SharedMcpRun } from "./shared-mcp-run.ts";
 import { mcpMountServerName } from "../executor/mcp-mount.ts";
-import type { ChannelAdapter } from "../channels/contracts.ts";
+import { ChannelSendError, type ChannelAdapter } from "../channels/contracts.ts";
 import { chatRoomPrompt, withChatPluginResources } from "../channels/chat/run-context.ts";
 import {
   effectiveCodingCardTemplateId,
@@ -840,10 +840,13 @@ export class Dispatcher {
       );
       if (!this.#registry.completeOutbound(outbound.outboundId, lease, receipt.providerMessageId)) warnStale("complete");
     } catch (error) {
+      // No definite answer (the channel layer's `outcomeUnknown`): the reply may be there already. It is still sent again, but
+      // the row counts it like a lease that expired mid-send, so the delivery port reports `uncertain` until a retry is accepted.
+      const unknown = { outcomeUnknown: error instanceof ChannelSendError && error.outcomeUnknown };
       if (outbound.attemptCount >= this.#maxAttempts) {
-        if (!this.#registry.deadLetterOutbound(outbound.outboundId, lease, errorText(error))) warnStale("dead-letter");
+        if (!this.#registry.deadLetterOutbound(outbound.outboundId, lease, errorText(error), unknown)) warnStale("dead-letter");
       } else if (
-        !this.#registry.retryOutbound(outbound.outboundId, lease, errorText(error), now + retryDelay(outbound.attemptCount))
+        !this.#registry.retryOutbound(outbound.outboundId, lease, errorText(error), now + retryDelay(outbound.attemptCount), unknown)
       ) {
         warnStale("retry");
       }

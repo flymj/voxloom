@@ -9,6 +9,8 @@ import { RunEventLog } from "../src/accounts/personal-tools/run-events/log-store
 import type { VisibilityFacts } from "../src/accounts/personal-tools/run-events/visibility.ts";
 import { StreamDeliveryPump, type StreamSendPort, type StreamTraceStep } from "../src/dispatch/stream-pump.ts";
 import { PrivateTaskSendRejected } from "../src/dispatch/private-task-delivery.ts";
+import { ChannelSendError } from "../src/channels/contracts.ts";
+import { createStreamDeliveryAdapter } from "../src/dispatch/stream-delivery-adapter.ts";
 
 const cleanup: Array<() => void> = [];
 afterEach(() => { for (const fn of cleanup.splice(0).reverse()) fn(); });
@@ -206,5 +208,121 @@ test("a ledger from the previous schema version gains stream_tail and keeps its 
   expect(after.streamRecord(intakeId)).toEqual(stream);
   after.syncStreamTail(intakeId, "tail", ["a", "b"]);
   expect(after.streamTailState(intakeId, "tail")).toMatchObject({ total: 2, open: 2 });
+  after.close();
+});
+
+test("a terminal card send that ends without a definite answer is recorded as uncertain until a later send is acknowledged", async () => {
+  const f = fixture(2_000);
+  let calls = 0;
+  const adapter = createStreamDeliveryAdapter({ ledger: f.ledger, now: () => f.time() });
+  const handle = { adapter: "task_card" as const, ref: f.id, key: f.id };
+  const seen: Array<{ uncertain: boolean | undefined; state: string | undefined }> = [];
+  f.state.cardHook = final => {
+    if (!final) return;
+    calls += 1;
+    if (calls === 1) throw new ChannelSendError("transient", "timed out after dispatch", undefined, { outcomeUnknown: true });
+    seen.push({ uncertain: f.ledger.streamRecord(f.id)!.sendUncertain, state: adapter.receipt(handle)?.state });
+  };
+  f.pump(); await finish(f);
+  for (let i = 0; i < 3; i += 1) await f.tick(2000);
+  // The send is still repeated (nothing about what is sent or when changed), and the doubt was on record while it was open.
+  expect(calls).toBeGreaterThanOrEqual(2);
+  expect(seen[0]).toEqual({ uncertain: true, state: "uncertain" });
+  expect(f.ledger.streamRecord(f.id)).toMatchObject({ sendUncertain: false, unknownSends: 1, ackedVersion: 2 });
+  expect(adapter.receipt(handle)).toMatchObject({ state: "accepted", resentAfterUnknown: true });
+});
+
+test("a card send that is definitely rejected or fails with a clear transient error is not recorded as unknown", async () => {
+  const f = fixture(2_000);
+  let calls = 0;
+  f.state.cardHook = final => { if (final && ++calls === 1) throw new ChannelSendError("transient", "503 from the gateway, refused before processing", undefined, { httpStatus: 429 }); };
+  f.pump(); await finish(f);
+  for (let i = 0; i < 3; i += 1) await f.tick(2000);
+  expect(f.ledger.streamRecord(f.id)).toMatchObject({ sendUncertain: false, unknownSends: 0, ackedVersion: 2 });
+});
+
+test("a tail chunk whose send has no definite answer is marked, reported uncertain while open, and accepted with the duplicate flag once sent", async () => {
+  const f = fixture();
+  let failed = false;
+  const adapter = createStreamDeliveryAdapter({ ledger: f.ledger, now: () => f.time() });
+  const handle = { adapter: "task_card" as const, ref: f.id, key: f.id };
+  let during: string | undefined;
+  f.state.plainHook = call => {
+    if (call === 1 && !failed) { failed = true; throw new ChannelSendError("transient", "reset after the request was written", undefined, { outcomeUnknown: true }); }
+    if (call === 2 && during === undefined) during = adapter.receipt(handle)?.state;
+  };
+  f.pump(); await finish(f);
+  const marked = (): number => { const raw = new Database(join(f.root, "control", "channel-tasks.sqlite")); try { return raw.query<{ n: number }, []>("SELECT COALESCE(SUM(resent_after_unknown),0) AS n FROM stream_tail WHERE kind='tail'").get()!.n; } finally { raw.close(); } };
+  expect(marked()).toBe(1);
+  expect(f.ledger.streamTailState(f.id, "tail")).toMatchObject({ resent: 1 });
+  for (let i = 0; i < 4; i += 1) await f.tick(130_000);
+  expect(during).toBe("uncertain"); // while the marked chunk was being sent again
+  expect(f.tailRows().every(r => r.state === "sent")).toBe(true);
+  expect(adapter.receipt(handle)).toMatchObject({ state: "accepted", resentAfterUnknown: true });
+});
+
+test("a chunk left sending by a crash is marked on release and reads uncertain until it is sent", () => {
+  const f = fixture();
+  f.publish(1, f.answer, true);
+  const claim = f.ledger.claimStreamSend("pump", f.id)!;
+  f.ledger.settleStreamSend("pump", f.id, claim.version, { status: "created", tail: ["a", "b"] });
+  const adapter = createStreamDeliveryAdapter({ ledger: f.ledger, now: () => f.time() });
+  const handle = { adapter: "task_card" as const, ref: f.id, key: f.id };
+  const chunk = f.ledger.claimStreamTailChunk("pump", f.id, "tail", 0);
+  if (chunk.status !== "chunk") throw new Error("expected a chunk");
+  expect(adapter.receipt(handle)).toMatchObject({ state: "queued", reason: "tail_open" }); // in flight, nothing lost yet
+  f.ledger.releaseStreamClaims("pump");
+  expect(adapter.receipt(handle)).toMatchObject({ state: "uncertain", reason: "tail_send_unknown", resentAfterUnknown: true });
+  const again = f.ledger.claimStreamTailChunk("pump", f.id, "tail", 0);
+  if (again.status !== "chunk") throw new Error("expected a chunk");
+  f.ledger.settleStreamTailChunk("pump", f.id, "tail", again.idx, again.attempts, { status: "sent" });
+  expect(adapter.receipt(handle)).toMatchObject({ state: "queued", reason: "tail_open" }); // the marked chunk is accepted; the unmarked one remains
+  const last = f.ledger.claimStreamTailChunk("pump", f.id, "tail", 0);
+  if (last.status !== "chunk") throw new Error("expected a chunk");
+  f.ledger.settleStreamTailChunk("pump", f.id, "tail", last.idx, last.attempts, { status: "sent" });
+  expect(adapter.receipt(handle)).toMatchObject({ state: "accepted", resentAfterUnknown: true });
+});
+
+test("a fallback plain-message chunk whose send has no definite answer is marked and reads uncertain while the fallback is pending", async () => {
+  const f = fixture(2_000);
+  const adapter = createStreamDeliveryAdapter({ ledger: f.ledger, now: () => f.time() });
+  const handle = { adapter: "task_card" as const, ref: f.id, key: f.id };
+  f.state.cardHook = final => { if (final) throw new PrivateTaskSendRejected("card rejected", "robot_content_rejected"); };
+  let reading: string | undefined;
+  f.state.plainHook = call => { if (call === 0) throw new ChannelSendError("transient", "timed out", undefined, { outcomeUnknown: true }); reading ??= adapter.receipt(handle)?.state; };
+  f.pump(); await finish(f);
+  for (let i = 0; i < 3; i += 1) await f.tick(2000);
+  expect(reading).toBe("uncertain");
+  expect(f.ledger.streamTailState(f.id, "fallback")).toMatchObject({ resent: 1 });
+  expect(f.ledger.streamRecord(f.id)).toMatchObject({ fallbackState: "sent" });
+  expect(adapter.receipt(handle)).toMatchObject({ state: "accepted", resentAfterUnknown: true });
+});
+
+test("a ledger at the previous schema version gains the unknown-outcome columns, keeping its stream and tail rows", () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-unknown-migrate-")));
+  cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+  const user = randomUUID();
+  const before = ChannelTaskLedger.open(root);
+  const { intakeId } = before.submitIntake({ provider: "dingtalk", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn", installationId: "inst", conversationId: "cv", conversationKind: "group", messageId: "m", sender: { clientId: "app", corpId: "corp", subjectKind: "staff", subjectId: "staff", displayName: "T" }, agentOwnerId: user, agentId: "agent", agentRevision: 1, text: "x" });
+  before.ensureStreamRecord({ streamId: intakeId, intakeId, targetKind: "conversation", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn", conversationId: "cv", conversationKind: "group", recipient: null, mode: "streaming" });
+  before.publishStreamVersion(intakeId, 1, "d");
+  before.markStreamTerminal(intakeId, 1);
+  const claim = before.claimStreamSend("pump", intakeId)!;
+  before.settleStreamSend("pump", intakeId, claim.version, { status: "created", receipt: "card", tail: ["t1", "t2"] });
+  const stream = before.streamRecord(intakeId);
+  const tail = before.streamTailState(intakeId, "tail");
+  before.close();
+  const file = join(root, "control", "channel-tasks.sqlite");
+  const old = new Database(file);
+  old.exec("ALTER TABLE stream_record DROP COLUMN send_uncertain; ALTER TABLE stream_record DROP COLUMN unknown_sends; ALTER TABLE stream_tail DROP COLUMN resent_after_unknown; PRAGMA user_version=22;");
+  old.close();
+  const after = ChannelTaskLedger.open(root);
+  const check = new Database(file);
+  expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: CHANNEL_LEDGER_SCHEMA_VERSION });
+  expect(CHANNEL_LEDGER_SCHEMA_VERSION).toBeGreaterThanOrEqual(23);
+  expect(check.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  check.close();
+  expect(after.streamRecord(intakeId)).toEqual({ ...stream!, sendUncertain: false, unknownSends: 0 });
+  expect(after.streamTailState(intakeId, "tail")).toMatchObject({ ...tail!, resent: 0 });
   after.close();
 });

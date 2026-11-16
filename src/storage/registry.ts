@@ -8815,8 +8815,9 @@ export class Registry {
    * Writes by the holder of a claim are fenced by (lease_owner, attempt_count), as for the inbox. They return false
    * and change nothing when the lease was lost (expired and re-claimed); callers must not treat that as an error.
    */
-  retryOutbound(outboundId: string, lease: RowLease, error: string, availableAt: number): boolean {
-    return this.#fencedOutboundWrite(outboundId, lease, "status='retry',last_error=?,available_at=?", [error.slice(0, 2_000), availableAt]);
+  retryOutbound(outboundId: string, lease: RowLease, error: string, availableAt: number, options: { outcomeUnknown?: boolean } = {}): boolean {
+    // An unanswered send may have reached the channel: counted like a lease that expired mid-send (`resent_after_unknown`).
+    return this.#fencedOutboundWrite(outboundId, lease, `status='retry',last_error=?,available_at=?${options.outcomeUnknown === true ? ",resent_after_unknown=resent_after_unknown+1" : ""}`, [error.slice(0, 2_000), availableAt]);
   }
 
   /** Puts a claimed row back without counting the attempt (the channel was not tried). Fenced like the other writes. */
@@ -8828,8 +8829,8 @@ export class Registry {
     return this.#fencedOutboundWrite(outboundId, lease, "status='completed',provider_receipt=?,last_error=''", [providerReceipt.slice(0, 1_000)]);
   }
 
-  deadLetterOutbound(outboundId: string, lease: RowLease, error: string): boolean {
-    return this.#fencedOutboundWrite(outboundId, lease, "status='dead',last_error=?", [error.slice(0, 2_000)]);
+  deadLetterOutbound(outboundId: string, lease: RowLease, error: string, options: { outcomeUnknown?: boolean } = {}): boolean {
+    return this.#fencedOutboundWrite(outboundId, lease, `status='dead',last_error=?${options.outcomeUnknown === true ? ",resent_after_unknown=resent_after_unknown+1" : ""}`, [error.slice(0, 2_000)]);
   }
 
   /**

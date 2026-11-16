@@ -4,6 +4,7 @@ import type { FinalizedPresentation } from "../contracts.ts";
 import { InboundMediaError } from "../../media/inbound-media-error.ts";
 import {
   createDingTalkFetch,
+  DingTalkNotSentError,
   type DingTalkFetch,
 } from "./ipv4-transport.ts";
 import {
@@ -167,11 +168,28 @@ const SAMPLE_FILE_TYPES = new Set([
 ]);
 
 /** The raw provider outcome of a failed call: HTTP status and DingTalk's own error code (a short token, never provider text). */
-export interface DingTalkFailureInfo { httpStatus?: number | undefined; providerCode?: string | undefined }
+export interface DingTalkFailureInfo { httpStatus?: number | undefined; providerCode?: string | undefined; outcomeUnknown?: boolean | undefined }
+
+/**
+ * Marks an error of a send as "may have reached DingTalk, outcome not known": the request was handed to the network and no
+ * definite answer came back (a transport failure or timeout after dispatch, an unreadable 200, a 5xx). A call that was aborted
+ * before dispatch (`DingTalkNotSentError`) provably sent nothing and is never marked. Returns the same error.
+ */
+export function markOutcomeUnknown<E>(error: E): E {
+  if (typeof error === "object" && error !== null && !(error instanceof DingTalkNotSentError)) {
+    try { (error as { outcomeUnknown?: boolean }).outcomeUnknown = true; } catch { /* a frozen error stays unmarked */ }
+  }
+  return error;
+}
+/** Whether an error carries the unknown-outcome mark (set here, or copied onto a `ChannelSendError`). */
+export function isOutcomeUnknown(error: unknown): boolean {
+  return typeof error === "object" && error !== null && (error as { outcomeUnknown?: unknown }).outcomeUnknown === true;
+}
 
 export class DingTalkDeliveryError extends Error {
   readonly httpStatus: number | undefined;
   readonly providerCode: string | undefined;
+  outcomeUnknown: boolean;
   constructor(
     readonly classification: "transient" | "permanent",
     message: string,
@@ -181,6 +199,7 @@ export class DingTalkDeliveryError extends Error {
     this.name = "DingTalkDeliveryError";
     this.httpStatus = info.httpStatus;
     this.providerCode = info.providerCode;
+    this.outcomeUnknown = info.outcomeUnknown === true;
   }
 }
 
@@ -190,7 +209,8 @@ const PROVIDER_CODE = /^[A-Za-z0-9_.:-]{1,80}$/u;
 export function failureInfo(response: { status: number; payload: Record<string, unknown> }): DingTalkFailureInfo {
   const raw = response.payload.code;
   const code = typeof raw === "string" || typeof raw === "number" ? String(raw).trim() : "";
-  return { httpStatus: response.status, ...(PROVIDER_CODE.test(code) ? { providerCode: code } : {}) };
+  // A 5xx on a non-idempotent call (a gateway timeout, a crash behind the proxy) does not say whether the message was accepted.
+  return { httpStatus: response.status, ...(PROVIDER_CODE.test(code) ? { providerCode: code } : {}), ...(response.status >= 500 ? { outcomeUnknown: true } : {}) };
 }
 /** A card the bot may not send one-to-one is permanent; every other card failure may be retried. */
 function cardClassification(response: { status: number; payload: Record<string, unknown> }): "transient" | "permanent" {
@@ -284,22 +304,27 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
     body: Record<string, unknown>,
     options: { allowNonJsonError?: boolean } = {},
   ): Promise<{ status: number; payload: Record<string, unknown> }> {
-    const response = await this.#transport(`${OPENAPI_BASE}${path}`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-acs-dingtalk-access-token": accessToken,
-      },
-      body: JSON.stringify(body),
-    });
-    const text = await response.text();
+    let response: Awaited<ReturnType<DingTalkFetch>>;
+    let text: string;
+    try {
+      response = await this.#transport(`${OPENAPI_BASE}${path}`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-acs-dingtalk-access-token": accessToken,
+        },
+        body: JSON.stringify(body),
+      });
+      text = await response.text();
+    } catch (error) { throw markOutcomeUnknown(error); }
     let payload: unknown = {};
     if (text.trim() !== "") {
       try {
         payload = JSON.parse(text);
       } catch {
         if (!options.allowNonJsonError || response.status === 200) {
-          throw new Error("DingTalk returned a non-JSON response");
+          const unreadable = new Error("DingTalk returned a non-JSON response");
+          throw response.status === 200 || response.status >= 500 ? markOutcomeUnknown(unreadable) : unreadable;
         }
       }
     }
@@ -311,21 +336,26 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
     accessToken: string,
     body: Record<string, unknown>,
   ): Promise<{ status: number; payload: Record<string, unknown> }> {
-    const response = await this.#transport(`${OPENAPI_BASE}${path}`, {
-      method: "PUT",
-      headers: {
-        "content-type": "application/json",
-        "x-acs-dingtalk-access-token": accessToken,
-      },
-      body: JSON.stringify(body),
-    });
-    const text = await response.text();
+    let response: Awaited<ReturnType<DingTalkFetch>>;
+    let text: string;
+    try {
+      response = await this.#transport(`${OPENAPI_BASE}${path}`, {
+        method: "PUT",
+        headers: {
+          "content-type": "application/json",
+          "x-acs-dingtalk-access-token": accessToken,
+        },
+        body: JSON.stringify(body),
+      });
+      text = await response.text();
+    } catch (error) { throw markOutcomeUnknown(error); }
     let payload: unknown = {};
     if (text.trim() !== "") {
       try {
         payload = JSON.parse(text);
       } catch {
-        throw new Error("DingTalk returned a non-JSON response");
+        const unreadable = new Error("DingTalk returned a non-JSON response");
+        throw response.status === 200 || response.status >= 500 ? markOutcomeUnknown(unreadable) : unreadable;
       }
     }
     return { status: response.status, payload: isRecord(payload) ? payload : {} };
@@ -345,7 +375,9 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
     );
     const receipt = String(response.payload.processQueryKey ?? "").trim();
     if (response.status !== 200 || receipt === "") {
-      throw new Error(describeFailure("DingTalk proactive group send", response));
+      // Same classification as a plain Error before (transient), now carrying the status and the unknown-outcome mark.
+      throw new DingTalkDeliveryError("transient", describeFailure("DingTalk proactive group send", response),
+        { ...failureInfo(response), ...(response.status === 200 ? { outcomeUnknown: true } : {}) });
     }
     return receipt;
   }
@@ -386,7 +418,7 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
           ? "transient"
           : "permanent",
         describeFailure("DingTalk proactive file send", response),
-        failureInfo(response),
+        { ...failureInfo(response), ...(response.status === 200 ? { outcomeUnknown: true } : {}) },
       );
     }
     return receipt;
@@ -424,7 +456,8 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
       throw new DingTalkDeliveryError(
         response.payload.code === DINGTALK_OTO_NOT_ALLOWED ? "permanent" : "transient",
         describeFailure("DingTalk proactive direct send", response),
-        failureInfo(response),
+        // A 200 with no receipt and no flow-control list does not say whether the message was queued.
+        { ...failureInfo(response), ...(response.status === 200 && receipt === "" && stringList(response.payload.flowControlledStaffIdList).length === 0 ? { outcomeUnknown: true } : {}) },
       );
     }
     return receipt;

@@ -13,9 +13,10 @@ import {
 import {
   DingTalkOpenApi,
   DingTalkDeliveryError,
+  markOutcomeUnknown,
   type DingTalkOpenApiPort,
 } from "../src/channels/dingtalk/openapi.ts";
-import type { DingTalkFetch } from "../src/channels/dingtalk/ipv4-transport.ts";
+import { DingTalkNotSentError, type DingTalkFetch } from "../src/channels/dingtalk/ipv4-transport.ts";
 import { fetchDingTalkMessageFile } from "../src/channels/dingtalk/media.ts";
 import { sanitizeMediaFilename } from "../src/channels/dingtalk/media-upload.ts";
 import { ChannelSendError } from "../src/channels/contracts.ts";
@@ -843,6 +844,52 @@ test("a finalized card rejected with the OTO code is permanent and exposes statu
   expect(oto).toMatchObject({ classification: "permanent", httpStatus: 400, providerCode: "chatbotId.notAllow.sendOTO" });
   const busy = await new DingTalkOpenApi(async () => respond(503, { code: "ServiceUnavailable" })).sendFinalizedCard(input).catch(e => e);
   expect(busy).toMatchObject({ classification: "transient", httpStatus: 503, providerCode: "ServiceUnavailable" });
+});
+
+test("a DingTalk send marks its failure as an unknown outcome only when the request left the process without a definite answer", async () => {
+  const respond = (status: number, payload: unknown) => new Response(JSON.stringify(payload), { status });
+  const card = { accessToken: "t", robotCode: "r", conversationId: "c", conversationKind: "direct" as const, senderId: "s", responseId: "x", templateId: "tpl", contentKey: "content", presentation: { kind: "text" as const, format: "text" as const, text: "hi" } };
+  const send = { accessToken: "t", robotCode: "r", conversationId: "c", senderId: "s", message: { format: "text" as const, text: "hi" } };
+  // Unknown: a transport failure or timeout after dispatch, a 5xx, a 200 that cannot be read or carries no receipt.
+  const reset = await new DingTalkOpenApi(async () => { throw new Error("ECONNRESET"); }).sendGroup(send).catch(e => e);
+  expect(reset).toMatchObject({ outcomeUnknown: true });
+  const timeout = await new DingTalkOpenApi(async () => { throw new DOMException("The operation timed out", "TimeoutError"); }).sendDirect(send).catch(e => e);
+  expect(timeout).toMatchObject({ outcomeUnknown: true });
+  const gateway = await new DingTalkOpenApi(async () => respond(504, { code: "GatewayTimeout" })).sendFinalizedCard(card).catch(e => e);
+  expect(gateway).toMatchObject({ classification: "transient", httpStatus: 504, outcomeUnknown: true });
+  const group5xx = await new DingTalkOpenApi(async () => respond(502, {})).sendGroup(send).catch(e => e);
+  expect(group5xx).toMatchObject({ httpStatus: 502, outcomeUnknown: true });
+  const noReceipt = await new DingTalkOpenApi(async () => respond(200, {})).sendDirect(send).catch(e => e);
+  expect(noReceipt).toMatchObject({ outcomeUnknown: true });
+  const unreadable = await new DingTalkOpenApi(async () => new Response("<html>", { status: 200 })).sendGroup(send).catch(e => e);
+  expect(unreadable).toMatchObject({ outcomeUnknown: true });
+  // Definite: provably not sent, rate limited, rejected, or a permanent recipient failure.
+  const notSent = await new DingTalkOpenApi(async () => { throw new DingTalkNotSentError("aborted while resolving"); }).sendGroup(send).catch(e => e);
+  expect(notSent.outcomeUnknown).toBeUndefined();
+  const limited = await new DingTalkOpenApi(async () => respond(429, { code: "Throttling" })).sendFinalizedCard(card).catch(e => e);
+  expect(limited).toMatchObject({ httpStatus: 429, outcomeUnknown: false });
+  const oto = await new DingTalkOpenApi(async () => respond(400, { code: "chatbotId.notAllow.sendOTO" })).sendFinalizedCard(card).catch(e => e);
+  expect(oto).toMatchObject({ classification: "permanent", outcomeUnknown: false });
+  const refused = await new DingTalkOpenApi(async () => respond(200, { processQueryKey: "q", invalidStaffIdList: ["s"] })).sendDirect(send).catch(e => e);
+  expect(refused).toMatchObject({ classification: "permanent", outcomeUnknown: false });
+});
+
+test("the adapter carries the unknown-outcome mark onto the ChannelSendError and never onto a permanent one", async () => {
+  const run = async (error: unknown) => {
+    const adapter = new DingTalkAdapter({
+      credentials: { getDingTalkSecret: () => ({ value: "client-secret", generation: 1 }) },
+      acceptInbound: async () => ({ inboxId: "inbox", duplicate: false }),
+      openApi: fakeOpenApi({ sendFinalizedCard: async () => { throw error; } }),
+      clientFactory: () => new FakeStreamClient(),
+      accessTokenFetcher: defaultTokenFetcher,
+    });
+    await adapter.connect(connection);
+    return adapter.send({ connectionId: "c1", conversationId: "cid-direct-1", conversationKind: "direct", senderId: "staff-1", inboundTransportEventId: "msg-direct-1" }, { format: "text", text: "完成" }).catch(e => e);
+  };
+  expect(await run(markOutcomeUnknown(new Error("socket hang up")))).toMatchObject({ classification: "transient", outcomeUnknown: true });
+  expect(await run(new DingTalkDeliveryError("transient", "503", { httpStatus: 503, outcomeUnknown: true }))).toMatchObject({ outcomeUnknown: true, httpStatus: 503 });
+  expect(await run(new Error("plain failure"))).toMatchObject({ classification: "transient", outcomeUnknown: false });
+  expect(await run(new DingTalkDeliveryError("permanent", "no", { outcomeUnknown: true }))).toMatchObject({ classification: "permanent", outcomeUnknown: false });
 });
 
 test("fails closed when DingTalk returns no card delivery result", async () => {

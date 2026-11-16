@@ -268,8 +268,8 @@ result is lost), **failed** (given up, nothing known to have reached the channel
 | Adapter | Mechanism projected | queued | uncertain | accepted | suppressed | failed |
 |---|---|---|---|---|---|---|
 | `channel` | ledger outbox row | queued, sending (fresh) | sending past the stale threshold; queued with `resent_after_unknown`; failed with `resent_after_unknown` | sent | (port keeps it) | failed |
-| `group_reply` | registry `outbound` | pending, retry, processing (lease valid) | processing with an expired lease or `resent_after_unknown`; dead with `resent_after_unknown` | completed | (port keeps it) | dead |
-| `task_card` | `stream_record` + `stream_tail` | no terminal yet, terminal unacked, fallback required, tail open | none exists (see below) | terminal acked and created, tail done, fallback sent | not distinguishable (see below) | card not created, a failed tail chunk |
+| `group_reply` | registry `outbound` | pending, retry (never marked), processing (lease valid) | processing with an expired lease or `resent_after_unknown`; retry or dead with `resent_after_unknown` (a lost lease, or a send with no definite answer) | completed | (port keeps it) | dead |
+| `task_card` | `stream_record` + `stream_tail` | no terminal yet, terminal unacked, fallback required, tail open | a terminal-version card send with no definite answer (`send_uncertain`, until a later send of that version is acknowledged), also while its fallback is pending or after the host gave up on the card; a tail or fallback chunk handed back after a crash or an unanswered send (`stream_tail.resent_after_unknown`) while open or failed | terminal acked and created, tail done, fallback sent (`resentAfterUnknown` when `unknown_sends` or a chunk marker is set) | not distinguishable (see below) | card not created, a failed tail chunk (neither marked unknown) |
 | `schedule` | occurrence `delivery_outcome` | pending, deferred, send key set | `fallback:*send_uncertain*` | delivered | silent, suppressed, `merged:N` | other `fallback:*` |
 | `twin` | `twin_drafts` + result facts | pending, awaiting_approval, sending | unknown | accepted, sent | rejected, cancelled, expired, `observed_without_reply` | failed, failed fact |
 | `agent_api` | the task view | (no outcome yet: none) | none exists | any final or waiting status | outcomeKind `silent` | none exists |
@@ -287,10 +287,19 @@ coordinator, the A2A reply, and the Agent API reply and approval. Each keeps its
 window, the coordinator's five tries on `UNAVAILABLE`, the API's 503, A2A's "not accepting" status).
 
 Still adapter-specific, by design: the retry and backoff rules of each mechanism; who sends (the pump, the dispatcher, `TwinDelivery`, the
-client polling the view); `ack` and provider receipts the outbox does not store; and three gaps stated rather than papered over. The task
-card has no `uncertain` (a card update is versioned and idempotent, a lost tail chunk is resent labelled with no stored marker); the
-outbox marks only a crash-lost send, so a send that timed out is retried as an ordinary `queued` without `resent_after_unknown`; the
-Agent API view has no send to lose, so `result.text` being process memory (lost on restart) is not a delivery state. Within one intake the
+client polling the view); `ack` and provider receipts the outbox does not store; and one gap stated rather than papered over. The Agent API view has no send to
+lose, so `result.text` being process memory (lost on restart) is not a delivery state.
+
+Unknown outcomes (slice C follow-up, ledger schema v23). A send "has no definite answer" when the request left the process and nothing
+conclusive came back: DingTalk's OpenAPI client marks such an error (`outcomeUnknown`, copied onto `ChannelSendError`) for a transport
+failure or timeout after dispatch, a 5xx, a 200 that cannot be read, and a message send answered 200 without a receipt. A call aborted before
+dispatch (`DingTalkNotSentError`), a 429, a 4xx rejection and a permanent failure are definite and never marked. Policy unchanged: the send
+is repeated (a lost answer is worse than a duplicate), but the fact is durable. Outbox: the row's `resent_after_unknown` is incremented by
+the `retry` or final `failed` settle exactly as a stale release does, and the attempt record says `outcome_unknown` (the next attempt's detail
+carries `resent_after_unknown_N`). Registry `outbound`: `retryOutbound` and `deadLetterOutbound` take the same flag. Task card: a
+terminal-version send with no definite answer (including the pump's own send timeout) sets `stream_record.send_uncertain` and bumps
+`unknown_sends`; a later acknowledged send of that version clears the flag; a tail or fallback chunk handed back after a crash or an unanswered
+send raises `stream_tail.resent_after_unknown`, which survives the fallback's re-sync. Within one intake the
 outbox keeps order, so a deferred row holds back later rows of that intake.
 
 ### Later

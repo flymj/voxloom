@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ChannelTaskLedger, PLATFORM_OWNER_ACCOUNT_ID, type ClaimedDelivery, type IntakeView, type SubmitIntakeInput } from "../src/accounts/personal-tools/channel-ledger.ts";
 import { CONSOLE_UNREACHABLE_TEXT, createChannelDeliverySend, PrivateTaskDeliveryPump, privateTaskSendTarget } from "../src/dispatch/private-task-delivery.ts";
+import { createChannelDeliveryAdapter } from "../src/dispatch/private-task-delivery-adapter.ts";
 import { ChannelSendError, type MessageTarget, type FinalizedSend } from "../src/channels/contracts.ts";
 
 const roots: string[] = [];
@@ -169,6 +170,45 @@ describe("PrivateTaskDeliveryPump", () => {
     expect(f.sent).toEqual([{ text: "body-s", key: "s" }]);
     expect(f.ledger.listDeliveries({ intakeId: id })[0]).toMatchObject({ state: "sent", attempts: 2, resentAfterUnknown: 1 });
     expect(f.ledger.listDeliveryAttempts({ intakeId: id }).map((a) => a.detail)).toEqual(["sent:resent_after_unknown_1"]);
+  });
+
+  test("a send with no definite answer is retried, counted like a crash-lost send, recorded in the attempts, and reads uncertain until a retry is accepted", async () => {
+    const f = setup();
+    const id = f.submit();
+    const deliveryId = f.enqueue(id, "u");
+    const adapter = createChannelDeliveryAdapter({ ledger: f.ledger, now: () => f.clock.t });
+    const handle = { adapter: "channel" as const, ref: id, key: deliveryId };
+    let calls = 0;
+    f.setBehavior(() => { if (++calls === 1) throw new ChannelSendError("transient", "reset after write", undefined, { outcomeUnknown: true }); });
+    const p = f.pump();
+    await p.tick();
+    expect(f.ledger.listDeliveries({ intakeId: id })[0]).toMatchObject({ state: "queued", resentAfterUnknown: 1, errorCode: "send_failed" });
+    expect(adapter.receipt(handle)).toMatchObject({ state: "uncertain", resentAfterUnknown: true });
+    f.clock.t += 60_000;
+    await p.tick();
+    expect(f.ledger.listDeliveryAttempts({ deliveryId }).map(a => a.detail)).toEqual(["transient:ChannelSendError:outcome_unknown", "sent:resent_after_unknown_1"]);
+    expect(adapter.receipt(handle)).toMatchObject({ state: "accepted", resentAfterUnknown: true });
+  });
+
+  test("a clear transient failure and a permanent one are not counted as unknown; a give-up after unknown is uncertain", async () => {
+    const f = setup();
+    const id = f.submit();
+    const clear = f.enqueue(id, "clear");
+    f.setBehavior(() => { throw new ChannelSendError("transient", "429", undefined, { httpStatus: 429 }); });
+    await f.pump({ maxAttempts: 1 }).tick();
+    expect(f.ledger.getDelivery(clear)).toMatchObject({ state: "failed", resentAfterUnknown: 0 });
+    const other = f.submit();
+    const perm = f.enqueue(other, "perm");
+    f.setBehavior(() => { throw new ChannelSendError("permanent", "gone", undefined, { outcomeUnknown: true }); });
+    await f.pump().tick();
+    expect(f.ledger.getDelivery(perm)).toMatchObject({ state: "failed", resentAfterUnknown: 0 });
+    const third = f.submit();
+    const giveUp = f.enqueue(third, "giveup");
+    f.setBehavior(() => { throw new ChannelSendError("transient", "timeout", undefined, { outcomeUnknown: true }); });
+    await f.pump({ maxAttempts: 1 }).tick();
+    const adapter = createChannelDeliveryAdapter({ ledger: f.ledger, now: () => f.clock.t });
+    expect(f.ledger.getDelivery(giveUp)).toMatchObject({ state: "failed", resentAfterUnknown: 1 });
+    expect(adapter.receipt({ adapter: "channel", ref: third, key: giveUp })).toMatchObject({ state: "uncertain" });
   });
 
   test("only deliveries of its own host account are taken", async () => {
