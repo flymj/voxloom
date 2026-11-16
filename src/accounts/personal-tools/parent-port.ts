@@ -16,7 +16,7 @@ export const PERSONAL_PORT_CODES = Object.freeze([
   "personal_operation_conflict", "personal_operation_unknown", "personal_operation_released", "personal_action_invalid",
   "personal_authority_changed", "personal_authority_unavailable", "personal_authorization_aborted",
   "personal_deadline_exceeded", "personal_run_ended", "personal_operation_already_executed", "personal_release_refused",
-  "personal_driver_failed",
+  "personal_driver_failed", "personal_account_identity_changed",
 ] as const);
 type Code = typeof PERSONAL_PORT_CODES[number];
 
@@ -243,7 +243,16 @@ export function createPersonalParentPort(options: PersonalParentPortOptions): {
     if (ctx.deadlineAt !== null && clock() >= ctx.deadlineAt) return deny("personal_deadline_exceeded");
     if (records.get(ref) !== record) return deny("personal_run_ended");
     if (isRevoked(record)) return deny("personal_request_revoked");
-    try {store.assertRunActionGrant(record.userId,record.requestId,action.actionId as PersonalActionId);}catch{return deny("personal_authority_changed");}
+    try {store.assertRunActionGrant(record.userId,record.requestId,action.actionId as PersonalActionId);}
+    catch {
+      // A refusal that is only "the pinned account is disconnected or reconnected" is a wait: the resume re-pins the same principal and
+      // `pre` runs again. A reconnect as another principal, or any other change of authority, stays a deny.
+      let state: "wait" | "identity_changed" | "denied" = "denied";
+      try { state = store.accountParkState(record.userId, record.requestId, action.actionId as PersonalActionId); } catch { state = "denied"; }
+      if (state === "identity_changed") return deny("personal_account_identity_changed");
+      if (state !== "wait") return deny("personal_authority_changed");
+      return { status: "wait", reason: "account", waitRef: waitRefOf("account", record, ctx.callId, catalogAction(action.actionId as PersonalActionId).provider) };
+    }
     if (!accountReady(record, action.actionId as PersonalActionId)) {
       return { status: "wait", reason: "account", waitRef: waitRefOf("account", record, ctx.callId, catalogAction(action.actionId as PersonalActionId).provider) };
     }

@@ -2758,6 +2758,54 @@ export class PersonalControlStore {
     return this.#decision(userId, undefined, () => this.#updatePin(userId, requestId, expectedRequestRevision, p, generation, true));
   }
 
+  /**
+   * Step 3, park path of `pre` only. Called after `assertRunActionGrant` refused: is the refusal exactly "the pinned account is not the
+   * connected one right now", so that waiting for the owner can end well? `wait` only when everything else still holds (live request,
+   * installation grant, the pin descends from what the snapshot froze, an account row exists) and the account is disconnected or is
+   * the SAME principal under a newer generation. A connected account of another principal is `identity_changed`; anything else is `denied`.
+   * Read-only; it never grants anything (the grant is re-made by `assertRunActionGrant` after `repinParkedAccount`).
+   */
+  accountParkState(userId: string, requestId: string, actionId: PersonalActionId): "wait" | "identity_changed" | "denied" {
+    return this.#decision(userId, undefined, () => {
+      const row = this.#request(userId, requestId), descriptor = this.#descriptor(row, actionId);
+      if (this.#rehearsalRow(row) || isRehearsalSource(JSON.parse(row.source_json) as PersonalRequestSource)) return "denied";
+      if (row.revoked_at !== null) return "denied";
+      let entry: ReturnType<PluginSnapshotStore["assertGrant"]>;
+      try { entry = this.snapshots().assertGrant(row.request_id, descriptor.provider); } catch { return "denied"; }
+      if (entry.accountGeneration === null || this.plugins().version(entry.ref).pkg.definition.auth === null) return "denied";
+      const pin = this.#pin(row.request_id, descriptor.provider);
+      if (pin.generation === null || pin.identity_json === null || pin.generation !== entry.accountGeneration) return "denied";
+      const account = this.#account(userId, descriptor.provider);
+      if (!account) return "denied";
+      if (account.state === "connected") {
+        if (account.generation === pin.generation) return "denied"; // the account is the pinned one: the refusal is something else
+        return account.identity_json !== null && samePrincipal(pin.identity_json, account.identity_json) ? "wait" : "identity_changed";
+      }
+      return "wait";
+    });
+  }
+  /**
+   * Step 3: the owner reconnected the account a parked call waits for. One transaction, one revision CAS: the request's pin AND the run's
+   * plugin-snapshot binding move from the old generation to the current connected one, but only for the same principal (subject and
+   * organization) and a live request whose installation grant still holds. A different principal changes nothing (`identity_changed`).
+   * The re-pin grants nothing by itself: the resumed call still goes through `pre`/`post`, which re-check everything against the new pin.
+   */
+  repinParkedAccount(userId: string, requestId: string, expectedRequestRevision: number, p: PersonalProvider, now: number = Date.now()):
+    { status: "repinned"; request: PersonalAdmittedRequest } | { status: "identity_changed" } | { status: "not_ready" } {
+    return this.#decision(userId, undefined, () => {
+      integer(expectedRequestRevision); provider(p);
+      const row = this.#request(userId, requestId); this.#live(row);
+      if (isRehearsalSource(JSON.parse(row.source_json) as PersonalRequestSource)) fail("CONFLICT");
+      const pin = this.#pin(requestId, p);
+      if (row.revision !== expectedRequestRevision || pin.generation === null || pin.identity_json === null) fail("CONFLICT");
+      const account = this.#account(userId, p);
+      if (!account || account.state !== "connected" || !account.identity_json || account.generation === pin.generation) return { status: "not_ready" };
+      if (!samePrincipal(pin.identity_json, account.identity_json)) return { status: "identity_changed" };
+      this.snapshots().repinAccount(requestId, p, pin.generation, account.generation, now);
+      return { status: "repinned", request: this.#updatePin(userId, requestId, expectedRequestRevision, p, account.generation, true) };
+    });
+  }
+
   registerOperation(userId: string, requestId: string, assignment: PersonalRuntimeAssignment, input: PersonalOperationInput, now?: number): PersonalOperationView {
     return this.#decision(userId, now, (time) => {
       const row = this.#request(userId, requestId); this.#assigned(row, assignment);

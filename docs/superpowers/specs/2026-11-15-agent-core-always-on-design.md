@@ -230,11 +230,32 @@ Slices, in order:
    result and the continuation, which failed every real park with `executor_call_failed`; fixed. A pending approval
    that an account disconnect or re-validation deletes while parked now ends through the deny path at the next sweep
    (`authority_changed`) instead of waiting for the park window.
-5. VoxLoom: the account-wait variant, with its own expiry — plumbing DONE (park kind `account`, expiry, resume after
-   connect), but the wait is deliberately not produced: a run's plugin snapshot is frozen with the account generation at
-   admission and a reconnect makes a new generation, so a parked call could never pass the grant check again. A missing or
-   disconnected account is denied (`personal_authority_changed`) as before and the owner starts a fresh task after
-   connecting. Revisit only together with re-freezing the snapshot on reconnect.
+5. VoxLoom: the account-wait variant, with its own expiry — DONE (slice C1). The earlier decision (2026-11-16, deny a missing or
+   disconnected account and let the owner start a fresh task) is REVERSED. Its condition for revisiting was "re-freezing the snapshot on
+   reconnect"; the snapshot row stays immutable (trigger), so the re-binding is recorded beside it instead.
+   - Rule, "the same account": the request's pin names (provider, subjectId, organizationId, generation); an account row carries
+     `identity_json` (`validateIdentity`: subjectId, displayName, organizationId) and a generation that every connect mints anew.
+     A reconnect is the same account when `subjectId` and `organizationId` equal the pin's (`samePrincipal`, the same comparison
+     `revalidateRequestAccount` already used); the display name is not identity and a new generation is expected. A different principal
+     never inherits the task's authority: the call ends as denied with `personal_account_identity_changed` (model-facing code
+     `account_identity_changed`) and the run goes on. A request admitted with no account pinned (generation null) never waits: nothing
+     says whose account it would be, so it is denied as before.
+   - Park path order in `preWait`: revoked, `assertRunActionGrant`; when that refuses, `accountParkState` decides (read-only): `wait` only
+     if the request is live, the installation grant holds, the pin descends from the frozen snapshot and the pinned account is
+     disconnected or is the same principal under a newer generation; `identity_changed` for a connected other principal; every other
+     refusal stays `deny personal_authority_changed`. The HOLD path (`pre`) is unchanged.
+   - Re-pin on continuation, not on read: `resumeAfterConnect` / owner `resumeTask` on an account park call `repinParkedAccount`, ONE
+     store transaction with the request-revision CAS that (a) checks live request, same principal, connected newer generation, (b) writes
+     the snapshot's re-binding (`personal_snapshot_account_repins`: frozen generation as anchor, effective generation, written only by
+     `PluginSnapshotStore.repinAccount`, CAS from the effective generation, installation grant re-asserted), (c) moves the request pin and
+     its unreleased operations (`#updatePin`, which also clears approvals of that provider). `PluginSnapshotStore.get` overlays the row
+     (honoured only while its anchor equals the frozen generation), so every reader of a run's snapshot sees one effective generation; a run
+     with no row reads byte-identically to before and `assertRunActionGrant` itself is unchanged. Nothing is granted by the re-pin: the
+     Runtime re-runs `pre`/`post` through the port, which re-checks revocation, grant, pin, capability and approval against the new pin.
+   - Expiry, owner cancel and revoke are the park machinery's own (`account_wait_expired`, sweep). The person is told by the existing
+     `waiting_for_account` status, which the connect card (`account_needed`, once per task, `connect:<provider>`) is keyed on; the park
+     path reports the same status and `connectionNeeded` answers for a park record.
+   Boundaries: a reconnect to another principal is denied, not re-asked; the snapshot's frozen JSON is not rewritten.
 
 Rules kept: no automatic re-execution after an unknown outcome; a resume may wait again, so the park record tracks the
 wait revision.
