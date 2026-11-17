@@ -127,3 +127,23 @@ test('systemd host keeps the systemctl path: unparseable output stays not quiesc
   // unparseable output without the documented markers does not select the non-systemd path
   expect(readLinuxManagedEvidenceWith(DB, withSelf({systemctl: () => ({status: 0, stdout: '???', stderr: ''})})).servicesDisabledAndStopped).toBe(false);
 });
+
+test('an unreadable user-unit directory in another account\'s home is skipped and named; in our own home or a system dir it still refuses', () => {
+  takeNoSystemdEvidenceAudit();
+  const foreign = withSelf(); const readdir = foreign.readdir;
+  foreign.readdir = path => { if (path === '/root/.config/systemd/user') throw err('EACCES'); return readdir(path); };
+  foreign.statDir = path => path === '/root' ? {uid: 0, mode: 0o40700} : {uid: 1000, mode: 0o40700};
+  expect(reason(() => readLinuxManagedEvidenceWith(DB, foreign))).toBe('NO_THROW');
+  const audit = takeNoSystemdEvidenceAudit()!;
+  expect(audit).toContain('unit directories checked=10');
+  expect(audit).toContain('skipped unreadable foreign-home user unit dirs=/root/.config/systemd/user');
+
+  const own = withSelf(); const ownReaddir = own.readdir;
+  own.readdir = path => { if (path === '/home/op/.config/systemd/user') throw err('EACCES'); return ownReaddir(path); };
+  expect(reason(() => readLinuxManagedEvidenceWith(DB, own))).toBe('twin_upgrade_not_quiescent:no_systemd_unproven:unit_directory_unreadable:/home/op/.config/systemd/user');
+
+  const sameOwner = withSelf(); const sameReaddir = sameOwner.readdir;
+  sameOwner.readdir = path => { if (path === '/root/.config/systemd/user') throw err('EACCES'); return sameReaddir(path); };
+  sameOwner.statDir = () => ({uid: 1000, mode: 0o40700});
+  expect(reason(() => readLinuxManagedEvidenceWith(DB, sameOwner))).toBe('twin_upgrade_not_quiescent:no_systemd_unproven:unit_directory_unreadable:/root/.config/systemd/user');
+});

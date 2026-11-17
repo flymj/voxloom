@@ -217,15 +217,31 @@ export const NO_SYSTEMD_UNIT_DIRECTORIES = (home: string): string[] => [
 ];
 const refuse = (reason: string): never => { throw new Error(`twin_upgrade_not_quiescent:no_systemd_unproven:${reason}`); };
 const errorCode = (error: unknown): string => (error as NodeJS.ErrnoException)?.code ?? 'EUNKNOWN';
-function listOptional(probe: LinuxProbe, dir: string): string[] | null {
+/**
+ * A user-unit directory inside ANOTHER account's home (e.g. /root/... when running as an unprivileged user) is unreadable by
+ * design. Without systemd there is no user manager to run units from it, so it is skipped and counted, never silently: the audit
+ * line names it. Every other unreadable directory still refuses.
+ */
+function foreignHomeUnitDir(probe: LinuxProbe, dir: string): boolean {
+  if (!/\/\.config\/systemd\/user$/.test(dir)) return false;
+  const home = dir.slice(0, -'/.config/systemd/user'.length);
+  if (home === '' || home === probe.homedir()) return false;
+  try { return probe.statDir(home).uid !== probe.ownUid; } catch { return false; }
+}
+function listOptional(probe: LinuxProbe, dir: string, skipped?: string[]): string[] | null {
   try { return probe.readdir(dir); }
-  catch (error) { if (errorCode(error) === 'ENOENT' || errorCode(error) === 'ENOTDIR') return null; return refuse(`unit_directory_unreadable:${dir}`); }
+  catch (error) {
+    const code = errorCode(error);
+    if (code === 'ENOENT' || code === 'ENOTDIR') return null;
+    if ((code === 'EACCES' || code === 'EPERM') && skipped !== undefined && foreignHomeUnitDir(probe, dir)) { skipped.push(dir); return null; }
+    return refuse(`unit_directory_unreadable:${dir}`);
+  }
 }
 /** Entries named voxloom* (units, drop-in directories, wants/requires links), one level below a .wants/.requires/.d directory. */
-function voxloomUnitFiles(probe: LinuxProbe, dirs: string[]): string[] {
+function voxloomUnitFiles(probe: LinuxProbe, dirs: string[], skipped: string[] = []): string[] {
   const found: string[] = [];
   for (const dir of dirs) {
-    const entries = listOptional(probe, dir);
+    const entries = listOptional(probe, dir, skipped);
     if (!entries) continue;
     for (const name of entries) {
       if (/^voxloom/i.test(name)) found.push(join(dir, name));
@@ -311,12 +327,13 @@ function dataRootOf(databasePath: string): string {
 export function readNoSystemdEvidence(databasePath: string, probe: LinuxProbe): OfflineEvidence {
   const root = dataRootOf(databasePath);
   const dirs = NO_SYSTEMD_UNIT_DIRECTORIES(probe.homedir());
-  const units = voxloomUnitFiles(probe, dirs);
+  const unreadableForeign: string[] = [];
+  const units = voxloomUnitFiles(probe, dirs, unreadableForeign);
   if (units.length) refuse(`unit_files_present:${units.join(',')}`);
   const controlDirectory = dirname(databasePath);
   assertDirectoriesPrivate(probe, root === controlDirectory ? [root] : [root, controlDirectory]);
   const {scanned, skippedForeign} = scanProcesses(probe, root, probe.ownUid);
-  lastNoSystemdAudit = `${new Date().toISOString()} twin-upgrade non-systemd evidence path used: no systemd detected; unit directories checked=${dirs.length} (no voxloom units); processes scanned=${scanned} (cwd, fd, maps vs ${root}); foreign processes skipped=${skippedForeign} (cmdline unrelated), root not provable; data root and control/ owned by uid ${probe.ownUid} and not group/world writable; kernel lease required`;
+  lastNoSystemdAudit = `${new Date().toISOString()} twin-upgrade non-systemd evidence path used: no systemd detected; unit directories checked=${dirs.length - unreadableForeign.length} (no voxloom units)${unreadableForeign.length ? `, skipped unreadable foreign-home user unit dirs=${unreadableForeign.join(',')}` : ''}; processes scanned=${scanned} (cwd, fd, maps vs ${root}); foreign processes skipped=${skippedForeign} (cmdline unrelated), root not provable; data root and control/ owned by uid ${probe.ownUid} and not group/world writable; kernel lease required`;
   return {supported:true, servicesDisabledAndStopped:true, otherDatabaseHolders:[], oldWorkers:[]};
 }
 /** Append the audit line to the data root's evidence log; never replaces the refusal/success outcome. */
