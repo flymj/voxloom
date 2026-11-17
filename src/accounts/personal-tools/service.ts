@@ -5010,7 +5010,7 @@ export class PersonalToolsService implements PersonalHttpService {
       runRef: tracked.parkRunRef, baseCorrelationId: tracked.correlationId, executorDedicated: tracked.target?.dedicated === true, sessionKey: tracked.sessionKey,
       slotGeneration: assignment?.processGeneration ?? 1, question: "", interaction: null, questionRound: tracked.runRound, questionSeq: null, replies: tracked.replies,
       runRound: tracked.runRound, maxWallSeconds: tracked.maxWallSeconds, deadlineCapAt: tracked.deadlineCapAt, parkedAt, expiresAt: parkExpiry(parkedAt, tracked.deadlineCapAt),
-      scopeHeld: tracked.knowledge !== undefined || tracked.mcp !== undefined, rehearsal: this.#rehearsal, rehearsalWrite: tracked.rehearsalWrite,
+      scopeHeld: tracked.knowledge !== undefined || tracked.mcp !== undefined, scopeNames: this.#heldScopeNames(tracked), rehearsal: this.#rehearsal, rehearsalWrite: tracked.rehearsalWrite,
       frozenInput: freezeContinuationInput(tracked.input), authority,
     });
     return authority;

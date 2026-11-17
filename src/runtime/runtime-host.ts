@@ -1597,7 +1597,9 @@ export class RuntimeHost implements CodingRuntimePort {
     // ledger `accepted` upsert below is idempotent for the same key and run.
     let submitted: { runtimeRunId: string; assertScope: (actual: unknown) => void; questionContinuation?: boolean };
     if (input.personalAuthority !== undefined) {
-      submitted = await this.#settlePersonalAuthority(session.runtimeSessionId, input, input.personalAuthority);
+      const sessionRecord = "repositoryId" in session ? session : registry!.getRuntimeSession(session.sessionScopeId);
+      if (sessionRecord === null) throw runtimeContractError("Parked run has no recoverable session record");
+      submitted = await this.#settlePersonalAuthority(session.runtimeSessionId, sessionRecord.repositoryId, input, input.personalAuthority);
     } else if (frozen?.acceptedRunId != null) {
       submitted = { runtimeRunId: frozen.acceptedRunId, assertScope: () => {}, questionContinuation: frozen.allowQuestionReply };
     } else {
@@ -1673,7 +1675,7 @@ export class RuntimeHost implements CodingRuntimePort {
       pluginResourceDigest=scope.resource_digest;
     }
     await options.onStarted?.({ runtimeSessionId: session.runtimeSessionId, runtimeRunId, ...(pluginResourceDigest===undefined?{}:{pluginResourceDigest}) });
-    if (initialTask.status === "waiting_personal_authority") {
+    if (this.capabilities.personalAuthorityResume === true && initialTask.status === "waiting_personal_authority") {
       const wait = await this.#personalAuthorityParked(session.runtimeSessionId, runtimeRunId);
       if (wait !== null) return suspendedPersonal(wait);
     }
@@ -1686,7 +1688,7 @@ export class RuntimeHost implements CodingRuntimePort {
         return await suspended(String(state.status), state);
       }
     }
-    if (input.personalAuthority !== undefined) {
+    if (input.personalAuthority !== undefined && this.capabilities.personalAuthorityResume === true) {
       // The settle request is processed asynchronously by the Runtime. Until it is settled the delivery state is stale, so wait for the
       // outcome: parked again (re-park or a refused call), or moved on (then the events below carry the rest of the run).
       for (let attempt = 0; attempt < 6_000; attempt += 1) {
@@ -1715,7 +1717,7 @@ export class RuntimeHost implements CodingRuntimePort {
       const deliveryData = optionalRecord(envelope.data);
       if (deliveryData.delivery_policy === "irrevocable_v1" && deliveryData.delivery_status === "interrupted") finalDeliveryInterrupted = true;
       if (options.onEvent !== undefined) { try { options.onEvent(envelope); } catch { /* observation only */ } }
-      if (envelope.type === "run.suspended" && optionalRecord(envelope.data).status === "waiting_personal_authority") {
+      if (this.capabilities.personalAuthorityResume === true && envelope.type === "run.suspended" && optionalRecord(envelope.data).status === "waiting_personal_authority") {
         // Never decided from the delivery state: it still reads waiting_personal_authority after a resume until the request settles,
         // and the stream replays the earlier park. Parked means: the run row waits AND no request for it is still open.
         for (let attempt = 0; attempt < 50; attempt += 1) {
@@ -2747,6 +2749,8 @@ export class RuntimeHost implements CodingRuntimePort {
     const got = await this.#dispatchResult("runtime.coding.get_run", { run_id: runtimeRunId });
     const status = String(optionalRecord(got.run).status ?? optionalRecord(got.task).status ?? "");
     if (["completed", "failed", "cancelled", "partial", "timeout"].includes(status)) return { state: "terminal" };
+    // A Runtime that does not advertise `personal_authority_resume` has no such RPC: nothing is ever surfaced as an authority wait.
+    if (this.capabilities.personalAuthorityResume !== true) return { state: status === "queued" ? "pending" : "idle" };
     const listed = await this.#dispatchResult("runtime.coding.personal_authority_waits", { session_id: runtimeSessionId });
     const waits = Array.isArray(listed.waits) ? listed.waits.map(optionalRecord).filter(wait => wait.run_id === runtimeRunId) : [];
     if (waits.length === 0) return { state: status === "queued" ? "pending" : "idle" };
@@ -2766,7 +2770,7 @@ export class RuntimeHost implements CodingRuntimePort {
   }
 
   /** Step 3: records the durable resume / deny / cancel request on the parked run. Never creates a session or a run. */
-  async #settlePersonalAuthority(runtimeSessionId: string, input: GenericRunInput, instruction: PersonalAuthorityInstruction):
+  async #settlePersonalAuthority(runtimeSessionId: string, repositoryId: string, input: GenericRunInput, instruction: PersonalAuthorityInstruction):
     Promise<{ runtimeRunId: string; assertScope: (actual: unknown) => void; questionContinuation?: boolean }> {
     const lookup = await this.#dispatch("runtime.coding.lookup_submission", { session_id: runtimeSessionId, client_request_id: instruction.clientRequestId });
     if (lookup.status !== 200) throw questionContinuationNotFound("the parked run is not in this session");
@@ -2774,6 +2778,9 @@ export class RuntimeHost implements CodingRuntimePort {
     this.#assertHostSkillIdentity(found, input);
     this.#assertRepositoryScope(found, input);
     const runtimeRunId = requiredText(found.run_id, "parked run id");
+    // Same as a question continuation: re-establish the run-scoped knowledge / MCP scope under the frozen names (or refuse park_scope_revoked /
+    // park_scope_pinned_before_upgrade) BEFORE anything is recorded on the parked run.
+    await this.#refreshContinuationScope(input, found, repositoryId, (await this.#dispatchResult("runtime.coding.get_run", { run_id: runtimeRunId })).task);
     const params = instruction.op === "resume"
       ? { run_id: runtimeRunId, call_id: instruction.callId, expected_wait_revision: instruction.expectedWaitRevision, resume_id: instruction.resumeId }
       : { run_id: runtimeRunId, call_id: instruction.callId, expected_wait_revision: instruction.expectedWaitRevision, cancel_id: instruction.cancelId, mode: instruction.op, code: instruction.code };

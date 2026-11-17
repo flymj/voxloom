@@ -964,6 +964,61 @@ describe("personal tasks over the executor link (real executor child)", () => {
     noInProcessRuntime();
   }, 180_000);
 
+  // Finding: an approval park records the stable scope names, so a real knowledge scope survives a Console SERVICE restart under the frozen name.
+  const approvalHoldingKnowledge = async (marker: string) => {
+    const f = await fixture({ park: true, realKnowledge: true, knowloomKbs: ["manual"], scripts: { [marker]: [
+      { tool: "knowledge", operation: "search", args: { kb: "manual", question: "frost" } }, create(marker),
+    ] } });
+    const created = await f.service.createTask(f.userId, f.input(marker));
+    const id = created.request.requestId;
+    const waiting = await f.until(id, waitingApproval);
+    for (let i = 0; i < 400 && f.side.runtimeSlotPhase(f.userId, id) !== "closed"; i += 1) await Bun.sleep(25);
+    expect(f.side.runtimeSlotPhase(f.userId, id)).toBe("closed");
+    return { f, id, approval: waiting.approvals[0]! };
+  };
+
+  test("approval x real knowledge scope x Console service restart: the record carries the stable scope name, the approval re-prepares the scope under it (fresh bearer), the call executes once on the same Runtime run", async () => {
+    const { f, id, approval } = await approvalHoldingKnowledge("MARK-APPR-KB");
+    const first = f.calls.dispatchArgs[0]!.knowledge as { serverId: string; token: string; url: string };
+    expect(first.serverId).toBe(stableScopeServerId(id));
+    expect(f.kbCalls).toContain("search");
+    expect(parkRecordText(f.root, id)).toContain(first.serverId);
+    expect(parkRecordText(f.root, id)).not.toContain(first.token);
+    expect(parkRecordText(f.root, id)).not.toContain(first.url);
+    await f.restartService();
+    const after = await f.until(id, waitingApproval);
+    expect(f.driverCalls).toHaveLength(0);
+    await f.service.decideApproval(f.userId, id, approval.approvalId, after.approvals[0]!.revision, "approve");
+    const done = await f.until(id, v => ["completed", "failed"].includes(v.status), 90_000);
+    expect(done.status, JSON.stringify(done)).toBe("completed");
+    expect(f.driverCalls).toHaveLength(1);
+    expect(f.calls.dispatch).toHaveLength(2);
+    expect(f.calls.runRefs[1]).toBe(f.calls.runRefs[0]);
+    expect(f.calls.dispatchArgs[1]!.continuation).toMatchObject({ personalAuthority: { op: "resume" } });
+    const second = f.calls.dispatchArgs[1]!.knowledge as { serverId: string; token: string; url: string };
+    expect(second.serverId).toBe(first.serverId);
+    expect(second.token).not.toBe(first.token);
+    expect(second.url).not.toBe(first.url);
+    expect(f.calls.cancelParked).toEqual([]);
+    expect(parkRows(f.root, id)).toHaveLength(0);
+    noInProcessRuntime();
+  }, 300_000);
+
+  test("approval x real knowledge scope x Console service restart, then the knowledge base is unbound: the approval ends the task park_scope_revoked and nothing executes", async () => {
+    const { f, id, approval } = await approvalHoldingKnowledge("MARK-APPR-KB-REVOKE");
+    await f.restartService();
+    const after = await f.until(id, waitingApproval);
+    const agent = f.agentRegistry.listAgents().find(candidate => candidate.displayName === "Assistant")!;
+    f.agentRegistry.updateAgent(agent.agentId, agent.revision, { knowloomKbs: [] });
+    await f.service.decideApproval(f.userId, id, approval.approvalId, after.approvals[0]!.revision, "approve").catch(() => undefined);
+    const done = await f.until(id, v => ["completed", "failed"].includes(v.status), 90_000);
+    expect(done.status).toBe("failed");
+    expect((await f.service.channelTaskOutcome(f.userId, id)).reason).toBe("park_scope_revoked");
+    expect(f.driverCalls).toHaveLength(0);
+    for (let i = 0; i < 200 && f.calls.cancelParked.length === 0 && f.calls.cancel === 0; i += 1) await Bun.sleep(25);
+    expect(f.calls.cancelParked.length + f.calls.cancel).toBeGreaterThanOrEqual(1);
+  }, 300_000);
+
   test("reject: zero driver calls, the run ends normally", async () => {
     const f = await fixture({ scripts: { "MARK-3": [create("MARK-3")] } });
     const created = await f.service.createTask(A, f.input("MARK-3"));

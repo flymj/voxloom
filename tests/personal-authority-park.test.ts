@@ -15,6 +15,9 @@ import type { PersonalProvider } from "../src/accounts/personal-tools/model.ts";
 import { PARK_TTL_MS } from "../src/accounts/personal-tools/park-store.ts";
 import { failureText } from "../src/accounts/personal-tools/channel-messages.ts";
 import { PersonalToolsService, type PersonalExecutorLink } from "../src/accounts/personal-tools/service.ts";
+import { ExecutorLinkError } from "../src/executor/link-server.ts";
+import { mcpMountServerName } from "../src/executor/mcp-mount.ts";
+import { stableMountKey, stableScopeServerId } from "../src/knowledge/stable-scope-names.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { writeProvisionsRoot } from "../src/config/provisions.ts";
 
@@ -29,7 +32,7 @@ const WRITE = { actionId: "dws.todo.self.create", arguments: { title: "Review WI
 type Dispatch = Parameters<PersonalExecutorLink["dispatchRun"]>[0];
 type Done = Awaited<ReturnType<PersonalExecutorLink["awaitRun"]>>;
 
-async function fixture(options: { park?: boolean; authority?: boolean; connect?: PersonalProvider[]; accountWait?: boolean; disconnectAtPre?: boolean } = {}) {
+async function fixture(options: { park?: boolean; authority?: boolean; connect?: PersonalProvider[]; accountWait?: boolean; disconnectAtPre?: boolean; knowledge?: boolean; mcp?: boolean } = {}) {
   const flags = { enabled: true };
   const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-authority-park-")));
   cleanup.push(() => removeBuiltinFixture(root));
@@ -42,6 +45,12 @@ async function fixture(options: { park?: boolean; authority?: boolean; connect?:
   const holder: { service: PersonalToolsService } = { service: null as never };
   const driver: PersonalActionDriver = { async *execute() { rt.executed++; yield { kind: "completed", payload: { ok: true } }; } };
   const callId = "call-1";
+  const knowledge = { prepared: 0, closed: 0, serverIds: [] as Array<string | undefined> };
+  const mcp = { prepared: 0, closed: 0 };
+  const agent = { knowloomKbs: options.knowledge ? ["kb-1"] : [] as string[], mcpServers: options.mcp ? ["srv-1"] : [] as string[] };
+  // What the Runtime host enforces on a continuation: every run-scoped name the run froze must come back with the grants.
+  const runtime = { frozen: [] as string[] };
+  const scopeNames = (p: Dispatch) => [...(p.knowledge == null ? [] : [p.knowledge.serverId]), ...(p.mcp == null ? [] : [mcpMountServerName(p.mcp)])];
   const done = (extra: Partial<Done> = {}): Done => ({ status: "completed", resultText: "done", ...extra }) as Done;
 
   /** What the Runtime does with one round: pre -> (post, post, execute) | wait (park) | deny. */
@@ -80,13 +89,15 @@ async function fixture(options: { park?: boolean; authority?: boolean; connect?:
   const link: PersonalExecutorLink = {
     isLive: () => state.live,
     ...(options.park === false ? {} : {
-      parkSupport: () => true,
+      parkSupport: () => true, parkStableScopes: () => true,
       ...(options.authority === false ? {} : { authoritySupport: () => true }),
       releaseParkedRun: async (ref: string) => { calls.release.push(ref); },
       cancelParkedRun: async (id: string) => { calls.cancelParked.push(id); },
     }),
     dispatchRun: async (p) => {
       calls.dispatch.push(p);
+      if (p.continuation !== undefined && runtime.frozen.some(name => !scopeNames(p).includes(name))) throw new ExecutorLinkError("executor_park_scope_revoked");
+      if (p.continuation === undefined) runtime.frozen = scopeNames(p);
       const admissionRef = await p.personal!.bind({ runtimeRunId: "rt-1", executionRunId: "tk-1" });
       const runRef = p.continuation?.runRef ?? `ref-${calls.dispatch.length}`;
       // The round runs on its own (like the executor's execution); the held `pre` of the hold path stays pending inside it.
@@ -106,7 +117,15 @@ async function fixture(options: { park?: boolean; authority?: boolean; connect?:
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.todo.self.create"] }) as never,
     execution: {
       paths: resolvePaths(root, {}), executor: { link: () => link, boundaryVerified: () => true }, driver,
-      loadAgent: () => ({ agentId: "agent-1", revision: 1, enabled: true, kind: "local", workspaceDirectories: [], instructions: "Be brief.", skills: [], modelId: "fixture.model", limits: {}, knowloomKbs: [] }) as never,
+      loadAgent: () => ({ agentId: "agent-1", revision: 1, enabled: true, kind: "local", workspaceDirectories: [], instructions: "Be brief.", skills: [], modelId: "fixture.model", limits: {}, knowloomKbs: agent.knowloomKbs, mcpServers: agent.mcpServers }) as never,
+      ...(options.knowledge ? { knowledge: async (input: { serverId?: string }) => {
+        knowledge.prepared++; knowledge.serverIds.push(input.serverId);
+        return { grant: { serverId: input.serverId ?? "kb-server", url: `http://127.0.0.1:${9000 + knowledge.prepared}/mcp`, token: `tok-${randomUUID()}`, kbIds: ["kb-1"] }, close: async () => { knowledge.closed++; } };
+      } } : {}),
+      ...(options.mcp ? { mcp: {
+        supportsWebAccess: false, list: () => [], tools: async () => ({ ok: false, reason: "failed" }), close: async () => {},
+        prepare: async () => { mcp.prepared++; return { grant: { url: `http://127.0.0.1:${9100 + mcp.prepared}/mcp`, token: `m-${randomUUID()}`, servers: [{ serverId: "srv-1", label: "Server one", readOnly: true }] }, close: async () => { mcp.closed++; } }; },
+      } } : {}),
     },
   };
   holder.service = new PersonalToolsService(serviceOptions as never);
@@ -132,7 +151,7 @@ async function fixture(options: { park?: boolean; authority?: boolean; connect?:
     cleanup.push(() => holder.service.close());
   };
   return {
-    root, user, id, calls, rt, state, side, connect, get service() { return holder.service; }, restart,
+    root, user, id, calls, rt, state, side, knowledge, mcp, agent, connect, get service() { return holder.service; }, restart,
     view: () => holder.service.task(user, id),
     status: async () => (await holder.service.task(user, id)).status,
     parkRows: () => query<Record<string, unknown>>("SELECT * FROM personal_task_parks WHERE request_id=?"),
@@ -412,4 +431,50 @@ for (const variant of ["old Runtime (no authority support)", "link without park 
   await until(async () => (await f.status()) === "completed");
   expect(f.rt.executed).toBe(1);
   expect(f.calls.dispatch).toHaveLength(1);
+});
+
+// Finding: an approval / account park of a run that holds a knowledge scope and an MCP mount records the stable names, so a Console restart re-prepares them.
+const NAMES = (id: string) => [stableScopeServerId(id), `mcp-mount-${stableMountKey(id)}`];
+for (const kind of ["approval", "account"] as const) {
+  test(`${kind} park holding a knowledge scope and an MCP mount: the record carries the stable names; after a Console restart the decision re-prepares them under the frozen names, executes once, releases each scope once`, async () => {
+    const f = await fixture({ knowledge: true, mcp: true, ...(kind === "account" ? { accountWait: true } : {}) });
+    await parked(f, kind === "approval" ? "waiting_for_approval" : "waiting_for_account");
+    expect(f.parkRows()[0]).toMatchObject({ kind, scope_held: 1 });
+    expect(JSON.parse(f.parkRows()[0]!.scope_names_json as string)).toEqual(NAMES(f.id));
+    const first = { knowledge: f.calls.dispatch[0]!.knowledge!, mcp: f.calls.dispatch[0]!.mcp! };
+    await f.restart();
+    expect(await f.status()).toBe(kind === "approval" ? "waiting_for_approval" : "waiting_for_account");
+    const closedBefore = { knowledge: f.knowledge.closed, mcp: f.mcp.closed };
+    if (kind === "approval") await f.decide("approve");
+    else {
+      const revoke = f.side.beginRevoke(f.user, "dws"); f.side.finishRevoke(f.user, "dws", revoke.generation);
+      f.connect("dws");
+      expect(await f.service.resumeAfterConnect(f.user, f.id)).toBe(true);
+    }
+    await until(async () => (await f.status()) === "completed");
+    const second = f.calls.dispatch[1]!;
+    expect(second.continuation).toMatchObject({ personalAuthority: { op: "resume" } });
+    expect(second.knowledge!.serverId).toBe(first.knowledge.serverId);
+    expect(second.knowledge!.token).not.toBe(first.knowledge.token);
+    expect(mcpMountServerName(second.mcp!)).toBe(mcpMountServerName(first.mcp));
+    if (kind === "approval") expect(f.rt.executed).toBe(1);
+    await until(() => f.knowledge.closed === closedBefore.knowledge + 1 && f.mcp.closed === closedBefore.mcp + 1);
+    await Bun.sleep(30);
+    expect({ knowledge: f.knowledge.closed - closedBefore.knowledge, mcp: f.mcp.closed - closedBefore.mcp }).toEqual({ knowledge: 1, mcp: 1 });
+  });
+}
+
+test("approval park holding scopes, Console restart, the knowledge base is unbound before the decision: park_scope_revoked, nothing executes, scopes released once", async () => {
+  const f = await fixture({ knowledge: true, mcp: true });
+  await parked(f);
+  await f.restart();
+  f.agent.knowloomKbs = [];
+  await f.decide("approve").catch(() => undefined);
+  await until(async () => (await f.status()) === "failed");
+  expect((await f.service.channelTaskOutcome(f.user, f.id)).reason).toBe("park_scope_revoked");
+  expect(f.rt.executed).toBe(0);
+  await until(() => f.mcp.closed === 1);
+  await Bun.sleep(30);
+  // Nothing was granted for the unbound knowledge base (never re-prepared); the re-prepared mount is released with the task, once.
+  expect({ knowledgePrepared: f.knowledge.prepared, mcpPrepared: f.mcp.prepared, mcpClosed: f.mcp.closed }).toEqual({ knowledgePrepared: 1, mcpPrepared: 2, mcpClosed: 1 });
 });
