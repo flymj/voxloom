@@ -14,14 +14,19 @@ export class LoopScheduler {
   readonly #owner=randomUUID();
   #timer: ReturnType<typeof setInterval> | null = null;
   #busy = false;
+  #held = false;
   #inflight: Promise<void> | null = null;
   constructor(private readonly store:LoopStore,private readonly port:LoopAdmissionPort,private readonly intervalMs=1000) {}
   recover(now=Date.now()):void {
     const lease=this.store.acquireScheduler(this.#owner,now,30000);
-    if (!lease.acquired || !lease.takeover) return;
+    if (!lease.acquired) return;
+    this.#held=true;
+    if (!lease.takeover) return;
     this.#recoverUnfinished(now);
   }
   ownsLease(now=Date.now()):boolean { return this.store.ownsScheduler(this.#owner,now); }
+  /** True only once this scheduler held the lease and then lost it. Before its first acquisition (a previous process's lease still live) it has claimed nothing and fenced nothing. */
+  lostLease(now=Date.now()):boolean { return this.#held && !this.store.ownsScheduler(this.#owner,now); }
   #recoverUnfinished(now:number):void {
     for (const loop of this.store.unfinished()) if (loop.requestId) {
       try { if (this.port.parked?.(loop) === true) continue; } catch { /* an unreadable record is treated as not parked */ }
@@ -36,6 +41,7 @@ export class LoopScheduler {
     try {
       const lease=this.store.acquireScheduler(this.#owner,now,30000);
       if (!lease.acquired) return false;
+      this.#held=true;
       if (lease.takeover) this.#recoverUnfinished(now);
       for (const candidate of this.store.live().filter(loop => loop.status === "waiting")) {
         let allowed=false;
