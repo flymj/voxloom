@@ -12,7 +12,7 @@ import { createGroupReplyDeliveryAdapter } from "../src/dispatch/group-reply-del
 import { createStreamDeliveryAdapter } from "../src/dispatch/stream-delivery-adapter.ts";
 import { createScheduleDeliveryAdapter, scheduleRef } from "../src/accounts/personal-tools/schedule-delivery-adapter.ts";
 import { decideOutcomeKind } from "../src/accounts/personal-tools/run-outcome-kind.ts";
-import { createTwinDeliveryAdapter, twinOutcomeHint } from "../src/accounts/personal-tools/digital-twin/delivery-adapter.ts";
+import { createTwinDeliveryAdapter, refineTwinOutcome, twinOutcomeHint } from "../src/accounts/personal-tools/digital-twin/delivery-adapter.ts";
 import { apiViewState, createAgentApiDeliveryAdapter } from "../src/agents/api/delivery-adapter.ts";
 import type { TwinDraft, TwinDraftStatus } from "../src/accounts/personal-tools/digital-twin/model.ts";
 import { Registry } from "../src/storage/registry.ts";
@@ -383,10 +383,10 @@ describe("digital twin adapter", () => {
   });
   test("the task view's outcomeKind (from twinOutcomeHint) agrees with the adapter and the Agent API projection for every draft status", () => {
     const f = fixture();
-    const kindOf = (taskId: string) => { const hint = twinOutcomeHint(f.store, taskId); const kind = decideOutcomeKind({ status: "completed", text: "answer", silenceAllowed: true, held: hint.held }); return hint.silent && kind === "notify" ? "silent" : kind; };
+    const kindOf = (taskId: string) => { const hint = twinOutcomeHint(f.store, taskId); return refineTwinOutcome(decideOutcomeKind({ status: "completed", text: "answer", silenceAllowed: true, held: hint.held }), hint); };
     const table: Array<[TwinDraftStatus, string, DeliveryState]> = [
       ["pending", "notify", "queued"], ["awaiting_approval", "needs_decision", "queued"], ["accepted", "notify", "accepted"], ["sent", "notify", "accepted"],
-      ["rejected", "silent", "suppressed"], ["cancelled", "silent", "suppressed"], ["expired", "silent", "suppressed"],
+      ["failed", "failed", "failed"], ["unknown", "uncertain", "uncertain"], ["rejected", "silent", "suppressed"], ["cancelled", "silent", "suppressed"], ["expired", "silent", "suppressed"],
     ];
     for (const [status, kind, state] of table) {
       const draft = f.draft("pending");
@@ -404,8 +404,8 @@ describe("digital twin adapter", () => {
     expect(kindOf(held.taskId)).toBe("notify");
     // No draft: an observed_without_reply fact is silent; an unknown task leaves the ordinary decision.
     f.store.recordTwinResult("obs-9", "completed", "observed_without_reply", 9);
-    expect(twinOutcomeHint(f.store, "obs-9")).toEqual({ held: false, silent: true });
-    expect(twinOutcomeHint(f.store, "never-seen")).toEqual({ held: false, silent: false });
+    expect(twinOutcomeHint(f.store, "obs-9")).toEqual({ held: false, silent: true, failed: false, uncertain: false });
+    expect(twinOutcomeHint(f.store, "never-seen")).toEqual({ held: false, silent: false, failed: false, uncertain: false });
   });
   test("a lost send recovered as unknown can later be refined by a proven receipt", () => {
     const f = fixture();

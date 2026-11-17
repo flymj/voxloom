@@ -26,7 +26,7 @@
 import type { DeliveryAudience } from "./channel-ledger.ts";
 import { isAttentionExempt } from "./attention-policy.ts";
 import { PersonalControlError } from "./control-validation.ts";
-import type { RunOutcomeKind } from "./run-outcome-kind.ts";
+import { decideOutcomeKind, type OutcomeFacts, type RunOutcomeKind } from "./run-outcome-kind.ts";
 
 export type DeliveryState = "queued" | "accepted" | "uncertain" | "failed" | "suppressed";
 export const DELIVERY_STATES: readonly DeliveryState[] = ["queued", "accepted", "uncertain", "failed", "suppressed"];
@@ -95,6 +95,16 @@ export function planDelivery(intent: Pick<DeliveryIntent, "kind" | "outcomeKind"
     return { action: "send", urgency: "immediate", pacing: "bypass", reason: intent.requested === true ? "requested" : "not_proactive" };
   }
   return { action: "send", urgency: "pace", pacing: "apply", reason: "proactive_notify" };
+}
+
+/**
+ * The rule table applied to a finished run's facts, for the send edges that hold the facts rather than a typed intent (the schedule
+ * pump, the loop cycle, the twin). The kind comes from {@link decideOutcomeKind}; what to do with it comes from {@link planDelivery}.
+ * Null while the run is still going (nothing is decidable yet). An edge decides silence, bypass and pacing only through this.
+ */
+export function planResult(facts: OutcomeFacts & { proactive?: boolean; requested?: boolean }): DeliveryPlan | null {
+  const kind = decideOutcomeKind(facts);
+  return kind === null ? null : planDelivery({ kind: "outcome", outcomeKind: kind, ...(facts.proactive === undefined ? {} : { proactive: facts.proactive }), ...(facts.requested === undefined ? {} : { requested: facts.requested }) });
 }
 
 /** What a pacing hook may answer for a paced intent (the attention policy's decisions, reduced to what the port needs). */

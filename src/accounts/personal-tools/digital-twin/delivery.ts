@@ -6,11 +6,13 @@ import type { TwinDwsPort, TwinSendInput, TwinSendReceipt } from "./dws-port.ts"
 import type { TwinSendPermitSource } from "./managed-port.ts";
 import type { TwinDeliveryAuthority, TwinDraft, TwinIdentity } from "./model.ts";
 import type { TwinStore } from "./store.ts";
-import { isSilentResult } from "../run-outcome-kind.ts";
+import { planResult } from "../delivery-port.ts";
 import type { Receipt as OwnerMessageReceipt } from "../owner-message.ts";
 
 type Terminal = "completed" | "failed" | "cancelled";
 type Active = { identity:TwinIdentity; conversationId:string; messageId:string; senderId:string; taskId:string; revoked?:boolean };
+/** The twin may end silently (its NO_REPLY); whether that sends nothing is the delivery rule table's answer. */
+const isSilentPlan=(text:string):boolean=>planResult({status:"completed",text,silenceAllowed:true,proactive:true})?.action==="suppress";
 export interface TwinDeliveryConsumer {
   recoverActive(): Active[];
   result(taskId:string): Promise<TwinTaskResult>;
@@ -121,7 +123,7 @@ export class TwinDelivery {
       if(capture.monitorAction === "owner") {
         if(prior) throw Error("twin_result_authority_mismatch");
         const evaluationId = capture.evaluationId ?? "";
-        if(isSilentResult(actual.text) || actual.text.trim() === "") {
+        if(isSilentPlan(actual.text) || actual.text.trim() === "") {
           this.store.recordTwinResult(taskId,"failed","empty_result",this.now());
           await this.consumer.complete(active.conversationId,taskId,"failed");
           return null;
@@ -137,7 +139,7 @@ export class TwinDelivery {
         await this.consumer.complete(active.conversationId,taskId,"completed");
         return null;
       }
-      if(isSilentResult(actual.text)) {
+      if(isSilentPlan(actual.text)) {
         if(prior) throw Error("twin_result_authority_mismatch");
         if(!this.authority.isCurrent(taskId) || !this.authority.isResultCurrent(taskId,hash(actual.text))) throw Error("twin_authority_changed");
         this.store.recordTwinResult(taskId,"completed","observed_without_reply",this.now());

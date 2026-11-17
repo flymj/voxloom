@@ -197,3 +197,14 @@ describe("schedule store silent record", () => {
     expect(f.store.recordSilent(f.schedule.scheduleId, pending)).toBe(true);
   });
 });
+
+test("a twin draft whose send failed or ended unknown is failed or uncertain in the task view, never notify or silent", async () => {
+  const { refineTwinOutcome } = await import("../src/accounts/personal-tools/digital-twin/delivery-adapter.ts");
+  const none = { held: false, silent: false, failed: false, uncertain: false };
+  expect(refineTwinOutcome("notify", { ...none, failed: true })).toBe("failed");
+  expect(refineTwinOutcome("notify", { ...none, uncertain: true })).toBe("uncertain");
+  expect(refineTwinOutcome("notify", { ...none, silent: true })).toBe("silent");
+  expect(refineTwinOutcome("notify", none)).toBe("notify");
+  expect(refineTwinOutcome("uncertain", { ...none, silent: true })).toBe("uncertain");
+  expect(refineTwinOutcome(null, { ...none, failed: true })).toBeNull();
+});
