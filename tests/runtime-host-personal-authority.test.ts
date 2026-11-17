@@ -1,11 +1,11 @@
 // Step 3 (S3.2): a Runtime run parked on a personal-authority wait is surfaced to the host as a parkable wait, and a later instruction
 // (resume / deny_call / cancel_run) settles exactly that call. Real in-process Runtime; only the host port, the hook and the model are fakes.
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
-import { llmGateway } from "@aerie/agent-core";
+import { inProcess, llmGateway } from "@aerie/agent-core";
 import type { PersonalAuthorityDecision, PersonalExecutionPort } from "@aerie/agent-core/general-personal-tools";
 import { preparePersonalActionPolicy } from "@aerie/agent-core/general-personal-tools";
 import { generalPolicyInput, registerVoxPersonalInspection } from "../src/accounts/personal-tools/runtime-catalog.ts";
@@ -194,4 +194,72 @@ test("streamed run: deny_call ends the parked wait, nothing executes and the fin
     const tool = requests.findLast(r => r.messages.some(m => m.role === "tool"))!.messages.filter(m => m.role === "tool").map(m => String(m.content)).join("\n");
     expect(tool).toContain("\"status\": \"denied\"");
   } finally { await second.close(); }
+}, 90_000);
+
+// A Runtime that does not advertise `personal_authority_resume` has no `runtime.coding.personal_authority_waits`. The stub below advertises no such
+// lifecycle capability and answers that RPC with an unknown-method error, as an older Runtime would. The host must not mark the capability, must
+// never call the RPC (streamed or not, run to completion), and must behave exactly as before Step 3.
+const oldRuntimeStub = (methods: string[]) => {
+  const start = inProcess.startInProcessRuntime;
+  return spyOn(inProcess, "startInProcessRuntime").mockImplementation(runtimeOptions => {
+    const runtime = start(runtimeOptions);
+    const dispatch = runtime.dispatch.bind(runtime);
+    const wrapper = Object.create(runtime) as inProcess.InProcessRuntimeHandle;
+    Object.defineProperties(wrapper, {
+      context: { value: runtime.context },
+      close: { value: runtime.close.bind(runtime) },
+      followRunEvents: { value: runtime.followRunEvents.bind(runtime) },
+      subscribeRunMonitor: { value: runtime.subscribeRunMonitor.bind(runtime) },
+    });
+    wrapper.dispatch = async (method, params = {}, dispatchOptions) => {
+      methods.push(method);
+      if (method === "runtime.coding.personal_authority_waits") throw new Error("unknown method runtime.coding.personal_authority_waits");
+      const response = await dispatch(method, params, dispatchOptions);
+      const result = response.payload.result as Record<string, unknown> | undefined;
+      if (result && method === "runtime.coding.capabilities") {
+        const lifecycle = { ...(result.lifecycle_capabilities as Record<string, unknown> | undefined) }; delete lifecycle.personal_authority_resume;
+        result.lifecycle_capabilities = lifecycle;
+      }
+      return response;
+    };
+    return wrapper;
+  });
+};
+
+test("a Runtime that does not advertise personal_authority_resume: the host never calls personal_authority_waits and the run completes as before", async () => {
+  const root = newRoot();
+  const methods: string[] = [];
+  const spy = oldRuntimeStub(methods);
+  try {
+    const host = await boot(root, []);
+    try {
+      expect(host.host.capabilities.personalAuthorityResume).toBe(false);
+      const done = await host.host.run(base("pa-nocap"), streamed([]));
+      expect(done.status).toBe("completed");
+      expect(done.personalAuthority).toBeUndefined();
+      expect(done.waitingForInput).toBeUndefined();
+      expect(host.p.executes()).toBe(1);
+      const plain = await host.host.run({ ...base("pa-nocap-2"), sessionScopeId: "executor:pa-nocap-2" });
+      expect(plain.status).toBe("completed");
+      expect(methods).not.toContain("runtime.coding.personal_authority_waits");
+    } finally { await host.close(); }
+  } finally { spy.mockRestore(); }
+}, 90_000);
+
+test("a Runtime that does not advertise personal_authority_resume: a waiting_personal_authority status is not interpreted (no RPC, no surfaced wait, no throw)", async () => {
+  const root = newRoot();
+  const methods: string[] = [];
+  const spy = oldRuntimeStub(methods);
+  try {
+    const host = await boot(root, [WAIT("approval-1")]);
+    try {
+      const outcome = await Promise.race([
+        host.host.run(base("pa-nocap-3")).then(result => ({ result }), error => ({ error: String(error) })),
+        Bun.sleep(6_000).then(() => ({ timeout: true })),
+      ]);
+      expect((outcome as { error?: string }).error).toBeUndefined();
+      expect((outcome as { result?: { personalAuthority?: unknown } }).result?.personalAuthority).toBeUndefined();
+      expect(methods).not.toContain("runtime.coding.personal_authority_waits");
+    } finally { await host.close(); }
+  } finally { spy.mockRestore(); }
 }, 90_000);
