@@ -6,6 +6,17 @@ read-only, creates nothing, and prints identifiers and counters only: no prompt
 text, no instruction-block digests, no user content. Default window: 24h
 (maximum 366d; telemetry itself is retained for 30 days).
 
+## Where the data is read from
+
+`model.usage` is written by the process that runs the Runtime, into that
+process's own data directory. The report reads every store it can find under
+`--data-dir`: `<data>/telemetry.sqlite` (in-process Runtime / Console) and
+`<data>/local-executor/telemetry.sqlite` (local executor mode, e.g. `voxloom
+up`), and merges their rows. An isolated executor runs as another OS user and
+keeps its store in its own data directory, which this command cannot see from
+the Console's directory: run the report as that user, or pass `--data-dir` set
+to the executor's data directory.
+
 ## What it shows
 
 Cache facts come from retained `model.usage` telemetry. One row per

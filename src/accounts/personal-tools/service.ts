@@ -214,6 +214,31 @@ export interface PersonalRuntimePort {
 export type PersonalExecutorLink = Pick<ExecutorLinkServer,
   "isLive" | "dispatchRun" | "resumeRun" | "runStatus" | "cancelRun" | "awaitRun" | "releaseRun"> & Partial<Pick<ExecutorLinkServer, "eventSupport" | "parkSupport" | "parkStableScopes" | "authoritySupport" | "releaseParkedRun" | "cancelParkedRun" | "classifyParkedFollowup" | "pluginSupport" | "probePluginSupport" | "seedWorkspace" | "steerRun" | "classifyFollowup" | "classifyRetainedFollowup" | "recoverFollowup">>;
 /**
+ * Every member of {@link PersonalExecutorLink}. `Record<keyof PersonalExecutorLink, true>` makes this list exhaustive at compile
+ * time: adding a member to the type without listing it here is a type error, so an adapter built with
+ * {@link forwardPersonalExecutorLink} can never silently drop one.
+ */
+const PERSONAL_EXECUTOR_LINK_MEMBERS: Record<keyof PersonalExecutorLink, true> = {
+  isLive: true, dispatchRun: true, resumeRun: true, runStatus: true, cancelRun: true, awaitRun: true, releaseRun: true,
+  eventSupport: true, parkSupport: true, parkStableScopes: true, authoritySupport: true, releaseParkedRun: true, cancelParkedRun: true,
+  classifyParkedFollowup: true, pluginSupport: true, probePluginSupport: true, seedWorkspace: true, steerRun: true,
+  classifyFollowup: true, classifyRetainedFollowup: true, recoverFollowup: true,
+};
+export const PERSONAL_EXECUTOR_LINK_KEYS = Object.keys(PERSONAL_EXECUTOR_LINK_MEMBERS) as readonly (keyof PersonalExecutorLink)[];
+/**
+ * Adapt an executor link (the real `ExecutorLinkServer` or any compatible object) into a {@link PersonalExecutorLink}: every
+ * member the source provides is forwarded (bound to the source); a member the source lacks stays absent, not a throwing stub.
+ * `overrides` replace forwarded members (e.g. dispatch-time wire stamping).
+ */
+export function forwardPersonalExecutorLink(link: Partial<Record<keyof PersonalExecutorLink, unknown>>, overrides: Partial<PersonalExecutorLink> = {}): PersonalExecutorLink {
+  const out: Record<string, unknown> = {};
+  for (const key of PERSONAL_EXECUTOR_LINK_KEYS) {
+    const member = link[key];
+    if (typeof member === "function") out[key] = (...args: unknown[]) => (member as (...a: unknown[]) => unknown).apply(link, args);
+  }
+  return { ...out, ...overrides } as PersonalExecutorLink;
+}
+/**
  * E6 seam. Resolves true only when the stored boundary verification report for THIS installation passed.
  * The default is false: until E6 supplies a verifier no installation is reported ready.
  */
@@ -471,6 +496,8 @@ interface Tracked {
   outputsEarlier?: Set<string>;
   /** Original owner only; retained after business retirement until positive closure and reference release. */
   ownerLink?: PersonalExecutorLink;
+  /** The legacy-park fallback was already traced for this task. */
+  parkLegacyNoted?: boolean;
   /** Test-only in-process owner and exact execution settlement, never a newly resolved host. */
   ownerRuntime?: PersonalRuntimePort;
   inProcessExecution?: { settledParked: boolean };
@@ -4752,17 +4779,28 @@ export class PersonalToolsService implements PersonalHttpService {
    * "legacy": nothing changes (the record stays in the executor, the slot stays bound).
    * "lost": the release was confirmed but the slot could not be closed (an open provider process intent); the task must end.
    */
+  /** One info note per task: why a park fell back to the legacy wait shape. */
+  #noteParkLegacy(tracked: Tracked, title: string, detail: Record<string, unknown>): void {
+    if (tracked.parkLegacyNoted === true) return;
+    tracked.parkLegacyNoted = true;
+    this.#note(tracked, "park.legacy_fallback", title, detail, "info");
+  }
   async #closeParkedRound(tracked: Tracked): Promise<"closed" | "legacy" | "lost"> {
     const link = tracked.ownerLink, runRef = tracked.runRef;
-    if (this.#inProcess !== null || tracked.parkMode !== "close" || link?.releaseParkedRun === undefined || runRef === null || tracked.runtimeRunId === null) return "legacy";
+    if (this.#inProcess !== null || tracked.parkMode !== "close" || link?.releaseParkedRun === undefined || runRef === null || tracked.runtimeRunId === null) {
+      const why = this.#inProcess !== null ? "in-process execution" : tracked.parkMode !== "close" ? "the executor link has no park support" : link?.releaseParkedRun === undefined ? "the executor link cannot release parked runs" : "the run is not registered";
+      this.#noteParkLegacy(tracked, `等待沿用原有方式：${why}`, { reason: why });
+      return "legacy";
+    }
     // Decide closability BEFORE anything irreversible (the release, the fence): a round that cannot close waits the old way.
     let closable = false;
     try { closable = this.#store.runtimeRoundClosable(tracked.claim); } catch { closable = false; }
-    if (!closable) { this.#note(tracked, "park.round_kept", "本次等待沿用原有方式：仍有未结束的进程", undefined, "info"); return "legacy"; }
+    if (!closable) { this.#note(tracked, "park.round_kept", "本次等待沿用原有方式：仍有未结束的进程", undefined, "info"); tracked.parkLegacyNoted = true; return "legacy"; }
     try { await link.releaseParkedRun(runRef); }
     catch (error) {
       // Not released (run_not_parked, link trouble): the executor still holds the record, so this park stays on the legacy shape.
       this.#noteFailure(tracked, "park.release_failed", "执行服务未能释放已挂起的运行记录，沿用原有等待方式", error, "warn");
+      tracked.parkLegacyNoted = true;
       return "legacy";
     }
     tracked.roundQuiescent = true;

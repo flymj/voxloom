@@ -89,7 +89,7 @@ import { PersonalHttp } from "../accounts/personal-tools/http.ts";
 import { LOGIN_LINK_REPLAY_DM, LoginLinkHttp } from "../accounts/login-link-http.ts";
 import { SkillLibrary } from "../skills/skill-library.ts";
 import { A2aInboundServer } from "../accounts/personal-tools/a2a-server.ts";
-import { PersonalToolsService, type PersonalBoundaryVerifier, type PersonalExecutorCallbacks, type PersonalExecutorLink } from "../accounts/personal-tools/service.ts";
+import { PersonalToolsService, forwardPersonalExecutorLink, type PersonalBoundaryVerifier, type PersonalExecutorCallbacks, type PersonalExecutorLink } from "../accounts/personal-tools/service.ts";
 import { AccountMachineDirectory } from "../accounts/machine-directory.ts";
 import { bindParentLinkRunEventsSink, stampPersonalRunRound } from "../app.ts";
 import { PersonalControlError } from "../accounts/personal-tools/control-validation.ts";
@@ -2031,19 +2031,13 @@ export async function startAdminConsole(options: {
  * before it leaves the parent, so the worker projection reads a dispatch parameter instead of parsing the shared
  * `:reply:` correlationId suffix (which coding resumes reuse for `sourceInboxId`).
  */
-function personalDispatchLink(link: ExecutorLinkServer | null): PersonalExecutorLink | null {
+export function personalDispatchLink(link: ExecutorLinkServer | null): PersonalExecutorLink | null {
   if (link === null) return null;
-  return {
-    isLive: () => link.isLive(),
-    pluginSupport: () => link.pluginSupport(),
-    probePluginSupport: () => link.probePluginSupport(),
+  // Forward EVERY member the link provides (park, events, authority, steering, seeding...); only dispatch/resume are stamped.
+  return forwardPersonalExecutorLink(link, {
     dispatchRun: (dispatch) => link.dispatchRun({ ...dispatch, input: stampPersonalRunRound(dispatch.input) }),
     resumeRun: (runRef, input, deadlineAt) => link.resumeRun(runRef, stampPersonalRunRound(input), deadlineAt),
-    runStatus: (runRef) => link.runStatus(runRef),
-    cancelRun: (runRef) => link.cancelRun(runRef),
-    awaitRun: (runRef) => link.awaitRun(runRef),
-    releaseRun: (runRef) => link.releaseRun(runRef),
-  };
+  });
 }
 
 export interface ExecutorConsoleOptions {

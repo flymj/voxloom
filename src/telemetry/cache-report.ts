@@ -172,19 +172,27 @@ export function runCacheReport(input: { root: string; registryDb?: string | unde
     "Explicit Anthropic caching is off unless FLYCLAW_PROMPT_CACHE_ANTHROPIC and the model's supports_prompt_cache are both set.",
   ];
   const prefixStability = readPrefixStability(input.registryDb, from, to);
-  const path = join(input.root, "telemetry.sqlite");
-  let present = false;
-  try { present = statSync(path).isFile(); } catch { /* not collected */ }
-  if (!present) return { schema: CACHE_REPORT_SCHEMA, window: { from, to }, telemetry: { availability: "unavailable", reason: "not_collected", truncated: false }, total: null, groups: [], prefixStability, notes };
-  let store: TelemetryStore | undefined;
-  try {
-    store = new TelemetryStore(path, { readonly: true });
-    const scan = new TelemetryQuery(store).cacheUsage({ from, to });
-    const { total, groups } = aggregateCache(scan.rows);
-    return { schema: CACHE_REPORT_SCHEMA, window: { from, to }, telemetry: { availability: "available", reason: null, truncated: scan.truncated }, total, groups, prefixStability, notes };
-  } catch {
-    return { schema: CACHE_REPORT_SCHEMA, window: { from, to }, telemetry: { availability: "unavailable", reason: "telemetry_unreadable", truncated: false }, total: null, groups: [], prefixStability, notes };
-  } finally { store?.close(); }
+  // Where model.usage lands depends on where the Runtime runs: in-process (and the Console's own Runtime) writes
+  // <root>/telemetry.sqlite; the local executor is a separate process with --data-dir <root>/local-executor and writes
+  // <root>/local-executor/telemetry.sqlite. Read every store that exists and merge the rows. An isolated executor
+  // (another OS user) keeps its store in its own data dir: point --data-dir there.
+  const candidates = [join(input.root, "telemetry.sqlite"), join(input.root, "local-executor", "telemetry.sqlite")];
+  const present = candidates.filter(path => { try { return statSync(path).isFile(); } catch { return false; } });
+  if (present.length === 0) return { schema: CACHE_REPORT_SCHEMA, window: { from, to }, telemetry: { availability: "unavailable", reason: "not_collected", truncated: false }, total: null, groups: [], prefixStability, notes };
+  const rows: CacheUsageRow[] = [];
+  let truncated = false, readable = 0;
+  for (const path of present) {
+    let store: TelemetryStore | undefined;
+    try {
+      store = new TelemetryStore(path, { readonly: true });
+      const scan = new TelemetryQuery(store).cacheUsage({ from, to });
+      rows.push(...scan.rows); truncated ||= scan.truncated; readable++;
+    } catch { /* unreadable store: skipped; reported only when none is readable */ }
+    finally { store?.close(); }
+  }
+  if (readable === 0) return { schema: CACHE_REPORT_SCHEMA, window: { from, to }, telemetry: { availability: "unavailable", reason: "telemetry_unreadable", truncated: false }, total: null, groups: [], prefixStability, notes };
+  const { total, groups } = aggregateCache(rows);
+  return { schema: CACHE_REPORT_SCHEMA, window: { from, to }, telemetry: { availability: "available", reason: null, truncated }, total, groups, prefixStability, notes };
 }
 
 const pct = (value: number | null) => value === null ? "-" : `${(value * 100).toFixed(1)}%`;

@@ -198,6 +198,16 @@ describe("rehearsal over the real executor child", () => {
     noDwsTouched(f); noInProcessRuntime();
   }, 180_000);
 
+  test("an Agent API (mcp provider) task is admitted in rehearsal and completes labelled", async () => {
+    const f = await fixture({ scripts: { "RH-MCP": [SEARCH] } });
+    const created = await f.service.createTask(A, f.input("RH-MCP"), "mcp");
+    expect(created.rehearsal).toBe(true);
+    const done = await f.until(created.request.requestId, terminal);
+    expect(done.status).toBe("completed");
+    expect(done.rehearsal).toBe(true);
+    noDwsTouched(f); noInProcessRuntime();
+  }, 180_000);
+
   test("a write waits for approval, approving executes nothing real and completes once; the approval is not reusable", async () => {
     const f = await fixture({ scripts: { "RH-2": [create("RH-2")] } });
     const id = (await f.service.createTask(A, f.input("RH-2"))).request.requestId;

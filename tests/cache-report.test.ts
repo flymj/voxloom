@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { runCli } from "../src/cli.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { aggregateCache, parseSince, prefixStabilityFromManifests, renderCacheReport, runCacheReport } from "../src/telemetry/cache-report.ts";
@@ -69,8 +69,9 @@ test("parseSince accepts m/h/d and refuses the rest", () => {
 
 const NOW = 2_000_000_000_000;
 const event = (sequence: number, type: string, data: Record<string, unknown>, ms: number, raw = "raw") => ({ run_id: raw, sequence, contract_version: 2, type, data, occurred_at: ms / 1000 });
-function seedTelemetry(root: string, NOW = 2_000_000_000_000) {
-  const store = new TelemetryStore(join(root, "telemetry.sqlite"));
+function seedTelemetry(root: string, NOW = 2_000_000_000_000, file = "telemetry.sqlite") {
+  mkdirSync(dirname(join(root, file)), { recursive: true });
+  const store = new TelemetryStore(join(root, file));
   const trace = store.registerRun({ publicRunId: "pub", runtimeIdentity: "rt", source: "chat", agentId: "agent-a", startedAt: NOW - 1000 });
   const events = [
     event(1, "model.request.receipt", { request_id: "r1", provider_attempt: 1, provider_id: "anthropic-main", model_binding: "claude-bind", upstream_model: "claude-up", api_format: "anthropic", purpose: "chat" }, NOW - 900),
@@ -137,4 +138,15 @@ test("CLI: ops cache-report --json shape", async () => {
   expect(text.code).toBe(0);
   expect(text.stdout).toContain("Prompt cache report");
   expect((await runCli(["--data-dir", dataDir, "ops", "cache-report", "--since", "5w"])).code).not.toBe(0);
+});
+
+test("local executor mode: usage written under <data>/local-executor is read by default, and merged with the Console store", () => {
+  const root = tmp();
+  seedTelemetry(root, NOW, "local-executor/telemetry.sqlite");
+  const only = runCacheReport({ root, now: NOW });
+  expect(only.telemetry.availability).toBe("available");
+  expect(only.total!.requests).toBeGreaterThan(0);
+  seedTelemetry(root, NOW);
+  const both = runCacheReport({ root, now: NOW });
+  expect(both.total!.requests).toBe(only.total!.requests * 2);
 });
