@@ -257,5 +257,8 @@ function tenantError(error: unknown): ToolOutcome {
     return toolError("invalid_arguments", error.message);
   }
   if (error instanceof Error && /not found/iu.test(error.message)) return toolError("not_found", "Agent not found.");
+  // A model the account cannot use (no longer shared, or not provisioned): say so, so the caller can choose another one (list_models).
+  if (error instanceof Error && error.message === "platform_model_unavailable") return toolError("invalid_arguments", "That model is not available to this account; choose one that list_models lists.");
+  if (error instanceof Error && error.message === "platform_models_pending") return toolError("unavailable", "The model catalog is being updated; try again in a moment.");
   return toolError("internal_error", "The Agent operation could not be completed.");
 }

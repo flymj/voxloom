@@ -80,6 +80,13 @@ Events are the run-event log entries unchanged (`{readSeq, at, event}`), so the 
 disagree on what happened. The stream ends after the terminal event; a client that reconnects with the last id it saw
 gets no duplicates. Errors are `{code, message}` with a closed, contract-listed code set.
 
+**D4b — Models (2026-11-18, capability `models`, additive on revision 4).** `GET /api/agent/v1/models` answers which models an
+Agent can be given, for an app that lets its owner pick one (Flybots' New Agent dialog): `{models: [{modelId, label, default}]}`, the
+catalog `list_models` reads reduced to what may be shown, with `default` marking the model an Agent created without `model` follows
+(resolved from the account's provisions and catalog exactly as `create_agent` resolves it). Management preset only. An Agent created
+without `model` keeps following the default when it changes; a `modelId` from this list pins it. A model the account cannot use is
+refused by `create_agent` / `update_agent` as `invalid_arguments` with the reason.
+
 **D4a — Run activity (2026-11-16, capability `activity`, additive on revision 4).**
 `GET /api/agent/v1/runs/:id/activity?after=&limit=` answers what a run did, for the person who owns it: the model's
 thinking per turn, its tool calls with input and outcome, and the calls the run made to other Agents (who, state, what

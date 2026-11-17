@@ -8,6 +8,14 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+### Agent API: the models an Agent can be given (`capabilities.models`, SDK 1.4.5)
+
+- `GET /api/agent/v1/models` lists the caller's model catalog as `{modelId, label, default}` (management preset): what `create_agent` /
+  `update_agent` take as `model`, and which one an Agent created without a model follows. Never an endpoint, an upstream name or a key.
+  SDK: `listModels()`, `supportsModels(meta)`.
+- `create_agent` / `update_agent` with a model the account cannot use now answer `invalid_arguments` with the reason instead of an
+  internal error.
+
 ### Agent API: run activity (`capabilities.activity`, SDK 1.4.4)
 
 - `GET /api/agent/v1/runs/:id/activity?after=&limit=` answers what a run did, for the person who owns it: the model's thinking, its tool calls with their input and outcome, and the calls the run made to other Agents (who, state, what was asked and answered, and the callee's own run id). It is a bounded projection of the owner's step trace and collaboration record: no other trace step leaves, and no step detail is passed through as it is. Management-preset credential only (`scope_required` otherwise); a run of another account is `not_found`. The run event stream is unchanged, so channel cards and group conversations show exactly what they showed before. SDK: `runActivity`, `supportsActivity`. Additive on revision 4.

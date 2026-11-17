@@ -4,7 +4,7 @@
  */
 export const AGENT_API_PATH = "/api/agent/v1";
 export const AGENT_API_VERSION = { major: 1, revision: 4 } as const;
-export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, changeFields: true, activity: true } as const;
+export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, changeFields: true, activity: true, models: true } as const;
 
 export const AGENT_API_ROUTES = [
   { method: "GET", path: "/meta", auth: false },
@@ -28,6 +28,7 @@ export const AGENT_API_ROUTES = [
   { method: "POST", path: "/changes/:id", auth: true },
   { method: "POST", path: "/changes/:id/undo", auth: true },
   { method: "GET", path: "/skills", auth: true },
+  { method: "GET", path: "/models", auth: true },
 ] as const;
 
 /** Closed code set: removing or renaming one needs `v2`. */
@@ -112,6 +113,13 @@ export const AGENT_API_CHANGES = {
  * The owner's skill library (revision 4, `capabilities.librarySkills`): `GET /skills` lists what an Agent can be given. Attaching is a
  * Change (`attach_agent_skills`, confirm tier). Management-preset credential only; a row never carries a path.
  */
+/**
+ * The models an Agent can be given (`capabilities.models`): `GET /models` lists the caller's model catalog as `{models: [...]}`, one row
+ * per model: its id (what `create_agent` / `update_agent` take as `model`), a label, and whether it is the platform default. Never a
+ * provider endpoint, an upstream model name or a key. An Agent created without `model` follows the default (resolved on every run).
+ * Management-preset credential only (else `scope_required`).
+ */
+export const AGENT_API_MODELS = { rowKeys: ["default", "label", "modelId"], max: 128 } as const;
 export const AGENT_API_LIBRARY_SKILLS = { rowKeys: ["description", "level", "name"], levels: ["read", "write", "high"] } as const;
 /**
  * Run activity (`capabilities.activity`): `GET /runs/:id/activity?after=&limit=` answers what the run did, for the person who owns it:

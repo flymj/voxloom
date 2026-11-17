@@ -101,6 +101,7 @@
   ],
   "agentRowOptionalKeys": [
     "entry",
+    "modelId",
     "modelSource",
     "ownerLabel"
   ],
@@ -147,6 +148,7 @@
     "hostApprovals": true,
     "librarySkills": true,
     "management": true,
+    "models": true,
     "runs": true,
     "tokenStreaming": true
   },
@@ -386,6 +388,14 @@
     "input": 64000,
     "reply": 4000
   },
+  "models": {
+    "max": 128,
+    "rowKeys": [
+      "default",
+      "label",
+      "modelId"
+    ]
+  },
   "revision": 4,
   "routes": [
     {
@@ -452,6 +462,11 @@
       "method": "GET",
       "path": "/meta",
       "auth": false
+    },
+    {
+      "method": "GET",
+      "path": "/models",
+      "auth": true
     },
     {
       "method": "POST",
