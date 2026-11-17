@@ -17,7 +17,7 @@ import { BundleServiceError, type AgentBundleService } from "../bundle/service.t
 import { activityAgentCalls, activityItems, type ActivityAgentCall } from "./activity.ts";
 import { parseContext, renderRunInput, stripRenderedContext } from "./context.ts";
 import {
-  AGENT_API_ACTIVITY, AGENT_API_BUNDLE, AGENT_API_CAPABILITIES, AGENT_API_CHANGES, AGENT_API_ERRORS, AGENT_API_LIMITS, AGENT_API_PATH, AGENT_API_SSE, AGENT_API_VERSION, AgentApiError, type AgentApiErrorCode,
+  AGENT_API_ACTIVITY, AGENT_API_BUNDLE, AGENT_API_CAPABILITIES, AGENT_API_CHANGES, AGENT_API_ERRORS, AGENT_API_LIMITS, AGENT_API_MODELS, AGENT_API_PATH, AGENT_API_SSE, AGENT_API_VERSION, AgentApiError, type AgentApiErrorCode,
 } from "./contract.ts";
 
 export interface AgentApiOptions {
@@ -34,6 +34,8 @@ export interface AgentApiOptions {
    * absent the field is never present. The Agent API's own view is always one of the adapters asked.
    */
   deliveryAdapters?: () => readonly DeliveryAdapter[];
+  /** The caller's model catalog with the default marked (`GET /models`). Absent: that route answers `unavailable`. */
+  models?(principal: McpPrincipal): Array<{ modelId: string; label: string; default: boolean }>;
 }
 
 /** Requests of the bundle upload routes carry up to 72 MiB; the console's small body cap must not apply to them. */
@@ -203,6 +205,13 @@ export class AgentApiHttp {
         const listed = await this.options.service.librarySkills(principal);
         if (listed.kind === "refused") throw changeRefusal(listed.code, listed.message);
         return json({ skills: listed.skills });
+      }
+      if (head === "models" && rest.length === 1) {
+        allow("GET");
+        // What an Agent can be given as `model`: ids, labels and the default only. Management preset, like the other owner-door reads.
+        if (principal.preset !== "management") throw new AgentApiError("scope_required", "This operation requires a management-preset credential.");
+        if (this.options.models === undefined) throw new AgentApiError("unavailable", "The model catalog is unavailable.");
+        return json({ models: this.options.models(principal).slice(0, AGENT_API_MODELS.max) });
       }
       if (head === "agents" && rest.length === 4 && approvalId === "bundle") { allow("GET"); return await this.exportBundle(principal, id, action, url); }
       if (head === "bundles" && rest.length === 2 && (id === "preview" || id === "import")) { allow("POST"); return await this.uploadBundle(request, principal, id, url); }

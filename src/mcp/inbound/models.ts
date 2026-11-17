@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { prepareAccountTenant } from "../../accounts/tenant-layout.ts";
 import type { VoxLoomPaths } from "../../config/paths.ts";
-import { PROVISIONS_STATE_FILE, readProvisionsStateRoot, readSharedProvisionsRoot, resolveProvisionedModelId } from "../../config/provisions.ts";
+import { PROVISIONS_STATE_FILE, readProvisionsStateRoot, readSharedProvisionsRoot, resolveDefaultModel, resolveProvisionedModelId } from "../../config/provisions.ts";
 import { McpToolError } from "./tools.ts";
 
 const MAX_MODELS = 128;
@@ -52,4 +52,23 @@ export function listTenantModels(platformPaths: VoxLoomPaths, userId: string): A
       }];
     });
   } catch { throw new McpToolError("unavailable", "The model catalog is unavailable; retry after the account model configuration is ready."); }
+}
+
+/**
+ * The Agent API's `GET /models` rows: the same catalog as {@link listTenantModels}, reduced to what an app may show (id, label) and
+ * marked with the default an Agent created without `model` follows now. The default is resolved exactly as `create_agent` resolves it,
+ * from the account's own provisions and catalog; when it cannot be resolved no row is marked.
+ */
+export function listTenantModelChoices(platformPaths: VoxLoomPaths, userId: string): Array<{ modelId: string; label: string; default: boolean }> {
+  // No catalog yet means no model was added yet (a fresh install): an empty list, which is what an app shows as "add a model first".
+  // A catalog that exists but cannot be read is still `unavailable`.
+  if (!existsSync(join(prepareAccountTenant(platformPaths, userId).paths.root, "runtime", "runtime-models.json"))) return [];
+  const rows = listTenantModels(platformPaths, userId);
+  let defaultModelId: string | null = null;
+  try {
+    const tenant = prepareAccountTenant(platformPaths, userId).paths;
+    const config = JSON.parse(readFileSync(join(tenant.root, "runtime", "runtime-models.json"), "utf8")) as { catalog?: unknown };
+    if (typeof config.catalog === "object" && config.catalog !== null && !Array.isArray(config.catalog)) defaultModelId = resolveDefaultModel(tenant.root, config.catalog as Record<string, unknown>)?.modelId ?? null;
+  } catch { defaultModelId = null; }
+  return rows.map(row => ({ modelId: String(row.modelId), label: String(row.label), default: row.modelId === defaultModelId }));
 }

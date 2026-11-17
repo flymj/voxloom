@@ -766,6 +766,8 @@ export function ownedAgentPayload(ownerAccountId: string, agent: AgentDefinition
     revision: agent.revision, name: agent.displayName, access: agent.pzoneAccess, serviceProfile: agent.serviceProfile,
     kind: agent.kind, enabled: agent.enabled,
     modelSource: agent.modelId === PLATFORM_DEFAULT_MODEL_ID ? "platform_default" : "explicit",
+    // The pinned model's catalog id (what GET /models lists), for the owner only; an Agent that follows the default has none.
+    ...(agent.kind === "local" && agent.modelId !== PLATFORM_DEFAULT_MODEL_ID ? { modelId: agent.modelId } : {}),
     callable: { submitTask: agent.enabled && agent.kind === "local", getTask: true, update: true,
       ...(!agent.enabled ? { reason: "agent_disabled" } : {}) },
     ...(detail ? { definition: {

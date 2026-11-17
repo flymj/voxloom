@@ -112,6 +112,10 @@ withdrawing a share, unbinding a conversation, ...) are pending Changes too, and
 `run.changes` as an applied receipt, with `undoable` where the write has an inverse (restoring the Agent revision, or
 pausing and resuming, enabling and disabling, retiring and restoring a memory).
 
+**Choosing a model.** `client.listModels!()` (`supportsModels(meta)`) lists the models an Agent can be given as
+`{ modelId, label, default }`; never an endpoint or a key. Pass a `modelId` as `model` to `create_agent` or `update_agent`; leave
+`model` out and the Agent follows the default (the row marked `default`), also after the default changes.
+
 **Attaching library skills.** `client.listLibrarySkills!()` (`supportsLibrarySkills(meta)`) lists the owner's installed library
 skills as `{ name, description, level }`; there is never a path. Attaching them is a Change that waits for you:
 

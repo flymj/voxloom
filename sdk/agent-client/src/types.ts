@@ -19,6 +19,8 @@ export interface AgentInfo {
   callable: { submitTask: boolean; getTask: boolean; update: boolean; reason?: string };
   entry?: unknown;
   modelSource?: unknown;
+  /** The pinned model's id (one `listModels()` lists), on the owner's own Agents only; absent when the Agent follows the default model. */
+  modelId?: string;
   [key: string]: unknown;
 }
 
@@ -316,6 +318,8 @@ export interface AgentBackend {
   undoChange?(id: string): Promise<{ change: ChangeInfo; agentRevision: number | null }>;
   /** The skills in the owner's library an Agent can be given (revision 4, `capabilities.librarySkills`; see supportsLibrarySkills). Management-preset key. */
   listLibrarySkills?(): Promise<LibrarySkill[]>;
+  /** The models an Agent can be given, the default marked (`capabilities.models`; see supportsModels). Management-preset key. */
+  listModels?(): Promise<ModelChoice[]>;
   /**
    * What a run did: the model's thinking, its tool calls and the calls it made to other Agents (`capabilities.activity`; see supportsActivity).
    * Management-preset key, the caller's own run. Poll with `after: nextAfter` while the run is going. Optional: another backend does not have it.
@@ -359,3 +363,9 @@ export interface RunActivity { items: RunActivityItem[]; nextAfter: number; hasM
 
 /** A skill in the owner's library: never a path. `level` is its effective access level. */
 export interface LibrarySkill { name: string; description: string; level: "read" | "write" | "high" }
+
+/**
+ * A model an Agent can be given: `modelId` is what `create_agent` / `update_agent` take as `model`. `default`: the model an Agent created
+ * without `model` follows now (such an Agent keeps following the default when it changes). Never an endpoint, an upstream name or a key.
+ */
+export interface ModelChoice { modelId: string; label: string; default: boolean }

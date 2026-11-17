@@ -198,7 +198,7 @@ import type { PlatformPort } from "../control/operator-tools.ts";
 import { registryWorkbenchOpener } from "../control/installation-writes.ts";
 import { executeTenantTool } from "../control/tenant-tools.ts";
 import { createTenantToolClient } from "../control/tenant-client.ts";
-import { listTenantModels } from "../mcp/inbound/models.ts";
+import { listTenantModelChoices, listTenantModels } from "../mcp/inbound/models.ts";
 import { McpToolError, parseAgentRef, toolError, type McpPrincipal, type ToolOutcome } from "../control/catalog.ts";
 import { MCP_INBOUND_PATH, MCP_MAX_REQUEST_BYTES, TENANT_AGENT_TOOLS } from "../control/catalog.ts";
 import type { SelfRestoreAgent, SelfUpdateAgent } from "../accounts/personal-tools/self-config.ts";
@@ -1867,6 +1867,7 @@ export async function startAdminConsole(options: {
         // Whether a run's result reached its channel (outbox, task card, schedule record), read-only; the ledger exists only on the root console.
         deliveryAdapters: () => channelLedger === null ? [] : [createChannelDeliveryAdapter({ ledger: channelLedger }), createStreamDeliveryAdapter({ ledger: channelLedger }),
           createScheduleDeliveryAdapter({ store: service.schedules(), ledger: channelLedger })],
+        models: principal => listTenantModelChoices(options.paths, principal.userId),
         bundles: new AgentBundleService({
           paths: options.paths,
           tenantImport: (principal, args) => tenantClient.invokeInternal(principal, "import_agent_bundle", args),

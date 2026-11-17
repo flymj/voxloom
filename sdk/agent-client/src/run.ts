@@ -71,6 +71,11 @@ export function supportsActivity(meta: Meta): boolean {
   return meta?.capabilities?.activity === true;
 }
 
+/** True when the server lists the models an Agent can be given (the `models` capability). */
+export function supportsModels(meta: Meta): boolean {
+  return meta?.capabilities?.models === true;
+}
+
 /** True when the server lists the owner's skill library (the `librarySkills` capability). */
 export function supportsLibrarySkills(meta: Meta): boolean {
   return meta?.capabilities?.librarySkills === true;
