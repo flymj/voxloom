@@ -127,13 +127,13 @@ export interface PersonalRequestSource {
   agentApi?: { management: true } | undefined;
 }
 /**
- * Rehearsal marker. A rehearsal task is admitted with this `connectionScope` prefix and the `web` provider. The source
+ * Rehearsal marker. A rehearsal task is admitted with this `connectionScope` prefix and the `web` provider (or `mcp`, the Agent API door, which the service marks the same way). The source
  * is part of the immutable admission (and of the source dedupe key), so the mark is durable, cannot change after the
  * flag is turned off, and a replay of the same idempotency key in the other mode is a CONFLICT.
  */
 export const REHEARSAL_SCOPE_PREFIX = "rehearsal:";
 export function isRehearsalSource(source: { provider: string; connectionScope: string }): boolean {
-  return source.provider === "web" && source.connectionScope.startsWith(REHEARSAL_SCOPE_PREFIX);
+  return (source.provider === "web" || source.provider === "mcp") && source.connectionScope.startsWith(REHEARSAL_SCOPE_PREFIX);
 }
 export interface PersonalRequestAgent {
   ownerAccountId: string;

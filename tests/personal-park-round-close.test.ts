@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
 import { PersonalToolsService, type PersonalExecutorLink } from "../src/accounts/personal-tools/service.ts";
+import { personalDispatchLink } from "../src/admin/console-server.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { writeProvisionsRoot } from "../src/config/provisions.ts";
 
@@ -21,7 +22,7 @@ async function until(check: () => boolean | Promise<boolean>, what = "fixture di
 type Done = { status: string; resultText: string; waitingStatus?: string };
 type Dispatch = Parameters<PersonalExecutorLink["dispatchRun"]>[0];
 
-async function fixture(options: { park?: boolean; rounds: number; knowledge?: boolean }) {
+async function fixture(options: { park?: boolean; rounds: number; knowledge?: boolean; production?: boolean }) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-park-round-")));
   cleanup.push(() => removeBuiltinFixture(root));
   writeProvisionsRoot(root, { schemaVersion: 1, revision: 1, channels: [], providers: [{ providerId: "fixture", label: "Fixture", baseUrl: "http://127.0.0.1:9", apiKey: "synthetic-only", apiFormat: "openai", models: ["model"], sharedModels: ["model"] }] });
@@ -55,7 +56,7 @@ async function fixture(options: { park?: boolean; rounds: number; knowledge?: bo
     platformRoot: root, isUserEnabled: () => true,
     resolveAgent: () => ({ revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] }) as never,
     execution: {
-      paths: resolvePaths(root, {}), executor: { link: () => link, boundaryVerified: () => true },
+      paths: resolvePaths(root, {}), executor: { link: () => options.production === true ? personalDispatchLink(link as never) : link, boundaryVerified: () => true },
       loadAgent: () => ({ agentId: "agent-1", revision: 1, enabled: true, kind: "local", workspaceDirectories: [], instructions: "Be brief.", skills: [], modelId: "fixture.model", limits: {}, knowloomKbs: options.knowledge ? ["kb-1"] : [] }) as never,
       ...(options.knowledge ? { knowledge: async () => { knowledge.prepared++; return { grant: { serverId: "kb-server", url: "http://127.0.0.1:9", token: "t", kbIds: ["kb-1"] }, close: async () => { knowledge.closed++; } }; } } : {}),
     },
@@ -287,4 +288,35 @@ test("an open process intent at park time keeps the legacy shape: no release, sl
   expect(f.calls.dispatch).toHaveLength(1);
   f.done[1]!.resolve({ status: "completed", resultText: "FINAL" });
   await until(async () => (await f.status()) === "completed");
+});
+
+// Production wiring: console-server's adapter must forward the optional park members, or parkMode is always "legacy".
+test("through the console-server adapter a parked question closes the slot and writes a park record", async () => {
+  const f = await fixture({ rounds: 1, production: true });
+  await until(() => f.claims().some(c => c.phase === "bound"));
+  await f.park(1);
+  expect(f.claims()).toEqual([{ generation: 1, phase: "closed" }]);
+  expect(f.calls.release).toEqual(["ref-1"]);
+  const db = new Database(join(f.root, "control/personal-tools.sqlite"), { readonly: true });
+  try { expect(db.query("SELECT request_id FROM personal_task_parks WHERE request_id=?").all(f.id)).toHaveLength(1); } finally { db.close(); }
+});
+
+test("personalDispatchLink exposes exactly the members the source link provides, for every PersonalExecutorLink key", async () => {
+  const { PERSONAL_EXECUTOR_LINK_KEYS } = await import("../src/accounts/personal-tools/service.ts");
+  const full = Object.fromEntries(PERSONAL_EXECUTOR_LINK_KEYS.map(k => [k, () => k]));
+  const adapted = personalDispatchLink(full as never) as unknown as Record<string, unknown>;
+  for (const key of PERSONAL_EXECUTOR_LINK_KEYS) expect(typeof adapted[key]).toBe("function");
+  const { parkSupport: _a, releaseParkedRun: _b, ...partial } = full;
+  const adaptedPartial = personalDispatchLink(partial as never) as unknown as Record<string, unknown>;
+  expect(adaptedPartial.parkSupport).toBeUndefined();
+  expect(adaptedPartial.releaseParkedRun).toBeUndefined();
+  expect(typeof adaptedPartial.steerRun).toBe("function");
+});
+
+test("a link without park support traces one legacy-fallback note", async () => {
+  const f = await fixture({ rounds: 1, park: false });
+  await f.park(1);
+  const trace = await f.service.trace(f.user, f.id, { after: 0, limit: 200 });
+  const notes = JSON.stringify(trace).match(/park\.legacy_fallback/g) ?? [];
+  expect(notes).toHaveLength(1);
 });
