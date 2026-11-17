@@ -8,6 +8,10 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+### Agent API: run activity (`capabilities.activity`, SDK 1.4.4)
+
+- `GET /api/agent/v1/runs/:id/activity?after=&limit=` answers what a run did, for the person who owns it: the model's thinking, its tool calls with their input and outcome, and the calls the run made to other Agents (who, state, what was asked and answered, and the callee's own run id). It is a bounded projection of the owner's step trace and collaboration record: no other trace step leaves, and no step detail is passed through as it is. Management-preset credential only (`scope_required` otherwise); a run of another account is `not_found`. The run event stream is unchanged, so channel cards and group conversations show exactly what they showed before. SDK: `runActivity`, `supportsActivity`. Additive on revision 4.
+
 ### Builtin CLI builds pinned in the plugin manifest
 
 - The `deployment` dependency slot accepts an optional `versions` allow-list of semver builds: builtin `a1` pins `0.2.72` and `dws` pins `1.0.62`/`1.0.67` (both supported digital-twin builds), so those two packages move to `0.2.1` and the others stay `0.2.0`. After the Console serves, each pinned CLI runs one isolated `version` probe (2 s cap, whole process group killed on timeout, only the parsed semver reaches the log, never the raw banner) and reports 「matches / does not match the manifest pin」. It is advisory only: it cannot block boot, connect or execute, and it never enters the dependency-binding hash, because the bound `sha256` remains the enforcement boundary. A build whose version is unreadable is reported unreadable rather than matched. Existing installs keep their current builtin package until an administrator `bind`/`enable`s the new version. See `docs/plugins/README.md`.

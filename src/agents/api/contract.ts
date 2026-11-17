@@ -4,7 +4,7 @@
  */
 export const AGENT_API_PATH = "/api/agent/v1";
 export const AGENT_API_VERSION = { major: 1, revision: 4 } as const;
-export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, changeFields: true } as const;
+export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, changeFields: true, activity: true } as const;
 
 export const AGENT_API_ROUTES = [
   { method: "GET", path: "/meta", auth: false },
@@ -12,6 +12,7 @@ export const AGENT_API_ROUTES = [
   { method: "POST", path: "/runs", auth: true },
   { method: "GET", path: "/runs/:id", auth: true },
   { method: "GET", path: "/runs/:id/events", auth: true },
+  { method: "GET", path: "/runs/:id/activity", auth: true },
   { method: "POST", path: "/runs/:id/reply", auth: true },
   { method: "POST", path: "/runs/:id/approvals/:approvalId", auth: true },
   { method: "POST", path: "/runs/:id/cancel", auth: true },
@@ -112,6 +113,33 @@ export const AGENT_API_CHANGES = {
  * Change (`attach_agent_skills`, confirm tier). Management-preset credential only; a row never carries a path.
  */
 export const AGENT_API_LIBRARY_SKILLS = { rowKeys: ["description", "level", "name"], levels: ["read", "write", "high"] } as const;
+/**
+ * Run activity (`capabilities.activity`): `GET /runs/:id/activity?after=&limit=` answers what the run did, for the person who owns it:
+ * the model's thinking, its tool calls with their outcome, and the calls the run made to other Agents. A projection of the owner's
+ * step trace and collaboration record; management-preset credential only (else `scope_required`), the caller's own run only.
+ * `after` / `nextAfter` page the items (a cursor over the trace, not an item count); `agentCalls` is always the whole current list.
+ */
+export const AGENT_API_ACTIVITY = {
+  query: ["after", "limit"],
+  responseKeys: ["agentCalls", "hasMore", "items", "nextAfter"],
+  itemKinds: ["notice", "thinking", "tool"],
+  itemKeys: ["at", "kind", "seq"],
+  thinkingKeys: ["text"],
+  toolKeys: ["name", "phase"],
+  toolOptionalKeys: ["callId", "errorCode", "input", "output", "summary"],
+  toolPhases: ["called", "completed", "failed", "cancelled", "waiting_approval"],
+  noticeKeys: ["code"],
+  noticeCodes: ["model_failover", "model_retry"],
+  agentCallKeys: ["agent", "callId", "childRunId", "createdAt", "detached", "question", "reason", "remote", "request", "result", "state", "updatedAt"],
+  agentCallAgentKeys: ["agentId", "name", "ownerAccountId"],
+  agentCallStates: ["submitted", "running", "input_required", "auth_required", "completed", "failed", "cancelled", "unknown"],
+  agentCallsMax: 64,
+  page: { default: 200, max: 500 },
+  textMaxChars: 4_000,
+  previewMaxChars: 2_000,
+  summaryMaxChars: 300,
+  nameMaxChars: 128,
+} as const;
 export const AGENT_API_SSE = { runEvent: "run", errorEvent: "error", keepaliveMs: 8_000, pollMs: 250, statusMs: 1_000 } as const;
 
 /** Portable Agent bundle (`voxloom.agent-bundle.v1`) over HTTP; the format limits live in src/agents/bundle/format.ts. */

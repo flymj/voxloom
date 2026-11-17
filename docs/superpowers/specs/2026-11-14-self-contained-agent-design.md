@@ -80,6 +80,15 @@ Events are the run-event log entries unchanged (`{readSeq, at, event}`), so the 
 disagree on what happened. The stream ends after the terminal event; a client that reconnects with the last id it saw
 gets no duplicates. Errors are `{code, message}` with a closed, contract-listed code set.
 
+**D4a — Run activity (2026-11-16, capability `activity`, additive on revision 4).**
+`GET /api/agent/v1/runs/:id/activity?after=&limit=` answers what a run did, for the person who owns it: the model's
+thinking per turn, its tool calls with input and outcome, and the calls the run made to other Agents (who, state, what
+was asked and answered, the callee's own run id). It is a projection of the owner's step trace and the collaboration
+store (`src/agents/api/activity.ts`): only the listed kinds leave, no step detail is passed through as it is, and text
+was masked when the trace was written. Management preset only; another account's run is `not_found`. The run events
+above are deliberately unchanged: they also feed channel cards and group conversations, where tool names and model
+reasoning must not appear, so the richer view is a separate owner-only read rather than new event kinds.
+
 **D5 — Context.** `context` is a bounded list of `{kind: "selection" | "file" | "note", label, text}` the calling app
 supplies (editor selection, current file, working directory note). The server renders it into the task input in one
 fixed, fenced format so every consumer's context reaches the model the same way. Binary attachments use the existing

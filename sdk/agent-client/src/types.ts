@@ -316,7 +316,46 @@ export interface AgentBackend {
   undoChange?(id: string): Promise<{ change: ChangeInfo; agentRevision: number | null }>;
   /** The skills in the owner's library an Agent can be given (revision 4, `capabilities.librarySkills`; see supportsLibrarySkills). Management-preset key. */
   listLibrarySkills?(): Promise<LibrarySkill[]>;
+  /**
+   * What a run did: the model's thinking, its tool calls and the calls it made to other Agents (`capabilities.activity`; see supportsActivity).
+   * Management-preset key, the caller's own run. Poll with `after: nextAfter` while the run is going. Optional: another backend does not have it.
+   */
+  runActivity?(id: string, options?: { after?: number; limit?: number; signal?: AbortSignal }): Promise<RunActivity>;
 }
+
+/** One thing a run did (`capabilities.activity`). `seq` orders the items of one run; `at` is Unix milliseconds. Kinds a newer server adds arrive as they are. */
+export type RunActivityItem =
+  | { seq: number; at: number; kind: "thinking"; text: string }
+  | {
+    seq: number; at: number; kind: "tool";
+    /** `called`: the model asked for the tool (with `input`); the others are how that call ended or where it waits. */
+    phase: "called" | "completed" | "failed" | "cancelled" | "waiting_approval";
+    name: string;
+    /** The model's id of the call: the same on `called` and on its outcome. */
+    callId?: string; input?: string; summary?: string; output?: string; errorCode?: string;
+  }
+  | { seq: number; at: number; kind: "notice"; code: "model_failover" | "model_retry" }
+  | { seq: number; at: number; kind: string; [key: string]: unknown };
+
+/** A call the run made to another Agent. `childRunId` is that Agent's own run (its activity can be read the same way) when it runs on this server for the same account. */
+export interface RunAgentCall {
+  callId: string;
+  agent: { ownerAccountId: string; agentId: string; name: string | null };
+  remote: boolean;
+  /** submitted, running, input_required, auth_required, completed, failed, cancelled or unknown. */
+  state: string;
+  detached: boolean;
+  childRunId: string | null;
+  createdAt: number;
+  updatedAt: number;
+  reason: string | null;
+  request: string;
+  result: string | null;
+  question: string | null;
+}
+
+/** A page of a run's activity. Pass `nextAfter` as `after` to read on; `agentCalls` is always the whole current list. */
+export interface RunActivity { items: RunActivityItem[]; nextAfter: number; hasMore: boolean; agentCalls: RunAgentCall[] }
 
 /** A skill in the owner's library: never a path. `level` is its effective access level. */
 export interface LibrarySkill { name: string; description: string; level: "read" | "write" | "high" }

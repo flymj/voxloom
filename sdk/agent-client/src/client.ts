@@ -2,7 +2,7 @@ import { API_BASE_PATH, BUNDLE_MEDIA_TYPE, SSE_EVENT_NAMES } from "./constants.t
 import { AgentApiError, errorFromResponse } from "./errors.ts";
 import { readSse } from "./sse.ts";
 import { abortError, sleep } from "./util.ts";
-import type { AgentBackend, AgentInfo, ChangeInfo, ChangeTool, LibrarySkill, ChangeState, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunView, StartRunInput } from "./types.ts";
+import type { AgentBackend, AgentInfo, ChangeInfo, ChangeTool, LibrarySkill, ChangeState, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunActivity, RunView, StartRunInput } from "./types.ts";
 
 export interface AgentClientOptions {
   /** Server origin such as `http://127.0.0.1:47821`. */
@@ -151,6 +151,13 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
     listChangeTools: async () => (await json<{ tools: ChangeTool[] }>("/changes/tools")).tools,
     undoChange: async (id) => await json<{ change: ChangeInfo; agentRevision: number | null }>(`/changes/${encodeURIComponent(id)}/undo`, { method: "POST" }),
     listLibrarySkills: async () => (await json<{ skills: LibrarySkill[] }>("/skills")).skills,
+    runActivity: async (id, opts = {}) => {
+      const query = new URLSearchParams();
+      if (opts.after !== undefined) query.set("after", String(opts.after));
+      if (opts.limit !== undefined) query.set("limit", String(opts.limit));
+      const text = query.toString();
+      return await json<RunActivity>(`${runPath(id)}/activity${text === "" ? "" : `?${text}`}`, opts.signal === undefined ? {} : { signal: opts.signal });
+    },
     cancel: async (id) => (await json<{ run: RunView }>(`${runPath(id)}/cancel`, { method: "POST" })).run,
   };
 }

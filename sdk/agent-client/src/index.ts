@@ -3,11 +3,11 @@ export type { ErrorCode } from "./constants.ts";
 export { AgentApiError } from "./errors.ts";
 export { createAgentClient, MAX_STREAM_FAILURES } from "./client.ts";
 export type { AgentClientOptions } from "./client.ts";
-export { checkCompatible, conversation, run, supportsBundles, supportsChangeFields, supportsChanges, supportsConversations, supportsHostApprovals, supportsLibrarySkills, supportsManagement } from "./run.ts";
+export { checkCompatible, conversation, run, supportsActivity, supportsBundles, supportsChangeFields, supportsChanges, supportsConversations, supportsHostApprovals, supportsLibrarySkills, supportsManagement } from "./run.ts";
 export type { Conversation, RunHandle } from "./run.ts";
 export { createSseParser, readSse } from "./sse.ts";
 export type { SseMessage } from "./sse.ts";
 export { isKind } from "./types.ts";
 export type {
-  AgentBackend, AgentInfo, AgentRef, ApprovalInfo, BundleExport, ChangeField, ChangeInfo, ChangeItem, ChangeTool, ChangeItemAction, ChangeState, BundleImportOptions, BundleImportResult, BundleKnowledgeMode, BundleMemoryMode, BundlePlan, BundleWarning, ConversationHistory, ConversationInfo, ConversationTurn, EventsOptions, KnownRunEvent, LibrarySkill, LoggedRunEvent, McpApprovalInfo, Meta, RunContextItem, RunEvent, RunFile, RunView, SelfApprovalInfo, StartRunInput,
+  AgentBackend, AgentInfo, AgentRef, ApprovalInfo, BundleExport, ChangeField, ChangeInfo, ChangeItem, ChangeTool, ChangeItemAction, ChangeState, BundleImportOptions, BundleImportResult, BundleKnowledgeMode, BundleMemoryMode, BundlePlan, BundleWarning, ConversationHistory, ConversationInfo, ConversationTurn, EventsOptions, KnownRunEvent, LibrarySkill, LoggedRunEvent, McpApprovalInfo, Meta, RunActivity, RunActivityItem, RunAgentCall, RunContextItem, RunEvent, RunFile, RunView, SelfApprovalInfo, StartRunInput,
 } from "./types.ts";

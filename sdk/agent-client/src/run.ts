@@ -66,6 +66,11 @@ export function supportsChangeFields(meta: Meta): boolean {
   return meta?.capabilities?.changeFields === true;
 }
 
+/** True when the server answers what a run did: thinking, tool calls and calls to other Agents (the `activity` capability). */
+export function supportsActivity(meta: Meta): boolean {
+  return meta?.capabilities?.activity === true;
+}
+
 /** True when the server lists the owner's skill library (the `librarySkills` capability). */
 export function supportsLibrarySkills(meta: Meta): boolean {
   return meta?.capabilities?.librarySkills === true;
