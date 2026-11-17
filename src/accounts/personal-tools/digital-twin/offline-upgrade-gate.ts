@@ -1,6 +1,7 @@
 import { Database } from 'bun:sqlite';
-import { mkdirSync, rmdirSync, realpathSync, existsSync, openSync, readSync, closeSync, constants, lstatSync, fstatSync, writeFileSync, fsyncSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { mkdirSync, rmdirSync, realpathSync, existsSync, openSync, readSync, closeSync, constants, lstatSync, fstatSync, writeFileSync, fsyncSync, readdirSync, readlinkSync, readFileSync, appendFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {createHash,randomUUID} from 'node:crypto';
 import {readBootIdentity,type BootIdentity} from '../process-evidence.ts';
@@ -167,13 +168,178 @@ export function parseLinuxEvidenceForTest(input: LinuxEvidenceOutput): OfflineEv
   return {...parsed, supported:true, servicesDisabledAndStopped};
 }
 
+// ---- Linux host without systemd -------------------------------------------
+// A positively identified systemd-less Linux host may be accepted without
+// systemctl facts, but only on stronger direct evidence (see readNoSystemdEvidence).
+// There is no caller-supplied input: the probe below is a test seam only.
+export interface LinuxProbe {
+  systemctl(args: string[]): {status: number|null; stdout: string; stderr: string; errorCode?: string|undefined};
+  ps(): string;
+  exists(path: string): boolean;
+  readdir(path: string): string[];
+  readlink(path: string): string;
+  readFile(path: string): string;
+  homedir(): string;
+  statDir(path: string): {uid: number; mode: number};
+  ownUid: number;
+  binaryPaths: string[];
+  ownPid: number;
+}
+const realLinuxProbe = (): LinuxProbe => ({
+  systemctl: args => {
+    const r = spawnSync('/usr/bin/systemctl', args, {encoding:'utf8', timeout:10_000});
+    return {status:r.status, stdout:r.stdout ?? '', stderr:r.stderr ?? '', errorCode:(r.error as NodeJS.ErrnoException|undefined)?.code ?? (r.error ? 'ERR' : undefined)};
+  },
+  ps: () => command('/bin/ps', ['-ww','-axo','pid=,command=']),
+  exists: path => existsSync(path),
+  readdir: path => readdirSync(path),
+  readlink: path => readlinkSync(path),
+  readFile: path => readFileSync(path, 'utf8'),
+  homedir: () => homedir(),
+  statDir: path => { const st = lstatSync(path); return {uid: st.uid, mode: st.mode}; },
+  ownUid: process.getuid?.() ?? -1,
+  binaryPaths: [process.execPath, process.argv[1] ?? ''].filter(Boolean),
+  ownPid: process.pid,
+});
+const NO_SYSTEMD_BOOT = /System has not been booted with systemd|Failed to connect to (?:bus|system bus)/i;
+/** Positive detection only: no systemd runtime directory AND systemctl is absent or reports the documented not-booted outcome. */
+export function isLinuxWithoutSystemd(probe: LinuxProbe): boolean {
+  if (probe.exists('/run/systemd/system')) return false;
+  const r = probe.systemctl(['show', LINUX_UNITS[0]!, '--property=LoadState']);
+  if (r.errorCode === 'ENOENT') return true;
+  if (r.errorCode !== undefined || r.status === null) return false;
+  return r.status !== 0 && NO_SYSTEMD_BOOT.test(r.stderr);
+}
+export const NO_SYSTEMD_UNIT_DIRECTORIES = (home: string): string[] => [
+  '/etc/systemd/system', '/lib/systemd/system', '/usr/lib/systemd/system', '/usr/local/lib/systemd/system', '/run/systemd/system',
+  '/etc/systemd/user', '/lib/systemd/user', '/usr/lib/systemd/user', '/usr/local/lib/systemd/user',
+  join(home, '.config/systemd/user'), '/root/.config/systemd/user',
+];
+const refuse = (reason: string): never => { throw new Error(`twin_upgrade_not_quiescent:no_systemd_unproven:${reason}`); };
+const errorCode = (error: unknown): string => (error as NodeJS.ErrnoException)?.code ?? 'EUNKNOWN';
+function listOptional(probe: LinuxProbe, dir: string): string[] | null {
+  try { return probe.readdir(dir); }
+  catch (error) { if (errorCode(error) === 'ENOENT' || errorCode(error) === 'ENOTDIR') return null; return refuse(`unit_directory_unreadable:${dir}`); }
+}
+/** Entries named voxloom* (units, drop-in directories, wants/requires links), one level below a .wants/.requires/.d directory. */
+function voxloomUnitFiles(probe: LinuxProbe, dirs: string[]): string[] {
+  const found: string[] = [];
+  for (const dir of dirs) {
+    const entries = listOptional(probe, dir);
+    if (!entries) continue;
+    for (const name of entries) {
+      if (/^voxloom/i.test(name)) found.push(join(dir, name));
+      if (/\.(?:wants|requires|d)$/.test(name)) for (const inner of listOptional(probe, join(dir, name)) ?? []) if (/^voxloom/i.test(inner)) found.push(join(dir, name, inner));
+    }
+  }
+  return found;
+}
+const underRoot = (root: string, path: string): boolean => {
+  const clean = path.replace(/ \(deleted\)$/, '');
+  return clean === root || clean.startsWith(root.endsWith('/') ? root : root + '/');
+};
+class Unreadable extends Error {}
+const isCode = (error: unknown, ...codes: string[]): boolean => codes.includes(errorCode(error));
+/** Data root and control/ must be ours and not group/world writable, so a foreign non-root uid cannot write them. */
+function assertDirectoriesPrivate(probe: LinuxProbe, directories: string[]): void {
+  for (const directory of directories) {
+    let st: {uid: number; mode: number};
+    try { st = probe.statDir(directory); } catch { return refuse(`data_root_stat_failed:${directory}`); }
+    if (st.uid !== probe.ownUid || (st.mode & 0o022) !== 0) refuse(`data_root_permissions:${directory}`);
+  }
+}
+/** A process whose cwd/fd/maps are unreadable: only a clearly unrelated foreign-uid process may be skipped. */
+function classifyUnreadable(probe: LinuxProbe, pid: number, root: string, rootUid: number): void {
+  let status: string, cmdline: string;
+  try { status = probe.readFile(`/proc/${pid}/status`); cmdline = probe.readFile(`/proc/${pid}/cmdline`); }
+  catch (error) { if (isCode(error, 'ENOENT', 'ESRCH')) return; return refuse(`unreadable_process:${pid}:status_or_cmdline`); }
+  const uid = /^Uid:\s+(\d+)\s+(\d+)/m.exec(status);
+  if (!uid) return refuse(`unreadable_process:${pid}:uid_unparsed`);
+  if (Number(uid[1]) === rootUid || Number(uid[2]) === rootUid) return refuse(`unreadable_same_uid_process:${pid}`);
+  const text = cmdline.replace(/\0/g, ' ');
+  if (/voxloom|agent-executor|\bbun\b/i.test(text) || text.includes(root) || probe.binaryPaths.some(path => text.includes(path))) return refuse(`unreadable_voxloom_like_process:${pid}`);
+}
+/** Scan every other process's cwd, open files and mappings for the data root. Returns counts; unprovable processes refuse. */
+function scanProcesses(probe: LinuxProbe, root: string, rootUid: number): {scanned: number; skippedForeign: number} {
+  let entries: string[];
+  try { entries = probe.readdir('/proc'); } catch { return refuse('proc_unreadable'); }
+  const pids = entries.filter(name => /^\d+$/.test(name)).map(Number).filter(pid => pid !== probe.ownPid);
+  if (!entries.includes(String(probe.ownPid))) refuse('proc_missing_self');
+  let scanned = 0, skippedForeign = 0;
+  for (const pid of pids) {
+    const prefix = `/proc/${pid}`;
+    const guarded = <T>(read: () => T, what: string): T | undefined => {
+      try { return read(); } catch (error) {
+        const code = errorCode(error);
+        if (code === 'ENOENT' || code === 'ESRCH') return undefined; // exited while scanning
+        if (code === 'EACCES' || code === 'EPERM') throw new Unreadable(what);
+        return refuse(`process_scan_failed:${pid}:${what}`);
+      }
+    };
+    try {
+      const cwd = guarded(() => probe.readlink(`${prefix}/cwd`), 'cwd');
+      if (cwd === undefined) continue;
+      if (underRoot(root, cwd)) refuse(`data_root_cwd:${pid}`);
+      const fds = guarded(() => probe.readdir(`${prefix}/fd`), 'fd');
+      if (fds === undefined) continue;
+      for (const fd of fds) {
+        const target = guarded(() => probe.readlink(`${prefix}/fd/${fd}`), 'fd');
+        if (target !== undefined && underRoot(root, target)) refuse(`data_root_open_file:${pid}`);
+      }
+      const maps = guarded(() => probe.readFile(`${prefix}/maps`), 'maps');
+      if (maps === undefined) continue;
+      for (const line of maps.split('\n')) {
+        const match = /^\S+\s+\S+\s+\S+\s+\S+\s+\d+\s+(\/.*)$/.exec(line);
+        if (match && underRoot(root, match[1]!)) refuse(`data_root_mapped_file:${pid}`);
+      }
+      scanned++;
+    } catch (error) {
+      if (!(error instanceof Unreadable)) throw error;
+      classifyUnreadable(probe, pid, root, rootUid);
+      skippedForeign++;
+    }
+  }
+  return {scanned, skippedForeign};
+}
+let lastNoSystemdAudit: string | null = null;
+/** Audit line for the most recent accepted non-systemd evidence, consumed once by the CLI. */
+export function takeNoSystemdEvidenceAudit(): string | null { const value = lastNoSystemdAudit; lastNoSystemdAudit = null; return value; }
+function dataRootOf(databasePath: string): string {
+  const directory = dirname(databasePath);
+  return basename(directory) === 'control' ? dirname(directory) : directory;
+}
+export function readNoSystemdEvidence(databasePath: string, probe: LinuxProbe): OfflineEvidence {
+  const root = dataRootOf(databasePath);
+  const dirs = NO_SYSTEMD_UNIT_DIRECTORIES(probe.homedir());
+  const units = voxloomUnitFiles(probe, dirs);
+  if (units.length) refuse(`unit_files_present:${units.join(',')}`);
+  const controlDirectory = dirname(databasePath);
+  assertDirectoriesPrivate(probe, root === controlDirectory ? [root] : [root, controlDirectory]);
+  const {scanned, skippedForeign} = scanProcesses(probe, root, probe.ownUid);
+  lastNoSystemdAudit = `${new Date().toISOString()} twin-upgrade non-systemd evidence path used: no systemd detected; unit directories checked=${dirs.length} (no voxloom units); processes scanned=${scanned} (cwd, fd, maps vs ${root}); foreign processes skipped=${skippedForeign} (cmdline unrelated), root not provable; data root and control/ owned by uid ${probe.ownUid} and not group/world writable; kernel lease required`;
+  return {supported:true, servicesDisabledAndStopped:true, otherDatabaseHolders:[], oldWorkers:[]};
+}
+/** Append the audit line to the data root's evidence log; never replaces the refusal/success outcome. */
+function recordNoSystemdAudit(databasePath: string, outcome: string): void {
+  const line = lastNoSystemdAudit;
+  if (!line) return;
+  try { appendFileSync(join(dirname(databasePath), 'twin-upgrade-evidence.log'), `${line}; outcome=${outcome}\n`, {mode:0o600}); } catch { /* audit file is best-effort; the CLI also prints the line */ }
+}
+
 // Service/process facts are preliminary. Only an acquired kernel lease on the
 // SQLite FD can complete Linux evidence; no unreadable process is ignored.
-function readLinuxManagedEvidence(databasePath:string): OfflineEvidence {
-  const units = [true,false].flatMap(user => LINUX_UNITS.map(unit => command('/usr/bin/systemctl', [...(user ? ['--user'] : []), 'show', unit, '--property=LoadState,ActiveState,SubState,UnitFileState'], [0,1,4])));
-  const evidence=parseLinuxEvidenceForTest({units,holders:'',processes:command('/bin/ps',['-ww','-axo','pid=,command=']),ownPid:process.pid});
+export function readLinuxManagedEvidenceWith(databasePath:string, probe: LinuxProbe): OfflineEvidence {
+  if (isLinuxWithoutSystemd(probe)) return readNoSystemdEvidence(databasePath, probe);
+  const run = (args: string[]): string => {
+    const r = probe.systemctl(args);
+    if (r.errorCode !== undefined || r.status === null || ![0,1,4].includes(r.status)) throw new Error('twin_upgrade_evidence_unavailable');
+    return r.stdout;
+  };
+  const units = [true,false].flatMap(user => LINUX_UNITS.map(unit => run([...(user ? ['--user'] : []), 'show', unit, '--property=LoadState,ActiveState,SubState,UnitFileState'])));
+  const evidence=parseLinuxEvidenceForTest({units,holders:'',processes:probe.ps(),ownPid:probe.ownPid});
   return {...evidence,oldWorkers:evidence.oldWorkers.filter(pid=>!isProvenSeparateLinuxDeployment(databasePath,pid))};
 }
+function readLinuxManagedEvidence(databasePath:string): OfflineEvidence { return readLinuxManagedEvidenceWith(databasePath, realLinuxProbe()); }
 function readOfflineEvidence(databasePath: string,lease?:KernelLease,inTransaction=false): OfflineEvidence {
   if (process.platform === 'linux') {
     if(!lease)throw Error('twin_upgrade_kernel_lease_required');
@@ -222,7 +388,10 @@ export function runOfflineTwinUpgrade(databasePath: string, migrate: (db: Databa
 
 function runOfflineUpgradeSession(databasePath:string,transaction:(db:Database,evidence:EvidenceReader)=>void):void {
   const canonicalPath = realpathSync(databasePath);
+  lastNoSystemdAudit = null;
   withLease(dirname(canonicalPath), () => {
+   let outcome = 'refused_or_failed';
+   try {
     assertEvidence(process.platform==='linux'?readLinuxManagedEvidence(canonicalPath):readOfflineEvidence(canonicalPath));
     // SQLite must not recover a hot journal or WAL as an effect of a refused gate.
     if (['-wal', '-shm', '-journal'].some(suffix => existsSync(canonicalPath + suffix))) throw new Error('twin_upgrade_database_needs_recovery');
@@ -239,6 +408,8 @@ function runOfflineUpgradeSession(databasePath:string,transaction:(db:Database,e
       transaction(db,evidence);
       try{assertEvidence(evidence());}catch(cause){throw Error('twin_upgrade_commit_evidence_lost',{cause});}
     } finally { try{closeDatabase();}finally{kernel?.afterDatabaseClose();} }
+    outcome = 'committed';
+   } finally { recordNoSystemdAudit(canonicalPath, outcome); }
   });
 }
 
@@ -303,6 +474,7 @@ function maintenance<T>(databasePath:string,readEvidence:(path:string)=>OfflineE
  const canonical=realpathSync(databasePath);
  return withLease(dirname(canonical),()=>{
   const productionReader=readEvidence===readOfflineEvidence;
+  lastNoSystemdAudit=null;
   const nativeLinux=process.platform==='linux'&&(productionReader||kernelForTest);
   assertEvidence(nativeLinux&&productionReader?readLinuxManagedEvidence(canonical):readEvidence(canonical));
   if(['-wal','-shm','-journal'].some(s=>existsSync(canonical+s)))throw Error('twin_upgrade_database_needs_recovery');
@@ -355,6 +527,7 @@ function maintenance<T>(databasePath:string,readEvidence:(path:string)=>OfflineE
    return syncResult(handler(session));
   }finally{
    let cleanupFailure:unknown;
+   recordNoSystemdAudit(canonical,'maintenance_session_ended');
    try{kernel?.assert(db.inTransaction);}catch(error){cleanupFailure=error;}
    try{closeDatabase();}catch(error){cleanupFailure??=error;}
    try{kernel?.afterDatabaseClose();}catch(error){cleanupFailure??=error;}

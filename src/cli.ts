@@ -3205,6 +3205,7 @@ export async function runCli(
           const options=parseOptions(args.slice(2),["--nonce"],[]);
           maintenanceCommand={action,nonce:required(options,"--nonce")};
         } else throw Error("twin-quarantine requires prepare, apply or resume");
+        const {takeNoSystemdEvidenceAudit} = await import("./accounts/personal-tools/digital-twin/offline-upgrade-gate.ts");
         try {
           const outcome=withOfflineTwinMaintenance(join(invocation.paths.root,"control","personal-tools.sqlite"),session=>executeQuarantineMaintenance(session,maintenanceCommand),personalTwinQuarantineMigration);
           return success(outcome,invocation.json);
@@ -3212,13 +3213,17 @@ export async function runCli(
           if(!(error instanceof QuarantinePostFenceFailure))throw error;
           const report={code:"runtime_quarantine_post_fence_failure",authority:"revoked",physicalCleanup:"unknown",receiptNonce:error.receiptNonce,backup:error.backup};
           return {code:2,stdout:invocation.json?JSON.stringify(report):"",stderr:`历史请求已永久撤权，物理清理仍未知。请保留隔离凭证 ${error.receiptNonce}，仅从撤权后备份恢复：${error.backup?.path??"备份尚未完成；保持离线，先重试备份。"}`};
-        }
+         } finally { const audit = takeNoSystemdEvidenceAudit(); if (audit) process.stderr.write(`AUDIT ${audit}\n`); }
       }
       if (args[0] === "twin-upgrade") {
         const options=parseOptions(args.slice(1), [], ["--preserve-runtime-fences"]);
         const { upgradePersonalTwinDatabase } = await import("./accounts/personal-tools/control-store.ts");
-        upgradePersonalTwinDatabase(invocation.paths.root,{preserveRuntimeFences:options.flags.has("--preserve-runtime-fences")});
-        return success(invocation.json ? { migrated: true } : "Personal digital twin schema upgraded.", invocation.json);
+        const { takeNoSystemdEvidenceAudit } = await import("./accounts/personal-tools/digital-twin/offline-upgrade-gate.ts");
+        try {
+          upgradePersonalTwinDatabase(invocation.paths.root,{preserveRuntimeFences:options.flags.has("--preserve-runtime-fences")});
+        } catch (error) { const failed = takeNoSystemdEvidenceAudit(); if (failed) process.stderr.write(`AUDIT ${failed}\n`); throw error; }
+        const audit = takeNoSystemdEvidenceAudit();
+        return success(invocation.json ? { migrated: true, ...(audit ? { evidenceAudit: audit } : {}) } : `Personal digital twin schema upgraded.${audit ? `\nAUDIT ${audit}` : ""}`, invocation.json);
       }
       if (args[0] === "trace") {
         const options = parseOptions(args.slice(1), ["--task", "--user", "--after", "--limit", "--correlation"], ["--errors"]);
