@@ -20,6 +20,7 @@
  * a draft is created only by `TwinDelivery.accept`, which owns the authority capture the draft must carry.
  */
 import type { DeliveryAdapter, DeliveryReceipt } from "../delivery-port.ts";
+import type { RunOutcomeKind } from "../run-outcome-kind.ts";
 import type { TwinDraft, TwinDraftStatus } from "./model.ts";
 import type { TwinStore } from "./store.ts";
 
@@ -43,13 +44,22 @@ export function twinDraftState(draft: Pick<TwinDraft, "status" | "receipt" | "up
 /**
  * What the task view's `outcomeKind` takes from the twin store, so the view and the port agree: a draft awaiting the owner's
  * approval is a held result (`needs_decision`); a draft the host chose not to send (rejected, cancelled, expired) or a completed
- * `observed_without_reply` fact is `silent`; anything else leaves the ordinary decision (a sent draft is a `notify`).
+ * `observed_without_reply` fact is `silent`; a draft whose send `failed` is `failed` and one that ended `unknown` is `uncertain` (never `notify`, never `silent`, as the adapter's
+ * states say); anything else leaves the ordinary decision (a sent draft is a `notify`).
  */
-export function twinOutcomeHint(store: Pick<TwinStore, "deliveryForTask" | "deliveryResultFacts">, taskId: string): { held: boolean; silent: boolean } {
+export function twinOutcomeHint(store: Pick<TwinStore, "deliveryForTask" | "deliveryResultFacts">, taskId: string): { held: boolean; silent: boolean; failed: boolean; uncertain: boolean } {
+  const none = { held: false, silent: false, failed: false, uncertain: false };
   const draft = store.deliveryForTask(taskId);
-  if (draft !== null) return { held: draft.status === "awaiting_approval", silent: draft.status === "rejected" || draft.status === "cancelled" || draft.status === "expired" };
+  if (draft !== null) return { ...none, held: draft.status === "awaiting_approval", silent: draft.status === "rejected" || draft.status === "cancelled" || draft.status === "expired",
+    failed: draft.status === "failed", uncertain: draft.status === "unknown" };
   const fact = store.deliveryResultFacts(taskId).at(-1);
-  return { held: false, silent: fact !== undefined && fact.status === "completed" && fact.reason === "observed_without_reply" };
+  return { ...none, silent: fact !== undefined && fact.status === "completed" && fact.reason === "observed_without_reply", failed: fact !== undefined && fact.status === "failed" };
+}
+
+/** Refines the ordinary decision with the twin hint: failed and uncertain are never reported as a notify or silent (decision 6). */
+export function refineTwinOutcome(decided: RunOutcomeKind | null, hint: ReturnType<typeof twinOutcomeHint>): RunOutcomeKind | null {
+  if (decided !== "notify") return decided;
+  return hint.uncertain ? "uncertain" : hint.failed ? "failed" : hint.silent ? "silent" : decided;
 }
 
 export function createTwinDeliveryAdapter(ports: { store: Pick<TwinStore, "deliveryForTask" | "deliveryResultFacts" | "recordTwinResult">; now?: () => number }): DeliveryAdapter {

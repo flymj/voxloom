@@ -1,5 +1,5 @@
 import type { scheduleStreamFence } from "../accounts/personal-tools/schedule-conversation.ts";
-import { isSilentResult } from "../accounts/personal-tools/run-outcome-kind.ts";
+import { planResult } from "../accounts/personal-tools/delivery-port.ts";
 import type { ReplyWindow } from "./personal-reply-reaction.ts";
 import { cardPage, cardStartSeq } from "../accounts/personal-tools/run-events/card-segment.ts";
 import { failureText } from "../accounts/personal-tools/channel-messages.ts";
@@ -480,7 +480,9 @@ export class StreamDeliveryPump {
     if (terminal.kind !== "terminal" || terminal.code !== "completed" || terminal.resultOutputId === undefined || events.some(e => e.event.kind === "question")) return "send";
     let body: string | null = null;
     try { body = this.#log.finalBody(record.intakeId); } catch { body = null; }
-    return body !== null && isSilentResult(body) ? "silent" : "notify";
+    // A scheduled occurrence is proactive work, so silence is allowed; the rule table says whether to send nothing, pace or send at once.
+    const plan = planResult({ status: "completed", text: body, silenceAllowed: true, proactive: true });
+    return plan?.action === "suppress" ? "silent" : plan?.pacing === "apply" ? "notify" : "send";
   }
 
   /**

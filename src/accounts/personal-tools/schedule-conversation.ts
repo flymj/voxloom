@@ -5,6 +5,7 @@ import type { ChannelSender, ChannelTaskLedger, IntakeView } from './channel-led
 import { SelfExecutionError } from './self-protocol.ts';
 import type { ConversationDestination, PersonalScheduleStore, ScheduleDeliveryOutcome, ScheduleRecord } from './schedule-store.ts';
 import { type ScheduleExecutionSource, type ScheduleConversationSource } from './schedule-source.ts';
+import { planDelivery } from './delivery-port.ts';
 import { contentDigest, decide, mergeNotification, type AttentionPolicy } from './attention-policy.ts';
 import { destinationKey, type AttentionItem } from './attention-store.ts';
 
@@ -278,6 +279,9 @@ export function scheduleStreamFence(delivery: ScheduleConversationDelivery) {
     pace: (record: { intakeId: string }, body: string, now: number): SchedulePace => {
       const intake = intakeFor(record), origin = intake?.scheduleOrigin;
       if (!delivery.ports.attention || !intake || !origin || body.trim() === '') return { action: 'deliver' };
+      // The rule table decides that this result (a proactive, unrequested notify) is paced at all; `decide` then picks the pacing action.
+      const paceable = planDelivery({ kind: 'outcome', outcomeKind: 'notify', proactive: true });
+      if (paceable.action !== 'send' || paceable.pacing !== 'apply') return { action: 'deliver' };
       const store = delivery.ports.store, attention = store.attention();
       const occurrence = store.occurrence(origin.scheduleId, origin.scheduledFor);
       const schedule = occurrence?.schedule;

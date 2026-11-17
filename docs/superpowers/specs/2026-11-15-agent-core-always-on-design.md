@@ -190,7 +190,7 @@ Runtime answers and is specified when those are in.
   `needs_decision` (the `held` input of `decideOutcomeKind`, derived by `twinOutcomeHint` from `twin_drafts`, read only and only for
   `digital_twin` sources); `notify` once sent or accepted; `silent` for rejected, cancelled, expired drafts and the
   `observed_without_reply` fact, matching the twin delivery adapter's `suppressed`. The Agent API view and `delivery` use the same
-  `outcomeKind`. A `failed` or `unknown` draft still reads `notify` on the view (the adapter says failed or uncertain); not unified.
+  `outcomeKind`. A draft whose send `failed` (or a failed result fact) reads `failed` and one that ended `unknown` reads `uncertain` (`refineTwinOutcome`), matching the adapter's failed and uncertain; neither is ever `notify` or `silent`.
   (2) A continuous task's silent waiting cycle now updates the DingTalk loop card in place to the loop's current waiting state
   (status, next check, summary) and posts no message. Evidence that an update does not notify: it is `PUT /v1.0/card/streaming` on the
   existing `outTrackId` with no recipient or alert field (only the card creation and delivery call addresses a person), and the same
@@ -320,6 +320,8 @@ a missing task is a `conflict`; an unavailable service (the executor link not co
 `retry_later`. Wired through it today: the question-card consumer (choice), the channel answer path and the Workbench decision pass in the
 coordinator, the A2A reply, and the Agent API reply and approval. Each keeps its own retry policy on `retry_later` (the consumer's bounded
 window, the coordinator's five tries on `UNAVAILABLE`, the API's 503, A2A's "not accepting" status).
+
+Edges that consult the rule table (`planResult` = `decideOutcomeKind` then `planDelivery`; behaviour and durable mechanisms unchanged, tests/delivery-rule-table.test.ts): the schedule hold in `stream-pump.ts` (`#scheduleHold`: silent, paced or send at once), the loop-cycle quiet branch in `channel-coordinator.ts`, the task-page schedule silent settle in `service.ts`, the twin's `NO_REPLY` branches in `digital-twin/delivery.ts`, and the pacing gate in `schedule-conversation.ts` (`pace` asks `planDelivery` before `decide`). `attention-policy.ts` `isAttentionExempt` is the pacing predicate `planDelivery` itself uses, so `decide` and the table cannot differ. The task view's `outcomeKind` uses the same vocabulary (`decideOutcomeKind`, `refineTwinOutcome`). `createDeliveryPort` itself is not wired at these edges: they are pulled by durable mechanisms (the pump tick, the dispatcher, `TwinDelivery`) that already own the record and the send, while `DeliveryPort.deliver` creates a new send through an adapter, and the twin and schedule adapters do not offer `deliver`. The port object remains the contract for adapters, receipts and `collect`; the decision is what is shared.
 
 Still adapter-specific, by design: the retry and backoff rules of each mechanism; who sends (the pump, the dispatcher, `TwinDelivery`, the
 client polling the view); `ack` and provider receipts the outbox does not store; and one gap stated rather than papered over. The Agent API view has no send to

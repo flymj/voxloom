@@ -8,7 +8,7 @@ import { loopCycleInput } from "../../loops/checkpoint-state.ts";
 import { allowsTrustedTwinHostExecution } from "./digital-twin/execution-policy.ts";
 import { buildTwinBatchInput, readTwinBatchInput } from "./digital-twin/batch-input.ts";
 import { TwinAdmissionInvalidError } from "./digital-twin/admission.ts";
-import { twinOutcomeHint } from "./digital-twin/delivery-adapter.ts";
+import { refineTwinOutcome, twinOutcomeHint } from "./digital-twin/delivery-adapter.ts";
 import { TwinHost } from "./digital-twin/composition.ts";
 import type { MonitorCompletionInput, MonitorModelResolution } from "./digital-twin/monitor-model.ts";
 import { TwinResourceAuthority } from "./digital-twin/resource-authority.ts";
@@ -81,7 +81,8 @@ import { dispatchNeverReachedExecutor, dispatchCleanupOf } from "../../executor/
 import type { RuntimeHost, GenericRunInput, RuntimeOutputEvent, RuntimeRunOptions, RuntimeRunResult } from "../../runtime/runtime-host.ts";
 import { unavailablePersonalActionDriver, type PersonalActionDriver, type PersonalExecutionEvent } from "./action-driver.ts";
 import { reconcileInstructionBlocks } from "../../runtime/instruction-blocks.ts";
-import { INTERRUPTED_BY_RESTART, decideOutcomeKind, isInterruptedReason, isSilentResult, silenceAllowed, type RunOutcomeKind } from "./run-outcome-kind.ts";
+import { planResult } from "./delivery-port.ts";
+import { INTERRUPTED_BY_RESTART, decideOutcomeKind, isInterruptedReason, silenceAllowed, type RunOutcomeKind } from "./run-outcome-kind.ts";
 import { silentRunInstructions } from "./silent-run-instructions.ts";
 import { enabledTextGuards, orderInstructionBlocks, type AgentTeam, type InstallationTextGuards } from "../../domain.ts";
 import { AGENT_CALL_LIMITS, DEFAULT_AGENT_CALL_LIMITS } from "./agent-call-limits.ts";
@@ -4476,7 +4477,7 @@ export class PersonalToolsService implements PersonalHttpService {
   /** Terminal: nothing is decidable, resumable or answerable from here. Idempotent. */
   /** A task-page occurrence that ended with the no-reply sentinel is recorded silent instead of delivered (conversation ones settle in the stream pump). */
   #settleSilentSchedule(tracked: Tracked, text: string | null): void {
-    if (text === null || !isSilentResult(text) || tracked.authority.requester.kind !== "schedule") return;
+    if (text === null || planResult({ status: "completed", text, silenceAllowed: true, proactive: true })?.action !== "suppress" || tracked.authority.requester.kind !== "schedule") return;
     try {
       const userId = principalAccountId(tracked.authority);
       const origin = this.#store.readRequest(userId, tracked.requestId).source.schedule;
@@ -4499,12 +4500,12 @@ export class PersonalToolsService implements PersonalHttpService {
     let loopCycle = false;
     if (status === "completed" && source.schedule === undefined) { try { loopCycle = this.#store.loops().byCycleRequest(taskId) !== null; } catch { /* not a loop cycle */ } }
     // A twin task's result may be held as a draft for the owner, or deliberately not sent (the twin store is the authority).
-    let twin = { held: false, silent: false };
+    let twin = { held: false, silent: false, failed: false, uncertain: false };
     if (status === "completed" && source.provider === "digital_twin") { try { twin = twinOutcomeHint(this.#store.digitalTwins(), taskId); } catch { /* an unreadable store leaves the ordinary outcome */ } }
     const decided = decideOutcomeKind({ status, text, silenceAllowed: silenceAllowed({ schedule: source.schedule, loopCycle, provider: source.provider }), held: twin.held,
       unproven: status === "completed" && this.#operations.list(taskId).some(operation => operation.outcome === "unknown"),
       interrupted: status === "failed" && isInterruptedReason(this.#terminalReason(taskId)) });
-    const kind = decided === "notify" && twin.silent ? "silent" : decided;
+    const kind = refineTwinOutcome(decided, twin);
     return kind === null ? {} : { outcomeKind: kind };
   }
   #finish(tracked: Tracked, final: Final, reason: string = final): Promise<void> {

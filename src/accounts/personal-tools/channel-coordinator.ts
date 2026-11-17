@@ -4,7 +4,7 @@ import { blockedLoopNotice, loopBlockDedupeKey } from "../../loops/block-notice.
 import { loopResumeNotice } from "../../loops/resume-notice.ts";
 import type { LoopRecord } from "../../loops/store.ts";
 import { loopConversationKey, queueChannelSteering } from "../../loops/channel-steering.ts";
-import { isSilentResult } from "./run-outcome-kind.ts";
+import { planResult } from "./delivery-port.ts";
 import { ConversationFollowupStore, conversationLaneKey, type ConversationFollowupRow, type RetainedFollowupIntent } from "./conversation-followups.ts";
 import type { ConversationFollowup, FollowupReceipt, FollowupRoute } from "../../runtime/conversation-followups.ts";
 import { collectPublicConversation } from "./channel-public-context.ts";
@@ -1736,7 +1736,7 @@ export class ChannelTaskCoordinator {
       // current waiting state, because a DingTalk card update (PUT /v1.0/card/streaming on the existing outTrackId) carries no recipient or
       // alert and is how every progress chunk and waiting cycle already reaches the card; otherwise it would keep the in-progress rendering.
       // A stream that has produced no card content yet (target version 0) gets none from a silent cycle, since that would post a message.
-      const quiet = loop.status === "waiting" && outcome.status === "completed" && outcome.resultText !== null && isSilentResult(outcome.resultText);
+      const quiet = loop.status === "waiting" && outcome.status === "completed" && planResult({ status: "completed", text: outcome.resultText, silenceAllowed: true, proactive: true })?.action === "suppress";
       if (w.mode === "streaming" && w.intake.provider === "dingtalk") {
         const record = this.#p.ledger.streamRecord(w.streamId);
         const refresh = !quiet || (record !== null && record.targetVersion > 0);
