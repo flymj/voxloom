@@ -3986,10 +3986,14 @@ export class PersonalToolsService implements PersonalHttpService {
         const packages=await buildPluginResourceTransfers(captured.entries.map(e=>this.#store.plugins().version(e.ref).pkg));
         let preparation:PluginPreparationFact|null=null;
         const accounts=this.#store.accounts(pluginUserId);
+        // A continued round (a park closed the previous one) keeps offering the commands the run was started with, as the legacy in-memory
+        // wait did: the account's state is judged when a command executes (native CLI host: plugin_account_unavailable, never a new
+        // generation's authority), so a moved account reads as that typed refusal, not as a command missing from PATH.
+        const continuedRound = tracked.runRound > 1 && sharedScope === null;
         plugins={
           packages,
           snapshot:captured.entries.map(e=>({ref:e.ref,skillIds:e.skillIds,preparation:null,
-            commandBindings:input.chatIsolation!==true && (nativeBridge || (sharedScope!==null && tracked.sharedPlugins!.check(e.ref.pluginId,"high").ok)) && (this.#store.plugins().version(e.ref).pkg.definition.auth===null || e.accountGeneration!==null && accounts.some(a=>a.provider===e.ref.pluginId&&a.state==="connected"&&a.generation===e.accountGeneration))?e.commandBindings:[]})),
+            commandBindings:input.chatIsolation!==true && (nativeBridge || (sharedScope!==null && tracked.sharedPlugins!.check(e.ref.pluginId,"high").ok)) && (this.#store.plugins().version(e.ref).pkg.definition.auth===null || continuedRound || e.accountGeneration!==null && accounts.some(a=>a.provider===e.ref.pluginId&&a.state==="connected"&&a.generation===e.accountGeneration))?e.commandBindings:[]})),
           prepared:fact=>{
             if(tracked.final!==null || tracked.retired || this.#revoked(tracked))throw Error("plugin_preparation_invalid");
             this.#store.snapshots().recordPreparation(pluginRequestId,packages,fact);preparation=fact;

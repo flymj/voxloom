@@ -36,7 +36,10 @@ describe("the catalog", () => {
     const admin = chatControlNamespaces().find(group => group.namespace === "voxloom_admin")!;
     expect(admin.tools.map(tool => tool.name)).toEqual(expect.arrayContaining(["search", "invoke"]));
     for (const group of chatControlNamespaces()) expect(group.tools.length).toBeLessThanOrEqual(32);
-    expect(admin.tools.length).toBeLessThanOrEqual(27);
+    // search/invoke exist so the admin namespace does not have to grow without bound: it holds the tools the model asks for by
+    // name (29 incl. the pacing get/set_attention_policy owner requests) and leaves headroom under the Runtime's 32 cap above.
+    // Raise this only together with a conscious decision to put another tool in front of the model.
+    expect(admin.tools.length).toBeLessThanOrEqual(29);
   });
 });
 
