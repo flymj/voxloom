@@ -5144,6 +5144,8 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   /** Whether the task is durably parked on a question (it is waiting for its owner, not lost). */
+  /** A run of this process still executing: a late scheduler takeover must not recover its loop cycle as uncertain. */
+  hasLiveRun(requestId: string): boolean { const run = this.#tracked.get(requestId); return run !== undefined && run.final === null && !run.retired; }
   hasParkedTask(requestId: string): boolean { return this.#tracked.get(requestId)?.roundClosed === true || this.#parkOf(requestId) !== null; }
 
   /**

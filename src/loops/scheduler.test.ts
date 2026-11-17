@@ -161,3 +161,49 @@ test("a resumed loop whose authority is still revoked is paused, not run", async
  expect(admitted).toBe(0);
  expect(store.get(loop.loopId)).toMatchObject({status:"paused",lastError:"Execution authority revoked"});
 });
+
+test("a scheduler started under a previous process's live lease is not fenced, claims nothing until the lease expires, then schedules once", async () => {
+  const db = new Database(":memory:"), store = new LoopStore(db);
+  try {
+    expect(store.acquireScheduler("dead-process", 0, 30_000).acquired).toBe(true);
+    const admitted: string[] = [];
+    const port = { authorize: async () => true, admit: async (l: { loopId: string }) => { admitted.push(l.loopId); }, parked: (l: { requestId: string | null }) => l.requestId === "live-run" };
+    const a = new LoopScheduler(store, port), b = new LoopScheduler(store, port);
+    a.recover(1_000); b.recover(1_000);
+    // Window: neither holds the lease, neither has lost one, so run loop tools (guarded by !lostLease) stay available.
+    expect(a.ownsLease(1_000)).toBe(false);
+    expect(a.lostLease(1_000)).toBe(false);
+    // A run admitted in the window starts a loop (store operation, no lease needed) and a cycle waits.
+    const loop = store.start({ conversationKey: "c", agentId: "a", goal: "g", source: {}, sessionKey: "s", requestId: "live-run", now: 1_000 });
+    store.wait(loop.loopId, 1, { wakeAt: 20_000, checkpoint: "x", summary: "x" }, 1_000);
+    expect(await a.tick(25_000)).toBe(false);
+    expect(await b.tick(25_000)).toBe(false);
+    expect(admitted).toEqual([]);
+    // The loop's own run is still live: a late takeover must not block it as uncertain.
+    expect(store.get(loop.loopId)?.status).toBe("running");
+    store.settle(loop.loopId, 1, "live-run", 26_000);
+    // Previous lease expired: exactly one scheduler claims the cycle.
+    const results = [await a.tick(31_000), await b.tick(31_000)];
+    expect(results.filter(Boolean)).toHaveLength(1);
+    expect(admitted).toHaveLength(1);
+    expect(a.ownsLease(31_000)).toBe(true);
+    expect(b.ownsLease(31_000)).toBe(false);
+    // Once another owner takes the lease over, the former holder is fenced.
+    expect(a.lostLease(70_000)).toBe(true);
+    expect(b.lostLease(70_000)).toBe(false);
+    expect(store.get(loop.loopId)).toMatchObject({ status: "running", generation: 2 });
+  } finally { db.close(); }
+});
+
+test("late takeover recovers an unfinished loop of a dead run but spares a live run's loop", async () => {
+  const db = new Database(":memory:"), store = new LoopStore(db);
+  try {
+    store.acquireScheduler("dead-process", 0, 30_000);
+    const live = store.start({ conversationKey: "l", agentId: "a", goal: "g", source: {}, sessionKey: "s", requestId: "live-run", now: 1 });
+    const dead = store.start({ conversationKey: "d", agentId: "a", goal: "g", source: {}, sessionKey: "s", requestId: "dead-run", now: 1 });
+    const s = new LoopScheduler(store, { authorize: async () => true, admit: async () => {}, parked: l => l.requestId === "live-run" });
+    await s.tick(31_000);
+    expect(store.get(live.loopId)?.status).toBe("running");
+    expect(store.get(dead.loopId)?.status).toBe("blocked");
+  } finally { db.close(); }
+});
