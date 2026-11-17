@@ -149,6 +149,24 @@ approval route, a DingTalk confirm code, the Workbench card and the Console task
 `run.mcpApprovals` with `client.approve(runId, approvalId, { expectedRevision: item.revision, decision })`. A usage key, or any
 decision at all from remote MCP `approve_task`, is still refused with `confirmation_required`.
 
+## What a run did: thinking, tools and calls to other Agents
+
+With `supportsActivity(meta)` (the `activity` capability) a management-preset key can read what one of its own runs did, while it runs
+and afterwards:
+
+```ts
+let after = 0;
+const { items, nextAfter, agentCalls } = await client.runActivity!(runId, { after });
+after = nextAfter; // poll again with it while the run is going
+```
+
+`items` are ordered by `seq`: `thinking` (the model's reasoning text of one turn), `tool` (`phase: "called"` with the `input`, then
+`completed` / `failed` / `cancelled` / `waiting_approval` with `summary`, `output` or `errorCode`; pair them by `callId`) and `notice`
+(`model_failover`, `model_retry`). `agentCalls` is the whole current list of calls the run made to other Agents: who, the state, what
+was asked and answered, and `childRunId`, the other Agent's own run, whose activity is read the same way. Text is bounded and was
+masked for credentials when it was recorded; it is the owner's own record and is not shown to anyone else. A usage key gets
+`scope_required`, somebody else's run `not_found`. The A2A backend has no `runActivity`.
+
 ## Talking to an A2A agent
 
 `@voxloom/agent-client/a2a` is a second backend behind the same `AgentBackend` interface, so `run()`, `conversation()` and

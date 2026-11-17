@@ -14,9 +14,10 @@ import type { SelfApprovalState } from "../../accounts/personal-tools/self-appro
 import type { PersonalTaskView } from "../../accounts/personal-tools/http-contract.ts";
 import { BUNDLE_MEDIA_TYPE, BundleError, KNOWLEDGE_MODES, MEMORY_MODES, type KnowledgeMode, type MemoryMode } from "../bundle/format.ts";
 import { BundleServiceError, type AgentBundleService } from "../bundle/service.ts";
+import { activityAgentCalls, activityItems, type ActivityAgentCall } from "./activity.ts";
 import { parseContext, renderRunInput, stripRenderedContext } from "./context.ts";
 import {
-  AGENT_API_BUNDLE, AGENT_API_CAPABILITIES, AGENT_API_CHANGES, AGENT_API_ERRORS, AGENT_API_LIMITS, AGENT_API_PATH, AGENT_API_SSE, AGENT_API_VERSION, AgentApiError, type AgentApiErrorCode,
+  AGENT_API_ACTIVITY, AGENT_API_BUNDLE, AGENT_API_CAPABILITIES, AGENT_API_CHANGES, AGENT_API_ERRORS, AGENT_API_LIMITS, AGENT_API_PATH, AGENT_API_SSE, AGENT_API_VERSION, AgentApiError, type AgentApiErrorCode,
 } from "./contract.ts";
 
 export interface AgentApiOptions {
@@ -169,6 +170,7 @@ export class AgentApiHttp {
         if (id === undefined || id === "" || id.length > 128 || id.includes("\u0000")) throw new AgentApiError("not_found", "Run not found.");
         if (rest.length === 2) { allow("GET"); return json({ run: this.run(await this.options.service.task(principal.userId, id), principal.userId) }); }
         if (rest.length === 3 && action === "events") { allow("GET"); return await this.events(request, principal, id, url); }
+        if (rest.length === 3 && action === "activity") { allow("GET"); return await this.activity(principal, id, url); }
         if (rest.length === 3 && action === "reply") {
           allow("POST");
           const body = await this.body(request, ["expectedRevision", "message"]);
@@ -214,6 +216,38 @@ export class AgentApiHttp {
     } catch (error) {
       return failure(toAgentApiError(error));
     }
+  }
+
+  /**
+   * What a run did (`capabilities.activity`): thinking, tool calls and calls to other Agents, from the owner's step trace and collaboration
+   * record. The person's own app only (management preset), and only a run of the caller's (anything else is `not_found`).
+   */
+  private async activity(principal: McpPrincipal, id: string, url: URL): Promise<Response> {
+    if (principal.preset !== "management") throw new AgentApiError("scope_required", "This operation requires a management-preset credential.");
+    const { values } = queryOf(url, AGENT_API_ACTIVITY.query);
+    const number = (key: "after" | "limit", fallback: number, min: number, max: number): number => {
+      const raw = values.get(key);
+      if (raw === undefined) return fallback;
+      if (!/^\d{1,15}$/u.test(raw) || Number(raw) < min || Number(raw) > max) throw new AgentApiError("invalid_request", `${key} must be an integer between ${min} and ${max}.`);
+      return Number(raw);
+    };
+    const after = number("after", 0, 0, Number.MAX_SAFE_INTEGER), limit = number("limit", AGENT_API_ACTIVITY.page.default, 1, AGENT_API_ACTIVITY.page.max);
+    const { service } = this.options;
+    // Ownership first: a run that is not the caller's is not found, whatever its trace holds.
+    await service.task(principal.userId, id);
+    const page = await service.trace(principal.userId, id, { after, limit });
+    let agentCalls: ActivityAgentCall[] = [];
+    try {
+      const detail = await service.collaboration(principal.userId, id);
+      if (detail.calls.length > 0) {
+        const names = new Map<string, string>();
+        for (const row of listAgentPayloads(this.options.context(principal), principal)) {
+          if (typeof row.ownerAccountId === "string" && typeof row.agentId === "string" && typeof row.name === "string") names.set(`${row.ownerAccountId}\u0000${row.agentId}`, row.name);
+        }
+        agentCalls = activityAgentCalls(detail, ref => names.get(`${ref.ownerAccountId}\u0000${ref.agentId}`) ?? null);
+      }
+    } catch { /* a server without Agent calls has none to show; the steps still answer */ }
+    return json({ items: activityItems(page.steps), nextAfter: page.nextAfter, hasMore: page.hasMore, agentCalls });
   }
 
   private async body(request: Request, allowed: readonly string[]): Promise<Record<string, unknown>> {

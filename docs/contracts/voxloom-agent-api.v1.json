@@ -1,4 +1,92 @@
 {
+  "activity": {
+    "agentCallAgentKeys": [
+      "agentId",
+      "name",
+      "ownerAccountId"
+    ],
+    "agentCallKeys": [
+      "agent",
+      "callId",
+      "childRunId",
+      "createdAt",
+      "detached",
+      "question",
+      "reason",
+      "remote",
+      "request",
+      "result",
+      "state",
+      "updatedAt"
+    ],
+    "agentCallStates": [
+      "submitted",
+      "running",
+      "input_required",
+      "auth_required",
+      "completed",
+      "failed",
+      "cancelled",
+      "unknown"
+    ],
+    "agentCallsMax": 64,
+    "itemKeys": [
+      "at",
+      "kind",
+      "seq"
+    ],
+    "itemKinds": [
+      "notice",
+      "thinking",
+      "tool"
+    ],
+    "nameMaxChars": 128,
+    "noticeCodes": [
+      "model_failover",
+      "model_retry"
+    ],
+    "noticeKeys": [
+      "code"
+    ],
+    "page": {
+      "default": 200,
+      "max": 500
+    },
+    "previewMaxChars": 2000,
+    "query": [
+      "after",
+      "limit"
+    ],
+    "responseKeys": [
+      "agentCalls",
+      "hasMore",
+      "items",
+      "nextAfter"
+    ],
+    "summaryMaxChars": 300,
+    "textMaxChars": 4000,
+    "thinkingKeys": [
+      "text"
+    ],
+    "toolKeys": [
+      "name",
+      "phase"
+    ],
+    "toolOptionalKeys": [
+      "callId",
+      "errorCode",
+      "input",
+      "output",
+      "summary"
+    ],
+    "toolPhases": [
+      "called",
+      "completed",
+      "failed",
+      "cancelled",
+      "waiting_approval"
+    ]
+  },
   "agentRowKeys": [
     "access",
     "agentId",
@@ -47,6 +135,7 @@
     "schema": "voxloom.agent-bundle.v1"
   },
   "capabilities": {
+    "activity": true,
     "approvals": true,
     "bundles": true,
     "changeFields": true,
@@ -372,6 +461,11 @@
     {
       "method": "GET",
       "path": "/runs/:id",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/runs/:id/activity",
       "auth": true
     },
     {
