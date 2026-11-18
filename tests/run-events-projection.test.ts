@@ -116,3 +116,9 @@ test("model failover projects meaningful progress without provider error details
     { kind: "body.reset", outputId: "primary", reasonCode: "model_failover" },
   ]);
 });
+
+test("a settled commentary event is one independently committed progress message", () => {
+  expect(projectRunEnvelope({ type: "run.output.progress", data: { output_id: "plan", text: "我先核对实验数据。" } })).toEqual([
+    { kind: "body.commit", outputId: "plan", text: "我先核对实验数据。", purpose: "progress" },
+  ]);
+});

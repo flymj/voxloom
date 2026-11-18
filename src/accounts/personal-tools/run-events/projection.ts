@@ -44,9 +44,12 @@ export function projectRunEnvelope(envelope: Record<string, unknown>): UserRunEv
   if (type === "run.output.progress") {
     const data = envelope.data;
     if (data === null || typeof data !== "object" || Array.isArray(data)) return [];
-    const outputId = (data as Record<string, unknown>).output_id;
-    // The producer settles the already-streamed public deltas. No raw model/analysis text is exposed.
-    return typeof outputId === "string" && outputId.trim() !== "" ? [{ kind: "body.commit", outputId, text: "", purpose: "progress" }] : [];
+    const { output_id: outputId, text } = data as Record<string, unknown>;
+    // Irrevocable delivery publishes settled commentary in one event. Older
+    // runtimes stream its deltas first and ask the producer to settle them.
+    return typeof outputId === "string" && outputId.trim() !== ""
+      ? [{ kind: "body.commit", outputId, text: typeof text === "string" ? text : "", purpose: "progress" }]
+      : [];
   }
   const hit = ENVELOPE_STAGES.find(([k]) => k === type);
   // Lifecycle and tool receipts remain protocol/Console stages. Only the
