@@ -186,6 +186,7 @@ export type KnownRunEvent =
   | { kind: "body.delta"; outputId: string; delta: string }
   | { kind: "body.reset"; outputId: string; reasonCode: string }
   | { kind: "body.commit"; outputId: string; text: string; purpose?: "progress" }
+  | { kind: "user.steer"; inputId: string; text: string }
   | { kind: "question"; text: string; interaction?: { token: string; choices: string[] } }
   | { kind: "terminal"; code: string; reasonCode?: string; resultOutputId?: string; modelFailureLine?: string };
 
@@ -305,6 +306,8 @@ export interface BundleImportResult {
 /** Options of a preview or import: the model to use instead of the bundle's, and bundle knowledge index -> a local KB reference. */
 export interface BundleImportOptions { model?: string; knowledge?: Record<number, string> }
 
+export type SteerReceipt = { status: "accepted" | "deferred" | "unsupported" } | { status: "continued"; previous: RunView; run: RunView };
+
 export interface AgentBackend {
   meta(): Promise<Meta>;
   agents(): Promise<AgentInfo[]>;
@@ -314,6 +317,7 @@ export interface AgentBackend {
   events(id: string, options?: EventsOptions): AsyncIterable<LoggedRunEvent>;
   reply(id: string, input: { expectedRevision: number; message: string }): Promise<RunView>;
   steer?(id: string, input: { inputId: string; message: string }): Promise<"accepted" | "deferred" | "unsupported">;
+  steerDelivery?(id: string, input: { inputId: string; message: string }): Promise<SteerReceipt>;
   approve(id: string, approvalId: string, input: { expectedRevision: number; decision: "approve" | "reject" }): Promise<RunView>;
   cancel(id: string): Promise<RunView>;
   /** Most recently active first; needs a server with `capabilities.conversations` (see supportsConversations). */

@@ -14,7 +14,7 @@ export const ERROR_CODES = [
 ] as const;
 export type ErrorCode = typeof ERROR_CODES[number];
 
-export const RUN_EVENT_KINDS = ["status", "stage", "body.start", "body.delta", "body.reset", "body.commit", "question", "terminal"] as const;
+export const RUN_EVENT_KINDS = ["status", "stage", "body.start", "body.delta", "body.reset", "body.commit", "question", "terminal", "user.steer"] as const;
 export const SSE_EVENT_NAMES = { run: "run", error: "error" } as const;
 /** Conversation ids: the server refuses anything else with invalid_request. */
 export const CONVERSATION_ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/u;

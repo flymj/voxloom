@@ -225,3 +225,11 @@ without checking it.
 
 `docs/contracts/voxloom-agent-api.v1.json` in the VoxLoom repository lists the routes, error codes, event kinds and
 limits; `tests/agent-client-contract.test.ts` keeps this package's constants equal to it.
+
+
+For clients that render a private Agent conversation, use `steerDelivery` when
+`meta.capabilities.deliverySteer` is true. An ordinary steer returns
+`accepted`. During final answer delivery, a `continued` response contains
+the settled previous run and the newly admitted run in the same conversation.
+Render the previous result before the new user message, then follow the new
+run's events. Reusing the input ID with the same message replays the receipt.

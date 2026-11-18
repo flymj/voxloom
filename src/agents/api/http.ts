@@ -207,11 +207,15 @@ export class AgentApiHttp {
         if (rest.length === 3 && action === "activity") { allow("GET"); return await this.activity(principal, id, url); }
         if (rest.length === 3 && action === "steer") {
           allow("POST");
-          const body = await this.body(request, ["inputId", "message"]);
+          const body = await this.body(request, ["inputId", "message", "continueDelivery"]);
           const inputId = requireString(body.inputId, "inputId", 1, 128);
           const message = requireString(body.message, "message", 1, AGENT_API_LIMITS.input.maxChars);
-          const status = await this.options.service.steerApiTask(principal.userId, id, inputId, message);
-          return json({ status });
+          if (body.continueDelivery !== undefined && typeof body.continueDelivery !== "boolean") throw new AgentApiError("invalid_request", "continueDelivery must be a boolean.");
+          const receipt = await this.options.service.steerApiTask(principal.userId, id, inputId, message, {
+            continueDelivery: body.continueDelivery === true, management: principal.preset === "management",
+          });
+          return typeof receipt === "string" ? json({ status: receipt })
+            : json({ status: "continued", previous: this.run(receipt.previous, principal.userId), run: this.run(receipt.run, principal.userId) });
         }
         if (rest.length === 3 && action === "reply") {
           allow("POST");

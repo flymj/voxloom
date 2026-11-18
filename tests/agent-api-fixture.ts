@@ -22,7 +22,7 @@ export async function runFixtureCleanups(): Promise<void> { for (const stop of c
 interface McpReply { status: number; body: any; sessionId?: string }
 interface ToolReply { isError: boolean; payload: any }
 
-export async function fixture(options: { beforeModel?: (text: string) => Promise<void>; a2aIngress?: (root: string, ownerId: string) => NonNullable<Parameters<typeof startAdminConsole>[0]["a2aIngress"]> } = {}) {
+export async function fixture(options: { beforeModel?: (text: string) => Promise<void>; pauseDelivery?: () => Promise<void>; afterCancel?: () => void; a2aIngress?: (root: string, ownerId: string) => NonNullable<Parameters<typeof startAdminConsole>[0]["a2aIngress"]> } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-agent-api-")));
   cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(join(root, "platform"));
@@ -91,6 +91,11 @@ export async function fixture(options: { beforeModel?: (text: string) => Promise
         while (signal?.aborted !== true) await Bun.sleep(20);
         return;
       }
+      if (request.purpose === "final_delivery" && text.includes("PAUSE-FIRST-DELIVERY") && !text.includes("CHANGE-DIRECTION") && options.pauseDelivery !== undefined) {
+        yield { kind: "model.content.delta", payload: { delta: "The part you already saw." } };
+        await options.pauseDelivery();
+        return;
+      }
       // STREAM scripts several deltas so a client can be seen assembling the answer.
       for (const delta of text.includes("STREAM") ? ["Hel", "lo ", "wor", "ld."] : text.includes("NOREPLY-MARK") ? ["NO_REPLY"] : ["Done."]) yield { kind: "model.content.delta", payload: { delta } };
       yield { kind: "model.stop", payload: { reason: "stop" } };
@@ -101,17 +106,19 @@ export async function fixture(options: { beforeModel?: (text: string) => Promise
     paths, port: 0, accountWorkers: pool, token: "platform-console-token",
     ...(options.a2aIngress === undefined ? {} : { a2aIngress: options.a2aIngress(root, aliceId) }),
     personalInProcessFactory: async (host: PersonalHostOptions): Promise<PersonalRuntimePort> => {
-      runtime = await RuntimeHost.start({
-        paths, sessionStore: leafRegistries.get(aliceId)!, modelGateway: gateway,
-        personalExecution: host.personalExecution, generalPersonalTools: host.generalPersonalTools,
-        hostCapabilities: host.hostCapabilities ?? [],
-      });
-      cleanups.push(() => runtime!.close());
+      if (runtime === null) {
+        runtime = await RuntimeHost.start({
+          paths, sessionStore: leafRegistries.get(aliceId)!, modelGateway: gateway,
+          personalExecution: host.personalExecution, generalPersonalTools: host.generalPersonalTools,
+          hostCapabilities: host.hostCapabilities ?? [],
+        });
+        cleanups.push(() => runtime!.close());
+      }
       return {
         run: (...args) => runtime!.run(...args),
         runStatus: (id) => runtime!.runStatus(id),
         steerDirect: (id, message) => runtime!.steerDirect(id, message),
-        cancelCodingTask: (input) => runtime!.cancelCodingTask(input),
+        cancelCodingTask: async (input) => { await runtime!.cancelCodingTask(input); options.afterCancel?.(); },
       };
     },
   });
