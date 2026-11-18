@@ -19,6 +19,7 @@ export const AGENT_API_ROUTES = [
   { method: "GET", path: "/conversations", auth: true },
   { method: "GET", path: "/conversations/:id/runs", auth: true },
   { method: "GET", path: "/agents/:ownerAccountId/:agentId/bundle", auth: true },
+  { method: "POST", path: "/agents/:ownerAccountId/:agentId/a2a-invite", auth: true },
   { method: "POST", path: "/bundles/preview", auth: true },
   { method: "POST", path: "/bundles/import", auth: true },
   { method: "POST", path: "/changes", auth: true },

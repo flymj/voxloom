@@ -24,6 +24,12 @@ export interface AgentInfo {
   [key: string]: unknown;
 }
 
+export interface A2aInvite {
+  address: string;
+  key: string;
+  expiresAt: number;
+}
+
 /** A pending approval as the run view reports it; only the fields a client shows are typed. */
 export interface ApprovalInfo {
   approvalId: string;
@@ -308,6 +314,8 @@ export interface AgentBackend {
    * `createChange` runs one catalog write tool: applied (`result` present, the Change recorded) or pending (no `result`; the owner decides).
    */
   createChange?(input: { tool: string; args?: Record<string, unknown> }): Promise<{ result?: Record<string, unknown>; change: ChangeInfo }>;
+  /** Creates a scoped A2A key for an owned, published local Agent. Keep the returned key out of logs and views. */
+  createA2aInvite?(agent: AgentRef, expectedRevision: number): Promise<A2aInvite>;
   listChanges?(options?: { state?: ChangeState; limit?: number }): Promise<ChangeInfo[]>;
   getChange?(id: string): Promise<ChangeInfo>;
   /** `digest` must be the Change's own (else `confirmation_mismatch`); a decision is never defaulted. */

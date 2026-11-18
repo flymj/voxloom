@@ -36,6 +36,7 @@ export interface AgentApiOptions {
   deliveryAdapters?: () => readonly DeliveryAdapter[];
   /** The caller's model catalog with the default marked (`GET /models`). Absent: that route answers `unavailable`. */
   models?(principal: McpPrincipal): Array<{ modelId: string; label: string; default: boolean }>;
+  a2aInvite?(principal: McpPrincipal, agentId: string, revision: number, authorized: () => boolean): Promise<{ address: string; key: string; expiresAt: number }>;
 }
 
 /** Requests of the bundle upload routes carry up to 72 MiB; the console's small body cap must not apply to them. */
@@ -157,7 +158,8 @@ export class AgentApiHttp {
       const rest = url.pathname.slice(AGENT_API_PATH.length).split("/").slice(1).map(part => { try { return decodeURIComponent(part); } catch { return "\u0000"; } });
       if (rest.length === 1 && rest[0] === "meta") {
         if (request.method !== "GET") throw new AgentApiError("method_not_allowed", "GET is required.");
-        return json({ product: "voxloom", version: BUILD_INFO.version, api: { agent: AGENT_API_VERSION }, capabilities: AGENT_API_CAPABILITIES });
+        return json({ product: "voxloom", version: BUILD_INFO.version, api: { agent: AGENT_API_VERSION },
+          capabilities: { ...AGENT_API_CAPABILITIES, ...(this.options.a2aInvite === undefined ? {} : { a2aSharing: true }) } });
       }
       const principal = this.options.authenticate(request);
       if (principal === null) throw new AgentApiError("unauthorized", "A personal mcp-scoped access token is required.");
@@ -166,6 +168,21 @@ export class AgentApiHttp {
       if (rest.length === 1 && head === "agents") {
         allow("GET");
         return json({ agents: listAgentPayloads(this.options.context(principal), principal) });
+      }
+      if (head === "agents" && rest.length === 4 && approvalId === "a2a-invite") {
+        allow("POST");
+        if (principal.preset !== "management") throw new AgentApiError("scope_required", "This operation requires a management-preset credential.");
+        if (id !== principal.userId || action === undefined || action.length > 128 || action === "" || action.includes("\u0000")) {
+          throw new AgentApiError("not_found", "Agent not found.");
+        }
+        if (this.options.a2aInvite === undefined) throw new AgentApiError("unavailable", "This VoxLoom does not have a personal A2A listener.");
+        const body = await this.body(request, ["expectedRevision"]);
+        const authorized = () => {
+          const current = this.options.authenticate(request);
+          return current?.userId === principal.userId && current.preset === "management";
+        };
+        if (!authorized()) throw new AgentApiError("unauthorized", "Sign in again before publishing an Agent.");
+        return json(await this.options.a2aInvite(principal, action, requireRevision(body.expectedRevision, "expectedRevision"), authorized), 201);
       }
       if (head === "runs") {
         if (rest.length === 1) { allow("POST"); return await this.create(request, principal); }
