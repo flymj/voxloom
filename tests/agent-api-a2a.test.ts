@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { createAgentClient } from "../sdk/agent-client/src/index.ts";
 import { createA2aBackend } from "../sdk/agent-client/src/a2a.ts";
 import { featureEnabled } from "../src/config/features.ts";
+import { writeSettings } from "../src/config/settings.ts";
 import { fixture, runFixtureCleanups } from "./agent-api-fixture.ts";
 
 afterEach(runFixtureCleanups);
@@ -24,6 +25,7 @@ test.skipIf(!featureEnabled("a2a"))("publishes only an owned Agent and issues a 
     publicOrigin = `https://localhost:${port}`;
     return { origin: publicOrigin, port, tls: { cert, key: readFileSync(keyFile) }, ownerId };
   } });
+  writeSettings(f.paths, { operatorAccounts: [f.alice.user.userId] });
   const token = await f.mcpToken(f.alice);
   const created = await f.call(token, "create_agent", { idempotencyKey: randomUUID(), name: "Shareable Assistant" });
   expect(created.isError).toBe(false);
@@ -43,4 +45,6 @@ test.skipIf(!featureEnabled("a2a"))("publishes only an owned Agent and issues a 
   await expect(remote.conversationRuns("test", { limit: 1 })).rejects.toMatchObject({ code: "not_found" });
   const anonymous = createA2aBackend({ agentUrl: invite.address, fetch: tlsFetch as typeof fetch });
   await expect(anonymous.conversationRuns("test", { limit: 1 })).rejects.toMatchObject({ code: "unauthorized" });
+  await f.parent.stop();
+  await expect(tlsFetch(invite.address)).rejects.toThrow();
 }, 90_000);

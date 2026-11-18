@@ -1692,6 +1692,7 @@ export async function startAdminConsole(options: {
           publishedAgent: (agentId) => {
             for (const row of catalog?.rows() ?? []) {
               if (row.agentId !== agentId || !row.enabled || row.kind !== "local" || !row.a2aPublished) continue;
+              if (options.a2aIngress !== undefined && row.ownerAccountId !== options.a2aIngress.ownerId) continue;
               return { ownerAccountId: row.ownerAccountId, view: { ownerAccountId: row.ownerAccountId, agentId: row.agentId, revision: row.revision, name: row.name,
                 access: row.pzoneAccess, serviceProfile: row.serviceProfile, kind: row.kind, a2aCardUrl: row.a2aCardUrl === "" ? null : row.a2aCardUrl, a2aAuth: row.a2aAuth, a2aPublished: row.a2aPublished, maxTaskRuntimeSeconds: row.maxTaskRuntimeSeconds } };
             }
@@ -1887,7 +1888,7 @@ export async function startAdminConsole(options: {
         models: principal => listTenantModelChoices(options.paths, principal.userId),
         ...(options.a2aIngress === undefined || stopA2aIngress === null ? {} : { a2aInvite: async (principal: McpPrincipal, agentId: string, revision: number, authorized: () => boolean) => {
           const sharing = options.a2aIngress!;
-          if (principal.userId !== sharing.ownerId || principal.operator || !agentResolver?.ownsAgent(principal.userId, agentId)) {
+          if (principal.userId !== sharing.ownerId || !agentResolver?.ownsAgent(principal.userId, agentId)) {
             throw new AgentApiError("not_found", "Agent not found.");
           }
           const ref = { ownerAccountId: principal.userId, agentId };
@@ -2012,6 +2013,7 @@ export async function startAdminConsole(options: {
         // never recorded against a closed database (which would replay on next boot).
         await pumpPending?.catch(() => {});
         const closingKnowledge = knowledge?.close();
+        await stopA2aIngress?.();
         await server.stop(true);
         let twinStopError: unknown;
         try { await twinHost?.stop(); } catch (error) { twinStopError = error; }
