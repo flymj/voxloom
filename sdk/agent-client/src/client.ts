@@ -122,6 +122,7 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
     getRun: async (id) => (await json<{ run: RunView }>(runPath(id))).run,
     events,
     reply: async (id, input) => (await json<{ run: RunView }>(`${runPath(id)}/reply`, { method: "POST", body: { expectedRevision: input.expectedRevision, message: input.message } })).run,
+    steerDelivery: (id, input) => json(`${runPath(id)}/steer`, { method: "POST", body: { ...input, continueDelivery: true } }),
     steer: async (id, input) => (await json<{ status: "accepted" | "deferred" | "unsupported" }>(`${runPath(id)}/steer`, { method: "POST", body: input })).status,
     approve: async (id, approvalId, input) => (await json<{ run: RunView }>(`${runPath(id)}/approvals/${encodeURIComponent(approvalId)}`,
       { method: "POST", body: { expectedRevision: input.expectedRevision, decision: input.decision } })).run,

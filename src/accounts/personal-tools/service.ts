@@ -1,3 +1,4 @@
+import { renderRunInput, stripRenderedContext } from "../../agents/api/context.ts";
 import { OwnerMessageHost } from "./owner-message.ts";
 import { createPersonalMemoryService, type PersonalMemoryService, type PersonalMemoryServiceOptions } from "../../knowledge/personal-memory-service.ts";
 import type { MemoryStores } from "../../memory/memory-service.ts";
@@ -411,7 +412,15 @@ export interface DetachedChannel {
 }
 /** How long after its last change a settled detached call may still be offered for a follow-up (restart scan). */
 export const DETACHED_FOLLOWUP_WINDOW_MS = 24 * 3_600_000;
+type DirectInputStatus = "accepted" | "deferred" | "unsupported";
+type DirectInputReceipt = DirectInputStatus | { previous: PersonalTaskView; run: PersonalTaskView };
+const deliveryContinuationKey = (taskId: string, inputId: string): string =>
+  `interrupt:${createHash("sha256").update(JSON.stringify([taskId, inputId])).digest("hex")}`;
+
 interface Tracked {
+  executionWork?: Promise<void>;
+  deliveryOutput?: string;
+  deliveryInterrupt?: string;
   ingressContext: InstallationRunContext | null;
   /** Host-observed tool/resource outcomes of this run (outcome memory). */
   outcomes: RunOutcomeCollector;
@@ -887,7 +896,8 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #twinKnowledgeEpochs = new Map<string, number>();
   readonly #twinKnowledgePending = new Map<string, number>();
   readonly #tracked = new Map<string, Tracked>();
-  readonly #directInputs = new WeakMap<Tracked, Map<string, { digest: string; receipt: Promise<"accepted" | "deferred" | "unsupported"> }>>();
+  readonly #deliveryContinuations = new Map<string, string>();
+  readonly #directInputs = new WeakMap<Tracked, Map<string, { digest: string; receipt: Promise<DirectInputReceipt> }>>();
   readonly #followupCallbacks = new Map<string, Map<string, { digest: string; dispatched: boolean; routed?: (route: FollowupRoute) => Promise<void> }>>();
   readonly #byClient = new Map<string, Tracked>();
   /** Bounded record of final statuses of runs that ended in this process (oldest dropped first). */
@@ -2018,6 +2028,8 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** A conversation belongs to one Agent and runs one turn at a time. The idempotent replay of a run (same message id) is never "another" run. */
   #checkConversationTurn(userId: string, agent: PersonalRequestAgent, conversation: string, messageId: string): void {
+    const handoff = this.#deliveryContinuations.get(apiConversationSessionKey(userId, agent.ownerAccountId, agent.agentId, conversation));
+    if (handoff !== undefined && handoff !== messageId) throw new PersonalControlError("conversation_busy");
     const runs = this.#store.listApiConversationRequests(userId, 50, conversation);
     if (runs.some(run => run.agent.ownerAccountId !== agent.ownerAccountId || run.agent.agentId !== agent.agentId)) throw new PersonalControlError("conversation_agent_mismatch");
     // One turn at a time makes the newest other run the only one that can still be in progress.
@@ -3225,6 +3237,7 @@ export class PersonalToolsService implements PersonalHttpService {
   #scheduleExecution(tracked: Tracked, input: GenericRunInput): void {
     if (this.#shutdownStarted) return;
     const work = this.#execute(tracked, input);
+    tracked.executionWork = work;
     this.#executionWork.add(work);
     void work.finally(() => this.#executionWork.delete(work)).catch(() => {});
   }
@@ -3579,6 +3592,9 @@ export class PersonalToolsService implements PersonalHttpService {
       final = status === "completed" ? "completed" : status === "cancelled" ? "cancelled" : "failed";
       // `partial` is how the Runtime reports a run cut short, most often by the wall-clock limit of the Agent definition.
       reason = final === "completed" ? "completed" : final === "cancelled" ? "runtime_cancelled" : tracked.scopePinnedBeforeUpgrade === true ? "park_scope_pinned_before_upgrade" : tracked.scopeRevoked === true ? "park_scope_revoked" : `runtime_${status}`;
+      if (final !== "completed" && tracked.deliveryInterrupt !== undefined && tracked.runtimeClosureProven && !this.#revoked(tracked)) {
+        final = "cancelled"; reason = "reply_interrupted";
+      }
       if (status === "partial" && result.status === "partial" && PARTIAL_FINAL_REASONS.has(tracked.diagnosticReason ?? "")) {
         try { tracked.finalBody = safeFinalBody(result.resultText); } catch { this.#lostEvents(tracked); }
       }
@@ -4352,6 +4368,7 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#applyingBatch.delete(tracked.requestId);
     if (tracked.outputsThisRound !== undefined) { tracked.outputsEarlier ??= new Set(); for (const id of tracked.outputsThisRound) tracked.outputsEarlier.add(id); }
     tracked.outputsThisRound = new Set();
+    delete tracked.deliveryOutput;
     const sink = new ParentEventSink({ log: this.#runEventLog, taskId: tracked.requestId, userId: principalAccountId(tracked.authority), isTerminal: () => tracked.final !== null });
     const checkpoint = tracked.producer?.checkpoint() ?? null;
     const producer = new RunEventProducer({
@@ -4377,6 +4394,10 @@ export class PersonalToolsService implements PersonalHttpService {
       if (!event.kind.startsWith("body.")) return true;
       const id = (event as { outputId: string }).outputId;
       if (tracked.outputsEarlier?.has(id)) return false;
+      if (event.kind === "body.start" && tracked.runtimeRunId !== null
+        && (id === `${tracked.runtimeRunId}:final-delivery-v1` || id === `${tracked.runtimeRunId}:final-delivery-v1:backup`)) {
+        tracked.deliveryOutput = id;
+      }
       (tracked.outputsThisRound ??= new Set()).add(id);
       return true;
     });
@@ -4577,8 +4598,10 @@ export class PersonalToolsService implements PersonalHttpService {
       // The authoritative completed result can rebuild the final snapshot even when interim batches were lost.
       // A model-side failure still publishes what the run had produced: the failure reason is the terminal's own line.
       const salvaged = final === "failed" ? this.#salvagedFinalBody(tracked) : null;
-      const text = final === "completed" || (final === "failed" && PARTIAL_FINAL_REASONS.has(reason)) ? tracked.finalBody ?? salvaged : salvaged;
-      await sink?.writeFinal(tracked.streamLost && text === null ? "stream_lost" : final, { taskStatus: final, text, ...(final === "completed" ? {} : { reasonCode: /^[a-z][a-z0-9_]{0,63}$/.test(reason) ? reason : "unexpected_error" }), ...(final === "failed" ? { modelFailureLine: tracked.modelFailures.line() } : {}) });
+      const interrupted = reason === "reply_interrupted";
+      const text = interrupted ? this.#runEventLog.recoverableBody(tracked.requestId)
+        : final === "completed" || (final === "failed" && PARTIAL_FINAL_REASONS.has(reason)) ? tracked.finalBody ?? salvaged : salvaged;
+      await sink?.writeFinal(tracked.streamLost && text === null ? "stream_lost" : final, { taskStatus: final, text, ...(interrupted && tracked.deliveryOutput !== undefined ? { outputId: tracked.deliveryOutput } : {}), ...(final === "completed" ? {} : { reasonCode: /^[a-z][a-z0-9_]{0,63}$/.test(reason) ? reason : "unexpected_error" }), ...(final === "failed" ? { modelFailureLine: tracked.modelFailures.line() } : {}) });
     } catch { this.#lostEvents(tracked); }
     tracked.final = final;
     // Collaboration is best effort here: it must never keep the task from retiring.
@@ -5379,7 +5402,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const status = this.#status(userId, request, this.#store.listApprovals(userId, taskId, 100));
     const question = status === "waiting_for_input" ? this.#tracked.get(taskId)?.question ?? this.#parkOf(taskId)?.question ?? null : null;
     let result = status === "completed" ? (this.#tracked.get(taskId)?.result ?? this.#finals.get(taskId)?.result ?? null) : null;
-    if (status === "completed" && result === null) {
+    if (result === null && (status === "completed" || (status === "cancelled" && this.#terminalReason(taskId) === "reply_interrupted"))) {
       const full = this.#runEventLog.finalBody(taskId);
       const text = full === null ? null : safeResult(full);
       if (text !== null) result = { text, completedAt: this.#runEventLog.terminal(taskId)?.at ?? 0 };
@@ -5875,12 +5898,21 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   /** Owner input for a live desktop run. Direct steer reaches the next Runtime boundary without classification or a new run. */
-  async steerApiTask(userId: string, taskId: string, inputId: string, message: string): Promise<"accepted" | "deferred" | "unsupported"> {
+  async steerApiTask(userId: string, taskId: string, inputId: string, message: string, options?: { continueDelivery: boolean; management: boolean }): Promise<DirectInputReceipt> {
     const request = guarded(() => this.#store.authoritativeRequest(userId, taskId));
-    if (apiConversationOf(request.source, userId) === null) fail("NOT_FOUND");
+    const conversation = apiConversationOf(request.source, userId);
+    if (conversation === null) fail("NOT_FOUND");
     if (request.revokedAt !== null || !this.#isUserEnabled(userId)) fail("CONFLICT");
     const tracked = this.#tracked.get(taskId);
-    if (tracked === undefined) return "deferred";
+    if (tracked === undefined) {
+      if (options?.continueDelivery !== true) return "deferred";
+      const sourceId = mcpTaskMessageId(deliveryContinuationKey(taskId, inputId), []);
+      const successor = this.#store.listApiConversationRequests(userId, 50, conversation).find(row => row.source.messageId === sourceId);
+      if (successor === undefined) return "deferred";
+      const run = this.#view(userId, successor.requestId);
+      if (stripRenderedContext(run.input) !== message) fail("CONFLICT");
+      return { previous: this.#view(userId, taskId), run };
+    }
     let inputs = this.#directInputs.get(tracked);
     if (inputs === undefined) { inputs = new Map(); this.#directInputs.set(tracked, inputs); }
     const digest = createHash("sha256").update(message).digest("hex");
@@ -5889,9 +5921,15 @@ export class PersonalToolsService implements PersonalHttpService {
       if (existing.digest !== digest) fail("CONFLICT");
       return existing.receipt;
     }
-    if (tracked.retired || tracked.final !== null || tracked.roundClosed || !tracked.runtimeRunId || this.#parkOf(taskId) !== null) return "deferred";
+    if (tracked.deliveryInterrupt !== undefined || tracked.retired || tracked.final !== null || tracked.roundClosed || !tracked.runtimeRunId || this.#parkOf(taskId) !== null) return "deferred";
     if (inputs.size >= 128) fail("CONFLICT");
-    const deliver = async (): Promise<"accepted" | "deferred" | "unsupported"> => {
+    if (options?.continueDelivery === true && tracked.deliveryOutput !== undefined && tracked.executionWork !== undefined) {
+      tracked.deliveryInterrupt = inputId;
+      const receipt = this.#continueInterruptedDelivery(tracked, request, userId, conversation, inputId, message, options.management === true);
+      inputs.set(inputId, { digest, receipt });
+      return receipt;
+    }
+    const deliver = async (): Promise<DirectInputStatus> => {
       if (tracked.ownerRuntime) return tracked.ownerRuntime.steerDirect === undefined ? "unsupported" : await tracked.ownerRuntime.steerDirect(tracked.runtimeRunId!, message) ? "accepted" : "deferred";
       return tracked.ownerLink?.steerDirect && tracked.runRef ? await tracked.ownerLink.steerDirect(tracked.runRef, message) : "unsupported";
     };
@@ -5904,6 +5942,34 @@ export class PersonalToolsService implements PersonalHttpService {
     });
     inputs.set(inputId, { digest, receipt });
     return receipt;
+  }
+
+  /** The checked execution is already over. Stop only its delivery, then admit a fresh turn once the original Runtime worker closes. */
+  async #continueInterruptedDelivery(tracked: Tracked, request: PersonalAdmittedRequest, userId: string, conversation: string, inputId: string, message: string, management: boolean): Promise<DirectInputReceipt> {
+    const key = deliveryContinuationKey(request.requestId, inputId);
+    const session = apiConversationSessionKey(userId, request.agent.ownerAccountId, request.agent.agentId, conversation);
+    this.#deliveryContinuations.set(session, mcpTaskMessageId(key, []));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const stop = Promise.all([this.#cancelRun(tracked), tracked.executionWork!]).then(() => true);
+      const deadline = new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), 7_000); });
+      if (!await Promise.race([stop, deadline]) || !tracked.runtimeClosureProven || this.#revoked(tracked)) return "deferred";
+      const previous = this.#view(userId, request.requestId);
+      const interrupted = this.#terminalReason(request.requestId) === "reply_interrupted";
+      if (previous.status !== "completed" && !interrupted) return "deferred";
+      const bounded = (text: string, limit: number) => Array.from(cleanVisibleText(text)).slice(0, limit).join("");
+      const context = [
+        { kind: "note" as const, label: "Previous user request", text: bounded(stripRenderedContext(previous.input), 3_000) },
+        { kind: "note" as const, label: "What the user has already seen from the preceding answer", text: bounded(previous.result?.text ?? "", 5_000) },
+      ].filter(item => item.text !== "");
+      const run = await this.createTask(userId, {
+        agent: request.agent, input: renderRunInput(message, context), idempotencyKey: key,
+      }, "mcp", { conversation, ...(management && request.source.agentApi?.management === true ? { agentApi: { management: true } } : {}) });
+      return { previous, run };
+    } finally {
+      clearTimeout(timer);
+      this.#deliveryContinuations.delete(session);
+    }
   }
 
   /** Host-only channel ingress. Ownership is checked before even registering a callback. */

@@ -142,6 +142,7 @@
     "changeFields": true,
     "chatTimeline": true,
     "steer": true,
+    "deliverySteer": true,
     "changes": true,
     "context": true,
     "conversations": true,
