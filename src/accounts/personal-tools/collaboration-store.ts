@@ -127,6 +127,17 @@ export interface AgentCallRecord {
   /** Last startup reconciliation (v14): when it ran and, when it could not reach the remote, why. */
   remoteReconciledAt: number | null; remoteReconcileReason: string | null;
 }
+export interface ChatAgentExchange {
+  id: string;
+  peerOwner: string;
+  peerId: string;
+  direction: "outgoing" | "incoming";
+  conversationId: string | null;
+  firstAt: number;
+  lastAt: number;
+  count: number;
+  state: AgentCallState;
+}
 export interface ExternalArtifactRef { id: string; name: string; mediaType: string; sizeBytes: number; url?: string }
 export const EXTERNAL_REFS_MAX = 64;
 export type MessagePart =
@@ -404,6 +415,31 @@ export class PersonalCollaborationStore {
     const n = Math.min(Math.max(int(limit, 1), 1), 100);
     return this.#db.query<CallRow, [string, string, number]>(`SELECT * FROM agent_calls WHERE child_kind='personal' AND target_owner_account_id=? AND target_agent_id=?
       ORDER BY created_at DESC,call_id LIMIT ?`).all(text(target.ownerAccountId), text(target.agentId), n).map(callRecord);
+  }
+  /** Metadata only for one of the owner's Agent API chats. Other accounts' calls and other channels never enter it. */
+  chatAgentExchanges(ownerId: string, agentId: string, limit: number): ChatAgentExchange[] {
+    const outgoing = "(c.caller_owner_account_id = ?1 AND c.caller_agent_id = ?2)";
+    return this.#db.query<ChatAgentExchange, [string, string, string, number]>(
+      `SELECT c.call_id AS id,
+        CASE WHEN ${outgoing} THEN c.target_owner_account_id ELSE c.caller_owner_account_id END AS peerOwner,
+        CASE WHEN ${outgoing} THEN c.target_agent_id ELSE c.caller_agent_id END AS peerId,
+        CASE WHEN ${outgoing} THEN 'outgoing' ELSE 'incoming' END AS direction,
+        CASE WHEN ${outgoing} AND c.depth = 1 THEN substr(json_extract(r.source_json,'$.conversationId'), 5) END AS conversationId,
+        MIN(m.created_at) AS firstAt, MAX(m.created_at) AS lastAt, COUNT(*) AS count, c.state
+        FROM agent_calls c
+        JOIN personal_requests r ON r.request_id = c.chain_id AND r.user_id = c.user_id
+        JOIN agent_messages m ON m.call_id = c.call_id AND m.user_id = c.user_id AND m.purpose <> 'cancel'
+        WHERE c.user_id = ?1 AND (
+          ${outgoing} OR (c.child_kind = 'personal' AND c.target_owner_account_id = ?1 AND c.target_agent_id = ?2)
+        )
+        AND json_extract(r.source_json,'$.provider') = 'mcp'
+        AND json_extract(r.source_json,'$.connectionScope') = ?3
+        AND json_extract(r.source_json,'$.conversationId') LIKE 'api:%'
+        GROUP BY c.call_id
+        HAVING SUM(m.purpose = 'request') > 0
+           AND (c.child_request_id IS NOT NULL OR c.remote_task_id IS NOT NULL OR SUM(m.direction = 'from_child') > 0)
+        ORDER BY lastAt DESC, c.call_id DESC LIMIT ?4`
+    ).all(ownerId, agentId, `mcp:${ownerId}`, limit);
   }
   /** Detached calls of one user that are not terminal yet, oldest first; bounded because a conversation may hold only a few. */
   unsettledDetached(userId: string, limit = 200): AgentCallRecord[] {

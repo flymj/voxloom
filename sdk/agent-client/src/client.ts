@@ -2,7 +2,7 @@ import { API_BASE_PATH, BUNDLE_MEDIA_TYPE, SSE_EVENT_NAMES } from "./constants.t
 import { AgentApiError, errorFromResponse } from "./errors.ts";
 import { readSse } from "./sse.ts";
 import { abortError, sleep } from "./util.ts";
-import type { A2aInvite, AgentBackend, AgentInfo, ChangeInfo, ChangeTool, LibrarySkill, ChangeState, ModelChoice, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunActivity, RunView, StartRunInput } from "./types.ts";
+import type { A2aInvite, AgentBackend, AgentExchange, AgentInfo, ChangeInfo, ChangeTool, LibrarySkill, ChangeState, ModelChoice, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunActivity, RunView, StartRunInput } from "./types.ts";
 
 export interface AgentClientOptions {
   /** Server origin such as `http://127.0.0.1:47821`. */
@@ -111,6 +111,7 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
   return {
     meta: async () => ({ backend: "agent-api", ...await json<Meta>("/meta", { auth: false }) }),
     agents: async () => (await json<{ agents: AgentInfo[] }>("/agents")).agents,
+    agentExchanges: async (agent) => (await json<{ exchanges: AgentExchange[] }>(`/agents/${encodeURIComponent(agent.ownerAccountId)}/${encodeURIComponent(agent.agentId)}/exchanges`)).exchanges,
     startRun: async (input: StartRunInput) => (await json<{ run: RunView }>("/runs", {
       method: "POST",
       body: { agent: input.agent, input: input.input, idempotencyKey: input.idempotencyKey ?? crypto.randomUUID(),

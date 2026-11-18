@@ -63,7 +63,7 @@ import { McpEntryStore, mcpEntryInputSchema, type McpEntryDeclaration, type McpE
 import { isShareLevel, shareLevelRank } from "../../share-source.ts";
 import type { PersonalPluginHttpService } from "./plugin-http-contract.ts";
 import { createHash, randomUUID } from "node:crypto";
-import { API_CONVERSATION_ID, apiConversationSessionKey, apiConversationSourceId } from "./api-conversation.ts";
+import { API_CONVERSATION_ID, apiConversationOf, apiConversationSessionKey, apiConversationSourceId } from "./api-conversation.ts";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import {
@@ -2451,6 +2451,15 @@ export class PersonalToolsService implements PersonalHttpService {
     return this.#runEventLog.readPage(taskId, after, limit);
   }
 
+  chatProgress(userId: string, taskId: string): ReturnType<RunEventLog["progressNotes"]> {
+    guarded(() => this.#store.readRequest(this.#historyOwner(userId, taskId), taskId));
+    return this.#runEventLog.progressNotes(taskId);
+  }
+
+  chatAgentExchanges(userId: string, agentId: string): ReturnType<ReturnType<PersonalControlStore["collaboration"]>["chatAgentExchanges"]> {
+    return this.#store.collaboration().chatAgentExchanges(userId, agentId, 60);
+  }
+
   /** Inbound A2A task records (same control database). */
   a2aInbound(): ReturnType<PersonalControlStore["a2aInbound"]> { return this.#store.a2aInbound(); }
 
@@ -3012,6 +3021,10 @@ export class PersonalToolsService implements PersonalHttpService {
       // One resolution of what this run may mount, shared with the continuation of a parked task (a Console restart re-prepares scopes).
       const selection = this.#runScopeSelection(request, built, delegation);
       input = { ...built.input, ...(callLimitsLine === null ? {} : { instructions: [...built.input.instructions, callLimitsLine] }), ...(images?.length ? { attachments: images } : {}), ...(options?.files?.length ? { files: options.files } : {}), ...(selection === null ? {} : selection) }; tracked.maxWallSeconds = built.maxWallSeconds;
+      if (apiConversationOf(request.source, userId) !== null) {
+        input = { ...input, instructions: [...input.instructions,
+          "In a chat, keep the user informed in ordinary language. For substantial work, briefly say what you plan to do before the first action. Give short public updates only when you have a concrete finding, a blocker, or a meaningful change of approach. Use the user's language. Do not narrate tool calls or private reasoning, repeat the same update, or claim work you have not done. In the final reply give the result, what is still open if anything, and a practical next step when one would help. For a simple question just answer."] };
+      }
       // One decision per run: the operator setting read now, then (DingTalk) the coordinator's authenticated installation.
       const inheritedIngress = request.source.ingressContext === undefined ? null : installationRunContextSchema.parse(request.source.ingressContext);
       let ingressPolicy = inheritedIngress?.policy ?? normalizeRunPolicy(undefined);

@@ -4,7 +4,7 @@
  */
 export const AGENT_API_PATH = "/api/agent/v1";
 export const AGENT_API_VERSION = { major: 1, revision: 4 } as const;
-export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, changeFields: true, activity: true, models: true } as const;
+export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, changeFields: true, activity: true, models: true, chatTimeline: true } as const;
 
 export const AGENT_API_ROUTES = [
   { method: "GET", path: "/meta", auth: false },
@@ -20,6 +20,7 @@ export const AGENT_API_ROUTES = [
   { method: "GET", path: "/conversations/:id/runs", auth: true },
   { method: "GET", path: "/agents/:ownerAccountId/:agentId/bundle", auth: true },
   { method: "POST", path: "/agents/:ownerAccountId/:agentId/a2a-invite", auth: true },
+  { method: "GET", path: "/agents/:ownerAccountId/:agentId/exchanges", auth: true },
   { method: "POST", path: "/bundles/preview", auth: true },
   { method: "POST", path: "/bundles/import", auth: true },
   { method: "POST", path: "/changes", auth: true },

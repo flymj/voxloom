@@ -231,7 +231,22 @@ export interface ConversationInfo {
 }
 
 /** One turn of a conversation: what the user typed and the run that answered. */
-export interface ConversationTurn { input: string; run: RunView }
+export interface ChatProgressNote { id: string; at: number; text: string }
+export interface ConversationTurn { input: string; run: RunView; progress?: ChatProgressNote[] }
+
+/** Owner-visible delivery metadata for Agent API chat, without a message body or any tool data. */
+export interface AgentExchange {
+  id: string;
+  direction: "outgoing" | "incoming";
+  /** The originating chat for a direct outgoing request. Incoming and nested records belong to the Agent's main chat. */
+  conversationId: string | null;
+  peerRef: string;
+  peerName: string | null;
+  firstAt: number;
+  lastAt: number;
+  count: number;
+  state: string;
+}
 
 export interface ConversationHistory { conversation: { id: string; agent: AgentRef }; runs: ConversationTurn[] }
 
@@ -316,6 +331,7 @@ export interface AgentBackend {
   createChange?(input: { tool: string; args?: Record<string, unknown> }): Promise<{ result?: Record<string, unknown>; change: ChangeInfo }>;
   /** Creates a scoped A2A key for an owned, published local Agent. Keep the returned key out of logs and views. */
   createA2aInvite?(agent: AgentRef, expectedRevision: number): Promise<A2aInvite>;
+  agentExchanges?(agent: AgentRef): Promise<AgentExchange[]>;
   listChanges?(options?: { state?: ChangeState; limit?: number }): Promise<ChangeInfo[]>;
   getChange?(id: string): Promise<ChangeInfo>;
   /** `digest` must be the Change's own (else `confirmation_mismatch`); a decision is never defaulted. */
