@@ -140,6 +140,7 @@
     "approvals": true,
     "bundles": true,
     "changeFields": true,
+    "chatTimeline": true,
     "changes": true,
     "context": true,
     "conversations": true,
@@ -411,6 +412,11 @@
     {
       "method": "GET",
       "path": "/agents/:ownerAccountId/:agentId/bundle",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/agents/:ownerAccountId/:agentId/exchanges",
       "auth": true
     },
     {

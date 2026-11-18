@@ -134,6 +134,19 @@ export class RunEventLog {
     return visible.size === 0 ? null : [...visible.values()].join("\n");
   }
 
+  /** Committed commentary, without interim tokens, raw traces or discarded drafts. */
+  progressNotes(taskId: string): Array<{ id: string; at: number; text: string }> {
+    const jsonl = this.jsonlPath(taskId);
+    if (jsonl === null) return [];
+    const notes = new Map<string, { id: string; at: number; text: string }>();
+    for (const { at, event } of this.readEvents(jsonl)) {
+      if (event.kind === "body.commit" && event.purpose === "progress" && event.text.trim() !== "") {
+        notes.set(event.outputId, { id: event.outputId, at, text: event.text.trim().slice(0, 1_500) });
+      }
+    }
+    return [...notes.values()].slice(-20);
+  }
+
   /**
    * What the run had already produced when it stopped without a final answer: the live draft of the model turn that
    * was streaming, or the answers it committed before. Progress notes and discarded drafts never count. A run that

@@ -184,6 +184,21 @@ export class AgentApiHttp {
         if (!authorized()) throw new AgentApiError("unauthorized", "Sign in again before publishing an Agent.");
         return json(await this.options.a2aInvite(principal, action, requireRevision(body.expectedRevision, "expectedRevision"), authorized), 201);
       }
+      if (head === "agents" && rest.length === 4 && approvalId === "exchanges") {
+        allow("GET");
+        queryOf(url, []);
+        if (principal.preset !== "management") throw new AgentApiError("scope_required", "This operation requires a management-preset credential.");
+        const ctx = this.options.context(principal);
+        if (id !== principal.userId || action === undefined || !ctx.ownedAgents?.().some(agent => agent.agentId === action)) {
+          throw new AgentApiError("not_found", "Agent not found.");
+        }
+        const calls = this.options.service.chatAgentExchanges(principal.userId, action);
+        const names = new Map<string, string>(ctx.agents.list(principal.userId).map(agent => [`${agent.ownerAccountId}/${agent.agentId}`, agent.name]));
+        return json({ exchanges: calls.map(({ peerOwner, peerId, ...call }) => {
+          const peerRef = `${peerOwner}/${peerId}`;
+          return { ...call, peerRef, peerName: names.get(peerRef)?.slice(0, 128) ?? null };
+        }) });
+      }
       if (head === "runs") {
         if (rest.length === 1) { allow("POST"); return await this.create(request, principal); }
         if (id === undefined || id === "" || id.length > 128 || id.includes("\u0000")) throw new AgentApiError("not_found", "Run not found.");
@@ -457,10 +472,11 @@ export class AgentApiHttp {
     const limit = pageLimit(url);
     const requests = service.apiConversationRequests(principal.userId, AGENT_API_LIMITS.conversationScanRuns, id);
     if (requests.length === 0) throw new AgentApiError("not_found", "Conversation not found.");
-    const runs: Array<{ input: string; run: Record<string, unknown> }> = [];
+    const runs: Array<{ input: string; run: Record<string, unknown>; progress?: ReturnType<PersonalToolsService["chatProgress"]> }> = [];
     for (const request of requests.slice(0, limit).reverse()) {
       const view = await service.task(principal.userId, request.requestId);
-      runs.push({ input: stripRenderedContext(view.input), run: this.run(view, principal.userId) });
+      const progress = service.chatProgress(principal.userId, request.requestId);
+      runs.push({ input: stripRenderedContext(view.input), run: this.run(view, principal.userId), ...(progress.length === 0 ? {} : { progress }) });
     }
     const agent = requests[requests.length - 1]!.agent;
     return json({ conversation: { id, agent: { ownerAccountId: agent.ownerAccountId, agentId: agent.agentId } }, runs });
