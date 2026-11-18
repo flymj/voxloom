@@ -205,6 +205,14 @@ export class AgentApiHttp {
         if (rest.length === 2) { allow("GET"); return json({ run: this.run(await this.options.service.task(principal.userId, id), principal.userId) }); }
         if (rest.length === 3 && action === "events") { allow("GET"); return await this.events(request, principal, id, url); }
         if (rest.length === 3 && action === "activity") { allow("GET"); return await this.activity(principal, id, url); }
+        if (rest.length === 3 && action === "steer") {
+          allow("POST");
+          const body = await this.body(request, ["inputId", "message"]);
+          const inputId = requireString(body.inputId, "inputId", 1, 128);
+          const message = requireString(body.message, "message", 1, AGENT_API_LIMITS.input.maxChars);
+          const status = await this.options.service.steerApiTask(principal.userId, id, inputId, message);
+          return json({ status });
+        }
         if (rest.length === 3 && action === "reply") {
           allow("POST");
           const body = await this.body(request, ["expectedRevision", "message"]);
@@ -472,11 +480,12 @@ export class AgentApiHttp {
     const limit = pageLimit(url);
     const requests = service.apiConversationRequests(principal.userId, AGENT_API_LIMITS.conversationScanRuns, id);
     if (requests.length === 0) throw new AgentApiError("not_found", "Conversation not found.");
-    const runs: Array<{ input: string; run: Record<string, unknown>; progress?: ReturnType<PersonalToolsService["chatProgress"]> }> = [];
+    const runs: Array<{ input: string; run: Record<string, unknown>; progress?: ReturnType<PersonalToolsService["chatProgress"]>; steers?: ReturnType<PersonalToolsService["chatSteers"]> }> = [];
     for (const request of requests.slice(0, limit).reverse()) {
       const view = await service.task(principal.userId, request.requestId);
       const progress = service.chatProgress(principal.userId, request.requestId);
-      runs.push({ input: stripRenderedContext(view.input), run: this.run(view, principal.userId), ...(progress.length === 0 ? {} : { progress }) });
+      const steers = service.chatSteers(principal.userId, request.requestId);
+      runs.push({ input: stripRenderedContext(view.input), run: this.run(view, principal.userId), ...(progress.length === 0 ? {} : { progress }), ...(steers.length === 0 ? {} : { steers }) });
     }
     const agent = requests[requests.length - 1]!.agent;
     return json({ conversation: { id, agent: { ownerAccountId: agent.ownerAccountId, agentId: agent.agentId } }, runs });

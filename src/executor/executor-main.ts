@@ -1033,6 +1033,14 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
             route: await runtime.classifyRetainedFollowup(p.runtimeRunId, p.followup) };
         },
       });
+      created.register(EXECUTOR_METHODS.steerDirect, {
+        params: linkSchemas.steerDirectParams, result: linkSchemas.steerDirectResult, codes,
+        async handler(p) {
+          const record = find(p.runRef);
+          if (record.cancelled || record.final || record.runtimeRunId === null) return "deferred" as const;
+          return await (await runtimeFor()).steerDirect(record.runtimeRunId, p.message) ? "accepted" as const : "deferred" as const;
+        },
+      });
       created.register(EXECUTOR_METHODS.steer, {
         params: linkSchemas.followupParams, result: linkSchemas.followupReceipt, codes,
         async handler(p) {

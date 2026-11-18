@@ -13,7 +13,7 @@ import { STAGE_CODES, STATUS_CODES, TERMINAL_CODES, type UserRunEvent } from "..
 import { sortKeys, taskPayloadKeys } from "./aerie-bridge-contract.ts";
 
 /** Exhaustive over the event union: adding a kind to run-events/model.ts fails the typecheck until it is listed here. */
-const RUN_EVENT_KINDS: Record<UserRunEvent["kind"], true> = { status: true, stage: true, "body.start": true, "body.delta": true, "body.reset": true, "body.commit": true, question: true, terminal: true };
+const RUN_EVENT_KINDS: Record<UserRunEvent["kind"], true> = { status: true, stage: true, "body.start": true, "body.delta": true, "body.reset": true, "body.commit": true, question: true, terminal: true, "user.steer": true };
 
 const sorted = (values: Iterable<string>): string[] => [...new Set(values)].sort();
 

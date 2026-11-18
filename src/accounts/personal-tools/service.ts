@@ -207,13 +207,14 @@ export interface PersonalRuntimePort {
   runStatus(runtimeRunId: string): Promise<string>;
   cancelCodingTask(input: { runtimeRunId: string; operationId: string }): Promise<void>;
   steerRun?: RuntimeHost["steerRun"];
+  steerDirect?: RuntimeHost["steerDirect"];
   recoverFollowup?: RuntimeHost["recoverFollowup"];
   classifyPausedFollowup?: RuntimeHost["classifyPausedFollowup"];
   classifyRetainedFollowup?: RuntimeHost["classifyRetainedFollowup"];
 }
 /** The parent end of the executor link, as far as the service needs it. */
 export type PersonalExecutorLink = Pick<ExecutorLinkServer,
-  "isLive" | "dispatchRun" | "resumeRun" | "runStatus" | "cancelRun" | "awaitRun" | "releaseRun"> & Partial<Pick<ExecutorLinkServer, "eventSupport" | "parkSupport" | "parkStableScopes" | "authoritySupport" | "releaseParkedRun" | "cancelParkedRun" | "classifyParkedFollowup" | "pluginSupport" | "probePluginSupport" | "seedWorkspace" | "steerRun" | "classifyFollowup" | "classifyRetainedFollowup" | "recoverFollowup">>;
+  "isLive" | "dispatchRun" | "resumeRun" | "runStatus" | "cancelRun" | "awaitRun" | "releaseRun"> & Partial<Pick<ExecutorLinkServer, "eventSupport" | "parkSupport" | "parkStableScopes" | "authoritySupport" | "releaseParkedRun" | "cancelParkedRun" | "classifyParkedFollowup" | "pluginSupport" | "probePluginSupport" | "seedWorkspace" | "steerRun" | "steerDirect" | "classifyFollowup" | "classifyRetainedFollowup" | "recoverFollowup">>;
 /**
  * Every member of {@link PersonalExecutorLink}. `Record<keyof PersonalExecutorLink, true>` makes this list exhaustive at compile
  * time: adding a member to the type without listing it here is a type error, so an adapter built with
@@ -222,7 +223,7 @@ export type PersonalExecutorLink = Pick<ExecutorLinkServer,
 const PERSONAL_EXECUTOR_LINK_MEMBERS: Record<keyof PersonalExecutorLink, true> = {
   isLive: true, dispatchRun: true, resumeRun: true, runStatus: true, cancelRun: true, awaitRun: true, releaseRun: true,
   eventSupport: true, parkSupport: true, parkStableScopes: true, authoritySupport: true, releaseParkedRun: true, cancelParkedRun: true,
-  classifyParkedFollowup: true, pluginSupport: true, probePluginSupport: true, seedWorkspace: true, steerRun: true,
+  classifyParkedFollowup: true, pluginSupport: true, probePluginSupport: true, seedWorkspace: true, steerRun: true, steerDirect: true,
   classifyFollowup: true, classifyRetainedFollowup: true, recoverFollowup: true,
 };
 export const PERSONAL_EXECUTOR_LINK_KEYS = Object.keys(PERSONAL_EXECUTOR_LINK_MEMBERS) as readonly (keyof PersonalExecutorLink)[];
@@ -886,6 +887,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #twinKnowledgeEpochs = new Map<string, number>();
   readonly #twinKnowledgePending = new Map<string, number>();
   readonly #tracked = new Map<string, Tracked>();
+  readonly #directInputs = new WeakMap<Tracked, Map<string, { digest: string; receipt: Promise<"accepted" | "deferred" | "unsupported"> }>>();
   readonly #followupCallbacks = new Map<string, Map<string, { digest: string; dispatched: boolean; routed?: (route: FollowupRoute) => Promise<void> }>>();
   readonly #byClient = new Map<string, Tracked>();
   /** Bounded record of final statuses of runs that ended in this process (oldest dropped first). */
@@ -2454,6 +2456,11 @@ export class PersonalToolsService implements PersonalHttpService {
   chatProgress(userId: string, taskId: string): ReturnType<RunEventLog["progressNotes"]> {
     guarded(() => this.#store.readRequest(this.#historyOwner(userId, taskId), taskId));
     return this.#runEventLog.progressNotes(taskId);
+  }
+
+  chatSteers(userId: string, taskId: string): ReturnType<RunEventLog["steerMessages"]> {
+    guarded(() => this.#store.readRequest(this.#historyOwner(userId, taskId), taskId));
+    return this.#runEventLog.steerMessages(taskId);
   }
 
   chatAgentExchanges(userId: string, agentId: string): ReturnType<ReturnType<PersonalControlStore["collaboration"]>["chatAgentExchanges"]> {
@@ -5865,6 +5872,38 @@ export class PersonalToolsService implements PersonalHttpService {
     if (!binding?.routed) throw new Error("followup_unbound");
     // Keep the binding for replay: durable callbacks are idempotent and may be retried after a lost response.
     await binding.routed(route);
+  }
+
+  /** Owner input for a live desktop run. Direct steer reaches the next Runtime boundary without classification or a new run. */
+  async steerApiTask(userId: string, taskId: string, inputId: string, message: string): Promise<"accepted" | "deferred" | "unsupported"> {
+    const request = guarded(() => this.#store.authoritativeRequest(userId, taskId));
+    if (apiConversationOf(request.source, userId) === null) fail("NOT_FOUND");
+    if (request.revokedAt !== null || !this.#isUserEnabled(userId)) fail("CONFLICT");
+    const tracked = this.#tracked.get(taskId);
+    if (tracked === undefined) return "deferred";
+    let inputs = this.#directInputs.get(tracked);
+    if (inputs === undefined) { inputs = new Map(); this.#directInputs.set(tracked, inputs); }
+    const digest = createHash("sha256").update(message).digest("hex");
+    const existing = inputs.get(inputId);
+    if (existing !== undefined) {
+      if (existing.digest !== digest) fail("CONFLICT");
+      return existing.receipt;
+    }
+    if (tracked.retired || tracked.final !== null || tracked.roundClosed || !tracked.runtimeRunId || this.#parkOf(taskId) !== null) return "deferred";
+    if (inputs.size >= 128) fail("CONFLICT");
+    const deliver = async (): Promise<"accepted" | "deferred" | "unsupported"> => {
+      if (tracked.ownerRuntime) return tracked.ownerRuntime.steerDirect === undefined ? "unsupported" : await tracked.ownerRuntime.steerDirect(tracked.runtimeRunId!, message) ? "accepted" : "deferred";
+      return tracked.ownerLink?.steerDirect && tracked.runRef ? await tracked.ownerLink.steerDirect(tracked.runRef, message) : "unsupported";
+    };
+    const receipt = deliver().then(status => {
+      if (status === "accepted") {
+        // Delivery cannot be undone. A closing log must not turn an admitted input into a retry.
+        try { tracked.producer?.push([{ kind: "user.steer", inputId, text: message }]); } catch { /* the round already closed */ }
+      }
+      return status;
+    });
+    inputs.set(inputId, { digest, receipt });
+    return receipt;
   }
 
   /** Host-only channel ingress. Ownership is checked before even registering a callback. */

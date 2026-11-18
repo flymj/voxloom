@@ -22,7 +22,7 @@ export async function runFixtureCleanups(): Promise<void> { for (const stop of c
 interface McpReply { status: number; body: any; sessionId?: string }
 interface ToolReply { isError: boolean; payload: any }
 
-export async function fixture(options: { a2aIngress?: (root: string, ownerId: string) => NonNullable<Parameters<typeof startAdminConsole>[0]["a2aIngress"]> } = {}) {
+export async function fixture(options: { beforeModel?: (text: string) => Promise<void>; a2aIngress?: (root: string, ownerId: string) => NonNullable<Parameters<typeof startAdminConsole>[0]["a2aIngress"]> } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-agent-api-")));
   cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(join(root, "platform"));
@@ -85,6 +85,7 @@ export async function fixture(options: { a2aIngress?: (root: string, ownerId: st
       }
       const text = JSON.stringify(request.messages);
       gatewayTexts.push(text);
+      await options.beforeModel?.(text);
       if (text.includes("HOLD")) {
         const signal = (request as { signal?: AbortSignal }).signal;
         while (signal?.aborted !== true) await Bun.sleep(20);
@@ -109,6 +110,7 @@ export async function fixture(options: { a2aIngress?: (root: string, ownerId: st
       return {
         run: (...args) => runtime!.run(...args),
         runStatus: (id) => runtime!.runStatus(id),
+        steerDirect: (id, message) => runtime!.steerDirect(id, message),
         cancelCodingTask: (input) => runtime!.cancelCodingTask(input),
       };
     },
@@ -148,8 +150,8 @@ export async function fixture(options: { a2aIngress?: (root: string, ownerId: st
 
 export const TERMINAL = ["completed", "failed", "cancelled"];
 
-export async function setup() {
-  const f = await fixture();
+export async function setup(options?: Parameters<typeof fixture>[0]) {
+  const f = await fixture(options);
   const token = await f.mcpToken(f.alice);
   const created = await f.call(token, "create_agent", { idempotencyKey: randomUUID(), name: "接口助手" });
   expect(created.isError).toBe(false);

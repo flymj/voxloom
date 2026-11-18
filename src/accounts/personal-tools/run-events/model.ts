@@ -36,6 +36,7 @@ export type UserRunEvent =
   | { kind: "body.delta"; outputId: string; delta: string }
   | { kind: "body.reset"; outputId: string; reasonCode: string }
   | { kind: "body.commit"; outputId: string; text: string; purpose?: "progress" }
+  | { kind: "user.steer"; inputId: string; text: string }
   | { kind: "question"; text: string; interaction?: QuestionEventInteraction }
   | { kind: "terminal"; code: TerminalCode; reasonCode?: string; resultOutputId?: string; modelFailureLine?: string };
 export interface SourceIdentity { taskId: string; runRound: number; sourceSeq: number }

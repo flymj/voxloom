@@ -2397,6 +2397,17 @@ export class RuntimeHost implements CodingRuntimePort {
     return this.#conversationFollowupBridge().steer(runtimeRunId, followup);
   }
 
+  async steerDirect(runtimeRunId: string, message: string): Promise<boolean> {
+    if (this.#closed) return false;
+    try {
+      await this.#dispatchResult("runtime.coding.steer_run", { run_id: runtimeRunId, message });
+      return true;
+    } catch (error) {
+      if (error && typeof error === "object" && "code" in error && error.code === "run_not_active") return false;
+      throw error;
+    }
+  }
+
   /** Receipt lookup only: recovery must never enqueue input on an unverified new executor root. */
   async recoverFollowup(runtimeRunId: string, followup: ConversationFollowup): Promise<FollowupReceipt> {
     if (this.#closed) throw new Error("runtime_closed");

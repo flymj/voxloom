@@ -4,7 +4,7 @@
  */
 export const AGENT_API_PATH = "/api/agent/v1";
 export const AGENT_API_VERSION = { major: 1, revision: 4 } as const;
-export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, changeFields: true, activity: true, models: true, chatTimeline: true } as const;
+export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, changeFields: true, activity: true, models: true, chatTimeline: true, steer: true } as const;
 
 export const AGENT_API_ROUTES = [
   { method: "GET", path: "/meta", auth: false },
@@ -14,6 +14,7 @@ export const AGENT_API_ROUTES = [
   { method: "GET", path: "/runs/:id/events", auth: true },
   { method: "GET", path: "/runs/:id/activity", auth: true },
   { method: "POST", path: "/runs/:id/reply", auth: true },
+  { method: "POST", path: "/runs/:id/steer", auth: true },
   { method: "POST", path: "/runs/:id/approvals/:approvalId", auth: true },
   { method: "POST", path: "/runs/:id/cancel", auth: true },
   { method: "GET", path: "/conversations", auth: true },

@@ -75,6 +75,7 @@ export const EXECUTOR_METHODS = Object.freeze({
   seedWorkspace: "workspace.seed",
   followupSupport: "run.followupSupport", steer: "run.steer", classifyFollowup: "run.classifyFollowup", recoverFollowup: "run.recoverFollowup",
   classifyRetainedFollowup: "run.classifyRetainedFollowup",
+  steerDirect: "run.steerDirect",
 } as const);
 export const PARENT_METHODS = Object.freeze({
   bindRun: "personal.bindRun", authorize: "personal.authorize", execute: "personal.execute",
@@ -217,6 +218,8 @@ export const linkSchemas = {
   authoritySupport: z.object({ supported: z.boolean() }).strict(),
   followupSupport: z.object({ supported: z.boolean() }).strict(),
   followupParams: z.object({ runRef, followup: conversationFollowupSchema }).strict(),
+  steerDirectParams: z.object({ runRef, message: z.string().trim().min(1).max(64_000) }).strict(),
+  steerDirectResult: z.enum(["accepted", "deferred", "unsupported"]),
   followupRecoveryParams: z.object({ runtimeRunId: id256, followup: conversationFollowupSchema }).strict(),
   followupReceipt: followupReceiptSchema,
   followupRoutedParams: z.object({ runRef, route: followupRouteSchema }).strict(),
@@ -592,6 +595,7 @@ export interface ExecutorLinkServer {
   /** Continue a parked run (same runRef/admission). */
   resumeRun(runRef: string, input: Record<string, unknown>, deadlineAt?: number | null): Promise<{ runtimeRunId: string; taskId: string }>;
   steerRun(runRef: string, followup: ConversationFollowup): Promise<FollowupReceipt>;
+  steerDirect(runRef: string, message: string): Promise<"accepted" | "deferred" | "unsupported">;
   classifyFollowup(runRef: string, followup: ConversationFollowup): Promise<FollowupReceipt>;
   /** Trusted parent-only receipt lookup after runRef loss. The caller must
    * verify durable task ownership and historical Runtime binding first.
@@ -1532,6 +1536,16 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
       return await rpc(session, "run.resume", { runRef: ref, input }, linkSchemas.dispatched);
     },
     steerRun: (ref, followup) => followupCall(ref, followup, false),
+    async steerDirect(ref, message) {
+      const { session } = ownRun(ref);
+      try {
+        const schema = linkSchemas.steerDirectResult;
+        return schema.parse(await session.channel!.call(EXECUTOR_METHODS.steerDirect, { runRef: ref, message }, { result: schema }));
+      } catch (error) {
+        if (error instanceof LinkError && error.code === "link_method_unknown") return "unsupported";
+        throw mapError(session, error);
+      }
+    },
     classifyFollowup: (ref, followup) => followupCall(ref, followup, true),
     recoverFollowup: (runtimeRunId, followup) => retainedFollowupCall(runtimeRunId, followup, false),
     classifyRetainedFollowup: (runtimeRunId, followup) => retainedFollowupCall(runtimeRunId, followup, true),
