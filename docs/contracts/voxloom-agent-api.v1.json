@@ -141,6 +141,7 @@
     "bundles": true,
     "changeFields": true,
     "chatTimeline": true,
+    "steer": true,
     "changes": true,
     "context": true,
     "conversations": true,
@@ -515,6 +516,11 @@
       "auth": true
     },
     {
+      "method": "POST",
+      "path": "/runs/:id/steer",
+      "auth": true
+    },
+    {
       "method": "GET",
       "path": "/skills",
       "auth": true
@@ -529,7 +535,8 @@
       "question",
       "stage",
       "status",
-      "terminal"
+      "terminal",
+      "user.steer"
     ],
     "stageCodes": [
       "reply_started",

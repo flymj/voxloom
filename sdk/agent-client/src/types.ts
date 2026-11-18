@@ -232,7 +232,7 @@ export interface ConversationInfo {
 
 /** One turn of a conversation: what the user typed and the run that answered. */
 export interface ChatProgressNote { id: string; at: number; text: string }
-export interface ConversationTurn { input: string; run: RunView; progress?: ChatProgressNote[] }
+export interface ConversationTurn { input: string; run: RunView; progress?: ChatProgressNote[]; steers?: ChatProgressNote[] }
 
 /** Owner-visible delivery metadata for Agent API chat, without a message body or any tool data. */
 export interface AgentExchange {
@@ -313,6 +313,7 @@ export interface AgentBackend {
   /** Yields logged events in order, without duplicates, and ends after the terminal event. */
   events(id: string, options?: EventsOptions): AsyncIterable<LoggedRunEvent>;
   reply(id: string, input: { expectedRevision: number; message: string }): Promise<RunView>;
+  steer?(id: string, input: { inputId: string; message: string }): Promise<"accepted" | "deferred" | "unsupported">;
   approve(id: string, approvalId: string, input: { expectedRevision: number; decision: "approve" | "reject" }): Promise<RunView>;
   cancel(id: string): Promise<RunView>;
   /** Most recently active first; needs a server with `capabilities.conversations` (see supportsConversations). */

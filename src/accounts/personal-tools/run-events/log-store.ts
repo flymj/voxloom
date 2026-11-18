@@ -147,6 +147,13 @@ export class RunEventLog {
     return [...notes.values()].slice(-20);
   }
 
+  steerMessages(taskId: string): Array<{ id: string; at: number; text: string }> {
+    const jsonl = this.jsonlPath(taskId);
+    if (jsonl === null) return [];
+    return this.readEvents(jsonl).flatMap(({ at, event }) =>
+      event.kind === "user.steer" ? [{ id: event.inputId, at, text: event.text }] : []).slice(-128);
+  }
+
   /**
    * What the run had already produced when it stopped without a final answer: the live draft of the model turn that
    * was streaming, or the answers it committed before. Progress notes and discarded drafts never count. A run that
