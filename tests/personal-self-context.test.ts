@@ -242,3 +242,14 @@ test("twin_context is owner-only, never delegated, available to routine runs, an
     expect(selfContextSection({ ...base, operations })).not.toContain("数字分身观察");
   }
 });
+
+test("an Agent API management run is the owner's own app, not a remote MCP caller, and says where to put a Skill", () => {
+  const source = (input: SelfContextInput) => selfContextSection(input).split("\n").find(line => line.includes("任务来源"))!;
+  const mcp = { ...base, sourceProvider: "mcp" as const, operations: selfOperationStatuses({ owned: true, sourceProvider: "mcp" }) };
+  expect(source(mcp)).toContain("远程 MCP 发布入口");
+  const app = source({ ...mcp, ownerApp: true });
+  expect(app).toContain("所有者本人的应用");
+  expect(app).toContain("工作目录");
+  expect(app).not.toContain("远程 MCP 发布入口");
+  expect(app).not.toContain("不进入发布者历史");
+});

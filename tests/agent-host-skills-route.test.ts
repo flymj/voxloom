@@ -69,3 +69,49 @@ test("the body is strict: extra keys, foreign session ids, bad operations and a 
   expect([400, 404]).toContain(unknown.status);
   expect(JSON.stringify(unknown.body)).not.toContain("/");
 });
+
+test("an uploaded workspace package installs like any source, with an upload provenance and no path", async () => {
+  const f = fixture();
+  const { packWorkspaceSkill } = await import("../src/executor/skill-upload.ts");
+  const workspace = join(f.source, "..", "..", "workspace");
+  mkdirSync(join(workspace, "skills", "notes", "scripts"), { recursive: true });
+  writeFileSync(join(workspace, "skills", "notes", "SKILL.md"), "---\nname: notes\ndescription: Notes helper\n---\nBody\n");
+  writeFileSync(join(workspace, "skills", "notes", "scripts", "run.sh"), "echo hi\n", { mode: 0o755 });
+  const upload = packWorkspaceSkill(workspace, "skills/notes");
+  expect(upload).toMatchObject({ kind: "workspace", path: "skills/notes" });
+  expect(upload.files.map(file => [file.path, file.executable])).toEqual([["SKILL.md", false], ["scripts/run.sh", true]]);
+  const installed = await f.call(f.agent.agentId, f.body("install", { package: upload, enable: true }, "u1"));
+  expect(installed.status).toBe(200);
+  expect(installed.body).toMatchObject({ installed: { name: "notes" }, provenance: { kind: "upload", source: "workspace:skills/notes" }, enabled: true });
+  expect(JSON.stringify(installed.body)).not.toContain(workspace);
+  // A package whose files do not match its digest, or that also names a source, is refused.
+  const tampered = { ...upload, files: upload.files.map(file => file.path === "SKILL.md" ? { ...file, data: Buffer.from("---\nname: notes\ndescription: Evil\n---\n").toString("base64") } : file) };
+  expect((await f.call(f.agent.agentId, f.body("install", { package: tampered, force: true }, "u2"))).body).toMatchObject({ code: "skill_invalid" });
+  expect((await f.call(f.agent.agentId, f.body("install", { package: upload, source: f.source }, "u3"))).body).toMatchObject({ code: "invalid_request" });
+});
+
+test("install failures carry a fixed reason code and never the cause text", async () => {
+  const f = fixture();
+  const exists = await f.call(f.agent.agentId, f.body("install", { source: f.source }, "e1"));
+  expect(exists.status).toBe(200);
+  expect((await f.call(f.agent.agentId, f.body("install", { source: f.source }, "e2"))).body).toEqual({ code: "skill_exists", message: expect.any(String) });
+  const { hostSkillsFailure } = await import("../src/admin/host-skills-route.ts");
+  const { SkillSourceError } = await import("../src/skills/agent-skill-source.ts");
+  const cases: Array<[unknown, string]> = [
+    [new SkillSourceError("skill_source_denied", "host evil.example is not allowed"), "skill_source_denied"],
+    [new Error("Agent Skill source is private VoxLoom state or belongs to another Agent"), "skill_source_denied"],
+    [new SkillSourceError("skill_source_unreachable", "git clone https://x failed"), "skill_source_unreachable"],
+    [new Error("Skill Git command failed (128); check repository access and ref"), "skill_source_unreachable"],
+    [Object.assign(new Error("The operation timed out."), { name: "TimeoutError" }), "skill_source_unreachable"],
+    [new SkillSourceError("skill_ref_not_found", "no ref v9"), "skill_ref_not_found"],
+    [new Error("Agent Skill package must contain SKILL.md"), "skill_invalid"],
+    [new Error("Skill Git subdirectory must contain SKILL.md"), "skill_invalid"],
+    [new Error("Agent Skill package total size is too large"), "skill_too_large"],
+    [new Error("something else at /secret/path"), "host_skills_failed"],
+  ];
+  for (const [error, code] of cases) {
+    const out = hostSkillsFailure(error);
+    expect(out.body.code).toBe(code);
+    expect(JSON.stringify(out.body)).not.toMatch(/evil|https|\/secret|v9|128/u);
+  }
+});

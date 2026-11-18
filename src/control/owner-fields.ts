@@ -8,6 +8,7 @@ import { AGENT_API_CHANGES } from "../agents/api/contract.ts";
 import { secretRules } from "../knowledge/memory-lifecycle.ts";
 import { CONTROL_TOOLS, toolError, type ControlToolSpec, type OwnerField, type ToolOutcome } from "./catalog.ts";
 import { checkModelProviderArgs, modelProviderProposal } from "./model-provider-tool.ts";
+import { checkMcpTokenArgs, mcpTokenProposal } from "./mcp-token-tool.ts";
 import type { ControlContext, ControlProposal } from "./execute.ts";
 
 export const OWNER_FIELD_VALUE_MAX_CHARS: number = AGENT_API_CHANGES.fieldValueMaxChars;
@@ -100,6 +101,10 @@ const PREPARE: Record<string, (args: Record<string, unknown>, context: ControlCo
   add_model_provider: (args, context) => {
     const checked = checkModelProviderArgs(args);
     return checked.ok ? modelProviderProposal(checked.value, context.platform) : checked.error;
+  },
+  add_mcp_server_with_token: (args) => {
+    const checked = checkMcpTokenArgs(args);
+    return checked.ok ? mcpTokenProposal(checked.value) : checked.error;
   },
 };
 

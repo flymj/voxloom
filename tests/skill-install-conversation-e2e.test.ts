@@ -143,7 +143,7 @@ describe("skill install in a DingTalk conversation", () => {
     const first = f.submit("install");
     await f.pump(() => f.dispatches.length === 1);
     await expect(f.dispatches[0]!.skills!.invoke("install", { source: "http://skills.example/demo.zip", enable: true }, ctx("c1")))
-      .rejects.toMatchObject({ code: "self_invalid_input" });
+      .rejects.toMatchObject({ code: "self_skill_source_denied" });
     expect(f.registry.getAgent(f.agent.agentId)!.skills).toEqual([]);
     expect(f.registry.getAgent(f.agent.agentId)!.revision).toBe(f.agent.revision);
     expect(f.ledger.listDeliveries({ intakeId: first }).some(d => d.dedupeKey.startsWith("self:"))).toBe(false);

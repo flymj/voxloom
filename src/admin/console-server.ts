@@ -248,7 +248,8 @@ const SECURITY_HEADERS = {
 } as const;
 
 /** Host-internal call into one Agent's owner worker (the gateway's transport; the parent never opens the tenant registry). */
-function workerAgentCall(workers: AccountWorkerPool, method: "PATCH" | "POST", suffix: string) {
+/** `timeoutMs`: the default 30 s suits a definition write; host_skills.install may clone or download a source first. */
+function workerAgentCall(workers: AccountWorkerPool, method: "PATCH" | "POST", suffix: string, timeoutMs = 30_000) {
   return async (ownerAccountId: string, agentId: string, body: unknown): Promise<{ status: number; body: unknown }> => {
     const worker = await workers.ensure(ownerAccountId);
     const target = new URL(worker.origin);
@@ -258,7 +259,7 @@ function workerAgentCall(workers: AccountWorkerPool, method: "PATCH" | "POST", s
     }
     target.pathname = `/api/admin/v1/agents/${encodeURIComponent(agentId)}${suffix}`;
     const abort = new AbortController();
-    const timer = setTimeout(() => abort.abort(), 30_000);
+    const timer = setTimeout(() => abort.abort(), timeoutMs);
     timer.unref?.();
     try {
       const response = await fetch(target, {
@@ -291,8 +292,10 @@ function workerAgentRestorer(workers: AccountWorkerPool): SelfRestoreAgent {
   const call = workerAgentCall(workers, "POST", "/restore");
   return (ownerAccountId, agentId, body) => call(ownerAccountId, agentId, body);
 }
+/** Longer than the 75 s archive download bound, so a slow source is reported by the worker instead of cut off here. */
+const HOST_SKILLS_WORKER_TIMEOUT_MS = 150_000;
 function workerAgentSkills(workers: AccountWorkerPool): InvokeAgentSkills {
-  const call = workerAgentCall(workers, "POST", "/host-skills");
+  const call = workerAgentCall(workers, "POST", "/host-skills", HOST_SKILLS_WORKER_TIMEOUT_MS);
   return (ownerAccountId, agentId, body) => call(ownerAccountId, agentId, body);
 }
 const teamAcknowledgedSchema = z.array(z.string().min(1).max(200)).max(20).default([]);
@@ -1562,7 +1565,8 @@ export async function startAdminConsole(options: {
         if (!isSkillLibraryUploadRequest(request) && !isKbCreatePath(new URL(request.url).pathname) && !isAgentBundleUpload(request, new URL(request.url).pathname) && request.body !== null) {
           // The inbound MCP endpoint carries base64 task attachments (submit_task.files) and keeps its own, larger bound.
           const bodyPath = new URL(request.url).pathname;
-          const bodyLimit = bodyPath === MCP_INBOUND_PATH || bodyPath === `${AGENT_API_PATH}/runs` ? MCP_MAX_REQUEST_BYTES : MAX_BODY_BYTES;
+          // host_skills.install may carry a small Skill package an executor read from the run's workspace (executor/skill-upload.ts).
+          const bodyLimit = bodyPath === MCP_INBOUND_PATH || bodyPath === `${AGENT_API_PATH}/runs` || /^\/api\/admin\/v1\/agents\/[^/]+\/host-skills$/u.test(bodyPath) ? MCP_MAX_REQUEST_BYTES : MAX_BODY_BYTES;
           const declared = request.headers.get("content-length");
           if (declared !== null && (!Number.isSafeInteger(Number(declared)) || Number(declared) < 0 || Number(declared) > bodyLimit)) {
             return jsonResponse(413, { code: "payload_too_large", message: "Request body is too large." });

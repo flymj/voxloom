@@ -108,7 +108,7 @@ export function commonAgentAwareness(input: AgentAwarenessInput = {}): string {
     ...(input.modelId === undefined ? [] : [`本轮模型：${JSON.stringify(input.modelId)}；Agent 修订：${input.revision ?? "未提供"}。`]),
     ...(input.skillNames === undefined ? [] : [`本轮选择的用户技能：${JSON.stringify(input.skillNames)}；内置说明独立提供，不占用户技能选择。`]),
     ...(mode === "runtime" && input.hostSkillBinding !== undefined ? [input.skillSources === "git"
-      ? "本轮技能来源仅支持 HTTPS/SSH Git；调用方本地路径不可达。"
+      ? "本轮技能来源：Git 仓库或 https 压缩包链接，或你本轮工作目录里的一个文件夹（source 写相对路径，例如 skills/my-skill；宿主读取后上传安装，上限 2 MiB、256 个文件，更大的放到 Git）。文件夹里没有 SKILL.md 而是若干技能（例如 Claude Code 插件或 Vivarium 这类 marketplace 的 checkout）时，一次安装其中全部技能；用到 ${CLAUDE_PLUGIN_ROOT} 的技能会带上插件的共享文件，放在技能内的 plugin-root/。工作目录以外的路径不可用。"
       : "技能来源、准备目录和版本以当前技能管理工具回执为准；不要猜测其他账号或执行器的路径。"] : []),
     ...(mode === "runtime" ? [skillSearchFirstRule] : []),
     ...(mode === "runtime" && entries.includes("host_skills.install") ? [selfSkillRule] : []),

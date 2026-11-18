@@ -60,6 +60,7 @@ import { publicCapabilitySummary } from "../accounts/agent-capability.ts";
 import type { AgentGrantRef } from "../accounts/store.ts";
 import { join } from "node:path";
 import type { VoxLoomPaths } from "../config/paths.ts";
+import { installLibraryFromAgent, installLibraryLink, previewAgentSkill, previewLibraryLink, removeLibrarySkill, type LibraryCandidate, type LibraryLinkArgs } from "../skills/library-chat.ts";
 import { assertAccountResourcePath, prepareAccountTenant } from "../accounts/tenant-layout.ts";
 import {
   agentWorkspaceStatus,
@@ -1209,6 +1210,23 @@ export class AdminService {
   listLibrarySkills(): Array<{ name: string; description: string; level: "read" | "write" | "high"; digest: string }> {
     return SkillLibrary.open(this.#requirePaths().root).list().map(entry => ({ name: entry.name, description: entry.description, level: entry.level, digest: entry.digest }));
   }
+
+  /** What a link would add to this account's library (names, levels, digests), without installing. See skills/library-chat.ts. */
+  previewLibraryLink(args: LibraryLinkArgs, signal: AbortSignal): Promise<LibraryCandidate[]> { return previewLibraryLink(this.#requirePaths(), args, signal); }
+  /** Installs into the library exactly the approved skills of a link (name -> digest), or nothing. */
+  installLibraryLink(args: LibraryLinkArgs, expect: Readonly<Record<string, string>>, options: { force: boolean; actor: string; signal: AbortSignal }) {
+    return installLibraryLink(this.#requirePaths(), args, expect, options);
+  }
+  /** One skill installed on an owned Agent, as it would enter the library. */
+  previewLibraryFromAgent(agentId: string, name: string): Promise<LibraryCandidate> {
+    if (this.agent(agentId).kind !== "local") throw new Error("Remote Agents do not have local skills");
+    return previewAgentSkill(this.#requirePaths(), agentId, name);
+  }
+  installLibraryFromAgent(agentId: string, name: string, digest: string, options: { force: boolean; actor: string }) {
+    if (this.agent(agentId).kind !== "local") throw new Error("Remote Agents do not have local skills");
+    return installLibraryFromAgent(this.#requirePaths(), agentId, name, digest, options);
+  }
+  removeLibrarySkill(name: string, actor: string): void { removeLibrarySkill(this.#requirePaths(), name, actor); }
 
   /** Install a skill already held in this account's library onto one owned Agent. */
   installAgentSkillFromLibrary(agentId: string, name: string, options: { force?: boolean | undefined } = {}) {

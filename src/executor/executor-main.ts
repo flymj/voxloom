@@ -82,7 +82,8 @@ import { createPortProxy } from "./port-proxy.ts";
 import { RunTracer } from "./run-tracer.ts";
 import { RunEventSender, type RunEventDeliveryLoss } from "./run-event-sender.ts";
 import type { TraceMasks, TraceWireStep } from "../trace/run-trace.ts";
-import { createHostSkillForwardingPort, hostSkillBindingForDispatch } from "./skills-forward.ts";
+import { createHostSkillForwardingPort, HostSkillCallError, hostSkillBindingForDispatch } from "./skills-forward.ts";
+import { isRemoteSkillSource, isSingleWorkspaceSkill, packWorkspaceSkill, packWorkspaceSkillCollection, PLUGIN_ROOT_FOLDER } from "./skill-upload.ts";
 import { agentArtifactBindingForDispatch, createAgentArtifactCapabilityProvider, type AgentArtifactCapabilityRun } from "./agent-artifacts-capability.ts";
 import { AGENT_ARTIFACT_INSTRUCTION } from "../accounts/personal-tools/agent-artifact-protocol.ts";
 import { agentCallBindingForDispatch, createAgentCallCapabilityProvider, type AgentCallCapabilityRun } from "./agent-call-capability.ts";
@@ -93,6 +94,61 @@ import { createAdminCapabilityProviders, adminBindingForDispatch, ADMIN_INSTRUCT
 import { invokeAdminThroughLink } from "./admin-forward.ts";
 import { createMachineCapabilityProvider, machineBindingForDispatch, MACHINE_INSTRUCTION, type MachineCapabilityRun } from "./machine-capability.ts";
 import { setupExecutorNativeCli, type NativeCliRouteRequest } from "./native-cli-process.ts";
+
+/**
+ * host_skills.install with a local `source`: the worker cannot read this executor's files, so the folder is read here from
+ * the run's own workspace and sent as `package` (see skill-upload.ts). Git and archive links, and every other operation,
+ * pass through unchanged.
+ */
+export function workspaceSkillArgs(workspaceDir: string | null, operation: string, args: Record<string, unknown>): Record<string, unknown> {
+  const calls = workspaceSkillCalls(workspaceDir, operation, args);
+  if (calls.length !== 1) throw new HostSkillCallError("self_invalid_input");
+  return calls[0]!.args;
+}
+
+/**
+ * The forwarded calls for one host_skills call. A local folder with its own SKILL.md is one package; a folder of skills (a Claude
+ * Code plugin, a marketplace checkout) is one install per skill (`name`, and how many plugin files were bundled with it).
+ */
+export function workspaceSkillCalls(workspaceDir: string | null, operation: string, args: Record<string, unknown>): Array<{ args: Record<string, unknown>; name?: string; pluginRootFiles?: number }> {
+  if (operation !== "install" || typeof args.source !== "string" || isRemoteSkillSource(args.source.trim())) return [{ args }];
+  if (workspaceDir === null) throw new HostSkillCallError("self_skill_path_not_found");
+  const { source, subdirectory, ...rest } = args;
+  if (subdirectory !== undefined && typeof subdirectory !== "string") throw new HostSkillCallError("self_invalid_input");
+  if (rest.ref !== undefined) throw new HostSkillCallError("self_invalid_input");
+  const path = (source as string).trim();
+  if (isSingleWorkspaceSkill(workspaceDir, path, subdirectory)) return [{ args: { ...rest, package: packWorkspaceSkill(workspaceDir, path, subdirectory) } }];
+  return packWorkspaceSkillCollection(workspaceDir, path, subdirectory).map(item => ({ args: { ...rest, package: item.package }, name: item.name, pluginRootFiles: item.pluginRootFiles }));
+}
+
+/**
+ * Installs each skill of a folder in turn, each as its own idempotent call (`<callId>:s<n>`), and answers once: what was installed
+ * (with how many plugin files came along) and which skills were refused, by fixed code. All refused: the first refusal is raised.
+ */
+export async function installSkillCollection(calls: Array<{ args: Record<string, unknown>; name?: string; pluginRootFiles?: number }>, forward: (args: Record<string, unknown>, index: number) => Promise<Record<string, unknown>>): Promise<Record<string, unknown>> {
+  const installed: Array<Record<string, unknown>> = [];
+  const refused: Array<{ name: string; code: string }> = [];
+  let first: unknown = null;
+  let last: Record<string, unknown> | null = null;
+  for (const [index, call] of calls.entries()) {
+    try {
+      last = await forward(call.args, index);
+      installed.push({ ...(typeof last.installed === "object" && last.installed !== null ? last.installed as Record<string, unknown> : { name: call.name }), ...(call.pluginRootFiles ? { plugin_root_files: call.pluginRootFiles } : {}) });
+    } catch (error) {
+      const code = typeof error === "object" && error !== null && "code" in error ? String((error as { code: unknown }).code) : "self_failed";
+      if (code === "self_cancelled" || code === "self_timed_out" || code === "link_aborted") throw error;
+      first ??= error;
+      refused.push({ name: call.name ?? "?", code });
+    }
+  }
+  if (installed.length === 0) throw first;
+  return {
+    collection: true, installed, refused,
+    ...(last !== null && last.enabled !== undefined ? { enabled: last.enabled, effective: last.effective } : {}),
+    ...(last !== null && last.agent_revision !== undefined ? { agent_revision: last.agent_revision } : {}),
+    ...(installed.some(item => item.plugin_root_files !== undefined) ? { note: `Skills that used \${CLAUDE_PLUGIN_ROOT} carry their plugin's shared files in ${PLUGIN_ROOT_FOLDER}/ and refer to them as ${PLUGIN_ROOT_FOLDER}/... (skill-relative).` } : {}),
+  };
+}
 
 export const EXECUTOR_EXIT = Object.freeze({ ok: 0, failed: 1, linkLost: 75, linkUnavailable: 76, refused: 78 } as const);
 export const SAME_UID_LINK_ENV = "VOXLOOM_EXECUTOR_ALLOW_SAME_UID_LINK";
@@ -532,10 +588,16 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       runForRuntimeRunId: runId => [...runs.values()].find(record => !record.final && record.runtimeRunId === runId),
       invoke: async (runRef, context, operation, args, deadlineAt) => {
         if (channel === null || channel.isClosed) throw new LinkError("link_closed");
-        return await channel.call(PARENT_METHODS.skillsInvoke, {
-          runRef, operation, args,
-          context: { subject_id: context.subject_id, subject_revision: context.subject_revision, session_id: context.session_id, run_id: context.run_id, call_id: context.call_id },
-        }, { result: linkSchemas.skillsResult, signal: context.signal, deadlineAt }) as Record<string, unknown>;
+        const forward = async (forwarded: Record<string, unknown>, callId: string) => {
+          if (channel === null || channel.isClosed) throw new LinkError("link_closed");
+          return await channel.call(PARENT_METHODS.skillsInvoke, {
+            runRef, operation, args: forwarded,
+            context: { subject_id: context.subject_id, subject_revision: context.subject_revision, session_id: context.session_id, run_id: context.run_id, call_id: callId },
+          }, { result: linkSchemas.skillsResult, signal: context.signal, deadlineAt }) as Record<string, unknown>;
+        };
+        const calls = workspaceSkillCalls(runs.get(runRef)?.workspaceDir ?? null, operation, args);
+        if (calls.length === 1 && calls[0]!.name === undefined) return await forward(calls[0]!.args, context.call_id);
+        return await installSkillCollection(calls, (forwarded, index) => forward(forwarded, `${context.call_id}:s${index}`));
       },
     });
 

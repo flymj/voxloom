@@ -59,6 +59,13 @@ describe("invokeAgentSkills gates", () => {
     await expect(outcome(409, { code: "revision_conflict" })).rejects.toMatchObject({ code: "self_stale_revision" });
     await expect(outcome(404, {})).rejects.toMatchObject({ code: "self_unavailable" });
     await expect(outcome(400, {})).rejects.toMatchObject({ code: "self_failed" });
+    await expect(outcome(400, { code: "host_skills_failed" })).rejects.toMatchObject({ code: "self_failed" });
+    // A refusal the model can act on keeps its reason (fixed codes only, never the cause text).
+    for (const [worker, self] of [["invalid_request", "self_invalid_input"], ["skill_source_denied", "self_skill_source_denied"], ["skill_source_unreachable", "self_skill_source_unreachable"],
+      ["skill_ref_not_found", "self_skill_ref_not_found"], ["skill_invalid", "self_skill_invalid"], ["skill_exists", "self_skill_exists"], ["skill_too_large", "self_skill_too_large"]] as const) {
+      await expect(outcome(400, { code: worker, message: "x" })).rejects.toMatchObject({ code: self });
+    }
+    await expect(outcome(400, { code: "toString" })).rejects.toMatchObject({ code: "self_failed" });
     await expect(outcome(500, {})).rejects.toMatchObject({ code: "self_failed" });
     await expect(outcome(200, "text")).rejects.toMatchObject({ code: "self_failed" });
     await expect((await run(request(), "list")).result).rejects.toMatchObject({ code: "self_unavailable" });

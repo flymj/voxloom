@@ -6,6 +6,7 @@ import { CredentialStore } from "../secrets/credential-store.ts";
 import { Registry } from "../storage/registry.ts";
 import { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import { registryWorkbenchOpener } from "./installation-writes.ts";
+import { LIBRARY_INSTALL_TIMEOUT_MS } from "./agent-writes.ts";
 import { executeTenantTool } from "./tenant-tools.ts";
 import { MCP_INBOUND_PATH, TENANT_INTERNAL_TOOLS, TENANT_TOOLS, toolError, type ToolOutcome } from "./catalog.ts";
 import type { ControlPrincipal } from "./principal.ts";
@@ -29,6 +30,7 @@ export interface TenantToolClientOptions {
 }
 
 const WORKER_TIMEOUT_MS = 30_000;
+// install_library_skill resolves a link (a clone or a download) in the worker before it answers.
 const WORKER_RESPONSE_LIMIT = 1_048_576;
 const unavailable = () => toolError("account_service_unavailable", "Account service is unavailable.");
 
@@ -59,7 +61,7 @@ export function createTenantToolClient(options: TenantToolClientOptions): Intern
 
   const viaWorker = async (workers: AccountWorkerPool, principal: ControlPrincipal, name: string, args: Record<string, unknown>): Promise<ToolOutcome> => {
     const abort = new AbortController();
-    const timer = setTimeout(() => abort.abort(), WORKER_TIMEOUT_MS);
+    const timer = setTimeout(() => abort.abort(), name === "install_library_skill" ? LIBRARY_INSTALL_TIMEOUT_MS + 10_000 : WORKER_TIMEOUT_MS);
     timer.unref?.();
     try {
       const worker = await workers.ensure(principal.userId);

@@ -39,7 +39,8 @@ describe("the catalog", () => {
     // search/invoke exist so the admin namespace does not have to grow without bound: it holds the tools the model asks for by
     // name (29 incl. the pacing get/set_attention_policy owner requests) and leaves headroom under the Runtime's 32 cap above.
     // Raise this only together with a conscious decision to put another tool in front of the model.
-    expect(admin.tools.length).toBeLessThanOrEqual(29);
+    // 31: install_library_skill / remove_library_skill are first-class so a bot can find how to add skills for all its owner's Agents.
+    expect(admin.tools.length).toBeLessThanOrEqual(31);
   });
 });
 

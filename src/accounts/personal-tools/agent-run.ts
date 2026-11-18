@@ -300,7 +300,7 @@ export function buildPersonalAgentRun(options: {
       displayName: definition.displayName, agentId: definition.agentId, revision: definition.revision, modelId,
       thinkingEffort: definition.thinkingEffort ?? null, skillNames: definition.skills.map(skill => skill.name),
       knowledgeBaseCount: definition.knowloomKbs.length, mcpServerIds: definition.mcpServers, owned, ownerDisplayName: options.self.ownerDisplayName ?? null,
-      sourceProvider, machinesAvailable: options.self.machinesAvailable, defaultProviderSkills,
+      sourceProvider, ...(options.source?.agentApi?.management === true ? { ownerApp: true } : {}), machinesAvailable: options.self.machinesAvailable, defaultProviderSkills,
       ...(options.self.scheduleConversationKind === undefined ? {} : { scheduleConversationKind: options.self.scheduleConversationKind }),
       ...(options.self.scheduleInitiatorAvailable === undefined ? {} : { scheduleInitiatorAvailable: options.self.scheduleInitiatorAvailable }),
       ...(options.self.scheduleConversationReason === undefined ? {} : { scheduleConversationReason: options.self.scheduleConversationReason }),
