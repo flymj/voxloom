@@ -1835,8 +1835,8 @@ export async function startAdminConsole(options: {
           const found = readProvisionsRoot(options.paths.root).providers.find(provider => provider.providerId === providerId);
           return found === undefined ? null : { label: found.label, models: [...found.models] };
         },
-        addModelProvider: async (input) => {
-          const added = await addSharedProviderRoot(options.paths.root, input);
+        addModelProvider: async (input, setup) => {
+          const added = await addSharedProviderRoot(options.paths.root, input, setup);
           if (!added.ok) return added;
           // The supervised local executor (`voxloom up`) replaces itself when the model configuration changes; any other executor
           // (a service-managed one, `voxloom console`) reads it when it starts or reconnects, so the owner has to restart it.

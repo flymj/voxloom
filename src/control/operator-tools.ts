@@ -47,7 +47,7 @@ export interface PlatformPort {
    * default: the provisions core the CLI and Console use, under the provisions lock. `apiKey` is the owner's; it is written to the
    * provisions store like any other provider key and returned nowhere.
    */
-  addModelProvider(input: { providerId: string; label: string; baseUrl: string; apiFormat: "openai" | "openai-responses" | "anthropic"; models: string[]; apiKey: string }): Promise<
+  addModelProvider(input: { providerId: string; label: string; baseUrl: string; apiFormat: "openai" | "openai-responses" | "anthropic"; models: string[]; apiKey: string }, options?: { initialOnly: true }): Promise<
     { ok: true; created: boolean; defaultModel: DefaultModelSelection | null; defaultModelSet: boolean; restartRequired: boolean;
       /** When the executor starts using the provider: "immediate" (replaced within seconds, nothing is running), "deferred" (replaced once running and parked tasks finish: `executorBusy` counts them), "restart_required" (the operator restarts it). Absent: unknown, treated as `restartRequired`. */
       executorRefresh?: "immediate" | "deferred" | "restart_required"; executorBusy?: { liveRuns: number; parkedTasks: number } } | { ok: false; code: string; message: string }>;
@@ -336,6 +336,26 @@ export async function executeOperatorTool(
         // Reached only with the owner's approval and values (the field gate holds every other call); a call without them is refused again here.
         if (!confirmed || context.ownerFields === undefined) return toolError("fields_required", "This operation needs a value only the owner can supply; use the app or Console.");
         return await executeAddModelProvider(args, context.ownerFields, platform);
+      }
+      case "use_discovered_local_model": {
+        // Approval replays a frozen app proposal as the owner with the host-only confirmation flag.
+        if (!confirmed && principal.channel !== "app") return toolError("scope_required", "Choose a local model in the desktop app.");
+        if (Object.keys(args).some(key => key !== "service" && key !== "model")) bad("Expected a service and model.");
+        const { service } = args;
+        if (service !== "ollama" && service !== "lm-studio") return toolError("invalid_arguments", "Unknown local model service.");
+        const model = requireString(args.model, "model", 1, 200);
+        if (/[\u0000-\u001f\u007f]/u.test(model)) bad("Invalid model ID.");
+        const label = service === "ollama" ? "Ollama" : "LM Studio";
+        const baseUrl = service === "ollama" ? "http://127.0.0.1:11434/v1" : "http://127.0.0.1:1234/v1";
+        const providerId = `flybots-local-${service}`;
+        if (!confirmed) {
+          return proposal(name, { service, model }, `Use ${model} from ${label} as the default model`, [
+            { key: "service", label: "Local service", before: "—", after: service },
+            { key: "model", label: "Default model", before: "—", after: model },
+          ]);
+        }
+        const applied = await platform.addModelProvider({ providerId, label, baseUrl, apiFormat: "openai", models: [model], apiKey: "" }, { initialOnly: true });
+        return applied.ok ? ok({ defaultModel: applied.defaultModel }) : toolError(applied.code, applied.message);
       }
       case "list_submitted_agent_exports": {
         if (platform.agentExports === undefined) return toolError("unavailable", "Agent export is unavailable in this deployment.");
