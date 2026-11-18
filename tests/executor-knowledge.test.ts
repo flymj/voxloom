@@ -90,6 +90,59 @@ test("configuration and inventory errors never propagate bearer details", async 
   }
 });
 
+test("a transiently unavailable scope target is retried instead of rejecting the run", async () => {
+  const sleeps: number[] = [];
+  let inventoryCalls = 0;
+  const prepared = await prepareExecutorKnowledge(identity, grant, {
+    upsert: async () => {},
+    inventory: async () => {
+      inventoryCalls++;
+      const servers = inventoryCalls === 1
+        ? [{ id: grant.serverId, run_scoped: true, enabled: true, status: "failed", available: false }]
+        : [row(grant.serverId, true)];
+      return { schema_version: "flyclaw.runtime.mcp-inventory.v1", complete: true, total: servers.length, servers };
+    },
+  }, false, { sleep: async ms => { sleeps.push(ms); } });
+  expect(inventoryCalls).toBe(2);
+  expect(sleeps.length).toBe(1);
+  expect(sleeps[0]).toBeGreaterThan(0);
+  expect(prepared.mcp_scope.server_ids).toEqual([grant.serverId]);
+});
+
+test("a transient control error is retried instead of rejecting the run", async () => {
+  let upsertCalls = 0;
+  const prepared = await prepareExecutorKnowledge(identity, grant, {
+    upsert: async () => { upsertCalls++; if (upsertCalls === 1) throw new Error("control busy"); },
+    inventory: async () => ({ schema_version: "flyclaw.runtime.mcp-inventory.v1", complete: true, total: 1, servers: [row(grant.serverId, true)] }),
+  }, false, { sleep: async () => {} });
+  expect(upsertCalls).toBe(2);
+  expect(prepared.serverId).toBe(grant.serverId);
+});
+
+test("persistent unavailability stays fail-closed after a bounded number of attempts", async () => {
+  let inventoryCalls = 0;
+  const sleeps: number[] = [];
+  await expect(prepareExecutorKnowledge(identity, grant, {
+    upsert: async () => {},
+    inventory: async () => {
+      inventoryCalls++;
+      return { schema_version: "flyclaw.runtime.mcp-inventory.v1", complete: true, total: 1,
+        servers: [{ id: grant.serverId, run_scoped: true, enabled: true, status: "failed", available: false }] };
+    },
+  }, false, { sleep: async ms => { sleeps.push(ms); } })).rejects.toThrow(/^Executor knowledge scope is unavailable$/);
+  expect(inventoryCalls).toBe(3);
+  expect(sleeps.length).toBe(2);
+});
+
+test("an invalid grant is never retried", async () => {
+  let calls = 0;
+  await expect(prepareExecutorKnowledge(identity, { ...grant, url: "http://example.com/mcp" }, {
+    upsert: async () => { calls++; },
+    inventory: async () => { calls++; return { schema_version: "flyclaw.runtime.mcp-inventory.v1", complete: true, total: 0, servers: [] }; },
+  }, false, { sleep: async () => {} })).rejects.toThrow("Executor knowledge grant is invalid");
+  expect(calls).toBe(0);
+});
+
 test("Runtime retirement clears the persisted private bearer and preserves another active grant", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "executor-knowledge-cleanup-")));
   const paths = resolvePaths(root);
