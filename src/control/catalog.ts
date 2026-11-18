@@ -365,6 +365,7 @@ const TOOL_SPECS: McpToolSpec[] = [
     service: { type: "string", enum: ["ollama", "lm-studio"] },
     model: { type: "string", minLength: 1, maxLength: 200 },
   }, required: ["service", "model"], additionalProperties: false } },
+  { name: "connect_t_one", description: "Operator only. Discover T-One models and set up the first default model after the owner enters a T-One API key.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
 ];
 
 /** The two meta operations that make the rest of the catalog reachable in chat without one operation per tool (design D6). */
@@ -446,7 +447,7 @@ const DOMAINS: Record<string, ControlDomain> = {
   approve_task: "tasks", revoke_task_receipt: "tasks",
   list_conversations: "conversations", open_conversation: "conversations", set_conversation_state: "conversations",
   set_conversation_mode: "conversations", connect_account: "account",
-  search: "discovery", invoke: "discovery", add_model_provider: "platform", use_discovered_local_model: "platform",
+  search: "discovery", invoke: "discovery", add_model_provider: "platform", use_discovered_local_model: "platform", connect_t_one: "platform",
   list_users: "platform", set_user_enabled: "platform", set_channel_task_permission: "platform", list_groups: "platform", create_group: "platform",
   update_group: "platform", delete_group: "platform", list_channels: "platform", set_channel_enabled: "platform", set_channel_default_agent: "platform",
   list_installations: "platform", bind_installation: "platform", set_installation_state: "platform", set_installation_mode: "platform",
@@ -513,6 +514,7 @@ const REVERSALS: Record<string, Reversal> = {
   set_operator_accounts: confirm(),
   add_model_provider: confirm(),
   use_discovered_local_model: confirm(),
+  connect_t_one: confirm(),
   import_agent_export: confirm(),
   reject_agent_export: confirm(),
 };
@@ -585,6 +587,8 @@ const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "su
   add_model_provider: { scope: "operator" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const,
     fields: [{ name: "apiKey", label: "API 密钥", secret: true as const }] as readonly OwnerField[] },
   use_discovered_local_model: { scope: "operator" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const },
+  connect_t_one: { scope: "operator" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const,
+    fields: [{ name: "apiKey", label: "T-One API Key", secret: true as const }] as readonly OwnerField[] },
   ...Object.fromEntries([
     ["list_users", "read"], ["set_user_enabled", "write"], ["set_channel_task_permission", "write"], ["list_groups", "read"], ["create_group", "write"],
     ["update_group", "write"], ["delete_group", "write"], ["list_channels", "read"], ["set_channel_enabled", "write"], ["set_channel_default_agent", "write"],
@@ -598,7 +602,7 @@ const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "su
 const AREA_OF: Record<string, ControlArea> = {
   list_agents: "agents", get_agent: "agents", list_agent_entries: "agents", create_agent: "agents", update_agent: "agents", delete_agent: "agents", publish_agent: "agents", unpublish_agent: "agents",
   list_library_skills: "skills", attach_agent_skills: "skills", install_library_skill: "skills", remove_library_skill: "skills", list_skill_candidates: "skills", promote_skill_candidate: "skills", dismiss_skill_candidate: "skills", propose_skill_revision: "skills", revert_skill_revision: "skills",
-  list_models: "models", set_default_model: "models", add_model_provider: "models", use_discovered_local_model: "models",
+  list_models: "models", set_default_model: "models", add_model_provider: "models", use_discovered_local_model: "models", connect_t_one: "models",
   list_knowledge_bases: "knowledge", query_knowledge: "knowledge", preview_dingtalk_knowledge: "knowledge", create_knowledge_base: "knowledge", get_knowledge_job: "knowledge", list_knowledge_jobs: "knowledge",
   cancel_knowledge_job: "knowledge", retry_knowledge_job: "knowledge", list_knowledge_shares: "knowledge", withdraw_knowledge_share: "knowledge",
   list_memories: "memory", get_memory: "memory", remember: "memory", recall_memory: "memory", memory_metrics: "memory", retire_memory: "memory", restore_memory: "memory", forget_memory: "memory", dream_report: "memory", dream_now: "memory",

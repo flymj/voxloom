@@ -86,6 +86,45 @@ test("add_model_provider end to end: pending with fields, validation of the deci
   } finally { for (const spy of spies) spy.mockRestore(); }
 });
 
+test("T-One discovery uses the approved key and writes only after it finds chat models", async () => {
+  const f = await operator();
+  const upstream = "https://openapi-devops-pprod.eng.t-head.cn/v1/models";
+  const originalFetch = globalThis.fetch;
+  const seen: string[] = [];
+  let upstreamStatus = 401;
+  const fakeFetch = (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    if (String(input) !== upstream) return originalFetch(input, init);
+    expect(init?.redirect).toBe("error");
+    expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${CANARY}`);
+    seen.push(String(input));
+    return Promise.resolve(Response.json({ data: [{ id: "text-embedding-v3" }, { id: "qwen-test" }, { id: CANARY }, { id: "qwen-test" }, { id: "deepseek-test" }] }, { status: upstreamStatus }));
+  };
+  const mocked = spyOn(globalThis, "fetch").mockImplementation(Object.assign(fakeFetch, { preconnect: originalFetch.preconnect }));
+  try {
+    const tool = "connect_t_one";
+    expect((await f.api(await f.mcpToken(f.bob), "POST", "/changes", { tool })).status).toBe(403);
+    expect((await f.api(f.token, "POST", "/changes", { tool, args: { baseUrl: "https://example.test" } })).status).toBe(400);
+    const create = async () => (await f.api(f.token, "POST", "/changes", { tool })).body.change;
+    const approve = async (change: { changeId: string; digest: string }) => f.api(f.token, "POST", `/changes/${change.changeId}`, { decision: "approve", digest: change.digest, fields: { apiKey: CANARY } });
+    const first = await create();
+    expect(first).toMatchObject({ tool, state: "pending", fields: [{ name: "apiKey", secret: true }] });
+    expect(seen).toEqual([]);
+    expect((await approve(first)).body.change).toMatchObject({ state: "failed", failure: { code: "t_one_key_rejected" } });
+    expect(readProvisionsRoot(f.paths.root).providers).toEqual([]);
+    upstreamStatus = 200;
+    const done = await approve(await create());
+    expect(done.body.change.state).toBe("applied");
+    expect(done.text).not.toContain(CANARY);
+    expect(seen).toEqual([upstream, upstream]);
+    const provisions = readProvisionsRoot(f.paths.root);
+    expect(provisions.defaultModel).toEqual({ providerId: "t-one", model: "qwen-test" });
+    expect(provisions.providers[0]).toMatchObject({ providerId: "t-one", apiKey: CANARY, models: ["qwen-test", "deepseek-test"] });
+    expect((await f.api(f.token, "POST", "/changes", { tool })).status).toBe(400);
+  } finally {
+    mocked.mockRestore();
+  }
+});
+
 test("first-run local model selection needs operator approval and never replaces a configured default", async () => {
   const f = await operator();
   const tool = "use_discovered_local_model";
