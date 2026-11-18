@@ -5,6 +5,8 @@ import { applyAgentModelDefault } from "../admin/agent-model-defaults.ts";
 import type { AccountStore } from "../accounts/store.ts";
 import type { AgentCreateInput } from "../domain.ts";
 import { SkillLibraryError } from "../skills/skill-library.ts";
+import { LibraryChangedError } from "../skills/library-chat.ts";
+import { hostSkillsFailure } from "../admin/host-skills-route.ts";
 import type { ControlProposal } from "./execute.ts";
 import {
   agentRef, McpToolError, ok, optionalBoolean, optionalString, parseAgentRef, requireRevision, requireString, toolError, type McpPrincipal, type ToolOutcome,
@@ -178,6 +180,8 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
     return ok({ skills: deps.admin.listLibrarySkills().map(({ name: skill, description, level }) => ({ name: skill, description, level })) });
   }
   if (name === "attach_agent_skills") return await attachAgentSkills(args, principal, deps);
+  if (name === "install_library_skill") return await installLibrarySkill(args, principal, deps);
+  if (name === "remove_library_skill") return removeLibrarySkillTool(args, principal, deps);
   if (name === "delete_agent") {
     const ref = parseAgentRef(args.ref);
     if (ref === null) throw new McpToolError("invalid_arguments", "ref must be `<ownerAccountId>/<agentId>`.");
@@ -241,6 +245,94 @@ async function attachAgentSkills(args: Record<string, unknown>, principal: McpPr
     if (error instanceof SkillLibraryError) return toolError(error.code === "skill_exists" ? "skill_conflict" : error.code, error.message);
     return tenantError(error);
   }
+}
+
+/** Longer than the 75 s archive download bound: resolving a link is the slow part of a library install. */
+export const LIBRARY_INSTALL_TIMEOUT_MS = 140_000;
+
+/**
+ * Adds skills to the account's skill library, which every Agent of the account sees, so the call is proposed only. The proposal
+ * names each skill with its access level (host-read, never from the arguments) and freezes the content digests; the approved
+ * call installs exactly those or nothing (`skill_changed`). The source is a Git/archive/SKILL.md link, or `fromAgent`: a skill
+ * already installed on an owned Agent (one the Agent made for itself in its workspace and installed with host_skills.install).
+ */
+async function installLibrarySkill(args: Record<string, unknown>, principal: McpPrincipal, deps: TenantAgentWriteDeps): Promise<ToolOutcome> {
+  try {
+    const force = args.force === true;
+    const source = args.source === undefined ? undefined : requireString(args.source, "source", 1, 2048);
+    const from = args.fromAgent;
+    if ((source === undefined) === (from === undefined)) throw new McpToolError("invalid_arguments", "Give exactly one of source (a Git or archive link) or fromAgent.");
+    const link = source === undefined ? undefined : {
+      source, ...(args.ref === undefined ? {} : { ref: requireString(args.ref, "ref", 1, 512) }),
+      ...(args.subdirectory === undefined ? {} : { subdirectory: requireString(args.subdirectory, "subdirectory", 1, 1024) }),
+    };
+    let agentSkill: { agentId: string; ref: string; name: string; displayName: string } | undefined;
+    if (from !== undefined) {
+      if (typeof from !== "object" || from === null || Array.isArray(from)) throw new McpToolError("invalid_arguments", "fromAgent must be { ref, skill }.");
+      const record = from as Record<string, unknown>;
+      const ref = parseAgentRef(record.ref);
+      if (ref === null) throw new McpToolError("invalid_arguments", "fromAgent.ref must be `<ownerAccountId>/<agentId>`.");
+      if (ref.ownerAccountId !== deps.ownerAccountId) return toolError("not_found", "Agent not found or not owned by this principal.");
+      agentSkill = { agentId: ref.agentId, ref: agentRef(ref), name: requireString(record.skill, "fromAgent.skill", 1, 128), displayName: deps.admin.agent(ref.agentId).displayName };
+    }
+    const signal = AbortSignal.timeout(LIBRARY_INSTALL_TIMEOUT_MS);
+    if (principal.ownerConfirmed !== true) {
+      const candidates = agentSkill === undefined ? await deps.admin.previewLibraryLink(link!, signal) : [await deps.admin.previewLibraryFromAgent(agentSkill.agentId, agentSkill.name)];
+      const replacing = candidates.filter(item => item.replaces).map(item => item.name);
+      if (replacing.length > 0 && !force) return toolError("skill_exists", `Already in the skill library: ${replacing.slice(0, 8).join(", ")}. Ask the owner whether to replace it, then call again with force: true.`);
+      const names = candidates.map(item => item.name);
+      const proposal: ControlProposal = {
+        tool: "install_library_skill",
+        args: { ...(link ?? {}), ...(agentSkill === undefined ? {} : { fromAgent: { ref: agentSkill.ref, skill: agentSkill.name } }), force, libraryDigests: Object.fromEntries(candidates.map(item => [item.name, item.digest])) },
+        summary: `把技能加入你的技能库（你所有的 Agent 都会看到）：${names.slice(0, 5).join("、")}${names.length > 5 ? " 等" : ""}${agentSkill === undefined ? "" : `（来自 Agent ${agentSkill.displayName}）`}`,
+        items: candidates.map(item => ({ key: `library+:${item.name}`, label: `技能库 ${item.name}`, before: item.replaces ? "已在技能库（将被替换）" : "不在技能库", after: `加入技能库（访问级别：${LEVEL_LABEL[item.level] ?? item.level}）` })),
+      };
+      return toolError("confirmation_required", "Adding skills to the account's skill library needs the owner's approval; they are installed after the owner approves the listed skills.", { proposal });
+    }
+    const frozen = typeof args.libraryDigests === "object" && args.libraryDigests !== null && !Array.isArray(args.libraryDigests) ? args.libraryDigests as Record<string, unknown> : null;
+    if (frozen === null || Object.values(frozen).some(digest => typeof digest !== "string")) return toolError("skill_changed", "The approved skills are missing from the call; ask again.");
+    const expect = frozen as Record<string, string>;
+    const installed = agentSkill === undefined
+      ? await deps.admin.installLibraryLink(link!, expect, { force, actor: principal.userId, signal })
+      : [await deps.admin.installLibraryFromAgent(agentSkill.agentId, agentSkill.name, expect[agentSkill.name] ?? "", { force, actor: principal.userId })];
+    return ok({ installed: installed.map(entry => ({ name: entry.name, level: entry.level })), library: deps.admin.listLibrarySkills().map(entry => entry.name) });
+  } catch (error) {
+    return librarySkillError(error);
+  }
+}
+
+/** Removing a skill from the library cannot be undone (Agents that were given it keep their own copy), so it is proposed first. */
+function removeLibrarySkillTool(args: Record<string, unknown>, principal: McpPrincipal, deps: TenantAgentWriteDeps): ToolOutcome {
+  try {
+    const skill = requireString(args.name, "name", 1, 128);
+    const entry = deps.admin.listLibrarySkills().find(item => item.name === skill);
+    if (entry === undefined) return toolError("skill_not_found", `The skill library has no skill named ${skill}. Call list_library_skills for the names.`);
+    if (principal.ownerConfirmed !== true) {
+      const proposal: ControlProposal = {
+        tool: "remove_library_skill", args: { name: skill, libraryDigests: { [skill]: entry.digest } },
+        summary: `从你的技能库删除技能 ${skill}（已经装到某个 Agent 上的副本不受影响）`,
+        items: [{ key: `library-:${skill}`, label: `技能库 ${skill}`, before: `在技能库（访问级别：${LEVEL_LABEL[entry.level] ?? entry.level}）`, after: "删除" }],
+      };
+      return toolError("confirmation_required", "Removing a skill from the account's skill library needs the owner's approval.", { proposal });
+    }
+    const frozen = typeof args.libraryDigests === "object" && args.libraryDigests !== null ? (args.libraryDigests as Record<string, unknown>)[skill] : undefined;
+    if (frozen !== entry.digest) return toolError("skill_changed", "The skill changed after it was shown to the owner; ask again.");
+    deps.admin.removeLibrarySkill(skill, principal.userId);
+    return ok({ removed: skill, library: deps.admin.listLibrarySkills().map(item => item.name) });
+  } catch (error) {
+    return librarySkillError(error);
+  }
+}
+
+/** Fixed codes the model can act on; a link's own failure text (git output, a temporary path) is not passed on. */
+function librarySkillError(error: unknown): ToolOutcome {
+  if (error instanceof LibraryChangedError) return toolError("skill_changed", "The source no longer holds exactly the skills the owner approved; nothing was installed. Ask again.");
+  if (error instanceof McpToolError) return toolError(error.code, error.message);
+  if (error instanceof SkillLibraryError && (error.code === "skill_not_found" || error.code === "skill_exists")) return toolError(error.code, error.message.replace(/\/[^\s:]+/gu, "…"));
+  if (error instanceof SkillLibraryError && error.code === "skill_invalid" && /^The (name|source) /u.test(error.message)) return toolError("skill_invalid", error.message);
+  const failure = hostSkillsFailure(error);
+  if (failure.body.code === "host_skills_failed") return tenantError(error);
+  return toolError(String(failure.body.code), String(failure.body.message));
 }
 
 function tenantError(error: unknown): ToolOutcome {

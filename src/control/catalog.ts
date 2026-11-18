@@ -107,6 +107,14 @@ const TOOL_SPECS: McpToolSpec[] = [
     ref: refProperty, expectedRevision: { type: "integer", minimum: 1 },
     skills: { type: "array", minItems: 1, maxItems: 16, items: { type: "string", minLength: 1, maxLength: 128 }, description: "Library skill names to attach." },
   }, required: ["ref", "expectedRevision", "skills"], additionalProperties: false } },
+  { name: "install_library_skill", description: "Add skills to the account's skill library, which every Agent of the account can use (and list_library_skills / attach_agent_skills read). source is a Git repository or tree/blob link (optional subdirectory, ref), an https .zip/.tar.gz archive or a raw SKILL.md link; or fromAgent { ref, skill } copies a skill already installed on an owned Agent (to share a folder from your workspace: host_skills.install it on yourself first, then copy it here). Widens every Agent, so the call is proposed only: the owner approves the listed skills and access levels, and exactly those are installed. force replaces a library skill of the same name (ask the owner first).", inputSchema: { type: "object", properties: {
+    source: { type: "string", minLength: 1, maxLength: 2048 }, subdirectory: { type: "string", minLength: 1, maxLength: 1024 }, ref: { type: "string", minLength: 1, maxLength: 512 },
+    fromAgent: { type: "object", properties: { ref: refProperty, skill: { type: "string", minLength: 1, maxLength: 128 } }, required: ["ref", "skill"], additionalProperties: false },
+    force: { type: "boolean" },
+  }, additionalProperties: false } },
+  { name: "remove_library_skill", description: "Remove one skill from the account's skill library (name from list_library_skills). Agents that were already given it keep their own copy. Cannot be undone, so it is proposed only and applied after the owner approves.", inputSchema: { type: "object", properties: {
+    name: { type: "string", minLength: 1, maxLength: 128 },
+  }, required: ["name"], additionalProperties: false } },
   { name: "publish_agent", description: "Publish an owned Agent and the capabilities its owner explicitly shares with callers. expectedRevision is the Agent revision. A first entry may be granted, and narrowing or keeping the existing audience is allowed; widening to registered/public or enabling anonymous execution needs the owner's interactive confirmation.", inputSchema: { type: "object", properties: {
     ref: refProperty, expectedRevision: { type: "integer", minimum: 1 },
     audience: { type: "string", enum: ["granted", "registered", "public"] },
@@ -171,7 +179,13 @@ const TOOL_SPECS: McpToolSpec[] = [
   { name: "test_mcp_server", description: "Read-only readiness check for one configured MCP server: reachability and the tool levels publish_agent can declare. Never returns URLs or credentials.", inputSchema: { type: "object", properties: {
     serverId: { type: "string", minLength: 1, maxLength: 128 },
   }, required: ["serverId"], additionalProperties: false } },
-  { name: "add_mcp_server", description: "Add one unauthenticated, read-only streamable-HTTP MCP server with a public http or https URL (loopback/private hosts need allowPrivate) to the principal's scope. Use the CLI for bearer/OAuth, write access or local servers. Management preset only.", inputSchema: { type: "object", properties: {
+  { name: "add_mcp_server", description: "Add one unauthenticated streamable-HTTP MCP server with a public http or https URL (loopback/private hosts need allowPrivate; write access and private hosts wait for the owner's approval) to the principal's scope. A server that needs a token: add_mcp_server_with_token (through invoke). OAuth and local (stdio) servers: the CLI or Console. Management preset only.", inputSchema: { type: "object", properties: {
+    serverId: { type: "string", minLength: 1, maxLength: 128 },
+    label: { type: "string", minLength: 1, maxLength: 200 },
+    url: { type: "string", minLength: 1, maxLength: 2048 },
+    readOnly: { type: "boolean" }, allowPrivate: { type: "boolean" },
+  }, required: ["serverId", "label", "url"], additionalProperties: false } },
+  { name: "add_mcp_server_with_token", description: "Add one streamable-HTTP MCP server that needs a bearer token (an API key) to the principal's scope. The token is NOT an argument: never ask for it or put it in a message. The owner types it into the approval form in the app or Console, and the server is added only after they approve (write access and a private address are listed there too). Then mount it on an Agent with update_agent mcpServers.", inputSchema: { type: "object", properties: {
     serverId: { type: "string", minLength: 1, maxLength: 128 },
     label: { type: "string", minLength: 1, maxLength: 200 },
     url: { type: "string", minLength: 1, maxLength: 2048 },
@@ -412,8 +426,8 @@ const DOMAINS: Record<string, ControlDomain> = {
   server_info: "server",
   list_agents: "agents", get_agent: "agents", list_agent_entries: "agents", create_agent: "agents", update_agent: "agents",
   delete_agent: "agents", publish_agent: "agents", unpublish_agent: "agents", list_models: "agents",
-  list_library_skills: "agents", attach_agent_skills: "agents",
-  list_mcp_servers: "mcp", test_mcp_server: "mcp", add_mcp_server: "mcp", remove_mcp_server: "mcp",
+  list_library_skills: "agents", attach_agent_skills: "agents", install_library_skill: "agents", remove_library_skill: "agents",
+  list_mcp_servers: "mcp", test_mcp_server: "mcp", add_mcp_server: "mcp", add_mcp_server_with_token: "mcp", remove_mcp_server: "mcp",
   list_loops: "loops", control_loop: "loops", get_attention_policy: "loops", set_attention_policy: "loops",
   list_knowledge_bases: "knowledge", query_knowledge: "knowledge", preview_dingtalk_knowledge: "knowledge",
   create_knowledge_base: "knowledge", get_knowledge_job: "knowledge", list_knowledge_jobs: "knowledge",
@@ -450,12 +464,15 @@ const REVERSALS: Record<string, Reversal> = {
   publish_agent: create("widening the audience, anonymous execution, or changing an existing entry"),
   unpublish_agent: confirm(),
   attach_agent_skills: confirm(),
+  install_library_skill: confirm(),
+  remove_library_skill: confirm(),
   // Sharing and export
   export_agent_to_operator: create("lending knowledge bases to the platform"),
   withdraw_agent_export: confirm(),
   withdraw_knowledge_share: confirm(),
   // MCP servers and accounts
   add_mcp_server: create("write access or a private address"),
+  add_mcp_server_with_token: confirm(), // every call waits for the owner, who supplies the token
   remove_mcp_server: confirm(),
   connect_account: create("revoking a connection"),
   // Loops and conversations
@@ -538,6 +555,7 @@ const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "su
   add_mcp_server: annotation("write", BOTH), remove_mcp_server: annotation("write", BOTH), control_loop: annotation("write", BOTH),
   update_agent: annotation("widening", BOTH), publish_agent: annotation("widening", BOTH),
   list_library_skills: annotation("read", BOTH), attach_agent_skills: annotation("widening", BOTH),
+  install_library_skill: annotation("widening", BOTH), remove_library_skill: annotation("write", BOTH),
   submit_task: annotation("write", MCP_ONLY), list_teams: annotation("read", MCP_ONLY), get_task: annotation("read", MCP_ONLY),
   list_tasks: annotation("read", MCP_ONLY), task_events: annotation("read", MCP_ONLY), list_task_artifacts: annotation("read", MCP_ONLY),
   get_task_artifact: annotation("read", MCP_ONLY), reply_task: annotation("write", MCP_ONLY), cancel_task: annotation("write", MCP_ONLY),
@@ -556,6 +574,9 @@ const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "su
   set_conversation_state: annotation("write", BOTH), set_conversation_mode: annotation("write", BOTH),
   connect_account: annotation("write", BOTH),
   search: annotation("read", CHAT_ONLY), invoke: annotation("read", CHAT_ONLY),
+  // Every call is a Change (the owner types the token); reached in chat through search/invoke: voxloom_admin is at the Runtime's limit.
+  add_mcp_server_with_token: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const, area: "mcp" as const,
+    fields: [{ name: "bearerToken", label: "访问令牌（Bearer）", secret: true as const }] as readonly OwnerField[] },
   add_model_provider: { scope: "operator" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const,
     fields: [{ name: "apiKey", label: "API 密钥", secret: true as const }] as readonly OwnerField[] },
   ...Object.fromEntries([
@@ -570,12 +591,12 @@ const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "su
 
 const AREA_OF: Record<string, ControlArea> = {
   list_agents: "agents", get_agent: "agents", list_agent_entries: "agents", create_agent: "agents", update_agent: "agents", delete_agent: "agents", publish_agent: "agents", unpublish_agent: "agents",
-  list_library_skills: "skills", attach_agent_skills: "skills", list_skill_candidates: "skills", promote_skill_candidate: "skills", dismiss_skill_candidate: "skills", propose_skill_revision: "skills", revert_skill_revision: "skills",
+  list_library_skills: "skills", attach_agent_skills: "skills", install_library_skill: "skills", remove_library_skill: "skills", list_skill_candidates: "skills", promote_skill_candidate: "skills", dismiss_skill_candidate: "skills", propose_skill_revision: "skills", revert_skill_revision: "skills",
   list_models: "models", set_default_model: "models", add_model_provider: "models",
   list_knowledge_bases: "knowledge", query_knowledge: "knowledge", preview_dingtalk_knowledge: "knowledge", create_knowledge_base: "knowledge", get_knowledge_job: "knowledge", list_knowledge_jobs: "knowledge",
   cancel_knowledge_job: "knowledge", retry_knowledge_job: "knowledge", list_knowledge_shares: "knowledge", withdraw_knowledge_share: "knowledge",
   list_memories: "memory", get_memory: "memory", remember: "memory", recall_memory: "memory", memory_metrics: "memory", retire_memory: "memory", restore_memory: "memory", forget_memory: "memory", dream_report: "memory", dream_now: "memory",
-  list_mcp_servers: "mcp", test_mcp_server: "mcp", add_mcp_server: "mcp", remove_mcp_server: "mcp",
+  list_mcp_servers: "mcp", test_mcp_server: "mcp", add_mcp_server: "mcp", add_mcp_server_with_token: "mcp", remove_mcp_server: "mcp",
   list_loops: "schedules", control_loop: "schedules", get_attention_policy: "schedules", set_attention_policy: "schedules",
   list_conversations: "conversations", open_conversation: "conversations", set_conversation_state: "conversations", set_conversation_mode: "conversations",
   connect_account: "account",
@@ -670,7 +691,7 @@ export function chatNamespaceOf(toolName: string): string | null {
 /** The tools whose state lives in an account's own Registry and therefore run in that account's worker. */
 export const TENANT_AGENT_WRITE_TOOLS: ReadonlySet<string> = new Set(["create_agent", "update_agent", "delete_agent"]);
 /** The account's skill library and attaching its skills to an Agent: both live in the account's tenant. */
-export const TENANT_SKILL_TOOLS: ReadonlySet<string> = new Set(["list_library_skills", "attach_agent_skills"]);
+export const TENANT_SKILL_TOOLS: ReadonlySet<string> = new Set(["list_library_skills", "attach_agent_skills", "install_library_skill", "remove_library_skill"]);
 /** Conversation (installation) tools of the account's own tenant Registry. */
 export const TENANT_CONVERSATION_TOOLS: ReadonlySet<string> = new Set(["list_conversations", "open_conversation", "set_conversation_state", "set_conversation_mode"]);
 export const TENANT_TOOLS: ReadonlySet<string> = new Set([...TENANT_AGENT_WRITE_TOOLS, ...TENANT_SKILL_TOOLS, ...TENANT_CONVERSATION_TOOLS]);
@@ -681,8 +702,8 @@ export const TENANT_AGENT_TOOLS: ReadonlySet<string> = TENANT_TOOLS;
 
 /** A usage preset may execute and manage its own tasks, but never alter persistent definitions or publications. */
 export const MANAGEMENT_MCP_TOOLS: ReadonlySet<string> = new Set([
-  "create_agent", "update_agent", "delete_agent", "publish_agent", "unpublish_agent", "attach_agent_skills", "list_library_skills",
-  "add_mcp_server", "remove_mcp_server", "create_knowledge_base", "cancel_knowledge_job", "retry_knowledge_job", "withdraw_knowledge_share",
+  "create_agent", "update_agent", "delete_agent", "publish_agent", "unpublish_agent", "attach_agent_skills", "list_library_skills", "install_library_skill", "remove_library_skill",
+  "add_mcp_server", "add_mcp_server_with_token", "remove_mcp_server", "create_knowledge_base", "cancel_knowledge_job", "retry_knowledge_job", "withdraw_knowledge_share",
   "export_agent_to_operator", "withdraw_agent_export",
   "remember", "retire_memory", "restore_memory", "forget_memory", "promote_skill_candidate", "dismiss_skill_candidate", "propose_skill_revision", "revert_skill_revision", "dream_now",
   "open_conversation", "set_conversation_state", "set_conversation_mode", "connect_account", "set_attention_policy",

@@ -61,7 +61,8 @@ test("the trusted field exposes host_skills.* through the forwarding port with a
   expect(f.calls).toHaveLength(1);
   expect(f.calls[0]).toMatchObject({ operation: "list", context: { subject_id: "5ebf05b3-b536-4d02-bef9-f6397e412156", subject_revision: 3, call_id: expect.stringContaining("skills-list") } });
   const profile = JSON.stringify(f.requests[0]!.messages.filter(message => (message as { layer?: string }).layer === "profile"));
-  expect(profile).toContain("HTTPS/SSH Git");
+  // Forwarded (executor) sources: links, or a folder of the run's workspace that the executor uploads.
+  expect(profile).toContain("Git 仓库或 https 压缩包链接，或你本轮工作目录里的一个文件夹");
   expect(profile).not.toContain(f.paths.root);
   expect(profile).not.toContain("skills_dir");
 });

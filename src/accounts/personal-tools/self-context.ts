@@ -78,6 +78,11 @@ export interface SelfContextInput {
   owned: boolean;
   ownerDisplayName: string | null;
   sourceProvider: SelfSourceProvider;
+  /**
+   * The run came through the Agent API's owner door with a management credential that asked for it (`source.agentApi.management`):
+   * the owner talking to this Agent in their own app (for example Flybots), not a remote MCP caller.
+   */
+  ownerApp?: boolean;
   /** Host-admitted schedule destination; a DingTalk source by itself is insufficient. */
   scheduleConversationKind?: "direct" | "group" | null;
   scheduleConversationReason?: string;
@@ -112,6 +117,9 @@ const REASONS: Partial<Record<SelfErrorCode, string>> = {
   admin_not_operator: "本账号不是平台 operator",
 };
 const SOURCE_LABEL: Record<SelfSourceProvider, string> = { web: "web 任务页", dingtalk: "钉钉会话", workbench: "工作台会话", routine: "定时任务", agent: "另一个 Agent 的调用", a2a: "外部 A2A 调用方", digital_twin: "个人数字分身群会话", mcp: "远程 MCP 发布入口", connector: "外部任务连接器" };
+/** An Agent API run with management: the owner's own desktop or app conversation. */
+const OWNER_APP_LABEL = "所有者本人的应用（Agent API 管理入口，例如 Flybots 桌面应用）";
+const OWNER_APP_RETURN = "你正在和你的所有者本人对话；过程与最终结果回到该应用里的这段对话。你的工作目录（当前目录）在这段对话的各轮之间保留：要给自己装技能时，可以把技能文件夹写在这里再用相对路径安装。";
 const SOURCE_RETURN: Record<SelfSourceProvider, string> = {
   web: "过程与最终结果由系统自动回到该任务页。",
   dingtalk: "过程与最终结果由系统自动回到发起任务的钉钉会话。",
@@ -171,7 +179,7 @@ export function selfContextSection(input: SelfContextInput): string {
     ...(input.plugins===undefined?[]:[`- 本轮插件：${JSON.stringify(input.plugins)}。插件资料独立提供，不占 Agent 自选技能。`]),
     `- 资源：绑定知识库 ${input.knowledgeBaseCount} 个（${input.knowledgeAttached ? "已挂载原生 MCP，可直接检索和读取" : "运行时按授权接入"}）；远程机器：${input.machinesAvailable ? "可用" : "不可用"}。`,
     ...(input.mcpServerIds === undefined ? [] : [`- MCP 服务：已挂载 ${input.mcpServerIds.length} 个${available.includes("mcp_list") ? "；agent_self.mcp_list 列出所有者范围内可挂载的服务，mcp_tools 查看某服务工具的分级（只读 / 写操作需确认 / 已禁用）。新增挂载只能通过 update_config 提议并由所有者批准" : ""}。`]),
-    `- 任务来源：${SOURCE_LABEL[input.sourceProvider]}（source=${input.sourceProvider}）。${SOURCE_RETURN[input.sourceProvider] + (input.operations.some(op => op.op === "send_owner_message" && op.available) ? " 可用 agent_self.send_owner_message 给你的 owner 发消息；宿主绑定已认证收件人，只需 text 和固定 idempotency_key，不接受收件人；unknown 不换键重发。何时发送由 identity、prompt 或定时任务决定，不自动创建计划。" : "")}`,
+    `- 任务来源：${input.ownerApp === true ? OWNER_APP_LABEL : SOURCE_LABEL[input.sourceProvider]}（source=${input.sourceProvider}）。${(input.ownerApp === true ? OWNER_APP_RETURN : SOURCE_RETURN[input.sourceProvider]) + (input.operations.some(op => op.op === "send_owner_message" && op.available) ? " 可用 agent_self.send_owner_message 给你的 owner 发消息；宿主绑定已认证收件人，只需 text 和固定 idempotency_key，不接受收件人；unknown 不换键重发。何时发送由 identity、prompt 或定时任务决定，不自动创建计划。" : "")}`,
     `- 本次可用的定时任务投递位置：task_page（结果只在 Console 任务页）${input.sourceProvider === "dingtalk" && input.scheduleConversationKind != null
       ? `、conversation（${input.scheduleConversationKind === "direct" ? "当前钉钉私聊" : "本群共享身份所有者"}，每次结果以 AI 卡片发到创建它的钉钉会话）`
       : `；原因：${(input.scheduleConversationReason === undefined ? undefined : DESTINATION_REASONS[input.scheduleConversationReason] ?? input.scheduleConversationReason) ?? (input.sourceProvider === "dingtalk" ? "尚未确认可用于定时任务投递的钉钉会话" : `当前来源是${SOURCE_LABEL[input.sourceProvider]}，未绑定可用于定时任务投递的钉钉会话`)}`}。`,

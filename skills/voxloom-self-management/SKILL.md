@@ -42,13 +42,14 @@ description: 当用户询问自身能力、模型、技能、配置或定时任�
 工具名是 `host_skills.info`、`host_skills.list`、`host_skills.install`、`host_skills.enable`，身份由系统绑定。先看宿主给出的本轮工具入口；有 `agent_self.describe` 时再用其 `available_operations` 细化操作边界。没有 `agent_self.describe` 不代表已经提供的 host_skills 工具不可用，也不能据此增加任何工具权限。一个操作可用不等于全部可用。
 
 - 普通本地运行：安装可使用本轮接口允许的本地绝对路径或 Git 来源；先以 host_skills.info 查询准备目录与当前选择，只访问已授权的范围。启用由宿主管理器按版本更新，是否完成以实际回执为准，不能假定存在个人任务的批准卡片。
-- 个人任务：source 可以是（1）HTTPS 或 SSH 的 Git 仓库地址（可选 subdirectory、ref），也接受 GitHub / GitLab / code.alibaba-inc.com 的 tree 链接（子目录可以是含多个技能的父目录，会按集合导入）、blob 链接和 raw 的 SKILL.md 链接；（2）以 .zip、.tar.gz、.tgz 结尾的 https 压缩包地址（含 GitHub 的 archive 地址；最大 64 MiB；可选 subdirectory 指向包内某个含 SKILL.md 的目录）；（3）本地路径：本 Agent 自己工作目录内的绝对路径（`agent-homes/<本 Agent ID>`，即默认工作目录）。其它 Agent 的目录、账号或服务私有状态一律不可用。来源在别处时，先把它 clone 或下载到自己的工作目录，再用该路径安装。只有所有者可管理技能，定时运行全部不可用，委托运行只允许授权的 info/list 查询，不能 install/enable。共享 Agent 的使用者不能管理所有者的技能。启用由宿主管理器按 Agent 版本写入，来源、SKILL.md 与包摘要都通过校验后直接生效，不需要用户再确认。
+- 个人任务：source 可以是（1）HTTPS 或 SSH 的 Git 仓库地址（可选 subdirectory、ref），也接受 GitHub / GitLab / code.alibaba-inc.com 的 tree 链接（子目录可以是含多个技能的父目录，会按集合导入）、blob 链接和 raw 的 SKILL.md 链接；（2）以 .zip、.tar.gz、.tgz 结尾的 https 压缩包地址（含 GitHub 的 archive 地址；最大 64 MiB；可选 subdirectory 指向包内某个含 SKILL.md 的目录）；（3）本地路径：你本轮工作目录（当前目录）里的一个含 SKILL.md 的文件夹，source 写相对路径（例如 `skills/my-skill`）；在独立执行器上运行时宿主会读取这个文件夹并上传安装（上限 2 MiB、256 个文件，不能含符号链接，`.git` 会被跳过），更大的技能请放到 Git 仓库或压缩包。这个文件夹里没有自己的 SKILL.md、而是包含若干技能时（Claude Code 插件 `plugins/<名字>/skills/*`、或 Vivarium 这类 marketplace 的整个 checkout），一次安装其中全部技能（最多 16 个），回执的 `installed` / `refused` 逐个列出；技能里用到 `${CLAUDE_PLUGIN_ROOT}` 时，插件的共享文件（scripts 等）会带进该技能的 `plugin-root/`，文中的变量改写成 `plugin-root`。私有仓库（例如 SSH 地址）宿主取不到时，先在你的工作目录里 clone，再安装这个文件夹。工作目录以外的路径、其它 Agent 的目录、账号或服务私有状态一律不可用。来源在别处时，先把它 clone 或下载到自己的工作目录，再用该路径安装。只有所有者可管理技能，定时运行全部不可用，委托运行只允许授权的 info/list 查询，不能 install/enable。共享 Agent 的使用者不能管理所有者的技能。启用由宿主管理器按 Agent 版本写入，来源、SKILL.md 与包摘要都通过校验后直接生效，不需要用户再确认。
 - 来源主机受 operator 配置的白名单约束（默认 github.com、gitlab.com、code.alibaba-inc.com）。主机不在名单内、不是 https/ssh 或发生跨主机重定向时返回 skill_source_denied：如实告诉用户这个来源不被允许，由 operator 决定是否加入白名单，也可以让用户改为上传压缩包到 Console；不要换着法子绕过。其它失败码（skill_link_invalid、skill_ref_not_found、skill_source_unreachable 等）同样原样转告，来源不可访问时多半是私有仓库。
 - 不要为了找技能而自行上网搜索未知来源；来源必须由用户给出，或由你提出后让用户明确确认（URL 原样告诉用户）再安装。
 - 安装后要启用才会被选用：install 时直接带 `enable: true`（也可以先 install，再 enable）。启用不需要用户批准：来源白名单、SKILL.md 与包摘要由宿主校验，通过就写入新的 Agent 版本，回执里的 `enabled: true` 和 `effective: "future_run"` 就是生效依据；不要向用户索要或转述任何确认码，也不要说“等批准”。若回执显示只安装了、没有启用，就说明技能已安装但未启用，并问用户要不要现在启用。
 - 生效时间：批准后 Agent 版本才更新，安装并启用的技能从用户的下一条消息起可用；本次运行的技能已冻结，当前这次运行里不能使用它。完成后要明确告诉用户“请再发一条消息即可使用”。
 - 技能带读 / 写 / 高风险级别，可由作者在 SKILL.md frontmatter 用 `voxloom-access: read|write|high` 声明；安装时的静态检查发现写类或发送类证据会自动上调级别，声明不能把它压低，用户在 Console 覆盖调低需要确认。级别只说明技能内容可能做什么，不改变你本轮的工具权限。读级直接可用；写级共享给群需要额外确认；高风险技能（对外发送或调用高风险工具）以及高风险工具的每次调用都要用户确认，不能“一次同意到底”。不要建议或替用户把某个技能或工具的级别调低；调低只能由用户在 Console 自己确认。
-- 技能还有别的层级，不由你在对话里管理：账号技能库（用户在 Console「个人资源 → Skill」添加、预览、检查更新和调整权限，或用 `voxloom my skill-library` 上传，所有者的每次运行可见）和群共享的 skill（operator 在「会话与渠道 → 会话」详情的「群共享 → 共享 Skill」配置，来源账号在「共享给群」撤回）。需要这些时告诉用户去对应入口；查找顺序是内置、Agent 自选、账号库、群共享，同名时前面的优先、后面的被遮蔽；内置与 Agent 自选优先于账号库，账号库优先于群共享。
+- 账号技能库（所有者的每个 Agent 都能看到）也可以在对话里管理（需要 `voxloom_admin` 可用）：`install_library_skill` 用链接（source）或 `fromAgent: { ref, skill }`（把已经装在某个 Agent 上的技能复制进库；要分享工作目录里的文件夹，先用 host_skills.install 装给自己，再这样复制）；`remove_library_skill` 删除。两者都只提出变更，所有者批准后才生效，批准的是列出的技能名、访问级别和内容摘要；内容在批准前变了会返回 skill_changed，什么也不装。用户说“给我所有的 Agent 用”时用技能库，只给你自己用时用 host_skills。Console「个人资源 → Skill」和 `voxloom my skill-library` 看到的是同一个库。
+- 群共享的 skill（operator 在「会话与渠道 → 会话」详情的「群共享 → 共享 Skill」配置，来源账号在「共享给群」撤回）。需要这些时告诉用户去对应入口；查找顺序是内置、Agent 自选、账号库、群共享，同名时前面的优先、后面的被遮蔽；内置与 Agent 自选优先于账号库，账号库优先于群共享。
 
 1. 先用 `host_skills.list`（或 `info`）看已安装和已启用的技能，拿到 `current_revision`。
 2. 安装用 `host_skills.install`：`source` 遵循上面的入口区别及当前工具 schema；可选 `subdirectory`、`ref`。默认只安装不启用，带 `enable: true` 才同时启用并立即写入新的 Agent 版本。安装前先向用户确认来源；装完按回执说明结果即可。
@@ -64,7 +65,7 @@ description: 当用户询问自身能力、模型、技能、配置或定时任�
 
 **何时存在。** 只在本人账号的交互式运行中提供：Web 任务页、Workbench、已注册的钉钉发送者。先看「关于你自己」里的 `账号管理` 一行（它分别列出 `voxloom_admin` 与 `voxloom_knowledge` 可用的工具），或 `agent_self.describe` 里的 `voxloom_admin.<name>` / `voxloom_knowledge.<name>` 条目；不可用时该行写作 `账号管理（voxloom_admin）：不可用（code：reason）`。没列出的工具不要调用，也不要用别的工具替代。
 
-**可用工具。** `voxloom_admin`：Agent：`list_agents`、`get_agent`、`list_agent_entries`、`create_agent`、`update_agent`、`delete_agent`、`publish_agent`、`unpublish_agent`；模型：`list_models`；MCP：`list_mcp_servers`、`test_mcp_server`、`add_mcp_server`、`remove_mcp_server`；循环任务：`list_loops`、`control_loop`；会话与账号：`list_conversations`、`open_conversation`、`set_conversation_state`、`set_conversation_mode`、`connect_account`（见下节）。`voxloom_knowledge`：知识库：`list_knowledge_bases`、`query_knowledge`、`preview_dingtalk_knowledge`、`create_knowledge_base`、`get_knowledge_job`、`list_knowledge_jobs`、`cancel_knowledge_job`、`retry_knowledge_job`；个人记忆：`list_memories`、`get_memory`、`remember`、`recall_memory`、`retire_memory`、`restore_memory`、`forget_memory`、`memory_metrics`、`list_skill_candidates`、`promote_skill_candidate`、`dream_report`、`dream_now`（见下节）。聊天里没有 `server_info`、`submit_task`、`list_teams`、`task_*` 和 `approve_task`、`revoke_task_receipt`。
+**可用工具。** `voxloom_admin`：Agent：`list_agents`、`get_agent`、`list_agent_entries`、`create_agent`、`update_agent`、`delete_agent`、`publish_agent`、`unpublish_agent`；技能库：`list_library_skills`、`attach_agent_skills`、`install_library_skill`、`remove_library_skill`；模型：`list_models`；MCP：`list_mcp_servers`、`test_mcp_server`、`add_mcp_server`、`remove_mcp_server`；循环任务：`list_loops`、`control_loop`；会话与账号：`list_conversations`、`open_conversation`、`set_conversation_state`、`set_conversation_mode`、`connect_account`（见下节）。`voxloom_knowledge`：知识库：`list_knowledge_bases`、`query_knowledge`、`preview_dingtalk_knowledge`、`create_knowledge_base`、`get_knowledge_job`、`list_knowledge_jobs`、`cancel_knowledge_job`、`retry_knowledge_job`；个人记忆：`list_memories`、`get_memory`、`remember`、`recall_memory`、`retire_memory`、`restore_memory`、`forget_memory`、`memory_metrics`、`list_skill_candidates`、`promote_skill_candidate`、`dream_report`、`dream_now`（见下节）。聊天里没有 `server_info`、`submit_task`、`list_teams`、`task_*` 和 `approve_task`、`revoke_task_receipt`。
 
 **常见流程。**
 
@@ -74,10 +75,10 @@ description: 当用户询问自身能力、模型、技能、配置或定时任�
 4. 启用/停用/删除：用 `enabled` 启停。删除前必须先停用，且不能被引用，也不能是正在回答的这个 Agent；删除不可恢复，先向用户确认。
 5. 从钉钉链接创建知识库：`preview_dingtalk_knowledge`（列出将导入的内容）→ 用户同意后 `create_knowledge_base`（必须带 `idempotencyKey`，每个账号同时只有一个进行中的任务，返回任务快照）→ 用户问进度时调用一次 `get_knowledge_job`（不要循环轮询，把状态原样转述；`list_knowledge_jobs` 看历史，`cancel_knowledge_job` / `retry_knowledge_job` 按用户要求）。任务 `succeeded` 后返回 `kbRef`，要让某个 Agent 用它：别的 Agent 用 `update_agent`，当前这个 Agent 用 `agent_self.update_config`，`knowloomKbs` 都是**完整列表**（旧的加新的），会进入待批准。
    把消息里的文件做成知识库：只在钉钉消息里可用（工作台暂不支持上传文件）。用户把文件和需求放在同一条钉钉消息里发来后，直接 `create_knowledge_base`，`source` 写 `{ "kind": "attachments" }`（不要写链接、路径或文件内容，宿主会取本条消息的附件）。支持文档（pdf、md、doc、docx、xlsx、html、txt）、源代码和 zip；一次最多 8 个文件。返回 `no attachments in this message` 就请用户把文件和要求放在同一条钉钉消息里重发；类型不支持时把工具列出的文件名告诉用户。把返回的任务 id 原样告诉用户，用户问进度时再调用 `get_knowledge_job`，不要轮询。
-6. MCP 服务：`list_mcp_servers` 看现状，`test_mcp_server` 测试连通，`add_mcp_server` / `remove_mcp_server` 增删；凭据不要在聊天里索要或回显。
+6. MCP 服务：`list_mcp_servers` 看现状，`test_mcp_server` 测试连通，`add_mcp_server` / `remove_mcp_server` 增删。需要令牌（Bearer / API key）的服务用 `add_mcp_server_with_token`（经 `search` 找到、`invoke` 调用；参数里绝不带令牌）：它总是提出一条变更，所有者在应用的确认表单（Flybots 的安全输入窗口或 Console）里填写令牌并批准后才添加；令牌只进入凭据存储，不要在聊天里索要、复述或写进任何参数（带了会被拒绝：secret_detected）。添加后用 `update_agent` 的 `mcpServers` 挂载到 Agent（同样需要批准），再用 `test_mcp_server` 检查。OAuth 和本地（stdio）服务仍请用户在 Console 或 CLI 配置。
 7. 循环任务：`list_loops` 查看，`control_loop` 按用户要求暂停、恢复或停止。
 
-**需要批准的修改。** 通过 `update_agent` 扩大能力（新增知识库、新增挂载 MCP 服务、换模型、提高思考强度）不会写入，工具返回 `{ status: "awaiting_user_approval", effective: "after_user_approval", needsApproval: [...] }`。什么都还没改。如实告诉用户：需要他本人批准，10 分钟内有效；在钉钉里回复卡片「确认 码」，或在 Workbench 的确认卡片里点批准，或在 Console 的任务页批准。你不能替他批准，也不要重复提交。`publish_agent` 扩大到 registered/public 受众或开启匿名执行、`add_mcp_server` 带 `readOnly:false`（写权限）或 `allowPrivate:true`（内网地址）同样不会立即执行：工具返回同样的 `awaiting_user_approval`，宿主把操作摘要作为确认请求发给用户，用户批准后由宿主代为执行。批准前不要说“已发布”或“已添加”；原样转述确认请求里的摘要，不要重复提交。bearer / OAuth 凭据不走聊天，仍只能在 CLI / Console 配置。若仍返回 `confirmation_required` 且没有待确认请求，才让用户去 Console 或 CLI。
+**需要批准的修改。** 通过 `update_agent` 扩大能力（新增知识库、新增挂载 MCP 服务、换模型、提高思考强度）不会写入，工具返回 `{ status: "awaiting_user_approval", effective: "after_user_approval", needsApproval: [...] }`。什么都还没改。如实告诉用户：需要他本人批准，10 分钟内有效；在钉钉里回复卡片「确认 码」，或在 Workbench 的确认卡片里点批准，或在 Console 的任务页批准。你不能替他批准，也不要重复提交。`publish_agent` 扩大到 registered/public 受众或开启匿名执行、`add_mcp_server` 带 `readOnly:false`（写权限）或 `allowPrivate:true`（内网地址）同样不会立即执行：工具返回同样的 `awaiting_user_approval`，宿主把操作摘要作为确认请求发给用户，用户批准后由宿主代为执行。批准前不要说“已发布”或“已添加”；原样转述确认请求里的摘要，不要重复提交。Bearer 令牌走 `add_mcp_server_with_token` 的确认表单（见上）；OAuth 仍只能在 CLI / Console 配置。若仍返回 `confirmation_required` 且没有待确认请求，才让用户去 Console 或 CLI。
 
 **回执。** 每次写入都会留下 `task.self_management` 事件；把返回的版本号、ref、任务编号原样转述。修改只对之后的新运行生效。
 
@@ -184,6 +185,13 @@ description: 当用户询问自身能力、模型、技能、配置或定时任�
 | `self_mcp_server_unknown` | 该 MCP 服务不在所有者的范围内 | 没有这个服务；用 mcp_list 看可用的，或请所有者先在 Console 配置。 |
 | `self_mcp_not_authenticated` | 服务尚未配置凭据 | 该服务还没有认证；请所有者到 Console「个人资源 → MCP」完成认证。 |
 | `self_mcp_upstream_unavailable` | 服务暂时无法访问 | 服务现在连不上，稍后再试；不要尝试用其他途径访问。 |
+| `self_skill_source_denied` | 技能来源不在白名单，或不是 https/ssh，或是私有目录 | 这个来源不被允许；换白名单由 operator 决定，也可以把技能放进我的工作目录再装。 |
+| `self_skill_source_unreachable` | 仓库或压缩包取不到（不存在、私有、超时） | 地址打不开；请确认地址，私有仓库可以先 clone 到我的工作目录再装。 |
+| `self_skill_ref_not_found` | 指定的分支、标签或提交不存在 | 没有这个版本；去掉 ref 用默认分支，或给我正确的 ref。 |
+| `self_skill_invalid` | 不是有效的技能包（缺 SKILL.md、frontmatter 不全、含符号链接） | 这个包不是有效的技能；我修好 SKILL.md 后再装。 |
+| `self_skill_exists` | 同名技能已安装 | 已经装过同名技能；你确认要替换的话我带 force 再装一次。 |
+| `self_skill_path_not_found` | 工作目录里没有这个路径，或路径在工作目录以外 | 我的工作目录里没有这个文件夹；我先确认路径再装。 |
+| `self_skill_too_large` | 工作目录里的技能包超过 2 MiB 或 256 个文件 | 这个技能太大，不能从工作目录直接装；请放到 Git 仓库或压缩包再给我地址。 |
 | `self_unavailable` | 此部署或此次运行未开放该能力 | 当前环境没有开放这项能力；不要绕过，也不要尝试用其他工具达成同样的修改。 |
 
 遇到上述任一代码，用上面的意思如实转告，不要重试同一个被拒绝的操作，不要尝试通过其他途径绕过限制。

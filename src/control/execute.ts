@@ -1,4 +1,5 @@
 import type { PersonalToolsService } from "../accounts/personal-tools/service.ts";
+import { executeAddMcpServerWithToken } from "./mcp-token-tool.ts";
 import type { PersonalAgentView, PersonalAuthSessionView, PersonalTaskFilter } from "../accounts/personal-tools/http-contract.ts";
 import { PersonalControlError } from "../accounts/personal-tools/control-validation.ts";
 import { readSettings } from "../config/settings.ts";
@@ -429,6 +430,12 @@ export async function executeControlTool(name: string, args: Record<string, unkn
         service.addMcpServer(principal.userId, { serverId, label, url, readOnly, allowPrivate,
           ack: [...(!readOnly ? ["write"] : []), ...(allowPrivate ? ["private"] : [])] });
         return ok({ serverId, label, readOnly });
+      }
+      case "add_mcp_server_with_token": {
+        if (principal.guest === true) return toolError("scope_required", "Adding an MCP server requires a management-preset credential.");
+        // The door rule (gateOwnerFields) has already held a call without the owner's approval and token as a Change.
+        if (context.ownerConfirmed !== true || context.ownerFields === undefined) return toolError("fields_required", "This operation needs a value only the owner can supply; use the app or Console.");
+        return executeAddMcpServerWithToken(args, context.ownerFields, input => service.addMcpServer(principal.userId, input));
       }
       case "remove_mcp_server": {
         if (principal.guest === true) return toolError("scope_required", "Removing an MCP server requires a management-preset credential.");

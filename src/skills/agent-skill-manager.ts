@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
-import { lstatSync, realpathSync } from "node:fs";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { z } from "zod";
 
@@ -27,7 +28,8 @@ export interface HostSkillManagementContext {
 }
 
 export interface AgentSkillSourceProvenance {
-  kind: "local" | "git" | "archive" | "raw";
+  /** `upload`: files an executor read from the run's own workspace (`source` is `workspace:<relative path>`). */
+  kind: "local" | "git" | "archive" | "raw" | "upload";
   source: string;
   ref?: string;
   commit?: string;
@@ -71,13 +73,55 @@ const relativeSubdirectorySchema = z.string().trim().min(1).max(1_024).refine(va
   const normalized = value.replaceAll("\\", "/");
   return !normalized.split("/").some(part => part === ".." || part === "");
 }, "Skill subdirectory must be a safe relative path");
+/**
+ * A folder the executor read from the run's own workspace (executor/skill-upload.ts): the worker cannot read the executor's
+ * files, so they arrive here. Bounded again on this side; the store's SKILL.md and package checks still apply when staging.
+ */
+const uploadedPackageSchema = z.object({
+  kind: z.literal("workspace"),
+  path: z.string().min(1).max(1_024).refine(value => !isAbsolute(value) && !value.split("/").includes(".."), "Uploaded Skill path must be relative"),
+  sha256: z.string().regex(/^[0-9a-f]{64}$/u),
+  files: z.array(z.object({
+    path: relativeSubdirectorySchema,
+    executable: z.boolean(),
+    data: z.string().max(4 * 1024 * 1024).regex(/^[A-Za-z0-9+/]*={0,2}$/u),
+  }).strict()).min(1).max(256),
+}).strict();
 const installArgsSchema = z.object({
-  source: z.string().trim().min(1).max(8_192),
+  source: z.string().trim().min(1).max(8_192).optional(),
+  package: uploadedPackageSchema.optional(),
   subdirectory: relativeSubdirectorySchema.optional(),
   ref: z.string().trim().min(1).max(512).optional(),
   force: z.boolean().default(false),
   enable: z.boolean().default(false),
-}).strict();
+}).strict().refine(value => (value.source === undefined) !== (value.package === undefined), "Give exactly one of source or package")
+  .refine(value => value.package === undefined || (value.subdirectory === undefined && value.ref === undefined), "An uploaded package takes no subdirectory or ref");
+const UPLOAD_MAX_BYTES = 2 * 1024 * 1024;
+
+/** Writes an uploaded package to a private temporary folder; the caller stages it like any other source and removes it. */
+function materializeUpload(upload: z.infer<typeof uploadedPackageSchema>): ResolvedAgentSkillSource {
+  const folder = mkdtempSync(join(tmpdir(), "vox-skill-upload-"));
+  const cleanup = () => rmSync(folder, { recursive: true, force: true });
+  try {
+    let total = 0;
+    const seen = new Set<string>();
+    for (const file of upload.files) {
+      if (seen.has(file.path)) throw new Error("Agent Skill package contains a duplicate path");
+      seen.add(file.path);
+      const bytes = Buffer.from(file.data, "base64");
+      total += bytes.length;
+      if (total > UPLOAD_MAX_BYTES) throw new Error("Agent Skill package total size is too large");
+      const target = join(folder, ...file.path.split("/"));
+      if (!isInside(folder, target)) throw new Error("Agent Skill path traversal is not allowed");
+      mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+      writeFileSync(target, bytes, { mode: file.executable ? 0o700 : 0o600, flag: "wx" });
+    }
+    const digest = createHash("sha256");
+    for (const file of upload.files) digest.update(`${file.path}\0${file.executable ? 1 : 0}\0${file.data}\0`);
+    if (digest.digest("hex") !== upload.sha256) throw new Error("Agent Skill package digest does not match its files");
+    return { path: folder, provenance: { kind: "upload", source: `workspace:${upload.path}`, sha256: upload.sha256 }, cleanup };
+  } catch (error) { cleanup(); throw error; }
+}
 const enableArgsSchema = z.object({
   names: z.array(agentSkillRefSchema.shape.name).max(64).refine(
     names => new Set(names).size === names.length,
@@ -150,6 +194,7 @@ function sourceLabel(provenance: AgentSkillSourceProvenance): string {
   }
   if (provenance.kind === "archive") return `archive:${provenance.source}#sha256=${provenance.sha256 ?? ""}`;
   if (provenance.kind === "raw") return `raw:${provenance.source}#sha256=${provenance.sha256 ?? ""}`;
+  if (provenance.kind === "upload") return `${provenance.source}#sha256=${provenance.sha256 ?? ""}`;
   return `local:${provenance.source}`;
 }
 
@@ -250,9 +295,9 @@ export class AgentSkillManagerService {
     let resolved: ResolvedAgentSkillSource | undefined;
     let receipt: AgentSkillOperationRecord | undefined;
     try {
-      resolved = await this.#resolver.resolve({
+      resolved = parsed.package !== undefined ? materializeUpload(parsed.package) : await this.#resolver.resolve({
         subjectId: identity.subject_id,
-        source: parsed.source,
+        source: parsed.source!,
         ...(parsed.subdirectory === undefined ? {} : { subdirectory: parsed.subdirectory }),
         ...(parsed.ref === undefined ? {} : { ref: parsed.ref }),
         signal: context.signal,
@@ -498,7 +543,11 @@ export class AgentSkillManagerService {
         enable: "future_run",
       },
       instructions: [
-        "Prepare a Skill package containing SKILL.md, then call host_skills.install with its source.",
+        "A Skill is a folder with SKILL.md (frontmatter: name, description) and optional scripts or references.",
+        "source is one of: an https/ssh Git repository or tree/blob link (optional subdirectory, ref); an https .zip/.tar.gz archive; or a folder in your current working directory, as a relative path such as skills/my-skill (on an executor it is uploaded: 2 MiB, 256 files at most).",
+        "To make a new Skill, write the folder in your working directory, then call host_skills.install with that path and enable: true.",
+        "A workspace folder without its own SKILL.md (a Claude Code plugin, a marketplace checkout) installs every skill below it; a skill that uses ${CLAUDE_PLUGIN_ROOT} gets its plugin's shared files in plugin-root/ inside the skill.",
+        "To give every Agent of the account a Skill, use voxloom_admin.install_library_skill (a link, or fromAgent for a Skill installed here); it waits for the owner's approval.",
         "Call host_skills.enable with the complete desired Skill-name set and current expected_revision.",
         "Enabled Skills are available only in a future Run that resolves the new Agent revision.",
       ],

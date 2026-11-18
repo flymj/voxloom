@@ -22,6 +22,8 @@ export const SELF_ERROR_CODES = [
   'self_channel_unavailable', 'self_channel_conflict', 'self_channel_limit', 'self_channel_private_result',
   "self_invalid_input", "self_not_owner", "self_scheduled_run", "self_delegated_run", "self_stale_revision", "self_model_unavailable",
   "self_destination_unsupported", "self_schedule_forbidden", "self_schedule_not_found", "self_unavailable", "self_schedule_limit", "self_mcp_server_unknown", "self_mcp_not_authenticated", "self_mcp_upstream_unavailable", "self_cancelled", "self_timed_out", "self_failed",
+  // host_skills.install refusals with a reason the model can act on (fixed codes; never the cause text, a path or a URL).
+  "self_skill_source_denied", "self_skill_source_unreachable", "self_skill_ref_not_found", "self_skill_invalid", "self_skill_exists", "self_skill_path_not_found", "self_skill_too_large",
   // voxloom_admin eligibility refusals (admin-protocol.ts `adminRefusal`), surfaced in describe / the 关于你自己 section.
   "admin_scheduled_run", "admin_delegated_run", "admin_not_account_owner", "admin_shared_group_run", "admin_rehearsal", "admin_unavailable", "admin_not_operator",
 ] as const;
