@@ -22,7 +22,7 @@ export async function runFixtureCleanups(): Promise<void> { for (const stop of c
 interface McpReply { status: number; body: any; sessionId?: string }
 interface ToolReply { isError: boolean; payload: any }
 
-export async function fixture() {
+export async function fixture(options: { a2aIngress?: (root: string, ownerId: string) => NonNullable<Parameters<typeof startAdminConsole>[0]["a2aIngress"]> } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-agent-api-")));
   cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(join(root, "platform"));
@@ -98,6 +98,7 @@ export async function fixture() {
   let runtime: RuntimeHost | null = null;
   const parent = await startAdminConsole({
     paths, port: 0, accountWorkers: pool, token: "platform-console-token",
+    ...(options.a2aIngress === undefined ? {} : { a2aIngress: options.a2aIngress(root, aliceId) }),
     personalInProcessFactory: async (host: PersonalHostOptions): Promise<PersonalRuntimePort> => {
       runtime = await RuntimeHost.start({
         paths, sessionStore: leafRegistries.get(aliceId)!, modelGateway: gateway,

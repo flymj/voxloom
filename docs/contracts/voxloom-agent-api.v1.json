@@ -404,6 +404,11 @@
       "auth": true
     },
     {
+      "method": "POST",
+      "path": "/agents/:ownerAccountId/:agentId/a2a-invite",
+      "auth": true
+    },
+    {
       "method": "GET",
       "path": "/agents/:ownerAccountId/:agentId/bundle",
       "auth": true

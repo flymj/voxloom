@@ -2,7 +2,7 @@ import { API_BASE_PATH, BUNDLE_MEDIA_TYPE, SSE_EVENT_NAMES } from "./constants.t
 import { AgentApiError, errorFromResponse } from "./errors.ts";
 import { readSse } from "./sse.ts";
 import { abortError, sleep } from "./util.ts";
-import type { AgentBackend, AgentInfo, ChangeInfo, ChangeTool, LibrarySkill, ChangeState, ModelChoice, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunActivity, RunView, StartRunInput } from "./types.ts";
+import type { A2aInvite, AgentBackend, AgentInfo, ChangeInfo, ChangeTool, LibrarySkill, ChangeState, ModelChoice, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunActivity, RunView, StartRunInput } from "./types.ts";
 
 export interface AgentClientOptions {
   /** Server origin such as `http://127.0.0.1:47821`. */
@@ -139,6 +139,7 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
     previewBundle: async (bytes, opts = {}) => (await json<{ plan: BundlePlan }>(`/bundles/preview${importQuery(opts)}`, { method: "POST", bytes })).plan,
     importBundle: async (bytes, opts) => (await json<{ imported: BundleImportResult }>(`/bundles/import${importQuery(opts)}`, { method: "POST", bytes })).imported,
     createChange: async (input) => await json<{ result?: Record<string, unknown>; change: ChangeInfo }>("/changes", { method: "POST", body: { tool: input.tool, args: input.args ?? {} } }),
+    createA2aInvite: async (agent, expectedRevision) => await json<A2aInvite>(`/agents/${encodeURIComponent(agent.ownerAccountId)}/${encodeURIComponent(agent.agentId)}/a2a-invite`, { method: "POST", body: { expectedRevision } }),
     listChanges: async (opts) => {
       const query = new URLSearchParams();
       if (opts?.state !== undefined) query.set("state", opts.state satisfies ChangeState);

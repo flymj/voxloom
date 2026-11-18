@@ -16,6 +16,7 @@ import { Registry } from "../storage/registry.ts";
 import { acquireInstanceLock, InstanceLockHeld, type InstanceLock } from "./instance-lock.ts";
 import { executorCommand, executorEnvironment, ExecutorSupervisor, LocalExecutorRefused, planLocalExecutor, prepareLocalExecutor, type ExecutorState, type LocalExecutorLayout } from "./local-executor.ts";
 import { rotateLocalKey } from "./local-key.ts";
+import { personalA2aIngress } from "./a2a-ingress.ts";
 import { OwnerRefused, resolveOwner, type PersonalOwner } from "./owner.ts";
 
 export const UP_EXIT = Object.freeze({ ok: 0, failed: 1, refused: 2, alreadyRunning: 7 } as const);
@@ -180,9 +181,11 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
       try { owner = await resolveOwner(paths, registry.accounts()); } finally { registry.close(); }
     }
     if (!external) layout = prepareLocalExecutor(paths.root);
+    const a2aIngress = personalA2aIngress(env);
     // 2. Console on loopback only, registration closed while we run.
     host = await startAdminConsole({
       paths, hostname: "127.0.0.1", port: options.port ?? DEFAULT_CONSOLE_PORT, registration: "closed",
+      ...(a2aIngress === undefined ? {} : { a2aIngress: { ...a2aIngress, ownerId: owner.accountId } }),
       ...(layout === null ? {} : { executor: { mode: "local" as const, linkDir: layout.linkDir, linkGroupGid: layout.linkGroupGid, secretFile: layout.secretFile } }),
     });
     const origin = host.origin;

@@ -192,6 +192,8 @@ import { AgentApiHttp, isAgentBundleUpload } from "../agents/api/http.ts";
 import { AgentBundleService } from "../agents/bundle/service.ts";
 import { kbJobSource } from "../agents/bundle/knowledge.ts";
 import { AGENT_API_PATH } from "../agents/api/contract.ts";
+import { AgentApiError } from "../agents/api/contract.ts";
+import type { PersonalA2aIngress } from "../personal/a2a-ingress.ts";
 import { McpInboundHttp, type McpAuthResult } from "../mcp/inbound/http.ts";
 import { executeControlTool, type ControlContext } from "../control/execute.ts";
 import type { PlatformPort } from "../control/operator-tools.ts";
@@ -677,6 +679,7 @@ export async function startAdminConsole(options: {
    * single-owner premise cannot change while a same-user executor runs. Default (absent) leaves registration as it is.
    */
   registration?: "closed";
+  a2aIngress?: PersonalA2aIngress & { ownerId: string };
   /**
    * TEST ONLY. Runs personal tasks in an in-process RuntimeHost started by the caller (the production path is the
    * executor link above). The callback receives the service's host ports so the caller can start the Runtime; the
@@ -1037,6 +1040,7 @@ export async function startAdminConsole(options: {
   const dedicatedVerifiers = new Map(poolUserIds.map((userId) => [userId, createDedicatedBoundaryVerifier({ adminRoot: options.paths.root, userId, userIds: () => poolUserIds })]));
   const stopDedicatedLinks = () => { for (const link of dedicatedLinks.values()) link.stop(); dedicatedLinks.clear(); };
   let stopServer: (() => Promise<void>) | null = null;
+  let stopA2aIngress: (() => Promise<void>) | null = null;
   // Loopback proxy that mounts the Agents' configured MCP servers into personal runs; starts on first use.
   const mcpMount: McpMountHost = createMcpMountHost({ paths: options.paths, credentials, webAccess: true, audit: createMcpAuditSink(registry) });
   /** Prices MCP tool refs (`<server>__<tool>`) found in a skill from the MCP settings of the scope the skill is installed in. */
@@ -1677,11 +1681,12 @@ export async function startAdminConsole(options: {
         const resolver = agentResolver;
         const catalog = accountContext.catalog;
         const accounts = registry.accounts();
+        const a2aOrigin = options.a2aIngress?.origin ?? origin;
         const a2a = accountContext.a2a = new A2aInboundServer({
-          origin, service, store: service.a2aInbound(),
+          origin: a2aOrigin, service, store: service.a2aInbound(),
           authenticate: (request) => {
             const raw = /^Bearer ([^\s]+)$/u.exec(request.headers.get("authorization") ?? "")?.[1];
-            return raw === undefined ? null : accounts.getA2aAccessToken(raw, origin);
+            return raw === undefined ? null : accounts.getA2aAccessToken(raw, a2aOrigin);
           },
           resolveAgent: (userId, ref) => resolver?.get(userId, ref) ?? null,
           publishedAgent: (agentId) => {
@@ -1693,6 +1698,14 @@ export async function startAdminConsole(options: {
             return null;
           },
         });
+        if (options.a2aIngress !== undefined) {
+          const { port, tls } = options.a2aIngress;
+          const ingress = Bun.serve({
+            hostname: "0.0.0.0", port, tls, maxRequestBodySize: MAX_BODY_BYTES, idleTimeout: 0,
+            async fetch(request) { return await a2a.handle(request) ?? new Response(null, { status: 404 }); },
+          });
+          stopA2aIngress = async () => { await ingress.stop(true); };
+        }
         // An inbound task's run events stay on disk until the A2A projection has delivered the terminal.
         service.setRunEventRetain(taskId => a2a.retains(taskId));
         // Restart: finish or keep following inbound tasks whose terminal was never projected.
@@ -1872,6 +1885,30 @@ export async function startAdminConsole(options: {
         deliveryAdapters: () => channelLedger === null ? [] : [createChannelDeliveryAdapter({ ledger: channelLedger }), createStreamDeliveryAdapter({ ledger: channelLedger }),
           createScheduleDeliveryAdapter({ store: service.schedules(), ledger: channelLedger })],
         models: principal => listTenantModelChoices(options.paths, principal.userId),
+        ...(options.a2aIngress === undefined || stopA2aIngress === null ? {} : { a2aInvite: async (principal: McpPrincipal, agentId: string, revision: number, authorized: () => boolean) => {
+          const sharing = options.a2aIngress!;
+          if (principal.userId !== sharing.ownerId || principal.operator || !agentResolver?.ownsAgent(principal.userId, agentId)) {
+            throw new AgentApiError("not_found", "Agent not found.");
+          }
+          const ref = { ownerAccountId: principal.userId, agentId };
+          const agent = agentResolver.get(principal.userId, ref);
+          if (agent === null || agent.kind !== "local") {
+            throw new AgentApiError("not_granted", "Only an enabled local Agent can be shared.");
+          }
+          if (agent.revision !== revision) throw new AgentApiError("revision_conflict", "This Agent has changed. Reopen the share dialog.");
+          if (!agent.a2aPublished) {
+            if (accountContext.workers === null) throw new AgentApiError("unavailable", "The account worker is unavailable.");
+            const publish = workerAgentCall(accountContext.workers, "POST", "/owner-apply");
+            const result = await publish(principal.userId, agentId, {
+              expectedRevision: revision, patch: { a2aPublished: true }, acknowledged: ["a2aPublished"],
+            });
+            if (result.status === 409) throw new AgentApiError("revision_conflict", "This Agent has changed. Reopen the share dialog.");
+            if (result.status !== 200) throw new AgentApiError("unavailable", "VoxLoom could not publish this Agent.");
+          }
+          if (!authorized()) throw new AgentApiError("unauthorized", "Sign in again before creating an A2A Key.");
+          const issued = registry.accounts().issueAccessToken(principal.userId, sharing.origin, Date.now(), { scope: "a2a", agents: [ref] });
+          return { address: `${sharing.origin}/a2a/agents/${encodeURIComponent(agentId)}`, key: issued.token, expiresAt: issued.expiresAt };
+        } }),
         bundles: new AgentBundleService({
           paths: options.paths,
           tenantImport: (principal, args) => tenantClient.invokeInternal(principal, "import_agent_bundle", args),
@@ -2007,6 +2044,7 @@ export async function startAdminConsole(options: {
     closed = true;
     if (reconcileTimer !== null) clearInterval(reconcileTimer);
     if (pumpTimer !== null) clearInterval(pumpTimer);
+    await stopA2aIngress?.();
     await stopServer?.();
     try { await twinHost?.stop(); } catch { /* Preserve the startup error while completing shutdown. */ }
     await closeChannelTasks();
