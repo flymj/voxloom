@@ -755,7 +755,7 @@ export async function addSharedProviderRoot(root: string, provider: Omit<Provide
   const outcome = { created: false, defaultModelSet: false };
   const result = await mutateProvisionsRoot(root, (current) => {
     if (options?.initialOnly === true && (effectiveDefaultModel(current) !== null || current.providers.some(item => item.providerId === provider.providerId))) {
-      return { status: 400 as const, failure: { code: "invalid_provider", message: "A default model or this local provider already exists. Refresh the model list." } };
+      return { status: 400 as const, failure: { code: "model_already_configured", message: "A default model or this provider already exists. Refresh the model list." } };
     }
     try {
       const applied = withSharedProvider(current, provider);

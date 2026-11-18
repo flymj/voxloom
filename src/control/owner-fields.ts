@@ -9,6 +9,7 @@ import { secretRules } from "../knowledge/memory-lifecycle.ts";
 import { CONTROL_TOOLS, toolError, type ControlToolSpec, type OwnerField, type ToolOutcome } from "./catalog.ts";
 import { checkModelProviderArgs, modelProviderProposal } from "./model-provider-tool.ts";
 import { checkMcpTokenArgs, mcpTokenProposal } from "./mcp-token-tool.ts";
+import { tOneProposal } from "./t-one-model-provider.ts";
 import type { ControlContext, ControlProposal } from "./execute.ts";
 
 export const OWNER_FIELD_VALUE_MAX_CHARS: number = AGENT_API_CHANGES.fieldValueMaxChars;
@@ -98,6 +99,9 @@ export function scrubOwnerFields(text: string, values: Readonly<Record<string, s
 
 /** Tools whose own executor reads `ownerFields`; each has a checker that refuses a bad call before the owner is asked, and a proposal. */
 const PREPARE: Record<string, (args: Record<string, unknown>, context: ControlContext) => ToolOutcome | ControlProposal> = {
+  connect_t_one: (args, context) => context.principal.channel === "app"
+    ? tOneProposal(args, context.platform)
+    : toolError("scope_required", "Connect T-One from the desktop setup screen."),
   add_model_provider: (args, context) => {
     const checked = checkModelProviderArgs(args);
     return checked.ok ? modelProviderProposal(checked.value, context.platform) : checked.error;

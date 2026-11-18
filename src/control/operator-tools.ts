@@ -16,6 +16,7 @@ import {
 } from "./catalog.ts";
 import type { ControlProposal } from "./execute.ts";
 import { executeAddModelProvider } from "./model-provider-tool.ts";
+import { connectTOne } from "./t-one-model-provider.ts";
 import { mapAgentExportError } from "./agent-export-tools.ts";
 import type { AgentExportState } from "../agents/agent-export-store.ts";
 import type { AgentExportView, AgentImportResult } from "../agents/agent-export.ts";
@@ -337,6 +338,9 @@ export async function executeOperatorTool(
         if (!confirmed || context.ownerFields === undefined) return toolError("fields_required", "This operation needs a value only the owner can supply; use the app or Console.");
         return await executeAddModelProvider(args, context.ownerFields, platform);
       }
+      case "connect_t_one":
+        if (!confirmed || context.ownerFields === undefined) return toolError("fields_required", "Enter a T-One API key in the desktop setup screen.");
+        return await connectTOne(args, context.ownerFields, platform);
       case "use_discovered_local_model": {
         // Approval replays a frozen app proposal as the owner with the host-only confirmation flag.
         if (!confirmed && principal.channel !== "app") return toolError("scope_required", "Choose a local model in the desktop app.");
