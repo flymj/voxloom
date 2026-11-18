@@ -3333,11 +3333,14 @@ export async function runCli(
       const options = parseOptions(args, ["--port", "--host", "--public-origin"]);
       const hostname = options.values.get("--host");
       const publicOrigin = options.values.get("--public-origin");
+      const { consoleA2aIngress } = await import("./personal/a2a-ingress.ts");
+      const a2aIngress = consoleA2aIngress(process.env, hostname ?? "127.0.0.1");
       const console = await startAdminConsole({
         paths: invocation.paths,
         port: integer(options, "--port", false) ?? 47_821,
         ...(hostname === undefined ? {} : { hostname }),
         ...(publicOrigin === undefined ? {} : { publicOrigin }),
+        ...(a2aIngress === undefined ? {} : { a2aIngress }),
       });
       process.stdout.write(`VoxLoom console: ${console.openUrl}\n`);
       try {

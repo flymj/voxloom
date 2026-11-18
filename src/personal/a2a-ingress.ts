@@ -19,3 +19,13 @@ export function personalA2aIngress(env: Record<string, string | undefined>): Per
   if (cert === undefined || key === undefined) throw new Error("The personal A2A listener needs its TLS certificate and key.");
   return { origin: url.origin, port: Number(url.port), tls: { cert: readFileSync(cert), key: readFileSync(key) } };
 }
+
+export function consoleA2aIngress(env: Record<string, string | undefined>, hostname: string): (PersonalA2aIngress & { ownerId: string }) | undefined {
+  const ingress = personalA2aIngress(env);
+  if (ingress === undefined) return undefined;
+  const ownerId = env.VOXLOOM_PERSONAL_A2A_OWNER;
+  if (hostname !== "127.0.0.1" || ownerId === undefined || ownerId.trim() === "" || ownerId.length > 128) {
+    throw new Error("A standalone Console A2A listener requires a loopback Console and an explicit owner account.");
+  }
+  return { ...ingress, ownerId };
+}
