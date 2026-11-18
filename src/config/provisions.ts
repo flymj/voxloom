@@ -751,9 +751,12 @@ export type AddSharedProviderResult =
  * {@link withSharedProvider} under the provisions lock, the way the CLI and Console write: one mutation, then the platform model
  * projection when the data directory is managed. A failure never quotes the input (it can hold a key).
  */
-export async function addSharedProviderRoot(root: string, provider: Omit<ProviderProvisionInput, "sharedModels">): Promise<AddSharedProviderResult> {
+export async function addSharedProviderRoot(root: string, provider: Omit<ProviderProvisionInput, "sharedModels">, options?: { initialOnly: true }): Promise<AddSharedProviderResult> {
   const outcome = { created: false, defaultModelSet: false };
   const result = await mutateProvisionsRoot(root, (current) => {
+    if (options?.initialOnly === true && (effectiveDefaultModel(current) !== null || current.providers.some(item => item.providerId === provider.providerId))) {
+      return { status: 400 as const, failure: { code: "invalid_provider", message: "A default model or this local provider already exists. Refresh the model list." } };
+    }
     try {
       const applied = withSharedProvider(current, provider);
       outcome.created = applied.created; outcome.defaultModelSet = applied.defaultModelSet;

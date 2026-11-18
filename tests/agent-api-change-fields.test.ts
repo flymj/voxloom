@@ -86,6 +86,28 @@ test("add_model_provider end to end: pending with fields, validation of the deci
   } finally { for (const spy of spies) spy.mockRestore(); }
 });
 
+test("first-run local model selection needs operator approval and never replaces a configured default", async () => {
+  const f = await operator();
+  const tool = "use_discovered_local_model";
+  const args = { service: "ollama", model: "qwen:8b" };
+  const listed = await f.api(f.token, "GET", "/changes/tools");
+  expect(listed.body.tools.find((row: { name: string }) => row.name === tool)).toMatchObject({ scope: "operator", tier: "confirm", fields: [] });
+  const bob = await f.mcpToken(f.bob);
+  expect((await f.api(bob, "POST", "/changes", { tool, args })).status).toBe(403);
+  expect((await f.api(f.token, "POST", "/changes", { tool, args: { ...args, baseUrl: "https://example.test" } })).status).toBe(400);
+  const make = async (model: string) => (await f.api(f.token, "POST", "/changes", { tool, args: { ...args, model } })).body.change;
+  const approve = async (change: { changeId: string; digest: string }) => f.api(f.token, "POST", `/changes/${change.changeId}`, { decision: "approve", digest: change.digest });
+  const first = await make(args.model);
+  const second = await make("another");
+  expect(first).toMatchObject({ tool, state: "pending", fields: [] });
+  expect(readProvisionsRoot(f.paths.root).providers).toEqual([]);
+  expect((await approve(first)).body.change.state).toBe("applied");
+  expect((await approve(second)).body.change.state).toBe("failed");
+  const provisions = readProvisionsRoot(f.paths.root);
+  expect(provisions.defaultModel).toEqual({ providerId: "flybots-local-ollama", model: args.model });
+  expect(provisions.providers).toEqual([expect.objectContaining({ baseUrl: "http://127.0.0.1:11434/v1", apiKey: "", models: [args.model] })]);
+});
+
 test("a reject of a Change with fields works without fields; a Change without fields refuses fields", async () => {
   const f = await operator();
   const c = (await f.api(f.token, "POST", "/changes", { tool: "add_model_provider", args })).body.change;
