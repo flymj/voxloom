@@ -277,12 +277,45 @@ export async function proxyManagedKnowledgeRequest(request: Request, options: {
     phase = "managed";
     // Exactly once. A stale credential or ambiguous write outcome is not a
     // license to refresh/replay a mutation; the caller must inspect its command.
-    const response = await wait(fetchDirectLoopback(target.url + suffix + query, {
+    let response = await wait(fetchDirectLoopback(target.url + suffix + query, {
       method: request.method,
       headers: { "X-KnowLoom-Managed-Token": target.token, ...(mutation ? { "content-type": "application/json" } : {}) },
       ...(body === undefined ? {} : { body }), signal: abort.signal, redirect: "error",
     }));
     checkpoint();
+    if (!response.ok && deleting && response.status === 409) {
+      void response.body?.cancel().catch(() => {});
+      // A failed/abandoned folder import can leave an open or sealed stage that blocks KnowLoom's delete_kb.
+      // Abort stale open/sealed stages (never an actively importing stage) and retry the delete once.
+      const stagesRes = await wait(fetchDirectLoopback(`${target.url}/kbs/${deletionKb}/uploads`, {
+        method: "GET", headers: { "X-KnowLoom-Managed-Token": target.token }, signal: abort.signal, redirect: "error",
+      })).catch(() => null);
+      checkpoint();
+      if (stagesRes?.ok && jsonContent(stagesRes)) {
+        const stagesBody = parseJson(await wait(read(stagesRes, MAX_JSON, 502, "managed_response_invalid")), 502, "managed_response_invalid") as { stages?: Array<{ stage_id?: unknown; state?: unknown }> } | null;
+        const stages = Array.isArray(stagesBody?.stages) ? stagesBody.stages : [];
+        const hasImporting = stages.some(s => s?.state === "importing");
+        const abortable = !hasImporting ? stages.filter(s => (s?.state === "open" || s?.state === "sealed") && typeof s.stage_id === "string" && UUID_PATTERN.test(s.stage_id)) : [];
+        if (abortable.length > 0) {
+          for (const stage of abortable) {
+            const aborted = await wait(fetchDirectLoopback(`${target.url}/uploads/${stage.stage_id}/abort`, {
+              method: "POST", headers: { "X-KnowLoom-Managed-Token": target.token, "content-type": "application/json" },
+              body: "{}", signal: abort.signal, redirect: "error",
+            })).catch(() => null);
+            void aborted?.body?.cancel().catch(() => {});
+          }
+          checkpoint();
+          response = await wait(fetchDirectLoopback(target.url + suffix + query, {
+            method: request.method,
+            headers: { "X-KnowLoom-Managed-Token": target.token, "content-type": "application/json" },
+            ...(body === undefined ? {} : { body }), signal: abort.signal, redirect: "error",
+          }));
+          checkpoint();
+        }
+      } else {
+        void stagesRes?.body?.cancel().catch(() => {});
+      }
+    }
     if (!response.ok) { void response.body?.cancel().catch(() => {}); return upstreamFailure(response.status); }
     const original = suffix.includes("/originals/");
     const bytes = await wait(read(response, original ? MAX_ORIGINAL : MAX_JSON, 502, "managed_response_too_large"));

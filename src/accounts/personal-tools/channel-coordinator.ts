@@ -900,7 +900,7 @@ export class ChannelTaskCoordinator {
   async #followUp(intake: IntakeView, authority: RunAuthority, text: string, images?: readonly RuntimeImageAttachment[]): Promise<boolean> {
     const userId = principalAccountId(authority);
     const t = text.trim();
-    const cancel = !images?.length && (t === "取消" || t === "取消任务");
+    const cancel = !images?.length && /^(?:取消|停止)(?:任务|下载)?$/u.test(t);
     const fresh = !images?.length && (t === "新会话" || t === "新对话");
     let live: { requestId: string; status: string } | null;
     try { live = await this.#liveTask(intake, authority); } catch { this.#reject(intake, "service_unavailable"); return true; }
@@ -1892,7 +1892,8 @@ export class ChannelTaskCoordinator {
     if (terminal && this.#groupCard(w)) {
       const sink = this.#p.streaming?.sink({ userId: w.userId, taskId: w.requestId }) ?? null;
       if (sink === null) throw new Error("stream_sink_missing");
-      if (!this.#p.streaming?.producerDrained(w.requestId)) return false;
+      const timedOut = outcome.reason === "personal_deadline_exceeded" || outcome.reason === "self_timed_out" || outcome.reason === "timeout";
+      if (!this.#p.streaming?.producerDrained(w.requestId) && status !== "cancelled" && !timedOut) return false;
       await sink.writeFinal(status === "completed" ? "completed" : status === "cancelled" ? "cancelled" : "failed", {
         taskStatus: status === "completed" ? "completed" : status === "cancelled" ? "cancelled" : "failed",
         text: status === "completed" || status === "failed" ? outcome.resultText : null,

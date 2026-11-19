@@ -61,7 +61,7 @@ export type PhaseState = "pending" | "active" | "done" | "failed" | "skipped";
 export type PhaseUnit = "docs" | "bytes" | "batches" | "files" | "steps";
 export interface Phase { key: string; label: string; state: PhaseState; done: number; total: number; unit: PhaseUnit; skipped?: number }
 export interface JobFile { fileId: string; relPath: string; size: number; received: number }
-export interface Report { included: number; omitted: Array<{ path: string; reason: string }>; skipped: Array<{ path: string; reason: string }> }
+export interface Report { included: number; includedFiles?: string[]; omitted: Array<{ path: string; reason: string }>; skipped: Array<{ path: string; reason: string }> }
 export interface JobView {
   jobId: string; name: string; sourceKind: "upload" | "dingtalk"; state: JobState; percent: number; phases: Phase[];
   kbId: string | null; kbRef: string | null; error: { code: string; phase: string } | null; report: Report | null;
@@ -87,14 +87,14 @@ export function parseJob(raw: unknown): JobView | null {
     phases.push({ key: p.key, label: p.label, state: p.state as PhaseState, done: num(p.done) ? p.done : 0, total: num(p.total) ? p.total : 0, unit: p.unit as PhaseUnit, ...(num(p.skipped) && p.skipped > 0 ? { skipped: p.skipped } : {}) });
   }
   const e = r.error as { code?: unknown; phase?: unknown } | null;
-  const rep = r.report as { included?: unknown; omitted?: unknown; skipped?: unknown } | null;
+  const rep = r.report as { included?: unknown; includedFiles?: unknown; omitted?: unknown; skipped?: unknown } | null;
   const files = Array.isArray(r.files) ? r.files.flatMap(i => { const f = i as Record<string, unknown> | null; return f && str(f.fileId) && str(f.relPath) && num(f.size) ? [{ fileId: f.fileId, relPath: f.relPath, size: f.size, received: num(f.received) ? f.received : 0 }] : []; }) : undefined;
   return {
     jobId: r.jobId, name: r.name, sourceKind: r.sourceKind === "dingtalk" ? "dingtalk" : "upload", state: r.state as JobState,
     percent: num(r.percent) ? Math.min(100, Math.round(r.percent)) : 0, phases,
     kbId: str(r.kbId) ? r.kbId : null, kbRef: str(r.kbRef) ? r.kbRef : null,
     error: e && str(e.code) ? { code: e.code, phase: str(e.phase) ? e.phase : "" } : null,
-    report: rep ? { included: num(rep.included) ? rep.included : 0, omitted: rows(rep.omitted), skipped: rows(rep.skipped) } : null,
+    report: rep ? { included: num(rep.included) ? rep.included : 0, ...(Array.isArray(rep.includedFiles) ? { includedFiles: strs(rep.includedFiles) } : {}), omitted: rows(rep.omitted), skipped: rows(rep.skipped) } : null,
     agentIds: strs(r.agentIds), boundAgentIds: strs(r.boundAgentIds), ...(files ? { files } : {}), stalled: r.stalled === true,
     ...(r.discoverable === true ? { discoverable: true } : {}),
     createdAt: num(r.createdAt) ? r.createdAt : 0, updatedAt: num(r.updatedAt) ? r.updatedAt : 0,
@@ -153,7 +153,7 @@ export const ERROR_TEXT: Record<string, string> = {
 };
 const PHASE_TEXT: Record<string, string> = { collect: "读取钉钉文档", upload: "上传", import: "导入", build: "建立索引", publish: "发布" };
 export const phaseOfError = (phase: string) => PHASE_TEXT[phase] ?? phase;
-export const errorText = (code: string) => ERROR_TEXT[code] ?? "出现未预期的错误。";
+export const errorText = (code: string) => ERROR_TEXT[code] ?? ("出现未预期的错误（" + code + "）。");
 export const STATE_TEXT: Record<JobState, string> = {
   awaiting_upload: "上传未完成", queued: "排队中", collecting: "创建中", uploading: "创建中", importing: "创建中", building: "创建中", publishing: "创建中",
   succeeded: "已完成", failed: "创建失败", cancelled: "已取消",

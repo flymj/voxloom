@@ -2,7 +2,7 @@ import type { FeatureContext } from "../types.ts";
 import { sessionsForAgentHash } from "../../core/routes.ts";
 import { button, el, note } from "../../ui/dom.ts";
 import { describeError } from "../../ui/index.ts";
-import { parseAgents, type Agent } from "./model.ts";
+import { commandId, parseAgents, type Agent } from "./model.ts";
 import {
   bindingPending, displayPercent, errorStatusOf, errorText, formatBytes, formatCount, isTerminal, parseJob, phaseName, phaseOfError, reasonText, serverPath, unboundAgents,
   type JobView, type Phase,
@@ -141,6 +141,43 @@ export function mountProgress(deps: ProgressDeps, initial: JobView): ProgressHan
     if (yes !== "cancel" || !live()) return;
     await act("/cancel");
   }
+  async function deleteFailedKb() {
+    if (working || !live() || job.kbId === null) return;
+    const kbId = job.kbId;
+    let yes = "cancel";
+    try { yes = await ctx.dialogs.ask("删除失败的知识库", "确定删除「" + job.name + "」？这会清理已创建的知识库和暂存文件。", [["cancel", "取消"], ["yes", "确认删除"]] as const, "cancel"); } catch { /* cancel */ }
+    if (yes !== "yes" || !live()) return;
+    working = true; uploadError = ""; stop(); render();
+    const check = guarded();
+    try {
+      const impact = (await ctx.request("/knowledge/manage/kbs/" + encodeURIComponent(kbId) + "/deletion-impact")) as { token?: unknown } | null; check();
+      if (typeof impact?.token !== "string" || !impact.token) throw new Error("deletion_impact_invalid");
+      await ctx.request("/knowledge/manage/kbs/" + encodeURIComponent(kbId) + "?impact=" + encodeURIComponent(impact.token), { method: "DELETE", body: { command_id: commandId() } }); check();
+      working = false;
+      deps.close();
+    } catch (error) {
+      try { check(); } catch { working = false; return; }
+      working = false; uploadError = "删除失败：" + describeError(error).message; render();
+    }
+  }
+  async function retryUploadFile(relPath: string) {
+    if (working || !live() || job.kbId === null) return;
+    const pick = [...deps.picked.values()].find(p => p.relPath === relPath);
+    if (!pick) { uploadError = "浏览器内存中已找不到「" + relPath + "」，请通过「追加文档」重新选择该文件上传。"; render(); return; }
+    working = true; uploadError = ""; stop(); render();
+    const check = guarded();
+    try {
+      const next = parseJob(await ctx.request(JOBS, {
+        method: "POST",
+        body: { name: job.name, targetKbId: job.kbId, source: { kind: "upload", files: [{ relPath: pick.relPath, size: pick.size }] } },
+      })); check();
+      working = false;
+      if (next) { shown = 0; adopt(next); } else render();
+    } catch (error) {
+      try { check(); } catch { working = false; return; }
+      working = false; uploadError = "重试失败：" + describeError(error).message; render();
+    }
+  }
   async function act(tail: "/cancel" | "/retry") {
     working = true; uploadError = ""; bindError = ""; stop(); render();
     const check = guarded();
@@ -185,15 +222,26 @@ export function mountProgress(deps: ProgressDeps, initial: JobView): ProgressHan
     const rep = job.report, failed = job.state === "failed";
     if (rep === null || (!failed && job.state !== "succeeded")) return null;
     const skipped = [...rep.omitted, ...rep.skipped];
+    const succeeded = rep.includedFiles ?? [];
     const box = el("section", failed ? "vk-report vk-report-failed" : "vk-report");
     box.append(el("p", "vk-report-line", failed ? "未收录 " + skipped.length + " 项" : "已收录 " + rep.included + " 篇，未收录 " + skipped.length + " 项"));
     const denied = skipped.filter(row => row.reason === "no_permission").length;
     if (denied > 0) box.append(note(denied + " 项因无权限被跳过：请在钉钉里把文档（或所在空间）授权给当前登录账号后重试。"));
-    if (skipped.length > 0) {
+    if (skipped.length > 0 || succeeded.length > 0) {
       const details = el("details", "vk-report-list");
-      if (failed) details.setAttribute("open", ""); // a failure shows its reasons without a second click
-      details.append(el("summary", "", failed ? "查看未收录的项与原因" : "查看未收录的项"));
-      const list = el("ul"); for (const row of skipped) list.append(el("li", "", row.path + (row.reason ? " · " + reasonText(row.reason) : ""))); details.append(list); box.append(details);
+      if (failed || skipped.length > 0) details.setAttribute("open", ""); // show per-file outcomes without a second click
+      details.append(el("summary", "", failed ? "查看逐文件结果与原因" : "查看逐文件结果（成功 " + rep.included + " / 未收录 " + skipped.length + "）"));
+      const list = el("ul");
+      for (const row of skipped) {
+        const li = el("li", "");
+        li.append(el("span", "", "失败 · " + row.path + (row.reason ? " · " + reasonText(row.reason) : "")));
+        if (job.state === "succeeded" && job.kbId !== null && job.sourceKind === "upload" && [...deps.picked.values()].some(p => p.relPath === row.path)) {
+          li.append(" ", button("单独重试", () => { void retryUploadFile(row.path); }, "button small"));
+        }
+        list.append(li);
+      }
+      for (const path of succeeded) list.append(el("li", "muted", "成功 · " + path));
+      details.append(list); box.append(details);
     }
     return box;
   }
@@ -229,7 +277,15 @@ export function mountProgress(deps: ProgressDeps, initial: JobView): ProgressHan
     if (!isTerminal(job) && job.state !== "awaiting_upload") body.append(note("可以关闭此窗口，任务在后台继续。"));
     if (bindingPending(job)) body.append(note("正在把知识库关联到所选 Agent；请先不要关闭页面。"));
     // footer
-    if (failed) footer.append(button("关闭", deps.close), button("重试", () => { void act("/retry"); }, "button primary"));
+    if (failed) {
+      footer.append(button("关闭", deps.close));
+      if (job.kbId !== null) {
+        const delBtn = button("删除失败的知识库", () => { void deleteFailedKb(); }, "button danger");
+        delBtn.disabled = working;
+        footer.append(delBtn);
+      }
+      footer.append(button("重试", () => { void act("/retry"); }, "button primary"));
+    }
     else if (job.state === "succeeded") {
       if (bindError) footer.append(button("重试关联", () => { bindError = ""; void bindAgents(); }));
       const first = job.boundAgentIds[0];

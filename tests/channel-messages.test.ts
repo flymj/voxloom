@@ -106,3 +106,12 @@ test("follow-up notices are fixed texts keyed by reason code", () => {
 test("the binding-expired notice names the 30 minutes", () => {
   expect(BINDING_EXPIRED_TEXT).toBe("这条请求已作废：30 分钟内没有完成所需的步骤。完成后请重新 @ 我。");
 });
+
+test("execution timeout reasons state timeout explicitly and offer next steps", () => {
+  for (const reason of ["personal_deadline_exceeded", "self_timed_out", "timeout"]) {
+    const text = failureText(reason, "abcd1234");
+    expect(text).toContain("执行超时");
+    expect(text).toContain(`（${reason}）`);
+    expect(text).toContain("任务 abcd1234，可在 Console「我的任务」查看执行轨迹。");
+  }
+});

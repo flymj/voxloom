@@ -120,13 +120,16 @@ export class ManagedClient {
   // ---- typed operations (shapes follow knowloom/server/managed_control.py) ----
   createKb(commandId: string, name: string, signal?: AbortSignal) { return this.call("POST", "/kbs", { command_id: commandId, name }, { signal }); }
   getKb(kbId: string, signal?: AbortSignal) { return this.call("GET", `/kbs/${kbId}`, undefined, { signal }); }
+  deleteKb(kbId: string, commandId: string, signal?: AbortSignal) { return this.call("DELETE", `/kbs/${kbId}`, { command_id: commandId }, { signal }); }
   listDocuments(kbId: string, signal?: AbortSignal) { return this.call("GET", `/kbs/${kbId}/documents`, undefined, { signal }); }
   getDocument(kbId: string, documentId: string, signal?: AbortSignal) { return this.call("GET", `/kbs/${kbId}/documents/${documentId}`, undefined, { signal }); }
   revokeDocument(kbId: string, documentId: string, commandId: string, expectedRevision: number, signal?: AbortSignal) {
     return this.call("POST", `/kbs/${kbId}/documents/${documentId}/revoke`, { command_id: commandId, expected_revision: expectedRevision }, { signal });
   }
   createStage(kbId: string, commandId: string, signal?: AbortSignal) { return this.call("POST", "/uploads", { kb_id: kbId, command_id: commandId }, { signal }); }
+  listStages(kbId: string, signal?: AbortSignal) { return this.call("GET", `/kbs/${kbId}/uploads`, undefined, { signal }); }
   getStage(stageId: string, signal?: AbortSignal) { return this.call("GET", `/uploads/${stageId}`, undefined, { signal }); }
+  abortStage(stageId: string, signal?: AbortSignal) { return this.call("POST", `/uploads/${stageId}/abort`, {}, { signal }); }
   beginUpload(stageId: string, commandId: string, filename: string, size: number, sha256: string, signal?: AbortSignal) {
     return this.call("POST", `/uploads/${stageId}/begin`, { command_id: commandId, filename, size_bytes: size, sha256 }, { signal });
   }

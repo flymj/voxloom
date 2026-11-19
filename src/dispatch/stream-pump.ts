@@ -1121,16 +1121,17 @@ export class StreamDeliveryPump {
     const progressText = !structuredProgress && !claim.terminal && allowsCommitted && !answerVisible && narrated && view.recent.length > 0 ? `进展\n${view.recent.map(line => `- ${clipProgressItem(line)}`).join("\n")}` : "";
     // The one current sentence, rewritten in place. Native rows already carry it as their last row.
     const activityText = !structuredProgress && narrated && !claim.terminal && allowsCommitted && !answerVisible && !degraded ? clipProgressItem(view.headline) : "";
+    const suspended = status === "waiting_input" || status === "waiting_approval" || status === "waiting_account";
     const payload = buildCardPayload({
       separateParagraphs: record.conversationKind === "group",
       committed: allowsCommitted ? [...(progressText ? [progressText] : []), ...committed] : [],
       candidate: allowsCandidate ? candidate : null,
       degraded,
       stageText: activityText,
-      statusText: groupReply && (!claim.terminal || page.events.some(e=>e.event.kind === "terminal" && e.event.code === "completed")) ? "" : claim.terminal ? `${this.#terminalText(record)}${record.conversationKind === "group" && !allowsCommitted && committed.length > 0 ? "\n结果仅向发起人提供，请查看私聊或控制台。" : ""}` : status === null ? "" : `${STATUS_TEXT[status]}${record.conversationKind === "group" && (status === "waiting_approval" || (status === "waiting_input" && !allowsQuestion)) ? "\n请发起人查看私聊或控制台处理。" : ""}`,
+      statusText: groupReply && (!claim.terminal || page.events.some(e=>e.event.kind === "terminal" && e.event.code === "completed")) ? "" : claim.terminal ? `${this.#terminalText(record)}${record.conversationKind === "group" && !allowsCommitted && committed.length > 0 ? "\n结果仅向发起人提供，请查看私聊或控制台。" : ""}` : status === null ? "" : `${STATUS_TEXT[status]}${record.conversationKind === "group" && (status === "waiting_approval" || status === "waiting_account" || (status === "waiting_input" && !allowsQuestion)) ? "\n请发起人查看私聊或控制台处理。" : ""}`,
       question: allowsQuestion ? question : null,
     });
-    const history = record.conversationKind === "group" && claim.terminal ? this.#historyLink(record) : "";
+    const history = record.conversationKind === "group" && (claim.terminal || (suspended && !allowsQuestion)) ? this.#historyLink(record) : "";
     const body = replyPathPolicy().sanitize(payload);
     let clean = body + history;
     // Display-only recap for a completed plain answer; never part of publicReply or any stored answer text.
@@ -1158,7 +1159,7 @@ export class StreamDeliveryPump {
       else if (event.kind === "terminal" || (event.kind === "status" && event.code !== "waiting_input")) activeToken = undefined;
     }
     if (questionInteraction?.token !== activeToken) questionInteraction = undefined;
-    const waitingForInput = allowsQuestion && !page.events.some(e => e.event.kind === "terminal");
+    const waitingForInput = (allowsQuestion || suspended) && !page.events.some(e => e.event.kind === "terminal");
     return { text: clean, hasReply, waitingForInput, ...(tailChunks.length > 0 ? { tail: tailChunks } : {}), ...(claim.terminal && groupReply && !degraded && page.events.some(e => e.event.kind === "terminal" && e.event.code === "completed") ? { publicReply: publicClean } : {}), ...(progress === undefined ? {} : { progress }), ...(waitingForInput && questionInteraction ? { questionInteraction } : {}) };
   }
 }
