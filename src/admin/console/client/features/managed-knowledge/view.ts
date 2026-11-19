@@ -364,6 +364,7 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext, options
     const latestJobFailed = !hasRunningBuild && jobs?.[0]?.state === "failed";
     const jobSkipped = createJobs.filter(j => j.kbId === selected && j.report).flatMap(j => [...(j.report?.omitted ?? []), ...(j.report?.skipped ?? [])]);
     const statusOf = (d: NonNullable<typeof docs>[number]) => {
+      if (d.revoked || !d.eligible) return statusBadge("neutral", d.revoked ? "已撤销" : "不可用");
       if (activeCand?.document_ids.includes(d.document_id)) return statusBadge("ok", "索引成功");
       const omission = latestCand?.omissions.find(o => o.document_id === d.document_id);
       if (omission) return statusBadge("error", "索引失败：" + omission.reason);
@@ -371,15 +372,16 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext, options
       if (latestJobFailed) return statusBadge("error", "索引失败");
       return statusBadge("neutral", hasRunningBuild ? "索引中（待处理）" : "待处理");
     };
-    const counts = { ok: 0, pending: 0, fail: 0 };
+    const counts = { ok: 0, pending: 0, fail: 0, unavailable: 0 };
     for (const d of docs) {
-      if (activeCand?.document_ids.includes(d.document_id) || (latestCand?.status === "ready" && latestCand.document_ids.includes(d.document_id))) counts.ok++;
+      if (d.revoked || !d.eligible) counts.unavailable++;
+      else if (activeCand?.document_ids.includes(d.document_id) || (latestCand?.status === "ready" && latestCand.document_ids.includes(d.document_id))) counts.ok++;
       else if (latestCand?.omissions.some(o => o.document_id === d.document_id) || latestJobFailed) counts.fail++;
       else counts.pending++;
     }
     counts.fail += jobSkipped.length;
     if (docs.length || jobSkipped.length) {
-      docsHost.append(note("共 " + (docs.length + jobSkipped.length) + " 项 · 成功 " + counts.ok + " · 待处理 " + counts.pending + " · 失败 " + counts.fail));
+      docsHost.append(note("共 " + (docs.length + jobSkipped.length) + " 项 · 成功 " + counts.ok + " · 待处理 " + counts.pending + " · 失败 " + counts.fail + (counts.unavailable ? " · 不可用 " + counts.unavailable : "")));
     } else {
       docsHost.append(note("当前列表没有文档。可以先点击上方「导入文件夹 / 钉钉文档」，或按 ID 检查历史撤销文档。"));
     }

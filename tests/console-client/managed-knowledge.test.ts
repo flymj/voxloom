@@ -78,8 +78,7 @@ async function setup(handler = fixture().handler, operator = false) {
   const input = h.input;
   h.input = (id: string, value: string, event?: string) => {
     if (id === "managed-create-name" && !h.document.getElementById(id)) {
-      try { base("手动新建空知识库（高级）").click(); }
-      catch { base("高级选项").click(); base("手动新建空知识库").click(); }
+      base("新建空知识库").click();
     }
     return input(id, value, event);
   };
@@ -153,7 +152,7 @@ test("late KB, job and account responses cannot restore private content", async 
 
 test("history is metadata-only after revocation; originals never masquerade as JSON downloads", async () => {
   const f = fixture(); f.setRevision(1); const h = await setup(f.handler); await h.page.refresh(); await choose(h); h.button("历史 notes.md").click(); await flush(); expect(h.page.node.textContent).toContain(version.sha256); expect(h.button("下载原件 notes.md").disabled).toBe(false);
-  await confirm(h, "撤销文档 notes.md"); expect(h.page.node.textContent).toContain("revoked"); h.button("历史 notes.md").click(); await flush(); expect(h.page.node.textContent).toContain("禁止读取正文"); expect(h.calls.some(c => c.path.includes("/originals/"))).toBe(false); h.dispose();
+  await confirm(h, "撤销文档 notes.md"); expect(h.page.node.textContent).toContain("已撤销"); expect(h.page.node.textContent).toContain("成功 0 · 待处理 0 · 失败 0 · 不可用 1"); h.button("历史 notes.md").click(); await flush(); expect(h.page.node.textContent).toContain("禁止读取正文"); expect(h.calls.some(c => c.path.includes("/originals/"))).toBe(false); h.dispose();
 });
 
 test("upload listing is capability-gated; absent capability supports explicit stage ID recovery", async () => {
@@ -356,7 +355,7 @@ test("missing capabilities and an unavailable refresh block subsequent stale mut
 
 test("capability omission never authorizes hidden reads or writes and unavailable refresh locks stale actions", async () => {
   const f = fixture(); let down = false;
-  const h = await setup(async (path, options) => { if (down) throw { status: 503 }; if (path === P + "/capabilities") return { schema_version: "knowloom.managed-capabilities.v1", features: ["kb.list", "kb.get"] }; return f.handler(path, options); }); await h.page.refresh(); await choose(h); const agentReads = h.calls.filter(c => c.path === "/agents").length; h.button("读取可关联 Agent").click(); await flush(); expect(h.calls.filter(c => c.path === "/agents").length).toBe(agentReads); down = true; await h.page.refresh(); h.button("高级选项").click(); h.button("手动新建空知识库").click(); await flush(); expect(h.document.body.querySelector(".vl-drawer")).toBeNull(); expect(h.page.node.textContent).toContain("不可用"); h.dispose();
+  const h = await setup(async (path, options) => { if (down) throw { status: 503 }; if (path === P + "/capabilities") return { schema_version: "knowloom.managed-capabilities.v1", features: ["kb.list", "kb.get"] }; return f.handler(path, options); }); await h.page.refresh(); await choose(h); const agentReads = h.calls.filter(c => c.path === "/agents").length; h.button("读取可关联 Agent").click(); await flush(); expect(h.calls.filter(c => c.path === "/agents").length).toBe(agentReads); down = true; await h.page.refresh(); h.button("新建空知识库").click(); await flush(); expect(h.document.body.querySelector(".vl-drawer")).toBeNull(); expect(h.page.node.textContent).toContain("不可用"); h.dispose();
 });
 
 test("operator library page names the concrete path to personal knowledge", async () => {
@@ -628,7 +627,7 @@ test("an initially partial catalog does not invent history, but marks unavailabl
 test("an empty library offers the DingTalk wizard", async () => {
   const h = await sourcesSetup({ sources: [], kbs: [] });
   const empty = h.page.node.querySelector(".vl-empty"); expect(empty).toBeTruthy(); expect(empty.querySelectorAll("p")).toHaveLength(1);
-  expect(empty.textContent).toContain("还没有知识库"); expect(empty.querySelectorAll("button").map((b: any) => b.textContent)).toEqual(["从钉钉文档新建知识库"]);
+  expect(empty.textContent).toContain("还没有知识库"); expect(empty.querySelectorAll("button").map((b: any) => b.textContent)).toEqual(["新建知识库"]);
   expect(h.page.node.textContent).toContain("本人 0 · 平台共享 2");
   empty.querySelector("button").click(); await flush(); expect(h.document.body.querySelector(".vl-drawer")).toBeTruthy(); h.dispose();
 });
@@ -636,7 +635,7 @@ test("an empty library offers the DingTalk wizard", async () => {
 test("an empty knowledge base can be deleted only after explicit confirmation", async () => {
   const h = await setup(); await h.page.refresh(); await choose(h);
   const text = pane(h).textContent;
-  expect(text).toContain("从钉钉文档新建知识库"); expect(text).toContain("知识库为空；删除后无法恢复");
+  expect(text).toContain("导入文件夹 / 钉钉文档"); expect(text).toContain("知识库为空；删除后无法恢复");
   h.button("删除知识库").click(); await flush();
   expect(writes(h).filter(c => c.options?.method === "DELETE")).toHaveLength(0);
   h.button("确认操作").click(); await flush();

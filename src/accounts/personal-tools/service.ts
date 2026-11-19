@@ -2862,6 +2862,9 @@ export class PersonalToolsService implements PersonalHttpService {
     const view = this.#view(userId, taskId, false);
     // Durable: true as soon as the first operation was released, whatever the task's fate afterwards.
     const usedPersonalData = guarded(() => this.#store.countReleasedOperations(userId, taskId)) > 0;
+    if (view.request.revokedAt !== null && this.#terminalReason(taskId) === "cancel_stop_unconfirmed") {
+      return { status: "cancelled", reason: "cancel_stop_unconfirmed", question: null, resultText: null, usedPersonalData, finishedFinal: null, child: null };
+    }
     let reason: string | null = null;
     let finishedFinal: "completed" | "failed" | "cancelled" | null = null;
     const modelFailures = new ModelFailureTracker();
@@ -6876,17 +6879,22 @@ export class PersonalToolsService implements PersonalHttpService {
     const initiator = tracked === undefined ? userId : this.#initiatorOf(tracked);
     if (tracked && tracked.final === null && this.#execution !== null) {
       if (tracked.runtimeRunId !== null || tracked.runRef !== null) {
-        await this.#cancelRun(tracked);
-        // A parked run has no awaiting #execute to end the task: finish it here.
-        if ((tracked.waitingForInput || tracked.authorityPark !== undefined) && tracked.final === null) {
-          await this.#finish(tracked, "cancelled", "owner_cancelled");
-        } else if (tracked.final === null) {
-          // If the underlying runtime or tool hangs after cancel, force-finalize so the card never stays stuck.
-          const grace = setTimeout(() => {
-            if (tracked.final === null && !tracked.retired) void this.#finish(tracked, "cancelled", "owner_cancelled");
-          }, 3000);
-          grace.unref?.();
-        }
+        const deadline = Promise.withResolvers<false>();
+        const timer = setTimeout(() => deadline.resolve(false), 3_000);
+        const cancellation = this.#cancelRun(tracked).then(async () => {
+          if ((tracked.waitingForInput || tracked.authorityPark !== undefined) && tracked.final === null) {
+            await this.#finish(tracked, "cancelled", "owner_cancelled");
+          }
+        });
+        const settled = cancellation.then(async () => { await tracked.executionWork; return true as const; });
+        const watch = Promise.race([settled, deadline.promise]).then(async confirmed => {
+          if (!confirmed && tracked.final === null && !tracked.retired) {
+            await this.taskEventSink(taskId, userId)?.writeFinal("cancelled", { taskStatus: "cancelled", text: null, reasonCode: "cancel_stop_unconfirmed" });
+          }
+        }).catch(error => this.#noteFailure(tracked, "task.cancel_unconfirmed", "无法确认任务已停止", error, "warn"))
+          .finally(() => clearTimeout(timer));
+        await Promise.race([cancellation, watch]);
+        timer.unref?.();
       } else {
         await this.#finish(tracked, "cancelled", "owner_cancelled");
       }

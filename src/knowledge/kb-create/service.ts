@@ -223,7 +223,7 @@ export class KbCreateService {
 
   retry(accountId: string, jobId: string): JobView {
     const { job, parts } = this.job(accountId, jobId);
-    if (job.state !== "failed") throw new ApiError(409, "invalid_state");
+    if (job.state !== "failed" || job.ctx.discardRequested === true) throw new ApiError(409, "invalid_state");
     this.guardActive(parts.store, accountId, jobId);
     if (job.sourceKind === "dingtalk" && job.errorCode === "nothing_to_import" && job.ctx.plan === undefined && parts.store.files(jobId).length === 0) {
       delete job.ctx.collected;
@@ -242,6 +242,20 @@ export class KbCreateService {
     const { job, parts } = this.job(accountId, jobId);
     if (job.state === "succeeded" || job.state === "failed" || job.state === "cancelled") throw new ApiError(409, "invalid_state");
     await parts.worker.cancel(job);
+    return this.view(parts.store.job(accountId, jobId)!, parts.store);
+  }
+
+  async discard(accountId: string, jobId: string): Promise<JobView> {
+    const { job, parts } = this.job(accountId, jobId);
+    if ((job.state !== "failed" && job.state !== "cancelled") || job.ctx.targetKbId !== undefined || job.kbId === null) throw new ApiError(409, "invalid_state");
+    if (!job.ctx.discardRequested) parts.store.update(jobId, { ctx: { ...job.ctx, discardRequested: true } }, this.now(), true);
+    try { await parts.orchestrator.discardStages(job); }
+    catch (error) {
+      if (error instanceof JobFailure) throw new ApiError(409, error.code);
+      throw new ApiError(502, "knowloom_unavailable");
+    }
+    parts.store.update(jobId, { state: "cancelled", stalled: false }, this.now(), true);
+    removeTree(jobSpoolDir(this.options.dataRoot, accountId, jobId));
     return this.view(parts.store.job(accountId, jobId)!, parts.store);
   }
 

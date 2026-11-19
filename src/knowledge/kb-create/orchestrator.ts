@@ -68,6 +68,24 @@ function omissionReason(reason: unknown): string {
 export class Orchestrator {
   constructor(private readonly deps: OrchestratorDeps) {}
 
+  async discardStages(job: JobRecord): Promise<void> {
+    const client = this.deps.client(job.accountId);
+    const signal = AbortSignal.timeout(15_000);
+    for (const batch of job.ctx.batches) {
+      if (batch.stageId === undefined || batch.imported === true) continue;
+      let stage;
+      try { stage = await client.getStage(batch.stageId, signal); }
+      catch (error) {
+        if (error instanceof ManagedError && error.code === "knowloom_not_found") continue;
+        throw error;
+      }
+      if (stage.kb_id !== job.kbId || stage.stage_id !== batch.stageId) throw new JobFailure("knowloom_response_invalid", "import");
+      if (stage.state === "aborted" || stage.state === "imported" || stage.state === "failed") continue;
+      if (stage.state !== "open" && stage.state !== "sealed") throw new JobFailure("knowloom_conflict", "import");
+      await client.abortStage(batch.stageId, signal);
+    }
+  }
+
   /** Drives one job to a terminal state (or until `signal` aborts). Safe to call again after a crash: every step is re-entrant. */
   async run(jobId: string, signal: AbortSignal): Promise<void> {
     const job = this.deps.store.jobById(jobId);

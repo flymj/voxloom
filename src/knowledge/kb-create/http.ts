@@ -7,7 +7,7 @@ export const DINGTALK_PREVIEW_PATH = "/api/admin/v1/knowledge/dingtalk/preview";
 const UUID = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}";
 const MAX_JSON = 4 * 1024 * 1024; // 5000 paths of up to 1 KiB would not fit the Console's usual 128 KiB cap
 const UUID_PATTERN = new RegExp(`^${UUID}$`, "u");
-const ROUTE = new RegExp(`^${KB_CREATE_PREFIX}(?:/(${UUID})(?:/(start|retry|cancel|bindings)|/files/(${UUID}))?)?$`, "u");
+const ROUTE = new RegExp(`^${KB_CREATE_PREFIX}(?:/(${UUID})(?:/(start|retry|cancel|discard|bindings)|/files/(${UUID}))?)?$`, "u");
 
 export function isKbCreatePath(path: string): boolean {
   return path === KB_CREATE_PREFIX || path.startsWith(`${KB_CREATE_PREFIX}/`) || path === DINGTALK_PREVIEW_PATH;
@@ -95,6 +95,7 @@ export async function handleKbCreateRequest(request: Request, options: { auth: A
     if (action === "start") return accountJson(200, service.startJob(owner, jobId));
     if (action === "retry") return accountJson(200, service.retry(owner, jobId));
     if (action === "cancel") return accountJson(200, await service.cancel(owner, jobId));
+    if (action === "discard") return accountJson(200, await service.discard(owner, jobId));
     return accountJson(200, service.bind(owner, jobId, body));
   } catch (error) {
     if (error instanceof ApiError) {

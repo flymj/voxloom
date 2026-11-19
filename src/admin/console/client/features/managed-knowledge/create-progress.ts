@@ -142,14 +142,17 @@ export function mountProgress(deps: ProgressDeps, initial: JobView): ProgressHan
     await act("/cancel");
   }
   async function deleteFailedKb() {
-    if (working || !live() || job.kbId === null) return;
+    if (working || !live() || job.kbId === null || !job.createdKb) return;
     const kbId = job.kbId;
     let yes = "cancel";
     try { yes = await ctx.dialogs.ask("删除失败的知识库", "确定删除「" + job.name + "」？这会清理已创建的知识库和暂存文件。", [["cancel", "取消"], ["yes", "确认删除"]] as const, "cancel"); } catch { /* cancel */ }
-    if (yes !== "yes" || !live()) return;
+    if (yes !== "yes" || !live() || working) return;
+    job = { ...job, discardRequested: true };
     working = true; uploadError = ""; stop(); render();
     const check = guarded();
     try {
+      const discarded = parseJob(await ctx.request(JOBS + "/" + encodeURIComponent(job.jobId) + "/discard", { method: "POST", body: {} })); check();
+      if (discarded) job = discarded;
       const impact = (await ctx.request("/knowledge/manage/kbs/" + encodeURIComponent(kbId) + "/deletion-impact")) as { token?: unknown } | null; check();
       if (typeof impact?.token !== "string" || !impact.token) throw new Error("deletion_impact_invalid");
       await ctx.request("/knowledge/manage/kbs/" + encodeURIComponent(kbId) + "?impact=" + encodeURIComponent(impact.token), { method: "DELETE", body: { command_id: commandId() } }); check();
@@ -277,22 +280,21 @@ export function mountProgress(deps: ProgressDeps, initial: JobView): ProgressHan
     if (!isTerminal(job) && job.state !== "awaiting_upload") body.append(note("可以关闭此窗口，任务在后台继续。"));
     if (bindingPending(job)) body.append(note("正在把知识库关联到所选 Agent；请先不要关闭页面。"));
     // footer
-    if (failed) {
+    if (failed || job.state === "cancelled") {
       footer.append(button("关闭", deps.close));
-      if (job.kbId !== null) {
+      if (job.kbId !== null && job.createdKb) {
         const delBtn = button("删除失败的知识库", () => { void deleteFailedKb(); }, "button danger");
         delBtn.disabled = working;
         footer.append(delBtn);
       }
-      footer.append(button("重试", () => { void act("/retry"); }, "button primary"));
+      if (failed && !job.discardRequested) footer.append(button("重试", () => { void act("/retry"); }, "button primary"));
     }
     else if (job.state === "succeeded") {
       if (bindError) footer.append(button("重试关联", () => { bindError = ""; void bindAgents(); }));
       const first = job.boundAgentIds[0];
       if (first && unboundAgents(job).length === 0) footer.append(button("去对话试问", () => { deps.close(); ctx.navigate(sessionsForAgentHash(first)); }));
       footer.append(button("完成", deps.close, "button primary"));
-    } else if (job.state === "cancelled") footer.append(button("关闭", deps.close, "button primary"));
-    else {
+    } else {
       const resuming = job.state === "awaiting_upload" && !uploading && missingFiles(job, deps.picked).length > 0; // renderUploadState owns those buttons
       if (!resuming) { const stopBtn = button("取消", () => { void cancel(); }, "button danger"); stopBtn.disabled = working || binding; footer.append(stopBtn); }
       if (!uploading && !working) footer.append(button("关闭", deps.close, resuming ? "button" : "button primary"));

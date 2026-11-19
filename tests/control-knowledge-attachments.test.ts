@@ -19,7 +19,7 @@ const MiB = 1024 * 1024;
 
 function view(patch: Partial<JobView> = {}): JobView {
   return {
-    jobId: ID, name: "库", sourceKind: "upload", state: "awaiting_upload", percent: 0, phases: [], kbId: null, kbRef: null, error: null, report: null,
+    jobId: ID, name: "库", sourceKind: "upload", state: "awaiting_upload", percent: 0, phases: [], kbId: null, kbRef: null, createdKb: false, error: null, report: null,
     agentIds: [], boundAgentIds: [], createdAt: 1, updatedAt: 2, ...patch,
   };
 }

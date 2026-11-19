@@ -64,6 +64,7 @@ export interface JobCtx {
   collectSkipped?: number;
   /** Append mode: the knowledge base already exists, so `createKb` is never called. */
   targetKbId?: string;
+  discardRequested?: true;
   /** Old documents captured before import and revoked only after a replacement receipt. */
   supersedes?: SupersedePlan[];
   supersedesPlanned?: boolean;
