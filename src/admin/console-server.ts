@@ -183,6 +183,7 @@ import {
   withChannelProvision,
   withDefaultModel,
   withProviderProvision,
+  withoutProviderProvision,
   addSharedProviderRoot,
   withoutChannelProvision,
 } from "../config/provisions.ts";
@@ -2506,6 +2507,22 @@ async function handleRequest(
     if (request.method === "GET" && url.pathname === "/api/admin/v1/session") {
       return jsonResponse(200, { operator: true, user: null, features: enabledFeatures() });
     }
+    if (request.method === "POST" && url.pathname === "/api/admin/v1/personal-login-link") {
+      if (!loopback || accounts.worker || accounts.loginLinks === undefined) {
+        return jsonResponse(404, { code: "not_found", message: "Personal login link is unavailable here." });
+      }
+      const owners = registry.accounts().listUsers().filter(user => user.enabled && !registry.accounts().isLinkedHistoryAccount(user.userId));
+      if (owners.length !== 1) {
+        return jsonResponse(409, { code: "multiple_accounts", message: "Personal login link requires a single local owner account." });
+      }
+      const owner = owners[0]!;
+      const issued = registry.accounts().issueLoginLink({
+        userId: owner.userId,
+        purpose: "login",
+        identity: { clientId: "local-console", corpId: "local", subjectId: `${owner.userId}:${crypto.randomUUID()}` },
+      });
+      return jsonResponse(200, { url: `${origin}/login/link/${issued.token}`, expiresAt: issued.expiresAt });
+    }
     if (accounts.worker && /^\/api\/admin\/v1\/(users|groups)(?:\/|$)/u.test(url.pathname)) {
       return jsonResponse(403, { code: "operator_required", message: "Platform administration is unavailable in account workers." });
     }
@@ -3213,6 +3230,62 @@ async function routeRequest(
     });
     if (!("payload" in result)) return jsonResponse(result.status, result.failure);
     return jsonResponse(200, { ...presentProvisions(result.payload), modelSync: readPlatformModelSyncStatus(provisionsRoot) });
+  }
+  const provisionProviderTarget = path.match(/^\/api\/admin\/v1\/provisions\/providers\/([^/]+)$/u);
+  if (provisionProviderTarget !== null && request.method === "DELETE") {
+    const providerId = decodeURIComponent(provisionProviderTarget[1]!);
+    const result = await mutateProvisionsRoot(provisionsRoot, (current) => {
+      if (!current.providers.some((provider) => provider.providerId === providerId)) {
+        return { status: 404 as const, failure: { code: "provider_not_found", message: `Provider provision ${providerId} not found.` } };
+      }
+      return { status: 200 as const, payload: withoutProviderProvision(current, providerId) };
+    });
+    if (!("payload" in result)) return jsonResponse(result.status, result.failure);
+    return jsonResponse(200, { ...presentProvisions(result.payload), modelSync: readPlatformModelSyncStatus(provisionsRoot) });
+  }
+  const provisionDiscover = path.match(/^\/api\/admin\/v1\/provisions\/providers\/([^/]+)\/discover$/u);
+  if (provisionDiscover !== null && request.method === "POST") {
+    const providerId = decodeURIComponent(provisionDiscover[1]!);
+    const provider = readProvisionsRoot(provisionsRoot).providers.find((item) => item.providerId === providerId);
+    if (provider === undefined) {
+      return jsonResponse(404, { code: "provider_not_found", message: `Provider provision ${providerId} not found.` });
+    }
+    const trimmed = provider.baseUrl.trim().replace(/\/+$/u, "");
+    const candidates = trimmed.endsWith("/v1") ? [`${trimmed}/models`] : [`${trimmed}/models`, `${trimmed}/v1/models`];
+    const headers: Record<string, string> = provider.apiKey === ""
+      ? {}
+      : { authorization: `Bearer ${provider.apiKey}`, ...(provider.apiFormat === "anthropic" ? { "x-api-key": provider.apiKey, "anthropic-version": "2023-06-01" } : {}) };
+    let lastStatus: number | null = null;
+    for (const endpoint of candidates) {
+      try {
+        const res = await fetch(endpoint, { headers, redirect: "error", signal: AbortSignal.timeout(5000) });
+        if (res.status === 401 || res.status === 403) {
+          await res.body?.cancel();
+          return jsonResponse(200, { status: "auth_required", message: provider.apiKey === "" ? "This provider requires an API key to list models." : "The endpoint rejected the configured API key (HTTP 401/403)." });
+        }
+        if (!res.ok) {
+          lastStatus = res.status;
+          await res.body?.cancel();
+          continue;
+        }
+        const text = await res.text();
+        if (text.length > 512 * 1024) return jsonResponse(200, { status: "unreachable", message: "Model list response exceeded size limit." });
+        const body = JSON.parse(text) as { data?: unknown; models?: unknown } | null;
+        const rows = Array.isArray(body?.data) ? body.data : Array.isArray(body?.models) ? body.models : [];
+        const ids = new Set<string>();
+        for (const item of rows) {
+          const id = (item as { id?: unknown; model?: unknown } | null)?.id ?? (item as { model?: unknown } | null)?.model;
+          if (typeof id === "string" && id.length > 0 && id.length <= 200 && id.trim() === id && !/[\u0000-\u001f\u007f]/u.test(id)) ids.add(id);
+          if (ids.size === 128) break;
+        }
+        const models = [...ids].sort((a, b) => a.localeCompare(b));
+        if (models.length === 0) return jsonResponse(200, { status: "unreachable", message: "Endpoint responded, but returned no model IDs." });
+        return jsonResponse(200, { status: "listed", models });
+      } catch (error) {
+        return jsonResponse(200, { status: "unreachable", message: `Could not reach ${endpoint}: ${error instanceof Error ? error.message : String(error)}` });
+      }
+    }
+    return jsonResponse(200, { status: "unreachable", message: lastStatus === null ? "Could not list models from this endpoint." : `Endpoint returned HTTP ${lastStatus}.` });
   }
   if (request.method === "POST" && path === "/api/admin/v1/provisions/default-model") {
     const body = z.object({

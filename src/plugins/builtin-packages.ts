@@ -1,5 +1,7 @@
-import { lstatSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { accessSync, constants, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { delimiter, join } from 'node:path';
 import assets from './builtin-assets.json';
 import { stageEmbeddedPluginPackageSync } from './package-store.ts';
 import { PluginRegistry } from './registry.ts';
@@ -22,6 +24,31 @@ export function cliVersionPin(pkg: StoredPluginPackage): string[] {
     const slot = pkg.definition.dependencies.find(dependency => dependency.source === 'deployment' && dependency.id === 'cli');
     return slot?.source === 'deployment' ? slot.versions ?? [] : [];
 }
+const CLI_NAMES: Readonly<Record<string, string>> = { a1: 'a1', github: 'gh', dws: 'dws', gerrit: 'gerrit', gitlab: 'glab' };
+
+function discoverCliBinary(pluginId: string, env: Readonly<Record<string, string | undefined>>): DwsBinaryResult | null {
+    const name = CLI_NAMES[pluginId];
+    if (!name) return null;
+    const dirs = [
+        ...(env.PATH ?? '').split(delimiter).filter(Boolean),
+        join(homedir(), '.local', 'bin'),
+        '/opt/homebrew/bin',
+        '/usr/local/bin',
+    ];
+    for (const dir of dirs) {
+        const candidate = join(dir, name);
+        try {
+            const real = realpathSync(candidate);
+            accessSync(real, constants.X_OK);
+            const sha256 = createHash('sha256').update(readFileSync(real)).digest('hex');
+            return verifyFixedFile({ path: real, sha256, executable: true, canonical: true });
+        } catch {
+            continue;
+        }
+    }
+    return null;
+}
+
 /** All package bytes are materialized before the one shared transaction and before lifecycle construction.
  * Pins are copied only on first introduction. Later environment drift is reported, never selected. */
 export function bootstrapBuiltinPlugins(store: PersonalControlStore, env: Readonly<Record<string, string | undefined>> = process.env, verified: Readonly<Record<string, DwsBinaryResult>> = {}): BuiltinBootstrapResult[] {
@@ -34,7 +61,12 @@ export function bootstrapBuiltinPlugins(store: PersonalControlStore, env: Readon
     for (const pkg of packages) {
         const prefix = ({ a1: 'A1', github: 'GH', dws: 'DWS', gerrit: 'GERRIT', gitlab: 'GITLAB' } as Record<string, string>)[pkg.ref.pluginId]!;
         const previous = verified[pkg.ref.pluginId];
-        const result = previous?.ok ? verifyFixedFile({ path: previous.path, sha256: previous.sha256, executable: true, canonical: true }) : verifyFixedFile({ path: env[`VOXLOOM_${prefix}_BINARY`], sha256: env[`VOXLOOM_${prefix}_SHA256`], executable: true, canonical: true });
+        const explicitPath = env[`VOXLOOM_${prefix}_BINARY`];
+        const result = previous?.ok
+            ? verifyFixedFile({ path: previous.path, sha256: previous.sha256, executable: true, canonical: true })
+            : explicitPath !== undefined
+                ? verifyFixedFile({ path: explicitPath, sha256: env[`VOXLOOM_${prefix}_SHA256`], executable: true, canonical: true })
+                : (discoverCliBinary(pkg.ref.pluginId, env) ?? { ok: false as const, reason: 'missing' as const });
         if (!result.ok) {
             mappings.set(pkg.ref.pluginId, { reason: `${pkg.ref.pluginId}_binary_${result.reason}`, cliProbe: null });
             continue;
@@ -99,7 +131,21 @@ export function bootstrapBuiltinPlugins(store: PersonalControlStore, env: Readon
         }
         let reason = mapping.reason;
         if (mapping.bindings && store.plugins().bootstrapState(pkg.ref.pluginId)) {
-            const desired = createDependencyBinding(pkg, mapping.bindings).ref, selected = store.plugins().versions().some(v => v.pkg.ref.pluginId === pkg.ref.pluginId && v.pkg.ref.version === pkg.ref.version) ? store.plugins().selectedDependencyBinding(pkg.ref).dependencyBindingRef : null;
+            let hasVersion = store.plugins().versions().some(v => v.pkg.ref.pluginId === pkg.ref.pluginId && v.pkg.ref.version === pkg.ref.version && v.pkg.ref.digest === pkg.ref.digest);
+            if (!hasVersion) {
+                store.plugins().save(pkg);
+                hasVersion = true;
+            }
+            const bindingInfo = store.plugins().selectedDependencyBinding(pkg.ref);
+            const active = store.plugins().active(pkg.ref.pluginId);
+            if (bindingInfo.dependencyBindingRef === null) {
+                registry.bind(pkg.ref, mapping.bindings, bindingInfo.revision);
+            }
+            if (active && ((active.digest !== pkg.ref.digest && active.documents_admitted) || (!active.enabled && active.documents_admitted))) {
+                store.plugins().setActive(pkg.ref, active.revision + 1, true, true);
+            }
+            const desired = createDependencyBinding(pkg, mapping.bindings).ref;
+            const selected = hasVersion ? store.plugins().selectedDependencyBinding(pkg.ref).dependencyBindingRef : null;
             if (selected !== desired)
                 reason = 'plugin_binding_selection_required';
         }
