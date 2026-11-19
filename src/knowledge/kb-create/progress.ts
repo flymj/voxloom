@@ -16,7 +16,7 @@ export interface PhaseView { key: PhaseKey; label: string; state: "pending" | "a
 export interface JobView {
   jobId: string; name: string; sourceKind: "upload" | "dingtalk"; state: JobState; percent: number; phases: PhaseView[];
   kbId: string | null; kbRef: string | null; error: { code: string; phase: string } | null;
-  report: { included: number; omitted: Omission[]; skipped: Omission[] } | null;
+  report: { included: number; includedFiles?: string[]; omitted: Omission[]; skipped: Omission[] } | null;
   agentIds: string[]; boundAgentIds: string[];
   discoverable?: boolean;
   files?: Array<{ fileId: string; relPath: string; size: number; received: number }>;
@@ -88,13 +88,14 @@ export function toJobView(job: JobRecord, files?: FileRecord[]): JobView {
       for (const path of new Set(job.ctx.batches.flatMap(batch => batch.includedPaths ?? []))) omitted.push({ path, reason: "build_failed" });
     }
   }
+  const includedFiles = [...new Set(job.ctx.batches.flatMap(batch => batch.includedPaths ?? []))];
   const view: JobView = {
     jobId: job.jobId, name: job.name, sourceKind: job.sourceKind, state: job.state,
     percent: finished ? PERCENT_CAP : Math.min(PERCENT_CAP, job.percent),
     phases: phasesOf(job), kbId: job.kbId, kbRef: job.kbId,
     error: job.state === "failed" && job.errorCode !== null ? { code: job.errorCode, phase: job.errorPhase ?? "" } : null,
     // A failed job reports too: without the skipped/omitted list the failure has no visible cause.
-    report: finished || job.state === "failed" ? { included: job.ctx.included, omitted, skipped: job.ctx.skipped } : null,
+    report: finished || job.state === "failed" ? { included: job.ctx.included, ...(includedFiles.length > 0 ? { includedFiles } : {}), omitted, skipped: job.ctx.skipped } : null,
     agentIds: job.agentIds, boundAgentIds: job.boundAgentIds, createdAt: job.createdAt, updatedAt: job.updatedAt,
     ...(job.ctx.discoverable === true ? { discoverable: true } : {}),
   };

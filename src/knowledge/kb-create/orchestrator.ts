@@ -87,8 +87,14 @@ export class Orchestrator {
     const current = store.jobById(job.jobId);
     if (current === null || current.state === "succeeded" || current.state === "failed" || current.state === "cancelled") return;
     const ctx = current.ctx;
+    const client = this.deps.client(current.accountId);
+    for (const batch of ctx.batches) {
+      if (batch.stageId !== undefined && batch.imported !== true) {
+        try { await client.abortStage(batch.stageId); } catch { /* the stage may already be aborted or imported */ }
+      }
+    }
     if (ctx.buildSubmitted && ctx.buildJobId !== undefined) {
-      try { await this.deps.client(current.accountId).cancelJob(ctx.buildJobId); } catch { /* the job may already be over */ }
+      try { await client.cancelJob(ctx.buildJobId); } catch { /* the job may already be over */ }
     }
     store.update(current.jobId, { state: "cancelled", stalled: false }, (this.deps.now ?? Date.now)(), true);
     removeTree(jobSpoolDir(this.deps.dataRoot, current.accountId, current.jobId));

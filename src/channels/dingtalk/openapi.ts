@@ -661,7 +661,11 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
         cardParamMap: {
           ...(input.final || input.settledContent === undefined || input.error || input.terminalStatus === "failed" ? { [input.contentKey]: finalContent } : {}),
           generationMeta: input.waitingForInput || input.error || input.terminalStatus === "failed" ? "" : input.generationMeta ?? "",
-          title: input.waitingForInput ? "等你回复" : !input.final ? "思考中" : input.error || input.terminalStatus === "failed" ? "任务未完成" : finalContent.startsWith("任务已取消") ? "任务已取消"
+          title: input.waitingForInput
+            ? (finalContent.includes("等你确认") ? "等你确认" : finalContent.includes("等连接账号") ? "等连接账号" : "等你回复")
+            : !input.final ? "思考中"
+            : input.error || input.terminalStatus === "failed" ? (finalContent.includes("执行超时") ? "任务超时" : "任务未完成")
+            : finalContent.startsWith("任务已取消") ? "任务已取消"
             : finalContent.startsWith("任务未开始") ? "任务未开始"
             : finalContent.startsWith("本轮运行已结束") ? "本轮运行已结束"
             : finalContent.startsWith("任务已完成") ? "任务已完成" : "任务已结束",

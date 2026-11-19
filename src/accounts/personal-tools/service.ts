@@ -4066,9 +4066,7 @@ export class PersonalToolsService implements PersonalHttpService {
       if(tracked.final!==null || tracked.retired || this.#revoked(tracked))return null;
       Object.assign(wire, reconcileInstructionBlocks(wire));
       const skillPackages = this.#executorSkillPackages(input, request.agent.ownerAccountId);
-      tracked.executionAttempted=true;
-      tracked.ownerLink=link;
-      const dispatch = link.dispatchRun(this.#restrictDispatch(delegation, {
+      const dispatchInput: Parameters<PersonalExecutorLink["dispatchRun"]>[0] = this.#restrictDispatch(delegation, {
         // The run's original correlation id (and instruction revision) and exactly the run reference of the round that parked.
         ...(!continuing ? {} : { continuation: { baseCorrelationId: tracked.correlationId, runRef: tracked.parkRunRef!,
           ...(typeof tracked.input?.instructionRevision === "number" ? { instructionRevision: tracked.input.instructionRevision } : {}),
@@ -4303,7 +4301,12 @@ export class PersonalToolsService implements PersonalHttpService {
           apiFormat: tracked.backupPrivateRoute.apiFormat,
           entry: tracked.backupPrivateRoute.entry,
         } }),
-      }));
+      });
+      // Local preparation (including workspace storage) can fail. Until the
+      // executor is called, the owner can still close the unused reserved slot.
+      tracked.executionAttempted=true;
+      tracked.ownerLink=link;
+      const dispatch = link.dispatchRun(dispatchInput);
       delete tracked.authorityNext; // the dispatch carries its own copy
       tracked.dispatching = dispatch.then(() => undefined, () => undefined);
       let started: Awaited<typeof dispatch>;
@@ -6012,7 +6015,6 @@ export class PersonalToolsService implements PersonalHttpService {
     const request = guarded(() => this.#store.authoritativeRequest(userId, taskId));
     const followup = conversationFollowupSchema.parse(raw);
     const tracked = this.#tracked.get(taskId);
-    if (!recover && (request.revokedAt !== null || !this.#isUserEnabled(userId))) fail("CONFLICT");
     let bindings = this.#followupCallbacks.get(taskId);
     if (!bindings) { bindings = new Map(); this.#followupCallbacks.set(taskId, bindings); }
     const digest = createHash("sha256").update(JSON.stringify(followup)).digest("hex");
@@ -6021,6 +6023,13 @@ export class PersonalToolsService implements PersonalHttpService {
     const callback = onRouted ?? previous?.routed;
     const binding = { digest, dispatched: previous?.dispatched ?? false, ...(callback ? { routed: callback } : {}) };
     bindings.set(followup.id, binding);
+    if (!recover && (request.revokedAt !== null || !this.#isUserEnabled(userId))) {
+      // The coordinator persists "sent" before this call. Refusing before dispatch
+      // must explicitly release that source; throwing leaves it waiting forever.
+      // An earlier dispatch can have taken effect and still requires its receipt.
+      if (binding.dispatched) return this.#channelFollowup(userId, taskId, followup, false, true, onRouted);
+      return { status: "unconsumed", followupId: followup.id };
+    }
     const unsupported = (): FollowupReceipt => ({ status: "unsupported", followupId: followup.id });
     let receipt: FollowupReceipt;
     if (recover) {
@@ -6865,10 +6874,22 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#waiters?.rejectAll(taskId, ownerRevoked);
     const tracked = this.#tracked.get(taskId);
     const initiator = tracked === undefined ? userId : this.#initiatorOf(tracked);
-    if (tracked && tracked.final === null && (tracked.runtimeRunId !== null || tracked.runRef !== null) && this.#execution !== null) {
-      await this.#cancelRun(tracked);
-      // A parked run has no awaiting #execute to end the task: finish it here.
-      if ((tracked.waitingForInput || tracked.authorityPark !== undefined) && tracked.final === null) await this.#finish(tracked, "cancelled", "owner_cancelled");
+    if (tracked && tracked.final === null && this.#execution !== null) {
+      if (tracked.runtimeRunId !== null || tracked.runRef !== null) {
+        await this.#cancelRun(tracked);
+        // A parked run has no awaiting #execute to end the task: finish it here.
+        if ((tracked.waitingForInput || tracked.authorityPark !== undefined) && tracked.final === null) {
+          await this.#finish(tracked, "cancelled", "owner_cancelled");
+        } else if (tracked.final === null) {
+          // If the underlying runtime or tool hangs after cancel, force-finalize so the card never stays stuck.
+          const grace = setTimeout(() => {
+            if (tracked.final === null && !tracked.retired) void this.#finish(tracked, "cancelled", "owner_cancelled");
+          }, 3000);
+          grace.unref?.();
+        }
+      } else {
+        await this.#finish(tracked, "cancelled", "owner_cancelled");
+      }
     }
     else if (tracked === undefined && this.#execution !== null) {
       // A task parked by an earlier process: no tracker here, only the record. Its Runtime run is cancelled by id and the task ends cancelled.

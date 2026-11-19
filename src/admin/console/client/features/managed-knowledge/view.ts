@@ -30,14 +30,13 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext, options
   const kbHost = el("section", "panel config-section"), uploadHost = el("section", "panel config-section"), stageListHost = el("div"), stageHost = el("div"), docsHost = el("section", "panel config-section"), historyHost = el("div"), jobsHost = el("section", "panel config-section"), jobHost = el("div"), reviewHost = el("section", "panel config-section"), bindHost = el("section", "panel config-section");
   // --- 知识库 page (spec §6.9): pageShell + list/detail; the managed build flow is a stepper inside the detail pane. ---
   const emptyBox = el("div"), placeholder = el("div", "vk-placeholder"), managedPane = el("div", "vk-pane"), otherPane = el("div", "vk-pane"), headHost = el("div"), stepsBody = el("div", "vk-steps-body");
-  const manualCreate = button("手动新建空知识库", () => { void openCreate(); }, "button small");
-  manualCreate.hidden = true;
+  const manualCreate = button("新建空知识库", () => { void openCreate(); }, "button small");
   const advancedBar = el("div", "vk-advanced-bar"), advancedToggle = button("高级选项", () => { advanced = !advanced; paintAdvanced(); }, "button small");
   advancedToggle.setAttribute("aria-expanded", "false");
   advancedBar.append(advancedToggle, manualCreate);
   let advanced = false;
-  function paintAdvanced() { managedPane.className = "vk-pane" + (advanced ? "" : " vk-simple"); manualCreate.hidden = !advanced; advancedToggle.setAttribute("aria-expanded", String(advanced)); }
-  placeholder.append(note("选择左侧的知识库查看详情。"), note("要从钉钉文档开始，请新建知识库并在第一步粘贴钉钉文档、文件夹或知识库链接。"), button("从钉钉文档新建知识库", () => { void openWizard(); }, "button primary"), button("手动新建空知识库（高级）", () => { void openCreate(); }, "button small"));
+  function paintAdvanced() { managedPane.className = "vk-pane" + (advanced ? "" : " vk-simple"); advancedToggle.setAttribute("aria-expanded", String(advanced)); }
+  placeholder.append(note("选择左侧的知识库查看详情。"), note("可以先建空知识库再导入整个文件夹，或直接从钉钉文档 / 本地文件夹新建知识库。"), button("新建知识库", () => { void openWizard(); }, "button primary"), button("新建空知识库", () => { void openCreate(); }, "button"));
   const steps = stepper([...STEPS]);
   steps.el.className += " vk-stepper"; steps.el.setAttribute("aria-label", "构建流程");
   Array.from(steps.el.children).forEach((item, index) => { (item as HTMLElement).addEventListener("click", () => { if (current()) { viewStep = index; syncSteps(); } }); });
@@ -357,13 +356,44 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext, options
     } catch { try { check(); docs = null; clear(docsHost); docsHost.append(note("文档读取失败，数量与状态未知。")); } catch {} }
   }
   function renderDocuments() {
-    clear(docsHost); docsHost.append(el("h2", "", "文档与来源")); if (!docs) return;
-    if (!docs.length) docsHost.append(note("当前列表没有文档。历史撤销文档可按 ID 检查。"));
+    clear(docsHost); docsHost.append(el("h2", "", "文档与索引状态")); if (!docs) return;
+    const pubCandId = publication?.candidate_id ?? null;
+    const activeCand = pubCandId ? candidates?.find(c => c.candidate_id === pubCandId) ?? null : null;
+    const latestCand = candidates?.[0] ?? null;
+    const hasRunningBuild = jobs?.some(activeJob) ?? false;
+    const latestJobFailed = !hasRunningBuild && jobs?.[0]?.state === "failed";
+    const jobSkipped = createJobs.filter(j => j.kbId === selected && j.report).flatMap(j => [...(j.report?.omitted ?? []), ...(j.report?.skipped ?? [])]);
+    const statusOf = (d: NonNullable<typeof docs>[number]) => {
+      if (activeCand?.document_ids.includes(d.document_id)) return statusBadge("ok", "索引成功");
+      const omission = latestCand?.omissions.find(o => o.document_id === d.document_id);
+      if (omission) return statusBadge("error", "索引失败：" + omission.reason);
+      if (latestCand?.status === "ready" && latestCand.document_ids.includes(d.document_id)) return statusBadge("warn", "已建索引（待激活）");
+      if (latestJobFailed) return statusBadge("error", "索引失败");
+      return statusBadge("neutral", hasRunningBuild ? "索引中（待处理）" : "待处理");
+    };
+    const counts = { ok: 0, pending: 0, fail: 0 };
+    for (const d of docs) {
+      if (activeCand?.document_ids.includes(d.document_id) || (latestCand?.status === "ready" && latestCand.document_ids.includes(d.document_id))) counts.ok++;
+      else if (latestCand?.omissions.some(o => o.document_id === d.document_id) || latestJobFailed) counts.fail++;
+      else counts.pending++;
+    }
+    counts.fail += jobSkipped.length;
+    if (docs.length || jobSkipped.length) {
+      docsHost.append(note("共 " + (docs.length + jobSkipped.length) + " 项 · 成功 " + counts.ok + " · 待处理 " + counts.pending + " · 失败 " + counts.fail));
+    } else {
+      docsHost.append(note("当前列表没有文档。可以先点击上方「导入文件夹 / 钉钉文档」，或按 ID 检查历史撤销文档。"));
+    }
     const recover = draftInput("managed-document-id"); docsHost.append(field("检查历史文档 ID", recover), action("读取历史文档", () => { if (UUID.test(recover.value) && !busy) void history(recover.value); }));
     for (const d of docs) {
-      const card = el("article", "panel detail-body"); card.append(el("h3", "", d.version.filename), note(d.document_id + " · " + (d.revoked ? "revoked" : d.eligible ? "eligible" : "ineligible")), note("版本 " + d.version.version_id + " · " + d.version.size_bytes + " bytes"), action("历史 " + d.version.filename, () => { if (!busy) void history(d.document_id); }, false, "documents.history"));
+      const card = el("article", "panel detail-body");
+      card.append(el("h3", "", d.version.filename), statusOf(d), note(d.document_id + " · " + (d.revoked ? "已撤销" : d.eligible ? "有效" : "不可用") + " · 版本 " + d.version.version_id + " · " + d.version.size_bytes + " bytes"), action("历史 " + d.version.filename, () => { if (!busy) void history(d.document_id); }, false, "documents.history"));
       if (!d.revoked) card.append(action("撤销文档 " + d.version.filename, () => { void revoke(d.document_id, false, d.version.filename); }, locked() || inputConflict, "documents.revoke"));
       if (d.eligible) for (const source of d.source_ids) card.append(action("停用来源 " + source, () => { void revoke(source, true, d.version.filename); }, locked() || inputConflict, "sources.disable"));
+      docsHost.append(card);
+    }
+    for (const item of jobSkipped) {
+      const card = el("article", "panel detail-body");
+      card.append(el("h3", "", item.path), statusBadge("error", "导入失败"), note(item.reason || "未收录"));
       docsHost.append(card);
     }
     docsHost.append(historyHost);
@@ -544,7 +574,7 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext, options
     const loaded = kbs !== null || sources.loaded() || managedDown;
     if (managedDown || sources.failed() || sources.partial()) emptyBox.append(emptyState({ message: "未能完整读取知识库，请先按上方提示重试；失败或部分失败不等于空目录。" }));
     else if (!loaded) emptyBox.append(emptyState({ message: "正在读取知识库…" }));
-    else emptyBox.append(emptyState({ message: "还没有知识库。可以直接从钉钉文档链接开始，或上传文件创建。", action: { label: "从钉钉文档新建知识库", onClick: () => { void openWizard(); } } }));
+    else emptyBox.append(emptyState({ message: "还没有知识库。可以先建空库，或直接从钉钉文档 / 本地文件夹创建。", action: { label: "新建知识库", onClick: () => { void openWizard(); } } }), button("新建空知识库", () => { void openCreate(); }, "button"));
   }
   function paintError() {
     errorHost.replaceChildren();
@@ -603,7 +633,7 @@ export function createManagedKnowledgePage(ctx: ManagedKnowledgeContext, options
   function dingtalkEntry(row: LibraryRow): HTMLElement {
     const box = el("section", "vk-entry"), kbId = row.kbId;
     if (kbId === undefined) return box;
-    box.append(el("h3", "", "追加文档"), note("粘贴钉钉文档、文件夹或知识库链接（可一次填多行），或直接上传本地文件。同名文档会先撤销旧版本再导入新内容；内容没有变化的文档自动跳过。"), button("追加钉钉文档", () => { if (current() && !locked()) openWizard({ kbId, name: row.name }); }, "button primary"));
+    box.append(el("h3", "", "导入文件夹 / 钉钉文档"), note("粘贴钉钉文档、文件夹或知识库链接（可一次填多行），或直接上传本地文件夹。同名文档会先撤销旧版本再导入新内容；内容没有变化的文档自动跳过。"), button("导入文件夹 / 钉钉文档", () => { if (current() && !locked()) openWizard({ kbId, name: row.name }); }, "button primary"));
     return box;
   }
   function isEmptyKb(): boolean {

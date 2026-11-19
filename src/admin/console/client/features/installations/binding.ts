@@ -132,7 +132,10 @@ export function openBindingDrawer(o: {
   const panel = Object.assign(base, { isDirty: () => !!built?.form.isDirty(), isBusy: () => !!built?.form.isBusy() });
   const unbound = o.data.conversations.filter(c => !o.data.rows.some(i => i.connectionId === c.connectionId && i.conversationId === c.conversationId));
   if (!unbound.length) {
-    panel.body.append(emptyState({ message: "还没有可绑定的会话。先接入连接，并在群里给机器人发一条消息，会话就会出现在这里。", action: { label: "前往入站连接", onClick: () => { panel.close(); o.ctx.navigate("#channels/connections"); } } }));
+    const canManageConnections = o.ctx.session.operator;
+    panel.body.append(emptyState(canManageConnections
+      ? { message: "还没有可绑定的会话。先接入连接，并在群里给机器人发一条消息，会话就会出现在这里。", action: { label: "前往入站连接", onClick: () => { panel.close(); o.ctx.navigate("#channels/connections"); } } }
+      : { message: "还没有可绑定的会话。当前账号没有入站连接管理权限，请联系平台管理员接入连接，并在群里给机器人发一条消息后再来绑定。" }));
     panel.footer.append(button("关闭", () => panel.close(), "button"));
     return panel;
   }
