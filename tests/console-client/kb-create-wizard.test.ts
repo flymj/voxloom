@@ -196,7 +196,7 @@ describe("wizard", () => {
     expect(s.created.discoverable).toBe(true);
     h.dispose();
   });
-  test("the header makes 新建知识库 primary and the KnowLoom source secondary, the old create stays under 高级选项", async () => {
+  test("the header makes 新建知识库 primary and keeps empty creation and KnowLoom sources available", async () => {
     const { h } = await setup();
     const actions = h.page.node.querySelector(".vl-page-actions");
     expect(actions.querySelector(".primary").textContent).toBe("新建知识库");
@@ -207,7 +207,7 @@ describe("wizard", () => {
     h.dispose();
     const second = await setup();
     expect(second.h.page.node.querySelector("#managed-create-name")).toBeNull();
-    second.h.button("手动新建空知识库（高级）").click(); await flush();
+    second.h.button("新建空知识库").click(); await flush();
     expect(second.h.byId("managed-create-name")).toBeTruthy();
     second.h.dispose();
   });
@@ -226,7 +226,7 @@ describe("wizard", () => {
     const { h, s } = await setup();
     h.page.node.querySelectorAll("tr").find((r: any) => r.dataset.rowId === "kb:" + kbId).click(); await flush();
     expect(text(h)).not.toContain("已有知识库暂不支持直接追加钉钉文档");
-    h.button("追加钉钉文档").click(); await flush();
+    h.button("导入文件夹 / 钉钉文档").click(); await flush();
     expect(text(h)).toContain("追加文档到");
     expect(body(h).querySelector("#managed-create-name")).toBeNull();
     h.input("kb-create-links", "https://alidocs.dingtalk.com/i/nodes/abc"); h.button("解析").click(); await flush();
@@ -435,6 +435,16 @@ describe("progress", () => {
     h.button("取消创建").click();
     await until(() => writes(h).some((c: any) => c.path.endsWith("/cancel")), "cancel");
     await until(() => text(h).includes("任务已取消"), "cancelled view");
+    h.dispose();
+  });
+
+  test("a failed append cannot offer deletion of its existing knowledge base", async () => {
+    const srv = server();
+    srv.s.script = [view({ state: "failed", kbId: kb.kb_id, error: { code: "build_failed", phase: "build" } })];
+    const { h } = await started(srv);
+    await until(() => body(h).querySelector(".vk-fail") !== null, "failure");
+    expect(text(h)).not.toContain("删除失败的知识库");
+    expect(text(h)).toContain("重试");
     h.dispose();
   });
 

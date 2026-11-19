@@ -19,7 +19,7 @@ function view(patch: Partial<JobView> = {}): JobView {
   return {
     jobId: ID, name: "库", sourceKind: "dingtalk", state: "queued", percent: 0,
     phases: [{ key: "collect", label: "读取钉钉文档", state: "pending", done: 0, total: 0, unit: "docs" }],
-    kbId: null, kbRef: null, error: null, report: null, agentIds: [], boundAgentIds: [], createdAt: 1, updatedAt: 2, ...patch,
+    kbId: null, kbRef: null, createdKb: false, error: null, report: null, agentIds: [], boundAgentIds: [], createdAt: 1, updatedAt: 2, ...patch,
   };
 }
 

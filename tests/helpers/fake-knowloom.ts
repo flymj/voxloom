@@ -99,6 +99,12 @@ export function startFakeKnowLoom(accountIds: string[]) {
       return json(200, stageView(stage));
     }
     if ((m = /^\/uploads\/([0-9a-f-]{36})$/u.exec(path)) && method === "GET") { const stage = stages.get(m[1]!); return stage ? json(200, stageView(stage)) : err(404); }
+    if ((m = /^\/uploads\/([0-9a-f-]{36})\/abort$/u.exec(path)) && method === "POST") {
+      const stage = stages.get(m[1]!); if (!stage) return err(404);
+      if (!["aborted", "open", "sealed", "importing"].includes(stage.state)) return err(409);
+      stage.state = "aborted";
+      return json(200, stageView(stage));
+    }
     if ((m = /^\/uploads\/([0-9a-f-]{36})\/begin$/u.exec(path))) {
       const stage = stages.get(m[1]!); if (!stage) return err(404);
       const known = stage.uploads.find(upload => upload.command_id === body.command_id);

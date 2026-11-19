@@ -1160,6 +1160,6 @@ export class StreamDeliveryPump {
     }
     if (questionInteraction?.token !== activeToken) questionInteraction = undefined;
     const waitingForInput = (allowsQuestion || suspended) && !page.events.some(e => e.event.kind === "terminal");
-    return { text: clean, hasReply, waitingForInput, ...(tailChunks.length > 0 ? { tail: tailChunks } : {}), ...(claim.terminal && groupReply && !degraded && page.events.some(e => e.event.kind === "terminal" && e.event.code === "completed") ? { publicReply: publicClean } : {}), ...(progress === undefined ? {} : { progress }), ...(waitingForInput && questionInteraction ? { questionInteraction } : {}) };
+    return { text: clean, hasReply, waitingForInput, ...(tailChunks.length > 0 ? { tail: tailChunks } : {}), ...(claim.terminal && groupReply && !degraded && page.events.some(e => e.event.kind === "terminal" && e.event.code === "completed") ? { publicReply: publicClean } : {}), ...(progress === undefined ? {} : { progress }), ...(allowsQuestion && waitingForInput && questionInteraction ? { questionInteraction } : {}) };
   }
 }

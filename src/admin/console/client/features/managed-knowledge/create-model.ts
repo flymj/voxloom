@@ -65,6 +65,8 @@ export interface Report { included: number; includedFiles?: string[]; omitted: A
 export interface JobView {
   jobId: string; name: string; sourceKind: "upload" | "dingtalk"; state: JobState; percent: number; phases: Phase[];
   kbId: string | null; kbRef: string | null; error: { code: string; phase: string } | null; report: Report | null;
+  createdKb: boolean;
+  discardRequested?: true;
   agentIds: string[]; boundAgentIds: string[]; files?: JobFile[]; stalled: boolean; createdAt: number; updatedAt: number;
   discoverable?: boolean;
 }
@@ -93,6 +95,8 @@ export function parseJob(raw: unknown): JobView | null {
     jobId: r.jobId, name: r.name, sourceKind: r.sourceKind === "dingtalk" ? "dingtalk" : "upload", state: r.state as JobState,
     percent: num(r.percent) ? Math.min(100, Math.round(r.percent)) : 0, phases,
     kbId: str(r.kbId) ? r.kbId : null, kbRef: str(r.kbRef) ? r.kbRef : null,
+    createdKb: r.createdKb === true,
+    ...(r.discardRequested === true ? { discardRequested: true } : {}),
     error: e && str(e.code) ? { code: e.code, phase: str(e.phase) ? e.phase : "" } : null,
     report: rep ? { included: num(rep.included) ? rep.included : 0, ...(Array.isArray(rep.includedFiles) ? { includedFiles: strs(rep.includedFiles) } : {}), omitted: rows(rep.omitted), skipped: rows(rep.skipped) } : null,
     agentIds: strs(r.agentIds), boundAgentIds: strs(r.boundAgentIds), ...(files ? { files } : {}), stalled: r.stalled === true,

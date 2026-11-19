@@ -231,6 +231,7 @@ test("retry after a failed build resumes at the build with a fresh build command
   expect(failed).toMatchObject({ state: "failed", error: { code: "build_failed", phase: "build" } });
   expect(failed.phases.find((phase: { key: string }) => phase.key === "build")!.state).toBe("failed");
   expect(failed.percent).toBeGreaterThan(0);
+  expect(failed.report.includedFiles ?? []).toEqual([]);
   expect(failed.report.omitted).toEqual(expect.arrayContaining([
     { path: "a.md", reason: "build_failed" },
     { path: "b/c.md", reason: "build_failed" },
@@ -249,6 +250,29 @@ test("retry after a failed build resumes at the build with a fresh build command
   expect(new Set(f.fake.calls.filter(call => call.path.endsWith("/builds")).map(call => call.body.command_id)).size).toBe(2);
   expect(f.fake.count("POST", /^\/kbs$/u)).toBe(1);
   expect(() => f.service.retry(f.accountId, jobId)).toThrow(ApiError); // only failed jobs retry
+});
+
+test("discard cleans only the failed creation's stages and never an append to an existing KB", async () => {
+  const f = make();
+  f.fake.faults.push({ match: /\/chunks\//u, method: "PUT", status: 503, times: 100 });
+  const jobId = f.uploadJob([{ relPath: "a.md", data: 200_000 }]);
+  f.service.startJob(f.accountId, jobId);
+  const failed = await f.waitFor(jobId);
+  expect(failed).toMatchObject({ state: "failed", createdKb: true });
+  const ownStage = [...f.fake.stages.values()][0]!;
+  const otherStageId = randomUUID();
+  f.fake.stages.set(otherStageId, { ...ownStage, stage_id: otherStageId });
+  const original = f.service.internals.store.jobById(jobId)!;
+  f.service.internals.store.update(jobId, { ctx: { ...original.ctx, targetKbId: failed.kbId! } }, Date.now());
+  expect(f.service.get(f.accountId, jobId).createdKb).toBe(false);
+  await expect(f.service.discard(f.accountId, jobId)).rejects.toMatchObject({ code: "invalid_state" });
+  expect(f.fake.count("POST", /\/abort$/u)).toBe(0);
+  f.service.internals.store.update(jobId, { ctx: original.ctx }, Date.now());
+  expect((await f.service.discard(f.accountId, jobId)).state).toBe("cancelled");
+  expect(ownStage.state).toBe("aborted");
+  expect(f.fake.stages.get(otherStageId)!.state).toBe("open");
+  expect((await f.service.discard(f.accountId, jobId)).state).toBe("cancelled");
+  expect(f.fake.count("POST", /\/abort$/u)).toBe(1);
 });
 
 test("retry after an upload failure resumes the same stage; an ambiguous import is replayed with its own command", async () => {

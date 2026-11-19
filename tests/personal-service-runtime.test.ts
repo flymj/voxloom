@@ -37,7 +37,7 @@ const answer: llmGateway.ModelStreamEvent[] = [
 ];
 const schemaName = (schema: unknown): string => { const s = schema as { function?: { name?: string }; name?: string }; return String(s.function?.name ?? s.name ?? ""); };
 
-async function fixture(options: { call?: { actionId: string; arguments: Record<string, unknown> } | null; connect?: PersonalProvider[]; noRuntimeCancel?: boolean; settlement?: { status: "partial" | "failed" | "cancelled"; reason: string; text: string; reasonField?: "code" } } = {}) {
+async function fixture(options: { call?: { actionId: string; arguments: Record<string, unknown> } | null; connect?: PersonalProvider[]; noRuntimeCancel?: boolean; runtimeCancel?: () => Promise<void>; settlement?: { status: "partial" | "failed" | "cancelled"; reason: string; text: string; reasonField?: "code" } } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "personal-service-runtime-")));
   cleanups.push(() => removeBuiltinFixture(root));
   const paths = resolvePaths(root);
@@ -72,7 +72,7 @@ async function fixture(options: { call?: { actionId: string; arguments: Record<s
         opts.onEvent?.({ type: `run.${value.status}`, sequence: 1, occurred_at: Date.now() / 1000, data: { [value.reasonField ?? "reason"]: value.reason, final_answer: value.text } });
         return { correlationId: input.correlationId, runtimeSessionId: "settled-session", runtimeRunId: "settled-run", status: value.status === "cancelled" ? "failed" as const : value.status, resultText: value.text, errorText: "" };
       }, runStatus: async () => options.settlement!.status, cancelCodingTask: async () => {},
-    } : options.noRuntimeCancel ? { run: (...a: Parameters<RuntimeHost["run"]>) => host!.run(...a), runStatus: (id: string) => host!.runStatus(id), cancelCodingTask: async () => {} } : host! }, driver, loadAgent: (_paths, ref) => registry.getAgent(ref.agentId) },
+    } : options.noRuntimeCancel || options.runtimeCancel ? { run: (...a: Parameters<RuntimeHost["run"]>) => host!.run(...a), runStatus: (id: string) => host!.runStatus(id), cancelCodingTask: options.runtimeCancel ?? (async () => {}) } : host! }, driver, loadAgent: (_paths, ref) => registry.getAgent(ref.agentId) },
   });
   cleanups.push(() => service.close());
   const hostOptions = service.hostOptions()!;
@@ -385,6 +385,22 @@ test("cancel releases a held authorization even when the Runtime cancel does not
   expect(toolResults(f).join("")).toContain('"status": "denied"');
   expect(f.driverCalls).toHaveLength(0);
 }, 60_000);
+
+test("a hanging runtime cancel RPC cannot hold the cancellation response open", async () => {
+  const cancelled = Promise.withResolvers<void>();
+  const f = await fixture({ call: WRITE, runtimeCancel: () => cancelled.promise });
+  const created = await f.service.createTask(A, f.input());
+  const id = created.request.requestId;
+  await f.until(id, (view) => view.status === "waiting_for_approval");
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const deadline = new Promise<string>(resolve => { timer = setTimeout(() => resolve("blocked"), 4500); });
+    expect(await Promise.race([f.service.cancelTask(A, id).then(() => "returned"), deadline])).toBe("returned");
+  } finally {
+    clearTimeout(timer);
+    cancelled.resolve();
+  }
+}, 15_000);
 
 test("a Runtime wait the flow cannot answer ends the task as failed instead of leaving it parked", async () => {
   const f = await fixture({ call: null });

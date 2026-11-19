@@ -55,7 +55,7 @@ describe("leaving the personal knowledge page", () => {
     // Positive control: the same predicate must observe real gateway reads here,
     // so the operator-side negative assertion cannot pass through a bad prefix.
     expect(h.calls.some(call => call.path.includes("/knowledge/manage/"))).toBe(true);
-    h.button("手动新建空知识库（高级）").click(); await tick();
+    h.button("新建空知识库").click(); await tick();
     h.input("managed-create-name", "草稿库");
     h.button("Agents").click(); await tick();
     // Dirty draft: leaving is refused until the operator chooses explicitly.
@@ -163,7 +163,7 @@ async function draftHarness() {
   await h.login(); await tick();
   h.location.hash = "#personal/libraries"; await tick();
   expect(h.location.hash).toBe("#personal/libraries");
-  h.button("手动新建空知识库（高级）").click(); await tick();
+  h.button("新建空知识库").click(); await tick();
   h.input("managed-create-name", "草稿库");
   return h;
 }
