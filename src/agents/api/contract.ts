@@ -118,11 +118,12 @@ export const AGENT_API_CHANGES = {
  */
 /**
  * The models an Agent can be given (`capabilities.models`): `GET /models` lists the caller's model catalog as `{models: [...]}`, one row
- * per model: its id (what `create_agent` / `update_agent` take as `model`), a label, and whether it is the platform default. Never a
- * provider endpoint, an upstream model name or a key. An Agent created without `model` follows the default (resolved on every run).
- * Management-preset credential only (else `scope_required`).
+ * per model: its id (what `create_agent` / `update_agent` take as `model`), a label, and whether it is the platform default. A row may
+ * also carry `reasoning` (`{levels, default?, offAllowed?}`): the thinking-effort control that model offers, so an app can offer the
+ * levels the Runtime accepts. Never a provider endpoint, an upstream model name or a key. An Agent created without `model` follows the
+ * default (resolved on every run). Management-preset credential only (else `scope_required`).
  */
-export const AGENT_API_MODELS = { rowKeys: ["default", "label", "modelId"], max: 128 } as const;
+export const AGENT_API_MODELS = { rowKeys: ["default", "label", "modelId"], optionalRowKeys: ["reasoning"], max: 128 } as const;
 export const AGENT_API_LIBRARY_SKILLS = { rowKeys: ["description", "level", "name"], levels: ["read", "write", "high"] } as const;
 /**
  * Run activity (`capabilities.activity`): `GET /runs/:id/activity?after=&limit=` answers what the run did, for the person who owns it:

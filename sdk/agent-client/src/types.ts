@@ -21,6 +21,8 @@ export interface AgentInfo {
   modelSource?: unknown;
   /** The pinned model's id (one `listModels()` lists), on the owner's own Agents only; absent when the Agent follows the default model. */
   modelId?: string;
+  /** The owner's thinking-effort override (`none` = off, `auto` = runtime-chosen, null = the model's default); owner rows only. */
+  thinkingEffort?: string | null;
   [key: string]: unknown;
 }
 
@@ -397,4 +399,6 @@ export interface LibrarySkill { name: string; description: string; level: "read"
  * A model an Agent can be given: `modelId` is what `create_agent` / `update_agent` take as `model`. `default`: the model an Agent created
  * without `model` follows now (such an Agent keeps following the default when it changes). Never an endpoint, an upstream name or a key.
  */
-export interface ModelChoice { modelId: string; label: string; default: boolean }
+/** The thinking-depth control one model offers: its supported effort levels, the model's own default, and whether thinking may be turned off at all. Absent when the model exposes no effort control (or the server is older than this field). */
+export interface ModelReasoning { levels: string[]; default?: string; offAllowed?: boolean }
+export interface ModelChoice { modelId: string; label: string; default: boolean; reasoning?: ModelReasoning }

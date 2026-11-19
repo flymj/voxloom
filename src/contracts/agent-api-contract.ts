@@ -47,10 +47,10 @@ export function buildAgentApiContract() {
     runViewOptionalKeys: ["changes"],
     changes: Object.fromEntries(Object.entries(AGENT_API_CHANGES).map(([key, value]) => [key, Array.isArray(value) ? [...value] : value])),
     activity: Object.fromEntries(Object.entries(AGENT_API_ACTIVITY).map(([key, value]) => [key, Array.isArray(value) ? [...value] : value])),
-    models: { rowKeys: [...AGENT_API_MODELS.rowKeys], max: AGENT_API_MODELS.max },
+    models: { rowKeys: [...AGENT_API_MODELS.rowKeys], optionalRowKeys: [...AGENT_API_MODELS.optionalRowKeys], max: AGENT_API_MODELS.max },
     librarySkills: { rowKeys: [...AGENT_API_LIBRARY_SKILLS.rowKeys], levels: [...AGENT_API_LIBRARY_SKILLS.levels] },
     agentRowKeys: agentRowKeys(),
-    agentRowOptionalKeys: ["entry", "modelId", "modelSource", "ownerLabel"],
+    agentRowOptionalKeys: ["entry", "modelId", "modelSource", "ownerLabel", "thinkingEffort"],
     context: { kinds: [...AGENT_API_CONTEXT_KINDS].sort(), ...AGENT_API_LIMITS.context, renderedInputMaxBytes: AGENT_API_LIMITS.renderedInputMaxBytes },
     files: { maxFiles: SUBMIT_FILES_MAX, maxFileBytes: SUBMIT_FILE_MAX_BYTES, maxTotalBytes: SUBMIT_FILES_MAX_TOTAL },
     conversations: {

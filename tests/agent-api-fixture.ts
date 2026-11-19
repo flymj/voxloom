@@ -22,7 +22,7 @@ export async function runFixtureCleanups(): Promise<void> { for (const stop of c
 interface McpReply { status: number; body: any; sessionId?: string }
 interface ToolReply { isError: boolean; payload: any }
 
-export async function fixture(options: { beforeModel?: (text: string) => Promise<void>; pauseDelivery?: () => Promise<void>; afterCancel?: () => void; a2aIngress?: (root: string, ownerId: string) => NonNullable<Parameters<typeof startAdminConsole>[0]["a2aIngress"]> } = {}) {
+export async function fixture(options: { beforeModel?: (text: string) => Promise<void>; pauseDelivery?: () => Promise<void>; afterCancel?: () => void; a2aIngress?: (root: string, ownerId: string) => NonNullable<Parameters<typeof startAdminConsole>[0]["a2aIngress"]>; codingModels?: Array<Record<string, unknown>> } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-agent-api-")));
   cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(join(root, "platform"));
@@ -49,7 +49,9 @@ export async function fixture(options: { beforeModel?: (text: string) => Promise
     const leaf = await startAdminConsole({
       paths: leafPaths, port: 0, accountWorker: true, token: `private-${username}-console-token`,
       qcaReadiness: async () => ({ kind: "qca", status: "unused", endpointConfigured: false, tokenConfigured: false, agents: [], environments: [], issues: [] }),
-      runtimeConfig: async (method) => method === "runtime.config.get" ? { config: models } : { ok: true },
+      runtimeConfig: async (method) => method === "runtime.config.get" ? { config: models }
+        : method === "runtime.config.coding_models" && options.codingModels !== undefined ? { models: options.codingModels }
+        : { ok: true },
     });
     if (previousAccount === undefined) delete process.env.VOXLOOM_ACCOUNT_ID; else process.env.VOXLOOM_ACCOUNT_ID = previousAccount;
     cleanups.push(() => leaf.stop());
@@ -104,6 +106,8 @@ export async function fixture(options: { beforeModel?: (text: string) => Promise
   let runtime: RuntimeHost | null = null;
   const parent = await startAdminConsole({
     paths, port: 0, accountWorkers: pool, token: "platform-console-token",
+    // The Agent API's /models reads effort profiles through the platform admin's runtime port, not the leaves'.
+    ...(options.codingModels === undefined ? {} : { runtimeConfig: async (method: string) => method === "runtime.config.coding_models" ? { models: options.codingModels } : { ok: true } }),
     ...(options.a2aIngress === undefined ? {} : { a2aIngress: options.a2aIngress(root, aliceId) }),
     personalInProcessFactory: async (host: PersonalHostOptions): Promise<PersonalRuntimePort> => {
       if (runtime === null) {

@@ -799,6 +799,8 @@ export function ownedAgentPayload(ownerAccountId: string, agent: AgentDefinition
     modelSource: agent.modelId === PLATFORM_DEFAULT_MODEL_ID ? "platform_default" : "explicit",
     // The pinned model's catalog id (what GET /models lists), for the owner only; an Agent that follows the default has none.
     ...(agent.kind === "local" && agent.modelId !== PLATFORM_DEFAULT_MODEL_ID ? { modelId: agent.modelId } : {}),
+    // The owner's thinking-effort override (null = the model's default), so an app can show and change it without the full definition.
+    thinkingEffort: agent.thinkingEffort,
     callable: { submitTask: agent.enabled && agent.kind === "local", getTask: true, update: true,
       ...(!agent.enabled ? { reason: "agent_disabled" } : {}) },
     ...(detail ? { definition: {

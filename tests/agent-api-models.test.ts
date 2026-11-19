@@ -72,6 +72,34 @@ test("refusals: no key, a usage key, the wrong method", async () => {
   expect((await f.api(f.token, "POST", "/models", {})).status).toBe(405);
 });
 
+test("GET /models marks the reasoning control a model offers; owner Agent rows carry thinkingEffort", async () => {
+  const f = await setup({ codingModels: [
+    { model_id: "shared:gpt-x", reasoning_profile: { param_format: "openai_reasoning_effort", levels: ["none", "low", "medium", "high", "private-ref"], default: "medium", off_allowed: false, source: "heuristic", credential_ref: "private-ref" } },
+  ] });
+  const listed = await f.api(f.token, "GET", "/models");
+  expect(listed.status).toBe(200);
+  const rows = listed.body.models as ModelChoice[];
+  const row = rows.find(item => item.modelId === "shared:gpt-x")!;
+  // Only the surfaced levels and the off switch cross; never the raw profile or its internals.
+  expect(row.reasoning).toEqual({ levels: ["none", "low", "medium", "high"], default: "medium", offAllowed: false });
+  for (const leak of ["private-ref", "param_format", "credential_ref", "heuristic"]) expect(listed.text).not.toContain(leak);
+  for (const item of rows) {
+    const extra = Object.keys(item).filter(key => !(AGENT_API_MODELS.rowKeys as readonly string[]).includes(key));
+    for (const key of extra) expect(AGENT_API_MODELS.optionalRowKeys as readonly string[]).toContain(key);
+  }
+  const client = createAgentClient({ origin: f.parent.origin, token: f.token });
+  expect((await client.listModels!()).find(item => item.modelId === "shared:gpt-x")!.reasoning).toEqual(row.reasoning);
+
+  // The owner's rows say what effort override an Agent has; a fresh Agent follows the model default (null).
+  const agents = (await f.api(f.token, "GET", "/agents")).body.agents as Array<{ agentId: string; thinkingEffort?: string | null }>;
+  expect(agents.find(item => item.agentId === f.agent.agentId)!.thinkingEffort).toBeNull();
+  const created = await f.call(f.token, "create_agent", { idempotencyKey: randomUUID(), name: "Deep thinker", thinkingEffort: "high" });
+  expect(created.isError).toBe(false);
+  expect(created.payload.thinkingEffort).toBe("high");
+  const after = (await f.api(f.token, "GET", "/agents")).body.agents as Array<{ agentId: string; thinkingEffort?: string | null }>;
+  expect(after.find(item => item.agentId === created.payload.agentId)!.thinkingEffort).toBe("high");
+});
+
 test("the contract carries the route, the capability and the row shape", () => {
   expect(contract.capabilities.models).toBe(true);
   expect(contract.routes.some((route: { method: string; path: string }) => route.method === "GET" && route.path === "/models")).toBe(true);
