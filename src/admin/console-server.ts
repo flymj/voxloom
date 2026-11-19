@@ -201,7 +201,7 @@ import type { PlatformPort } from "../control/operator-tools.ts";
 import { registryWorkbenchOpener } from "../control/installation-writes.ts";
 import { executeTenantTool } from "../control/tenant-tools.ts";
 import { createTenantToolClient } from "../control/tenant-client.ts";
-import { listTenantModelChoices, listTenantModels } from "../mcp/inbound/models.ts";
+import { listTenantModelChoices, listTenantModels, withReasoningProfiles } from "../mcp/inbound/models.ts";
 import { McpToolError, parseAgentRef, toolError, type McpPrincipal, type ToolOutcome } from "../control/catalog.ts";
 import { MCP_INBOUND_PATH, MCP_MAX_REQUEST_BYTES, TENANT_AGENT_TOOLS } from "../control/catalog.ts";
 import type { SelfRestoreAgent, SelfUpdateAgent } from "../accounts/personal-tools/self-config.ts";
@@ -1886,7 +1886,12 @@ export async function startAdminConsole(options: {
         // Whether a run's result reached its channel (outbox, task card, schedule record), read-only; the ledger exists only on the root console.
         deliveryAdapters: () => channelLedger === null ? [] : [createChannelDeliveryAdapter({ ledger: channelLedger }), createStreamDeliveryAdapter({ ledger: channelLedger }),
           createScheduleDeliveryAdapter({ store: service.schedules(), ledger: channelLedger })],
-        models: principal => listTenantModelChoices(options.paths, principal.userId),
+        models: async principal => {
+          const rows = listTenantModelChoices(options.paths, principal.userId);
+          // The effort profiles come from the Runtime; without it the list still works, just without effort choices.
+          const profiles = await admin.modelReasoningProfiles().catch(() => ({}));
+          return withReasoningProfiles(rows, profiles);
+        },
         ...(options.a2aIngress === undefined || stopA2aIngress === null ? {} : { a2aInvite: async (principal: McpPrincipal, agentId: string, revision: number, authorized: () => boolean) => {
           const sharing = options.a2aIngress!;
           if (principal.userId !== sharing.ownerId || !agentResolver?.ownsAgent(principal.userId, agentId)) {

@@ -9,6 +9,7 @@ import { ownerFieldsProblem } from "../../control/owner-fields.ts";
 import { McpToolError, MCP_MAX_REQUEST_BYTES, optionalInteger, parseAgentRef, requireRevision, requireString, taskPayload, type McpPrincipal } from "../../control/catalog.ts";
 import { cancelTaskView, decideTaskApproval, isTerminalTask, listAgentPayloads, parseSubmitFiles, submitTask, type AgentListContext } from "../../control/task-ops.ts";
 import { readBoundedBody } from "../../mcp/inbound/http.ts";
+import type { ModelReasoningInfo } from "../../mcp/inbound/models.ts";
 import { apiConversationOf, API_CONVERSATION_ID } from "../../accounts/personal-tools/api-conversation.ts";
 import type { SelfApprovalState } from "../../accounts/personal-tools/self-approvals.ts";
 import type { PersonalTaskView } from "../../accounts/personal-tools/http-contract.ts";
@@ -34,8 +35,8 @@ export interface AgentApiOptions {
    * absent the field is never present. The Agent API's own view is always one of the adapters asked.
    */
   deliveryAdapters?: () => readonly DeliveryAdapter[];
-  /** The caller's model catalog with the default marked (`GET /models`). Absent: that route answers `unavailable`. */
-  models?(principal: McpPrincipal): Array<{ modelId: string; label: string; default: boolean }>;
+  /** The caller's model catalog with the default marked (`GET /models`), optionally each model's reasoning profile. Absent: that route answers `unavailable`. */
+  models?(principal: McpPrincipal): Array<{ modelId: string; label: string; default: boolean; reasoning?: ModelReasoningInfo }> | Promise<Array<{ modelId: string; label: string; default: boolean; reasoning?: ModelReasoningInfo }>>;
   a2aInvite?(principal: McpPrincipal, agentId: string, revision: number, authorized: () => boolean): Promise<{ address: string; key: string; expiresAt: number }>;
 }
 
@@ -255,7 +256,7 @@ export class AgentApiHttp {
         // What an Agent can be given as `model`: ids, labels and the default only. Management preset, like the other owner-door reads.
         if (principal.preset !== "management") throw new AgentApiError("scope_required", "This operation requires a management-preset credential.");
         if (this.options.models === undefined) throw new AgentApiError("unavailable", "The model catalog is unavailable.");
-        return json({ models: this.options.models(principal).slice(0, AGENT_API_MODELS.max) });
+        return json({ models: (await this.options.models(principal)).slice(0, AGENT_API_MODELS.max) });
       }
       if (head === "agents" && rest.length === 4 && approvalId === "bundle") { allow("GET"); return await this.exportBundle(principal, id, action, url); }
       if (head === "bundles" && rest.length === 2 && (id === "preview" || id === "import")) { allow("POST"); return await this.uploadBundle(request, principal, id, url); }

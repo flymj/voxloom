@@ -72,3 +72,24 @@ export function listTenantModelChoices(platformPaths: VoxLoomPaths, userId: stri
   } catch { defaultModelId = null; }
   return rows.map(row => ({ modelId: String(row.modelId), label: String(row.label), default: row.modelId === defaultModelId }));
 }
+
+/** The effort control an app may offer for one model: its levels, the model's own default, and whether "off" is allowed at all. */
+export interface ModelReasoningInfo { levels: string[]; default?: string; offAllowed?: boolean }
+
+/**
+ * Marks `GET /models` rows with the Runtime's reasoning profiles (already filtered to valid effort levels). A model without a
+ * profile gets no `reasoning`: an app then offers no effort choice for it. Profiles never change which models are listed.
+ */
+export function withReasoningProfiles<T extends { modelId: string }>(
+  rows: readonly T[], profiles: Record<string, { levels: string[]; default?: string; off_allowed?: boolean }>,
+): Array<T & { reasoning?: ModelReasoningInfo }> {
+  return rows.map(row => {
+    const profile = profiles[row.modelId];
+    if (profile === undefined || profile.levels.length === 0) return { ...row };
+    return { ...row, reasoning: {
+      levels: [...profile.levels],
+      ...(profile.default === undefined ? {} : { default: profile.default }),
+      ...(profile.off_allowed === false ? { offAllowed: false } : {}),
+    } };
+  });
+}

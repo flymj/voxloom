@@ -328,6 +328,7 @@ test("conversation listing and history are derived from the task records: groupi
   const api = fakeApi({
     apiConversationRequests: (_u: string, limit: number, conversation?: string) => { seen.push([limit, conversation]); return records.filter(r => conversation === undefined || r.source.conversationId === `api:${conversation}`); },
     task: async (_u: string, id: string) => view(records.find(r => r.requestId === id)!),
+    chatProgress: () => [], chatSteers: () => [],
   });
   const list = await (await call(api, "GET", "/conversations")).json() as { conversations: Array<Record<string, unknown>> };
   expect(list.conversations.map(c => c.id)).toEqual(["beta", "alpha"]);

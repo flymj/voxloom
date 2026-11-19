@@ -103,7 +103,8 @@
     "entry",
     "modelId",
     "modelSource",
-    "ownerLabel"
+    "ownerLabel",
+    "thinkingEffort"
   ],
   "basePath": "/api/agent/v1",
   "bundles": {
@@ -393,6 +394,9 @@
   },
   "models": {
     "max": 128,
+    "optionalRowKeys": [
+      "reasoning"
+    ],
     "rowKeys": [
       "default",
       "label",

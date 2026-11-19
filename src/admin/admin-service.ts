@@ -173,6 +173,8 @@ export interface ModelReasoningProfile {
   param_format: "openai_reasoning_effort" | "moonshot_reasoning_effort";
   levels: string[];
   default?: string;
+  /** False when the model must keep thinking on (e.g. GLM): an app must not offer "off". */
+  off_allowed?: boolean;
 }
 
 export type AdminChannelConnection = Pick<
@@ -3422,6 +3424,7 @@ export class AdminService {
         ...(typeof surfaced.default === "string" && levels.includes(surfaced.default)
           ? { default: surfaced.default }
           : {}),
+        ...(typeof surfaced.off_allowed === "boolean" ? { off_allowed: surfaced.off_allowed } : {}),
       };
     }
     return profiles;

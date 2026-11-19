@@ -73,7 +73,7 @@ test("model listing exposes surfaced string effort levels without raw profile me
         } },
       };
       if (method === "runtime.config.coding_models") return { models: [
-        { model_id: "bailian:qwen3.8-27b", reasoning_profile: { param_format: "openai_reasoning_effort", levels: ["low", "medium", "xhigh", "private-ref"], default: "xhigh", source: "heuristic", credential_ref: "private-ref" } },
+        { model_id: "bailian:qwen3.8-27b", reasoning_profile: { param_format: "openai_reasoning_effort", levels: ["low", "medium", "xhigh", "private-ref"], default: "xhigh", source: "heuristic", credential_ref: "private-ref", off_allowed: false } },
         { model_id: "moonshot:kimi-k3", reasoning_profile: { param_format: "moonshot_reasoning_effort", levels: { low: 1024, high: 8192, max: 16384 }, default: "max" } },
         { model_id: "anthropic:claude", reasoning_profile: { param_format: "anthropic_thinking", levels: ["low", "high"], default: "high" } },
       ] };
@@ -87,7 +87,7 @@ test("model listing exposes surfaced string effort levels without raw profile me
   const models = await response.json() as Record<string, any>;
   expect(models.catalog["bailian:qwen3.8-27b"].reasoning_profile).toBeUndefined();
   expect(models.reasoningProfiles).toEqual({
-    "bailian:qwen3.8-27b": { param_format: "openai_reasoning_effort", levels: ["low", "medium", "xhigh"], default: "xhigh" },
+    "bailian:qwen3.8-27b": { param_format: "openai_reasoning_effort", levels: ["low", "medium", "xhigh"], default: "xhigh", off_allowed: false },
     "moonshot:kimi-k3": { param_format: "moonshot_reasoning_effort", levels: ["low", "high", "max"], default: "max" },
   });
   expect(JSON.stringify(models)).not.toContain("private-ref");

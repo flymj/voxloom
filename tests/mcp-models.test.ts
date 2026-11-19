@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { prepareAccountTenant } from "../src/accounts/tenant-layout.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { writeProvisionsStateRoot, writeSharedProvisionsRoot } from "../src/config/provisions.ts";
-import { listTenantModels } from "../src/mcp/inbound/models.ts";
+import { listTenantModels, withReasoningProfiles } from "../src/mcp/inbound/models.ts";
 import { executeInboundTool } from "../src/mcp/inbound/execute.ts";
 
 const roots: string[] = [];
@@ -20,6 +20,19 @@ function fixture() {
   const file = join(tenant.runtimeDataDir, "runtime-models.json");
   return { paths, tenant, file };
 }
+
+test("withReasoningProfiles marks only models with a profile, and never mutates the rows", () => {
+  const rows = [{ modelId: "a", label: "A", default: true }, { modelId: "b", label: "B", default: false }];
+  const marked = withReasoningProfiles(rows, {
+    a: { levels: ["none", "low", "high"], default: "low", off_allowed: false },
+    b: { levels: [] },
+  });
+  expect(marked[0]).toEqual({ modelId: "a", label: "A", default: true, reasoning: { levels: ["none", "low", "high"], default: "low", offAllowed: false } });
+  expect(marked[1]).toEqual({ modelId: "b", label: "B", default: false });
+  expect(rows[0]).toEqual({ modelId: "a", label: "A", default: true });
+  // off_allowed true/absent means off is allowed: the flag only crosses when it forbids off.
+  expect(withReasoningProfiles([{ modelId: "a" }], { a: { levels: ["low"], off_allowed: true } })[0]!.reasoning).toEqual({ levels: ["low"] });
+});
 
 test("model discovery identifies exact managed models, not colliding private provider names", () => {
   const f = fixture();
