@@ -9,6 +9,7 @@ import { idSchema } from "../domain.ts";
 import { agentHomePath } from "../workspaces/agent-workspaces.ts";
 import type { AgentSkillSourceResolver, ResolvedAgentSkillSource } from "./agent-skill-manager.ts";
 import { extractSkillArchive } from "./skill-archive.ts";
+import { MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES } from "./agent-skill-store.ts";
 import { SkillLibraryError, type SkillLibraryErrorCode } from "./skill-library.ts";
 import { resolveSkillLink, SkillLinkError, skillRedirectAllowed, type SkillLinkResult } from "./skill-link.ts";
 
@@ -16,10 +17,10 @@ import { resolveSkillLink, SkillLinkError, skillRedirectAllowed, type SkillLinkR
 export class SkillSourceError extends SkillLibraryError {
   constructor(code: SkillLibraryErrorCode, message: string) { super(code, `${code}: ${message}`); this.name = "SkillSourceError"; }
 }
-const ARCHIVE_MAX_BYTES = 64 * 1024 * 1024;
+const ARCHIVE_MAX_BYTES = MAX_TOTAL_BYTES;
 const ARCHIVE_TIMEOUT_MS = 75_000;
 const ARCHIVE_MAX_REDIRECTS = 3;
-const SKILL_MD_MAX_BYTES = 1024 * 1024;
+const SKILL_MD_MAX_BYTES = MAX_FILE_BYTES;
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 const archiveExtension = (pathname: string): ".zip" | ".tar.gz" | ".tgz" | null => {
   const lower = pathname.toLowerCase();
@@ -107,7 +108,7 @@ function checkDownloadBudget(repository: string): void {
       else {
         if (!stat.isFile()) throw new Error("Skill Git download contains unsupported files");
         bytes += stat.size;
-        if (bytes > 128 * 1024 * 1024) throw new Error("Skill Git download limit exceeded (128 MiB)");
+        if (bytes > 2 * MAX_TOTAL_BYTES) throw new Error(`Skill Git download limit exceeded (${Math.round(2 * MAX_TOTAL_BYTES / (1024 * 1024))} MiB)`);
       }
     }
   };
@@ -142,7 +143,7 @@ async function downloadArchive(start: URL, directory: string, fetchImpl: SkillAr
   }
   if (!response.ok) throw new Error(`Skill archive download failed (HTTP ${response.status})`);
   const declared = Number(response.headers.get("content-length") ?? "");
-  if (Number.isFinite(declared) && declared > maxBytes) throw new Error("Skill archive exceeds the 64 MiB download limit");
+  if (Number.isFinite(declared) && declared > maxBytes) throw new Error(`Skill archive exceeds the ${Math.round(maxBytes / (1024 * 1024))} MiB download limit`);
   if (response.body === null) throw new Error("Skill archive response has no body");
   const extension = archiveExtension(current.pathname) ?? archiveExtension(start.pathname) ?? ".zip";
   const file = join(directory, policy.fileName ?? `archive${extension}`);
@@ -156,7 +157,7 @@ async function downloadArchive(start: URL, directory: string, fetchImpl: SkillAr
       const { done, value } = await reader.read();
       if (done) break;
       received += value.byteLength;
-      if (received > maxBytes) { void reader.cancel().catch(() => undefined); throw new Error("Skill archive exceeds the 64 MiB download limit"); }
+      if (received > maxBytes) { void reader.cancel().catch(() => undefined); throw new Error(`Skill archive exceeds the ${Math.round(maxBytes / (1024 * 1024))} MiB download limit`); }
       hash.update(value);
       writeSync(fd, value);
     }
@@ -338,14 +339,14 @@ export function createAgentSkillSourceResolver(paths: VoxLoomPaths, options: Age
         const path = sub ? match![5]!.slice(sub.length + 1) : match![5]!;
         if ((sub && !match![5]!.startsWith(`${sub}/`)) || subdirectory(path) !== path || !path || path.split("/").includes(".git") || path.split("/").length > 33) throw new Error("Invalid Skill Git package path");
         const size = Number(match![4]); total += size;
-        if (size > 8 * 1024 * 1024 || total > 64 * 1024 * 1024 || files.length >= 1024) throw new Error("Skill Git package exceeds package limits");
+        if (size > MAX_FILE_BYTES || total > MAX_TOTAL_BYTES || files.length >= MAX_FILES) throw new Error("Skill Git package exceeds package limits");
         files.push({ path, oid: match![3]!, size, mode: match![1] === "100755" ? 0o700 : 0o600 });
       }
       if (!files.some(file => file.path === "SKILL.md" || (options.allowCollection === true && file.path.endsWith("/SKILL.md")))) throw new Error("Skill Git subdirectory must contain SKILL.md");
       mkdirSync(output, { mode: 0o700 });
       for (const file of files) {
         signal.throwIfAborted();
-        const content = await inRepo(["cat-file", "blob", file.oid], 8 * 1024 * 1024 + 1024);
+        const content = await inRepo(["cat-file", "blob", file.oid], MAX_FILE_BYTES + 1024);
         if (content.length !== file.size) throw new Error("Skill Git resource size changed");
         const target = join(output, file.path); mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
         writeFileSync(target, content, { flag: "wx", mode: file.mode });

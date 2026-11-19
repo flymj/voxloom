@@ -77,7 +77,7 @@ const messages = Object.freeze({
   skill_update_unavailable: "这个 Skill 没有可更新的来源（不是从链接导入，或来源中已找不到它），请重新导入。",
   skill_archive_invalid: "压缩包无效：只支持 .zip、.tar.gz、.tgz，且不能含越界路径、符号链接或过大的文件。",
   skill_not_found: "库里没有这个 Skill，请重新读取。",
-  payload_too_large: "上传内容超过 64 MiB 上限。",
+  payload_too_large: "上传内容超过 512 MiB 上限。",
   upload_invalid: "上传内容无法识别，请重新选择文件。",
   multipart_required: "上传格式不正确，请重试。",
   owner_forbidden: "只能管理自己的 Skill 库。",

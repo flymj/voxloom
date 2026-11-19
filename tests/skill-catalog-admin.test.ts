@@ -467,10 +467,10 @@ test("own source packages can be applied in account mode without publishing path
   expect(JSON.stringify(result.body)).not.toContain(f.root);
 });
 
-test("an aggregate 64 MiB source inspection budget cannot be reset for each selected package", async () => {
+test("an aggregate 512 MiB source inspection budget cannot be reset for each selected package", async () => {
   const f = fixture(); const service = await helper(f);
   const sources = [];
-  const bytes = Buffer.alloc(8 * 1024 * 1024 - 1024, 1);
+  const bytes = Buffer.alloc(64 * 1024 * 1024 - 1024, 1);
   for (let i = 0; i < 9; i++) {
     const selected = await source(f, `large-${i}`, `large-${i}`);
     const directory = join(f.paths.root, "projects", selected.relativePath);
@@ -480,7 +480,7 @@ test("an aggregate 64 MiB source inspection budget cannot be reset for each sele
   await expect(service.apply(f.agent.agentId, { expectedRevision: 1, sources, retained: [] })).rejects.toMatchObject({ code: "inspection_limit", status: 413, installedUnselected: [] });
   expect(existsSync(f.store.locations(f.agent.agentId).snapshotsDir)).toBe(false);
   expect(f.registry.getAgent(f.agent.agentId)).toMatchObject({ revision: 1, skills: [] });
-}, 15_000);
+}, 30_000);
 
 test("all selected snapshots are prepared before any install, including staged digest confirmation", async () => {
   const f = fixture(); const host = await server(f);

@@ -60,7 +60,7 @@ export function openAddSkillDrawer(options: AddDrawerOptions): { close(): void }
     picker.setAttribute("accept", mode.value === "archive" ? ".zip,.tar.gz,.tgz" : mode.value === "skill_md" ? ".md" : "");
   }
   mode.addEventListener("change", configurePicker);
-  const fileRow = field("选择文件", picker, "单次上传最大 64 MiB。同名 Skill 在预览中逐项选择是否覆盖。");
+  const fileRow = field("选择文件", picker, "单次上传最大 512 MiB。同名 Skill 在预览中逐项选择是否覆盖。");
   uploadBox.append(field("上传方式", mode), fileRow);
 
   const targetBox = el("fieldset", "vs-target");

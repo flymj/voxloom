@@ -137,7 +137,7 @@ describe("skills.fetch on the parent", () => {
     for (let page = first; page.next !== null;) { page = readSkillPackagePage(fat, page.next); paths.push(...page.files.map(f => f.path)); }
     expect(paths).toEqual(["f0.bin", "f1.bin", "f2.bin", "f3.bin", "SKILL.md"]);
     // Oversized single file / too many files / symlink are refused.
-    const huge = makeSource("huge-skill", "H", { "h.bin": "h".repeat(8 * 1024 * 1024 + 1) });
+    const huge = makeSource("huge-skill", "H", { "h.bin": "h".repeat(64 * 1024 * 1024 + 1) });
     expect(() => readSkillPackagePage(huge, 0)).toThrow(SkillFetchError);
     const many = makeSource("many-skill", "M", Object.fromEntries(Array.from({ length: 1030 }, (_, i) => [`m${i}.txt`, "m"])));
     expect(() => readSkillPackagePage(many, 0)).toThrow(SkillFetchError);

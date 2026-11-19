@@ -418,7 +418,7 @@ describe("AgentSkillStore", () => {
     expect(() => store.install(AGENT_A, linked)).toThrow(/symbolic link/i);
 
     const oversized = skillSource(sourceRoot, "oversized-skill", "instructions");
-    writeFileSync(join(oversized, "large.bin"), Buffer.alloc(8 * 1024 * 1024 + 1));
+    writeFileSync(join(oversized, "large.bin"), Buffer.alloc(64 * 1024 * 1024 + 1));
     expect(() => store.install(AGENT_A, oversized)).toThrow(/large|size/i);
 
     const tooDeep = skillSource(sourceRoot, "too-deep", "instructions");

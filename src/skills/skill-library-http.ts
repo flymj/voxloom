@@ -17,10 +17,11 @@ import { accountJson, readAccountJson, AccountHttpError } from "../accounts/http
 import { prepareAccountTenant } from "../accounts/tenant-layout.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import { skillArchiveKind } from "./skill-archive.ts";
+import { MAX_TOTAL_BYTES } from "./agent-skill-store.ts";
 import { SkillLibrary, SkillLibraryError, type SkillLibrarySource } from "./skill-library.ts";
 
 /** One uploaded package (archive, folder or SKILL.md) is at most this large. */
-export const SKILL_UPLOAD_MAX_BYTES = 64 * 1024 * 1024;
+export const SKILL_UPLOAD_MAX_BYTES = MAX_TOTAL_BYTES;
 /** Request cap for the upload route: the package plus multipart framing. */
 export const SKILL_UPLOAD_BODY_LIMIT = SKILL_UPLOAD_MAX_BYTES + 1024 * 1024;
 const MAX_UPLOAD_FILES = 2048;
@@ -240,7 +241,7 @@ export function createSkillLibraryHandler(options: SkillLibraryHttpOptions): (re
           if (commit === null) { results.set(entry.name, { updateAvailable: null, error: "skill_ref_not_found" }); return; }
           latest.commit = commit;
         } else if (record.provenance.kind === "raw") {
-          // A raw SKILL.md is at most 1 MiB: fetching it is as cheap as a HEAD request and gives a real digest.
+          // A raw SKILL.md is a single file within the package file cap: fetching it gives a real digest.
           const fetched = await resolver.resolve({ subjectId: randomUUID(), source: record.provenance.source, signal: timeout });
           try { const sha = fetched.provenance.kind === "raw" ? fetched.provenance.sha256 : undefined; if (sha !== undefined) latest.sha256 = sha; } finally { await fetched.cleanup?.(); }
         } else return; // Archives can be large; their update state stays unknown (null).

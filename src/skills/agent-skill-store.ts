@@ -43,8 +43,8 @@ import {
 } from "./skill-access.ts";
 
 export const MAX_FILES = 1024;
-export const MAX_FILE_BYTES = 8 * 1024 * 1024;
-export const MAX_TOTAL_BYTES = 64 * 1024 * 1024;
+export const MAX_FILE_BYTES = 64 * 1024 * 1024;
+export const MAX_TOTAL_BYTES = 512 * 1024 * 1024;
 export const MAX_DEPTH = 32;
 const RESERVED_BUILTIN_NAMES = new Set(builtinSkillIndex().map(skill => skill.name));
 

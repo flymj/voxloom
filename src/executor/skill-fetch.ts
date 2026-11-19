@@ -31,7 +31,7 @@ export const skillScopeWireSchema = z.object({
 }).strict();
 export type SkillScopeWire = z.infer<typeof skillScopeWireSchema>;
 
-/** One page is bounded well below the link frame limit (32 MiB incl. base64); a single file may be 8 MiB. */
+/** Multi-file pages stay well below the link frame limit; a single file may be 64 MiB and then rides its own page. */
 export const SKILL_FETCH_PAGE_BYTES = 12 * 1024 * 1024;
 const BASE64_FILE_MAX = Math.ceil(MAX_FILE_BYTES / 3) * 4 + 4;
 

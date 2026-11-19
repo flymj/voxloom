@@ -98,11 +98,11 @@ describe("SkillCatalogService read-only discovery", () => {
     expect(SKILL_CATALOG_LIMITS).toEqual({
       maxEntries: 2000,
       maxDepth: 8,
-      maxInspectedBytes: 64 * 1024 * 1024,
+      maxInspectedBytes: 512 * 1024 * 1024,
     });
     expect(Object.isFrozen(SKILL_CATALOG_LIMITS)).toBe(true);
     for (const limits of [
-      { maxEntries: 2001 }, { maxDepth: 9 }, { maxInspectedBytes: 64 * 1024 * 1024 + 1 },
+      { maxEntries: 2001 }, { maxDepth: 9 }, { maxInspectedBytes: 512 * 1024 * 1024 + 1 },
       { maxEntries: -1 }, { maxDepth: Number.NaN }, { maxInspectedBytes: 1.5 },
     ]) await expect(catalog(f, f.roots, limits)).rejects.toThrow(/limit/i);
   });

@@ -51,8 +51,8 @@ The source is an existing local directory, not a Git URL or archive. Its
 lowercase letters, digits and hyphens. Select at most 64 Skills per Agent. `--name`, if supplied, must match that
 manifest name. Packages may include instructions, scripts and resources;
 symlinks and special files are rejected. Each package is limited to 1024 files,
-8 MiB per file, 64 MiB total, and 32 directory levels. A selected scope is also
-limited to 16,384 filesystem entries and 128 MiB across all packages. Account console sources must lie within that account's project
+64 MiB per file, 512 MiB total, and 32 directory levels. A selected scope is also
+limited to 16,384 filesystem entries and 1 GiB across all packages. Account console sources must lie within that account's project
 resource root or an operator-approved shared discovery directory. Credentials belong in account-managed configuration, not in a
 Skill package.
 
@@ -135,7 +135,7 @@ without a worktree checkout, hooks, working-tree clean/smudge filters, or
 submodules; temporary downloads are removed.
 The Git operation has a 75-second deadline and respects Run cancellation. Its
 temporary bare repository is checked during transfer and after each Git command
-against 128 MiB / 16,384 entries; exceeding either aborts and removes the download.
+against 1 GiB / 16,384 entries; exceeding either aborts and removes the download.
 This periodic check is not a kernel disk quota. Exported package limits still apply.
 
 Local sources use absolute paths. Account workers accept account project sources
