@@ -5,7 +5,7 @@ import { basename, isAbsolute, join, parse, relative, resolve, sep } from "node:
 import type { VoxLoomPaths } from "../config/paths.ts";
 import { readSharedSkillRoots } from "../config/skill-roots.ts";
 import { idSchema } from "../domain.ts";
-import { AgentSkillInspectionError, inspectAgentSkillPackage } from "./agent-skill-store.ts";
+import { AgentSkillInspectionError, inspectAgentSkillPackage, MAX_TOTAL_BYTES } from "./agent-skill-store.ts";
 
 export interface SkillCatalogLimits {
   maxEntries: number;
@@ -16,7 +16,7 @@ export interface SkillCatalogLimits {
 export const SKILL_CATALOG_LIMITS: Readonly<SkillCatalogLimits> = Object.freeze({
   maxEntries: 2000,
   maxDepth: 8,
-  maxInspectedBytes: 64 * 1024 * 1024,
+  maxInspectedBytes: MAX_TOTAL_BYTES,
 });
 
 /** Trusted server configuration only; paths never appear in catalog DTOs. */

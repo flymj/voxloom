@@ -74,12 +74,12 @@ describe("zip extraction", () => {
     for (let i = 0; i < 1100; i += 1) entries.push({ name: `f${i}`, data: "x", method: 0 });
     refused(zipFile(entries), /more than 1024/);
   });
-  test("refuses entries over 8 MiB", () => refused(zipFile([ok, { name: "big", data: Buffer.alloc(8 * 1024 * 1024 + 1, 1) }]), /too large/));
-  test("refuses total over 64 MiB", () => {
+  test("refuses entries over 64 MiB", () => refused(zipFile([ok, { name: "big", data: Buffer.alloc(64 * 1024 * 1024 + 1, 1) }]), /too large/));
+  test("refuses total over 512 MiB", () => {
     const entries: ZipEntry[] = [ok];
-    for (let i = 0; i < 9; i += 1) entries.push({ name: `b${i}`, data: Buffer.alloc(7.5 * 1024 * 1024, i + 1), method: 0 });
+    for (let i = 0; i < 9; i += 1) entries.push({ name: `b${i}`, data: Buffer.alloc(60 * 1024 * 1024, i + 1), method: 0 });
     refused(zipFile(entries), /too large/);
-  });
+  }, 30_000);
   test("refuses high compression ratio", () => refused(zipFile([ok, { name: "z", data: Buffer.alloc(2 * 1024 * 1024) }]), /ratio/));
   test("refuses depth over 32", () => refused(zipFile([ok, { name: `${Array(33).fill("d").join("/")}/f`, data: "x" }]), /deeper/));
   test("refuses declared size lies", () => refused(zipFile([{ ...ok, lieSize: 3 }]), /size|inflated/));
@@ -118,7 +118,7 @@ describe("tar.gz extraction", () => {
     refused(tgz([{ name: "SKILL.md", data: SKILL_MD() }, { name: "d", data: "1" }, { name: "d", data: "2" }]), /duplicate/);
   });
   test("refuses oversize entry, too many entries, high ratio", () => {
-    refused(tgz([{ name: "SKILL.md", data: SKILL_MD() }, { name: "big", data: randomBytes(8 * 1024 * 1024 + 1) }]), /too large/);
+    refused(tgz([{ name: "SKILL.md", data: SKILL_MD() }, { name: "big", data: randomBytes(64 * 1024 * 1024 + 1) }]), /too large/);
     const many = [{ name: "SKILL.md", data: SKILL_MD() }];
     for (let i = 0; i < 1100; i += 1) many.push({ name: `f${i}`, data: "x" });
     refused(tgz(many), /more than 1024/);

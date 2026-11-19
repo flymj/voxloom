@@ -205,9 +205,9 @@ describe("single SKILL.md files", () => {
     const result = await f.run("https://skills.corp.example/a/SKILL.md", { allowedHosts: hosts, fetch: async () => respond("---\ndescription: x\n---\nbody") });
     expect(result.entries).toEqual([]); expect(result.failures[0]!.message).toContain("name");
   });
-  test("files above 1 MiB are refused", async () => {
+  test("files above 64 MiB are refused", async () => {
     const f = fixture();
-    expect(await rejected(f.run("https://skills.corp.example/a/SKILL.md", { allowedHosts: hosts, fetch: async () => respond(SKILL_MD("big") + "x".repeat(1024 * 1024)) }))).not.toBe("none");
+    expect(await rejected(f.run("https://skills.corp.example/a/SKILL.md", { allowedHosts: hosts, fetch: async () => respond(SKILL_MD("big") + "x".repeat(64 * 1024 * 1024)) }))).not.toBe("none");
     expect(f.names()).toEqual([]);
   });
   test("a cross-host redirect is denied, including github to codeload", async () => {

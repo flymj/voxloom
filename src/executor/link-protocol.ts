@@ -32,7 +32,8 @@ import { z } from "zod";
 // v2 carries request profiles through strict model config and private dispatch schemas.
 export const LINK_PROTOCOL_VERSION = 2;
 // A full admitted body can need six JSON bytes per UTF-16 unit; leave room for its envelope.
-export const MAX_FRAME_BYTES = 32 * 1024 * 1024;
+// Also carries one base64 skill file of up to 64 MiB (~85 MiB encoded) in a single fetch page.
+export const MAX_FRAME_BYTES = 128 * 1024 * 1024;
 export const STREAM_WINDOW = 64;
 
 export const LINK_ERROR_CODES = [

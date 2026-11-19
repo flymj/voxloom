@@ -191,7 +191,7 @@ test("each failure code shows its Chinese text and no English leaks", async () =
   const expected: Record<string, string> = {
     skill_link_invalid: "无法识别这个链接", skill_ref_not_found: "分支或标签不存在", skill_link_not_skill_md: "没有指向 SKILL.md",
     skill_source_unreachable: "下载 ZIP 后改用「上传」", skill_source_denied: "该来源不允许使用", skill_invalid: "Skill 内容无效",
-    skill_exists: "库里已有同名 Skill", payload_too_large: "64 MiB", skill_source_unavailable: "无法读取来源", skill_archive_invalid: "压缩包无效",
+    skill_exists: "库里已有同名 Skill", payload_too_large: "512 MiB", skill_source_unavailable: "无法读取来源", skill_archive_invalid: "压缩包无效",
   };
   for (const [code, chinese] of Object.entries(expected)) {
     const h = await open({ other: (path) => path === "/skill-library/import/preview" ? apiError(code, code === "payload_too_large" ? 413 : 400, "English server message " + code) : undefined });

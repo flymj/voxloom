@@ -77,7 +77,7 @@ test("Git source stops oversized repository downloads and removes the temporary 
       if (args.includes("fetch")) {
         const { truncateSync } = await import("node:fs");
         const large = join(repository, "objects", "pack", "over-budget.pack");
-        writeFileSync(large, ""); truncateSync(large, 129 * 1024 * 1024);
+        writeFileSync(large, ""); truncateSync(large, 1025 * 1024 * 1024);
         return Buffer.alloc(0);
       }
       return runSkillGit(args, options);

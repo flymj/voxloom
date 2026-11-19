@@ -60,9 +60,9 @@ describe("https archive source", () => {
   });
   test("size cap by content-length and by streamed bytes", async () => {
     const big = new Uint8Array(2048);
-    await expect(resolve(async () => respond(big, { headers: { "content-length": "999999999" } }), "https://h.example/x.zip", {}, { archiveMaxBytes: 1024 })).rejects.toThrow("64 MiB");
+    await expect(resolve(async () => respond(big, { headers: { "content-length": "999999999" } }), "https://h.example/x.zip", {}, { archiveMaxBytes: 1024 * 1024 })).rejects.toThrow("1 MiB");
     const stream = new ReadableStream<Uint8Array>({ pull(c) { c.enqueue(new Uint8Array(512)); }, });
-    await expect(resolve(async () => new Response(stream), "https://h.example/x.zip", {}, { archiveMaxBytes: 1024 })).rejects.toThrow("64 MiB");
+    await expect(resolve(async () => new Response(stream), "https://h.example/x.zip", {}, { archiveMaxBytes: 1024 * 1024 })).rejects.toThrow("1 MiB");
   });
   test("timeout aborts a hung download", async () => {
     const hung: SkillArchiveFetch = (_url, init) => new Promise((_ok, fail) => init.signal.addEventListener("abort", () => fail(init.signal.reason)));

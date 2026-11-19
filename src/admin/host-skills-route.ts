@@ -52,7 +52,7 @@ export function hostSkillsFailure(error: unknown): { status: number; body: Recor
     || (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError"))) {
     return refuse(400, { code: "skill_source_unreachable", message: "That Skill source could not be fetched." });
   }
-  if (/package (total size is too large|contains too many files)|exceeds (the 64 MiB download limit|package limits)|download limit exceeded/u.test(message)) {
+  if (/package (total size is too large|contains too many files)|exceeds (the \d+ MiB download limit|package limits)|download limit exceeded/u.test(message)) {
     return refuse(400, { code: "skill_too_large", message: "That Skill package is too large." });
   }
   if (code === "skill_link_invalid" || code === "skill_link_not_skill_md" || code === "skill_archive_invalid" || code === "skill_invalid"

@@ -86,7 +86,7 @@ test("same name needs force; stable error codes for invalid, bad paths, bad mult
   expect((await post(h.rootHandler, "", formOf([["archive", file("a.zip", "x")], ["skill_md", file("SKILL.md", "x")]]))!)!.status).toBe(400);
   const json = await h.rootHandler(new Request(url("/upload"), { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }));
   expect([json!.status, (await json!.json() as any).code]).toEqual([415, "multipart_required"]);
-  const big = await h.rootHandler(new Request(url("/upload"), { method: "POST", headers: { "content-type": "multipart/form-data; boundary=x", "content-length": String(70 * 1024 * 1024) }, body: "x" }));
+  const big = await h.rootHandler(new Request(url("/upload"), { method: "POST", headers: { "content-type": "multipart/form-data; boundary=x", "content-length": String(514 * 1024 * 1024) }, body: "x" }));
   expect([big!.status, (await big!.json() as any).code]).toEqual([413, "payload_too_large"]);
   expect((await h.rootHandler(new Request(url("?owner=account:nobody")))!)!.status).toBe(404);
   expect((await h.rootHandler(new Request(url("?owner=bogus")))!)!.status).toBe(400);
