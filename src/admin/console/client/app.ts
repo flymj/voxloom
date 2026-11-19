@@ -267,6 +267,10 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       if (epoch !== generation || session.view().busy) return;
       token.value = ""; void session.login({ mode: "operator", useSavedToken: true });
     }));
+    if (view.mode === "login" && view.canUseSavedOperator) fields.append(button("免密登录个人账号", () => {
+      if (epoch !== generation || session.view().busy) return;
+      void session.switchToPersonal().then(url => { window.location.assign(url); }, error => { message.textContent = errorMessage(error); message.hidden = false; });
+    }));
     form.addEventListener("submit", event => {
       event.preventDefault(); if (epoch !== generation || session.view().busy) return;
       const mode: AuthMode = view.mode;
@@ -592,6 +596,14 @@ export function startConsole(root: HTMLElement, fragmentToken?: string) {
       app.addEventListener("click", (event: Event) => { let node = event.target as Node | null; while (node && node !== person) node = node.parentNode; if (!node) setMenu(false); });
       app.addEventListener("keydown", (event: KeyboardEvent) => { if (event.key === "Escape" && !menu.hidden) { setMenu(false); trigger.focus(); } });
       bottom.append(person); sidebar.append(help, bottom);
+    } else {
+      const bottom = el("div", "rail-bottom");
+      const switchBtn = button("切换到个人账号", () => {
+        if (!current(epoch)) return;
+        void session.switchToPersonal().then(url => { window.location.assign(url); }, error => { notice(errorMessage(error)); });
+      }, "button");
+      bottom.append(switchBtn);
+      sidebar.append(bottom);
     }
     const main = el("div", "shell"), topbar = el("header", "topbar");
     const identity = view.operator ? "平台操作者" : view.user?.displayName || view.user?.username || "";

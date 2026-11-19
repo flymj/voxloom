@@ -411,6 +411,19 @@ export function createSessionController(deps: SessionDependencies) {
       if (disposed || state.status !== "ready") throw new ApiError(0, "session_not_ready", "请先完成登录。");
       return raw.request(path, options);
     },
+    async switchToPersonal(): Promise<string> {
+      const token = readStored(storage, sessionKeys.token) || undefined;
+      const response = await fetch("/api/admin/v1/personal-login-link", {
+        method: "POST",
+        headers: { "content-type": "application/json", ...(token === undefined ? {} : { authorization: `Bearer ${token}` }) },
+        body: "{}",
+      });
+      const data = await response.json().catch(() => ({})) as { url?: unknown; message?: unknown };
+      if (!response.ok || typeof data.url !== "string") {
+        throw new ApiError(response.status, "personal_login_unavailable", typeof data.message === "string" ? data.message : "当前环境不支持一键切换个人账号。");
+      }
+      return data.url;
+    },
     dispose(): void {
       if (disposed) return;
       disposed = true;
