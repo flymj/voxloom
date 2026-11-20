@@ -99,6 +99,15 @@ export interface McpToolResult {
   structuredContent?: Record<string, unknown>;
 }
 
+export interface McpTransportClient {
+  initialize(signal?: AbortSignal): Promise<McpServerInfo | null>;
+  listTools(options?: { signal?: AbortSignal }): Promise<McpTool[]>;
+  callTool(name: string, args?: Record<string, unknown>, options?: { signal?: AbortSignal }): Promise<McpToolResult>;
+  ping(options?: { signal?: AbortSignal }): Promise<void>;
+  redact(text: string): string;
+  close(): Promise<void>;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }

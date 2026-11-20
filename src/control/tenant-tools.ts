@@ -1,7 +1,7 @@
 import { executeTenantAgentTool, type TenantAgentWriteDeps } from "./agent-writes.ts";
 import { executeImportAgentBundle } from "../agents/bundle/tenant-import.ts";
 import { DEFAULT_AGENT_SERVICE_PROFILE } from "../domain.ts";
-import { TENANT_AGENT_WRITE_TOOLS, TENANT_CONVERSATION_TOOLS, TENANT_INTERNAL_TOOLS, TENANT_SKILL_TOOLS, toolError, type McpPrincipal, type ToolOutcome } from "./catalog.ts";
+import { TENANT_AGENT_WRITE_TOOLS, TENANT_CONVERSATION_TOOLS, TENANT_INTERNAL_TOOLS, TENANT_SKILL_TOOLS, TENANT_TEAM_TOOLS, toolError, type McpPrincipal, type ToolOutcome } from "./catalog.ts";
 import { executeTenantInstallationTool, type WorkbenchThreadOpener } from "./installation-writes.ts";
 
 export interface TenantToolDeps extends TenantAgentWriteDeps {
@@ -88,7 +88,9 @@ function executeTenantInternalA2a(name: string, args: Record<string, unknown>, p
 
 /** Routes a tenant-executed tool to the Agent-definition writes or the conversation tools. */
 export async function executeTenantTool(name: string, args: Record<string, unknown>, principal: McpPrincipal, deps: TenantToolDeps): Promise<ToolOutcome> {
-  if (TENANT_AGENT_WRITE_TOOLS.has(name) || TENANT_SKILL_TOOLS.has(name)) return await executeTenantAgentTool(name, args, principal, deps);
+  if (TENANT_AGENT_WRITE_TOOLS.has(name) || TENANT_SKILL_TOOLS.has(name) || TENANT_TEAM_TOOLS.has(name)) {
+    return await executeTenantAgentTool(name, args, principal, deps);
+  }
   if (name === "import_agent_bundle") return await executeImportAgentBundle(args, principal, deps);
   if (TENANT_INTERNAL_TOOLS.has(name)) return executeTenantInternalA2a(name, args, principal, deps);
   if (TENANT_CONVERSATION_TOOLS.has(name)) {

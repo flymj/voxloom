@@ -251,7 +251,8 @@ test("import reuses a platform MCP server with the same URL and never attaches a
   expect(byId.docs).toMatchObject({ platformServerId: "docs", created: false });
   expect(byId.gitlab!.created).toBe(true);
   expect(byId.gitlab!.platformServerId).not.toBe("gitlab");
-  expect(getMcpServer(f.paths, "gitlab").url).toBe("https://elsewhere.example.test/mcp");
+  const gitlabCfg = getMcpServer(f.paths, "gitlab");
+  expect(gitlabCfg.transport === "streamable-http" ? gitlabCfg.url : undefined).toBe("https://elsewhere.example.test/mcp");
   expect(f.admin.agent(result.agent.agentId).mcpServers).toEqual([byId.gitlab!.platformServerId, "docs"]);
 });
 

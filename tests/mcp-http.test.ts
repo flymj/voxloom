@@ -85,11 +85,13 @@ test("operator: create, ack for write, update in place, list, delete; bearer is 
   // Plain http is allowed for any host, private or public.
   const remoteHttp = await f.call("/mcp/servers/remote-http", "PUT", body(up, { url: "http://10.1.2.3/mcp", bearer: TOKEN }));
   expect(remoteHttp.status).toBe(201);
-  expect(readSettings(f.paths).mcpServers.find(item => item.serverId === "remote-http")?.url).toBe("http://10.1.2.3/mcp");
+  const remoteCfg = readSettings(f.paths).mcpServers.find(item => item.serverId === "remote-http");
+  expect(remoteCfg?.transport === "streamable-http" ? remoteCfg.url : undefined).toBe("http://10.1.2.3/mcp");
   expect((await f.call("/mcp/servers/remote-http", "DELETE", {})).status).toBe(204);
   const publicHttp = await f.call("/mcp/servers/public-http", "PUT", body(up, { url: "http://example.com/mcp" }));
   expect(publicHttp.status).toBe(201);
-  expect(readSettings(f.paths).mcpServers.find(item => item.serverId === "public-http")?.url).toBe("http://example.com/mcp");
+  const publicCfg = readSettings(f.paths).mcpServers.find(item => item.serverId === "public-http");
+  expect(publicCfg?.transport === "streamable-http" ? publicCfg.url : undefined).toBe("http://example.com/mcp");
   expect((await f.call("/mcp/servers/public-http", "DELETE", {})).status).toBe(204);
   // A private endpoint is refused until the owner explicitly acknowledges it.
   const noAck = await f.callRaw("/mcp/servers/no-ack", "PUT", { label: "No ack", url: up.url, auth: { kind: "none" }, readOnly: true });
@@ -515,7 +517,8 @@ test("secret headers: PUT is write-only, names live in settings, values only in 
   });
   expect(typeof view.credential.headers[0].updatedAt).toBe("number");
   // settings hold names, never values
-  expect(readSettings(f.paths).mcpServers[0]!.secretHeaderNames).toEqual(["X-API-Key", "X-Tenant"]);
+  const firstCfg = readSettings(f.paths).mcpServers[0]!;
+  expect(firstCfg.transport === "streamable-http" ? firstCfg.secretHeaderNames : undefined).toEqual(["X-API-Key", "X-Tenant"]);
   for (const secret of [KEY1, TENANT]) expect(settingsText(f.paths)).not.toContain(secret);
   expect(f.store().getMcpCredential("keyed")).toMatchObject({ kind: "headers", headers: { "X-API-Key": KEY1, "X-Tenant": TENANT } });
   // listing, available and tools never carry a value
@@ -587,7 +590,8 @@ test("secret headers: bearer plus headers; rotating the bearer keeps the headers
   // dropping the name from the declared set drops its value
   const shrunk = await f.call("/mcp/servers/both", "PUT", body(up, { secretHeaderNames: [] }));
   expect(shrunk.status).toBe(200);
-  expect(readSettings(f.paths).mcpServers[0]!.secretHeaderNames).toBeUndefined();
+  const shrunkCfg = readSettings(f.paths).mcpServers[0]!;
+  expect(shrunkCfg.transport === "streamable-http" ? shrunkCfg.secretHeaderNames : undefined).toBeUndefined();
   expect(f.store().getMcpCredential("both")!.headers).toBeUndefined();
   expect(f.store().getMcpCredential("both")).toMatchObject({ kind: "bearer", accessToken: "rotated-bearer-token-0002" });
   // forbidden names are refused with a field message and no secret echo

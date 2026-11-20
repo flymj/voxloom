@@ -10,6 +10,7 @@ import {
   type McpAuditLine,
   type McpGrantBudget,
   type McpConfirmationPort,
+  type McpDryRunHook,
   type McpGrantRestriction,
   type McpMountServerHandle,
   type McpRouteLine,
@@ -17,7 +18,7 @@ import {
 import { accountIntegrationEnvironment } from "../config/account-integrations.ts";
 import { WEB_ACCESS_SERVER_NAME, resolveWebAccessConfig } from "../web/access-config.ts";
 import { startWebAccessServer, type WebAccessServerHandle } from "../web/access-server.ts";
-import { McpClient, McpError, type McpTool } from "./client.ts";
+import { McpClient, McpError, type McpTool, type McpTransportClient } from "./client.ts";
 import {
   classifyTool, createMcpClient, declaredToolLevel, mcpLevelRank, mcpToolTier,
   type McpHighReason, type McpLevelSource, type McpServiceOptions, type McpToolLevel, type McpToolTier,
@@ -105,8 +106,12 @@ export interface McpMountHost {
     ownerAccountId: string;
     /** Group-shared grant: allow-listed read tools (and confirmed write tools), with guard and budgets; see `McpGrantRestriction`. */
     restrict?: McpGrantRestriction | undefined;
-    /** R13: a read-only Agent. The base servers are mounted with a read ceiling: tools judged above read are refused (`refused_level`). */
+    /**
+     * R13: a read-only Agent. The base servers are mounted with a read ceiling: tools judged above read are refused (`refused_level`).
+     */
     readCeiling?: boolean | undefined;
+    /** When set, write/high-risk MCP calls are intercepted before confirmation or upstream execution. */
+    dryRun?: McpDryRunHook | undefined;
     /** Re-checked on every list and call of the base servers; false revokes the run's access at once. */
     guard?: ((serverId: string, tool: string | null) => boolean) | undefined;
     /** Identity of the base servers when the grant is restricted (`shared`). */
@@ -143,6 +148,8 @@ export function createMcpMountHost(options: {
   confirmation?: McpConfirmationPort | undefined;
   service?: McpServiceOptions | undefined;
   webAccess?: true | { fetchImpl?: typeof fetch };
+  /** True only in personal host-env mode; multi-tenant / dedicated-executor deployments refuse stdio MCP. */
+  allowStdio?: boolean | undefined;
 }): McpMountHost {
   const tenants = new Map<string, OwnerScope>();
   // Throws for a malformed account id or an unsafe tenant directory: the caller fails closed.
@@ -178,22 +185,27 @@ export function createMcpMountHost(options: {
         tools: { allow: ["web_search", "web_fetch"] }, createdAt: new Date().toISOString() });
     } catch (error) { webServers.delete(owner); throw error; }
   };
-  const mountable = (item: McpServerConfig): boolean => item.profile !== "knowloom" && (!supportsWebAccess || item.serverId !== WEB_ACCESS_SERVER_NAME);
+  const allowStdio = options.allowStdio === true;
+  const mountable = (item: McpServerConfig): boolean =>
+    (item.transport !== "stdio" || allowStdio)
+    && (item.transport !== "streamable-http" || item.profile !== "knowloom")
+    && (!supportsWebAccess || item.serverId !== WEB_ACCESS_SERVER_NAME);
   const configs = (owner: string, scope: OwnerScope): McpServerConfig[] => [
     ...readSettings(scope.paths).mcpServers.filter(mountable), ...(webConfigs.has(owner) ? [webConfigs.get(owner)!] : []),
   ];
-  const clientFor = (owner: string, scope: OwnerScope, config: McpServerConfig): McpClient => {
+  const clientFor = (owner: string, scope: OwnerScope, config: McpServerConfig): McpTransportClient => {
     const web = webConfigs.get(owner);
-    if (web && config.serverId === WEB_ACCESS_SERVER_NAME && config.url === web.url) {
+    if (web && config.serverId === WEB_ACCESS_SERVER_NAME && config.transport === "streamable-http" && web.transport === "streamable-http" && config.url === web.url) {
       return new McpClient({ url: web.url, timeoutMs: web.timeoutMs,
         tokenProvider: { header: async () => `Bearer ${(await webServers.get(owner)!).token}` } });
     }
-    return createMcpClient(scope.credentials, config, options.service ?? {});
+    return createMcpClient(scope.credentials, config, { ...(options.service ?? {}), allowStdio });
   };
   // Raw tools/list per owner+server for a short while; tiers are recomputed from the current policy on every read.
   const toolCache = new Map<string, { at: number; tools: McpTool[] }>();
   const fetchTools = async (owner: string, scope: OwnerScope, config: McpServerConfig, signal: AbortSignal, fresh = false): Promise<McpTool[]> => {
-    const key = `${owner}\u0000${config.serverId}\u0000${config.url}`;
+    const endpointKey = config.transport === "stdio" ? `stdio:${config.command}\0${JSON.stringify(config.args)}` : config.url;
+    const key = `${owner}\u0000${config.serverId}\u0000${endpointKey}`;
     const cached = toolCache.get(key);
     if (!fresh && cached !== undefined && Date.now() - cached.at < TOOL_CACHE_MS) return cached.tools;
     if (!mcpCredentialComplete(config, scope.credentials.getMcpCredential(config.serverId))) throw new McpError("unauthorized", "not authenticated");
@@ -259,7 +271,7 @@ export function createMcpMountHost(options: {
         serverId: item.serverId,
         label: item.label,
         readOnly: item.readOnly,
-        credentialConfigured: mcpCredentialComplete(item, scope.credentials.getMcpCredential(item.serverId)) && item.auth.kind !== "none",
+        credentialConfigured: mcpCredentialComplete(item, scope.credentials.getMcpCredential(item.serverId)) && (item.auth.kind !== "none" || (item.transport === "stdio" && (item.secretEnvNames?.length ?? 0) > 0)),
       }));
     },
     async tools(ownerAccountId, serverId, signal, options) {
@@ -292,7 +304,7 @@ export function createMcpMountHost(options: {
         return { ok: false, reason: error instanceof McpError && error.code === "unauthorized" ? "unauthorized" : error instanceof McpError && error.code === "unreachable" ? "unreachable" : "failed" };
       }
     },
-    async prepare({ runRef, correlationId, principalAccountId, requesterSubjectId, serverIds, confirmation, ownerAccountId, restrict, readCeiling, guard, identity, layers, onRoute }) {
+    async prepare({ runRef, correlationId, principalAccountId, requesterSubjectId, serverIds, confirmation, ownerAccountId, restrict, readCeiling, dryRun, guard, identity, layers, onRoute }) {
       const scope = scopeOf(ownerAccountId);
       if (supportsWebAccess && serverIds.includes(WEB_ACCESS_SERVER_NAME)) await ensureWeb(ownerAccountId, scope);
       const configured = configs(ownerAccountId, scope).filter(item => serverIds.includes(item.serverId));
@@ -311,6 +323,7 @@ export function createMcpMountHost(options: {
       const issued = handle.issueGrant({
         runRef, correlationId, principalAccountId, requesterSubjectId, serverIds: configured.map((item) => item.serverId), scope: ownerAccountId, restrict,
         ...(readCeiling === true ? { readCeiling: true } : {}),
+        ...(dryRun === undefined ? {} : { dryRun }),
         ...(guard === undefined ? {} : { guard }),
         ...(layered ? { identity: "self" as const } : identity === undefined ? {} : { identity }),
         ...(layered ? { layers: layerPlans.map(plan => ({ serverIds: plan.items.map(item => item.serverId), scope: plan.layer.ownerAccountId, principalAccountId: plan.layer.principalAccountId,

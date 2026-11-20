@@ -55,7 +55,7 @@ test("builtin discovery is independent of management grants and excludes unknown
   const dataRoot = root();
   const personal = { schema_version: "flyclaw.runtime.host-capability-binding.v1" as const, subject_id: "voxloom.personal:x", subject_revision: 1, grants: [{ provider_id: SELF_PROVIDER_ID, operations: ["describe"] }] };
   const roots = hostSkillScopeRoots(dataRoot, undefined);
-  expect(roots).toHaveLength(4);
+  expect(roots).toHaveLength(5);
   expect(roots).not.toContain(join(dataRoot, "host-skills"));
   expect(hostSkillScopeRoots(dataRoot, personal)).toEqual(roots);
   expect(hostSkillScopeRoots(dataRoot, { ...personal, grants: [{ provider_id: "voxloom.machines", operations: ["list"] }] })).toEqual(roots);
@@ -68,7 +68,7 @@ test("builtin discovery is independent of management grants and excludes unknown
   const repaired = hostSkillScopeRoots(dataRoot, undefined);
   expect(existsSync(injected)).toBe(false);
   const discovered = skillSystem.listExternalSkillsStrict(repaired, { requiredManifestRoots: repaired });
-  expect(discovered.map(skill => skill.qualified_skill_id).sort()).toEqual(["voxloom-coding-delivery", "voxloom-connected-accounts", "voxloom-product-guide", "voxloom-self-management"]);
+  expect(discovered.map(skill => skill.qualified_skill_id).sort()).toEqual(["bot-designer", "voxloom-coding-delivery", "voxloom-connected-accounts", "voxloom-product-guide", "voxloom-self-management"]);
 });
 
 test("Runtime strict discovery accepts the builtin packages and their references", () => {
@@ -76,7 +76,7 @@ test("Runtime strict discovery accepts the builtin packages and their references
   const roots = hostSkillScopeRoots(dataRoot, undefined);
   const discovered = skillSystem.listExternalSkillsStrict(roots, { requiredManifestRoots: roots });
   skillSystem.validateSkillResources(discovered);
-  expect(discovered.map(skill => skill.qualified_skill_id).sort()).toEqual(["voxloom-coding-delivery", "voxloom-connected-accounts", "voxloom-product-guide", "voxloom-self-management"]);
+  expect(discovered.map(skill => skill.qualified_skill_id).sort()).toEqual(["bot-designer", "voxloom-coding-delivery", "voxloom-connected-accounts", "voxloom-product-guide", "voxloom-self-management"]);
   const self = discovered.find(skill => skill.qualified_skill_id === HOST_SKILL_NAME)!;
   expect(existsSync(join(self.path, "references", "receipts.md"))).toBe(true);
   const accounts = discovered.find(skill => skill.qualified_skill_id === "voxloom-connected-accounts")!;
@@ -89,7 +89,7 @@ test("builtin index resolves the embedded manifests without reading mutable disk
   expect(builtins.builtinSkillIndex).toBeFunction();
   expect(builtins.readBuiltinSkill).toBeFunction();
   const index = builtins.builtinSkillIndex();
-  expect(index.map(skill => skill.name)).toEqual(["voxloom-self-management", "voxloom-product-guide", "voxloom-connected-accounts", "voxloom-coding-delivery"]);
+  expect(index.map(skill => skill.name)).toEqual(["voxloom-self-management", "voxloom-product-guide", "voxloom-connected-accounts", "voxloom-coding-delivery", "bot-designer"]);
   expect(index.find(skill => skill.name === "voxloom-coding-delivery")?.description).toContain("TDD");
   const dataRoot = root();
   const roots = hostSkillScopeRoots(dataRoot, undefined);

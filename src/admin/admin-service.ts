@@ -60,7 +60,21 @@ import { publicCapabilitySummary } from "../accounts/agent-capability.ts";
 import type { AgentGrantRef } from "../accounts/store.ts";
 import { join } from "node:path";
 import type { VoxLoomPaths } from "../config/paths.ts";
-import { installLibraryFromAgent, installLibraryLink, previewAgentSkill, previewLibraryLink, removeLibrarySkill, type LibraryCandidate, type LibraryLinkArgs } from "../skills/library-chat.ts";
+import {
+  applyLibrarySkillUpdate,
+  inspectLibrarySkill,
+  installLibraryFromAgent,
+  installLibraryLink,
+  installLibraryLocalPath,
+  previewAgentSkill,
+  previewLibraryLink,
+  previewLibraryLocalPath,
+  previewLibrarySkillUpdate,
+  removeLibrarySkill,
+  type LibraryCandidate,
+  type LibraryLinkArgs,
+  type LibraryUpdateSource,
+} from "../skills/library-chat.ts";
 import { assertAccountResourcePath, prepareAccountTenant } from "../accounts/tenant-layout.ts";
 import {
   agentWorkspaceStatus,
@@ -888,7 +902,7 @@ export class AdminService {
   #assertMcpServers(ids: readonly string[], existing: readonly string[]): void {
     const fresh = ids.filter((id) => !existing.includes(id));
     if (fresh.length === 0 || this.#paths === null) return;
-    const configured = new Set(readSettings(this.#paths).mcpServers.filter((server) => server.profile !== "knowloom").map((server) => server.serverId));
+    const configured = new Set(readSettings(this.#paths).mcpServers.filter((server) => server.transport !== "streamable-http" || server.profile !== "knowloom").map((server) => server.serverId));
     for (const id of fresh) if (!configured.has(id)) throw new AdminMcpServerError(id);
   }
 
@@ -1229,6 +1243,17 @@ export class AdminService {
     return installLibraryFromAgent(this.#requirePaths(), agentId, name, digest, options);
   }
   removeLibrarySkill(name: string, actor: string): void { removeLibrarySkill(this.#requirePaths(), name, actor); }
+  inspectLibrarySkill(name: string) { return inspectLibrarySkill(this.#requirePaths(), name); }
+  previewLibraryLocalPath(localPath: string) { return previewLibraryLocalPath(this.#requirePaths(), localPath); }
+  installLibraryLocalPath(localPath: string, expect: Readonly<Record<string, string>>, options: { force: boolean; actor: string }) {
+    return installLibraryLocalPath(this.#requirePaths(), localPath, expect, options);
+  }
+  previewLibrarySkillUpdate(name: string, input: LibraryUpdateSource, options: { allowLocalPath: boolean; signal: AbortSignal }) {
+    return previewLibrarySkillUpdate(this.#requirePaths(), name, input, options);
+  }
+  applyLibrarySkillUpdate(name: string, digest: string, resolved: LibraryUpdateSource, options: { allowLocalPath: boolean; actor: string; signal: AbortSignal }) {
+    return applyLibrarySkillUpdate(this.#requirePaths(), name, digest, resolved, options);
+  }
 
   /** Install a skill already held in this account's library onto one owned Agent. */
   installAgentSkillFromLibrary(agentId: string, name: string, options: { force?: boolean | undefined } = {}) {
@@ -2443,7 +2468,7 @@ export class AdminService {
     const fingerprints = new Map<string, string>();
     for (const entry of requested) {
       const config = configs.find((item) => item.serverId === entry.serverId);
-      if (config === undefined || config.profile === "knowloom") {
+      if (config === undefined || config.transport !== "streamable-http" || config.profile === "knowloom") {
         throw new SharedMcpError("shared_mcp_server_unknown", `MCP server ${entry.serverId} is not available.`, { serverId: entry.serverId });
       }
       if (config.auth.kind !== "none" && scope?.credentialConfigured(entry.serverId) !== true) {

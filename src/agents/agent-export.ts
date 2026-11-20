@@ -225,6 +225,9 @@ export function defaultResolveModel(paths: VoxLoomPaths, ownerAccountId: string,
 }
 
 export function mcpEntry(server: McpServerConfig): AgentExportSnapshot["mcp"][number] {
+  if (server.transport !== "streamable-http") {
+    throw new AgentExportError(400, "invalid_agent", `Local stdio MCP server ${server.serverId} cannot be exported across hosts.`);
+  }
   const secretHeaderNames = [...(server.secretHeaderNames ?? [])];
   // Plain headers are dropped (their values are not known to be harmless); losing them counts as a missing credential.
   const needsCredential = server.auth.kind !== "none" || secretHeaderNames.length > 0 || Object.keys(server.headers ?? {}).length > 0;
@@ -285,7 +288,7 @@ export function assembleAgent(options: AssembleOptions, ownerAccountId: string, 
     } catch { directory = null; }
     return { name: ref.name, digest: ref.digest, directory };
   });
-  const configured = readSettings(tenant).mcpServers.filter(server => server.profile !== "knowloom");
+  const configured = readSettings(tenant).mcpServers.filter(server => server.transport === "streamable-http" && server.profile !== "knowloom");
   const mcp = agent.mcpServers.flatMap(id => {
     const server = configured.find(item => item.serverId === id);
     return server === undefined ? [] : [mcpEntry(server)];
@@ -497,7 +500,7 @@ export class AgentExportService {
       const platformServers = readSettings(paths).mcpServers;
       for (const server of snapshot.mcp) {
         const existing = platformServers.find(item => item.serverId === server.serverId);
-        if (existing !== undefined && existing.url === server.url) {
+        if (existing !== undefined && existing.transport === "streamable-http" && existing.url === server.url) {
           mcp.push({ serverId: server.serverId, platformServerId: existing.serverId, created: false, credentialState: server.credentialState });
           continue;
         }

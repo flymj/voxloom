@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { resolvePaths } from "../src/config/paths.ts";
-import { readSettings, writeSettings, type McpServerInput } from "../src/config/settings.ts";
+import { readSettings, writeSettings, type McpHttpServerInput, type McpServerInput } from "../src/config/settings.ts";
 import { classifyTool, mcpToolTier, resolveToolLevel } from "../src/mcp/servers.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
 
@@ -20,7 +20,7 @@ function fixture() {
   return { dir, paths, store: CredentialStore.open(paths.credentialsFile) };
 }
 
-function server(id: string, url = "https://mcp.example.com", extra: Partial<McpServerInput> = {}): McpServerInput {
+function server(id: string, url = "https://mcp.example.com", extra: Partial<McpHttpServerInput> = {}): McpServerInput {
   return { serverId: id, label: "L", url, createdAt: "2026-10-12T00:00:00.000Z", ...extra };
 }
 
@@ -32,7 +32,8 @@ test("settings validation matrix", () => {
   expect(set(server("a", "http://127.0.0.1:8100/mcp")).mcpServers).toHaveLength(1);
   expect(set(server("a", "http://localhost:1")).mcpServers).toHaveLength(1);
   expect(set(server("a", "http://[::1]:1/x")).mcpServers).toHaveLength(1);
-  expect(set(server("a", "http://mcp.example.com")).mcpServers[0]?.url).toBe("http://mcp.example.com/");
+  const firstHttp = set(server("a", "http://mcp.example.com")).mcpServers[0];
+  expect(firstHttp?.transport === "streamable-http" ? firstHttp.url : undefined).toBe("http://mcp.example.com/");
   expect(() => set(server("a", "ftp://mcp.example.com"))).toThrow();
   expect(() => set(server("a", "https://u:p@mcp.example.com"))).toThrow();
   expect(() => set(server("a", "https://mcp.example.com/x?k=1"))).toThrow();
@@ -59,8 +60,9 @@ test("oauth auth, headers and tool patterns validate and default", () => {
     })],
   }).mcpServers[0]!;
   expect(saved.auth).toMatchObject({ kind: "oauth", headless: { tool: "authenticate", codeArgument: "code" } });
-  expect(readSettings(paths).mcpServers[0]?.headers).toEqual({ "x-example-mode": "demo" });
-  const bad = (extra: Partial<McpServerInput>) => () => writeSettings(paths, { mcpServers: [server("broker", "https://mcp.example.com", extra)] });
+  const savedHeaders = readSettings(paths).mcpServers[0];
+  expect(savedHeaders?.transport === "streamable-http" ? savedHeaders.headers : undefined).toEqual({ "x-example-mode": "demo" });
+  const bad = (extra: Partial<McpHttpServerInput>) => () => writeSettings(paths, { mcpServers: [server("broker", "https://mcp.example.com", extra)] });
   expect(bad({ headers: { Authorization: "Bearer x" } })).toThrow();
   expect(bad({ headers: { "mcp-session-id": "x" } })).toThrow();
   expect(bad({ headers: { "x-a": "line\nbreak" } })).toThrow();
@@ -151,7 +153,7 @@ test("secretHeaderNames: names only in settings, validated like header names, fo
   const { paths } = fixture();
   const set = (...items: McpServerInput[]) => writeSettings(paths, { mcpServers: items });
   const ok = set(server("a", "https://mcp.example.com", { auth: { kind: "bearer" }, secretHeaderNames: ["X-API-Key", "X-Tenant"], headers: { "x-mode": "demo" } })).mcpServers[0]!;
-  expect(ok.secretHeaderNames).toEqual(["X-API-Key", "X-Tenant"]);
+  expect(ok.transport === "streamable-http" ? ok.secretHeaderNames : undefined).toEqual(["X-API-Key", "X-Tenant"]);
   // headers-only authentication needs at least one name
   expect(set(server("b", "https://mcp.example.com", { auth: { kind: "headers" }, secretHeaderNames: ["X-Key"] })).mcpServers[0]!.auth.kind).toBe("headers");
   expect(() => set(server("b", "https://mcp.example.com", { auth: { kind: "headers" } }))).toThrow();
@@ -162,7 +164,8 @@ test("secretHeaderNames: names only in settings, validated like header names, fo
   expect(() => set(server("c", "https://mcp.example.com", { auth: { kind: "bearer" }, secretHeaderNames: ["X-K", "x-k"] }))).toThrow();
   expect(() => set(server("c", "https://mcp.example.com", { auth: { kind: "bearer" }, secretHeaderNames: ["X-K"], headers: { "x-k": "v" } }))).toThrow();
   expect(() => set(server("c", "https://mcp.example.com", { auth: { kind: "bearer" }, secretHeaderNames: Array.from({ length: 9 }, (_, i) => `X-K${i}`) }))).toThrow();
-  expect(set(server("c", "https://mcp.example.com", { auth: { kind: "bearer" }, secretHeaderNames: Array.from({ length: 8 }, (_, i) => `X-K${i}`) })).mcpServers[0]!.secretHeaderNames).toHaveLength(8);
+  const eight = set(server("c", "https://mcp.example.com", { auth: { kind: "bearer" }, secretHeaderNames: Array.from({ length: 8 }, (_, i) => `X-K${i}`) })).mcpServers[0]!;
+  expect(eight.transport === "streamable-http" ? eight.secretHeaderNames : undefined).toHaveLength(8);
   expect(() => set(server("c", "https://mcp.example.com", { auth: { kind: "none" }, secretHeaderNames: ["X-K"] }))).toThrow();
   expect(() => set(server("c", "https://mcp.example.com", { auth: { kind: "oauth" }, secretHeaderNames: ["X-K"] }))).toThrow();
 });

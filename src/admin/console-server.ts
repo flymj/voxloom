@@ -165,6 +165,7 @@ import { SkillAccessConfirmationRequired } from "../skills/skill-access.ts";
 import { describeSkillSource, type SkillSourceDisplay } from "../skills/skill-source-display.ts";
 import { createSkillLibraryHandler, isSkillLibraryPath, isSkillLibraryUploadRequest, SKILL_UPLOAD_BODY_LIMIT } from "../skills/skill-library-http.ts";
 import { SharedMcpError } from "../mcp/shared-mcp.ts";
+import { McpOAuthLoopbackManager } from "../mcp/oauth-loopback.ts";
 import { createMcpMountHost, type McpMountHost, type McpScopeToolsResult } from "../mcp/mount-host.ts";
 import { handleKnowledgeSourcesRequest } from "../knowledge/knowledge-sources.ts";
 import { handleKnowledgeVisibleRequest, listVisibleKnowledge, queryVisibleKnowledge, type KnowledgeVisibleContext } from "../knowledge/knowledge-visible-api.ts";
@@ -1052,8 +1053,14 @@ export async function startAdminConsole(options: {
   const stopDedicatedLinks = () => { for (const link of dedicatedLinks.values()) link.stop(); dedicatedLinks.clear(); };
   let stopServer: (() => Promise<void>) | null = null;
   let stopA2aIngress: (() => Promise<void>) | null = null;
+  const isHostEnvMode = (): boolean =>
+    options.hostEnvironment?.mode === "host"
+    && options.accountWorker !== true
+    && !consoleLocalExecutionDisabled
+    && readSettings(options.paths).isolation.mode !== "dedicated_executors";
   // Loopback proxy that mounts the Agents' configured MCP servers into personal runs; starts on first use.
-  const mcpMount: McpMountHost = createMcpMountHost({ paths: options.paths, credentials, webAccess: true, audit: createMcpAuditSink(registry) });
+  const mcpMount: McpMountHost = createMcpMountHost({ paths: options.paths, credentials, webAccess: true, allowStdio: isHostEnvMode(), audit: createMcpAuditSink(registry) });
+  const mcpOAuth = new McpOAuthLoopbackManager();
   /** Prices MCP tool refs (`<server>__<tool>`) found in a skill from the MCP settings of the scope the skill is installed in. */
   const mcpRefLevelIn = (paths: VoxLoomPaths) => (ref: string): "read" | "write" | "high" | null => {
     try { return mcpToolRefLevel(readSettings(paths).mcpServers, ref); } catch { return null; }
@@ -1785,7 +1792,10 @@ export async function startAdminConsole(options: {
        * Group grants live in the platform accounts DB; a tenant worker cannot see them, so delete must be
        * refused here before it is forwarded. Other references (installations, teams, schedules) stay in the tenant.
        */
-      const platformDeleteRefusal = (name: string, args: Record<string, unknown>, principal: McpPrincipal): ToolOutcome | null => {
+      const platformTenantRefusal = (name: string, args: Record<string, unknown>, principal: McpPrincipal): ToolOutcome | null => {
+        if ((name === "install_library_skill" || name === "update_library_skill") && args.localPath !== undefined && !isHostEnvMode()) {
+          return toolError("unavailable", "Installing or updating library skills from localPath is only available in personal host-env mode.");
+        }
         if (name !== "delete_agent") return null;
         const ref = parseAgentRef(args.ref);
         if (ref === null) return null;
@@ -1797,7 +1807,13 @@ export async function startAdminConsole(options: {
         } catch { return toolError("unavailable", "Agent references could not be checked; deletion was not performed."); }
         return null;
       };
-      const tenantClient = createTenantToolClient({ workers: accountContext.workers, paths: options.paths, runtimeConfig, platformRefusal: platformDeleteRefusal });
+      const tenantClient = createTenantToolClient({
+        workers: accountContext.workers,
+        paths: options.paths,
+        runtimeConfig,
+        platformRefusal: platformTenantRefusal,
+        allowLocalSkillPath: () => isHostEnvMode(),
+      });
       const a2aAdmin: A2aAdminPort = {
         preview: (input) => previewA2aTarget(input),
         importAgent: async (principal, input) => {
@@ -1942,6 +1958,16 @@ export async function startAdminConsole(options: {
               if (owned === null) throw new McpToolError("unavailable", "The account Agent registry is unavailable.");
               try { return owned.listAgents(); } finally { owned.close(); }
             }, teams: (userId: string) => new TeamResolver(options.paths, registry.accounts()).teamsOfFresh(userId) }),
+            ...(principal.anonymous === true || principal.guest === true ? {} : {
+              allowStdioMcp: isHostEnvMode(),
+              allowLocalSkillPath: isHostEnvMode(),
+              mcpOAuth: {
+                start: async (p, serverId) => {
+                  const tenantPaths = prepareAccountTenant(options.paths, p.userId).paths;
+                  return await mcpOAuth.start({ principal: p.userId, serverId, paths: tenantPaths, store: CredentialStore.open(tenantPaths.credentialsFile) });
+                },
+              },
+            }),
             agents: { list: id => resolver.list(id), get: (id, ref) => resolver.get(id, ref),
               publicList: id => resolver.publicList(id), getPublic: ref => resolver.getPublic(ref),
               discoverPublic: () => resolver.discoverPublic() },
@@ -2150,6 +2176,16 @@ export async function startAdminConsole(options: {
         service,
         context: principal => baseContextFor(principal),
         ...(options.hostEnvironment === undefined ? {} : { hostEnvironment: options.hostEnvironment }),
+        mcpOAuth: {
+          start: async (principal, serverId) => {
+            const tenantPaths = prepareAccountTenant(options.paths, principal.userId).paths;
+            return await mcpOAuth.start({ principal: principal.userId, serverId, paths: tenantPaths, store: CredentialStore.open(tenantPaths.credentialsFile) });
+          },
+          status: (principal, serverId) => {
+            const tenantPaths = prepareAccountTenant(options.paths, principal.userId).paths;
+            return mcpOAuth.status({ principal: principal.userId, serverId, paths: tenantPaths, store: CredentialStore.open(tenantPaths.credentialsFile) });
+          },
+        },
         // Whether a run's result reached its channel (outbox, task card, schedule record), read-only; the ledger exists only on the root console.
         deliveryAdapters: () => channelLedger === null ? [] : [createChannelDeliveryAdapter({ ledger: channelLedger }), createStreamDeliveryAdapter({ ledger: channelLedger }),
           createScheduleDeliveryAdapter({ store: service.schedules(), ledger: channelLedger })],
@@ -2268,7 +2304,7 @@ export async function startAdminConsole(options: {
           if (session === null) return null;
           return { sessionId: session.sessionId, principal: { userId: session.guestId, displayName: "anonymous", guest: true, preset: "usage" }, recoveryCode: session.recoveryCode };
         },
-        beforeTenantTool: (name, args, principal) => platformDeleteRefusal(name, args, principal),
+        beforeTenantTool: (name, args, principal) => platformTenantRefusal(name, args, principal),
         execute: async (principal, name, args) => {
           if (TENANT_AGENT_TOOLS.has(name)) return await tenantClient.invoke(principal, name, args);
           return await executeControlTool(name, args, controlContextFor(principal));
@@ -2354,6 +2390,7 @@ export async function startAdminConsole(options: {
         stopDedicatedLinks();
         await personalService?.shutdown();
         await mcpMount.close().catch(() => {});
+        mcpOAuth.close();
         await accountContext.a2a?.close(); // stop projecting before the service goes away: a failing poll would mark the task failed
         twinHost?.close();
         personalService?.close();
@@ -2385,6 +2422,7 @@ export async function startAdminConsole(options: {
     stopDedicatedLinks();
     await personalService?.shutdown();
     await mcpMount.close().catch(() => {});
+    mcpOAuth.close();
     await accountContext.a2a?.close();
     twinHost?.close();
     personalService?.close();

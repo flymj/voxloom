@@ -6,12 +6,15 @@ import {
   normalizeKnowledgeSourceUrl,
   readSettings,
   writeSettings,
+  type McpHttpServerConfig,
+  type McpHttpServerInput,
   type McpServerConfig,
   type McpServerInput,
 } from "../config/settings.ts";
 import type { CredentialStore, McpCredential, McpCredentialInput } from "../secrets/credential-store.ts";
-import { mcpCredentialComplete, mcpCredentialView, mcpSecretHeadersOf, type McpCredentialView } from "./credential-view.ts";
-import { McpClient, McpError, type McpFetch, type McpTool, type TokenProvider } from "./client.ts";
+import { mcpCredentialComplete, mcpCredentialView, mcpSecretEnvOf, mcpSecretHeadersOf, type McpCredentialView } from "./credential-view.ts";
+import { McpClient, McpError, type McpFetch, type McpTool, type McpTransportClient, type TokenProvider } from "./client.ts";
+import { StdioMcpClient } from "./stdio-client.ts";
 import { checkMcpEndpoint, mcpHostClass } from "./endpoint-policy.ts";
 import {
   buildAuthorizationUrl,
@@ -35,7 +38,12 @@ export interface McpListedServer {
   serverId: string;
   label: string;
   url: string;
-  transport: "streamable-http";
+  transport: "streamable-http" | "stdio";
+  command?: string;
+  args?: string[];
+  cwd?: string;
+  envNames?: string[];
+  secretEnvNames?: string[];
   auth: {
     kind: "none" | "bearer" | "headers" | "oauth";
     headless: boolean;
@@ -102,6 +110,28 @@ export function getMcpServer(paths: VoxLoomPaths, serverId: string): McpServerCo
 
 function describe(config: McpServerConfig, store: CredentialStore): McpListedServer {
   const credential = mcpCredentialView(config, store.getMcpCredential(config.serverId));
+  if (config.transport === "stdio") {
+    return {
+      serverId: config.serverId,
+      label: config.label,
+      url: "",
+      transport: "stdio",
+      command: config.command,
+      args: [...config.args],
+      ...(config.cwd === undefined ? {} : { cwd: config.cwd }),
+      envNames: Object.keys(config.env ?? {}),
+      secretEnvNames: [...(config.secretEnvNames ?? [])],
+      auth: { kind: "none", headless: false },
+      headerNames: [],
+      secretHeaderNames: [],
+      credential,
+      timeoutMs: config.timeoutMs,
+      readOnly: config.readOnly,
+      ...(config.tools === undefined ? {} : { tools: config.tools }),
+      credentialConfigured: credential.state === "configured",
+      createdAt: config.createdAt,
+    };
+  }
   return {
     serverId: config.serverId,
     label: config.label,
@@ -140,11 +170,11 @@ export interface AddMcpServerInput {
   serverId: string;
   label: string;
   url: string;
-  auth?: McpServerInput["auth"] | undefined;
+  auth?: McpHttpServerInput["auth"] | undefined;
   headers?: Record<string, string> | undefined;
   timeoutMs?: number | undefined;
   readOnly?: boolean | undefined;
-  tools?: McpServerInput["tools"] | undefined;
+  tools?: McpHttpServerInput["tools"] | undefined;
   /** The owner explicitly allowed a private/loopback endpoint; link-local is still refused. */
   allowPrivate?: boolean | undefined;
   /** `knowloom` registers a KnowLoom knowledge source: bearer auth, read-only, URL ending in /mcp. */
@@ -176,7 +206,7 @@ export function addMcpServer(paths: VoxLoomPaths, store: CredentialStore, input:
   if (servers.some((item) => item.serverId === input.serverId)) {
     throw new McpServerError("already_exists", "MCP server id already exists; remove it first to change its configuration.");
   }
-  const sameKind = servers.filter((item) => (item.profile === "knowloom") === (input.profile === "knowloom")).length;
+  const sameKind = servers.filter((item) => (item.transport === "streamable-http" && item.profile === "knowloom") === (input.profile === "knowloom")).length;
   if (sameKind >= (input.profile === "knowloom" ? MAX_KNOWLEDGE_SOURCES : MAX_MCP_SERVERS)) {
     throw new McpServerError("limit_reached", input.profile === "knowloom" ? "Too many knowledge sources." : "Too many MCP servers.");
   }
@@ -232,6 +262,137 @@ export function addMcpServer(paths: VoxLoomPaths, store: CredentialStore, input:
   return describe(find(paths, input.serverId), store);
 }
 
+export interface AddMcpStdioServerInput {
+  serverId: string;
+  label: string;
+  command: string;
+  args?: string[] | undefined;
+  cwd?: string | undefined;
+  env?: Record<string, string> | undefined;
+  secretEnvNames?: string[] | undefined;
+  secretEnv?: Record<string, string> | undefined;
+  timeoutMs?: number | undefined;
+  readOnly?: boolean | undefined;
+  tools?: McpServerInput["tools"] | undefined;
+}
+
+export function addStdioMcpServer(paths: VoxLoomPaths, store: CredentialStore, input: AddMcpStdioServerInput): McpListedServer {
+  assertServerId(input.serverId);
+  const servers = readSettings(paths).mcpServers;
+  if (servers.some((item) => item.serverId === input.serverId)) {
+    throw new McpServerError("already_exists", "MCP server id already exists; remove it first to change its configuration.");
+  }
+  const count = servers.filter((item) => item.transport !== "streamable-http" || item.profile !== "knowloom").length;
+  if (count >= MAX_MCP_SERVERS) {
+    throw new McpServerError("limit_reached", "Too many MCP servers.");
+  }
+  const secretNames = [...(input.secretEnvNames ?? [])];
+  for (const name of Object.keys(input.secretEnv ?? {})) {
+    if (!secretNames.includes(name)) secretNames.push(name);
+  }
+  const candidate: McpServerInput = {
+    serverId: input.serverId,
+    label: input.label,
+    transport: "stdio",
+    command: input.command,
+    args: input.args ?? [],
+    ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
+    ...(input.env === undefined || Object.keys(input.env).length === 0 ? {} : { env: input.env }),
+    ...(secretNames.length === 0 ? {} : { secretEnvNames: secretNames }),
+    ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+    ...(input.readOnly === undefined ? {} : { readOnly: input.readOnly }),
+    ...(input.tools === undefined ? {} : { tools: input.tools }),
+    createdAt: new Date().toISOString(),
+  };
+  const hasSecretEnv = input.secretEnv !== undefined && Object.keys(input.secretEnv).length > 0;
+  if (hasSecretEnv) {
+    try {
+      store.putMcpCredential(input.serverId, { kind: "env", env: input.secretEnv! });
+    } catch (error) {
+      throw new McpServerError("invalid_request", (error as Error).message);
+    }
+  }
+  try {
+    writeSettings(paths, { mcpServers: [...servers, candidate] });
+  } catch (error) {
+    if (hasSecretEnv) store.deleteMcpCredential(input.serverId);
+    throw error;
+  }
+  return describe(find(paths, input.serverId), store);
+}
+
+export interface UpdateMcpServerPatchInput {
+  serverId: string;
+  label?: string | undefined;
+  readOnly?: boolean | undefined;
+  allowPrivate?: boolean | undefined;
+  timeoutMs?: number | undefined;
+  tools?: {
+    allow?: string[] | null | undefined;
+    deny?: string[] | null | undefined;
+    confirm?: string[] | null | undefined;
+    levels?: Record<string, McpToolLevel> | null | undefined;
+  } | null | undefined;
+}
+
+/** Partial update of policy/label/timeout for any configured non-knowloom MCP server (HTTP or stdio). */
+export function updateMcpServerSettings(
+  paths: VoxLoomPaths,
+  store: CredentialStore,
+  input: UpdateMcpServerPatchInput,
+): McpListedServer {
+  assertServerId(input.serverId);
+  const servers = readSettings(paths).mcpServers;
+  const existing = servers.find((item) => item.serverId === input.serverId);
+  if (existing === undefined || (existing.transport === "streamable-http" && existing.profile === "knowloom")) {
+    throw new McpServerError("not_found", "MCP server not found.");
+  }
+  if (existing.transport === "stdio" && input.allowPrivate !== undefined) {
+    throw new McpServerError("invalid_request", "allowPrivate only applies to streamable-http MCP servers.");
+  }
+  let nextTools = existing.tools;
+  if (input.tools === null) {
+    nextTools = undefined;
+  } else if (input.tools !== undefined) {
+    const merged: NonNullable<McpServerConfig["tools"]> = { ...(existing.tools ?? {}) };
+    if ("allow" in input.tools) {
+      if (input.tools.allow === null) delete merged.allow;
+      else if (input.tools.allow !== undefined) merged.allow = input.tools.allow;
+    }
+    if ("deny" in input.tools) {
+      if (input.tools.deny === null) delete merged.deny;
+      else if (input.tools.deny !== undefined) merged.deny = input.tools.deny;
+    }
+    if ("confirm" in input.tools) {
+      if (input.tools.confirm === null) delete merged.confirm;
+      else if (input.tools.confirm !== undefined) merged.confirm = input.tools.confirm;
+    }
+    if ("levels" in input.tools) {
+      if (input.tools.levels === null) delete merged.levels;
+      else if (input.tools.levels !== undefined) merged.levels = input.tools.levels;
+    }
+    nextTools = Object.keys(merged).length === 0 ? undefined : merged;
+  }
+  const baseUpdated: McpServerInput = {
+    ...existing,
+    ...(input.label === undefined ? {} : { label: input.label }),
+    ...(input.readOnly === undefined ? {} : { readOnly: input.readOnly }),
+    ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+  };
+  if (nextTools === undefined) delete (baseUpdated as { tools?: McpServerConfig["tools"] }).tools;
+  else (baseUpdated as { tools?: McpServerConfig["tools"] }).tools = nextTools;
+  if (baseUpdated.transport !== "stdio") {
+    if (input.allowPrivate === true) baseUpdated.allowPrivate = true;
+    else if (input.allowPrivate === false) delete baseUpdated.allowPrivate;
+  }
+  try {
+    writeSettings(paths, { mcpServers: servers.map((item) => (item.serverId === input.serverId ? (baseUpdated as McpServerInput) : item)) });
+  } catch (error) {
+    throw new McpServerError("invalid_request", (error as Error).message);
+  }
+  return describe(find(paths, input.serverId), store);
+}
+
 export interface UpdateMcpServerInput extends Omit<AddMcpServerInput, "profile"> {
   /** Replace the stored header map (undefined keeps it; secrets in headers cannot be read back, so they are kept by default). */
   keepHeaders?: boolean | undefined;
@@ -247,7 +408,9 @@ export function updateMcpServer(paths: VoxLoomPaths, store: CredentialStore, inp
   assertServerId(input.serverId);
   const servers = readSettings(paths).mcpServers;
   const existing = servers.find((item) => item.serverId === input.serverId);
-  if (existing === undefined || existing.profile === "knowloom") throw new McpServerError("not_found", "MCP server not found.");
+  if (existing === undefined || existing.transport !== "streamable-http" || existing.profile === "knowloom") {
+    throw new McpServerError("not_found", "MCP server not found.");
+  }
   const auth = input.auth ?? { kind: "none" as const };
   if (input.bearerToken !== undefined && auth.kind !== "bearer") {
     throw new McpServerError("invalid_request", "A bearer token only applies to bearer authentication.");
@@ -359,6 +522,7 @@ export function setMcpSecretHeaders(
   values: Record<string, string>,
 ): McpListedServer {
   const config = find(paths, serverId);
+  if (config.transport !== "streamable-http") throw new McpServerError("unsupported", "Only streamable-http MCP servers support secret headers.");
   const declared = config.secretHeaderNames ?? [];
   const entries = Object.entries(values);
   if (entries.length === 0) throw new McpServerError("invalid_request", "No secret header was supplied.");
@@ -405,7 +569,7 @@ export function clearMcpSecretHeaders(
 export function mcpToolRefLevel(servers: readonly McpServerConfig[], ref: string): McpToolLevel | null {
   const at = ref.indexOf("__");
   if (at <= 0) return null;
-  const config = servers.find((item) => item.serverId === ref.slice(0, at) && item.profile !== "knowloom");
+  const config = servers.find((item) => item.serverId === ref.slice(0, at) && (item.transport !== "streamable-http" || item.profile !== "knowloom"));
   return config === undefined ? null : resolveToolLevel(config, { name: ref.slice(at + 2) }).level;
 }
 
@@ -525,7 +689,7 @@ export function mcpToolTier(
 function tokenEndpointResolver(config: McpServerConfig, options: McpServiceOptions): () => Promise<string | undefined> {
   let cached: Promise<string | undefined> | null = null;
   return () => {
-    cached ??= config.auth.kind !== "oauth"
+    cached ??= config.transport !== "streamable-http" || config.auth.kind !== "oauth"
       ? Promise.resolve(undefined)
       : discoverOAuthEndpoints(config.url, {
         resource: config.auth.resource,
@@ -540,7 +704,7 @@ export function mcpTokenProvider(
   config: McpServerConfig,
   options: McpServiceOptions = {},
 ): TokenProvider | undefined {
-  if (config.auth.kind === "none" || config.auth.kind === "headers") return undefined;
+  if (config.transport !== "streamable-http" || config.auth.kind === "none" || config.auth.kind === "headers") return undefined;
   return credentialTokenProvider(store, config.serverId, {
     ...options,
     ...(config.auth.kind === "oauth" ? { beforeRequest: endpointGuard(config, "OAuth") } : {}),
@@ -550,10 +714,10 @@ export function mcpTokenProvider(
   });
 }
 
-/** A client for a configured server (the run-mounting step builds on this). */
 /** One outbound guard for the MCP endpoint and every OAuth metadata/token exchange it advertises. */
-function endpointGuard(config: McpServerConfig, kind: "MCP" | "OAuth"): (url: string) => Promise<void> {
+export function endpointGuard(config: McpServerConfig, kind: "MCP" | "OAuth"): (url: string) => Promise<void> {
   return async url => {
+    if (config.transport !== "streamable-http") throw new McpError("unreachable", "stdio MCP servers have no HTTP endpoint.");
     let parsed: URL;
     try { parsed = new URL(url); } catch { throw new McpError("unreachable", `The ${kind} endpoint URL is invalid.`); }
     const hostClass = mcpHostClass(parsed.hostname);
@@ -565,9 +729,33 @@ function endpointGuard(config: McpServerConfig, kind: "MCP" | "OAuth"): (url: st
 
 export function createMcpClient(
   store: CredentialStore,
+  config: McpHttpServerConfig,
+  options?: McpServiceOptions & { handshake?: "lazy" | "none"; allowStdio?: boolean },
+): McpClient;
+export function createMcpClient(
+  store: CredentialStore,
   config: McpServerConfig,
-  options: McpServiceOptions & { handshake?: "lazy" | "none" } = {},
-): McpClient {
+  options?: McpServiceOptions & { handshake?: "lazy" | "none"; allowStdio?: boolean },
+): McpTransportClient;
+export function createMcpClient(
+  store: CredentialStore,
+  config: McpServerConfig,
+  options: McpServiceOptions & { handshake?: "lazy" | "none"; allowStdio?: boolean } = {},
+): McpTransportClient {
+  if (config.transport === "stdio") {
+    if (options.allowStdio !== true) {
+      throw new McpServerError("unsupported", "stdio MCP servers are only available in personal host-env mode.");
+    }
+    return new StdioMcpClient({
+      serverId: config.serverId,
+      command: config.command,
+      args: config.args,
+      cwd: config.cwd,
+      env: config.env,
+      secretEnv: mcpSecretEnvOf(config, store.getMcpCredential(config.serverId)),
+      timeoutMs: config.timeoutMs,
+    });
+  }
   return new McpClient({
     url: config.url,
     tokenProvider: mcpTokenProvider(store, config, options),
@@ -604,7 +792,7 @@ export async function testMcpServer(
   paths: VoxLoomPaths,
   store: CredentialStore,
   serverId: string,
-  options: McpServiceOptions = {},
+  options: McpServiceOptions & { allowStdio?: boolean } = {},
 ): Promise<McpTestResult> {
   return testMcpConfig(find(paths, serverId), store, options);
 }
@@ -613,7 +801,7 @@ export async function testMcpServer(
 export async function testMcpConfig(
   config: McpServerConfig,
   store: CredentialStore,
-  options: McpServiceOptions = {},
+  options: McpServiceOptions & { allowStdio?: boolean } = {},
 ): Promise<McpTestResult> {
   const serverId = config.serverId;
   if (!mcpCredentialComplete(config, store.getMcpCredential(serverId))) {
@@ -708,7 +896,7 @@ export async function authenticateMcpHeadless(
   options: McpServiceOptions = {},
 ): Promise<McpListedServer> {
   const config = find(paths, serverId);
-  if (config.auth.kind !== "oauth" || config.auth.headless === undefined) {
+  if (config.transport !== "streamable-http" || config.auth.kind !== "oauth" || config.auth.headless === undefined) {
     throw new McpServerError("unsupported", "This MCP server has no headless authentication endpoint (--headless-endpoint).");
   }
   const credential = await headlessCodeExchange({
@@ -751,7 +939,9 @@ export async function beginMcpBrowserAuth(
   options: McpServiceOptions = {},
 ): Promise<{ url: string; finish(pasted: string): Promise<McpListedServer> }> {
   const config = find(paths, serverId);
-  if (config.auth.kind !== "oauth") throw new McpServerError("unsupported", "Only OAuth servers support browser authentication.");
+  if (config.transport !== "streamable-http" || config.auth.kind !== "oauth") {
+    throw new McpServerError("unsupported", "Only OAuth servers support browser authentication.");
+  }
   const clientId = config.auth.clientId;
   if (clientId === undefined) {
     throw new McpServerError("invalid_request", "Browser authentication needs a client id (--oauth-client-id when adding the server).");

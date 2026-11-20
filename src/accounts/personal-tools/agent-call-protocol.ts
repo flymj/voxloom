@@ -48,12 +48,20 @@ const data = z.record(z.string(), z.unknown()).refine(value => Buffer.byteLength
 /** Artifact revisions handed to the callee (read grants) or returned with an answer; the caller must be able to read them. */
 const artifactRefs = z.array(z.string().uuid()).max(32).optional();
 
+export const dryRunBlockedWriteSchema = z.object({
+  tool: z.string().min(1).max(200),
+  category: z.enum(["mcp", "self", "skills", "machines", "connector", "loop", "plugin", "agent_call", "admin"]),
+  args_summary: z.string().max(300),
+  reason: z.literal("dry_run_blocked"),
+}).strict();
+export type DryRunBlockedWrite = z.infer<typeof dryRunBlockedWriteSchema>;
+
 export const agentCallArgsSchemas = {
   list: z.object({}).strict(),
   find: z.object({ query: z.string().min(1).max(500), limit: z.number().int().min(1).max(8).optional() }).strict(),
   describe: z.object({ target: agentCallTargetSchema }).strict(),
-  call: z.object({ target: agentCallTargetSchema, message, data, artifacts: artifactRefs, wait_seconds: waitSeconds }).strict(),
-  submit: z.object({ target: agentCallTargetSchema, message, data, artifacts: artifactRefs, detached: z.boolean().optional() }).strict(),
+  call: z.object({ target: agentCallTargetSchema, message, data, artifacts: artifactRefs, wait_seconds: waitSeconds, dry_run: z.boolean().optional() }).strict(),
+  submit: z.object({ target: agentCallTargetSchema, message, data, artifacts: artifactRefs, detached: z.boolean().optional(), dry_run: z.boolean().optional() }).strict(),
   wait: z.object({ call_id: callId, wait_seconds: waitSeconds }).strict(),
   get: z.object({ call_id: callId }).strict(),
   send_input: z.object({ call_id: callId, message, data, artifacts: artifactRefs, wait_seconds: waitSeconds }).strict(),
@@ -147,6 +155,8 @@ export const agentCallStatusSchema = z.object({
   detached: z.literal(true).optional(),
   /** Artifact revisions the callee published for this call; the caller can read them with agent_artifacts.read. */
   artifacts: z.array(agentCallArtifactRefSchema).max(64).optional(),
+  /** Mutating / external-send operations blocked when `dry_run: true`. */
+  blocked_writes: z.array(dryRunBlockedWriteSchema).max(128).optional(),
 }).strict();
 export type AgentCallStatus = z.infer<typeof agentCallStatusSchema>;
 

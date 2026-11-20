@@ -91,7 +91,7 @@ const TOOL_SPECS: McpToolSpec[] = [
     access: { type: "string", enum: ["off", "registered", "public"] }, a2aPublished: { type: "boolean" },
     ...agentConfigurationProperties,
   }, required: ["name", "idempotencyKey"], additionalProperties: false } },
-  { name: "update_agent", description: "Update an owned Agent's name/model/instructions/resources with an expected revision. Preview with dryRun. Capability-widening keys are proposed only: they need the owner's confirmation in an interactive `voxloom my agent configure` session or the Console. In a conversation, a change to instructions is proposed too and applied only after the owner approves the full text. Never retries a conflict.", inputSchema: { type: "object", properties: {
+  { name: "update_agent", description: "Update an owned Agent's name/model/instructions/resources/workspaceDirectories/limits/continuousTask/a2aPublished with an expected revision. Preview with dryRun. Capability-widening keys wait for the owner's confirmation (or an interactive `voxloom my agent configure` CLI session). In a conversation, a change to instructions is proposed too and applied only after the owner approves the full text. Never retries a conflict.", inputSchema: { type: "object", properties: {
     ref: refProperty, expectedRevision: { type: "integer", minimum: 1 }, name: { type: "string", minLength: 1, maxLength: 120 },
     model: { type: "string", minLength: 1, maxLength: 200 }, instructions: { type: "string", minLength: 1, maxLength: 64000 },
     access: { type: "string", enum: ["off", "registered", "public"] }, a2aPublished: { type: "boolean" },
@@ -107,11 +107,25 @@ const TOOL_SPECS: McpToolSpec[] = [
     ref: refProperty, expectedRevision: { type: "integer", minimum: 1 },
     skills: { type: "array", minItems: 1, maxItems: 16, items: { type: "string", minLength: 1, maxLength: 128 }, description: "Library skill names to attach." },
   }, required: ["ref", "expectedRevision", "skills"], additionalProperties: false } },
-  { name: "install_library_skill", description: "Add skills to the account's skill library, which every Agent of the account can use (and list_library_skills / attach_agent_skills read). source is a Git repository or tree/blob link (optional subdirectory, ref), an https .zip/.tar.gz archive or a raw SKILL.md link; or fromAgent { ref, skill } copies a skill already installed on an owned Agent (to share a folder from your workspace: host_skills.install it on yourself first, then copy it here). Widens every Agent, so the call is proposed only: the owner approves the listed skills and access levels, and exactly those are installed. force replaces a library skill of the same name (ask the owner first).", inputSchema: { type: "object", properties: {
+  { name: "install_library_skill", description: "Add skills to the account's skill library, which every Agent of the account can use (and list_library_skills / attach_agent_skills read). source is a Git repository or tree/blob link (optional subdirectory, ref), an https .zip/.tar.gz archive or a raw SKILL.md link; or fromAgent { ref, skill } copies a skill already installed on an owned Agent; or localPath (personal host-env mode only) imports a local directory on the user's machine. Widens every Agent, so the call is proposed only: the owner approves the listed skills, access levels, and canonical path, and exactly those are installed. force replaces a library skill of the same name.", inputSchema: { type: "object", properties: {
     source: { type: "string", minLength: 1, maxLength: 2048 }, subdirectory: { type: "string", minLength: 1, maxLength: 1024 }, ref: { type: "string", minLength: 1, maxLength: 512 },
     fromAgent: { type: "object", properties: { ref: refProperty, skill: { type: "string", minLength: 1, maxLength: 128 } }, required: ["ref", "skill"], additionalProperties: false },
+    localPath: { type: "string", minLength: 1, maxLength: 2048, description: "Personal host-env mode only: canonical local skill directory path." },
     force: { type: "boolean" },
   }, additionalProperties: false } },
+  { name: "detach_agent_skills", description: "Remove one or more attached skills from an owned Agent without deleting them from the account's skill library. Narrowing is direct and undoable via agent_revision.", inputSchema: { type: "object", properties: {
+    ref: refProperty, expectedRevision: { type: "integer", minimum: 1 },
+    skills: { type: "array", minItems: 1, maxItems: 64, items: { type: "string", minLength: 1, maxLength: 128 }, description: "Skill names to detach from this Agent." },
+  }, required: ["ref", "expectedRevision", "skills"], additionalProperties: false } },
+  { name: "inspect_library_skill", description: "Read-only inspection of one skill installed in the account's skill library: metadata, access level, relative file list and bounded SKILL.md content (never host paths).", inputSchema: { type: "object", properties: {
+    name: { type: "string", minLength: 1, maxLength: 128 },
+  }, required: ["name"], additionalProperties: false } },
+  { name: "update_library_skill", description: "Update an existing skill in the account's skill library from source, fromAgent, localPath (personal host-env mode only), or its stored provenance when omitted. Always waits for owner approval with digest and level verification.", inputSchema: { type: "object", properties: {
+    name: { type: "string", minLength: 1, maxLength: 128 },
+    source: { type: "string", minLength: 1, maxLength: 2048 }, subdirectory: { type: "string", minLength: 1, maxLength: 1024 }, ref: { type: "string", minLength: 1, maxLength: 512 },
+    fromAgent: { type: "object", properties: { ref: refProperty, skill: { type: "string", minLength: 1, maxLength: 128 } }, required: ["ref", "skill"], additionalProperties: false },
+    localPath: { type: "string", minLength: 1, maxLength: 2048 },
+  }, required: ["name"], additionalProperties: false } },
   { name: "remove_library_skill", description: "Remove one skill from the account's skill library (name from list_library_skills). Agents that were already given it keep their own copy. Cannot be undone, so it is proposed only and applied after the owner approves.", inputSchema: { type: "object", properties: {
     name: { type: "string", minLength: 1, maxLength: 128 },
   }, required: ["name"], additionalProperties: false } },
@@ -179,7 +193,7 @@ const TOOL_SPECS: McpToolSpec[] = [
   { name: "test_mcp_server", description: "Read-only readiness check for one configured MCP server: reachability and the tool levels publish_agent can declare. Never returns URLs or credentials.", inputSchema: { type: "object", properties: {
     serverId: { type: "string", minLength: 1, maxLength: 128 },
   }, required: ["serverId"], additionalProperties: false } },
-  { name: "add_mcp_server", description: "Add one unauthenticated streamable-HTTP MCP server with a public http or https URL (loopback/private hosts need allowPrivate; write access and private hosts wait for the owner's approval) to the principal's scope. A server that needs a token: add_mcp_server_with_token (through invoke). OAuth and local (stdio) servers: the CLI or app. Management preset only.", inputSchema: { type: "object", properties: {
+  { name: "add_mcp_server", description: "Add one unauthenticated streamable-HTTP MCP server with a public http or https URL (loopback/private hosts need allowPrivate; write access and private hosts wait for the owner's approval) to the principal's scope. Servers with bearer tokens use add_mcp_server_with_token; secret headers use add_mcp_server_with_headers; OAuth servers use add_oauth_mcp_server; local stdio servers use add_stdio_mcp_server (all through search/invoke). Management preset only.", inputSchema: { type: "object", properties: {
     serverId: { type: "string", minLength: 1, maxLength: 128 },
     label: { type: "string", minLength: 1, maxLength: 200 },
     url: { type: "string", minLength: 1, maxLength: 2048 },
@@ -191,6 +205,52 @@ const TOOL_SPECS: McpToolSpec[] = [
     url: { type: "string", minLength: 1, maxLength: 2048 },
     readOnly: { type: "boolean" }, allowPrivate: { type: "boolean" },
   }, required: ["serverId", "label", "url"], additionalProperties: false } },
+  { name: "add_mcp_server_with_headers", description: "Add one streamable-HTTP MCP server with secret HTTP headers (and optional non-secret headers). Put secret header NAMES in secretHeaderNames only — never ask for or pass secret values as arguments; the owner fills them in the app approval form. Mount on an Agent with update_agent mcpServers afterwards.", inputSchema: { type: "object", properties: {
+    serverId: { type: "string", minLength: 1, maxLength: 128 },
+    label: { type: "string", minLength: 1, maxLength: 200 },
+    url: { type: "string", minLength: 1, maxLength: 2048 },
+    headers: { type: "object", additionalProperties: { type: "string", maxLength: 2048 } },
+    secretHeaderNames: { type: "array", minItems: 1, maxItems: 8, items: { type: "string", minLength: 1, maxLength: 64 } },
+    readOnly: { type: "boolean" }, allowPrivate: { type: "boolean" },
+    timeoutMs: { type: "integer", minimum: 1000, maximum: 300000 },
+  }, required: ["serverId", "label", "url", "secretHeaderNames"], additionalProperties: false } },
+  { name: "add_stdio_mcp_server", description: "Personal host-env mode only. Add one local stdio MCP server (spawns command with args on the host). Put secret env variable NAMES in secretEnvNames only — never pass secret env values in env or args; the owner fills them in the app approval form. Needs the owner's confirmation.", inputSchema: { type: "object", properties: {
+    serverId: { type: "string", minLength: 1, maxLength: 128 },
+    label: { type: "string", minLength: 1, maxLength: 200 },
+    command: { type: "string", minLength: 1, maxLength: 1024 },
+    args: { type: "array", maxItems: 64, items: { type: "string", maxLength: 4096 } },
+    cwd: { type: "string", minLength: 1, maxLength: 2048 },
+    env: { type: "object", additionalProperties: { type: "string", maxLength: 4096 } },
+    secretEnvNames: { type: "array", maxItems: 8, items: { type: "string", minLength: 1, maxLength: 64 } },
+    readOnly: { type: "boolean" },
+    timeoutMs: { type: "integer", minimum: 1000, maximum: 300000 },
+  }, required: ["serverId", "label", "command"], additionalProperties: false } },
+  { name: "add_oauth_mcp_server", description: "Add one streamable-HTTP OAuth MCP server. Needs the owner's confirmation. After approval, call start_mcp_oauth to open browser PKCE OAuth authorization, then mount on an Agent with update_agent mcpServers.", inputSchema: { type: "object", properties: {
+    serverId: { type: "string", minLength: 1, maxLength: 128 },
+    label: { type: "string", minLength: 1, maxLength: 200 },
+    url: { type: "string", minLength: 1, maxLength: 2048 },
+    clientId: { type: "string", minLength: 1, maxLength: 256 },
+    scopes: { type: "array", maxItems: 32, items: { type: "string", minLength: 1, maxLength: 128 } },
+    resource: { type: "string", minLength: 1, maxLength: 2048 },
+    authorizationServer: { type: "string", minLength: 1, maxLength: 2048 },
+    readOnly: { type: "boolean" }, allowPrivate: { type: "boolean" },
+    timeoutMs: { type: "integer", minimum: 1000, maximum: 300000 },
+  }, required: ["serverId", "label", "url"], additionalProperties: false } },
+  { name: "start_mcp_oauth", description: "Start a localhost PKCE OAuth browser authorization flow for an already-added OAuth MCP server and return the HTTPS authorizationUrl for the owner to open.", inputSchema: { type: "object", properties: {
+    serverId: { type: "string", minLength: 1, maxLength: 128 },
+  }, required: ["serverId"], additionalProperties: false } },
+  { name: "update_mcp_server", description: "Update an existing MCP server's label, timeoutMs, readOnly, allowPrivate, or tools policy (allow, deny, confirm, levels). Widening permissions (readOnly=false, allowPrivate=true, widening tools) waits for the owner's confirmation; narrowing or renaming is direct and undoable.", inputSchema: { type: "object", properties: {
+    serverId: { type: "string", minLength: 1, maxLength: 128 },
+    label: { type: "string", minLength: 1, maxLength: 200 },
+    readOnly: { type: "boolean" }, allowPrivate: { type: "boolean" },
+    timeoutMs: { type: "integer", minimum: 1000, maximum: 300000 },
+    tools: { type: ["object", "null"], properties: {
+      allow: { type: ["array", "null"], maxItems: 128, items: { type: "string", minLength: 1, maxLength: 128 } },
+      deny: { type: ["array", "null"], maxItems: 128, items: { type: "string", minLength: 1, maxLength: 128 } },
+      confirm: { type: ["array", "null"], maxItems: 128, items: { type: "string", minLength: 1, maxLength: 128 } },
+      levels: { type: ["object", "null"], additionalProperties: { type: "string", enum: ["read", "write", "high"] } },
+    }, additionalProperties: false },
+  }, required: ["serverId"], additionalProperties: false } },
   { name: "remove_mcp_server", description: "Remove one MCP server from the principal's scope. Narrowing is direct; management preset only.", inputSchema: { type: "object", properties: {
     serverId: { type: "string", minLength: 1, maxLength: 128 },
   }, required: ["serverId"], additionalProperties: false } },
@@ -280,7 +340,7 @@ const TOOL_SPECS: McpToolSpec[] = [
   { name: "list_skill_candidates", description: "List the skill drafts Dream made from this Agent's recurring procedure memories (pending and adopted), with their SKILL.md text and source memory codes. Read-only. In chat agentId defaults to the current Agent.", inputSchema: { type: "object", properties: {
     agentId: memoryAgentIdProperty,
   }, additionalProperties: false } },
-  { name: "promote_skill_candidate", description: "Adopt one pending skill draft: it is installed into the account's skill library (access level read) but NOT enabled on any Agent; enable it afterwards in the skill settings. Only after the user agrees. candidateId comes from list_skill_candidates. In chat agentId defaults to the current Agent.", inputSchema: { type: "object", properties: {
+  { name: "promote_skill_candidate", description: "Adopt one pending skill draft: it is installed into the account's skill library (access level read) but NOT enabled on any Agent; attach it to an Agent afterwards with attach_agent_skills. Only after the user agrees. candidateId comes from list_skill_candidates. In chat agentId defaults to the current Agent.", inputSchema: { type: "object", properties: {
     agentId: memoryAgentIdProperty, candidateId: memoryIdProperty,
   }, required: ["candidateId"], additionalProperties: false } },
   { name: "dismiss_skill_candidate", description: "Dismiss one pending skill draft the user does not want: it is not offered again and no longer appears in list_skill_candidates. Only after the user declines it. candidateId comes from list_skill_candidates. In chat agentId defaults to the current Agent.", inputSchema: { type: "object", properties: {
@@ -413,6 +473,114 @@ const TOOL_SPECS: McpToolSpec[] = [
     model: { type: "string", minLength: 1, maxLength: 200 },
   }, required: ["service", "model"], additionalProperties: false } },
   { name: "connect_t_one", description: "Operator only. Discover T-One models and set up the first default model after the owner enters a T-One API key.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
+  // Schedules (cross-Agent, chat-only discovery)
+  { name: "list_schedules", description: "List personal schedules across all Agents for this account, optionally filtered by Agent ref or agentId.", inputSchema: { type: "object", properties: {
+    ref: refProperty, agentId: { type: "string", minLength: 1, maxLength: 200 },
+  }, additionalProperties: false } },
+  { name: "create_schedule", description: "Create a personal schedule targeting an available Agent (`ref`) with a routine schedule object (`once`, `interval`, `daily`, `weekly`, `monthly`, or `cron`). Defaults destination to that Agent's `agent_thread`. Always requires owner confirmation.", inputSchema: { type: "object", properties: {
+    ref: refProperty,
+    message: { type: "string", minLength: 1, maxLength: 8192 },
+    schedule: { type: "object", description: "Normalized routine schedule (`once`, `interval`, `daily`, `weekly`, `monthly`, or `cron`)." },
+    destination: { type: "string", enum: ["agent_thread", "task_page"], description: "Delivery target; defaults to target Agent's `agent_thread`." },
+  }, required: ["ref", "message", "schedule"], additionalProperties: false } },
+  { name: "update_schedule", description: "Update an existing schedule's message and/or schedule plan. Direct and undoable with expectedRevision.", inputSchema: { type: "object", properties: {
+    scheduleId: jobIdProperty, expectedRevision: { type: "integer", minimum: 1 },
+    message: { type: "string", minLength: 1, maxLength: 8192 },
+    schedule: { type: "object" },
+  }, required: ["scheduleId", "expectedRevision"], additionalProperties: false } },
+  { name: "pause_schedule", description: "Pause an enabled schedule. Direct and undoable via resume_schedule.", inputSchema: { type: "object", properties: {
+    scheduleId: jobIdProperty, expectedRevision: { type: "integer", minimum: 1 },
+  }, required: ["scheduleId", "expectedRevision"], additionalProperties: false } },
+  { name: "resume_schedule", description: "Resume a paused schedule. Direct and undoable via pause_schedule.", inputSchema: { type: "object", properties: {
+    scheduleId: jobIdProperty, expectedRevision: { type: "integer", minimum: 1 },
+  }, required: ["scheduleId", "expectedRevision"], additionalProperties: false } },
+  { name: "delete_schedule", description: "Permanently delete a personal schedule. Requires owner confirmation.", inputSchema: { type: "object", properties: {
+    scheduleId: jobIdProperty, expectedRevision: { type: "integer", minimum: 1 },
+  }, required: ["scheduleId", "expectedRevision"], additionalProperties: false } },
+  { name: "run_schedule_now", description: "Trigger an enabled personal schedule immediately on demand. Requires owner confirmation.", inputSchema: { type: "object", properties: {
+    scheduleId: jobIdProperty,
+  }, required: ["scheduleId"], additionalProperties: false } },
+  // Teams CRUD + preflight check
+  { name: "create_team", description: "Create a new multi-Agent team with a coordinator local Agent, typed members, call policy, and instructionsAddendum.", inputSchema: { type: "object", properties: {
+    name: { type: "string", minLength: 1, maxLength: 120 },
+    description: { type: "string", maxLength: 2000 },
+    enabled: { type: "boolean" },
+    coordinator: refProperty,
+    members: { type: "array", maxItems: 12, items: { type: "object", properties: {
+      ref: refProperty, role: { type: "string", minLength: 1, maxLength: 60 },
+      whenToCall: { type: "string", maxLength: 1000 }, expectedOutputs: { type: "string", maxLength: 1000 },
+      suggestedWaitSeconds: { type: ["integer", "null"], minimum: 1, maximum: 600 },
+    }, required: ["ref", "role"], additionalProperties: false } },
+    policy: { type: "object", properties: {
+      restrictCalls: { type: "boolean" }, maxChildrenPerTask: { type: ["integer", "null"], minimum: 1 },
+      maxDepth: { type: ["integer", "null"], minimum: 1 }, allowMemberToMember: { type: "boolean" },
+    }, additionalProperties: false },
+    instructionsAddendum: { type: "string", maxLength: 8000 },
+  }, required: ["name", "coordinator"], additionalProperties: false } },
+  { name: "update_team", description: "Update a multi-Agent team (name, description, enabled, coordinator, members, policy, instructionsAddendum). Widening policy requires owner confirmation.", inputSchema: { type: "object", properties: {
+    teamId: { type: "string", minLength: 1, maxLength: 128 },
+    expectedRevision: { type: "integer", minimum: 1 },
+    name: { type: "string", minLength: 1, maxLength: 120 },
+    description: { type: "string", maxLength: 2000 },
+    enabled: { type: "boolean" },
+    coordinator: refProperty,
+    members: { type: "array", maxItems: 12, items: { type: "object", properties: {
+      ref: refProperty, role: { type: "string", minLength: 1, maxLength: 60 },
+      whenToCall: { type: "string", maxLength: 1000 }, expectedOutputs: { type: "string", maxLength: 1000 },
+      suggestedWaitSeconds: { type: ["integer", "null"], minimum: 1, maximum: 600 },
+    }, required: ["ref", "role"], additionalProperties: false } },
+    policy: { type: "object", properties: {
+      restrictCalls: { type: "boolean" }, maxChildrenPerTask: { type: ["integer", "null"], minimum: 1 },
+      maxDepth: { type: ["integer", "null"], minimum: 1 }, allowMemberToMember: { type: "boolean" },
+    }, additionalProperties: false },
+    instructionsAddendum: { type: "string", maxLength: 8000 },
+  }, required: ["teamId", "expectedRevision"], additionalProperties: false } },
+  { name: "delete_team", description: "Permanently delete a team configuration (member Agents are kept). Requires owner confirmation.", inputSchema: { type: "object", properties: {
+    teamId: { type: "string", minLength: 1, maxLength: 128 },
+    expectedRevision: { type: "integer", minimum: 1 },
+  }, required: ["teamId", "expectedRevision"], additionalProperties: false } },
+  { name: "check_team", description: "Run read-only preflight validation on a team (coordinator health, member availability, capability summaries, grant gaps, and limit alignment).", inputSchema: { type: "object", properties: {
+    teamId: { type: "string", minLength: 1, maxLength: 128 },
+  }, required: ["teamId"], additionalProperties: false } },
+  // Agent revisions
+  { name: "list_agent_revisions", description: "List historical configuration revisions of an owned Agent, newest first, with changed keys and audit source.", inputSchema: { type: "object", properties: {
+    ref: refProperty,
+    limit: { type: "integer", minimum: 1, maximum: 50 },
+  }, required: ["ref"], additionalProperties: false } },
+  { name: "restore_agent_revision", description: "Restore an owned Agent's configurable fields from a historical revision. Requires owner confirmation with diff preview.", inputSchema: { type: "object", properties: {
+    ref: refProperty,
+    revision: { type: "integer", minimum: 1 },
+    expectedRevision: { type: "integer", minimum: 1 },
+  }, required: ["ref", "revision", "expectedRevision"], additionalProperties: false } },
+  // Operator integrations & platform policies
+  { name: "get_integrations", description: "Operator only. Read current integration configuration status (never returns secret keys) and platform web/git/sandbox policies.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
+  { name: "set_integration_key", description: "Operator only. Save a Brave, Exa, or QCA secret key (and optional QCA HTTPS endpoint). Never pass the secret key as an argument; the owner enters it in the app approval form.", inputSchema: { type: "object", properties: {
+    provider: { type: "string", enum: ["brave", "exa", "qca"] },
+    qcaEndpoint: { type: "string", maxLength: 2000 },
+  }, required: ["provider"], additionalProperties: false } },
+  { name: "set_web_access", description: "Operator only. Enable or disable built-in basic web search and page fetch across runs. Direct and undoable.", inputSchema: { type: "object", properties: {
+    enabled: { type: "boolean" },
+  }, required: ["enabled"], additionalProperties: false } },
+  { name: "set_git_hosts", description: "Operator only. Replace the allowed git remote host whitelist (`gitHosts`) for Agent shell commands. Requires owner confirmation.", inputSchema: { type: "object", properties: {
+    hosts: { type: "array", maxItems: 32, items: { type: "string", minLength: 1, maxLength: 253 } },
+  }, required: ["hosts"], additionalProperties: false } },
+  { name: "set_workspace_write_without_sandbox", description: "Operator only. Allow or forbid Agent workspace writes when OS sandbox is inactive. High risk: requires owner confirmation.", inputSchema: { type: "object", properties: {
+    enabled: { type: "boolean" },
+  }, required: ["enabled"], additionalProperties: false } },
+  // Bot design & quality verification
+  { name: "list_agent_runs", description: "List recent task runs of the principal's own Agents for debugging and quality inspection.", inputSchema: { type: "object", properties: {
+    agentId: { type: "string", minLength: 1, maxLength: 200 },
+    limit: { type: "integer", minimum: 1, maximum: 50 },
+    status: { type: "string", enum: ["all", "attention", "running", "done"] },
+  }, additionalProperties: false } },
+  { name: "get_run_summary", description: "Read one owned Agent run's sanitized summary: status, input preview, tool usage stats, child calls, outcome, and any dry-run blocked writes.", inputSchema: { type: "object", properties: {
+    taskId: taskIdProperty,
+  }, required: ["taskId"], additionalProperties: false } },
+  { name: "test_agent", description: "Run an owned local Agent in safe read-only dry-run mode on test input, intercepting and reporting any attempted write/external-send operations in blocked_writes without mutating real state.", inputSchema: { type: "object", properties: {
+    ref: refProperty,
+    input: { type: "string", minLength: 1, maxLength: 16000 },
+    waitSeconds: { type: "integer", minimum: 1, maximum: 60 },
+  }, required: ["ref", "input"], additionalProperties: false } },
 ];
 
 /** The two meta operations that make the rest of the catalog reachable in chat without one operation per tool (design D6). */
@@ -454,6 +622,8 @@ export interface ControlToolSpec extends McpToolSpec {
    * a pending Change whose `fields` the owner fills in when approving; the values reach the executor once, as `ownerFields`.
    */
   fields?: readonly OwnerField[];
+  /** Dynamic secret owner fields derived from arguments for tools like secret headers or stdio secret env vars. */
+  dynamicFields?: ((args: Record<string, unknown>) => readonly OwnerField[]) | undefined;
   /** False: not one of the chat namespace's own operations; reachable in chat only through `search` and `invoke`. */
   firstClass?: false;
 }
@@ -477,10 +647,14 @@ const annotation = (effect: ControlToolSpec["effect"], surfaces: ReadonlySet<Con
 const DOMAINS: Record<string, ControlDomain> = {
   server_info: "server",
   list_agents: "agents", get_agent: "agents", list_agent_entries: "agents", create_agent: "agents", update_agent: "agents",
-  delete_agent: "agents", publish_agent: "agents", unpublish_agent: "agents", list_models: "agents",
-  list_library_skills: "agents", attach_agent_skills: "agents", install_library_skill: "agents", remove_library_skill: "agents",
-  list_mcp_servers: "mcp", test_mcp_server: "mcp", add_mcp_server: "mcp", add_mcp_server_with_token: "mcp", remove_mcp_server: "mcp",
+  delete_agent: "agents", list_agent_revisions: "agents", restore_agent_revision: "agents",
+  list_agent_runs: "agents", get_run_summary: "agents", test_agent: "agents",
+  create_team: "agents", update_team: "agents", delete_team: "agents", check_team: "agents",
+  publish_agent: "agents", unpublish_agent: "agents", list_models: "agents",
+  list_library_skills: "agents", attach_agent_skills: "agents", detach_agent_skills: "agents", inspect_library_skill: "agents", install_library_skill: "agents", update_library_skill: "agents", remove_library_skill: "agents",
+  list_mcp_servers: "mcp", test_mcp_server: "mcp", add_mcp_server: "mcp", add_mcp_server_with_token: "mcp", add_mcp_server_with_headers: "mcp", add_stdio_mcp_server: "mcp", add_oauth_mcp_server: "mcp", start_mcp_oauth: "mcp", update_mcp_server: "mcp", remove_mcp_server: "mcp",
   list_loops: "loops", control_loop: "loops", get_attention_policy: "loops", set_attention_policy: "loops",
+  list_schedules: "loops", create_schedule: "loops", update_schedule: "loops", pause_schedule: "loops", resume_schedule: "loops", delete_schedule: "loops", run_schedule_now: "loops",
   list_knowledge_bases: "knowledge", query_knowledge: "knowledge", preview_dingtalk_knowledge: "knowledge",
   create_knowledge_base: "knowledge", get_knowledge_job: "knowledge", list_knowledge_jobs: "knowledge",
   cancel_knowledge_job: "knowledge", retry_knowledge_job: "knowledge",
@@ -491,16 +665,18 @@ const DOMAINS: Record<string, ControlDomain> = {
   list_memories: "knowledge", get_memory: "knowledge", remember: "knowledge", recall_memory: "knowledge", memory_metrics: "knowledge",
   retire_memory: "knowledge", restore_memory: "knowledge", forget_memory: "knowledge",
   list_skill_candidates: "knowledge", promote_skill_candidate: "knowledge", dismiss_skill_candidate: "knowledge", propose_skill_revision: "knowledge", revert_skill_revision: "knowledge", dream_report: "knowledge", dream_now: "knowledge",
-  submit_task: "tasks", list_teams: "tasks", get_task: "tasks", list_tasks: "tasks", task_events: "tasks",
+  submit_task: "tasks", list_teams: "agents", get_task: "tasks", list_tasks: "tasks", task_events: "tasks",
   list_task_artifacts: "tasks", get_task_artifact: "tasks", reply_task: "tasks", cancel_task: "tasks",
   approve_task: "tasks", revoke_task_receipt: "tasks",
   list_conversations: "conversations", open_conversation: "conversations", set_conversation_state: "conversations",
   set_conversation_mode: "conversations", connect_account: "account",
   search: "discovery", invoke: "discovery", add_model_provider: "platform", update_model_provider: "platform", rotate_model_provider_key: "platform", remove_model_provider: "platform", use_discovered_local_model: "platform", connect_t_one: "platform",
+  get_integrations: "platform", set_integration_key: "platform", set_web_access: "platform", set_git_hosts: "platform", set_workspace_write_without_sandbox: "platform",
   list_users: "platform", set_user_enabled: "platform", set_channel_task_permission: "platform", list_groups: "platform", create_group: "platform",
   update_group: "platform", delete_group: "platform", list_channels: "platform", set_channel_enabled: "platform", set_channel_default_agent: "platform",
   list_installations: "platform", bind_installation: "platform", set_installation_state: "platform", set_installation_mode: "platform",
-  get_platform_settings: "platform", set_default_model: "platform", set_operator_accounts: "platform",
+  get_platform_settings: "platform",
+  set_default_model: "platform", set_operator_accounts: "platform",
   list_submitted_agent_exports: "platform", import_agent_export: "platform", reject_agent_export: "platform",
 };
 const inverse = (via: string, confirmFor?: string): Reversal => ({ kind: "inverse", via, ...(confirmFor === undefined ? {} : { confirmFor }) });
@@ -518,7 +694,9 @@ const REVERSALS: Record<string, Reversal> = {
   publish_agent: create("widening the audience, anonymous execution, or changing an existing entry"),
   unpublish_agent: confirm(),
   attach_agent_skills: confirm(),
+  detach_agent_skills: inverse("agent_revision"),
   install_library_skill: confirm(),
+  update_library_skill: confirm(),
   remove_library_skill: confirm(),
   // Sharing and export
   export_agent_to_operator: create("lending knowledge bases to the platform"),
@@ -532,8 +710,24 @@ const REVERSALS: Record<string, Reversal> = {
   // MCP servers and accounts
   add_mcp_server: create("write access or a private address"),
   add_mcp_server_with_token: confirm(), // every call waits for the owner, who supplies the token
+  add_mcp_server_with_headers: confirm(),
+  add_stdio_mcp_server: confirm(),
+  add_oauth_mcp_server: confirm(),
+  start_mcp_oauth: create(),
+  update_mcp_server: inverse("update_mcp_server", "allowing write operations, private addresses, or widening tool permissions"),
   remove_mcp_server: confirm(),
   connect_account: create("revoking a connection"),
+  // Schedules & Teams & Agent revisions
+  create_schedule: confirm(),
+  update_schedule: inverse("update_schedule"),
+  pause_schedule: inverse("resume_schedule"),
+  resume_schedule: inverse("pause_schedule"),
+  delete_schedule: confirm(),
+  run_schedule_now: confirm(),
+  create_team: create("widening team call policy"),
+  update_team: confirm("widening team call policy (restrictCalls=false or allowMemberToMember=true)"),
+  delete_team: confirm(),
+  restore_agent_revision: confirm(),
   // Loops and conversations
   control_loop: inverse("control_loop", "stop"),
   set_attention_policy: inverse("set_attention_policy"),
@@ -574,6 +768,10 @@ const REVERSALS: Record<string, Reversal> = {
   connect_t_one: confirm(),
   import_agent_export: confirm(),
   reject_agent_export: confirm(),
+  set_integration_key: confirm(),
+  set_web_access: inverse("set_web_access"),
+  set_git_hosts: confirm(),
+  set_workspace_write_without_sandbox: confirm(),
 };
 
 /** What the D3 guard finds wrong with a catalog: a write offered in chat or as a Change with no declaration, a malformed one, or one on a read. */
@@ -587,10 +785,10 @@ export function reversalViolations(tools: readonly ControlToolSpec[] = CONTROL_T
     if (!offered) continue;
     if (declared === undefined) { out.push(`${tool.name}: a write offered in chat must declare an inverse, the confirm tier or the create exception`); continue; }
     if (!(REVERSAL_KINDS as readonly string[]).includes(declared.kind)) { out.push(`${tool.name}: unknown reversal ${String((declared as { kind?: unknown }).kind)}`); continue; }
-    if (tool.fields !== undefined && tool.fields.length > 0) {
+    if ((tool.fields !== undefined && tool.fields.length > 0) || tool.dynamicFields !== undefined) {
       // A call that needs a secret is the owner's own act: it can only be confirm tier, and it runs in the root process (the tenant bridge never carries one).
-      if (declared.kind !== "confirm") out.push(`${tool.name}: a tool with owner-supplied fields is confirm tier`);
-      if (tool.fields.some(field => field.secret !== true || field.label === "" || Object.hasOwn(tool.inputSchema.properties, field.name))) out.push(`${tool.name}: a secret field is declared apart from the model-visible arguments, with a label`);
+      if (declared.kind !== "confirm" || declared.confirmFor !== undefined) out.push(`${tool.name}: a tool with owner-supplied fields is confirm tier`);
+      if ((tool.fields ?? []).some(field => field.secret !== true || field.label === "" || Object.hasOwn(tool.inputSchema.properties, field.name))) out.push(`${tool.name}: a secret field is declared apart from the model-visible arguments, with a label`);
       if (!offered || tool.surfaces.has("mcp")) out.push(`${tool.name}: a tool with owner-supplied fields is offered in chat and as a Change only`);
     }
     if (declared.kind === "inverse") {
@@ -602,15 +800,15 @@ export function reversalViolations(tools: readonly ControlToolSpec[] = CONTROL_T
   return out;
 }
 
-/** Tools that edit the Agent definition: an applied one is undone by restoring the revision it started from (the Console's restore route). */
-export const AGENT_REVISION_TOOLS: ReadonlySet<string> = new Set(["update_agent", "attach_agent_skills"]);
+/** Tools that edit the Agent definition: an applied one is undone by restoring the revision it started from. */
+export const AGENT_REVISION_TOOLS: ReadonlySet<string> = new Set(["update_agent", "attach_agent_skills", "detach_agent_skills"]);
 
 /** The tool a write is undone with, or null (a confirm or create tool, or a read). */
 export function inverseOf(name: string): string | null {
   const reversal = REVERSALS[name];
   return reversal?.kind === "inverse" ? reversal.via : null;
 }
-const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "surfaces" | "fields" | "firstClass">> = {
+const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "surfaces" | "fields" | "dynamicFields" | "firstClass">> = {
   server_info: annotation("read", MCP_ONLY),
   list_agents: annotation("read", BOTH), get_agent: annotation("read", BOTH), list_agent_entries: annotation("read", BOTH),
   list_models: annotation("read", BOTH), list_mcp_servers: annotation("read", BOTH), test_mcp_server: annotation("read", BOTH),
@@ -619,8 +817,30 @@ const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "su
   add_mcp_server: annotation("write", BOTH), remove_mcp_server: annotation("write", BOTH), control_loop: annotation("write", BOTH),
   update_agent: annotation("widening", BOTH), publish_agent: annotation("widening", BOTH),
   list_library_skills: annotation("read", BOTH), attach_agent_skills: annotation("widening", BOTH),
-  install_library_skill: annotation("widening", BOTH), remove_library_skill: annotation("write", BOTH),
-  submit_task: annotation("write", MCP_ONLY), list_teams: annotation("read", MCP_ONLY), get_task: annotation("read", MCP_ONLY),
+  detach_agent_skills: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const },
+  inspect_library_skill: { scope: "account" as const, effect: "read" as const, surfaces: CHAT_ONLY, firstClass: false as const },
+  install_library_skill: annotation("widening", BOTH),
+  update_library_skill: { scope: "account" as const, effect: "widening" as const, surfaces: CHAT_ONLY, firstClass: false as const },
+  remove_library_skill: annotation("write", BOTH),
+  submit_task: annotation("write", MCP_ONLY),
+  list_teams: { scope: "account" as const, effect: "read" as const, surfaces: BOTH, firstClass: false as const },
+  create_team: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const },
+  update_team: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const },
+  delete_team: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const },
+  check_team: { scope: "account" as const, effect: "read" as const, surfaces: CHAT_ONLY, firstClass: false as const },
+  list_agent_revisions: { scope: "account" as const, effect: "read" as const, surfaces: CHAT_ONLY, firstClass: false as const },
+  restore_agent_revision: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const },
+  list_agent_runs: { scope: "account" as const, effect: "read" as const, surfaces: CHAT_ONLY, firstClass: false as const },
+  get_run_summary: { scope: "account" as const, effect: "read" as const, surfaces: CHAT_ONLY, firstClass: false as const },
+  test_agent: { scope: "account" as const, effect: "read" as const, surfaces: CHAT_ONLY, firstClass: false as const },
+  list_schedules: { scope: "account" as const, effect: "read" as const, surfaces: CHAT_ONLY, firstClass: false as const },
+  create_schedule: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const },
+  update_schedule: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const },
+  pause_schedule: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const },
+  resume_schedule: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const },
+  delete_schedule: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const },
+  run_schedule_now: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const },
+  get_task: annotation("read", MCP_ONLY),
   list_tasks: annotation("read", MCP_ONLY), task_events: annotation("read", MCP_ONLY), list_task_artifacts: annotation("read", MCP_ONLY),
   get_task_artifact: annotation("read", MCP_ONLY), reply_task: annotation("write", MCP_ONLY), cancel_task: annotation("write", MCP_ONLY),
   approve_task: annotation("write", MCP_ONLY), revoke_task_receipt: annotation("write", MCP_ONLY),
@@ -641,6 +861,41 @@ const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "su
   // Every call is a Change (the owner types the token); reached in chat through search/invoke: voxloom_admin is at the Runtime's limit.
   add_mcp_server_with_token: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const, area: "mcp" as const,
     fields: [{ name: "bearerToken", label: "访问令牌（Bearer）", secret: true as const }] as readonly OwnerField[] },
+  add_mcp_server_with_headers: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const, area: "mcp" as const,
+    dynamicFields: (args: Record<string, unknown>) => {
+      const raw = args.secretHeaderNames;
+      if (!Array.isArray(raw)) return [];
+      const seen = new Set<string>();
+      const out: OwnerField[] = [];
+      for (const item of raw) {
+        if (typeof item !== "string") continue;
+        const t = item.trim();
+        if (t === "" || seen.has(t.toLowerCase())) continue;
+        seen.add(t.toLowerCase());
+        out.push({ name: `header:${t}`, label: `请求头 ${t}`, secret: true as const });
+        if (out.length >= 8) break;
+      }
+      return out;
+    } },
+  add_stdio_mcp_server: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const, area: "mcp" as const,
+    dynamicFields: (args: Record<string, unknown>) => {
+      const raw = args.secretEnvNames;
+      if (!Array.isArray(raw)) return [];
+      const seen = new Set<string>();
+      const out: OwnerField[] = [];
+      for (const item of raw) {
+        if (typeof item !== "string") continue;
+        const t = item.trim();
+        if (t === "" || seen.has(t)) continue;
+        seen.add(t);
+        out.push({ name: `env:${t}`, label: `环境变量 ${t}`, secret: true as const });
+        if (out.length >= 8) break;
+      }
+      return out;
+    } },
+  add_oauth_mcp_server: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const, area: "mcp" as const },
+  start_mcp_oauth: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const, area: "mcp" as const },
+  update_mcp_server: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const, area: "mcp" as const },
   preview_a2a_agent: { scope: "account" as const, effect: "read" as const, surfaces: CHAT_ONLY, firstClass: false as const, area: "agents" as const },
   import_a2a_agent: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const, area: "agents" as const },
   import_a2a_agent_with_key: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const, area: "agents" as const,
@@ -657,6 +912,12 @@ const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "su
   use_discovered_local_model: { scope: "operator" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const },
   connect_t_one: { scope: "operator" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const,
     fields: [{ name: "apiKey", label: "T-One API Key", secret: true as const }] as readonly OwnerField[] },
+  get_integrations: { scope: "operator" as const, effect: "read" as const, surfaces: CHAT_ONLY, firstClass: false as const },
+  set_integration_key: { scope: "operator" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const,
+    fields: [{ name: "apiKey", label: "API 密钥", secret: true as const }] as readonly OwnerField[] },
+  set_web_access: { scope: "operator" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const },
+  set_git_hosts: { scope: "operator" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const },
+  set_workspace_write_without_sandbox: { scope: "operator" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const },
   ...Object.fromEntries([
     ["list_users", "read"], ["set_user_enabled", "write"], ["set_channel_task_permission", "write"], ["list_groups", "read"], ["create_group", "write"],
     ["update_group", "write"], ["delete_group", "write"], ["list_channels", "read"], ["set_channel_enabled", "write"], ["set_channel_default_agent", "write"],
@@ -669,13 +930,17 @@ const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "su
 
 const AREA_OF: Record<string, ControlArea> = {
   list_agents: "agents", get_agent: "agents", list_agent_entries: "agents", create_agent: "agents", update_agent: "agents", delete_agent: "agents", publish_agent: "agents", unpublish_agent: "agents",
-  list_library_skills: "skills", attach_agent_skills: "skills", install_library_skill: "skills", remove_library_skill: "skills", list_skill_candidates: "skills", promote_skill_candidate: "skills", dismiss_skill_candidate: "skills", propose_skill_revision: "skills", revert_skill_revision: "skills",
+  list_agent_revisions: "agents", restore_agent_revision: "agents",
+  list_agent_runs: "agents", get_run_summary: "agents", test_agent: "agents",
+  list_teams: "agents", create_team: "agents", update_team: "agents", delete_team: "agents", check_team: "agents",
+  list_library_skills: "skills", attach_agent_skills: "skills", detach_agent_skills: "skills", inspect_library_skill: "skills", install_library_skill: "skills", update_library_skill: "skills", remove_library_skill: "skills", list_skill_candidates: "skills", promote_skill_candidate: "skills", dismiss_skill_candidate: "skills", propose_skill_revision: "skills", revert_skill_revision: "skills",
   list_models: "models", set_default_model: "models", add_model_provider: "models", update_model_provider: "models", rotate_model_provider_key: "models", remove_model_provider: "models", use_discovered_local_model: "models", connect_t_one: "models",
   list_knowledge_bases: "knowledge", query_knowledge: "knowledge", preview_dingtalk_knowledge: "knowledge", create_knowledge_base: "knowledge", get_knowledge_job: "knowledge", list_knowledge_jobs: "knowledge",
   cancel_knowledge_job: "knowledge", retry_knowledge_job: "knowledge", list_knowledge_shares: "knowledge", withdraw_knowledge_share: "knowledge",
   list_memories: "memory", get_memory: "memory", remember: "memory", recall_memory: "memory", memory_metrics: "memory", retire_memory: "memory", restore_memory: "memory", forget_memory: "memory", dream_report: "memory", dream_now: "memory",
-  list_mcp_servers: "mcp", test_mcp_server: "mcp", add_mcp_server: "mcp", add_mcp_server_with_token: "mcp", remove_mcp_server: "mcp",
+  list_mcp_servers: "mcp", test_mcp_server: "mcp", add_mcp_server: "mcp", add_mcp_server_with_token: "mcp", add_mcp_server_with_headers: "mcp", add_stdio_mcp_server: "mcp", add_oauth_mcp_server: "mcp", start_mcp_oauth: "mcp", update_mcp_server: "mcp", remove_mcp_server: "mcp",
   list_loops: "schedules", control_loop: "schedules", get_attention_policy: "schedules", set_attention_policy: "schedules",
+  list_schedules: "schedules", create_schedule: "schedules", update_schedule: "schedules", pause_schedule: "schedules", resume_schedule: "schedules", delete_schedule: "schedules", run_schedule_now: "schedules",
   list_conversations: "conversations", open_conversation: "conversations", set_conversation_state: "conversations", set_conversation_mode: "conversations",
   connect_account: "account",
   list_users: "users", set_user_enabled: "users", set_channel_task_permission: "users", set_operator_accounts: "users",
@@ -683,6 +948,7 @@ const AREA_OF: Record<string, ControlArea> = {
   list_channels: "channels", set_channel_enabled: "channels", set_channel_default_agent: "channels",
   list_installations: "installations", bind_installation: "installations", set_installation_state: "installations", set_installation_mode: "installations",
   get_platform_settings: "platform",
+  get_integrations: "platform", set_integration_key: "platform", set_web_access: "platform", set_git_hosts: "platform", set_workspace_write_without_sandbox: "platform",
   export_agent_to_operator: "exports", list_agent_exports: "exports", withdraw_agent_export: "exports", list_submitted_agent_exports: "exports", import_agent_export: "exports", reject_agent_export: "exports",
   preview_a2a_agent: "agents", import_a2a_agent: "agents", import_a2a_agent_with_key: "agents",
   refresh_a2a_agent: "agents", list_a2a_invites: "agents", revoke_a2a_invite: "agents",
@@ -769,12 +1035,14 @@ export function chatNamespaceOf(toolName: string): string | null {
 })();
 
 /** The tools whose state lives in an account's own Registry and therefore run in that account's worker. */
-export const TENANT_AGENT_WRITE_TOOLS: ReadonlySet<string> = new Set(["create_agent", "update_agent", "delete_agent"]);
+export const TENANT_AGENT_WRITE_TOOLS: ReadonlySet<string> = new Set(["create_agent", "update_agent", "delete_agent", "list_agent_revisions", "restore_agent_revision"]);
 /** The account's skill library and attaching its skills to an Agent: both live in the account's tenant. */
-export const TENANT_SKILL_TOOLS: ReadonlySet<string> = new Set(["list_library_skills", "attach_agent_skills", "install_library_skill", "remove_library_skill"]);
+export const TENANT_SKILL_TOOLS: ReadonlySet<string> = new Set(["list_library_skills", "attach_agent_skills", "detach_agent_skills", "inspect_library_skill", "install_library_skill", "update_library_skill", "remove_library_skill"]);
+/** Team definitions live inside the owner's tenant Registry. */
+export const TENANT_TEAM_TOOLS: ReadonlySet<string> = new Set(["create_team", "update_team", "delete_team"]);
 /** Conversation (installation) tools of the account's own tenant Registry. */
 export const TENANT_CONVERSATION_TOOLS: ReadonlySet<string> = new Set(["list_conversations", "open_conversation", "set_conversation_state", "set_conversation_mode"]);
-export const TENANT_TOOLS: ReadonlySet<string> = new Set([...TENANT_AGENT_WRITE_TOOLS, ...TENANT_SKILL_TOOLS, ...TENANT_CONVERSATION_TOOLS]);
+export const TENANT_TOOLS: ReadonlySet<string> = new Set([...TENANT_AGENT_WRITE_TOOLS, ...TENANT_SKILL_TOOLS, ...TENANT_TEAM_TOOLS, ...TENANT_CONVERSATION_TOOLS]);
 /** Tenant-executed tools only the root process invokes (never listed, never reachable from an MCP client): the portable-bundle & A2A imports. */
 export const TENANT_INTERNAL_TOOLS: ReadonlySet<string> = new Set([
   "import_agent_bundle",
@@ -787,8 +1055,10 @@ export const TENANT_AGENT_TOOLS: ReadonlySet<string> = TENANT_TOOLS;
 
 /** A usage preset may execute and manage its own tasks, but never alter persistent definitions or publications. */
 export const MANAGEMENT_MCP_TOOLS: ReadonlySet<string> = new Set([
-  "create_agent", "update_agent", "delete_agent", "publish_agent", "unpublish_agent", "attach_agent_skills", "list_library_skills", "install_library_skill", "remove_library_skill",
-  "add_mcp_server", "add_mcp_server_with_token", "remove_mcp_server", "create_knowledge_base", "cancel_knowledge_job", "retry_knowledge_job", "withdraw_knowledge_share",
+  "create_agent", "update_agent", "delete_agent", "restore_agent_revision", "create_team", "update_team", "delete_team", "publish_agent", "unpublish_agent", "attach_agent_skills", "detach_agent_skills", "list_library_skills", "install_library_skill", "update_library_skill", "remove_library_skill",
+  "add_mcp_server", "add_mcp_server_with_token", "add_mcp_server_with_headers", "add_stdio_mcp_server", "add_oauth_mcp_server", "start_mcp_oauth", "update_mcp_server", "remove_mcp_server",
+  "create_schedule", "update_schedule", "pause_schedule", "resume_schedule", "delete_schedule", "run_schedule_now",
+  "create_knowledge_base", "cancel_knowledge_job", "retry_knowledge_job", "withdraw_knowledge_share",
   "export_agent_to_operator", "withdraw_agent_export",
   "import_a2a_agent", "import_a2a_agent_with_key", "refresh_a2a_agent", "revoke_a2a_invite",
   "remember", "retire_memory", "restore_memory", "forget_memory", "promote_skill_candidate", "dismiss_skill_candidate", "propose_skill_revision", "revert_skill_revision", "dream_now",

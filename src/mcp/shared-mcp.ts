@@ -39,7 +39,14 @@ export class SharedMcpError extends Error {
   }
 }
 
-type FingerprintConfig = Pick<McpServerConfig, "serverId" | "url" | "auth"> & Partial<Pick<McpServerConfig, "headers" | "secretHeaderNames">>;
+type FingerprintConfig = Pick<McpServerConfig, "serverId" | "auth"> & {
+  transport?: "streamable-http" | "stdio" | undefined;
+  url?: string | undefined;
+  command?: string | undefined;
+  args?: readonly string[] | undefined;
+  headers?: Record<string, string> | undefined;
+  secretHeaderNames?: readonly string[] | undefined;
+};
 
 /**
  * Identity of what the operator confirmed: server id, URL, auth kind, the secret header name set and the plain header
@@ -49,7 +56,8 @@ type FingerprintConfig = Pick<McpServerConfig, "serverId" | "url" | "auth"> & Pa
 export function sharedMcpFingerprint(config: FingerprintConfig): string {
   const secret = [...(config.secretHeaderNames ?? [])].map((name) => name.toLowerCase()).sort();
   const plain = Object.keys(config.headers ?? {}).map((name) => name.toLowerCase()).sort();
-  const base = `${config.serverId}\0${config.url}\0${config.auth.kind}`;
+  const target = config.transport === "stdio" ? `stdio:${config.command ?? ""}` : (config.url ?? "");
+  const base = `${config.serverId}\0${target}\0${config.auth.kind}`;
   const text = secret.length === 0 && plain.length === 0 ? base : `${base}\0secret:${secret.join(",")}\0plain:${plain.join(",")}`;
   return createHash("sha256").update(text).digest("hex").slice(0, 16);
 }
@@ -61,7 +69,8 @@ export function sharedMcpFingerprint(config: FingerprintConfig): string {
 export function sharedMcpEndpointFingerprint(config: FingerprintConfig): string {
   const secret = [...(config.secretHeaderNames ?? [])].map((name) => name.toLowerCase()).sort();
   const plain = Object.keys(config.headers ?? {}).map((name) => name.toLowerCase()).sort();
-  return createHash("sha256").update(`${config.url}\0${config.auth.kind}\0secret:${secret.join(",")}\0plain:${plain.join(",")}`).digest("hex").slice(0, 16);
+  const target = config.transport === "stdio" ? `stdio:${config.command ?? ""}` : (config.url ?? "");
+  return createHash("sha256").update(`${target}\0${config.auth.kind}\0secret:${secret.join(",")}\0plain:${plain.join(",")}`).digest("hex").slice(0, 16);
 }
 
 /**
@@ -121,10 +130,10 @@ export type SharedMcpStatus = "active" | "needs_reconfirm" | "unavailable";
 
 export function sharedMcpEntryStatus(
   entry: Pick<InstallationSharedMcpServer, "fingerprint">,
-  scope: { config: (FingerprintConfig & Pick<McpServerConfig, "profile">) | null; credentialConfigured: boolean },
+  scope: { config: (FingerprintConfig & { profile?: "knowloom" | undefined }) | null; credentialConfigured: boolean },
 ): SharedMcpStatus {
   const { config } = scope;
-  if (config === null || config.profile === "knowloom") return "unavailable";
+  if (config === null || config.transport === "stdio" || config.profile === "knowloom") return "unavailable";
   if (config.auth.kind !== "none" && !scope.credentialConfigured) return "unavailable";
   return sharedMcpFingerprint(config) === entry.fingerprint ? "active" : "needs_reconfirm";
 }

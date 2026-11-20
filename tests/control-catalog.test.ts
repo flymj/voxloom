@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { CHAT_NAMESPACE_MAX_OPERATIONS, CHAT_RESERVED_NAMESPACES, chatControlNamespaces, chatControlTools, chatNamespaceOf, chatOperatorTools, CONTROL_TOOLS, MANAGEMENT_MCP_TOOLS, MCP_TOOLS, TENANT_AGENT_TOOLS, TENANT_TOOLS } from "../src/control/catalog.ts";
+import { CHAT_NAMESPACE_MAX_OPERATIONS, CHAT_RESERVED_NAMESPACES, chatControlNamespaces, chatControlTools, chatNamespaceOf, chatOperatorTools, CONTROL_TOOLS, invocableTools, MANAGEMENT_MCP_TOOLS, MCP_TOOLS, TENANT_AGENT_TOOLS, TENANT_TOOLS } from "../src/control/catalog.ts";
 import { MCP_TOOLS as SHIM_TOOLS } from "../src/mcp/inbound/tools.ts";
 
 const MCP_ONLY = ["server_info", "submit_task", "list_teams", "get_task", "list_tasks", "task_events", "list_task_artifacts",
@@ -12,7 +12,7 @@ test("every control tool is annotated and names are unique", () => {
     expect(["read", "write", "widening"]).toContain(tool.effect);
     expect(tool.surfaces.size).toBeGreaterThan(0);
   }
-  expect(CONTROL_TOOLS.filter(tool => tool.effect === "widening").map(tool => tool.name).sort()).toEqual(["attach_agent_skills", "install_library_skill", "publish_agent", "update_agent"]);
+  expect(CONTROL_TOOLS.filter(tool => tool.effect === "widening").map(tool => tool.name).sort()).toEqual(["attach_agent_skills", "install_library_skill", "publish_agent", "update_agent", "update_library_skill"]);
 });
 
 test("MCP_TOOLS is the unannotated catalog in order, and the legacy path re-exports it", () => {
@@ -29,7 +29,8 @@ test("the chat subset excludes MCP-only, task-running and approval tools", () =>
   expect(names).not.toContain("approve_task");
   expect(names).not.toContain("submit_task");
   expect(names).toEqual(expect.arrayContaining(["create_agent", "update_agent", "list_agents", "query_knowledge", "control_loop"]));
-  for (const name of TENANT_AGENT_TOOLS) expect(names).toContain(name);
+  const invocable = invocableTools().map(tool => tool.name);
+  for (const name of TENANT_AGENT_TOOLS) expect(invocable).toContain(name);
 });
 
 test("every chat tool is in exactly one chat namespace, within the Runtime's provider limits", () => {
@@ -59,7 +60,12 @@ test("voxloom_admin carries Agents, models, MCP servers and loops; voxloom_knowl
 });
 
 test("tenant tools are the Agent writes plus the four conversation tools, and the writes are management-only", () => {
-  expect([...TENANT_TOOLS].sort()).toEqual(["attach_agent_skills", "create_agent", "delete_agent", "install_library_skill", "list_conversations", "list_library_skills", "open_conversation", "remove_library_skill", "set_conversation_mode", "set_conversation_state", "update_agent"]);
+  expect([...TENANT_TOOLS].sort()).toEqual([
+    "attach_agent_skills", "create_agent", "create_team", "delete_agent", "delete_team", "detach_agent_skills",
+    "inspect_library_skill", "install_library_skill", "list_agent_revisions", "list_conversations", "list_library_skills",
+    "open_conversation", "remove_library_skill", "restore_agent_revision", "set_conversation_mode", "set_conversation_state",
+    "update_agent", "update_library_skill", "update_team",
+  ]);
   expect(TENANT_AGENT_TOOLS).toBe(TENANT_TOOLS);
   for (const name of ["open_conversation", "set_conversation_state", "set_conversation_mode", "connect_account"]) expect(MANAGEMENT_MCP_TOOLS.has(name)).toBe(true);
   expect(MANAGEMENT_MCP_TOOLS.has("list_conversations")).toBe(false);
@@ -89,6 +95,6 @@ test("voxloom_operator carries exactly the platform tools, all operator-scope, m
   }
   expect(chatControlTools().some(tool => OPERATOR_NAMES.includes(tool.name))).toBe(false);
   expect(CONTROL_TOOLS.filter(tool => tool.scope === "operator" && tool.effect === "read").map(tool => tool.name).sort())
-    .toEqual(["get_platform_settings", "list_channels", "list_groups", "list_installations", "list_submitted_agent_exports", "list_users"]);
+    .toEqual(["get_integrations", "get_platform_settings", "list_channels", "list_groups", "list_installations", "list_submitted_agent_exports", "list_users"]);
   expect(MCP_TOOLS.some(tool => tool.name === "list_users")).toBe(true);
 });

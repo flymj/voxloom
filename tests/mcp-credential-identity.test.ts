@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channel-ledger.ts";
 import { prepareAccountTenant } from "../src/accounts/tenant-layout.ts";
 import { resolvePaths } from "../src/config/paths.ts";
-import { writeSettings, type McpServerInput } from "../src/config/settings.ts";
+import { writeSettings, type McpHttpServerInput, type McpServerInput } from "../src/config/settings.ts";
 import { sharedMcpOwner, sharedMcpPrincipal } from "../src/dispatch/shared-mcp-run.ts";
 import { createMcpMountHost } from "../src/mcp/mount-host.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
@@ -28,7 +28,7 @@ const PLATFORM_KEY = "platform-api-key-value-0001";
 const ACCOUNT_KEY = "account-api-key-value-0002";
 const SOURCE_KEY = "source-api-key-value-0003";
 
-const crm = (mock: MockMcpServer, extra: Partial<McpServerInput> = {}): McpServerInput => ({
+const crm = (mock: MockMcpServer, extra: Partial<McpHttpServerInput> = {}): McpServerInput => ({
   serverId: "crm", label: "CRM", url: mock.url, auth: { kind: "headers" }, secretHeaderNames: ["X-API-Key"], readOnly: false, timeoutMs: 5000,
   createdAt: "2026-10-17T00:00:00.000Z", ...extra,
 });

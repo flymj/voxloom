@@ -134,7 +134,7 @@ export function sharedMcpRestriction(input: {
     } catch {
       return false;
     }
-    return config !== undefined && config.profile !== "knowloom" && sharedMcpFingerprint(config) === fingerprint;
+    return config !== undefined && config.transport === "streamable-http" && config.profile !== "knowloom" && sharedMcpFingerprint(config) === fingerprint;
   };
   return { tools: captured, maxWriteCalls: 4, maxHighCalls: SHARED_MCP_MAX_HIGH_CALLS, guard, maxCalls: 16, maxResultChars: 32_768, context: { installationId: installation.installationId, senderId } };
 }

@@ -104,14 +104,31 @@ export function credentialStateOf(config: McpServerConfig, store: CredentialStor
  * (refresh token for OAuth, so a routine token rotation does not invalidate the result). Never reversible.
  */
 export function mcpFingerprint(config: McpServerConfig, store: CredentialStore): string {
-  const credential = config.auth.kind === "none" && (config.secretHeaderNames?.length ?? 0) === 0 ? null : store.getMcpCredential(config.serverId);
+  const secretEnvNames = config.transport === "stdio" ? (config.secretEnvNames ?? []) : [];
+  const hasSecret = config.auth.kind !== "none"
+    || (config.transport === "streamable-http" && (config.secretHeaderNames?.length ?? 0) > 0)
+    || secretEnvNames.length > 0;
+  const credential = !hasSecret ? null : store.getMcpCredential(config.serverId);
   const secret = credential === null ? "" : credential.kind === "oauth" ? (credential.refreshToken ?? credential.accessToken)
     : credential.kind === "bearer" ? credential.accessToken : "";
-  const secretHeaders = Object.entries(credential?.headers ?? {}).sort(([left], [right]) => (left < right ? -1 : 1));
+  const secretHeaders = credential?.kind !== "env"
+    ? Object.entries(credential?.headers ?? {}).sort(([left], [right]) => (left < right ? -1 : 1))
+    : [];
+  const secretEnv = credential?.kind === "env"
+    ? Object.entries(credential.env).sort(([left], [right]) => (left < right ? -1 : 1))
+    : [];
   const hash = createHash("sha256");
-  hash.update(JSON.stringify([config.url, config.auth.kind, Object.keys(config.headers ?? {}).sort(), config.readOnly, config.tools ?? null, secret,
-    ...(secretHeaders.length === 0 ? [] : [[...(config.secretHeaderNames ?? [])].sort(), secretHeaders]),
-  ]));
+  if (config.transport === "stdio") {
+    hash.update(JSON.stringify([
+      "stdio", config.command, config.args, config.cwd ?? null, Object.entries(config.env ?? {}).sort(),
+      config.readOnly, config.tools ?? null,
+      ...(secretEnvNames.length === 0 ? [] : [[...secretEnvNames].sort(), secretEnv]),
+    ]));
+  } else {
+    hash.update(JSON.stringify([config.url, config.auth.kind, Object.keys(config.headers ?? {}).sort(), config.readOnly, config.tools ?? null, secret,
+      ...(secretHeaders.length === 0 ? [] : [[...(config.secretHeaderNames ?? [])].sort(), secretHeaders]),
+    ]));
+  }
   return hash.digest("hex").slice(0, 32);
 }
 

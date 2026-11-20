@@ -8,6 +8,16 @@
  */
 import { readSettings } from "../config/settings.ts";
 import { checkImportA2aArgs, importA2aProposal } from "./a2a-tools.ts";
+import {
+  checkAddOAuthMcpArgs,
+  checkAddStdioMcpArgs,
+  checkUpdateMcpArgs,
+  mcpOAuthProposal,
+  mcpStdioProposal,
+  mcpUpdateWideningReasons,
+} from "./mcp-chat-tools.ts";
+import { checkCreateScheduleArgs, createScheduleProposal } from "./schedule-tools.ts";
+import { describeSchedule } from "../accounts/personal-tools/schedule-store.ts";
 import { parseAgentRef, toolError, type ControlPrincipal, type ToolOutcome } from "./catalog.ts";
 import type { ControlContext, ControlProposal } from "./execute.ts";
 
@@ -17,7 +27,9 @@ const clip = (value: string, max = 80): string => { const chars = Array.from(val
 
 /** Tools this gate decides for. Others are confirm tier inside their own executor (`ownerConfirmed`) or in the tenant (`attach_agent_skills`). */
 export const GATED_TOOLS: ReadonlySet<string> = new Set([
-  "delete_agent", "unpublish_agent", "publish_agent", "withdraw_agent_export", "withdraw_knowledge_share", "remove_mcp_server",
+  "delete_agent", "unpublish_agent", "publish_agent", "withdraw_agent_export", "withdraw_knowledge_share",
+  "add_stdio_mcp_server", "add_oauth_mcp_server", "update_mcp_server", "remove_mcp_server",
+  "create_schedule", "delete_schedule", "run_schedule_now",
   "import_a2a_agent", "revoke_a2a_invite",
   "set_conversation_state", "control_loop", "connect_account",
   "forget_memory", "dismiss_skill_candidate", "revert_skill_revision", "dream_now",
@@ -26,7 +38,9 @@ export const GATED_TOOLS: ReadonlySet<string> = new Set([
 /** Confirm-tier tools whose proposal is built by their own executor, whatever the door (the platform tools and `attach_agent_skills`). */
 export const EXECUTOR_CONFIRMED_TOOLS: ReadonlySet<string> = new Set([
   "delete_group", "bind_installation", "set_default_model", "set_operator_accounts", "import_agent_export", "attach_agent_skills",
-  "install_library_skill", "remove_library_skill", "update_model_provider", "remove_model_provider",
+  "install_library_skill", "update_library_skill", "remove_library_skill", "update_model_provider", "remove_model_provider",
+  "restore_agent_revision", "delete_team", "set_integration_key", "set_git_hosts", "set_workspace_write_without_sandbox",
+  "add_mcp_server_with_headers",
 ]);
 
 /** Whether this door is one the confirm tier applies to. */
@@ -126,6 +140,31 @@ function proposalFor(name: string, args: Record<string, unknown>, context: Contr
       const id = text(args.shareId) ?? "";
       return make("撤回一项知识库分享", [{ key: "share", label: `知识库分享 ${clip(id, 40)}`, before: "已分享", after: "撤回" }]);
     }
+    case "add_stdio_mcp_server": {
+      if (context.allowStdioMcp !== true) {
+        return toolError("unavailable", "Local stdio MCP servers are only available in personal host-env mode.");
+      }
+      const checked = checkAddStdioMcpArgs(args);
+      if (!checked.ok) return checked.error;
+      return mcpStdioProposal(checked.value);
+    }
+    case "add_oauth_mcp_server": {
+      const checked = checkAddOAuthMcpArgs(args);
+      if (!checked.ok) return checked.error;
+      return mcpOAuthProposal(checked.value);
+    }
+    case "update_mcp_server": {
+      const checked = checkUpdateMcpArgs(args);
+      if (!checked.ok) return checked.error;
+      const existing = context.service.getMcpServer?.(context.principal.userId, checked.value.serverId) ?? null;
+      if (existing === null) return null;
+      const reasons = mcpUpdateWideningReasons(existing, checked.value);
+      if (reasons.length === 0) return null;
+      return make(
+        `放宽 MCP 服务 ${clip(existing.label)}（${existing.serverId}）的权限`,
+        reasons.map((reason, index) => ({ key: `mcp_widen_${index}`, label: "权限调整", before: "受限", after: reason })),
+      );
+    }
     case "remove_mcp_server": {
       const id = text(args.serverId) ?? "";
       let label = id;
@@ -174,6 +213,39 @@ function proposalFor(name: string, args: Record<string, unknown>, context: Contr
     case "reject_agent_export": {
       const id = text(args.exportId) ?? "";
       return make("拒绝一份提交给 operator 的 Agent 导出", [{ key: "export", label: `导出 ${clip(id, 40)}`, before: "待处理", after: "拒绝（无法恢复）" }]);
+    }
+    case "create_schedule": {
+      const checked = checkCreateScheduleArgs(args, context);
+      if (!checked.ok) return checked.error;
+      return createScheduleProposal(checked.value, checked.agentName, args);
+    }
+    case "delete_schedule": {
+      const id = text(args.scheduleId) ?? "";
+      let summary = id;
+      let msg = "定时任务";
+      try {
+        const found = context.service.schedules().get(context.principal.userId, id);
+        if (found !== null) { summary = describeSchedule(found); msg = clip(found.message, 60); }
+      } catch { /* fall back to scheduleId */ }
+      return make(`删除定时任务：${msg}`, [{ key: "schedule", label: `定时任务 ${clip(summary, 40)}`, before: "已配置", after: "删除（无法恢复）" }]);
+    }
+    case "run_schedule_now": {
+      const id = text(args.scheduleId) ?? "";
+      let summary = id;
+      let target = "";
+      let msg = "定时任务";
+      try {
+        const found = context.service.schedules().get(context.principal.userId, id);
+        if (found !== null) {
+          summary = describeSchedule(found);
+          target = `${found.ownerAccountId}/${found.agentId}`;
+          msg = clip(found.message, 60);
+        }
+      } catch { /* fall back to scheduleId */ }
+      return make(`立即触发一次定时任务：${msg}`, [
+        { key: "schedule", label: "执行计划", before: "按计划触发", after: `立即执行一次（${clip(summary, 40)}）` },
+        ...(target === "" ? [] : [{ key: "agent", label: "执行 Agent", before: "—", after: target }]),
+      ]);
     }
     default: return null;
   }

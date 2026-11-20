@@ -423,6 +423,10 @@ export interface AgentBackend {
   discoverProvider?(providerId: string): Promise<ProviderDiscoverResult>;
   /** Active schedules for the caller (`capabilities.schedules`; see supportsSchedules). Management-preset key. */
   schedules?(options?: { agentId?: string }): Promise<ScheduleInfo[]>;
+  /** Starts a localhost PKCE OAuth browser authorization flow for an already-added OAuth MCP server (`capabilities.mcpOAuth`). Management-preset key. */
+  startMcpOAuth?(serverId: string): Promise<McpOAuthStartResult>;
+  /** Polls OAuth flow and credential status for an MCP server (`capabilities.mcpOAuth`). Management-preset key. */
+  mcpOAuthStatus?(serverId: string): Promise<McpOAuthStatus>;
   /**
    * What a run did: the model's thinking, its tool calls and the calls it made to other Agents (`capabilities.activity`; see supportsActivity).
    * Management-preset key, the caller's own run. Poll with `after: nextAfter` while the run is going. Optional: another backend does not have it.
@@ -511,4 +515,21 @@ export interface ScheduleInfo {
   nextRunAt: string | null;
   destination: ScheduleDestinationInfo;
   lastDeliveryOutcome: string;
+}
+
+export type McpOAuthState = "none" | "pending" | "completed" | "expired" | "failed";
+
+export interface McpOAuthStartResult {
+  serverId: string;
+  authorizationUrl: string;
+  state: string;
+  expiresAt: number;
+}
+
+export interface McpOAuthStatus {
+  serverId: string;
+  status: McpOAuthState;
+  configured: boolean;
+  expiresAt?: number;
+  error?: string;
 }

@@ -110,7 +110,7 @@ test("an existing MCP server wins over a legacy entry with the same id", () => {
   const settings = readSettings(f.paths);
   expect(settings.mcpServers).toHaveLength(1);
   expect(settings.mcpServers[0]).toMatchObject({ label: "Generic", auth: { kind: "none" } });
-  expect(settings.mcpServers[0]?.profile).toBeUndefined();
+  expect(settings.mcpServers[0]?.transport === "streamable-http" ? settings.mcpServers[0].profile : undefined).toBeUndefined();
   expect(settings.knowledgeSources).toEqual([]);
 });
 

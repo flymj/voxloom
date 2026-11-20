@@ -2,7 +2,7 @@ import { API_BASE_PATH, BUNDLE_MEDIA_TYPE, SSE_EVENT_NAMES } from "./constants.t
 import { AgentApiError, errorFromResponse } from "./errors.ts";
 import { readSse } from "./sse.ts";
 import { abortError, sleep } from "./util.ts";
-import type { A2aInvite, A2aInviteInfo, A2aPreviewResult, AgentBackend, AgentExchange, AgentInfo, ChangeInfo, ChangeTool, LibrarySkill, ChangeState, ModelChoice, ProviderDiscoverResult, ProviderListResult, ScheduleInfo, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunActivity, RunView, StartRunInput } from "./types.ts";
+import type { A2aInvite, A2aInviteInfo, A2aPreviewResult, AgentBackend, AgentExchange, AgentInfo, ChangeInfo, ChangeTool, LibrarySkill, ChangeState, McpOAuthStartResult, McpOAuthStatus, ModelChoice, ProviderDiscoverResult, ProviderListResult, ScheduleInfo, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunActivity, RunView, StartRunInput } from "./types.ts";
 
 export interface AgentClientOptions {
   /** Server origin such as `http://127.0.0.1:47821`. */
@@ -175,6 +175,8 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
       const text = query.toString();
       return (await json<{ schedules: ScheduleInfo[] }>(`/schedules${text === "" ? "" : `?${text}`}`)).schedules;
     },
+    startMcpOAuth: async (serverId) => await json<McpOAuthStartResult>(`/mcp/${encodeURIComponent(serverId)}/oauth/start`, { method: "POST" }),
+    mcpOAuthStatus: async (serverId) => await json<McpOAuthStatus>(`/mcp/${encodeURIComponent(serverId)}/oauth/status`),
     runActivity: async (id, opts = {}) => {
       const query = new URLSearchParams();
       if (opts.after !== undefined) query.set("after", String(opts.after));

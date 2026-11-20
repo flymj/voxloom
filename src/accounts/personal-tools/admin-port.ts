@@ -6,7 +6,7 @@
  */
 import { chatControlTools, chatOperatorTools, DISCOVERY_TOOLS, invocableTools, parseAgentRef, TENANT_AGENT_TOOLS, toolError, type ControlPrincipal, type ToolOutcome } from "../../control/catalog.ts";
 import { searchTools } from "../../control/discovery.ts";
-import { declaredFields, SECRET_ARGUMENT_MESSAGE, secretInArguments } from "../../control/owner-fields.ts";
+import { declaredFields, fieldsForToolArgs, SECRET_ARGUMENT_MESSAGE, secretInArguments } from "../../control/owner-fields.ts";
 import { validateAgainstSchema } from "../../control/schema-validate.ts";
 import { gateConfirmTier, GATED_TOOLS } from "../../control/confirm-tier.ts";
 import { executeControlTool, type ControlContext, type ControlProposal } from "../../control/execute.ts";
@@ -60,7 +60,8 @@ export function proposalOf(value: unknown, tool: string): ControlProposal | null
   }
   // The field declarations come from the catalog, not from whoever built the proposal: a proposal that names others is not accepted.
   const spec = invocableTools().find(item => item.name === tool);
-  const declared = spec?.fields === undefined || spec.fields.length === 0 ? [] : declaredFields(spec);
+  const rawFields = spec === undefined ? [] : fieldsForToolArgs(spec, value.args);
+  const declared = rawFields.length === 0 ? [] : rawFields.map(field => ({ name: field.name, label: field.label, secret: true as const }));
   if (JSON.stringify(Array.isArray(value.fields) ? value.fields : []) !== JSON.stringify(declared)) return null;
   return { tool, args: value.args, summary: value.summary, items, ...(declared.length === 0 ? {} : { fields: declared }), ...(typeof value.agentId === "string" ? { agentId: value.agentId } : {}) };
 }
@@ -80,7 +81,9 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
     // Platform tools exist only for an operator account's run; the executor repeats the check against a fresh read of the setting.
     if (spec.scope === "operator" && deps.principal.operator !== true) return fail("operator_required", "本账号不是平台 operator，不能使用平台管理。");
     // A tool with owner-supplied fields never takes the secret from a model: a property named like it, or a credential-looking value, is refused.
-    if (spec.fields !== undefined && spec.fields.length > 0 && secretInArguments(spec, rawArgs, true) !== null) return fail("secret_detected", SECRET_ARGUMENT_MESSAGE);
+    if (((spec.fields !== undefined && spec.fields.length > 0) || spec.dynamicFields !== undefined) && secretInArguments(spec, rawArgs, true) !== null) {
+      return fail("secret_detected", SECRET_ARGUMENT_MESSAGE);
+    }
     if (viaInvoke || spec.firstClass === false) {
       const problem = validateAgainstSchema(rawArgs, spec.inputSchema);
       if (problem !== null) return fail("invalid_arguments", problem);
@@ -148,6 +151,8 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
       const read = await readPriorState(name, args, {
         platform: deps.context()?.platform,
         listConversations: deps.tenant === null ? undefined : () => deps.tenant!.invoke(chatPrincipal, "list_conversations", {}),
+        readMcpServer: (serverId) => deps.context()?.service.getMcpServer?.(deps.principal.userId, serverId) ?? null,
+        readSchedule: (scheduleId) => deps.context()?.service.schedules().get(deps.principal.userId, scheduleId) ?? null,
       });
       if (read.kind === "unreadable") return fail("unavailable", PRIOR_UNREADABLE_MESSAGE);
       prior = read.prior;
@@ -155,10 +160,13 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
     let outcome: ToolOutcome;
     if (TENANT_AGENT_TOOLS.has(name)) {
       if (deps.tenant === null) return fail("admin_unavailable", "账号管理在本次运行中不可用。");
+      const gateContext = deps.context();
+      if ((name === "install_library_skill" || name === "update_library_skill") && args.localPath !== undefined && gateContext?.allowLocalSkillPath !== true) {
+        return fail("unavailable", "Installing or updating library skills from localPath is only available in personal host-env mode.");
+      }
       // Tenant tools never reach the control executor, so the confirm tier is decided here, with the root's read of the account.
       let held: ToolOutcome | null = null;
       if (GATED_TOOLS.has(name)) {
-        const gateContext = deps.context();
         if (gateContext === null) return fail("admin_unavailable", "账号管理在本次运行中不可用。");
         held = gateConfirmTier(name, args, { ...gateContext, principal: chatPrincipal });
       }

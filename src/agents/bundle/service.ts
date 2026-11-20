@@ -199,12 +199,12 @@ export class AgentBundleService {
       let localServerId = server.serverId;
       let action: "create" | "reuse" | "rename" = "create";
       if (same !== undefined) {
-        if (same.url === server.url) action = "reuse";
+        if (same.transport === "streamable-http" && same.url === server.url) action = "reuse";
         else {
           // The same id with another URL is another service: never attach the importer's server to this Agent by accident.
           localServerId = `${server.serverId.slice(0, 55)}-x${bundle.manifest.bundleId.slice(0, 6)}`;
           const renamed = existing.find(item => item.serverId === localServerId);
-          action = renamed !== undefined && renamed.url === server.url ? "reuse" : "rename";
+          action = renamed !== undefined && renamed.transport === "streamable-http" && renamed.url === server.url ? "reuse" : "rename";
         }
       }
       if (server.credentialState === "credential_missing") warnings.push({ code: "credential_missing", serverId: server.serverId });

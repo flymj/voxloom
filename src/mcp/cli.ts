@@ -121,7 +121,7 @@ function renderList(servers: McpListedServer[]): string {
     ...servers.map((server) => [
       server.serverId,
       server.label,
-      server.url,
+      server.transport === "stdio" ? `stdio:${server.command}` : server.url,
       server.auth.kind,
       server.readOnly ? "read-only" : "write-allowed",
       server.auth.kind === "none" ? "-" : server.credentialConfigured ? "configured" : "missing",

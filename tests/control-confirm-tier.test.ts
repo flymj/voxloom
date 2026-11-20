@@ -63,6 +63,12 @@ describe("the confirm tier gate", () => {
   const sample: Record<string, Record<string, unknown>> = {
     delete_agent: { ref: "alice/x", expectedRevision: 1 }, unpublish_agent: { ref: "alice/x", expectedRevision: 1 },
     withdraw_agent_export: { exportId: "e" }, withdraw_knowledge_share: { shareId: "s" }, remove_mcp_server: { serverId: "m" },
+    add_stdio_mcp_server: { serverId: "stdio-1", label: "Stdio", command: "npx", args: [], secretEnvNames: [], readOnly: true },
+    add_oauth_mcp_server: { serverId: "oauth-1", label: "OAuth", url: "https://mcp.example.com/sse", readOnly: true, allowPrivate: false },
+    update_mcp_server: { serverId: "m", readOnly: false },
+    create_schedule: { ref: "alice/x", message: "每日汇总", schedule: { kind: "daily", time: "09:00", timezone: "Asia/Shanghai" } },
+    delete_schedule: { scheduleId: "11111111-1111-4111-8111-111111111111", expectedRevision: 1 },
+    run_schedule_now: { scheduleId: "11111111-1111-4111-8111-111111111111" },
     set_conversation_state: { installationId: "i", expectedRevision: 1, action: "unbind" },
     control_loop: { loopId: "l", expectedRevision: 1, action: "stop" }, connect_account: { provider: "github", action: "revoke" },
     forget_memory: { candidateId: "m", expectedRevision: 1 }, dismiss_skill_candidate: { candidateId: "c" }, revert_skill_revision: { candidateId: "c" }, dream_now: { agentId: "a" },
@@ -74,7 +80,14 @@ describe("the confirm tier gate", () => {
   const principal = (channel?: "chat" | "app") => ({ userId: "alice", displayName: "a", preset: "management" as const, ...(channel === undefined ? {} : { channel }) });
   const context = (channel?: "chat" | "app", extra: Partial<ControlContext> = {}) => ({
     principal: principal(channel), ownedAgents: () => [{ agentId: "x", displayName: "Xavier", enabled: false }],
-    service: { mcpEntry: () => ({ audience: "granted", anonymousExecution: false, capabilities: { plugins: [], mcp: [] }, knowledge: [] }), listLoops: () => [] }, ...extra,
+    allowStdioMcp: true,
+    agents: { get: () => ({ name: "Xavier" }) },
+    service: {
+      mcpEntry: () => ({ audience: "granted", anonymousExecution: false, capabilities: { plugins: [], mcp: [] }, knowledge: [] }),
+      listLoops: () => [],
+      getMcpServer: () => ({ serverId: "m", label: "M", transport: "streamable-http", url: "https://mcp.example.com", auth: { kind: "none" }, readOnly: true, allowPrivate: false, timeoutMs: 30_000, createdAt: "2026-01-01T00:00:00Z" }),
+      schedules: () => ({ get: () => ({ scheduleId: "11111111-1111-4111-8111-111111111111", ownerAccountId: "alice", agentId: "x", message: "每日汇总", schedule: { kind: "daily", time: "09:00", timezone: "Asia/Shanghai" }, timezone: "Asia/Shanghai", destination: { kind: "task_page" }, enabled: true, revision: 1 }) }),
+    }, ...extra,
   }) as unknown as ControlContext;
 
   test("the gate and the declared confirm tier agree: a confirm tool is gated here, in its executor or in the tenant, and nothing else is", () => {
@@ -82,7 +95,7 @@ describe("the confirm tier gate", () => {
     const chatConfirmDeclared = new Set(CONTROL_TOOLS.filter(tool => tool.surfaces.has("chat") && tool.reversal?.kind === "confirm").map(tool => tool.name));
     for (const name of declared) expect(GATED_TOOLS.has(name) || EXECUTOR_CONFIRMED_TOOLS.has(name), name).toBe(true);
     // Tools gated only for some calls (revoke, stop, unbind, widening) declare it in confirmFor instead.
-    for (const name of GATED_TOOLS) expect(chatConfirmDeclared.has(name) || offered.find(tool => tool.name === name)?.reversal?.confirmFor !== undefined || name === "set_conversation_state", name).toBe(true);
+    for (const name of GATED_TOOLS) expect(chatConfirmDeclared.has(name) || CONTROL_TOOLS.find(tool => tool.name === name)?.reversal?.confirmFor !== undefined || name === "set_conversation_state", name).toBe(true);
     for (const name of GATED_TOOLS) expect(sample[name], name).toBeDefined();
   });
 
@@ -106,6 +119,7 @@ describe("the confirm tier gate", () => {
     expect(gateConfirmTier("set_conversation_state", { installationId: "i", expectedRevision: 1, action: "pause" }, context("chat"))).toBeNull();
     expect(gateConfirmTier("connect_account", { provider: "github", action: "begin" }, context("chat"))).toBeNull();
     expect(gateConfirmTier("publish_agent", { ref: "alice/x", expectedRevision: 1, audience: "granted" }, context("chat"))).toBeNull();
+    expect(gateConfirmTier("update_mcp_server", { serverId: "m", label: "Renamed", readOnly: true }, context("chat"))).toBeNull();
     // An Agent the account does not have is for the tenant to report.
     expect(gateConfirmTier("delete_agent", { ref: "alice/ghost", expectedRevision: 1 }, context("chat"))).toBeNull();
   });

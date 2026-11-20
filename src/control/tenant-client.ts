@@ -27,6 +27,8 @@ export interface TenantToolClientOptions {
   runtimeConfig?: RuntimeConfigDispatch;
   /** Platform-level refusal (state the tenant cannot see); runs before any tenant access in both modes. */
   platformRefusal?: (name: string, args: Record<string, unknown>, principal: ControlPrincipal) => ToolOutcome | null;
+  /** True only in personal host-env mode; allows localPath library skill installs/updates in direct mode. */
+  allowLocalSkillPath?: () => boolean;
 }
 
 const WORKER_TIMEOUT_MS = 30_000;
@@ -53,6 +55,7 @@ export function createTenantToolClient(options: TenantToolClientOptions): Intern
       return await executeTenantTool(name, args, principal, {
         admin, accounts: registry.accounts(), ownerAccountId: principal.userId, provisionsRoot: tenant.paths.root,
         workbench: registryWorkbenchOpener(registry, { accountWorker: true }),
+        ...(options.allowLocalSkillPath?.() === true ? { allowLocalSkillPath: true } : {}),
       });
     } finally {
       registry.close();
@@ -61,7 +64,7 @@ export function createTenantToolClient(options: TenantToolClientOptions): Intern
 
   const viaWorker = async (workers: AccountWorkerPool, principal: ControlPrincipal, name: string, args: Record<string, unknown>): Promise<ToolOutcome> => {
     const abort = new AbortController();
-    const timer = setTimeout(() => abort.abort(), name === "install_library_skill" ? LIBRARY_INSTALL_TIMEOUT_MS + 10_000 : WORKER_TIMEOUT_MS);
+    const timer = setTimeout(() => abort.abort(), name === "install_library_skill" || name === "update_library_skill" ? LIBRARY_INSTALL_TIMEOUT_MS + 10_000 : WORKER_TIMEOUT_MS);
     timer.unref?.();
     try {
       const worker = await workers.ensure(principal.userId);

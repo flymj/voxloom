@@ -38,7 +38,7 @@ export class TwinResourceAuthority {
   }
   private server(owner: string, id: string) {
     const tenant = prepareAccountTenant(this.paths, owner), config = readSettings(tenant.paths).mcpServers.find(item => item.serverId === id);
-    if (!config || config.profile === "knowloom" || config.auth.kind === "none") throw Error("twin_mcp_unavailable");
+    if (!config || config.transport !== "streamable-http" || config.profile === "knowloom" || config.auth.kind === "none") throw Error("twin_mcp_unavailable");
     const credentials = CredentialStore.open(tenant.paths.credentialsFile), credential = credentials.getMcpCredential(id);
     if (!mcpCredentialComplete(config, credential) || !this.mcp.list(owner).some(item => item.serverId === id && item.credentialConfigured)) throw Error("twin_mcp_unauthorized");
     const credentialProof = credentials.mcpCredentialProof(id); if (!credentialProof) throw Error("twin_mcp_unauthorized");
