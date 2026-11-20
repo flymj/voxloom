@@ -23,6 +23,12 @@ export interface AgentInfo {
   modelId?: string;
   /** The owner's thinking-effort override (`none` = off, `auto` = runtime-chosen, null = the model's default); owner rows only. */
   thinkingEffort?: string | null;
+  /** Attached skill names (owned local Agents only; never includes filesystem paths). */
+  skills?: string[];
+  /** Mounted MCP server ids (owned local Agents only). */
+  mcpServers?: string[];
+  /** Configured workspace directory count (owned local Agents only; never includes paths). */
+  workspaceCount?: number;
   [key: string]: unknown;
 }
 
@@ -363,6 +369,12 @@ export interface AgentBackend {
   listLibrarySkills?(): Promise<LibrarySkill[]>;
   /** The models an Agent can be given, the default marked (`capabilities.models`; see supportsModels). Management-preset key. */
   listModels?(): Promise<ModelChoice[]>;
+  /** Configured model providers (`capabilities.providers`; see supportsProviders). Operator management-preset key; never returns API keys. */
+  providers?(): Promise<ProviderListResult>;
+  /** Probes a configured provider's `/models` endpoint server-side (`capabilities.providers`). Operator management-preset key. */
+  discoverProvider?(providerId: string): Promise<ProviderDiscoverResult>;
+  /** Active schedules for the caller (`capabilities.schedules`; see supportsSchedules). Management-preset key. */
+  schedules?(options?: { agentId?: string }): Promise<ScheduleInfo[]>;
   /**
    * What a run did: the model's thinking, its tool calls and the calls it made to other Agents (`capabilities.activity`; see supportsActivity).
    * Management-preset key, the caller's own run. Poll with `after: nextAfter` while the run is going. Optional: another backend does not have it.
@@ -414,3 +426,41 @@ export interface LibrarySkill { name: string; description: string; level: "read"
 /** The thinking-depth control one model offers: its supported effort levels, the model's own default, and whether thinking may be turned off at all. Absent when the model exposes no effort control (or the server is older than this field). */
 export interface ModelReasoning { levels: string[]; default?: string; offAllowed?: boolean }
 export interface ModelChoice { modelId: string; label: string; default: boolean; reasoning?: ModelReasoning }
+
+export interface ProviderSummary {
+  providerId: string;
+  label: string;
+  baseUrl: string;
+  apiFormat: "openai" | "openai-responses" | "anthropic";
+  apiKeyConfigured: boolean;
+  models: string[];
+  sharedModels: string[];
+}
+
+export interface ProviderListResult {
+  revision: number;
+  defaultModel: { providerId: string; model: string } | null;
+  providers: ProviderSummary[];
+}
+
+export type ProviderDiscoverResult =
+  | { status: "listed"; models: string[] }
+  | { status: "auth_required"; message: string }
+  | { status: "unreachable"; message: string };
+
+export type ScheduleDestinationInfo =
+  | { kind: "task_page" }
+  | { kind: "agent_thread"; conversationId: string }
+  | { kind: "conversation"; provider: "dingtalk"; conversationKind: "direct" | "group"; deliveryTarget?: "initiator"; conversationId: string; consentAt: number };
+
+export interface ScheduleInfo {
+  scheduleId: string;
+  ownerAccountId: string;
+  agentId: string;
+  summary: string;
+  enabled: boolean;
+  revision: number;
+  nextRunAt: string | null;
+  destination: ScheduleDestinationInfo;
+  lastDeliveryOutcome: string;
+}

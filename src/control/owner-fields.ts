@@ -7,7 +7,7 @@
 import { AGENT_API_CHANGES } from "../agents/api/contract.ts";
 import { secretRules } from "../knowledge/memory-lifecycle.ts";
 import { CONTROL_TOOLS, toolError, type ControlToolSpec, type OwnerField, type ToolOutcome } from "./catalog.ts";
-import { checkModelProviderArgs, modelProviderProposal } from "./model-provider-tool.ts";
+import { checkModelProviderArgs, modelProviderProposal, rotateProviderKeyProposal } from "./model-provider-tool.ts";
 import { checkMcpTokenArgs, mcpTokenProposal } from "./mcp-token-tool.ts";
 import { tOneProposal } from "./t-one-model-provider.ts";
 import type { ControlContext, ControlProposal } from "./execute.ts";
@@ -68,7 +68,7 @@ export function secretRefusedCall(operation: string, args: unknown): boolean {
 /** Names of the tools that take owner-supplied fields (a call to one may carry a secret; its arguments are never recorded when it does). */
 export const fieldsToolNames = (): string[] => CONTROL_TOOLS.filter(tool => tool.fields !== undefined && tool.fields.length > 0).map(tool => tool.name);
 
-export const SECRET_ARGUMENT_MESSAGE = "A secret such as an API key is never an argument and must not appear in a message. Call again without it: the owner types it into the approval form in the app or Console.";
+export const SECRET_ARGUMENT_MESSAGE = "A secret such as an API key is never an argument and must not appear in a message. Call again without it: the owner types it into the approval form in the app.";
 
 /** Why a set of supplied values is not exactly what the Change asks for (names only, never a value); null when it fits. */
 export function ownerFieldsProblem(declared: readonly { name: string }[], supplied: unknown): string | null {
@@ -106,6 +106,7 @@ const PREPARE: Record<string, (args: Record<string, unknown>, context: ControlCo
     const checked = checkModelProviderArgs(args);
     return checked.ok ? modelProviderProposal(checked.value, context.platform) : checked.error;
   },
+  rotate_model_provider_key: (args, context) => rotateProviderKeyProposal(args, context.platform),
   add_mcp_server_with_token: (args) => {
     const checked = checkMcpTokenArgs(args);
     return checked.ok ? mcpTokenProposal(checked.value) : checked.error;
@@ -123,7 +124,7 @@ export function gateOwnerFields(name: string, args: Record<string, unknown>, con
   if (context.ownerConfirmed === true && context.ownerFields !== undefined) return null;
   const channel = context.principal.channel;
   if (channel !== "chat" && channel !== "app") {
-    return toolError("fields_required", "This operation needs a value only the owner can supply; use the app or Console.");
+    return toolError("fields_required", "This operation needs a value only the owner can supply; finish it in the app.");
   }
   if (spec.scope === "operator" && context.principal.operator !== true) return toolError("operator_required", "This operation needs an operator account.");
   if (secretInArguments(spec, args, channel === "chat") !== null) return toolError("secret_detected", SECRET_ARGUMENT_MESSAGE);
@@ -131,5 +132,5 @@ export function gateOwnerFields(name: string, args: Record<string, unknown>, con
   if (prepared === undefined) return toolError("internal_error", "The operation could not be completed.");
   if (!("tool" in prepared)) return prepared;
   const proposal: ControlProposal = { ...prepared, fields: declaredFields(spec) };
-  return toolError("confirmation_required", "This change needs the owner's approval and a value only they can supply. It is applied after they finish it in the app or Console; do not repeat the call.", { proposal });
+  return toolError("confirmation_required", "This change needs the owner's approval and a value only they can supply. It is applied after they finish it in the app; do not repeat the call.", { proposal });
 }

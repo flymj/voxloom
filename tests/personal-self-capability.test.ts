@@ -98,7 +98,7 @@ test("schedule schemas explain conversation and authenticated initiator destinat
     expect(definition.description).toContain("task_page: 结果只在 Console 任务页（任何来源可用）");
     expect(definition.description).toContain("conversation: 每次结果以 AI 卡片发到创建它的钉钉会话");
     expect(definition.description).toContain("self_destination_unsupported / self_schedule_forbidden");
-    expect(JSON.stringify(definition.parameters)).toContain('"enum":["task_page","conversation","initiator"]');
+    expect(JSON.stringify(definition.parameters)).toContain('"enum":["task_page","conversation","initiator","agent_thread"]');
     expect(definition.description).not.toContain("目前只支持 task_page");
   }
 });

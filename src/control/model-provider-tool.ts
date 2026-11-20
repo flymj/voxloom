@@ -12,9 +12,61 @@ export const MODEL_PROVIDER_FORMATS = ["openai", "openai-responses", "anthropic"
 export interface ModelProviderArgs { providerId: string; label: string; baseUrl: string; apiFormat: (typeof MODEL_PROVIDER_FORMATS)[number]; models: string[] }
 
 const ALLOWED = ["providerId", "label", "baseUrl", "apiFormat", "models"];
+const UPDATE_ALLOWED = ["providerId", "label", "baseUrl", "apiFormat", "models", "sharedModels", "revision"];
+const TARGET_ALLOWED = ["providerId", "revision"];
 const PROVIDER_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
+const SECRET_ARG_KEY = /^(?:api[_-]?key|secret|token|bearer[_-]?token|password)$/iu;
 const clip = (value: string, max: number): string => { const chars = Array.from(value.replace(/[\u0000-\u001f\u007f-\u009f]/gu, " ").trim()); return chars.length > max ? `${chars.slice(0, max).join("")}…` : chars.join(""); };
 const bad = (message: string): { ok: false; error: ToolOutcome } => ({ ok: false, error: toolError("invalid_arguments", message) });
+
+function validateBaseUrl(baseUrl: unknown): { ok: true; value: string } | { ok: false; error: ToolOutcome } {
+  if (typeof baseUrl !== "string" || baseUrl.trim() === "" || baseUrl.length > 2000) return bad("baseUrl must be 1-2000 characters.");
+  let url: URL;
+  try { url = new URL(baseUrl.trim()); } catch { return bad("baseUrl must be an http or https URL."); }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return bad("baseUrl must be an http or https URL.");
+  if (url.username !== "" || url.password !== "") return bad("baseUrl must not contain credentials; the API key is entered when you approve.");
+  if (url.hash !== "") return bad("baseUrl must not contain a fragment.");
+  return { ok: true, value: baseUrl.trim() };
+}
+
+function parseModelIdList(value: unknown, field: string, minItems: number): { ok: true; value: string[] } | { ok: false; error: ToolOutcome } {
+  if (!Array.isArray(value) || value.length < minItems || value.length > 32) {
+    return bad(`${field} must list ${minItems}-32 model ids.`);
+  }
+  const ids: string[] = [];
+  for (const model of value) {
+    if (typeof model !== "string" || model.trim() === "" || model.length > 200) return bad("each model id must be 1-200 characters.");
+    const trimmed = model.trim();
+    if (!ids.includes(trimmed)) ids.push(trimmed);
+  }
+  return { ok: true, value: ids };
+}
+
+function parseRevision(value: unknown): { ok: true; value: number | undefined } | { ok: false; error: ToolOutcome } {
+  if (value === undefined) return { ok: true, value: undefined };
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) return bad("revision must be a positive integer.");
+  return { ok: true, value };
+}
+
+function executorRefreshInfo(result: {
+  restartRequired: boolean;
+  executorRefresh?: "immediate" | "deferred" | "restart_required";
+  executorBusy?: { liveRuns: number; parkedTasks: number };
+}) {
+  const refresh = result.executorRefresh ?? (result.restartRequired ? "restart_required" : "immediate");
+  const busy = result.executorBusy;
+  const executorNote = refresh === "immediate"
+    ? "Nothing is running, so the executor is replaced within a few seconds and the updated model configuration takes effect then. (If a task starts in those seconds the replacement waits for it.)"
+    : refresh === "deferred"
+      ? `The provider configuration is saved, but the running executor has not picked it up: it is replaced only when no task is running and none is waiting on a question, so no work is ended${busy === undefined ? "" : ` (now: ${busy.liveRuns} running, ${busy.parkedTasks} waiting on a question)`}. The changes take effect after those tasks finish, are answered, or are cancelled; a task waiting for an answer expires after 72 hours.`
+      : "The provider configuration is saved, but the executor reads models only when it starts: the operator must restart it before the changes take effect.";
+  return {
+    restartRequired: result.restartRequired,
+    executorRefresh: refresh,
+    ...(busy === undefined ? {} : { executorBusy: busy }),
+    executorNote,
+  };
+}
 
 /** The arguments as the tool takes them: the provisions store's own id formats, an http(s) base URL without credentials. */
 export function checkModelProviderArgs(args: Record<string, unknown>): { ok: true; value: ModelProviderArgs } | { ok: false; error: ToolOutcome } {
@@ -23,21 +75,13 @@ export function checkModelProviderArgs(args: Record<string, unknown>): { ok: tru
   const { providerId, label, baseUrl, apiFormat, models } = args;
   if (typeof providerId !== "string" || !PROVIDER_ID.test(providerId)) return bad("providerId must be 1-128 characters from A-Z a-z 0-9 . _ -, starting with a letter or digit.");
   if (typeof label !== "string" || label.trim() === "" || label.length > 200) return bad("label must be 1-200 characters.");
-  if (typeof baseUrl !== "string" || baseUrl.trim() === "" || baseUrl.length > 2000) return bad("baseUrl must be 1-2000 characters.");
-  let url: URL;
-  try { url = new URL(baseUrl.trim()); } catch { return bad("baseUrl must be an http or https URL."); }
-  if (url.protocol !== "http:" && url.protocol !== "https:") return bad("baseUrl must be an http or https URL.");
-  if (url.username !== "" || url.password !== "") return bad("baseUrl must not contain credentials; the API key is entered when you approve.");
-  if (url.hash !== "") return bad("baseUrl must not contain a fragment.");
+  const checkedUrl = validateBaseUrl(baseUrl);
+  if (!checkedUrl.ok) return checkedUrl;
   const format = apiFormat === undefined ? "openai" : apiFormat;
   if (!(MODEL_PROVIDER_FORMATS as readonly unknown[]).includes(format)) return bad(`apiFormat must be ${MODEL_PROVIDER_FORMATS.join(", ")}.`);
-  if (!Array.isArray(models) || models.length < 1 || models.length > 32) return bad("models must list 1-32 model ids.");
-  const ids: string[] = [];
-  for (const model of models) {
-    if (typeof model !== "string" || model.trim() === "" || model.length > 200) return bad("each model id must be 1-200 characters.");
-    if (!ids.includes(model.trim())) ids.push(model.trim());
-  }
-  return { ok: true, value: { providerId, label: label.trim(), baseUrl: baseUrl.trim(), apiFormat: format as ModelProviderArgs["apiFormat"], models: ids } };
+  const checkedModels = parseModelIdList(models, "models", 1);
+  if (!checkedModels.ok) return checkedModels;
+  return { ok: true, value: { providerId, label: label.trim(), baseUrl: checkedUrl.value, apiFormat: format as ModelProviderArgs["apiFormat"], models: checkedModels.value } };
 }
 
 /** What the owner is asked to approve, rendered by the host from the checked arguments and the platform's current state (never the key). */
@@ -72,22 +116,274 @@ export async function executeAddModelProvider(
     return toolError("unavailable", "The model provider could not be saved; nothing was changed. Try again, or use `voxloom provisions add-provider`.");
   }
   if (!result.ok) return toolError(result.code, result.message.split(apiKey).join("[redacted]").split(apiKey.trim()).join("[redacted]"));
-  // Truthful about when the executor can use it: now (replaced within seconds), after current tasks finish, or when the operator restarts it.
-  const refresh = result.executorRefresh ?? (result.restartRequired ? "restart_required" : "immediate");
-  const busy = result.executorBusy;
-  const executorNote = refresh === "immediate"
-    ? "Nothing is running, so the executor is replaced within a few seconds and the new models are usable then. (If a task starts in those seconds the replacement waits for it.)"
-    : refresh === "deferred"
-      ? `The provider is saved, but the running executor has not picked it up: it is replaced only when no task is running and none is waiting on a question, so no work is ended${busy === undefined ? "" : ` (now: ${busy.liveRuns} running, ${busy.parkedTasks} waiting on a question)`}. The new models become usable after those tasks finish, are answered, or are cancelled; a task waiting for an answer expires after 72 hours.`
-      : "The provider is saved, but the executor reads models only when it starts: the operator must restart it before the new models are usable.";
   return ok({
     providerId: checked.value.providerId, models: checked.value.models, shared: true, created: result.created,
     defaultModel: result.defaultModel, defaultModelSet: result.defaultModelSet,
-    // `restartRequired` is true only when the operator must restart the executor (one that `voxloom up` does not supervise).
-    restartRequired: result.restartRequired,
-    // Additive: which of the three cases holds (see executorNote).
-    executorRefresh: refresh,
-    ...(busy === undefined ? {} : { executorBusy: busy }),
-    executorNote,
+    ...executorRefreshInfo(result),
+  });
+}
+
+export interface UpdateModelProviderArgs {
+  providerId: string;
+  label?: string;
+  baseUrl?: string;
+  apiFormat?: (typeof MODEL_PROVIDER_FORMATS)[number];
+  models?: string[];
+  sharedModels?: string[];
+  revision?: number;
+}
+
+export function checkUpdateModelProviderArgs(args: Record<string, unknown>): { ok: true; value: UpdateModelProviderArgs } | { ok: false; error: ToolOutcome } {
+  const secretKey = Object.keys(args).find(key => SECRET_ARG_KEY.test(key));
+  if (secretKey !== undefined) {
+    return { ok: false, error: toolError("secret_detected", "Use rotate_model_provider_key to update an API key; secrets are never accepted as arguments.") };
+  }
+  const unknown = Object.keys(args).find(key => !UPDATE_ALLOWED.includes(key));
+  if (unknown !== undefined) return bad(`${clip(unknown, 40)} is not an argument of update_model_provider.`);
+  const { providerId, label, baseUrl, apiFormat, models, sharedModels, revision } = args;
+  if (typeof providerId !== "string" || !PROVIDER_ID.test(providerId)) return bad("providerId must be 1-128 characters from A-Z a-z 0-9 . _ -, starting with a letter or digit.");
+  let cleanLabel: string | undefined;
+  if (label !== undefined) {
+    if (typeof label !== "string" || label.trim() === "" || label.length > 200) return bad("label must be 1-200 characters.");
+    cleanLabel = label.trim();
+  }
+  let cleanBaseUrl: string | undefined;
+  if (baseUrl !== undefined) {
+    const checkedUrl = validateBaseUrl(baseUrl);
+    if (!checkedUrl.ok) return checkedUrl;
+    cleanBaseUrl = checkedUrl.value;
+  }
+  let cleanFormat: (typeof MODEL_PROVIDER_FORMATS)[number] | undefined;
+  if (apiFormat !== undefined) {
+    if (!(MODEL_PROVIDER_FORMATS as readonly unknown[]).includes(apiFormat)) return bad(`apiFormat must be ${MODEL_PROVIDER_FORMATS.join(", ")}.`);
+    cleanFormat = apiFormat as (typeof MODEL_PROVIDER_FORMATS)[number];
+  }
+  let cleanModels: string[] | undefined;
+  if (models !== undefined) {
+    const checkedModels = parseModelIdList(models, "models", 1);
+    if (!checkedModels.ok) return checkedModels;
+    cleanModels = checkedModels.value;
+  }
+  let cleanShared: string[] | undefined;
+  if (sharedModels !== undefined) {
+    const checkedShared = parseModelIdList(sharedModels, "sharedModels", 0);
+    if (!checkedShared.ok) return checkedShared;
+    cleanShared = checkedShared.value;
+  }
+  const checkedRevision = parseRevision(revision);
+  if (!checkedRevision.ok) return checkedRevision;
+  if (cleanLabel === undefined && cleanBaseUrl === undefined && cleanFormat === undefined && cleanModels === undefined && cleanShared === undefined) {
+    return bad("Pass at least one field to update (label, baseUrl, apiFormat, models or sharedModels).");
+  }
+  return {
+    ok: true,
+    value: {
+      providerId,
+      ...(cleanLabel === undefined ? {} : { label: cleanLabel }),
+      ...(cleanBaseUrl === undefined ? {} : { baseUrl: cleanBaseUrl }),
+      ...(cleanFormat === undefined ? {} : { apiFormat: cleanFormat }),
+      ...(cleanModels === undefined ? {} : { models: cleanModels }),
+      ...(cleanShared === undefined ? {} : { sharedModels: cleanShared }),
+      ...(checkedRevision.value === undefined ? {} : { revision: checkedRevision.value }),
+    },
+  };
+}
+
+export function resolveEffectiveProviderPatch(
+  value: UpdateModelProviderArgs,
+  existing: NonNullable<ReturnType<NonNullable<PlatformPort["modelProviderDetail"]>>> | null,
+): {
+  ok: true;
+  label: string;
+  baseUrl: string;
+  apiFormat: (typeof MODEL_PROVIDER_FORMATS)[number];
+  models: string[];
+  sharedModels: string[];
+} | { ok: false; error: ToolOutcome } {
+  if (existing === null) {
+    if (value.label === undefined || value.baseUrl === undefined || value.models === undefined) {
+      return bad(`Provider ${value.providerId} does not exist yet; adding a new keyless provider requires label, baseUrl and models.`);
+    }
+    const shared = value.sharedModels ?? [...value.models];
+    const unknown = shared.find(model => !value.models!.includes(model));
+    if (unknown !== undefined) return bad(`Shared model ${clip(unknown, 60)} is not registered on this provider.`);
+    return { ok: true, label: value.label, baseUrl: value.baseUrl, apiFormat: value.apiFormat ?? "openai", models: [...value.models], sharedModels: [...shared] };
+  }
+  if (value.revision !== undefined && value.revision !== existing.revision) {
+    return { ok: false, error: toolError("revision_conflict", "模型提供方配置已变化，请重新读取后再试。") };
+  }
+  const nextModels = value.models ?? [...existing.models];
+  let nextShared: string[];
+  if (value.sharedModels !== undefined) {
+    nextShared = [...value.sharedModels];
+  } else if (value.models === undefined) {
+    nextShared = [...existing.sharedModels];
+  } else if (existing.sharedModels.length === existing.models.length && existing.models.every(model => existing.sharedModels.includes(model))) {
+    nextShared = [...nextModels];
+  } else {
+    nextShared = existing.sharedModels.filter(model => nextModels.includes(model));
+  }
+  const unknown = nextShared.find(model => !nextModels.includes(model));
+  if (unknown !== undefined) return bad(`Shared model ${clip(unknown, 60)} is not registered on this provider.`);
+  return {
+    ok: true,
+    label: value.label ?? existing.label,
+    baseUrl: value.baseUrl ?? existing.baseUrl,
+    apiFormat: value.apiFormat ?? existing.apiFormat,
+    models: nextModels,
+    sharedModels: nextShared,
+  };
+}
+
+export function updateModelProviderProposal(
+  value: UpdateModelProviderArgs,
+  platform: PlatformPort | undefined,
+): { ok: true; proposal: ControlProposal } | { ok: false; error: ToolOutcome } {
+  const existing = platform?.modelProviderDetail?.(value.providerId) ?? null;
+  const resolved = resolveEffectiveProviderPatch(value, existing);
+  if (!resolved.ok) return resolved;
+  const items: ControlProposal["items"] = [];
+  if (existing === null) {
+    items.push(
+      { key: "provider", label: "模型提供方（无密钥）", before: "无", after: `${clip(resolved.label, 60)}（${value.providerId}）` },
+      { key: "baseUrl", label: "接口地址", before: "无", after: clip(resolved.baseUrl, 200) },
+      { key: "apiFormat", label: "接口格式", before: "无", after: resolved.apiFormat },
+      { key: "models", label: "模型", before: "无", after: resolved.models.join("、") },
+      { key: "sharedModels", label: "共享模型", before: "无", after: resolved.sharedModels.join("、") || "无" },
+    );
+  } else {
+    if (resolved.label !== existing.label) items.push({ key: "label", label: "名称", before: clip(existing.label, 60), after: clip(resolved.label, 60) });
+    if (resolved.baseUrl !== existing.baseUrl) items.push({ key: "baseUrl", label: "接口地址", before: clip(existing.baseUrl, 200), after: clip(resolved.baseUrl, 200) });
+    if (resolved.apiFormat !== existing.apiFormat) items.push({ key: "apiFormat", label: "接口格式", before: existing.apiFormat, after: resolved.apiFormat });
+    if (JSON.stringify(resolved.models) !== JSON.stringify(existing.models)) {
+      items.push({ key: "models", label: "模型列表", before: existing.models.join("、") || "无", after: resolved.models.join("、") || "无" });
+    }
+    if (JSON.stringify(resolved.sharedModels) !== JSON.stringify(existing.sharedModels)) {
+      items.push({ key: "sharedModels", label: "共享模型", before: existing.sharedModels.join("、") || "无", after: resolved.sharedModels.join("、") || "无" });
+    }
+    if (items.length === 0) {
+      items.push({ key: "provider", label: "模型提供方", before: clip(existing.label, 60), after: `${clip(resolved.label, 60)}（保持现有设置）` });
+    }
+  }
+  const summary = existing === null ? `添加无密钥模型提供方 ${clip(resolved.label, 60)}` : `更新模型提供方 ${clip(resolved.label, 60)} 的设置`;
+  return { ok: true, proposal: { tool: "update_model_provider", args: { ...value }, summary, items } };
+}
+
+export async function executeUpdateModelProvider(
+  args: Record<string, unknown>, confirmed: boolean, platform: PlatformPort,
+): Promise<ToolOutcome> {
+  const checked = checkUpdateModelProviderArgs(args);
+  if (!checked.ok) return checked.error;
+  if (!confirmed) {
+    const built = updateModelProviderProposal(checked.value, platform);
+    if (!built.ok) return built.error;
+    return toolError("confirmation_required", "Updating a model provider needs owner confirmation. Approve it to apply the changes.", { proposal: built.proposal });
+  }
+  if (platform.updateModelProvider === undefined) return toolError("unavailable", "Updating model providers is unavailable on this deployment.");
+  const result = await platform.updateModelProvider(checked.value);
+  if (!result.ok) return toolError(result.code, result.message);
+  return ok({
+    provider: result.provider,
+    revision: result.revision,
+    created: result.created,
+    defaultModel: result.defaultModel,
+    defaultModelSet: result.defaultModelSet,
+    ...executorRefreshInfo(result),
+  });
+}
+
+export function checkTargetProviderArgs(args: Record<string, unknown>, toolName: string): { ok: true; value: { providerId: string; revision?: number } } | { ok: false; error: ToolOutcome } {
+  const unknown = Object.keys(args).find(key => !TARGET_ALLOWED.includes(key));
+  if (unknown !== undefined) return bad(`${clip(unknown, 40)} is not an argument of ${toolName}.`);
+  const { providerId, revision } = args;
+  if (typeof providerId !== "string" || !PROVIDER_ID.test(providerId)) return bad("providerId must be 1-128 characters from A-Z a-z 0-9 . _ -, starting with a letter or digit.");
+  const checkedRevision = parseRevision(revision);
+  if (!checkedRevision.ok) return checkedRevision;
+  return { ok: true, value: { providerId, ...(checkedRevision.value === undefined ? {} : { revision: checkedRevision.value }) } };
+}
+
+export function rotateProviderKeyProposal(
+  args: Record<string, unknown>,
+  platform: PlatformPort | undefined,
+): ControlProposal | ToolOutcome {
+  const checked = checkTargetProviderArgs(args, "rotate_model_provider_key");
+  if (!checked.ok) return checked.error;
+  const existing = platform?.modelProviderDetail?.(checked.value.providerId) ?? null;
+  if (existing === null) return toolError("not_found", `Provider ${checked.value.providerId} not found.`);
+  if (checked.value.revision !== undefined && checked.value.revision !== existing.revision) {
+    return toolError("revision_conflict", "模型提供方配置已变化，请重新读取后再试。");
+  }
+  return {
+    tool: "rotate_model_provider_key",
+    args: { ...checked.value },
+    summary: `更换模型提供方 ${clip(existing.label, 60)} 的 API 密钥`,
+    items: [
+      { key: "provider", label: "模型提供方", before: `${clip(existing.label, 60)}（${existing.providerId}）`, after: `${clip(existing.label, 60)}（${existing.providerId}）` },
+      { key: "apiKey", label: "API 密钥", before: existing.apiKeyConfigured ? "已配置" : "未配置", after: "由你在确认时填写新密钥（不会显示或保存明文）" },
+    ],
+  };
+}
+
+export async function executeRotateModelProviderKey(
+  args: Record<string, unknown>, ownerFields: Readonly<Record<string, string>>, platform: PlatformPort,
+): Promise<ToolOutcome> {
+  const checked = checkTargetProviderArgs(args, "rotate_model_provider_key");
+  if (!checked.ok) return checked.error;
+  const apiKey = ownerFields.apiKey;
+  if (typeof apiKey !== "string" || apiKey.trim() === "") return toolError("fields_required", "apiKey is required.");
+  if (platform.rotateModelProviderKey === undefined) return toolError("unavailable", "Rotating model provider keys is unavailable on this deployment.");
+  let result: Awaited<ReturnType<NonNullable<PlatformPort["rotateModelProviderKey"]>>>;
+  try {
+    result = await platform.rotateModelProviderKey({ ...checked.value, apiKey: apiKey.trim() });
+  } catch {
+    return toolError("unavailable", "The API key could not be updated; nothing was changed.");
+  }
+  if (!result.ok) return toolError(result.code, result.message.split(apiKey).join("[redacted]").split(apiKey.trim()).join("[redacted]"));
+  return ok({
+    providerId: checked.value.providerId,
+    label: result.label,
+    revision: result.revision,
+    apiKeyConfigured: true,
+    ...executorRefreshInfo(result),
+  });
+}
+
+export async function executeRemoveModelProvider(
+  args: Record<string, unknown>, confirmed: boolean, platform: PlatformPort,
+): Promise<ToolOutcome> {
+  const checked = checkTargetProviderArgs(args, "remove_model_provider");
+  if (!checked.ok) return checked.error;
+  const existing = platform.modelProviderDetail?.(checked.value.providerId) ?? null;
+  if (existing === null) return toolError("not_found", `Provider ${checked.value.providerId} not found.`);
+  if (checked.value.revision !== undefined && checked.value.revision !== existing.revision) {
+    return toolError("revision_conflict", "模型提供方配置已变化，请重新读取后再试。");
+  }
+  if (!confirmed) {
+    const currentDefault = platform.defaultModel();
+    const items: ControlProposal["items"] = [
+      { key: "provider", label: "模型提供方", before: `${clip(existing.label, 60)}（${existing.providerId}）`, after: "删除" },
+      { key: "models", label: "受影响模型", before: existing.models.join("、") || "无", after: "移除" },
+    ];
+    if (currentDefault !== null && currentDefault.providerId === existing.providerId) {
+      items.push({ key: "defaultModel", label: "平台默认模型", before: `${currentDefault.providerId}/${currentDefault.model}`, after: "清空（无可用默认模型）" });
+    }
+    const value: ControlProposal = {
+      tool: "remove_model_provider",
+      args: { ...checked.value },
+      summary: `删除模型提供方 ${clip(existing.label, 60)}`,
+      items,
+    };
+    return toolError("confirmation_required", "Removing a model provider needs owner confirmation.", { proposal: value });
+  }
+  if (platform.removeModelProvider === undefined) return toolError("unavailable", "Removing model providers is unavailable on this deployment.");
+  const result = await platform.removeModelProvider(checked.value);
+  if (!result.ok) return toolError(result.code, result.message);
+  return ok({
+    providerId: checked.value.providerId,
+    label: result.label,
+    revision: result.revision,
+    removedModels: result.removedModels,
+    defaultModelCleared: result.defaultModelCleared,
+    ...executorRefreshInfo(result),
   });
 }

@@ -179,13 +179,13 @@ const TOOL_SPECS: McpToolSpec[] = [
   { name: "test_mcp_server", description: "Read-only readiness check for one configured MCP server: reachability and the tool levels publish_agent can declare. Never returns URLs or credentials.", inputSchema: { type: "object", properties: {
     serverId: { type: "string", minLength: 1, maxLength: 128 },
   }, required: ["serverId"], additionalProperties: false } },
-  { name: "add_mcp_server", description: "Add one unauthenticated streamable-HTTP MCP server with a public http or https URL (loopback/private hosts need allowPrivate; write access and private hosts wait for the owner's approval) to the principal's scope. A server that needs a token: add_mcp_server_with_token (through invoke). OAuth and local (stdio) servers: the CLI or Console. Management preset only.", inputSchema: { type: "object", properties: {
+  { name: "add_mcp_server", description: "Add one unauthenticated streamable-HTTP MCP server with a public http or https URL (loopback/private hosts need allowPrivate; write access and private hosts wait for the owner's approval) to the principal's scope. A server that needs a token: add_mcp_server_with_token (through invoke). OAuth and local (stdio) servers: the CLI or app. Management preset only.", inputSchema: { type: "object", properties: {
     serverId: { type: "string", minLength: 1, maxLength: 128 },
     label: { type: "string", minLength: 1, maxLength: 200 },
     url: { type: "string", minLength: 1, maxLength: 2048 },
     readOnly: { type: "boolean" }, allowPrivate: { type: "boolean" },
   }, required: ["serverId", "label", "url"], additionalProperties: false } },
-  { name: "add_mcp_server_with_token", description: "Add one streamable-HTTP MCP server that needs a bearer token (an API key) to the principal's scope. The token is NOT an argument: never ask for it or put it in a message. The owner types it into the approval form in the app or Console, and the server is added only after they approve (write access and a private address are listed there too). Then mount it on an Agent with update_agent mcpServers.", inputSchema: { type: "object", properties: {
+  { name: "add_mcp_server_with_token", description: "Add one streamable-HTTP MCP server that needs a bearer token (an API key) to the principal's scope. The token is NOT an argument: never ask for it or put it in a message. The owner types it into the approval form in the app, and the server is added only after they approve (write access and a private address are listed there too). Then mount it on an Agent with update_agent mcpServers.", inputSchema: { type: "object", properties: {
     serverId: { type: "string", minLength: 1, maxLength: 128 },
     label: { type: "string", minLength: 1, maxLength: 200 },
     url: { type: "string", minLength: 1, maxLength: 2048 },
@@ -354,13 +354,30 @@ const TOOL_SPECS: McpToolSpec[] = [
   { name: "set_operator_accounts", description: "Operator only. Replace the list of operator account ids. You cannot remove yourself. Needs the operator's confirmation.", inputSchema: { type: "object", properties: {
     accountIds: { type: "array", maxItems: 64, items: operatorIdProperty },
   }, required: ["accountIds"], additionalProperties: false } },
-  { name: "add_model_provider", description: "Operator only. Add (or update) one model provider with its models and share the models with every account, so the platform default model can resolve; the default is set to the first model when the platform has none. The provider's API key is NOT an argument: never ask for it or put it in a message. The owner types it into the approval form in the app or Console, and the call is applied only after they approve.", inputSchema: { type: "object", properties: {
+  { name: "add_model_provider", description: "Operator only. Add (or update) one model provider with its models and share the models with every account, so the platform default model can resolve; the default is set to the first model when the platform has none. The provider's API key is NOT an argument: never ask for it or put it in a message. The owner types it into the approval form in the app, and the call is applied only after they approve.", inputSchema: { type: "object", properties: {
     providerId: { type: "string", minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", description: "Short id of the provider, for example `openai`." },
     label: { type: "string", minLength: 1, maxLength: 200 },
     baseUrl: { type: "string", minLength: 1, maxLength: 2000, description: "The provider's API base URL, http or https, without credentials." },
     apiFormat: { type: "string", enum: ["openai", "openai-responses", "anthropic"], description: "Wire format; default openai." },
     models: { type: "array", minItems: 1, maxItems: 32, items: { type: "string", minLength: 1, maxLength: 200 }, description: "Upstream model ids to register and share." },
   }, required: ["providerId", "label", "baseUrl", "models"], additionalProperties: false } },
+  { name: "update_model_provider", description: "Operator only. Add a keyless model provider (such as local Ollama/LM Studio) or update a provider's non-secret fields (label, baseUrl, apiFormat, models, sharedModels) without touching its API key. Supply revision from GET /providers for optimistic concurrency.", inputSchema: { type: "object", properties: {
+    providerId: { type: "string", minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", description: "Provider id to create (keyless) or update." },
+    label: { type: "string", minLength: 1, maxLength: 200, description: "Display label." },
+    baseUrl: { type: "string", minLength: 1, maxLength: 2000, description: "The provider's API base URL, http or https, without credentials." },
+    apiFormat: { type: "string", enum: ["openai", "openai-responses", "anthropic"], description: "Wire format (default openai for new keyless providers)." },
+    models: { type: "array", minItems: 1, maxItems: 32, items: { type: "string", minLength: 1, maxLength: 200 }, description: "Upstream model ids to register." },
+    sharedModels: { type: "array", maxItems: 32, items: { type: "string", minLength: 1, maxLength: 200 }, description: "Subset of models shared across accounts." },
+    revision: { type: "integer", minimum: 1, description: "Optional provisions revision for optimistic concurrency." },
+  }, required: ["providerId"], additionalProperties: false } },
+  { name: "rotate_model_provider_key", description: "Operator only. Replace an existing model provider's API key. The API key is NOT an argument: never ask for it or put it in a message. The owner types it into the approval form in the app, and the key is updated only after they approve.", inputSchema: { type: "object", properties: {
+    providerId: { type: "string", minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", description: "Existing provider id whose API key will be rotated." },
+    revision: { type: "integer", minimum: 1, description: "Optional provisions revision for optimistic concurrency." },
+  }, required: ["providerId"], additionalProperties: false } },
+  { name: "remove_model_provider", description: "Operator only. Remove an existing model provider and its registered models from provisions. Clears defaultModel if it pointed at this provider. Needs owner confirmation.", inputSchema: { type: "object", properties: {
+    providerId: { type: "string", minLength: 1, maxLength: 128, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", description: "Existing provider id to remove." },
+    revision: { type: "integer", minimum: 1, description: "Optional provisions revision for optimistic concurrency." },
+  }, required: ["providerId"], additionalProperties: false } },
   { name: "use_discovered_local_model", description: "Operator only. Set up the first default model from a supported loopback model service.", inputSchema: { type: "object", properties: {
     service: { type: "string", enum: ["ollama", "lm-studio"] },
     model: { type: "string", minLength: 1, maxLength: 200 },
@@ -447,7 +464,7 @@ const DOMAINS: Record<string, ControlDomain> = {
   approve_task: "tasks", revoke_task_receipt: "tasks",
   list_conversations: "conversations", open_conversation: "conversations", set_conversation_state: "conversations",
   set_conversation_mode: "conversations", connect_account: "account",
-  search: "discovery", invoke: "discovery", add_model_provider: "platform", use_discovered_local_model: "platform", connect_t_one: "platform",
+  search: "discovery", invoke: "discovery", add_model_provider: "platform", update_model_provider: "platform", rotate_model_provider_key: "platform", remove_model_provider: "platform", use_discovered_local_model: "platform", connect_t_one: "platform",
   list_users: "platform", set_user_enabled: "platform", set_channel_task_permission: "platform", list_groups: "platform", create_group: "platform",
   update_group: "platform", delete_group: "platform", list_channels: "platform", set_channel_enabled: "platform", set_channel_default_agent: "platform",
   list_installations: "platform", bind_installation: "platform", set_installation_state: "platform", set_installation_mode: "platform",
@@ -513,6 +530,9 @@ const REVERSALS: Record<string, Reversal> = {
   set_default_model: confirm(),
   set_operator_accounts: confirm(),
   add_model_provider: confirm(),
+  update_model_provider: confirm(),
+  rotate_model_provider_key: confirm(),
+  remove_model_provider: confirm(),
   use_discovered_local_model: confirm(),
   connect_t_one: confirm(),
   import_agent_export: confirm(),
@@ -586,6 +606,10 @@ const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "su
     fields: [{ name: "bearerToken", label: "访问令牌（Bearer）", secret: true as const }] as readonly OwnerField[] },
   add_model_provider: { scope: "operator" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const,
     fields: [{ name: "apiKey", label: "API 密钥", secret: true as const }] as readonly OwnerField[] },
+  update_model_provider: { scope: "operator" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const },
+  rotate_model_provider_key: { scope: "operator" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const,
+    fields: [{ name: "apiKey", label: "API 密钥", secret: true as const }] as readonly OwnerField[] },
+  remove_model_provider: { scope: "operator" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const },
   use_discovered_local_model: { scope: "operator" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const },
   connect_t_one: { scope: "operator" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const,
     fields: [{ name: "apiKey", label: "T-One API Key", secret: true as const }] as readonly OwnerField[] },
@@ -602,7 +626,7 @@ const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "su
 const AREA_OF: Record<string, ControlArea> = {
   list_agents: "agents", get_agent: "agents", list_agent_entries: "agents", create_agent: "agents", update_agent: "agents", delete_agent: "agents", publish_agent: "agents", unpublish_agent: "agents",
   list_library_skills: "skills", attach_agent_skills: "skills", install_library_skill: "skills", remove_library_skill: "skills", list_skill_candidates: "skills", promote_skill_candidate: "skills", dismiss_skill_candidate: "skills", propose_skill_revision: "skills", revert_skill_revision: "skills",
-  list_models: "models", set_default_model: "models", add_model_provider: "models", use_discovered_local_model: "models", connect_t_one: "models",
+  list_models: "models", set_default_model: "models", add_model_provider: "models", update_model_provider: "models", rotate_model_provider_key: "models", remove_model_provider: "models", use_discovered_local_model: "models", connect_t_one: "models",
   list_knowledge_bases: "knowledge", query_knowledge: "knowledge", preview_dingtalk_knowledge: "knowledge", create_knowledge_base: "knowledge", get_knowledge_job: "knowledge", list_knowledge_jobs: "knowledge",
   cancel_knowledge_job: "knowledge", retry_knowledge_job: "knowledge", list_knowledge_shares: "knowledge", withdraw_knowledge_share: "knowledge",
   list_memories: "memory", get_memory: "memory", remember: "memory", recall_memory: "memory", memory_metrics: "memory", retire_memory: "memory", restore_memory: "memory", forget_memory: "memory", dream_report: "memory", dream_now: "memory",
@@ -801,6 +825,11 @@ export function ownedAgentPayload(ownerAccountId: string, agent: AgentDefinition
     ...(agent.kind === "local" && agent.modelId !== PLATFORM_DEFAULT_MODEL_ID ? { modelId: agent.modelId } : {}),
     // The owner's thinking-effort override (null = the model's default), so an app can show and change it without the full definition.
     thinkingEffort: agent.thinkingEffort,
+    ...(agent.kind === "local" ? {
+      skills: agent.skills.map(skill => skill.name),
+      mcpServers: [...agent.mcpServers],
+      workspaceCount: agent.workspaceDirectories.length,
+    } : {}),
     callable: { submitTask: agent.enabled && agent.kind === "local", getTask: true, update: true,
       ...(!agent.enabled ? { reason: "agent_disabled" } : {}) },
     ...(detail ? { definition: {

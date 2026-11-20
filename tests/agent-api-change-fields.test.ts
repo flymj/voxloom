@@ -164,7 +164,8 @@ test("a reject of a Change with fields works without fields; a Change without fi
 test("the run-approval route's error for a Change with fields is confirmation_required telling the owner where to finish it", () => {
   const mapped = toAgentApiError(new PersonalControlError("fields_required"));
   expect(mapped.code).toBe("confirmation_required");
-  expect(mapped.message).toContain("Console");
+  expect(mapped.message).toContain("change dialog");
+  expect(mapped.message).not.toContain("Console");
 });
 
 test("the SDK sends fields and lists tools; contract, routes and capability agree", async () => {

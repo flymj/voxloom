@@ -29,6 +29,7 @@ const item = (row: ItemRow): AttentionItem => ({ scheduleId: row.schedule_id, sc
 
 /** Where a result goes, independent of consent records: two schedules into the same chat or the same person share it. */
 export function destinationKey(destination: ScheduleDestination): string {
+  if (destination.kind === "agent_thread") return `agent_thread|${destination.conversationId}`;
   if (destination.kind !== "conversation") return "task_page";
   return destination.deliveryTarget === "initiator"
     ? `${destination.connectionId}|direct|${destination.recipient.subjectId}`
@@ -119,6 +120,10 @@ export class AttentionStore {
   }
   markWaitTraced(scheduleId: string, scheduledFor: number): boolean {
     return this.db.query("UPDATE attention_items SET wait_traced=1 WHERE schedule_id=? AND scheduled_for=? AND wait_traced=0").run(scheduleId, scheduledFor).changes === 1;
+  }
+  recordTold(destination: string, family: string, digest: string, now: number): void {
+    this.db.query("INSERT INTO attention_told(destination_key,family,digest,told_at) VALUES(?,?,?,?) ON CONFLICT(destination_key,family) DO UPDATE SET digest=excluded.digest,told_at=excluded.told_at")
+      .run(destination, family, digest, now);
   }
   suppress(scheduleId: string, scheduledFor: number): void {
     this.db.query("UPDATE attention_items SET state='suppressed' WHERE schedule_id=? AND scheduled_for=? AND state IN ('ready','deferred')").run(scheduleId, scheduledFor);

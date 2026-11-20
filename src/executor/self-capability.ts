@@ -58,7 +58,7 @@ function refusal(code: SelfErrorCode, details?: unknown): inProcess.HostCapabili
   }
   return new inProcess.HostCapabilityError(code, `${messages[code]}${safe.length === 0 ? "" : ` ${safe.join("; ")}`}`);
 }
-const SCHEDULE_DESTINATION_DESCRIPTION = "task_page: 结果只在 Console 任务页（任何来源可用）；conversation: 每次结果以 AI 卡片发到创建它的钉钉会话——仅在钉钉私聊中、或在群里且你是本群共享身份的成员时可用，其他来源会返回 self_destination_unsupported / self_schedule_forbidden；initiator: 用户明确要求私发时，将每次结果由当前通道机器人私发给已认证的当前发起人，不回群。宿主自动绑定收件人，不需要询问 userId，不得填写或猜测收件人。仅在本轮关于你自己或 describe.source.schedule_destinations 明确列出 initiator 时可用；未明确要求私发时仍使用原会话，不能自动切换。";
+const SCHEDULE_DESTINATION_DESCRIPTION = "agent_thread: 结果直接回到当前桌面应用对话（个人桌面/Agent API 来源可用，且为该来源默认目的地）；task_page: 结果只在 Console 任务页（任何来源可用）；conversation: 每次结果以 AI 卡片发到创建它的钉钉会话——仅在钉钉私聊中、或在群里且你是本群共享身份的成员时可用，其他来源会返回 self_destination_unsupported / self_schedule_forbidden；initiator: 用户明确要求私发时，将每次结果由当前通道机器人私发给已认证的当前发起人，不回群。宿主自动绑定收件人，不需要询问 userId，不得填写或猜测收件人。仅在本轮关于你自己或 describe.source.schedule_destinations 明确列出 initiator 时可用；未明确要求私发时仍使用原会话，不能自动切换。";
 
 export interface SelfCapabilityRun {
   runRef: string;
@@ -136,7 +136,7 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
       schedule_create: {
         description: `为当前这个 Agent 创建一个定时任务：之后按计划自动以普通个人任务的方式运行 message（由系统按创建者当时有效的权限执行）。schedule 为 {kind:'once',at}、{kind:'interval',everySeconds(>=900),startAt?}、{kind:'daily',time:'HH:mm'} 或 {kind:'weekly',time:'HH:mm',daysOfWeek:[0-6]}，均可带 timezone（IANA，默认 Asia/Shanghai）；at/startAt 接受本地 ISO 时间 YYYY-MM-DDTHH:mm 或 YYYY-MM-DDTHH:mm:ss（按 timezone 解释），也接受带 Z 或 ±HH:mm 偏移的 ISO 时间，例如 2026-10-20T15:00:00+08:00；用户给的时间有歧义时先问清时区。创建前先把计划摘要向用户确认。destination 的含义：${SCHEDULE_DESTINATION_DESCRIPTION}返回 schedule_id、next_run_at、summary，原样转述给用户。每人最多 20 个。`,
         parameters: { type: "object", additionalProperties: false, required: ["message", "schedule"], properties: {
-          message: { type: "string", minLength: 1, maxLength: 8_192 }, schedule: { type: "object" }, destination: { enum: ["task_page", "conversation", "initiator"] } } },
+          message: { type: "string", minLength: 1, maxLength: 8_192 }, schedule: { type: "object" }, destination: { enum: ["task_page", "conversation", "initiator", "agent_thread"] } } },
       },
       schedule_list: { description: "列出你的定时任务及其 revision、状态和下次运行时间（用于获取 expected_revision）。message 只是前 200 字摘要；用户询问完整要求时，必须按 schedule_id 调用 schedule_get，不要依靠历史对话猜测。", parameters: { type: "object", properties: {}, additionalProperties: false } },
       schedule_get: { description: "读取你的单个定时任务完整要求、时间规则、时区、投递位置和当前状态。schedule_id 来自 schedule_list；message 是保存的完整原文。schedule_history 仅用于运行记录，不能替代计划详情。", parameters: { type: "object", additionalProperties: false, required: ["schedule_id"], properties: { schedule_id: { type: "string" } } } },
@@ -144,16 +144,16 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
         description: `修改定时任务的 message、schedule 或 destination。expected_revision 来自 schedule_list；时间按 schedule 中的时区解释。destination 的含义：${SCHEDULE_DESTINATION_DESCRIPTION}返回新的 revision 与 next_run_at。`,
         parameters: { type: "object", additionalProperties: false, required: ["schedule_id", "expected_revision", "patch"], properties: {
           schedule_id: { type: "string" }, expected_revision: { type: "integer", minimum: 1 },
-          patch: { type: "object", additionalProperties: false, minProperties: 1, properties: { message: { type: "string" }, schedule: { type: "object" }, destination: { enum: ["task_page", "conversation", "initiator"] } } } } },
+          patch: { type: "object", additionalProperties: false, minProperties: 1, properties: { message: { type: "string" }, schedule: { type: "object" }, destination: { enum: ["task_page", "conversation", "initiator", "agent_thread"] } } } } },
       },
       schedule_pause: { description: "暂停定时任务。expected_revision 来自 schedule_list。", parameters: { type: "object", additionalProperties: false, required: ["schedule_id", "expected_revision"], properties: { schedule_id: { type: "string" }, expected_revision: { type: "integer", minimum: 1 } } } },
       schedule_resume: { description: "恢复已暂停的定时任务，并重新计算下次运行时间。expected_revision 来自 schedule_list。", parameters: { type: "object", additionalProperties: false, required: ["schedule_id", "expected_revision"], properties: { schedule_id: { type: "string" }, expected_revision: { type: "integer", minimum: 1 } } } },
       schedule_delete: { description: "删除定时任务。expected_revision 来自 schedule_list；删除前先向用户确认。", parameters: { type: "object", additionalProperties: false, required: ["schedule_id", "expected_revision"], properties: { schedule_id: { type: "string" }, expected_revision: { type: "integer", minimum: 1 } } } },
       schedule_history: { description: "查看定时任务最近的运行记录（最多 20 条）：每次是已创建任务还是被跳过及原因。", parameters: { type: "object", additionalProperties: false, required: ["schedule_id"], properties: { schedule_id: { type: "string" }, limit: { type: "integer", minimum: 1, maximum: 20 } } } },
       run_in_background: {
-        description: `把一项长时间运行（多步工具调用、构建、调研等）或用户明确要求后台处理的任务转入后台。系统约 1 秒内以独立任务开始运行 mission，按你创建它时的当前权限执行；完成后结果以 AI 卡片发回发起本任务的会话（不可用时依次回退到发起人私聊或 Console 任务页）。report_to 可显式指定投递位置，含义：${SCHEDULE_DESTINATION_DESCRIPTION}调用成功后，立刻用一句话告知用户任务已转入后台以及结果会发到哪里，并结束本轮，不要等待或轮询。后台任务看不到当前对话，mission 必须自包含，写全需要的背景、约束和期望产出。`,
+        description: `把一项长时间运行（多步工具调用、构建、调研等）或用户明确要求后台处理的任务转入后台。系统约 1 秒内以独立任务开始运行 mission，按你创建它时的当前权限执行；完成后结果发回发起本任务的对话或会话（不可用时依次回退到发起人私聊或 Console 任务页）。report_to 可显式指定投递位置，含义：${SCHEDULE_DESTINATION_DESCRIPTION}调用成功后，立刻用一句话告知用户任务已转入后台以及结果会发到哪里，并结束本轮，不要等待或轮询。后台任务看不到当前对话，mission 必须自包含，写全需要的背景、约束和期望产出。`,
         parameters: { type: "object", additionalProperties: false, required: ["mission"], properties: {
-          mission: { type: "string", minLength: 1, maxLength: 8_192 }, report_to: { enum: ["conversation", "initiator", "task_page"] } } },
+          mission: { type: "string", minLength: 1, maxLength: 8_192 }, report_to: { enum: ["conversation", "initiator", "task_page", "agent_thread"] } } },
       },
       mcp_list: {
         description: "列出所有者范围内可用的 MCP 服务：id、名称、是否只读（read_only）、是否已配置凭据（credential_configured）、是否已挂载在你身上（mounted）。不接受任何参数，不返回凭据或地址。挂载到你身上的服务才能在运行中使用；要新增挂载，用 update_config 的 mcpServers 提议，由所有者批准。",

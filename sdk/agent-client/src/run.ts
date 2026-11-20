@@ -86,6 +86,16 @@ export function supportsHostApprovals(meta: Meta): boolean {
   return meta?.capabilities?.hostApprovals === true;
 }
 
+/** True when the server supports operator provider listing and model discovery (`capabilities.providers`). */
+export function supportsProviders(meta: Meta): boolean {
+  return meta?.capabilities?.providers === true;
+}
+
+/** True when the server lists active personal schedules (`capabilities.schedules`). */
+export function supportsSchedules(meta: Meta): boolean {
+  return meta?.capabilities?.schedules === true;
+}
+
 export interface Conversation {
   id: string;
   /** Sends the next turn. The server runs one turn at a time: a send while the previous run is unfinished throws `conversation_busy`. */

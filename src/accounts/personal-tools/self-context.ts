@@ -88,6 +88,8 @@ export interface SelfContextInput {
   scheduleConversationReason?: string;
   /** Trusted host can privately address the initiating staff member. */
   scheduleInitiatorAvailable?: boolean;
+  /** True when the run came from an Agent API conversation or management desktop session supporting `agent_thread`. */
+  scheduleThreadAvailable?: boolean;
   machinesAvailable: boolean;
   /** Null when the host cannot observe the executor's optional provider bundle. */
   defaultProviderSkills: boolean | null;
@@ -152,7 +154,9 @@ export function describeSelf(input: SelfContextInput): SelfDescribeResult {
     }),
     resources: { knowledge_bases: input.knowledgeBaseCount, knowledge_attached: input.knowledgeAttached === true, machines_available: input.machinesAvailable,
       ...(input.mcpServers === undefined ? {} : { mcp_servers: input.mcpServers.map(server => ({ id: server.id, label: server.label.slice(0, 400), read_only: server.readOnly, mounted: server.mounted })) }) },
-    source: { provider: input.sourceProvider, schedule_destinations: ["task_page",
+    source: { provider: input.sourceProvider, schedule_destinations: [
+      ...(input.scheduleThreadAvailable === true ? ["agent_thread" as const] : []),
+      "task_page",
       ...(input.sourceProvider === "dingtalk" && input.scheduleConversationKind != null ? ["conversation" as const] : []),
       ...(input.sourceProvider === "dingtalk" && input.scheduleInitiatorAvailable === true ? ["initiator" as const] : [])] },
     available_operations: input.operations.filter(row => row.available).map(row => row.op),
@@ -190,10 +194,17 @@ export function selfContextSection(input: SelfContextInput): string {
     `- 资源：绑定知识库 ${input.knowledgeBaseCount} 个（${input.knowledgeAttached ? "已挂载原生 MCP，可直接检索和读取" : "运行时按授权接入"}）；远程机器：${input.machinesAvailable ? "可用" : "不可用"}。`,
     ...(input.mcpServerIds === undefined ? [] : [`- MCP 服务：已挂载 ${input.mcpServerIds.length} 个${available.includes("mcp_list") ? "；agent_self.mcp_list 列出所有者范围内可挂载的服务，mcp_tools 查看某服务工具的分级（只读 / 写操作需确认 / 已禁用）。新增挂载只能通过 update_config 提议并由所有者批准" : ""}。`]),
     `- 任务来源：${input.ownerApp === true ? OWNER_APP_LABEL : SOURCE_LABEL[input.sourceProvider]}（source=${input.sourceProvider}）。${(input.ownerApp === true ? OWNER_APP_RETURN : SOURCE_RETURN[input.sourceProvider]) + (input.operations.some(op => op.op === "send_owner_message" && op.available) ? " 可用 agent_self.send_owner_message 给你的 owner 发消息；宿主绑定已认证收件人，只需 text 和固定 idempotency_key，不接受收件人；unknown 不换键重发。何时发送由 identity、prompt 或定时任务决定，不自动创建计划。" : "")}`,
-    `- 本次可用的定时任务投递位置：task_page（结果只在 Console 任务页）${input.sourceProvider === "dingtalk" && input.scheduleConversationKind != null
-      ? `、conversation（${input.scheduleConversationKind === "direct" ? "当前钉钉私聊" : "本群共享身份所有者"}，每次结果以 AI 卡片发到创建它的钉钉会话）`
-      : `；原因：${(input.scheduleConversationReason === undefined ? undefined : DESTINATION_REASONS[input.scheduleConversationReason] ?? input.scheduleConversationReason) ?? (input.sourceProvider === "dingtalk" ? "尚未确认可用于定时任务投递的钉钉会话" : `当前来源是${SOURCE_LABEL[input.sourceProvider]}，未绑定可用于定时任务投递的钉钉会话`)}`}。`,
-    ...(available.includes("run_in_background") ? ["- 长任务：需要较长时间（多步工具调用、构建、调研等）或用户明确要求后台处理时，调用 agent_self.run_in_background 把自包含的任务说明交给后台；它约 1 秒后作为独立任务开始，结果以 AI 卡片发回本会话（或你指定且可用的 initiator / task_page）。调用后立刻用一句话告知用户并结束本轮，不要等待。后台任务没有当前对话上下文，mission 必须写全需要的信息。"] : []),
+    ...(input.scheduleThreadAvailable === true
+      ? [
+        "- 本次可用的定时任务投递位置：agent_thread（默认，结果直接回到当前应用对话）、task_page（仅在任务列表记录）。",
+        ...(available.includes("run_in_background") ? ["- 长任务：需要较长时间（多步工具调用、构建、调研等）或用户明确要求后台处理时，调用 agent_self.run_in_background 把自包含的任务说明交给后台；它约 1 秒后作为独立任务开始，结果回到当前应用对话（或你指定的 task_page）。调用后立刻用一句话告知用户并结束本轮，不要等待。后台任务没有当前对话上下文，mission 必须写全需要的信息。"] : []),
+      ]
+      : [
+        `- 本次可用的定时任务投递位置：task_page（结果只在 Console 任务页）${input.sourceProvider === "dingtalk" && input.scheduleConversationKind != null
+          ? `、conversation（${input.scheduleConversationKind === "direct" ? "当前钉钉私聊" : "本群共享身份所有者"}，每次结果以 AI 卡片发到创建它的钉钉会话）`
+          : `；原因：${(input.scheduleConversationReason === undefined ? undefined : DESTINATION_REASONS[input.scheduleConversationReason] ?? input.scheduleConversationReason) ?? (input.sourceProvider === "dingtalk" ? "尚未确认可用于定时任务投递的钉钉会话" : `当前来源是${SOURCE_LABEL[input.sourceProvider]}，未绑定可用于定时任务投递的钉钉会话`)}`}。`,
+        ...(available.includes("run_in_background") ? ["- 长任务：需要较长时间（多步工具调用、构建、调研等）或用户明确要求后台处理时，调用 agent_self.run_in_background 把自包含的任务说明交给后台；它约 1 秒后作为独立任务开始，结果以 AI 卡片发回本会话（或你指定且可用的 initiator / task_page）。调用后立刻用一句话告知用户并结束本轮，不要等待。后台任务没有当前对话上下文，mission 必须写全需要的信息。"] : []),
+      ]),
     ...(input.sourceProvider === "dingtalk" && input.scheduleInitiatorAvailable === true ? ["- initiator（当前消息发起人的钉钉私聊）：仅在用户明确要求私发时选择 destination=initiator；宿主已核实收件人，无需询问或填写 userId。结果只由当前通道机器人私发，不回群、不切换个人帐号；默认仍是原会话。"] : []),
     ...(available.includes("twin_context") ? ["- 数字分身观察：agent_self.twin_context 可读取你的数字分身在所选群里保留的最近消息（每群最多 500 条），可按 twin_id / group_id / since 过滤；配合 send_owner_message 或定时任务可以做群聊总结。系统不会自动创建总结计划。"] : []),
     `- 可用的自我管理操作：${available.join("、") || "无"}。不可用：${unavailable.join("；") || "无"}。`,

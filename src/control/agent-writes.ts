@@ -135,7 +135,7 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
     // A model may propose a widening change but never confirm it on the owner's behalf: there is no caller-supplied
     // acknowledgement on this channel. The owner confirms in an interactive CLI/Console session.
     if (args.acknowledged !== undefined) {
-      throw new McpToolError("confirmation_required", "Capability-widening changes cannot be acknowledged over MCP. Ask the owner to confirm in an interactive terminal or the Console.");
+      throw new McpToolError("confirmation_required", "Capability-widening changes cannot be acknowledged over MCP. Ask the owner to confirm in the app or an interactive terminal.");
     }
     if (displayName === undefined && model === undefined && instructions === undefined && access === undefined && a2aPublished === undefined && !hasConfiguration && enabled === undefined) {
       throw new McpToolError("invalid_arguments", "At least one Agent field or enabled is required.");
@@ -339,7 +339,7 @@ function tenantError(error: unknown): ToolOutcome {
   if (error instanceof McpToolError) return toolError(error.code, error.message);
   if (error instanceof AdminRevisionConflictError) return toolError("revision_conflict", "The Agent changed since expectedRevision.");
   if (error instanceof AdminConfirmationRequiredError) return toolError("confirmation_required",
-    "These capability-widening changes need the owner's confirmation. Ask the owner to run `voxloom my agent configure ...` in an interactive terminal (or use the Console) with the listed keys.", { items: error.items });
+    "These capability-widening changes need the owner's confirmation. Ask the owner to approve in the app or run `voxloom my agent configure ...` in an interactive terminal with the listed keys.", { items: error.items });
   if (error instanceof AdminAgentDeleteError) {
     return error.code === "agent_delete_enabled"
       ? toolError("agent_enabled", "Disable the Agent (update_agent with enabled=false) before deleting it.")

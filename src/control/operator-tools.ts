@@ -15,7 +15,7 @@ import {
   McpToolError, ok, optionalBoolean, optionalString, parseAgentRef, requireRevision, requireString, toolError, type ControlPrincipal, type ToolOutcome,
 } from "./catalog.ts";
 import type { ControlProposal } from "./execute.ts";
-import { executeAddModelProvider } from "./model-provider-tool.ts";
+import { executeAddModelProvider, executeRemoveModelProvider, executeRotateModelProviderKey, executeUpdateModelProvider } from "./model-provider-tool.ts";
 import { connectTOne } from "./t-one-model-provider.ts";
 import { mapAgentExportError } from "./agent-export-tools.ts";
 import type { AgentExportState } from "../agents/agent-export-store.ts";
@@ -43,6 +43,11 @@ export interface PlatformPort {
   setDefaultModel(selection: DefaultModelSelection | null): Promise<DefaultModelResult>;
   /** The provisioned provider with this id (label and registered models; never its endpoint or key), or null. */
   modelProvider?(providerId: string): { label: string; models: string[] } | null;
+  modelProviderDetail?(providerId: string): {
+    providerId: string; label: string; baseUrl: string;
+    apiFormat: "openai" | "openai-responses" | "anthropic";
+    apiKeyConfigured: boolean; models: string[]; sharedModels: string[]; revision: number;
+  } | null;
   /**
    * Adds or updates one provider provision, shares all its models and, when no default model is effective, makes the first model the
    * default: the provisions core the CLI and Console use, under the provisions lock. `apiKey` is the owner's; it is written to the
@@ -52,6 +57,20 @@ export interface PlatformPort {
     { ok: true; created: boolean; defaultModel: DefaultModelSelection | null; defaultModelSet: boolean; restartRequired: boolean;
       /** When the executor starts using the provider: "immediate" (replaced within seconds, nothing is running), "deferred" (replaced once running and parked tasks finish: `executorBusy` counts them), "restart_required" (the operator restarts it). Absent: unknown, treated as `restartRequired`. */
       executorRefresh?: "immediate" | "deferred" | "restart_required"; executorBusy?: { liveRuns: number; parkedTasks: number } } | { ok: false; code: string; message: string }>;
+  updateModelProvider?(input: { providerId: string; label?: string; baseUrl?: string; apiFormat?: "openai" | "openai-responses" | "anthropic"; models?: string[]; sharedModels?: string[]; revision?: number }): Promise<
+    { ok: true; created: boolean; revision: number;
+      provider: { providerId: string; label: string; baseUrl: string; apiFormat: "openai" | "openai-responses" | "anthropic"; apiKeyConfigured: boolean; models: string[]; sharedModels: string[] };
+      defaultModel: DefaultModelSelection | null; defaultModelSet: boolean; restartRequired: boolean;
+      executorRefresh?: "immediate" | "deferred" | "restart_required"; executorBusy?: { liveRuns: number; parkedTasks: number } }
+    | { ok: false; code: string; message: string }>;
+  rotateModelProviderKey?(input: { providerId: string; apiKey: string; revision?: number }): Promise<
+    { ok: true; label: string; revision: number; restartRequired: boolean;
+      executorRefresh?: "immediate" | "deferred" | "restart_required"; executorBusy?: { liveRuns: number; parkedTasks: number } }
+    | { ok: false; code: string; message: string }>;
+  removeModelProvider?(input: { providerId: string; revision?: number }): Promise<
+    { ok: true; label: string; revision: number; removedModels: string[]; defaultModelCleared: boolean; restartRequired: boolean;
+      executorRefresh?: "immediate" | "deferred" | "restart_required"; executorBusy?: { liveRuns: number; parkedTasks: number } }
+    | { ok: false; code: string; message: string }>;
   /** Agent exports accounts handed to the platform (E1). Absent where the deployment has no export service. */
   agentExports?: {
     list(state?: AgentExportState): AgentExportView[];
@@ -322,7 +341,7 @@ export async function executeOperatorTool(
       case "set_operator_accounts": {
         if (!Array.isArray(args.accountIds) || args.accountIds.length > 64) return bad("accountIds must be an array of at most 64 account ids.");
         const accountIds = [...new Set((args.accountIds as unknown[]).map(item => requireString(item, "accountIds[]", 1, 128)))];
-        if (!accountIds.includes(principal.userId)) return toolError("cannot_remove_self", "You cannot remove your own operator access; ask another operator or use the Console.");
+        if (!accountIds.includes(principal.userId)) return toolError("cannot_remove_self", "You cannot remove your own operator access; ask another operator.");
         const unknown = accountIds.filter(id => platform.accounts.getUser(id) === null);
         if (unknown.length > 0) return toolError("invalid_arguments", `Unknown account ids: ${unknown.slice(0, 8).join(", ")}.`);
         if (!confirmed) {
@@ -335,9 +354,17 @@ export async function executeOperatorTool(
       }
       case "add_model_provider": {
         // Reached only with the owner's approval and values (the field gate holds every other call); a call without them is refused again here.
-        if (!confirmed || context.ownerFields === undefined) return toolError("fields_required", "This operation needs a value only the owner can supply; use the app or Console.");
+        if (!confirmed || context.ownerFields === undefined) return toolError("fields_required", "This operation needs a value only the owner can supply; finish it in the app.");
         return await executeAddModelProvider(args, context.ownerFields, platform);
       }
+      case "update_model_provider":
+        return await executeUpdateModelProvider(args, confirmed, platform);
+      case "rotate_model_provider_key": {
+        if (!confirmed || context.ownerFields === undefined) return toolError("fields_required", "This operation needs a value only the owner can supply; finish it in the app.");
+        return await executeRotateModelProviderKey(args, context.ownerFields, platform);
+      }
+      case "remove_model_provider":
+        return await executeRemoveModelProvider(args, confirmed, platform);
       case "connect_t_one":
         if (!confirmed || context.ownerFields === undefined) return toolError("fields_required", "Enter a T-One API key in the desktop setup screen.");
         return await connectTOne(args, context.ownerFields, platform);

@@ -2,7 +2,7 @@ import { API_BASE_PATH, BUNDLE_MEDIA_TYPE, SSE_EVENT_NAMES } from "./constants.t
 import { AgentApiError, errorFromResponse } from "./errors.ts";
 import { readSse } from "./sse.ts";
 import { abortError, sleep } from "./util.ts";
-import type { A2aInvite, AgentBackend, AgentExchange, AgentInfo, ChangeInfo, ChangeTool, LibrarySkill, ChangeState, ModelChoice, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunActivity, RunView, StartRunInput } from "./types.ts";
+import type { A2aInvite, AgentBackend, AgentExchange, AgentInfo, ChangeInfo, ChangeTool, LibrarySkill, ChangeState, ModelChoice, ProviderDiscoverResult, ProviderListResult, ScheduleInfo, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunActivity, RunView, StartRunInput } from "./types.ts";
 
 export interface AgentClientOptions {
   /** Server origin such as `http://127.0.0.1:47821`. */
@@ -156,6 +156,14 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
     undoChange: async (id) => await json<{ change: ChangeInfo; agentRevision: number | null }>(`/changes/${encodeURIComponent(id)}/undo`, { method: "POST" }),
     listLibrarySkills: async () => (await json<{ skills: LibrarySkill[] }>("/skills")).skills,
     listModels: async () => (await json<{ models: ModelChoice[] }>("/models")).models,
+    providers: async () => await json<ProviderListResult>("/providers"),
+    discoverProvider: async (providerId) => await json<ProviderDiscoverResult>(`/providers/${encodeURIComponent(providerId)}/discover`, { method: "POST" }),
+    schedules: async (opts) => {
+      const query = new URLSearchParams();
+      if (opts?.agentId !== undefined) query.set("agentId", opts.agentId);
+      const text = query.toString();
+      return (await json<{ schedules: ScheduleInfo[] }>(`/schedules${text === "" ? "" : `?${text}`}`)).schedules;
+    },
     runActivity: async (id, opts = {}) => {
       const query = new URLSearchParams();
       if (opts.after !== undefined) query.set("after", String(opts.after));

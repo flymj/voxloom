@@ -4,7 +4,7 @@
  */
 export const AGENT_API_PATH = "/api/agent/v1";
 export const AGENT_API_VERSION = { major: 1, revision: 4 } as const;
-export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, changeFields: true, activity: true, models: true, chatTimeline: true, steer: true, deliverySteer: true } as const;
+export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, changeFields: true, activity: true, models: true, providers: true, schedules: true, chatTimeline: true, steer: true, deliverySteer: true } as const;
 
 export const AGENT_API_ROUTES = [
   { method: "GET", path: "/meta", auth: false },
@@ -32,6 +32,9 @@ export const AGENT_API_ROUTES = [
   { method: "POST", path: "/changes/:id/undo", auth: true },
   { method: "GET", path: "/skills", auth: true },
   { method: "GET", path: "/models", auth: true },
+  { method: "GET", path: "/providers", auth: true },
+  { method: "POST", path: "/providers/:providerId/discover", auth: true },
+  { method: "GET", path: "/schedules", auth: true },
 ] as const;
 
 /** Closed code set: removing or renaming one needs `v2`. */
@@ -124,6 +127,16 @@ export const AGENT_API_CHANGES = {
  * default (resolved on every run). Management-preset credential only (else `scope_required`).
  */
 export const AGENT_API_MODELS = { rowKeys: ["default", "label", "modelId"], optionalRowKeys: ["reasoning"], max: 128 } as const;
+export const AGENT_API_PROVIDERS = {
+  responseKeys: ["defaultModel", "providers", "revision"],
+  rowKeys: ["apiFormat", "apiKeyConfigured", "baseUrl", "label", "models", "providerId", "sharedModels"],
+  discoverStatuses: ["listed", "auth_required", "unreachable"],
+} as const;
+export const AGENT_API_SCHEDULES = {
+  query: ["agentId"],
+  rowKeys: ["agentId", "destination", "enabled", "lastDeliveryOutcome", "nextRunAt", "ownerAccountId", "revision", "scheduleId", "summary"],
+  destinationKinds: ["agent_thread", "conversation", "task_page"],
+} as const;
 export const AGENT_API_LIBRARY_SKILLS = { rowKeys: ["description", "level", "name"], levels: ["read", "write", "high"] } as const;
 /**
  * Run activity (`capabilities.activity`): `GET /runs/:id/activity?after=&limit=` answers what the run did, for the person who owns it:

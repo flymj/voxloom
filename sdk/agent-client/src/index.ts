@@ -3,11 +3,11 @@ export type { ErrorCode } from "./constants.ts";
 export { AgentApiError } from "./errors.ts";
 export { createAgentClient, MAX_STREAM_FAILURES } from "./client.ts";
 export type { AgentClientOptions } from "./client.ts";
-export { checkCompatible, conversation, run, supportsActivity, supportsBundles, supportsChangeFields, supportsChanges, supportsConversations, supportsHostApprovals, supportsLibrarySkills, supportsManagement, supportsModels } from "./run.ts";
+export { checkCompatible, conversation, run, supportsActivity, supportsBundles, supportsChangeFields, supportsChanges, supportsConversations, supportsHostApprovals, supportsLibrarySkills, supportsManagement, supportsModels, supportsProviders, supportsSchedules } from "./run.ts";
 export type { Conversation, RunHandle } from "./run.ts";
 export { createSseParser, readSse } from "./sse.ts";
 export type { SseMessage } from "./sse.ts";
 export { isKind } from "./types.ts";
 export type {
-  AgentBackend, AgentInfo, AgentRef, ApprovalInfo, BundleExport, ChangeField, ChangeInfo, ChangeItem, ChangeTool, ChangeItemAction, ChangeState, BundleImportOptions, BundleImportResult, BundleKnowledgeMode, BundleMemoryMode, BundlePlan, BundleWarning, ConversationHistory, ConversationInfo, ConversationTurn, EventsOptions, HostEnvironmentInfo, HostToolInfo, KnownRunEvent, LibrarySkill, LoggedRunEvent, ModelChoice, McpApprovalInfo, Meta, RunActivity, RunActivityItem, RunAgentCall, RunContextItem, RunEvent, RunFile, RunView, SelfApprovalInfo, StartRunInput,
+  AgentBackend, AgentInfo, AgentRef, ApprovalInfo, BundleExport, ChangeField, ChangeInfo, ChangeItem, ChangeTool, ChangeItemAction, ChangeState, BundleImportOptions, BundleImportResult, BundleKnowledgeMode, BundleMemoryMode, BundlePlan, BundleWarning, ConversationHistory, ConversationInfo, ConversationTurn, EventsOptions, HostEnvironmentInfo, HostToolInfo, KnownRunEvent, LibrarySkill, LoggedRunEvent, ModelChoice, McpApprovalInfo, Meta, ProviderDiscoverResult, ProviderListResult, ProviderSummary, RunActivity, RunActivityItem, RunAgentCall, RunContextItem, RunEvent, RunFile, RunView, ScheduleDestinationInfo, ScheduleInfo, SelfApprovalInfo, StartRunInput,
 } from "./types.ts";
