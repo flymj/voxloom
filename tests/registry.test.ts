@@ -182,7 +182,7 @@ describe("registry", () => {
     try {
       expect(migrated.query("SELECT * FROM account_access_tokens").all()).toEqual([{
         token_id: "t1", user_id: "u1", token_digest: "a".repeat(64), audience: "https://o.test",
-        scope: "chat", preset: "management", agents_json: "[]", created_at: 1, expires_at: 2, revoked: 0,
+        scope: "chat", preset: "management", agents_json: "[]", created_at: 1, expires_at: 2, last_used_at: null, revoked: 0, revoked_at: null,
       }]);
       expect(migrated.query("PRAGMA foreign_key_check").all()).toEqual([]);
       expect(() => migrated.exec("UPDATE account_access_tokens SET preset='invalid' WHERE token_id='t1'")).toThrow();

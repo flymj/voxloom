@@ -223,6 +223,36 @@ const TOOL_SPECS: McpToolSpec[] = [
   }, required: ["agentId"], additionalProperties: false } },
   { name: "list_agent_exports", description: "This account's Agent exports with their state (submitted, imported, withdrawn, rejected), the operator's platform Agent id once imported, and what is still missing. Never returns credentials.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
   { name: "withdraw_agent_export", description: "Take back an Agent export the operator has not imported yet; its knowledge share is withdrawn with it.", inputSchema: { type: "object", properties: { exportId: exportIdProperty }, required: ["exportId"], additionalProperties: false } },
+  { name: "preview_a2a_agent", description: "Read-only preview of an external A2A Agent Card URL before importing it: validates outbound address policy and optional TLS SHA-256 certificate pin (`certPin`) and returns the peer name, description, skills, streaming capability, auth mode and private-LAN flag. Never accepts a secret token.", inputSchema: { type: "object", properties: {
+    cardUrl: { type: "string", minLength: 1, maxLength: 2048 },
+    certPin: { type: "string", minLength: 64, maxLength: 96, description: "Optional 64-character SHA-256 hex certificate fingerprint for pinned HTTPS peers." },
+    allowPrivate: { type: "boolean", description: "Set true only when intentionally reaching a trusted private/LAN address." },
+  }, required: ["cardUrl"], additionalProperties: false } },
+  { name: "import_a2a_agent", description: "Import an unauthenticated external A2A peer as a local `kind: \"a2a\"` Agent (`a2aAuth: \"none\"`). For peers requiring a bearer key, use `import_a2a_agent_with_key` (never put a key in arguments). Needs the owner's approval.", inputSchema: { type: "object", properties: {
+    name: { type: "string", minLength: 1, maxLength: 120 },
+    cardUrl: { type: "string", minLength: 1, maxLength: 2048 },
+    certPin: { type: "string", minLength: 64, maxLength: 96 },
+    allowPrivate: { type: "boolean" },
+    description: { type: "string", maxLength: 600 },
+    skills: { type: "array", maxItems: 64, items: { type: "string", minLength: 1, maxLength: 200 } },
+  }, required: ["name", "cardUrl"], additionalProperties: false } },
+  { name: "import_a2a_agent_with_key", description: "Import an external A2A peer requiring a Bearer key as a `kind: \"a2a\"` Agent (`a2aAuth: \"bearer\"`). The access key is NOT an argument: never ask for it or put it in a message. The owner enters it into the approval form in the app.", inputSchema: { type: "object", properties: {
+    name: { type: "string", minLength: 1, maxLength: 120 },
+    cardUrl: { type: "string", minLength: 1, maxLength: 2048 },
+    certPin: { type: "string", minLength: 64, maxLength: 96 },
+    allowPrivate: { type: "boolean" },
+    description: { type: "string", maxLength: 600 },
+    skills: { type: "array", maxItems: 64, items: { type: "string", minLength: 1, maxLength: 200 } },
+  }, required: ["name", "cardUrl"], additionalProperties: false } },
+  { name: "refresh_a2a_agent", description: "Refresh an owned `kind: \"a2a\"` Agent's description and advertised A2A skills from its configured Agent Card URL.", inputSchema: { type: "object", properties: {
+    ref: refProperty, expectedRevision: { type: "integer", minimum: 1 },
+  }, required: ["ref"], additionalProperties: false } },
+  { name: "list_a2a_invites", description: "List A2A sharing invites (scoped `a2a` keys) issued by this account with agent ref, expiry, lastUsedAt and revokedAt. Never returns plaintext keys.", inputSchema: { type: "object", properties: {
+    agentRef: refProperty,
+  }, additionalProperties: false } },
+  { name: "revoke_a2a_invite", description: "Revoke one issued A2A sharing invite (`tokenId` from `list_a2a_invites`) so remote callers using it are immediately refused. Needs the owner's approval.", inputSchema: { type: "object", properties: {
+    tokenId: { type: "string", minLength: 1, maxLength: 128 },
+  }, required: ["tokenId"], additionalProperties: false } },
   { name: "list_memories", description: "List the entries of this account's personal memory for one Agent (excerpts only); scope person lists the cross-Agent layer. status active (default), pending (awaiting confirmation) or all. In chat agentId defaults to the current Agent.", inputSchema: { type: "object", properties: {
     agentId: memoryAgentIdProperty, scope: memoryScopeProperty, status: { type: "string", enum: ["active", "pending", "all"] }, limit: { type: "integer", minimum: 1, maximum: 500 },
   }, additionalProperties: false } },
@@ -456,6 +486,8 @@ const DOMAINS: Record<string, ControlDomain> = {
   cancel_knowledge_job: "knowledge", retry_knowledge_job: "knowledge",
   list_knowledge_shares: "knowledge", withdraw_knowledge_share: "knowledge",
   export_agent_to_operator: "agents", list_agent_exports: "agents", withdraw_agent_export: "agents",
+  preview_a2a_agent: "agents", import_a2a_agent: "agents", import_a2a_agent_with_key: "agents",
+  refresh_a2a_agent: "agents", list_a2a_invites: "agents", revoke_a2a_invite: "agents",
   list_memories: "knowledge", get_memory: "knowledge", remember: "knowledge", recall_memory: "knowledge", memory_metrics: "knowledge",
   retire_memory: "knowledge", restore_memory: "knowledge", forget_memory: "knowledge",
   list_skill_candidates: "knowledge", promote_skill_candidate: "knowledge", dismiss_skill_candidate: "knowledge", propose_skill_revision: "knowledge", revert_skill_revision: "knowledge", dream_report: "knowledge", dream_now: "knowledge",
@@ -492,6 +524,11 @@ const REVERSALS: Record<string, Reversal> = {
   export_agent_to_operator: create("lending knowledge bases to the platform"),
   withdraw_agent_export: confirm(),
   withdraw_knowledge_share: confirm(),
+  // External A2A agents & invites
+  import_a2a_agent: confirm(),
+  import_a2a_agent_with_key: confirm(),
+  refresh_a2a_agent: create(),
+  revoke_a2a_invite: confirm(),
   // MCP servers and accounts
   add_mcp_server: create("write access or a private address"),
   add_mcp_server_with_token: confirm(), // every call waits for the owner, who supplies the token
@@ -604,6 +641,13 @@ const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "su
   // Every call is a Change (the owner types the token); reached in chat through search/invoke: voxloom_admin is at the Runtime's limit.
   add_mcp_server_with_token: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const, area: "mcp" as const,
     fields: [{ name: "bearerToken", label: "访问令牌（Bearer）", secret: true as const }] as readonly OwnerField[] },
+  preview_a2a_agent: { scope: "account" as const, effect: "read" as const, surfaces: CHAT_ONLY, firstClass: false as const, area: "agents" as const },
+  import_a2a_agent: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const, area: "agents" as const },
+  import_a2a_agent_with_key: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const, area: "agents" as const,
+    fields: [{ name: "bearerToken", label: "A2A 访问密钥", secret: true as const }] as readonly OwnerField[] },
+  refresh_a2a_agent: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const, area: "agents" as const },
+  list_a2a_invites: { scope: "account" as const, effect: "read" as const, surfaces: CHAT_ONLY, firstClass: false as const, area: "agents" as const },
+  revoke_a2a_invite: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const, area: "agents" as const },
   add_model_provider: { scope: "operator" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const,
     fields: [{ name: "apiKey", label: "API 密钥", secret: true as const }] as readonly OwnerField[] },
   update_model_provider: { scope: "operator" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const },
@@ -640,6 +684,8 @@ const AREA_OF: Record<string, ControlArea> = {
   list_installations: "installations", bind_installation: "installations", set_installation_state: "installations", set_installation_mode: "installations",
   get_platform_settings: "platform",
   export_agent_to_operator: "exports", list_agent_exports: "exports", withdraw_agent_export: "exports", list_submitted_agent_exports: "exports", import_agent_export: "exports", reject_agent_export: "exports",
+  preview_a2a_agent: "agents", import_a2a_agent: "agents", import_a2a_agent_with_key: "agents",
+  refresh_a2a_agent: "agents", list_a2a_invites: "agents", revoke_a2a_invite: "agents",
 };
 
 /** The full control-plane catalog. A tool without an annotation is a load-time error, never a silently exposed surface. */
@@ -729,8 +775,13 @@ export const TENANT_SKILL_TOOLS: ReadonlySet<string> = new Set(["list_library_sk
 /** Conversation (installation) tools of the account's own tenant Registry. */
 export const TENANT_CONVERSATION_TOOLS: ReadonlySet<string> = new Set(["list_conversations", "open_conversation", "set_conversation_state", "set_conversation_mode"]);
 export const TENANT_TOOLS: ReadonlySet<string> = new Set([...TENANT_AGENT_WRITE_TOOLS, ...TENANT_SKILL_TOOLS, ...TENANT_CONVERSATION_TOOLS]);
-/** Tenant-executed tools only the root process invokes (never listed, never reachable from an MCP client): the portable-bundle import. */
-export const TENANT_INTERNAL_TOOLS: ReadonlySet<string> = new Set(["import_agent_bundle"]);
+/** Tenant-executed tools only the root process invokes (never listed, never reachable from an MCP client): the portable-bundle & A2A imports. */
+export const TENANT_INTERNAL_TOOLS: ReadonlySet<string> = new Set([
+  "import_agent_bundle",
+  "import_a2a_agent_record",
+  "enable_a2a_agent_record",
+  "refresh_a2a_agent_record",
+]);
 /** Compatibility alias: every call site that routes "tenant tools" now means agent writes plus conversation tools. */
 export const TENANT_AGENT_TOOLS: ReadonlySet<string> = TENANT_TOOLS;
 
@@ -739,6 +790,7 @@ export const MANAGEMENT_MCP_TOOLS: ReadonlySet<string> = new Set([
   "create_agent", "update_agent", "delete_agent", "publish_agent", "unpublish_agent", "attach_agent_skills", "list_library_skills", "install_library_skill", "remove_library_skill",
   "add_mcp_server", "add_mcp_server_with_token", "remove_mcp_server", "create_knowledge_base", "cancel_knowledge_job", "retry_knowledge_job", "withdraw_knowledge_share",
   "export_agent_to_operator", "withdraw_agent_export",
+  "import_a2a_agent", "import_a2a_agent_with_key", "refresh_a2a_agent", "revoke_a2a_invite",
   "remember", "retire_memory", "restore_memory", "forget_memory", "promote_skill_candidate", "dismiss_skill_candidate", "propose_skill_revision", "revert_skill_revision", "dream_now",
   "open_conversation", "set_conversation_state", "set_conversation_mode", "connect_account", "set_attention_policy",
   ...OPERATOR_TOOLS,
@@ -767,17 +819,47 @@ export function parseAgentRef(value: unknown): { ownerAccountId: string; agentId
 
 export const agentRef = (view: Pick<PersonalAgentView, "ownerAccountId" | "agentId">): string => `${view.ownerAccountId}/${view.agentId}`;
 
+function hostOfCardUrl(raw: string | null | undefined): string {
+  if (!raw) return "";
+  try { return new URL(raw).host; } catch { return ""; }
+}
+
+function buildA2aSummary(input: {
+  cardUrl: string | null | undefined;
+  auth: "none" | "bearer";
+  certPin?: string | undefined;
+  allowPrivate?: boolean | undefined;
+  skills?: readonly string[] | undefined;
+}): {
+  host: string;
+  auth: "none" | "bearer";
+  pinned: boolean;
+  allowPrivate: boolean;
+  skills: Array<{ id: string; name: string; description: string }>;
+} {
+  return {
+    host: hostOfCardUrl(input.cardUrl),
+    auth: input.auth,
+    pinned: typeof input.certPin === "string" && input.certPin !== "",
+    allowPrivate: input.allowPrivate === true,
+    skills: (input.skills ?? []).map(skill => ({ id: skill, name: skill, description: "" })),
+  };
+}
+
 /** Public Agent view plus what this principal may do with it. Never instructions, model, skills or paths. */
 export function agentPayload(
   view: PersonalAgentView,
   principalId: string,
-  callable: { submitTask: boolean; reason?: string } = { submitTask: view.kind === "local" },
+  callable: { submitTask: boolean; reason?: string } = { submitTask: view.kind === "local" || (view.kind === "a2a" && Boolean(view.a2aCardUrl)) },
   ownerLabel?: string | null,
 ): Record<string, unknown> {
   return {
     ref: agentRef(view), ownerAccountId: view.ownerAccountId, agentId: view.agentId, revision: view.revision, name: view.name,
     ...(ownerLabel === undefined || ownerLabel === null ? {} : { ownerLabel }),
     access: view.access, serviceProfile: view.serviceProfile, kind: view.kind, enabled: true,
+    ...(view.kind === "a2a" ? {
+      a2aSummary: buildA2aSummary({ cardUrl: view.a2aCardUrl, auth: view.a2aAuth, certPin: view.a2aCertPin, allowPrivate: view.a2aAllowPrivate, skills: view.a2aSkills }),
+    } : {}),
     callable: {
       submitTask: callable.submitTask,
       getTask: true,
@@ -830,7 +912,10 @@ export function ownedAgentPayload(ownerAccountId: string, agent: AgentDefinition
       mcpServers: [...agent.mcpServers],
       workspaceCount: agent.workspaceDirectories.length,
     } : {}),
-    callable: { submitTask: agent.enabled && agent.kind === "local", getTask: true, update: true,
+    ...(agent.kind === "a2a" ? {
+      a2aSummary: buildA2aSummary({ cardUrl: agent.a2aCardUrl, auth: agent.a2aAuth, certPin: agent.a2aCertPin, allowPrivate: agent.a2aAllowPrivate, skills: agent.a2aSkills }),
+    } : {}),
+    callable: { submitTask: agent.enabled && (agent.kind === "local" || (agent.kind === "a2a" && agent.a2aCardUrl !== "")), getTask: true, update: true,
       ...(!agent.enabled ? { reason: "agent_disabled" } : {}) },
     ...(detail ? { definition: {
       instructions: agent.instructions, modelId: agent.modelId, serviceProfile: agent.serviceProfile,

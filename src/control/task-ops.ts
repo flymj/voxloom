@@ -97,6 +97,32 @@ export async function submitTask(
     }
   }
   const view = agents.get(principal.userId, ref);
+  if (view !== null && view.kind === "a2a") {
+    if (team !== undefined) throw new McpToolError("team_unavailable", "Remote A2A Agents do not support teams.");
+    if (!view.a2aCardUrl) throw new McpToolError("not_found", "Remote A2A Agent has no card URL configured.");
+    try {
+      const files = uploads.length === 0 ? [] : service.storeTaskFiles(principal.userId, idempotencyKey, uploads);
+      return await service.createA2aDirectTask(principal.userId, {
+        agent: { ...ref, revision: view.revision },
+        input,
+        idempotencyKey,
+        target: {
+          cardUrl: view.a2aCardUrl,
+          auth: view.a2aAuth,
+          ...(view.a2aCertPin ? { certPin: view.a2aCertPin } : {}),
+          ...(view.a2aAllowPrivate ? { allowPrivate: true } : {}),
+        },
+        ...(uploads.length === 0 ? {} : { uploads }),
+        ...(files.length === 0 ? {} : { files }),
+        ...(conversation === undefined ? {} : { conversation }),
+      });
+    } catch (error) {
+      if (error instanceof PersonalControlError && error.code === "CONFLICT") {
+        throw new McpToolError("idempotency_conflict", "This idempotencyKey was already used for a different request.");
+      }
+      throw error;
+    }
+  }
   if (view === null || view.kind !== "local") {
     const published = agents.getPublic?.(ref) ?? null;
     if (published !== null) {

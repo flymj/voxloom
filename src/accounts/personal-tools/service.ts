@@ -66,6 +66,7 @@ import { McpEntryStore, mcpEntryInputSchema, type McpEntryDeclaration, type McpE
 import { isShareLevel, shareLevelRank } from "../../share-source.ts";
 import type { PersonalPluginHttpService } from "./plugin-http-contract.ts";
 import { createHash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { API_CONVERSATION_ID, apiConversationOf, apiConversationSessionKey, apiConversationSourceId } from "./api-conversation.ts";
 import { contentDigest, decide } from "./attention-policy.ts";
 import { destinationKey } from "./attention-store.ts";
@@ -125,7 +126,7 @@ import {
   type PersonalAuthSessionView, type PersonalHttpService, type PersonalOperationJson, type PersonalOperationView, type PersonalTaskCreateInput, type PersonalTaskFilter, type PersonalTaskSummary, type PersonalTaskView, type PersonalAgentGrants, type PersonalAgentView, type PersonalTeamLimits, type PersonalTeamPreview, PERSONAL_AGENT_GRANTS_MAX_REFS, TeamRevisionConflict,
   type PersonalPublishStateView, type PersonalTraceView, type PersonalCollaborationDetail, type PersonalArtifactDownload,
 } from "./http-contract.ts";
-import { isRehearsalSource, REHEARSAL_SCOPE_PREFIX } from "./model.ts";
+import { isRehearsalSource, PERSONAL_ACTION_CATALOG_REVISION, REHEARSAL_SCOPE_PREFIX } from "./model.ts";
 import type { PrivateModelRoute } from "../private-model-route.ts";
 import type {
   PersonalAccountView, PersonalAdmittedRequest, PersonalProvider, PersonalRequestAgent, PersonalRequestSource, PersonalRuntimeClaim, PersonalTaskPolicy, PersonalTaskRequest,
@@ -157,7 +158,9 @@ import { MCP_OPERATIONS, SCHEDULE_OPERATIONS, type McpOperation } from "./self-p
 import { DINGTALK_MESSAGE_OPERATIONS, dingTalkMessageArgsSchema, dingTalkMessageStatusArgsSchema, type DingTalkMessageArgs, type DingTalkMessageResult } from './dingtalk-message-protocol.ts';
 import { invokeAgentSkills, type InvokeAgentSkills } from "./self-skills.ts";
 import { AWAITING_APPROVAL_MESSAGE, type SelfAwaitingApproval } from "./self-protocol.ts";
-import { A2aCallAdapter } from "./a2a-client.ts";
+import { A2aCallAdapter, type A2aAttachment } from "./a2a-client.ts";
+import { A2aDirectRunner, type A2aDirectTarget } from "./a2a-direct-runner.ts";
+import { A2aDirectStore } from "./a2a-direct-store.ts";
 /** Overall bound of the startup reconciliation of remote calls. */
 const RECONCILE_BOUND_MS = 30_000;
 /** What the owner's share lent to a delegated run besides plugins; empty when nothing was lent, so an old share reads exactly as before. */
@@ -711,7 +714,7 @@ export interface PersonalToolsServiceOptions {
      */
     delegatedCallables?: (requesterId: string, surface: DelegatedSurface, lead: { ownerAccountId: string; agentId: string }) => Array<CallableAgent>;
     /** Enables calling remote A2A Agents; absent: A2A targets are unavailable. */
-    a2a?: { token: (ownerAccountId: string, agentId: string) => string | null; /** Polling cadence override (tests). */ pollMs?: number;
+    a2a?: { token: (ownerAccountId: string, agentId: string) => string | null; targetPolicy?: (ownerAccountId: string, agentId: string) => { certPin?: string; allowPrivate?: boolean } | null; /** Polling cadence override (tests). */ pollMs?: number;
       /** Explicitly configured public origin of this deployment; files for remote Agents go out as download links on it, else inline (<= 8 MiB). */
       publicOrigin?: string | null; /** DNS lookup override for the address policy (tests). */ netResolve?: (hostname: string) => Promise<string[]> } };
   /** Collaboration artifacts (agent_artifacts). On by default whenever agentCalls is on; bytes live under `<platformRoot>/artifacts`. */
@@ -979,6 +982,8 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #collaborationLink: ((requestId: string) => string | null) | null;
   readonly #teamTools: PersonalToolsServiceOptions["teamTools"] | null;
   readonly #a2a: A2aCallAdapter | null = null;
+  readonly #a2aDirect: A2aDirectStore | null = null;
+  readonly #a2aDirectRunner: A2aDirectRunner | null = null;
   readonly #artifacts: ArtifactStore | null = null;
   readonly #artifactService: AgentArtifactService | null = null;
   /** Host locations that never appear in a trace step. */
@@ -1019,7 +1024,7 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#selfApprovals = new SelfApprovals(Date.now, changeStore);
     try { this.sweepChanges(); } catch { /* the periodic pass retries */ }
     this.#mcpEntryAudit = options.mcpEntryAudit;
-    this.#runEventLog = new RunEventLog(options.platformRoot, { retain: taskId => this.#store.digitalTwins().retainsRun(taskId) || options.retainRunEvents?.(taskId) === true || this.#parkOf(taskId) !== null });
+    this.#runEventLog = new RunEventLog(options.platformRoot, { retain: taskId => this.#store.digitalTwins().retainsRun(taskId) || this.#retainsA2aDirectRun(taskId) || options.retainRunEvents?.(taskId) === true || this.#parkOf(taskId) !== null });
     try { this.#runEventLog.prune(Date.now()); } catch { /* retention is best effort */ }
     // One periodic pass: parked tasks are checked every minute (a chain-capped park must not outlive its chain by long), retention hourly.
     let passes = 0;
@@ -1034,6 +1039,30 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#pruneTimer.unref?.();
     this.#execution = options.execution ?? null;
     this.#admissionFactsOf = options.admissionFacts;
+    if (featureEnabled("a2a")) {
+      const a2aCfg = options.agentCalls?.a2a;
+      try {
+        this.#a2aDirect = A2aDirectStore.open(options.platformRoot, { rehearsal: this.#rehearsal });
+        this.#a2aDirectRunner = new A2aDirectRunner({
+          store: this.#a2aDirect,
+          log: this.#runEventLog,
+          token: a2aCfg?.token ?? ((owner, agentId) => {
+            if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(owner)) {
+              const file = join(options.platformRoot, "users", owner, "credentials.json");
+              if (existsSync(file)) { try { return CredentialStore.open(file).getA2aToken(`${owner}/${agentId}`); } catch { return null; } }
+            }
+            return null;
+          }),
+          ...(a2aCfg?.targetPolicy === undefined ? {} : { targetPolicy: a2aCfg.targetPolicy }),
+          ...(a2aCfg?.pollMs === undefined ? {} : { pollMs: a2aCfg.pollMs }),
+          ...(a2aCfg?.netResolve === undefined ? {} : { netResolve: a2aCfg.netResolve }),
+        });
+        void this.#a2aDirectRunner.reconcile().catch(() => undefined);
+      } catch {
+        this.#a2aDirect = null;
+        this.#a2aDirectRunner = null;
+      }
+    }
     this.#skillSharing = options.skillSharing;
     this.#installationTextGuards = options.installationTextGuards;
     this.#installationKnowledgeRefs = options.installationKnowledgeRefs;
@@ -1126,6 +1155,7 @@ export class PersonalToolsService implements PersonalHttpService {
         this.#artifactService = new AgentArtifactService({ store: this.#artifacts });
       }
       const adapter = a2a === undefined ? undefined : new A2aCallAdapter({ store: this.#store.collaboration(), token: a2a.token, artifacts: this.#artifacts,
+        ...(a2a.targetPolicy === undefined ? {} : { targetPolicy: a2a.targetPolicy }),
         ...(a2a.pollMs === undefined ? {} : { pollMs: a2a.pollMs }), ...(a2a.netResolve === undefined ? {} : { netResolve: a2a.netResolve }), onChange: callId => this.#agentCalls?.wake(callId) });
       this.#a2a = adapter ?? null;
       // A restarted parent asks each remote about the calls it lost track of; never blocks construction and never throws.
@@ -1633,11 +1663,14 @@ export class PersonalToolsService implements PersonalHttpService {
   }
   /** Runs one reconciliation of unsettled remote calls now (the constructor already starts one); tests and operators. */
   async reconcileRemoteCalls(): Promise<{ checked: number; settled: number; resubscribed: number; failed: number }> {
+    await this.#a2aDirectRunner?.reconcile().catch(() => undefined);
     return this.#a2a === null ? { checked: 0, settled: 0, resubscribed: 0, failed: 0 } : await this.#a2a.reconcile({ signal: AbortSignal.timeout(RECONCILE_BOUND_MS) });
   }
 
   close(): void {
     this.#a2a?.close();
+    this.#a2aDirectRunner?.close();
+    try { this.#a2aDirect?.close(); } catch { /* ignore */ }
     if (this.#pruneTimer !== null) { clearInterval(this.#pruneTimer); this.#pruneTimer = null; }
     this.#ownerMessages?.close();
     this.#mcpEntries.close();
@@ -2079,6 +2112,76 @@ export class PersonalToolsService implements PersonalHttpService {
         conversationId: conversation !== undefined ? apiConversationSourceId(conversation) : provider === "mcp" ? `mcp:${userId}` : userId, messageId,
         ...(agentApi === undefined ? {} : { agentApi }) } };
     }, session, undefined, undefined, files.length > 0 ? { files } : undefined);
+  }
+
+  /**
+   * Direct human chat run targeting a `kind: "a2a"` Agent (`POST /api/agent/v1/runs`). Requires no local model or
+   * local executor, always enforces `management: false`, persists durable history + `RunEventLog`, and keeps
+   * `remoteContextId` across turns within the same `conversation`.
+   */
+  async createA2aDirectTask(
+    userId: string,
+    input: {
+      agent: PersonalRequestAgent;
+      input: string;
+      idempotencyKey: string;
+      target: A2aDirectTarget;
+      uploads?: Array<{ filename: string; mime: string; bytes: Uint8Array }>;
+      files?: readonly RuntimeFileAttachment[];
+      conversation?: string;
+    },
+  ): Promise<PersonalTaskView> {
+    if (this.#a2aDirect === null || this.#a2aDirectRunner === null || !featureEnabled("a2a")) fail("UNAVAILABLE");
+    if (this.#rehearsal) fail("INVALID_INPUT");
+    if (!this.#isUserEnabled(userId)) fail("NOT_FOUND");
+    const files = input.files ?? [];
+    const conversation = input.conversation;
+    if (conversation !== undefined && !API_CONVERSATION_ID.test(conversation)) fail("INVALID_INPUT");
+    const messageId = mcpTaskMessageId(input.idempotencyKey, files);
+    const source: PersonalRequestSource = {
+      provider: "mcp",
+      connectionScope: `mcp:${userId}`,
+      conversationId: conversation !== undefined ? apiConversationSourceId(conversation) : `mcp:${userId}`,
+      messageId,
+    };
+    if (conversation !== undefined) this.#checkConversationTurn(userId, input.agent, conversation, messageId);
+    const admitted = guarded(() => this.#store.admitRequest(userId, {
+      source,
+      agent: input.agent,
+      input: input.input,
+      policy: { revision: 0, catalogRevision: PERSONAL_ACTION_CATALOG_REVISION, actionIds: [] },
+      idempotencyKey: input.idempotencyKey,
+    }, Date.now(), { allowEmptyPolicy: true }));
+    const existing = this.#a2aDirect.get(admitted.requestId);
+    if (existing === null) {
+      const existingContext = conversation === undefined
+        ? null
+        : this.#a2aDirect.getConversationContext(userId, input.agent.ownerAccountId, input.agent.agentId, conversation);
+      this.#a2aDirect.create({
+        requestId: admitted.requestId,
+        userId,
+        ownerAccountId: input.agent.ownerAccountId,
+        agentId: input.agent.agentId,
+        conversationId: conversation ?? null,
+        cardUrl: input.target.cardUrl,
+        auth: input.target.auth,
+        ...(input.target.certPin ? { certPin: input.target.certPin } : {}),
+        ...(input.target.allowPrivate ? { allowPrivate: true } : {}),
+        remoteContextId: existingContext,
+        now: Date.now(),
+      });
+      const attachments: A2aAttachment[] = (input.uploads ?? []).map(u => ({ kind: "file", name: u.filename, mediaType: u.mime, bytes: u.bytes }));
+      this.#a2aDirectRunner.start({
+        requestId: admitted.requestId,
+        userId,
+        agent: { ownerAccountId: input.agent.ownerAccountId, agentId: input.agent.agentId },
+        ...(conversation === undefined ? {} : { conversation }),
+        target: input.target,
+        message: input.input,
+        ...(attachments.length === 0 ? {} : { attachments }),
+      });
+    }
+    return guarded(() => this.#view(userId, admitted.requestId));
   }
 
   /** A conversation belongs to one Agent and runs one turn at a time. The idempotent replay of a run (same message id) is never "another" run. */
@@ -2548,9 +2651,14 @@ export class PersonalToolsService implements PersonalHttpService {
   /** Download links of artifacts served to A2A peers (same control database). */
   a2aArtifactLinks(): ReturnType<PersonalControlStore["a2aArtifactLinks"]> { return this.#store.a2aArtifactLinks(); }
 
+  #retainsA2aDirectRun(taskId: string): boolean {
+    const row = this.#a2aDirect?.get(taskId);
+    return row !== undefined && row !== null && (row.state === "queued" || row.state === "running" || row.state === "waiting_for_input" || row.state === "waiting_for_approval");
+  }
+
   /** Installs the "keep this task's run events" hook (a consumer that projects the log, built after the service). */
   setRunEventRetain(retain: ((taskId: string) => boolean) | null): void {
-    this.#runEventLog.setRetain(taskId => this.#store.digitalTwins().retainsRun(taskId) || retain?.(taskId) === true);
+    this.#runEventLog.setRetain(taskId => this.#store.digitalTwins().retainsRun(taskId) || this.#retainsA2aDirectRun(taskId) || retain?.(taskId) === true);
   }
 
   /** Live personal tasks that are parked waiting for a work account (operator health). In-memory by nature: a hold is not durable. */
@@ -5470,6 +5578,13 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   #status(userId: string, request: PersonalTaskRequest, approvals: PersonalTaskView["approvals"]): PersonalTaskView["status"] {
+    const directRow = this.#a2aDirect?.get(request.requestId) ?? null;
+    if (directRow !== null) {
+      const persisted = this.#runEventLog.finalStatus(request.requestId);
+      if (persisted !== null) return request.revokedAt !== null && persisted !== "completed" ? "cancelled" : persisted;
+      if (request.revokedAt !== null) return "cancelled";
+      return directRow.state;
+    }
     if (this.#execution === null) return "unavailable";
     const tracked = this.#tracked.get(request.requestId);
     const revoked = request.revokedAt !== null;
@@ -5569,7 +5684,9 @@ export class PersonalToolsService implements PersonalHttpService {
     const request: PersonalTaskRequest = { ...stored, source: publicSource, ...(team === undefined ? {} : { team }) };
     // Status first: it may retire an interrupted run and drop its open approvals.
     const status = this.#status(userId, request, this.#store.listApprovals(userId, taskId, 100));
-    const question = status === "waiting_for_input" ? this.#tracked.get(taskId)?.question ?? this.#parkOf(taskId)?.question ?? null : null;
+    const question = status === "waiting_for_input"
+      ? this.#tracked.get(taskId)?.question ?? this.#parkOf(taskId)?.question ?? this.#a2aDirect?.get(taskId)?.question ?? null
+      : null;
     let result = status === "completed" ? (this.#tracked.get(taskId)?.result ?? this.#finals.get(taskId)?.result ?? null) : null;
     if (result === null && (status === "completed" || (status === "cancelled" && this.#terminalReason(taskId) === "reply_interrupted"))) {
       const full = this.#runEventLog.finalBody(taskId);
@@ -5989,6 +6106,15 @@ export class PersonalToolsService implements PersonalHttpService {
    * same path as a task parked in this process (C1b).
    */
   async replyTask(userId: string, taskId: string, expectedRevision: number, message: string): Promise<PersonalTaskView> {
+    const directRow = this.#a2aDirect?.get(taskId) ?? null;
+    if (directRow !== null && this.#a2aDirectRunner !== null) {
+      const answer = message.trim();
+      if (answer === "" || Array.from(answer).length > 4_000) fail("INVALID_INPUT");
+      if (directRow.userId !== userId || directRow.state !== "waiting_for_input" || directRow.remoteTaskId === null) fail("CONFLICT");
+      guarded(() => this.#store.advanceRequestRevision(userId, taskId, expectedRevision));
+      await this.#a2aDirectRunner.reply(taskId, userId, answer);
+      return guarded(() => this.#view(userId, taskId));
+    }
     const state: { ended: Promise<void> | null } = { ended: null };
     const view = guarded(() => {
       const request = this.#store.readRequest(userId, taskId);
@@ -7031,6 +7157,10 @@ export class PersonalToolsService implements PersonalHttpService {
 
   async cancelTask(userId: string, taskId: string): Promise<void> {
     this.#store.revokeRequest(userId, taskId);
+    if (this.#a2aDirect?.get(taskId) != null && this.#a2aDirectRunner !== null) {
+      await this.#a2aDirectRunner.cancel(taskId, userId);
+      return;
+    }
     await this.#cancelAfterRevoke(userId, taskId);
   }
   async #cancelAfterRevoke(userId: string, taskId: string): Promise<void> {

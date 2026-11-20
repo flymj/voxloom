@@ -23,6 +23,8 @@ import {
   AGENT_API_ACTIVITY, AGENT_API_BUNDLE, AGENT_API_CAPABILITIES, AGENT_API_CHANGES, AGENT_API_ERRORS, AGENT_API_LIMITS, AGENT_API_MODELS, AGENT_API_PATH, AGENT_API_SSE, AGENT_API_VERSION, AgentApiError, type AgentApiErrorCode,
 } from "./contract.ts";
 import type { HostEnvironmentInfo } from "../../personal/host-tools-probe.ts";
+import type { A2aInviteMetadata } from "../../accounts/store.ts";
+import { A2aPreviewError, type A2aPreviewResult } from "../../accounts/personal-tools/a2a-client.ts";
 
 export interface AgentApiProviderSummary {
   providerId: string;
@@ -72,7 +74,14 @@ export interface AgentApiOptions {
     list(): { revision: number; defaultModel: { providerId: string; model: string } | null; providers: AgentApiProviderSummary[] };
     discover(providerId: string): Promise<AgentApiProviderDiscoverResult | null>;
   };
-  a2aInvite?(principal: McpPrincipal, agentId: string, revision: number, authorized: () => boolean): Promise<{ address: string; key: string; expiresAt: number }>;
+  a2aInvite?(principal: McpPrincipal, agentId: string, revision: number, authorized: () => boolean): Promise<{ address: string; key: string; expiresAt: number; tokenId?: string; certPin?: string }>;
+  /** Preview an external A2A Agent Card URL and optionally verify an access key without creating any remote task. */
+  a2aPreview?(input: { cardUrl: string; token?: string; certPin?: string; allowPrivate?: boolean }): Promise<A2aPreviewResult>;
+  /** List and revoke A2A sharing invites owned by the caller. */
+  a2aInvites?: {
+    list(principal: McpPrincipal): A2aInviteMetadata[];
+    revoke(principal: McpPrincipal, tokenId: string): boolean;
+  };
   /** Reported on unauthenticated `GET /meta` in personal `voxloom up` mode (`host` vs `isolated` + detected host CLIs). */
   hostEnvironment?: HostEnvironmentInfo | (() => HostEnvironmentInfo);
 }
@@ -355,6 +364,59 @@ export class AgentApiHttp {
         return json({ schedules });
       }
       if (head === "agents" && rest.length === 4 && approvalId === "bundle") { allow("GET"); return await this.exportBundle(principal, id, action, url); }
+      if (head === "a2a" && rest.length === 2 && id === "preview") {
+        allow("POST");
+        queryOf(url, []);
+        if (principal.preset !== "management") throw new AgentApiError("scope_required", "This operation requires a management-preset credential.");
+        if (this.options.a2aPreview === undefined) throw new AgentApiError("unavailable", "A2A preview is unavailable.");
+        const body = await this.body(request, ["cardUrl", "token", "certPin", "allowPrivate"]);
+        const cardUrl = requireString(body.cardUrl, "cardUrl", 1, 2048);
+        if (body.token !== undefined && (typeof body.token !== "string" || body.token === "" || body.token.length > 512)) {
+          throw new AgentApiError("invalid_request", "token must be a non-empty string.");
+        }
+        if (body.certPin !== undefined && typeof body.certPin !== "string") {
+          throw new AgentApiError("invalid_request", "certPin must be a 64-character SHA-256 hex string.");
+        }
+        if (body.allowPrivate !== undefined && typeof body.allowPrivate !== "boolean") {
+          throw new AgentApiError("invalid_request", "allowPrivate must be a boolean.");
+        }
+        try {
+          return json(await this.options.a2aPreview({
+            cardUrl,
+            ...(typeof body.token === "string" ? { token: body.token } : {}),
+            ...(typeof body.certPin === "string" && body.certPin !== "" ? { certPin: body.certPin } : {}),
+            allowPrivate: body.allowPrivate === true,
+          }));
+        } catch (error) {
+          if (error instanceof A2aPreviewError) {
+            if (error.code === "unreachable" || error.code === "card_invalid") {
+              throw new AgentApiError("unavailable", error.message, error.code);
+            }
+            throw new AgentApiError("invalid_request", error.message, error.code);
+          }
+          throw error;
+        }
+      }
+      if (head === "a2a-invites") {
+        if (principal.preset !== "management") throw new AgentApiError("scope_required", "This operation requires a management-preset credential.");
+        if (this.options.a2aInvites === undefined) throw new AgentApiError("unavailable", "A2A invites are unavailable.");
+        if (rest.length === 1) {
+          allow("GET");
+          queryOf(url, []);
+          return json({ invites: this.options.a2aInvites.list(principal) });
+        }
+        if (rest.length === 2) {
+          allow("DELETE");
+          queryOf(url, []);
+          if (id === undefined || id === "" || id.length > 128 || id.includes("\u0000")) {
+            throw new AgentApiError("not_found", "A2A invite not found.");
+          }
+          if (!this.options.a2aInvites.revoke(principal, id)) {
+            throw new AgentApiError("not_found", "A2A invite not found.");
+          }
+          return json({ tokenId: id, revoked: true });
+        }
+      }
       if (head === "bundles" && rest.length === 2 && (id === "preview" || id === "import")) { allow("POST"); return await this.uploadBundle(request, principal, id, url); }
       if (head === "conversations" && rest.length === 1) { allow("GET"); return await this.conversations(principal, url); }
       if (head === "conversations" && rest.length === 3 && action === "runs") {

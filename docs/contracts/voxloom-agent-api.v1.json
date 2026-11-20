@@ -100,6 +100,7 @@
     "serviceProfile"
   ],
   "agentRowOptionalKeys": [
+    "a2aSummary",
     "entry",
     "mcpServers",
     "modelId",
@@ -140,6 +141,8 @@
     "schema": "voxloom.agent-bundle.v1"
   },
   "capabilities": {
+    "a2aImport": true,
+    "a2aInvites": true,
     "activity": true,
     "approvals": true,
     "bundles": true,
@@ -455,6 +458,21 @@
   },
   "revision": 4,
   "routes": [
+    {
+      "method": "GET",
+      "path": "/a2a-invites",
+      "auth": true
+    },
+    {
+      "method": "DELETE",
+      "path": "/a2a-invites/:tokenId",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/a2a/preview",
+      "auth": true
+    },
     {
       "method": "GET",
       "path": "/agents",

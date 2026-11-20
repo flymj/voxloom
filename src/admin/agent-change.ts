@@ -24,7 +24,7 @@ export const ASSISTANT_FIELDS = [
 export type AssistantField = (typeof ASSISTANT_FIELDS)[number];
 
 export const FORBIDDEN_AGENT_FIELDS = [
-  "kind", "qcaAgentId", "qcaEnvironmentId", "a2aCardUrl", "a2aAuth", "a2aSkills", "enabled",
+  "kind", "qcaAgentId", "qcaEnvironmentId", "a2aCardUrl", "a2aAuth", "a2aSkills", "a2aCertPin", "a2aAllowPrivate", "enabled",
 ] as const;
 
 export type AgentLike = Pick<AgentDefinition, AssistantField | (typeof FORBIDDEN_AGENT_FIELDS)[number]>;

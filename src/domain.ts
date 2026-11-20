@@ -238,10 +238,12 @@ export const agentCreateObjectSchema = z
     kind: agentKindSchema.default("local"),
     qcaAgentId: z.string().trim().max(200).default(""),
     qcaEnvironmentId: z.string().trim().max(200).default(""),
-    // External A2A Agent: Agent Card URL, auth mode, and informational remote skill ids.
+    // External A2A Agent: Agent Card URL, auth mode, optional TLS pin, private LAN opt-in, and informational remote skill ids.
     a2aCardUrl: z.string().trim().max(2048).default(""),
     a2aAuth: z.enum(["none", "bearer"]).default("none"),
     a2aSkills: z.array(z.string().trim().min(1).max(200)).max(64).default([]),
+    a2aCertPin: z.string().trim().toLowerCase().refine(v => v === "" || /^[0-9a-f]{64}$/u.test(v), "a2aCertPin must be a 64-character lowercase SHA-256 hex digest").default(""),
+    a2aAllowPrivate: z.boolean().default(false),
     // Inbound A2A: publish a local Agent behind the A2A server (per-Agent Agent Card).
     a2aPublished: z.boolean().default(false),
     skills: agentSkillsSchema,
@@ -255,10 +257,59 @@ export const agentCreateObjectSchema = z
   })
   .strict();
 
-export function isA2aCardUrl(raw: string): boolean {
+export const A2A_CERT_PIN_REGEX = /^[0-9a-f]{64}$/u;
+
+function ipv4Octets(literal: string): number[] | null {
+  const parts = literal.split(".");
+  if (parts.length !== 4) return null;
+  const nums = parts.map(part => /^\d{1,3}$/.test(part) ? Number(part) : NaN);
+  return nums.some(n => !Number.isInteger(n) || n < 0 || n > 255) ? null : nums;
+}
+
+function classifyLiteralIp(host: string): "public" | "loopback" | "private_lan" | "disallowed_special" {
+  const bare = host.replace(/^\[|\]$/g, "").toLowerCase();
+  const zone = bare.indexOf("%");
+  const normalized = zone === -1 ? bare : bare.slice(0, zone);
+  const v4 = ipv4Octets(normalized);
+  if (v4 !== null) {
+    const [a, b, c] = v4 as [number, number, number, number];
+    if (a === 127) return "loopback";
+    if (a === 0 || (a === 169 && b === 254) || a >= 224
+      || (a === 192 && b === 0 && (c === 0 || c === 2))
+      || (a === 198 && b === 51 && c === 100) || (a === 203 && b === 0 && c === 113)) {
+      return "disallowed_special";
+    }
+    if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)
+      || (a === 100 && b >= 64 && b <= 127) || (a === 198 && (b === 18 || b === 19))) {
+      return "private_lan";
+    }
+    return "public";
+  }
+  if (!normalized.includes(":")) return "public";
+  if (normalized === "::1") return "loopback";
+  if (normalized.startsWith("::ffff:")) {
+    const tail = normalized.slice(7);
+    if (ipv4Octets(tail) !== null) return classifyLiteralIp(tail);
+    return "disallowed_special";
+  }
+  if (normalized === "::") return "disallowed_special";
+  const head = Number.parseInt(normalized.split(":")[0] || "0", 16);
+  if (Number.isNaN(head)) return "disallowed_special";
+  if ((head & 0xffc0) === 0xfe80 || (head & 0xffc0) === 0xfec0 || (head & 0xff00) === 0xff00) return "disallowed_special";
+  if (head === 0x2001 && (normalized.split(":")[1] || "") === "db8") return "disallowed_special";
+  if ((head & 0xfe00) === 0xfc00) return "private_lan";
+  return "public";
+}
+
+export function isA2aCardUrl(raw: string, options: { allowPrivate?: boolean } = {}): boolean {
   try {
     const url = new URL(raw);
-    return url.protocol === "https:" || url.protocol === "http:";
+    if (url.protocol !== "https:" && url.protocol !== "http:") return false;
+    if (url.username !== "" || url.password !== "") return false;
+    const ipKind = classifyLiteralIp(url.hostname);
+    if (ipKind === "disallowed_special") return false;
+    if (ipKind === "private_lan" && options.allowPrivate !== true) return false;
+    return true;
   } catch {
     return false;
   }
@@ -274,6 +325,8 @@ function validateAgentKindIdentity(
     a2aCardUrl: string;
     a2aAuth: "none" | "bearer";
     a2aSkills: string[];
+    a2aCertPin: string;
+    a2aAllowPrivate: boolean;
     a2aPublished: boolean;
     skills: AgentSkillRef[];
     thinkingEffort: z.infer<typeof thinkingEffortSchema> | null;
@@ -297,15 +350,23 @@ function validateAgentKindIdentity(
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: [path], message });
     if (value.modelId !== "a2a:remote") issue("modelId", "an a2a Agent must use modelId a2a:remote");
     if (value.thinkingEffort !== null) issue("thinkingEffort", "an a2a Agent must not set thinking effort");
-    if (!isA2aCardUrl(value.a2aCardUrl)) {
-      issue("a2aCardUrl", "an a2a Agent requires an https Agent Card URL (http only for localhost/127.0.0.1)");
+    if (!isA2aCardUrl(value.a2aCardUrl, { allowPrivate: value.a2aAllowPrivate })) {
+      issue("a2aCardUrl", "an a2a Agent requires an https or permitted http Agent Card URL");
+    } else if (value.a2aCertPin !== "") {
+      try {
+        if (new URL(value.a2aCardUrl).protocol !== "https:") {
+          issue("a2aCertPin", "a2aCertPin requires an https Agent Card URL");
+        }
+      } catch {
+        issue("a2aCertPin", "a2aCertPin requires a valid https Agent Card URL");
+      }
     }
     if (value.qcaAgentId !== "") issue("qcaAgentId", "an a2a Agent must not carry a qcaAgentId");
     if (value.qcaEnvironmentId !== "") issue("qcaEnvironmentId", "an a2a Agent must not carry a qcaEnvironmentId");
     if (value.skills.length > 0) issue("skills", "an a2a Agent does not support local Skills");
     return;
   }
-  if (value.a2aCardUrl !== "" || value.a2aSkills.length > 0 || value.a2aAuth !== "none") {
+  if (value.a2aCardUrl !== "" || value.a2aSkills.length > 0 || value.a2aAuth !== "none" || value.a2aCertPin !== "" || value.a2aAllowPrivate) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
       path: ["a2aCardUrl"],

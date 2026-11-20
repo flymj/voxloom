@@ -14,11 +14,19 @@ import { AGENT_CALL_LIMITS, isTerminalCallState, type AgentCallState } from "./a
 import { AGENT_ARTIFACT_LIMITS, type AgentArtifactKind } from "./agent-artifact-protocol.ts";
 import type { ArtifactPublishInput, ArtifactRecord } from "./artifact-store.ts";
 import type { PersonalCollaborationStore } from "./collaboration-store.ts";
-import { checkOutboundUrl, isLoopback, isPrivateAddress, type NetPolicyDecision } from "./net-policy.ts";
+import { isDisallowedSpecialAddress, isLoopback, isPrivateAddress, resolveAndCheckOutboundUrl, type NetPolicyDecision } from "./net-policy.ts";
+import { A2aTlsError, createPinnedTlsFetch, normalizeCertPin } from "./a2a-tls.ts";
 import { commonAgentAwareness } from "../../runtime/agent-awareness.ts";
 import { personalTaskCreateSchema } from "./http-contract.ts";
 
-export interface A2aTarget { ownerAccountId: string; agentId: string; cardUrl: string; auth: "none" | "bearer" }
+export interface A2aTarget {
+  ownerAccountId: string;
+  agentId: string;
+  cardUrl: string;
+  auth: "none" | "bearer";
+  certPin?: string;
+  allowPrivate?: boolean;
+}
 /**
  * A readable local revision forwarded to a remote peer as an extra message part: text and json inline, a file either as
  * a download link on our public origin (`url`) or, without one, as inline bytes (`file`, bounded by the caller).
@@ -31,6 +39,8 @@ export interface A2aAdapterOptions {
   /** Where content a remote peer returned is saved; without it nothing is imported and every artifact stays a reference. */
   artifacts?: { publish(input: ArtifactPublishInput): ArtifactRecord } | null;
   token: (ownerAccountId: string, agentId: string) => string | null;
+  /** Look up stored TLS pin / private-LAN policy on restart reconciliation when rebuilding from agent_calls rows. */
+  targetPolicy?: (ownerAccountId: string, agentId: string) => { certPin?: string; allowPrivate?: boolean } | null;
   /** Wakes the coordinator's waiters after every state change. */
   onChange?: (callId: string) => void;
   now?: () => number;
@@ -39,6 +49,30 @@ export interface A2aAdapterOptions {
   netResolve?: (hostname: string) => Promise<string[]>;
   /** Polling cadence when no stream is available; tests shorten it. */
   pollMs?: number;
+}
+
+export interface A2aPreviewResult {
+  name: string;
+  description: string;
+  host: string;
+  cardUrl: string;
+  skills: Array<{ id: string; name: string; description: string }>;
+  streaming: boolean;
+  auth: "none" | "bearer";
+  keyVerified: boolean;
+  isPrivateAddress: boolean;
+  pinned: boolean;
+}
+
+export class A2aPreviewError extends Error {
+  constructor(
+    readonly code: "invalid_request" | "private_address_denied" | "pin_mismatch" | "cert_expired" | "redirect_refused" | "unreachable" | "card_invalid",
+    message: string,
+    readonly isPrivateAddress = false,
+  ) {
+    super(message);
+    this.name = "A2aPreviewError";
+  }
 }
 
 export const A2A_CARD_URL_MAX = 2_048;
@@ -54,18 +88,24 @@ const MEDIA_TYPE = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/iu;
 const POLICY_TTL_MS = 60_000;
 
 /**
- * Synchronous pre-check: http and https alike, no credentials, and no private literal address. Names are resolved and
- * judged by the address policy at fetch time (`#policy`).
+ * Synchronous pre-check: http and https alike, no credentials, never link-local/metadata/multicast, and no private literal
+ * address unless `options.allowPrivate === true`. Names are resolved and judged by the address policy at fetch time (`#policy`).
  */
-export function validateCardUrl(raw: string): URL | null {
+export function validateCardUrl(raw: string, options: { allowPrivate?: boolean } = {}): URL | null {
   if (typeof raw !== "string" || raw === "" || raw.length > A2A_CARD_URL_MAX) return null;
   let url: URL;
   try { url = new URL(raw); } catch { return null; }
   if (url.username !== "" || url.password !== "") return null;
   if (url.protocol !== "https:" && url.protocol !== "http:") return null;
   const literal = url.hostname.replace(/^\[|\]$/g, "");
-  return isIP(literal) !== 0 && isPrivateAddress(literal) && !isLoopback(literal) ? null : url;
+  if (isIP(literal) !== 0) {
+    if (isDisallowedSpecialAddress(literal)) return null;
+    if (isPrivateAddress(literal) && !isLoopback(literal) && options.allowPrivate !== true) return null;
+  }
+  return url;
 }
+
+type PolicyResolution = { decision: NetPolicyDecision; addresses: string[]; hasPrivateAddress: boolean };
 
 type Failure = "unreachable" | "card_invalid";
 type Reason = "remote_unreachable" | "remote_card_invalid" | "remote_auth_missing";
@@ -101,12 +141,14 @@ const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(r
 export class A2aCallAdapter {
   readonly #store: PersonalCollaborationStore;
   readonly #token: A2aAdapterOptions["token"];
+  readonly #targetPolicy: A2aAdapterOptions["targetPolicy"];
   readonly #onChange: (callId: string) => void;
   readonly #now: () => number;
   readonly #fetch: typeof fetch;
+  readonly #hasCustomFetch: boolean;
   readonly #pollMs: number;
   readonly #netResolve: A2aAdapterOptions["netResolve"];
-  readonly #policyCache = new Map<string, { decision: NetPolicyDecision; expires: number }>();
+  readonly #policyCache = new Map<string, PolicyResolution & { expires: number }>();
   /** Per client: set when the address policy refused a request, so a send that never left is reported as unreachable, not unknown. */
   readonly #refusals = new WeakMap<Client, { refused: boolean }>();
   readonly #artifacts: NonNullable<A2aAdapterOptions["artifacts"]> | null;
@@ -116,22 +158,25 @@ export class A2aCallAdapter {
   readonly #life = new AbortController();
 
   constructor(options: A2aAdapterOptions) {
-    this.#store = options.store; this.#token = options.token; this.#onChange = options.onChange ?? (() => undefined);
+    this.#store = options.store; this.#token = options.token; this.#targetPolicy = options.targetPolicy;
+    this.#onChange = options.onChange ?? (() => undefined);
     this.#now = options.now ?? Date.now;
+    this.#hasCustomFetch = options.fetch !== undefined;
     this.#fetch = options.fetch ?? fetch; this.#pollMs = options.pollMs ?? 2_000; this.#netResolve = options.netResolve;
     this.#artifacts = options.artifacts ?? null;
   }
 
-  validateCardUrl(url: string): boolean { return validateCardUrl(url) !== null; }
+  validateCardUrl(url: string, options?: { allowPrivate?: boolean }): boolean { return validateCardUrl(url, options) !== null; }
 
-  async #policy(url: URL): Promise<NetPolicyDecision> {
-    const key = `${url.protocol}//${url.host}`, now = this.#now();
+  async #policy(url: URL, allowPrivate = false): Promise<PolicyResolution> {
+    const key = `${allowPrivate ? "priv" : "pub"}:${url.protocol}//${url.host}`, now = this.#now();
     const hit = this.#policyCache.get(key);
-    if (hit !== undefined && hit.expires > now) return hit.decision;
-    const decision = await checkOutboundUrl(url, { ...(this.#netResolve === undefined ? {} : { resolve: this.#netResolve }) });
+    if (hit !== undefined && hit.expires > now) return hit;
+    const resolved = await resolveAndCheckOutboundUrl(url, { allowPrivate, ...(this.#netResolve === undefined ? {} : { resolve: this.#netResolve }) });
     for (const [k, v] of this.#policyCache) if (v.expires <= now) this.#policyCache.delete(k);
-    this.#policyCache.set(key, { decision, expires: now + POLICY_TTL_MS });
-    return decision;
+    const entry = { ...resolved, expires: now + POLICY_TTL_MS };
+    this.#policyCache.set(key, entry);
+    return entry;
   }
 
   close(): void {
@@ -205,7 +250,10 @@ export class A2aCallAdapter {
     const record = this.#store.getById(callId);
     if (record === null || record.childKind !== "a2a" || isTerminalCallState(record.state) || record.remoteTaskId === null || record.remoteContextId === null
       || record.remoteCardUrl === null || record.remoteAuth === null) throw new Error("a2a_no_task");
-    const target: A2aTarget = { ownerAccountId: record.targetOwnerAccountId, agentId: record.targetAgentId, cardUrl: record.remoteCardUrl, auth: record.remoteAuth };
+    const target: A2aTarget = {
+      ownerAccountId: record.targetOwnerAccountId, agentId: record.targetAgentId, cardUrl: record.remoteCardUrl, auth: record.remoteAuth,
+      ...(this.#targetPolicy?.(record.targetOwnerAccountId, record.targetAgentId) ?? {}),
+    };
     if (target.auth === "bearer" && !this.#token(target.ownerAccountId, target.agentId)) throw new SetupError("remote_auth_missing");
     const client = await this.#client(target).catch((error: unknown) => { throw new SetupError(error instanceof SetupError ? error.reason : "remote_card_invalid"); });
     const raced = this.#entries.get(callId);
@@ -487,7 +535,7 @@ export class A2aCallAdapter {
       } else if (content.$case === "url") {
         const shown = referenceUrl(content.value);
         // Provenance may name a loopback origin too; the caller-facing reference never does.
-        const origin = validateCardUrl(content.value);
+        const origin = validateCardUrl(content.value, { allowPrivate: entry.target.allowPrivate === true });
         const recorded = origin === null ? undefined : (origin.hash = "", origin.href);
         const fetched = await this.#fetchUrl(entry, content.value);
         if (fetched.kind === "ok") save("file", name, mediaType ?? validMedia(fetched.mediaType) ?? "application/octet-stream", { bytes: fetched.bytes, sha256: sha256Hex(fetched.bytes) }, recorded, at, fetched.bytes.byteLength);
@@ -502,11 +550,16 @@ export class A2aCallAdapter {
    * the card's own origin only, no redirects, bounded by size and time. The bearer goes along only because the origin is the target's.
    */
   async #fetchUrl(entry: Entry, raw: string): Promise<{ kind: "ok"; bytes: Uint8Array; mediaType: string } | { kind: "too_large"; size: number } | { kind: "refused" | "failed" }> {
-    const url = validateCardUrl(raw);
-    const card = validateCardUrl(entry.target.cardUrl);
+    const allowPrivate = entry.target.allowPrivate === true;
+    const url = validateCardUrl(raw, { allowPrivate });
+    const card = validateCardUrl(entry.target.cardUrl, { allowPrivate });
     if (url === null || card === null || url.origin !== card.origin) return { kind: "refused" };
     // Same address policy as the RPC path: a card on a public name that later resolves privately must not be reachable via an import.
-    if (await this.#policy(url) !== "ok") return { kind: "refused" };
+    const resolved = await this.#policy(url, allowPrivate);
+    if (resolved.decision !== "ok") return { kind: "refused" };
+    const rawPin = entry.target.certPin ?? "";
+    const pin = rawPin === "" ? null : normalizeCertPin(rawPin);
+    if (pin !== null && url.protocol !== "https:") return { kind: "refused" };
     try {
       const headers = new Headers();
       if (entry.target.auth === "bearer") {
@@ -514,7 +567,11 @@ export class A2aCallAdapter {
         if (!token) return { kind: "refused" };
         headers.set("Authorization", `Bearer ${token}`);
       }
-      const response = await this.#fetch(url.href, { headers, redirect: "error", signal: AbortSignal.any([entry.abort.signal, AbortSignal.timeout(A2A_IMPORT_TIMEOUT_MS)]) });
+      const doFetch = pin !== null
+        ? createPinnedTlsFetch({ certPin: pin, ...(resolved.addresses[0] === undefined ? {} : { resolvedAddress: resolved.addresses[0] }), expectedOrigin: card.origin, now: this.#now })
+        : this.#fetch;
+      const response = await doFetch(url.href, { headers, redirect: "error", signal: AbortSignal.any([entry.abort.signal, AbortSignal.timeout(A2A_IMPORT_TIMEOUT_MS)]) });
+      if (response.status >= 300 && response.status < 400) { await response.body?.cancel().catch(() => undefined); return { kind: "refused" }; }
       if (!response.ok) return { kind: "failed" };
       const declared = Number(response.headers.get("content-length"));
       if (Number.isFinite(declared) && declared > AGENT_ARTIFACT_LIMITS.fileMaxBytes) { await response.body?.cancel().catch(() => undefined); return { kind: "too_large", size: declared }; }
@@ -603,57 +660,262 @@ export class A2aCallAdapter {
   }
 
   async #client(target: A2aTarget): Promise<Client> {
-    const key = `${target.ownerAccountId}/${target.agentId}|${target.cardUrl}`;
+    const pin = target.certPin ?? "";
+    const allowPrivate = target.allowPrivate === true;
+    const key = `${target.ownerAccountId}/${target.agentId}|${target.cardUrl}|${pin}|${allowPrivate ? "1" : "0"}`;
     const cached = this.#clients.get(key);
     if (cached !== undefined && cached.expires > this.#now()) return cached.client;
-    const card = validateCardUrl(target.cardUrl);
-    if (card === null) throw new SetupError("remote_card_invalid");
-    const outcome: { failure: Failure | null } = { failure: null };
     const refusal = { refused: false };
-    const fetchImpl = this.#guardedFetch(card, target, outcome, refusal);
-    const factory = new ClientFactory(ClientFactoryOptions.createFrom(ClientFactoryOptions.default, {
-      transports: [new JsonRpcTransportFactory({ fetchImpl }), new RestTransportFactory({ fetchImpl })],
-      cardResolver: new DefaultAgentCardResolver({ fetchImpl }),
-    }));
-    let client: Client;
-    try { client = await factory.createFromUrl(card.href, ""); }
-    catch { throw new SetupError(outcome.failure === "unreachable" ? "remote_unreachable" : "remote_card_invalid"); }
+    const { client } = await resolveGuardedA2aClient({
+      cardUrl: target.cardUrl,
+      auth: target.auth,
+      token: () => this.#token(target.ownerAccountId, target.agentId),
+      ...(pin === "" ? {} : { certPin: pin }),
+      allowPrivate,
+      policy: (url, priv) => this.#policy(url, priv),
+      fetch: this.#fetch,
+      now: this.#now,
+      onRefuse: () => { refusal.refused = true; },
+    });
     for (const [k, v] of this.#clients) if (v.expires <= this.#now()) this.#clients.delete(k);
     this.#refusals.set(client, refusal);
     this.#clients.set(key, { client, expires: this.#now() + CLIENT_TTL_MS });
     return client;
   }
+}
 
-  /**
-   * One fetch for the card and every RPC: applies the URL policy to each request (the card may point elsewhere), sends
-   * the bearer token only to the card's own origin, never follows redirects, and bounds the card by size and time.
-   */
-  #guardedFetch(card: URL, target: A2aTarget, outcome: { failure: Failure | null }, refusal: { refused: boolean }): typeof fetch {
-    return Object.assign(async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
-      const requestUrl = new URL(typeof input === "string" || input instanceof URL ? String(input) : input.url);
-      const isCard = requestUrl.href === card.href && (init?.method ?? "GET").toUpperCase() === "GET";
-      const refuse = (failure: Failure): never => { outcome.failure = failure; refusal.refused = true; throw new Error("a2a_url_refused"); };
-      if (validateCardUrl(requestUrl.href) === null) refuse(isCard ? "card_invalid" : "unreachable");
-      const decision = await this.#policy(requestUrl);
-      // A name that does not resolve is an unreachable peer; every other refusal means the address itself is not allowed.
-      if (decision !== "ok") refuse(decision === "resolve" || !isCard ? "unreachable" : "card_invalid");
-      const headers = new Headers(init?.headers ?? (typeof input === "object" && "headers" in input ? input.headers : undefined));
-      if (target.auth === "bearer" && requestUrl.origin === card.origin) {
-        const token = this.#token(target.ownerAccountId, target.agentId);
-        if (!token) throw new SetupError("remote_auth_missing");
-        headers.set("Authorization", `Bearer ${token}`);
+function wellKnownCardFallback(card: URL): URL | null {
+  if (card.pathname.toLowerCase().endsWith(".json")) return null;
+  const trimmed = card.pathname.replace(/\/+$/u, "");
+  return new URL(`${card.origin}${trimmed}/.well-known/agent-card.json${card.search}`);
+}
+
+export async function resolveGuardedA2aClient(options: {
+  cardUrl: string;
+  auth: "none" | "bearer";
+  token: () => string | null;
+  certPin?: string;
+  allowPrivate?: boolean;
+  policy?: (url: URL, allowPrivate: boolean) => Promise<PolicyResolution>;
+  netResolve?: (hostname: string) => Promise<string[]>;
+  fetch?: typeof fetch;
+  now?: () => number;
+  onRefuse?: () => void;
+  onStatus?: (kind: "card" | "rpc", status: number) => void;
+}): Promise<{ client: Client; cardUrl: string; isPrivateAddress: boolean }> {
+  const allowPrivate = options.allowPrivate === true;
+  const card = validateCardUrl(options.cardUrl, { allowPrivate });
+  if (card === null) throw new SetupError("remote_card_invalid");
+  const normalizedPin = options.certPin === undefined || options.certPin === "" ? null : normalizeCertPin(options.certPin);
+  if (options.certPin !== undefined && options.certPin !== "" && normalizedPin === null) throw new SetupError("remote_card_invalid");
+  if (normalizedPin !== null && card.protocol !== "https:") throw new SetupError("remote_card_invalid");
+
+  const now = options.now ?? Date.now;
+  const baseFetch = options.fetch ?? fetch;
+  const resolvePolicy = options.policy ?? ((url: URL, priv: boolean) =>
+    resolveAndCheckOutboundUrl(url, { allowPrivate: priv, ...(options.netResolve === undefined ? {} : { resolve: options.netResolve }) }));
+
+  let isPrivateAddress = false;
+  let activeCard = card;
+  let lastCardStatus: number | null = null;
+  let lastError: unknown = null;
+  const outcome: { failure: Failure | null } = { failure: null };
+
+  const fetchImpl = Object.assign(async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    const requestUrl = new URL(typeof input === "string" || input instanceof URL ? String(input) : input.url);
+    const isCard = requestUrl.href === activeCard.href && (init?.method ?? "GET").toUpperCase() === "GET";
+    const refuse = (failure: Failure): never => { outcome.failure = failure; options.onRefuse?.(); throw new Error("a2a_url_refused"); };
+    if (validateCardUrl(requestUrl.href, { allowPrivate }) === null) refuse(isCard ? "card_invalid" : "unreachable");
+    const resolved = await resolvePolicy(requestUrl, allowPrivate);
+    if (resolved.hasPrivateAddress) isPrivateAddress = true;
+    if (resolved.decision !== "ok") refuse(resolved.decision === "resolve" || !isCard ? "unreachable" : "card_invalid");
+    if (normalizedPin !== null && (requestUrl.protocol !== "https:" || requestUrl.origin !== activeCard.origin)) {
+      refuse(isCard ? "card_invalid" : "unreachable");
+    }
+    const headers = new Headers(init?.headers ?? (typeof input === "object" && "headers" in input ? input.headers : undefined));
+    if (options.auth === "bearer" && requestUrl.origin === activeCard.origin) {
+      const token = options.token();
+      if (!token) throw new SetupError("remote_auth_missing");
+      headers.set("Authorization", `Bearer ${token}`);
+    }
+    const signal = isCard ? (init?.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(A2A_CARD_TIMEOUT_MS)]) : AbortSignal.timeout(A2A_CARD_TIMEOUT_MS)) : init?.signal;
+    const doFetch = normalizedPin !== null
+      ? createPinnedTlsFetch({ certPin: normalizedPin, ...(resolved.addresses[0] === undefined ? {} : { resolvedAddress: resolved.addresses[0] }), expectedOrigin: activeCard.origin, now })
+      : baseFetch;
+    let response: Response;
+    try { response = await doFetch(requestUrl.href, { ...init, headers, redirect: "error", ...(signal ? { signal } : {}) }); }
+    catch (error) { lastError = error; if (isCard) outcome.failure = "unreachable"; throw error; }
+    if (response.status >= 300 && response.status < 400) {
+      await response.body?.cancel().catch(() => undefined);
+      const err = new A2aTlsError("redirect_refused", "A2A requests do not follow redirects.");
+      lastError = err;
+      refuse(isCard ? "card_invalid" : "unreachable");
+    }
+    options.onStatus?.(isCard ? "card" : "rpc", response.status);
+    if (!isCard) return response;
+    lastCardStatus = response.status;
+    if (!response.ok) { outcome.failure = "unreachable"; return response; }
+    const bytes = await readCapped(response, A2A_CARD_MAX_BYTES);
+    if (bytes === null) { outcome.failure = "card_invalid"; throw new Error("a2a_card_too_large"); }
+    return new Response(bytes, { status: response.status, headers: { "content-type": response.headers.get("content-type") ?? "application/json" } });
+  }, { preconnect: () => undefined }) as typeof fetch;
+
+  const factory = new ClientFactory(ClientFactoryOptions.createFrom(ClientFactoryOptions.default, {
+    transports: [new JsonRpcTransportFactory({ fetchImpl }), new RestTransportFactory({ fetchImpl })],
+    cardResolver: new DefaultAgentCardResolver({ fetchImpl }),
+  }));
+
+  try {
+    const client = await factory.createFromUrl(activeCard.href, "");
+    return { client, cardUrl: activeCard.href, isPrivateAddress };
+  } catch (err) {
+    if (lastError === null) lastError = err;
+    const fallback = (lastCardStatus === 404 || lastCardStatus === 405) ? wellKnownCardFallback(card) : null;
+    if (fallback !== null) {
+      activeCard = fallback;
+      outcome.failure = null;
+      try {
+        const client = await factory.createFromUrl(activeCard.href, "");
+        return { client, cardUrl: activeCard.href, isPrivateAddress };
+      } catch (err2) {
+        lastError = err2;
       }
-      const signal = isCard ? (init?.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(A2A_CARD_TIMEOUT_MS)]) : AbortSignal.timeout(A2A_CARD_TIMEOUT_MS)) : init?.signal;
-      let response: Response;
-      try { response = await this.#fetch(requestUrl.href, { ...init, headers, redirect: "error", ...(signal ? { signal } : {}) }); }
-      catch (error) { if (isCard) outcome.failure = "unreachable"; throw error; }
-      if (!isCard) return response;
-      if (!response.ok) { outcome.failure = "unreachable"; return response; }
-      const bytes = await readCapped(response, A2A_CARD_MAX_BYTES);
-      if (bytes === null) { outcome.failure = "card_invalid"; throw new Error("a2a_card_too_large"); }
-      return new Response(bytes, { status: response.status, headers: { "content-type": response.headers.get("content-type") ?? "application/json" } });
-    }, { preconnect: () => undefined }) as typeof fetch;
+    }
+    if (lastError instanceof A2aTlsError) throw lastError;
+    throw new SetupError(outcome.failure === "unreachable" ? "remote_unreachable" : "remote_card_invalid");
   }
+}
+
+function cardRequiresBearer(card: { securitySchemes?: Record<string, unknown>; securityRequirements?: Array<unknown> }): boolean {
+  const schemes = card.securitySchemes ?? {};
+  for (const entry of Object.values(schemes)) {
+    const scheme = (entry as { scheme?: { $case?: string; value?: { scheme?: string } }; type?: string; schemeName?: string } | null)?.scheme;
+    if (scheme?.$case === "httpAuthSecurityScheme" && String(scheme.value?.scheme ?? "").toLowerCase() === "bearer") return true;
+    const flat = entry as { type?: unknown; scheme?: unknown } | null;
+    if (flat?.type === "http" && String(flat.scheme ?? "").toLowerCase() === "bearer") return true;
+  }
+  return Array.isArray(card.securityRequirements) && card.securityRequirements.length > 0 && Object.keys(schemes).length > 0;
+}
+
+/**
+ * Fetches an external A2A Agent Card under full net-policy & optional TLS pin checks, and when a bearer token is
+ * given performs a side-effect-free GetTask probe to verify the key without starting any remote task or leaking secrets.
+ */
+export async function previewA2aTarget(input: {
+  cardUrl: string;
+  token?: string;
+  certPin?: string;
+  allowPrivate?: boolean;
+  netResolve?: (hostname: string) => Promise<string[]>;
+  fetch?: typeof fetch;
+  now?: () => number;
+}): Promise<A2aPreviewResult> {
+  const rawUrl = typeof input.cardUrl === "string" ? input.cardUrl.trim() : "";
+  if (rawUrl === "" || rawUrl.length > A2A_CARD_URL_MAX) {
+    throw new A2aPreviewError("invalid_request", "cardUrl must be a valid http or https URL.");
+  }
+  let parsedUrl: URL;
+  try { parsedUrl = new URL(rawUrl); } catch {
+    throw new A2aPreviewError("invalid_request", "cardUrl must be a valid http or https URL.");
+  }
+  if (parsedUrl.username !== "" || parsedUrl.password !== "") {
+    throw new A2aPreviewError("invalid_request", "cardUrl must not contain embedded credentials.");
+  }
+  if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
+    throw new A2aPreviewError("invalid_request", "cardUrl must use http or https.");
+  }
+  const allowPrivate = input.allowPrivate === true;
+  const rawPin = input.certPin === undefined ? "" : input.certPin.trim();
+  const normalizedPin = rawPin === "" ? null : normalizeCertPin(rawPin);
+  if (rawPin !== "" && normalizedPin === null) {
+    throw new A2aPreviewError("invalid_request", "certPin must be a 64-character SHA-256 hex fingerprint.");
+  }
+  if (normalizedPin !== null && parsedUrl.protocol !== "https:") {
+    throw new A2aPreviewError("invalid_request", "certPin requires an https cardUrl.");
+  }
+
+  const net = await resolveAndCheckOutboundUrl(parsedUrl, { allowPrivate, ...(input.netResolve === undefined ? {} : { resolve: input.netResolve }) });
+  if (net.decision === "private") {
+    throw new A2aPreviewError(
+      "private_address_denied",
+      "The A2A peer resolves to a private network address; explicit LAN confirmation (allowPrivate: true) is required.",
+      true,
+    );
+  }
+  if (net.decision === "resolve") throw new A2aPreviewError("unreachable", "The A2A host could not be resolved.");
+  if (net.decision !== "ok") throw new A2aPreviewError("invalid_request", "The A2A cardUrl is not allowed by outbound policy.");
+
+  const rawToken = typeof input.token === "string" ? input.token : undefined;
+  const hasToken = rawToken !== undefined && rawToken !== "";
+  let rpcStatus: number | null = null;
+  let cardStatus: number | null = null;
+  let resolvedClient: Awaited<ReturnType<typeof resolveGuardedA2aClient>>;
+  try {
+    resolvedClient = await resolveGuardedA2aClient({
+      cardUrl: parsedUrl.href,
+      auth: hasToken ? "bearer" : "none",
+      token: () => rawToken ?? null,
+      ...(normalizedPin === null ? {} : { certPin: normalizedPin }),
+      allowPrivate,
+      ...(input.netResolve === undefined ? {} : { netResolve: input.netResolve }),
+      ...(input.fetch === undefined ? {} : { fetch: input.fetch }),
+      ...(input.now === undefined ? {} : { now: input.now }),
+      onStatus: (kind, status) => {
+        if (kind === "card") cardStatus = status;
+        else rpcStatus = status;
+      },
+    });
+  } catch (error) {
+    if (error instanceof A2aTlsError) {
+      if (error.code === "pin_mismatch") throw new A2aPreviewError("pin_mismatch", error.message);
+      if (error.code === "cert_expired") throw new A2aPreviewError("cert_expired", error.message);
+      if (error.code === "redirect_refused") throw new A2aPreviewError("redirect_refused", error.message);
+      throw new A2aPreviewError("unreachable", error.message);
+    }
+    if (error instanceof SetupError) {
+      throw new A2aPreviewError(
+        error.reason === "remote_unreachable" ? "unreachable" : "card_invalid",
+        cardStatus !== null && cardStatus >= 400
+          ? `The remote A2A Agent Card returned HTTP ${cardStatus}.`
+          : "The remote A2A Agent Card could not be fetched or validated.",
+      );
+    }
+    throw new A2aPreviewError("unreachable", "The remote A2A peer could not be reached.");
+  }
+
+  const card = await resolvedClient.client.getAgentCard({ signal: AbortSignal.timeout(A2A_CARD_TIMEOUT_MS) });
+  const auth: "none" | "bearer" = cardRequiresBearer(card as never) || hasToken ? "bearer" : "none";
+  let keyVerified = auth === "none";
+  if (hasToken) {
+    try {
+      await resolvedClient.client.getTask({ tenant: "", id: "__voxloom_preview_probe__", historyLength: 0 }, { signal: AbortSignal.timeout(A2A_CARD_TIMEOUT_MS) });
+      keyVerified = rpcStatus !== 401 && rpcStatus !== 403;
+    } catch (error) {
+      if (error instanceof A2aTlsError) {
+        if (error.code === "pin_mismatch") throw new A2aPreviewError("pin_mismatch", error.message);
+        if (error.code === "cert_expired") throw new A2aPreviewError("cert_expired", error.message);
+        if (error.code === "redirect_refused") throw new A2aPreviewError("redirect_refused", error.message);
+      }
+      keyVerified = rpcStatus === 200 || rpcStatus === 404;
+    }
+  }
+
+  return {
+    name: typeof card.name === "string" ? card.name : "",
+    description: typeof card.description === "string" ? card.description : "",
+    host: parsedUrl.host,
+    cardUrl: resolvedClient.cardUrl,
+    skills: Array.isArray(card.skills) ? card.skills.map(skill => ({
+      id: typeof skill.id === "string" ? skill.id : "",
+      name: typeof skill.name === "string" ? skill.name : "",
+      description: typeof skill.description === "string" ? skill.description : "",
+    })) : [],
+    streaming: card.capabilities?.streaming === true,
+    auth,
+    keyVerified,
+    isPrivateAddress: net.hasPrivateAddress || resolvedClient.isPrivateAddress,
+    pinned: normalizedPin !== null,
+  };
 }
 
 type SendRequest = ReturnType<typeof buildRequest>;

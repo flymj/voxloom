@@ -68,6 +68,8 @@ describe("the confirm tier gate", () => {
     forget_memory: { candidateId: "m", expectedRevision: 1 }, dismiss_skill_candidate: { candidateId: "c" }, revert_skill_revision: { candidateId: "c" }, dream_now: { agentId: "a" },
     update_group: { groupId: "g", name: "n" }, reject_agent_export: { exportId: "e" },
     publish_agent: { ref: "alice/x", expectedRevision: 1, audience: "granted", plugins: [{ pluginId: "p", level: "read" }] },
+    import_a2a_agent: { name: "Peer", cardUrl: "https://peer.example.com/.well-known/agent-card.json", allowPrivate: false },
+    revoke_a2a_invite: { tokenId: "tok-1" },
   };
   const principal = (channel?: "chat" | "app") => ({ userId: "alice", displayName: "a", preset: "management" as const, ...(channel === undefined ? {} : { channel }) });
   const context = (channel?: "chat" | "app", extra: Partial<ControlContext> = {}) => ({
@@ -77,9 +79,10 @@ describe("the confirm tier gate", () => {
 
   test("the gate and the declared confirm tier agree: a confirm tool is gated here, in its executor or in the tenant, and nothing else is", () => {
     const declared = new Set(offered.filter(tool => tool.reversal?.kind === "confirm").map(tool => tool.name));
+    const chatConfirmDeclared = new Set(CONTROL_TOOLS.filter(tool => tool.surfaces.has("chat") && tool.reversal?.kind === "confirm").map(tool => tool.name));
     for (const name of declared) expect(GATED_TOOLS.has(name) || EXECUTOR_CONFIRMED_TOOLS.has(name), name).toBe(true);
     // Tools gated only for some calls (revoke, stop, unbind, widening) declare it in confirmFor instead.
-    for (const name of GATED_TOOLS) expect(declared.has(name) || offered.find(tool => tool.name === name)?.reversal?.confirmFor !== undefined || name === "set_conversation_state", name).toBe(true);
+    for (const name of GATED_TOOLS) expect(chatConfirmDeclared.has(name) || offered.find(tool => tool.name === name)?.reversal?.confirmFor !== undefined || name === "set_conversation_state", name).toBe(true);
     for (const name of GATED_TOOLS) expect(sample[name], name).toBeDefined();
   });
 

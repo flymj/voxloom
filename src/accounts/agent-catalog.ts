@@ -14,6 +14,10 @@ export interface CatalogRow {
   ownerAccountId: string; ownerDisplayName: string; agentId: string; name: string; serviceProfile: AgentServiceProfile;
   enabled: boolean; revision: number; pzoneAccess: "off" | "registered" | "public";
   kind: "local" | "a2a"; a2aCardUrl: string; a2aAuth: "none" | "bearer"; a2aPublished: boolean; readOnly: boolean;
+  /** Present only for `kind === "a2a"` rows: optional TLS SHA-256 fingerprint, LAN opt-in, and remote skills. */
+  a2aCertPin?: string;
+  a2aAllowPrivate?: boolean;
+  a2aSkills?: string[];
   /** Configured single-run time limit of this Agent; null means no time limit. */
   maxTaskRuntimeSeconds: number | null;
 }
@@ -36,6 +40,11 @@ export class AgentCatalog {
         ownerAccountId, ownerDisplayName: owner.displayName, agentId: agent.agentId, name: agent.displayName,
         serviceProfile: { ...agent.serviceProfile }, enabled: agent.enabled, revision: agent.revision, pzoneAccess: agent.pzoneAccess,
         kind: agent.kind as "local" | "a2a", a2aCardUrl: agent.a2aCardUrl, a2aAuth: agent.a2aAuth, a2aPublished: agent.a2aPublished, readOnly: agent.readOnly, maxTaskRuntimeSeconds: agent.limits.maxTaskRuntimeSeconds,
+        ...(agent.kind === "a2a" ? {
+          a2aSkills: [...agent.a2aSkills],
+          ...(agent.a2aCertPin !== "" ? { a2aCertPin: agent.a2aCertPin } : {}),
+          ...(agent.a2aAllowPrivate ? { a2aAllowPrivate: true } : {}),
+        } : {}),
       }));
     } catch { return []; }
     finally { registry?.close(); }

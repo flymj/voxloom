@@ -190,10 +190,13 @@ export interface PersonalAgentView {
   name: string;
   access: "off" | "registered" | "public";
   serviceProfile: AgentServiceProfile | null;
-  /** "a2a" Agents are callable through agent_call only; never a task or conversation front. */
+  /** "a2a" Agents support direct chat runs on the Agent API and delegation through agent_call. */
   kind: "local" | "a2a";
   a2aCardUrl: string | null;
   a2aAuth: "none" | "bearer";
+  a2aSkills?: string[] | undefined;
+  a2aCertPin?: string | undefined;
+  a2aAllowPrivate?: boolean | undefined;
   /** Published local Agents are reachable by A2A clients holding an a2a access key. */
   a2aPublished: boolean;
   /** R13: read-only Q&A Agent (answers from knowledge; never runs tasks). */
@@ -497,6 +500,9 @@ export const personalAgentSchema = z.object({
   ownerAccountId: personalUuidSchema, agentId: text(), revision: integer, name: text(120),
   access: z.enum(["off", "registered", "public"]), serviceProfile: agentServiceProfileSchema.nullable(),
   kind: z.enum(["local", "a2a"]), a2aCardUrl: z.string().max(2048).nullable(), a2aAuth: z.enum(["none", "bearer"]), a2aPublished: z.boolean(), readOnly: z.boolean().optional(),
+  a2aSkills: z.array(z.string().max(200)).max(64).optional(),
+  a2aCertPin: z.string().regex(/^[0-9a-f]{64}$/u).optional(),
+  a2aAllowPrivate: z.boolean().optional(),
   maxTaskRuntimeSeconds: z.number().int().min(1).nullable(),
 }).strict() satisfies z.ZodType<PersonalAgentView>;
 /** The Console reads at most this many Agents; the HTTP layer truncates to it (own Agents first) before validating. */
