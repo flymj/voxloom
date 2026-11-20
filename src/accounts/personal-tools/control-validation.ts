@@ -24,8 +24,8 @@ const ERRORS = {
   team_selection_required: { status: 409, message: "The Agent coordinates several teams; choose one." },
   /** The named team (or the team lookup itself) cannot be used now; never downgraded to an ordinary task. */
   team_unavailable: { status: 409, message: "The team is unavailable." },
-  /** A Change with owner-supplied fields (an API key) is decided only through the app or Console, never by a run approval, a chat reply or a task card. */
-  fields_required: { status: 409, message: "This change needs values only you can supply; finish it in the app or Console." },
+  /** A Change with owner-supplied fields (an API key) is decided only through the app, never by a run approval, a chat reply or a task card. */
+  fields_required: { status: 409, message: "This change needs values only you can supply; finish it in the app." },
   /** Agent API conversations: one turn at a time, and one Agent per conversation. */
   conversation_busy: { status: 409, message: "A run of this conversation is still in progress." },
   conversation_agent_mismatch: { status: 400, message: "This conversation belongs to a different Agent." },

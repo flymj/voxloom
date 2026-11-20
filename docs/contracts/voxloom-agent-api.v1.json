@@ -101,10 +101,13 @@
   ],
   "agentRowOptionalKeys": [
     "entry",
+    "mcpServers",
     "modelId",
     "modelSource",
     "ownerLabel",
-    "thinkingEffort"
+    "skills",
+    "thinkingEffort",
+    "workspaceCount"
   ],
   "basePath": "/api/agent/v1",
   "bundles": {
@@ -152,7 +155,9 @@
     "librarySkills": true,
     "management": true,
     "models": true,
+    "providers": true,
     "runs": true,
+    "schedules": true,
     "steer": true,
     "tokenStreaming": true
   },
@@ -427,6 +432,27 @@
       "modelId"
     ]
   },
+  "providers": {
+    "discoverStatuses": [
+      "listed",
+      "auth_required",
+      "unreachable"
+    ],
+    "responseKeys": [
+      "defaultModel",
+      "providers",
+      "revision"
+    ],
+    "rowKeys": [
+      "apiFormat",
+      "apiKeyConfigured",
+      "baseUrl",
+      "label",
+      "models",
+      "providerId",
+      "sharedModels"
+    ]
+  },
   "revision": 4,
   "routes": [
     {
@@ -510,6 +536,16 @@
       "auth": true
     },
     {
+      "method": "GET",
+      "path": "/providers",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/providers/:providerId/discover",
+      "auth": true
+    },
+    {
       "method": "POST",
       "path": "/runs",
       "auth": true
@@ -547,6 +583,11 @@
     {
       "method": "POST",
       "path": "/runs/:id/steer",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/schedules",
       "auth": true
     },
     {
@@ -629,6 +670,27 @@
   "runViewOptionalKeys": [
     "changes"
   ],
+  "schedules": {
+    "destinationKinds": [
+      "agent_thread",
+      "conversation",
+      "task_page"
+    ],
+    "query": [
+      "agentId"
+    ],
+    "rowKeys": [
+      "agentId",
+      "destination",
+      "enabled",
+      "lastDeliveryOutcome",
+      "nextRunAt",
+      "ownerAccountId",
+      "revision",
+      "scheduleId",
+      "summary"
+    ]
+  },
   "sse": {
     "eventNames": [
       "error",

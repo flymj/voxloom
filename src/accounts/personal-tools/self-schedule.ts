@@ -3,6 +3,7 @@ import type { ScheduleConversationDelivery } from "./schedule-conversation.ts";
  * agent_self.schedule_* on the parent. The initiator (the schedule owner), the Agent and the creating request come from
  * the tracked run; the arguments only carry schedule content and a schedule id that must belong to the initiator.
  */
+import { apiConversationOf, fallbackAgentThreadId } from "./api-conversation.ts";
 import type { PersonalTaskRequest } from "./model.ts";
 import { describeSchedule, isoWithZone, scheduleDestinationView, PersonalScheduleError, type PersonalScheduleStore, type ScheduleDestination, type ScheduleRecord } from "./schedule-store.ts";
 import {
@@ -40,10 +41,18 @@ export async function runScheduleOperation(input: {
   now: number;
 }): Promise<Record<string, unknown>> {
   const { store, request, userId, now } = input;
-  const destinationOf = (value: "task_page" | "conversation" | "initiator" | undefined): ScheduleDestination => {
-    if (value !== "conversation" && value !== "initiator") return { kind: "task_page" };
+  const agentThreadId = apiConversationOf(request.source, userId)
+    ?? (request.source.agentApi?.management === true ? fallbackAgentThreadId(request.agent.agentId) : null);
+  const supportedNonChannel = (): ("task_page" | "agent_thread")[] => [...(agentThreadId === null ? [] : ["agent_thread" as const]), "task_page" as const];
+  const destinationOf = (value: "task_page" | "conversation" | "initiator" | "agent_thread" | undefined): ScheduleDestination => {
+    if (value === "task_page") return { kind: "task_page" };
+    if (value === "agent_thread") {
+      if (agentThreadId !== null) return { kind: "agent_thread", conversationId: agentThreadId };
+      throw new SelfExecutionError("self_destination_unsupported", { reason: request.source.schedule ? "scheduled_run" : "no_conversation_source", supported: ["task_page"] });
+    }
+    if (value === undefined) return agentThreadId !== null ? { kind: "agent_thread", conversationId: agentThreadId } : { kind: "task_page" };
     if (input.conversations) return input.conversations.bind(request, userId, input.requestId, now, value);
-    throw new SelfExecutionError("self_destination_unsupported", { reason: request.source.schedule ? "scheduled_run" : request.source.provider === "dingtalk" && request.source.installation && !request.source.installation.conversationKind ? "legacy_source" : "no_conversation_source", supported: ["task_page"] });
+    throw new SelfExecutionError("self_destination_unsupported", { reason: request.source.schedule ? "scheduled_run" : request.source.provider === "dingtalk" && request.source.installation && !request.source.installation.conversationKind ? "legacy_source" : "no_conversation_source", supported: supportedNonChannel() });
   };
   if (request.source.provider === "routine" || request.source.schedule) {
     const args = input.args as { destination?: unknown; patch?: { destination?: unknown } } | null;
@@ -77,6 +86,7 @@ export async function runScheduleOperation(input: {
         const at = new Date(now + 1000).toISOString();
         let destination: ScheduleDestination;
         if (args.report_to !== undefined) destination = destinationOf(args.report_to);
+        else if (agentThreadId !== null) destination = { kind: "agent_thread", conversationId: agentThreadId };
         else {
           try { destination = destinationOf("conversation"); }
           catch (error) {
@@ -87,12 +97,14 @@ export async function runScheduleOperation(input: {
         }
         const executionSource = input.conversations?.capture(request, userId)
           ?? (request.source.provider === "dingtalk" ? null : { kind: "personal" as const });
-        if (destination.kind === "conversation" && executionSource?.kind !== "conversation") throw new SelfExecutionError("self_destination_unsupported", { reason: "no_conversation_source", supported: ["task_page"] });
+        if (destination.kind === "conversation" && executionSource?.kind !== "conversation") throw new SelfExecutionError("self_destination_unsupported", { reason: "no_conversation_source", supported: supportedNonChannel() });
         const created = store.create({ userId, ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId, message: args.mission,
           schedule: { kind: "once", at, timezone: "Asia/Shanghai" }, destination, executionSource, createdFromRequestId: input.requestId, now });
-        const where = destination.kind === "task_page" ? "Console 任务页" : destination.kind === "conversation" ? (destination.deliveryTarget === "initiator" ? "发起人的钉钉私聊" : "当前钉钉会话") : "目的地";
+        const note = destination.kind === "agent_thread"
+          ? "后台任务已登记，约 1 秒后开始；完成后结果将直接回到当前应用对话。现在请用一句话告知用户并结束本轮，不要等待或轮询。"
+          : `后台任务已登记，约 1 秒后开始；完成后结果以 AI 卡片发到${destination.kind === "task_page" ? "Console 任务页" : destination.deliveryTarget === "initiator" ? "发起人的钉钉私聊" : "当前钉钉会话"}。现在请用一句话告知用户并结束本轮，不要等待或轮询。`;
         return { schedule_id: created.scheduleId, starts_at: isoWithZone(created.nextRunAt!, created.timezone), report_to: scheduleDestinationView(created.destination),
-          note: `后台任务已登记，约 1 秒后开始；完成后结果以 AI 卡片发到${where}。现在请用一句话告知用户并结束本轮，不要等待或轮询。` };
+          note };
       }
       case "schedule_get": {
         const args = parse(scheduleGetArgsSchema, input.args);

@@ -14,9 +14,23 @@ export function apiConversationSessionKey(userId: string, ownerAccountId: string
   return createHash("sha256").update(JSON.stringify(["agent-api", userId, ownerAccountId, agentId, id])).digest("hex");
 }
 
-/** The conversation id a task source belongs to, or null (any other provider, scope or conversation id shape). */
+/** The conversation id an interactive Agent API task source belongs to, or null (never matches routine runs). */
 export function apiConversationOf(source: { provider: string; connectionScope: string; conversationId: string }, userId: string): string | null {
   if (source.provider !== "mcp" || source.connectionScope !== `mcp:${userId}` || !source.conversationId.startsWith(PREFIX)) return null;
   const id = source.conversationId.slice(PREFIX.length);
   return API_CONVERSATION_ID.test(id) ? id : null;
+}
+
+/** The conversation thread id for both interactive Agent API turns and scheduled/background runs targeting `agent_thread`. */
+export function apiThreadOf(source: { provider: string; connectionScope: string; conversationId: string }, userId: string): string | null {
+  const direct = apiConversationOf(source, userId);
+  if (direct !== null) return direct;
+  if (source.provider !== "routine" || !source.connectionScope.startsWith("routine:") || !source.conversationId.startsWith(PREFIX)) return null;
+  const id = source.conversationId.slice(PREFIX.length);
+  return API_CONVERSATION_ID.test(id) ? id : null;
+}
+
+export function fallbackAgentThreadId(agentId: string): string {
+  const sanitized = agentId.replace(/[^A-Za-z0-9._-]/gu, "_");
+  return `agent.${sanitized === "" ? "default" : sanitized}`.slice(0, 64);
 }

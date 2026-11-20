@@ -42,7 +42,7 @@ export function scheduleOutcomeState(outcome: ScheduleDeliveryOutcome, sendKey: 
   return make(code.includes("send_uncertain") ? "uncertain" : "failed", code);
 }
 
-export function createScheduleDeliveryAdapter(ports: { store: Pick<PersonalScheduleStore, "occurrence" | "recordSilent" | "recordDelivery">; /** Lets `outcomeOf` find the occurrence of a task (its intake carries the schedule origin). */ ledger?: Pick<ChannelTaskLedger, "findIntakeByRequest">; now?: () => number }): DeliveryAdapter {
+export function createScheduleDeliveryAdapter(ports: { store: Pick<PersonalScheduleStore, "occurrence" | "recordSilent" | "recordDelivery">; /** Lets `outcomeOf` find the occurrence of a task (its intake carries the schedule origin). */ ledger?: Pick<ChannelTaskLedger, "findIntakeByRequest">; scheduleOriginOf?: (taskId: string) => { scheduleId: string; scheduledFor: number } | undefined; now?: () => number }): DeliveryAdapter {
   const now = ports.now ?? Date.now;
   const read = (ref: string): DeliveryReceipt | null => {
     const parsed = parseScheduleRef(ref);
@@ -63,7 +63,7 @@ export function createScheduleDeliveryAdapter(ports: { store: Pick<PersonalSched
     },
     receipt(handle) { return read(handle.ref); },
     outcomeOf(taskId) {
-      const origin = ports.ledger?.findIntakeByRequest(taskId)?.scheduleOrigin;
+      const origin = ports.ledger?.findIntakeByRequest(taskId)?.scheduleOrigin ?? ports.scheduleOriginOf?.(taskId);
       return origin === undefined ? null : read(scheduleRef(origin.scheduleId, origin.scheduledFor));
     },
   };

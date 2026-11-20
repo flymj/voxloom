@@ -190,6 +190,8 @@ import {
 import type { AccountWorkerPool } from "../accounts/worker-manager.ts";
 import { applyAgentModelDefault } from "./agent-model-defaults.ts";
 import { AgentApiHttp, isAgentBundleUpload } from "../agents/api/http.ts";
+import { discoverProviderModels } from "./provider-discover.ts";
+import { resolveEffectiveProviderPatch } from "../control/model-provider-tool.ts";
 import { AgentBundleService } from "../agents/bundle/service.ts";
 import { kbJobSource } from "../agents/bundle/knowledge.ts";
 import { AGENT_API_PATH } from "../agents/api/contract.ts";
@@ -683,6 +685,8 @@ export async function startAdminConsole(options: {
   a2aIngress?: PersonalA2aIngress & { ownerId: string };
   /** Personal `voxloom up` host-environment mode (`host` vs `isolated`) and read-only `PATH` detected host CLIs. */
   hostEnvironment?: import("../personal/host-tools-probe.ts").HostEnvironmentInfo;
+  /** Serve the built-in browser Console/Workbench Web UI (`false` via `--no-web-ui` or `VOXLOOM_NO_WEB_UI=1`). */
+  serveWebUi?: boolean;
   /**
    * TEST ONLY. Runs personal tasks in an in-process RuntimeHost started by the caller (the production path is the
    * executor link above). The callback receives the service's host ports so the caller can start the Runtime; the
@@ -1051,8 +1055,9 @@ export async function startAdminConsole(options: {
     try { return mcpToolRefLevel(readSettings(paths).mcpServers, ref); } catch { return null; }
   };
   const platformToolLevelOf = mcpRefLevelIn(options.paths);
+  const serveWebUi = options.serveWebUi ?? (process.env.VOXLOOM_NO_WEB_UI !== "1");
   const accountContext: ConsoleAccountContext = {
-    auth: null, personal: null, a2a: null, workers: null, worker: options.accountWorker === true,
+    auth: null, personal: null, a2a: null, workers: null, worker: options.accountWorker === true, serveWebUi,
     ...(options.accountWorker === true ? {} : { agentHasGroupGrant: (ownerAccountId: string, agentId: string) => registry.accounts().groupsGrantedAgent({ ownerAccountId, agentId }).length > 0 }),
     sources: { paths: options.paths, credentials },
     ...(options.accountWorker === true ? {} : { visibleKnowledgeFor: visibleKnowledgeContextFor, accountAdminFor }),
@@ -1626,13 +1631,15 @@ export async function startAdminConsole(options: {
         notifyIdentity: (identity, dedupeKey, text) => channelCoordinator?.notifyIdentity(identity, dedupeKey, text) ?? false,
         // Retain the source unconditionally: no asynchronous empty-account check can race with new task admission.
       });
-      accountContext.loginLinks = new LoginLinkHttp({
-        store: registry.accounts(), auth: accountContext.auth,
-        ...(personalService === null ? {} : { authorize: (userId: string, provider: string) => personalService!.authorize(userId, provider as "a1") }),
-        // A used link used again: warn the person it was issued to, in their private chat.
-        onReplay: ({ identity, linkId }) => { channelCoordinator?.notifyIdentity(identity, `login_link_replayed:${linkId}`, LOGIN_LINK_REPLAY_DM); },
-        clientIp: request => requestAddresses.get(request) ?? null,
-      });
+      if (serveWebUi) {
+        accountContext.loginLinks = new LoginLinkHttp({
+          store: registry.accounts(), auth: accountContext.auth,
+          ...(personalService === null ? {} : { authorize: (userId: string, provider: string) => personalService!.authorize(userId, provider as "a1") }),
+          // A used link used again: warn the person it was issued to, in their private chat.
+          onReplay: ({ identity, linkId }) => { channelCoordinator?.notifyIdentity(identity, `login_link_replayed:${linkId}`, LOGIN_LINK_REPLAY_DM); },
+          clientIp: request => requestAddresses.get(request) ?? null,
+        });
+      }
       grantStore = GrantStore.open(options.paths.root);
       accountContext.grants = createGrantAdminHandler(new GrantAdminService(grantStore, registry, skillGrantLevelsAt(options.paths.root)));
       accountContext.grantShares = new GrantAccountHttp({ auth: accountContext.auth, store: grantStore, registry, origin });
@@ -1822,6 +1829,16 @@ export async function startAdminConsole(options: {
         if (userId === "") return false;
         try { return readSettings(options.paths).operatorAccounts.includes(userId); } catch { return false; }
       };
+      const executorRefreshSummary = () => {
+        const supervised = options.executor?.mode === "local";
+        const work = currentExecutorWork();
+        const busy = work.unknown || work.liveRuns > 0 || work.parkedTasks > 0;
+        return {
+          restartRequired: !supervised,
+          executorRefresh: !supervised ? "restart_required" as const : busy ? "deferred" as const : "immediate" as const,
+          ...(supervised && busy ? { executorBusy: { liveRuns: work.liveRuns, parkedTasks: work.parkedTasks } } : {}),
+        };
+      };
       const platformPort = (): PlatformPort => ({
         accounts: registry.accounts(), admin, paths: options.paths, provisionsRoot: options.paths.root,
         catalogHas: (ref) => accountContext.catalog?.get(ref) != null,
@@ -1839,19 +1856,143 @@ export async function startAdminConsole(options: {
           const found = readProvisionsRoot(options.paths.root).providers.find(provider => provider.providerId === providerId);
           return found === undefined ? null : { label: found.label, models: [...found.models] };
         },
+        modelProviderDetail: (providerId) => {
+          const root = readProvisionsRoot(options.paths.root);
+          const found = root.providers.find(provider => provider.providerId === providerId);
+          return found === undefined ? null : {
+            providerId: found.providerId,
+            label: found.label,
+            baseUrl: found.baseUrl,
+            apiFormat: found.apiFormat,
+            apiKeyConfigured: found.apiKey !== "",
+            models: [...found.models],
+            sharedModels: [...found.sharedModels],
+            revision: root.revision,
+          };
+        },
         addModelProvider: async (input, setup) => {
           const added = await addSharedProviderRoot(options.paths.root, input, setup);
           if (!added.ok) return added;
           // The supervised local executor (`voxloom up`) replaces itself when the model configuration changes; any other executor
           // (a service-managed one, `voxloom console`) reads it when it starts or reconnects, so the owner has to restart it.
           // For the supervised executor the replacement waits until nothing runs and nothing is parked on it (up.ts): say which case this is.
-          const supervised = options.executor?.mode === "local";
-          const work = currentExecutorWork();
-          const busy = work.unknown || work.liveRuns > 0 || work.parkedTasks > 0;
           return { ok: true as const, created: added.created, defaultModel: added.defaultModel === null ? null : { providerId: added.defaultModel.providerId, model: added.defaultModel.model },
-            defaultModelSet: added.defaultModelSet, restartRequired: !supervised,
-            executorRefresh: !supervised ? "restart_required" as const : busy ? "deferred" as const : "immediate" as const,
-            ...(supervised && busy ? { executorBusy: { liveRuns: work.liveRuns, parkedTasks: work.parkedTasks } } : {}) };
+            defaultModelSet: added.defaultModelSet, ...executorRefreshSummary() };
+        },
+        updateModelProvider: async (input) => {
+          let created = false;
+          let defaultModelSet = false;
+          const result = await mutateProvisionsRoot(options.paths.root, (current) => {
+            if (input.revision !== undefined && current.revision !== input.revision) {
+              return { status: 409 as const, failure: { code: "revision_conflict", message: "模型提供方配置已变化，请重新读取后再试。" } };
+            }
+            const existing = current.providers.find(provider => provider.providerId === input.providerId) ?? null;
+            created = existing === null;
+            const resolved = resolveEffectiveProviderPatch(input, existing === null ? null : {
+              providerId: existing.providerId, label: existing.label, baseUrl: existing.baseUrl, apiFormat: existing.apiFormat,
+              apiKeyConfigured: existing.apiKey !== "", models: [...existing.models], sharedModels: [...existing.sharedModels], revision: current.revision,
+            });
+            if (!resolved.ok) {
+              const errPayload = resolved.error.payload as { code?: string; message?: string };
+              return { status: 400 as const, failure: { code: errPayload.code ?? "invalid_arguments", message: errPayload.message ?? "Invalid provider update." } };
+            }
+            let payload = withProviderProvision(current, {
+              providerId: input.providerId,
+              label: resolved.label,
+              baseUrl: resolved.baseUrl,
+              apiKey: existing?.apiKey ?? "",
+              apiFormat: resolved.apiFormat,
+              ...(existing?.requestProfile === undefined ? {} : { requestProfile: existing.requestProfile }),
+              ...(existing?.runtimeSettings === undefined ? {} : { runtimeSettings: existing.runtimeSettings }),
+              models: resolved.models,
+              sharedModels: resolved.sharedModels,
+            });
+            if (current.defaultModel === null && resolved.sharedModels.length > 0) {
+              payload = withDefaultModel(payload, { providerId: input.providerId, model: resolved.sharedModels[0]! });
+              defaultModelSet = true;
+            }
+            return { status: 200 as const, payload };
+          });
+          if (!("payload" in result)) {
+            const failObj = result.failure as { code?: string; message?: string };
+            const code = failObj.code ?? "invalid_arguments";
+            return {
+              ok: false as const,
+              code,
+              message: code === "platform_model_in_use"
+                ? "有 Agent 正在使用该模型提供方的模型，请先调整相关 Agent 的模型配置后再试。"
+                : (failObj.message ?? "模型提供方更新失败。"),
+            };
+          }
+          const updated = result.payload.providers.find(provider => provider.providerId === input.providerId)!;
+          return {
+            ok: true as const,
+            created,
+            revision: result.payload.revision,
+            provider: {
+              providerId: updated.providerId, label: updated.label, baseUrl: updated.baseUrl, apiFormat: updated.apiFormat,
+              apiKeyConfigured: updated.apiKey !== "", models: [...updated.models], sharedModels: [...updated.sharedModels],
+            },
+            defaultModel: result.payload.defaultModel === null ? null : { providerId: result.payload.defaultModel.providerId, model: result.payload.defaultModel.model },
+            defaultModelSet,
+            ...executorRefreshSummary(),
+          };
+        },
+        rotateModelProviderKey: async (input) => {
+          let label = input.providerId;
+          const result = await mutateProvisionsRoot(options.paths.root, (current) => {
+            if (input.revision !== undefined && current.revision !== input.revision) {
+              return { status: 409 as const, failure: { code: "revision_conflict", message: "模型提供方配置已变化，请重新读取后再试。" } };
+            }
+            const existing = current.providers.find(provider => provider.providerId === input.providerId);
+            if (existing === undefined) {
+              return { status: 404 as const, failure: { code: "not_found", message: `Provider ${input.providerId} not found.` } };
+            }
+            label = existing.label;
+            return { status: 200 as const, payload: withProviderProvision(current, { ...existing, apiKey: input.apiKey }) };
+          });
+          if (!("payload" in result)) {
+            const failObj = result.failure as { code?: string; message?: string };
+            return { ok: false as const, code: failObj.code ?? "unavailable", message: failObj.message ?? "无法更新 API 密钥。" };
+          }
+          return { ok: true as const, label, revision: result.payload.revision, ...executorRefreshSummary() };
+        },
+        removeModelProvider: async (input) => {
+          let label = input.providerId;
+          let removedModels: string[] = [];
+          let defaultModelCleared = false;
+          const result = await mutateProvisionsRoot(options.paths.root, (current) => {
+            if (input.revision !== undefined && current.revision !== input.revision) {
+              return { status: 409 as const, failure: { code: "revision_conflict", message: "模型提供方配置已变化，请重新读取后再试。" } };
+            }
+            const existing = current.providers.find(provider => provider.providerId === input.providerId);
+            if (existing === undefined) {
+              return { status: 404 as const, failure: { code: "not_found", message: `Provider ${input.providerId} not found.` } };
+            }
+            label = existing.label;
+            removedModels = [...existing.models];
+            defaultModelCleared = current.defaultModel?.providerId === input.providerId;
+            return { status: 200 as const, payload: withoutProviderProvision(current, input.providerId) };
+          });
+          if (!("payload" in result)) {
+            const failObj = result.failure as { code?: string; message?: string };
+            const code = failObj.code ?? "unavailable";
+            return {
+              ok: false as const,
+              code,
+              message: code === "platform_model_in_use"
+                ? "仍有 Agent 引用该模型提供方的模型，请先将相关 Agent 切换到其他模型后再删除。"
+                : (failObj.message ?? "无法删除模型提供方。"),
+            };
+          }
+          return {
+            ok: true as const,
+            label,
+            revision: result.payload.revision,
+            removedModels,
+            defaultModelCleared,
+            ...executorRefreshSummary(),
+          };
         },
         setDefaultModel: async (selection) => {
           const result = await mutateProvisionsRoot(options.paths.root, (current) => {
@@ -1895,6 +2036,28 @@ export async function startAdminConsole(options: {
           // The effort profiles come from the Runtime; without it the list still works, just without effort choices.
           const profiles = await admin.modelReasoningProfiles().catch(() => ({}));
           return withReasoningProfiles(rows, profiles);
+        },
+        providers: {
+          list: () => {
+            const root = readProvisionsRoot(options.paths.root);
+            return {
+              revision: root.revision,
+              defaultModel: root.defaultModel === null ? null : { providerId: root.defaultModel.providerId, model: root.defaultModel.model },
+              providers: root.providers.map(provider => ({
+                providerId: provider.providerId,
+                label: provider.label,
+                baseUrl: provider.baseUrl,
+                apiFormat: provider.apiFormat,
+                apiKeyConfigured: provider.apiKey !== "",
+                models: [...provider.models],
+                sharedModels: [...provider.sharedModels],
+              })),
+            };
+          },
+          discover: async (providerId) => {
+            const found = readProvisionsRoot(options.paths.root).providers.find(item => item.providerId === providerId);
+            return found === undefined ? null : await discoverProviderModels(found);
+          },
         },
         ...(options.a2aIngress === undefined || stopA2aIngress === null ? {} : { a2aInvite: async (principal: McpPrincipal, agentId: string, revision: number, authorized: () => boolean) => {
           const sharing = options.a2aIngress!;
@@ -2247,6 +2410,8 @@ interface ConsoleAccountContext {
   skillLibrary?: (request: Request) => Promise<Response | null>;
   /** Parent only: what a source account sees of the groups borrowing its capabilities, and its withdraw action. */
   capabilityShares?: CapabilityShares;
+  /** False when `--no-web-ui` or `VOXLOOM_NO_WEB_UI=1` disables built-in Console/Workbench UI routes. */
+  serveWebUi?: boolean;
   /** Parent only: the owner API of KnowledgeShares (`/api/auth/v1/knowledge-shares*`). */
   knowledgeShares?: KnowledgeSharesHttp;
   knowledgeDeletion?: ManagedKnowledgeDeletion;
@@ -2386,14 +2551,21 @@ async function handleRequest(
   dataRoot: string,
 ): Promise<Response> {
   const url = new URL(request.url);
-  if (request.method === "GET" && url.pathname === "/") {
-    return textResponse(CONSOLE_HTML, "text/html; charset=utf-8");
-  }
-  if (request.method === "GET" && url.pathname === "/assets/console.css") {
-    return textResponse(CONSOLE_CSS, "text/css; charset=utf-8");
-  }
-  if (request.method === "GET" && url.pathname === "/assets/console.js") {
-    return textResponse(CONSOLE_JS, "text/javascript; charset=utf-8");
+  if (accounts.serveWebUi === false) {
+    if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/assets/console.css" || url.pathname === "/assets/console.js"
+      || url.pathname === "/workbench" || url.pathname.startsWith("/workbench/"))) {
+      return jsonResponse(404, { code: "not_found", message: "Web UI is disabled." });
+    }
+  } else {
+    if (request.method === "GET" && url.pathname === "/") {
+      return textResponse(CONSOLE_HTML, "text/html; charset=utf-8");
+    }
+    if (request.method === "GET" && url.pathname === "/assets/console.css") {
+      return textResponse(CONSOLE_CSS, "text/css; charset=utf-8");
+    }
+    if (request.method === "GET" && url.pathname === "/assets/console.js") {
+      return textResponse(CONSOLE_JS, "text/javascript; charset=utf-8");
+    }
   }
   if (request.method === "GET") {
     const report = await handleReportRequest(url, dataRoot);

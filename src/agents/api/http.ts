@@ -10,7 +10,9 @@ import { McpToolError, MCP_MAX_REQUEST_BYTES, optionalInteger, parseAgentRef, re
 import { cancelTaskView, decideTaskApproval, isTerminalTask, listAgentPayloads, parseSubmitFiles, submitTask, type AgentListContext } from "../../control/task-ops.ts";
 import { readBoundedBody } from "../../mcp/inbound/http.ts";
 import type { ModelReasoningInfo } from "../../mcp/inbound/models.ts";
-import { apiConversationOf, API_CONVERSATION_ID } from "../../accounts/personal-tools/api-conversation.ts";
+import { apiThreadOf, API_CONVERSATION_ID } from "../../accounts/personal-tools/api-conversation.ts";
+import { createScheduleDeliveryAdapter } from "../../accounts/personal-tools/schedule-delivery-adapter.ts";
+import { describeSchedule, isoWithZone, scheduleDestinationView, type ScheduleDestinationView } from "../../accounts/personal-tools/schedule-store.ts";
 import type { SelfApprovalState } from "../../accounts/personal-tools/self-approvals.ts";
 import type { PersonalTaskView } from "../../accounts/personal-tools/http-contract.ts";
 import { BUNDLE_MEDIA_TYPE, BundleError, KNOWLEDGE_MODES, MEMORY_MODES, type KnowledgeMode, type MemoryMode } from "../bundle/format.ts";
@@ -21,6 +23,33 @@ import {
   AGENT_API_ACTIVITY, AGENT_API_BUNDLE, AGENT_API_CAPABILITIES, AGENT_API_CHANGES, AGENT_API_ERRORS, AGENT_API_LIMITS, AGENT_API_MODELS, AGENT_API_PATH, AGENT_API_SSE, AGENT_API_VERSION, AgentApiError, type AgentApiErrorCode,
 } from "./contract.ts";
 import type { HostEnvironmentInfo } from "../../personal/host-tools-probe.ts";
+
+export interface AgentApiProviderSummary {
+  providerId: string;
+  label: string;
+  baseUrl: string;
+  apiFormat: "openai" | "openai-responses" | "anthropic";
+  apiKeyConfigured: boolean;
+  models: string[];
+  sharedModels: string[];
+}
+
+export type AgentApiProviderDiscoverResult =
+  | { status: "listed"; models: string[] }
+  | { status: "auth_required"; message: string }
+  | { status: "unreachable"; message: string };
+
+export interface AgentApiScheduleRow {
+  scheduleId: string;
+  ownerAccountId: string;
+  agentId: string;
+  summary: string;
+  enabled: boolean;
+  revision: number;
+  nextRunAt: string | null;
+  destination: ScheduleDestinationView;
+  lastDeliveryOutcome: string;
+}
 
 export interface AgentApiOptions {
   /** Bearer only: a cookie, even a valid session, is never an Agent API credential. Null means unauthenticated. */
@@ -38,6 +67,11 @@ export interface AgentApiOptions {
   deliveryAdapters?: () => readonly DeliveryAdapter[];
   /** The caller's model catalog with the default marked (`GET /models`), optionally each model's reasoning profile. Absent: that route answers `unavailable`. */
   models?(principal: McpPrincipal): Array<{ modelId: string; label: string; default: boolean; reasoning?: ModelReasoningInfo }> | Promise<Array<{ modelId: string; label: string; default: boolean; reasoning?: ModelReasoningInfo }>>;
+  /** Operator-only model provider list (`GET /providers`) and server-side discovery (`POST /providers/:providerId/discover`). Never exposes API keys. */
+  providers?: {
+    list(): { revision: number; defaultModel: { providerId: string; model: string } | null; providers: AgentApiProviderSummary[] };
+    discover(providerId: string): Promise<AgentApiProviderDiscoverResult | null>;
+  };
   a2aInvite?(principal: McpPrincipal, agentId: string, revision: number, authorized: () => boolean): Promise<{ address: string; key: string; expiresAt: number }>;
   /** Reported on unauthenticated `GET /meta` in personal `voxloom up` mode (`host` vs `isolated` + detected host CLIs). */
   hostEnvironment?: HostEnvironmentInfo | (() => HostEnvironmentInfo);
@@ -74,7 +108,7 @@ export function toAgentApiError(error: unknown): AgentApiError {
       case "conversation_busy": return new AgentApiError("conversation_busy", "A run of this conversation is still in progress; wait for it to finish or cancel it.");
       case "conversation_agent_mismatch": return new AgentApiError("invalid_request", "This conversation belongs to a different Agent; use a new conversation id for another Agent.");
       case "CONFLICT": return new AgentApiError("revision_conflict", "The object changed since the expected revision.");
-      case "fields_required": return new AgentApiError("confirmation_required", "This change needs values only you can supply (an API key); finish it in the app's change dialog or the Console, not here.");
+      case "fields_required": return new AgentApiError("confirmation_required", "This change needs values only you can supply (an API key); finish it in the app's change dialog, not here.");
       case "INVALID_INPUT": return new AgentApiError("invalid_request", "The request was refused as invalid.");
       case "UNAVAILABLE": return new AgentApiError("unavailable", "The service is unavailable right now.");
       default: return new AgentApiError("unavailable", "The Agent cannot run this request now.");
@@ -96,7 +130,7 @@ function changeRefusal(code: string, message: string): AgentApiError {
 }
 
 /** The shared task payload plus the Agent API's own `conversation` (id or null); `taskPayload` itself is the MCP shape and stays as it is. */
-const runView = (view: PersonalTaskView, userId: string): Record<string, unknown> => ({ ...taskPayload(view), conversation: view.request.source === undefined ? null : apiConversationOf(view.request.source, userId) });
+const runView = (view: PersonalTaskView, userId: string): Record<string, unknown> => ({ ...taskPayload(view), conversation: view.request.source === undefined ? null : apiThreadOf(view.request.source, userId) });
 
 function pageLimit(url: URL): number {
   const raw = url.searchParams.get("limit");
@@ -141,7 +175,12 @@ export class AgentApiHttp {
   private delivery(view: PersonalTaskView): { delivery?: { state: string; resentAfterUnknown: boolean } } {
     if (this.options.deliveryAdapters === undefined || view.outcomeKind === undefined) return {};
     try {
-      const found = deliveryStatus(view.request.requestId, [createAgentApiDeliveryAdapter({ view: () => view }), ...this.options.deliveryAdapters()]);
+      const scheduleOrigin = view.request.source?.schedule;
+      const scheduleAdapter = scheduleOrigin === undefined ? [] : [createScheduleDeliveryAdapter({
+        store: this.options.service.schedules(),
+        scheduleOriginOf: taskId => taskId === view.request.requestId ? scheduleOrigin : undefined,
+      })];
+      const found = deliveryStatus(view.request.requestId, [createAgentApiDeliveryAdapter({ view: () => view }), ...scheduleAdapter, ...this.options.deliveryAdapters()]);
       return found === null ? {} : { delivery: found };
     } catch { return {}; }
   }
@@ -264,6 +303,56 @@ export class AgentApiHttp {
         if (principal.preset !== "management") throw new AgentApiError("scope_required", "This operation requires a management-preset credential.");
         if (this.options.models === undefined) throw new AgentApiError("unavailable", "The model catalog is unavailable.");
         return json({ models: (await this.options.models(principal)).slice(0, AGENT_API_MODELS.max) });
+      }
+      if (head === "providers") {
+        if (principal.preset !== "management") throw new AgentApiError("scope_required", "This operation requires a management-preset credential.");
+        if (principal.operator !== true) throw new AgentApiError("not_granted", "Only an operator account may manage model providers.");
+        if (this.options.providers === undefined) throw new AgentApiError("unavailable", "Provider management is unavailable.");
+        if (rest.length === 1) {
+          allow("GET");
+          queryOf(url, []);
+          return json(this.options.providers.list());
+        }
+        if (rest.length === 3 && action === "discover") {
+          allow("POST");
+          queryOf(url, []);
+          if (id === undefined || id === "" || id.length > 128 || id.includes("\u0000")) {
+            throw new AgentApiError("not_found", "Provider not found.");
+          }
+          if (request.body !== null) {
+            const contentLength = request.headers.get("content-length");
+            const hasContentType = request.headers.get("content-type") !== null;
+            if (hasContentType || (contentLength !== null && contentLength !== "0")) {
+              await this.body(request, []);
+            }
+          }
+          const result = await this.options.providers.discover(id);
+          if (result === null) throw new AgentApiError("not_found", "Provider not found.");
+          return json(result);
+        }
+      }
+      if (head === "schedules" && rest.length === 1) {
+        allow("GET");
+        if (principal.preset !== "management") throw new AgentApiError("scope_required", "This operation requires a management-preset credential.");
+        const query = queryOf(url, ["agentId"]).values;
+        const agentId = query.get("agentId");
+        if (agentId !== undefined && (agentId === "" || agentId.length > 128 || agentId.includes("\u0000"))) {
+          throw new AgentApiError("invalid_request", "agentId must be a non-empty identifier.");
+        }
+        const store = this.options.service.schedules();
+        const rows = store.list(principal.userId).filter(row => agentId === undefined || row.agentId === agentId);
+        const schedules: AgentApiScheduleRow[] = rows.map(row => ({
+          scheduleId: row.scheduleId,
+          ownerAccountId: row.ownerAccountId,
+          agentId: row.agentId,
+          summary: describeSchedule(row),
+          enabled: row.enabled,
+          revision: row.revision,
+          nextRunAt: row.nextRunAt === null ? null : isoWithZone(row.nextRunAt, row.timezone),
+          destination: scheduleDestinationView(row.destination),
+          lastDeliveryOutcome: store.listRuns(row.userId, row.scheduleId, 1)[0]?.deliveryOutcome ?? "pending",
+        }));
+        return json({ schedules });
       }
       if (head === "agents" && rest.length === 4 && approvalId === "bundle") { allow("GET"); return await this.exportBundle(principal, id, action, url); }
       if (head === "bundles" && rest.length === 2 && (id === "preview" || id === "import")) { allow("POST"); return await this.uploadBundle(request, principal, id, url); }
@@ -467,20 +556,22 @@ export class AgentApiHttp {
     const { service } = this.options;
     const limit = pageLimit(url);
     const groups = new Map<string, ReturnType<PersonalToolsService["apiConversationRequests"]>>();
-    for (const request of service.apiConversationRequests(principal.userId, AGENT_API_LIMITS.conversationScanRuns)) {
-      const id = apiConversationOf(request.source, principal.userId);
+    for (const request of service.apiConversationRequests(principal.userId, AGENT_API_LIMITS.conversationScanRuns, undefined, { includeRoutine: true })) {
+      const id = apiThreadOf(request.source, principal.userId);
       if (id !== null) { const runs = groups.get(id); if (runs === undefined) groups.set(id, [request]); else runs.push(request); }
     }
     const conversations: Array<Record<string, unknown>> = [];
     for (const [id, runs] of groups) { // newest first: Map order is the order of each conversation's newest run
       if (conversations.length >= limit) break;
       const newest = runs[0]!, oldest = runs[runs.length - 1]!;
+      const latestInteractive = runs.find(run => run.source.provider !== "routine");
       const first = await service.task(principal.userId, oldest.requestId);
+      const busyView = latestInteractive === undefined ? null : (latestInteractive === oldest ? first : await service.task(principal.userId, latestInteractive.requestId));
       conversations.push({
         id, agent: { ownerAccountId: oldest.agent.ownerAccountId, agentId: oldest.agent.agentId },
         title: [...stripRenderedContext(first.input)].slice(0, AGENT_API_LIMITS.conversationTitleMaxChars).join(""),
         runCount: runs.length, createdAt: oldest.createdAt, lastActivityAt: newest.createdAt,
-        busy: !isTerminalTask((newest === oldest ? first : await service.task(principal.userId, newest.requestId)).status),
+        busy: busyView !== null && !isTerminalTask(busyView.status),
       });
     }
     return json({ conversations });
@@ -490,7 +581,7 @@ export class AgentApiHttp {
   private async conversationRuns(principal: McpPrincipal, id: string, url: URL): Promise<Response> {
     const { service } = this.options;
     const limit = pageLimit(url);
-    const requests = service.apiConversationRequests(principal.userId, AGENT_API_LIMITS.conversationScanRuns, id);
+    const requests = service.apiConversationRequests(principal.userId, AGENT_API_LIMITS.conversationScanRuns, id, { includeRoutine: true });
     if (requests.length === 0) throw new AgentApiError("not_found", "Conversation not found.");
     const runs: Array<{ input: string; run: Record<string, unknown>; progress?: ReturnType<PersonalToolsService["chatProgress"]>; steers?: ReturnType<PersonalToolsService["chatSteers"]> }> = [];
     for (const request of requests.slice(0, limit).reverse()) {

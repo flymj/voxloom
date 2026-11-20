@@ -33,7 +33,7 @@ export type SelfErrorCode = (typeof SELF_ERROR_CODES)[number];
 
 /** Fixed codes only: never attach causes, paths or identifiers. */
 export class SelfExecutionError extends Error {
-  constructor(readonly code: SelfErrorCode, readonly details?: { current_revision?: number; reason?: "no_conversation_source" | "scheduled_run" | "legacy_source" | "not_shared_identity_owner" | "source_audience_changed"; supported?: ("task_page" | "conversation")[] }) { super(code); this.name = "SelfExecutionError"; }
+  constructor(readonly code: SelfErrorCode, readonly details?: { current_revision?: number; reason?: "no_conversation_source" | "scheduled_run" | "legacy_source" | "not_shared_identity_owner" | "source_audience_changed"; supported?: ("task_page" | "conversation" | "initiator" | "agent_thread")[] }) { super(code); this.name = "SelfExecutionError"; }
 }
 
 export const ownerMessageArgsSchema = z.object({ text: z.string().min(1).max(16000).refine(s => s.trim().length > 0 && !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(s)), idempotency_key: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/) }).strict();
@@ -55,13 +55,13 @@ const expectedRevision = z.number().int().positive();
 export const scheduleCreateArgsSchema = z.object({
   message: z.string().min(1).max(8_192),
   schedule: z.record(z.string(), z.unknown()),
-  destination: z.enum(["task_page", "conversation", "initiator"]).optional(),
+  destination: z.enum(["task_page", "conversation", "initiator", "agent_thread"]).optional(),
 }).strict();
 export const scheduleUpdateArgsSchema = z.object({
   schedule_id: scheduleId, expected_revision: expectedRevision,
   patch: z.object({
     message: z.string().min(1).max(8_192).optional(), schedule: z.record(z.string(), z.unknown()).optional(),
-    destination: z.enum(["task_page", "conversation", "initiator"]).optional(),
+    destination: z.enum(["task_page", "conversation", "initiator", "agent_thread"]).optional(),
   }).strict().refine(value => Object.values(value).some(entry => entry !== undefined), "empty_patch"),
 }).strict();
 export const scheduleRevisionArgsSchema = z.object({ schedule_id: scheduleId, expected_revision: expectedRevision }).strict();
@@ -69,7 +69,7 @@ export const scheduleGetArgsSchema = z.object({ schedule_id: scheduleId }).stric
 export const scheduleHistoryArgsSchema = z.object({ schedule_id: scheduleId, limit: z.number().int().min(1).max(20).optional() }).strict();
 export const runInBackgroundArgsSchema = z.object({
   mission: z.string().min(1).max(8_192),
-  report_to: z.enum(["conversation", "initiator", "task_page"]).optional(),
+  report_to: z.enum(["conversation", "initiator", "task_page", "agent_thread"]).optional(),
 }).strict();
 export const twinContextArgsSchema = z.object({
   twin_id: z.string().uuid().optional(), group_id: z.string().uuid().optional(),
@@ -130,7 +130,7 @@ export const selfDescribeResultSchema = z.object({
     /** MCP servers in the owner's scope (knowledge-profile servers excluded); `mounted` = mounted on this Agent. Owner runs only. */
     mcp_servers: z.array(z.object({ id: short, label: short, read_only: z.boolean(), mounted: z.boolean() }).strict()).max(32).optional(),
   }).strict(),
-  source: z.object({ provider: z.enum(["web", "dingtalk", "workbench", "routine", "agent", "a2a", "digital_twin", "mcp", "connector"]), schedule_destinations: z.array(z.enum(["task_page", "conversation", "initiator"])).max(3).optional() }).strict(),
+  source: z.object({ provider: z.enum(["web", "dingtalk", "workbench", "routine", "agent", "a2a", "digital_twin", "mcp", "connector"]), schedule_destinations: z.array(z.enum(["task_page", "conversation", "initiator", "agent_thread"])).max(4).optional() }).strict(),
   available_operations: z.array(short).max(128),
   unavailable: z.array(z.object({ op: short, code: z.enum(SELF_ERROR_CODES) }).strict()).max(128),
 }).strict().refine(value => Buffer.byteLength(JSON.stringify(value), "utf8") <= SELF_RESULT_MAX_BYTES, "self_result_too_large");

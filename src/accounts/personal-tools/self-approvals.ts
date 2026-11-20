@@ -156,7 +156,7 @@ const LABELS: Record<string, string> = {
 };
 /** The outcome of an applied model-origin Change decided after its run ended: the write is done, the run was not told. */
 const APPLIED_RUN_ENDED = "你已批准，操作已执行；提议它的运行已结束，没有收到通知。";
-const INTERRUPTED_OUTCOME = "Console 重启时这项操作正在执行，结果不确定；请检查配置后再决定是否让 Agent 重新提出。";
+const INTERRUPTED_OUTCOME = "VoxLoom 重启时这项操作正在执行，结果不确定；请检查配置后再决定是否让 Agent 重新提出。";
 const OUTCOMES: Record<Exclude<SelfApprovalState, "pending" | "approved">, string> = {
   applied: "你已批准，操作已执行；配置类变更对之后的运行生效。",
   rejected: "你已拒绝，未做任何修改。",

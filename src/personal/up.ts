@@ -45,6 +45,8 @@ export interface UpOptions {
   exitWithParent?: boolean;
   /** Inherit the user's host OS environment directly (default: `true` in personal mode; pass `false` for `--isolated-cli`). */
   hostEnv?: boolean;
+  /** Serve the built-in browser Console Web UI (`false` via `--no-web-ui` or `VOXLOOM_NO_WEB_UI=1`). */
+  serveWebUi?: boolean;
   /** Resolves when the process should stop (signals); `exitWithParent` adds stdin EOF to it. */
   shutdown: () => Promise<void>;
   /** Environment for the executor link lookup and the child's inherited settings. */
@@ -186,12 +188,13 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
     }
     if (!external) layout = prepareLocalExecutor(paths.root);
     const hostEnv = !external && options.hostEnv !== false;
+    const serveWebUi = options.serveWebUi ?? (env.VOXLOOM_NO_WEB_UI !== "1");
     const resolvedEnv = await resolveHostEnv({ env, hostEnv });
     const hostEnvironment = inspectHostEnvironment({ hostEnv, env: resolvedEnv });
     const a2aIngress = personalA2aIngress(env);
     // 2. Console on loopback only, registration closed while we run.
     host = await startAdminConsole({
-      paths, hostname: "127.0.0.1", port: options.port ?? DEFAULT_CONSOLE_PORT, registration: "closed", hostEnvironment,
+      paths, hostname: "127.0.0.1", port: options.port ?? DEFAULT_CONSOLE_PORT, registration: "closed", hostEnvironment, serveWebUi,
       ...(a2aIngress === undefined ? {} : { a2aIngress: { ...a2aIngress, ownerId: owner.accountId } }),
       ...(layout === null ? {} : { executor: { mode: "local" as const, linkDir: layout.linkDir, linkGroupGid: layout.linkGroupGid, secretFile: layout.secretFile } }),
     });
@@ -247,7 +250,7 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
         `  model:    ${ready.model}${model ? "" : `\n    no shared model yet; add one with:\n    ${modelFixText(paths)}`}`,
         `  agent:    ${agent ?? "none (could not create the default Agent)"}`,
         `  host env: ${hostEnvironment.mode}${hostEnvironment.mode === "host" && hostEnvironment.detectedTools.length > 0 ? ` (${hostEnvironment.detectedTools.map(t => t.cli).join(", ")})` : ""}`,
-        `  console:  ${host.openUrl}`,
+        serveWebUi ? `  console:  ${host.openUrl}` : "  web ui:   disabled",
         "  try:      voxloom ask \"hello\"",
         "",
       ].join("\n"));

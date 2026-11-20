@@ -67,6 +67,8 @@ import { isShareLevel, shareLevelRank } from "../../share-source.ts";
 import type { PersonalPluginHttpService } from "./plugin-http-contract.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { API_CONVERSATION_ID, apiConversationOf, apiConversationSessionKey, apiConversationSourceId } from "./api-conversation.ts";
+import { contentDigest, decide } from "./attention-policy.ts";
+import { destinationKey } from "./attention-store.ts";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import {
@@ -2093,9 +2095,9 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   /** The caller's Agent API conversation runs, newest first (all conversations, or the one named); bounded by `limit` rows. */
-  apiConversationRequests(userId: string, limit: number, conversation?: string): PersonalAdmittedRequest[] {
+  apiConversationRequests(userId: string, limit: number, conversation?: string, options?: { includeRoutine?: boolean }): PersonalAdmittedRequest[] {
     if (!this.#isUserEnabled(userId)) return fail("NOT_FOUND");
-    return guarded(() => this.#store.listApiConversationRequests(userId, limit, conversation));
+    return guarded(() => this.#store.listApiConversationRequests(userId, limit, conversation, options));
   }
 
   /**
@@ -2808,7 +2810,10 @@ export class PersonalToolsService implements PersonalHttpService {
     const result = await this.#admitAndStart(userId, { agent: input.agent, input: input.input, idempotencyKey: occurrence }, (data) => {
       const policy = this.#resolveAgent(userId, data.agent);
       if (policy === null) fail("UNAVAILABLE");
-      return { policy, source: { provider: "routine", connectionScope: `routine:${input.scheduleId}`, conversationId: userId, messageId: occurrence } };
+      const conversationId = scheduled?.destination.kind === "agent_thread"
+        ? apiConversationSourceId(scheduled.destination.conversationId)
+        : userId;
+      return { policy, source: { provider: "routine", connectionScope: `routine:${input.scheduleId}`, conversationId, messageId: occurrence } };
     }, undefined, undefined, undefined, { requester: { kind: "schedule", scheduleId: input.scheduleId },
       schedule: { scheduleId: input.scheduleId, scheduledFor: input.scheduledFor, userId } });
     if (scheduled) {
@@ -4629,11 +4634,62 @@ export class PersonalToolsService implements PersonalHttpService {
     try {
       const userId = principalAccountId(tracked.authority);
       const origin = this.#store.readRequest(userId, tracked.requestId).source.schedule;
-      if (origin === undefined || this.schedules().occurrence(origin.scheduleId, origin.scheduledFor)?.destination.kind !== "task_page") return;
+      const destKind = origin === undefined ? undefined : this.schedules().occurrence(origin.scheduleId, origin.scheduledFor)?.destination.kind;
+      if (origin === undefined || (destKind !== "task_page" && destKind !== "agent_thread")) return;
       if (!this.schedules().recordSilent(origin.scheduleId, origin.scheduledFor)) return;
       this.recordChannelStep(userId, tracked.requestId, { kind: "channel.schedule_delivery", title: "定时任务投递结果", detail: { outcome: "silent" } });
       this.schedules().markDeliveryTraced(origin.scheduleId, origin.scheduledFor);
     } catch { /* the occurrence stays recorded as delivered: its result is on the task page */ }
+  }
+  #settleAgentThreadSchedule(tracked: Tracked, final: Final, reason: string): void {
+    if (tracked.authority.requester.kind !== "schedule") return;
+    try {
+      const userId = principalAccountId(tracked.authority);
+      const origin = this.#store.readRequest(userId, tracked.requestId).source.schedule;
+      if (origin === undefined) return;
+      const occurrence = this.schedules().occurrence(origin.scheduleId, origin.scheduledFor);
+      if (!occurrence || occurrence.destination.kind !== "agent_thread" || occurrence.deliveryOutcome !== "pending") return;
+      const recordOutcome = (outcome: Exclude<import("./schedule-store.ts").ScheduleDeliveryOutcome, "pending">) => {
+        if (!this.schedules().recordDelivery(origin.scheduleId, origin.scheduledFor, outcome)) return;
+        if (this.schedules().deliveryNeedsTrace(origin.scheduleId, origin.scheduledFor)) {
+          this.recordChannelStep(userId, tracked.requestId, { kind: "channel.schedule_delivery", title: "定时任务投递结果", detail: { outcome } });
+          this.schedules().markDeliveryTraced(origin.scheduleId, origin.scheduledFor);
+        }
+      };
+      if (final !== "completed") {
+        recordOutcome(reason === "schedule_execution_binding_changed" ? "fallback:binding_invalid:schedule_execution_binding_changed" : `fallback:run_${final}`);
+        return;
+      }
+      const schedule = occurrence.schedule;
+      if (!schedule?.enabled || schedule.userId !== userId) {
+        recordOutcome("fallback:binding_invalid:schedule_changed");
+        return;
+      }
+      const text = tracked.result?.text ?? null;
+      if (schedule.schedule.kind !== "once" && text !== null && text.trim() !== "") {
+        const attention = this.schedules().attention();
+        const destKey = destinationKey(occurrence.destination);
+        const family = schedule.scheduleId;
+        const policy = attention.policyFor(schedule.ownerAccountId, schedule.agentId, schedule.scheduleId);
+        const now = Date.now();
+        const digest = contentDigest(text);
+        const decision = decide(policy, { kind: "notify", proactive: true }, {
+          now, timezone: schedule.timezone, digest, told: attention.told(destKey, family), arrivedAt: now, deferredUntil: null, peers: { inFlight: 0, ready: 0 },
+        });
+        if (decision.action === "suppress") {
+          this.#note({ userId, requestId: tracked.requestId }, "attention.suppressed", "重复提醒已抑制", { reason: decision.reason, window_hours: policy.repeatSuppression.windowHours });
+          recordOutcome("suppressed");
+          return;
+        }
+        if (decision.action === "defer_until" && decision.reason === "quiet_hours") {
+          this.#note({ userId, requestId: tracked.requestId }, "attention.deferred", "免打扰时段延后提醒", { reason: "quiet_hours", until: decision.until });
+          recordOutcome("deferred");
+          return;
+        }
+        attention.recordTold(destKey, family, digest, now);
+      }
+      recordOutcome("delivered");
+    } catch { /* best effort settlement */ }
   }
   /** The reason code the task's terminal event carries (a failed task's `reasonCode`); null when there is none or the log is unreadable. */
   #terminalReason(taskId: string): string | null {
@@ -4645,6 +4701,15 @@ export class PersonalToolsService implements PersonalHttpService {
   }
   /** Present once the task is final or waiting; absent while it is queued or running. */
   #outcomeKindOf(taskId: string, source: PersonalRequestSource, status: PersonalTaskView["status"], text: string | null): { outcomeKind?: RunOutcomeKind } {
+    if (status === "completed" && source.schedule !== undefined) {
+      try {
+        const occurrence = this.schedules().occurrence(source.schedule.scheduleId, source.schedule.scheduledFor);
+        if (occurrence?.destination.kind === "agent_thread"
+          && (occurrence.deliveryOutcome === "suppressed" || occurrence.deliveryOutcome === "silent" || occurrence.deliveryOutcome === "deferred" || occurrence.deliveryOutcome.startsWith("merged:"))) {
+          return { outcomeKind: "silent" };
+        }
+      } catch { /* fallback to standard calculation */ }
+    }
     let loopCycle = false;
     if (status === "completed" && source.schedule === undefined) { try { loopCycle = this.#store.loops().byCycleRequest(taskId) !== null; } catch { /* not a loop cycle */ } }
     // A twin task's result may be held as a draft for the owner, or deliberately not sent (the twin store is the authority).
@@ -4715,6 +4780,7 @@ export class PersonalToolsService implements PersonalHttpService {
       this.#cancelRunningDescendants(initiator, tracked.requestId),
     ]).then(() => undefined).catch(() => undefined);
     this.#terminalFollowups.add(followup); void followup.finally(() => this.#terminalFollowups.delete(followup));
+    this.#settleAgentThreadSchedule(tracked, final, reason);
     this.#note(tracked, "task.finished", final === "completed" ? "本轮运行已结束" : final === "cancelled" ? `任务已取消：${reason}` : `任务失败：${reason}`,
       { final, reason, ...(tracked.runtimeRunId === null ? {} : { run_id: tracked.runtimeRunId }), replies: tracked.replies },
       final === "completed" ? "info" : final === "cancelled" ? "warn" : "error");

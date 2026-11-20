@@ -195,7 +195,7 @@ export async function executeControlTool(name: string, args: Record<string, unkn
           const summary = `将 Agent ${name} 的发布范围从 ${before} 扩大到 ${audience}${widensToAnonymous ? "，并开启匿名执行" : ""}`;
           const proposal: ControlProposal = { tool: "publish_agent", args: { ...args }, agentId: ref.agentId, summary, items };
           return toolError("confirmation_required",
-            "Widening an entry beyond granted or enabling anonymous execution needs the owner's confirmation. Ask the owner to run `voxloom my publish ...` in an interactive terminal or use the Console.", { proposal });
+            "Widening an entry beyond granted or enabling anonymous execution needs the owner's confirmation. Ask the owner to approve it in the app or run `voxloom my publish ...` in an interactive terminal.", { proposal });
         }
         const plugins = args.plugins === undefined ? [] : args.plugins;
         const mcp = args.mcp === undefined ? [] : args.mcp;
@@ -434,7 +434,7 @@ export async function executeControlTool(name: string, args: Record<string, unkn
       case "add_mcp_server_with_token": {
         if (principal.guest === true) return toolError("scope_required", "Adding an MCP server requires a management-preset credential.");
         // The door rule (gateOwnerFields) has already held a call without the owner's approval and token as a Change.
-        if (context.ownerConfirmed !== true || context.ownerFields === undefined) return toolError("fields_required", "This operation needs a value only the owner can supply; use the app or Console.");
+        if (context.ownerConfirmed !== true || context.ownerFields === undefined) return toolError("fields_required", "This operation needs a value only the owner can supply; finish it in the app.");
         return executeAddMcpServerWithToken(args, context.ownerFields, input => service.addMcpServer(principal.userId, input));
       }
       case "remove_mcp_server": {

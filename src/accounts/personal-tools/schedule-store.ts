@@ -19,6 +19,7 @@ const MISSED_SCAN_LIMIT = 1_000;
 const bindingText = z.string().min(1).max(512);
 export const scheduleDestinationSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("task_page") }).strict(),
+  z.object({ kind: z.literal("agent_thread"), conversationId: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/u) }).strict(),
   z.object({ kind: z.literal("conversation"), provider: z.literal("dingtalk"), installationId: bindingText, connectionId: bindingText,
     connectionScope: bindingText, hostAccountId: bindingText, conversationId: bindingText, conversationKind: z.enum(["direct", "group"]), deliveryTarget: z.literal("initiator").optional(), robotCode: bindingText.optional(),
     executionBinding: z.object({ epoch: z.number().int().nonnegative(), mode: z.enum(["none", "mcp", "mcp_shared_only", "account"]), shareSourceAccountId: bindingText.nullable() }).strict().optional(),
@@ -40,11 +41,15 @@ export type ScheduleDeliveryOutcome = "pending" | "delivered" | "silent" | "supp
  * `pending`, so every send fence keeps working) and is never written.
  */
 /** Public projections disclose only the conversation kind and last four characters, never addressing identities. */
-export const scheduleDestinationViewSchema = z.discriminatedUnion("kind", [z.object({ kind: z.literal("task_page") }).strict(),
-  z.object({ kind: z.literal("conversation"), provider: z.literal("dingtalk"), conversationKind: z.enum(["direct", "group"]), deliveryTarget: z.literal("initiator").optional(), conversationId: z.string().regex(/^…[\s\S]{1,8}$/u).max(9), consentAt: z.number().int().nonnegative() }).strict()]);
+export const scheduleDestinationViewSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("task_page") }).strict(),
+  z.object({ kind: z.literal("agent_thread"), conversationId: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/u) }).strict(),
+  z.object({ kind: z.literal("conversation"), provider: z.literal("dingtalk"), conversationKind: z.enum(["direct", "group"]), deliveryTarget: z.literal("initiator").optional(), conversationId: z.string().regex(/^…[\s\S]{1,8}$/u).max(9), consentAt: z.number().int().nonnegative() }).strict(),
+]);
 export type ScheduleDestinationView = z.infer<typeof scheduleDestinationViewSchema>;
 export function scheduleDestinationView(destination: ScheduleDestination): ScheduleDestinationView {
-  return destination.kind === "task_page" ? destination : { kind: "conversation", provider: "dingtalk", conversationKind: destination.deliveryTarget === "initiator" ? "direct" : destination.conversationKind,
+  if (destination.kind === "task_page" || destination.kind === "agent_thread") return destination;
+  return { kind: "conversation", provider: "dingtalk", conversationKind: destination.deliveryTarget === "initiator" ? "direct" : destination.conversationKind,
     ...(destination.deliveryTarget === "initiator" ? { deliveryTarget: destination.deliveryTarget } : {}), conversationId: `…${Array.from(destination.conversationId).slice(-4).join("")}`, consentAt: destination.consent.at };
 }
 export interface ScheduleRecord {
