@@ -60,7 +60,7 @@ function managementEntries(input: AgentAwarenessInput): string[] {
   return [...new Set(entries)];
 }
 
-const PRODUCT_SKILL_NAMES = ["voxloom-product-guide", "voxloom-self-management", "voxloom-connected-accounts", "voxloom-coding-delivery"] as const;
+const PRODUCT_SKILL_NAMES = ["voxloom-product-guide", "voxloom-self-management", "voxloom-connected-accounts", "voxloom-coding-delivery", "bot-designer"] as const;
 
 function productSurface(input: AgentAwarenessInput): boolean {
   return isVoxloomProductTurn(input.message ?? "");

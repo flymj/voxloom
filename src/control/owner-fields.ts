@@ -5,11 +5,18 @@
  * like `ownerConfirmed`), are used once by the executor and are never stored, shown, logged or echoed.
  */
 import { AGENT_API_CHANGES } from "../agents/api/contract.ts";
+import { readAccountIntegrationSettings } from "../config/account-integrations.ts";
 import { secretRules } from "../knowledge/memory-lifecycle.ts";
 import { CONTROL_TOOLS, toolError, type ControlToolSpec, type OwnerField, type ToolOutcome } from "./catalog.ts";
 import { checkModelProviderArgs, modelProviderProposal, rotateProviderKeyProposal } from "./model-provider-tool.ts";
 import { checkMcpTokenArgs, mcpTokenProposal } from "./mcp-token-tool.ts";
 import { checkImportA2aArgs, importA2aProposal } from "./a2a-tools.ts";
+import {
+  checkAddStdioMcpArgs,
+  checkMcpHeadersArgs,
+  mcpHeadersProposal,
+  mcpStdioProposal,
+} from "./mcp-chat-tools.ts";
 import { tOneProposal } from "./t-one-model-provider.ts";
 import type { ControlContext, ControlProposal } from "./execute.ts";
 
@@ -18,9 +25,20 @@ export const OWNER_FIELDS_MAX: number = AGENT_API_CHANGES.fieldsMax;
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
-export const fieldsToolSpec = (name: string): (ControlToolSpec & { fields: readonly OwnerField[] }) | null => {
+export const fieldsToolSpec = (name: string): ControlToolSpec | null => {
   const spec = CONTROL_TOOLS.find(tool => tool.name === name);
-  return spec !== undefined && spec.fields !== undefined && spec.fields.length > 0 ? spec as ControlToolSpec & { fields: readonly OwnerField[] } : null;
+  if (spec === undefined) return null;
+  if ((spec.fields !== undefined && spec.fields.length > 0) || spec.dynamicFields !== undefined) return spec;
+  return null;
+};
+
+/** The declarations the host freezes with a Change: static catalog fields or argument-derived dynamic fields. */
+export const fieldsForToolArgs = (
+  spec: Pick<ControlToolSpec, "fields" | "dynamicFields">,
+  args: Record<string, unknown>,
+): OwnerField[] => {
+  const source = spec.fields !== undefined && spec.fields.length > 0 ? spec.fields : (spec.dynamicFields?.(args) ?? []);
+  return source.map(field => ({ name: field.name, label: field.label, secret: true as const }));
 };
 
 /** The declarations the host freezes with a Change: copied from the catalog, never from a caller. */
@@ -30,9 +48,24 @@ export const declaredFields = (spec: Pick<ControlToolSpec, "fields">): OwnerFiel
  * Whether a model's or an app's arguments try to carry the secret: a property named like a declared field (any case, any `_`/`-`), or,
  * for a model, a string anywhere in the arguments that the memory secret detector flags. Reports a rule or a name, never a value.
  */
-export function secretInArguments(spec: { fields?: readonly OwnerField[] | undefined }, args: Record<string, unknown>, model: boolean): string | null {
+export function secretInArguments(
+  spec: { name?: string; fields?: readonly OwnerField[] | undefined; dynamicFields?: ((args: Record<string, unknown>) => readonly OwnerField[]) | undefined },
+  args: Record<string, unknown>,
+  model: boolean,
+): string | null {
   const squash = (text: string): string => text.toLowerCase().replace(/[_\-\s]/gu, "");
-  const declared = new Set((spec.fields ?? []).map(field => squash(field.name)));
+  const dynamic = spec.dynamicFields?.(args) ?? [];
+  const declared = new Set([...(spec.fields ?? []), ...dynamic].map(field => squash(field.name)));
+  if (spec.name === "add_mcp_server_with_headers") {
+    declared.add("secretheaders");
+    declared.add("secretheader");
+    declared.add("bearertoken");
+  }
+  if (spec.name === "add_stdio_mcp_server") {
+    declared.add("secretenv");
+    declared.add("secretenvs");
+    declared.add("bearertoken");
+  }
   const walk = (value: unknown, depth: number): string | null => {
     if (depth > 6) return null;
     if (typeof value === "string") return model && secretRules("", value).length > 0 ? "credential_like_value" : null;
@@ -67,7 +100,7 @@ export function secretRefusedCall(operation: string, args: unknown): boolean {
 }
 
 /** Names of the tools that take owner-supplied fields (a call to one may carry a secret; its arguments are never recorded when it does). */
-export const fieldsToolNames = (): string[] => CONTROL_TOOLS.filter(tool => tool.fields !== undefined && tool.fields.length > 0).map(tool => tool.name);
+export const fieldsToolNames = (): string[] => CONTROL_TOOLS.filter(tool => (tool.fields !== undefined && tool.fields.length > 0) || tool.dynamicFields !== undefined).map(tool => tool.name);
 
 export const SECRET_ARGUMENT_MESSAGE = "A secret such as an API key is never an argument and must not appear in a message. Call again without it: the owner types it into the approval form in the app.";
 
@@ -112,9 +145,60 @@ const PREPARE: Record<string, (args: Record<string, unknown>, context: ControlCo
     const checked = checkMcpTokenArgs(args);
     return checked.ok ? mcpTokenProposal(checked.value) : checked.error;
   },
+  add_mcp_server_with_headers: (args) => {
+    const checked = checkMcpHeadersArgs(args);
+    return checked.ok ? mcpHeadersProposal(checked.value) : checked.error;
+  },
+  add_stdio_mcp_server: (args, context) => {
+    if (context.allowStdioMcp !== true) {
+      return toolError("unavailable", "Local stdio MCP servers are only available in personal host-env mode.");
+    }
+    const checked = checkAddStdioMcpArgs(args);
+    return checked.ok ? mcpStdioProposal(checked.value) : checked.error;
+  },
   import_a2a_agent_with_key: (args) => {
     const checked = checkImportA2aArgs(args);
     return checked.ok ? importA2aProposal(checked.value, true) : checked.error;
+  },
+  set_integration_key: (args, context) => {
+    const provider = args.provider;
+    if (provider !== "brave" && provider !== "exa" && provider !== "qca") {
+      return toolError("invalid_arguments", "provider must be brave, exa, or qca.");
+    }
+    let endpoint: string | undefined;
+    if (args.qcaEndpoint !== undefined) {
+      if (provider !== "qca") return toolError("invalid_arguments", "qcaEndpoint is only valid when provider is qca.");
+      if (typeof args.qcaEndpoint !== "string") return toolError("invalid_arguments", "qcaEndpoint must be a string.");
+      const trimmed = args.qcaEndpoint.trim();
+      if (trimmed !== "") {
+        try {
+          const parsed = new URL(trimmed);
+          if (parsed.protocol !== "https:" || parsed.username || parsed.password || trimmed.includes("?") || trimmed.includes("#")) {
+            return toolError("invalid_arguments", "qcaEndpoint must be an https URL without credentials, query, or hash.");
+          }
+          endpoint = `${parsed.origin}${parsed.pathname.replace(/\/+$/u, "")}`;
+        } catch {
+          return toolError("invalid_arguments", "qcaEndpoint must be a valid https URL.");
+        }
+      } else {
+        endpoint = "";
+      }
+    }
+    const current = context.platform ? readAccountIntegrationSettings(context.platform.paths) : null;
+    const configured = current === null ? false
+      : provider === "brave" ? current.braveApiKeyConfigured
+      : provider === "exa" ? current.exaApiKeyConfigured
+      : current.qcaTokenConfigured;
+    const items: ControlProposal["items"] = [
+      { key: `integration:${provider}`, label: `${provider.toUpperCase()} 密钥`, before: configured ? "已配置（将被替换）" : "未配置", after: "由你填写并保存" },
+      ...(endpoint === undefined ? [] : [{ key: "qcaEndpoint", label: "QCA 接口地址", before: current?.qcaEndpoint || "未设置", after: endpoint || "清空" }]),
+    ];
+    return {
+      tool: "set_integration_key",
+      args: { provider, ...(endpoint === undefined ? {} : { qcaEndpoint: endpoint }) },
+      summary: `配置 ${provider.toUpperCase()} 集成密钥`,
+      items,
+    };
   },
 };
 
@@ -126,6 +210,16 @@ const PREPARE: Record<string, (args: Record<string, unknown>, context: ControlCo
 export function gateOwnerFields(name: string, args: Record<string, unknown>, context: ControlContext): ToolOutcome | null {
   const spec = fieldsToolSpec(name);
   if (spec === null) return null;
+  const resolvedFields = fieldsForToolArgs(spec, args);
+  if (resolvedFields.length === 0) {
+    // Dynamic-field tools with no secret fields requested (e.g., add_stdio_mcp_server without secretEnvNames)
+    // still refuse secret-like arguments in chat, then fall through to gateConfirmTier.
+    const channel = context.principal.channel;
+    if ((channel === "chat" || channel === "app") && context.ownerConfirmed !== true && secretInArguments(spec, args, channel === "chat") !== null) {
+      return toolError("secret_detected", SECRET_ARGUMENT_MESSAGE);
+    }
+    return null;
+  }
   if (context.ownerConfirmed === true && context.ownerFields !== undefined) return null;
   const channel = context.principal.channel;
   if (channel !== "chat" && channel !== "app") {
@@ -136,6 +230,6 @@ export function gateOwnerFields(name: string, args: Record<string, unknown>, con
   const prepared = PREPARE[name]?.(args, context);
   if (prepared === undefined) return toolError("internal_error", "The operation could not be completed.");
   if (!("tool" in prepared)) return prepared;
-  const proposal: ControlProposal = { ...prepared, fields: declaredFields(spec) };
+  const proposal: ControlProposal = { ...prepared, fields: resolvedFields };
   return toolError("confirmation_required", "This change needs the owner's approval and a value only they can supply. It is applied after they finish it in the app; do not repeat the call.", { proposal });
 }

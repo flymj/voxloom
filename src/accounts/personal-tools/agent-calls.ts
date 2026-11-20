@@ -12,7 +12,7 @@ import { AGENT_ARTIFACT_LIMITS } from "./agent-artifact-protocol.ts";
 import {
   AGENT_CALL_FIND_LIMIT_DEFAULT, AGENT_CALL_LIMITS, AGENT_CALL_LIST_BUDGET_BYTES, AgentCallError, agentCallArgsSchemas, agentCallDescribeResultSchema,
   agentCallFindResultSchema, agentCallListResultSchema, agentCallStatusSchema, isTerminalCallState,
-  type AgentCallErrorCode, type AgentCallExecutionPort, type AgentCallOperation, type AgentCallState, type AgentCallStatus,
+  type AgentCallErrorCode, type AgentCallExecutionPort, type AgentCallOperation, type AgentCallState, type AgentCallStatus, type DryRunBlockedWrite,
 } from "./agent-call-protocol.ts";
 import type { ArtifactGrantSource, ArtifactRecord } from "./artifact-store.ts";
 import type { TeamRole, TeamSnapshot } from "./team-snapshot.ts";
@@ -121,7 +121,8 @@ export interface AgentCallCoordinatorOptions {
   globalLimits?: () => { maxChildrenPerTask: number; maxDepth: number };
   startChild(input: { userId: string; parent: AgentCallParentIdentity & { requestId: string; deadlineAt: number | null }; callId: string; target: AgentKey; message: string;
     /** Pre-assigned id the child task must be admitted under (so input grants exist before it runs). */ requestId: string;
-    /** The child outlives the parent's run: it must not be tied to the parent's authority, and `parent.deadlineAt` is its own runtime ceiling rather than the parent's clock. */ detached?: boolean }): Promise<{ childRequestId: string }>;
+    /** The child outlives the parent's run: it must not be tied to the parent's authority, and `parent.deadlineAt` is its own runtime ceiling rather than the parent's clock. */ detached?: boolean;
+    /** Dry-run test mode: read-only capabilities only, mutating calls blocked and recorded. */ dryRun?: boolean }): Promise<{ childRequestId: string }>;
   replyChild(userId: string, childRequestId: string, message: string): Promise<void>;
   cancelChild(userId: string, childRequestId: string): Promise<void>;
   remote?: RemoteAgentCalls;
@@ -129,6 +130,7 @@ export interface AgentCallCoordinatorOptions {
   outboundFiles?: AgentCallOutboundFiles;
   now?: () => number;
   detached?: DetachedHost;
+  readDryRunBlocked?: (childRequestId: string) => DryRunBlockedWrite[];
 }
 /**
  * Who is calling and under which team: the identity every directory decision is made from. `role` is null exactly when `team` is.
@@ -177,6 +179,8 @@ export class AgentCallCoordinator {
   readonly #observed = new Set<string>();
   /** Detached calls cancelled by the host because their lead was cancelled: nobody is told. */
   readonly #silent = new Set<string>();
+  /** Calls submitted with `dry_run: true`, so #status always attaches `blocked_writes`. */
+  readonly #dryRunCalls = new Set<string>();
 
   constructor(options: AgentCallCoordinatorOptions) {
     this.#o = options; this.#now = options.now ?? Date.now;
@@ -208,7 +212,7 @@ export class AgentCallCoordinator {
       case "describe": return this.#describe(parent, args.target);
       case "call": case "submit": {
         if (!parent.isLive()) fail("agent_call_unavailable");
-        const record = await this.#create(parent, args.target, args.message, context.toolCallId, args.data, args.artifacts, operation === "submit" && args.detached === true);
+        const record = await this.#create(parent, args.target, args.message, context.toolCallId, args.data, args.artifacts, operation === "submit" && args.detached === true, args.dry_run === true);
         if (operation === "submit" || isTerminalCallState(record.state)) return this.#seen(this.#status(record), record.detached && operation === "submit");
         return await this.#wait(parent, record, args.wait_seconds, context.signal);
       }
@@ -348,8 +352,11 @@ export class AgentCallCoordinator {
   // ------------------------------------------------------------------ call / dedup / limits
 
   async #create(parent: AgentCallParent, targetArg: { agent_id: string; owner_account_id?: string }, rawMessage: string, toolCallId: string,
-    data: Record<string, unknown> | undefined, artifactArgs: string[] | undefined, detached = false): Promise<AgentCallRecord> {
+    data: Record<string, unknown> | undefined, artifactArgs: string[] | undefined, detached = false, dryRun = false): Promise<AgentCallRecord> {
     const agent = this.#resolveTarget(parent, targetArg);
+    if (dryRun && (detached || parent.surface !== undefined || agent.kind === "a2a" || agent.delegation !== undefined || agent.consult !== undefined)) {
+      fail("agent_call_not_permitted");
+    }
     if (detached && (this.#o.detached === undefined || parent.detachedLead !== true || parent.surface !== undefined || agent.kind === "a2a" || agent.noDetach === true)) fail("agent_call_detached_unavailable");
     // Handing over is checked before any state is created. External Agents get text/json revisions as message parts and
     // files as a link or inline bytes; links are issued only once the call exists (they are bound to its id).
@@ -415,7 +422,8 @@ export class AgentCallCoordinator {
       const childRequestId = randomUUID();
       grantedFor = childRequestId;
       this.#grantInput(revisions, childRequestId, record.callId);
-      const child = await this.#o.startChild({ userId: parent.userId, parent: { requestId: parent.requestId, agent: parent.agent, team: parent.team, role: parent.role, deadlineAt, ...(parent.surface === undefined ? {} : { surface: parent.surface }) }, callId: record.callId, target, message, requestId: childRequestId, ...(record.detached ? { detached: true } : {}) });
+      if (dryRun) this.#remember(this.#dryRunCalls, record.callId);
+      const child = await this.#o.startChild({ userId: parent.userId, parent: { requestId: parent.requestId, agent: parent.agent, team: parent.team, role: parent.role, deadlineAt, ...(parent.surface === undefined ? {} : { surface: parent.surface }) }, callId: record.callId, target, message, requestId: childRequestId, ...(record.detached ? { detached: true } : {}), ...(dryRun ? { dryRun: true } : {}) });
       if (child.childRequestId !== childRequestId) throw new Error("child_request_id_mismatch");
       this.#guard(() => { store.bindChild(record.callId, child.childRequestId, this.#now()); store.transition(record.callId, "running", { now: this.#now() }); });
       this.#replayEarly(record.callId, child.childRequestId);
@@ -865,12 +873,17 @@ export class AgentCallCoordinator {
   }
 
   #status(record: AgentCallRecord, stillWaiting = false): AgentCallStatus {
+    const blocked = record.childRequestId !== null && this.#o.readDryRunBlocked !== undefined
+      ? this.#o.readDryRunBlocked(record.childRequestId)
+      : undefined;
+    const isDryRun = this.#dryRunCalls.has(record.callId) || (blocked !== undefined && blocked.length > 0);
     const parsed = agentCallStatusSchema.safeParse({
       call_id: record.callId, target: { agent_id: record.targetAgentId, owner_account_id: record.targetOwnerAccountId }, state: record.state,
       ...(record.resultText !== null ? { result_text: record.resultText } : {}),
       ...(record.state === "input_required" && record.question !== null ? { question: record.question } : {}),
       ...(record.reason !== null ? { reason: record.reason } : {}),
       ...(stillWaiting ? { still_waiting: true } : {}), depth: record.depth, ...(record.detached ? { detached: true } : {}), ...this.#statusArtifacts(record),
+      ...(isDryRun ? { blocked_writes: (blocked ?? []).slice(0, 128) } : {}),
     });
     return parsed.success ? parsed.data : fail("agent_call_failed");
   }

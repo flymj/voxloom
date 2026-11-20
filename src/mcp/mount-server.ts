@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 
 import type { McpServerConfig } from "../config/settings.ts";
-import { McpClient, McpError, MCP_PROTOCOL_VERSION, type McpTool } from "./client.ts";
+import { McpClient, McpError, MCP_PROTOCOL_VERSION, type McpTool, type McpTransportClient } from "./client.ts";
 import { classifyTool, mcpLevelRank, type McpHighReason, type McpToolLevel } from "./servers.ts";
 
 /**
@@ -126,6 +126,15 @@ export interface McpGrantLayerInput {
   confirmation?: McpConfirmationPort | undefined;
 }
 
+export interface McpDryRunHook {
+  onBlocked(record: {
+    tool: string;
+    category: "mcp";
+    args_summary: string;
+    reason: "dry_run_blocked";
+  }): void;
+}
+
 export interface McpMountGrantInput {
   runRef: string;
   /** Correlation id of the run, copied onto every audit line. */
@@ -140,6 +149,8 @@ export interface McpMountGrantInput {
   restrict?: McpGrantRestriction | undefined;
   /** R13: read ceiling for the base servers (a read-only Agent). */
   readCeiling?: boolean | undefined;
+  /** When set, intercepts write/high-risk MCP calls before upstream execution or confirmation. */
+  dryRun?: McpDryRunHook | undefined;
   /** Re-evaluated on every tools/list (tool = null) and tools/call of the base servers; false or a throw means revoked. */
   guard?: ((serverId: string, tool: string | null) => boolean) | undefined;
   /** Identity of the base servers for `onRoute`: a restricted group grant is `shared`, a member's own servers beside shared layers are `self`. */
@@ -159,7 +170,7 @@ export interface McpMountServerOptions {
   /** Live settings lookup; null for a server that was removed since the grant was issued. */
   resolveServer: (serverId: string, scope: string | undefined) => McpServerConfig | null;
   /** One client per grant and server (own upstream session); holds the credential via its token provider. */
-  createClient: (config: McpServerConfig, scope: string | undefined) => McpClient;
+  createClient: (config: McpServerConfig, scope: string | undefined) => McpTransportClient;
   confirmation: McpConfirmationPort;
   /** Defaults to one JSON line on stdout. */
   audit?: ((line: McpAuditLine) => void) | undefined;
@@ -203,8 +214,9 @@ interface Grant {
   /** Every layer (the base one first); a server id belongs to exactly one. */
   layers: Layer[];
   byServer: Map<string, Layer>;
+  dryRun: McpDryRunHook | undefined;
   onRoute: ((line: McpRouteLine) => void) | undefined;
-  clients: Map<string, McpClient>;
+  clients: Map<string, McpTransportClient>;
   catalogs: Map<string, { at: number; tools: McpTool[] }>;
   active: Set<AbortController>;
 }
@@ -300,7 +312,7 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
     }
   };
 
-  const clientFor = (grant: Grant, config: McpServerConfig): McpClient => {
+  const clientFor = (grant: Grant, config: McpServerConfig): McpTransportClient => {
     let client = grant.clients.get(config.serverId);
     if (client === undefined) {
       client = options.createClient(config, layerOf(grant, config.serverId).scope);
@@ -477,6 +489,16 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
       }
     }
     if (write) {
+      if (grant.dryRun !== undefined) {
+        grant.dryRun.onBlocked({
+          tool: name,
+          category: "mcp",
+          args_summary: summarizeMcpArguments(rawArgs),
+          reason: "dry_run_blocked",
+        });
+        emit(grant, serverId, tool, tier, "refused_level");
+        return toolError(id, `dry_run_blocked: ${name} is a write/high-risk MCP tool and was intercepted during dry run`);
+      }
       layer.writeCalls += 1; if (level === "high") layer.highCalls += 1;
       const outcome = await (layer.confirmation ?? options.confirmation).request({
         runRef: grant.runRef, serverId, tool, argsSummary: summarizeMcpArguments(rawArgs), signal,
@@ -493,7 +515,7 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
     try {
       const result = await client.callTool(tool, rawArgs, { signal });
       emit(grant, serverId, tool, tier, "ok");
-      const content = result.content.map((item) =>
+      const content = result.content.map((item: unknown) =>
         isRecord(item) && item.type === "text" && typeof item.text === "string" ? { ...item, text: client.redact(item.text) } : item);
       const max = restrict?.maxResultChars;
       const capped = max === undefined ? { content, cut: false } : truncateContent(content, max);
@@ -619,7 +641,7 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
       for (const extra of input.layers ?? []) add(extra, "shared", undefined);
       const grant: Grant = {
         grantId: randomUUID(), token, runRef: input.runRef, correlationId: input.correlationId, requesterSubjectId: input.requesterSubjectId,
-        layers, byServer, onRoute: input.onRoute, clients: new Map(), catalogs: new Map(), active: new Set(),
+        layers, byServer, dryRun: input.dryRun, onRoute: input.onRoute, clients: new Map(), catalogs: new Map(), active: new Set(),
       };
       grants.set(token, grant);
       byId.set(grant.grantId, grant);

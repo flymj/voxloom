@@ -9,12 +9,37 @@ export interface McpCredentialView {
   bearer: { configured: boolean; last4: string | null; updatedAt: number | null } | null;
   headers: Array<{ name: string; configured: boolean; last4: string | null; updatedAt: number | null }>;
   oauth: { configured: boolean; updatedAt: number | null } | null;
+  env?: Array<{ name: string; configured: boolean; last4: string | null; updatedAt: number | null }>;
 }
 
-type ConfigLike = Pick<McpServerConfig, "auth" | "secretHeaderNames">;
+type ConfigLike = {
+  transport?: "streamable-http" | "stdio" | undefined;
+  auth: McpServerConfig["auth"];
+  secretHeaderNames?: readonly string[] | undefined;
+  secretEnvNames?: readonly string[] | undefined;
+};
 
 /** Secret-free description of how complete the stored credential is for `config`. */
 export function mcpCredentialView(config: ConfigLike, credential: McpCredential | null): McpCredentialView {
+  if (config.transport === "stdio") {
+    const expectedEnv = config.secretEnvNames ?? [];
+    if (expectedEnv.length === 0) {
+      return { state: "not_needed", bearer: null, headers: [], oauth: null };
+    }
+    const envStored = credential?.kind === "env" ? credential : null;
+    const env = expectedEnv.map((name) => {
+      const stored = envStored?.env[name];
+      return {
+        name,
+        configured: stored !== undefined,
+        last4: stored === undefined ? null : envStored?.envMeta?.[name]?.last4 ?? null,
+        updatedAt: stored === undefined ? null : envStored?.envMeta?.[name]?.updatedAt ?? envStored?.updatedAt ?? null,
+      };
+    });
+    const parts = env.map((item) => item.configured);
+    const state: McpCredentialState = parts.every(Boolean) ? "configured" : parts.some(Boolean) ? "partial" : "missing";
+    return { state, bearer: null, headers: [], oauth: null, env };
+  }
   const bearerStored = credential?.kind === "bearer" ? credential : null;
   const oauthStored = credential?.kind === "oauth" ? credential : null;
   const bearer = config.auth.kind === "bearer"
@@ -45,9 +70,21 @@ export function mcpCredentialComplete(config: ConfigLike, credential: McpCredent
 
 /** Secret request headers to send with every call (empty when none). Read from the store at call time. */
 export function mcpSecretHeadersOf(config: ConfigLike, credential: McpCredential | null): Record<string, string> {
+  if (config.transport === "stdio") return {};
   const result: Record<string, string> = {};
   for (const name of config.secretHeaderNames ?? []) {
     const value = credential?.headers?.[name];
+    if (value !== undefined) result[name] = value;
+  }
+  return result;
+}
+
+/** Secret env variables for a stdio MCP server (empty when none). Read from the store at call time. */
+export function mcpSecretEnvOf(config: ConfigLike, credential: McpCredential | null): Record<string, string> {
+  if (config.transport !== "stdio" || credential?.kind !== "env") return {};
+  const result: Record<string, string> = {};
+  for (const name of config.secretEnvNames ?? []) {
+    const value = credential.env[name];
     if (value !== undefined) result[name] = value;
   }
   return result;

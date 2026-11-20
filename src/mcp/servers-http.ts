@@ -181,7 +181,7 @@ export function createMcpHttpHandler(ctx: McpHttpContext): (request: Request) =>
     const servers = visible();
     if (refresh !== null) {
       const configs = readSettings(ctx.paths).mcpServers.filter((config) =>
-        config.profile !== "knowloom" && needsProbe(config, ctx.credentials, cache, now(), refresh));
+        (config.transport !== "streamable-http" || config.profile !== "knowloom") && needsProbe(config, ctx.credentials, cache, now(), refresh));
       try {
         const queue = [...configs];
         const worker = async (): Promise<void> => {
@@ -309,7 +309,10 @@ export function createMcpHttpHandler(ctx: McpHttpContext): (request: Request) =>
     if (refused !== null) return refused;
     const all = readSettings(ctx.paths).mcpServers;
     const stored = all.find((item) => item.serverId === serverId);
-    if (stored?.profile === "knowloom") return fail(409, "already_exists", "This id is used by a knowledge source.");
+    if (stored?.transport === "streamable-http" && stored.profile === "knowloom") return fail(409, "already_exists", "This id is used by a knowledge source.");
+    if (stored !== undefined && stored.transport !== "streamable-http") {
+      return fail(409, "invalid_request", "A stdio MCP server cannot be replaced via streamable-http PUT.");
+    }
     if (!body.readOnly && (stored === undefined || stored.readOnly) && !body.acknowledged.includes("write")) {
       return fail(409, "confirmation_required", "Allowing write tools needs explicit confirmation.", { changes: ["write"] });
     }
@@ -340,7 +343,7 @@ export function createMcpHttpHandler(ctx: McpHttpContext): (request: Request) =>
       secretHeaders: body.secretHeaders,
       secretHeaderNames: body.secretHeaderNames,
       // The human acknowledgement is what authorizes an ongoing private endpoint; keep it on later edits.
-      ...(body.acknowledged.includes("private") || stored?.allowPrivate === true ? { allowPrivate: true } : {}),
+      ...(body.acknowledged.includes("private") || (stored?.transport === "streamable-http" && stored.allowPrivate === true) ? { allowPrivate: true } : {}),
     };
     if (stored === undefined) {
       const created = addMcpServer(ctx.paths, ctx.credentials, { ...common, headers: body.headers });

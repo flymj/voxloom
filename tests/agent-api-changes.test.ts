@@ -161,7 +161,7 @@ test("presets, ownership and the catalog scope: usage key, other account, MCP-on
   expect((await f.api(f.token, "POST", "/changes", { tool: "update_agent", args: "x" })).body.code).toBe("invalid_request");
   expect((await f.api(f.token, "POST", "/changes", { tool: "update_agent", extra: 1 })).body.code).toBe("invalid_request");
   expect((await update(f, { dryRun: true })).body.code).toBe("invalid_request");
-  expect((await update(f, { workspaceDirectories: [] })).body.code).toBe("invalid_request");
+  expect((await update(f, { kind: "qca" })).body.code).toBe("invalid_request");
   expect((await f.api(f.token, "GET", "/changes?state=bogus")).body.code).toBe("invalid_request");
   expect((await f.api(f.token, "GET", "/changes?limit=0")).body.code).toBe("invalid_request");
   expect((await f.api(f.token, "PUT", "/changes")).status).toBe(405);

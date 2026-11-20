@@ -479,12 +479,12 @@ export function credentialTokenProvider(
   return {
     async header() {
       const stored = store.getMcpCredential(serverId);
-      if (stored === null || stored.kind === "headers") return null;
+      if (stored === null || stored.kind === "headers" || stored.kind === "env") return null;
       let accessToken = stored.accessToken;
       if (stored.kind === "oauth" && stored.expiresAt !== undefined && stored.expiresAt - now() <= REFRESH_SKEW_MS) {
         try {
           const refreshed = await refresh();
-          if (refreshed !== null && refreshed.kind !== "headers") accessToken = refreshed.accessToken;
+          if (refreshed !== null && refreshed.kind !== "headers" && refreshed.kind !== "env") accessToken = refreshed.accessToken;
         } catch {
           // keep the old token: it may still be accepted, otherwise the 401 path reports the failure
         }

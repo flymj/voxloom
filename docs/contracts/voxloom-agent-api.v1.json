@@ -157,6 +157,7 @@
     "hostApprovals": true,
     "librarySkills": true,
     "management": true,
+    "mcpOAuth": true,
     "models": true,
     "providers": true,
     "runs": true,
@@ -541,6 +542,16 @@
     {
       "method": "GET",
       "path": "/conversations/:id/runs",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/mcp/:serverId/oauth/start",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/mcp/:serverId/oauth/status",
       "auth": true
     },
     {

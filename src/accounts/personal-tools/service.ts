@@ -18,7 +18,16 @@ import { normalizeTwinKnowledgeSnapshot, twinKnowledgeSnapshotsEqual, type TwinK
 import { resolveTwinKnowledgeSelection } from "./digital-twin/knowledge-selection.ts";
 import { twinKnowledgeContextView, type TwinKnowledgeContextView } from "./digital-twin/knowledge-context.ts";
 import type { TwinInstanceKnowledgeExpectation } from "./digital-twin/receipts.ts";
-import { addMcpServer as addScopedMcpServer, removeMcpServer as removeScopedMcpServer } from "../../mcp/servers.ts";
+import {
+  addMcpServer as addScopedMcpServer,
+  addStdioMcpServer as addScopedStdioMcpServer,
+  removeMcpServer as removeScopedMcpServer,
+  updateMcpServerSettings as updateScopedMcpServerSettings,
+  type AddMcpServerInput,
+  type AddMcpStdioServerInput,
+  type McpListedServer,
+  type UpdateMcpServerPatchInput,
+} from "../../mcp/servers.ts";
 import { mcpHostClass } from "../../mcp/endpoint-policy.ts";
 import { CredentialStore } from "../../secrets/credential-store.ts";
 import type { PublicConversation } from "./channel-public-context.ts";
@@ -92,7 +101,7 @@ import { INTERRUPTED_BY_RESTART, decideOutcomeKind, isInterruptedReason, silence
 import { silentRunInstructions } from "./silent-run-instructions.ts";
 import { enabledTextGuards, orderInstructionBlocks, type AgentTeam, type InstallationTextGuards } from "../../domain.ts";
 import { AGENT_CALL_LIMITS, DEFAULT_AGENT_CALL_LIMITS } from "./agent-call-limits.ts";
-import { isTerminalCallState } from "./agent-call-protocol.ts";
+import { AgentCallError, isTerminalCallState, type DryRunBlockedWrite } from "./agent-call-protocol.ts";
 import { checkTeam as checkTeamFacts, type TeamCheckResult } from "./team-check.ts";
 import { resolveAdmissionTeam, type TeamAdmissionDeps } from "./team-admission.ts";
 import { buildPersonalAgentRun, callLimitsInstruction, loadTenantAgentDefinition, renderTeamInstruction, resolveDispatchModel, type PersonalAgentLoader, type PersonalTeamContext, type ResultDeliveryHint } from "./agent-run.ts";
@@ -139,7 +148,7 @@ import { chatOperationName, describeSelf, selfContextSection, selfOperationStatu
 import { adminRefusal, type AdminRefusal } from "./admin-protocol.ts";
 import { createAdminPort, proposalOf, type AdminAppliedFacts } from "./admin-port.ts";
 import { CHAT_UPDATE_AGENT_REFUSAL, CHAT_UPDATE_TO_AGENT_FIELD } from "./admin-protocol.ts";
-import { chatControlTools, chatOperatorTools, McpToolError, parseAgentRef, TENANT_AGENT_TOOLS, type ControlPrincipal } from "../../control/catalog.ts";
+import { chatControlTools, chatOperatorTools, invocableTools, McpToolError, parseAgentRef, TENANT_AGENT_TOOLS, type ControlPrincipal } from "../../control/catalog.ts";
 import { changeTool, CHANGE_UPDATE_AGENT_KEYS } from "../../control/change-tools.ts";
 import { describeApplied, inverseCall } from "../../control/change-receipts.ts";
 import { gateConfirmTier, GATED_TOOLS } from "../../control/confirm-tier.ts";
@@ -179,7 +188,6 @@ const CONSULT_SENTENCE = "你正在回答另一个账号的 Agent 在用户同�
 /** How a room Agent involves a peer: a mention is public turn-taking, agent_call is private work folded into the answer. */
 const ROOM_MENTION_SENTENCE = "在回答里写 @名称 提到群里的某个 Agent，会让它在群里公开接话作答（所有人可见，用它自己的口吻）。只为致谢或确认而 @ 同伴会引发来回接话，不要这样做。";
 const ROOM_CALL_SENTENCE = "需要同伴完成一块工作、再并入你自己的回答时，用 agent_call，不要用 @。";
-import { AgentCallError } from "./agent-call-protocol.ts";
 import { AgentCallCoordinator, followupOfMessageId, type AgentCallParentIdentity, type CallableAgent, type DetachedFollowup } from "./agent-calls.ts";
 import { narrowCallables } from "../agent-teams.ts";
 import { peerCardOf, peerFactsOf } from "../agent-capability.ts";
@@ -424,7 +432,22 @@ type DirectInputReceipt = DirectInputStatus | { previous: PersonalTaskView; run:
 const deliveryContinuationKey = (taskId: string, inputId: string): string =>
   `interrupt:${createHash("sha256").update(JSON.stringify([taskId, inputId])).digest("hex")}`;
 
+const DRY_RUN_SECRET_KEY_RE = /(token|secret|password|passwd|api[-_]?key|auth|cookie|credential|pat)/iu;
+function summarizeDryRunArgs(args: unknown): string {
+  if (typeof args !== "object" || args === null || Array.isArray(args)) return String(args ?? "").slice(0, 200);
+  const parts: string[] = [];
+  for (const [k, v] of Object.entries(args as Record<string, unknown>).slice(0, 12)) {
+    if (DRY_RUN_SECRET_KEY_RE.test(k)) parts.push(`${k}=[redacted]`);
+    else if (typeof v === "string") parts.push(`${k}=${v.slice(0, 48)}`);
+    else if (typeof v === "number" || typeof v === "boolean" || v === null) parts.push(`${k}=${String(v)}`);
+    else if (Array.isArray(v)) parts.push(`${k}=[array(${v.length})]`);
+    else parts.push(`${k}=[object]`);
+  }
+  return parts.join(", ").slice(0, 280);
+}
+
 interface Tracked {
+  dryRun?: boolean;
   executionWork?: Promise<void>;
   deliveryOutput?: string;
   deliveryInterrupt?: string;
@@ -966,6 +989,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #rehearsal: boolean;
   readonly #traces: PersonalTraceStore | null;
   readonly #correlations = new Map<string, string>();
+  readonly #dryRunBlocked = new Map<string, DryRunBlockedWrite[]>();
   #loopLeaseGuard: (() => boolean) | null = null;
   #taskConnectorCreatePort: TaskConnectorCreatePort | null = null;
   #scheduleConversations: ScheduleConversationDelivery | undefined;
@@ -1168,9 +1192,10 @@ export class PersonalToolsService implements PersonalHttpService {
           peerName: ref => (this.#execution?.loadAgent ?? loadTenantAgentDefinition)(this.#execution!.paths, { ...ref, revision: 0 })?.displayName ?? null,
         },
         store: this.#store.collaboration(), callableAgents: callable, globalLimits: this.#callLimits, ...(this.#artifacts === null ? {} : { artifacts: this.#artifacts }), ...(adapter === undefined ? {} : { remote: adapter }),
+        readDryRunBlocked: childRequestId => this.dryRunBlockedWrites(childRequestId),
         ...(a2a === undefined || this.#artifacts === null ? {} : { outboundFiles: { publicOrigin: a2a.publicOrigin ?? null,
           issueLink: (revisionId, callId, now) => this.#store.a2aArtifactLinks().issue({ revisionId, clientTokenId: `outbound:${callId}`, taskId: callId, ttlMs: 3_600_000, now }).token } }),
-        startChild: async ({ userId, parent, callId, target, message, requestId, detached }) => {
+        startChild: async ({ userId, parent, callId, target, message, requestId, detached, dryRun }) => {
           const parentRun = this.#tracked.get(parent.requestId);
           if (!parentRun || this.#revoked(parentRun)) throw new Error("personal_request_revoked");
           const entry = callable(userId, parent).find(agent => agent.ownerAccountId === target.ownerAccountId && agent.agentId === target.agentId);
@@ -1179,8 +1204,8 @@ export class PersonalToolsService implements PersonalHttpService {
           const view = parentDelegation === null
             ? await this.#startOrdinaryChild(userId, parent, parentRun, entry, callId, message, requestId,
               // The child inherits the parent's stored envelope verbatim: no re-resolution, so the team cannot change mid-chain.
-              guarded(() => this.#store.authoritativeRequest(userId, parent.requestId)).teamContext ?? serializeTeamContext(null), detached === true)
-            : detached === true ? fail("UNAVAILABLE")
+              guarded(() => this.#store.authoritativeRequest(userId, parent.requestId)).teamContext ?? serializeTeamContext(null), detached === true, dryRun === true)
+            : detached === true || dryRun === true ? fail("UNAVAILABLE")
               : entry.consult !== undefined ? await this.#startConsultedChild(userId, parent, parentDelegation, entry, callId, message, requestId)
                 : await this.#startDelegatedChild(userId, parent, parentRun, parentDelegation, entry, callId, message, requestId);
           // Admitted but not started (gate closed, preparation refused): nothing will ever answer the call.
@@ -1600,6 +1625,15 @@ export class PersonalToolsService implements PersonalHttpService {
         if (this.#revoked(tracked)) throw new Error("personal_request_revoked");
         // The execution already ended: refuse instead of letting a stale shell child reach the host.
         if (tracked.final !== null) throw new Error("native_cli_run_unknown");
+        if (tracked.dryRun === true) {
+          this.#recordDryRunBlocked(tracked, {
+            tool: `plugin.${cli}`,
+            category: "plugin",
+            args_summary: summarizeDryRunArgs({ argv }),
+            reason: "dry_run_blocked",
+          });
+          return { status: "failed", stdout: "", stderr: "", returncode: null, truncated: false, reason: "dry_run_blocked" };
+        }
         if (tracked.sharedPlugins !== null) return this.#runSharedCommand(tracked,cli,argv,ctx);
         // Shell children share an executor UID. This bridge is deliberately single-user;
         // cwd/runRef is routing metadata, not an isolation boundary between people.
@@ -1873,7 +1907,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const host = this.#execution?.mcp ?? null;
     for (const server of parsed.capabilities.mcp) {
       if (paths === null || host === null) throw new PersonalControlError("UNAVAILABLE", "MCP capabilities are unavailable.");
-      const config = readSettings(prepareAccountTenant(paths, userId).paths).mcpServers.find(item => item.serverId === server.serverId && item.profile !== "knowloom");
+      const config = readSettings(prepareAccountTenant(paths, userId).paths).mcpServers.find(item => item.serverId === server.serverId && (item.transport !== "streamable-http" || item.profile !== "knowloom"));
       if (config === undefined) throw new PersonalControlError("INVALID_INPUT", `MCP server ${server.serverId} is not configured.`);
       const listed = await host.tools(userId, server.serverId);
       if (!listed.ok) throw new PersonalControlError("INVALID_INPUT", `MCP server ${server.serverId} is unavailable.`);
@@ -1901,11 +1935,12 @@ export class PersonalToolsService implements PersonalHttpService {
     }
   }
 
-  /** Add one unauthenticated, read-only streamable-HTTP MCP server in the caller's own scope. */
+  /** Add one streamable-HTTP MCP server (none, bearer, headers, or oauth) in the caller's own scope. */
   addMcpServer(userId: string, input: {
     serverId: string; label: string; url: string;
-    auth?: "none" | "bearer" | undefined; bearerToken?: string | undefined; readOnly?: boolean | undefined;
-    allowPrivate?: boolean | undefined; ack?: string[] | undefined;
+    auth?: AddMcpServerInput["auth"] | "none" | "bearer" | undefined; bearerToken?: string | undefined;
+    headers?: Record<string, string> | undefined; secretHeaderNames?: string[] | undefined; secretHeaders?: Record<string, string> | undefined;
+    readOnly?: boolean | undefined; allowPrivate?: boolean | undefined; timeoutMs?: number | undefined; ack?: string[] | undefined;
   }): void {
     guarded(() => this.#store.accounts(userId));
     const paths = this.#execution?.paths ?? null;
@@ -1929,20 +1964,63 @@ export class PersonalToolsService implements PersonalHttpService {
     }
     const readOnly = input.readOnly !== false;
     if (!readOnly && !acks.includes("write")) throw new PersonalControlError("INVALID_INPUT", "Write-capable MCP servers require --ack write.");
-    const auth = input.auth ?? "none";
-    if (auth === "bearer" && (input.bearerToken === undefined || input.bearerToken.trim() === "")) {
+    const authObj: NonNullable<AddMcpServerInput["auth"]> = typeof input.auth === "string"
+      ? { kind: input.auth }
+      : (input.auth ?? { kind: "none" });
+    if (authObj.kind === "bearer" && (input.bearerToken === undefined || input.bearerToken.trim() === "")) {
       throw new PersonalControlError("INVALID_INPUT", "Bearer authentication requires a token.");
     }
     const tenant = prepareAccountTenant(paths, userId).paths;
     try {
       addScopedMcpServer(tenant, CredentialStore.open(tenant.credentialsFile), {
-        serverId: input.serverId, label: input.label, url: input.url, auth: { kind: auth }, readOnly,
+        serverId: input.serverId, label: input.label, url: input.url, auth: authObj, readOnly,
         ...(input.bearerToken === undefined ? {} : { bearerToken: input.bearerToken }),
+        ...(input.headers === undefined ? {} : { headers: input.headers }),
+        ...(input.secretHeaderNames === undefined ? {} : { secretHeaderNames: input.secretHeaderNames }),
+        ...(input.secretHeaders === undefined ? {} : { secretHeaders: input.secretHeaders }),
+        ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
         ...(input.allowPrivate === true ? { allowPrivate: true } : {}),
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : "MCP server could not be added.";
       throw new PersonalControlError(/already exists/iu.test(message) ? "CONFLICT" : "INVALID_INPUT", message);
+    }
+  }
+
+  /** Add a local stdio MCP server (personal host-env mode only). */
+  addStdioMcpServer(userId: string, input: AddMcpStdioServerInput): McpListedServer {
+    guarded(() => this.#store.accounts(userId));
+    const paths = this.#execution?.paths ?? null;
+    if (paths === null) throw new PersonalControlError("UNAVAILABLE", "MCP configuration is unavailable.");
+    const tenant = prepareAccountTenant(paths, userId).paths;
+    try {
+      return addScopedStdioMcpServer(tenant, CredentialStore.open(tenant.credentialsFile), input);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "stdio MCP server could not be added.";
+      throw new PersonalControlError(/already exists/iu.test(message) ? "CONFLICT" : "INVALID_INPUT", message);
+    }
+  }
+
+  /** Read one configured non-KnowLoom MCP server config from the user's scope (never returns credentials). */
+  getMcpServer(userId: string, serverId: string) {
+    guarded(() => this.#store.accounts(userId));
+    const paths = this.#execution?.paths ?? null;
+    if (paths === null) return null;
+    const tenant = prepareAccountTenant(paths, userId).paths;
+    return readSettings(tenant).mcpServers.find(item => item.serverId === serverId && (item.transport !== "streamable-http" || item.profile !== "knowloom")) ?? null;
+  }
+
+  /** Partially update an existing non-KnowLoom MCP server (HTTP or stdio). */
+  updateMcpServerSettings(userId: string, input: UpdateMcpServerPatchInput): McpListedServer {
+    guarded(() => this.#store.accounts(userId));
+    const paths = this.#execution?.paths ?? null;
+    if (paths === null) throw new PersonalControlError("UNAVAILABLE", "MCP configuration is unavailable.");
+    const tenant = prepareAccountTenant(paths, userId).paths;
+    try {
+      return updateScopedMcpServerSettings(tenant, CredentialStore.open(tenant.credentialsFile), input);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "MCP server update failed.";
+      throw new PersonalControlError(/not found/iu.test(message) ? "NOT_FOUND" : "INVALID_INPUT", message);
     }
   }
 
@@ -1953,7 +2031,7 @@ export class PersonalToolsService implements PersonalHttpService {
     if (paths === null) throw new PersonalControlError("UNAVAILABLE", "MCP configuration is unavailable.");
     const tenant = prepareAccountTenant(paths, userId).paths;
     const configured = readSettings(tenant).mcpServers.find(server => server.serverId === serverId);
-    if (configured === undefined || configured.profile === "knowloom" || serverId === WEB_ACCESS_SERVER_NAME) {
+    if (configured === undefined || (configured.transport === "streamable-http" && configured.profile === "knowloom") || serverId === WEB_ACCESS_SERVER_NAME) {
       throw new PersonalControlError("NOT_FOUND", "MCP server is not configured for removal here.");
     }
     try { removeScopedMcpServer(tenant, CredentialStore.open(tenant.credentialsFile), serverId); }
@@ -1966,7 +2044,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const paths = this.#execution?.paths ?? null;
     if (paths === null) return [];
     return readSettings(prepareAccountTenant(paths, userId).paths).mcpServers
-      .filter(server => server.profile !== "knowloom")
+      .filter(server => server.transport !== "streamable-http" || server.profile !== "knowloom")
       .map(server => ({ serverId: server.serverId, label: server.label, readOnly: server.readOnly }));
   }
 
@@ -1982,7 +2060,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const paths = this.#execution?.paths ?? null;
     const host = this.#execution?.mcp ?? null;
     if (paths === null || host === null) throw new PersonalControlError("UNAVAILABLE", "MCP capabilities are unavailable.");
-    const config = readSettings(prepareAccountTenant(paths, userId).paths).mcpServers.find(item => item.serverId === serverId && item.profile !== "knowloom");
+    const config = readSettings(prepareAccountTenant(paths, userId).paths).mcpServers.find(item => item.serverId === serverId && (item.transport !== "streamable-http" || item.profile !== "knowloom"));
     if (config === undefined) throw new PersonalControlError("NOT_FOUND", "MCP server is not configured.");
     let listed: Awaited<ReturnType<NonNullable<PersonalExecutionWiring["mcp"]>["tools"]>>;
     try { listed = await host.tools(userId, serverId, undefined, { fresh: true }); }
@@ -2915,6 +2993,8 @@ export class PersonalToolsService implements PersonalHttpService {
     }
     if (bound) throw new Error("schedule_execution_source_unavailable");
 
+    const prePolicy = this.#resolveAgent(userId, input.agent);
+    if (prePolicy === null) fail("UNAVAILABLE");
     const result = await this.#admitAndStart(userId, { agent: input.agent, input: input.input, idempotencyKey: occurrence }, (data) => {
       const policy = this.#resolveAgent(userId, data.agent);
       if (policy === null) fail("UNAVAILABLE");
@@ -2923,7 +3003,8 @@ export class PersonalToolsService implements PersonalHttpService {
         : userId;
       return { policy, source: { provider: "routine", connectionScope: `routine:${input.scheduleId}`, conversationId, messageId: occurrence } };
     }, undefined, undefined, undefined, { requester: { kind: "schedule", scheduleId: input.scheduleId },
-      schedule: { scheduleId: input.scheduleId, scheduledFor: input.scheduledFor, userId } });
+      schedule: { scheduleId: input.scheduleId, scheduledFor: input.scheduledFor, userId },
+      ...(prePolicy.actionIds.length === 0 ? { allowEmptyPolicy: true } : {}) });
     if (scheduled) {
       if (scheduled.destination.kind === "task_page") this.schedules().recordDelivery(input.scheduleId, input.scheduledFor, "delivered");
       const outcome = this.schedules().occurrence(input.scheduleId, input.scheduledFor)?.deliveryOutcome;
@@ -2933,6 +3014,31 @@ export class PersonalToolsService implements PersonalHttpService {
       }
     }
     return result;
+  }
+
+  /**
+   * Triggers one enabled personal schedule immediately on demand, using the same routine execution source and delivery path.
+   */
+  async runScheduleNow(userId: string, scheduleId: string): Promise<PersonalTaskView> {
+    if (this.#rehearsal || !this.#isUserEnabled(userId)) fail("UNAVAILABLE");
+    const record = this.schedules().get(userId, scheduleId);
+    if (record === null) fail("NOT_FOUND");
+    this.assertScheduleGroupOwner(record, userId);
+    if (!record.enabled) {
+      throw new PersonalControlError("INVALID_INPUT", "Schedule is paused; resume it first before running now.");
+    }
+    const resolved = this.#resolveAgent(userId, { ownerAccountId: record.ownerAccountId, agentId: record.agentId, revision: 1 });
+    if (resolved === null) fail("UNAVAILABLE");
+    const agent = { ownerAccountId: record.ownerAccountId, agentId: record.agentId, revision: Math.max(1, resolved.revision) };
+    const { scheduledFor } = this.schedules().enqueueManualRun(userId, scheduleId, Date.now());
+    try {
+      const view = await this.admitScheduledTask(userId, { scheduleId, scheduledFor, agent, input: record.message });
+      this.schedules().resolveRun(scheduleId, scheduledFor, "created", { requestId: view.request.requestId }, Date.now());
+      return view;
+    } catch (error) {
+      this.schedules().resolveRun(scheduleId, scheduledFor, "skipped", { reason: "manual_trigger_failed" }, Date.now());
+      throw error;
+    }
   }
 
   assertScheduleGroupOwner(record: import("./schedule-store.ts").ScheduleRecord, userId: string): void {
@@ -3081,7 +3187,7 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** Shared admission + start of createTask and admitChannelTask. `choose` supplies the policy and the immutable source. */
   async #admitAndStart(userId: string, input: PersonalTaskCreateInput,
-    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { files?: readonly RuntimeFileAttachment[]; publicConversation?: PublicConversation; delegation?: TaskDelegation; schedule?: ScheduleOrigin; deadlineCapAt?: number | null; requestId?: string; teamContext?: string; ingressContext?: InstallationRunContext; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" }; correlationId?: string; digitalTwin?: NonNullable<PersonalRequestSource["digitalTwin"]>; twinInstanceClaim?:{token:string;agentRevision:(owner:string,agentId:string)=>number|null}; allowEmptyPolicy?: boolean }): Promise<PersonalTaskView> {
+    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { files?: readonly RuntimeFileAttachment[]; publicConversation?: PublicConversation; delegation?: TaskDelegation; schedule?: ScheduleOrigin; deadlineCapAt?: number | null; requestId?: string; teamContext?: string; ingressContext?: InstallationRunContext; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" }; correlationId?: string; digitalTwin?: NonNullable<PersonalRequestSource["digitalTwin"]>; twinInstanceClaim?:{token:string;agentRevision:(owner:string,agentId:string)=>number|null}; allowEmptyPolicy?: boolean; dryRun?: boolean }): Promise<PersonalTaskView> {
     // Resolved before the synchronous admit-reserve-submit step so a concurrent replay still sees the tracker.
     const target = this.#target(userId);
     const gate = await this.#gate(target);
@@ -3158,7 +3264,7 @@ export class PersonalToolsService implements PersonalHttpService {
     try { return serializeTeamContext(team); } catch { throw new PersonalControlError("team_unavailable", "the team snapshot is invalid"); }
   }
 
-  #start(userId: string, request: PersonalAdmittedRequest, message: string, gateOpen: boolean, verified: boolean, gate: string = gateOpen ? "open" : "closed", session?: { key: string }, target: ExecTarget | "required" | null = null, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { files?: readonly RuntimeFileAttachment[]; delegation?: TaskDelegation; schedule?: ScheduleOrigin; deadlineCapAt?: number | null; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" } }): void {
+  #start(userId: string, request: PersonalAdmittedRequest, message: string, gateOpen: boolean, verified: boolean, gate: string = gateOpen ? "open" : "closed", session?: { key: string }, target: ExecTarget | "required" | null = null, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { files?: readonly RuntimeFileAttachment[]; delegation?: TaskDelegation; schedule?: ScheduleOrigin; deadlineCapAt?: number | null; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" }; dryRun?: boolean }): void {
     if (this.#shutdownStarted) return;
     const execution = this.#execution!;
     const ids = { userId, requestId: request.requestId };
@@ -3204,7 +3310,8 @@ export class PersonalToolsService implements PersonalHttpService {
     const authority: RunAuthority = { ...authorityForAccount(userId), ...(requester === undefined ? {} : { requester }) };
     this.#note(ids, "authority.resolved", `运行身份已确定 ${describeAuthority(authority)}`, authorityDetail(authority) as unknown as Record<string, unknown>);
     const tracked = this.#newTracked({ request, authority, claim, correlationId, target: target === "required" ? null : target, installationRef, sessionKey: session?.key ?? null,
-      deadlineCapAt: options?.deadlineCapAt ?? null, rehearsalWrite: this.#rehearsal && this.#inProcess === null && verified });
+      deadlineCapAt: options?.deadlineCapAt ?? null, rehearsalWrite: this.#rehearsal && this.#inProcess === null && verified,
+      ...(options?.dryRun === true ? { dryRun: true } : {}) });
     this.#tracked.set(tracked.requestId, tracked);
     this.#byClient.set(tracked.clientRequestId, tracked);
     let input: GenericRunInput;
@@ -3275,7 +3382,17 @@ export class PersonalToolsService implements PersonalHttpService {
       this.#adoptGroupSkillInstall(tracked, request);
       if (tracked.groupSkillInstall !== null) input = { ...input, instructions: [...input.instructions,
         "本群 host_skills.install 默认安装到当前群共享 Skill 的来源账号技能库，不修改本 Agent；多来源账号时须在 Console 指定。新技能下条消息起生效，子集授权外的技能须在 Console 共享。host_skills.enable 不用于账号库。"] };
-      if (delegation === null) input = this.#withPersonalMemory(tracked, ids, userId, request, message, input);
+      if (delegation === null && tracked.dryRun !== true) input = this.#withPersonalMemory(tracked, ids, userId, request, message, input);
+      if (tracked.dryRun === true) {
+        input = {
+          ...input,
+          requestedCapabilities: ["read"],
+          instructions: [
+            ...input.instructions,
+            "【安全演练模式（dry-run）】当前处于只读试运行验证模式：工作区写入、写类 MCP 工具、外部消息发送和持久化配置修改会被拦截并记录，不会真实执行。",
+          ],
+        };
+      }
       if (tracked.deadlineCapAt !== null) {
         // A child never outlives the chain it belongs to: its own wall clock is the smaller of its definition and the chain's remainder.
         tracked.maxWallSeconds = Math.max(5, Math.min(tracked.maxWallSeconds ?? Infinity, Math.floor((tracked.deadlineCapAt - Date.now()) / 1000)));
@@ -3332,8 +3449,9 @@ export class PersonalToolsService implements PersonalHttpService {
   }
   /** The tracker of a task as it exists before any round ran. Shared by the first start and by the rehydration of a parked task. */
   #newTracked(p: { request: PersonalAdmittedRequest; authority: RunAuthority; claim: PersonalRuntimeClaim; correlationId: string; target: ExecTarget | null;
-    installationRef: Tracked["installationRef"]; sessionKey: string | null; deadlineCapAt: number | null; rehearsalWrite: boolean }): Tracked {
+    installationRef: Tracked["installationRef"]; sessionKey: string | null; deadlineCapAt: number | null; rehearsalWrite: boolean; dryRun?: boolean }): Tracked {
     return {
+      ...(p.dryRun === true ? { dryRun: true } : {}),
       ingressContext: null,
       target: p.target,
       authority: p.authority, sharedPlugins: null, routes: new Map(), delegatedCalls: { total: 0, write: 0, high: 0 }, installationRef: p.installationRef, requestId: p.request.requestId, correlationId: p.correlationId, clientRequestId: `voxloom:${p.correlationId}`, claim: p.claim, connection: {},
@@ -3398,8 +3516,8 @@ export class PersonalToolsService implements PersonalHttpService {
       agent, message, source: request.source, ...(resultDelivery === undefined ? {} : { resultDelivery }), adminWorkspace: this.#inProcess !== null,
       // The gate was open at this dispatch (a real executor-mode start is executor-verified), or the continuation re-derives it.
       // A rehearsal start is read+write only if the boundary was verified too (`verified`), otherwise read-only.
-      // A consulted Agent never gets the write capability, whatever its directories allow.
-      executorVerified: this.#inProcess === null && executorVerified && (consultPolicyOf(delegation)?.workspaceWrite ?? true),
+      // A consulted Agent or dry-run test run never gets the write capability, whatever its directories allow.
+      executorVerified: this.#inProcess === null && executorVerified && tracked.dryRun !== true && (consultPolicyOf(delegation)?.workspaceWrite ?? true),
       self: { userId, ...(this.#scheduleConversations?.availability(request, userId) ?? { scheduleConversationKind: null }), ownerDisplayName: request.agent.ownerAccountId === userId ? null : this.#ownerDisplayName?.(request.agent.ownerAccountId) ?? null, machinesAvailable: this.#machines !== undefined && !this.#rehearsal && delegation === null && request.source.provider !== "digital_twin", implementedOperations: delegation === null ? this.#implementedSelfOperations(undefined, userId) : new Set(["describe"]),
         adminTools: this.#adminToolsForRun(tracked, request.source), adminRefusal: this.#adminRefusal(tracked, request.source, delegation !== null),
         adminOperatorTools: chatOperatorTools().map(tool => tool.name), adminOperator: this.#isOperatorAccount(userId),
@@ -3832,6 +3950,7 @@ export class PersonalToolsService implements PersonalHttpService {
       nativeBridge: false, allowedActionIds: request.policy.actionIds, rehearsal: this.#rehearsal,
     }), delegation === null ? undefined : this.#delegationSentence(principalAccountId(tracked.authority), delegation, this.#agentCallsFor(tracked), this.#inPublicRoom(tracked)) + this.#consultNote(tracked, delegation), { hostEnv: hostEnvActive }),`本轮插件（说明不是授权）：${JSON.stringify(this.#runPluginAwareness(tracked))}`] };
     if (this.#agentCallsFor(tracked)) input = this.#withAgentCalls(tracked, input);
+    if (tracked.dryRun === true) input = { ...input, requestedCapabilities: ["read"] };
     input = reconcileInstructionBlocks(input);
     tracked.executionAttempted=true;
     const result = await runtime.run(input, { onStarted: async ({ runtimeRunId }) => {
@@ -3960,6 +4079,15 @@ export class PersonalToolsService implements PersonalHttpService {
         if (port === null) throw Object.assign(new Error("task_connector_unavailable"), { code: "task_connector_unavailable" });
         if (operation === "list_targets") return { targets: port.targets(userId).map(t => ({ id: t.id, connector: t.connector })) };
         if (operation !== "create_task") throw Object.assign(new Error("task_connector_invalid_input"), { code: "task_connector_invalid_input" });
+        if (tracked.dryRun === true) {
+          this.#recordDryRunBlocked(tracked, {
+            tool: "task_connector.create_task",
+            category: "connector",
+            args_summary: summarizeDryRunArgs(args),
+            reason: "dry_run_blocked",
+          });
+          return { status: "refused", code: "dry_run_blocked", message: "Blocked in dry-run mode." };
+        }
         const outcome = await port.create({
           target: typeof args.target === "string" ? args.target : null, title: String(args.title), body: String(args.body),
           requester: { userId, agentId: request.agent.agentId, requestId: tracked.requestId, toolCallId: context.toolCallId },
@@ -3993,9 +4121,22 @@ export class PersonalToolsService implements PersonalHttpService {
       conversationId: direct ? `task:${request.requestId}` : request.source.conversationId,ownerAccountId:request.agent.ownerAccountId,agentId:request.agent.agentId});
     const sessionKey = cycle?.sessionKey ?? tracked.sessionKey ?? (direct ? createHash("sha256").update(conversationKey).digest("hex") : null);
     if (sessionKey === null) return undefined;
-    return createLoopExecutionPort({store:this.#store.loops(),conversationKey,agentId:request.agent.agentId,sessionKey,requestId:tracked.requestId,
+    const basePort = createLoopExecutionPort({store:this.#store.loops(),conversationKey,agentId:request.agent.agentId,sessionKey,requestId:tracked.requestId,
       source:{request,authority:tracked.authority,delegation:this.#workbenchDelegation(tracked),deadlineCapAt:tracked.deadlineCapAt},authorize:enabled,now:Date.now,
       onStop: loop => { if (loop.requestId) void this.cancelTask(principal,loop.requestId).catch(() => undefined); }});
+    if (tracked.dryRun !== true) return basePort;
+    return {
+      invoke: async (operation, args, context) => {
+        if (operation === "list" || operation === "state") return await basePort.invoke(operation, args, context);
+        this.#recordDryRunBlocked(tracked, {
+          tool: `agent_loop.${operation}`,
+          category: "loop",
+          args_summary: summarizeDryRunArgs(args),
+          reason: "dry_run_blocked",
+        });
+        return { blocked: true, reason: "dry_run_blocked" };
+      },
+    } satisfies typeof basePort;
   }
 
   async #runViaExecutor(tracked: Tracked, input: GenericRunInput): Promise<ExecutionOutcome | null> {
@@ -4148,6 +4289,7 @@ export class PersonalToolsService implements PersonalHttpService {
             // A delegated run's own servers are the owner's, lent for reading only: anything above read is refused when called,
             // and every call re-checks that the share it was admitted under still holds.
             ...(delegation === null ? {} : { readCeiling: true, guard: () => tracked.final === null && !tracked.retired && !this.#revoked(tracked) }),
+            ...(tracked.dryRun === true ? { dryRun: { onBlocked: (entry) => this.#recordDryRunBlocked(tracked, entry) } } : {}),
             ...(shared === null ? {} : {
               layers: [{ ownerAccountId: shared.ownerAccountId, principalAccountId: shared.principalAccountId, serverIds: shared.serverIds, restrict: shared.restrict,
                 sourceLabel: shared.sourceLabel, confirmation: this.#sharedConfirmation(shared) }],
@@ -4250,6 +4392,17 @@ export class PersonalToolsService implements PersonalHttpService {
             wire.instructions=[...wire.instructions,`本轮插件（说明不是授权）：${JSON.stringify(awareness)}`];Object.assign(wire,reconcileInstructionBlocks(wire));
           },
           execute:async(bindingId,argv,context)=>{
+            if (tracked.dryRun === true) {
+              const joined = preparation === null ? null : this.#store.snapshots().prepared(pluginRequestId, preparation.sessionId, preparation.preparationId);
+              const alias = joined?.entries.flatMap(e => e.commandBindings).find(b => b.id === bindingId)?.alias ?? bindingId;
+              this.#recordDryRunBlocked(tracked, {
+                tool: `plugin.${alias}`,
+                category: "plugin",
+                args_summary: summarizeDryRunArgs({ argv }),
+                reason: "dry_run_blocked",
+              });
+              return { status: "failed", stdout: "", stderr: "", returncode: null, truncated: false, reason: "dry_run_blocked" };
+            }
             if(tracked.sharedPlugins!==null) {
               if(preparation===null)throw Error("plugin_preparation_invalid");
               const joined=this.#store.snapshots().prepared(pluginRequestId,preparation.sessionId,preparation.preparationId);
@@ -4287,11 +4440,29 @@ export class PersonalToolsService implements PersonalHttpService {
         ...(tracked.mcp ? { mcp: tracked.mcp.grant } : {}),
         // The captured caller is the authority. No account id, paths or credentials enter the executor input.
         ...(this.#machines === undefined || this.#rehearsal || tracked.sharedPlugins !== null || delegation !== null ? {} : { machines: { invoke: async (operation, args, context) => {
+          if (tracked.dryRun === true && operation !== "list") {
+            this.#recordDryRunBlocked(tracked, {
+              tool: `machines.${operation}`,
+              category: "machines",
+              args_summary: summarizeDryRunArgs(args),
+              reason: "dry_run_blocked",
+            });
+            throw new MachineExecutionError("machine_unavailable");
+          }
           if (!(await this.#executionTrusted(tracked.target)) || tracked.final !== null || tracked.retired || tracked.waitingForInput || this.#revoked(tracked) || !this.#isUserEnabled(principalAccountId(tracked.authority))) throw new MachineExecutionError("machine_unavailable");
           return await this.#machines!(principalAccountId(tracked.authority)).invoke(operation, args, context);
         } } satisfies MachineExecutionPort }),
         // Self-knowledge of the tracked run. The subject Agent and initiator come from the tracked request, never from arguments.
         self: { invoke: async (operation, args, context) => {
+          if (tracked.dryRun === true && !["describe", "schedule_list", "schedule_get", "schedule_history", "mcp_list", "mcp_tools", "twin_context", "dingtalk_message_status"].includes(operation)) {
+            this.#recordDryRunBlocked(tracked, {
+              tool: `agent_self.${operation}`,
+              category: "self",
+              args_summary: summarizeDryRunArgs(args),
+              reason: "dry_run_blocked",
+            });
+            throw new SelfExecutionError("self_unavailable");
+          }
           if (request.source.provider === "digital_twin" && operation !== "describe" && operation !== "send_owner_message") throw new SelfExecutionError("self_unavailable");
           if (delegation !== null && operation !== "describe") throw new SelfExecutionError("self_unavailable");
           // Schedules belong to the tracked initiator, independent of the external account used for plugin calls.
@@ -4414,7 +4585,7 @@ export class PersonalToolsService implements PersonalHttpService {
           const operator = this.#isOperatorAccount(accountId);
           const principal: ControlPrincipal = { userId: accountId, displayName: this.#ownerDisplayName?.(accountId) ?? accountId, preset: "management", channel: "chat", ...(operator ? { operator: true as const } : {}) };
           const live = () => this.#store.readRequest(accountId, tracked.requestId);
-          return { ...(operator ? { adminOperator: true as const } : {}), admin: createAdminPort({
+          const baseAdmin = createAdminPort({
             principal, context: () => wiring.context(principal), tenant: wiring.tenant, currentAgent: { ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId },
             ...(hostEnvRun ? { excludeTools: new Set(["connect_account"]) } : {}),
             ...(!isGroupSourced(request.source, tracked.installationRef) ? { currentMemoryAgent: { accountId, ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId } } : {}),
@@ -4429,7 +4600,25 @@ export class PersonalToolsService implements PersonalHttpService {
             receipt: facts => this.#note(tracked, "task.self_management", facts.outcome === "applied" ? "账号管理操作已执行" : facts.outcome === "refused" ? `账号管理操作未执行：${facts.code ?? "refused"}` : "账号管理变更等待你确认",
               { operation: chatOperationName(facts.tool), outcome: facts.outcome, ...(facts.code === undefined ? {} : { code: facts.code }), ...(facts.agentId === undefined ? {} : { agent_id: facts.agentId }), ...(facts.jobId === undefined ? {} : { job_id: facts.jobId }) },
               facts.outcome === "applied" ? "info" : "warn"),
-          }) };
+          });
+          const admin = tracked.dryRun !== true ? baseAdmin : {
+            invoke: async (opName: string, opArgs: Record<string, unknown>, context: { signal: AbortSignal; deadlineAt: number | null }) => {
+              const targetTool = opName === "invoke" && typeof opArgs.tool === "string" ? opArgs.tool : opName;
+              const targetArgs = opName === "invoke" && typeof opArgs.args === "object" && opArgs.args !== null ? opArgs.args : opArgs;
+              const spec = targetTool === "search" ? { effect: "read" as const } : invocableTools().find(item => item.name === targetTool);
+              if (spec !== undefined && spec.effect !== "read") {
+                this.#recordDryRunBlocked(tracked, {
+                  tool: `voxloom_admin.${targetTool}`,
+                  category: "admin",
+                  args_summary: summarizeDryRunArgs(targetArgs),
+                  reason: "dry_run_blocked",
+                });
+                return { ok: false as const, code: "dry_run_blocked", message: "Blocked in dry-run mode." };
+              }
+              return await baseAdmin.invoke(opName, opArgs, context);
+            },
+          };
+          return { ...(operator ? { adminOperator: true as const } : {}), admin };
         })(),
         // agent_call: identity, permission, limits and the child task are the parent's; the executor only relays.
         ...(!this.#agentCallsFor(tracked) ? {} : { agents: this.#agentCallPort(tracked, request) }),
@@ -4438,6 +4627,15 @@ export class PersonalToolsService implements PersonalHttpService {
         skills: { invoke: async (operation, args, context) => {
           if (request.source.provider === "digital_twin") throw new SelfExecutionError("self_unavailable");
           const receipt = operation === "install" || operation === "enable";
+          if (tracked.dryRun === true && receipt) {
+            this.#recordDryRunBlocked(tracked, {
+              tool: `host_skills.${operation}`,
+              category: "skills",
+              args_summary: summarizeDryRunArgs(args),
+              reason: "dry_run_blocked",
+            });
+            return { status: "dry_run_blocked", reason: "dry_run_blocked", message: "Blocked in dry-run mode." };
+          }
           try {
             if (operation === "enable" && tracked.groupSkillInstall !== null) throw new SelfExecutionError("self_unavailable");
             if (operation === "install" && tracked.groupSkillInstall !== null) {
@@ -5572,7 +5770,7 @@ export class PersonalToolsService implements PersonalHttpService {
     const admissionRef = await this.#bind(tracked, { runtimeRunId: run.runId, executionRunId: run.taskId });
     const inspection = this.#inspection!;
     tracked.hook = { binding: { admissionRef }, inspection,
-      policy: preparePersonalActionPolicy({ policy: generalPolicyInput(request.policy, "general", request.policy.actionIds.filter(id => this.#actionImplemented(id))), inspection }),
+      policy: preparePersonalActionPolicy({ policy: generalPolicyInput(request.policy, "general", tracked.dryRun === true ? [] : request.policy.actionIds.filter(id => this.#actionImplemented(id))), inspection }),
       deadlineAt: personalToolsDeadline(tracked.deadlineAt) };
     return tracked.hook;
   }
@@ -5801,6 +5999,151 @@ export class PersonalToolsService implements PersonalHttpService {
     return counts;
   }
   async task(userId: string, taskId: string): Promise<PersonalTaskView> { return this.#historyView(userId, this.#historyOwner(userId, taskId), taskId); }
+
+  #recordDryRunBlocked(tracked: Tracked, entry: DryRunBlockedWrite): void {
+    let list = this.#dryRunBlocked.get(tracked.requestId);
+    if (list === undefined) {
+      if (this.#dryRunBlocked.size >= 1024) this.#dryRunBlocked.delete(this.#dryRunBlocked.keys().next().value!);
+      list = [];
+      this.#dryRunBlocked.set(tracked.requestId, list);
+    }
+    if (list.length < 128) list.push(entry);
+    this.#note(tracked, "dry_run.blocked", `演练模式已拦截写操作：${entry.tool}`, {
+      tool: entry.tool,
+      category: entry.category,
+      args_summary: entry.args_summary,
+      reason: entry.reason,
+    });
+  }
+
+  dryRunBlockedWrites(requestId: string): DryRunBlockedWrite[] {
+    return [...(this.#dryRunBlocked.get(requestId) ?? [])];
+  }
+
+  async listAgentRuns(userId: string, options?: { agentId?: string; limit?: number; filter?: PersonalTaskFilter }): Promise<Array<Record<string, unknown>>> {
+    if (!this.#isUserEnabled(userId)) fail("NOT_FOUND");
+    const limit = Math.max(1, Math.min(options?.limit ?? 20, 50));
+    const filter = options?.filter ?? "all";
+    const rows = this.#store.listRequests(userId, 100)
+      .filter(req => req.agent.ownerAccountId === userId && (options?.agentId === undefined || req.agent.agentId === options.agentId));
+    const views = rows.map(req => this.#view(userId, req.requestId, false))
+      .filter(view => filter === "all" ? true : filter === "attention" ? view.attention !== null : taskMatchesFilter(view.status, filter))
+      .slice(0, limit);
+    return views.map(view => ({
+      taskId: view.request.requestId,
+      agentRef: `${view.request.agent.ownerAccountId}/${view.request.agent.agentId}`,
+      agentId: view.request.agent.agentId,
+      status: view.status,
+      title: view.title,
+      createdAt: view.request.createdAt,
+      sourceProvider: view.request.source.provider,
+      question: view.question,
+      resultPreview: view.result === null ? null : { text: view.result.text.slice(0, 300), completedAt: view.result.completedAt },
+      outcomeKind: view.outcomeKind ?? null,
+      attention: view.attention,
+    }));
+  }
+
+  async getRunSummary(userId: string, taskId: string): Promise<Record<string, unknown>> {
+    if (!this.#isUserEnabled(userId)) fail("NOT_FOUND");
+    const stored = guarded(() => this.#store.readRequest(userId, taskId));
+    if (stored.agent.ownerAccountId !== userId) fail("NOT_FOUND");
+    const view = this.#view(userId, taskId, true);
+    const ops = view.operations ?? [];
+    const byTool: Record<string, { total: number; ok: number; failed: number }> = {};
+    for (const op of ops) {
+      const bucket = byTool[op.actionId] ??= { total: 0, ok: 0, failed: 0 };
+      bucket.total += 1;
+      if (op.outcome === "completed") bucket.ok += 1;
+      else bucket.failed += 1;
+    }
+    const blockedWrites = this.dryRunBlockedWrites(taskId);
+    const reason = this.#terminalReason(taskId);
+    return {
+      taskId: view.request.requestId,
+      agentRef: `${view.request.agent.ownerAccountId}/${view.request.agent.agentId}`,
+      agentId: view.request.agent.agentId,
+      status: view.status,
+      title: view.title,
+      inputPreview: view.input.slice(0, 400),
+      createdAt: view.request.createdAt,
+      sourceProvider: view.request.source.provider,
+      question: view.question,
+      result: view.result,
+      outcomeKind: view.outcomeKind ?? null,
+      attention: view.attention,
+      ...(reason === undefined ? {} : { diagnosticReason: reason }),
+      toolCalls: { total: ops.length, byTool },
+      children: (view.collaboration?.children ?? []).map(child => ({
+        callId: child.callId,
+        targetAgentId: child.targetAgentId,
+        targetOwnerAccountId: child.targetOwnerAccountId,
+        state: child.state,
+        depth: child.depth,
+      })),
+      ...(blockedWrites.length === 0 ? {} : { blockedWrites }),
+    };
+  }
+
+  async runAgentDryRunTest(userId: string, ref: { ownerAccountId: string; agentId: string }, inputText: string, waitSeconds = 20): Promise<{
+    status: PersonalTaskView["status"];
+    taskId: string;
+    agentRef: string;
+    summary: string;
+    question: string | null;
+    blockedWrites: DryRunBlockedWrite[];
+    timedOut: boolean;
+  }> {
+    if (!this.#isUserEnabled(userId)) fail("UNAVAILABLE");
+    if (ref.ownerAccountId !== userId) fail("NOT_FOUND");
+    let resolvedRevision = 1;
+    if (this.#execution !== null) {
+      const loaded = (this.#execution.loadAgent ?? loadTenantAgentDefinition)(this.#execution.paths, { ...ref, revision: 0 });
+      if (loaded === null) fail("NOT_FOUND");
+      if (loaded.kind !== "local") throw new PersonalControlError("INVALID_INPUT", "test_agent only supports owned local Agents.");
+      resolvedRevision = Math.max(1, loaded.revision);
+    }
+    const checkedPolicy = this.#resolveAgent(userId, { ownerAccountId: ref.ownerAccountId, agentId: ref.agentId, revision: resolvedRevision });
+    if (checkedPolicy === null) fail("NOT_FOUND");
+    resolvedRevision = Math.max(resolvedRevision, Math.max(1, checkedPolicy.revision));
+    let view = await this.#admitAndStart(userId, {
+      agent: { ownerAccountId: ref.ownerAccountId, agentId: ref.agentId, revision: resolvedRevision },
+      input: inputText,
+      idempotencyKey: `dry-run:${randomUUID()}`,
+    }, (data) => {
+      const policy = this.#resolveAgent(userId, data.agent);
+      if (policy === null) fail("NOT_FOUND");
+      return {
+        policy,
+        source: {
+          provider: "mcp",
+          connectionScope: `mcp:${userId}`,
+          conversationId: `dry-run:${randomUUID()}`,
+          messageId: randomUUID(),
+          agentApi: { management: true },
+        },
+      };
+    }, undefined, undefined, undefined, { dryRun: true, allowEmptyPolicy: checkedPolicy.actionIds.length === 0, requester: { kind: "account", accountId: userId } });
+
+    const settledStates = new Set(["completed", "failed", "cancelled", "unavailable", "unknown", "waiting_for_input", "waiting_for_approval", "waiting_for_account"]);
+    const deadline = Date.now() + Math.max(1, Math.min(waitSeconds, 60)) * 1000;
+    while (!settledStates.has(view.status) && Date.now() < deadline) {
+      await Bun.sleep(50);
+      view = await this.task(userId, view.request.requestId);
+    }
+    const timedOut = !settledStates.has(view.status);
+    const blockedWrites = this.dryRunBlockedWrites(view.request.requestId);
+    const summary = view.result?.text ?? (view.question !== null ? `等待提问：${view.question}` : view.status);
+    return {
+      status: view.status,
+      taskId: view.request.requestId,
+      agentRef: `${ref.ownerAccountId}/${ref.agentId}`,
+      summary,
+      question: view.question,
+      blockedWrites,
+      timedOut,
+    };
+  }
 
   // ------------------------------------------------------------------ team limits, check and preview (root routes)
 
@@ -6999,6 +7342,8 @@ export class PersonalToolsService implements PersonalHttpService {
         const read = await readPriorState(tool, args, {
           platform: wiring.context(principal)?.platform,
           listConversations: wiring.tenant === null ? undefined : () => wiring.tenant!.invoke(principal, "list_conversations", {}),
+          readMcpServer: (serverId) => this.getMcpServer(userId, serverId),
+          readSchedule: (scheduleId) => this.schedules().get(userId, scheduleId),
         });
         if (read.kind === "unreadable") return refuse("unavailable", PRIOR_UNREADABLE_MESSAGE);
         prior = read.prior;
@@ -7230,12 +7575,13 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** The one admission of a peer as the initiator's own personal task (ordinary parents only). */
   async #startOrdinaryChild(userId: string, parent: AgentCallParentIdentity & { requestId: string; deadlineAt: number | null }, parentRun: Tracked, entry: CallableAgent,
-    callId: string, message: string, requestId: string, teamContext: string, detached = false): Promise<PersonalTaskView> {
+    callId: string, message: string, requestId: string, teamContext: string, detached = false, dryRun = false): Promise<PersonalTaskView> {
     // The child is the caller's own task (same initiator); it carries no session key, so it never contends with the parent's private session.
     const input = { agent: { ownerAccountId: entry.ownerAccountId, agentId: entry.agentId, revision: entry.revision }, input: message, idempotencyKey: callId };
     // A detached child must outlive the parent's run, so it is not a `parent_task` (that requester is revoked with its parent and cancelled with it);
     // `parent.deadlineAt` is then the child's own runtime ceiling, not the parent's clock.
     const admission = { deadlineCapAt: parent.deadlineAt, requestId, teamContext,
+      ...(dryRun ? { dryRun: true } : {}),
       ...(parentRun.ingressContext === null ? {} : { ingressContext: parentRun.ingressContext }),
       requester: detached ? { kind: "account" as const, accountId: userId } : { kind: "parent_task" as const, requestId: parent.requestId } };
     const publication = this.mcpEntry(entry.ownerAccountId, entry.agentId);
@@ -7334,12 +7680,31 @@ export class PersonalToolsService implements PersonalHttpService {
     const detachedLead = this.#detachedChannel !== null && channel && tracked.authority.requester.kind === "channel_member" && tracked.ingressContext?.restricted !== true
       && this.#store.loops().byRequest(tracked.requestId) === null;
     const follows = channel ? followupOfMessageId(stored.source.messageId)?.callId : undefined;
-    return this.#agentCalls!.port({
+    const basePort = this.#agentCalls!.port({
       userId: principalAccountId(tracked.authority), requestId: tracked.requestId, agent: key, team, role: team === null ? null : roleOf(team, key),
       allowRemote: tracked.ingressContext?.restricted !== true, ...(detachedLead ? { detachedLead } : {}), ...(follows === undefined ? {} : { followsCall: follows }),
       deadlineAt: () => tracked.deadlineAt, runRound: () => tracked.runRound,
       isLive: () => tracked.final === null && !tracked.retired && !this.#revoked(tracked),
     });
+    if (tracked.dryRun !== true) return basePort;
+    return {
+      invoke: async (
+        operation: Parameters<typeof basePort.invoke>[0],
+        args: Parameters<typeof basePort.invoke>[1],
+        context: Parameters<typeof basePort.invoke>[2],
+      ) => {
+        if (["list", "find", "describe", "get", "wait"].includes(operation)) {
+          return await basePort.invoke(operation, args, context);
+        }
+        this.#recordDryRunBlocked(tracked, {
+          tool: `agent_call.${operation}`,
+          category: "agent_call",
+          args_summary: summarizeDryRunArgs(args),
+          reason: "dry_run_blocked",
+        });
+        throw new AgentCallError("agent_call_not_permitted");
+      },
+    };
   }
   /** Whether this run gets agent_call: ordinary runs always, delegated runs only on a known surface and when delegated peers are configured. */
   #agentCallsFor(tracked: Tracked): boolean {

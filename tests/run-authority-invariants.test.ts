@@ -336,7 +336,7 @@ describe("row 3 group shared MCP (dispatcher foreground)", () => {
   // Existing coverage: dispatcher-shared-mcp.test.ts, shared-mcp-confirm.test.ts. Fixture copied from the former.
   const roots: string[] = [];
   afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
-  const server = (patch: Partial<McpServerConfig> = {}) => ({
+  const server = (patch: Partial<import("../src/config/settings.ts").McpHttpServerConfig> = {}) => ({
     serverId: "crm", label: "CRM", url: "https://crm.example.test/mcp", transport: "streamable-http" as const,
     auth: { kind: "none" as const }, readOnly: true, createdAt: new Date().toISOString(), ...patch,
   });

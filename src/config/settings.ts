@@ -182,30 +182,48 @@ const mcpSecretHeaderNamesSchema = z
     }
   });
 
-const mcpServerSchema = z
+const ENV_VAR_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/u;
+const RESERVED_MCP_ENV_PREFIXES = ["VOXLOOM_", "FLYBOTS_", "EXECUTOR_", "LD_", "DYLD_"] as const;
+const RESERVED_MCP_ENV_NAMES = new Set(["PATH", "NODE_OPTIONS", "ELECTRON_RUN_AS_NODE"]);
+
+export function isReservedMcpEnvName(name: string): boolean {
+  const upper = name.trim().toUpperCase();
+  return RESERVED_MCP_ENV_NAMES.has(upper) || RESERVED_MCP_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix));
+}
+
+export const mcpEnvNameSchema = z.string().trim()
+  .regex(ENV_VAR_NAME_PATTERN, "env var name must match [A-Za-z_][A-Za-z0-9_]*")
+  .refine((name) => !isReservedMcpEnvName(name), "reserved env var name");
+
+const mcpServerCommonShape = {
+  serverId: z.string().regex(MCP_SERVER_ID_PATTERN),
+  label: z.string().trim().min(1).max(200),
+  timeoutMs: z.number().int().min(1_000).max(300_000).default(DEFAULT_MCP_TIMEOUT_MS),
+  readOnly: z.boolean().default(true),
+  tools: z
+    .object({
+      allow: mcpToolPatternsSchema.optional(),
+      deny: mcpToolPatternsSchema.optional(),
+      /** Legacy glob input: forces at least the `write` level. New writes use `levels`. */
+      confirm: mcpToolPatternsSchema.optional(),
+      /** Exact tool name -> user override of the annotation-derived level. */
+      levels: mcpToolLevelsSchema.optional(),
+    })
+    .strict()
+    .optional(),
+  createdAt: z.string().max(40).refine((value) => !Number.isNaN(Date.parse(value)), "createdAt must be a timestamp"),
+} as const;
+
+const mcpStreamableHttpServerSchema = z
   .object({
-    serverId: z.string().regex(MCP_SERVER_ID_PATTERN),
-    label: z.string().trim().min(1).max(200),
+    ...mcpServerCommonShape,
     url: mcpUrlSchema("MCP server URL"),
     transport: z.literal("streamable-http").default("streamable-http"),
     auth: mcpAuthSchema.default({ kind: "none" }),
     headers: mcpHeadersSchema.optional(),
     secretHeaderNames: mcpSecretHeaderNamesSchema.optional(),
-    timeoutMs: z.number().int().min(1_000).max(300_000).default(DEFAULT_MCP_TIMEOUT_MS),
-    readOnly: z.boolean().default(true),
     /** The owner explicitly allowed a private/loopback endpoint; every request still refuses link-local answers. */
     allowPrivate: z.boolean().optional(),
-    tools: z
-      .object({
-        allow: mcpToolPatternsSchema.optional(),
-        deny: mcpToolPatternsSchema.optional(),
-        /** Legacy glob input: forces at least the `write` level. New writes use `levels`. */
-        confirm: mcpToolPatternsSchema.optional(),
-        /** Exact tool name -> user override of the annotation-derived level. */
-        levels: mcpToolLevelsSchema.optional(),
-      })
-      .strict()
-      .optional(),
     /**
      * `knowloom`: a KnowLoom knowledge source (bearer token, URL ending in /mcp). Reached through the knowledge scope
      * (`u:<serverId>`), never mounted into runs as a generic MCP server.
@@ -213,10 +231,37 @@ const mcpServerSchema = z
     profile: z.literal("knowloom").optional(),
     /** Set on entries moved here from the legacy `knowledgeSources` list. */
     migratedFrom: z.literal("knowledgeSources").optional(),
-    createdAt: z.string().max(40).refine((value) => !Number.isNaN(Date.parse(value)), "createdAt must be a timestamp"),
   })
-  .strict()
+  .strict();
+
+const mcpStdioServerSchema = z
+  .object({
+    ...mcpServerCommonShape,
+    transport: z.literal("stdio"),
+    command: z.string().trim().min(1).max(1_024).refine((v) => !/[\0\r\n]/u.test(v), "command must not contain control characters"),
+    args: z.array(z.string().max(4_096).refine((v) => !v.includes("\0"))).max(64).default([]),
+    cwd: z.string().trim().min(1).max(2_048).refine((v) => !/[\0\r\n]/u.test(v), "cwd must not contain control characters").optional(),
+    env: z.record(mcpEnvNameSchema, z.string().max(4_096).refine((v) => !v.includes("\0"))).refine((obj) => Object.keys(obj).length <= 32, "too many MCP static env vars").optional(),
+    secretEnvNames: z.array(mcpEnvNameSchema).max(8).refine((names) => new Set(names).size === names.length, "duplicate MCP secret env var").optional(),
+    auth: z.object({ kind: z.literal("none") }).strict().default({ kind: "none" }),
+  })
+  .strict();
+
+const mcpServerSchema = z
+  .preprocess(
+    (value) => (value !== null && typeof value === "object" && !Array.isArray(value) && (value as { transport?: unknown }).transport === undefined
+      ? { ...(value as Record<string, unknown>), transport: "streamable-http" }
+      : value),
+    z.discriminatedUnion("transport", [mcpStreamableHttpServerSchema, mcpStdioServerSchema]),
+  )
   .superRefine((server, context) => {
+    if (server.transport === "stdio") {
+      const secrets = new Set(server.secretEnvNames ?? []);
+      for (const name of Object.keys(server.env ?? {})) {
+        if (secrets.has(name)) context.addIssue({ code: "custom", message: `MCP env ${name} is both plain and secret` });
+      }
+      return;
+    }
     const secrets = server.secretHeaderNames ?? [];
     if (secrets.length > 0 && server.auth.kind !== "bearer" && server.auth.kind !== "headers") {
       context.addIssue({ code: "custom", message: "secret headers need bearer or headers authentication" });
@@ -258,7 +303,7 @@ function knowledgeSourceAsMcpServer(source: KnowledgeSourceSetting, createdAt: s
 /** The knowledge-source view of the `knowloom`-profile MCP servers. */
 function knowledgeSourcesOf(servers: readonly McpServerConfig[]): KnowledgeSourceSetting[] {
   return servers
-    .filter((server) => server.profile === "knowloom")
+    .filter((server): server is Extract<McpServerConfig, { transport: "streamable-http" }> => server.transport === "streamable-http" && server.profile === "knowloom")
     .map((server) => ({ sourceId: server.serverId, label: server.label, url: server.url }));
 }
 
@@ -270,13 +315,20 @@ const mcpServerListSchema = z
     (items) => new Set(items.map((item) => item.serverId)).size === items.length,
     "MCP server ids must be unique",
   )
-  .refine((items) => items.filter((item) => item.profile !== "knowloom").length <= MAX_MCP_SERVERS, "too many MCP servers")
-  .refine((items) => items.filter((item) => item.profile === "knowloom").length <= MAX_KNOWLEDGE_SOURCES, "too many knowledge sources");
+  .refine((items) => items.filter((item) => item.transport !== "streamable-http" || item.profile !== "knowloom").length <= MAX_MCP_SERVERS, "too many MCP servers")
+  .refine((items) => items.filter((item) => item.transport === "streamable-http" && item.profile === "knowloom").length <= MAX_KNOWLEDGE_SOURCES, "too many knowledge sources");
+
+export type McpHttpServerConfig = z.output<typeof mcpStreamableHttpServerSchema>;
+export type McpStdioServerConfig = z.output<typeof mcpStdioServerSchema>;
+export type McpHttpServerInput = Omit<z.input<typeof mcpStreamableHttpServerSchema>, "transport"> & {
+  transport?: "streamable-http" | undefined;
+};
+export type McpStdioServerInput = z.input<typeof mcpStdioServerSchema>;
 
 /** Validate and normalize one MCP server entry (URL rules, auth, timeout) without touching settings. Throws ZodError. */
 export function parseMcpServerConfig(input: unknown): McpServerConfig { return mcpServerSchema.parse(input); }
-export type McpServerConfig = z.output<typeof mcpServerSchema>;
-export type McpServerInput = z.input<typeof mcpServerSchema>;
+export type McpServerConfig = McpHttpServerConfig | McpStdioServerConfig;
+export type McpServerInput = McpServerConfig | McpHttpServerInput | McpStdioServerInput;
 
 export const MAX_SKILL_ROOTS = 16;
 /** Hosts a Skill link (git, archive, raw SKILL.md) may point at; operator-configured, platform scope. */
@@ -569,10 +621,14 @@ export function writeSettings(
       .max(MAX_KNOWLEDGE_SOURCES)
       .refine((items) => new Set(items.map((item) => item.sourceId)).size === items.length, "knowledge source ids must be unique")
       .parse(patch.knowledgeSources);
-    const existing = new Map(next.mcpServers.filter((server) => server.profile === "knowloom").map((server) => [server.serverId, server]));
+    const existing = new Map(
+      next.mcpServers
+        .filter((server): server is Extract<McpServerConfig, { transport: "streamable-http" }> => server.transport === "streamable-http" && server.profile === "knowloom")
+        .map((server) => [server.serverId, server]),
+    );
     const createdAt = new Date().toISOString();
     next.mcpServers = [
-      ...next.mcpServers.filter((server) => server.profile !== "knowloom"),
+      ...next.mcpServers.filter((server) => server.transport !== "streamable-http" || server.profile !== "knowloom"),
       ...sources.map((source) => {
         const previous = existing.get(source.sourceId);
         return previous === undefined

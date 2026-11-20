@@ -293,7 +293,7 @@ export class AgentSkillCatalogAdmin {
         const fresh = agentPatch.mcpServers.filter(id => !agent.mcpServers.includes(id));
         if (fresh.length > 0) {
           let configured: Set<string>;
-          try { configured = new Set(readSettings(this.#paths).mcpServers.filter(server => server.profile !== "knowloom").map(server => server.serverId)); }
+          try { configured = new Set(readSettings(this.#paths).mcpServers.filter(server => server.transport !== "streamable-http" || server.profile !== "knowloom").map(server => server.serverId)); }
           catch { configured = new Set(); }
           if (fresh.some(id => !configured.has(id))) throw new AgentSkillCatalogAdminError("mcp_server_unknown");
         }

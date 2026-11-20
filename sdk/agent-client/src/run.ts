@@ -106,6 +106,11 @@ export function supportsA2aInvites(meta: Meta): boolean {
   return meta?.capabilities?.a2aInvites === true;
 }
 
+/** True when the server supports starting/polling loopback OAuth flows for personal MCP servers (`capabilities.mcpOAuth`). */
+export function supportsMcpOAuth(meta: Meta): boolean {
+  return meta?.capabilities?.mcpOAuth === true;
+}
+
 export interface Conversation {
   id: string;
   /** Sends the next turn. The server runs one turn at a time: a send while the previous run is unfinished throws `conversation_busy`. */

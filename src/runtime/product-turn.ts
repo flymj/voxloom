@@ -45,6 +45,10 @@ const PRODUCT_OPERATIONS: readonly RegExp[] = [
   /你(?:能|可以|会)(?:做|干|帮我做|帮我干)?(?:什么|哪些|啥)/,
   /你有(?:哪些|什么)(?:能力|功能|技能)/,
   /\bwhat\s+can\s+you\s+do\b|\bwhat\s+(?:are\s+)?you(?:r)?\s+(?:capabilit|abilit|skills|features)/iu,
+  // Bot and team design / configuration.
+  /(?:设计|搭建|创建|新建|配置|调整|优化|审查|审计|排查|测试|试运行).{0,10}(?:agent|bot|智能体|助手|团队|team)/iu,
+  /\b(?:design|architect|build|create|audit|configure|debug|test|dry[- ]?run)\s+(?:a|an|my|this|new|the)?\s*(?:bot|agent|team|mcp|skill)\b/iu,
+  /bot-designer/iu,
 ];
 
 export function isVoxloomProductTurn(message: string): boolean {

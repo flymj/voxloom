@@ -192,7 +192,8 @@ test("a server id that exists with another URL is renamed, and a tampered bundle
   const done = await post(f, bob, `/bundles/import?confirm=${plan.confirm}`, bytes);
   expect(done.status).toBe(201);
   expect(tenantAgent(f, f.bob.user.userId, done.body.imported.agent.agentId)!.mcpServers).toEqual(["gitlab", docs.localServerId]);
-  expect(readSettings(tenant.paths).mcpServers.find(s => s.serverId === "docs")!.url).toBe("https://other.example.test/docs"); // untouched
+  const docsCfg = readSettings(tenant.paths).mcpServers.find(s => s.serverId === "docs");
+  expect(docsCfg?.transport === "streamable-http" ? docsCfg.url : undefined).toBe("https://other.example.test/docs"); // untouched
 
   const flipped = new Uint8Array(bytes);
   const at = Buffer.from(bytes).indexOf(Buffer.from("SENTINEL"));

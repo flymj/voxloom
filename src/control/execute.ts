@@ -16,6 +16,10 @@ import { executeMemoryTool, MEMORY_TOOLS } from "./memory-tools.ts";
 import { gateConfirmTier } from "./confirm-tier.ts";
 import { ATTENTION_TOOLS, executeAttentionTool } from "./attention-tools.ts";
 import { A2A_CONTROL_TOOLS, executeA2aControlTool, type A2aAdminPort } from "./a2a-tools.ts";
+import {
+  executeCreateScheduleTool, executeDeleteScheduleTool, executeRunScheduleNowTool,
+  executeSetScheduleEnabledTool, executeUpdateScheduleTool, listSchedulesTool,
+} from "./schedule-tools.ts";
 import { gateOwnerFields } from "./owner-fields.ts";
 import type { PersonalMemoryService } from "../knowledge/personal-memory-service.ts";
 import { executeOperatorTool, type PlatformPort } from "./operator-tools.ts";
@@ -89,6 +93,13 @@ export interface ControlContext {
   };
   /** External A2A agent import/refresh/preview and invite list/revocation port. */
   a2aAdmin?: A2aAdminPort;
+  /** True only in personal host-env mode; refuses stdio MCP & localPath skill installs otherwise. */
+  allowStdioMcp?: boolean;
+  allowLocalSkillPath?: boolean;
+  /** Loopback OAuth flow starter for personal MCP servers. */
+  mcpOAuth?: {
+    start: (principal: McpPrincipal, serverId: string) => Promise<{ serverId: string; authorizationUrl: string; state: string; expiresAt: number }>;
+  };
 }
 
 /** Maps service control errors to the stable codes the MCP contract promises. */
@@ -159,12 +170,12 @@ export async function executeControlTool(name: string, args: Record<string, unkn
     if (principal.anonymous === true && !receiptCall && !["server_info", "list_agents", "get_agent", "list_agent_entries"].includes(name)) {
       return toolError("auth_required", "This operation needs a personal mcp-scoped token. Run `voxloom login` and connect with that profile.");
     }
+    // A tool that needs a value only the owner can supply is held as a Change first so dynamic/static secret fields are always requested.
+    const fieldsHeld = gateOwnerFields(name, args, context);
+    if (fieldsHeld !== null) return fieldsHeld;
     // Undoable or confirmed (D3): an irreversible call from a chat or app door waits for the owner.
     const held = gateConfirmTier(name, args, context);
     if (held !== null) return held;
-    // A tool that needs a value only the owner can supply is held as a Change; the secret never rides in the arguments.
-    const fieldsHeld = gateOwnerFields(name, args, context);
-    if (fieldsHeld !== null) return fieldsHeld;
     switch (name) {
       case "server_info": return ok(serverInfo(context));
       case "list_agents": return ok({ agents: listAgentPayloads(context, principal) });
@@ -377,6 +388,74 @@ export async function executeControlTool(name: string, args: Record<string, unkn
         if (context.teams === undefined) return toolError("unavailable", "Team listing is unavailable in this deployment.");
         return ok({ teams: context.teams(principal.userId).map(teamPayload) });
       }
+      case "check_team": {
+        if (principal.anonymous === true || principal.guest === true) return toolError("auth_required", "Teams require a personal mcp-scoped token.");
+        if (!featureEnabled("teams")) return toolError("unavailable", "Teams are not enabled in this build.");
+        const teamId = requireString(args.teamId, "teamId", 1, 128);
+        return ok(await service.checkTeam(principal.userId, teamId));
+      }
+      case "list_schedules": {
+        if (principal.anonymous === true || principal.guest === true) return toolError("auth_required", "Schedules require a personal mcp-scoped token.");
+        return listSchedulesTool(args, principal, service);
+      }
+      case "create_schedule": {
+        if (principal.anonymous === true || principal.guest === true) return toolError("auth_required", "Schedules require a personal mcp-scoped token.");
+        return executeCreateScheduleTool(args, context);
+      }
+      case "update_schedule": {
+        if (principal.anonymous === true || principal.guest === true) return toolError("auth_required", "Schedules require a personal mcp-scoped token.");
+        return executeUpdateScheduleTool(args, principal, service);
+      }
+      case "pause_schedule": {
+        if (principal.anonymous === true || principal.guest === true) return toolError("auth_required", "Schedules require a personal mcp-scoped token.");
+        return executeSetScheduleEnabledTool(args, false, principal, service);
+      }
+      case "resume_schedule": {
+        if (principal.anonymous === true || principal.guest === true) return toolError("auth_required", "Schedules require a personal mcp-scoped token.");
+        return executeSetScheduleEnabledTool(args, true, principal, service);
+      }
+      case "delete_schedule": {
+        if (principal.anonymous === true || principal.guest === true) return toolError("auth_required", "Schedules require a personal mcp-scoped token.");
+        return executeDeleteScheduleTool(args, principal, service);
+      }
+      case "run_schedule_now": {
+        if (principal.anonymous === true || principal.guest === true) return toolError("auth_required", "Schedules require a personal mcp-scoped token.");
+        return await executeRunScheduleNowTool(args, principal, service);
+      }
+      case "list_agent_runs": {
+        if (principal.anonymous === true || principal.guest === true) return toolError("auth_required", "Agent runs require a personal mcp-scoped token.");
+        const agentId = optionalString(args.agentId, "agentId", 1, 200);
+        const limit = optionalInteger(args.limit, "limit", 1, 50) ?? 20;
+        const status = args.status === undefined ? "all" : requireString(args.status, "status", 1, 16);
+        if (!["all", "attention", "running", "done"].includes(status)) {
+          throw new McpToolError("invalid_arguments", "status must be all, attention, running, or done.");
+        }
+        return ok({ runs: await service.listAgentRuns(principal.userId, { ...(agentId === undefined ? {} : { agentId }), limit, filter: status as PersonalTaskFilter }) });
+      }
+      case "get_run_summary": {
+        if (principal.anonymous === true || principal.guest === true) return toolError("auth_required", "Run summaries require a personal mcp-scoped token.");
+        const taskId = requireString(args.taskId, "taskId", 1, 128);
+        return ok(await service.getRunSummary(principal.userId, taskId));
+      }
+      case "test_agent": {
+        if (principal.anonymous === true || principal.guest === true) return toolError("auth_required", "Testing an Agent requires a personal mcp-scoped token.");
+        const ref = parseAgentRef(args.ref);
+        if (ref === null) throw new McpToolError("invalid_arguments", "ref must be `<ownerAccountId>/<agentId>`.");
+        if (ref.ownerAccountId !== principal.userId) return toolError("not_found", "Agent not found or not owned by this principal.");
+        const input = requireString(args.input, "input", 1, 16_000);
+        const waitSeconds = optionalInteger(args.waitSeconds, "waitSeconds", 1, 60) ?? 20;
+        const result = await service.runAgentDryRunTest(principal.userId, ref, input, waitSeconds);
+        return ok({
+          status: result.status,
+          taskId: result.taskId,
+          agentRef: result.agentRef,
+          summary: result.summary,
+          ...(result.question === null ? {} : { question: result.question }),
+          blockedWrites: result.blockedWrites,
+          blocked_writes: result.blockedWrites,
+          timedOut: result.timedOut,
+        });
+      }
       case "list_models": {
         if (context.models === undefined) return toolError("unavailable", "The model catalog is unavailable.");
         return ok({ models: context.models() });
@@ -385,7 +464,7 @@ export async function executeControlTool(name: string, args: Record<string, unkn
         if (context.settingsPaths === undefined) return toolError("auth_required", "Knowledge bases require a personal mcp-scoped token.");
         if (context.knowledge !== undefined) return ok(await context.knowledge.list(principal.userId));
         const sources = readSettings(context.settingsPaths).mcpServers
-          .filter(server => server.profile === "knowloom")
+          .filter(server => server.transport === "streamable-http" && server.profile === "knowloom")
           .map(server => ({ sourceId: server.serverId, label: server.label, available: true }));
         return ok({ sources, kbs: [] });
       }
@@ -413,6 +492,66 @@ export async function executeControlTool(name: string, args: Record<string, unkn
         if (context.settingsPaths === undefined) return toolError("auth_required", "MCP servers require a personal mcp-scoped token.");
         const serverId = requireString(args.serverId, "serverId", 1, 128);
         return ok(await service.testMcpServer(principal.userId, serverId));
+      }
+      case "add_mcp_server_with_headers": {
+        if (principal.guest === true) return toolError("scope_required", "Adding an MCP server requires a management-preset credential.");
+        if (context.ownerConfirmed !== true || context.ownerFields === undefined) return toolError("fields_required", "This operation needs a value only the owner can supply; finish it in the app.");
+        const { executeAddMcpServerWithHeaders } = await import("./mcp-chat-tools.ts");
+        return executeAddMcpServerWithHeaders(args, context.ownerFields, input => service.addMcpServer(principal.userId, input));
+      }
+      case "add_stdio_mcp_server": {
+        if (principal.guest === true) return toolError("scope_required", "Adding an MCP server requires a management-preset credential.");
+        if (context.allowStdioMcp !== true) return toolError("unavailable", "Local stdio MCP servers are only available in personal host-env mode.");
+        const { executeAddStdioMcpServer } = await import("./mcp-chat-tools.ts");
+        return executeAddStdioMcpServer(args, context.ownerFields, input => service.addStdioMcpServer(principal.userId, input));
+      }
+      case "add_oauth_mcp_server": {
+        if (principal.guest === true) return toolError("scope_required", "Adding an MCP server requires a management-preset credential.");
+        const { checkAddOAuthMcpArgs } = await import("./mcp-chat-tools.ts");
+        const checked = checkAddOAuthMcpArgs(args);
+        if (!checked.ok) return checked.error;
+        const v = checked.value;
+        service.addMcpServer(principal.userId, {
+          serverId: v.serverId,
+          label: v.label,
+          url: v.url,
+          auth: {
+            kind: "oauth",
+            ...(v.clientId === undefined ? {} : { clientId: v.clientId }),
+            ...(v.scopes === undefined ? {} : { scopes: v.scopes }),
+            ...(v.resource === undefined ? {} : { resource: v.resource }),
+            ...(v.authorizationServer === undefined ? {} : { authorizationServer: v.authorizationServer }),
+          },
+          readOnly: v.readOnly,
+          allowPrivate: v.allowPrivate,
+          ...(v.timeoutMs === undefined ? {} : { timeoutMs: v.timeoutMs }),
+          ack: [...(!v.readOnly ? ["write"] : []), ...(v.allowPrivate ? ["private"] : [])],
+        });
+        return ok({
+          serverId: v.serverId, label: v.label, readOnly: v.readOnly, auth: "oauth",
+          next: "Call start_mcp_oauth for browser OAuth login, then mount it on an Agent with update_agent mcpServers.",
+        });
+      }
+      case "start_mcp_oauth": {
+        if (principal.guest === true || principal.userId === "") return toolError("scope_required", "Starting MCP OAuth requires a management-preset credential.");
+        const serverId = requireString(args.serverId, "serverId", 1, 128);
+        if (context.mcpOAuth === undefined) return toolError("unavailable", "MCP OAuth is unavailable on this surface.");
+        const started = await context.mcpOAuth.start(principal, serverId);
+        return ok({
+          ...started,
+          instructions: "Open authorizationUrl in a browser to complete OAuth sign-in; completion is detected automatically via localhost callback.",
+        });
+      }
+      case "update_mcp_server": {
+        if (principal.guest === true) return toolError("scope_required", "Updating an MCP server requires a management-preset credential.");
+        const { checkUpdateMcpArgs } = await import("./mcp-chat-tools.ts");
+        const checked = checkUpdateMcpArgs(args);
+        if (!checked.ok) return checked.error;
+        const updated = service.updateMcpServerSettings(principal.userId, checked.value);
+        return ok({
+          serverId: updated.serverId, label: updated.label, transport: updated.transport,
+          readOnly: updated.readOnly, timeoutMs: updated.timeoutMs, tools: updated.tools ?? null,
+        });
       }
       case "add_mcp_server": {
         if (principal.guest === true) return toolError("scope_required", "Adding an MCP server requires a management-preset credential.");
@@ -449,8 +588,8 @@ export async function executeControlTool(name: string, args: Record<string, unkn
       case "list_mcp_servers": {
         if (context.settingsPaths === undefined) return toolError("auth_required", "MCP servers require a personal mcp-scoped token.");
         const servers = readSettings(context.settingsPaths).mcpServers
-          .filter(server => server.profile !== "knowloom")
-          .map(server => ({ serverId: server.serverId, label: server.label, readOnly: server.readOnly }));
+          .filter(server => server.transport !== "streamable-http" || server.profile !== "knowloom")
+          .map(server => ({ serverId: server.serverId, label: server.label, transport: server.transport, readOnly: server.readOnly }));
         return ok({ servers });
       }
       case "connect_account": {

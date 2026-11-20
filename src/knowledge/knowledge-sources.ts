@@ -13,7 +13,7 @@ import {
   normalizeKnowledgeSourceUrl,
   readSettings,
   writeSettings,
-  type McpServerConfig,
+  type McpHttpServerConfig,
   type McpServerInput,
 } from "../config/settings.ts";
 import { McpClient, McpError } from "../mcp/client.ts";
@@ -59,8 +59,8 @@ function assertSourceId(sourceId: string): void {
 }
 
 /** The `knowloom`-profile MCP servers: the user's knowledge sources (migrated from the legacy list on read). */
-function profileServers(paths: VoxLoomPaths): McpServerConfig[] {
-  return readSettings(paths).mcpServers.filter((server) => server.profile === "knowloom");
+function profileServers(paths: VoxLoomPaths): McpHttpServerConfig[] {
+  return readSettings(paths).mcpServers.filter((server): server is McpHttpServerConfig => server.transport === "streamable-http" && server.profile === "knowloom");
 }
 
 export function listUserKnowledgeSources(
@@ -92,7 +92,7 @@ export function upsertUserKnowledgeSource(
     throw new KnowledgeSourceError(400, "invalid_request", (error as Error).message);
   }
   const servers = readSettings(paths).mcpServers;
-  const sources = servers.filter((server) => server.profile === "knowloom");
+  const sources = servers.filter((server): server is McpHttpServerConfig => server.transport === "streamable-http" && server.profile === "knowloom");
   const existing = sources.find((source) => source.serverId === input.sourceId);
   if (existing === undefined && servers.some((server) => server.serverId === input.sourceId)) {
     throw new KnowledgeSourceError(400, "invalid_request", "Knowledge source id is used by another MCP server.");
@@ -151,7 +151,7 @@ export function removeUserKnowledgeSource(
 ): void {
   assertSourceId(sourceId);
   const servers = readSettings(paths).mcpServers;
-  if (!servers.some((server) => server.serverId === sourceId && server.profile === "knowloom")) {
+  if (!servers.some((server) => server.serverId === sourceId && server.transport === "streamable-http" && server.profile === "knowloom")) {
     throw new KnowledgeSourceError(404, "not_found", "Knowledge source not found.");
   }
   writeSettings(paths, { mcpServers: servers.filter((server) => server.serverId !== sourceId) });

@@ -467,7 +467,7 @@ test("read-only knowledge base and MCP server listings are available without cre
   expect(Array.isArray(kbs.payload.kbs)).toBe(true);
   const servers = await f.call(token, "list_mcp_servers", {});
   expect(servers.isError).toBe(false);
-  expect(servers.payload.servers).toEqual([{ serverId: "docs", label: "Docs", readOnly: true }]);
+  expect(servers.payload.servers).toEqual([{ serverId: "docs", label: "Docs", transport: "streamable-http", readOnly: true }]);
   const raw = JSON.stringify([kbs.payload, servers.payload]);
   expect(raw).not.toContain("https://");
   expect(raw).not.toContain("token");
@@ -651,7 +651,7 @@ test("management MCP tokens add and remove a read-only server while the usage pr
   expect(added.isError).toBe(false);
   expect(added.payload).toMatchObject({ serverId: "gitlab", label: "GitLab", readOnly: true });
   const listed = await f.call(management, "list_mcp_servers", {});
-  expect(listed.payload.servers).toContainEqual({ serverId: "gitlab", label: "GitLab", readOnly: true });
+  expect(listed.payload.servers).toContainEqual({ serverId: "gitlab", label: "GitLab", transport: "streamable-http", readOnly: true });
   const removed = await f.call(management, "remove_mcp_server", { serverId: "gitlab" });
   expect(removed.isError).toBe(false);
   expect((await f.call(management, "list_mcp_servers", {})).payload.servers).toEqual([]);

@@ -7,18 +7,29 @@
  * produced, so a setting that changed again is refused by the tool itself; a setting without one (`set_channel_task_permission`)
  * carries a `guard` that the host compares against the current value at undo time.
  */
+import type { ScheduleRecord } from "../accounts/personal-tools/schedule-store.ts";
+import type { McpServerConfig } from "../config/settings.ts";
 import type { ToolOutcome } from "./catalog.ts";
+import { checkUpdateMcpArgs, priorMcpUpdateArgs } from "./mcp-chat-tools.ts";
 import type { PlatformPort } from "./operator-tools.ts";
 
-export const PRIOR_STATE_TOOLS: ReadonlySet<string> = new Set(["set_conversation_mode", "set_installation_mode", "set_channel_default_agent", "set_channel_task_permission"]);
+export const PRIOR_STATE_TOOLS: ReadonlySet<string> = new Set([
+  "set_conversation_mode", "set_installation_mode", "set_channel_default_agent", "set_channel_task_permission",
+  "update_mcp_server", "update_schedule", "set_web_access",
+]);
 
 export type PriorState =
   | { kind: "mode"; installationId: string; revision: number; taskMode: string; replyMode: string }
   | { kind: "default_agent"; connectionId: string; revision: number; defaultAgentId: string | null }
-  | { kind: "task_permission"; userId: string; allowed: boolean };
+  | { kind: "task_permission"; userId: string; allowed: boolean }
+  | { kind: "mcp_server"; undoArgs: Record<string, unknown> }
+  | { kind: "schedule"; scheduleId: string; revision: number; message?: string; schedule?: unknown }
+  | { kind: "web_access"; enabled: boolean };
 
 /** What an undo must find true now (the value the Change wrote) before the previous value is put back. */
-export interface UndoGuard { kind: "task_permission"; userId: string; allowed: boolean }
+export type UndoGuard =
+  | { kind: "task_permission"; userId: string; allowed: boolean }
+  | { kind: "web_access"; enabled: boolean };
 
 /** `prior: null` means the target is not in the state the call expects (absent, or another revision): the tool itself will refuse it. */
 export type PriorRead = { kind: "ok"; prior: PriorState | null } | { kind: "unreadable" };
@@ -27,6 +38,10 @@ export interface PriorPorts {
   platform?: PlatformPort | undefined;
   /** The account's own conversations (tenant `list_conversations`); only `set_conversation_mode` reads it. */
   listConversations?: (() => Promise<ToolOutcome>) | undefined;
+  /** Reads the caller's existing non-knowloom MCP server config before `update_mcp_server`. */
+  readMcpServer?: ((serverId: string) => McpServerConfig | null) | undefined;
+  /** Reads the caller's existing schedule before `update_schedule`. */
+  readSchedule?: ((scheduleId: string) => ScheduleRecord | null) | undefined;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -69,6 +84,37 @@ export async function readPriorState(tool: string, args: Record<string, unknown>
         // An unset permission reads as allowed everywhere (`?? true`), so that is what is put back.
         return { kind: "ok", prior: { kind: "task_permission", userId, allowed: ports.platform.accounts.channelTaskPermission(userId) ?? true } };
       }
+      case "update_mcp_server": {
+        const serverId = str(args.serverId);
+        if (serverId === null) return { kind: "ok", prior: null };
+        if (ports.readMcpServer === undefined) return { kind: "unreadable" };
+        const existing = ports.readMcpServer(serverId);
+        if (existing === null) return { kind: "ok", prior: null };
+        const checked = checkUpdateMcpArgs(args);
+        if (!checked.ok) return { kind: "ok", prior: null };
+        return { kind: "ok", prior: { kind: "mcp_server", undoArgs: priorMcpUpdateArgs(existing, checked.value) } };
+      }
+      case "update_schedule": {
+        const scheduleId = str(args.scheduleId);
+        if (scheduleId === null || expected === null) return { kind: "ok", prior: null };
+        if (ports.readSchedule === undefined) return { kind: "unreadable" };
+        const existing = ports.readSchedule(scheduleId);
+        if (existing === null || existing.revision !== expected) return { kind: "ok", prior: null };
+        return {
+          kind: "ok",
+          prior: {
+            kind: "schedule",
+            scheduleId,
+            revision: expected,
+            ...(args.message !== undefined ? { message: existing.message } : {}),
+            ...(args.schedule !== undefined ? { schedule: existing.schedule } : {}),
+          },
+        };
+      }
+      case "set_web_access": {
+        if (ports.platform === undefined) return { kind: "unreadable" };
+        return { kind: "ok", prior: { kind: "web_access", enabled: ports.platform.readSettings().webAccessEnabled } };
+      }
       default: return { kind: "ok", prior: null };
     }
   } catch { return { kind: "unreadable" }; }
@@ -78,6 +124,7 @@ export async function readPriorState(tool: string, args: Record<string, unknown>
 export function undoGuardHolds(guard: UndoGuard, platform: PlatformPort | undefined): boolean | null {
   try {
     if (platform === undefined) return null;
+    if (guard.kind === "web_access") return platform.readSettings().webAccessEnabled === guard.enabled;
     return (platform.accounts.channelTaskPermission(guard.userId) ?? true) === guard.allowed;
   } catch { return null; }
 }

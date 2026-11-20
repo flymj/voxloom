@@ -58,13 +58,18 @@ export function adminRefusal(input: {
 }
 
 /**
- * The chat surface of update_agent is what the owner's self-apply route can write, plus enabled/dryRun. Workspace
- * directories, limits, continuous tasks, skills, access and A2A publication stay in the app or CLI.
+ * The chat surface of update_agent covers the configurable Agent fields, plus enabled/dryRun. Widening keys
+ * stay gated by the owner's confirmation; skills, access and provenance-only fields stay on their own tools/CLI.
  */
-export const CHAT_UPDATE_AGENT_KEYS: ReadonlySet<string> = new Set(["ref", "expectedRevision", "name", "model", "instructions", "serviceProfile", "thinkingEffort", "knowloomKbs", "mcpServers", "enabled", "dryRun"]);
-export const CHAT_UPDATE_AGENT_REFUSAL = "对话里只能修改名称、模型、指令、服务简介、思考强度、知识库和 MCP 挂载；工作目录、额度、持续任务、技能、访问范围和 A2A 发布请在应用或 CLI 修改。";
+export const CHAT_UPDATE_AGENT_KEYS: ReadonlySet<string> = new Set([
+  "ref", "expectedRevision", "name", "model", "instructions", "serviceProfile", "thinkingEffort",
+  "knowloomKbs", "mcpServers", "workspaceDirectories", "limits", "continuousTask", "a2aPublished",
+  "enabled", "dryRun",
+]);
+export const CHAT_UPDATE_AGENT_REFUSAL = "对话里只能修改名称、模型、指令、服务简介、思考强度、知识库、MCP 挂载、工作目录、额度、持续任务和 A2A 发布开关；技能、访问范围和来源只读字段请在对应工具或应用/CLI 修改。";
 /** Chat key -> AgentDefinition field, for the frozen patch of an owner approval. */
 export const CHAT_UPDATE_TO_AGENT_FIELD = {
   name: "displayName", model: "modelId", instructions: "instructions", serviceProfile: "serviceProfile",
   thinkingEffort: "thinkingEffort", knowloomKbs: "knowloomKbs", mcpServers: "mcpServers",
+  workspaceDirectories: "workspaceDirectories", limits: "limits", continuousTask: "continuousTask", a2aPublished: "a2aPublished",
 } as const;

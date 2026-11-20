@@ -8,8 +8,8 @@ export interface SkillProvenanceRecord {
   /** Directory of the skill inside the resolved source ("." for the source root). */
   path: string;
   /** What the user pasted, so an update can resolve it again. */
-  input: { source: string; ref?: string; subdirectory?: string };
-  provenance: { kind: "git" | "archive" | "raw"; source: string; ref?: string; commit?: string; sha256?: string };
+  input: { source: string; ref?: string; subdirectory?: string; localPath?: string };
+  provenance: { kind: "git" | "archive" | "raw" | "local"; source: string; ref?: string; commit?: string; sha256?: string };
   /** Result of the last "check for updates". */
   latest?: { commit?: string; sha256?: string; checkedAt: number };
 }

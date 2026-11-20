@@ -1,15 +1,18 @@
 import { createHash } from "node:crypto";
 import type { AdminService } from "../admin/admin-service.ts";
 import { AdminAgentDeleteError, AdminConfirmationRequiredError, AdminKnowledgeSourceError, AdminMcpServerError, AdminRevisionConflictError } from "../admin/admin-service.ts";
+import { classifyAgentChange, confirmationKeys, patchFromDefinition } from "../admin/agent-change.ts";
 import { applyAgentModelDefault } from "../admin/agent-model-defaults.ts";
 import type { AccountStore } from "../accounts/store.ts";
 import type { AgentCreateInput } from "../domain.ts";
 import { SkillLibraryError } from "../skills/skill-library.ts";
 import { LibraryChangedError } from "../skills/library-chat.ts";
 import { hostSkillsFailure } from "../admin/host-skills-route.ts";
+import { meetsConfirmTier } from "./confirm-tier.ts";
 import type { ControlProposal } from "./execute.ts";
+import { executeTenantTeamTool } from "./team-tools.ts";
 import {
-  agentRef, McpToolError, ok, optionalBoolean, optionalString, parseAgentRef, requireRevision, requireString, toolError, type McpPrincipal, type ToolOutcome,
+  agentRef, McpToolError, ok, optionalBoolean, optionalInteger, optionalString, parseAgentRef, requireRevision, requireString, TENANT_TEAM_TOOLS, toolError, type McpPrincipal, type ToolOutcome,
 } from "./catalog.ts";
 
 export interface TenantAgentWriteDeps {
@@ -19,6 +22,8 @@ export interface TenantAgentWriteDeps {
   ownerAccountId: string;
   /** The tenant root, for the shared default-model provision. */
   provisionsRoot: string;
+  /** True only in personal host-env mode; permits `localPath` on install/update_library_skill. */
+  allowLocalSkillPath?: boolean | undefined;
 }
 
 /**
@@ -180,7 +185,10 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
     return ok({ skills: deps.admin.listLibrarySkills().map(({ name: skill, description, level }) => ({ name: skill, description, level })) });
   }
   if (name === "attach_agent_skills") return await attachAgentSkills(args, principal, deps);
+  if (name === "detach_agent_skills") return detachAgentSkills(args, principal, deps);
+  if (name === "inspect_library_skill") return inspectLibrarySkillTool(args, deps);
   if (name === "install_library_skill") return await installLibrarySkill(args, principal, deps);
+  if (name === "update_library_skill") return await updateLibrarySkillTool(args, principal, deps);
   if (name === "remove_library_skill") return removeLibrarySkillTool(args, principal, deps);
   if (name === "delete_agent") {
     const ref = parseAgentRef(args.ref);
@@ -193,6 +201,74 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
     } catch (error) {
       return tenantError(error);
     }
+  }
+  if (name === "list_agent_revisions") {
+    const ref = parseAgentRef(args.ref);
+    if (ref === null) throw new McpToolError("invalid_arguments", "ref must be `<ownerAccountId>/<agentId>`.");
+    if (ref.ownerAccountId !== deps.ownerAccountId) return toolError("not_found", "Agent not found or not owned by this principal.");
+    const limit = optionalInteger(args.limit, "limit", 1, 50) ?? 20;
+    try {
+      const revisions = deps.admin.listAgentRevisions(ref.agentId, limit);
+      return ok({ ref: agentRef(ref), agentId: ref.agentId, revisions });
+    } catch (error) {
+      return tenantError(error);
+    }
+  }
+  if (name === "restore_agent_revision") {
+    const ref = parseAgentRef(args.ref);
+    if (ref === null) throw new McpToolError("invalid_arguments", "ref must be `<ownerAccountId>/<agentId>`.");
+    if (ref.ownerAccountId !== deps.ownerAccountId) return toolError("not_found", "Agent not found or not owned by this principal.");
+    const revision = requireRevision(args.revision, "revision");
+    const expectedRevision = requireRevision(args.expectedRevision, "expectedRevision");
+    try {
+      const current = deps.admin.agent(ref.agentId);
+      if (current.revision !== expectedRevision) throw new AdminRevisionConflictError(current.revision);
+      const oldDef = deps.admin.agentRevision(ref.agentId, revision);
+      const { patch, skipped } = patchFromDefinition(oldDef, current);
+      const diff = deps.admin.classifyAgentPatch(ref.agentId, patch as Partial<AgentCreateInput>);
+      const acks = confirmationKeys(diff.items);
+      if (principal.ownerConfirmed !== true && meetsConfirmTier(principal)) {
+        const items: ControlProposal["items"] = diff.items.length > 0
+          ? diff.items.map(item => ({
+            key: item.key,
+            label: `${item.field}（${item.tier === "confirm" ? "需确认" : "可覆盖"}）`,
+            before: typeof item.before === "string" ? item.before.slice(0, 80) : JSON.stringify(item.before)?.slice(0, 80) ?? "null",
+            after: typeof item.after === "string" ? item.after.slice(0, 80) : JSON.stringify(item.after)?.slice(0, 80) ?? "null",
+          }))
+          : [{ key: "noop", label: "无差异可恢复", before: `v${current.revision}`, after: `v${revision}` }];
+        if (skipped.length > 0) {
+          items.push({ key: "skipped", label: "保持不变的只读字段", before: skipped.join(", "), after: "跳过不回滚" });
+        }
+        const proposal: ControlProposal = {
+          tool: "restore_agent_revision",
+          agentId: ref.agentId,
+          args: { ref: args.ref, revision, expectedRevision },
+          summary: `将 Agent ${current.displayName} 恢复到历史版本 v${revision}`,
+          items,
+        };
+        return toolError("confirmation_required", "Restoring an Agent revision needs the owner's approval.", { proposal });
+      }
+      const restored = deps.admin.restoreAgentRevision({
+        agentId: ref.agentId,
+        revision,
+        expectedRevision,
+        acknowledged: acks,
+        actor: principal.userId,
+      });
+      return ok({
+        agentId: restored.agent.agentId,
+        ref: agentRef(ref),
+        revision: restored.agent.revision,
+        restoredFrom: revision,
+        changedFields: restored.items.map(item => item.field),
+        skipped: restored.skipped,
+      });
+    } catch (error) {
+      return tenantError(error);
+    }
+  }
+  if (TENANT_TEAM_TOOLS.has(name)) {
+    return executeTenantTeamTool(name, args, principal, { admin: deps.admin, ownerAccountId: deps.ownerAccountId });
   }
   return toolError("unknown_tool", `Unknown tool: ${name}`);
 }
@@ -247,21 +323,68 @@ async function attachAgentSkills(args: Record<string, unknown>, principal: McpPr
   }
 }
 
+async function detachAgentSkills(args: Record<string, unknown>, principal: McpPrincipal, deps: TenantAgentWriteDeps): Promise<ToolOutcome> {
+  try {
+    const ref = parseAgentRef(args.ref);
+    if (ref === null) throw new McpToolError("invalid_arguments", "ref must be `<ownerAccountId>/<agentId>`.");
+    if (ref.ownerAccountId !== deps.ownerAccountId) return toolError("not_found", "Agent not found or not owned by this principal.");
+    const expectedRevision = requireRevision(args.expectedRevision, "expectedRevision");
+    if (!Array.isArray(args.skills) || args.skills.length < 1 || args.skills.length > 64) {
+      throw new McpToolError("invalid_arguments", "skills must list 1-64 skill names.");
+    }
+    const toRemove = new Set((args.skills as unknown[]).map(item => requireString(item, "skills[]", 1, 128)));
+    const agent = deps.admin.agent(ref.agentId);
+    if (agent.kind !== "local") throw new McpToolError("invalid_arguments", "Only a local Agent has attached skills.");
+    if (agent.revision !== expectedRevision) throw new AdminRevisionConflictError(agent.revision);
+    const current = agent.skills ?? [];
+    const detached = current.filter(skill => toRemove.has(skill.name)).map(skill => skill.name);
+    if (detached.length === 0) {
+      return ok({ agentId: agent.agentId, revision: agent.revision, ref: agentRef(ref), detached: [], unchanged: true, skills: current.map(skill => skill.name) });
+    }
+    const remaining = current.filter(skill => !toRemove.has(skill.name));
+    const { agent: updated } = deps.admin.applyAgentAssistantPatch({
+      agentId: agent.agentId,
+      expectedRevision,
+      patch: { skills: remaining },
+      acknowledged: [],
+      source: "assistant",
+      actor: principal.userId,
+    });
+    return ok({ agentId: updated.agentId, revision: updated.revision, ref: agentRef(ref), detached, skills: updated.skills.map(skill => skill.name) });
+  } catch (error) {
+    return tenantError(error);
+  }
+}
+
+function inspectLibrarySkillTool(args: Record<string, unknown>, deps: TenantAgentWriteDeps): ToolOutcome {
+  try {
+    const name = requireString(args.name, "name", 1, 128);
+    return ok(deps.admin.inspectLibrarySkill(name));
+  } catch (error) {
+    return librarySkillError(error);
+  }
+}
+
 /** Longer than the 75 s archive download bound: resolving a link is the slow part of a library install. */
 export const LIBRARY_INSTALL_TIMEOUT_MS = 140_000;
 
 /**
  * Adds skills to the account's skill library, which every Agent of the account sees, so the call is proposed only. The proposal
  * names each skill with its access level (host-read, never from the arguments) and freezes the content digests; the approved
- * call installs exactly those or nothing (`skill_changed`). The source is a Git/archive/SKILL.md link, or `fromAgent`: a skill
- * already installed on an owned Agent (one the Agent made for itself in its workspace and installed with host_skills.install).
+ * call installs exactly those or nothing (`skill_changed`). The source is a Git/archive/SKILL.md link, `fromAgent`, or in
+ * personal host-env mode `localPath`.
  */
 async function installLibrarySkill(args: Record<string, unknown>, principal: McpPrincipal, deps: TenantAgentWriteDeps): Promise<ToolOutcome> {
   try {
     const force = args.force === true;
     const source = args.source === undefined ? undefined : requireString(args.source, "source", 1, 2048);
     const from = args.fromAgent;
-    if ((source === undefined) === (from === undefined)) throw new McpToolError("invalid_arguments", "Give exactly one of source (a Git or archive link) or fromAgent.");
+    const localPath = args.localPath === undefined ? undefined : requireString(args.localPath, "localPath", 1, 2048);
+    const providedCount = (source !== undefined ? 1 : 0) + (from !== undefined ? 1 : 0) + (localPath !== undefined ? 1 : 0);
+    if (providedCount !== 1) throw new McpToolError("invalid_arguments", "Give exactly one of source, fromAgent, or localPath.");
+    if (localPath !== undefined && deps.allowLocalSkillPath !== true) {
+      return toolError("unavailable", "Installing library skills from localPath is only available in personal host-env mode.");
+    }
     const link = source === undefined ? undefined : {
       source, ...(args.ref === undefined ? {} : { ref: requireString(args.ref, "ref", 1, 512) }),
       ...(args.subdirectory === undefined ? {} : { subdirectory: requireString(args.subdirectory, "subdirectory", 1, 1024) }),
@@ -277,25 +400,108 @@ async function installLibrarySkill(args: Record<string, unknown>, principal: Mcp
     }
     const signal = AbortSignal.timeout(LIBRARY_INSTALL_TIMEOUT_MS);
     if (principal.ownerConfirmed !== true) {
-      const candidates = agentSkill === undefined ? await deps.admin.previewLibraryLink(link!, signal) : [await deps.admin.previewLibraryFromAgent(agentSkill.agentId, agentSkill.name)];
+      let candidates: Awaited<ReturnType<typeof deps.admin.previewLibraryLink>>;
+      let canonicalPath: string | undefined;
+      if (localPath !== undefined) {
+        const preview = await deps.admin.previewLibraryLocalPath(localPath);
+        canonicalPath = preview.canonicalPath;
+        candidates = preview.candidates;
+      } else if (agentSkill !== undefined) {
+        candidates = [await deps.admin.previewLibraryFromAgent(agentSkill.agentId, agentSkill.name)];
+      } else {
+        candidates = await deps.admin.previewLibraryLink(link!, signal);
+      }
       const replacing = candidates.filter(item => item.replaces).map(item => item.name);
       if (replacing.length > 0 && !force) return toolError("skill_exists", `Already in the skill library: ${replacing.slice(0, 8).join(", ")}. Ask the owner whether to replace it, then call again with force: true.`);
       const names = candidates.map(item => item.name);
       const proposal: ControlProposal = {
         tool: "install_library_skill",
-        args: { ...(link ?? {}), ...(agentSkill === undefined ? {} : { fromAgent: { ref: agentSkill.ref, skill: agentSkill.name } }), force, libraryDigests: Object.fromEntries(candidates.map(item => [item.name, item.digest])) },
-        summary: `把技能加入你的技能库（你所有的 Agent 都会看到）：${names.slice(0, 5).join("、")}${names.length > 5 ? " 等" : ""}${agentSkill === undefined ? "" : `（来自 Agent ${agentSkill.displayName}）`}`,
-        items: candidates.map(item => ({ key: `library+:${item.name}`, label: `技能库 ${item.name}`, before: item.replaces ? "已在技能库（将被替换）" : "不在技能库", after: `加入技能库（访问级别：${LEVEL_LABEL[item.level] ?? item.level}）` })),
+        args: {
+          ...(link ?? {}),
+          ...(agentSkill === undefined ? {} : { fromAgent: { ref: agentSkill.ref, skill: agentSkill.name } }),
+          ...(canonicalPath === undefined ? {} : { localPath: canonicalPath }),
+          force,
+          libraryDigests: Object.fromEntries(candidates.map(item => [item.name, item.digest])),
+        },
+        summary: `把技能加入你的技能库（你所有的 Agent 都会看到）：${names.slice(0, 5).join("、")}${names.length > 5 ? " 等" : ""}${agentSkill !== undefined ? `（来自 Agent ${agentSkill.displayName}）` : canonicalPath !== undefined ? `（本机目录 ${canonicalPath}）` : ""}`,
+        items: [
+          ...(canonicalPath === undefined ? [] : [{ key: "localPath", label: "规范路径", before: "—", after: canonicalPath }]),
+          ...candidates.map(item => ({ key: `library+:${item.name}`, label: `技能库 ${item.name}`, before: item.replaces ? "已在技能库（将被替换）" : "不在技能库", after: `加入技能库（访问级别：${LEVEL_LABEL[item.level] ?? item.level}）` })),
+        ],
       };
       return toolError("confirmation_required", "Adding skills to the account's skill library needs the owner's approval; they are installed after the owner approves the listed skills.", { proposal });
     }
     const frozen = typeof args.libraryDigests === "object" && args.libraryDigests !== null && !Array.isArray(args.libraryDigests) ? args.libraryDigests as Record<string, unknown> : null;
     if (frozen === null || Object.values(frozen).some(digest => typeof digest !== "string")) return toolError("skill_changed", "The approved skills are missing from the call; ask again.");
     const expect = frozen as Record<string, string>;
-    const installed = agentSkill === undefined
-      ? await deps.admin.installLibraryLink(link!, expect, { force, actor: principal.userId, signal })
-      : [await deps.admin.installLibraryFromAgent(agentSkill.agentId, agentSkill.name, expect[agentSkill.name] ?? "", { force, actor: principal.userId })];
+    const installed = localPath !== undefined
+      ? (await deps.admin.installLibraryLocalPath(localPath, expect, { force, actor: principal.userId })).entries
+      : agentSkill === undefined
+        ? await deps.admin.installLibraryLink(link!, expect, { force, actor: principal.userId, signal })
+        : [await deps.admin.installLibraryFromAgent(agentSkill.agentId, agentSkill.name, expect[agentSkill.name] ?? "", { force, actor: principal.userId })];
     return ok({ installed: installed.map(entry => ({ name: entry.name, level: entry.level })), library: deps.admin.listLibrarySkills().map(entry => entry.name) });
+  } catch (error) {
+    return librarySkillError(error);
+  }
+}
+
+async function updateLibrarySkillTool(args: Record<string, unknown>, principal: McpPrincipal, deps: TenantAgentWriteDeps): Promise<ToolOutcome> {
+  try {
+    const name = requireString(args.name, "name", 1, 128);
+    const source = args.source === undefined ? undefined : requireString(args.source, "source", 1, 2048);
+    const from = args.fromAgent;
+    const localPath = args.localPath === undefined ? undefined : requireString(args.localPath, "localPath", 1, 2048);
+    const providedCount = (source !== undefined ? 1 : 0) + (from !== undefined ? 1 : 0) + (localPath !== undefined ? 1 : 0);
+    if (providedCount > 1) throw new McpToolError("invalid_arguments", "Specify at most one of source, fromAgent, or localPath.");
+    if (localPath !== undefined && deps.allowLocalSkillPath !== true) {
+      return toolError("unavailable", "Updating library skills from localPath is only available in personal host-env mode.");
+    }
+    let fromAgent: { agentId: string; ref: string; displayName: string; skill: string } | undefined;
+    if (from !== undefined) {
+      if (typeof from !== "object" || from === null || Array.isArray(from)) throw new McpToolError("invalid_arguments", "fromAgent must be { ref, skill }.");
+      const record = from as Record<string, unknown>;
+      const ref = parseAgentRef(record.ref);
+      if (ref === null) throw new McpToolError("invalid_arguments", "fromAgent.ref must be `<ownerAccountId>/<agentId>`.");
+      if (ref.ownerAccountId !== deps.ownerAccountId) return toolError("not_found", "Agent not found or not owned by this principal.");
+      fromAgent = { agentId: ref.agentId, ref: agentRef(ref), displayName: deps.admin.agent(ref.agentId).displayName, skill: requireString(record.skill, "fromAgent.skill", 1, 128) };
+    }
+    const input = {
+      ...(source === undefined ? {} : { source, ...(args.ref === undefined ? {} : { ref: requireString(args.ref, "ref", 1, 512) }), ...(args.subdirectory === undefined ? {} : { subdirectory: requireString(args.subdirectory, "subdirectory", 1, 1024) }) }),
+      ...(fromAgent === undefined ? {} : { fromAgent }),
+      ...(localPath === undefined ? {} : { localPath }),
+    };
+    const signal = AbortSignal.timeout(LIBRARY_INSTALL_TIMEOUT_MS);
+    const preview = await deps.admin.previewLibrarySkillUpdate(name, input, { allowLocalPath: deps.allowLocalSkillPath === true, signal });
+    if (principal.ownerConfirmed !== true) {
+      const proposal: ControlProposal = {
+        tool: "update_library_skill",
+        args: {
+          name,
+          ...(preview.resolved.source === undefined ? {} : { source: preview.resolved.source }),
+          ...(preview.resolved.ref === undefined ? {} : { ref: preview.resolved.ref }),
+          ...(preview.resolved.subdirectory === undefined ? {} : { subdirectory: preview.resolved.subdirectory }),
+          ...(preview.resolved.fromAgent === undefined ? {} : { fromAgent: { ref: preview.resolved.fromAgent.ref, skill: preview.resolved.fromAgent.skill } }),
+          ...(preview.resolved.localPath === undefined ? {} : { localPath: preview.resolved.localPath }),
+          targetDigest: preview.candidate.digest,
+        },
+        summary: `更新技能库技能 ${name}`,
+        items: [
+          { key: "source", label: "来源", before: "当前已安装", after: preview.sourceSummary },
+          { key: `library~:${name}`, label: `技能 ${name}`, before: `${LEVEL_LABEL[preview.current.level] ?? preview.current.level}（${preview.current.digest.slice(0, 8)}）`, after: `${LEVEL_LABEL[preview.candidate.level] ?? preview.candidate.level}（${preview.candidate.digest.slice(0, 8)}）` },
+        ],
+      };
+      return toolError("confirmation_required", "Updating a library skill needs the owner's approval with digest verification.", { proposal });
+    }
+    const frozenDigest = typeof args.targetDigest === "string" ? args.targetDigest : null;
+    if (frozenDigest === null || frozenDigest !== preview.candidate.digest) {
+      return toolError("skill_changed", "The skill source changed after it was shown to the owner; ask again.");
+    }
+    const updated = await deps.admin.applyLibrarySkillUpdate(name, frozenDigest, preview.resolved, {
+      allowLocalPath: deps.allowLocalSkillPath === true,
+      actor: principal.userId,
+      signal,
+    });
+    return ok({ updated: { name: updated.name, level: updated.level, digest: updated.digest } });
   } catch (error) {
     return librarySkillError(error);
   }

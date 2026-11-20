@@ -23,6 +23,7 @@ import {
   AGENT_API_ACTIVITY, AGENT_API_BUNDLE, AGENT_API_CAPABILITIES, AGENT_API_CHANGES, AGENT_API_ERRORS, AGENT_API_LIMITS, AGENT_API_MODELS, AGENT_API_PATH, AGENT_API_SSE, AGENT_API_VERSION, AgentApiError, type AgentApiErrorCode,
 } from "./contract.ts";
 import type { HostEnvironmentInfo } from "../../personal/host-tools-probe.ts";
+import { McpServerError } from "../../mcp/servers.ts";
 import type { A2aInviteMetadata } from "../../accounts/store.ts";
 import { A2aPreviewError, type A2aPreviewResult } from "../../accounts/personal-tools/a2a-client.ts";
 
@@ -84,6 +85,11 @@ export interface AgentApiOptions {
   };
   /** Reported on unauthenticated `GET /meta` in personal `voxloom up` mode (`host` vs `isolated` + detected host CLIs). */
   hostEnvironment?: HostEnvironmentInfo | (() => HostEnvironmentInfo);
+  /** Loopback PKCE OAuth manager for personal MCP servers. */
+  mcpOAuth?: {
+    start(principal: McpPrincipal, serverId: string): Promise<{ serverId: string; authorizationUrl: string; state: string; expiresAt: number }>;
+    status(principal: McpPrincipal, serverId: string): { serverId: string; status: string; configured: boolean; expiresAt?: number; error?: string };
+  };
 }
 
 /** Requests of the bundle upload routes carry up to 72 MiB; the console's small body cap must not apply to them. */
@@ -98,6 +104,11 @@ const isRecord = (value: unknown): value is Record<string, unknown> => typeof va
 /** Maps core and MCP-tool failures onto the closed code set; internal messages never reach the wire. */
 export function toAgentApiError(error: unknown): AgentApiError {
   if (error instanceof AgentApiError) return error;
+  if (error instanceof McpServerError) {
+    if (error.code === "not_found") return new AgentApiError("not_found", error.message);
+    if (error.code === "invalid_request" || error.code === "unsupported") return new AgentApiError("invalid_request", error.message, error.code);
+    if (error.code === "already_exists" || error.code === "limit_reached") return new AgentApiError("revision_conflict", error.message, error.code);
+  }
   if (error instanceof BundleError) {
     return new AgentApiError(error.code === "bundle_too_large" ? "payload_too_large" : "invalid_request", `${error.code}: ${error.message}`);
   }
@@ -415,6 +426,24 @@ export class AgentApiHttp {
             throw new AgentApiError("not_found", "A2A invite not found.");
           }
           return json({ tokenId: id, revoked: true });
+        }
+      }
+      if (head === "mcp" && rest.length === 4 && action === "oauth") {
+        if (principal.preset !== "management") throw new AgentApiError("scope_required", "This operation requires a management-preset credential.");
+        if (this.options.mcpOAuth === undefined) throw new AgentApiError("unavailable", "MCP OAuth is unavailable.");
+        const serverId = id;
+        if (serverId === undefined || serverId === "" || serverId.length > 128 || serverId.includes("\u0000")) {
+          throw new AgentApiError("not_found", "MCP server not found.");
+        }
+        if (approvalId === "start") {
+          allow("POST");
+          queryOf(url, []);
+          return json(await this.options.mcpOAuth.start(principal, serverId));
+        }
+        if (approvalId === "status") {
+          allow("GET");
+          queryOf(url, []);
+          return json(this.options.mcpOAuth.status(principal, serverId));
         }
       }
       if (head === "bundles" && rest.length === 2 && (id === "preview" || id === "import")) { allow("POST"); return await this.uploadBundle(request, principal, id, url); }

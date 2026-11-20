@@ -153,6 +153,11 @@ export type McpCredential =
   | (McpCredentialCommon & { kind: "bearer"; accessToken: string; last4: string | null })
   | (McpCredentialCommon & { kind: "headers"; headers: Record<string, string> })
   | (McpCredentialCommon & {
+      kind: "env";
+      env: Record<string, string>;
+      envMeta?: Record<string, McpHeaderMeta> | undefined;
+    })
+  | (McpCredentialCommon & {
     kind: "oauth";
     accessToken: string;
     last4: string | null;
@@ -164,8 +169,8 @@ export type McpCredential =
 
 type DistributiveOmit<T, K extends keyof never> = T extends unknown ? Omit<T, K> : never;
 /** What callers store: `updatedAt`, `last4` and `headerMeta` are computed by the store. */
-export type McpCredentialInput = DistributiveOmit<McpCredential, "updatedAt" | "last4" | "headerMeta">
-  & { updatedAt?: number | null | undefined; last4?: unknown; headerMeta?: unknown };
+export type McpCredentialInput = DistributiveOmit<McpCredential, "updatedAt" | "last4" | "headerMeta" | "envMeta">
+  & { updatedAt?: number | null | undefined; last4?: unknown; headerMeta?: unknown; envMeta?: unknown };
 
 /** Last 4 characters of a secret, only when it has at least 12. */
 export function secretLast4(value: string): string | null {
@@ -232,6 +237,27 @@ export function parseMcpCredential(value: unknown): McpCredential {
   if (record.kind === "headers") {
     if (headers === undefined) throw new Error("MCP secret headers are invalid");
     return { kind: "headers", updatedAt, headers, headerMeta };
+  }
+  if (record.kind === "env") {
+    if (headers !== undefined || typeof record.env !== "object" || record.env === null || Array.isArray(record.env)) {
+      throw new Error("MCP secret env is invalid");
+    }
+    const entries = Object.entries(record.env as Record<string, unknown>);
+    if (entries.length === 0 || entries.length > 8) throw new Error("MCP secret env is invalid");
+    const meta = typeof record.envMeta === "object" && record.envMeta !== null && !Array.isArray(record.envMeta)
+      ? record.envMeta as Record<string, { updatedAt?: unknown } | null>
+      : {};
+    const env: Record<string, string> = {};
+    const envMeta: Record<string, McpHeaderMeta> = {};
+    for (const [name, raw] of entries) {
+      const text = typeof raw === "string" ? raw : "";
+      if (!/^[A-Za-z_][A-Za-z0-9_]{0,63}$/u.test(name) || text === "" || text.length > 8_192 || text.includes("\0")) {
+        throw new Error("MCP secret env is invalid");
+      }
+      env[name] = text;
+      envMeta[name] = { updatedAt: stamp(meta[name]?.updatedAt) ?? updatedAt, last4: secretLast4(text) };
+    }
+    return { kind: "env", updatedAt, env, envMeta };
   }
   const accessToken = token(record.accessToken, "access token");
   if (record.kind === "bearer") return { kind: "bearer", accessToken, updatedAt, last4: secretLast4(accessToken), ...extra };
@@ -491,14 +517,16 @@ export class CredentialStore {
   /** Generic MCP server credentials (JSON, see McpCredential) live under `mcp:<serverId>`. */
   putMcpCredential(serverId: string, credential: McpCredentialInput, now: number = Date.now()): number {
     const ref = mcpRef(serverId);
-    const parsed = parseMcpCredential({ ...credential, updatedAt: undefined, headerMeta: undefined });
+    const parsed = parseMcpCredential({ ...credential, updatedAt: undefined, headerMeta: undefined, envMeta: undefined });
     return withCredentialLock(this.path, () => {
       const document = this.read();
       const stored = document.values[ref];
       let previous: McpCredential | null = null;
       try { previous = stored === undefined ? null : parseMcpCredential(JSON.parse(stored.value)); } catch { previous = null; }
       // A value that did not change keeps its timestamp; a new or rotated one is stamped now.
-      const sameToken = previous !== null && previous.kind === parsed.kind && previous.kind !== "headers" && parsed.kind !== "headers"
+      const sameToken = previous !== null && previous.kind === parsed.kind
+        && previous.kind !== "headers" && parsed.kind !== "headers"
+        && previous.kind !== "env" && parsed.kind !== "env"
         && previous.accessToken === parsed.accessToken && previous.updatedAt !== null;
       let updatedAt: number | null = sameToken ? previous!.updatedAt : now;
       let headerMeta: Record<string, McpHeaderMeta> | undefined;
@@ -509,8 +537,22 @@ export class CredentialStore {
           headerMeta[name] = { updatedAt: before ?? now, last4: secretLast4(headerValue) };
         }
       }
+      let envMeta: Record<string, McpHeaderMeta> | undefined;
+      if (parsed.kind === "env") {
+        envMeta = {};
+        for (const [name, envValue] of Object.entries(parsed.env)) {
+          const before = previous?.kind === "env" && previous.env[name] === envValue ? previous.envMeta?.[name]?.updatedAt ?? null : null;
+          envMeta[name] = { updatedAt: before ?? now, last4: secretLast4(envValue) };
+        }
+        updatedAt = Math.max(...Object.values(envMeta).map((meta) => meta.updatedAt ?? 0));
+      }
       if (parsed.kind === "headers") updatedAt = Math.max(...Object.values(headerMeta!).map((meta) => meta.updatedAt ?? 0));
-      const value = JSON.stringify({ ...parsed, updatedAt, ...(headerMeta === undefined ? {} : { headerMeta }) });
+      const value = JSON.stringify({
+        ...parsed,
+        updatedAt,
+        ...(headerMeta === undefined ? {} : { headerMeta }),
+        ...(envMeta === undefined ? {} : { envMeta }),
+      });
       const generation = (stored?.generation ?? 0) + 1;
       document.values[ref] = { value, generation, incarnation: randomUUID() };
       this.writeDocument(document);

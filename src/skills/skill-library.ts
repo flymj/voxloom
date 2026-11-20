@@ -9,6 +9,7 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   writeSync,
@@ -163,6 +164,54 @@ export class SkillLibrary {
     catch (error) { throw new SkillLibraryError("skill_invalid", entryMessage(error)); }
     if (item === undefined) return null;
     return readFileSync(join(this.#root, "snapshots", item.digest, item.name, "SKILL.md"), "utf8");
+  }
+
+  /**
+   * Secret- and path-free inspection of one installed library skill: metadata, sorted relative file paths (no host paths),
+   * and a bounded SKILL.md preview. Returns null when not installed.
+   */
+  inspect(name: string, maxChars = 16_000): {
+    name: string;
+    description: string;
+    digest: string;
+    level: SkillAccessLevel;
+    access: AgentSkillPackage["access"];
+    files: string[];
+    skillMarkdown: string;
+    truncated: boolean;
+  } | null {
+    let item: AgentSkillPackage | undefined;
+    try { item = this.#store.list().find((candidate) => candidate.name === name); }
+    catch (error) { throw new SkillLibraryError("skill_invalid", entryMessage(error)); }
+    if (item === undefined) return null;
+    const entry = this.#entry(item);
+    const snapshotRoot = join(this.#root, "snapshots", item.digest, item.name);
+    const files: string[] = [];
+    const walk = (dir: string, prefix: string): void => {
+      if (files.length >= 128) return;
+      for (const child of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name, "en"))) {
+        if (files.length >= 128) break;
+        const full = join(dir, child.name);
+        const rel = prefix === "" ? child.name : `${prefix}/${child.name}`;
+        const st = lstatSync(full);
+        if (st.isSymbolicLink()) continue;
+        if (st.isDirectory()) walk(full, rel);
+        else if (st.isFile()) files.push(rel);
+      }
+    };
+    try { walk(snapshotRoot, ""); } catch { /* fallback if snapshot dir missing */ }
+    const raw = readFileSync(join(snapshotRoot, "SKILL.md"), "utf8");
+    const truncated = raw.length > maxChars;
+    return {
+      name: entry.name,
+      description: entry.description,
+      digest: entry.digest,
+      level: entry.level,
+      access: item.access,
+      files,
+      skillMarkdown: truncated ? `${raw.slice(0, maxChars)}\n…（内容已截断）` : raw,
+      truncated,
+    };
   }
 
   /**

@@ -200,7 +200,7 @@ export function selfContextSection(input: SelfContextInput): string {
         ...(available.includes("run_in_background") ? ["- 长任务：需要较长时间（多步工具调用、构建、调研等）或用户明确要求后台处理时，调用 agent_self.run_in_background 把自包含的任务说明交给后台；它约 1 秒后作为独立任务开始，结果回到当前应用对话（或你指定的 task_page）。调用后立刻用一句话告知用户并结束本轮，不要等待。后台任务没有当前对话上下文，mission 必须写全需要的信息。"] : []),
       ]
       : [
-        `- 本次可用的定时任务投递位置：task_page（结果只在 Console 任务页）${input.sourceProvider === "dingtalk" && input.scheduleConversationKind != null
+        `- 本次可用的定时任务投递位置：task_page（仅在任务列表记录）${input.sourceProvider === "dingtalk" && input.scheduleConversationKind != null
           ? `、conversation（${input.scheduleConversationKind === "direct" ? "当前钉钉私聊" : "本群共享身份所有者"}，每次结果以 AI 卡片发到创建它的钉钉会话）`
           : `；原因：${(input.scheduleConversationReason === undefined ? undefined : DESTINATION_REASONS[input.scheduleConversationReason] ?? input.scheduleConversationReason) ?? (input.sourceProvider === "dingtalk" ? "尚未确认可用于定时任务投递的钉钉会话" : `当前来源是${SOURCE_LABEL[input.sourceProvider]}，未绑定可用于定时任务投递的钉钉会话`)}`}。`,
         ...(available.includes("run_in_background") ? ["- 长任务：需要较长时间（多步工具调用、构建、调研等）或用户明确要求后台处理时，调用 agent_self.run_in_background 把自包含的任务说明交给后台；它约 1 秒后作为独立任务开始，结果以 AI 卡片发回本会话（或你指定且可用的 initiator / task_page）。调用后立刻用一句话告知用户并结束本轮，不要等待。后台任务没有当前对话上下文，mission 必须写全需要的信息。"] : []),

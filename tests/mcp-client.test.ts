@@ -42,10 +42,12 @@ test("every MCP request re-checks the endpoint, so a save-time public answer can
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const paths = resolvePaths(root);
   const store = CredentialStore.open(paths.credentialsFile);
-  const config = parseMcpServerConfig({
+  const parsed = parseMcpServerConfig({
     serverId: "local", label: "Local", url: "http://localhost:9/mcp", transport: "streamable-http",
     auth: { kind: "none" }, readOnly: true, allowPrivate: false, createdAt: new Date().toISOString(),
   });
+  if (parsed.transport !== "streamable-http") throw new Error("expected streamable-http");
+  const config = parsed;
   let fetched = false;
   const fetchImpl = async () => { fetched = true; return Response.json({ jsonrpc: "2.0", id: 1, result: {} }); };
   const refused = createMcpClient(store, config, { handshake: "none", fetchImpl });

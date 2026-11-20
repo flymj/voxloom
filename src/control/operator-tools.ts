@@ -9,6 +9,7 @@ import { AccountError } from "../accounts/store.ts";
 import type { AdminService } from "../admin/admin-service.ts";
 import { AdminRevisionConflictError } from "../admin/admin-service.ts";
 import { enabledFeatures } from "../config/features.ts";
+import { readAccountIntegrationSettings, writeAccountIntegrationSettings } from "../config/account-integrations.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import type { VoxLoomSettings } from "../config/settings.ts";
 import {
@@ -36,7 +37,12 @@ export interface PlatformPort {
   onAccountDisabled(userId: string): void;
   onGroupMembersChanged(groupId: string): void;
   readSettings(): VoxLoomSettings;
-  writeSettings(patch: { operatorAccounts?: string[] }): VoxLoomSettings;
+  writeSettings(patch: {
+    operatorAccounts?: string[];
+    webAccessEnabled?: boolean;
+    gitHosts?: string[];
+    workspaceWriteWithoutSandbox?: boolean;
+  }): VoxLoomSettings;
   /** The platform default model, or null. */
   defaultModel(): DefaultModelSelection | null;
   /** Sets (or clears with null) the platform default model under the provisions lock. */
@@ -418,6 +424,72 @@ export async function executeOperatorTool(
         const exportId = requireString(args.exportId, "exportId", 1, 64);
         const reason = optionalString(args.reason, "reason", 0, 1000);
         return ok({ export: await platform.agentExports.reject(exportId, reason) });
+      }
+      case "get_integrations": {
+        const settings = platform.readSettings();
+        const integrations = readAccountIntegrationSettings(platform.paths);
+        return ok({
+          ...integrations,
+          webAccessEnabled: settings.webAccessEnabled,
+          gitHosts: settings.gitHosts,
+          workspaceWriteWithoutSandbox: settings.workspaceWriteWithoutSandbox,
+        });
+      }
+      case "set_integration_key": {
+        if (!confirmed || context.ownerFields === undefined) {
+          return toolError("fields_required", "This operation needs a secret value only the owner can supply; finish it in the app.");
+        }
+        const provider = args.provider;
+        if (provider !== "brave" && provider !== "exa" && provider !== "qca") return bad("provider must be brave, exa, or qca.");
+        const rawKey = context.ownerFields.apiKey;
+        if (typeof rawKey !== "string" || rawKey.trim() === "") return bad("apiKey is required.");
+        const apiKey = rawKey.trim();
+        let qcaEndpoint: string | undefined;
+        if (args.qcaEndpoint !== undefined) {
+          if (provider !== "qca") return bad("qcaEndpoint is only valid when provider is qca.");
+          if (typeof args.qcaEndpoint !== "string") return bad("qcaEndpoint must be a string.");
+          qcaEndpoint = args.qcaEndpoint.trim();
+        }
+        const patch = provider === "brave"
+          ? { braveApiKey: apiKey }
+          : provider === "exa"
+            ? { exaApiKey: apiKey }
+            : { qcaToken: apiKey, ...(qcaEndpoint === undefined ? {} : { qcaEndpoint }) };
+        return ok(writeAccountIntegrationSettings(platform.paths, patch));
+      }
+      case "set_web_access": {
+        const enabled = optionalBoolean(args.enabled, "enabled");
+        if (enabled === undefined) return bad("enabled must be a boolean.");
+        const settings = platform.writeSettings({ webAccessEnabled: enabled });
+        return ok({ webAccessEnabled: settings.webAccessEnabled });
+      }
+      case "set_git_hosts": {
+        if (!Array.isArray(args.hosts) || args.hosts.length > 32) return bad("hosts must be an array of at most 32 hostnames.");
+        const hosts = (args.hosts as unknown[]).map(item => requireString(item, "hosts[]", 1, 253).trim().toLowerCase());
+        const HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/u;
+        if (hosts.some(host => !HOST_RE.test(host)) || new Set(hosts).size !== hosts.length) {
+          return bad("hosts must contain unique valid lowercase hostnames.");
+        }
+        if (!confirmed) {
+          const current = platform.readSettings().gitHosts;
+          return proposal(name, { hosts },
+            hosts.length === 0 ? "清空允许的 Git 远程仓库主机列表" : `将允许的 Git 主机列表设为 ${hosts.join("、")}`,
+            [{ key: "gitHosts", label: "允许的 Git 仓库主机", before: current.join("、") || "空（禁止所有远程主机）", after: hosts.join("、") || "空（禁止所有远程主机）" }]);
+        }
+        const settings = platform.writeSettings({ gitHosts: hosts });
+        return ok({ gitHosts: settings.gitHosts });
+      }
+      case "set_workspace_write_without_sandbox": {
+        const enabled = optionalBoolean(args.enabled, "enabled");
+        if (enabled === undefined) return bad("enabled must be a boolean.");
+        if (!confirmed) {
+          const before = platform.readSettings().workspaceWriteWithoutSandbox;
+          return proposal(name, { enabled },
+            enabled ? "开启无沙箱直接写入 Agent 工作目录（高风险）" : "关闭无沙箱直接写入权限",
+            [{ key: "workspaceWriteWithoutSandbox", label: "无沙箱工作目录写入权限", before: before ? "允许" : "关闭（安全默认）", after: enabled ? "允许（命令以当前系统账号直接运行）" : "关闭（安全默认）" }]);
+        }
+        const settings = platform.writeSettings({ workspaceWriteWithoutSandbox: enabled });
+        return ok({ workspaceWriteWithoutSandbox: settings.workspaceWriteWithoutSandbox });
       }
       default:
         return toolError("unknown_tool", `Unknown tool: ${name}`);

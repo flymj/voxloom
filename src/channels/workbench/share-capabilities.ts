@@ -41,5 +41,5 @@ export async function shareCapabilitiesOf(deps: ShareCapabilityDeps, ownerId: st
 
 /** The ids of the owner's MCP servers that take no credential. Throws for an unusable owner. */
 export function credentialFreeServers(paths: VoxLoomPaths, ownerId: string): ReadonlySet<string> {
-  return new Set(readSettings(prepareAccountTenant(paths, ownerId).paths).mcpServers.filter(server => server.auth.kind === "none" && server.profile !== "knowloom").map(server => server.serverId));
+  return new Set(readSettings(prepareAccountTenant(paths, ownerId).paths).mcpServers.filter(server => server.transport === "streamable-http" && server.auth.kind === "none" && server.profile !== "knowloom").map(server => server.serverId));
 }

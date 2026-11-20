@@ -85,12 +85,12 @@ export function createAgentCallCapabilityProvider(options: AgentCallCapabilityOp
         parameters: { type: "object", additionalProperties: false, required: ["target"], properties: { target } },
       },
       call: {
-        description: "把一项明确的子任务交给另一个 Agent 并等待结果。target 来自 list；message 要写清范围和完成标准；wait_seconds 为最长等待秒数（默认 120，最大 600）。返回 call_id 与 state：completed 时 result_text 是对方的答复；still_waiting 为 true 表示尚未完成，请用 wait 继续等；input_required 时 question 是对方的问题，用 send_input 回答。",
-        parameters: { type: "object", additionalProperties: false, required: ["target", "message"], properties: { target, message, data, artifacts, wait_seconds: waitSeconds } },
+        description: "把一项明确的子任务交给另一个 Agent 并等待结果。target 来自 list；message 要写清范围和完成标准；wait_seconds 为最长等待秒数（默认 120，最大 600）；dry_run 为 true 时仅允许只读试运行并拦截记录写操作到 blocked_writes。返回 call_id 与 state：completed 时 result_text 是对方的答复；still_waiting 为 true 表示尚未完成，请用 wait 继续等；input_required 时 question 是对方的问题，用 send_input 回答。",
+        parameters: { type: "object", additionalProperties: false, required: ["target", "message"], properties: { target, message, data, artifacts, wait_seconds: waitSeconds, dry_run: { type: "boolean" } } },
       },
       submit: {
-        description: "把子任务交给另一个 Agent 但不等待，立即返回 call_id；之后用 get 或 wait 取结果。适合并行委派多个互不依赖的子任务。detached 为 true 时是后台派发：本轮结束后子任务继续运行，完成或需要你回答时系统会以「系统通知」开启新的一轮告诉你；只用于用户不必等的长任务（先告知用户已转入后台再结束本轮），当前回答要用的结果不要后台派发；仅部分会话支持，同一会话最多 4 个，后台任务不能再后台派发。",
-        parameters: { type: "object", additionalProperties: false, required: ["target", "message"], properties: { target, message, data, artifacts, detached: { type: "boolean" } } },
+        description: "把子任务交给另一个 Agent 但不等待，立即返回 call_id；之后用 get 或 wait 取结果。适合并行委派多个互不依赖的子任务。dry_run 为 true 时仅允许只读试运行并拦截写操作；detached 为 true 时是后台派发：本轮结束后子任务继续运行，完成或需要你回答时系统会以「系统通知」开启新的一轮告诉你；只用于用户不必等的长任务（先告知用户已转入后台再结束本轮），当前回答要用的结果不要后台派发；仅部分会话支持，同一会话最多 4 个，后台任务不能再后台派发。",
+        parameters: { type: "object", additionalProperties: false, required: ["target", "message"], properties: { target, message, data, artifacts, detached: { type: "boolean" }, dry_run: { type: "boolean" } } },
       },
       wait: {
         description: "继续等待一次之前的调用，最多 wait_seconds 秒（默认 120，最大 600）。返回当前 state；仍未完成时 still_waiting 为 true。",

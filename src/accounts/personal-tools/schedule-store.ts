@@ -276,6 +276,22 @@ export class PersonalScheduleStore {
       return due;
     }).immediate();
   }
+  /** Manually triggers a live schedule right now without altering its recurring `next_run_at` cadence. */
+  enqueueManualRun(userId: string, scheduleId: string, now: number): { schedule: ScheduleRecord; scheduledFor: number } {
+    return this.#db.transaction(() => {
+      const existing = this.get(userId, scheduleId);
+      if (existing === null) return fail("not_found");
+      let candidate = Math.max(now, existing.lastFiredAt === null ? 0 : existing.lastFiredAt + 1);
+      while (this.#db.query("SELECT 1 FROM personal_schedule_runs WHERE schedule_id=? AND scheduled_for=?").get(scheduleId, candidate) !== null) {
+        candidate += 1;
+      }
+      this.#db.query("UPDATE personal_schedules SET last_fired_at=?,updated_at=? WHERE schedule_id=?").run(candidate, now, scheduleId);
+      this.#insertRun(scheduleId, candidate, "pending", {}, now);
+      this.#db.query("UPDATE personal_schedule_runs SET destination_json=?,execution_source_json=? WHERE schedule_id=? AND scheduled_for=?")
+        .run(JSON.stringify(existing.destination), existing.executionSource === null ? null : JSON.stringify(existing.executionSource), scheduleId, candidate);
+      return { schedule: this.get(userId, scheduleId)!, scheduledFor: candidate };
+    }).immediate();
+  }
   #insertRun(scheduleId: string, scheduledFor: number, outcome: ScheduleRunOutcome, detail: { requestId?: string; reason?: string }, now: number): boolean {
     return this.#db.query("INSERT OR IGNORE INTO personal_schedule_runs(schedule_id,scheduled_for,outcome,request_id,reason,created_at) VALUES(?,?,?,?,?,?)")
       .run(scheduleId, scheduledFor, outcome, detail.requestId ?? null, detail.reason ?? null, now).changes === 1;
