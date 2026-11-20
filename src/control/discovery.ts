@@ -77,13 +77,13 @@ export type SearchRefusal = { ok: false; message: string };
  * `search {query?, area?}`: at most {@link SEARCH_MAX_RESULTS} callable tools. A query ranks them (tools that match nothing are left out);
  * without one, the area's tools (or the whole catalog) are listed by name.
  */
-export function searchTools(args: Record<string, unknown>, operator: boolean): SearchOutcome | SearchRefusal {
+export function searchTools(args: Record<string, unknown>, operator: boolean, excludeTools?: ReadonlySet<string>): SearchOutcome | SearchRefusal {
   const unknown = Object.keys(args).find(key => key !== "query" && key !== "area");
   if (unknown !== undefined) return { ok: false, message: `${unknown.slice(0, 40)} is not a search argument; pass query and/or area.` };
   const { query, area } = args;
   if (query !== undefined && (typeof query !== "string" || Array.from(query).length > SEARCH_QUERY_MAX_CHARS)) return { ok: false, message: `query must be a string of at most ${SEARCH_QUERY_MAX_CHARS} characters.` };
   if (area !== undefined && !(CONTROL_AREAS as readonly string[]).includes(area as string)) return { ok: false, message: `area must be one of ${CONTROL_AREAS.join(", ")}.` };
-  let pool = callableTools(operator).filter(spec => area === undefined || spec.area === area);
+  let pool = callableTools(operator).filter(spec => (area === undefined || spec.area === area) && !excludeTools?.has(spec.name));
   const words = [...new Set(tokens(typeof query === "string" ? query : ""))].slice(0, 12);
   let ranked: ControlToolSpec[];
   if (words.length > 0) {

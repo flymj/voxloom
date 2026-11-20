@@ -1,0 +1,121 @@
+import { accessSync, constants, statSync } from "node:fs";
+import { basename, delimiter as pathDelimiter, join } from "node:path";
+
+export interface HostToolSpec {
+  readonly id: "dws" | "a1" | "github" | "gitlab" | "gerrit";
+  readonly cli: "dws" | "a1" | "gh" | "glab" | "gerrit";
+}
+
+export const KNOWN_HOST_TOOLS: readonly HostToolSpec[] = [
+  { id: "dws", cli: "dws" },
+  { id: "a1", cli: "a1" },
+  { id: "github", cli: "gh" },
+  { id: "gitlab", cli: "glab" },
+  { id: "gerrit", cli: "gerrit" },
+] as const;
+
+export interface HostToolProbeResult {
+  id: HostToolSpec["id"];
+  cli: HostToolSpec["cli"];
+  binary: string | null;
+  found: boolean;
+}
+
+export interface DetectedHostTool {
+  id: string;
+  cli: string;
+  binary: string;
+}
+
+export interface HostEnvironmentInfo {
+  mode: "host" | "isolated";
+  detectedTools: DetectedHostTool[];
+}
+
+function isVoxLoomShimDir(dir: string): boolean {
+  const leaf = basename(dir);
+  if (leaf === "native-cli-bin" || leaf === "plugin-command-bins") return true;
+  const parts = dir.split(/[/\\]/u);
+  return parts.includes("plugin-command-bins") || parts.includes("native-cli-bin");
+}
+
+function findExecutableInPathDirs(cli: string, dirs: readonly string[], platform: NodeJS.Platform): string | null {
+  const candidates = platform === "win32" ? [cli, `${cli}.exe`, `${cli}.cmd`, `${cli}.bat`] : [cli];
+  for (const dir of dirs) {
+    for (const fileName of candidates) {
+      const candidate = join(dir, fileName);
+      try {
+        const stats = statSync(candidate);
+        if (!stats.isFile()) continue;
+        accessSync(candidate, platform === "win32" ? constants.F_OK : constants.X_OK);
+        return candidate;
+      } catch {
+        // Missing, unreadable, or non-executable candidate: try next PATH entry.
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Read-only scan of `PATH` for known personal developer CLIs.
+ * Never executes binaries and never inspects credential stores or config files.
+ */
+export function probeHostTools(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  platform: NodeJS.Platform = process.platform,
+): HostToolProbeResult[] {
+  const delimiter = platform === "win32" ? ";" : pathDelimiter;
+  const dirs = (env.PATH ?? "")
+    .split(delimiter)
+    .filter((dir) => dir.length > 0 && !isVoxLoomShimDir(dir));
+
+  return KNOWN_HOST_TOOLS.map((spec) => {
+    const binary = findExecutableInPathDirs(spec.cli, dirs, platform);
+    return {
+      id: spec.id,
+      cli: spec.cli,
+      binary,
+      found: binary !== null,
+    };
+  });
+}
+
+export function detectedHostTools(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  platform: NodeJS.Platform = process.platform,
+): DetectedHostTool[] {
+  return probeHostTools(env, platform)
+    .filter((entry): entry is HostToolProbeResult & { binary: string } => entry.found && entry.binary !== null)
+    .map((entry) => ({
+      id: entry.id,
+      cli: entry.cli,
+      binary: entry.binary,
+    }));
+}
+
+export function inspectHostEnvironment(options: {
+  hostEnv: boolean;
+  env?: Readonly<Record<string, string | undefined>>;
+  platform?: NodeJS.Platform;
+}): HostEnvironmentInfo {
+  if (!options.hostEnv) {
+    return { mode: "isolated", detectedTools: [] };
+  }
+  return {
+    mode: "host",
+    detectedTools: detectedHostTools(options.env, options.platform),
+  };
+}
+
+export function hostEnvCliGuidance(detectedTools: ReadonlyArray<{ id: string; cli: string }>): string {
+  const detectedLine = detectedTools.length === 0
+    ? "未在 PATH 中检测到常用内置 CLI（dws、a1、gh、glab、gerrit）；你仍可通过 run_command 检查并使用用户本机已安装的工具。"
+    : `已在本机 PATH 中检测到：${detectedTools.map((tool) => `${tool.cli}（用法技能 ${tool.id}:usage）`).join("、")}。`;
+  return [
+    "本轮运行在用户本机宿主环境（--host-env）：run_command 直接继承用户的 PATH、HOME、代理变量、SSH Agent 与本地 CLI 凭证，不存在 VoxLoom CLI shim 拦截。",
+    detectedLine,
+    "如需了解 CLI 参数或子命令，可先用 skill.load 加载对应的 `<id>:usage` 技能（例如 dws:usage、github:usage、a1:usage），或直接运行 `<cli> --help`；随后直接在 run_command 中执行本机 CLI。",
+    "不要要求用户运行 connect_account 或打开 VoxLoom Console 绑定账号。若某个 CLI 报错提示未登录或凭据失效，请直接告知用户运行该 CLI 的原生登录命令（如 gh auth login、a1 login、dws login / dws auth login、glab auth login）。",
+  ].join("\n");
+}

@@ -258,6 +258,17 @@ export interface ConversationHistory { conversation: { id: string; agent: AgentR
  * server. `api.agent` is present for the Agent API only, `api.a2a` for an A2A peer, so test `backend` (or use
  * checkCompatible) before reading either.
  */
+export interface HostToolInfo {
+  id: string;
+  cli: string;
+  binary: string;
+}
+
+export interface HostEnvironmentInfo {
+  mode: "host" | "isolated";
+  detectedTools: HostToolInfo[];
+}
+
 export interface Meta {
   /** `agent-api` (VoxLoom's `/api/agent/v1`) or `a2a`. Added by createAgentClient when the server omits it. */
   backend?: "agent-api" | "a2a";
@@ -265,6 +276,7 @@ export interface Meta {
   version: string;
   api: { agent?: { major: number; revision: number }; a2a?: { protocolVersion: string } };
   capabilities: Record<string, unknown>;
+  hostEnvironment?: HostEnvironmentInfo;
 }
 
 export interface EventsOptions {

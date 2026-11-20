@@ -154,6 +154,14 @@ export const AGENT_API_ACTIVITY = {
 } as const;
 export const AGENT_API_SSE = { runEvent: "run", errorEvent: "error", keepaliveMs: 8_000, pollMs: 250, statusMs: 1_000 } as const;
 
+export const AGENT_API_META = {
+  keys: ["product", "version", "api", "capabilities"],
+  optionalKeys: ["hostEnvironment"],
+  hostEnvironmentKeys: ["mode", "detectedTools"],
+  hostEnvironmentModes: ["host", "isolated"],
+  detectedToolKeys: ["id", "cli", "binary"],
+} as const;
+
 /** Portable Agent bundle (`voxloom.agent-bundle.v1`) over HTTP; the format limits live in src/agents/bundle/format.ts. */
 export const AGENT_API_BUNDLE = {
   schema: "voxloom.agent-bundle.v1",

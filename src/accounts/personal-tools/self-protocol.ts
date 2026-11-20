@@ -121,6 +121,10 @@ export const selfDescribeResultSchema = z.object({
   skills: z.object({ enabled: z.array(short).max(256), default_provider: z.boolean().nullable() }).strict(),
   connected_accounts: connectedAccountAwarenessSchema.optional(),
   plugins: pluginAwarenessSchema.optional(),
+  host_environment: z.object({
+    mode: z.enum(["host", "isolated"]),
+    detected_tools: z.array(z.object({ id: short, cli: short }).strict()).max(32),
+  }).strict().optional(),
   resources: z.object({
     knowledge_bases: z.number().int().min(0), knowledge_attached: z.boolean(), machines_available: z.boolean(),
     /** MCP servers in the owner's scope (knowledge-profile servers excluded); `mounted` = mounted on this Agent. Owner runs only. */

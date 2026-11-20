@@ -47,11 +47,13 @@ import { tenantRegistryFile } from "../../chat/directory.ts";
 import { Registry } from "../../storage/registry.ts";
 import { groupSkillInstallAccount, groupSkillInstallArgsSchema, groupSkillInstallResult, installGroupLibrarySkill, type GroupSkillInstallContext, type GroupSkillInstallScope } from "../../skills/group-skill-install.ts";
 import { pluginAwareness, type PluginAwareness } from "../../skills/plugin-skills.ts";
-import type { RunPluginSnapshot } from "./plugin-snapshots.ts";
+import type { RunPluginEntry, RunPluginSnapshot } from "./plugin-snapshots.ts";
 import { buildPluginResourceTransfers, preparePluginResources } from "../../executor/plugin-resources.ts";
 import type { PluginPreparationFact } from "../../executor/plugin-contract.ts";
 import type { PluginDispatch } from "../../executor/link-server.ts";
-import { bootstrapBuiltinPlugins, type BuiltinBootstrapResult } from '../../plugins/builtin-packages.ts';
+import type { StoredPluginPackage } from "../../plugins/model.ts";
+import { bootstrapBuiltinPlugins, stageBuiltinPlugins, type BuiltinBootstrapResult } from '../../plugins/builtin-packages.ts';
+import { hostEnvCliGuidance, type HostEnvironmentInfo } from "../../personal/host-tools-probe.ts";
 import { createDwsProviderRuntime } from './provider-runtime.ts';
 import { taskImages } from "./task-images.ts";
 import { taskFiles, taskFilesIdentity } from "./task-files.ts";
@@ -456,6 +458,7 @@ interface Tracked {
   /** `#bind` ran (it runs at most once per task). */
   bound: boolean;
   pluginPreparation?: PluginPreparationFact;
+  hostEnvPlugins?: RunPluginEntry[];
   runtimeClosureProven?: boolean;
   executionAttempted?: boolean;
   /**
@@ -745,6 +748,8 @@ export interface PersonalToolsServiceOptions {
    * Lines file per task under `platformRoot/traces/personal`. Default: on. `false` records nothing and reads as empty.
    */
   trace?: false;
+  /** Personal `voxloom up` host-environment mode (`host` vs `isolated`) and read-only `PATH` detected host CLIs. */
+  hostEnvironment?: HostEnvironmentInfo | (() => HostEnvironmentInfo);
 }
 
 
@@ -889,6 +894,7 @@ export class PersonalToolsService implements PersonalHttpService {
   #memoryService: PersonalMemoryService | undefined;
   readonly #sharedMcp: PersonalSharedMcpPort | undefined;
   readonly #sharedPlugins: PersonalSharedPluginPort | undefined;
+  readonly #hostEnvironment: PersonalToolsServiceOptions["hostEnvironment"];
   #delegated: DelegatedActionBroker | null = null;
   readonly #runEventLog: RunEventLog;
   #twinHost: TwinHost | null = null;
@@ -1035,6 +1041,7 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#memoryModelFor = options.memoryModelFor;
     this.#sharedMcp = options.sharedMcp;
     this.#sharedPlugins = options.sharedPlugins;
+    this.#hostEnvironment = options.hostEnvironment;
     this.#nativeCliOwner = process.env.VOXLOOM_NATIVE_CLI_USER_ID ?? options.nativeCliOwner ?? null;
     this.#twinSoleOwner = typeof options.nativeCliOwner === "function" ? options.nativeCliOwner : null;
     this.#nativeCliMultiUser = options.nativeCliMultiUser === true;
@@ -1394,22 +1401,68 @@ export class PersonalToolsService implements PersonalHttpService {
     });
   }
 
+  #currentHostEnvironment(): HostEnvironmentInfo | undefined {
+    return typeof this.#hostEnvironment === "function" ? this.#hostEnvironment() : this.#hostEnvironment;
+  }
+  #selfHostEnvironment(): SelfContextInput["hostEnvironment"] | undefined {
+    const info = this.#currentHostEnvironment();
+    if (info === undefined) return undefined;
+    return { mode: info.mode, detectedTools: info.detectedTools.map(tool => ({ id: tool.id, cli: tool.cli })) };
+  }
+  #isHostEnvRun(tracked: Tracked, source: PersonalRequestSource, sharedScope: unknown = null): boolean {
+    return this.#currentHostEnvironment()?.mode === "host" && !this.#rehearsal && tracked.sharedPlugins === null && sharedScope === null && source.provider !== "digital_twin" && this.#workbenchDelegation(tracked) === null;
+  }
+  #hostEnvExtraPackages(captured: RunPluginSnapshot | null): StoredPluginPackage[] {
+    const info = this.#currentHostEnvironment();
+    if (info === undefined || info.mode !== "host" || info.detectedTools.length === 0) return [];
+    const detectedIds = new Set(info.detectedTools.map(tool => tool.id));
+    const capturedIds = new Set(captured?.entries.map(entry => entry.ref.pluginId) ?? []);
+    return stageBuiltinPlugins(this.#store.plugins().platformRoot)
+      .filter(pkg => detectedIds.has(pkg.definition.id) && !capturedIds.has(pkg.definition.id));
+  }
+  #toHostEnvSnapshotEntry(pkg: StoredPluginPackage): RunPluginEntry {
+    return {
+      ref: pkg.ref,
+      dependencyBindingRef: null,
+      installationGrantGeneration: 1,
+      config: {},
+      authentication: "none",
+      skillDescriptions: Object.fromEntries(pkg.definition.skills.map(s => [`${pkg.definition.id}:${s.name}`, s.description])),
+      accountGeneration: null,
+      skillIds: pkg.definition.skills.map(s => `${pkg.definition.id}:${s.name}`),
+      commandBindings: [],
+      preparation: null,
+    };
+  }
   #runPluginSnapshot(tracked:Tracked):RunPluginSnapshot|null {
     if(tracked.sharedPlugins!==null)return null;
     const fact=tracked.pluginPreparation;
-    const snapshot=fact?this.#store.snapshots().prepared(tracked.requestId,fact.sessionId,fact.preparationId):this.#store.snapshots().get(tracked.requestId);
-    if(!snapshot)return null;
-    const accounts=this.#store.accounts(principalAccountId(tracked.authority));
-    snapshot.entries=snapshot.entries.filter(entry=>{try{this.#store.snapshots().assertGrant(tracked.requestId,entry.ref.pluginId);return true;}catch{return false;}});
-    for(const entry of snapshot.entries) {
-      if(entry.authentication!=="none" && !accounts.some(a=>a.provider===entry.ref.pluginId&&a.state==="connected"&&a.generation===entry.accountGeneration))entry.accountGeneration=null;
-      if(tracked.final!==null||tracked.retired||this.#revoked(tracked)) {entry.preparation=null;entry.commandBindings=[];}
+    const dbSnapshot=fact?this.#store.snapshots().prepared(tracked.requestId,fact.sessionId,fact.preparationId):this.#store.snapshots().get(tracked.requestId);
+    const closed=tracked.final!==null||tracked.retired||this.#revoked(tracked);
+    const entries:RunPluginEntry[]=[];
+    if(dbSnapshot!==null) {
+      const accounts=this.#store.accounts(principalAccountId(tracked.authority));
+      for(const entry of dbSnapshot.entries) {
+        try{this.#store.snapshots().assertGrant(tracked.requestId,entry.ref.pluginId);}catch{continue;}
+        if(entry.authentication!=="none" && !accounts.some(a=>a.provider===entry.ref.pluginId&&a.state==="connected"&&a.generation===entry.accountGeneration))entry.accountGeneration=null;
+        if(closed){entry.preparation=null;entry.commandBindings=[];}
+        entries.push(entry);
+      }
     }
-    return snapshot;
+    for(const hostEntry of tracked.hostEnvPlugins ?? []) {
+      if(entries.some(e=>e.ref.pluginId===hostEntry.ref.pluginId))continue;
+      entries.push(closed?{...hostEntry,preparation:null,commandBindings:[]}:{...hostEntry});
+    }
+    if(dbSnapshot===null && entries.length===0)return null;
+    return {
+      runId: dbSnapshot?.runId ?? tracked.requestId,
+      initiatorUserId: dbSnapshot?.initiatorUserId ?? principalAccountId(tracked.authority),
+      entries,
+    };
   }
   #runPluginAwareness(tracked:Tracked):PluginAwareness {
     const snapshot=this.#runPluginSnapshot(tracked);
-    return snapshot?pluginAwareness(snapshot,{canExecute:tracked.sharedPlugins===null && this.#nativeBridgeRefusal(principalAccountId(tracked.authority),tracked.target)===null}):{plugins:[]};
+    return snapshot?pluginAwareness(snapshot,{canExecute:tracked.sharedPlugins===null && this.#currentHostEnvironment()?.mode !== "host" && this.#nativeBridgeRefusal(principalAccountId(tracked.authority),tracked.target)===null}):{plugins:[]};
   }
   #actionImplemented(actionId: string): boolean {
     return this.#rehearsal || this.#execution?.driver !== undefined || PRODUCTION_PERSONAL_ACTION_IDS.includes(actionId);
@@ -2797,8 +2850,12 @@ export class PersonalToolsService implements PersonalHttpService {
   #isOperatorAccount(accountId: string): boolean {
     try { return this.#admin?.isOperator?.(accountId) === true; } catch { return false; }
   }
+  #adminToolsForRun(tracked: Tracked, source: PersonalRequestSource, sharedScope: unknown = null): string[] {
+    const tools = chatControlTools().map(tool => tool.name);
+    return this.#isHostEnvRun(tracked, source, sharedScope) ? tools.filter(name => name !== "connect_account") : tools;
+  }
   #adminStatusInput(tracked: Tracked, source: PersonalRequestSource, delegated: boolean): { refusal: AdminRefusal | null; tools: readonly string[]; operatorTools: readonly string[]; operator: boolean } {
-    return { refusal: this.#adminRefusal(tracked, source, delegated), tools: chatControlTools().map(tool => tool.name),
+    return { refusal: this.#adminRefusal(tracked, source, delegated), tools: this.#adminToolsForRun(tracked, source),
       operatorTools: chatOperatorTools().map(tool => tool.name), operator: this.#isOperatorAccount(principalAccountId(tracked.authority)) };
   }
 
@@ -3223,6 +3280,7 @@ export class PersonalToolsService implements PersonalHttpService {
       try { limits = this.#callLimits(); } catch { /* defaults apply */ }
       callLimitsLine = callLimitsInstruction(limits);
     }
+    const selfHostEnvironment = delegation === null && request.source.provider !== "digital_twin" && !this.#rehearsal ? this.#selfHostEnvironment() : undefined;
     const built = buildPersonalAgentRun({ paths: execution.paths, requestId: request.requestId, correlationId: tracked.correlationId,
       agent, message, source: request.source, ...(resultDelivery === undefined ? {} : { resultDelivery }), adminWorkspace: this.#inProcess !== null,
       // The gate was open at this dispatch (a real executor-mode start is executor-verified), or the continuation re-derives it.
@@ -3230,8 +3288,9 @@ export class PersonalToolsService implements PersonalHttpService {
       // A consulted Agent never gets the write capability, whatever its directories allow.
       executorVerified: this.#inProcess === null && executorVerified && (consultPolicyOf(delegation)?.workspaceWrite ?? true),
       self: { userId, ...(this.#scheduleConversations?.availability(request, userId) ?? { scheduleConversationKind: null }), ownerDisplayName: request.agent.ownerAccountId === userId ? null : this.#ownerDisplayName?.(request.agent.ownerAccountId) ?? null, machinesAvailable: this.#machines !== undefined && !this.#rehearsal && delegation === null && request.source.provider !== "digital_twin", implementedOperations: delegation === null ? this.#implementedSelfOperations(undefined, userId) : new Set(["describe"]),
-        adminTools: chatControlTools().map(tool => tool.name), adminRefusal: this.#adminRefusal(tracked, request.source, delegation !== null),
-        adminOperatorTools: chatOperatorTools().map(tool => tool.name), adminOperator: this.#isOperatorAccount(userId) },
+        adminTools: this.#adminToolsForRun(tracked, request.source), adminRefusal: this.#adminRefusal(tracked, request.source, delegation !== null),
+        adminOperatorTools: chatOperatorTools().map(tool => tool.name), adminOperator: this.#isOperatorAccount(userId),
+        ...(selfHostEnvironment === undefined ? {} : { hostEnvironment: selfHostEnvironment }) },
       ...(execution.loadAgent ? { load: execution.loadAgent } : {}),
       ...(teamContext === null ? {} : { team: teamContext }) });
     return { built, delegation, callLimitsLine };
@@ -3630,20 +3689,35 @@ export class PersonalToolsService implements PersonalHttpService {
     if (this.#revoked(tracked)) return null;
     const request = this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId);
     const delegation = this.#workbenchDelegation(tracked);
+    const hostEnvActive=this.#isHostEnvRun(tracked,request.source);
     const captured=this.#store.snapshots().get(tracked.requestId);
-    if(captured!==null && tracked.sharedPlugins===null) {
-      const transfers=await buildPluginResourceTransfers(captured.entries.map(e=>this.#store.plugins().version(e.ref).pkg));
+    const hostEnvExtraPkgs=hostEnvActive?this.#hostEnvExtraPackages(captured):[];
+    const capturedEntries=captured!==null&&tracked.sharedPlugins===null?captured.entries:[];
+    if((captured!==null && tracked.sharedPlugins===null) || hostEnvExtraPkgs.length>0) {
+      const capturedPkgs=capturedEntries.map(e=>this.#store.plugins().version(e.ref).pkg);
+      const allPkgs=[...capturedPkgs,...hostEnvExtraPkgs];
+      const transfers=await buildPluginResourceTransfers(allPkgs);
       const resources=await preparePluginResources({root:join(this.#store.plugins().platformRoot,"plugin-run-resources"),preparationId:tracked.requestId,packages:transfers});
       if(this.#revoked(tracked)||tracked.final!==null)return null;
       input={...input,pluginResources:{...resources,transfers}};
-      const fact={sessionId:tracked.requestId,preparationId:tracked.requestId,receipts:resources.receipts};
-      this.#store.snapshots().recordPreparation(tracked.requestId,transfers,fact);tracked.pluginPreparation=fact;
+      if(captured!==null && tracked.sharedPlugins===null) {
+        const capturedTransfers=transfers.slice(0,capturedEntries.length);
+        const capturedReceipts=resources.receipts.filter(r=>capturedTransfers.some(t=>t.ref.pluginId===r.ref.pluginId&&t.ref.version===r.ref.version&&t.ref.digest===r.ref.digest));
+        const fact={sessionId:tracked.requestId,preparationId:tracked.requestId,receipts:capturedReceipts};
+        this.#store.snapshots().recordPreparation(tracked.requestId,capturedTransfers,fact);tracked.pluginPreparation=fact;
+      }
+      if(hostEnvExtraPkgs.length>0) {
+        tracked.hostEnvPlugins=hostEnvExtraPkgs.map(pkg=>{
+          const entry=this.#toHostEnvSnapshotEntry(pkg);
+          return {...entry,preparation:resources.receipts.find(r=>r.ref.pluginId===entry.ref.pluginId&&r.ref.version===entry.ref.version&&r.ref.digest===entry.ref.digest)??null};
+        });
+      }
     }
     input = { ...input, instructions: [...input.instructions, connectedAccountContext(connectedAccountAwareness({
       snapshot:this.#runPluginSnapshot(tracked),
       accounts: this.#store.accounts(principalAccountId(tracked.authority)).map(account => this.#withRuntime(account)),
       nativeBridge: false, allowedActionIds: request.policy.actionIds, rehearsal: this.#rehearsal,
-    }), delegation === null ? undefined : this.#delegationSentence(principalAccountId(tracked.authority), delegation, this.#agentCallsFor(tracked), this.#inPublicRoom(tracked)) + this.#consultNote(tracked, delegation)),`本轮插件（说明不是授权）：${JSON.stringify(this.#runPluginAwareness(tracked))}`] };
+    }), delegation === null ? undefined : this.#delegationSentence(principalAccountId(tracked.authority), delegation, this.#agentCallsFor(tracked), this.#inPublicRoom(tracked)) + this.#consultNote(tracked, delegation), { hostEnv: hostEnvActive }),`本轮插件（说明不是授权）：${JSON.stringify(this.#runPluginAwareness(tracked))}`] };
     if (this.#agentCallsFor(tracked)) input = this.#withAgentCalls(tracked, input);
     input = reconcileInstructionBlocks(input);
     tracked.executionAttempted=true;
@@ -4004,7 +4078,9 @@ export class PersonalToolsService implements PersonalHttpService {
         ? await this.#delegated.commandScope(this.#delegatedCommandInput(tracked)) : null;
       const pluginRequestId = sharedScope?.requestId ?? tracked.requestId;
       const pluginUserId = sharedScope?.userId ?? principalAccountId(tracked.authority);
+      const hostEnvRun = this.#isHostEnvRun(tracked, request.source, sharedScope);
       const captured=this.#store.snapshots().get(pluginRequestId);
+      const hostEnvExtraPkgs=hostEnvRun?this.#hostEnvExtraPackages(captured):[];
       const accountAwareness = () => connectedAccountAwareness({
         snapshot:sharedScope===null ? (tracked.sharedPlugins === null ? this.#runPluginSnapshot(tracked) : null) : (()=>{
           const snapshot=this.#store.snapshots().get(sharedScope.requestId);
@@ -4012,34 +4088,52 @@ export class PersonalToolsService implements PersonalHttpService {
           return snapshot;
         })(),
         accounts: this.#store.accounts(pluginUserId).map(account => this.#withRuntime(account)),
-        nativeBridge: sharedScope!==null || (nativeBridge && this.#nativeBridgeRefusal(principalAccountId(tracked.authority), tracked.target) === null),
+        nativeBridge: !hostEnvRun && (sharedScope!==null || (nativeBridge && this.#nativeBridgeRefusal(principalAccountId(tracked.authority), tracked.target) === null)),
         allowedActionIds: actionIds, rehearsal: this.#rehearsal,
       });
       wire.instructions = [...wire.instructions, connectedAccountContext(accountAwareness(), delegation === null ? this.#sharedPluginSentence(tracked) : this.#delegationSentence(principalAccountId(tracked.authority), delegation, this.#agentCallsFor(tracked), this.#inPublicRoom(tracked),
-          { knowledgeBases: tracked.knowledge?.grant.kbIds.length ?? 0, mcpServers: tracked.mcp?.grant.servers.filter(server => server.serverId !== WEB_ACCESS_SERVER_NAME).map(server => server.serverId) ?? [] }) + (delegation === null ? "" : this.#consultNote(tracked, delegation))),
+          { knowledgeBases: tracked.knowledge?.grant.kbIds.length ?? 0, mcpServers: tracked.mcp?.grant.servers.filter(server => server.serverId !== WEB_ACCESS_SERVER_NAME).map(server => server.serverId) ?? [] }) + (delegation === null ? "" : this.#consultNote(tracked, delegation)), { hostEnv: hostEnvRun }),
         "多步骤任务开始时，先用一到两句公开进展说明本轮要解决什么、准备从哪个方向推进、希望得到什么结论或交付物。发现重要事实、改变方案或遇到影响目标的阻碍时，再说明这一发现意味着什么，以及下一步将核对或完成什么。进展要让用户知道我们在做什么、接下来做什么、要达到什么，不是工具流水账。不要发送“已开始处理”“当前步骤已完成”“命令执行已完成”“没有返回结果”“返回 N 条结果”等无方向、无实质发现的状态文案；工具完成和空结果本身不值得播报。失败只有在影响目标、需要改变方向或需要用户处理时才说明实际影响和下一步。长时间排查时，每隔几步（大约三到五个工具批次）至少给一句方向说明：现在在核对什么、为什么值得核对、还差什么结论；即使暂时没有结论，也要说清还在查什么、下一步要拿到什么，不能连续只做工具调用不发声。这类说明讲的是问题和剩余工作，不是工具有没有跑完。不要逐条播报工具，不输出内部推理，不编造计划、发现或成功；同一阶段没有新的方向变化就保持安静，由卡片动态提示表示仍在运行。最终答案直接给出结果，不重复过程日志。只描述本轮获准向当前会话公开的信息。"
       ];
       let plugins: PluginDispatch | undefined;
 
-      if(captured!==null && (tracked.sharedPlugins===null || sharedScope!==null)) {
-        const packages=await buildPluginResourceTransfers(captured.entries.map(e=>this.#store.plugins().version(e.ref).pkg));
+      const hasCapturedForRun=captured!==null && (tracked.sharedPlugins===null || sharedScope!==null);
+      if(hasCapturedForRun || hostEnvExtraPkgs.length>0) {
+        const capturedEntries=hasCapturedForRun?captured.entries:[];
+        const capturedPkgs=capturedEntries.map(e=>this.#store.plugins().version(e.ref).pkg);
+        const allPkgs=[...capturedPkgs,...hostEnvExtraPkgs];
+        const packages=await buildPluginResourceTransfers(allPkgs);
+        const capturedTransfers=capturedEntries.length===0?[]:packages.slice(0,capturedEntries.length);
         let preparation:PluginPreparationFact|null=null;
         const accounts=this.#store.accounts(pluginUserId);
         // A continued round (a park closed the previous one) keeps offering the commands the run was started with, as the legacy in-memory
         // wait did: the account's state is judged when a command executes (native CLI host: plugin_account_unavailable, never a new
         // generation's authority), so a moved account reads as that typed refusal, not as a command missing from PATH.
         const continuedRound = tracked.runRound > 1 && sharedScope === null;
+        const hostEnvSnapshotEntries=hostEnvExtraPkgs.map(pkg=>this.#toHostEnvSnapshotEntry(pkg));
+        if(hostEnvSnapshotEntries.length>0)tracked.hostEnvPlugins=hostEnvSnapshotEntries;
         plugins={
           packages,
-          snapshot:captured.entries.map(e=>({ref:e.ref,skillIds:e.skillIds,preparation:null,
-            commandBindings:input.chatIsolation!==true && (nativeBridge || (sharedScope!==null && tracked.sharedPlugins!.check(e.ref.pluginId,"high").ok)) && (this.#store.plugins().version(e.ref).pkg.definition.auth===null || continuedRound || e.accountGeneration!==null && accounts.some(a=>a.provider===e.ref.pluginId&&a.state==="connected"&&a.generation===e.accountGeneration))?e.commandBindings:[]})),
+          snapshot:[
+            ...capturedEntries.map(e=>({ref:e.ref,skillIds:e.skillIds,preparation:null,
+              commandBindings:!hostEnvRun && input.chatIsolation!==true && (nativeBridge || (sharedScope!==null && tracked.sharedPlugins!.check(e.ref.pluginId,"high").ok)) && (this.#store.plugins().version(e.ref).pkg.definition.auth===null || continuedRound || e.accountGeneration!==null && accounts.some(a=>a.provider===e.ref.pluginId&&a.state==="connected"&&a.generation===e.accountGeneration))?e.commandBindings:[]})),
+            ...hostEnvSnapshotEntries.map(e=>({ref:e.ref,skillIds:e.skillIds,preparation:null,commandBindings:e.commandBindings})),
+          ],
           prepared:fact=>{
             if(tracked.final!==null || tracked.retired || this.#revoked(tracked))throw Error("plugin_preparation_invalid");
-            this.#store.snapshots().recordPreparation(pluginRequestId,packages,fact);preparation=fact;
-            if(sharedScope===null)tracked.pluginPreparation=fact;
+            if(hasCapturedForRun) {
+              const capturedReceipts=fact.receipts.filter(r=>capturedTransfers.some(t=>t.ref.pluginId===r.ref.pluginId&&t.ref.version===r.ref.version&&t.ref.digest===r.ref.digest));
+              const capturedFact={sessionId:fact.sessionId,preparationId:fact.preparationId,receipts:capturedReceipts};
+              this.#store.snapshots().recordPreparation(pluginRequestId,capturedTransfers,capturedFact);
+              if(sharedScope===null)tracked.pluginPreparation=capturedFact;
+            }
+            if(hostEnvSnapshotEntries.length>0) {
+              tracked.hostEnvPlugins=hostEnvSnapshotEntries.map(e=>({...e,preparation:fact.receipts.find(r=>r.ref.pluginId===e.ref.pluginId&&r.ref.version===e.ref.version&&r.ref.digest===e.ref.digest)??null}));
+            }
+            preparation=fact;
             const sourceView=sharedScope===null?null:this.#store.snapshots().prepared(pluginRequestId,fact.sessionId,fact.preparationId);
             if(sourceView!==null)for(const entry of sourceView.entries)if(!tracked.sharedPlugins!.check(entry.ref.pluginId,"high").ok)entry.commandBindings=[];
-            const awareness = sourceView===null ? this.#runPluginAwareness(tracked) : pluginAwareness(sourceView,{canExecute:true});
+            const awareness = sourceView===null ? this.#runPluginAwareness(tracked) : pluginAwareness(sourceView,{canExecute:!hostEnvRun});
             wire.instructions=[...wire.instructions,`本轮插件（说明不是授权）：${JSON.stringify(awareness)}`];Object.assign(wire,reconcileInstructionBlocks(wire));
           },
           execute:async(bindingId,argv,context)=>{
@@ -4189,9 +4283,11 @@ export class PersonalToolsService implements PersonalHttpService {
               mcpServers = execution.mcp.list(currentRequest.agent.ownerAccountId).slice(0, 32).map(server => ({ id: server.serverId, label: server.label, readOnly: server.readOnly, mounted: mounted.has(server.serverId) }));
             } catch { /* the owner scope is unreadable: describe stays without the MCP list */ }
           }
+          const describeHostEnv = delegation === null && sourceProvider !== "digital_twin" && !this.#rehearsal ? this.#selfHostEnvironment() : undefined;
           return describeSelf({
             ...tracked.self, ...(this.#scheduleConversations?.availability(currentRequest, principalAccountId(tracked.authority)) ?? { scheduleConversationKind: null }), owned, sourceProvider, ...(mcpServers === undefined ? {} : { mcpServers }),
             connectedAccounts: accountAwareness(),plugins:currentRequest.source.provider === "digital_twin" ? { plugins: [] } : this.#runPluginAwareness(tracked),
+            ...(describeHostEnv === undefined ? {} : { hostEnvironment: describeHostEnv }),
             ownerDisplayName: owned ? null : tracked.self.ownerDisplayName,
             ...(tracked.latestRevision === null ? {} : { latestRevision: tracked.latestRevision }),
             operations: selfOperationStatuses({ owned, sourceProvider, implemented: delegation !== null ? new Set(["describe"]) : this.#implementedSelfOperations(tracked), admin: this.#adminStatusInput(tracked, currentRequest.source, delegation !== null) }),
@@ -4207,6 +4303,7 @@ export class PersonalToolsService implements PersonalHttpService {
           const live = () => this.#store.readRequest(accountId, tracked.requestId);
           return { ...(operator ? { adminOperator: true as const } : {}), admin: createAdminPort({
             principal, context: () => wiring.context(principal), tenant: wiring.tenant, currentAgent: { ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId },
+            ...(hostEnvRun ? { excludeTools: new Set(["connect_account"]) } : {}),
             ...(!isGroupSourced(request.source, tracked.installationRef) ? { currentMemoryAgent: { accountId, ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId } } : {}),
             // The run's own installation, only when it lives in this account's tenant; otherwise the tool asks for installationId.
             currentInstallation: tracked.installationRef !== null && tracked.installationRef.hostAccountId === accountId ? { installationId: tracked.installationRef.installationId } : null,
@@ -4279,8 +4376,8 @@ export class PersonalToolsService implements PersonalHttpService {
         followupRouted: route => this.#routeFollowup(tracked.requestId, route),
         input: wire,
         workspace: this.#workspaceForRequest(tracked, request),
-        // Only a live bridge earns agent-facing native CLI prose; otherwise the executor advertises nothing.
-        ...(nativeBridge ? { nativeCliGuidance: NATIVE_CLI_EXECUTOR_GUIDANCE } : sharedScope!==null ? {nativeCliGuidance:"本轮通过已授权插件命令使用群共享身份，可自行查阅命令帮助并选择工具，不受旧版 personal_tools 动作清单限制。a1 的仓库与 MR 命令在 a1 repo 下（例如 a1 repo mr view / diff），具体参数以本机帮助为准。结果回原群，不使用发起人的个人帐号。"} : {}),
+        // Host-env runs use host binaries directly without CLI shims; isolated/legacy bridge gets native bridge guidance when live.
+        ...(hostEnvRun ? { nativeCliGuidance: hostEnvCliGuidance(this.#currentHostEnvironment()!.detectedTools) } : nativeBridge ? { nativeCliGuidance: NATIVE_CLI_EXECUTOR_GUIDANCE } : sharedScope!==null ? {nativeCliGuidance:"本轮通过已授权插件命令使用群共享身份，可自行查阅命令帮助并选择工具，不受旧版 personal_tools 动作清单限制。a1 的仓库与 MR 命令在 a1 repo 下（例如 a1 repo mr view / diff），具体参数以本机帮助为准。结果回原群，不使用发起人的个人帐号。"} : {}),
         ...(tracked.sessionKey === null ? {} : { session: { key: tracked.sessionKey } }),
         personal: {
           // Legacy wrappers leave the policy only where their native replacement actually serves this user.

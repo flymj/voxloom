@@ -21,19 +21,23 @@ const NEVER_SEALED_SUFFIXES = ["_FILE", "_URL", "_DIR", "_PATH"] as const;
 const sealedValues = new Map<string, string>();
 let sealed = false;
 
-function shouldSeal(name: string): boolean {
+function shouldSeal(name: string, hostEnv = false): boolean {
   const upper = name.toUpperCase();
   if (NEVER_SEALED_SUFFIXES.some((suffix) => upper.endsWith(suffix))) return false;
+  if (hostEnv && !upper.startsWith("VOXLOOM_") && !upper.startsWith("FLYBOTS_") && !upper.startsWith("AERIE_")) {
+    return false;
+  }
   if (SHELL_SECRET_ENV_NAMES.includes(upper)) return true;
   return SHELL_SECRET_ENV_SUFFIXES.some((suffix) => upper.endsWith(suffix));
 }
 
 /** Moves secret-looking variables out of `env` into the private map; returns the sealed names. */
-export function sealShellSecrets(env: NodeJS.ProcessEnv = process.env): string[] {
+export function sealShellSecrets(env: NodeJS.ProcessEnv = process.env, options?: { hostEnv?: boolean }): string[] {
   const names: string[] = [];
+  const hostEnv = options?.hostEnv === true;
   for (const name of Object.keys(env)) {
     const value = env[name];
-    if (value === undefined || !shouldSeal(name)) continue;
+    if (value === undefined || !shouldSeal(name, hostEnv)) continue;
     sealedValues.set(name, value);
     delete env[name];
     names.push(name);

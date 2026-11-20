@@ -43,6 +43,8 @@ export interface AdminPortDeps {
   receipt: (facts: AdminReceiptFacts) => void;
   /** Records a direct write the model made as an applied Change of this run (origin `model`). Must not throw; the port ignores a failure. */
   record?: (facts: AdminAppliedFacts) => void;
+  /** Optional set of control-plane tool names hidden from discovery and invocation in this run (e.g. `connect_account` in host-env mode). */
+  excludeTools?: ReadonlySet<string>;
 }
 
 const fail = (code: string, message: string, details?: Record<string, unknown>): AdminOutcome => ({ ok: false, code, message, ...(details === undefined ? {} : { details }) });
@@ -74,7 +76,7 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
     if (name === "search") return await search(rawArgs);
     if (name === "invoke") return await invoke(rawArgs, signal);
     const spec = specs.get(name);
-    if (spec === undefined) return fail("unknown_tool", "未知的账号管理工具。");
+    if (spec === undefined || deps.excludeTools?.has(name)) return fail("unknown_tool", "未知的账号管理工具。");
     // Platform tools exist only for an operator account's run; the executor repeats the check against a fresh read of the setting.
     if (spec.scope === "operator" && deps.principal.operator !== true) return fail("operator_required", "本账号不是平台 operator，不能使用平台管理。");
     // A tool with owner-supplied fields never takes the secret from a model: a property named like it, or a credential-looking value, is refused.
@@ -222,7 +224,7 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
 
   /** `search`: the catalog tools this run may call, by a few words and/or an area. Reads nothing of the account. */
   const search = async (rawArgs: Record<string, unknown>): Promise<AdminOutcome> => {
-    const found = searchTools(rawArgs, deps.principal.operator === true);
+    const found = searchTools(rawArgs, deps.principal.operator === true, deps.excludeTools);
     return found.ok ? { ok: true, payload: found.payload } : fail("invalid_arguments", found.message);
   };
 
