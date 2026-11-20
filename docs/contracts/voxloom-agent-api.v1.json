@@ -141,12 +141,11 @@
     "approvals": true,
     "bundles": true,
     "changeFields": true,
-    "chatTimeline": true,
-    "steer": true,
-    "deliverySteer": true,
     "changes": true,
+    "chatTimeline": true,
     "context": true,
     "conversations": true,
+    "deliverySteer": true,
     "events": "sse",
     "files": true,
     "hostApprovals": true,
@@ -154,6 +153,7 @@
     "management": true,
     "models": true,
     "runs": true,
+    "steer": true,
     "tokenStreaming": true
   },
   "changes": {
@@ -391,6 +391,30 @@
     "idempotencyKey": 200,
     "input": 64000,
     "reply": 4000
+  },
+  "meta": {
+    "detectedToolKeys": [
+      "id",
+      "cli",
+      "binary"
+    ],
+    "hostEnvironmentKeys": [
+      "mode",
+      "detectedTools"
+    ],
+    "hostEnvironmentModes": [
+      "host",
+      "isolated"
+    ],
+    "keys": [
+      "product",
+      "version",
+      "api",
+      "capabilities"
+    ],
+    "optionalKeys": [
+      "hostEnvironment"
+    ]
   },
   "models": {
     "max": 128,

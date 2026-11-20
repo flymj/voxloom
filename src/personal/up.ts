@@ -14,6 +14,8 @@ import { readExecutorPool } from "../executor/executor-pool.ts";
 import { buildExecutorModelConfig } from "../executor/link-server.ts";
 import { Registry } from "../storage/registry.ts";
 import { acquireInstanceLock, InstanceLockHeld, type InstanceLock } from "./instance-lock.ts";
+import { resolveHostEnv } from "./host-env.ts";
+import { inspectHostEnvironment } from "./host-tools-probe.ts";
 import { executorCommand, executorEnvironment, ExecutorSupervisor, LocalExecutorRefused, planLocalExecutor, prepareLocalExecutor, type ExecutorState, type LocalExecutorLayout } from "./local-executor.ts";
 import { rotateLocalKey } from "./local-key.ts";
 import { personalA2aIngress } from "./a2a-ingress.ts";
@@ -41,6 +43,8 @@ export interface UpOptions {
   port?: number;
   json?: boolean;
   exitWithParent?: boolean;
+  /** Inherit the user's host OS environment directly (default: `true` in personal mode; pass `false` for `--isolated-cli`). */
+  hostEnv?: boolean;
   /** Resolves when the process should stop (signals); `exitWithParent` adds stdin EOF to it. */
   shutdown: () => Promise<void>;
   /** Environment for the executor link lookup and the child's inherited settings. */
@@ -181,16 +185,19 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
       try { owner = await resolveOwner(paths, registry.accounts()); } finally { registry.close(); }
     }
     if (!external) layout = prepareLocalExecutor(paths.root);
+    const hostEnv = !external && options.hostEnv !== false;
+    const resolvedEnv = await resolveHostEnv({ env, hostEnv });
+    const hostEnvironment = inspectHostEnvironment({ hostEnv, env: resolvedEnv });
     const a2aIngress = personalA2aIngress(env);
     // 2. Console on loopback only, registration closed while we run.
     host = await startAdminConsole({
-      paths, hostname: "127.0.0.1", port: options.port ?? DEFAULT_CONSOLE_PORT, registration: "closed",
+      paths, hostname: "127.0.0.1", port: options.port ?? DEFAULT_CONSOLE_PORT, registration: "closed", hostEnvironment,
       ...(a2aIngress === undefined ? {} : { a2aIngress: { ...a2aIngress, ownerId: owner.accountId } }),
       ...(layout === null ? {} : { executor: { mode: "local" as const, linkDir: layout.linkDir, linkGroupGid: layout.linkGroupGid, secretFile: layout.secretFile } }),
     });
     const origin = host.origin;
     if (layout !== null) {
-      supervisor = new ExecutorSupervisor({ command: executorCommand(layout), env: executorEnvironment(env), isLive: () => host!.executorLive() });
+      supervisor = new ExecutorSupervisor({ command: executorCommand(layout), env: executorEnvironment(resolvedEnv, { hostEnv }), isLive: () => host!.executorLive() });
       // The executor reads its model configuration (providers and models) once, when it starts. A provider added while we run (the
       // add_model_provider Change, the Console, the CLI) would otherwise stay invisible to it until up is restarted: replace the child, but
       // only when it is idle. Replacing it ends its runs (`executor_disconnected`) and makes every parked task non-continuable.
@@ -239,6 +246,7 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
         `  executor: ${ready.executor}${ready.executor === "starting" ? " (not connected yet)" : ready.executor === "failed" ? " (the executor child keeps exiting; see its messages above)" : ""}`,
         `  model:    ${ready.model}${model ? "" : `\n    no shared model yet; add one with:\n    ${modelFixText(paths)}`}`,
         `  agent:    ${agent ?? "none (could not create the default Agent)"}`,
+        `  host env: ${hostEnvironment.mode}${hostEnvironment.mode === "host" && hostEnvironment.detectedTools.length > 0 ? ` (${hostEnvironment.detectedTools.map(t => t.cli).join(", ")})` : ""}`,
         `  console:  ${host.openUrl}`,
         "  try:      voxloom ask \"hello\"",
         "",

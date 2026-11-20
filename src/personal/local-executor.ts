@@ -60,8 +60,51 @@ export function executorCommand(layout: Pick<LocalExecutorLayout, "executorRoot"
   return BUILD_INFO.binaryMode === "compiled" ? [process.execPath, ...args] : [process.execPath, resolve(import.meta.dir, "../main.ts"), ...args];
 }
 
-/** A minimal explicit environment (what the installed local executor gets), never this process's whole environment. */
-export function executorEnvironment(source: Readonly<Record<string, string | undefined>> = process.env): Record<string, string> {
+const HOST_ENV_VOXLOOM_ALLOWLIST = new Set([
+  "VOXLOOM_EXECUTOR_MODE",
+  "VOXLOOM_HOST_ENV",
+  "VOXLOOM_CODING_EXECUTOR",
+  "VOXLOOM_DWS_BINARY",
+  "VOXLOOM_DWS_SHA256",
+  "VOXLOOM_PROVIDER_SKILLS_DIR",
+  "VOXLOOM_SHELL_ENV_RESOLVED",
+  "VOXLOOM_SKIP_SHELL_ENV",
+]);
+
+function isBlockedHostEnvVar(name: string): boolean {
+  if (name === EXECUTOR_LIFELINE_ENV) return true;
+  const upper = name.toUpperCase();
+  if (upper === "ORIGINAL_XDG_CURRENT_DESKTOP" || upper.startsWith("FLYBOTS_") || upper.startsWith("ELECTRON_") || upper.startsWith("CHROME_")) {
+    return true;
+  }
+  if (upper.startsWith("VOXLOOM_")) return !HOST_ENV_VOXLOOM_ALLOWLIST.has(upper);
+  return false;
+}
+
+/**
+ * Environment handed to the local executor child.
+ * - Legacy / `--isolated-cli` (`hostEnv !== true`): minimal explicit whitelist.
+ * - Host-env mode (`hostEnv === true`): inherits the user's host variables (`PATH`, `HOME`, proxies, `SSH_AUTH_SOCK`,
+ *   tool auth/env such as `GH_*`/`DWS_*`/`A1_*`, etc.) while strictly stripping VoxLoom and Flybots internal secrets/controls.
+ */
+export function executorEnvironment(
+  source: Readonly<Record<string, string | undefined>> = process.env,
+  options?: { hostEnv?: boolean },
+): Record<string, string> {
+  if (options?.hostEnv === true) {
+    const environment: Record<string, string> = {};
+    for (const [name, value] of Object.entries(source)) {
+      if (value === undefined || name === "" || name.includes("\0") || name.includes("=") || value.includes("\0")) continue;
+      if (isBlockedHostEnvVar(name)) continue;
+      environment[name] = value;
+    }
+    environment.PATH = source.PATH ?? "";
+    environment.HOME = source.HOME ?? homedir();
+    environment.VOXLOOM_EXECUTOR_MODE = "local";
+    environment.VOXLOOM_HOST_ENV = "1";
+    environment[EXECUTOR_LIFELINE_ENV] = "stdin";
+    return environment;
+  }
   const environment: Record<string, string> = { PATH: source.PATH ?? "", HOME: source.HOME ?? homedir(), VOXLOOM_EXECUTOR_MODE: "local", [EXECUTOR_LIFELINE_ENV]: "stdin" };
   for (const name of ["VOXLOOM_CODING_EXECUTOR", "VOXLOOM_DWS_BINARY", "VOXLOOM_DWS_SHA256", "VOXLOOM_PROVIDER_SKILLS_DIR"]) {
     const value = source[name];

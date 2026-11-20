@@ -405,6 +405,7 @@ export function watchExecutorLifeline(environment: Readonly<Record<string, strin
 
 export async function runAgentExecutor(argv: readonly string[]): Promise<number> {
   const fatal = (code: string, exit: number): number => { process.stderr.write(`agent-executor: ${code}\n`); return exit; };
+  const hostEnv = process.env.VOXLOOM_EXECUTOR_MODE === "local" && process.env.VOXLOOM_HOST_ENV === "1";
   let relay: ModelRelay | null = null;
   let nativeCli: ReturnType<typeof setupExecutorNativeCli> | null = null;
   let host: RuntimeHost | null = null;
@@ -465,12 +466,12 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     const hostProcessPath = {forRun(context:{runId:string;clientRequestId:string;sessionId:string}) {
       const record=byClient.get(context.clientRequestId);
       if(!record) {if(revokedPluginClients.has(context.clientRequestId))throw Error("plugin_command_refused");return null;}
-      if(record.pluginSnapshot===null)return null;
+      if(record.pluginSnapshot===null || record.pluginBin===null)return null;
       if(channel===null || channel.isClosed || record.final || record.cancelled || (record.deadlineAt !== null && record.deadlineAt<=Date.now()))throw Error("plugin_command_refused");
       if(record.runtimeRunId!==null && record.runtimeRunId!==context.runId)throw Error("plugin_command_refused");
       if(record.pluginIdentity!==null && (record.pluginIdentity.runId!==context.runId || record.pluginIdentity.clientRequestId!==context.clientRequestId || record.pluginIdentity.sessionId!==context.sessionId))throw Error("plugin_command_refused");
       record.pluginIdentity??={...context};record.runtimeRunId??=context.runId;
-      record.pluginBin!.verify();return {prependPath:record.pluginBin!.prependPath,bindingDigest:record.pluginBin!.bindingDigest};
+      record.pluginBin.verify();return {prependPath:record.pluginBin.prependPath,bindingDigest:record.pluginBin.bindingDigest};
     }};
 
     // ---- step trace (debugging only): the executor's own root never appears in a step, and an older parent without
@@ -637,7 +638,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       const matches = [...runs.values()].filter(r => !r.final && r.sessionKey !== null && `s-${r.sessionKey}` === ref);
       return matches.length === 1 ? matches[0] : undefined;
     };
-    nativeCli = setupExecutorNativeCli({
+    nativeCli = hostEnv ? null : setupExecutorNativeCli({
       executorRoot: paths.root,
       pluginRoute: async (request,signal)=>{
         const run=runs.get(request.runRef);
@@ -1144,7 +1145,9 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
           };
           record.continuation = continuation;
           if(pluginSnapshot!==null) {
-            record.pluginBin=materializePluginCliBin({executorRoot:paths.root,socketPath:nativeCli!.socketPath,bun:process.execPath,runRef:p.runRef,bindings:pluginSnapshot.flatMap(e=>e.commandBindings)});
+            if(!hostEnv && nativeCli!==null) {
+              record.pluginBin=materializePluginCliBin({executorRoot:paths.root,socketPath:nativeCli.socketPath,bun:process.execPath,runRef:p.runRef,bindings:pluginSnapshot.flatMap(e=>e.commandBindings)});
+            }
             preparations.delete((p as {pluginPreparationId:string}).pluginPreparationId);
           }
           runs.set(p.runRef, record);
@@ -1337,7 +1340,8 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     }
     try {
       host = await bindRuntimeProxyEnvironment(relay, () => RuntimeHost.start({
-        gitCredentialPolicy: true,
+        gitCredentialPolicy: !hostEnv,
+        hostEnv,
         paths, sessionStore, personalExecution: portProxy, generalPersonalTools: hook,
         hostCapabilities: [machineProvider, selfProvider, ...adminProviders, agentCallProvider, agentArtifactProvider, loopProvider, taskConnectorProvider], hostRunControl: {control: loopRunControl, terminalTools: ["agent_loop.wait", "agent_loop.complete"]}, hostSkillManagement: skillsPort, hostProcessPath,
       }));

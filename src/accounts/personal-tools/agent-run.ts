@@ -147,6 +147,7 @@ export interface PersonalSelfOptions {
   /** voxloom_operator: the platform tools and whether this account is an operator (read fresh at dispatch). */
   adminOperatorTools?: readonly string[];
   adminOperator?: boolean;
+  hostEnvironment?: SelfContextInput["hostEnvironment"];
 }
 
 export interface PersonalAgentRun {
@@ -308,6 +309,7 @@ export function buildPersonalAgentRun(options: {
       ...(options.self.scheduleConversationKind === undefined ? {} : { scheduleConversationKind: options.self.scheduleConversationKind }),
       ...(options.self.scheduleInitiatorAvailable === undefined ? {} : { scheduleInitiatorAvailable: options.self.scheduleInitiatorAvailable }),
       ...(options.self.scheduleConversationReason === undefined ? {} : { scheduleConversationReason: options.self.scheduleConversationReason }),
+      ...(options.self.hostEnvironment === undefined ? {} : { hostEnvironment: options.self.hostEnvironment }),
       operations: selfOperationStatuses({ owned, sourceProvider, ...(options.self.implementedOperations === undefined ? {} : { implemented: options.self.implementedOperations }),
         ...(options.self.adminTools === undefined ? {} : { admin: { refusal: options.self.adminRefusal ?? null, tools: options.self.adminTools,
           ...(options.self.adminOperatorTools === undefined ? {} : { operatorTools: options.self.adminOperatorTools, operator: options.self.adminOperator === true }) } }) }),

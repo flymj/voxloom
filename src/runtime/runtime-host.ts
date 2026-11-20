@@ -625,6 +625,8 @@ export interface RuntimeHostOptions {
    * (they inherit `process.env`). Production hosts set it; embedded test hosts leave the process environment alone.
    */
   gitCredentialPolicy?: boolean;
+  /** Personal `--host-env` mode: seal only internal VoxLoom/Flybots/Aerie secrets so host CLI tokens stay available in shell. */
+  hostEnv?: boolean;
   /** Additional host-owned providers; their grants are supplied per run, never through public RPC input. */
   hostCapabilities?: readonly inProcess.HostCapabilityProvider[];
   hostRunControl?: inProcess.InProcessRuntimeOptions["hostRunControl"];
@@ -1131,7 +1133,7 @@ export class RuntimeHost implements CodingRuntimePort {
       if(options.hostProcessPath!==undefined)runtimeOptions.hostProcessPath=options.hostProcessPath;
       // Runtime-managed commands inherit process.env: host-only secrets move
       // into a private map first (host readers use sealedSecret).
-      sealShellSecrets();
+      sealShellSecrets(process.env, options.hostEnv === true ? { hostEnv: true } : undefined);
       if (options.gitCredentialPolicy === true) {
         try { releaseGitPolicy = scopedGitCredentialPolicy(options.paths).release; }
         catch (error) { console.warn(`git credential policy unavailable: ${error instanceof Error ? error.message.slice(0, 200) : "unknown"}`); }

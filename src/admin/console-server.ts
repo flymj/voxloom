@@ -681,6 +681,8 @@ export async function startAdminConsole(options: {
    */
   registration?: "closed";
   a2aIngress?: PersonalA2aIngress & { ownerId: string };
+  /** Personal `voxloom up` host-environment mode (`host` vs `isolated`) and read-only `PATH` detected host CLIs. */
+  hostEnvironment?: import("../personal/host-tools-probe.ts").HostEnvironmentInfo;
   /**
    * TEST ONLY. Runs personal tasks in an in-process RuntimeHost started by the caller (the production path is the
    * executor link above). The callback receives the service's host ports so the caller can start the Runtime; the
@@ -1350,6 +1352,7 @@ export async function startAdminConsole(options: {
           } } },
         // Shared-UID multi-user operation requires an explicit trusted deployment opt-in.
         nativeCliMultiUser: process.env.VOXLOOM_NATIVE_CLI_MULTI_USER === "1",
+        ...(options.hostEnvironment === undefined ? {} : { hostEnvironment: options.hostEnvironment }),
         // Otherwise preserve the sole enabled account pin.
         nativeCliOwner: () => {
           const enabled = registry.accounts().listUsers().filter(user => user.enabled);
@@ -1883,6 +1886,7 @@ export async function startAdminConsole(options: {
         authenticate: request => mcpBearerPrincipal(request.headers.get("authorization")),
         service,
         context: principal => baseContextFor(principal),
+        ...(options.hostEnvironment === undefined ? {} : { hostEnvironment: options.hostEnvironment }),
         // Whether a run's result reached its channel (outbox, task card, schedule record), read-only; the ledger exists only on the root console.
         deliveryAdapters: () => channelLedger === null ? [] : [createChannelDeliveryAdapter({ ledger: channelLedger }), createStreamDeliveryAdapter({ ledger: channelLedger }),
           createScheduleDeliveryAdapter({ store: service.schedules(), ledger: channelLedger })],

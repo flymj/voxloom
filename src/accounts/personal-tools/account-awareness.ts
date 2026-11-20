@@ -53,7 +53,21 @@ export function connectedAccountAwareness(input: {
 }
 
 /** `delegation` (a group-shared account run) replaces the shared-Agent note with who the run is for. */
-export function connectedAccountContext(snapshot: ConnectedAccountAwareness, delegation?: string): string {
+export function connectedAccountContext(
+  snapshot: ConnectedAccountAwareness,
+  delegation?: string,
+  options?: { hostEnv?: boolean },
+): string {
+  if (options?.hostEnv === true) {
+    return [
+      "本轮账号与服务（host-env）",
+      JSON.stringify(snapshot),
+      delegation === undefined
+        ? "当前处于本机宿主环境直接共享模式（--host-env）：shell（run_command）直接继承用户的 PATH、HOME、代理与本机认证状态，无需通过 connect_account 或 VoxLoom Console 绑定个人账号即可直接使用本机已安装的 CLI（如 dws、a1、gh、glab、gerrit）。"
+        : `以上是宿主按本次任务的运行账号生成的状态快照；${delegation}`,
+      "空 services 或 native_cli=null 仅代表未使用 VoxLoom 托管插件代理，不代表本机 CLI 不可用。涉及已安装工具的语法参考时，可通过 skill.load 加载本轮准备好的 `<id>:usage`（如 dws:usage、github:usage、a1:usage）中的 SKILL.md，然后直接在 shell 中执行真实命令；若工具提示未登录，再告知用户执行对应 CLI 的原生登录命令。",
+    ].join("\n");
+  }
   return [
     "本轮账号与服务",
     JSON.stringify(snapshot),

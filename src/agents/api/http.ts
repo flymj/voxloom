@@ -20,6 +20,7 @@ import { parseContext, renderRunInput, stripRenderedContext } from "./context.ts
 import {
   AGENT_API_ACTIVITY, AGENT_API_BUNDLE, AGENT_API_CAPABILITIES, AGENT_API_CHANGES, AGENT_API_ERRORS, AGENT_API_LIMITS, AGENT_API_MODELS, AGENT_API_PATH, AGENT_API_SSE, AGENT_API_VERSION, AgentApiError, type AgentApiErrorCode,
 } from "./contract.ts";
+import type { HostEnvironmentInfo } from "../../personal/host-tools-probe.ts";
 
 export interface AgentApiOptions {
   /** Bearer only: a cookie, even a valid session, is never an Agent API credential. Null means unauthenticated. */
@@ -38,6 +39,8 @@ export interface AgentApiOptions {
   /** The caller's model catalog with the default marked (`GET /models`), optionally each model's reasoning profile. Absent: that route answers `unavailable`. */
   models?(principal: McpPrincipal): Array<{ modelId: string; label: string; default: boolean; reasoning?: ModelReasoningInfo }> | Promise<Array<{ modelId: string; label: string; default: boolean; reasoning?: ModelReasoningInfo }>>;
   a2aInvite?(principal: McpPrincipal, agentId: string, revision: number, authorized: () => boolean): Promise<{ address: string; key: string; expiresAt: number }>;
+  /** Reported on unauthenticated `GET /meta` in personal `voxloom up` mode (`host` vs `isolated` + detected host CLIs). */
+  hostEnvironment?: HostEnvironmentInfo | (() => HostEnvironmentInfo);
 }
 
 /** Requests of the bundle upload routes carry up to 72 MiB; the console's small body cap must not apply to them. */
@@ -159,8 +162,12 @@ export class AgentApiHttp {
       const rest = url.pathname.slice(AGENT_API_PATH.length).split("/").slice(1).map(part => { try { return decodeURIComponent(part); } catch { return "\u0000"; } });
       if (rest.length === 1 && rest[0] === "meta") {
         if (request.method !== "GET") throw new AgentApiError("method_not_allowed", "GET is required.");
+        const hostEnvironment = typeof this.options.hostEnvironment === "function"
+          ? this.options.hostEnvironment()
+          : this.options.hostEnvironment;
         return json({ product: "voxloom", version: BUILD_INFO.version, api: { agent: AGENT_API_VERSION },
-          capabilities: { ...AGENT_API_CAPABILITIES, ...(this.options.a2aInvite === undefined ? {} : { a2aSharing: true }) } });
+          capabilities: { ...AGENT_API_CAPABILITIES, ...(this.options.a2aInvite === undefined ? {} : { a2aSharing: true }) },
+          ...(hostEnvironment === undefined ? {} : { hostEnvironment }) });
       }
       const principal = this.options.authenticate(request);
       if (principal === null) throw new AgentApiError("unauthorized", "A personal mcp-scoped access token is required.");

@@ -9,5 +9,5 @@ export { createSseParser, readSse } from "./sse.ts";
 export type { SseMessage } from "./sse.ts";
 export { isKind } from "./types.ts";
 export type {
-  AgentBackend, AgentInfo, AgentRef, ApprovalInfo, BundleExport, ChangeField, ChangeInfo, ChangeItem, ChangeTool, ChangeItemAction, ChangeState, BundleImportOptions, BundleImportResult, BundleKnowledgeMode, BundleMemoryMode, BundlePlan, BundleWarning, ConversationHistory, ConversationInfo, ConversationTurn, EventsOptions, KnownRunEvent, LibrarySkill, LoggedRunEvent, ModelChoice, McpApprovalInfo, Meta, RunActivity, RunActivityItem, RunAgentCall, RunContextItem, RunEvent, RunFile, RunView, SelfApprovalInfo, StartRunInput,
+  AgentBackend, AgentInfo, AgentRef, ApprovalInfo, BundleExport, ChangeField, ChangeInfo, ChangeItem, ChangeTool, ChangeItemAction, ChangeState, BundleImportOptions, BundleImportResult, BundleKnowledgeMode, BundleMemoryMode, BundlePlan, BundleWarning, ConversationHistory, ConversationInfo, ConversationTurn, EventsOptions, HostEnvironmentInfo, HostToolInfo, KnownRunEvent, LibrarySkill, LoggedRunEvent, ModelChoice, McpApprovalInfo, Meta, RunActivity, RunActivityItem, RunAgentCall, RunContextItem, RunEvent, RunFile, RunView, SelfApprovalInfo, StartRunInput,
 } from "./types.ts";
