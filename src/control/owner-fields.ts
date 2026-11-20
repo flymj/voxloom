@@ -9,6 +9,7 @@ import { secretRules } from "../knowledge/memory-lifecycle.ts";
 import { CONTROL_TOOLS, toolError, type ControlToolSpec, type OwnerField, type ToolOutcome } from "./catalog.ts";
 import { checkModelProviderArgs, modelProviderProposal, rotateProviderKeyProposal } from "./model-provider-tool.ts";
 import { checkMcpTokenArgs, mcpTokenProposal } from "./mcp-token-tool.ts";
+import { checkImportA2aArgs, importA2aProposal } from "./a2a-tools.ts";
 import { tOneProposal } from "./t-one-model-provider.ts";
 import type { ControlContext, ControlProposal } from "./execute.ts";
 
@@ -110,6 +111,10 @@ const PREPARE: Record<string, (args: Record<string, unknown>, context: ControlCo
   add_mcp_server_with_token: (args) => {
     const checked = checkMcpTokenArgs(args);
     return checked.ok ? mcpTokenProposal(checked.value) : checked.error;
+  },
+  import_a2a_agent_with_key: (args) => {
+    const checked = checkImportA2aArgs(args);
+    return checked.ok ? importA2aProposal(checked.value, true) : checked.error;
   },
 };
 

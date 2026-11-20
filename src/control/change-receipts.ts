@@ -22,6 +22,8 @@ export interface AppliedReceipt {
 const SUMMARY: Record<string, string> = {
   create_agent: "创建 Agent", update_agent: "修改 Agent 配置", publish_agent: "发布 Agent", export_agent_to_operator: "把 Agent 导出给 operator",
   add_mcp_server: "添加 MCP 服务", connect_account: "处理账号连接", control_loop: "控制持续任务", open_conversation: "打开会话",
+  import_a2a_agent: "导入外部 A2A Agent", import_a2a_agent_with_key: "导入外部 A2A Agent（带密钥）",
+  refresh_a2a_agent: "刷新外部 A2A Agent 信息", revoke_a2a_invite: "吊销 A2A 邀请",
   set_conversation_state: "修改会话状态", create_knowledge_base: "创建知识库", cancel_knowledge_job: "取消知识库任务", retry_knowledge_job: "重试知识库任务",
   remember: "记住一条记忆", retire_memory: "停用一条记忆", restore_memory: "恢复一条记忆", promote_skill_candidate: "采纳一份技能候选",
   propose_skill_revision: "提出一份技能修订", set_user_enabled: "修改账号启用状态", create_group: "创建账号组", set_channel_enabled: "修改渠道启用状态",

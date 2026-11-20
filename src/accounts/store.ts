@@ -57,7 +57,9 @@ function accessTokensDdl(name: string): string {
   agents_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(agents_json)),
   created_at INTEGER NOT NULL CHECK (typeof(created_at) = 'integer' AND created_at BETWEEN 0 AND 9007199254740991),
   expires_at INTEGER NOT NULL CHECK (typeof(expires_at) = 'integer' AND expires_at BETWEEN 0 AND 9007199254740991 AND expires_at > created_at),
-  revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0,1))
+  revoked INTEGER NOT NULL DEFAULT 0 CHECK (revoked IN (0,1)),
+  last_used_at INTEGER CHECK (last_used_at IS NULL OR typeof(last_used_at) = 'integer'),
+  revoked_at INTEGER CHECK (revoked_at IS NULL OR typeof(revoked_at) = 'integer')
 );`;
 }
 
@@ -77,14 +79,22 @@ export function upgradeAccountAccessTokensTable(db: Database): boolean {
     db.transaction(() => db.exec("ALTER TABLE account_access_tokens ADD COLUMN preset TEXT NOT NULL DEFAULT 'management' CHECK (preset IN ('usage','management'))")).immediate();
     changed = true;
   }
+  if (!columns.some(column => column.name === "last_used_at")) {
+    db.transaction(() => db.exec("ALTER TABLE account_access_tokens ADD COLUMN last_used_at INTEGER CHECK (last_used_at IS NULL OR typeof(last_used_at) = 'integer')")).immediate();
+    changed = true;
+  }
+  if (!columns.some(column => column.name === "revoked_at")) {
+    db.transaction(() => db.exec("ALTER TABLE account_access_tokens ADD COLUMN revoked_at INTEGER CHECK (revoked_at IS NULL OR typeof(revoked_at) = 'integer')")).immediate();
+    changed = true;
+  }
   if (ddl.sql.includes("'mcp'")) return changed;
   const foreignKeys = (db.query("PRAGMA foreign_keys").get() as { foreign_keys: number }).foreign_keys;
   db.exec("PRAGMA foreign_keys=OFF");
   try {
     db.transaction(() => {
       db.exec(accessTokensDdl("account_access_tokens_mcp"));
-      db.exec(`INSERT INTO account_access_tokens_mcp(token_id,user_id,token_digest,audience,scope,preset,agents_json,created_at,expires_at,revoked)
-        SELECT token_id,user_id,token_digest,audience,scope,COALESCE(preset,'management'),agents_json,created_at,expires_at,revoked FROM account_access_tokens`);
+      db.exec(`INSERT INTO account_access_tokens_mcp(token_id,user_id,token_digest,audience,scope,preset,agents_json,created_at,expires_at,revoked,last_used_at,revoked_at)
+        SELECT token_id,user_id,token_digest,audience,scope,COALESCE(preset,'management'),agents_json,created_at,expires_at,revoked,last_used_at,revoked_at FROM account_access_tokens`);
       db.exec("DROP TABLE account_access_tokens");
       db.exec("ALTER TABLE account_access_tokens_mcp RENAME TO account_access_tokens");
       db.exec("CREATE INDEX IF NOT EXISTS account_access_tokens_user ON account_access_tokens(user_id)");
@@ -371,6 +381,17 @@ export type DingTalkProvisionResult =
   | { outcome: "created" | "linked" | "existing"; user: AccountUser }
   | { outcome: "refused"; reason: "cap" | "account_disabled" };
 
+export interface A2aInviteMetadata {
+  tokenId: string;
+  agentRef: string;
+  agentName: string | null;
+  audience: string;
+  createdAt: number;
+  expiresAt: number;
+  lastUsedAt: number | null;
+  revokedAt: number | null;
+}
+
 interface AccessTokenRow {
   token_id: string;
   user_id: string;
@@ -381,6 +402,8 @@ interface AccessTokenRow {
   created_at: number;
   expires_at: number;
   revoked: number;
+  last_used_at?: number | null;
+  revoked_at?: number | null;
 }
 
 const A2A_KEY_AGENTS_MAX = 32;
@@ -932,7 +955,12 @@ export class AccountStore {
         WHERE t.token_digest=? AND t.audience=? AND t.scope='a2a'
           AND t.expires_at>? AND t.revoked=0 AND u.enabled=1`)
         .get(digest(rawToken), audience, now) as { token_id: string; user_id: string; agents_json: string } | null;
-      return row === null ? null : { tokenId: row.token_id, userId: row.user_id, agents: parseAgentRefs(row.agents_json) };
+      if (row === null) return null;
+      try {
+        this.db.query("UPDATE account_access_tokens SET last_used_at=? WHERE token_id=? AND (last_used_at IS NULL OR last_used_at<?)")
+          .run(now, row.token_id, now);
+      } catch { /* read-only handle still authenticates */ }
+      return { tokenId: row.token_id, userId: row.user_id, agents: parseAgentRefs(row.agents_json) };
     });
   }
 
@@ -1023,10 +1051,48 @@ export class AccountStore {
     })));
   }
 
-  revokeAccessToken(userId: string, tokenId: string): void {
+  revokeAccessToken(userId: string, tokenId: string, now = Date.now()): void {
     guarded(() => {
-      const result = this.db.query("UPDATE account_access_tokens SET revoked=1 WHERE user_id=? AND token_id=?")
-        .run(identifier(userId), identifier(tokenId));
+      const at = timestamp(now);
+      const result = this.db.query("UPDATE account_access_tokens SET revoked=1, revoked_at=COALESCE(revoked_at, ?) WHERE user_id=? AND token_id=?")
+        .run(at, identifier(userId), identifier(tokenId));
+      if (result.changes !== 1) throw new AccountError("TOKEN_NOT_FOUND");
+    });
+  }
+
+  /** Lists the caller's `scope = 'a2a'` invite tokens with usage/revocation metadata; never includes plaintext keys or digests. */
+  listA2aInvites(userId: string, resolveAgentName?: (ref: AgentGrantRef) => string | null): A2aInviteMetadata[] {
+    return guarded(() => {
+      const rows = this.db.query(`SELECT token_id,user_id,audience,scope,preset,agents_json,created_at,expires_at,revoked,last_used_at,revoked_at
+        FROM account_access_tokens WHERE user_id=? AND scope='a2a' ORDER BY created_at DESC, token_id DESC`)
+        .all(identifier(userId)) as AccessTokenRow[];
+      const out: A2aInviteMetadata[] = [];
+      for (const row of rows) {
+        const agents = parseAgentRefs(row.agents_json);
+        const primary = agents[0];
+        const agentRef = primary === undefined ? "" : `${primary.ownerAccountId}/${primary.agentId}`;
+        const agentName = primary === undefined || resolveAgentName === undefined ? null : resolveAgentName(primary);
+        out.push({
+          tokenId: row.token_id,
+          agentRef,
+          agentName,
+          audience: row.audience,
+          createdAt: row.created_at,
+          expiresAt: row.expires_at,
+          lastUsedAt: row.last_used_at ?? null,
+          revokedAt: row.revoked === 1 ? (row.revoked_at ?? row.created_at) : null,
+        });
+      }
+      return out;
+    });
+  }
+
+  /** Immediately revokes one `scope = 'a2a'` invite token owned by `userId`. Throws `TOKEN_NOT_FOUND` for missing/other-scope tokens. */
+  revokeA2aInvite(userId: string, tokenId: string, now = Date.now()): void {
+    guarded(() => {
+      const at = timestamp(now);
+      const result = this.db.query("UPDATE account_access_tokens SET revoked=1, revoked_at=COALESCE(revoked_at, ?) WHERE user_id=? AND token_id=? AND scope='a2a'")
+        .run(at, identifier(userId), identifier(tokenId));
       if (result.changes !== 1) throw new AccountError("TOKEN_NOT_FOUND");
     });
   }

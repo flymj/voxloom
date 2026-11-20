@@ -3,6 +3,14 @@
 
 export interface AgentRef { ownerAccountId: string; agentId: string }
 
+export interface A2aSummary {
+  host: string;
+  auth: "none" | "bearer";
+  pinned: boolean;
+  allowPrivate: boolean;
+  skills: Array<{ id: string; name: string; description: string }>;
+}
+
 /** One row of `GET /agents`. Unknown fields are kept. */
 export interface AgentInfo {
   /** Stable `<owner>/<agent>` reference. */
@@ -17,6 +25,7 @@ export interface AgentInfo {
   kind: string;
   enabled: boolean;
   callable: { submitTask: boolean; getTask: boolean; update: boolean; reason?: string };
+  a2aSummary?: A2aSummary;
   entry?: unknown;
   modelSource?: unknown;
   /** The pinned model's id (one `listModels()` lists), on the owner's own Agents only; absent when the Agent follows the default model. */
@@ -36,6 +45,39 @@ export interface A2aInvite {
   address: string;
   key: string;
   expiresAt: number;
+  tokenId?: string;
+  certPin?: string;
+}
+
+export interface A2aPreviewInput {
+  cardUrl: string;
+  token?: string;
+  certPin?: string;
+  allowPrivate?: boolean;
+}
+
+export interface A2aPreviewResult {
+  name: string;
+  description: string;
+  host: string;
+  cardUrl: string;
+  skills: Array<{ id: string; name: string; description: string }>;
+  streaming: boolean;
+  auth: "none" | "bearer";
+  keyVerified: boolean;
+  isPrivateAddress: boolean;
+  pinned: boolean;
+}
+
+export interface A2aInviteInfo {
+  tokenId: string;
+  agentRef: string;
+  agentName: string | null;
+  audience: string;
+  createdAt: number;
+  expiresAt: number;
+  lastUsedAt: number | null;
+  revokedAt: number | null;
 }
 
 /** A pending approval as the run view reports it; only the fields a client shows are typed. */
@@ -356,6 +398,12 @@ export interface AgentBackend {
   createChange?(input: { tool: string; args?: Record<string, unknown> }): Promise<{ result?: Record<string, unknown>; change: ChangeInfo }>;
   /** Creates a scoped A2A key for an owned, published local Agent. Keep the returned key out of logs and views. */
   createA2aInvite?(agent: AgentRef, expectedRevision: number): Promise<A2aInvite>;
+  /** Previews an external A2A Agent Card URL and optionally verifies an access key (`capabilities.a2aImport`). Management-preset key. */
+  previewA2a?(input: A2aPreviewInput): Promise<A2aPreviewResult>;
+  /** Lists A2A sharing invites issued by the caller (`capabilities.a2aInvites`). Management-preset key. */
+  listA2aInvites?(): Promise<A2aInviteInfo[]>;
+  /** Revokes an issued A2A sharing invite (`capabilities.a2aInvites`). Management-preset key. */
+  revokeA2aInvite?(tokenId: string): Promise<{ tokenId: string; revoked: boolean }>;
   agentExchanges?(agent: AgentRef): Promise<AgentExchange[]>;
   listChanges?(options?: { state?: ChangeState; limit?: number }): Promise<ChangeInfo[]>;
   getChange?(id: string): Promise<ChangeInfo>;

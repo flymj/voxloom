@@ -117,6 +117,8 @@ function agent(overriding: {
     memoryModelId: null,
     backupModelId: null,
     a2aCardUrl: "",
+    a2aCertPin: "",
+    a2aAllowPrivate: false,
     a2aAuth: "none" as const,
     a2aSkills: [],
     a2aPublished: false,

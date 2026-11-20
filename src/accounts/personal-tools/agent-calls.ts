@@ -28,7 +28,7 @@ export interface CallableAgent {
   /** Target's single-run time limit; null means unlimited. */
   maxTaskRuntimeSeconds: number | null;
   /** Absent means "local" (a personal Agent run as a child task). */
-  kind?: "local" | "a2a"; a2aCardUrl?: string | null; a2aAuth?: "none" | "bearer";
+  kind?: "local" | "a2a"; a2aCardUrl?: string | null; a2aAuth?: "none" | "bearer"; a2aCertPin?: string; a2aAllowPrivate?: boolean;
   /** Team role view (design 2026-10-08 §2.2): present only for a coordinator's team members; shown by agent_call.list. */
   role?: string; whenToCall?: string; expectedOutputs?: string; suggestedWaitSeconds?: number | null;
   /** The peer card as this caller may see it, built on demand (it can read the Agent's definition); absent: a card from the directory row alone. */
@@ -402,7 +402,11 @@ export class AgentCallCoordinator {
         // The remote task id arrives with its first event; the adapter records every transition itself (and never resends).
         try {
           await this.#o.remote!.start({ userId: parent.userId, callId: record.callId, message, deadlineAt, ...(attachments.length === 0 ? {} : { attachments }),
-            target: { ...target, cardUrl: agent.a2aCardUrl!, auth: agent.a2aAuth ?? "none" } });
+            target: {
+              ...target, cardUrl: agent.a2aCardUrl!, auth: agent.a2aAuth ?? "none",
+              ...(agent.a2aCertPin ? { certPin: agent.a2aCertPin } : {}),
+              ...(agent.a2aAllowPrivate ? { allowPrivate: true } : {}),
+            } });
         } catch { this.#markUnknown(record.callId); }
         return this.#guard(() => store.get(parent.userId, record.callId)) ?? fail("agent_call_failed");
       }

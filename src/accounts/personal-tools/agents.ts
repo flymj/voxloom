@@ -6,6 +6,9 @@ export const personalAgentView = (row: CatalogRow): PersonalAgentView => ({
   ownerAccountId: row.ownerAccountId, agentId: row.agentId, revision: row.revision, name: row.name, access: row.pzoneAccess, serviceProfile: { ...row.serviceProfile },
   kind: row.kind, a2aCardUrl: row.kind === "a2a" ? row.a2aCardUrl : null, a2aAuth: row.a2aAuth, a2aPublished: row.a2aPublished, readOnly: row.readOnly,
   maxTaskRuntimeSeconds: row.maxTaskRuntimeSeconds,
+  ...(row.kind === "a2a" && row.a2aSkills !== undefined ? { a2aSkills: [...row.a2aSkills] } : {}),
+  ...(row.kind === "a2a" && row.a2aCertPin !== undefined && row.a2aCertPin !== "" ? { a2aCertPin: row.a2aCertPin } : {}),
+  ...(row.kind === "a2a" && row.a2aAllowPrivate === true ? { a2aAllowPrivate: true } : {}),
 });
 
 /**

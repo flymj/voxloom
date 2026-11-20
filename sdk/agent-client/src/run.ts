@@ -96,6 +96,16 @@ export function supportsSchedules(meta: Meta): boolean {
   return meta?.capabilities?.schedules === true;
 }
 
+/** True when the server supports A2A card preview & import (`capabilities.a2aImport`). */
+export function supportsA2aImport(meta: Meta): boolean {
+  return meta?.capabilities?.a2aImport === true;
+}
+
+/** True when the server lists and revokes A2A invites (`capabilities.a2aInvites`). */
+export function supportsA2aInvites(meta: Meta): boolean {
+  return meta?.capabilities?.a2aInvites === true;
+}
+
 export interface Conversation {
   id: string;
   /** Sends the next turn. The server runs one turn at a time: a send while the previous run is unfinished throws `conversation_busy`. */

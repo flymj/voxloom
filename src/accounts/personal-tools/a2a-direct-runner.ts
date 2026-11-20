@@ -1,0 +1,547 @@
+/**
+ * Drives direct human chat runs targeting `kind: "a2a"` Agents via `resolveGuardedA2aClient`,
+ * persisting remote context continuity across turns in `A2aDirectStore` and projecting remote
+ * A2A stream/task events into standard `RunEventLog` events via `ParentEventSink`.
+ */
+import { randomUUID } from "node:crypto";
+import { Role, TaskState } from "@a2a-js/sdk";
+import type { Artifact, Message, Part, StreamResponse, Task } from "@a2a-js/sdk";
+import type { Client } from "@a2a-js/sdk/client";
+import { A2A_CARD_TIMEOUT_MS, POLL_MAX_CONSECUTIVE_FAILURES, resolveGuardedA2aClient, type A2aAttachment } from "./a2a-client.ts";
+import { A2aDirectStore, type A2aDirectRunRecord, type A2aDirectState } from "./a2a-direct-store.ts";
+import { A2aTlsError } from "./a2a-tls.ts";
+import { RunEventLog } from "./run-events/log-store.ts";
+import { STAGE_CODES, type StageCode } from "./run-events/model.ts";
+import { ParentEventSink } from "./run-events/parent-sink.ts";
+
+export interface A2aDirectTarget {
+  cardUrl: string;
+  auth: "none" | "bearer";
+  certPin?: string;
+  allowPrivate?: boolean;
+}
+
+export interface A2aDirectStartInput {
+  requestId: string;
+  userId: string;
+  agent: { ownerAccountId: string; agentId: string };
+  conversation?: string;
+  target: A2aDirectTarget;
+  message: string;
+  attachments?: A2aAttachment[];
+}
+
+export interface A2aDirectRunnerOptions {
+  store: A2aDirectStore;
+  log: RunEventLog;
+  token: (ownerAccountId: string, agentId: string) => string | null;
+  targetPolicy?: (ownerAccountId: string, agentId: string) => { certPin?: string; allowPrivate?: boolean } | null;
+  fetch?: typeof fetch;
+  netResolve?: (hostname: string) => Promise<string[]>;
+  pollMs?: number;
+  now?: () => number;
+}
+
+interface DirectEntry {
+  requestId: string;
+  userId: string;
+  ownerAccountId: string;
+  agentId: string;
+  conversationId: string | null;
+  target: A2aDirectTarget;
+  client: Client;
+  sink: ParentEventSink;
+  taskId: string | null;
+  contextId: string | null;
+  artifacts: Map<string, { name: string; text: string }>;
+  outputId: string;
+  startedBody: boolean;
+  emittedLength: number;
+  lastProgress: string;
+  lastStage: StageCode | null;
+  runRound: number;
+  nextSeq: number;
+  abort: AbortController;
+  cancelRequested: boolean;
+  done: boolean;
+  waiting: boolean;
+  staleGuard: boolean;
+  streaming: boolean;
+  work: Promise<void> | null;
+}
+
+const textOf = (parts: readonly Part[] | undefined): string =>
+  (parts ?? []).map(part => part.content?.$case === "text" ? String(part.content.value ?? "") : "").filter(Boolean).join("\n");
+
+const dataOf = (parts: readonly Part[] | undefined): Record<string, unknown> => {
+  const out: Record<string, unknown> = {};
+  for (const part of parts ?? []) {
+    if (part.content?.$case === "data" && typeof part.content.value === "object" && part.content.value !== null && !Array.isArray(part.content.value)) {
+      Object.assign(out, part.content.value);
+    }
+  }
+  return out;
+};
+
+const isTerminalState = (state: A2aDirectState): boolean => state === "completed" || state === "failed" || state === "cancelled";
+const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+
+function buildUserMessage(text: string, taskId: string, contextId: string, attachments: readonly A2aAttachment[] = []): Message {
+  const extra: Part[] = attachments.map(item => item.kind === "text"
+    ? { content: { $case: "text", value: item.text }, metadata: undefined, filename: item.name, mediaType: "text/plain" }
+    : item.kind === "json" ? { content: { $case: "data", value: item.data }, metadata: undefined, filename: item.name, mediaType: "application/json" }
+    : item.kind === "url" ? { content: { $case: "url", value: item.url }, metadata: undefined, filename: item.name, mediaType: item.mediaType }
+    : { content: { $case: "raw", value: Buffer.from(item.bytes) }, metadata: undefined, filename: item.name, mediaType: item.mediaType });
+  return {
+    messageId: randomUUID(),
+    contextId,
+    taskId,
+    role: Role.ROLE_USER,
+    parts: [{ content: { $case: "text", value: text }, metadata: undefined, filename: "", mediaType: "" }, ...extra],
+    metadata: undefined,
+    extensions: [],
+    referenceTaskIds: [],
+  };
+}
+
+export class A2aDirectRunner {
+  readonly #store: A2aDirectStore;
+  readonly #log: RunEventLog;
+  readonly #token: A2aDirectRunnerOptions["token"];
+  readonly #targetPolicy: A2aDirectRunnerOptions["targetPolicy"];
+  readonly #fetch: typeof fetch | undefined;
+  readonly #netResolve: A2aDirectRunnerOptions["netResolve"];
+  readonly #pollMs: number;
+  readonly #now: () => number;
+  readonly #entries = new Map<string, DirectEntry>();
+  readonly #life = new AbortController();
+
+  constructor(options: A2aDirectRunnerOptions) {
+    this.#store = options.store;
+    this.#log = options.log;
+    this.#token = options.token;
+    this.#targetPolicy = options.targetPolicy;
+    this.#fetch = options.fetch;
+    this.#netResolve = options.netResolve;
+    this.#pollMs = options.pollMs ?? 500;
+    this.#now = options.now ?? Date.now;
+  }
+
+  close(): void {
+    this.#life.abort();
+    for (const entry of this.#entries.values()) entry.abort.abort();
+    this.#entries.clear();
+  }
+
+  start(input: A2aDirectStartInput): void {
+    const existingContext = input.conversation === undefined
+      ? null
+      : this.#store.getConversationContext(input.userId, input.agent.ownerAccountId, input.agent.agentId, input.conversation);
+    const work = this.#runFresh({ ...input, existingContext }).catch(() => undefined);
+    const entry = this.#entries.get(input.requestId);
+    if (entry !== undefined) entry.work = work;
+  }
+
+  async #runFresh(input: A2aDirectStartInput & { existingContext: string | null }): Promise<void> {
+    const sink = new ParentEventSink({
+      log: this.#log,
+      taskId: input.requestId,
+      userId: input.userId,
+      isTerminal: () => isTerminalState(this.#store.get(input.requestId)?.state ?? "queued"),
+    });
+    await sink.writeParentEvent({ kind: "status", code: "received" }, { taskId: input.requestId, runRound: 0, sourceSeq: 1 });
+
+    if (input.target.auth === "bearer" && !this.#token(input.agent.ownerAccountId, input.agent.agentId)) {
+      await this.#failRun(input.requestId, sink, "remote_auth_missing");
+      return;
+    }
+
+    let resolved: Awaited<ReturnType<typeof resolveGuardedA2aClient>>;
+    try {
+      resolved = await resolveGuardedA2aClient({
+        cardUrl: input.target.cardUrl,
+        auth: input.target.auth,
+        token: () => this.#token(input.agent.ownerAccountId, input.agent.agentId),
+        ...(input.target.certPin ? { certPin: input.target.certPin } : {}),
+        allowPrivate: input.target.allowPrivate === true,
+        ...(this.#netResolve === undefined ? {} : { netResolve: this.#netResolve }),
+        ...(this.#fetch === undefined ? {} : { fetch: this.#fetch }),
+        now: this.#now,
+      });
+    } catch (error) {
+      const code = error instanceof A2aTlsError ? error.code : "remote_unreachable";
+      await this.#failRun(input.requestId, sink, code);
+      return;
+    }
+
+    if (this.#life.signal.aborted || this.#store.get(input.requestId)?.state === "cancelled") return;
+
+    const entry: DirectEntry = {
+      requestId: input.requestId,
+      userId: input.userId,
+      ownerAccountId: input.agent.ownerAccountId,
+      agentId: input.agent.agentId,
+      conversationId: input.conversation ?? null,
+      target: input.target,
+      client: resolved.client,
+      sink,
+      taskId: null,
+      contextId: input.existingContext,
+      artifacts: new Map(),
+      outputId: `a2a-${randomUUID().slice(0, 8)}`,
+      startedBody: false,
+      emittedLength: 0,
+      lastProgress: "",
+      lastStage: null,
+      runRound: 0,
+      nextSeq: 2,
+      abort: new AbortController(),
+      cancelRequested: false,
+      done: false,
+      waiting: false,
+      staleGuard: false,
+      streaming: false,
+      work: null,
+    };
+    this.#entries.set(input.requestId, entry);
+    this.#store.setState(input.requestId, "running", { now: this.#now() });
+    await this.#emit(entry, { kind: "status", code: "running" });
+    await this.#emit(entry, { kind: "stage", code: "run_started" });
+
+    const message = buildUserMessage(input.message, "", input.existingContext ?? "", input.attachments);
+    await this.#sendTurn(entry, message);
+  }
+
+  async reply(requestId: string, userId: string, message: string): Promise<void> {
+    let entry = this.#entries.get(requestId);
+    if (entry === undefined) {
+      const record = this.#store.get(requestId);
+      if (record === null || record.userId !== userId || record.remoteTaskId === null) throw new Error("a2a_no_task");
+      entry = await this.#rebuild(record);
+    }
+    if (entry.done || entry.taskId === null) throw new Error("a2a_no_task");
+    entry.waiting = false;
+    entry.staleGuard = true;
+    entry.runRound += 1;
+    entry.nextSeq = 1;
+    entry.outputId = `a2a-${randomUUID().slice(0, 8)}`;
+    entry.startedBody = false;
+    entry.emittedLength = 0;
+    entry.artifacts.clear();
+    entry.abort = new AbortController();
+    this.#store.setState(requestId, "running", { question: null, now: this.#now() });
+    await this.#emit(entry, { kind: "status", code: "running" });
+    const followUp = buildUserMessage(message, entry.taskId, entry.contextId ?? entry.taskId);
+    entry.work = this.#sendTurn(entry, followUp).catch(() => undefined);
+  }
+
+  async cancel(requestId: string, userId: string): Promise<void> {
+    let entry = this.#entries.get(requestId);
+    const record = this.#store.get(requestId);
+    if (record === null || record.userId !== userId || isTerminalState(record.state)) return;
+
+    if (entry !== undefined) {
+      entry.cancelRequested = true;
+      entry.abort.abort();
+    }
+    if (record.remoteTaskId !== null) {
+      try {
+        const client = entry?.client ?? (await this.#rebuild(record)).client;
+        await client.cancelTask({ tenant: "", id: record.remoteTaskId, metadata: undefined }, { signal: AbortSignal.timeout(A2A_CARD_TIMEOUT_MS) });
+      } catch { /* best effort remote cancel */ }
+    }
+    const sink = entry?.sink ?? new ParentEventSink({
+      log: this.#log, taskId: requestId, userId, isTerminal: () => isTerminalState(this.#store.get(requestId)?.state ?? "cancelled"),
+    });
+    if (!isTerminalState(this.#store.get(requestId)?.state ?? "cancelled")) {
+      await sink.writeFinal("cancelled", { taskStatus: "cancelled", text: null, reasonCode: "owner_cancelled" });
+      this.#store.setState(requestId, "cancelled", { reason: "owner_cancelled", now: this.#now() });
+    }
+    if (entry !== undefined) {
+      entry.done = true;
+      this.#entries.delete(requestId);
+    }
+  }
+
+  async reconcile(): Promise<void> {
+    for (const row of this.#store.listOpen()) {
+      if (this.#life.signal.aborted || this.#entries.has(row.requestId)) continue;
+      if (row.remoteTaskId === null) {
+        const sink = new ParentEventSink({ log: this.#log, taskId: row.requestId, userId: row.userId, isTerminal: () => false });
+        await this.#failRun(row.requestId, sink, "interrupted_by_restart");
+        continue;
+      }
+      try {
+        const entry = await this.#rebuild(row);
+        const task = await entry.client.getTask({ tenant: "", id: entry.taskId!, historyLength: 0 }, { signal: AbortSignal.timeout(A2A_CARD_TIMEOUT_MS) });
+        await this.#applyTask(entry, task);
+        if (!entry.done && !entry.waiting) {
+          entry.work = this.#poll(entry).catch(() => undefined);
+        }
+      } catch { /* keep durable row readable until next pass or user action */ }
+    }
+  }
+
+  async #rebuild(record: A2aDirectRunRecord): Promise<DirectEntry> {
+    const existing = this.#entries.get(record.requestId);
+    if (existing !== undefined && !existing.done) return existing;
+    const policy = this.#targetPolicy?.(record.ownerAccountId, record.agentId);
+    const certPin = record.certPin || policy?.certPin || "";
+    const allowPrivate = record.allowPrivate || policy?.allowPrivate === true;
+    const target: A2aDirectTarget = {
+      cardUrl: record.cardUrl, auth: record.auth,
+      ...(certPin === "" ? {} : { certPin }),
+      ...(allowPrivate ? { allowPrivate: true } : {}),
+    };
+    const { client } = await resolveGuardedA2aClient({
+      cardUrl: target.cardUrl,
+      auth: target.auth,
+      token: () => this.#token(record.ownerAccountId, record.agentId),
+      ...(certPin === "" ? {} : { certPin }),
+      allowPrivate,
+      ...(this.#netResolve === undefined ? {} : { netResolve: this.#netResolve }),
+      ...(this.#fetch === undefined ? {} : { fetch: this.#fetch }),
+      now: this.#now,
+    });
+    const sink = new ParentEventSink({
+      log: this.#log, taskId: record.requestId, userId: record.userId,
+      isTerminal: () => isTerminalState(this.#store.get(record.requestId)?.state ?? "queued"),
+    });
+    const entry: DirectEntry = {
+      requestId: record.requestId,
+      userId: record.userId,
+      ownerAccountId: record.ownerAccountId,
+      agentId: record.agentId,
+      conversationId: record.conversationId,
+      target,
+      client,
+      sink,
+      taskId: record.remoteTaskId,
+      contextId: record.remoteContextId,
+      artifacts: new Map(),
+      outputId: `a2a-${randomUUID().slice(0, 8)}`,
+      startedBody: false,
+      emittedLength: 0,
+      lastProgress: "",
+      lastStage: null,
+      runRound: 1,
+      nextSeq: 1,
+      abort: new AbortController(),
+      cancelRequested: false,
+      done: false,
+      waiting: record.state === "waiting_for_input",
+      staleGuard: false,
+      streaming: false,
+      work: null,
+    };
+    this.#entries.set(record.requestId, entry);
+    return entry;
+  }
+
+  async #sendTurn(entry: DirectEntry, message: Message): Promise<void> {
+    const signal = AbortSignal.any([entry.abort.signal, this.#life.signal]);
+    try {
+      const card = await entry.client.getAgentCard({ signal }).catch(() => null);
+      entry.streaming = card?.capabilities?.streaming === true;
+      const request = { tenant: "", message, configuration: undefined, metadata: undefined };
+      if (entry.streaming) {
+        const iterator = entry.client.sendMessageStream(request, { signal })[Symbol.asyncIterator]();
+        for (;;) {
+          const next = await iterator.next();
+          if (next.done === true || entry.done || signal.aborted) break;
+          await this.#applyEvent(entry, next.value);
+          if (entry.done || entry.waiting) return;
+        }
+        if (!entry.done && !entry.waiting && !signal.aborted && entry.taskId !== null) {
+          await this.#poll(entry);
+        }
+      } else {
+        const result = await entry.client.sendMessage({ ...request, configuration: { acceptedOutputModes: [], taskPushNotificationConfig: undefined, returnImmediately: true } }, { signal });
+        if ("status" in result) await this.#applyTask(entry, result);
+        else await this.#applyMessage(entry, result);
+        if (!entry.done && !entry.waiting && !signal.aborted && entry.taskId !== null) {
+          await this.#poll(entry);
+        }
+      }
+    } catch (error) {
+      if (entry.done || entry.cancelRequested || this.#life.signal.aborted) return;
+      if (entry.taskId !== null && !entry.abort.signal.aborted) {
+        await this.#poll(entry);
+        return;
+      }
+      const code = error instanceof A2aTlsError ? error.code : "remote_unreachable";
+      await this.#finish(entry, "failed", null, code);
+    }
+  }
+
+  async #poll(entry: DirectEntry): Promise<void> {
+    let failures = 0;
+    while (!entry.done && !entry.waiting && !entry.abort.signal.aborted && !this.#life.signal.aborted && entry.taskId !== null) {
+      await sleep(this.#pollMs);
+      if (entry.done || entry.waiting || entry.abort.signal.aborted || this.#life.signal.aborted) return;
+      try {
+        const task = await entry.client.getTask({ tenant: "", id: entry.taskId, historyLength: 0 }, { signal: AbortSignal.any([entry.abort.signal, AbortSignal.timeout(A2A_CARD_TIMEOUT_MS)]) });
+        failures = 0;
+        entry.staleGuard = false;
+        await this.#applyTask(entry, task);
+      } catch {
+        if (++failures >= POLL_MAX_CONSECUTIVE_FAILURES) {
+          await this.#finish(entry, "failed", null, "remote_unreachable");
+          return;
+        }
+      }
+    }
+  }
+
+  async #applyEvent(entry: DirectEntry, event: StreamResponse): Promise<void> {
+    const payload = event.payload;
+    if (payload === undefined) return;
+    switch (payload.$case) {
+      case "task": await this.#applyTask(entry, payload.value); return;
+      case "message": await this.#applyMessage(entry, payload.value); return;
+      case "statusUpdate": {
+        entry.staleGuard = false;
+        this.#bindRemote(entry, payload.value.taskId, payload.value.contextId);
+        if (payload.value.status !== undefined) await this.#applyState(entry, payload.value.status.state, payload.value.status.message);
+        return;
+      }
+      case "artifactUpdate": {
+        this.#bindRemote(entry, payload.value.taskId, payload.value.contextId);
+        const artifact = payload.value.artifact;
+        if (artifact !== undefined) await this.#applyArtifact(entry, artifact, payload.value.append);
+      }
+    }
+  }
+
+  async #applyTask(entry: DirectEntry, task: Task): Promise<void> {
+    this.#bindRemote(entry, task.id, task.contextId);
+    for (const artifact of task.artifacts) {
+      await this.#applyArtifact(entry, artifact, false);
+    }
+    const status = task.status;
+    if (status === undefined) return;
+    const interrupted = status.state === TaskState.TASK_STATE_INPUT_REQUIRED || status.state === TaskState.TASK_STATE_AUTH_REQUIRED;
+    if (entry.staleGuard && interrupted) return;
+    await this.#applyState(entry, status.state, status.message);
+  }
+
+  async #applyMessage(entry: DirectEntry, message: Message): Promise<void> {
+    if (message.contextId) this.#bindContext(entry, message.contextId);
+    await this.#finish(entry, "completed", textOf(message.parts), null);
+  }
+
+  async #applyArtifact(entry: DirectEntry, artifact: Artifact, append: boolean): Promise<void> {
+    const chunk = textOf(artifact.parts);
+    const prev = entry.artifacts.get(artifact.artifactId);
+    const nextText = append && prev !== undefined ? `${prev.text}${chunk}` : chunk;
+    entry.artifacts.set(artifact.artifactId, { name: artifact.name, text: nextText });
+    const joined = this.#joinedArtifacts(entry);
+    if (joined.length > entry.emittedLength) {
+      if (!entry.startedBody) {
+        entry.startedBody = true;
+        await this.#emit(entry, { kind: "body.start", outputId: entry.outputId });
+      }
+      const delta = joined.slice(entry.emittedLength);
+      if (delta !== "") {
+        entry.emittedLength = joined.length;
+        await this.#emit(entry, { kind: "body.delta", outputId: entry.outputId, delta });
+      }
+    }
+  }
+
+  #joinedArtifacts(entry: DirectEntry): string {
+    const resultArtifact = [...entry.artifacts.values()].find(a => a.name === "result" && a.text !== "");
+    if (resultArtifact !== undefined) return resultArtifact.text;
+    return [...entry.artifacts.values()].map(a => a.text).filter(Boolean).join("\n");
+  }
+
+  #bindRemote(entry: DirectEntry, taskId: string, contextId: string): void {
+    const effectiveContext = contextId || entry.contextId || taskId;
+    if (entry.taskId === null && taskId !== "") {
+      entry.taskId = taskId;
+      entry.contextId = effectiveContext;
+      this.#store.bindRemote(entry.requestId, { taskId, contextId: effectiveContext }, this.#now());
+    }
+    this.#bindContext(entry, effectiveContext);
+  }
+
+  #bindContext(entry: DirectEntry, contextId: string): void {
+    if (contextId === "") return;
+    entry.contextId = contextId;
+    if (entry.conversationId !== null) {
+      this.#store.setConversationContext(entry.userId, entry.ownerAccountId, entry.agentId, entry.conversationId, contextId, this.#now());
+    }
+  }
+
+  async #applyState(entry: DirectEntry, state: TaskState, message: Message | undefined): Promise<void> {
+    const said = textOf(message?.parts);
+    const data = dataOf(message?.parts);
+    switch (state) {
+      case TaskState.TASK_STATE_SUBMITTED:
+      case TaskState.TASK_STATE_WORKING: {
+        const stage = typeof data.stage === "string" && (STAGE_CODES as readonly string[]).includes(data.stage)
+          ? data.stage as StageCode : null;
+        if (stage !== null && stage !== entry.lastStage) {
+          entry.lastStage = stage;
+          await this.#emit(entry, { kind: "stage", code: stage });
+        } else if (stage === null && said.trim() !== "" && said !== entry.lastProgress) {
+          entry.lastProgress = said;
+          await this.#emit(entry, { kind: "body.commit", outputId: `progress-${entry.runRound}-${entry.nextSeq}`, text: said, purpose: "progress" });
+        }
+        return;
+      }
+      case TaskState.TASK_STATE_INPUT_REQUIRED: {
+        const question = (said.trim() || "对方需要补充信息。").slice(0, 6_000);
+        entry.waiting = true;
+        this.#store.setState(entry.requestId, "waiting_for_input", { question, now: this.#now() });
+        await this.#emit(entry, { kind: "question", text: question });
+        await this.#emit(entry, { kind: "status", code: "waiting_input" });
+        return;
+      }
+      case TaskState.TASK_STATE_AUTH_REQUIRED:
+        await this.#finish(entry, "failed", null, "remote_auth_required");
+        return;
+      case TaskState.TASK_STATE_COMPLETED: {
+        const joined = this.#joinedArtifacts(entry);
+        const answer = joined !== "" ? joined : said;
+        await this.#finish(entry, "completed", answer, null);
+        return;
+      }
+      case TaskState.TASK_STATE_FAILED:
+        await this.#finish(entry, "failed", null, typeof data.reason === "string" ? data.reason : "remote_failed");
+        return;
+      case TaskState.TASK_STATE_REJECTED:
+        await this.#finish(entry, "failed", null, "remote_rejected");
+        return;
+      case TaskState.TASK_STATE_CANCELED:
+        await this.#finish(entry, "cancelled", null, entry.cancelRequested ? "owner_cancelled" : "remote_cancelled");
+        return;
+      default:
+        return;
+    }
+  }
+
+  async #emit(entry: DirectEntry, event: Parameters<ParentEventSink["writeParentEvent"]>[0]): Promise<void> {
+    const sourceSeq = entry.nextSeq++;
+    await entry.sink.writeParentEvent(event, { taskId: entry.requestId, runRound: entry.runRound, sourceSeq });
+  }
+
+  async #failRun(requestId: string, sink: ParentEventSink, reasonCode: string): Promise<void> {
+    this.#store.setState(requestId, "failed", { reason: reasonCode, now: this.#now() });
+    await sink.writeFinal("failed", { taskStatus: "failed", text: null, reasonCode });
+  }
+
+  async #finish(entry: DirectEntry, state: "completed" | "failed" | "cancelled", text: string | null, reasonCode: string | null): Promise<void> {
+    if (entry.done) return;
+    entry.done = true;
+    const code = state === "completed" ? "completed" : state === "cancelled" ? "cancelled" : reasonCode === "remote_rejected" ? "not_started" : "failed";
+    this.#store.setState(entry.requestId, state, { ...(reasonCode === null ? {} : { reason: reasonCode }), now: this.#now() });
+    await entry.sink.writeFinal(code, {
+      taskStatus: state,
+      text: state === "completed" ? (text ?? "") : null,
+      outputId: entry.outputId,
+      ...(reasonCode === null ? {} : { reasonCode: /^[a-z][a-z0-9_]{0,63}$/.test(reasonCode) ? reasonCode : "remote_failed" }),
+    });
+    this.#entries.delete(entry.requestId);
+  }
+}

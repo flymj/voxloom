@@ -7,6 +7,7 @@
  * behaviour they have. Every label is read from host state or fixed text; the arguments only select which object is meant.
  */
 import { readSettings } from "../config/settings.ts";
+import { checkImportA2aArgs, importA2aProposal } from "./a2a-tools.ts";
 import { parseAgentRef, toolError, type ControlPrincipal, type ToolOutcome } from "./catalog.ts";
 import type { ControlContext, ControlProposal } from "./execute.ts";
 
@@ -17,6 +18,7 @@ const clip = (value: string, max = 80): string => { const chars = Array.from(val
 /** Tools this gate decides for. Others are confirm tier inside their own executor (`ownerConfirmed`) or in the tenant (`attach_agent_skills`). */
 export const GATED_TOOLS: ReadonlySet<string> = new Set([
   "delete_agent", "unpublish_agent", "publish_agent", "withdraw_agent_export", "withdraw_knowledge_share", "remove_mcp_server",
+  "import_a2a_agent", "revoke_a2a_invite",
   "set_conversation_state", "control_loop", "connect_account",
   "forget_memory", "dismiss_skill_candidate", "revert_skill_revision", "dream_now",
   "update_group", "reject_agent_export",
@@ -106,6 +108,19 @@ function proposalFor(name: string, args: Record<string, unknown>, context: Contr
       let label = id;
       try { const found = context.agentExports?.list(context.principal.userId).find(item => item.exportId === id); if (found !== undefined) label = found.displayName; } catch { /* the id is shown */ }
       return make(`撤回对 operator 的 Agent 导出 ${clip(label)}`, [{ key: "export", label: `导出 ${clip(label)}`, before: "已提交", after: "撤回" }]);
+    }
+    case "import_a2a_agent": {
+      const checked = checkImportA2aArgs(args);
+      if (!checked.ok) return checked.error;
+      return importA2aProposal(checked.value, false);
+    }
+    case "revoke_a2a_invite": {
+      const tokenId = text(args.tokenId);
+      if (tokenId === null) return null;
+      const found = context.a2aAdmin?.listInvites(context.principal.userId).find(item => item.tokenId === tokenId);
+      if (context.a2aAdmin !== undefined && found === undefined) return null;
+      const label = found?.agentName ?? found?.agentRef ?? tokenId;
+      return make(`吊销 A2A 邀请 ${clip(label)}`, [{ key: "invite", label: `A2A 邀请 ${clip(label)}`, before: "有效", after: "吊销（立即失效，无法恢复）" }]);
     }
     case "withdraw_knowledge_share": {
       const id = text(args.shareId) ?? "";

@@ -52,7 +52,7 @@ export function buildAgentApiContract() {
     schedules: { query: [...AGENT_API_SCHEDULES.query], rowKeys: [...AGENT_API_SCHEDULES.rowKeys], destinationKinds: [...AGENT_API_SCHEDULES.destinationKinds] },
     librarySkills: { rowKeys: [...AGENT_API_LIBRARY_SKILLS.rowKeys], levels: [...AGENT_API_LIBRARY_SKILLS.levels] },
     agentRowKeys: agentRowKeys(),
-    agentRowOptionalKeys: ["entry", "mcpServers", "modelId", "modelSource", "ownerLabel", "skills", "thinkingEffort", "workspaceCount"],
+    agentRowOptionalKeys: ["a2aSummary", "entry", "mcpServers", "modelId", "modelSource", "ownerLabel", "skills", "thinkingEffort", "workspaceCount"],
     context: { kinds: [...AGENT_API_CONTEXT_KINDS].sort(), ...AGENT_API_LIMITS.context, renderedInputMaxBytes: AGENT_API_LIMITS.renderedInputMaxBytes },
     files: { maxFiles: SUBMIT_FILES_MAX, maxFileBytes: SUBMIT_FILE_MAX_BYTES, maxTotalBytes: SUBMIT_FILES_MAX_TOTAL },
     conversations: {

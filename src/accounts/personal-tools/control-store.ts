@@ -2467,6 +2467,18 @@ export class PersonalControlStore {
   readRequest(userId: string, requestId: string): PersonalAdmittedRequest {
     return this.#decision(userId, undefined, () => this.#requestView(this.#request(userId, requestId)));
   }
+  /** CAS revision bump for non-runtime direct tasks (e.g. A2A human replies). */
+  advanceRequestRevision(userId: string, requestId: string, expectedRevision: number): number {
+    return this.#decision(userId, undefined, () => {
+      const row = this.#request(userId, requestId);
+      this.#live(row);
+      if (row.revision !== expectedRevision) fail("CONFLICT");
+      const revision = next(row.revision);
+      this.#changed(this.#db.query("UPDATE personal_requests SET revision=? WHERE request_id=? AND revision=?")
+        .run(revision, requestId, expectedRevision).changes);
+      return revision;
+    });
+  }
   /** Newest first. `teamId` keeps only root tasks of that team (agent-sourced children of a team run are not listed on their own). */
   listRequests(userId: string, limit: number, filter?: { teamId?: string }): PersonalAdmittedRequest[] {
     return this.#decision(userId, undefined, () => {

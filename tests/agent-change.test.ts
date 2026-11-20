@@ -14,7 +14,7 @@ const base: AgentLike = {
   mcpServers: [],
   readOnly: false,
   continuousTask: { enabled: false },
-  kind: "local", qcaAgentId: "", qcaEnvironmentId: "", a2aCardUrl: "", a2aAuth: "none", a2aSkills: [], enabled: true,
+  kind: "local", qcaAgentId: "", qcaEnvironmentId: "", a2aCardUrl: "", a2aCertPin: "", a2aAllowPrivate: false, a2aAuth: "none", a2aSkills: [], enabled: true,
 };
 const tiers = (after: Partial<AgentLike>, before: AgentLike = base) =>
   Object.fromEntries(classifyAgentChange(before, { ...before, ...after }).items.map(item => [item.key, item.tier]));

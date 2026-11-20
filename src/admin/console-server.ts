@@ -15,7 +15,10 @@ import { PersonalTraceStore } from "../trace/trace-store.ts";
 import { FEATURE_DISABLED_MESSAGE, enabledFeatures, featureEnabled, type Feature } from "../config/features.ts";
 import { createMcpAuditSink } from "../mcp/audit-sink.ts";
 import { readPlatformModelReferences, readPlatformModelSyncStatus, syncPlatformModels } from "../config/platform-model-sync.ts";
-import { timingSafeEqual } from "node:crypto";
+import { certSha256Hex } from "../accounts/personal-tools/a2a-tls.ts";
+import { A2aPreviewError, previewA2aTarget } from "../accounts/personal-tools/a2a-client.ts";
+import type { A2aAdminPort } from "../control/a2a-tools.ts";
+import { timingSafeEqual, X509Certificate } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -64,7 +67,8 @@ import {
   inspectQcaReadiness,
   type QcaReadinessReport,
 } from "../qca/readiness.ts";
-import { Registry } from "../storage/registry.ts";
+import { AccountError } from "../accounts/store.ts";
+import { Registry, RevisionConflictError } from "../storage/registry.ts";
 import { RoutineServiceError } from "../automation/routine-service.ts";
 import { AgentSkillCatalogAdminError, parseAgentSkillCatalogQuery, type AgentSkillApplyInput } from "../skills/skill-catalog-admin.ts";
 import { handleAccountAdminRequest } from "../accounts/admin-api.ts";
@@ -1161,7 +1165,10 @@ export async function startAdminConsole(options: {
       const peerCardOfViewFor = (viewerId: string, view: PersonalAgentView): AgentPeerCard => peerCardOfView(peerCardHost, viewerId, view);
       const callableOfView = (viewerId: string, view: PersonalAgentView): CallableAgent => ({ ownerAccountId: view.ownerAccountId, agentId: view.agentId, revision: view.revision,
         name: view.name.slice(0, 400), summary: (publicCapabilitySummary(view.serviceProfile) || CAPABILITY_MISSING_TEXT).slice(0, 400),
-        kind: view.kind, a2aCardUrl: view.a2aCardUrl, a2aAuth: view.a2aAuth, maxTaskRuntimeSeconds: view.maxTaskRuntimeSeconds,
+        kind: view.kind, a2aCardUrl: view.a2aCardUrl, a2aAuth: view.a2aAuth,
+        ...(view.a2aCertPin ? { a2aCertPin: view.a2aCertPin } : {}),
+        ...(view.a2aAllowPrivate ? { a2aAllowPrivate: true } : {}),
+        maxTaskRuntimeSeconds: view.maxTaskRuntimeSeconds,
         card: () => peerCardOfViewFor(viewerId, view) });
       const teamAdmission: TeamAdmissionDeps = {
         teamsOfFresh: owner => teamResolver.teamsOfFresh(owner),
@@ -1354,6 +1361,10 @@ export async function startAdminConsole(options: {
               if (existsSync(tenantFile)) { try { return CredentialStore.open(tenantFile).getA2aToken(ref); } catch { return null; } }
             }
             return credentials.getA2aToken(ref);
+          }, targetPolicy: (owner, agentId) => {
+            const row = agentCatalog?.get({ ownerAccountId: owner, agentId });
+            if (row === null || row === undefined || row.kind !== "a2a") return null;
+            return { ...(row.a2aCertPin ? { certPin: row.a2aCertPin } : {}), ...(row.a2aAllowPrivate ? { allowPrivate: true } : {}) };
           } } },
         // Shared-UID multi-user operation requires an explicit trusted deployment opt-in.
         nativeCliMultiUser: process.env.VOXLOOM_NATIVE_CLI_MULTI_USER === "1",
@@ -1787,9 +1798,120 @@ export async function startAdminConsole(options: {
         return null;
       };
       const tenantClient = createTenantToolClient({ workers: accountContext.workers, paths: options.paths, runtimeConfig, platformRefusal: platformDeleteRefusal });
+      const a2aAdmin: A2aAdminPort = {
+        preview: (input) => previewA2aTarget(input),
+        importAgent: async (principal, input) => {
+          const previewed = await previewA2aTarget({
+            cardUrl: input.cardUrl,
+            ...(input.bearerToken === undefined ? {} : { token: input.bearerToken }),
+            ...(input.certPin === undefined ? {} : { certPin: input.certPin }),
+            allowPrivate: input.allowPrivate === true,
+          });
+          if (input.auth === "bearer" && !previewed.keyVerified) {
+            throw new A2aPreviewError("invalid_request", "The peer rejected the provided A2A access key.");
+          }
+          const skills = input.skills ?? previewed.skills.map(s => s.id || s.name).filter(Boolean).slice(0, 64);
+          const description = input.description ?? previewed.description;
+          const created = await tenantClient.invokeInternal(principal, "import_a2a_agent_record", {
+            displayName: input.name,
+            a2aCardUrl: previewed.cardUrl,
+            a2aAuth: input.auth,
+            a2aSkills: skills,
+            a2aCertPin: input.certPin ?? "",
+            a2aAllowPrivate: input.allowPrivate === true,
+            description,
+            startDisabled: input.auth === "bearer",
+          });
+          if (created.isError) {
+            const msg = typeof (created.payload as { message?: unknown })?.message === "string"
+              ? (created.payload as { message: string }).message : "Failed to persist imported A2A Agent.";
+            throw new Error(msg);
+          }
+          const createdPayload = created.payload as { agentId: string; revision: number };
+          let finalRevision = createdPayload.revision;
+          if (input.auth === "bearer" && input.bearerToken !== undefined) {
+            const tenant = prepareAccountTenant(options.paths, principal.userId).paths;
+            CredentialStore.open(tenant.credentialsFile).putA2aToken(`${principal.userId}/${createdPayload.agentId}`, input.bearerToken);
+            const enabled = await tenantClient.invokeInternal(principal, "enable_a2a_agent_record", {
+              agentId: createdPayload.agentId,
+              expectedRevision: finalRevision,
+            });
+            if (enabled.isError) throw new Error("Failed to enable imported A2A Agent.");
+            finalRevision = (enabled.payload as { revision: number }).revision;
+          }
+          return {
+            agentId: createdPayload.agentId,
+            revision: finalRevision,
+            ref: `${principal.userId}/${createdPayload.agentId}`,
+            name: input.name,
+            kind: "a2a" as const,
+            auth: input.auth,
+            host: previewed.host,
+            pinned: previewed.pinned,
+            allowPrivate: input.allowPrivate === true,
+            skills,
+          };
+        },
+        refreshAgent: async (principal, input) => {
+          const file = tenantRegistryFile(options.paths, principal.userId);
+          if (file === null) throw new Error("not_found");
+          const ownedReg = Registry.openReadOnly(file);
+          let agent;
+          try { agent = ownedReg?.getAgent(input.agentId) ?? null; } finally { ownedReg?.close(); }
+          if (agent === null || agent.kind !== "a2a") throw new Error("not_found");
+          if (input.expectedRevision !== undefined && agent.revision !== input.expectedRevision) throw new Error("revision_conflict");
+          let token: string | undefined;
+          if (agent.a2aAuth === "bearer") {
+            const tenant = prepareAccountTenant(options.paths, principal.userId).paths;
+            if (existsSync(tenant.credentialsFile)) {
+              token = CredentialStore.open(tenant.credentialsFile).getA2aToken(`${principal.userId}/${agent.agentId}`) ?? undefined;
+            }
+          }
+          const previewed = await previewA2aTarget({
+            cardUrl: agent.a2aCardUrl,
+            ...(token === undefined ? {} : { token }),
+            ...(agent.a2aCertPin === "" ? {} : { certPin: agent.a2aCertPin }),
+            allowPrivate: agent.a2aAllowPrivate,
+          });
+          const skills = previewed.skills.map(s => s.id || s.name).filter(Boolean).slice(0, 64);
+          const updated = await tenantClient.invokeInternal(principal, "refresh_a2a_agent_record", {
+            agentId: agent.agentId,
+            expectedRevision: input.expectedRevision ?? agent.revision,
+            description: previewed.description,
+            a2aSkills: skills,
+          });
+          if (updated.isError) {
+            const code = (updated.payload as { code?: unknown })?.code;
+            throw new Error(typeof code === "string" ? code : "refresh_failed");
+          }
+          const payload = updated.payload as { agentId: string; revision: number; name: string; a2aSkills: string[]; description: string };
+          return {
+            agentId: payload.agentId,
+            revision: payload.revision,
+            ref: `${principal.userId}/${payload.agentId}`,
+            name: payload.name,
+            skills: payload.a2aSkills,
+            description: payload.description,
+          };
+        },
+        listInvites: (userId, agentRefFilter) => {
+          const rows = registry.accounts().listA2aInvites(userId, ref => accountContext.catalog?.get(ref)?.name ?? null);
+          return agentRefFilter === undefined ? rows : rows.filter(row => row.agentRef === agentRefFilter);
+        },
+        revokeInvite: (userId, tokenId) => {
+          try {
+            registry.accounts().revokeA2aInvite(userId, tokenId);
+            return true;
+          } catch (error) {
+            if (error instanceof AccountError && error.code === "TOKEN_NOT_FOUND") return false;
+            throw error;
+          }
+        },
+      };
       /** One ControlContext per call, shared by the MCP surface and the in-conversation voxloom_admin entry. */
       const baseContextFor = (principal: McpPrincipal): ControlContext => ({
             principal, service,
+            ...(principal.anonymous === true || principal.guest === true ? {} : { a2aAdmin }),
             ...(principal.anonymous === true || principal.guest === true ? {} : (m => m === null ? {} : { personalMemory: m })(service.personalMemoryService())),
             ownerLabel: (id: string) => registry.accounts().getUser(id)?.username ?? null,
             ...(principal.anonymous === true || principal.guest === true ? {} : { accounts: {
@@ -2071,18 +2193,52 @@ export async function startAdminConsole(options: {
           }
           if (agent.revision !== revision) throw new AgentApiError("revision_conflict", "This Agent has changed. Reopen the share dialog.");
           if (!agent.a2aPublished) {
-            if (accountContext.workers === null) throw new AgentApiError("unavailable", "The account worker is unavailable.");
-            const publish = workerAgentCall(accountContext.workers, "POST", "/owner-apply");
-            const result = await publish(principal.userId, agentId, {
-              expectedRevision: revision, patch: { a2aPublished: true }, acknowledged: ["a2aPublished"],
-            });
-            if (result.status === 409) throw new AgentApiError("revision_conflict", "This Agent has changed. Reopen the share dialog.");
-            if (result.status !== 200) throw new AgentApiError("unavailable", "VoxLoom could not publish this Agent.");
+            if (accountContext.workers !== null) {
+              const publish = workerAgentCall(accountContext.workers, "POST", "/owner-apply");
+              const result = await publish(principal.userId, agentId, {
+                expectedRevision: revision, patch: { a2aPublished: true }, acknowledged: ["a2aPublished"],
+              });
+              if (result.status === 409) throw new AgentApiError("revision_conflict", "This Agent has changed. Reopen the share dialog.");
+              if (result.status !== 200) throw new AgentApiError("unavailable", "VoxLoom could not publish this Agent.");
+            } else {
+              const tenant = prepareAccountTenant(options.paths, principal.userId);
+              const tenantReg = Registry.open(tenant.paths.registryDb);
+              try {
+                const tenantAdmin = new AdminService({
+                  registry: tenantReg, workspaces: new WorkspaceManager(tenant.paths.workspacesDir),
+                  credentials: CredentialStore.open(tenant.paths.credentialsFile), paths: tenant.paths,
+                  ownerAccountId: principal.userId, ...(runtimeConfig === undefined ? {} : { runtimeConfig }),
+                });
+                tenantAdmin.updateAgentConfirmed({
+                  agentId, expectedRevision: revision, patch: { a2aPublished: true }, acknowledged: ["a2aPublished"],
+                });
+              } catch (error) {
+                if (error instanceof AdminRevisionConflictError || error instanceof RevisionConflictError) {
+                  throw new AgentApiError("revision_conflict", "This Agent has changed. Reopen the share dialog.");
+                }
+                throw new AgentApiError("unavailable", "VoxLoom could not publish this Agent.");
+              } finally {
+                tenantReg.close();
+              }
+            }
           }
           if (!authorized()) throw new AgentApiError("unauthorized", "Sign in again before creating an A2A Key.");
           const issued = registry.accounts().issueAccessToken(principal.userId, sharing.origin, Date.now(), { scope: "a2a", agents: [ref] });
-          return { address: `${sharing.origin}/a2a/agents/${encodeURIComponent(agentId)}`, key: issued.token, expiresAt: issued.expiresAt };
+          let certPin: string | undefined;
+          try { certPin = certSha256Hex(new X509Certificate(sharing.tls.cert).raw); } catch { /* optional pin */ }
+          return {
+            address: `${sharing.origin}/a2a/agents/${encodeURIComponent(agentId)}`,
+            key: issued.token,
+            expiresAt: issued.expiresAt,
+            tokenId: issued.tokenId,
+            ...(certPin === undefined ? {} : { certPin }),
+          };
         } }),
+        a2aPreview: (input) => a2aAdmin.preview(input),
+        a2aInvites: {
+          list: (principal) => a2aAdmin.listInvites(principal.userId),
+          revoke: (principal, tokenId) => a2aAdmin.revokeInvite(principal.userId, tokenId),
+        },
         bundles: new AgentBundleService({
           paths: options.paths,
           tenantImport: (principal, args) => tenantClient.invokeInternal(principal, "import_agent_bundle", args),

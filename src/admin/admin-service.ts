@@ -245,7 +245,7 @@ export class AdminFeatureDisabledError extends Error {
   }
 }
 
-const A2A_FIELDS = ["a2aCardUrl", "a2aSkills", "a2aAuth", "a2aPublished"] as const;
+const A2A_FIELDS = ["a2aCardUrl", "a2aSkills", "a2aAuth", "a2aPublished", "a2aCertPin", "a2aAllowPrivate"] as const;
 const QCA_FIELDS = ["qcaAgentId", "qcaEnvironmentId"] as const;
 
 /** Rejects setting a gated field to a non-default value that differs from the stored one; clearing is always allowed. */
@@ -259,7 +259,7 @@ export function assertAgentFeatures(input: Partial<AgentCreateInput>, existing: 
     return !isOff && JSON.stringify(value) !== JSON.stringify(was[key]);
   };
   if (!featureEnabled("a2a") && (input.kind === "a2a" && existing?.kind !== "a2a"
-    || A2A_FIELDS.some((key) => changed(key, key === "a2aAuth" ? "none" : key === "a2aPublished" ? false : key === "a2aSkills" ? [] : "")))) {
+    || A2A_FIELDS.some((key) => changed(key, key === "a2aAuth" ? "none" : (key === "a2aPublished" || key === "a2aAllowPrivate") ? false : key === "a2aSkills" ? [] : "")))) {
     throw new AdminFeatureDisabledError("a2a");
   }
   if (!featureEnabled("qca") && (input.kind === "qca" && existing?.kind !== "qca"
@@ -1263,6 +1263,7 @@ export class AdminService {
       if (error instanceof Error && (error.message === "agent_delete_enabled" || error.message === "agent_delete_referenced")) throw new AdminAgentDeleteError(error.message);
       throw error;
     }
+    try { this.#credentials.deleteA2aToken(this.#a2aTokenRef(agentId)); } catch { /* best effort */ }
   }
 
   setAgentEnabled(

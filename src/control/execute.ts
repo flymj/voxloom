@@ -15,6 +15,7 @@ import { featureEnabled } from "../config/features.ts";
 import { executeMemoryTool, MEMORY_TOOLS } from "./memory-tools.ts";
 import { gateConfirmTier } from "./confirm-tier.ts";
 import { ATTENTION_TOOLS, executeAttentionTool } from "./attention-tools.ts";
+import { A2A_CONTROL_TOOLS, executeA2aControlTool, type A2aAdminPort } from "./a2a-tools.ts";
 import { gateOwnerFields } from "./owner-fields.ts";
 import type { PersonalMemoryService } from "../knowledge/personal-memory-service.ts";
 import { executeOperatorTool, type PlatformPort } from "./operator-tools.ts";
@@ -86,6 +87,8 @@ export interface ControlContext {
     list(userId: string): Promise<{ sources: unknown[]; kbs: unknown[] }>;
     query(userId: string, ref: string, question: string): Promise<{ ref: string; kbId: string; text: string }>;
   };
+  /** External A2A agent import/refresh/preview and invite list/revocation port. */
+  a2aAdmin?: A2aAdminPort;
 }
 
 /** Maps service control errors to the stable codes the MCP contract promises. */
@@ -477,6 +480,12 @@ export async function executeControlTool(name: string, args: Record<string, unkn
           });
         }
         if (AGENT_EXPORT_TOOLS.has(name)) return await executeAgentExportTool(name, args, principal, context.agentExports, context.ownerConfirmed === true);
+        if (A2A_CONTROL_TOOLS.has(name)) {
+          return await executeA2aControlTool(name, args, principal, context.a2aAdmin, {
+            ...(context.ownerConfirmed === true ? { ownerConfirmed: true as const } : {}),
+            ...(context.ownerFields === undefined ? {} : { ownerFields: context.ownerFields }),
+          });
+        }
         if (MEMORY_TOOLS.has(name)) return executeMemoryTool(name, args, context);
         if (ATTENTION_TOOLS.has(name)) return executeAttentionTool(name, args, context);
         if (KNOWLEDGE_JOB_TOOLS.has(name)) {
