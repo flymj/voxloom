@@ -195,6 +195,8 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
     // 2. Console on loopback only, registration closed while we run.
     host = await startAdminConsole({
       paths, hostname: "127.0.0.1", port: options.port ?? DEFAULT_CONSOLE_PORT, registration: "closed", hostEnvironment, serveWebUi,
+      // Personal mode has no `serve`: the nightly Dream and hourly memory hygiene run here (feature `personal-memory`).
+      memoryUpkeep: true,
       ...(a2aIngress === undefined ? {} : { a2aIngress: { ...a2aIngress, ownerId: owner.accountId } }),
       ...(layout === null ? {} : { executor: { mode: "local" as const, linkDir: layout.linkDir, linkGroupGid: layout.linkGroupGid, secretFile: layout.secretFile } }),
     });

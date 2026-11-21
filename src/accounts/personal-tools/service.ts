@@ -1,7 +1,8 @@
 import { renderRunInput, stripRenderedContext } from "../../agents/api/context.ts";
 import { OwnerMessageHost } from "./owner-message.ts";
 import { createPersonalMemoryService, type PersonalMemoryService, type PersonalMemoryServiceOptions } from "../../knowledge/personal-memory-service.ts";
-import type { MemoryStores } from "../../memory/memory-service.ts";
+import { PersonalMemoryError, type MemoryStores } from "../../memory/memory-service.ts";
+import { AGENT_MEMORY_BUDGET, agentMemoryGet, agentMemoryNote, agentMemorySearch, type AgentMemoryNoteResult } from "../../memory/agent-memory.ts";
 import type { TaskConnectorCreatePort, TaskConnectorToolPort } from "../../task-connector/tool-protocol.ts";
 import { loopConversationKey } from "../../loops/channel-steering.ts";
 import { createLoopExecutionPort, loopView } from "../../loops/execution-port.ts";
@@ -162,7 +163,7 @@ import { annotateMcpApprovalItems, runMcpOperation } from "./self-mcp.ts";
 import { APP_CHANGE_REQUEST, isToolUndo, SelfApprovalError, type SelfApprovalErrorCode, SelfApprovals, type ChangeUndo, type ChangeView, type ToolUndo, type FrozenSelfChange, type SelfApprovalState } from "./self-approvals.ts";
 import { runScheduleOperation } from "./self-schedule.ts";
 import type { PersonalScheduleStore } from "./schedule-store.ts";
-import { twinContextArgsSchema } from "./self-protocol.ts";
+import { twinContextArgsSchema, memoryGetArgsSchema, memoryNoteArgsSchema, memorySearchArgsSchema, MEMORY_NOTE_REFUSED_PROVIDERS, MEMORY_OPERATIONS, type MemoryOperation } from "./self-protocol.ts";
 import { MCP_OPERATIONS, SCHEDULE_OPERATIONS, type McpOperation } from "./self-protocol.ts";
 import { DINGTALK_MESSAGE_OPERATIONS, dingTalkMessageArgsSchema, dingTalkMessageStatusArgsSchema, type DingTalkMessageArgs, type DingTalkMessageResult } from './dingtalk-message-protocol.ts';
 import { invokeAgentSkills, type InvokeAgentSkills } from "./self-skills.ts";
@@ -172,6 +173,13 @@ import { A2aDirectRunner, type A2aDirectTarget } from "./a2a-direct-runner.ts";
 import { A2aDirectStore } from "./a2a-direct-store.ts";
 /** Overall bound of the startup reconciliation of remote calls. */
 const RECONCILE_BOUND_MS = 30_000;
+/**
+ * A run admitted while the shared same-user (`local`) executor is not connected waits this long for it before it is refused as
+ * `personal_executor_unavailable`. `voxloom up` replaces that child when the model configuration changes, and the first message after
+ * "add a model" otherwise lands in the reconnect window. Overridable per service (`executorWaitMs`); 0 turns the wait off.
+ */
+export const LOCAL_EXECUTOR_WAIT_MS = 20_000;
+const LOCAL_EXECUTOR_POLL_MS = 100;
 /** What the owner's share lent to a delegated run besides plugins; empty when nothing was lent, so an old share reads exactly as before. */
 /** The control error a refused self-approval decision becomes: not found, a conflict, values only the app can collect, or values that do not fit. */
 function selfApprovalFailure(code: SelfApprovalErrorCode): "NOT_FOUND" | "CONFLICT" | "INVALID_INPUT" | "fields_required" {
@@ -458,6 +466,8 @@ interface Tracked {
   personal?: { store: WorkspaceStore; accountId: string; agentOwnerId: string; agentId: string; question: string; seq: number; candidateIds: string[]; learned: boolean; recordedOutcomes?: boolean; sourceForgetEpoch: number;
     /** C1: skill drafts listed in this run's offer block; marked offered when the run is bound. */
     offeredDrafts?: string[] };
+  /** Agent-called memory operations of this run: per-run call counts and the receipts of notes by idempotency key (counts only; never content). */
+  agentMemory?: { search: number; get: number; note: number; notes: Map<string, AgentMemoryNoteResult> };
   /** Executor mode: the executor chosen at start (dispatch, resume, status, cancel, await, release all use it). Null in-process. */
   target: ExecTarget | null;
   knowledge?: PersonalKnowledgeLease;
@@ -771,6 +781,8 @@ export interface PersonalToolsServiceOptions {
    * Off (the default): none of the above exists and behaviour is unchanged.
    */
   rehearsal?: boolean;
+  /** Test seam: how long a run waits for the shared local executor to connect before it is refused (default {@link LOCAL_EXECUTOR_WAIT_MS}; 0 = do not wait). */
+  executorWaitMs?: number;
   /**
    * Step trace of every task (see src/trace): what the host, the executor and the Runtime did, kept as one local JSON
    * Lines file per task under `platformRoot/traces/personal`. Default: on. `false` records nothing and reads as empty.
@@ -987,6 +999,9 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #parentPort: PersonalExecutionPort | null = null;
   /** Fixed at construction. */
   readonly #rehearsal: boolean;
+  readonly #executorWaitMs: number;
+  /** Requests whose start is waiting for the local executor to connect (they report `running`, a replay does not start a second wait). */
+  readonly #awaitingExecutor = new Set<string>();
   readonly #traces: PersonalTraceStore | null;
   readonly #correlations = new Map<string, string>();
   readonly #dryRunBlocked = new Map<string, DryRunBlockedWrite[]>();
@@ -1019,6 +1034,7 @@ export class PersonalToolsService implements PersonalHttpService {
     if (typeof options.resolveAgent !== "function") fail("INVALID_INPUT");
     this.#resolveAgent = options.resolveAgent;
     this.#rehearsal = options.rehearsal === true;
+    this.#executorWaitMs = options.executorWaitMs !== undefined && Number.isFinite(options.executorWaitMs) && options.executorWaitMs >= 0 ? options.executorWaitMs : LOCAL_EXECUTOR_WAIT_MS;
     this.#traceMasks = [[options.platformRoot, "$DATA_ROOT"] as const, [homedir(), "~"] as const].sort((a, b) => b[0].length - a[0].length);
     let traces: PersonalTraceStore | null = null;
     if (options.trace !== false) { try { traces = new PersonalTraceStore(options.platformRoot, { masks: this.#traceMasks }); } catch { /* tasks run untraced */ } }
@@ -1336,6 +1352,10 @@ export class PersonalToolsService implements PersonalHttpService {
     if (this.#execution?.mcp !== undefined) for (const op of MCP_OPERATIONS) ops.add(op);
     if (this.#invokeAgentSkills !== undefined) for (const op of ["info", "list", "install", "enable"]) ops.add(`host_skills.${op}`);
     if (this.#admin !== null) for (const tool of [...chatControlTools(), ...chatOperatorTools()]) ops.add(chatOperationName(tool.name));
+    // The run's own personal memory store was bound at start (feature on, not group-sourced, not delegated, not a dry run).
+    if (tracked?.personal !== undefined && tracked.sharedPlugins == null && !this.#rehearsal && this.personalMemoryService() !== null && !this.#mcpEntries.isGuest(principalAccountId(tracked.authority))) {
+      for (const op of MEMORY_OPERATIONS) ops.add(op);
+    }
     if (tracked?.sharedPlugins != null) {
       ops.delete("update_config");
       for (const op of MCP_OPERATIONS) ops.delete(op);
@@ -3237,7 +3257,13 @@ export class PersonalToolsService implements PersonalHttpService {
         const epoch = this.#nextTwinKnowledgeEpoch(request.requestId);
         if (this.#twinKnowledgeEpochs.get(request.requestId) === epoch) this.#twinKnowledgeSyncProof.set(request.requestId, normalizeTwinKnowledgeSnapshot(twinKnowledge));
       }
-      if (this.#execution !== null && !this.#tracked.has(request.requestId)) this.#start(userId, request, data.input, gateOpen, verified, gate, session, target, resultDelivery, images, options);
+      if (this.#execution !== null && !this.#tracked.has(request.requestId)) {
+        // Only the shared local executor is waited for: it is the one the parent itself replaces (`voxloom up`, model change).
+        // A dedicated or isolated executor that is down is not coming back because of this run, so those refuse at once.
+        const waitable = gate === PERSONAL_EXECUTOR_UNAVAILABLE && this.#executorWaitMs > 0 && this.#inProcess === null && this.#executor?.mode === "local" && target !== null && target !== "required" && !target.dedicated;
+        if (!waitable) this.#start(userId, request, data.input, gateOpen, verified, gate, session, target, resultDelivery, images, options);
+        else if (!this.#awaitingExecutor.has(request.requestId) && !this.#shutdownStarted) this.#awaitExecutor(userId, request.requestId, target as ExecTarget, (nextGate, nextVerified, fresh) => this.#start(userId, fresh, data.input, nextGate === "open", nextVerified, nextGate, session, target, resultDelivery, images, options));
+      }
       else if (this.#execution === null) this.#note({ userId, requestId: request.requestId }, "task.not_started", "任务已保留，但此实例没有配置执行功能", { reason: "execution_not_configured" }, "warn");
       return this.#view(userId, request.requestId);
     });
@@ -3262,6 +3288,70 @@ export class PersonalToolsService implements PersonalHttpService {
     catch (error) { throw error instanceof PersonalControlError ? error : new PersonalControlError("team_unavailable", "team lookup failed"); }
     if (team === null && data.team !== undefined) throw new PersonalControlError("team_unavailable", "the requested team did not resolve");
     try { return serializeTeamContext(team); } catch { throw new PersonalControlError("team_unavailable", "the team snapshot is invalid"); }
+  }
+
+  /**
+   * Bounded wait for the shared local executor, then the ordinary start (or the ordinary refusal). Holds no lock and no admission slot:
+   * the request is already admitted, the caller already has its view, and other tasks admit and start meanwhile. Ends early when the
+   * task is cancelled or the service shuts down. Two trace steps tell the owner why the run started late.
+   */
+  #awaitExecutor(userId: string, requestId: string, target: ExecTarget, start: (gate: string, verified: boolean, request: PersonalAdmittedRequest) => void): void {
+    const ids = { userId, requestId };
+    this.#awaitingExecutor.add(requestId);
+    this.#note(ids, "task.waiting_for_executor", "执行服务正在重新连接，任务等待它就绪后开始", { reason: PERSONAL_EXECUTOR_UNAVAILABLE, wait_ms: this.#executorWaitMs });
+    const over = (): boolean => {
+      if (this.#shutdownStarted || this.#tracked.has(requestId)) return true;
+      try { return this.#store.readRequest(userId, requestId).revokedAt !== null; } catch { return true; }
+    };
+    const live = (): boolean => { try { return target.link()?.isLive() === true; } catch { return false; } };
+    void (async () => {
+      try {
+        const began = Date.now();
+        await this.#pollLive(live, over);
+        if (over()) return;
+        if (live()) this.#note(ids, "task.executor_connected", "执行服务已连接，任务开始", { waited_ms: Date.now() - began });
+        const gate = await this.#gate(target);
+        const verified = gate === "open" && (!this.#rehearsal || this.#executor === null || await this.#executionTrusted(target));
+        if (over()) return;
+        // No await from here: the same synchronous reserve-track-submit step as an immediate start.
+        start(gate, verified, this.#store.readRequest(userId, requestId));
+      } catch (error) { this.#noteFailure(ids, "run.reserve_failed", "任务未开始：等待执行服务时出错", error); }
+      finally { this.#awaitingExecutor.delete(requestId); }
+    })();
+  }
+
+  /** Polls until `live()` holds, `over()` holds or the local-executor budget is spent; the caller re-checks both. */
+  async #pollLive(live: () => boolean, over: () => boolean): Promise<void> {
+    const deadline = Date.now() + this.#executorWaitMs;
+    while (!live()) {
+      if (over()) return;
+      const left = deadline - Date.now();
+      if (left <= 0) return;
+      await new Promise<void>((resolve) => { const timer = setTimeout(resolve, Math.min(LOCAL_EXECUTOR_POLL_MS, left)); timer.unref?.(); });
+    }
+  }
+
+  /**
+   * First dispatch of a run. The link refuses with `executor_unavailable` before anything is sent when its session is gone, which for the
+   * shared local executor happens when `voxloom up` replaces the child between the admission gate and the dispatch. That refusal is
+   * waited out once within the same bounded budget and dispatched again; every other error, a continuation and any other executor
+   * are passed through unchanged.
+   */
+  async #dispatchRiding(tracked: Tracked, link: PersonalExecutorLink, input: Parameters<PersonalExecutorLink["dispatchRun"]>[0], continuing: boolean): ReturnType<PersonalExecutorLink["dispatchRun"]> {
+    try { return await link.dispatchRun(input); }
+    catch (error) {
+      const target = tracked.target;
+      const retry = !continuing && (error as { code?: unknown } | null)?.code === "executor_unavailable" && this.#executorWaitMs > 0
+        && this.#executor?.mode === "local" && target !== null && !target.dedicated && !this.#shutdownStarted && !this.#revoked(tracked);
+      if (!retry) throw error;
+      const began = Date.now();
+      this.#note(tracked, "task.waiting_for_executor", "执行服务正在重新连接，任务等待它就绪后开始", { reason: PERSONAL_EXECUTOR_UNAVAILABLE, wait_ms: this.#executorWaitMs });
+      const live = (): boolean => { try { return target!.link()?.isLive() === true; } catch { return false; } };
+      await this.#pollLive(live, () => this.#shutdownStarted || this.#revoked(tracked));
+      if (this.#shutdownStarted || this.#revoked(tracked) || !live()) throw error;
+      this.#note(tracked, "task.executor_connected", "执行服务已连接，任务开始", { waited_ms: Date.now() - began });
+      return await link.dispatchRun(input);
+    }
   }
 
   #start(userId: string, request: PersonalAdmittedRequest, message: string, gateOpen: boolean, verified: boolean, gate: string = gateOpen ? "open" : "closed", session?: { key: string }, target: ExecTarget | "required" | null = null, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { files?: readonly RuntimeFileAttachment[]; delegation?: TaskDelegation; schedule?: ScheduleOrigin; deadlineCapAt?: number | null; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" }; dryRun?: boolean }): void {
@@ -3398,6 +3488,8 @@ export class PersonalToolsService implements PersonalHttpService {
         tracked.maxWallSeconds = Math.max(5, Math.min(tracked.maxWallSeconds ?? Infinity, Math.floor((tracked.deadlineCapAt - Date.now()) / 1000)));
         input = { ...input, limits: { ...input.limits, max_wall_seconds: tracked.maxWallSeconds } };
       } tracked.input = input; this.#adoptBuilt(tracked, request, built, delegation);
+      // The run holds a memory store now (bound by #withPersonalMemory above): restate 「关于你自己」 with the memory operations it really has.
+      if (tracked.personal !== undefined) { input = this.#withMemorySelfOperations(tracked, request, input); tracked.input = input; }
       if (delegation !== null && tracked.self !== null) {
         input = { ...input, instructions: input.instructions.map(section => section.startsWith("关于你自己\n") ? this.#selfSection(tracked) : section) };
         tracked.input = input;
@@ -3557,6 +3649,13 @@ export class PersonalToolsService implements PersonalHttpService {
       this.#note(ids, "memory.personal.skipped", "群内任务不注入个人记忆", { reason: "group_conversation" });
       return input;
     }
+    // Isolation decision (2026-11-21): an inbound A2A task runs under the account that issued the invite, but its requester is the remote
+    // peer holding the key and its answer goes back to that peer. For the same reason as a group task it never receives the owner's
+    // PERSONAL memory (which may hold sensitive entries), and what the peer writes is never learned into the owner's store.
+    if (request.source.provider === "a2a") {
+      this.#note(ids, "memory.personal.skipped", "A2A 对端发起的任务不注入个人记忆", { reason: "remote_a2a_caller" });
+      return input;
+    }
     try {
       const store = this.#personalMemory.open({ accountId: userId, agentId: request.agent.agentId });
       const now = Date.now();
@@ -3606,6 +3705,65 @@ export class PersonalToolsService implements PersonalHttpService {
       this.#noteFailure(ids, "memory.personal.error", "个人记忆不可用，本次运行不使用", error, "warn");
       return input;
     }
+  }
+
+  /** The run now holds a memory store: the 「关于你自己」 section is restated with the memory operations this run really has. */
+  #withMemorySelfOperations(tracked: Tracked, request: PersonalAdmittedRequest, input: GenericRunInput): GenericRunInput {
+    if (tracked.self === null) return input;
+    this.#refreshSelfOperations(tracked, request);
+    const render = (text: string): string => text.startsWith("关于你自己\n") ? this.#selfSection(tracked) : text;
+    return { ...input, instructions: input.instructions.map(render),
+      ...(input.instructionBlocks === undefined ? {} : { instructionBlocks: input.instructionBlocks.map(block => ({ ...block, text: render(block.text) })) }) };
+  }
+
+  /**
+   * agent_self.memory_search / memory_get / memory_note. The store is the run's own (principal account x this Agent, plus the same
+   * account's person layer for reads); no argument selects an account, Agent or store. Authorization is decided here, never in the executor.
+   */
+  async #agentMemory(tracked: Tracked, request: PersonalAdmittedRequest, operation: MemoryOperation, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const unavailable = (): never => { throw new SelfExecutionError("self_memory_unavailable"); };
+    const personal = tracked.personal;
+    const service = this.personalMemoryService();
+    let accountId: string;
+    try { accountId = principalAccountId(tracked.authority); } catch { return unavailable(); }
+    if (personal === undefined || service === null || this.#rehearsal || tracked.dryRun === true || personal.accountId !== accountId || personal.agentId !== request.agent.agentId
+      || this.#mcpEntries.isGuest(accountId) || !(await this.#selfUsable(tracked))) return unavailable();
+    if (operation === "memory_note" && MEMORY_NOTE_REFUSED_PROVIDERS.includes(request.source.provider)) throw new SelfExecutionError("self_delegated_run");
+    const scope = { accountId, agentId: request.agent.agentId };
+    const budget = tracked.agentMemory ??= { search: 0, get: 0, note: 0, notes: new Map() };
+    const fail = (error: unknown): never => { throw error instanceof SelfExecutionError ? error : new SelfExecutionError(error instanceof PersonalMemoryError && error.code === "invalid_arguments" ? "self_invalid_input" : "self_failed"); };
+    const now = Date.now();
+    try {
+      if (operation === "memory_search") {
+        const parsed = memorySearchArgsSchema.safeParse(args);
+        if (!parsed.success) throw new SelfExecutionError("self_invalid_input");
+        if (budget.search >= AGENT_MEMORY_BUDGET.search) throw new SelfExecutionError("self_memory_budget");
+        budget.search += 1;
+        const found = agentMemorySearch(service.memory, scope, parsed.data, now);
+        this.#note(tracked, "memory.agent.search", "Agent 检索了个人记忆", { results: found.results.length, truncated: found.truncated === true });
+        return found as unknown as Record<string, unknown>;
+      }
+      if (operation === "memory_get") {
+        const parsed = memoryGetArgsSchema.safeParse(args);
+        if (!parsed.success) throw new SelfExecutionError("self_invalid_input");
+        if (budget.get >= AGENT_MEMORY_BUDGET.get) throw new SelfExecutionError("self_memory_budget");
+        budget.get += 1;
+        const found = agentMemoryGet(service.memory, scope, parsed.data.id, now);
+        this.#note(tracked, "memory.agent.get", "Agent 读取了一条个人记忆", { found: found !== null });
+        if (found === null) throw new SelfExecutionError("self_memory_not_found");
+        return found as unknown as Record<string, unknown>;
+      }
+      const parsed = memoryNoteArgsSchema.safeParse(args);
+      if (!parsed.success) throw new SelfExecutionError("self_invalid_input");
+      const replay = budget.notes.get(parsed.data.idempotency_key);
+      if (replay !== undefined) return replay as unknown as Record<string, unknown>;
+      if (budget.note >= AGENT_MEMORY_BUDGET.note) throw new SelfExecutionError("self_memory_budget");
+      budget.note += 1;
+      const result = agentMemoryNote(service.memory, scope, { text: parsed.data.text, runId: tracked.requestId, idempotencyKey: parsed.data.idempotency_key, forgetEpoch: personal.sourceForgetEpoch }, now);
+      budget.notes.set(parsed.data.idempotency_key, result);
+      this.#note(tracked, "memory.agent.note", "Agent 记录了一条个人记忆", { status: result.status, ...("reason" in result ? { reason: result.reason } : {}) }, result.status === "rejected" ? "warn" : "info");
+      return result as unknown as Record<string, unknown>;
+    } catch (error) { return fail(error); }
   }
 
   #bindPersonalMemory(tracked: Tracked): void {
@@ -4478,6 +4636,7 @@ export class PersonalToolsService implements PersonalHttpService {
             this.#note(tracked, "task.self_management", "Owner 消息投递记录已更新", {operation, outcome:result.status});
             return result;
           }
+          if ((MEMORY_OPERATIONS as readonly string[]).includes(operation)) return await this.#agentMemory(tracked, request, operation as MemoryOperation, args);
           if (operation === "twin_context") {
             if (!(await usable()) || tracked.sharedPlugins !== null || live().agent.ownerAccountId !== principalAccountId(tracked.authority)) throw new SelfExecutionError("self_unavailable");
             const parsed = twinContextArgsSchema.safeParse(args);
@@ -4577,6 +4736,8 @@ export class PersonalToolsService implements PersonalHttpService {
             operations: selfOperationStatuses({ owned, sourceProvider, implemented: delegation !== null ? new Set(["describe"]) : this.#implementedSelfOperations(tracked), admin: this.#adminStatusInput(tracked, currentRequest.source, delegation !== null) }),
           });
         } } satisfies SelfExecutionPort,
+        // The run holds a bound personal memory store: the executor also grants agent_self.memory_* (decided here, never by the child).
+        ...(this.#implementedSelfOperations(tracked).has("memory_search") ? { selfMemory: true as const } : {}),
         // voxloom_admin: the control plane as the run's own account. Present only when the run is eligible; the port re-checks liveness per call.
         ...(() => {
           if (this.#adminRefusal(tracked, request.source, delegation !== null) !== null || this.#admin === null) return {};
@@ -4717,7 +4878,7 @@ export class PersonalToolsService implements PersonalHttpService {
       // executor is called, the owner can still close the unused reserved slot.
       tracked.executionAttempted=true;
       tracked.ownerLink=link;
-      const dispatch = link.dispatchRun(dispatchInput);
+      const dispatch = this.#dispatchRiding(tracked, link, dispatchInput, continuing);
       delete tracked.authorityNext; // the dispatch carries its own copy
       tracked.dispatching = dispatch.then(() => undefined, () => undefined);
       let started: Awaited<typeof dispatch>;
@@ -5794,6 +5955,7 @@ export class PersonalToolsService implements PersonalHttpService {
       if (tracked !== undefined && tracked.final === null && phase !== "closed") return "running";
     }
     if (!tracked) {
+      if (this.#awaitingExecutor.has(request.requestId) && !revoked) return "running";
       const ended = this.#finals.get(request.requestId)?.final;
       if (ended !== undefined) return revoked && ended !== "completed" ? "cancelled" : ended;
       const persisted = this.#runEventLog.finalStatus(request.requestId);

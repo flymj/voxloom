@@ -298,6 +298,26 @@ test("an Agent's own configuration or write-tier MCP approval is host-only here 
   expect(decided).toEqual(["op"]);
 });
 
+test("a stream opened before the run wrote its first event waits for it; a terminal run with no log is expired", async () => {
+  const request = { requestId: "t1", revision: 1, agent: { ownerAccountId: "u1", agentId: "a", revision: 1 }, createdAt: 0, revokedAt: null, team: null };
+  const running = { request, status: "running", title: "", input: "", question: null, result: null, attention: null, approvals: [] };
+  let reads = 0;
+  const late = fakeApi({ task: async () => running, taskEventsPage: (_u: string, _t: string, after: number) => {
+    reads += 1;
+    if (reads <= 2) return { events: [], next: null, expired: true }; // no log file yet
+    return after === 0 ? { events: [{ readSeq: 1, at: 1, event: { kind: "terminal", status: "completed" } }], next: null, expired: false } : { events: [], next: null, expired: false };
+  } });
+  const text = await (await call(late, "GET", "/runs/t1/events")).text();
+  expect(text).not.toContain("events_expired");
+  expect(text).toContain("id: 1\nevent: run\n");
+  expect(reads).toBeGreaterThanOrEqual(3);
+  // A terminal run without a log, and a run that never started or whose state is unknown, will never write one: reported at once.
+  for (const status of ["completed", "unavailable", "unknown"]) {
+    const gone = fakeApi({ task: async () => ({ ...running, status }), taskEventsPage: () => ({ events: [], next: null, expired: true }) });
+    expect(await (await call(gone, "GET", "/runs/t1/events")).text()).toBe('event: error\ndata: {"code":"events_expired"}\n\n');
+  }
+});
+
 test("an expired log yields one events_expired error event and closes; service failures map to the closed set", async () => {
   const view = { request: { requestId: "t1", revision: 1, agent: { ownerAccountId: "u1", agentId: "a", revision: 1 }, createdAt: 0, revokedAt: null, team: null },
     status: "running", title: "", input: "", question: null, result: null, attention: null, approvals: [] };

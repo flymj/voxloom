@@ -3,7 +3,7 @@ import type { PluginAwareness } from "../../skills/plugin-skills.ts";
  * Host-generated self-knowledge of a personal run: the `关于你自己` instruction section and the `describe` projection.
  * Pure. Never includes account ids, connection scopes, message ids or filesystem paths.
  */
-import type { SelfDescribeResult, SelfErrorCode } from "./self-protocol.ts";
+import { MEMORY_NOTE_REFUSED_PROVIDERS, MEMORY_OPERATIONS, type SelfDescribeResult, type SelfErrorCode } from "./self-protocol.ts";
 import type { ConnectedAccountAwareness } from "./account-awareness.ts";
 import { CHAT_NAMESPACES, chatNamespaceOf } from "../../control/catalog.ts";
 import { adminRefusalCode, type AdminRefusal } from "./admin-protocol.ts";
@@ -14,12 +14,12 @@ export interface SelfOperationStatus { op: string; available: boolean; code: Sel
 
 /** Every operation the model may be told about; later slices implement them and add to IMPLEMENTED_SELF_OPERATIONS. */
 export const ALL_SELF_OPERATIONS = [
-  "send_owner_message", "twin_context", ...DINGTALK_MESSAGE_OPERATIONS,
+  "send_owner_message", "twin_context", ...MEMORY_OPERATIONS, ...DINGTALK_MESSAGE_OPERATIONS,
   "describe", "update_config", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable",
   "schedule_create", "schedule_list", "schedule_get", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history", "run_in_background",
   "mcp_list", "mcp_tools",
 ] as const;
-export const IMPLEMENTED_SELF_OPERATIONS: ReadonlySet<string> = new Set(["describe", "update_config", "twin_context", "schedule_create", "schedule_list", "schedule_get", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history", "run_in_background", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable", "mcp_list", "mcp_tools"]);
+export const IMPLEMENTED_SELF_OPERATIONS: ReadonlySet<string> = new Set(["describe", "update_config", "twin_context", ...MEMORY_OPERATIONS, "schedule_create", "schedule_list", "schedule_get", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history", "run_in_background", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable", "mcp_list", "mcp_tools"]);
 /** Never available to a run another Agent (agent_call) or an external A2A caller started. */
 const CONFIG_WRITES = new Set(["update_config", "host_skills.install", "host_skills.enable"]);
 const OWNER_ONLY = new Set(["update_config", "mcp_list", "mcp_tools", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable"]);
@@ -51,6 +51,12 @@ export function selfOperationStatuses(input: {
     if (op === "describe") return { op, available: true, code: null };
     if (op === "send_owner_message") return { op, available: input.owned && !["agent", "a2a"].includes(input.sourceProvider) && implemented.has(op), code: !input.owned ? "self_not_owner" : ["agent", "a2a"].includes(input.sourceProvider) ? "self_delegated_run" : implemented.has(op) ? null : "self_unavailable" };
     if (op === "twin_context") { const delegated = ["agent", "a2a", "digital_twin"].includes(input.sourceProvider); return { op, available: input.owned && !delegated && implemented.has(op), code: !input.owned ? "self_not_owner" : delegated ? "self_delegated_run" : implemented.has(op) ? null : "self_unavailable" }; }
+    if ((MEMORY_OPERATIONS as readonly string[]).includes(op)) {
+      // Memory is the run's own store, not a configuration right: no ownership rule. Whether the run has a store bound is the
+      // deployment's answer (`implemented`); a remote or delegated caller may read what the injection already shows but not plant memory.
+      const noteRefused = op === "memory_note" && MEMORY_NOTE_REFUSED_PROVIDERS.includes(input.sourceProvider);
+      return { op, available: !noteRefused && implemented.has(op), code: noteRefused ? "self_delegated_run" : implemented.has(op) ? null : "self_memory_unavailable" };
+    }
     if (input.sourceProvider === "digital_twin") return { op, available: false, code: "self_delegated_run" };
     if (input.sourceProvider === "routine") return { op, available: false, code: "self_scheduled_run" };
     if ((DINGTALK_MESSAGE_OPERATIONS as readonly string[]).includes(op) && input.sourceProvider !== 'dingtalk') return { op, available: false, code: 'self_channel_unavailable' };
@@ -108,6 +114,7 @@ const REASONS: Partial<Record<SelfErrorCode, string>> = {
   self_scheduled_run: "定时触发的运行不能修改自己",
   self_delegated_run: "由其他 Agent 或 A2A 发起的运行不能修改配置或技能",
   self_unavailable: "此部署暂未开放",
+  self_memory_unavailable: "本次运行没有绑定个人记忆",
   self_destination_unsupported: "本次运行没有可绑定的钉钉会话，请使用 task_page",
   self_schedule_forbidden: "只有本群当前共享身份的所有者才能管理群投递计划",
   self_schedule_not_found: "未找到你的定时任务，可能已删除",
@@ -164,6 +171,11 @@ export function describeSelf(input: SelfContextInput): SelfDescribeResult {
   };
 }
 
+/** What the Agent's memory is for. The operations it names are the ones this run actually holds. */
+export function memoryGuidance(canNote: boolean): string {
+  return `- 长期记忆：你有跨会话的长期记忆。系统每轮只注入与当前问题最相关的少量条目；当用户提到以前的事、你要依赖对用户偏好/约定/先前决定的假设、或注入的条目不够时，用 agent_self.memory_search 查，用 memory_get 读全文。${canNote ? "遇到以后还会有用的事实（偏好、决定及原因、约定、有效的做法）可用 memory_note 记一条；不要记任务进度、临时状态、猜测或任何凭据。记下的是待确认的记忆，所有者可以查看、确认或忘记；规则、权限和硬性要求这类话不会被自动记下，需要所有者自己明确确认。" : ""}`;
+}
+
 const DESTINATION_REASONS: Record<string, string> = {
   no_conversation_source: "本次来源没有可投递的钉钉会话", scheduled_run: "定时触发的运行不能绑定新的会话投递",
   legacy_source: "旧任务未记录会话类型，无法绑定会话投递", not_shared_identity_owner: "你不是本群当前共享身份的所有者",
@@ -206,6 +218,7 @@ export function selfContextSection(input: SelfContextInput): string {
         ...(available.includes("run_in_background") ? ["- 长任务：需要较长时间（多步工具调用、构建、调研等）或用户明确要求后台处理时，调用 agent_self.run_in_background 把自包含的任务说明交给后台；它约 1 秒后作为独立任务开始，结果以 AI 卡片发回本会话（或你指定且可用的 initiator / task_page）。调用后立刻用一句话告知用户并结束本轮，不要等待。后台任务没有当前对话上下文，mission 必须写全需要的信息。"] : []),
       ]),
     ...(input.sourceProvider === "dingtalk" && input.scheduleInitiatorAvailable === true ? ["- initiator（当前消息发起人的钉钉私聊）：仅在用户明确要求私发时选择 destination=initiator；宿主已核实收件人，无需询问或填写 userId。结果只由当前通道机器人私发，不回群、不切换个人帐号；默认仍是原会话。"] : []),
+    ...(available.includes("memory_search") ? [memoryGuidance(available.includes("memory_note"))] : []),
     ...(available.includes("twin_context") ? ["- 数字分身观察：agent_self.twin_context 可读取你的数字分身在所选群里保留的最近消息（每群最多 500 条），可按 twin_id / group_id / since 过滤；配合 send_owner_message 或定时任务可以做群聊总结。系统不会自动创建总结计划。"] : []),
     `- 可用的自我管理操作：${available.join("、") || "无"}。不可用：${unavailable.join("；") || "无"}。`,
     ...(adminRows.length === 0 ? [] : [adminUnavailable === undefined
