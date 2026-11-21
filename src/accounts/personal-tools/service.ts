@@ -173,6 +173,13 @@ import { A2aDirectRunner, type A2aDirectTarget } from "./a2a-direct-runner.ts";
 import { A2aDirectStore } from "./a2a-direct-store.ts";
 /** Overall bound of the startup reconciliation of remote calls. */
 const RECONCILE_BOUND_MS = 30_000;
+/**
+ * A run admitted while the shared same-user (`local`) executor is not connected waits this long for it before it is refused as
+ * `personal_executor_unavailable`. `voxloom up` replaces that child when the model configuration changes, and the first message after
+ * "add a model" otherwise lands in the reconnect window. Overridable per service (`executorWaitMs`); 0 turns the wait off.
+ */
+export const LOCAL_EXECUTOR_WAIT_MS = 20_000;
+const LOCAL_EXECUTOR_POLL_MS = 100;
 /** What the owner's share lent to a delegated run besides plugins; empty when nothing was lent, so an old share reads exactly as before. */
 /** The control error a refused self-approval decision becomes: not found, a conflict, values only the app can collect, or values that do not fit. */
 function selfApprovalFailure(code: SelfApprovalErrorCode): "NOT_FOUND" | "CONFLICT" | "INVALID_INPUT" | "fields_required" {
@@ -774,6 +781,8 @@ export interface PersonalToolsServiceOptions {
    * Off (the default): none of the above exists and behaviour is unchanged.
    */
   rehearsal?: boolean;
+  /** Test seam: how long a run waits for the shared local executor to connect before it is refused (default {@link LOCAL_EXECUTOR_WAIT_MS}; 0 = do not wait). */
+  executorWaitMs?: number;
   /**
    * Step trace of every task (see src/trace): what the host, the executor and the Runtime did, kept as one local JSON
    * Lines file per task under `platformRoot/traces/personal`. Default: on. `false` records nothing and reads as empty.
@@ -990,6 +999,9 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #parentPort: PersonalExecutionPort | null = null;
   /** Fixed at construction. */
   readonly #rehearsal: boolean;
+  readonly #executorWaitMs: number;
+  /** Requests whose start is waiting for the local executor to connect (they report `running`, a replay does not start a second wait). */
+  readonly #awaitingExecutor = new Set<string>();
   readonly #traces: PersonalTraceStore | null;
   readonly #correlations = new Map<string, string>();
   readonly #dryRunBlocked = new Map<string, DryRunBlockedWrite[]>();
@@ -1022,6 +1034,7 @@ export class PersonalToolsService implements PersonalHttpService {
     if (typeof options.resolveAgent !== "function") fail("INVALID_INPUT");
     this.#resolveAgent = options.resolveAgent;
     this.#rehearsal = options.rehearsal === true;
+    this.#executorWaitMs = options.executorWaitMs !== undefined && Number.isFinite(options.executorWaitMs) && options.executorWaitMs >= 0 ? options.executorWaitMs : LOCAL_EXECUTOR_WAIT_MS;
     this.#traceMasks = [[options.platformRoot, "$DATA_ROOT"] as const, [homedir(), "~"] as const].sort((a, b) => b[0].length - a[0].length);
     let traces: PersonalTraceStore | null = null;
     if (options.trace !== false) { try { traces = new PersonalTraceStore(options.platformRoot, { masks: this.#traceMasks }); } catch { /* tasks run untraced */ } }
@@ -3244,7 +3257,13 @@ export class PersonalToolsService implements PersonalHttpService {
         const epoch = this.#nextTwinKnowledgeEpoch(request.requestId);
         if (this.#twinKnowledgeEpochs.get(request.requestId) === epoch) this.#twinKnowledgeSyncProof.set(request.requestId, normalizeTwinKnowledgeSnapshot(twinKnowledge));
       }
-      if (this.#execution !== null && !this.#tracked.has(request.requestId)) this.#start(userId, request, data.input, gateOpen, verified, gate, session, target, resultDelivery, images, options);
+      if (this.#execution !== null && !this.#tracked.has(request.requestId)) {
+        // Only the shared local executor is waited for: it is the one the parent itself replaces (`voxloom up`, model change).
+        // A dedicated or isolated executor that is down is not coming back because of this run, so those refuse at once.
+        const waitable = gate === PERSONAL_EXECUTOR_UNAVAILABLE && this.#executorWaitMs > 0 && this.#inProcess === null && this.#executor?.mode === "local" && target !== null && target !== "required" && !target.dedicated;
+        if (!waitable) this.#start(userId, request, data.input, gateOpen, verified, gate, session, target, resultDelivery, images, options);
+        else if (!this.#awaitingExecutor.has(request.requestId) && !this.#shutdownStarted) this.#awaitExecutor(userId, request.requestId, target as ExecTarget, (nextGate, nextVerified, fresh) => this.#start(userId, fresh, data.input, nextGate === "open", nextVerified, nextGate, session, target, resultDelivery, images, options));
+      }
       else if (this.#execution === null) this.#note({ userId, requestId: request.requestId }, "task.not_started", "任务已保留，但此实例没有配置执行功能", { reason: "execution_not_configured" }, "warn");
       return this.#view(userId, request.requestId);
     });
@@ -3269,6 +3288,42 @@ export class PersonalToolsService implements PersonalHttpService {
     catch (error) { throw error instanceof PersonalControlError ? error : new PersonalControlError("team_unavailable", "team lookup failed"); }
     if (team === null && data.team !== undefined) throw new PersonalControlError("team_unavailable", "the requested team did not resolve");
     try { return serializeTeamContext(team); } catch { throw new PersonalControlError("team_unavailable", "the team snapshot is invalid"); }
+  }
+
+  /**
+   * Bounded wait for the shared local executor, then the ordinary start (or the ordinary refusal). Holds no lock and no admission slot:
+   * the request is already admitted, the caller already has its view, and other tasks admit and start meanwhile. Ends early when the
+   * task is cancelled or the service shuts down. Two trace steps tell the owner why the run started late.
+   */
+  #awaitExecutor(userId: string, requestId: string, target: ExecTarget, start: (gate: string, verified: boolean, request: PersonalAdmittedRequest) => void): void {
+    const ids = { userId, requestId };
+    this.#awaitingExecutor.add(requestId);
+    this.#note(ids, "task.waiting_for_executor", "执行服务正在重新连接，任务等待它就绪后开始", { reason: PERSONAL_EXECUTOR_UNAVAILABLE, wait_ms: this.#executorWaitMs });
+    const over = (): boolean => {
+      if (this.#shutdownStarted || this.#tracked.has(requestId)) return true;
+      try { return this.#store.readRequest(userId, requestId).revokedAt !== null; } catch { return true; }
+    };
+    const live = (): boolean => { try { return target.link()?.isLive() === true; } catch { return false; } };
+    void (async () => {
+      try {
+        const began = Date.now();
+        const deadline = began + this.#executorWaitMs;
+        while (!live()) {
+          if (over()) return;
+          const left = deadline - Date.now();
+          if (left <= 0) break;
+          await new Promise<void>((resolve) => { const timer = setTimeout(resolve, Math.min(LOCAL_EXECUTOR_POLL_MS, left)); timer.unref?.(); });
+        }
+        if (over()) return;
+        if (live()) this.#note(ids, "task.executor_connected", "执行服务已连接，任务开始", { waited_ms: Date.now() - began });
+        const gate = await this.#gate(target);
+        const verified = gate === "open" && (!this.#rehearsal || this.#executor === null || await this.#executionTrusted(target));
+        if (over()) return;
+        // No await from here: the same synchronous reserve-track-submit step as an immediate start.
+        start(gate, verified, this.#store.readRequest(userId, requestId));
+      } catch (error) { this.#noteFailure(ids, "run.reserve_failed", "任务未开始：等待执行服务时出错", error); }
+      finally { this.#awaitingExecutor.delete(requestId); }
+    })();
   }
 
   #start(userId: string, request: PersonalAdmittedRequest, message: string, gateOpen: boolean, verified: boolean, gate: string = gateOpen ? "open" : "closed", session?: { key: string }, target: ExecTarget | "required" | null = null, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { files?: readonly RuntimeFileAttachment[]; delegation?: TaskDelegation; schedule?: ScheduleOrigin; deadlineCapAt?: number | null; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" }; dryRun?: boolean }): void {
@@ -5872,6 +5927,7 @@ export class PersonalToolsService implements PersonalHttpService {
       if (tracked !== undefined && tracked.final === null && phase !== "closed") return "running";
     }
     if (!tracked) {
+      if (this.#awaitingExecutor.has(request.requestId) && !revoked) return "running";
       const ended = this.#finals.get(request.requestId)?.final;
       if (ended !== undefined) return revoked && ended !== "completed" ? "cancelled" : ended;
       const persisted = this.#runEventLog.finalStatus(request.requestId);
