@@ -56,7 +56,8 @@ function fixture(options: { mode?: "local" | "isolated"; waitMs?: number; liveAf
 
 describe("a run admitted while the local executor is not connected", () => {
   test("starts once the executor connects, with a trace step before and after the wait", async () => {
-    const f = fixture({ liveAfterMs: 300, waitMs: 5_000 });
+    // The executor connects when the test says so, not after a wall-clock delay: a slow first admission must not find it already live.
+    const f = fixture({ waitMs: 5_000 });
     const body = f.body();
     const created = await f.service.createTask(A, body);
     const id = created.request.requestId;
@@ -64,6 +65,9 @@ describe("a run admitted while the local executor is not connected", () => {
     expect(f.state.dispatches).toBe(0);
     // A retried create during the wait is the same task and does not start a second wait.
     expect((await f.service.createTask(A, body)).request.requestId).toBe(id);
+    await Bun.sleep(150);
+    expect(f.state.dispatches).toBe(0);
+    f.state.live = true;
     await until(() => f.state.dispatches === 1);
     const kinds = await f.kinds(id);
     expect(kinds.filter((k) => k === "task.waiting_for_executor")).toHaveLength(1);
