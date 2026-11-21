@@ -155,3 +155,8 @@ P0-1 → P0-5 → P0-2/P0-3 → P0-4/P0-7 → P0-6 → P1-4（先有尺子）→
 | P2-5 群记忆默认 | 已实现 | `group-memory-basic` 主线默认开（档案 + 记住）；observer / Dream / 工具 / 候选在 `group-memory` |
 
 未做：KnowLoom 向量召回（按决策本轮不做）；群线原子事实（按决策只改个人线）；memoryPort 接入 RuntimeHost（需 Runtime 支持宿主治理的只读端口）。
+
+---
+
+2026-11-21 补记：本文 §1 的各表写于 P0–P2 之前，不反映现状，也不反映 2026-11-21 一轮的改动（Agent 侧记忆操作、个人模式的记忆维护、入站 A2A 隔离、Runtime 已批准记忆索引等）。
+当前状态与“Aerie 与 VoxLoom 不统一存储、不把 Runtime 记忆工具接进 VoxLoom”的决定见 [2026-11-21-agent-memory-unification-design.md](2026-11-21-agent-memory-unification-design.md)。
