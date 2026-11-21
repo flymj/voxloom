@@ -3307,13 +3307,7 @@ export class PersonalToolsService implements PersonalHttpService {
     void (async () => {
       try {
         const began = Date.now();
-        const deadline = began + this.#executorWaitMs;
-        while (!live()) {
-          if (over()) return;
-          const left = deadline - Date.now();
-          if (left <= 0) break;
-          await new Promise<void>((resolve) => { const timer = setTimeout(resolve, Math.min(LOCAL_EXECUTOR_POLL_MS, left)); timer.unref?.(); });
-        }
+        await this.#pollLive(live, over);
         if (over()) return;
         if (live()) this.#note(ids, "task.executor_connected", "执行服务已连接，任务开始", { waited_ms: Date.now() - began });
         const gate = await this.#gate(target);
@@ -3324,6 +3318,40 @@ export class PersonalToolsService implements PersonalHttpService {
       } catch (error) { this.#noteFailure(ids, "run.reserve_failed", "任务未开始：等待执行服务时出错", error); }
       finally { this.#awaitingExecutor.delete(requestId); }
     })();
+  }
+
+  /** Polls until `live()` holds, `over()` holds or the local-executor budget is spent; the caller re-checks both. */
+  async #pollLive(live: () => boolean, over: () => boolean): Promise<void> {
+    const deadline = Date.now() + this.#executorWaitMs;
+    while (!live()) {
+      if (over()) return;
+      const left = deadline - Date.now();
+      if (left <= 0) return;
+      await new Promise<void>((resolve) => { const timer = setTimeout(resolve, Math.min(LOCAL_EXECUTOR_POLL_MS, left)); timer.unref?.(); });
+    }
+  }
+
+  /**
+   * First dispatch of a run. The link refuses with `executor_unavailable` before anything is sent when its session is gone, which for the
+   * shared local executor happens when `voxloom up` replaces the child between the admission gate and the dispatch. That refusal is
+   * waited out once within the same bounded budget and dispatched again; every other error, a continuation and any other executor
+   * are passed through unchanged.
+   */
+  async #dispatchRiding(tracked: Tracked, link: PersonalExecutorLink, input: Parameters<PersonalExecutorLink["dispatchRun"]>[0], continuing: boolean): ReturnType<PersonalExecutorLink["dispatchRun"]> {
+    try { return await link.dispatchRun(input); }
+    catch (error) {
+      const target = tracked.target;
+      const retry = !continuing && (error as { code?: unknown } | null)?.code === "executor_unavailable" && this.#executorWaitMs > 0
+        && this.#executor?.mode === "local" && target !== null && !target.dedicated && !this.#shutdownStarted && !this.#revoked(tracked);
+      if (!retry) throw error;
+      const began = Date.now();
+      this.#note(tracked, "task.waiting_for_executor", "执行服务正在重新连接，任务等待它就绪后开始", { reason: PERSONAL_EXECUTOR_UNAVAILABLE, wait_ms: this.#executorWaitMs });
+      const live = (): boolean => { try { return target!.link()?.isLive() === true; } catch { return false; } };
+      await this.#pollLive(live, () => this.#shutdownStarted || this.#revoked(tracked));
+      if (this.#shutdownStarted || this.#revoked(tracked) || !live()) throw error;
+      this.#note(tracked, "task.executor_connected", "执行服务已连接，任务开始", { waited_ms: Date.now() - began });
+      return await link.dispatchRun(input);
+    }
   }
 
   #start(userId: string, request: PersonalAdmittedRequest, message: string, gateOpen: boolean, verified: boolean, gate: string = gateOpen ? "open" : "closed", session?: { key: string }, target: ExecTarget | "required" | null = null, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { files?: readonly RuntimeFileAttachment[]; delegation?: TaskDelegation; schedule?: ScheduleOrigin; deadlineCapAt?: number | null; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" }; dryRun?: boolean }): void {
@@ -4850,7 +4878,7 @@ export class PersonalToolsService implements PersonalHttpService {
       // executor is called, the owner can still close the unused reserved slot.
       tracked.executionAttempted=true;
       tracked.ownerLink=link;
-      const dispatch = link.dispatchRun(dispatchInput);
+      const dispatch = this.#dispatchRiding(tracked, link, dispatchInput, continuing);
       delete tracked.authorityNext; // the dispatch carries its own copy
       tracked.dispatching = dispatch.then(() => undefined, () => undefined);
       let started: Awaited<typeof dispatch>;

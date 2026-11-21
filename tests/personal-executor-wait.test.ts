@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ExecutorLinkError } from "../src/executor/link-server.ts";
 import { LOCAL_EXECUTOR_WAIT_MS, PERSONAL_EXECUTOR_UNAVAILABLE, PersonalToolsService, type PersonalExecutorLink } from "../src/accounts/personal-tools/service.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { writeProvisionsRoot } from "../src/config/provisions.ts";
@@ -15,7 +16,7 @@ const cleanups: Array<() => void> = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) { try { cleanup(); } catch { /* best effort */ } } });
 const until = async (check: () => boolean | Promise<boolean>) => { for (let i = 0; i < 500; i += 1) { if (await check()) return; await Bun.sleep(10); } throw new Error("timeout"); };
 
-function fixture(options: { mode?: "local" | "isolated"; waitMs?: number; liveAfterMs?: number | null; dedicated?: boolean } = {}) {
+function fixture(options: { mode?: "local" | "isolated"; waitMs?: number; liveAfterMs?: number | null; dedicated?: boolean; refuseDispatches?: number; startLive?: boolean } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "personal-executor-wait-"))); cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const paths = resolvePaths(root);
   writeProvisionsRoot(root, { schemaVersion: 1, revision: 1, channels: [], providers: [
@@ -24,10 +25,10 @@ function fixture(options: { mode?: "local" | "isolated"; waitMs?: number; liveAf
   const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
   const agent = registry.createAgent({ displayName: "Assistant", modelId: "fixture.model", instructions: "Be brief." });
   const t0 = Date.now();
-  const state = { live: false, dispatches: 0, polls: 0, binds: [] as Array<(ids: { runtimeRunId: string; executionRunId: string }) => Promise<string>>, never: Promise.withResolvers<{ status: string }>() };
+  const state = { live: options.startLive === true, refused: 0, dispatches: 0, polls: 0, binds: [] as Array<(ids: { runtimeRunId: string; executionRunId: string }) => Promise<string>>, never: Promise.withResolvers<{ status: string }>() };
   const link: PersonalExecutorLink = {
     isLive: () => { state.polls += 1; return state.live || (options.liveAfterMs != null && Date.now() - t0 >= options.liveAfterMs); },
-    dispatchRun: async (args) => { state.dispatches += 1; state.binds.push(args.personal!.bind); return { runRef: `ref-${state.dispatches}`, runtimeRunId: "rt", taskId: "task" }; },
+    dispatchRun: async (args) => { if (state.refused < (options.refuseDispatches ?? 0)) { state.refused += 1; state.live = false; setTimeout(() => { state.live = true; }, 250); throw new ExecutorLinkError("executor_unavailable"); } state.dispatches += 1; state.binds.push(args.personal!.bind); return { runRef: `ref-${state.dispatches}`, runtimeRunId: "rt", taskId: "task" }; },
     resumeRun: async () => ({ runtimeRunId: "rt", taskId: "task" }),
     runStatus: async () => ({ status: "completed" }),
     cancelRun: async () => {},
@@ -118,5 +119,20 @@ describe("a run admitted while the local executor is not connected", () => {
     const created = await f.service.createTask(A, f.body());
     expect(created.status).toBe("unavailable");
     expect(await f.kinds(created.request.requestId)).toEqual(["task.not_started"]);
+  });
+  test("the session dropping between the gate and the dispatch is waited out once and dispatched again", async () => {
+    const f = fixture({ startLive: true, refuseDispatches: 1, waitMs: 5_000 });
+    const id = (await f.service.createTask(A, f.body())).request.requestId;
+    await until(() => f.state.dispatches === 1);
+    const kinds = await f.kinds(id);
+    expect(kinds.filter((k) => k === "task.waiting_for_executor")).toHaveLength(1);
+    expect(kinds.indexOf("task.executor_connected")).toBeGreaterThan(kinds.indexOf("task.waiting_for_executor"));
+    expect(kinds).not.toContain("run.error");
+  });
+  test("a link that keeps refusing the dispatch fails the run as before after the budget", async () => {
+    const f = fixture({ startLive: true, refuseDispatches: 1_000, waitMs: 400 });
+    const id = (await f.service.createTask(A, f.body())).request.requestId;
+    await until(async () => (await f.service.task(A, id)).status === "failed");
+    expect(f.state.dispatches).toBe(0);
   });
 });
