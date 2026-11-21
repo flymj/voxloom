@@ -708,7 +708,16 @@ export class AgentApiHttp {
           try {
             while (!closed) {
               let page = service.taskEventsPage(principal.userId, taskId, cursor, 500);
-              if (page.expired) { send(`event: ${AGENT_API_SSE.errorEvent}\ndata: ${JSON.stringify({ code: "events_expired" })}\n\n`); break; }
+              if (page.expired) {
+                // A stream opened before the run wrote its first event finds no log yet. With nothing delivered and the run not
+                // terminal that is "not started", not "expired": wait for the first event instead of ending the stream.
+                if (cursor === 0 && !isTerminalTask((await service.task(principal.userId, taskId)).status)) {
+                  if (Date.now() - lastWrite >= AGENT_API_SSE.keepaliveMs) { send(": keepalive\n\n"); lastWrite = Date.now(); }
+                  await Bun.sleep(AGENT_API_SSE.pollMs);
+                  continue;
+                }
+                send(`event: ${AGENT_API_SSE.errorEvent}\ndata: ${JSON.stringify({ code: "events_expired" })}\n\n`); break;
+              }
               // The task view is a heavier read than a log page: while idle, look for a terminal status once a second.
               if (page.events.length === 0 && Date.now() - statusAt >= AGENT_API_SSE.statusMs && (statusAt = Date.now()) > 0
                 && isTerminalTask((await service.task(principal.userId, taskId)).status)) {
