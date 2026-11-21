@@ -114,7 +114,7 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
         parameters: { type: "object", additionalProperties: false, required: ["id"], properties: { id: { type: "string", minLength: 1, maxLength: 128 } } },
       },
       memory_note: {
-        description: "把一条以后还会有用的事实记到你自己的长期记忆（偏好、决定及原因、约定、有效的做法；一条一件事，1–1000 字）。记下的是待确认的记忆，不会直接成为所有者确认过的记忆；所有者可以在记忆页查看、确认或忘记。不要记任务进度、临时状态、猜测或任何凭据——含凭据的内容会被拒绝。同一条消息重试保持同一 idempotency_key。status：noted 已记下，duplicate 已有相同记忆，rejected 未记下（reason 是固定代码，不会回显原文）。每次运行最多 5 条。",
+        description: "把一条以后还会有用的事实记到你自己的长期记忆（偏好、决定及原因、约定、有效的做法；一条一件事，1–1000 字）。记下的是待确认的记忆，不会直接成为所有者确认过的记忆；所有者可以查看、确认或忘记。不要记任务进度、临时状态、猜测或任何凭据——含凭据的内容会被拒绝。同一条消息重试保持同一 idempotency_key。status：noted 已记下，duplicate 已有相同记忆，rejected 未记下（reason 是固定代码，不会回显原文；permission_or_rule 表示这是规则、权限或硬性要求类的话，不能自动记下，请如实告诉用户需要由所有者自己明确确认，不要换个说法重试）。每次运行最多 5 条。",
         parameters: { type: "object", additionalProperties: false, required: ["text", "idempotency_key"], properties: { text: { type: "string", minLength: 1, maxLength: 1000 }, idempotency_key: { type: "string", pattern: "^[A-Za-z0-9_-]{1,64}$" } } },
       },
       send_dingtalk_message: {

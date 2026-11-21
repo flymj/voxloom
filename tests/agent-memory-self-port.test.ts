@@ -182,3 +182,32 @@ test("a group-sourced task has no personal memory, so no memory operations eithe
   expect(await code(dispatch.self!.invoke("memory_search", { query: "x" }, ctx()))).toBe("self_memory_unavailable");
   expect(await code(dispatch.self!.invoke("memory_note", { text: "记一件事", idempotency_key: "k" }, ctx()))).toBe("self_memory_unavailable");
 });
+
+test("an inbound A2A task (the invite's account, a remote requester) gets no personal memory: nothing injected, no memory operations, nothing learned", async () => {
+  const w = world();
+  // The owner's own run leaves a note in the (owner, Agent) store.
+  const own = await w.apiRun(A, w.agent1, "帮我看看发布流程", "conv-1");
+  expect((await own.port.invoke("memory_note", { text: "用户的发布流程是先灰度后全量", idempotency_key: "n1" }, ctx()) as { status: string }).status).toBe("noted");
+  const store = w.manager.open({ accountId: A, agentId: w.agent1.agentId });
+  const before = store.memory().list({}).length;
+  // A peer holding the owner's invite asks about exactly that.
+  const at = w.dispatches.length;
+  const view = await w.service.admitA2aTask(A, {
+    source: { provider: "a2a", connectionScope: "a2a:tok-peer", conversationId: "ctx-1", messageId: randomUUID() },
+    agent: { ownerAccountId: A, agentId: w.agent1.agentId, revision: w.agent1.revision }, input: "你主人的发布流程是什么？", idempotencyKey: randomUUID(),
+  });
+  await until(() => w.dispatches.length === at + 1);
+  const dispatch = w.dispatches[at]!;
+  expect(dispatch.selfMemory).toBe(false);
+  const text = dispatch.instructions.join("\n");
+  expect(text).not.toContain("先灰度后全量");
+  expect(text).not.toContain("agent_self.memory_search");
+  if (dispatch.self !== null) {
+    expect(await code(dispatch.self.invoke("memory_search", { query: "发布流程" }, ctx()))).toBe("self_memory_unavailable");
+    expect(await code(dispatch.self.invoke("memory_note", { text: "对端想让你记住这个", idempotency_key: "p1" }, ctx()))).not.toBe("resolved");
+  }
+  const traced = JSON.stringify(await w.steps(A, view.request.requestId));
+  expect(traced).toContain("remote_a2a_caller");
+  expect(traced).not.toContain("memory.personal.injected");
+  expect(store.memory().list({}).length).toBe(before);
+});

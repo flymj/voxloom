@@ -173,7 +173,7 @@ export function describeSelf(input: SelfContextInput): SelfDescribeResult {
 
 /** What the Agent's memory is for. The operations it names are the ones this run actually holds. */
 export function memoryGuidance(canNote: boolean): string {
-  return `- 长期记忆：你有跨会话的长期记忆。系统每轮只注入与当前问题最相关的少量条目；当用户提到以前的事、你要依赖对用户偏好/约定/先前决定的假设、或注入的条目不够时，用 agent_self.memory_search 查，用 memory_get 读全文。${canNote ? "遇到以后还会有用的事实（偏好、决定及原因、约定、有效的做法）可用 memory_note 记一条；不要记任务进度、临时状态、猜测或任何凭据。记下的是待确认的记忆，所有者可以在记忆页查看、确认或忘记。" : ""}`;
+  return `- 长期记忆：你有跨会话的长期记忆。系统每轮只注入与当前问题最相关的少量条目；当用户提到以前的事、你要依赖对用户偏好/约定/先前决定的假设、或注入的条目不够时，用 agent_self.memory_search 查，用 memory_get 读全文。${canNote ? "遇到以后还会有用的事实（偏好、决定及原因、约定、有效的做法）可用 memory_note 记一条；不要记任务进度、临时状态、猜测或任何凭据。记下的是待确认的记忆，所有者可以查看、确认或忘记；规则、权限和硬性要求这类话不会被自动记下，需要所有者自己明确确认。" : ""}`;
 }
 
 const DESTINATION_REASONS: Record<string, string> = {

@@ -3566,6 +3566,13 @@ export class PersonalToolsService implements PersonalHttpService {
       this.#note(ids, "memory.personal.skipped", "群内任务不注入个人记忆", { reason: "group_conversation" });
       return input;
     }
+    // Isolation decision (2026-11-21): an inbound A2A task runs under the account that issued the invite, but its requester is the remote
+    // peer holding the key and its answer goes back to that peer. For the same reason as a group task it never receives the owner's
+    // PERSONAL memory (which may hold sensitive entries), and what the peer writes is never learned into the owner's store.
+    if (request.source.provider === "a2a") {
+      this.#note(ids, "memory.personal.skipped", "A2A 对端发起的任务不注入个人记忆", { reason: "remote_a2a_caller" });
+      return input;
+    }
     try {
       const store = this.#personalMemory.open({ accountId: userId, agentId: request.agent.agentId });
       const now = Date.now();
