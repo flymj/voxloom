@@ -1845,6 +1845,22 @@ describe("bind lifecycle (stub link)", () => {
     expect(kinds.slice(-3)).toEqual(["run.gate_closed:personal_boundary_unverified", "run.error:executor_unavailable", "task.finished:executor_unavailable"]);
   });
 
+  test("a local workspace preparation failure closes its slot before any executor dispatch", async () => {
+    const f = stubFixture();
+    const partition = spyOn(f.service, "channelSessionPartition").mockImplementation(() => { throw new Error("unable to open database file"); });
+    cleanups.push(() => partition.mockRestore());
+    const input = channelInput(f);
+    const task = await f.service.admitChannelTask(A, { ...input,
+      installation: { installationId: randomUUID(), hostAccountId: A, conversationKind: "group" },
+    });
+    const id = task.request.requestId;
+    await until(async () => (await f.service.task(A, id)).status === "failed");
+    expect(f.state.dispatches).toHaveLength(0);
+    expect(f.side.runtimeSlotPhase(A, id)).toBe("closed");
+    await f.service.cancelTask(A, id);
+    expect((await f.service.channelTaskOutcome(A, id)).status).toBe("cancelled");
+  });
+
   test("the gate closing while a run is parked: the reply fails the task and cancels the executor-side run first", async () => {
     let open = true;
     const f = stubFixture(() => open);

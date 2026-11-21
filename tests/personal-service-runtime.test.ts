@@ -148,7 +148,9 @@ test("channel followups bind task owner and immutable source before same-run del
     expect(calls).toHaveLength(1);
     release.resolve();
     for (let i=0;i<100 && !["completed","failed","cancelled"].includes((await service.task(A,id)).status);i++) await Bun.sleep(10);
+    await service.cancelTask(A, id);
     // This stub never binds a durable Runtime assignment. Closure cannot falsely prove that its input was unconsumed.
+    // Revocation must also retain a source that already reached Runtime.
     await expect(service.steerChannelTask(A,id,source,async route=>{routed.push(route);})).rejects.toThrow("followup_receipt_unknown");
     expect(recovered).toEqual([]);
     expect(calls).toHaveLength(1);

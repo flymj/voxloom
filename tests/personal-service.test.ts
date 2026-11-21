@@ -60,6 +60,18 @@ test("service rejects changed admission or policy and unavailable policy before 
   expect(await f.service.tasks(A, 100)).toHaveLength(1);
 });
 
+test("a followup refused by a cancelled task is explicitly unconsumed instead of stranded awaiting a receipt", async () => {
+  const f = fixture();
+  const task = await f.service.createTask(A, f.input);
+  const id = task.request.requestId;
+  await f.service.cancelTask(A, id);
+  const followup = { id: "after-cancel", text: "Keep the SAIL ecosystem items" };
+  expect(await f.service.steerChannelTask(A, id, followup)).toEqual({ status: "unconsumed", followupId: "after-cancel" });
+  expect(await f.service.steerChannelTask(A, id, followup)).toEqual({ status: "unconsumed", followupId: "after-cancel" });
+  await expect(f.service.steerChannelTask(B, id, followup)).rejects.toMatchObject({ code: "NOT_FOUND" });
+  await expect(f.service.steerChannelTask(A, id, { ...followup, text: "Changed source" })).rejects.toMatchObject({ code: "CONFLICT" });
+});
+
 test("disabled caller never admits and unavailable rehearsal account hosts preserve cached states", async () => {
   const f = fixture(true); const task = await f.service.createTask(A, f.input);
   // Rehearsal explicitly omits account hosts. The real installed package permits an owned stored session,
