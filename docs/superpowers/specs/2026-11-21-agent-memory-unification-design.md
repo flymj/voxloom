@@ -143,7 +143,7 @@
 | `cli-tui/test/v2-memory-notice.test.ts` | 12 通过 |
 | `cli-tui/test/v2-memory-auto-evolve-setting.test.ts` | 未运行：`cli-tui` 缺依赖 `effect`（本机未安装） |
 
-### 7.3 VoxLoom（提交 `29a04223`、`8bdf5534`、`680b4243`、`00c2851d`、`d414af4c`、`28713dc4`、`f0f0b006`）
+### 7.3 VoxLoom（提交 `29a04223`、`8bdf5534`、`680b4243`、`00c2851d`、`d414af4c`、`28713dc4`、`f0f0b006`、`2661ee95`）
 
 每个文件单独一次 `bun test tests/<文件>`（Bun 1.3.14；整仓 `bun test` 在本机有已知的环境性失败与级联，不用它判断）。
 
@@ -156,13 +156,13 @@
 | `personal-memory-wiring`、`personal-memory-service`、`memory-service`、`person-scope`、`voxloom-memory-port`、`memory-runtime-isolation`、`outcome-memory-personal`、`fact-extractor` | 20、16、15、36、6、3、3、21 通过 |
 | `dream-scheduler`、`dream-service`、`personal-memory-hygiene`、`memory-b1-personal-dream`、`personal-dream-identity`、`dream-report` | 6、9、5、16、6、8 通过 |
 | `run-authority-invariants`、`agent-a2a-inbound`、`a2a-pm-scenario`、`a2a-handrolled-peer`、`agent-api-a2a`、`agent-call-a2a` | 54、26、3、16、1、38 通过 |
-| `personal-executor-wait`（新：假链路，`isLive` 在 N 毫秒后为真则启动且有两步轨迹；永不在线则预算耗尽后照旧拒绝；等待中取消；隔离或专属 executor 立即拒绝；预算为 0 不等待；派发被 `executor_unavailable` 拒绝后重派一次 / 一直拒绝则照旧失败） | 8 通过 |
+| `personal-executor-wait`（新：假链路，`isLive` 在 N 毫秒后为真则启动且有两步轨迹；永不在线则预算耗尽后照旧拒绝；等待中取消；隔离或专属 executor 立即拒绝；预算为 0 不等待；派发被 `executor_unavailable` 拒绝后重派一次 / 一直拒绝则照旧失败） | 8 通过。初版用墙钟延迟让假链路上线，冷启动时偶发失败（7 次中 2 次）；`2661ee95` 改为测试显式上线后连续 8 次全过 |
 | `personal-executor-routing`、`personal-executor-dedicated`、`personal-executor-agent-call`（既有的 `personal_executor_unavailable` 断言在隔离模式下立即拒绝，未改动任何既有测试） | 95、6、14 通过（routing 与 e2e 同时运行时曾有 1 个用例失败，单独重跑 95 通过） |
 | `agent-api`（含事件流新用例）、`agent-client` + `agent-api-contract` | 21 通过；19 通过 |
 | `personal-up-e2e`、`personal-no-web-ui`、`personal-host-env` | 3、3、8 通过 |
 | **真实 executor**：`VOXLOOM_PROVIDER_SKILLS_DIR=<seed> bun test tests/workbench-private-task-e2e.test.ts`（脚本化模型经真实 executor 子进程调用 `agent_self.memory_note` 再 `memory_search`；没有记忆库的运行不被授予） | 21 通过，0 失败（对接新 Runtime `8428d566` 后重跑） |
 | `bun run typecheck` | server 与 workbench-client 各 1 个错误：`src/plugins/builtin-packages.ts(44,13)` TS2322，该文件本轮未改动，基线既有；console、workbench-ime 无错误 |
-| `VOXLOOM_FEATURES=a2a,group-memory-basic,outcome-memory,personal-memory bun run compile`（Bun 1.4.2） | 通过，产物 `dist/voxloom-a2a+group-memory-basic+outcome-memory+personal-memory`；`version --json` 报 `sourceRevision 680b4243…`、`runtimeRevision 8428d566…`、`sourceDirty false`。之后的两个提交只改事件流，未重新编译 |
+| `VOXLOOM_FEATURES=a2a,group-memory-basic,outcome-memory,personal-memory bun run compile`（Bun 1.4.2） | 通过，产物 `dist/voxloom-a2a+group-memory-basic+outcome-memory+personal-memory`；`version --json` 报 `sourceRevision 2661ee95…`、`runtimeRevision d3307226…`、`sourceDirty false`。这是含全部代码改动的提交；其后只有文档提交。编译前需先 `bun install --frozen-lockfile` 刷新安装的 Runtime 副本，否则构建脚本会因副本与同级 Runtime 不一致而拒绝 |
 | 编译产物在临时数据目录 `up --json --port 0` | `ready`，executor `connected`，无记忆维护报错；随后停止并删除目录 |
 
 说明：生成包新鲜度检查（Console / Workbench client / IME）在 Bun 1.4.2 下全部通过，1.3.14 下全部报过期，1.4.4 下 Workbench client 报过期；这与本轮改动无关（三者源码未动），编译请用 1.4.2。
