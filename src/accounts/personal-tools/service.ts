@@ -1,7 +1,8 @@
 import { renderRunInput, stripRenderedContext } from "../../agents/api/context.ts";
 import { OwnerMessageHost } from "./owner-message.ts";
 import { createPersonalMemoryService, type PersonalMemoryService, type PersonalMemoryServiceOptions } from "../../knowledge/personal-memory-service.ts";
-import type { MemoryStores } from "../../memory/memory-service.ts";
+import { PersonalMemoryError, type MemoryStores } from "../../memory/memory-service.ts";
+import { AGENT_MEMORY_BUDGET, agentMemoryGet, agentMemoryNote, agentMemorySearch, type AgentMemoryNoteResult } from "../../memory/agent-memory.ts";
 import type { TaskConnectorCreatePort, TaskConnectorToolPort } from "../../task-connector/tool-protocol.ts";
 import { loopConversationKey } from "../../loops/channel-steering.ts";
 import { createLoopExecutionPort, loopView } from "../../loops/execution-port.ts";
@@ -162,7 +163,7 @@ import { annotateMcpApprovalItems, runMcpOperation } from "./self-mcp.ts";
 import { APP_CHANGE_REQUEST, isToolUndo, SelfApprovalError, type SelfApprovalErrorCode, SelfApprovals, type ChangeUndo, type ChangeView, type ToolUndo, type FrozenSelfChange, type SelfApprovalState } from "./self-approvals.ts";
 import { runScheduleOperation } from "./self-schedule.ts";
 import type { PersonalScheduleStore } from "./schedule-store.ts";
-import { twinContextArgsSchema } from "./self-protocol.ts";
+import { twinContextArgsSchema, memoryGetArgsSchema, memoryNoteArgsSchema, memorySearchArgsSchema, MEMORY_NOTE_REFUSED_PROVIDERS, MEMORY_OPERATIONS, type MemoryOperation } from "./self-protocol.ts";
 import { MCP_OPERATIONS, SCHEDULE_OPERATIONS, type McpOperation } from "./self-protocol.ts";
 import { DINGTALK_MESSAGE_OPERATIONS, dingTalkMessageArgsSchema, dingTalkMessageStatusArgsSchema, type DingTalkMessageArgs, type DingTalkMessageResult } from './dingtalk-message-protocol.ts';
 import { invokeAgentSkills, type InvokeAgentSkills } from "./self-skills.ts";
@@ -458,6 +459,8 @@ interface Tracked {
   personal?: { store: WorkspaceStore; accountId: string; agentOwnerId: string; agentId: string; question: string; seq: number; candidateIds: string[]; learned: boolean; recordedOutcomes?: boolean; sourceForgetEpoch: number;
     /** C1: skill drafts listed in this run's offer block; marked offered when the run is bound. */
     offeredDrafts?: string[] };
+  /** Agent-called memory operations of this run: per-run call counts and the receipts of notes by idempotency key (counts only; never content). */
+  agentMemory?: { search: number; get: number; note: number; notes: Map<string, AgentMemoryNoteResult> };
   /** Executor mode: the executor chosen at start (dispatch, resume, status, cancel, await, release all use it). Null in-process. */
   target: ExecTarget | null;
   knowledge?: PersonalKnowledgeLease;
@@ -1336,6 +1339,10 @@ export class PersonalToolsService implements PersonalHttpService {
     if (this.#execution?.mcp !== undefined) for (const op of MCP_OPERATIONS) ops.add(op);
     if (this.#invokeAgentSkills !== undefined) for (const op of ["info", "list", "install", "enable"]) ops.add(`host_skills.${op}`);
     if (this.#admin !== null) for (const tool of [...chatControlTools(), ...chatOperatorTools()]) ops.add(chatOperationName(tool.name));
+    // The run's own personal memory store was bound at start (feature on, not group-sourced, not delegated, not a dry run).
+    if (tracked?.personal !== undefined && tracked.sharedPlugins == null && !this.#rehearsal && this.personalMemoryService() !== null && !this.#mcpEntries.isGuest(principalAccountId(tracked.authority))) {
+      for (const op of MEMORY_OPERATIONS) ops.add(op);
+    }
     if (tracked?.sharedPlugins != null) {
       ops.delete("update_config");
       for (const op of MCP_OPERATIONS) ops.delete(op);
@@ -3398,6 +3405,8 @@ export class PersonalToolsService implements PersonalHttpService {
         tracked.maxWallSeconds = Math.max(5, Math.min(tracked.maxWallSeconds ?? Infinity, Math.floor((tracked.deadlineCapAt - Date.now()) / 1000)));
         input = { ...input, limits: { ...input.limits, max_wall_seconds: tracked.maxWallSeconds } };
       } tracked.input = input; this.#adoptBuilt(tracked, request, built, delegation);
+      // The run holds a memory store now (bound by #withPersonalMemory above): restate 「关于你自己」 with the memory operations it really has.
+      if (tracked.personal !== undefined) { input = this.#withMemorySelfOperations(tracked, request, input); tracked.input = input; }
       if (delegation !== null && tracked.self !== null) {
         input = { ...input, instructions: input.instructions.map(section => section.startsWith("关于你自己\n") ? this.#selfSection(tracked) : section) };
         tracked.input = input;
@@ -3606,6 +3615,65 @@ export class PersonalToolsService implements PersonalHttpService {
       this.#noteFailure(ids, "memory.personal.error", "个人记忆不可用，本次运行不使用", error, "warn");
       return input;
     }
+  }
+
+  /** The run now holds a memory store: the 「关于你自己」 section is restated with the memory operations this run really has. */
+  #withMemorySelfOperations(tracked: Tracked, request: PersonalAdmittedRequest, input: GenericRunInput): GenericRunInput {
+    if (tracked.self === null) return input;
+    this.#refreshSelfOperations(tracked, request);
+    const render = (text: string): string => text.startsWith("关于你自己\n") ? this.#selfSection(tracked) : text;
+    return { ...input, instructions: input.instructions.map(render),
+      ...(input.instructionBlocks === undefined ? {} : { instructionBlocks: input.instructionBlocks.map(block => ({ ...block, text: render(block.text) })) }) };
+  }
+
+  /**
+   * agent_self.memory_search / memory_get / memory_note. The store is the run's own (principal account x this Agent, plus the same
+   * account's person layer for reads); no argument selects an account, Agent or store. Authorization is decided here, never in the executor.
+   */
+  async #agentMemory(tracked: Tracked, request: PersonalAdmittedRequest, operation: MemoryOperation, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const unavailable = (): never => { throw new SelfExecutionError("self_memory_unavailable"); };
+    const personal = tracked.personal;
+    const service = this.personalMemoryService();
+    let accountId: string;
+    try { accountId = principalAccountId(tracked.authority); } catch { return unavailable(); }
+    if (personal === undefined || service === null || this.#rehearsal || tracked.dryRun === true || personal.accountId !== accountId || personal.agentId !== request.agent.agentId
+      || this.#mcpEntries.isGuest(accountId) || !(await this.#selfUsable(tracked))) return unavailable();
+    if (operation === "memory_note" && MEMORY_NOTE_REFUSED_PROVIDERS.includes(request.source.provider)) throw new SelfExecutionError("self_delegated_run");
+    const scope = { accountId, agentId: request.agent.agentId };
+    const budget = tracked.agentMemory ??= { search: 0, get: 0, note: 0, notes: new Map() };
+    const fail = (error: unknown): never => { throw error instanceof SelfExecutionError ? error : new SelfExecutionError(error instanceof PersonalMemoryError && error.code === "invalid_arguments" ? "self_invalid_input" : "self_failed"); };
+    const now = Date.now();
+    try {
+      if (operation === "memory_search") {
+        const parsed = memorySearchArgsSchema.safeParse(args);
+        if (!parsed.success) throw new SelfExecutionError("self_invalid_input");
+        if (budget.search >= AGENT_MEMORY_BUDGET.search) throw new SelfExecutionError("self_memory_budget");
+        budget.search += 1;
+        const found = agentMemorySearch(service.memory, scope, parsed.data, now);
+        this.#note(tracked, "memory.agent.search", "Agent 检索了个人记忆", { results: found.results.length, truncated: found.truncated === true });
+        return found as unknown as Record<string, unknown>;
+      }
+      if (operation === "memory_get") {
+        const parsed = memoryGetArgsSchema.safeParse(args);
+        if (!parsed.success) throw new SelfExecutionError("self_invalid_input");
+        if (budget.get >= AGENT_MEMORY_BUDGET.get) throw new SelfExecutionError("self_memory_budget");
+        budget.get += 1;
+        const found = agentMemoryGet(service.memory, scope, parsed.data.id, now);
+        this.#note(tracked, "memory.agent.get", "Agent 读取了一条个人记忆", { found: found !== null });
+        if (found === null) throw new SelfExecutionError("self_memory_not_found");
+        return found as unknown as Record<string, unknown>;
+      }
+      const parsed = memoryNoteArgsSchema.safeParse(args);
+      if (!parsed.success) throw new SelfExecutionError("self_invalid_input");
+      const replay = budget.notes.get(parsed.data.idempotency_key);
+      if (replay !== undefined) return replay as unknown as Record<string, unknown>;
+      if (budget.note >= AGENT_MEMORY_BUDGET.note) throw new SelfExecutionError("self_memory_budget");
+      budget.note += 1;
+      const result = agentMemoryNote(service.memory, scope, { text: parsed.data.text, runId: tracked.requestId, idempotencyKey: parsed.data.idempotency_key, forgetEpoch: personal.sourceForgetEpoch }, now);
+      budget.notes.set(parsed.data.idempotency_key, result);
+      this.#note(tracked, "memory.agent.note", "Agent 记录了一条个人记忆", { status: result.status, ...("reason" in result ? { reason: result.reason } : {}) }, result.status === "rejected" ? "warn" : "info");
+      return result as unknown as Record<string, unknown>;
+    } catch (error) { return fail(error); }
   }
 
   #bindPersonalMemory(tracked: Tracked): void {
@@ -4478,6 +4546,7 @@ export class PersonalToolsService implements PersonalHttpService {
             this.#note(tracked, "task.self_management", "Owner 消息投递记录已更新", {operation, outcome:result.status});
             return result;
           }
+          if ((MEMORY_OPERATIONS as readonly string[]).includes(operation)) return await this.#agentMemory(tracked, request, operation as MemoryOperation, args);
           if (operation === "twin_context") {
             if (!(await usable()) || tracked.sharedPlugins !== null || live().agent.ownerAccountId !== principalAccountId(tracked.authority)) throw new SelfExecutionError("self_unavailable");
             const parsed = twinContextArgsSchema.safeParse(args);
@@ -4577,6 +4646,8 @@ export class PersonalToolsService implements PersonalHttpService {
             operations: selfOperationStatuses({ owned, sourceProvider, implemented: delegation !== null ? new Set(["describe"]) : this.#implementedSelfOperations(tracked), admin: this.#adminStatusInput(tracked, currentRequest.source, delegation !== null) }),
           });
         } } satisfies SelfExecutionPort,
+        // The run holds a bound personal memory store: the executor also grants agent_self.memory_* (decided here, never by the child).
+        ...(this.#implementedSelfOperations(tracked).has("memory_search") ? { selfMemory: true as const } : {}),
         // voxloom_admin: the control plane as the run's own account. Present only when the run is eligible; the port re-checks liveness per call.
         ...(() => {
           if (this.#adminRefusal(tracked, request.source, delegation !== null) !== null || this.#admin === null) return {};

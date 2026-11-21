@@ -57,14 +57,14 @@ const releases: Array<() => void> = [];
 afterEach(async () => { for (const release of releases.splice(0)) release(); const errors: unknown[] = []; for (const cleanup of cleanups.splice(0).reverse()) { try { await cleanup(); } catch (error) { errors.push(error); } } if (errors.length) throw new AggregateError(errors, "fixture cleanup failed"); });
 const tmp = (prefix: string) => { const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix))); cleanups.push(() => removeAccountTestRoot(dir)); return dir; };
 
-type Step = "search" | "ask" | "fail" | "hold" | "self" | "break";
+type Step = "search" | "ask" | "fail" | "hold" | "self" | "break" | "memory_note" | "memory_search";
 /** Stops a streamed model response until the test calls `upstream.go()`. */
 const HOLD = Symbol("hold");
 /** Scripted task text by tool-result count; terminal text is replayed as chunks during checked final delivery. */
 type Streams = Record<string, Record<number, Array<string | typeof HOLD>>>;
 /** Upstream script per marker found in the conversation text; the final answer is `Done <marker>` unless `streams` gives it text. */
 function fakeUpstream(scripts: Record<string, Step[]>, selfCall?: () => Record<string, unknown>, streams: Streams = {}, loop?: { url: string; commands?: string[] }) {
-  const log = { requests: [] as string[], deliveries: [] as string[], loopErrors: [] as string[] };
+  const log = { requests: [] as string[], deliveries: [] as string[], loopErrors: [] as string[], tools: new Set<string>() };
   let loopStep = 0;
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -128,6 +128,7 @@ function fakeUpstream(scripts: Record<string, Step[]>, selfCall?: () => Record<s
       }
       const text = JSON.stringify(body.messages);
       log.requests.push(text);
+      for (const tool of body.tools ?? []) log.tools.add(String(tool.function?.name ?? ""));
       const marker = Object.keys(scripts).filter((m) => text.includes(m)).sort((a, b) => text.lastIndexOf(b) - text.lastIndexOf(a))[0];
       const plan = marker === undefined ? undefined : scripts[marker]!;
       const index = body.messages.filter((m) => m.role === "tool").length;
@@ -136,8 +137,10 @@ function fakeUpstream(scripts: Record<string, Step[]>, selfCall?: () => Record<s
       if (step === "hold") await gate;
       const names = (body.tools ?? []).map((t) => String(t.function?.name ?? ""));
       const name = step === "search" ? names.find((n) => n.startsWith("personal_tools_execute")) : step === "ask" ? names.find((n) => n.startsWith("ask_user_question"))
-        : step === "self" ? names.find((n) => n.includes("update_config")) : undefined;
-      const args = step === "search" ? { actionId: "dws.doc.search", arguments: { query: "roadmap" } } : step === "self" ? selfCall?.() ?? {} : { prompt: "Which project?" };
+        : step === "self" ? names.find((n) => n.includes("update_config"))
+        : step === "memory_note" || step === "memory_search" ? names.find((n) => /agent.?self.*memory.?(note|search)/u.test(n) && n.includes(step === "memory_note" ? "note" : "search")) : undefined;
+      const args = step === "search" ? { actionId: "dws.doc.search", arguments: { query: "roadmap" } } : step === "self" ? selfCall?.() ?? {}
+        : step === "memory_note" ? { text: "团队的发布评审人是 Chen", idempotency_key: "e2e-note-1" } : step === "memory_search" ? { query: "发布评审人 Chen" } : { prompt: "Which project?" };
       const chunk = (delta: Record<string, unknown>, finish: string | null) => ({ id: "c1", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta, finish_reason: finish }] });
       const streamed = marker === undefined ? undefined : streams[marker]?.[index];
       if (streamed !== undefined && body.stream !== false && (name !== undefined || step === "break")) {
@@ -486,6 +489,43 @@ describe("workbench private tasks end to end (real executor child)", () => {
     await h.settle(() => textsTo(h, "priv").some((t) => t.includes("Done M-NOREV")));
     expect(h.upstream.log.requests.filter((r) => r.includes("M-NOREV")).at(-1)!).not.toContain("技能修订：");
   }), 300_000);
+
+  test("agent_self memory operations register with the real Runtime in the executor child and a scripted model call to memory_note and memory_search round-trips; a run without a store is not offered them", () => withFeatures(["personal-memory"], async () => {
+    const h = await harness({ "M-AGMEM": ["memory_note", "memory_search"] }, { memory: true });
+    h.bind("priv", "private_task");
+    h.say("priv", "M-AGMEM 记一下评审的事");
+    await h.settle(() => textsTo(h, "priv").some((t) => t.includes("Done M-AGMEM")));
+    const id = h.taskIds()[0]!;
+    const steps = JSON.stringify((await h.service.trace(U1, id, { after: 0, limit: 500 })).steps);
+    expect(steps).not.toContain("executor_run_failed");
+    expect(steps).toContain("memory.agent.note");
+    expect(steps).toContain("memory.agent.search");
+    // The host's own memory.agent.* steps carry counts only (the model's tool-call arguments are traced by the Runtime as for any tool).
+    const hostSteps = JSON.stringify((await h.service.trace(U1, id, { after: 0, limit: 500 })).steps.filter(step => String(step.kind).startsWith("memory.agent.")));
+    expect(hostSteps).not.toContain("发布评审人");
+    // The Runtime offered the model the three operations (registered under the 32-operation provider cap, granted by the parent's flag).
+    const offered = [...h.upstream.log.tools].filter(name => /memory/u.test(name));
+    expect(offered.some(name => name.includes("memory_note") || name.includes("memorynote"))).toBe(true);
+    expect(offered.some(name => name.includes("memory_search") || name.includes("memorysearch"))).toBe(true);
+    expect(offered.some(name => name.includes("memory_get") || name.includes("memoryget"))).toBe(true);
+    // The note was written by the parent (automatic, unconfirmed) and the model's second call read it back through the link.
+    const entries = h.memoryManager!.open({ accountId: U1, agentId: h.agent.agentId }).memory().list().filter(entry => entry.content === "团队的发布评审人是 Chen");
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({ origin: "extractor", tier: "observation", status: "active" });
+    const last = h.upstream.log.requests.filter((r) => r.includes("M-AGMEM")).at(-1)!;
+    expect(last).toContain("short_code");
+    expect(last).toMatch(/layer[\\"]+:\s*[\\"]+agent/u);
+    expect(last).toContain("长期记忆");
+  }), 300_000);
+
+  test("a private task without a personal memory store is not offered the memory operations", async () => {
+    const h = await harness({ "M-NOMEM": [] });
+    h.bind("priv", "private_task");
+    h.say("priv", "M-NOMEM hello");
+    await h.settle(() => textsTo(h, "priv").some((t) => t.includes("Done M-NOMEM")));
+    expect([...h.upstream.log.tools].some(name => /memory.?(note|search|get)/u.test(name))).toBe(false);
+    expect(h.upstream.log.requests.filter((r) => r.includes("M-NOMEM")).at(-1)!).not.toContain("长期记忆：");
+  }, 300_000);
 
   test("cancel while a task is held running delivers the cancelled text", async () => {
     const h = await harness({ "M-HOLD": ["hold"] });

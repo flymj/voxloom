@@ -5,6 +5,7 @@ import type {
   MemoryForgetResult, MemoryPort, MemoryRecord, MemoryScope as RuntimeScope, MemorySearchQuery, MemoryWriteRequest,
 } from "../../node_modules/@aerie/agent-core/src/memory-port/types.ts";
 import type { MemoryEntry } from "../knowledge/memory-lifecycle.ts";
+import { modelVisible } from "./memory-visibility.ts";
 import { PersonalMemoryError, type MemoryScope, type MemoryService } from "./memory-service.ts";
 
 /**
@@ -52,10 +53,7 @@ function translate(error: unknown, absent: "empty" | "throw" = "throw"): null {
   throw new MemoryPortUnavailableError("voxloom memory is unavailable.");
 }
 
-function visible(entry: MemoryEntry, now: number): boolean {
-  return entry.status === "active" && !entry.sensitive && entry.factType !== "episode" && entry.kind !== "outcome"
-    && (entry.expiresAt === null || entry.expiresAt > now) && (entry.validUntil === null || entry.validUntil > now);
-}
+const visible = modelVisible;
 
 function toRecord(entry: MemoryEntry, scope: RuntimeScope): MemoryRecord {
   return {

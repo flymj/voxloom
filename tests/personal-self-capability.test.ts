@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { DINGTALK_MESSAGE_OPERATIONS } from '../src/accounts/personal-tools/dingtalk-message-protocol.ts';
 import { inProcess } from "@aerie/agent-core";
 import { LinkError } from "../src/executor/link-protocol.ts";
-import { MCP_OPERATIONS, SCHEDULE_OPERATIONS, SelfExecutionError } from "../src/accounts/personal-tools/self-protocol.ts";
+import { MCP_OPERATIONS, MEMORY_OPERATIONS, SCHEDULE_OPERATIONS, SelfExecutionError } from "../src/accounts/personal-tools/self-protocol.ts";
 import { createSelfCapabilityProvider, selfBindingForDispatch, SELF_PROVIDER_ID, type SelfCapabilityRun } from "../src/executor/self-capability.ts";
 
 const clientId = "voxloom:self-request";
@@ -34,7 +34,9 @@ test("describe round-trips through the admitted run and a Runtime continuation",
     async invoke(runRef, operation, args) { calls.push({ runRef, operation, args }); return described; },
   });
   expect(provider.namespace).toBe("agent_self");
-  expect(Object.keys(provider.operations)).toEqual(["send_owner_message", "twin_context", ...DINGTALK_MESSAGE_OPERATIONS, "describe", "update_config", ...SCHEDULE_OPERATIONS, ...MCP_OPERATIONS]);
+  // Runtime registration cap (agent-core MAX_HOST_CAPABILITY_OPERATIONS): the provider must stay within it, with the memory operations in.
+  expect(Object.keys(provider.operations).length).toBeLessThanOrEqual(32);
+  expect(Object.keys(provider.operations)).toEqual(["send_owner_message", "twin_context", ...MEMORY_OPERATIONS, ...DINGTALK_MESSAGE_OPERATIONS, "describe", "update_config", ...SCHEDULE_OPERATIONS, ...MCP_OPERATIONS]);
   expect(await provider.invoke(context({ client_request_id: "runtime-successor" }), "describe", {})).toEqual(described);
   expect(calls).toEqual([{ runRef: "opaque-run-ref", operation: "describe", args: {} }]);
 });

@@ -61,7 +61,7 @@ import { mcpRunGrantSchema, type McpRunGrant } from "./mcp-mount.ts";
 import { questionChoiceLabelsSchema, questionEventInteractionSchema, STAGE_CODES, STATUS_CODES, TERMINAL_CODES } from "../accounts/personal-tools/run-events/model.ts";
 import { RUN_EVENT_BODY_MAX_CHARS } from "../admin/console/client/shared/run-event-body-bounds.ts";
 import { TRACE_LIMITS, traceWireStepSchema, type TraceWireStep } from "../trace/run-trace.ts";
-import { twinContextArgsSchema, SELF_ERROR_CODES, SELF_DESTINATION_LINK_CODES, SelfExecutionError, mcpToolsArgsSchema, selfDescribeArgsSchema, selfDescribeResultSchema, selfResultSchema, selfUpdateConfigArgsSchema, scheduleGetArgsSchema, scheduleCreateArgsSchema, scheduleHistoryArgsSchema, scheduleRevisionArgsSchema, scheduleUpdateArgsSchema, runInBackgroundArgsSchema, skillsResultSchema, SKILLS_OPERATIONS, type SelfExecutionPort, type SkillsExecutionPort } from "../accounts/personal-tools/self-protocol.ts";
+import { twinContextArgsSchema, memorySearchArgsSchema, memoryGetArgsSchema, memoryNoteArgsSchema, SELF_ERROR_CODES, SELF_DESTINATION_LINK_CODES, SelfExecutionError, mcpToolsArgsSchema, selfDescribeArgsSchema, selfDescribeResultSchema, selfResultSchema, selfUpdateConfigArgsSchema, scheduleGetArgsSchema, scheduleCreateArgsSchema, scheduleHistoryArgsSchema, scheduleRevisionArgsSchema, scheduleUpdateArgsSchema, runInBackgroundArgsSchema, skillsResultSchema, SKILLS_OPERATIONS, type SelfExecutionPort, type SkillsExecutionPort } from "../accounts/personal-tools/self-protocol.ts";
 import { dingTalkMessageArgsSchema, dingTalkMessageStatusArgsSchema } from '../accounts/personal-tools/dingtalk-message-protocol.ts';
 import { AGENT_CALL_ERROR_CODES, AgentCallError, AGENT_CALL_OPERATIONS, agentCallResultSchema, type AgentCallExecutionPort } from "../accounts/personal-tools/agent-call-protocol.ts";
 import { AGENT_ARTIFACT_ERROR_CODES, AGENT_ARTIFACT_OPERATIONS, AgentArtifactError, agentArtifactLinkPublishSchema, agentArtifactLinkReadResultSchema, agentArtifactHandoffResultSchema, agentArtifactListResultSchema, agentArtifactPublishResultSchema, type AgentArtifactExecutionPort } from "../accounts/personal-tools/agent-artifact-protocol.ts";
@@ -159,6 +159,8 @@ export const linkSchemas = {
     machines: z.boolean().optional(),
     /** Presence grants agent_self; the parent retains the actual port. */
     self: z.boolean().optional(),
+    /** Presence adds the personal memory operations to agent_self; set only for a run the parent bound a memory store to. Meaningful only with `self`. */
+    selfMemory: z.boolean().optional(),
     /** Presence grants voxloom_admin; the parent retains the actual port. */
     admin: z.boolean().optional(),
     /** Presence adds the voxloom_operator grant to voxloom_admin; set only for an operator account's run. */
@@ -232,6 +234,9 @@ export const linkSchemas = {
   selfParams: z.discriminatedUnion("operation", [
     z.object({ runRef, operation: z.literal("send_owner_message"), args: ownerMessageArgsSchema }).strict(),
     z.object({ runRef, operation: z.literal("twin_context"), args: twinContextArgsSchema }).strict(),
+    z.object({ runRef, operation: z.literal("memory_search"), args: memorySearchArgsSchema }).strict(),
+    z.object({ runRef, operation: z.literal("memory_get"), args: memoryGetArgsSchema }).strict(),
+    z.object({ runRef, operation: z.literal("memory_note"), args: memoryNoteArgsSchema }).strict(),
     z.object({ runRef, operation: z.literal('send_dingtalk_message'), args: dingTalkMessageArgsSchema }).strict(),
     z.object({ runRef, operation: z.literal('dingtalk_message_status'), args: dingTalkMessageStatusArgsSchema }).strict(),
     z.object({ runRef, operation: z.literal("describe"), args: selfDescribeArgsSchema }).strict(),
@@ -540,6 +545,8 @@ export interface ExecutorLinkServer {
     machines?: MachineExecutionPort;
     /** Host-only agent_self port bound to the tracked task. Never serialized to the executor. */
     self?: SelfExecutionPort;
+    /** The run holds a bound personal memory store: the executor also grants agent_self.memory_*. Meaningful only with `self`. */
+    selfMemory?: true;
     /** Host-only voxloom_admin port bound to the tracked task. Never serialized to the executor. */
     admin?: AdminExecutionPort;
     /** The run's account is a platform operator: the executor also grants voxloom_operator. Meaningful only with `admin`. */
@@ -1402,7 +1409,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
     async dispatchRun(args) {
       let dispatchSent = false;
       try {
-      const { plugins, input, nativeCliGuidance, personal, privateModel, backupPrivateModel, trace, events, machines, self, admin, adminOperator, agents, artifacts, skills, loop, taskConnector, workspace, session: privateSession, knowledge, mcp, skillPackages, continuation }=args;
+      const { plugins, input, nativeCliGuidance, personal, privateModel, backupPrivateModel, trace, events, machines, self, selfMemory, admin, adminOperator, agents, artifacts, skills, loop, taskConnector, workspace, session: privateSession, knowledge, mcp, skillPackages, continuation }=args;
       if ((machines !== undefined || self !== undefined || admin !== undefined || agents !== undefined || artifacts !== undefined || skills !== undefined || loop !== undefined || taskConnector !== undefined) && personal === null) throw new ExecutorLinkError("executor_call_failed");
       const parsedKnowledge = knowledge == null ? null : personalKnowledgeGrantSchema.safeParse(knowledge);
       if (parsedKnowledge !== null && (personal === null || !parsedKnowledge.success)) throw new ExecutorLinkError("executor_call_failed");
@@ -1465,6 +1472,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
           ...(nativeCliGuidance === undefined || nativeCliGuidance === null ? {} : { nativeCliGuidance }),
           ...(machines === undefined ? {} : { machines: true }),
           ...(self === undefined ? {} : { self: true }),
+          ...(self === undefined || selfMemory !== true ? {} : { selfMemory: true }),
           ...(admin === undefined ? {} : { admin: true }),
           ...(admin === undefined || adminOperator !== true ? {} : { adminOperator: true }),
           ...(agents === undefined ? {} : { agents: true }),

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { ALL_SELF_OPERATIONS, IMPLEMENTED_SELF_OPERATIONS, isChatAdminOperation, describeSelf, selfContextSection, selfOperationStatuses, type SelfContextInput } from "../src/accounts/personal-tools/self-context.ts";
+import { MEMORY_OPERATIONS, MEMORY_NOTE_REFUSED_PROVIDERS } from "../src/accounts/personal-tools/self-protocol.ts";
 import type { AdminRefusal } from "../src/accounts/personal-tools/admin-protocol.ts";
 import { selfDescribeResultSchema } from "../src/accounts/personal-tools/self-protocol.ts";
 import { chatControlTools, chatNamespaceOf, chatOperatorTools } from "../src/control/catalog.ts";
@@ -34,7 +35,7 @@ test("schedule delivery awareness uses host-admitted group ownership and denied 
 
 test("an owner of an interactive run sees update_config available", () => {
   const view = describeSelf(base);
-  expect(view.available_operations).toEqual(["twin_context", "describe", "update_config", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable", "schedule_create", "schedule_list", "schedule_get", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history", "run_in_background", "mcp_list", "mcp_tools"]);
+  expect(view.available_operations).toEqual(["twin_context", ...MEMORY_OPERATIONS, "describe", "update_config", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable", "schedule_create", "schedule_list", "schedule_get", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history", "run_in_background", "mcp_list", "mcp_tools"]);
   expect(selfContextSection(base)).toContain("update_config");
 });
 
@@ -77,15 +78,15 @@ test("shared Agent names the owner and states it cannot be changed; operations c
   const view = describeSelf(input);
   expect(view.agent.ownership).toBe("shared");
   expect(view.agent.owner_display_name).toBe("Alice");
-  expect(view.available_operations).toEqual(["describe", "schedule_create", "schedule_list", "schedule_get", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history", "run_in_background"]);
+  expect(view.available_operations).toEqual([...MEMORY_OPERATIONS, "describe", "schedule_create", "schedule_list", "schedule_get", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history", "run_in_background"]);
   expect(view.unavailable.find(row => row.op === "update_config")?.code).toBe("self_not_owner");
   expect(view.unavailable.find(row => row.op === "host_skills.install")?.code).toBe("self_not_owner");
 });
 
 test("routine-origin runs mark every write unavailable as self_scheduled_run", () => {
   const ops = selfOperationStatuses({ owned: true, sourceProvider: "routine" });
-  expect(ops.filter(op => op.available).map(op => op.op)).toEqual(["twin_context", "describe"]);
-  for (const op of ops.filter(row => row.op !== "describe" && row.op !== "send_owner_message" && row.op !== "twin_context")) expect(op.code).toBe("self_scheduled_run");
+  expect(ops.filter(op => op.available).map(op => op.op)).toEqual(["twin_context", ...MEMORY_OPERATIONS, "describe"]);
+  for (const op of ops.filter(row => row.op !== "describe" && row.op !== "send_owner_message" && row.op !== "twin_context" && !(MEMORY_OPERATIONS as readonly string[]).includes(row.op))) expect(op.code).toBe("self_scheduled_run");
 });
 
 test("a routine-origin section names the schedule id that produced the run", () => {
@@ -252,4 +253,36 @@ test("an Agent API management run is the owner's own app, not a remote MCP calle
   expect(app).toContain("工作目录");
   expect(app).not.toContain("远程 MCP 发布入口");
   expect(app).not.toContain("不进入发布者历史");
+});
+
+test("memory operations: available per the deployment's answer, note refused for delegated sources, guidance only when held", () => {
+  expect(ALL_SELF_OPERATIONS).toEqual(expect.arrayContaining([...MEMORY_OPERATIONS]));
+  for (const op of MEMORY_OPERATIONS) expect(IMPLEMENTED_SELF_OPERATIONS.has(op)).toBe(true);
+  const without = new Set([...IMPLEMENTED_SELF_OPERATIONS].filter(op => !(MEMORY_OPERATIONS as readonly string[]).includes(op)));
+  const row = (provider: SelfContextInput["sourceProvider"], op: string, implemented?: ReadonlySet<string>) =>
+    selfOperationStatuses({ owned: true, sourceProvider: provider, ...(implemented ? { implemented } : {}) }).find(r => r.op === op)!;
+  // No bound store: not available, whoever asks.
+  for (const provider of ["web", "dingtalk", "workbench", "routine", "agent", "a2a", "digital_twin", "mcp", "connector"] as const) {
+    for (const op of MEMORY_OPERATIONS) expect(row(provider, op, without)).toEqual({ op, available: false, code: op === "memory_note" && MEMORY_NOTE_REFUSED_PROVIDERS.includes(provider) ? "self_delegated_run" : "self_memory_unavailable" });
+  }
+  // Bound store: owner or not, scheduled or not, the reads are available everywhere; the note is refused for delegated sources.
+  for (const provider of ["web", "dingtalk", "workbench", "routine", "mcp", "connector"] as const) for (const op of MEMORY_OPERATIONS) expect(row(provider, op)).toEqual({ op, available: true, code: null });
+  for (const provider of MEMORY_NOTE_REFUSED_PROVIDERS as readonly SelfContextInput["sourceProvider"][]) {
+    expect(row(provider, "memory_search").available).toBe(true);
+    expect(row(provider, "memory_get").available).toBe(true);
+    expect(row(provider, "memory_note")).toEqual({ op: "memory_note", available: false, code: "self_delegated_run" });
+  }
+  expect(selfOperationStatuses({ owned: false, sourceProvider: "web" }).find(r => r.op === "memory_note")).toEqual({ op: "memory_note", available: true, code: null });
+  // The guidance paragraph is present exactly when the operations are, names only what is held, and stays short.
+  const held = selfContextSection(base);
+  const paragraph = held.split("\n").find(line => line.startsWith("- 长期记忆"))!;
+  expect(paragraph).toContain("agent_self.memory_search");
+  expect(paragraph).toContain("memory_get");
+  expect(paragraph).toContain("memory_note");
+  expect(Array.from(paragraph).length).toBeLessThan(400);
+  const readOnly = selfContextSection({ ...base, sourceProvider: "a2a", operations: selfOperationStatuses({ owned: true, sourceProvider: "a2a" }) });
+  expect(readOnly).toContain("- 长期记忆");
+  expect(readOnly).not.toContain("可用 memory_note 记一条");
+  const none = selfContextSection({ ...base, operations: selfOperationStatuses({ owned: true, sourceProvider: "web", implemented: without }) });
+  expect(none).not.toContain("- 长期记忆");
 });
