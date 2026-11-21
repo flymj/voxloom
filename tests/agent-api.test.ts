@@ -311,9 +311,11 @@ test("a stream opened before the run wrote its first event waits for it; a termi
   expect(text).not.toContain("events_expired");
   expect(text).toContain("id: 1\nevent: run\n");
   expect(reads).toBeGreaterThanOrEqual(3);
-  const done = { ...running, status: "completed" };
-  const gone = fakeApi({ task: async () => done, taskEventsPage: () => ({ events: [], next: null, expired: true }) });
-  expect(await (await call(gone, "GET", "/runs/t1/events")).text()).toBe('event: error\ndata: {"code":"events_expired"}\n\n');
+  // A terminal run without a log, and a run that never started or whose state is unknown, will never write one: reported at once.
+  for (const status of ["completed", "unavailable", "unknown"]) {
+    const gone = fakeApi({ task: async () => ({ ...running, status }), taskEventsPage: () => ({ events: [], next: null, expired: true }) });
+    expect(await (await call(gone, "GET", "/runs/t1/events")).text()).toBe('event: error\ndata: {"code":"events_expired"}\n\n');
+  }
 });
 
 test("an expired log yields one events_expired error event and closes; service failures map to the closed set", async () => {

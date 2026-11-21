@@ -709,9 +709,12 @@ export class AgentApiHttp {
             while (!closed) {
               let page = service.taskEventsPage(principal.userId, taskId, cursor, 500);
               if (page.expired) {
-                // A stream opened before the run wrote its first event finds no log yet. With nothing delivered and the run not
-                // terminal that is "not started", not "expired": wait for the first event instead of ending the stream.
-                if (cursor === 0 && !isTerminalTask((await service.task(principal.userId, taskId)).status)) {
+                // A stream opened before the run wrote its first event finds no log yet. With nothing delivered and the run live
+                // that is "not written yet", not "expired": wait for the first event instead of ending the stream. A run that
+                // never started ("unavailable": admitted while no executor was connected) or whose state is "unknown" will never
+                // write one, so it is still reported at once.
+                const status = cursor === 0 ? (await service.task(principal.userId, taskId)).status : null;
+                if (status !== null && !isTerminalTask(status) && status !== "unavailable" && status !== "unknown") {
                   if (Date.now() - lastWrite >= AGENT_API_SSE.keepaliveMs) { send(": keepalive\n\n"); lastWrite = Date.now(); }
                   await Bun.sleep(AGENT_API_SSE.pollMs);
                   continue;
