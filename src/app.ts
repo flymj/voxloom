@@ -10,10 +10,9 @@ import { createAccountStreamSendPort } from "./dispatch/account-stream-routing.t
 import { ChatAdapter, ensureChatConnection } from "./channels/chat/adapter.ts";
 import { resolveLocalExecution } from "./config/local-execution.ts";
 import { drainMemoryOutbox } from "./knowledge/memory-outbox.ts";
-import { loadTenantAgentDefinition, resolveAgentRuntimeModel } from "./accounts/personal-tools/agent-run.ts";
+import { maintainPersonalStores, personalOwnerAgentResolver } from "./memory/personal-upkeep.ts";
+import { resolveAgentRuntimeModel } from "./accounts/personal-tools/agent-run.ts";
 import { PLATFORM_DEFAULT_MODEL_ID } from "./config/managed-model-selection.ts";
-import { OutcomeMemory } from "./knowledge/outcome-memory.ts";
-import { PERSONAL_MAX_ACTIVE } from "./knowledge/memory-lifecycle.ts";
 import { handleNegativeFeedback } from "./knowledge/memory-feedback.ts";
 import type { AcceptFeedback, ChannelHealth } from "./channels/contracts.ts";
 import { accessSync, constants, existsSync, mkdirSync, realpathSync } from "node:fs";
@@ -364,37 +363,8 @@ export function maintainWorkspaces(
   }
 }
 
-/**
- * M3 (P0-4): hygiene of every personal store, by store (not by DM installation): expired messages, expired unconfirmed entries,
- * the outcome index bound, the 2,000-active cap and the memory outbox. Failures stay isolated per store.
- */
-export function maintainPersonalStores(
-  registry: Registry,
-  personalMemory: Pick<PersonalMemoryManager, "stores" | "open"> & Partial<Pick<PersonalMemoryManager, "personStores" | "openPerson">>,
-  now: number,
-): void {
-  let stores: ReturnType<PersonalMemoryManager["stores"]> = [];
-  try { stores = personalMemory.stores(); } catch { return; }
-  // P2-3: the account's person store gets the same hygiene as its Agent stores.
-  let persons: ReturnType<PersonalMemoryManager["personStores"]> = [];
-  try { persons = personalMemory.personStores?.() ?? []; } catch { persons = []; }
-  const targets: Array<() => ReturnType<PersonalMemoryManager["open"]>> = [
-    ...stores.map(entry => () => personalMemory.open(entry)),
-    ...persons.map(entry => () => personalMemory.openPerson!(entry.accountId)),
-  ];
-  for (const openStore of targets) {
-    try {
-      const store = openStore();
-      store.purgeExpiredMessages(now);
-      store.memory().expireUnconfirmed(now);
-      new OutcomeMemory(store).sweep(now);
-      store.memory().enforceCaps({ maxActive: PERSONAL_MAX_ACTIVE }, now);
-      drainMemoryOutbox(store, registry, now);
-    } catch {
-      // One damaged store never blocks the others; retried by the next hourly pass.
-    }
-  }
-}
+// M3 (P0-4): the hygiene of every personal store lives in memory/personal-upkeep.ts, shared with `voxloom up`; re-exported here.
+export { maintainPersonalStores };
 
 /** R12: the repository checkout cache of every Agent home, on the same hourly tick as workspace maintenance (not Dream). */
 export function maintainRepoCache(paths: VoxLoomPaths, now: number): void {
@@ -1366,11 +1336,7 @@ export class AppHost {
           ...(personalMemory === null ? {} : {
             personalMemory,
             // M3: Workbench-only stores (no DM installation) dream under the live owner check of the account's own Agent.
-            resolveOwnerAgent: key => {
-              if (registry.accounts().getUser(key.accountId)?.enabled !== true) return null;
-              const agent = loadTenantAgentDefinition(paths, { ownerAccountId: key.accountId, agentId: key.agentId, revision: 0 });
-              return agent !== null && agent.enabled && agent.kind === "local" && agent.agentId === key.agentId ? { ...agent, ownerAccountId: key.accountId } : null;
-            },
+            resolveOwnerAgent: personalOwnerAgentResolver(registry, paths),
             // M5: a personal Dream runs only while its DM installation still belongs to the store's account.
             resolveInstallationOwner: createInstallationOwnerResolver({
               registry, hostAccountId: PLATFORM_OWNER_ACCOUNT_ID,

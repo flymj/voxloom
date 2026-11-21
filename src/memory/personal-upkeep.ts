@@ -1,0 +1,148 @@
+import type { AgentDefinition } from "../domain.ts";
+import { loadTenantAgentDefinition, resolveAgentRuntimeModel } from "../accounts/personal-tools/agent-run.ts";
+import type { VoxLoomPaths } from "../config/paths.ts";
+import { DreamScheduler } from "../dream/dream-scheduler.ts";
+import { DreamService, type DreamRuntimePort } from "../dream/dream-service.ts";
+import { drainMemoryOutbox } from "../knowledge/memory-outbox.ts";
+import { PERSONAL_MAX_ACTIVE } from "../knowledge/memory-lifecycle.ts";
+import { OutcomeMemory } from "../knowledge/outcome-memory.ts";
+import type { PersonalMemoryKey, PersonalMemoryManager } from "../knowledge/personal-memory.ts";
+import type { Registry } from "../storage/registry.ts";
+import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
+
+/** Hourly, like the workspace maintenance of `serve`. */
+export const PERSONAL_MAINTENANCE_MS = 60 * 60 * 1_000;
+
+type HygieneStores = Pick<PersonalMemoryManager, "stores" | "open"> & Partial<Pick<PersonalMemoryManager, "personStores" | "openPerson">>;
+
+/**
+ * M3 (P0-4): hygiene of every personal store, by store (not by DM installation): expired messages, expired unconfirmed entries,
+ * the outcome index bound, the 2,000-active cap and the memory outbox. Failures stay isolated per store.
+ */
+export function maintainPersonalStores(registry: Registry, personalMemory: HygieneStores, now: number): void {
+  let stores: ReturnType<PersonalMemoryManager["stores"]> = [];
+  try { stores = personalMemory.stores(); } catch { return; }
+  // P2-3: the account's person store gets the same hygiene as its Agent stores.
+  let persons: ReturnType<PersonalMemoryManager["personStores"]> = [];
+  try { persons = personalMemory.personStores?.() ?? []; } catch { persons = []; }
+  const targets: Array<() => ReturnType<PersonalMemoryManager["open"]>> = [
+    ...stores.map(entry => () => personalMemory.open(entry)),
+    ...persons.map(entry => () => personalMemory.openPerson!(entry.accountId)),
+  ];
+  for (const openStore of targets) {
+    try {
+      const store = openStore();
+      store.purgeExpiredMessages(now);
+      store.memory().expireUnconfirmed(now);
+      new OutcomeMemory(store).sweep(now);
+      store.memory().enforceCaps({ maxActive: PERSONAL_MAX_ACTIVE }, now);
+      drainMemoryOutbox(store, registry, now);
+    } catch {
+      // One damaged store never blocks the others; retried by the next hourly pass.
+    }
+  }
+}
+
+/**
+ * The live owner check of a personal store that has no usable DM installation (Workbench-only; every store in personal mode): the
+ * Agent when the account is enabled and the Agent exists, is enabled, is local and has this id in the account's tenant; null otherwise.
+ * The one definition `serve` and `voxloom up` both use.
+ */
+export function personalOwnerAgentResolver(registry: Registry, paths: VoxLoomPaths): (key: PersonalMemoryKey) => AgentDefinition | null {
+  return key => {
+    if (registry.accounts().getUser(key.accountId)?.enabled !== true) return null;
+    const agent = loadTenantAgentDefinition(paths, { ownerAccountId: key.accountId, agentId: key.agentId, revision: 0 });
+    return agent !== null && agent.enabled && agent.kind === "local" && agent.agentId === key.agentId ? { ...agent, ownerAccountId: key.accountId } : null;
+  };
+}
+
+export interface PersonalMemoryUpkeepOptions {
+  registry: Registry;
+  workspaces: WorkspaceManager;
+  paths: VoxLoomPaths;
+  personalMemory: PersonalMemoryManager;
+  /** The model runtime a Dream runs on. Lazy by contract: it is only called when a Dream is actually due, so a host may start its Runtime here. */
+  runtime: DreamRuntimePort;
+  /** Dream scheduler poll period; default 30 s. */
+  pollMs?: number;
+  /** Hygiene period; default one hour. */
+  maintenanceMs?: number;
+  now?: () => number;
+  /** Observer for a tick that failed; the upkeep itself never throws. */
+  onError?: (error: unknown) => void;
+}
+
+/**
+ * Personal-mode memory upkeep (`voxloom up`): the nightly Dream and the hourly hygiene `serve` gives personal stores, with no
+ * installations, groups or digests. Reuses {@link DreamScheduler} (personal stores only, `installations: false`) and
+ * {@link maintainPersonalStores}. Timers are unref'd; {@link stop} clears them and waits for a Dream in flight.
+ */
+export class PersonalMemoryUpkeep {
+  readonly #options: PersonalMemoryUpkeepOptions;
+  readonly #dream: DreamScheduler;
+  #maintenanceTimer: ReturnType<typeof setInterval> | null = null;
+  #firstTimer: ReturnType<typeof setTimeout> | null = null;
+  #started = false;
+  #stopped = false;
+
+  constructor(options: PersonalMemoryUpkeepOptions) {
+    this.#options = options;
+    const now = options.now;
+    const { personalMemory } = options;
+    this.#dream = new DreamScheduler({
+      registry: options.registry, workspaces: options.workspaces, installations: false,
+      ...(options.pollMs === undefined ? {} : { pollMs: options.pollMs }),
+      ...(now === undefined ? {} : { now }),
+      service: new DreamService({
+        registry: options.registry, workspaces: options.workspaces, runtime: options.runtime, ...(now === undefined ? {} : { now }),
+        resolveModelId: (agent, modelId) => resolveAgentRuntimeModel(options.paths, agent, modelId),
+      }),
+      // Personal mode has no DM installations: every store is its own subject under the live owner check, whatever an earlier `serve` recorded.
+      personalMemory: {
+        stores: () => personalMemory.stores().map(entry => ({ ...entry, installationIds: [] })),
+        open: key => personalMemory.open(key),
+        personStores: () => personalMemory.personStores(),
+        openPerson: accountId => personalMemory.openPerson(accountId),
+      },
+      resolveOwnerAgent: personalOwnerAgentResolver(options.registry, options.paths),
+    });
+  }
+
+  /** One hygiene pass over every personal store. Never throws. */
+  hygiene(now: number = this.#options.now?.() ?? Date.now()): void {
+    if (this.#stopped) return;
+    try { maintainPersonalStores(this.#options.registry, this.#options.personalMemory, now); }
+    catch (error) { this.#report(error); }
+  }
+
+  /** One Dream scheduling pass (what the poll timer runs). Never throws. */
+  async dreamTick(now?: number): Promise<void> {
+    if (this.#stopped) return;
+    try { await this.#dream.tick(now); } catch (error) { this.#report(error); }
+  }
+
+  start(): void {
+    if (this.#started || this.#stopped) return;
+    this.#started = true;
+    // The first pass runs off the boot path (the store walk is synchronous); the scheduler's own poll starts the Dream.
+    this.#firstTimer = setTimeout(() => { this.#firstTimer = null; this.hygiene(); }, 0);
+    this.#firstTimer.unref?.();
+    this.#maintenanceTimer = setInterval(() => this.hygiene(), this.#options.maintenanceMs ?? PERSONAL_MAINTENANCE_MS);
+    this.#maintenanceTimer.unref?.();
+    this.#dream.start();
+  }
+
+  /** Clears the timers and waits for a Dream in flight. Idempotent; the upkeep cannot be started again. */
+  async stop(): Promise<void> {
+    this.#stopped = true;
+    if (this.#firstTimer !== null) clearTimeout(this.#firstTimer);
+    if (this.#maintenanceTimer !== null) clearInterval(this.#maintenanceTimer);
+    this.#firstTimer = null;
+    this.#maintenanceTimer = null;
+    try { await this.#dream.stop(); } catch (error) { this.#report(error); }
+  }
+
+  #report(error: unknown): void {
+    try { this.#options.onError?.(error); } catch { /* an observer never breaks the upkeep */ }
+  }
+}

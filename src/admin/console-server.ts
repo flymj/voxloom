@@ -119,6 +119,7 @@ import type { FactExtractorPort } from "../knowledge/fact-extractor.ts";
 import { PLATFORM_DEFAULT_MODEL_ID } from "../config/managed-model-selection.ts";
 import { loadTenantAgentDefinition, resolveAgentRuntimeModel, resolveDispatchModel } from "../accounts/personal-tools/agent-run.ts";
 import { DreamService } from "../dream/dream-service.ts";
+import { PersonalMemoryUpkeep } from "../memory/personal-upkeep.ts";
 import { PersonalMemoryError } from "../knowledge/personal-memory-service.ts";
 import { resolveAdmissionTeam, type TeamAdmissionDeps } from "../accounts/personal-tools/team-admission.ts";
 import { migrateLegacyChannelTaskUsers, readSettings, writeSettings } from "../config/settings.ts";
@@ -631,7 +632,18 @@ export interface AdminConsoleHost {
    * non-continuable if the process is replaced). `unknown` when either count cannot be read: callers treat that as busy, never idle.
    */
   executorWork(): ExecutorWork;
+  /** Whether this host runs the personal-memory upkeep (nightly Dream, hourly hygiene): `voxloom up` with feature `personal-memory` only. */
+  memoryUpkeepActive(): boolean;
   stop(): Promise<void>;
+}
+
+/** Test seams of the personal-memory upkeep; production passes `memoryUpkeep: true`. */
+export interface MemoryUpkeepSeams {
+  pollMs?: number;
+  maintenanceMs?: number;
+  now?: () => number;
+  /** Replaces the model runtime a Dream runs on (default: this host's lazily started Runtime). */
+  runtime?: import("../dream/dream-service.ts").DreamRuntimePort;
 }
 
 // The console is a loopback single-user surface; a stable token persisted
@@ -687,6 +699,12 @@ export async function startAdminConsole(options: {
    * single-owner premise cannot change while a same-user executor runs. Default (absent) leaves registration as it is.
    */
   registration?: "closed";
+  /**
+   * `voxloom up` (personal mode) only: run the nightly personal Dream and the hourly memory hygiene that `serve` gives personal stores
+   * (feature `personal-memory`; personal stores only, no groups or digests). Plain `voxloom console` leaves it off: it can run beside
+   * `serve` on the same data directory. The Runtime is not started for it until a Dream is actually due. An object carries test seams.
+   */
+  memoryUpkeep?: true | MemoryUpkeepSeams;
   a2aIngress?: PersonalA2aIngress & { ownerId: string };
   /** Personal `voxloom up` host-environment mode (`host` vs `isolated`) and read-only `PATH` detected host CLIs. */
   hostEnvironment?: import("../personal/host-tools-probe.ts").HostEnvironmentInfo;
@@ -1001,6 +1019,9 @@ export async function startAdminConsole(options: {
     void knowledgeShares?.reconcile();
   };
   let personalService: PersonalToolsService | null = null;
+  // Root only, feature `personal-memory`: the one manager of this host (the personal service and the upkeep share it).
+  let personalMemoryManager: PersonalMemoryManager | null = null;
+  let memoryUpkeep: PersonalMemoryUpkeep | null = null;
   let twinHost: import("../accounts/personal-tools/digital-twin/composition.ts").TwinHost | null = null;
   // Root only: the unified capability grant store (never opened in account workers).
   let grantStore: GrantStore | null = null;
@@ -1194,6 +1215,7 @@ export async function startAdminConsole(options: {
       const platformKnowledge = platformSource.url !== "" && platformKbs.kbs.length > 0
         ? { knowledgeId: "platform", label: "平台知识库", url: platformSource.url, token: platformSource.token ?? "platform", kbIds: platformKbs.kbs.map(kb => kb.kbId) }
         : null;
+      if (featureEnabled("personal-memory")) personalMemoryManager = new PersonalMemoryManager(personalMemoryDir(options.paths));
       personalService = new PersonalToolsService({
         // P1-1: atomic fact extraction runs on the Agent's memory model through the in-process Runtime (no tools, no session).
         factExtractor: factExtractorPort,
@@ -1229,7 +1251,7 @@ export async function startAdminConsole(options: {
         // The grant store opens later in this function (root only); until then, and in account workers, no grants apply.
         // Private tasks started from a group use that group's text-guard opt-ins (trusted installation record).
         // One manager per host process; absent when the feature is off, so private tasks neither learn nor inject.
-        ...(featureEnabled("personal-memory") ? { personalMemory: new PersonalMemoryManager(personalMemoryDir(options.paths)) } : {}),
+        ...(personalMemoryManager === null ? {} : { personalMemory: personalMemoryManager }),
         // B4: the owner's "整理一下" runs the personal Dream here, through this host's in-process Runtime (the nightly one lives in `serve`;
         // both honour the same per-store lease and `last_dream_day` guard in the store).
         ...(featureEnabled("personal-memory") ? { memoryDream: {
@@ -2362,18 +2384,35 @@ export async function startAdminConsole(options: {
       writeEndpointFile(options.paths.root, { origin: connectableOrigin(hostname, server.port), audience: origin, pid: process.pid });
       endpointPublished = true;
     }
+    // `voxloom up` only: the nightly Dream and hourly hygiene of the personal stores. Last, once the host is known to be up; the Runtime
+    // behind a Dream starts lazily (ensureRuntime), only when one is due.
+    if (options.memoryUpkeep !== undefined && personalMemoryManager !== null && !accountContext.worker) {
+      const seams: MemoryUpkeepSeams = options.memoryUpkeep === true ? {} : options.memoryUpkeep;
+      memoryUpkeep = new PersonalMemoryUpkeep({
+        registry, workspaces, paths: options.paths, personalMemory: personalMemoryManager,
+        runtime: seams.runtime ?? { run: async input => await (await ensureRuntime()).run(input) },
+        ...(seams.pollMs === undefined ? {} : { pollMs: seams.pollMs }),
+        ...(seams.maintenanceMs === undefined ? {} : { maintenanceMs: seams.maintenanceMs }),
+        ...(seams.now === undefined ? {} : { now: seams.now }),
+        onError: error => console.warn(`VoxLoom memory upkeep reported ${error instanceof Error ? error.message : String(error)}`),
+      });
+      memoryUpkeep.start();
+    }
     return {
       origin,
       openUrl: `${origin}/#token=${encodeURIComponent(token)}`,
       token,
       executorLive: () => executorLink?.isLive() === true,
       executorWork: () => currentExecutorWork(),
+      memoryUpkeepActive: () => memoryUpkeep !== null,
       stop() {
         if (stopPromise) return stopPromise;
         closed = true;
         return stopPromise = (async () => {
         if (reconcileTimer !== null) clearInterval(reconcileTimer);
         if (pumpTimer !== null) clearInterval(pumpTimer);
+        // Before anything the Dream uses (the personal service, the Runtime, the registry) goes away.
+        await memoryUpkeep?.stop();
         // Let an in-flight push settle before the registry closes, so a delivery is
         // never recorded against a closed database (which would replay on next boot).
         await pumpPending?.catch(() => {});
@@ -2412,6 +2451,7 @@ export async function startAdminConsole(options: {
     closed = true;
     if (reconcileTimer !== null) clearInterval(reconcileTimer);
     if (pumpTimer !== null) clearInterval(pumpTimer);
+    await memoryUpkeep?.stop();
     await stopA2aIngress?.();
     await stopServer?.();
     try { await twinHost?.stop(); } catch { /* Preserve the startup error while completing shutdown. */ }
