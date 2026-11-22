@@ -1,4 +1,4 @@
-// SDK 1.4.0: the `management` run option (Agent API revision 4) against a fake fetch.
+// SDK 1.4.x: the retired `management` run option is gone; the marker is server-written from the credential preset.
 import { expect, test } from "bun:test";
 import { createAgentClient, run, supportsManagement } from "../sdk/agent-client/src/index.ts";
 
@@ -9,19 +9,11 @@ function client() {
   return { bodies, api: createAgentClient({ origin: "http://h:1/", token: "vlu_tok", fetch: fetchImpl }) };
 }
 
-test("startRun sends management only when the caller set it, and forwards false as an explicit false", async () => {
+test("startRun never sends a management request field", async () => {
   const { bodies, api } = client();
   await api.startRun({ agent, input: "x" });
-  await api.startRun({ agent, input: "x", management: true });
-  await api.startRun({ agent, input: "x", management: false });
-  expect(bodies.map(body => body.management)).toEqual([undefined, true, false]);
-  expect("management" in bodies[0]!).toBe(false);
-});
-
-test("run() passes management through", async () => {
-  const { bodies, api } = client();
-  await run(api, { agent, input: "x", management: true }).catch(() => undefined);
-  expect(bodies[0]!.management).toBe(true);
+  await run(api, { agent, input: "x" }).catch(() => undefined);
+  expect(bodies.every(body => !("management" in body))).toBe(true);
 });
 
 test("supportsManagement reads the capability or the revision", () => {

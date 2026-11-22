@@ -118,8 +118,31 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
       if (Object.keys(args).some(key => !CHAT_UPDATE_AGENT_KEYS.has(key))) return fail("invalid_arguments", CHAT_UPDATE_AGENT_REFUSAL);
     }
     if (name === "delete_agent" || name === "create_agent") {
-      // Lifecycle is proposal-only on every chat door: the owner approves create/delete via agent_self proposals.
-      return fail("admin_lifecycle_proposal_required", "创建/销毁 Agent 不能直写：用 agent_self.propose_create_agent / propose_delete_agent 提案，经所有者批准后执行。");
+      // Lifecycle is proposal-only on every chat door: the owner approves create/delete. An owner-interactive run
+      // gets the proposal recorded here (same shape as agent_self.propose_*); other doors are refused outright.
+      if (deps.ownerInteractive !== true) {
+        return fail("admin_lifecycle_proposal_required", "创建/销毁 Agent 不能直写：用 agent_self.propose_create_agent / propose_delete_agent 提案，经所有者批准后执行。");
+      }
+      const ref = parseAgentRef(args.ref);
+      if (name === "delete_agent") {
+        if (ref === null || !Number.isSafeInteger(args.expectedRevision)) return fail("invalid_arguments", "delete_agent needs ref and expectedRevision.");
+        if (ref.agentId === deps.currentAgent.agentId && ref.ownerAccountId === deps.currentAgent.ownerAccountId) {
+          return fail("agent_in_use", "不能删除正在回答的这个 Agent；先停用它，换一个 Agent 再删除。");
+        }
+        const change: FrozenSelfChange = { kind: "agent_delete", expectedRevision: args.expectedRevision as number,
+          patch: { ref: args.ref, reason: typeof args.reason === "string" ? args.reason : "proposed by the Agent in conversation" },
+          items: [{ key: "delete", field: "delete", tier: "confirm", before: null, after: null }] };
+        deps.confirm(ref.agentId, change);
+        deps.receipt({ tool: name, outcome: "awaiting_approval", agentId: ref.agentId });
+        return { ok: true, payload: { status: "awaiting_user_approval", effective: "after_user_approval", message: AWAITING_APPROVAL_MESSAGE, needsApproval: ["delete"] } };
+      }
+      if (typeof args.name !== "string" || args.name.trim() === "") return fail("invalid_arguments", "create_agent needs a name.");
+      const change: FrozenSelfChange = { kind: "agent_create", expectedRevision: 0,
+        patch: { name: args.name, ...(typeof args.model === "string" ? { model: args.model } : {}), ...(typeof args.instructions === "string" ? { instructions: args.instructions } : {}), ...(isRecord(args.configuration) ? { configuration: args.configuration } : {}) },
+        items: [{ key: "displayName", field: "displayName", tier: "confirm", before: null, after: args.name }] };
+      deps.confirm("", change);
+      deps.receipt({ tool: name, outcome: "awaiting_approval" });
+      return { ok: true, payload: { status: "awaiting_user_approval", effective: "after_user_approval", message: AWAITING_APPROVAL_MESSAGE, needsApproval: ["displayName"] } };
     }
     // A change to an Agent's instructions that a model proposes is the owner's call on every chat door (D3): standing instructions
     // that injected text rewrote would keep working until someone noticed. Other items keep the classifier's own tier.
@@ -135,7 +158,7 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
       deps.receipt({ tool: name, outcome: "awaiting_approval", agentId: ref.agentId });
       return { ok: true, payload: { status: "awaiting_user_approval", effective: "after_user_approval", message: AWAITING_APPROVAL_MESSAGE, needsApproval } };
     };
-    if (name === "update_agent" && typeof args.instructions === "string" && args.dryRun !== true && args.enabled === undefined && deps.tenant !== null && deps.ownerInteractive !== true) {
+    if (name === "update_agent" && typeof args.instructions === "string" && args.dryRun !== true && args.enabled === undefined && deps.tenant !== null) {
       const preview = await deps.tenant.invoke(chatPrincipal, name, { ...args, dryRun: true });
       if (!preview.isError && isRecord(preview.payload)) {
         const items = classifiedItems(preview.payload.items);

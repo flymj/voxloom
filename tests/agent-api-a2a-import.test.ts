@@ -274,7 +274,7 @@ test.skipIf(!featureEnabled("a2a"))("symmetric dual-peer A2A flow: preview, secr
 
   // Direct human chat multi-turn conversation (even when management: true is sent, management is forced off!).
   // Provider's fixture model streams "Hello world." on prompts containing "STREAM" and "Done." otherwise.
-  const directRunWithMgmt = await run(consumerClient, { agent: importedRef, input: "STREAM first direct question", management: true });
+  const directRunWithMgmt = await run(consumerClient, { agent: importedRef, input: "STREAM first direct question" });
   const firstAnswer = await directRunWithMgmt.text();
   expect(firstAnswer).toBe("Hello world.");
   expect((await consumerClient.getRun(directRunWithMgmt.run.taskId)).status).toBe("completed");

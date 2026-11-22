@@ -629,7 +629,7 @@ export class AgentApiHttp {
   }
 
   private async create(request: Request, principal: McpPrincipal): Promise<Response> {
-    const body = await this.body(request, ["agent", "input", "idempotencyKey", "context", "files", "conversation", "management"]);
+    const body = await this.body(request, ["agent", "input", "idempotencyKey", "context", "files", "conversation"]);
     if (!isRecord(body.agent)) throw new AgentApiError("invalid_request", "agent must be {ownerAccountId, agentId}.");
     rejectUnknown(body.agent, ["ownerAccountId", "agentId"]);
     const ref = parseAgentRef(body.agent);
@@ -640,14 +640,12 @@ export class AgentApiHttp {
     if (conversation !== undefined && (typeof conversation !== "string" || !API_CONVERSATION_ID.test(conversation))) {
       throw new AgentApiError("invalid_request", "conversation must be 1-64 characters from A-Z a-z 0-9 . _ -.");
     }
-    const management = body.management;
-    if (management !== undefined && typeof management !== "boolean") throw new AgentApiError("invalid_request", "management must be a boolean.");
     const rendered = renderRunInput(input, parseContext(body.context));
     // The Runtime refuses larger task input; say so as a size error rather than a generic invalid request.
     if (Buffer.byteLength(rendered, "utf8") > AGENT_API_LIMITS.renderedInputMaxBytes) throw new AgentApiError("payload_too_large", "Input and context exceed the task input limit.");
     const uploads = parseSubmitFiles(body.files);
     const context = this.options.context(principal);
-    const view = await submitTask(this.options.service, context.agents, principal, { ref, input: rendered, idempotencyKey, uploads, ...(conversation === undefined ? {} : { conversation }), ...(management === true ? { management } : {}) });
+    const view = await submitTask(this.options.service, context.agents, principal, { ref, input: rendered, idempotencyKey, uploads, ...(conversation === undefined ? {} : { conversation }), ...(principal.preset === "management" ? { management: true as const } : {}) });
     return json({ run: this.run(view, principal.userId) }, 201);
   }
 
