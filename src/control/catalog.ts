@@ -1,3 +1,4 @@
+import { publicAgentProfileOf } from "../accounts/agent-capability.ts";
 import type { PersonalAgentView, PersonalTaskView } from "../accounts/personal-tools/http-contract.ts";
 import type { AgentDefinition, AgentTeam } from "../domain.ts";
 import type { McpEntryView } from "../accounts/personal-tools/mcp-entry-store.ts";
@@ -1127,6 +1128,7 @@ export function agentPayload(
     ref: agentRef(view), ownerAccountId: view.ownerAccountId, agentId: view.agentId, revision: view.revision, name: view.name,
     ...(ownerLabel === undefined || ownerLabel === null ? {} : { ownerLabel }),
     access: view.access, serviceProfile: view.serviceProfile, kind: view.kind, enabled: true,
+    ...(view.kind === "local" ? { publicProfile: publicAgentProfileOf(view.name, view.serviceProfile) } : {}),
     ...(view.kind === "a2a" ? {
       a2aSummary: buildA2aSummary({ cardUrl: view.a2aCardUrl, auth: view.a2aAuth, certPin: view.a2aCertPin, allowPrivate: view.a2aAllowPrivate, skills: view.a2aSkills }),
     } : {}),
@@ -1178,6 +1180,7 @@ export function ownedAgentPayload(ownerAccountId: string, agent: AgentDefinition
     // The owner's thinking-effort override (null = the model's default), so an app can show and change it without the full definition.
     thinkingEffort: agent.thinkingEffort,
     ...(agent.kind === "local" ? {
+      publicProfile: publicAgentProfileOf(agent.displayName, agent.serviceProfile),
       skills: agent.skills.map(skill => skill.name),
       mcpServers: [...agent.mcpServers],
       workspaceCount: agent.workspaceDirectories.length,

@@ -131,6 +131,14 @@ export function rosterSummary(input: { capability: string; brief: string }): str
   return truncate(text, ROSTER_SUMMARY_MAX_CODE_POINTS);
 }
 
+/** Public task description shared by the external Agent Card and the Agent API. */
+export function publicAgentProfileOf(name: string, profile: Parameters<typeof publicCapabilitySummary>[0] & { strengths?: readonly string[]; example?: string; examples?: readonly string[] }) {
+  const description = publicCapabilitySummary(profile);
+  const tags = labels([profile?.specialty ?? "", ...(profile?.strengths ?? [])], PEER_CARD_LIMITS.strengths, PEER_CARD_LIMITS.strengthChars);
+  const examples = labels([profile?.example ?? "", ...(profile?.examples ?? [])], PEER_CARD_LIMITS.examples, PEER_CARD_LIMITS.exampleChars);
+  return { description, skills: description ? [{ id: "default", name, description, tags, examples }] : [] };
+}
+
 /** Role name for a freshly chosen member: the trimmed name, unique (case-insensitively) among `taken` via " 2", " 3", ... */
 export function autoRoleName(name: string, taken: Iterable<string>): string {
   const used = new Set(Array.from(taken, value => value.toLowerCase()));
