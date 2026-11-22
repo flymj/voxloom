@@ -132,7 +132,7 @@ export function rosterSummary(input: { capability: string; brief: string }): str
 }
 
 /** Public task description shared by the external Agent Card and the Agent API. */
-export function publicAgentProfileOf(name: string, profile: Parameters<typeof publicCapabilitySummary>[0] & { strengths?: readonly string[]; example?: string; examples?: readonly string[] }) {
+export function publicAgentProfileOf(name: string, profile: (PublicCapabilityProfile & { strengths?: readonly string[] | undefined; example?: string | undefined; examples?: readonly string[] | undefined }) | null | undefined) {
   const description = publicCapabilitySummary(profile);
   const tags = labels([profile?.specialty ?? "", ...(profile?.strengths ?? [])], PEER_CARD_LIMITS.strengths, PEER_CARD_LIMITS.strengthChars);
   const examples = labels([profile?.example ?? "", ...(profile?.examples ?? [])], PEER_CARD_LIMITS.examples, PEER_CARD_LIMITS.exampleChars);
