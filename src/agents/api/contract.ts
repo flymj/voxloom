@@ -4,11 +4,16 @@
  */
 export const AGENT_API_PATH = "/api/agent/v1";
 export const AGENT_API_VERSION = { major: 1, revision: 4 } as const;
-export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, changeFields: true, activity: true, models: true, providers: true, schedules: true, chatTimeline: true, steer: true, deliverySteer: true, a2aImport: true, a2aInvites: true, mcpOAuth: true } as const;
+export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, changeFields: true, activity: true, models: true, providers: true, schedules: true, chatTimeline: true, steer: true, deliverySteer: true, a2aImport: true, a2aInvites: true, mcpOAuth: true, managedCloudParents: true } as const;
 
 export const AGENT_API_ROUTES = [
   { method: "GET", path: "/meta", auth: false },
   { method: "GET", path: "/agents", auth: true },
+  { method: "POST", path: "/managed-cloud/admit", auth: true },
+  { method: "POST", path: "/managed-cloud/invoke", auth: true },
+  { method: "POST", path: "/managed-cloud/review", auth: true },
+  { method: "POST", path: "/managed-cloud/accept", auth: true },
+  { method: "POST", path: "/managed-cloud/finish", auth: true },
   { method: "POST", path: "/runs", auth: true },
   { method: "GET", path: "/runs/:id", auth: true },
   { method: "GET", path: "/runs/:id/events", auth: true },
