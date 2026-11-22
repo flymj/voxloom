@@ -106,6 +106,7 @@
     "modelId",
     "modelSource",
     "ownerLabel",
+    "publicProfile",
     "skills",
     "thinkingEffort",
     "workspaceCount"

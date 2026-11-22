@@ -19,7 +19,7 @@ const sorted = (values: Iterable<string>): string[] => [...new Set(values)].sort
 
 function agentRowKeys(): string[] {
   const view = { ownerAccountId: "o", agentId: "a", revision: 1, name: "n", access: "private", serviceProfile: "general", kind: "local", a2aCardUrl: null, a2aAuth: "none", a2aPublished: false, readOnly: false, maxTaskRuntimeSeconds: 1 };
-  return sorted(Object.keys(agentPayload(view as never, "o")));
+  return sorted(Object.keys(agentPayload(view as never, "o")).filter(key => key !== "publicProfile"));
 }
 
 export function buildAgentApiContract() {
@@ -52,7 +52,7 @@ export function buildAgentApiContract() {
     schedules: { query: [...AGENT_API_SCHEDULES.query], rowKeys: [...AGENT_API_SCHEDULES.rowKeys], destinationKinds: [...AGENT_API_SCHEDULES.destinationKinds] },
     librarySkills: { rowKeys: [...AGENT_API_LIBRARY_SKILLS.rowKeys], levels: [...AGENT_API_LIBRARY_SKILLS.levels] },
     agentRowKeys: agentRowKeys(),
-    agentRowOptionalKeys: ["a2aSummary", "entry", "mcpServers", "modelId", "modelSource", "ownerLabel", "skills", "thinkingEffort", "workspaceCount"],
+    agentRowOptionalKeys: ["a2aSummary", "entry", "mcpServers", "modelId", "modelSource", "ownerLabel", "publicProfile", "skills", "thinkingEffort", "workspaceCount"],
     context: { kinds: [...AGENT_API_CONTEXT_KINDS].sort(), ...AGENT_API_LIMITS.context, renderedInputMaxBytes: AGENT_API_LIMITS.renderedInputMaxBytes },
     files: { maxFiles: SUBMIT_FILES_MAX, maxFileBytes: SUBMIT_FILE_MAX_BYTES, maxTotalBytes: SUBMIT_FILES_MAX_TOTAL },
     conversations: {
