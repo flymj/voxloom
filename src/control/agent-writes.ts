@@ -165,8 +165,13 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
         ...configuration,
       };
       if (dryRun) return ok({ ...deps.admin.previewAgentPatch(ref.agentId, expectedRevision, patch), dryRun: true });
+      // An owner-interactive run carries the owner's presence: confirm-tier items are pre-acknowledged.
+      // D3 (instructions wait for an explicit owner decision) is enforced at the chat door's preview, before this call.
+      const acknowledged = principal.ownerConfirmed === true
+        ? confirmationKeys(deps.admin.classifyAgentPatch(ref.agentId, patch as Partial<AgentCreateInput>).items)
+        : [];
       const { agent: updated } = deps.admin.applyAgentAssistantPatch({
-        agentId: ref.agentId, expectedRevision, patch, acknowledged: [], source: "assistant", actor: principal.userId,
+        agentId: ref.agentId, expectedRevision, patch, acknowledged, source: "assistant", actor: principal.userId,
       });
       return ok({
         agentId: updated.agentId, revision: updated.revision, ref: agentRef({ ownerAccountId: deps.ownerAccountId, agentId: updated.agentId }),
