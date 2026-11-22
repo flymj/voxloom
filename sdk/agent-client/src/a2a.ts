@@ -3,7 +3,7 @@ import { AgentApiError } from "./errors.ts";
 import { createProjector, errorFromRpc, errorFromStatus, isRecord, runStatusOf, stateName, textOfParts } from "./a2a-wire.ts";
 import type { A2aTask } from "./a2a-wire.ts";
 import { readSse } from "./sse.ts";
-import type { AgentBackend, AgentInfo, ConversationHistory, EventsOptions, LoggedRunEvent, Meta, RunEvent, RunView, StartRunInput } from "./types.ts";
+import type { AgentBackend, AgentInfo, ConversationHistory, EventsOptions, LoggedRunEvent, Meta, PublicAgentProfile, RunEvent, RunView, StartRunInput } from "./types.ts";
 import { abortError, sleep } from "./util.ts";
 
 // An A2A peer (JSON-RPC over HTTP + SSE, protocol 1.0) as an AgentBackend, at A2A's capability level: committed bodies
@@ -31,6 +31,24 @@ const defaultDelay = (attempt: number): number => Math.min(5_000, 200 * 2 ** (at
 const unsupported = (what: string): AgentApiError => new AgentApiError("unsupported", `${what} is not supported over A2A.`, 0);
 
 interface TaskNote { contextId: string | undefined; conversation: string | null; input: string; createdAt: number; revision: number; key: string }
+
+export function publicAgentProfile(card: Record<string, unknown>): PublicAgentProfile {
+  const clean = (value: unknown, max: number) => typeof value === "string"
+    ? value.slice(0, max).replace(/[\u0000-\u001f\u007f]/gu, " ").trim() : "";
+  const list = (value: unknown, max: number) => Array.isArray(value)
+    ? value.slice(0, 8).map(item => clean(item, max)).filter(Boolean) : [];
+  const ids = new Set<string>();
+  const skills = (Array.isArray(card.skills) ? card.skills.slice(0, 32) : []).flatMap(raw => {
+    if (!isRecord(raw)) return [];
+    const id = clean(raw.id, 128);
+    const name = clean(raw.name, 128);
+    const description = clean(raw.description, 2048);
+    if (!id || !name || !description || ids.has(id)) return [];
+    ids.add(id);
+    return [{ id, name, description, tags: list(raw.tags, 64), examples: list(raw.examples, 512) }];
+  });
+  return { description: clean(card.description, 2048), skills };
+}
 
 export function createA2aBackend(options: A2aBackendOptions): AgentBackend {
   const agentUrl = options.agentUrl.replace(/\/+$/u, "");
@@ -130,6 +148,7 @@ export function createA2aBackend(options: A2aBackendOptions): AgentBackend {
       name: typeof card.name === "string" && card.name !== "" ? card.name : agentId,
       access: "a2a", serviceProfile: "a2a", kind: "a2a", enabled: true,
       callable: { submitTask: true, getTask: true, update: true },
+      publicProfile: publicAgentProfile(card),
       ...(typeof card.description === "string" ? { description: card.description } : {}),
     };
   }

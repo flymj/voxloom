@@ -3,6 +3,11 @@
 
 export interface AgentRef { ownerAccountId: string; agentId: string }
 
+export interface PublicAgentProfile {
+  description: string;
+  skills: Array<{ id: string; name: string; description: string; tags: string[]; examples: string[] }>;
+}
+
 export interface A2aSummary {
   host: string;
   auth: "none" | "bearer";
@@ -26,6 +31,7 @@ export interface AgentInfo {
   enabled: boolean;
   callable: { submitTask: boolean; getTask: boolean; update: boolean; reason?: string };
   a2aSummary?: A2aSummary;
+  publicProfile?: PublicAgentProfile;
   entry?: unknown;
   modelSource?: unknown;
   /** The pinned model's id (one `listModels()` lists), on the owner's own Agents only; absent when the Agent follows the default model. */
