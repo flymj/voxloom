@@ -5017,8 +5017,8 @@ export class PersonalToolsService implements PersonalHttpService {
                 ...(a.workspaceRoot === undefined ? {} : { workspaceRoot: a.workspaceRoot }),
               };
               const items = [
-                { key: "displayName", field: "displayName", label: `名称：${a.name}`, action: "add" as const, tier: "confirm" as const, before: null, after: a.name },
-                { key: "limits", field: "limits", label: "额度", action: "add" as const, tier: "confirm" as const, before: null, after: JSON.stringify(limits) },
+                { key: "displayName", field: "displayName", tier: "confirm" as const, before: null, after: a.name },
+                { key: "limits", field: "limits", tier: "confirm" as const, before: null, after: JSON.stringify(limits) },
               ];
               const approval = this.#selfApprovals.create({ userId: this.#requesterUserId(tracked), requestId: tracked.requestId, ownerAccountId, agentId: "", origin: "model", tool: "agent_self.propose_create_agent",
                 change: { kind: "agent_create", expectedRevision: 0, patch, items } });
@@ -5033,7 +5033,7 @@ export class PersonalToolsService implements PersonalHttpService {
             const target = await readAgent(ref.agentId);
             const revision = typeof target.revision === "number" ? target.revision : 0;
             const displayName = typeof target.displayName === "string" ? target.displayName : ref.agentId;
-            const items = [{ key: "delete", field: "delete", label: `销毁 Agent：${displayName}`, action: "remove" as const, tier: "confirm" as const, before: displayName, after: null }];
+            const items = [{ key: "delete", field: "delete", tier: "confirm" as const, before: displayName, after: null }];
             const approval = this.#selfApprovals.create({ userId: this.#requesterUserId(tracked), requestId: tracked.requestId, ownerAccountId, agentId: ref.agentId, origin: "model", tool: "agent_self.propose_delete_agent",
               change: { kind: "agent_delete", expectedRevision: revision, patch: { ref: parsed.data.ref, reason: parsed.data.reason }, items } });
             this.#note(tracked, "task.self_approval", "Agent 提议销毁一个 Agent，等待你在任务页确认", { operation, outcome: "awaiting_approval", approval: approval.approvalId, expires_at: approval.expiresAt }, "warn");
