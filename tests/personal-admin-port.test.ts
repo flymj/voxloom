@@ -38,13 +38,14 @@ const principal = { userId: "alice", displayName: "Alice", preset: "management" 
 const signal = () => ({ signal: new AbortController().signal, deadlineAt: null });
 const fakeContext = { principal, models: () => [{ id: "m" }], service: { mcpEntry: () => null } } as unknown as ControlContext;
 
-function harness(over: { usable?: boolean; tenant?: TenantToolClient | null; context?: ControlContext | null } = {}) {
+function harness(over: { usable?: boolean; tenant?: TenantToolClient | null; context?: ControlContext | null; ownerInteractive?: boolean } = {}) {
   const log = { control: [] as string[], tenant: [] as string[], confirms: [] as Array<{ agentId: string; change: FrozenSelfChange }>, receipts: [] as AdminReceiptFacts[] };
   const tenant: TenantToolClient | null = over.tenant === undefined
     ? { async invoke(_p, name) { log.tenant.push(name); return ok({ agent: { agentId: "new-1" } }); } } : over.tenant;
   const port = createAdminPort({
     principal, tenant, currentAgent: { ownerAccountId: "alice", agentId: "current" },
     usable: async () => over.usable ?? true,
+    ownerInteractive: over.ownerInteractive,
     context: () => over.context === undefined ? fakeContext : over.context,
     confirm: (agentId, change) => { log.confirms.push({ agentId, change }); return {}; },
     receipt: facts => log.receipts.push(facts),
@@ -324,4 +325,18 @@ test("create_knowledge_base from attachments is rewritten from the run's own fil
     expect(await call({ kind: "upload_from_host", files: [{ relPath: "x.md", size: 1, sha256: "0".repeat(64), path: "/etc/passwd" }] })).toMatchObject({ ok: false, code: "invalid_arguments" });
     expect(creates).toHaveLength(1);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("an owner-interactive chat door turns create/delete into lifecycle proposals, never direct writes", async () => {
+  const { port, log } = harness({ ownerInteractive: true });
+  const del = await port.invoke("delete_agent", { ref: "alice/other", expectedRevision: 2 }, signal());
+  expect(del).toMatchObject({ ok: true, payload: { status: "awaiting_user_approval" } });
+  expect(log.tenant).toEqual([]);
+  expect(log.confirms.map((c) => c.change.kind)).toEqual(["agent_delete"]);
+  const cre = await port.invoke("create_agent", { name: "Fresh", idempotencyKey: "k" }, signal());
+  expect(cre).toMatchObject({ ok: true, payload: { status: "awaiting_user_approval" } });
+  expect(log.tenant).toEqual([]);
+  expect(log.confirms.map((c) => c.change.kind)).toEqual(["agent_delete", "agent_create"]);
+  // The answering Agent still cannot delete itself.
+  expect(await port.invoke("delete_agent", { ref: "alice/current", expectedRevision: 2 }, signal())).toMatchObject({ ok: false, code: "agent_in_use" });
 });

@@ -5130,7 +5130,7 @@ export class PersonalToolsService implements PersonalHttpService {
             currentFiles: () => tracked.input?.files ?? [],
             usable: () => this.#selfUsable(tracked),
             record: facts => this.#recordModelChange(tracked, accountId, facts),
-            confirm: (agentId, change) => this.#proposeSelfChange(tracked, live(), "voxloom_admin.update_agent", change, agentId, accountId),
+            confirm: (agentId, change) => this.#proposeSelfChange(tracked, live(), change.kind === "agent_create" ? "voxloom_admin.create_agent" : change.kind === "agent_delete" ? "voxloom_admin.delete_agent" : "voxloom_admin.update_agent", change, agentId, accountId),
             proposeControl: (proposal, expectedRevision) => this.#proposeSelfChange(tracked, live(), chatOperationName(proposal.tool),
               { kind: "control_tool", control: proposal, expectedRevision, patch: {}, items: [] }, proposal.agentId ?? "", accountId),
             receipt: facts => this.#note(tracked, "task.self_management", facts.outcome === "applied" ? "账号管理操作已执行" : facts.outcome === "refused" ? `账号管理操作未执行：${facts.code ?? "refused"}` : "账号管理变更等待你确认",
