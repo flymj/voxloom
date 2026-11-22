@@ -162,6 +162,7 @@
     "mcpOAuth": true,
     "models": true,
     "providers": true,
+    "qcaOutbound": true,
     "runs": true,
     "schedules": true,
     "steer": true,
@@ -599,6 +600,41 @@
     {
       "method": "POST",
       "path": "/providers/:providerId/discover",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/qca-outbound/approve",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/qca-outbound/claim",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/qca-outbound/deny",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/qca-outbound/register",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/qca-outbound/renew",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/qca-outbound/report",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/qca-outbound/review",
       "auth": true
     },
     {
