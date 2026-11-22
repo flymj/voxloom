@@ -354,3 +354,38 @@ describe("lifecycle proposals: create/delete need the owner, boundaries hold", (
     expect((created!.args.configuration as Record<string, unknown>).limits).toMatchObject({ maxConcurrentTasks: 4, maxTaskRuntimeSeconds: 1800 });
   });
 });
+
+describe("agent_self lifecycle proposals (2026-11-22 permission model)", () => {
+  test("propose_create_agent freezes a default-pack proposal; approval creates through the tenant as owner", async () => {
+    const f = fixture();
+    const run = await f.start();
+    const answer = await run.self.invoke("propose_create_agent", { name: "Scratch" }, ctx());
+    expect(answer).toMatchObject({ state: "pending" });
+    expect(f.tenantLog.filter(call => call.name === "create_agent")).toEqual([]);
+    const [change] = f.service.changesOfRun(A, run.id);
+    expect(change).toMatchObject({ tool: "agent_self.propose_create_agent", state: "pending", tier: "confirm" });
+    expect(change!.summary).toContain("Scratch");
+    await f.service.decideChange(A, change!.changeId, "approve");
+    const created = f.tenantLog.find(call => call.name === "create_agent");
+    expect(created).toMatchObject({ confirmed: true });
+    expect((created!.args.configuration as Record<string, unknown>).limits).toMatchObject({ maxConcurrentTasks: 2, maxTaskRuntimeSeconds: 1800 });
+  });
+
+  test("propose_delete_agent waits for the owner and deletes through the tenant on approval", async () => {
+    const f = fixture();
+    const run = await f.start();
+    const answer = await run.self.invoke("propose_delete_agent", { ref: `${A}/other-agent`, reason: "cleanup" }, ctx());
+    expect(answer).toMatchObject({ state: "pending" });
+    expect(f.tenantLog.filter(call => call.name === "delete_agent")).toEqual([]);
+    const [change] = f.service.changesOfRun(A, run.id);
+    expect(change).toMatchObject({ tool: "agent_self.propose_delete_agent", state: "pending", tier: "confirm" });
+    await f.service.decideChange(A, change!.changeId, "approve");
+    expect(f.tenantLog.filter(call => call.name === "delete_agent")).toMatchObject([{ confirmed: true }]);
+  });
+
+  test("an Agent cannot propose deleting itself", async () => {
+    const f = fixture();
+    const run = await f.start();
+    await expect(run.self.invoke("propose_delete_agent", { ref: `${A}/${f.agent.agentId}`, reason: "self" }, ctx())).rejects.toMatchObject({ code: "self_invalid_input" });
+  });
+});
