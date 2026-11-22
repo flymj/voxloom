@@ -11,3 +11,4 @@ export { isKind } from "./types.ts";
 export type {
   A2aInvite, A2aInviteInfo, A2aPreviewInput, A2aPreviewResult, A2aSummary, AgentBackend, AgentInfo, AgentRef, ApprovalInfo, BundleExport, ChangeField, ChangeInfo, ChangeItem, ChangeTool, ChangeItemAction, ChangeState, BundleImportOptions, BundleImportResult, BundleKnowledgeMode, BundleMemoryMode, BundlePlan, BundleWarning, ConversationHistory, ConversationInfo, ConversationTurn, EventsOptions, HostEnvironmentInfo, HostToolInfo, KnownRunEvent, LibrarySkill, LoggedRunEvent, McpOAuthStartResult, McpOAuthState, McpOAuthStatus, ModelChoice, McpApprovalInfo, Meta, ProviderDiscoverResult, ProviderListResult, ProviderSummary, RunActivity, RunActivityItem, RunAgentCall, RunContextItem, RunEvent, RunFile, RunView, ScheduleDestinationInfo, ScheduleInfo, SelfApprovalInfo, StartRunInput,
 } from "./types.ts";
+export { openForwardSession } from "./forward-session.ts";
