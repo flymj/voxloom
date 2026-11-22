@@ -157,6 +157,7 @@
     "files": true,
     "hostApprovals": true,
     "librarySkills": true,
+    "managedCloudParents": true,
     "management": true,
     "mcpOAuth": true,
     "models": true,
@@ -543,6 +544,31 @@
     {
       "method": "GET",
       "path": "/conversations/:id/runs",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/managed-cloud/accept",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/managed-cloud/admit",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/managed-cloud/finish",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/managed-cloud/invoke",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/managed-cloud/review",
       "auth": true
     },
     {

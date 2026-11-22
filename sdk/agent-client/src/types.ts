@@ -376,7 +376,27 @@ export interface BundleImportOptions { model?: string; knowledge?: Record<number
 
 export type SteerReceipt = { status: "accepted" | "deferred" | "unsupported" } | { status: "continued"; previous: RunView; run: RunView };
 
+/** Identifies the original, admitted desktop cloud turn on every callback. */
+export interface ManagedCloudBinding {
+  taskId: string;
+  workspaceId: string;
+  connectionId: string;
+  sessionId: string;
+}
+export interface ManagedCloudAdmission extends Omit<ManagedCloudBinding, "taskId"> {
+  conversationId: string;
+  idempotencyKey: string;
+  allowedAgentRefs: readonly AgentRef[];
+}
+export type ManagedCloudOperation = "list" | "find" | "describe" | "call" | "submit" | "wait" | "get" | "send_input" | "cancel";
+export interface ManagedCloudToolRef extends ManagedCloudBinding { toolUseId: string }
+
 export interface AgentBackend {
+  admitManagedCloudParent?(input: ManagedCloudAdmission): Promise<{ taskId: string; expiresAt: number }>;
+  invokeManagedCloudParent?(input: ManagedCloudToolRef & { operation: ManagedCloudOperation; args: Record<string, unknown> }): Promise<Record<string, unknown>>;
+  reviewManagedCloudResult?(input: ManagedCloudToolRef): Promise<Record<string, unknown>>;
+  acceptManagedCloudResult?(input: ManagedCloudToolRef): Promise<Record<string, unknown>>;
+  finishManagedCloudParent?(input: ManagedCloudBinding & { state: "completed" | "cancelled" | "failed" }): Promise<void>;
   meta(): Promise<Meta>;
   agents(): Promise<AgentInfo[]>;
   startRun(input: StartRunInput): Promise<RunView>;
