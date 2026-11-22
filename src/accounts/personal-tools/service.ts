@@ -5064,6 +5064,7 @@ export class PersonalToolsService implements PersonalHttpService {
           const live = () => this.#store.readRequest(accountId, tracked.requestId);
           const baseAdmin = createAdminPort({
             principal, context: () => wiring.context(principal), tenant: wiring.tenant, currentAgent: { ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId },
+            ownerInteractive: apiConversationOf(request.source, accountId) !== null,
             ...(hostEnvRun ? { excludeTools: new Set(["connect_account"]) } : {}),
             ...(!isGroupSourced(request.source, tracked.installationRef) ? { currentMemoryAgent: { accountId, ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId } } : {}),
             // The run's own installation, only when it lives in this account's tenant; otherwise the tool asks for installationId.
