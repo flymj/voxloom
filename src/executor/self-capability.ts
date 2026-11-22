@@ -2,7 +2,7 @@ import { MEMORY_OPERATIONS, memoryGetResultSchema, memoryNoteResultSchema, memor
 import { inProcess } from "@aerie/agent-core";
 import { DINGTALK_MESSAGE_OPERATIONS, dingTalkMessageResultSchema } from '../accounts/personal-tools/dingtalk-message-protocol.ts';
 import {
-  MCP_OPERATIONS, SCHEDULE_OPERATIONS, SELF_ERROR_CODES, mcpListResultSchema, mcpToolsResultSchema, scheduleResultSchemas, selfDescribeResultSchema, selfInvocationSchema, selfUpdateConfigResultSchema,
+  MCP_OPERATIONS, SCHEDULE_OPERATIONS, SELF_ERROR_CODES, lifecycleProposalResultSchema, mcpListResultSchema, mcpToolsResultSchema, scheduleResultSchemas, selfDescribeResultSchema, selfInvocationSchema, selfUpdateConfigResultSchema,
   type SelfErrorCode, type SelfOperation,
 } from "../accounts/personal-tools/self-protocol.ts";
 
@@ -48,6 +48,7 @@ const messages: Record<SelfErrorCode, string> = {
   admin_rehearsal: "演练模式下不能管理账号。",
   admin_unavailable: "账号管理在本次运行中不可用。",
   admin_not_operator: "本账号不是平台 operator，不能使用平台管理。",
+  admin_lifecycle_proposal_required: "创建/销毁 Agent 不能直写：用 agent_self.propose_create_agent / propose_delete_agent 提案，经所有者批准后执行。",
 };
 export function selfRefusalMessage(code: SelfErrorCode): string { return messages[code]; }
 function refusal(code: SelfErrorCode, details?: unknown): inProcess.HostCapabilityError {
@@ -89,7 +90,7 @@ export function selfBindingForDispatch(input: {
   return {
     schema_version: "flyclaw.runtime.host-capability-binding.v1",
     subject_id: `voxloom.personal:${input.clientRequestId}`, subject_revision: input.instructionRevision,
-    grants: [{ provider_id: SELF_PROVIDER_ID, operations: ["send_owner_message", "twin_context", "describe", "update_config", ...SCHEDULE_OPERATIONS, ...MCP_OPERATIONS, ...DINGTALK_MESSAGE_OPERATIONS, ...(input.memory === true ? MEMORY_OPERATIONS : [])] }],
+    grants: [{ provider_id: SELF_PROVIDER_ID, operations: ["send_owner_message", "twin_context", "describe", "update_config", "propose_create_agent", "propose_delete_agent", ...SCHEDULE_OPERATIONS, ...MCP_OPERATIONS, ...DINGTALK_MESSAGE_OPERATIONS, ...(input.memory === true ? MEMORY_OPERATIONS : [])] }],
   };
 }
 
@@ -152,6 +153,22 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
           },
         },
       },
+      propose_create_agent: {
+        description: "提案创建一个新 Agent（所有者批准后才创建）。默认包：limits 2/2/1800/600/200，工作目录为它自己的 per-Agent home；modelId 省略时沿用提案者当前模型。可选 workspaceRoot 必须位于账号 projects/ 或 agent-homes/ 子树。返回 approvalId/code/state/expiresAt，原样转述给用户并说明等待批准；不要声称已创建。",
+        parameters: { type: "object", additionalProperties: false, required: ["name"], properties: {
+          name: { type: "string", minLength: 1, maxLength: 80 }, instructions: { type: "string", maxLength: 64000 },
+          serviceProfile: { type: "object" }, modelId: { type: "string", minLength: 1, maxLength: 200 },
+          limits: { type: "object", additionalProperties: false, properties: {
+            maxConcurrentTasks: { type: "integer", minimum: 1, maximum: 8 }, maxChildAgentsPerTask: { type: "integer", minimum: 0, maximum: 8 },
+            maxTaskRuntimeSeconds: { type: "integer", minimum: 60, maximum: 7200 }, maxChildRuntimeSeconds: { type: "integer", minimum: 60, maximum: 7200 },
+            maxToolCallsPerTask: { type: "integer", minimum: 10, maximum: 2000 } } },
+          workspaceRoot: { type: "string", minLength: 1, maxLength: 400 } } },
+      },
+      propose_delete_agent: {
+        description: "提案销毁一个 Agent（所有者批准后才删除；删除会清理其调度/授权/密钥）。不能提案销毁正在回答的本 Agent。ref 为 ownerAccountId/agentId；reason 写给所有者看。返回 approvalId/code/state/expiresAt，原样转述并说明等待批准；不要声称已删除。",
+        parameters: { type: "object", additionalProperties: false, required: ["ref", "reason"], properties: {
+          ref: { type: "string", minLength: 3, maxLength: 200 }, reason: { type: "string", minLength: 1, maxLength: 2000 } } },
+      },
       schedule_create: {
         description: `为当前这个 Agent 创建一个定时任务：之后按计划自动以普通个人任务的方式运行 message（由系统按创建者当时有效的权限执行）。schedule 为 {kind:'once',at}、{kind:'interval',everySeconds(>=900),startAt?}、{kind:'daily',time:'HH:mm'} 或 {kind:'weekly',time:'HH:mm',daysOfWeek:[0-6]}，均可带 timezone（IANA，默认 Asia/Shanghai）；at/startAt 接受本地 ISO 时间 YYYY-MM-DDTHH:mm 或 YYYY-MM-DDTHH:mm:ss（按 timezone 解释），也接受带 Z 或 ±HH:mm 偏移的 ISO 时间，例如 2026-10-20T15:00:00+08:00；用户给的时间有歧义时先问清时区。创建前先把计划摘要向用户确认。destination 的含义：${SCHEDULE_DESTINATION_DESCRIPTION}返回 schedule_id、next_run_at、summary，原样转述给用户。每人最多 20 个。`,
         parameters: { type: "object", additionalProperties: false, required: ["message", "schedule"], properties: {
@@ -209,6 +226,7 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
           : invocation.data.operation === "memory_note" ? memoryNoteResultSchema
           : invocation.data.operation === "describe" ? selfDescribeResultSchema
           : invocation.data.operation === "update_config" ? selfUpdateConfigResultSchema
+          : invocation.data.operation === "propose_create_agent" || invocation.data.operation === "propose_delete_agent" ? lifecycleProposalResultSchema
           : invocation.data.operation === "mcp_list" ? mcpListResultSchema
           : invocation.data.operation === "mcp_tools" ? mcpToolsResultSchema
           : invocation.data.operation === 'send_dingtalk_message' || invocation.data.operation === 'dingtalk_message_status' ? dingTalkMessageResultSchema : scheduleResultSchemas[invocation.data.operation];

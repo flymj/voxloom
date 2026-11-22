@@ -1,10 +1,11 @@
 // V3: undoable-or-confirmed on the chat port and through /changes, instructions as the owner's call, receipts for a model's direct writes.
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { classifyAgentChange } from "../src/admin/agent-change.ts";
+import { SELF_APPROVAL_TTL_MS } from "../src/accounts/personal-tools/self-approvals.ts";
 import type { AdminExecutionPort } from "../src/accounts/personal-tools/admin-protocol.ts";
 import type { SelfRestoreAgent, SelfUpdateAgent } from "../src/accounts/personal-tools/self-config.ts";
 import type { SelfExecutionPort } from "../src/accounts/personal-tools/self-protocol.ts";
@@ -61,7 +62,10 @@ function fixture() {
         return ok({ ...body, name: state.def.displayName });
       }
       if (name === "create_agent") return ok({ agentId: "fresh", revision: 1, name: String(args.name) });
-      if (name === "delete_agent") return ok({ deleted: true, agentId: "gone" });
+      if (name === "delete_agent") {
+        if (String(args.ref).endsWith("/busy-agent")) return toolError("agent_delete_enabled", "请先停用 Agent，再删除。");
+        return ok({ deleted: true, agentId: "gone" });
+      }
       if (name === "attach_agent_skills") {
         if (principal.ownerConfirmed !== true) {
           return toolError("confirmation_required", "needs owner", { proposal: { tool: name, agentId: state.def.agentId, args: { ...args, libraryDigests: { pdf: "d" } }, summary: "为 Agent Assistant 添加技能：pdf", items: [{ key: "skills+:pdf", label: "技能 pdf", before: "未启用", after: "启用（访问级别：只读）" }] } });
@@ -111,19 +115,22 @@ function fixture() {
 const ref = (f: { agent: { agentId: string } }) => `${A}/${f.agent.agentId}`;
 
 describe("confirm tier on the chat port", () => {
-  test("forget_memory and delete_agent answer awaiting_user_approval and nothing is done until the owner approves", async () => {
+  test("forget_memory proposes; delete_agent on the chat door is proposal-only via agent_self", async () => {
     const f = fixture();
     const run = await f.start();
     const forget = await run.admin.invoke("forget_memory", { candidateId: "m1", expectedRevision: 2 }, ctx());
     expect(forget).toMatchObject({ ok: true, payload: { status: "awaiting_user_approval", effective: "after_user_approval" } });
     const del = await run.admin.invoke("delete_agent", { ref: `${A}/other-agent`, expectedRevision: 2 }, ctx());
-    expect(del).toMatchObject({ ok: true, payload: { status: "awaiting_user_approval" } });
+    expect(del).toMatchObject({ ok: false, code: "admin_lifecycle_proposal_required" });
     expect(f.memory.calls).toEqual([]);
+    expect(f.tenantLog.filter(call => call.name === "delete_agent")).toEqual([]);
+    const proposed = await run.self.invoke("propose_delete_agent", { ref: `${A}/other-agent`, reason: "retire the scratch" }, ctx("call-2"));
+    expect(proposed).toMatchObject({ state: "pending" });
     expect(f.tenantLog.filter(call => call.name === "delete_agent")).toEqual([]);
     // The model is told nothing of ids or digests.
     const changes = f.service.changesOfRun(A, run.id);
     expect(changes.map(change => [change.tier, change.state])).toEqual([["confirm", "pending"], ["confirm", "pending"]]);
-    for (const change of changes) { expect(JSON.stringify([forget, del])).not.toContain(change.changeId); expect(JSON.stringify([forget, del])).not.toContain(change.digest); }
+    for (const change of changes) { expect(JSON.stringify([forget, del, proposed])).not.toContain(change.changeId); expect(JSON.stringify([forget, del, proposed])).not.toContain(change.digest); }
     expect(changes[0]!.items[0]).toMatchObject({ label: "记忆", before: "likes tea" });
     // Approve: the held call is re-run as the owner exactly once.
     await f.service.decideChange(A, changes[0]!.changeId, "approve");
@@ -133,18 +140,23 @@ describe("confirm tier on the chat port", () => {
     expect(f.service.changesOfRun(A, run.id).map(change => change.state)).toEqual(["applied", "applied"]);
   });
 
-  test("an enabled Agent is refused with its own reason instead of being proposed", async () => {
+  test("an enabled Agent's delete proposal fails at apply with its own reason", async () => {
     const f = fixture();
     const run = await f.start();
-    expect(await run.admin.invoke("delete_agent", { ref: `${A}/busy-agent`, expectedRevision: 2 }, ctx())).toMatchObject({ ok: false, code: "agent_enabled" });
-    expect(f.service.changesOfRun(A, run.id)).toEqual([]);
+    expect(await run.admin.invoke("delete_agent", { ref: `${A}/busy-agent`, expectedRevision: 2 }, ctx())).toMatchObject({ ok: false, code: "admin_lifecycle_proposal_required" });
+    const proposed = await run.self.invoke("propose_delete_agent", { ref: `${A}/busy-agent`, reason: "cleanup" }, ctx());
+    expect(proposed).toMatchObject({ state: "pending" });
+    const [change] = f.service.changesOfRun(A, run.id);
+    await f.service.decideChange(A, change!.changeId, "approve");
+    expect(f.service.changesOfRun(A, run.id)[0]).toMatchObject({ state: "failed" });
+    expect(f.tenantLog.filter(call => call.name === "delete_agent")).toMatchObject([{ confirmed: true }]);
   });
 
   test("rejecting leaves the memory and the Agent alone", async () => {
     const f = fixture();
     const run = await f.start();
     await run.admin.invoke("forget_memory", { candidateId: "m1", expectedRevision: 2 }, ctx());
-    await run.admin.invoke("delete_agent", { ref: `${A}/other-agent`, expectedRevision: 2 }, ctx());
+    await run.self.invoke("propose_delete_agent", { ref: `${A}/other-agent`, reason: "retire" }, ctx("call-2"));
     for (const change of f.service.changesOfRun(A, run.id)) expect(await f.service.decideChange(A, change.changeId, "reject")).toMatchObject({ state: "rejected" });
     expect(f.memory.calls).toEqual([]);
     expect(f.tenantLog.filter(call => call.name === "delete_agent")).toEqual([]);
@@ -241,17 +253,20 @@ describe("a model's direct write is recorded as a Change of its run", () => {
   test("a creation is recorded but has no undo (the declared exception), and a receipt carries neither arguments nor secrets", async () => {
     const f = fixture();
     const run = await f.start();
-    expect(await run.admin.invoke("create_agent", { name: "Fresh", idempotencyKey: "k" }, ctx())).toMatchObject({ ok: true });
+    expect(await run.admin.invoke("create_agent", { name: "Fresh", idempotencyKey: "k" }, ctx())).toMatchObject({ ok: false, code: "admin_lifecycle_proposal_required" });
+    const proposed = await run.self.invoke("propose_create_agent", { name: "Fresh" }, ctx("call-2"));
+    expect(proposed).toMatchObject({ state: "pending" });
     const [created] = f.service.changesOfRun(A, run.id);
-    expect(created).toMatchObject({ tool: "create_agent", state: "applied", undoable: false, origin: "model" });
-    const remember = await run.admin.invoke("remember", { text: "my token is sk-secret-123456789", idempotencyKey: "k" }, ctx("call-2"));
+    expect(created).toMatchObject({ tool: "agent_self.propose_create_agent", state: "pending", undoable: false, origin: "model" });
+    await f.service.decideChange(A, created!.changeId, "approve");
+    expect(f.tenantLog.filter(call => call.name === "create_agent")).toMatchObject([{ confirmed: true }]);
+    const remember = await run.admin.invoke("remember", { text: "my token is sk-secret-123456789", idempotencyKey: "k" }, ctx("call-3"));
     expect(remember).toMatchObject({ ok: true });
     const receipts = f.service.changesOfRun(A, run.id);
-    expect(receipts.map(change => change.tool)).toEqual(["create_agent", "remember"]);
+    expect(receipts.map(change => change.tool)).toEqual(["agent_self.propose_create_agent", "remember"]);
     // remember is undone by retiring the entry it made.
     expect(receipts[1]).toMatchObject({ undoable: true });
     expect(JSON.stringify(receipts)).not.toContain("sk-secret");
-    expect(JSON.stringify(receipts)).not.toContain("Fresh");
     await f.service.undoChange(A, receipts[1]!.changeId);
     expect(f.memory.calls).toEqual(["remember", "retire:m9"]);
   });
@@ -293,5 +308,49 @@ describe("the same rules through /changes", () => {
     expect(f.tenantLog.at(-1)).toMatchObject({ name: "attach_agent_skills", confirmed: true });
     await f.service.undoChange(A, result.change.changeId);
     expect(f.state.restores).toEqual([{ revision: 1, expectedRevision: 2 }]);
+  });
+});
+
+describe("lifecycle proposals: create/delete need the owner, boundaries hold", () => {
+  test("rejecting a create proposal never reaches the tenant", async () => {
+    const f = fixture();
+    const run = await f.start();
+    await run.self.invoke("propose_create_agent", { name: "Scratch" }, ctx());
+    const [change] = f.service.changesOfRun(A, run.id);
+    expect(change).toMatchObject({ tool: "agent_self.propose_create_agent", state: "pending" });
+    expect(await f.service.decideChange(A, change!.changeId, "reject")).toMatchObject({ state: "rejected" });
+    expect(f.tenantLog.filter(call => call.name === "create_agent")).toEqual([]);
+  });
+
+  test("an expired create proposal cannot be approved", async () => {
+    const f = fixture();
+    const run = await f.start();
+    await run.self.invoke("propose_create_agent", { name: "Scratch" }, ctx());
+    const [change] = f.service.changesOfRun(A, run.id);
+    setSystemTime(new Date(Date.now() + SELF_APPROVAL_TTL_MS + 1000));
+    await expect(f.service.decideChange(A, change!.changeId, "approve")).rejects.toThrow(/conflict/i);
+    expect(f.tenantLog.filter(call => call.name === "create_agent")).toEqual([]);
+  });
+
+  test("an Agent cannot propose deleting itself, nor another account's Agent", async () => {
+    const f = fixture();
+    const run = await f.start();
+    await expect(run.self.invoke("propose_delete_agent", { ref: `${A}/${f.agent.agentId}`, reason: "self" }, ctx())).rejects.toMatchObject({ code: "self_invalid_input" });
+    await expect(run.self.invoke("propose_delete_agent", { ref: `22222222-2222-4222-8222-222222222222/foreign`, reason: "cross" }, ctx("call-2"))).rejects.toMatchObject({ code: "admin_not_account_owner" });
+    expect(f.service.changesOfRun(A, run.id)).toEqual([]);
+  });
+
+  test("a create proposal carries the default limits package and the owner sees the name", async () => {
+    const f = fixture();
+    const run = await f.start();
+    await run.self.invoke("propose_create_agent", { name: "Scratch", limits: { maxConcurrentTasks: 4 } }, ctx());
+    const [change] = f.service.changesOfRun(A, run.id);
+    expect(change!.summary).toContain("Scratch");
+    expect(change!.items.find(item => item.field === "limits")!.after).toContain('"maxConcurrentTasks":4');
+    expect(change!.items.find(item => item.field === "limits")!.after).toContain('"maxTaskRuntimeSeconds":1800');
+    await f.service.decideChange(A, change!.changeId, "approve");
+    const created = f.tenantLog.find(call => call.name === "create_agent");
+    expect(created).toMatchObject({ confirmed: true });
+    expect((created!.args.configuration as Record<string, unknown>).limits).toMatchObject({ maxConcurrentTasks: 4, maxTaskRuntimeSeconds: 1800 });
   });
 });

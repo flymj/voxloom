@@ -59,17 +59,17 @@ test("an unusable run, an unknown tool and a missing wiring are refused with sta
   expect(await harness().port.invoke("approve_task", {}, signal())).toMatchObject({ ok: false, code: "unknown_tool" });
   expect(await harness().port.invoke("submit_task", {}, signal())).toMatchObject({ ok: false, code: "unknown_tool" });
   expect(await harness({ context: null }).port.invoke(serverInfo, {}, signal())).toMatchObject({ ok: false, code: "admin_unavailable" });
-  expect(await harness({ tenant: null }).port.invoke("create_agent", { name: "x", idempotencyKey: "k" }, signal())).toMatchObject({ ok: false, code: "admin_unavailable" });
+  expect(await harness({ tenant: null }).port.invoke("create_agent", { name: "x", idempotencyKey: "k" }, signal())).toMatchObject({ ok: false, code: "admin_lifecycle_proposal_required" });
   const aborted = new AbortController(); aborted.abort();
   expect(await harness().port.invoke(serverInfo, {}, { signal: aborted.signal, deadlineAt: null })).toMatchObject({ ok: false, code: "admin_cancelled" });
 });
 
 test("update_agent accepts only the chat key set", async () => {
   const { port, log } = harness();
-  const refused = await port.invoke("update_agent", { ref: "alice/a1", expectedRevision: 1, limits: { maxConcurrentTasks: 2 } }, signal());
+  const refused = await port.invoke("update_agent", { ref: "alice/a1", expectedRevision: 1, skills: 1 }, signal());
   expect(refused).toMatchObject({ ok: false, code: "invalid_arguments" });
-  expect((refused as { message: string }).message).toContain("控制台或 CLI");
-  for (const key of ["workspaceDirectories", "skills", "access", "a2aPublished", "continuousTask", "memoryModelId"]) {
+  expect((refused as { message: string }).message).toContain("CLI");
+  for (const key of ["skills", "access", "memoryModelId"]) {
     expect(await port.invoke("update_agent", { ref: "alice/a1", expectedRevision: 1, [key]: 1 }, signal())).toMatchObject({ ok: false, code: "invalid_arguments" });
   }
   expect(log.tenant).toEqual([]);
@@ -79,11 +79,11 @@ test("update_agent accepts only the chat key set", async () => {
 
 test("deleting the answering Agent is refused before anything is forwarded", async () => {
   const { port, log } = harness();
-  expect(await port.invoke("delete_agent", { ref: "alice/current", expectedRevision: 2 }, signal())).toMatchObject({ ok: false, code: "agent_in_use" });
+  // Lifecycle is proposal-only on the chat door: neither self-delete nor sibling delete is forwarded.
+  expect(await port.invoke("delete_agent", { ref: "alice/current", expectedRevision: 2 }, signal())).toMatchObject({ ok: false, code: "admin_lifecycle_proposal_required" });
   expect(log.tenant).toEqual([]);
   expect(log.receipts).toEqual([]);
-  // D3: deleting another Agent cannot be undone, so it waits for the owner instead of being forwarded (it was applied directly before).
-  expect(await port.invoke("delete_agent", { ref: "alice/other", expectedRevision: 2 }, signal())).toMatchObject({ ok: false, code: "confirmation_required" });
+  expect(await port.invoke("delete_agent", { ref: "alice/other", expectedRevision: 2 }, signal())).toMatchObject({ ok: false, code: "admin_lifecycle_proposal_required" });
   expect(log.tenant).toEqual([]);
 });
 
@@ -91,10 +91,10 @@ test("Agent-definition tools go to the tenant client and the rest to the control
   const seen: unknown[] = [];
   const tenant: TenantToolClient = { async invoke(p, name, args) { seen.push([p, name, args]); return ok({ agent: { agentId: "n1" } }); } };
   const { port, log } = harness({ tenant });
-  expect(await port.invoke("create_agent", { name: "x", idempotencyKey: "k" }, signal())).toEqual({ ok: true, payload: { agent: { agentId: "n1" } } });
-  expect(seen).toEqual([[principal, "create_agent", { name: "x", idempotencyKey: "k" }]]);
+  expect(await port.invoke("update_agent", { ref: "alice/a1", expectedRevision: 1, name: "x", dryRun: true }, signal())).toEqual({ ok: true, payload: { agent: { agentId: "n1" } } });
+  expect(seen).toEqual([[principal, "update_agent", { ref: "alice/a1", expectedRevision: 1, name: "x", dryRun: true }]]);
   expect(await port.invoke(serverInfo, {}, signal())).toEqual({ ok: true, payload: { models: [{ id: "m" }] } });
-  expect(log.receipts.map(r => r.tool)).toEqual(["create_agent"]);
+  expect(log.receipts.map(r => r.tool)).toEqual(["update_agent"]);
 });
 
 test("a widening update becomes an owner approval for the target Agent and never an error", async () => {
@@ -156,10 +156,11 @@ test("receipts are written for write and widening tools only, with agent and job
   const { port, log } = harness({ tenant });
   await port.invoke(serverInfo, {}, signal());
   expect(log.receipts).toEqual([]);
+  await port.invoke("update_agent", { ref: "alice/a1", expectedRevision: 1, name: "x", dryRun: true }, signal());
+  // Lifecycle refusals never reach the tenant and write no receipt; update_agent still reaches it.
   await port.invoke("create_agent", { name: "x", idempotencyKey: "k" }, signal());
-  // The refusal case used delete_agent, which is confirm tier now (it would answer confirmation_required first); update_agent still reaches the tenant.
   await port.invoke("update_agent", { ref: "alice/zzz", expectedRevision: 1, name: "q" }, signal());
-  expect(log.receipts).toEqual([{ tool: "create_agent", outcome: "applied", agentId: "n1" }, { tool: "update_agent", outcome: "refused", code: "not_found", agentId: "zzz" }]);
+  expect(log.receipts).toEqual([{ tool: "update_agent", outcome: "refused", code: "not_found", agentId: "a1" }, { tool: "update_agent", outcome: "refused", code: "not_found", agentId: "zzz" }]);
   const effects = new Map(chatControlTools().map(t => [t.name, t.effect] as const));
   expect(effects.get("create_agent")).not.toBe("read");
   expect(effects.get(serverInfo)).toBe("read");
@@ -169,7 +170,7 @@ test("non-object payloads are wrapped, errors without a code are internal_error,
   let next: () => ToolOutcome | Promise<ToolOutcome> = () => ok(["a", "b"]);
   const tenant: TenantToolClient = { async invoke() { return await next(); } };
   const { port } = harness({ tenant });
-  const call = () => port.invoke("create_agent", { name: "x", idempotencyKey: "k" }, signal());
+  const call = () => port.invoke("update_agent", { ref: "alice/a1", expectedRevision: 1, name: "x", dryRun: true }, signal());
   expect(await call()).toEqual({ ok: true, payload: { result: ["a", "b"] } });
   next = () => ({ isError: true, payload: "boom" });
   expect(await call()).toEqual({ ok: false, code: "internal_error", message: "操作未能完成。" });

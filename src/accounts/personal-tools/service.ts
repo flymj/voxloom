@@ -169,6 +169,8 @@ import { MCP_OPERATIONS, SCHEDULE_OPERATIONS, type McpOperation } from "./self-p
 import { DINGTALK_MESSAGE_OPERATIONS, dingTalkMessageArgsSchema, dingTalkMessageStatusArgsSchema, type DingTalkMessageArgs, type DingTalkMessageResult } from './dingtalk-message-protocol.ts';
 import { invokeAgentSkills, type InvokeAgentSkills } from "./self-skills.ts";
 import { AWAITING_APPROVAL_MESSAGE, type SelfAwaitingApproval } from "./self-protocol.ts";
+import { proposeCreateAgentArgsSchema, proposeDeleteAgentArgsSchema } from "./self-protocol.ts";
+import { assertAgentWorkspacePathAllowed } from "../../workspaces/agent-workspaces.ts";
 import { A2aCallAdapter, type A2aAttachment } from "./a2a-client.ts";
 import { A2aDirectRunner, type A2aDirectTarget } from "./a2a-direct-runner.ts";
 import { A2aDirectStore } from "./a2a-direct-store.ts";
@@ -915,7 +917,7 @@ function publicSource(source: Record<string, unknown> | null): Record<string, un
 /** The pending write-tier MCP confirmation a channel must put in front of the requester (owner-private; includes the reply code). */
 export interface ChannelMcpConfirmation { approvalId: string; agentName: string; serverId: string; tool: string; argsSummary: string; code: string; minutes: number; level?: "write" | "high"; reason?: "destructive" | "external_send" }
 /** The pending self-change approval (Agent config / skills) a channel puts in front of the owner; owner-private, includes the reply code. */
-export interface ChannelSelfConfirmation { approvalId: string; kind: "agent_config" | "agent_skills" | "control_tool"; summary: string; code: string; expiresAt: number; minutes: number; needsFields?: true }
+export interface ChannelSelfConfirmation { approvalId: string; kind: "agent_config" | "agent_skills" | "control_tool" | "agent_create" | "agent_delete"; summary: string; code: string; expiresAt: number; minutes: number; needsFields?: true }
 export interface ChannelChildAttention { taskId: string; agentName: string; depth: number; attention: NonNullable<PersonalTaskView["attention"]>; question: string | null }
 
 /** `MEMORY_PROFILE ...` -> `memory_profile`; an unrecognised header falls back to `memory_section`. */
@@ -4981,6 +4983,64 @@ export class PersonalToolsService implements PersonalHttpService {
             if (!this.#channelPublisher?.dingTalkMessageStatus) throw new SelfExecutionError('self_channel_unavailable');
             return this.#channelPublisher.dingTalkMessageStatus(principalAccountId(tracked.authority), tracked.requestId, parsed.data.delivery_id);
           }
+          if (operation === "propose_create_agent" || operation === "propose_delete_agent") {
+            const refusal = this.#adminRefusal(tracked, live().source, false);
+            if (refusal !== null) {
+              const code = refusal === "scheduled_run" ? "admin_scheduled_run" : refusal === "delegated_run" ? "admin_delegated_run"
+                : refusal === "not_account_owner" ? "admin_not_account_owner" : refusal === "shared_group_run" ? "admin_shared_group_run"
+                  : refusal === "rehearsal" ? "admin_rehearsal" : "admin_unavailable";
+              throw new SelfExecutionError(code);
+            }
+            const wiring = this.#admin;
+            if (wiring === null || !(await usable())) throw new SelfExecutionError("admin_unavailable");
+            const ownerAccountId = principalAccountId(tracked.authority);
+            const principal: ControlPrincipal = { userId: ownerAccountId, displayName: this.#ownerDisplayName?.(ownerAccountId) ?? ownerAccountId, preset: "management", channel: "chat" };
+            const base = wiring.context(principal);
+            if (base === null) throw new SelfExecutionError("admin_unavailable");
+            const readAgent = async (agentId: string): Promise<Record<string, unknown>> => {
+              const out = await executeControlTool("get_agent", { ref: `${ownerAccountId}/${agentId}` }, base);
+              if (out.isError || typeof out.payload !== "object" || out.payload === null) throw new SelfExecutionError("self_invalid_input");
+              return out.payload as Record<string, unknown>;
+            };
+            if (operation === "propose_create_agent") {
+              const parsed = proposeCreateAgentArgsSchema.safeParse(args);
+              if (!parsed.success) throw new SelfExecutionError("self_invalid_input");
+              const a = parsed.data;
+              if (a.workspaceRoot !== undefined && execution !== null) {
+                try { assertAgentWorkspacePathAllowed(execution.paths, a.workspaceRoot); } catch { throw new SelfExecutionError("self_invalid_input"); }
+              }
+              const own = await readAgent(live().agent.agentId);
+              const limits = { maxConcurrentTasks: 2, maxChildAgentsPerTask: 2, maxTaskRuntimeSeconds: 1800, maxChildRuntimeSeconds: 600, maxToolCallsPerTask: 200, ...(a.limits ?? {}) };
+              const patch: Record<string, unknown> = {
+                name: a.name, model: a.modelId ?? (typeof own.modelId === "string" ? own.modelId : undefined),
+                ...(a.instructions === undefined ? {} : { instructions: a.instructions }),
+                limits,
+                ...(a.serviceProfile === undefined ? {} : { serviceProfile: a.serviceProfile }),
+                ...(a.workspaceRoot === undefined ? {} : { workspaceRoot: a.workspaceRoot }),
+              };
+              const items = [
+                { key: "displayName", field: "displayName", label: `名称：${a.name}`, action: "add" as const, tier: "confirm" as const, before: null, after: a.name },
+                { key: "limits", field: "limits", label: "额度", action: "add" as const, tier: "confirm" as const, before: null, after: JSON.stringify(limits) },
+              ];
+              const approval = this.#selfApprovals.create({ userId: this.#requesterUserId(tracked), requestId: tracked.requestId, ownerAccountId, agentId: "", origin: "model", tool: "agent_self.propose_create_agent",
+                change: { kind: "agent_create", expectedRevision: 0, patch, items } });
+              this.#note(tracked, "task.self_approval", "Agent 提议创建新 Agent，等待你在任务页确认", { operation, outcome: "awaiting_approval", approval: approval.approvalId, expires_at: approval.expiresAt }, "warn");
+              return { state: "pending" as const, expiresAt: approval.expiresAt };
+            }
+            const parsed = proposeDeleteAgentArgsSchema.safeParse(args);
+            if (!parsed.success) throw new SelfExecutionError("self_invalid_input");
+            const ref = parseAgentRef(parsed.data.ref);
+            if (ref === null || ref.ownerAccountId !== ownerAccountId) throw new SelfExecutionError("admin_not_account_owner");
+            if (ref.agentId === live().agent.agentId) throw new SelfExecutionError("self_invalid_input");
+            const target = await readAgent(ref.agentId);
+            const revision = typeof target.revision === "number" ? target.revision : 0;
+            const displayName = typeof target.displayName === "string" ? target.displayName : ref.agentId;
+            const items = [{ key: "delete", field: "delete", label: `销毁 Agent：${displayName}`, action: "remove" as const, tier: "confirm" as const, before: displayName, after: null }];
+            const approval = this.#selfApprovals.create({ userId: this.#requesterUserId(tracked), requestId: tracked.requestId, ownerAccountId, agentId: ref.agentId, origin: "model", tool: "agent_self.propose_delete_agent",
+              change: { kind: "agent_delete", expectedRevision: revision, patch: { ref: parsed.data.ref, reason: parsed.data.reason }, items } });
+            this.#note(tracked, "task.self_approval", "Agent 提议销毁一个 Agent，等待你在任务页确认", { operation, outcome: "awaiting_approval", approval: approval.approvalId, expires_at: approval.expiresAt }, "warn");
+            return { state: "pending" as const, expiresAt: approval.expiresAt };
+          }
           if (operation === "update_config") {
             // Every outcome leaves a keys-only receipt note: no values, no ids beyond the new revision.
             try {
@@ -7293,6 +7353,40 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** Performs what an owner approved: re-runs a frozen control call as the owner, or writes the frozen Agent patch with its confirm keys. Never throws. */
   async #runApproved(userId: string, apply: NonNullable<ReturnType<SelfApprovals["decide"]>>, fields?: Record<string, string>): Promise<{ outcome: "applied" | "stale" | "failed"; revision?: number; failureCode?: string }> {
+    if (apply.kind === "agent_create" || apply.kind === "agent_delete") {
+      const wiring = this.#admin;
+      if (wiring === null || wiring.tenant === null) return { outcome: "failed", failureCode: "admin_unavailable" };
+      const principal: ControlPrincipal = { userId, displayName: this.#ownerDisplayName?.(userId) ?? userId, preset: "management", channel: "chat", ownerConfirmed: true };
+      try {
+        if (apply.kind === "agent_create") {
+          const raw: Record<string, unknown> = { ...apply.patch };
+          const workspaceRoot = typeof raw.workspaceRoot === "string" ? raw.workspaceRoot : undefined;
+          delete raw.workspaceRoot;
+          const configuration: Record<string, unknown> = {};
+          for (const key of ["limits", "serviceProfile", "thinkingEffort", "knowloomKbs", "continuousTask"]) if (raw[key] !== undefined) configuration[key] = raw[key];
+          if (workspaceRoot !== undefined) {
+            configuration.workspaceDirectories = [
+              { kind: "path", path: workspaceRoot, access: "read_write", isDefault: true },
+              { kind: "home", path: "", access: "read_write", isDefault: false },
+            ];
+          }
+          const result = await wiring.tenant.invoke(principal, "create_agent", {
+            name: raw.name, ...(raw.model === undefined ? {} : { model: raw.model }),
+            ...(raw.instructions === undefined ? {} : { instructions: raw.instructions }),
+            configuration, idempotencyKey: apply.approvalId,
+          });
+          const payload = typeof result.payload === "object" && result.payload !== null ? result.payload as Record<string, unknown> : {};
+          if (!result.isError) return { outcome: "applied", ...(Number.isSafeInteger(payload.revision) ? { revision: payload.revision as number } : {}) };
+          const code = typeof payload.code === "string" ? payload.code : "self_failed";
+          return code === "revision_conflict" ? { outcome: "stale" } : { outcome: "failed", failureCode: code };
+        }
+        const result = await wiring.tenant.invoke(principal, "delete_agent", { ref: apply.patch.ref, expectedRevision: apply.expectedRevision });
+        const payload = typeof result.payload === "object" && result.payload !== null ? result.payload as Record<string, unknown> : {};
+        if (!result.isError) return { outcome: "applied" };
+        const code = typeof payload.code === "string" ? payload.code : "self_failed";
+        return code === "revision_conflict" ? { outcome: "stale" } : { outcome: "failed", failureCode: code };
+      } catch { return { outcome: "failed", failureCode: "self_failed" }; }
+    }
     if (apply.control !== undefined) {
       // Re-run the frozen call as the owner with the host-only confirmation flag; a tenant tool carries it in the principal the worker
       // trusts only from this parent.
