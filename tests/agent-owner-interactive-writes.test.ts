@@ -52,3 +52,13 @@ test("without owner presence the same writes stay confirm-tier", async () => {
   expect(f.state.def.limits.maxConcurrentTasks).toBe(2);
   expect(confirmationKeys(classifyAgentChange(f.state.def as never, { ...f.state.def, limits: { maxConcurrentTasks: 3 } } as never).items)).toContain("limits.maxConcurrentTasks");
 });
+test("every granted agent_self operation has a link params schema (no link_params_invalid drift)", async () => {
+  const { linkSchemas } = await import("../src/executor/link-server.ts");
+  const { selfBindingForDispatch } = await import("../src/executor/self-capability.ts");
+  const binding = selfBindingForDispatch({ enabled: true, personal: {}, clientRequestId: "c1", instructionRevision: 1, memory: true })!;
+  const ops = binding.grants.flatMap(g => g.operations);
+  const literals = (linkSchemas.selfParams as unknown as { options: Array<{ shape: { operation: { value: string } } }> }).options.map(o => o.shape.operation.value);
+  for (const op of ops) expect(literals).toContain(op);
+  expect(linkSchemas.selfParams.safeParse({ runRef: "r", operation: "propose_create_agent", args: { name: "x" } }).success).toBe(true);
+  expect(linkSchemas.selfParams.safeParse({ runRef: "r", operation: "propose_delete_agent", args: { ref: "o/a", reason: "x" } }).success).toBe(true);
+});
