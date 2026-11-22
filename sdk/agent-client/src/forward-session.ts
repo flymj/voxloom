@@ -1,7 +1,7 @@
 // Client-side tools belong to the Forward session which emitted their calls.
 import { AgentApiError } from "./errors.ts";
 
-type ForwardRequest = (path: string, init?: { body: unknown; submission: string }) => Promise<Record<string, unknown>>;
+type ForwardRequest = (path: string, init?: { body?: unknown; submission: string }) => Promise<Record<string, unknown>>;
 const invalid = (message: string) => new AgentApiError("invalid_request", message, 0);
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw invalid("Qoder returned an unreadable response.");
@@ -44,7 +44,7 @@ function forwardSession(request: ForwardRequest, id: string, after = "") {
   return {
     id,
     async cancel(submission: string) {
-      const response = await request(sessionPath + "/cancel", { submission, body: {} })
+      const response = await request(sessionPath + "/cancel", { submission })
       if (response.id !== id) throw invalid("Qoder returned cancellation for an unexpected session.")
     },
     async events() {
