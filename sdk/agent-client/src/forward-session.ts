@@ -20,6 +20,7 @@ export async function openForwardSession(request: ForwardRequest, identity: stri
   let cursor = ""
   const seen = new Set<string>()
   const pending = new Map<string, string>()
+  const deliveries = new Map<string, { text: string; isError: boolean; done: Promise<void> }>()
   return {
     async events() {
       const page = await request(path + "?order=asc&limit=100&include_thinking=false" + (cursor ? "&after_id=" + encodeURIComponent(cursor) : ""))
@@ -46,10 +47,16 @@ export async function openForwardSession(request: ForwardRequest, identity: stri
     },
     async result(eventId: string, tool: string, text: string, isError = false) {
       if (pending.get(eventId) !== tool) throw invalid("The tool call is not pending in this Qoder session.")
-      await request(path, { submission: "result-" + eventId, body: { events: [{
+      const inFlight = deliveries.get(eventId)
+      if (inFlight !== undefined) {
+        if (inFlight.text !== text || inFlight.isError !== isError) throw invalid("A different result is already being delivered for this tool call.")
+        return inFlight.done
+      }
+      const done = request(path, { submission: "result-" + eventId, body: { events: [{
         type: "user.custom_tool_result", custom_tool_use_id: eventId, content: [{ type: "text", text }], is_error: isError,
-      }] } })
-      pending.delete(eventId)
+      }] } }).then(() => { pending.delete(eventId) })
+      deliveries.set(eventId, { text, isError, done })
+      try { await done } finally { deliveries.delete(eventId) }
     },
   }
 }
