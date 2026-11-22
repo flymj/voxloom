@@ -97,7 +97,7 @@ export interface ApprovalInfo {
 
 /** The Agent's own configuration proposal as the run view reports it (`selfApprovals`). Host-written; decided by the owner. */
 export interface SelfApprovalInfo extends ApprovalInfo {
-  kind: "agent_config" | "agent_skills" | "control_tool";
+  kind: "agent_config" | "agent_skills" | "control_tool" | "agent_create" | "agent_delete";
   state: ChangeState;
   /** CAS revision of this approval; send it as `expectedRevision` when deciding on the owner door (revision 4, `hostApprovals`). */
   revision: number;
