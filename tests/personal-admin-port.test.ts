@@ -45,7 +45,7 @@ function harness(over: { usable?: boolean; tenant?: TenantToolClient | null; con
   const port = createAdminPort({
     principal, tenant, currentAgent: { ownerAccountId: "alice", agentId: "current" },
     usable: async () => over.usable ?? true,
-    ownerInteractive: over.ownerInteractive,
+    ownerInteractive: over.ownerInteractive === true,
     context: () => over.context === undefined ? fakeContext : over.context,
     confirm: (agentId, change) => { log.confirms.push({ agentId, change }); return {}; },
     receipt: facts => log.receipts.push(facts),
