@@ -698,7 +698,6 @@ test("voxloom up defaults to host-env (no native-cli-bin shims, inherits GH_TOKE
   const runView = await client.startRun({
     agent: { ownerAccountId: assistant.ownerAccountId, agentId: assistant.agentId },
     input: "Verify github host cli and usage skill",
-    management: true,
     idempotencyKey: "host-env-e2e-1",
   });
   let view = await client.getRun(runView.taskId);

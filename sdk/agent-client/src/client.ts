@@ -128,7 +128,7 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
       body: { agent: input.agent, input: input.input, idempotencyKey: input.idempotencyKey ?? crypto.randomUUID(),
         ...(input.context === undefined ? {} : { context: input.context }), ...(input.files === undefined ? {} : { files: input.files }),
         ...(input.conversation === undefined ? {} : { conversation: input.conversation }),
-        ...(input.management === undefined ? {} : { management: input.management }) },
+        },
     })).run,
     getRun: async (id) => (await json<{ run: RunView }>(runPath(id))).run,
     events,

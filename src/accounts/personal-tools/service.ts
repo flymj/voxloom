@@ -3393,9 +3393,7 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** voxloom_admin eligibility of a run, shared by the dispatch port and the self-knowledge rows so both always agree. */
   #adminRefusal(tracked: Tracked, source: PersonalRequestSource, delegated: boolean): AdminRefusal | null {
-    return adminRefusal({ provider: source.provider, agentApiManagement: source.agentApi?.management === true,
-      ownerInteractive: apiConversationOf(source, requesterAccountId(tracked.authority) ?? "") !== null,
-      authority: tracked.authority, delegated, sharedPlugins: tracked.sharedPlugins !== null, rehearsal: this.#rehearsal, wired: this.#admin !== null });
+    return adminRefusal({ provider: source.provider, agentApiManagement: source.agentApi?.management === true, authority: tracked.authority, delegated, sharedPlugins: tracked.sharedPlugins !== null, rehearsal: this.#rehearsal, wired: this.#admin !== null });
   }
   /** Whether `accountId` is a platform operator right now (fresh read of the platform setting; a read failure means no). */
   #isOperatorAccount(accountId: string): boolean {
@@ -5124,7 +5122,7 @@ export class PersonalToolsService implements PersonalHttpService {
           const live = () => this.#store.readRequest(accountId, tracked.requestId);
           const baseAdmin = createAdminPort({
             principal, context: () => wiring.context(principal), tenant: wiring.tenant, currentAgent: { ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId },
-            ownerInteractive: apiConversationOf(request.source, accountId) !== null,
+            ownerInteractive: request.source.agentApi?.management === true,
             ...(hostEnvRun ? { excludeTools: new Set(["connect_account"]) } : {}),
             ...(!isGroupSourced(request.source, tracked.installationRef) ? { currentMemoryAgent: { accountId, ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId } } : {}),
             // The run's own installation, only when it lives in this account's tenant; otherwise the tool asks for installationId.

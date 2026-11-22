@@ -103,32 +103,24 @@ const durableSource = (root: string, id: string): Record<string, unknown> => {
   try { return JSON.parse((db.query("SELECT source_json FROM personal_requests WHERE request_id=?").get(id) as { source_json: string }).source_json); } finally { db.close(); }
 };
 
-test("POST /runs management: marker on a management key's run, refusals for a usage key and bad types, none on remote MCP submit_task", async () => {
+test("POST /runs: the marker is server-written from the credential preset; the request field is retired", async () => {
   const f = await setup();
-  // Non-boolean: invalid_request.
-  for (const management of ["true", 1, null, {}]) {
+  // The retired request field is refused whatever its value.
+  for (const management of [true, false, "true", 1, null, {}]) {
     const refused = await f.run("MARK-OK", { management });
     expect([management, refused.status, refused.body.code]).toEqual([management, 400, "invalid_request"]);
   }
-  // Usage preset with the flag: scope_required, nothing admitted; without the flag it still runs.
-  const usage = await (await f.cookieCall(f.alice, "/api/auth/v1/tokens", "POST", { scope: "mcp", preset: "usage" })).json() as { token: string };
-  const denied = await f.api(usage.token, "POST", "/runs", { agent: f.agent, input: "MARK-OK", idempotencyKey: randomUUID(), management: true });
-  expect([denied.status, denied.body.code]).toEqual([403, "scope_required"]);
-  const usagePlain = await f.api(usage.token, "POST", "/runs", { agent: f.agent, input: "MARK-OK", idempotencyKey: randomUUID(), management: false });
-  expect(usagePlain.status).toBe(201);
-  expect(durableSource(f.paths.root, usagePlain.body.run.taskId).agentApi).toBeUndefined();
-  // Management key: flag absent -> no marker; flag true -> marker, recorded by the server.
-  const absent = await f.run("MARK-OK");
-  expect(durableSource(f.paths.root, absent.body.run.taskId).agentApi).toBeUndefined();
-  const key = randomUUID();
-  const on = await f.run("MARK-OK", { management: true }, key);
+  // Management preset: the server writes the marker without any request field.
+  const on = await f.run("MARK-OK");
   expect(on.status).toBe(201);
   expect(durableSource(f.paths.root, on.body.run.taskId)).toMatchObject({ provider: "mcp", agentApi: { management: true } });
-  // The public view never carries the marker, and the same key without the flag is a conflict, not a replay.
   expect(JSON.stringify(on.body)).not.toContain("agentApi");
-  expect((await f.run("MARK-OK", { management: true }, key)).body.run.taskId).toBe(on.body.run.taskId);
-  expect((await f.run("MARK-OK", {}, key)).status).toBe(409);
-  // A remote MCP submit_task run never gets the marker, whatever it sends.
+  // Usage preset: runs, but no marker and no admin surface.
+  const usage = await (await f.cookieCall(f.alice, "/api/auth/v1/tokens", "POST", { scope: "mcp", preset: "usage" })).json() as { token: string };
+  const usagePlain = await f.api(usage.token, "POST", "/runs", { agent: f.agent, input: "MARK-OK", idempotencyKey: randomUUID() });
+  expect(usagePlain.status).toBe(201);
+  expect(durableSource(f.paths.root, usagePlain.body.run.taskId).agentApi).toBeUndefined();
+  // A remote MCP submit_task run never gets the marker.
   const viaMcp = await f.call(f.token, "submit_task", { agent: f.agent, input: "MARK-OK", idempotencyKey: randomUUID() });
   expect(durableSource(f.paths.root, viaMcp.payload.taskId).agentApi).toBeUndefined();
 });
