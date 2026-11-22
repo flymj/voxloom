@@ -19,6 +19,8 @@ export interface A2aBackendOptions {
   fetch?: typeof fetch;
   /** An already fetched Agent Card (skips the card request). */
   card?: unknown;
+  /** Refreshes discovery metadata for an already connected peer without resetting conversation state. */
+  refreshCard?: () => Promise<Record<string, unknown>>;
   /** Interval between GetTask polls when the card does not advertise streaming, and while a task waits for input. Default 1000 ms. */
   pollIntervalMs?: number;
   /** Delay before reconnect/retry number `attempt` (1-based). Default: 200 ms doubling, at most 5 s. */
@@ -59,6 +61,8 @@ export function createA2aBackend(options: A2aBackendOptions): AgentBackend {
   const bearer: Record<string, string> = options.token === undefined ? {} : { authorization: `Bearer ${options.token}` };
 
   let cardPromise: Promise<Record<string, unknown>> | null = options.card === undefined ? null : Promise.resolve(isRecord(options.card) ? options.card : {});
+  let cardReadAt = Date.now();
+  let cardRefresh: Promise<void> | null = null;
   const notes = new Map<string, TaskNote>();
   const direct = new Map<string, { view: RunView; events: RunEvent[] }>();
 
@@ -139,6 +143,13 @@ export function createA2aBackend(options: A2aBackendOptions): AgentBackend {
   const needTask = (result: unknown): A2aTask => taskIn(result) ?? (() => { throw new AgentApiError("internal_error", "The A2A peer did not answer with a task.", 0); })();
 
   async function agentInfo(): Promise<AgentInfo> {
+    if (options.refreshCard && Date.now() - cardReadAt >= 30_000) {
+      cardRefresh ??= options.refreshCard().then(card => {
+        cardPromise = Promise.resolve(card);
+        cardReadAt = Date.now();
+      }).finally(() => { cardRefresh = null; });
+      await cardRefresh;
+    }
     const card = await loadCard();
     const url = new URL(agentUrl);
     const agentId = url.pathname.split("/").filter(part => part !== "").pop() ?? "agent";
