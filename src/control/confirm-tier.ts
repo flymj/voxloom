@@ -37,6 +37,7 @@ export const GATED_TOOLS: ReadonlySet<string> = new Set([
 ]);
 /** Confirm-tier tools whose proposal is built by their own executor, whatever the door (the platform tools and `attach_agent_skills`). */
 export const EXECUTOR_CONFIRMED_TOOLS: ReadonlySet<string> = new Set([
+  "set_shared_instructions",
   "delete_group", "bind_installation", "set_default_model", "set_operator_accounts", "import_agent_export", "attach_agent_skills",
   "install_library_skill", "update_library_skill", "remove_library_skill", "update_model_provider", "remove_model_provider",
   "restore_agent_revision", "delete_team", "set_integration_key", "set_git_hosts", "set_workspace_write_without_sandbox",

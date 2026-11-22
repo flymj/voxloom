@@ -691,6 +691,11 @@ function openControlDatabase(platformRoot: string, expireAuth: boolean, entry: "
       // No adoption: a session still marked active belongs to a previous parent process. Its claim
       // stays occupied (nothing proves its processes closed); only the presentable state is fenced.
       if (expireAuth) database.exec("UPDATE personal_auth_sessions SET status='expired',revision=revision+1 WHERE status='active'");
+      if (expireAuth) database.exec(`CREATE TABLE IF NOT EXISTS personal_shared_instructions (
+        user_id TEXT PRIMARY KEY NOT NULL,
+        revision INTEGER NOT NULL,
+        instructions TEXT NOT NULL
+      ) STRICT`);
       } finally { bodyEnd = performance.now(); }
     });
     if (existing && !expireAuth) validate.deferred(); else validate.immediate();
@@ -1136,6 +1141,27 @@ export class PersonalControlStore {
     return guarded(() => {
       if (this.#closed || this.#readOnly) fail("UNAVAILABLE");
       return this.#changes ??= new ChangeStore(this.#db);
+    });
+  }
+  sharedInstructions(userId: string): { revision: number; instructions: string } {
+    return guarded(() => {
+      uuid(userId);
+      if (this.#closed || this.#readOnly || this.#rehearsal) fail("UNAVAILABLE");
+      if (!this.#isUserEnabled(userId)) fail("NOT_FOUND");
+      return this.#db.query<{ revision: number; instructions: string }, [string]>(
+        "SELECT revision,instructions FROM personal_shared_instructions WHERE user_id=?",
+      ).get(userId) ?? { revision: 1, instructions: "" };
+    });
+  }
+
+  setSharedInstructions(userId: string, expectedRevision: number, instructions: string): { revision: number } {
+    return this.#decision(userId, undefined, () => {
+      const { revision } = this.sharedInstructions(userId);
+      if (revision !== expectedRevision) fail("CONFLICT");
+      const next = revision + 1;
+      this.#db.query(`INSERT INTO personal_shared_instructions (user_id,revision,instructions) VALUES (?,?,?)
+        ON CONFLICT (user_id) DO UPDATE SET revision=excluded.revision,instructions=excluded.instructions`).run(userId, next, instructions);
+      return { revision: next };
     });
   }
   /**

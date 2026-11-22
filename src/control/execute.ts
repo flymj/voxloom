@@ -2,6 +2,7 @@ import type { PersonalToolsService } from "../accounts/personal-tools/service.ts
 import { executeAddMcpServerWithToken } from "./mcp-token-tool.ts";
 import type { PersonalAgentView, PersonalAuthSessionView, PersonalTaskFilter } from "../accounts/personal-tools/http-contract.ts";
 import { PersonalControlError } from "../accounts/personal-tools/control-validation.ts";
+import { GET_SHARED_INSTRUCTIONS, SET_SHARED_INSTRUCTIONS, SHARED_INSTRUCTIONS_FIELD, SHARED_INSTRUCTIONS_MAX, SHARED_INSTRUCTIONS_SCOPE } from "../accounts/personal-tools/shared-instructions.ts";
 import { readSettings } from "../config/settings.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import type { AgentDefinition } from "../domain.ts";
@@ -177,6 +178,35 @@ export async function executeControlTool(name: string, args: Record<string, unkn
     const held = gateConfirmTier(name, args, context);
     if (held !== null) return held;
     switch (name) {
+      case GET_SHARED_INSTRUCTIONS:
+      case SET_SHARED_INSTRUCTIONS: {
+        if (principal.guest === true || principal.preset !== "management" || (principal.channel !== "chat" && principal.channel !== "app")) {
+          return toolError("scope_required", "Shared instructions require the owner's private management session.");
+        }
+        if (name === GET_SHARED_INSTRUCTIONS) {
+          if (Object.keys(args).length > 0) return toolError("invalid_arguments", "get_shared_instructions takes no arguments.");
+          return ok(service.sharedInstructions(principal.userId));
+        }
+        if (Object.keys(args).some(key => key !== "instructions" && key !== "expectedRevision")) {
+          return toolError("invalid_arguments", "Pass only instructions and expectedRevision.");
+        }
+        const expectedRevision = requireRevision(args.expectedRevision, "expectedRevision");
+        const instructions = requireString(args.instructions, "instructions", 0, SHARED_INSTRUCTIONS_MAX).replace(/\r\n?/gu, "\n").trim();
+        if (!instructions.isWellFormed() || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(instructions)) {
+          return toolError("invalid_arguments", "instructions must contain valid text without control characters.");
+        }
+        const current = service.sharedInstructions(principal.userId);
+        if (current.revision !== expectedRevision) return toolError("revision_conflict", "Shared instructions changed. Read the current text and revision before proposing a new change.");
+        if (context.ownerConfirmed === true) return ok(service.setSharedInstructions(principal.userId, expectedRevision, instructions));
+        const proposal: ControlProposal = {
+          tool: name, args: { instructions, expectedRevision }, summary: `更新账户共享指令（${SHARED_INSTRUCTIONS_SCOPE}）`,
+          items: [
+            { key: "scope", label: "生效范围", before: "", after: SHARED_INSTRUCTIONS_SCOPE },
+            { key: SHARED_INSTRUCTIONS_FIELD, label: "账户共享指令", before: current.instructions, after: instructions || "（清空共享指令）" },
+          ],
+        };
+        return toolError("confirmation_required", "The account owner must approve this update to shared instructions.", { proposal });
+      }
       case "server_info": return ok(serverInfo(context));
       case "list_agents": return ok({ agents: listAgentPayloads(context, principal) });
       case "list_agent_entries": {
