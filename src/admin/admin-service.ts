@@ -295,16 +295,10 @@ export class AdminKnowledgeSourceError extends Error {
 }
 
 /**
- * An Agent must not widen its own filesystem scope: self-applied patches never touch workspaceDirectories. `mcpServers` may be
- * proposed, but an addition is confirm-tier, so it only lands with the owner's acknowledgement (never pre-acknowledged here).
+ * Self-applied patches may touch workspaceDirectories since the 2026-11-22 permission model: the owner's own
+ * interactive runs (and owner-acknowledged self-apply) set working directories directly. `mcpServers` additions
+ * stay confirm-tier, so they only land with the owner's acknowledgement (never pre-acknowledged here).
  */
-export function assertNoSelfWorkspaceChange(patch: Record<string, unknown>): void {
-  if (Object.hasOwn(patch, "workspaceDirectories")) {
-    const error = new AdminAssistantFieldError(["workspaceDirectories"]);
-    error.message = "Agent 不能修改自己的工作目录";
-    throw error;
-  }
-}
 
 /** Deprecated with `AgentDefinition.readOnly` (QA-lane S4): nothing raises it any more; kept exported for one release. */
 export class AdminReadOnlyAgentError extends Error {
@@ -1061,7 +1055,6 @@ export class AdminService {
     restoredFrom?: number;
     actor?: string;
   }): AgentAssistantApplyResult {
-    if (input.source === "self") assertNoSelfWorkspaceChange(input.patch);
     const disallowed = Object.keys(input.patch).filter(key => !(ASSISTANT_FIELDS as readonly string[]).includes(key));
     if (disallowed.length > 0) throw new AdminAssistantFieldError(disallowed);
     const current = this.agent(input.agentId);

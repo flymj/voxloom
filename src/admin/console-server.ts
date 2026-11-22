@@ -224,7 +224,6 @@ import { workspaceSandboxState } from "../workspaces/write-isolation.ts";
 import {
   AdminKnowledgeSourceError,
   AdminAssistantFieldError,
-  assertNoSelfWorkspaceChange,
   AdminAssistantUnavailableError,
   AdminConfirmationRequiredError,
   AdminMcpServerError,
@@ -351,7 +350,7 @@ const selfApplySchema = z.object({
   actor: z.string().min(1).max(200),
   dryRun: z.boolean().default(false),
 }).strict();
-const SELF_APPLY_FIELDS: readonly string[] = [...SELF_CONFIG_KEYS, "skills"];
+const SELF_APPLY_FIELDS: readonly string[] = [...SELF_CONFIG_KEYS, "skills", "workspaceDirectories"];
 const assistantMessageSchema = z.object({
   expectedRevision: z.number().int().positive(),
   messages: z.array(z.object({
@@ -3392,7 +3391,6 @@ async function routeRequest(
   const agentSelfApply = path.match(/^\/api\/admin\/v1\/agents\/([^/]+)\/self-apply$/u);
   if (agentSelfApply !== null && request.method === "POST") {
     const body = selfApplySchema.parse(await requestBody(request));
-    assertNoSelfWorkspaceChange(body.patch);
     const disallowed = Object.keys(body.patch).filter(key => !SELF_APPLY_FIELDS.includes(key));
     if (disallowed.length > 0) throw new AdminAssistantFieldError(disallowed);
     const patch = Object.fromEntries(Object.entries(agentCreateObjectSchema.partial().strict().parse(body.patch))

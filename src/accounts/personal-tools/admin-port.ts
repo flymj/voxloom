@@ -40,6 +40,8 @@ export interface AdminPortDeps {
   confirm: (agentId: string, change: FrozenSelfChange) => Record<string, unknown>;
   /** Records an owner approval for a refused control-plane call; same host-text result as {@link confirm}. */
   proposeControl?: (proposal: ControlProposal, expectedRevision: number) => Record<string, unknown>;
+  /** The run is the owner's own Agent API conversation: config writes go direct (owner present), lifecycle still proposes. */
+  ownerInteractive?: boolean;
   receipt: (facts: AdminReceiptFacts) => void;
   /** Records a direct write the model made as an applied Change of this run (origin `model`). Must not throw; the port ignores a failure. */
   record?: (facts: AdminAppliedFacts) => void;
@@ -70,8 +72,9 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
   // Every tool a chat run may call: its own operations, and the ones reachable only through `invoke`.
   const specs = new Map(invocableTools().map(spec => [spec.name, spec] as const));
 
-  /** The chat port is the chat door: the confirm tier applies to every call that goes through it. */
-  const chatPrincipal: ControlPrincipal = { ...deps.principal, channel: "chat" };
+  /** The chat port is the chat door: the confirm tier applies to every call that goes through it,
+   * except the owner's own interactive Agent API conversation, where the owner is present and writes go direct. */
+  const chatPrincipal: ControlPrincipal = { ...deps.principal, channel: "chat", ...(deps.ownerInteractive === true ? { ownerConfirmed: true as const } : {}) };
 
   const run = async (name: string, rawArgs: Record<string, unknown>, signal: AbortSignal, viaInvoke = false): Promise<AdminOutcome> => {
     if (name === "search") return await search(rawArgs);
@@ -134,7 +137,7 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
       deps.receipt({ tool: name, outcome: "awaiting_approval", agentId: ref.agentId });
       return { ok: true, payload: { status: "awaiting_user_approval", effective: "after_user_approval", message: AWAITING_APPROVAL_MESSAGE, needsApproval } };
     };
-    if (name === "update_agent" && typeof args.instructions === "string" && args.dryRun !== true && args.enabled === undefined && deps.tenant !== null) {
+    if (name === "update_agent" && typeof args.instructions === "string" && args.dryRun !== true && args.enabled === undefined && deps.tenant !== null && deps.ownerInteractive !== true) {
       const preview = await deps.tenant.invoke(chatPrincipal, name, { ...args, dryRun: true });
       if (!preview.isError && isRecord(preview.payload)) {
         const items = classifiedItems(preview.payload.items);
