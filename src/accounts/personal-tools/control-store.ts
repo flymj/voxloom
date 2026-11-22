@@ -1,3 +1,4 @@
+import { QcaOutboundAdapter, type QcaOutboundOptions } from "./qca-outbound.ts";
 import { log } from "../../observability/logger.ts";
 import {TwinReceipts, type TwinInstanceKnowledgePreparer} from './digital-twin/receipts.ts';
 import {TwinInstanceCatchupStore} from './digital-twin/instance-catchup-store.ts';
@@ -1154,6 +1155,10 @@ export class PersonalControlStore {
     });
   }
   /** Agent collaboration state shares this database. */
+  qcaOutbound(options: Omit<QcaOutboundOptions, "db" | "store">): QcaOutboundAdapter {
+    return new QcaOutboundAdapter({ ...options, db: this.#db, store: this.collaboration() });
+  }
+
   collaboration(): PersonalCollaborationStore {
     return guarded(() => {
       if (this.#closed || this.#readOnly) fail("UNAVAILABLE");

@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { QcaOutboundError } from "../../accounts/personal-tools/qca-outbound.ts";
+import { agentCallInvocationSchema, AgentCallError } from "../../accounts/personal-tools/agent-call-protocol.ts";
 import type { PersonalToolsService } from "../../accounts/personal-tools/service.ts";
 import { PersonalControlError } from "../../accounts/personal-tools/control-validation.ts";
 import { acceptedOrThrow, createAnswerCollector, deliveryStatus, type DeliveryAdapter } from "../../accounts/personal-tools/delivery-port.ts";
@@ -232,6 +235,16 @@ export class AgentApiHttp {
       if (principal === null) throw new AgentApiError("unauthorized", "A personal mcp-scoped access token is required.");
       const [head, id, action, approvalId] = rest;
       const allow = (method: string): void => { if (request.method !== method) throw new AgentApiError("method_not_allowed", `${method} is required.`); };
+      if (rest.length === 2 && head === "qca-outbound") {
+        allow("POST");
+        if (principal.preset !== "management") throw new AgentApiError("scope_required", "Qoder delivery requires a management-preset credential.");
+        return await this.qcaOutbound(request, principal, id);
+      }
+      if (rest.length === 2 && head === "managed-cloud") {
+        allow("POST");
+        if (principal.preset !== "management") throw new AgentApiError("scope_required", "Managed cloud turns require a management-preset credential.");
+        return await this.managedCloud(request, principal, id);
+      }
       if (rest.length === 1 && head === "agents") {
         allow("GET");
         return json({ agents: listAgentPayloads(this.options.context(principal), principal) });
@@ -509,6 +522,110 @@ export class AgentApiHttp {
     if (!isRecord(parsed)) throw new AgentApiError("invalid_request", "The request body must be a JSON object.");
     rejectUnknown(parsed, allowed);
     return parsed;
+  }
+
+  private async qcaOutbound(request: Request, principal: McpPrincipal, action: string | undefined): Promise<Response> {
+    const allowed = action === "register" ? ["agentId", "region", "templateId", "identityId", "cardUrl", "name", "description"]
+      : action === "claim" || action === "review" ? []
+      : action === "approve" || action === "deny" ? ["deliveryId", "digest"]
+      : action === "renew" ? ["deliveryId", "leaseId"]
+      : action === "report" ? ["deliveryId", "leaseId", "eventId", "sessionId", "state", "text"]
+      : null;
+    if (allowed === null) throw new AgentApiError("not_found", "Unknown Qoder delivery operation.");
+    const body = await this.body(request, allowed);
+    const current = this.options.authenticate(request);
+    if (current?.userId !== principal.userId || current.preset !== "management") throw new AgentApiError("unauthorized", "The desktop credential is no longer active.");
+    const adapter = this.options.service.managedCloudOutbound();
+    if (!adapter) throw new AgentApiError("unavailable", "This VoxLoom does not have a Qoder delivery adapter.");
+    const accountId = principal.userId;
+    const keyId = createHash("sha256").update(request.headers.get("authorization") ?? "").digest("hex");
+    const bridge = { accountId, keyId };
+    const field = (key: string, max = 200) => requireString(body[key], key, 1, max);
+    try {
+      switch (action) {
+        case "register": {
+          const region = body.region;
+          if (region !== "global" && region !== "cn") throw new AgentApiError("invalid_request", "Choose a Qoder region.");
+          adapter.register(bridge, {
+            ownerAccountId: accountId, region, agentId: field("agentId"), templateId: field("templateId"),
+            identityId: field("identityId"), cardUrl: field("cardUrl", 700), name: field("name", 80),
+            ...(body.description === undefined ? {} : { description: field("description", 2048) }),
+          });
+          return json({});
+        }
+        case "review": return json({ reviews: adapter.pendingReview(accountId) });
+        case "approve": adapter.approve(accountId, field("deliveryId"), field("digest", 64)); return json({});
+        case "deny": adapter.deny(accountId, field("deliveryId"), field("digest", 64)); return json({});
+        case "claim": return json({ delivery: adapter.claim(bridge) });
+        case "renew": return json({ expiresAt: adapter.renew(bridge, field("deliveryId"), field("leaseId")) });
+        case "report": {
+          const state = body.state;
+          if (state !== "session_opened" && state !== "running" && state !== "input_required" && state !== "completed" &&
+              state !== "failed" && state !== "cancelled" && state !== "unknown") throw new AgentApiError("invalid_request", "Invalid cloud result state.");
+          adapter.report(bridge, {
+            state, deliveryId: field("deliveryId"), leaseId: field("leaseId"), eventId: field("eventId"),
+            ...(body.sessionId === undefined ? {} : { sessionId: field("sessionId") }),
+            ...(body.text === undefined ? {} : { text: field("text", 80_000) }),
+          });
+          return json({});
+        }
+      }
+      throw new AgentApiError("not_found", "Unknown Qoder delivery operation.");
+    } catch (error) {
+      if (error instanceof QcaOutboundError) {
+        throw new AgentApiError(error.code === "not_found" ? "not_found" : "invalid_request", "The Qoder delivery is no longer eligible or the request is invalid.");
+      }
+      throw error;
+    }
+  }
+
+  private async managedCloud(request: Request, principal: McpPrincipal, action: string | undefined): Promise<Response> {
+    const common = ["workspaceId", "connectionId", "sessionId"];
+    const fields = action === "admit" ? ["conversationId", "idempotencyKey", "allowedAgentRefs"]
+      : action === "invoke" ? ["taskId", "toolUseId", "operation", "args"]
+      : action === "review" || action === "accept" ? ["taskId", "toolUseId"]
+      : action === "finish" ? ["taskId", "state"] : null;
+    if (fields === null) throw new AgentApiError("not_found", "Unknown managed cloud operation.");
+    const body = await this.body(request, [...common, ...fields]);
+    const authenticated = this.options.authenticate(request);
+    if (authenticated?.userId !== principal.userId || authenticated.preset !== "management") {
+      throw new AgentApiError("unauthorized", "The desktop credential is no longer active.");
+    }
+    const field = (name: string) => requireString(body[name], name, 1, 128);
+    const account = principal.userId;
+    const service = this.options.service;
+    const connection = { workspaceId: field("workspaceId"), connectionId: field("connectionId"), sessionId: field("sessionId") };
+    if (action === "admit") {
+      if (!Array.isArray(body.allowedAgentRefs) || body.allowedAgentRefs.length > 32) {
+        throw new AgentApiError("invalid_request", "Select up to 32 eligible assistants.");
+      }
+      const allowedAgentRefs = body.allowedAgentRefs.map(ref => {
+        if (!isRecord(ref)) throw new AgentApiError("invalid_request", "An assistant reference must be an object.");
+        rejectUnknown(ref, ["ownerAccountId", "agentId"]);
+        return { ownerAccountId: requireString(ref.ownerAccountId, "ownerAccountId", 1, 128), agentId: requireString(ref.agentId, "agentId", 1, 128) };
+      });
+      return json(await service.admitManagedCloudParent(account, {
+        ...connection, allowedAgentRefs, conversationId: field("conversationId"), idempotencyKey: field("idempotencyKey"),
+      }), 201);
+    }
+    const binding = { ...connection, taskId: field("taskId") };
+    if (action === "finish") {
+      const state = body.state;
+      if (state !== "completed" && state !== "cancelled" && state !== "failed") throw new AgentApiError("invalid_request", "Invalid managed cloud turn status.");
+      await service.finishManagedCloudParent(account, binding, state);
+      return json({});
+    }
+    const tool = { ...binding, toolUseId: field("toolUseId") };
+    if (action === "review") return json(await service.reviewManagedCloudResult(account, tool));
+    if (action === "accept") return json(await service.acceptManagedCloudResult(account, tool));
+    const invocation = agentCallInvocationSchema.safeParse({ operation: body.operation, args: body.args });
+    if (!invocation.success) throw new AgentApiError("invalid_request", "Invalid assistant call.");
+    try {
+      return json(await service.invokeManagedCloudParent(account, { ...tool, ...invocation.data }));
+    } catch (error) {
+      if (error instanceof AgentCallError) return json({ error: error.code });
+      throw error;
+    }
   }
 
   private async create(request: Request, principal: McpPrincipal): Promise<Response> {

@@ -41,6 +41,8 @@ export interface A2aAdapterOptions {
   token: (ownerAccountId: string, agentId: string) => string | null;
   /** Look up stored TLS pin / private-LAN policy on restart reconciliation when rebuilding from agent_calls rows. */
   targetPolicy?: (ownerAccountId: string, agentId: string) => { certPin?: string; allowPrivate?: boolean } | null;
+  /** Remote calls handled by another transport are reconciled by its own adapter. */
+  skipReconcile?: (callId: string) => boolean;
   /** Wakes the coordinator's waiters after every state change. */
   onChange?: (callId: string) => void;
   now?: () => number;
@@ -143,6 +145,7 @@ export class A2aCallAdapter {
   readonly #token: A2aAdapterOptions["token"];
   readonly #targetPolicy: A2aAdapterOptions["targetPolicy"];
   readonly #onChange: (callId: string) => void;
+  readonly #skipReconcile: NonNullable<A2aAdapterOptions["skipReconcile"]>;
   readonly #now: () => number;
   readonly #fetch: typeof fetch;
   readonly #hasCustomFetch: boolean;
@@ -160,6 +163,7 @@ export class A2aCallAdapter {
   constructor(options: A2aAdapterOptions) {
     this.#store = options.store; this.#token = options.token; this.#targetPolicy = options.targetPolicy;
     this.#onChange = options.onChange ?? (() => undefined);
+    this.#skipReconcile = options.skipReconcile ?? (() => false);
     this.#now = options.now ?? Date.now;
     this.#hasCustomFetch = options.fetch !== undefined;
     this.#fetch = options.fetch ?? fetch; this.#pollMs = options.pollMs ?? 2_000; this.#netResolve = options.netResolve;
@@ -271,7 +275,7 @@ export class A2aCallAdapter {
   async reconcile(options: { signal?: AbortSignal } = {}): Promise<{ checked: number; settled: number; resubscribed: number; failed: number }> {
     const signal = options.signal === undefined ? this.#life.signal : AbortSignal.any([options.signal, this.#life.signal]);
     const result = { checked: 0, settled: 0, resubscribed: 0, failed: 0 };
-    const rows = this.#store.listOpenRemote().filter(record => !this.#entries.has(record.callId));
+    const rows = this.#store.listOpenRemote().filter(record => !this.#entries.has(record.callId) && !this.#skipReconcile(record.callId));
     for (let i = 0; i < rows.length && !signal.aborted; i += RECONCILE_CONCURRENCY) {
       await Promise.all(rows.slice(i, i + RECONCILE_CONCURRENCY).map(async record => {
         if (signal.aborted) return;

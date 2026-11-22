@@ -6,6 +6,7 @@
  */
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { AGENT_CALL_LIMITS, AGENT_CALL_STATES, isTerminalCallState, type AgentCallState } from "./agent-call-protocol.ts";
 
 const STATES_SQL = AGENT_CALL_STATES.map(state => `'${state}'`).join(",");
@@ -500,6 +501,12 @@ export class PersonalCollaborationStore {
       return messageRecord(this.#db.query<MessageRow, [string]>("SELECT * FROM agent_messages WHERE message_id=?").get(messageId)!);
     }).immediate();
   }
+  /** Compare a retry to the durable, normalized request before reusing an existing child. */
+  matchesInitialRequest(userId: string, callId: string, parts: MessagePart[]): boolean {
+    const [original] = this.listMessages(userId, callId, 1);
+    return original?.purpose === "request" && original.direction === "to_child" && isDeepStrictEqual(original.parts, checkParts(parts));
+  }
+
   listMessages(userId: string, callId: string, limit: number): AgentMessageRecord[] {
     const n = Math.min(Math.max(int(limit, 1), 1), 500);
     return this.#db.query<MessageRow, [string, string, number]>("SELECT * FROM agent_messages WHERE call_id=? AND user_id=? ORDER BY seq LIMIT ?")

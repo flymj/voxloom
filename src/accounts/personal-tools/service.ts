@@ -1,3 +1,4 @@
+import type { QcaOutboundAdapter, QcaOutboundOptions } from "./qca-outbound.ts";
 import { renderRunInput, stripRenderedContext } from "../../agents/api/context.ts";
 import { OwnerMessageHost } from "./owner-message.ts";
 import { createPersonalMemoryService, type PersonalMemoryService, type PersonalMemoryServiceOptions } from "../../knowledge/personal-memory-service.ts";
@@ -102,7 +103,7 @@ import { INTERRUPTED_BY_RESTART, decideOutcomeKind, isInterruptedReason, silence
 import { silentRunInstructions } from "./silent-run-instructions.ts";
 import { enabledTextGuards, orderInstructionBlocks, type AgentTeam, type InstallationTextGuards } from "../../domain.ts";
 import { AGENT_CALL_LIMITS, DEFAULT_AGENT_CALL_LIMITS } from "./agent-call-limits.ts";
-import { AgentCallError, isTerminalCallState, type DryRunBlockedWrite } from "./agent-call-protocol.ts";
+import { AGENT_CALL_ERROR_CODES, AgentCallError, agentCallInvocationSchema, agentCallResultSchema, isTerminalCallState, type AgentCallErrorCode, type AgentCallOperation, type AgentCallResult, type DryRunBlockedWrite } from "./agent-call-protocol.ts";
 import { checkTeam as checkTeamFacts, type TeamCheckResult } from "./team-check.ts";
 import { resolveAdmissionTeam, type TeamAdmissionDeps } from "./team-admission.ts";
 import { buildPersonalAgentRun, callLimitsInstruction, loadTenantAgentDefinition, renderTeamInstruction, resolveDispatchModel, type PersonalAgentLoader, type PersonalTeamContext, type ResultDeliveryHint } from "./agent-run.ts";
@@ -171,6 +172,8 @@ import { AWAITING_APPROVAL_MESSAGE, type SelfAwaitingApproval } from "./self-pro
 import { A2aCallAdapter, type A2aAttachment } from "./a2a-client.ts";
 import { A2aDirectRunner, type A2aDirectTarget } from "./a2a-direct-runner.ts";
 import { A2aDirectStore } from "./a2a-direct-store.ts";
+import { MANAGED_CLOUD_LEASE_MS, MANAGED_CLOUD_SCOPE_PREFIX, ManagedCloudParentStore, managedCloudDigest,
+  type ManagedCloudBinding, type ManagedCloudFinal, type ManagedCloudParent, type ManagedCloudParentInput, type ManagedCloudResultRef } from "./managed-cloud-parent.ts";
 /** Overall bound of the startup reconciliation of remote calls. */
 const RECONCILE_BOUND_MS = 30_000;
 /**
@@ -456,6 +459,7 @@ function summarizeDryRunArgs(args: unknown): string {
 
 interface Tracked {
   dryRun?: boolean;
+  managedCloudChild?: boolean;
   executionWork?: Promise<void>;
   deliveryOutput?: string;
   deliveryInterrupt?: string;
@@ -793,6 +797,15 @@ export interface PersonalToolsServiceOptions {
 }
 
 
+function validManagedCloudId(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 256 && value.isWellFormed()
+    && value.trim().length > 0 && !/[\u0000-\u001f\u007f-\u009f]/u.test(value);
+}
+
+function managedCloudErrorCode(value: string): AgentCallErrorCode {
+  return AGENT_CALL_ERROR_CODES.find(code => code === value) ?? "agent_call_failed";
+}
+
 /**
  * Preserve model content, including IDs, hashes, code symbols and URLs. Length/alphabet cannot distinguish
  * these from credentials; credential-owning tool/transport boundaries redact secrets before model access.
@@ -1012,6 +1025,12 @@ export class PersonalToolsService implements PersonalHttpService {
   #channelPublisher: ChannelPublisherPort | null = null;
   #admin: AdminWiring | null = null;
   readonly #agentCalls: AgentCallCoordinator | null = null;
+  readonly #managedCloud: ManagedCloudParentStore | null = null;
+  readonly #managedCallables: NonNullable<PersonalToolsServiceOptions["agentCalls"]>["callableAgents"] | undefined;
+  // The coordinator retains this host-owned key object when it resolves discovery or starts a child.
+  readonly #managedIdentities = new WeakMap<AgentCallParentIdentity["agent"], ManagedCloudParent>();
+  readonly #managedEvents = new Map<string, Promise<AgentCallResult>>();
+  readonly #managedStops = new Map<string, AbortController>();
   /** The conversation side of detached dispatch (set by the host that runs channel tasks); null: `detached` is refused. */
   #detachedChannel: DetachedChannel | null = null;
   readonly #delegatedCalls: boolean = false;
@@ -1020,6 +1039,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #resolveTeam: NonNullable<PersonalToolsServiceOptions["resolveTeam"]> | null;
   readonly #collaborationLink: ((requestId: string) => string | null) | null;
   readonly #teamTools: PersonalToolsServiceOptions["teamTools"] | null;
+  readonly #qcaOutbound: QcaOutboundAdapter | null = null;
   readonly #a2a: A2aCallAdapter | null = null;
   readonly #a2aDirect: A2aDirectStore | null = null;
   readonly #a2aDirectRunner: A2aDirectRunner | null = null;
@@ -1071,6 +1091,7 @@ export class PersonalToolsService implements PersonalHttpService {
     this.#pruneTimer = setInterval(() => {
       passes += 1;
       void this.sweepParks().catch(() => {});
+      for (const parent of this.#managedCloud?.expired(Date.now()) ?? []) void this.#finishManagedParent(parent, "failed", "managed_cloud_expired").catch(() => {});
       try { this.sweepChanges(); } catch { /* retried on the next pass */ }
       if (passes % 60 !== 0) return;
       try { this.#runEventLog.prune(Date.now()); } catch { /* retention is best effort */ }
@@ -1165,11 +1186,19 @@ export class PersonalToolsService implements PersonalHttpService {
       this.#runs = parent.runs; this.#waiters = parent.waiters; this.#parentPort = port;
       if (this.#inProcess !== null) this.#hostOptions = { personalExecution: port, generalPersonalTools: (run) => this.#hook(run) };
     }
+    this.#managedCallables = options.agentCalls?.callableAgents;
     if (options.agentCalls !== undefined && this.#execution !== null && !this.#rehearsal) {
+      this.#managedCloud = new ManagedCloudParentStore(options.platformRoot);
+      this.#qcaOutbound = this.#store.qcaOutbound({
+        authorize: ({ call }) => this.#authorizeQcaDelivery(call),
+        onChange: callId => this.#agentCalls?.wake(callId),
+      });
       const ordinaryCallables = options.agentCalls.callableAgents;
       const delegatedCallables = options.agentCalls.delegatedCallables;
       this.#delegatedCalls = delegatedCallables !== undefined;
       const callable = (userId: string, parent: AgentCallParentIdentity): CallableAgent[] => {
+        const managed = this.#managedIdentities.get(parent.agent);
+        if (managed !== undefined) return userId === managed.userId ? this.#managedDirectory(managed) : [];
         // A delegated surface never sees published MCP entries (delegated runs carry no MCP), remote Agents or a team.
         if (parent.surface !== undefined) {
           return delegatedCallables === undefined ? [] : delegatedCallables(userId, parent.surface, parent.agent)
@@ -1185,6 +1214,14 @@ export class PersonalToolsService implements PersonalHttpService {
             card: () => peerCardOf({ ownerAccountId: entry.ownerAccountId, agentId: entry.agentId, name: agent.displayName, serviceProfile: agent.serviceProfile,
               maxTaskRuntimeSeconds: agent.limits.maxTaskRuntimeSeconds, facts: peerFactsOf(agent) }, { ownerDisplayName: "", viewer: userId === entry.ownerAccountId ? "owner" : "other" }) }];
         });
+        for (const target of this.#qcaOutbound?.availableTargets(userId) ?? []) {
+          if (!target.online || ordinary.some(agent => agent.ownerAccountId === target.ownerAccountId && agent.agentId === target.agentId)) continue;
+          entries.push({
+            ownerAccountId: target.ownerAccountId, agentId: target.agentId, revision: 1, name: target.name,
+            summary: target.description, maxTaskRuntimeSeconds: 600, kind: "a2a", a2aCardUrl: target.cardUrl,
+            a2aAuth: "bearer", noDetach: true,
+          });
+        }
         return [...ordinary, ...narrowCallables(entries, { ref: parent.agent, team: parent.team, role: parent.role })];
       };
       const a2a = featureEnabled("a2a") ? options.agentCalls.a2a : undefined;
@@ -1195,9 +1232,19 @@ export class PersonalToolsService implements PersonalHttpService {
         this.#artifactService = new AgentArtifactService({ store: this.#artifacts });
       }
       const adapter = a2a === undefined ? undefined : new A2aCallAdapter({ store: this.#store.collaboration(), token: a2a.token, artifacts: this.#artifacts,
+        skipReconcile: callId => this.#qcaOutbound?.owns(callId) === true,
         ...(a2a.targetPolicy === undefined ? {} : { targetPolicy: a2a.targetPolicy }),
         ...(a2a.pollMs === undefined ? {} : { pollMs: a2a.pollMs }), ...(a2a.netResolve === undefined ? {} : { netResolve: a2a.netResolve }), onChange: callId => this.#agentCalls?.wake(callId) });
       this.#a2a = adapter ?? null;
+      const bridge = this.#qcaOutbound!;
+      const remote = {
+        start: (input: Parameters<typeof bridge.start>[0]) => bridge.matches(input.target.ownerAccountId, input.target.agentId)
+          ? bridge.start(input) : adapter ? adapter.start(input) : Promise.reject(new Error("remote_unavailable")),
+        sendInput: (callId: string, message: string, attachments?: Parameters<typeof bridge.sendInput>[2]) => bridge.owns(callId)
+          ? bridge.sendInput(callId, message, attachments) : adapter ? adapter.sendInput(callId, message, attachments) : Promise.reject(new Error("remote_unavailable")),
+        cancel: (callId: string) => bridge.owns(callId) ? bridge.cancel(callId) : adapter ? adapter.cancel(callId) : Promise.resolve(),
+      };
+
       // A restarted parent asks each remote about the calls it lost track of; never blocks construction and never throws.
       if (adapter !== undefined) void adapter.reconcile({ signal: AbortSignal.timeout(RECONCILE_BOUND_MS) }).catch(() => undefined);
       this.#agentCalls = new AgentCallCoordinator({
@@ -1207,11 +1254,13 @@ export class PersonalToolsService implements PersonalHttpService {
           notify: callId => this.#detachedChannel?.notify(callId),
           peerName: ref => (this.#execution?.loadAgent ?? loadTenantAgentDefinition)(this.#execution!.paths, { ...ref, revision: 0 })?.displayName ?? null,
         },
-        store: this.#store.collaboration(), callableAgents: callable, globalLimits: this.#callLimits, ...(this.#artifacts === null ? {} : { artifacts: this.#artifacts }), ...(adapter === undefined ? {} : { remote: adapter }),
+        store: this.#store.collaboration(), callableAgents: callable, globalLimits: this.#callLimits, ...(this.#artifacts === null ? {} : { artifacts: this.#artifacts }), remote,
         readDryRunBlocked: childRequestId => this.dryRunBlockedWrites(childRequestId),
         ...(a2a === undefined || this.#artifacts === null ? {} : { outboundFiles: { publicOrigin: a2a.publicOrigin ?? null,
           issueLink: (revisionId, callId, now) => this.#store.a2aArtifactLinks().issue({ revisionId, clientTokenId: `outbound:${callId}`, taskId: callId, ttlMs: 3_600_000, now }).token } }),
         startChild: async ({ userId, parent, callId, target, message, requestId, detached, dryRun }) => {
+          const managed = this.#managedIdentities.get(parent.agent);
+          if (managed !== undefined) return this.#startManagedCloudChild(userId, managed, parent, target, callId, message, requestId);
           const parentRun = this.#tracked.get(parent.requestId);
           if (!parentRun || this.#revoked(parentRun)) throw new Error("personal_request_revoked");
           const entry = callable(userId, parent).find(agent => agent.ownerAccountId === target.ownerAccountId && agent.agentId === target.agentId);
@@ -1235,6 +1284,7 @@ export class PersonalToolsService implements PersonalHttpService {
         },
         cancelChild: (userId, childRequestId) => this.cancelTask(this.#childPrincipal(userId, childRequestId), childRequestId),
       });
+      for (const parent of this.#managedCloud.openParents()) void this.#finishManagedParent(parent, "failed", "interrupted_by_restart").catch(() => {});
       if (this.#inProcess !== null && this.#hostOptions !== null) {
         const provider = createAgentCallCapabilityProvider({
           runForClientRequestId: id => this.#agentCallRun(this.#byClient.get(id)),
@@ -1345,6 +1395,7 @@ export class PersonalToolsService implements PersonalHttpService {
   }
   /** Operations this deployment can actually perform; the rest are reported as self_unavailable. */
   #implementedSelfOperations(tracked?: Tracked, ownerId?: string): ReadonlySet<string> {
+    if (tracked?.managedCloudChild === true) return new Set(["describe"]);
     const ops = new Set<string>(["describe", "twin_context", ...SCHEDULE_OPERATIONS]);
     if (!this.#rehearsal && (tracked !== undefined || ownerId !== undefined) && this.#ownerMessages?.available(tracked ? principalAccountId(tracked.authority) : ownerId!)) ops.add("send_owner_message");
     if (this.#channelPublisher?.sendDingTalkMessage && this.#channelPublisher?.dingTalkMessageStatus && !this.#rehearsal) for (const op of DINGTALK_MESSAGE_OPERATIONS) ops.add(op);
@@ -1487,7 +1538,7 @@ export class PersonalToolsService implements PersonalHttpService {
     return { mode: info.mode, detectedTools: info.detectedTools.map(tool => ({ id: tool.id, cli: tool.cli })) };
   }
   #isHostEnvRun(tracked: Tracked, source: PersonalRequestSource, sharedScope: unknown = null): boolean {
-    return this.#currentHostEnvironment()?.mode === "host" && !this.#rehearsal && tracked.sharedPlugins === null && sharedScope === null && source.provider !== "digital_twin" && this.#workbenchDelegation(tracked) === null;
+    return tracked.managedCloudChild !== true && this.#currentHostEnvironment()?.mode === "host" && !this.#rehearsal && tracked.sharedPlugins === null && sharedScope === null && source.provider !== "digital_twin" && this.#workbenchDelegation(tracked) === null;
   }
   #hostEnvExtraPackages(captured: RunPluginSnapshot | null): StoredPluginPackage[] {
     const info = this.#currentHostEnvironment();
@@ -1705,6 +1756,8 @@ export class PersonalToolsService implements PersonalHttpService {
     if (this.#shutdownPromise) return this.#shutdownPromise;
     this.#shutdownStarted = true;
     return this.#shutdownPromise = (async () => {
+      await Promise.allSettled((this.#managedCloud?.openParents() ?? []).map(parent => this.#finishManagedParent(parent, "failed", "service_stopped")));
+      await Promise.allSettled([...this.#managedEvents.values()]);
       await this.drain().catch(() => {});
       // A task parked with its round closed has nothing running: stopping must not end it (its Runtime run waits for the owner).
       await Promise.allSettled([...this.#tracked.values()].filter(tracked => !(tracked.roundClosed && tracked.final === null && !tracked.retired)).map(tracked => tracked.finishing ?? this.#finish(tracked, "failed", "service_stopped")));
@@ -1727,6 +1780,8 @@ export class PersonalToolsService implements PersonalHttpService {
     try { this.#a2aDirect?.close(); } catch { /* ignore */ }
     if (this.#pruneTimer !== null) { clearInterval(this.#pruneTimer); this.#pruneTimer = null; }
     this.#ownerMessages?.close();
+    for (const controller of this.#managedStops.values()) controller.abort();
+    this.#managedCloud?.close();
     this.#mcpEntries.close();
     this.#store.close();
   }
@@ -2280,6 +2335,259 @@ export class PersonalToolsService implements PersonalHttpService {
       });
     }
     return guarded(() => this.#view(userId, admitted.requestId));
+  }
+
+  /** Trusted host ingress. The caller has bound a managed Forward session and obtained the user's explicit local selection. */
+  managedCloudOutbound(): QcaOutboundAdapter | null {
+    return this.#qcaOutbound;
+  }
+
+  #authorizeQcaDelivery(call: Parameters<QcaOutboundOptions["authorize"]>[0]["call"]): "pending" | "deny" {
+    const parent = this.#tracked.get(call.parentRequestId);
+    if (!parent || parent.final !== null || parent.retired || this.#revoked(parent)) return "deny";
+    try {
+      const source = this.#store.readRequest(call.userId, call.parentRequestId).source;
+      return source.provider === "mcp" && source.connectionScope === `mcp:${call.userId}` &&
+        source.agentApi?.management === true && source.conversationId.startsWith("api:") && call.callerOwnerAccountId === call.userId ? "pending" : "deny";
+    } catch { return "deny"; }
+  }
+
+  admitManagedCloudParent(userId: string, input: ManagedCloudParentInput): { taskId: string; expiresAt: number } {
+    const store = this.#managedCloud;
+    if (store === null || this.#shutdownStarted) return fail("UNAVAILABLE");
+    if (!this.#isUserEnabled(userId)) return fail("NOT_FOUND");
+    const { workspaceId, connectionId, sessionId, conversationId, idempotencyKey, allowedAgentRefs } = input;
+    if (![workspaceId, connectionId, sessionId, conversationId, idempotencyKey].every(validManagedCloudId)
+      || !Array.isArray(allowedAgentRefs) || allowedAgentRefs.length > 64
+      || allowedAgentRefs.some(ref => ref?.ownerAccountId !== userId || !validManagedCloudId(ref.agentId) || ref.agentId.length > 200)) return fail("INVALID_INPUT");
+    const selection = [...new Set(allowedAgentRefs.map(ref => ref.agentId))].sort();
+    const key = { workspaceId, connectionId, sessionId };
+    const turnKey = managedCloudDigest(idempotencyKey);
+    const admissionDigest = managedCloudDigest({ ...key, conversationId, idempotencyKey, selection });
+    const current = store.turn(userId, key, turnKey, admissionDigest);
+    if (current !== null) {
+      if (current.admissionDigest !== admissionDigest) return fail("CONFLICT");
+      return { taskId: current.binding.taskId, expiresAt: current.expiresAt };
+    }
+    const now = Date.now();
+    const previous = store.session(userId, key);
+    if (previous !== null) {
+      if (this.#store.readRequest(userId, previous.binding.taskId).source.conversationId !== conversationId) return fail("CONFLICT");
+      if (previous.state === "running") {
+        if (previous.expiresAt > now) return fail("CONFLICT");
+        void this.#finishManagedParent(previous, "failed", "managed_cloud_expired").catch(() => {});
+      }
+    }
+    const sourceHash = managedCloudDigest(key);
+    const candidate: ManagedCloudParent = {
+      binding: { ...key, taskId: "" }, userId, expiresAt: now + MANAGED_CLOUD_LEASE_MS, selection, admissionDigest, state: "running",
+    };
+    const available = new Set(this.#managedDirectory(candidate, false).map(agent => agent.agentId));
+    if (selection.some(agentId => !available.has(agentId))) return fail("INVALID_INPUT");
+    const request = guarded(() => this.#store.admitRequest(userId, {
+      source: { provider: "agent", connectionScope: `managed-cloud:${sourceHash}`, conversationId, messageId: admissionDigest },
+      agent: { ownerAccountId: userId, agentId: `cloud-${managedCloudDigest({ workspaceId, connectionId })}`, revision: 0 },
+      input: "Managed cloud collaboration",
+      policy: { revision: 0, catalogRevision: PERSONAL_ACTION_CATALOG_REVISION, actionIds: [] },
+      idempotencyKey: admissionDigest,
+    }, now, { allowEmptyPolicy: true, pluginIds: [] }));
+    store.create({ ...candidate, binding: { ...key, taskId: request.requestId }, expiresAt: request.createdAt + MANAGED_CLOUD_LEASE_MS }, turnKey);
+    const admitted = store.turn(userId, key, turnKey, admissionDigest);
+    if (admitted?.admissionDigest !== admissionDigest) return fail("CONFLICT");
+    return { taskId: admitted.binding.taskId, expiresAt: admitted.expiresAt };
+  }
+
+  /** An authenticated bridge may invoke only the port bound to this Forward session and selection. */
+  async invokeManagedCloudParent(userId: string, input: ManagedCloudResultRef & { operation: AgentCallOperation; args: Record<string, unknown> }): Promise<Record<string, unknown>> {
+    const store = this.#managedCloud;
+    const coordinator = this.#agentCalls;
+    const parent = this.#requireManagedParent(userId, input);
+    if (store === null || coordinator === null) throw new AgentCallError("agent_call_unavailable");
+    const parsed = agentCallInvocationSchema.safeParse({ operation: input.operation, args: input.args });
+    if (!parsed.success || !validManagedCloudId(input.toolUseId)) throw new AgentCallError("agent_call_invalid_input");
+    const { operation, args } = parsed.data;
+    if ("artifacts" in args || ("detached" in args && args.detached === true) || ("dry_run" in args && args.dry_run === true)) {
+      throw new AgentCallError("agent_call_not_permitted");
+    }
+    const digest = managedCloudDigest(parsed.data);
+    const { taskId } = parent.binding;
+    const eventKey = `${taskId}:${input.toolUseId}`;
+    const previous = store.event(taskId, input.toolUseId);
+    if (previous !== null && previous.digest !== digest) throw new AgentCallError("agent_call_invalid_input");
+    if (previous?.error != null) throw new AgentCallError(managedCloudErrorCode(previous.error));
+    let response: AgentCallResult;
+    if (previous?.response != null) response = agentCallResultSchema.parse(JSON.parse(previous.response));
+    else {
+      let work = this.#managedEvents.get(eventKey);
+      if (work === undefined) {
+        if (previous !== null) throw new AgentCallError("agent_call_unavailable");
+        if (!store.beginEvent(taskId, input.toolUseId, digest)) throw new AgentCallError("agent_call_budget_exceeded");
+        const agent = { ownerAccountId: userId, agentId: `cloud-${managedCloudDigest({ workspaceId: input.workspaceId, connectionId: input.connectionId })}` };
+        this.#managedIdentities.set(agent, parent);
+        let stop = this.#managedStops.get(taskId);
+        if (stop === undefined) this.#managedStops.set(taskId, stop = new AbortController());
+        const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(Math.max(1, parent.expiresAt - Date.now()))]);
+        const port = coordinator.port({ userId, requestId: taskId, agent, team: null, role: null, allowRemote: false,
+          isLive: () => this.#managedParentLive(parent), deadlineAt: () => parent.expiresAt, runRound: () => 1 });
+        work = Promise.resolve().then(async () => {
+          this.#requireManagedParent(userId, input);
+          if ("call_id" in args) this.#checkManagedCall(parent, args.call_id, operation !== "cancel");
+          const result = agentCallResultSchema.parse(await port.invoke(operation, args, { toolCallId: managedCloudDigest(input.toolUseId), signal, deadlineAt: parent.expiresAt }));
+          this.#requireManagedParent(userId, input);
+          const sanitized = this.#sanitizeManagedCloudResult(result, operation !== "cancel");
+          store.settleEvent(taskId, input.toolUseId, { response: sanitized });
+          return sanitized;
+        }).catch(error => {
+          const code = error instanceof AgentCallError ? error.code : "agent_call_failed";
+          try { store.settleEvent(taskId, input.toolUseId, { error: code }); } catch { /* receipt remains uncertain */ }
+          throw new AgentCallError(code);
+        }).finally(() => this.#managedEvents.delete(eventKey));
+        this.#managedEvents.set(eventKey, work);
+      }
+      response = await work;
+    }
+    this.#requireManagedParent(userId, input);
+    this.#recheckManagedCloudResult(parent, response, operation !== "cancel");
+    const approved = store.event(taskId, input.toolUseId)?.approved === 1;
+    if ("call_id" in response && !approved && (response.result_text !== undefined || response.question !== undefined)) {
+      const { result_text: _text, question: _question, ...status } = response;
+      return { ...status, reason: "egress_approval_required" };
+    }
+    return response;
+  }
+
+  /** The bridge requests the exact proposed text for a native owner review. Keep this out of the model's tool surface. */
+  reviewManagedCloudResult(userId: string, input: ManagedCloudResultRef): Record<string, unknown> {
+    const parent = this.#requireManagedParent(userId, input);
+    if (!validManagedCloudId(input.toolUseId)) throw new AgentCallError("agent_call_invalid_input");
+    const event = this.#managedCloud?.event(input.taskId, input.toolUseId);
+    if (event?.response == null) throw new AgentCallError("agent_call_unavailable");
+    const result = agentCallResultSchema.parse(JSON.parse(event.response));
+    if (!("call_id" in result) || (result.result_text === undefined && result.question === undefined)) throw new AgentCallError("agent_call_not_permitted");
+    this.#recheckManagedCloudResult(parent, result, true);
+    return result;
+  }
+
+  /** Trusted host signals explicit consent for exactly the stored result shown to the owner. */
+  acceptManagedCloudResult(userId: string, input: ManagedCloudResultRef): Record<string, unknown> {
+    const result = this.reviewManagedCloudResult(userId, input);
+    this.#managedCloud!.approve(input.taskId, input.toolUseId);
+    return result;
+  }
+
+  async finishManagedCloudParent(userId: string, input: ManagedCloudBinding, state: ManagedCloudFinal = "completed"): Promise<void> {
+    const parent = this.#requireManagedParent(userId, input, false);
+    if (state !== "completed" && state !== "failed" && state !== "cancelled") return fail("INVALID_INPUT");
+    await this.#finishManagedParent(parent, state, `managed_cloud_${state}`);
+  }
+
+  #requireManagedParent(userId: string, input: ManagedCloudBinding, live = true): ManagedCloudParent {
+    const parent = this.#managedCloud?.get(input.taskId);
+    if (parent == null || parent.userId !== userId || parent.binding.workspaceId !== input.workspaceId
+      || parent.binding.connectionId !== input.connectionId || parent.binding.sessionId !== input.sessionId) throw new AgentCallError("agent_call_not_permitted");
+    if (live && !this.#managedParentLive(parent)) throw new AgentCallError("agent_call_unavailable");
+    return parent;
+  }
+
+  #managedParentLive(parent: ManagedCloudParent): boolean {
+    const { taskId } = parent.binding;
+    try {
+      return !this.#shutdownStarted && this.#isUserEnabled(parent.userId) && this.#managedCloud?.get(taskId)?.state === "running"
+        && parent.expiresAt > Date.now() && this.#store.readRequest(parent.userId, taskId).revokedAt === null;
+    } catch { return false; }
+  }
+
+  #managedDirectory(parent: ManagedCloudParent, requireLive = true): CallableAgent[] {
+    if ((requireLive && !this.#managedParentLive(parent)) || this.#execution === null || this.#managedCallables === undefined) return [];
+    const { userId, binding } = parent;
+    const key = { ownerAccountId: userId, agentId: `cloud-${managedCloudDigest({ workspaceId: binding.workspaceId, connectionId: binding.connectionId })}` };
+    return this.#managedCallables(userId, { agent: key, team: null, role: null }).flatMap(entry => {
+      if (entry.ownerAccountId !== userId || entry.kind === "a2a" || entry.delegation !== undefined || entry.consult !== undefined
+        || !parent.selection.includes(entry.agentId) || this.mcpEntry(userId, entry.agentId) !== null) return [];
+      const definition = (this.#execution!.loadAgent ?? loadTenantAgentDefinition)(this.#execution!.paths, { ownerAccountId: userId, agentId: entry.agentId, revision: 0 });
+      if (definition === null || !definition.enabled || definition.kind !== "local" || definition.revision !== entry.revision) return [];
+      const ref = { ownerAccountId: userId, agentId: entry.agentId, revision: entry.revision };
+      if (this.#resolveAgent(userId, ref) === null) return [];
+      const publicCard = { ...ref, name: definition.displayName, serviceProfile: definition.serviceProfile,
+        maxTaskRuntimeSeconds: definition.limits.maxTaskRuntimeSeconds };
+      return [{ ...ref, name: publicCard.name, summary: publicCard.serviceProfile.intro, maxTaskRuntimeSeconds: publicCard.maxTaskRuntimeSeconds,
+        kind: "local" as const, noDetach: true as const, card: () => peerCardOf(publicCard, { ownerDisplayName: "", viewer: "other" }) }];
+    });
+  }
+
+  #managedTargetLive(parent: ManagedCloudParent, target: { ownerAccountId: string; agentId: string; revision?: number }): boolean {
+    return this.#managedDirectory(parent).some(entry => entry.ownerAccountId === target.ownerAccountId && entry.agentId === target.agentId
+      && (target.revision === undefined || entry.revision === target.revision));
+  }
+
+  #checkManagedCall(parent: ManagedCloudParent, callId: string, requireTarget: boolean): void {
+    const record = this.#store.collaboration().get(parent.userId, callId);
+    if (record === null || record.parentRequestId !== parent.binding.taskId || record.childKind !== "personal") throw new AgentCallError("agent_call_unknown_call");
+    if (!requireTarget) return;
+    const target = record.childRequestId === null ? { ownerAccountId: record.targetOwnerAccountId, agentId: record.targetAgentId }
+      : this.#store.readRequest(parent.userId, record.childRequestId).agent;
+    if (!this.#managedTargetLive(parent, target)) throw new AgentCallError("agent_call_not_permitted");
+  }
+
+  #sanitizeManagedCloudResult(result: AgentCallResult, includeBody: boolean): AgentCallResult {
+    if ("call_id" in result) {
+      const { result_text, question, reason: _reason, artifacts: _artifacts, blocked_writes: _blocked, ...status } = result;
+      const text = !includeBody || result_text === undefined ? null : safeResult(result_text);
+      const prompt = !includeBody || question === undefined ? null : safeQuestion(question);
+      const reason = status.state === "failed" ? "child_failed" : status.state === "cancelled" ? "child_cancelled"
+        : status.state === "auth_required" ? "child_requires_owner" : status.state === "unknown" ? "child_outcome_unknown" : undefined;
+      return { ...status, ...(text === null ? {} : { result_text: text }), ...(prompt === null ? {} : { question: prompt }), ...(reason === undefined ? {} : { reason }) };
+    }
+    if ("targets" in result) return { ...result, targets: result.targets.map(({ record: _record, ...target }) => target) };
+    const { record: _record, ...profile } = result;
+    return { ...profile, owner_name: "", knowledge: [], tools: [], skills: [] };
+  }
+
+  #recheckManagedCloudResult(parent: ManagedCloudParent, result: AgentCallResult, requireTarget: boolean): void {
+    if ("call_id" in result) return this.#checkManagedCall(parent, result.call_id, requireTarget);
+    const targets = "targets" in result ? result.targets : [result];
+    const current = new Set(this.#managedDirectory(parent).map(entry => entry.agentId));
+    if (targets.some(target => target.owner_account_id !== parent.userId || !current.has(target.agent_id))) {
+      throw new AgentCallError("agent_call_not_permitted");
+    }
+  }
+
+  async #startManagedCloudChild(userId: string, managed: ManagedCloudParent, parent: { requestId: string; deadlineAt: number | null },
+    target: { ownerAccountId: string; agentId: string }, callId: string, message: string, requestId: string): Promise<{ childRequestId: string }> {
+    if (managed.userId !== userId || managed.binding.taskId !== parent.requestId) return fail("NOT_FOUND");
+    const selected = this.#managedDirectory(managed).find(agent => agent.ownerAccountId === target.ownerAccountId && agent.agentId === target.agentId);
+    if (selected === undefined) return fail("NOT_FOUND");
+    const agent = { ...target, revision: selected.revision };
+    const view = await this.#admitAndStart(userId, { agent, input: message, idempotencyKey: callId }, () => {
+      if (!this.#managedTargetLive(managed, agent)) return fail("NOT_FOUND");
+      return {
+        policy: { revision: 0, catalogRevision: PERSONAL_ACTION_CATALOG_REVISION, actionIds: [] },
+        source: { provider: "agent", connectionScope: `${MANAGED_CLOUD_SCOPE_PREFIX}${parent.requestId}`, conversationId: parent.requestId, messageId: callId },
+      };
+    }, undefined, undefined, undefined, { requestId, deadlineCapAt: parent.deadlineAt, allowEmptyPolicy: true, teamContext: serializeTeamContext(null),
+      requester: { kind: "parent_task", requestId: parent.requestId }, dryRun: true });
+    if (!this.#managedParentLive(managed)) {
+      await this.cancelTask(userId, view.request.requestId);
+      return fail("UNAVAILABLE");
+    }
+    if (view.status === "unavailable" || view.status === "failed" || view.status === "cancelled") return fail("UNAVAILABLE");
+    return { childRequestId: view.request.requestId };
+  }
+
+  async #finishManagedParent(parent: ManagedCloudParent, state: ManagedCloudFinal, reason: string): Promise<void> {
+    const { taskId } = parent.binding;
+    if (this.#managedCloud?.finish(taskId, state) !== true) return;
+    this.#managedStops.get(taskId)?.abort();
+    this.#managedStops.delete(taskId);
+    await Promise.all([
+      this.taskEventSink(taskId, parent.userId)?.writeFinal(state, { taskStatus: state, text: null, reasonCode: reason }),
+      this.#agentCalls?.onParentFinished(parent.userId, taskId, true),
+      this.#cancelRunningDescendants(parent.userId, taskId),
+    ]);
+    if (reason === "interrupted_by_restart") {
+      const store = this.#store.collaboration();
+      for (const call of store.activeChildren(taskId)) this.#agentCalls?.settleLost(call.callId, reason);
+    }
   }
 
   /** A conversation belongs to one Agent and runs one turn at a time. The idempotent replay of a run (same message id) is never "another" run. */
@@ -3234,11 +3542,12 @@ export class PersonalToolsService implements PersonalHttpService {
       const data = parsed.data;
       const { policy, source } = choose(data);
       const admission = { agent: data.agent, input: data.input, idempotencyKey: data.idempotencyKey, policy, source, ...(data.team === undefined ? {} : { team: data.team }) };
+      const pluginIds = source.provider === "agent" && source.connectionScope.startsWith(MANAGED_CLOUD_SCOPE_PREFIX) ? [] : options?.delegation?.pluginIds;
       // Match first, resolve second: a replay returns the original task with its original team even if the team changed since.
-      let request = (options?.digitalTwin === undefined ? this.#store.findAdmitted(userId, admission, { ...(options?.delegation === undefined ? {} : { pluginIds: options.delegation.pluginIds }), ...(options?.allowEmptyPolicy === true ? { allowEmptyPolicy: true } : {}) }) : null) ?? this.#store.admitRequest(userId, admission,
+      let request = (options?.digitalTwin === undefined ? this.#store.findAdmitted(userId, admission, { ...(pluginIds === undefined ? {} : { pluginIds }), ...(options?.allowEmptyPolicy === true ? { allowEmptyPolicy: true } : {}) }) : null) ?? this.#store.admitRequest(userId, admission,
         undefined, { ...(options?.requestId === undefined ? {} : { requestId: options.requestId }), ...(options?.allowEmptyPolicy === true ? { allowEmptyPolicy: true } : {}),
           teamContext: options?.teamContext ?? (options?.delegation === undefined ? this.#teamContextFor(userId, data) : serializeTeamContext(null, options.delegation)),
-          ...(options?.delegation === undefined ? {} : { pluginIds: options.delegation.pluginIds }),
+          ...(pluginIds === undefined ? {} : { pluginIds }),
           ...(options?.schedule === undefined ? {} : { schedule: options.schedule }),
           // R6-3: the group installation rides in source_json, so a task resumed after a restart rebuilds its shared layers from the row.
           ...(options?.installation === undefined || (admission.source.provider !== "dingtalk" && !options?.schedule) ? {} : { installation: options.installation }),
@@ -3391,8 +3700,8 @@ export class PersonalToolsService implements PersonalHttpService {
       ...this.#admissionFacts(userId),
       actions: request.policy.actionIds, mode: this.#inProcess !== null ? "in_process" : "executor", boundary_verified: verified && (target !== null && target !== "required" && target.dedicated || this.#executor?.mode !== "local"), execution_mode: target !== null && target !== "required" && target.dedicated ? "isolated" : this.#executor?.mode ?? "isolated",
       ...(this.#rehearsal ? { rehearsal: true } : {}),
-      // The owner's own words: kept so the record shows what was actually asked.
-      input: message,
+      // Managed cloud tool input is already in the scoped request and call records.
+      ...(request.source.provider === "agent" && request.source.connectionScope.startsWith(MANAGED_CLOUD_SCOPE_PREFIX) ? {} : { input: message }),
     });
     // A replayed admission (the process restarted) carries no options: the requester and the group installation come from the stored row.
     const requester = options?.requester ?? requesterFromStored(this.#store, userId, request.requestId);
@@ -3432,10 +3741,11 @@ export class PersonalToolsService implements PersonalHttpService {
       }
       if (inheritedIngress !== null && !ingressActive) throw new Error("ingress_scope_changed");
       const ingressPrompt = runPolicyInstruction(ingressPolicy);
-      input = { ...input, skills: filterRunSkills(input.skills ?? [], ingressPolicy),
+      input = { ...input, skills: tracked.managedCloudChild === true ? [] : filterRunSkills(input.skills ?? [], ingressPolicy),
         instructions: [...input.instructions, ...(ingressPrompt === null ? [] : [ingressPrompt])] };
       let webAccess: WebAccessResolution;
-      try {
+      if (tracked.managedCloudChild === true) webAccess = { effective: false, source: "binding_inactive" };
+      else try {
         const settingsEnabled = platformWebAccessEnabled(execution.paths);
         if (inheritedIngress !== null) {
           webAccess = resolveWebAccess({ settingsEnabled, installation: inheritedIngress.webAccessEnabled ? "on" : "off", hostSupports: true, bindingActive: ingressActive });
@@ -3526,6 +3836,7 @@ export class PersonalToolsService implements PersonalHttpService {
    * first-start rules. Throws exactly what the first start threw (`digital_twin_authority_changed`, `twin_knowledge_unavailable`).
    */
   #runScopeSelection(request: PersonalAdmittedRequest, built: ReturnType<typeof buildPersonalAgentRun>, delegation: TaskDelegation | null): { knowloomKbs: readonly string[]; mcpServers: readonly string[] } | null {
+    if (request.source.provider === "agent" && request.source.connectionScope.startsWith(MANAGED_CLOUD_SCOPE_PREFIX)) return { knowloomKbs: [], mcpServers: [] };
     const twinGroup = request.source.provider === "digital_twin" && request.source.digitalTwin ? this.#resolveTwinGroup(request.source.digitalTwin) : undefined;
     if (request.source.provider === "digital_twin" && !twinGroup) throw new Error("digital_twin_authority_changed");
     const twinSnapshot=request.source.digitalTwin?.knowledge;
@@ -3542,8 +3853,10 @@ export class PersonalToolsService implements PersonalHttpService {
   /** The tracker of a task as it exists before any round ran. Shared by the first start and by the rehydration of a parked task. */
   #newTracked(p: { request: PersonalAdmittedRequest; authority: RunAuthority; claim: PersonalRuntimeClaim; correlationId: string; target: ExecTarget | null;
     installationRef: Tracked["installationRef"]; sessionKey: string | null; deadlineCapAt: number | null; rehearsalWrite: boolean; dryRun?: boolean }): Tracked {
+    const managedCloudChild = p.request.source.provider === "agent" && p.request.source.connectionScope.startsWith(MANAGED_CLOUD_SCOPE_PREFIX);
     return {
-      ...(p.dryRun === true ? { dryRun: true } : {}),
+      ...(p.dryRun === true || managedCloudChild ? { dryRun: true } : {}),
+      ...(managedCloudChild ? { managedCloudChild: true } : {}),
       ingressContext: null,
       target: p.target,
       authority: p.authority, sharedPlugins: null, routes: new Map(), delegatedCalls: { total: 0, write: 0, high: 0 }, installationRef: p.installationRef, requestId: p.request.requestId, correlationId: p.correlationId, clientRequestId: `voxloom:${p.correlationId}`, claim: p.claim, connection: {},
@@ -3603,7 +3916,7 @@ export class PersonalToolsService implements PersonalHttpService {
       try { limits = this.#callLimits(); } catch { /* defaults apply */ }
       callLimitsLine = callLimitsInstruction(limits);
     }
-    const selfHostEnvironment = delegation === null && request.source.provider !== "digital_twin" && !this.#rehearsal ? this.#selfHostEnvironment() : undefined;
+    const selfHostEnvironment = tracked.managedCloudChild !== true && delegation === null && request.source.provider !== "digital_twin" && !this.#rehearsal ? this.#selfHostEnvironment() : undefined;
     const built = buildPersonalAgentRun({ paths: execution.paths, requestId: request.requestId, correlationId: tracked.correlationId,
       agent, message, source: request.source, ...(resultDelivery === undefined ? {} : { resultDelivery }), adminWorkspace: this.#inProcess !== null,
       // The gate was open at this dispatch (a real executor-mode start is executor-verified), or the continuation re-derives it.
@@ -4347,8 +4660,8 @@ export class PersonalToolsService implements PersonalHttpService {
       if (!continuing && tracked.authorityMode === undefined) tracked.authorityMode = tracked.parkMode === "close" && link.authoritySupport?.() === true ? "wait" : "hold";
       const delegation = this.#workbenchDelegation(tracked);
       const consult = consultPolicyOf(delegation);
-      const loopPort = consult?.loops === false ? undefined : this.#loopPort(tracked, request);
-      const taskConnectorPort = consult?.taskConnector === false ? undefined : this.#taskConnectorPort(tracked, request);
+      const loopPort = tracked.managedCloudChild === true || consult?.loops === false ? undefined : this.#loopPort(tracked, request);
+      const taskConnectorPort = tracked.managedCloudChild === true || consult?.taskConnector === false ? undefined : this.#taskConnectorPort(tracked, request);
       // A continuation keeps the deadline replyTask computed for this execution.
       if (!continuing) tracked.deadlineAt = tracked.maxWallSeconds === null ? null : Date.now() + tracked.maxWallSeconds * 1000;
       if (allowBoundKnowledge && requestedKbIds.length > 0) {
@@ -4597,7 +4910,7 @@ export class PersonalToolsService implements PersonalHttpService {
         ...(tracked.knowledge ? { knowledge: tracked.knowledge.grant } : {}),
         ...(tracked.mcp ? { mcp: tracked.mcp.grant } : {}),
         // The captured caller is the authority. No account id, paths or credentials enter the executor input.
-        ...(this.#machines === undefined || this.#rehearsal || tracked.sharedPlugins !== null || delegation !== null ? {} : { machines: { invoke: async (operation, args, context) => {
+        ...(tracked.managedCloudChild === true || this.#machines === undefined || this.#rehearsal || tracked.sharedPlugins !== null || delegation !== null ? {} : { machines: { invoke: async (operation, args, context) => {
           if (tracked.dryRun === true && operation !== "list") {
             this.#recordDryRunBlocked(tracked, {
               tool: `machines.${operation}`,
@@ -4612,6 +4925,7 @@ export class PersonalToolsService implements PersonalHttpService {
         } } satisfies MachineExecutionPort }),
         // Self-knowledge of the tracked run. The subject Agent and initiator come from the tracked request, never from arguments.
         self: { invoke: async (operation, args, context) => {
+          if (tracked.managedCloudChild === true && operation !== "describe") throw new SelfExecutionError("self_unavailable");
           if (tracked.dryRun === true && !["describe", "schedule_list", "schedule_get", "schedule_history", "mcp_list", "mcp_tools", "twin_context", "dingtalk_message_status"].includes(operation)) {
             this.#recordDryRunBlocked(tracked, {
               tool: `agent_self.${operation}`,
@@ -4720,13 +5034,13 @@ export class PersonalToolsService implements PersonalHttpService {
           const owned = currentRequest.agent.ownerAccountId === principalAccountId(tracked.authority);
           const sourceProvider = currentRequest.source.provider;
           let mcpServers: SelfContextInput["mcpServers"];
-          if (tracked.sharedPlugins === null && owned && execution?.mcp !== undefined && delegation === null) {
+          if (tracked.managedCloudChild !== true && tracked.sharedPlugins === null && owned && execution?.mcp !== undefined && delegation === null) {
             try {
               const mounted = new Set(tracked.self.mcpServerIds ?? []);
               mcpServers = execution.mcp.list(currentRequest.agent.ownerAccountId).slice(0, 32).map(server => ({ id: server.serverId, label: server.label, readOnly: server.readOnly, mounted: mounted.has(server.serverId) }));
             } catch { /* the owner scope is unreadable: describe stays without the MCP list */ }
           }
-          const describeHostEnv = delegation === null && sourceProvider !== "digital_twin" && !this.#rehearsal ? this.#selfHostEnvironment() : undefined;
+          const describeHostEnv = tracked.managedCloudChild !== true && delegation === null && sourceProvider !== "digital_twin" && !this.#rehearsal ? this.#selfHostEnvironment() : undefined;
           return describeSelf({
             ...tracked.self, ...(this.#scheduleConversations?.availability(currentRequest, principalAccountId(tracked.authority)) ?? { scheduleConversationKind: null }), owned, sourceProvider, ...(mcpServers === undefined ? {} : { mcpServers }),
             connectedAccounts: accountAwareness(),plugins:currentRequest.source.provider === "digital_twin" ? { plugins: [] } : this.#runPluginAwareness(tracked),
@@ -4783,10 +5097,10 @@ export class PersonalToolsService implements PersonalHttpService {
         })(),
         // agent_call: identity, permission, limits and the child task are the parent's; the executor only relays.
         ...(!this.#agentCallsFor(tracked) ? {} : { agents: this.#agentCallPort(tracked, request) }),
-        ...(this.#artifactService === null || request.source.provider === "digital_twin" || consult?.artifacts === false ? {} : { artifacts: this.#artifactPort(tracked) }),
+        ...(tracked.managedCloudChild === true || this.#artifactService === null || request.source.provider === "digital_twin" || consult?.artifacts === false ? {} : { artifacts: this.#artifactPort(tracked) }),
         // The Runtime's own host_skills.* tools, forwarded to the owner's worker. Identity comes from the tracked run only.
         skills: { invoke: async (operation, args, context) => {
-          if (request.source.provider === "digital_twin") throw new SelfExecutionError("self_unavailable");
+          if (tracked.managedCloudChild === true || request.source.provider === "digital_twin") throw new SelfExecutionError("self_unavailable");
           const receipt = operation === "install" || operation === "enable";
           if (tracked.dryRun === true && receipt) {
             this.#recordDryRunBlocked(tracked, {
@@ -5353,7 +5667,11 @@ export class PersonalToolsService implements PersonalHttpService {
     try {
       const request = this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId), delegation = this.#workbenchDelegation(tracked);
       const requester = tracked.authority.requester;
-      if (requester.kind === "parent_task") {
+      if (requester.kind === "parent_task" && tracked.managedCloudChild === true) {
+        const parent = this.#managedCloud?.get(requester.requestId);
+        if (parent == null || parent.userId !== request.userId || request.source.connectionScope !== `${MANAGED_CLOUD_SCOPE_PREFIX}${requester.requestId}`
+          || !this.#managedTargetLive(parent, request.agent)) return true;
+      } else if (requester.kind === "parent_task") {
         const parent = this.#tracked.get(requester.requestId);
         if (!parent || parent.final !== null || parent.retired || this.#revoked(parent)) return true;
       }
@@ -5937,6 +6255,8 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   #status(userId: string, request: PersonalTaskRequest, approvals: PersonalTaskView["approvals"]): PersonalTaskView["status"] {
+    const managed = this.#managedCloud?.get(request.requestId);
+    if (managed !== undefined && managed !== null) return managed.state === "running" && managed.expiresAt <= Date.now() ? "failed" : managed.state;
     const directRow = this.#a2aDirect?.get(request.requestId) ?? null;
     if (directRow !== null) {
       const persisted = this.#runEventLog.finalStatus(request.requestId);
@@ -7663,6 +7983,11 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   async cancelTask(userId: string, taskId: string): Promise<void> {
+    const managed = this.#managedCloud?.get(taskId);
+    if (managed !== undefined && managed !== null) {
+      if (managed.userId !== userId) fail("NOT_FOUND");
+      return await this.#finishManagedParent(managed, "cancelled", "owner_cancelled");
+    }
     this.#store.revokeRequest(userId, taskId);
     if (this.#a2aDirect?.get(taskId) != null && this.#a2aDirectRunner !== null) {
       await this.#a2aDirectRunner.cancel(taskId, userId);
@@ -7870,7 +8195,7 @@ export class PersonalToolsService implements PersonalHttpService {
   }
   /** Whether this run gets agent_call: ordinary runs always, delegated runs only on a known surface and when delegated peers are configured. */
   #agentCallsFor(tracked: Tracked): boolean {
-    if (this.#agentCalls === null) return false;
+    if (this.#agentCalls === null || tracked.managedCloudChild === true) return false;
     const delegation = this.#workbenchDelegation(tracked);
     return delegation === null || (this.#delegatedCalls && delegation.requester.subjectKind === "account" && this.#surfaceOf(tracked) !== null);
   }
@@ -7906,7 +8231,7 @@ export class PersonalToolsService implements PersonalHttpService {
   }
   readonly #artifactRuns = new WeakMap<Tracked, AgentArtifactCapabilityRun>();
   #artifactRun(tracked: Tracked | undefined): AgentArtifactCapabilityRun | undefined {
-    if (tracked === undefined || tracked.input === null || this.#artifactService === null) return undefined;
+    if (tracked === undefined || tracked.input === null || tracked.managedCloudChild === true || this.#artifactService === null) return undefined;
     let run = this.#artifactRuns.get(tracked);
     if (run === undefined) {
       const binding = this.#artifactBinding(tracked, tracked.input);
