@@ -42,12 +42,14 @@ export function adminRefusal(input: {
   provider: PersonalRequestSource["provider"];
   /** The source's server-written marker: admitted through the Agent API door with a management credential that asked for it (`source.agentApi.management`). */
   agentApiManagement: boolean;
+  /** The run is the owner's own Agent API conversation (api: thread): owner-interactive even without the management marker. Absent: false. */
+  ownerInteractive?: boolean;
   authority: RunAuthority; delegated: boolean; sharedPlugins: boolean; rehearsal: boolean; wired: boolean;
 }): AdminRefusal | null {
   if (input.provider === "routine") return "scheduled_run";
   if (input.provider === "agent" || input.provider === "a2a" || input.provider === "digital_twin") return "delegated_run";
-  // A remote MCP run is delegated; only the Agent API's owner door with a management key and an explicit ask is not.
-  if (input.provider === "mcp" && !input.agentApiManagement) return "delegated_run";
+  // A remote MCP run is delegated; the owner's own Agent API conversation is not, marker or no marker.
+  if (input.provider === "mcp" && !input.agentApiManagement && !input.ownerInteractive) return "delegated_run";
   if (input.delegated) return "delegated_run";
   const { principal } = input.authority;
   if (principal.kind !== "account" || requesterAccountId(input.authority) !== principal.accountId) return "not_account_owner";
