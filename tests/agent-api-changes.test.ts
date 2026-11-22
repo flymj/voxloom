@@ -2,7 +2,7 @@
 // fixture: applied / pending / approved / rejected / expired / stale, the digest, preset and ownership refusals, the catalog
 // scope, and undo of an Agent definition change.
 import { afterEach, expect, setDefaultTimeout, setSystemTime, test } from "bun:test";
-import { runFixtureCleanups, setup } from "./agent-api-fixture.ts";
+import { gatewayTexts, runFixtureCleanups, setup } from "./agent-api-fixture.ts";
 import { PARK_TTL_MS } from "../src/accounts/personal-tools/park-store.ts";
 
 setDefaultTimeout(90_000);
@@ -21,6 +21,30 @@ test("meta advertises changes and hostApprovals on revision 4", async () => {
   const meta = await f.api(null, "GET", "/meta");
   expect(meta.body.api.agent.revision).toBe(4);
   expect(meta.body.capabilities).toMatchObject({ changes: true, hostApprovals: true });
+});
+
+test("a shared procedure is reviewable through the Agent API and takes effect in the owner's next chat turn", async () => {
+  const f = await setup();
+  const instructions = `${"Owner-approved procedure. ".repeat(18)}SHARED-PROCEDURE-END`;
+  const submitted = await change(f, "set_shared_instructions", { instructions, expectedRevision: 1 });
+  expect(submitted.status).toBe(201);
+  const proposal = submitted.body.change;
+  expect(proposal).toMatchObject({ tool: "set_shared_instructions", tier: "confirm", state: "pending", items: [
+    { key: "scope", after: expect.stringContaining("仅限本人私有会话") }, { key: "sharedInstructions", text: instructions },
+  ] });
+  expect((await f.api(f.token, "GET", "/changes?state=pending")).body.changes).toEqual([proposal]);
+  expect((await decide(f, proposal.changeId, "0".repeat(64))).body.code).toBe("confirmation_mismatch");
+  const before = await f.run("Check context before approval", { conversation: "shared-procedure" });
+  expect(before.status).toBe(201);
+  expect((await f.finish(before.body.run.taskId)).status).toBe("completed");
+  expect(gatewayTexts.filter(text => text.includes("Check context before approval") && text.includes(instructions))).toEqual([]);
+  const bobToken = await f.mcpToken(f.bob);
+  expect((await decide(f, proposal.changeId, proposal.digest, "approve", bobToken)).status).toBe(404);
+  expect((await decide(f, proposal.changeId, proposal.digest)).body.change).toMatchObject({ state: "applied" });
+  const after = await f.run("Check context after approval", { conversation: "shared-procedure" });
+  expect(after.status).toBe(201);
+  expect((await f.finish(after.body.run.taskId)).status).toBe("completed");
+  expect(gatewayTexts.some(text => text.includes("Check context after approval") && text.includes(instructions))).toBe(true);
 });
 
 test("an applied app-origin change is recorded, listed, read and undone; the second undo is refused", async () => {

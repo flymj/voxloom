@@ -1,26 +1,76 @@
 import { afterEach, expect, test } from "bun:test";
+import type { llmGateway } from "@aerie/agent-core";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { gatewayTexts, runFixtureCleanups, setup } from "./agent-api-fixture.ts";
 
 afterEach(runFixtureCleanups);
 
 test("owner can steer the same live run, and repeating a receipt cannot add the message twice", async () => {
-  const stage = "pause briefly for direct input";
+  const stage = "Summarize the public notes already in the conversation.";
+  const input = { inputId: "desktop-message-1", message: "Read the workspace file fabric.txt and report its contents." };
+  const evidence = "FABRIC-CONTENT-FROM-WORKSPACE";
+  const readCall = "steered-fabric-read";
+  const objective = "Inspect fabric.txt for its exact contents";
+  const entered = Promise.withResolvers<void>();
   const boundary = Promise.withResolvers<void>();
-  const f = await setup({ beforeModel: async text => { if (text.includes(stage)) await boundary.promise; } });
+  const planningRequests: llmGateway.ModelRequest[] = [];
+  const runtimeEvents: Record<string, unknown>[] = [];
+  let workTurns = 0;
+  let actionRequests = 0;
+  async function* replan(request: llmGateway.ModelRequest): AsyncGenerator<llmGateway.ModelStreamEvent> {
+    planningRequests.push(request);
+    const { current_plan } = JSON.parse(String(request.messages.at(-1)?.content)) as { current_plan: Array<{ id: string; status: string }> };
+    yield { kind: "model.content.delta", payload: { delta: JSON.stringify({ kind: "revise", steps: [
+      { title: objective, kind: "investigate" },
+      ...current_plan.filter(item => item.status !== "completed" && item.status !== "skipped").map(item => ({ id: item.id })),
+    ], skip: [] }) } };
+    yield { kind: "model.stop", payload: { reason: "stop" } };
+  }
+  async function* work(request: llmGateway.ModelRequest): AsyncGenerator<llmGateway.ModelStreamEvent> {
+    const messages = JSON.stringify(request.messages);
+    if (++workTurns === 1) {
+      entered.resolve();
+      await boundary.promise;
+    } else if (messages.includes(input.message) && !messages.includes(readCall)) {
+      actionRequests += 1;
+      yield { kind: "model.tool.request.completed", payload: { index: 0, call_id: readCall, name: "read_file", arguments: '{"path":"fabric.txt"}' } };
+      yield { kind: "model.stop", payload: { reason: "tool_calls" } };
+      return;
+    }
+    yield { kind: "model.content.delta", payload: { delta: messages.includes(evidence) ? `Read fabric.txt: ${evidence}` : "The initial notes are ready." } };
+    yield { kind: "model.stop", payload: { reason: "stop" } };
+  }
+  const f = await setup({
+    modelStream: request => request.purpose === "steer_replan" ? replan(request) : request.purpose === "agent" ? work(request) : undefined,
+    onRuntimeEvent: event => runtimeEvents.push(event),
+  });
   const created = await f.run(stage, { conversation: "steer" });
   const id = created.body.run.taskId;
-  const path = `/runs/${id}/steer`;
-  const input = { inputId: "desktop-message-1", message: "STEER-NOW focus on fabric" };
+  const runPath = `/runs/${id}`;
+  const path = `${runPath}/steer`;
   try {
-    for (let i = 0; i < 100 && !gatewayTexts.some(text => text.includes(stage)); i++) await Bun.sleep(25);
-    expect(gatewayTexts.some(text => text.includes(stage))).toBe(true);
+    await entered.promise;
+    writeFileSync(join(f.paths.resourceWorkspacesDir, "personal", id, "runtime-root", "fabric.txt"), evidence);
     expect((await f.api(await f.mcpToken(f.bob), "POST", path, input)).status).toBe(404);
     expect((await f.api(f.token, "POST", path, input)).body).toEqual({ status: "accepted" });
     expect((await f.api(f.token, "POST", path, input)).body).toEqual({ status: "accepted" });
   } finally { boundary.resolve(); }
   const result = await f.finish(id);
   expect(result.status).toBe("completed");
-  expect(gatewayTexts.some(text => text.includes(input.message))).toBe(true);
+  expect(planningRequests).toHaveLength(1);
+  expect(planningRequests[0]?.tool_schemas).toEqual([]);
+  expect(JSON.parse(String(planningRequests[0]?.messages.at(-1)?.content)).new_steering).toEqual([input.message]);
+  expect(actionRequests).toBe(1);
+  const activity = await f.api(f.token, "GET", `${runPath}/activity`);
+  const reads = (activity.body.items as Array<{ name?: string }>).filter(item => item.name === "read_file");
+  expect(reads).toContainEqual(expect.objectContaining({ kind: "tool", phase: "completed" }));
+  const planIndex = runtimeEvents.findIndex(event => event.type === "plan.updated" && (event.data as { source_tool?: string }).source_tool === "steer");
+  expect(runtimeEvents[planIndex]).toMatchObject({ data: { items: expect.arrayContaining([expect.objectContaining({ title: objective })]) } });
+  const actionIndex = runtimeEvents.findIndex(event => event.type === "tool.requested" && (event.data as { tool_id?: string }).tool_id === "read_file");
+  expect(actionIndex).toBeGreaterThan(planIndex);
+  const toolMessages = gatewayTexts.flatMap(text => (JSON.parse(text) as Array<{ role: string }>).filter(message => message.role === "tool"));
+  expect(toolMessages).toContainEqual(expect.objectContaining({ content: expect.stringContaining(evidence) }));
   const history = await f.api(f.token, "GET", "/conversations/steer/runs");
   expect(history.body.runs).toHaveLength(1);
   expect(history.body.runs[0].steers).toEqual([expect.objectContaining({ id: input.inputId, text: input.message })]);

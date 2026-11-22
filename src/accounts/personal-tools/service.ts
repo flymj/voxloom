@@ -162,6 +162,7 @@ import { SelfExecutionError, type SelfExecutionPort, type SkillsExecutionPort } 
 import { classifiedItems, updateAgentConfig, type SelfRestoreAgent, type SelfUpdateAgent } from "./self-config.ts";
 import { annotateMcpApprovalItems, runMcpOperation } from "./self-mcp.ts";
 import { APP_CHANGE_REQUEST, isToolUndo, SelfApprovalError, type SelfApprovalErrorCode, SelfApprovals, type ChangeUndo, type ChangeView, type ToolUndo, type FrozenSelfChange, type SelfApprovalState } from "./self-approvals.ts";
+import { SHARED_INSTRUCTIONS_TOOLS } from "./shared-instructions.ts";
 import { runScheduleOperation } from "./self-schedule.ts";
 import type { PersonalScheduleStore } from "./schedule-store.ts";
 import { twinContextArgsSchema, memoryGetArgsSchema, memoryNoteArgsSchema, memorySearchArgsSchema, MEMORY_NOTE_REFUSED_PROVIDERS, MEMORY_OPERATIONS, type MemoryOperation } from "./self-protocol.ts";
@@ -3391,6 +3392,28 @@ export class PersonalToolsService implements PersonalHttpService {
   /** The console builds the tenant client after this service; until it is set, voxloom_admin reports `unavailable`. */
   setAdmin(wiring: AdminWiring): void { this.#admin = wiring; }
 
+  sharedInstructions(userId: string): { instructions: string; revision: number } {
+    if (this.#mcpEntries.isGuest(userId)) fail("NOT_FOUND");
+    return this.#store.sharedInstructions(userId);
+  }
+
+  setSharedInstructions(userId: string, expectedRevision: number, instructions: string): { revision: number } {
+    if (this.#mcpEntries.isGuest(userId)) fail("NOT_FOUND");
+    return this.#store.setSharedInstructions(userId, expectedRevision, instructions);
+  }
+
+  #isPrivateOwnedAgentRun(tracked: Tracked, request: PersonalAdmittedRequest, delegated: boolean): boolean {
+    const { source, agent } = request;
+    const owner = agent.ownerAccountId;
+    const { principal } = tracked.authority;
+    if (this.#rehearsal || delegated || tracked.managedCloudChild === true || principal.kind !== "account"
+      || principal.accountId !== owner || requesterAccountId(tracked.authority) !== owner || this.#mcpEntries.isGuest(owner)
+      || source.publicConversation !== undefined || source.mcpEntry !== undefined) return false;
+    return source.provider === "web" || source.provider === "workbench"
+      || (source.provider === "dingtalk" && tracked.installationRef?.conversationKind === "direct")
+      || (source.provider === "mcp" && source.agentApi?.management === true);
+  }
+
   /** voxloom_admin eligibility of a run, shared by the dispatch port and the self-knowledge rows so both always agree. */
   #adminRefusal(tracked: Tracked, source: PersonalRequestSource, delegated: boolean): AdminRefusal | null {
     return adminRefusal({ provider: source.provider, agentApiManagement: source.agentApi?.management === true, authority: tracked.authority, delegated, sharedPlugins: tracked.sharedPlugins !== null, rehearsal: this.#rehearsal, wired: this.#admin !== null });
@@ -3721,6 +3744,13 @@ export class PersonalToolsService implements PersonalHttpService {
       // One resolution of what this run may mount, shared with the continuation of a parked task (a Console restart re-prepares scopes).
       const selection = this.#runScopeSelection(request, built, delegation);
       input = { ...built.input, ...(callLimitsLine === null ? {} : { instructions: [...built.input.instructions, callLimitsLine] }), ...(images?.length ? { attachments: images } : {}), ...(options?.files?.length ? { files: options.files } : {}), ...(selection === null ? {} : selection) }; tracked.maxWallSeconds = built.maxWallSeconds;
+      if (this.#isPrivateOwnedAgentRun(tracked, request, delegation !== null)) {
+        const { instructions } = this.sharedInstructions(request.agent.ownerAccountId);
+        if (instructions !== "") input = { ...input, instructions: [...input.instructions, `账户共享指令\n${instructions}`] };
+        if (this.#inProcess === null && this.#adminRefusal(tracked, request.source, false) === null) {
+          input = { ...input, instructions: [...input.instructions, "当用户明确要求为本账号全部自有 Agent 设置长期共享指令或管理规程时，用 voxloom_admin.search 查找 shared instructions。先读取现有指令与版本，再提出一项账号级变更，等待所有者批准。"] };
+        }
+      }
       if (apiConversationOf(request.source, userId) !== null) {
         input = { ...input, instructions: [...input.instructions,
           "In a chat, keep the user informed in ordinary language. For substantial work, briefly say what you plan to do before the first action. Give short public updates only when you have a concrete finding, a blocker, or a meaningful change of approach. Use the user's language. Do not narrate tool calls or private reasoning, repeat the same update, or claim work you have not done. In the final reply give the result, what is still open if anything, and a practical next step when one would help. For a simple question just answer."] };
@@ -5120,10 +5150,13 @@ export class PersonalToolsService implements PersonalHttpService {
           const operator = this.#isOperatorAccount(accountId);
           const principal: ControlPrincipal = { userId: accountId, displayName: this.#ownerDisplayName?.(accountId) ?? accountId, preset: "management", channel: "chat", ...(operator ? { operator: true as const } : {}) };
           const live = () => this.#store.readRequest(accountId, tracked.requestId);
+          const excludeTools = new Set<string>();
+          if (hostEnvRun) excludeTools.add("connect_account");
+          if (!this.#isPrivateOwnedAgentRun(tracked, request, delegation !== null)) for (const tool of SHARED_INSTRUCTIONS_TOOLS) excludeTools.add(tool);
           const baseAdmin = createAdminPort({
             principal, context: () => wiring.context(principal), tenant: wiring.tenant, currentAgent: { ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId },
             ownerInteractive: request.source.agentApi?.management === true,
-            ...(hostEnvRun ? { excludeTools: new Set(["connect_account"]) } : {}),
+            excludeTools,
             ...(!isGroupSourced(request.source, tracked.installationRef) ? { currentMemoryAgent: { accountId, ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId } } : {}),
             // The run's own installation, only when it lives in this account's tenant; otherwise the tool asks for installationId.
             currentInstallation: tracked.installationRef !== null && tracked.installationRef.hostAccountId === accountId ? { installationId: tracked.installationRef.installationId } : null,

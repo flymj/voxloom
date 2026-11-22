@@ -22,7 +22,17 @@ export async function runFixtureCleanups(): Promise<void> { for (const stop of c
 interface McpReply { status: number; body: any; sessionId?: string }
 interface ToolReply { isError: boolean; payload: any }
 
-export async function fixture(options: { beforeModel?: (text: string) => Promise<void>; pauseDelivery?: () => Promise<void>; afterCancel?: () => void; a2aIngress?: (root: string, ownerId: string) => NonNullable<Parameters<typeof startAdminConsole>[0]["a2aIngress"]>; codingModels?: Array<Record<string, unknown>> } = {}) {
+interface FixtureOptions {
+  beforeModel?: (text: string) => Promise<void>;
+  modelStream?: (request: llmGateway.ModelRequest) => AsyncIterable<llmGateway.ModelStreamEvent> | undefined;
+  onRuntimeEvent?: (event: Record<string, unknown>) => void;
+  pauseDelivery?: () => Promise<void>;
+  afterCancel?: () => void;
+  a2aIngress?: (root: string, ownerId: string) => NonNullable<Parameters<typeof startAdminConsole>[0]["a2aIngress"]>;
+  codingModels?: Array<Record<string, unknown>>;
+}
+
+export async function fixture(options: FixtureOptions = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-agent-api-")));
   cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(join(root, "platform"));
@@ -87,6 +97,8 @@ export async function fixture(options: { beforeModel?: (text: string) => Promise
       }
       const text = JSON.stringify(request.messages);
       gatewayTexts.push(text);
+      const scripted = options.modelStream?.(request);
+      if (scripted !== undefined) { yield* scripted; return; }
       await options.beforeModel?.(text);
       if (text.includes("HOLD")) {
         const signal = (request as { signal?: AbortSignal }).signal;
@@ -119,7 +131,10 @@ export async function fixture(options: { beforeModel?: (text: string) => Promise
         cleanups.push(() => runtime!.close());
       }
       return {
-        run: (...args) => runtime!.run(...args),
+        run: (input, hooks) => runtime!.run(input, options.onRuntimeEvent === undefined ? hooks : {
+          ...hooks,
+          onEvent: event => { hooks?.onEvent?.(event); options.onRuntimeEvent!(event); },
+        }),
         runStatus: (id) => runtime!.runStatus(id),
         steerDirect: (id, message) => runtime!.steerDirect(id, message),
         cancelCodingTask: async (input) => { await runtime!.cancelCodingTask(input); options.afterCancel?.(); },

@@ -20,6 +20,7 @@ import { ownerFieldsProblem, OWNER_FIELDS_MAX } from "../../control/owner-fields
 import type { ChangeStore } from "./change-store.ts";
 import { newMcpConfirmationCode, normalizeMcpConfirmationCode } from "./mcp-approvals.ts";
 import { PARK_TTL_MS } from "./park-store.ts";
+import { SET_SHARED_INSTRUCTIONS, SHARED_INSTRUCTIONS_FIELD } from "./shared-instructions.ts";
 
 /** A pending Change waits as long as a parked question does (one number, owned by the park store). */
 export const SELF_APPROVAL_TTL_MS = PARK_TTL_MS;
@@ -220,8 +221,17 @@ function fullControlTexts(control: FrozenControlCall, shown: readonly SelfApprov
     const source = control.items[index];
     if (source === undefined) return undefined;
     const full = Array.from(source.after.replace(CONTROL, " ").trim()).slice(0, TEXT_MAX).join("");
-    return full !== "" && full !== item.after ? full : undefined;
+    return full !== "" && (full !== item.after || control.tool === SET_SHARED_INSTRUCTIONS && item.key === SHARED_INSTRUCTIONS_FIELD) ? full : undefined;
   });
+}
+
+function confirmationOf(record: Record_): SelfApprovalConfirmation {
+  let summary = record.summary;
+  if (record.control?.tool === SET_SHARED_INSTRUCTIONS) {
+    const index = record.items.findIndex(item => item.key === SHARED_INSTRUCTIONS_FIELD);
+    if (index >= 0) summary += `\n\n${record.texts[index] ?? record.items[index]!.after}\n\n`;
+  }
+  return { approvalId: record.approvalId, kind: record.kind, summary, code: record.code, revision: record.revision, expiresAt: record.expiresAt, needsFields: record.fields.length > 0 };
 }
 
 function canonical(value: unknown): string {
@@ -449,7 +459,7 @@ export class SelfApprovals {
     for (const record of this.#records.values()) {
       if (record.userId !== userId || record.requestId !== requestId) continue;
       this.#expire(record, time);
-      if (record.state === "pending") return { approvalId: record.approvalId, kind: record.kind, summary: record.summary, code: record.code, revision: record.revision, expiresAt: record.expiresAt, needsFields: record.fields.length > 0 };
+      if (record.state === "pending") return confirmationOf(record);
     }
     return null;
   }
@@ -462,7 +472,7 @@ export class SelfApprovals {
     for (const record of this.#records.values()) {
       if (record.userId !== userId || record.requestId !== requestId || record.code !== normalized) continue;
       this.#expire(record, time);
-      if (record.state === "pending") return { approvalId: record.approvalId, kind: record.kind, summary: record.summary, code: record.code, revision: record.revision, expiresAt: record.expiresAt, needsFields: record.fields.length > 0 };
+      if (record.state === "pending") return confirmationOf(record);
     }
     return null;
   }
@@ -510,6 +520,7 @@ export class SelfApprovals {
     const record = this.#records.get(approvalId);
     if (record === undefined || record.state !== "approved") return;
     this.#end(record, state);
+    if (state === "stale" && record.control?.tool === SET_SHARED_INSTRUCTIONS) record.outcome = "账户共享指令已更新，请读取当前版本后重新提出变更。";
     if (state === "applied" && detail.runEnded === true) record.outcome = APPLIED_RUN_ENDED;
     if (state === "failed" && detail.failureCode !== undefined && /^[a-z0-9_]{1,64}$/u.test(detail.failureCode)) record.failureCode = detail.failureCode;
     // Only an Agent definition write has an inverse: the revision before is the one the approval was frozen at.
@@ -570,6 +581,8 @@ export class SelfApprovals {
   }
   #view(record: Record_): SelfApprovalView {
     return { approvalId: record.approvalId, requestId: record.requestId, kind: record.kind, state: record.state, revision: record.revision,
-      agentRevision: record.agentRevision, items: record.items.map(item => ({ ...item })), createdAt: record.createdAt, expiresAt: record.expiresAt, outcome: record.outcome };
+      agentRevision: record.agentRevision, items: record.items.map((item, index) => ({ ...item,
+        ...(record.control?.tool === SET_SHARED_INSTRUCTIONS && item.key === SHARED_INSTRUCTIONS_FIELD && record.texts[index] !== undefined ? { after: record.texts[index]! } : {}),
+      })), createdAt: record.createdAt, expiresAt: record.expiresAt, outcome: record.outcome };
   }
 }

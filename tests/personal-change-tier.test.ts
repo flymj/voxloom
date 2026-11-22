@@ -17,6 +17,7 @@ import { writeProvisionsRoot } from "../src/config/provisions.ts";
 import { Registry } from "../src/storage/registry.ts";
 
 const A = "11111111-1111-4111-8111-111111111111";
+const B = "22222222-2222-4222-8222-222222222222";
 const cleanups: Array<() => void> = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) { try { cleanup(); } catch { /* best effort */ } } });
 const until = async (check: () => boolean | Promise<boolean>) => { for (let i = 0; i < 400; i += 1) { if (await check()) return; await Bun.sleep(10); } throw new Error("timeout"); };
@@ -32,6 +33,7 @@ function fixture() {
   ] });
   const registry = Registry.open(paths.registryDb); cleanups.push(() => registry.close());
   const agent = registry.createAgent({ displayName: "Assistant", modelId: "fixture.model", instructions: "Be brief.", thinkingEffort: "low" });
+  const addAgent = (displayName: string) => registry.createAgent({ displayName, modelId: agent.modelId, instructions: `Local instructions for ${displayName}.`, thinkingEffort: "low" });
   const state = { def: structuredClone(agent) as typeof agent, writes: 0, restores: [] as Array<{ revision: number; expectedRevision: number }> };
   const updateAgent: SelfUpdateAgent = async (_owner, _id, body) => {
     if (body.expectedRevision !== state.def.revision) return { status: 409, body: { code: "revision_conflict", currentRevision: state.def.revision } };
@@ -85,9 +87,14 @@ function fixture() {
     restore: (_scope: unknown, id: string) => { memory.calls.push(`restore:${id}`); return { candidateId: id, revision: 4, status: "active" }; },
   };
   const held = { self: null as SelfExecutionPort | null, admin: null as AdminExecutionPort | null, await: Promise.withResolvers<{ status: string }>() };
+  const inputs = new Map<string, { instructions: string[]; admin: AdminExecutionPort | null }>();
   const link: PersonalExecutorLink = {
     isLive: () => true,
-    dispatchRun: async (a) => { held.self = a.self ?? null; held.admin = a.admin ?? null; return { runRef: "ref-1", runtimeRunId: "rt-1", taskId: "task-1" }; },
+    dispatchRun: async (a) => {
+      held.self = a.self ?? null; held.admin = a.admin ?? null;
+      inputs.set(String(a.input.message), { instructions: a.input.instructions as string[], admin: held.admin });
+      return { runRef: "ref-1", runtimeRunId: "rt-1", taskId: "task-1" };
+    },
     resumeRun: async () => ({ runtimeRunId: "rt-1", taskId: "task-1" }),
     runStatus: async () => ({ status: "completed" }), cancelRun: async () => {}, awaitRun: () => held.await.promise, releaseRun: () => {},
   };
@@ -110,9 +117,79 @@ function fixture() {
     await until(() => held.admin !== null && held.self !== null);
     return { id, admin: held.admin!, self: held.self! };
   };
-  return { service, state, agent, start, tenantLog, memory };
+  return { service, state, agent, start, tenantLog, memory, addAgent, inputs };
 }
 const ref = (f: { agent: { agentId: string } }) => `${A}/${f.agent.agentId}`;
+
+test("one owner approval supplies the shared procedure to private runs of existing and future owned Agents", async () => {
+  const f = fixture();
+  const existing = f.addAgent("Research");
+  const procedure = `For lasting account-wide changes ask for confirmation.\n${"Check scope and report the actual result. ".repeat(10)}END`;
+  const start = async (input: string, target = f.agent, userId = A, ownerAccountId = A, management = true) => {
+    const agent = { ownerAccountId, agentId: target.agentId, revision: target.revision };
+    const run = await f.service.createTask(userId, { agent, input, idempotencyKey: randomUUID() }, "mcp",
+      { conversation: randomUUID(), ...(management ? { agentApi: { management: true } } : {}) });
+    await until(() => f.inputs.has(input));
+    return { id: run.request.requestId, ...f.inputs.get(input)! };
+  };
+  const first = await start("checker-before");
+  const admin = first.admin!;
+  expect(await admin.invoke("search", { query: "shared instructions" }, ctx())).toMatchObject({ ok: true, payload: {
+    tools: expect.arrayContaining([expect.objectContaining({ name: "set_shared_instructions", tier: "confirm" })]),
+  } });
+  const invoke = (tool: string, args = {}, port = admin) => port.invoke("invoke", { tool, args }, ctx());
+  expect(await invoke("get_shared_instructions")).toMatchObject({ ok: true, payload: { instructions: "", revision: 1 } });
+  const patch = { instructions: procedure, expectedRevision: 1 };
+  expect(await invoke("set_shared_instructions", { ...patch, ownerAccountId: B })).toMatchObject({ ok: false, code: "invalid_arguments" });
+  expect(await invoke("set_shared_instructions", patch)).toMatchObject({ ok: true, payload: { status: "awaiting_user_approval" } });
+  expect(await invoke("set_shared_instructions", patch)).toMatchObject({ ok: true, payload: { status: "awaiting_user_approval" } });
+  const changes = f.service.changesOfRun(A, first.id);
+  expect(changes).toHaveLength(1);
+  const [change] = changes;
+  expect(change).toMatchObject({ tool: "voxloom_admin.set_shared_instructions", state: "pending", items: [
+    { key: "scope", after: expect.stringContaining("当前及未来") }, { key: "sharedInstructions", text: procedure },
+  ] });
+  expect(change!.agent).toBeUndefined();
+  expect((await f.service.task(A, first.id)).selfApprovals?.[0]?.items[1]?.after).toBe(procedure);
+  expect((await f.service.channelTaskOutcome(A, first.id)).selfConfirmation?.summary).toContain(procedure);
+  expect(first.instructions.join("\n")).not.toContain(procedure);
+  expect((await start("existing-before", existing)).instructions.join("\n")).not.toContain(procedure);
+  expect(f.service.changesOfRun(B, first.id)).toEqual([]);
+  await expect(f.service.decideChange(B, change!.changeId, "approve")).rejects.toThrow(/not.found/i);
+  const competing = await f.service.submitChange(caller, "set_shared_instructions", { ...patch, instructions: "Other proposal" });
+  expect(competing.kind).toBe("pending");
+  if (competing.kind !== "pending") throw new Error("expected pending");
+  const [applied, stale] = await Promise.all([
+    f.service.decideChange(A, change!.changeId, "approve"),
+    f.service.decideChange(A, competing.change.changeId, "approve"),
+  ]);
+  expect(applied.state).toBe("applied");
+  expect(stale.state).toBe("stale");
+  await expect(f.service.decideChange(A, change!.changeId, "approve")).rejects.toThrow(/conflict/i);
+
+  expect(await invoke("get_shared_instructions")).toMatchObject({ ok: true, payload: { instructions: procedure, revision: 2 } });
+  for (const [label, target] of [["self", f.agent], ["existing", existing], ["future", f.addAgent("Future")]] as const) {
+    const { instructions } = await start(`${label}-after`, target);
+    expect(instructions.filter(text => text.includes(procedure))).toHaveLength(1);
+    expect(instructions).toContain(target.instructions);
+  }
+  expect((await start("remote-mcp", existing, A, A, false)).instructions.join("\n")).not.toContain(procedure);
+  const other = await start("shared-to-another", existing, B);
+  expect(other.instructions.join("\n")).not.toContain(procedure);
+  expect(await invoke("get_shared_instructions", {}, other.admin!)).toMatchObject({ ok: false, code: "unknown_tool" });
+  const grouped = await f.service.admitChannelTask(A, {
+    source: { provider: "dingtalk", conversationId: "group-id", connectionScope: "application", messageId: "group-message" },
+    installation: { installationId: "group-installation", hostAccountId: A, conversationKind: "group" },
+    agent: { ownerAccountId: A, agentId: existing.agentId, revision: existing.revision },
+    policy: { revision: 1, catalogRevision: 1, actionIds: ["dws.doc.search"] },
+    input: "group-context", idempotencyKey: randomUUID(),
+  });
+  expect(grouped.request.requestId).toBeDefined();
+  await until(() => f.inputs.has("group-context"));
+  const group = f.inputs.get("group-context")!;
+  expect(group.instructions.join("\n")).not.toContain(procedure);
+  if (group.admin !== null) expect(await invoke("get_shared_instructions", {}, group.admin)).toMatchObject({ ok: false, code: "unknown_tool" });
+});
 
 describe("confirm tier on the chat port", () => {
   test("forget_memory proposes; delete_agent on the chat door is proposal-only via agent_self", async () => {

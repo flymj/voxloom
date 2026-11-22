@@ -2,6 +2,7 @@ import { publicAgentProfileOf } from "../accounts/agent-capability.ts";
 import type { PersonalAgentView, PersonalTaskView } from "../accounts/personal-tools/http-contract.ts";
 import type { AgentDefinition, AgentTeam } from "../domain.ts";
 import type { McpEntryView } from "../accounts/personal-tools/mcp-entry-store.ts";
+import { GET_SHARED_INSTRUCTIONS, SET_SHARED_INSTRUCTIONS, SHARED_INSTRUCTIONS_MAX, SHARED_INSTRUCTIONS_SCOPE } from "../accounts/personal-tools/shared-instructions.ts";
 import { PLATFORM_DEFAULT_MODEL_ID } from "../config/managed-model-selection.ts";
 import type { ControlPrincipal, McpPrincipal } from "./principal.ts";
 
@@ -386,6 +387,10 @@ const TOOL_SPECS: McpToolSpec[] = [
   { name: "connect_account", description: "Connect, check or revoke the user's own external account (dws = DingTalk workspace, a1, github). `begin` returns the step to relay VERBATIM to the user (verification URL and/or device code, expiry); after the user says it is done, call `check`. Never ask for or accept passwords or tokens in chat.", inputSchema: { type: "object", properties: {
     provider: { type: "string", enum: ["dws", "a1", "github"] }, action: { type: "string", enum: ["begin", "check", "revoke"] },
   }, required: ["provider", "action"], additionalProperties: false } },
+  { name: GET_SHARED_INSTRUCTIONS, description: `Read the owner's shared standing instructions and revision. 账户共享指令、管理规程。Scope: ${SHARED_INSTRUCTIONS_SCOPE}。`, inputSchema: { type: "object", properties: {}, additionalProperties: false } },
+  { name: SET_SHARED_INSTRUCTIONS, description: `Propose one update to the owner's shared standing instructions or management procedure. 账户共享指令、管理规程。Scope: ${SHARED_INSTRUCTIONS_SCOPE}。Read get_shared_instructions first. Submit the complete updated text (empty to clear) only at the owner's request. One owner approval applies it to subsequent eligible runs. Keep credentials out of instructions.`, inputSchema: { type: "object", properties: {
+    instructions: { type: "string", maxLength: SHARED_INSTRUCTIONS_MAX }, expectedRevision: { type: "integer", minimum: 1 },
+  }, required: ["instructions", "expectedRevision"], additionalProperties: false } },
   // voxloom_operator: platform-scope tools. Only an operator account (settings.operatorAccounts) may call them; the root process executes them.
   { name: "list_users", description: "Operator only. All platform accounts: userId, username, displayName, enabled, origin and whether channel tasks are allowed.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
   { name: "set_user_enabled", description: "Operator only. Enable or disable one platform account. Disabling revokes its model proxy token and detaches its knowledge, so it needs the operator's confirmation.", inputSchema: { type: "object", properties: {
@@ -671,6 +676,7 @@ const DOMAINS: Record<string, ControlDomain> = {
   approve_task: "tasks", revoke_task_receipt: "tasks",
   list_conversations: "conversations", open_conversation: "conversations", set_conversation_state: "conversations",
   set_conversation_mode: "conversations", connect_account: "account",
+  [GET_SHARED_INSTRUCTIONS]: "account", [SET_SHARED_INSTRUCTIONS]: "account",
   search: "discovery", invoke: "discovery", add_model_provider: "platform", update_model_provider: "platform", rotate_model_provider_key: "platform", remove_model_provider: "platform", use_discovered_local_model: "platform", connect_t_one: "platform",
   get_integrations: "platform", set_integration_key: "platform", set_web_access: "platform", set_git_hosts: "platform", set_workspace_write_without_sandbox: "platform",
   list_users: "platform", set_user_enabled: "platform", set_channel_task_permission: "platform", list_groups: "platform", create_group: "platform",
@@ -718,6 +724,7 @@ const REVERSALS: Record<string, Reversal> = {
   update_mcp_server: inverse("update_mcp_server", "allowing write operations, private addresses, or widening tool permissions"),
   remove_mcp_server: confirm(),
   connect_account: create("revoking a connection"),
+  [SET_SHARED_INSTRUCTIONS]: confirm(),
   // Schedules & Teams & Agent revisions
   create_schedule: confirm(),
   update_schedule: inverse("update_schedule"),
@@ -810,6 +817,8 @@ export function inverseOf(name: string): string | null {
   return reversal?.kind === "inverse" ? reversal.via : null;
 }
 const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "surfaces" | "fields" | "dynamicFields" | "firstClass">> = {
+  [GET_SHARED_INSTRUCTIONS]: { ...annotation("read", CHAT_ONLY), firstClass: false },
+  [SET_SHARED_INSTRUCTIONS]: { ...annotation("write", CHAT_ONLY), firstClass: false },
   server_info: annotation("read", MCP_ONLY),
   list_agents: annotation("read", BOTH), get_agent: annotation("read", BOTH), list_agent_entries: annotation("read", BOTH),
   list_models: annotation("read", BOTH), list_mcp_servers: annotation("read", BOTH), test_mcp_server: annotation("read", BOTH),
@@ -943,7 +952,7 @@ const AREA_OF: Record<string, ControlArea> = {
   list_loops: "schedules", control_loop: "schedules", get_attention_policy: "schedules", set_attention_policy: "schedules",
   list_schedules: "schedules", create_schedule: "schedules", update_schedule: "schedules", pause_schedule: "schedules", resume_schedule: "schedules", delete_schedule: "schedules", run_schedule_now: "schedules",
   list_conversations: "conversations", open_conversation: "conversations", set_conversation_state: "conversations", set_conversation_mode: "conversations",
-  connect_account: "account",
+  connect_account: "account", [GET_SHARED_INSTRUCTIONS]: "account", [SET_SHARED_INSTRUCTIONS]: "account",
   list_users: "users", set_user_enabled: "users", set_channel_task_permission: "users", set_operator_accounts: "users",
   list_groups: "groups", create_group: "groups", update_group: "groups", delete_group: "groups",
   list_channels: "channels", set_channel_enabled: "channels", set_channel_default_agent: "channels",
