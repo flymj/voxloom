@@ -363,6 +363,7 @@ export class AgentCallCoordinator {
     const revisions = this.#handOver(parent, artifactArgs, agent.kind === "a2a");
     const message = renderInput(rawMessage, data) + (agent.kind === "a2a" ? "" : this.#artifactLines(parent, revisions));
     if (agent.kind === "a2a") this.#attachments(parent, revisions, null);
+    const parts = this.#outboundParts(parent, rawMessage, data, revisions);
     let attachments: RemoteAttachment[] = [];
     const target: AgentKey = { ownerAccountId: agent.ownerAccountId, agentId: agent.agentId };
     const remote = agent.kind === "a2a";
@@ -395,14 +396,17 @@ export class AgentCallCoordinator {
       created = this.#guard(() => store.createCall(this.#callInput(parent, target, chainId, depth, path, deadlineAt, toolCallId, remote)));
     }
     const record = created.record;
-    if (!created.created) return record;
+    if (!created.created) {
+      if (record.detached !== detached || !this.#guard(() => store.matchesInitialRequest(parent.userId, record.callId, parts))) fail("agent_call_invalid_input");
+      return record;
+    }
     const deadlineAt = record.deadlineAt;
     this.#starting += 1;
     let grantedFor: string | null = null;
     try {
       attachments = remote ? this.#attachments(parent, revisions, record.callId) : [];
       this.#guard(() => store.appendMessage({ callId: record.callId, userId: parent.userId, direction: "to_child", purpose: "request", text: message + this.#outboundLines(revisions, attachments),
-        parts: this.#outboundParts(parent, rawMessage, data, revisions), now: this.#now() }));
+        parts, now: this.#now() }));
       if (remote) {
         // Persist where the call goes before anything is sent, so a restarted parent can rebuild its client (a failure here sends nothing).
         store.recordRemoteTarget(record.callId, { cardUrl: agent.a2aCardUrl!, auth: agent.a2aAuth ?? "none" }, this.#now());

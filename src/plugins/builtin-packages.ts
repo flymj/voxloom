@@ -6,7 +6,7 @@ import assets from './builtin-assets.json';
 import { stageEmbeddedPluginPackageSync } from './package-store.ts';
 import { PluginRegistry } from './registry.ts';
 import type { PersonalControlStore } from '../accounts/personal-tools/control-store.ts';
-import { verifyFixedFile, type DwsBinaryResult } from '../accounts/personal-tools/dws-binary.ts';
+import { verifyFixedFile, type DwsBinaryResult, type FixedFileResult } from '../accounts/personal-tools/dws-binary.ts';
 import { createDependencyBinding, verifyDeploymentDependencies } from './dependencies.ts';
 import type { DeploymentCliVersionProbe } from './deployment-version-probe.ts';
 import type { PluginPackageRef, StoredPluginPackage } from './model.ts';
@@ -26,7 +26,7 @@ export function cliVersionPin(pkg: StoredPluginPackage): string[] {
 }
 const CLI_NAMES: Readonly<Record<string, string>> = { a1: 'a1', github: 'gh', dws: 'dws', gerrit: 'gerrit', gitlab: 'glab' };
 
-function discoverCliBinary(pluginId: string, env: Readonly<Record<string, string | undefined>>): DwsBinaryResult | null {
+function discoverCliBinary(pluginId: string, env: Readonly<Record<string, string | undefined>>): FixedFileResult | null {
     const name = CLI_NAMES[pluginId];
     if (!name) return null;
     const dirs = [

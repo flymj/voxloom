@@ -272,6 +272,7 @@ test("2 replaying the same tool call id starts one child; a different id with th
   const first = await port.invoke("submit", args, context("tool-1"));
   const replay = await port.invoke("submit", args, context("tool-1"));
   expect(replay.call_id).toBe(first.call_id);
+  await expect(port.invoke("submit", { ...args, message: "A different task" }, context("tool-1"))).rejects.toMatchObject({ code: "agent_call_invalid_input" });
   expect(started).toHaveLength(1);
   const second = await port.invoke("submit", args, context("tool-2"));
   expect(second.call_id).not.toBe(first.call_id);
@@ -822,3 +823,104 @@ test("an ordinary task is told the effective agent_call budget from the configur
   expect(alpha).toContain("本团队限额：每个任务最多 5 次子调用，调用深度最多 2 层");
   expect(alpha).not.toContain("agent_call 限额");
 }, 60_000);
+
+test("managed cloud root scopes its local directory and binds tool events to one Forward session", async () => {
+  const f = await fixture();
+  const input = {
+    workspaceId: "workspace", connectionId: "qoder", sessionId: "forward-123", conversationId: "chat-1",
+    idempotencyKey: "turn-1", allowedAgentRefs: [{ ownerAccountId: USER, agentId: f.agents.BETA.agentId }],
+  };
+  const parent = f.service.admitManagedCloudParent(USER, input);
+  const binding = { taskId: parent.taskId, workspaceId: input.workspaceId, connectionId: input.connectionId, sessionId: input.sessionId };
+  expect(f.side.runtimeSlotPhase(USER, parent.taskId)).toBeNull();
+  expect(f.service.admitManagedCloudParent(USER, input)).toEqual(parent);
+  expect(() => f.service.admitManagedCloudParent(USER, { ...input, allowedAgentRefs: [] })).toThrow();
+  const invoke = (operation: "list" | "call", args: Record<string, unknown>, toolUseId: string) =>
+    f.service.invokeManagedCloudParent(USER, { ...binding, toolUseId, operation, args });
+  expect((await invoke("list", {}, "discover")).targets).toEqual([expect.objectContaining({ agent_id: f.agents.BETA.agentId })]);
+  await expect(f.service.invokeManagedCloudParent(randomUUID(), { ...binding, toolUseId: "discover", operation: "list", args: {} })).rejects.toThrow("agent_call_not_permitted");
+  await expect(f.service.invokeManagedCloudParent(USER, { ...binding, sessionId: "other", toolUseId: "discover", operation: "list", args: {} })).rejects.toThrow();
+  await expect(invoke("call", { target: target(f, "GAMMA"), message: REQ }, "denied")).rejects.toThrow("agent_call_not_permitted");
+  f.finals.BETA = "PRIVATE CHILD RESULT";
+  const args = { target: target(f, "BETA"), message: REQ };
+  const [first, replay] = await Promise.all([invoke("call", args, "child"), invoke("call", args, "child")]);
+  expect(first).toEqual(replay);
+  expect(first).toMatchObject({ state: "completed", reason: "egress_approval_required" });
+  expect(first.result_text).toBeUndefined();
+  expect(f.calls(parent.taskId)).toHaveLength(1);
+  expect(f.requests.get("BETA")![0]!.tool_schemas.map(schemaName).some(name => flat(name).startsWith("agentcall"))).toBe(false);
+  const review = { ...binding, toolUseId: "child" };
+  expect(f.service.reviewManagedCloudResult(USER, review)).toMatchObject({ result_text: "PRIVATE CHILD RESULT" });
+  expect(f.service.acceptManagedCloudResult(USER, review)).toMatchObject({ result_text: "PRIVATE CHILD RESULT" });
+  expect(await invoke("call", args, "child")).toMatchObject({ result_text: "PRIVATE CHILD RESULT" });
+  f.callable.excluded.add("BETA");
+  expect((await invoke("list", {}, "revoked-discovery")).targets).toEqual([]);
+  expect(() => f.service.acceptManagedCloudResult(USER, review)).toThrow("agent_call_not_permitted");
+  await f.service.finishManagedCloudParent(USER, binding, "cancelled");
+  await expect(invoke("list", {}, "after-finish")).rejects.toThrow("agent_call_unavailable");
+  expect((await f.service.task(USER, parent.taskId)).status).toBe("cancelled");
+});
+
+test("managed cloud child clarification requires review and the parent can cancel the resumed child", async () => {
+  const f = await fixture();
+  const binding = { workspaceId: "workspace", connectionId: "qoder", sessionId: "forward-456" };
+  const { taskId } = f.service.admitManagedCloudParent(USER, {
+    ...binding, conversationId: "chat-1", idempotencyKey: "turn-2",
+    allowedAgentRefs: [{ ownerAccountId: USER, agentId: f.agents.BETA.agentId }],
+  });
+  const ref = { ...binding, taskId };
+  f.scripts.BETA = [{ tool: "ask", args: { prompt: "Which synthetic project?" } }];
+  const child = await f.service.invokeManagedCloudParent(USER, {
+    ...ref, toolUseId: "call", operation: "call", args: { target: target(f, "BETA"), message: REQ },
+  });
+  expect(child).toMatchObject({ state: "input_required", reason: "egress_approval_required" });
+  expect(child.question).toBeUndefined();
+  expect(f.service.acceptManagedCloudResult(USER, { ...ref, toolUseId: "call" })).toMatchObject({ question: "Which synthetic project?" });
+  f.hold.BETA = "block";
+  const args = { call_id: child.call_id, message: "Use project 42", wait_seconds: 0 };
+  await f.service.invokeManagedCloudParent(USER, { ...ref, toolUseId: "answer", operation: "send_input", args });
+  await f.service.cancelTask(USER, taskId);
+  f.released.add("BETA");
+  const [record] = await f.untilCall(taskId, state => state === "cancelled");
+  expect(record!.parentRequestId).toBe(taskId);
+  expect((await f.service.task(USER, taskId)).status).toBe("cancelled");
+  expect(() => f.service.reviewManagedCloudResult(USER, { ...ref, toolUseId: "call" })).toThrow("agent_call_unavailable");
+});
+
+test("managed Forward authority is durably interrupted on service restart", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "managed-cloud-restart-")));
+  cleanups.push(() => removeBuiltinFixture(root));
+  const options = {
+    platformRoot: root, isUserEnabled: () => true, resolveAgent: () => null,
+    execution: { paths: resolvePaths(root) }, agentCalls: { callableAgents: () => [] },
+  };
+  const input = {
+    workspaceId: "workspace", connectionId: "qoder", sessionId: "forward-789", conversationId: "chat-1",
+    idempotencyKey: "turn-3", allowedAgentRefs: [],
+  };
+  const first = new PersonalToolsService(options);
+  const parent = first.admitManagedCloudParent(USER, input);
+  expect(() => first.admitManagedCloudParent(USER, { ...input, idempotencyKey: "next-turn" })).toThrow();
+  first.close();
+
+  const legacy = new Database(join(root, "control", "managed-cloud.sqlite"));
+  legacy.exec(`
+    CREATE TABLE managed_cloud_parents AS
+    SELECT task_id,user_id,workspace_id,connection_id,session_id,admission_digest,selection_json,expires_at,state FROM managed_cloud_turns;
+    DROP TABLE managed_cloud_turns;
+  `);
+  legacy.close();
+
+  const reopened = new PersonalToolsService(options);
+  cleanups.push(() => reopened.close());
+  expect(reopened.admitManagedCloudParent(USER, input)).toEqual(parent);
+  expect((await reopened.task(USER, parent.taskId)).status).toBe("failed");
+  await expect(reopened.invokeManagedCloudParent(USER, { ...input, taskId: parent.taskId, toolUseId: "after-restart", operation: "list", args: {} }))
+    .rejects.toThrow("agent_call_unavailable");
+  expect(() => reopened.admitManagedCloudParent(USER, { ...input, conversationId: "other-chat", idempotencyKey: "next-turn" })).toThrow();
+  const next = reopened.admitManagedCloudParent(USER, { ...input, idempotencyKey: "next-turn" });
+  expect(next.taskId).not.toBe(parent.taskId);
+  expect(reopened.admitManagedCloudParent(USER, input)).toEqual(parent);
+  await expect(reopened.invokeManagedCloudParent(USER, { ...input, taskId: next.taskId, toolUseId: "next-discovery", operation: "list", args: {} }))
+    .resolves.toEqual({ targets: [] });
+});
