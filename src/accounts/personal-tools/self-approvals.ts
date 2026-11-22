@@ -35,7 +35,7 @@ const retentionOf = (origin: "model" | "app"): number => (origin === "app" ? CHA
 const APP_PER_USER_MAX = 100;
 const TEXT_MAX = 64_000;
 
-export type SelfApprovalKind = "agent_config" | "agent_skills" | "control_tool";
+export type SelfApprovalKind = "agent_config" | "agent_skills" | "control_tool" | "agent_create" | "agent_delete";
 export type SelfApprovalState = "pending" | "approved" | "applied" | "rejected" | "expired" | "stale" | "failed";
 export interface SelfApprovalItemView {
   key: string;
@@ -141,6 +141,7 @@ export interface ChangeView {
 /** What the apply step needs; never exposed through a view. */
 export interface SelfApprovalApply {
   approvalId: string; ownerAccountId: string; agentId: string; expectedRevision: number;
+  kind: SelfApprovalKind;
   patch: Record<string, unknown>; confirmKeys: string[];
   control?: FrozenControlCall;
 }
@@ -236,6 +237,8 @@ export function changeDigest(frozen: Record<string, unknown>): string { return c
 /** Host wording of what the owner is asked to allow; skill names come from the classifier keys, never from model text. */
 function summarize(change: FrozenSelfChange, items: readonly SelfApprovalItemView[]): string {
   if (change.kind === "control_tool" && change.control !== undefined) return change.control.summary.replace(CONTROL, " ").slice(0, 300);
+  if (change.kind === "agent_create") return `创建 Agent：${typeof change.patch.displayName === "string" ? change.patch.displayName : typeof change.patch.name === "string" ? change.patch.name : ""}`.slice(0, 300);
+  if (change.kind === "agent_delete") return `销毁 Agent：${typeof change.patch.ref === "string" ? change.patch.ref : ""}（${typeof change.patch.reason === "string" ? change.patch.reason.slice(0, 120) : ""}）`.slice(0, 300);
   if (change.kind === "agent_skills") {
     const names = items.filter(item => item.field === "skills" && (item.action === "add" || item.action === "change"))
       .map(item => item.label.replace(/^[^：]*：/u, "")).slice(0, 5);
@@ -498,7 +501,7 @@ export class SelfApprovals {
     if (decision === "reject") this.#end(record, "rejected"); else record.state = "approved";
     try { this.#saveStrict(record); } catch { Object.assign(record, before); throw new SelfApprovalError("conflict"); }
     if (decision === "reject") return null;
-    return { approvalId, ownerAccountId: record.ownerAccountId, agentId: record.agentId, expectedRevision: record.agentRevision,
+    return { approvalId, ownerAccountId: record.ownerAccountId, agentId: record.agentId, expectedRevision: record.agentRevision, kind: record.kind,
       patch: structuredClone(record.patch), confirmKeys: [...record.confirmKeys], ...(record.control === undefined ? {} : { control: structuredClone(record.control) }) };
   }
 

@@ -16,7 +16,7 @@ export const MEMORY_OPERATIONS = ["memory_search", "memory_get", "memory_note"] 
 export type MemoryOperation = (typeof MEMORY_OPERATIONS)[number];
 /** A remote or delegated caller (another Agent, an A2A peer, a digital-twin group run) may read memory but must not plant it on purpose. */
 export const MEMORY_NOTE_REFUSED_PROVIDERS: readonly string[] = ["agent", "a2a", "digital_twin"];
-export type SelfOperation = "describe" | "send_owner_message" | typeof TWIN_CONTEXT_OPERATION | MemoryOperation | "update_config" | ScheduleOperation | McpOperation | DingTalkMessageOperation;
+export type SelfOperation = "describe" | "send_owner_message" | typeof TWIN_CONTEXT_OPERATION | MemoryOperation | "update_config" | "propose_create_agent" | "propose_delete_agent" | ScheduleOperation | McpOperation | DingTalkMessageOperation;
 export interface SelfExecutionPort {
   invoke(operation: SelfOperation, args: Record<string, unknown>, context: {
     signal: AbortSignal; deadlineAt: number | null;
@@ -33,6 +33,8 @@ export const SELF_ERROR_CODES = [
   "self_skill_source_denied", "self_skill_source_unreachable", "self_skill_ref_not_found", "self_skill_invalid", "self_skill_exists", "self_skill_path_not_found", "self_skill_too_large",
   // voxloom_admin eligibility refusals (admin-protocol.ts `adminRefusal`), surfaced in describe / the 关于你自己 section.
   "admin_scheduled_run", "admin_delegated_run", "admin_not_account_owner", "admin_shared_group_run", "admin_rehearsal", "admin_unavailable", "admin_not_operator",
+  // Lifecycle is proposal-only on the chat door: create/delete must go through owner approval.
+  "admin_lifecycle_proposal_required",
 ] as const;
 /** The link transports fixed codes only; these preserve the closed destination reason set without arbitrary error data. */
 export const SELF_DESTINATION_LINK_CODES = ["self_destination_unsupported_no_conversation_source", "self_destination_unsupported_scheduled_run", "self_destination_unsupported_legacy_source"] as const;
@@ -46,6 +48,29 @@ export class SelfExecutionError extends Error {
 export const ownerMessageArgsSchema = z.object({ text: z.string().min(1).max(16000).refine(s => s.trim().length > 0 && !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(s)), idempotency_key: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/) }).strict();
 export const ownerMessageResultSchema = z.object({ status: z.enum(["accepted", "unknown", "failed"]), reason: z.string().max(128).optional() }).strict();
 export const selfDescribeArgsSchema = z.object({}).strict();
+
+/** Lifecycle proposals: any local Agent may propose; only the owner's approval creates or deletes. */
+export const proposeCreateAgentArgsSchema = z.object({
+  name: z.string().trim().min(1).max(80),
+  instructions: z.string().max(64_000).optional(),
+  serviceProfile: z.record(z.string(), z.unknown()).optional(),
+  modelId: z.string().trim().min(1).max(200).optional(),
+  limits: z.object({
+    maxConcurrentTasks: z.number().int().min(1).max(8),
+    maxChildAgentsPerTask: z.number().int().min(0).max(8),
+    maxTaskRuntimeSeconds: z.number().int().min(60).max(7200),
+    maxChildRuntimeSeconds: z.number().int().min(60).max(7200),
+    maxToolCallsPerTask: z.number().int().min(10).max(2000),
+  }).partial().optional(),
+  workspaceRoot: z.string().min(1).max(400).optional(),
+}).strict();
+export const proposeDeleteAgentArgsSchema = z.object({
+  ref: z.string().min(3).max(200),
+  reason: z.string().trim().min(1).max(2000),
+}).strict();
+export const lifecycleProposalResultSchema = z.object({
+  state: z.literal("pending"), expiresAt: z.number(),
+}).strict();
 /** Only these Agent fields may be changed by the Agent itself; every other key is rejected. */
 export const SELF_CONFIG_KEYS = ["displayName", "serviceProfile", "instructions", "modelId", "backupModelId", "thinkingEffort", "knowloomKbs", "mcpServers"] as const;
 export const selfConfigPatchSchema = agentCreateObjectSchema
@@ -137,6 +162,8 @@ export const selfInvocationSchema = z.discriminatedUnion("operation", [
   z.object({ operation: z.literal("mcp_tools"), args: mcpToolsArgsSchema }).strict(),
   z.object({ operation: z.literal("describe"), args: selfDescribeArgsSchema }).strict(),
   z.object({ operation: z.literal("update_config"), args: selfUpdateConfigArgsSchema }).strict(),
+  z.object({ operation: z.literal("propose_create_agent"), args: proposeCreateAgentArgsSchema }).strict(),
+  z.object({ operation: z.literal("propose_delete_agent"), args: proposeDeleteAgentArgsSchema }).strict(),
 ]);
 
 export const SELF_RESULT_MAX_BYTES = 16_384;
