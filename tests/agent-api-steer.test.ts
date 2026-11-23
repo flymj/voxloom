@@ -11,6 +11,7 @@ test("owner can steer the same live run, and repeating a receipt cannot add the 
   const input = { inputId: "desktop-message-1", message: "Read the workspace file fabric.txt and report its contents." };
   const evidence = "FABRIC-CONTENT-FROM-WORKSPACE";
   const readCall = "steered-fabric-read";
+  const initialItem = { id: "summary", title: "Summarize the public notes", status: "in_progress" };
   const objective = "Inspect fabric.txt for its exact contents";
   const entered = Promise.withResolvers<void>();
   const boundary = Promise.withResolvers<void>();
@@ -29,7 +30,13 @@ test("owner can steer the same live run, and repeating a receipt cannot add the 
   }
   async function* work(request: llmGateway.ModelRequest): AsyncGenerator<llmGateway.ModelStreamEvent> {
     const messages = JSON.stringify(request.messages);
-    if (++workTurns === 1) {
+    const turn = ++workTurns;
+    if (turn === 1) {
+      yield { kind: "model.tool.request.completed", payload: { index: 0, call_id: "initial-plan", name: "control.submit_plan", arguments: JSON.stringify({ items: [initialItem] }) } };
+      yield { kind: "model.stop", payload: { reason: "tool_calls" } };
+      return;
+    }
+    if (turn === 2) {
       entered.resolve();
       await boundary.promise;
     } else if (messages.includes(input.message) && !messages.includes(readCall)) {
@@ -60,13 +67,18 @@ test("owner can steer the same live run, and repeating a receipt cannot add the 
   expect(result.status).toBe("completed");
   expect(planningRequests).toHaveLength(1);
   expect(planningRequests[0]?.tool_schemas).toEqual([]);
-  expect(JSON.parse(String(planningRequests[0]?.messages.at(-1)?.content)).new_steering).toEqual([input.message]);
+  expect(JSON.parse(String(planningRequests[0]?.messages.at(-1)?.content))).toMatchObject({
+    current_plan: [initialItem], new_steering: [input.message],
+  });
   expect(actionRequests).toBe(1);
   const activity = await f.api(f.token, "GET", `${runPath}/activity`);
   const reads = (activity.body.items as Array<{ name?: string }>).filter(item => item.name === "read_file");
   expect(reads).toContainEqual(expect.objectContaining({ kind: "tool", phase: "completed" }));
-  const planIndex = runtimeEvents.findIndex(event => event.type === "plan.updated" && (event.data as { source_tool?: string }).source_tool === "steer");
-  expect(runtimeEvents[planIndex]).toMatchObject({ data: { items: expect.arrayContaining([expect.objectContaining({ title: objective })]) } });
+  const planEvents = runtimeEvents.filter(event => event.type === "plan.updated");
+  expect(planEvents[0]).toMatchObject({ data: { source_tool: "control.submit_plan", items: [initialItem] } });
+  const revisedPlan = planEvents.find(event => (event.data as { source_tool?: string }).source_tool === "steer");
+  expect(revisedPlan).toMatchObject({ data: { items: [expect.objectContaining({ title: objective }), expect.objectContaining({ id: initialItem.id })] } });
+  const planIndex = runtimeEvents.indexOf(revisedPlan!);
   const actionIndex = runtimeEvents.findIndex(event => event.type === "tool.requested" && (event.data as { tool_id?: string }).tool_id === "read_file");
   expect(actionIndex).toBeGreaterThan(planIndex);
   const toolMessages = gatewayTexts.flatMap(text => (JSON.parse(text) as Array<{ role: string }>).filter(message => message.role === "tool"));
