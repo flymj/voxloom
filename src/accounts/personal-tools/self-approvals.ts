@@ -21,6 +21,7 @@ import type { ChangeStore } from "./change-store.ts";
 import { newMcpConfirmationCode, normalizeMcpConfirmationCode } from "./mcp-approvals.ts";
 import { PARK_TTL_MS } from "./park-store.ts";
 import { SET_SHARED_INSTRUCTIONS, SHARED_INSTRUCTIONS_FIELD } from "./shared-instructions.ts";
+import { StandingApprovals, standingLabel, standingToolKey } from "./standing-approvals.ts";
 
 /** A pending Change waits as long as a parked question does (one number, owned by the park store). */
 export const SELF_APPROVAL_TTL_MS = PARK_TTL_MS;
@@ -62,6 +63,10 @@ export interface SelfApprovalView {
   expiresAt: number;
   /** Fixed host text once decided or ended; null while pending. */
   outcome: string | null;
+  /** Whether the owner may choose "approve & always allow this kind" (design D5). Host-decided. */
+  standingEligible: boolean;
+  /** The scope a standing approval would cover, when eligible; null otherwise. */
+  standingScope: { ownerAccountId: string; agentId: string; tool: string; toolClass: string; label: string } | null;
 }
 /** A control-plane tool call the owner is asked to confirm; re-run with `ownerConfirmed` on approval. Host-rendered text only. */
 export interface FrozenControlCall {
@@ -88,7 +93,7 @@ export interface FrozenSelfChange {
 export interface SelfApprovalConfirmation { approvalId: string; kind: SelfApprovalKind; summary: string; code: string; revision: number; expiresAt: number;
   /** True when approving needs values only the app or Console can collect: no door that quotes a reply code may decide it. */
   needsFields: boolean }
-interface Record_ extends SelfApprovalView {
+interface Record_ extends Omit<SelfApprovalView, "standingEligible" | "standingScope"> {
   code: string;
   summary: string;
   userId: string;
@@ -138,6 +143,10 @@ export interface ChangeView {
   undoneAt: number | null;
   outcome: string | null;
   failure?: { code: string };
+  /** Whether the owner may choose "approve & always allow this kind" for this change (design D5). Host-decided, never model text. */
+  standingEligible: boolean;
+  /** The scope a standing approval would cover, when eligible; null otherwise. */
+  standingScope: { ownerAccountId: string; agentId: string; tool: string; toolClass: string; label: string } | null;
 }
 /** What the apply step needs; never exposed through a view. */
 export interface SelfApprovalApply {
@@ -146,8 +155,8 @@ export interface SelfApprovalApply {
   patch: Record<string, unknown>; confirmKeys: string[];
   control?: FrozenControlCall;
 }
-/** `fields_required`: a Change with fields is decided only where the owner can supply them. `invalid_fields`: the supplied values do not fit what it asks for. */
-export type SelfApprovalErrorCode = "not_found" | "conflict" | "fields_required" | "invalid_fields";
+/** `fields_required`: a Change with fields is decided only where the owner can supply them. `invalid_fields`: the supplied values do not fit what it asks for. `standing_not_eligible`: `approve_always` on a change whose class may never be standing-approvable. */
+export type SelfApprovalErrorCode = "not_found" | "conflict" | "fields_required" | "invalid_fields" | "standing_not_eligible";
 export class SelfApprovalError extends Error {
   constructor(readonly code: SelfApprovalErrorCode) { super(code); this.name = "SelfApprovalError"; }
 }
@@ -262,8 +271,9 @@ export class SelfApprovals {
   readonly #records = new Map<string, Record_>();
   readonly #now: () => number;
   readonly #store: ChangeStore | null;
-  constructor(now: () => number = Date.now, store: ChangeStore | null = null) {
-    this.#now = now; this.#store = store;
+  readonly #standing: StandingApprovals | null;
+  constructor(now: () => number = Date.now, store: ChangeStore | null = null, standing: StandingApprovals | null = null) {
+    this.#now = now; this.#store = store; this.#standing = standing;
     if (store !== null) this.#load(store);
   }
 
@@ -493,15 +503,17 @@ export class SelfApprovals {
    * The owner's decision. Throws `conflict` unless the record is pending, unexpired and `expectedRevision` is its current CAS
    * revision. Approve returns what to write (the record is then `approved` until {@link finish}); reject ends it.
    */
-  decide(userId: string, requestId: string, approvalId: string, expectedRevision: number, decision: "approve" | "reject", supplied?: Record<string, string>): SelfApprovalApply | null {
+  decide(userId: string, requestId: string, approvalId: string, expectedRevision: number, decision: "approve" | "reject" | "approve_always", supplied?: Record<string, string>): SelfApprovalApply | null {
     const record = this.#records.get(approvalId);
     if (record === undefined || record.userId !== userId || record.requestId !== requestId) throw new SelfApprovalError("not_found");
     this.#expire(record, this.#now());
     if (record.state !== "pending" || record.revision !== expectedRevision) throw new SelfApprovalError("conflict");
+    // "approve_always" is only offered for low-risk, Agent-scoped classes; anything else keeps its one-off card.
+    if (decision === "approve_always" && !this.#standingEligible(record)) throw new SelfApprovalError("standing_not_eligible");
     // The values are checked here and dropped: the record keeps only what the owner was asked for. A Change with fields cannot be approved
     // by any door that does not carry them (run approvals, chat reply codes, the Workbench card, the Console task page).
     if (supplied !== undefined && (decision === "reject" || record.fields.length === 0)) throw new SelfApprovalError("invalid_fields");
-    if (decision === "approve" && record.fields.length > 0) {
+    if (decision !== "reject" && record.fields.length > 0) {
       if (supplied === undefined) throw new SelfApprovalError("fields_required");
       if (ownerFieldsProblem(record.fields, supplied) !== null) throw new SelfApprovalError("invalid_fields");
     }
@@ -511,8 +523,17 @@ export class SelfApprovals {
     if (decision === "reject") this.#end(record, "rejected"); else record.state = "approved";
     try { this.#saveStrict(record); } catch { Object.assign(record, before); throw new SelfApprovalError("conflict"); }
     if (decision === "reject") return null;
+    // The standing grant is created from the frozen record (host scope), never from model text, and references this decision for audit.
+    if (decision === "approve_always" && this.#standing !== null) {
+      this.#standing.create({ userId, ownerAccountId: record.ownerAccountId, agentId: record.agentId, tool: standingToolKey(record.tool), sourceApprovalId: approvalId });
+    }
     return { approvalId, ownerAccountId: record.ownerAccountId, agentId: record.agentId, expectedRevision: record.agentRevision, kind: record.kind,
       patch: structuredClone(record.patch), confirmKeys: [...record.confirmKeys], ...(record.control === undefined ? {} : { control: structuredClone(record.control) }) };
+  }
+
+  /** Whether this record's class may be standing-approvable: an eligible tool AND a concrete Agent (platform-wide tools never are). */
+  #standingEligible(record: Record_): boolean {
+    return record.agentId !== "" && StandingApprovals.eligible(standingToolKey(record.tool));
   }
 
   /** `runEnded`: the run that proposed this Change was gone when it was decided, so the outcome says it was not told. */
@@ -573,6 +594,10 @@ export class SelfApprovals {
       fields: record.fields.map(field => ({ ...field })), tier: record.tier, state: record.state, digest: record.digest, createdAt: record.createdAt, expiresAt: record.expiresAt,
       undoable: record.undo !== undefined && record.state === "applied" && !record.undoStale && record.undoneAt === null,
       undoneAt: record.undoneAt, outcome: record.outcome, ...(record.failureCode === undefined ? {} : { failure: { code: record.failureCode } }),
+      standingEligible: this.#standingEligible(record),
+      standingScope: this.#standingEligible(record)
+        ? { ownerAccountId: record.ownerAccountId, agentId: record.agentId, tool: standingToolKey(record.tool), toolClass: standingToolKey(record.tool), label: standingLabel(standingToolKey(record.tool)) }
+        : null,
     };
   }
   #drop(approvalId: string): void {
@@ -583,6 +608,10 @@ export class SelfApprovals {
     return { approvalId: record.approvalId, requestId: record.requestId, kind: record.kind, state: record.state, revision: record.revision,
       agentRevision: record.agentRevision, items: record.items.map((item, index) => ({ ...item,
         ...(record.control?.tool === SET_SHARED_INSTRUCTIONS && item.key === SHARED_INSTRUCTIONS_FIELD && record.texts[index] !== undefined ? { after: record.texts[index]! } : {}),
-      })), createdAt: record.createdAt, expiresAt: record.expiresAt, outcome: record.outcome };
+      })), createdAt: record.createdAt, expiresAt: record.expiresAt, outcome: record.outcome,
+      standingEligible: this.#standingEligible(record),
+      standingScope: this.#standingEligible(record)
+        ? { ownerAccountId: record.ownerAccountId, agentId: record.agentId, tool: standingToolKey(record.tool), toolClass: standingToolKey(record.tool), label: standingLabel(standingToolKey(record.tool)) }
+        : null };
   }
 }

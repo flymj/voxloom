@@ -20,7 +20,7 @@ export const DWS_DRIVER_CODES = Object.freeze([
 ] as const);
 export type DwsDriverCode = typeof DWS_DRIVER_CODES[number];
 
-const DWS_ACTIONS = new Set(["dws.doc.search", "dws.doc.fetch", "dws.todo.self.create"]);
+const DWS_ACTIONS = new Set(["dws.doc.search", "dws.doc.fetch", "dws.todo.self.create", "dws.chat.messages"]);
 const READ_LIFETIME_MS = 45_000;
 const WRITE_LIFETIME_MS = 60_000;
 const OUTPUT_LIMIT_BYTES = 1_048_576;

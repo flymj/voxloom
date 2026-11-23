@@ -156,9 +156,10 @@ describe("per-call operation admission", () => {
     expect(store.authoritativeOperation(A, request.requestId, first.operationId)).toMatchObject({ callId: "search", normalizedArguments: { limit: 10, query: "work" } });
   });
 
-  test("all five reads use admission class and cannot mint caller approvals", () => {
+  test("all six reads use admission class and cannot mint caller approvals", () => {
     const { store, request } = fixture();
-    const args = [{ id: "WI-1" }, { runId: "r1", repository: "group/project" }, { repository: "group/project" }, { query: "q" }, { node: "node1" }];
+    const args = [{ id: "WI-1" }, { runId: "r1", repository: "group/project" }, { repository: "group/project" }, { query: "q" }, { node: "node1" },
+      { group: "cidAbC42==", start: "2026-10-04T09:00:00+08:00", end: "2026-10-04T10:00:00+08:00", limit: 50 }];
     listPersonalActions().filter((a) => a.effect === "read").forEach((action, index) => {
       const operation = store.registerOperation(A, request.requestId, assignment, { callId: `read-${index}`, actionId: action.actionId, arguments: args[index]! }, NOW);
       expect(operation.approvalClass).toBe("admission");

@@ -16,7 +16,7 @@ export interface UserPluginInstallation {
 }
 export type PersonalActionId =
   | "a1.workitem.get" | "a1.ci.run.get" | "acode.project.get"
-  | "dws.doc.search" | "dws.doc.fetch" | "dws.todo.self.create";
+  | "dws.doc.search" | "dws.doc.fetch" | "dws.todo.self.create" | "dws.chat.messages";
 
 export interface PersonalExternalIdentity {
   subjectId: string;

@@ -70,6 +70,7 @@ describe("the confirm tier gate", () => {
     delete_schedule: { scheduleId: "11111111-1111-4111-8111-111111111111", expectedRevision: 1 },
     run_schedule_now: { scheduleId: "11111111-1111-4111-8111-111111111111" },
     set_conversation_state: { installationId: "i", expectedRevision: 1, action: "unbind" },
+    propose_channel_bind: { connectionId: "c", conversationId: "g", agentRef: "alice/x" },
     control_loop: { loopId: "l", expectedRevision: 1, action: "stop" }, connect_account: { provider: "github", action: "revoke" },
     forget_memory: { candidateId: "m", expectedRevision: 1 }, dismiss_skill_candidate: { candidateId: "c" }, revert_skill_revision: { candidateId: "c" }, dream_now: { agentId: "a" },
     update_group: { groupId: "g", name: "n" }, reject_agent_export: { exportId: "e" },
@@ -87,6 +88,7 @@ describe("the confirm tier gate", () => {
       listLoops: () => [],
       getMcpServer: () => ({ serverId: "m", label: "M", transport: "streamable-http", url: "https://mcp.example.com", auth: { kind: "none" }, readOnly: true, allowPrivate: false, timeoutMs: 30_000, createdAt: "2026-01-01T00:00:00Z" }),
       schedules: () => ({ get: () => ({ scheduleId: "11111111-1111-4111-8111-111111111111", ownerAccountId: "alice", agentId: "x", message: "每日汇总", schedule: { kind: "daily", time: "09:00", timezone: "Asia/Shanghai" }, timezone: "Asia/Shanghai", destination: { kind: "task_page" }, enabled: true, revision: 1 }) }),
+      channelBindProposal: () => ({ conversationLabel: "巡检群", robotLabel: "机器人", agentName: "Xavier" }),
     }, ...extra,
   }) as unknown as ControlContext;
 

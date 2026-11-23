@@ -18,6 +18,7 @@ import {
 } from "./mcp-chat-tools.ts";
 import { checkCreateScheduleArgs, createScheduleProposal } from "./schedule-tools.ts";
 import { describeSchedule } from "../accounts/personal-tools/schedule-store.ts";
+import { StandingApprovals } from "../accounts/personal-tools/standing-approvals.ts";
 import { parseAgentRef, toolError, type ControlPrincipal, type ToolOutcome } from "./catalog.ts";
 import type { ControlContext, ControlProposal } from "./execute.ts";
 
@@ -32,6 +33,7 @@ export const GATED_TOOLS: ReadonlySet<string> = new Set([
   "create_schedule", "delete_schedule", "run_schedule_now",
   "import_a2a_agent", "revoke_a2a_invite",
   "set_conversation_state", "control_loop", "connect_account",
+  "propose_channel_bind",
   "forget_memory", "dismiss_skill_candidate", "revert_skill_revision", "dream_now",
   "update_group", "reject_agent_export",
 ]);
@@ -176,6 +178,27 @@ function proposalFor(name: string, args: Record<string, unknown>, context: Contr
       if (args.action !== "unbind") return null;
       return make("解除一个会话与 Agent 的绑定", [{ key: "conversation", label: `会话 ${clip(text(args.installationId) ?? "", 40)}`, before: "已绑定", after: "解除绑定" }]);
     }
+    case "propose_channel_bind": {
+      const connectionId = text(args.connectionId);
+      const conversationId = text(args.conversationId);
+      const ref = parseAgentRef(args.agentRef);
+      // Malformed identifiers are for the executor to report; nothing is proposed or bound for them.
+      if (connectionId === null || conversationId === null || ref === null) return null;
+      // Only the owner's own Agent may be bound; a foreign ref is refused, never proposed.
+      if (ref.ownerAccountId !== context.principal.userId) return toolError("forbidden", "Only the owner's own Agent can be bound to a conversation.");
+      let host: { conversationLabel: string; robotLabel: string; agentName: string };
+      try {
+        host = context.service.channelBindProposal(context.principal.userId, { connectionId, conversationId, agentId: ref.agentId });
+      } catch {
+        // Fail closed: an unknown conversation / connection / Agent (or an unreadable tenant) is a refusal, never a silent bind.
+        return toolError("not_found", "The conversation, robot connection or Agent was not found for this account; nothing was bound.");
+      }
+      return make(`把会话 ${clip(host.conversationLabel)} 绑定到 Agent ${clip(host.agentName)}`, [
+        { key: "conversation", label: `会话 ${clip(host.conversationLabel)}`, before: "未绑定", after: `Agent ${clip(host.agentName)}` },
+        { key: "robot", label: "机器人", before: clip(host.robotLabel), after: clip(host.robotLabel) },
+        { key: "agent", label: "目标 Agent", before: "—", after: clip(host.agentName) },
+      ], ref.agentId);
+    }
     case "control_loop": {
       if (args.action !== "stop") return null;
       const id = text(args.loopId) ?? "";
@@ -253,6 +276,22 @@ function proposalFor(name: string, args: Record<string, unknown>, context: Contr
 }
 
 /**
+ * Whether the owner's standing approval (design D5) lets this gated call apply without a fresh card. Fail closed: only an eligible
+ * tool with a concrete Agent and no owner-supplied fields, matched by the host service for the principal's own account. A context
+ * without the accessor (or one that throws) keeps today's behaviour — the card.
+ */
+function standingAllows(name: string, proposal: ControlProposal, context: ControlContext): boolean {
+  try {
+    if (!StandingApprovals.eligible(name)) return false;
+    if (typeof proposal.agentId !== "string" || proposal.agentId === "") return false;
+    if ((proposal.fields ?? []).length > 0) return false;
+    const match = context.service.standingMatch;
+    if (typeof match !== "function") return false;
+    return match.call(context.service, context.principal.userId, context.principal.userId, proposal.agentId, name) !== null;
+  } catch { return false; }
+}
+
+/**
  * `confirmation_required` with a host-written proposal for a gated call from a chat or app door that the owner has not approved, an
  * error outcome when the call cannot apply anyway, or null when the call may go on. Never throws.
  */
@@ -263,6 +302,7 @@ export function gateConfirmTier(name: string, args: Record<string, unknown>, con
     if (found === null) return null;
     if (!("tool" in found)) return found;
     if (found.items.length === 0 || !isRecord(found.args)) return null;
+    if (standingAllows(name, found, context)) return null;
     return toolError("confirmation_required", "This change cannot be undone, so it needs the owner's approval. It is applied after they approve; do not repeat the call.", { proposal: found });
   } catch {
     // Fail closed: a proposal that cannot be built is still a proposal, never a silent apply.

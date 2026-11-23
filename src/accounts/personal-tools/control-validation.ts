@@ -50,7 +50,7 @@ export function guarded<T>(fn: () => T): T {
 export const PROVIDERS: PersonalProvider[] = ["a1", "dws", "github"];
 const CLASSES: Record<PersonalActionId, PersonalApprovalClass> = {
   "a1.workitem.get": "admission", "a1.ci.run.get": "admission", "acode.project.get": "admission",
-  "dws.doc.search": "admission", "dws.doc.fetch": "admission", "dws.todo.self.create": "caller_exact",
+  "dws.doc.search": "admission", "dws.doc.fetch": "admission", "dws.todo.self.create": "caller_exact", "dws.chat.messages": "admission",
 };
 /** Catalog actions the catalog itself marks as high-risk (sharing them needs `confirmedLevel = high`). None today; tests add to it. */
 export const HIGH_LEVEL_ACTIONS: Set<PersonalActionId> = new Set<PersonalActionId>();

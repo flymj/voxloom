@@ -51,6 +51,8 @@ const TEXT = /^(?!\s*$)[^\u0000-\u001f\u007f-\u009f]+$/;
 // Only the known node permalink form is supported; other provider URL forms need separate conformance.
 const NODE = /^(?:[A-Za-z0-9_][A-Za-z0-9_-]*|https:\/\/alidocs\.dingtalk\.com(?::443)?\/i\/nodes\/[A-Za-z0-9_][A-Za-z0-9_-]*)$/;
 const DEADLINE = /^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3]):([0-5]\d):([0-5]\d)(?:\.\d{1,3})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
+// DingTalk openConversationId: an opaque base64-like identifier, never a group name, path or URL.
+const CONVERSATION = /^[A-Za-z0-9_+\/=-]{1,256}$/;
 
 function stringSchema(maxLength: number, pattern: RegExp, description: string): PersonalActionArgumentSchema {
   return { type: "string", minLength: 1, maxLength, pattern: pattern.source, description };
@@ -89,6 +91,15 @@ const DESCRIPTORS: PersonalActionDescriptor[] = [
     inputSchema: inputSchema({
       node: stringSchema(2048, NODE, "Opaque node ID or https://alidocs.dingtalk.com[:443]/i/nodes/<id>; no query, fragment or other URL form."),
     }, ["node"]),
+  },
+  {
+    actionId: "dws.chat.messages", title: "Read DingTalk group messages", provider: "dws", effect: "read", requiredCapability: "dws",
+    inputSchema: inputSchema({
+      group: stringSchema(256, CONVERSATION, "Explicit openConversationId of the group (opaque base64-like ID); never a group name, path or URL."),
+      start: { ...stringSchema(35, DEADLINE, "Range start: ISO 8601 calendar timestamp with seconds, explicit Z or ±HH:MM zone, optional 1..3 fractional digits."), format: "date-time" },
+      end: { ...stringSchema(35, DEADLINE, "Range end (exclusive), strictly after start; same ISO 8601 form."), format: "date-time" },
+      limit: { type: "integer", minimum: 1, maximum: 300, default: 300 },
+    }, ["group", "start", "end"]),
   },
   {
     actionId: "dws.todo.self.create", title: "Create a task for yourself", provider: "dws", effect: "write", requiredCapability: "dws",
@@ -209,6 +220,18 @@ export function preparePersonalAction(actionId: unknown, args: unknown): Prepare
     case "dws.doc.fetch": {
       const node = normalizedArguments.node as string;
       return prepare(["doc", "+fetch", `--node=${node}`, "-f", "json"], `Document ${node}`, "Read document content.");
+    }
+    case "dws.chat.messages": {
+      const group = normalizedArguments.group as string;
+      const start = normalizedArguments.start as string;
+      const end = normalizedArguments.end as string;
+      const limit = normalizedArguments.limit as number;
+      if (Date.parse(end) <= Date.parse(start)) invalidArguments();
+      // Mirrors the proven twin history ledger read (digital-twin/history-parser.ts historyArgv):
+      // asc order, at most 3 pages, bounded items, JSON output. Read-only; never --yes.
+      return prepare(["chat", "+chat-messages", "--group", group, "--start", start, "--end", end,
+        "--order", "asc", "--page-all", "--page-limit", "3", "--max-items", String(limit), "--format", "json"],
+      `Group ${group}`, `Read group messages in [${start}, ${end}) (up to ${limit}).`);
     }
     case "dws.todo.self.create": {
       const title = normalizedArguments.title as string;

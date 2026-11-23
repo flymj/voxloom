@@ -192,3 +192,54 @@ export function libraryEntriesAt(dataRoot: string | null): LibraryEntryInfo[] {
     return SkillLibrary.open(dataRoot).list().map(({ name, digest, description, level }) => ({ name, digest, description, level }));
   } catch { return []; }
 }
+
+/** One run's group-shared layer as advisory skill.search candidates (D4). Names are the pinned identities. */
+export interface AdvisoryGroupScope { names: readonly string[]; candidates: readonly import("./skill-search.ts").SkillSearchCandidate[] }
+
+/**
+ * The group_grant refs of a resolved run scope as search candidates: name/description/digest/level only,
+ * never a host path. Account-library and agent-selected refs are excluded — the library layer is fed
+ * separately and agent picks are already runtime skills. Null when the run has no group layer.
+ */
+export function advisoryGroupSearchCandidates(
+  scope: ExtraSkillScope | null | undefined,
+  entriesOf: (owner: SkillOwner) => readonly LibraryEntryInfo[],
+): AdvisoryGroupScope | null {
+  const refs = (scope?.refs ?? []).filter((ref) => ref.origin === "group_grant");
+  if (refs.length === 0) return null;
+  const candidates = refs.map((ref) => {
+    const entry = entriesOf(ref.owner).find((item) => item.name === ref.name);
+    return {
+      name: ref.name,
+      description: entry?.description ?? null,
+      digest: ref.digest,
+      ...(ref.level === undefined ? {} : { level: ref.level }),
+    };
+  });
+  return { names: refs.map((ref) => ref.name), candidates };
+}
+
+/**
+ * Attributes registered group scopes to the run being searched: the scope with the highest pinned-name
+ * overlap fraction wins (larger scope breaks ties). A run with no overlap — e.g. a single chat — sees no
+ * group candidates, so group shares never leak across conversations. Advisory: no match degrades to empty.
+ */
+export function selectAdvisoryGroupCandidates(
+  scopes: readonly AdvisoryGroupScope[],
+  introducedNames: readonly string[],
+): readonly import("./skill-search.ts").SkillSearchCandidate[] {
+  const introduced = new Set(introducedNames);
+  let best: AdvisoryGroupScope | null = null;
+  let bestFraction = 0;
+  for (const scope of scopes) {
+    if (scope.names.length === 0) continue;
+    const overlap = scope.names.filter((name) => introduced.has(name)).length;
+    if (overlap === 0) continue;
+    const fraction = overlap / scope.names.length;
+    if (fraction > bestFraction || (fraction === bestFraction && best !== null && scope.names.length > best.names.length)) {
+      best = scope;
+      bestFraction = fraction;
+    }
+  }
+  return best === null ? [] : best.candidates;
+}

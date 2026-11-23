@@ -1,7 +1,7 @@
 import { identity, integer, nullableInteger, oneOf, providers, record, text, uuid, type Identity, type Provider } from "../personal-account/metadata.ts";
 import { taskStates } from "./badge.ts";
 export { taskStates };
-const actionIds = ["a1.workitem.get", "a1.ci.run.get", "acode.project.get", "dws.doc.search", "dws.doc.fetch", "dws.todo.self.create"] as const;
+const actionIds = ["a1.workitem.get", "a1.ci.run.get", "acode.project.get", "dws.doc.search", "dws.doc.fetch", "dws.todo.self.create", "dws.chat.messages"] as const;
 /** An Agent's proposal to widen its own capabilities, with the host-rendered field diff the owner decides on. */
 export interface SelfApproval {
   approvalId: string; revision: number; kind: "agent_config" | "agent_skills" | "control_tool"; agentRevision: number; expiresAt: number; outcome: string | null;
@@ -52,7 +52,7 @@ export function taskView(value: unknown, owner: string, expectedId?: string): Ta
   text(source.connectionScope, 512); text(source.conversationId); text(source.messageId);
   const agent = record(request.agent), agentRef = { ownerAccountId: uuid(agent.ownerAccountId), agentId: text(agent.agentId), revision: integer(agent.revision) };
   const policy = record(request.policy); integer(policy.revision); integer(policy.catalogRevision, 1);
-  const actions = list(policy.actionIds, 6).map(item => oneOf(item, actionIds)); unique(actions);
+  const actions = list(policy.actionIds, 7).map(item => oneOf(item, actionIds)); unique(actions);
   digest(request.inputDigest); oneOf(request.audience, ["private"]);
   const pins = list(request.accountPins, 2).map(item => { const pin = record(item); return { provider: oneOf(pin.provider, providers), generation: nullableInteger(pin.generation, 1), identity: identity(pin.identity) }; }); unique(pins.map(pin => pin.provider));
   const approvals = list(dto.approvals, 100).map(item => {

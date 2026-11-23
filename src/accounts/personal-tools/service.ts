@@ -56,6 +56,8 @@ import { RunOutcomeCollector } from "../../knowledge/outcome-observer.ts";
 import type { WorkspaceStore } from "../../workspaces/workspace-store.ts";
 import { tenantRegistryFile } from "../../chat/directory.ts";
 import { Registry } from "../../storage/registry.ts";
+import { AdminService, AdminRevisionConflictError } from "../../admin/admin-service.ts";
+import { WorkspaceManager } from "../../workspaces/workspace-manager.ts";
 import { groupSkillInstallAccount, groupSkillInstallArgsSchema, groupSkillInstallResult, installGroupLibrarySkill, type GroupSkillInstallContext, type GroupSkillInstallScope } from "../../skills/group-skill-install.ts";
 import { pluginAwareness, type PluginAwareness } from "../../skills/plugin-skills.ts";
 import type { RunPluginEntry, RunPluginSnapshot } from "./plugin-snapshots.ts";
@@ -162,6 +164,8 @@ import { SelfExecutionError, type SelfExecutionPort, type SkillsExecutionPort } 
 import { classifiedItems, updateAgentConfig, type SelfRestoreAgent, type SelfUpdateAgent } from "./self-config.ts";
 import { annotateMcpApprovalItems, runMcpOperation } from "./self-mcp.ts";
 import { APP_CHANGE_REQUEST, isToolUndo, SelfApprovalError, type SelfApprovalErrorCode, SelfApprovals, type ChangeUndo, type ChangeView, type ToolUndo, type FrozenSelfChange, type SelfApprovalState } from "./self-approvals.ts";
+import { StandingApprovals, standingAutoAppliable, standingConfigAutoAppliable, standingToolKey, canonicalStandingView, parseStandingSetArgs, STANDING_CONTROL_TOOLS, type StandingApprovalView } from "./standing-approvals.ts";
+import { StandingStore } from "./standing-store.ts";
 import { SHARED_INSTRUCTIONS_TOOLS } from "./shared-instructions.ts";
 import { runScheduleOperation } from "./self-schedule.ts";
 import type { PersonalScheduleStore } from "./schedule-store.ts";
@@ -169,7 +173,7 @@ import { twinContextArgsSchema, memoryGetArgsSchema, memoryNoteArgsSchema, memor
 import { MCP_OPERATIONS, SCHEDULE_OPERATIONS, type McpOperation } from "./self-protocol.ts";
 import { DINGTALK_MESSAGE_OPERATIONS, dingTalkMessageArgsSchema, dingTalkMessageStatusArgsSchema, type DingTalkMessageArgs, type DingTalkMessageResult } from './dingtalk-message-protocol.ts';
 import { invokeAgentSkills, type InvokeAgentSkills } from "./self-skills.ts";
-import { AWAITING_APPROVAL_MESSAGE, type SelfAwaitingApproval } from "./self-protocol.ts";
+import { AWAITING_APPROVAL_MESSAGE, SELF_CONFIG_KEYS, type SelfAwaitingApproval, type SelfUpdateConfigResult } from "./self-protocol.ts";
 import { proposeCreateAgentArgsSchema, proposeDeleteAgentArgsSchema } from "./self-protocol.ts";
 import { assertAgentWorkspacePathAllowed } from "../../workspaces/agent-workspaces.ts";
 import { A2aCallAdapter, type A2aAttachment } from "./a2a-client.ts";
@@ -189,7 +193,7 @@ const LOCAL_EXECUTOR_POLL_MS = 100;
 /** What the owner's share lent to a delegated run besides plugins; empty when nothing was lent, so an old share reads exactly as before. */
 /** The control error a refused self-approval decision becomes: not found, a conflict, values only the app can collect, or values that do not fit. */
 function selfApprovalFailure(code: SelfApprovalErrorCode): "NOT_FOUND" | "CONFLICT" | "INVALID_INPUT" | "fields_required" {
-  return code === "not_found" ? "NOT_FOUND" : code === "fields_required" ? "fields_required" : code === "invalid_fields" ? "INVALID_INPUT" : "CONFLICT";
+  return code === "not_found" ? "NOT_FOUND" : code === "fields_required" ? "fields_required" : code === "invalid_fields" || code === "standing_not_eligible" ? "INVALID_INPUT" : "CONFLICT";
 }
 function lentSentence(lent: { knowledgeBases: number; mcpServers: readonly string[] }): string {
   return [
@@ -985,6 +989,8 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #invokeAgentSkills: PersonalToolsServiceOptions["invokeAgentSkills"];
   /** The owner's Changes (self-change approvals and receipts): in memory, written through to the control database, loaded at start. */
   readonly #selfApprovals: SelfApprovals;
+  /** The owner's standing approvals (D5): consulted before a confirm-tier change is parked; created only by an owner decision. */
+  readonly #standingApprovals: StandingApprovals;
   readonly #mcpApprovals: McpApprovals;
   /** Held write-tier MCP calls ask the user here; the answer comes from the approvals route or the DingTalk reply. */
   readonly #mcpConfirmation: McpConfirmationPort = { request: input => this.#confirmMcpTool(input) };
@@ -1084,7 +1090,11 @@ export class PersonalToolsService implements PersonalHttpService {
     // Changes are durable like parks. A store that cannot be opened (read-only, rehearsal) leaves them in memory only, as before.
     let changeStore: ReturnType<PersonalControlStore["changes"]> | null = null;
     try { changeStore = this.#store.changes(); } catch { changeStore = null; }
-    this.#selfApprovals = new SelfApprovals(Date.now, changeStore);
+    // Standing approvals share the Changes' control database; without one they stay in memory for this process (still scoped, still revocable).
+    let standingStore: StandingStore | null = null;
+    if (changeStore !== null) { try { standingStore = StandingStore.besideChanges(changeStore); } catch { standingStore = null; } }
+    this.#standingApprovals = new StandingApprovals(Date.now, standingStore);
+    this.#selfApprovals = new SelfApprovals(Date.now, changeStore, this.#standingApprovals);
     try { this.sweepChanges(); } catch { /* the periodic pass retries */ }
     this.#mcpEntryAudit = options.mcpEntryAudit;
     this.#runEventLog = new RunEventLog(options.platformRoot, { retain: taskId => this.#store.digitalTwins().retainsRun(taskId) || this.#retainsA2aDirectRun(taskId) || options.retainRunEvents?.(taskId) === true || this.#parkOf(taskId) !== null });
@@ -3458,6 +3468,62 @@ export class PersonalToolsService implements PersonalHttpService {
     return this.channelPublishState(userId, taskId);
   }
 
+  /**
+   * D3 remainder (task #7): host state for one owner-proposed channel bind, read from the account's OWN tenant registry
+   * (the provisioned robot connection, the discovered group conversation and the target Agent). Labels come from host rows,
+   * never model text. Fails closed (`NOT_FOUND` / `UNAVAILABLE`) when the conversation, connection or Agent is not the owner's.
+   */
+  channelBindProposal(userId: string, input: { connectionId: string; conversationId: string; agentId: string }): {
+    conversationLabel: string; robotLabel: string; agentName: string;
+  } {
+    if (this.#execution === null) fail("UNAVAILABLE");
+    const file = tenantRegistryFile(this.#execution.paths, userId);
+    const registry = file === null ? null : Registry.openReadOnly(file);
+    if (registry === null) fail("NOT_FOUND");
+    try {
+      const connection = registry.getConnection(input.connectionId);
+      if (connection === null || !connection.enabled || connection.provider === "chat") fail("NOT_FOUND");
+      const discovered = registry.getDiscovered(input.connectionId, input.conversationId);
+      if (discovered === null) fail("NOT_FOUND");
+      const agent = registry.getAgent(input.agentId);
+      if (agent === null || !agent.enabled) fail("NOT_FOUND");
+      return {
+        conversationLabel: discovered.displayName.trim() === "" ? input.conversationId : discovered.displayName,
+        robotLabel: connection.displayName.trim() === "" ? input.connectionId : connection.displayName,
+        agentName: agent.displayName,
+      };
+    } finally { registry.close(); }
+  }
+
+  /**
+   * D3 remainder (task #7): apply an owner-approved bind of one discovered conversation to one of the owner's Agents.
+   * Reuses the SAME `AdminService.bindInstallation` the operator path uses, on the account's own tenant registry, so the
+   * authority and verification (enabled connection, owned+enabled Agent, discovered conversation, revision) are identical.
+   * Called only after the owner approved the proposal (`ownerConfirmed`); never from model arguments alone.
+   */
+  bindChannelConversation(userId: string, input: { connectionId: string; conversationId: string; agentId: string }): {
+    installationId: string; connectionId: string; conversationId: string; agentId: string; revision: number; state: string;
+  } {
+    if (this.#execution === null) fail("UNAVAILABLE");
+    const tenant = prepareAccountTenant(this.#execution.paths, userId);
+    const registry = Registry.open(tenant.paths.registryDb);
+    try {
+      const admin = new AdminService({
+        registry, workspaces: new WorkspaceManager(tenant.paths.workspacesDir),
+        credentials: CredentialStore.open(tenant.paths.credentialsFile), paths: tenant.paths, ownerAccountId: userId,
+      });
+      const bound = admin.bindInstallation({
+        connectionId: input.connectionId, conversationId: input.conversationId, agentId: input.agentId,
+        agentRevisionPolicy: "follow_latest", pinnedAgentRevision: null, expectedRevision: null,
+      });
+      return { installationId: bound.installationId, connectionId: bound.connectionId, conversationId: bound.conversationId, agentId: bound.agentId, revision: bound.revision, state: bound.state };
+    } catch (error) {
+      if (error instanceof AdminRevisionConflictError) fail("CONFLICT");
+      if (error instanceof Error && /not found/iu.test(error.message)) fail("NOT_FOUND");
+      fail("UNAVAILABLE");
+    } finally { registry.close(); }
+  }
+
   /** One host trace step on a channel task. The kind is always in the `channel.` namespace. */
   recordChannelStep(userId: string, taskId: string, step: { kind: string; title: string; detail?: Record<string, unknown>; level?: "info" | "warn" | "error" }): void {
     if (typeof step.kind !== "string" || !step.kind.startsWith("channel.")) fail("INVALID_INPUT");
@@ -5078,7 +5144,7 @@ export class PersonalToolsService implements PersonalHttpService {
                 resolveModel: (ownerAccountId, modelId) => { resolveDispatchModel(execution.paths, ownerAccountId, modelId); },
                 ...(this.#updateAgent === undefined ? {} : { updateAgent: this.#updateAgent }),
               });
-              if ("pending" in result) return this.#proposeSelfChange(tracked, live(), "update_config", result.pending);
+              if ("pending" in result) return await this.#proposeSelfChange(tracked, live(), "update_config", result.pending);
               tracked.latestRevision = result.agent_revision;
               this.#note(tracked, "task.self_management", "Agent 配置已更新，对之后的运行生效", { operation: "update_config", outcome: "applied", agent_revision: result.agent_revision, changed: result.changed });
               return result;
@@ -5163,9 +5229,24 @@ export class PersonalToolsService implements PersonalHttpService {
             currentFiles: () => tracked.input?.files ?? [],
             usable: () => this.#selfUsable(tracked),
             record: facts => this.#recordModelChange(tracked, accountId, facts),
-            confirm: (agentId, change) => this.#proposeSelfChange(tracked, live(), change.kind === "agent_create" ? "voxloom_admin.create_agent" : change.kind === "agent_delete" ? "voxloom_admin.delete_agent" : "voxloom_admin.update_agent", change, agentId, accountId),
-            proposeControl: (proposal, expectedRevision) => this.#proposeSelfChange(tracked, live(), chatOperationName(proposal.tool),
-              { kind: "control_tool", control: proposal, expectedRevision, patch: {}, items: [] }, proposal.agentId ?? "", accountId),
+            // The port reads the returned marker: a standing match applies the change with the same receipt as a manual
+            // approval, so the model is told "applied", not "awaiting". Parking still happens synchronously before the first
+            // await; a park failure is surfaced (never silently swallowed) so the model is not left believing a card exists.
+            confirm: (agentId, change) => {
+              const operation = change.kind === "agent_create" ? "voxloom_admin.create_agent" : change.kind === "agent_delete" ? "voxloom_admin.delete_agent" : "voxloom_admin.update_agent";
+              const standingApplied = this.#standingWillApply(tracked, accountId, agentId, operation, change);
+              void this.#proposeSelfChange(tracked, live(), operation, change, agentId, accountId)
+                .catch(() => this.#note(tracked, "task.self_management", "变更停放失败，未写入；也没有生成确认卡片，请重试。", { operation, outcome: "park_failed" }, "warn"));
+              return standingApplied ? { standingApplied: true } : {};
+            },
+            proposeControl: (proposal, expectedRevision) => {
+              const operation = chatOperationName(proposal.tool);
+              const change: FrozenSelfChange = { kind: "control_tool", control: proposal, expectedRevision, patch: {}, items: [] };
+              const standingApplied = this.#standingWillApply(tracked, accountId, proposal.agentId ?? "", operation, change);
+              void this.#proposeSelfChange(tracked, live(), operation, change, proposal.agentId ?? "", accountId)
+                .catch(() => this.#note(tracked, "task.self_management", "变更停放失败，未写入；也没有生成确认卡片，请重试。", { operation, outcome: "park_failed" }, "warn"));
+              return standingApplied ? { standingApplied: true } : {};
+            },
             receipt: facts => this.#note(tracked, "task.self_management", facts.outcome === "applied" ? "账号管理操作已执行" : facts.outcome === "refused" ? `账号管理操作未执行：${facts.code ?? "refused"}` : "账号管理变更等待你确认",
               { operation: chatOperationName(facts.tool), outcome: facts.outcome, ...(facts.code === undefined ? {} : { code: facts.code }), ...(facts.agentId === undefined ? {} : { agent_id: facts.agentId }), ...(facts.jobId === undefined ? {} : { job_id: facts.jobId }) },
               facts.outcome === "applied" ? "info" : "warn"),
@@ -7309,7 +7390,9 @@ export class PersonalToolsService implements PersonalHttpService {
    * `changes` can show a receipt with undo. Host-written summary and rows; the model is told nothing of ids or digests.
    */
   #recordModelChange(tracked: Tracked, accountId: string, facts: AdminAppliedFacts): void {
-    const spec = chatControlTools().concat(chatOperatorTools()).find(item => item.name === facts.tool);
+    // Every invocable write is receipted, including the non-first-class ones (create_schedule): a standing approval lets those apply
+    // through the gate without a card, and they must stay reviewable exactly like the rest.
+    const spec = invocableTools().find(item => item.name === facts.tool);
     if (spec === undefined || spec.effect === "read") return;
     const { summary, display } = describeApplied(facts.tool, facts.args, facts.result, facts.prior);
     const ref = parseAgentRef(facts.args.ref);
@@ -7328,22 +7411,61 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /**
    * A self change the worker refused to write without the owner's acknowledgement becomes an approval of this task. The result
-   * the model gets is fixed host text: no approval id, no token, and no path from the model to approve.
+   * the model gets is fixed host text: no approval id, no token, and no path from the model to approve. A standing approval the owner
+   * granted for exactly this scope (D5) applies the frozen change directly instead — same receipt and undo as a manual approval, no card.
    */
-  #proposeSelfChange(tracked: Tracked, request: PersonalTaskRequest, operation: string, change: FrozenSelfChange, agentId: string = request.agent.agentId, ownerAccountId: string = request.agent.ownerAccountId): SelfAwaitingApproval {
+  /** Whether {@link #proposeSelfChange} will auto-apply this change under a standing approval (same predicate, no side effect). */
+  #standingWillApply(tracked: Tracked, ownerAccountId: string, agentId: string, operation: string, change: FrozenSelfChange): boolean {
+    const userId = this.#requesterUserId(tracked);
+    const standingTool = change.kind === "control_tool" && change.control !== undefined ? change.control.tool : standingToolKey(operation);
+    return userId === ownerAccountId && standingAutoAppliable(standingTool, agentId, change) && this.standingMatch(userId, ownerAccountId, agentId, standingTool) !== null;
+  }
+
+  async #proposeSelfChange(tracked: Tracked, request: PersonalTaskRequest, operation: string, change: FrozenSelfChange, agentId: string = request.agent.agentId, ownerAccountId: string = request.agent.ownerAccountId): Promise<SelfAwaitingApproval | SelfUpdateConfigResult | { status: "applied" }> {
+    const userId = this.#requesterUserId(tracked);
+    const standingTool = change.kind === "control_tool" && change.control !== undefined ? change.control.tool : standingToolKey(operation);
+    // The decider must be the owner (a shared run never auto-applies), the scope concrete, and the shape low-risk; anything else parks.
+    if (userId === ownerAccountId && standingAutoAppliable(standingTool, agentId, change) && this.standingMatch(userId, ownerAccountId, agentId, standingTool) !== null) {
+      const applied = await this.#applyStandingChange(tracked, operation, change, agentId, ownerAccountId);
+      if (applied !== null) return applied;
+    }
     let labels = new Map<string, string>();
     if (change.items.some(item => item.field === "mcpServers")) {
       try { labels = new Map(this.#execution?.mcp?.list(request.agent.ownerAccountId).map(server => [server.serverId, server.label]) ?? []); } catch { /* ids are shown as is */ }
     }
-    const approval = this.#selfApprovals.create({ userId: this.#requesterUserId(tracked), requestId: tracked.requestId, ownerAccountId, agentId, origin: "model", tool: operation,
+    const approval = this.#selfApprovals.create({ userId, requestId: tracked.requestId, ownerAccountId, agentId, origin: "model", tool: operation,
       change: { ...change, items: annotateMcpApprovalItems(change.items, id => labels.get(id)) } });
     const fields = [...new Set(change.items.filter(item => item.tier === "confirm").map(item => item.field))].slice(0, 16);
     this.#note(tracked, "task.self_approval", "Agent 提议的变更会扩大它的能力，等待你在任务页确认", { operation, outcome: "awaiting_approval", approval: approval.approvalId, fields, expires_at: approval.expiresAt }, "warn");
     return { status: "awaiting_user_approval", effective: "after_user_approval", message: AWAITING_APPROVAL_MESSAGE, needs_approval: fields };
   }
 
+  /**
+   * Applies a frozen change under the owner's standing approval through the identical create → decide → run → finish path a manual
+   * approval takes, so the digest, receipt and undo are the same and the Change is reviewable. Returns null when anything refuses or
+   * fails, so the caller parks a fresh card instead (fail closed: a standing grant never forces a write through).
+   */
+  async #applyStandingChange(tracked: Tracked, operation: string, change: FrozenSelfChange, agentId: string, ownerAccountId: string): Promise<SelfUpdateConfigResult | { status: "applied" } | null> {
+    const userId = this.#requesterUserId(tracked);
+    let apply;
+    try {
+      const approval = this.#selfApprovals.create({ userId, requestId: tracked.requestId, ownerAccountId, agentId, origin: "model", tool: operation, change });
+      apply = this.#selfApprovals.decide(userId, tracked.requestId, approval.approvalId, approval.revision, "approve");
+    } catch { return null; }
+    if (apply === null) return null;
+    const done = await this.#runApproved(userId, apply);
+    this.#selfApprovals.finish(apply.approvalId, done.outcome, { ...(done.revision === undefined ? {} : { revision: done.revision }), ...(done.failureCode === undefined ? {} : { failureCode: done.failureCode }) });
+    if (done.outcome !== "applied") return null;
+    if (done.revision !== undefined && (tracked.latestRevision === null || done.revision > tracked.latestRevision)) tracked.latestRevision = done.revision;
+    this.#note(tracked, "task.self_management", "你已允许此类变更自动执行，本次已直接写入并留下可撤销的记录", { operation, outcome: "applied", standing: true, ...(done.revision === undefined ? {} : { agent_revision: done.revision }) });
+    if (operation === "update_config" && done.revision !== undefined) {
+      return { agent_revision: done.revision, effective: "future_run", changed: SELF_CONFIG_KEYS.filter(key => Object.hasOwn(change.patch, key)) };
+    }
+    return { status: "applied" };
+  }
+
   /** The owner decides a self-change approval. Owner session only (the HTTP route), unexpired, CAS on the approval and on the Agent revision. */
-  async #decideSelfApproval(userId: string, taskId: string, approvalId: string, expectedRevision: number, decision: "approve" | "reject", fields?: Record<string, string>): Promise<PersonalTaskView> {
+  async #decideSelfApproval(userId: string, taskId: string, approvalId: string, expectedRevision: number, decision: "approve" | "reject" | "approve_always", fields?: Record<string, string>): Promise<PersonalTaskView> {
     const request = guarded(() => this.#store.readRequest(userId, taskId));
     guarded(() => this.#sameMode(request));
     if (this.#execution === null || request.revokedAt !== null || !this.#isUserEnabled(userId)) fail("CONFLICT");
@@ -7847,8 +7969,10 @@ export class PersonalToolsService implements PersonalHttpService {
     return this.#selfApprovals.findPendingByCode(userId, taskId, code) !== null;
   }
 
-  async decideApproval(userId: string, taskId: string, approvalId: string, expectedRevision: number, decision: "approve" | "reject"): Promise<PersonalTaskView> {
+  async decideApproval(userId: string, taskId: string, approvalId: string, expectedRevision: number, decision: "approve" | "reject" | "approve_always"): Promise<PersonalTaskView> {
     if (this.#selfApprovals.has(userId, taskId, approvalId)) return await this.#decideSelfApproval(userId, taskId, approvalId, expectedRevision, decision);
+    // "Always allow" exists only for self-change approvals; run approvals, MCP holds and parked calls keep their one-off decision.
+    if (decision === "approve_always") fail("INVALID_INPUT");
     if (this.#mcpApprovals.has(userId, taskId, approvalId)) return this.#decideMcpApproval(userId, taskId, approvalId, expectedRevision, decision);
     const parked = this.#parkedAuthority(taskId, "approval");
     if (parked !== null) {
@@ -7880,6 +8004,9 @@ export class PersonalToolsService implements PersonalHttpService {
    */
   async submitChange(caller: ControlPrincipal, tool: string, args: Record<string, unknown>): Promise<ChangeSubmitResult> {
     const refuse = (code: string, message: string): ChangeSubmitResult => ({ kind: "refused", code, message });
+    // Standing approvals (D5) are MCP-only owner-Settings tools, not chat-surfaced Changes; the app reaches them through this same
+    // generic catalog-invoke door, so they are answered here in the canonical Flybots shapes (a model never sees them).
+    if (STANDING_CONTROL_TOOLS.has(tool)) return this.#submitStandingChange(caller, tool, args);
     const spec = changeTool(tool);
     if (spec === null) return refuse("invalid_arguments", "This tool is not available as a change.");
     if (caller.preset !== "management" || caller.anonymous === true || caller.guest === true || caller.userId === "") return refuse("scope_required", "This operation requires a management-preset credential.");
@@ -7889,19 +8016,19 @@ export class PersonalToolsService implements PersonalHttpService {
     const userId = caller.userId;
     // The app door: the confirm tier applies (the owner's own click is the approval), the Agent-definition path stays direct.
     const principal: ControlPrincipal = { userId, displayName: caller.displayName, preset: "management", channel: "app", ...(this.#isOperatorAccount(userId) ? { operator: true as const } : {}) };
-    const run = async (name: string, toolArgs: Record<string, unknown>) => {
+    const run = async (name: string, toolArgs: Record<string, unknown>, confirmed = false) => {
       if (TENANT_AGENT_TOOLS.has(name)) {
         if (wiring.tenant === null) return null;
-        if (GATED_TOOLS.has(name)) {
+        if (GATED_TOOLS.has(name) && !confirmed) {
           const gateContext = wiring.context(principal);
           if (gateContext === null) return null;
           const held = gateConfirmTier(name, toolArgs, gateContext);
           if (held !== null) return held;
         }
-        return await wiring.tenant.invoke(principal, name, toolArgs);
+        return await wiring.tenant.invoke(confirmed ? { ...principal, ownerConfirmed: true } : principal, name, toolArgs);
       }
       const base = wiring.context(principal);
-      return base === null ? null : await executeControlTool(name, toolArgs, base);
+      return base === null ? null : await executeControlTool(name, toolArgs, confirmed ? { ...base, ownerConfirmed: true } : base);
     };
     const codeOf = (outcome: { isError: boolean; payload: unknown }): string | undefined =>
       outcome.isError && typeof outcome.payload === "object" && outcome.payload !== null && typeof (outcome.payload as { code?: unknown }).code === "string" ? (outcome.payload as { code: string }).code : undefined;
@@ -7921,16 +8048,20 @@ export class PersonalToolsService implements PersonalHttpService {
         if (refused !== undefined) return refuse("invalid_arguments", refused === "dryRun" ? "dryRun is not supported for a change." : CHAT_UPDATE_AGENT_REFUSAL);
         const ref = parseAgentRef(args.ref);
         let items: ReturnType<typeof classifiedItems> = null;
+        let standing = false;
         if (ref !== null && args.enabled === undefined) {
           // The preview carries the classified before/after the Change shows, and tells a confirm-tier patch before anything is written.
           const preview = await run(tool, { ...args, dryRun: true });
           if (preview === null) return refuse("unavailable", "Account management is unavailable.");
           if (preview.isError) return refuse(codeOf(preview) ?? "internal_error", messageOf(preview));
           items = classifiedItems(typeof preview.payload === "object" && preview.payload !== null ? (preview.payload as { items?: unknown }).items : undefined);
-          const pending = pendingAgent(items, ref);
+          // D5: a standing approval for this Agent's config changes applies a low-risk patch directly — same receipt and undo, no card.
+          standing = items !== null && items.some(item => item.tier === "confirm") && standingConfigAutoAppliable(items)
+            && this.standingMatch(userId, userId, ref.agentId, tool) !== null;
+          const pending = standing ? null : pendingAgent(items, ref);
           if (pending !== null) return pending;
         }
-        const outcome = await run(tool, args);
+        const outcome = await run(tool, args, standing);
         if (outcome === null) return refuse("unavailable", "Account management is unavailable.");
         if (outcome.isError) {
           const details = typeof outcome.payload === "object" && outcome.payload !== null ? (outcome.payload as { details?: { items?: unknown } }).details : undefined;
@@ -7958,16 +8089,26 @@ export class PersonalToolsService implements PersonalHttpService {
         if (read.kind === "unreadable") return refuse("unavailable", PRIOR_UNREADABLE_MESSAGE);
         prior = read.prior;
       }
-      const outcome = await run(tool, args);
+      let outcome = await run(tool, args);
       if (outcome === null) return refuse("unavailable", "Account management is unavailable.");
-      const code = codeOf(outcome);
+      let code = codeOf(outcome);
       if (code === "confirmation_required") {
         const details = typeof outcome.payload === "object" && outcome.payload !== null ? (outcome.payload as { details?: { proposal?: unknown } }).details : undefined;
         const proposal = proposalOf(details?.proposal, tool);
         if (proposal === null) return refuse("confirmation_required", messageOf(outcome));
-        const view = this.#selfApprovals.create({ userId, requestId: APP_CHANGE_REQUEST, ownerAccountId: userId, agentId: proposal.agentId ?? "", origin: "app", tool,
-          change: { kind: "control_tool", control: proposal, expectedRevision: Number.isSafeInteger(args.expectedRevision) ? args.expectedRevision as number : 0, patch: {}, items: [] } });
-        return { kind: "pending", change: this.#changeOf(userId, view.approvalId)! };
+        // D5: a standing approval for exactly this scope re-runs the frozen call as the owner; the receipt below is the same as a direct write.
+        if (standingAutoAppliable(tool, proposal.agentId ?? "", { kind: "control_tool", control: proposal, expectedRevision: 0, patch: {}, items: [] })
+          && this.standingMatch(userId, userId, proposal.agentId ?? "", tool) !== null) {
+          const retried = await run(tool, args, true);
+          if (retried === null) return refuse("unavailable", "Account management is unavailable.");
+          // Still held (or another refusal): fall through to the card / the tool's own code — a standing grant never forces a write.
+          if (!retried.isError || codeOf(retried) !== "confirmation_required") { outcome = retried; code = codeOf(outcome); }
+        }
+        if (code === "confirmation_required") {
+          const view = this.#selfApprovals.create({ userId, requestId: APP_CHANGE_REQUEST, ownerAccountId: userId, agentId: proposal.agentId ?? "", origin: "app", tool,
+            change: { kind: "control_tool", control: proposal, expectedRevision: Number.isSafeInteger(args.expectedRevision) ? args.expectedRevision as number : 0, patch: {}, items: [] } });
+          return { kind: "pending", change: this.#changeOf(userId, view.approvalId)! };
+        }
       }
       if (outcome.isError) return refuse(code ?? "internal_error", messageOf(outcome));
       const result = typeof outcome.payload === "object" && outcome.payload !== null && !Array.isArray(outcome.payload) ? outcome.payload as Record<string, unknown> : { result: outcome.payload };
@@ -8028,8 +8169,85 @@ export class PersonalToolsService implements PersonalHttpService {
     return this.#selfApprovals.changesOfRun(userId, taskId).map(view => this.#refreshUndo(userId, view));
   }
 
+  // ---- Standing approvals (D5): the owner's "always allow this kind" grants. Owner doors only; a model can never create or manage one. ----
+
+  /**
+   * The active standing approval for a scope, or null. Host-only: the confirm tier consults it before parking a change. The owner must
+   * be the decider's own account and the Agent concrete; revoked and expired grants never match.
+   */
+  standingMatch(userId: string, ownerAccountId: string, agentId: string, tool: string): StandingApprovalView | null {
+    if (userId === "" || ownerAccountId !== userId || agentId === "") return null;
+    return this.#standingApprovals.matches(userId, ownerAccountId, agentId, standingToolKey(tool));
+  }
+  /** The owner's standing approvals, newest first, active and revoked (Settings lists both). */
+  standingApprovals(userId: string): StandingApprovalView[] { return userId === "" ? [] : this.#standingApprovals.list(userId); }
+  /** Creates the owner's standing approval for one Agent + tool, or refreshes the TTL of the active one. Eligible scopes only. */
+  setStandingApproval(userId: string, input: { agentId: string; tool: string; ttlMs?: number | null }): StandingApprovalView {
+    if (userId === "" || input.agentId === "") fail("INVALID_INPUT");
+    const tool = standingToolKey(input.tool);
+    if (!StandingApprovals.eligible(tool)) fail("INVALID_INPUT");
+    if (input.ttlMs !== undefined && input.ttlMs !== null && (!Number.isSafeInteger(input.ttlMs) || input.ttlMs <= 0)) fail("INVALID_INPUT");
+    const existing = this.#standingApprovals.matches(userId, userId, input.agentId, tool);
+    if (existing !== null) {
+      if (input.ttlMs !== undefined) this.#standingApprovals.setExpiry(userId, existing.standingId, input.ttlMs === null ? null : Date.now() + input.ttlMs);
+      return this.#standingApprovals.list(userId).find(view => view.standingId === existing.standingId) ?? existing;
+    }
+    return this.#standingApprovals.create({ userId, ownerAccountId: userId, agentId: input.agentId, tool, ...(input.ttlMs === undefined ? {} : { ttlMs: input.ttlMs }) });
+  }
+  /** Revocation takes effect immediately for future calls; already-applied Changes keep their receipts. */
+  revokeStandingApproval(userId: string, standingId: string): boolean { return userId !== "" && this.#standingApprovals.revoke(userId, standingId); }
+  /** Sets or clears the expiry (null = no expiry) of an active standing approval. Owner only. */
+  setStandingApprovalExpiry(userId: string, standingId: string, expiresAt: number | null): boolean {
+    if (userId === "") return false;
+    if (expiresAt !== null && !Number.isSafeInteger(expiresAt)) fail("INVALID_INPUT");
+    return this.#standingApprovals.setExpiry(userId, standingId, expiresAt);
+  }
+
+  /**
+   * The generic catalog-invoke door (`POST /changes`) for the three standing-approval tools, in the canonical Flybots shapes:
+   * set {ownerAccountId?, agentId, toolClass, ttlSeconds?}, revoke {approvalId}, list {} -> {approvals: [...]}. The owner's own
+   * Settings click is the confirmation, so they apply directly with an applied receipt (the set receipt is undoable by revoking
+   * the grant it created). Fail closed: management preset only, the principal's own account only, eligible classes only.
+   */
+  #submitStandingChange(caller: ControlPrincipal, tool: string, args: Record<string, unknown>): ChangeSubmitResult {
+    const refuse = (code: string, message: string): ChangeSubmitResult => ({ kind: "refused", code, message });
+    if (caller.preset !== "management" || caller.anonymous === true || caller.guest === true || caller.userId === "") {
+      return refuse("scope_required", "This operation requires a management-preset credential.");
+    }
+    const userId = caller.userId;
+    const agentName = (agentId: string): string | null => {
+      try { return this.#admin?.context({ userId, displayName: userId, preset: "management" })?.agents.get(userId, { ownerAccountId: userId, agentId })?.name ?? null; } catch { return null; }
+    };
+    try {
+      if (tool === "list_standing_approvals") {
+        if (Object.keys(args).length > 0) return refuse("invalid_arguments", "list_standing_approvals takes no arguments.");
+        const approvals = this.standingApprovals(userId).map(view => canonicalStandingView(view, agentName(view.agentId)));
+        const change = this.#selfApprovals.recordApplied({ userId, kind: "control_tool", tool, summary: "读取常备批准列表", ownerAccountId: userId, agentId: "" });
+        return { kind: "applied", result: { approvals }, change };
+      }
+      if (tool === "set_standing_approval") {
+        const parsed = parseStandingSetArgs(args, userId);
+        if (!parsed.ok) return refuse(parsed.code, parsed.message);
+        const view = this.setStandingApproval(userId, { agentId: parsed.agentId, tool: parsed.tool, ...(parsed.ttlMs === undefined ? {} : { ttlMs: parsed.ttlMs }) });
+        const change = this.#selfApprovals.recordApplied({ userId, kind: "control_tool", tool, summary: `设置常备批准（${view.label}）`, ownerAccountId: userId, agentId: view.agentId,
+          undo: { tool: "revoke_standing_approval", args: { approvalId: view.standingId } } });
+        return { kind: "applied", result: { approval: canonicalStandingView(view, agentName(view.agentId)) }, change };
+      }
+      const unknown = Object.keys(args).find(key => key !== "approvalId");
+      if (unknown !== undefined) return refuse("invalid_arguments", `${unknown.slice(0, 40)} is not a revoke_standing_approval argument.`);
+      const approvalId = args.approvalId;
+      if (typeof approvalId !== "string" || approvalId.length < 1 || approvalId.length > 128) return refuse("invalid_arguments", "approvalId must be a string of 1-128 characters.");
+      if (!this.revokeStandingApproval(userId, approvalId)) return refuse("not_found", "Standing approval not found.");
+      const change = this.#selfApprovals.recordApplied({ userId, kind: "control_tool", tool, summary: "撤销常备批准", ownerAccountId: userId, agentId: "" });
+      return { kind: "applied", result: { revoked: true, approvalId }, change };
+    } catch (error) {
+      if (error instanceof PersonalControlError && error.code === "INVALID_INPUT") return refuse("invalid_arguments", "The standing-approval request was refused as invalid.");
+      return refuse("internal_error", "The operation could not be completed.");
+    }
+  }
+
   /** The owner's decision on a Change of either origin. The caller has already matched the digest. Returns the Change as it stands after. */
-  async decideChange(userId: string, changeId: string, decision: "approve" | "reject", fields?: Record<string, string>): Promise<ChangeView> {
+  async decideChange(userId: string, changeId: string, decision: "approve" | "reject" | "approve_always", fields?: Record<string, string>): Promise<ChangeView> {
     const target = this.#selfApprovals.decisionTarget(userId, changeId);
     if (target === null) fail("NOT_FOUND");
     if (target.origin === "model") await this.#decideSelfApproval(userId, target.requestId, changeId, target.revision, decision, fields);

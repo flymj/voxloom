@@ -126,7 +126,7 @@ export interface PersonalArtifactDownload { name: string; mediaType: string; byt
 export type PersonalOperationJson = null | boolean | number | string | PersonalOperationJson[] | { [key: string]: PersonalOperationJson };
 export interface PersonalOperationView {
   operationId: string;
-  actionId: "a1.workitem.get" | "a1.ci.run.get" | "acode.project.get" | "dws.doc.search" | "dws.doc.fetch" | "dws.todo.self.create";
+  actionId: "a1.workitem.get" | "a1.ci.run.get" | "acode.project.get" | "dws.doc.search" | "dws.doc.fetch" | "dws.todo.self.create" | "dws.chat.messages";
   outcome: "completed" | "failed" | "unknown" | "cancelled";
   /** The driver's private business result of a completed operation (bounded JSON), otherwise null. */
   result: PersonalOperationJson | null;
@@ -366,7 +366,7 @@ export const personalAuthSessionSchema = z.object({
   errorCode: z.string().max(64).regex(/^[A-Za-z][A-Za-z0-9_]*$/).nullable(),
 }).strict().refine(value => value.step === null || (value.provider === "a1" ? value.step.kind === "a1_callback" : value.provider === "github" ? value.step.kind === "github_device" : value.step.kind === "dws_device")) satisfies z.ZodType<PersonalAuthSessionView>;
 
-const actionId = z.enum(["a1.workitem.get", "a1.ci.run.get", "acode.project.get", "dws.doc.search", "dws.doc.fetch", "dws.todo.self.create"]);
+const actionId = z.enum(["a1.workitem.get", "a1.ci.run.get", "acode.project.get", "dws.doc.search", "dws.doc.fetch", "dws.todo.self.create", "dws.chat.messages"]);
 const pin = z.object({ provider, generation: positive.nullable(), identity: identity.nullable() }).strict();
 const taskRequest = z.object({
   requestId: personalUuidSchema, userId: personalUuidSchema,
@@ -377,7 +377,7 @@ const taskRequest = z.object({
   }).strict().refine(source => source.mcpEntry === undefined || source.provider === "mcp" || source.provider === "agent"),
   agent,
   policy: z.object({ revision: integer, catalogRevision: positive,
-    actionIds: z.array(actionId).max(6).refine(value => new Set(value).size === value.length) }).strict(),
+    actionIds: z.array(actionId).max(7).refine(value => new Set(value).size === value.length) }).strict(),
   inputDigest: digest,
   accountPins: z.array(pin).max(2).refine(value => new Set(value.map(item => item.provider)).size === value.length),
   audience: z.literal("private"), createdAt: integer, revision: positive, revokedAt: integer.nullable(),
@@ -392,6 +392,11 @@ const selfApproval = z.object({
     before: z.string().min(1).max(1_200), after: z.string().min(1).max(1_200),
   }).strict()).min(1).max(64),
   createdAt: integer, expiresAt: integer, outcome: z.string().min(1).max(200).nullable(),
+  standingEligible: z.boolean(),
+  standingScope: z.object({
+    ownerAccountId: personalUuidSchema, agentId: z.string().min(1).max(128),
+    tool: z.string().min(1).max(128), toolClass: z.string().min(1).max(128), label: z.string().min(1).max(200),
+  }).strict().nullable(),
 }).strict() satisfies z.ZodType<SelfApprovalView>;
 const mcpApproval = z.object({
   approvalId: personalUuidSchema, requestId: personalUuidSchema, kind: z.literal("mcp_tool"), agentName: z.string().max(120),

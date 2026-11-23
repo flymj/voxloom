@@ -21,6 +21,9 @@ import { classifiedItems } from "./self-config.ts";
 import type { FrozenSelfChange } from "./self-approvals.ts";
 import { AWAITING_APPROVAL_MESSAGE } from "./self-protocol.ts";
 
+/** Host text when a standing approval auto-applies a change: the model is told it happened, not that it awaits a card. */
+const STANDING_APPLIED_MESSAGE = "已按你设定的常批直接执行这类变更，并留下可撤销的记录；无需再确认。";
+
 /** A direct write that was applied: what the host records as a Change receipt (the model learns nothing of it). */
 export interface AdminAppliedFacts { tool: string; args: Record<string, unknown>; result: Record<string, unknown>; agentId?: string; /** What the host read just before a simple setter wrote (host-held; never shown to the model). */ prior?: PriorState | null }
 export interface AdminReceiptFacts { tool: string; outcome: "applied" | "refused" | "awaiting_approval"; code?: string; agentId?: string; jobId?: string }
@@ -146,6 +149,15 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
     }
     // A change to an Agent's instructions that a model proposes is the owner's call on every chat door (D3): standing instructions
     // that injected text rewrote would keep working until someone noticed. Other items keep the classifier's own tier.
+    // A standing approval means the host applies the change itself (same receipt/undo as a manual approval); the model must be
+    // told "applied", not "awaiting". The apply path records the receipt, so the applied branch adds no duplicate trace note.
+    const confirmationOutcome = (confirmed: Record<string, unknown>, tool: string, needsApproval: string[], agentId?: string): AdminOutcome => {
+      if (confirmed.standingApplied === true) {
+        return { ok: true, payload: { status: "applied", effective: "future_run", message: STANDING_APPLIED_MESSAGE } };
+      }
+      deps.receipt({ tool, outcome: "awaiting_approval", ...(agentId === undefined ? {} : { agentId }) });
+      return { ok: true, payload: { status: "awaiting_user_approval", effective: "after_user_approval", message: AWAITING_APPROVAL_MESSAGE, needsApproval } };
+    };
     const ownerTier = (items: ReturnType<typeof classifiedItems>) => items === null ? null : items.map(item => item.field === "instructions" ? { ...item, tier: "confirm" as const } : item);
     const proposeAgentChange = (rawItems: ReturnType<typeof classifiedItems>): AdminOutcome | null => {
       const items = ownerTier(rawItems);
@@ -154,9 +166,8 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
       const patch: Record<string, unknown> = {};
       for (const [key, field] of Object.entries(CHAT_UPDATE_TO_AGENT_FIELD)) if (Object.hasOwn(args, key)) patch[field] = args[key];
       const needsApproval = [...new Set(items.filter(item => item.tier === "confirm").map(item => item.field))].slice(0, 16);
-      deps.confirm(ref.agentId, { kind: "agent_config", expectedRevision: args.expectedRevision as number, patch, items });
-      deps.receipt({ tool: name, outcome: "awaiting_approval", agentId: ref.agentId });
-      return { ok: true, payload: { status: "awaiting_user_approval", effective: "after_user_approval", message: AWAITING_APPROVAL_MESSAGE, needsApproval } };
+      const confirmed = deps.confirm(ref.agentId, { kind: "agent_config", expectedRevision: args.expectedRevision as number, patch, items });
+      return confirmationOutcome(confirmed, name, needsApproval, ref.agentId);
     };
     if (name === "update_agent" && typeof args.instructions === "string" && args.dryRun !== true && args.enabled === undefined && deps.tenant !== null) {
       const preview = await deps.tenant.invoke(chatPrincipal, name, { ...args, dryRun: true });
@@ -232,9 +243,8 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
     if (code === "confirmation_required" && isRecord(payload) && deps.proposeControl !== undefined) {
       const proposal = proposalOf(isRecord(payload.details) ? payload.details.proposal : undefined, name);
       if (proposal !== null) {
-        deps.proposeControl(proposal, Number.isSafeInteger(args.expectedRevision) ? args.expectedRevision as number : 0);
-        deps.receipt({ tool: name, outcome: "awaiting_approval", ...(proposal.agentId === undefined ? {} : { agentId: proposal.agentId }) });
-        return { ok: true, payload: { status: "awaiting_user_approval", effective: "after_user_approval", message: AWAITING_APPROVAL_MESSAGE, needsApproval: proposal.items.map(item => item.label).slice(0, 16) } };
+        const confirmed = deps.proposeControl(proposal, Number.isSafeInteger(args.expectedRevision) ? args.expectedRevision as number : 0);
+        return confirmationOutcome(confirmed, name, proposal.items.map(item => item.label).slice(0, 16), proposal.agentId);
       }
     }
     if (outcome.isError) {

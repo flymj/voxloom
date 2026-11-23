@@ -37,6 +37,8 @@ const PROBES: Record<PersonalActionId, Array<{ label: string; args: Record<strin
   "acode.project.get": [{ label: "required", args: { repository: "group/project" } }],
   "dws.doc.search": [{ label: "required", args: { query: "probe query" } }, { label: "all", args: { query: "probe query", limit: 7 } }],
   "dws.doc.fetch": [{ label: "id", args: { node: "Probe_1" } }, { label: "url", args: { node: "https://alidocs.dingtalk.com/i/nodes/Probe_1" } }],
+  "dws.chat.messages": [{ label: "required", args: { group: "cidProbe==", start: "2026-01-02T03:04:05Z", end: "2026-01-03T03:04:05Z" } },
+    { label: "all", args: { group: "cidProbe==", start: "2026-01-02T03:04:05Z", end: "2026-01-03T03:04:05Z", limit: 50 } }],
   "dws.todo.self.create": [{ label: "required", args: { title: "probe title" } },
     { label: "all", args: { title: "probe title", dueAt: "2026-01-02T03:04:05Z" } }],
 };
@@ -68,7 +70,7 @@ export function personalAdapterDefinition(actionId: PersonalActionId, prepare: P
 
 const json = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 
-export const PRODUCTION_PERSONAL_ACTION_IDS: readonly string[] = ["dws.doc.fetch", "dws.doc.search", "dws.todo.self.create"];
+export const PRODUCTION_PERSONAL_ACTION_IDS: readonly string[] = ["dws.chat.messages", "dws.doc.fetch", "dws.doc.search", "dws.todo.self.create"];
 
 export function personalInspectionCatalog(supportedActionIds?: readonly string[]): PersonalInspectionCatalog {
   return {

@@ -27,6 +27,7 @@ import { executeOperatorTool, type PlatformPort } from "./operator-tools.ts";
 import { AGENT_EXPORT_TOOLS, executeAgentExportTool, type AgentExportOwnerPort } from "./agent-export-tools.ts";
 import { cancelTaskView, decideTaskApproval, listAgentPayloads, isTerminalTask, parseSubmitFiles, submitTask } from "./task-ops.ts";
 import { executeKnowledgeJobTool, KNOWLEDGE_JOB_TOOLS, type KnowledgeJobDeps } from "./knowledge-jobs.ts";
+import { canonicalStandingView, parseStandingSetArgs } from "../accounts/personal-tools/standing-approvals.ts";
 
 /** A structured request for the owner's confirmation, rendered by the host (never model text). */
 export interface ControlProposal {
@@ -120,6 +121,30 @@ export function mapControlError(error: unknown): ToolOutcome {
   return toolError("internal_error", "The operation could not be completed.");
 }
 
+/**
+ * The connect handshake is a conversation with an exclusive per-user+provider claim in the account host:
+ * a begin racing another begin/check conflicts with itself. Calls are serialized per account port + user +
+ * provider, and the pending step a begin returned is remembered so a check during the handshake reports
+ * that step instead of a misleading revision_conflict. This weakens no authority: every call still goes
+ * through the host's authorize/check/revoke; only the door's own self-races are removed.
+ */
+interface ConnectFlight { tail: Promise<void>; session: PersonalAuthSessionView | null }
+const connectFlights = new WeakMap<object, Map<string, ConnectFlight>>();
+async function serializedConnect<T>(port: object, key: string, run: (flight: ConnectFlight) => Promise<T>): Promise<T> {
+  let flights = connectFlights.get(port);
+  if (flights === undefined) { flights = new Map(); connectFlights.set(port, flights); }
+  const map = flights;
+  const flight = map.get(key) ?? { tail: Promise.resolve(), session: null };
+  map.set(key, flight);
+  const result = flight.tail.then(() => run(flight));
+  const settled = result.then(() => undefined, () => undefined);
+  flight.tail = settled;
+  void settled.then(() => {
+    if (map.get(key) === flight && flight.tail === settled && (flight.session === null || flight.session.expiresAt <= Date.now())) map.delete(key);
+  });
+  return result;
+}
+
 function serverInfo(context: ControlContext): unknown {
   return {
     server: { name: "voxloom-inbound-mcp", version: "1.0.0" },
@@ -144,6 +169,11 @@ function serverInfo(context: ControlContext): unknown {
     },
     instructions: "VoxLoom manages reusable Agents and their isolated task runs. Tool failures carry a stable `code`; revisions must be read before reply/update/approve and are never retried for you.",
   };
+}
+
+/** Best-effort display name of a standing grant's Agent for the canonical view; never authority, null when unreadable. */
+function standingAgentName(context: ControlContext, userId: string, agentId: string): string | null {
+  try { return context.agents.get(userId, { ownerAccountId: userId, agentId })?.name ?? null; } catch { return null; }
 }
 
 /** Executes the tools that this process owns directly (Agents listing and all task operations). */
@@ -625,21 +655,78 @@ export async function executeControlTool(name: string, args: Record<string, unkn
       case "connect_account": {
         if (principal.guest === true || principal.userId === "") return toolError("auth_required", "Connecting an account requires a personal mcp-scoped token.");
         if (context.accounts === undefined) return toolError("unavailable", "Account connections are unavailable in this deployment.");
+        const accounts = context.accounts;
         const provider = requireString(args.provider, "provider", 1, 16);
         if (provider !== "dws" && provider !== "a1" && provider !== "github") throw new McpToolError("invalid_arguments", "provider must be dws, a1 or github.");
         const action = requireString(args.action, "action", 1, 16);
-        if (action === "begin") {
-          const view = await context.accounts.authorize(principal.userId, provider);
-          return ok({ provider, action, sessionId: view.sessionId, status: view.status, expiresAt: view.expiresAt, step: view.step, errorCode: view.errorCode,
-            instruction: "Relay the step's URL and code to the user verbatim, ask them to finish it, then call connect_account check." });
+        if (action !== "begin" && action !== "check" && action !== "revoke") throw new McpToolError("invalid_arguments", "action must be begin, check or revoke.");
+        return await serializedConnect(accounts, `${principal.userId}\u0000${provider}`, async flight => {
+          if (action === "begin") {
+            // The host's authorize is idempotent: it returns the existing active session (the same pending step).
+            const view = await accounts.authorize(principal.userId, provider);
+            flight.session = view.status === "starting" || view.status === "awaiting_user" || view.status === "verifying" ? view : null;
+            return ok({ provider, action, sessionId: view.sessionId, status: view.status, expiresAt: view.expiresAt, step: view.step, errorCode: view.errorCode,
+              instruction: "Relay the step's URL and code to the user verbatim, ask them to finish it, then call connect_account check." });
+          }
+          if (action === "revoke") {
+            const view = await accounts.revoke(principal.userId, provider) as { state?: unknown; checkedAt?: unknown; identity?: { displayName?: unknown } | null };
+            flight.session = null;
+            return ok({ provider, action, state: view.state ?? null, checkedAt: view.checkedAt ?? null,
+              ...(view.identity != null && typeof view.identity.displayName === "string" ? { identity: view.identity.displayName } : {}) });
+          }
+          try {
+            const view = await accounts.check(principal.userId, provider) as { state?: unknown; checkedAt?: unknown; identity?: { displayName?: unknown } | null };
+            flight.session = null;
+            return ok({ provider, action, state: view.state ?? null, checkedAt: view.checkedAt ?? null,
+              ...(view.identity != null && typeof view.identity.displayName === "string" ? { identity: view.identity.displayName } : {}) });
+          } catch (error) {
+            if (error instanceof PersonalControlError && error.code === "CONFLICT") {
+              const pending = flight.session;
+              if (pending !== null && pending.expiresAt > Date.now()) {
+                // The handshake this door started is still waiting for the user; that is not a revision conflict.
+                return ok({ provider, action, state: "pending", sessionId: pending.sessionId, expiresAt: pending.expiresAt, step: pending.step,
+                  instruction: "The user has not finished the connection step yet. Relay the step's URL and code again if needed, then call connect_account check once they finish." });
+              }
+              throw new McpToolError("revision_conflict", "The account connection changed during the handshake. Refresh it: call connect_account with action begin (idempotent, returns the current pending step), then action check.");
+            }
+            throw error;
+          }
+        });
+      }
+      // Standing approvals (design D5): the owner's Settings door, in the canonical Flybots shapes. Management preset only
+      // (the usage preset was refused above); a grant is scoped to the principal's own account and carries no arguments or secrets.
+      case "list_standing_approvals": {
+        if (principal.guest === true) return toolError("scope_required", "Standing approvals require a management-preset credential.");
+        if (Object.keys(args).length > 0) return toolError("invalid_arguments", "list_standing_approvals takes no arguments.");
+        return ok({ approvals: service.standingApprovals(principal.userId).map(view => canonicalStandingView(view, standingAgentName(context, principal.userId, view.agentId))) });
+      }
+      case "set_standing_approval": {
+        if (principal.guest === true) return toolError("scope_required", "Standing approvals require a management-preset credential.");
+        const parsed = parseStandingSetArgs(args, principal.userId);
+        if (!parsed.ok) return toolError(parsed.code, parsed.message);
+        const view = service.setStandingApproval(principal.userId, { agentId: parsed.agentId, tool: parsed.tool, ...(parsed.ttlMs === undefined ? {} : { ttlMs: parsed.ttlMs }) });
+        return ok({ approval: canonicalStandingView(view, standingAgentName(context, principal.userId, view.agentId)) });
+      }
+      case "revoke_standing_approval": {
+        if (principal.guest === true) return toolError("scope_required", "Standing approvals require a management-preset credential.");
+        const approvalId = requireString(args.approvalId, "approvalId", 1, 128);
+        if (!service.revokeStandingApproval(principal.userId, approvalId)) return toolError("not_found", "Standing approval not found.");
+        return ok({ revoked: true, approvalId });
+      }
+      case "propose_channel_bind": {
+        if (principal.anonymous === true || principal.guest === true) return toolError("auth_required", "Channel binding requires a personal mcp-scoped token.");
+        const connectionId = requireString(args.connectionId, "connectionId", 1, 512);
+        const conversationId = requireString(args.conversationId, "conversationId", 1, 512);
+        const ref = parseAgentRef(args.agentRef);
+        if (ref === null) throw new McpToolError("invalid_arguments", "agentRef must be `<ownerAccountId>/<agentId>`.");
+        // Only the owner's own Agent; a foreign ref is refused (the gate refuses it too on the chat/app door).
+        if (ref.ownerAccountId !== principal.userId) return toolError("forbidden", "Only the owner's own Agent can be bound to a conversation.");
+        // The bind applies ONLY on the owner-approved re-run. `ownerConfirmed` is host-only, never read from arguments,
+        // so a model cannot bypass the card by passing it. On any door without approval the call is held, never applied.
+        if (context.ownerConfirmed !== true) {
+          return toolError("confirmation_required", "Binding a conversation to an Agent needs the owner's approval. It is applied after they approve; do not repeat the call.");
         }
-        if (action === "check" || action === "revoke") {
-          const view = (action === "check" ? await context.accounts.check(principal.userId, provider) : await context.accounts.revoke(principal.userId, provider)) as
-            { state?: unknown; checkedAt?: unknown; identity?: { displayName?: unknown } | null };
-          return ok({ provider, action, state: view.state ?? null, checkedAt: view.checkedAt ?? null,
-            ...(view.identity != null && typeof view.identity.displayName === "string" ? { identity: view.identity.displayName } : {}) });
-        }
-        throw new McpToolError("invalid_arguments", "action must be begin, check or revoke.");
+        return ok(service.bindChannelConversation(principal.userId, { connectionId, conversationId, agentId: ref.agentId }));
       }
       default:
         if (OPERATOR_TOOLS.has(name)) {

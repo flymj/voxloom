@@ -18,6 +18,7 @@ import {
   type PersonalAgentView, type PersonalArtifactDownload, type PersonalHttpAuth, type PersonalHttpService, type PersonalTaskFilter, type PersonalTaskView, TeamRevisionConflict,
 } from "./http-contract.ts";
 import type { PersonalProvider } from "./model.ts";
+import type { StandingApprovalView } from "./standing-approvals.ts";
 import type { AgentOwnerRecord } from "./agent-record.ts";
 import { mcpEntryInputSchema, mcpEntryViewSchema } from "./mcp-entry-store.ts";
 import type { RunEventLog } from "./run-events/log-store.ts";
@@ -37,6 +38,27 @@ const TEAMS = "/api/auth/v1/teams";
 const LOOPS = "/api/auth/v1/personal-loops";
 const MCP_SERVERS = "/api/auth/v1/mcp-servers";
 const MEMORY = "/api/auth/v1/personal-memory";
+const STANDING = "/api/auth/v1/standing-approvals";
+/** Standing approvals (D5) are managed only in the owner's own Settings surface; the service implements the port. */
+type StandingHttpPort = {
+  standingApprovals(userId: string): StandingApprovalView[];
+  setStandingApproval(userId: string, input: { agentId: string; tool: string; ttlMs?: number | null | undefined }): StandingApprovalView;
+  revokeStandingApproval(userId: string, standingId: string): boolean;
+  setStandingApprovalExpiry(userId: string, standingId: string, expiresAt: number | null): boolean;
+};
+const standingViewSchema = z.object({
+  standingId: personalUuidSchema, ownerAccountId: z.string().min(1).max(200), agentId: z.string().min(1).max(200),
+  tool: z.string().min(1).max(64), label: z.string().min(1).max(200), createdAt: z.number().int(),
+  expiresAt: z.number().int().nullable(), revokedAt: z.number().int().nullable(), sourceApprovalId: personalUuidSchema.nullable(),
+}).strict() satisfies z.ZodType<StandingApprovalView>;
+const standingSetSchema = z.object({
+  agentId: z.string().min(1).max(200), tool: z.string().min(1).max(64), ttlMs: z.number().int().positive().nullable().optional(),
+}).strict();
+const standingExpirySchema = z.object({ expiresAt: z.number().int().nullable() }).strict();
+// The owner's third card action (D5). The shared contract's decision union widens with its owner; the service already accepts it.
+const personalStandingDecisionSchema = personalDecisionSchema.extend({ decision: z.enum(["approve", "reject", "approve_always"]) });
+// The standing fields of a self-change view (D5) now ride the shared contract schema itself, so the task page parses them directly.
+const taskWithStanding = personalTaskSchema;
 const EVENTS_MAX_LIMIT = 200;
 const EVENTS_DEFAULT_LIMIT = 50;
 const HEADERS = { "cache-control": "no-store", "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" };
@@ -293,6 +315,8 @@ type Route =
   | { kind: "authorize" | "check" | "revoke"; provider: PersonalProvider }
   | { kind: "authSession" | "callback" | "cancelAuth" | "task" | "taskTrace" | "taskEvents" | "taskCollaboration" | "resumeTask" | "replyTask" | "cancelTask" | "publishState" | "publishTask"; id: string }
   | { kind: "decideApproval"; id: string; approvalId: string }
+  | { kind: "standingList" | "standingSet" }
+  | { kind: "standingRevoke" | "standingExpiry"; id: string }
   | { kind: "taskArtifact"; id: string; revisionId: string };
 
 /** Unknown routes/methods are 404; supported routes with noncanonical UUIDs are generic 400. */
@@ -333,6 +357,10 @@ function route(path: string, method: string): Route {
   if (mcpServerTest && method === "POST") return { kind: "mcpServerTest", id: mcpServerTest[1]! };
   if (path === LOOPS && method === "GET") return { kind: "loops" };
   if (path === MEMORY && method === "GET") return { kind: "memoryList" };
+  if (path === STANDING && method === "GET") return { kind: "standingList" };
+  if (path === STANDING && method === "POST") return { kind: "standingSet" };
+  const standingAction = /^\/api\/auth\/v1\/standing-approvals\/([^/]+)\/(revoke|expiry)$/.exec(path);
+  if (standingAction && method === "POST") return { kind: standingAction[2] === "revoke" ? "standingRevoke" : "standingExpiry", id: input(personalUuidSchema, standingAction[1]) };
   const memoryRemember = /^\/api\/auth\/v1\/personal-memory\/([A-Za-z0-9._-]{1,128})\/remember$/.exec(path);
   if (memoryRemember && method === "POST") return { kind: "memoryRemember", agentId: memoryRemember[1]! };
   const memoryAction = /^\/api\/auth\/v1\/personal-memory\/([A-Za-z0-9._-]{1,128})\/([A-Za-z0-9-]{1,128})\/(retire|restore|confirm|forget)$/.exec(path);
@@ -713,15 +741,23 @@ export class PersonalHttp {
       "content-disposition": `attachment; filename="${fallback}"; filename*=UTF-8''${encoded}` } });
   }
 
+  /** The standing-approval port of the service, or unavailable: a service without it (an older wiring) fails closed, never guesses. */
+  #standing(): StandingHttpPort {
+    const port = this.service as PersonalHttpService & Partial<StandingHttpPort>;
+    if (typeof port.standingApprovals !== "function" || typeof port.setStandingApproval !== "function"
+      || typeof port.revokeStandingApproval !== "function" || typeof port.setStandingApprovalExpiry !== "function") fail("unavailable");
+    return port as StandingHttpPort;
+  }
+
   async handle(request: Request): Promise<Response | null> {
     const url = new URL(request.url);
-    if (![...PLUGIN_HTTP_PREFIXES, ACCOUNTS, SESSIONS, TASKS, AGENTS, AGENT_ENTRIES, MODELS, AGENT_GRANTS, SCHEDULES, TEAMS, LOOPS, MCP_SERVERS, MEMORY, TWIN, TWIN_INSTANCES_PREFIX].some(prefix => url.pathname === prefix || url.pathname.startsWith(prefix + "/"))) return null;
+    if (![...PLUGIN_HTTP_PREFIXES, ACCOUNTS, SESSIONS, TASKS, AGENTS, AGENT_ENTRIES, MODELS, AGENT_GRANTS, SCHEDULES, TEAMS, LOOPS, MCP_SERVERS, MEMORY, STANDING, TWIN, TWIN_INSTANCES_PREFIX].some(prefix => url.pathname === prefix || url.pathname.startsWith(prefix + "/"))) return null;
     try {
       const selected = route(url.pathname, request.method);
       const userId = this.#user(request); // Authenticate before acquiring/reading any body stream.
       const { limit, filter, teamId } = listQuery(url, selected);
       const body = request.method === "GET" ? undefined : await this.#body(request, selected, userId);
-      const taskSchema = personalTaskSchema.refine(value => value.request.userId === userId
+      const taskSchema = taskWithStanding.refine(value => value.request.userId === userId
         && (!("id" in selected) || value.request.requestId === selected.id));
       const sessionSchema = personalAuthSessionSchema.refine(value => !("id" in selected) || value.sessionId === selected.id);
       const reply = <T>(effect: () => Promise<T>, schema: z.ZodType<T>, status = 200) => this.#reply(request, userId, effect, schema, status);
@@ -985,8 +1021,27 @@ export class PersonalHttp {
           return await reply(() => this.service.replyTask(userId, selected.id, data.expectedRevision, data.message), taskSchema);
         }
         case "decideApproval": {
-          const data = input(personalDecisionSchema, body);
-          return await reply(() => this.service.decideApproval(userId, selected.id, selected.approvalId, data.expectedRevision, data.decision), taskSchema);
+          const data = input(personalStandingDecisionSchema, body);
+          const service = this.service as PersonalHttpService & { decideApproval(userId: string, taskId: string, approvalId: string, expectedRevision: number, decision: "approve" | "reject" | "approve_always"): Promise<PersonalTaskView> };
+          return await reply(() => service.decideApproval(userId, selected.id, selected.approvalId, data.expectedRevision, data.decision), taskSchema);
+        }
+        case "standingList": {
+          const port = this.#standing();
+          return await reply(async () => port.standingApprovals(userId), z.array(standingViewSchema).max(200));
+        }
+        case "standingSet": {
+          const port = this.#standing();
+          const data = input(standingSetSchema, body);
+          return await reply(async () => port.setStandingApproval(userId, data), standingViewSchema, 201);
+        }
+        case "standingRevoke": {
+          const port = this.#standing();
+          return await reply(async () => { if (!port.revokeStandingApproval(userId, selected.id)) fail("not_found"); }, z.void(), 204);
+        }
+        case "standingExpiry": {
+          const port = this.#standing();
+          const data = input(standingExpirySchema, body);
+          return await reply(async () => { if (!port.setStandingApprovalExpiry(userId, selected.id, data.expiresAt)) fail("not_found"); }, z.void(), 204);
         }
         case "publishState": return await reply(() => this.service.channelPublishState(userId, selected.id), personalPublishStateSchema);
         case "publishTask": {

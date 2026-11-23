@@ -22,11 +22,11 @@ const context = (over: Record<string, unknown> = {}) => ({
 }) as never;
 
 describe("personal inspection catalog", () => {
-  test("covers all six actions 1:1 with catalogAction", () => {
+  test("covers all seven actions 1:1 with catalogAction", () => {
     const catalog = personalInspectionCatalog();
     expect(catalog.revision).toBe(String(PERSONAL_ACTION_CATALOG_REVISION));
     expect(catalog.actions.map((a) => a.semantic.actionId)).toEqual(IDS);
-    expect(IDS.length).toBe(6);
+    expect(IDS.length).toBe(7);
     for (const action of catalog.actions) {
       const id = action.semantic.actionId as PersonalActionId;
       expect(action.semantic).toEqual(JSON.parse(JSON.stringify(catalogAction(id))));
@@ -54,7 +54,7 @@ describe("personal inspection catalog", () => {
   test("digest is stable, distinct per action, and equals SHA-256 of canonical definition JSON", () => {
     const a = personalInspectionCatalog().actions.map((x) => x.executable.implementationDigest);
     expect(personalInspectionCatalog().actions.map((x) => x.executable.implementationDigest)).toEqual(a);
-    expect(new Set(a).size).toBe(6);
+    expect(new Set(a).size).toBe(7);
     IDS.forEach((id, i) => expect(a[i]).toBe(sha(canonicalJson(personalAdapterDefinition(id)))));
   });
 

@@ -33,7 +33,8 @@ import type { TelemetrySource } from "../telemetry/store.ts";
 import { TEXT_GUARD_KEYS, blockStability, orderInstructionBlocks, type InstructionBlock, type ContextManifest, type AgentDefinition, type AgentSkillRef, type InstallationTextGuards, type RuntimeOutputEvent } from "../domain.ts";
 import { AgentSkillStore } from "../skills/agent-skill-store.ts";
 import { builtinSkillIndex, hostSkillScopeRoots, readBuiltinSkill } from "../skills/host-skills.ts";
-import { materializeExtraSkillScope, type ExtraSkillScope, type SkillOwner } from "../skills/run-skill-scope.ts";
+import { advisoryGroupSearchCandidates, libraryEntriesAt, materializeExtraSkillScope, selectAdvisoryGroupCandidates, type AdvisoryGroupScope, type ExtraSkillScope, type SkillOwner } from "../skills/run-skill-scope.ts";
+import { setSkillSearchSourcesProvider } from "../../node_modules/@aerie/agent-core/src/agent-run/skill-discovery.ts";
 import { mergeDefaultProviderScope } from "../skills/default-provider-skills.ts";
 import { AgentSkillManagerService } from "../skills/agent-skill-manager.ts";
 import { effectiveSkillSourceHosts } from "../config/skill-source-hosts.ts";
@@ -946,6 +947,8 @@ export class RuntimeHost implements CodingRuntimePort {
   readonly #sessionSelection = new Map<string, Promise<void>>();
   readonly #paths: VoxLoomPaths;
   #skillInstallRuns: GroupSkillRunStore | null = null;
+  /** D4: recent runs' group-shared layers, advisory skill.search candidates only (bounded, newest last). */
+  readonly #advisoryGroupScopes: AdvisoryGroupScope[] = [];
   readonly #sessionStore: RuntimeSessionStore;
   readonly #questionMatches = new Map<string, QuestionMatch>();
   readonly #workspaces: Pick<WorkspaceManager, "open">;
@@ -1202,6 +1205,17 @@ export class RuntimeHost implements CodingRuntimePort {
           onError: code => { console.warn(`VoxLoom completion telemetry is incomplete (${telemetryCode(code)}); retained observations are retried at a bounded rate.`); },
         });
         host.#completionTelemetry.start();
+        // D4: feed the runtime's advisory union skill.search. An account worker's data dir belongs to
+        // exactly one owner, so its account library is visible to every run here; the root process keeps
+        // library injection off (its runs span owners) and only attributes per-run group candidates.
+        const advisoryDataDir = options.paths.runtimeDataDir;
+        setSkillSearchSourcesProvider(({ dataDir, introducedNames }) => {
+          if (dataDir !== advisoryDataDir) return {};
+          return {
+            library: process.env.VOXLOOM_ACCOUNT_WORKER === "1" ? libraryEntriesAt(options.paths.root) : [],
+            group: selectAdvisoryGroupCandidates(host.#advisoryGroupScopes, introducedNames),
+          };
+        });
         return host;
       } catch (error) {
         await host.close();
@@ -2528,6 +2542,7 @@ export class RuntimeHost implements CodingRuntimePort {
       this.#chatCompletionDb = null;
       this.#skillInstallRuns?.close();
       this.#skillInstallRuns = null;
+      setSkillSearchSourcesProvider(null);
       activeHost = false;
       unsealShellSecrets();
       releaseGitPolicy?.(); releaseGitPolicy = null;
@@ -2920,6 +2935,7 @@ export class RuntimeHost implements CodingRuntimePort {
       ? { schema_version: "flyclaw.runtime.skill-scope.v1" as const, roots: [] as string[] }
       : new AgentSkillStore(this.#paths.root).scope(input.agentId, input.skills ?? []);
     const extraRoots = this.#extraSkillRoots(input, builtinNames);
+    this.#rememberAdvisoryGroupScope(input);
     let skillScope = mergeDefaultProviderScope(
       this.#builtinSkillRoots(input.message, input.codingTask === true),
       [...customSkillScope.roots, ...extraRoots],
@@ -3359,15 +3375,30 @@ export class RuntimeHost implements CodingRuntimePort {
       taken.add(ref.name);
     }
     if (extra.roots !== undefined) return [...extra.roots];
-    const root = this.#paths.root;
-    const dataRootOf = (owner: SkillOwner): string | null => {
-      if (owner.kind === "platform") return root;
-      // In an account worker the tenant root is `<platform>/users/<accountId>`; in the root process owners sit below it.
-      if (basename(root) === owner.accountId && basename(dirname(root)) === "users") return root;
-      const nested = join(root, "users", owner.accountId);
-      return existsSync(nested) ? nested : null;
-    };
+    const dataRootOf = (owner: SkillOwner): string | null => this.#skillOwnerDataRoot(owner);
     return [...(materializeExtraSkillScope(extra, { dataRootOf, warn: (message) => console.warn(message) }).roots ?? [])];
+  }
+
+  /** The data root holding an owner's skill-library, or null when this process cannot reach it. */
+  #skillOwnerDataRoot(owner: SkillOwner): string | null {
+    const root = this.#paths.root;
+    if (owner.kind === "platform") return root;
+    // In an account worker the tenant root is `<platform>/users/<accountId>`; in the root process owners sit below it.
+    if (basename(root) === owner.accountId && basename(dirname(root)) === "users") return root;
+    const nested = join(root, "users", owner.accountId);
+    return existsSync(nested) ? nested : null;
+  }
+
+  /**
+   * D4: remember this run's group-shared layer as advisory skill.search candidates. Only
+   * name/description/digest/level facts are kept — never snapshot paths — and the provider attributes
+   * them back to runs whose pinned skills overlap the scope, so a single chat sees no group shares.
+   */
+  #rememberAdvisoryGroupScope(input: GenericRunInput): void {
+    const scope = advisoryGroupSearchCandidates(input.extraSkillScope, (owner) => libraryEntriesAt(this.#skillOwnerDataRoot(owner)));
+    if (scope === null) return;
+    this.#advisoryGroupScopes.push(scope);
+    if (this.#advisoryGroupScopes.length > 32) this.#advisoryGroupScopes.shift();
   }
 
   async #prepareRepositoryScope(input: GenericRunInput): Promise<Record<string, unknown> | undefined> {

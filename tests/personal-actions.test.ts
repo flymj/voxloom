@@ -25,6 +25,10 @@ const cases: Array<{
     argv: ["doc", "+search", "--query=release notes", "--limit", "7", "-f", "json"] },
   { actionId: "dws.doc.fetch", args: { node: "Ab_C-42" }, provider: "dws", executable: "dws", effect: "read",
     argv: ["doc", "+fetch", "--node=Ab_C-42", "-f", "json"] },
+  { actionId: "dws.chat.messages", args: { group: "cidAbC42==", start: "2026-10-04T09:00:00+08:00", end: "2026-10-04T10:00:00+08:00", limit: 50 },
+    provider: "dws", executable: "dws", effect: "read",
+    argv: ["chat", "+chat-messages", "--group", "cidAbC42==", "--start", "2026-10-04T09:00:00+08:00", "--end", "2026-10-04T10:00:00+08:00",
+      "--order", "asc", "--page-all", "--page-limit", "3", "--max-items", "50", "--format", "json"] },
   { actionId: "dws.todo.self.create", args: { title: "Review release", dueAt: "2026-10-04T09:30:00+08:00" },
     provider: "dws", executable: "dws", effect: "write",
     argv: ["todo", "+remind", "--task=Review release", "--at=2026-10-04T09:30:00+08:00", "-f", "json"] },
@@ -44,7 +48,7 @@ function digest(args: Record<string, unknown>): string {
 }
 
 describe("personal action catalog and command contracts", () => {
-  test("exposes exactly the six business-only descriptors and required capabilities", () => {
+  test("exposes exactly the seven business-only descriptors and required capabilities", () => {
     const catalog = listPersonalActions();
     expect(catalog.map((item) => item.actionId)).toEqual(cases.map((item) => item.actionId));
     for (const item of cases) {

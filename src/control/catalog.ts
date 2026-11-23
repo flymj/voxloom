@@ -3,6 +3,7 @@ import type { PersonalAgentView, PersonalTaskView } from "../accounts/personal-t
 import type { AgentDefinition, AgentTeam } from "../domain.ts";
 import type { McpEntryView } from "../accounts/personal-tools/mcp-entry-store.ts";
 import { GET_SHARED_INSTRUCTIONS, SET_SHARED_INSTRUCTIONS, SHARED_INSTRUCTIONS_MAX, SHARED_INSTRUCTIONS_SCOPE } from "../accounts/personal-tools/shared-instructions.ts";
+import { STANDING_TOOL_CLASSES } from "../accounts/personal-tools/standing-approvals.ts";
 import { PLATFORM_DEFAULT_MODEL_ID } from "../config/managed-model-selection.ts";
 import type { ControlPrincipal, McpPrincipal } from "./principal.ts";
 
@@ -384,6 +385,11 @@ const TOOL_SPECS: McpToolSpec[] = [
     taskMode: { type: "string", enum: ["conversation", "private_task", "answer_only"] },
     replyMode: { type: "string", enum: ["mention_only", "adaptive"] },
   }, required: ["expectedRevision"], additionalProperties: false } },
+  { name: "propose_channel_bind", description: "Propose binding one discovered channel conversation (a DingTalk group the account's robot has seen but not yet bound) to one of the owner's OWN Agents, so that Agent can answer there. Identifiers only: connectionId and conversationId name the discovered conversation, agentRef is `<ownerAccountId>/<agentId>` of the owner's Agent. This NEVER binds directly: it answers confirmation_required with a host-written proposal (group, robot and target Agent read from host state) and is applied only after the owner approves. Unknown conversation, a foreign Agent or an operator-only target is refused. Rebinding an already-bound conversation stays with the operator/Console.", inputSchema: { type: "object", properties: {
+    connectionId: { type: "string", minLength: 1, maxLength: 512, description: "The account's own robot connection the conversation was discovered on." },
+    conversationId: { type: "string", minLength: 1, maxLength: 512, description: "The discovered conversation id." },
+    agentRef: { type: "string", minLength: 3, maxLength: 260, description: "The owner's own Agent as `<ownerAccountId>/<agentId>`." },
+  }, required: ["connectionId", "conversationId", "agentRef"], additionalProperties: false } },
   { name: "connect_account", description: "Connect, check or revoke the user's own external account (dws = DingTalk workspace, a1, github). `begin` returns the step to relay VERBATIM to the user (verification URL and/or device code, expiry); after the user says it is done, call `check`. Never ask for or accept passwords or tokens in chat.", inputSchema: { type: "object", properties: {
     provider: { type: "string", enum: ["dws", "a1", "github"] }, action: { type: "string", enum: ["begin", "check", "revoke"] },
   }, required: ["provider", "action"], additionalProperties: false } },
@@ -601,6 +607,25 @@ const DISCOVERY_SPECS: McpToolSpec[] = [
 ];
 TOOL_SPECS.push(...DISCOVERY_SPECS);
 
+/**
+ * Standing approvals (design D5): the owner's "always allow this kind" grants. MCP-only and management-preset: a model in a conversation
+ * never sees or calls these — a standing grant is created only by an owner decision on a concrete card, and managed only in the owner's
+ * own Settings surface. They carry no arguments of the approved calls and no secrets.
+ */
+const STANDING_SPECS: McpToolSpec[] = [
+  { name: "list_standing_approvals", description: "The principal's own standing approvals (always-allow grants for one Agent and one low-risk tool class), newest first, active and revoked. Returns {approvals: [{approvalId, ownerAccountId, agentId, toolClass, label, agentName, createdAt, expiresAt, revokedAt, sourceApprovalId}]}.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
+  { name: "set_standing_approval", description: "Create the principal's standing approval for one of their Agents and one eligible low-risk tool class, or refresh the TTL of the active one. Only reversible, non-widening classes are eligible; a grant never carries tool arguments or secrets. ttlSeconds omitted keeps the current expiry; null clears it. ownerAccountId, when given, must be the principal's own account.", inputSchema: { type: "object", properties: {
+    ownerAccountId: { type: "string", minLength: 1, maxLength: 128 },
+    agentId: { type: "string", minLength: 1, maxLength: 200 },
+    toolClass: { type: "string", enum: [...STANDING_TOOL_CLASSES] },
+    ttlSeconds: { type: ["integer", "null"], minimum: 1 },
+  }, required: ["agentId", "toolClass"], additionalProperties: false } },
+  { name: "revoke_standing_approval", description: "Revoke one of the principal's own standing approvals by its approvalId. Takes effect immediately for future calls; already-applied changes keep their receipts.", inputSchema: { type: "object", properties: {
+    approvalId: { type: "string", minLength: 1, maxLength: 128 },
+  }, required: ["approvalId"], additionalProperties: false } },
+];
+TOOL_SPECS.push(...STANDING_SPECS);
+
 export type ControlSurface = "mcp" | "chat";
 export type ControlDomain = "agents" | "knowledge" | "mcp" | "loops" | "tasks" | "server" | "conversations" | "account" | "platform" | "discovery";
 /** What a person would call the part of the product a tool belongs to; `search` filters by it. */
@@ -675,7 +700,8 @@ const DOMAINS: Record<string, ControlDomain> = {
   list_task_artifacts: "tasks", get_task_artifact: "tasks", reply_task: "tasks", cancel_task: "tasks",
   approve_task: "tasks", revoke_task_receipt: "tasks",
   list_conversations: "conversations", open_conversation: "conversations", set_conversation_state: "conversations",
-  set_conversation_mode: "conversations", connect_account: "account",
+  set_conversation_mode: "conversations", propose_channel_bind: "conversations", connect_account: "account",
+  list_standing_approvals: "account", set_standing_approval: "account", revoke_standing_approval: "account",
   [GET_SHARED_INSTRUCTIONS]: "account", [SET_SHARED_INSTRUCTIONS]: "account",
   search: "discovery", invoke: "discovery", add_model_provider: "platform", update_model_provider: "platform", rotate_model_provider_key: "platform", remove_model_provider: "platform", use_discovered_local_model: "platform", connect_t_one: "platform",
   get_integrations: "platform", set_integration_key: "platform", set_web_access: "platform", set_git_hosts: "platform", set_workspace_write_without_sandbox: "platform",
@@ -742,6 +768,7 @@ const REVERSALS: Record<string, Reversal> = {
   open_conversation: create(),
   set_conversation_state: inverse("set_conversation_state", "unbind"),
   set_conversation_mode: inverse("set_conversation_mode"),
+  propose_channel_bind: confirm(),
   // Knowledge jobs and memory
   create_knowledge_base: create(),
   cancel_knowledge_job: inverse("retry_knowledge_job"),
@@ -866,7 +893,12 @@ const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "su
   get_attention_policy: annotation("read", BOTH), set_attention_policy: annotation("write", BOTH),
   list_conversations: annotation("read", BOTH), open_conversation: annotation("write", BOTH),
   set_conversation_state: annotation("write", BOTH), set_conversation_mode: annotation("write", BOTH),
+  propose_channel_bind: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const },
   connect_account: annotation("write", BOTH),
+  // Standing approvals (D5): owner Settings only, never a conversation surface; management preset only.
+  list_standing_approvals: annotation("read", MCP_ONLY),
+  set_standing_approval: annotation("write", MCP_ONLY),
+  revoke_standing_approval: annotation("write", MCP_ONLY),
   search: annotation("read", CHAT_ONLY), invoke: annotation("read", CHAT_ONLY),
   // Every call is a Change (the owner types the token); reached in chat through search/invoke: voxloom_admin is at the Runtime's limit.
   add_mcp_server_with_token: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const, area: "mcp" as const,
@@ -951,7 +983,7 @@ const AREA_OF: Record<string, ControlArea> = {
   list_mcp_servers: "mcp", test_mcp_server: "mcp", add_mcp_server: "mcp", add_mcp_server_with_token: "mcp", add_mcp_server_with_headers: "mcp", add_stdio_mcp_server: "mcp", add_oauth_mcp_server: "mcp", start_mcp_oauth: "mcp", update_mcp_server: "mcp", remove_mcp_server: "mcp",
   list_loops: "schedules", control_loop: "schedules", get_attention_policy: "schedules", set_attention_policy: "schedules",
   list_schedules: "schedules", create_schedule: "schedules", update_schedule: "schedules", pause_schedule: "schedules", resume_schedule: "schedules", delete_schedule: "schedules", run_schedule_now: "schedules",
-  list_conversations: "conversations", open_conversation: "conversations", set_conversation_state: "conversations", set_conversation_mode: "conversations",
+  list_conversations: "conversations", open_conversation: "conversations", set_conversation_state: "conversations", set_conversation_mode: "conversations", propose_channel_bind: "conversations",
   connect_account: "account", [GET_SHARED_INSTRUCTIONS]: "account", [SET_SHARED_INSTRUCTIONS]: "account",
   list_users: "users", set_user_enabled: "users", set_channel_task_permission: "users", set_operator_accounts: "users",
   list_groups: "groups", create_group: "groups", update_group: "groups", delete_group: "groups",
@@ -1073,6 +1105,7 @@ export const MANAGEMENT_MCP_TOOLS: ReadonlySet<string> = new Set([
   "import_a2a_agent", "import_a2a_agent_with_key", "refresh_a2a_agent", "revoke_a2a_invite",
   "remember", "retire_memory", "restore_memory", "forget_memory", "promote_skill_candidate", "dismiss_skill_candidate", "propose_skill_revision", "revert_skill_revision", "dream_now",
   "open_conversation", "set_conversation_state", "set_conversation_mode", "connect_account", "set_attention_policy",
+  "list_standing_approvals", "set_standing_approval", "revoke_standing_approval",
   ...OPERATOR_TOOLS,
 ]);
 

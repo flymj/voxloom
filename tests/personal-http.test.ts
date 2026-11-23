@@ -194,6 +194,7 @@ test("routes every typed internal operation exactly once, using only cookie iden
     [tasks + `/${taskId}/reply`, "POST", { expectedRevision: 3, message: "Orion" }, "replyTask", [taskId, 3, "Orion"], 200],
     [tasks + `/${taskId}/approvals/${approvalId}`, "POST", { expectedRevision: 2, decision: "approve" }, "decideApproval", [taskId, approvalId, 2, "approve"], 200],
     [tasks + `/${taskId}/approvals/${approvalId}`, "POST", { expectedRevision: 2, decision: "reject" }, "decideApproval", [taskId, approvalId, 2, "reject"], 200],
+    [tasks + `/${taskId}/approvals/${approvalId}`, "POST", { expectedRevision: 2, decision: "approve_always" }, "decideApproval", [taskId, approvalId, 2, "approve_always"], 200],
     [tasks + `/${taskId}/cancel`, "POST", {}, "cancelTask", [taskId], 204],
   ];
   for (const [path, method, data, operation, args, status] of cases) {
@@ -1328,4 +1329,63 @@ test("attention: the pacing policy of an Agent or a schedule is read and written
   const conflict = await response(f.http, request(f.alice, agentPath, "PUT", { expectedRevision: 9, inherit: ["mergeWindow"] }));
   expect(conflict.status).toBe(409);
   expect(JSON.stringify(await conflict.json())).not.toContain("SECRET-DETAIL");
+});
+
+import { randomUUID as standingUuid } from "node:crypto";
+import type { StandingApprovalView } from "../src/accounts/personal-tools/standing-approvals.ts";
+
+test("standing approvals (D5) manage the owner's own grants over cookie identity, failing closed without the port", async () => {
+  const f = await fixture();
+  const standingRoot = root + "standing-approvals";
+  // An older wiring without the standing port refuses instead of guessing.
+  expect((await response(f.http, request(f.alice, standingRoot))).status).toBe(503);
+  expect((await response(f.http, request(f.alice, standingRoot, "POST", { agentId: "assistant", tool: "update_config" }))).status).toBe(503);
+  const grants = new Map<string, StandingApprovalView>();
+  const clock = 1000;
+  Object.assign(f.service, {
+    standingApprovals: (userId: string) => [...grants.values()].filter(grant => grant.ownerAccountId === userId),
+    setStandingApproval: (userId: string, input: { agentId: string; tool: string; ttlMs?: number | null }) => {
+      if (input.tool === "delete_agent") throw new PersonalControlError("INVALID_INPUT", "SECRET-DETAIL");
+      const view: StandingApprovalView = {
+        standingId: standingUuid(), ownerAccountId: userId, agentId: input.agentId, tool: input.tool, label: "更新配置",
+        createdAt: clock, expiresAt: input.ttlMs == null ? null : clock + input.ttlMs, revokedAt: null, sourceApprovalId: null,
+      };
+      grants.set(view.standingId, view);
+      return view;
+    },
+    revokeStandingApproval: (userId: string, standingId: string) => {
+      const grant = grants.get(standingId);
+      if (grant === undefined || grant.ownerAccountId !== userId || grant.revokedAt !== null) return false;
+      grant.revokedAt = clock; return true;
+    },
+    setStandingApprovalExpiry: (userId: string, standingId: string, expiresAt: number | null) => {
+      const grant = grants.get(standingId);
+      if (grant === undefined || grant.ownerAccountId !== userId) return false;
+      grant.expiresAt = expiresAt; return true;
+    },
+  });
+  const created = await response(f.http, request(f.alice, standingRoot, "POST", { agentId: "assistant", tool: "update_config", ttlMs: 60_000 }));
+  expect(created.status).toBe(201);
+  const grant = await created.json() as StandingApprovalView;
+  expect(grant).toMatchObject({ ownerAccountId: f.alice.user.userId, agentId: "assistant", tool: "update_config", createdAt: clock, expiresAt: clock + 60_000, revokedAt: null, sourceApprovalId: null });
+  const listed = await response(f.http, request(f.alice, standingRoot));
+  expect(listed.status).toBe(200);
+  expect(await listed.json()).toEqual([grant]);
+  // Grants are owner-scoped: another signed-in account never sees or touches them.
+  expect(await (await response(f.http, request(f.bob, standingRoot))).json()).toEqual([]);
+  expect((await response(f.http, request(f.bob, `${standingRoot}/${grant.standingId}/revoke`, "POST", {}))).status).toBe(404);
+  // Expiry clears to unlimited, then a revoke is immediate and idempotence is refused.
+  expect((await response(f.http, request(f.alice, `${standingRoot}/${grant.standingId}/expiry`, "POST", { expiresAt: null }))).status).toBe(204);
+  expect(grants.get(grant.standingId)?.expiresAt).toBeNull();
+  expect((await response(f.http, request(f.alice, `${standingRoot}/${grant.standingId}/revoke`, "POST", {}))).status).toBe(204);
+  expect(grants.get(grant.standingId)?.revokedAt).toBe(clock);
+  expect((await response(f.http, request(f.alice, `${standingRoot}/${grant.standingId}/revoke`, "POST", {}))).status).toBe(404);
+  // Ineligible tools refuse without leaking the internal detail; malformed input never reaches the port.
+  const refused = await response(f.http, request(f.alice, standingRoot, "POST", { agentId: "assistant", tool: "delete_agent" }));
+  expect(refused.status).toBe(400);
+  expect(JSON.stringify(await refused.json())).not.toContain("SECRET-DETAIL");
+  for (const bad of [{ agentId: "assistant" }, { agentId: "assistant", tool: "update_config", ttlMs: 0 }, { agentId: "assistant", tool: "update_config", surprise: 1 }])
+    expect((await response(f.http, request(f.alice, standingRoot, "POST", bad))).status, JSON.stringify(bad)).toBe(400);
+  expect((await response(f.http, request(f.alice, `${standingRoot}/not-a-uuid/revoke`, "POST", {}))).status).toBe(400);
+  expect((await response(f.http, request(f.alice, `${standingRoot}/${grant.standingId}/expiry`, "POST", { expiresAt: 1.5 }))).status).toBe(400);
 });

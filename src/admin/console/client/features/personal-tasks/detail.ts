@@ -24,10 +24,10 @@ export type DetailTab = "result" | "process" | "collab" | "telemetry";
 type Approval = TaskView["approvals"][number];
 
 const approvalStates = { pending: "待确认", approved: "已批准", consumed: "已使用", rejected: "已拒绝" };
-/** Chinese labels for the six catalog actions. Raw ids are technical records and stay under 执行过程. */
+/** Chinese labels for the seven catalog actions. Raw ids are technical records and stay under 执行过程. */
 const actionLabels: Readonly<Record<string, string>> = {
   "a1.workitem.get": "查看工作项", "a1.ci.run.get": "查看流水线运行", "acode.project.get": "查看代码项目",
-  "dws.doc.search": "搜索文档", "dws.doc.fetch": "读取文档", "dws.todo.self.create": "创建我的待办",
+  "dws.doc.search": "搜索文档", "dws.doc.fetch": "读取文档", "dws.todo.self.create": "创建我的待办", "dws.chat.messages": "读取群消息",
 };
 export const actionLabel = (actionId: string): string => Object.hasOwn(actionLabels, actionId) ? actionLabels[actionId]! : "个人操作";
 const providerName = (provider: string) => provider === "a1" ? "a1 + acode" : "DWS";

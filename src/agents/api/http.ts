@@ -17,6 +17,7 @@ import { apiThreadOf, API_CONVERSATION_ID } from "../../accounts/personal-tools/
 import { createScheduleDeliveryAdapter } from "../../accounts/personal-tools/schedule-delivery-adapter.ts";
 import { describeSchedule, isoWithZone, scheduleDestinationView, type ScheduleDestinationView } from "../../accounts/personal-tools/schedule-store.ts";
 import type { SelfApprovalState } from "../../accounts/personal-tools/self-approvals.ts";
+import { canonicalStandingView, parseStandingSetArgs } from "../../accounts/personal-tools/standing-approvals.ts";
 import type { PersonalTaskView } from "../../accounts/personal-tools/http-contract.ts";
 import { BUNDLE_MEDIA_TYPE, BundleError, KNOWLEDGE_MODES, MEMORY_MODES, type KnowledgeMode, type MemoryMode } from "../bundle/format.ts";
 import { BundleServiceError, type AgentBundleService } from "../bundle/service.ts";
@@ -322,6 +323,7 @@ export class AgentApiHttp {
         }
       }
       if (head === "changes") return await this.changes(request, principal, url, rest);
+      if (head === "standing-approvals") return await this.standingApprovals(request, principal, url, rest);
       if (head === "skills" && rest.length === 1) {
         allow("GET");
         // The owner's skill library, for attaching skills to an Agent through a Change: management preset only; never a path.
@@ -686,8 +688,8 @@ export class AgentApiHttp {
       if (current === null) throw new AgentApiError("not_found", "Change not found.");
       if (request.method === "GET") return json({ change: current });
       const body = await this.body(request, [...AGENT_API_CHANGES.decideFields]);
-      // Never default a decision: an omitted one is not consent.
-      if (body.decision !== "approve" && body.decision !== "reject") throw new AgentApiError("invalid_request", "decision must be approve or reject.");
+      // Never default a decision: an omitted one is not consent. "approve_always" additionally grants a standing approval for the scope (D5).
+      if (body.decision !== "approve" && body.decision !== "reject" && body.decision !== "approve_always") throw new AgentApiError("invalid_request", "decision must be approve, reject or approve_always.");
       const digest = requireString(body.digest, "digest", 1, 128);
       if (digest !== current.digest) throw new AgentApiError("confirmation_mismatch", "digest does not match the change as it was frozen; read it again.");
       if (current.state !== "pending") throw new AgentApiError("revision_conflict", `This change is ${current.state}; it can no longer be decided.`);
@@ -700,7 +702,7 @@ export class AgentApiHttp {
         const problem = ownerFieldsProblem(current.fields, body.fields);
         if (problem !== null) throw new AgentApiError("invalid_request", problem);
         fields = body.fields as Record<string, string>;
-      } else if (body.decision === "approve" && current.fields.length > 0) {
+      } else if (body.decision !== "reject" && current.fields.length > 0) {
         throw new AgentApiError("invalid_request", `Approving this change needs fields: ${current.fields.map(field => field.name).join(", ")}.`);
       }
       return json({ change: await service.decideChange(principal.userId, id, body.decision, fields) });
@@ -709,6 +711,46 @@ export class AgentApiHttp {
       only("POST");
       const undone = await service.undoChange(principal.userId, id);
       return json({ change: undone.change, agentRevision: undone.agentRevision });
+    }
+    throw new AgentApiError("not_found", "Unknown Agent API route.");
+  }
+
+  /**
+   * Standing approvals (design D5): the owner's "always allow this kind" grants, managed in the app's Settings. Management preset and
+   * owner-scoped only; a grant carries no tool arguments and no secret, and revocation takes effect immediately. Both owner doors
+   * (this route and the catalog-invoke tools) emit the same canonical view: {approvals: [...]} / {approval: ...} with approvalId/toolClass.
+   */
+  private async standingApprovals(request: Request, principal: McpPrincipal, url: URL, rest: string[]): Promise<Response> {
+    if (principal.preset !== "management") throw new AgentApiError("scope_required", "This operation requires a management-preset credential.");
+    const { service } = this.options;
+    const [, id, action] = rest;
+    const only = (...methods: string[]): void => { if (!methods.includes(request.method)) throw new AgentApiError("method_not_allowed", `${methods.join(" or ")} is required.`); };
+    const agentName = (agentId: string): string | null => {
+      try { return this.options.context(principal).agents.get(principal.userId, { ownerAccountId: principal.userId, agentId })?.name ?? null; } catch { return null; }
+    };
+    if (rest.length === 1) {
+      only("GET", "POST");
+      if (request.method === "GET") {
+        queryOf(url, []);
+        return json({ approvals: service.standingApprovals(principal.userId).map(view => canonicalStandingView(view, agentName(view.agentId))) });
+      }
+      const body = await this.body(request, ["ownerAccountId", "agentId", "toolClass", "ttlSeconds"]);
+      const parsed = parseStandingSetArgs(body, principal.userId);
+      if (!parsed.ok) throw new AgentApiError(parsed.code === "forbidden" ? "not_granted" : "invalid_request", parsed.message);
+      const view = service.setStandingApproval(principal.userId, { agentId: parsed.agentId, tool: parsed.tool, ...(parsed.ttlMs === undefined ? {} : { ttlMs: parsed.ttlMs }) });
+      return json({ approval: canonicalStandingView(view, agentName(view.agentId)) }, 201);
+    }
+    if (rest.length === 3 && (action === "revoke" || action === "expiry")) {
+      only("POST");
+      if (id === undefined || id === "" || id.length > 128 || id.includes("\u0000")) throw new AgentApiError("not_found", "Standing approval not found.");
+      if (action === "revoke") {
+        if (!service.revokeStandingApproval(principal.userId, id)) throw new AgentApiError("not_found", "Standing approval not found.");
+        return json({ revoked: true });
+      }
+      const body = await this.body(request, ["expiresAt"]);
+      if (!("expiresAt" in body) || (body.expiresAt !== null && !Number.isSafeInteger(body.expiresAt))) throw new AgentApiError("invalid_request", "expiresAt must be an epoch-ms integer or null.");
+      if (!service.setStandingApprovalExpiry(principal.userId, id, body.expiresAt as number | null)) throw new AgentApiError("not_found", "Standing approval not found.");
+      return json({ expiresAt: body.expiresAt });
     }
     throw new AgentApiError("not_found", "Unknown Agent API route.");
   }
