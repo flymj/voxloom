@@ -4,11 +4,12 @@
  */
 export const AGENT_API_PATH = "/api/agent/v1";
 export const AGENT_API_VERSION = { major: 1, revision: 4 } as const;
-export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, changeFields: true, activity: true, models: true, providers: true, schedules: true, chatTimeline: true, steer: true, deliverySteer: true, a2aImport: true, a2aInvites: true, mcpOAuth: true, managedCloudParents: true, qcaOutbound: true } as const;
+export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, changeFields: true, activity: true, models: true, providers: true, schedules: true, chatTimeline: true, steer: true, deliverySteer: true, a2aImport: true, a2aInvites: true, mcpOAuth: true, accountEvents: true, managedCloudParents: true, qcaOutbound: true } as const;
 
 export const AGENT_API_ROUTES = [
   { method: "GET", path: "/meta", auth: false },
   { method: "GET", path: "/agents", auth: true },
+  { method: "GET", path: "/events", auth: true },
   { method: "POST", path: "/managed-cloud/admit", auth: true },
   { method: "POST", path: "/managed-cloud/invoke", auth: true },
   { method: "POST", path: "/managed-cloud/review", auth: true },
@@ -181,6 +182,29 @@ export const AGENT_API_ACTIVITY = {
   previewMaxChars: 2_000,
   summaryMaxChars: 300,
   nameMaxChars: 128,
+} as const;
+/**
+ * Account events (`capabilities.accountEvents`): `GET /events?after=` (or `Last-Event-ID`) is one SSE stream of what changed for the caller's
+ * account, so an app re-reads a list when told to instead of on a timer. Events carry ids and revisions, never content. Frames:
+ * `ready {seq}` first on every stream; `agent.changed {ownerAccountId, agentId, revision|null}`, `models.changed {}`, `change.pending {changeId}`,
+ * `change.settled {changeId, state}`, each with `seq` (the SSE id) and `at`. Resume replays what the per-account ring still holds (newest
+ * `ringMax` events within `ringMs`); an older, future or previous-process cursor gets one `reset {seq}`: re-read everything, continue from `seq`.
+ * Any key may open it; `agent.changed` mirrors `GET /agents` (any key), the other types mirror management-only endpoints and are not sent to a
+ * usage key. `: keepalive` comments every `keepaliveMs`. A reader that falls behind is closed and resumes by cursor.
+ */
+export const AGENT_API_ACCOUNT_EVENTS = {
+  path: "/events",
+  eventTypes: ["agent.changed", "change.pending", "change.settled", "models.changed"],
+  controlTypes: ["ready", "reset"],
+  managementOnly: ["change.pending", "change.settled", "models.changed"],
+  keys: { "agent.changed": ["agentId", "ownerAccountId", "revision"], "change.pending": ["changeId"], "change.settled": ["changeId", "state"], "models.changed": [] },
+  frameKeys: ["at", "seq", "type"],
+  settledStates: ["applied", "approved", "expired", "failed", "rejected", "stale"],
+  resume: ["Last-Event-ID", "after"],
+  ringMax: 1_000,
+  ringMs: 600_000,
+  keepaliveMs: 20_000,
+  subscribersMax: 32,
 } as const;
 export const AGENT_API_SSE = { runEvent: "run", errorEvent: "error", keepaliveMs: 8_000, pollMs: 250, statusMs: 1_000 } as const;
 

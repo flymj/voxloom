@@ -5,7 +5,7 @@
  * JSON `docs/contracts/voxloom-agent-api.v1.json` must equal its output (tests/agent-api-contract.test.ts).
  */
 import {
-  AGENT_API_ACTIVITY, AGENT_API_BUNDLE, AGENT_API_CAPABILITIES, AGENT_API_CHANGES, AGENT_API_CONTEXT_KINDS, AGENT_API_ERROR_BODY, AGENT_API_ERRORS, AGENT_API_LIBRARY_SKILLS, AGENT_API_LIMITS, AGENT_API_META, AGENT_API_MODELS, AGENT_API_PATH, AGENT_API_PROVIDERS, AGENT_API_ROUTES, AGENT_API_SCHEDULES, AGENT_API_SSE, AGENT_API_VERSION,
+  AGENT_API_ACCOUNT_EVENTS, AGENT_API_ACTIVITY, AGENT_API_BUNDLE, AGENT_API_CAPABILITIES, AGENT_API_CHANGES, AGENT_API_CONTEXT_KINDS, AGENT_API_ERROR_BODY, AGENT_API_ERRORS, AGENT_API_LIBRARY_SKILLS, AGENT_API_LIMITS, AGENT_API_META, AGENT_API_MODELS, AGENT_API_PATH, AGENT_API_PROVIDERS, AGENT_API_ROUTES, AGENT_API_SCHEDULES, AGENT_API_SSE, AGENT_API_VERSION,
 } from "../agents/api/contract.ts";
 import { agentPayload } from "../control/catalog.ts";
 import { SUBMIT_FILE_MAX_BYTES, SUBMIT_FILES_MAX, SUBMIT_FILES_MAX_TOTAL } from "../control/task-ops.ts";
@@ -46,6 +46,7 @@ export function buildAgentApiContract() {
     // Present only when the run's model proposed a Change (additive; `selfApprovals` stays as it was).
     runViewOptionalKeys: ["changes"],
     changes: Object.fromEntries(Object.entries(AGENT_API_CHANGES).map(([key, value]) => [key, Array.isArray(value) ? [...value] : value])),
+    accountEvents: JSON.parse(JSON.stringify(AGENT_API_ACCOUNT_EVENTS)),
     activity: Object.fromEntries(Object.entries(AGENT_API_ACTIVITY).map(([key, value]) => [key, Array.isArray(value) ? [...value] : value])),
     models: { rowKeys: [...AGENT_API_MODELS.rowKeys], optionalRowKeys: [...AGENT_API_MODELS.optionalRowKeys], max: AGENT_API_MODELS.max },
     providers: { responseKeys: [...AGENT_API_PROVIDERS.responseKeys], rowKeys: [...AGENT_API_PROVIDERS.rowKeys], discoverStatuses: [...AGENT_API_PROVIDERS.discoverStatuses] },

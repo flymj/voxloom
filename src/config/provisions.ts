@@ -308,6 +308,19 @@ export type SharedProvisionsWriteInput = Omit<WithOptionalKnowledge<SharedVoxLoo
   defaultModel?: DefaultModelProvision | null;
 };
 
+const provisionsWriteListeners = new Set<() => void>();
+/**
+ * Tells `listener` after a provisions write of this process, and after the platform model projection that follows a coordinated
+ * mutation. A hint only (the account event stream re-reads what `GET /models` answers): it runs after the write, never throws into it.
+ */
+export function onProvisionsWritten(listener: () => void): () => void {
+  provisionsWriteListeners.add(listener);
+  return () => { provisionsWriteListeners.delete(listener); };
+}
+function provisionsWritten(): void {
+  for (const listener of [...provisionsWriteListeners]) { try { listener(); } catch { /* never reaches the writer */ } }
+}
+
 export function writeProvisionsRoot(root: string, payload: ProvisionsWriteInput): VoxLoomProvisions {
   const validated = compatibleProvisionsSchema.parse(payload);
   const path = join(root, PROVISIONS_FILE);
@@ -319,6 +332,7 @@ export function writeProvisionsRoot(root: string, payload: ProvisionsWriteInput)
   });
   renameSync(temporary, path);
   chmodSync(path, 0o600);
+  provisionsWritten();
   return validated;
 }
 
@@ -336,6 +350,7 @@ export function writeSharedProvisionsRoot(
   });
   renameSync(temporary, path);
   chmodSync(path, 0o600);
+  provisionsWritten();
   return validated;
 }
 
@@ -436,7 +451,7 @@ export async function mutateProvisionsRoot<T>(
       catch(error){return {status:409,failure:{code:error instanceof Error&&error.message==="platform_default_backup_collision"?"platform_default_backup_collision":"platform_model_in_use",references:sync.affectedPlatformModelReferences(root,change.payload,refs)}};}
       return change;
     });
-    if("payload" in result)await sync.syncPlatformModels({root,references:refs,locked:true,fenced:true});
+    if("payload" in result){await sync.syncPlatformModels({root,references:refs,locked:true,fenced:true});provisionsWritten();}
     return result;
     }finally{release();}
   };

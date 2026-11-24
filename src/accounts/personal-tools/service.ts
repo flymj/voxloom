@@ -6367,6 +6367,9 @@ export class PersonalToolsService implements PersonalHttpService {
    * one whose run's request is gone or was revoked is expired too (it can no longer be decided), and ended ones past their retention go.
    * In memory and cheap; runs at start and from the periodic pass.
    */
+  /** Tells `observer` when an owner's Change enters `pending` or leaves it (any state after `pending`). Ids and states only; never throws into a decision. */
+  observeChanges(observer: ((userId: string, changeId: string, state: SelfApprovalState) => void) | null): void { this.#selfApprovals.observe(observer); }
+
   sweepChanges(now: number = Date.now()): number {
     const expired = this.#selfApprovals.sweep(now);
     for (const { userId, requestId } of this.#selfApprovals.pendingRuns()) {
