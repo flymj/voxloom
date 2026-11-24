@@ -2,7 +2,7 @@ import { API_BASE_PATH, BUNDLE_MEDIA_TYPE, SSE_EVENT_NAMES } from "./constants.t
 import { AgentApiError, errorFromResponse } from "./errors.ts";
 import { readSse } from "./sse.ts";
 import { abortError, sleep } from "./util.ts";
-import type { A2aInvite, A2aInviteInfo, A2aPreviewResult, AgentBackend, AgentExchange, AgentInfo, ChangeInfo, ChangeTool, LibrarySkill, ChangeState, McpOAuthStartResult, McpOAuthStatus, ModelChoice, ProviderDiscoverResult, ProviderListResult, QcaOutboundDelivery, QcaOutboundReview, ScheduleInfo, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunActivity, RunView, StartRunInput } from "./types.ts";
+import type { AccountEventMessage, AccountEventsOptions, A2aInvite, A2aInviteInfo, A2aPreviewResult, AgentBackend, AgentExchange, AgentInfo, ChangeInfo, ChangeTool, LibrarySkill, ChangeState, McpOAuthStartResult, McpOAuthStatus, ModelChoice, ProviderDiscoverResult, ProviderListResult, QcaOutboundDelivery, QcaOutboundReview, ScheduleInfo, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunActivity, RunView, StartRunInput } from "./types.ts";
 
 export interface AgentClientOptions {
   /** Server origin such as `http://127.0.0.1:47821`. */
@@ -108,6 +108,53 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
     }
   }
 
+  async function* accountEvents(opts: AccountEventsOptions = {}): AsyncGenerator<AccountEventMessage> {
+    const { signal } = opts;
+    let cursor: number | null = opts.after ?? null;
+    let failures = 0;
+    for (;;) {
+      if (signal?.aborted) throw abortError(signal);
+      let reason = "the connection closed";
+      let lastError: AgentApiError | null = null;
+      let progressed = false;
+      try {
+        const response = await send("/events", {
+          headers: { accept: "text/event-stream", ...(cursor === null ? {} : { "last-event-id": String(cursor) }) },
+          ...(signal === undefined ? {} : { signal }),
+        });
+        if (response.body === null) throw lost("the response has no body");
+        for await (const message of readSse(response.body)) {
+          let frame: AccountEventMessage;
+          try { frame = JSON.parse(message.data) as AccountEventMessage; } catch { continue; }
+          if (typeof frame?.type !== "string" || typeof frame.seq !== "number" || message.event !== frame.type) continue; // not a frame of this contract
+          progressed = true;
+          if (frame.type === "ready") {
+            // The newest cursor. With a cursor already held the replay that follows covers the gap, so it is neither adopted nor shown again.
+            if (cursor !== null) continue;
+            cursor = frame.seq;
+            yield frame;
+            continue;
+          }
+          // An event at or before the cursor was already delivered; `reset` moves the cursor to the server's newest.
+          if (frame.type !== "reset" && cursor !== null && frame.seq <= cursor) continue;
+          cursor = frame.seq;
+          yield frame;
+        }
+      } catch (error) {
+        if (signal?.aborted) throw abortError(signal);
+        // A server verdict (unauthorized, scope, an old server without the route) is final; transport trouble and 5xx are retried.
+        if (error instanceof AgentApiError && error.status > 0 && error.status < 500) throw error;
+        reason = error instanceof Error ? error.message : String(error);
+        lastError = error instanceof AgentApiError ? error : null;
+      }
+      // A stream that delivered something and then closed is normal (a proxy, a slow-reader close): reconnect at once from the cursor.
+      if (progressed) { failures = 0; await sleep(0, signal); continue; }
+      failures += 1;
+      if (failures >= MAX_STREAM_FAILURES) throw lastError ?? lost(reason);
+      await sleep(delayFor(failures), signal);
+    }
+  }
+
   return {
     meta: async () => ({ backend: "agent-api", ...await json<Meta>("/meta", { auth: false }) }),
     registerQcaOutbound: async target => { await json("/qca-outbound/register", { method: "POST", body: target }); },
@@ -195,6 +242,7 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
       const text = query.toString();
       return await json<RunActivity>(`${runPath(id)}/activity${text === "" ? "" : `?${text}`}`, opts.signal === undefined ? {} : { signal: opts.signal });
     },
+    accountEvents,
     cancel: async (id) => (await json<{ run: RunView }>(`${runPath(id)}/cancel`, { method: "POST" })).run,
   };
 }

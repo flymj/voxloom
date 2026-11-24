@@ -182,6 +182,7 @@ import { handleTelemetryRequest, versionTelemetryErrorResponse } from "../teleme
 import {
   PROVISIONS_STATE_FILE,
   mutateProvisionsRoot,
+  onProvisionsWritten,
   presentProvisions,
   readProvisionsRoot,
   readProvisionsStateRoot,
@@ -196,6 +197,7 @@ import {
 import type { AccountWorkerPool } from "../accounts/worker-manager.ts";
 import { applyAgentModelDefault } from "./agent-model-defaults.ts";
 import { AgentApiHttp, isAgentBundleUpload } from "../agents/api/http.ts";
+import { AccountEventHub } from "../agents/api/account-events.ts";
 import { discoverProviderModels } from "./provider-discover.ts";
 import { resolveEffectiveProviderPatch } from "../control/model-provider-tool.ts";
 import { AgentBundleService } from "../agents/bundle/service.ts";
@@ -294,19 +296,32 @@ function workerAgentCall(workers: AccountWorkerPool, method: "PATCH" | "POST", s
     } finally { clearTimeout(timer); }
   };
 }
-function workerAgentUpdater(workers: AccountWorkerPool): SelfUpdateAgent {
+/** `written`: told after a worker call answered 2xx without being a dry run (the account event stream compares what changed itself; this only says when to look). */
+function workerAgentUpdater(workers: AccountWorkerPool, written: () => void = () => {}): SelfUpdateAgent {
   const call = workerAgentCall(workers, "POST", "/self-apply");
-  return (ownerAccountId, agentId, body) => call(ownerAccountId, agentId, body);
+  return async (ownerAccountId, agentId, body) => {
+    const result = await call(ownerAccountId, agentId, body);
+    if (!body.dryRun && result.status >= 200 && result.status < 300) { try { written(); } catch { /* a hint */ } }
+    return result;
+  };
 }
-function workerAgentRestorer(workers: AccountWorkerPool): SelfRestoreAgent {
+function workerAgentRestorer(workers: AccountWorkerPool, written: () => void = () => {}): SelfRestoreAgent {
   const call = workerAgentCall(workers, "POST", "/restore");
-  return (ownerAccountId, agentId, body) => call(ownerAccountId, agentId, body);
+  return async (ownerAccountId, agentId, body) => {
+    const result = await call(ownerAccountId, agentId, body);
+    if (result.status >= 200 && result.status < 300) { try { written(); } catch { /* a hint */ } }
+    return result;
+  };
 }
 /** Longer than the 75 s archive download bound, so a slow source is reported by the worker instead of cut off here. */
 const HOST_SKILLS_WORKER_TIMEOUT_MS = 150_000;
-function workerAgentSkills(workers: AccountWorkerPool): InvokeAgentSkills {
+function workerAgentSkills(workers: AccountWorkerPool, written: () => void = () => {}): InvokeAgentSkills {
   const call = workerAgentCall(workers, "POST", "/host-skills", HOST_SKILLS_WORKER_TIMEOUT_MS);
-  return (ownerAccountId, agentId, body) => call(ownerAccountId, agentId, body);
+  return async (ownerAccountId, agentId, body) => {
+    const result = await call(ownerAccountId, agentId, body);
+    if (result.status >= 200 && result.status < 300) { try { written(); } catch { /* a hint */ } }
+    return result;
+  };
 }
 const teamAcknowledgedSchema = z.array(z.string().min(1).max(200)).max(20).default([]);
 const teamCreateBodySchema = agentTeamCreateObjectSchema.extend({ acknowledged: teamAcknowledgedSchema }).strict();
@@ -1088,8 +1103,13 @@ export async function startAdminConsole(options: {
   };
   const platformToolLevelOf = mcpRefLevelIn(options.paths);
   const serveWebUi = options.serveWebUi ?? (process.env.VOXLOOM_NO_WEB_UI !== "1");
+  /** The account event stream's hub (`GET /api/agent/v1/events`); account workers have no Agent API, so only the root console uses it. */
+  const agentEvents = new AccountEventHub();
+  const nudgeAgentEvents = (): void => agentEvents.nudge();
+  const stopAgentEvents: Array<() => void> = [];
   const accountContext: ConsoleAccountContext = {
     auth: null, personal: null, a2a: null, workers: null, worker: options.accountWorker === true, serveWebUi,
+    ...(options.accountWorker === true ? {} : { agentEvents }),
     ...(options.accountWorker === true ? {} : { agentHasGroupGrant: (ownerAccountId: string, agentId: string) => registry.accounts().groupsGrantedAgent({ ownerAccountId, agentId }).length > 0 }),
     sources: { paths: options.paths, credentials },
     ...(options.accountWorker === true ? {} : { visibleKnowledgeFor: visibleKnowledgeContextFor, accountAdminFor }),
@@ -1322,7 +1342,7 @@ export async function startAdminConsole(options: {
         }),
         machines: userId => machines.forUser(userId),
         ownerDisplayName: accountId => registry.accounts().getUser(accountId)?.displayName ?? null,
-        ...(accountContext.workers === null ? {} : { updateAgent: workerAgentUpdater(accountContext.workers), restoreAgent: workerAgentRestorer(accountContext.workers), invokeAgentSkills: workerAgentSkills(accountContext.workers) }),
+        ...(accountContext.workers === null ? {} : { updateAgent: workerAgentUpdater(accountContext.workers, nudgeAgentEvents), restoreAgent: workerAgentRestorer(accountContext.workers, nudgeAgentEvents), invokeAgentSkills: workerAgentSkills(accountContext.workers, nudgeAgentEvents) }),
         // DWS accounts: the runtime shares the service's own store. An unconfigured/mismatched binary only shows as "not ready".
         dws: { create: (store) => createDwsProviderRuntime({ platformRoot: personalRoot, store }) },
         execution: { paths: options.paths,
@@ -1775,7 +1795,7 @@ export async function startAdminConsole(options: {
         reconcileKnowledgeProvisions();
         if (workerReconcile !== null) return;
         const pending = Promise.resolve().then(async () => {
-          if (!closed) await accountContext.workers!.reconcile();
+          if (!closed) { await accountContext.workers!.reconcile(); nudgeAgentEvents(); }
         }).catch(() => {}).finally(() => {
           if (workerReconcile === pending) workerReconcile = null;
         });
@@ -1839,6 +1859,7 @@ export async function startAdminConsole(options: {
         runtimeConfig,
         platformRefusal: platformTenantRefusal,
         allowLocalSkillPath: () => isHostEnvMode(),
+        afterCall: nudgeAgentEvents,
       });
       const a2aAdmin: A2aAdminPort = {
         preview: (input) => previewA2aTarget(input),
@@ -2197,7 +2218,14 @@ export async function startAdminConsole(options: {
         return { userId: access.user.userId, displayName: access.user.displayName, preset: access.preset,
           ...(expiresAt === null ? {} : { credentialExpiresAt: expiresAt }), ...(isOperatorAccount(access.user.userId) ? { operator: true as const } : {}) };
       };
+      // Change events: the Change store lives here; every Change entering or leaving `pending` is told to its owner's stream.
+      service.observeChanges((userId, changeId, state) => {
+        agentEvents.publish(userId, state === "pending" ? { type: "change.pending", changeId } : { type: "change.settled", changeId, state });
+      });
+      // Model catalog: a provisions write, then the tenant catalog reconcile; the watcher publishes only once `GET /models` shows the new list.
+      stopAgentEvents.push(onProvisionsWritten(nudgeAgentEvents));
       accountContext.agentApi = new AgentApiHttp({
+        events: agentEvents,
         authenticate: request => mcpBearerPrincipal(request.headers.get("authorization")),
         service,
         context: principal => baseContextFor(principal),
@@ -2414,6 +2442,8 @@ export async function startAdminConsole(options: {
         if (stopPromise) return stopPromise;
         closed = true;
         return stopPromise = (async () => {
+        for (const stopEvents of stopAgentEvents.splice(0)) { try { stopEvents(); } catch { /* shutdown continues */ } }
+        accountContext.agentApi?.close();
         if (reconcileTimer !== null) clearInterval(reconcileTimer);
         if (pumpTimer !== null) clearInterval(pumpTimer);
         // Before anything the Dream uses (the personal service, the Runtime, the registry) goes away.
@@ -2454,6 +2484,8 @@ export async function startAdminConsole(options: {
     };
   } catch (error) {
     closed = true;
+    for (const stopEvents of stopAgentEvents.splice(0)) { try { stopEvents(); } catch { /* shutdown continues */ } }
+    accountContext.agentApi?.close();
     if (reconcileTimer !== null) clearInterval(reconcileTimer);
     if (pumpTimer !== null) clearInterval(pumpTimer);
     await memoryUpkeep?.stop();
@@ -2625,6 +2657,8 @@ interface ConsoleAccountContext {
   mcpInbound?: McpInboundHttp | null;
   /** Owner-door Agent API (`/api/agent/v1`), parent only; same bearer as MCP. */
   agentApi?: AgentApiHttp | null;
+  /** Root only: nudged after a Console write proxied to an account worker, so `GET /events` notices it. */
+  agentEvents?: AccountEventHub;
   /** Root-only reference check shared by personal HTTP/CLI and MCP deletion. */
   agentHasGroupGrant?: ((ownerAccountId: string, agentId: string) => boolean) | undefined;
   workers: AccountWorkerPool | null;
@@ -2897,7 +2931,10 @@ async function handleRequest(
           scoped?.close();
         }
       }
-      return await proxyAccountRequest(request, { auth: accounts.auth, workers: accounts.workers, kind: "console", agentHasGroupGrant: accounts.agentHasGroupGrant });
+      const proxied = await proxyAccountRequest(request, { auth: accounts.auth, workers: accounts.workers, kind: "console", agentHasGroupGrant: accounts.agentHasGroupGrant });
+      // A write the Console made in the account's worker: tell the account event stream to look (it compares what changed itself).
+      if (request.method !== "GET" && request.method !== "HEAD" && proxied.status < 400 && url.pathname.startsWith("/api/admin/v1/")) accounts.agentEvents?.nudge();
+      return proxied;
     }
     return jsonResponse(401, {
       code: "unauthorized",

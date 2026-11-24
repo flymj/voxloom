@@ -29,6 +29,8 @@ export interface TenantToolClientOptions {
   platformRefusal?: (name: string, args: Record<string, unknown>, principal: ControlPrincipal) => ToolOutcome | null;
   /** True only in personal host-env mode; allows localPath library skill installs/updates in direct mode. */
   allowLocalSkillPath?: () => boolean;
+  /** Called after every tenant tool call that did not fail, whatever it did (account event stream: "an Agent may have changed"). Never throws into the call. */
+  afterCall?: () => void;
 }
 
 const WORKER_TIMEOUT_MS = 30_000;
@@ -99,16 +101,20 @@ export function createTenantToolClient(options: TenantToolClientOptions): Intern
     }
   };
 
+  const settled = (outcome: ToolOutcome): ToolOutcome => {
+    if (!outcome.isError) { try { options.afterCall?.(); } catch { /* a hint, never a failure of the call */ } }
+    return outcome;
+  };
   return {
     async invokeInternal(principal, name, args) {
       if (!TENANT_INTERNAL_TOOLS.has(name)) return toolError("unknown_tool", "Unknown tool.");
-      return options.workers === null ? await direct(principal, name, args) : await viaWorker(options.workers, principal, name, args);
+      return settled(options.workers === null ? await direct(principal, name, args) : await viaWorker(options.workers, principal, name, args));
     },
     async invoke(principal, name, args) {
       if (!TENANT_TOOLS.has(name)) return toolError("unknown_tool", "Unknown tool.");
       const refused = options.platformRefusal?.(name, args, principal) ?? null;
       if (refused !== null) return refused;
-      return options.workers === null ? await direct(principal, name, args) : await viaWorker(options.workers, principal, name, args);
+      return settled(options.workers === null ? await direct(principal, name, args) : await viaWorker(options.workers, principal, name, args));
     },
   };
 }

@@ -22,6 +22,7 @@ import type { PersonalTaskView } from "../../accounts/personal-tools/http-contra
 import { BUNDLE_MEDIA_TYPE, BundleError, KNOWLEDGE_MODES, MEMORY_MODES, type KnowledgeMode, type MemoryMode } from "../bundle/format.ts";
 import { BundleServiceError, type AgentBundleService } from "../bundle/service.ts";
 import { activityAgentCalls, activityItems, type ActivityAgentCall } from "./activity.ts";
+import { ACCOUNT_EVENTS, AccountEventWatcher, isManagementOnly, openAccountEventStream, parseEventCursor, type AccountEventHub } from "./account-events.ts";
 import { parseContext, renderRunInput, stripRenderedContext } from "./context.ts";
 import {
   AGENT_API_ACTIVITY, AGENT_API_BUNDLE, AGENT_API_CAPABILITIES, AGENT_API_CHANGES, AGENT_API_ERRORS, AGENT_API_LIMITS, AGENT_API_MODELS, AGENT_API_PATH, AGENT_API_SSE, AGENT_API_VERSION, AgentApiError, type AgentApiErrorCode,
@@ -89,6 +90,11 @@ export interface AgentApiOptions {
   };
   /** Reported on unauthenticated `GET /meta` in personal `voxloom up` mode (`host` vs `isolated` + detected host CLIs). */
   hostEnvironment?: HostEnvironmentInfo | (() => HostEnvironmentInfo);
+  /**
+   * The account event stream (`GET /events`, `capabilities.accountEvents`). Absent: the route answers
+   * `unavailable`. The host calls `hub.nudge()` after any write the Agent list or model list may show; Change events are published to the hub directly.
+   */
+  events?: AccountEventHub;
   /** Loopback PKCE OAuth manager for personal MCP servers. */
   mcpOAuth?: {
     start(principal: McpPrincipal, serverId: string): Promise<{ serverId: string; authorizationUrl: string; state: string; expiresAt: number }>;
@@ -186,7 +192,10 @@ function rejectUnknown(body: Record<string, unknown>, allowed: readonly string[]
  * process only. Runs are admitted exactly like MCP `submit_task` for an authenticated principal.
  */
 export class AgentApiHttp {
-  constructor(private readonly options: AgentApiOptions) {}
+  readonly #watcher: AccountEventWatcher | null;
+  constructor(private readonly options: AgentApiOptions) {
+    this.#watcher = options.events === undefined ? null : new AccountEventWatcher(options.events);
+  }
 
   /** The run view, plus the Changes the run's model proposed when there are any (additive; `selfApprovals` is unchanged). */
   private run(view: PersonalTaskView, userId: string): Record<string, unknown> {
@@ -218,6 +227,9 @@ export class AgentApiHttp {
     });
   }
 
+  /** Stops the account event watcher's timers (host shutdown). Open streams end with their connections. */
+  close(): void { this.#watcher?.stop(); }
+
   async handle(request: Request): Promise<Response | null> {
     const url = new URL(request.url);
     if (url.pathname !== AGENT_API_PATH && !url.pathname.startsWith(`${AGENT_API_PATH}/`)) return null;
@@ -245,6 +257,10 @@ export class AgentApiHttp {
         allow("POST");
         if (principal.preset !== "management") throw new AgentApiError("scope_required", "Managed cloud turns require a management-preset credential.");
         return await this.managedCloud(request, principal, id);
+      }
+      if (rest.length === 1 && head === "events") {
+        allow("GET");
+        return await this.accountEvents(request, principal, url);
       }
       if (rest.length === 1 && head === "agents") {
         allow("GET");
@@ -841,6 +857,31 @@ export class AgentApiHttp {
     }
     const agent = requests[requests.length - 1]!.agent;
     return json({ conversation: { id, agent: { ownerAccountId: agent.ownerAccountId, agentId: agent.agentId } }, runs });
+  }
+
+  /**
+   * `GET /events`: this account's change hints as SSE. Any credential may open it; what it receives follows the endpoint each event mirrors
+   * (`agent.changed` ~ `GET /agents`, any key; `models.changed` ~ `/models` and `change.*` ~ `/changes`, management preset only).
+   */
+  private async accountEvents(request: Request, principal: McpPrincipal, url: URL): Promise<Response> {
+    const hub = this.options.events;
+    if (hub === undefined || this.#watcher === null) throw new AgentApiError("unavailable", "This VoxLoom does not offer an account event stream.");
+    queryOf(url, ["after"]);
+    let after: number | null;
+    try { after = parseEventCursor(request.headers.get("last-event-id"), url.searchParams.get("after")); }
+    catch (error) { throw new AgentApiError("invalid_request", error instanceof Error ? error.message : "The resume position is invalid."); }
+    if (hub.subscribers(principal.userId) >= ACCOUNT_EVENTS.subscribersMax) throw new AgentApiError("unavailable", "Too many event streams are open for this account; close one and retry.");
+    // The baseline of what the lists show is read before the first frame, so a change after `ready` is always an event.
+    const { options } = this;
+    const modelPrincipal: McpPrincipal = { ...principal, preset: "management" };
+    await this.#watcher.watch(principal.userId, {
+      agents: () => new Map(listAgentPayloads(options.context(principal), principal).flatMap(row =>
+        typeof row.ownerAccountId === "string" && typeof row.agentId === "string" && typeof row.revision === "number" ? [[`${row.ownerAccountId}/${row.agentId}`, row.revision] as const] : [])),
+      models: async () => options.models === undefined ? null : JSON.stringify(await options.models(modelPrincipal)),
+    });
+    const management = principal.preset === "management";
+    const body = openAccountEventStream({ hub, accountId: principal.userId, after, accept: type => management || !isManagementOnly(type), signal: request.signal });
+    return new Response(body, { headers: { ...SECURITY_HEADERS, "content-type": "text/event-stream; charset=utf-8", "x-accel-buffering": "no" } });
   }
 
   private async events(request: Request, principal: McpPrincipal, taskId: string, url: URL): Promise<Response> {
