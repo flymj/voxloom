@@ -79,7 +79,7 @@ export interface AgentApiOptions {
     list(): { revision: number; defaultModel: { providerId: string; model: string } | null; providers: AgentApiProviderSummary[] };
     discover(providerId: string): Promise<AgentApiProviderDiscoverResult | null>;
   };
-  a2aInvite?(principal: McpPrincipal, agentId: string, revision: number, authorized: () => boolean): Promise<{ address: string; key: string; expiresAt: number; tokenId?: string; certPin?: string }>;
+  a2aInvite?(principal: McpPrincipal, agentId: string, revision: number, authorized: () => boolean, ssh?: boolean): Promise<{ address: string; key: string; expiresAt: number; tokenId?: string; certPin?: string }>;
   /** Preview an external A2A Agent Card URL and optionally verify an access key without creating any remote task. */
   a2aPreview?(input: { cardUrl: string; token?: string; certPin?: string; allowPrivate?: boolean }): Promise<A2aPreviewResult>;
   /** List and revoke A2A sharing invites owned by the caller. */
@@ -257,13 +257,14 @@ export class AgentApiHttp {
           throw new AgentApiError("not_found", "Agent not found.");
         }
         if (this.options.a2aInvite === undefined) throw new AgentApiError("unavailable", "This VoxLoom does not have a personal A2A listener.");
-        const body = await this.body(request, ["expectedRevision"]);
+        const body = await this.body(request, ["expectedRevision", "ssh"]);
+        if (body.ssh !== undefined && typeof body.ssh !== "boolean") throw new AgentApiError("invalid_request", "ssh must be a boolean.");
         const authorized = () => {
           const current = this.options.authenticate(request);
           return current?.userId === principal.userId && current.preset === "management";
         };
         if (!authorized()) throw new AgentApiError("unauthorized", "Sign in again before publishing an Agent.");
-        return json(await this.options.a2aInvite(principal, action, requireRevision(body.expectedRevision, "expectedRevision"), authorized), 201);
+        return json(await this.options.a2aInvite(principal, action, requireRevision(body.expectedRevision, "expectedRevision"), authorized, body.ssh === true), 201);
       }
       if (head === "agents" && rest.length === 4 && approvalId === "exchanges") {
         allow("GET");

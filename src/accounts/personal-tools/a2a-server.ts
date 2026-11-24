@@ -36,9 +36,10 @@ export interface A2aInboundServerOptions {
   store: A2aInboundStore;
   /** The key holder's own view of the Agent (policy gate input); null when the holder may not use it any more. */
   resolveAgent: (userId: string, ref: AgentGrantRef) => PersonalAgentView | null;
-  authenticate: (request: Request) => A2aClientIdentity | null;
+  authenticate: (request: Request, origin: string) => A2aClientIdentity | null;
   /** The enabled account's published local Agent with this id, if any. */
-  publishedAgent: (agentId: string) => A2aPublishedAgent | null;
+  publishedAgent: (agentId: string, origin: string) => A2aPublishedAgent | null;
+  privateCardOrigin?: string;
   now?: () => number;
   /** How long a publishedAgent lookup is reused (it scans tenant registries). 0 disables the cache. */
   publishedTtlMs?: number;
@@ -73,7 +74,7 @@ const TEXT = {
 } as const;
 
 class ClientUser implements User {
-  constructor(readonly tokenId: string, readonly userId: string, readonly agents: readonly AgentGrantRef[]) {}
+  constructor(readonly tokenId: string, readonly userId: string, readonly agents: readonly AgentGrantRef[], readonly ssh = false) {}
   get isAuthenticated(): boolean { return true; }
   /** The SDK scopes its event buses by this name, so it is the key id. */
   get userName(): string { return this.tokenId; }
@@ -405,13 +406,13 @@ export class A2aInboundServer {
     try { return this.#options.store.isActiveRequest(requestId, this.#now() - PROJECTION_RETENTION_MS); } catch { return true; }
   }
 
-  async handle(request: Request): Promise<Response | null> {
+  async handle(request: Request, origin = this.#options.origin): Promise<Response | null> {
     const url = new URL(request.url);
     if (!url.pathname.startsWith("/a2a/")) return null;
     const card = /^\/a2a\/agents\/([^/]+)\/\.well-known\/agent-card\.json$/u.exec(url.pathname);
-    if (card !== null) return request.method === "GET" ? this.#card(card[1]!) : plain(405);
+    if (card !== null) return request.method === "GET" ? this.#card(request, card[1]!, origin) : plain(405);
     const rpc = /^\/a2a\/agents\/([^/]+)$/u.exec(url.pathname);
-    if (rpc !== null) return request.method === "POST" ? await this.#rpc(request, rpc[1]!) : plain(405);
+    if (rpc !== null) return request.method === "POST" ? await this.#rpc(request, rpc[1]!, origin) : plain(405);
     const link = LINK_TOKEN.exec(url.pathname);
     if (link !== null) return request.method === "GET" ? this.#download(link[1]!) : plain(405);
     return plain(404);
@@ -434,36 +435,41 @@ export class A2aInboundServer {
       "Content-Length": String(bytes.byteLength), "Content-Disposition": `attachment; filename="${safeName}"` } });
   }
 
-  #lookup(agentId: string): A2aPublishedAgent | null {
+  #lookup(agentId: string, origin = this.#options.origin): A2aPublishedAgent | null {
     if (!AGENT_ID.test(agentId)) return null;
     const ttl = this.#options.publishedTtlMs ?? 5_000;
     const now = this.#now();
-    const cached = this.#published.get(agentId);
+    const key = `${origin}/${agentId}`;
+    const cached = this.#published.get(key);
     if (cached !== undefined && now - cached.at < ttl) return cached.value;
     let value: A2aPublishedAgent | null = null;
-    try { value = this.#options.publishedAgent(agentId); } catch { value = null; }
-    if (value !== null && (value.view.kind !== "local" || !value.view.a2aPublished)) value = null;
+    try { value = this.#options.publishedAgent(agentId, origin); } catch { value = null; }
+    if (value !== null && (value.view.kind !== "local" || (!value.view.a2aPublished && origin !== this.#options.privateCardOrigin))) value = null;
     if (ttl > 0) {
       if (this.#published.size >= 1024) this.#published.clear();
-      this.#published.set(agentId, { at: now, value });
+      this.#published.set(key, { at: now, value });
     }
     return value;
   }
 
-  #card(agentId: string): Response {
-    const published = this.#lookup(agentId);
+  #card(request: Request, agentId: string, origin: string): Response {
+    const published = this.#lookup(agentId, origin);
     if (published === null) return plain(404);
-    return Response.json(this.#bundle(agentId, published).card, { headers: HEADERS });
+    if (origin === this.#options.privateCardOrigin) {
+      const client = this.#options.authenticate(request, origin);
+      if (!client?.agents.some(ref => ref.ownerAccountId === published.ownerAccountId && ref.agentId === agentId)) return plain(404);
+    }
+    return Response.json(this.#cardOf(agentId, published.view, origin), { headers: HEADERS });
   }
 
-  #cardOf(agentId: string, view: PersonalAgentView): AgentCard {
+  #cardOf(agentId: string, view: PersonalAgentView, origin = this.#options.origin): AgentCard {
     // The remote caller is another party: the card carries the owner-written fields only, never skills, knowledge or tools.
     const peer = peerCardOf({ ownerAccountId: view.ownerAccountId, agentId, name: view.name, serviceProfile: view.serviceProfile }, { ownerDisplayName: "", viewer: "other" });
     const description = publicCapabilitySummary(peer);
     const tags = [...new Set([peer.specialty, ...peer.strengths].filter(tag => tag !== ""))];
     return {
       name: view.name, description, version: String(view.revision), provider: undefined, documentationUrl: undefined,
-      supportedInterfaces: [{ url: `${this.#options.origin}/a2a/agents/${agentId}`, protocolBinding: "JSONRPC", protocolVersion: "1.0", tenant: "" }],
+      supportedInterfaces: [{ url: `${origin}/a2a/agents/${agentId}`, protocolBinding: "JSONRPC", protocolVersion: "1.0", tenant: "" }],
       capabilities: { streaming: true, pushNotifications: false, extensions: [], extendedAgentCard: false },
       securitySchemes: { bearer: { scheme: { $case: "httpAuthSecurityScheme", value: { description: "VoxLoom A2A access key", scheme: "bearer", bearerFormat: "vlu" } } } },
       securityRequirements: [{ schemes: { bearer: { list: [] } } }],
@@ -493,10 +499,10 @@ export class A2aInboundServer {
     void this.#options.service.cancelTask(record.userId, record.requestId).catch(() => undefined);
   }
 
-  async #rpc(request: Request, agentId: string): Promise<Response> {
-    const client = this.#options.authenticate(request);
+  async #rpc(request: Request, agentId: string, origin: string): Promise<Response> {
+    const client = this.#options.authenticate(request, origin);
     if (client === null) return new Response(null, { status: 401, headers: { ...HEADERS, "WWW-Authenticate": "Bearer" } });
-    const published = this.#lookup(agentId);
+    const published = this.#lookup(agentId, origin);
     if (published === null || !client.agents.some(ref => ref.ownerAccountId === published.ownerAccountId && ref.agentId === agentId)) return plain(403);
     if (!(request.headers.get("content-type") ?? "").toLowerCase().startsWith("application/json")) return plain(415);
     const declared = Number(request.headers.get("content-length") ?? "0");
@@ -518,7 +524,7 @@ export class A2aInboundServer {
     const headers: Record<string, string> = {};
     request.headers.forEach((value, key) => { if (key !== "authorization" && key !== "cookie") headers[key] = value; });
     const context = defaultServerCallContextBuilder({
-      extensions: undefined, user: new ClientUser(client.tokenId, client.userId, client.agents), headers,
+      extensions: undefined, user: new ClientUser(client.tokenId, client.userId, client.agents, origin === this.#options.privateCardOrigin), headers,
       ...(request.headers.get("A2A-Version") ? { requestedVersion: request.headers.get("A2A-Version")! } : {}),
     });
     try { validateVersion(context.requestedVersion, bundle.card, "JSONRPC"); }
@@ -737,7 +743,7 @@ class Projector implements AgentExecutor {
     const plans = await this.#plan(message);
     if (body === "" && !plans.some(plan => plan.file !== null)) return this.#end(bus, task, TaskState.TASK_STATE_REJECTED, plans.length === 0 ? TEXT.textOnly : TEXT.attachments);
     const view = this.server.resolve(client.userId, this.agent);
-    if (view === null || !view.a2aPublished) return this.#end(bus, task, TaskState.TASK_STATE_REJECTED, TEXT.notAdmitted);
+    if (view === null || (!view.a2aPublished && !client.ssh)) return this.#end(bus, task, TaskState.TASK_STATE_REJECTED, TEXT.notAdmitted);
     const imported = this.#publish(plans, ctx, client.userId);
     const text = [body, imported.section].filter(chunk => chunk !== "").join("\n\n");
     let admitted: PersonalTaskView;

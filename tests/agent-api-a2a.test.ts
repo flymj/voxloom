@@ -23,7 +23,7 @@ test.skipIf(!featureEnabled("a2a"))("publishes only an owned Agent and issues a 
     execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost", "-keyout", keyFile, "-out", certFile], { stdio: "ignore" });
     cert = readFileSync(certFile);
     publicOrigin = `https://localhost:${port}`;
-    return { origin: publicOrigin, port, tls: { cert, key: readFileSync(keyFile) }, ownerId };
+    return { origin: publicOrigin, hostname: "127.0.0.1", port, tls: { cert, key: readFileSync(keyFile) }, ownerId };
   } });
   writeSettings(f.paths, { operatorAccounts: [f.alice.user.userId] });
   const token = await f.mcpToken(f.alice);

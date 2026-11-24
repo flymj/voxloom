@@ -705,6 +705,7 @@ export async function startAdminConsole(options: {
    */
   memoryUpkeep?: true | MemoryUpkeepSeams;
   a2aIngress?: PersonalA2aIngress & { ownerId: string };
+  sshA2aIngress?: PersonalA2aIngress & { ownerId: string };
   /** Personal `voxloom up` host-environment mode (`host` vs `isolated`) and read-only `PATH` detected host CLIs. */
   hostEnvironment?: import("../personal/host-tools-probe.ts").HostEnvironmentInfo;
   /** Serve the built-in browser Console/Workbench Web UI (`false` via `--no-web-ui` or `VOXLOOM_NO_WEB_UI=1`). */
@@ -1731,31 +1732,35 @@ export async function startAdminConsole(options: {
         const resolver = agentResolver;
         const catalog = accountContext.catalog;
         const accounts = registry.accounts();
+        const defaultIngress = options.a2aIngress ?? options.sshA2aIngress;
         const a2aOrigin = options.a2aIngress?.origin ?? origin;
         const a2a = accountContext.a2a = new A2aInboundServer({
           origin: a2aOrigin, service, store: service.a2aInbound(),
-          authenticate: (request) => {
+          ...(options.sshA2aIngress === undefined ? {} : { privateCardOrigin: options.sshA2aIngress.origin }),
+          authenticate: (request, audience) => {
             const raw = /^Bearer ([^\s]+)$/u.exec(request.headers.get("authorization") ?? "")?.[1];
-            return raw === undefined ? null : accounts.getA2aAccessToken(raw, a2aOrigin);
+            return raw === undefined ? null : accounts.getA2aAccessToken(raw, audience);
           },
           resolveAgent: (userId, ref) => resolver?.get(userId, ref) ?? null,
-          publishedAgent: (agentId) => {
+          publishedAgent: (agentId, audience) => {
             for (const row of catalog?.rows() ?? []) {
-              if (row.agentId !== agentId || !row.enabled || row.kind !== "local" || !row.a2aPublished) continue;
-              if (options.a2aIngress !== undefined && row.ownerAccountId !== options.a2aIngress.ownerId) continue;
+              if (row.agentId !== agentId || !row.enabled || row.kind !== "local" || (!row.a2aPublished && audience !== options.sshA2aIngress?.origin)) continue;
+              if (defaultIngress !== undefined && row.ownerAccountId !== defaultIngress.ownerId) continue;
               return { ownerAccountId: row.ownerAccountId, view: { ownerAccountId: row.ownerAccountId, agentId: row.agentId, revision: row.revision, name: row.name,
                 access: row.pzoneAccess, serviceProfile: row.serviceProfile, kind: row.kind, a2aCardUrl: row.a2aCardUrl === "" ? null : row.a2aCardUrl, a2aAuth: row.a2aAuth, a2aPublished: row.a2aPublished, maxTaskRuntimeSeconds: row.maxTaskRuntimeSeconds } };
             }
             return null;
           },
         });
-        if (options.a2aIngress !== undefined) {
-          const { port, tls } = options.a2aIngress;
+        for (const configured of [options.a2aIngress, options.sshA2aIngress]) {
+          if (configured === undefined) continue;
+          const { hostname, port, tls } = configured;
           const ingress = Bun.serve({
-            hostname: "0.0.0.0", port, tls, maxRequestBodySize: MAX_BODY_BYTES, idleTimeout: 0,
-            async fetch(request) { return await a2a.handle(request) ?? new Response(null, { status: 404 }); },
+            hostname, port, tls, maxRequestBodySize: MAX_BODY_BYTES, idleTimeout: 0,
+            async fetch(request) { return await a2a.handle(request, configured.origin) ?? new Response(null, { status: 404 }); },
           });
-          stopA2aIngress = async () => { await ingress.stop(true); };
+          const stopPrevious = stopA2aIngress;
+          stopA2aIngress = async () => { await ingress.stop(true); await stopPrevious?.(); };
         }
         // An inbound task's run events stay on disk until the A2A projection has delivered the terminal.
         service.setRunEventRetain(taskId => a2a.retains(taskId));
@@ -2238,8 +2243,9 @@ export async function startAdminConsole(options: {
             return found === undefined ? null : await discoverProviderModels(found);
           },
         },
-        ...(options.a2aIngress === undefined || stopA2aIngress === null ? {} : { a2aInvite: async (principal: McpPrincipal, agentId: string, revision: number, authorized: () => boolean) => {
-          const sharing = options.a2aIngress!;
+        ...(stopA2aIngress === null ? {} : { a2aInvite: async (principal: McpPrincipal, agentId: string, revision: number, authorized: () => boolean, ssh?: boolean) => {
+          const sharing = ssh ? options.sshA2aIngress : options.a2aIngress;
+          if (sharing === undefined) throw new AgentApiError("unavailable", "The requested personal A2A listener is disabled.");
           if (principal.userId !== sharing.ownerId || !agentResolver?.ownsAgent(principal.userId, agentId)) {
             throw new AgentApiError("not_found", "Agent not found.");
           }
@@ -2249,7 +2255,7 @@ export async function startAdminConsole(options: {
             throw new AgentApiError("not_granted", "Only an enabled local Agent can be shared.");
           }
           if (agent.revision !== revision) throw new AgentApiError("revision_conflict", "This Agent has changed. Reopen the share dialog.");
-          if (!agent.a2aPublished) {
+          if (!ssh && !agent.a2aPublished) {
             if (accountContext.workers !== null) {
               const publish = workerAgentCall(accountContext.workers, "POST", "/owner-apply");
               const result = await publish(principal.userId, agentId, {

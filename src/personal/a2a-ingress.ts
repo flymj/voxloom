@@ -3,6 +3,7 @@ import { featureEnabled } from "../config/features.ts";
 
 export interface PersonalA2aIngress {
   origin: string;
+  hostname: string;
   port: number;
   tls: { cert: Buffer; key: Buffer };
 }
@@ -17,7 +18,18 @@ export function personalA2aIngress(env: Record<string, string | undefined>): Per
   const cert = env.VOXLOOM_PERSONAL_A2A_CERT;
   const key = env.VOXLOOM_PERSONAL_A2A_KEY;
   if (cert === undefined || key === undefined) throw new Error("The personal A2A listener needs its TLS certificate and key.");
-  return { origin: url.origin, port: Number(url.port), tls: { cert: readFileSync(cert), key: readFileSync(key) } };
+  const hostname = url.hostname === "127.0.0.1" ? url.hostname : "0.0.0.0";
+  return { origin: url.origin, hostname, port: Number(url.port), tls: { cert: readFileSync(cert), key: readFileSync(key) } };
+}
+
+export function personalSshA2aIngress(env: Record<string, string | undefined>): PersonalA2aIngress | undefined {
+  const address = env.VOXLOOM_PERSONAL_SSH_A2A_ORIGIN;
+  if (address === undefined || !featureEnabled("a2a")) return undefined;
+  if (new URL(address).hostname !== "127.0.0.1") throw new Error("The SSH A2A listener requires an IPv4 loopback origin.");
+  return personalA2aIngress({ ...env, VOXLOOM_PERSONAL_A2A_ORIGIN: address,
+    VOXLOOM_PERSONAL_A2A_CERT: env.VOXLOOM_PERSONAL_SSH_A2A_CERT ?? env.VOXLOOM_PERSONAL_A2A_CERT,
+    VOXLOOM_PERSONAL_A2A_KEY: env.VOXLOOM_PERSONAL_SSH_A2A_KEY ?? env.VOXLOOM_PERSONAL_A2A_KEY,
+  });
 }
 
 export function consoleA2aIngress(env: Record<string, string | undefined>, hostname: string): (PersonalA2aIngress & { ownerId: string }) | undefined {
