@@ -3,7 +3,7 @@ import { Role, TaskState, type AgentCard } from "@a2a-js/sdk";
 import { AgentEvent, DefaultRequestHandler, InMemoryTaskStore, JsonRpcTransportHandler, defaultServerCallContextBuilder, validateVersion, type AgentExecutionEvent, type AgentExecutor, type ExecutionEventBus, type RequestContext } from "@a2a-js/sdk/server";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID, X509Certificate } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAgentClient, conversation, run, supportsA2aImport, supportsA2aInvites } from "../sdk/agent-client/src/index.ts";
@@ -15,6 +15,7 @@ import { agentCreateSchema } from "../src/domain.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
 import { featureEnabled } from "../src/config/features.ts";
 import { fixture, gatewayTexts, runFixtureCleanups } from "./agent-api-fixture.ts";
+import { checkedDeliveryAnswer } from "./helpers/checked-delivery.ts";
 
 const tempDirs: string[] = [];
 afterEach(async () => {
@@ -35,6 +36,136 @@ function makeSelfSignedCert(dir: string, cn = "localhost"): { cert: Buffer; key:
   const pin = createHash("sha256").update(new X509Certificate(cert).raw).digest("hex");
   return { cert, key, pin };
 }
+
+test.skipIf(!featureEnabled("a2a"))("SSH-only peers see both Agent Cards and delegate in both directions", async () => {
+  const sshHost = process.env.VOXLOOM_TEST_SSH_HOST;
+  const sshDir = process.env.VOXLOOM_TEST_SSH_DIR;
+  const workerDir = process.env.VOXLOOM_TEST_SSH_PEER;
+  const ssh = sshHost === undefined ? null : ["ssh", "-T", "-o", "RemoteCommand=none", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes"];
+  const localPort = 54823;
+  const remotePort = 54824;
+  async function peer(name: string) {
+    const f = await fixture({
+      ...(process.env.VOXLOOM_TEST_SSH_CONTROL === undefined ? {} : { port: Number(process.env.VOXLOOM_TEST_SSH_CONTROL) }),
+      sshA2aIngress: (root, ownerId) => {
+        const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+        const port = probe.port!;
+        probe.stop(true);
+        const listenPort = process.env.VOXLOOM_TEST_SSH_PORT === undefined ? (ssh === null ? port : localPort) : Number(process.env.VOXLOOM_TEST_SSH_PORT);
+        return { origin: `https://127.0.0.1:${listenPort}`, hostname: "127.0.0.1", port: listenPort, tls: makeSelfSignedCert(root), ownerId };
+      },
+      modelStream: async function* (request) {
+        const delivery = checkedDeliveryAnswer(request.messages, request.tool_schemas);
+        const input = request.messages.find(message => message.role === "user")?.content;
+        const results = request.messages.filter(message => message.role === "tool");
+        const delegate = typeof input === "string" && input.startsWith("Delegate to ");
+        if (delivery !== null || !delegate || results.length >= 2) {
+          const answer = delivery ?? (delegate ? String(results.at(-1)?.content) : `Completed by ${name}`);
+          yield { kind: "model.content.delta", payload: { delta: answer } };
+          yield { kind: "model.stop", payload: { reason: "stop" } };
+          return;
+        }
+        const operation = results.length === 0 ? "list" : "call";
+        const schema = request.tool_schemas.find(value => {
+          const tool = value as { function?: { name?: string }; name?: string };
+          return (tool.function?.name ?? tool.name)?.replace(/[._-]/g, "") === `agentcall${operation}`;
+        }) as { function?: { name?: string }; name?: string } | undefined;
+        expect(schema).toBeDefined();
+        const toolName = (schema!.function?.name ?? schema!.name)!;
+        let args = {};
+        if (operation === "call") {
+          const result = String(results[0]!.content);
+          const list = JSON.parse(result.slice(result.indexOf("{")));
+          expect(list.output).toHaveProperty("targets");
+          const card = list.output.targets.find((target: { name: string }) => target.name === input.slice("Delegate to ".length));
+          expect(card?.agent_id).toBeDefined();
+          args = { target: { agent_id: card.agent_id, owner_account_id: card.owner_account_id }, message: "Do the delegated task", wait_seconds: 30 };
+        }
+        const id = randomUUID();
+        const json = JSON.stringify(args);
+        yield { kind: "model.tool.request.started", payload: { index: 0, call_id: id, name: toolName } };
+        yield { kind: "model.tool.arguments.delta", payload: { index: 0, call_id: id, delta: json } };
+        yield { kind: "model.tool.request.completed", payload: { index: 0, call_id: id, name: toolName, arguments: json } };
+        yield { kind: "model.stop", payload: { reason: "tool_calls" } };
+      },
+    });
+    const token = await f.mcpToken(f.alice);
+    const created = await f.call(token, "create_agent", { idempotencyKey: randomUUID(), name });
+    expect(created.isError).toBe(false);
+    const ref = { ownerAccountId: f.alice.user.userId, agentId: created.payload.agentId as string };
+    const client = createAgentClient({ origin: f.parent.origin, token });
+    const ready = await run(client, { agent: ref, input: "Ready check" });
+    expect(await ready.text()).toContain(`Completed by ${name}`);
+    const invite = await client.createA2aInvite!(ref, 1, { ssh: true });
+    expect(invite.certPin).toBeDefined();
+    return { name, ref, client, invite, origin: f.parent.origin, token };
+  }
+  if (workerDir !== undefined) {
+    const { client: _client, ...contact } = await peer("Remote Agent");
+    const pending = join(workerDir, "pending.json");
+    writeFileSync(pending, JSON.stringify(contact), { mode: 0o600 });
+    const { renameSync } = await import("node:fs");
+    renameSync(pending, join(workerDir, "peer.json"));
+    while (!existsSync(join(workerDir, "stop"))) await Bun.sleep(50);
+    return;
+  }
+  const dir = mkdtempSync(join(tmpdir(), "voxloom-ssh-peer-"));
+  tempDirs.push(dir);
+  if (ssh !== null && sshHost !== undefined) {
+    if (!/^\/tmp\/flybots-a2a\.[A-Za-z0-9]+\/voxloom$/u.test(sshDir ?? "") || !/^[A-Za-z0-9][A-Za-z0-9.-]*$/u.test(sshHost)) throw new Error("Invalid SSH test host or fixture directory");
+  }
+  const local = await peer("Local Agent");
+  async function delegateBoth(contact: Omit<typeof local, "client">) {
+    const remote = { ...contact, client: createAgentClient({ origin: contact.origin, token: contact.token }) };
+    for (const [source, destination] of [[local, remote], [remote, local]] as const) {
+      const { change } = await source.client.createChange!({ tool: "import_a2a_agent_with_key", args: { name: destination.name, cardUrl: destination.invite.address, certPin: destination.invite.certPin } });
+      const result = await source.client.decideChange!(change.changeId, { decision: "approve", digest: change.digest, fields: { bearerToken: destination.invite.key } });
+      expect({ direction: `${source.name} to ${destination.name}`, state: result.state }).toEqual({ direction: `${source.name} to ${destination.name}`, state: "applied" });
+      expect((await source.client.agents()).find(agent => agent.name === destination.name)).toMatchObject({ kind: "a2a", callable: { submitTask: true } });
+      const delegated = await run(source.client, { agent: source.ref, input: `Delegate to ${destination.name}` });
+      const text = await delegated.text();
+      expect(await source.client.getRun(delegated.run.taskId)).toMatchObject({ status: "completed" });
+      expect(text).toContain(`Completed by ${destination.name}`);
+    }
+  }
+  if (ssh !== null && sshHost !== undefined) {
+    const controlPort = 54825;
+    const peerRoot = `${sshDir}/ssh-peer-${randomUUID()}`;
+    const worker = Bun.spawn([...ssh, "-L", `127.0.0.1:${remotePort}:127.0.0.1:${remotePort}`,
+      "-L", `127.0.0.1:${controlPort}:127.0.0.1:${controlPort}`, "-R", `127.0.0.1:${localPort}:127.0.0.1:${localPort}`, sshHost,
+      `cd ${sshDir} && mkdir -p ${peerRoot} && VOXLOOM_TEST_SSH_PEER=${peerRoot} VOXLOOM_TEST_SSH_PORT=${remotePort} VOXLOOM_TEST_SSH_CONTROL=${controlPort} bun test tests/agent-api-a2a-import.test.ts -t 'SSH-only peers'`], { stdout: "ignore", stderr: "inherit" });
+    try {
+      const deadline = Date.now() + 20_000;
+      while (worker.exitCode === null && Date.now() < deadline) {
+        const read = Bun.spawn([...ssh, sshHost, `test -f ${peerRoot}/peer.json && cat ${peerRoot}/peer.json`], { stdout: "pipe", stderr: "ignore" });
+        const data = await new Response(read.stdout).text();
+        if (await read.exited === 0) {
+          await delegateBoth(JSON.parse(data));
+          return;
+        }
+        await Bun.sleep(250);
+      }
+      throw new Error("The SSH fixture did not start before the deadline");
+    } finally {
+      const stop = Bun.spawn([...ssh, sshHost, `touch ${peerRoot}/stop && rm -f ${peerRoot}/peer.json`], { stdout: "ignore", stderr: "ignore" });
+      if (await stop.exited !== 0) worker.kill();
+      await worker.exited;
+    }
+  }
+  const worker = Bun.spawn([process.execPath, "test", import.meta.path, "-t", "SSH-only peers"], {
+    env: { ...process.env, VOXLOOM_TEST_SSH_PEER: dir }, stdout: "ignore", stderr: "inherit",
+  });
+  try {
+    const file = join(dir, "peer.json");
+    const deadline = Date.now() + 15_000;
+    while (!existsSync(file) && worker.exitCode === null && Date.now() < deadline) await Bun.sleep(50);
+    expect(existsSync(file)).toBe(true);
+    await delegateBoth(JSON.parse(readFileSync(file, "utf8")));
+  } finally {
+    writeFileSync(join(dir, "stop"), "");
+    await worker.exited;
+  }
+}, 60_000);
 
 test("domain & net-policy enforce certPin https-only, LAN allowPrivate opt-in, and block metadata/credentials", async () => {
   const validPin = "a".repeat(64);
@@ -167,7 +298,7 @@ test.skipIf(!featureEnabled("a2a"))("symmetric dual-peer A2A flow: preview, secr
       providerCert = generated.cert;
       providerPin = generated.pin;
       providerOrigin = `https://127.0.0.1:${port}`;
-      return { origin: providerOrigin, port, tls: { cert: providerCert, key: generated.key }, ownerId };
+      return { origin: providerOrigin, hostname: "127.0.0.1", port, tls: { cert: providerCert, key: generated.key }, ownerId };
     },
   });
 

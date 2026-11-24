@@ -3003,16 +3003,17 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /**
    * Admits a task an authenticated A2A client (inbound endpoint) asked for. `userId` is the access key's bound account; the caller
-   * has already checked the key's Agent grant and the Agent's published flag. No session: every A2A task is its own conversation.
+   * has already checked the key's Agent grant and the ingress-specific publication policy. Each A2A task starts its own conversation.
    */
   async admitA2aTask(userId: string, input: { source: PersonalRequestSource; agent: PersonalRequestAgent; input: string; idempotencyKey: string }): Promise<PersonalTaskView> {
     if (input.source.provider !== "a2a") fail("INVALID_INPUT");
     if (this.#rehearsal) fail("UNAVAILABLE");
+    const allowEmptyPolicy = this.#resolveAgent(userId, input.agent)?.actionIds.length === 0;
     return this.#admitAndStart(userId, { agent: input.agent, input: input.input, idempotencyKey: input.idempotencyKey }, (data) => {
       const policy = this.#resolveAgent(userId, data.agent);
       if (policy === null) fail("UNAVAILABLE");
       return { policy, source: input.source };
-    }, undefined, undefined, undefined, { requester: { kind: "a2a_key", tokenId: a2aTokenId(input.source.connectionScope) } });
+    }, undefined, undefined, undefined, { allowEmptyPolicy, requester: { kind: "a2a_key", tokenId: a2aTokenId(input.source.connectionScope) } });
   }
 
   /**

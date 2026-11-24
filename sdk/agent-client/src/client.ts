@@ -153,7 +153,7 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
     previewBundle: async (bytes, opts = {}) => (await json<{ plan: BundlePlan }>(`/bundles/preview${importQuery(opts)}`, { method: "POST", bytes })).plan,
     importBundle: async (bytes, opts) => (await json<{ imported: BundleImportResult }>(`/bundles/import${importQuery(opts)}`, { method: "POST", bytes })).imported,
     createChange: async (input) => await json<{ result?: Record<string, unknown>; change: ChangeInfo }>("/changes", { method: "POST", body: { tool: input.tool, args: input.args ?? {} } }),
-    createA2aInvite: async (agent, expectedRevision) => await json<A2aInvite>(`/agents/${encodeURIComponent(agent.ownerAccountId)}/${encodeURIComponent(agent.agentId)}/a2a-invite`, { method: "POST", body: { expectedRevision } }),
+    createA2aInvite: async (agent, expectedRevision, options) => await json<A2aInvite>(`/agents/${encodeURIComponent(agent.ownerAccountId)}/${encodeURIComponent(agent.agentId)}/a2a-invite`, { method: "POST", body: { expectedRevision, ...(options?.ssh === true ? { ssh: true } : {}) } }),
     previewA2a: async (input) => await json<A2aPreviewResult>("/a2a/preview", {
       method: "POST",
       body: {

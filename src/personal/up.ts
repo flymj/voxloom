@@ -18,7 +18,7 @@ import { resolveHostEnv } from "./host-env.ts";
 import { inspectHostEnvironment } from "./host-tools-probe.ts";
 import { executorCommand, executorEnvironment, ExecutorSupervisor, LocalExecutorRefused, planLocalExecutor, prepareLocalExecutor, type ExecutorState, type LocalExecutorLayout } from "./local-executor.ts";
 import { rotateLocalKey } from "./local-key.ts";
-import { personalA2aIngress } from "./a2a-ingress.ts";
+import { personalA2aIngress, personalSshA2aIngress } from "./a2a-ingress.ts";
 import { OwnerRefused, resolveOwner, type PersonalOwner } from "./owner.ts";
 
 export const UP_EXIT = Object.freeze({ ok: 0, failed: 1, refused: 2, alreadyRunning: 7 } as const);
@@ -192,12 +192,14 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
     const resolvedEnv = await resolveHostEnv({ env, hostEnv });
     const hostEnvironment = inspectHostEnvironment({ hostEnv, env: resolvedEnv });
     const a2aIngress = personalA2aIngress(env);
+    const sshA2aIngress = personalSshA2aIngress(env);
     // 2. Console on loopback only, registration closed while we run.
     host = await startAdminConsole({
       paths, hostname: "127.0.0.1", port: options.port ?? DEFAULT_CONSOLE_PORT, registration: "closed", hostEnvironment, serveWebUi,
       // Personal mode has no `serve`: the nightly Dream and hourly memory hygiene run here (feature `personal-memory`).
       memoryUpkeep: true,
       ...(a2aIngress === undefined ? {} : { a2aIngress: { ...a2aIngress, ownerId: owner.accountId } }),
+      ...(sshA2aIngress === undefined ? {} : { sshA2aIngress: { ...sshA2aIngress, ownerId: owner.accountId } }),
       ...(layout === null ? {} : { executor: { mode: "local" as const, linkDir: layout.linkDir, linkGroupGid: layout.linkGroupGid, secretFile: layout.secretFile } }),
     });
     const origin = host.origin;

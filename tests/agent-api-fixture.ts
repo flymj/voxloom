@@ -29,6 +29,8 @@ interface FixtureOptions {
   pauseDelivery?: () => Promise<void>;
   afterCancel?: () => void;
   a2aIngress?: (root: string, ownerId: string) => NonNullable<Parameters<typeof startAdminConsole>[0]["a2aIngress"]>;
+  sshA2aIngress?: FixtureOptions["a2aIngress"];
+  port?: number;
   codingModels?: Array<Record<string, unknown>>;
 }
 
@@ -117,10 +119,11 @@ export async function fixture(options: FixtureOptions = {}) {
   };
   let runtime: RuntimeHost | null = null;
   const parent = await startAdminConsole({
-    paths, port: 0, accountWorkers: pool, token: "platform-console-token",
+    paths, port: options.port ?? 0, accountWorkers: pool, token: "platform-console-token",
     // The Agent API's /models reads effort profiles through the platform admin's runtime port, not the leaves'.
     ...(options.codingModels === undefined ? {} : { runtimeConfig: async (method: string) => method === "runtime.config.coding_models" ? { models: options.codingModels } : { ok: true } }),
     ...(options.a2aIngress === undefined ? {} : { a2aIngress: options.a2aIngress(root, aliceId) }),
+    ...(options.sshA2aIngress === undefined ? {} : { sshA2aIngress: options.sshA2aIngress(root, aliceId) }),
     personalInProcessFactory: async (host: PersonalHostOptions): Promise<PersonalRuntimePort> => {
       if (runtime === null) {
         runtime = await RuntimeHost.start({

@@ -463,7 +463,7 @@ export interface AgentBackend {
    */
   createChange?(input: { tool: string; args?: Record<string, unknown> }): Promise<{ result?: Record<string, unknown>; change: ChangeInfo }>;
   /** Creates a scoped A2A key for an owned, published local Agent. Keep the returned key out of logs and views. */
-  createA2aInvite?(agent: AgentRef, expectedRevision: number): Promise<A2aInvite>;
+  createA2aInvite?(agent: AgentRef, expectedRevision: number, options?: { ssh?: boolean }): Promise<A2aInvite>;
   /** Previews an external A2A Agent Card URL and optionally verifies an access key (`capabilities.a2aImport`). Management-preset key. */
   previewA2a?(input: A2aPreviewInput): Promise<A2aPreviewResult>;
   /** Lists A2A sharing invites issued by the caller (`capabilities.a2aInvites`). Management-preset key. */
