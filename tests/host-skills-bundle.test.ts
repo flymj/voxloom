@@ -26,8 +26,8 @@ test("the embedded skill is the file on disk and teaches the required content", 
 
 test("common skill distinguishes native and personal source and approval contracts", () => {
   const skill = builtins.readBuiltinSkill("voxloom-self-management")!;
-  expect(skill).toMatch(/普通本地运行：[^\n]*本地绝对路径[^\n]*Git/u);
-  expect(skill).toMatch(/个人任务：[^\n]*HTTPS[^\n]*SSH[^\n]*Git[^\n]*本地路径/u);
+  expect(skill).toMatch(/普通本地运行（[^\n]*）：[^\n]*Git[^\n]*绝对路径[^\n]*相对路径[^\n]*Git 链接/u);
+  expect(skill).toMatch(/个人任务（[^\n]*）：[^\n]*Git[^\n]*相对路径[^\n]*工作目录/u);
   expect(skill).toMatch(/没有[^\n]*agent_self\.describe[^\n]*不可用/u);
   expect(skill).toMatch(/普通本地运行：[^\n]*启用[^\n]*回执/u);
   expect(skill).toMatch(/个人任务：[^\n]*不需要用户再确认/u);

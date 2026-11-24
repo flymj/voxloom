@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAgentSkillSourceResolver, runSkillGit } from "../src/skills/agent-skill-source.ts";
@@ -49,10 +49,14 @@ test("sources reject private state, other Agent packages, invalid transports and
     for (const source of ["file:///tmp/repo", "https://user:secret@example.test/repo", "ext::command", "http://example.test/repo"])
       await expect(resolver.resolve({ ...base, source })).rejects.toThrow();
     await expect(resolver.resolve({ ...base, source: f.repo, subdirectory: "../data" })).rejects.toThrow();
-    const local = await resolver.resolve({ ...base, source: f.repo, subdirectory: "skills/research" });
+    // A local folder is a source only inside this Agent's own areas, in every deployment: a checkout elsewhere on the machine is not.
+    await expect(resolver.resolve({ ...base, source: f.repo, subdirectory: "skills/research" })).rejects.toThrow("own home");
+    const inProjects = join(f.paths.root, "projects", "repo"); mkdirSync(join(f.paths.root, "projects"), { recursive: true });
+    cpSync(f.repo, inProjects, { recursive: true });
+    const local = await resolver.resolve({ ...base, source: inProjects, subdirectory: "skills/research" });
     expect(local.provenance.kind).toBe("local");
     const cancelled = new AbortController(); cancelled.abort();
-    await expect(resolver.resolve({ ...base, source: f.repo, signal: cancelled.signal })).rejects.toThrow();
+    await expect(resolver.resolve({ ...base, source: inProjects, signal: cancelled.signal })).rejects.toThrow();
   } finally { f.close(); }
 });
 

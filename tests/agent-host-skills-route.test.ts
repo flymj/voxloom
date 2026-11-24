@@ -19,7 +19,7 @@ function fixture() {
   const registry = Registry.open(paths.registryDb);
   cleanups.push(() => registry.close());
   const agent = registry.createAgent({ displayName: "Alpha", modelId: "fixture:model" });
-  const source = join(root, "source", "research");
+  const source = join(paths.root, "projects", "research"); // local sources are accepted only inside the data root (projects, Agent home, skill-sources)
   mkdirSync(source, { recursive: true });
   writeFileSync(join(source, "SKILL.md"), "---\nname: research\ndescription: Research helper\n---\nBody\n");
   const manager = new AgentSkillManagerService({ paths, registry, sourceResolver: { async resolve({ source: s }) { return { path: s, provenance: { kind: "local", source: s } }; } } });
