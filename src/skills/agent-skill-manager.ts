@@ -5,9 +5,9 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { z } from "zod";
 
-import { assertAccountResourcePath } from "../accounts/tenant-layout.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
-import { ownAgentHome } from "./agent-skill-source.ts";
+import { assertAgentSkillSourcePath } from "./agent-skill-source-path.ts";
+import { hostSkillsInfoInstructions } from "./skill-install-rule.ts";
 import { agentSkillRefSchema, agentSkillsSchema, idSchema, type AgentDefinition, type AgentSkillRef } from "../domain.ts";
 import type { AgentSkillOperationRecord, Registry } from "../storage/registry.ts";
 import {
@@ -369,19 +369,7 @@ export class AgentSkillManagerService {
   }
 
   #authorizeSource(subjectId: string, candidate: string): string {
-    const canonical = this.#validatedResolvedPath(candidate);
-    const dataRoot = realpathSync(this.#paths.root);
-    const locations = this.#store.locations(subjectId);
-    const ownSources = resolve(locations.sourcesDir);
-    const accountProjects = resolve(dataRoot, "projects");
-    const ownHome = ownAgentHome(this.#paths, subjectId);
-    if (isInside(dataRoot, canonical)) {
-      if (!isInside(ownSources, canonical) && !isInside(accountProjects, canonical) && !isInside(ownHome, canonical)) {
-        throw new Error("Agent Skill source is private VoxLoom state or belongs to another Agent");
-      }
-      return canonical;
-    }
-    return isInside(ownHome, canonical) ? canonical : assertAccountResourcePath(this.#paths, canonical);
+    return assertAgentSkillSourcePath(this.#paths, subjectId, this.#validatedResolvedPath(candidate));
   }
 
   #validatedResolvedPath(candidate: string): string {
@@ -542,15 +530,7 @@ export class AgentSkillManagerService {
         install: "installed_unselected",
         enable: "future_run",
       },
-      instructions: [
-        "A Skill is a folder with SKILL.md (frontmatter: name, description) and optional scripts or references.",
-        "source is one of: an https/ssh Git repository or tree/blob link (optional subdirectory, ref); an https .zip/.tar.gz archive; or a folder in your current working directory, as a relative path such as skills/my-skill (on an executor it is uploaded: 2 MiB, 256 files at most).",
-        "To make a new Skill, write the folder in your working directory, then call host_skills.install with that path and enable: true.",
-        "A workspace folder without its own SKILL.md (a Claude Code plugin, a marketplace checkout) installs every skill below it; a skill that uses ${CLAUDE_PLUGIN_ROOT} gets its plugin's shared files in plugin-root/ inside the skill.",
-        "To give every Agent of the account a Skill, use voxloom_admin.install_library_skill (a link, or fromAgent for a Skill installed here); it waits for the owner's approval.",
-        "Call host_skills.enable with the complete desired Skill-name set and current expected_revision.",
-        "Enabled Skills are available only in a future Run that resolves the new Agent revision.",
-      ],
+      instructions: hostSkillsInfoInstructions(),
     };
   }
 
