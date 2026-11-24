@@ -212,3 +212,19 @@ test("nested model token limits are metadata rather than credentials", () => {
       .levels.high.max_tokens,
   ).toBe(4096);
 });
+
+test("an operator-declared reasoning profile lands on the platform catalog row as a user-owned profile", () => {
+  const i = input();
+  i.provisions = withProviderProvision(i.provisions, {
+    providerId: "idealab", label: "Idealab", baseUrl: "https://platform.invalid", apiKey: "must-not-leak", apiFormat: "openai",
+    models: ["qwen-other", "qwen-plain"], sharedModels: ["qwen-other", "qwen-plain"],
+    reasoning: { "qwen-other": { levels: ["none", "low", "high"], default: "low" } },
+  });
+  const rows = planPlatformModels(i).bindings;
+  expect(rows.find((row) => row.upstreamModel === "qwen-other")?.entry.reasoning_profile).toEqual({
+    param_format: "openai_reasoning_effort", levels: ["none", "low", "high"], default: "low", source: "user",
+  });
+  expect(rows.find((row) => row.upstreamModel === "qwen-plain")?.entry).not.toHaveProperty("reasoning_profile");
+  // A pre-existing catalog row keeps its metadata unless the operator declared a profile for it.
+  expect(rows.find((row) => row.modelId === "Qwen3.8-Max")?.entry.reasoning_profile).toEqual({ levels: ["low"] });
+});

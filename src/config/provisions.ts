@@ -12,6 +12,7 @@ import {
 import { dirname, join } from "node:path";
 
 import { z } from "zod";
+import { declaredReasoningSchema, type DeclaredReasoning } from "./reasoning-declaration.ts";
 import { llmGateway } from "@aerie/agent-core";
 
 import type { VoxLoomPaths } from "./paths.ts";
@@ -60,6 +61,8 @@ const providerProvisionSchema = z
     runtimeSettings:runtimeProviderSettingsSchema.optional(),
     models: z.array(modelIdSchema).max(128).default([]),
     sharedModels: z.array(modelIdSchema).max(128).default([]),
+    /** Operator-declared thinking control per upstream model name (see reasoning-declaration.ts); keys are registered models. */
+    reasoning: declaredReasoningSchema.optional(),
   })
   .strict();
 
@@ -72,6 +75,7 @@ const sharedProviderProvisionSchema = z
     apiFormat: z.enum(["openai", "openai-responses", "anthropic"]),
     requestProfile: z.enum(["standard", "opencode-zen", "opencode-go"]).optional(),
     models: z.array(modelIdSchema).max(128).default([]),
+    reasoning: declaredReasoningSchema.optional(),
   })
   .strict();
 
@@ -165,6 +169,8 @@ export interface ProviderProvisionInput {
   runtimeSettings?:z.output<typeof runtimeProviderSettingsSchema> | undefined;
   models?: readonly string[];
   sharedModels?: readonly string[];
+  /** Replaces the declarations when given (`{}` clears them); omitted keeps the existing ones of models that remain. */
+  reasoning?: DeclaredReasoning | undefined;
 }
 export type KnowledgeProvision = z.output<typeof knowledgeProvisionSchema>;
 export type KnowledgeProvisionInput = Omit<KnowledgeProvision, "source"> & {
@@ -463,7 +469,13 @@ export function sharedProviderView(
     models: shared === null
       ? [...provider.models]
       : provider.models.filter((model) => shared.includes(model)),
+    ...sharedReasoning(provider.reasoning, shared === null ? provider.models : provider.models.filter((model) => shared.includes(model))),
   };
+}
+
+function sharedReasoning(reasoning: DeclaredReasoning | undefined, models: readonly string[]): { reasoning?: DeclaredReasoning } {
+  const kept = Object.fromEntries(Object.entries(reasoning ?? {}).filter(([model]) => models.includes(model)));
+  return Object.keys(kept).length === 0 ? {} : { reasoning: kept };
 }
 
 export interface DistributeProvisionsOptions {
@@ -707,6 +719,11 @@ export function withProviderProvision(
     }
   }
   const retainedProfile = payload.providers.find(p => p.providerId === provider.providerId)?.requestProfile;
+  const reasoning = provider.reasoning ?? payload.providers.find(p => p.providerId === provider.providerId)?.reasoning;
+  const declared = Object.fromEntries(Object.entries(reasoning ?? {}).filter(([model]) => models.includes(model)));
+  if (provider.reasoning !== undefined && Object.keys(provider.reasoning).some(model => !models.includes(model))) {
+    throw new Error(`Reasoning is declared for a model not registered on provider ${provider.providerId}`);
+  }
   const validated = providerProvisionSchema.parse({
     ...(payload.providers.find(p=>p.providerId===provider.providerId)?.runtimeSettings ? {runtimeSettings:payload.providers.find(p=>p.providerId===provider.providerId)!.runtimeSettings}:{}),
     ...(retainedProfile ? {requestProfile:retainedProfile} : {}),
@@ -714,6 +731,7 @@ export function withProviderProvision(
     models,
     sharedModels,
   });
+  if (Object.keys(declared).length === 0) delete (validated as { reasoning?: unknown }).reasoning; else validated.reasoning = declared;
   const providers = payload.providers.filter((item) => item.providerId !== validated.providerId);
   const defaultModel = payload.defaultModel !== null && payload.defaultModel.providerId === validated.providerId
     && !validated.sharedModels.includes(payload.defaultModel.model)

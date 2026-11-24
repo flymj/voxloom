@@ -25,7 +25,7 @@ export interface SelfExecutionPort {
 
 export const SELF_ERROR_CODES = [
   'self_channel_unavailable', 'self_channel_conflict', 'self_channel_limit', 'self_channel_private_result',
-  "self_invalid_input", "self_not_owner", "self_scheduled_run", "self_delegated_run", "self_stale_revision", "self_model_unavailable",
+  "self_invalid_input", "self_not_owner", "self_scheduled_run", "self_delegated_run", "self_stale_revision", "self_model_unavailable", "self_thinking_unsupported",
   // Personal memory operations: no bound store for this run, a per-run call budget, an id that is not a visible entry.
   "self_memory_unavailable", "self_memory_budget", "self_memory_not_found",
   "self_destination_unsupported", "self_schedule_forbidden", "self_schedule_not_found", "self_unavailable", "self_schedule_limit", "self_mcp_server_unknown", "self_mcp_not_authenticated", "self_mcp_upstream_unavailable", "self_cancelled", "self_timed_out", "self_failed",

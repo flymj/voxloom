@@ -197,6 +197,7 @@ import type { AccountWorkerPool } from "../accounts/worker-manager.ts";
 import { applyAgentModelDefault } from "./agent-model-defaults.ts";
 import { AgentApiHttp, isAgentBundleUpload } from "../agents/api/http.ts";
 import { discoverProviderModels } from "./provider-discover.ts";
+import { ThinkingEffortUnsupportedError } from "../runtime/thinking-profile.ts";
 import { resolveEffectiveProviderPatch } from "../control/model-provider-tool.ts";
 import { AgentBundleService } from "../agents/bundle/service.ts";
 import { kbJobSource } from "../agents/bundle/knowledge.ts";
@@ -2080,6 +2081,7 @@ export async function startAdminConsole(options: {
               ...(existing?.runtimeSettings === undefined ? {} : { runtimeSettings: existing.runtimeSettings }),
               models: resolved.models,
               sharedModels: resolved.sharedModels,
+              ...(resolved.reasoning === undefined ? {} : { reasoning: resolved.reasoning }),
             });
             if (current.defaultModel === null && resolved.sharedModels.length > 0) {
               payload = withDefaultModel(payload, { providerId: input.providerId, model: resolved.sharedModels[0]! });
@@ -3034,6 +3036,9 @@ async function handleRequest(
     if (error instanceof AdminAssistantFieldError) {
       return jsonResponse(error.status, { code: error.code, message: error.message, fields: error.fields });
     }
+    if (error instanceof ThinkingEffortUnsupportedError) {
+      return jsonResponse(error.status, { code: error.code, message: error.message });
+    }
     if (error instanceof AdminAssistantUnavailableError) {
       return jsonResponse(error.status, { code: error.code, message: error.message });
     }
@@ -3402,6 +3407,8 @@ async function routeRequest(
     const patch = Object.fromEntries(Object.entries(agentCreateObjectSchema.partial().strict().parse(body.patch))
       .filter(([, value]) => value !== undefined)) as Partial<AgentCreateInput>;
     const agentId = decodeURIComponent(agentSelfApply[1]!);
+    // An effort the Agent's model does not offer is refused here, as on the Agent API, instead of failing at the next run.
+    await admin.assertAgentPatchThinkingEffort(agentId, patch, provisionsRoot);
     if (body.dryRun) return jsonResponse(200, { ...admin.previewAgentPatch(agentId, body.expectedRevision, patch), dryRun: true });
     await admin.refreshKnowledgeEntitlements();
     const result = admin.applyAgentAssistantPatch({

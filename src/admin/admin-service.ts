@@ -164,6 +164,10 @@ import type {
   RobotTargetSnapshot,
 } from "../announcements/model.ts";
 import { RobotAdmin } from "../notify/robot-admin.ts";
+import { PLATFORM_DEFAULT_MODEL_ID } from "../config/managed-model-selection.ts";
+import { resolveDefaultModel } from "../config/provisions.ts";
+import { runtimeReasoningProfile, type DeclaredReasoningProfile } from "../config/reasoning-declaration.ts";
+import { thinkingControlOf, ThinkingEffortUnsupportedError, type ThinkingControl } from "../runtime/thinking-profile.ts";
 import { OpsAdmin } from "../ops/ops-admin.ts";
 import type { RunLogReadPort } from "../ops/run-log-api.ts";
 import { TargetAdmin } from "../ops/target-admin.ts";
@@ -180,14 +184,12 @@ const TASK_STATES = new Set<CodingTaskStatus>([
 ]);
 
 const HEALTH_STALE_AFTER_MS = 15_000;
-const THINKING_EFFORT_LEVELS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
-const STRING_EFFORT_FORMATS = new Set(["openai_reasoning_effort", "moonshot_reasoning_effort"]);
 
 export interface ModelReasoningProfile {
-  param_format: "openai_reasoning_effort" | "moonshot_reasoning_effort";
+  param_format: ThinkingControl["paramFormat"];
   levels: string[];
   default?: string;
-  /** False when the model must keep thinking on (e.g. GLM): an app must not offer "off". */
+  /** False when "off" cannot be chosen: the profile forbids it (e.g. GLM keeps thinking on) or "none" is not among the levels. */
   off_allowed?: boolean;
 }
 
@@ -3424,29 +3426,59 @@ export class AdminService {
       if (typeof raw !== "object" || raw === null || Array.isArray(raw)) continue;
       const model = raw as Record<string, unknown>;
       if (typeof model.model_id !== "string" || model.model_id === "") continue;
-      const profile = model.reasoning_profile;
-      if (typeof profile !== "object" || profile === null || Array.isArray(profile)) continue;
-      const surfaced = profile as Record<string, unknown>;
-      if (typeof surfaced.param_format !== "string" || !STRING_EFFORT_FORMATS.has(surfaced.param_format)) continue;
-      const rawLevels = Array.isArray(surfaced.levels)
-        ? surfaced.levels
-        : typeof surfaced.levels === "object" && surfaced.levels !== null
-          ? Object.keys(surfaced.levels)
-          : [];
-      const levels = [...new Set(rawLevels.filter((level): level is string =>
-        typeof level === "string" && THINKING_EFFORT_LEVELS.has(level),
-      ))];
-      if (levels.length === 0) continue;
+      // Only what an Agent's thinkingEffort can really drive (see thinking-profile.ts); anything else offers no control.
+      const control = thinkingControlOf(model.reasoning_profile);
+      if (control === null) continue;
       profiles[model.model_id] = {
-        param_format: surfaced.param_format as ModelReasoningProfile["param_format"],
-        levels,
-        ...(typeof surfaced.default === "string" && levels.includes(surfaced.default)
-          ? { default: surfaced.default }
-          : {}),
-        ...(typeof surfaced.off_allowed === "boolean" ? { off_allowed: surfaced.off_allowed } : {}),
+        param_format: control.paramFormat,
+        levels: control.levels,
+        ...(control.default === undefined ? {} : { default: control.default }),
+        off_allowed: control.offAllowed,
       };
     }
     return profiles;
+  }
+
+  /**
+   * The same check for an Agent patch: the effort that will be saved (the patch's, or the stored one when only the model changes)
+   * against the model that will be saved (the patch's, else the current one). Pass `thinkingEffort: null` with the new model to reset.
+   */
+  async assertAgentPatchThinkingEffort(agentId: string, patch: { modelId?: string | undefined; thinkingEffort?: string | null | undefined }, provisionsRoot: string): Promise<void> {
+    if (patch.thinkingEffort === undefined && patch.modelId === undefined) return;
+    const current = this.agent(agentId);
+    const effort = patch.thinkingEffort !== undefined ? patch.thinkingEffort : current.thinkingEffort;
+    await this.assertThinkingEffortOffered(patch.modelId ?? current.modelId, effort, provisionsRoot);
+  }
+
+  /**
+   * Refuses an effort the Agent's effective model does not offer (the same levels `GET /models` reports). `null` and "auto" always
+   * pass; so does every case where the profile cannot be read (no Runtime, a model the catalog does not list such as a private
+   * route, a platform default that does not resolve): the run-start check stays the backstop. `modelId` is the Agent's configured
+   * id, possibly the platform-default sentinel; `provisionsRoot` resolves that sentinel.
+   */
+  async assertThinkingEffortOffered(modelId: string, thinkingEffort: string | null | undefined, provisionsRoot: string): Promise<void> {
+    if (thinkingEffort == null || thinkingEffort === "auto") return;
+    let effective = modelId;
+    let offered: string[];
+    try {
+      const config = await this.modelConfig();
+      const catalog = typeof config.catalog === "object" && config.catalog !== null && !Array.isArray(config.catalog) ? config.catalog as Record<string, unknown> : null;
+      if (catalog === null) return;
+      if (modelId === PLATFORM_DEFAULT_MODEL_ID) {
+        const resolved = resolveDefaultModel(provisionsRoot, catalog);
+        if (resolved === null) return;
+        effective = resolved.modelId;
+      }
+      if (!Object.hasOwn(catalog, effective)) return;
+      const listed = (await this.#requireRuntimeConfig()("runtime.config.coding_models")).models;
+      // A model the Runtime does not list has no profile to judge by: not this check's to refuse (the run-start check still is).
+      const row = Array.isArray(listed) ? listed.find(item => typeof item === "object" && item !== null && (item as Record<string, unknown>).model_id === effective) : undefined;
+      if (row === undefined) return;
+      const control = thinkingControlOf((row as Record<string, unknown>).reasoning_profile);
+      // "none" is listed for a model whose profile forbids off (as GET /models always did) but is not a saveable choice there.
+      offered = (control?.levels ?? []).filter(level => level !== "none" || control?.offAllowed === true);
+    } catch { return; }
+    if (!offered.includes(thinkingEffort)) throw new ThinkingEffortUnsupportedError(effective, thinkingEffort, offered);
   }
 
   async upsertModelProvider(input: {
@@ -3502,6 +3534,8 @@ export class AdminService {
     label: string;
     apiFormat?: string;
     capabilities?: string[];
+    /** A user-declared reasoning profile; the Runtime stamps it `source: "user"` so discovery never overwrites it. */
+    reasoningProfile?: DeclaredReasoningProfile;
   }): Promise<Record<string, unknown>> {
     return await this.#requireRuntimeConfig()("runtime.config.upsert_model", {
       model_id: input.modelId,
@@ -3510,6 +3544,7 @@ export class AdminService {
       label: input.label,
       capabilities: input.capabilities ?? ["text_generation", "streaming", "tool_use"],
       ...(input.apiFormat ? { api_format: input.apiFormat } : {}),
+      ...(input.reasoningProfile === undefined ? {} : { reasoning_profile: runtimeReasoningProfile(input.reasoningProfile) }),
     });
   }
 
