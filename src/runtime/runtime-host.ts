@@ -135,6 +135,7 @@ import type {
 } from "./coding-task-runtime.ts";
 export type { HostRunGrant } from "./coding-task-runtime.ts";
 import { repositorySettlementStatus } from "../coding/repository-evidence.ts";
+import { TOGGLE_FORMAT, thinkingControlOf, thinkingRequestOptions, type ThinkingControl } from "./thinking-profile.ts";
 
 const PACK_ROOTS_ENV = "FLYCLAW_AGENT_PACK_ROOTS";
 
@@ -1293,29 +1294,23 @@ export class RuntimeHost implements CodingRuntimePort {
     );
   }
 
+  /**
+   * Refuses an effort the model does not offer and returns the control that tells how to send the offered one (a thinking switch
+   * takes `enable_thinking`, an effort-level model `reasoning_effort`); null for no effort or "auto".
+   */
   async #assertThinkingEffortSupported(
     modelId: string,
     thinkingEffort: AgentDefinition["thinkingEffort"] | undefined,
-  ): Promise<void> {
-    if (thinkingEffort == null || thinkingEffort === "auto") return;
+  ): Promise<ThinkingControl | null> {
+    if (thinkingEffort == null || thinkingEffort === "auto") return null;
     const result = await this.#dispatchResult("runtime.config.coding_models", {});
     const models = Array.isArray(result.models) ? result.models : [];
     const model = models.find((value) =>
       typeof value === "object" && value !== null && !Array.isArray(value) &&
       (value as Record<string, unknown>).model_id === modelId
     ) as Record<string, unknown> | undefined;
-    const profile = model?.reasoning_profile;
-    const levels = typeof profile === "object" && profile !== null && !Array.isArray(profile)
-      ? (profile as Record<string, unknown>).levels
-      : null;
-    const supported = typeof profile === "object" && profile !== null && !Array.isArray(profile) &&
-      ["openai_reasoning_effort", "moonshot_reasoning_effort"].includes(
-        String((profile as Record<string, unknown>).param_format ?? ""),
-      ) &&
-      (Array.isArray(levels)
-        ? levels.includes(thinkingEffort)
-        : typeof levels === "object" && levels !== null && Object.hasOwn(levels, thinkingEffort));
-    if (supported) return;
+    const control = thinkingControlOf(model?.reasoning_profile);
+    if (control !== null && control.levels.includes(thinkingEffort)) return control;
     throw new RuntimeHostError(
       "runtime_model_thinking_unsupported",
       `模型 ${modelId} 不支持所选思考等级 ${thinkingEffort}；请为该 Agent 选择受支持的等级或恢复模型默认值。`,
@@ -2148,7 +2143,7 @@ export class RuntimeHost implements CodingRuntimePort {
     attachments?: ReadonlyArray<RuntimeImageAttachment>;
   }): Promise<string> {
     if (this.#closed) throw new Error("VoxLoom RuntimeHost is closed");
-    await this.#assertThinkingEffortSupported(input.modelId, input.thinkingEffort);
+    const thinkingControl = await this.#assertThinkingEffortSupported(input.modelId, input.thinkingEffort);
     await this.#assertImageInputSupported(input.modelId, input.attachments);
     const attachments = input.attachments ?? [];
     const content = attachments.length === 0
@@ -2184,7 +2179,9 @@ export class RuntimeHost implements CodingRuntimePort {
         ? { enable_thinking: false }
         : input.thinkingEffort === "auto"
           ? { thinking: "auto" }
-          : { enable_thinking: true, reasoning_effort: input.thinkingEffort },
+          : thinkingControl?.paramFormat === TOGGLE_FORMAT
+            ? thinkingRequestOptions(thinkingControl, input.thinkingEffort)
+            : { enable_thinking: true, reasoning_effort: input.thinkingEffort },
     }, input.signal === undefined ? undefined : {completionSignal: input.signal});
     if (typeof result.content !== "string") {
       throw runtimeContractError("Runtime returned invalid model completion content");
@@ -2921,7 +2918,7 @@ export class RuntimeHost implements CodingRuntimePort {
     }
     // Lookup missed and no question takes the reply: this is a submission.
     input = prepare?.() ?? withMemorySections(input, []);
-    await this.#assertThinkingEffortSupported(input.modelId, input.thinkingEffort);
+    const thinkingControl = await this.#assertThinkingEffortSupported(input.modelId, input.thinkingEffort);
     await this.#assertImageInputSupported(input.modelId, input.attachments);
 
     if (input.agentId === undefined && (input.skills?.length ?? 0) > 0) {
@@ -2999,7 +2996,7 @@ export class RuntimeHost implements CodingRuntimePort {
       contract_version: sessionManager.AGENT_RUN_CODING_CONTRACT_VERSION,
       message: input.message,
       model_id: input.modelId,
-      ...(input.thinkingEffort == null ? {} : { model_options: input.thinkingEffort === "auto" ? { thinking: "auto" } : { reasoning_effort: input.thinkingEffort } }),
+      ...(input.thinkingEffort == null ? {} : { model_options: input.thinkingEffort === "auto" ? { thinking: "auto" } : thinkingRequestOptions(thinkingControl, input.thinkingEffort) }),
       ...(input.backupModelId == null ? {} : { backup_model_id: input.backupModelId }),
       client_request_id: clientRequestId,
       host_id: "voxloom",

@@ -77,7 +77,7 @@ export function listTenantModelChoices(platformPaths: VoxLoomPaths, userId: stri
 export interface ModelReasoningInfo { levels: string[]; default?: string; offAllowed?: boolean }
 
 /**
- * Marks `GET /models` rows with the Runtime's reasoning profiles (already filtered to valid effort levels). A model without a
+ * Marks `GET /models` rows with the Runtime's reasoning profiles (levels an Agent's thinkingEffort can drive: effort levels, or none + one on level for a thinking switch). `offAllowed: false` is explicit whenever off is not possible. A model without a
  * profile gets no `reasoning`: an app then offers no effort choice for it. Profiles never change which models are listed.
  */
 export function withReasoningProfiles<T extends { modelId: string }>(

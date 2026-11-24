@@ -105,3 +105,59 @@ test("the contract carries the route, the capability and the row shape", () => {
   expect(contract.routes.some((route: { method: string; path: string }) => route.method === "GET" && route.path === "/models")).toBe(true);
   expect(contract.models).toEqual(JSON.parse(JSON.stringify(AGENT_API_MODELS)));
 });
+
+test("GET /models reports a thinking switch as none plus one on level, and nothing for budget-style thinking the Runtime cannot turn off", async () => {
+  const f = await setup({ codingModels: [
+    { model_id: "shared:gpt-x", reasoning_profile: { param_format: "moonshot_thinking_toggle", levels: ["enabled", "disabled"], default: "enabled", source: "heuristic" } },
+    { model_id: "shared:claude-ish", reasoning_profile: { param_format: "anthropic_thinking", levels: { min: 1024, max: 8192 }, default: 4096 } },
+    { model_id: "shared:qwen-ish", reasoning_profile: { param_format: "bailian_thinking", levels: { min: 1, max: 8192 } } },
+    { model_id: "shared:glm-ish", reasoning_profile: { param_format: "moonshot_thinking_toggle", levels: ["enabled"] } },
+    { model_id: "shared:effort-no-off", reasoning_profile: { param_format: "openai_reasoning_effort", levels: ["low", "high"] } },
+  ] });
+  const rows = (await f.api(f.token, "GET", "/models")).body.models as ModelChoice[];
+  expect(rows.find(row => row.modelId === "shared:gpt-x")!.reasoning).toEqual({ levels: ["none", "medium"], default: "medium" });
+  expect(rows.map(row => row.modelId)).toEqual(["shared:gpt-x"]); // the fixture catalog lists one model; the others have no row to mark
+});
+
+test("create_agent, update_agent and agent_self.update_config refuse an effort the model does not offer, naming what it offers", async () => {
+  const f = await setup({ codingModels: [
+    { model_id: "shared:gpt-x", reasoning_profile: { param_format: "openai_reasoning_effort", levels: ["none", "low", "high"], default: "low" } },
+  ] });
+  const refused = await f.call(f.token, "create_agent", { idempotencyKey: randomUUID(), name: "Too deep", thinkingEffort: "max" });
+  expect(refused.isError).toBe(true);
+  expect(refused.payload).toMatchObject({ code: "invalid_arguments" });
+  expect(String(refused.payload.message)).toContain("none, low, high");
+  expect(String(refused.payload.message)).toContain("max");
+  // Null and auto are always fine, an offered level (including off) is saved.
+  for (const effort of [null, "auto", "none", "low"]) {
+    const created = await f.call(f.token, "create_agent", { idempotencyKey: randomUUID(), name: `Effort ${String(effort)}`, thinkingEffort: effort });
+    expect(created.isError).toBe(false);
+    expect(created.payload.thinkingEffort).toBe(effort);
+  }
+  const created = await f.call(f.token, "create_agent", { idempotencyKey: randomUUID(), name: "To update", thinkingEffort: "low" });
+  const ref = created.payload.ref as string;
+  const refusedUpdate = await f.call(f.token, "update_agent", { ref, expectedRevision: created.payload.revision, thinkingEffort: "xhigh" });
+  expect(refusedUpdate.isError).toBe(true);
+  expect(refusedUpdate.payload).toMatchObject({ code: "invalid_arguments" });
+  expect(String(refusedUpdate.payload.message)).toContain("none, low, high");
+  // A dry run is refused the same way, and nothing changed.
+  const dry = await f.call(f.token, "update_agent", { ref, expectedRevision: created.payload.revision, thinkingEffort: "xhigh", dryRun: true });
+  expect(dry.payload).toMatchObject({ code: "invalid_arguments" });
+  const accepted = await f.call(f.token, "update_agent", { ref, expectedRevision: created.payload.revision, thinkingEffort: "none" });
+  expect(accepted.isError).toBe(false);
+  expect(accepted.payload.thinkingEffort).toBe("none");
+  // Resetting to the model default is always possible.
+  const reset = await f.call(f.token, "update_agent", { ref, expectedRevision: accepted.payload.revision, thinkingEffort: null });
+  expect(reset.isError).toBe(false);
+});
+
+test("a model that offers no effort control refuses any effort but null and auto; an unreadable profile stays permissive", async () => {
+  const f = await setup({ codingModels: [{ model_id: "shared:gpt-x", reasoning_profile: { param_format: "anthropic_thinking", levels: { min: 1024, max: 8192 } } }] });
+  const refused = await f.call(f.token, "create_agent", { idempotencyKey: randomUUID(), name: "No control", thinkingEffort: "low" });
+  expect(refused.payload).toMatchObject({ code: "invalid_arguments" });
+  expect(String(refused.payload.message)).toContain("no thinking-effort control");
+  expect((await f.call(f.token, "create_agent", { idempotencyKey: randomUUID(), name: "Auto", thinkingEffort: "auto" })).isError).toBe(false);
+  // The Runtime lists no profile for the model at all: the run-start check stays the backstop, saving is as before.
+  const g = await setup({ codingModels: [] });
+  expect((await g.call(g.token, "create_agent", { idempotencyKey: randomUUID(), name: "Unknown profile", thinkingEffort: "low" })).isError).toBe(false);
+});

@@ -60,6 +60,10 @@ describe("updateAgentConfig gates", () => {
     expect(h.forwarded).toEqual([]);
     expect(selfUpdateConfigArgsSchema.safeParse(args).success).toBe(true);
   });
+  test("an effort the model does not offer (worker 400) is self_thinking_unsupported", async () => {
+    const h = harness(async () => ({ status: 400, body: { code: "thinking_effort_unsupported", message: "Model m does not offer thinkingEffort max" } }));
+    await expect(updateAgentConfig(h.deps(request(), { expected_revision: 1, patch: { thinkingEffort: "max" } }))).rejects.toMatchObject({ code: "self_thinking_unsupported" });
+  });
   test("an unresolvable model is self_model_unavailable and never forwarded", async () => {
     const h = harness(async () => ({ status: 200, body: { revision: 2 } }));
     await expect(updateAgentConfig(h.deps(request(), { expected_revision: 1, patch: { modelId: "nope.model" } }, true))).rejects.toMatchObject({ code: "self_model_unavailable" });

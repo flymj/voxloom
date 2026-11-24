@@ -16,11 +16,11 @@ afterEach(async () => {
   for (const root of roots.splice(0)) removeAccountTestRoot(root);
 });
 
-async function setup() {
+async function setup(runtimeConfig?: (method: string) => Promise<Record<string, unknown>>) {
   const root = mkdtempSync(join(tmpdir(), "voxloom-self-apply-"));
   roots.push(root);
   const paths = resolvePaths(root);
-  const server = await startAdminConsole({ paths, hostname: "127.0.0.1", port: 0, token: "test-console-token" });
+  const server = await startAdminConsole({ paths, hostname: "127.0.0.1", port: 0, token: "test-console-token", ...(runtimeConfig === undefined ? {} : { runtimeConfig }) });
   stops.push(server.stop);
   const headers = { authorization: "Bearer test-console-token", origin: server.origin, "content-type": "application/json" };
   const call = async (method: string, path: string, body?: unknown) => {
@@ -106,4 +106,35 @@ test("mcpServers: an addition is refused without the frozen key and an unknown i
   // The workspace scope still cannot be widened by the Agent itself.
   const fs = await call("POST", url, { expectedRevision: removed.body.revision, patch: { workspaceDirectories: [] }, actor: ACTOR });
   expect(fs.status).toBe(400);
+});
+
+test("an effort the Agent's model does not offer is refused with its offered levels, before anything is written", async () => {
+  const profile = { param_format: "moonshot_thinking_toggle", levels: ["enabled", "disabled"] };
+  const { call, agent, audit } = await setup(async method => method === "runtime.config.get"
+    ? { config: { providers: { fixture: {} }, catalog: { "fixture:a": { provider: "fixture", model: "a" }, "fixture:b": { provider: "fixture", model: "b" } } } }
+    : method === "runtime.config.coding_models"
+      ? { models: [{ model_id: "fixture:a", reasoning_profile: profile }, { model_id: "fixture:b", reasoning_profile: { param_format: "openai_reasoning_effort", levels: ["low", "high"] } }] }
+      : { ok: true });
+  const url = `/${agent.agentId}/self-apply`;
+  // The Agent was created with "low", which a switch does not offer: any change that keeps it on a switch model is refused too.
+  const refused = await call("POST", url, { expectedRevision: agent.revision, patch: { thinkingEffort: "high" }, actor: ACTOR });
+  expect(refused.status).toBe(400);
+  expect(refused.body).toMatchObject({ code: "thinking_effort_unsupported" });
+  expect(refused.body.message).toContain("none, medium");
+  const dry = await call("POST", url, { expectedRevision: agent.revision, patch: { thinkingEffort: "high" }, actor: ACTOR, dryRun: true });
+  expect(dry.status).toBe(400);
+  const model = await call("POST", url, { expectedRevision: agent.revision, patch: { instructions: "v2" }, actor: ACTOR });
+  expect(model.status).toBe(200); // the stored effort is only re-checked when the model or the effort is in the patch
+  // A model change is a confirm-tier item: the owner's acknowledgement (here its key, as the worker lists it) is what lets it through.
+  const blocked = await call("POST", url, { expectedRevision: model.body.revision, patch: { modelId: "fixture:b" }, actor: ACTOR });
+  expect(blocked.status).toBe(409);
+  const ack = (blocked.body.items as Array<{ key: string; tier: string }>).filter(item => item.tier === "confirm").map(item => item.key);
+  const moved = await call("POST", url, { expectedRevision: model.body.revision, patch: { modelId: "fixture:b" }, acknowledged: ack, actor: ACTOR });
+  expect(moved.status).toBe(200); // "low" is one of fixture:b's levels
+  const stillBad = await call("POST", url, { expectedRevision: moved.body.revision, patch: { modelId: "fixture:a" }, acknowledged: ack, actor: ACTOR });
+  expect(stillBad.status).toBe(400); // the stored "low" is not offered by the switch model: reset it in the same call
+  expect(stillBad.body.code).toBe("thinking_effort_unsupported");
+  const reset = await call("POST", url, { expectedRevision: moved.body.revision, patch: { modelId: "fixture:a", thinkingEffort: null }, acknowledged: ack, actor: ACTOR });
+  expect(reset.status).toBe(200);
+  expect(audit().map(row => row.detail.source)).toEqual(["self", "self", "self"]);
 });

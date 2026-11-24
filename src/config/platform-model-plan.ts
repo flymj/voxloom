@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { canonicalDigest } from "../coding/canonical-digest.ts";
 import type { VoxLoomProvisions } from "./provisions.ts";
+import { runtimeReasoningProfile } from "./reasoning-declaration.ts";
 
 export interface ModelReference {
   modelId: string;
@@ -98,6 +99,15 @@ function newModelId(provider: string, model: string): string {
         .update(JSON.stringify([provider, model]))
         .digest("hex")}`;
 }
+/** An operator-declared reasoning profile (provisions `reasoning`), as the catalog row the Runtime reads: always `source: "user"`. */
+function declaredProfile(
+  entries: ReadonlyArray<{ providerId: string; reasoning?: Record<string, { levels: string[]; default?: string; offAllowed?: boolean }> | undefined }>,
+  providerId: string,
+  upstreamModel: string,
+): { reasoning_profile?: Record<string, unknown> } {
+  const declared = entries.find((p) => p.providerId === providerId)?.reasoning?.[upstreamModel];
+  return declared === undefined ? {} : { reasoning_profile: { ...runtimeReasoningProfile(declared), source: "user" } };
+}
 export function planPlatformModels(input: {
   snapshot: Record<string, unknown>;
   provisions: VoxLoomProvisions;
@@ -164,6 +174,7 @@ export function planPlatformModels(input: {
       entry: {
         ...safeMetadata(m),
         ...(!text(m.model) ? { model: upstreamModel } : {}),
+        ...declaredProfile(entries, providerId, upstreamModel),
       },
     });
   }
@@ -192,6 +203,7 @@ export function planPlatformModels(input: {
           label: upstreamModel,
           capabilities: ["text_generation", "streaming", "tool_use"],
           capability_source: "configured",
+          ...declaredProfile(entries, p.providerId, upstreamModel),
         },
       });
     }

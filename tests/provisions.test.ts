@@ -60,6 +60,9 @@ function statefulRecorder() {
     };
     if (method === "runtime.config.upsert_model") catalog[String(params.model_id)] = {
       provider: params.provider_id, model: params.upstream_model, capabilities: params.capabilities, api_format: params.api_format,
+      // As the Runtime does: a submitted profile is stamped user-owned, an empty one clears it.
+      ...(typeof params.reasoning_profile === "object" && params.reasoning_profile !== null && Object.keys(params.reasoning_profile).length > 0
+        ? { reasoning_profile: { ...params.reasoning_profile, source: "user" } } : {}),
     };
     if (method === "runtime.config.delete_model") delete catalog[String(params.model_id)];
     if (method === "runtime.config.delete_provider") {
@@ -1171,4 +1174,58 @@ test("provisions CLI sets and clears the default shared model", async () => {
   ]);
   expect(cleared.code).toBe(0);
   expect(JSON.parse(cleared.stdout).defaultModel).toBeNull();
+});
+
+test("a reasoning declaration reaches the shared view, the digest and the Runtime upsert, and a change or removal is re-applied", async () => {
+  const platform = fixture();
+  const tenant = fixture();
+  const declared = { "gpt-4o": { levels: ["none", "low", "high"], default: "high" } };
+  const before = withProviderProvision(readProvisionsRoot(platform.root), provider);
+  const withDeclaration = withProviderProvision(before, { ...provider, reasoning: declared });
+  // Declarations are non-secret and shared; they change the digest so tenants resync, and the credential never rides along.
+  expect(sharedProviderView(withDeclaration.providers[0]!)).toMatchObject({ reasoning: declared });
+  expect(provisionsDigest(withDeclaration)).not.toBe(provisionsDigest(before));
+  expect(sharedProviderView(before.providers[0]!)).not.toHaveProperty("reasoning");
+  // Re-saving the provider without `reasoning` keeps them; `{}` clears; a model that leaves the provider drops its declaration.
+  expect(withProviderProvision(withDeclaration, { ...provider }).providers[0]!.reasoning).toEqual(declared);
+  expect(withProviderProvision(withDeclaration, { ...provider, reasoning: {} }).providers[0]).not.toHaveProperty("reasoning");
+  expect(withProviderProvision(withDeclaration, { ...provider, models: ["other"], sharedModels: ["other"] }).providers[0]).not.toHaveProperty("reasoning");
+  expect(() => withProviderProvision(before, { ...provider, reasoning: { absent: { levels: ["low"] } } })).toThrow(/not registered/u);
+
+  writeProvisionsRoot(platform.root, withDeclaration);
+  distributeProvisions(platform.root, tenant.root);
+  const registry = Registry.open(tenant.registryDb);
+  try {
+    const runtime = statefulRecorder();
+    const options = { root: tenant.root, registry, credentials: CredentialStore.open(tenant.credentialsFile), runtimeConfig: runtime.runtimeConfig, proxy };
+    expect((await applyTenantProvisions(options)).errors).toEqual([]);
+    const upsert = () => runtime.calls.filter(call => call.method === "runtime.config.upsert_model");
+    expect(upsert()).toHaveLength(1);
+    expect(upsert()[0]!.params.reasoning_profile).toEqual({ param_format: "openai_reasoning_effort", levels: ["none", "low", "high"], default: "high" });
+    const modelId = Object.keys(runtime.catalog)[0]!;
+    expect(runtime.catalog[modelId]!.reasoning_profile).toMatchObject({ source: "user" });
+
+    // Unchanged declaration: the retained row is not rewritten.
+    runtime.calls.length = 0;
+    writeProvisionsRoot(platform.root, withProviderProvision(withDeclaration, { ...provider, label: "Renamed" }));
+    distributeProvisions(platform.root, tenant.root);
+    expect((await applyTenantProvisions(options)).errors).toEqual([]);
+    expect(upsert()).toHaveLength(0);
+
+    // A changed declaration is sent again, even though the model itself is retained.
+    writeProvisionsRoot(platform.root, withProviderProvision(withDeclaration, { ...provider, reasoning: { "gpt-4o": { levels: ["low", "high"] } } }));
+    distributeProvisions(platform.root, tenant.root);
+    expect((await applyTenantProvisions(options)).errors).toEqual([]);
+    expect(upsert()).toHaveLength(1);
+    expect(upsert()[0]!.params.reasoning_profile).toEqual({ param_format: "openai_reasoning_effort", levels: ["low", "high"] });
+
+    // A removed declaration clears the profile this provisioning put there.
+    writeProvisionsRoot(platform.root, withProviderProvision(withDeclaration, { ...provider, reasoning: {} }));
+    distributeProvisions(platform.root, tenant.root);
+    runtime.calls.length = 0;
+    expect((await applyTenantProvisions(options)).errors).toEqual([]);
+    expect(upsert()).toHaveLength(1);
+    expect(upsert()[0]!.params.reasoning_profile).toEqual({});
+    expect(runtime.catalog[modelId]).not.toHaveProperty("reasoning_profile");
+  } finally { registry.close(); }
 });

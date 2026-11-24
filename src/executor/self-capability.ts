@@ -21,6 +21,7 @@ const messages: Record<SelfErrorCode, string> = {
   self_delegated_run: "由其他 Agent 或外部 A2A 调用方发起的运行不能修改 Agent 的配置或技能。",
   self_stale_revision: "Agent 配置已被更新，请重新调用 agent_self.describe 后再试。",
   self_model_unavailable: "所选模型当前不可用。",
+  self_thinking_unsupported: "该 Agent 的模型不支持所选思考等级；请改用模型支持的等级、auto 或 null（模型默认），或同时把 thinkingEffort 设为 null。",
   self_unavailable: "自我管理在本次运行中不可用。",
   self_memory_unavailable: "本次运行没有可用的个人记忆（例如群内任务不使用个人记忆）。",
   self_memory_budget: "本次运行的记忆操作次数已达上限（搜索 8 次、读取 8 次、记录 5 条）；请基于已有结果继续。",

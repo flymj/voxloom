@@ -82,6 +82,7 @@ export async function updateAgentConfig(input: {
     throw new SelfExecutionError("self_stale_revision", Number.isSafeInteger(current) && (current as number) >= 1 ? { current_revision: current as number } : undefined);
   }
   if (response.status === 404) throw new SelfExecutionError("self_unavailable");
+  if (response.status === 400 && body.code === "thinking_effort_unsupported") throw new SelfExecutionError("self_thinking_unsupported");
   // A server id outside the owner's configuration is refused before any approval exists.
   if (response.status === 400 && (body.code === "mcp_server_unknown" || body.code === "assistant_field_not_allowed")) throw new SelfExecutionError("self_invalid_input");
   if (response.status === 409 && body.code === "confirmation_required") {
