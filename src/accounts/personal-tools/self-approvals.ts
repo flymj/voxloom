@@ -272,9 +272,19 @@ export class SelfApprovals {
   readonly #now: () => number;
   readonly #store: ChangeStore | null;
   readonly #standing: StandingApprovals | null;
+  #observer: ((userId: string, changeId: string, state: SelfApprovalState) => void) | null = null;
   constructor(now: () => number = Date.now, store: ChangeStore | null = null, standing: StandingApprovals | null = null) {
     this.#now = now; this.#store = store; this.#standing = standing;
     if (store !== null) this.#load(store);
+  }
+
+  /**
+   * The one observer of a Change entering `pending` or leaving it (account event stream). Called after the record is saved, never
+   * throws into the caller, and sees no content: only the owner, the id and the new state.
+   */
+  observe(observer: ((userId: string, changeId: string, state: SelfApprovalState) => void) | null): void { this.#observer = observer; }
+  #announce(record: Record_): void {
+    try { this.#observer?.(record.userId, record.approvalId, record.state); } catch { /* an event is a hint, never a failure of the decision */ }
   }
 
   /** Reads the durable records back, then settles what time and the restart decided: overdue pending end `expired`, in-flight `approved` end `failed`, old ended ones go. */
@@ -348,6 +358,7 @@ export class SelfApprovals {
     this.#records.set(record.approvalId, record);
     // A pending Change that cannot be stored would vanish at the next restart: refuse it now instead.
     try { this.#saveStrict(record); } catch (error) { this.#records.delete(record.approvalId); throw error; }
+    this.#announce(record);
     return this.#view(record);
   }
 
@@ -522,6 +533,7 @@ export class SelfApprovals {
     record.revision += 1;
     if (decision === "reject") this.#end(record, "rejected"); else record.state = "approved";
     try { this.#saveStrict(record); } catch { Object.assign(record, before); throw new SelfApprovalError("conflict"); }
+    this.#announce(record);
     if (decision === "reject") return null;
     // The standing grant is created from the frozen record (host scope), never from model text, and references this decision for audit.
     if (decision === "approve_always" && this.#standing !== null) {
@@ -551,11 +563,12 @@ export class SelfApprovals {
       record.undo = { ownerAccountId: record.ownerAccountId, agentId: record.agentId, before: record.agentRevision, after: detail.revision };
     }
     this.#save(record);
+    this.#announce(record);
   }
 
   /** Ends every open approval of a task (cancelled / revoked): nothing is written. */
   expireTask(requestId: string): void {
-    for (const record of this.#records.values()) if (record.requestId === requestId && record.state === "pending") { this.#end(record, "expired"); this.#save(record); }
+    for (const record of this.#records.values()) if (record.requestId === requestId && record.state === "pending") { this.#end(record, "expired"); this.#save(record); this.#announce(record); }
   }
   /** Pending model-origin Changes and the runs they belong to (for the service's check that the run's request still exists). */
   pendingRuns(): Array<{ userId: string; requestId: string }> {
@@ -570,13 +583,13 @@ export class SelfApprovals {
   sweep(time: number = this.#now()): number {
     let expired = 0;
     for (const record of [...this.#records.values()]) {
-      if (record.state === "pending" && time >= record.expiresAt) { this.#end(record, "expired"); this.#save(record); expired += 1; }
+      if (record.state === "pending" && time >= record.expiresAt) { this.#end(record, "expired"); this.#save(record); this.#announce(record); expired += 1; }
       else if (record.endedAt !== null && time >= record.endedAt + retentionOf(record.origin)) this.#drop(record.approvalId);
     }
     return expired;
   }
 
-  #expire(record: Record_, time: number): void { if (record.state === "pending" && time >= record.expiresAt) { this.#end(record, "expired"); this.#save(record); } }
+  #expire(record: Record_, time: number): void { if (record.state === "pending" && time >= record.expiresAt) { this.#end(record, "expired"); this.#save(record); this.#announce(record); } }
   #end(record: Record_, state: Exclude<SelfApprovalState, "pending" | "approved">): void {
     record.state = state; record.outcome = OUTCOMES[state]; record.endedAt = this.#now();
     // An app-origin Change that ended is listed for the retention window, counted from its end.

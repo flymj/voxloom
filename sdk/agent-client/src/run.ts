@@ -1,5 +1,5 @@
 import { API_MAJOR } from "./constants.ts";
-import type { AgentBackend, AgentRef, ConversationTurn, LoggedRunEvent, Meta, RunContextItem, RunFile, RunView, StartRunInput } from "./types.ts";
+import type { AccountEventMessage, AgentBackend, AgentRef, ConversationTurn, LoggedRunEvent, Meta, RunContextItem, RunFile, RunView, StartRunInput } from "./types.ts";
 
 export interface RunHandle {
   run: RunView;
@@ -104,6 +104,30 @@ export function supportsA2aImport(meta: Meta): boolean {
 /** True when the server lists and revokes A2A invites (`capabilities.a2aInvites`). */
 export function supportsA2aInvites(meta: Meta): boolean {
   return meta?.capabilities?.a2aInvites === true;
+}
+
+/** True when the server offers the account event stream (the `accountEvents` capability). */
+export function supportsAccountEvents(meta: Meta): boolean {
+  return meta?.capabilities?.accountEvents === true;
+}
+
+/**
+ * Callback form of `backend.accountEvents`: calls `onEvent` for every frame in order until `stop()` or a final error. `done` settles when the
+ * subscription ends (resolved after `stop()`, rejected with the error otherwise); a throwing `onEvent` ends it with that error.
+ */
+export function subscribeAccountEvents(backend: AgentBackend, onEvent: (message: AccountEventMessage) => void | Promise<void>, options: { after?: number; signal?: AbortSignal } = {}): { stop(): void; done: Promise<void> } {
+  if (backend.accountEvents === undefined) return { stop() {}, done: Promise.reject(Object.assign(new Error("This backend has no account event stream."), { code: "unsupported" })) };
+  const control = new AbortController();
+  const outer = options.signal;
+  const forward = (): void => control.abort(outer?.reason);
+  if (outer?.aborted) control.abort(outer.reason); else outer?.addEventListener("abort", forward, { once: true });
+  const events = backend.accountEvents({ ...(options.after === undefined ? {} : { after: options.after }), signal: control.signal });
+  const done = (async () => {
+    try { for await (const message of events) await onEvent(message); }
+    catch (error) { if (!control.signal.aborted) throw error; }
+    finally { outer?.removeEventListener("abort", forward); }
+  })();
+  return { stop: () => control.abort(), done };
 }
 
 /** True when the server supports starting/polling loopback OAuth flows for personal MCP servers (`capabilities.mcpOAuth`). */

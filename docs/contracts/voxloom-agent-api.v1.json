@@ -1,4 +1,58 @@
 {
+  "accountEvents": {
+    "controlTypes": [
+      "ready",
+      "reset"
+    ],
+    "eventTypes": [
+      "agent.changed",
+      "change.pending",
+      "change.settled",
+      "models.changed"
+    ],
+    "frameKeys": [
+      "at",
+      "seq",
+      "type"
+    ],
+    "keepaliveMs": 20000,
+    "keys": {
+      "agent.changed": [
+        "agentId",
+        "ownerAccountId",
+        "revision"
+      ],
+      "change.pending": [
+        "changeId"
+      ],
+      "change.settled": [
+        "changeId",
+        "state"
+      ],
+      "models.changed": []
+    },
+    "managementOnly": [
+      "change.pending",
+      "change.settled",
+      "models.changed"
+    ],
+    "path": "/events",
+    "resume": [
+      "Last-Event-ID",
+      "after"
+    ],
+    "ringMax": 1000,
+    "ringMs": 600000,
+    "settledStates": [
+      "applied",
+      "approved",
+      "expired",
+      "failed",
+      "rejected",
+      "stale"
+    ],
+    "subscribersMax": 32
+  },
   "activity": {
     "agentCallAgentKeys": [
       "agentId",
@@ -144,6 +198,7 @@
   "capabilities": {
     "a2aImport": true,
     "a2aInvites": true,
+    "accountEvents": true,
     "activity": true,
     "approvals": true,
     "bundles": true,
@@ -548,6 +603,11 @@
       "auth": true
     },
     {
+      "method": "GET",
+      "path": "/events",
+      "auth": true
+    },
+    {
       "method": "POST",
       "path": "/managed-cloud/accept",
       "auth": true
@@ -729,8 +789,14 @@
       "conversation",
       "files",
       "idempotencyKey",
-      "input"
-    ]
+      "input",
+      "management"
+    ],
+    "management": {
+      "refusalCode": "scope_required",
+      "requiresPreset": "management",
+      "type": "boolean"
+    }
   },
   "runViewKeys": [
     "agent",

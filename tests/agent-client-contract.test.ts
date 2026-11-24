@@ -3,7 +3,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { API_BASE_PATH, API_MAJOR, API_REVISION, CONTEXT_KINDS, CONVERSATION_ID_PATTERN, ERROR_CODES, RUN_EVENT_KINDS, SSE_EVENT_NAMES } from "../sdk/agent-client/src/index.ts";
+import { ACCOUNT_EVENT_CONTROL_TYPES, ACCOUNT_EVENT_TYPES, API_BASE_PATH, API_MAJOR, API_REVISION, CONTEXT_KINDS, CONVERSATION_ID_PATTERN, ERROR_CODES, RUN_EVENT_KINDS, SSE_EVENT_NAMES } from "../sdk/agent-client/src/index.ts";
 
 const root = resolve(import.meta.dir, "..");
 const contract = JSON.parse(readFileSync(join(root, "docs/contracts/voxloom-agent-api.v1.json"), "utf8"));
@@ -18,6 +18,13 @@ test("error codes, event kinds, base path, version and SSE names equal the contr
   expect(API_MAJOR).toBe(contract.version);
   expect(API_REVISION).toBe(contract.revision);
   expect(sorted(Object.values(SSE_EVENT_NAMES))).toEqual(contract.sse.eventNames);
+});
+
+test("the account event frame types equal the contract", () => {
+  expect(sorted(ACCOUNT_EVENT_TYPES)).toEqual(contract.accountEvents.eventTypes);
+  expect(sorted(ACCOUNT_EVENT_CONTROL_TYPES)).toEqual(contract.accountEvents.controlTypes);
+  expect(contract.capabilities.accountEvents).toBe(true);
+  expect(contract.routes).toContainEqual({ method: "GET", path: "/events", auth: true });
 });
 
 test("the package version is apiMajor.revision.patch of the contract it was written for", () => {

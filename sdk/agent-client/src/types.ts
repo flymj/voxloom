@@ -329,6 +329,28 @@ export interface Meta {
   hostEnvironment?: HostEnvironmentInfo;
 }
 
+/**
+ * What changed in the caller's account (`capabilities.accountEvents`; see supportsAccountEvents). Hints, never content: re-read the list the
+ * event names. `seq` orders the frames of one account (the SSE id); `at` is Unix milliseconds. Types a newer server adds arrive as they are.
+ */
+export type AccountEvent =
+  | { type: "agent.changed"; seq: number; at: number; ownerAccountId: string; agentId: string; /** The new revision; null when the Agent is gone from the caller's Agent list (deleted, disabled or no longer granted). */ revision: number | null }
+  | { type: "models.changed"; seq: number; at: number }
+  | { type: "change.pending"; seq: number; at: number; changeId: string }
+  | { type: "change.settled"; seq: number; at: number; changeId: string; state: Exclude<ChangeState, "pending"> };
+/**
+ * `ready`: the stream is open and `seq` is the newest cursor (list after this to miss nothing). `reset`: the resume cursor was too old
+ * (or from another server run), events may have been missed: re-read everything; the stream continues from `seq`.
+ */
+export type AccountControlEvent = { type: "ready" | "reset"; seq: number };
+export type AccountEventMessage = AccountEvent | AccountControlEvent | { type: string; seq: number; [key: string]: unknown };
+
+export interface AccountEventsOptions {
+  /** Resume after this `seq` (exclusive). Omitted: start live. A cursor the server cannot honour arrives as `reset`. */
+  after?: number;
+  signal?: AbortSignal;
+}
+
 export interface EventsOptions {
   /** Resume after this readSeq (exclusive). */
   after?: number;
@@ -498,6 +520,13 @@ export interface AgentBackend {
    * Management-preset key, the caller's own run. Poll with `after: nextAfter` while the run is going. Optional: another backend does not have it.
    */
   runActivity?(id: string, options?: { after?: number; limit?: number; signal?: AbortSignal }): Promise<RunActivity>;
+  /**
+   * The account's change hints as one endless stream (`capabilities.accountEvents`; see supportsAccountEvents): `ready` first, then
+   * `agent.changed` / `models.changed` / `change.pending` / `change.settled` (the last three for a management-preset key only), `reset` when
+   * events may have been missed. Reconnects with the last `seq` by itself, never repeats or reorders; ends only by `signal` (which throws
+   * the abort error, like `events`) or a final server verdict (an unauthorized key, an old server). Optional: another backend does not have it.
+   */
+  accountEvents?(options?: AccountEventsOptions): AsyncIterable<AccountEventMessage>;
 }
 
 /** One thing a run did (`capabilities.activity`). `seq` orders the items of one run; `at` is Unix milliseconds. Kinds a newer server adds arrive as they are. */
