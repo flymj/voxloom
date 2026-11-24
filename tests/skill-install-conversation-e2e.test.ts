@@ -164,6 +164,16 @@ describe("skill install in a DingTalk conversation", () => {
     expect(ok.status).toBe(200);
     expect((ok.body as { installed: { name: string } }).installed.name).toBe("mine");
     expect((await call(theirs, "bad")).status).toBe(400);
+    // Any other absolute folder (here: outside the data root, as a user's own checkout or ~/.claude/skills would be) is refused too,
+    // and a relative string is never a folder on this path: it is read as a Git link.
+    const elsewhere = realpathSync(mkdtempSync(join(tmpdir(), "skill-elsewhere-")));
+    writeFileSync(join(elsewhere, "SKILL.md"), "---\nname: elsewhere\ndescription: elsewhere\n---\nBody\n");
+    try {
+      const outside = await call(elsewhere, "outside");
+      expect(outside.status).toBe(400);
+      expect(f.registry.getAgent(f.agent.agentId)!.skills).toEqual([]);
+    } finally { rmSync(elsewhere, { recursive: true, force: true }); }
+    expect((await call("skills/mine", "relative")).status).toBe(400);
     const http = await call("http://skills.example/demo.zip", "http");
     expect(http).toMatchObject({ status: 400, body: { code: "skill_source_denied" } });
     expect(f.fetched).toEqual([]);

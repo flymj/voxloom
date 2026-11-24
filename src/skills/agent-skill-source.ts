@@ -3,10 +3,11 @@ import { createHash } from "node:crypto";
 import { closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
-import { assertAccountResourcePath } from "../accounts/tenant-layout.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import { idSchema } from "../domain.ts";
-import { agentHomePath } from "../workspaces/agent-workspaces.ts";
+import { assertAgentSkillSourcePath, ownAgentHome } from "./agent-skill-source-path.ts";
+
+export { assertAgentSkillSourcePath, ownAgentHome };
 import type { AgentSkillSourceResolver, ResolvedAgentSkillSource } from "./agent-skill-manager.ts";
 import { extractSkillArchive } from "./skill-archive.ts";
 import { MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES } from "./agent-skill-store.ts";
@@ -26,12 +27,6 @@ const archiveExtension = (pathname: string): ".zip" | ".tar.gz" | ".tgz" | null 
   const lower = pathname.toLowerCase();
   return lower.endsWith(".zip") ? ".zip" : lower.endsWith(".tar.gz") ? ".tar.gz" : lower.endsWith(".tgz") ? ".tgz" : null;
 };
-/** The Agent's own working directory, resolved (it may not exist yet). */
-export function ownAgentHome(paths: VoxLoomPaths, agentId: string): string {
-  const home = agentHomePath(paths, agentId);
-  try { return realpathSync(home); } catch { return home; }
-}
-
 export interface SkillGitOptions { signal: AbortSignal; env: NodeJS.ProcessEnv; maxBytes?: number }
 export type SkillGitRunner = (args: string[], options: SkillGitOptions) => Promise<Buffer>;
 
@@ -273,14 +268,7 @@ export function createAgentSkillSourceResolver(paths: VoxLoomPaths, options: Age
       const source = realpathSync(input.source);
       const selected = realpathSync(join(source, sub));
       if (!inside(source, selected)) throw new Error("Skill subdirectory leaves its source");
-      const data = realpathSync(paths.root);
-      const ownSources = join(data, "agents", subject, "skill-sources");
-      const projects = join(data, "projects");
-      // The Agent's own working directory (agent-homes/<agentId>) is a source; other Agents' homes are private state.
-      const ownHome = ownAgentHome(paths, input.subjectId);
-      const own = inside(ownSources, selected) || inside(ownHome, selected);
-      if (inside(data, selected) && !own && !inside(projects, selected)) throw new Error("Skill source cannot read private service state or other Agents");
-      if (!own) assertAccountResourcePath(paths, selected);
+      assertAgentSkillSourcePath(paths, input.subjectId, selected);
       return { path: selected, provenance: { kind: "local", source: selected } };
     }
     const gitLink = link as Extract<SkillLinkResult, { kind: "git" }>;

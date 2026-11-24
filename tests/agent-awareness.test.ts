@@ -35,14 +35,22 @@ test("runtime awareness lists only bound management entries and distinguishes th
   expect(conversation).not.toContain("agent_self.schedule_list");
 });
 
-test("skill operation subset and forwarded sources (links, or a workspace folder uploaded by the executor) are stated without paths or subject IDs", () => {
+test("skill operation subset: without install there is no source text, with it the forwarded sources (links, or a workspace folder uploaded by the executor) are stated without paths or subject IDs", () => {
   const text = commonAgentAwareness({
     hostSkillBinding: { schema_version: "flyclaw.runtime.host-skill-binding.v1", ...subject, allowed_operations: ["info", "list"] },
     skillSources: "git",
   });
   expect(text).toContain("本轮管理工具入口：host_skills.info、host_skills.list");
   expect(text).not.toContain("host_skills.install");
-  expect(text).toContain("Git 仓库或 https 压缩包链接，或你本轮工作目录里的一个文件夹");
+  expect(text).not.toContain("工作目录里的一个文件夹");
+  expect(text).toContain("本轮没有技能安装入口");
+  expect(text).toContain("永远不会被加载");
+  const installing = commonAgentAwareness({
+    hostSkillBinding: { schema_version: "flyclaw.runtime.host-skill-binding.v1", ...subject, allowed_operations: ["info", "list", "install", "enable"] },
+    skillSources: "git",
+  });
+  expect(installing).toContain("Git 仓库或 https 压缩包链接，或你本轮工作目录里的一个文件夹");
+  expect(installing).not.toContain(subject.subject_id);
   expect(text).not.toContain("本地路径不可达");
   expect(text).not.toContain(subject.subject_id);
 });

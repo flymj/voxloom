@@ -2,6 +2,7 @@ import { filterRunSkills, normalizeRunPolicy, type InstallationRunPolicy } from 
 import type { AgentSkillRef } from "../domain.ts";
 import type { CapabilityGrant } from "../grants/model.ts";
 import { SkillLibrary } from "./skill-library.ts";
+import { GROUP_SKILL_INSTALL_RULE } from "./skill-install-rule.ts";
 import { skillLevelRank, type SkillAccess, type SkillAccessLevel } from "./skill-access.ts";
 
 /** Whose skill library a shared skill lives in. Platform = the platform root's library. */
@@ -145,8 +146,8 @@ export function skillLocationAwareness(input: { agent: readonly string[]; accoun
     ...(input.shadowed.length === 0 ? [] : [`被同名遮蔽、本轮不可用：${input.shadowed.map((s) => `${s.name}（${LAYER_LABEL[s.origin]}，被${LAYER_LABEL[s.by]}遮蔽）`).join("、")}。`]),
     ...(/\[[写高]\]/u.test([...input.account, ...input.group].join("")) ? ["[写] 表示该技能的步骤可能写文件或执行命令，[高] 表示可能对外发送；技能只是内容，实际能否执行仍由本轮的工具权限和确认决定。"] : []),
     "查找顺序：内置 > Agent 已选 > 所有者账号级库 > 群共享，同名时前者胜出。账号级库对该账号拥有的所有 Agent 自动可见；群共享只在对应群的运行中可见，单聊和其他群看不到。使用共享技能不改变本轮的身份和权限。",
-    "安装位置：有共享 Skill 的群内，安装默认写入唯一共享来源账号的技能库，多来源需在 Console 指定；其他对话用 host_skills.install 安装到本 Agent（带 enable: true 时直接启用，不需要所有者确认）。群共享授权范围由 operator 在 Console 配置，安装不会扩大它。",
-    "可接受的来源：Git 仓库、https 压缩包，或你本轮工作目录里的文件夹（相对路径）；不得自行搜索陌生来源。",
+    `安装位置：${GROUP_SKILL_INSTALL_RULE}`,
+    "技能的安装方式、可接受的来源和“手工放进文件夹不会加载”的规则见本轮的「技能加载范围」「技能安装」「本轮技能来源」，不在此重复。",
     "新装或变更的技能从下一条消息起生效，本轮不会改变。",
   ].join("\n");
 }

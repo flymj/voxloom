@@ -7,7 +7,8 @@ import { PLATFORM_OWNER_ACCOUNT_ID } from "../src/accounts/personal-tools/channe
 import { GrantResolver } from "../src/grants/resolver.ts";
 import { GrantStore } from "../src/grants/store.ts";
 import type { CapabilityGrant, GrantItem } from "../src/grants/model.ts";
-import { libraryEntriesAt, materializeExtraSkillScope, resolveRunSkillScope, type LibraryEntryInfo, type SkillOwner } from "../src/skills/run-skill-scope.ts";
+import { libraryEntriesAt, materializeExtraSkillScope, resolveRunSkillScope, skillLocationAwareness, type LibraryEntryInfo, type SkillOwner } from "../src/skills/run-skill-scope.ts";
+import { GROUP_SKILL_INSTALL_RULE, skillInstallRoutes } from "../src/skills/skill-install-rule.ts";
 import { SkillLibrary } from "../src/skills/skill-library.ts";
 
 const roots: string[] = [];
@@ -64,9 +65,12 @@ test("two grants: the first by grant id wins a conflicting name", () => {
 test("nothing visible: null scope, awareness still explains where skills live", () => {
   const r = resolveRunSkillScope({ agentSkills: [], builtinNames: [], ownerLibrary: null, groupGrants: [], libraryOf });
   expect(r.extraSkillScope).toBeNull();
-  for (const phrase of ["SKILL 位置", "查找顺序", "群内，安装默认写入唯一共享来源账号", "带 enable: true 时直接启用，不需要所有者确认", "operator 在 Console 配置", "安装不会扩大它", "Git 仓库、https 压缩包，或你本轮工作目录里的文件夹", "不得自行搜索陌生来源", "下一条消息起生效"]) {
+  for (const phrase of ["SKILL 位置", "查找顺序", "群内，安装默认写入唯一共享来源账号", "带 enable: true 时直接启用，不需要所有者确认", "operator 在 Console 配置", "安装不会扩大它", "下一条消息起生效"]) {
     expect(r.awareness).toContain(phrase);
   }
+  // The sources and the hand-placed-folder rule are one text, rendered by the run awareness, not repeated here.
+  expect(r.awareness).not.toContain("相对路径");
+  expect(r.awareness).not.toContain("不得自行搜索陌生来源");
 });
 
 test("revoked grant and binding epoch change make the shared skills invisible (real GrantStore)", () => {
@@ -166,3 +170,11 @@ test("selecting an ungranted skill cannot grant access or fall back to all", () 
   const r = resolveRunSkillScope({ agentSkills: [], builtinNames: [], ownerLibrary: null, groupGrants: [], libraryOf, selection: { extraPrompt: "", skillMode: "selected", skills: ["x-two"] } });
   expect(r.extraSkillScope).toBeNull(); expect(r.loadedSkills).toEqual([]);
 });
+
+test("the location block carries only the group install rule and points at the one text", () => {
+  const text = skillLocationAwareness({ agent: [], account: [], group: [], shadowed: [] });
+  expect(text).toContain(GROUP_SKILL_INSTALL_RULE);
+  expect(text).not.toContain(skillInstallRoutes());
+  expect(text).not.toContain("相对路径");
+});
+

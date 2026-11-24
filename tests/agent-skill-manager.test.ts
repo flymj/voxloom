@@ -27,7 +27,9 @@ function packageAt(root: string, name: string, body = "Use this workflow."): str
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "voxloom-agent-skill-manager-"));
-  const sources = mkdtempSync(join(tmpdir(), "voxloom-agent-skill-manager-source-"));
+  // Local Skill sources are only accepted inside the data root (the account projects directory, an Agent's home or its skill-sources).
+  const sources = join(root, "projects", "skill-fixtures");
+  mkdirSync(sources, { recursive: true });
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   cleanups.push(() => rmSync(sources, { recursive: true, force: true }));
   const paths = resolvePaths(root);
