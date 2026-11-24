@@ -517,6 +517,108 @@ test("ordinary Runtime submission carries thinking effort in model_options only 
   }
 });
 
+test("a thinking switch model is driven by enable_thinking in model_options, never by reasoning_effort", async () => {
+  const root = mkdtempSync(join(tmpdir(), "voxloom-run-toggle-"));
+  const paths = resolvePaths(root);
+  const registry = Registry.open(paths.registryDb);
+  const submissions: Record<string, unknown>[] = [];
+  const receipts = new Map<string, string>();
+  const runFor = (runId: string) => ({ run_id: runId, session_id: "session-thinking",
+    client_request_id: [...receipts].find(([, id]) => id === runId)?.[0],
+    mcp_scope: { schema_version: "flyclaw.runtime.mcp-scope.v1", server_ids: [] } });
+  let supportsMax = true;
+  let profileChecks = 0;
+  const handle = {
+    async dispatch(method: string, params: Record<string, unknown>) {
+      if (method === "runtime.coding.lookup_submission") {
+        const runId = receipts.get(String(params.client_request_id));
+        if (runId !== undefined) return { status: 200, payload: { ok: true, result: {
+          receipt: { run_id: runId }, run: runFor(runId),
+        } } };
+        return { status: 404, payload: { ok: false, error: { code: "not_found" } } };
+      }
+      if (method === "runtime.config.coding_models") {
+        profileChecks += 1;
+        return { status: 200, payload: { ok: true, result: { models: [{
+          model_id: "fixture:model",
+          reasoning_profile: { param_format: "moonshot_thinking_toggle", levels: supportsMax ? ["enabled", "disabled"] : ["enabled"], default: "enabled" },
+        }] } } };
+      }
+      const result = method === "runtime.coding.capabilities"
+        ? { runtime_protocol_capabilities: ["runtime.mcp-scope.v1"], mcp_scope_capability: {
+          schema_version: "flyclaw.runtime.mcp-scope.v1", max_servers: 64, max_server_id_length: 128,
+          empty_selection: "deny_all", unscoped_run_scoped_servers: "hidden", child_scope: "inherit_or_narrow",
+        } }
+        : method === "runtime.coding.mcp_status"
+          ? { inventory: { schema_version: "flyclaw.runtime.mcp-inventory.v1", complete: true, total: 0, servers: [] } }
+        : method === "runtime.coding.register_repository"
+        ? { repository: { repository_id: "repo-thinking" } }
+        : method === "runtime.coding.create_session"
+          ? { session: { session_id: "session-thinking", capability_defaults: ["read"] } }
+          : method === "runtime.coding.submit_run"
+            ? (() => {
+                submissions.push(params);
+                const runId = `run-thinking-${submissions.length}`;
+                receipts.set(String(params.client_request_id), runId);
+                return { receipt: { run_id: runId }, run: runFor(runId) };
+              })()
+            : method === "runtime.coding.get_run"
+              ? { run: runFor(String(params.run_id)), task: { status: "completed", message: "回答", error: "" } }
+              : (() => { throw new Error(`Unexpected Runtime dispatch: ${method}`); })();
+      return { status: 200, payload: { ok: true, result } };
+    },
+    async *followRunEvents() {},
+    async close() {},
+  };
+  const host = Reflect.construct(RuntimeHost, [handle, { paths, sessionStore: registry }, undefined, null]) as RuntimeHost;
+  const input = {
+    sessionScopeId: "scope-thinking",
+    workspaceId: "workspace-thinking",
+    instructionRevision: 1,
+    requestedCapabilities: ["read"] as const,
+    instructions: ["回答问题"],
+    modelId: "fixture:model",
+    message: "你好",
+  };
+  try {
+    await host.run({ ...input, correlationId: "off", thinkingEffort: "none" });
+    await host.run({ ...input, correlationId: "on", thinkingEffort: "medium" });
+    await host.run({ ...input, correlationId: "auto", thinkingEffort: "auto" });
+    await host.run({ ...input, correlationId: "default", thinkingEffort: null });
+    expect(submissions[0]?.model_options).toEqual({ enable_thinking: false });
+    expect(submissions[1]?.model_options).toEqual({ enable_thinking: true });
+    expect(submissions[2]?.model_options).toEqual({ thinking: "auto" });
+    expect(submissions[3]).not.toHaveProperty("model_options");
+    // "high" is not a level of a switch; and once the profile stops listing the disabled mode, "none" is refused too.
+    await expect(host.run({ ...input, correlationId: "high", thinkingEffort: "high" })).rejects.toMatchObject({ code: "runtime_model_thinking_unsupported" });
+    supportsMax = false;
+    await expect(host.run({ ...input, correlationId: "off-gone", thinkingEffort: "none" })).rejects.toMatchObject({ code: "runtime_model_thinking_unsupported" });
+  } finally {
+    await host.close();
+    registry.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("direct completion on a thinking switch sends enable_thinking false for none and true for an on level", async () => {
+  const completions: Record<string, unknown>[] = [];
+  const handle = {
+    async dispatch(method: string, params: Record<string, unknown>) {
+      if (method === "runtime.config.coding_models") return { status: 200, payload: { ok: true, result: { models: [{
+        model_id: "fixture:model", reasoning_profile: { param_format: "moonshot_thinking_toggle", levels: ["enabled", "disabled"] },
+      }] } } };
+      if (method !== "runtime.model.complete_prompt") throw new Error(`Unexpected Runtime dispatch: ${method}`);
+      completions.push(params);
+      return { status: 200, payload: { ok: true, result: { content: "回答" } } };
+    },
+  };
+  const host = Reflect.construct(RuntimeHost, [handle, { paths: resolvePaths(join(tmpdir(), "voxloom-toggle-complete-fixture")), sessionStore: {} }, undefined, null]) as RuntimeHost;
+  const base = { modelId: "fixture:model", systemPrompt: "回答问题", message: "你好" };
+  await host.completePrompt({ ...base, requestId: "toggle-off", thinkingEffort: "none" });
+  await host.completePrompt({ ...base, requestId: "toggle-on", thinkingEffort: "medium" });
+  expect(completions.map(request => request.options)).toEqual([{ enable_thinking: false }, { enable_thinking: true }]);
+});
+
 test("Runtime submission carries text_guards only for trusted installation opt-ins", async () => {
   const root = mkdtempSync(join(tmpdir(), "voxloom-run-guards-"));
   const paths = resolvePaths(root);

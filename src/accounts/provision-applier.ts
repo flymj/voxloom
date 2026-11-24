@@ -15,6 +15,7 @@ import {
 import type { CredentialStore } from "../secrets/credential-store.ts";
 import type { Registry } from "../storage/registry.ts";
 import { sealedSecret } from "../config/shell-secrets.ts";
+import { runtimeReasoningProfile } from "../config/reasoning-declaration.ts";
 
 export interface ProvisionProxyEndpoint {
   url: string;
@@ -448,7 +449,13 @@ async function syncProvisionModels(
       ? catalogEntry as Record<string, unknown> : {};
     const retainedModel = selfOwned && previous.includes(modelId) &&
       (previousModelId(previousIds, modelId) ?? sharedModelId(runtimeProviderId, modelId)) === runtimeId;
-    if (retainedModel && currentModel.api_format === provision.apiFormat) {
+    const declared = provision.reasoning?.[modelId];
+    const declaredProfile = declared === undefined ? undefined : runtimeReasoningProfile(declared);
+    // A declaration that changed (or was dropped) must reach the Runtime even for a model that is otherwise retained as-is.
+    const profileCurrent = declaredProfile === undefined
+      ? !userReasoningProfile(currentModel.reasoning_profile)
+      : sameReasoningProfile(currentModel.reasoning_profile, declaredProfile);
+    if (retainedModel && currentModel.api_format === provision.apiFormat && profileCurrent) {
       models.add(modelId);
       modelIds[modelId] = runtimeId;
       continue;
@@ -462,6 +469,9 @@ async function syncProvisionModels(
         capabilities: retainedModel && Array.isArray(currentModel.capabilities) ? currentModel.capabilities : ["text_generation", "streaming", "tool_use"],
         ...(retainedModel && Array.isArray(currentModel.purpose) ? { purpose: currentModel.purpose } : {}),
         api_format: provision.apiFormat,
+        // `{}` clears a profile this provisioning declared earlier; nothing declared and nothing stored sends nothing.
+        ...(declaredProfile !== undefined ? { reasoning_profile: declaredProfile }
+          : userReasoningProfile(currentModel.reasoning_profile) ? { reasoning_profile: {} } : {}),
       });
       models.add(modelId);
       modelIds[modelId] = runtimeId;
@@ -477,6 +487,18 @@ async function syncProvisionModels(
     }
   }
   return { errors, models: [...models], modelIds };
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+/** True for a stored profile the operator declared (`source: "user"`); discovered ones are left to the Runtime. */
+function userReasoningProfile(stored: unknown): boolean {
+  return isRecord(stored) && stored.source === "user" && Object.keys(stored).length > 0;
+}
+function sameReasoningProfile(stored: unknown, declared: Record<string, unknown>): boolean {
+  if (!isRecord(stored) || stored.source !== "user") return false;
+  const { source: _source, ...rest } = stored;
+  return JSON.stringify(Object.entries(rest).sort(([a], [b]) => a.localeCompare(b)))
+    === JSON.stringify(Object.entries(declared).sort(([a], [b]) => a.localeCompare(b)));
 }
 
 function selfOwnedProvisionModels(

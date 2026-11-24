@@ -8,6 +8,19 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+### Thinking control per model
+
+- `GET /models` `reasoning` now also covers a thinking switch (`moonshot_thinking_toggle`): `levels: ["none", "medium"]` (`none` = off,
+  sent as `enable_thinking: false`; `medium` = on, `enable_thinking: true`). `offAllowed: false` is explicit whenever off is not possible
+  (the profile forbids it, the switch has no disabled mode, or `none` is not a level). Budget-style models (Anthropic, Bailian) still report
+  nothing: the Runtime cannot turn them off and this host sends no budget.
+- `add_model_provider` / `update_model_provider` take an optional `reasoning: { "<model>": { levels, default?, offAllowed? } }` (openai
+  apiFormat): stored in provisions, shared with the account Runtimes, and passed as the Runtime's user-declared `reasoning_profile`.
+  `update_model_provider` replaces the declarations (`{}` clears them).
+- `create_agent` / `update_agent` / `agent_self.update_config` refuse a `thinkingEffort` the effective model does not offer
+  (`invalid_arguments`, naming the offered levels; self: `self_thinking_unsupported`). `null` and `auto` always pass, and so does any model
+  whose profile cannot be read.
+
 ### Agent API: the models an Agent can be given (`capabilities.models`, SDK 1.4.5)
 
 - `GET /api/agent/v1/models` lists the caller's model catalog as `{modelId, label, default}` (management preset): what `create_agent` /

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { AdminService } from "../admin/admin-service.ts";
 import { AdminAgentDeleteError, AdminConfirmationRequiredError, AdminKnowledgeSourceError, AdminMcpServerError, AdminRevisionConflictError } from "../admin/admin-service.ts";
 import { classifyAgentChange, confirmationKeys, patchFromDefinition } from "../admin/agent-change.ts";
+import { ThinkingEffortUnsupportedError } from "../runtime/thinking-profile.ts";
 import { applyAgentModelDefault } from "../admin/agent-model-defaults.ts";
 import type { AccountStore } from "../accounts/store.ts";
 import type { AgentCreateInput } from "../domain.ts";
@@ -96,6 +97,10 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
       ...agentConfiguration(args, false),
     };
     const resolved = await applyAgentModelDefault(fields, { provisionsRoot: deps.provisionsRoot, loadCatalog: async () => await deps.admin.modelConfig() });
+    // An effort the model does not offer is refused before any idempotency claim exists (a later retry with a valid effort is a new request).
+    if (resolved.ok && typeof fields.thinkingEffort === "string" && typeof fields.modelId === "string") {
+      await deps.admin.assertThinkingEffortOffered(fields.modelId, fields.thinkingEffort, deps.provisionsRoot);
+    }
     return deps.accounts.mcpIdempotencyTransaction(() => {
       // Another caller may have committed while model resolution was awaiting. Check even on resolution failure.
       const current = replay();
@@ -164,6 +169,8 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
         ...(a2aPublished === undefined ? {} : { a2aPublished }),
         ...configuration,
       };
+      // The effort that will be saved must be one the model that will be saved offers (also when only the model changes).
+      await deps.admin.assertAgentPatchThinkingEffort(ref.agentId, { modelId: model, thinkingEffort: configuration.thinkingEffort as string | null | undefined }, deps.provisionsRoot);
       if (dryRun) return ok({ ...deps.admin.previewAgentPatch(ref.agentId, expectedRevision, patch), dryRun: true });
       // An owner-interactive run carries the owner's presence: confirm-tier items are pre-acknowledged.
       // D3 (instructions wait for an explicit owner decision) is enforced at the chat door's preview, before this call.
@@ -556,6 +563,7 @@ function tenantError(error: unknown): ToolOutcome {
       ? toolError("agent_enabled", "Disable the Agent (update_agent with enabled=false) before deleting it.")
       : toolError("agent_referenced", "The Agent is still referenced by an installation, team, group grant or schedule.");
   }
+  if (error instanceof ThinkingEffortUnsupportedError) return toolError("invalid_arguments", error.message);
   if (error instanceof AdminKnowledgeSourceError || error instanceof AdminMcpServerError) {
     return toolError("invalid_arguments", error.message);
   }

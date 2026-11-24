@@ -130,6 +130,22 @@ test("bridges model configuration to the runtime.config RPC face", async () => {
   }
 });
 
+test("upsertModel passes a declared reasoning profile to the Runtime and nothing otherwise", async () => {
+  const value = fixture({ runtimeResults: { "runtime.config.upsert_model": { ok: true } } });
+  try {
+    const model = { modelId: "demo:one", providerId: "demo", upstreamModel: "one", label: "One" };
+    await value.service.upsertModel(model);
+    await value.service.upsertModel({ ...model, reasoningProfile: { levels: ["none", "low", "high"], default: "low" } });
+    await value.service.upsertModel({ ...model, reasoningProfile: { levels: ["low"], offAllowed: false } });
+    expect(value.dispatches[0]!.params).not.toHaveProperty("reasoning_profile");
+    expect(value.dispatches[1]!.params?.reasoning_profile).toEqual({ param_format: "openai_reasoning_effort", levels: ["none", "low", "high"], default: "low" });
+    expect(value.dispatches[2]!.params?.reasoning_profile).toEqual({ param_format: "openai_reasoning_effort", levels: ["low"], off_allowed: false });
+  } finally {
+    value.workspaces.close();
+    value.registry.close();
+  }
+});
+
 test("persists the knowloom endpoint and queries through the bridge", async () => {
   const queries: Array<Record<string, unknown>> = [];
   const bridge: KnowLoomBridgePort = {
