@@ -789,8 +789,14 @@
       "conversation",
       "files",
       "idempotencyKey",
-      "input"
-    ]
+      "input",
+      "management"
+    ],
+    "management": {
+      "refusalCode": "scope_required",
+      "requiresPreset": "management",
+      "type": "boolean"
+    }
   },
   "runViewKeys": [
     "agent",

@@ -80,9 +80,12 @@ test("an Agent update, create and delete each produce agent.changed with the new
   const before = await revisionOf(f);
   const renamed = await f.api(f.token, "POST", "/changes", { tool: "update_agent", args: { ref: ref(f), expectedRevision: before, name: "改名助手" } });
   expect(renamed.status).toBe(201);
+  const startedAt = Date.now();
   const created = await f.call(f.token, "create_agent", { idempotencyKey: randomUUID(), name: "Second" });
   expect(created.isError).toBe(false);
   const frames = await stream.until(all => all.some(frame => frame.type === "agent.changed" && (frame as { agentId?: string }).agentId === created.payload.agentId));
+  // Announced by the write's own nudge (50 ms debounce), not by the 2 s safety-net pass.
+  expect(Date.now() - startedAt).toBeLessThan(ACCOUNT_EVENTS.watchTickMs - 500);
   const agentEvents = frames.filter(frame => frame.type === "agent.changed") as Array<{ seq: number; agentId: string; ownerAccountId: string; revision: number | null }>;
   expect(agentEvents.find(event => event.agentId === f.agent.agentId)).toMatchObject({ ownerAccountId: f.agent.ownerAccountId, revision: before + 1 });
   expect(agentEvents.find(event => event.agentId === created.payload.agentId)).toMatchObject({ revision: expect.any(Number) });
@@ -92,9 +95,12 @@ test("an Agent update, create and delete each produce agent.changed with the new
   // Content never travels: only ids and the revision.
   expect(Object.keys(agentEvents[0]!).sort()).toEqual(["agentId", "at", "ownerAccountId", "revision", "seq", "type"]);
   expect(JSON.stringify(frames)).not.toContain("改名助手");
-  const del = await f.call(f.token, "delete_agent", { ref: `${f.agent.ownerAccountId}/${created.payload.agentId}`, expectedRevision: created.payload.revision });
+  // An enabled Agent cannot be deleted: disable it, then delete at the new revision.
+  const disabled = await f.call(f.token, "update_agent", { ref: `${f.agent.ownerAccountId}/${created.payload.agentId}`, expectedRevision: created.payload.revision, enabled: false });
+  expect(disabled.isError).toBe(false);
+  const del = await f.call(f.token, "delete_agent", { ref: `${f.agent.ownerAccountId}/${created.payload.agentId}`, expectedRevision: disabled.payload.revision });
   const after = await stream.until(all => all.some(frame => frame.type === "agent.changed" && (frame as { revision?: unknown }).revision === null));
-  expect(del.isError).toBe(false);
+  expect(del.payload).toMatchObject({ deleted: true });
   expect(after.find(frame => frame.type === "agent.changed" && (frame as { revision?: unknown }).revision === null)).toMatchObject({ agentId: created.payload.agentId });
   await stream.close();
 });
