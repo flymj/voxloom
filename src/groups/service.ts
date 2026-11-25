@@ -369,7 +369,7 @@ export class GroupService {
         if (Object.keys(next).length > 0) body.settings = next;
       }
       if (Object.keys(body).length === 0) return [];
-      return [{ eventId: `set-${newGroupId(this.#now)}`, author: current.creator, at: this.#now, event: { type: "settings.changed", body } }];
+      return [{ eventId: `set-${newGroupId(this.#now)}`, author: this.#human(accountId), at: this.#now, event: { type: "settings.changed", body } }];
     });
     this.#emit(accountId, written);
     return this.get(accountId, groupId);
@@ -380,7 +380,7 @@ export class GroupService {
     const written = this.#store.append(groupId, () => {
       const current = this.#own(accountId, groupId);
       this.#requireHome(current);
-      return [{ eventId: `del-${newGroupId(this.#now)}`, author: current.creator, at: this.#now, event: { type: "group.deleted", body: { by: current.creator } } }];
+      return [{ eventId: `del-${newGroupId(this.#now)}`, author: this.#human(accountId), at: this.#now, event: { type: "group.deleted", body: { by: this.#human(accountId) } } }];
     });
     this.#emit(accountId, written);
   }
@@ -393,7 +393,7 @@ export class GroupService {
       const current = this.#own(accountId, groupId);
       const taken = new Set(handlesOf(this.#store.events(groupId)).values());
       const plans = planAddAgents(current, taken, infos.map(info => ({ ref: info.ref, name: info.name, ownerLabel: this.#options.directory.accountLabel(info.ref.ownerAccountId), kind: info.kind, ...(this.engineId === undefined ? {} : { engineId: this.engineId }) })));
-      const out: NewEvent[] = plans.map(plan => ({ eventId: `join-${newGroupId(this.#now)}`, author: current.creator as EventAuthor, at: this.#now, event: { type: "member.joined" as const,
+      const out: NewEvent[] = plans.map(plan => ({ eventId: `join-${newGroupId(this.#now)}`, author: this.#human(accountId) as EventAuthor, at: this.#now, event: { type: "member.joined" as const,
         body: { member: agentMember(plan.member, plan.engineId), role: "member" as const, handle: plan.handle, displayName: plan.displayName, ...(plan.agentKind === undefined ? {} : { agentKind: plan.agentKind }), ownerOf: plan.ownerOf, ...(plan.ownerHandle === undefined ? {} : { ownerHandle: plan.ownerHandle, ownerDisplayName: plan.ownerDisplayName! }) } } }));
       const after = [...agentRefs(current), ...plans.map(plan => plan.member)];
       const changed = routingAfterMembership(current.routing, after);
@@ -410,7 +410,7 @@ export class GroupService {
       this.#requireHome(current);
       if (!hasAgent(current, ref)) throw new GroupError("not_found", "member_not_found", "That Agent is not in the group.");
       const cascade = cascadeOfRemoving(current, ref);
-      const out: NewEvent[] = [{ eventId: `rm-${newGroupId(this.#now)}`, author: current.creator, at: this.#now, event: { type: "member.removed", body: { member: agentMember(ref, current.members.find(member => member.ref.kind === "agent" && sameAgent(member.ref, ref))?.ref.engineId), by: current.creator, cascade } } }];
+      const out: NewEvent[] = [{ eventId: `rm-${newGroupId(this.#now)}`, author: this.#human(accountId), at: this.#now, event: { type: "member.removed", body: { member: agentMember(ref, current.members.find(member => member.ref.kind === "agent" && sameAgent(member.ref, ref))?.ref.engineId), by: this.#human(accountId), cascade } } }];
       const changed = routingAfterMembership(current.routing, agentRefs(current).filter(agent => !sameAgent(agent, ref)));
       if (changed !== null) out.push({ eventId: `set-${newGroupId(this.#now)}`, author: { kind: "system" }, at: this.#now, event: { type: "settings.changed", body: { routing: changed.routing, reason: "facilitator_removed" } } });
       return out;
@@ -1191,7 +1191,7 @@ export class GroupService {
         ref: item.ref, name: item.name, ownerLabel: this.#options.directory.accountLabel(accountId), kind: item.kind, engineId: item.engineId, engine: { id: item.engineId, publicKey: item.publicKey },
         ...(humanHolder(current.members, item.ref.ownerAccountId) === undefined ? { ownerSameAs: adder.ref as HumanRef, personLink: item.link } : {}),
       })));
-      const out: NewEvent[] = plans.map(plan => ({ eventId: `join-${newGroupId(this.#now)}`, author: current.creator as EventAuthor, at: this.#now, event: { type: "member.joined" as const,
+      const out: NewEvent[] = plans.map(plan => ({ eventId: `join-${newGroupId(this.#now)}`, author: this.#human(accountId) as EventAuthor, at: this.#now, event: { type: "member.joined" as const,
         body: { member: agentMember(plan.member, plan.engineId), role: "member" as const, handle: plan.handle, displayName: plan.displayName, ...(plan.agentKind === undefined ? {} : { agentKind: plan.agentKind }), ownerOf: plan.ownerOf, ...(plan.engine === undefined ? {} : { engine: plan.engine }),
           ...(plan.sameAs === undefined ? {} : { sameAs: plan.sameAs, personLink: plan.personLink! }), ...(plan.ownerHandle === undefined ? {} : { ownerHandle: plan.ownerHandle, ownerDisplayName: plan.ownerDisplayName! }) } } }));
       const changed = routingAfterMembership(current.routing, [...agentRefs(current), ...plans.map(plan => plan.member)]);

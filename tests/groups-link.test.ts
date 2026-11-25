@@ -376,3 +376,21 @@ test("a forced takeover when the home is away: refused without force; with force
   await until(() => JSON.stringify(old.store.events(groupId)) === JSON.stringify(b.store.events(groupId)) && old.service.get(people.a, groupId).pending.length === 0 && b.store.byEventId(groupId, "evt-lost-000001") !== null);
   expect(b.store.byEventId(groupId, "evt-lost-000001")!.seq).toBeGreaterThan(forced.seq);
 });
+
+test("after the home moved, the new home removes the old home's Agent: the event is signed by the acting engine, and the old home's person, still a member, stays linked", async () => {
+  const { a, b, groupId } = await pair();
+  await until(() => b.store.head(groupId) === a.store.head(groupId));
+  await Bun.sleep(60);
+  a.service.handoff(people.a, groupId, b.identity.id);
+  await until(() => b.service.get(people.b, groupId).isHome);
+  const grant = b.service.mintLinkToken(people.b, groupId, a.identity.id);
+  a.service.putLink(people.a, groupId, { home: grant.home, token: grant.token });
+  await until(() => a.service.get(people.a, groupId).home.state === "linked");
+  const view = b.service.removeAgent(people.b, groupId, BUILDER);
+  expect(view.members.map(member => member.handle)).toEqual(["ann", "Scribe"]);
+  const removed = b.store.events(groupId).find(event => event.type === "member.removed")!;
+  expect(removed.author).toMatchObject({ kind: "human", accountId: people.b, engineId: b.identity.id });
+  await until(() => a.store.head(groupId) === b.store.head(groupId));
+  expect(a.service.get(people.a, groupId).home.state).toBe("linked");
+  expect(a.service.get(people.a, groupId).members.map(member => member.handle)).toEqual(["ann", "Scribe"]);
+});
