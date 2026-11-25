@@ -2242,7 +2242,7 @@ export async function startAdminConsole(options: {
       const groupAgents = { list: (id: string) => agentResolver!.list(id), get: (id: string, ref: AgentRef) => agentResolver!.get(id, ref) };
       const groups = new GroupService({
         store: GroupStore.open(join(options.paths.root, "groups", "groups.db")),
-        directory: createGroupDirectory({ agents: groupAgents, accountLabel: id => registry.accounts().getUser(id)?.username ?? null, accountEnabled: id => registry.accounts().getUser(id)?.enabled === true }),
+        directory: createGroupDirectory({ agents: groupAgents, qca: (id, ref) => service.qcaGroupTarget(id, ref), accountLabel: id => registry.accounts().getUser(id)?.username ?? null, accountEnabled: id => registry.accounts().getUser(id)?.enabled === true }),
         turns: createGroupTurnPort({ service, agents: groupAgents }),
         activity: (accountId, body) => agentEvents.publish(accountId, body),
       });

@@ -473,6 +473,10 @@
     "maxTotalBytes": 2097152
   },
   "groups": {
+    "agentKinds": [
+      "local",
+      "qca"
+    ],
     "backlogMax": 256,
     "controlFrameTypes": [
       "ready"
@@ -507,7 +511,8 @@
       "message.posted",
       "settings.changed",
       "turn.ended",
-      "turn.granted"
+      "turn.granted",
+      "turn.waiting"
     ],
     "grantReasons": [
       "mention",
@@ -544,6 +549,14 @@
       "agent",
       "human"
     ],
+    "memberOptionalKeys": [
+      "agentKind"
+    ],
+    "ownerTimeoutSeconds": {
+      "default": 1800,
+      "max": 86400,
+      "min": 60
+    },
     "patchFields": [
       "name",
       "routing",
@@ -576,6 +589,7 @@
       "invalid_name",
       "invalid_seq",
       "invalid_text",
+      "invalid_waiting",
       "member_limit",
       "member_not_found",
       "not_member",
@@ -608,7 +622,8 @@
     "settingsKeys": [
       "chain",
       "history",
-      "home"
+      "home",
+      "waiting"
     ],
     "subscribersMax": 16,
     "summaryKeys": [
@@ -623,6 +638,19 @@
       "readSeq",
       "routing",
       "unread"
+    ],
+    "turnDetailMaxChars": 300,
+    "turnEndedKeys": [
+      "agent",
+      "chainId",
+      "grantSeq",
+      "outcome",
+      "triggerSeq"
+    ],
+    "turnEndedOptionalKeys": [
+      "detail",
+      "messageSeq",
+      "reason"
     ],
     "turnOutcomes": [
       "cancelled",
@@ -639,7 +667,15 @@
       "conversation_busy",
       "executor_unavailable",
       "not_member",
+      "owner_timeout",
       "poll_failed",
+      "qca_egress_denied",
+      "qca_failed",
+      "qca_needs_input",
+      "qca_offline",
+      "qca_start_failed",
+      "qca_timeout",
+      "qca_unknown_outcome",
       "removed",
       "run_failed",
       "start_failed",
@@ -662,7 +698,22 @@
       "readSeq",
       "routing",
       "settings",
-      "unread"
+      "unread",
+      "waiting"
+    ],
+    "waitKinds": [
+      "approval",
+      "input"
+    ],
+    "waitingKeys": [
+      "agent",
+      "grantSeq",
+      "kind",
+      "runId",
+      "sinceSeq"
+    ],
+    "waitingSettingsKeys": [
+      "ownerTimeoutSeconds"
     ]
   },
   "librarySkills": {

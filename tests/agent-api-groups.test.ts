@@ -102,7 +102,8 @@ test("create a group of two Agents: members, owner follows Agent, handles, defau
   expect(group).toMatchObject({ name: "Release crew", routing: { policy: "mention_only" }, memberCount: 3, agentCount: 2, headSeq: 4, unread: 0 });
   expect(group.members.map(member => [member.ref.kind, member.handle, member.role])).toEqual([["human", "alice", "admin"], ["agent", "Builder", "member"], ["agent", "Reviewer", "member"]]);
   expect(group.members[0]).toMatchObject({ own: true, via: agents });
-  expect(group.settings).toEqual({ chain: { maxRuns: 12, maxRunsPerAgent: 3 }, home: null, history: "all" });
+  expect(group.settings).toEqual({ chain: { maxRuns: 12, maxRunsPerAgent: 3 }, waiting: { ownerTimeoutSeconds: 1800 }, home: null, history: "all" });
+  expect(group.waiting).toEqual([]);
   expect((await f.api(f.token, "GET", "/groups")).body.groups.map((item: { groupId: string }) => item.groupId)).toEqual([id]);
   expect((await f.api(f.token, "GET", `/groups/${id}`)).body.group).toMatchObject({ groupId: id, creator: { kind: "human", accountId: f.alice.user.userId } });
   const solo = await f.api(f.token, "POST", "/groups", { name: "Solo", agents: [agents[0]] });
