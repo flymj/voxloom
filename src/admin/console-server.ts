@@ -201,6 +201,7 @@ import { AgentApiHttp, isAgentBundleUpload } from "../agents/api/http.ts";
 import { AccountEventHub } from "../agents/api/account-events.ts";
 import { GroupService } from "../groups/service.ts";
 import { GroupStore } from "../groups/store.ts";
+import { loadEngineIdentity } from "../groups/identity.ts";
 import { createGroupDirectory, createGroupTurnPort } from "../groups/ports.ts";
 import { discoverProviderModels } from "./provider-discover.ts";
 import { ThinkingEffortUnsupportedError } from "../runtime/thinking-profile.ts";
@@ -2248,9 +2249,15 @@ export async function startAdminConsole(options: {
       });
       stopAgentEvents.push(() => { groups.close(); groups.store().close(); });
       groups.resume();
+      const engineIdentity = loadEngineIdentity(join(options.paths.root, "control", "instance-key"));
+      let engineLink: { origin: string; certPin?: string } | undefined;
+      if (options.sshA2aIngress !== undefined) {
+        try { engineLink = { origin: options.sshA2aIngress.origin, certPin: certSha256Hex(new X509Certificate(options.sshA2aIngress.tls.cert).raw) }; } catch { engineLink = { origin: options.sshA2aIngress.origin }; }
+      }
       accountContext.agentApi = new AgentApiHttp({
         events: agentEvents,
         groups,
+        engine: { info: { id: engineIdentity.id, publicKey: engineIdentity.publicKey, fingerprint: engineIdentity.fingerprint }, ...(engineLink === undefined ? {} : { link: engineLink }) },
         authenticate: request => mcpBearerPrincipal(request.headers.get("authorization")),
         service,
         context: principal => baseContextFor(principal),

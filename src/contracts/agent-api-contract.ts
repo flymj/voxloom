@@ -69,6 +69,10 @@ export function buildAgentApiContract() {
     meta: {
       keys: [...AGENT_API_META.keys],
       optionalKeys: [...AGENT_API_META.optionalKeys],
+      engineKeys: [...AGENT_API_META.engineKeys],
+      engineOptionalKeys: [...AGENT_API_META.engineOptionalKeys],
+      engineLinkKeys: [...AGENT_API_META.engineLinkKeys],
+      engineLinkOptionalKeys: [...AGENT_API_META.engineLinkOptionalKeys],
       hostEnvironmentKeys: [...AGENT_API_META.hostEnvironmentKeys],
       hostEnvironmentModes: [...AGENT_API_META.hostEnvironmentModes],
       detectedToolKeys: [...AGENT_API_META.detectedToolKeys],

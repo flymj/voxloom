@@ -291,7 +291,12 @@ export const AGENT_API_SSE = { runEvent: "run", errorEvent: "error", keepaliveMs
 
 export const AGENT_API_META = {
   keys: ["product", "version", "api", "capabilities"],
-  optionalKeys: ["hostEnvironment"],
+  optionalKeys: ["engine", "hostEnvironment"],
+  /** `engine` (capability `groupLinks`): this engine's identity. `link` is where other engines of the same person reach its group-link listener. */
+  engineKeys: ["fingerprint", "id", "publicKey"],
+  engineOptionalKeys: ["link"],
+  engineLinkKeys: ["origin"],
+  engineLinkOptionalKeys: ["certPin"],
   hostEnvironmentKeys: ["mode", "detectedTools"],
   hostEnvironmentModes: ["host", "isolated"],
   detectedToolKeys: ["id", "cli", "binary"],

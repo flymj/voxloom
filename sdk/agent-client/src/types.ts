@@ -337,6 +337,16 @@ export interface Meta {
   api: { agent?: { major: number; revision: number }; a2a?: { protocolVersion: string } };
   capabilities: Record<string, unknown>;
   hostEnvironment?: HostEnvironmentInfo;
+  /** This engine's identity (`capabilities.groupLinks`; see supportsGroupLinks). `link` is the listener other engines of the same person reach it on. */
+  engine?: EngineIdentityInfo;
+}
+
+/** An engine's stable identity: `id`, its Ed25519 `publicKey` (base64url, raw) and a short `fingerprint` to compare by eye. */
+export interface EngineIdentityInfo {
+  id: string;
+  publicKey: string;
+  fingerprint: string;
+  link?: { origin: string; certPin?: string };
 }
 
 /**

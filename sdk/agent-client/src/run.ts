@@ -121,6 +121,11 @@ export function supportsAccountEvents(meta: Meta): boolean {
   return meta?.capabilities?.accountEvents === true;
 }
 
+/** True when the server can link groups with the same person's other engines (`groupLinks`: engine identity, person links, replicas). */
+export function supportsGroupLinks(meta: Meta): boolean {
+  return meta?.capabilities?.groupLinks === true && typeof meta.engine?.id === "string";
+}
+
 /** True when the server offers group chat (the `groups` capability). */
 export function supportsGroups(meta: Meta): boolean {
   return meta?.capabilities?.groups === true;

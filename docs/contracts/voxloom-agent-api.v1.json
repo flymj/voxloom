@@ -739,6 +739,20 @@
       "cli",
       "binary"
     ],
+    "engineKeys": [
+      "fingerprint",
+      "id",
+      "publicKey"
+    ],
+    "engineLinkKeys": [
+      "origin"
+    ],
+    "engineLinkOptionalKeys": [
+      "certPin"
+    ],
+    "engineOptionalKeys": [
+      "link"
+    ],
     "hostEnvironmentKeys": [
       "mode",
       "detectedTools"
@@ -754,6 +768,7 @@
       "capabilities"
     ],
     "optionalKeys": [
+      "engine",
       "hostEnvironment"
     ]
   },
