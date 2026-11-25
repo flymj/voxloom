@@ -228,6 +228,7 @@
     "managedCloudParents": true,
     "management": true,
     "mcpOAuth": true,
+    "modelExecutorState": true,
     "models": true,
     "providers": true,
     "qcaOutbound": true,
@@ -707,8 +708,14 @@
   },
   "models": {
     "max": 128,
+    "optionalResponseKeys": [
+      "executorCurrent"
+    ],
     "optionalRowKeys": [
       "reasoning"
+    ],
+    "responseKeys": [
+      "models"
     ],
     "rowKeys": [
       "default",

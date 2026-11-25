@@ -274,6 +274,10 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
     undoChange: async (id) => await json<{ change: ChangeInfo; agentRevision: number | null }>(`/changes/${encodeURIComponent(id)}/undo`, { method: "POST" }),
     listLibrarySkills: async () => (await json<{ skills: LibrarySkill[] }>("/skills")).skills,
     listModels: async () => (await json<{ models: ModelChoice[] }>("/models")).models,
+    modelsState: async () => {
+      const body = await json<{ models: ModelChoice[]; executorCurrent?: boolean }>("/models");
+      return { models: body.models, executorCurrent: typeof body.executorCurrent === "boolean" ? body.executorCurrent : null };
+    },
     providers: async () => await json<ProviderListResult>("/providers"),
     discoverProvider: async (providerId) => await json<ProviderDiscoverResult>(`/providers/${encodeURIComponent(providerId)}/discover`, { method: "POST" }),
     schedules: async (opts) => {

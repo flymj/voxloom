@@ -78,6 +78,7 @@ import { readExecutorPool } from "../executor/executor-pool.ts";
 import { resolveLocalExecution } from "../config/local-execution.ts";
 import { computeRequireDedicated, decideChannelAdmission, taskPermissionSource, decideWorkbenchAdmission, resolveWorkbenchSender } from "../accounts/personal-tools/channel-admission.ts";
 import { buildExecutorModelConfig, startExecutorLinkServer, type ExecutorLinkServer } from "../executor/link-server.ts";
+import type { ExecutorModelSync } from "../executor/model-sync.ts";
 import { AccountHttp } from "../accounts/http.ts";
 import { PersonalAgentResolver, personalAgentView } from "../accounts/personal-tools/agents.ts";
 import { CAPABILITY_MISSING_TEXT, publicCapabilitySummary, type AgentPeerCard } from "../accounts/agent-capability.ts";
@@ -1368,6 +1369,7 @@ export async function startAdminConsole(options: {
           executor: {
           mode: options.executor?.mode ?? (process.env.VOXLOOM_EXECUTOR_MODE === "local" ? "local" : "isolated"),
           link: () => personalDispatchLink(executorLink),
+          ...(options.executor?.modelSync === undefined ? {} : { models: options.executor.modelSync }),
           boundaryVerified: options.executor?.boundaryVerified ?? createReportBoundaryVerifier({ adminRoot: options.paths.root }),
           dedicated: (userId) => {
             const verifier = dedicatedVerifiers.get(userId);
@@ -1505,7 +1507,11 @@ export async function startAdminConsole(options: {
       }
       const callbacks = personalService.executorCallbacks();
       if (callbacks !== null) {
-        executorLink = await startPersonalExecutorLink({ config: resolveExecutorConfig(options.executor, process.env), callbacks, platformRoot: options.paths.root });
+        const modelSync = options.executor?.modelSync;
+        modelSync?.readServed(() => executorLink?.modelConfigServed() ?? null);
+        executorLink = await startPersonalExecutorLink({ config: resolveExecutorConfig(options.executor, process.env), callbacks, platformRoot: options.paths.root,
+          // The executor just read the configuration: `GET /models` now answers `executorCurrent` and the account stream says `models.changed`.
+          onModelConfigServed: () => { modelSync?.served(); nudgeAgentEvents(); } });
         for (const entry of executorPool.executors) {
           const link = await startPersonalExecutorLink({
             config: { linkDir: entry.linkDir, secretFile: entry.secretFile, linkGroupGid: entry.linkGroupGid ?? groupGid(entry.linkGroup ?? "") ?? -1 },
@@ -2032,6 +2038,9 @@ export async function startAdminConsole(options: {
         const supervised = options.executor?.mode === "local";
         const work = currentExecutorWork();
         const busy = work.unknown || work.liveRuns > 0 || work.parkedTasks > 0;
+        // The write is done by the time its outcome is summarised: replace an idle executor now rather than at the next watcher tick, so a run
+        // started right after "model added" does not meet the old executor. (Deferred after the summary was computed from the same reading.)
+        if (supervised) setTimeout(() => options.executor?.modelSync?.nudge(), 0);
         return {
           restartRequired: !supervised,
           executorRefresh: !supervised ? "restart_required" as const : busy ? "deferred" as const : "immediate" as const,
@@ -2265,6 +2274,8 @@ export async function startAdminConsole(options: {
           const profiles = await admin.modelReasoningProfiles().catch(() => ({}));
           return withReasoningProfiles(rows, profiles);
         },
+        // Present only where `voxloom up` supervises the executor: whether it has read the model configuration that is current now.
+        executorCurrent: () => options.executor?.modelSync?.supervised === true ? options.executor.modelSync.current() : null,
         providers: {
           list: () => {
             const root = readProvisionsRoot(options.paths.root);
@@ -2560,6 +2571,11 @@ export interface ExecutorConsoleOptions {
   secretFile?: string;
   /** E6 seam: true only when the stored boundary verification for this installation passed. Default: never. */
   boundaryVerified?: PersonalBoundaryVerifier;
+  /**
+   * `voxloom up` only: whether the supervised executor has read the current model configuration. The host feeds it what the link served,
+   * gates run admission on it, reports it on `GET /models` and nudges the replace-when-idle check after a model write.
+   */
+  modelSync?: ExecutorModelSync;
 }
 export interface ResolvedExecutorConfig { linkDir: string; linkGroupGid: number; secretFile: string }
 /** Principal the executor's LLM proxy token is issued to. */
@@ -2639,6 +2655,8 @@ export async function startPersonalExecutorLink(input: {
   platformRoot: string;
   /** Token/grant principal; a dedicated executor has its own so sessions never revoke each other's tokens. */
   principal?: string;
+  /** Called when the executor has just been served its model configuration. */
+  onModelConfigServed?: () => void;
 }): Promise<ExecutorLinkServer | null> {
   const { config } = input;
   if (config === null) return null;
@@ -2651,6 +2669,7 @@ export async function startPersonalExecutorLink(input: {
       ...(input.callbacks.nativeCli !== undefined ? { nativeCli: input.callbacks.nativeCli } : {}),
       onRunDropped: input.callbacks.onRunDropped,
       modelConfig: () => buildExecutorModelConfig(input.platformRoot),
+      ...(input.onModelConfigServed === undefined ? {} : { onModelConfigServed: input.onModelConfigServed }),
       ...createExecutorTokenSource(proxyHandle, input.principal),
       grantPrivateModel: (g) => proxyHandle().grantPrivateModel(input.principal === undefined ? g : { ...g, principal: input.principal }),
       revokePrivateModel: (id) => proxyHandle().revokePrivateModel(id),
