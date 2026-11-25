@@ -36,6 +36,8 @@ export interface GroupInfo {
   lastActiveAt: number;
   /** Display handle of a member, for "X said ..." and the report. */
   labelOf?: (ref: MemberRef) => string;
+  /** G4: whether a message the note rests on carries an attachment its poster marked private (the confidentiality gate then holds the note). */
+  attachmentPrivate?: (provenance: GroupProvenance) => boolean;
 }
 /** One model call on the Agent's memory model; null when it failed. Bound to the Agent by the Dream that runs the stage. */
 export type GroupDreamAsk = (input: { system: string; user: string; key: string }) => Promise<string | null>;
@@ -198,7 +200,7 @@ export class GroupDreamStage {
       const known = store.byL1Entry(info.groupId, entry.candidateId);
       const provenance = meta.get(entry.candidateId)?.provenance ?? null;
       if (known !== null && (known.state !== "held" || (provenance?.at ?? 0) <= known.createdAt)) { if (known.state === "held") { held += 1; byReason[known.holdReason ?? "held"] = (byReason[known.holdReason ?? "held"] ?? 0) + 1; } continue; }
-      const code = codeGates({ text: entry.content, provenance, ownerAccountId: scope.accountId, groupPolicy: info.policy, promote: settings.promote });
+      const code = codeGates({ text: entry.content, provenance, ownerAccountId: scope.accountId, groupPolicy: info.policy, promote: settings.promote, ...(info.attachmentPrivate === undefined ? {} : { attachmentPrivate: info.attachmentPrivate }) });
       const failed = code.find(g => !g.passed);
       if (failed !== undefined) { holdRow(entry, provenance, code, failed.reason ?? failed.gate, null); continue; }
       const cost = Array.from(entry.content).length + 80;
@@ -225,7 +227,7 @@ export class GroupDreamStage {
       // `promote: auto`: only the low-risk kinds go straight into probation; the rest wait in the report for the owner.
       if (autoApproves(settings.promote, evaluation.kind, evaluation.partition)) {
         const stored = store.byL1Entry(info.groupId, item.entry.candidateId)!;
-        const result = promoteCandidate(l2, stored, { ...scope, mode: "probation", groupPolicy: info.policy, promote: settings.promote, now, authorLabels: labelsOf(item.provenance) });
+        const result = promoteCandidate(l2, stored, { ...scope, mode: "probation", groupPolicy: info.policy, promote: settings.promote, now, ...(info.attachmentPrivate === undefined ? {} : { attachmentPrivate: info.attachmentPrivate }), authorLabels: labelsOf(item.provenance) });
         if (result.ok) { store.upsert({ ...stored, state: "probation", auto: true, l2EntryId: result.entryId }); store.setState(stored.candidateId, "probation", now, result.entryId); }
       }
     }

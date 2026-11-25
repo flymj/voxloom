@@ -12,6 +12,7 @@ import type { GroupAgentInfo, GroupDirectory, GroupTurnPort, TurnPoll } from "./
 import { TurnRefused } from "./service.ts";
 import { groupMemoryOf, memberKey, TURN_DETAIL_MAX_CHARS } from "./model.ts";
 import type { GroupInfo } from "../dream/group-dream.ts";
+import { privateAttachmentSeqs } from "./attachments.ts";
 import type { GroupMemoryPort } from "../memory/group-notebook.ts";
 
 const reasonOf = (error: unknown): { outcome: "unavailable" | "failed"; reason: string } => {
@@ -171,6 +172,8 @@ export function createGroupMemoryDirectory(groups: { store(): import("./store.ts
     return {
       groupId, name: state.name, policy: groupMemoryOf(state.settings), gone: state.deleted || !member, lastActiveAt: last?.at ?? state.createdAt,
       labelOf: ref => state.members.find(m => memberKey(m.ref) === memberKey(ref))?.handle ?? (ref.kind === "human" ? ref.accountId : ref.agentId),
+      // G4: a note that rests on a message with an attachment its poster marked private is never promoted.
+      attachmentPrivate: provenance => { const seqs = privateAttachmentSeqs(store.events(groupId)); return provenance.seqs.some(seq => seqs.has(seq)); },
     };
   };
   return { info, gone: (groupId, agent) => { const found = info(groupId, agent); return found === null ? null : found.gone; } };

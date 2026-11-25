@@ -40,12 +40,14 @@ export function attributedText(candidate: Pick<GroupCandidate, "kind" | "text">,
  */
 export function promoteCandidate(l2: WorkspaceStore, candidate: GroupCandidate, input: {
   accountId: string; agentId: string; mode: "probation" | "confirmed"; groupPolicy: GroupMemoryPolicy | null; promote: "ask" | "auto" | "never"; now: number; authorLabels?: readonly string[];
+  /** G4: a message the entry rests on has an attachment its poster marked private. */
+  attachmentPrivate?: (provenance: GroupProvenance) => boolean;
 }): PromoteResult {
   if (input.groupPolicy === null) return { ok: false, reason: "group_unavailable" };
   const policy = policyGate({ groupPolicy: input.groupPolicy, promote: input.promote });
   if (!policy.passed) return { ok: false, reason: policy.reason ?? "policy" };
   const text = attributedText(candidate, input.authorLabels ?? []);
-  const secret = confidentialityGate({ text, provenance: candidate.provenance });
+  const secret = confidentialityGate({ text, provenance: candidate.provenance, ...(input.attachmentPrivate === undefined ? {} : { attachmentPrivate: input.attachmentPrivate }) });
   if (!secret.passed) return { ok: false, reason: secret.reason ?? "confidentiality" };
   const factType = FACT_TYPE_OF_KIND[candidate.kind];
   const memory = l2.memory();
