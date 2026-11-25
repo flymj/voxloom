@@ -1229,3 +1229,46 @@ test("a reasoning declaration reaches the shared view, the digest and the Runtim
     expect(runtime.catalog[modelId]).not.toHaveProperty("reasoning_profile");
   } finally { registry.close(); }
 });
+
+test("a declared budget profile round-trips through the Runtime's own normalisation without being re-sent on reconcile", async () => {
+  const { userReasoningProfile } = await import("../node_modules/@aerie/agent-core/src/rpc-server/model-config-write.ts");
+  const platform = fixture();
+  const tenant = fixture();
+  const anthropic = { ...provider, providerId: "shared-claude", apiFormat: "anthropic" as const, models: ["claude-x", "claude-always"], sharedModels: ["claude-x", "claude-always"] };
+  const declared = {
+    "claude-x": { paramFormat: "anthropic_thinking" as const, budget: { min: 1024, max: 64000 }, default: 8000, effortLevels: ["minimal", "low", "high", "none"], offAllowed: true },
+    "claude-always": { paramFormat: "anthropic_thinking_required" as const, budget: { min: 2048, max: 32000 } },
+  };
+  // Pairing is enforced where the provision is saved too: a budget format on the wrong face is refused.
+  expect(() => withProviderProvision(readProvisionsRoot(platform.root), { ...provider, reasoning: { "gpt-4o": { paramFormat: "anthropic_thinking", budget: { min: 1, max: 2 } } } })).toThrow(/works only on an anthropic provider/u);
+  const plan = withProviderProvision(readProvisionsRoot(platform.root), { ...anthropic, reasoning: declared });
+  writeProvisionsRoot(platform.root, plan);
+  distributeProvisions(platform.root, tenant.root);
+  const registry = Registry.open(tenant.registryDb);
+  try {
+    const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const providers: Record<string, Record<string, unknown>> = {};
+    const catalog: Record<string, Record<string, unknown>> = {};
+    const runtimeConfig: ProvisionRuntimeConfig = async (method, params = {}) => {
+      calls.push({ method, params });
+      if (method === "runtime.config.upsert_provider") providers[String(params.provider_id)] = { base_url: params.base_url };
+      if (method === "runtime.config.upsert_model") {
+        const stored = userReasoningProfile(params);
+        catalog[String(params.model_id)] = { provider: params.provider_id, model: params.upstream_model, capabilities: params.capabilities, api_format: params.api_format,
+          ...(stored !== null && Object.keys(stored).length > 0 ? { reasoning_profile: stored } : {}) };
+      }
+      return { config: { providers, catalog } };
+    };
+    const options = { root: tenant.root, registry, credentials: CredentialStore.open(tenant.credentialsFile), runtimeConfig, proxy };
+    const upserts = () => calls.filter(call => call.method === "runtime.config.upsert_model");
+    expect((await applyTenantProvisions(options)).errors).toEqual([]);
+    expect(upserts()).toHaveLength(2);
+    const sent = Object.fromEntries(upserts().map(call => [String(call.params.upstream_model), call.params.reasoning_profile]));
+    expect(sent["claude-x"]).toEqual({ param_format: "anthropic_thinking", levels: { min: 1024, max: 64000 }, default: 8000, effort_levels: ["minimal", "low", "high", "none"], off_allowed: true });
+    expect(sent["claude-always"]).toEqual({ param_format: "anthropic_thinking_required", levels: { min: 2048, max: 32000 } });
+    // What the Runtime stored equals what was sent (plus source), so the next reconcile finds nothing to do.
+    calls.length = 0;
+    expect((await applyTenantProvisions(options)).errors).toEqual([]);
+    expect(upserts()).toHaveLength(0);
+  } finally { registry.close(); }
+});

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { canonicalDigest } from "../coding/canonical-digest.ts";
 import type { VoxLoomProvisions } from "./provisions.ts";
-import { runtimeReasoningProfile } from "./reasoning-declaration.ts";
+import { runtimeReasoningProfile, type DeclaredReasoning } from "./reasoning-declaration.ts";
 
 export interface ModelReference {
   modelId: string;
@@ -101,12 +101,16 @@ function newModelId(provider: string, model: string): string {
 }
 /** An operator-declared reasoning profile (provisions `reasoning`), as the catalog row the Runtime reads: always `source: "user"`. */
 function declaredProfile(
-  entries: ReadonlyArray<{ providerId: string; reasoning?: Record<string, { levels: string[]; default?: string; offAllowed?: boolean }> | undefined }>,
+  entries: ReadonlyArray<{ providerId: string; reasoning?: DeclaredReasoning | undefined }>,
   providerId: string,
   upstreamModel: string,
-): { reasoning_profile?: Record<string, unknown> } {
+  carried?: Record<string, unknown>,
+): { reasoning_profile?: Record<string, unknown> | null } {
   const declared = entries.find((p) => p.providerId === providerId)?.reasoning?.[upstreamModel];
-  return declared === undefined ? {} : { reasoning_profile: { ...runtimeReasoningProfile(declared), source: "user" } };
+  if (declared !== undefined) return { reasoning_profile: { ...runtimeReasoningProfile(declared), source: "user" } };
+  // A declaration that was dropped must not live on in the carried-over row: the Runtime stamps declared profiles `source: "user"`,
+  // so a user-owned profile with no declaration behind it is cleared (null). Discovered profiles and rows without a source stay.
+  return record(carried?.reasoning_profile).source === "user" ? { reasoning_profile: null } : {};
 }
 export function planPlatformModels(input: {
   snapshot: Record<string, unknown>;
@@ -174,7 +178,7 @@ export function planPlatformModels(input: {
       entry: {
         ...safeMetadata(m),
         ...(!text(m.model) ? { model: upstreamModel } : {}),
-        ...declaredProfile(entries, providerId, upstreamModel),
+        ...declaredProfile(entries, providerId, upstreamModel, m),
       },
     });
   }

@@ -12,7 +12,7 @@ import {
 import { dirname, join } from "node:path";
 
 import { z } from "zod";
-import { declaredReasoningSchema, type DeclaredReasoning } from "./reasoning-declaration.ts";
+import { declaredFormatMismatch, declaredReasoningSchema, type DeclaredReasoning } from "./reasoning-declaration.ts";
 import { llmGateway } from "@aerie/agent-core";
 
 import type { VoxLoomPaths } from "./paths.ts";
@@ -50,6 +50,14 @@ const runtimeProviderSettingsSchema=z.object({
  chat_endpoint:z.string().min(1).optional(),responses_endpoint:z.string().min(1).optional(),messages_endpoint:z.string().min(1).optional(),
  timeout_seconds:z.number().positive().optional(),stream_timeout_seconds:z.number().positive().optional(),
 }).strict();
+/** A budget format declared on the wrong provider face is refused (the adapters would ignore it); the effort format keeps its old leniency. */
+function refineDeclaredFormats(provider: { apiFormat: string; reasoning?: DeclaredReasoning | undefined }, context: z.RefinementCtx): void {
+  for (const [model, profile] of Object.entries(provider.reasoning ?? {})) {
+    if (profile.paramFormat === undefined) continue;
+    const mismatch = declaredFormatMismatch(model, profile, provider.apiFormat);
+    if (mismatch !== null) context.addIssue({ code: "custom", path: ["reasoning", model, "paramFormat"], message: mismatch });
+  }
+}
 const providerProvisionSchema = z
   .object({
     providerId: providerIdSchema,
@@ -64,7 +72,8 @@ const providerProvisionSchema = z
     /** Operator-declared thinking control per upstream model name (see reasoning-declaration.ts); keys are registered models. */
     reasoning: declaredReasoningSchema.optional(),
   })
-  .strict();
+  .strict()
+  .superRefine(refineDeclaredFormats);
 
 // Tenant copies never carry upstream endpoints or keys: account workers reach
 // shared providers through the platform LLM proxy with a per-account token.
@@ -77,7 +86,8 @@ const sharedProviderProvisionSchema = z
     models: z.array(modelIdSchema).max(128).default([]),
     reasoning: declaredReasoningSchema.optional(),
   })
-  .strict();
+  .strict()
+  .superRefine(refineDeclaredFormats);
 
 const channelProvisionSchema = z
   .object({

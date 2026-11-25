@@ -106,7 +106,7 @@ test("the contract carries the route, the capability and the row shape", () => {
   expect(contract.models).toEqual(JSON.parse(JSON.stringify(AGENT_API_MODELS)));
 });
 
-test("GET /models reports a thinking switch as none plus one on level, and nothing for budget-style thinking the Runtime cannot turn off", async () => {
+test("GET /models reports a thinking switch as none plus one on level, and nothing for budget-style rows from an older Runtime (no effort_levels)", async () => {
   const f = await setup({ codingModels: [
     { model_id: "shared:gpt-x", reasoning_profile: { param_format: "moonshot_thinking_toggle", levels: ["enabled", "disabled"], default: "enabled", source: "heuristic" } },
     { model_id: "shared:claude-ish", reasoning_profile: { param_format: "anthropic_thinking", levels: { min: 1024, max: 8192 }, default: 4096 } },
@@ -160,4 +160,45 @@ test("a model that offers no effort control refuses any effort but null and auto
   // The Runtime lists no profile for the model at all: the run-start check stays the backstop, saving is as before.
   const g = await setup({ codingModels: [] });
   expect((await g.call(g.token, "create_agent", { idempotencyKey: randomUUID(), name: "Unknown profile", thinkingEffort: "low" })).isError).toBe(false);
+});
+
+const TABLE = ["minimal", "low", "medium", "high", "xhigh", "max"];
+const budgetProfile = (param_format: string, extra: Record<string, unknown> = {}) =>
+  ({ param_format, levels: { min: 1024, max: 128000 }, default: 16000, source: "heuristic", effort_levels: [...TABLE, "none"], off_allowed: true, ...extra });
+
+test("GET /models reports a budget model's levels including none, and a thinking-only model without none and offAllowed false", async () => {
+  for (const format of ["anthropic_thinking", "bailian_thinking"]) {
+    const f = await setup({ codingModels: [{ model_id: "shared:gpt-x", reasoning_profile: budgetProfile(format) }] });
+    const row = ((await f.api(f.token, "GET", "/models")).body.models as ModelChoice[]).find(item => item.modelId === "shared:gpt-x")!;
+    expect(row.reasoning).toEqual({ levels: [...TABLE, "none"] });
+  }
+  const qwq = await setup({ codingModels: [{ model_id: "shared:gpt-x", reasoning_profile: budgetProfile("bailian_thinking", { effort_levels: TABLE, off_allowed: false }) }] });
+  const qwqRow = ((await qwq.api(qwq.token, "GET", "/models")).body.models as ModelChoice[]).find(item => item.modelId === "shared:gpt-x")!;
+  expect(qwqRow.reasoning).toEqual({ levels: TABLE, offAllowed: false });
+  // anthropic_thinking_required cannot be controlled at all.
+  const required = await setup({ codingModels: [{ model_id: "shared:gpt-x", reasoning_profile: { param_format: "anthropic_thinking_required", levels: { min: 1024, max: 8192 }, effort_levels: [], off_allowed: false } }] });
+  expect(((await required.api(required.token, "GET", "/models")).body.models as ModelChoice[])[0]!.reasoning).toBeUndefined();
+  // An effort model that is off_allowed without a none level is offered none.
+  const deepseek = await setup({ codingModels: [{ model_id: "shared:gpt-x", reasoning_profile: { param_format: "openai_reasoning_effort", levels: ["high", "max"], off_allowed: true } }] });
+  expect(((await deepseek.api(deepseek.token, "GET", "/models")).body.models as ModelChoice[])[0]!.reasoning).toEqual({ levels: ["high", "max", "none"] });
+});
+
+test("saving an effort on a budget model accepts table levels and none, and refuses others naming the offered levels", async () => {
+  const f = await setup({ codingModels: [{ model_id: "shared:gpt-x", reasoning_profile: budgetProfile("anthropic_thinking", { effort_levels: ["low", "high", "none"] }) }] });
+  for (const effort of ["low", "high", "none", "auto", null]) {
+    const created = await f.call(f.token, "create_agent", { idempotencyKey: randomUUID(), name: `Budget ${String(effort)}`, thinkingEffort: effort });
+    expect(created.isError).toBe(false);
+    expect(created.payload.thinkingEffort).toBe(effort);
+  }
+  for (const effort of ["xhigh", "ultra"]) {
+    const refused = await f.call(f.token, "create_agent", { idempotencyKey: randomUUID(), name: "Too much", thinkingEffort: effort });
+    expect(refused.payload).toMatchObject({ code: "invalid_arguments" });
+    expect(String(refused.payload.message)).toContain("low, high, none");
+  }
+  // A model that cannot be switched off does not take none.
+  const qwq = await setup({ codingModels: [{ model_id: "shared:gpt-x", reasoning_profile: budgetProfile("bailian_thinking", { effort_levels: TABLE, off_allowed: false }) }] });
+  const none = await qwq.call(qwq.token, "create_agent", { idempotencyKey: randomUUID(), name: "No off", thinkingEffort: "none" });
+  expect(none.payload).toMatchObject({ code: "invalid_arguments" });
+  expect(String(none.payload.message)).toContain(TABLE.join(", "));
+  expect((await qwq.call(qwq.token, "create_agent", { idempotencyKey: randomUUID(), name: "High", thinkingEffort: "high" })).isError).toBe(false);
 });

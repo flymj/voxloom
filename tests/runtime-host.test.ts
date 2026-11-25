@@ -396,8 +396,8 @@ test("isolated chat submits the selected thinking effort and keeps the legacy de
     expect(replay.runtimeRunId).toBe(first.runtimeRunId);
     await host.run({ ...input, correlationId: "default", thinkingEffort: null });
     expect(completions.map((request) => request.options)).toEqual([
-      { enable_thinking: true, reasoning_effort: "high" },
-      { enable_thinking: true, reasoning_effort: "none" },
+      { reasoning_effort: "high" },
+      { reasoning_effort: "none" },
       { enable_thinking: false },
     ]);
     expect(profileChecks).toBe(2);
@@ -510,6 +510,97 @@ test("ordinary Runtime submission carries thinking effort in model_options only 
     expect(submissions[0]?.model_options).toEqual({ reasoning_effort: "max" });
     expect(submissions[1]).not.toHaveProperty("model_options");
     expect(profileChecks).toBe(2);
+  } finally {
+    await host.close();
+    registry.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("model options per thinking format on both run paths: none, a level, default and auto", async () => {
+  const root = mkdtempSync(join(tmpdir(), "voxloom-run-formats-"));
+  const paths = resolvePaths(root);
+  const registry = Registry.open(paths.registryDb);
+  const submissions: Record<string, unknown>[] = [];
+  const completions: Record<string, unknown>[] = [];
+  const receipts = new Map<string, string>();
+  const runFor = (runId: string) => ({ run_id: runId, session_id: "session-formats",
+    client_request_id: [...receipts].find(([, id]) => id === runId)?.[0],
+    mcp_scope: { schema_version: "flyclaw.runtime.mcp-scope.v1", server_ids: [] } });
+  let profile: Record<string, unknown> = {};
+  const handle = {
+    async dispatch(method: string, params: Record<string, unknown>) {
+      if (method === "runtime.coding.lookup_submission") {
+        const runId = receipts.get(String(params.client_request_id));
+        return runId === undefined ? { status: 404, payload: { ok: false, error: { code: "not_found" } } }
+          : { status: 200, payload: { ok: true, result: { receipt: { run_id: runId }, run: runFor(runId) } } };
+      }
+      if (method === "runtime.config.coding_models") return { status: 200, payload: { ok: true, result: { models: [{ model_id: "fixture:model", reasoning_profile: profile }] } } };
+      if (method === "runtime.model.complete_prompt") { completions.push(params); return { status: 200, payload: { ok: true, result: { content: "回答" } } }; }
+      const result = method === "runtime.coding.capabilities"
+        ? { runtime_protocol_capabilities: ["runtime.mcp-scope.v1"], mcp_scope_capability: {
+          schema_version: "flyclaw.runtime.mcp-scope.v1", max_servers: 64, max_server_id_length: 128,
+          empty_selection: "deny_all", unscoped_run_scoped_servers: "hidden", child_scope: "inherit_or_narrow",
+        } }
+        : method === "runtime.coding.mcp_status"
+          ? { inventory: { schema_version: "flyclaw.runtime.mcp-inventory.v1", complete: true, total: 0, servers: [] } }
+        : method === "runtime.coding.register_repository" ? { repository: { repository_id: "repo-formats" } }
+        : method === "runtime.coding.create_session" ? { session: { session_id: "session-formats", capability_defaults: ["read"] } }
+        : method === "runtime.coding.submit_run"
+          ? (() => { submissions.push(params); const runId = `run-formats-${submissions.length}`; receipts.set(String(params.client_request_id), runId); return { receipt: { run_id: runId }, run: runFor(runId) }; })()
+          : method === "runtime.coding.get_run" ? { run: runFor(String(params.run_id)), task: { status: "completed", message: "回答", error: "" } }
+          : (() => { throw new Error(`Unexpected Runtime dispatch: ${method}`); })();
+      return { status: 200, payload: { ok: true, result } };
+    },
+    async *followRunEvents() {},
+    async close() {},
+  };
+  const host = Reflect.construct(RuntimeHost, [handle, { paths, sessionStore: registry }, undefined, null]) as RuntimeHost;
+  const input = { sessionScopeId: "scope-formats", workspaceId: "workspace-formats", instructionRevision: 1, requestedCapabilities: ["read"] as const,
+    instructions: ["回答问题"], modelId: "fixture:model", message: "你好" };
+  const table = ["minimal", "low", "medium", "high", "xhigh", "max"];
+  const cases: Array<{ name: string; profile: Record<string, unknown>; none: unknown; level: [string, unknown] }> = [
+    { name: "anthropic budget", profile: { param_format: "anthropic_thinking", levels: { min: 1024, max: 64000 }, effort_levels: [...table, "none"], off_allowed: true }, none: { enable_thinking: false }, level: ["xhigh", { reasoning_effort: "xhigh" }] },
+    { name: "bailian budget", profile: { param_format: "bailian_thinking", levels: { min: 1024, max: 38912 }, effort_levels: [...table, "none"], off_allowed: true }, none: { enable_thinking: false }, level: ["low", { reasoning_effort: "low" }] },
+    { name: "toggle", profile: { param_format: "moonshot_thinking_toggle", levels: [], effort_levels: [], off_allowed: true }, none: { enable_thinking: false }, level: ["medium", { enable_thinking: true }] },
+    { name: "effort with none level", profile: { param_format: "openai_reasoning_effort", levels: ["none", "high"] }, none: { reasoning_effort: "none" }, level: ["high", { reasoning_effort: "high" }] },
+    { name: "effort off by flag", profile: { param_format: "openai_reasoning_effort", levels: ["high"], off_allowed: true }, none: { enable_thinking: false }, level: ["high", { reasoning_effort: "high" }] },
+  ];
+  try {
+    for (const item of cases) {
+      profile = item.profile;
+      const tag = item.name.replaceAll(" ", "-");
+      const submitted = async (effort: string | null, id: string) => {
+        const before = submissions.length;
+        await host.run({ ...input, correlationId: `${tag}-${id}`, thinkingEffort: effort as never });
+        return submissions.slice(before)[0]?.model_options;
+      };
+      expect([item.name, "submit none", await submitted("none", "none")]).toEqual([item.name, "submit none", item.none]);
+      expect([item.name, "submit level", await submitted(item.level[0], "level")]).toEqual([item.name, "submit level", item.level[1]]);
+      expect([item.name, "submit auto", await submitted("auto", "auto")]).toEqual([item.name, "submit auto", { thinking: "auto" }]);
+      expect(await submitted(null, "default")).toBeUndefined();
+      const complete = async (effort: string | null) => {
+        const before = completions.length;
+        await host.completePrompt({ requestId: `${tag}-${String(effort)}`, modelId: "fixture:model", systemPrompt: "s", message: "m", thinkingEffort: effort as never } as never);
+        return completions.slice(before)[0]?.options;
+      };
+      expect([item.name, "complete none", await complete("none")]).toEqual([item.name, "complete none", item.none]);
+      expect([item.name, "complete level", await complete(item.level[0])]).toEqual([item.name, "complete level", item.level[1]]);
+      expect(await complete("auto")).toEqual({ thinking: "auto" });
+      expect(await complete(null)).toEqual({ enable_thinking: false });
+    }
+    // A forced-thinking model, and a budget row from an older Runtime (no effort_levels), offer no level: the run is refused, not guessed at.
+    for (const refused of [
+      { param_format: "anthropic_thinking_required", levels: { min: 1024, max: 8192 }, effort_levels: [], off_allowed: false },
+      { param_format: "anthropic_thinking", levels: { min: 1024, max: 8192 } },
+    ]) {
+      profile = refused;
+      await expect(host.run({ ...input, correlationId: `refused-${refused.param_format}`, thinkingEffort: "low" })).rejects.toMatchObject({ code: "runtime_model_thinking_unsupported" });
+    }
+    // A thinking-only budget model (no none level) refuses an off request but takes a level.
+    profile = { param_format: "bailian_thinking", levels: { min: 1, max: 8192 }, effort_levels: table, off_allowed: false };
+    await expect(host.run({ ...input, correlationId: "qwq-none", thinkingEffort: "none" })).rejects.toMatchObject({ code: "runtime_model_thinking_unsupported" });
+    await host.run({ ...input, correlationId: "qwq-high", thinkingEffort: "high" });
   } finally {
     await host.close();
     registry.close();

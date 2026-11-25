@@ -7,7 +7,7 @@
 import { ok, toolError, type ToolOutcome } from "./catalog.ts";
 import type { ControlProposal } from "./execute.ts";
 import type { PlatformPort } from "./operator-tools.ts";
-import { checkReasoningDeclaration, type DeclaredReasoning } from "../config/reasoning-declaration.ts";
+import { checkReasoningDeclaration, declaredFormatMismatch, type DeclaredReasoning } from "../config/reasoning-declaration.ts";
 
 export const MODEL_PROVIDER_FORMATS = ["openai", "openai-responses", "anthropic"] as const;
 export interface ModelProviderArgs { providerId: string; label: string; baseUrl: string; apiFormat: (typeof MODEL_PROVIDER_FORMATS)[number]; models: string[]; reasoning?: DeclaredReasoning }
@@ -43,15 +43,24 @@ function parseModelIdList(value: unknown, field: string, minItems: number): { ok
   return { ok: true, value: ids };
 }
 
+/** The first declaration the provider's apiFormat cannot carry: effort levels need openai chat; anthropic_thinking needs anthropic; bailian_thinking needs openai chat. */
+function reasoningFormatMismatch(reasoning: DeclaredReasoning, apiFormat: string): string | null {
+  for (const [model, profile] of Object.entries(reasoning)) {
+    const mismatch = declaredFormatMismatch(model, profile, apiFormat);
+    if (mismatch !== null) return mismatch;
+  }
+  return null;
+}
+
 /**
  * `reasoning`: per upstream model name, how much thinking control the model has (levels the Runtime may send as `reasoning_effort`,
- * an optional default and offAllowed). Only for the `openai` (chat completions) format: it is the only adapter that sends it.
+ * an optional default and offAllowed). The default effort-level shape is for the `openai` (chat completions) format; `paramFormat` anthropic_thinking / bailian_thinking declare a token budget for anthropic / openai providers.
  */
 function parseReasoning(value: unknown, apiFormat: string | undefined, models: readonly string[] | undefined): { ok: true; value: DeclaredReasoning | undefined } | { ok: false; error: ToolOutcome } {
   if (value === undefined) return { ok: true, value: undefined };
   const checked = checkReasoningDeclaration(value);
   if (!checked.ok) return bad(checked.message);
-  if (Object.keys(checked.value).length > 0 && apiFormat !== undefined && apiFormat !== "openai") return bad("reasoning can only be declared for the openai (chat completions) apiFormat: that is the only format whose requests carry a thinking effort.");
+  if (apiFormat !== undefined) { const mismatch = reasoningFormatMismatch(checked.value, apiFormat); if (mismatch !== null) return bad(mismatch); }
   if (models !== undefined) {
     const unknown = Object.keys(checked.value).find(model => !models.includes(model));
     if (unknown !== undefined) return bad(`reasoning names ${clip(unknown, 60)}, which is not one of the provider's models.`);
@@ -103,8 +112,15 @@ export function checkModelProviderArgs(args: Record<string, unknown>): { ok: tru
   return { ok: true, value: { providerId, label: label.trim(), baseUrl: checkedUrl.value, apiFormat: format as ModelProviderArgs["apiFormat"], models: checkedModels.value, ...(checkedReasoning.value === undefined ? {} : { reasoning: checkedReasoning.value }) } };
 }
 
+function describeProfile(profile: DeclaredReasoning[string]): string {
+  const format = profile.paramFormat ?? "openai_reasoning_effort";
+  const dflt = profile.default === undefined ? "" : `（默认 ${profile.default}）`;
+  if (format === "openai_reasoning_effort") return `${(profile.levels ?? []).join("/")}${dflt}`;
+  const budget = profile.budget === undefined ? "" : ` ${profile.budget.min}-${profile.budget.max} tokens`;
+  return `${format}${budget}${profile.effortLevels === undefined ? "" : ` ${profile.effortLevels.join("/")}`}${dflt}${profile.offAllowed === false ? "（不可关闭）" : ""}`;
+}
 function describeReasoning(reasoning: DeclaredReasoning): string {
-  return Object.entries(reasoning).map(([model, profile]) => `${clip(model, 60)}: ${profile.levels.join("/")}${profile.default === undefined ? "" : `（默认 ${profile.default}）`}`).join("；");
+  return Object.entries(reasoning).map(([model, profile]) => `${clip(model, 60)}: ${describeProfile(profile)}`).join("；");
 }
 
 /** What the owner is asked to approve, rendered by the host from the checked arguments and the platform's current state (never the key). */
@@ -237,13 +253,14 @@ export function resolveEffectiveProviderPatch(
   const format = resolved.apiFormat;
   if (value.reasoning !== undefined) {
     const declaredFor = Object.keys(value.reasoning);
-    if (declaredFor.length > 0 && format !== "openai") return bad("reasoning can only be declared for the openai (chat completions) apiFormat: that is the only format whose requests carry a thinking effort.");
+    const mismatch = reasoningFormatMismatch(value.reasoning, format);
+    if (mismatch !== null) return bad(mismatch);
     const unknown = declaredFor.find(model => !resolved.models.includes(model));
     if (unknown !== undefined) return bad(`reasoning names ${clip(unknown, 60)}, which is not one of the provider's models.`);
     return { ...resolved, reasoning: value.reasoning };
   }
   // Stored declarations stop applying when the provider leaves the format that can carry them.
-  if (existing !== null && existing.apiFormat === "openai" && format !== "openai") return { ...resolved, reasoning: {} };
+  if (existing !== null && (existing.apiFormat === "openai" || existing.apiFormat === "anthropic") && format !== existing.apiFormat) return { ...resolved, reasoning: {} };
   return resolved;
 }
 

@@ -135,7 +135,7 @@ import type {
 } from "./coding-task-runtime.ts";
 export type { HostRunGrant } from "./coding-task-runtime.ts";
 import { repositorySettlementStatus } from "../coding/repository-evidence.ts";
-import { TOGGLE_FORMAT, thinkingControlOf, thinkingRequestOptions, type ThinkingControl } from "./thinking-profile.ts";
+import { thinkingControlOf, thinkingRequestOptions, type ThinkingControl } from "./thinking-profile.ts";
 
 const PACK_ROOTS_ENV = "FLYCLAW_AGENT_PACK_ROOTS";
 
@@ -2179,9 +2179,7 @@ export class RuntimeHost implements CodingRuntimePort {
         ? { enable_thinking: false }
         : input.thinkingEffort === "auto"
           ? { thinking: "auto" }
-          : thinkingControl?.paramFormat === TOGGLE_FORMAT
-            ? thinkingRequestOptions(thinkingControl, input.thinkingEffort)
-            : { enable_thinking: true, reasoning_effort: input.thinkingEffort },
+          : thinkingRequestOptions(thinkingControl, input.thinkingEffort),
     }, input.signal === undefined ? undefined : {completionSignal: input.signal});
     if (typeof result.content !== "string") {
       throw runtimeContractError("Runtime returned invalid model completion content");
