@@ -193,10 +193,10 @@ import { EVENT_TYPES, GROUP_LIMITS, LIVE_FRAME_TYPES, RESERVED_EVENT_TYPES, ROUT
 
 test("the contract's group lists equal the code: event types, live frames, policies, limits, and every reason the code can give", () => {
   const sorted = (values: readonly string[]) => [...values].sort();
-  expect([...AGENT_API_GROUPS.eventTypes]).toEqual(sorted(EVENT_TYPES));
-  expect([...AGENT_API_GROUPS.reservedEventTypes]).toEqual(sorted(RESERVED_EVENT_TYPES));
-  expect([...AGENT_API_GROUPS.liveFrameTypes]).toEqual(sorted(LIVE_FRAME_TYPES));
-  expect([...AGENT_API_GROUPS.routingPolicies]).toEqual(sorted(ROUTING_POLICIES));
+  expect([...AGENT_API_GROUPS.eventTypes] as string[]).toEqual(sorted(EVENT_TYPES));
+  expect([...AGENT_API_GROUPS.reservedEventTypes] as string[]).toEqual(sorted(RESERVED_EVENT_TYPES));
+  expect([...AGENT_API_GROUPS.liveFrameTypes] as string[]).toEqual(sorted(LIVE_FRAME_TYPES));
+  expect([...AGENT_API_GROUPS.routingPolicies] as string[]).toEqual(sorted(ROUTING_POLICIES));
   expect(AGENT_API_GROUPS.limits).toMatchObject({ nameMaxChars: GROUP_LIMITS.nameMaxChars, messageMaxChars: GROUP_LIMITS.messageMaxChars, membersMax: GROUP_LIMITS.membersMax, agentsPerRequestMax: GROUP_LIMITS.agentsPerRequestMax, mentionsMax: GROUP_LIMITS.mentionsMax, groupsPerAccountMax: GROUP_LIMITS.groupsPerAccountMax, eventIdPattern: GROUP_LIMITS.eventIdPattern });
   const source = readdirSync(join(import.meta.dir, "../src/groups")).map(name => readFileSync(join(import.meta.dir, "../src/groups", name), "utf8")).join("\n") + readFileSync(join(import.meta.dir, "../src/agents/api/groups-http.ts"), "utf8");
   const reasons = new Set([...source.matchAll(/new GroupError\("[a-z_]+", "([a-z_]+)"/gu)].map(match => match[1]!));
