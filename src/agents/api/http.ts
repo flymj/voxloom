@@ -119,8 +119,15 @@ export interface AgentApiOptions {
 export const isAgentBundleUpload = (request: Request, pathname: string): boolean =>
   request.method === "POST" && (pathname === `${AGENT_API_PATH}/bundles/preview` || pathname === `${AGENT_API_PATH}/bundles/import`);
 
-/** `POST /runs` may carry images (`runImages`): 8 of 8 MiB, 20 MiB in all, as base64 in JSON. */
+/**
+ * `POST /runs` may carry images (`runImages`): 8 of 8 MiB, 20 MiB in all, as base64 in JSON. That larger cap is for a
+ * request that actually carries `images`; every other `POST /runs` body keeps the cap it always had
+ * (`MCP_MAX_REQUEST_BYTES`, 4 MiB), and so does every other route.
+ */
 export const RUN_REQUEST_MAX_BYTES = 32 * 1024 * 1024;
+/** Whether a request may be read up to {@link RUN_REQUEST_MAX_BYTES}: `POST /runs`, from a caller that sent credentials (the bytes are buffered before the route authenticates). */
+export const isRunImagesCandidate = (request: Request, pathname: string): boolean =>
+  request.method === "POST" && pathname === `${AGENT_API_PATH}/runs` && /^Bearer\s+\S/iu.test(request.headers.get("authorization") ?? "");
 
 /** G4: a range of a group blob is up to 8 MiB of raw bytes; it streams to the blob store and must not pass the console's small JSON cap. */
 export const isGroupBlobUpload = (request: Request, pathname: string): boolean =>
@@ -562,22 +569,29 @@ export class AgentApiHttp {
     return json({ items: activityItems(page.steps), nextAfter: page.nextAfter, hasMore: page.hasMore, agentCalls });
   }
 
-  private async body(request: Request, allowed: readonly string[], maxBytes: number = MCP_MAX_REQUEST_BYTES): Promise<Record<string, unknown>> {
+  /** `bulk`: a larger cap that holds only when the parsed body has a non-empty array under `bulk.key`; otherwise `maxBytes` applies. */
+  private async body(request: Request, allowed: readonly string[], maxBytes: number = MCP_MAX_REQUEST_BYTES, bulk?: { key: string; maxBytes: number }): Promise<Record<string, unknown>> {
     if (request.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json") {
       throw new AgentApiError("unsupported_media_type", "application/json is required.");
     }
+    const hardMax = bulk === undefined ? maxBytes : Math.max(maxBytes, bulk.maxBytes);
+    const tooLarge = () => new AgentApiError("payload_too_large", "Request body is too large.");
     const declared = Number(request.headers.get("content-length") ?? "0");
-    if (Number.isFinite(declared) && declared > maxBytes) throw new AgentApiError("payload_too_large", "Request body is too large.");
+    if (Number.isFinite(declared) && declared > hardMax) throw tooLarge();
     let parsed: unknown;
+    let size = 0;
     try {
-      const bytes = await readBoundedBody(request, maxBytes);
-      if (bytes === null) throw new AgentApiError("payload_too_large", "Request body is too large.");
+      const bytes = await readBoundedBody(request, hardMax);
+      if (bytes === null) throw tooLarge();
+      size = bytes.byteLength;
       parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
     } catch (error) {
       if (error instanceof AgentApiError) throw error;
       throw new AgentApiError("invalid_request", "The request body must be valid JSON.");
     }
     if (!isRecord(parsed)) throw new AgentApiError("invalid_request", "The request body must be a JSON object.");
+    // Over the ordinary cap is allowed only for a request that really carries the bulk field.
+    if (size > maxBytes && !(bulk !== undefined && Array.isArray(parsed[bulk.key]) && (parsed[bulk.key] as unknown[]).length > 0)) throw tooLarge();
     rejectUnknown(parsed, allowed);
     return parsed;
   }
@@ -687,7 +701,7 @@ export class AgentApiHttp {
   }
 
   private async create(request: Request, principal: McpPrincipal): Promise<Response> {
-    const body = await this.body(request, ["agent", "input", "idempotencyKey", "context", "files", "images", "conversation"], RUN_REQUEST_MAX_BYTES);
+    const body = await this.body(request, ["agent", "input", "idempotencyKey", "context", "files", "images", "conversation"], MCP_MAX_REQUEST_BYTES, { key: "images", maxBytes: RUN_REQUEST_MAX_BYTES });
     if (!isRecord(body.agent)) throw new AgentApiError("invalid_request", "agent must be {ownerAccountId, agentId}.");
     rejectUnknown(body.agent, ["ownerAccountId", "agentId"]);
     const ref = parseAgentRef(body.agent);
