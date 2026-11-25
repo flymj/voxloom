@@ -7,6 +7,7 @@
  *   POST /groups/:id/proposals   {proposals: [...]}         events the member's people and Agents authored, signed by that engine
  *   POST /groups/:id/heartbeat   {headSeq}                  presence; the home calls an engine offline 60 s after its last one
  *   POST /groups/:id/live        {frames: [...]}            typing and deltas of the engine's running Agents, relayed, never logged
+ *   POST /groups/:id/invitation/{preview|join|decline}  {invitationId, secret, ...}  G5, no bearer: an invitee proves it holds an invitation's one-time secret
  *   HEAD|GET|PUT /groups/:id/blobs/:sha256                  G4: files of the group, ranged and hash-verified both ways (a member engine uploads what its people
  *                                                          attach before the home logs the message; a replica downloads on first read). See blob-http.ts.
  *
@@ -48,9 +49,18 @@ export function createGroupLinkHandler(service: GroupService): (request: Request
     if (!url.pathname.startsWith(`${GROUP_LINK_PATH}/`)) return null;
     try {
       const parts = url.pathname.slice(GROUP_LINK_PATH.length).split("/").slice(1).map(part => { try { return decodeURIComponent(part); } catch { return "\u0000"; } });
-      if (parts[0] !== "groups" || !/^[A-Za-z0-9_-]{26}$/u.test(parts[1] ?? "") || !(parts.length === 3 || (parts.length === 4 && parts[2] === "blobs"))) return failure(404, "not_found", "Not found.");
+      if (parts[0] !== "groups" || !/^[A-Za-z0-9_-]{26}$/u.test(parts[1] ?? "") || !(parts.length === 3 || (parts.length === 4 && (parts[2] === "blobs" || parts[2] === "invitation")))) return failure(404, "not_found", "Not found.");
       const groupId = parts[1]!;
       const action = parts[2]!;
+      // G5: an invitee that is no member yet proves it holds an invitation's one-time secret; no bearer token exists for it.
+      if (action === "invitation") {
+        if (request.method !== "POST") throw new GroupError("invalid_request", "method_not_allowed", "POST is required.");
+        const body = await readJson(request);
+        if (parts[3] === "preview") return json(service.invitationPreview(groupId, body));
+        if (parts[3] === "join") return json(service.invitationJoin(groupId, body));
+        if (parts[3] === "decline") return json(service.invitationDecline(groupId, body));
+        return failure(404, "not_found", "Not found.");
+      }
       const raw = /^Bearer ([^\s]+)$/u.exec(request.headers.get("authorization") ?? "")?.[1];
       const engineId = raw === undefined ? null : service.linkAuth(raw, groupId);
       if (engineId === null) return failure(401, "unauthorized", "A live group link token for this group is required.", "token_refused");
@@ -76,7 +86,7 @@ export function createGroupLinkHandler(service: GroupService): (request: Request
       if (action === "heartbeat") {
         only("POST");
         const body = await readJson(request);
-        return json(service.linkHeartbeat(groupId, engineId, typeof body.headSeq === "number" ? body.headSeq : 0));
+        return json(service.linkHeartbeat(groupId, engineId, body));
       }
       if (action === "live") {
         only("POST");
@@ -100,7 +110,7 @@ export function createGroupLinkHandler(service: GroupService): (request: Request
 function openStream(service: GroupService, groupId: string, engineId: string, after: number, signal: AbortSignal): Response {
   const encoder = new TextEncoder();
   // Refused before any byte when the cursor is ahead of the log (a hole is never guessed over).
-  const replay = service.linkEvents(groupId, after);
+  const replay = service.linkEvents(groupId, after, engineId);
   const body = new ReadableStream<Uint8Array>({
     start(controller) {
       let closed = false;
@@ -134,7 +144,7 @@ function openStream(service: GroupService, groupId: string, engineId: string, af
       write(sseFrame({ type: "ready", groupId, seq: after }), false);
       write(sseFrame({ type: "presence.changed", groupId, presence: subscription.presence }), false);
       for (const event of replay) deliver(event, false);
-      for (const event of service.linkEvents(groupId, sent)) deliver(event, false);
+      for (const event of service.linkEvents(groupId, sent, engineId)) deliver(event, false);
       if (closed) return;
       timer = setInterval(() => write(": keepalive\n\n", true), KEEPALIVE_MS);
       (timer as { unref?: () => void }).unref?.();

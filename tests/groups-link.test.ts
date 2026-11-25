@@ -272,7 +272,7 @@ test("a turn is taken on once per (chain, Agent, upToSeq): a restart and a recon
 test("presence: connected while linked, offline at once when the engine goes, a mention of it ends unavailable / engine_offline immediately, written by the group", async () => {
   const { a, b, groupId } = await pair();
   await until(() => b.store.head(groupId) === a.store.head(groupId));
-  expect(a.service.get(people.a, groupId).presence).toMatchObject({ source: "home", owners: [], engines: [{ engineId: b.identity.id, state: "connected" }] });
+  expect(a.service.get(people.a, groupId).presence).toMatchObject({ source: "home", owners: [{ unit: "owner", accountId: people.a, state: "unknown" }], engines: [{ engineId: b.identity.id, state: "connected" }] });
   expect(b.service.get(people.b, groupId).presence).toMatchObject({ source: "replica", engines: [{ engineId: a.identity.id, state: "connected" }] });
   const frames: string[] = [];
   const stop = a.service.subscribe(people.a, groupId, item => { if (!("eventId" in item) && item.type === "presence.changed") frames.push(item.presence.engines[0]!.state); });
@@ -309,7 +309,7 @@ test("removing the last member of an engine revokes its token: its link is refus
   a.service.removeAgent(people.a, groupId, SCRIBE);
   await until(() => b.service.get(people.b, groupId).home.state === "refused" || b.store.head(groupId) === a.store.head(groupId));
   await until(() => b.service.get(people.b, groupId).home.state === "refused");
-  expect(b.service.get(people.b, groupId).home).toMatchObject({ reachable: false, reason: "token_refused" });
+  expect(b.service.get(people.b, groupId).home).toMatchObject({ reachable: false, reason: "removed" });
   const kept = b.store.head(groupId);
   a.service.post(people.a, groupId, { eventId: "evt-after-rm-0001", text: "gone" });
   await Bun.sleep(100);
