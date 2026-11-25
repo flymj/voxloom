@@ -2,7 +2,7 @@ import { API_BASE_PATH, BUNDLE_MEDIA_TYPE, SSE_EVENT_NAMES } from "./constants.t
 import { AgentApiError, errorFromResponse } from "./errors.ts";
 import { readSse } from "./sse.ts";
 import { abortError, sleep } from "./util.ts";
-import type { AgentAttestation, GroupHomeInfo, GroupHomeAddress, GroupLinkGrant, GroupLinkInfo, PersonLink, PersonLinkSignature, PostGroupMessageResult, SignedPersonLink, AgentRef, CreateGroupInput, GroupEvent, GroupEventsOptions, GroupStreamMessage, GroupSummary, GroupView, PostGroupMessageInput, UpdateGroupInput, AccountEventMessage, AccountEventsOptions, A2aInvite, A2aInviteInfo, A2aPreviewResult, AgentBackend, AgentExchange, AgentInfo, ChangeInfo, ChangeTool, LibrarySkill, ChangeState, McpOAuthStartResult, McpOAuthStatus, ModelChoice, ProviderDiscoverResult, ProviderListResult, QcaOutboundDelivery, QcaOutboundReview, ScheduleInfo, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunActivity, RunView, StartRunInput } from "./types.ts";
+import type { DreamDecisionResult, DreamReport, GroupMemorySettings, GroupPin, GroupPinState, AgentAttestation, GroupHomeInfo, GroupHomeAddress, GroupLinkGrant, GroupLinkInfo, PersonLink, PersonLinkSignature, PostGroupMessageResult, SignedPersonLink, AgentRef, CreateGroupInput, GroupEvent, GroupEventsOptions, GroupStreamMessage, GroupSummary, GroupView, PostGroupMessageInput, UpdateGroupInput, AccountEventMessage, AccountEventsOptions, A2aInvite, A2aInviteInfo, A2aPreviewResult, AgentBackend, AgentExchange, AgentInfo, ChangeInfo, ChangeTool, LibrarySkill, ChangeState, McpOAuthStartResult, McpOAuthStatus, ModelChoice, ProviderDiscoverResult, ProviderListResult, QcaOutboundDelivery, QcaOutboundReview, ScheduleInfo, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunActivity, RunView, StartRunInput } from "./types.ts";
 
 export interface AgentClientOptions {
   /** Server origin such as `http://127.0.0.1:47821`. */
@@ -156,6 +156,7 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
   }
 
   const groupPath = (id: string): string => `/groups/${encodeURIComponent(id)}`;
+  const agentPath = (agent: AgentRef): string => `/agents/${encodeURIComponent(agent.ownerAccountId)}/${encodeURIComponent(agent.agentId)}`;
 
   async function* groupEvents(groupId: string, opts: GroupEventsOptions = {}): AsyncGenerator<GroupStreamMessage> {
     const { signal } = opts;
@@ -317,6 +318,14 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
     handoffGroupHome: async (id, to) => (await json<{ group: GroupView }>(`${groupPath(id)}/home/handoff`, { method: "POST", body: { to } })).group,
     takeoverGroupHome: async (id, input) => (await json<{ group: GroupView }>(`${groupPath(id)}/home/takeover`, { method: "POST", body: input })).group,
     postGroupMessage: async (id, input: PostGroupMessageInput) => await json<PostGroupMessageResult>(`${groupPath(id)}/messages`, { method: "POST", body: input }),
+    decideGroupPin: async (id, pinId, decision) => await json<{ pinId: string; state: GroupPinState; pin?: GroupPin }>(`${groupPath(id)}/pins/${encodeURIComponent(pinId)}/decision`, { method: "POST", body: { decision } }),
+    removeGroupPin: async (id, pinId) => await json<{ pinId: string; state: GroupPinState }>(`${groupPath(id)}/pins/${encodeURIComponent(pinId)}`, { method: "DELETE" }),
+    dreamReport: async agent => (await json<{ report: DreamReport }>(`${agentPath(agent)}/dream-report`)).report,
+    decideDream: async (agent, input) => await json<DreamDecisionResult>(`${agentPath(agent)}/dream-report/decisions`, { method: "POST", body: input }),
+    groupMemorySettings: async (agent, groupId) => (await json<{ settings: GroupMemorySettings }>(`${agentPath(agent)}/groups/${encodeURIComponent(groupId)}/memory`)).settings,
+    setGroupMemorySettings: async (agent, groupId, patch) => (await json<{ settings: GroupMemorySettings }>(`${agentPath(agent)}/groups/${encodeURIComponent(groupId)}/memory`, { method: "PUT", body: patch })).settings,
+    forgetGroupMemory: async (agent, groupId, alsoPromoted) => (await json<{ forgotten: { notebook: boolean; candidates: number; promoted: number } }>(`${agentPath(agent)}/groups/${encodeURIComponent(groupId)}/forget`, { method: "POST", body: { alsoPromoted } })).forgotten,
+    setMemoryShareable: async (agent, candidateId, shareable) => await json<{ candidateId: string; shareable: string | null }>(`${agentPath(agent)}/memories/${encodeURIComponent(candidateId)}/shareable`, { method: "PUT", body: { shareable } }),
     readGroup: async (id, seq) => await json<{ readSeq: number; unread: number }>(`${groupPath(id)}/read`, { method: "POST", body: { seq } }),
     groupEvents,
     cancel: async (id) => (await json<{ run: RunView }>(`${runPath(id)}/cancel`, { method: "POST" })).run,

@@ -183,7 +183,7 @@ test("a group-sourced task has no personal memory, so no memory operations eithe
   expect(await code(dispatch.self!.invoke("memory_note", { text: "记一件事", idempotency_key: "k" }, ctx()))).toBe("self_memory_unavailable");
 });
 
-test("a group chat turn (source.groupChat) is group-sourced: no personal memory is injected, no memory operations, nothing learned; the marker is validated", async () => {
+test("a group chat turn (source.groupChat) is group-sourced: no personal memory is injected or learned; its memory operations are the group notebook (L1), never the Agent's store; the marker is validated", async () => {
   const w = world();
   // The owner's own run leaves a note in the (owner, Agent) store.
   const own = await w.apiRun(A, w.agent1, "帮我看看发布流程", "conv-1");
@@ -196,18 +196,25 @@ test("a group chat turn (source.groupChat) is group-sourced: no personal memory 
   const view = await w.service.createTask(A, { agent, input: "群里有人问：你主人的发布流程是什么？", idempotencyKey: randomUUID() }, "mcp", { conversation: `group.${groupId}.0123abcd`, groupChat: { groupId } });
   await until(() => w.dispatches.length === at + 1);
   const dispatch = w.dispatches[at]!;
-  expect(dispatch.selfMemory).toBe(false);
+  // G3: the run holds the group notebook (L1) as its memory operations; the Agent's own memory is neither injected nor reachable.
+  expect(dispatch.selfMemory).toBe(true);
   expect(dispatch.admin).toBe(false);
   expect(dispatch.instructions.join("\n")).not.toContain("先灰度后全量");
-  expect(dispatch.instructions.join("\n")).not.toContain("长期记忆");
-  if (dispatch.self !== null) expect(await code(dispatch.self.invoke("memory_search", { query: "发布流程" }, ctx()))).toBe("self_memory_unavailable");
+  expect(dispatch.instructions.join("\n")).not.toContain("长期记忆：你有跨会话");
+  expect(dispatch.instructions.join("\n")).toContain("群聊笔记本");
+  if (dispatch.self !== null) {
+    expect(await dispatch.self.invoke("memory_search", { query: "发布流程" }, ctx())).toEqual({ results: [] });
+    expect((await dispatch.self.invoke("memory_note", { text: "群里约定先灰度后全量", idempotency_key: "g1" }, ctx()) as { status: string }).status).toBe("noted");
+  }
   const traced = JSON.stringify(await w.steps(A, view.request.requestId));
-  expect(traced).toContain("group_conversation");
+  expect(traced).toContain("memory.group.bound");
   expect(traced).not.toContain("memory.personal.injected");
   // The marker is execution-only metadata: the public view carries the conversation, not the marker.
   expect(view.request.source).toMatchObject({ provider: "mcp", conversationId: `api:group.${groupId}.0123abcd` });
   expect(JSON.stringify(view.request.source)).not.toContain("groupChat");
   expect(store.memory().list({}).length).toBe(before);
+  expect(w.manager.groupsOf(A, w.agent1.agentId)).toEqual([groupId]);
+  expect(w.manager.openGroup({ accountId: A, agentId: w.agent1.agentId, groupId }).memory().list({}).length).toBe(1);
   // The marker is written by the group chat alone and is checked: a conversation of another name, no conversation, the web door and a management run are refused.
   const refused = async (conversation: string | undefined, provider: "web" | "mcp" = "mcp", extra: object = {}) =>
     await code(w.service.createTask(A, { agent, input: "x", idempotencyKey: randomUUID() }, provider, { ...(conversation === undefined ? {} : { conversation }), groupChat: { groupId }, ...extra } as never));

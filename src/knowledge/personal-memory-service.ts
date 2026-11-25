@@ -49,6 +49,23 @@ export function createPersonalMemoryService(options: PersonalMemoryServiceOption
       if (scope.layer === "person") throw new PersonalMemoryError("invalid_arguments", "整理只针对某个 Agent 的记忆。");
       return memory.dreamNow(scope);
     },
+    /** Group chat G3: the owner's decisions about group learning (see MemoryService). The cross-Agent layer has none. */
+    dreamDecide: (scope: PersonalMemoryScope, input: Parameters<MemoryService["dreamDecide"]>[1]) => {
+      if (scope.layer === "person") throw new PersonalMemoryError("invalid_arguments", "群聊记忆只针对某个 Agent。");
+      return memory.dreamDecide(scope, input);
+    },
+    setShareable: (scope: PersonalMemoryScope, candidateId: string, shareable: Parameters<MemoryService["setShareable"]>[2]) => {
+      if (scope.layer === "person") throw new PersonalMemoryError("invalid_arguments", "群聊记忆只针对某个 Agent。");
+      return memory.setShareable(scope, candidateId, shareable);
+    },
+    groupMemorySettings: (scope: PersonalMemoryScope, groupId: string, patch?: Parameters<MemoryService["groupMemorySettings"]>[2]) => {
+      if (scope.layer === "person") throw new PersonalMemoryError("invalid_arguments", "群聊记忆只针对某个 Agent。");
+      return memory.groupMemorySettings(scope, groupId, patch);
+    },
+    forgetGroup: (scope: PersonalMemoryScope, groupId: string, alsoPromoted: boolean) => {
+      if (scope.layer === "person") throw new PersonalMemoryError("invalid_arguments", "群聊记忆只针对某个 Agent。");
+      return memory.forgetGroup(scope, groupId, alsoPromoted);
+    },
     get: (scope: PersonalMemoryScope, candidateId: string): PersonalMemoryDetail => memory.get(scopeOf(scope), candidateId),
 
     /** Same classification as the DM `记住：`. `target: "person"` (or `layer: "person"`) writes the cross-Agent layer or refuses with `person_scope_refused`. */

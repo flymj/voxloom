@@ -6,6 +6,7 @@ import type { ControlContext } from "./execute.ts";
 export const MEMORY_TOOLS: ReadonlySet<string> = new Set([
   "list_memories", "get_memory", "remember", "recall_memory", "retire_memory", "restore_memory", "forget_memory", "memory_metrics",
   "list_skill_candidates", "promote_skill_candidate", "dismiss_skill_candidate", "propose_skill_revision", "revert_skill_revision", "dream_report", "dream_now",
+  "dream_decide", "set_memory_shareable", "set_group_memory", "forget_group",
 ]);
 
 /** The person layer ignores the Agent; the scope type still carries one. */
@@ -65,6 +66,41 @@ export function executeMemoryTool(name: string, args: Record<string, unknown>, c
       case "forget_memory": { const id = candidateId(); const rev = requireRevision(args.expectedRevision, "expectedRevision"); run = (service, scope) => service.forget(scope, id, rev); break; }
       case "dream_report": run = (service, scope) => service.dreamReport(scope); break;
       case "dream_now": run = (service, scope) => service.dreamNow(scope); break;
+      case "dream_decide": {
+        const reportId = requireString(args.reportId, "reportId", 1, 128);
+        if (!Array.isArray(args.decisions) || args.decisions.length > 100) throw new McpToolError("invalid_arguments", "decisions must be an array of at most 100.");
+        const decisions = args.decisions.map(item => {
+          const row = (item ?? {}) as Record<string, unknown>;
+          if (row.decision !== "approve" && row.decision !== "reject") throw new McpToolError("invalid_arguments", "decision must be approve or reject.");
+          return { candidateId: requireString(row.candidateId, "candidateId", 1, 128), decision: row.decision as "approve" | "reject" };
+        });
+        if (args.groupPolicy !== undefined && args.groupPolicy !== "never") throw new McpToolError("invalid_arguments", "groupPolicy can only be never.");
+        const groupId = args.groupId === undefined ? undefined : requireString(args.groupId, "groupId", 1, 64);
+        run = (service, scope) => service.dreamDecide(scope, { reportId, decisions, ...(args.groupPolicy === "never" ? { groupPolicy: "never" as const } : {}), ...(groupId === undefined ? {} : { groupId }) });
+        break;
+      }
+      case "set_memory_shareable": {
+        const id = candidateId();
+        if (args.shareable !== null && typeof args.shareable !== "string") throw new McpToolError("invalid_arguments", "shareable must be null, \"groups\" or \"group:<groupId>\".");
+        const shareable = args.shareable as string | null;
+        run = (service, scope) => service.setShareable(scope, id, shareable as never);
+        break;
+      }
+      case "set_group_memory": {
+        const groupId = requireString(args.groupId, "groupId", 1, 64);
+        if (args.promote !== undefined && args.promote !== "ask" && args.promote !== "auto" && args.promote !== "never") throw new McpToolError("invalid_arguments", "promote must be ask, auto or never.");
+        if (args.onLeave !== undefined && args.onLeave !== "purge" && args.onLeave !== "archive_30d") throw new McpToolError("invalid_arguments", "onLeave must be purge or archive_30d.");
+        const patch: { promote?: "ask" | "auto" | "never"; onLeave?: "purge" | "archive_30d" } = { ...(args.promote === undefined ? {} : { promote: args.promote as "ask" | "auto" | "never" }), ...(args.onLeave === undefined ? {} : { onLeave: args.onLeave as "purge" | "archive_30d" }) };
+        run = (service, scope) => service.groupMemorySettings(scope, groupId, patch);
+        break;
+      }
+      case "forget_group": {
+        const groupId = requireString(args.groupId, "groupId", 1, 64);
+        if (typeof args.alsoPromoted !== "boolean") throw new McpToolError("invalid_arguments", "alsoPromoted must be true or false.");
+        const alsoPromoted = args.alsoPromoted;
+        run = (service, scope) => service.forgetGroup(scope, groupId, alsoPromoted);
+        break;
+      }
       case "list_skill_candidates": run = (service, scope) => service.skillCandidates(scope); break;
       case "promote_skill_candidate": { const id = candidateId(); run = (service, scope) => service.promoteSkillCandidate(scope, id); break; }
       case "dismiss_skill_candidate": { const id = candidateId(); run = (service, scope) => service.dismissSkillCandidate(scope, id); break; }

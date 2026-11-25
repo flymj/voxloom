@@ -14,7 +14,9 @@ export interface PersonalMemoryMarker {
   agentId: string;
   createdAt: number;
   /** P2-3: `person` marks the one cross-Agent store of an account (`agentId` is then the fixed `_person`); absent = person x agent. */
-  scope?: "person";
+  scope?: "person" | "group";
+  /** Group chat G3: with `scope: "group"` the store is the L1 notebook of (`agentId`, this group). */
+  groupId?: string;
   migratedFrom?: string[];
   /** M4: state of each seal-first migration: `sealed` once the source rows are sealed, `imported` once the person's store has them. */
   migrations?: PersonalMigrationState[];
@@ -44,6 +46,7 @@ export function readPersonalMarker(workspaceRoot: string): PersonalMemoryMarker 
     agentId: parsed.agentId,
     createdAt: parsed.createdAt,
     ...(parsed.scope === "person" ? { scope: "person" as const } : {}),
+    ...(parsed.scope === "group" && typeof parsed.groupId === "string" ? { scope: "group" as const, groupId: parsed.groupId } : {}),
     ...(Array.isArray(parsed.migratedFrom) ? { migratedFrom: parsed.migratedFrom.filter((v): v is string => typeof v === "string") } : {}),
     ...(Array.isArray(parsed.migrations)
       ? { migrations: parsed.migrations.filter((m): m is PersonalMigrationState => m !== null && typeof m === "object" && typeof m.id === "string"

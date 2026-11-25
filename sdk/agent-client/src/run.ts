@@ -126,6 +126,11 @@ export function supportsGroupLinks(meta: Meta): boolean {
   return meta?.capabilities?.groupLinks === true && typeof meta.engine?.id === "string";
 }
 
+/** True when the server keeps group learning apart from the Agent's memory and offers pins and the Dream report's group sections (`groupMemory`, SDK 1.4.20). */
+export function supportsGroupMemory(meta: Meta): boolean {
+  return meta?.capabilities?.groupMemory === true;
+}
+
 /** True when the server offers group chat (the `groups` capability). */
 export function supportsGroups(meta: Meta): boolean {
   return meta?.capabilities?.groups === true;

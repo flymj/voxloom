@@ -130,7 +130,7 @@ export interface PersonalRequestSource {
    * (no personal memory read or learned, see `isGroupSourced`). Never taken from a caller or model. `groupId` is the group the
    * transcript belongs to; the conversation id is `group.<groupId>.<agent digest>` (an Agent API conversation belongs to one Agent).
    */
-  groupChat?: { groupId: string } | undefined;
+  groupChat?: { groupId: string; /** The `turn.granted` this run answers: where the memory of the run reads its provenance from the log. */ grantSeq?: number } | undefined;
 }
 /**
  * Rehearsal marker. A rehearsal task is admitted with this `connectionScope` prefix and the `web` provider (or `mcp`, the Agent API door, which the service marks the same way). The source

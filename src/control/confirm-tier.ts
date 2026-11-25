@@ -34,7 +34,7 @@ export const GATED_TOOLS: ReadonlySet<string> = new Set([
   "import_a2a_agent", "revoke_a2a_invite",
   "set_conversation_state", "control_loop", "connect_account",
   "propose_channel_bind",
-  "forget_memory", "dismiss_skill_candidate", "revert_skill_revision", "dream_now",
+  "forget_memory", "dismiss_skill_candidate", "revert_skill_revision", "dream_now", "set_memory_shareable", "set_group_memory", "forget_group",
   "update_group", "reject_agent_export",
 ]);
 /** Confirm-tier tools whose proposal is built by their own executor, whatever the door (the platform tools and `attach_agent_skills`). */
@@ -222,6 +222,21 @@ function proposalFor(name: string, args: Record<string, unknown>, context: Contr
     case "revert_skill_revision": {
       const label = candidateLabel(context, args);
       return make("回退一次已采纳的技能修订", [{ key: "skillRevision", label: "技能修订", before: label, after: "回退到修订前的版本" }]);
+    }
+    case "forget_group": {
+      const groupId = clip(text(args.groupId) ?? "", 40);
+      return make("忘记在一个群里学到的内容", [{ key: "group", label: `群 ${groupId} 的笔记本`, before: "保存在这个 Agent 的群笔记本里", after: args.alsoPromoted === true ? "删除，并删除已进入长期记忆的、来自这个群的条目（无法恢复）" : "删除（无法恢复）；已进入长期记忆的条目保留" }]);
+    }
+    case "set_memory_shareable": {
+      const shared = args.shareable === null ? "不共享给任何群" : args.shareable === "groups" ? "共享给这个 Agent 所在的所有群" : `共享给群 ${clip(String(args.shareable).replace(/^group:/u, ""), 40)}`;
+      return make("修改一条记忆可被群聊读取的范围", [{ key: "shareable", label: `记忆 ${clip(memoryLabel(context, args))}`, before: "当前范围", after: shared }]);
+    }
+    case "set_group_memory": {
+      if (args.promote === undefined && args.onLeave === undefined) return null;
+      const items: ControlProposal["items"] = [];
+      if (typeof args.promote === "string") items.push({ key: "promote", label: "群聊记忆升级", before: "当前设置", after: args.promote === "auto" ? "低风险条目自动进入观察期" : args.promote === "never" ? "不从这个群升级任何内容" : "每天早上请你确认" });
+      if (typeof args.onLeave === "string") items.push({ key: "onLeave", label: "离开群后的笔记本", before: "当前设置", after: args.onLeave === "purge" ? "立即删除" : "保留 30 天后删除" });
+      return make(`修改群 ${clip(text(args.groupId) ?? "", 40)} 的记忆设置`, items);
     }
     case "dream_now": {
       return make("立即整理这个 Agent 的记忆", [{ key: "dream", label: "记忆整理", before: "按计划在夜间进行", after: "现在运行（会合并或取代重复的记忆，无法撤销）" }]);

@@ -434,6 +434,12 @@ export class MemoryInjectionStore {
     return row === null ? null : { runtimeSessionId: row.runtime_session_id, sourceForgetEpoch: row.source_forget_epoch, profileTruncated: row.profile_truncated };
   }
 
+  /** Group chat G3 (probation): the request ids of every run this entry was injected into (bound to a submitted run). */
+  submittedInboxIds(candidateId: string): string[] {
+    return (this.#db.query("SELECT DISTINCT inbox_id FROM memory_injections WHERE candidate_id=? AND state='submitted' ORDER BY inbox_id")
+      .all(candidateId) as Array<{ inbox_id: string }>).map(row => row.inbox_id);
+  }
+
   /** Plan: usage counts only rows actually bound to a submission. */
   useCount(candidateId: string): number {
     return Number((this.#db.query("SELECT COUNT(*) AS n FROM memory_injections WHERE candidate_id=? AND state='submitted'")

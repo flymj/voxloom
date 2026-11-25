@@ -73,6 +73,7 @@ describe("the confirm tier gate", () => {
     propose_channel_bind: { connectionId: "c", conversationId: "g", agentRef: "alice/x" },
     control_loop: { loopId: "l", expectedRevision: 1, action: "stop" }, connect_account: { provider: "github", action: "revoke" },
     forget_memory: { candidateId: "m", expectedRevision: 1 }, dismiss_skill_candidate: { candidateId: "c" }, revert_skill_revision: { candidateId: "c" }, dream_now: { agentId: "a" },
+    forget_group: { agentId: "a", groupId: "g1", alsoPromoted: true }, set_memory_shareable: { agentId: "a", candidateId: "m", shareable: "groups" }, set_group_memory: { agentId: "a", groupId: "g1", promote: "auto" },
     update_group: { groupId: "g", name: "n" }, reject_agent_export: { exportId: "e" },
     publish_agent: { ref: "alice/x", expectedRevision: 1, audience: "granted", plugins: [{ pluginId: "p", level: "read" }] },
     import_a2a_agent: { name: "Peer", cardUrl: "https://peer.example.com/.well-known/agent-card.json", allowPrivate: false },

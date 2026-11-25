@@ -366,6 +366,20 @@ const TOOL_SPECS: McpToolSpec[] = [
   { name: "dream_report", description: "Last night's Dream of this Agent's personal memory: when it ran and whether it worked, what it learned, merged, replaced or withdrew, the memories waiting for the owner's review (a confirmed memory the owner later contradicted) and suggested for confirmation (cited often, never corrected), new skill drafts, the cited-rate trend of the last 14 nights, and whether a manual run is allowed now. Read-only. In chat agentId defaults to the current Agent.", inputSchema: { type: "object", properties: {
     agentId: memoryAgentIdProperty,
   }, additionalProperties: false } },
+  { name: "dream_decide", description: "Decide on the group part of a Dream report (dream_report -> groups): approve = the Agent remembers that entry (it enters its memory as confirmed, with its origin group and provenance), reject = it stays in the group's notebook (an entry already on probation is withdrawn). reportId is dream_report groups.reportId; each decision names a candidateId of that report. groupPolicy never also stops this Agent from proposing anything from the group again (groupId, or the groups of the decisions). Only when the owner decides; a model never approves for them. Refused entries come back with an error code (group_stays_here, owner_never, group_unavailable, ...). In chat agentId defaults to the current Agent.", inputSchema: { type: "object", properties: {
+    agentId: memoryAgentIdProperty, reportId: { type: "string", minLength: 1, maxLength: 128 },
+    decisions: { type: "array", maxItems: 100, items: { type: "object", properties: { candidateId: { type: "string", minLength: 1, maxLength: 128 }, decision: { type: "string", enum: ["approve", "reject"] } }, required: ["candidateId", "decision"], additionalProperties: false } },
+    groupPolicy: { type: "string", enum: ["never"] }, groupId: { type: "string", minLength: 1, maxLength: 64 },
+  }, required: ["reportId", "decisions"], additionalProperties: false } },
+  { name: "set_memory_shareable", description: "Say which group chats may read one of this Agent's own memory entries: shareable null (no group), \"groups\" (every group the Agent is in) or \"group:<groupId>\" (one group). Only the owner decides; a group run never reaches this. Sensitive entries cannot be shared. In chat agentId defaults to the current Agent.", inputSchema: { type: "object", properties: {
+    agentId: memoryAgentIdProperty, candidateId: memoryIdProperty, shareable: { type: ["string", "null"], maxLength: 80, description: "null, \"groups\" or \"group:<groupId>\"." },
+  }, required: ["candidateId", "shareable"], additionalProperties: false } },
+  { name: "set_group_memory", description: "This Agent's own settings for one group chat: promote (ask = the Dream proposes what it learnt there in the morning report, auto = low-risk kinds (skills, world facts) go into probation by themselves, never = nothing from this group is proposed) and onLeave (purge or archive_30d: what happens to the Agent's group notebook when the group ends for it). Without promote and onLeave it reads the current settings. In chat agentId defaults to the current Agent.", inputSchema: { type: "object", properties: {
+    agentId: memoryAgentIdProperty, groupId: { type: "string", minLength: 1, maxLength: 64 }, promote: { type: "string", enum: ["ask", "auto", "never"] }, onLeave: { type: "string", enum: ["purge", "archive_30d"] },
+  }, required: ["groupId"], additionalProperties: false } },
+  { name: "forget_group", description: "IRREVERSIBLE: forget what this Agent learnt in one group chat: its notebook for the group (and any archive of it) and the proposals that quote it are erased; with alsoPromoted true, also every entry of its long-term memory whose origin is exactly that group (the forget epoch advances). Entries of other groups and the owner's own are untouched. In chat, get the user's explicit confirmation first. In chat agentId defaults to the current Agent.", inputSchema: { type: "object", properties: {
+    agentId: memoryAgentIdProperty, groupId: { type: "string", minLength: 1, maxLength: 64 }, alsoPromoted: { type: "boolean" },
+  }, required: ["groupId", "alsoPromoted"], additionalProperties: false } },
   { name: "dream_now", description: "Start tidying this Agent's personal memory now (the nightly Dream, on request): it returns at once with state started, already_running or limit_reached (2 manual runs per day per Agent); read the outcome with dream_report a few minutes later. Does not replace tonight's scheduled run. Only when the owner asks. In chat agentId defaults to the current Agent.", inputSchema: { type: "object", properties: {
     agentId: memoryAgentIdProperty,
   }, additionalProperties: false } },
@@ -719,7 +733,7 @@ const DOMAINS: Record<string, ControlDomain> = {
   refresh_a2a_agent: "agents", list_a2a_invites: "agents", revoke_a2a_invite: "agents",
   list_memories: "knowledge", get_memory: "knowledge", remember: "knowledge", recall_memory: "knowledge", memory_metrics: "knowledge",
   retire_memory: "knowledge", restore_memory: "knowledge", forget_memory: "knowledge",
-  list_skill_candidates: "knowledge", promote_skill_candidate: "knowledge", dismiss_skill_candidate: "knowledge", propose_skill_revision: "knowledge", revert_skill_revision: "knowledge", dream_report: "knowledge", dream_now: "knowledge",
+  list_skill_candidates: "knowledge", promote_skill_candidate: "knowledge", dismiss_skill_candidate: "knowledge", propose_skill_revision: "knowledge", revert_skill_revision: "knowledge", dream_report: "knowledge", dream_now: "knowledge", dream_decide: "knowledge", set_memory_shareable: "knowledge", set_group_memory: "knowledge", forget_group: "knowledge",
   submit_task: "tasks", list_teams: "agents", get_task: "tasks", list_tasks: "tasks", task_events: "tasks",
   list_task_artifacts: "tasks", get_task_artifact: "tasks", reply_task: "tasks", cancel_task: "tasks",
   approve_task: "tasks", revoke_task_receipt: "tasks",
@@ -807,6 +821,11 @@ const REVERSALS: Record<string, Reversal> = {
   propose_skill_revision: create(),
   revert_skill_revision: confirm(),
   dream_now: confirm(),
+  // Group chat G3: the owner's own decisions about what group learning may become memory; widening and erasing ones are confirm tier.
+  dream_decide: create(),
+  set_memory_shareable: confirm(),
+  set_group_memory: confirm(),
+  forget_group: confirm(),
   // Platform (operator accounts)
   set_user_enabled: inverse("set_user_enabled", "disabling an account"),
   set_channel_task_permission: inverse("set_channel_task_permission"),
@@ -914,7 +933,7 @@ const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "su
   remember: annotation("write", BOTH), retire_memory: annotation("write", BOTH), restore_memory: annotation("write", BOTH),
   forget_memory: annotation("write", BOTH),
   list_skill_candidates: annotation("read", BOTH), promote_skill_candidate: annotation("write", BOTH), dismiss_skill_candidate: annotation("write", BOTH), propose_skill_revision: annotation("write", BOTH), revert_skill_revision: annotation("write", BOTH),
-  dream_report: annotation("read", BOTH), dream_now: annotation("write", BOTH),
+  dream_report: annotation("read", BOTH), dream_now: annotation("write", BOTH), dream_decide: annotation("write", BOTH), set_memory_shareable: annotation("write", BOTH), set_group_memory: annotation("write", BOTH), forget_group: annotation("write", BOTH),
   get_attention_policy: annotation("read", BOTH), set_attention_policy: annotation("write", BOTH),
   list_conversations: annotation("read", BOTH), open_conversation: annotation("write", BOTH),
   set_conversation_state: annotation("write", BOTH), set_conversation_mode: annotation("write", BOTH),
@@ -1027,7 +1046,7 @@ const AREA_OF: Record<string, ControlArea> = {
   list_models: "models", set_default_model: "models", add_model_provider: "models", update_model_provider: "models", rotate_model_provider_key: "models", remove_model_provider: "models", use_discovered_local_model: "models", connect_t_one: "models",
   list_knowledge_bases: "knowledge", query_knowledge: "knowledge", preview_dingtalk_knowledge: "knowledge", create_knowledge_base: "knowledge", get_knowledge_job: "knowledge", list_knowledge_jobs: "knowledge",
   cancel_knowledge_job: "knowledge", retry_knowledge_job: "knowledge", list_knowledge_shares: "knowledge", withdraw_knowledge_share: "knowledge",
-  list_memories: "memory", get_memory: "memory", remember: "memory", recall_memory: "memory", memory_metrics: "memory", retire_memory: "memory", restore_memory: "memory", forget_memory: "memory", dream_report: "memory", dream_now: "memory",
+  list_memories: "memory", get_memory: "memory", remember: "memory", recall_memory: "memory", memory_metrics: "memory", retire_memory: "memory", restore_memory: "memory", forget_memory: "memory", dream_report: "memory", dream_now: "memory", dream_decide: "memory", set_memory_shareable: "memory", set_group_memory: "memory", forget_group: "memory",
   list_mcp_servers: "mcp", test_mcp_server: "mcp", add_mcp_server: "mcp", add_mcp_server_with_token: "mcp", add_mcp_server_with_headers: "mcp", add_stdio_mcp_server: "mcp", add_oauth_mcp_server: "mcp", start_mcp_oauth: "mcp", update_mcp_server: "mcp", remove_mcp_server: "mcp", rotate_mcp_server_credentials: "mcp",
   list_loops: "schedules", control_loop: "schedules", get_attention_policy: "schedules", set_attention_policy: "schedules",
   list_schedules: "schedules", create_schedule: "schedules", update_schedule: "schedules", pause_schedule: "schedules", resume_schedule: "schedules", delete_schedule: "schedules", run_schedule_now: "schedules",
@@ -1151,7 +1170,7 @@ export const MANAGEMENT_MCP_TOOLS: ReadonlySet<string> = new Set([
   "create_knowledge_base", "cancel_knowledge_job", "retry_knowledge_job", "withdraw_knowledge_share",
   "export_agent_to_operator", "withdraw_agent_export",
   "import_a2a_agent", "import_a2a_agent_with_key", "refresh_a2a_agent", "revoke_a2a_invite",
-  "remember", "retire_memory", "restore_memory", "forget_memory", "promote_skill_candidate", "dismiss_skill_candidate", "propose_skill_revision", "revert_skill_revision", "dream_now",
+  "remember", "retire_memory", "restore_memory", "forget_memory", "promote_skill_candidate", "dismiss_skill_candidate", "propose_skill_revision", "revert_skill_revision", "dream_now", "dream_decide", "set_memory_shareable", "set_group_memory", "forget_group",
   "open_conversation", "set_conversation_state", "set_conversation_mode", "connect_account", "set_attention_policy",
   "list_standing_approvals", "set_standing_approval", "revoke_standing_approval",
   ...OPERATOR_TOOLS,

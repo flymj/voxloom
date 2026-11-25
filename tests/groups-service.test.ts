@@ -590,3 +590,101 @@ test("a QCA turn that cannot run ends with its reason and the reason in words, b
   await ok.service.idle();
   expect((ok.log(plain.groupId).at(-1) as Extract<GroupEvent, { type: "turn.ended" }>).body).not.toHaveProperty("detail");
 });
+
+// ---- G3: the pinboard (L1s) ---------------------------------------------------------------------------------------------------------
+
+import { PIN_LIMITS } from "../src/groups/model.ts";
+import { pinRejection, reduceGroup, renderPins } from "../src/groups/rules.ts";
+
+test("pins: an Agent proposes, nothing is pinned until a person confirms; then the pin is in the view, in the log and in every member Agent's next turn", async () => {
+  const h = harness((_agent, _input) => "ok");
+  const group = h.create();
+  const proposed = h.service.proposePin(group.groupId, BUILDER, { text: "发布窗口固定在周三下午", sources: [3, 99, 3], grantSeq: 7 });
+  const pinId = (proposed as { pinId: string }).pinId;
+  expect(proposed.status).toBe("proposed");
+  expect(pinId).toMatch(/^pinp-7-[0-9a-f]{12}$/u);
+  expect(h.service.proposePin(group.groupId, BUILDER, { text: "发布窗口固定在周三下午", sources: [3], grantSeq: 7 })).toEqual({ status: "proposed", pinId });
+  let view = h.service.get(ALICE, group.groupId);
+  expect(view.pins).toEqual([]);
+  expect(view.pinProposals).toEqual([{ pinId, text: "发布窗口固定在周三下午", proposer: expect.objectContaining({ kind: "agent", agentId: "builder" }), sources: [3], proposedSeq: 5 }]);
+  expect(h.activity.map(a => (a.body as { type: string }).type)).toContain("pin.changed");
+  // A proposal does not reach a turn.
+  await h.service.post(ALICE, group.groupId, { eventId: say(1), text: "@Builder hello" });
+  await h.service.idle();
+  expect(h.started.at(-1)!.input).not.toContain("pinned by the room");
+  // A person confirms; deciding again the same way answers the same.
+  const confirmed = h.service.decidePin(ALICE, group.groupId, pinId, "confirm");
+  expect(confirmed).toMatchObject({ pinId, state: "added", pin: { text: "发布窗口固定在周三下午", confirmedBy: { kind: "human", accountId: ALICE } } });
+  expect(h.service.decidePin(ALICE, group.groupId, pinId, "confirm")).toMatchObject({ state: "added" });
+  expect(() => h.service.decidePin(ALICE, group.groupId, pinId, "reject")).toThrow(/no pin proposal/);
+  view = h.service.get(ALICE, group.groupId);
+  expect(view.pins.map(p => [p.pinId, p.text, p.addedSeq])).toEqual([[pinId, "发布窗口固定在周三下午", confirmed.pin!.addedSeq]]);
+  expect(view.pinProposals).toEqual([]);
+  expect(h.types(group.groupId).filter(type => type.startsWith("pin."))).toEqual(["pin.proposed", "pin.added"]);
+  // Every member Agent's next turn carries it, as a fact people confirmed.
+  h.service.post(ALICE, group.groupId, { eventId: say(2), text: "@Reviewer and @Builder status?" });
+  await h.service.idle();
+  for (const input of h.started.slice(-2).map(s => s.input)) {
+    expect(input).toContain("--- pinned by the room");
+    expect(input).toContain("- 发布窗口固定在周三下午");
+    expect(input.indexOf("pinned by the room")).toBeLessThan(input.indexOf("--- transcript ---"));
+  }
+  // A person removes it; removing again is idempotent.
+  expect(h.service.removePin(ALICE, group.groupId, pinId)).toEqual({ pinId, state: "removed" });
+  expect(h.service.removePin(ALICE, group.groupId, pinId)).toEqual({ pinId, state: "removed" });
+  expect(h.service.get(ALICE, group.groupId).pins).toEqual([]);
+  expect(() => h.service.removePin(ALICE, group.groupId, "pin-nope-0001")).toThrow(/no pin/);
+});
+
+test("pins: a rejected proposal is gone; only the group's person decides; a bad text, a full board and a flood of proposals are refused with reasons", () => {
+  const h = harness();
+  const group = h.create();
+  const ok = h.service.proposePin(group.groupId, BUILDER, { text: "把测试放在 tests 目录", sources: [], grantSeq: 1 }) as { pinId: string };
+  expect(h.service.decidePin(ALICE, group.groupId, ok.pinId, "reject")).toMatchObject({ state: "rejected" });
+  expect(h.service.decidePin(ALICE, group.groupId, ok.pinId, "reject")).toMatchObject({ state: "rejected" });
+  expect(h.service.get(ALICE, group.groupId)).toMatchObject({ pins: [], pinProposals: [] });
+  expect(() => h.service.decidePin(BOB, group.groupId, ok.pinId, "confirm")).toThrow(/Group not found/);
+  expect(() => h.service.decidePin(ALICE, group.groupId, ok.pinId, "maybe" as never)).toThrow(/confirm or reject/);
+  // Bounds.
+  expect(h.service.proposePin(group.groupId, BUILDER, { text: "", sources: [], grantSeq: 2 })).toEqual({ status: "rejected", reason: "invalid_text" });
+  expect(h.service.proposePin(group.groupId, BUILDER, { text: "x".repeat(PIN_LIMITS.textMaxChars + 1), sources: [], grantSeq: 2 })).toEqual({ status: "rejected", reason: "invalid_text" });
+  expect(h.service.proposePin(group.groupId, BUILDER, { text: "x".repeat(PIN_LIMITS.textMaxChars), sources: [], grantSeq: 2 })).toMatchObject({ status: "proposed" });
+  expect(h.service.proposePin(group.groupId, TESTER, { text: "not a member", sources: [], grantSeq: 2 })).toEqual({ status: "rejected", reason: "not_member" });
+  const open = harness();
+  const g = open.create();
+  for (let i = 0; i < PIN_LIMITS.proposalsMax; i += 1) expect(open.service.proposePin(g.groupId, BUILDER, { text: `提议 ${i}`, sources: [], grantSeq: 100 + i })).toMatchObject({ status: "proposed" });
+  expect(open.service.proposePin(g.groupId, BUILDER, { text: "one too many", sources: [], grantSeq: 999 })).toEqual({ status: "rejected", reason: "pin_proposals_limit" });
+  // 100 active pins: the 101st proposal is refused, and a confirm that would exceed it too.
+  const full = harness();
+  const f = full.create();
+  for (let round = 0; round < PIN_LIMITS.activeMax / 10; round += 1) {
+    const ids: string[] = [];
+    for (let i = 0; i < 10; i += 1) ids.push((full.service.proposePin(f.groupId, BUILDER, { text: `事实 ${round}-${i}`, sources: [], grantSeq: 1_000 + round * 10 + i }) as { pinId: string }).pinId);
+    for (const id of ids) full.service.decidePin(ALICE, f.groupId, id, "confirm");
+  }
+  expect(full.service.get(ALICE, f.groupId).pins.length).toBe(PIN_LIMITS.activeMax);
+  expect(full.service.proposePin(f.groupId, BUILDER, { text: "第一百零一条", sources: [], grantSeq: 5_000 })).toEqual({ status: "rejected", reason: "pin_limit" });
+});
+
+test("pins: the rules are one function for the writer, the home and the reducer: a refused event changes nothing in the fold, a decision cannot change the text", () => {
+  const h = harness();
+  const group = h.create();
+  const pinId = (h.service.proposePin(group.groupId, BUILDER, { text: "原文", sources: [], grantSeq: 3 }) as { pinId: string }).pinId;
+  const events = h.log(group.groupId);
+  const state = foldGroup(events)!;
+  const author = { kind: "human" as const, accountId: ALICE };
+  expect(pinRejection(state, { type: "pin.added", body: { pinId, text: "改过的文本", confirmedBy: author }, author })).toBe("pin_text_changed");
+  expect(pinRejection(state, { type: "pin.added", body: { pinId, text: "原文", confirmedBy: author }, author: { kind: "human", accountId: BOB } })).toBe("not_member");
+  expect(pinRejection(state, { type: "pin.added", body: { pinId, text: "原文", confirmedBy: { kind: "human", accountId: BOB } }, author })).toBe("invalid_author");
+  expect(pinRejection(state, { type: "pin.added", body: { pinId, text: "原文", confirmedBy: author }, author: { kind: "agent", ownerAccountId: ALICE, agentId: "builder" } })).toBe("not_member");
+  expect(pinRejection(state, { type: "pin.removed", body: { pinId: "pin-unknown-1", removedBy: author }, author })).toBe("pin_not_found");
+  expect(pinRejection(state, { type: "pin.added", body: { pinId, text: "原文", confirmedBy: author }, author })).toBeNull();
+  // A refused event in the log (a misbehaving writer) is skipped by every replica alike.
+  const bogus = { groupId: group.groupId, seq: state.headSeq + 1, eventId: "bogus-pin-0001", author, at: 1, type: "pin.added" as const, body: { pinId, text: "改过的文本", confirmedBy: author } };
+  const after = reduceGroup(state, bogus);
+  expect(after.pins).toEqual([]);
+  expect(after.pinProposals.length).toBe(1);
+  expect(after.headSeq).toBe(bogus.seq);
+  expect(renderPins([])).toBe("");
+  expect(renderPins([{ pinId: "p", text: "a\n b" }])).toContain("- a b");
+});

@@ -23,6 +23,7 @@ import { BUNDLE_MEDIA_TYPE, BundleError, KNOWLEDGE_MODES, MEMORY_MODES, type Kno
 import { BundleServiceError, type AgentBundleService } from "../bundle/service.ts";
 import { activityAgentCalls, activityItems, type ActivityAgentCall } from "./activity.ts";
 import { handleGroupsRoute } from "./groups-http.ts";
+import { handleMemoryRoute, isMemoryRoute } from "./memory-http.ts";
 import type { GroupService } from "../../groups/service.ts";
 import { ACCOUNT_EVENTS, AccountEventWatcher, isManagementOnly, openAccountEventStream, parseEventCursor, type AccountEventHub } from "./account-events.ts";
 import { parseContext, renderRunInput, stripRenderedContext } from "./context.ts";
@@ -279,6 +280,14 @@ export class AgentApiHttp {
       if (rest.length === 1 && head === "agents") {
         allow("GET");
         return json({ agents: listAgentPayloads(this.options.context(principal), principal) });
+      }
+      if (isMemoryRoute(rest)) {
+        const ctx = this.options.context(principal);
+        return await handleMemoryRoute({
+          request, rest, accountId: principal.userId, management: principal.preset === "management",
+          owns: agentId => ctx.ownedAgents?.().some(agent => agent.agentId === agentId) === true,
+          memory: this.options.service.personalMemoryService(), body: allowed => this.body(request, allowed),
+        });
       }
       if (head === "agents" && rest.length === 4 && approvalId === "a2a-invite") {
         allow("POST");

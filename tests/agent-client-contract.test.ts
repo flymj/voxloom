@@ -37,7 +37,7 @@ test("the group chat constants and routes equal the contract", () => {
   expect(contract.capabilities.groups).toBe(true);
   expect(contract.routes.filter((route: { path: string }) => route.path.startsWith("/groups")).map((route: { method: string; path: string }) => `${route.method} ${route.path}`)).toEqual([
     "GET /groups", "POST /groups", "DELETE /groups/:id", "GET /groups/:id", "PATCH /groups/:id", "GET /groups/:id/events", "POST /groups/:id/home/handoff", "POST /groups/:id/home/takeover",
-    "POST /groups/:id/links/:engineId/token", "POST /groups/:id/members", "DELETE /groups/:id/members/:ownerAccountId/:agentId", "POST /groups/:id/messages", "DELETE /groups/:id/pending/:eventId", "POST /groups/:id/read",
+    "POST /groups/:id/links/:engineId/token", "POST /groups/:id/members", "DELETE /groups/:id/members/:ownerAccountId/:agentId", "POST /groups/:id/messages", "DELETE /groups/:id/pending/:eventId", "DELETE /groups/:id/pins/:pinId", "POST /groups/:id/pins/:pinId/decision", "POST /groups/:id/read",
   ]);
   expect(contract.routes.filter((route: { path: string }) => route.path.startsWith("/person-links") || route.path.startsWith("/group-links")).map((route: { method: string; path: string }) => `${route.method} ${route.path}`)).toEqual([
     "GET /group-links", "DELETE /group-links/:groupId", "PUT /group-links/:groupId", "POST /group-links/attest", "GET /person-links", "PUT /person-links", "DELETE /person-links/:personId", "POST /person-links/sign",
