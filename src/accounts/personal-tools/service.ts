@@ -24,6 +24,7 @@ import {
   addMcpServer as addScopedMcpServer,
   addStdioMcpServer as addScopedStdioMcpServer,
   removeMcpServer as removeScopedMcpServer,
+  rotateMcpServerCredentials as rotateScopedMcpServerCredentials,
   updateMcpServerSettings as updateScopedMcpServerSettings,
   type AddMcpServerInput,
   type AddMcpStdioServerInput,
@@ -2124,6 +2125,20 @@ export class PersonalToolsService implements PersonalHttpService {
     }
     try { removeScopedMcpServer(tenant, CredentialStore.open(tenant.credentialsFile), serverId); }
     catch { throw new PersonalControlError("NOT_FOUND", "MCP server is not configured."); }
+  }
+
+  /** Replace every secret of one of the caller's MCP servers (values by field name, from the owner's approval). */
+  rotateMcpServerCredentials(userId: string, serverId: string, values: Readonly<Record<string, string>>): McpListedServer {
+    guarded(() => this.#store.accounts(userId));
+    const paths = this.#execution?.paths ?? null;
+    if (paths === null) throw new PersonalControlError("UNAVAILABLE", "MCP configuration is unavailable.");
+    const tenant = prepareAccountTenant(paths, userId).paths;
+    try {
+      return rotateScopedMcpServerCredentials(tenant, CredentialStore.open(tenant.credentialsFile), serverId, values);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "MCP credentials could not be replaced.";
+      throw new PersonalControlError(/not found/iu.test(message) ? "NOT_FOUND" : "INVALID_INPUT", message);
+    }
   }
 
   /** The caller's configured non-KnowLoom MCP servers (ids and labels only, never endpoints or credentials). */

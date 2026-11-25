@@ -27,8 +27,8 @@ description: 系统内置的 Bot 与团队设计方法论技能；当用户要�
 - **周期计划（Routines，`create_schedule` 等）**：明确要定期执行的意图；跨 Agent 创建时传目标 `agentId`（默认投递到该 Agent 对话 `agent_thread`），不混用当前设计者自己的日程。
 
 ## 4. 对话内配置闭环与密钥安全
-- 用 `search` / `invoke` 发现并调用控制面工具直接完成创建与修改（MCP：`add_stdio_mcp_server` / `add_mcp_server_with_headers` / `add_oauth_mcp_server` / `start_mcp_oauth` / `update_mcp_server`；技能：`install_library_skill` / `inspect_library_skill` / `update_library_skill` / `attach_agent_skills` / `detach_agent_skills`；团队：`list_teams` / `create_team` / `update_team` / `check_team`；集成与联网策略：`get_integrations` / `set_integration_key` / `set_web_access` / `set_git_hosts`）。
-- **绝不在对话中索要或传递明文密钥**（API Key、Token、Secret Headers、Secret Env）：调用带安全字段的控制面工具，由宿主在 Flybots 安全表单中让所有者直接填写。
+- 用 `search` / `invoke` 发现并调用控制面工具直接完成创建与修改（MCP：`add_stdio_mcp_server` / `add_mcp_server_with_headers` / `add_oauth_mcp_server` / `start_mcp_oauth` / `update_mcp_server` / `rotate_mcp_server_credentials`；技能：`install_library_skill` / `inspect_library_skill` / `update_library_skill` / `attach_agent_skills` / `detach_agent_skills`；团队：`list_teams` / `create_team` / `update_team` / `check_team`；集成与联网策略：`get_integrations` / `set_integration_key` / `set_web_access` / `set_git_hosts`）。
+- **绝不在对话中索要或传递明文密钥**（API Key、Token、Secret Headers、Secret Env、密钥文件）：调用带安全字段的控制面工具，由宿主在 Flybots 安全表单中让所有者直接填写。**绝不向用户索要绝对路径，也不要让用户把密钥存成文件**：本地（stdio）MCP 的密钥值用 `secretEnvNames`，需要凭据文件的（如 `GOOGLE_APPLICATION_CREDENTIALS`、各种 `*_FILE` / `*_PATH` 变量）用 `secretFiles: [{ name, env }]`，只说密钥的名字；所有者在确认表单里粘贴内容，宿主自己保存并在启动时设置环境变量。`cwd` 不必填写，`command` 写命令名即可。更换凭据用 `rotate_mcp_server_credentials`。
 
 ## 5. 团队（Team）设计与质量检查
 - 团队须有明确的 **Coordinator（协调者）** 与职责正交的 **Members（成员）**，给每个成员写清独立 role 与边界，避免多个成员重复抢同一件事。

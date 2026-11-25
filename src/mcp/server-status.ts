@@ -9,6 +9,7 @@ import { testMcpConfig, type McpServiceOptions, type McpTestResult } from "./ser
 export type McpStatusState =
   | "connected" | "missing_credential" | "unauthorized" | "unreachable" | "invalid" | "no_tools" | "unchecked";
 import { mcpCredentialView, type McpCredentialState } from "./credential-view.ts";
+import { mcpSecretFileDigest } from "./secret-files.ts";
 export type { McpCredentialState };
 
 /** read / write / high are disjoint visible counts (a high-risk tool is counted under `high` only); denied is hidden. */
@@ -107,7 +108,7 @@ export function mcpFingerprint(config: McpServerConfig, store: CredentialStore):
   const secretEnvNames = config.transport === "stdio" ? (config.secretEnvNames ?? []) : [];
   const hasSecret = config.auth.kind !== "none"
     || (config.transport === "streamable-http" && (config.secretHeaderNames?.length ?? 0) > 0)
-    || secretEnvNames.length > 0;
+    || secretEnvNames.length > 0 || (config.transport === "stdio" && (config.secretFiles?.length ?? 0) > 0);
   const credential = !hasSecret ? null : store.getMcpCredential(config.serverId);
   const secret = credential === null ? "" : credential.kind === "oauth" ? (credential.refreshToken ?? credential.accessToken)
     : credential.kind === "bearer" ? credential.accessToken : "";
@@ -123,6 +124,7 @@ export function mcpFingerprint(config: McpServerConfig, store: CredentialStore):
       "stdio", config.command, config.args, config.cwd ?? null, Object.entries(config.env ?? {}).sort(),
       config.readOnly, config.tools ?? null,
       ...(secretEnvNames.length === 0 ? [] : [[...secretEnvNames].sort(), secretEnv]),
+      ...((config.secretFiles?.length ?? 0) === 0 ? [] : [config.secretFiles!.map(file => [file.name, file.env, mcpSecretFileDigest(store.directory(), config.serverId, file.name)]).sort()]),
     ]));
   } else {
     hash.update(JSON.stringify([config.url, config.auth.kind, Object.keys(config.headers ?? {}).sort(), config.readOnly, config.tools ?? null, secret,

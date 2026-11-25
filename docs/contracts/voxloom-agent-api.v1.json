@@ -238,8 +238,15 @@
       "name",
       "secret"
     ],
+    "fieldKinds": [
+      "file"
+    ],
+    "fieldOptionalKeys": [
+      "kind"
+    ],
     "fieldValueMaxChars": 8192,
     "fieldsMax": 8,
+    "fileValueMaxBytes": 65536,
     "itemActions": [
       "set",
       "add",

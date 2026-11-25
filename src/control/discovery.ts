@@ -22,7 +22,7 @@ export interface ToolView {
   /** Calls of this tool that need the owner's approval although its tier is direct. */
   confirmFor?: string;
   /** What the owner supplies in the approval form; never an argument. */
-  fields: Array<{ name: string; label: string; secret: true }>;
+  fields: Array<{ name: string; label: string; secret: true; kind?: "file" }>;
   inputSchema: ControlToolSpec["inputSchema"];
 }
 
@@ -32,7 +32,7 @@ export function toolTier(spec: ControlToolSpec): ToolTier {
   return spec.reversal?.kind === "confirm" && spec.reversal.confirmFor === undefined ? "confirm" : "direct";
 }
 
-const fieldViews = (fields: readonly OwnerField[] | undefined): ToolView["fields"] => (fields ?? []).map(field => ({ name: field.name, label: field.label, secret: true as const }));
+const fieldViews = (fields: readonly OwnerField[] | undefined): ToolView["fields"] => (fields ?? []).map(field => ({ name: field.name, label: field.label, secret: true as const, ...(field.kind === "file" ? { kind: "file" as const } : {}) }));
 
 /** The schema an app is offered for a Change: `update_agent` through a Change takes fewer keys than the catalog's schema lists. */
 function schemaFor(spec: ControlToolSpec, forChange: boolean): ControlToolSpec["inputSchema"] {

@@ -125,7 +125,11 @@ export interface McpApprovalInfo extends ApprovalInfo {
 }
 
 /** One owner-supplied input of a Change. `secret` is always true: show a masked input and never keep the value. */
-export interface ChangeField { name: string; label: string; secret: true }
+export interface ChangeField {
+  name: string; label: string; secret: true;
+  /** `file`: the value is the content of a credential file (multi-line text, up to 64 KiB) that the host stores itself; a client offers a paste box or a file picker. */
+  kind?: "file";
+}
 /** A tool an app may call as a Change (`listChangeTools`), in the shape the model's `search` reports: no hard-coded dialog needed. */
 export interface ChangeTool {
   name: string;

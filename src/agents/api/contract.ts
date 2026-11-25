@@ -122,6 +122,11 @@ export const AGENT_API_CHANGES = {
   createFields: ["args", "tool"],
   decideFields: ["decision", "digest", "fields"],
   fieldKeys: ["label", "name", "secret"],
+  /** A field may carry `kind: "file"`: its value is the content of a credential file (multi-line text the host stores itself). */
+  fieldOptionalKeys: ["kind"],
+  fieldKinds: ["file"],
+  /** A `kind: "file"` value is 1 to this many bytes of UTF-8 text (not `fieldValueMaxChars`). */
+  fileValueMaxBytes: 65536,
   /** Each supplied value is a string of 1 to this many characters; a change declares at most `fieldsMax` fields. */
   fieldValueMaxChars: 8192,
   fieldsMax: 8,

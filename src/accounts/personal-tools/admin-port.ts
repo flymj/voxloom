@@ -66,7 +66,7 @@ export function proposalOf(value: unknown, tool: string): ControlProposal | null
   // The field declarations come from the catalog, not from whoever built the proposal: a proposal that names others is not accepted.
   const spec = invocableTools().find(item => item.name === tool);
   const rawFields = spec === undefined ? [] : fieldsForToolArgs(spec, value.args);
-  const declared = rawFields.length === 0 ? [] : rawFields.map(field => ({ name: field.name, label: field.label, secret: true as const }));
+  const declared = rawFields.length === 0 ? [] : rawFields.map(field => ({ name: field.name, label: field.label, secret: true as const, ...(field.kind === "file" ? { kind: "file" as const } : {}) }));
   if (JSON.stringify(Array.isArray(value.fields) ? value.fields : []) !== JSON.stringify(declared)) return null;
   return { tool, args: value.args, summary: value.summary, items, ...(declared.length === 0 ? {} : { fields: declared }), ...(typeof value.agentId === "string" ? { agentId: value.agentId } : {}) };
 }

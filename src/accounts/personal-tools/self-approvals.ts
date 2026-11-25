@@ -78,7 +78,7 @@ export interface FrozenControlCall {
   fields?: ChangeField[];
 }
 /** One input the owner supplies when approving a Change. The value is never part of any record or view. */
-export interface ChangeField { name: string; label: string; secret: true }
+export interface ChangeField { name: string; label: string; secret: true; kind?: "file" }
 export interface FrozenSelfChange {
   kind: SelfApprovalKind;
   /** Present exactly for kind `control_tool`; such a change needs no classifier items. */
@@ -320,7 +320,7 @@ export class SelfApprovals {
     const origin = input.origin ?? "model";
     const time = this.#now();
     this.#sweep(time);
-    const fields: ChangeField[] = (control?.fields ?? []).slice(0, OWNER_FIELDS_MAX).map(field => ({ name: field.name, label: field.label.replace(CONTROL, " ").slice(0, 80), secret: true as const }));
+    const fields: ChangeField[] = (control?.fields ?? []).slice(0, OWNER_FIELDS_MAX).map(field => ({ name: field.name, label: field.label.replace(CONTROL, " ").slice(0, 80), secret: true as const, ...(field.kind === "file" ? { kind: "file" as const } : {}) }));
     const patchJson = JSON.stringify(input.change.patch);
     for (const record of this.#records.values()) {
       if (record.userId === input.userId && record.requestId === input.requestId && record.state === "pending" && time < record.expiresAt
