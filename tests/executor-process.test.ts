@@ -20,8 +20,10 @@ const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) { try { await fn(); } catch { /* best effort */ } } });
 const tick = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 async function until(check: () => boolean, ms = 20_000): Promise<void> {
-  const end = Date.now() + ms;
-  while (!check()) { if (Date.now() > end) throw new Error("timeout"); await tick(10); }
+  // Monotonic clock: on a shared, paused or load-starved machine Date.now() can jump by minutes while the test itself ran seconds
+  // (observed: fixture start "timed out" after 60s inside a test that bun measured at 8.5s).
+  const end = performance.now() + ms;
+  while (!check()) { if (performance.now() > end) throw new Error("timeout"); await tick(10); }
 }
 const tmp = (prefix: string) => { const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix))); cleanup.push(() => rmSync(dir, { recursive: true, force: true })); return dir; };
 
