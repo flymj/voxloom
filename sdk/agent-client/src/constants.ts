@@ -34,9 +34,14 @@ export const BUNDLE_KNOWLEDGE_MODES = ["none", "describe"] as const;
  */
 export const CLIENT_ERROR_CODES = ["unsupported"] as const;
 /** Group chat (`capabilities.groups`): what the server's contract lists. A client ignores a type it does not know. */
-export const GROUP_EVENT_TYPES = ["group.created", "group.deleted", "home.moved", "member.joined", "member.left", "member.removed", "message.deleted", "message.edited", "message.posted", "pin.added", "pin.proposed", "pin.rejected", "pin.removed", "settings.changed", "turn.ended", "turn.granted", "turn.waiting"] as const;
+export const GROUP_EVENT_TYPES = ["file.removed", "group.created", "group.deleted", "home.moved", "member.joined", "member.left", "member.removed", "message.deleted", "message.edited", "message.posted", "pin.added", "pin.proposed", "pin.rejected", "pin.removed", "settings.changed", "turn.ended", "turn.granted", "turn.waiting"] as const;
 /** Named by the design, not produced by this version. */
-export const GROUP_RESERVED_EVENT_TYPES = ["file.removed", "member.declined", "member.invited", "reaction.set", "role.changed"] as const;
+export const GROUP_RESERVED_EVENT_TYPES = ["member.declined", "member.invited", "reaction.set", "role.changed"] as const;
+/** Group files (`capabilities.groupFiles`, SDK 1.4.21): the values the server's contract lists. */
+export const GROUP_FILE_KINDS = ["file", "image"] as const;
+export const GROUP_FILE_RETENTIONS = ["30d", "90d", "forever"] as const;
+export const GROUP_BLOB_STATES = ["expired", "held", "partial", "remote", "removed"] as const;
+export const GROUP_FILE_LIMITS = { perMessageMax: 10, nameMaxChars: 255, thumbMaxBytes: 49_152, thumbMaxSide: 1_024, chunkMaxBytes: 8_388_608 } as const;
 /** Group memory (`capabilities.groupMemory`, SDK 1.4.20): the values the server's contract lists. */
 export const GROUP_MEMORY_SETTINGS = ["may_be_learnt", "stays_here"] as const;
 export const GROUP_PROMOTE_SETTINGS = ["ask", "auto", "never"] as const;

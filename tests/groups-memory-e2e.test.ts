@@ -80,13 +80,7 @@ async function boot(modelUrl: string) {
     { providerId: "fixture", label: "Fixture", baseUrl: modelUrl, apiKey: "sk-live-UPSTREAM-KEY-g3-memory-0123456789abcdef", apiFormat: "openai", models: ["model"], sharedModels: ["model"] },
   ] });
   const paths = resolvePaths(root);
-  // The Dream runs on the console's own in-process Runtime: its model catalog names the scripted model (the executor child gets its own from the provisions).
-  mkdirSync(paths.runtimeDataDir, { recursive: true });
-  writeFileSync(join(paths.runtimeDataDir, "runtime-models.json"), JSON.stringify({
-    schema_version: "flyclaw.runtime.models.v1",
-    providers: { fixture: { label: "Fixture", base_url: modelUrl, api_key: "sk-live-UPSTREAM-KEY-g3-memory-0123456789abcdef" } },
-    catalog: { "fixture.model": { id: "fixture.model", provider: "fixture", model: "model", label: "Fixture", capabilities: ["text_generation"] } },
-  }));
+  // No runtime file is written by hand: the console's in-process Runtime (the Dream's judge) must get the models from the provisions itself.
   let stop!: () => void;
   const shutdown = new Promise<void>(resolve => { stop = resolve; });
   const ready = Promise.withResolvers<UpReady>();

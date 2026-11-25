@@ -82,7 +82,7 @@ import { McpEntryStore, mcpEntryInputSchema, type McpEntryDeclaration, type McpE
 import { isShareLevel, shareLevelRank } from "../../share-source.ts";
 import type { PersonalPluginHttpService } from "./plugin-http-contract.ts";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { API_CONVERSATION_ID, apiConversationOf, apiConversationSessionKey, apiConversationSourceId } from "./api-conversation.ts";
 import { contentDigest, decide } from "./attention-policy.ts";
 import { destinationKey } from "./attention-store.ts";
@@ -112,7 +112,7 @@ import { AGENT_CALL_LIMITS, DEFAULT_AGENT_CALL_LIMITS } from "./agent-call-limit
 import { AGENT_CALL_ERROR_CODES, AgentCallError, agentCallInvocationSchema, agentCallResultSchema, isTerminalCallState, type AgentCallErrorCode, type AgentCallOperation, type AgentCallResult, type DryRunBlockedWrite } from "./agent-call-protocol.ts";
 import { checkTeam as checkTeamFacts, type TeamCheckResult } from "./team-check.ts";
 import { resolveAdmissionTeam, type TeamAdmissionDeps } from "./team-admission.ts";
-import { buildPersonalAgentRun, callLimitsInstruction, loadTenantAgentDefinition, renderTeamInstruction, resolveDispatchModel, type PersonalAgentLoader, type PersonalTeamContext, type ResultDeliveryHint } from "./agent-run.ts";
+import { buildPersonalAgentRun, callLimitsInstruction, loadTenantAgentDefinition, renderTeamInstruction, modelTakesImages, resolveDispatchModel, type PersonalAgentLoader, type PersonalTeamContext, type ResultDeliveryHint } from "./agent-run.ts";
 import { PersonalControlError, PersonalControlStore, type PersonalRunScope } from "./control-store.ts";
 import { catalogAction, fail, guarded, shareLevelOfAction } from "./control-validation.ts";
 import { preparePersonalAction } from "./actions.ts";
@@ -179,7 +179,12 @@ import { DINGTALK_MESSAGE_OPERATIONS, dingTalkMessageArgsSchema, dingTalkMessage
 import { invokeAgentSkills, type InvokeAgentSkills } from "./self-skills.ts";
 import { AWAITING_APPROVAL_MESSAGE, SELF_CONFIG_KEYS, type SelfAwaitingApproval, type SelfUpdateConfigResult } from "./self-protocol.ts";
 import { proposeCreateAgentArgsSchema, proposeDeleteAgentArgsSchema } from "./self-protocol.ts";
-import { assertAgentWorkspacePathAllowed } from "../../workspaces/agent-workspaces.ts";
+import { agentHomePath, assertAgentWorkspacePathAllowed } from "../../workspaces/agent-workspaces.ts";
+import { resolveShareSource } from "../../groups/share-path.ts";
+import { GroupError } from "../../groups/model.ts";
+import type { Attachment } from "../../groups/model.ts";
+import type { GroupSharePort } from "../../groups/share-path.ts";
+import { groupShareArgsSchema } from "./self-protocol.ts";
 import { A2aCallAdapter, type A2aAttachment } from "./a2a-client.ts";
 import { A2aDirectRunner, type A2aDirectTarget } from "./a2a-direct-runner.ts";
 import { A2aDirectStore } from "./a2a-direct-store.ts";
@@ -968,6 +973,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #personalMemory: PersonalToolsServiceOptions["personalMemory"];
   /** Group chat G3: what the log says about a group turn (provenance of notes) and the pins of a group. Set by the console once the group service exists. */
   #groupMemory: GroupMemoryPort | null = null;
+  #groupShare: GroupSharePort | null = null;
   #groupDirectory: GroupDirectoryPort | undefined;
   readonly #memoryDream: PersonalToolsServiceOptions["memoryDream"];
   readonly #factExtractor: FactExtractorPort | null;
@@ -1440,6 +1446,7 @@ export class PersonalToolsService implements PersonalHttpService {
     // The run's own personal memory store was bound at start (feature on, not group-sourced, not delegated, not a dry run).
     if ((tracked?.personal !== undefined || tracked?.groupMemory !== undefined) && tracked.sharedPlugins == null && !this.#rehearsal && this.personalMemoryService() !== null && !this.#mcpEntries.isGuest(principalAccountId(tracked.authority))) {
       for (const op of MEMORY_OPERATIONS) ops.add(op);
+      if (tracked.groupMemory !== undefined && this.#groupShare !== null) ops.add("group_share");
     }
     if (tracked?.sharedPlugins != null) {
       ops.delete("update_config");
@@ -1763,6 +1770,12 @@ export class PersonalToolsService implements PersonalHttpService {
   hostOptions(): PersonalHostOptions | null { return this.#hostOptions; }
   ownerMessageReceipt(userId: string, requestId: string, key: string): import("./owner-message.ts").Receipt | null {
     return this.#ownerMessages?.receipt(userId, requestId, key) ?? null;
+  }
+  /** G4: whether the model the owner's Agent is configured with takes images (a group turn or a run gives it images only when it does). */
+  agentTakesImages(owner: string, ref: { ownerAccountId: string; agentId: string }): boolean {
+    if (this.#execution === null) return false;
+    const agent = (this.#execution.loadAgent ?? loadTenantAgentDefinition)(this.#execution.paths, { ownerAccountId: ref.ownerAccountId, agentId: ref.agentId, revision: 0 });
+    return agent !== null && agent !== undefined && agent.enabled && agent.kind === "local" && modelTakesImages(this.#execution.paths, owner, agent.modelId);
   }
   twinMonitorModel(owner: string, agentId: string): MonitorModelResolution | null {
     if (this.#execution === null) return null;
@@ -2302,10 +2315,15 @@ export class PersonalToolsService implements PersonalHttpService {
    * (same Agent, no other run in progress) and the admission run in one synchronous step, so two concurrent submits
    * cannot both pass it; the executor's one-live-run-per-session rule stays the backstop.
    */
-  async createTask(userId: string, input: PersonalTaskCreateInput, provider: "web" | "mcp" = "web", options?: { conversation?: string; agentApi?: { management: true }; groupChat?: { groupId: string; grantSeq?: number } }): Promise<PersonalTaskView> {
+  async createTask(userId: string, input: PersonalTaskCreateInput, provider: "web" | "mcp" = "web", options?: { conversation?: string; agentApi?: { management: true }; groupChat?: { groupId: string; grantSeq?: number }; /** Vision input of the run (the Agent API's `images`, a group turn's images); only a plain "mcp" admission carries it. */ images?: readonly RuntimeImageAttachment[] }): Promise<PersonalTaskView> {
     const { files: rawFiles, ...rest } = input;
     const files = rawFiles?.length ? taskFiles(rawFiles) : [];
     if (files.length > 0 && provider !== "mcp") fail("INVALID_INPUT");
+    let images: readonly RuntimeImageAttachment[] | undefined;
+    if (options?.images?.length) {
+      if (provider !== "mcp" || this.#rehearsal) fail("INVALID_INPUT");
+      try { images = taskImages(options.images); } catch { fail("INVALID_INPUT"); }
+    }
     const conversation = options?.conversation;
     // Recorded only by the Agent API door (task-ops submitTask); only a plain "mcp" admission can carry it.
     const agentApi = options?.agentApi;
@@ -2328,7 +2346,7 @@ export class PersonalToolsService implements PersonalHttpService {
       return { policy, source: { provider, connectionScope: (this.#rehearsal ? REHEARSAL_SCOPE_PREFIX : "") + (provider === "mcp" ? `mcp:${userId}` : `web:${userId}`),
         conversationId: conversation !== undefined ? apiConversationSourceId(conversation) : provider === "mcp" ? `mcp:${userId}` : userId, messageId,
         ...(agentApi === undefined ? {} : { agentApi }), ...(groupChat === undefined ? {} : { groupChat }) } };
-    }, session, undefined, undefined, files.length > 0 ? { files } : undefined);
+    }, session, undefined, images, files.length > 0 ? { files } : undefined);
   }
 
   /**
@@ -3501,6 +3519,8 @@ export class PersonalToolsService implements PersonalHttpService {
   /** The console builds the tenant client after this service; until it is set, voxloom_admin reports `unavailable`. */
   setAdmin(wiring: AdminWiring): void { this.#admin = wiring; }
   setGroupMemory(port: GroupMemoryPort | null): void { this.#groupMemory = port; }
+  /** G4: what the engine's group chat offers an Agent that shares a file into a room (`agent_self.group_share`). */
+  setGroupShare(port: GroupSharePort | null): void { this.#groupShare = port; }
   /** Group chat G3: what the owner's group-memory decisions need to know about a group. Set before the first memory call. */
   setGroupDirectory(directory: GroupDirectoryPort | null): void { this.#groupDirectory = directory ?? undefined; this.#memoryService = undefined; }
   /**
@@ -4258,6 +4278,60 @@ export class PersonalToolsService implements PersonalHttpService {
     const render = (text: string): string => text.startsWith("关于你自己\n") ? this.#selfSection(tracked) : text;
     return { ...input, instructions: input.instructions.map(render),
       ...(input.instructionBlocks === undefined ? {} : { instructionBlocks: input.instructionBlocks.map(block => ({ ...block, text: render(block.text) })) }) };
+  }
+
+  /**
+   * agent_self.group_share (G4): an Agent puts a file of its own into the room, attached to its reply of this turn. The file leaves its owner's machine
+   * for a room with other people, so it is the owner's call every time: the bytes are first held aside (the group's size and quota limits apply, nothing
+   * is shown to the room), the owner is asked through the run's ordinary approval (the turn waits, `turn.waiting`), and only an approval attaches it.
+   * No standing approval applies. The path is checked against the Agent's own working directories; an artifact is one this run published.
+   */
+  async #shareIntoGroup(tracked: Tracked, request: PersonalAdmittedRequest, args: Record<string, unknown>, context: { signal: AbortSignal; deadlineAt: number | null }): Promise<Record<string, unknown>> {
+    const groupChat = request.source.groupChat;
+    if (groupChat === undefined) throw new SelfExecutionError("self_share_not_group");
+    const port = this.#groupShare;
+    const execution = this.#execution;
+    if (port === null || execution === null || tracked.groupMemory === undefined || this.#rehearsal) throw new SelfExecutionError("self_share_unavailable");
+    const parsed = groupShareArgsSchema.safeParse(args);
+    if (!parsed.success) throw new SelfExecutionError("self_invalid_input");
+    const agent = { ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId };
+    // Only the Agent's own owner can approve, so only a run the owner's account runs may ask.
+    if (principalAccountId(tracked.authority) !== agent.ownerAccountId) throw new SelfExecutionError("self_not_owner");
+    const limits = port.limits(groupChat.groupId, agent);
+    if (limits === null) throw new SelfExecutionError("self_share_unavailable");
+    if (context.signal.aborted) throw new SelfExecutionError("self_cancelled");
+    let bytes: Uint8Array; let name: string;
+    if (parsed.data.path !== undefined) {
+      const definition = (execution.loadAgent ?? loadTenantAgentDefinition)(execution.paths, { ...agent, revision: 0 });
+      if (definition === null || definition === undefined) throw new SelfExecutionError("self_share_unavailable");
+      const home = agentHomePath(execution.paths, agent.agentId);
+      const dirs = definition.workspaceDirectories.map(dir => ({ path: dir.kind === "home" ? join(home, dir.path) : dir.path, isDefault: dir.isDefault }));
+      const roots = [home, ...dirs.map(dir => dir.path)];
+      const source = resolveShareSource(roots, dirs.find(dir => dir.isDefault)?.path ?? home, parsed.data.path, limits.maxFileBytes);
+      if (!source.ok) throw new SelfExecutionError(source.reason === "denied" ? "self_share_source_denied" : source.reason === "too_large" ? "self_share_too_large" : "self_share_not_found");
+      bytes = new Uint8Array(readFileSync(source.path));
+      name = parsed.data.name ?? basename(source.path);
+    } else {
+      const artifacts = this.#artifacts;
+      const found = artifacts?.describe(tracked.requestId, parsed.data.artifact_id!) ?? null;
+      if (artifacts === null || found === null || found.kind === "json") throw new SelfExecutionError("self_share_not_found");
+      if (found.sizeBytes > limits.maxFileBytes) throw new SelfExecutionError("self_share_too_large");
+      bytes = found.kind === "text" ? new TextEncoder().encode(artifacts.readText(tracked.requestId, found.revisionId).text) : new Uint8Array(artifacts.readBytes(tracked.requestId, found.revisionId).bytes);
+      name = parsed.data.name ?? found.name;
+    }
+    let staged: Attachment;
+    try { staged = await port.stage(groupChat.groupId, agent, { name, bytes }); }
+    catch (error) {
+      if (error instanceof GroupError && error.code === "payload_too_large") throw new SelfExecutionError("self_share_too_large");
+      throw new SelfExecutionError("self_share_unavailable");
+    }
+    // Ask the owner. The run parks in `waiting_for_approval` (the group's turn is `waiting`) until the owner decides or the approval expires.
+    const summary = `把文件「${staged.name}」（${staged.mediaType}，${staged.size} 字节）发到群「${limits.groupName}」，群里所有成员都能看到`;
+    const outcome = await this.#confirmMcpTool({ runRef: tracked.requestId, serverId: "voxloom-group", tool: "share_file", argsSummary: summary, level: "high", reason: "external_send", signal: context.signal });
+    if (outcome !== "approved") { port.discard(groupChat.groupId, staged.sha256); return { status: outcome === "rejected" ? "declined" : "expired" }; }
+    if (!port.attach(groupChat.groupId, groupChat.grantSeq ?? 0, agent, staged)) { port.discard(groupChat.groupId, staged.sha256); return { status: "expired" }; }
+    this.#note(tracked, "task.group_share", "你批准了 Agent 把文件分享到群里，它会附在 Agent 这一轮的回复里", { operation: "group_share", outcome: "approved", name: staged.name, size: staged.size }, "info");
+    return { status: "shared", name: staged.name, media_type: staged.mediaType, size: staged.size };
   }
 
   /**
@@ -5236,6 +5310,7 @@ export class PersonalToolsService implements PersonalHttpService {
             this.#note(tracked, "task.self_management", "Owner 消息投递记录已更新", {operation, outcome:result.status});
             return result;
           }
+          if (operation === "group_share") return await this.#shareIntoGroup(tracked, live(), args, context);
           if ((MEMORY_OPERATIONS as readonly string[]).includes(operation)) return await this.#agentMemory(tracked, request, operation as MemoryOperation, args);
           if (operation === "twin_context") {
             if (!(await usable()) || tracked.sharedPlugins !== null || live().agent.ownerAccountId !== principalAccountId(tracked.authority)) throw new SelfExecutionError("self_unavailable");

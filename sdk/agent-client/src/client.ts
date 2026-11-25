@@ -2,7 +2,7 @@ import { API_BASE_PATH, BUNDLE_MEDIA_TYPE, SSE_EVENT_NAMES } from "./constants.t
 import { AgentApiError, errorFromResponse } from "./errors.ts";
 import { readSse } from "./sse.ts";
 import { abortError, sleep } from "./util.ts";
-import type { DreamDecisionResult, DreamReport, GroupMemorySettings, GroupPin, GroupPinState, AgentAttestation, GroupHomeInfo, GroupHomeAddress, GroupLinkGrant, GroupLinkInfo, PersonLink, PersonLinkSignature, PostGroupMessageResult, SignedPersonLink, AgentRef, CreateGroupInput, GroupEvent, GroupEventsOptions, GroupStreamMessage, GroupSummary, GroupView, PostGroupMessageInput, UpdateGroupInput, AccountEventMessage, AccountEventsOptions, A2aInvite, A2aInviteInfo, A2aPreviewResult, AgentBackend, AgentExchange, AgentInfo, ChangeInfo, ChangeTool, LibrarySkill, ChangeState, McpOAuthStartResult, McpOAuthStatus, ModelChoice, ProviderDiscoverResult, ProviderListResult, QcaOutboundDelivery, QcaOutboundReview, ScheduleInfo, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunActivity, RunView, StartRunInput } from "./types.ts";
+import type { GroupBlobDownload, GroupBlobHead, GroupBlobMeta, GroupBlobUploadResult, DreamDecisionResult, DreamReport, GroupMemorySettings, GroupPin, GroupPinState, AgentAttestation, GroupHomeInfo, GroupHomeAddress, GroupLinkGrant, GroupLinkInfo, PersonLink, PersonLinkSignature, PostGroupMessageResult, SignedPersonLink, AgentRef, CreateGroupInput, GroupEvent, GroupEventsOptions, GroupStreamMessage, GroupSummary, GroupView, PostGroupMessageInput, UpdateGroupInput, AccountEventMessage, AccountEventsOptions, A2aInvite, A2aInviteInfo, A2aPreviewResult, AgentBackend, AgentExchange, AgentInfo, ChangeInfo, ChangeTool, LibrarySkill, ChangeState, McpOAuthStartResult, McpOAuthStatus, ModelChoice, ProviderDiscoverResult, ProviderListResult, QcaOutboundDelivery, QcaOutboundReview, ScheduleInfo, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunActivity, RunView, StartRunInput } from "./types.ts";
 
 export interface AgentClientOptions {
   /** Server origin such as `http://127.0.0.1:47821`. */
@@ -27,12 +27,12 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
   const delayFor = options.retryDelayMs ?? defaultDelay;
   const authorization = { authorization: `Bearer ${options.token}` };
 
-  async function send(path: string, init: { method?: string; auth?: boolean; body?: unknown; bytes?: Uint8Array; headers?: Record<string, string>; signal?: AbortSignal }): Promise<Response> {
+  async function send(path: string, init: { method?: string; auth?: boolean; body?: unknown; bytes?: Uint8Array; contentType?: string; headers?: Record<string, string>; signal?: AbortSignal }): Promise<Response> {
     let response: Response;
     try {
       response = await doFetch(`${base}${path}`, {
         method: init.method ?? "GET",
-        headers: { ...(init.auth === false ? {} : authorization), ...(init.body === undefined ? {} : { "content-type": "application/json" }), ...(init.bytes === undefined ? {} : { "content-type": BUNDLE_MEDIA_TYPE }), ...init.headers },
+        headers: { ...(init.auth === false ? {} : authorization), ...(init.body === undefined ? {} : { "content-type": "application/json" }), ...(init.bytes === undefined ? {} : { "content-type": init.contentType ?? BUNDLE_MEDIA_TYPE }), ...init.headers },
         ...(init.body === undefined ? (init.bytes === undefined ? {} : { body: init.bytes as never }) : { body: JSON.stringify(init.body) }),
         ...(init.signal === undefined ? {} : { signal: init.signal }),
       });
@@ -223,7 +223,7 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
     startRun: async (input: StartRunInput) => (await json<{ run: RunView }>("/runs", {
       method: "POST",
       body: { agent: input.agent, input: input.input, idempotencyKey: input.idempotencyKey ?? crypto.randomUUID(),
-        ...(input.context === undefined ? {} : { context: input.context }), ...(input.files === undefined ? {} : { files: input.files }),
+        ...(input.context === undefined ? {} : { context: input.context }), ...(input.files === undefined ? {} : { files: input.files }), ...(input.images === undefined ? {} : { images: input.images }),
         ...(input.conversation === undefined ? {} : { conversation: input.conversation }),
         },
     })).run,
@@ -320,6 +320,54 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
     postGroupMessage: async (id, input: PostGroupMessageInput) => await json<PostGroupMessageResult>(`${groupPath(id)}/messages`, { method: "POST", body: input }),
     decideGroupPin: async (id, pinId, decision) => await json<{ pinId: string; state: GroupPinState; pin?: GroupPin }>(`${groupPath(id)}/pins/${encodeURIComponent(pinId)}/decision`, { method: "POST", body: { decision } }),
     removeGroupPin: async (id, pinId) => await json<{ pinId: string; state: GroupPinState }>(`${groupPath(id)}/pins/${encodeURIComponent(pinId)}`, { method: "DELETE" }),
+    putGroupBlob: async (id, sha256, range, options) => await json<GroupBlobUploadResult>(`${groupPath(id)}/blobs/${sha256}`, {
+      method: "PUT", bytes: range.bytes, contentType: "application/octet-stream", ...(options?.signal === undefined ? {} : { signal: options.signal }),
+      headers: { "content-range": `bytes ${range.start}-${range.start + range.bytes.byteLength - 1}/${range.total}` },
+    }),
+    headGroupBlob: async (id, sha256) => {
+      let response: Response;
+      try { response = await doFetch(`${base}${groupPath(id)}/blobs/${sha256}`, { method: "HEAD", headers: authorization }); }
+      catch (error) { throw new AgentApiError("unavailable", `The server could not be reached: ${error instanceof Error ? error.message : String(error)}`, 0); }
+      const state = response.headers.get("x-blob-state");
+      if (response.status === 200 || response.status === 202) {
+        return { state: (state ?? "held") as GroupBlobHead["state"], ...(response.headers.get("content-length") === null ? {} : { size: Number(response.headers.get("content-length")) }),
+          ...(response.headers.get("content-type") === null ? {} : { mediaType: response.headers.get("content-type")! }), ...(response.headers.get("x-blob-received") === null ? {} : { received: Number(response.headers.get("x-blob-received")) }) };
+      }
+      if (response.status === 404 && state === "absent") return { state: "absent" };
+      if (response.status === 404 && response.headers.get("x-blob-state") === null) { const error = await errorFromResponse(response); if (error.toolCode === "group_not_found") throw error; return { state: "absent" }; }
+      if (response.status === 404) return { state: "absent" };
+      if (response.status === 410) return { state: (state ?? "removed") as GroupBlobHead["state"] };
+      throw await errorFromResponse(response);
+    },
+    groupBlobMeta: async (id, sha256) => await json<GroupBlobMeta>(`${groupPath(id)}/blobs/${sha256}/meta`),
+    getGroupBlob: async (id, sha256, range, options) => {
+      const response = await send(`${groupPath(id)}/blobs/${sha256}`, { ...(range === undefined ? {} : { headers: { range: `bytes=${range.start}-${range.end ?? ""}` } }), ...(options?.signal === undefined ? {} : { signal: options.signal }) });
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      const content = /^bytes (\d+)-(\d+)\/(\d+)$/u.exec(response.headers.get("content-range") ?? "");
+      return { status: response.status === 206 ? 206 : 200, bytes, mediaType: response.headers.get("content-type") ?? "application/octet-stream", size: content === null ? bytes.byteLength : Number(content[3]),
+        ...(content === null ? {} : { range: { start: Number(content[1]), end: Number(content[2]) } }) };
+    },
+    removeGroupFile: async (id, messageSeq, sha256) => await json<{ eventId: string; state: "removed" | "pending"; replayed: boolean }>(`${groupPath(id)}/messages/${messageSeq}/attachments/${sha256}`, { method: "DELETE" }),
+    uploadGroupBlob: async function (this: AgentBackend, id, bytes, uploadOptions) {
+      const digest = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes as unknown as ArrayBuffer)), byte => byte.toString(16).padStart(2, "0")).join("");
+      const chunk = Math.min(8 * 1024 * 1024, Math.max(1, uploadOptions?.chunkBytes ?? 4 * 1024 * 1024));
+      const head = await this.headGroupBlob!(id, digest);
+      if (head.state === "held") return { sha256: digest, state: "complete", size: bytes.byteLength, replayed: true };
+      let offset = head.state === "partial" ? Math.min(head.received ?? 0, bytes.byteLength) : 0;
+      for (let attempts = 0; ; attempts += 1) {
+        const end = Math.min(bytes.byteLength, offset + chunk);
+        try {
+          const result = await this.putGroupBlob!(id, digest, { bytes: bytes.subarray(offset, end), start: offset, total: bytes.byteLength }, uploadOptions?.signal === undefined ? undefined : { signal: uploadOptions.signal });
+          if (result.state === "complete") return result;
+          offset = result.received ?? end;
+        } catch (error) {
+          // A wrong offset says where the engine is: go on from there (a few times), anything else is the caller's.
+          const received = error instanceof AgentApiError ? error.details?.received : undefined;
+          if (error instanceof AgentApiError && error.toolCode === "offset_mismatch" && typeof received === "number" && attempts < 4) { offset = received; continue; }
+          throw error;
+        }
+      }
+    },
     dreamReport: async agent => (await json<{ report: DreamReport }>(`${agentPath(agent)}/dream-report`)).report,
     decideDream: async (agent, input) => await json<DreamDecisionResult>(`${agentPath(agent)}/dream-report/decisions`, { method: "POST", body: input }),
     groupMemorySettings: async (agent, groupId) => (await json<{ settings: GroupMemorySettings }>(`${agentPath(agent)}/groups/${encodeURIComponent(groupId)}/memory`)).settings,

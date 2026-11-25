@@ -126,6 +126,16 @@ export function supportsGroupLinks(meta: Meta): boolean {
   return meta?.capabilities?.groupLinks === true && typeof meta.engine?.id === "string";
 }
 
+/** True when the server takes files and images in groups (`groupFiles`, SDK 1.4.21). */
+export function supportsGroupFiles(meta: Meta): boolean {
+  return meta?.capabilities?.groupFiles === true;
+}
+
+/** True when `POST /runs` takes `images` (`runImages`, SDK 1.4.21). */
+export function supportsRunImages(meta: Meta): boolean {
+  return meta?.capabilities?.runImages === true;
+}
+
 /** True when the server keeps group learning apart from the Agent's memory and offers pins and the Dream report's group sections (`groupMemory`, SDK 1.4.20). */
 export function supportsGroupMemory(meta: Meta): boolean {
   return meta?.capabilities?.groupMemory === true;

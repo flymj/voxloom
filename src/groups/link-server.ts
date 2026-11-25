@@ -7,12 +7,15 @@
  *   POST /groups/:id/proposals   {proposals: [...]}         events the member's people and Agents authored, signed by that engine
  *   POST /groups/:id/heartbeat   {headSeq}                  presence; the home calls an engine offline 60 s after its last one
  *   POST /groups/:id/live        {frames: [...]}            typing and deltas of the engine's running Agents, relayed, never logged
+ *   HEAD|GET|PUT /groups/:id/blobs/:sha256                  G4: files of the group, ranged and hash-verified both ways (a member engine uploads what its people
+ *                                                          attach before the home logs the message; a replica downloads on first read). See blob-http.ts.
  *
  * Authentication is a bearer token minted by this home for one (group, member engine) and scoped to that group; it is revoked when the engine's
  * last member leaves the group. Nothing here is served to a browser: the origin is reached by engines only.
  */
 import { GroupError, type GroupEvent, type LiveFrame } from "./model.ts";
 import type { GroupService } from "./service.ts";
+import { handleBlobRequest } from "./blob-http.ts";
 
 export const GROUP_LINK_PATH = "/api/group-link/v1";
 const SECURITY_HEADERS = { "cache-control": "no-store", "x-content-type-options": "nosniff" } as const;
@@ -45,12 +48,18 @@ export function createGroupLinkHandler(service: GroupService): (request: Request
     if (!url.pathname.startsWith(`${GROUP_LINK_PATH}/`)) return null;
     try {
       const parts = url.pathname.slice(GROUP_LINK_PATH.length).split("/").slice(1).map(part => { try { return decodeURIComponent(part); } catch { return "\u0000"; } });
-      if (parts.length !== 3 || parts[0] !== "groups" || !/^[A-Za-z0-9_-]{26}$/u.test(parts[1]!)) return failure(404, "not_found", "Not found.");
+      if (parts[0] !== "groups" || !/^[A-Za-z0-9_-]{26}$/u.test(parts[1] ?? "") || !(parts.length === 3 || (parts.length === 4 && parts[2] === "blobs"))) return failure(404, "not_found", "Not found.");
       const groupId = parts[1]!;
       const action = parts[2]!;
       const raw = /^Bearer ([^\s]+)$/u.exec(request.headers.get("authorization") ?? "")?.[1];
       const engineId = raw === undefined ? null : service.linkAuth(raw, groupId);
       if (engineId === null) return failure(401, "unauthorized", "A live group link token for this group is required.", "token_refused");
+      if (action === "blobs") {
+        const sha256 = parts[3]!;
+        if (!/^[0-9a-f]{64}$/u.test(sha256)) return failure(400, "invalid_request", "The blob name must be a SHA-256.", "invalid_sha256");
+        return await handleBlobRequest(request, service, { kind: "engine", engineId }, groupId, sha256, false);
+      }
+      if (parts.length !== 3) return failure(404, "not_found", "Not found.");
       const only = (method: string): void => { if (request.method !== method) throw new GroupError("invalid_request", "method_not_allowed", `${method} is required.`); };
       if (action === "join") {
         only("POST");

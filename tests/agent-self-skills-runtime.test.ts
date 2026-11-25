@@ -28,7 +28,7 @@ test("readonly Agent knows its Skill directory, installs for its next Run, and p
   const registry = Registry.open(paths.registryDb);
   const a = registry.createAgent({ displayName: "Alpha", modelId: "fixture:model" });
   const b = registry.createAgent({ displayName: "Bravo", modelId: "fixture:model" });
-  const source = join(root, "source", "research");
+  const source = join(paths.root, "projects", "research"); // local sources are accepted only inside the data root (projects, Agent home, skill-sources)
   mkdirSync(source, { recursive: true });
   writeFileSync(join(source, "SKILL.md"), "---\nname: research\ndescription: Research helper\n---\nSELF_INSTALLED_RESEARCH instructions\n");
   writeFileSync(join(source, "guide.md"), "SELF_INSTALLED_RESEARCH resource\n");

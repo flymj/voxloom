@@ -19,7 +19,7 @@ export interface DreamDecideResult { reportId: string; results: DecisionResult[]
 /** What the owner's memory service needs to know about a group; supplied by the host that holds the group log. */
 export interface GroupDirectoryPort {
   /** Null when the group is unknown here; `gone` when it was deleted or the Agent is no longer a member. */
-  info(groupId: string, agent: { ownerAccountId: string; agentId: string }): { policy: GroupMemoryPolicy; gone: boolean; labelOf?: (ref: import("../groups/model.ts").MemberRef) => string } | null;
+  info(groupId: string, agent: { ownerAccountId: string; agentId: string }): { policy: GroupMemoryPolicy; gone: boolean; labelOf?: (ref: import("../groups/model.ts").MemberRef) => string; attachmentPrivate?: (provenance: import("./group-meta.ts").GroupProvenance) => boolean } | null;
 }
 export class GroupMemoryError extends Error {
   constructor(readonly code: "invalid_arguments" | "not_found" | "invalid_state", message: string) { super(message); this.name = "GroupMemoryError"; }
@@ -66,6 +66,7 @@ export class GroupMemoryAdmin {
       const info = this.#directory?.info(candidate.groupId, { ownerAccountId: scope.accountId, agentId: scope.agentId }) ?? null;
       const promoted = promoteCandidate(l2, candidate, {
         ...scope, mode: "probation", groupPolicy: info === null || info.gone ? null : info.policy, promote: store.settings(candidate.groupId).promote, now,
+        ...(info?.attachmentPrivate === undefined ? {} : { attachmentPrivate: info.attachmentPrivate }),
         authorLabels: (candidate.provenance?.authors ?? []).filter(a => !(a.kind === "human" && a.accountId === scope.accountId)).map(a => info?.labelOf?.(a) ?? (a.kind === "human" ? a.accountId : a.agentId)),
       });
       if (!promoted.ok) { results.push({ ...base, ok: false, error: promoted.reason }); continue; }

@@ -12,6 +12,7 @@ import type { GroupAgentInfo, GroupDirectory, GroupTurnPort, TurnPoll } from "./
 import { TurnRefused } from "./service.ts";
 import { groupMemoryOf, memberKey, TURN_DETAIL_MAX_CHARS } from "./model.ts";
 import type { GroupInfo } from "../dream/group-dream.ts";
+import { privateAttachmentSeqs } from "./attachments.ts";
 import type { GroupMemoryPort } from "../memory/group-notebook.ts";
 
 const reasonOf = (error: unknown): { outcome: "unavailable" | "failed"; reason: string } => {
@@ -90,12 +91,14 @@ export function createGroupTurnPort(deps: { service: PersonalToolsService; agent
     }
   };
   return {
+    supportsImages: (accountId, agent) => service.agentTakesImages(accountId, agent),
     async start(input) {
       // A QCA Agent is no catalog Agent: it resolves only as the account's own connected target.
       if (agents.get(input.accountId, input.agent) === null && service.qcaGroupTarget(input.accountId, input.agent) !== null) return await qcaStart(input);
       try {
         const view = await submitTask(service, agents, { userId: input.accountId }, {
-          ref: input.agent, input: input.input, idempotencyKey: input.idempotencyKey, uploads: [], conversation: input.conversation, groupChat: { groupId: input.groupId, grantSeq: input.grantSeq },
+          ref: input.agent, input: input.input, idempotencyKey: input.idempotencyKey, uploads: input.files ?? [], conversation: input.conversation, groupChat: { groupId: input.groupId, grantSeq: input.grantSeq },
+          ...(input.images === undefined ? {} : { images: input.images }),
         });
         return { runId: view.request.requestId };
       } catch (error) {
@@ -169,6 +172,8 @@ export function createGroupMemoryDirectory(groups: { store(): import("./store.ts
     return {
       groupId, name: state.name, policy: groupMemoryOf(state.settings), gone: state.deleted || !member, lastActiveAt: last?.at ?? state.createdAt,
       labelOf: ref => state.members.find(m => memberKey(m.ref) === memberKey(ref))?.handle ?? (ref.kind === "human" ? ref.accountId : ref.agentId),
+      // G4: a note that rests on a message with an attachment its poster marked private is never promoted.
+      attachmentPrivate: provenance => { const seqs = privateAttachmentSeqs(store.events(groupId)); return provenance.seqs.some(seq => seqs.has(seq)); },
     };
   };
   return { info, gone: (groupId, agent) => { const found = info(groupId, agent); return found === null ? null : found.gone; } };

@@ -354,3 +354,36 @@ export function buildPersonalAgentRun(options: {
     },
   };
 }
+
+const entryTakesImages = (entry: unknown): boolean => {
+  if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return false;
+  const row = entry as Record<string, unknown>;
+  if (typeof row.supports_vision === "boolean") return row.supports_vision;
+  return Array.isArray(row.capabilities) && row.capabilities.some(capability => typeof capability === "string" && ["image_input", "vision"].includes(capability.toLowerCase()));
+};
+
+/**
+ * Whether the model an Agent is configured with takes images as input, read from the catalog the Agent's runs are dispatched with (the owner's
+ * applied catalog, the shared catalog, or the owner's private route) by the same rule the Runtime applies (`supports_vision`, else the capabilities
+ * `image_input` / `vision`). False when the model cannot be resolved: an image is then described in text, never sent.
+ */
+export function modelTakesImages(paths: VoxLoomPaths, ownerAccountId: string, configuredModelId: string): boolean {
+  let resolved: ReturnType<typeof resolveDispatchModel>;
+  try { resolved = resolveDispatchModel(paths, ownerAccountId, configuredModelId); } catch { return false; }
+  if (resolved.privateRoute !== null) return entryTakesImages(resolved.privateRoute.entry);
+  const file = tenantRegistryFile(paths, ownerAccountId) ?? (paths.root.endsWith(join("users", ownerAccountId)) ? paths.registryDb : null);
+  const tenantRoot = file === null ? null : dirname(file);
+  const platformRoot = tenantRoot !== null && basename(dirname(tenantRoot)) === "users" ? dirname(dirname(tenantRoot)) : paths.root;
+  const catalogs: unknown[] = [];
+  for (const root of [tenantRoot, platformRoot]) {
+    if (root === null) continue;
+    try { catalogs.push((JSON.parse(readFileSync(join(root, "runtime", "runtime-models.json"), "utf8")) as { catalog?: unknown }).catalog); } catch { /* none here */ }
+  }
+  try { catalogs.push(buildExecutorModelConfig(platformRoot).runtimeModels.catalog); } catch { /* no shared catalog */ }
+  for (const catalog of catalogs) {
+    if (typeof catalog !== "object" || catalog === null || Array.isArray(catalog)) continue;
+    const entry = (catalog as Record<string, unknown>)[resolved.modelId];
+    if (entry !== undefined) return entryTakesImages(entry);
+  }
+  return false;
+}

@@ -1,4 +1,4 @@
-import { MEMORY_OPERATIONS, memoryGetResultSchema, memoryNoteResultSchema, memorySearchResultSchema, ownerMessageResultSchema, twinContextResultSchema } from "../accounts/personal-tools/self-protocol.ts";
+import { GROUP_FILE_OPERATIONS, MEMORY_OPERATIONS, groupShareResultSchema, memoryGetResultSchema, memoryNoteResultSchema, memorySearchResultSchema, ownerMessageResultSchema, twinContextResultSchema } from "../accounts/personal-tools/self-protocol.ts";
 import { inProcess } from "@aerie/agent-core";
 import type { ZodError } from "zod";
 import { DINGTALK_MESSAGE_OPERATIONS, dingTalkMessageResultSchema } from '../accounts/personal-tools/dingtalk-message-protocol.ts';
@@ -26,6 +26,11 @@ const messages: Record<SelfErrorCode, string> = {
   self_memory_unavailable: "本次运行没有可用的个人记忆（例如群内任务不使用个人记忆）。",
   self_memory_budget: "本次运行的记忆操作次数已达上限（搜索 8 次、读取 8 次、记录 5 条）；请基于已有结果继续。",
   self_memory_not_found: "没有找到这条记忆（可能已被忘记或不可查看）。",
+  self_share_not_group: "group_share 只能在群聊运行中使用。",
+  self_share_source_denied: "只能分享你自己的工作目录（或本次运行发布的成果）里的普通文件；这个路径不在其中。",
+  self_share_not_found: "没有找到要分享的文件。",
+  self_share_too_large: "这个文件超过了本群允许的单个文件大小（或群的空间已满），没有分享。",
+  self_share_unavailable: "此部署暂不能向群里分享文件。",
   self_destination_unsupported: "本次运行无法绑定钉钉会话；请查看 reason 和 supported，task_page 的结果只在 Console 任务页。",
   self_schedule_forbidden: "只有本群当前共享身份的所有者才能创建、修改或恢复向本群投递的定时任务；暂停、删除或改回任务页始终可以。",
   self_schedule_not_found: "未找到你的定时任务，可能已删除。",
@@ -162,7 +167,7 @@ export function selfBindingForDispatch(input: {
   return {
     schema_version: "flyclaw.runtime.host-capability-binding.v1",
     subject_id: `voxloom.personal:${input.clientRequestId}`, subject_revision: input.instructionRevision,
-    grants: [{ provider_id: SELF_PROVIDER_ID, operations: ["send_owner_message", "twin_context", "describe", "update_config", "propose_create_agent", "propose_delete_agent", ...SCHEDULE_OPERATIONS, ...MCP_OPERATIONS, ...DINGTALK_MESSAGE_OPERATIONS, ...(input.memory === true ? MEMORY_OPERATIONS : [])] }],
+    grants: [{ provider_id: SELF_PROVIDER_ID, operations: ["send_owner_message", "twin_context", "describe", "update_config", "propose_create_agent", "propose_delete_agent", ...SCHEDULE_OPERATIONS, ...MCP_OPERATIONS, ...DINGTALK_MESSAGE_OPERATIONS, ...(input.memory === true ? [...MEMORY_OPERATIONS, ...GROUP_FILE_OPERATIONS] : [])] }],
   };
 }
 
@@ -272,6 +277,10 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
         description: "查看一个 MCP 服务（server_id 取自 mcp_list）的工具及分级：read（直接调用）、write（调用前暂停，等用户在钉钉回复「确认 CODE」，可能被拒绝或超时）、denied（被隐藏，无法调用）。只含名称、分级和简短说明。上游不可用时返回固定错误码。",
         parameters: { type: "object", additionalProperties: false, required: ["server_id"], properties: { server_id: { type: "string", minLength: 1, maxLength: 64 } } },
       },
+      group_share: {
+        description: "群聊运行专用：把你自己的一个文件分享到这个群，附在你这次回复的消息里（群里所有成员都能看到）。给 path（你工作目录里的文件）或 artifact_id（本次运行用 agent_artifacts 发布的成果）之一，name 可选。文件会离开所有者的机器进入群，所以所有者必须先批准：本调用会等待所有者的决定，返回 shared（已批准，会附在回复里）、declined（被拒绝）或 expired（没有及时决定）。被拒绝或过期后不要再试，用文字告诉群里。同一个文件重试保持同一 idempotency_key。",
+        parameters: { type: "object", additionalProperties: false, required: ["idempotency_key"], properties: { path: { type: "string", minLength: 1, maxLength: 1024 }, artifact_id: { type: "string", minLength: 1, maxLength: 200 }, name: { type: "string", minLength: 1, maxLength: 255 }, idempotency_key: { type: "string", pattern: "^[A-Za-z0-9_-]{1,64}$" } } },
+      },
     },
     async invoke(context, operation, args) {
       if (context.signal.aborted) throw refusal("self_cancelled");
@@ -303,6 +312,7 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
           : invocation.data.operation === "memory_search" ? memorySearchResultSchema
           : invocation.data.operation === "memory_get" ? memoryGetResultSchema
           : invocation.data.operation === "memory_note" ? memoryNoteResultSchema
+          : invocation.data.operation === "group_share" ? groupShareResultSchema
           : invocation.data.operation === "describe" ? selfDescribeResultSchema
           : invocation.data.operation === "update_config" ? selfUpdateConfigResultSchema
           : invocation.data.operation === "propose_create_agent" || invocation.data.operation === "propose_delete_agent" ? lifecycleProposalResultSchema

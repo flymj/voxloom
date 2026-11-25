@@ -18,7 +18,7 @@ import {
   planPlatformModels,
   type ModelReference,
 } from "./platform-model-plan.ts";
-import { readProvisionsRoot, type VoxLoomProvisions } from "./provisions.ts";
+import { isSharedProvider, readProvisionsRoot, type VoxLoomProvisions } from "./provisions.ts";
 import { tenantRegistryFile } from "../chat/directory.ts";
 import { resolvePaths } from "./paths.ts";
 import { readManagedModelBindings } from "../accounts/provision-connection.ts";
@@ -626,4 +626,32 @@ export async function assertPlatformModelsReady(
     ...(runtimeConfig ? { runtimeConfig } : {}),
   });
   if (status.state !== "applied") throw Error("platform_models_pending");
+}
+
+/**
+ * A root whose models were never put under platform projection (every fresh `voxloom up`) has no one writing `runtime/runtime-models.json` for the console's
+ * in-process Runtime, so a completion made on the console side (the Dream's judge, memory extraction, summaries) could not name any model the owner added through
+ * `add_model_provider`; only the supervised executor got the catalog (over its link, from `buildExecutorModelConfig`). This puts the same models, with the real
+ * provider address and key (the in-process Runtime calls the provider itself), into the Runtime's data directory, and again after every provisions write.
+ * Managed roots are left to {@link syncPlatformModels}. Nothing is written when there is no shared model, so a hand-made catalog is never replaced by an empty one.
+ */
+export async function syncUnmanagedRuntimeModels(root: string): Promise<"applied" | "unchanged" | "skipped"> {
+  if (process.env.VOXLOOM_ACCOUNT_WORKER === "1" || readState(root)) return "skipped";
+  const provisions = readProvisionsRoot(root);
+  const shared = new Set(provisions.providers.filter(provider => isSharedProvider(provider)).map(provider => provider.providerId));
+  if (shared.size === 0) return "skipped";
+  const { buildExecutorModelConfig } = await import("../executor/link-server.ts");
+  const catalog = structuredClone(buildExecutorModelConfig(root).runtimeModels.catalog) as Record<string, Record<string, unknown>>;
+  const providers = Object.fromEntries(provisions.providers.filter(provider => shared.has(provider.providerId)).map(provider => [provider.providerId, {
+    ...(provider.runtimeSettings ?? {}), label: provider.label, base_url: provider.baseUrl, api_key: provider.apiKey, api_format: provider.apiFormat,
+    ...(provider.requestProfile ? { request_profile: provider.requestProfile } : {}),
+  }]));
+  const dir = join(root, "runtime");
+  const status = rpcServer.platformModelProjectionStatus(dir);
+  const current = typeof status.revision === "string" ? status.revision : null;
+  const revision = canonicalDigest({ providers, catalog });
+  if (current === revision) return "unchanged";
+  const ack = await rpcServer.applyPlatformModelProjection(dir, { providers, catalog, revision, expected_revision: current });
+  if (ack.revision !== revision) throw Error("platform_model_ack_mismatch");
+  return "applied";
 }

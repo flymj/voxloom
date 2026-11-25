@@ -35,8 +35,8 @@ export interface CodeGateInput {
   groupPolicy: GroupMemoryPolicy;
   promote: PromoteSetting;
   /**
-   * G4 hook: whether any attachment the entry rests on was marked private. Attachments do not exist before G4, so the default says no;
-   * a later phase supplies the answer from the provenance without touching the gate.
+   * G4: whether any message the entry rests on carries an attachment its poster marked private (`private: true`). The group directory
+   * (`createGroupMemoryDirectory`) answers from the log; without an answer (no group log here) the gate says no, as before.
    */
   attachmentPrivate?: (provenance: GroupProvenance) => boolean;
 }
