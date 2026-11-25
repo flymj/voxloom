@@ -5,7 +5,7 @@
  * JSON `docs/contracts/voxloom-agent-api.v1.json` must equal its output (tests/agent-api-contract.test.ts).
  */
 import {
-  AGENT_API_ACCOUNT_EVENTS, AGENT_API_ACTIVITY, AGENT_API_BUNDLE, AGENT_API_CAPABILITIES, AGENT_API_CHANGES, AGENT_API_CONTEXT_KINDS, AGENT_API_ERROR_BODY, AGENT_API_ERRORS, AGENT_API_GROUPS, AGENT_API_LIBRARY_SKILLS, AGENT_API_LIMITS, AGENT_API_META, AGENT_API_MODELS, AGENT_API_PATH, AGENT_API_PROVIDERS, AGENT_API_ROUTES, AGENT_API_SCHEDULES, AGENT_API_SSE, AGENT_API_VERSION,
+  AGENT_API_ACCOUNT_EVENTS, AGENT_API_ACTIVITY, AGENT_API_BUNDLE, AGENT_API_CAPABILITIES, AGENT_API_CHANGES, AGENT_API_CONTEXT_KINDS, AGENT_API_ERROR_BODY, AGENT_API_ERRORS, AGENT_API_GROUPS, AGENT_API_GROUP_LINKS, AGENT_API_LIBRARY_SKILLS, AGENT_API_LIMITS, AGENT_API_META, AGENT_API_MODELS, AGENT_API_PATH, AGENT_API_PROVIDERS, AGENT_API_ROUTES, AGENT_API_SCHEDULES, AGENT_API_SSE, AGENT_API_VERSION,
 } from "../agents/api/contract.ts";
 import { agentPayload } from "../control/catalog.ts";
 import { SUBMIT_FILE_MAX_BYTES, SUBMIT_FILES_MAX, SUBMIT_FILES_MAX_TOTAL } from "../control/task-ops.ts";
@@ -48,6 +48,7 @@ export function buildAgentApiContract() {
     changes: Object.fromEntries(Object.entries(AGENT_API_CHANGES).map(([key, value]) => [key, Array.isArray(value) ? [...value] : value])),
     accountEvents: JSON.parse(JSON.stringify(AGENT_API_ACCOUNT_EVENTS)),
     groups: JSON.parse(JSON.stringify(AGENT_API_GROUPS)),
+    groupLinks: JSON.parse(JSON.stringify(AGENT_API_GROUP_LINKS)),
     activity: Object.fromEntries(Object.entries(AGENT_API_ACTIVITY).map(([key, value]) => [key, Array.isArray(value) ? [...value] : value])),
     models: { rowKeys: [...AGENT_API_MODELS.rowKeys], optionalRowKeys: [...AGENT_API_MODELS.optionalRowKeys], responseKeys: [...AGENT_API_MODELS.responseKeys], optionalResponseKeys: [...AGENT_API_MODELS.optionalResponseKeys], max: AGENT_API_MODELS.max },
     providers: { responseKeys: [...AGENT_API_PROVIDERS.responseKeys], rowKeys: [...AGENT_API_PROVIDERS.rowKeys], discoverStatuses: [...AGENT_API_PROVIDERS.discoverStatuses] },
@@ -69,6 +70,10 @@ export function buildAgentApiContract() {
     meta: {
       keys: [...AGENT_API_META.keys],
       optionalKeys: [...AGENT_API_META.optionalKeys],
+      engineKeys: [...AGENT_API_META.engineKeys],
+      engineOptionalKeys: [...AGENT_API_META.engineOptionalKeys],
+      engineLinkKeys: [...AGENT_API_META.engineLinkKeys],
+      engineLinkOptionalKeys: [...AGENT_API_META.engineLinkOptionalKeys],
       hostEnvironmentKeys: [...AGENT_API_META.hostEnvironmentKeys],
       hostEnvironmentModes: [...AGENT_API_META.hostEnvironmentModes],
       detectedToolKeys: [...AGENT_API_META.detectedToolKeys],

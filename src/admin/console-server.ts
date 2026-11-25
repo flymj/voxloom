@@ -201,6 +201,9 @@ import { AgentApiHttp, isAgentBundleUpload } from "../agents/api/http.ts";
 import { AccountEventHub } from "../agents/api/account-events.ts";
 import { GroupService } from "../groups/service.ts";
 import { GroupStore } from "../groups/store.ts";
+import { loadEngineIdentity } from "../groups/identity.ts";
+import { eventSignerOf } from "../groups/service.ts";
+import { createGroupLinkHandler } from "../groups/link-server.ts";
 import { createGroupDirectory, createGroupTurnPort } from "../groups/ports.ts";
 import { discoverProviderModels } from "./provider-discover.ts";
 import { ThinkingEffortUnsupportedError } from "../runtime/thinking-profile.ts";
@@ -1094,6 +1097,8 @@ export async function startAdminConsole(options: {
   const stopDedicatedLinks = () => { for (const link of dedicatedLinks.values()) link.stop(); dedicatedLinks.clear(); };
   let stopServer: (() => Promise<void>) | null = null;
   let stopA2aIngress: (() => Promise<void>) | null = null;
+  /** The group-link handler (G2), answered on the SSH A2A listener once the group service exists. */
+  let groupLinkHandler: ((request: Request) => Promise<Response | null>) | null = null;
   const isHostEnvMode = (): boolean =>
     options.hostEnvironment?.mode === "host"
     && options.accountWorker !== true
@@ -1787,7 +1792,10 @@ export async function startAdminConsole(options: {
           const { hostname, port, tls } = configured;
           const ingress = Bun.serve({
             hostname, port, tls, maxRequestBodySize: MAX_BODY_BYTES, idleTimeout: 0,
-            async fetch(request) { return await a2a.handle(request, configured.origin) ?? new Response(null, { status: 404 }); },
+            async fetch(request) {
+              if (configured === options.sshA2aIngress && groupLinkHandler !== null) { const linked = await groupLinkHandler(request); if (linked !== null) return linked; }
+              return await a2a.handle(request, configured.origin) ?? new Response(null, { status: 404 });
+            },
           });
           const stopPrevious = stopA2aIngress;
           stopA2aIngress = async () => { await ingress.stop(true); await stopPrevious?.(); };
@@ -2240,17 +2248,27 @@ export async function startAdminConsole(options: {
       stopAgentEvents.push(onProvisionsWritten(nudgeAgentEvents));
       // Group chat (G1): one durable log store beside the registry; Agents answer through the same personal task path as `POST /runs`.
       const groupAgents = { list: (id: string) => agentResolver!.list(id), get: (id: string, ref: AgentRef) => agentResolver!.get(id, ref) };
+      const engineIdentity = loadEngineIdentity(join(options.paths.root, "control", "instance-key"));
+      let engineLink: { origin: string; certPin?: string } | undefined;
+      if (options.sshA2aIngress !== undefined) {
+        try { engineLink = { origin: options.sshA2aIngress.origin, certPin: certSha256Hex(new X509Certificate(options.sshA2aIngress.tls.cert).raw) }; } catch { engineLink = { origin: options.sshA2aIngress.origin }; }
+      }
+      const linkCredentials = CredentialStore.open(options.paths.credentialsFile);
       const groups = new GroupService({
-        store: GroupStore.open(join(options.paths.root, "groups", "groups.db")),
+        store: GroupStore.open(join(options.paths.root, "groups", "groups.db"), { signer: eventSignerOf(engineIdentity) }),
+        engine: { identity: engineIdentity, ...(engineLink === undefined ? {} : { link: engineLink }) },
+        secrets: { get: id => linkCredentials.getGroupLinkToken(id), put: (id, token) => { linkCredentials.putGroupLinkToken(id, token); }, delete: id => linkCredentials.deleteGroupLinkToken(id) },
         directory: createGroupDirectory({ agents: groupAgents, qca: (id, ref) => service.qcaGroupTarget(id, ref), accountLabel: id => registry.accounts().getUser(id)?.username ?? null, accountEnabled: id => registry.accounts().getUser(id)?.enabled === true }),
         turns: createGroupTurnPort({ service, agents: groupAgents }),
         activity: (accountId, body) => agentEvents.publish(accountId, body),
       });
       stopAgentEvents.push(() => { groups.close(); groups.store().close(); });
       groups.resume();
+      groupLinkHandler = createGroupLinkHandler(groups);
       accountContext.agentApi = new AgentApiHttp({
         events: agentEvents,
         groups,
+        engine: { info: { id: engineIdentity.id, publicKey: engineIdentity.publicKey, fingerprint: engineIdentity.fingerprint }, ...(engineLink === undefined ? {} : { link: engineLink }) },
         authenticate: request => mcpBearerPrincipal(request.headers.get("authorization")),
         service,
         context: principal => baseContextFor(principal),

@@ -8,6 +8,8 @@ import { GROUP_LIMITS, GroupError, ROUTING_POLICIES, type AgentRef, type GroupEv
 import type { GroupService } from "../../groups/service.ts";
 import { AGENT_API_GROUPS, AgentApiError } from "./contract.ts";
 import { parseEventCursor } from "./account-events.ts";
+import { checkOutboundUrl } from "../../accounts/personal-tools/net-policy.ts";
+import type { AgentAttestation, HomeDelivery } from "../../groups/service.ts";
 
 const SECURITY_HEADERS = { "cache-control": "no-store", "x-content-type-options": "nosniff" } as const;
 const json = (body: unknown, status = 200): Response => Response.json(body, { status, headers: SECURITY_HEADERS });
@@ -72,11 +74,64 @@ function idOf(value: string | undefined): string {
   return value;
 }
 
+function attestationsOf(value: unknown): AgentAttestation[] {
+  if (!Array.isArray(value) || value.length > GROUP_LIMITS.agentsPerRequestMax) throw invalid(`remote must list at most ${GROUP_LIMITS.agentsPerRequestMax} Agent attestations.`);
+  return value.map((item, index) => {
+    if (!isRecord(item) || !isRecord(item.body) || typeof item.signature !== "string" || typeof item.publicKey !== "string") throw invalid(`remote[${index}] must be a signed attestation {body, publicKey, signature}.`);
+    return item as unknown as AgentAttestation;
+  });
+}
+
+/** `person-links` and `group-links` (capability `groupLinks`): wiring this engine to the same person's other engines. */
+async function handleLinkRoutes(context: GroupsRouteContext): Promise<Response> {
+  const { request, url, rest, accountId, service } = context;
+  const only = (...methods: string[]): void => { if (!methods.includes(request.method)) throw new AgentApiError("method_not_allowed", `${methods.join(" or ")} is required.`); };
+  if ([...url.searchParams].length > 0) throw invalid("This route takes no query parameters.");
+  if (rest[0] === "person-links") {
+    if (rest.length === 1) {
+      only("GET", "PUT");
+      if (request.method === "GET") return json({ links: service.personLinks(accountId) });
+      const body = await context.body(["link", "signatures"]);
+      return json({ link: service.personLinkPut(accountId, { link: body.link, signatures: body.signatures }) });
+    }
+    if (rest.length === 2 && rest[1] === "sign") {
+      only("POST");
+      const body = await context.body(["personId", "accounts"]);
+      return json({ signature: service.personLinkSign(accountId, { personId: body.personId, accounts: body.accounts }) });
+    }
+    if (rest.length === 2) { only("DELETE"); return json({ personId: rest[1], deleted: service.deletePersonLink(accountId, rest[1]!) }); }
+  }
+  if (rest[0] === "group-links") {
+    if (rest.length === 1) { only("GET"); return json({ links: service.links(accountId) }); }
+    if (rest.length === 2 && rest[1] === "attest") {
+      only("POST");
+      const body = await context.body(["agent"]);
+      return json({ attestation: service.attest(accountId, agentRefOf(body.agent, "agent")) });
+    }
+    if (rest.length === 2) {
+      only("PUT", "DELETE");
+      const groupId = idOf(rest[1]);
+      if (request.method === "DELETE") return json(service.removeLink(accountId, groupId));
+      const body = await context.body(["home", "token"]);
+      if (!isRecord(body.home) || typeof body.token !== "string") throw invalid("home and token are required.");
+      const home = body.home as unknown as HomeDelivery;
+      if (typeof home.origin !== "string" || typeof home.engineId !== "string" || typeof home.publicKey !== "string") throw invalid("home must be {engineId, publicKey, origin, certPin}.");
+      let origin: URL;
+      try { origin = new URL(home.origin); } catch { throw invalid("home.origin must be an https origin."); }
+      // Loopback is allowed exactly as the SSH A2A path allows it (the person's own forwards); a private-range or special address is not.
+      if (origin.protocol !== "https:" || await checkOutboundUrl(origin) !== "ok") throw new AgentApiError("invalid_request", "home.origin is not an address this engine may call.", "invalid_link");
+      return json({ link: service.putLink(accountId, groupId, { home, token: body.token }) });
+    }
+  }
+  throw new AgentApiError("not_found", "Not found.");
+}
+
 export async function handleGroupsRoute(context: GroupsRouteContext): Promise<Response> {
   const { request, url, rest, accountId, service } = context;
   const only = (...methods: string[]): void => { if (!methods.includes(request.method)) throw new AgentApiError("method_not_allowed", `${methods.join(" or ")} is required.`); };
   const noQuery = (): void => { if ([...url.searchParams].length > 0) throw invalid("This route takes no query parameters."); };
   try {
+    if (rest[0] === "person-links" || rest[0] === "group-links") return await handleLinkRoutes(context);
     if (rest.length === 1) {
       only("GET", "POST");
       if (request.method === "GET") { noQuery(); return json({ groups: service.list(accountId) }); }
@@ -105,8 +160,38 @@ export async function handleGroupsRoute(context: GroupsRouteContext): Promise<Re
     if (rest.length === 3 && action === "members") {
       only("POST");
       noQuery();
-      const body = await context.body(["agents"]);
-      return json({ group: service.addMembers(accountId, groupId, agentListOf(body.agents, 1)) });
+      const body = await context.body(["agents", "remote"]);
+      const remote = body.remote === undefined ? [] : attestationsOf(body.remote);
+      const local = agentListOf(body.agents ?? [], remote.length === 0 ? 1 : 0);
+      let group = local.length === 0 ? service.get(accountId, groupId) : service.addMembers(accountId, groupId, local);
+      if (remote.length === 0) return json({ group });
+      const added = service.addRemoteMembers(accountId, groupId, remote);
+      group = added.group;
+      return json({ group, ...(added.links.length === 0 ? {} : { links: added.links }) });
+    }
+    if (rest.length === 5 && action === "links" && rest[4] === "token") {
+      only("POST");
+      noQuery();
+      return json({ link: service.mintLinkToken(accountId, groupId, rest[3]!) });
+    }
+    if (rest.length === 4 && action === "pending") {
+      only("DELETE");
+      noQuery();
+      return json(service.withdraw(accountId, groupId, rest[3]!));
+    }
+    if (rest.length === 4 && action === "home" && rest[3] === "handoff") {
+      only("POST");
+      noQuery();
+      const body = await context.body(["to"]);
+      if (typeof body.to !== "string") throw invalid("to must be the id of a member engine.");
+      return json({ group: service.handoff(accountId, groupId, body.to) });
+    }
+    if (rest.length === 4 && action === "home" && rest[3] === "takeover") {
+      only("POST");
+      noQuery();
+      const body = await context.body(["force"]);
+      if (body.force !== undefined && typeof body.force !== "boolean") throw invalid("force must be a boolean.");
+      return json({ group: service.takeover(accountId, groupId, { force: body.force === true }) });
     }
     if (rest.length === 5 && action === "members") {
       only("DELETE");
@@ -123,8 +208,9 @@ export async function handleGroupsRoute(context: GroupsRouteContext): Promise<Re
       if (typeof body.text !== "string") throw invalid("text must be a string.");
       if (body.replyTo !== undefined && typeof body.replyTo !== "string") throw invalid("replyTo must be an eventId.");
       const mentions: Mention[] | undefined = body.mentions === undefined ? undefined : agentListOf(body.mentions, 0);
-      const { event, replayed } = service.post(accountId, groupId, { eventId: body.eventId, text: body.text, ...(mentions === undefined ? {} : { mentions }), ...(body.replyTo === undefined ? {} : { replyTo: body.replyTo }) });
-      return json({ event, replayed }, replayed ? 200 : 201);
+      const { event, replayed, pending } = service.post(accountId, groupId, { eventId: body.eventId, text: body.text, ...(mentions === undefined ? {} : { mentions }), ...(body.replyTo === undefined ? {} : { replyTo: body.replyTo }) });
+      // A post accepted by an engine that is not the home waits in its outbox: 202, `event.seq` is 0 and `pending` names it.
+      return json({ event, replayed, ...(pending === undefined ? {} : { pending }) }, pending !== undefined ? 202 : replayed ? 200 : 201);
     }
     if (rest.length === 3 && action === "read") {
       only("POST");

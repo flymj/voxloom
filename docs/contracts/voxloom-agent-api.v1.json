@@ -472,6 +472,151 @@
     "maxFiles": 8,
     "maxTotalBytes": 2097152
   },
+  "groupLinks": {
+    "addMembersFields": [
+      "agents",
+      "remote"
+    ],
+    "attestationBodyKeys": [
+      "agentId",
+      "engineId",
+      "expiresAt",
+      "issuedAt",
+      "kind",
+      "name",
+      "ownerAccountId"
+    ],
+    "attestationKeys": [
+      "body",
+      "publicKey",
+      "signature"
+    ],
+    "attestationKinds": [
+      "local",
+      "qca"
+    ],
+    "attestationTtlMs": 600000,
+    "capability": "groupLinks",
+    "heartbeatMs": 20000,
+    "homeAddressKeys": [
+      "engineId",
+      "origin",
+      "publicKey"
+    ],
+    "homeAddressOptionalKeys": [
+      "certPin"
+    ],
+    "homeKeys": [
+      "engineId",
+      "isSelf",
+      "reachable",
+      "since",
+      "state"
+    ],
+    "homeOptionalKeys": [
+      "problems",
+      "reason"
+    ],
+    "linkGrantKeys": [
+      "engineId",
+      "expiresAt",
+      "home",
+      "token"
+    ],
+    "linkInfoKeys": [
+      "groupId",
+      "headSeq",
+      "home",
+      "pending"
+    ],
+    "linkPath": "/api/group-link/v1",
+    "linkRoutes": [
+      {
+        "method": "POST",
+        "path": "/groups/:id/join"
+      },
+      {
+        "method": "GET",
+        "path": "/groups/:id/events"
+      },
+      {
+        "method": "POST",
+        "path": "/groups/:id/proposals"
+      },
+      {
+        "method": "POST",
+        "path": "/groups/:id/heartbeat"
+      },
+      {
+        "method": "POST",
+        "path": "/groups/:id/live"
+      }
+    ],
+    "linkStates": [
+      "connecting",
+      "linked",
+      "not_linked",
+      "refused",
+      "self",
+      "unreachable"
+    ],
+    "linkTokenTtlMs": 2592000000,
+    "notHomeReason": "not_home",
+    "offlineAfterMs": 60000,
+    "pendingKeys": [
+      "at",
+      "eventId",
+      "text"
+    ],
+    "pendingPostStatus": 202,
+    "personLinkAccountKeys": [
+      "accountId",
+      "engineId"
+    ],
+    "personLinkAccountsMax": 8,
+    "personLinkKeys": [
+      "accounts",
+      "personId"
+    ],
+    "personLinkSignatureKeys": [
+      "engineId",
+      "publicKey",
+      "signature"
+    ],
+    "presenceEngineKeys": [
+      "engineId",
+      "since",
+      "state"
+    ],
+    "presenceKeys": [
+      "engines",
+      "owners",
+      "source"
+    ],
+    "presenceStates": [
+      "connected",
+      "offline",
+      "unknown"
+    ],
+    "proposalStatuses": [
+      "logged",
+      "rejected",
+      "replayed"
+    ],
+    "proposalTypes": [
+      "message.posted",
+      "turn.ended",
+      "turn.waiting"
+    ],
+    "putLinkFields": [
+      "home",
+      "token"
+    ],
+    "signedPersonLinkKeys": [
+      "link",
+      "signatures"
+    ]
+  },
   "groups": {
     "agentKinds": [
       "local",
@@ -503,6 +648,7 @@
     "eventTypes": [
       "group.created",
       "group.deleted",
+      "home.moved",
       "member.joined",
       "member.left",
       "member.removed",
@@ -534,6 +680,7 @@
     },
     "liveFrameTypes": [
       "message.delta",
+      "presence.changed",
       "turn.typing"
     ],
     "memberKeys": [
@@ -572,37 +719,83 @@
     "reasons": [
       "agent_disabled",
       "agent_not_found",
+      "already_delivered",
+      "already_home",
       "already_member",
+      "attestation_expired",
+      "bad_attestation",
+      "bad_signature",
+      "body_too_large",
       "cursor_ahead",
+      "engine_key_mismatch",
+      "engine_mismatch",
+      "engine_not_listed",
+      "engine_not_member",
+      "engine_offline",
       "event_id_reused",
       "facilitator_not_member",
       "facilitator_required",
       "facilitator_unexpected",
+      "grant_closed",
       "group_limit",
       "group_not_found",
+      "home_is_self",
+      "home_moved",
+      "home_reachable",
+      "home_unreachable",
       "home_unsupported",
+      "in_flight",
       "invalid_agents",
+      "invalid_attestation",
+      "invalid_author",
+      "invalid_body",
       "invalid_chain",
+      "invalid_cursor",
       "invalid_event_id",
+      "invalid_group_id",
       "invalid_history",
+      "invalid_json",
+      "invalid_link",
       "invalid_mentions",
       "invalid_name",
+      "invalid_person_link",
+      "invalid_proposals",
       "invalid_seq",
+      "invalid_signatures",
       "invalid_text",
       "invalid_waiting",
+      "is_home",
+      "key_mismatch",
+      "link_not_found",
       "member_limit",
       "member_not_found",
+      "method_not_allowed",
+      "no_engine_identity",
+      "no_link_listener",
+      "not_admin",
+      "not_home",
       "not_member",
+      "not_own_account",
       "not_owner",
+      "pending_not_found",
+      "person_link_bad_signature",
+      "person_link_malformed",
+      "person_link_unsigned_engine",
+      "pin_required",
       "qca_unsupported",
+      "replica_behind",
+      "reply_missing",
+      "same_engine",
       "single_needs_one_agent",
       "text_too_long",
+      "token_refused",
+      "type_not_proposable",
       "unknown_mention",
-      "unknown_reply_target"
+      "unknown_reply_target",
+      "unsigned"
     ],
     "reservedEventTypes": [
       "file.removed",
-      "home.moved",
       "member.declined",
       "member.invited",
       "pin.added",
@@ -631,6 +824,7 @@
       "createdAt",
       "groupId",
       "headSeq",
+      "isHome",
       "lastActivityAt",
       "lastMessage",
       "memberCount",
@@ -665,6 +859,7 @@
       "chain_agent_runs",
       "chain_runs",
       "conversation_busy",
+      "engine_offline",
       "executor_unavailable",
       "not_member",
       "owner_timeout",
@@ -677,6 +872,7 @@
       "qca_timeout",
       "qca_unknown_outcome",
       "removed",
+      "replica_behind",
       "run_failed",
       "start_failed",
       "timeout",
@@ -690,11 +886,15 @@
       "creator",
       "groupId",
       "headSeq",
+      "home",
+      "isHome",
       "lastActivityAt",
       "lastMessage",
       "memberCount",
       "members",
       "name",
+      "pending",
+      "presence",
       "readSeq",
       "routing",
       "settings",
@@ -739,6 +939,20 @@
       "cli",
       "binary"
     ],
+    "engineKeys": [
+      "fingerprint",
+      "id",
+      "publicKey"
+    ],
+    "engineLinkKeys": [
+      "origin"
+    ],
+    "engineLinkOptionalKeys": [
+      "certPin"
+    ],
+    "engineOptionalKeys": [
+      "link"
+    ],
     "hostEnvironmentKeys": [
       "mode",
       "detectedTools"
@@ -754,6 +968,7 @@
       "capabilities"
     ],
     "optionalKeys": [
+      "engine",
       "hostEnvironment"
     ]
   },
@@ -889,6 +1104,26 @@
     },
     {
       "method": "GET",
+      "path": "/group-links",
+      "auth": true
+    },
+    {
+      "method": "DELETE",
+      "path": "/group-links/:groupId",
+      "auth": true
+    },
+    {
+      "method": "PUT",
+      "path": "/group-links/:groupId",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/group-links/attest",
+      "auth": true
+    },
+    {
+      "method": "GET",
       "path": "/groups",
       "auth": true
     },
@@ -919,6 +1154,21 @@
     },
     {
       "method": "POST",
+      "path": "/groups/:id/home/handoff",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/groups/:id/home/takeover",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/groups/:id/links/:engineId/token",
+      "auth": true
+    },
+    {
+      "method": "POST",
       "path": "/groups/:id/members",
       "auth": true
     },
@@ -930,6 +1180,11 @@
     {
       "method": "POST",
       "path": "/groups/:id/messages",
+      "auth": true
+    },
+    {
+      "method": "DELETE",
+      "path": "/groups/:id/pending/:eventId",
       "auth": true
     },
     {
@@ -980,6 +1235,26 @@
     {
       "method": "GET",
       "path": "/models",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/person-links",
+      "auth": true
+    },
+    {
+      "method": "PUT",
+      "path": "/person-links",
+      "auth": true
+    },
+    {
+      "method": "DELETE",
+      "path": "/person-links/:personId",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/person-links/sign",
       "auth": true
     },
     {

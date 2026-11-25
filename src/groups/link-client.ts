@@ -1,0 +1,274 @@
+/**
+ * The group link, member side (G2): one connection per replicated group, from this engine to the group's home.
+ *
+ * For each linked group the manager keeps a loop: join (token + engine key), read the home's event stream from this copy's head (a hole is a
+ * refusal, a bad signature is dropped and reported), send the outbox in order, heartbeat every 20 s, and when anything fails wait with backoff
+ * and begin again. While the home is away the copy stays readable (`home.reachable: false`, `since`), posts wait in the outbox and are sent in
+ * order on reconnect. The service owns every decision about events; this file is the transport.
+ */
+import { createPinnedTlsFetch } from "../accounts/personal-tools/a2a-tls.ts";
+import { readSse } from "../../sdk/agent-client/src/sse.ts";
+import { GROUP_LINK_PATH } from "./link-server.ts";
+import { LINK_DEFAULTS, type GroupLinkTimings, type GroupService, type GroupServiceOptions, type LinkState } from "./service.ts";
+import type { GroupEvent, GroupPresence, LiveFrame } from "./model.ts";
+import type { ReplicaLink } from "./store.ts";
+
+export interface LinkStatus { state: LinkState; since: number; reason?: string }
+interface Runner {
+  groupId: string;
+  status: LinkStatus;
+  controller: AbortController;
+  wake: (() => void) | null;
+  kicked: boolean;
+  stopped: boolean;
+  problems: Array<{ at: number; seq: number | null; reason: string }>;
+  poke: (() => void) | null;
+  live: LiveFrame[];
+  liveTimer: ReturnType<typeof setTimeout> | null;
+  attempt: number;
+}
+
+const sleep = (ms: number, signal: AbortSignal): Promise<void> => new Promise(resolve => {
+  const timer = setTimeout(done, ms);
+  function done(): void { clearTimeout(timer); signal.removeEventListener("abort", done); resolve(); }
+  signal.addEventListener("abort", done, { once: true });
+});
+
+class Refused extends Error { constructor(readonly reason: string) { super(reason); } }
+
+export class GroupLinkManager {
+  readonly #service: GroupService;
+  readonly #options: GroupServiceOptions;
+  readonly #runners = new Map<string, Runner>();
+  #closed = false;
+
+  constructor(service: GroupService, options: GroupServiceOptions) { this.#service = service; this.#options = options; }
+
+  get #timing(): Required<GroupLinkTimings> { return { ...LINK_DEFAULTS, ...(this.#options.link ?? {}) }; }
+  #now(): number { return (this.#options.now ?? Date.now)(); }
+
+  /** Starts the link of every replicated group (after a restart). */
+  startAll(): void { for (const link of this.#options.store.links()) this.start(link.groupId); }
+
+  start(groupId: string): void {
+    if (this.#closed) return;
+    this.stop(groupId);
+    const runner: Runner = { groupId, status: { state: "connecting", since: this.#now() }, controller: new AbortController(), wake: null, kicked: false, stopped: false, problems: [], poke: null, live: [], liveTimer: null, attempt: 0 };
+    this.#runners.set(groupId, runner);
+    void this.#run(runner).catch(() => undefined);
+  }
+
+  stop(groupId: string): void {
+    const runner = this.#runners.get(groupId);
+    if (runner === undefined) return;
+    runner.stopped = true;
+    runner.controller.abort();
+    if (runner.liveTimer !== null) clearTimeout(runner.liveTimer);
+    this.#runners.delete(groupId);
+  }
+
+  /** The link cannot continue without someone's action (the home moved, the token is gone): stop trying and say why. */
+  refuse(groupId: string, reason: string): void {
+    const runner = this.#runners.get(groupId);
+    if (runner === undefined) { this.#runners.set(groupId, { groupId, status: { state: "refused", since: this.#now(), reason }, controller: new AbortController(), wake: null, kicked: false, stopped: true, problems: [], poke: null, live: [], liveTimer: null, attempt: 0 }); this.#service.linkChanged(groupId); return; }
+    runner.controller.abort();
+    runner.stopped = true;
+    this.#set(runner, "refused", reason);
+  }
+
+  close(): void { this.#closed = true; for (const id of [...this.#runners.keys()]) this.stop(id); }
+  /** Periodic housekeeping hook (the service ticks it); the loops keep their own time. */
+  tick(): void { /* nothing: each link's loop owns its timers */ }
+
+  status(groupId: string): LinkStatus | undefined { return this.#runners.get(groupId)?.status; }
+  problems(groupId: string): Array<{ at: number; seq: number | null; reason: string }> { return this.#runners.get(groupId)?.problems ?? []; }
+
+  /** Something was queued: send it now. */
+  kick(groupId: string): void {
+    const runner = this.#runners.get(groupId);
+    if (runner === undefined) return;
+    runner.kicked = true;
+    runner.wake?.();
+  }
+
+  /** A live frame of this engine's running Agent for the home (batched, best effort, never queued across a reconnect). */
+  sendLive(groupId: string, frame: LiveFrame): void {
+    const runner = this.#runners.get(groupId);
+    if (runner === undefined || runner.status.state !== "linked") return;
+    runner.live.push(frame);
+    runner.liveTimer ??= setTimeout(() => { runner.liveTimer = null; void this.#flushLive(runner); }, 60);
+  }
+
+  #set(runner: Runner, state: LinkState, reason?: string): void {
+    if (runner.status.state === state && runner.status.reason === reason) return;
+    runner.status = { state, since: this.#now(), ...(reason === undefined ? {} : { reason }) };
+    this.#service.linkChanged(runner.groupId);
+  }
+  #problem(runner: Runner, seq: number | null, reason: string): void {
+    runner.problems.push({ at: this.#now(), seq, reason });
+    if (runner.problems.length > 20) runner.problems.shift();
+  }
+
+  #fetchFor(link: ReplicaLink): typeof fetch {
+    if (this.#options.transport !== undefined) return this.#options.transport(link);
+    if (link.homeCertPin === null) throw new Refused("pin_required");
+    return createPinnedTlsFetch({ certPin: link.homeCertPin, expectedOrigin: link.homeOrigin });
+  }
+
+  async #run(runner: Runner): Promise<void> {
+    const timing = this.#timing;
+    while (!runner.stopped && !this.#closed) {
+      const link = this.#options.store.link(runner.groupId);
+      if (link === null) { this.stop(runner.groupId); return; }
+      try {
+        await this.#connect(runner, link);
+        runner.attempt = 0;
+      } catch (error) {
+        if (runner.stopped) return;
+        if (error instanceof Refused) { this.#set(runner, "refused", error.reason); this.#service.acceptPresence(runner.groupId, null); runner.stopped = true; return; }
+        this.#set(runner, runner.status.state === "linked" || runner.status.state === "connecting" ? "unreachable" : runner.status.state, error instanceof Error ? error.message.slice(0, 120) : "unreachable");
+      }
+      this.#service.acceptPresence(runner.groupId, null);
+      if (runner.stopped) return;
+      this.#set(runner, "unreachable", runner.status.reason);
+      const wait = timing.backoffMs[Math.min(runner.attempt, timing.backoffMs.length - 1)]!;
+      runner.attempt += 1;
+      await sleep(wait, runner.controller.signal);
+    }
+  }
+
+  async #call(runner: Runner, link: ReplicaLink, fetcher: typeof fetch, token: string, method: "GET" | "POST", path: string, body?: unknown, signal?: AbortSignal): Promise<Response> {
+    const response = await fetcher(`${link.homeOrigin}${GROUP_LINK_PATH}/groups/${encodeURIComponent(runner.groupId)}${path}`, {
+      method, headers: { authorization: `Bearer ${token}`, ...(body === undefined ? {} : { "content-type": "application/json" }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: signal ?? runner.controller.signal,
+    });
+    if (response.status === 401) { await response.body?.cancel().catch(() => undefined); throw new Refused("token_refused"); }
+    return response;
+  }
+
+  async #connect(runner: Runner, link: ReplicaLink): Promise<void> {
+    const identity = this.#options.engine!.identity;
+    const token = this.#options.secrets?.get(runner.groupId) ?? null;
+    if (token === null) throw new Refused("no_token");
+    const fetcher = this.#fetchFor(link);
+    const store = this.#options.store;
+    this.#set(runner, "connecting");
+    const join = await this.#call(runner, link, fetcher, token, "POST", "/join", { engineId: identity.id, publicKey: identity.publicKey, tail: this.#service.tailOf(runner.groupId) });
+    const joined = await join.json().catch(() => null) as { home?: { engineId?: string; publicKey?: string }; commonSeq?: number | null; code?: string; details?: { reason?: string } } | null;
+    if (!join.ok) {
+      const reason = joined?.details?.reason ?? joined?.code ?? `http_${join.status}`;
+      if (join.status === 403) throw new Refused(reason === "not_member" ? "removed" : reason);
+      if (join.status === 409 || join.status === 404) throw new Refused(reason === "home_moved" ? "home_moved" : reason);
+      throw new Error(`join: ${reason}`);
+    }
+    if (joined?.home?.engineId !== link.homeEngineId || joined.home.publicKey !== link.homePublicKey) throw new Refused("home_key_mismatch");
+    // Where the two logs part (a forced move left a tail only this copy has): keep what is common, send this engine's people's posts again.
+    const own = store.head(runner.groupId);
+    if (own > 0) {
+      if (joined?.commonSeq === null || joined?.commonSeq === undefined) throw new Refused("diverged_far");
+      if (joined.commonSeq < own) this.#service.dropDivergentTail(runner.groupId, joined.commonSeq + 1);
+    }
+    // Anything the previous connection had in flight is sent again: the home answers a repeated eventId with the event it already has.
+    store.setInFlight(runner.groupId, store.outbox(runner.groupId).map(item => item.eventId), false);
+    const connection = new AbortController();
+    const abort = (): void => connection.abort();
+    runner.controller.signal.addEventListener("abort", abort, { once: true });
+    try {
+      const head = store.head(runner.groupId);
+      const stream = await this.#call(runner, link, fetcher, token, "GET", `/events?after=${head}`, undefined, connection.signal);
+      if (!stream.ok || stream.body === null) {
+        const detail = await stream.json().catch(() => null) as { details?: { reason?: string } } | null;
+        if (stream.status === 404 && detail?.details?.reason === "cursor_ahead") throw new Refused("diverged_ahead");
+        throw new Error(`events: http_${stream.status}${detail?.details?.reason === undefined ? "" : ` ${detail.details.reason}`}`);
+      }
+      this.#set(runner, "linked");
+      const pump = this.#pump(runner, link, fetcher, token, connection);
+      const beat = this.#heartbeat(runner, link, fetcher, token, connection);
+      try {
+        for await (const message of readSse(stream.body)) {
+          let frame: { type?: string };
+          try { frame = JSON.parse(message.data) as { type?: string }; } catch { continue; }
+          if (message.event === "ready") continue;
+          if (message.id !== undefined) {
+            const result = this.#service.applyFromHome(runner.groupId, [frame as GroupEvent]);
+            if (result.refused !== undefined) {
+              this.#problem(runner, result.refused.seq, result.refused.reason);
+              // A bad signature or hole is dropped and reported. The stream is closed and the link stays refused until someone looks: nothing is guessed.
+              throw new Refused(result.refused.reason);
+            }
+            runner.kicked = true;
+            runner.wake?.();
+            runner.poke?.();
+          } else if (frame.type === "presence.changed") this.#service.acceptPresence(runner.groupId, (frame as { presence: GroupPresence }).presence);
+          else if (frame.type === "turn.typing" || frame.type === "message.delta") this.#service.acceptLive(runner.groupId, frame as LiveFrame);
+        }
+      } finally { connection.abort(); await Promise.allSettled([pump, beat]); }
+      if (!runner.stopped) throw new Error("the home closed the stream");
+    } finally { runner.controller.signal.removeEventListener("abort", abort); connection.abort(); }
+  }
+
+  /** Resolves when something was kicked (queued, or applied) since the last wait; a kick that came first is not lost. */
+  async #waitKick(runner: Runner, signal: AbortSignal): Promise<void> {
+    if (runner.kicked) { runner.kicked = false; return; }
+    await new Promise<void>(resolve => { runner.wake = resolve; signal.addEventListener("abort", () => resolve(), { once: true }); });
+    runner.wake = null;
+    runner.kicked = false;
+  }
+
+  /** Sends the outbox in order; what the home has is answered `replayed`, what it refuses is dropped and reported. */
+  async #pump(runner: Runner, link: ReplicaLink, fetcher: typeof fetch, token: string, connection: AbortController): Promise<void> {
+    const store = this.#options.store;
+    try {
+      while (!connection.signal.aborted) {
+        const waiting = store.outbox(runner.groupId).filter(item => !item.inFlight).slice(0, 8);
+        if (waiting.length === 0) { await this.#waitKick(runner, connection.signal); continue; }
+        store.setInFlight(runner.groupId, waiting.map(item => item.eventId), true);
+        let response: Response;
+        try {
+          response = await this.#call(runner, link, fetcher, token, "POST", "/proposals", { proposals: waiting.map(item => ({ eventId: item.eventId, type: item.type, body: item.body, author: item.author, sig: item.sig, at: item.at })) }, connection.signal);
+        } catch (error) { store.setInFlight(runner.groupId, waiting.map(item => item.eventId), false); throw error; }
+        const answered = await response.json().catch(() => null) as { results?: Array<{ eventId: string; status: string; reason?: string }> } | null;
+        if (!response.ok || answered?.results === undefined) { store.setInFlight(runner.groupId, waiting.map(item => item.eventId), false); throw new Error(`proposals: http_${response.status}`); }
+        for (const result of answered.results) {
+          // Accepted ones stay (in flight) until their event comes back on the stream; refused ones are dropped here and reported.
+          if (result.status === "rejected") {
+            store.removeOutbox(runner.groupId, result.eventId);
+            this.#problem(runner, null, `proposal ${result.eventId}: ${result.reason ?? "rejected"}`);
+            this.#service.linkChanged(runner.groupId);
+          }
+        }
+        for (const item of waiting) if (!answered.results.some(result => result.eventId === item.eventId)) store.setInFlight(runner.groupId, [item.eventId], false);
+      }
+    } catch { if (!connection.signal.aborted) connection.abort(); }
+  }
+
+  /** Heartbeat every 20 s, and right after this copy applied something (the home hands the group over only to a copy that reports it is complete). */
+  async #heartbeat(runner: Runner, link: ReplicaLink, fetcher: typeof fetch, token: string, connection: AbortController): Promise<void> {
+    const beat = async (): Promise<void> => {
+      const response = await this.#call(runner, link, fetcher, token, "POST", "/heartbeat", { headSeq: this.#options.store.head(runner.groupId) }, connection.signal);
+      if (!response.ok) throw new Error(`heartbeat: http_${response.status}`);
+      this.#service.acceptPresence(runner.groupId, ((await response.json().catch(() => null)) as { presence?: GroupPresence } | null)?.presence ?? null);
+    };
+    let poked = false;
+    runner.poke = () => { poked = true; };
+    try {
+      await beat();
+      let last = Date.now();
+      while (!connection.signal.aborted) {
+        await sleep(Math.min(100, this.#timing.heartbeatMs), connection.signal);
+        if (connection.signal.aborted) break;
+        if (poked || Date.now() - last >= this.#timing.heartbeatMs) { poked = false; last = Date.now(); await beat(); }
+      }
+    } catch { connection.abort(); } finally { runner.poke = null; }
+  }
+
+  async #flushLive(runner: Runner): Promise<void> {
+    const frames = runner.live.splice(0);
+    const link = this.#options.store.link(runner.groupId);
+    const token = this.#options.secrets?.get(runner.groupId);
+    if (frames.length === 0 || link === null || token === null || token === undefined || runner.status.state !== "linked") return;
+    try {
+      const response = await this.#call(runner, link, this.#fetchFor(link), token, "POST", "/live", { frames });
+      await response.body?.cancel().catch(() => undefined);
+    } catch { /* live frames are best effort */ }
+  }
+}

@@ -6,10 +6,12 @@
  *
  * Seams for later phases are real optional fields, never absent shapes (a later phase fills them in without a breaking change):
  *  - `engineId` on a {@link MemberRef} (G2: a member is `(engine, account, human | agent)`; G1 members are always of this engine and omit it),
- *  - `sig` on an event (G5: the author's engine signature; G1 events are unsigned and carry none),
- *  - `settings.home` (G2/G6: the home engine; G1 only accepts `null`, meaning this engine),
+ *  - `sig` on an event (G2: the author's engine signature; a G1 group's events written before it was replicated carry none),
+ *  - `settings.home` (G2: the id of the home engine, the one that assigns `seq`; `null` in a group of this engine alone that was never replicated),
  *  - `attachments` on `message.posted` (G4), the event types in {@link RESERVED_EVENT_TYPES} (G3-G6), `presence` (G5).
  */
+
+import type { SignedPersonLink } from "./identity.ts";
 
 /** The most characters of a `turn.ended` `detail`. */
 export const TURN_DETAIL_MAX_CHARS = 300;
@@ -34,7 +36,7 @@ export const ROUTING_POLICIES = ["mention_only", "facilitator", "single"] as con
 export type RoutingPolicy = typeof ROUTING_POLICIES[number];
 
 export interface AgentRef { ownerAccountId: string; agentId: string }
-/** A member. `engineId` is reserved for G2 (absent = this engine). */
+/** A member. `engineId` is the engine that hosts it (G2); absent only in a group written before it was replicated: the engine that created the group. */
 export type MemberRef =
   | { kind: "human"; accountId: string; engineId?: string }
   | { kind: "agent"; ownerAccountId: string; agentId: string; engineId?: string };
@@ -42,6 +44,9 @@ export type HumanRef = Extract<MemberRef, { kind: "human" }>;
 export type AgentMemberRef = Extract<MemberRef, { kind: "agent" }>;
 /** Who authored an event: a member, or the group itself (settings and consequences the engine computed). */
 export type EventAuthor = MemberRef | { kind: "system" };
+
+/** An engine as a log records it: its id and Ed25519 public key (base64url). The key is what a replica verifies that engine's events against. */
+export interface EngineKey { id: string; publicKey: string }
 
 export interface GroupRouting { policy: RoutingPolicy; /** The Agent that answers unaddressed messages; present exactly when `policy` is `facilitator`. */ facilitator?: AgentRef }
 export interface ChainSettings {
@@ -57,7 +62,7 @@ export interface GroupSettings {
   chain: ChainSettings;
   /** The wait for the owner of an Agent whose turn needs them (design section 3, Approvals). Absent in a log written before it existed: read as the default. */
   waiting: WaitingSettings;
-  /** Reserved (G2/G6): the engine that sequences the group. G1 accepts only `null`: this engine. */
+  /** The engine that sequences the group (its id); `null` in a group that was never replicated (G1). Changes only by `home.moved`. */
   home: string | null;
   /** Reserved (G2): what a member joining later may read. G1 groups show everything to their one person. */
   history: "all" | "from_join";
@@ -82,7 +87,7 @@ interface EventBase {
   author: EventAuthor;
   /** Unix milliseconds; display only (order is `seq`). */
   at: number;
-  /** Reserved (G5): the author's engine signature over `(groupId, eventId, type, body hash)`. */
+  /** The author's engine signature over `(groupId, eventId, type, canonical body hash)` and the author (see identity.ts). Absent on events logged before the group was replicated. */
   sig?: string;
 }
 
@@ -100,37 +105,53 @@ export interface MemberJoinedBody {
   ownerOf?: HumanRef;
   /** A human member: added in their own right (stays when their last `via` Agent leaves). */
   own?: boolean;
+  /** G2: the engine that hosts this member, with its public key (a member of another engine; the home's own members omit it). */
+  engine?: EngineKey;
+  /** G2: `ownerOf` is the same person as this existing human member, by a person link signed by each engine: they are one member, shown once. */
+  sameAs?: HumanRef;
+  /** G2: the person link that backs `sameAs`; a replica verifies it with the engine keys it has pinned. */
+  personLink?: SignedPersonLink;
   /** Names for an owner added because of the Agent (the event's consequence; informational). */
   ownerHandle?: string;
   ownerDisplayName?: string;
 }
 
 export type GroupEventBody =
-  | { type: "group.created"; body: { name: string; routing: GroupRouting; settings: GroupSettings; creator: HumanRef } }
+  | { type: "group.created"; body: { name: string; routing: GroupRouting; settings: GroupSettings; creator: HumanRef; /** G2: the home engine at creation and its key. */ engine?: EngineKey } }
   | { type: "group.deleted"; body: { by: HumanRef } }
-  | { type: "settings.changed"; body: { name?: string; routing?: GroupRouting; settings?: Partial<GroupSettings>; /** Why the engine changed it by itself. */ reason?: "agent_added" | "facilitator_removed" } }
+  | { type: "settings.changed"; body: { name?: string; routing?: GroupRouting; settings?: Partial<GroupSettings>; /** Why the engine changed it by itself. `home_set`: a group of this engine alone becomes replicable (the home engine and its key are recorded). */ reason?: "agent_added" | "facilitator_removed" | "home_set"; homeEngine?: EngineKey } }
   | { type: "member.joined"; body: MemberJoinedBody }
   | { type: "member.left"; body: { member: MemberRef; reason: "left" | "owner_follows_agent" } }
   | { type: "member.removed"; body: { member: MemberRef; by: MemberRef; /** Members that left with it because they were only there for it (owner follows Agent). */ cascade: MemberRef[] } }
-  | { type: "message.posted"; body: { text: string; mentions: Mention[]; replyTo?: string; /** Reserved (G4). */ attachments?: never[] } }
+  | { type: "message.posted"; body: { text: string; mentions: Mention[]; replyTo?: string; /** G2: an Agent's reply posted by its own engine names the grant it answers (the home checks the grant is open). */ grantSeq?: number; /** Reserved (G4). */ attachments?: never[] } }
   | { type: "message.edited"; body: { target: string; text: string } }
   | { type: "message.deleted"; body: { target: string } }
   | { type: "turn.granted"; body: { agent: AgentRef; upToSeq: number; chainId: string; triggerSeq: number; reason: GrantReason } }
   /** The turn is parked until the Agent's owner decides or answers. Carries no run id: that is shown to the owner only (`GroupView.waiting`). The turn stays open (no new grant, the caps count it once) until `turn.ended`. */
   | { type: "turn.waiting"; body: { agent: AgentRef; chainId: string; grantSeq: number; kind: WaitKind } }
-  | { type: "turn.ended"; body: { agent: AgentRef; outcome: TurnOutcome; chainId: string; /** The `turn.granted` this ends; null when the turn was refused before a grant (chain limits, unavailable Agent). */ grantSeq: number | null; triggerSeq: number; reason?: string; /** The reason in words for a person (a QCA Agent's turn only), at most {@link TURN_DETAIL_MAX_CHARS} characters. */ detail?: string; /** The `message.posted` that holds the reply, when `outcome` is `replied`. */ messageSeq?: number } };
+  | { type: "turn.ended"; body: { agent: AgentRef; outcome: TurnOutcome; chainId: string; /** The `turn.granted` this ends; null when the turn was refused before a grant (chain limits, unavailable Agent). */ grantSeq: number | null; triggerSeq: number; reason?: string; /** The reason in words for a person (a QCA Agent's turn only), at most {@link TURN_DETAIL_MAX_CHARS} characters. */ detail?: string; /** The `message.posted` that holds the reply, when `outcome` is `replied`. */ messageSeq?: number; /** G2: the reply this turn ended with (its eventId); `messageSeq` is filled in by the home. */ messageEventId?: string } }
+  /** G2: the home moves to another member engine. `lastSeq` is the seq of this event (the new home starts at `lastSeq + 1`). `forced`: the old home was unreachable and the new home's own replica head is the truth. */
+  | { type: "home.moved"; body: { from: string; to: EngineKey; lastSeq: number; forced?: boolean } };
 
 export type GroupEvent = EventBase & GroupEventBody;
 export type GroupEventType = GroupEvent["type"];
-export const EVENT_TYPES: readonly GroupEventType[] = ["group.created", "group.deleted", "settings.changed", "member.joined", "member.left", "member.removed", "message.posted", "message.edited", "message.deleted", "turn.granted", "turn.waiting", "turn.ended"];
+export const EVENT_TYPES: readonly GroupEventType[] = ["group.created", "group.deleted", "settings.changed", "member.joined", "member.left", "member.removed", "message.posted", "message.edited", "message.deleted", "turn.granted", "turn.waiting", "turn.ended", "home.moved"];
 /** Named by the design, not produced in G1; a client must ignore a type it does not know. */
-export const RESERVED_EVENT_TYPES = ["member.invited", "member.declined", "role.changed", "reaction.set", "pin.added", "pin.removed", "file.removed", "home.moved"] as const;
+export const RESERVED_EVENT_TYPES = ["member.invited", "member.declined", "role.changed", "reaction.set", "pin.added", "pin.removed", "file.removed"] as const;
 
 /** Frames that exist only on the wire, never in the log (typing, streaming): no `id:` line, so a resume cursor never points at one. */
 export type LiveFrame =
   | { type: "turn.typing"; groupId: string; agent: AgentRef; chainId: string; grantSeq: number }
-  | { type: "message.delta"; groupId: string; agent: AgentRef; chainId: string; grantSeq: number; delta: string };
-export const LIVE_FRAME_TYPES = ["turn.typing", "message.delta"] as const;
+  | { type: "message.delta"; groupId: string; agent: AgentRef; chainId: string; grantSeq: number; delta: string }
+  /** G2: the engines' presence changed (live state, never logged). */
+  | { type: "presence.changed"; groupId: string; presence: GroupPresence };
+export const LIVE_FRAME_TYPES = ["turn.typing", "message.delta", "presence.changed"] as const;
+
+/** `connected`: the engine's link to the home is up (heartbeat within 60 s). `offline`: it is not. `unknown`: this engine cannot tell (a replica whose own link to the home is down). */
+export type PresenceState = "connected" | "offline" | "unknown";
+export interface EnginePresence { engineId: string; state: PresenceState; /** Unix ms of the last change of state; null when it has none yet. */ since: number | null }
+/** Live presence of a group's member engines. `owners` is reserved: whether a person's Flybots is online or away cannot be known by an engine. */
+export interface GroupPresence { source: "home" | "replica"; engines: EnginePresence[]; owners: never[] }
 
 export interface MemberState {
   ref: MemberRef;
@@ -141,6 +162,8 @@ export interface MemberState {
   via: AgentRef[];
   /** Humans: added in their own right. */
   own: boolean;
+  /** Humans (G2): other accounts, on other engines, that a person link ties to this member: one person, shown once. */
+  aliases: HumanRef[];
   /** An Agent member that is not `local` (only `qca`); absent is `local`. */
   agentKind?: "qca";
   joinedSeq: number;
@@ -156,18 +179,22 @@ export interface GroupState {
   headSeq: number;
   createdAt: number;
   deleted: boolean;
+  /** G2: the engine whose members carry no `engineId` (the engine that created, or first replicated, the group); null in a group that was never replicated. */
+  originEngineId: string | null;
+  /** G2: the engine keys the log records (home, and every member engine at its `member.joined`), by engine id. A replica verifies signatures against these. */
+  engines: Record<string, string>;
 }
 
 export const memberKey = (ref: MemberRef | AgentRef): string =>
   "kind" in ref ? (ref.kind === "human" ? `h:${ref.accountId}` : `a:${ref.ownerAccountId}/${ref.agentId}`) : `a:${ref.ownerAccountId}/${ref.agentId}`;
 export const agentKey = (ref: AgentRef): string => `a:${ref.ownerAccountId}/${ref.agentId}`;
 export const sameAgent = (a: AgentRef, b: AgentRef): boolean => a.ownerAccountId === b.ownerAccountId && a.agentId === b.agentId;
-export const agentMember = (ref: AgentRef): AgentMemberRef => ({ kind: "agent", ownerAccountId: ref.ownerAccountId, agentId: ref.agentId });
-export const humanMember = (accountId: string): HumanRef => ({ kind: "human", accountId });
+export const agentMember = (ref: AgentRef, engineId?: string): AgentMemberRef => ({ kind: "agent", ownerAccountId: ref.ownerAccountId, agentId: ref.agentId, ...(engineId === undefined ? {} : { engineId }) });
+export const humanMember = (accountId: string, engineId?: string): HumanRef => ({ kind: "human", accountId, ...(engineId === undefined ? {} : { engineId }) });
 
 export class GroupError extends Error {
   /** `code` is one of the Agent API's closed codes; `reason` is the machine reason clients match on (`details.toolCode`). */
-  constructor(readonly code: "invalid_request" | "not_found" | "not_granted" | "idempotency_conflict" | "revision_conflict" | "unavailable" | "payload_too_large", readonly reason: string, message: string) {
+  constructor(readonly code: "invalid_request" | "not_found" | "not_granted" | "idempotency_conflict" | "revision_conflict" | "unavailable" | "payload_too_large" | "placement_elsewhere", readonly reason: string, message: string) {
     super(message);
     this.name = "GroupError";
   }
