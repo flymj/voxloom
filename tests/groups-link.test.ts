@@ -325,7 +325,7 @@ test("moving the home: the old home hands over to a complete copy, then one tota
   b.service.post(people.b, groupId, { eventId: "evt-before-mv-001", text: "before the move" });
   await until(() => a.store.byEventId(groupId, "evt-before-mv-001") !== null && b.store.head(groupId) === a.store.head(groupId));
   await Bun.sleep(60); // the member's heartbeat reports its head
-  expect(() => b.service.patch(people.b, groupId, { name: "no" })).toThrow(expect.objectContaining({ code: "placement_elsewhere", reason: "not_home" }));
+  // (G6: an admin on a member engine changes settings through the home; see groups-takeover.test.ts)
   const moved = a.service.handoff(people.a, groupId, b.identity.id);
   expect(moved.isHome).toBe(false);
   await until(() => b.service.get(people.b, groupId).isHome);

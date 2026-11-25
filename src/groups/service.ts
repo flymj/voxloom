@@ -517,10 +517,12 @@ export class GroupService implements BlobService {
   }
 
   patch(accountId: string, groupId: string, input: { name?: string; routing?: GroupRouting; settings?: { chain?: Partial<GroupSettings["chain"]>; waiting?: Partial<GroupSettings["waiting"]>; home?: string | null; history?: GroupSettings["history"]; memory?: GroupSettings["memory"]; files?: unknown; /** G6 */ takeover?: unknown } }): GroupView {
+    let viaHome: Extract<GroupEvent, { type: "settings.changed" }>["body"] | null = null;
     const written = this.#store.append(groupId, state => {
       const current = this.#own(accountId, groupId);
       if (state === null) throw new GroupError("not_found", "group_not_found", "Group not found.");
-      this.#requireHome(current);
+      // G6: an admin on a member engine proposes the change to the home like a post; the home judges it by the same rule.
+      this.#requireAdmin(current, accountId); // the home refuses what every replica's fold would refuse (a non-admin's change used to be logged and then stall the copies)
       const body: Extract<GroupEvent, { type: "settings.changed" }>["body"] = {};
       if (input.name !== undefined) { const name = cleanName(input.name); if (name !== current.name) body.name = name; }
       if (input.routing !== undefined) { checkRouting(input.routing, agentRefs(current)); if (JSON.stringify(input.routing) !== JSON.stringify(current.routing)) body.routing = input.routing; }
@@ -563,10 +565,23 @@ export class GroupService implements BlobService {
         if (Object.keys(next).length > 0) body.settings = next;
       }
       if (Object.keys(body).length === 0) return [];
+      if (!this.isHome(current)) { viaHome = body; return []; }
       return [{ eventId: `set-${newGroupId(this.#now)}`, author: this.#human(accountId), at: this.#now, event: { type: "settings.changed", body } }];
     });
     this.#emit(accountId, written);
+    if (viaHome !== null) this.#proposeAdmin(accountId, groupId, "settings.changed", viaHome, "set");
     return this.get(accountId, groupId);
+  }
+
+  /** G6: an admin's change made on a member engine: signed by this engine, queued like a post, sequenced (or refused, and reported) by the home. */
+  #proposeAdmin(accountId: string, groupId: string, type: "settings.changed" | "role.changed", body: unknown, prefix: string): { eventId: string } {
+    const identity = this.#options.engine?.identity;
+    if (identity === undefined || this.#store.link(groupId) === null) throw new GroupError("unavailable", "no_link", "This engine has no link to the group's home.");
+    const author = this.#human(accountId);
+    const eventId = `${prefix}-${newGroupId(this.#now)}`;
+    this.#store.enqueue({ groupId, eventId, type, author, body, sig: signEvent(identity, { groupId, eventId, type, body, author }), at: this.#now });
+    this.#manager?.kick(groupId);
+    return { eventId };
   }
 
   /** G6: the takeover setting as an admin may change it: a known mode, a lease from a minute to a day, a priority list of member engines; `automatic` needs two engines that advertised and a candidate that can serve the others. */
@@ -1547,7 +1562,7 @@ export class GroupService implements BlobService {
     const state = this.#homeGroup(groupId);
     const proposal = raw as { eventId?: unknown; type?: unknown; body?: unknown; author?: unknown; sig?: unknown; at?: unknown };
     if (typeof proposal?.eventId !== "string" || !/^[\x21-\x7e]{1,128}$/u.test(proposal.eventId)) return reject("invalid_event_id");
-    if (typeof proposal.type !== "string" || !["message.posted", "file.removed", "turn.waiting", "turn.ended", "member.joined", "member.removed", "member.left", "engine.advertised", ...PIN_EVENT_TYPES].includes(proposal.type)) return reject("type_not_proposable");
+    if (typeof proposal.type !== "string" || !["message.posted", "file.removed", "turn.waiting", "turn.ended", "member.joined", "member.removed", "member.left", "engine.advertised", "settings.changed", "role.changed", ...PIN_EVENT_TYPES].includes(proposal.type)) return reject("type_not_proposable");
     if (typeof proposal.body !== "object" || proposal.body === null || Array.isArray(proposal.body)) return reject("invalid_body");
     if (typeof proposal.author !== "object" || proposal.author === null || typeof proposal.sig !== "string") return reject("unsigned");
     const author = proposal.author as MemberRef;
@@ -1575,6 +1590,28 @@ export class GroupService implements BlobService {
     }
     const at = opts.tail === true && typeof proposal.at === "number" && Number.isSafeInteger(proposal.at) && proposal.at > 0 && proposal.at <= this.#now ? proposal.at : this.#now;
     const accountId = this.#store.creatorOf(groupId) ?? "";
+    if ((type as string) === "settings.changed" || (type as string) === "role.changed") {
+      // G6: an admin's change from a member engine. The one authority rule decides who; the home adds only the checks a writer here would make.
+      if (author.kind !== "human") return reject("invalid_author");
+      const kind = type as "settings.changed" | "role.changed";
+      if (kind === "settings.changed") {
+        if (Object.keys(body).some(key => !["name", "routing", "settings"].includes(key))) return reject("invalid_body");
+        if (typeof body.settings === "object" && body.settings !== null) {
+          const given = body.settings as Record<string, unknown>;
+          if (Object.keys(given).some(key => !["chain", "waiting", "history", "memory", "files", "takeover"].includes(key))) return reject("invalid_body");
+          if (given.takeover !== undefined) { try { this.#checkTakeover(state, given.takeover); } catch (error) { if (error instanceof GroupError) return reject(error.reason); throw error; } }
+          if (given.files !== undefined) { try { checkFileSettings(given.files); } catch (error) { if (error instanceof GroupError) return reject(error.reason); throw error; } }
+        }
+        if (body.routing !== undefined) { try { checkRouting(body.routing as GroupRouting, agentRefs(state)); } catch (error) { if (error instanceof GroupError) return reject(error.reason); throw error; } }
+        if (body.name !== undefined && typeof body.name !== "string") return reject("invalid_body");
+      }
+      const refusal = eventRejection(state, { type: kind, body, author } as never);
+      if (refusal !== null) return reject(refusal);
+      const written = this.#store.append(groupId, current => current === null || current.deleted || eventRejection(current, { type: kind, body, author } as never) !== null ? [] : [{ eventId: proposal.eventId as string, author, at, sig: proposal.sig as string, event: { type: kind, body: body as never } }]);
+      if (written.length === 0) return reject("not_permitted");
+      this.#emit(accountId, written);
+      return { eventId: proposal.eventId, status: "logged", seq: written[0]!.seq };
+    }
     if ((type as string) === "engine.advertised") {
       const engine = body.engine as EngineKey | undefined;
       if (engine === undefined || engine.id !== engineId) return reject("invalid_body");
@@ -2774,12 +2811,21 @@ export class GroupService implements BlobService {
 
   /** An admin promotes or demotes a person. At least one admin always remains. */
   setRole(accountId: string, groupId: string, targetAccountId: string, role: "admin" | "member"): GroupView {
-    const state = this.#adminHome(accountId, groupId);
+    const own = this.#own(accountId, groupId);
+    const viaHome = !this.isHome(own);
+    if (viaHome) this.#requireAdmin(own, accountId);
+    const state = viaHome ? own : this.#adminHome(accountId, groupId);
     const target = humanHolder(state.members, targetAccountId);
     if (target === undefined || target.ref.kind !== "human") throw new GroupError("not_found", "member_not_found", "That person is not in the group.");
     if (role !== "admin" && role !== "member") throw new GroupError("invalid_request", "invalid_role", "role must be admin or member.");
     if (target.role === role) return this.get(accountId, groupId);
     const by = this.#human(accountId);
+    if (viaHome) {
+      const refusal = eventRejection(state, { type: "role.changed", body: { member: target.ref as HumanRef, role, by }, author: by });
+      if (refusal !== null) throw new GroupError(refusal === "last_admin" ? "revision_conflict" : "not_granted", refusal, refusal === "last_admin" ? "The group needs at least one admin." : "You cannot change roles in this group.");
+      this.#proposeAdmin(accountId, groupId, "role.changed", { member: target.ref as HumanRef, role, by }, "role");
+      return this.get(accountId, groupId);
+    }
     const written = this.#store.append(groupId, current => {
       const live = current ?? state;
       const body = { member: target.ref as HumanRef, role, by };

@@ -263,3 +263,34 @@ test("a claim from an engine the home heard within the lease is refused (lease_l
   expect(a.service.considerClaim(groupId, { ...forged, body: { ...forged.body, term: 1 } } as never)).toMatchObject({ outcome: "refused" });
   expect(termOf(a, groupId)).toBe(1);
 });
+
+// ---- C1: an admin on a member engine ------------------------------------------------------------------------------------------------
+
+test("C1: a promoted admin on a member engine changes settings and roles from their own engine (signed proposals the home judges); a plain member cannot; the home refuses a non-admin's change instead of logging it", async () => {
+  const { a, b, groupId } = await aliceAndBob(fabric);
+  expect(await caught(() => b.service.patch(b.accountId, groupId, { name: "Bob renames" }))).toEqual({ code: "not_granted", reason: "not_admin" });
+  a.service.setRole(a.accountId, groupId, b.accountId, "admin");
+  await until(() => b.service.get(b.accountId, groupId).myRole === "admin");
+  b.service.patch(b.accountId, groupId, { name: "Renamed by Bob", settings: { memory: "stays_here", chain: { maxRuns: 6 } } });
+  await until(() => a.store.state(groupId)!.name === "Renamed by Bob", 8_000, "the home logged Bob's change");
+  const logged = a.store.events(groupId).find(event => event.type === "settings.changed" && event.author.kind === "human" && event.author.accountId === b.accountId)!;
+  expect(logged).toMatchObject({ author: { engineId: b.identity.id }, body: { name: "Renamed by Bob" } });
+  await until(() => sameLog(a, b, groupId));
+  expect(b.service.get(b.accountId, groupId)).toMatchObject({ name: "Renamed by Bob", settings: { memory: "stays_here", chain: { maxRuns: 6 } }, pending: [] });
+  // role changes from the member engine; the last admin rule still holds at the home
+  b.service.setRole(b.accountId, groupId, a.accountId, "member");
+  await until(() => a.service.get(a.accountId, groupId).myRole === "member", 8_000, "Alice was demoted by Bob");
+  await until(() => sameLog(a, b, groupId));
+  expect(await caught(() => b.service.setRole(b.accountId, groupId, b.accountId, "member"))).toEqual({ code: "revision_conflict", reason: "last_admin" });
+  // Alice is no longer an admin: what she asks of the home is refused by the rule, on her own engine and at the home
+  expect(await caught(() => a.service.patch(a.accountId, groupId, { name: "Alice again" }))).toEqual({ code: "not_granted", reason: "not_admin" });
+  expect(a.store.state(groupId)!.name).toBe("Renamed by Bob");
+  const stale = b.service.setRole(b.accountId, groupId, a.accountId, "admin");
+  expect(stale.myRole).toBe("admin");
+  await until(() => a.service.get(a.accountId, groupId).myRole === "admin");
+  // takeover settings go through the same door, with the home's own validation
+  await until(() => a.store.state(groupId)!.engineLinks[b.identity.id] !== undefined);
+  b.service.patch(b.accountId, groupId, { settings: { takeover: { mode: "automatic", leaseSeconds: 120 } } });
+  await until(() => a.store.state(groupId)!.settings.takeover?.mode === "automatic", 8_000, "takeover set by Bob");
+  expect(a.service.get(a.accountId, groupId).takeover).toMatchObject({ mode: "automatic", leaseSeconds: 120 });
+});

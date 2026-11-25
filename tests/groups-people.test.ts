@@ -178,7 +178,7 @@ test("history: from_join sends earlier messages without content, all sends every
 test("roles: an admin promotes and demotes, the group always keeps an admin, a member cannot change roles", async () => {
   const { a, b, groupId } = await aliceAndBob(fabric);
   expect(await caught(() => a.service.setRole(a.accountId, groupId, a.accountId, "member"))).toEqual({ code: "revision_conflict", reason: "last_admin" });
-  expect(await caught(() => b.service.setRole(b.accountId, groupId, b.accountId, "admin"))).toEqual({ code: "placement_elsewhere", reason: "not_home" });
+  expect(await caught(() => b.service.setRole(b.accountId, groupId, b.accountId, "admin"))).toEqual({ code: "not_granted", reason: "not_admin" }); // G6: an admin on a member engine may; a member may not
   const promoted = a.service.setRole(a.accountId, groupId, b.accountId, "admin");
   expect(promoted.members.find(member => member.ref.kind === "human" && member.ref.accountId === b.accountId)!.role).toBe("admin");
   await until(() => sameLog(a, b, groupId));
@@ -257,7 +257,8 @@ test("a person adds more of their own Agents and removes them through their own 
   const author = { kind: "human" as const, accountId: b.accountId, engineId: identity.id };
   for (const [eventId, type, body] of [["evt-adm-00000001", "role.changed", { member: author, role: "admin", by: author }], ["evt-adm-00000002", "settings.changed", { name: "mine" }], ["evt-adm-00000003", "group.deleted", { by: author }]] as const) {
     const [result] = a.service.linkPropose(groupId, identity.id, [{ eventId, type, body, author, sig: signEvent(identity, { groupId, eventId, type, body, author }) }]);
-    expect(result).toMatchObject({ status: "rejected", reason: "type_not_proposable" });
+    // G6: role and settings changes are proposable (judged by the authority rule: Bob is no admin); deleting the group is not
+    expect(result).toMatchObject({ status: "rejected", reason: type === "group.deleted" ? "type_not_proposable" : "not_admin" });
   }
   // a member cannot put another person's Agent into the group, nor take one out
   const stolen = { member: { kind: "agent" as const, ownerAccountId: a.accountId, agentId: "builder", engineId: a.identity.id }, by: author, cascade: [] };
