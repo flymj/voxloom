@@ -33,6 +33,19 @@ CREATE TABLE IF NOT EXISTS group_turns(group_id TEXT NOT NULL, chain_id TEXT NOT
 CREATE TABLE IF NOT EXISTS group_turn_shares(group_id TEXT NOT NULL, grant_seq INTEGER NOT NULL, sha256 TEXT NOT NULL, attachment_json TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(group_id, grant_seq, sha256));
 CREATE TABLE IF NOT EXISTS person_links(person_id TEXT PRIMARY KEY, link_json TEXT NOT NULL, signatures_json TEXT NOT NULL, updated_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS known_engines(engine_id TEXT PRIMARY KEY, public_key TEXT NOT NULL, first_seen INTEGER NOT NULL);
+-- G5. The home's secrets of invitations (digests only; the invitation itself is in the log) and how often a wrong secret was presented.
+CREATE TABLE IF NOT EXISTS group_invitation_secrets(invitation_id TEXT PRIMARY KEY, group_id TEXT NOT NULL, secret_digest TEXT NOT NULL, failures INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+-- G5. The home's record of a member engine: whether its person is another person than the creator, and from which seq it may read messages.
+CREATE TABLE IF NOT EXISTS group_member_engines(group_id TEXT NOT NULL, engine_id TEXT NOT NULL, foreign_person INTEGER NOT NULL, visible_from_seq INTEGER NOT NULL, joined_at INTEGER NOT NULL, PRIMARY KEY(group_id, engine_id));
+-- G5. The owner's own settings for their Agent in one group: on the Agent's engine, never in the log.
+CREATE TABLE IF NOT EXISTS group_agent_controls(group_id TEXT NOT NULL, agent_key TEXT NOT NULL, controls_json TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(group_id, agent_key));
+CREATE TABLE IF NOT EXISTS group_budget(day INTEGER NOT NULL, group_id TEXT NOT NULL, agent_key TEXT NOT NULL, runs INTEGER NOT NULL DEFAULT 0, foreign_runs INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(day, group_id, agent_key));
+-- G5. A reply held for its owner's decision (the \`ask_me\` control). state: pending | approved | rejected.
+CREATE TABLE IF NOT EXISTS group_drafts(group_id TEXT NOT NULL, grant_seq INTEGER NOT NULL, agent_key TEXT NOT NULL, text TEXT NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(group_id, grant_seq));
+-- G5. Blobs a member engine of another person fetched today (each blob counted once per day) and their bytes.
+CREATE TABLE IF NOT EXISTS group_blob_quota(day INTEGER NOT NULL, group_id TEXT NOT NULL, engine_id TEXT NOT NULL, sha256 TEXT NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY(day, group_id, engine_id, sha256));
+-- G5. Engine-wide facts of the owner's presence (appear offline survives a restart).
+CREATE TABLE IF NOT EXISTS engine_flags(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 `;
 
 interface EventRow { group_id: string; seq: number; event_id: string; at: number; type: string; author_json: string; body_json: string; sig: string | null }
@@ -294,6 +307,83 @@ export class GroupStore {
   linkBetween(a: LinkedAccount, b: LinkedAccount): SignedPersonLink | null {
     const has = (link: PersonLink, who: LinkedAccount): boolean => link.accounts.some(account => account.engineId === who.engineId && account.accountId === who.accountId);
     return this.personLinks().find(signed => has(signed.link, a) && has(signed.link, b)) ?? null;
+  }
+
+  // ---- invitations, member engines, controls, budgets, drafts (G5) ---------------------------------------------------------------------
+
+  putInvitationSecret(invitationId: string, groupId: string, digest: string, now: number): void {
+    this.#db.query("INSERT INTO group_invitation_secrets(invitation_id, group_id, secret_digest, failures, created_at) VALUES(?,?,?,0,?)").run(invitationId, groupId, digest, now);
+  }
+  invitationSecret(invitationId: string, groupId: string): { digest: string; failures: number } | null {
+    const row = this.#db.query("SELECT secret_digest, failures FROM group_invitation_secrets WHERE invitation_id=? AND group_id=?").get(invitationId, groupId) as { secret_digest: string; failures: number } | null;
+    return row === null ? null : { digest: row.secret_digest, failures: row.failures };
+  }
+  bumpInvitationFailures(invitationId: string): void { this.#db.query("UPDATE group_invitation_secrets SET failures=failures+1 WHERE invitation_id=?").run(invitationId); }
+  /** An invitation that was used, declined or revoked keeps no secret. */
+  dropInvitationSecret(invitationId: string): void { this.#db.query("DELETE FROM group_invitation_secrets WHERE invitation_id=?").run(invitationId); }
+
+  putMemberEngine(groupId: string, engineId: string, input: { foreignPerson: boolean; visibleFromSeq: number }, now: number): void {
+    this.#db.query("INSERT INTO group_member_engines(group_id, engine_id, foreign_person, visible_from_seq, joined_at) VALUES(?,?,?,?,?) ON CONFLICT(group_id, engine_id) DO UPDATE SET foreign_person=excluded.foreign_person, visible_from_seq=excluded.visible_from_seq")
+      .run(groupId, engineId, input.foreignPerson ? 1 : 0, input.visibleFromSeq, now);
+  }
+  memberEngine(groupId: string, engineId: string): { foreignPerson: boolean; visibleFromSeq: number } | null {
+    const row = this.#db.query("SELECT foreign_person, visible_from_seq FROM group_member_engines WHERE group_id=? AND engine_id=?").get(groupId, engineId) as { foreign_person: number; visible_from_seq: number } | null;
+    return row === null ? null : { foreignPerson: row.foreign_person === 1, visibleFromSeq: row.visible_from_seq };
+  }
+
+  controlsOf(groupId: string, agentKey: string): Record<string, unknown> | null {
+    const row = this.#db.query("SELECT controls_json FROM group_agent_controls WHERE group_id=? AND agent_key=?").get(groupId, agentKey) as { controls_json: string } | null;
+    return row === null ? null : JSON.parse(row.controls_json) as Record<string, unknown>;
+  }
+  putControls(groupId: string, agentKey: string, controls: Record<string, unknown>, now: number): void {
+    this.#db.query("INSERT INTO group_agent_controls(group_id, agent_key, controls_json, updated_at) VALUES(?,?,?,?) ON CONFLICT(group_id, agent_key) DO UPDATE SET controls_json=excluded.controls_json, updated_at=excluded.updated_at").run(groupId, agentKey, JSON.stringify(controls), now);
+  }
+  deleteControls(groupId: string, agentKey: string | null): void {
+    if (agentKey === null) this.#db.query("DELETE FROM group_agent_controls WHERE group_id=?").run(groupId);
+    else this.#db.query("DELETE FROM group_agent_controls WHERE group_id=? AND agent_key=?").run(groupId, agentKey);
+  }
+
+  budgetOf(day: number, groupId: string, agentKey: string): { runs: number; foreignRuns: number } {
+    const row = this.#db.query("SELECT runs, foreign_runs FROM group_budget WHERE day=? AND group_id=? AND agent_key=?").get(day, groupId, agentKey) as { runs: number; foreign_runs: number } | null;
+    return { runs: row?.runs ?? 0, foreignRuns: row?.foreign_runs ?? 0 };
+  }
+  /** Counts one run of the Agent today (and, when other people's message started it, one foreign run). Older days are dropped. */
+  chargeRun(day: number, groupId: string, agentKey: string, foreign: boolean): void {
+    this.#db.query("INSERT INTO group_budget(day, group_id, agent_key, runs, foreign_runs) VALUES(?,?,?,1,?) ON CONFLICT(day, group_id, agent_key) DO UPDATE SET runs=runs+1, foreign_runs=foreign_runs+excluded.foreign_runs").run(day, groupId, agentKey, foreign ? 1 : 0);
+    this.#db.query("DELETE FROM group_budget WHERE day<?").run(day - 2);
+  }
+
+  putDraft(groupId: string, grantSeq: number, agentKey: string, text: string, now: number): void {
+    this.#db.query("INSERT OR IGNORE INTO group_drafts(group_id, grant_seq, agent_key, text, state, created_at) VALUES(?,?,?,?,'pending',?)").run(groupId, grantSeq, agentKey, text, now);
+  }
+  draft(groupId: string, grantSeq: number): { grantSeq: number; agentKey: string; text: string; state: "pending" | "approved" | "rejected"; createdAt: number } | null {
+    const row = this.#db.query("SELECT grant_seq, agent_key, text, state, created_at FROM group_drafts WHERE group_id=? AND grant_seq=?").get(groupId, grantSeq) as { grant_seq: number; agent_key: string; text: string; state: "pending" | "approved" | "rejected"; created_at: number } | null;
+    return row === null ? null : { grantSeq: row.grant_seq, agentKey: row.agent_key, text: row.text, state: row.state, createdAt: row.created_at };
+  }
+  pendingDrafts(groupId: string, agentKey?: string): Array<{ grantSeq: number; agentKey: string; text: string; createdAt: number }> {
+    const rows = (agentKey === undefined
+      ? this.#db.query("SELECT grant_seq, agent_key, text, created_at FROM group_drafts WHERE group_id=? AND state='pending' ORDER BY grant_seq").all(groupId)
+      : this.#db.query("SELECT grant_seq, agent_key, text, created_at FROM group_drafts WHERE group_id=? AND agent_key=? AND state='pending' ORDER BY grant_seq").all(groupId, agentKey)) as Array<{ grant_seq: number; agent_key: string; text: string; created_at: number }>;
+    return rows.map(row => ({ grantSeq: row.grant_seq, agentKey: row.agent_key, text: row.text, createdAt: row.created_at }));
+  }
+  decideDraft(groupId: string, grantSeq: number, state: "approved" | "rejected"): boolean {
+    return this.#db.query("UPDATE group_drafts SET state=? WHERE group_id=? AND grant_seq=? AND state='pending'").run(state, groupId, grantSeq).changes > 0;
+  }
+
+  /** Whether `engineId` may take this blob today under `limit` bytes a day (each blob counted once a day); records it when it may. */
+  chargeBlob(day: number, groupId: string, engineId: string, sha256: string, bytes: number, limit: number): boolean {
+    if (this.#db.query("SELECT 1 AS x FROM group_blob_quota WHERE day=? AND group_id=? AND engine_id=? AND sha256=?").get(day, groupId, engineId, sha256) !== null) return true;
+    const used = (this.#db.query("SELECT COALESCE(SUM(bytes),0) AS n FROM group_blob_quota WHERE day=? AND group_id=? AND engine_id=?").get(day, groupId, engineId) as { n: number }).n;
+    if (used + bytes > limit) return false;
+    this.#db.query("INSERT INTO group_blob_quota(day, group_id, engine_id, sha256, bytes) VALUES(?,?,?,?,?)").run(day, groupId, engineId, sha256, bytes);
+    this.#db.query("DELETE FROM group_blob_quota WHERE day<?").run(day - 2);
+    return true;
+  }
+
+  flag(key: string): string | null { return (this.#db.query("SELECT value FROM engine_flags WHERE key=?").get(key) as { value: string } | null)?.value ?? null; }
+  setFlag(key: string, value: string | null): void {
+    if (value === null) this.#db.query("DELETE FROM engine_flags WHERE key=?").run(key);
+    else this.#db.query("INSERT INTO engine_flags(key, value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(key, value);
   }
 
   readMarker(groupId: string, accountId: string): number {

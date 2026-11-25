@@ -88,6 +88,9 @@ export class GroupLinkManager {
   status(groupId: string): LinkStatus | undefined { return this.#runners.get(groupId)?.status; }
   problems(groupId: string): Array<{ at: number; seq: number | null; reason: string }> { return this.#runners.get(groupId)?.problems ?? []; }
 
+  /** Every link's heartbeat is sent now (the owner's presence changed). */
+  pokeAll(): void { for (const runner of this.#runners.values()) runner.poke?.(); }
+
   /** Something was queued: send it now. */
   kick(groupId: string): void {
     const runner = this.#runners.get(groupId);
@@ -205,6 +208,12 @@ export class GroupLinkManager {
             runner.poke?.();
           } else if (frame.type === "presence.changed") this.#service.acceptPresence(runner.groupId, (frame as { presence: GroupPresence }).presence);
           else if (frame.type === "turn.typing" || frame.type === "message.delta") this.#service.acceptLive(runner.groupId, frame as LiveFrame);
+          else if (frame.type === "link.closed") {
+            // The home ends this link for good (left, removed, group deleted): said once; the copy stays and stops updating.
+            const reason = (frame as { reason?: unknown }).reason;
+            this.#service.linkClosedByHome(runner.groupId, reason === "left" || reason === "group_deleted" ? reason : "removed");
+            return;
+          }
         }
       } finally { connection.abort(); await Promise.allSettled([pump, beat]); }
       if (!runner.stopped) throw new Error("the home closed the stream");
@@ -308,7 +317,8 @@ export class GroupLinkManager {
   /** Heartbeat every 20 s, and right after this copy applied something (the home hands the group over only to a copy that reports it is complete). */
   async #heartbeat(runner: Runner, link: ReplicaLink, fetcher: typeof fetch, token: string, connection: AbortController): Promise<void> {
     const beat = async (): Promise<void> => {
-      const response = await this.#call(runner, link, fetcher, token, "POST", "/heartbeat", { headSeq: this.#options.store.head(runner.groupId) }, connection.signal);
+      // G5: the beat also says whether this engine's person is there (their client's report) and the state of the QCA Agents it hosts.
+      const response = await this.#call(runner, link, fetcher, token, "POST", "/heartbeat", this.#service.heartbeatBody(runner.groupId), connection.signal);
       if (!response.ok) throw new Error(`heartbeat: http_${response.status}`);
       this.#service.acceptPresence(runner.groupId, ((await response.json().catch(() => null)) as { presence?: GroupPresence } | null)?.presence ?? null);
     };
