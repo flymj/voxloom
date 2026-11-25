@@ -228,3 +228,35 @@ test("an operator-declared reasoning profile lands on the platform catalog row a
   // A pre-existing catalog row keeps its metadata unless the operator declared a profile for it.
   expect(rows.find((row) => row.modelId === "Qwen3.8-Max")?.entry.reasoning_profile).toEqual({ levels: ["low"] });
 });
+
+test("a dropped declaration clears the carried-over user-owned profile; discovered and unsourced profiles stay", () => {
+  const i = input();
+  i.snapshot.catalog["Qwen3.8-Max"]!.reasoning_profile = { param_format: "openai_reasoning_effort", levels: ["low"], source: "user" } as never;
+  (i.snapshot.catalog as Record<string, unknown>)["qwen3.8-max"] = { provider: "genius", model: "qwen", label: "Alias", reasoning_profile: { param_format: "anthropic_thinking", levels: { min: 1024, max: 8192 }, source: "heuristic" } };
+  i.provisions = withProviderProvision(i.provisions, {
+    providerId: "genius", label: "Genius", baseUrl: "https://platform.invalid", apiKey: "k", apiFormat: "openai", models: ["qwen"], sharedModels: ["qwen"],
+  });
+  const rows = planPlatformModels(i).bindings;
+  // No declaration for "qwen" any more: the user-owned profile is cleared (null), not carried forward.
+  expect(rows.find((row) => row.modelId === "Qwen3.8-Max")?.entry).toHaveProperty("reasoning_profile", null);
+  // A discovered profile is the Runtime's to refresh and stays as it was.
+  expect(rows.find((row) => row.modelId === "qwen3.8-max")?.entry.reasoning_profile).toMatchObject({ source: "heuristic" });
+  // Declaring it again replaces rather than clears.
+  i.provisions = withProviderProvision(i.provisions, {
+    providerId: "genius", label: "Genius", baseUrl: "https://platform.invalid", apiKey: "k", apiFormat: "openai", models: ["qwen"], sharedModels: ["qwen"],
+    reasoning: { qwen: { levels: ["low", "high"] } },
+  });
+  expect(planPlatformModels(i).bindings.find((row) => row.modelId === "Qwen3.8-Max")?.entry.reasoning_profile)
+    .toEqual({ param_format: "openai_reasoning_effort", levels: ["low", "high"], source: "user" });
+});
+
+test("a declared budget profile lands on the platform row in the Runtime's stored form, user-owned", () => {
+  const i = input();
+  i.provisions = withProviderProvision(i.provisions, {
+    providerId: "claude", label: "Claude", baseUrl: "https://platform.invalid", apiKey: "k", apiFormat: "anthropic", models: ["claude-x"], sharedModels: ["claude-x"],
+    reasoning: { "claude-x": { paramFormat: "anthropic_thinking", budget: { min: 1024, max: 64000 }, default: 8000, effortLevels: ["low", "high", "none"], offAllowed: true } },
+  });
+  expect(planPlatformModels(i).bindings.find((row) => row.upstreamModel === "claude-x")?.entry.reasoning_profile).toEqual({
+    param_format: "anthropic_thinking", levels: { min: 1024, max: 64000 }, default: 8000, effort_levels: ["low", "high", "none"], off_allowed: true, source: "user",
+  });
+});
