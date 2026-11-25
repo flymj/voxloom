@@ -222,3 +222,61 @@ test("an image the engine cannot read from its store is said to be not available
   expect(h.started[0]!.input).toContain(`[image: gone.png, 1x1, image/png, ${PNG_1X1.length} bytes; the file is not available to you right now]`);
   expect(jpeg(2, 2).length).toBeGreaterThan(0);
 });
+
+test("an Agent's shared file: staged aside, nothing in the room until approved, then attached to its reply of that turn; declined or too late it leaves nothing", async () => {
+  const h = harness();
+  const report = text("Release report\nAll green.\n");
+  const limits = h.service.shareLimits(h.groupId, BUILDER)!;
+  expect(limits).toEqual({ maxFileBytes: 25 * 1024 * 1024, groupName: "Files" });
+  expect(h.service.shareLimits(h.groupId, { ownerAccountId: ALICE, agentId: "stranger" })).toBeNull();
+  const staged = await h.service.stageShare(h.groupId, BUILDER, { name: "../report.txt", bytes: report });
+  expect(staged).toEqual({ sha256: sha256(report), name: "_report.txt", mediaType: "text/plain", size: report.length, kind: "file" });
+  expect(h.events().some(event => event.type === "message.posted" && (event.body.attachments?.length ?? 0) > 0)).toBe(false);
+  // The turn the owner approved it for: only an open grant takes it.
+  expect(h.service.attachShare(h.groupId, 999, BUILDER, staged)).toBe(false);
+  h.post([], "@Builder share it");
+  await h.service.idle();
+  const ended = h.events().find(event => event.type === "turn.ended")!;
+  expect(ended).toMatchObject({ body: { outcome: "replied" } });
+  expect(h.service.attachShare(h.groupId, 6, BUILDER, staged)).toBe(false); // that grant is closed now
+  // Declined, or approved too late: the staged bytes go (no message carries them).
+  h.service.discardShare(h.groupId, staged.sha256);
+  expect(h.store.blobs()!.facts(h.groupId, staged.sha256)).toBeNull();
+});
+
+test("the reply of a turn carries the files its Agent was approved to share, even when it said nothing else; the files then leave the waiting list", async () => {
+  const root = makeTempDir("vox-share-reply-");
+  const store = new GroupStore(new Database(":memory:"), { blobRoot: root });
+  const directory: GroupDirectory = { agent: (_a, ref) => ref.agentId === "builder" ? { ref, name: "Builder", kind: "local", enabled: true } : null, accountLabel: () => "alice", accountEnabled: () => true };
+  let release!: () => void; const gate = new Promise<void>(resolve => { release = resolve; });
+  let answer = "Here it is.";
+  const turns: GroupTurnPort = {
+    async start() { return { runId: "run-1" }; },
+    async poll(_a, _r, cursor) { await gate; return { state: "done", cursor, deltas: [], status: "completed", text: answer }; },
+    async cancel() {},
+  };
+  const service = new GroupService({ store, directory, turns, pollMs: 5, turnTimeoutMs: 5_000 });
+  const group = service.create(ALICE, { name: "Files", agents: [BUILDER], routing: { policy: "mention_only" } });
+  const doc = text("shared by the Agent\n");
+  const staged = await service.stageShare(group.groupId, BUILDER, { name: "doc.txt", bytes: doc });
+  service.post(ALICE, group.groupId, { eventId: "event-share-0001", text: "@Builder share the doc" });
+  const grant = store.events(group.groupId).find(event => event.type === "turn.granted")!;
+  expect(service.attachShare(group.groupId, grant.seq, BUILDER, staged)).toBe(true);
+  expect(store.shares(group.groupId, grant.seq)).toEqual([staged]);
+  answer = "NO_REPLY"; // it has nothing to say; the file still goes out
+  release(); await service.idle();
+  const reply = store.events(group.groupId).filter(event => event.type === "message.posted").at(-1) as Extract<GroupEvent, { type: "message.posted" }>;
+  expect(reply.author).toMatchObject({ kind: "agent", agentId: "builder" });
+  expect(reply.body.text).toBe("");
+  expect(reply.body.attachments).toEqual([staged]);
+  expect(store.events(group.groupId).at(-1)).toMatchObject({ type: "turn.ended", body: { outcome: "replied", messageSeq: reply.seq } });
+  expect(store.shares(group.groupId, grant.seq)).toEqual([]);
+  expect(service.blobStatus({ kind: "account", accountId: ALICE }, group.groupId, staged.sha256).state).toBe("held");
+});
+
+test("sharing is bounded by the group's limits like any upload", async () => {
+  const h = harness();
+  h.service.patch(ALICE, h.groupId, { settings: { files: { maxFileBytes: 65_536, quotaBytes: 1_048_576 } } });
+  expect((await refusal(h.service.stageShare(h.groupId, BUILDER, { name: "big.txt", bytes: textOfSize(70_000, "b") }))).reason).toBe("file_too_large");
+  expect(h.service.shareLimits(h.groupId, BUILDER)!.maxFileBytes).toBe(65_536);
+});

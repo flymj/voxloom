@@ -372,6 +372,15 @@ export const AGENT_API_GROUP_FILES = {
   removeStates: ["pending", "removed"],
   /** What a run is given of the attachments in its transcript window, and its limits (taken newest first; what is left out is said in the transcript). */
   run: { images: 8, imageBytes: 8_388_608, imagesTotalBytes: 20_971_520, files: 8, fileBytes: 524_288, filesTotalBytes: 2_097_152, fetchWaitMs: 20_000 },
+  /**
+   * An Agent shares a file of its own with `agent_self.group_share {path | artifact_id, name?, idempotency_key}` (group runs only). `path` must be inside the Agent's own working
+   * directories (links that lead out are refused); the group's per-file limit and quota apply. The bytes are held aside, then the Agent's OWNER is asked through the run's ordinary
+   * approval (`mcpApprovals`: `serverId` `voxloom-group`, `tool` `share_file`, `level` `high`; standing approvals never apply): the turn is `waiting` (`kind: "approval"`) until the
+   * decision. Approved: the file is attached to the Agent's reply message of that turn; declined or expired: nothing of it reaches the room. The tool answers `shared`, `declined`
+   * or `expired`, or one of the refusals in `agentShare.refusals`.
+   */
+  agentShare: { tool: "agent_self.group_share", approval: { serverId: "voxloom-group", tool: "share_file", level: "high", reason: "external_send" }, answers: ["declined", "duplicate", "expired", "shared"],
+    refusals: ["self_share_not_found", "self_share_not_group", "self_share_source_denied", "self_share_too_large", "self_share_unavailable"] },
   retentionSweepEveryMs: 3_600_000,
   orphanGraceMs: 86_400_000,
 } as const;

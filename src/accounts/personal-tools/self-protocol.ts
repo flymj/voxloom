@@ -13,10 +13,12 @@ export type McpOperation = (typeof MCP_OPERATIONS)[number];
 export const TWIN_CONTEXT_OPERATION = "twin_context" as const;
 /** Agent-callable personal memory (search / read / note) on the run's own store; granted only when the run has a bound memory store. */
 export const MEMORY_OPERATIONS = ["memory_search", "memory_get", "memory_note"] as const;
+/** G4: an Agent shares a file of its own into the room of the group turn it is running (group runs only; the owner approves each one). */
+export const GROUP_FILE_OPERATIONS = ["group_share"] as const;
 export type MemoryOperation = (typeof MEMORY_OPERATIONS)[number];
 /** A remote or delegated caller (another Agent, an A2A peer, a digital-twin group run) may read memory but must not plant it on purpose. */
 export const MEMORY_NOTE_REFUSED_PROVIDERS: readonly string[] = ["agent", "a2a", "digital_twin"];
-export type SelfOperation = "describe" | "send_owner_message" | typeof TWIN_CONTEXT_OPERATION | MemoryOperation | "update_config" | "propose_create_agent" | "propose_delete_agent" | ScheduleOperation | McpOperation | DingTalkMessageOperation;
+export type SelfOperation = "describe" | "send_owner_message" | typeof TWIN_CONTEXT_OPERATION | MemoryOperation | typeof GROUP_FILE_OPERATIONS[number] | "update_config" | "propose_create_agent" | "propose_delete_agent" | ScheduleOperation | McpOperation | DingTalkMessageOperation;
 export interface SelfExecutionPort {
   invoke(operation: SelfOperation, args: Record<string, unknown>, context: {
     signal: AbortSignal; deadlineAt: number | null;
@@ -28,6 +30,8 @@ export const SELF_ERROR_CODES = [
   "self_invalid_input", "self_not_owner", "self_scheduled_run", "self_delegated_run", "self_stale_revision", "self_model_unavailable", "self_thinking_unsupported",
   // Personal memory operations: no bound store for this run, a per-run call budget, an id that is not a visible entry.
   "self_memory_unavailable", "self_memory_budget", "self_memory_not_found",
+  // group_share (group runs only): not a group run, a path outside the Agent's working directories, a file that is not there, one the group would not take, the owner said no.
+  "self_share_not_group", "self_share_source_denied", "self_share_not_found", "self_share_too_large", "self_share_unavailable",
   "self_destination_unsupported", "self_schedule_forbidden", "self_schedule_not_found", "self_unavailable", "self_schedule_limit", "self_mcp_server_unknown", "self_mcp_not_authenticated", "self_mcp_upstream_unavailable", "self_cancelled", "self_timed_out", "self_failed",
   // host_skills.install refusals with a reason the model can act on (fixed codes; never the cause text, a path or a URL).
   "self_skill_source_denied", "self_skill_source_unreachable", "self_skill_ref_not_found", "self_skill_invalid", "self_skill_exists", "self_skill_path_not_found", "self_skill_too_large",
@@ -129,6 +133,18 @@ export const memoryGetArgsSchema = z.object({ id: z.string().min(1).max(128) }).
 /** `pin`: in a group run, propose the text to the room as a pin instead of noting it (a person must confirm); refused elsewhere. `seqs`: in a group run, the transcript positions (`#12`) the note rests on; the host checks them against the window the run was given. Ignored elsewhere. */
 export const MEMORY_NOTE_SEQS_MAX = 20;
 export const memoryNoteArgsSchema = z.object({ text: z.string().min(1).max(MEMORY_NOTE_MAX_CHARS), idempotency_key: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/), seqs: z.array(z.number().int().min(1).max(Number.MAX_SAFE_INTEGER)).max(MEMORY_NOTE_SEQS_MAX).optional(), pin: z.boolean().optional() }).strict();
+/**
+ * `group_share` (group runs only): put a file of this Agent into the room, attached to its reply of this turn. Exactly one of `path` (a file in the Agent's
+ * working directories) or `artifact_id` (a revision this run published with agent_artifacts). The owner of the Agent must approve it (it can move files out
+ * of their machine into a room with other people); the call waits for the decision and answers `shared` or `declined`.
+ */
+export const groupShareArgsSchema = z.object({
+  path: z.string().min(1).max(1024).optional(), artifact_id: z.string().min(1).max(200).optional(), name: z.string().min(1).max(255).optional(),
+  idempotency_key: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
+}).strict().refine(value => (value.path === undefined) !== (value.artifact_id === undefined), { message: "exactly one of path and artifact_id" });
+export const groupShareResultSchema = z.object({
+  status: z.enum(["shared", "declined", "expired", "duplicate"]), name: z.string().max(255).optional(), media_type: z.string().max(128).optional(), size: z.number().int().min(0).optional(),
+}).strict();
 const memoryLayer = z.enum(["agent", "person", "group", "pins"]);
 export const MEMORY_RESULT_MAX_BYTES = 32 * 1024;
 export const memorySearchResultSchema = z.object({
@@ -150,6 +166,7 @@ export const selfInvocationSchema = z.discriminatedUnion("operation", [
   z.object({ operation: z.literal("twin_context"), args: twinContextArgsSchema }).strict(),
   z.object({ operation: z.literal("memory_search"), args: memorySearchArgsSchema }).strict(),
   z.object({ operation: z.literal("memory_get"), args: memoryGetArgsSchema }).strict(),
+  z.object({ operation: z.literal("group_share"), args: groupShareArgsSchema }).strict(),
   z.object({ operation: z.literal("memory_note"), args: memoryNoteArgsSchema }).strict(),
   z.object({ operation: z.literal('send_dingtalk_message'), args: dingTalkMessageArgsSchema }).strict(),
   z.object({ operation: z.literal('dingtalk_message_status'), args: dingTalkMessageStatusArgsSchema }).strict(),
@@ -249,7 +266,7 @@ export const scheduleResultSchemas = {
   schedule_resume: scheduleStateResultSchema, schedule_delete: scheduleStateResultSchema, schedule_history: scheduleHistoryResultSchema,
   run_in_background: runInBackgroundResultSchema,
 } as const;
-export const selfResultSchema = z.union([ownerMessageResultSchema, selfDescribeResultSchema, selfUpdateConfigResultSchema, mcpListResultSchema, mcpToolsResultSchema, scheduleCreateResultSchema, scheduleListResultSchema, scheduleGetResultSchema, scheduleStateResultSchema, scheduleHistoryResultSchema, runInBackgroundResultSchema, dingTalkMessageResultSchema, twinContextResultSchema, memorySearchResultSchema, memoryGetResultSchema, memoryNoteResultSchema]);
+export const selfResultSchema = z.union([ownerMessageResultSchema, selfDescribeResultSchema, selfUpdateConfigResultSchema, mcpListResultSchema, mcpToolsResultSchema, scheduleCreateResultSchema, scheduleListResultSchema, scheduleGetResultSchema, scheduleStateResultSchema, scheduleHistoryResultSchema, runInBackgroundResultSchema, dingTalkMessageResultSchema, twinContextResultSchema, memorySearchResultSchema, memoryGetResultSchema, memoryNoteResultSchema, groupShareResultSchema]);
 export type SelfUpdateConfigResult = z.output<typeof selfUpdateConfigAppliedSchema>;
 export type SelfAwaitingApproval = z.output<typeof selfAwaitingApprovalSchema>;
 export type SelfDescribeResult = z.output<typeof selfDescribeResultSchema>;

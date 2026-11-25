@@ -2278,6 +2278,8 @@ export async function startAdminConsole(options: {
         activity: (accountId, body) => agentEvents.publish(accountId, body),
       });
       service.setGroupMemory(createGroupMemoryPort(groups));
+      service.setGroupShare({ limits: (groupId, agent) => groups.shareLimits(groupId, agent), stage: (groupId, agent, input) => groups.stageShare(groupId, agent, input),
+        attach: (groupId, grantSeq, agent, attachment) => groups.attachShare(groupId, grantSeq, agent, attachment), discard: (groupId, sha256) => groups.discardShare(groupId, sha256) });
       const groupDirectory = createGroupMemoryDirectory(groups);
       service.setGroupDirectory({ info: groupDirectory.info });
       groupGoneProbe = { gone: groupDirectory.gone };

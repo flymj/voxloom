@@ -488,6 +488,28 @@
     "maxTotalBytes": 2097152
   },
   "groupFiles": {
+    "agentShare": {
+      "answers": [
+        "declined",
+        "duplicate",
+        "expired",
+        "shared"
+      ],
+      "approval": {
+        "level": "high",
+        "reason": "external_send",
+        "serverId": "voxloom-group",
+        "tool": "share_file"
+      },
+      "refusals": [
+        "self_share_not_found",
+        "self_share_not_group",
+        "self_share_source_denied",
+        "self_share_too_large",
+        "self_share_unavailable"
+      ],
+      "tool": "agent_self.group_share"
+    },
     "attachmentKeys": [
       "kind",
       "mediaType",

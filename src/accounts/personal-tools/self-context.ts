@@ -3,7 +3,7 @@ import type { PluginAwareness } from "../../skills/plugin-skills.ts";
  * Host-generated self-knowledge of a personal run: the `关于你自己` instruction section and the `describe` projection.
  * Pure. Never includes account ids, connection scopes, message ids or filesystem paths.
  */
-import { MEMORY_NOTE_REFUSED_PROVIDERS, MEMORY_OPERATIONS, type SelfDescribeResult, type SelfErrorCode } from "./self-protocol.ts";
+import { GROUP_FILE_OPERATIONS, MEMORY_NOTE_REFUSED_PROVIDERS, MEMORY_OPERATIONS, type SelfDescribeResult, type SelfErrorCode } from "./self-protocol.ts";
 import type { ConnectedAccountAwareness } from "./account-awareness.ts";
 import { CHAT_NAMESPACES, chatNamespaceOf } from "../../control/catalog.ts";
 import { adminRefusalCode, type AdminRefusal } from "./admin-protocol.ts";
@@ -14,7 +14,7 @@ export interface SelfOperationStatus { op: string; available: boolean; code: Sel
 
 /** Every operation the model may be told about; later slices implement them and add to IMPLEMENTED_SELF_OPERATIONS. */
 export const ALL_SELF_OPERATIONS = [
-  "send_owner_message", "twin_context", ...MEMORY_OPERATIONS, ...DINGTALK_MESSAGE_OPERATIONS,
+  "send_owner_message", "twin_context", ...MEMORY_OPERATIONS, ...GROUP_FILE_OPERATIONS, ...DINGTALK_MESSAGE_OPERATIONS,
   "describe", "update_config", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable",
   "schedule_create", "schedule_list", "schedule_get", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history", "run_in_background",
   "mcp_list", "mcp_tools",
@@ -59,6 +59,8 @@ export function selfOperationStatuses(input: {
     }
     if (input.sourceProvider === "digital_twin") return { op, available: false, code: "self_delegated_run" };
     if (input.sourceProvider === "routine") return { op, available: false, code: "self_scheduled_run" };
+    // Sharing a file into a room exists only in a group run (the deployment says so through `implemented`).
+    if (op === "group_share") return { op, available: implemented.has(op), code: implemented.has(op) ? null : "self_share_not_group" };
     if ((DINGTALK_MESSAGE_OPERATIONS as readonly string[]).includes(op) && input.sourceProvider !== 'dingtalk') return { op, available: false, code: 'self_channel_unavailable' };
     if (CONFIG_WRITES.has(op) && (input.sourceProvider === "agent" || input.sourceProvider === "a2a")) return { op, available: false, code: "self_delegated_run" };
     if (OWNER_ONLY.has(op) && !input.owned) return { op, available: false, code: "self_not_owner" };
@@ -117,6 +119,7 @@ const REASONS: Partial<Record<SelfErrorCode, string>> = {
   self_delegated_run: "由其他 Agent 或 A2A 发起的运行不能修改配置或技能",
   self_unavailable: "此部署暂未开放",
   self_memory_unavailable: "本次运行没有绑定个人记忆",
+  self_share_not_group: "只在群聊运行中可用",
   self_destination_unsupported: "本次运行没有可绑定的钉钉会话，请使用 task_page",
   self_schedule_forbidden: "只有本群当前共享身份的所有者才能管理群投递计划",
   self_schedule_not_found: "未找到你的定时任务，可能已删除",

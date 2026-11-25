@@ -26,8 +26,8 @@ import {
   type Attachment, type GroupFileSettings, type GroupPin, type PinProposal, type WaitKind, type AgentRef, type EngineKey, type EventAuthor, type GroupEvent, type GroupPresence, type GroupRouting, type GroupSettings, type GroupState, type HumanRef, type LiveFrame, type MemberRef, type Mention, type PresenceState, type TurnOutcome,
 } from "./model.ts";
 import { humanHolder } from "./rules.ts";
-import { attachmentOf, attachmentRejection, checkFileSettings, describeAttachment, fileRemovalRejection, parsePostedAttachments, planTurnAttachments, windowAttachments, type AttachmentInput, type BlobFacts, type WindowAttachment } from "./attachments.ts";
-import { ORPHAN_GRACE_MS, type ReceiveResult } from "./blobs.ts";
+import { attachmentOf, attachmentRejection, checkFileSettings, describeAttachment, sanitizeName, fileRemovalRejection, parsePostedAttachments, planTurnAttachments, windowAttachments, type AttachmentInput, type BlobFacts, type WindowAttachment } from "./attachments.ts";
+import { BLOB_CHUNK_MAX_BYTES, ORPHAN_GRACE_MS, type ReceiveResult } from "./blobs.ts";
 import type { BlobService, BlobStatus, BlobWho } from "./blob-http.ts";
 
 /** The signer a store of an engine uses: events authored on this engine (or by the group itself) are signed with its key; other engines' events must arrive signed. */
@@ -905,10 +905,13 @@ export class GroupService implements BlobService {
   #commitResult(accountId: string, grant: Extract<GroupEvent, { type: "turn.granted" }>, done: Extract<TurnPoll, { state: "done" }>): void {
     const { groupId } = grant;
     const { agent, chainId, triggerSeq } = grant.body;
-    const text = done.text?.trim() ?? "";
+    // G4: files the owner approved this Agent to share ride with its reply (a turn that said nothing but shared a file still posts).
+    const shares = done.status === "completed" ? this.#store.shares(groupId, grant.seq) : [];
+    const said = done.text?.trim() ?? "";
+    const text = shares.length > 0 && (said === "" || said === "NO_REPLY") ? "" : said;
     if (done.status === "cancelled") { this.#commitEnd(accountId, grant, "cancelled", done.reason, done.detail); return; }
     if (done.status === "failed") { this.#commitEnd(accountId, grant, "failed", done.reason ?? "run_failed", done.detail); return; }
-    if (text === "" || text === "NO_REPLY") { this.#commitEnd(accountId, grant, "silent"); return; }
+    if ((text === "" && shares.length === 0) || text === "NO_REPLY") { this.#commitEnd(accountId, grant, "silent"); return; }
     if (this.#closed) return;
     const group = this.#store.state(groupId);
     if (group !== null && !this.isHome(group)) {
@@ -918,10 +921,11 @@ export class GroupService implements BlobService {
       const mentions = mentionsInText(group, clipped).filter(mention => !sameAgent(mention, agent));
       const trigger = this.#store.event(groupId, triggerSeq);
       this.#propose(groupId, [
-        { eventId: `reply-${grant.seq}`, type: "message.posted", body: { text: clipped, mentions, ...(trigger?.type === "message.posted" ? { replyTo: trigger.eventId } : {}), grantSeq: grant.seq } },
+        { eventId: `reply-${grant.seq}`, type: "message.posted", body: { text: clipped, mentions, ...(trigger?.type === "message.posted" ? { replyTo: trigger.eventId } : {}), ...(shares.length === 0 ? {} : { attachments: shares }), grantSeq: grant.seq } },
         { eventId: `end-${grant.seq}`, type: "turn.ended", body: { agent, outcome: "replied", chainId, grantSeq: grant.seq, triggerSeq, messageEventId: `reply-${grant.seq}` } },
       ], agent);
       this.#store.finishTurn(groupId, chainId, agentKey(agent), grant.body.upToSeq);
+      this.#store.clearShares(groupId, grant.seq);
       return;
     }
     try {
@@ -932,14 +936,48 @@ export class GroupService implements BlobService {
         const author = agentMember(agent, this.engineId);
         const mentions = mentionsInText(state, clipped).filter(mention => !sameAgent(mention, agent));
         const trigger = this.#store.event(groupId, triggerSeq);
-        const posted: NewEvent = { eventId: `reply-${grant.seq}`, author, at: this.#now, event: { type: "message.posted", body: { text: clipped, mentions, ...(trigger?.type === "message.posted" ? { replyTo: trigger.eventId } : {}) } } };
+        const posted: NewEvent = { eventId: `reply-${grant.seq}`, author, at: this.#now, event: { type: "message.posted", body: { text: clipped, mentions, ...(trigger?.type === "message.posted" ? { replyTo: trigger.eventId } : {}), ...(shares.length === 0 ? {} : { attachments: shares }) } } };
         const ended: NewEvent = { eventId: `end-${grant.seq}`, author, at: this.#now, event: { type: "turn.ended", body: { agent, outcome: "replied", chainId, grantSeq: grant.seq, triggerSeq, messageSeq: head + 1 } } };
         return [posted, ended, ...this.#planTurns(state, groupId, head + 1, `reply-${grant.seq}`, author, mentions, chainId, head + 1)];
       });
       this.#emit(accountId, written);
       this.#startGrants(accountId, written);
     } catch { /* a repeated commit (the reply's eventId is unique): the first record stands */ }
-    try { this.#store.finishTurn(groupId, chainId, agentKey(agent), grant.body.upToSeq); } catch { /* a closed store */ }
+    try { this.#store.finishTurn(groupId, chainId, agentKey(agent), grant.body.upToSeq); this.#store.clearShares(groupId, grant.seq); } catch { /* a closed store */ }
+  }
+
+  // ---- an Agent sharing a file (G4) ---------------------------------------------------------------------------------------------
+
+  /** What an Agent of this engine may share in `groupId`: the group's per-file limit and name; null when it is not a member here (or the group is gone). */
+  shareLimits(groupId: string, agent: AgentRef): { maxFileBytes: number; groupName: string } | null {
+    const state = this.#store.state(groupId);
+    if (state === null || state.deleted || !hasAgent(state, agent) || !this.hostsAgent(state, agent)) return null;
+    return { maxFileBytes: filesOf(state.settings).maxFileBytes, groupName: state.name };
+  }
+  /** Stores the bytes an Agent wants to share in the group's blob store (the group's size and quota limits apply) and returns the attachment as it will be posted. Nothing is shown to the room yet. */
+  async stageShare(groupId: string, agent: AgentRef, input: { name: string; bytes: Uint8Array }): Promise<Attachment> {
+    const state = this.#store.state(groupId);
+    if (state === null || state.deleted || !hasAgent(state, agent) || !this.hostsAgent(state, agent)) throw new GroupError("not_found", "group_not_found", "Group not found.");
+    const blobs = this.#blobStore();
+    const sha256 = new Bun.CryptoHasher("sha256").update(input.bytes).digest("hex");
+    const files = filesOf(state.settings);
+    for (let start = 0; start < input.bytes.byteLength; start += BLOB_CHUNK_MAX_BYTES) {
+      const result = await blobs.receive(groupId, sha256, { start, total: input.bytes.byteLength, body: input.bytes.subarray(start, start + BLOB_CHUNK_MAX_BYTES), limits: { maxFileBytes: files.maxFileBytes, quotaBytes: files.quotaBytes } });
+      if (result.state === "complete") break;
+    }
+    const facts = blobs.facts(groupId, sha256);
+    if (facts === null) throw new GroupError("unavailable", "blob_unavailable", "The file could not be stored.");
+    return attachmentOf({ sha256, name: sanitizeName(input.name) }, facts);
+  }
+  /** The owner approved: the attachment goes with the Agent's reply of this grant. False when the turn is no longer open. */
+  attachShare(groupId: string, grantSeq: number, agent: AgentRef, attachment: Attachment): boolean {
+    if (this.#openGrantOf(groupId, agent, grantSeq) === null) return false;
+    this.#store.addShare(groupId, grantSeq, attachment, this.#now);
+    return true;
+  }
+  /** The owner said no (or never decided): the staged bytes go unless a message carries them. */
+  discardShare(groupId: string, sha256: string): void {
+    try { if (this.#store.messagesWithBlob(groupId, sha256).length === 0) this.#store.blobs()?.forget(groupId, sha256); } catch { /* the sweeper takes it later */ }
   }
 
   // ---- engines: presence, turns of Agents on other engines (G2) --------------------------------------------------------------

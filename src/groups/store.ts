@@ -9,7 +9,7 @@ import { dirname } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { foldGroup } from "./rules.ts";
 import { GroupBlobs } from "./blobs.ts";
-import type { GroupEvent, GroupEventBody, GroupState, EventAuthor } from "./model.ts";
+import type { Attachment, GroupEvent, GroupEventBody, GroupState, EventAuthor } from "./model.ts";
 import type { LinkedAccount, PersonLink, PersonLinkSignature, SignedPersonLink } from "./identity.ts";
 
 const SCHEMA = `
@@ -29,6 +29,8 @@ CREATE INDEX IF NOT EXISTS group_link_tokens_pair ON group_link_tokens(group_id,
 CREATE TABLE IF NOT EXISTS group_outbox(n INTEGER PRIMARY KEY AUTOINCREMENT, group_id TEXT NOT NULL, event_id TEXT NOT NULL, type TEXT NOT NULL, author_json TEXT NOT NULL, body_json TEXT NOT NULL, sig TEXT NOT NULL, at INTEGER NOT NULL, in_flight INTEGER NOT NULL DEFAULT 0, UNIQUE(group_id, event_id));
 -- G2. Turns this engine has taken on for its own Agents: the grant's (chain, Agent, upToSeq) is the idempotency key across restarts and reconnects.
 CREATE TABLE IF NOT EXISTS group_turns(group_id TEXT NOT NULL, chain_id TEXT NOT NULL, agent_key TEXT NOT NULL, up_to_seq INTEGER NOT NULL, grant_seq INTEGER NOT NULL, state TEXT NOT NULL, PRIMARY KEY(group_id, chain_id, agent_key, up_to_seq));
+-- G4. Files an Agent shared (and its owner approved) for the reply of one turn; read when the reply is committed.
+CREATE TABLE IF NOT EXISTS group_turn_shares(group_id TEXT NOT NULL, grant_seq INTEGER NOT NULL, sha256 TEXT NOT NULL, attachment_json TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(group_id, grant_seq, sha256));
 CREATE TABLE IF NOT EXISTS person_links(person_id TEXT PRIMARY KEY, link_json TEXT NOT NULL, signatures_json TEXT NOT NULL, updated_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS known_engines(engine_id TEXT PRIMARY KEY, public_key TEXT NOT NULL, first_seen INTEGER NOT NULL);
 `;
@@ -77,6 +79,15 @@ export class GroupStore {
 
   /** The blob store of this engine (G4), or null when the store was opened without a directory for files. */
   blobs(): GroupBlobs | null { return this.#blobs; }
+
+  /** G4: a file the owner approved an Agent to share with its reply of the grant `grantSeq`. */
+  addShare(groupId: string, grantSeq: number, attachment: Attachment, at: number): void {
+    this.#db.query("INSERT OR REPLACE INTO group_turn_shares(group_id, grant_seq, sha256, attachment_json, created_at) VALUES(?,?,?,?,?)").run(groupId, grantSeq, attachment.sha256, JSON.stringify(attachment), at);
+  }
+  shares(groupId: string, grantSeq: number): Attachment[] {
+    return (this.#db.query("SELECT attachment_json FROM group_turn_shares WHERE group_id=? AND grant_seq=? ORDER BY created_at, sha256").all(groupId, grantSeq) as Array<{ attachment_json: string }>).map(row => JSON.parse(row.attachment_json) as Attachment);
+  }
+  clearShares(groupId: string, grantSeq: number): void { this.#db.query("DELETE FROM group_turn_shares WHERE group_id=? AND grant_seq=?").run(groupId, grantSeq); }
 
   /** `message.posted` events of a group whose body names the blob `sha256` (oldest first). */
   messagesWithBlob(groupId: string, sha256: string): Array<Extract<GroupEvent, { type: "message.posted" }>> {
