@@ -18,6 +18,7 @@ export interface AgentSpec { name: string; kind?: string }
 export interface PeopleEngine {
   name: string; accountId: string; origin: string; identity: EngineIdentity; store: GroupStore; service: GroupService; handler: ReturnType<typeof createGroupLinkHandler>;
   started: Array<{ agent: string; input: string; files: number; images: number }>; secrets: Map<string, string>; clock: { t: number }; down: { value: boolean };
+  /** While set, this engine's runs do not finish (a turn in flight). */ hold: { value: boolean }; /** The state its directory reports for its Qoder Cloud Agents. */ qca: { value: "online" | "offline" | "unknown" };
   /** What an Agent of this engine answers (by agent id, input); `null`: "<name> here". */
   script: { fn: ((agent: string, input: string) => string | null) | null };
 }
@@ -25,7 +26,7 @@ export interface Fabric { engines: Map<string, PeopleEngine>; closers: Array<() 
 export const newFabric = (): Fabric => ({ engines: new Map(), closers: [] });
 export const closeFabric = (fabric: Fabric): void => { for (const close of fabric.closers.splice(0).reverse()) close(); fabric.engines.clear(); };
 
-export function peopleEngine(fabric: Fabric, name: string, accountId: string, agents: Record<string, AgentSpec>, options: { public?: boolean; label?: string; postsPerMinute?: number | undefined; blobDailyBytes?: number | undefined; vision?: boolean | undefined } = {}): PeopleEngine {
+export function peopleEngine(fabric: Fabric, name: string, accountId: string, agents: Record<string, AgentSpec>, options: { public?: boolean; label?: string; qca?: boolean; postsPerMinute?: number | undefined; blobDailyBytes?: number | undefined; vision?: boolean | undefined } = {}): PeopleEngine {
   const origin = `https://${name.toLowerCase()}.example:4430`;
   const identity = createEngineIdentity();
   const store = new GroupStore(new Database(":memory:"), { signer: eventSignerOf(identity), blobRoot: makeTempDir(`vox-people-${name}-`) });
@@ -34,10 +35,13 @@ export function peopleEngine(fabric: Fabric, name: string, accountId: string, ag
   const started: PeopleEngine["started"] = [];
   const script: PeopleEngine["script"] = { fn: null };
   const down = { value: false };
+  const hold = { value: false };
+  const qca: PeopleEngine["qca"] = { value: "online" };
   const directory: GroupDirectory = {
     agent: (account, r) => account === accountId && agents[r.agentId] !== undefined ? { ref: r, name: agents[r.agentId]!.name, kind: agents[r.agentId]!.kind ?? "local", enabled: true } : null,
     accountLabel: id => id === accountId ? options.label ?? accountId.replace(/^acct-/u, "") : id,
     accountEnabled: () => true,
+    qcaState: () => qca.value,
   };
   const runs = new Map<string, string>();
   const turns: GroupTurnPort = {
@@ -48,7 +52,7 @@ export function peopleEngine(fabric: Fabric, name: string, accountId: string, ag
       if (!runs.has(runId)) runs.set(runId, script.fn?.(input.agent.agentId, input.input) ?? `${agents[input.agent.agentId]?.name ?? "Agent"} here`);
       return { runId };
     },
-    async poll(_a, runId, cursor): Promise<TurnPoll> { return { state: "done", cursor: cursor + 1, deltas: [], status: "completed", text: runs.get(runId) ?? null }; },
+    async poll(_a, runId, cursor): Promise<TurnPoll> { if (hold.value) return { state: "running", cursor, deltas: [] }; return { state: "done", cursor: cursor + 1, deltas: [], status: "completed", text: runs.get(runId) ?? null }; },
     async cancel() { /* nothing runs */ },
   };
   const service = new GroupService({
@@ -65,7 +69,7 @@ export function peopleEngine(fabric: Fabric, name: string, accountId: string, ag
     }) as typeof fetch,
   });
   const handler = createGroupLinkHandler(service);
-  const engine: PeopleEngine = { name, accountId, origin, identity, store, service, handler, started, secrets, clock, down, script };
+  const engine: PeopleEngine = { name, accountId, origin, identity, store, service, handler, started, secrets, clock, down, script, hold, qca };
   fabric.engines.set(origin, engine);
   fabric.closers.push(() => { service.close(); store.close(); });
   service.resume();

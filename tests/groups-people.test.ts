@@ -7,6 +7,7 @@ import { signEvent } from "../src/groups/identity.ts";
 import { foldGroup } from "../src/groups/rules.ts";
 import { verifyLoggedEvent } from "../src/groups/verify.ts";
 import type { GroupEvent } from "../src/groups/model.ts";
+import { createGroupMemoryDirectory } from "../src/groups/ports.ts";
 import { sha256, textOfSize } from "./support/group-files.ts";
 import { aliceAndBob, caught, closeFabric, newFabric, peopleEngine, ref, sameLog, until } from "./support/people-fabric.ts";
 
@@ -202,6 +203,9 @@ test("leaving: a member engine proposes it, the home logs member.left with the p
   expect(a.store.hasLinkToken(groupId, b.identity.id, Date.now())).toBe(false);
   expect(b.service.get(b.accountId, groupId)).toMatchObject({ myRole: null, home: { state: "refused", reason: "left", reachable: false } });
   expect(frames).toContain("link.closed:left");
+  // For the memory of Bob's Agent the group is gone (G3's rule for leaving applies on Bob's engine).
+  expect(createGroupMemoryDirectory(b.service).gone(groupId, ref(b.accountId, "scribe"))).toBe(true);
+  expect(createGroupMemoryDirectory(a.service).gone(groupId, ref(a.accountId, "builder"))).toBe(false);
   // the copy keeps what it has and nothing new reaches it
   const kept = b.store.head(groupId);
   a.service.post(a.accountId, groupId, { eventId: "evt-after-left-1", text: "Bob is gone" });
@@ -336,4 +340,50 @@ test("blobs of messages from before a person joined are not theirs under from_jo
     expect(await caught(() => a.service.blobFile(who, group.groupId, sha256(bytes)))).toEqual({ code: "not_found", reason: "blob_not_found" });
     expect(await caught(() => a.service.blobStatus(who, group.groupId, sha256(bytes)))).toEqual({ code: "not_found", reason: "blob_not_found" });
   } finally { closeFabric(f); }
+});
+
+test("a turn in flight on a removed person's Agent ends cancelled at once, written by the group", async () => {
+  const { a, b, groupId } = await aliceAndBob(fabric);
+  b.hold.value = true;
+  const mark = a.store.head(groupId);
+  a.service.post(a.accountId, groupId, { eventId: "evt-flight-00001", text: "@Scribe take your time" });
+  await until(() => a.service.get(a.accountId, groupId).activeTurns.length === 1);
+  await until(() => b.started.length === 1);
+  a.service.removePerson(a.accountId, groupId, b.accountId);
+  const end = a.store.events(groupId, mark).find(event => event.type === "turn.ended");
+  expect(end).toMatchObject({ author: { kind: "system" }, body: { agent: ref(b.accountId, "scribe"), outcome: "cancelled", reason: "removed" } });
+  expect(a.service.get(a.accountId, groupId).activeTurns).toEqual([]);
+  b.hold.value = false;
+});
+
+test("presence units: a person, and a Qoder Cloud Agent with its own state, reachable only while its owner's engine is", async () => {
+  const a = peopleEngine(fabric, "A", "acct-alice", { builder: { name: "Builder" } });
+  const b = peopleEngine(fabric, "B", "acct-bob", { poet: { name: "Poet", kind: "qca" }, scribe: { name: "Scribe" } });
+  const group = a.service.create(a.accountId, { name: "Crew", agents: [ref(a.accountId, "builder")] });
+  await b.service.acceptInvitation(b.accountId, { code: a.service.createInvitation(a.accountId, group.groupId, {}).code, agents: [ref(b.accountId, "poet"), ref(b.accountId, "scribe")] });
+  b.service.putPresence(b.accountId, { state: "away" });
+  const qca = () => a.service.get(a.accountId, group.groupId).presence.owners.find(item => item.unit === "qca");
+  await until(() => qca()?.state === "online" && a.service.get(a.accountId, group.groupId).presence.owners.some(item => item.unit === "owner" && item.accountId === b.accountId && item.state === "away"));
+  expect(qca()).toMatchObject({ unit: "qca", agent: ref(b.accountId, "poet"), state: "online", ownerReachable: true });
+  expect(a.service.get(a.accountId, group.groupId).members.find(member => member.handle === "Poet")).toMatchObject({ agentKind: "qca" });
+  // The QCA Agent's own state travels; it is not the owner's.
+  b.qca.value = "offline";
+  b.service.putPresence(b.accountId, { state: "online" });
+  await until(() => qca()?.state === "offline");
+  b.qca.value = "online";
+  // The owner appears offline: Scribe (a local Agent) shares that; Poet keeps its own state and is not refused for it.
+  b.service.putPresence(b.accountId, { state: "online", appearOffline: true });
+  await until(() => a.service.get(a.accountId, group.groupId).presence.owners.some(item => item.unit === "owner" && item.accountId === b.accountId && item.state === "offline"));
+  await until(() => qca()?.state === "online");
+  expect(qca()).toMatchObject({ state: "online", ownerReachable: true });
+  const mark = a.store.head(group.groupId);
+  a.service.post(a.accountId, group.groupId, { eventId: "evt-two-agents-1", text: "@Scribe and @Poet" });
+  await until(() => a.store.events(group.groupId, mark).filter(event => event.type === "turn.ended" || event.type === "turn.granted").length >= 2);
+  const reasons = a.store.events(group.groupId, mark).flatMap(event => event.type === "turn.ended" ? [`${event.body.agent.agentId}:${event.body.reason ?? event.body.outcome}`] : []);
+  expect(reasons).toContain("scribe:owner_offline");
+  expect(reasons.some(item => item.startsWith("poet:owner_offline"))).toBe(false);
+  // The owner's engine goes away: the QCA Agent is not reachable through the room (its state at Qoder is unchanged, the fact is both).
+  b.down.value = true;
+  await until(() => qca()?.ownerReachable === false);
+  expect(qca()).toMatchObject({ state: "online", ownerReachable: false });
 });
