@@ -10,7 +10,7 @@ import { contradictionMessages, MAINTENANCE_EVENT, runNightlyMaintenance, type C
 import { computeMemoryMetrics } from "../knowledge/memory-metrics.ts";
 import { DynamicKnowledgeService } from "../knowledge/dynamic-service.ts";
 import { personalMemoryIdentity, personalMemoryMarker, personMemoryIdentity } from "../knowledge/personal-memory.ts";
-import { GroupDreamStage, type GroupDreamPorts } from "./group-dream.ts";
+import { GroupDreamStage, type GroupDreamPorts , type GroupDreamAsk } from "./group-dream.ts";
 import type { PersonalMemoryManager } from "../knowledge/personal-memory.ts";
 import { validateDreamEntry, type DreamHandle, type InstallationKind } from "../knowledge/memory-policy.ts";
 import type {
@@ -470,10 +470,13 @@ export class DreamService {
         const marker = personalMemoryMarker(store);
         if (marker !== null && marker.scope === undefined) {
           try {
-            await this.#groupStage.run(store, { accountId: marker.accountId, agentId: marker.agentId }, day, async input => {
+            let failure: string | null = null;
+            const why = (error: unknown): string => (error instanceof Error ? error.message : String(error)).replace(/\s+/gu, " ").slice(0, 200);
+            const ask: GroupDreamAsk = Object.assign(async (input: { system: string; user: string; key: string }): Promise<string | null> => {
+              failure = null;
               if (this.#groupComplete !== null) {
                 try { return await this.#groupComplete({ system: input.system, user: input.user, key: input.key, modelId: this.#resolveModelId(agent, agent.memoryModelId ?? agent.modelId) }); }
-                catch { return null; }
+                catch (error) { failure = why(error); return null; }
               }
               try {
                 const result = await this.#runtime.run({
@@ -484,9 +487,11 @@ export class DreamService {
                   instructions: [agent.instructions, input.system], modelId: this.#resolveModelId(agent, agent.memoryModelId ?? agent.modelId),
                   thinkingEffort: agent.thinkingEffort, message: input.user,
                 });
+                if (result.status !== "completed") failure = `the model run ended ${result.status}`;
                 return result.status === "completed" ? result.resultText : null;
-              } catch { return null; }
-            });
+              } catch (error) { failure = why(error); return null; }
+            }, { lastFailure: () => failure });
+            await this.#groupStage.run(store, { accountId: marker.accountId, agentId: marker.agentId }, day, ask);
           } catch { /* a failing group stage never fails the Dream day; the next night retries */ }
         }
       }

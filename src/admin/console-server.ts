@@ -14,7 +14,7 @@ import { installationRunPolicySchema } from "../conversations/run-policy.ts";
 import { PersonalTraceStore } from "../trace/trace-store.ts";
 import { FEATURE_DISABLED_MESSAGE, enabledFeatures, featureEnabled, type Feature } from "../config/features.ts";
 import { createMcpAuditSink } from "../mcp/audit-sink.ts";
-import { readPlatformModelReferences, readPlatformModelSyncStatus, syncPlatformModels } from "../config/platform-model-sync.ts";
+import { readPlatformModelReferences, readPlatformModelSyncStatus, syncPlatformModels, syncUnmanagedRuntimeModels } from "../config/platform-model-sync.ts";
 import { certSha256Hex } from "../accounts/personal-tools/a2a-tls.ts";
 import { A2aPreviewError, previewA2aTarget } from "../accounts/personal-tools/a2a-client.ts";
 import type { A2aAdminPort } from "../control/a2a-tools.ts";
@@ -799,8 +799,12 @@ export async function startAdminConsole(options: {
   let opsWorker: OpsTaskWorker | null = null;
   let runtimeQueue: Promise<unknown> = Promise.resolve();
   let runtimeStart: Promise<RuntimeHost> | null = null;
+  // The console's own Runtime serves the completions made on this side (group Dream, memory extraction): it must know the models the executor knows, now and after every change.
+  const syncRuntimeModels = async (): Promise<void> => { if (options.accountWorker !== true) { try { await syncUnmanagedRuntimeModels(options.paths.root); } catch (error) { console.warn(`VoxLoom could not project the models into the console Runtime: ${error instanceof Error ? error.message : String(error)}`); } } };
+  const stopModelWatch = options.accountWorker === true ? () => {} : onProvisionsWritten(() => { void syncRuntimeModels(); });
   const startRuntime = async (): Promise<RuntimeHost> => {
     if (runtimeHost === null) {
+      await syncRuntimeModels();
       runtimeHost = await RuntimeHost.start({
         rootProcessRole:"console",
         gitCredentialPolicy: true,
@@ -853,6 +857,7 @@ export async function startAdminConsole(options: {
       modelId: input.modelId, systemPrompt: input.system, message: input.user, signal: AbortSignal.timeout(120_000),
     });
   const closeRuntime = async (): Promise<void> => {
+    stopModelWatch();
     await runtimeStart?.catch(() => undefined);
     if (opsWorker !== null) await opsWorker.stop();
     opsWorker = null;
