@@ -57,8 +57,39 @@ test("the tool schemas describe the argument", () => {
   for (const name of ["add_model_provider", "update_model_provider"]) {
     const tool = CONTROL_TOOLS.find(item => item.name === name)!;
     const reasoning = (tool.inputSchema as { properties: Record<string, { additionalProperties: { required: string[]; additionalProperties: boolean; properties: Record<string, unknown> } }> }).properties.reasoning!;
-    expect(reasoning.additionalProperties.required).toEqual(["levels"]);
+    // `levels` is required only for the default effort format, so the schema leaves requirement to the checker.
+    expect(reasoning.additionalProperties.required).toBeUndefined();
     expect(reasoning.additionalProperties.additionalProperties).toBe(false);
-    expect(Object.keys(reasoning.additionalProperties.properties).sort()).toEqual(["default", "levels", "offAllowed"]);
+    expect(Object.keys(reasoning.additionalProperties.properties).sort()).toEqual(["budget", "default", "effortLevels", "levels", "offAllowed", "paramFormat"]);
+    expect(JSON.stringify(reasoning)).toContain("anthropic_thinking_required");
   }
+});
+
+const budgetDecl = { paramFormat: "anthropic_thinking" as const, budget: { min: 1024, max: 64000 }, default: 8000, effortLevels: ["low", "high", "none"], offAllowed: true };
+const bailianDecl = { paramFormat: "bailian_thinking" as const, budget: { min: 1024, max: 38912 }, effortLevels: ["low", "medium", "high"], offAllowed: false };
+
+test("budget declarations pair anthropic_thinking with anthropic and bailian_thinking with openai only", () => {
+  expect(checkModelProviderArgs({ ...base, apiFormat: "anthropic", reasoning: { m1: budgetDecl } })).toMatchObject({ ok: true, value: { reasoning: { m1: budgetDecl } } });
+  expect(checkModelProviderArgs({ ...base, apiFormat: "openai", reasoning: { m1: bailianDecl } }).ok).toBe(true);
+  expect(checkModelProviderArgs({ ...base, apiFormat: "anthropic", reasoning: { m1: { paramFormat: "anthropic_thinking_required", budget: { min: 1024, max: 4096 } } } }).ok).toBe(true);
+  // the default format is openai; a mismatched pairing is refused and says which face it needs
+  for (const [apiFormat, decl] of [["openai", budgetDecl], ["openai-responses", budgetDecl], ["anthropic", bailianDecl], ["openai-responses", bailianDecl]] as const) {
+    const result = checkModelProviderArgs({ ...base, apiFormat, reasoning: { m1: decl } });
+    expect(result.ok).toBe(false);
+    expect(JSON.stringify((result as { error: unknown }).error)).toMatch(/works only on an (anthropic|openai) provider/);
+  }
+  expect(checkModelProviderArgs({ ...base, reasoning: { m1: budgetDecl } }).ok).toBe(false);
+  // the effort format keeps its openai-only rule
+  expect(checkModelProviderArgs({ ...base, apiFormat: "anthropic", reasoning: declared }).ok).toBe(false);
+});
+
+test("update_model_provider validates budget declarations against the provider's resulting format", () => {
+  const existing = { providerId: "local", label: "Local", baseUrl: "http://127.0.0.1:8000/v1", apiFormat: "anthropic" as const, apiKeyConfigured: false, models: ["m1", "m2"], sharedModels: ["m1", "m2"], revision: 3 };
+  expect(resolveEffectiveProviderPatch({ providerId: "local", reasoning: { m1: budgetDecl } }, existing)).toMatchObject({ ok: true, reasoning: { m1: budgetDecl } });
+  expect(resolveEffectiveProviderPatch({ providerId: "local", reasoning: { m1: bailianDecl } }, existing).ok).toBe(false);
+  expect(resolveEffectiveProviderPatch({ providerId: "local", apiFormat: "openai", reasoning: { m1: bailianDecl } }, existing)).toMatchObject({ ok: true });
+  // leaving the format a stored declaration needs drops it
+  expect(resolveEffectiveProviderPatch({ providerId: "local", apiFormat: "openai" }, existing)).toMatchObject({ ok: true, reasoning: {} });
+  const proposal = updateModelProviderProposal({ providerId: "local", reasoning: { m1: budgetDecl } }, { modelProviderDetail: () => existing } as never);
+  expect(proposal.ok && proposal.proposal.items.find(item => item.key === "reasoning")?.after).toContain("anthropic_thinking 1024-64000 tokens low/high/none");
 });
