@@ -11,16 +11,61 @@
  * and the relay grants it causes. `turn.ended` is recorded for every grant, whatever happened.
  */
 import { randomBytes } from "node:crypto";
+import { canonicalJson, isEngineId as isEngineIdValue, signEvent, signPersonLink, verifyEvent as verifyEventSignature, verifySignature, parsePersonLink, verifyPersonLink, bodyHash, type EngineIdentity, type PersonLinkSignature, type SignedPersonLink } from "./identity.ts";
+import { GroupLinkManager } from "./link-client.ts";
+import { normalizeCertPin } from "../accounts/personal-tools/a2a-tls.ts";
+import { verifyLoggedEvent } from "./verify.ts";
 import { CHAIN_RUNS } from "../chat/chain-limits.ts";
 import {
   admitTurn, agentRefs, cascadeOfRemoving, checkRouting, clampChain, defaultRouting, foldGroup, grantsOfChain, handleBase, handlesOf, hasAgent, hasHuman, mentionsInText,
   clampWaiting, openGrants, planAddAgents, renderTurnInput, reserveHandle, routeMessage, routingAfterMembership, groupConversationId, waitsOfGrant,
 } from "./rules.ts";
-import { GroupStore, type NewEvent } from "./store.ts";
+import { GroupStore, ReplicaHoleError, type EventSigner, type NewEvent, type ReplicaLink } from "./store.ts";
 import {
   agentKey, agentMember, DEFAULT_SETTINGS, GROUP_LIMITS, GroupError, OWNER_TIMEOUT_SECONDS, sameAgent, ROUTING_POLICIES, TURN_DETAIL_MAX_CHARS,
-  type WaitKind, type AgentRef, type EventAuthor, type GroupEvent, type GroupRouting, type GroupSettings, type GroupState, type HumanRef, type LiveFrame, type MemberRef, type Mention, type TurnOutcome,
+  type WaitKind, type AgentRef, type EngineKey, type EventAuthor, type GroupEvent, type GroupPresence, type GroupRouting, type GroupSettings, type GroupState, type HumanRef, type LiveFrame, type MemberRef, type Mention, type PresenceState, type TurnOutcome,
 } from "./model.ts";
+import { humanHolder } from "./rules.ts";
+
+/** The signer a store of an engine uses: events authored on this engine (or by the group itself) are signed with its key; other engines' events must arrive signed. */
+export const eventSignerOf = (identity: EngineIdentity): EventSigner => event =>
+  event.author.kind === "system" || event.author.engineId === undefined || event.author.engineId === identity.id ? signEvent(identity, event) : undefined;
+
+/** This engine, for the group chat (G2). Absent: groups live on one engine and are not signed (G1). */
+export interface GroupEngine {
+  identity: EngineIdentity;
+  /** Where the engine's group-link listener is reached by the person's other engines. */
+  link?: { origin: string; certPin?: string };
+}
+/** Where a replica keeps the bearer token of its home (the credential store; the token is never in the group database). */
+export interface GroupLinkSecrets { get(groupId: string): string | null; put(groupId: string, token: string): void; delete(groupId: string): void }
+/** What the home answered for one proposal. */
+export interface ProposalResult { eventId: string; status: "logged" | "replayed" | "rejected"; seq?: number; reason?: string }
+export interface GroupLinkTimings {
+  /** Backoff between two attempts to reach the home. */
+  backoffMs?: number[];
+  heartbeatMs?: number;
+  /** The home calls a member engine offline after this long without a heartbeat. */
+  offlineAfterMs?: number;
+  tickMs?: number;
+  /** How long an Agent's engine waits for its replica to reach a grant's `upToSeq` before it ends the turn `replica_behind`. */
+  replicaWaitMs?: number;
+  /** How long the home waits for an engine that dropped mid-turn before it ends the turn `engine_offline`. */
+  turnGraceMs?: number;
+}
+export const LINK_DEFAULTS = { backoffMs: [250, 500, 1_000, 2_000, 5_000, 10_000, 30_000], heartbeatMs: 20_000, offlineAfterMs: 60_000, tickMs: 2_000, replicaWaitMs: 10_000, turnGraceMs: 60_000 } as const satisfies Required<GroupLinkTimings>;
+export type LinkState = "self" | "connecting" | "linked" | "unreachable" | "refused" | "not_linked";
+/** What an engine reports of its link to a group's home. */
+export interface HomeView { engineId: string | null; isSelf: boolean; reachable: boolean; state: LinkState; since: number | null; /** Why the link is `refused` or `unreachable`. */ reason?: string; /** Events the home sent that failed their signature or order check, newest last (at most 20). */ problems?: Array<{ at: number; seq: number | null; reason: string }> }
+export interface PendingPostView { eventId: string; text: string; at: number }
+/** An Agent of another engine of the same person, vouched for by that engine (signed): what the home checks before it adds one. */
+export interface AgentAttestationBody { engineId: string; ownerAccountId: string; agentId: string; name: string; kind: "local" | "qca"; issuedAt: number; expiresAt: number }
+export interface AgentAttestation { body: AgentAttestationBody; publicKey: string; signature: string }
+export const ATTESTATION_TTL_MS = 10 * 60_000;
+export const attestationPayload = (body: AgentAttestationBody): string => `voxloom.agent-attestation.v1\n${canonicalJson(body)}`;
+/** The member engine's address as the home hands it out, once, with its token. */
+export interface HomeDelivery { engineId: string; publicKey: string; origin: string; certPin?: string }
+export interface MemberLinkGrant { engineId: string; token: string; expiresAt: number; home: HomeDelivery }
 
 /** What the service needs to know about an Agent of an account. `kind` is the catalog's: `local` Agents and `qca` Agents (a Qoder Cloud Agent its owner connected) can be members. */
 export interface GroupAgentInfo { ref: AgentRef; name: string; kind: string; enabled: boolean }
@@ -65,14 +110,23 @@ export interface GroupServiceOptions {
   turnTimeoutMs?: number;
   /** Test seam: replaces the group's `settings.waiting.ownerTimeoutSeconds` (whose lower bound is a minute). */
   ownerTimeoutMs?: number;
+  /** G2: this engine. Without it the service is the G1 one: one engine, unsigned events, no remote members. */
+  engine?: GroupEngine;
+  secrets?: GroupLinkSecrets;
+  link?: GroupLinkTimings;
+  /** How a replica reaches its home (pinned TLS in production). Test seam: an in-process transport. */
+  transport?: (link: ReplicaLink) => typeof fetch;
 }
 
 export interface GroupMemberView { ref: MemberRef; handle: string; displayName: string; role: "admin" | "member"; via: AgentRef[]; own: boolean; /** Present (`qca`) on a Qoder Cloud Agent member; absent on every other member. */ agentKind?: "qca"; joinedSeq: number }
 export interface ActiveTurnView { agent: AgentRef; grantSeq: number; chainId: string; triggerSeq: number }
-export interface GroupSummary { groupId: string; name: string; routing: GroupRouting; memberCount: number; agentCount: number; headSeq: number; createdAt: number; lastActivityAt: number; lastMessage: { seq: number; at: number; author: EventAuthor; text: string } | null; readSeq: number; unread: number }
+export interface GroupSummary { groupId: string; /** G2: this engine sequences the group (always true for a group of one engine). */ isHome: boolean; name: string; routing: GroupRouting; memberCount: number; agentCount: number; headSeq: number; createdAt: number; lastActivityAt: number; lastMessage: { seq: number; at: number; author: EventAuthor; text: string } | null; readSeq: number; unread: number }
 /** A turn parked for its Agent's owner. `runId` is the Agent API run to decide through the ordinary run routes; it is shown to the owner only and is never part of the log. */
 export interface WaitingTurnView { agent: AgentRef; grantSeq: number; runId: string; kind: WaitKind; /** The seq of the logged `turn.waiting`. */ sinceSeq: number }
-export interface GroupView extends GroupSummary { settings: GroupSettings; creator: HumanRef; members: GroupMemberView[]; activeTurns: ActiveTurnView[]; /** Owner-scoped (management scope, the group's one person in G1; in G5 only the Agent's owner sees its entry). */ waiting: WaitingTurnView[] }
+export interface GroupView extends GroupSummary { settings: GroupSettings; creator: HumanRef; members: GroupMemberView[]; activeTurns: ActiveTurnView[]; /** Owner-scoped (management scope, the group's one person in G1; in G5 only the Agent's owner sees its entry). */ waiting: WaitingTurnView[];
+  /** G2: this engine's link to the group's home. */ home: HomeView;
+  /** G2: this engine's members' posts the home has not logged yet, oldest first (always empty on the home). */ pending: PendingPostView[];
+  /** G2: live presence of the member engines (never logged). */ presence: GroupPresence }
 
 const ULID_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /** A 26-character, time-ordered identifier (ULID layout). */
@@ -97,16 +151,60 @@ export class GroupService {
   readonly #running = new Set<string>();
   /** Turns parked for their owner right now, by `groupId|grantSeq`. Memory only: `resume()` re-attaches every open turn after a restart. */
   readonly #waits = new Map<string, WaitingTurnView & { groupId: string }>();
+  /** The home's view of its member engines per group (memory only: presence is live state, never logged). */
+  readonly #presence = new Map<string, Map<string, { state: PresenceState; since: number; lastBeat: number; streams: Set<() => void>; headSeq: number }>>();
+  /** Turns granted to an Agent of another engine that have no end yet: the home ends one whose engine stays away. */
+  readonly #remoteOpen = new Map<string, { accountId: string; groupId: string; agent: AgentRef; grantSeq: number; offlineSince: number | null; chainId: string; triggerSeq: number }>();
+  /** What a replica last heard of presence from its home (cleared when its own link drops). */
+  readonly #replicaPresence = new Map<string, GroupPresence>();
+  #manager: GroupLinkManager | null = null;
+  #ticker: ReturnType<typeof setInterval> | null = null;
   #closed = false;
 
   constructor(options: GroupServiceOptions) {
     this.#options = options;
     this.#store = options.store;
+    if (options.engine !== undefined) this.#manager = new GroupLinkManager(this, options);
   }
 
   get #now(): number { return (this.#options.now ?? Date.now)(); }
+  get #timing(): Required<GroupLinkTimings> { return { ...LINK_DEFAULTS, ...(this.#options.link ?? {}) }; }
+  /** This engine's id; undefined in a G1 service. */
+  get engineId(): string | undefined { return this.#options.engine?.identity.id; }
+  get engine(): GroupEngine | undefined { return this.#options.engine; }
 
-  close(): void { this.#closed = true; this.#listeners.clear(); }
+  close(): void {
+    this.#closed = true;
+    this.#listeners.clear();
+    if (this.#ticker !== null) clearInterval(this.#ticker);
+    this.#manager?.close();
+  }
+
+  // ---- engine helpers (G2) ----------------------------------------------------------------------------------------------------
+
+  /** A human of this engine, as the log names them. */
+  #human(accountId: string): HumanRef { return { kind: "human", accountId, ...(this.engineId === undefined ? {} : { engineId: this.engineId }) }; }
+  /** This engine sequences the group (a group of this engine alone always is). */
+  isHome(state: GroupState): boolean {
+    if (this.engineId === undefined || state.settings.home === null) return true;
+    // An engine that was given a home to follow does not sequence, whatever its own log still says (a home that was replaced while it was away).
+    return state.settings.home === this.engineId && this.#store.link(state.groupId) === null;
+  }
+  #requireHome(state: GroupState): void {
+    if (!this.isHome(state)) throw new GroupError("placement_elsewhere", "not_home", "This engine holds a copy of the group; the engine that sequences it takes this change. Send it there.");
+  }
+  /** The engine that hosts an Agent member (absent in a group that was never replicated: the creating engine). */
+  engineOfAgent(state: GroupState, ref: AgentRef): string | null {
+    const member = state.members.find(item => item.ref.kind === "agent" && sameAgent(item.ref, ref));
+    return member?.ref.engineId ?? state.originEngineId ?? this.engineId ?? null;
+  }
+  /** Whether this engine runs the Agent: it hosts it. Without an engine identity every Agent is local. */
+  hostsAgent(state: GroupState, ref: AgentRef): boolean { const engine = this.engineOfAgent(state, ref); return this.engineId === undefined || engine === null || engine === this.engineId; }
+  /** The accounts that are the same person as `accountId` in this group (not including it). */
+  #sameAccounts(state: GroupState, accountId: string): string[] {
+    const holder = humanHolder(state.members, accountId);
+    return holder === undefined || holder.ref.kind !== "human" ? [] : [holder.ref.accountId, ...holder.aliases.map(alias => alias.accountId)].filter(id => id !== accountId);
+  }
   /** The store behind the service (the host closes it with the service). */
   store(): GroupStore { return this.#store; }
 
@@ -123,10 +221,10 @@ export class GroupService {
     const events = this.#store.events(state.groupId, Math.max(0, state.headSeq - 200));
     const last = [...events].reverse().find((event): event is Extract<GroupEvent, { type: "message.posted" }> => event.type === "message.posted") ?? null;
     return {
-      groupId: state.groupId, name: state.name, routing: state.routing, memberCount: state.members.length, agentCount: agentRefs(state).length, headSeq: state.headSeq, createdAt: state.createdAt,
+      groupId: state.groupId, isHome: this.isHome(state), name: state.name, routing: state.routing, memberCount: state.members.length, agentCount: agentRefs(state).length, headSeq: state.headSeq, createdAt: state.createdAt,
       lastActivityAt: events.length === 0 ? state.createdAt : events[events.length - 1]!.at,
       lastMessage: last === null ? null : { seq: last.seq, at: last.at, author: last.author, text: last.body.text.slice(0, 200) },
-      readSeq: this.#store.readMarker(state.groupId, accountId), unread: this.#store.unread(state.groupId, accountId),
+      readSeq: this.#store.readMarker(state.groupId, accountId), unread: this.#store.unread(state.groupId, accountId, this.#sameAccounts(state, accountId)),
     };
   }
 
@@ -143,7 +241,35 @@ export class GroupService {
       members: state.members.map(member => ({ ref: member.ref, handle: member.handle, displayName: member.displayName, role: member.role, via: member.via, own: member.own, ...(member.agentKind === undefined ? {} : { agentKind: member.agentKind }), joinedSeq: member.joinedSeq })),
       activeTurns: openGrants(events).map(grant => ({ agent: grant.body.agent, grantSeq: grant.seq, chainId: grant.body.chainId, triggerSeq: grant.body.triggerSeq })),
       waiting: [...this.#waits.values()].filter(wait => wait.groupId === groupId).sort((a, b) => a.sinceSeq - b.sinceSeq).map(({ groupId: _group, ...wait }) => wait),
+      home: this.homeView(state), pending: this.pendingOf(groupId), presence: this.presenceOf(state),
     };
+  }
+
+  /** This engine's link to the group's home. */
+  homeView(state: GroupState): HomeView {
+    if (this.isHome(state)) return { engineId: this.engineId ?? null, isSelf: true, reachable: true, state: "self", since: null };
+    const status = this.#manager?.status(state.groupId);
+    const problems = this.#manager?.problems(state.groupId) ?? [];
+    return { engineId: state.settings.home, isSelf: false, reachable: status?.state === "linked", state: status?.state ?? "not_linked", since: status?.since ?? null, ...(status?.reason === undefined ? {} : { reason: status.reason }), ...(problems.length === 0 ? {} : { problems }) };
+  }
+  /** Posts made on this engine that the home has not logged: shown as waiting, sent in order when the home is reachable, withdrawable. */
+  pendingOf(groupId: string): PendingPostView[] {
+    return this.#store.outbox(groupId).flatMap(item => item.type === "message.posted" ? [{ eventId: item.eventId, text: (item.body as { text: string }).text, at: item.at }] : []);
+  }
+  /** Live presence of the member engines: the home's own record, or on a replica what the home last said (`unknown` when its link is down). */
+  presenceOf(state: GroupState): GroupPresence {
+    const engines = [...new Set(state.members.flatMap(member => member.ref.engineId === undefined ? [] : [member.ref.engineId]))].filter(id => id !== state.settings.home);
+    if (this.isHome(state)) {
+      const mine = this.#presence.get(state.groupId);
+      return { source: "home", engines: engines.map(engineId => { const entry = mine?.get(engineId); return { engineId, state: entry?.state ?? "offline", since: entry?.since ?? null }; }), owners: [] };
+    }
+    const heard = this.#replicaPresence.get(state.groupId);
+    const linked = this.#manager?.status(state.groupId)?.state === "linked";
+    const all = [...new Set([...(state.settings.home === null ? [] : [state.settings.home]), ...engines])].filter(id => id !== this.engineId);
+    return { source: "replica", engines: all.map(engineId => {
+      const said = heard?.engines.find(item => item.engineId === engineId);
+      return { engineId, state: !linked ? "unknown" as const : engineId === state.settings.home ? "connected" as const : said?.state ?? "unknown" as const, since: said?.since ?? null };
+    }), owners: [] };
   }
 
   /** Logged events after a cursor; a cursor ahead of the log is refused (a hole is never guessed over). */
@@ -179,26 +305,30 @@ export class GroupService {
 
   create(accountId: string, input: { name: string; agents: AgentRef[]; routing?: GroupRouting; home?: string | null }): GroupView {
     const name = cleanName(input.name);
-    if (input.home !== undefined && input.home !== null) throw new GroupError("invalid_request", "home_unsupported", "A group lives on this engine in this version; home must be omitted or null.");
+    // The home is this engine: a group is created where its creator is. `home` may name this engine's id and nothing else.
+    if (input.home !== undefined && input.home !== null && input.home !== this.engineId) throw new GroupError("invalid_request", "home_unsupported", "A group is created on the engine that will sequence it; home must be omitted, null or this engine's id.");
     if (input.agents.length > GROUP_LIMITS.agentsPerRequestMax) throw new GroupError("invalid_request", "member_limit", `At most ${GROUP_LIMITS.agentsPerRequestMax} Agents can be added at once.`);
     if (!this.#options.directory.accountEnabled(accountId)) throw new GroupError("not_found", "group_not_found", "Group not found.");
     if (this.#store.groupCountOf(accountId) >= GROUP_LIMITS.groupsPerAccountMax) throw new GroupError("invalid_request", "group_limit", `An account has at most ${GROUP_LIMITS.groupsPerAccountMax} groups.`);
     const infos = dedupeAgents(input.agents).map(ref => this.#checkAddable(accountId, ref));
-    const creator: HumanRef = { kind: "human", accountId };
+    const creator: HumanRef = this.#human(accountId);
     const routing = input.routing ?? defaultRouting(infos.length);
+    const self = this.engine === undefined ? undefined : { id: this.engine.identity.id, publicKey: this.engine.identity.publicKey };
+    const settings = { ...DEFAULT_SETTINGS(), ...(self === undefined ? {} : { home: self.id }) };
     checkRouting(routing, infos.map(info => info.ref));
     const groupId = newGroupId(this.#now);
     const label = this.#options.directory.accountLabel(accountId);
     const written = this.#store.append(groupId, () => {
       const at = this.#now;
-      const empty = foldGroup([{ groupId, seq: 1, eventId: "-", author: creator, at, type: "group.created", body: { name, routing, settings: DEFAULT_SETTINGS(), creator } }])!;
+      const body = { name, routing, settings, creator, ...(self === undefined ? {} : { engine: self }) };
+      const empty = foldGroup([{ groupId, seq: 1, eventId: "-", author: creator, at, type: "group.created", body }])!;
       const creatorHandle = reserveHandle(new Set(), handleBase(label, "Me"));
-      const plans = planAddAgents({ ...empty, members: [{ ref: creator, handle: creatorHandle, displayName: label, role: "admin", via: [], own: true, joinedSeq: 2 }] }, new Set([creatorHandle]),
-        infos.map(info => ({ ref: info.ref, name: info.name, ownerLabel: label, kind: info.kind })));
+      const plans = planAddAgents({ ...empty, members: [{ ref: creator, handle: creatorHandle, displayName: label, role: "admin", via: [], aliases: [], own: true, joinedSeq: 2 }] }, new Set([creatorHandle]),
+        infos.map(info => ({ ref: info.ref, name: info.name, ownerLabel: label, kind: info.kind, ...(this.engineId === undefined ? {} : { engineId: this.engineId }) })));
       return [
-        { eventId: `create-${groupId}`, author: creator, at, event: { type: "group.created", body: { name, routing, settings: DEFAULT_SETTINGS(), creator } } },
+        { eventId: `create-${groupId}`, author: creator, at, event: { type: "group.created", body } },
         { eventId: `join-${groupId}-creator`, author: creator, at, event: { type: "member.joined", body: { member: creator, role: "admin", handle: creatorHandle, displayName: label, own: true } } },
-        ...plans.map((plan, index): NewEvent => ({ eventId: `join-${groupId}-${index}`, author: creator, at, event: { type: "member.joined", body: { member: agentMember(plan.member), role: "member", handle: plan.handle, displayName: plan.displayName, ...(plan.agentKind === undefined ? {} : { agentKind: plan.agentKind }), ownerOf: plan.ownerOf } } })),
+        ...plans.map((plan, index): NewEvent => ({ eventId: `join-${groupId}-${index}`, author: creator, at, event: { type: "member.joined", body: { member: agentMember(plan.member, plan.engineId), role: "member", handle: plan.handle, displayName: plan.displayName, ...(plan.agentKind === undefined ? {} : { agentKind: plan.agentKind }), ownerOf: plan.ownerOf } } })),
       ];
     }, accountId);
     this.#emit(accountId, written);
@@ -209,12 +339,13 @@ export class GroupService {
     const written = this.#store.append(groupId, state => {
       const current = this.#own(accountId, groupId);
       if (state === null) throw new GroupError("not_found", "group_not_found", "Group not found.");
+      this.#requireHome(current);
       const body: Extract<GroupEvent, { type: "settings.changed" }>["body"] = {};
       if (input.name !== undefined) { const name = cleanName(input.name); if (name !== current.name) body.name = name; }
       if (input.routing !== undefined) { checkRouting(input.routing, agentRefs(current)); if (JSON.stringify(input.routing) !== JSON.stringify(current.routing)) body.routing = input.routing; }
       if (input.settings !== undefined) {
         const next: Partial<GroupSettings> = {};
-        if (input.settings.home !== undefined) { if (input.settings.home !== null) throw new GroupError("invalid_request", "home_unsupported", "A group lives on this engine in this version; home must be null."); }
+        if (input.settings.home !== undefined && input.settings.home !== current.settings.home && input.settings.home !== null) throw new GroupError("invalid_request", "home_unsupported", "The home changes only by moving it (POST /groups/:id/home/handoff or /home/takeover).");
         if (input.settings.history !== undefined && input.settings.history !== current.settings.history) {
           if (input.settings.history !== "all" && input.settings.history !== "from_join") throw new GroupError("invalid_request", "invalid_history", "history must be all or from_join.");
           next.history = input.settings.history;
@@ -248,21 +379,22 @@ export class GroupService {
   remove(accountId: string, groupId: string): void {
     const written = this.#store.append(groupId, () => {
       const current = this.#own(accountId, groupId);
+      this.#requireHome(current);
       return [{ eventId: `del-${newGroupId(this.#now)}`, author: current.creator, at: this.#now, event: { type: "group.deleted", body: { by: current.creator } } }];
     });
     this.#emit(accountId, written);
   }
 
   addMembers(accountId: string, groupId: string, agents: AgentRef[]): GroupView {
-    this.#own(accountId, groupId); // another account's group is not found, whatever is being added
+    this.#requireHome(this.#own(accountId, groupId)); // another account's group is not found, whatever is being added
     if (agents.length === 0 || agents.length > GROUP_LIMITS.agentsPerRequestMax) throw new GroupError("invalid_request", "invalid_agents", `agents must list 1 to ${GROUP_LIMITS.agentsPerRequestMax} Agents.`);
     const infos = dedupeAgents(agents).map(ref => this.#checkAddable(accountId, ref));
     const written = this.#store.append(groupId, () => {
       const current = this.#own(accountId, groupId);
       const taken = new Set(handlesOf(this.#store.events(groupId)).values());
-      const plans = planAddAgents(current, taken, infos.map(info => ({ ref: info.ref, name: info.name, ownerLabel: this.#options.directory.accountLabel(info.ref.ownerAccountId), kind: info.kind })));
+      const plans = planAddAgents(current, taken, infos.map(info => ({ ref: info.ref, name: info.name, ownerLabel: this.#options.directory.accountLabel(info.ref.ownerAccountId), kind: info.kind, ...(this.engineId === undefined ? {} : { engineId: this.engineId }) })));
       const out: NewEvent[] = plans.map(plan => ({ eventId: `join-${newGroupId(this.#now)}`, author: current.creator as EventAuthor, at: this.#now, event: { type: "member.joined" as const,
-        body: { member: agentMember(plan.member), role: "member" as const, handle: plan.handle, displayName: plan.displayName, ...(plan.agentKind === undefined ? {} : { agentKind: plan.agentKind }), ownerOf: plan.ownerOf, ...(plan.ownerHandle === undefined ? {} : { ownerHandle: plan.ownerHandle, ownerDisplayName: plan.ownerDisplayName! }) } } }));
+        body: { member: agentMember(plan.member, plan.engineId), role: "member" as const, handle: plan.handle, displayName: plan.displayName, ...(plan.agentKind === undefined ? {} : { agentKind: plan.agentKind }), ownerOf: plan.ownerOf, ...(plan.ownerHandle === undefined ? {} : { ownerHandle: plan.ownerHandle, ownerDisplayName: plan.ownerDisplayName! }) } } }));
       const after = [...agentRefs(current), ...plans.map(plan => plan.member)];
       const changed = routingAfterMembership(current.routing, after);
       if (changed !== null) out.push({ eventId: `set-${newGroupId(this.#now)}`, author: { kind: "system" }, at: this.#now, event: { type: "settings.changed", body: { routing: changed.routing, reason: changed.reason } } });
@@ -275,19 +407,36 @@ export class GroupService {
   removeAgent(accountId: string, groupId: string, ref: AgentRef): GroupView {
     const written = this.#store.append(groupId, () => {
       const current = this.#own(accountId, groupId);
+      this.#requireHome(current);
       if (!hasAgent(current, ref)) throw new GroupError("not_found", "member_not_found", "That Agent is not in the group.");
       const cascade = cascadeOfRemoving(current, ref);
-      const out: NewEvent[] = [{ eventId: `rm-${newGroupId(this.#now)}`, author: current.creator, at: this.#now, event: { type: "member.removed", body: { member: agentMember(ref), by: current.creator, cascade } } }];
+      const out: NewEvent[] = [{ eventId: `rm-${newGroupId(this.#now)}`, author: current.creator, at: this.#now, event: { type: "member.removed", body: { member: agentMember(ref, current.members.find(member => member.ref.kind === "agent" && sameAgent(member.ref, ref))?.ref.engineId), by: current.creator, cascade } } }];
       const changed = routingAfterMembership(current.routing, agentRefs(current).filter(agent => !sameAgent(agent, ref)));
       if (changed !== null) out.push({ eventId: `set-${newGroupId(this.#now)}`, author: { kind: "system" }, at: this.#now, event: { type: "settings.changed", body: { routing: changed.routing, reason: "facilitator_removed" } } });
       return out;
     });
     this.#emit(accountId, written);
+    this.#revokeVanishedEngines(groupId);
     return this.get(accountId, groupId);
   }
 
+  /** A member engine with no member left in the group loses its link token and its open streams (it keeps what it already replicated). */
+  #revokeVanishedEngines(groupId: string): void {
+    const state = this.#store.state(groupId);
+    if (state === null || this.engineId === undefined) return;
+    const present = new Set(state.members.flatMap(member => member.ref.engineId === undefined ? [] : [member.ref.engineId]));
+    for (const [engineId, entry] of this.#presence.get(groupId) ?? []) {
+      if (present.has(engineId)) continue;
+      this.#store.revokeLinkTokens(groupId, engineId, this.#now);
+      for (const close of [...entry.streams]) close();
+      this.#setPresence(groupId, engineId, "offline");
+    }
+    for (const engineId of this.#tokenEngines(groupId)) if (!present.has(engineId)) this.#store.revokeLinkTokens(groupId, engineId, this.#now);
+  }
+  #tokenEngines(groupId: string): string[] { return this.#store.tokenEngines(groupId, this.#now); }
+
   /** Posts the person's message. Idempotent on `eventId`: the same submission again answers the event already logged (`replayed`); a different one under that id is a conflict. */
-  post(accountId: string, groupId: string, input: { eventId: string; text: string; mentions?: Mention[]; replyTo?: string }): { event: Extract<GroupEvent, { type: "message.posted" }>; replayed: boolean } {
+  post(accountId: string, groupId: string, input: { eventId: string; text: string; mentions?: Mention[]; replyTo?: string }): { event: Extract<GroupEvent, { type: "message.posted" }>; replayed: boolean; /** G2: set when this engine is not the home and the home has not logged the post yet; `event.seq` is then 0. */ pending?: PendingPostView } {
     if (typeof input.eventId !== "string" || !EVENT_ID.test(input.eventId)) throw new GroupError("invalid_request", "invalid_event_id", "eventId must be 8-64 characters from A-Z a-z 0-9 . _ -.");
     const text = input.text;
     if (typeof text !== "string" || text.trim() === "" || !text.isWellFormed() || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(text)) throw new GroupError("invalid_request", "invalid_text", "text must be a non-empty string without control characters.");
@@ -301,13 +450,20 @@ export class GroupService {
         && explicit.every(mention => existing.body.mentions.some(stored => sameAgent(stored, mention)))) return { event: existing, replayed: true };
       throw new GroupError("idempotency_conflict", "event_id_reused", "This eventId was already used for a different event.");
     }
+    const queued = this.#store.outbox(groupId).find(item => item.eventId === input.eventId);
+    if (queued !== undefined) {
+      const body = queued.body as { text: string; replyTo?: string; mentions: Mention[] };
+      if (queued.type === "message.posted" && body.text === text && body.replyTo === input.replyTo && explicit.every(mention => body.mentions.some(stored => sameAgent(stored, mention)))) return { event: this.#pendingEvent(groupId, queued), replayed: true, pending: { eventId: queued.eventId, text, at: queued.at } };
+      throw new GroupError("idempotency_conflict", "event_id_reused", "This eventId was already used for a different event.");
+    }
     if (!hasHuman(state, accountId)) throw new GroupError("not_granted", "not_member", "You are not a member of this group.");
     for (const mention of explicit) if (!hasAgent(state, mention)) throw new GroupError("invalid_request", "unknown_mention", "A mentioned Agent is not in the group.");
     if (input.replyTo !== undefined) {
       const target = typeof input.replyTo === "string" ? this.#store.byEventId(groupId, input.replyTo) : null;
       if (target === null || target.type !== "message.posted") throw new GroupError("invalid_request", "unknown_reply_target", "replyTo must be the eventId of a message in this group.");
     }
-    const author: MemberRef = { kind: "human", accountId };
+    const author: MemberRef = this.#human(accountId);
+    if (!this.isHome(state)) return this.#postFromReplica(accountId, groupId, state, author, { eventId: input.eventId, text, explicit, ...(input.replyTo === undefined ? {} : { replyTo: input.replyTo }) });
     const written = this.#store.append(groupId, (current, head) => {
       const live = current ?? state;
       const merged = dedupeAgents([...mentionsInText(live, text), ...explicit]).map(ref => ({ ownerAccountId: ref.ownerAccountId, agentId: ref.agentId }));
@@ -317,6 +473,40 @@ export class GroupService {
     this.#emit(accountId, written);
     this.#startGrants(accountId, written);
     return { event: written[0] as Extract<GroupEvent, { type: "message.posted" }>, replayed: false };
+  }
+
+  /**
+   * A post of a person on an engine that is not the home: signed by this engine, kept in the outbox, shown as pending and sent to the home in
+   * order. The logged event comes back on the replica stream and replaces it (same eventId).
+   */
+  #postFromReplica(accountId: string, groupId: string, state: GroupState, author: MemberRef, input: { eventId: string; text: string; explicit: Mention[]; replyTo?: string }): { event: Extract<GroupEvent, { type: "message.posted" }>; replayed: boolean; pending: PendingPostView } {
+    const identity = this.#options.engine?.identity;
+    if (identity === undefined) throw new GroupError("unavailable", "no_engine_identity", "This engine has no identity to sign with.");
+    const mentions = dedupeAgents([...mentionsInText(state, input.text), ...input.explicit]).map(ref => ({ ownerAccountId: ref.ownerAccountId, agentId: ref.agentId }));
+    const body = { text: input.text, mentions, ...(input.replyTo === undefined ? {} : { replyTo: input.replyTo }) };
+    const at = this.#now;
+    const item = { groupId, eventId: input.eventId, type: "message.posted", author, body, at, sig: signEvent(identity, { groupId, eventId: input.eventId, type: "message.posted", body, author }) };
+    this.#store.enqueue(item);
+    this.#options.activity?.(accountId, { type: "group.changed", groupId });
+    this.#manager?.kick(groupId);
+    return { event: this.#pendingEvent(groupId, item), replayed: false, pending: { eventId: input.eventId, text: input.text, at } };
+  }
+  #pendingEvent(groupId: string, item: { eventId: string; author: EventAuthor; body: unknown; at: number; sig: string }): Extract<GroupEvent, { type: "message.posted" }> {
+    return { groupId, seq: 0, eventId: item.eventId, author: item.author, at: item.at, type: "message.posted", body: item.body as Extract<GroupEvent, { type: "message.posted" }>["body"], sig: item.sig };
+  }
+
+  /** Withdraws a post that has not been delivered to the home. A post the home already has (or is receiving now) cannot be withdrawn. */
+  withdraw(accountId: string, groupId: string, eventId: string): { withdrawn: true } {
+    this.#own(accountId, groupId);
+    const item = this.#store.outbox(groupId).find(entry => entry.eventId === eventId && entry.type === "message.posted");
+    if (item === undefined) {
+      if (this.#store.byEventId(groupId, eventId) !== null) throw new GroupError("revision_conflict", "already_delivered", "The home has already logged this post.");
+      throw new GroupError("not_found", "pending_not_found", "There is no pending post with that eventId.");
+    }
+    if (item.inFlight) throw new GroupError("revision_conflict", "in_flight", "This post is being delivered to the home right now; it can no longer be withdrawn.");
+    this.#store.removeOutbox(groupId, eventId);
+    this.#options.activity?.(accountId, { type: "group.changed", groupId });
+    return { withdrawn: true };
   }
 
   /** Moves the read marker of the caller forward (never back, never past the head). */
@@ -340,11 +530,16 @@ export class GroupService {
       const eventId = `grant-${triggerEventId}-${agentKey(target.agent)}`.slice(0, 200);
       if (this.#store.byEventId(groupId, eventId) !== null) continue;
       const verdict = admitTurn(state.settings, chain, target.agent);
-      if (verdict === "ok") {
+      const here = this.hostsAgent(state, target.agent);
+      // An Agent of another engine takes a turn only while that engine is connected: an offline one is told at once, not after a wait.
+      const hostEngine = here ? null : this.engineOfAgent(state, target.agent);
+      const refused = verdict !== "ok" ? verdict : hostEngine !== null && !this.#engineConnected(groupId, hostEngine) ? "engine_offline" : null;
+      if (refused === null) {
         chain.push(target.agent);
         out.push({ eventId, author: { kind: "system" }, at: this.#now, event: { type: "turn.granted", body: { agent: target.agent, upToSeq, chainId, triggerSeq, reason: target.reason } } });
       } else {
-        out.push({ eventId: `end-${eventId}`, author: agentMember(target.agent), at: this.#now, event: { type: "turn.ended", body: { agent: target.agent, outcome: "unavailable", chainId, grantSeq: null, triggerSeq, reason: verdict } } });
+        // Written by the home about an Agent it does not host: the group speaks (the Agent's engine did not sign it).
+        out.push({ eventId: `end-${eventId}`, author: here ? agentMember(target.agent, this.engineId) : { kind: "system" }, at: this.#now, event: { type: "turn.ended", body: { agent: target.agent, outcome: "unavailable", chainId, grantSeq: null, triggerSeq, reason: refused } } });
       }
     }
     return out;
@@ -361,9 +556,18 @@ export class GroupService {
       if (accountId === null) continue;
       for (const grant of openGrants(this.#store.events(groupId))) this.#enqueueTurn(accountId, grant);
     }
+    if (this.engine !== undefined) {
+      this.#manager?.startAll();
+      // Presence, the replica links' own timers and the turns of Agents of other engines are looked at on one tick.
+      const tick = this.#timing.tickMs;
+      this.#ticker = setInterval(() => { try { this.#tick(); } catch { /* a bad tick is tried again */ } }, tick);
+      (this.#ticker as { unref?: () => void }).unref?.();
+    }
   }
 
   #enqueueTurn(accountId: string, grant: Extract<GroupEvent, { type: "turn.granted" }>): void {
+    const hosted = this.#store.state(grant.groupId);
+    if (hosted !== null && !this.hostsAgent(hosted, grant.body.agent)) { this.#trackRemote(accountId, grant); return; }
     const lane = `${grant.groupId}|${agentKey(grant.body.agent)}`;
     const key = `${lane}|${grant.seq}`;
     if (this.#running.has(key)) return;
@@ -380,6 +584,13 @@ export class GroupService {
     for (const listener of [...(this.#listeners.get(groupId) ?? [])]) { try { listener(frame); } catch { /* one reader never blocks the turn */ } }
   }
 
+  /** A frame of an Agent this engine runs: shown to this engine's readers, and on a replica sent to the home to relay (never logged). */
+  #liveOwn(groupId: string, frame: LiveFrame): void {
+    this.#live(groupId, frame);
+    const state = this.#store.state(groupId);
+    if (state !== null && !this.isHome(state)) this.#manager?.sendLive(groupId, frame);
+  }
+
   #gone(groupId: string, agent: AgentRef): boolean {
     const state = this.#store.state(groupId);
     return this.#closed || state === null || state.deleted || !hasAgent(state, agent);
@@ -394,9 +605,17 @@ export class GroupService {
     let state = this.#store.state(groupId);
     if (state === null || state.deleted) return;
     if (!hasAgent(state, agent)) { end("cancelled", "not_member"); return; }
+    // The grant's (chain, Agent, upToSeq) is the idempotency key of this engine: a turn already taken on and finished is never run again,
+    // across restarts and reconnects; one still running is picked up again (the run itself is found by its idempotency key).
+    if (this.#store.claimTurn(groupId, chainId, agentKey(agent), grant.body.upToSeq, grant.seq) === "done") return;
+    // The transcript is this engine's own copy of the log. A grant that names a position this copy has not reached waits (bounded), then ends the turn.
+    const behindUntil = Date.now() + this.#timing.replicaWaitMs;
+    while (this.#store.head(groupId) < grant.body.upToSeq && Date.now() < behindUntil && !this.#closed) await Bun.sleep(Math.min(50, this.#timing.replicaWaitMs));
+    if (this.#closed) return;
+    if (this.#store.head(groupId) < grant.body.upToSeq) { end("unavailable", "replica_behind"); return; }
     const events = this.#store.events(groupId).filter(event => event.seq <= grant.body.upToSeq);
     const input = renderTurnInput({ state, events, agent, triggerSeq, upToSeq: grant.body.upToSeq });
-    this.#live(groupId, { type: "turn.typing", groupId, agent, chainId, grantSeq: grant.seq });
+    this.#liveOwn(groupId, { type: "turn.typing", groupId, agent, chainId, grantSeq: grant.seq });
     let runId: string;
     try {
       ({ runId } = await this.#options.turns.start({ accountId, agent, input, idempotencyKey: `group:${groupId}:${grant.seq}`, conversation: groupConversationId(groupId, agent), groupId, grantSeq: grant.seq }));
@@ -425,7 +644,7 @@ export class GroupService {
         try { poll = await this.#options.turns.poll(accountId, runId, cursor); }
         catch { end("failed", "poll_failed"); return; }
         cursor = poll.cursor;
-        for (const delta of poll.deltas) this.#live(groupId, { type: "message.delta", groupId, agent, chainId, grantSeq: grant.seq, delta });
+        for (const delta of poll.deltas) this.#liveOwn(groupId, { type: "message.delta", groupId, agent, chainId, grantSeq: grant.seq, delta });
         if (poll.state === "waiting") {
           // The turn stays open and parked: only the Agent's owner can decide (the run's own approval routes), nobody else's message moves it.
           waitingSince ??= Date.now();
@@ -443,7 +662,7 @@ export class GroupService {
           waitingSince = null;
           loggedKind = null;
           this.#waits.delete(waitKey);
-          this.#live(groupId, { type: "turn.typing", groupId, agent, chainId, grantSeq: grant.seq });
+          this.#liveOwn(groupId, { type: "turn.typing", groupId, agent, chainId, grantSeq: grant.seq });
         }
         if (poll.state === "refused") { try { await this.#options.turns.cancel(accountId, runId); } catch { /* best effort */ } end(poll.outcome, poll.reason, poll.detail); return; }
         if (poll.state === "done") { this.#commitResult(accountId, grant, poll); return; }
@@ -455,11 +674,17 @@ export class GroupService {
 
   #commitWaiting(accountId: string, grant: Extract<GroupEvent, { type: "turn.granted" }>, kind: WaitKind): void {
     if (this.#closed) return;
+    const group = this.#store.state(grant.groupId);
+    if (group !== null && !this.isHome(group)) {
+      const count = waitsOfGrant(this.#store.events(grant.groupId, grant.seq), grant.seq).length + this.#store.outbox(grant.groupId).filter(item => item.type === "turn.waiting" && item.eventId.startsWith(`wait-${grant.seq}-`)).length;
+      this.#propose(grant.groupId, [{ eventId: `wait-${grant.seq}-${count}`, type: "turn.waiting", body: { agent: grant.body.agent, chainId: grant.body.chainId, grantSeq: grant.seq, kind } }], grant.body.agent);
+      return;
+    }
     try {
       const written = this.#store.append(grant.groupId, state => {
         if (state === null || state.deleted) return [];
         const count = waitsOfGrant(this.#store.events(grant.groupId, grant.seq), grant.seq).length;
-        return [{ eventId: `wait-${grant.seq}-${count}`, author: agentMember(grant.body.agent), at: this.#now, event: { type: "turn.waiting", body: { agent: grant.body.agent, chainId: grant.body.chainId, grantSeq: grant.seq, kind } } }];
+        return [{ eventId: `wait-${grant.seq}-${count}`, author: agentMember(grant.body.agent, this.engineId), at: this.#now, event: { type: "turn.waiting", body: { agent: grant.body.agent, chainId: grant.body.chainId, grantSeq: grant.seq, kind } } }];
       });
       this.#emit(accountId, written);
     } catch { /* a repeated record (the eventId is unique) or a closed store */ }
@@ -467,13 +692,37 @@ export class GroupService {
 
   #commitEnd(accountId: string, grant: Extract<GroupEvent, { type: "turn.granted" }>, outcome: TurnOutcome, reason?: string, detail?: string): void {
     if (this.#closed) return;
+    const group = this.#store.state(grant.groupId);
+    if (group !== null && !this.isHome(group)) {
+      this.#propose(grant.groupId, [{ eventId: `end-${grant.seq}`, type: "turn.ended", body: this.#endBody(grant, outcome, reason, detail) }], grant.body.agent);
+      this.#store.finishTurn(grant.groupId, grant.body.chainId, agentKey(grant.body.agent), grant.body.upToSeq);
+      return;
+    }
     try {
       const written = this.#store.append(grant.groupId, state => {
         if (state === null || state.deleted) return [];
-        return [{ eventId: `end-${grant.seq}`, author: agentMember(grant.body.agent), at: this.#now, event: { type: "turn.ended", body: { agent: grant.body.agent, outcome, chainId: grant.body.chainId, grantSeq: grant.seq, triggerSeq: grant.body.triggerSeq, ...(reason === undefined ? {} : { reason }), ...(detail === undefined || detail === "" ? {} : { detail: Array.from(detail).slice(0, TURN_DETAIL_MAX_CHARS).join("") }) } } }];
+        return [{ eventId: `end-${grant.seq}`, author: agentMember(grant.body.agent, this.engineId), at: this.#now, event: { type: "turn.ended", body: { agent: grant.body.agent, outcome, chainId: grant.body.chainId, grantSeq: grant.seq, triggerSeq: grant.body.triggerSeq, ...(reason === undefined ? {} : { reason }), ...(detail === undefined || detail === "" ? {} : { detail: Array.from(detail).slice(0, TURN_DETAIL_MAX_CHARS).join("") }) } } }];
       });
       this.#emit(accountId, written);
     } catch { /* a repeated end (the eventId is unique) or a closed store: the first record stands */ }
+    try { this.#store.finishTurn(grant.groupId, grant.body.chainId, agentKey(grant.body.agent), grant.body.upToSeq); } catch { /* a closed store */ }
+  }
+
+  #endBody(grant: Extract<GroupEvent, { type: "turn.granted" }>, outcome: TurnOutcome, reason?: string, detail?: string): Extract<GroupEvent, { type: "turn.ended" }>["body"] {
+    return { agent: grant.body.agent, outcome, chainId: grant.body.chainId, grantSeq: grant.seq, triggerSeq: grant.body.triggerSeq, ...(reason === undefined ? {} : { reason }), ...(detail === undefined || detail === "" ? {} : { detail: Array.from(detail).slice(0, TURN_DETAIL_MAX_CHARS).join("") }) };
+  }
+
+  /** Signs events this engine's Agent authors on a replica and queues them for the home (in order, durable, idempotent on eventId). */
+  #propose(groupId: string, items: ReadonlyArray<{ eventId: string; type: string; body: unknown }>, agent: AgentRef): void {
+    const identity = this.#options.engine?.identity;
+    if (identity === undefined) return;
+    const author = agentMember(agent, identity.id);
+    const queued = new Set(this.#store.outbox(groupId).map(item => item.eventId));
+    for (const item of items) {
+      if (queued.has(item.eventId) || this.#store.byEventId(groupId, item.eventId) !== null) continue;
+      this.#store.enqueue({ groupId, eventId: item.eventId, type: item.type, author, body: item.body, at: this.#now, sig: signEvent(identity, { groupId, eventId: item.eventId, type: item.type, body: item.body, author }) });
+    }
+    this.#manager?.kick(groupId);
   }
 
   #commitResult(accountId: string, grant: Extract<GroupEvent, { type: "turn.granted" }>, done: Extract<TurnPoll, { state: "done" }>): void {
@@ -484,12 +733,26 @@ export class GroupService {
     if (done.status === "failed") { this.#commitEnd(accountId, grant, "failed", done.reason ?? "run_failed", done.detail); return; }
     if (text === "" || text === "NO_REPLY") { this.#commitEnd(accountId, grant, "silent"); return; }
     if (this.#closed) return;
+    const group = this.#store.state(groupId);
+    if (group !== null && !this.isHome(group)) {
+      // The reply and the end of the turn travel together; the home decides where the reply lands in the order and fills in `messageSeq`.
+      if (!hasAgent(group, agent) || group.deleted) { this.#commitEnd(accountId, grant, "cancelled", "removed"); return; }
+      const clipped = Array.from(text).slice(0, GROUP_LIMITS.messageMaxChars).join("");
+      const mentions = mentionsInText(group, clipped).filter(mention => !sameAgent(mention, agent));
+      const trigger = this.#store.event(groupId, triggerSeq);
+      this.#propose(groupId, [
+        { eventId: `reply-${grant.seq}`, type: "message.posted", body: { text: clipped, mentions, ...(trigger?.type === "message.posted" ? { replyTo: trigger.eventId } : {}), grantSeq: grant.seq } },
+        { eventId: `end-${grant.seq}`, type: "turn.ended", body: { agent, outcome: "replied", chainId, grantSeq: grant.seq, triggerSeq, messageEventId: `reply-${grant.seq}` } },
+      ], agent);
+      this.#store.finishTurn(groupId, chainId, agentKey(agent), grant.body.upToSeq);
+      return;
+    }
     try {
       const written = this.#store.append(groupId, (state, head) => {
         if (state === null || state.deleted) return [];
-        if (!hasAgent(state, agent)) return [{ eventId: `end-${grant.seq}`, author: agentMember(agent), at: this.#now, event: { type: "turn.ended", body: { agent, outcome: "cancelled", chainId, grantSeq: grant.seq, triggerSeq, reason: "removed" } } }];
+        if (!hasAgent(state, agent)) return [{ eventId: `end-${grant.seq}`, author: agentMember(agent, this.engineId), at: this.#now, event: { type: "turn.ended", body: { agent, outcome: "cancelled", chainId, grantSeq: grant.seq, triggerSeq, reason: "removed" } } }];
         const clipped = Array.from(text).slice(0, GROUP_LIMITS.messageMaxChars).join("");
-        const author = agentMember(agent);
+        const author = agentMember(agent, this.engineId);
         const mentions = mentionsInText(state, clipped).filter(mention => !sameAgent(mention, agent));
         const trigger = this.#store.event(groupId, triggerSeq);
         const posted: NewEvent = { eventId: `reply-${grant.seq}`, author, at: this.#now, event: { type: "message.posted", body: { text: clipped, mentions, ...(trigger?.type === "message.posted" ? { replyTo: trigger.eventId } : {}) } } };
@@ -499,6 +762,573 @@ export class GroupService {
       this.#emit(accountId, written);
       this.#startGrants(accountId, written);
     } catch { /* a repeated commit (the reply's eventId is unique): the first record stands */ }
+    try { this.#store.finishTurn(groupId, chainId, agentKey(agent), grant.body.upToSeq); } catch { /* a closed store */ }
+  }
+
+  // ---- engines: presence, turns of Agents on other engines (G2) --------------------------------------------------------------
+
+  #entry(groupId: string, engineId: string): { state: PresenceState; since: number; lastBeat: number; streams: Set<() => void>; headSeq: number } {
+    let engines = this.#presence.get(groupId);
+    if (engines === undefined) { engines = new Map(); this.#presence.set(groupId, engines); }
+    let entry = engines.get(engineId);
+    if (entry === undefined) { entry = { state: "offline", since: this.#now, lastBeat: 0, streams: new Set(), headSeq: 0 }; engines.set(engineId, entry); }
+    return entry;
+  }
+  #engineConnected(groupId: string, engineId: string | null): boolean {
+    return engineId !== null && this.#presence.get(groupId)?.get(engineId)?.state === "connected";
+  }
+  #setPresence(groupId: string, engineId: string, state: PresenceState): void {
+    const entry = this.#entry(groupId, engineId);
+    if (entry.state === state) return;
+    entry.state = state;
+    entry.since = this.#now;
+    const group = this.#store.state(groupId);
+    if (group !== null) this.#live(groupId, { type: "presence.changed", groupId, presence: this.presenceOf(group) });
+  }
+
+  #trackRemote(accountId: string, grant: Extract<GroupEvent, { type: "turn.granted" }>): void {
+    this.#remoteOpen.set(`${grant.groupId}|${grant.seq}`, { accountId, groupId: grant.groupId, agent: grant.body.agent, grantSeq: grant.seq, offlineSince: null, chainId: grant.body.chainId, triggerSeq: grant.body.triggerSeq });
+  }
+
+  /** The periodic look: member engines gone quiet are offline; a turn whose engine stayed away past the grace ends `unavailable` / `engine_offline`. */
+  #tick(): void {
+    const now = this.#now;
+    const timing = this.#timing;
+    for (const [groupId, engines] of this.#presence) {
+      for (const [engineId, entry] of engines) {
+        if (entry.state === "connected" && now - entry.lastBeat > timing.offlineAfterMs) { for (const close of [...entry.streams]) close(); entry.streams.clear(); this.#setPresence(groupId, engineId, "offline"); }
+      }
+    }
+    for (const [key, open] of [...this.#remoteOpen]) {
+      const state = this.#store.state(open.groupId);
+      if (this.#closed || state === null || state.deleted || !this.isHome(state)) { this.#remoteOpen.delete(key); continue; }
+      if (this.#store.events(open.groupId, open.grantSeq).some(event => event.type === "turn.ended" && event.body.grantSeq === open.grantSeq)) { this.#remoteOpen.delete(key); continue; }
+      if (!hasAgent(state, open.agent)) { this.#endRemote(open, "cancelled", "removed"); this.#remoteOpen.delete(key); continue; }
+      if (this.#engineConnected(open.groupId, this.engineOfAgent(state, open.agent))) { open.offlineSince = null; continue; }
+      open.offlineSince ??= now;
+      if (now - open.offlineSince >= timing.turnGraceMs) { this.#endRemote(open, "unavailable", "engine_offline"); this.#remoteOpen.delete(key); }
+    }
+    this.#manager?.tick();
+  }
+
+  /** The home ends a turn of an Agent it does not host: the group speaks (that engine could not sign it). */
+  #endRemote(open: { accountId: string; groupId: string; agent: AgentRef; grantSeq: number; chainId: string; triggerSeq: number }, outcome: TurnOutcome, reason: string): void {
+    try {
+      const written = this.#store.append(open.groupId, state => state === null || state.deleted ? [] : [{ eventId: `end-${open.grantSeq}`, author: { kind: "system" }, at: this.#now,
+        event: { type: "turn.ended", body: { agent: open.agent, outcome, chainId: open.chainId, grantSeq: open.grantSeq, triggerSeq: open.triggerSeq, reason } } }]);
+      this.#emit(open.accountId, written);
+    } catch { /* the engine's own end got there first (the eventId is unique) */ }
+  }
+
+  // ---- the group link, home side (G2): what `/api/group-link/v1` asks of the service ---------------------------------------------
+
+  /** The member engine a live bearer token of this group belongs to. */
+  linkAuth(raw: string, groupId: string): string | null { return this.#store.resolveLinkToken(raw, groupId, this.#now)?.engineId ?? null; }
+
+  #homeGroup(groupId: string): GroupState {
+    const state = this.#store.state(groupId);
+    if (state === null || state.deleted) throw new GroupError("not_found", "group_not_found", "Group not found.");
+    if (!this.isHome(state)) throw new GroupError("placement_elsewhere", "home_moved", "This engine no longer sequences the group.");
+    return state;
+  }
+
+  /** A member engine presents its token and its key: the key must be the one the log recorded for it. */
+  linkJoin(groupId: string, engineId: string, input: { publicKey: string; tail?: unknown }): { groupId: string; home: { engineId: string; publicKey: string }; headSeq: number; /** The newest position both logs share, from the member's recent `[seq, eventId]` pairs: null when none matches. */ commonSeq: number | null } {
+    const state = this.#homeGroup(groupId);
+    const recorded = state.engines[engineId];
+    if (recorded === undefined || !state.members.some(member => member.ref.engineId === engineId)) throw new GroupError("not_granted", "not_member", "This engine has no member in the group.");
+    if (recorded !== input.publicKey) throw new GroupError("not_granted", "key_mismatch", "The engine key does not match the key the group recorded for this engine.");
+    const identity = this.#options.engine!.identity;
+    let commonSeq: number | null = null;
+    if (Array.isArray(input.tail)) {
+      for (const pair of input.tail.slice(0, 64)) {
+        if (!Array.isArray(pair) || typeof pair[0] !== "number" || typeof pair[1] !== "string") continue;
+        if (this.#store.event(groupId, pair[0])?.eventId === pair[1] && (commonSeq === null || pair[0] > commonSeq)) commonSeq = pair[0];
+      }
+    }
+    return { groupId, home: { engineId: identity.id, publicKey: identity.publicKey }, headSeq: state.headSeq, commonSeq };
+  }
+  /** What this copy's recent log looks like, for the home to find where the two part. */
+  tailOf(groupId: string): Array<[number, string]> {
+    const head = this.#store.head(groupId);
+    return this.#store.events(groupId, Math.max(0, head - 64)).map(event => [event.seq, event.eventId] as [number, string]);
+  }
+  /** The home's log does not contain this copy's tail (a forced move): drop the tail, send the people's own posts again. */
+  dropDivergentTail(groupId: string, fromSeq: number): void {
+    const link = this.#store.link(groupId);
+    if (link !== null) this.#resolveDivergence(groupId, link, fromSeq);
+  }
+
+  linkEvents(groupId: string, after: number): GroupEvent[] {
+    const state = this.#homeGroup(groupId);
+    if (after > state.headSeq) throw new GroupError("not_found", "cursor_ahead", "The resume position is ahead of this group's log.");
+    return this.#store.events(groupId, after);
+  }
+
+  /** Live stream of one member engine: logged events and live frames from now on. The stream counts as the engine being connected. */
+  linkSubscribe(groupId: string, engineId: string, listener: (item: GroupEvent | LiveFrame) => void, close: () => void): { unsubscribe: () => void; presence: GroupPresence } {
+    const state = this.#homeGroup(groupId);
+    let set = this.#listeners.get(groupId);
+    if (set === undefined) { set = new Set(); this.#listeners.set(groupId, set); }
+    set.add(listener);
+    const entry = this.#entry(groupId, engineId);
+    entry.streams.add(close);
+    entry.lastBeat = this.#now;
+    this.#setPresence(groupId, engineId, "connected");
+    this.#remoteTouched(groupId);
+    return { presence: this.presenceOf(state), unsubscribe: () => {
+      set!.delete(listener);
+      if (set!.size === 0) this.#listeners.delete(groupId);
+      entry.streams.delete(close);
+      try { if (entry.streams.size === 0) this.#setPresence(groupId, engineId, "offline"); } catch { /* the store is closed: this engine is shutting down */ }
+    } };
+  }
+  /** An engine that reconnects after its turn was granted picks the turn up again: nothing more to do at the home than stop the offline clock. */
+  #remoteTouched(groupId: string): void { for (const open of this.#remoteOpen.values()) if (open.groupId === groupId) open.offlineSince = null; }
+
+  linkHeartbeat(groupId: string, engineId: string, headSeq: number): { headSeq: number; presence: GroupPresence } {
+    const state = this.#homeGroup(groupId);
+    const entry = this.#entry(groupId, engineId);
+    entry.lastBeat = this.#now;
+    entry.headSeq = Number.isSafeInteger(headSeq) && headSeq >= 0 ? headSeq : 0;
+    if (entry.streams.size > 0) this.#setPresence(groupId, engineId, "connected");
+    return { headSeq: state.headSeq, presence: this.presenceOf(state) };
+  }
+
+  /** Live frames of a member engine's running Agent (typing, deltas): relayed to every stream, never logged. */
+  linkLive(groupId: string, engineId: string, frames: unknown[]): number {
+    const state = this.#homeGroup(groupId);
+    let relayed = 0;
+    for (const frame of frames.slice(0, 64)) {
+      if (typeof frame !== "object" || frame === null) continue;
+      const item = frame as Record<string, unknown>;
+      const agent = item.agent as AgentRef | undefined;
+      if ((item.type !== "turn.typing" && item.type !== "message.delta") || agent === undefined || typeof agent.ownerAccountId !== "string" || typeof agent.agentId !== "string") continue;
+      if (this.engineOfAgent(state, agent) !== engineId || typeof item.chainId !== "string" || !Number.isSafeInteger(item.grantSeq)) continue;
+      if (item.type === "message.delta" && (typeof item.delta !== "string" || item.delta.length > 16_000)) continue;
+      this.#live(groupId, item.type === "turn.typing"
+        ? { type: "turn.typing", groupId, agent: { ownerAccountId: agent.ownerAccountId, agentId: agent.agentId }, chainId: item.chainId, grantSeq: item.grantSeq as number }
+        : { type: "message.delta", groupId, agent: { ownerAccountId: agent.ownerAccountId, agentId: agent.agentId }, chainId: item.chainId, grantSeq: item.grantSeq as number, delta: item.delta as string });
+      relayed += 1;
+    }
+    return relayed;
+  }
+
+  /**
+   * Proposals of a member engine, in the order it made them. Each is answered on its own: `logged` (with its seq), `replayed` (the home
+   * already has it: idempotent on eventId) or `rejected` with a reason. The home assigns the seq and the author's own signature is kept.
+   */
+  linkPropose(groupId: string, engineId: string, proposals: unknown[]): ProposalResult[] {
+    const results: ProposalResult[] = [];
+    for (const raw of proposals.slice(0, 16)) {
+      try { results.push(this.#proposeOne(groupId, engineId, raw)); }
+      catch (error) {
+        if (error instanceof GroupError) results.push({ eventId: typeof (raw as { eventId?: unknown })?.eventId === "string" ? (raw as { eventId: string }).eventId : "", status: "rejected", reason: error.reason });
+        else throw error;
+      }
+    }
+    return results;
+  }
+
+  #proposeOne(groupId: string, engineId: string, raw: unknown): ProposalResult {
+    const reject = (reason: string, message = reason): never => { throw new GroupError("invalid_request", reason, message); };
+    const state = this.#homeGroup(groupId);
+    const proposal = raw as { eventId?: unknown; type?: unknown; body?: unknown; author?: unknown; sig?: unknown; at?: unknown };
+    if (typeof proposal?.eventId !== "string" || !/^[\x21-\x7e]{1,128}$/u.test(proposal.eventId)) return reject("invalid_event_id");
+    if (typeof proposal.type !== "string" || !["message.posted", "turn.waiting", "turn.ended"].includes(proposal.type)) return reject("type_not_proposable");
+    if (typeof proposal.body !== "object" || proposal.body === null || Array.isArray(proposal.body)) return reject("invalid_body");
+    if (typeof proposal.author !== "object" || proposal.author === null || typeof proposal.sig !== "string") return reject("unsigned");
+    const author = proposal.author as MemberRef;
+    const body = proposal.body as Record<string, unknown>;
+    const type = proposal.type as "message.posted" | "turn.waiting" | "turn.ended";
+    const identity = this.#options.engine!.identity;
+    void identity;
+    // Who may speak through this engine: its own members only, and the signature must be this engine's.
+    if (author.kind === "human") {
+      const holder = typeof author.accountId === "string" ? humanHolder(state.members, author.accountId) : undefined;
+      const here = holder === undefined ? false : holder.ref.kind === "human" && (holder.ref.accountId === author.accountId ? holder.ref.engineId === engineId : holder.aliases.some(alias => alias.accountId === author.accountId && alias.engineId === engineId));
+      if (!here || author.engineId !== engineId) return reject("not_member");
+    } else if (author.kind === "agent") {
+      const member = state.members.find(item => item.ref.kind === "agent" && sameAgent(item.ref, author));
+      if (member === undefined || member.ref.engineId !== engineId || author.engineId !== engineId) return reject("not_member");
+    } else return reject("invalid_author");
+    const key = state.engines[engineId];
+    const signable = { groupId, eventId: proposal.eventId, type, body, author, sig: proposal.sig };
+    if (key === undefined || !verifyEventSignature(key, signable)) return reject("bad_signature");
+    const existing = this.#store.byEventId(groupId, proposal.eventId);
+    if (existing !== null) {
+      if (existing.type === type && bodyHash(existing.type, existing.body) === bodyHash(type, body) && canonicalJson(existing.author) === canonicalJson(author)) return { eventId: existing.eventId, status: "replayed", seq: existing.seq };
+      if (type === "turn.ended" || type === "message.posted") return reject("grant_closed", "The turn was already ended by the home.");
+      return reject("event_id_reused");
+    }
+    const at = this.#now;
+    const accountId = this.#store.creatorOf(groupId) ?? "";
+    if (type === "message.posted") {
+      const text = body.text;
+      if (typeof text !== "string" || text.trim() === "" || !text.isWellFormed() || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(text) || text.length > GROUP_LIMITS.messageMaxChars) return reject("invalid_text");
+      const mentionsIn = Array.isArray(body.mentions) ? (body.mentions as Mention[]) : [];
+      if (mentionsIn.length > GROUP_LIMITS.mentionsMax || mentionsIn.some(mention => typeof mention?.ownerAccountId !== "string" || typeof mention?.agentId !== "string" || !hasAgent(state, mention))) return reject("unknown_mention");
+      if (body.replyTo !== undefined && (typeof body.replyTo !== "string" || this.#store.byEventId(groupId, body.replyTo)?.type !== "message.posted")) return reject("unknown_reply_target");
+      if (author.kind === "human") {
+        if (body.grantSeq !== undefined) return reject("invalid_body");
+        const written = this.#store.append(groupId, (current, head) => {
+          const live = current ?? state;
+          const merged = dedupeAgents([...mentionsInText(live, text), ...mentionsIn]).map(ref => ({ ownerAccountId: ref.ownerAccountId, agentId: ref.agentId }));
+          // The signed body is kept exactly as the author made it; the home's own reading of the mentions decides who gets a turn.
+          const posted: NewEvent = { eventId: proposal.eventId as string, author, at, sig: proposal.sig as string, event: { type: "message.posted", body: body as never } };
+          return [posted, ...this.#planTurns(live, groupId, head + 1, proposal.eventId as string, author, merged, proposal.eventId as string, head + 1)];
+        });
+        this.#emit(accountId, written);
+        this.#startGrants(accountId, written);
+        return { eventId: proposal.eventId, status: "logged", seq: written[0]!.seq };
+      }
+      // An Agent's reply: it must answer a grant that is still open, once, under the id the grant implies.
+      const grantSeq = body.grantSeq;
+      const grant = typeof grantSeq === "number" ? this.#openGrantOf(groupId, author, grantSeq) : null;
+      if (grant === null || proposal.eventId !== `reply-${grantSeq}`) return reject("grant_closed", "That turn is not open.");
+      const chain = grant.body.chainId;
+      const written = this.#store.append(groupId, (current, head) => {
+        const live = current ?? state;
+        if (!hasAgent(live, author)) return [];
+        const mentions = mentionsInText(live, text).filter(mention => !sameAgent(mention, author)).map(ref => ({ ownerAccountId: ref.ownerAccountId, agentId: ref.agentId }));
+        const posted: NewEvent = { eventId: proposal.eventId as string, author, at, sig: proposal.sig as string, event: { type: "message.posted", body: body as never } };
+        return [posted, ...this.#planTurns(live, groupId, head + 1, proposal.eventId as string, author, mentions, chain, head + 1)];
+      });
+      if (written.length === 0) return reject("not_member");
+      this.#emit(accountId, written);
+      this.#startGrants(accountId, written);
+      return { eventId: proposal.eventId, status: "logged", seq: written[0]!.seq };
+    }
+    if (author.kind !== "agent") return reject("invalid_author");
+    const grantSeq = body.grantSeq;
+    const grant = typeof grantSeq === "number" ? this.#openGrantOf(groupId, author, grantSeq) : null;
+    if (grant === null) return reject("grant_closed", "That turn is not open.");
+    if (type === "turn.waiting") {
+      if (body.kind !== "approval" && body.kind !== "input") return reject("invalid_body");
+      if (!new RegExp(`^wait-${grantSeq}-\\d{1,3}$`, "u").test(proposal.eventId)) return reject("invalid_event_id");
+      const written = this.#store.append(groupId, () => [{ eventId: proposal.eventId as string, author, at, sig: proposal.sig as string, event: { type: "turn.waiting", body: { agent: grant.body.agent, chainId: grant.body.chainId, grantSeq: grant.seq, kind: body.kind as WaitKind } } }]);
+      this.#emit(accountId, written);
+      return { eventId: proposal.eventId, status: "logged", seq: written[0]!.seq };
+    }
+    // turn.ended: the signed body is kept; the home fills in `messageSeq` of the reply that landed.
+    const outcomes: readonly string[] = ["replied", "silent", "failed", "unavailable", "cancelled"];
+    if (typeof body.outcome !== "string" || !outcomes.includes(body.outcome) || proposal.eventId !== `end-${grantSeq}`) return reject("invalid_body");
+    if (body.chainId !== grant.body.chainId || body.triggerSeq !== grant.body.triggerSeq || !sameAgent(body.agent as AgentRef, grant.body.agent)) return reject("invalid_body");
+    let messageSeq: number | undefined;
+    if (body.outcome === "replied") {
+      const reply = typeof body.messageEventId === "string" ? this.#store.byEventId(groupId, body.messageEventId) : null;
+      if (reply === null || reply.type !== "message.posted" || !sameAgent(reply.author as AgentRef, grant.body.agent)) return reject("reply_missing", "The reply this turn ended with is not in the log.");
+      messageSeq = reply.seq;
+    }
+    const detail = typeof body.detail === "string" ? Array.from(body.detail).slice(0, TURN_DETAIL_MAX_CHARS).join("") : undefined;
+    void detail;
+    const written = this.#store.append(groupId, () => [{ eventId: proposal.eventId as string, author, at, sig: proposal.sig as string, event: { type: "turn.ended", body: { ...(body as never as Extract<GroupEvent, { type: "turn.ended" }>["body"]), ...(messageSeq === undefined ? {} : { messageSeq }) } } }]);
+    this.#emit(accountId, written);
+    this.#remoteOpen.delete(`${groupId}|${grant.seq}`);
+    return { eventId: proposal.eventId, status: "logged", seq: written[0]!.seq };
+  }
+
+  /** The `turn.granted` at `seq` when it is Agent `agent`'s and has no end. */
+  #openGrantOf(groupId: string, agent: AgentRef, seq: number): Extract<GroupEvent, { type: "turn.granted" }> | null {
+    const grant = this.#store.event(groupId, seq);
+    if (grant === null || grant.type !== "turn.granted" || !sameAgent(grant.body.agent, agent)) return null;
+    return this.#store.events(groupId, seq).some(event => event.type === "turn.ended" && event.body.grantSeq === seq) ? null : grant;
+  }
+
+  // ---- the group link, replica side (G2) --------------------------------------------------------------------------------------
+
+  /** Called by the link client: the home's events, in order. Each is verified before it is stored; the first that is not ends the batch (a hole or a bad signature is a refusal, never a guess). */
+  applyFromHome(groupId: string, events: readonly GroupEvent[]): { applied: number; refused?: { seq: number; reason: string } } {
+    const link = this.#store.link(groupId);
+    if (link === null) return { applied: 0, refused: { seq: 0, reason: "no_link" } };
+    const written: GroupEvent[] = [];
+    let refused: { seq: number; reason: string } | undefined;
+    for (const event of events) {
+      if (typeof event !== "object" || event === null || event.groupId !== groupId || !Number.isSafeInteger(event.seq) || event.seq < 1 || typeof event.eventId !== "string" || !/^[\x21-\x7e]{1,300}$/u.test(event.eventId)) { refused = { seq: (event as { seq?: number })?.seq ?? 0, reason: "malformed" }; break; }
+      const head = this.#store.head(groupId);
+      if (event.seq <= head) {
+        const mine = this.#store.event(groupId, event.seq);
+        if (mine !== null && mine.eventId === event.eventId) continue;
+        // The home's log is not the one this copy follows: a forced move left a tail only this engine saw. Keep what is common, requeue the people's own posts.
+        this.#resolveDivergence(groupId, link, event.seq);
+        return this.applyFromHome(groupId, events);
+      }
+      let state: GroupState | null;
+      try { state = this.#store.state(groupId); } catch { refused = { seq: event.seq, reason: "invalid_log" }; break; }
+      const verdict = verifyLoggedEvent(state, event);
+      if (!verdict.ok) { refused = { seq: event.seq, reason: verdict.reason }; break; }
+      try { this.#store.appendReplicated(event, link.localAccountId); }
+      catch (error) { refused = { seq: event.seq, reason: error instanceof ReplicaHoleError ? "hole" : "invalid_log" }; break; }
+      written.push(event);
+    }
+    if (written.length > 0) {
+      this.#emit(link.localAccountId, written);
+      for (const event of written) {
+        if (event.type === "turn.granted") this.#enqueueTurn(link.localAccountId, event);
+        if (event.type === "home.moved") this.#homeMoved(link.localAccountId, groupId, event);
+      }
+    }
+    return { applied: written.length, ...(refused === undefined ? {} : { refused }) };
+  }
+
+  /** The seq where this copy and the home's log part: everything from there is dropped; the people's own posts that the home never had are sent again. */
+  #resolveDivergence(groupId: string, link: ReplicaLink, atSeq: number): void {
+    const removed = this.#store.truncateAfter(groupId, atSeq - 1);
+    const identity = this.#options.engine?.identity;
+    for (const event of removed) {
+      if (event.type !== "message.posted" || event.author.kind !== "human" || event.sig === undefined || identity === undefined || event.author.engineId !== identity.id) continue;
+      try { this.#store.enqueue({ groupId, eventId: event.eventId, type: event.type, author: event.author, body: event.body, sig: event.sig, at: event.at }); } catch { /* already queued */ }
+    }
+    this.#options.activity?.(link.localAccountId, { type: "group.changed", groupId });
+  }
+
+  #homeMoved(accountId: string, groupId: string, event: Extract<GroupEvent, { type: "home.moved" }>): void {
+    if (event.body.to.id === this.engineId) this.#becomeHome(accountId, groupId);
+    else this.#manager?.refuse(groupId, "home_moved");
+  }
+
+  /** This engine now sequences the group: its link to the old home ends and what it had queued for the home is logged here, in order. */
+  #becomeHome(accountId: string, groupId: string): void {
+    this.#manager?.stop(groupId);
+    this.#store.deleteLink(groupId);
+    this.#options.secrets?.delete(groupId);
+    this.#replicaPresence.delete(groupId);
+    const items = this.#store.outbox(groupId);
+    if (items.length > 0 && this.engineId !== undefined) {
+      const results = this.linkPropose(groupId, this.engineId, items.map(item => ({ eventId: item.eventId, type: item.type, body: item.body, author: item.author, sig: item.sig })));
+      for (const result of results) if (result.eventId !== "") this.#store.removeOutbox(groupId, result.eventId);
+    }
+    for (const grant of openGrants(this.#store.events(groupId))) this.#enqueueTurn(accountId, grant);
+    this.#options.activity?.(accountId, { type: "group.changed", groupId });
+  }
+
+  /** The home's presence frame, kept for `GET /groups/:id` (null clears it: this engine's own link dropped, so it cannot know). */
+  acceptPresence(groupId: string, presence: GroupPresence | null): void {
+    if (presence === null) this.#replicaPresence.delete(groupId); else this.#replicaPresence.set(groupId, presence);
+    const state = this.#store.state(groupId);
+    if (state !== null) this.#live(groupId, { type: "presence.changed", groupId, presence: this.presenceOf(state) });
+  }
+  /** A live frame from the home's stream, relayed to this engine's own readers. */
+  acceptLive(groupId: string, frame: LiveFrame): void { this.#live(groupId, frame); }
+  /** The link's state changed (connected, lost, refused): tell the account stream so a client re-reads. */
+  linkChanged(groupId: string): void {
+    const accountId = this.#store.creatorOf(groupId) ?? this.#store.link(groupId)?.localAccountId;
+    if (accountId !== undefined) this.#options.activity?.(accountId, { type: "group.changed", groupId });
+    const state = this.#store.state(groupId);
+    if (state !== null) this.#live(groupId, { type: "presence.changed", groupId, presence: this.presenceOf(state) });
+  }
+  /** What a Agent's engine says as its own turn runs: typing and deltas go to the home, which relays them (the run's own reader also hears them locally). */
+  relayLiveToHome(groupId: string, frame: LiveFrame): void { this.#manager?.sendLive(groupId, frame); }
+
+  // ---- wiring two engines of one person (G2): person links, attestations, links to a home ------------------------------------------
+
+  /** This engine signs a person link statement, for its own account only, on request of that account's owner key. */
+  personLinkSign(accountId: string, input: unknown): PersonLinkSignature {
+    const identity = this.#options.engine?.identity;
+    if (identity === undefined) throw new GroupError("unavailable", "no_engine_identity", "This engine has no identity.");
+    const link = parsePersonLink(input);
+    if (link === null) throw new GroupError("invalid_request", "invalid_person_link", "personId and accounts must name at least two accounts, one per engine.");
+    const own = link.accounts.find(account => account.engineId === identity.id);
+    if (own === undefined) throw new GroupError("invalid_request", "engine_not_listed", "The statement does not list an account of this engine.");
+    if (own.accountId !== accountId) throw new GroupError("not_granted", "not_own_account", "This engine signs only for the account whose owner key asks.");
+    return signPersonLink(identity, link);
+  }
+
+  /** Stores a person link after verifying every signature: this engine's own, and the others against the keys it learns (and pins) now. */
+  personLinkPut(accountId: string, input: { link: unknown; signatures: unknown }): SignedPersonLink {
+    const identity = this.#options.engine?.identity;
+    if (identity === undefined) throw new GroupError("unavailable", "no_engine_identity", "This engine has no identity.");
+    const link = parsePersonLink(input.link);
+    if (link === null) throw new GroupError("invalid_request", "invalid_person_link", "link must name at least two accounts, one per engine.");
+    if (!link.accounts.some(account => account.engineId === identity.id && account.accountId === accountId)) throw new GroupError("not_granted", "not_own_account", "The link must list the caller's own account on this engine.");
+    if (!Array.isArray(input.signatures) || input.signatures.length > 16) throw new GroupError("invalid_request", "invalid_signatures", "signatures must list one signature per engine.");
+    const signatures = input.signatures as PersonLinkSignature[];
+    const pinned = (engineId: string): string | undefined => engineId === identity.id ? identity.publicKey : this.#store.pinnedEngineKey(engineId);
+    const verdict = verifyPersonLink(link, signatures, pinned);
+    if (!verdict.ok) throw new GroupError("invalid_request", verdict.reason === "engine_key_mismatch" ? "engine_key_mismatch" : `person_link_${verdict.reason}`, `The person link was refused: ${verdict.reason}.`);
+    for (const [engineId, key] of Object.entries(verdict.keys)) this.#store.pinEngine(engineId, key, this.#now);
+    const signed: SignedPersonLink = { link, signatures: link.accounts.map(account => signatures.find(item => item.engineId === account.engineId)!) .map(item => ({ engineId: item.engineId, publicKey: item.publicKey, signature: item.signature })) };
+    this.#store.putPersonLink(signed, this.#now);
+    return signed;
+  }
+  personLinks(accountId: string): SignedPersonLink[] {
+    const self = this.engineId;
+    return this.#store.personLinks().filter(signed => signed.link.accounts.some(account => account.engineId === self && account.accountId === accountId));
+  }
+  deletePersonLink(accountId: string, personId: string): boolean {
+    const found = this.personLinks(accountId).find(signed => signed.link.personId === personId);
+    return found === undefined ? false : this.#store.deletePersonLink(personId);
+  }
+
+  /** This engine vouches, signed, that an Agent of the caller exists here, is enabled, is its own kind of member and is the caller's: what a home checks before it adds it. */
+  attest(accountId: string, ref: AgentRef): AgentAttestation {
+    const identity = this.#options.engine?.identity;
+    if (identity === undefined) throw new GroupError("unavailable", "no_engine_identity", "This engine has no identity.");
+    const info = this.#checkAddable(accountId, ref);
+    const body: AgentAttestationBody = { engineId: identity.id, ownerAccountId: ref.ownerAccountId, agentId: ref.agentId, name: info.name, kind: info.kind === "qca" ? "qca" : "local", issuedAt: this.#now, expiresAt: this.#now + ATTESTATION_TTL_MS };
+    return { body, publicKey: identity.publicKey, signature: identity.sign(attestationPayload(body)) };
+  }
+
+  /**
+   * Adds Agents that live on the same person's other engines (design section 1: own Agents across my engines join at once, no invitation).
+   * Each arrives as its engine's signed attestation; a signed person link must tie its owner's account to the adding owner's. A member engine
+   * that has no link token yet gets one, returned once.
+   */
+  addRemoteMembers(accountId: string, groupId: string, attestations: readonly AgentAttestation[]): { group: GroupView; links: MemberLinkGrant[] } {
+    const identity = this.#options.engine?.identity;
+    const own = this.#own(accountId, groupId);
+    this.#requireHome(own);
+    if (identity === undefined) throw new GroupError("unavailable", "no_engine_identity", "This engine has no identity.");
+    const listener = this.#options.engine?.link;
+    if (listener === undefined) throw new GroupError("unavailable", "no_link_listener", "This engine has no group-link listener (no SSH A2A origin is configured), so other engines cannot reach it.");
+    if (attestations.length === 0 || attestations.length > GROUP_LIMITS.agentsPerRequestMax) throw new GroupError("invalid_request", "invalid_agents", `remote must list 1 to ${GROUP_LIMITS.agentsPerRequestMax} attestations.`);
+    const verified = attestations.map(attestation => this.#checkAttestation(accountId, attestation));
+    const written = this.#store.append(groupId, () => {
+      const current = this.#own(accountId, groupId);
+      const taken = new Set(handlesOf(this.#store.events(groupId)).values());
+      const adder = humanHolder(current.members, accountId)!;
+      const plans = planAddAgents(current, taken, verified.map(item => ({
+        ref: item.ref, name: item.name, ownerLabel: this.#options.directory.accountLabel(accountId), kind: item.kind, engineId: item.engineId, engine: { id: item.engineId, publicKey: item.publicKey },
+        ...(humanHolder(current.members, item.ref.ownerAccountId) === undefined ? { ownerSameAs: adder.ref as HumanRef, personLink: item.link } : {}),
+      })));
+      const out: NewEvent[] = plans.map(plan => ({ eventId: `join-${newGroupId(this.#now)}`, author: current.creator as EventAuthor, at: this.#now, event: { type: "member.joined" as const,
+        body: { member: agentMember(plan.member, plan.engineId), role: "member" as const, handle: plan.handle, displayName: plan.displayName, ...(plan.agentKind === undefined ? {} : { agentKind: plan.agentKind }), ownerOf: plan.ownerOf, ...(plan.engine === undefined ? {} : { engine: plan.engine }),
+          ...(plan.sameAs === undefined ? {} : { sameAs: plan.sameAs, personLink: plan.personLink! }), ...(plan.ownerHandle === undefined ? {} : { ownerHandle: plan.ownerHandle, ownerDisplayName: plan.ownerDisplayName! }) } } }));
+      const changed = routingAfterMembership(current.routing, [...agentRefs(current), ...plans.map(plan => plan.member)]);
+      if (changed !== null) out.push({ eventId: `set-${newGroupId(this.#now)}`, author: { kind: "system" }, at: this.#now, event: { type: "settings.changed", body: { routing: changed.routing, reason: changed.reason } } });
+      return out;
+    });
+    this.#emit(accountId, written);
+    const links: MemberLinkGrant[] = [];
+    for (const engineId of new Set(verified.map(item => item.engineId))) {
+      if (this.#store.hasLinkToken(groupId, engineId, this.#now)) continue;
+      links.push(this.#mint(groupId, engineId, listener, identity));
+    }
+    return { group: this.get(accountId, groupId), links };
+  }
+
+  #mint(groupId: string, engineId: string, listener: { origin: string; certPin?: string }, identity: EngineIdentity): MemberLinkGrant {
+    const { token, expiresAt } = this.#store.issueLinkToken(groupId, engineId, this.#now);
+    return { engineId, token, expiresAt, home: { engineId: identity.id, publicKey: identity.publicKey, origin: listener.origin, ...(listener.certPin === undefined ? {} : { certPin: listener.certPin }) } };
+  }
+
+  /** A fresh link token for a member engine (rotation, or the new home after a move). The old token stops working; the new one is returned once. */
+  mintLinkToken(accountId: string, groupId: string, engineId: string): MemberLinkGrant {
+    const state = this.#own(accountId, groupId);
+    this.#requireHome(state);
+    const identity = this.#options.engine?.identity;
+    const listener = this.#options.engine?.link;
+    if (identity === undefined || listener === undefined) throw new GroupError("unavailable", "no_link_listener", "This engine has no group-link listener.");
+    if (humanHolder(state.members, accountId)?.role !== "admin") throw new GroupError("not_granted", "not_admin", "Only an admin of the group can mint link tokens.");
+    if (!state.members.some(member => member.ref.engineId === engineId) || engineId === identity.id) throw new GroupError("not_found", "engine_not_member", "That engine has no member in this group.");
+    return this.#mint(groupId, engineId, listener, identity);
+  }
+
+  #checkAttestation(accountId: string, attestation: AgentAttestation): { ref: AgentRef; name: string; kind: string; engineId: string; publicKey: string; link: SignedPersonLink } {
+    const identity = this.#options.engine!.identity;
+    const body = attestation?.body;
+    const bad = (reason: string, message: string, code: "invalid_request" | "not_granted" = "invalid_request"): never => { throw new GroupError(code, reason, message); };
+    if (typeof body !== "object" || body === null || typeof attestation.signature !== "string" || typeof attestation.publicKey !== "string") return bad("invalid_attestation", "remote entries must be signed Agent attestations from the Agent's own engine.");
+    if (!isEngineIdValue(body.engineId) || typeof body.ownerAccountId !== "string" || typeof body.agentId !== "string" || typeof body.name !== "string" || (body.kind !== "local" && body.kind !== "qca") || !Number.isFinite(body.issuedAt) || !Number.isFinite(body.expiresAt)) return bad("invalid_attestation", "The attestation is malformed.");
+    if (body.engineId === identity.id) return bad("same_engine", "That Agent lives on this engine: add it as a local Agent.");
+    if (this.#now > body.expiresAt || this.#now < body.issuedAt - 60_000) return bad("attestation_expired", "The attestation has expired; ask the Agent's engine for a new one.");
+    const link = this.#store.linkBetween({ engineId: identity.id, accountId }, { engineId: body.engineId, accountId: body.ownerAccountId });
+    if (link === null) return bad("not_owner", "No signed person link ties that account to yours, so the Agent is not yours to add. Link the two accounts first.", "not_granted");
+    const pinned = this.#store.pinnedEngineKey(body.engineId);
+    if (pinned === undefined || pinned !== attestation.publicKey || !verifySignature(pinned, attestationPayload(body), attestation.signature)) return bad("bad_attestation", "The attestation was not signed by the engine the person link names.", "not_granted");
+    return { ref: { ownerAccountId: body.ownerAccountId, agentId: body.agentId }, name: body.name, kind: body.kind, engineId: body.engineId, publicKey: pinned, link };
+  }
+
+  /**
+   * Gives this engine its home for a group it replicates: where the home is, its key, and the bearer token the home minted for this engine
+   * (kept in the credential store). The link starts at once and catches up from this copy's head.
+   */
+  putLink(accountId: string, groupId: string, input: { home: HomeDelivery; token: string }): HomeView {
+    if (this.#options.engine === undefined || this.#options.secrets === undefined) throw new GroupError("unavailable", "no_engine_identity", "This engine cannot hold group links.");
+    if (!GROUP_ID.test(groupId)) throw new GroupError("invalid_request", "invalid_group_id", "groupId is not a group id.");
+    const existing = this.#store.creatorOf(groupId);
+    if (existing !== null && existing !== accountId) throw new GroupError("not_found", "group_not_found", "Group not found.");
+    const state = existing === null ? null : this.#store.state(groupId);
+    if (input.home.engineId === this.engineId) throw new GroupError("invalid_request", "home_is_self", "The home is this engine.");
+    if (!isEngineIdValue(input.home.engineId) || typeof input.home.publicKey !== "string" || !/^vlg_[A-Za-z0-9_-]{43}$/u.test(input.token)) throw new GroupError("invalid_request", "invalid_link", "home and token are malformed.");
+    let origin: URL;
+    try { origin = new URL(input.home.origin); } catch { throw new GroupError("invalid_request", "invalid_link", "home.origin must be an https origin."); }
+    if (origin.protocol !== "https:" || origin.origin !== input.home.origin) throw new GroupError("invalid_request", "invalid_link", "home.origin must be an https origin.");
+    const pin = input.home.certPin === undefined ? null : normalizeCertPin(input.home.certPin);
+    if (pin === null) throw new GroupError("invalid_request", "pin_required", "home.certPin (the SHA-256 of the home's TLS certificate) is required: group links are pinned.");
+    if (state !== null && state.engines[input.home.engineId] !== undefined && state.engines[input.home.engineId] !== input.home.publicKey) throw new GroupError("invalid_request", "engine_key_mismatch", "The key does not match the one this group's log recorded for that engine.");
+    this.#store.putLink({ groupId, localAccountId: accountId, homeEngineId: input.home.engineId, homePublicKey: input.home.publicKey, homeOrigin: input.home.origin, homeCertPin: pin, createdAt: this.#now });
+    this.#store.pinEngine(input.home.engineId, input.home.publicKey, this.#now);
+    this.#options.secrets.put(groupId, input.token);
+    this.#manager?.start(groupId);
+    return this.linkView(groupId);
+  }
+  linkView(groupId: string): HomeView {
+    const state = this.#store.state(groupId);
+    if (state !== null) return this.homeView(state);
+    const status = this.#manager?.status(groupId);
+    const link = this.#store.link(groupId);
+    return { engineId: link?.homeEngineId ?? null, isSelf: false, reachable: status?.state === "linked", state: status?.state ?? "not_linked", since: status?.since ?? null, ...(status?.reason === undefined ? {} : { reason: status.reason }) };
+  }
+  links(accountId: string): Array<{ groupId: string; home: HomeView; headSeq: number; pending: number }> {
+    return this.#store.links().filter(link => link.localAccountId === accountId).map(link => ({ groupId: link.groupId, home: this.linkView(link.groupId), headSeq: this.#store.head(link.groupId), pending: this.#store.outbox(link.groupId).length }));
+  }
+  removeLink(accountId: string, groupId: string): { removed: boolean } {
+    const link = this.#store.link(groupId);
+    if (link === null || link.localAccountId !== accountId) throw new GroupError("not_found", "link_not_found", "This engine has no link for that group.");
+    this.#manager?.stop(groupId);
+    this.#store.deleteLink(groupId);
+    this.#options.secrets?.delete(groupId);
+    this.#replicaPresence.delete(groupId);
+    this.#options.activity?.(accountId, { type: "group.changed", groupId });
+    return { removed: true };
+  }
+
+  // ---- moving the home (G2, manual; automatic takeover is G6) --------------------------------------------------------------------
+
+  /** The home hands the group to a member engine whose copy is complete: logs `home.moved`, stops sequencing, drops the member links (the new home mints new ones). */
+  handoff(accountId: string, groupId: string, to: string): GroupView {
+    const state = this.#own(accountId, groupId);
+    this.#requireHome(state);
+    this.#requireAdmin(state, accountId);
+    const identity = this.#options.engine?.identity;
+    if (identity === undefined) throw new GroupError("unavailable", "no_engine_identity", "This engine has no identity.");
+    const key = state.engines[to];
+    if (to === identity.id || key === undefined || !state.members.some(member => member.ref.engineId === to)) throw new GroupError("invalid_request", "engine_not_member", "The new home must be another engine that has a member in the group.");
+    if (!this.#engineConnected(groupId, to)) throw new GroupError("unavailable", "engine_offline", "That engine is not connected; the home can be handed over only to an engine that has a complete copy.");
+    if ((this.#presence.get(groupId)?.get(to)?.headSeq ?? 0) < state.headSeq) throw new GroupError("unavailable", "replica_behind", "That engine's copy of the log is not complete yet; try again in a moment.");
+    const written = this.#store.append(groupId, (current, head) => [{ eventId: `move-${newGroupId(this.#now)}`, author: { kind: "system" }, at: this.#now, event: { type: "home.moved", body: { from: identity.id, to: { id: to, publicKey: key }, lastSeq: head + 1 } } }]);
+    this.#emit(accountId, written);
+    // The streams carry the event to every member engine first (queued bytes are delivered), then end: they re-point to the new home.
+    for (const entry of this.#presence.get(groupId)?.values() ?? []) { for (const close of [...entry.streams]) close(); entry.streams.clear(); }
+    this.#store.revokeLinkTokens(groupId, null, this.#now);
+    this.#presence.delete(groupId);
+    for (const [key2, open] of [...this.#remoteOpen]) if (open.groupId === groupId) this.#remoteOpen.delete(key2);
+    return this.get(accountId, groupId);
+  }
+
+  /**
+   * A member engine takes the group over because the home cannot be reached. Without `force` this refuses and says what forcing costs.
+   * Whatever the old home logged and this engine never received is not in the log from now on; the old home, when it returns, follows this
+   * engine's log, drops its own tail and sends again the posts its people wrote there.
+   */
+  takeover(accountId: string, groupId: string, input: { force: boolean }): GroupView {
+    const state = this.#own(accountId, groupId);
+    if (this.isHome(state)) throw new GroupError("invalid_request", "already_home", "This engine already sequences the group.");
+    this.#requireAdmin(state, accountId);
+    const identity = this.#options.engine?.identity;
+    if (identity === undefined) throw new GroupError("unavailable", "no_engine_identity", "This engine has no identity.");
+    if (this.#manager?.status(groupId)?.state === "linked") throw new GroupError("revision_conflict", "home_reachable", "The home answers. Ask it to hand the group over instead (POST /groups/:id/home/handoff): nothing is lost that way.");
+    if (!input.force) throw new GroupError("unavailable", "home_unreachable", "The home cannot be reached. Moving the group without it loses whatever it logged and this engine never received; pass force: true to accept that.");
+    const from = state.settings.home ?? "";
+    const written = this.#store.append(groupId, (current, head) => [{ eventId: `move-${newGroupId(this.#now)}`, author: { kind: "system" }, at: this.#now, event: { type: "home.moved", body: { from, to: { id: identity.id, publicKey: identity.publicKey }, lastSeq: head + 1, forced: true } } }]);
+    this.#emit(accountId, written);
+    this.#becomeHome(accountId, groupId);
+    return this.get(accountId, groupId);
+  }
+
+  #requireAdmin(state: GroupState, accountId: string): void {
+    if (humanHolder(state.members, accountId)?.role !== "admin") throw new GroupError("not_granted", "not_admin", "Only an admin of the group can do this.");
   }
 
   // ---- fan-out --------------------------------------------------------------------------------------------------------------
@@ -508,7 +1338,7 @@ export class GroupService {
     for (const event of events) {
       for (const listener of [...(this.#listeners.get(event.groupId) ?? [])]) { try { listener(event); } catch { /* one reader never blocks the writer */ } }
       this.#options.activity?.(accountId, { type: "group.activity", groupId: event.groupId, groupSeq: event.seq });
-      if (event.type === "group.created" || event.type === "group.deleted" || event.type === "settings.changed" || event.type === "member.joined" || event.type === "member.left" || event.type === "member.removed") changed.add(event.groupId);
+      if (event.type === "group.created" || event.type === "group.deleted" || event.type === "settings.changed" || event.type === "member.joined" || event.type === "member.left" || event.type === "member.removed" || event.type === "home.moved") changed.add(event.groupId);
     }
     for (const groupId of changed) this.#options.activity?.(accountId, { type: "group.changed", groupId });
   }

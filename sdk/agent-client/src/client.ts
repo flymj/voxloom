@@ -2,7 +2,7 @@ import { API_BASE_PATH, BUNDLE_MEDIA_TYPE, SSE_EVENT_NAMES } from "./constants.t
 import { AgentApiError, errorFromResponse } from "./errors.ts";
 import { readSse } from "./sse.ts";
 import { abortError, sleep } from "./util.ts";
-import type { AgentRef, CreateGroupInput, GroupEvent, GroupEventsOptions, GroupStreamMessage, GroupSummary, GroupView, PostGroupMessageInput, UpdateGroupInput, AccountEventMessage, AccountEventsOptions, A2aInvite, A2aInviteInfo, A2aPreviewResult, AgentBackend, AgentExchange, AgentInfo, ChangeInfo, ChangeTool, LibrarySkill, ChangeState, McpOAuthStartResult, McpOAuthStatus, ModelChoice, ProviderDiscoverResult, ProviderListResult, QcaOutboundDelivery, QcaOutboundReview, ScheduleInfo, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunActivity, RunView, StartRunInput } from "./types.ts";
+import type { AgentAttestation, GroupHomeInfo, GroupHomeAddress, GroupLinkGrant, GroupLinkInfo, PersonLink, PersonLinkSignature, PostGroupMessageResult, SignedPersonLink, AgentRef, CreateGroupInput, GroupEvent, GroupEventsOptions, GroupStreamMessage, GroupSummary, GroupView, PostGroupMessageInput, UpdateGroupInput, AccountEventMessage, AccountEventsOptions, A2aInvite, A2aInviteInfo, A2aPreviewResult, AgentBackend, AgentExchange, AgentInfo, ChangeInfo, ChangeTool, LibrarySkill, ChangeState, McpOAuthStartResult, McpOAuthStatus, ModelChoice, ProviderDiscoverResult, ProviderListResult, QcaOutboundDelivery, QcaOutboundReview, ScheduleInfo, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunActivity, RunView, StartRunInput } from "./types.ts";
 
 export interface AgentClientOptions {
   /** Server origin such as `http://127.0.0.1:47821`. */
@@ -303,7 +303,20 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
     deleteGroup: async id => { await json(groupPath(id), { method: "DELETE" }); },
     addGroupAgents: async (id, agents: AgentRef[]) => (await json<{ group: GroupView }>(`${groupPath(id)}/members`, { method: "POST", body: { agents } })).group,
     removeGroupAgent: async (id, agent: AgentRef) => (await json<{ group: GroupView }>(`${groupPath(id)}/members/${encodeURIComponent(agent.ownerAccountId)}/${encodeURIComponent(agent.agentId)}`, { method: "DELETE" })).group,
-    postGroupMessage: async (id, input: PostGroupMessageInput) => await json<{ event: GroupEvent; replayed: boolean }>(`${groupPath(id)}/messages`, { method: "POST", body: input }),
+    personLinks: async () => (await json<{ links: SignedPersonLink[] }>("/person-links")).links,
+    signPersonLink: async (link: PersonLink) => (await json<{ signature: PersonLinkSignature }>("/person-links/sign", { method: "POST", body: link })).signature,
+    putPersonLink: async (signed: SignedPersonLink) => (await json<{ link: SignedPersonLink }>("/person-links", { method: "PUT", body: signed })).link,
+    deletePersonLink: async personId => (await json<{ deleted: boolean }>(`/person-links/${encodeURIComponent(personId)}`, { method: "DELETE" })).deleted,
+    attestGroupAgent: async agent => (await json<{ attestation: AgentAttestation }>("/group-links/attest", { method: "POST", body: { agent } })).attestation,
+    addRemoteGroupAgents: async (id, remote) => await json<{ group: GroupView; links?: GroupLinkGrant[] }>(`${groupPath(id)}/members`, { method: "POST", body: { remote } }),
+    mintGroupLinkToken: async (id, engineId) => (await json<{ link: GroupLinkGrant }>(`${groupPath(id)}/links/${encodeURIComponent(engineId)}/token`, { method: "POST" })).link,
+    putGroupLink: async (id, input) => (await json<{ link: GroupHomeInfo }>(`/group-links/${encodeURIComponent(id)}`, { method: "PUT", body: input })).link,
+    groupLinks: async () => (await json<{ links: GroupLinkInfo[] }>("/group-links")).links,
+    removeGroupLink: async id => { await json(`/group-links/${encodeURIComponent(id)}`, { method: "DELETE" }); },
+    withdrawGroupPost: async (id, eventId) => { await json(`${groupPath(id)}/pending/${encodeURIComponent(eventId)}`, { method: "DELETE" }); },
+    handoffGroupHome: async (id, to) => (await json<{ group: GroupView }>(`${groupPath(id)}/home/handoff`, { method: "POST", body: { to } })).group,
+    takeoverGroupHome: async (id, input) => (await json<{ group: GroupView }>(`${groupPath(id)}/home/takeover`, { method: "POST", body: input })).group,
+    postGroupMessage: async (id, input: PostGroupMessageInput) => await json<PostGroupMessageResult>(`${groupPath(id)}/messages`, { method: "POST", body: input }),
     readGroup: async (id, seq) => await json<{ readSeq: number; unread: number }>(`${groupPath(id)}/read`, { method: "POST", body: { seq } }),
     groupEvents,
     cancel: async (id) => (await json<{ run: RunView }>(`${runPath(id)}/cancel`, { method: "POST" })).run,

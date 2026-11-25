@@ -353,7 +353,7 @@ export class AgentApiHttp {
           return json({ run: this.run(view, principal.userId) });
         }
       }
-      if (head === "groups") {
+      if (head === "groups" || head === "person-links" || head === "group-links") {
         if (principal.preset !== "management") throw new AgentApiError("scope_required", "Group chat requires a management-preset credential.");
         if (this.options.groups === undefined) throw new AgentApiError("unavailable", "This VoxLoom does not offer group chat.");
         return await handleGroupsRoute({ request, url, rest, accountId: principal.userId, service: this.options.groups, body: allowed => this.body(request, allowed) });

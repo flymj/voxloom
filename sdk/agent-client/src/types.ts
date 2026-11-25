@@ -406,6 +406,8 @@ export interface GroupMember {
 }
 export interface GroupSummary {
   groupId: string;
+  /** This engine sequences the group (`capabilities.groupLinks`). Absent from an engine older than SDK 1.4.19: it is the home. */
+  isHome?: boolean;
   name: string;
   routing: GroupRouting;
   memberCount: number;
@@ -434,10 +436,39 @@ export interface GroupView extends GroupSummary {
   activeTurns: GroupTurnInfo[];
   /** The active turns that wait for their owner right now, with the run to decide. Absent from an engine older than SDK 1.4.18. */
   waiting?: GroupWaitingTurn[];
+  /** This engine's link to the group's home (SDK 1.4.19). */
+  home?: GroupHomeInfo;
+  /** Posts made on this engine that the home has not logged yet, oldest first; withdraw one with `withdrawGroupPost`. Always empty on the home. */
+  pending?: GroupPendingPost[];
+  /** Live presence of the member engines (never logged). */
+  presence?: GroupPresence;
 }
+export type GroupLinkState = "self" | "connecting" | "linked" | "unreachable" | "refused" | "not_linked";
+/**
+ * Where the group's home is, from this engine. `reachable: false` (with `since`): the copy is readable, posts wait in `pending` and go in order when
+ * the home is back. `refused`: the link needs someone (`reason`: token_refused / removed, home_moved, a bad signature or a hole in the log).
+ */
+export interface GroupHomeInfo { engineId: string | null; isSelf: boolean; reachable: boolean; state: GroupLinkState; since: number | null; reason?: string; problems?: Array<{ at: number; seq: number | null; reason: string }> }
+export interface GroupPendingPost { eventId: string; text: string; at: number }
+export type GroupPresenceState = "connected" | "offline" | "unknown";
+/** `owners` is reserved: whether a person's Flybots is online or away is known only to that client, not to an engine. */
+export interface GroupPresence { source: "home" | "replica"; engines: Array<{ engineId: string; state: GroupPresenceState; since: number | null }>; owners: unknown[] }
+/** A signed statement that accounts of several engines are one person (`personId` is chosen by the client). */
+export interface PersonLinkAccount { engineId: string; accountId: string }
+export interface PersonLink { personId: string; accounts: PersonLinkAccount[] }
+export interface PersonLinkSignature { engineId: string; publicKey: string; signature: string }
+export interface SignedPersonLink { link: PersonLink; signatures: PersonLinkSignature[] }
+/** An engine's signed statement that an Agent of its account exists, is enabled and is a kind that can be a member; valid 10 minutes. */
+export interface AgentAttestation { body: { engineId: string; ownerAccountId: string; agentId: string; name: string; kind: "local" | "qca"; issuedAt: number; expiresAt: number }; publicKey: string; signature: string }
+/** Where a member engine finds the home, and the bearer token the home minted for it (returned once). */
+export interface GroupHomeAddress { engineId: string; publicKey: string; origin: string; certPin?: string }
+export interface GroupLinkGrant { engineId: string; token: string; expiresAt: number; home: GroupHomeAddress }
+export interface GroupLinkInfo { groupId: string; home: GroupHomeInfo; headSeq: number; pending: number }
 export interface CreateGroupInput { name: string; agents: AgentRef[]; /** Default: `single` with one Agent, else `mention_only`. */ routing?: GroupRouting; /** Reserved: omit or null in this version. */ home?: string | null }
 export interface UpdateGroupInput { name?: string; routing?: GroupRouting; settings?: { chain?: Partial<GroupChainSettings>; waiting?: Partial<GroupWaitingSettings>; history?: "all" | "from_join"; home?: null } }
 export interface PostGroupMessageInput { eventId: string; text: string; /** Agents to address besides the `@name`s in the text (they must be members). */ mentions?: AgentRef[]; /** The `eventId` of a message of the group. */ replyTo?: string }
+/** A post accepted by an engine that is not the home and not yet logged has `event.seq === 0` and `pending` set (HTTP 202). */
+export interface PostGroupMessageResult { event: GroupEvent; replayed: boolean; pending?: GroupPendingPost }
 export type GroupTurnOutcome = "replied" | "silent" | "failed" | "unavailable" | "cancelled";
 interface GroupEventBase {
   groupId: string;
@@ -453,7 +484,8 @@ export type GroupEvent = GroupEventBase & (
   | { type: "group.created"; body: { name: string; routing: GroupRouting; settings: GroupSettings; creator: { kind: "human"; accountId: string } } }
   | { type: "group.deleted"; body: { by: { kind: "human"; accountId: string } } }
   | { type: "settings.changed"; body: { name?: string; routing?: GroupRouting; settings?: Partial<GroupSettings>; reason?: "agent_added" | "facilitator_removed" } }
-  | { type: "member.joined"; body: { member: GroupMemberRef; role: "admin" | "member"; handle: string; displayName: string; ownerOf?: { kind: "human"; accountId: string }; own?: boolean; agentKind?: "qca"; ownerHandle?: string; ownerDisplayName?: string } }
+  | { type: "member.joined"; body: { member: GroupMemberRef; role: "admin" | "member"; handle: string; displayName: string; ownerOf?: GroupMemberRef & { kind: "human" }; own?: boolean; agentKind?: "qca"; ownerHandle?: string; ownerDisplayName?: string; /** A member of another engine: that engine and its key. */ engine?: { id: string; publicKey: string }; /** This owner is the same person as an existing member (person link). */ sameAs?: GroupMemberRef & { kind: "human" }; personLink?: SignedPersonLink } }
+  | { type: "home.moved"; body: { from: string; to: { id: string; publicKey: string }; lastSeq: number; forced?: boolean } }
   | { type: "member.left"; body: { member: GroupMemberRef; reason: "left" | "owner_follows_agent" } }
   | { type: "member.removed"; body: { member: GroupMemberRef; by: GroupMemberRef; cascade: GroupMemberRef[] } }
   | { type: "message.posted"; body: { text: string; mentions: AgentRef[]; replyTo?: string; /** Reserved (a later phase). */ attachments?: unknown[] } }
@@ -462,12 +494,13 @@ export type GroupEvent = GroupEventBase & (
   | { type: "turn.granted"; body: { agent: AgentRef; upToSeq: number; chainId: string; triggerSeq: number; reason: "mention" | "relay" | "routing.single" | "routing.facilitator" } }
   /** The turn is parked until the Agent's owner decides (it stays active; `turn.ended` follows). No run id here: the owner's `GroupView.waiting` has it. After the decision the log shows nothing until `turn.ended`; the live `turn.typing` frame marks the resume. */
   | { type: "turn.waiting"; body: { agent: AgentRef; chainId: string; grantSeq: number; kind: GroupWaitKind } }
-  | { type: "turn.ended"; body: { agent: AgentRef; outcome: GroupTurnOutcome; chainId: string; grantSeq: number | null; triggerSeq: number; reason?: string; /** The reason in words for a person (a Qoder Cloud Agent's turn), at most 300 characters. */ detail?: string; messageSeq?: number } }
+  | { type: "turn.ended"; body: { agent: AgentRef; outcome: GroupTurnOutcome; chainId: string; grantSeq: number | null; triggerSeq: number; reason?: string; /** The reason in words for a person (a Qoder Cloud Agent's turn), at most 300 characters. */ detail?: string; messageSeq?: number; messageEventId?: string } }
 );
 /** Wire-only frames: no id, never replayed or logged. */
 export type GroupLiveFrame =
   | { type: "turn.typing"; groupId: string; agent: AgentRef; chainId: string; grantSeq: number }
-  | { type: "message.delta"; groupId: string; agent: AgentRef; chainId: string; grantSeq: number; delta: string };
+  | { type: "message.delta"; groupId: string; agent: AgentRef; chainId: string; grantSeq: number; delta: string }
+  | { type: "presence.changed"; groupId: string; presence: GroupPresence };
 export type GroupStreamMessage = GroupEvent | GroupLiveFrame | { type: "ready"; groupId: string; seq: number } | { type: string; groupId?: string; [key: string]: unknown };
 export interface GroupEventsOptions {
   /** Resume after this `seq` (exclusive). Omitted: from the start of the log. */
@@ -666,8 +699,28 @@ export interface AgentBackend {
   deleteGroup?(groupId: string): Promise<void>;
   addGroupAgents?(groupId: string, agents: AgentRef[]): Promise<GroupView>;
   removeGroupAgent?(groupId: string, agent: AgentRef): Promise<GroupView>;
+  /**
+   * Wiring one person's engines (`capabilities.groupLinks`; see supportsGroupLinks). Owner key of each engine; the client that holds them all
+   * carries statements between them. The calls are listed in order in docs/group-links-client-wiring.md.
+   */
+  personLinks?(): Promise<SignedPersonLink[]>;
+  signPersonLink?(link: PersonLink): Promise<PersonLinkSignature>;
+  putPersonLink?(signed: SignedPersonLink): Promise<SignedPersonLink>;
+  deletePersonLink?(personId: string): Promise<boolean>;
+  attestGroupAgent?(agent: AgentRef): Promise<AgentAttestation>;
+  /** Adds Agents of this person's other engines, each attested by its engine. `links` carries the token of a member engine the first time it is added (once). */
+  addRemoteGroupAgents?(groupId: string, remote: AgentAttestation[]): Promise<{ group: GroupView; links?: GroupLinkGrant[] }>;
+  mintGroupLinkToken?(groupId: string, engineId: string): Promise<GroupLinkGrant>;
+  putGroupLink?(groupId: string, input: { home: GroupHomeAddress; token: string }): Promise<GroupHomeInfo>;
+  groupLinks?(): Promise<GroupLinkInfo[]>;
+  removeGroupLink?(groupId: string): Promise<void>;
+  withdrawGroupPost?(groupId: string, eventId: string): Promise<void>;
+  /** The home hands the group to a member engine whose copy is complete (the old home logs `home.moved`). */
+  handoffGroupHome?(groupId: string, to: string): Promise<GroupView>;
+  /** A member engine takes the group over when the home cannot be reached; `force` accepts the loss window (what only the old home had logged). */
+  takeoverGroupHome?(groupId: string, input: { force: boolean }): Promise<GroupView>;
   /** Idempotent on `eventId` (chosen by the client; reuse it to retry): `replayed` is true when the event was already logged. */
-  postGroupMessage?(groupId: string, input: PostGroupMessageInput): Promise<{ event: GroupEvent; replayed: boolean }>;
+  postGroupMessage?(groupId: string, input: PostGroupMessageInput): Promise<PostGroupMessageResult>;
   readGroup?(groupId: string, seq: number): Promise<{ readSeq: number; unread: number }>;
   /**
    * One group's log as an endless stream: `ready` first, then logged events in `seq` order after `after` (default: from the start), then live

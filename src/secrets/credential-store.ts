@@ -91,6 +91,11 @@ function parseDocument(text: string): CredentialDocument {
 
 export const KNOWLEDGE_SOURCE_TOKEN_PATTERN = /^[A-Za-z0-9_-]{32,256}$/u;
 
+function groupLinkRef(groupId: string): string {
+  if (!/^[A-Za-z0-9_-]{26}$/u.test(groupId)) throw new Error("group id is invalid");
+  return `group-link:${groupId}`;
+}
+
 function knowledgeSourceRef(sourceId: string): string {
   if (!/^[a-z0-9][a-z0-9-]{0,63}$/u.test(sourceId)) {
     throw new Error("knowledge source id is invalid");
@@ -656,6 +661,29 @@ export class CredentialStore {
 
   deleteA2aToken(ref: string): void {
     const key = a2aRef(ref);
+    withCredentialLock(this.path, () => {
+      const document = this.read();
+      if (!(key in document.values)) return;
+      delete document.values[key];
+      this.writeDocument(document);
+    });
+  }
+
+  /** The bearer token a replica uses to reach the home of a group (`group-link:<groupId>`; the home's address and pin are not secret and live in the group database). */
+  putGroupLinkToken(groupId: string, token: string): number {
+    const key = groupLinkRef(groupId);
+    if (!/^vlg_[A-Za-z0-9_-]{43}$/u.test(token)) throw new Error("group link token is invalid");
+    return withCredentialLock(this.path, () => {
+      const document = this.read();
+      const generation = (document.values[key]?.generation ?? 0) + 1;
+      document.values[key] = { value: token, generation };
+      this.writeDocument(document);
+      return generation;
+    });
+  }
+  getGroupLinkToken(groupId: string): string | null { return this.read().values[groupLinkRef(groupId)]?.value ?? null; }
+  deleteGroupLinkToken(groupId: string): void {
+    const key = groupLinkRef(groupId);
     withCredentialLock(this.path, () => {
       const document = this.read();
       if (!(key in document.values)) return;
