@@ -225,9 +225,28 @@ export class GroupService implements BlobService {
 
   #own(accountId: string, groupId: string): GroupState {
     if (!GROUP_ID.test(groupId)) throw new GroupError("not_found", "group_not_found", "Group not found.");
-    const state = this.#store.creatorOf(groupId) === accountId ? this.#store.state(groupId) : null;
+    let state = this.#store.creatorOf(groupId) === accountId ? this.#store.state(groupId) : null;
     if (state === null || state.deleted) throw new GroupError("not_found", "group_not_found", "Group not found.");
+    state = this.#migrateHome(state);
     return state;
+  }
+
+  /**
+   * A group written before G2 has no home engine (its events carry no `engineId`, `settings.home` is null) and so cannot take members of other engines.
+   * On first load on an engine that has an identity, the engine logs `settings.changed { homeEngine, settings: { home }, reason: "home_set" }` itself,
+   * signed like any event it authors: from then on it is an ordinary G2 group homed here (the older events stay unsigned; replicas take them on the home's word).
+   * Not done for a copy that follows another home.
+   */
+  #migrateHome(state: GroupState): GroupState {
+    const identity = this.#options.engine?.identity;
+    if (identity === undefined || state.originEngineId !== null || state.settings.home !== null || state.deleted || this.#store.link(state.groupId) !== null) return state;
+    try {
+      const written = this.#store.append(state.groupId, current => current === null || current.originEngineId !== null || current.deleted ? []
+        : [{ eventId: `home-set-${state.groupId}`.slice(0, 64), author: { kind: "system" }, at: this.#now, event: { type: "settings.changed", body: { homeEngine: { id: identity.id, publicKey: identity.publicKey }, settings: { home: identity.id }, reason: "home_set" } } }]);
+      const creator = this.#store.creatorOf(state.groupId);
+      if (written.length > 0 && creator !== null) this.#emit(creator, written);
+    } catch { /* inside another write, or a closed store: the next load tries again */ }
+    return this.#store.state(state.groupId) ?? state;
   }
 
   #summary(accountId: string, state: GroupState): GroupSummary {
@@ -660,6 +679,8 @@ export class GroupService implements BlobService {
 
   /** Resumes the turns a restart interrupted (grants without an end). Call once after the ports are wired. */
   resume(): void {
+    // G2 migration of groups written before the engine had an identity.
+    for (const groupId of this.#store.allOpenGroupIds()) { const state = this.#store.state(groupId); if (state !== null) this.#migrateHome(state); }
     // G4: the retention sweeper runs now and then hourly.
     if (this.#store.blobs() !== null && this.#sweeper === null) {
       const sweep = (): void => { try { this.sweepFiles(); } catch { /* tried again next hour */ } };
