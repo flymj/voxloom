@@ -145,7 +145,8 @@ export function validateAdmission(value: unknown, options: { allowEmptyPolicy?: 
   const obj = fields(value, hasTeam ? ["source", "agent", "input", "policy", "idempotencyKey", "team"] : ["source", "agent", "input", "policy", "idempotencyKey"]);
   const hasEntry = obj.source !== null && typeof obj.source === "object" && Object.hasOwn(obj.source, "mcpEntry");
   const hasAgentApi = obj.source !== null && typeof obj.source === "object" && Object.hasOwn(obj.source, "agentApi");
-  const src = fields(obj.source, ["provider", "connectionScope", "conversationId", "messageId", ...(hasEntry ? ["mcpEntry"] : []), ...(hasAgentApi ? ["agentApi"] : [])]);
+  const hasGroupChat = obj.source !== null && typeof obj.source === "object" && Object.hasOwn(obj.source, "groupChat");
+  const src = fields(obj.source, ["provider", "connectionScope", "conversationId", "messageId", ...(hasEntry ? ["mcpEntry"] : []), ...(hasAgentApi ? ["agentApi"] : []), ...(hasGroupChat ? ["groupChat"] : [])]);
   if (src.provider !== "web" && src.provider !== "dingtalk" && src.provider !== "workbench" && src.provider !== "routine" && src.provider !== "agent" && src.provider !== "a2a" && src.provider !== "digital_twin" && src.provider !== "mcp" && src.provider !== "connector") fail("INVALID_INPUT");
   let mcpEntry: PersonalRequestSource["mcpEntry"];
   if (hasEntry) {
@@ -160,8 +161,15 @@ export function validateAdmission(value: unknown, options: { allowEmptyPolicy?: 
     if (src.provider !== "mcp" || marker.management !== true || hasEntry) fail("INVALID_INPUT");
     agentApi = { management: true };
   }
+  let groupChat: PersonalRequestSource["groupChat"];
+  if (hasGroupChat) {
+    const marker = fields(src.groupChat, ["groupId"]);
+    const groupId = text(marker.groupId, 64);
+    if (src.provider !== "mcp" || hasEntry || hasAgentApi || !/^[A-Za-z0-9_-]{1,64}$/u.test(groupId) || !text(src.conversationId).startsWith(`api:group.${groupId}.`)) fail("INVALID_INPUT");
+    groupChat = { groupId };
+  }
   const source: PersonalRequestSource = { provider: src.provider, connectionScope: text(src.connectionScope, 512),
-    conversationId: text(src.conversationId), messageId: text(src.messageId), ...(mcpEntry === undefined ? {} : { mcpEntry }), ...(agentApi === undefined ? {} : { agentApi }) };
+    conversationId: text(src.conversationId), messageId: text(src.messageId), ...(mcpEntry === undefined ? {} : { mcpEntry }), ...(agentApi === undefined ? {} : { agentApi }), ...(groupChat === undefined ? {} : { groupChat }) };
   const ag = fields(obj.agent, ["ownerAccountId", "agentId", "revision"]);
   const agent: PersonalRequestAgent = { ownerAccountId: uuid(ag.ownerAccountId), agentId: text(ag.agentId), revision: integer(ag.revision) };
   const policyObj = fields(obj.policy, ["revision", "catalogRevision", "actionIds"]);
