@@ -171,6 +171,6 @@ with `home.problems: [{ reason: "not_permitted:<reason>" }]`.
 ## After a move of the home (G6, SDK 1.4.23)
 
 Links are authenticated by the member engine's identity, so **nothing about invitations or tokens changes when the home moves**: an invitation code still names the
-home's address as of its creation, a newcomer who accepts through an old address is told `home_moved` and finds the new home by itself (`GET /groups/:id/term`
-of any member engine it can reach); an admin should issue invitations on the current home. A person removed by one home is refused by every later home. The client
+home's address as of its creation: **a code made before a move does not follow the new home** (accepting it through the old address fails), so an admin issues
+invitations again on the current home after a move. A person removed by one home is refused by every later home. The client
 stops delivering link tokens, and shows `term` / `takeover.lastChange` (see `group-links-client-wiring.md` and `group-home-takeover.md`).
