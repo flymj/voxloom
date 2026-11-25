@@ -11,6 +11,7 @@ import type { AgentRef } from "./model.ts";
 import type { GroupAgentInfo, GroupDirectory, GroupTurnPort, TurnPoll } from "./service.ts";
 import { TurnRefused } from "./service.ts";
 import { TURN_DETAIL_MAX_CHARS } from "./model.ts";
+import type { GroupMemoryPort } from "../memory/group-notebook.ts";
 
 const reasonOf = (error: unknown): { outcome: "unavailable" | "failed"; reason: string } => {
   if (error instanceof PersonalControlError) {
@@ -93,7 +94,7 @@ export function createGroupTurnPort(deps: { service: PersonalToolsService; agent
       if (agents.get(input.accountId, input.agent) === null && service.qcaGroupTarget(input.accountId, input.agent) !== null) return await qcaStart(input);
       try {
         const view = await submitTask(service, agents, { userId: input.accountId }, {
-          ref: input.agent, input: input.input, idempotencyKey: input.idempotencyKey, uploads: [], conversation: input.conversation, groupChat: { groupId: input.groupId },
+          ref: input.agent, input: input.input, idempotencyKey: input.idempotencyKey, uploads: [], conversation: input.conversation, groupChat: { groupId: input.groupId, grantSeq: input.grantSeq },
         });
         return { runId: view.request.requestId };
       } catch (error) {
@@ -147,5 +148,29 @@ export function createGroupDirectory(deps: {
     },
     accountLabel: accountId => deps.accountLabel(accountId) ?? "Me",
     accountEnabled: deps.accountEnabled,
+  };
+}
+
+/**
+ * Group chat G3: what the memory of a group run reads from the log (the turn it answers, who wrote the messages it cites) and the
+ * pins of a group. Reads the engine's own copy of the log; writes nothing.
+ */
+export function createGroupMemoryPort(groups: { store(): import("./store.ts").GroupStore }): GroupMemoryPort {
+  return {
+    turn(groupId, grantSeq) {
+      const store = groups.store();
+      const grant = store.event(groupId, grantSeq);
+      if (grant === null || grant.type !== "turn.granted") return null;
+      const upToSeq = grant.body.upToSeq;
+      return {
+        upToSeq, triggerSeq: grant.body.triggerSeq, chainId: grant.body.chainId,
+        message(seq) {
+          if (seq > upToSeq) return null;
+          const event = store.event(groupId, seq);
+          return event !== null && event.type === "message.posted" && event.author.kind !== "system" ? { at: event.at, author: event.author } : null;
+        },
+      };
+    },
+    pins: () => [],
   };
 }

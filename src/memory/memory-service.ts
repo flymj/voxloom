@@ -88,6 +88,9 @@ export interface MemoryStores {
   /** The account's person store (created on first use). Absent: the person layer does not exist (tests, legacy callers). */
   openPerson?(accountId: string): WorkspaceStore;
   hasPerson?(accountId: string): boolean;
+  /** Group chat G3: the L1 notebook of (account, Agent, group), created on first use, and whether the Agent's own store exists. */
+  openGroup?(key: { accountId: string; agentId: string; groupId: string }): WorkspaceStore;
+  hasAgent?(key: { accountId: string; agentId: string }): boolean;
   /** Personal Agent stores, used to rotate their forget epoch when the person layer forgets. */
   stores?(): Array<PersonalMemoryKey & { installationIds: string[] }>;
 }

@@ -1549,6 +1549,7 @@ export class MemoryLifecycleService {
     this.#db.query("DELETE FROM memory_disclosures WHERE candidate_id=?").run(target.candidate_id);
     // B2: usage signals are about this entry only; none survives its erasure.
     this.#db.query("DELETE FROM memory_usage_signals WHERE candidate_id=?").run(target.candidate_id);
+    this.#db.query("DELETE FROM memory_group_meta WHERE candidate_id=?").run(target.candidate_id);
     // Registry copies of those prompts (outbound body, finalized card) are
     // redacted through mode A: the command carries inbox IDs only.
     if (promptInboxes.size > 0) {

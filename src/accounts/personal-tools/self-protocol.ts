@@ -126,8 +126,10 @@ export const MEMORY_GET_MAX_CHARS = 8_000;
 export const MEMORY_NOTE_MAX_CHARS = 1_000;
 export const memorySearchArgsSchema = z.object({ query: z.string().min(1).max(2_000), limit: z.number().int().min(1).max(MEMORY_SEARCH_MAX_LIMIT).optional() }).strict();
 export const memoryGetArgsSchema = z.object({ id: z.string().min(1).max(128) }).strict();
-export const memoryNoteArgsSchema = z.object({ text: z.string().min(1).max(MEMORY_NOTE_MAX_CHARS), idempotency_key: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/) }).strict();
-const memoryLayer = z.enum(["agent", "person"]);
+/** `seqs`: in a group run, the transcript positions (`#12`) the note rests on; the host checks them against the window the run was given. Ignored elsewhere. */
+export const MEMORY_NOTE_SEQS_MAX = 20;
+export const memoryNoteArgsSchema = z.object({ text: z.string().min(1).max(MEMORY_NOTE_MAX_CHARS), idempotency_key: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/), seqs: z.array(z.number().int().min(1).max(Number.MAX_SAFE_INTEGER)).max(MEMORY_NOTE_SEQS_MAX).optional() }).strict();
+const memoryLayer = z.enum(["agent", "person", "group", "pins"]);
 export const MEMORY_RESULT_MAX_BYTES = 32 * 1024;
 export const memorySearchResultSchema = z.object({
   results: z.array(z.object({

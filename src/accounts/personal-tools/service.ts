@@ -3,6 +3,7 @@ import { renderRunInput, stripRenderedContext } from "../../agents/api/context.t
 import { OwnerMessageHost } from "./owner-message.ts";
 import { createPersonalMemoryService, type PersonalMemoryService, type PersonalMemoryServiceOptions } from "../../knowledge/personal-memory-service.ts";
 import { PersonalMemoryError, type MemoryStores } from "../../memory/memory-service.ts";
+import { groupMemoryGet, groupMemoryNote, groupMemorySearch, type GroupMemoryPort, type GroupRunMemory } from "../../memory/group-notebook.ts";
 import { AGENT_MEMORY_BUDGET, agentMemoryGet, agentMemoryNote, agentMemorySearch, type AgentMemoryNoteResult } from "../../memory/agent-memory.ts";
 import type { TaskConnectorCreatePort, TaskConnectorToolPort } from "../../task-connector/tool-protocol.ts";
 import { loopConversationKey } from "../../loops/channel-steering.ts";
@@ -488,6 +489,11 @@ interface Tracked {
   personal?: { store: WorkspaceStore; accountId: string; agentOwnerId: string; agentId: string; question: string; seq: number; candidateIds: string[]; learned: boolean; recordedOutcomes?: boolean; sourceForgetEpoch: number;
     /** C1: skill drafts listed in this run's offer block; marked offered when the run is bound. */
     offeredDrafts?: string[] };
+  /**
+   * Group chat G3: a group run (`source.groupChat`) holds the L1 notebook of (this Agent, this group) instead of the Agent's personal
+   * memory. It is the only memory store such a run writes; `personal` stays unset, so nothing is injected from or learned into L2/L3.
+   */
+  groupMemory?: GroupRunMemory;
   /** Agent-called memory operations of this run: per-run call counts and the receipts of notes by idempotency key (counts only; never content). */
   agentMemory?: { search: number; get: number; note: number; notes: Map<string, AgentMemoryNoteResult> };
   /** Executor mode: the executor chosen at start (dispatch, resume, status, cancel, await, release all use it). Null in-process. */
@@ -959,6 +965,8 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #installationTextGuards: PersonalToolsServiceOptions["installationTextGuards"];
   readonly #installationKnowledgeRefs: PersonalToolsServiceOptions["installationKnowledgeRefs"];
   readonly #personalMemory: PersonalToolsServiceOptions["personalMemory"];
+  /** Group chat G3: what the log says about a group turn (provenance of notes) and the pins of a group. Set by the console once the group service exists. */
+  #groupMemory: GroupMemoryPort | null = null;
   readonly #memoryDream: PersonalToolsServiceOptions["memoryDream"];
   readonly #factExtractor: FactExtractorPort | null;
   readonly #memoryModelFor: PersonalToolsServiceOptions["memoryModelFor"];
@@ -1387,7 +1395,7 @@ export class PersonalToolsService implements PersonalHttpService {
   }
   /** The `关于你自己` section; a consulted run's also says what it is and that it is read-only. */
   #selfSection(tracked: Tracked): string {
-    return selfContextSection(tracked.self!) + (this.#consulted(tracked) ? `\n${CONSULT_SENTENCE}` : "");
+    return selfContextSection(tracked.groupMemory === undefined ? tracked.self! : { ...tracked.self!, groupMemory: true }) + (this.#consulted(tracked) ? `\n${CONSULT_SENTENCE}` : "");
   }
   /** Deny by default: a consulted run carries only the dispatch keys its policy lists, whatever the ordinary run would have been given. */
   #restrictDispatch<T extends object>(delegation: TaskDelegation | null, input: T): T {
@@ -1428,7 +1436,7 @@ export class PersonalToolsService implements PersonalHttpService {
     if (this.#invokeAgentSkills !== undefined) for (const op of ["info", "list", "install", "enable"]) ops.add(`host_skills.${op}`);
     if (this.#admin !== null) for (const tool of [...chatControlTools(), ...chatOperatorTools()]) ops.add(chatOperationName(tool.name));
     // The run's own personal memory store was bound at start (feature on, not group-sourced, not delegated, not a dry run).
-    if (tracked?.personal !== undefined && tracked.sharedPlugins == null && !this.#rehearsal && this.personalMemoryService() !== null && !this.#mcpEntries.isGuest(principalAccountId(tracked.authority))) {
+    if ((tracked?.personal !== undefined || tracked?.groupMemory !== undefined) && tracked.sharedPlugins == null && !this.#rehearsal && this.personalMemoryService() !== null && !this.#mcpEntries.isGuest(principalAccountId(tracked.authority))) {
       for (const op of MEMORY_OPERATIONS) ops.add(op);
     }
     if (tracked?.sharedPlugins != null) {
@@ -2292,7 +2300,7 @@ export class PersonalToolsService implements PersonalHttpService {
    * (same Agent, no other run in progress) and the admission run in one synchronous step, so two concurrent submits
    * cannot both pass it; the executor's one-live-run-per-session rule stays the backstop.
    */
-  async createTask(userId: string, input: PersonalTaskCreateInput, provider: "web" | "mcp" = "web", options?: { conversation?: string; agentApi?: { management: true }; groupChat?: { groupId: string } }): Promise<PersonalTaskView> {
+  async createTask(userId: string, input: PersonalTaskCreateInput, provider: "web" | "mcp" = "web", options?: { conversation?: string; agentApi?: { management: true }; groupChat?: { groupId: string; grantSeq?: number } }): Promise<PersonalTaskView> {
     const { files: rawFiles, ...rest } = input;
     const files = rawFiles?.length ? taskFiles(rawFiles) : [];
     if (files.length > 0 && provider !== "mcp") fail("INVALID_INPUT");
@@ -3489,6 +3497,7 @@ export class PersonalToolsService implements PersonalHttpService {
   setTaskConnectorCreatePort(port: TaskConnectorCreatePort | null): void { this.#taskConnectorCreatePort = port; }
   /** The console builds the tenant client after this service; until it is set, voxloom_admin reports `unavailable`. */
   setAdmin(wiring: AdminWiring): void { this.#admin = wiring; }
+  setGroupMemory(port: GroupMemoryPort | null): void { this.#groupMemory = port; }
 
   sharedInstructions(userId: string): { instructions: string; revision: number } {
     if (this.#mcpEntries.isGuest(userId)) fail("NOT_FOUND");
@@ -3985,7 +3994,7 @@ export class PersonalToolsService implements PersonalHttpService {
         input = { ...input, limits: { ...input.limits, max_wall_seconds: tracked.maxWallSeconds } };
       } tracked.input = input; this.#adoptBuilt(tracked, request, built, delegation);
       // The run holds a memory store now (bound by #withPersonalMemory above): restate 「关于你自己」 with the memory operations it really has.
-      if (tracked.personal !== undefined) { input = this.#withMemorySelfOperations(tracked, request, input); tracked.input = input; }
+      if (tracked.personal !== undefined || tracked.groupMemory !== undefined) { input = this.#withMemorySelfOperations(tracked, request, input); tracked.input = input; }
       if (delegation !== null && tracked.self !== null) {
         input = { ...input, instructions: input.instructions.map(section => section.startsWith("关于你自己\n") ? this.#selfSection(tracked) : section) };
         tracked.input = input;
@@ -4139,6 +4148,8 @@ export class PersonalToolsService implements PersonalHttpService {
    */
   #withPersonalMemory(tracked: Tracked, ids: TraceIds, userId: string, request: PersonalAdmittedRequest, message: string, input: GenericRunInput): GenericRunInput {
     if (this.#personalMemory === undefined || !featureEnabled("personal-memory")) return input;
+    // Group chat G3: a turn the Agent API group chat granted keeps its own layer, the L1 notebook of (this Agent, this group).
+    if (request.source.groupChat !== undefined) { this.#bindGroupMemory(tracked, ids, userId, request); return input; }
     // Group decision (private-context taint, 2026-10-19): a group-sourced task never receives the member's PERSONAL memory. Its result is
     // delivered to the group, so injecting it would put private context in a group-visible answer; with no injection a plain question on the
     // group's authorized knowledge bases stays group-deliverable. Personal memory stays for direct chats and the Workbench. Other personal
@@ -4206,6 +4217,25 @@ export class PersonalToolsService implements PersonalHttpService {
     }
   }
 
+  /**
+   * Opens the L1 notebook of this run's (Agent, group). Only the Agent's own owner's run gets one (the notebook is private to the owner);
+   * a run of anyone else, or one whose store cannot be opened, simply has no memory operations. Never touches L2/L3 for writing.
+   */
+  #bindGroupMemory(tracked: Tracked, ids: TraceIds, userId: string, request: PersonalAdmittedRequest): void {
+    const groupChat = request.source.groupChat;
+    const manager = this.#personalMemory;
+    if (groupChat === undefined || manager?.openGroup === undefined || request.agent.ownerAccountId !== userId) return;
+    try {
+      const key = { accountId: userId, agentId: request.agent.agentId };
+      const l1 = manager.openGroup({ ...key, groupId: groupChat.groupId });
+      const l2 = manager.hasAgent?.(key) === true ? manager.open(key) : null;
+      tracked.groupMemory = { groupId: groupChat.groupId, grantSeq: groupChat.grantSeq ?? null, ...key, l1, l2, sourceForgetEpoch: l1.memory().forgetEpoch() };
+      this.#note(ids, "memory.group.bound", "群聊笔记本已绑定", { shareable_l2: l2 !== null });
+    } catch (error) {
+      this.#noteFailure(ids, "memory.group.error", "群聊笔记本不可用，本次运行不使用", error, "warn");
+    }
+  }
+
   /** The run now holds a memory store: the 「关于你自己」 section is restated with the memory operations this run really has. */
   #withMemorySelfOperations(tracked: Tracked, request: PersonalAdmittedRequest, input: GenericRunInput): GenericRunInput {
     if (tracked.self === null) return input;
@@ -4221,6 +4251,7 @@ export class PersonalToolsService implements PersonalHttpService {
    */
   async #agentMemory(tracked: Tracked, request: PersonalAdmittedRequest, operation: MemoryOperation, args: Record<string, unknown>): Promise<Record<string, unknown>> {
     const unavailable = (): never => { throw new SelfExecutionError("self_memory_unavailable"); };
+    if (tracked.groupMemory !== undefined) return await this.#groupAgentMemory(tracked, request, operation, args);
     const personal = tracked.personal;
     const service = this.personalMemoryService();
     let accountId: string;
@@ -4261,6 +4292,50 @@ export class PersonalToolsService implements PersonalHttpService {
       const result = agentMemoryNote(service.memory, scope, { text: parsed.data.text, runId: tracked.requestId, idempotencyKey: parsed.data.idempotency_key, forgetEpoch: personal.sourceForgetEpoch }, now);
       budget.notes.set(parsed.data.idempotency_key, result);
       this.#note(tracked, "memory.agent.note", "Agent 记录了一条个人记忆", { status: result.status, ...("reason" in result ? { reason: result.reason } : {}) }, result.status === "rejected" ? "warn" : "info");
+      return result as unknown as Record<string, unknown>;
+    } catch (error) { return fail(error); }
+  }
+
+  /** memory_search / memory_get / memory_note of a group run: L1 of this group, its pins and the L2 entries the owner shared with it. Never L2/L3 writes. */
+  async #groupAgentMemory(tracked: Tracked, request: PersonalAdmittedRequest, operation: MemoryOperation, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const unavailable = (): never => { throw new SelfExecutionError("self_memory_unavailable"); };
+    const ctx = tracked.groupMemory!;
+    let accountId: string;
+    try { accountId = principalAccountId(tracked.authority); } catch { return unavailable(); }
+    if (this.#rehearsal || tracked.dryRun === true || ctx.accountId !== accountId || ctx.agentId !== request.agent.agentId || request.source.groupChat?.groupId !== ctx.groupId
+      || this.#mcpEntries.isGuest(accountId) || !(await this.#selfUsable(tracked))) return unavailable();
+    const budget = tracked.agentMemory ??= { search: 0, get: 0, note: 0, notes: new Map() };
+    const fail = (error: unknown): never => { throw error instanceof SelfExecutionError ? error : new SelfExecutionError(error instanceof PersonalMemoryError && error.code === "invalid_arguments" ? "self_invalid_input" : "self_failed"); };
+    const now = Date.now();
+    try {
+      if (operation === "memory_search") {
+        const parsed = memorySearchArgsSchema.safeParse(args);
+        if (!parsed.success) throw new SelfExecutionError("self_invalid_input");
+        if (budget.search >= AGENT_MEMORY_BUDGET.search) throw new SelfExecutionError("self_memory_budget");
+        budget.search += 1;
+        const found = groupMemorySearch(ctx, this.#groupMemory, parsed.data, now);
+        this.#note(tracked, "memory.group.search", "Agent 检索了群聊笔记本", { results: found.results.length, truncated: found.truncated === true });
+        return found as unknown as Record<string, unknown>;
+      }
+      if (operation === "memory_get") {
+        const parsed = memoryGetArgsSchema.safeParse(args);
+        if (!parsed.success) throw new SelfExecutionError("self_invalid_input");
+        if (budget.get >= AGENT_MEMORY_BUDGET.get) throw new SelfExecutionError("self_memory_budget");
+        budget.get += 1;
+        const found = groupMemoryGet(ctx, this.#groupMemory, parsed.data.id, now);
+        this.#note(tracked, "memory.group.get", "Agent 读取了一条群聊笔记", { found: found !== null });
+        if (found === null) throw new SelfExecutionError("self_memory_not_found");
+        return found as unknown as Record<string, unknown>;
+      }
+      const parsed = memoryNoteArgsSchema.safeParse(args);
+      if (!parsed.success) throw new SelfExecutionError("self_invalid_input");
+      const replay = budget.notes.get(parsed.data.idempotency_key);
+      if (replay !== undefined) return replay as unknown as Record<string, unknown>;
+      if (budget.note >= AGENT_MEMORY_BUDGET.note) throw new SelfExecutionError("self_memory_budget");
+      budget.note += 1;
+      const result = groupMemoryNote(ctx, this.#groupMemory, { text: parsed.data.text, runId: tracked.requestId, idempotencyKey: parsed.data.idempotency_key, seqs: parsed.data.seqs }, now);
+      budget.notes.set(parsed.data.idempotency_key, result);
+      this.#note(tracked, "memory.group.note", "Agent 记录了一条群聊笔记", { status: result.status, ...("reason" in result ? { reason: result.reason } : {}) }, result.status === "rejected" ? "warn" : "info");
       return result as unknown as Record<string, unknown>;
     } catch (error) { return fail(error); }
   }

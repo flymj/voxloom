@@ -204,7 +204,7 @@ import { GroupStore } from "../groups/store.ts";
 import { loadEngineIdentity } from "../groups/identity.ts";
 import { eventSignerOf } from "../groups/service.ts";
 import { createGroupLinkHandler } from "../groups/link-server.ts";
-import { createGroupDirectory, createGroupTurnPort } from "../groups/ports.ts";
+import { createGroupDirectory, createGroupMemoryPort, createGroupTurnPort } from "../groups/ports.ts";
 import { discoverProviderModels } from "./provider-discover.ts";
 import { ThinkingEffortUnsupportedError } from "../runtime/thinking-profile.ts";
 import { resolveEffectiveProviderPatch } from "../control/model-provider-tool.ts";
@@ -2262,6 +2262,7 @@ export async function startAdminConsole(options: {
         turns: createGroupTurnPort({ service, agents: groupAgents }),
         activity: (accountId, body) => agentEvents.publish(accountId, body),
       });
+      service.setGroupMemory(createGroupMemoryPort(groups));
       stopAgentEvents.push(() => { groups.close(); groups.store().close(); });
       groups.resume();
       groupLinkHandler = createGroupLinkHandler(groups);

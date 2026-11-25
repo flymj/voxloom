@@ -497,8 +497,27 @@ const MEMORY_USAGE_SIGNALS_TABLE = `
   CREATE INDEX IF NOT EXISTS idx_memory_usage_signals_candidate ON memory_usage_signals(candidate_id);
 `;
 
+/**
+ * Group chat G3: where an entry came from. One row per entry that a group run wrote (L1) or the Dream promoted from a group (L2),
+ * and per L2 entry whose owner set `shareable`. `provenance_json` is {@link GroupProvenance}; no entry text is stored here. A forget
+ * of the entry removes its row.
+ */
+const MEMORY_GROUP_META_TABLE = `
+  CREATE TABLE IF NOT EXISTS memory_group_meta(
+    candidate_id TEXT PRIMARY KEY,
+    group_id TEXT,
+    provenance_json TEXT NOT NULL DEFAULT '{}',
+    shareable TEXT,
+    partition TEXT,
+    kind TEXT,
+    updated_at INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE INDEX IF NOT EXISTS idx_memory_group_meta_group ON memory_group_meta(group_id) WHERE group_id IS NOT NULL;
+`;
+
 export function ensureMemorySchema(db: Database, now: number): void {
   db.exec(MEMORY_TABLES);
+  db.exec(MEMORY_GROUP_META_TABLE);
   db.exec(MEMORY_INJECTION_TABLES);
   db.exec(MEMORY_M5_TABLES);
   db.exec(MEMORY_OUTCOME_INDEX_TABLE);
