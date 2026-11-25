@@ -812,6 +812,25 @@ test("a delayed Runtime start retains its workspace lease after dispatch timeout
   expect((await finalOf(f, next.runRef)).status).toBe("completed");
 }, 90_000);
 
+test("a run the executor rejects (model not in its catalog) is closed by run.await and leaves the live-run count", async () => {
+  const f = await fixture({ script: [] });
+  const workspace = { version: 1 as const, accountId: "reject-account", agentOwnerId: "owner", agentId: "agent", contextKey: "e".repeat(64) };
+  const steps: TraceWireStep[] = [];
+  const failure = await f.server.dispatchRun({ input: f.input({ modelId: "fixture:added-later", requestedCapabilities: ["read", "write"] }), personal: f.personal(), workspace, trace: batch => steps.push(...batch) })
+    .then(() => null, error => error);
+  expect(failure).toMatchObject({ code: "executor_run_failed" });
+  expect(steps.some(step => step.kind === "executor.run.rejected")).toBe(true);
+  const handle = dispatchCleanupOf(failure);
+  expect(handle).not.toBeNull();
+  // The link still counts the rejected run: it is held for its owner to prove closure and release it.
+  expect(f.server.activeRunCount()).toBe(1);
+  // Closure is provable: the rejected execution has settled, so run.await answers a terminal status instead of failing.
+  const closed = await f.server.awaitRun(handle!.runRef);
+  expect(closed.status).toBe("failed");
+  f.server.releaseRun(handle!.runRef);
+  expect(f.server.activeRunCount()).toBe(0);
+}, 90_000);
+
 describe("agent-executor park release and continuation", () => {
   const KEY = "d".repeat(40);
   const ASK = [{ tool: "ask" as const, args: { prompt: "Which project?", choices: [{ label: "Project X" }] } }, { tool: "personal" as const, args: READ }];
