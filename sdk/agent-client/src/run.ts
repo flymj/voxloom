@@ -126,6 +126,11 @@ export function supportsGroupLinks(meta: Meta): boolean {
   return meta?.capabilities?.groupLinks === true && typeof meta.engine?.id === "string";
 }
 
+/** True when the server lets other people join groups (`groupInvitations`, SDK 1.4.22): invitations, roles, leaving, the owner's controls, presence. */
+export function supportsGroupInvitations(meta: Meta): boolean {
+  return meta?.capabilities?.groupInvitations === true && typeof meta.engine?.id === "string";
+}
+
 /** True when the server takes files and images in groups (`groupFiles`, SDK 1.4.21). */
 export function supportsGroupFiles(meta: Meta): boolean {
   return meta?.capabilities?.groupFiles === true;

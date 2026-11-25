@@ -113,8 +113,8 @@ export const DEFAULT_SETTINGS = (): GroupSettings => ({ chain: { maxRuns: 12, ma
 
 export interface Mention { ownerAccountId: string; agentId: string }
 
-/** What a waiting turn waits for: an approval of one of its actions, or the answer to a question it asked. Both belong to the Agent's owner. */
-export type WaitKind = "approval" | "input";
+/** What a waiting turn waits for: an approval of one of its actions, the answer to a question it asked, or (G5, the owner's `ask_me` control) the owner's decision on its finished reply. All belong to the Agent's owner. */
+export type WaitKind = "approval" | "input" | "draft";
 export type TurnOutcome = "replied" | "silent" | "failed" | "unavailable" | "cancelled";
 /** Why a turn was granted. */
 export type GrantReason = "mention" | "relay" | "routing.single" | "routing.facilitator";
@@ -155,7 +155,21 @@ export interface MemberJoinedBody {
   /** Names for an owner added because of the Agent (the event's consequence; informational). */
   ownerHandle?: string;
   ownerDisplayName?: string;
+  /**
+   * G5: a person (and the Agents they chose) joined by accepting an invitation. Logged by the home on behalf of the invitee's engine: the
+   * engine's own signature over the statement is what a replica verifies, so the home cannot make anyone a member.
+   */
+  consent?: JoinConsent;
 }
+
+/** What an invitee's engine signs when its person accepts: who, which invitation, which Agents. */
+export interface JoinStatement { groupId: string; invitationId: string; engineId: string; accountId: string; displayName: string; agents: AgentRef[]; humanOnly: boolean }
+export interface JoinConsent { statement: JoinStatement; signature: string }
+export const INVITATION_STATES = ["open", "used", "declined", "revoked"] as const;
+export type InvitationState = typeof INVITATION_STATES[number];
+/** G5: an invitation as the log shows it (never its secret). `joined` is who used it. */
+export interface GroupInvitation { invitationId: string; invitedBy: HumanRef; expiresAt: number; note?: string; state: InvitationState; createdSeq: number; joined?: { accountId: string; engineId: string; agents: string[] } }
+export const INVITATION_LIMITS = { defaultDays: 7, maxDays: 30, noteMaxChars: 280, openMax: 20, idPattern: "^inv_[A-Za-z0-9_-]{16}$", failuresMax: 10 } as const;
 
 export type GroupEventBody =
   | { type: "group.created"; body: { name: string; routing: GroupRouting; settings: GroupSettings; creator: HumanRef; /** G2: the home engine at creation and its key. */ engine?: EngineKey } }
@@ -163,8 +177,16 @@ export type GroupEventBody =
   | { type: "settings.changed"; body: { name?: string; routing?: GroupRouting; settings?: Partial<GroupSettings>; /** Why the engine changed it by itself. `home_set`: a group of this engine alone becomes replicable (the home engine and its key are recorded). */ reason?: "agent_added" | "facilitator_removed" | "home_set"; homeEngine?: EngineKey } }
   | { type: "member.joined"; body: MemberJoinedBody }
   | { type: "member.left"; body: { member: MemberRef; reason: "left" | "owner_follows_agent" } }
+  /** G5: an admin invited a person to the group (the one-time code is never logged). */
+  | { type: "member.invited"; body: { invitationId: string; invitedBy: HumanRef; expiresAt: number; note?: string } }
+  /** G5: the invitee declined (logged by the home on the invitee's word, which only the secret's holder can give). */
+  | { type: "member.declined"; body: { invitationId: string } }
+  | { type: "invitation.revoked"; body: { invitationId: string; by: HumanRef } }
+  /** G5: an admin promotes or demotes a person. At least one admin always remains. */
+  | { type: "role.changed"; body: { member: HumanRef; role: "admin" | "member"; by: HumanRef } }
   | { type: "member.removed"; body: { member: MemberRef; by: MemberRef; /** Members that left with it because they were only there for it (owner follows Agent). */ cascade: MemberRef[] } }
-  | { type: "message.posted"; body: { text: string; mentions: Mention[]; replyTo?: string; /** G2: an Agent's reply posted by its own engine names the grant it answers (the home checks the grant is open). */ grantSeq?: number; /** G4: files and images (at most {@link ATTACHMENT_LIMITS.perMessageMax}); part of the signed body. */ attachments?: Attachment[] } }
+  | { type: "message.posted"; body: { text: string; mentions: Mention[]; replyTo?: string; /** G2: an Agent's reply posted by its own engine names the grant it answers (the home checks the grant is open). */ grantSeq?: number; /** G4: files and images (at most {@link ATTACHMENT_LIMITS.perMessageMax}); part of the signed body. */ attachments?: Attachment[];
+      /** G5: a message that was posted before this replica's member joined, under the group's `from_join` history: the home sends the event without its content, only the hash the author signed (so the chain still verifies). `text` is empty. Never part of a proposal. */ redacted?: { bodyHash: string } } }
   | { type: "message.edited"; body: { target: string; text: string } }
   /** G4: the poster (or, for an Agent's message, its owner) or an admin removes an attachment of message `messageSeq`; every replica deletes the blob it holds. The message keeps a placeholder. */
   | { type: "file.removed"; body: { sha256: string; messageSeq: number } }
@@ -186,23 +208,37 @@ export type GroupEventBody =
 
 export type GroupEvent = EventBase & GroupEventBody;
 export type GroupEventType = GroupEvent["type"];
-export const EVENT_TYPES: readonly GroupEventType[] = ["group.created", "group.deleted", "settings.changed", "member.joined", "member.left", "member.removed", "message.posted", "message.edited", "message.deleted", "file.removed", "turn.granted", "turn.waiting", "turn.ended", "home.moved", "pin.proposed", "pin.added", "pin.rejected", "pin.removed"];
+export const EVENT_TYPES: readonly GroupEventType[] = ["group.created", "group.deleted", "settings.changed", "member.joined", "member.left", "member.removed", "member.invited", "member.declined", "invitation.revoked", "role.changed", "message.posted", "message.edited", "message.deleted", "file.removed", "turn.granted", "turn.waiting", "turn.ended", "home.moved", "pin.proposed", "pin.added", "pin.rejected", "pin.removed"];
 /** Named by the design, not produced in G1; a client must ignore a type it does not know. */
-export const RESERVED_EVENT_TYPES = ["member.invited", "member.declined", "role.changed", "reaction.set"] as const;
+export const RESERVED_EVENT_TYPES = ["reaction.set"] as const;
 
 /** Frames that exist only on the wire, never in the log (typing, streaming): no `id:` line, so a resume cursor never points at one. */
 export type LiveFrame =
   | { type: "turn.typing"; groupId: string; agent: AgentRef; chainId: string; grantSeq: number }
   | { type: "message.delta"; groupId: string; agent: AgentRef; chainId: string; grantSeq: number; delta: string }
   /** G2: the engines' presence changed (live state, never logged). */
-  | { type: "presence.changed"; groupId: string; presence: GroupPresence };
-export const LIVE_FRAME_TYPES = ["turn.typing", "message.delta", "presence.changed"] as const;
+  | { type: "presence.changed"; groupId: string; presence: GroupPresence }
+  /** G5: the home closed this engine's link for good (its person left or was removed, the group ended): said once, then the copy stops updating. */
+  | { type: "link.closed"; groupId: string; reason: LinkClosedReason };
+export const LIVE_FRAME_TYPES = ["turn.typing", "message.delta", "presence.changed", "link.closed"] as const;
+export const LINK_CLOSED_REASONS = ["left", "removed", "group_deleted"] as const;
+export type LinkClosedReason = typeof LINK_CLOSED_REASONS[number];
 
 /** `connected`: the engine's link to the home is up (heartbeat within 60 s). `offline`: it is not. `unknown`: this engine cannot tell (a replica whose own link to the home is down). */
 export type PresenceState = "connected" | "offline" | "unknown";
 export interface EnginePresence { engineId: string; state: PresenceState; /** Unix ms of the last change of state; null when it has none yet. */ since: number | null }
-/** Live presence of a group's member engines. `owners` is reserved: whether a person's Flybots is online or away cannot be known by an engine. */
-export interface GroupPresence { source: "home" | "replica"; engines: EnginePresence[]; owners: never[] }
+/**
+ * G5: whether a person's Flybots is there (reported by the client to its own engine, relayed to every group's home). `unknown`: nothing was ever reported
+ * (a single-person group still lets that person's Agents run; a group with other people does not).
+ */
+export const OWNER_STATES = ["online", "away", "offline", "unknown"] as const;
+export type OwnerState = typeof OWNER_STATES[number];
+/** A presence unit: an owner with all their local Agents, or one QCA Agent (own state; reachable only while its owner's engine is). */
+export type OwnerPresence =
+  | { unit: "owner"; accountId: string; state: OwnerState; since: number | null }
+  | { unit: "qca"; agent: AgentRef; state: "online" | "offline" | "unknown"; ownerReachable: boolean; since: number | null };
+/** Live presence of a group's member engines and of its people. */
+export interface GroupPresence { source: "home" | "replica"; engines: EnginePresence[]; owners: OwnerPresence[] }
 
 export interface MemberState {
   ref: MemberRef;
@@ -244,6 +280,8 @@ export interface GroupState {
   pinProposals: PinProposal[];
   /** G2: the engine keys the log records (home, and every member engine at its `member.joined`), by engine id. A replica verifies signatures against these. */
   engines: Record<string, string>;
+  /** G5: the invitations the log shows, oldest first. */
+  invitations: GroupInvitation[];
 }
 
 export const memberKey = (ref: MemberRef | AgentRef): string =>

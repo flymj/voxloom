@@ -273,11 +273,11 @@ export function fileRemovalRejection(state: GroupState, message: GroupEvent | nu
 export interface RunAttachmentLimits { files: number; fileBytes: number; filesTotalBytes: number; images: number; imageBytes: number; imagesTotalBytes: number }
 export const RUN_ATTACHMENT_LIMITS: RunAttachmentLimits = { files: 8, fileBytes: 512 * 1024, filesTotalBytes: 2 * 1024 * 1024, images: 8, imageBytes: 8 * 1024 * 1024, imagesTotalBytes: 20 * 1024 * 1024 };
 
-export interface WindowAttachment { seq: number; attachment: Attachment; removed: boolean }
+export interface WindowAttachment { seq: number; attachment: Attachment; removed: boolean; /** G5: the Agent owner's `files` control keeps this attachment of another person from the run. */ withheld?: boolean }
 export type AttachmentFate =
   | { how: "image"; reason?: undefined }
   | { how: "file"; reason?: undefined }
-  | { how: "text"; reason: "removed" | "no_vision" | "image_too_large" | "image_limit" | "file_too_large" | "file_limit" | "not_text_readable" };
+  | { how: "text"; reason: "removed" | "withheld" | "no_vision" | "image_too_large" | "image_limit" | "file_too_large" | "file_limit" | "not_text_readable" };
 export interface TurnAttachmentPlan {
   /** Attachments to hand to the run, oldest first within their group. */
   images: WindowAttachment[];
@@ -302,6 +302,7 @@ export function planTurnAttachments(window: readonly WindowAttachment[], options
     const item = window[index]!;
     const { attachment } = item;
     if (item.removed) { fates.set(key(item), { how: "text", reason: "removed" }); continue; }
+    if (item.withheld === true) { fates.set(key(item), { how: "text", reason: "withheld" }); continue; }
     if (attachment.kind === "image") {
       if (!options.vision) { fates.set(key(item), { how: "text", reason: "no_vision" }); continue; }
       if (attachment.size > limits.imageBytes || !(IMAGE_TYPES as readonly string[]).includes(attachment.mediaType)) { fates.set(key(item), { how: "text", reason: "image_too_large" }); continue; }
@@ -322,6 +323,7 @@ export function describeAttachment(item: WindowAttachment, fate: AttachmentFate 
   const size = fmtBytes(a.size);
   const dims = a.width !== undefined && a.height !== undefined ? `${a.width}x${a.height}` : null;
   if (fate?.how === "text" && fate.reason === "removed") return `[attachment removed: ${a.name}]`;
+  if (fate?.how === "text" && fate.reason === "withheld") return `[${a.kind === "image" ? "image" : "file"}: ${a.name}; not given to you: your owner's setting for this group does not pass other people's ${a.kind === "image" ? "images" : "files"} to you]`;
   if (unavailable) return `[${a.kind === "image" ? "image" : "file"}: ${a.name}${dims === null ? "" : `, ${dims}`}, ${a.mediaType}, ${size}; the file is not available to you right now]`;
   if (a.kind === "image") {
     if (fate?.how === "image") return `[image: ${a.name}, ${dims ?? "?"}, ${a.mediaType}, ${size}; attached to this run as an image you can see]`;

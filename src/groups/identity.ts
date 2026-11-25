@@ -92,6 +92,11 @@ export const sha256Hex = (text: string): string => createHash("sha256").update(t
 export const UNSIGNED_BODY_KEYS: Readonly<Record<string, readonly string[]>> = { "turn.ended": ["messageSeq"] };
 
 export function bodyHash(type: string, body: unknown): string {
+  // G5: a message the home sent without its content (history `from_join`) carries the hash its author signed.
+  if (type === "message.posted" && body !== null && typeof body === "object") {
+    const redacted = (body as { redacted?: { bodyHash?: unknown } }).redacted;
+    if (typeof redacted?.bodyHash === "string" && /^[0-9a-f]{64}$/u.test(redacted.bodyHash)) return redacted.bodyHash;
+  }
   const skip = UNSIGNED_BODY_KEYS[type] ?? [];
   const clean = body !== null && typeof body === "object" && !Array.isArray(body) && skip.length > 0
     ? Object.fromEntries(Object.entries(body as Record<string, unknown>).filter(([key]) => !skip.includes(key))) : body;

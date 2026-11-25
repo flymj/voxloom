@@ -75,8 +75,8 @@ served by the engine where the run lives (use that engine's client for `decideAp
 
 `GroupView.presence = { source: "home"|"replica", engines: [{ engineId, state: connected|offline|unknown, since }], owners: [] }`. The home derives
 `connected | offline` per member engine from the link (heartbeat every 20 s, offline after 60 s of silence, at once when the stream closes). A
-replica whose own link is down reports `unknown` for everyone. `owners` is reserved: whether a person's Flybots is online/away is known only to
-the client and is not derived by the engine.
+replica whose own link is down reports `unknown` for everyone. `owners` is filled since SDK 1.4.22 (G5): the owner's client reports its state to its own engine and the engine relays it (see
+`docs/group-people-client-wiring.md`, section 5).
 
 ## 7. Removal
 

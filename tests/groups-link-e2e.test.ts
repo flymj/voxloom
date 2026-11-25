@@ -225,7 +225,7 @@ test("removing an engine's last member revokes its token: its link is refused, i
   await until(async () => (await groupOf(b, groupId))?.headSeq === (await a.client.getGroup!(groupId)).headSeq, "B has a copy");
   await a.client.removeGroupAgent!(groupId, beta);
   await until(async () => (await b.client.getGroup!(groupId)).home!.state === "refused", "B's link is refused", 120_000);
-  expect((await b.client.getGroup!(groupId)).home).toMatchObject({ reachable: false, reason: "token_refused" });
+  expect((await b.client.getGroup!(groupId)).home).toMatchObject({ reachable: false, reason: "removed" });
   const kept = (await b.client.getGroup!(groupId)).headSeq;
   expect((await logOf(b, groupId)).some(event => event.type === "member.removed")).toBe(true);
   await a.client.postGroupMessage!(groupId, { eventId: "evt-after-rm-0001", text: "B is not here any more" });

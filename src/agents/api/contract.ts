@@ -29,6 +29,23 @@ export const AGENT_API_ROUTES = [
   { method: "DELETE", path: "/groups/:id/pins/:pinId", auth: true },
   { method: "POST", path: "/groups/:id/links/:engineId/token", auth: true },
   { method: "DELETE", path: "/groups/:id/pending/:eventId", auth: true },
+  { method: "GET", path: "/groups/:id/invitations", auth: true },
+  { method: "POST", path: "/groups/:id/invitations", auth: true },
+  { method: "DELETE", path: "/groups/:id/invitations/:invitationId", auth: true },
+  { method: "DELETE", path: "/groups/:id/people/:accountId", auth: true },
+  { method: "PUT", path: "/groups/:id/people/:accountId/role", auth: true },
+  { method: "POST", path: "/groups/:id/leave", auth: true },
+  { method: "POST", path: "/groups/:id/my-agents", auth: true },
+  { method: "DELETE", path: "/groups/:id/my-agents/:ownerAccountId/:agentId", auth: true },
+  { method: "POST", path: "/group-invitations/preview", auth: true },
+  { method: "POST", path: "/group-invitations/accept", auth: true },
+  { method: "POST", path: "/group-invitations/decline", auth: true },
+  { method: "GET", path: "/presence", auth: true },
+  { method: "PUT", path: "/presence", auth: true },
+  { method: "GET", path: "/agents/:ownerAccountId/:agentId/groups/:groupId/controls", auth: true },
+  { method: "PUT", path: "/agents/:ownerAccountId/:agentId/groups/:groupId/controls", auth: true },
+  { method: "GET", path: "/agents/:ownerAccountId/:agentId/groups/:groupId/drafts", auth: true },
+  { method: "POST", path: "/agents/:ownerAccountId/:agentId/groups/:groupId/drafts/:grantSeq/decision", auth: true },
   { method: "POST", path: "/groups/:id/home/handoff", auth: true },
   { method: "POST", path: "/groups/:id/home/takeover", auth: true },
   { method: "GET", path: "/person-links", auth: true },
@@ -269,17 +286,17 @@ export const AGENT_API_ACCOUNT_EVENTS = {
  */
 export const AGENT_API_GROUPS = {
   path: "/groups",
-  eventTypes: ["file.removed", "group.created", "group.deleted", "home.moved", "member.joined", "member.left", "member.removed", "message.deleted", "message.edited", "message.posted", "pin.added", "pin.proposed", "pin.rejected", "pin.removed", "settings.changed", "turn.ended", "turn.granted", "turn.waiting"],
+  eventTypes: ["file.removed", "group.created", "group.deleted", "home.moved", "invitation.revoked", "member.declined", "member.invited", "member.joined", "member.left", "member.removed", "message.deleted", "message.edited", "message.posted", "pin.added", "pin.proposed", "pin.rejected", "pin.removed", "role.changed", "settings.changed", "turn.ended", "turn.granted", "turn.waiting"],
   /** Named by the design, not produced by this version. */
-  reservedEventTypes: ["member.declined", "member.invited", "reaction.set", "role.changed"],
-  liveFrameTypes: ["message.delta", "presence.changed", "turn.typing"],
+  reservedEventTypes: ["reaction.set"],
+  liveFrameTypes: ["link.closed", "message.delta", "presence.changed", "turn.typing"],
   controlFrameTypes: ["ready"],
   eventKeys: ["at", "author", "body", "eventId", "groupId", "seq", "type"],
   /** Reserved: the author's engine signature (G5). Absent on every event of this version. */
   eventOptionalKeys: ["sig"],
   routingPolicies: ["facilitator", "mention_only", "single"],
   /** `turn.waiting.body.kind`: what the Agent's owner is asked for. The decision goes through the ordinary run routes (`POST /runs/:id/approvals/:approvalId`, `POST /runs/:id/reply`), with the run id of `GET /groups/:id` `waiting[]`. */
-  waitKinds: ["approval", "input"],
+  waitKinds: ["approval", "draft", "input"],
   turnOutcomes: ["cancelled", "failed", "replied", "silent", "unavailable"],
   grantReasons: ["mention", "relay", "routing.facilitator", "routing.single"],
   roles: ["admin", "member"],
@@ -290,11 +307,13 @@ export const AGENT_API_GROUPS = {
   ownerTimeoutSeconds: { min: 60, max: 86_400, default: 1_800 },
   /** One entry of the view's `waiting`: a turn parked for its owner. Owner-scoped (never in the log): `runId` is the run to decide through the run routes. */
   waitingKeys: ["agent", "grantSeq", "kind", "runId", "sinceSeq"],
+  /** `draft`: on a `kind: "draft"` wait, the held reply the owner decides on (`POST /agents/:o/:a/groups/:g/drafts/:grantSeq/decision`). */
+  waitingOptionalKeys: ["draft"],
   createFields: ["agents", "home", "name", "routing"],
   patchFields: ["name", "routing", "settings"],
   postFields: ["attachments", "eventId", "mentions", "replyTo", "text"],
   summaryKeys: ["agentCount", "createdAt", "groupId", "headSeq", "isHome", "lastActivityAt", "lastMessage", "memberCount", "name", "readSeq", "routing", "unread"],
-  viewKeys: ["activeTurns", "agentCount", "createdAt", "creator", "fileUsage", "files", "groupId", "headSeq", "home", "isHome", "lastActivityAt", "lastMessage", "memberCount", "members", "name", "pending", "pinProposals", "pins", "presence", "readSeq", "routing", "settings", "unread", "waiting"],
+  viewKeys: ["activeTurns", "agentCount", "createdAt", "creator", "fileUsage", "files", "groupId", "headSeq", "home", "invitations", "isHome", "lastActivityAt", "lastMessage", "memberCount", "members", "multiPerson", "myRole", "name", "pending", "pinProposals", "pins", "presence", "readSeq", "routing", "settings", "unread", "waiting"],
   /**
    * Pins (G3, capability `groupMemory`): the room's agreed facts. An Agent proposes one in a group run (`pin.proposed {pinId, text, proposer, sources}`; `pinId` is the proposal's eventId);
    * nothing is pinned until a human member decides through `POST /groups/:id/pins/:pinId/decision {decision: "confirm" | "reject"}`, which logs `pin.added {pinId, text, confirmedBy}` or
@@ -316,9 +335,9 @@ export const AGENT_API_GROUPS = {
   turnEndedOptionalKeys: ["detail", "messageSeq", "reason"],
   turnDetailMaxChars: 300,
   /** The `details.toolCode` values a group route can carry. */
-  reasons: ["agent_disabled","agent_not_found","already_delivered","already_home","already_member","already_removed","attachment_mismatch","attachment_not_found","attestation_expired","bad_attestation","bad_signature","blob_expired","blob_missing","blob_not_found","blob_removed","blob_unavailable","blobs_unavailable","body_too_large","chunk_too_large","cursor_ahead","duplicate_attachment","engine_key_mismatch","engine_mismatch","engine_not_listed","engine_not_member","engine_offline","event_id_reused","facilitator_not_member","facilitator_required","facilitator_unexpected","file_too_large","grant_closed","group_limit","group_not_found","group_quota_exceeded","hash_mismatch","home_is_self","home_moved","home_reachable","home_unreachable","home_unsupported","in_flight","invalid_agents","invalid_attachment_name","invalid_attachments","invalid_attestation","invalid_author","invalid_body","invalid_chain","invalid_cursor","invalid_decision","invalid_event_id","invalid_files","invalid_group_id","invalid_history","invalid_json","invalid_link","invalid_memory","invalid_mentions","invalid_name","invalid_person_link","invalid_pin_id","invalid_proposals","invalid_range","invalid_seq","invalid_sha256","invalid_signatures","invalid_sources","invalid_text","invalid_thumb","invalid_waiting","is_home","key_mismatch","length_required","link_not_found","member_limit","member_not_found","method_not_allowed","no_engine_identity","no_link_listener","not_admin","not_home","not_member","not_own_account","not_owner","not_poster","offset_mismatch","pending_not_found","person_link_bad_signature","person_link_malformed","person_link_unsigned_engine","pin_exists","pin_limit","pin_not_found","pin_proposals_limit","pin_refused","pin_required","pin_text_changed","qca_unsupported","range_overruns_total","replica_behind","reply_missing","same_engine","single_needs_one_agent","text_too_long","thumb_invalid","thumb_too_large","token_refused","too_many_attachments","type_not_proposable","unknown_mention","unknown_reply_target","unsigned"],
+  reasons: ["account_conflict","agent_disabled","agent_not_found","already_delivered","already_home","already_member","already_removed","attachment_mismatch","attachment_not_found","attestation_expired","bad_attestation","bad_home_answer","bad_signature","blob_expired","blob_missing","blob_not_found","blob_quota_exceeded","blob_removed","blob_unavailable","blobs_unavailable","body_too_large","choose_agents","chunk_too_large","consent_mismatch","cursor_ahead","draft_decided","draft_not_found","draft_rejected","duplicate_attachment","engine_key_conflict","engine_key_mismatch","engine_mismatch","engine_not_listed","engine_not_member","engine_offline","event_id_reused","facilitator_not_member","facilitator_required","facilitator_unexpected","file_too_large","grant_closed","group_limit","group_not_found","group_quota_exceeded","handle_taken","hash_mismatch","home_is_self","home_key_mismatch","home_moved","home_reachable","home_unreachable","home_unsupported","in_flight","invalid_agents","invalid_attachment_name","invalid_attachments","invalid_attestation","invalid_author","invalid_body","invalid_chain","invalid_code","invalid_consent","invalid_controls","invalid_cursor","invalid_decision","invalid_event_id","invalid_expiry","invalid_files","invalid_group_id","invalid_handle","invalid_history","invalid_join","invalid_json","invalid_link","invalid_memory","invalid_mentions","invalid_name","invalid_note","invalid_person_link","invalid_pin_id","invalid_presence","invalid_proposals","invalid_range","invalid_role","invalid_seq","invalid_sha256","invalid_signatures","invalid_sources","invalid_target","invalid_text","invalid_thumb","invalid_waiting","invitation_declined","invitation_exists","invitation_expired","invitation_invalid","invitation_limit","invitation_locked","invitation_not_found","invitation_not_open","invitation_revoked","invitation_unknown","invitation_used","is_home","key_mismatch","last_admin","length_required","link_not_found","member_limit","member_not_found","method_not_allowed","no_engine_identity","no_link_listener","no_public_origin","not_admin","not_agent","not_authorized","not_home","not_member","not_own_account","not_owner","not_poster","not_self","not_system","offset_mismatch","pending_not_found","person_link_bad_signature","person_link_malformed","person_link_unsigned_engine","pin_exists","pin_limit","pin_not_found","pin_proposals_limit","pin_refused","pin_required","pin_text_changed","private_address","qca_unsupported","range_overruns_total","rate_limited","replica_behind","reply_missing","same_engine","single_needs_one_agent","target_not_member","text_too_long","thumb_invalid","thumb_too_large","token_refused","too_many_attachments","type_not_proposable","unknown_mention","unknown_reply_target","unsigned","use_invitation","use_leave"],
   /** Reasons a `turn.ended` carries (`unavailable` and `failed` outcomes). `waiting_for_approval` and `waiting_for_input` were given by engines before SDK 1.4.18 (the turn was cancelled); this engine parks the turn instead (`turn.waiting`) and never gives them. */
-  turnReasons: ["account_not_connected", "agent_unavailable", "chain_agent_runs", "chain_runs", "conversation_busy", "engine_offline", "executor_unavailable", "not_member", "owner_timeout", "poll_failed", "qca_egress_denied", "qca_failed", "qca_needs_input", "qca_offline", "qca_start_failed", "qca_timeout", "qca_unknown_outcome", "removed", "replica_behind", "run_failed", "start_failed", "timeout", "waiting_for_approval", "waiting_for_input"],
+  turnReasons: ["account_not_connected", "agent_unavailable", "budget_used_up", "chain_agent_runs", "chain_runs", "conversation_busy", "draft_rejected", "engine_offline", "muted", "owner_offline", "executor_unavailable", "not_member", "owner_timeout", "poll_failed", "qca_egress_denied", "qca_failed", "qca_needs_input", "qca_offline", "qca_start_failed", "qca_timeout", "qca_unknown_outcome", "removed", "replica_behind", "run_failed", "start_failed", "timeout", "waiting_for_approval", "waiting_for_input"],
   limits: { nameMaxChars: 120, messageMaxChars: 16_000, membersMax: 32, agentsPerRequestMax: 16, mentionsMax: 16, groupsPerAccountMax: 200, eventIdPattern: "^[A-Za-z0-9._-]{8,64}$", chainRunsMax: 12, chainRunsPerAgentMax: 3 },
   /** An Agent's turns run in this Agent API conversation (a conversation belongs to one Agent, so the id ends with a digest of it). */
   conversationPattern: "^group\\.[A-Za-z0-9_-]{26}\\.[0-9a-f]{8}$",
@@ -474,6 +493,54 @@ export const AGENT_API_GROUP_LINKS = {
   /** The `details.toolCode` of a management change sent to an engine that is not the home (`placement_elsewhere`). */
   notHomeReason: "not_home",
 } as const;
+/**
+ * Groups with other people (`capabilities.groupInvitations`, G5 of design 2026-11-25-group-chat.md). An admin's client asks the HOME for an invitation and
+ * gets ONE copyable code; the invitee pastes it into THEIR client, which asks THEIR engine to preview it (the home answers over its public A2A listener,
+ * pinned TLS, to whoever holds the one-time secret), then to accept (with the Agents that join, attested) or decline. Roles, leaving, removal, the owner's
+ * controls for their own Agent, and presence ride the same capability. See docs/group-people-client-wiring.md.
+ */
+export const AGENT_API_GROUP_PEOPLE = {
+  capability: "groupInvitations",
+  codePrefix: "vxgi1_",
+  invitationLimits: { defaultDays: 7, maxDays: 30, noteMaxChars: 280, openMax: 20, failuresMax: 10 },
+  createInvitationFields: ["expiresInDays", "note"],
+  createdInvitationKeys: ["code", "expiresAt", "invitationId"],
+  invitationViewKeys: ["createdSeq", "expired", "expiresAt", "invitationId", "invitedBy", "state"],
+  invitationViewOptionalKeys: ["note"],
+  invitationStates: ["declined", "open", "revoked", "used"],
+  previewFields: ["allowPrivate", "code"],
+  declineFields: ["allowPrivate", "code"],
+  acceptFields: ["agents", "allowPrivate", "asHumanOnly", "code"],
+  cardKeys: ["address", "alreadyMember", "group", "home", "invitation", "invitedBy", "people", "standing", "expiresAt", "you"],
+  cardOptionalKeys: ["note"],
+  cardGroupKeys: ["agentCount", "chain", "files", "groupId", "history", "memory", "name", "peopleCount", "routing"],
+  cardPersonKeys: ["agents", "displayName", "engineFingerprint", "handle", "role"],
+  cardAgentKeys: ["handle", "kind", "name"],
+  joinedKeys: ["groupId", "history", "home", "joinSeq"],
+  histories: ["all", "from_join"],
+  /** The distinct reasons a code is refused with (`details.toolCode`). */
+  invitationReasons: ["invalid_code", "invitation_declined", "invitation_expired", "invitation_invalid", "invitation_locked", "invitation_revoked", "invitation_used", "no_public_origin"],
+  linkClosedReasons: ["group_deleted", "left", "removed"],
+  roleFields: ["role"],
+  myAgentsFields: ["agents"],
+  removedKeys: ["accountId", "agents", "displayName", "historyRecalled", "note", "replicatedThrough"],
+  /** Owner controls on the Agent's own engine (never in the log). `dailyRuns`/`dailyRunsFromOthers`: null is no limit. */
+  controlsKeys: ["dailyRuns", "dailyRunsFromOthers", "files", "muted", "reply"],
+  controlsViewKeys: ["controls", "defaults", "usedToday"],
+  replyModes: ["ask_me", "automatic"],
+  fileModes: ["all", "images_only", "none"],
+  controlDefaults: { single: { reply: "automatic", muted: false, dailyRuns: null, dailyRunsFromOthers: null, files: "all" }, multi: { reply: "automatic", muted: false, dailyRuns: 100, dailyRunsFromOthers: 40, files: "images_only" } },
+  draftKeys: ["createdAt", "grantSeq", "text"],
+  draftDecisions: ["approve", "reject"],
+  /** The owner's client reports `online` or `away` with a time to live (default 60 s, 5 to 300): when it lapses the owner is `offline`. `appearOffline` is kept across restarts. */
+  presenceFields: ["appearOffline", "state", "ttlSeconds"],
+  presenceViewKeys: ["appearOffline", "expiresAt", "reported", "state"],
+  presenceStates: ["away", "offline", "online", "unknown"],
+  presenceTtlSeconds: { default: 60, min: 5, max: 300 },
+  ownerPresenceKeys: ["accountId", "since", "state", "unit"],
+  qcaPresenceKeys: ["agent", "ownerReachable", "since", "state", "unit"],
+  limits: { postsPerMinute: 20, blobDailyBytesPerEngine: 268_435_456 },
+} as const;
 export const AGENT_API_SSE = { runEvent: "run", errorEvent: "error", keepaliveMs: 8_000, pollMs: 250, statusMs: 1_000 } as const;
 
 export const AGENT_API_META = {
@@ -481,9 +548,13 @@ export const AGENT_API_META = {
   optionalKeys: ["engine", "hostEnvironment"],
   /** `engine` (capability `groupLinks`): this engine's identity. `link` is where other engines of the same person reach its group-link listener. */
   engineKeys: ["fingerprint", "id", "publicKey"],
-  engineOptionalKeys: ["link"],
+  engineOptionalKeys: ["link", "links"],
   engineLinkKeys: ["origin"],
   engineLinkOptionalKeys: ["certPin"],
+  /** G5: `engine.links[]` lists every address a group link can use: `ssh` (this person's own machines through ssh forwards, loopback) and `public` (the public A2A listener, for other people). `link` stays the ssh one. */
+  engineLinksEntryKeys: ["kind", "origin"],
+  engineLinksEntryOptionalKeys: ["certPin"],
+  engineLinkKinds: ["public", "ssh"],
   hostEnvironmentKeys: ["mode", "detectedTools"],
   hostEnvironmentModes: ["host", "isolated"],
   detectedToolKeys: ["id", "cli", "binary"],

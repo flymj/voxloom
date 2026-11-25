@@ -141,7 +141,7 @@ export function createGroupTurnPort(deps: { service: PersonalToolsService; agent
 export function createGroupDirectory(deps: {
   agents: TaskOpsAgents; accountLabel: (accountId: string) => string | null; accountEnabled: (accountId: string) => boolean;
   /** The Qoder Cloud Agents the account connected (not catalog Agents: they register through the desktop bridge); null when the account has none by this ref. */
-  qca?: (accountId: string, ref: AgentRef) => { name: string } | null;
+  qca?: (accountId: string, ref: AgentRef) => { name: string; online?: boolean } | null;
 }): GroupDirectory {
   return {
     agent: (accountId, ref): GroupAgentInfo | null => {
@@ -152,6 +152,7 @@ export function createGroupDirectory(deps: {
     },
     accountLabel: accountId => deps.accountLabel(accountId) ?? "Me",
     accountEnabled: deps.accountEnabled,
+    qcaState: (accountId, ref) => { const found = deps.qca?.(accountId, ref); return found === null || found === undefined || found.online === undefined ? "unknown" : found.online ? "online" : "offline"; },
   };
 }
 

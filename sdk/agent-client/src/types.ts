@@ -351,6 +351,8 @@ export interface EngineIdentityInfo {
   publicKey: string;
   fingerprint: string;
   link?: { origin: string; certPin?: string };
+  /** SDK 1.4.22: every address a group link can use: `ssh` (this person's own machines, through ssh forwards) and `public` (the public A2A listener: the only one other people can reach, so a group can invite people only from an engine that has it). */
+  links?: Array<{ kind: "ssh" | "public"; origin: string; certPin?: string }>;
 }
 
 /**
@@ -446,12 +448,12 @@ export interface GroupSummary {
   unread: number;
 }
 export interface GroupTurnInfo { agent: AgentRef; grantSeq: number; chainId: string; triggerSeq: number }
-export type GroupWaitKind = "approval" | "input";
+export type GroupWaitKind = "approval" | "input" | "draft";
 /**
  * A turn parked for its Agent's owner (`GroupView.waiting`). Owner-scoped, management scope: `runId` is the Agent API run of the turn; decide it
  * through the ordinary run routes (`decideApproval(runId, ...)`, `reply(runId, ...)`). The run id is never in the group's log.
  */
-export interface GroupWaitingTurn { agent: AgentRef; grantSeq: number; runId: string; kind: GroupWaitKind; /** The `seq` of the logged `turn.waiting`. */ sinceSeq: number }
+export interface GroupWaitingTurn { agent: AgentRef; grantSeq: number; runId: string; kind: GroupWaitKind; /** The `seq` of the logged `turn.waiting`. */ sinceSeq: number; /** SDK 1.4.22, `kind: "draft"`: the reply held for the owner (`decideGroupDraft`). `runId` is `draft:<grantSeq>`. */ draft?: string }
 export interface GroupView extends GroupSummary {
   settings: GroupSettings;
   creator: { kind: "human"; accountId: string };
@@ -474,6 +476,12 @@ export interface GroupView extends GroupSummary {
   files?: GroupFileSettings;
   /** SDK 1.4.21: what this engine holds of the group's files. */
   fileUsage?: { usedBytes: number; blobs: number };
+  /** SDK 1.4.22 (`capabilities.groupInvitations`): more than one person is in the group (presence is strict, other people's text is untrusted to the Agents). */
+  multiPerson?: boolean;
+  /** SDK 1.4.22: this account's role; null when it is not a member now (it left). */
+  myRole?: "admin" | "member" | null;
+  /** SDK 1.4.22: the invitations the log shows (never a code). */
+  invitations?: GroupInvitationView[];
 }
 export interface GroupPin { pinId: string; text: string; addedSeq: number; confirmedBy: GroupMemberRef & { kind: "human" } }
 export interface GroupPinProposal { pinId: string; text: string; proposer: GroupMemberRef & { kind: "agent" }; sources: number[]; proposedSeq: number }
@@ -486,8 +494,13 @@ export type GroupLinkState = "self" | "connecting" | "linked" | "unreachable" | 
 export interface GroupHomeInfo { engineId: string | null; isSelf: boolean; reachable: boolean; state: GroupLinkState; since: number | null; reason?: string; problems?: Array<{ at: number; seq: number | null; reason: string }> }
 export interface GroupPendingPost { eventId: string; text: string; at: number }
 export type GroupPresenceState = "connected" | "offline" | "unknown";
-/** `owners` is reserved: whether a person's Flybots is online or away is known only to that client, not to an engine. */
-export interface GroupPresence { source: "home" | "replica"; engines: Array<{ engineId: string; state: GroupPresenceState; since: number | null }>; owners: unknown[] }
+export type GroupOwnerState = "online" | "away" | "offline" | "unknown";
+/**
+ * SDK 1.4.22. A presence unit: a person (with all their local Agents; their client reports to their own engine, which relays it to every home) or one
+ * Qoder Cloud Agent (its own state, reachable only while its owner's engine is: `ownerReachable`). `unknown`: nothing was reported.
+ */
+export type GroupOwnerPresence = { unit: "owner"; accountId: string; state: GroupOwnerState; since: number | null } | { unit: "qca"; agent: AgentRef; state: "online" | "offline" | "unknown"; ownerReachable: boolean; since: number | null };
+export interface GroupPresence { source: "home" | "replica"; engines: Array<{ engineId: string; state: GroupPresenceState; since: number | null }>; owners: GroupOwnerPresence[] }
 /** A signed statement that accounts of several engines are one person (`personId` is chosen by the client). */
 export interface PersonLinkAccount { engineId: string; accountId: string }
 export interface PersonLink { personId: string; accounts: PersonLinkAccount[] }
@@ -499,6 +512,33 @@ export interface AgentAttestation { body: { engineId: string; ownerAccountId: st
 export interface GroupHomeAddress { engineId: string; publicKey: string; origin: string; certPin?: string }
 export interface GroupLinkGrant { engineId: string; token: string; expiresAt: number; home: GroupHomeAddress }
 export interface GroupLinkInfo { groupId: string; home: GroupHomeInfo; headSeq: number; pending: number }
+export type GroupInvitationState = "open" | "used" | "declined" | "revoked";
+export interface GroupInvitationView { invitationId: string; invitedBy: { kind: "human"; accountId: string; engineId?: string }; expiresAt: number; note?: string; state: GroupInvitationState; createdSeq: number; /** Open and past its time. */ expired: boolean }
+/** `code` is ONE opaque string to copy to the invitee; it holds a one-time secret and is shown once. */
+export interface GroupInvitationCreated { invitationId: string; code: string; expiresAt: number }
+/** The invitation card, read from the home by the invitee's own engine. Nothing is joined by reading it. */
+export interface GroupInvitationCard {
+  group: { groupId: string; name: string; routing: GroupRouting; memory: "may_be_learnt" | "stays_here"; history: "all" | "from_join"; files: GroupFileSettings; chain: GroupChainSettings; peopleCount: number; agentCount: number };
+  invitedBy: { displayName: string; handle: string; engineId: string; engineFingerprint: string };
+  home: { engineId: string; publicKey: string; engineFingerprint: string };
+  people: Array<{ displayName: string; handle: string; role: "admin" | "member"; engineFingerprint: string | null; agents: Array<{ name: string; handle: string; kind: "local" | "qca" }> }>;
+  expiresAt: number;
+  note?: string;
+  invitation: { invitationId: string; groupId: string };
+  address: { origin: string; certPin: string };
+  you: { accountId: string; displayName: string };
+  alreadyMember: boolean;
+  /** The sentence the card always shows (your Agents run on your own model when mentioned, ...). */
+  standing: string;
+}
+export interface GroupJoined { groupId: string; joinSeq: number; history: "all" | "from_join"; home: GroupHomeInfo }
+export type GroupLinkClosedReason = "left" | "removed" | "group_deleted";
+export interface GroupPeopleRemoved { accountId: string; displayName: string; agents: AgentRef[]; historyRecalled: false; replicatedThrough: number; note: string }
+/** The owner's own settings for their Agent in one group; they live on the Agent's engine and are never replicated (the room sees only the reasons `muted`, `budget_used_up`, `owner_offline`). */
+export interface GroupAgentControls { reply: "automatic" | "ask_me"; muted: boolean; /** Runs of the Agent in the group per UTC day; null: no limit. */ dailyRuns: number | null; /** Of those, runs started by someone else's message; null: no limit. */ dailyRunsFromOthers: number | null; /** What of other people's attachments the Agent may be given. */ files: "all" | "images_only" | "none" }
+export interface GroupControlsView { controls: GroupAgentControls; defaults: GroupAgentControls; usedToday: { runs: number; runsFromOthers: number } }
+export interface GroupDraft { grantSeq: number; text: string; createdAt: number }
+export interface OwnPresence { state: GroupOwnerState; reported: "online" | "away" | null; appearOffline: boolean; expiresAt: number | null }
 export interface CreateGroupInput { name: string; agents: AgentRef[]; /** Default: `single` with one Agent, else `mention_only`. */ routing?: GroupRouting; /** Reserved: omit or null in this version. */ home?: string | null }
 export interface UpdateGroupInput { name?: string; routing?: GroupRouting; settings?: { chain?: Partial<GroupChainSettings>; waiting?: Partial<GroupWaitingSettings>; history?: "all" | "from_join"; home?: null; memory?: "may_be_learnt" | "stays_here"; /** SDK 1.4.21: file limits (bounded: see the contract's `groupFiles.settings`). */ files?: Partial<GroupFileSettings> } }
 export interface PostGroupMessageInput { eventId: string; text: string; /** Agents to address besides the `@name`s in the text (they must be members). */ mentions?: AgentRef[]; /** The `eventId` of a message of the group. */ replyTo?: string; /** SDK 1.4.21 (`capabilities.groupFiles`): blobs uploaded to this engine first (`uploadGroupBlob`); the text may then be empty. */ attachments?: GroupAttachmentInput[] }
@@ -523,7 +563,12 @@ export type GroupEvent = GroupEventBase & (
   | { type: "home.moved"; body: { from: string; to: { id: string; publicKey: string }; lastSeq: number; forced?: boolean } }
   | { type: "member.left"; body: { member: GroupMemberRef; reason: "left" | "owner_follows_agent" } }
   | { type: "member.removed"; body: { member: GroupMemberRef; by: GroupMemberRef; cascade: GroupMemberRef[] } }
-  | { type: "message.posted"; body: { text: string; mentions: AgentRef[]; replyTo?: string; /** Reserved (a later phase). */ attachments?: GroupAttachment[] } }
+  /** SDK 1.4.22. The invitation is in the log, its code never is. */
+  | { type: "member.invited"; body: { invitationId: string; invitedBy: GroupMemberRef & { kind: "human" }; expiresAt: number; note?: string } }
+  | { type: "member.declined"; body: { invitationId: string } }
+  | { type: "invitation.revoked"; body: { invitationId: string; by: GroupMemberRef & { kind: "human" } } }
+  | { type: "role.changed"; body: { member: GroupMemberRef & { kind: "human" }; role: "admin" | "member"; by: GroupMemberRef & { kind: "human" } } }
+  | { type: "message.posted"; body: { text: string; mentions: AgentRef[]; replyTo?: string; /** Reserved (a later phase). */ attachments?: GroupAttachment[]; /** SDK 1.4.22: sent without its content to a member who joined later (history `from_join`); `text` is then empty. Show a placeholder. */ redacted?: { bodyHash: string } } }
   /** SDK 1.4.21: an attachment was removed from message `messageSeq`; every replica deletes its blob. The message keeps its place (show a placeholder). */
   | { type: "file.removed"; body: { sha256: string; messageSeq: number } }
   | { type: "message.edited"; body: { target: string; text: string } }
@@ -542,7 +587,9 @@ export type GroupEvent = GroupEventBase & (
 export type GroupLiveFrame =
   | { type: "turn.typing"; groupId: string; agent: AgentRef; chainId: string; grantSeq: number }
   | { type: "message.delta"; groupId: string; agent: AgentRef; chainId: string; grantSeq: number; delta: string }
-  | { type: "presence.changed"; groupId: string; presence: GroupPresence };
+  | { type: "presence.changed"; groupId: string; presence: GroupPresence }
+  /** SDK 1.4.22: the home ended this engine's link for good (you left, you were removed, the group was deleted). Said once; the copy stays as it is. */
+  | { type: "link.closed"; groupId: string; reason: GroupLinkClosedReason };
 export type GroupStreamMessage = GroupEvent | GroupLiveFrame | { type: "ready"; groupId: string; seq: number } | { type: string; groupId?: string; [key: string]: unknown };
 export interface GroupEventsOptions {
   /** Resume after this `seq` (exclusive). Omitted: from the start of the log. */
@@ -761,6 +808,35 @@ export interface AgentBackend {
   handoffGroupHome?(groupId: string, to: string): Promise<GroupView>;
   /** A member engine takes the group over when the home cannot be reached; `force` accepts the loss window (what only the old home had logged). */
   takeoverGroupHome?(groupId: string, input: { force: boolean }): Promise<GroupView>;
+  /**
+   * Groups with other people (`capabilities.groupInvitations`; see supportsGroupInvitations), SDK 1.4.22, docs/group-people-client-wiring.md. An admin asks the HOME for an
+   * invitation (one copyable `code`); the invitee's client asks the invitee's engine to preview it, then accept or decline. `allowPrivate` lets this engine call a home on a
+   * private (LAN) address; loopback is always allowed, other private ranges only with it.
+   */
+  createGroupInvitation?(groupId: string, input?: { note?: string; expiresInDays?: number }): Promise<GroupInvitationCreated>;
+  groupInvitations?(groupId: string): Promise<GroupInvitationView[]>;
+  revokeGroupInvitation?(groupId: string, invitationId: string): Promise<void>;
+  previewGroupInvitation?(code: string, options?: { allowPrivate?: boolean }): Promise<GroupInvitationCard>;
+  acceptGroupInvitation?(input: { code: string; agents: AgentRef[]; asHumanOnly?: boolean; allowPrivate?: boolean }): Promise<GroupJoined>;
+  declineGroupInvitation?(code: string, options?: { allowPrivate?: boolean }): Promise<void>;
+  /** Admin, on the home. The group always keeps at least one admin (`last_admin`). */
+  setGroupRole?(groupId: string, accountId: string, role: "admin" | "member"): Promise<GroupView>;
+  /** Admin, on the home: removes the person and their Agents, revokes their link; what their engine already copied cannot be recalled (`removed.note`). */
+  removeGroupPerson?(groupId: string, accountId: string): Promise<{ group: GroupView; removed: GroupPeopleRemoved }>;
+  /** The caller leaves with their Agents. On a member engine it is `pending` until the home logs it; then `link.closed` ends the link and the copy stays. */
+  leaveGroup?(groupId: string): Promise<{ state: "left" | "pending"; eventId: string }>;
+  /** The caller's own Agents, added or removed from any engine of the group (a member engine proposes to the home, attested by itself). */
+  addMyGroupAgents?(groupId: string, agents: AgentRef[]): Promise<{ state: "added" | "pending"; group: GroupView }>;
+  removeMyGroupAgent?(groupId: string, agent: AgentRef): Promise<{ state: "removed" | "pending"; group: GroupView }>;
+  /** The owner's settings for their Agent in a group, on the Agent's own engine. */
+  groupAgentControls?(agent: AgentRef, groupId: string): Promise<GroupControlsView>;
+  setGroupAgentControls?(agent: AgentRef, groupId: string, controls: GroupAgentControls): Promise<{ controls: GroupAgentControls }>;
+  /** Replies held for the owner (`reply: "ask_me"`): approve posts it as it is; reject ends the turn `cancelled` / `draft_rejected`. */
+  groupAgentDrafts?(agent: AgentRef, groupId: string): Promise<GroupDraft[]>;
+  decideGroupDraft?(agent: AgentRef, groupId: string, grantSeq: number, decision: "approve" | "reject"): Promise<{ grantSeq: number; state: "approved" | "rejected" }>;
+  /** The owner's client reports `online` or `away` about every 20 s (time to live 60 s by default; when it lapses the owner is `offline`); `appearOffline` is kept. */
+  putPresence?(input: { state?: "online" | "away"; ttlSeconds?: number; appearOffline?: boolean }): Promise<OwnPresence>;
+  getPresence?(): Promise<OwnPresence>;
   /** Idempotent on `eventId` (chosen by the client; reuse it to retry): `replayed` is true when the event was already logged. */
   postGroupMessage?(groupId: string, input: PostGroupMessageInput): Promise<PostGroupMessageResult>;
   readGroup?(groupId: string, seq: number): Promise<{ readSeq: number; unread: number }>;

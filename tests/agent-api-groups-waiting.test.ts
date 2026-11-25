@@ -165,7 +165,7 @@ test("settings.waiting is read and patched over the API within its bounds", asyn
   const f = await newSetup();
   const builder = await agentNamed(f, "Builder");
   const id = ((await f.api(f.token, "POST", "/groups", { name: "Crew", agents: [builder] })).body.group as GroupView).groupId;
-  expect((await viewOf(f, id)).settings).toEqual({ chain: { maxRuns: 12, maxRunsPerAgent: 3 }, waiting: { ownerTimeoutSeconds: 1800 }, home: expect.stringMatching(/^eng_/u), history: "all" });
+  expect((await viewOf(f, id)).settings).toEqual({ chain: { maxRuns: 12, maxRunsPerAgent: 3 }, waiting: { ownerTimeoutSeconds: 1800 }, home: expect.stringMatching(/^eng_/u), history: "from_join" });
   expect((await f.api(f.token, "PATCH", `/groups/${id}`, { settings: { waiting: { ownerTimeoutSeconds: 300 } } })).body.group.settings.waiting).toEqual({ ownerTimeoutSeconds: 300 });
   for (const bad of [59, 86_401]) expect((await f.api(f.token, "PATCH", `/groups/${id}`, { settings: { waiting: { ownerTimeoutSeconds: bad } } })).body).toMatchObject({ code: "invalid_request", details: { toolCode: "invalid_waiting" } });
   expect((await f.api(f.token, "PATCH", `/groups/${id}`, { settings: { waiting: { other: 1 } } })).body.code).toBe("invalid_request");

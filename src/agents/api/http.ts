@@ -100,7 +100,7 @@ export interface AgentApiOptions {
   /** Reported on unauthenticated `GET /meta` in personal `voxloom up` mode (`host` vs `isolated` + detected host CLIs). */
   hostEnvironment?: HostEnvironmentInfo | (() => HostEnvironmentInfo);
   /** This engine's identity and, when it has one, the address of its group-link listener (capability `groupLinks`). */
-  engine?: { info: { id: string; publicKey: string; fingerprint: string }; link?: { origin: string; certPin?: string } };
+  engine?: { info: { id: string; publicKey: string; fingerprint: string }; link?: { origin: string; certPin?: string }; /** G5: the PUBLIC A2A listener, where engines of other people reach the group link. */ publicLink?: { origin: string; certPin?: string } };
   /**
    * The account event stream (`GET /events`, `capabilities.accountEvents`). Absent: the route answers
    * `unavailable`. The host calls `hub.nudge()` after any write the Agent list or model list may show; Change events are published to the hub directly.
@@ -262,8 +262,11 @@ export class AgentApiHttp {
           ? this.options.hostEnvironment()
           : this.options.hostEnvironment;
         return json({ product: "voxloom", version: BUILD_INFO.version, api: { agent: AGENT_API_VERSION },
-          capabilities: { ...AGENT_API_CAPABILITIES, ...(this.options.a2aInvite === undefined ? {} : { a2aSharing: true }), ...(this.options.engine === undefined ? {} : { groupLinks: true }) },
-          ...(this.options.engine === undefined ? {} : { engine: { ...this.options.engine.info, ...(this.options.engine.link === undefined ? {} : { link: this.options.engine.link }) } }),
+          capabilities: { ...AGENT_API_CAPABILITIES, ...(this.options.a2aInvite === undefined ? {} : { a2aSharing: true }), ...(this.options.engine === undefined ? {} : { groupLinks: true, groupInvitations: true }) },
+          ...(this.options.engine === undefined ? {} : { engine: { ...this.options.engine.info, ...(this.options.engine.link === undefined ? {} : { link: this.options.engine.link }),
+            ...(this.options.engine.link === undefined && this.options.engine.publicLink === undefined ? {} : { links: [
+              ...(this.options.engine.link === undefined ? [] : [{ kind: "ssh", ...this.options.engine.link }]), ...(this.options.engine.publicLink === undefined ? [] : [{ kind: "public", ...this.options.engine.publicLink }]),
+            ] }) } }),
           ...(hostEnvironment === undefined ? {} : { hostEnvironment }) });
       }
       const principal = this.options.authenticate(request);
@@ -369,7 +372,7 @@ export class AgentApiHttp {
           return json({ run: this.run(view, principal.userId) });
         }
       }
-      if (head === "groups" || head === "person-links" || head === "group-links") {
+      if (head === "groups" || head === "person-links" || head === "group-links" || head === "presence" || head === "group-invitations" || (head === "agents" && rest.length >= 6 && rest[3] === "groups")) {
         if (principal.preset !== "management") throw new AgentApiError("scope_required", "Group chat requires a management-preset credential.");
         if (this.options.groups === undefined) throw new AgentApiError("unavailable", "This VoxLoom does not offer group chat.");
         return await handleGroupsRoute({ request, url, rest, accountId: principal.userId, service: this.options.groups, body: allowed => this.body(request, allowed) });

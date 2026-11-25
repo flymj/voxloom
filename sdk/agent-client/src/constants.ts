@@ -34,9 +34,9 @@ export const BUNDLE_KNOWLEDGE_MODES = ["none", "describe"] as const;
  */
 export const CLIENT_ERROR_CODES = ["unsupported"] as const;
 /** Group chat (`capabilities.groups`): what the server's contract lists. A client ignores a type it does not know. */
-export const GROUP_EVENT_TYPES = ["file.removed", "group.created", "group.deleted", "home.moved", "member.joined", "member.left", "member.removed", "message.deleted", "message.edited", "message.posted", "pin.added", "pin.proposed", "pin.rejected", "pin.removed", "settings.changed", "turn.ended", "turn.granted", "turn.waiting"] as const;
+export const GROUP_EVENT_TYPES = ["file.removed", "group.created", "group.deleted", "home.moved", "invitation.revoked", "member.declined", "member.invited", "member.joined", "member.left", "member.removed", "message.deleted", "message.edited", "message.posted", "pin.added", "pin.proposed", "pin.rejected", "pin.removed", "role.changed", "settings.changed", "turn.ended", "turn.granted", "turn.waiting"] as const;
 /** Named by the design, not produced by this version. */
-export const GROUP_RESERVED_EVENT_TYPES = ["member.declined", "member.invited", "reaction.set", "role.changed"] as const;
+export const GROUP_RESERVED_EVENT_TYPES = ["reaction.set"] as const;
 /** Group files (`capabilities.groupFiles`, SDK 1.4.21): the values the server's contract lists. */
 export const GROUP_FILE_KINDS = ["file", "image"] as const;
 export const GROUP_FILE_RETENTIONS = ["30d", "90d", "forever"] as const;
@@ -47,9 +47,19 @@ export const GROUP_MEMORY_SETTINGS = ["may_be_learnt", "stays_here"] as const;
 export const GROUP_PROMOTE_SETTINGS = ["ask", "auto", "never"] as const;
 export const GROUP_ON_LEAVE_SETTINGS = ["archive_30d", "purge"] as const;
 export const GROUP_CANDIDATE_STATES = ["confirmed", "held", "probation", "proposed", "rejected"] as const;
+/** Groups with other people (`capabilities.groupInvitations`, SDK 1.4.22): the values the server's contract lists. */
+export const GROUP_INVITATION_STATES = ["declined", "open", "revoked", "used"] as const;
+export const GROUP_INVITATION_CODE_PREFIX = "vxgi1_";
+export const GROUP_INVITATION_REASONS = ["invalid_code", "invitation_declined", "invitation_expired", "invitation_invalid", "invitation_locked", "invitation_revoked", "invitation_used", "no_public_origin"] as const;
+export const GROUP_LINK_CLOSED_REASONS = ["group_deleted", "left", "removed"] as const;
+export const GROUP_REPLY_MODES = ["ask_me", "automatic"] as const;
+export const GROUP_FILE_MODES = ["all", "images_only", "none"] as const;
+export const GROUP_OWNER_STATES = ["away", "offline", "online", "unknown"] as const;
+export const GROUP_HISTORIES = ["all", "from_join"] as const;
+export const GROUP_PRESENCE_TTL_SECONDS = { default: 60, min: 5, max: 300 } as const;
 /** Frames that exist only on the wire (no id, never replayed). */
-export const GROUP_LIVE_FRAME_TYPES = ["message.delta", "presence.changed", "turn.typing"] as const;
+export const GROUP_LIVE_FRAME_TYPES = ["link.closed", "message.delta", "presence.changed", "turn.typing"] as const;
 export const GROUP_ROUTING_POLICIES = ["facilitator", "mention_only", "single"] as const;
 /** What a waiting turn waits its Agent's owner for (`turn.waiting.body.kind`, `GroupView.waiting[].kind`). */
-export const GROUP_WAIT_KINDS = ["approval", "input"] as const;
+export const GROUP_WAIT_KINDS = ["approval", "draft", "input"] as const;
 export const GROUP_TURN_OUTCOMES = ["cancelled", "failed", "replied", "silent", "unavailable"] as const;
