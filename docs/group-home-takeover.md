@@ -1,6 +1,6 @@
 # Group home lease and automatic takeover (G6)
 
-Status: implemented in this branch (SDK 1.4.23, capability `groupTakeover`). Design reference: Flybots
+Status: implemented in this branch (SDK 1.4.23, capability `groupTakeover`); message retention (`message.expired`) and member-engine admin proposals shipped with it. Not done: invitations and removing a person from a member engine, an invitation code that follows a moved home, log compaction (VACUUM) of tombstoned ranges, quorum. Design reference: Flybots
 `docs/design/2026-11-25-group-chat.md`, section 2 "When the home is away", section 8 and the phase table (G6).
 
 A group has one **home**: the member engine that assigns `seq`. Until G6 the home changed only by a person's
@@ -196,7 +196,7 @@ to it, which needs it connected and complete).
 
 ## 8. Views and events
 
-`GET /groups/:id` gains `term`, `home.termSince` (unix ms the current home took the term; `home.since` keeps its
+`GET /groups/:id` gains `term`, `home.termSince` (a deviation from the brief, which asked for `home.since`: that field already means the time of the link's state) (unix ms the current home took the term; `home.since` keeps its
 G2 meaning, the time of the link state) and
 `takeover: { mode, leaseSeconds, eligible?, lastChange?: { at, from, to, term, reason: "handoff" | "forced" | "lease_expired", resequenced, dropped } }`.
 The account stream's `group.changed` fires on every term change, step-down and tail resolution. Live frame
@@ -239,3 +239,12 @@ its `home.moved` events; engines of 1.4.22 that receive `home.term`, `engine.adv
 event type they do not know only in clients; **engines are not mixed**: a group with `mode: "automatic"` requires
 every member engine to run G6 (an older engine would refuse the event types and stop its link). The setting is
 refused while a member engine has not advertised G6 (`links` recorded).
+
+## Retention (G6)
+
+`settings.retention` (`forever`, `90d`, `30d`; admin). The home's sweeper (at start and hourly; `sweepMessages`) logs one `message.expired { upToSeq, cutoff, retention }` as soon as a
+`message.posted` is older than the retention. Every engine that folds it rewrites those rows of its own log: `text: ""`, `mentions: []`, no attachments or thumbs, and
+`redacted: { bodyHash }` - the same representation G5 uses for `from_join` history, honoured by the signature check for `message.posted` and `message.edited`. The chain,
+the events' other fields and their signatures are untouched, so a copy verifies. Blobs only the dropped messages named are deleted (`sweepFiles` uses the stricter of the file and
+message retention for the rest). Pins keep their text. A later joiner is only ever sent tombstones. Disk: bodies shrink to about 100 bytes per message; the SQLite file is not vacuumed
+(pages are reused, the file does not shrink). Best effort across owners: an engine that already copied the content keeps it until it folds the checkpoint.

@@ -71,8 +71,10 @@ attempts → `invitation_locked`), `invitation_expired`, `invitation_used`, `inv
 - **Roles**: `admin` (the creator, and anyone promoted) and `member`. `setGroupRole(groupId, accountId, "admin" | "member")` (home, admin) logs
   `role.changed`; the group always keeps one admin (`revision_conflict` / `last_admin`). An admin: add/remove people, invitations, settings, pin removal, file
   removal, home move. A member: post, propose/confirm pins (humans; see section 7), remove own files, add/remove **own** Agents, leave, withdraw own pending posts.
-  In this version admin actions are performed on the home (a promoted admin on another engine gets `placement_elsewhere`), but every replica already
-  honours the promoted admin's events.
+  Since SDK 1.4.23 a promoted admin on a member engine may change settings (`updateGroup`) and roles (`setGroupRole`) from their own engine: signed proposals
+  the home sequences by the same rule (what is refused is dropped and reported in `home.problems`). Still done on the home only (`placement_elsewhere`): adding
+  people to the group, invitations (they carry the HOME's public address and its one-time secret) and removing a person. Pin and file removal already worked from
+  any engine.
 - **More Agents of one's own**: `addMyGroupAgents(groupId, agents)` (`POST /groups/:id/my-agents`) on the person's own engine: attested by that engine and
   proposed to the home (`state: "pending"` until the home logs it, `202`). `removeMyGroupAgent(groupId, agent)`. Someone else's Agent: `not_owner`.
 - **Leave**: `leaveGroup(groupId)` (`POST /groups/:id/leave`). On a member engine it is `{ state: "pending" }`, then the home logs `member.left` (the person's
@@ -164,3 +166,11 @@ with `home.problems: [{ reason: "not_permitted:<reason>" }]`.
   confirm-tier; an Agent's `group_share` and approvals go only to its owner.
 - The code is a bearer secret until used: treat it like the A2A share string, never log it, show it once.
 - Never put a token, a code or an origin in a page that other people's text reaches.
+
+
+## After a move of the home (G6, SDK 1.4.23)
+
+Links are authenticated by the member engine's identity, so **nothing about invitations or tokens changes when the home moves**: an invitation code still names the
+home's address as of its creation, a newcomer who accepts through an old address is told `home_moved` and finds the new home by itself (`GET /groups/:id/term`
+of any member engine it can reach); an admin should issue invitations on the current home. A person removed by one home is refused by every later home. The client
+stops delivering link tokens, and shows `term` / `takeover.lastChange` (see `group-links-client-wiring.md` and `group-home-takeover.md`).

@@ -46,7 +46,10 @@ reach (its `meta.engine.link`) and that is running when the others are. `GroupVi
    group and its account stream said `group.changed`.
 
 Adding more Agents of an engine that is already linked needs only steps 1 and 2 (no new token). `mintGroupLinkToken(groupId, engineId)` (home,
-admin) rotates a token (the old one stops working): use it for rotation and after a move.
+admin) rotates a token (the old one stops working). **Since SDK 1.4.23 the link is authenticated by the member engine's identity, not by a token**: you may stop
+delivering tokens (`putGroupLink(groupId, { home })` needs none), and a move needs no re-minting: an engine that is a member is accepted by whichever home
+holds the group, and a removed or departed engine is refused by every home (`refused`, `reason: removed | left`, kept across restarts). A bearer token is still accepted
+(older engines).
 
 ## 4. Reading and posting
 
@@ -95,9 +98,24 @@ replica whose own link is down reports `unknown` for everyone. `owners` is fille
   logged and B never received is gone from the log. When A returns and is re-pointed it drops its tail and **sends again the posts its own people wrote
   there** (their signatures are still valid); other engines' events in that tail are lost. If B is reachable from A `takeover` answers
   `home_reachable`: use the graceful path.
-* Automatic takeover is G6; nothing here moves a home by itself.
+* **Automatic takeover (G6, SDK 1.4.23, capability `groupTakeover`)**: see `docs/group-home-takeover.md`. A group whose `GroupView.takeover.mode` is
+  `automatic` moves by itself when the home has been silent for `takeover.leaseSeconds`; the client does nothing. It shows `term`, `home.termSince`
+  and `takeover.lastChange { reason: handoff | forced | lease_expired, resequenced, dropped }`, re-reads on `group.changed` and on the `term.changed` frame,
+  and says "this group moved to <machine>" when `term` grew. The default is `manual`, and stays so for a group of one person on one machine; an admin
+  turns it on with `updateGroup(groupId, { settings: { takeover: { mode: "automatic", leaseSeconds, eligible? } } })` (refused with `takeover_needs_two_engines`,
+  `takeover_unadvertised` or `takeover_no_candidate` while it could not work; say which). There is **no automatic return home**: when the old home comes back it is a member,
+  and only an explicit `handoffGroupHome` makes it the home again.
 
 ## 9. Security notes for the client
 
 The token is a bearer secret: store it nowhere but the member engine (`putGroupLink`); never log it. `certPin` is mandatory; the home's origin
 passes the same network policy as an A2A peer (loopback allowed). Group links never carry files; nothing here puts a credential in a page.
+
+
+## Retention and tombstones (G6, SDK 1.4.23)
+
+`settings.retention` (`forever` default, `90d`, `30d`; admin only, `updateGroup`). The home issues one signed `message.expired { upToSeq, cutoff, retention }` when
+messages fall out of the window; on every replica those `message.posted` bodies lose their text, mentions, attachments and inline thumbs and keep the hash their author
+signed (`body.redacted.bodyHash`, `text: ""`), so the log still verifies. A client shows a tombstone ("expired") for a message with `body.redacted` and an empty `text`, never
+asks for its attachments, and removes its own cached copies and thumbnails when it sees `message.expired`. A member who joins later receives tombstones only; the Agent's turn window skips them;
+pins keep their own text; a file lives no longer than the stricter of `files.retention` and `retention`. Cross-owner removal remains best effort.
