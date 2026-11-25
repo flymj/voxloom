@@ -140,7 +140,9 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
         return { ok: true, payload: { status: "awaiting_user_approval", effective: "after_user_approval", message: AWAITING_APPROVAL_MESSAGE, needsApproval: ["delete"] } };
       }
       if (typeof args.name !== "string" || args.name.trim() === "") return fail("invalid_arguments", "create_agent needs a name.");
-      const change: FrozenSelfChange = { kind: "agent_create", expectedRevision: 0,
+      const placement = args.placement === undefined ? undefined : typeof args.placement === "string" ? args.placement.trim() : null;
+      if (placement === null || (placement !== undefined && (placement === "" || placement.length > 80 || /[\u0000-\u001f\u007f-\u009f]/u.test(placement)))) return fail("invalid_arguments", "placement must be 1-80 characters without control characters.");
+      const change: FrozenSelfChange = { kind: "agent_create", expectedRevision: 0, ...(placement === undefined ? {} : { placement }),
         patch: { name: args.name, ...(typeof args.model === "string" ? { model: args.model } : {}), ...(typeof args.instructions === "string" ? { instructions: args.instructions } : {}), ...(isRecord(args.configuration) ? { configuration: args.configuration } : {}) },
         items: [{ key: "displayName", field: "displayName", tier: "confirm", before: null, after: args.name }] };
       deps.confirm("", change);

@@ -4,7 +4,7 @@
  */
 export const AGENT_API_PATH = "/api/agent/v1";
 export const AGENT_API_VERSION = { major: 1, revision: 4 } as const;
-export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, changeFields: true, activity: true, models: true, providers: true, schedules: true, chatTimeline: true, steer: true, deliverySteer: true, a2aImport: true, a2aInvites: true, mcpOAuth: true, accountEvents: true, managedCloudParents: true, qcaOutbound: true } as const;
+export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, changeFields: true, activity: true, models: true, providers: true, schedules: true, chatTimeline: true, steer: true, deliverySteer: true, a2aImport: true, a2aInvites: true, mcpOAuth: true, accountEvents: true, agentPlacement: true, managedCloudParents: true, qcaOutbound: true } as const;
 
 export const AGENT_API_ROUTES = [
   { method: "GET", path: "/meta", auth: false },
@@ -68,6 +68,7 @@ export const AGENT_API_ERRORS = [
   { code: "revision_conflict", status: 409 },
   { code: "confirmation_required", status: 409 },
   { code: "confirmation_mismatch", status: 409 },
+  { code: "placement_elsewhere", status: 409 },
   { code: "scope_required", status: 403 },
   { code: "conversation_busy", status: 409 },
   { code: "events_expired", status: 410 },
@@ -114,13 +115,15 @@ export const AGENT_API_CHANGES = {
   tiers: ["direct", "confirm"],
   itemActions: ["set", "add", "change", "remove"],
   keys: ["changeId", "createdAt", "digest", "expiresAt", "fields", "items", "origin", "outcome", "state", "summary", "tier", "tool", "undoable", "undoneAt"],
-  optionalKeys: ["failure", "runId"],
+  optionalKeys: ["failure", "placement", "runId"],
   itemKeys: ["action", "after", "before", "field", "key", "label"],
   /** A change names the Agent it targets here when it has one (absent for platform tools). */
   optionalAgentKey: "agent",
   itemOptionalKeys: ["text"],
   createFields: ["args", "tool"],
-  decideFields: ["decision", "digest", "fields"],
+  decideFields: ["decision", "digest", "fields", "placement"],
+  /** A decision may carry `placement: "here"` to create a placed Agent on this engine anyway. */
+  placementOverrides: ["here"],
   fieldKeys: ["label", "name", "secret"],
   /** A field may carry `kind: "file"`: its value is the content of a credential file (multi-line text the host stores itself). */
   fieldOptionalKeys: ["kind"],

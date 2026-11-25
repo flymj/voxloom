@@ -66,6 +66,11 @@ export function supportsChangeFields(meta: Meta): boolean {
   return meta?.capabilities?.changeFields === true;
 }
 
+/** True when a new-Agent proposal can carry a `placement` and a decision can override it with `placement: "here"` (the `agentPlacement` capability). */
+export function supportsPlacement(meta: Meta): boolean {
+  return meta?.capabilities?.agentPlacement === true;
+}
+
 /** True when the server answers what a run did: thinking, tool calls and calls to other Agents (the `activity` capability). */
 export function supportsActivity(meta: Meta): boolean {
   return meta?.capabilities?.activity === true;

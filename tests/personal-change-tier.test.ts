@@ -466,3 +466,84 @@ describe("agent_self lifecycle proposals (2026-11-22 permission model)", () => {
     await expect(run.self.invoke("propose_delete_agent", { ref: `${A}/${f.agent.agentId}`, reason: "self" }, ctx())).rejects.toMatchObject({ code: "self_invalid_input" });
   });
 });
+
+describe("placement of a new Agent: an opaque machine name the engine never interprets", () => {
+  const propose = async (f: ReturnType<typeof fixture>, args: Record<string, unknown>) => {
+    const run = await f.start();
+    await run.self.invoke("propose_create_agent", { name: "Remote", ...args }, ctx());
+    return { run, change: f.service.changesOfRun(A, run.id).at(-1)! };
+  };
+  const created = (f: ReturnType<typeof fixture>) => f.tenantLog.filter(call => call.name === "create_agent");
+
+  test("the proposal carries placement to the Change, its item and the approval view", async () => {
+    const f = fixture();
+    const { run, change } = await propose(f, { placement: "  lab-server  " });
+    expect(change).toMatchObject({ state: "pending", placement: "lab-server" });
+    expect(change.items.find(item => item.key === "placement")).toMatchObject({ field: "placement", after: "lab-server", label: "放置位置" });
+    const approval = (await f.service.task(A, run.id)).selfApprovals!.at(-1)!;
+    expect(approval).toMatchObject({ placement: "lab-server" });
+    expect(approval.items.find(item => item.field === "placement")).toMatchObject({ key: "placement", after: "lab-server" });
+    expect(created(f)).toEqual([]);
+  });
+
+  test("approving without the override is refused with placement_elsewhere and creates nothing; the Change stays pending", async () => {
+    const f = fixture();
+    const { run, change } = await propose(f, { placement: "lab-server" });
+    await expect(f.service.decideChange(A, change.changeId, "approve")).rejects.toMatchObject({ code: "placement_elsewhere" });
+    await expect(f.service.decideChange(A, change.changeId, "approve", undefined, undefined)).rejects.toMatchObject({ code: "placement_elsewhere" });
+    const approval = (await f.service.task(A, run.id)).selfApprovals!.at(-1)!;
+    await expect(f.service.decideApproval(A, run.id, approval.approvalId, approval.revision, "approve")).rejects.toMatchObject({ code: "placement_elsewhere" });
+    expect(f.service.change(A, change.changeId)).toMatchObject({ state: "pending" });
+    expect(created(f)).toEqual([]);
+    // A channel reply code cannot decide it either.
+    const outcome = await f.service.channelTaskOutcome(A, run.id);
+    expect(outcome.selfConfirmation).toMatchObject({ needsFields: true });
+  });
+
+  test("the client that owns the other machine rejects it here; rejecting needs no override and creates nothing", async () => {
+    const f = fixture();
+    const { change } = await propose(f, { placement: "lab-server" });
+    expect(await f.service.decideChange(A, change.changeId, "reject")).toMatchObject({ state: "rejected", placement: "lab-server" });
+    expect(created(f)).toEqual([]);
+  });
+
+  test('with placement "here" the Agent is created locally, and the placement is not passed to create_agent', async () => {
+    const f = fixture();
+    const { change } = await propose(f, { placement: "lab-server" });
+    expect(await f.service.decideChange(A, change.changeId, "approve", undefined, "here")).toMatchObject({ state: "applied", placement: "lab-server" });
+    expect(created(f)).toHaveLength(1);
+    expect(JSON.stringify(created(f)[0]!.args)).not.toContain("lab-server");
+  });
+
+  test("no placement behaves exactly as before: no field, no item, plain approval creates; a harmless override is ignored", async () => {
+    const f = fixture();
+    const { change } = await propose(f, {});
+    expect(change).not.toHaveProperty("placement");
+    expect(change.items.some(item => item.field === "placement")).toBe(false);
+    expect(await f.service.decideChange(A, change.changeId, "approve")).toMatchObject({ state: "applied" });
+    expect(created(f)).toHaveLength(1);
+    const second = await propose(f, { name: "Again" });
+    expect(await f.service.decideChange(A, second.change.changeId, "approve", undefined, "here")).toMatchObject({ state: "applied" });
+    expect(created(f)).toHaveLength(2);
+  });
+
+  test("placement is trimmed, at most 80 characters, no control characters; the digest covers it", async () => {
+    const f = fixture();
+    const run = await f.start();
+    await expect(run.self.invoke("propose_create_agent", { name: "X", placement: "x".repeat(81) }, ctx("c1"))).rejects.toMatchObject({ code: "self_invalid_input" });
+    await expect(run.self.invoke("propose_create_agent", { name: "X", placement: "a\nb" }, ctx("c2"))).rejects.toMatchObject({ code: "self_invalid_input" });
+    await expect(run.self.invoke("propose_create_agent", { name: "X", placement: "   " }, ctx("c3"))).rejects.toMatchObject({ code: "self_invalid_input" });
+    expect(f.service.changesOfRun(A, run.id)).toEqual([]);
+    await run.self.invoke("propose_create_agent", { name: "X", placement: "a" }, ctx("c4"));
+    await run.self.invoke("propose_create_agent", { name: "X", placement: "b" }, ctx("c5"));
+    const [one, two] = f.service.changesOfRun(A, run.id);
+    expect(one!.digest).not.toBe(two!.digest);
+  });
+
+  test("the Agent API answers placement_elsewhere (409) from the closed code set", async () => {
+    const { toAgentApiError } = await import("../src/agents/api/http.ts");
+    const { PersonalControlError } = await import("../src/accounts/personal-tools/control-validation.ts");
+    const error = toAgentApiError(new PersonalControlError("placement_elsewhere"));
+    expect([error.code, error.status]).toEqual(["placement_elsewhere", 409]);
+  });
+});

@@ -138,6 +138,7 @@ export function toAgentApiError(error: unknown): AgentApiError {
       case "conversation_busy": return new AgentApiError("conversation_busy", "A run of this conversation is still in progress; wait for it to finish or cancel it.");
       case "conversation_agent_mismatch": return new AgentApiError("invalid_request", "This conversation belongs to a different Agent; use a new conversation id for another Agent.");
       case "CONFLICT": return new AgentApiError("revision_conflict", "The object changed since the expected revision.");
+      case "placement_elsewhere": return new AgentApiError("placement_elsewhere", "This Agent was proposed for another machine; it was not created on this engine. Create it there, or decide again with placement \"here\".");
       case "fields_required": return new AgentApiError("confirmation_required", "This change needs values only you can supply (an API key); finish it in the app's change dialog, not here.");
       case "INVALID_INPUT": return new AgentApiError("invalid_request", "The request was refused as invalid.");
       case "UNAVAILABLE": return new AgentApiError("unavailable", "The service is unavailable right now.");
@@ -722,7 +723,9 @@ export class AgentApiHttp {
       } else if (body.decision !== "reject" && current.fields.length > 0) {
         throw new AgentApiError("invalid_request", `Approving this change needs fields: ${current.fields.map(field => field.name).join(", ")}.`);
       }
-      return json({ change: await service.decideChange(principal.userId, id, body.decision, fields) });
+      if (body.placement !== undefined && body.placement !== "here") throw new AgentApiError("invalid_request", 'placement must be "here" when present.');
+      if (body.placement !== undefined && body.decision === "reject") throw new AgentApiError("invalid_request", "A rejection must not carry placement.");
+      return json({ change: await service.decideChange(principal.userId, id, body.decision, fields, body.placement === "here" ? "here" : undefined) });
     }
     if (rest.length === 3 && action === "undo") {
       only("POST");

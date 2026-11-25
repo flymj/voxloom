@@ -226,8 +226,9 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
         },
       },
       propose_create_agent: {
-        description: "提案创建一个新 Agent（所有者批准后才创建）。默认包：limits 2/2/1800/600/200，工作目录为它自己的 per-Agent home；modelId 省略时沿用提案者当前模型。可选 workspaceRoot 必须位于账号 projects/ 或 agent-homes/ 子树。返回 approvalId/code/state/expiresAt，原样转述给用户并说明等待批准；不要声称已创建。",
+        description: "提案创建一个新 Agent（所有者批准后才创建）。默认包：limits 2/2/1800/600/200，工作目录为它自己的 per-Agent home；modelId 省略时沿用提案者当前模型。可选 workspaceRoot 必须位于账号 projects/ 或 agent-homes/ 子树。返回 approvalId/code/state/expiresAt，原样转述给用户并说明等待批准；不要声称已创建。placement：只能填应用在说明里列出的机器名；省略则在本引擎上创建。",
         parameters: { type: "object", additionalProperties: false, required: ["name"], properties: {
+          placement: { type: "string", minLength: 1, maxLength: 80, description: "placement: only a machine name the application listed for you; omit to create on this engine" },
           name: { type: "string", minLength: 1, maxLength: 80 }, instructions: { type: "string", maxLength: 64000 },
           serviceProfile: { type: "object" }, modelId: { type: "string", minLength: 1, maxLength: 200 },
           limits: { type: "object", additionalProperties: false, properties: {
