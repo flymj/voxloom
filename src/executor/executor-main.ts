@@ -320,6 +320,8 @@ interface RunRecord extends MachineCapabilityRun, Omit<AgentLoopCapabilityRun, "
   final: boolean;
   /** Dispatch failed before the parent obtained the handle; cleanup needs the original execution's terminal result. */
   dispatchFailed?: boolean;
+  /** `run.await` has already told the parent that this record's execution was rejected (threw); a repeat await is the owner's closure check. */
+  rejectionReported?: boolean;
   /** Step trace pushed to the parent for the owner's debugging view; observation only. */
   tracer: RunTracer;
 }
@@ -327,7 +329,7 @@ interface RunRecord extends MachineCapabilityRun, Omit<AgentLoopCapabilityRun, "
 /** Existing run.await cleanup seam: settled original execution plus terminal Runtime status.
  * A cancellation response or a status observed across a resume is never sufficient. */
 export async function awaitExecutorExecution(
-  record:Pick<RunRecord,"current"|"executionVersion"|"currentVersion"|"cancelled"|"runtimeRunId"|"final">,
+  record:Pick<RunRecord,"current"|"executionVersion"|"currentVersion"|"cancelled"|"runtimeRunId"|"final">&{rejectionReported?:boolean},
   runStatus:(runtimeRunId:string)=>Promise<string>,
   options:{requireTerminalExecution?:boolean}={},
 ):Promise<Extract<Settled,{ok:true}>&{closureStatus?:string}> {
@@ -335,7 +337,18 @@ export async function awaitExecutorExecution(
   const sameExecution=()=>record.current===current && record.executionVersion===version && record.currentVersion===version && record.runtimeRunId===runId;
   if(current===null || !sameExecution())throw new Error("run_unknown");
   const settled=await current;
-  if(!sameExecution() || !settled.ok)throw new Error("run_failed");
+  if(!sameExecution())throw new Error("run_failed");
+  if(!settled.ok){
+    // The rejected execution has settled and released its resources before its promise resolved: it is closed, whatever the Runtime did.
+    // The first await of a rejected run still fails with `run_failed` (that is how the parent learns the run failed); a failed dispatch
+    // (nobody holds the run) and every later await are the owner's closure check and get the terminal status, so the parent can release it.
+    if(options.requireTerminalExecution || record.rejectionReported===true){
+      record.final=true;
+      return {ok:true,result:{status:"failed",resultText:"",errorText:"rejected"} as unknown as Extract<Settled,{ok:true}>["result"],legacyParent:false,closureStatus:"failed"};
+    }
+    record.rejectionReported=true;
+    throw new Error("run_failed");
+  }
   const result=settled.result;
   if(!options.requireTerminalExecution && record.cancelled && runId!==null && (result.waitingForInput===true || result.waitingStatus || result.status.startsWith("waiting_"))){
     let status:string|undefined;

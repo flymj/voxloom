@@ -3,7 +3,7 @@ import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { createAgentClient, supportsModels, type Meta, type ModelChoice } from "../sdk/agent-client/src/index.ts";
+import { createAgentClient, supportsModelExecutorState, supportsModels, type Meta, type ModelChoice } from "../sdk/agent-client/src/index.ts";
 import { AGENT_API_MODELS } from "../src/agents/api/contract.ts";
 import { writeProvisionsRoot } from "../src/config/provisions.ts";
 import { runFixtureCleanups, setup } from "./agent-api-fixture.ts";
@@ -201,4 +201,35 @@ test("saving an effort on a budget model accepts table levels and none, and refu
   expect(none.payload).toMatchObject({ code: "invalid_arguments" });
   expect(String(none.payload.message)).toContain(TABLE.join(", "));
   expect((await qwq.call(qwq.token, "create_agent", { idempotencyKey: randomUUID(), name: "High", thinkingEffort: "high" })).isError).toBe(false);
+});
+
+test("GET /models: executorCurrent only where the executor is supervised, and models.changed says when it flips", async () => {
+  const { ExecutorModelSync } = await import("../src/executor/model-sync.ts");
+  const modelSync = new ExecutorModelSync();
+  let served: { digest: string; modelIds: ReadonlySet<string> } | null = { digest: "d0", modelIds: new Set(["shared:gpt-x"]) };
+  let digest = "d0";
+  modelSync.readServed(() => served);
+  modelSync.supervise({ digest: () => digest, busy: () => true, check: () => {} });
+  const f = await setup({ executor: { modelSync } });
+  expect(supportsModelExecutorState((await f.api(null, "GET", "/meta")).body as Meta)).toBe(true);
+  expect(supportsModelExecutorState({ capabilities: {} } as unknown as Meta)).toBe(false);
+  expect(contract.models.optionalResponseKeys).toEqual([...AGENT_API_MODELS.optionalResponseKeys]);
+  const read = async () => (await f.api(f.token, "GET", "/models")).body as { models: ModelChoice[]; executorCurrent?: boolean };
+  expect((await read()).executorCurrent).toBe(true);
+  const client = createAgentClient({ origin: f.parent.origin, token: f.token });
+  expect((await client.modelsState!()).executorCurrent).toBe(true);
+
+  const frames: Array<{ type: string }> = [];
+  const controller = new AbortController();
+  const reading = (async () => { try { for await (const frame of client.accountEvents!({ signal: controller.signal })) frames.push(frame); } catch { /* aborted */ } })();
+  const until = async (predicate: () => boolean) => { const end = Date.now() + 15_000; while (!predicate() && Date.now() < end) await Bun.sleep(25); expect(predicate()).toBe(true); };
+  await until(() => frames.some(frame => frame.type === "ready"));
+  digest = "d1"; // a model was added: listed at once, the executor has not read it
+  expect((await read()).executorCurrent).toBe(false);
+  await until(() => frames.filter(frame => frame.type === "models.changed").length === 1);
+  served = { digest: "d1", modelIds: new Set(["shared:gpt-x", "shared:new"]) }; // the executor was replaced and read it
+  modelSync.served();
+  await until(() => frames.filter(frame => frame.type === "models.changed").length === 2);
+  expect((await client.modelsState!()).executorCurrent).toBe(true);
+  controller.abort(); await reading;
 });

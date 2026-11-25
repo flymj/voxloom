@@ -77,6 +77,12 @@ export interface AgentApiOptions {
   deliveryAdapters?: () => readonly DeliveryAdapter[];
   /** The caller's model catalog with the default marked (`GET /models`), optionally each model's reasoning profile. Absent: that route answers `unavailable`. */
   models?(principal: McpPrincipal): Array<{ modelId: string; label: string; default: boolean; reasoning?: ModelReasoningInfo }> | Promise<Array<{ modelId: string; label: string; default: boolean; reasoning?: ModelReasoningInfo }>>;
+  /**
+   * Whether the executor that runs Agents has read the model configuration that is current now (`GET /models` `executorCurrent`): a model
+   * that was just added is listed at once but a run can use it only once this is true. null: the host does not supervise the executor
+   * (an external or isolated one), so the field is left out.
+   */
+  executorCurrent?(): boolean | null;
   /** Operator-only model provider list (`GET /providers`) and server-side discovery (`POST /providers/:providerId/discover`). Never exposes API keys. */
   providers?: {
     list(): { revision: number; defaultModel: { providerId: string; model: string } | null; providers: AgentApiProviderSummary[] };
@@ -364,7 +370,8 @@ export class AgentApiHttp {
         // What an Agent can be given as `model`: ids, labels and the default only. Management preset, like the other owner-door reads.
         if (principal.preset !== "management") throw new AgentApiError("scope_required", "This operation requires a management-preset credential.");
         if (this.options.models === undefined) throw new AgentApiError("unavailable", "The model catalog is unavailable.");
-        return json({ models: (await this.options.models(principal)).slice(0, AGENT_API_MODELS.max) });
+        const executorCurrent = this.options.executorCurrent?.() ?? null;
+        return json({ models: (await this.options.models(principal)).slice(0, AGENT_API_MODELS.max), ...(executorCurrent === null ? {} : { executorCurrent }) });
       }
       if (head === "providers") {
         if (principal.preset !== "management") throw new AgentApiError("scope_required", "This operation requires a management-preset credential.");
@@ -889,7 +896,8 @@ export class AgentApiHttp {
     await this.#watcher.watch(principal.userId, {
       agents: () => new Map(listAgentPayloads(options.context(principal), principal).flatMap(row =>
         typeof row.ownerAccountId === "string" && typeof row.agentId === "string" && typeof row.revision === "number" ? [[`${row.ownerAccountId}/${row.agentId}`, row.revision] as const] : [])),
-      models: async () => options.models === undefined ? null : JSON.stringify(await options.models(modelPrincipal)),
+      // What `GET /models` answers, `executorCurrent` included: `models.changed` also tells that the executor has just picked up the models.
+      models: async () => options.models === undefined ? null : JSON.stringify([await options.models(modelPrincipal), options.executorCurrent?.() ?? null]),
     });
     const management = principal.preset === "management";
     const body = openAccountEventStream({ hub, accountId: principal.userId, after, accept: type => management || !isManagementOnly(type), signal: request.signal });

@@ -1,6 +1,5 @@
 // `voxloom up`: personal mode (design 2026-11-14 section 5). One foreground process tree on one data directory: the
 // console server on loopback, the owner's account and local key, a supervised same-user executor, a default Agent.
-import { createHash } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { VoxLoomPaths } from "../config/paths.ts";
@@ -12,6 +11,7 @@ import { computeRequireDedicated } from "../accounts/personal-tools/channel-admi
 import { resolveDispatchModel } from "../accounts/personal-tools/agent-run.ts";
 import { readExecutorPool } from "../executor/executor-pool.ts";
 import { buildExecutorModelConfig } from "../executor/link-server.ts";
+import { ExecutorModelSync, executorModelConfigDigest } from "../executor/model-sync.ts";
 import { Registry } from "../storage/registry.ts";
 import { acquireInstanceLock, InstanceLockHeld, type InstanceLock } from "./instance-lock.ts";
 import { resolveHostEnv } from "./host-env.ts";
@@ -56,6 +56,9 @@ export interface UpOptions {
   err?: (text: string) => void;
   /** Receives the ready report as soon as it is known (tests). */
   onReady?: (ready: UpReady) => void;
+  /** Test seams of the model watcher: its period (default {@link MODEL_WATCH_MS}) and a step awaited just before the idle executor is replaced. */
+  modelWatchMs?: number;
+  beforeModelRestart?: () => Promise<void> | void;
 }
 export interface UpResult { code: number }
 
@@ -71,7 +74,7 @@ const MODEL_WATCH_MS = 2_000;
 export function modelConfigDigest(root: string): string | null {
   try {
     const config = buildExecutorModelConfig(root);
-    return createHash("sha256").update(JSON.stringify({ models: config.runtimeModels, provisions: config.provisions })).digest("hex");
+    return executorModelConfigDigest(config);
   } catch { return null; }
 }
 
@@ -193,6 +196,8 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
     const hostEnvironment = inspectHostEnvironment({ hostEnv, env: resolvedEnv });
     const a2aIngress = personalA2aIngress(env);
     const sshA2aIngress = personalSshA2aIngress(env);
+    // What the supervised executor has read of the model configuration; the host feeds it, gates run admission on it and reports it.
+    const modelSync = new ExecutorModelSync();
     // 2. Console on loopback only, registration closed while we run.
     host = await startAdminConsole({
       paths, hostname: "127.0.0.1", port: options.port ?? DEFAULT_CONSOLE_PORT, registration: "closed", hostEnvironment, serveWebUi,
@@ -200,7 +205,7 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
       memoryUpkeep: true,
       ...(a2aIngress === undefined ? {} : { a2aIngress: { ...a2aIngress, ownerId: owner.accountId } }),
       ...(sshA2aIngress === undefined ? {} : { sshA2aIngress: { ...sshA2aIngress, ownerId: owner.accountId } }),
-      ...(layout === null ? {} : { executor: { mode: "local" as const, linkDir: layout.linkDir, linkGroupGid: layout.linkGroupGid, secretFile: layout.secretFile } }),
+      ...(layout === null ? {} : { executor: { mode: "local" as const, linkDir: layout.linkDir, linkGroupGid: layout.linkGroupGid, secretFile: layout.secretFile, modelSync } }),
     });
     const origin = host.origin;
     if (layout !== null) {
@@ -210,12 +215,17 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
       // only when it is idle. Replacing it ends its runs (`executor_disconnected`) and makes every parked task non-continuable.
       const refresh = createModelRefresh({
         digest: () => modelConfigDigest(paths.root), initial: modelConfigDigest(paths.root), work: () => host!.executorWork(),
-        restart: () => supervisor?.restart(),
+        restart: async () => { await options.beforeModelRestart?.(); await supervisor?.restart(); },
         onDeferred: (work) => err(`voxloom up: the model configuration changed; the executor is replaced once its ${work.unknown ? "work can be read and finishes" : `${work.liveRuns} running and ${work.parkedTasks} parked task(s) finish`}\n`),
         onReplaced: () => err("voxloom up: the model configuration changed; replacing the executor (nothing is running)\n"),
       });
+      modelSync.supervise({
+        digest: () => modelConfigDigest(paths.root),
+        busy: () => { const work = host!.executorWork(); return work.unknown || work.liveRuns > 0 || work.parkedTasks > 0; },
+        check: () => refresh.tick(),
+      });
       supervisor.start();
-      watcher = setInterval(() => refresh.tick(), MODEL_WATCH_MS);
+      watcher = setInterval(() => refresh.tick(), options.modelWatchMs ?? MODEL_WATCH_MS);
       watcher.unref?.();
     }
     const executorState = (): UpExecutorState => external ? "external" : supervisor!.state;

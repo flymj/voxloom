@@ -98,6 +98,7 @@ import { mcpMountServerName } from "../../executor/mcp-mount.ts";
 import { stableMountKey, stableScopeServerId } from "../../knowledge/stable-scope-names.ts";
 import { AgentSkillStore } from "../../skills/agent-skill-store.ts";
 import { dispatchNeverReachedExecutor, dispatchCleanupOf } from "../../executor/link-server.ts";
+import type { ExecutorModelGate } from "../../executor/model-sync.ts";
 import type { RuntimeHost, GenericRunInput, RuntimeOutputEvent, RuntimeRunOptions, RuntimeRunResult } from "../../runtime/runtime-host.ts";
 import { unavailablePersonalActionDriver, type PersonalActionDriver, type PersonalExecutionEvent } from "./action-driver.ts";
 import { reconcileInstructionBlocks } from "../../runtime/instruction-blocks.ts";
@@ -322,6 +323,11 @@ export interface PersonalExecutionWiring {
     dedicated?: (userId: string) => { link: () => PersonalExecutorLink | null; boundaryVerified: PersonalBoundaryVerifier } | null;
     /** True: the shared executor must not be used at all (multi-user mode). */
     requireDedicated?: () => boolean;
+    /**
+     * `voxloom up`: whether the shared executor has read the model configuration that is current now. A run is held at admission (within the
+     * executor wait) until it has, because the executor refuses a model it did not read at its start.
+     */
+    models?: ExecutorModelGate;
   };
   /**
    * TEST ONLY. Runs the Agent in an in-process RuntimeHost the test started (see {@link PersonalToolsService.hostOptions}).
@@ -1810,9 +1816,22 @@ export class PersonalToolsService implements PersonalHttpService {
   async #gate(target: ExecTarget | "required" | null): Promise<"open" | typeof PERSONAL_EXECUTOR_UNAVAILABLE | typeof PERSONAL_BOUNDARY_UNVERIFIED | typeof PERSONAL_DEDICATED_EXECUTOR_REQUIRED> {
     if (this.#executor === null) return "open";
     if (target === "required") return PERSONAL_DEDICATED_EXECUTOR_REQUIRED;
-    if (target === null || target.link()?.isLive() !== true) return PERSONAL_EXECUTOR_UNAVAILABLE;
+    if (target === null || !this.#executorReady(target)) return PERSONAL_EXECUTOR_UNAVAILABLE;
     if (this.#rehearsal) return "open";
     return (await this.#executionTrusted(target)) ? "open" : PERSONAL_BOUNDARY_UNVERIFIED;
+  }
+  /**
+   * The executor can take a run now: connected and, under `voxloom up`, holding the current model configuration (or unable to be replaced
+   * now because work holds it). A replacement that is about to happen counts as not ready, so the admission waits for it instead of landing
+   * on the old executor, which would refuse a model it did not read.
+   */
+  #executorReady(target: ExecTarget): boolean {
+    let live = false;
+    try { live = target.link()?.isLive() === true; } catch { live = false; }
+    if (!live) return false;
+    const models = this.#executor?.models;
+    if (models === undefined || target.dedicated || this.#executor?.mode !== "local") return true;
+    try { return models.admits(); } catch { return true; }
   }
   async #executionTrusted(target: ExecTarget | "required" | null): Promise<boolean> {
     if (target === null || target === "required") return false;
@@ -3724,7 +3743,7 @@ export class PersonalToolsService implements PersonalHttpService {
       if (this.#shutdownStarted || this.#tracked.has(requestId)) return true;
       try { return this.#store.readRequest(userId, requestId).revokedAt !== null; } catch { return true; }
     };
-    const live = (): boolean => { try { return target.link()?.isLive() === true; } catch { return false; } };
+    const live = (): boolean => this.#executorReady(target);
     void (async () => {
       try {
         const began = Date.now();
@@ -3767,7 +3786,7 @@ export class PersonalToolsService implements PersonalHttpService {
       if (!retry) throw error;
       const began = Date.now();
       this.#note(tracked, "task.waiting_for_executor", "执行服务正在重新连接，任务等待它就绪后开始", { reason: PERSONAL_EXECUTOR_UNAVAILABLE, wait_ms: this.#executorWaitMs });
-      const live = (): boolean => { try { return target!.link()?.isLive() === true; } catch { return false; } };
+      const live = (): boolean => this.#executorReady(target!);
       await this.#pollLive(live, () => this.#shutdownStarted || this.#revoked(tracked));
       if (this.#shutdownStarted || this.#revoked(tracked) || !live()) throw error;
       this.#note(tracked, "task.executor_connected", "执行服务已连接，任务开始", { waited_ms: Date.now() - began });
@@ -4736,6 +4755,14 @@ export class PersonalToolsService implements PersonalHttpService {
     if (link === null || gate !== "open") {
       this.#note(tracked, "run.gate_closed", "执行闸门已关闭，无法派发运行", { reason: gate }, "error");
       throw new Error("executor_unavailable");
+    }
+    // A first dispatch while the executor is not the current one (a replacement waits for running work): a model it did not read is refused
+    // here with a retryable reason instead of dying inside the executor as `executor_run_failed`. A private route rides its own grant.
+    const models = this.#executor?.models;
+    if (models !== undefined && tracked.target?.dedicated !== true && tracked.runRef === null && tracked.parkRunRef === null && tracked.privateRoute === null
+      && !models.current() && !models.serves(input.modelId)) {
+      this.#note(tracked, "run.gate_closed", "执行服务还没有读取新的模型配置（正在等待运行中的任务结束后替换），无法使用这个模型", { reason: "executor_model_pending", model: input.modelId }, "error");
+      throw new Error("executor_model_pending");
     }
     // A rehearsal run that holds write capability needs the boundary to still be verified, exactly like a real run (whose gate checks it).
     if (tracked.rehearsalWrite && !(await this.#executionTrusted(tracked.target))) {

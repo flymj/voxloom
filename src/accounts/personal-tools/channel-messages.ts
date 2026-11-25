@@ -76,6 +76,7 @@ const REASONS: Record<string, Reason> = {
   runtime_cancelled: { sentence: "任务被中止了。", resumable: true },
   executor_disconnected: { sentence: "执行服务中途断开，任务被中断。", resumable: true },
   executor_unavailable: { sentence: "执行服务当前不在线，任务没有开始。", resumable: true },
+  executor_model_pending: { sentence: "执行服务还没有读取新的模型配置：它会在运行中的任务结束后重启并启用新模型，任务没有开始。请稍后重试。", resumable: true },
   executor_run_failed: { sentence: "执行服务运行失败。", resumable: true },
   executor_run_unknown: { sentence: "执行服务找不到这次运行，任务被中断。", resumable: true },
   executor_call_failed: { sentence: "与执行服务通信失败，任务被中断。", resumable: true },

@@ -2028,6 +2028,17 @@ describe("cancelled executor execution closure",()=>{
     const r=record();r.executionVersion++;await expect(awaitExecutorExecution(r,async()=>"cancelled")).rejects.toThrow();
     r.executionVersion=r.currentVersion;r.cancelled=false;let reads=0;expect((await awaitExecutorExecution(r,async()=>{reads++;return "cancelled";})).closureStatus).toBeUndefined();expect(reads).toBe(0);
   });
+  test("a rejected execution fails its first await, then every later await (the owner's closure check) and a failed dispatch's await prove closure",async()=>{
+    const r={current:Promise.resolve({ok:false as const}),executionVersion:1,currentVersion:1,cancelled:false,runtimeRunId:null as string|null,final:true} as Parameters<typeof awaitExecutorExecution>[0];
+    await expect(awaitExecutorExecution(r,async()=>"x")).rejects.toThrow("run_failed");
+    expect((await awaitExecutorExecution(r,async()=>"x")).closureStatus).toBe("failed");
+    const failedDispatch={current:Promise.resolve({ok:false as const}),executionVersion:1,currentVersion:1,cancelled:true,runtimeRunId:null as string|null,final:true} as Parameters<typeof awaitExecutorExecution>[0];
+    expect((await awaitExecutorExecution(failedDispatch,async()=>"x",{requireTerminalExecution:true})).closureStatus).toBe("failed");
+    const gate=Promise.withResolvers<{ok:false}>();
+    const raced={current:gate.promise,executionVersion:1,currentVersion:1,cancelled:false,runtimeRunId:null as string|null,final:true,rejectionReported:true} as Parameters<typeof awaitExecutorExecution>[0];
+    const racing=awaitExecutorExecution(raced,async()=>"x");raced.executionVersion=2;gate.resolve({ok:false});
+    await expect(racing).rejects.toThrow("run_failed"); // another execution round started meanwhile: never proof
+  });
   describe("mounted MCP servers", () => {
     const mount = async (readOnly: boolean) => {
       const { startMockMcpServer } = await import("./fixtures/mcp-server.ts");
@@ -2193,6 +2204,15 @@ test('sent dispatch failure retains slot until original executor proves terminal
  const socket=await Bun.connect({unix:join(f.linkDir,'executor.sock'),socket:handlers});cleanups.push(()=>{socket.end();});await channel.ready;for(let i=0;i<100&&!f.server.isLive();i++)await Bun.sleep(10);expect(f.server.isLive()).toBe(true);
  const task=await f.service.createTask(f.userId,f.input('dispatch-failure'));const id=task.request.requestId;await f.until(id,v=>v.status==='failed');for(let i=0;i<100&&!cancelCount;i++)await Bun.sleep(10);expect(cancelCount).toBeGreaterThanOrEqual(1);expect(f.side.runtimeSlotPhase(f.userId,id)).toBe('cleanup_pending');
  closed.resolve({status:'cancelled'});for(let i=0;i<200&&f.side.runtimeSlotPhase(f.userId,id)!=='closed';i++)await Bun.sleep(10);expect(f.side.runtimeSlotPhase(f.userId,id)).toBe('closed');
+},30_000);
+test('a run the executor rejected is released from the link: the live-run count returns to zero and the slot closes',async()=>{
+ // The executor refused the run (its dispatch failed after it was sent) and, like the real one, answers the owner's closure check with the terminal status.
+ const f=await fixture({spawn:false,mode:'local',boundary:()=>true,connect:[]});let channel!:LinkChannel,awaits=0;
+ const handlers=bunLinkSocketHandlers(transport=>{channel=new LinkChannel({side:'client',secret:SECRET,transport});channel.register('run.dispatch',{params:linkSchemas.dispatchParams,codes:['run_failed'],handler:()=>{throw Error('run_failed');}});channel.register('run.cancel',{params:z.object({runRef:z.string()}).strict(),codes:[],handler:()=>({})});channel.register('run.await',{params:z.object({runRef:z.string()}).strict(),codes:[],handler:()=>{awaits++;return {status:'failed'};}});return channel;});
+ const socket=await Bun.connect({unix:join(f.linkDir,'executor.sock'),socket:handlers});cleanups.push(()=>{socket.end();});await channel.ready;for(let i=0;i<100&&!f.server.isLive();i++)await Bun.sleep(10);expect(f.server.isLive()).toBe(true);
+ const task=await f.service.createTask(f.userId,f.input('rejected-run'));const id=task.request.requestId;await f.until(id,v=>v.status==='failed');
+ for(let i=0;i<200&&f.side.runtimeSlotPhase(f.userId,id)!=='closed';i++)await Bun.sleep(10);
+ expect(awaits).toBeGreaterThanOrEqual(1);expect(f.side.runtimeSlotPhase(f.userId,id)).toBe('closed');expect(f.server.activeRunCount()).toBe(0);
 },30_000);
 test('twin active stays until failed dispatch has positive executor closure',async()=>{
  const f=await fixture({spawn:false,mode:'local',boundary:()=>true,nativeCliOwner:A}),closed=Promise.withResolvers<{status:string}>();let channel!:LinkChannel;

@@ -603,6 +603,12 @@ export interface AgentBackend {
   listLibrarySkills?(): Promise<LibrarySkill[]>;
   /** The models an Agent can be given, the default marked (`capabilities.models`; see supportsModels). Management-preset key. */
   listModels?(): Promise<ModelChoice[]>;
+  /**
+   * The same list plus whether the executor that runs Agents has read the model configuration that is current now (`capabilities.modelExecutorState`;
+   * see supportsModelExecutorState). A model just added is listed at once but a run can use it only once `executorCurrent` is true; `models.changed`
+   * on the account event stream tells when it flips. `executorCurrent` is null where the host does not supervise the executor. Management-preset key.
+   */
+  modelsState?(): Promise<{ models: ModelChoice[]; executorCurrent: boolean | null }>;
   /** Configured model providers (`capabilities.providers`; see supportsProviders). Operator management-preset key; never returns API keys. */
   providers?(): Promise<ProviderListResult>;
   /** Probes a configured provider's `/models` endpoint server-side (`capabilities.providers`). Operator management-preset key. */

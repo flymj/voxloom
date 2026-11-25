@@ -49,7 +49,7 @@ export function buildAgentApiContract() {
     accountEvents: JSON.parse(JSON.stringify(AGENT_API_ACCOUNT_EVENTS)),
     groups: JSON.parse(JSON.stringify(AGENT_API_GROUPS)),
     activity: Object.fromEntries(Object.entries(AGENT_API_ACTIVITY).map(([key, value]) => [key, Array.isArray(value) ? [...value] : value])),
-    models: { rowKeys: [...AGENT_API_MODELS.rowKeys], optionalRowKeys: [...AGENT_API_MODELS.optionalRowKeys], max: AGENT_API_MODELS.max },
+    models: { rowKeys: [...AGENT_API_MODELS.rowKeys], optionalRowKeys: [...AGENT_API_MODELS.optionalRowKeys], responseKeys: [...AGENT_API_MODELS.responseKeys], optionalResponseKeys: [...AGENT_API_MODELS.optionalResponseKeys], max: AGENT_API_MODELS.max },
     providers: { responseKeys: [...AGENT_API_PROVIDERS.responseKeys], rowKeys: [...AGENT_API_PROVIDERS.rowKeys], discoverStatuses: [...AGENT_API_PROVIDERS.discoverStatuses] },
     schedules: { query: [...AGENT_API_SCHEDULES.query], rowKeys: [...AGENT_API_SCHEDULES.rowKeys], destinationKinds: [...AGENT_API_SCHEDULES.destinationKinds] },
     librarySkills: { rowKeys: [...AGENT_API_LIBRARY_SKILLS.rowKeys], levels: [...AGENT_API_LIBRARY_SKILLS.levels] },
