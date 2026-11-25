@@ -14,12 +14,12 @@ import { randomBytes } from "node:crypto";
 import { CHAIN_RUNS } from "../chat/chain-limits.ts";
 import {
   admitTurn, agentRefs, cascadeOfRemoving, checkRouting, clampChain, defaultRouting, foldGroup, grantsOfChain, handleBase, handlesOf, hasAgent, hasHuman, mentionsInText,
-  openGrants, planAddAgents, renderTurnInput, reserveHandle, routeMessage, routingAfterMembership, groupConversationId,
+  clampWaiting, openGrants, planAddAgents, renderTurnInput, reserveHandle, routeMessage, routingAfterMembership, groupConversationId, waitsOfGrant,
 } from "./rules.ts";
 import { GroupStore, type NewEvent } from "./store.ts";
 import {
-  agentKey, agentMember, DEFAULT_SETTINGS, GROUP_LIMITS, GroupError, sameAgent, ROUTING_POLICIES,
-  type AgentRef, type EventAuthor, type GroupEvent, type GroupRouting, type GroupSettings, type GroupState, type HumanRef, type LiveFrame, type MemberRef, type Mention, type TurnOutcome,
+  agentKey, agentMember, DEFAULT_SETTINGS, GROUP_LIMITS, GroupError, OWNER_TIMEOUT_SECONDS, sameAgent, ROUTING_POLICIES,
+  type WaitKind, type AgentRef, type EventAuthor, type GroupEvent, type GroupRouting, type GroupSettings, type GroupState, type HumanRef, type LiveFrame, type MemberRef, type Mention, type TurnOutcome,
 } from "./model.ts";
 
 /** What the service needs to know about an Agent of an account. `kind` is the catalog's: only `local` Agents can be members. */
@@ -35,6 +35,8 @@ export interface GroupDirectory {
 export type TurnPoll =
   | { state: "running"; cursor: number; deltas: string[] }
   | { state: "done"; cursor: number; deltas: string[]; status: "completed" | "failed" | "cancelled"; text: string | null; reason?: string }
+  /** The run is parked for its owner: an approval of one of its actions, or a question only the owner can answer. */
+  | { state: "waiting"; cursor: number; deltas: string[]; kind: WaitKind }
   | { state: "refused"; cursor: number; deltas: string[]; outcome: "unavailable" | "failed"; reason: string };
 /** Runs a granted turn as the Agent owner's Agent API turn. Implemented over the personal task service in `ports.ts`; faked in unit tests. */
 export interface GroupTurnPort {
@@ -60,12 +62,16 @@ export interface GroupServiceOptions {
   pollMs?: number;
   /** A turn still running after this long is cancelled and ended `failed` (`timeout`). */
   turnTimeoutMs?: number;
+  /** Test seam: replaces the group's `settings.waiting.ownerTimeoutSeconds` (whose lower bound is a minute). */
+  ownerTimeoutMs?: number;
 }
 
 export interface GroupMemberView { ref: MemberRef; handle: string; displayName: string; role: "admin" | "member"; via: AgentRef[]; own: boolean; joinedSeq: number }
 export interface ActiveTurnView { agent: AgentRef; grantSeq: number; chainId: string; triggerSeq: number }
 export interface GroupSummary { groupId: string; name: string; routing: GroupRouting; memberCount: number; agentCount: number; headSeq: number; createdAt: number; lastActivityAt: number; lastMessage: { seq: number; at: number; author: EventAuthor; text: string } | null; readSeq: number; unread: number }
-export interface GroupView extends GroupSummary { settings: GroupSettings; creator: HumanRef; members: GroupMemberView[]; activeTurns: ActiveTurnView[] }
+/** A turn parked for its Agent's owner. `runId` is the Agent API run to decide through the ordinary run routes; it is shown to the owner only and is never part of the log. */
+export interface WaitingTurnView { agent: AgentRef; grantSeq: number; runId: string; kind: WaitKind; /** The seq of the logged `turn.waiting`. */ sinceSeq: number }
+export interface GroupView extends GroupSummary { settings: GroupSettings; creator: HumanRef; members: GroupMemberView[]; activeTurns: ActiveTurnView[]; /** Owner-scoped (management scope, the group's one person in G1; in G5 only the Agent's owner sees its entry). */ waiting: WaitingTurnView[] }
 
 const ULID_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /** A 26-character, time-ordered identifier (ULID layout). */
@@ -88,6 +94,8 @@ export class GroupService {
   /** One turn at a time per (group, Agent): an Agent API conversation admits one run at a time. */
   readonly #lanes = new Map<string, Promise<void>>();
   readonly #running = new Set<string>();
+  /** Turns parked for their owner right now, by `groupId|grantSeq`. Memory only: `resume()` re-attaches every open turn after a restart. */
+  readonly #waits = new Map<string, WaitingTurnView & { groupId: string }>();
   #closed = false;
 
   constructor(options: GroupServiceOptions) {
@@ -133,6 +141,7 @@ export class GroupService {
       ...this.#summary(accountId, state), settings: state.settings, creator: state.creator,
       members: state.members.map(member => ({ ref: member.ref, handle: member.handle, displayName: member.displayName, role: member.role, via: member.via, own: member.own, joinedSeq: member.joinedSeq })),
       activeTurns: openGrants(events).map(grant => ({ agent: grant.body.agent, grantSeq: grant.seq, chainId: grant.body.chainId, triggerSeq: grant.body.triggerSeq })),
+      waiting: [...this.#waits.values()].filter(wait => wait.groupId === groupId).sort((a, b) => a.sinceSeq - b.sinceSeq).map(({ groupId: _group, ...wait }) => wait),
     };
   }
 
@@ -195,7 +204,7 @@ export class GroupService {
     return this.get(accountId, groupId);
   }
 
-  patch(accountId: string, groupId: string, input: { name?: string; routing?: GroupRouting; settings?: { chain?: Partial<GroupSettings["chain"]>; home?: string | null; history?: GroupSettings["history"] } }): GroupView {
+  patch(accountId: string, groupId: string, input: { name?: string; routing?: GroupRouting; settings?: { chain?: Partial<GroupSettings["chain"]>; waiting?: Partial<GroupSettings["waiting"]>; home?: string | null; history?: GroupSettings["history"] } }): GroupView {
     const written = this.#store.append(groupId, state => {
       const current = this.#own(accountId, groupId);
       if (state === null) throw new GroupError("not_found", "group_not_found", "Group not found.");
@@ -208,6 +217,14 @@ export class GroupService {
         if (input.settings.history !== undefined && input.settings.history !== current.settings.history) {
           if (input.settings.history !== "all" && input.settings.history !== "from_join") throw new GroupError("invalid_request", "invalid_history", "history must be all or from_join.");
           next.history = input.settings.history;
+        }
+        if (input.settings.waiting !== undefined) {
+          const given = input.settings.waiting.ownerTimeoutSeconds;
+          if (given !== undefined && (!Number.isSafeInteger(given) || given < OWNER_TIMEOUT_SECONDS.min || given > OWNER_TIMEOUT_SECONDS.max)) {
+            throw new GroupError("invalid_request", "invalid_waiting", `settings.waiting.ownerTimeoutSeconds must be an integer from ${OWNER_TIMEOUT_SECONDS.min} to ${OWNER_TIMEOUT_SECONDS.max}.`);
+          }
+          const waiting = clampWaiting({ ...current.settings.waiting, ...input.settings.waiting });
+          if (JSON.stringify(waiting) !== JSON.stringify(current.settings.waiting)) next.waiting = waiting;
         }
         if (input.settings.chain !== undefined) {
           const chain = clampChain({ ...current.settings.chain, ...input.settings.chain });
@@ -387,25 +404,64 @@ export class GroupService {
       else end("failed", "start_failed");
       return;
     }
-    const deadline = Date.now() + (this.#options.turnTimeoutMs ?? GROUP_TURN_TIMEOUT_MS);
+    const waitKey = `${groupId}|${grant.seq}`;
+    let deadline = Date.now() + (this.#options.turnTimeoutMs ?? GROUP_TURN_TIMEOUT_MS);
     let cursor = 0;
-    for (;;) {
-      if (this.#gone(groupId, agent)) {
-        try { await this.#options.turns.cancel(accountId, runId); } catch { /* the run ends by its own limits */ }
-        state = this.#store.state(groupId);
-        if (state !== null && !state.deleted) end("cancelled", "removed");
-        return;
+    /** When the current wait for the owner began (null while the run is working), and the last wait kind the log shows for this turn. */
+    let waitingSince: number | null = null;
+    let loggedKind: WaitKind | null = waitsOfGrant(this.#store.events(groupId, grant.seq), grant.seq).at(-1)?.body.kind ?? null;
+    try {
+      for (;;) {
+        // Shutting the service down leaves the run as it is (a parked approval survives a restart; `resume()` picks the turn up again).
+        if (this.#closed) return;
+        if (this.#gone(groupId, agent)) {
+          try { await this.#options.turns.cancel(accountId, runId); } catch { /* the run ends by its own limits */ }
+          state = this.#store.state(groupId);
+          if (state !== null && !state.deleted) end("cancelled", "removed");
+          return;
+        }
+        let poll: TurnPoll;
+        try { poll = await this.#options.turns.poll(accountId, runId, cursor); }
+        catch { end("failed", "poll_failed"); return; }
+        cursor = poll.cursor;
+        for (const delta of poll.deltas) this.#live(groupId, { type: "message.delta", groupId, agent, chainId, grantSeq: grant.seq, delta });
+        if (poll.state === "waiting") {
+          // The turn stays open and parked: only the Agent's owner can decide (the run's own approval routes), nobody else's message moves it.
+          waitingSince ??= Date.now();
+          if (loggedKind !== poll.kind) { loggedKind = poll.kind; this.#commitWaiting(accountId, grant, poll.kind); }
+          const sinceSeq = waitsOfGrant(this.#store.events(groupId, grant.seq), grant.seq).at(-1)?.seq ?? grant.seq;
+          this.#waits.set(waitKey, { groupId, agent, grantSeq: grant.seq, runId, kind: poll.kind, sinceSeq });
+          const limit = this.#options.ownerTimeoutMs ?? clampWaiting(this.#store.state(groupId)?.settings.waiting).ownerTimeoutSeconds * 1000;
+          if (Date.now() - waitingSince > limit) { try { await this.#options.turns.cancel(accountId, runId); } catch { /* best effort */ } end("failed", "owner_timeout"); return; }
+          await Bun.sleep((this.#options.pollMs ?? 100) * 5);
+          continue;
+        }
+        if (waitingSince !== null) {
+          // The owner decided: the run works again. The time spent waiting is not the Agent's time.
+          deadline += Date.now() - waitingSince;
+          waitingSince = null;
+          loggedKind = null;
+          this.#waits.delete(waitKey);
+          this.#live(groupId, { type: "turn.typing", groupId, agent, chainId, grantSeq: grant.seq });
+        }
+        if (poll.state === "refused") { try { await this.#options.turns.cancel(accountId, runId); } catch { /* best effort */ } end(poll.outcome, poll.reason); return; }
+        if (poll.state === "done") { this.#commitResult(accountId, grant, poll); return; }
+        if (Date.now() > deadline) { try { await this.#options.turns.cancel(accountId, runId); } catch { /* best effort */ } end("failed", "timeout"); return; }
+        await Bun.sleep(this.#options.pollMs ?? 100);
       }
-      let poll: TurnPoll;
-      try { poll = await this.#options.turns.poll(accountId, runId, cursor); }
-      catch { end("failed", "poll_failed"); return; }
-      cursor = poll.cursor;
-      for (const delta of poll.deltas) this.#live(groupId, { type: "message.delta", groupId, agent, chainId, grantSeq: grant.seq, delta });
-      if (poll.state === "refused") { try { await this.#options.turns.cancel(accountId, runId); } catch { /* best effort */ } end(poll.outcome, poll.reason); return; }
-      if (poll.state === "done") { this.#commitResult(accountId, grant, poll); return; }
-      if (Date.now() > deadline) { try { await this.#options.turns.cancel(accountId, runId); } catch { /* best effort */ } end("failed", "timeout"); return; }
-      await Bun.sleep(this.#options.pollMs ?? 100);
-    }
+    } finally { this.#waits.delete(waitKey); }
+  }
+
+  #commitWaiting(accountId: string, grant: Extract<GroupEvent, { type: "turn.granted" }>, kind: WaitKind): void {
+    if (this.#closed) return;
+    try {
+      const written = this.#store.append(grant.groupId, state => {
+        if (state === null || state.deleted) return [];
+        const count = waitsOfGrant(this.#store.events(grant.groupId, grant.seq), grant.seq).length;
+        return [{ eventId: `wait-${grant.seq}-${count}`, author: agentMember(grant.body.agent), at: this.#now, event: { type: "turn.waiting", body: { agent: grant.body.agent, chainId: grant.body.chainId, grantSeq: grant.seq, kind } } }];
+      });
+      this.#emit(accountId, written);
+    } catch { /* a repeated record (the eventId is unique) or a closed store */ }
   }
 
   #commitEnd(accountId: string, grant: Extract<GroupEvent, { type: "turn.granted" }>, outcome: TurnOutcome, reason?: string): void {

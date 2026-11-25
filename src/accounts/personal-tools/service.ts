@@ -7438,8 +7438,13 @@ export class PersonalToolsService implements PersonalHttpService {
    * the model gets is fixed host text: no approval id, no token, and no path from the model to approve. A standing approval the owner
    * granted for exactly this scope (D5) applies the frozen change directly instead — same receipt and undo as a manual approval, no card.
    */
+  /** A turn the Agent API group chat granted (`source.groupChat`); fails closed when the request cannot be read. */
+  #isGroupChatRun(tracked: Tracked): boolean {
+    try { return this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId).source.groupChat !== undefined; } catch { return true; }
+  }
   /** Whether {@link #proposeSelfChange} will auto-apply this change under a standing approval (same predicate, no side effect). */
   #standingWillApply(tracked: Tracked, ownerAccountId: string, agentId: string, operation: string, change: FrozenSelfChange): boolean {
+    if (this.#isGroupChatRun(tracked)) return false;
     const userId = this.#requesterUserId(tracked);
     const standingTool = change.kind === "control_tool" && change.control !== undefined ? change.control.tool : standingToolKey(operation);
     return userId === ownerAccountId && standingAutoAppliable(standingTool, agentId, change) && this.standingMatch(userId, ownerAccountId, agentId, standingTool) !== null;
@@ -7449,7 +7454,8 @@ export class PersonalToolsService implements PersonalHttpService {
     const userId = this.#requesterUserId(tracked);
     const standingTool = change.kind === "control_tool" && change.control !== undefined ? change.control.tool : standingToolKey(operation);
     // The decider must be the owner (a shared run never auto-applies), the scope concrete, and the shape low-risk; anything else parks.
-    if (userId === ownerAccountId && standingAutoAppliable(standingTool, agentId, change) && this.standingMatch(userId, ownerAccountId, agentId, standingTool) !== null) {
+    // A group chat turn never takes a standing approval: other members' text steers it, and no standing grant is scoped to a group yet.
+    if (!this.#isGroupChatRun(tracked) && userId === ownerAccountId && standingAutoAppliable(standingTool, agentId, change) && this.standingMatch(userId, ownerAccountId, agentId, standingTool) !== null) {
       const applied = await this.#applyStandingChange(tracked, operation, change, agentId, ownerAccountId);
       if (applied !== null) return applied;
     }

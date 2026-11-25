@@ -7,17 +7,20 @@ import { CHAIN_RUNS, CHAIN_RUNS_PER_AGENT } from "../chat/chain-limits.ts";
 import { agentActorId, type ChatActor } from "../chat/model.ts";
 import { mentionedAgents } from "../chat/mentions.ts";
 import {
-  agentKey, GROUP_LIMITS, GroupError, memberKey, sameAgent,
-  type AgentRef, type ChainSettings, type GrantReason, type GroupEvent, type GroupRouting, type GroupSettings, type GroupState, type HumanRef, type Mention, type MemberRef, type MemberState,
+  agentKey, DEFAULT_SETTINGS, GROUP_LIMITS, GroupError, OWNER_TIMEOUT_SECONDS, memberKey, sameAgent,
+  type AgentRef, type ChainSettings, type WaitingSettings, type GrantReason, type GroupEvent, type GroupRouting, type GroupSettings, type GroupState, type HumanRef, type Mention, type MemberRef, type MemberState,
 } from "./model.ts";
 
 // ---- the reducer -------------------------------------------------------------------------------------------------------------
+
+/** Settings from a log written before a setting existed read as that setting's default. */
+const withDefaults = (settings: GroupSettings): GroupSettings => ({ ...DEFAULT_SETTINGS(), ...settings, waiting: { ...DEFAULT_SETTINGS().waiting, ...(settings.waiting ?? {}) } });
 
 /** One event applied to the group so far (`null` before `group.created`). Never throws on a well-formed log; an event out of order is a bug of the writer and is refused. */
 export function reduceGroup(state: GroupState | null, event: GroupEvent): GroupState {
   if (event.type === "group.created") {
     if (state !== null) throw new Error("group.created twice");
-    return { groupId: event.groupId, name: event.body.name, routing: event.body.routing, settings: event.body.settings, creator: event.body.creator, members: [], headSeq: event.seq, createdAt: event.at, deleted: false };
+    return { groupId: event.groupId, name: event.body.name, routing: event.body.routing, settings: withDefaults(event.body.settings), creator: event.body.creator, members: [], headSeq: event.seq, createdAt: event.at, deleted: false };
   }
   if (state === null) throw new Error(`${event.type} before group.created`);
   if (event.seq !== state.headSeq + 1) throw new Error(`group ${event.groupId}: seq ${event.seq} after ${state.headSeq}`);
@@ -28,7 +31,7 @@ export function reduceGroup(state: GroupState | null, event: GroupEvent): GroupS
       const { name, routing, settings } = event.body;
       if (name !== undefined) next.name = name;
       if (routing !== undefined) next.routing = routing;
-      if (settings !== undefined) next.settings = { ...next.settings, ...settings, chain: { ...next.settings.chain, ...(settings.chain ?? {}) } };
+      if (settings !== undefined) next.settings = { ...next.settings, ...settings, chain: { ...next.settings.chain, ...(settings.chain ?? {}) }, waiting: { ...next.settings.waiting, ...(settings.waiting ?? {}) } };
       break;
     }
     case "member.joined": {
@@ -206,6 +209,10 @@ export function admitTurn(settings: GroupSettings, chainGrants: readonly AgentRe
   return "ok";
 }
 
+export const clampWaiting = (waiting: Partial<WaitingSettings> | undefined): WaitingSettings => ({
+  ownerTimeoutSeconds: Math.min(OWNER_TIMEOUT_SECONDS.max, Math.max(OWNER_TIMEOUT_SECONDS.min, Math.trunc(waiting?.ownerTimeoutSeconds ?? OWNER_TIMEOUT_SECONDS.default))),
+});
+
 export const grantsOfChain = (events: readonly GroupEvent[], chainId: string): AgentRef[] =>
   events.flatMap(event => event.type === "turn.granted" && event.body.chainId === chainId ? [event.body.agent] : []);
 
@@ -214,6 +221,10 @@ export function openGrants(events: readonly GroupEvent[]): Array<Extract<GroupEv
   const ended = new Set(events.flatMap(event => event.type === "turn.ended" && event.body.grantSeq !== null ? [event.body.grantSeq] : []));
   return events.filter((event): event is Extract<GroupEvent, { type: "turn.granted" }> => event.type === "turn.granted" && !ended.has(event.seq));
 }
+
+/** The `turn.waiting` events of one grant, oldest first (a turn can wait more than once: an approval, then a question). */
+export const waitsOfGrant = (events: readonly GroupEvent[], grantSeq: number): Array<Extract<GroupEvent, { type: "turn.waiting" }>> =>
+  events.filter((event): event is Extract<GroupEvent, { type: "turn.waiting" }> => event.type === "turn.waiting" && event.body.grantSeq === grantSeq);
 
 // ---- the transcript an Agent is given -----------------------------------------------------------------------------------------
 

@@ -366,8 +366,12 @@ export interface AccountEventsOptions {
 export type GroupRoutingPolicy = "mention_only" | "facilitator" | "single";
 export interface GroupRouting { policy: GroupRoutingPolicy; /** Exactly with the `facilitator` policy: the member Agent that answers unaddressed messages. */ facilitator?: AgentRef }
 export interface GroupChainSettings { /** Runs per chain (at most 12). */ maxRuns: number; /** Runs of one Agent per chain (at most 3). */ maxRunsPerAgent: number }
+/** How long a turn that needs its Agent's owner (an approval, a question) waits before it ends `failed` / `owner_timeout`. */
+export interface GroupWaitingSettings { /** 60 to 86400; default 1800. */ ownerTimeoutSeconds: number }
 export interface GroupSettings {
   chain: GroupChainSettings;
+  /** Absent in a group written by an engine older than SDK 1.4.18: read as the default (1800 seconds). */
+  waiting?: GroupWaitingSettings;
   /** Reserved (a later phase): the engine that sequences the group. Always null in this version: this engine. */
   home: string | null;
   /** Reserved (a later phase): what a member who joins later may read. */
@@ -404,15 +408,23 @@ export interface GroupSummary {
   unread: number;
 }
 export interface GroupTurnInfo { agent: AgentRef; grantSeq: number; chainId: string; triggerSeq: number }
+export type GroupWaitKind = "approval" | "input";
+/**
+ * A turn parked for its Agent's owner (`GroupView.waiting`). Owner-scoped, management scope: `runId` is the Agent API run of the turn; decide it
+ * through the ordinary run routes (`decideApproval(runId, ...)`, `reply(runId, ...)`). The run id is never in the group's log.
+ */
+export interface GroupWaitingTurn { agent: AgentRef; grantSeq: number; runId: string; kind: GroupWaitKind; /** The `seq` of the logged `turn.waiting`. */ sinceSeq: number }
 export interface GroupView extends GroupSummary {
   settings: GroupSettings;
   creator: { kind: "human"; accountId: string };
   members: GroupMember[];
   /** Turns granted and not yet ended ("Builder is thinking"). */
   activeTurns: GroupTurnInfo[];
+  /** The active turns that wait for their owner right now, with the run to decide. Absent from an engine older than SDK 1.4.18. */
+  waiting?: GroupWaitingTurn[];
 }
 export interface CreateGroupInput { name: string; agents: AgentRef[]; /** Default: `single` with one Agent, else `mention_only`. */ routing?: GroupRouting; /** Reserved: omit or null in this version. */ home?: string | null }
-export interface UpdateGroupInput { name?: string; routing?: GroupRouting; settings?: { chain?: Partial<GroupChainSettings>; history?: "all" | "from_join"; home?: null } }
+export interface UpdateGroupInput { name?: string; routing?: GroupRouting; settings?: { chain?: Partial<GroupChainSettings>; waiting?: Partial<GroupWaitingSettings>; history?: "all" | "from_join"; home?: null } }
 export interface PostGroupMessageInput { eventId: string; text: string; /** Agents to address besides the `@name`s in the text (they must be members). */ mentions?: AgentRef[]; /** The `eventId` of a message of the group. */ replyTo?: string }
 export type GroupTurnOutcome = "replied" | "silent" | "failed" | "unavailable" | "cancelled";
 interface GroupEventBase {
@@ -436,6 +448,8 @@ export type GroupEvent = GroupEventBase & (
   | { type: "message.edited"; body: { target: string; text: string } }
   | { type: "message.deleted"; body: { target: string } }
   | { type: "turn.granted"; body: { agent: AgentRef; upToSeq: number; chainId: string; triggerSeq: number; reason: "mention" | "relay" | "routing.single" | "routing.facilitator" } }
+  /** The turn is parked until the Agent's owner decides (it stays active; `turn.ended` follows). No run id here: the owner's `GroupView.waiting` has it. After the decision the log shows nothing until `turn.ended`; the live `turn.typing` frame marks the resume. */
+  | { type: "turn.waiting"; body: { agent: AgentRef; chainId: string; grantSeq: number; kind: GroupWaitKind } }
   | { type: "turn.ended"; body: { agent: AgentRef; outcome: GroupTurnOutcome; chainId: string; grantSeq: number | null; triggerSeq: number; reason?: string; messageSeq?: number } }
 );
 /** Wire-only frames: no id, never replayed or logged. */

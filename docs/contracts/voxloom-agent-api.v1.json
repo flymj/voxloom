@@ -506,7 +506,8 @@
       "message.posted",
       "settings.changed",
       "turn.ended",
-      "turn.granted"
+      "turn.granted",
+      "turn.waiting"
     ],
     "grantReasons": [
       "mention",
@@ -543,6 +544,11 @@
       "agent",
       "human"
     ],
+    "ownerTimeoutSeconds": {
+      "default": 1800,
+      "max": 86400,
+      "min": 60
+    },
     "patchFields": [
       "name",
       "routing",
@@ -575,6 +581,7 @@
       "invalid_name",
       "invalid_seq",
       "invalid_text",
+      "invalid_waiting",
       "member_limit",
       "member_not_found",
       "not_member",
@@ -607,7 +614,8 @@
     "settingsKeys": [
       "chain",
       "history",
-      "home"
+      "home",
+      "waiting"
     ],
     "subscribersMax": 16,
     "summaryKeys": [
@@ -638,6 +646,7 @@
       "conversation_busy",
       "executor_unavailable",
       "not_member",
+      "owner_timeout",
       "poll_failed",
       "removed",
       "run_failed",
@@ -661,7 +670,22 @@
       "readSeq",
       "routing",
       "settings",
-      "unread"
+      "unread",
+      "waiting"
+    ],
+    "waitKinds": [
+      "approval",
+      "input"
+    ],
+    "waitingKeys": [
+      "agent",
+      "grantSeq",
+      "kind",
+      "runId",
+      "sinceSeq"
+    ],
+    "waitingSettingsKeys": [
+      "ownerTimeoutSeconds"
     ]
   },
   "librarySkills": {

@@ -70,8 +70,9 @@ export function createGroupTurnPort(deps: { service: PersonalToolsService; agent
         case "failed": return { state: "done", cursor: next, deltas, status: "failed", text: null, reason: answerOf(accountId, runId).reason ?? "run_failed" };
         case "cancelled": return { state: "done", cursor: next, deltas, status: "cancelled", text: null, reason: "cancelled" };
         case "waiting_for_account": return { state: "refused", cursor: next, deltas, outcome: "unavailable", reason: "account_not_connected" };
-        case "waiting_for_approval": return { state: "refused", cursor: next, deltas, outcome: "failed", reason: "waiting_for_approval" };
-        case "waiting_for_input": return { state: "refused", cursor: next, deltas, outcome: "failed", reason: "waiting_for_input" };
+        // Parked for the Agent's owner: the run stays as it is (an ordinary personal run waiting for an approval or an answer) and the owner decides through the run routes.
+        case "waiting_for_approval": return { state: "waiting", cursor: next, deltas, kind: "approval" };
+        case "waiting_for_input": return { state: "waiting", cursor: next, deltas, kind: "input" };
         case "unavailable": return { state: "refused", cursor: next, deltas, outcome: "unavailable", reason: "executor_unavailable" };
         default: return { state: "running", cursor: next, deltas };
       }
