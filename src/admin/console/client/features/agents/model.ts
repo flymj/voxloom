@@ -344,7 +344,7 @@ async function loadLocalModels(request: AgentRequest): Promise<ModelChoices> {
     const shared = value.shared === true || provider.shared === true;
     options.push({ id, label: `${providerLabel(providerId, typeof provider.label === "string" ? provider.label : undefined)} · ${name}${shared ? " · 平台共享" : ""}` });
     const profile = object(payload.reasoningProfiles) ? payload.reasoningProfiles[id] : null;
-    if (object(profile) && ["openai_reasoning_effort", "moonshot_reasoning_effort"].includes(String(profile.param_format)) && Array.isArray(profile.levels)) efforts[id] = [...new Set(profile.levels.filter((level): level is Effort => typeof level === "string" && effortValues.includes(level as Effort)))];
+    if (object(profile) && ["openai_reasoning_effort", "moonshot_reasoning_effort", "moonshot_thinking_toggle", "anthropic_thinking", "bailian_thinking"].includes(String(profile.param_format)) && Array.isArray(profile.levels)) efforts[id] = [...new Set(profile.levels.filter((level): level is Effort => typeof level === "string" && effortValues.includes(level as Effort)))];
   }
   options.sort((a, b) => a.id.localeCompare(b.id));
   return { options, efforts };
