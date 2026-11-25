@@ -22,6 +22,9 @@ function fixture() {
       state.def = { ...next, revision: state.def.revision + 1 };
       return { agent: state.def, items };
     },
+    // update_agent / create_agent validate the saved thinkingEffort against the model's offer; the fixture model offers any.
+    assertAgentPatchThinkingEffort: async () => {},
+    assertThinkingEffortOffered: async () => {},
     setAgentEnabled: (_id: string, enabled: boolean) => ({ ...state.def, enabled }),
   };
   const deps = { admin, accounts: {}, ownerAccountId: A, provisionsRoot: "/tmp" } as unknown as TenantAgentWriteDeps;
