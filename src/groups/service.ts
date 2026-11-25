@@ -24,10 +24,10 @@ import {
 } from "./rules.ts";
 import { GroupStore, ReplicaHoleError, type EventSigner, type NewEvent, type ReplicaLink } from "./store.ts";
 import {
-  agentKey, agentMember, DEFAULT_SETTINGS, filesOf, INVITATION_LIMITS, RETENTION_MS, GROUP_LIMITS, GROUP_MEMORY_SETTINGS, PIN_EVENT_TYPES, PIN_LIMITS, groupMemoryOf, GroupError, OWNER_TIMEOUT_SECONDS, sameAgent, ROUTING_POLICIES, TURN_DETAIL_MAX_CHARS,
+  agentKey, agentMember, takeoverOf, TAKEOVER_MODES, LEASE_SECONDS, type TakeoverMode, type TakeoverSettings, type EngineLink, DEFAULT_SETTINGS, filesOf, INVITATION_LIMITS, RETENTION_MS, GROUP_LIMITS, GROUP_MEMORY_SETTINGS, PIN_EVENT_TYPES, PIN_LIMITS, groupMemoryOf, GroupError, OWNER_TIMEOUT_SECONDS, sameAgent, ROUTING_POLICIES, TURN_DETAIL_MAX_CHARS,
   type GroupInvitation, type JoinConsent, type MemberState, type LinkClosedReason, type OwnerPresence, type OwnerState, type Attachment, type GroupFileSettings, type GroupPin, type PinProposal, type WaitKind, type AgentRef, type EngineKey, type EventAuthor, type GroupEvent, type GroupPresence, type GroupRouting, type GroupSettings, type GroupState, type HumanRef, type LiveFrame, type MemberRef, type Mention, type PresenceState, type TurnOutcome,
 } from "./model.ts";
-import { humanHolder } from "./rules.ts";
+import { canServeAll, claimBeats, claimOf, claimOrder, humanHolder, memberEngineIds, personOfEngine } from "./rules.ts";
 import { attachmentOf, attachmentRejection, checkFileSettings, describeAttachment, sanitizeName, fileRemovalRejection, parsePostedAttachments, planTurnAttachments, windowAttachments, type AttachmentInput, type BlobFacts, type WindowAttachment } from "./attachments.ts";
 import { BLOB_CHUNK_MAX_BYTES, ORPHAN_GRACE_MS, type ReceiveResult } from "./blobs.ts";
 import type { BlobService, BlobStatus, BlobWho } from "./blob-http.ts";
@@ -507,7 +507,7 @@ export class GroupService implements BlobService {
     return this.get(accountId, groupId);
   }
 
-  patch(accountId: string, groupId: string, input: { name?: string; routing?: GroupRouting; settings?: { chain?: Partial<GroupSettings["chain"]>; waiting?: Partial<GroupSettings["waiting"]>; home?: string | null; history?: GroupSettings["history"]; memory?: GroupSettings["memory"]; files?: unknown } }): GroupView {
+  patch(accountId: string, groupId: string, input: { name?: string; routing?: GroupRouting; settings?: { chain?: Partial<GroupSettings["chain"]>; waiting?: Partial<GroupSettings["waiting"]>; home?: string | null; history?: GroupSettings["history"]; memory?: GroupSettings["memory"]; files?: unknown; /** G6 */ takeover?: unknown } }): GroupView {
     const written = this.#store.append(groupId, state => {
       const current = this.#own(accountId, groupId);
       if (state === null) throw new GroupError("not_found", "group_not_found", "Group not found.");
@@ -525,6 +525,10 @@ export class GroupService implements BlobService {
         if (input.settings.memory !== undefined && input.settings.memory !== groupMemoryOf(current.settings)) {
           if (!(GROUP_MEMORY_SETTINGS as readonly string[]).includes(input.settings.memory)) throw new GroupError("invalid_request", "invalid_memory", "settings.memory must be may_be_learnt or stays_here.");
           next.memory = input.settings.memory;
+        }
+        if (input.settings.takeover !== undefined) {
+          const merged = this.#checkTakeover(current, input.settings.takeover);
+          if (JSON.stringify(merged) !== JSON.stringify(takeoverOf(current.settings))) next.takeover = merged;
         }
         if (input.settings.files !== undefined) {
           const changes = checkFileSettings(input.settings.files);
@@ -554,6 +558,25 @@ export class GroupService implements BlobService {
     });
     this.#emit(accountId, written);
     return this.get(accountId, groupId);
+  }
+
+  /** G6: the takeover setting as an admin may change it: a known mode, a lease from a minute to a day, a priority list of member engines; `automatic` needs two engines that advertised and a candidate that can serve the others. */
+  #checkTakeover(current: GroupState, given: unknown): TakeoverSettings {
+    const bad = (reason: string, message: string): never => { throw new GroupError("invalid_request", reason, message); };
+    if (typeof given !== "object" || given === null || Array.isArray(given) || Object.keys(given).some(key => !["mode", "leaseSeconds", "eligible"].includes(key))) return bad("invalid_takeover", "settings.takeover must be {mode, leaseSeconds, eligible?}.");
+    const input = given as { mode?: unknown; leaseSeconds?: unknown; eligible?: unknown };
+    const old = takeoverOf(current.settings);
+    if (input.mode !== undefined && !(TAKEOVER_MODES as readonly unknown[]).includes(input.mode)) return bad("invalid_takeover", "takeover.mode must be manual or automatic.");
+    if (input.leaseSeconds !== undefined && (!Number.isSafeInteger(input.leaseSeconds) || (input.leaseSeconds as number) < LEASE_SECONDS.min || (input.leaseSeconds as number) > LEASE_SECONDS.max)) return bad("invalid_takeover", `takeover.leaseSeconds must be an integer from ${LEASE_SECONDS.min} to ${LEASE_SECONDS.max}.`);
+    const engines = memberEngineIds(current);
+    if (input.eligible !== undefined && (!Array.isArray(input.eligible) || input.eligible.length > 16 || input.eligible.some(id => typeof id !== "string" || !engines.includes(id)) || new Set(input.eligible).size !== input.eligible.length)) return bad("invalid_takeover", "takeover.eligible must list engines that have a member in the group, once each.");
+    const merged: TakeoverSettings = takeoverOf({ takeover: { ...old, ...(input.mode === undefined ? {} : { mode: input.mode as TakeoverMode }), ...(input.leaseSeconds === undefined ? {} : { leaseSeconds: input.leaseSeconds as number }), ...(input.eligible === undefined ? {} : { eligible: input.eligible as string[] }) } });
+    if (merged.mode === "automatic") {
+      if (engines.length < 2) return bad("takeover_needs_two_engines", "Automatic takeover needs at least two engines with a member in the group.");
+      if (engines.some(id => current.engineLinks?.[id] === undefined)) return bad("takeover_unadvertised", "A member engine has not yet said where it can be reached; try again once every member engine is connected.");
+      if (claimOrder({ ...current, settings: { ...current.settings, takeover: merged } }).length === 0) return bad("takeover_no_candidate", "No engine other than the home can serve every member engine (it needs a public address, or to be the same person's engine), so no engine could take the group over.");
+    }
+    return merged;
   }
 
   /** Leaving as the group's one person ends the group: the log is kept, the group is no longer listed or served, and its running turns are cancelled. */

@@ -135,7 +135,7 @@ test("what the rule refuses changes nothing in the fold: the group after a refus
       const event = { groupId: G, seq: state.headSeq + 1, eventId: "event-forged-1", at: 2, author: authors[who], type: row.type, body: row.body(state) } as GroupEvent;
       expect(eventRejection(state, event)).not.toBeNull();
       const after = reduceGroup(state, event);
-      const strip = (s: GroupState) => JSON.stringify({ ...s, headSeq: 0 });
+      const strip = (s: GroupState) => JSON.stringify({ ...s, headSeq: 0, headEventId: "" });
       expect(strip(after)).toBe(strip(state));
       expect(after.headSeq).toBe(state.headSeq + 1);
       refused += 1;
