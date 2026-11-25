@@ -1,3 +1,4 @@
+import { executorModelConfigDigest, type ServedModels } from "./model-sync.ts";
 import { ownerMessageArgsSchema } from "../accounts/personal-tools/self-protocol.ts";
 import { conversationFollowupSchema, followupRouteSchema, followupReceiptSchema, type ConversationFollowup, type FollowupReceipt, type FollowupRoute } from "../runtime/conversation-followups.ts";
 import { ADMIN_LINK_CODES, ADMIN_RESULT_MAX_BYTES, adminOutcomeSchema, type AdminExecutionPort } from "../accounts/personal-tools/admin-protocol.ts";
@@ -495,12 +496,16 @@ export interface ExecutorLinkServerOptions {
   onRunDropped?: (runRef: string) => void;
   heartbeat?: { intervalMs: number; missLimit: number };
   onSessionChange?: (live: boolean) => void;
+  /** Called after the executor was served its model configuration (it has just picked it up). */
+  onModelConfigServed?: () => void;
   /** Host-only bounded diagnostics; defaults to a structured Console process log. Never contains run identifiers. */
   onDisconnect?: (diagnostic: { code: LinkErrorCode; silenceMs: number; affectedRunCount: number }) => void;
 }
 
 export interface ExecutorLinkServer {
   isLive(): boolean;
+  /** The model configuration the live executor session was last served (digest and catalog ids); null when none is connected or none was served. */
+  modelConfigServed(): ServedModels | null;
   /** Runs the connected executor currently holds for this host (dispatched and not yet released); 0 when none is connected. A run parked on a question is released and not counted. */
   activeRunCount(): number;
   /** Per authenticated connection: true verified, false explicit old executor, null probe still pending. */
@@ -674,6 +679,8 @@ interface Session {
   authoritySupport?: boolean | null;
   parkStableScopes?: boolean;
   parkSupportRetry: ReturnType<typeof setTimeout> | null;
+  /** The model configuration this session's executor was last served (`model.config`): what it can use until it reconnects. */
+  served?: ServedModels;
 }
 
 const SOCKET_NAME = "executor.sock";
@@ -1138,6 +1145,8 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
           try {
             const config = linkSchemas.modelConfig.parse(await provide());
             if (JSON.stringify(config).length > MAX_MODEL_CONFIG_BYTES) throw new Error("size");
+            session.served = { digest: executorModelConfigDigest(config), modelIds: new Set(Object.keys(config.runtimeModels.catalog)) };
+            try { options.onModelConfigServed?.(); } catch { /* an observer never refuses the config */ }
             return config;
           } catch { throw new Error("model_config_unavailable"); }
         },
@@ -1397,6 +1406,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
 
   return {
     isLive: () => current !== null && current.live && !current.ended,
+    modelConfigServed: () => current !== null && current.live && !current.ended ? current.served ?? null : null,
     activeRunCount: () => current !== null && !current.ended ? current.runs.size : 0,
     eventSupport: () => current !== null && current.live && !current.ended ? current.eventSupport : null,
     parkSupport: () => current !== null && current.live && !current.ended ? current.parkSupport : null,

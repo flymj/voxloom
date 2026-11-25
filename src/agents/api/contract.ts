@@ -4,7 +4,7 @@
  */
 export const AGENT_API_PATH = "/api/agent/v1";
 export const AGENT_API_VERSION = { major: 1, revision: 4 } as const;
-export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, changeFields: true, activity: true, models: true, providers: true, schedules: true, chatTimeline: true, steer: true, deliverySteer: true, a2aImport: true, a2aInvites: true, mcpOAuth: true, accountEvents: true, groups: true, agentPlacement: true, managedCloudParents: true, qcaOutbound: true } as const;
+export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, changeFields: true, activity: true, models: true, providers: true, schedules: true, chatTimeline: true, steer: true, deliverySteer: true, a2aImport: true, a2aInvites: true, mcpOAuth: true, accountEvents: true, modelExecutorState: true, groups: true, agentPlacement: true, managedCloudParents: true, qcaOutbound: true } as const;
 
 export const AGENT_API_ROUTES = [
   { method: "GET", path: "/meta", auth: false },
@@ -161,8 +161,14 @@ export const AGENT_API_CHANGES = {
  * also carry `reasoning` (`{levels, default?, offAllowed?}`): the thinking-effort control that model offers, so an app can offer the
  * levels the Runtime accepts (`none` = off; `offAllowed: false` whenever off is not possible). Never a provider endpoint, an upstream model name or a key. An Agent created without `model` follows the
  * default (resolved on every run). Management-preset credential only (else `scope_required`).
+ *
+ * `capabilities.modelExecutorState`: the response may also carry `executorCurrent: boolean` - whether the executor that runs Agents has read the
+ * model configuration that is current now. A model that was just added is listed at once, but a run can use it only once this is true (the
+ * executor reads models when it starts and is replaced when idle); a run admitted before that waits for the replacement (bounded) or, when
+ * runs hold the executor, is refused with the retryable reason `executor_model_pending`. The field is left out where the host does not
+ * supervise the executor. `models.changed` is published again when the value flips, so a client can wait on it instead of polling.
  */
-export const AGENT_API_MODELS = { rowKeys: ["default", "label", "modelId"], optionalRowKeys: ["reasoning"], max: 128 } as const;
+export const AGENT_API_MODELS = { rowKeys: ["default", "label", "modelId"], optionalRowKeys: ["reasoning"], responseKeys: ["models"], optionalResponseKeys: ["executorCurrent"], max: 128 } as const;
 export const AGENT_API_PROVIDERS = {
   responseKeys: ["defaultModel", "providers", "revision"],
   rowKeys: ["apiFormat", "apiKeyConfigured", "baseUrl", "label", "models", "providerId", "sharedModels"],

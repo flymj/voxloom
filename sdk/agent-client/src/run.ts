@@ -81,6 +81,11 @@ export function supportsModels(meta: Meta): boolean {
   return meta?.capabilities?.models === true;
 }
 
+/** True when `GET /models` may say whether the executor has read the current model configuration (the `modelExecutorState` capability). */
+export function supportsModelExecutorState(meta: Meta): boolean {
+  return meta?.capabilities?.modelExecutorState === true;
+}
+
 /** True when the server lists the owner's skill library (the `librarySkills` capability). */
 export function supportsLibrarySkills(meta: Meta): boolean {
   return meta?.capabilities?.librarySkills === true;
