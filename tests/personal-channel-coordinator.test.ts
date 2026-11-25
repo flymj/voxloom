@@ -1509,7 +1509,7 @@ describe("self-change approval confirmation by DingTalk reply", () => {
     const confirm = p.f.submit(`确认 ${p.code.toLowerCase()}`);
     await p.f.pump(p.c, settled(p.f, confirm));
     expect(p.f.ledger.getIntake(confirm)).toMatchObject({ outcome: "command", reason: "self_confirmed", userId: U1, requestId: p.requestId });
-    expect(p.f.bodyOf(confirm, "mcp_reply")).toContain("下一条消息");
+    expect(p.f.bodyOf(confirm, "mcp_reply")).toContain("已确认，操作已执行");
     expect(p.approvals.stateOf(p.view.approvalId)).toBe("applied");
     p.f.release();
   }, 60_000);

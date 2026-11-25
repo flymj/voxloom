@@ -103,9 +103,9 @@ test("mcpServers: an addition is refused without the frozen key and an unknown i
   expect(removed.status).toBe(200);
   expect(removed.body.items).toEqual([expect.objectContaining({ key: "mcpServers-:quotes", tier: "direct" })]);
   expect(audit().map(row => row.detail.source)).toEqual(["self", "self"]);
-  // The workspace scope still cannot be widened by the Agent itself.
+  // Since 4bc97eac the self-workspace ban is lifted: working directories are a patch field like the others (a narrowing needs no key).
   const fs = await call("POST", url, { expectedRevision: removed.body.revision, patch: { workspaceDirectories: [] }, actor: ACTOR });
-  expect(fs.status).toBe(400);
+  expect(fs.status).toBe(200);
 });
 
 test("an effort the Agent's model does not offer is refused with its offered levels, before anything is written", async () => {

@@ -3,6 +3,7 @@
 // behind a shared provider in provisions.json). Run alone (it spawns the executor): bun test tests/personal-up-e2e.test.ts
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { checkedDeliveryAnswer } from "./helpers/checked-delivery.ts";
@@ -48,7 +49,7 @@ function executorPids(root: string): number[] {
 }
 
 test("up: owner, key, default Agent, a task run through the real supervised executor, clean shutdown", async () => {
-  const root = mkdtempSync("/tmp/vlupe-");
+  const root = mkdtempSync(join(tmpdir(), "vlupe-"));
   cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(root);
   seedDefaultProviderSkills(root); // the default bundle location for this data directory

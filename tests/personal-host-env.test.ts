@@ -1,5 +1,6 @@
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { createAgentClient } from "../sdk/agent-client/src/index.ts";
@@ -44,7 +45,7 @@ function removeTree(target: string): void {
 }
 
 function tempRoot(prefix = "vlhe-"): string {
-  const dir = realpathSync(mkdtempSync(join("/tmp", prefix)));
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
   cleanups.push(() => removeTree(dir));
   return dir;
 }
