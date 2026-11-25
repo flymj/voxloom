@@ -811,7 +811,7 @@ test("a delayed Runtime start retains its workspace lease after dispatch timeout
   await until(() => privateModels().length === 0);
   const next = await dispatch("AFTER-SETTLEMENT");
   expect((await finalOf(f, next.runRef)).status).toBe("completed");
-}, 90_000);
+}, 180_000); // the dispatch timeout it exercises is 30s in production; a loaded machine needs more than 90s for the rest
 
 test("a run the executor rejects (model not in its catalog) is closed by run.await and leaves the live-run count", async () => {
   const f = await fixture({ script: [] });
