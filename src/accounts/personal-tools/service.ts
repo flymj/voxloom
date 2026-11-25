@@ -24,6 +24,7 @@ import {
   addMcpServer as addScopedMcpServer,
   addStdioMcpServer as addScopedStdioMcpServer,
   removeMcpServer as removeScopedMcpServer,
+  rotateMcpServerCredentials as rotateScopedMcpServerCredentials,
   updateMcpServerSettings as updateScopedMcpServerSettings,
   type AddMcpServerInput,
   type AddMcpStdioServerInput,
@@ -192,8 +193,8 @@ export const LOCAL_EXECUTOR_WAIT_MS = 20_000;
 const LOCAL_EXECUTOR_POLL_MS = 100;
 /** What the owner's share lent to a delegated run besides plugins; empty when nothing was lent, so an old share reads exactly as before. */
 /** The control error a refused self-approval decision becomes: not found, a conflict, values only the app can collect, or values that do not fit. */
-function selfApprovalFailure(code: SelfApprovalErrorCode): "NOT_FOUND" | "CONFLICT" | "INVALID_INPUT" | "fields_required" {
-  return code === "not_found" ? "NOT_FOUND" : code === "fields_required" ? "fields_required" : code === "invalid_fields" || code === "standing_not_eligible" ? "INVALID_INPUT" : "CONFLICT";
+function selfApprovalFailure(code: SelfApprovalErrorCode): "NOT_FOUND" | "CONFLICT" | "INVALID_INPUT" | "fields_required" | "placement_elsewhere" {
+  return code === "placement_elsewhere" ? "placement_elsewhere" : code === "not_found" ? "NOT_FOUND" : code === "fields_required" ? "fields_required" : code === "invalid_fields" || code === "standing_not_eligible" ? "INVALID_INPUT" : "CONFLICT";
 }
 function lentSentence(lent: { knowledgeBases: number; mcpServers: readonly string[] }): string {
   return [
@@ -2126,6 +2127,20 @@ export class PersonalToolsService implements PersonalHttpService {
     }
     try { removeScopedMcpServer(tenant, CredentialStore.open(tenant.credentialsFile), serverId); }
     catch { throw new PersonalControlError("NOT_FOUND", "MCP server is not configured."); }
+  }
+
+  /** Replace every secret of one of the caller's MCP servers (values by field name, from the owner's approval). */
+  rotateMcpServerCredentials(userId: string, serverId: string, values: Readonly<Record<string, string>>): McpListedServer {
+    guarded(() => this.#store.accounts(userId));
+    const paths = this.#execution?.paths ?? null;
+    if (paths === null) throw new PersonalControlError("UNAVAILABLE", "MCP configuration is unavailable.");
+    const tenant = prepareAccountTenant(paths, userId).paths;
+    try {
+      return rotateScopedMcpServerCredentials(tenant, CredentialStore.open(tenant.credentialsFile), serverId, values);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "MCP credentials could not be replaced.";
+      throw new PersonalControlError(/not found/iu.test(message) ? "NOT_FOUND" : "INVALID_INPUT", message);
+    }
   }
 
   /** The caller's configured non-KnowLoom MCP servers (ids and labels only, never endpoints or credentials). */
@@ -5123,7 +5138,7 @@ export class PersonalToolsService implements PersonalHttpService {
                 { key: "limits", field: "limits", tier: "confirm" as const, before: null, after: JSON.stringify(limits) },
               ];
               const approval = this.#selfApprovals.create({ userId: this.#requesterUserId(tracked), requestId: tracked.requestId, ownerAccountId, agentId: "", origin: "model", tool: "agent_self.propose_create_agent",
-                change: { kind: "agent_create", expectedRevision: 0, patch, items } });
+                change: { kind: "agent_create", expectedRevision: 0, patch, items, ...(a.placement === undefined ? {} : { placement: a.placement }) } });
               this.#note(tracked, "task.self_approval", "Agent 提议创建新 Agent，等待你在任务页确认", { operation, outcome: "awaiting_approval", approval: approval.approvalId, expires_at: approval.expiresAt }, "warn");
               return { state: "pending" as const, expiresAt: approval.expiresAt };
             }
@@ -7474,7 +7489,7 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   /** The owner decides a self-change approval. Owner session only (the HTTP route), unexpired, CAS on the approval and on the Agent revision. */
-  async #decideSelfApproval(userId: string, taskId: string, approvalId: string, expectedRevision: number, decision: "approve" | "reject" | "approve_always", fields?: Record<string, string>): Promise<PersonalTaskView> {
+  async #decideSelfApproval(userId: string, taskId: string, approvalId: string, expectedRevision: number, decision: "approve" | "reject" | "approve_always", fields?: Record<string, string>, placement?: "here"): Promise<PersonalTaskView> {
     const request = guarded(() => this.#store.readRequest(userId, taskId));
     guarded(() => this.#sameMode(request));
     if (this.#execution === null || request.revokedAt !== null || !this.#isUserEnabled(userId)) fail("CONFLICT");
@@ -7484,7 +7499,7 @@ export class PersonalToolsService implements PersonalHttpService {
     if (owner === null) fail("NOT_FOUND");
     if (owner !== userId) fail("CONFLICT");
     let apply;
-    try { apply = this.#selfApprovals.decide(userId, taskId, approvalId, expectedRevision, decision, fields); } catch (error) {
+    try { apply = this.#selfApprovals.decide(userId, taskId, approvalId, expectedRevision, decision, fields, placement); } catch (error) {
       if (error instanceof SelfApprovalError) fail(selfApprovalFailure(error.code));
       throw error;
     }
@@ -8256,14 +8271,14 @@ export class PersonalToolsService implements PersonalHttpService {
   }
 
   /** The owner's decision on a Change of either origin. The caller has already matched the digest. Returns the Change as it stands after. */
-  async decideChange(userId: string, changeId: string, decision: "approve" | "reject" | "approve_always", fields?: Record<string, string>): Promise<ChangeView> {
+  async decideChange(userId: string, changeId: string, decision: "approve" | "reject" | "approve_always", fields?: Record<string, string>, placement?: "here"): Promise<ChangeView> {
     const target = this.#selfApprovals.decisionTarget(userId, changeId);
     if (target === null) fail("NOT_FOUND");
-    if (target.origin === "model") await this.#decideSelfApproval(userId, target.requestId, changeId, target.revision, decision, fields);
+    if (target.origin === "model") await this.#decideSelfApproval(userId, target.requestId, changeId, target.revision, decision, fields, placement);
     else {
       if (target.ownerAccountId !== userId) fail("CONFLICT");
       let apply;
-      try { apply = this.#selfApprovals.decide(userId, APP_CHANGE_REQUEST, changeId, target.revision, decision, fields); } catch (error) {
+      try { apply = this.#selfApprovals.decide(userId, APP_CHANGE_REQUEST, changeId, target.revision, decision, fields, placement); } catch (error) {
         if (error instanceof SelfApprovalError) fail(selfApprovalFailure(error.code));
         throw error;
       }

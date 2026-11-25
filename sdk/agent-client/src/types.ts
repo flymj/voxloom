@@ -125,7 +125,11 @@ export interface McpApprovalInfo extends ApprovalInfo {
 }
 
 /** One owner-supplied input of a Change. `secret` is always true: show a masked input and never keep the value. */
-export interface ChangeField { name: string; label: string; secret: true }
+export interface ChangeField {
+  name: string; label: string; secret: true;
+  /** `file`: the value is the content of a credential file (multi-line text, up to 64 KiB) that the host stores itself; a client offers a paste box or a file picker. */
+  kind?: "file";
+}
 /** A tool an app may call as a Change (`listChangeTools`), in the shape the model's `search` reports: no hard-coded dialog needed. */
 export interface ChangeTool {
   name: string;
@@ -188,6 +192,12 @@ export interface ChangeInfo {
   undoneAt: number | null;
   outcome: string | null;
   failure?: { code: string };
+  /**
+   * A new Agent proposal that names a machine (`capabilities.agentPlacement`; see supportsPlacement): the opaque name the application listed for the model.
+   * The engine never interprets it. Approving the Change on this engine is refused with `placement_elsewhere` unless the decision carries `placement: "here"`,
+   * so the client that owns the other machines rejects it here and creates the Agent there. Items carry the same value as `key: "placement"`.
+   */
+  placement?: string;
 }
 
 /** The run view (the server's task payload). Nested objects the SDK cannot pin are left permissive. */
@@ -584,7 +594,7 @@ export interface AgentBackend {
   listChanges?(options?: { state?: ChangeState; limit?: number }): Promise<ChangeInfo[]>;
   getChange?(id: string): Promise<ChangeInfo>;
   /** `digest` must be the Change's own (else `confirmation_mismatch`); a decision is never defaulted. */
-  decideChange?(id: string, input: { decision: "approve" | "reject"; digest: string; fields?: Record<string, string> }): Promise<ChangeInfo>;
+  decideChange?(id: string, input: { decision: "approve" | "reject"; digest: string; fields?: Record<string, string>; placement?: "here" }): Promise<ChangeInfo>;
   /** The writes this account may call as Changes, with their argument schema and owner fields (`capabilities.changeFields`; see supportsChangeFields). Management-preset key. */
   listChangeTools?(): Promise<ChangeTool[]>;
   /** Restores the Agent revision before an applied Agent definition change; `revision_conflict` once the Agent moved. */

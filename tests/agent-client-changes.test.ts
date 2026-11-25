@@ -60,8 +60,8 @@ test("the contract's Change vocabulary matches the server constants and the SDK 
   expect(contract.capabilities).toMatchObject({ changes: true, hostApprovals: true });
   expect(contract.changes.states).toEqual([...AGENT_API_CHANGES.states]);
   expect(contract.changes.keys).toEqual(Object.keys(change).filter(key => key !== "failure" && key !== "runId").sort());
-  expect(contract.changes.decideFields).toEqual(["decision", "digest", "fields"]);
+  expect(contract.changes.decideFields).toEqual(["decision", "digest", "fields", "placement"]);
   expect(contract.runViewOptionalKeys).toEqual(["changes"]);
   expect(contract.revision).toBe(4);
-  expect(contract.errors.map((item: { code: string }) => item.code)).toHaveLength(16); // no new error code
+  expect(contract.errors.map((item: { code: string }) => item.code)).toHaveLength(17); // no new error code
 });

@@ -92,6 +92,7 @@ const TOOL_SPECS: McpToolSpec[] = [
     name: { type: "string", minLength: 1, maxLength: 120 }, model: { type: "string", minLength: 1, maxLength: 200 },
     instructions: { type: "string", minLength: 1, maxLength: 64000 }, idempotencyKey: { type: "string", minLength: 1, maxLength: 200 },
     access: { type: "string", enum: ["off", "registered", "public"] }, a2aPublished: { type: "boolean" },
+    placement: { type: "string", minLength: 1, maxLength: 80, description: "placement: only a machine name the application listed for you; omit to create on this engine. Used by the owner's conversation proposal only." },
     ...agentConfigurationProperties,
   }, required: ["name", "idempotencyKey"], additionalProperties: false } },
   { name: "update_agent", description: "Update an owned Agent's name/model/instructions/resources/workspaceDirectories/limits/continuousTask/a2aPublished with an expected revision. Preview with dryRun. Capability-widening keys wait for the owner's confirmation (or an interactive `voxloom my agent configure` CLI session). In a conversation, a change to instructions is proposed too and applied only after the owner approves the full text. Never retries a conflict.", inputSchema: { type: "object", properties: {
@@ -217,14 +218,18 @@ const TOOL_SPECS: McpToolSpec[] = [
     readOnly: { type: "boolean" }, allowPrivate: { type: "boolean" },
     timeoutMs: { type: "integer", minimum: 1000, maximum: 300000 },
   }, required: ["serverId", "label", "url", "secretHeaderNames"], additionalProperties: false } },
-  { name: "add_stdio_mcp_server", description: "Personal host-env mode only. Add one local stdio MCP server (spawns command with args on the host). Put secret env variable NAMES in secretEnvNames only — never pass secret env values in env or args; the owner fills them in the app approval form. Needs the owner's confirmation.", inputSchema: { type: "object", properties: {
+  { name: "add_stdio_mcp_server", description: "Personal host-env mode only. Add one local stdio MCP server (spawns command with args on the host). command may be a bare name (resolved on the host PATH); omit cwd (the host runs the server in its own per-server directory). NEVER ask the user for an absolute path, and never ask them to save a key or credential into a file: a secret value goes in secretEnvNames (the env variable NAMES) and a credential FILE (for example GOOGLE_APPLICATION_CREDENTIALS or any *_FILE / *_PATH variable) goes in secretFiles as { name, env }: name is a short file name you choose, env the variable the server reads. The owner types or pastes each secret into the app approval form, the host stores it and sets the variable itself, and you refer to a secret only by its name. Never pass secret values or secret file paths in env or args. Needs the owner's confirmation.", inputSchema: { type: "object", properties: {
     serverId: { type: "string", minLength: 1, maxLength: 128 },
     label: { type: "string", minLength: 1, maxLength: 200 },
     command: { type: "string", minLength: 1, maxLength: 1024 },
     args: { type: "array", maxItems: 64, items: { type: "string", maxLength: 4096 } },
-    cwd: { type: "string", minLength: 1, maxLength: 2048 },
+    cwd: { type: "string", minLength: 1, maxLength: 2048, description: "Optional. Omit it: the host picks the directory. A relative path is resolved inside that directory; an absolute path is used as given." },
     env: { type: "object", additionalProperties: { type: "string", maxLength: 4096 } },
     secretEnvNames: { type: "array", maxItems: 8, items: { type: "string", minLength: 1, maxLength: 64 } },
+    secretFiles: { type: "array", maxItems: 8, description: "Credential files the owner supplies in the approval form; the host stores each and sets env to its path when the server starts.", items: { type: "object", properties: {
+      name: { type: "string", minLength: 1, maxLength: 64, pattern: "^[A-Za-z0-9._-]{1,64}$", description: "A short file name you choose; how you refer to this secret." },
+      env: { type: "string", minLength: 1, maxLength: 64, description: "The environment variable the server reads the file path from." },
+    }, required: ["name", "env"], additionalProperties: false } },
     readOnly: { type: "boolean" },
     timeoutMs: { type: "integer", minimum: 1000, maximum: 300000 },
   }, required: ["serverId", "label", "command"], additionalProperties: false } },
@@ -255,6 +260,9 @@ const TOOL_SPECS: McpToolSpec[] = [
     }, additionalProperties: false },
   }, required: ["serverId"], additionalProperties: false } },
   { name: "remove_mcp_server", description: "Remove one MCP server from the principal's scope. Narrowing is direct; management preset only.", inputSchema: { type: "object", properties: {
+    serverId: { type: "string", minLength: 1, maxLength: 128 },
+  }, required: ["serverId"], additionalProperties: false } },
+  { name: "rotate_mcp_server_credentials", description: "Replace every credential of one MCP server (bearer token, secret headers, secret env variables, secret files). Nothing secret is an argument and you never ask for or handle a key or file path: the owner types or pastes each new value into the approval form in the app, and the server's credentials are replaced only after they approve. Not for OAuth servers (use start_mcp_oauth).", inputSchema: { type: "object", properties: {
     serverId: { type: "string", minLength: 1, maxLength: 128 },
   }, required: ["serverId"], additionalProperties: false } },
   { name: "list_knowledge_bases", description: "Knowledge sources and bases currently visible to the principal, with their queryable refs.", inputSchema: { type: "object", properties: {}, additionalProperties: false } },
@@ -642,7 +650,7 @@ export type ControlDomain = "agents" | "knowledge" | "mcp" | "loops" | "tasks" |
 export const CONTROL_AREAS = ["agents", "skills", "models", "knowledge", "memory", "mcp", "schedules", "conversations", "account", "users", "groups", "channels", "installations", "platform", "exports"] as const;
 export type ControlArea = (typeof CONTROL_AREAS)[number];
 /** An input only the owner can supply, outside the model-visible arguments (design D4). The value never enters a record, view or log. */
-export interface OwnerField { name: string; label: string; secret: true }
+export interface OwnerField { name: string; label: string; secret: true; /** `file`: the value is the content of a file (multi-line, up to the file limit), which the host stores itself. */ kind?: "file" }
 export interface ControlToolSpec extends McpToolSpec {
   /** Which chat namespace (see {@link CHAT_NAMESPACES}) carries the tool when it is surfaced to chat. */
   domain: ControlDomain;
@@ -693,7 +701,7 @@ const DOMAINS: Record<string, ControlDomain> = {
   create_team: "agents", update_team: "agents", delete_team: "agents", check_team: "agents",
   publish_agent: "agents", unpublish_agent: "agents", list_models: "agents",
   list_library_skills: "agents", attach_agent_skills: "agents", detach_agent_skills: "agents", inspect_library_skill: "agents", install_library_skill: "agents", update_library_skill: "agents", remove_library_skill: "agents",
-  list_mcp_servers: "mcp", test_mcp_server: "mcp", add_mcp_server: "mcp", add_mcp_server_with_token: "mcp", add_mcp_server_with_headers: "mcp", add_stdio_mcp_server: "mcp", add_oauth_mcp_server: "mcp", start_mcp_oauth: "mcp", update_mcp_server: "mcp", remove_mcp_server: "mcp",
+  list_mcp_servers: "mcp", test_mcp_server: "mcp", add_mcp_server: "mcp", add_mcp_server_with_token: "mcp", add_mcp_server_with_headers: "mcp", add_stdio_mcp_server: "mcp", add_oauth_mcp_server: "mcp", start_mcp_oauth: "mcp", update_mcp_server: "mcp", remove_mcp_server: "mcp", rotate_mcp_server_credentials: "mcp",
   list_loops: "loops", control_loop: "loops", get_attention_policy: "loops", set_attention_policy: "loops",
   list_schedules: "loops", create_schedule: "loops", update_schedule: "loops", pause_schedule: "loops", resume_schedule: "loops", delete_schedule: "loops", run_schedule_now: "loops",
   list_knowledge_bases: "knowledge", query_knowledge: "knowledge", preview_dingtalk_knowledge: "knowledge",
@@ -759,6 +767,7 @@ const REVERSALS: Record<string, Reversal> = {
   start_mcp_oauth: create(),
   update_mcp_server: inverse("update_mcp_server", "allowing write operations, private addresses, or widening tool permissions"),
   remove_mcp_server: confirm(),
+  rotate_mcp_server_credentials: confirm(),
   connect_account: create("revoking a connection"),
   [SET_SHARED_INSTRUCTIONS]: confirm(),
   // Schedules & Teams & Agent revisions
@@ -931,17 +940,40 @@ const ANNOTATIONS: Record<string, Pick<ControlToolSpec, "scope" | "effect" | "su
     } },
   add_stdio_mcp_server: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const, area: "mcp" as const,
     dynamicFields: (args: Record<string, unknown>) => {
-      const raw = args.secretEnvNames;
-      if (!Array.isArray(raw)) return [];
-      const seen = new Set<string>();
       const out: OwnerField[] = [];
-      for (const item of raw) {
-        if (typeof item !== "string") continue;
-        const t = item.trim();
-        if (t === "" || seen.has(t)) continue;
-        seen.add(t);
-        out.push({ name: `env:${t}`, label: `环境变量 ${t}`, secret: true as const });
-        if (out.length >= 8) break;
+      const seen = new Set<string>();
+      if (Array.isArray(args.secretEnvNames)) {
+        for (const item of args.secretEnvNames) {
+          if (typeof item !== "string") continue;
+          const t = item.trim();
+          if (t === "" || seen.has(t)) continue;
+          seen.add(t);
+          out.push({ name: `env:${t}`, label: `环境变量 ${t}`, secret: true as const });
+          if (out.length >= 8) break;
+        }
+      }
+      if (Array.isArray(args.secretFiles)) {
+        const names = new Set<string>();
+        for (const item of args.secretFiles) {
+          const name = typeof item === "object" && item !== null ? (item as { name?: unknown }).name : undefined;
+          if (typeof name !== "string" || names.has(name) || out.length >= 8) continue;
+          names.add(name);
+          out.push({ name: `file:${name}`, label: `密钥文件 ${name}`, secret: true as const, kind: "file" as const });
+        }
+      }
+      return out;
+    } },
+  rotate_mcp_server_credentials: { scope: "account" as const, effect: "write" as const, surfaces: CHAT_ONLY, firstClass: false as const, area: "mcp" as const,
+    // The host puts the server's secret slots into the frozen arguments (`parts`) when it builds the proposal; the fields are those slots.
+    dynamicFields: (args: Record<string, unknown>) => {
+      const parts = args.parts;
+      if (!Array.isArray(parts)) return [];
+      const out: OwnerField[] = [];
+      for (const part of parts) {
+        if (typeof part !== "object" || part === null) continue;
+        const { name, label, kind } = part as { name?: unknown; label?: unknown; kind?: unknown };
+        if (typeof name !== "string" || typeof label !== "string" || out.length >= 8) continue;
+        out.push({ name, label, secret: true as const, ...(kind === "file" ? { kind: "file" as const } : {}) });
       }
       return out;
     } },
@@ -990,7 +1022,7 @@ const AREA_OF: Record<string, ControlArea> = {
   list_knowledge_bases: "knowledge", query_knowledge: "knowledge", preview_dingtalk_knowledge: "knowledge", create_knowledge_base: "knowledge", get_knowledge_job: "knowledge", list_knowledge_jobs: "knowledge",
   cancel_knowledge_job: "knowledge", retry_knowledge_job: "knowledge", list_knowledge_shares: "knowledge", withdraw_knowledge_share: "knowledge",
   list_memories: "memory", get_memory: "memory", remember: "memory", recall_memory: "memory", memory_metrics: "memory", retire_memory: "memory", restore_memory: "memory", forget_memory: "memory", dream_report: "memory", dream_now: "memory",
-  list_mcp_servers: "mcp", test_mcp_server: "mcp", add_mcp_server: "mcp", add_mcp_server_with_token: "mcp", add_mcp_server_with_headers: "mcp", add_stdio_mcp_server: "mcp", add_oauth_mcp_server: "mcp", start_mcp_oauth: "mcp", update_mcp_server: "mcp", remove_mcp_server: "mcp",
+  list_mcp_servers: "mcp", test_mcp_server: "mcp", add_mcp_server: "mcp", add_mcp_server_with_token: "mcp", add_mcp_server_with_headers: "mcp", add_stdio_mcp_server: "mcp", add_oauth_mcp_server: "mcp", start_mcp_oauth: "mcp", update_mcp_server: "mcp", remove_mcp_server: "mcp", rotate_mcp_server_credentials: "mcp",
   list_loops: "schedules", control_loop: "schedules", get_attention_policy: "schedules", set_attention_policy: "schedules",
   list_schedules: "schedules", create_schedule: "schedules", update_schedule: "schedules", pause_schedule: "schedules", resume_schedule: "schedules", delete_schedule: "schedules", run_schedule_now: "schedules",
   list_conversations: "conversations", open_conversation: "conversations", set_conversation_state: "conversations", set_conversation_mode: "conversations", propose_channel_bind: "conversations",
@@ -1108,7 +1140,7 @@ export const TENANT_AGENT_TOOLS: ReadonlySet<string> = TENANT_TOOLS;
 /** A usage preset may execute and manage its own tasks, but never alter persistent definitions or publications. */
 export const MANAGEMENT_MCP_TOOLS: ReadonlySet<string> = new Set([
   "create_agent", "update_agent", "delete_agent", "restore_agent_revision", "create_team", "update_team", "delete_team", "publish_agent", "unpublish_agent", "attach_agent_skills", "detach_agent_skills", "list_library_skills", "install_library_skill", "update_library_skill", "remove_library_skill",
-  "add_mcp_server", "add_mcp_server_with_token", "add_mcp_server_with_headers", "add_stdio_mcp_server", "add_oauth_mcp_server", "start_mcp_oauth", "update_mcp_server", "remove_mcp_server",
+  "add_mcp_server", "add_mcp_server_with_token", "add_mcp_server_with_headers", "add_stdio_mcp_server", "add_oauth_mcp_server", "start_mcp_oauth", "update_mcp_server", "remove_mcp_server", "rotate_mcp_server_credentials",
   "create_schedule", "update_schedule", "pause_schedule", "resume_schedule", "delete_schedule", "run_schedule_now",
   "create_knowledge_base", "cancel_knowledge_job", "retry_knowledge_job", "withdraw_knowledge_share",
   "export_agent_to_operator", "withdraw_agent_export",

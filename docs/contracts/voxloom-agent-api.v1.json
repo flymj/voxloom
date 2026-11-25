@@ -211,6 +211,7 @@
     "a2aInvites": true,
     "accountEvents": true,
     "activity": true,
+    "agentPlacement": true,
     "approvals": true,
     "bundles": true,
     "changeFields": true,
@@ -243,15 +244,23 @@
     "decideFields": [
       "decision",
       "digest",
-      "fields"
+      "fields",
+      "placement"
     ],
     "fieldKeys": [
       "label",
       "name",
       "secret"
     ],
+    "fieldKinds": [
+      "file"
+    ],
+    "fieldOptionalKeys": [
+      "kind"
+    ],
     "fieldValueMaxChars": 8192,
     "fieldsMax": 8,
+    "fileValueMaxBytes": 65536,
     "itemActions": [
       "set",
       "add",
@@ -288,6 +297,7 @@
     "optionalAgentKey": "agent",
     "optionalKeys": [
       "failure",
+      "placement",
       "runId"
     ],
     "origins": [
@@ -299,6 +309,9 @@
       "max": 200
     },
     "pendingTtlMs": 600000,
+    "placementOverrides": [
+      "here"
+    ],
     "retentionMs": 86400000,
     "states": [
       "pending",
@@ -427,6 +440,10 @@
     {
       "code": "payload_too_large",
       "status": 413
+    },
+    {
+      "code": "placement_elsewhere",
+      "status": 409
     },
     {
       "code": "revision_conflict",

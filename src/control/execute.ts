@@ -37,7 +37,7 @@ export interface ControlProposal {
   summary: string;
   items: Array<{ key: string; label: string; before: string; after: string }>;
   /** The owner-supplied inputs the approval must collect (host-written from the catalog's declaration; never values). */
-  fields?: Array<{ name: string; label: string; secret: true }>;
+  fields?: Array<{ name: string; label: string; secret: true; kind?: "file" }>;
 }
 
 export interface ControlContext {
@@ -564,6 +564,12 @@ export async function executeControlTool(name: string, args: Record<string, unkn
         if (context.allowStdioMcp !== true) return toolError("unavailable", "Local stdio MCP servers are only available in personal host-env mode.");
         const { executeAddStdioMcpServer } = await import("./mcp-chat-tools.ts");
         return executeAddStdioMcpServer(args, context.ownerFields, input => service.addStdioMcpServer(principal.userId, input));
+      }
+      case "rotate_mcp_server_credentials": {
+        if (principal.guest === true) return toolError("scope_required", "Rotating MCP credentials requires a management-preset credential.");
+        if (context.ownerConfirmed !== true || context.ownerFields === undefined) return toolError("fields_required", "This operation needs a value only the owner can supply; finish it in the app.");
+        const { executeRotateMcpServerCredentials } = await import("./mcp-rotate-tool.ts");
+        return executeRotateMcpServerCredentials(args, context.ownerFields, context);
       }
       case "add_oauth_mcp_server": {
         if (principal.guest === true) return toolError("scope_required", "Adding an MCP server requires a management-preset credential.");

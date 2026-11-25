@@ -9,7 +9,7 @@ export const API_REVISION = 4;
 /** Closed error code set of v1: removing or renaming one needs v2, additions bump the revision. */
 export const ERROR_CODES = [
   "unauthorized", "not_found", "invalid_request", "payload_too_large", "unsupported_media_type", "method_not_allowed", "not_granted",
-  "idempotency_conflict", "revision_conflict", "confirmation_required", "confirmation_mismatch", "scope_required", "conversation_busy", "events_expired",
+  "idempotency_conflict", "revision_conflict", "confirmation_required", "confirmation_mismatch", "placement_elsewhere", "scope_required", "conversation_busy", "events_expired",
   "unavailable", "internal_error",
 ] as const;
 export type ErrorCode = typeof ERROR_CODES[number];

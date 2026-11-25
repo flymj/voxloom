@@ -335,6 +335,9 @@ function mcpGuestReceiptRef(origin: string, taskId: string): string {
 export class CredentialStore {
   private constructor(private readonly path: string) {}
 
+  /** The directory that holds this store's file (the tenant root): where host-held secret files live, never inside an Agent workspace. */
+  directory(): string { return dirname(this.path); }
+
   static open(path: string): CredentialStore {
     const parent = dirname(path);
     mkdirSync(parent, { recursive: true, mode: 0o700 });
