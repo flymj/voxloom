@@ -144,7 +144,7 @@ test("two real engines, one person: replica, mention across engines, post from t
   const logA = await logOf(a, groupId);
   const logB = await logOf(b, groupId);
   expect(JSON.stringify(logB)).toBe(JSON.stringify(logA));
-  const tail = logA.filter(event => event.seq > before);
+  const tail = logA.filter(event => event.seq > before && event.type !== "engine.advertised"); // engines say where they can be reached once linked (G6)
   expect(tail.map(event => event.type)).toEqual(["message.posted", "turn.granted", "message.posted", "turn.ended"]);
   expect(tail[2]).toMatchObject({ author: { kind: "agent", agentId: beta.agentId, engineId: b.meta.engine!.id }, body: { text: "Beta read the transcript and says hello" } });
   expect(tail[3]).toMatchObject({ body: { outcome: "replied", messageSeq: tail[2]!.seq } });
@@ -160,7 +160,7 @@ test("two real engines, one person: replica, mention across engines, post from t
   expect(JSON.stringify(await logOf(b, groupId))).toBe(JSON.stringify(await logOf(a, groupId)));
 
   // A management change on the replica is refused with the home named; a pending post can be withdrawn only while pending.
-  await expect(b.client.updateGroup!(groupId, { name: "nope" })).rejects.toMatchObject({ code: "placement_elsewhere" });
+  await expect(b.client.deleteGroup!(groupId)).rejects.toMatchObject({ code: "placement_elsewhere" }); // (G6: settings and roles of an admin are proposals now; deleting the group is not)
 
   // The home moves to B: one total order continues there; A is re-pointed with a token the new home minted.
   await until(async () => (await a.client.getGroup!(groupId)).presence!.engines[0]!.state === "connected", "B connected");
