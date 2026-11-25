@@ -135,9 +135,10 @@ describe("model door: search, invoke and a secret field", () => {
     const confirmInvoked = await run.admin.invoke("invoke", { tool: "forget_memory", args: { candidateId: "m2", expectedRevision: 2 } }, ctx());
     expect(confirmDirect).toMatchObject({ ok: true, payload: { status: "awaiting_user_approval" } });
     expect(confirmInvoked).toEqual(confirmDirect);
-    const refusedDirect = await run.admin.invoke("update_agent", { ref: `${A}/x`, expectedRevision: 1, limits: {} }, ctx());
+    // limits became a chat key (426dd922), so refuse a field the chat surface still leaves to its own tool.
+    const refusedDirect = await run.admin.invoke("update_agent", { ref: `${A}/x`, expectedRevision: 1, skills: [] }, ctx());
     expect(refusedDirect).toMatchObject({ ok: false, code: "invalid_arguments" });
-    expect(await run.admin.invoke("invoke", { tool: "update_agent", args: { ref: `${A}/x`, expectedRevision: 1, limits: {} } }, ctx())).toEqual(refusedDirect);
+    expect(await run.admin.invoke("invoke", { tool: "update_agent", args: { ref: `${A}/x`, expectedRevision: 1, skills: [] } }, ctx())).toEqual(refusedDirect);
   });
 
   test("search answers through the port with the callable tools", async () => {
