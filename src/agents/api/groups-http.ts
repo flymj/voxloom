@@ -10,6 +10,7 @@ import { AGENT_API_GROUPS, AgentApiError } from "./contract.ts";
 import { parseEventCursor } from "./account-events.ts";
 import { checkOutboundUrl } from "../../accounts/personal-tools/net-policy.ts";
 import type { AgentAttestation, HomeDelivery } from "../../groups/service.ts";
+import { handleBlobRequest } from "../../groups/blob-http.ts";
 
 const SECURITY_HEADERS = { "cache-control": "no-store", "x-content-type-options": "nosniff" } as const;
 const json = (body: unknown, status = 200): Response => Response.json(body, { status, headers: SECURITY_HEADERS });
@@ -48,7 +49,7 @@ function routingOf(value: unknown): GroupRouting {
   return { policy: value.policy as GroupRouting["policy"], ...(value.facilitator === undefined ? {} : { facilitator: agentRefOf(value.facilitator, "routing.facilitator") }) };
 }
 
-function settingsOf(value: unknown): { chain?: { maxRuns?: number; maxRunsPerAgent?: number }; waiting?: { ownerTimeoutSeconds?: number }; home?: string | null; history?: "all" | "from_join"; memory?: "may_be_learnt" | "stays_here" } {
+function settingsOf(value: unknown): { chain?: { maxRuns?: number; maxRunsPerAgent?: number }; waiting?: { ownerTimeoutSeconds?: number }; home?: string | null; history?: "all" | "from_join"; memory?: "may_be_learnt" | "stays_here"; files?: unknown } {
   if (!isRecord(value) || Object.keys(value).some(key => !AGENT_API_GROUPS.settingsKeys.includes(key as never))) throw invalid(`settings may carry ${AGENT_API_GROUPS.settingsKeys.join(", ")}.`);
   const out: ReturnType<typeof settingsOf> = {};
   if (value.chain !== undefined) {
@@ -67,6 +68,7 @@ function settingsOf(value: unknown): { chain?: { maxRuns?: number; maxRunsPerAge
   if (value.home !== undefined) { if (value.home !== null && typeof value.home !== "string") throw invalid("settings.home must be a string or null."); out.home = value.home as string | null; }
   if (value.history !== undefined) { if (value.history !== "all" && value.history !== "from_join") throw invalid("settings.history must be all or from_join."); out.history = value.history; }
   if (value.memory !== undefined) { if (value.memory !== "may_be_learnt" && value.memory !== "stays_here") throw invalid("settings.memory must be may_be_learnt or stays_here."); out.memory = value.memory; }
+  if (value.files !== undefined) out.files = value.files;
   return out;
 }
 
@@ -158,6 +160,19 @@ export async function handleGroupsRoute(context: GroupsRouteContext): Promise<Re
       }) });
     }
     const action = rest[2];
+    // G4: the blob of a group (own door: the person's engine; the same calls between engines are in the group link).
+    if ((rest.length === 4 || (rest.length === 5 && rest[4] === "meta")) && action === "blobs") {
+      noQuery();
+      if (!/^[0-9a-f]{64}$/u.test(rest[3] ?? "")) throw new AgentApiError("invalid_request", "The blob name must be the 64 lowercase hex characters of its SHA-256.", "invalid_sha256");
+      return await handleBlobRequest(request, service, { kind: "account", accountId }, groupId, rest[3]!, rest.length === 5);
+    }
+    if (rest.length === 6 && action === "messages" && rest[4] === "attachments") {
+      only("DELETE");
+      noQuery();
+      const seq = Number(rest[3]);
+      if (!/^[0-9a-f]{64}$/u.test(rest[5] ?? "") || !Number.isSafeInteger(seq) || seq < 1) throw new AgentApiError("not_found", "Attachment not found.", "attachment_not_found");
+      return json(service.removeFile(accountId, groupId, seq, rest[5]!));
+    }
     if (rest.length === 3 && action === "members") {
       only("POST");
       noQuery();
@@ -204,12 +219,12 @@ export async function handleGroupsRoute(context: GroupsRouteContext): Promise<Re
     if (rest.length === 3 && action === "messages") {
       only("POST");
       noQuery();
-      const body = await context.body(["eventId", "text", "mentions", "replyTo"]);
+      const body = await context.body(["eventId", "text", "mentions", "replyTo", "attachments"]);
       if (typeof body.eventId !== "string") throw invalid("eventId must be a string.");
       if (typeof body.text !== "string") throw invalid("text must be a string.");
       if (body.replyTo !== undefined && typeof body.replyTo !== "string") throw invalid("replyTo must be an eventId.");
       const mentions: Mention[] | undefined = body.mentions === undefined ? undefined : agentListOf(body.mentions, 0);
-      const { event, replayed, pending } = service.post(accountId, groupId, { eventId: body.eventId, text: body.text, ...(mentions === undefined ? {} : { mentions }), ...(body.replyTo === undefined ? {} : { replyTo: body.replyTo }) });
+      const { event, replayed, pending } = service.post(accountId, groupId, { eventId: body.eventId, text: body.text, ...(mentions === undefined ? {} : { mentions }), ...(body.replyTo === undefined ? {} : { replyTo: body.replyTo }), attachments: body.attachments });
       // A post accepted by an engine that is not the home waits in its outbox: 202, `event.seq` is 0 and `pending` names it.
       return json({ event, replayed, ...(pending === undefined ? {} : { pending }) }, pending !== undefined ? 202 : replayed ? 200 : 201);
     }

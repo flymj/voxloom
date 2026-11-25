@@ -5,7 +5,7 @@
  * JSON `docs/contracts/voxloom-agent-api.v1.json` must equal its output (tests/agent-api-contract.test.ts).
  */
 import {
-  AGENT_API_ACCOUNT_EVENTS, AGENT_API_ACTIVITY, AGENT_API_BUNDLE, AGENT_API_CAPABILITIES, AGENT_API_CHANGES, AGENT_API_CONTEXT_KINDS, AGENT_API_ERROR_BODY, AGENT_API_ERRORS, AGENT_API_GROUPS, AGENT_API_GROUP_LINKS, AGENT_API_GROUP_MEMORY, AGENT_API_LIBRARY_SKILLS, AGENT_API_LIMITS, AGENT_API_META, AGENT_API_MODELS, AGENT_API_PATH, AGENT_API_PROVIDERS, AGENT_API_ROUTES, AGENT_API_SCHEDULES, AGENT_API_SSE, AGENT_API_VERSION,
+  AGENT_API_ACCOUNT_EVENTS, AGENT_API_ACTIVITY, AGENT_API_BUNDLE, AGENT_API_CAPABILITIES, AGENT_API_CHANGES, AGENT_API_CONTEXT_KINDS, AGENT_API_ERROR_BODY, AGENT_API_ERRORS, AGENT_API_GROUPS, AGENT_API_GROUP_FILES, AGENT_API_GROUP_LINKS, AGENT_API_GROUP_MEMORY, AGENT_API_LIBRARY_SKILLS, AGENT_API_LIMITS, AGENT_API_META, AGENT_API_MODELS, AGENT_API_PATH, AGENT_API_PROVIDERS, AGENT_API_ROUTES, AGENT_API_SCHEDULES, AGENT_API_SSE, AGENT_API_VERSION,
 } from "../agents/api/contract.ts";
 import { agentPayload } from "../control/catalog.ts";
 import { SUBMIT_FILE_MAX_BYTES, SUBMIT_FILES_MAX, SUBMIT_FILES_MAX_TOTAL } from "../control/task-ops.ts";
@@ -41,7 +41,7 @@ export function buildAgentApiContract() {
     },
     // POST /runs body. `management` (revision 4): management-preset credential only (else `scope_required`); an owned or
     // granted Agent only; the run may then use the in-conversation control plane (voxloom_admin) if every other rule holds.
-    runRequest: { fields: ["agent", "context", "conversation", "files", "idempotencyKey", "input", "management"], management: { type: "boolean", requiresPreset: "management", refusalCode: "scope_required" } },
+    runRequest: { fields: ["agent", "context", "conversation", "files", "idempotencyKey", "images", "input", "management"], management: { type: "boolean", requiresPreset: "management", refusalCode: "scope_required" } },
     runViewKeys: sorted([...taskPayloadKeys(), "conversation"]),
     // Present only when the run's model proposed a Change (additive; `selfApprovals` stays as it was).
     runViewOptionalKeys: ["changes"],
@@ -50,6 +50,8 @@ export function buildAgentApiContract() {
     groups: JSON.parse(JSON.stringify(AGENT_API_GROUPS)),
     groupLinks: JSON.parse(JSON.stringify(AGENT_API_GROUP_LINKS)),
     groupMemory: JSON.parse(JSON.stringify(AGENT_API_GROUP_MEMORY)),
+    groupFiles: JSON.parse(JSON.stringify(AGENT_API_GROUP_FILES)),
+    runImages: JSON.parse(JSON.stringify(AGENT_API_LIMITS.images)),
     activity: Object.fromEntries(Object.entries(AGENT_API_ACTIVITY).map(([key, value]) => [key, Array.isArray(value) ? [...value] : value])),
     models: { rowKeys: [...AGENT_API_MODELS.rowKeys], optionalRowKeys: [...AGENT_API_MODELS.optionalRowKeys], responseKeys: [...AGENT_API_MODELS.responseKeys], optionalResponseKeys: [...AGENT_API_MODELS.optionalResponseKeys], max: AGENT_API_MODELS.max },
     providers: { responseKeys: [...AGENT_API_PROVIDERS.responseKeys], rowKeys: [...AGENT_API_PROVIDERS.rowKeys], discoverStatuses: [...AGENT_API_PROVIDERS.discoverStatuses] },

@@ -112,7 +112,7 @@ import { AGENT_CALL_LIMITS, DEFAULT_AGENT_CALL_LIMITS } from "./agent-call-limit
 import { AGENT_CALL_ERROR_CODES, AgentCallError, agentCallInvocationSchema, agentCallResultSchema, isTerminalCallState, type AgentCallErrorCode, type AgentCallOperation, type AgentCallResult, type DryRunBlockedWrite } from "./agent-call-protocol.ts";
 import { checkTeam as checkTeamFacts, type TeamCheckResult } from "./team-check.ts";
 import { resolveAdmissionTeam, type TeamAdmissionDeps } from "./team-admission.ts";
-import { buildPersonalAgentRun, callLimitsInstruction, loadTenantAgentDefinition, renderTeamInstruction, resolveDispatchModel, type PersonalAgentLoader, type PersonalTeamContext, type ResultDeliveryHint } from "./agent-run.ts";
+import { buildPersonalAgentRun, callLimitsInstruction, loadTenantAgentDefinition, renderTeamInstruction, modelTakesImages, resolveDispatchModel, type PersonalAgentLoader, type PersonalTeamContext, type ResultDeliveryHint } from "./agent-run.ts";
 import { PersonalControlError, PersonalControlStore, type PersonalRunScope } from "./control-store.ts";
 import { catalogAction, fail, guarded, shareLevelOfAction } from "./control-validation.ts";
 import { preparePersonalAction } from "./actions.ts";
@@ -1764,6 +1764,12 @@ export class PersonalToolsService implements PersonalHttpService {
   ownerMessageReceipt(userId: string, requestId: string, key: string): import("./owner-message.ts").Receipt | null {
     return this.#ownerMessages?.receipt(userId, requestId, key) ?? null;
   }
+  /** G4: whether the model the owner's Agent is configured with takes images (a group turn or a run gives it images only when it does). */
+  agentTakesImages(owner: string, ref: { ownerAccountId: string; agentId: string }): boolean {
+    if (this.#execution === null) return false;
+    const agent = (this.#execution.loadAgent ?? loadTenantAgentDefinition)(this.#execution.paths, { ownerAccountId: ref.ownerAccountId, agentId: ref.agentId, revision: 0 });
+    return agent !== null && agent !== undefined && agent.enabled && agent.kind === "local" && modelTakesImages(this.#execution.paths, owner, agent.modelId);
+  }
   twinMonitorModel(owner: string, agentId: string): MonitorModelResolution | null {
     if (this.#execution === null) return null;
     const agent = (this.#execution.loadAgent ?? loadTenantAgentDefinition)(this.#execution.paths, { ownerAccountId: owner, agentId, revision: 0 });
@@ -2302,10 +2308,15 @@ export class PersonalToolsService implements PersonalHttpService {
    * (same Agent, no other run in progress) and the admission run in one synchronous step, so two concurrent submits
    * cannot both pass it; the executor's one-live-run-per-session rule stays the backstop.
    */
-  async createTask(userId: string, input: PersonalTaskCreateInput, provider: "web" | "mcp" = "web", options?: { conversation?: string; agentApi?: { management: true }; groupChat?: { groupId: string; grantSeq?: number } }): Promise<PersonalTaskView> {
+  async createTask(userId: string, input: PersonalTaskCreateInput, provider: "web" | "mcp" = "web", options?: { conversation?: string; agentApi?: { management: true }; groupChat?: { groupId: string; grantSeq?: number }; /** Vision input of the run (the Agent API's `images`, a group turn's images); only a plain "mcp" admission carries it. */ images?: readonly RuntimeImageAttachment[] }): Promise<PersonalTaskView> {
     const { files: rawFiles, ...rest } = input;
     const files = rawFiles?.length ? taskFiles(rawFiles) : [];
     if (files.length > 0 && provider !== "mcp") fail("INVALID_INPUT");
+    let images: readonly RuntimeImageAttachment[] | undefined;
+    if (options?.images?.length) {
+      if (provider !== "mcp" || this.#rehearsal) fail("INVALID_INPUT");
+      try { images = taskImages(options.images); } catch { fail("INVALID_INPUT"); }
+    }
     const conversation = options?.conversation;
     // Recorded only by the Agent API door (task-ops submitTask); only a plain "mcp" admission can carry it.
     const agentApi = options?.agentApi;
@@ -2328,7 +2339,7 @@ export class PersonalToolsService implements PersonalHttpService {
       return { policy, source: { provider, connectionScope: (this.#rehearsal ? REHEARSAL_SCOPE_PREFIX : "") + (provider === "mcp" ? `mcp:${userId}` : `web:${userId}`),
         conversationId: conversation !== undefined ? apiConversationSourceId(conversation) : provider === "mcp" ? `mcp:${userId}` : userId, messageId,
         ...(agentApi === undefined ? {} : { agentApi }), ...(groupChat === undefined ? {} : { groupChat }) } };
-    }, session, undefined, undefined, files.length > 0 ? { files } : undefined);
+    }, session, undefined, images, files.length > 0 ? { files } : undefined);
   }
 
   /**

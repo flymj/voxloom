@@ -90,12 +90,14 @@ export function createGroupTurnPort(deps: { service: PersonalToolsService; agent
     }
   };
   return {
+    supportsImages: (accountId, agent) => service.agentTakesImages(accountId, agent),
     async start(input) {
       // A QCA Agent is no catalog Agent: it resolves only as the account's own connected target.
       if (agents.get(input.accountId, input.agent) === null && service.qcaGroupTarget(input.accountId, input.agent) !== null) return await qcaStart(input);
       try {
         const view = await submitTask(service, agents, { userId: input.accountId }, {
-          ref: input.agent, input: input.input, idempotencyKey: input.idempotencyKey, uploads: [], conversation: input.conversation, groupChat: { groupId: input.groupId, grantSeq: input.grantSeq },
+          ref: input.agent, input: input.input, idempotencyKey: input.idempotencyKey, uploads: input.files ?? [], conversation: input.conversation, groupChat: { groupId: input.groupId, grantSeq: input.grantSeq },
+          ...(input.images === undefined ? {} : { images: input.images }),
         });
         return { runId: view.request.requestId };
       } catch (error) {

@@ -8,6 +8,7 @@ import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { foldGroup } from "./rules.ts";
+import { GroupBlobs } from "./blobs.ts";
 import type { GroupEvent, GroupEventBody, GroupState, EventAuthor } from "./model.ts";
 import type { LinkedAccount, PersonLink, PersonLinkSignature, SignedPersonLink } from "./identity.ts";
 
@@ -56,18 +57,31 @@ export class GroupStore {
   readonly #states = new Map<string, GroupState>();
   readonly #signer: EventSigner | undefined;
 
-  constructor(db: Database, options: { signer?: EventSigner } = {}) {
+  readonly #blobs: GroupBlobs | null;
+
+  /** `blobRoot`: the directory holding `<groupId>/blobs/` (G4); without it this store holds no files and a group cannot take attachments. */
+  constructor(db: Database, options: { signer?: EventSigner; blobRoot?: string; now?: () => number } = {}) {
     this.#db = db;
     this.#signer = options.signer;
     db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
     db.exec(SCHEMA);
+    this.#blobs = options.blobRoot === undefined ? null : new GroupBlobs({ root: options.blobRoot, db, ...(options.now === undefined ? {} : { now: options.now }) });
   }
 
-  static open(file: string, options: { signer?: EventSigner } = {}): GroupStore {
+  static open(file: string, options: { signer?: EventSigner; now?: () => number } = {}): GroupStore {
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     const db = new Database(file, { create: true });
     try { chmodSync(file, 0o600); } catch { /* best effort */ }
-    return new GroupStore(db, options);
+    return new GroupStore(db, { ...options, blobRoot: dirname(file) });
+  }
+
+  /** The blob store of this engine (G4), or null when the store was opened without a directory for files. */
+  blobs(): GroupBlobs | null { return this.#blobs; }
+
+  /** `message.posted` events of a group whose body names the blob `sha256` (oldest first). */
+  messagesWithBlob(groupId: string, sha256: string): Array<Extract<GroupEvent, { type: "message.posted" }>> {
+    return (this.#db.query("SELECT * FROM group_events WHERE group_id=? AND type='message.posted' AND body_json LIKE ? ORDER BY seq").all(groupId, `%"sha256":"${sha256}"%`) as EventRow[])
+      .map(toEvent).filter((event): event is Extract<GroupEvent, { type: "message.posted" }> => event.type === "message.posted" && (event.body.attachments ?? []).some(item => item.sha256 === sha256));
   }
 
   close(): void { try { this.#db.close(); } catch { /* already closed */ } }

@@ -71,7 +71,40 @@ export interface GroupSettings {
    * decision). Absent in a log that never set it: read as `may_be_learnt`.
    */
   memory?: GroupMemorySetting;
+  /** G4: file limits and retention (see {@link filesOf}). */
+  files?: Partial<GroupFileSettings>;
 }
+/** G4: what a group allows to be attached. Absent in a log that never set it: read as the defaults. */
+export const FILE_RETENTIONS = ["forever", "90d", "30d"] as const;
+export type FileRetention = typeof FILE_RETENTIONS[number];
+export interface GroupFileSettings { maxFileBytes: number; quotaBytes: number; retention: FileRetention }
+const MIB = 1024 * 1024;
+export const FILE_SETTING_BOUNDS = {
+  maxFileBytes: { min: 64 * 1024, max: 100 * MIB, default: 25 * MIB },
+  quotaBytes: { min: 1 * MIB, max: 10 * 1024 * MIB, default: 1024 * MIB },
+  retention: { default: "forever" as FileRetention },
+} as const;
+export const DEFAULT_FILE_SETTINGS = (): GroupFileSettings => ({ maxFileBytes: FILE_SETTING_BOUNDS.maxFileBytes.default, quotaBytes: FILE_SETTING_BOUNDS.quotaBytes.default, retention: FILE_SETTING_BOUNDS.retention.default });
+export const filesOf = (settings: { files?: Partial<GroupFileSettings> }): GroupFileSettings => ({ ...DEFAULT_FILE_SETTINGS(), ...(settings.files ?? {}) });
+export const RETENTION_MS: Record<FileRetention, number | null> = { forever: null, "90d": 90 * 86_400_000, "30d": 30 * 86_400_000 };
+
+/** G4: one file or image of a message. `mediaType`, `size`, `kind`, `width` and `height` are the engine's reading of the bytes, never the client's word. */
+export interface Attachment {
+  sha256: string;
+  /** Sanitised: no path separators or control characters, at most 255 characters. */
+  name: string;
+  mediaType: string;
+  size: number;
+  kind: "image" | "file";
+  width?: number;
+  height?: number;
+  /** Optional client-made WebP preview (base64, at most {@link ATTACHMENT_LIMITS.thumbMaxBytes} bytes decoded). The engine never makes one. */
+  thumb?: string;
+  /** The poster marks it private: no note that rests on this message may be promoted into an Agent's long-term memory (G3 confidentiality gate). */
+  private?: boolean;
+}
+export const ATTACHMENT_LIMITS = { perMessageMax: 10, nameMaxChars: 255, thumbMaxBytes: 48 * 1024, thumbMaxSide: 1024, sha256Pattern: "^[0-9a-f]{64}$" } as const;
+
 export const GROUP_MEMORY_SETTINGS = ["may_be_learnt", "stays_here"] as const;
 export type GroupMemorySetting = typeof GROUP_MEMORY_SETTINGS[number];
 export const groupMemoryOf = (settings: Pick<GroupSettings, "memory">): GroupMemorySetting => settings.memory ?? "may_be_learnt";
@@ -131,8 +164,10 @@ export type GroupEventBody =
   | { type: "member.joined"; body: MemberJoinedBody }
   | { type: "member.left"; body: { member: MemberRef; reason: "left" | "owner_follows_agent" } }
   | { type: "member.removed"; body: { member: MemberRef; by: MemberRef; /** Members that left with it because they were only there for it (owner follows Agent). */ cascade: MemberRef[] } }
-  | { type: "message.posted"; body: { text: string; mentions: Mention[]; replyTo?: string; /** G2: an Agent's reply posted by its own engine names the grant it answers (the home checks the grant is open). */ grantSeq?: number; /** Reserved (G4). */ attachments?: never[] } }
+  | { type: "message.posted"; body: { text: string; mentions: Mention[]; replyTo?: string; /** G2: an Agent's reply posted by its own engine names the grant it answers (the home checks the grant is open). */ grantSeq?: number; /** G4: files and images (at most {@link ATTACHMENT_LIMITS.perMessageMax}); part of the signed body. */ attachments?: Attachment[] } }
   | { type: "message.edited"; body: { target: string; text: string } }
+  /** G4: the poster (or, for an Agent's message, its owner) or an admin removes an attachment of message `messageSeq`; every replica deletes the blob it holds. The message keeps a placeholder. */
+  | { type: "file.removed"; body: { sha256: string; messageSeq: number } }
   | { type: "message.deleted"; body: { target: string } }
   | { type: "turn.granted"; body: { agent: AgentRef; upToSeq: number; chainId: string; triggerSeq: number; reason: GrantReason } }
   /** The turn is parked until the Agent's owner decides or answers. Carries no run id: that is shown to the owner only (`GroupView.waiting`). The turn stays open (no new grant, the caps count it once) until `turn.ended`. */
@@ -151,9 +186,9 @@ export type GroupEventBody =
 
 export type GroupEvent = EventBase & GroupEventBody;
 export type GroupEventType = GroupEvent["type"];
-export const EVENT_TYPES: readonly GroupEventType[] = ["group.created", "group.deleted", "settings.changed", "member.joined", "member.left", "member.removed", "message.posted", "message.edited", "message.deleted", "turn.granted", "turn.waiting", "turn.ended", "home.moved", "pin.proposed", "pin.added", "pin.rejected", "pin.removed"];
+export const EVENT_TYPES: readonly GroupEventType[] = ["group.created", "group.deleted", "settings.changed", "member.joined", "member.left", "member.removed", "message.posted", "message.edited", "message.deleted", "file.removed", "turn.granted", "turn.waiting", "turn.ended", "home.moved", "pin.proposed", "pin.added", "pin.rejected", "pin.removed"];
 /** Named by the design, not produced in G1; a client must ignore a type it does not know. */
-export const RESERVED_EVENT_TYPES = ["member.invited", "member.declined", "role.changed", "reaction.set", "file.removed"] as const;
+export const RESERVED_EVENT_TYPES = ["member.invited", "member.declined", "role.changed", "reaction.set"] as const;
 
 /** Frames that exist only on the wire, never in the log (typing, streaming): no `id:` line, so a resume cursor never points at one. */
 export type LiveFrame =
@@ -220,7 +255,7 @@ export const humanMember = (accountId: string, engineId?: string): HumanRef => (
 
 export class GroupError extends Error {
   /** `code` is one of the Agent API's closed codes; `reason` is the machine reason clients match on (`details.toolCode`). */
-  constructor(readonly code: "invalid_request" | "not_found" | "not_granted" | "idempotency_conflict" | "revision_conflict" | "unavailable" | "payload_too_large" | "placement_elsewhere", readonly reason: string, message: string) {
+  constructor(readonly code: "invalid_request" | "not_found" | "not_granted" | "idempotency_conflict" | "revision_conflict" | "unavailable" | "payload_too_large" | "placement_elsewhere", readonly reason: string, message: string, /** Machine-readable numbers a client may use (for example `received` on an upload offset mismatch). */ readonly extra?: Record<string, unknown>) {
     super(message);
     this.name = "GroupError";
   }

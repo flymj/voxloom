@@ -2,6 +2,7 @@ import type { PersonalToolsService } from "../accounts/personal-tools/service.ts
 import type { PersonalAgentView, PersonalTaskView } from "../accounts/personal-tools/http-contract.ts";
 import { PersonalControlError } from "../accounts/personal-tools/control-validation.ts";
 import type { AgentDefinition } from "../domain.ts";
+import type { RuntimeImageAttachment } from "../intake/intake-model.ts";
 import { agentPayload, McpToolError, ownedAgentPayload, publishedAgentPayload, requireString, type McpPrincipal } from "./catalog.ts";
 
 /**
@@ -47,6 +48,36 @@ export function parseSubmitFiles(value: unknown): Array<{ filename: string; mime
   });
 }
 
+export const RUN_IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"] as const;
+export const RUN_IMAGES_MAX = 8;
+export const RUN_IMAGE_MAX_BYTES = 8 * 1024 * 1024;
+export const RUN_IMAGES_MAX_TOTAL = 20 * 1024 * 1024;
+
+/** Validates `POST /runs` `images` (`[{name, mediaType, contentBase64}]`) into the Runtime's image attachments: the Runtime's own limits (8, 8 MiB each, 20 MiB in all), png/jpeg/webp/gif, a plain file name. */
+export function parseRunImages(value: unknown): RuntimeImageAttachment[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > RUN_IMAGES_MAX) throw new McpToolError("invalid_arguments", `images must be an array of at most ${RUN_IMAGES_MAX} items.`);
+  let total = 0;
+  return value.map((item, index) => {
+    const entry = item as Record<string, unknown> | null;
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry) || Object.keys(entry).some(key => !["name", "mediaType", "contentBase64"].includes(key))) {
+      throw new McpToolError("invalid_arguments", `images[${index}] must be {name, mediaType, contentBase64}.`);
+    }
+    const name = requireString(entry.name, `images[${index}].name`, 1, 255);
+    if (/[\/\\\u0000-\u001f\u007f]/u.test(name) || name === "." || name === ".." || Buffer.byteLength(name, "utf8") > 255) throw new McpToolError("invalid_arguments", `images[${index}].name must not contain path separators.`);
+    const mime = requireString(entry.mediaType, `images[${index}].mediaType`, 1, 128);
+    if (!(RUN_IMAGE_TYPES as readonly string[]).includes(mime)) throw new McpToolError("invalid_arguments", `images[${index}].mediaType must be one of ${RUN_IMAGE_TYPES.join(", ")}.`);
+    const encoded = requireString(entry.contentBase64, `images[${index}].contentBase64`, 1, Number.MAX_SAFE_INTEGER);
+    // A flat pattern: the grouped one used for small files can exceed the regex engine's depth on a multi-megabyte string.
+    if (encoded.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/u.test(encoded)) throw new McpToolError("invalid_arguments", `images[${index}].contentBase64 must be valid base64.`);
+    const size = Buffer.from(encoded, "base64").byteLength;
+    if (size > RUN_IMAGE_MAX_BYTES) throw new McpToolError("payload_too_large", `images[${index}] exceeds 8 MiB.`);
+    total += size;
+    if (total > RUN_IMAGES_MAX_TOTAL) throw new McpToolError("payload_too_large", "images exceed 20 MiB in total.");
+    return { mime, filename: name, dataBase64: encoded };
+  });
+}
+
 export interface SubmitTaskInput {
   ref: { ownerAccountId: string; agentId: string };
   input: string;
@@ -62,13 +93,15 @@ export interface SubmitTaskInput {
   /** Set only by the group chat (src/groups): the turn is group-sourced. Requires `conversation`; never together with `management`. */
   groupChat?: { groupId: string; grantSeq?: number };
   uploads: Array<{ filename: string; mime: string; bytes: Uint8Array }>;
+  /** Vision input for the run (the Agent API's `images`, a group turn's images); the caller has checked the Agent's model takes images. Only for an Agent the caller owns or was granted. */
+  images?: readonly RuntimeImageAttachment[];
 }
 
 /** Admits a task for an authenticated or guest principal exactly as `submit_task` does: published entry or owned/granted Agent. */
 export async function submitTask(
   service: PersonalToolsService, agents: TaskOpsAgents, principal: TaskCaller, args: SubmitTaskInput,
 ): Promise<PersonalTaskView> {
-  const { ref, input, idempotencyKey, team, uploads, conversation, management, groupChat } = args;
+  const { ref, input, idempotencyKey, team, uploads, conversation, management, groupChat, images } = args;
   if (management === true && (principal.preset !== "management" || principal.anonymous === true || principal.guest === true)) {
     throw new McpToolError("scope_required", "management requires a management-preset credential.");
   }
@@ -79,6 +112,7 @@ export async function submitTask(
     if (conversation !== undefined) throw new McpToolError("invalid_arguments", "conversation is not supported when calling a published entry; call an Agent you own or were granted.");
     if (management === true) throw new McpToolError("invalid_arguments", "management is not supported when calling a published entry; call an Agent you own or were granted.");
     if (uploads.length > 0) throw new McpToolError("invalid_arguments", "files are not supported when calling a published entry; call an Agent you own or were granted.");
+    if ((images?.length ?? 0) > 0) throw new McpToolError("invalid_arguments", "images are not supported when calling a published entry; call an Agent you own or were granted.");
     if (principal.guest === true && (entry.audience !== "public" || !entry.anonymousExecution)) {
       throw new McpToolError("anonymous_execution_required", "This entry does not enable anonymous execution. Sign in with a personal mcp-scoped token.");
     }
@@ -99,6 +133,7 @@ export async function submitTask(
     }
   }
   const view = agents.get(principal.userId, ref);
+  if (view !== null && view.kind === "a2a" && (images?.length ?? 0) > 0) throw new McpToolError("invalid_arguments", "images are not supported for remote A2A Agents.");
   if (view !== null && view.kind === "a2a") {
     if (team !== undefined) throw new McpToolError("team_unavailable", "Remote A2A Agents do not support teams.");
     if (!view.a2aCardUrl) throw new McpToolError("not_found", "Remote A2A Agent has no card URL configured.");
@@ -135,7 +170,7 @@ export async function submitTask(
   try {
     const files = uploads.length === 0 ? [] : service.storeTaskFiles(principal.userId, idempotencyKey, uploads);
     const created = { agent: { ...ref, revision: view.revision }, input, idempotencyKey, ...(team === undefined ? {} : { team }), ...(files.length === 0 ? {} : { files }) };
-    const options = { ...(conversation === undefined ? {} : { conversation }), ...(management === true ? { agentApi: { management: true as const } } : {}), ...(groupChat === undefined ? {} : { groupChat }) };
+    const options = { ...(conversation === undefined ? {} : { conversation }), ...(management === true ? { agentApi: { management: true as const } } : {}), ...(groupChat === undefined ? {} : { groupChat }), ...(images === undefined || images.length === 0 ? {} : { images }) };
     return await (Object.keys(options).length === 0 ? service.createTask(principal.userId, created, "mcp") : service.createTask(principal.userId, created, "mcp", options));
   } catch (error) {
     if (error instanceof PersonalControlError && error.code === "CONFLICT") {

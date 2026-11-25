@@ -197,7 +197,8 @@ import {
 } from "../config/provisions.ts";
 import type { AccountWorkerPool } from "../accounts/worker-manager.ts";
 import { applyAgentModelDefault } from "./agent-model-defaults.ts";
-import { AgentApiHttp, isAgentBundleUpload } from "../agents/api/http.ts";
+import { AgentApiHttp, isAgentBundleUpload, isGroupBlobUpload, RUN_REQUEST_MAX_BYTES } from "../agents/api/http.ts";
+import { BLOB_CHUNK_MAX_BYTES } from "../groups/blobs.ts";
 import { AccountEventHub } from "../agents/api/account-events.ts";
 import { GroupService } from "../groups/service.ts";
 import { GroupStore } from "../groups/store.ts";
@@ -1662,11 +1663,11 @@ export async function startAdminConsole(options: {
       fetch: async (request, bunServer) => {
         // Informational only (login-link used_ip); test doubles may not implement requestIP.
         const peer = typeof bunServer?.requestIP === "function" ? bunServer.requestIP(request)?.address : undefined;
-        if (!isSkillLibraryUploadRequest(request) && !isKbCreatePath(new URL(request.url).pathname) && !isAgentBundleUpload(request, new URL(request.url).pathname) && request.body !== null) {
+        if (!isSkillLibraryUploadRequest(request) && !isKbCreatePath(new URL(request.url).pathname) && !isAgentBundleUpload(request, new URL(request.url).pathname) && !isGroupBlobUpload(request, new URL(request.url).pathname) && request.body !== null) {
           // The inbound MCP endpoint carries base64 task attachments (submit_task.files) and keeps its own, larger bound.
           const bodyPath = new URL(request.url).pathname;
           // host_skills.install may carry a small Skill package an executor read from the run's workspace (executor/skill-upload.ts).
-          const bodyLimit = bodyPath === MCP_INBOUND_PATH || bodyPath === `${AGENT_API_PATH}/runs` || /^\/api\/admin\/v1\/agents\/[^/]+\/host-skills$/u.test(bodyPath) ? MCP_MAX_REQUEST_BYTES : MAX_BODY_BYTES;
+          const bodyLimit = bodyPath === `${AGENT_API_PATH}/runs` ? RUN_REQUEST_MAX_BYTES : bodyPath === MCP_INBOUND_PATH || /^\/api\/admin\/v1\/agents\/[^/]+\/host-skills$/u.test(bodyPath) ? MCP_MAX_REQUEST_BYTES : MAX_BODY_BYTES;
           const declared = request.headers.get("content-length");
           if (declared !== null && (!Number.isSafeInteger(Number(declared)) || Number(declared) < 0 || Number(declared) > bodyLimit)) {
             return jsonResponse(413, { code: "payload_too_large", message: "Request body is too large." });
@@ -1803,7 +1804,9 @@ export async function startAdminConsole(options: {
           if (configured === undefined) continue;
           const { hostname, port, tls } = configured;
           const ingress = Bun.serve({
-            hostname, port, tls, maxRequestBodySize: MAX_BODY_BYTES, idleTimeout: 0,
+            hostname, port, tls, idleTimeout: 0,
+            // The group link of an ssh engine carries files in ranges of up to 8 MiB (src/groups/blob-http.ts); the A2A routes keep their own bounds.
+            maxRequestBodySize: configured === options.sshA2aIngress ? BLOB_CHUNK_MAX_BYTES + 64 * 1024 : MAX_BODY_BYTES,
             async fetch(request) {
               if (configured === options.sshA2aIngress && groupLinkHandler !== null) { const linked = await groupLinkHandler(request); if (linked !== null) return linked; }
               return await a2a.handle(request, configured.origin) ?? new Response(null, { status: 404 });

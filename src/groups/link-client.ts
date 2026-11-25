@@ -10,7 +10,7 @@ import { createPinnedTlsFetch } from "../accounts/personal-tools/a2a-tls.ts";
 import { readSse } from "../../sdk/agent-client/src/sse.ts";
 import { GROUP_LINK_PATH } from "./link-server.ts";
 import { LINK_DEFAULTS, type GroupLinkTimings, type GroupService, type GroupServiceOptions, type LinkState } from "./service.ts";
-import type { GroupEvent, GroupPresence, LiveFrame } from "./model.ts";
+import { GroupError, type Attachment, type GroupEvent, type GroupPresence, type LiveFrame } from "./model.ts";
 import type { ReplicaLink } from "./store.ts";
 
 export interface LinkStatus { state: LinkState; since: number; reason?: string }
@@ -35,6 +35,11 @@ const sleep = (ms: number, signal: AbortSignal): Promise<void> => new Promise(re
 });
 
 class Refused extends Error { constructor(readonly reason: string) { super(reason); } }
+/** The home refused a file for a reason that will not change by trying again (too large, over quota, not a member). */
+class BlobRefused extends Error { constructor(readonly reason: string) { super(reason); } }
+/** One range of a blob in either direction (the home accepts up to 8 MiB a request). */
+const BLOB_RANGE_BYTES = 4 * 1024 * 1024;
+const UNBOUNDED = { maxFileBytes: Number.MAX_SAFE_INTEGER, quotaBytes: Number.MAX_SAFE_INTEGER } as const;
 
 export class GroupLinkManager {
   readonly #service: GroupService;
@@ -219,8 +224,22 @@ export class GroupLinkManager {
     const store = this.#options.store;
     try {
       while (!connection.signal.aborted) {
-        const waiting = store.outbox(runner.groupId).filter(item => !item.inFlight).slice(0, 8);
+        let waiting = store.outbox(runner.groupId).filter(item => !item.inFlight).slice(0, 8);
         if (waiting.length === 0) { await this.#waitKick(runner, connection.signal); continue; }
+        // G4: the home logs a message only when it holds the files the message names, so they go first (resumable; a refusal that will not change drops the post).
+        for (const item of [...waiting]) {
+          const list = (item.body as { attachments?: Attachment[] }).attachments;
+          if (list === undefined || list.length === 0) continue;
+          try { for (const attachment of list) await this.#pushBlob(runner, link, fetcher, token, attachment, connection.signal); }
+          catch (error) {
+            if (!(error instanceof BlobRefused)) throw error;
+            store.removeOutbox(runner.groupId, item.eventId);
+            this.#problem(runner, null, `proposal ${item.eventId}: ${error.reason}`);
+            this.#service.linkChanged(runner.groupId);
+            waiting = waiting.filter(other => other.eventId !== item.eventId);
+          }
+        }
+        if (waiting.length === 0) continue;
         store.setInFlight(runner.groupId, waiting.map(item => item.eventId), true);
         let response: Response;
         try {
@@ -239,6 +258,51 @@ export class GroupLinkManager {
         for (const item of waiting) if (!answered.results.some(result => result.eventId === item.eventId)) store.setInFlight(runner.groupId, [item.eventId], false);
       }
     } catch { if (!connection.signal.aborted) connection.abort(); }
+  }
+
+  /** Sends one blob this engine holds to the home, from the offset the home already has. */
+  async #pushBlob(runner: Runner, link: ReplicaLink, fetcher: typeof fetch, token: string, attachment: Attachment, signal: AbortSignal): Promise<void> {
+    const blobs = this.#options.store.blobs();
+    if (blobs === null || blobs.facts(runner.groupId, attachment.sha256) === null) throw new BlobRefused("blob_missing");
+    const url = `${link.homeOrigin}${GROUP_LINK_PATH}/groups/${encodeURIComponent(runner.groupId)}/blobs/${attachment.sha256}`;
+    const headers = { authorization: `Bearer ${token}` };
+    const head = await fetcher(url, { method: "HEAD", headers, signal });
+    await head.body?.cancel().catch(() => undefined);
+    if (head.status === 401) throw new Refused("token_refused");
+    if (head.status === 200 && head.headers.get("x-blob-state") === "held") return;
+    let offset = head.status === 202 ? Number(head.headers.get("x-blob-received") ?? "0") || 0 : 0;
+    for (let attempts = 0; ; attempts += 1) {
+      const end = Math.min(attachment.size - 1, offset + BLOB_RANGE_BYTES - 1);
+      const body = await blobs.readRange(runner.groupId, attachment.sha256, offset, end);
+      const response = await fetcher(url, { method: "PUT", headers: { ...headers, "content-range": `bytes ${offset}-${end}/${attachment.size}`, "content-type": "application/octet-stream" }, body, signal });
+      const answer = await response.json().catch(() => null) as { state?: string; received?: number; details?: { toolCode?: string; received?: number } } | null;
+      if (response.status === 401) throw new Refused("token_refused");
+      if (response.status === 200 && answer?.state === "complete") return;
+      if (response.status === 202 && typeof answer?.received === "number") { offset = answer.received; continue; }
+      if (response.status === 409 && typeof answer?.details?.received === "number" && attempts < 4) { offset = answer.details.received; continue; }
+      if (response.status >= 400 && response.status < 500) throw new BlobRefused(answer?.details?.toolCode ?? `http_${response.status}`);
+      throw new Error(`blob upload: http_${response.status}`);
+    }
+  }
+
+  /** Fetches one blob from the home into this engine's store, from where an earlier attempt stopped; the store verifies the hash. */
+  async fetchBlob(groupId: string, sha256: string, size: number): Promise<void> {
+    const store = this.#options.store;
+    const link = store.link(groupId);
+    const token = this.#options.secrets?.get(groupId) ?? null;
+    const blobs = store.blobs();
+    if (link === null || token === null || blobs === null) throw new GroupError("unavailable", "blob_unavailable", "This engine has no link to the group's home.");
+    const fetcher = this.#fetchFor(link);
+    const url = `${link.homeOrigin}${GROUP_LINK_PATH}/groups/${encodeURIComponent(groupId)}/blobs/${sha256}`;
+    let offset = Math.min(blobs.partial(groupId, sha256), Math.max(0, size - 1));
+    for (let guard = 0; offset < size && guard < 64 * 1024; guard += 1) {
+      const end = Math.min(size - 1, offset + BLOB_RANGE_BYTES - 1);
+      const response = await fetcher(url, { method: "GET", headers: { authorization: `Bearer ${token}`, range: `bytes=${offset}-${end}` }, signal: AbortSignal.timeout(60_000) });
+      if (response.status === 404 || response.status === 410) { await response.body?.cancel().catch(() => undefined); throw new GroupError("not_found", "blob_unavailable", "The group's home no longer holds this file."); }
+      if (response.status !== 206) { await response.body?.cancel().catch(() => undefined); throw new GroupError("unavailable", "blob_unavailable", `The home answered ${response.status} for the file.`); }
+      const result = await blobs.receive(groupId, sha256, { start: offset, total: size, body: new Uint8Array(await response.arrayBuffer()), limits: UNBOUNDED });
+      offset = result.state === "complete" ? size : result.received;
+    }
   }
 
   /** Heartbeat every 20 s, and right after this copy applied something (the home hands the group over only to a copy that reports it is complete). */

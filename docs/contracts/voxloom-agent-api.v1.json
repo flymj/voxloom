@@ -234,6 +234,7 @@
     "deliverySteer": true,
     "events": "sse",
     "files": true,
+    "groupFiles": true,
     "groupMemory": true,
     "groups": true,
     "hostApprovals": true,
@@ -245,6 +246,7 @@
     "models": true,
     "providers": true,
     "qcaOutbound": true,
+    "runImages": true,
     "runs": true,
     "schedules": true,
     "steer": true,
@@ -485,6 +487,134 @@
     "maxFiles": 8,
     "maxTotalBytes": 2097152
   },
+  "groupFiles": {
+    "attachmentKeys": [
+      "kind",
+      "mediaType",
+      "name",
+      "sha256",
+      "size"
+    ],
+    "attachmentOptionalKeys": [
+      "height",
+      "private",
+      "thumb",
+      "width"
+    ],
+    "blobStates": [
+      "expired",
+      "held",
+      "partial",
+      "remote",
+      "removed"
+    ],
+    "capability": "groupFiles",
+    "chunkMaxBytes": 8388608,
+    "fileUsageKeys": [
+      "blobs",
+      "usedBytes"
+    ],
+    "imageTypes": [
+      "image/gif",
+      "image/jpeg",
+      "image/png",
+      "image/webp"
+    ],
+    "kinds": [
+      "file",
+      "image"
+    ],
+    "mediaTypes": [
+      "application/octet-stream",
+      "application/pdf",
+      "application/zip",
+      "image/gif",
+      "image/jpeg",
+      "image/png",
+      "image/webp",
+      "text/plain"
+    ],
+    "metaKeys": [
+      "sha256",
+      "state"
+    ],
+    "metaOptionalKeys": [
+      "height",
+      "kind",
+      "mediaType",
+      "received",
+      "size",
+      "width"
+    ],
+    "nameMaxChars": 255,
+    "orphanGraceMs": 86400000,
+    "perMessageMax": 10,
+    "postAttachmentKeys": [
+      "name",
+      "sha256"
+    ],
+    "postAttachmentOptionalKeys": [
+      "private",
+      "thumb"
+    ],
+    "removeResultKeys": [
+      "eventId",
+      "replayed",
+      "state"
+    ],
+    "removeStates": [
+      "pending",
+      "removed"
+    ],
+    "removedEvent": {
+      "eventId": "rmfile-<messageSeq>-<first 16 hex of sha256>",
+      "keys": [
+        "messageSeq",
+        "sha256"
+      ],
+      "type": "file.removed"
+    },
+    "retentionSweepEveryMs": 3600000,
+    "run": {
+      "fetchWaitMs": 20000,
+      "fileBytes": 524288,
+      "files": 8,
+      "filesTotalBytes": 2097152,
+      "imageBytes": 8388608,
+      "images": 8,
+      "imagesTotalBytes": 20971520
+    },
+    "settings": {
+      "defaultRetention": "forever",
+      "maxFileBytes": {
+        "default": 26214400,
+        "max": 104857600,
+        "min": 65536
+      },
+      "quotaBytes": {
+        "default": 1073741824,
+        "max": 10737418240,
+        "min": 1048576
+      },
+      "retentions": [
+        "30d",
+        "90d",
+        "forever"
+      ]
+    },
+    "settingsKeys": [
+      "maxFileBytes",
+      "quotaBytes",
+      "retention"
+    ],
+    "thumbMaxBytes": 49152,
+    "thumbMaxSide": 1024,
+    "uploadHeaders": {
+      "range": "Content-Range",
+      "received": "X-Blob-Received",
+      "state": "X-Blob-State"
+    }
+  },
   "groupLinks": {
     "addMembersFields": [
       "agents",
@@ -563,6 +693,18 @@
       {
         "method": "POST",
         "path": "/groups/:id/live"
+      },
+      {
+        "method": "HEAD",
+        "path": "/groups/:id/blobs/:sha256"
+      },
+      {
+        "method": "GET",
+        "path": "/groups/:id/blobs/:sha256"
+      },
+      {
+        "method": "PUT",
+        "path": "/groups/:id/blobs/:sha256"
       }
     ],
     "linkStates": [
@@ -617,6 +759,7 @@
       "replayed"
     ],
     "proposalTypes": [
+      "file.removed",
       "message.posted",
       "pin.added",
       "pin.proposed",
@@ -769,6 +912,7 @@
       "sig"
     ],
     "eventTypes": [
+      "file.removed",
       "group.created",
       "group.deleted",
       "home.moved",
@@ -867,6 +1011,7 @@
       "removed"
     ],
     "postFields": [
+      "attachments",
       "eventId",
       "mentions",
       "replyTo",
@@ -878,11 +1023,22 @@
       "already_delivered",
       "already_home",
       "already_member",
+      "already_removed",
+      "attachment_mismatch",
+      "attachment_not_found",
       "attestation_expired",
       "bad_attestation",
       "bad_signature",
+      "blob_expired",
+      "blob_missing",
+      "blob_not_found",
+      "blob_removed",
+      "blob_unavailable",
+      "blobs_unavailable",
       "body_too_large",
+      "chunk_too_large",
       "cursor_ahead",
+      "duplicate_attachment",
       "engine_key_mismatch",
       "engine_mismatch",
       "engine_not_listed",
@@ -892,9 +1048,12 @@
       "facilitator_not_member",
       "facilitator_required",
       "facilitator_unexpected",
+      "file_too_large",
       "grant_closed",
       "group_limit",
       "group_not_found",
+      "group_quota_exceeded",
+      "hash_mismatch",
       "home_is_self",
       "home_moved",
       "home_reachable",
@@ -902,6 +1061,8 @@
       "home_unsupported",
       "in_flight",
       "invalid_agents",
+      "invalid_attachment_name",
+      "invalid_attachments",
       "invalid_attestation",
       "invalid_author",
       "invalid_body",
@@ -909,6 +1070,7 @@
       "invalid_cursor",
       "invalid_decision",
       "invalid_event_id",
+      "invalid_files",
       "invalid_group_id",
       "invalid_history",
       "invalid_json",
@@ -919,13 +1081,17 @@
       "invalid_person_link",
       "invalid_pin_id",
       "invalid_proposals",
+      "invalid_range",
       "invalid_seq",
+      "invalid_sha256",
       "invalid_signatures",
       "invalid_sources",
       "invalid_text",
+      "invalid_thumb",
       "invalid_waiting",
       "is_home",
       "key_mismatch",
+      "length_required",
       "link_not_found",
       "member_limit",
       "member_not_found",
@@ -937,6 +1103,8 @@
       "not_member",
       "not_own_account",
       "not_owner",
+      "not_poster",
+      "offset_mismatch",
       "pending_not_found",
       "person_link_bad_signature",
       "person_link_malformed",
@@ -949,19 +1117,22 @@
       "pin_required",
       "pin_text_changed",
       "qca_unsupported",
+      "range_overruns_total",
       "replica_behind",
       "reply_missing",
       "same_engine",
       "single_needs_one_agent",
       "text_too_long",
+      "thumb_invalid",
+      "thumb_too_large",
       "token_refused",
+      "too_many_attachments",
       "type_not_proposable",
       "unknown_mention",
       "unknown_reply_target",
       "unsigned"
     ],
     "reservedEventTypes": [
-      "file.removed",
       "member.declined",
       "member.invited",
       "reaction.set",
@@ -978,6 +1149,7 @@
     ],
     "settingsKeys": [
       "chain",
+      "files",
       "history",
       "home",
       "memory",
@@ -1049,6 +1221,8 @@
       "agentCount",
       "createdAt",
       "creator",
+      "fileUsage",
+      "files",
       "groupId",
       "headSeq",
       "home",
@@ -1346,6 +1520,26 @@
     },
     {
       "method": "GET",
+      "path": "/groups/:id/blobs/:sha256",
+      "auth": true
+    },
+    {
+      "method": "HEAD",
+      "path": "/groups/:id/blobs/:sha256",
+      "auth": true
+    },
+    {
+      "method": "PUT",
+      "path": "/groups/:id/blobs/:sha256",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/groups/:id/blobs/:sha256/meta",
+      "auth": true
+    },
+    {
+      "method": "GET",
       "path": "/groups/:id/events",
       "auth": true
     },
@@ -1377,6 +1571,11 @@
     {
       "method": "POST",
       "path": "/groups/:id/messages",
+      "auth": true
+    },
+    {
+      "method": "DELETE",
+      "path": "/groups/:id/messages/:messageSeq/attachments/:sha256",
       "auth": true
     },
     {
@@ -1594,6 +1793,17 @@
       "stream_lost"
     ]
   },
+  "runImages": {
+    "max": 8,
+    "maxBytesEach": 8388608,
+    "maxBytesTotal": 20971520,
+    "mediaTypes": [
+      "image/gif",
+      "image/jpeg",
+      "image/png",
+      "image/webp"
+    ]
+  },
   "runRequest": {
     "fields": [
       "agent",
@@ -1601,6 +1811,7 @@
       "conversation",
       "files",
       "idempotencyKey",
+      "images",
       "input",
       "management"
     ],
