@@ -34,11 +34,11 @@ export const BUNDLE_KNOWLEDGE_MODES = ["none", "describe"] as const;
  */
 export const CLIENT_ERROR_CODES = ["unsupported"] as const;
 /** Group chat (`capabilities.groups`): what the server's contract lists. A client ignores a type it does not know. */
-export const GROUP_EVENT_TYPES = ["group.created", "group.deleted", "member.joined", "member.left", "member.removed", "message.deleted", "message.edited", "message.posted", "settings.changed", "turn.ended", "turn.granted", "turn.waiting"] as const;
+export const GROUP_EVENT_TYPES = ["group.created", "group.deleted", "home.moved", "member.joined", "member.left", "member.removed", "message.deleted", "message.edited", "message.posted", "settings.changed", "turn.ended", "turn.granted", "turn.waiting"] as const;
 /** Named by the design, not produced by this version. */
-export const GROUP_RESERVED_EVENT_TYPES = ["file.removed", "home.moved", "member.declined", "member.invited", "pin.added", "pin.removed", "reaction.set", "role.changed"] as const;
+export const GROUP_RESERVED_EVENT_TYPES = ["file.removed", "member.declined", "member.invited", "pin.added", "pin.removed", "reaction.set", "role.changed"] as const;
 /** Frames that exist only on the wire (no id, never replayed). */
-export const GROUP_LIVE_FRAME_TYPES = ["message.delta", "turn.typing"] as const;
+export const GROUP_LIVE_FRAME_TYPES = ["message.delta", "presence.changed", "turn.typing"] as const;
 export const GROUP_ROUTING_POLICIES = ["facilitator", "mention_only", "single"] as const;
 /** What a waiting turn waits its Agent's owner for (`turn.waiting.body.kind`, `GroupView.waiting[].kind`). */
 export const GROUP_WAIT_KINDS = ["approval", "input"] as const;

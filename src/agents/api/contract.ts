@@ -20,6 +20,18 @@ export const AGENT_API_ROUTES = [
   { method: "POST", path: "/groups/:id/messages", auth: true },
   { method: "GET", path: "/groups/:id/events", auth: true },
   { method: "POST", path: "/groups/:id/read", auth: true },
+  { method: "POST", path: "/groups/:id/links/:engineId/token", auth: true },
+  { method: "DELETE", path: "/groups/:id/pending/:eventId", auth: true },
+  { method: "POST", path: "/groups/:id/home/handoff", auth: true },
+  { method: "POST", path: "/groups/:id/home/takeover", auth: true },
+  { method: "GET", path: "/person-links", auth: true },
+  { method: "PUT", path: "/person-links", auth: true },
+  { method: "POST", path: "/person-links/sign", auth: true },
+  { method: "DELETE", path: "/person-links/:personId", auth: true },
+  { method: "GET", path: "/group-links", auth: true },
+  { method: "POST", path: "/group-links/attest", auth: true },
+  { method: "PUT", path: "/group-links/:groupId", auth: true },
+  { method: "DELETE", path: "/group-links/:groupId", auth: true },
   { method: "POST", path: "/managed-cloud/admit", auth: true },
   { method: "POST", path: "/managed-cloud/invoke", auth: true },
   { method: "POST", path: "/managed-cloud/review", auth: true },
@@ -242,10 +254,10 @@ export const AGENT_API_ACCOUNT_EVENTS = {
  */
 export const AGENT_API_GROUPS = {
   path: "/groups",
-  eventTypes: ["group.created", "group.deleted", "member.joined", "member.left", "member.removed", "message.deleted", "message.edited", "message.posted", "settings.changed", "turn.ended", "turn.granted", "turn.waiting"],
+  eventTypes: ["group.created", "group.deleted", "home.moved", "member.joined", "member.left", "member.removed", "message.deleted", "message.edited", "message.posted", "settings.changed", "turn.ended", "turn.granted", "turn.waiting"],
   /** Named by the design, not produced by this version. */
-  reservedEventTypes: ["file.removed", "home.moved", "member.declined", "member.invited", "pin.added", "pin.removed", "reaction.set", "role.changed"],
-  liveFrameTypes: ["message.delta", "turn.typing"],
+  reservedEventTypes: ["file.removed", "member.declined", "member.invited", "pin.added", "pin.removed", "reaction.set", "role.changed"],
+  liveFrameTypes: ["message.delta", "presence.changed", "turn.typing"],
   controlFrameTypes: ["ready"],
   eventKeys: ["at", "author", "body", "eventId", "groupId", "seq", "type"],
   /** Reserved: the author's engine signature (G5). Absent on every event of this version. */
@@ -266,8 +278,8 @@ export const AGENT_API_GROUPS = {
   createFields: ["agents", "home", "name", "routing"],
   patchFields: ["name", "routing", "settings"],
   postFields: ["eventId", "mentions", "replyTo", "text"],
-  summaryKeys: ["agentCount", "createdAt", "groupId", "headSeq", "lastActivityAt", "lastMessage", "memberCount", "name", "readSeq", "routing", "unread"],
-  viewKeys: ["activeTurns", "agentCount", "createdAt", "creator", "groupId", "headSeq", "lastActivityAt", "lastMessage", "memberCount", "members", "name", "readSeq", "routing", "settings", "unread", "waiting"],
+  summaryKeys: ["agentCount", "createdAt", "groupId", "headSeq", "isHome", "lastActivityAt", "lastMessage", "memberCount", "name", "readSeq", "routing", "unread"],
+  viewKeys: ["activeTurns", "agentCount", "createdAt", "creator", "groupId", "headSeq", "home", "isHome", "lastActivityAt", "lastMessage", "memberCount", "members", "name", "pending", "presence", "readSeq", "routing", "settings", "unread", "waiting"],
   memberKeys: ["displayName", "handle", "joinedSeq", "own", "ref", "role", "via"],
   /** Present on a member only when it is not an ordinary Agent: `agentKind: "qca"` marks a Qoder Cloud Agent its owner connected (its turns run in Qoder's cloud, called through the owner's Flybots). Absent means a local Agent or a person. */
   memberOptionalKeys: ["agentKind"],
@@ -277,9 +289,9 @@ export const AGENT_API_GROUPS = {
   turnEndedOptionalKeys: ["detail", "messageSeq", "reason"],
   turnDetailMaxChars: 300,
   /** The `details.toolCode` values a group route can carry. */
-  reasons: ["agent_disabled", "agent_not_found", "already_member", "cursor_ahead", "event_id_reused", "facilitator_not_member", "facilitator_required", "facilitator_unexpected", "group_limit", "group_not_found", "home_unsupported", "invalid_agents", "invalid_chain", "invalid_event_id", "invalid_history", "invalid_mentions", "invalid_name", "invalid_seq", "invalid_text", "invalid_waiting", "member_limit", "member_not_found", "not_member", "not_owner", "qca_unsupported", "single_needs_one_agent", "text_too_long", "unknown_mention", "unknown_reply_target"],
+  reasons: ["agent_disabled","agent_not_found","already_delivered","already_home","already_member","attestation_expired","bad_attestation","bad_signature","body_too_large","cursor_ahead","engine_key_mismatch","engine_mismatch","engine_not_listed","engine_not_member","engine_offline","event_id_reused","facilitator_not_member","facilitator_required","facilitator_unexpected","grant_closed","group_limit","group_not_found","home_is_self","home_moved","home_reachable","home_unreachable","home_unsupported","in_flight","invalid_agents","invalid_attestation","invalid_author","invalid_body","invalid_chain","invalid_cursor","invalid_event_id","invalid_group_id","invalid_history","invalid_json","invalid_link","invalid_mentions","invalid_name","invalid_person_link","invalid_proposals","invalid_seq","invalid_signatures","invalid_text","invalid_waiting","is_home","key_mismatch","link_not_found","member_limit","member_not_found","method_not_allowed","no_engine_identity","no_link_listener","not_admin","not_home","not_member","not_own_account","not_owner","pending_not_found","person_link_bad_signature","person_link_malformed","person_link_unsigned_engine","pin_required","qca_unsupported","replica_behind","reply_missing","same_engine","single_needs_one_agent","text_too_long","token_refused","type_not_proposable","unknown_mention","unknown_reply_target","unsigned"],
   /** Reasons a `turn.ended` carries (`unavailable` and `failed` outcomes). `waiting_for_approval` and `waiting_for_input` were given by engines before SDK 1.4.18 (the turn was cancelled); this engine parks the turn instead (`turn.waiting`) and never gives them. */
-  turnReasons: ["account_not_connected", "agent_unavailable", "chain_agent_runs", "chain_runs", "conversation_busy", "executor_unavailable", "not_member", "owner_timeout", "poll_failed", "qca_egress_denied", "qca_failed", "qca_needs_input", "qca_offline", "qca_start_failed", "qca_timeout", "qca_unknown_outcome", "removed", "run_failed", "start_failed", "timeout", "waiting_for_approval", "waiting_for_input"],
+  turnReasons: ["account_not_connected", "agent_unavailable", "chain_agent_runs", "chain_runs", "conversation_busy", "engine_offline", "executor_unavailable", "not_member", "owner_timeout", "poll_failed", "qca_egress_denied", "qca_failed", "qca_needs_input", "qca_offline", "qca_start_failed", "qca_timeout", "qca_unknown_outcome", "removed", "replica_behind", "run_failed", "start_failed", "timeout", "waiting_for_approval", "waiting_for_input"],
   limits: { nameMaxChars: 120, messageMaxChars: 16_000, membersMax: 32, agentsPerRequestMax: 16, mentionsMax: 16, groupsPerAccountMax: 200, eventIdPattern: "^[A-Za-z0-9._-]{8,64}$", chainRunsMax: 12, chainRunsPerAgentMax: 3 },
   /** An Agent's turns run in this Agent API conversation (a conversation belongs to one Agent, so the id ends with a digest of it). */
   conversationPattern: "^group\\.[A-Za-z0-9_-]{26}\\.[0-9a-f]{8}$",
@@ -287,11 +299,68 @@ export const AGENT_API_GROUPS = {
   backlogMax: 256,
   subscribersMax: 16,
 } as const;
+/**
+ * Group links (`capabilities.groupLinks`, G2): one person across several engines. `GET /meta` names this engine (`engine: {id, publicKey, fingerprint, link?}`).
+ * The client that holds the owner key of every engine wires them: a person link (each engine signs the statement for its own account), then
+ * members that live on another engine (each vouched for by a signed attestation of that engine), then, for each member engine, the home's address and
+ * the bearer token the home minted (`links[]` of the add-member answer, returned once) stored on that engine. After that the engines talk to each other
+ * over `linkPath` (engine to engine, bearer token scoped to one group, TLS certificate pinned): the home sequences, every member engine keeps a full
+ * copy, its own people's posts wait in an outbox while the home is away, and its Agents run on its own model. See docs/group-links-client-wiring.md.
+ */
+export const AGENT_API_GROUP_LINKS = {
+  capability: "groupLinks",
+  personLinkKeys: ["accounts", "personId"],
+  personLinkAccountKeys: ["accountId", "engineId"],
+  personLinkSignatureKeys: ["engineId", "publicKey", "signature"],
+  signedPersonLinkKeys: ["link", "signatures"],
+  personLinkAccountsMax: 8,
+  attestationKeys: ["body", "publicKey", "signature"],
+  attestationBodyKeys: ["agentId", "engineId", "expiresAt", "issuedAt", "kind", "name", "ownerAccountId"],
+  attestationKinds: ["local", "qca"],
+  attestationTtlMs: 600_000,
+  /** `POST /groups/:id/members` also takes `remote: [attestation]`; the answer then carries `links` for each member engine that had no token. */
+  addMembersFields: ["agents", "remote"],
+  linkGrantKeys: ["engineId", "expiresAt", "home", "token"],
+  homeAddressKeys: ["engineId", "origin", "publicKey"],
+  homeAddressOptionalKeys: ["certPin"],
+  putLinkFields: ["home", "token"],
+  linkTokenTtlMs: 30 * 24 * 60 * 60_000,
+  linkStates: ["connecting", "linked", "not_linked", "refused", "self", "unreachable"],
+  homeKeys: ["engineId", "isSelf", "reachable", "since", "state"],
+  homeOptionalKeys: ["problems", "reason"],
+  pendingKeys: ["at", "eventId", "text"],
+  presenceKeys: ["engines", "owners", "source"],
+  presenceEngineKeys: ["engineId", "since", "state"],
+  presenceStates: ["connected", "offline", "unknown"],
+  linkInfoKeys: ["groupId", "headSeq", "home", "pending"],
+  /** The engine-to-engine protocol on the SSH A2A listener. */
+  linkPath: "/api/group-link/v1",
+  linkRoutes: [
+    { method: "POST", path: "/groups/:id/join" },
+    { method: "GET", path: "/groups/:id/events" },
+    { method: "POST", path: "/groups/:id/proposals" },
+    { method: "POST", path: "/groups/:id/heartbeat" },
+    { method: "POST", path: "/groups/:id/live" },
+  ],
+  proposalTypes: ["message.posted", "turn.ended", "turn.waiting"],
+  proposalStatuses: ["logged", "rejected", "replayed"],
+  heartbeatMs: 20_000,
+  offlineAfterMs: 60_000,
+  /** A post accepted by an engine that is not the home answers 202 with `event.seq` 0 and `pending`. */
+  pendingPostStatus: 202,
+  /** The `details.toolCode` of a management change sent to an engine that is not the home (`placement_elsewhere`). */
+  notHomeReason: "not_home",
+} as const;
 export const AGENT_API_SSE = { runEvent: "run", errorEvent: "error", keepaliveMs: 8_000, pollMs: 250, statusMs: 1_000 } as const;
 
 export const AGENT_API_META = {
   keys: ["product", "version", "api", "capabilities"],
-  optionalKeys: ["hostEnvironment"],
+  optionalKeys: ["engine", "hostEnvironment"],
+  /** `engine` (capability `groupLinks`): this engine's identity. `link` is where other engines of the same person reach its group-link listener. */
+  engineKeys: ["fingerprint", "id", "publicKey"],
+  engineOptionalKeys: ["link"],
+  engineLinkKeys: ["origin"],
+  engineLinkOptionalKeys: ["certPin"],
   hostEnvironmentKeys: ["mode", "detectedTools"],
   hostEnvironmentModes: ["host", "isolated"],
   detectedToolKeys: ["id", "cli", "binary"],

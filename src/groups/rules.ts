@@ -8,8 +8,10 @@ import { agentActorId, type ChatActor } from "../chat/model.ts";
 import { mentionedAgents } from "../chat/mentions.ts";
 import {
   agentKey, DEFAULT_SETTINGS, GROUP_LIMITS, GroupError, OWNER_TIMEOUT_SECONDS, memberKey, sameAgent,
-  type AgentRef, type ChainSettings, type WaitingSettings, type GrantReason, type GroupEvent, type GroupRouting, type GroupSettings, type GroupState, type HumanRef, type Mention, type MemberRef, type MemberState,
+  type AgentRef, type EngineKey, type ChainSettings, type WaitingSettings, type GrantReason, type GroupEvent, type GroupRouting, type GroupSettings, type GroupState, type HumanRef, type Mention, type MemberRef, type MemberState,
 } from "./model.ts";
+
+import type { SignedPersonLink } from "./identity.ts";
 
 // ---- the reducer -------------------------------------------------------------------------------------------------------------
 
@@ -20,34 +22,48 @@ const withDefaults = (settings: GroupSettings): GroupSettings => ({ ...DEFAULT_S
 export function reduceGroup(state: GroupState | null, event: GroupEvent): GroupState {
   if (event.type === "group.created") {
     if (state !== null) throw new Error("group.created twice");
-    return { groupId: event.groupId, name: event.body.name, routing: event.body.routing, settings: withDefaults(event.body.settings), creator: event.body.creator, members: [], headSeq: event.seq, createdAt: event.at, deleted: false };
+    const engine = event.body.engine;
+    return { groupId: event.groupId, name: event.body.name, routing: event.body.routing, settings: withDefaults(event.body.settings), creator: event.body.creator, members: [], headSeq: event.seq, createdAt: event.at, deleted: false,
+      originEngineId: engine?.id ?? null, engines: engine === undefined ? {} : { [engine.id]: engine.publicKey } };
   }
   if (state === null) throw new Error(`${event.type} before group.created`);
   if (event.seq !== state.headSeq + 1) throw new Error(`group ${event.groupId}: seq ${event.seq} after ${state.headSeq}`);
-  const next: GroupState = { ...state, headSeq: event.seq, members: state.members.map(member => ({ ...member, via: [...member.via] })) };
+  const next: GroupState = { ...state, headSeq: event.seq, engines: { ...state.engines }, members: state.members.map(member => ({ ...member, via: [...member.via], aliases: [...member.aliases] })) };
   switch (event.type) {
     case "group.deleted": next.deleted = true; break;
     case "settings.changed": {
-      const { name, routing, settings } = event.body;
+      const { name, routing, settings, homeEngine } = event.body;
+      if (homeEngine !== undefined) { next.engines[homeEngine.id] ??= homeEngine.publicKey; next.originEngineId ??= homeEngine.id; }
       if (name !== undefined) next.name = name;
       if (routing !== undefined) next.routing = routing;
       if (settings !== undefined) next.settings = { ...next.settings, ...settings, chain: { ...next.settings.chain, ...(settings.chain ?? {}) }, waiting: { ...next.settings.waiting, ...(settings.waiting ?? {}) } };
       break;
     }
+    case "home.moved": {
+      next.engines[event.body.to.id] ??= event.body.to.publicKey;
+      next.settings = { ...next.settings, home: event.body.to.id };
+      break;
+    }
     case "member.joined": {
-      const { member, role, handle, displayName, ownerOf } = event.body;
+      const { member, role, handle, displayName, ownerOf, engine, sameAs } = event.body;
+      if (engine !== undefined) next.engines[engine.id] ??= engine.publicKey;
       if (next.members.some(item => memberKey(item.ref) === memberKey(member))) {
         // A human who was only there for an Agent and is now added in their own right keeps one entry, now `own`.
         const existing = next.members.find(item => memberKey(item.ref) === memberKey(member))!;
         if (member.kind === "human" && event.body.own === true) existing.own = true;
         break;
       }
-      next.members.push({ ref: member, handle, displayName, role, via: [], own: member.kind === "human" && event.body.own !== false && ownerOf === undefined, ...(member.kind === "agent" && event.body.agentKind === "qca" ? { agentKind: "qca" as const } : {}), joinedSeq: event.seq });
+      next.members.push({ ref: member, handle, displayName, role, via: [], aliases: [], own: member.kind === "human" && event.body.own !== false && ownerOf === undefined, ...(member.kind === "agent" && event.body.agentKind === "qca" ? { agentKind: "qca" as const } : {}), joinedSeq: event.seq });
       if (member.kind === "agent" && ownerOf !== undefined) {
-        const owner = next.members.find(item => memberKey(item.ref) === memberKey(ownerOf));
+        // `sameAs`: the owner is another account of a person who is already a member (a person link): one member, the account becomes its alias.
+        const person = sameAs === undefined ? undefined : humanHolder(next.members, sameAs.accountId);
+        const owner = person ?? humanHolder(next.members, ownerOf.accountId);
         if (owner === undefined) {
-          next.members.splice(next.members.length - 1, 0, { ref: ownerOf, handle: event.body.ownerHandle ?? ownerOf.accountId, displayName: event.body.ownerDisplayName ?? event.body.ownerHandle ?? ownerOf.accountId, role: "member", via: [{ ownerAccountId: member.ownerAccountId, agentId: member.agentId }], own: false, joinedSeq: event.seq });
-        } else if (!owner.via.some(via => sameAgent(via, member))) owner.via.push({ ownerAccountId: member.ownerAccountId, agentId: member.agentId });
+          next.members.splice(next.members.length - 1, 0, { ref: ownerOf, handle: event.body.ownerHandle ?? ownerOf.accountId, displayName: event.body.ownerDisplayName ?? event.body.ownerHandle ?? ownerOf.accountId, role: "member", via: [{ ownerAccountId: member.ownerAccountId, agentId: member.agentId }], aliases: [], own: false, joinedSeq: event.seq });
+        } else {
+          if (person !== undefined && person.ref.kind === "human" && person.ref.accountId !== ownerOf.accountId && !person.aliases.some(alias => alias.accountId === ownerOf.accountId)) person.aliases.push(ownerOf);
+          if (!owner.via.some(via => sameAgent(via, member))) owner.via.push({ ownerAccountId: member.ownerAccountId, agentId: member.agentId });
+        }
       }
       break;
     }
@@ -58,10 +74,18 @@ export function reduceGroup(state: GroupState | null, event: GroupEvent): GroupS
   return next;
 }
 
+/** The human member an account belongs to: the member itself or, after a person link, the member that account is an alias of. */
+export function humanHolder(members: readonly MemberState[], accountId: string): MemberState | undefined {
+  return members.find(item => item.ref.kind === "human" && (item.ref.accountId === accountId || item.aliases.some(alias => alias.accountId === accountId)));
+}
+
 /** Removes a member; an Agent takes with it the owners that were only there for it, a human takes their Agents ("an Agent never outlives its owner in a room"). */
 function withoutMember(members: MemberState[], ref: MemberRef): MemberState[] {
   const key = memberKey(ref);
-  if (ref.kind === "human") return members.filter(item => memberKey(item.ref) !== key && !(item.ref.kind === "agent" && item.ref.ownerAccountId === ref.accountId));
+  if (ref.kind === "human") {
+    const accounts = new Set([ref.accountId, ...(members.find(item => memberKey(item.ref) === key)?.aliases.map(alias => alias.accountId) ?? [])]);
+    return members.filter(item => memberKey(item.ref) !== key && !(item.ref.kind === "agent" && accounts.has(item.ref.ownerAccountId)));
+  }
   return members.filter(item => memberKey(item.ref) !== key).map(item => ({ ...item, via: item.via.filter(via => !sameAgent(via, ref)) }))
     .filter(item => item.ref.kind !== "human" || item.own || item.via.length > 0);
 }
@@ -77,7 +101,7 @@ export function foldGroup(events: readonly GroupEvent[]): GroupState | null {
 export const agentMembers = (state: GroupState): MemberState[] => state.members.filter(member => member.ref.kind === "agent");
 export const agentRefs = (state: GroupState): AgentRef[] => agentMembers(state).map(member => { const ref = member.ref as AgentRef; return { ownerAccountId: ref.ownerAccountId, agentId: ref.agentId }; });
 export const hasAgent = (state: GroupState, ref: AgentRef): boolean => state.members.some(member => member.ref.kind === "agent" && sameAgent(member.ref, ref));
-export const hasHuman = (state: GroupState, accountId: string): boolean => state.members.some(member => member.ref.kind === "human" && member.ref.accountId === accountId);
+export const hasHuman = (state: GroupState, accountId: string): boolean => humanHolder(state.members, accountId) !== undefined;
 export const memberOf = (state: GroupState, ref: MemberRef | AgentRef): MemberState | undefined => state.members.find(member => memberKey(member.ref) === memberKey(ref));
 
 /** A name safe to show and to mention: one line, no `@`, no control characters, at most 64 characters. */
@@ -105,20 +129,31 @@ export function handlesOf(events: readonly GroupEvent[]): Map<string, string> {
     if (event.type !== "member.joined") continue;
     out.set(memberKey(event.body.member), event.body.handle);
     if (event.body.ownerOf !== undefined && event.body.ownerHandle !== undefined && !out.has(memberKey(event.body.ownerOf))) out.set(memberKey(event.body.ownerOf), event.body.ownerHandle);
+    // Another account of a person who is already a member speaks under that member's name.
+    if (event.body.sameAs !== undefined && event.body.ownerOf !== undefined) { const known = out.get(memberKey(event.body.sameAs)); if (known !== undefined) out.set(memberKey(event.body.ownerOf), known); }
   }
   return out;
 }
 
-export interface AddAgentPlan { member: AgentRef; agentKind?: "qca"; ownerOf: HumanRef; handle: string; displayName: string; ownerHandle?: string; ownerDisplayName?: string }
+export interface AddAgentPlan {
+  member: AgentRef; agentKind?: "qca"; ownerOf: HumanRef; handle: string; displayName: string; ownerHandle?: string; ownerDisplayName?: string;
+  /** G2: the engine that hosts the Agent (absent: the engine that adds it) and, for another engine, its key. */
+  engineId?: string; engine?: EngineKey; sameAs?: HumanRef; personLink?: SignedPersonLink;
+}
+export interface AddAgentInput {
+  ref: AgentRef; name: string; ownerLabel: string; kind?: string;
+  /** The Agent's engine when it is not the one adding it; `ownerSameAs` is the existing member that is the same person as its owner. */
+  engineId?: string; engine?: EngineKey; ownerSameAs?: HumanRef; personLink?: SignedPersonLink;
+}
 
 /**
  * Adding Agents (design section 1, "Owner follows Agent"): each Agent joins together with its owner as a human `via` it. Refused here
  * for what the log alone decides: a duplicate, a full group. Who may add an Agent (only its owner) is the service's check against the catalog.
  */
-export function planAddAgents(state: GroupState, taken: ReadonlySet<string>, agents: ReadonlyArray<{ ref: AgentRef; name: string; ownerLabel: string; kind?: string }>): AddAgentPlan[] {
+export function planAddAgents(state: GroupState, taken: ReadonlySet<string>, agents: ReadonlyArray<AddAgentInput>): AddAgentPlan[] {
   const reserved = new Set(taken);
   const seen = new Set<string>();
-  const humans = new Set(state.members.filter(member => member.ref.kind === "human").map(member => memberKey(member.ref)));
+  const added = new Set<string>();
   let count = state.members.length;
   const plans: AddAgentPlan[] = [];
   for (const agent of agents) {
@@ -126,15 +161,16 @@ export function planAddAgents(state: GroupState, taken: ReadonlySet<string>, age
     if (seen.has(key)) continue;
     seen.add(key);
     if (hasAgent(state, agent.ref)) throw new GroupError("revision_conflict", "already_member", "That Agent is already in the group.");
-    const owner: HumanRef = { kind: "human", accountId: agent.ref.ownerAccountId };
-    const ownerNew = !humans.has(memberKey(owner));
+    const owner: HumanRef = { kind: "human", accountId: agent.ref.ownerAccountId, ...(agent.engineId === undefined ? {} : { engineId: agent.engineId }) };
+    const ownerNew = agent.ownerSameAs === undefined && humanHolder(state.members, owner.accountId) === undefined && !added.has(owner.accountId);
     count += ownerNew ? 2 : 1;
     if (count > GROUP_LIMITS.membersMax) throw new GroupError("invalid_request", "member_limit", `A group has at most ${GROUP_LIMITS.membersMax} members.`);
     const handle = reserveHandle(reserved, handleBase(agent.name, "Agent"), agent.ownerLabel);
     reserved.add(handle);
     let ownerHandle: string | undefined;
-    if (ownerNew) { ownerHandle = reserveHandle(reserved, handleBase(agent.ownerLabel, "Member")); reserved.add(ownerHandle); humans.add(memberKey(owner)); }
-    plans.push({ member: agent.ref, ...(agent.kind === "qca" ? { agentKind: "qca" as const } : {}), ownerOf: owner, handle, displayName: agent.name, ...(ownerHandle === undefined ? {} : { ownerHandle, ownerDisplayName: agent.ownerLabel }) });
+    if (ownerNew) { ownerHandle = reserveHandle(reserved, handleBase(agent.ownerLabel, "Member")); reserved.add(ownerHandle); added.add(owner.accountId); }
+    plans.push({ member: agent.ref, ...(agent.kind === "qca" ? { agentKind: "qca" as const } : {}), ownerOf: owner, handle, displayName: agent.name, ...(ownerHandle === undefined ? {} : { ownerHandle, ownerDisplayName: agent.ownerLabel }),
+      ...(agent.engineId === undefined ? {} : { engineId: agent.engineId }), ...(agent.engine === undefined ? {} : { engine: agent.engine }), ...(agent.ownerSameAs === undefined ? {} : { sameAs: agent.ownerSameAs }), ...(agent.personLink === undefined ? {} : { personLink: agent.personLink }) });
   }
   return plans;
 }
