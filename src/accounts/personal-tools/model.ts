@@ -125,6 +125,12 @@ export interface PersonalRequestSource {
    * It is written only when management was granted, so the admission identity of an ordinary run is unchanged.
    */
   agentApi?: { management: true } | undefined;
+  /**
+   * Set by the server at admission, only for a turn the group chat (Agent API `groups`) granted to an Agent: the run is group-sourced
+   * (no personal memory read or learned, see `isGroupSourced`). Never taken from a caller or model. `groupId` is the group the
+   * transcript belongs to; the conversation id is `group.<groupId>.<agent digest>` (an Agent API conversation belongs to one Agent).
+   */
+  groupChat?: { groupId: string } | undefined;
 }
 /**
  * Rehearsal marker. A rehearsal task is admitted with this `connectionScope` prefix and the `web` provider (or `mcp`, the Agent API door, which the service marks the same way). The source

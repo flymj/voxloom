@@ -111,6 +111,11 @@ export function supportsAccountEvents(meta: Meta): boolean {
   return meta?.capabilities?.accountEvents === true;
 }
 
+/** True when the server offers group chat (the `groups` capability). */
+export function supportsGroups(meta: Meta): boolean {
+  return meta?.capabilities?.groups === true;
+}
+
 /**
  * Callback form of `backend.accountEvents`: calls `onEvent` for every frame in order until `stop()` or a final error. `done` settles when the
  * subscription ends (resolved after `stop()`, rejected with the error otherwise); a throwing `onEvent` ends it with that error.

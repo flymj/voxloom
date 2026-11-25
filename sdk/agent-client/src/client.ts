@@ -2,7 +2,7 @@ import { API_BASE_PATH, BUNDLE_MEDIA_TYPE, SSE_EVENT_NAMES } from "./constants.t
 import { AgentApiError, errorFromResponse } from "./errors.ts";
 import { readSse } from "./sse.ts";
 import { abortError, sleep } from "./util.ts";
-import type { AccountEventMessage, AccountEventsOptions, A2aInvite, A2aInviteInfo, A2aPreviewResult, AgentBackend, AgentExchange, AgentInfo, ChangeInfo, ChangeTool, LibrarySkill, ChangeState, McpOAuthStartResult, McpOAuthStatus, ModelChoice, ProviderDiscoverResult, ProviderListResult, QcaOutboundDelivery, QcaOutboundReview, ScheduleInfo, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunActivity, RunView, StartRunInput } from "./types.ts";
+import type { AgentRef, CreateGroupInput, GroupEvent, GroupEventsOptions, GroupStreamMessage, GroupSummary, GroupView, PostGroupMessageInput, UpdateGroupInput, AccountEventMessage, AccountEventsOptions, A2aInvite, A2aInviteInfo, A2aPreviewResult, AgentBackend, AgentExchange, AgentInfo, ChangeInfo, ChangeTool, LibrarySkill, ChangeState, McpOAuthStartResult, McpOAuthStatus, ModelChoice, ProviderDiscoverResult, ProviderListResult, QcaOutboundDelivery, QcaOutboundReview, ScheduleInfo, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunActivity, RunView, StartRunInput } from "./types.ts";
 
 export interface AgentClientOptions {
   /** Server origin such as `http://127.0.0.1:47821`. */
@@ -155,6 +155,55 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
     }
   }
 
+  const groupPath = (id: string): string => `/groups/${encodeURIComponent(id)}`;
+
+  async function* groupEvents(groupId: string, opts: GroupEventsOptions = {}): AsyncGenerator<GroupStreamMessage> {
+    const { signal } = opts;
+    let cursor = opts.after ?? 0;
+    let failures = 0;
+    let readyShown = false;
+    for (;;) {
+      if (signal?.aborted) throw abortError(signal);
+      let reason = "the connection closed";
+      let lastError: AgentApiError | null = null;
+      let progressed = false;
+      try {
+        const response = await send(`${groupPath(groupId)}/events`, {
+          headers: { accept: "text/event-stream", ...(cursor > 0 ? { "last-event-id": String(cursor) } : {}) },
+          ...(signal === undefined ? {} : { signal }),
+        });
+        if (response.body === null) throw lost("the response has no body");
+        for await (const message of readSse(response.body)) {
+          let frame: GroupStreamMessage;
+          try { frame = JSON.parse(message.data) as GroupStreamMessage; } catch { continue; }
+          if (typeof frame?.type !== "string" || message.event !== frame.type) continue; // not a frame of this contract
+          progressed = true;
+          if (frame.type === "ready") { if (!readyShown) { readyShown = true; yield frame; } continue; }
+          // A logged event carries its seq (and the SSE id); a live-only frame has neither and is passed on as it is.
+          if (typeof (frame as { eventId?: unknown }).eventId === "string" && typeof (frame as { seq?: unknown }).seq === "number") {
+            const logged = frame as GroupEvent;
+            if (logged.seq <= cursor) continue;
+            cursor = logged.seq;
+            yield logged;
+            if (logged.type === "group.deleted") return;
+            continue;
+          }
+          yield frame;
+        }
+      } catch (error) {
+        if (signal?.aborted) throw abortError(signal);
+        // A server verdict (unauthorized, an unknown group, a cursor ahead of the log) is final; transport trouble and 5xx are retried.
+        if (error instanceof AgentApiError && error.status > 0 && error.status < 500) throw error;
+        reason = error instanceof Error ? error.message : String(error);
+        lastError = error instanceof AgentApiError ? error : null;
+      }
+      if (progressed) { failures = 0; await sleep(0, signal); continue; }
+      failures += 1;
+      if (failures >= MAX_STREAM_FAILURES) throw lastError ?? lost(reason);
+      await sleep(delayFor(failures), signal);
+    }
+  }
+
   return {
     meta: async () => ({ backend: "agent-api", ...await json<Meta>("/meta", { auth: false }) }),
     registerQcaOutbound: async target => { await json("/qca-outbound/register", { method: "POST", body: target }); },
@@ -243,6 +292,16 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
       return await json<RunActivity>(`${runPath(id)}/activity${text === "" ? "" : `?${text}`}`, opts.signal === undefined ? {} : { signal: opts.signal });
     },
     accountEvents,
+    listGroups: async () => (await json<{ groups: GroupSummary[] }>("/groups")).groups,
+    createGroup: async (input: CreateGroupInput) => (await json<{ group: GroupView }>("/groups", { method: "POST", body: input })).group,
+    getGroup: async id => (await json<{ group: GroupView }>(groupPath(id))).group,
+    updateGroup: async (id, patch: UpdateGroupInput) => (await json<{ group: GroupView }>(groupPath(id), { method: "PATCH", body: patch })).group,
+    deleteGroup: async id => { await json(groupPath(id), { method: "DELETE" }); },
+    addGroupAgents: async (id, agents: AgentRef[]) => (await json<{ group: GroupView }>(`${groupPath(id)}/members`, { method: "POST", body: { agents } })).group,
+    removeGroupAgent: async (id, agent: AgentRef) => (await json<{ group: GroupView }>(`${groupPath(id)}/members/${encodeURIComponent(agent.ownerAccountId)}/${encodeURIComponent(agent.agentId)}`, { method: "DELETE" })).group,
+    postGroupMessage: async (id, input: PostGroupMessageInput) => await json<{ event: GroupEvent; replayed: boolean }>(`${groupPath(id)}/messages`, { method: "POST", body: input }),
+    readGroup: async (id, seq) => await json<{ readSeq: number; unread: number }>(`${groupPath(id)}/read`, { method: "POST", body: { seq } }),
+    groupEvents,
     cancel: async (id) => (await json<{ run: RunView }>(`${runPath(id)}/cancel`, { method: "POST" })).run,
   };
 }

@@ -336,6 +336,8 @@ export interface Meta {
 export type AccountEvent =
   | { type: "agent.changed"; seq: number; at: number; ownerAccountId: string; agentId: string; /** The new revision; null when the Agent is gone from the caller's Agent list (deleted, disabled or no longer granted). */ revision: number | null }
   | { type: "models.changed"; seq: number; at: number }
+  | { type: "group.changed"; seq: number; at: number; groupId: string }
+  | { type: "group.activity"; seq: number; at: number; groupId: string; /** The group's own sequence of the logged event (`seq` is the account cursor). */ groupSeq: number }
   | { type: "change.pending"; seq: number; at: number; changeId: string }
   | { type: "change.settled"; seq: number; at: number; changeId: string; state: Exclude<ChangeState, "pending"> };
 /**
@@ -347,6 +349,92 @@ export type AccountEventMessage = AccountEvent | AccountControlEvent | { type: s
 
 export interface AccountEventsOptions {
   /** Resume after this `seq` (exclusive). Omitted: start live. A cursor the server cannot honour arrives as `reset`. */
+  after?: number;
+  signal?: AbortSignal;
+}
+
+export type GroupRoutingPolicy = "mention_only" | "facilitator" | "single";
+export interface GroupRouting { policy: GroupRoutingPolicy; /** Exactly with the `facilitator` policy: the member Agent that answers unaddressed messages. */ facilitator?: AgentRef }
+export interface GroupChainSettings { /** Runs per chain (at most 12). */ maxRuns: number; /** Runs of one Agent per chain (at most 3). */ maxRunsPerAgent: number }
+export interface GroupSettings {
+  chain: GroupChainSettings;
+  /** Reserved (a later phase): the engine that sequences the group. Always null in this version: this engine. */
+  home: string | null;
+  /** Reserved (a later phase): what a member who joins later may read. */
+  history: "all" | "from_join";
+}
+/** A group member. `engineId` is reserved (a later phase: members of other engines); absent in this version. */
+export type GroupMemberRef = { kind: "human"; accountId: string; engineId?: string } | { kind: "agent"; ownerAccountId: string; agentId: string; engineId?: string };
+export type GroupAuthor = GroupMemberRef | { kind: "system" };
+export interface GroupMember {
+  ref: GroupMemberRef;
+  /** What `@mention` matches; unique in the group. */
+  handle: string;
+  displayName: string;
+  role: "admin" | "member";
+  /** A person: the Agents of theirs in the group that keep them here (owner follows Agent). */
+  via: AgentRef[];
+  /** A person: there in their own right (stays when their last Agent leaves). */
+  own: boolean;
+  joinedSeq: number;
+}
+export interface GroupSummary {
+  groupId: string;
+  name: string;
+  routing: GroupRouting;
+  memberCount: number;
+  agentCount: number;
+  /** The newest logged `seq`. */
+  headSeq: number;
+  createdAt: number;
+  lastActivityAt: number;
+  lastMessage: { seq: number; at: number; author: GroupAuthor; text: string } | null;
+  /** The caller's read marker and the messages from others after it. */
+  readSeq: number;
+  unread: number;
+}
+export interface GroupTurnInfo { agent: AgentRef; grantSeq: number; chainId: string; triggerSeq: number }
+export interface GroupView extends GroupSummary {
+  settings: GroupSettings;
+  creator: { kind: "human"; accountId: string };
+  members: GroupMember[];
+  /** Turns granted and not yet ended ("Builder is thinking"). */
+  activeTurns: GroupTurnInfo[];
+}
+export interface CreateGroupInput { name: string; agents: AgentRef[]; /** Default: `single` with one Agent, else `mention_only`. */ routing?: GroupRouting; /** Reserved: omit or null in this version. */ home?: string | null }
+export interface UpdateGroupInput { name?: string; routing?: GroupRouting; settings?: { chain?: Partial<GroupChainSettings>; history?: "all" | "from_join"; home?: null } }
+export interface PostGroupMessageInput { eventId: string; text: string; /** Agents to address besides the `@name`s in the text (they must be members). */ mentions?: AgentRef[]; /** The `eventId` of a message of the group. */ replyTo?: string }
+export type GroupTurnOutcome = "replied" | "silent" | "failed" | "unavailable" | "cancelled";
+interface GroupEventBase {
+  groupId: string;
+  /** The group's total order: 1, 2, 3 ... without holes. */
+  seq: number;
+  eventId: string;
+  author: GroupAuthor;
+  at: number;
+  /** Reserved (a later phase): the author's engine signature. Absent in this version. */
+  sig?: string;
+}
+export type GroupEvent = GroupEventBase & (
+  | { type: "group.created"; body: { name: string; routing: GroupRouting; settings: GroupSettings; creator: { kind: "human"; accountId: string } } }
+  | { type: "group.deleted"; body: { by: { kind: "human"; accountId: string } } }
+  | { type: "settings.changed"; body: { name?: string; routing?: GroupRouting; settings?: Partial<GroupSettings>; reason?: "agent_added" | "facilitator_removed" } }
+  | { type: "member.joined"; body: { member: GroupMemberRef; role: "admin" | "member"; handle: string; displayName: string; ownerOf?: { kind: "human"; accountId: string }; own?: boolean; ownerHandle?: string; ownerDisplayName?: string } }
+  | { type: "member.left"; body: { member: GroupMemberRef; reason: "left" | "owner_follows_agent" } }
+  | { type: "member.removed"; body: { member: GroupMemberRef; by: GroupMemberRef; cascade: GroupMemberRef[] } }
+  | { type: "message.posted"; body: { text: string; mentions: AgentRef[]; replyTo?: string; /** Reserved (a later phase). */ attachments?: unknown[] } }
+  | { type: "message.edited"; body: { target: string; text: string } }
+  | { type: "message.deleted"; body: { target: string } }
+  | { type: "turn.granted"; body: { agent: AgentRef; upToSeq: number; chainId: string; triggerSeq: number; reason: "mention" | "relay" | "routing.single" | "routing.facilitator" } }
+  | { type: "turn.ended"; body: { agent: AgentRef; outcome: GroupTurnOutcome; chainId: string; grantSeq: number | null; triggerSeq: number; reason?: string; messageSeq?: number } }
+);
+/** Wire-only frames: no id, never replayed or logged. */
+export type GroupLiveFrame =
+  | { type: "turn.typing"; groupId: string; agent: AgentRef; chainId: string; grantSeq: number }
+  | { type: "message.delta"; groupId: string; agent: AgentRef; chainId: string; grantSeq: number; delta: string };
+export type GroupStreamMessage = GroupEvent | GroupLiveFrame | { type: "ready"; groupId: string; seq: number } | { type: string; groupId?: string; [key: string]: unknown };
+export interface GroupEventsOptions {
+  /** Resume after this `seq` (exclusive). Omitted: from the start of the log. */
   after?: number;
   signal?: AbortSignal;
 }
@@ -527,6 +615,24 @@ export interface AgentBackend {
    * the abort error, like `events`) or a final server verdict (an unauthorized key, an old server). Optional: another backend does not have it.
    */
   accountEvents?(options?: AccountEventsOptions): AsyncIterable<AccountEventMessage>;
+  /** Group chat (`capabilities.groups`; see supportsGroups). Management-preset key. Optional: another backend does not have it. */
+  listGroups?(): Promise<GroupSummary[]>;
+  createGroup?(input: CreateGroupInput): Promise<GroupView>;
+  getGroup?(groupId: string): Promise<GroupView>;
+  updateGroup?(groupId: string, patch: UpdateGroupInput): Promise<GroupView>;
+  /** Ends the group (the one person leaving): the log is kept, the group is no longer listed or served. */
+  deleteGroup?(groupId: string): Promise<void>;
+  addGroupAgents?(groupId: string, agents: AgentRef[]): Promise<GroupView>;
+  removeGroupAgent?(groupId: string, agent: AgentRef): Promise<GroupView>;
+  /** Idempotent on `eventId` (chosen by the client; reuse it to retry): `replayed` is true when the event was already logged. */
+  postGroupMessage?(groupId: string, input: PostGroupMessageInput): Promise<{ event: GroupEvent; replayed: boolean }>;
+  readGroup?(groupId: string, seq: number): Promise<{ readSeq: number; unread: number }>;
+  /**
+   * One group's log as an endless stream: `ready` first, then logged events in `seq` order after `after` (default: from the start), then live
+   * (new events and live-only `turn.typing` / `message.delta`). Reconnects with the last `seq` by itself and never repeats or reorders logged
+   * events; ends after `group.deleted`, by `signal`, or on a final server verdict (an unknown group, a cursor ahead of the log).
+   */
+  groupEvents?(groupId: string, options?: GroupEventsOptions): AsyncIterable<GroupStreamMessage>;
 }
 
 /** One thing a run did (`capabilities.activity`). `seq` orders the items of one run; `at` is Unix milliseconds. Kinds a newer server adds arrive as they are. */

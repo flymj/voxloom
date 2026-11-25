@@ -59,6 +59,8 @@ export interface SubmitTaskInput {
    * Honoured only for an owned or granted Agent and a management-preset credential; anything else is refused, not dropped.
    */
   management?: boolean;
+  /** Set only by the group chat (src/groups): the turn is group-sourced. Requires `conversation`; never together with `management`. */
+  groupChat?: { groupId: string };
   uploads: Array<{ filename: string; mime: string; bytes: Uint8Array }>;
 }
 
@@ -66,7 +68,7 @@ export interface SubmitTaskInput {
 export async function submitTask(
   service: PersonalToolsService, agents: TaskOpsAgents, principal: TaskCaller, args: SubmitTaskInput,
 ): Promise<PersonalTaskView> {
-  const { ref, input, idempotencyKey, team, uploads, conversation, management } = args;
+  const { ref, input, idempotencyKey, team, uploads, conversation, management, groupChat } = args;
   if (management === true && (principal.preset !== "management" || principal.anonymous === true || principal.guest === true)) {
     throw new McpToolError("scope_required", "management requires a management-preset credential.");
   }
@@ -133,7 +135,7 @@ export async function submitTask(
   try {
     const files = uploads.length === 0 ? [] : service.storeTaskFiles(principal.userId, idempotencyKey, uploads);
     const created = { agent: { ...ref, revision: view.revision }, input, idempotencyKey, ...(team === undefined ? {} : { team }), ...(files.length === 0 ? {} : { files }) };
-    const options = { ...(conversation === undefined ? {} : { conversation }), ...(management === true ? { agentApi: { management: true as const } } : {}) };
+    const options = { ...(conversation === undefined ? {} : { conversation }), ...(management === true ? { agentApi: { management: true as const } } : {}), ...(groupChat === undefined ? {} : { groupChat }) };
     return await (Object.keys(options).length === 0 ? service.createTask(principal.userId, created, "mcp") : service.createTask(principal.userId, created, "mcp", options));
   } catch (error) {
     if (error instanceof PersonalControlError && error.code === "CONFLICT") {

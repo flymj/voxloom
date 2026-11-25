@@ -8,6 +8,8 @@
       "agent.changed",
       "change.pending",
       "change.settled",
+      "group.activity",
+      "group.changed",
       "models.changed"
     ],
     "frameKeys": [
@@ -29,11 +31,20 @@
         "changeId",
         "state"
       ],
+      "group.activity": [
+        "groupId",
+        "groupSeq"
+      ],
+      "group.changed": [
+        "groupId"
+      ],
       "models.changed": []
     },
     "managementOnly": [
       "change.pending",
       "change.settled",
+      "group.activity",
+      "group.changed",
       "models.changed"
     ],
     "path": "/events",
@@ -210,6 +221,7 @@
     "deliverySteer": true,
     "events": "sse",
     "files": true,
+    "groups": true,
     "hostApprovals": true,
     "librarySkills": true,
     "managedCloudParents": true,
@@ -442,6 +454,199 @@
     "maxFiles": 8,
     "maxTotalBytes": 2097152
   },
+  "groups": {
+    "backlogMax": 256,
+    "controlFrameTypes": [
+      "ready"
+    ],
+    "conversationPattern": "^group\\.[A-Za-z0-9_-]{26}\\.[0-9a-f]{8}$",
+    "createFields": [
+      "agents",
+      "home",
+      "name",
+      "routing"
+    ],
+    "eventKeys": [
+      "at",
+      "author",
+      "body",
+      "eventId",
+      "groupId",
+      "seq",
+      "type"
+    ],
+    "eventOptionalKeys": [
+      "sig"
+    ],
+    "eventTypes": [
+      "group.created",
+      "group.deleted",
+      "member.joined",
+      "member.left",
+      "member.removed",
+      "message.deleted",
+      "message.edited",
+      "message.posted",
+      "settings.changed",
+      "turn.ended",
+      "turn.granted"
+    ],
+    "grantReasons": [
+      "mention",
+      "relay",
+      "routing.facilitator",
+      "routing.single"
+    ],
+    "keepaliveMs": 20000,
+    "limits": {
+      "agentsPerRequestMax": 16,
+      "chainRunsMax": 12,
+      "chainRunsPerAgentMax": 3,
+      "eventIdPattern": "^[A-Za-z0-9._-]{8,64}$",
+      "groupsPerAccountMax": 200,
+      "membersMax": 32,
+      "mentionsMax": 16,
+      "messageMaxChars": 16000,
+      "nameMaxChars": 120
+    },
+    "liveFrameTypes": [
+      "message.delta",
+      "turn.typing"
+    ],
+    "memberKeys": [
+      "displayName",
+      "handle",
+      "joinedSeq",
+      "own",
+      "ref",
+      "role",
+      "via"
+    ],
+    "memberKinds": [
+      "agent",
+      "human"
+    ],
+    "patchFields": [
+      "name",
+      "routing",
+      "settings"
+    ],
+    "path": "/groups",
+    "postFields": [
+      "eventId",
+      "mentions",
+      "replyTo",
+      "text"
+    ],
+    "reasons": [
+      "agent_disabled",
+      "agent_not_found",
+      "already_member",
+      "cursor_ahead",
+      "event_id_reused",
+      "facilitator_not_member",
+      "facilitator_required",
+      "facilitator_unexpected",
+      "group_limit",
+      "group_not_found",
+      "home_unsupported",
+      "invalid_agents",
+      "invalid_chain",
+      "invalid_event_id",
+      "invalid_history",
+      "invalid_mentions",
+      "invalid_name",
+      "invalid_seq",
+      "invalid_text",
+      "member_limit",
+      "member_not_found",
+      "not_member",
+      "not_owner",
+      "qca_unsupported",
+      "single_needs_one_agent",
+      "text_too_long",
+      "unknown_mention",
+      "unknown_reply_target"
+    ],
+    "reservedEventTypes": [
+      "file.removed",
+      "home.moved",
+      "member.declined",
+      "member.invited",
+      "pin.added",
+      "pin.removed",
+      "reaction.set",
+      "role.changed"
+    ],
+    "roles": [
+      "admin",
+      "member"
+    ],
+    "routingPolicies": [
+      "facilitator",
+      "mention_only",
+      "single"
+    ],
+    "settingsKeys": [
+      "chain",
+      "history",
+      "home"
+    ],
+    "subscribersMax": 16,
+    "summaryKeys": [
+      "agentCount",
+      "createdAt",
+      "groupId",
+      "headSeq",
+      "lastActivityAt",
+      "lastMessage",
+      "memberCount",
+      "name",
+      "readSeq",
+      "routing",
+      "unread"
+    ],
+    "turnOutcomes": [
+      "cancelled",
+      "failed",
+      "replied",
+      "silent",
+      "unavailable"
+    ],
+    "turnReasons": [
+      "account_not_connected",
+      "agent_unavailable",
+      "chain_agent_runs",
+      "chain_runs",
+      "conversation_busy",
+      "executor_unavailable",
+      "not_member",
+      "poll_failed",
+      "removed",
+      "run_failed",
+      "start_failed",
+      "timeout",
+      "waiting_for_approval",
+      "waiting_for_input"
+    ],
+    "viewKeys": [
+      "activeTurns",
+      "agentCount",
+      "createdAt",
+      "creator",
+      "groupId",
+      "headSeq",
+      "lastActivityAt",
+      "lastMessage",
+      "memberCount",
+      "members",
+      "name",
+      "readSeq",
+      "routing",
+      "settings",
+      "unread"
+    ]
+  },
   "librarySkills": {
     "levels": [
       "read",
@@ -605,6 +810,56 @@
     {
       "method": "GET",
       "path": "/events",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/groups",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/groups",
+      "auth": true
+    },
+    {
+      "method": "DELETE",
+      "path": "/groups/:id",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/groups/:id",
+      "auth": true
+    },
+    {
+      "method": "PATCH",
+      "path": "/groups/:id",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/groups/:id/events",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/groups/:id/members",
+      "auth": true
+    },
+    {
+      "method": "DELETE",
+      "path": "/groups/:id/members/:ownerAccountId/:agentId",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/groups/:id/messages",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/groups/:id/read",
       "auth": true
     },
     {

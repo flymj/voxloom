@@ -1,0 +1,391 @@
+// The group service (G1) over an in-memory store with scripted Agent turns: authority, idempotent posts, total order, resume, turn
+// events (granted, replied, ended), relay and its caps, the routing policies, failures that still end the turn, and what the account
+// stream is told. The real-server version is agent-api-groups.test.ts.
+import { Database } from "bun:sqlite";
+import { expect, test } from "bun:test";
+import { GroupError, type AgentRef, type GroupEvent, type LiveFrame } from "../src/groups/model.ts";
+import { GroupService, TurnRefused, type GroupDirectory, type GroupTurnPort, type TurnPoll } from "../src/groups/service.ts";
+import { GroupStore } from "../src/groups/store.ts";
+
+const ALICE = "alice-account";
+const BOB = "bob-account";
+const agent = (owner: string, id: string): AgentRef => ({ ownerAccountId: owner, agentId: id });
+const BUILDER = agent(ALICE, "builder"), REVIEWER = agent(ALICE, "reviewer"), TESTER = agent(ALICE, "tester");
+
+interface Script { (agentId: string, input: string, call: number): string | null | Error | "hold" }
+function harness(script: Script = () => null, kinds: Record<string, string> = {}) {
+  const store = new GroupStore(new Database(":memory:"));
+  const names: Record<string, string> = { builder: "Builder", reviewer: "Reviewer", tester: "Tester", foreign: "Foreign", imported: "Imported", qca: "Cloud" };
+  const directory: GroupDirectory = {
+    agent: (accountId, ref) => ref.agentId in names ? { ref, name: names[ref.agentId]!, kind: kinds[ref.agentId] ?? "local", enabled: true } : null,
+    accountLabel: id => id === ALICE ? "alice" : id === BOB ? "bob" : id,
+    accountEnabled: () => true,
+  };
+  const runs = new Map<string, { agent: AgentRef; text: string | null | Error | "hold"; cancelled: boolean }>();
+  const started: Array<{ agent: string; input: string; key: string; conversation: string; groupId: string }> = [];
+  const calls = new Map<string, number>();
+  const turns: GroupTurnPort = {
+    async start(input) {
+      started.push({ agent: input.agent.agentId, input: input.input, key: input.idempotencyKey, conversation: input.conversation, groupId: input.groupId });
+      const existing = [...runs.entries()].find(([, run]) => (run as { key?: string }).key === input.idempotencyKey);
+      if (existing !== undefined) return { runId: existing[0] };
+      const n = (calls.get(input.agent.agentId) ?? 0) + 1;
+      calls.set(input.agent.agentId, n);
+      const result = script(input.agent.agentId, input.input, n);
+      if (result instanceof TurnRefused) throw result;
+      const runId = `run-${runs.size + 1}`;
+      runs.set(runId, { agent: input.agent, text: result, cancelled: false, key: input.idempotencyKey } as never);
+      return { runId };
+    },
+    async poll(_account, runId, cursor): Promise<TurnPoll> {
+      const run = runs.get(runId)!;
+      if (run.cancelled) return { state: "done", cursor, deltas: [], status: "cancelled", text: null };
+      if (run.text === "hold") return { state: "running", cursor, deltas: [] };
+      if (run.text instanceof Error) return { state: "done", cursor, deltas: [], status: "failed", text: null, reason: "boom" };
+      return { state: "done", cursor: cursor + 1, deltas: run.text === null ? [] : [run.text.slice(0, 3)], status: "completed", text: run.text };
+    },
+    async cancel(_account, runId) { runs.get(runId)!.cancelled = true; },
+  };
+  const activity: Array<{ accountId: string; body: unknown }> = [];
+  const service = new GroupService({ store, directory, turns, activity: (accountId, body) => activity.push({ accountId, body }), pollMs: 5, turnTimeoutMs: 2_000 });
+  const create = (agents: AgentRef[] = [BUILDER, REVIEWER], extra: { routing?: never } = {}) => service.create(ALICE, { name: "Crew", agents, ...extra });
+  const log = (groupId: string): GroupEvent[] => store.events(groupId);
+  const types = (groupId: string): string[] => log(groupId).map(event => event.type);
+  return { store, service, create, started, runs, activity, log, types };
+}
+const say = (n: number): string => `message-${String(n).padStart(4, "0")}`;
+
+test("creating a group logs the creator and each Agent with its owner; ids and defaults", () => {
+  const h = harness();
+  const group = h.create();
+  expect(group.groupId).toMatch(/^[0-9A-HJKMNP-TV-Z]{26}$/u);
+  expect(group.routing).toEqual({ policy: "mention_only" });
+  expect(group.members.map(member => `${member.ref.kind}:${member.handle}`)).toEqual(["human:alice", "agent:Builder", "agent:Reviewer"]);
+  expect(group.members[0]).toMatchObject({ role: "admin", own: true, via: [BUILDER, REVIEWER] });
+  expect(h.log(group.groupId).map(event => [event.seq, event.type])).toEqual([[1, "group.created"], [2, "member.joined"], [3, "member.joined"], [4, "member.joined"]]);
+  expect(h.service.create(ALICE, { name: "Solo", agents: [BUILDER] }).routing).toEqual({ policy: "single" });
+  expect(h.service.create(ALICE, { name: "Empty", agents: [] }).members.length).toBe(1);
+  expect(h.service.list(ALICE).map(summary => summary.name).sort()).toEqual(["Crew", "Empty", "Solo"]);
+});
+
+test("only an Agent's owner adds it: another account's Agent, an imported A2A Agent and a QCA Agent are refused with their reasons", () => {
+  const h = harness(() => null, { imported: "a2a", qca: "qca" });
+  const refuse = (agents: AgentRef[]): GroupError => { try { h.service.create(ALICE, { name: "x", agents }); } catch (error) { return error as GroupError; } throw new Error("expected a refusal"); };
+  expect(refuse([agent(BOB, "foreign")])).toMatchObject({ code: "not_granted", reason: "not_owner" });
+  expect(refuse([agent(ALICE, "imported")])).toMatchObject({ code: "not_granted", reason: "not_owner" });
+  expect(refuse([agent(ALICE, "imported")]).message).toMatch(/imported A2A Agent belongs to its provider/);
+  expect(refuse([agent(ALICE, "qca")])).toMatchObject({ code: "not_granted", reason: "qca_unsupported" });
+  expect(refuse([agent(ALICE, "missing")])).toMatchObject({ code: "not_found", reason: "agent_not_found" });
+  expect(h.service.list(ALICE)).toEqual([]); // nothing was half-created
+  const group = h.create([BUILDER]);
+  expect(() => h.service.addMembers(ALICE, group.groupId, [agent(BOB, "foreign")])).toThrow(/Only an Agent's owner/);
+  expect(() => h.service.addMembers(ALICE, group.groupId, [agent(ALICE, "imported")])).toThrow(/imported A2A/);
+  expect(() => h.service.addMembers(ALICE, group.groupId, [BUILDER])).toThrow(/already in the group/);
+});
+
+test("another account sees nothing of a group: not_found for every operation, nothing in its list", () => {
+  const h = harness();
+  const group = h.create();
+  expect(h.service.list(BOB)).toEqual([]);
+  const probes: Array<() => unknown> = [
+    () => h.service.get(BOB, group.groupId), () => h.service.patch(BOB, group.groupId, { name: "mine" }), () => h.service.remove(BOB, group.groupId),
+    () => h.service.addMembers(BOB, group.groupId, [agent(BOB, "foreign")]), () => h.service.removeAgent(BOB, group.groupId, BUILDER),
+    () => h.service.post(BOB, group.groupId, { eventId: "event-0001-bob", text: "hi" }), () => h.service.eventsAfter(BOB, group.groupId, 0),
+    () => h.service.read(BOB, group.groupId, 1), () => h.service.subscribe(BOB, group.groupId, () => {}),
+  ];
+  for (const probe of probes) expect(probe).toThrow(expect.objectContaining({ code: "not_found", reason: "group_not_found" }));
+  expect(h.service.get(ALICE, group.groupId).name).toBe("Crew");
+  expect(() => h.service.get(ALICE, "not-a-group")).toThrow(/Group not found/);
+});
+
+test("a mention grants the turn, the reply is committed once, and the turn ends: message, granted, message, ended in order", async () => {
+  const h = harness((agentId, input) => agentId === "builder" ? `ack: ${input.includes("fix the bug") ? "fixing" : "?"}` : null);
+  const { groupId } = h.create();
+  const { event, replayed } = h.service.post(ALICE, groupId, { eventId: "event-0001-aaaa", text: "@Builder please fix the bug" });
+  expect(replayed).toBe(false);
+  expect(event).toMatchObject({ seq: 5, type: "message.posted", body: { mentions: [BUILDER] } });
+  await h.service.idle();
+  const events = h.log(groupId).filter(item => item.seq > 4);
+  expect(events.map(item => item.type)).toEqual(["message.posted", "turn.granted", "message.posted", "turn.ended"]);
+  expect(events.map(item => item.seq)).toEqual([5, 6, 7, 8]);
+  expect(events[1]).toMatchObject({ body: { agent: BUILDER, upToSeq: 5, triggerSeq: 5, chainId: "event-0001-aaaa", reason: "mention" } });
+  expect(events[2]).toMatchObject({ author: { kind: "agent", ...BUILDER }, body: { text: "ack: fixing", replyTo: "event-0001-aaaa" } });
+  expect(events[3]).toMatchObject({ body: { agent: BUILDER, outcome: "replied", grantSeq: 6, messageSeq: 7 } });
+  expect(h.started).toHaveLength(1);
+  expect(h.started[0]).toMatchObject({ agent: "builder", key: `group:${groupId}:6`, groupId });
+  expect(h.started[0]!.conversation).toMatch(/^group\.[0-9A-Z]{26}\.[0-9a-f]{8}$/u);
+  expect(h.started[0]!.input).toContain("#5 alice: @Builder please fix the bug");
+  expect(h.service.get(ALICE, groupId).activeTurns).toEqual([]);
+});
+
+test("posting is idempotent on eventId: the same submission answers the logged event, a different one is a conflict, nothing runs twice", async () => {
+  const h = harness(() => "ok");
+  const { groupId } = h.create();
+  const first = h.service.post(ALICE, groupId, { eventId: "event-0002-bbbb", text: "@Builder hi" });
+  const again = h.service.post(ALICE, groupId, { eventId: "event-0002-bbbb", text: "@Builder hi" });
+  expect(again.replayed).toBe(true);
+  expect(again.event.seq).toBe(first.event.seq);
+  expect(() => h.service.post(ALICE, groupId, { eventId: "event-0002-bbbb", text: "something else" })).toThrow(expect.objectContaining({ code: "idempotency_conflict", reason: "event_id_reused" }));
+  await h.service.idle();
+  expect(h.started).toHaveLength(1);
+  expect(h.log(groupId).filter(event => event.type === "message.posted" && event.author.kind === "human")).toHaveLength(1);
+  // A server-made event id cannot be taken over by a client.
+  expect(() => h.service.post(ALICE, groupId, { eventId: `create-${groupId}`.slice(0, 64), text: "x" })).toThrow(/different event|8-64/);
+});
+
+test("validation of a post: eventId, text, mentions, replyTo", () => {
+  const h = harness();
+  const { groupId } = h.create();
+  const post = (input: object) => () => h.service.post(ALICE, groupId, input as never);
+  expect(post({ eventId: "short", text: "x" })).toThrow(expect.objectContaining({ reason: "invalid_event_id" }));
+  expect(post({ eventId: "event-0003-cccc", text: "   " })).toThrow(expect.objectContaining({ reason: "invalid_text" }));
+  expect(post({ eventId: "event-0003-cccc", text: "a\u0000b" })).toThrow(expect.objectContaining({ reason: "invalid_text" }));
+  expect(post({ eventId: "event-0003-cccc", text: "x".repeat(16_001) })).toThrow(expect.objectContaining({ code: "payload_too_large" }));
+  expect(post({ eventId: "event-0003-cccc", text: "x", mentions: [agent(BOB, "ghost")] })).toThrow(expect.objectContaining({ reason: "unknown_mention" }));
+  expect(post({ eventId: "event-0003-cccc", text: "x", replyTo: "nothing-here-1" })).toThrow(expect.objectContaining({ reason: "unknown_reply_target" }));
+  const ok = h.service.post(ALICE, groupId, { eventId: "event-0004-dddd", text: "plain" });
+  expect(h.service.post(ALICE, groupId, { eventId: "event-0005-eeee", text: "answer", replyTo: "event-0004-dddd" }).event.body.replyTo).toBe("event-0004-dddd");
+  expect(ok.event.body.mentions).toEqual([]);
+});
+
+test("explicit mentions address an Agent without an @name in the text; text and explicit mentions are merged once", async () => {
+  const h = harness(() => "k");
+  const { groupId } = h.create();
+  const { event } = h.service.post(ALICE, groupId, { eventId: "event-0006-ffff", text: "@Builder and also you", mentions: [BUILDER, REVIEWER] });
+  expect(event.body.mentions).toEqual([BUILDER, REVIEWER]);
+  await h.service.idle();
+  expect(h.started.map(start => start.agent).sort()).toEqual(["builder", "reviewer"]);
+});
+
+test("routing for unaddressed messages: mention_only gives no turn, single answers, facilitator answers; mentions still win", async () => {
+  const h = harness(() => "answer");
+  const crew = h.create([BUILDER, REVIEWER]);
+  h.service.post(ALICE, crew.groupId, { eventId: "event-0007-gggg", text: "anyone?" });
+  await h.service.idle();
+  expect(h.types(crew.groupId).filter(type => type.startsWith("turn."))).toEqual([]);
+
+  const solo = h.service.create(ALICE, { name: "Solo", agents: [BUILDER] });
+  h.service.post(ALICE, solo.groupId, { eventId: "event-0008-hhhh", text: "anyone?" });
+  await h.service.idle();
+  expect(h.log(solo.groupId).filter(event => event.type === "turn.granted").map(event => (event as { body: { reason: string } }).body.reason)).toEqual(["routing.single"]);
+
+  h.service.patch(ALICE, crew.groupId, { routing: { policy: "facilitator", facilitator: REVIEWER } });
+  h.service.post(ALICE, crew.groupId, { eventId: "event-0009-iiii", text: "anyone now?" });
+  await h.service.idle();
+  expect(h.log(crew.groupId).filter(event => event.type === "turn.granted").map(event => (event as { body: { agent: AgentRef; reason: string } }).body)).toEqual([expect.objectContaining({ agent: REVIEWER, reason: "routing.facilitator" })]);
+  h.service.post(ALICE, crew.groupId, { eventId: "event-0010-jjjj", text: "@Builder you instead" });
+  await h.service.idle();
+  expect(h.started.at(-1)!.agent).toBe("builder");
+});
+
+test("routing validation and automatic changes: single needs one Agent; adding a second falls back; removing the facilitator falls back", () => {
+  const h = harness();
+  const solo = h.service.create(ALICE, { name: "Solo", agents: [BUILDER] });
+  expect(() => h.service.patch(ALICE, solo.groupId, { routing: { policy: "facilitator", facilitator: REVIEWER } })).toThrow(expect.objectContaining({ reason: "facilitator_not_member" }));
+  const two = h.service.addMembers(ALICE, solo.groupId, [REVIEWER]);
+  expect(two.routing).toEqual({ policy: "mention_only" });
+  expect(h.log(solo.groupId).at(-1)).toMatchObject({ type: "settings.changed", author: { kind: "system" }, body: { reason: "agent_added" } });
+  expect(() => h.service.patch(ALICE, solo.groupId, { routing: { policy: "single" } })).toThrow(expect.objectContaining({ reason: "single_needs_one_agent" }));
+  h.service.patch(ALICE, solo.groupId, { routing: { policy: "facilitator", facilitator: REVIEWER } });
+  const after = h.service.removeAgent(ALICE, solo.groupId, REVIEWER);
+  expect(after.routing).toEqual({ policy: "mention_only" });
+  expect(after.members.map(member => member.handle)).toEqual(["alice", "Builder"]);
+  expect(() => h.service.removeAgent(ALICE, solo.groupId, REVIEWER)).toThrow(expect.objectContaining({ reason: "member_not_found" }));
+});
+
+test("PATCH logs one settings.changed with only what changed, none when nothing did; home must stay null; chain is bounded", () => {
+  const h = harness();
+  const { groupId } = h.create();
+  const head = h.store.head(groupId);
+  h.service.patch(ALICE, groupId, { name: "Crew" });
+  expect(h.store.head(groupId)).toBe(head);
+  const patched = h.service.patch(ALICE, groupId, { name: "  New   name ", settings: { chain: { maxRuns: 4 } } });
+  expect(patched.name).toBe("New name");
+  expect(patched.settings.chain).toEqual({ maxRuns: 4, maxRunsPerAgent: 3 });
+  expect(h.log(groupId).at(-1)).toMatchObject({ type: "settings.changed", body: { name: "New name", settings: { chain: { maxRuns: 4, maxRunsPerAgent: 3 } } } });
+  expect(() => h.service.patch(ALICE, groupId, { settings: { chain: { maxRuns: 99 } } })).toThrow(expect.objectContaining({ reason: "invalid_chain" }));
+  expect(() => h.service.patch(ALICE, groupId, { settings: { home: "engine-b" } })).toThrow(expect.objectContaining({ reason: "home_unsupported" }));
+  expect(() => h.service.create(ALICE, { name: "x", agents: [], home: "engine-b" })).toThrow(expect.objectContaining({ reason: "home_unsupported" }));
+  expect(() => h.service.patch(ALICE, groupId, { name: " " })).toThrow(expect.objectContaining({ reason: "invalid_name" }));
+});
+
+test("relay: an Agent that mentions another hands it the turn in the same chain; the caps stop a ping-pong", async () => {
+  // Builder and Reviewer keep passing the turn to each other.
+  const h = harness((agentId) => agentId === "builder" ? "@Reviewer your turn" : "@Builder your turn");
+  const { groupId } = h.create();
+  h.service.post(ALICE, groupId, { eventId: "event-0011-kkkk", text: "@Builder start" });
+  await h.service.idle();
+  const granted = h.log(groupId).filter(event => event.type === "turn.granted") as Array<Extract<GroupEvent, { type: "turn.granted" }>>;
+  expect(new Set(granted.map(event => event.body.chainId))).toEqual(new Set(["event-0011-kkkk"]));
+  expect(granted[0]!.body.reason).toBe("mention");
+  expect(granted.slice(1).every(event => event.body.reason === "relay")).toBe(true);
+  // 3 per Agent per chain: 3 Builder + 3 Reviewer, then the cap refuses the next hand-over with a turn.ended and no grant.
+  expect(granted).toHaveLength(6);
+  const refused = h.log(groupId).filter(event => event.type === "turn.ended" && event.body.grantSeq === null) as Array<Extract<GroupEvent, { type: "turn.ended" }>>;
+  expect(refused).toHaveLength(1);
+  expect(refused[0]!.body).toMatchObject({ outcome: "unavailable", reason: "chain_agent_runs", chainId: "event-0011-kkkk" });
+  // Every grant has exactly one end.
+  const ends = h.log(groupId).filter(event => event.type === "turn.ended").map(event => (event as Extract<GroupEvent, { type: "turn.ended" }>).body.grantSeq).filter(seq => seq !== null);
+  expect(ends.sort()).toEqual(granted.map(event => event.seq).sort());
+  // A new message from the person starts a new chain with fresh caps.
+  h.service.post(ALICE, groupId, { eventId: "event-0012-llll", text: "@Reviewer again" });
+  await h.service.idle();
+  expect((h.log(groupId).filter(event => event.type === "turn.granted") as Array<Extract<GroupEvent, { type: "turn.granted" }>>).at(-1)!.body.chainId).not.toBe("event-0011-kkkk");
+});
+
+test("the run cap per chain applies across Agents and can be lowered by the setting", async () => {
+  const h = harness((agentId) => agentId === "builder" ? "@Reviewer @Tester go" : agentId === "reviewer" ? "@Builder go" : "done");
+  const { groupId } = h.create([BUILDER, REVIEWER, TESTER]);
+  h.service.patch(ALICE, groupId, { settings: { chain: { maxRuns: 4 } } });
+  h.service.post(ALICE, groupId, { eventId: "event-0013-mmmm", text: "@Builder go" });
+  await h.service.idle();
+  const granted = h.log(groupId).filter(event => event.type === "turn.granted");
+  expect(granted).toHaveLength(4);
+  expect(h.log(groupId).some(event => event.type === "turn.ended" && event.body.grantSeq === null && event.body.reason === "chain_runs")).toBe(true);
+});
+
+test("turn.ended is always recorded: silent, failed, unavailable (refused to start), cancelled by removal", async () => {
+  const h = harness((agentId, _input, call) => agentId === "builder" ? null : agentId === "reviewer" ? (call === 1 ? new Error("boom") : "ok") : (call === 1 ? new TurnRefused("unavailable", "executor_unavailable") as never : "hold"));
+  const { groupId } = h.create([BUILDER, REVIEWER, TESTER]);
+  h.service.post(ALICE, groupId, { eventId: "event-0014-nnnn", text: "@Builder @Reviewer @Tester go" });
+  await h.service.idle();
+  const ended = h.log(groupId).filter(event => event.type === "turn.ended") as Array<Extract<GroupEvent, { type: "turn.ended" }>>;
+  const byAgent = Object.fromEntries(ended.map(event => [event.body.agent.agentId, event.body]));
+  expect(byAgent.builder).toMatchObject({ outcome: "silent" });
+  expect(byAgent.reviewer).toMatchObject({ outcome: "failed", reason: "boom" });
+  expect(byAgent.tester).toMatchObject({ outcome: "unavailable", reason: "executor_unavailable" });
+  expect(h.log(groupId).filter(event => event.type === "message.posted")).toHaveLength(1); // only the person's: nobody replied
+  // A run that never ends is cancelled when its Agent is removed, and the turn still ends.
+  h.service.post(ALICE, groupId, { eventId: "event-0015-oooo", text: "@Tester again" });
+  await Bun.sleep(30);
+  expect(h.service.get(ALICE, groupId).activeTurns.map(turn => turn.agent.agentId)).toEqual(["tester"]);
+  h.service.removeAgent(ALICE, groupId, TESTER);
+  await h.service.idle();
+  expect((h.log(groupId).filter(event => event.type === "turn.ended") as Array<Extract<GroupEvent, { type: "turn.ended" }>>).at(-1)!.body).toMatchObject({ agent: TESTER, outcome: "cancelled", reason: "removed" });
+  expect(h.service.get(ALICE, groupId).activeTurns).toEqual([]);
+});
+
+test("a run that exceeds the timeout is cancelled and ends failed", async () => {
+  const h = harness(() => "hold");
+  const store = h.store; void store;
+  const slow = new GroupService({ store: h.store, directory: { agent: (_a, ref) => ({ ref, name: "Builder", kind: "local", enabled: true }), accountLabel: () => "alice", accountEnabled: () => true },
+    turns: { start: async () => ({ runId: "r1" }), poll: async (_a, _r, cursor) => ({ state: "running", cursor, deltas: [] }), cancel: async () => {} }, pollMs: 5, turnTimeoutMs: 40 });
+  const { groupId } = slow.create(ALICE, { name: "T", agents: [BUILDER] });
+  slow.post(ALICE, groupId, { eventId: "event-0016-pppp", text: "go" });
+  await slow.idle();
+  expect(h.log(groupId).at(-1)).toMatchObject({ type: "turn.ended", body: { outcome: "failed", reason: "timeout" } });
+});
+
+test("a refused or removed Agent: a mention of an Agent no longer a member is not addressed; the log never has a hole", async () => {
+  const h = harness(() => "ok");
+  const { groupId } = h.create();
+  h.service.removeAgent(ALICE, groupId, REVIEWER);
+  const posted = h.service.post(ALICE, groupId, { eventId: "event-0017-qqqq", text: "@Reviewer are you there" });
+  await h.service.idle();
+  expect(posted.event.body.mentions).toEqual([]);
+  expect(h.started).toHaveLength(0);
+  const seqs = h.log(groupId).map(event => event.seq);
+  expect(seqs).toEqual(seqs.map((_, index) => index + 1));
+});
+
+test("resume: events after a cursor are exactly the later ones in order; a cursor at the head is empty; one ahead is refused", async () => {
+  const h = harness(() => "r");
+  const { groupId } = h.create();
+  h.service.post(ALICE, groupId, { eventId: "event-0018-rrrr", text: "@Builder one" });
+  await h.service.idle();
+  const all = h.service.eventsAfter(ALICE, groupId, 0);
+  const head = all.at(-1)!.seq;
+  for (const cursor of [0, 3, 5, head - 1]) expect(h.service.eventsAfter(ALICE, groupId, cursor).map(event => event.seq)).toEqual(all.filter(event => event.seq > cursor).map(event => event.seq));
+  expect(h.service.eventsAfter(ALICE, groupId, head)).toEqual([]);
+  expect(() => h.service.eventsAfter(ALICE, groupId, head + 1)).toThrow(expect.objectContaining({ code: "not_found", reason: "cursor_ahead" }));
+});
+
+test("live subscribers get logged events in order and live-only frames (typing, deltas) that are never logged", async () => {
+  const h = harness(() => "streamed answer");
+  const { groupId } = h.create();
+  const seen: Array<GroupEvent | LiveFrame> = [];
+  const off = h.service.subscribe(ALICE, groupId, item => seen.push(item));
+  h.service.post(ALICE, groupId, { eventId: "event-0019-ssss", text: "@Builder go" });
+  await h.service.idle();
+  off();
+  expect(seen.filter(item => "eventId" in item).map(item => (item as GroupEvent).type)).toEqual(["message.posted", "turn.granted", "message.posted", "turn.ended"]);
+  expect(seen.filter(item => !("eventId" in item)).map(item => item.type)).toEqual(["turn.typing", "message.delta"]);
+  expect(h.types(groupId).some(type => type === "turn.typing" || type === "message.delta")).toBe(false);
+  expect(h.service.subscribers(groupId)).toBe(0);
+});
+
+test("the account stream is told: group.changed for create, settings and membership, group.activity for every logged event", async () => {
+  const h = harness(() => "ok");
+  const { groupId } = h.create();
+  expect(h.activity.filter(item => (item.body as { type: string }).type === "group.changed")).toEqual([{ accountId: ALICE, body: { type: "group.changed", groupId } }]);
+  expect(h.activity.filter(item => (item.body as { type: string }).type === "group.activity").map(item => (item.body as { groupSeq: number }).groupSeq)).toEqual([1, 2, 3, 4]);
+  h.activity.length = 0;
+  h.service.post(ALICE, groupId, { eventId: "event-0020-tttt", text: "@Builder hi" });
+  await h.service.idle();
+  expect(h.activity.every(item => item.accountId === ALICE)).toBe(true);
+  expect(h.activity.map(item => (item.body as { type: string }).type)).toEqual(Array(4).fill("group.activity")); // messages and turns change no list
+  h.activity.length = 0;
+  h.service.patch(ALICE, groupId, { name: "Other" });
+  h.service.removeAgent(ALICE, groupId, REVIEWER);
+  h.service.remove(ALICE, groupId);
+  expect(h.activity.filter(item => (item.body as { type: string }).type === "group.changed")).toHaveLength(3);
+});
+
+test("deleting a group ends it: no longer listed or served, running turns cancelled, nothing more is logged, the log is kept", async () => {
+  const h = harness(() => "hold");
+  const { groupId } = h.create();
+  h.service.post(ALICE, groupId, { eventId: "event-0021-uuuu", text: "@Builder wait" });
+  await Bun.sleep(30);
+  h.service.remove(ALICE, groupId);
+  await h.service.idle();
+  expect(h.service.list(ALICE)).toEqual([]);
+  expect(() => h.service.get(ALICE, groupId)).toThrow(/not found/);
+  expect(() => h.service.post(ALICE, groupId, { eventId: "event-0022-vvvv", text: "x" })).toThrow(/not found/);
+  expect(h.log(groupId).at(-1)!.type).toBe("group.deleted");
+  expect(h.runs.size).toBe(1);
+  expect([...h.runs.values()][0]!.cancelled).toBe(true);
+});
+
+test("read markers move forward only and never past the head; unread counts messages from others", async () => {
+  const h = harness(() => "reply");
+  const { groupId } = h.create();
+  expect(h.service.read(ALICE, groupId, 0)).toEqual({ readSeq: 0, unread: 0 });
+  h.service.post(ALICE, groupId, { eventId: "event-0023-wwww", text: "@Builder hi" });
+  await h.service.idle();
+  expect(h.service.get(ALICE, groupId).unread).toBe(1); // the Agent's reply; the person's own message does not count
+  expect(h.service.read(ALICE, groupId, 999)).toMatchObject({ readSeq: h.store.head(groupId), unread: 0 });
+  expect(h.service.read(ALICE, groupId, 2).readSeq).toBe(h.store.head(groupId));
+  expect(() => h.service.read(ALICE, groupId, -1)).toThrow(/non-negative/);
+});
+
+test("interrupted turns resume after a restart with the same idempotency key and are not run twice", async () => {
+  const h = harness(() => "after restart");
+  const { groupId } = h.create([BUILDER]);
+  // A grant logged but never ended (the process died): written straight into the log.
+  h.store.append(groupId, (_state, head) => [
+    { eventId: "event-0024-xxxx", author: { kind: "human", accountId: ALICE }, at: 1, event: { type: "message.posted", body: { text: "@Builder hello", mentions: [BUILDER] } } },
+    { eventId: "grant-event-0024-xxxx", author: { kind: "system" }, at: 2, event: { type: "turn.granted", body: { agent: BUILDER, upToSeq: head + 1, chainId: "event-0024-xxxx", triggerSeq: head + 1, reason: "mention" } } },
+  ]);
+  expect(h.service.get(ALICE, groupId).activeTurns).toHaveLength(1);
+  h.service.resume();
+  h.service.resume();
+  await h.service.idle();
+  expect(h.started).toHaveLength(1);
+  expect(h.types(groupId).slice(-2)).toEqual(["message.posted", "turn.ended"]);
+  expect(h.service.get(ALICE, groupId).activeTurns).toEqual([]);
+  h.service.resume();
+  await h.service.idle();
+  expect(h.started).toHaveLength(1);
+});
+
+test("a long transcript still fits the turn input and several turns of one Agent run one after the other", async () => {
+  const order: string[] = [];
+  const h = harness((agentId, input) => { order.push(`${agentId}:${input.includes("#") ? "t" : ""}`); return "ok"; });
+  const { groupId } = h.create([BUILDER]);
+  for (let i = 0; i < 5; i += 1) h.service.post(ALICE, groupId, { eventId: `event-${say(i)}`, text: `@Builder ${"é".repeat(5_000)} ${i}` });
+  await h.service.idle();
+  expect(h.started).toHaveLength(5);
+  expect(h.started.every(start => Buffer.byteLength(start.input) <= 40_300)).toBe(true);
+  expect(h.started.every(start => start.conversation === h.started[0]!.conversation)).toBe(true);
+  expect(h.log(groupId).filter(event => event.type === "turn.ended")).toHaveLength(5);
+});

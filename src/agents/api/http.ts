@@ -22,6 +22,8 @@ import type { PersonalTaskView } from "../../accounts/personal-tools/http-contra
 import { BUNDLE_MEDIA_TYPE, BundleError, KNOWLEDGE_MODES, MEMORY_MODES, type KnowledgeMode, type MemoryMode } from "../bundle/format.ts";
 import { BundleServiceError, type AgentBundleService } from "../bundle/service.ts";
 import { activityAgentCalls, activityItems, type ActivityAgentCall } from "./activity.ts";
+import { handleGroupsRoute } from "./groups-http.ts";
+import type { GroupService } from "../../groups/service.ts";
 import { ACCOUNT_EVENTS, AccountEventWatcher, isManagementOnly, openAccountEventStream, parseEventCursor, type AccountEventHub } from "./account-events.ts";
 import { parseContext, renderRunInput, stripRenderedContext } from "./context.ts";
 import {
@@ -95,6 +97,8 @@ export interface AgentApiOptions {
    * `unavailable`. The host calls `hub.nudge()` after any write the Agent list or model list may show; Change events are published to the hub directly.
    */
   events?: AccountEventHub;
+  /** The group chat (`capabilities.groups`). Absent: the `/groups` routes answer `unavailable`. */
+  groups?: GroupService;
   /** Loopback PKCE OAuth manager for personal MCP servers. */
   mcpOAuth?: {
     start(principal: McpPrincipal, serverId: string): Promise<{ serverId: string; authorizationUrl: string; state: string; expiresAt: number }>;
@@ -338,6 +342,11 @@ export class AgentApiHttp {
             expectedRevision: requireRevision(body.expectedRevision, "expectedRevision"), decision: body.decision, ownerDoor: principal.preset === "management", source: "agent_api" }));
           return json({ run: this.run(view, principal.userId) });
         }
+      }
+      if (head === "groups") {
+        if (principal.preset !== "management") throw new AgentApiError("scope_required", "Group chat requires a management-preset credential.");
+        if (this.options.groups === undefined) throw new AgentApiError("unavailable", "This VoxLoom does not offer group chat.");
+        return await handleGroupsRoute({ request, url, rest, accountId: principal.userId, service: this.options.groups, body: allowed => this.body(request, allowed) });
       }
       if (head === "changes") return await this.changes(request, principal, url, rest);
       if (head === "standing-approvals") return await this.standingApprovals(request, principal, url, rest);
