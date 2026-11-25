@@ -61,8 +61,21 @@ export function createGroupLinkHandler(service: GroupService): (request: Request
         if (parts[3] === "decline") return json(service.invitationDecline(groupId, body));
         return failure(404, "not_found", "Not found.");
       }
-      const raw = /^Bearer ([^\s]+)$/u.exec(request.headers.get("authorization") ?? "")?.[1];
-      const engineId = raw === undefined ? null : service.linkAuth(raw, groupId);
+      const authorization = request.headers.get("authorization") ?? "";
+      let engineId: string | null;
+      let raw: string | undefined;
+      if (authorization.startsWith("VoxEngine ")) {
+        // G6: the member engine proves its identity; membership is read from this engine's own log, whatever term it is in.
+        const verdict = service.linkAuthIdentity(authorization, groupId, request.method, url.pathname + url.search);
+        if ("refused" in verdict) {
+          if (verdict.refused === "unauthorized") return failure(401, "unauthorized", "A signed request of a member engine of this group is required.", verdict.reason);
+          return failure(403, "not_granted", "This engine's people are no longer in the group.", verdict.reason);
+        }
+        engineId = verdict.engineId;
+      } else {
+        raw = /^Bearer ([^\s]+)$/u.exec(authorization)?.[1];
+        engineId = raw === undefined ? null : service.linkAuth(raw, groupId);
+      }
       if (engineId === null) {
         // G6: a token of an engine whose people are gone says so (`left` / `removed`), so a restarted engine reports the true reason.
         const closed = raw === undefined ? null : service.linkAuthRefusal(raw, groupId);

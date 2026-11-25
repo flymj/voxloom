@@ -9,6 +9,7 @@
 import { createPinnedTlsFetch } from "../accounts/personal-tools/a2a-tls.ts";
 import { readSse } from "../../sdk/agent-client/src/sse.ts";
 import { GROUP_LINK_PATH } from "./link-server.ts";
+import { signLinkAuth } from "./identity.ts";
 import { LINK_DEFAULTS, type GroupLinkTimings, type GroupService, type GroupServiceOptions, type LinkState } from "./service.ts";
 import { GroupError, type Attachment, type GroupEvent, type GroupPresence, type LiveFrame } from "./model.ts";
 import type { ReplicaLink } from "./store.ts";
@@ -151,9 +152,21 @@ export class GroupLinkManager {
     }
   }
 
-  async #call(runner: Runner, link: ReplicaLink, fetcher: typeof fetch, token: string, method: "GET" | "POST", path: string, body?: unknown, signal?: AbortSignal): Promise<Response> {
-    const response = await fetcher(`${link.homeOrigin}${GROUP_LINK_PATH}/groups/${encodeURIComponent(runner.groupId)}${path}`, {
-      method, headers: { authorization: `Bearer ${token}`, ...(body === undefined ? {} : { "content-type": "application/json" }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: signal ?? runner.controller.signal,
+  /**
+   * The `Authorization` of a call to the home: this engine's signed identity (G6; term independent, nothing a home had to hand out), or, for an engine
+   * without an identity, the home's bearer token.
+   */
+  #auth(link: ReplicaLink, method: string, url: string, token: string | null): string {
+    const identity = this.#options.engine?.identity;
+    if (identity === undefined) return `Bearer ${token ?? ""}`;
+    const parsed = new URL(url);
+    return signLinkAuth(identity, { audience: link.homeEngineId, groupId: parsed.pathname.split("/")[5] ? decodeURIComponent(parsed.pathname.split("/")[5]!) : "", method, path: parsed.pathname + parsed.search, at: (this.#options.authNow ?? Date.now)() });
+  }
+
+  async #call(runner: Runner, link: ReplicaLink, fetcher: typeof fetch, token: string | null, method: "GET" | "POST", path: string, body?: unknown, signal?: AbortSignal): Promise<Response> {
+    const url = `${link.homeOrigin}${GROUP_LINK_PATH}/groups/${encodeURIComponent(runner.groupId)}${path}`;
+    const response = await fetcher(url, {
+      method, headers: { authorization: this.#auth(link, method, url, token), ...(body === undefined ? {} : { "content-type": "application/json" }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: signal ?? runner.controller.signal,
     });
     if (response.status === 401) { await response.body?.cancel().catch(() => undefined); throw new Refused("token_refused"); }
     if (response.status === 403) {
@@ -167,7 +180,8 @@ export class GroupLinkManager {
   async #connect(runner: Runner, link: ReplicaLink): Promise<void> {
     const identity = this.#options.engine!.identity;
     const token = this.#options.secrets?.get(runner.groupId) ?? null;
-    if (token === null) throw new Refused("no_token");
+    // G6: the engine's identity authenticates the link; a bearer token is needed only by an engine that has none.
+    if (token === null && identity === undefined) throw new Refused("no_token");
     const fetcher = this.#fetchFor(link);
     const store = this.#options.store;
     this.#set(runner, "connecting");
@@ -240,7 +254,7 @@ export class GroupLinkManager {
   }
 
   /** Sends the outbox in order; what the home has is answered `replayed`, what it refuses is dropped and reported. */
-  async #pump(runner: Runner, link: ReplicaLink, fetcher: typeof fetch, token: string, connection: AbortController): Promise<void> {
+  async #pump(runner: Runner, link: ReplicaLink, fetcher: typeof fetch, token: string | null, connection: AbortController): Promise<void> {
     const store = this.#options.store;
     try {
       while (!connection.signal.aborted) {
@@ -281,11 +295,11 @@ export class GroupLinkManager {
   }
 
   /** Sends one blob this engine holds to the home, from the offset the home already has. */
-  async #pushBlob(runner: Runner, link: ReplicaLink, fetcher: typeof fetch, token: string, attachment: Attachment, signal: AbortSignal): Promise<void> {
+  async #pushBlob(runner: Runner, link: ReplicaLink, fetcher: typeof fetch, token: string | null, attachment: Attachment, signal: AbortSignal): Promise<void> {
     const blobs = this.#options.store.blobs();
     if (blobs === null || blobs.facts(runner.groupId, attachment.sha256) === null) throw new BlobRefused("blob_missing");
     const url = `${link.homeOrigin}${GROUP_LINK_PATH}/groups/${encodeURIComponent(runner.groupId)}/blobs/${attachment.sha256}`;
-    const headers = { authorization: `Bearer ${token}` };
+    const headers = { authorization: this.#auth(link, "HEAD", url, token) };
     const head = await fetcher(url, { method: "HEAD", headers, signal });
     await head.body?.cancel().catch(() => undefined);
     if (head.status === 401) throw new Refused("token_refused");
@@ -294,7 +308,7 @@ export class GroupLinkManager {
     for (let attempts = 0; ; attempts += 1) {
       const end = Math.min(attachment.size - 1, offset + BLOB_RANGE_BYTES - 1);
       const body = await blobs.readRange(runner.groupId, attachment.sha256, offset, end);
-      const response = await fetcher(url, { method: "PUT", headers: { ...headers, "content-range": `bytes ${offset}-${end}/${attachment.size}`, "content-type": "application/octet-stream" }, body, signal });
+      const response = await fetcher(url, { method: "PUT", headers: { authorization: this.#auth(link, "PUT", url, token), "content-range": `bytes ${offset}-${end}/${attachment.size}`, "content-type": "application/octet-stream" }, body, signal });
       const answer = await response.json().catch(() => null) as { state?: string; received?: number; details?: { toolCode?: string; received?: number } } | null;
       if (response.status === 401) throw new Refused("token_refused");
       if (response.status === 200 && answer?.state === "complete") return;
@@ -311,13 +325,13 @@ export class GroupLinkManager {
     const link = store.link(groupId);
     const token = this.#options.secrets?.get(groupId) ?? null;
     const blobs = store.blobs();
-    if (link === null || token === null || blobs === null) throw new GroupError("unavailable", "blob_unavailable", "This engine has no link to the group's home.");
+    if (link === null || (token === null && this.#options.engine === undefined) || blobs === null) throw new GroupError("unavailable", "blob_unavailable", "This engine has no link to the group's home.");
     const fetcher = this.#fetchFor(link);
     const url = `${link.homeOrigin}${GROUP_LINK_PATH}/groups/${encodeURIComponent(groupId)}/blobs/${sha256}`;
     let offset = Math.min(blobs.partial(groupId, sha256), Math.max(0, size - 1));
     for (let guard = 0; offset < size && guard < 64 * 1024; guard += 1) {
       const end = Math.min(size - 1, offset + BLOB_RANGE_BYTES - 1);
-      const response = await fetcher(url, { method: "GET", headers: { authorization: `Bearer ${token}`, range: `bytes=${offset}-${end}` }, signal: AbortSignal.timeout(60_000) });
+      const response = await fetcher(url, { method: "GET", headers: { authorization: this.#auth(link, "GET", url, token), range: `bytes=${offset}-${end}` }, signal: AbortSignal.timeout(60_000) });
       if (response.status === 404 || response.status === 410) { await response.body?.cancel().catch(() => undefined); throw new GroupError("not_found", "blob_unavailable", "The group's home no longer holds this file."); }
       if (response.status !== 206) { await response.body?.cancel().catch(() => undefined); throw new GroupError("unavailable", "blob_unavailable", `The home answered ${response.status} for the file.`); }
       const result = await blobs.receive(groupId, sha256, { start: offset, total: size, body: new Uint8Array(await response.arrayBuffer()), limits: UNBOUNDED });
@@ -326,7 +340,7 @@ export class GroupLinkManager {
   }
 
   /** Heartbeat every 20 s, and right after this copy applied something (the home hands the group over only to a copy that reports it is complete). */
-  async #heartbeat(runner: Runner, link: ReplicaLink, fetcher: typeof fetch, token: string, connection: AbortController): Promise<void> {
+  async #heartbeat(runner: Runner, link: ReplicaLink, fetcher: typeof fetch, token: string | null, connection: AbortController): Promise<void> {
     const beat = async (): Promise<void> => {
       // G5: the beat also says whether this engine's person is there (their client's report) and the state of the QCA Agents it hosts.
       const response = await this.#call(runner, link, fetcher, token, "POST", "/heartbeat", this.#service.heartbeatBody(runner.groupId), connection.signal);
@@ -350,9 +364,9 @@ export class GroupLinkManager {
     const frames = runner.live.splice(0);
     const link = this.#options.store.link(runner.groupId);
     const token = this.#options.secrets?.get(runner.groupId);
-    if (frames.length === 0 || link === null || token === null || token === undefined || runner.status.state !== "linked") return;
+    if (frames.length === 0 || link === null || (token === undefined && this.#options.engine === undefined) || runner.status.state !== "linked") return;
     try {
-      const response = await this.#call(runner, link, this.#fetchFor(link), token, "POST", "/live", { frames });
+      const response = await this.#call(runner, link, this.#fetchFor(link), token ?? null, "POST", "/live", { frames });
       await response.body?.cancel().catch(() => undefined);
     } catch { /* live frames are best effort */ }
   }

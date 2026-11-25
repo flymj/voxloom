@@ -112,6 +112,28 @@ export const eventSignaturePayload = (event: SignableEvent): string =>
 export const signEvent = (identity: EngineIdentity, event: SignableEvent): string => identity.sign(eventSignaturePayload(event));
 export const verifyEvent = (publicKey: string, event: SignableEvent & { sig?: string }): boolean => event.sig !== undefined && verifySignature(publicKey, eventSignaturePayload(event), event.sig);
 
+// ---- link authentication (G6) ---------------------------------------------------------------------------------------------------
+
+/** How long a signed request stays valid, either side of the verifier's clock. */
+export const LINK_AUTH_WINDOW_MS = 5 * 60_000;
+export interface LinkAuthParts { engineId: string; at: number; nonce: string; signature: string }
+const NONCE = /^[A-Za-z0-9_-]{16,32}$/u;
+/** What a member engine signs to call a group link: who is called (the audience), which group, which request, when. Term independent: no home token is involved. */
+export const linkAuthPayload = (input: { audience: string; groupId: string; method: string; path: string; at: number; nonce: string }): string =>
+  ["voxloom.group-link.v1", input.audience, input.groupId, input.method.toUpperCase(), input.path, String(input.at), input.nonce].join("\n");
+/** The `Authorization` value of a request this engine makes to `audience` (the engine id of the home or peer it calls). */
+export function signLinkAuth(identity: EngineIdentity, input: { audience: string; groupId: string; method: string; path: string; at: number }): string {
+  const nonce = randomBytes(12).toString("base64url");
+  return `VoxEngine v1.${identity.id}.${input.at}.${nonce}.${identity.sign(linkAuthPayload({ ...input, nonce }))}`;
+}
+export function parseLinkAuth(header: string | null): LinkAuthParts | null {
+  const match = /^VoxEngine v1\.(eng_[A-Za-z0-9_-]{22})\.(\d{10,16})\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]{86})$/u.exec(header ?? "");
+  if (match === null || !NONCE.test(match[3]!)) return null;
+  return { engineId: match[1]!, at: Number(match[2]), nonce: match[3]!, signature: match[4]! };
+}
+export const verifyLinkAuth = (publicKey: string, parts: LinkAuthParts, input: { audience: string; groupId: string; method: string; path: string }): boolean =>
+  verifySignature(publicKey, linkAuthPayload({ ...input, at: parts.at, nonce: parts.nonce }), parts.signature);
+
 // ---- person links ---------------------------------------------------------------------------------------------------------------
 
 export interface LinkedAccount { engineId: string; accountId: string }

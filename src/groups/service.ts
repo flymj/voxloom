@@ -27,6 +27,7 @@ import {
   agentKey, agentMember, takeoverOf, TAKEOVER_MODES, LEASE_SECONDS, type TakeoverMode, type TakeoverSettings, type EngineLink, DEFAULT_SETTINGS, filesOf, INVITATION_LIMITS, RETENTION_MS, GROUP_LIMITS, GROUP_MEMORY_SETTINGS, PIN_EVENT_TYPES, PIN_LIMITS, groupMemoryOf, GroupError, OWNER_TIMEOUT_SECONDS, sameAgent, ROUTING_POLICIES, TURN_DETAIL_MAX_CHARS,
   type GroupInvitation, type JoinConsent, type MemberState, type LinkClosedReason, type OwnerPresence, type OwnerState, type Attachment, type GroupFileSettings, type GroupPin, type PinProposal, type WaitKind, type AgentRef, type EngineKey, type EventAuthor, type GroupEvent, type GroupPresence, type GroupRouting, type GroupSettings, type GroupState, type HumanRef, type LiveFrame, type MemberRef, type Mention, type PresenceState, type TurnOutcome,
 } from "./model.ts";
+import { LINK_AUTH_WINDOW_MS, parseLinkAuth, verifyLinkAuth } from "./identity.ts";
 import { canServeAll, claimBeats, claimOf, claimOrder, humanHolder, memberEngineIds, personOfEngine } from "./rules.ts";
 import { attachmentOf, attachmentRejection, checkFileSettings, describeAttachment, sanitizeName, fileRemovalRejection, parsePostedAttachments, planTurnAttachments, windowAttachments, type AttachmentInput, type BlobFacts, type WindowAttachment } from "./attachments.ts";
 import { BLOB_CHUNK_MAX_BYTES, ORPHAN_GRACE_MS, type ReceiveResult } from "./blobs.ts";
@@ -151,6 +152,8 @@ export interface GroupServiceOptions {
   transport?: (link: ReplicaLink) => typeof fetch;
   /** G5: messages per minute one member of another person may propose (default 20). */
   postsPerMinute?: number;
+  /** G6: the wall clock of link authentication (test seam; the service clock `now` stays the log's). */
+  authNow?: () => number;
   /** G5: bytes a member engine of another person may fetch per day (default 256 MiB, never below the group's per-file limit). */
   blobDailyBytes?: number;
 }
@@ -1348,6 +1351,31 @@ export class GroupService implements BlobService {
    * the engine is told so, instead of a bare refusal it could only report as `token_refused`. Null for a token this home never minted, or one that is
    * merely expired or rotated.
    */
+  /**
+   * G6: authentication by the member engine's identity, from this engine's own folded log (term independent: a home of any term answers the
+   * same way). Refused with the reason a client can act on: `unauthorized` (a bad signature, an engine the log does not know, a stale or repeated
+   * request), `left` / `removed` (the engine's people are gone), `not_member`.
+   */
+  linkAuthIdentity(header: string | null, groupId: string, method: string, pathAndQuery: string): { engineId: string } | { refused: "unauthorized" | "left" | "removed" | "not_member" | "group_deleted"; reason: string } {
+    const parts = parseLinkAuth(header);
+    const own = this.#options.engine?.identity;
+    if (parts === null || own === undefined) return { refused: "unauthorized", reason: "token_refused" };
+    const wall = (this.#options.authNow ?? Date.now)();
+    if (Math.abs(wall - parts.at) > LINK_AUTH_WINDOW_MS) return { refused: "unauthorized", reason: "stale_request" };
+    const state = this.#store.state(groupId);
+    const key = state?.engines[parts.engineId];
+    if (state === null || key === undefined) return { refused: "unauthorized", reason: "unknown_engine" };
+    if (!verifyLinkAuth(key, parts, { audience: own.id, groupId, method, path: pathAndQuery })) return { refused: "unauthorized", reason: "bad_signature" };
+    for (const [nonce, until] of this.#authNonces) if (until <= wall) this.#authNonces.delete(nonce);
+    if (this.#authNonces.has(parts.nonce)) return { refused: "unauthorized", reason: "repeated_request" };
+    this.#authNonces.set(parts.nonce, wall + 2 * LINK_AUTH_WINDOW_MS);
+    if (!memberEngineIds(state).includes(parts.engineId)) {
+      const closed = this.#closureOf(state, parts.engineId);
+      return { refused: closed ?? "not_member", reason: closed ?? "not_member" };
+    }
+    return { engineId: parts.engineId };
+  }
+  readonly #authNonces = new Map<string, number>();
   linkAuthRefusal(raw: string, groupId: string): LinkClosedReason | null {
     const engineId = this.#store.tokenEngineOf(raw, groupId);
     const state = this.#store.state(groupId);
@@ -1899,14 +1927,14 @@ export class GroupService implements BlobService {
    * Gives this engine its home for a group it replicates: where the home is, its key, and the bearer token the home minted for this engine
    * (kept in the credential store). The link starts at once and catches up from this copy's head.
    */
-  putLink(accountId: string, groupId: string, input: { home: HomeDelivery; token: string }): HomeView {
+  putLink(accountId: string, groupId: string, input: { home: HomeDelivery; /** Optional since G6: the link is authenticated by this engine's identity; a bearer token is kept for an engine that has none. */ token?: string }): HomeView {
     if (this.#options.engine === undefined || this.#options.secrets === undefined) throw new GroupError("unavailable", "no_engine_identity", "This engine cannot hold group links.");
     if (!GROUP_ID.test(groupId)) throw new GroupError("invalid_request", "invalid_group_id", "groupId is not a group id.");
     const existing = this.#store.creatorOf(groupId);
     if (existing !== null && existing !== accountId) throw new GroupError("not_found", "group_not_found", "Group not found.");
     const state = existing === null ? null : this.#store.state(groupId);
     if (input.home.engineId === this.engineId) throw new GroupError("invalid_request", "home_is_self", "The home is this engine.");
-    if (!isEngineIdValue(input.home.engineId) || typeof input.home.publicKey !== "string" || !/^vlg_[A-Za-z0-9_-]{43}$/u.test(input.token)) throw new GroupError("invalid_request", "invalid_link", "home and token are malformed.");
+    if (!isEngineIdValue(input.home.engineId) || typeof input.home.publicKey !== "string" || (input.token !== undefined && !/^vlg_[A-Za-z0-9_-]{43}$/u.test(input.token))) throw new GroupError("invalid_request", "invalid_link", "home and token are malformed.");
     let origin: URL;
     try { origin = new URL(input.home.origin); } catch { throw new GroupError("invalid_request", "invalid_link", "home.origin must be an https origin."); }
     if (origin.protocol !== "https:" || origin.origin !== input.home.origin) throw new GroupError("invalid_request", "invalid_link", "home.origin must be an https origin.");
@@ -1915,7 +1943,7 @@ export class GroupService implements BlobService {
     if (state !== null && state.engines[input.home.engineId] !== undefined && state.engines[input.home.engineId] !== input.home.publicKey) throw new GroupError("invalid_request", "engine_key_mismatch", "The key does not match the one this group's log recorded for that engine.");
     this.#store.putLink({ groupId, localAccountId: accountId, homeEngineId: input.home.engineId, homePublicKey: input.home.publicKey, homeOrigin: input.home.origin, homeCertPin: pin, createdAt: this.#now });
     this.#store.pinEngine(input.home.engineId, input.home.publicKey, this.#now);
-    this.#options.secrets.put(groupId, input.token);
+    if (input.token !== undefined) this.#options.secrets.put(groupId, input.token); else this.#options.secrets.delete(groupId);
     this.#manager?.start(groupId);
     return this.linkView(groupId);
   }

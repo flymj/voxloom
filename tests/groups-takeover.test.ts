@@ -1,7 +1,7 @@
 // Group chat G5 leftovers and G6 (rooms that outlive one machine), in process: engines of different people linked by the real group-link protocol.
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import type { GroupEvent } from "../src/groups/model.ts";
-import { aliceAndBob, caught, closeFabric, newFabric, ref, until } from "./support/people-fabric.ts";
+import { aliceAndBob, caught, closeFabric, newFabric, peopleEngine, ref, until } from "./support/people-fabric.ts";
 
 setDefaultTimeout(30_000);
 const fabric = newFabric();
@@ -51,4 +51,61 @@ test("C3: a held ask_me draft that its owner never decides ends the turn failed 
   expect(b.service.drafts(b.accountId, groupId, SCRIBE)).toEqual([]);
   expect(await caught(() => b.service.decideDraft(b.accountId, groupId, SCRIBE, draft!.grantSeq, "approve"))).toEqual({ code: "revision_conflict", reason: "draft_decided" });
   expect(b.service.get(b.accountId, groupId).waiting).toEqual([]);
+});
+
+// ---- link authentication by engine identity (G6) -----------------------------------------------------------------------------------
+
+import { signLinkAuth } from "../src/groups/identity.ts";
+import { GROUP_LINK_PATH } from "../src/groups/link-server.ts";
+
+const call = async (to: { handler: (r: Request) => Promise<Response | null>; identity: { id: string } }, groupId: string, who: { identity: Parameters<typeof signLinkAuth>[0] }, method: string, path: string, over: { audience?: string; at?: number; header?: string } = {}): Promise<{ status: number; body: { details?: { reason?: string } } & Record<string, unknown> }> => {
+  const url = `https://x.example${GROUP_LINK_PATH}/groups/${groupId}${path}`;
+  const parsed = new URL(url);
+  const header = over.header ?? signLinkAuth(who.identity, { audience: over.audience ?? to.identity.id, groupId, method, path: parsed.pathname + parsed.search, at: over.at ?? Date.now() });
+  const response = (await to.handler(new Request(url, { method, headers: { authorization: header, ...(method === "POST" ? { "content-type": "application/json" } : {}) }, ...(method === "POST" ? { body: "{}" } : {}) })))!;
+  return { status: response.status, body: await response.json().catch(() => ({})) as never };
+};
+
+test("identity authentication: a member engine's signed request is accepted by the home; a bad signature, another audience, a stale timestamp, a repeated request and a stranger are refused", async () => {
+  const { a, b, groupId } = await aliceAndBob(fabric);
+  expect((await call(a, groupId, b, "POST", "/heartbeat")).status).toBe(200);
+  // another audience (a request meant for B replayed at A)
+  expect((await call(a, groupId, b, "POST", "/heartbeat", { audience: b.identity.id })).body.details?.reason).toBe("bad_signature");
+  // stale
+  expect((await call(a, groupId, b, "POST", "/heartbeat", { at: Date.now() - 10 * 60_000 })).body.details?.reason).toBe("stale_request");
+  // a repeated request (the same header twice)
+  const header = signLinkAuth(b.identity, { audience: a.identity.id, groupId, method: "POST", path: `${GROUP_LINK_PATH}/groups/${groupId}/heartbeat`, at: Date.now() });
+  expect((await call(a, groupId, b, "POST", "/heartbeat", { header })).status).toBe(200);
+  expect((await call(a, groupId, b, "POST", "/heartbeat", { header })).body.details?.reason).toBe("repeated_request");
+  // a different path than the one signed
+  expect((await call(a, groupId, b, "POST", "/live", { header: signLinkAuth(b.identity, { audience: a.identity.id, groupId, method: "POST", path: `${GROUP_LINK_PATH}/groups/${groupId}/heartbeat`, at: Date.now() }) })).body.details?.reason).toBe("bad_signature");
+  // an engine the log does not know
+  const stranger = peopleEngine(fabric, "S", "acct-sam", {});
+  const refused = await call(a, groupId, stranger, "POST", "/heartbeat");
+  expect(refused.status).toBe(401);
+  expect(refused.body.details?.reason).toBe("unknown_engine");
+  // garbage
+  expect((await call(a, groupId, b, "POST", "/heartbeat", { header: "VoxEngine v1.nonsense" })).status).toBe(401);
+});
+
+test("identity authentication keeps removal effective: a removed or departed engine's valid signature is refused with removed / left, by the home, with no token involved", async () => {
+  const { a, b, groupId } = await aliceAndBob(fabric);
+  expect((await call(a, groupId, b, "POST", "/heartbeat")).status).toBe(200);
+  a.service.removePerson(a.accountId, groupId, b.accountId);
+  const refused = await call(a, groupId, b, "POST", "/heartbeat");
+  expect(refused).toMatchObject({ status: 403, body: { details: { reason: "removed" } } });
+  closeFabric(fabric);
+  const second = await aliceAndBob(fabric);
+  second.b.service.leave(second.b.accountId, second.groupId);
+  await until(() => second.a.store.events(second.groupId).some(event => event.type === "member.left"));
+  expect(await call(second.a, second.groupId, second.b, "POST", "/heartbeat")).toMatchObject({ status: 403, body: { details: { reason: "left" } } });
+});
+
+test("a link works with no token at all: the replica holds none, the home minted none that is used, and the stream still flows", async () => {
+  const { a, b, groupId } = await aliceAndBob(fabric);
+  b.secrets.delete(groupId);
+  b.service.store(); // (the copy reads the link row, not a secret)
+  b.restart();
+  a.service.post(a.accountId, groupId, { eventId: "evt-notoken-0001", text: "still flowing" });
+  await until(() => b.store.events(groupId).some(event => event.eventId === "evt-notoken-0001"), 8_000, "post reaches B");
 });

@@ -117,14 +117,14 @@ async function handleLinkRoutes(context: GroupsRouteContext): Promise<Response> 
       const groupId = idOf(rest[1]);
       if (request.method === "DELETE") return json(service.removeLink(accountId, groupId));
       const body = await context.body(["home", "token"]);
-      if (!isRecord(body.home) || typeof body.token !== "string") throw invalid("home and token are required.");
+      if (!isRecord(body.home) || (body.token !== undefined && typeof body.token !== "string")) throw invalid("home is required; token is optional (the link is authenticated by this engine's identity).");
       const home = body.home as unknown as HomeDelivery;
       if (typeof home.origin !== "string" || typeof home.engineId !== "string" || typeof home.publicKey !== "string") throw invalid("home must be {engineId, publicKey, origin, certPin}.");
       let origin: URL;
       try { origin = new URL(home.origin); } catch { throw invalid("home.origin must be an https origin."); }
       // Loopback is allowed exactly as the SSH A2A path allows it (the person's own forwards); a private-range or special address is not.
       if (origin.protocol !== "https:" || await checkOutboundUrl(origin) !== "ok") throw new AgentApiError("invalid_request", "home.origin is not an address this engine may call.", "invalid_link");
-      return json({ link: service.putLink(accountId, groupId, { home, token: body.token }) });
+      return json({ link: service.putLink(accountId, groupId, { home, ...(body.token === undefined ? {} : { token: body.token as string }) }) });
     }
   }
   throw new AgentApiError("not_found", "Not found.");
