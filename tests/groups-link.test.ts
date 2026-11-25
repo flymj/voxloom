@@ -394,3 +394,49 @@ test("after the home moved, the new home removes the old home's Agent: the event
   expect(a.service.get(people.a, groupId).home.state).toBe("linked");
   expect(a.service.get(people.a, groupId).members.map(member => member.handle)).toEqual(["ann", "Scribe"]);
 });
+
+// ---- G3: pins across two engines ----------------------------------------------------------------------------------------------------
+
+test("pins replicate: an Agent of the other engine proposes (signed by that engine), a person there decides (a proposal to the home); both copies fold the same and every event verifies", async () => {
+  const { a, b, groupId } = await pair();
+  await until(() => b.store.head(groupId) === a.store.head(groupId));
+  // Scribe lives on B: its proposal is B's event, logged by the home A.
+  const proposal = b.service.proposePin(groupId, SCRIBE, { text: "发布评审在周三下午", sources: [], grantSeq: 5 });
+  expect(proposal.status).toBe("proposed");
+  const pinId = (proposal as { pinId: string }).pinId;
+  await until(() => a.store.events(groupId).some(event => event.type === "pin.proposed"));
+  await until(() => same(a, b, groupId));
+  const proposed = a.store.events(groupId).find(event => event.type === "pin.proposed")!;
+  expect(proposed.author).toMatchObject({ kind: "agent", agentId: "scribe", engineId: b.identity.id });
+  expect(a.service.get(people.a, groupId).pinProposals.map(p => p.pinId)).toEqual([pinId]);
+  expect(b.service.get(people.b, groupId).pinProposals.map(p => p.pinId)).toEqual([pinId]);
+  // The person decides on B (not the home): the answer is `pending` until the home has logged it.
+  const decided = b.service.decidePin(people.b, groupId, pinId, "confirm");
+  expect(decided.state).toBe("pending");
+  await until(() => a.store.events(groupId).some(event => event.type === "pin.added"));
+  await until(() => same(a, b, groupId));
+  const added = a.store.events(groupId).find(event => event.type === "pin.added")!;
+  expect(added.author).toMatchObject({ kind: "human", accountId: people.b, engineId: b.identity.id });
+  for (const engineView of [a.service.get(people.a, groupId), b.service.get(people.b, groupId)]) {
+    expect(engineView.pins.map(pin => [pin.pinId, pin.text])).toEqual([[pinId, "发布评审在周三下午"]]);
+    expect(engineView.pinProposals).toEqual([]);
+  }
+  // Both copies verify event by event, and fold to the same state.
+  for (const e of [a, b]) {
+    const events = e.store.events(groupId);
+    for (let i = 0; i < events.length; i += 1) expect(verifyLoggedEvent(i === 0 ? null : foldGroup(events.slice(0, i)), events[i]!)).toEqual({ ok: true });
+  }
+  expect(JSON.stringify(foldGroup(b.store.events(groupId)))).toBe(JSON.stringify(foldGroup(a.store.events(groupId))));
+  // The pin is in the next turn of the Agent on the other engine too (its own copy of the log).
+  a.service.post(people.a, groupId, { eventId: "evt-pin-follow-0001", text: "@Scribe what do we know?" });
+  await until(() => b.started.length > 0);
+  expect(b.started.at(-1)!.input).toContain("- 发布评审在周三下午");
+  // A person on the other engine removes it; the home applies it and both copies follow.
+  expect(b.service.removePin(people.b, groupId, pinId).state).toBe("pending");
+  await until(() => a.store.events(groupId).some(event => event.type === "pin.removed"));
+  await until(() => same(a, b, groupId));
+  expect(a.service.get(people.a, groupId).pins).toEqual([]);
+  expect(b.service.get(people.b, groupId).pins).toEqual([]);
+  // The home refuses what the rules refuse: a proposal for a board that has a pin of that id, or an author that is not a member of the engine.
+  expect(b.service.proposePin(groupId, BUILDER, { text: "builder lives on A", sources: [], grantSeq: 6 })).toEqual({ status: "rejected", reason: "not_member" });
+});

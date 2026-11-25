@@ -4,7 +4,7 @@
  */
 export const AGENT_API_PATH = "/api/agent/v1";
 export const AGENT_API_VERSION = { major: 1, revision: 4 } as const;
-export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, changeFields: true, activity: true, models: true, providers: true, schedules: true, chatTimeline: true, steer: true, deliverySteer: true, a2aImport: true, a2aInvites: true, mcpOAuth: true, accountEvents: true, modelExecutorState: true, groups: true, agentPlacement: true, managedCloudParents: true, qcaOutbound: true } as const;
+export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, changeFields: true, activity: true, models: true, providers: true, schedules: true, chatTimeline: true, steer: true, deliverySteer: true, a2aImport: true, a2aInvites: true, mcpOAuth: true, accountEvents: true, modelExecutorState: true, groups: true, groupMemory: true, agentPlacement: true, managedCloudParents: true, qcaOutbound: true } as const;
 
 export const AGENT_API_ROUTES = [
   { method: "GET", path: "/meta", auth: false },
@@ -20,6 +20,8 @@ export const AGENT_API_ROUTES = [
   { method: "POST", path: "/groups/:id/messages", auth: true },
   { method: "GET", path: "/groups/:id/events", auth: true },
   { method: "POST", path: "/groups/:id/read", auth: true },
+  { method: "POST", path: "/groups/:id/pins/:pinId/decision", auth: true },
+  { method: "DELETE", path: "/groups/:id/pins/:pinId", auth: true },
   { method: "POST", path: "/groups/:id/links/:engineId/token", auth: true },
   { method: "DELETE", path: "/groups/:id/pending/:eventId", auth: true },
   { method: "POST", path: "/groups/:id/home/handoff", auth: true },
@@ -57,6 +59,12 @@ export const AGENT_API_ROUTES = [
   { method: "GET", path: "/agents/:ownerAccountId/:agentId/bundle", auth: true },
   { method: "POST", path: "/agents/:ownerAccountId/:agentId/a2a-invite", auth: true },
   { method: "GET", path: "/agents/:ownerAccountId/:agentId/exchanges", auth: true },
+  { method: "GET", path: "/agents/:ownerAccountId/:agentId/dream-report", auth: true },
+  { method: "POST", path: "/agents/:ownerAccountId/:agentId/dream-report/decisions", auth: true },
+  { method: "GET", path: "/agents/:ownerAccountId/:agentId/groups/:groupId/memory", auth: true },
+  { method: "PUT", path: "/agents/:ownerAccountId/:agentId/groups/:groupId/memory", auth: true },
+  { method: "POST", path: "/agents/:ownerAccountId/:agentId/groups/:groupId/forget", auth: true },
+  { method: "PUT", path: "/agents/:ownerAccountId/:agentId/memories/:candidateId/shareable", auth: true },
   { method: "POST", path: "/a2a/preview", auth: true },
   { method: "GET", path: "/a2a-invites", auth: true },
   { method: "DELETE", path: "/a2a-invites/:tokenId", auth: true },
@@ -254,9 +262,9 @@ export const AGENT_API_ACCOUNT_EVENTS = {
  */
 export const AGENT_API_GROUPS = {
   path: "/groups",
-  eventTypes: ["group.created", "group.deleted", "home.moved", "member.joined", "member.left", "member.removed", "message.deleted", "message.edited", "message.posted", "settings.changed", "turn.ended", "turn.granted", "turn.waiting"],
+  eventTypes: ["group.created", "group.deleted", "home.moved", "member.joined", "member.left", "member.removed", "message.deleted", "message.edited", "message.posted", "pin.added", "pin.proposed", "pin.rejected", "pin.removed", "settings.changed", "turn.ended", "turn.granted", "turn.waiting"],
   /** Named by the design, not produced by this version. */
-  reservedEventTypes: ["file.removed", "member.declined", "member.invited", "pin.added", "pin.removed", "reaction.set", "role.changed"],
+  reservedEventTypes: ["file.removed", "member.declined", "member.invited", "reaction.set", "role.changed"],
   liveFrameTypes: ["message.delta", "presence.changed", "turn.typing"],
   controlFrameTypes: ["ready"],
   eventKeys: ["at", "author", "body", "eventId", "groupId", "seq", "type"],
@@ -279,7 +287,19 @@ export const AGENT_API_GROUPS = {
   patchFields: ["name", "routing", "settings"],
   postFields: ["eventId", "mentions", "replyTo", "text"],
   summaryKeys: ["agentCount", "createdAt", "groupId", "headSeq", "isHome", "lastActivityAt", "lastMessage", "memberCount", "name", "readSeq", "routing", "unread"],
-  viewKeys: ["activeTurns", "agentCount", "createdAt", "creator", "groupId", "headSeq", "home", "isHome", "lastActivityAt", "lastMessage", "memberCount", "members", "name", "pending", "presence", "readSeq", "routing", "settings", "unread", "waiting"],
+  viewKeys: ["activeTurns", "agentCount", "createdAt", "creator", "groupId", "headSeq", "home", "isHome", "lastActivityAt", "lastMessage", "memberCount", "members", "name", "pending", "pinProposals", "pins", "presence", "readSeq", "routing", "settings", "unread", "waiting"],
+  /**
+   * Pins (G3, capability `groupMemory`): the room's agreed facts. An Agent proposes one in a group run (`pin.proposed {pinId, text, proposer, sources}`; `pinId` is the proposal's eventId);
+   * nothing is pinned until a human member decides through `POST /groups/:id/pins/:pinId/decision {decision: "confirm" | "reject"}`, which logs `pin.added {pinId, text, confirmedBy}` or
+   * `pin.rejected {pinId, rejectedBy}`; `DELETE /groups/:id/pins/:pinId` logs `pin.removed {pinId, removedBy}`. Pins are part of the replicated, signed log (a decision made on a member engine
+   * is a proposal to the home, like a post), are listed on `GET /groups/:id` (`pins`, at most `pinsMax`; `pinProposals`, at most `proposalsMax`) and are injected into every member Agent's group run.
+   */
+  pinKeys: ["addedSeq", "confirmedBy", "pinId", "text"],
+  pinProposalKeys: ["pinId", "proposedSeq", "proposer", "sources", "text"],
+  pinLimits: { textMaxChars: 1_000, pinsMax: 100, proposalsMax: 20, sourcesMax: 20 },
+  pinDecisions: ["confirm", "reject"],
+  /** The answer of the decision and removal routes: `state` is `added`, `rejected`, `removed`, or `pending` (this engine is not the home and has not heard back yet). */
+  pinStates: ["added", "pending", "rejected", "removed"],
   memberKeys: ["displayName", "handle", "joinedSeq", "own", "ref", "role", "via"],
   /** Present on a member only when it is not an ordinary Agent: `agentKind: "qca"` marks a Qoder Cloud Agent its owner connected (its turns run in Qoder's cloud, called through the owner's Flybots). Absent means a local Agent or a person. */
   memberOptionalKeys: ["agentKind"],
@@ -289,7 +309,7 @@ export const AGENT_API_GROUPS = {
   turnEndedOptionalKeys: ["detail", "messageSeq", "reason"],
   turnDetailMaxChars: 300,
   /** The `details.toolCode` values a group route can carry. */
-  reasons: ["agent_disabled","agent_not_found","already_delivered","already_home","already_member","attestation_expired","bad_attestation","bad_signature","body_too_large","cursor_ahead","engine_key_mismatch","engine_mismatch","engine_not_listed","engine_not_member","engine_offline","event_id_reused","facilitator_not_member","facilitator_required","facilitator_unexpected","grant_closed","group_limit","group_not_found","home_is_self","home_moved","home_reachable","home_unreachable","home_unsupported","in_flight","invalid_agents","invalid_attestation","invalid_author","invalid_body","invalid_chain","invalid_cursor","invalid_event_id","invalid_group_id","invalid_history", "invalid_memory","invalid_json","invalid_link","invalid_mentions","invalid_name","invalid_person_link","invalid_proposals","invalid_seq","invalid_signatures","invalid_text","invalid_waiting","is_home","key_mismatch","link_not_found","member_limit","member_not_found","method_not_allowed","no_engine_identity","no_link_listener","not_admin","not_home","not_member","not_own_account","not_owner","pending_not_found","person_link_bad_signature","person_link_malformed","person_link_unsigned_engine","pin_required","qca_unsupported","replica_behind","reply_missing","same_engine","single_needs_one_agent","text_too_long","token_refused","type_not_proposable","unknown_mention","unknown_reply_target","unsigned"],
+  reasons: ["agent_disabled","agent_not_found","already_delivered","already_home","already_member","attestation_expired","bad_attestation","bad_signature","body_too_large","cursor_ahead","engine_key_mismatch","engine_mismatch","engine_not_listed","engine_not_member","engine_offline","event_id_reused","facilitator_not_member","facilitator_required","facilitator_unexpected","grant_closed","group_limit","group_not_found","home_is_self","home_moved","home_reachable","home_unreachable","home_unsupported","in_flight","invalid_agents","invalid_attestation","invalid_author","invalid_body","invalid_chain","invalid_cursor","invalid_decision","invalid_event_id","invalid_group_id","invalid_history","invalid_json","invalid_link","invalid_memory","invalid_mentions","invalid_name","invalid_person_link","invalid_pin_id","invalid_proposals","invalid_seq","invalid_signatures","invalid_sources","invalid_text","invalid_waiting","is_home","key_mismatch","link_not_found","member_limit","member_not_found","method_not_allowed","no_engine_identity","no_link_listener","not_admin","not_home","not_member","not_own_account","not_owner","pending_not_found","person_link_bad_signature","person_link_malformed","person_link_unsigned_engine","pin_exists","pin_limit","pin_not_found","pin_proposals_limit","pin_refused","pin_required","pin_text_changed","qca_unsupported","replica_behind","reply_missing","same_engine","single_needs_one_agent","text_too_long","token_refused","type_not_proposable","unknown_mention","unknown_reply_target","unsigned"],
   /** Reasons a `turn.ended` carries (`unavailable` and `failed` outcomes). `waiting_for_approval` and `waiting_for_input` were given by engines before SDK 1.4.18 (the turn was cancelled); this engine parks the turn instead (`turn.waiting`) and never gives them. */
   turnReasons: ["account_not_connected", "agent_unavailable", "chain_agent_runs", "chain_runs", "conversation_busy", "engine_offline", "executor_unavailable", "not_member", "owner_timeout", "poll_failed", "qca_egress_denied", "qca_failed", "qca_needs_input", "qca_offline", "qca_start_failed", "qca_timeout", "qca_unknown_outcome", "removed", "replica_behind", "run_failed", "start_failed", "timeout", "waiting_for_approval", "waiting_for_input"],
   limits: { nameMaxChars: 120, messageMaxChars: 16_000, membersMax: 32, agentsPerRequestMax: 16, mentionsMax: 16, groupsPerAccountMax: 200, eventIdPattern: "^[A-Za-z0-9._-]{8,64}$", chainRunsMax: 12, chainRunsPerAgentMax: 3 },
@@ -299,6 +319,40 @@ export const AGENT_API_GROUPS = {
   backlogMax: 256,
   subscribersMax: 16,
 } as const;
+/**
+ * Group memory (`capabilities.groupMemory`, G3 of design 2026-11-25-group-chat.md): what an Agent learns in a group stays in that group (its notebook, L1)
+ * and reaches the Agent's long-term memory only through the nightly Dream and the owner's decision. Owner door, management preset, the caller's own Agents.
+ * `GET /agents/:owner/:agent/dream-report` is the Dream report (the existing `dream_report` shape plus `groups`: per-group sections with candidates, each with its kind,
+ * a provenance summary, the gates it passed and its decision `state`, what the night held back by reason (counts, no text) and what it skipped and why); the account
+ * event `dream.report {ownerAccountId, agentId, reportId}` says a new one exists. `POST .../dream-report/decisions` decides candidates (`approve`: the Agent remembers it,
+ * confirmed, with its origin group and provenance; `reject`: it stays in the group's notebook). `.../groups/:groupId/memory` reads and sets the owner's per-group
+ * `promote` (ask | auto | never) and `onLeave` (purge | archive_30d); `.../groups/:groupId/forget` erases what the Agent learnt in a group (and with `alsoPromoted` the entries
+ * whose origin is exactly that group); `.../memories/:candidateId/shareable` says which groups' runs may read an entry of the Agent's own memory. The group's own setting
+ * `settings.memory` (may_be_learnt | stays_here) is set with `PATCH /groups/:id`.
+ */
+export const AGENT_API_GROUP_MEMORY = {
+  capability: "groupMemory",
+  groupMemorySettings: ["may_be_learnt", "stays_here"],
+  promoteSettings: ["ask", "auto", "never"],
+  onLeaveSettings: ["archive_30d", "purge"],
+  shareableValues: ["group:<groupId>", "groups", null],
+  candidateKinds: ["owner_preference", "person_at_work", "project_fact", "room_logistics", "skill", "world_fact"],
+  candidateStates: ["confirmed", "held", "probation", "proposed", "rejected"],
+  gates: ["confidentiality", "corroboration", "generality", "other_people", "policy", "source_trust"],
+  decisions: ["approve", "reject"],
+  decideFields: ["decisions", "groupId", "groupPolicy", "reportId"],
+  decisionResultKeys: ["candidateId", "decision", "ok"],
+  decisionResultOptionalKeys: ["entryId", "error", "state"],
+  reportGroupKeys: ["createdAt", "day", "reportId", "sections", "skipped"],
+  sectionKeys: ["candidates", "consolidated", "groupId", "groupMemory", "groupName", "held", "promote"],
+  candidateKeys: ["auto", "candidateId", "entryId", "gates", "kind", "partition", "provenance", "state", "text"],
+  skippedReasons: ["budget", "group_cap", "group_gone", "no_new_notes"],
+  /** Per night and Agent: at most `maxGroups` groups are looked at (most recently active first); a pass judges at most `maxCandidates` notes within `maxInputChars`. */
+  caps: { maxGroups: 5, maxCandidates: 20, maxInputChars: 12_000, archiveDays: 30, probationReads: 2 },
+  originPrefix: "group:",
+  entryOrigin: "group:<groupId>",
+} as const;
+
 /**
  * Group links (`capabilities.groupLinks`, G2): one person across several engines. `GET /meta` names this engine (`engine: {id, publicKey, fingerprint, link?}`).
  * The client that holds the owner key of every engine wires them: a person link (each engine signs the statement for its own account), then
@@ -342,7 +396,7 @@ export const AGENT_API_GROUP_LINKS = {
     { method: "POST", path: "/groups/:id/heartbeat" },
     { method: "POST", path: "/groups/:id/live" },
   ],
-  proposalTypes: ["message.posted", "turn.ended", "turn.waiting"],
+  proposalTypes: ["message.posted", "pin.added", "pin.proposed", "pin.rejected", "pin.removed", "turn.ended", "turn.waiting"],
   proposalStatuses: ["logged", "rejected", "replayed"],
   heartbeatMs: 20_000,
   offlineAfterMs: 60_000,

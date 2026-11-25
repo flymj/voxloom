@@ -19,7 +19,7 @@ export interface DreamDecideResult { reportId: string; results: DecisionResult[]
 /** What the owner's memory service needs to know about a group; supplied by the host that holds the group log. */
 export interface GroupDirectoryPort {
   /** Null when the group is unknown here; `gone` when it was deleted or the Agent is no longer a member. */
-  info(groupId: string): { policy: GroupMemoryPolicy; gone: boolean; labelOf?: (ref: import("../groups/model.ts").MemberRef) => string } | null;
+  info(groupId: string, agent: { ownerAccountId: string; agentId: string }): { policy: GroupMemoryPolicy; gone: boolean; labelOf?: (ref: import("../groups/model.ts").MemberRef) => string } | null;
 }
 export class GroupMemoryError extends Error {
   constructor(readonly code: "invalid_arguments" | "not_found" | "invalid_state", message: string) { super(message); this.name = "GroupMemoryError"; }
@@ -56,21 +56,23 @@ export class GroupMemoryAdmin {
         continue;
       }
       if (candidate.state === "probation") {
-        // The owner confirms an entry already on probation: no new gate, the entry is theirs now.
+        // The owner confirms an entry already on probation: no new gate, the entry is theirs now (confirmed).
         try { if (candidate.l2EntryId !== null && memory.get(candidate.l2EntryId)?.tier !== "confirmed") memory.promote(candidate.l2EntryId, actor, undefined, now); }
         catch { results.push({ ...base, ok: false, error: "confirm_failed" }); continue; }
         store.setState(candidate.candidateId, "confirmed", now);
         results.push({ ...base, ok: true, state: "confirmed", entryId: candidate.l2EntryId });
         continue;
       }
-      const info = this.#directory?.info(candidate.groupId) ?? null;
+      const info = this.#directory?.info(candidate.groupId, { ownerAccountId: scope.accountId, agentId: scope.agentId }) ?? null;
       const promoted = promoteCandidate(l2, candidate, {
-        ...scope, mode: "confirmed", groupPolicy: info === null || info.gone ? null : info.policy, promote: store.settings(candidate.groupId).promote, now,
+        ...scope, mode: "probation", groupPolicy: info === null || info.gone ? null : info.policy, promote: store.settings(candidate.groupId).promote, now,
         authorLabels: (candidate.provenance?.authors ?? []).filter(a => !(a.kind === "human" && a.accountId === scope.accountId)).map(a => info?.labelOf?.(a) ?? (a.kind === "human" ? a.accountId : a.agentId)),
       });
       if (!promoted.ok) { results.push({ ...base, ok: false, error: promoted.reason }); continue; }
-      store.setState(candidate.candidateId, "confirmed", now, promoted.entryId);
-      results.push({ ...base, ok: true, state: "confirmed", entryId: promoted.entryId });
+      // The owner's approval admits the entry to the Agent's memory as an observation, on probation: it is used from now on, and becomes
+      // confirmed when the owner approves it once more in the report, or when other conversations have read it (sweepProbation).
+      store.setState(candidate.candidateId, "probation", now, promoted.entryId);
+      results.push({ ...base, ok: true, state: "probation", entryId: promoted.entryId });
     }
     const groups: DreamDecideResult["groups"] = [];
     if (input.groupPolicy !== undefined) {

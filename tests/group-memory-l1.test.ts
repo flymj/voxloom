@@ -36,6 +36,7 @@ const log = new Map<number, { author: MemberRef; at: number }>([[3, { author: ow
 const port = (pins: Array<{ pinId: string; text: string }> = []): GroupMemoryPort => ({
   turn: (_group, grantSeq) => grantSeq === 9 ? { upToSeq: 6, triggerSeq: 5, chainId: "chain-1", message: seq => log.get(seq) ?? null } : null,
   pins: () => pins.map((pin, i) => ({ ...pin, addedSeq: 10 + i, confirmedBy: owner })),
+  proposePin: (_group, _agent, input) => input.text.length > 1000 ? { status: "rejected", reason: "invalid_text" } : { status: "proposed", pinId: `pinp-${input.grantSeq}-fake` },
 });
 function ctxOf(manager: PersonalMemoryManager, groupId = G1, withL2 = false): GroupRunMemory {
   const key = { accountId: "alice", agentId: "helper" };

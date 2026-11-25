@@ -139,13 +139,21 @@ export type GroupEventBody =
   | { type: "turn.waiting"; body: { agent: AgentRef; chainId: string; grantSeq: number; kind: WaitKind } }
   | { type: "turn.ended"; body: { agent: AgentRef; outcome: TurnOutcome; chainId: string; /** The `turn.granted` this ends; null when the turn was refused before a grant (chain limits, unavailable Agent). */ grantSeq: number | null; triggerSeq: number; reason?: string; /** The reason in words for a person (a QCA Agent's turn only), at most {@link TURN_DETAIL_MAX_CHARS} characters. */ detail?: string; /** The `message.posted` that holds the reply, when `outcome` is `replied`. */ messageSeq?: number; /** G2: the reply this turn ended with (its eventId); `messageSeq` is filled in by the home. */ messageEventId?: string } }
   /** G2: the home moves to another member engine. `lastSeq` is the seq of this event (the new home starts at `lastSeq + 1`). `forced`: the old home was unreachable and the new home's own replica head is the truth. */
-  | { type: "home.moved"; body: { from: string; to: EngineKey; lastSeq: number; forced?: boolean } };
+  | { type: "home.moved"; body: { from: string; to: EngineKey; lastSeq: number; forced?: boolean } }
+  /** G3: an Agent of the group proposes a fact for the room's pinboard (L1s). Nothing is pinned until a human member confirms (`pin.added`). `pinId` is the proposal's eventId. */
+  | { type: "pin.proposed"; body: { pinId: string; text: string; proposer: AgentMemberRef; /** The transcript positions the proposal rests on. */ sources: number[] } }
+  /** G3: a human member confirmed the proposal `pinId` as it was written (`text` repeats it, so the signed event says what was pinned). The pin is injected into every member Agent's group run. */
+  | { type: "pin.added"; body: { pinId: string; text: string; confirmedBy: HumanRef } }
+  /** G3: a human member declined the proposal `pinId`. */
+  | { type: "pin.rejected"; body: { pinId: string; rejectedBy: HumanRef } }
+  /** G3: a human member removed the pin `pinId`. */
+  | { type: "pin.removed"; body: { pinId: string; removedBy: HumanRef } };
 
 export type GroupEvent = EventBase & GroupEventBody;
 export type GroupEventType = GroupEvent["type"];
-export const EVENT_TYPES: readonly GroupEventType[] = ["group.created", "group.deleted", "settings.changed", "member.joined", "member.left", "member.removed", "message.posted", "message.edited", "message.deleted", "turn.granted", "turn.waiting", "turn.ended", "home.moved"];
+export const EVENT_TYPES: readonly GroupEventType[] = ["group.created", "group.deleted", "settings.changed", "member.joined", "member.left", "member.removed", "message.posted", "message.edited", "message.deleted", "turn.granted", "turn.waiting", "turn.ended", "home.moved", "pin.proposed", "pin.added", "pin.rejected", "pin.removed"];
 /** Named by the design, not produced in G1; a client must ignore a type it does not know. */
-export const RESERVED_EVENT_TYPES = ["member.invited", "member.declined", "role.changed", "reaction.set", "pin.added", "pin.removed", "file.removed"] as const;
+export const RESERVED_EVENT_TYPES = ["member.invited", "member.declined", "role.changed", "reaction.set", "file.removed"] as const;
 
 /** Frames that exist only on the wire, never in the log (typing, streaming): no `id:` line, so a resume cursor never points at one. */
 export type LiveFrame =
@@ -177,6 +185,12 @@ export interface MemberState {
   joinedSeq: number;
 }
 
+/** G3 bounds of the pinboard. */
+export const PIN_LIMITS = { textMaxChars: 1_000, activeMax: 100, proposalsMax: 20, sourcesMax: 20, pinIdPattern: "^[A-Za-z0-9._-]{8,64}$" } as const;
+export interface GroupPin { pinId: string; text: string; addedSeq: number; confirmedBy: HumanRef }
+export interface PinProposal { pinId: string; text: string; proposer: AgentMemberRef; sources: number[]; proposedSeq: number }
+export const PIN_EVENT_TYPES = ["pin.proposed", "pin.added", "pin.rejected", "pin.removed"] as const;
+
 export interface GroupState {
   groupId: string;
   name: string;
@@ -189,6 +203,10 @@ export interface GroupState {
   deleted: boolean;
   /** G2: the engine whose members carry no `engineId` (the engine that created, or first replicated, the group); null in a group that was never replicated. */
   originEngineId: string | null;
+  /** G3: the active pins (the room's agreed facts), oldest first; at most {@link PIN_LIMITS.activeMax}. */
+  pins: GroupPin[];
+  /** G3: proposals waiting for a human member, oldest first; at most {@link PIN_LIMITS.proposalsMax}. */
+  pinProposals: PinProposal[];
   /** G2: the engine keys the log records (home, and every member engine at its `member.joined`), by engine id. A replica verifies signatures against these. */
   engines: Record<string, string>;
 }

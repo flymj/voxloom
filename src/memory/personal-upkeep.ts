@@ -1,6 +1,8 @@
 import type { AgentDefinition } from "../domain.ts";
 import { loadTenantAgentDefinition, resolveAgentRuntimeModel } from "../accounts/personal-tools/agent-run.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
+import type { GroupDreamPorts } from "../dream/group-dream.ts";
+import { sweepGroupNotebooks, type GroupGoneProbe } from "./group-way-down.ts";
 import { DreamScheduler } from "../dream/dream-scheduler.ts";
 import { DreamService, type DreamRuntimePort } from "../dream/dream-service.ts";
 import { drainMemoryOutbox } from "../knowledge/memory-outbox.ts";
@@ -61,6 +63,11 @@ export interface PersonalMemoryUpkeepOptions {
   workspaces: WorkspaceManager;
   paths: VoxLoomPaths;
   personalMemory: PersonalMemoryManager;
+  /**
+   * Group chat G3: the stage "group -> Agent" of the nightly Dream (`ports`), how the hourly sweep learns a group ended for an Agent
+   * (`probe`), and what a past request was (probation read evidence). Absent: the Dream does not look at group notebooks.
+   */
+  groupMemory?: { ports: Omit<GroupDreamPorts, "now">; probe?: GroupGoneProbe };
   /** The model runtime a Dream runs on. Lazy by contract: it is only called when a Dream is actually due, so a host may start its Runtime here. */
   runtime: DreamRuntimePort;
   /** Dream scheduler poll period; default 30 s. */
@@ -95,11 +102,13 @@ export class PersonalMemoryUpkeep {
       ...(now === undefined ? {} : { now }),
       service: new DreamService({
         registry: options.registry, workspaces: options.workspaces, runtime: options.runtime, ...(now === undefined ? {} : { now }),
+        ...(options.groupMemory === undefined ? {} : { groupMemory: { manager: personalMemory, ports: options.groupMemory.ports } }),
         resolveModelId: (agent, modelId) => resolveAgentRuntimeModel(options.paths, agent, modelId),
       }),
       // Personal mode has no DM installations: every store is its own subject under the live owner check, whatever an earlier `serve` recorded.
       personalMemory: {
-        stores: () => personalMemory.stores().map(entry => ({ ...entry, installationIds: [] })),
+        // An Agent that only ever chatted in groups has a notebook but no store of its own yet: its Dream still has a report to write.
+        stores: () => [...personalMemory.stores(), ...(options.groupMemory === undefined ? [] : personalMemory.groupOnlyStores())].map(entry => ({ ...entry, installationIds: [] })),
         open: key => personalMemory.open(key),
         personStores: () => personalMemory.personStores(),
         openPerson: accountId => personalMemory.openPerson(accountId),
@@ -113,6 +122,13 @@ export class PersonalMemoryUpkeep {
     if (this.#stopped) return;
     try { maintainPersonalStores(this.#options.registry, this.#options.personalMemory, now); }
     catch (error) { this.#report(error); }
+    // Group chat G3, the way down: notebooks of groups that ended for an Agent are purged or archived; archives older than 30 days go.
+    const probe = this.#options.groupMemory?.probe;
+    if (probe !== undefined) {
+      const manager = this.#options.personalMemory;
+      try { sweepGroupNotebooks(manager, probe, (accountId, agentId) => manager.hasAgent({ accountId, agentId }) ? manager.open({ accountId, agentId }) : null, now); }
+      catch (error) { this.#report(error); }
+    }
   }
 
   /** One Dream scheduling pass (what the poll timer runs). Never throws. */

@@ -3,7 +3,8 @@ import { renderRunInput, stripRenderedContext } from "../../agents/api/context.t
 import { OwnerMessageHost } from "./owner-message.ts";
 import { createPersonalMemoryService, type PersonalMemoryService, type PersonalMemoryServiceOptions } from "../../knowledge/personal-memory-service.ts";
 import { PersonalMemoryError, type MemoryStores } from "../../memory/memory-service.ts";
-import { groupMemoryGet, groupMemoryNote, groupMemorySearch, type GroupMemoryPort, type GroupRunMemory } from "../../memory/group-notebook.ts";
+import type { GroupDirectoryPort } from "../../memory/group-admin.ts";
+import { groupMemoryGet, groupMemoryNote, groupMemoryPin, groupMemorySearch, type GroupMemoryPort, type GroupRunMemory } from "../../memory/group-notebook.ts";
 import { AGENT_MEMORY_BUDGET, agentMemoryGet, agentMemoryNote, agentMemorySearch, type AgentMemoryNoteResult } from "../../memory/agent-memory.ts";
 import type { TaskConnectorCreatePort, TaskConnectorToolPort } from "../../task-connector/tool-protocol.ts";
 import { loopConversationKey } from "../../loops/channel-steering.ts";
@@ -967,6 +968,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #personalMemory: PersonalToolsServiceOptions["personalMemory"];
   /** Group chat G3: what the log says about a group turn (provenance of notes) and the pins of a group. Set by the console once the group service exists. */
   #groupMemory: GroupMemoryPort | null = null;
+  #groupDirectory: GroupDirectoryPort | undefined;
   readonly #memoryDream: PersonalToolsServiceOptions["memoryDream"];
   readonly #factExtractor: FactExtractorPort | null;
   readonly #memoryModelFor: PersonalToolsServiceOptions["memoryModelFor"];
@@ -3336,6 +3338,7 @@ export class PersonalToolsService implements PersonalHttpService {
       manager: this.#personalMemory,
       ...(this.#memoryDream === undefined ? {} : { dream: this.#memoryDream }),
       skillLibrary: accountId => this.#execution === null ? null : SkillLibrary.open(prepareAccountTenant(this.#execution.paths, accountId).root),
+      ...(this.#groupDirectory === undefined ? {} : { groups: this.#groupDirectory }),
     });
     return this.#memoryService;
   }
@@ -3498,6 +3501,18 @@ export class PersonalToolsService implements PersonalHttpService {
   /** The console builds the tenant client after this service; until it is set, voxloom_admin reports `unavailable`. */
   setAdmin(wiring: AdminWiring): void { this.#admin = wiring; }
   setGroupMemory(port: GroupMemoryPort | null): void { this.#groupMemory = port; }
+  /** Group chat G3: what the owner's group-memory decisions need to know about a group. Set before the first memory call. */
+  setGroupDirectory(directory: GroupDirectoryPort | null): void { this.#groupDirectory = directory ?? undefined; this.#memoryService = undefined; }
+  /**
+   * Group chat G3, probation read evidence: which conversation a past run belonged to and whether it finished normally; null when the run
+   * is unknown or not readable. Read-only.
+   */
+  requestFacts(userId: string, requestId: string): { conversationId: string; finishedNormally: boolean } | null {
+    try {
+      const view = this.#historyView(userId, this.#historyOwner(userId, requestId), requestId, false);
+      return { conversationId: view.request.source.conversationId, finishedNormally: view.status === "completed" };
+    } catch { return null; }
+  }
 
   sharedInstructions(userId: string): { instructions: string; revision: number } {
     if (this.#mcpEntries.isGuest(userId)) fail("NOT_FOUND");
@@ -4333,7 +4348,9 @@ export class PersonalToolsService implements PersonalHttpService {
       if (replay !== undefined) return replay as unknown as Record<string, unknown>;
       if (budget.note >= AGENT_MEMORY_BUDGET.note) throw new SelfExecutionError("self_memory_budget");
       budget.note += 1;
-      const result = groupMemoryNote(ctx, this.#groupMemory, { text: parsed.data.text, runId: tracked.requestId, idempotencyKey: parsed.data.idempotency_key, seqs: parsed.data.seqs }, now);
+      const result: AgentMemoryNoteResult = parsed.data.pin === true
+        ? groupMemoryPin(ctx, this.#groupMemory, { text: parsed.data.text, agent: { ownerAccountId: request.agent.ownerAccountId, agentId: request.agent.agentId }, seqs: parsed.data.seqs })
+        : groupMemoryNote(ctx, this.#groupMemory, { text: parsed.data.text, runId: tracked.requestId, idempotencyKey: parsed.data.idempotency_key, seqs: parsed.data.seqs }, now);
       budget.notes.set(parsed.data.idempotency_key, result);
       this.#note(tracked, "memory.group.note", "Agent 记录了一条群聊笔记", { status: result.status, ...("reason" in result ? { reason: result.reason } : {}) }, result.status === "rejected" ? "warn" : "info");
       return result as unknown as Record<string, unknown>;

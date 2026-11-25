@@ -40,12 +40,13 @@ export interface GroupInfo {
 /** One model call on the Agent's memory model; null when it failed. Bound to the Agent by the Dream that runs the stage. */
 export type GroupDreamAsk = (input: { system: string; user: string; key: string }) => Promise<string | null>;
 export interface GroupDreamPorts {
-  info(groupId: string): GroupInfo | null;
+  /** The group as this Agent sees it; `gone` when the group ended or the Agent is no longer in it. Null when this engine does not know the group. */
+  info(groupId: string, agent: { ownerAccountId: string; agentId: string }): GroupInfo | null;
   now(): number;
   /** Tells the owner's account stream that a report exists (`dream.report { reportId }`). */
-  emit?(accountId: string, reportId: string): void;
+  emit?(scope: { accountId: string; agentId: string }, reportId: string): void;
   /** Which conversation a past run belonged to and how it ended (probation read evidence). Absent: probation is confirmed by the owner only. */
-  requestFacts?: RequestFactsResolver;
+  requestFacts?: (accountId: string, requestId: string) => ReturnType<RequestFactsResolver>;
 }
 
 export const GROUP_PROMOTION_INSTRUCTION = `现在进入每日自省（dream）的「群聊记忆」环节。下面是你在群聊里为自己记的若干条笔记，每条有宿主分配的编号 c1、c2……。
@@ -115,11 +116,11 @@ export class GroupDreamStage {
     const now = this.#ports.now();
     const store = l2.groupCandidates();
     // Probation first: entries already promoted may have earned their confirmation.
-    if (this.#ports.requestFacts !== undefined) { try { sweepProbation(l2, this.#ports.requestFacts, now); } catch { /* the owner can still confirm */ } }
+    if (this.#ports.requestFacts !== undefined) { const facts = this.#ports.requestFacts; try { sweepProbation(l2, id => facts(scope.accountId, id), now); } catch { /* the owner can still confirm */ } }
     const skipped: GroupReportBody["skipped"] = [];
     const eligible: Array<{ info: GroupInfo }> = [];
     for (const groupId of this.#manager.groupsOf(scope.accountId, scope.agentId)) {
-      const info = this.#ports.info(groupId);
+      const info = this.#ports.info(groupId, { ownerAccountId: scope.accountId, agentId: scope.agentId });
       if (info === null || info.gone) { skipped.push({ groupId, groupName: info?.name ?? null, reason: "group_gone" }); continue; }
       eligible.push({ info });
     }
@@ -138,7 +139,7 @@ export class GroupDreamStage {
     const waiting = new Set(sections.map(s => s.groupId));
     for (const c of [...store.list({ state: "proposed" }), ...store.list({ state: "probation" })]) {
       if (waiting.has(c.groupId)) continue;
-      const info = this.#ports.info(c.groupId);
+      const info = this.#ports.info(c.groupId, { ownerAccountId: scope.accountId, agentId: scope.agentId });
       if (info === null || info.gone) continue;
       store.upsertReport(c.candidateId, reportId);
       sections.push(this.#sectionOf(l2, scope.accountId, info, reportId, 0, {}, 0));
@@ -147,7 +148,7 @@ export class GroupDreamStage {
     if (sections.length === 0 && skipped.length === 0) return null;
     const body: GroupReportBody = { reportId, day, createdAt: now, sections, skipped };
     store.saveReport(reportId, day, now, body);
-    if (sections.some(s => s.candidates.length > 0)) { try { this.#ports.emit?.(scope.accountId, reportId); } catch { /* the report exists; a missed event only delays the card */ } }
+    if (sections.some(s => s.candidates.length > 0)) { try { this.#ports.emit?.(scope, reportId); } catch { /* the report exists; a missed event only delays the card */ } }
     return body;
   }
 

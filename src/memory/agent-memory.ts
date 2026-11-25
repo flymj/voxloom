@@ -30,6 +30,8 @@ export interface AgentMemorySearchResult { results: AgentMemorySearchHit[]; trun
 export interface AgentMemoryGetResult { id: string; short_code: string; kind: string; layer: MemoryLayerName; content: string; truncated: boolean; updated_at: string }
 export type AgentMemoryNoteResult =
   | { status: "noted" | "duplicate"; id: string; short_code: string }
+  /** Group run only: the text was proposed to the room as a pin; `id` is the pin proposal's id (a person confirms it). */
+  | { status: "proposed"; id: string }
   | { status: "duplicate" }
   | { status: "rejected"; reason: AgentMemoryNoteReason };
 /** Stable codes; never carry the rejected text. */

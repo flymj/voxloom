@@ -4,7 +4,7 @@ import { KnowledgeRetriever } from "../knowledge/retriever.ts";
 import { indexTerms } from "../knowledge/tokenizer.ts";
 import type { WorkspaceStore } from "../workspaces/workspace-store.ts";
 import {
-  noteIntoStore, type AgentMemoryGetResult, type AgentMemoryNoteResult, type AgentMemorySearchHit, type AgentMemorySearchResult,
+  checkNoteText, noteIntoStore, type AgentMemoryGetResult, type AgentMemoryNoteResult, type AgentMemorySearchHit, type AgentMemorySearchResult,
 } from "./agent-memory.ts";
 import { PROVENANCE_LIMITS, type GroupProvenance } from "./group-meta.ts";
 import { MEMORY_EXCERPT_CHARS } from "./memory-service.ts";
@@ -33,6 +33,8 @@ export interface GroupTurnFacts {
 export interface GroupMemoryPort {
   turn(groupId: string, grantSeq: number): GroupTurnFacts | null;
   pins(groupId: string): GroupPin[];
+  /** An Agent of this engine proposes a pin; a person confirms it later. */
+  proposePin(groupId: string, agent: { ownerAccountId: string; agentId: string }, input: { text: string; sources: readonly number[]; grantSeq: number | null }): { status: "proposed"; pinId: string } | { status: "rejected"; reason: string };
 }
 
 /** A store that can be read but not written through this type (the memory layer of the Agent, or its shareable part). */
@@ -80,6 +82,20 @@ export function noteProvenance(port: GroupMemoryPort | null, ctx: Pick<GroupRunM
 /** `memory_note` of a group run: an observation in L1 with provenance. Never writes L2 or L3. */
 export function groupMemoryNote(ctx: GroupRunMemory, port: GroupMemoryPort | null, input: { text: string; runId: string; idempotencyKey: string; seqs?: readonly number[] | undefined }, now: number): AgentMemoryNoteResult {
   return noteIntoStore(ctx.l1, ctx.agentId, { text: input.text, runId: input.runId, idempotencyKey: input.idempotencyKey, forgetEpoch: ctx.sourceForgetEpoch }, now, noteProvenance(port, ctx, input.seqs, input.runId, now));
+}
+
+/**
+ * `memory_note` with `pin: true` in a group run: the text is proposed to the room (`pin.proposed`), not kept in the notebook. The same
+ * text gates apply (a credential never goes to a room's pinboard); a person of the room must confirm before anything is pinned.
+ */
+export function groupMemoryPin(ctx: GroupRunMemory, port: GroupMemoryPort | null, input: { text: string; agent: { ownerAccountId: string; agentId: string }; seqs?: readonly number[] | undefined }): AgentMemoryNoteResult {
+  const pre = checkNoteText(input.text);
+  if (pre.rejected !== undefined) return pre.rejected;
+  if (port === null) return { status: "rejected", reason: "unavailable" };
+  const facts = ctx.grantSeq === null ? null : port.turn(ctx.groupId, ctx.grantSeq);
+  const sources = facts === null ? [] : [...new Set((input.seqs ?? []).filter(seq => seq >= 1 && seq <= facts.upToSeq && facts.message(seq) !== null))].concat((input.seqs ?? []).length === 0 ? [facts.triggerSeq] : []);
+  const result = port.proposePin(ctx.groupId, input.agent, { text: pre.body, sources, grantSeq: ctx.grantSeq });
+  return result.status === "proposed" ? { status: "proposed", id: result.pinId } : { status: "rejected", reason: "not_accepted" };
 }
 
 const pinHit = (pin: GroupPin, score: number): { hit: AgentMemorySearchHit; score: number } => ({ score, hit: { id: `pin:${pin.pinId}`, short_code: "", kind: "pin", excerpt: clip(pin.text, MEMORY_EXCERPT_CHARS), layer: "pins", updated_at: iso(0) } });

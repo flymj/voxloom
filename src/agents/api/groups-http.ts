@@ -213,6 +213,19 @@ export async function handleGroupsRoute(context: GroupsRouteContext): Promise<Re
       // A post accepted by an engine that is not the home waits in its outbox: 202, `event.seq` is 0 and `pending` names it.
       return json({ event, replayed, ...(pending === undefined ? {} : { pending }) }, pending !== undefined ? 202 : replayed ? 200 : 201);
     }
+    // G3 pins: a person confirms or declines an Agent's proposal, or removes a pin.
+    if (action === "pins" && (rest.length === 4 || rest.length === 5)) {
+      const pinId = rest[3] ?? "";
+      if (!/^[A-Za-z0-9._-]{8,64}$/u.test(pinId)) throw new AgentApiError("not_found", "Pin not found.", "pin_not_found");
+      noQuery();
+      if (rest.length === 5 && rest[4] === "decision") {
+        only("POST");
+        const body = await context.body(["decision"]);
+        if (body.decision !== "confirm" && body.decision !== "reject") throw invalid("decision must be confirm or reject.");
+        return json(service.decidePin(accountId, groupId, pinId, body.decision));
+      }
+      if (rest.length === 4) { only("DELETE"); return json(service.removePin(accountId, groupId, pinId)); }
+    }
     if (rest.length === 3 && action === "read") {
       only("POST");
       noQuery();

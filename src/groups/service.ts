@@ -18,12 +18,12 @@ import { verifyLoggedEvent } from "./verify.ts";
 import { CHAIN_RUNS } from "../chat/chain-limits.ts";
 import {
   admitTurn, agentRefs, cascadeOfRemoving, checkRouting, clampChain, defaultRouting, foldGroup, grantsOfChain, handleBase, handlesOf, hasAgent, hasHuman, mentionsInText,
-  clampWaiting, openGrants, planAddAgents, renderTurnInput, reserveHandle, routeMessage, routingAfterMembership, groupConversationId, waitsOfGrant,
+  clampWaiting, openGrants, pinRejection, planAddAgents, renderTurnInput, reserveHandle, routeMessage, routingAfterMembership, groupConversationId, waitsOfGrant,
 } from "./rules.ts";
 import { GroupStore, ReplicaHoleError, type EventSigner, type NewEvent, type ReplicaLink } from "./store.ts";
 import {
-  agentKey, agentMember, DEFAULT_SETTINGS, GROUP_LIMITS, GROUP_MEMORY_SETTINGS, groupMemoryOf, GroupError, OWNER_TIMEOUT_SECONDS, sameAgent, ROUTING_POLICIES, TURN_DETAIL_MAX_CHARS,
-  type WaitKind, type AgentRef, type EngineKey, type EventAuthor, type GroupEvent, type GroupPresence, type GroupRouting, type GroupSettings, type GroupState, type HumanRef, type LiveFrame, type MemberRef, type Mention, type PresenceState, type TurnOutcome,
+  agentKey, agentMember, DEFAULT_SETTINGS, GROUP_LIMITS, GROUP_MEMORY_SETTINGS, PIN_EVENT_TYPES, PIN_LIMITS, groupMemoryOf, GroupError, OWNER_TIMEOUT_SECONDS, sameAgent, ROUTING_POLICIES, TURN_DETAIL_MAX_CHARS,
+  type GroupPin, type PinProposal, type WaitKind, type AgentRef, type EngineKey, type EventAuthor, type GroupEvent, type GroupPresence, type GroupRouting, type GroupSettings, type GroupState, type HumanRef, type LiveFrame, type MemberRef, type Mention, type PresenceState, type TurnOutcome,
 } from "./model.ts";
 import { humanHolder } from "./rules.ts";
 
@@ -95,7 +95,7 @@ export class TurnRefused extends Error {
   constructor(readonly outcome: "unavailable" | "failed", readonly reason: string, message?: string, readonly detail?: string) { super(message ?? reason); this.name = "TurnRefused"; }
 }
 
-export type GroupActivity = (accountId: string, body: { type: "group.changed"; groupId: string } | { type: "group.activity"; groupId: string; groupSeq: number }) => void;
+export type GroupActivity = (accountId: string, body: { type: "group.changed"; groupId: string } | { type: "group.activity"; groupId: string; groupSeq: number } | { type: "pin.changed"; groupId: string }) => void;
 
 export interface GroupServiceOptions {
   store: GroupStore;
@@ -126,7 +126,9 @@ export interface WaitingTurnView { agent: AgentRef; grantSeq: number; runId: str
 export interface GroupView extends GroupSummary { settings: GroupSettings; creator: HumanRef; members: GroupMemberView[]; activeTurns: ActiveTurnView[]; /** Owner-scoped (management scope, the group's one person in G1; in G5 only the Agent's owner sees its entry). */ waiting: WaitingTurnView[];
   /** G2: this engine's link to the group's home. */ home: HomeView;
   /** G2: this engine's members' posts the home has not logged yet, oldest first (always empty on the home). */ pending: PendingPostView[];
-  /** G2: live presence of the member engines (never logged). */ presence: GroupPresence }
+  /** G2: live presence of the member engines (never logged). */ presence: GroupPresence;
+  /** G3: the pins the room agreed on, oldest first (at most 100): shown to every member and injected into every Agent's group run. */ pins: GroupPin[];
+  /** G3: pin proposals of the Agents that wait for a human member (at most 20): confirm or reject through `POST /groups/:id/pins/:pinId/decision`. */ pinProposals: PinProposal[] }
 
 const ULID_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /** A 26-character, time-ordered identifier (ULID layout). */
@@ -242,6 +244,8 @@ export class GroupService {
       activeTurns: openGrants(events).map(grant => ({ agent: grant.body.agent, grantSeq: grant.seq, chainId: grant.body.chainId, triggerSeq: grant.body.triggerSeq })),
       waiting: [...this.#waits.values()].filter(wait => wait.groupId === groupId).sort((a, b) => a.sinceSeq - b.sinceSeq).map(({ groupId: _group, ...wait }) => wait),
       home: this.homeView(state), pending: this.pendingOf(groupId), presence: this.presenceOf(state),
+      pins: state.pins.map(({ pinId, text, addedSeq, confirmedBy }) => ({ pinId, text, addedSeq, confirmedBy })),
+      pinProposals: state.pinProposals.map(({ pinId, text, proposer, sources, proposedSeq }) => ({ pinId, text, proposer, sources, proposedSeq })),
     };
   }
 
@@ -512,6 +516,87 @@ export class GroupService {
     this.#options.activity?.(accountId, { type: "group.changed", groupId });
     return { withdrawn: true };
   }
+
+  // ---- pins (G3) ----------------------------------------------------------------------------------------------------------------
+
+  /**
+   * An Agent of this engine proposes a fact for the room's pinboard (`pin.proposed`). Nothing is pinned until a human member confirms
+   * ({@link decidePin}). The proposal is the Agent's own event: signed by this engine, logged by the home like any other. Idempotent on
+   * (turn, text). Returns a machine reason when the room's rules refuse it (a full board, a bad text).
+   */
+  proposePin(groupId: string, agent: AgentRef, input: { text: string; sources: readonly number[]; grantSeq: number | null }): { status: "proposed"; pinId: string } | { status: "rejected"; reason: string } {
+    const state = this.#store.state(groupId);
+    if (state === null || state.deleted || !hasAgent(state, agent) || !this.hostsAgent(state, agent)) return { status: "rejected", reason: "not_member" };
+    const text = input.text.normalize("NFKC").trim();
+    const sources = [...new Set(input.sources.filter(seq => Number.isSafeInteger(seq) && seq >= 1 && seq <= state.headSeq))].slice(0, PIN_LIMITS.sourcesMax).sort((a, b) => a - b);
+    const pinId = `pinp-${input.grantSeq ?? 0}-${new Bun.CryptoHasher("sha256").update(`${agentKey(agent)}\n${text}`).digest("hex").slice(0, 12)}`;
+    if (state.pinProposals.some(item => item.pinId === pinId) || state.pins.some(item => item.pinId === pinId)) return { status: "proposed", pinId };
+    const body = { pinId, text, proposer: agentMember(agent, this.engineId), sources };
+    const refusal = pinRejection(state, { type: "pin.proposed", body, author: agentMember(agent, this.engineId) });
+    if (refusal !== null) return { status: "rejected", reason: refusal };
+    if (!this.isHome(state)) { this.#propose(groupId, [{ eventId: pinId, type: "pin.proposed", body }], agent); return { status: "proposed", pinId }; }
+    const accountId = this.#store.creatorOf(groupId) ?? "";
+    try {
+      const written = this.#store.append(groupId, current => current === null || current.deleted || pinRejection(current, { type: "pin.proposed", body, author: agentMember(agent, this.engineId) }) !== null ? []
+        : [{ eventId: pinId, author: agentMember(agent, this.engineId), at: this.#now, event: { type: "pin.proposed", body } }]);
+      this.#emit(accountId, written);
+    } catch { /* a repeated proposal (the eventId is unique): the first record stands */ }
+    return { status: "proposed", pinId };
+  }
+
+  /** A human member confirms or declines a waiting pin proposal. Idempotent: deciding again the way it was decided answers the same. */
+  decidePin(accountId: string, groupId: string, pinId: string, decision: "confirm" | "reject"): { pinId: string; state: "added" | "rejected" | "pending"; pin?: GroupPin } {
+    if (decision !== "confirm" && decision !== "reject") throw new GroupError("invalid_request", "invalid_decision", "decision must be confirm or reject.");
+    const state = this.#own(accountId, groupId);
+    const proposal = state.pinProposals.find(item => item.pinId === pinId);
+    const pinned = state.pins.find(item => item.pinId === pinId);
+    if (proposal === undefined) {
+      if (pinned !== undefined && decision === "confirm") return { pinId, state: "added", pin: pinned };
+      const queued = this.#store.outbox(groupId).find(item => item.eventId === `pind-${pinId}`);
+      if (queued !== undefined) return { pinId, state: "pending" };
+      if (decision === "reject" && this.#store.byEventId(groupId, `pind-${pinId}`)?.type === "pin.rejected") return { pinId, state: "rejected" };
+      throw new GroupError("not_found", "pin_not_found", "There is no pin proposal with that id.");
+    }
+    const author = this.#human(accountId);
+    const type = decision === "confirm" ? "pin.added" as const : "pin.rejected" as const;
+    const body = decision === "confirm" ? { pinId, text: proposal.text, confirmedBy: author } : { pinId, rejectedBy: author };
+    const refusal = pinRejection(state, { type, body, author });
+    if (refusal !== null) throw new GroupError(refusal === "pin_limit" ? "revision_conflict" : "invalid_request", refusal, refusal === "pin_limit" ? `A group has at most ${PIN_LIMITS.activeMax} pins; remove one first.` : "The proposal cannot be decided now.");
+    return this.#humanPinEvent(accountId, groupId, state, `pind-${pinId}`, type, body, author, () => decision === "confirm" ? "added" : "rejected", pinId) as { pinId: string; state: "added" | "rejected" | "pending"; pin?: GroupPin };
+  }
+
+  /** A human member removes a pin. Idempotent. */
+  removePin(accountId: string, groupId: string, pinId: string): { pinId: string; state: "removed" | "pending" } {
+    const state = this.#own(accountId, groupId);
+    if (!state.pins.some(item => item.pinId === pinId)) {
+      if (this.#store.byEventId(groupId, `pinr-${pinId}`) !== null) return { pinId, state: "removed" };
+      if (this.#store.outbox(groupId).some(item => item.eventId === `pinr-${pinId}`)) return { pinId, state: "pending" };
+      throw new GroupError("not_found", "pin_not_found", "There is no pin with that id.");
+    }
+    const author = this.#human(accountId);
+    return this.#humanPinEvent(accountId, groupId, state, `pinr-${pinId}`, "pin.removed", { pinId, removedBy: author }, author, () => "removed", pinId) as { pinId: string; state: "removed" | "pending" };
+  }
+
+  #humanPinEvent(accountId: string, groupId: string, state: GroupState, eventId: string, type: "pin.added" | "pin.rejected" | "pin.removed", body: Record<string, unknown>, author: HumanRef, done: () => "added" | "rejected" | "removed", pinId: string): { pinId: string; state: "added" | "rejected" | "removed" | "pending"; pin?: GroupPin } {
+    if (!this.isHome(state)) {
+      const identity = this.#options.engine?.identity;
+      if (identity === undefined) throw new GroupError("unavailable", "no_engine_identity", "This engine has no identity to sign with.");
+      if (this.#store.byEventId(groupId, eventId) === null && !this.#store.outbox(groupId).some(item => item.eventId === eventId)) {
+        this.#store.enqueue({ groupId, eventId, type, author, body, at: this.#now, sig: signEvent(identity, { groupId, eventId, type, body, author }) });
+        this.#options.activity?.(accountId, { type: "group.changed", groupId });
+        this.#manager?.kick(groupId);
+      }
+      return { pinId, state: "pending" };
+    }
+    const written = this.#store.append(groupId, current => current === null || current.deleted || pinRejection(current, { type, body, author } as never) !== null ? []
+      : [{ eventId, author, at: this.#now, event: { type, body } as never }]);
+    this.#emit(accountId, written);
+    const pin = this.#store.state(groupId)?.pins.find(item => item.pinId === pinId);
+    return { pinId, state: done(), ...(pin === undefined ? {} : { pin }) };
+  }
+
+  /** The pins of a group (the memory of a run reads them; `GET /groups/:id` shows them). */
+  pinsOf(groupId: string): GroupPin[] { return this.#store.state(groupId)?.pins ?? []; }
 
   /** Moves the read marker of the caller forward (never back, never past the head). */
   read(accountId: string, groupId: string, seq: number): { readSeq: number; unread: number } {
@@ -939,12 +1024,12 @@ export class GroupService {
     const state = this.#homeGroup(groupId);
     const proposal = raw as { eventId?: unknown; type?: unknown; body?: unknown; author?: unknown; sig?: unknown; at?: unknown };
     if (typeof proposal?.eventId !== "string" || !/^[\x21-\x7e]{1,128}$/u.test(proposal.eventId)) return reject("invalid_event_id");
-    if (typeof proposal.type !== "string" || !["message.posted", "turn.waiting", "turn.ended"].includes(proposal.type)) return reject("type_not_proposable");
+    if (typeof proposal.type !== "string" || !["message.posted", "turn.waiting", "turn.ended", ...PIN_EVENT_TYPES].includes(proposal.type)) return reject("type_not_proposable");
     if (typeof proposal.body !== "object" || proposal.body === null || Array.isArray(proposal.body)) return reject("invalid_body");
     if (typeof proposal.author !== "object" || proposal.author === null || typeof proposal.sig !== "string") return reject("unsigned");
     const author = proposal.author as MemberRef;
     const body = proposal.body as Record<string, unknown>;
-    const type = proposal.type as "message.posted" | "turn.waiting" | "turn.ended";
+    const type = proposal.type as "message.posted" | "turn.waiting" | "turn.ended" | typeof PIN_EVENT_TYPES[number];
     const identity = this.#options.engine!.identity;
     void identity;
     // Who may speak through this engine: its own members only, and the signature must be this engine's.
@@ -967,6 +1052,18 @@ export class GroupService {
     }
     const at = this.#now;
     const accountId = this.#store.creatorOf(groupId) ?? "";
+    if (type.startsWith("pin.")) {
+      // G3: a pin event of a member engine's Agent (a proposal) or person (a decision), accepted under the same rules as the home's own.
+      const pinType = type as typeof PIN_EVENT_TYPES[number];
+      const refusal = pinRejection(state, { type: pinType, body, author } as never);
+      if (refusal !== null) return reject(refusal);
+      if (pinType === "pin.proposed" && proposal.eventId !== body.pinId) return reject("invalid_pin_id");
+      const written = this.#store.append(groupId, current => current === null || current.deleted || pinRejection(current, { type: pinType, body, author } as never) !== null ? []
+        : [{ eventId: proposal.eventId as string, author, at, sig: proposal.sig as string, event: { type: pinType, body } as never }]);
+      if (written.length === 0) return reject("pin_refused");
+      this.#emit(accountId, written);
+      return { eventId: proposal.eventId, status: "logged", seq: written[0]!.seq };
+    }
     if (type === "message.posted") {
       const text = body.text;
       if (typeof text !== "string" || text.trim() === "" || !text.isWellFormed() || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(text) || text.length > GROUP_LIMITS.messageMaxChars) return reject("invalid_text");
@@ -1342,6 +1439,7 @@ export class GroupService {
     for (const event of events) {
       for (const listener of [...(this.#listeners.get(event.groupId) ?? [])]) { try { listener(event); } catch { /* one reader never blocks the writer */ } }
       this.#options.activity?.(accountId, { type: "group.activity", groupId: event.groupId, groupSeq: event.seq });
+      if (event.type === "pin.proposed" || event.type === "pin.added" || event.type === "pin.rejected" || event.type === "pin.removed") this.#options.activity?.(accountId, { type: "pin.changed", groupId: event.groupId });
       if (event.type === "group.created" || event.type === "group.deleted" || event.type === "settings.changed" || event.type === "member.joined" || event.type === "member.left" || event.type === "member.removed" || event.type === "home.moved") changed.add(event.groupId);
     }
     for (const groupId of changed) this.#options.activity?.(accountId, { type: "group.changed", groupId });

@@ -7,10 +7,11 @@ import type { GroupProvenance } from "./group-meta.ts";
 
 /**
  * Group chat G3, the step that actually writes an Agent's L2: a gated candidate becomes an entry with `origin: group:<id>` and provenance.
- * Only the owner's decision (or `promote: auto` for the low-risk kinds, into probation) calls this; nothing in a group run does.
+ * Only the owner's decision (or `promote: auto` for the low-risk kinds) calls this; nothing in a group run does.
  *
- * Probation: an auto-promoted entry is an `observation`; it becomes `confirmed` when the owner approves it in the report, or after it was
- * read by runs of at least {@link PROBATION_READS} other conversations that finished normally ({@link sweepProbation}).
+ * Probation: a promoted entry (approved by the owner, or put in by `promote: auto`) is an `observation`: used by the Agent's runs from now on,
+ * never a resident instruction. It becomes `confirmed` when the owner approves it once more in the report, or after it was read by runs of
+ * at least {@link PROBATION_READS} other conversations that finished normally ({@link sweepProbation}).
  */
 
 /** Other conversations whose normally finished runs must have read a probation entry before it confirms itself. */

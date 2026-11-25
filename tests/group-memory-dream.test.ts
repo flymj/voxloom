@@ -238,7 +238,7 @@ describe("the stage", () => {
     }
   });
 
-  test("owner approval writes a confirmed entry with origin and provenance; the Agent's private conversation then finds it; reject keeps it out", async () => {
+  test("owner approval admits an observation with origin and provenance (probation); the Agent's private conversation then finds it; approving again confirms; reject keeps it out", async () => {
     const t = setup();
     t.note(G1, "构建用 bun 不用 npm", prov(), "a");
     t.note(G1, "回归测试放在 tests/regression 目录", prov(), "b");
@@ -246,14 +246,17 @@ describe("the stage", () => {
     const report = (await t.run())!;
     const [first, second] = sectionOf(report).candidates;
     const decided = t.service.dreamDecide(SCOPE, { reportId: report.reportId, decisions: [{ candidateId: first!.candidateId, decision: "approve" }, { candidateId: second!.candidateId, decision: "reject" }] });
-    expect(decided.results.map(r => [r.ok, r.state])).toEqual([[true, "confirmed"], [true, "rejected"]]);
+    expect(decided.results.map(r => [r.ok, r.state])).toEqual([[true, "probation"], [true, "rejected"]]);
     const entries = t.l2.memory().list();
     expect(entries.length).toBe(1);
-    expect(entries[0]).toMatchObject({ tier: "confirmed", origin: groupOrigin(G1), content: first!.text });
-    expect(t.service.list({ kind: "personal", ...SCOPE }).entries.map(e => [e.origin, e.tier])).toEqual([[groupOrigin(G1), "confirmed"]]);
+    expect(entries[0]).toMatchObject({ tier: "observation", origin: groupOrigin(G1), content: first!.text });
+    expect(t.service.list({ kind: "personal", ...SCOPE }).entries.map(e => [e.origin, e.tier])).toEqual([[groupOrigin(G1), "observation"]]);
     expect(t.service.recall({ kind: "personal", ...SCOPE }, { query: first!.text }).hits.length).toBe(1);
     expect(decided.results[0]!.entryId).toBe(entries[0]!.candidateId);
     // A second decision on the same candidate is refused, and nothing reaches the person layer.
+    // The owner approving the entry on probation once more confirms it; a rejected candidate stays rejected.
+    expect(t.service.dreamDecide(SCOPE, { reportId: report.reportId, decisions: [{ candidateId: first!.candidateId, decision: "approve" }] }).results[0]).toMatchObject({ ok: true, state: "confirmed" });
+    expect(t.l2.memory().list()[0]).toMatchObject({ tier: "confirmed", origin: groupOrigin(G1) });
     expect(t.service.dreamDecide(SCOPE, { reportId: report.reportId, decisions: [{ candidateId: first!.candidateId, decision: "reject" }] }).results[0]).toMatchObject({ ok: false, error: "already_decided" });
     expect(t.manager.hasPerson(OWNER)).toBe(false);
     // The rejected one is not proposed again, and neither is a candidate of another report id.
@@ -405,7 +408,7 @@ describe("probation", () => {
       t.l2.memoryInjections().bind(inboxId, seq, port.recheck(inboxId, seq).candidateIds, `rt-${inboxId}`);
       void conversationId;
     }
-    const stage = new GroupDreamStage(t.manager, { info: id => ({ groupId: id, name: "G", policy: "may_be_learnt", gone: false, lastActiveAt: clock }), now: () => clock, requestFacts: id => ({ conversationId: `api:${id}`, finishedNormally: true }) });
+    const stage = new GroupDreamStage(t.manager, { info: id => ({ groupId: id, name: "G", policy: "may_be_learnt", gone: false, lastActiveAt: clock }), now: () => clock, requestFacts: (_account, id) => ({ conversationId: `api:${id}`, finishedNormally: true }) });
     await stage.run(t.l2, SCOPE, "2026-12-02", async () => null);
     expect(t.l2.memory().get(entryId)!.tier).toBe("confirmed");
   });
