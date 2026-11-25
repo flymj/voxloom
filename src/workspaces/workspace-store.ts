@@ -4,6 +4,7 @@ import { DreamLedger, ensureDreamLedgerSchema } from "./dream-ledger.ts";
 import { ensureMemorySchema } from "./memory-schema.ts";
 import { OutcomeIndex } from "../knowledge/outcome-memory.ts";
 import { GroupMemoryMeta } from "../memory/group-meta.ts";
+import { GroupCandidateStore } from "../memory/group-candidates.ts";
 import { MemoryInjectionStore } from "../knowledge/memory-profile.ts";
 import { entryFromRow, MemoryLifecycleService, type MemoryEntry } from "../knowledge/memory-lifecycle.ts";
 import { enqueueMemoryCommand, MemoryOutboxWorker, type OutboxHandler, type OutboxRegistryPort, type OutboxSettler } from "../knowledge/memory-outbox.ts";
@@ -2400,6 +2401,12 @@ export class WorkspaceStore {
   groupMeta(): GroupMemoryMeta {
     this.#assertOpen();
     return new GroupMemoryMeta(this.#database);
+  }
+
+  /** Group chat G3: the group Dream stage's candidates, nightly group reports and per-group owner settings (Agent L2 store). */
+  groupCandidates(): GroupCandidateStore {
+    this.#assertOpen();
+    return new GroupCandidateStore(this.#database);
   }
 
   /** Outcome memory: per-target failure counters (workspace 28). */

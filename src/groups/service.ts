@@ -22,7 +22,7 @@ import {
 } from "./rules.ts";
 import { GroupStore, ReplicaHoleError, type EventSigner, type NewEvent, type ReplicaLink } from "./store.ts";
 import {
-  agentKey, agentMember, DEFAULT_SETTINGS, GROUP_LIMITS, GroupError, OWNER_TIMEOUT_SECONDS, sameAgent, ROUTING_POLICIES, TURN_DETAIL_MAX_CHARS,
+  agentKey, agentMember, DEFAULT_SETTINGS, GROUP_LIMITS, GROUP_MEMORY_SETTINGS, groupMemoryOf, GroupError, OWNER_TIMEOUT_SECONDS, sameAgent, ROUTING_POLICIES, TURN_DETAIL_MAX_CHARS,
   type WaitKind, type AgentRef, type EngineKey, type EventAuthor, type GroupEvent, type GroupPresence, type GroupRouting, type GroupSettings, type GroupState, type HumanRef, type LiveFrame, type MemberRef, type Mention, type PresenceState, type TurnOutcome,
 } from "./model.ts";
 import { humanHolder } from "./rules.ts";
@@ -335,7 +335,7 @@ export class GroupService {
     return this.get(accountId, groupId);
   }
 
-  patch(accountId: string, groupId: string, input: { name?: string; routing?: GroupRouting; settings?: { chain?: Partial<GroupSettings["chain"]>; waiting?: Partial<GroupSettings["waiting"]>; home?: string | null; history?: GroupSettings["history"] } }): GroupView {
+  patch(accountId: string, groupId: string, input: { name?: string; routing?: GroupRouting; settings?: { chain?: Partial<GroupSettings["chain"]>; waiting?: Partial<GroupSettings["waiting"]>; home?: string | null; history?: GroupSettings["history"]; memory?: GroupSettings["memory"] } }): GroupView {
     const written = this.#store.append(groupId, state => {
       const current = this.#own(accountId, groupId);
       if (state === null) throw new GroupError("not_found", "group_not_found", "Group not found.");
@@ -349,6 +349,10 @@ export class GroupService {
         if (input.settings.history !== undefined && input.settings.history !== current.settings.history) {
           if (input.settings.history !== "all" && input.settings.history !== "from_join") throw new GroupError("invalid_request", "invalid_history", "history must be all or from_join.");
           next.history = input.settings.history;
+        }
+        if (input.settings.memory !== undefined && input.settings.memory !== groupMemoryOf(current.settings)) {
+          if (!(GROUP_MEMORY_SETTINGS as readonly string[]).includes(input.settings.memory)) throw new GroupError("invalid_request", "invalid_memory", "settings.memory must be may_be_learnt or stays_here.");
+          next.memory = input.settings.memory;
         }
         if (input.settings.waiting !== undefined) {
           const given = input.settings.waiting.ownerTimeoutSeconds;

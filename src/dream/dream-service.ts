@@ -10,6 +10,8 @@ import { contradictionMessages, MAINTENANCE_EVENT, runNightlyMaintenance, type C
 import { computeMemoryMetrics } from "../knowledge/memory-metrics.ts";
 import { DynamicKnowledgeService } from "../knowledge/dynamic-service.ts";
 import { personalMemoryIdentity, personalMemoryMarker, personMemoryIdentity } from "../knowledge/personal-memory.ts";
+import { GroupDreamStage, type GroupDreamPorts } from "./group-dream.ts";
+import type { PersonalMemoryManager } from "../knowledge/personal-memory.ts";
 import { validateDreamEntry, type DreamHandle, type InstallationKind } from "../knowledge/memory-policy.ts";
 import type {
   GenericRunInput,
@@ -236,6 +238,8 @@ export interface DreamServiceOptions {
    */
   resolveModelId?: (agent: AgentDefinition, configuredModelId: string) => string;
   now?: () => number;
+  /** Group chat G3: the stage "group -> Agent" of the personal Dream. Absent: the Dream does not look at group notebooks. */
+  groupMemory?: { manager: Pick<PersonalMemoryManager, "groupsOf" | "openGroup">; ports: Omit<GroupDreamPorts, "now"> };
 }
 
 export class DreamService {
@@ -244,6 +248,7 @@ export class DreamService {
   readonly #runtime: DreamRuntimePort;
   readonly #now: () => number;
   readonly #resolveModelId: NonNullable<DreamServiceOptions["resolveModelId"]>;
+  readonly #groupStage: GroupDreamStage | null;
 
   constructor(options: DreamServiceOptions) {
     this.#resolveModelId = options.resolveModelId ?? ((_agent, id) => {
@@ -254,6 +259,7 @@ export class DreamService {
     this.#workspaces = options.workspaces;
     this.#runtime = options.runtime;
     this.#now = options.now ?? Date.now;
+    this.#groupStage = options.groupMemory === undefined ? null : new GroupDreamStage(options.groupMemory.manager, { ...options.groupMemory.ports, now: () => this.#now() });
   }
 
   async runNow(installationId: string): Promise<DreamJournalRecord> {
@@ -447,9 +453,30 @@ export class DreamService {
       // P2-4 first: a recurring procedure becomes a skill draft before consolidation could merge its facts away.
       try { await this.#skillCandidates(memory, agent, scopeInstallationId, personalIdentity, day); } catch { /* next day retries */ }
       let merged = new Set<string>();
-      try { merged = await this.#consolidate(memory, agent, scopeInstallationId, personalIdentity, day); } catch { /* counted nowhere: next day retries */ }
+      try { merged = await this.#consolidate(memory, agent, scopeInstallationId, personalIdentity, day, store.groupMeta()); } catch { /* counted nowhere: next day retries */ }
       // B3: evidence-driven maintenance; a failure here never fails the Dream day.
       try { await this.#maintain(memory, agent, scopeInstallationId, personalIdentity, day, merged); } catch { /* next night retries */ }
+      // Group chat G3: what the Agent learnt in groups goes up only here, through the gates, to the owner's report.
+      if (this.#groupStage !== null) {
+        const marker = personalMemoryMarker(store);
+        if (marker !== null && marker.scope === undefined) {
+          try {
+            await this.#groupStage.run(store, { accountId: marker.accountId, agentId: marker.agentId }, day, async input => {
+              try {
+                const result = await this.#runtime.run({
+                  correlationId: `dream-group:${scopeInstallationId}:${day}:${input.key}`,
+                  sessionScopeId: `${scopeInstallationId}:dream-group:${day}:fe${store.memory().forgetEpoch()}`,
+                  workspaceId: personalIdentity!.workspaceId, instructionRevision: agent.revision, agentId: agent.agentId, skills: agent.skills,
+                  requestedCapabilities: ["read"], telemetry: { source: "analysis", installationId: personalIdentity!.installationId },
+                  instructions: [agent.instructions, input.system], modelId: this.#resolveModelId(agent, agent.memoryModelId ?? agent.modelId),
+                  thinkingEffort: agent.thinkingEffort, message: input.user,
+                });
+                return result.status === "completed" ? result.resultText : null;
+              } catch { return null; }
+            });
+          } catch { /* a failing group stage never fails the Dream day; the next night retries */ }
+        }
+      }
     }
     ledger.rebuild(day,this.#now());
     const journal = store.getDreamJournal(day)!;
@@ -525,7 +552,7 @@ export class DreamService {
   /** At most CONSOLIDATION_CLUSTERS_PER_DAY model calls per store per day (audited), none after a forget lands mid-phase. */
   async #consolidate(
     memory: WorkspaceStore["memory"] extends () => infer M ? M : never, agent: AgentDefinition, scopeInstallationId: string,
-    identity: { workspaceId: string; installationId: string }, day: string,
+    identity: { workspaceId: string; installationId: string }, day: string, meta?: ReturnType<WorkspaceStore["groupMeta"]>,
   ): Promise<Set<string>> {
     const mergedIds = new Set<string>();
     const budget = CONSOLIDATION_CLUSTERS_PER_DAY - dailyModelCalls(memory, day);
@@ -553,7 +580,11 @@ export class DreamService {
           now: this.#now(), forgetEpoch: epoch, createdByAgentId: agent.agentId,
           key: `dream-consolidate:${day}:${cluster.records.map(r => r.id).join(",")}`,
         });
-        if (applied.outcome === "merged") { merged += 1; superseded += applied.superseded.length; mergedIds.add(applied.entry.candidateId); }
+        if (applied.outcome === "merged") {
+          merged += 1; superseded += applied.superseded.length; mergedIds.add(applied.entry.candidateId);
+          // Group chat G3: the survivor of a merge keeps where every merged entry came from.
+          try { meta?.unionInto(applied.entry.candidateId, applied.superseded, this.#now()); } catch { /* provenance is best effort here */ }
+        }
       } catch { /* one cluster failing leaves it for the next day */ }
     }
     if (asked > 0) memory.recordAudit("dream.consolidated", { day, clusters: asked, merged, superseded });

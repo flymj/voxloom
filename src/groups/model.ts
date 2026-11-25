@@ -66,7 +66,15 @@ export interface GroupSettings {
   home: string | null;
   /** Reserved (G2): what a member joining later may read. G1 groups show everything to their one person. */
   history: "all" | "from_join";
+  /**
+   * G3: whether a member Agent may carry what it learnt in this group into its long-term memory (through its Dream, with the owner's
+   * decision). Absent in a log that never set it: read as `may_be_learnt`.
+   */
+  memory?: GroupMemorySetting;
 }
+export const GROUP_MEMORY_SETTINGS = ["may_be_learnt", "stays_here"] as const;
+export type GroupMemorySetting = typeof GROUP_MEMORY_SETTINGS[number];
+export const groupMemoryOf = (settings: Pick<GroupSettings, "memory">): GroupMemorySetting => settings.memory ?? "may_be_learnt";
 
 export const DEFAULT_SETTINGS = (): GroupSettings => ({ chain: { maxRuns: 12, maxRunsPerAgent: 3 }, waiting: { ownerTimeoutSeconds: OWNER_TIMEOUT_SECONDS.default }, home: null, history: "all" });
 

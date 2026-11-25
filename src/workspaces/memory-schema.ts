@@ -515,9 +515,49 @@ const MEMORY_GROUP_META_TABLE = `
   CREATE INDEX IF NOT EXISTS idx_memory_group_meta_group ON memory_group_meta(group_id) WHERE group_id IS NOT NULL;
 `;
 
+/**
+ * Group chat G3, in the Agent's own (L2) store: the candidates the group Dream stage proposed to promote (they carry the entry text,
+ * so a forget of the group removes them), the nightly group reports, and the owner's per-(Agent, group) settings.
+ */
+const MEMORY_GROUP_DREAM_TABLES = `
+  CREATE TABLE IF NOT EXISTS memory_group_candidates(
+    candidate_id TEXT PRIMARY KEY,
+    report_id TEXT NOT NULL,
+    group_id TEXT NOT NULL,
+    l1_entry_id TEXT NOT NULL,
+    text TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('proposed','probation','confirmed','rejected','held')),
+    partition TEXT,
+    gates_json TEXT NOT NULL DEFAULT '[]',
+    provenance_json TEXT NOT NULL DEFAULT '{}',
+    l2_entry_id TEXT,
+    auto INTEGER NOT NULL DEFAULT 0,
+    hold_reason TEXT,
+    created_at INTEGER NOT NULL,
+    decided_at INTEGER,
+    UNIQUE(group_id, l1_entry_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_memory_group_candidates_report ON memory_group_candidates(report_id);
+  CREATE TABLE IF NOT EXISTS memory_group_reports(
+    report_id TEXT PRIMARY KEY,
+    day TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    body_json TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS memory_group_settings(
+    group_id TEXT PRIMARY KEY,
+    promote TEXT NOT NULL DEFAULT 'ask' CHECK(promote IN ('ask','auto','never')),
+    on_leave TEXT NOT NULL DEFAULT 'archive_30d' CHECK(on_leave IN ('purge','archive_30d')),
+    last_pass_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0
+  );
+`;
+
 export function ensureMemorySchema(db: Database, now: number): void {
   db.exec(MEMORY_TABLES);
   db.exec(MEMORY_GROUP_META_TABLE);
+  db.exec(MEMORY_GROUP_DREAM_TABLES);
   db.exec(MEMORY_INJECTION_TABLES);
   db.exec(MEMORY_M5_TABLES);
   db.exec(MEMORY_OUTCOME_INDEX_TABLE);

@@ -231,10 +231,10 @@ export const AGENT_API_ACTIVITY = {
  */
 export const AGENT_API_ACCOUNT_EVENTS = {
   path: "/events",
-  eventTypes: ["agent.changed", "change.pending", "change.settled", "group.activity", "group.changed", "models.changed"],
+  eventTypes: ["agent.changed", "change.pending", "change.settled", "dream.report", "group.activity", "group.changed", "models.changed", "pin.changed"],
   controlTypes: ["ready", "reset"],
-  managementOnly: ["change.pending", "change.settled", "group.activity", "group.changed", "models.changed"],
-  keys: { "agent.changed": ["agentId", "ownerAccountId", "revision"], "change.pending": ["changeId"], "change.settled": ["changeId", "state"], "group.activity": ["groupId", "groupSeq"], "group.changed": ["groupId"], "models.changed": [] },
+  managementOnly: ["change.pending", "change.settled", "dream.report", "group.activity", "group.changed", "models.changed", "pin.changed"],
+  keys: { "agent.changed": ["agentId", "ownerAccountId", "revision"], "change.pending": ["changeId"], "change.settled": ["changeId", "state"], "dream.report": ["agentId", "ownerAccountId", "reportId"], "group.activity": ["groupId", "groupSeq"], "group.changed": ["groupId"], "models.changed": [], "pin.changed": ["groupId"] },
   frameKeys: ["at", "seq", "type"],
   settledStates: ["applied", "approved", "expired", "failed", "rejected", "stale"],
   resume: ["Last-Event-ID", "after"],
@@ -269,7 +269,7 @@ export const AGENT_API_GROUPS = {
   grantReasons: ["mention", "relay", "routing.facilitator", "routing.single"],
   roles: ["admin", "member"],
   memberKinds: ["agent", "human"],
-  settingsKeys: ["chain", "history", "home", "waiting"],
+  settingsKeys: ["chain", "history", "home", "memory", "waiting"],
   /** `settings.waiting`: how long a turn that needs its Agent's owner waits (seconds) before it ends `failed` / `owner_timeout`. */
   waitingSettingsKeys: ["ownerTimeoutSeconds"],
   ownerTimeoutSeconds: { min: 60, max: 86_400, default: 1_800 },
@@ -289,7 +289,7 @@ export const AGENT_API_GROUPS = {
   turnEndedOptionalKeys: ["detail", "messageSeq", "reason"],
   turnDetailMaxChars: 300,
   /** The `details.toolCode` values a group route can carry. */
-  reasons: ["agent_disabled","agent_not_found","already_delivered","already_home","already_member","attestation_expired","bad_attestation","bad_signature","body_too_large","cursor_ahead","engine_key_mismatch","engine_mismatch","engine_not_listed","engine_not_member","engine_offline","event_id_reused","facilitator_not_member","facilitator_required","facilitator_unexpected","grant_closed","group_limit","group_not_found","home_is_self","home_moved","home_reachable","home_unreachable","home_unsupported","in_flight","invalid_agents","invalid_attestation","invalid_author","invalid_body","invalid_chain","invalid_cursor","invalid_event_id","invalid_group_id","invalid_history","invalid_json","invalid_link","invalid_mentions","invalid_name","invalid_person_link","invalid_proposals","invalid_seq","invalid_signatures","invalid_text","invalid_waiting","is_home","key_mismatch","link_not_found","member_limit","member_not_found","method_not_allowed","no_engine_identity","no_link_listener","not_admin","not_home","not_member","not_own_account","not_owner","pending_not_found","person_link_bad_signature","person_link_malformed","person_link_unsigned_engine","pin_required","qca_unsupported","replica_behind","reply_missing","same_engine","single_needs_one_agent","text_too_long","token_refused","type_not_proposable","unknown_mention","unknown_reply_target","unsigned"],
+  reasons: ["agent_disabled","agent_not_found","already_delivered","already_home","already_member","attestation_expired","bad_attestation","bad_signature","body_too_large","cursor_ahead","engine_key_mismatch","engine_mismatch","engine_not_listed","engine_not_member","engine_offline","event_id_reused","facilitator_not_member","facilitator_required","facilitator_unexpected","grant_closed","group_limit","group_not_found","home_is_self","home_moved","home_reachable","home_unreachable","home_unsupported","in_flight","invalid_agents","invalid_attestation","invalid_author","invalid_body","invalid_chain","invalid_cursor","invalid_event_id","invalid_group_id","invalid_history", "invalid_memory","invalid_json","invalid_link","invalid_mentions","invalid_name","invalid_person_link","invalid_proposals","invalid_seq","invalid_signatures","invalid_text","invalid_waiting","is_home","key_mismatch","link_not_found","member_limit","member_not_found","method_not_allowed","no_engine_identity","no_link_listener","not_admin","not_home","not_member","not_own_account","not_owner","pending_not_found","person_link_bad_signature","person_link_malformed","person_link_unsigned_engine","pin_required","qca_unsupported","replica_behind","reply_missing","same_engine","single_needs_one_agent","text_too_long","token_refused","type_not_proposable","unknown_mention","unknown_reply_target","unsigned"],
   /** Reasons a `turn.ended` carries (`unavailable` and `failed` outcomes). `waiting_for_approval` and `waiting_for_input` were given by engines before SDK 1.4.18 (the turn was cancelled); this engine parks the turn instead (`turn.waiting`) and never gives them. */
   turnReasons: ["account_not_connected", "agent_unavailable", "chain_agent_runs", "chain_runs", "conversation_busy", "engine_offline", "executor_unavailable", "not_member", "owner_timeout", "poll_failed", "qca_egress_denied", "qca_failed", "qca_needs_input", "qca_offline", "qca_start_failed", "qca_timeout", "qca_unknown_outcome", "removed", "replica_behind", "run_failed", "start_failed", "timeout", "waiting_for_approval", "waiting_for_input"],
   limits: { nameMaxChars: 120, messageMaxChars: 16_000, membersMax: 32, agentsPerRequestMax: 16, mentionsMax: 16, groupsPerAccountMax: 200, eventIdPattern: "^[A-Za-z0-9._-]{8,64}$", chainRunsMax: 12, chainRunsPerAgentMax: 3 },

@@ -1,5 +1,7 @@
 // B4 (design 2026-11-10 section B.2 item 4): what the owner reads about last night's Dream of one personal store. Built from the Dream
 // journal and the store's audit events (`dream.maintenance`, `dream.metrics`, `dream.manual`, ...); it has no storage of its own.
+import { groupReportView, type GroupReportBody } from "./group-dream.ts";
+import { personalMemoryMarker } from "../knowledge/personal-memory.ts";
 import { skillDraftLabel } from "../memory/skill-candidates.ts";
 import type { MemoryEntry } from "../knowledge/memory-lifecycle.ts";
 import { MAINTENANCE_EVENT, type MaintenanceEventDetail } from "../knowledge/memory-maintenance.ts";
@@ -32,6 +34,11 @@ export interface DreamReport {
   /** New drafts of the night plus every pending revision draft; a revision's `description` reads `修订 <skill>：<reason>`. */
   skillDrafts: Array<{ candidateId: string; name: string; description: string; kind: "new" | "revision"; targetSkill: string | null; reason: string | null }>;
   trend: Array<{ day: string; citedRate7d: number | null; active: number }>;
+  /**
+   * Group chat G3: what the Agent learnt in groups and would like to remember (per group, each candidate with its kind, provenance summary,
+   * the gates it passed and its decision state), and which groups the night skipped and why. Null when no night looked at a group.
+   */
+  groups: GroupReportBody | null;
   manual: { used: number; limit: number; canRun: boolean; reason: string | null; running: boolean; lastError: string | null };
 }
 
@@ -61,8 +68,10 @@ export function buildDreamReport(store: WorkspaceStore, now: number): DreamRepor
     ({ candidateId: c.candidateId, name: c.name, description: c.kind === "revision" ? skillDraftLabel(c) : c.description, kind: c.kind, targetSkill: c.targetSkill, reason: c.reason });
   // Revision drafts are made by conversations, not by the night, so they are listed while they wait, with or without a journal.
   const waitingRevisions = memory.skillCandidates("pending").filter(c => c.kind === "revision").map(draftOf);
+  const marker = personalMemoryMarker(store);
+  const groups = marker === null ? null : (() => { try { return groupReportView(store, marker.accountId); } catch { return null; } })();
   const empty = { learned: 0, merged: 0, superseded: 0, retired: 0, retiredItems: [], review: [], suggestConfirm: [], skillDrafts: waitingRevisions };
-  if (journal === undefined) return { night: null, ...empty, trend, manual };
+  if (journal === undefined) return { night: null, ...empty, trend, groups, manual };
 
   const day = journal.dreamDay;
   const ofDay = (action: string) => memory.auditEvents([action]).map(e => e.detail).filter(d => d.day === day);
@@ -92,6 +101,6 @@ export function buildDreamReport(store: WorkspaceStore, now: number): DreamRepor
     merged: ofDay("dream.consolidated").reduce((n, d) => n + Number(d.merged ?? 0), 0),
     superseded: sum(d => d.counts?.superseded ?? 0), retired: sum(d => d.counts?.retired ?? 0), retiredItems, review, suggestConfirm,
     skillDrafts: memory.skillCandidates("pending").filter(c => c.kind === "revision" || localDayKey(c.createdAt) === day).map(draftOf),
-    trend, manual,
+    trend, groups, manual,
   };
 }

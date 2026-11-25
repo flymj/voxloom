@@ -231,13 +231,39 @@ export class PersonalMemoryManager {
     if (open !== undefined) { try { open.close(); } catch { /* already closed */ } this.#stores.delete(cacheKey); }
   }
 
-  /** Removes the notebook and everything in it (the way down: leaving or deleting a group, or `forget_group`). True when one existed. */
+  /** Removes the notebook, and any archived copy of it, and everything in them (the way down: leaving or deleting a group, or `forget_group`). True when one existed. */
   purgeGroup(key: GroupMemoryKey): boolean {
     this.#evictGroup(key);
     const dir = join(this.#root, key.accountId, GROUP_STORE_DIR, key.agentId, key.groupId);
-    const existed = existsSync(dir);
+    let existed = existsSync(dir);
     rmSync(dir, { recursive: true, force: true });
+    const archive = join(this.#root, key.accountId, GROUP_ARCHIVE_DIR, key.agentId);
+    if (existsSync(archive)) {
+      for (const name of readdirSync(archive)) {
+        if (name.startsWith(`${key.groupId}.`) && /^\d{10,16}$/u.test(name.slice(key.groupId.length + 1))) { rmSync(join(archive, name), { recursive: true, force: true }); existed = true; }
+      }
+    }
     return existed;
+  }
+
+  /** Accounts that have at least one notebook. */
+  notebookAccounts(): string[] {
+    if (!existsSync(this.#root)) return [];
+    return readdirSync(this.#root).filter(account => existsSync(join(this.#root, account, GROUP_STORE_DIR)));
+  }
+
+  /** Agents of the account that have a notebook but no store of their own yet: their Dream still has a report to write. */
+  groupOnlyStores(): Array<PersonalMemoryKey & { installationIds: string[] }> {
+    const found: Array<PersonalMemoryKey & { installationIds: string[] }> = [];
+    if (!existsSync(this.#root)) return found;
+    for (const account of readdirSync(this.#root)) {
+      const groups = join(this.#root, account, GROUP_STORE_DIR);
+      if (!existsSync(groups)) continue;
+      for (const agentId of readdirSync(groups)) {
+        try { if (!this.hasAgent({ accountId: account, agentId }) && this.groupsOf(account, agentId).length > 0) found.push({ accountId: account, agentId, installationIds: [] }); } catch { /* not a notebook layout */ }
+      }
+    }
+    return found;
   }
 
   /** Moves the notebook out of reach for 30 days (`onLeave: archive_30d`); {@link sweepGroupArchives} deletes it then. True when one existed. */

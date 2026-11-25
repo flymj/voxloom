@@ -19,6 +19,11 @@ import { builtinSkillIndex } from "../skills/host-skills.ts";
 import { detectSkillAccess, skillLevelRank } from "../skills/skill-access.ts";
 import type { SkillCandidate } from "../knowledge/memory-lifecycle.ts";
 import { buildDreamReport, type DreamReport } from "../dream/dream-report.ts";
+import { GroupMemoryAdmin, GroupMemoryError, type DreamDecideInput, type DreamDecideResult, type GroupDirectoryPort } from "./group-admin.ts";
+import { forgetGroup, type ForgetGroupResult } from "./group-way-down.ts";
+import type { Shareable } from "./group-meta.ts";
+import type { OnLeave } from "./group-candidates.ts";
+import type { PromoteSetting } from "./group-gates.ts";
 import type { ManualDreamOutcome } from "../dream/dream-service.ts";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -91,6 +96,7 @@ export interface MemoryStores {
   /** Group chat G3: the L1 notebook of (account, Agent, group), created on first use, and whether the Agent's own store exists. */
   openGroup?(key: { accountId: string; agentId: string; groupId: string }): WorkspaceStore;
   hasAgent?(key: { accountId: string; agentId: string }): boolean;
+  purgeGroup?(key: { accountId: string; agentId: string; groupId: string }): boolean;
   /** Personal Agent stores, used to rotate their forget epoch when the person layer forgets. */
   stores?(): Array<PersonalMemoryKey & { installationIds: string[] }>;
 }
@@ -107,6 +113,8 @@ export interface MemoryServiceOptions {
    * `dreamNow` is `unavailable`. The port resolves the Agent itself and refuses stores it may not dream.
    */
   dream?: { start(scope: PersonalMemoryScope, store: WorkspaceStore): ManualDreamOutcome };
+  /** Group chat G3: what the owner's group-memory decisions need to know about a group (its `memory` setting, whether it is gone). Absent: nothing can be approved. */
+  groups?: GroupDirectoryPort;
 }
 
 /** A Dream-made SKILL.md draft of one (account, Agent) store, as the owner sees it. */
@@ -189,8 +197,10 @@ export class MemoryService {
   readonly #via: Exclude<MemoryVia, "group" | "host" | "cli">;
   readonly #skillLibrary: ((accountId: string) => SkillLibrary | null) | undefined;
   readonly #dream: MemoryServiceOptions["dream"];
+  readonly #groupAdmin: GroupMemoryAdmin;
 
   constructor(options: MemoryServiceOptions) {
+    this.#groupAdmin = new GroupMemoryAdmin({ now: options.now ?? Date.now, directory: options.groups });
     this.#dream = options.dream;
     this.#skillLibrary = options.skillLibrary;
     this.#manager = options.manager;
@@ -347,6 +357,47 @@ export class MemoryService {
     return this.#guard(() => buildDreamReport(store, this.#now()));
   }
 
+  /**
+   * Group chat G3: the owner decides on the group part of a Dream report (approve = the entry enters their memory, confirmed; reject =
+   * it stays in the notebook, or a probation entry is withdrawn). `groupPolicy: "never"` also stops this Agent from proposing from the
+   * group(s) concerned again. Owner door only.
+   */
+  dreamDecide(scope: PersonalMemoryScope, input: DreamDecideInput): DreamDecideResult {
+    const store = this.open({ kind: "personal", ...scope });
+    return this.#group(() => this.#groupAdmin.decide(store, scope, input));
+  }
+  /** The L2 entry's `shareable`: which groups' runs may read it. Settable by the owner only; no run (a group run least of all) reaches this. */
+  setShareable(scope: PersonalMemoryScope, candidateId: string, shareable: Shareable): { candidateId: string; shareable: Shareable } {
+    if (typeof candidateId !== "string" || candidateId === "" || candidateId.length > 128) throw new PersonalMemoryError("invalid_arguments", "candidateId is invalid.");
+    const store = this.open({ kind: "personal", ...scope });
+    return this.#group(() => this.#groupAdmin.setShareable(store, candidateId, shareable));
+  }
+  /** The owner's per-(Agent, group) setting: `promote` (ask | auto | never) and `onLeave` (purge | archive_30d). */
+  groupMemorySettings(scope: PersonalMemoryScope, groupId: string, patch?: { promote?: PromoteSetting; onLeave?: OnLeave }) {
+    if (typeof groupId !== "string" || !/^[A-Za-z0-9_-]{1,64}$/u.test(groupId)) throw new PersonalMemoryError("invalid_arguments", "groupId is invalid.");
+    const store = this.open({ kind: "personal", ...scope });
+    return this.#group(() => patch === undefined || (patch.promote === undefined && patch.onLeave === undefined) ? this.#groupAdmin.settings(store, groupId) : this.#groupAdmin.setSettings(store, groupId, patch));
+  }
+  /**
+   * "Forget what you learnt in this group": the Agent's notebook for it goes (and any archive), the proposals that quote it go, and with
+   * `alsoPromoted` every L2 entry whose origin is exactly this group is erased. Irreversible.
+   */
+  forgetGroup(scope: PersonalMemoryScope, groupId: string, alsoPromoted: boolean): ForgetGroupResult {
+    if (typeof groupId !== "string" || !/^[A-Za-z0-9_-]{1,64}$/u.test(groupId)) throw new PersonalMemoryError("invalid_arguments", "groupId is invalid.");
+    if (typeof alsoPromoted !== "boolean") throw new PersonalMemoryError("invalid_arguments", "alsoPromoted must be true or false.");
+    if (this.#manager.purgeGroup === undefined) throw new PersonalMemoryError("unavailable", "群聊记忆暂时不可用。");
+    const exists = this.#manager.hasAgent?.(scope) ?? true;
+    const store = exists ? this.open({ kind: "personal", ...scope }) : null;
+    return this.#group(() => forgetGroup({ purgeGroup: key => this.#manager.purgeGroup!(key) }, store, { ...scope, groupId }, { alsoPromoted, forget: id => { this.forget({ kind: "personal", ...scope }, id); } }));
+  }
+  #group<T>(work: () => T): T {
+    try { return this.#guard(work); }
+    catch (error) {
+      if (error instanceof GroupMemoryError) throw new PersonalMemoryError(error.code === "invalid_state" ? "invalid_state" : error.code, error.message);
+      throw error;
+    }
+  }
+
   /** B4: the owner asks for a Dream of this store now (limited per day; the answer says whether it started, is already running or hit the limit). */
   dreamNow(scope: PersonalMemoryScope): ManualDreamOutcome {
     if (this.#dream === undefined) throw new PersonalMemoryError("unavailable", "这个部署暂时不能手动整理记忆。");
@@ -466,6 +517,8 @@ export class MemoryService {
       this.#checkRevision(entry, input.expectedRevision);
       const memory = store.memory();
       const actor = this.#actor(accountId);
+      // Group chat G3: what colleagues said at work lives in the "people I work with" partition and is never a resident instruction.
+      if (input.use === "profile" && store.groupMeta().get(candidateId)?.partition === "people") throw new PersonalMemoryError("invalid_state", "关于同事的记忆不能作为常驻指令。");
       // B2: the owner's explicit confirm is a `confirmed` usage signal (no run; one row per memory however often it is confirmed).
       const confirmed = <T>(receipt: T): T => {
         try { memory.recordUsageSignals([{ candidateId, signal: "confirmed" }], "", this.#now()); } catch { /* signals are best effort */ }

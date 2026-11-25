@@ -48,7 +48,7 @@ function routingOf(value: unknown): GroupRouting {
   return { policy: value.policy as GroupRouting["policy"], ...(value.facilitator === undefined ? {} : { facilitator: agentRefOf(value.facilitator, "routing.facilitator") }) };
 }
 
-function settingsOf(value: unknown): { chain?: { maxRuns?: number; maxRunsPerAgent?: number }; waiting?: { ownerTimeoutSeconds?: number }; home?: string | null; history?: "all" | "from_join" } {
+function settingsOf(value: unknown): { chain?: { maxRuns?: number; maxRunsPerAgent?: number }; waiting?: { ownerTimeoutSeconds?: number }; home?: string | null; history?: "all" | "from_join"; memory?: "may_be_learnt" | "stays_here" } {
   if (!isRecord(value) || Object.keys(value).some(key => !AGENT_API_GROUPS.settingsKeys.includes(key as never))) throw invalid(`settings may carry ${AGENT_API_GROUPS.settingsKeys.join(", ")}.`);
   const out: ReturnType<typeof settingsOf> = {};
   if (value.chain !== undefined) {
@@ -66,6 +66,7 @@ function settingsOf(value: unknown): { chain?: { maxRuns?: number; maxRunsPerAge
   }
   if (value.home !== undefined) { if (value.home !== null && typeof value.home !== "string") throw invalid("settings.home must be a string or null."); out.home = value.home as string | null; }
   if (value.history !== undefined) { if (value.history !== "all" && value.history !== "from_join") throw invalid("settings.history must be all or from_join."); out.history = value.history; }
+  if (value.memory !== undefined) { if (value.memory !== "may_be_learnt" && value.memory !== "stays_here") throw invalid("settings.memory must be may_be_learnt or stays_here."); out.memory = value.memory; }
   return out;
 }
 
