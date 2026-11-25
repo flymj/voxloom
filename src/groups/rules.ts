@@ -7,7 +7,7 @@ import { CHAIN_RUNS, CHAIN_RUNS_PER_AGENT } from "../chat/chain-limits.ts";
 import { agentActorId, type ChatActor } from "../chat/model.ts";
 import { mentionedAgents } from "../chat/mentions.ts";
 import {
-  agentKey, DEFAULT_SETTINGS, INVITATION_LIMITS, PIN_EVENT_TYPES, PIN_LIMITS, GROUP_LIMITS, GroupError, OWNER_TIMEOUT_SECONDS, memberKey, sameAgent,
+  agentKey, takeoverOf, DEFAULT_SETTINGS, INVITATION_LIMITS, PIN_EVENT_TYPES, PIN_LIMITS, GROUP_LIMITS, GroupError, OWNER_TIMEOUT_SECONDS, memberKey, sameAgent,
   type AgentRef, type GroupInvitation, type EngineKey, type ChainSettings, type WaitingSettings, type GrantReason, type GroupEvent, type GroupRouting, type GroupSettings, type GroupState, type HumanRef, type Mention, type MemberRef, type MemberState,
 } from "./model.ts";
 
@@ -24,11 +24,12 @@ export function reduceGroup(state: GroupState | null, event: GroupEvent): GroupS
     if (state !== null) throw new Error("group.created twice");
     const engine = event.body.engine;
     return { groupId: event.groupId, name: event.body.name, routing: event.body.routing, settings: withDefaults(event.body.settings), creator: event.body.creator, members: [], headSeq: event.seq, createdAt: event.at, deleted: false,
-      originEngineId: engine?.id ?? null, engines: engine === undefined ? {} : { [engine.id]: engine.publicKey }, pins: [], pinProposals: [], invitations: [] };
+      originEngineId: engine?.id ?? null, engines: engine === undefined ? {} : { [engine.id]: engine.publicKey }, pins: [], pinProposals: [], invitations: [],
+      expiredUpTo: 0, term: 1, homeSince: event.at, termBasedOnSeq: 0, headEventId: event.eventId, engineLinks: engine?.links === undefined ? {} : { [engine.id]: engine.links.map(link => ({ ...link })) } };
   }
   if (state === null) throw new Error(`${event.type} before group.created`);
   if (event.seq !== state.headSeq + 1) throw new Error(`group ${event.groupId}: seq ${event.seq} after ${state.headSeq}`);
-  const next: GroupState = { ...state, headSeq: event.seq, engines: { ...state.engines }, pins: [...state.pins], pinProposals: [...state.pinProposals], invitations: (state.invitations ?? []).map(item => ({ ...item })), members: state.members.map(member => ({ ...member, via: [...member.via], aliases: [...member.aliases] })) };
+  const next: GroupState = { ...state, headSeq: event.seq, headEventId: event.eventId, engines: { ...state.engines }, engineLinks: { ...(state.engineLinks ?? {}) }, pins: [...state.pins], pinProposals: [...state.pinProposals], invitations: (state.invitations ?? []).map(item => ({ ...item })), members: state.members.map(member => ({ ...member, via: [...member.via], aliases: [...member.aliases] })) };
   // G5: an event its author had no right to write is in the log (the home sequences what it was sent) but changes nothing, on every replica alike.
   if (!(PIN_EVENT_TYPES as readonly string[]).includes(event.type) && eventRejection(state, event) !== null) return next;
   switch (event.type) {
@@ -39,17 +40,33 @@ export function reduceGroup(state: GroupState | null, event: GroupEvent): GroupS
       if (name !== undefined) next.name = name;
       if (routing !== undefined) next.routing = routing;
       if (settings !== undefined) next.settings = { ...next.settings, ...settings, chain: { ...next.settings.chain, ...(settings.chain ?? {}) }, waiting: { ...next.settings.waiting, ...(settings.waiting ?? {}) },
-        ...(settings.files === undefined ? {} : { files: { ...(next.settings.files ?? {}), ...settings.files } }) };
+        ...(settings.files === undefined ? {} : { files: { ...(next.settings.files ?? {}), ...settings.files } }),
+        ...(settings.takeover === undefined ? {} : { takeover: { ...(next.settings.takeover ?? {}), ...settings.takeover } }) };
       break;
     }
     case "home.moved": {
       next.engines[event.body.to.id] ??= event.body.to.publicKey;
+      if (event.body.to.links !== undefined) next.engineLinks[event.body.to.id] = event.body.to.links.map(link => ({ ...link }));
       next.settings = { ...next.settings, home: event.body.to.id };
+      const term = event.body.term ?? state.term + 1;
+      next.term = term; next.homeSince = event.at; next.termBasedOnSeq = event.seq - 1;
+      next.lastChange = { at: event.at, from: event.body.from, to: event.body.to.id, term, reason: event.body.forced === true ? "forced" : "handoff", resequenced: 0, dropped: 0 };
       break;
     }
+    case "home.term": {
+      next.engines[event.body.home.id] ??= event.body.home.publicKey;
+      if (event.body.home.links !== undefined) next.engineLinks[event.body.home.id] = event.body.home.links.map(link => ({ ...link }));
+      next.settings = { ...next.settings, home: event.body.home.id };
+      next.term = event.body.term; next.homeSince = event.at; next.termBasedOnSeq = event.body.basedOn.seq;
+      next.lastChange = { at: event.at, from: event.body.previous, to: event.body.home.id, term: event.body.term, reason: "lease_expired", resequenced: 0, dropped: 0 };
+      break;
+    }
+    case "engine.advertised": next.engineLinks[event.body.engine.id] = (event.body.engine.links ?? []).map(link => ({ ...link })); break;
+    case "message.expired": next.expiredUpTo = Math.max(state.expiredUpTo ?? 0, event.body.upToSeq); break;
+    case "tail.resolved": if (state.lastChange !== undefined && event.body.term === state.term) next.lastChange = { ...state.lastChange, resequenced: state.lastChange.resequenced + event.body.resequenced, dropped: state.lastChange.dropped + event.body.droppedCount }; break;
     case "member.joined": {
       const { member, role, handle, displayName, ownerOf, engine, sameAs, consent } = event.body;
-      if (engine !== undefined) next.engines[engine.id] ??= engine.publicKey;
+      if (engine !== undefined) { next.engines[engine.id] ??= engine.publicKey; if (engine.links !== undefined) next.engineLinks[engine.id] = engine.links.map(link => ({ ...link })); }
       if (consent !== undefined && member.kind === "human") {
         const used = next.invitations.find(item => item.invitationId === consent.statement.invitationId);
         if (used !== undefined) used.state = "used", used.joined = { accountId: consent.statement.accountId, engineId: consent.statement.engineId, agents: consent.statement.agents.map(agentKey) };
@@ -170,7 +187,24 @@ export function eventRejection(state: GroupState, event: Pick<GroupEvent, "type"
   switch (event.type) {
     case "group.created": return null;
     case "group.deleted": return admin ? null : holder === undefined ? "not_member" : "not_admin";
-    case "home.moved": case "turn.granted": return author.kind === "system" ? null : "not_system";
+    case "turn.granted": return author.kind === "system" ? null : "not_system";
+    case "home.moved": {
+      if (author.kind !== "system") return "not_system";
+      return body.term === undefined || body.term === state.term + 1 ? null : "invalid_term";
+    }
+    case "home.term": return author.kind === "system" ? termClaimRejection(state, body as unknown as Extract<GroupEvent, { type: "home.term" }>["body"]) : "not_system";
+    case "tail.resolved": return author.kind === "system" ? null : "not_system";
+    case "message.expired": {
+      if (author.kind !== "system") return "not_system";
+      if (!Number.isSafeInteger(body.upToSeq) || (body.upToSeq as number) < 1 || (body.upToSeq as number) > state.headSeq) return "invalid_range";
+      return (state.settings.retention ?? "forever") === "forever" ? "retention_off" : null;
+    }
+    case "engine.advertised": {
+      const engine = body.engine as EngineKey | undefined;
+      if (engine === undefined || typeof engine.id !== "string" || state.engines[engine.id] !== engine.publicKey || !validEngineLinks(engine.links)) return "invalid_engine";
+      if (author.kind === "system") return engine.id === state.settings.home ? null : "not_home";
+      return holder !== undefined && engineOfRef(state, author as { engineId?: string }) === engine.id ? null : "not_member";
+    }
     case "settings.changed": {
       if (author.kind === "system") {
         const keys = Object.keys(body);
@@ -283,6 +317,81 @@ function joinRejection(
   if (!own(member.ownerAccountId) || ownerOf === undefined || !own(ownerOf.accountId)) return "not_owner";
   return engineOfRef(state, member) === engineOfRef(state, author as { engineId?: string }) ? null : "not_owner";
 }
+
+// ---- terms and takeover (G6) --------------------------------------------------------------------------------------------------
+
+/** Every engine that hosts a member of the group (a member without `engineId` is the origin engine's). */
+export const memberEngineIds = (state: GroupState): string[] => [...new Set(state.members.map(member => engineOfRef(state, member.ref)).filter((id): id is string => id !== null))];
+
+/** The person an engine belongs to: the human member that hosts, aliases, or owns an Agent on it; null for an engine with no member. */
+export function personOfEngine(state: GroupState, engineId: string): MemberState | null {
+  for (const member of state.members) {
+    if (member.ref.kind === "human" && (engineOfRef(state, member.ref) === engineId || member.aliases.some(alias => engineOfRef(state, alias) === engineId))) return member;
+  }
+  for (const member of state.members) if (member.ref.kind === "agent" && engineOfRef(state, member.ref) === engineId) return ownerHolderOf(state, member.ref) ?? null;
+  return null;
+}
+
+/** Whether `links` is a well formed list of an engine's addresses (https origins, bounded). */
+export function validEngineLinks(links: unknown): boolean {
+  if (links === undefined) return true;
+  if (!Array.isArray(links) || links.length > 4) return false;
+  return links.every(link => {
+    if (typeof link !== "object" || link === null) return false;
+    const item = link as { scope?: unknown; origin?: unknown; certPin?: unknown };
+    if (item.scope !== "public" && item.scope !== "person") return false;
+    if (typeof item.origin !== "string") return false;
+    try { const url = new URL(item.origin); if (url.protocol !== "https:" || url.origin !== item.origin) return false; } catch { return false; }
+    return item.certPin === undefined || (typeof item.certPin === "string" && item.certPin.length <= 200);
+  });
+}
+
+/**
+ * Whether `candidate` can act as the home for every other member engine: it has a `public` address, or a `person` address and the engine
+ * is the same person's. An engine that never advertised serves nobody.
+ */
+export function canServeAll(state: GroupState, candidate: string): boolean {
+  const links = state.engineLinks?.[candidate] ?? [];
+  if (links.some(link => link.scope === "public")) return true;
+  if (!links.some(link => link.scope === "person")) return false;
+  const me = personOfEngine(state, candidate);
+  return me !== null && memberEngineIds(state).every(id => id === candidate || personOfEngine(state, id) === me);
+}
+
+/** The engines that may claim the home now, in the order they would try: the group's priority list, else by engine id. Never the current home. */
+export function claimOrder(state: GroupState): string[] {
+  const takeover = takeoverOf(state.settings);
+  const eligible = memberEngineIds(state).filter(id => id !== state.settings.home && canServeAll(state, id) && (takeover.eligible === undefined || takeover.eligible.includes(id)));
+  return takeover.eligible === undefined ? eligible.sort() : takeover.eligible.filter(id => eligible.includes(id));
+}
+
+/** Why a `home.term` is not valid as the next event of `state` (null when it is). The lease expiry itself is the claimant's clock and is not judged here. */
+export function termClaimRejection(state: GroupState, body: Extract<GroupEvent, { type: "home.term" }>["body"]): string | null {
+  const takeover = takeoverOf(state.settings);
+  if (takeover.mode !== "automatic") return "takeover_manual";
+  if (typeof body?.term !== "number" || body.term !== state.term + 1) return "invalid_term";
+  if (body.basedOn?.seq !== state.headSeq || body.basedOn.eventId !== state.headEventId) return "not_log_head";
+  const home = body.home;
+  if (home === undefined || typeof home.id !== "string" || state.engines[home.id] !== home.publicKey || !validEngineLinks(home.links)) return "invalid_engine";
+  if (!memberEngineIds(state).includes(home.id)) return "not_member_engine";
+  if (home.id === state.settings.home || body.previous !== state.settings.home) return "invalid_previous";
+  if (takeover.eligible !== undefined && !takeover.eligible.includes(home.id)) return "not_eligible";
+  if (body.lease?.seconds !== takeover.leaseSeconds) return "invalid_lease";
+  // The claim carries the links it relies on: judged against the log as it would be with them recorded.
+  const withLinks: GroupState = { ...state, engineLinks: { ...(state.engineLinks ?? {}), ...(home.links === undefined ? {} : { [home.id]: home.links }) } };
+  return canServeAll(withLinks, home.id) ? null : "cannot_serve_all";
+}
+
+/** A claim as a number: a higher term wins; the same term, the longer log (`basedOnSeq`); then the lower engine id. Pure, so every engine ranks alike. */
+export interface Claim { term: number; basedOnSeq: number; home: string }
+export const claimBeats = (a: Claim, b: Claim): boolean => a.term !== b.term ? a.term > b.term : a.basedOnSeq !== b.basedOnSeq ? a.basedOnSeq > b.basedOnSeq : a.home < b.home;
+export function claimOf(event: GroupEvent): Claim | null {
+  if (event.type === "home.term") return { term: event.body.term, basedOnSeq: event.body.basedOn.seq, home: event.body.home.id };
+  if (event.type === "home.moved" && event.body.term !== undefined) return { term: event.body.term, basedOnSeq: event.seq - 1, home: event.body.to.id };
+  return null;
+}
+/** The claim that made `state`'s current home (what a newcomer is shown to prove the term). */
+export const currentClaim = (state: GroupState): Claim => ({ term: state.term, basedOnSeq: state.termBasedOnSeq, home: state.settings.home ?? "" });
 
 // ---- pins (G3) ----------------------------------------------------------------------------------------------------------------
 

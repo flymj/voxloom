@@ -2,7 +2,7 @@
 // authenticates personal `mcp`-scoped access tokens, never cookies. Unit-level cases at the end use a fake service.
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { AgentApiHttp } from "../src/agents/api/http.ts";
+import { AgentApiHttp, isRunImagesCandidate, RUN_REQUEST_MAX_BYTES } from "../src/agents/api/http.ts";
 import type { PersonalToolsService } from "../src/accounts/personal-tools/service.ts";
 import { runFixtureCleanups, setup } from "./agent-api-fixture.ts";
 
@@ -279,6 +279,35 @@ test("a body over the cap is refused with payload_too_large by the bounded read,
     body: new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode(big)); controller.close(); } }), duplex: "half" } as RequestInit))!;
   expect(chunked!.status).toBe(413);
   expect((await chunked!.json() as { code: string }).code).toBe("payload_too_large");
+});
+
+test("the large JSON cap belongs to a POST /runs that carries images; every other body keeps the 4 MiB cap", async () => {
+  const api = fakeApi({});
+  const MiB = 1024 * 1024;
+  // Over 4 MiB without images: refused, declared or streamed.
+  const noImages = await call(api, "POST", "/runs", { input: "x".repeat(5 * MiB), images: [] });
+  expect(noImages.status).toBe(413);
+  // Over 4 MiB with images: not refused for its size (the route goes on to validate the rest and fails on the agent field).
+  const withImages = await call(api, "POST", "/runs", { input: "x", images: [{ name: "a.png", mediaType: "image/png", contentBase64: "A".repeat(5 * MiB) }] });
+  expect(withImages.status).toBe(400);
+  expect((await withImages.json() as { code: string }).code).toBe("invalid_request");
+  // Beyond the image cap even with images: refused by the declared length and by the bounded read.
+  const huge = JSON.stringify({ input: "x", images: [{ contentBase64: "A".repeat(RUN_REQUEST_MAX_BYTES) }] });
+  expect((await call(api, "POST", "/runs", JSON.parse(huge))).status).toBe(413);
+  const streamed = await api.handle(new Request("http://x/api/agent/v1/runs", { method: "POST", headers: { authorization: "Bearer k", "content-type": "application/json" },
+    body: new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode(huge)); controller.close(); } }), duplex: "half" } as RequestInit))!;
+  expect(streamed!.status).toBe(413);
+  // Another JSON route does not get the image allowance, whatever the body says.
+  const other = await call(api, "POST", "/runs/t1/approvals/op", { expectedRevision: 1, decision: "approve", images: [{ a: 1 }], pad: "x".repeat(5 * MiB) });
+  expect(other.status).toBe(413);
+});
+
+test("the console reads up to the image cap only for POST /runs from a caller that sent a bearer", () => {
+  const req = (method: string, path: string, authorization?: string) => new Request(`http://x${path}`, { method, headers: authorization === undefined ? {} : { authorization } });
+  expect(isRunImagesCandidate(req("POST", "/api/agent/v1/runs", "Bearer k"), "/api/agent/v1/runs")).toBe(true);
+  expect(isRunImagesCandidate(req("POST", "/api/agent/v1/runs"), "/api/agent/v1/runs")).toBe(false);
+  expect(isRunImagesCandidate(req("GET", "/api/agent/v1/runs", "Bearer k"), "/api/agent/v1/runs")).toBe(false);
+  expect(isRunImagesCandidate(req("POST", "/api/agent/v1/groups", "Bearer k"), "/api/agent/v1/groups")).toBe(false);
 });
 
 test("an Agent's own configuration or write-tier MCP approval is host-only here too", async () => {

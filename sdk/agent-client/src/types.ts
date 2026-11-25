@@ -398,6 +398,10 @@ export interface GroupSettings {
   history: "all" | "from_join";
   /** SDK 1.4.20: whether a member Agent may carry what it learnt here into its long-term memory (through its Dream and its owner's decision). Absent: `may_be_learnt`. */
   memory?: "may_be_learnt" | "stays_here";
+  /** SDK 1.4.23: whether a member engine may take the group over by itself when the home is silent for `leaseSeconds`. Absent: `manual`. Admin only. */
+  takeover?: { mode?: "automatic" | "manual"; leaseSeconds?: number; /** Engine ids that may claim, in priority order. */ eligible?: string[] };
+  /** SDK 1.4.23: how long message bodies are kept; older ones become tombstones on every replica. Absent: `forever`. Admin only. */
+  retention?: "forever" | "90d" | "30d";
   /** SDK 1.4.21: file limits that differ from the defaults (see `GroupView.files` for the effective ones). */
   files?: Partial<GroupFileSettings>;
 }
@@ -455,6 +459,10 @@ export type GroupWaitKind = "approval" | "input" | "draft";
  */
 export interface GroupWaitingTurn { agent: AgentRef; grantSeq: number; runId: string; kind: GroupWaitKind; /** The `seq` of the logged `turn.waiting`. */ sinceSeq: number; /** SDK 1.4.22, `kind: "draft"`: the reply held for the owner (`decideGroupDraft`). `runId` is `draft:<grantSeq>`. */ draft?: string }
 export interface GroupView extends GroupSummary {
+  /** SDK 1.4.23 (`capabilities.groupTakeover`): the term of the current home (1 at creation; every move or takeover adds one). Absent from an older engine. */
+  term?: number;
+  /** SDK 1.4.23: the group's takeover rule and its last change of home. */
+  takeover?: GroupTakeoverView;
   settings: GroupSettings;
   creator: { kind: "human"; accountId: string };
   members: GroupMember[];
@@ -491,7 +499,9 @@ export type GroupLinkState = "self" | "connecting" | "linked" | "unreachable" | 
  * Where the group's home is, from this engine. `reachable: false` (with `since`): the copy is readable, posts wait in `pending` and go in order when
  * the home is back. `refused`: the link needs someone (`reason`: token_refused / removed, home_moved, a bad signature or a hole in the log).
  */
-export interface GroupHomeInfo { engineId: string | null; isSelf: boolean; reachable: boolean; state: GroupLinkState; since: number | null; reason?: string; problems?: Array<{ at: number; seq: number | null; reason: string }> }
+/** SDK 1.4.23. `resequenced` / `dropped`: what the new home did with the old home's tail (see docs/group-home-takeover.md). */
+export interface GroupTakeoverView { mode: "automatic" | "manual"; leaseSeconds: number; eligible?: string[]; lastChange?: { at: number; from: string; to: string; term: number; reason: "handoff" | "forced" | "lease_expired"; resequenced: number; dropped: number } }
+export interface GroupHomeInfo { /** SDK 1.4.23: unix ms the current home took its term (`since` is when the link last changed state). */ termSince?: number; engineId: string | null; isSelf: boolean; reachable: boolean; state: GroupLinkState; since: number | null; reason?: string; problems?: Array<{ at: number; seq: number | null; reason: string }> }
 export interface GroupPendingPost { eventId: string; text: string; at: number }
 export type GroupPresenceState = "connected" | "offline" | "unknown";
 export type GroupOwnerState = "online" | "away" | "offline" | "unknown";
@@ -540,7 +550,7 @@ export interface GroupControlsView { controls: GroupAgentControls; defaults: Gro
 export interface GroupDraft { grantSeq: number; text: string; createdAt: number }
 export interface OwnPresence { state: GroupOwnerState; reported: "online" | "away" | null; appearOffline: boolean; expiresAt: number | null }
 export interface CreateGroupInput { name: string; agents: AgentRef[]; /** Default: `single` with one Agent, else `mention_only`. */ routing?: GroupRouting; /** Reserved: omit or null in this version. */ home?: string | null }
-export interface UpdateGroupInput { name?: string; routing?: GroupRouting; settings?: { chain?: Partial<GroupChainSettings>; waiting?: Partial<GroupWaitingSettings>; history?: "all" | "from_join"; home?: null; memory?: "may_be_learnt" | "stays_here"; /** SDK 1.4.21: file limits (bounded: see the contract's `groupFiles.settings`). */ files?: Partial<GroupFileSettings> } }
+export interface UpdateGroupInput { name?: string; routing?: GroupRouting; settings?: { chain?: Partial<GroupChainSettings>; waiting?: Partial<GroupWaitingSettings>; history?: "all" | "from_join"; home?: null; memory?: "may_be_learnt" | "stays_here"; /** SDK 1.4.21: file limits (bounded: see the contract's `groupFiles.settings`). */ files?: Partial<GroupFileSettings>; /** SDK 1.4.23 (admin): see GroupSettings.takeover. */ takeover?: { mode?: "automatic" | "manual"; leaseSeconds?: number; eligible?: string[] }; /** SDK 1.4.23 (admin): see GroupSettings.retention. */ retention?: "forever" | "90d" | "30d" } }
 export interface PostGroupMessageInput { eventId: string; text: string; /** Agents to address besides the `@name`s in the text (they must be members). */ mentions?: AgentRef[]; /** The `eventId` of a message of the group. */ replyTo?: string; /** SDK 1.4.21 (`capabilities.groupFiles`): blobs uploaded to this engine first (`uploadGroupBlob`); the text may then be empty. */ attachments?: GroupAttachmentInput[] }
 /** A post accepted by an engine that is not the home and not yet logged has `event.seq === 0` and `pending` set (HTTP 202). */
 export interface PostGroupMessageResult { event: GroupEvent; replayed: boolean; pending?: GroupPendingPost }
@@ -560,7 +570,15 @@ export type GroupEvent = GroupEventBase & (
   | { type: "group.deleted"; body: { by: { kind: "human"; accountId: string } } }
   | { type: "settings.changed"; body: { name?: string; routing?: GroupRouting; settings?: Partial<GroupSettings>; reason?: "agent_added" | "facilitator_removed" } }
   | { type: "member.joined"; body: { member: GroupMemberRef; role: "admin" | "member"; handle: string; displayName: string; ownerOf?: GroupMemberRef & { kind: "human" }; own?: boolean; agentKind?: "qca"; ownerHandle?: string; ownerDisplayName?: string; /** A member of another engine: that engine and its key. */ engine?: { id: string; publicKey: string }; /** This owner is the same person as an existing member (person link). */ sameAs?: GroupMemberRef & { kind: "human" }; personLink?: SignedPersonLink } }
-  | { type: "home.moved"; body: { from: string; to: { id: string; publicKey: string }; lastSeq: number; forced?: boolean } }
+  /** SDK 1.4.23: a member engine claimed the home after the lease; signed by the claimant. */
+  | { type: "home.term"; body: { term: number; home: { id: string; publicKey: string; links?: Array<{ scope: "public" | "person"; origin: string; certPin?: string }> }; previous: string; basedOn: { seq: number; eventId: string }; lease: { seconds: number }; reason: "lease_expired" } }
+  /** SDK 1.4.23: where an engine can be reached. */
+  | { type: "engine.advertised"; body: { engine: { id: string; publicKey: string; links?: Array<{ scope: "public" | "person"; origin: string; certPin?: string }> } } }
+  /** SDK 1.4.23: what the new home did with events of the old term. */
+  | { type: "tail.resolved"; body: { term: number; from: string; resequenced: number; dropped: Array<{ eventId: string; reason: string }>; droppedCount: number } }
+  /** SDK 1.4.23: message bodies up to `upToSeq` are tombstones now (text, attachments and thumbs dropped; hashes kept). */
+  | { type: "message.expired"; body: { upToSeq: number; cutoff: number; retention: "90d" | "30d" } }
+  | { type: "home.moved"; body: { term?: number; from: string; to: { id: string; publicKey: string }; lastSeq: number; forced?: boolean } }
   | { type: "member.left"; body: { member: GroupMemberRef; reason: "left" | "owner_follows_agent" } }
   | { type: "member.removed"; body: { member: GroupMemberRef; by: GroupMemberRef; cascade: GroupMemberRef[] } }
   /** SDK 1.4.22. The invitation is in the log, its code never is. */
@@ -589,7 +607,9 @@ export type GroupLiveFrame =
   | { type: "message.delta"; groupId: string; agent: AgentRef; chainId: string; grantSeq: number; delta: string }
   | { type: "presence.changed"; groupId: string; presence: GroupPresence }
   /** SDK 1.4.22: the home ended this engine's link for good (you left, you were removed, the group was deleted). Said once; the copy stays as it is. */
-  | { type: "link.closed"; groupId: string; reason: GroupLinkClosedReason };
+  | { type: "link.closed"; groupId: string; reason: GroupLinkClosedReason }
+  /** SDK 1.4.23: this home stepped down for a newer term; its copy follows the claimant (re-read the group). */
+  | { type: "term.changed"; groupId: string; claim: GroupEvent };
 export type GroupStreamMessage = GroupEvent | GroupLiveFrame | { type: "ready"; groupId: string; seq: number } | { type: string; groupId?: string; [key: string]: unknown };
 export interface GroupEventsOptions {
   /** Resume after this `seq` (exclusive). Omitted: from the start of the log. */
@@ -800,7 +820,7 @@ export interface AgentBackend {
   /** Adds Agents of this person's other engines, each attested by its engine. `links` carries the token of a member engine the first time it is added (once). */
   addRemoteGroupAgents?(groupId: string, remote: AgentAttestation[]): Promise<{ group: GroupView; links?: GroupLinkGrant[] }>;
   mintGroupLinkToken?(groupId: string, engineId: string): Promise<GroupLinkGrant>;
-  putGroupLink?(groupId: string, input: { home: GroupHomeAddress; token: string }): Promise<GroupHomeInfo>;
+  putGroupLink?(groupId: string, input: { home: GroupHomeAddress; /** Optional since SDK 1.4.23: the link is authenticated by the engine's identity. */ token?: string }): Promise<GroupHomeInfo>;
   groupLinks?(): Promise<GroupLinkInfo[]>;
   removeGroupLink?(groupId: string): Promise<void>;
   withdrawGroupPost?(groupId: string, eventId: string): Promise<void>;

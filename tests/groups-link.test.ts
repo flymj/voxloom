@@ -214,8 +214,9 @@ test("an event altered on the wire is dropped and reported; a validly signed eve
   a.service.post(people.a, groupId, { eventId: "evt-tamper-0001", text: "tamper-me please" });
   await until(() => b.service.get(people.b, groupId).home.state === "refused");
   const view = b.service.get(people.b, groupId);
-  expect(view.home).toMatchObject({ state: "refused", reachable: false, reason: "bad_signature", problems: [{ reason: "bad_signature", seq: head + 2 }] });
-  expect(b.store.head(groupId)).toBe(head + 1);
+  const tamperSeq = a.store.byEventId(groupId, "evt-tamper-0001")!.seq;
+  expect(view.home).toMatchObject({ state: "refused", reachable: false, reason: "bad_signature", problems: [{ reason: "bad_signature", seq: tamperSeq }] });
+  expect(b.store.head(groupId)).toBe(tamperSeq - 1);
   expect(b.store.byEventId(groupId, "evt-tamper-0001")).toBeNull();
   expect(view.presence.engines.every(item => item.state === "unknown")).toBe(true);
 });
@@ -324,7 +325,7 @@ test("moving the home: the old home hands over to a complete copy, then one tota
   b.service.post(people.b, groupId, { eventId: "evt-before-mv-001", text: "before the move" });
   await until(() => a.store.byEventId(groupId, "evt-before-mv-001") !== null && b.store.head(groupId) === a.store.head(groupId));
   await Bun.sleep(60); // the member's heartbeat reports its head
-  expect(() => b.service.patch(people.b, groupId, { name: "no" })).toThrow(expect.objectContaining({ code: "placement_elsewhere", reason: "not_home" }));
+  // (G6: an admin on a member engine changes settings through the home; see groups-takeover.test.ts)
   const moved = a.service.handoff(people.a, groupId, b.identity.id);
   expect(moved.isHome).toBe(false);
   await until(() => b.service.get(people.b, groupId).isHome);

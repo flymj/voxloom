@@ -286,10 +286,10 @@ export const AGENT_API_ACCOUNT_EVENTS = {
  */
 export const AGENT_API_GROUPS = {
   path: "/groups",
-  eventTypes: ["file.removed", "group.created", "group.deleted", "home.moved", "invitation.revoked", "member.declined", "member.invited", "member.joined", "member.left", "member.removed", "message.deleted", "message.edited", "message.posted", "pin.added", "pin.proposed", "pin.rejected", "pin.removed", "role.changed", "settings.changed", "turn.ended", "turn.granted", "turn.waiting"],
+  eventTypes: ["engine.advertised", "file.removed", "group.created", "group.deleted", "home.moved", "home.term", "invitation.revoked", "member.declined", "member.invited", "member.joined", "member.left", "member.removed", "message.deleted", "message.edited", "message.expired", "message.posted", "pin.added", "pin.proposed", "pin.rejected", "pin.removed", "role.changed", "settings.changed", "tail.resolved", "turn.ended", "turn.granted", "turn.waiting"],
   /** Named by the design, not produced by this version. */
   reservedEventTypes: ["reaction.set"],
-  liveFrameTypes: ["link.closed", "message.delta", "presence.changed", "turn.typing"],
+  liveFrameTypes: ["link.closed", "message.delta", "presence.changed", "term.changed", "turn.typing"],
   controlFrameTypes: ["ready"],
   eventKeys: ["at", "author", "body", "eventId", "groupId", "seq", "type"],
   /** Reserved: the author's engine signature (G5). Absent on every event of this version. */
@@ -301,7 +301,7 @@ export const AGENT_API_GROUPS = {
   grantReasons: ["mention", "relay", "routing.facilitator", "routing.single"],
   roles: ["admin", "member"],
   memberKinds: ["agent", "human"],
-  settingsKeys: ["chain", "files", "history", "home", "memory", "waiting"],
+  settingsKeys: ["chain", "files", "history", "home", "memory", "retention", "takeover", "waiting"],
   /** `settings.waiting`: how long a turn that needs its Agent's owner waits (seconds) before it ends `failed` / `owner_timeout`. */
   waitingSettingsKeys: ["ownerTimeoutSeconds"],
   ownerTimeoutSeconds: { min: 60, max: 86_400, default: 1_800 },
@@ -313,7 +313,7 @@ export const AGENT_API_GROUPS = {
   patchFields: ["name", "routing", "settings"],
   postFields: ["attachments", "eventId", "mentions", "replyTo", "text"],
   summaryKeys: ["agentCount", "createdAt", "groupId", "headSeq", "isHome", "lastActivityAt", "lastMessage", "memberCount", "name", "readSeq", "routing", "unread"],
-  viewKeys: ["activeTurns", "agentCount", "createdAt", "creator", "fileUsage", "files", "groupId", "headSeq", "home", "invitations", "isHome", "lastActivityAt", "lastMessage", "memberCount", "members", "multiPerson", "myRole", "name", "pending", "pinProposals", "pins", "presence", "readSeq", "routing", "settings", "unread", "waiting"],
+  viewKeys: ["activeTurns", "agentCount", "createdAt", "creator", "fileUsage", "files", "groupId", "headSeq", "home", "invitations", "isHome", "lastActivityAt", "lastMessage", "memberCount", "members", "multiPerson", "myRole", "name", "pending", "pinProposals", "pins", "presence", "readSeq", "routing", "settings", "takeover", "term", "unread", "waiting"],
   /**
    * Pins (G3, capability `groupMemory`): the room's agreed facts. An Agent proposes one in a group run (`pin.proposed {pinId, text, proposer, sources}`; `pinId` is the proposal's eventId);
    * nothing is pinned until a human member decides through `POST /groups/:id/pins/:pinId/decision {decision: "confirm" | "reject"}`, which logs `pin.added {pinId, text, confirmedBy}` or
@@ -335,7 +335,7 @@ export const AGENT_API_GROUPS = {
   turnEndedOptionalKeys: ["detail", "messageSeq", "reason"],
   turnDetailMaxChars: 300,
   /** The `details.toolCode` values a group route can carry. */
-  reasons: ["account_conflict","agent_disabled","agent_not_found","already_delivered","already_home","already_member","already_removed","attachment_mismatch","attachment_not_found","attestation_expired","bad_attestation","bad_home_answer","bad_signature","blob_expired","blob_missing","blob_not_found","blob_quota_exceeded","blob_removed","blob_unavailable","blobs_unavailable","body_too_large","choose_agents","chunk_too_large","consent_mismatch","cursor_ahead","draft_decided","draft_not_found","draft_rejected","duplicate_attachment","engine_key_conflict","engine_key_mismatch","engine_mismatch","engine_not_listed","engine_not_member","engine_offline","event_id_reused","facilitator_not_member","facilitator_required","facilitator_unexpected","file_too_large","grant_closed","group_limit","group_not_found","group_quota_exceeded","handle_taken","hash_mismatch","home_is_self","home_key_mismatch","home_moved","home_reachable","home_unreachable","home_unsupported","in_flight","invalid_agents","invalid_attachment_name","invalid_attachments","invalid_attestation","invalid_author","invalid_body","invalid_chain","invalid_code","invalid_consent","invalid_controls","invalid_cursor","invalid_decision","invalid_event_id","invalid_expiry","invalid_files","invalid_group_id","invalid_handle","invalid_history","invalid_join","invalid_json","invalid_link","invalid_memory","invalid_mentions","invalid_name","invalid_note","invalid_person_link","invalid_pin_id","invalid_presence","invalid_proposals","invalid_range","invalid_role","invalid_seq","invalid_sha256","invalid_signatures","invalid_sources","invalid_target","invalid_text","invalid_thumb","invalid_waiting","invitation_declined","invitation_exists","invitation_expired","invitation_invalid","invitation_limit","invitation_locked","invitation_not_found","invitation_not_open","invitation_revoked","invitation_unknown","invitation_used","is_home","key_mismatch","last_admin","length_required","link_not_found","member_limit","member_not_found","method_not_allowed","no_engine_identity","no_link_listener","no_public_origin","not_admin","not_agent","not_authorized","not_home","not_member","not_own_account","not_owner","not_poster","not_self","not_system","offset_mismatch","pending_not_found","person_link_bad_signature","person_link_malformed","person_link_unsigned_engine","pin_exists","pin_limit","pin_not_found","pin_proposals_limit","pin_refused","pin_required","pin_text_changed","private_address","qca_unsupported","range_overruns_total","rate_limited","replica_behind","reply_missing","same_engine","single_needs_one_agent","target_not_member","text_too_long","thumb_invalid","thumb_too_large","token_refused","too_many_attachments","type_not_proposable","unknown_mention","unknown_reply_target","unsigned","use_invitation","use_leave"],
+  reasons: ["account_conflict","agent_disabled","agent_not_found","already_delivered","already_home","already_member","already_removed","attachment_mismatch","attachment_not_found","attestation_expired","bad_attestation","bad_home_answer","bad_signature","blob_expired","blob_missing","blob_not_found","blob_quota_exceeded","blob_removed","blob_unavailable","blobs_unavailable","body_too_large","cannot_serve_all","choose_agents","chunk_too_large","consent_mismatch","cursor_ahead","diverged","draft_decided","draft_not_found","draft_rejected","duplicate_attachment","engine_key_conflict","engine_key_mismatch","engine_mismatch","engine_not_listed","engine_not_member","engine_offline","event_id_reused","facilitator_not_member","facilitator_required","facilitator_unexpected","file_too_large","grant_closed","group_limit","group_not_found","group_quota_exceeded","handle_taken","hash_mismatch","home_is_self","home_key_mismatch","home_moved","home_reachable","home_unreachable","home_unsupported","in_flight","invalid_agents","invalid_attachment_name","invalid_attachments","invalid_attestation","invalid_author","invalid_body","invalid_chain","invalid_code","invalid_consent","invalid_controls","invalid_cursor","invalid_decision","invalid_engine","invalid_event_id","invalid_expiry","invalid_files","invalid_group_id","invalid_handle","invalid_history","invalid_join","invalid_json","invalid_lease","invalid_link","invalid_memory","invalid_mentions","invalid_name","invalid_note","invalid_person_link","invalid_pin_id","invalid_presence","invalid_previous","invalid_proposals","invalid_range","invalid_retention","invalid_role","invalid_seq","invalid_signatures","invalid_sources","invalid_takeover","invalid_target","invalid_term","invalid_text","invalid_thumb","invalid_waiting","invitation_declined","invitation_exists","invitation_expired","invitation_invalid","invitation_limit","invitation_locked","invitation_not_found","invitation_not_open","invitation_revoked","invitation_unknown","invitation_used","is_home","key_mismatch","last_admin","lease_live","length_required","link_not_found","member_limit","member_not_found","method_not_allowed","no_engine_identity","no_link","no_link_listener","no_origin","no_public_origin","not_a_claim","not_admin","not_agent","not_authorized","not_eligible","not_home","not_log_head","not_member","not_member_engine","not_own_account","not_owner","not_permitted","not_poster","not_self","not_system","offset_mismatch","pending_not_found","person_link_bad_signature","person_link_malformed","person_link_unsigned_engine","pin_exists","pin_limit","pin_not_found","pin_proposals_limit","pin_refused","pin_required","pin_text_changed","private_address","qca_unsupported","range_overruns_total","rate_limited","repeated_request","replica_behind","reply_missing","retention_off","same_engine","single_needs_one_agent","stale_request","takeover_manual","takeover_needs_two_engines","takeover_no_candidate","takeover_unadvertised","target_not_member","text_too_long","thumb_invalid","thumb_too_large","token_refused","too_many_attachments","type_not_proposable","unknown_engine","unknown_mention","unknown_reply_target","unsigned","use_invitation","use_leave"],
   /** Reasons a `turn.ended` carries (`unavailable` and `failed` outcomes). `waiting_for_approval` and `waiting_for_input` were given by engines before SDK 1.4.18 (the turn was cancelled); this engine parks the turn instead (`turn.waiting`) and never gives them. */
   turnReasons: ["account_not_connected", "agent_unavailable", "budget_used_up", "chain_agent_runs", "chain_runs", "conversation_busy", "draft_rejected", "engine_offline", "muted", "owner_offline", "executor_unavailable", "not_member", "owner_timeout", "poll_failed", "qca_egress_denied", "qca_failed", "qca_needs_input", "qca_offline", "qca_start_failed", "qca_timeout", "qca_unknown_outcome", "removed", "replica_behind", "run_failed", "start_failed", "timeout", "waiting_for_approval", "waiting_for_input"],
   limits: { nameMaxChars: 120, messageMaxChars: 16_000, membersMax: 32, agentsPerRequestMax: 16, mentionsMax: 16, groupsPerAccountMax: 200, eventIdPattern: "^[A-Za-z0-9._-]{8,64}$", chainRunsMax: 12, chainRunsPerAgentMax: 3 },
@@ -463,10 +463,12 @@ export const AGENT_API_GROUP_LINKS = {
   homeAddressKeys: ["engineId", "origin", "publicKey"],
   homeAddressOptionalKeys: ["certPin"],
   putLinkFields: ["home", "token"],
+  /** SDK 1.4.23: the link is authenticated by this engine's identity; `token` is optional. */
+  putLinkOptionalFields: ["token"],
   linkTokenTtlMs: 30 * 24 * 60 * 60_000,
   linkStates: ["connecting", "linked", "not_linked", "refused", "self", "unreachable"],
   homeKeys: ["engineId", "isSelf", "reachable", "since", "state"],
-  homeOptionalKeys: ["problems", "reason"],
+  homeOptionalKeys: ["problems", "reason", "termSince"],
   pendingKeys: ["at", "eventId", "text"],
   presenceKeys: ["engines", "owners", "source"],
   presenceEngineKeys: ["engineId", "since", "state"],
@@ -499,6 +501,31 @@ export const AGENT_API_GROUP_LINKS = {
  * pinned TLS, to whoever holds the one-time secret), then to accept (with the Agents that join, attested) or decline. Roles, leaving, removal, the owner's
  * controls for their own Agent, and presence ride the same capability. See docs/group-people-client-wiring.md.
  */
+/**
+ * Rooms that outlive one machine (`capabilities.groupTakeover`, G6; docs/group-home-takeover.md). The home of a group has a term; a member engine may take the next term
+ * when the home has been silent for the group's lease (`settings.takeover`), and an old home steps down and hands over its tail. Link calls are signed by the member
+ * engine's identity, not by a home-minted token.
+ */
+export const AGENT_API_GROUP_TAKEOVER = {
+  capability: "groupTakeover",
+  modes: ["automatic", "manual"],
+  defaultMode: "manual",
+  lease: { min: 60, max: 86_400, default: 300 },
+  settingsTakeoverKeys: ["eligible", "leaseSeconds", "mode"],
+  retentions: ["30d", "90d", "forever"],
+  viewKeys: ["takeover", "term"],
+  takeoverViewKeys: ["eligible", "lastChange", "leaseSeconds", "mode"],
+  lastChangeKeys: ["at", "dropped", "from", "reason", "resequenced", "term", "to"],
+  lastChangeReasons: ["forced", "handoff", "lease_expired"],
+  homeTermBodyKeys: ["basedOn", "home", "lease", "previous", "reason", "term"],
+  tailResolvedBodyKeys: ["dropped", "droppedCount", "from", "resequenced", "term"],
+  messageExpiredBodyKeys: ["cutoff", "retention", "upToSeq"],
+  engineLinkScopes: ["person", "public"],
+  linkAuth: { scheme: "VoxEngine", version: "v1", windowMs: 300_000 },
+  linkRoutes: ["GET /groups/:id/term", "POST /groups/:id/claim-notice", "POST /groups/:id/tail"],
+  claimOutcomes: ["followed", "refused", "stale", "stepped_down"],
+  tailDropReasons: ["blob_missing", "grant_closed", "invalid_text", "not_member", "type_not_proposable"],
+} as const;
 export const AGENT_API_GROUP_PEOPLE = {
   capability: "groupInvitations",
   codePrefix: "vxgi1_",

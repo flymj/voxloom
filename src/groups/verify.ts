@@ -13,6 +13,7 @@ export function signerOf(state: GroupState | null, event: GroupEvent): string | 
   if (state === null) return null;
   if (event.type === "settings.changed" && event.body.homeEngine !== undefined && state.originEngineId === null) return event.body.homeEngine.id;
   if (event.author.kind === "system") {
+    if (event.type === "home.term") return event.body.home.id;
     if (event.type === "home.moved" && event.body.forced === true) return event.body.to.id;
     return state.settings.home;
   }

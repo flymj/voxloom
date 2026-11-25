@@ -197,7 +197,7 @@ import {
 } from "../config/provisions.ts";
 import type { AccountWorkerPool } from "../accounts/worker-manager.ts";
 import { applyAgentModelDefault } from "./agent-model-defaults.ts";
-import { AgentApiHttp, isAgentBundleUpload, isGroupBlobUpload, RUN_REQUEST_MAX_BYTES } from "../agents/api/http.ts";
+import { AgentApiHttp, isAgentBundleUpload, isGroupBlobUpload, isRunImagesCandidate, RUN_REQUEST_MAX_BYTES } from "../agents/api/http.ts";
 import { BLOB_CHUNK_MAX_BYTES } from "../groups/blobs.ts";
 import { AccountEventHub } from "../agents/api/account-events.ts";
 import { GroupService } from "../groups/service.ts";
@@ -1672,7 +1672,7 @@ export async function startAdminConsole(options: {
           // The inbound MCP endpoint carries base64 task attachments (submit_task.files) and keeps its own, larger bound.
           const bodyPath = new URL(request.url).pathname;
           // host_skills.install may carry a small Skill package an executor read from the run's workspace (executor/skill-upload.ts).
-          const bodyLimit = bodyPath === `${AGENT_API_PATH}/runs` ? RUN_REQUEST_MAX_BYTES : bodyPath === MCP_INBOUND_PATH || /^\/api\/admin\/v1\/agents\/[^/]+\/host-skills$/u.test(bodyPath) ? MCP_MAX_REQUEST_BYTES : MAX_BODY_BYTES;
+          const bodyLimit = isRunImagesCandidate(request, bodyPath) ? RUN_REQUEST_MAX_BYTES : bodyPath === `${AGENT_API_PATH}/runs` ? MCP_MAX_REQUEST_BYTES : bodyPath === MCP_INBOUND_PATH || /^\/api\/admin\/v1\/agents\/[^/]+\/host-skills$/u.test(bodyPath) ? MCP_MAX_REQUEST_BYTES : MAX_BODY_BYTES;
           const declared = request.headers.get("content-length");
           if (declared !== null && (!Number.isSafeInteger(Number(declared)) || Number(declared) < 0 || Number(declared) > bodyLimit)) {
             return jsonResponse(413, { code: "payload_too_large", message: "Request body is too large." });

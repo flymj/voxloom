@@ -169,7 +169,7 @@ test("two real engines of different people, no person link: invite -> preview ->
   await a.client.postGroupMessage!(groupId, { eventId: "evt-mention-0001", text: "@Beta hello from Alice" });
   await until(async () => (await logOf(a, groupId)).filter(event => event.type === "turn.ended" && event.seq > before).length === 1, "Beta answered");
   await until(async () => (await groupOf(b, groupId))?.headSeq === (await a.client.getGroup!(groupId)).headSeq, "B follows");
-  const tail = (await logOf(a, groupId)).filter(event => event.seq > before);
+  const tail = (await logOf(a, groupId)).filter(event => event.seq > before && event.type !== "engine.advertised"); // engines say where they can be reached once linked (G6)
   expect(tail.map(event => event.type)).toEqual(["message.posted", "turn.granted", "message.posted", "turn.ended"]);
   expect(tail[2]).toMatchObject({ author: { kind: "agent", agentId: beta.agentId, engineId: b.meta.engine!.id }, body: { text: "Beta read the transcript and says hello" } });
   expect(tail[3]).toMatchObject({ body: { outcome: "replied" } });
@@ -218,9 +218,9 @@ test("two real engines of different people, no person link: invite -> preview ->
   await b.client.setGroupAgentControls!(beta, groupId, controls.controls);
 
   // A member cannot do an admin thing: not from its engine (the home is elsewhere), and not at the home when it tries the wire itself.
-  expect(await refusal(b.client.updateGroup!(groupId, { name: "mine now" }))).toEqual({ code: "placement_elsewhere", reason: "not_home" });
+  expect(await refusal(b.client.updateGroup!(groupId, { name: "mine now" }))).toEqual({ code: "not_granted", reason: "not_admin" }); // G6: a member engine judges it by the admin rule
   expect(await refusal(b.client.createGroupInvitation!(groupId, {}))).toEqual({ code: "placement_elsewhere", reason: "not_home" });
-  expect(await refusal(b.client.setGroupRole!(groupId, b.owner, "admin"))).toEqual({ code: "placement_elsewhere", reason: "not_home" });
+  expect(await refusal(b.client.setGroupRole!(groupId, b.owner, "admin"))).toEqual({ code: "not_granted", reason: "not_admin" });
   const token = CredentialStore.open(b.paths.credentialsFile).getGroupLinkToken(groupId)!;
   const identityB = loadEngineIdentity(join(b.paths.root, "control", "instance-key"));
   const wire = async (proposals: unknown[]) => await (await createPinnedTlsFetch({ certPin: a.pin, expectedOrigin: `https://127.0.0.1:${a.m.port}` })(`https://127.0.0.1:${a.m.port}/api/group-link/v1/groups/${groupId}/proposals`, {
@@ -232,7 +232,7 @@ test("two real engines of different people, no person link: invite -> preview ->
     { eventId: "evt-grab-00000001", type: "role.changed", body: adminBody, author: bobAuthor, sig: signEvent(identityB, { groupId, eventId: "evt-grab-00000001", type: "role.changed", body: adminBody, author: bobAuthor }) },
     { eventId: "evt-grab-00000002", type: "member.removed", body: stolen, author: bobAuthor, sig: signEvent(identityB, { groupId, eventId: "evt-grab-00000002", type: "member.removed", body: stolen, author: bobAuthor }) },
   ]);
-  expect(attempts.results.map(result => [result.status, result.reason])).toEqual([["rejected", "type_not_proposable"], ["rejected", "not_owner"]]);
+  expect(attempts.results.map(result => [result.status, result.reason])).toEqual([["rejected", "not_admin"], ["rejected", "not_owner"]]);
 
   // Invitations: used, expired and revoked codes are refused with distinct reasons (C, a third person, tries each).
   expect(await refusal(c.client.previewGroupInvitation!(invitation.code))).toEqual({ code: "not_granted", reason: "invitation_used" });
