@@ -1810,10 +1810,11 @@ export async function startAdminConsole(options: {
           const { hostname, port, tls } = configured;
           const ingress = Bun.serve({
             hostname, port, tls, idleTimeout: 0,
-            // The group link of an ssh engine carries files in ranges of up to 8 MiB (src/groups/blob-http.ts); the A2A routes keep their own bounds.
-            maxRequestBodySize: configured === options.sshA2aIngress ? BLOB_CHUNK_MAX_BYTES + 64 * 1024 : MAX_BODY_BYTES,
+            // The group link carries files in ranges of up to 8 MiB (src/groups/blob-http.ts); the A2A routes keep their own bounds. G5: the PUBLIC listener
+            // serves the group link too (other people's engines), with the same bounds: its routes need a bearer token minted for one (group, engine) or an invitation secret.
+            maxRequestBodySize: BLOB_CHUNK_MAX_BYTES + 64 * 1024,
             async fetch(request) {
-              if (configured === options.sshA2aIngress && groupLinkHandler !== null) { const linked = await groupLinkHandler(request); if (linked !== null) return linked; }
+              if (groupLinkHandler !== null) { const linked = await groupLinkHandler(request); if (linked !== null) return linked; }
               return await a2a.handle(request, configured.origin) ?? new Response(null, { status: 404 });
             },
           });
@@ -2273,10 +2274,15 @@ export async function startAdminConsole(options: {
       if (options.sshA2aIngress !== undefined) {
         try { engineLink = { origin: options.sshA2aIngress.origin, certPin: certSha256Hex(new X509Certificate(options.sshA2aIngress.tls.cert).raw) }; } catch { engineLink = { origin: options.sshA2aIngress.origin }; }
       }
+      // G5: the public A2A listener is where other people's engines reach this one (invitations, group links of a group with other people).
+      let enginePublicLink: { origin: string; certPin?: string } | undefined;
+      if (options.a2aIngress !== undefined) {
+        try { enginePublicLink = { origin: options.a2aIngress.origin, certPin: certSha256Hex(new X509Certificate(options.a2aIngress.tls.cert).raw) }; } catch { enginePublicLink = { origin: options.a2aIngress.origin }; }
+      }
       const linkCredentials = CredentialStore.open(options.paths.credentialsFile);
       const groups = new GroupService({
         store: GroupStore.open(join(options.paths.root, "groups", "groups.db"), { signer: eventSignerOf(engineIdentity) }),
-        engine: { identity: engineIdentity, ...(engineLink === undefined ? {} : { link: engineLink }) },
+        engine: { identity: engineIdentity, ...(engineLink === undefined ? {} : { link: engineLink }), ...(enginePublicLink === undefined ? {} : { publicLink: enginePublicLink }) },
         secrets: { get: id => linkCredentials.getGroupLinkToken(id), put: (id, token) => { linkCredentials.putGroupLinkToken(id, token); }, delete: id => linkCredentials.deleteGroupLinkToken(id) },
         directory: createGroupDirectory({ agents: groupAgents, qca: (id, ref) => service.qcaGroupTarget(id, ref), accountLabel: id => registry.accounts().getUser(id)?.username ?? null, accountEnabled: id => registry.accounts().getUser(id)?.enabled === true }),
         turns: createGroupTurnPort({ service, agents: groupAgents }),
@@ -2299,7 +2305,7 @@ export async function startAdminConsole(options: {
       accountContext.agentApi = new AgentApiHttp({
         events: agentEvents,
         groups,
-        engine: { info: { id: engineIdentity.id, publicKey: engineIdentity.publicKey, fingerprint: engineIdentity.fingerprint }, ...(engineLink === undefined ? {} : { link: engineLink }) },
+        engine: { info: { id: engineIdentity.id, publicKey: engineIdentity.publicKey, fingerprint: engineIdentity.fingerprint }, ...(engineLink === undefined ? {} : { link: engineLink }), ...(enginePublicLink === undefined ? {} : { publicLink: enginePublicLink }) },
         authenticate: request => mcpBearerPrincipal(request.headers.get("authorization")),
         service,
         context: principal => baseContextFor(principal),

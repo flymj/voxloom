@@ -905,6 +905,219 @@
       "no_new_notes"
     ]
   },
+  "groupPeople": {
+    "acceptFields": [
+      "agents",
+      "allowPrivate",
+      "asHumanOnly",
+      "code"
+    ],
+    "capability": "groupInvitations",
+    "cardAgentKeys": [
+      "handle",
+      "kind",
+      "name"
+    ],
+    "cardGroupKeys": [
+      "agentCount",
+      "chain",
+      "files",
+      "groupId",
+      "history",
+      "memory",
+      "name",
+      "peopleCount",
+      "routing"
+    ],
+    "cardKeys": [
+      "address",
+      "alreadyMember",
+      "group",
+      "home",
+      "invitation",
+      "invitedBy",
+      "people",
+      "standing",
+      "expiresAt",
+      "you"
+    ],
+    "cardOptionalKeys": [
+      "note"
+    ],
+    "cardPersonKeys": [
+      "agents",
+      "displayName",
+      "engineFingerprint",
+      "handle",
+      "role"
+    ],
+    "codePrefix": "vxgi1_",
+    "controlDefaults": {
+      "multi": {
+        "dailyRuns": 100,
+        "dailyRunsFromOthers": 40,
+        "files": "images_only",
+        "muted": false,
+        "reply": "automatic"
+      },
+      "single": {
+        "dailyRuns": null,
+        "dailyRunsFromOthers": null,
+        "files": "all",
+        "muted": false,
+        "reply": "automatic"
+      }
+    },
+    "controlsKeys": [
+      "dailyRuns",
+      "dailyRunsFromOthers",
+      "files",
+      "muted",
+      "reply"
+    ],
+    "controlsViewKeys": [
+      "controls",
+      "defaults",
+      "usedToday"
+    ],
+    "createInvitationFields": [
+      "expiresInDays",
+      "note"
+    ],
+    "createdInvitationKeys": [
+      "code",
+      "expiresAt",
+      "invitationId"
+    ],
+    "declineFields": [
+      "allowPrivate",
+      "code"
+    ],
+    "draftDecisions": [
+      "approve",
+      "reject"
+    ],
+    "draftKeys": [
+      "createdAt",
+      "grantSeq",
+      "text"
+    ],
+    "fileModes": [
+      "all",
+      "images_only",
+      "none"
+    ],
+    "histories": [
+      "all",
+      "from_join"
+    ],
+    "invitationLimits": {
+      "defaultDays": 7,
+      "failuresMax": 10,
+      "maxDays": 30,
+      "noteMaxChars": 280,
+      "openMax": 20
+    },
+    "invitationReasons": [
+      "invalid_code",
+      "invitation_declined",
+      "invitation_expired",
+      "invitation_invalid",
+      "invitation_locked",
+      "invitation_revoked",
+      "invitation_used",
+      "no_public_origin"
+    ],
+    "invitationStates": [
+      "declined",
+      "open",
+      "revoked",
+      "used"
+    ],
+    "invitationViewKeys": [
+      "createdSeq",
+      "expired",
+      "expiresAt",
+      "invitationId",
+      "invitedBy",
+      "state"
+    ],
+    "invitationViewOptionalKeys": [
+      "note"
+    ],
+    "joinedKeys": [
+      "groupId",
+      "history",
+      "home",
+      "joinSeq"
+    ],
+    "limits": {
+      "blobDailyBytesPerEngine": 268435456,
+      "postsPerMinute": 20
+    },
+    "linkClosedReasons": [
+      "group_deleted",
+      "left",
+      "removed"
+    ],
+    "myAgentsFields": [
+      "agents"
+    ],
+    "ownerPresenceKeys": [
+      "accountId",
+      "since",
+      "state",
+      "unit"
+    ],
+    "presenceFields": [
+      "appearOffline",
+      "state",
+      "ttlSeconds"
+    ],
+    "presenceStates": [
+      "away",
+      "offline",
+      "online",
+      "unknown"
+    ],
+    "presenceTtlSeconds": {
+      "default": 60,
+      "max": 300,
+      "min": 5
+    },
+    "presenceViewKeys": [
+      "appearOffline",
+      "expiresAt",
+      "reported",
+      "state"
+    ],
+    "previewFields": [
+      "allowPrivate",
+      "code"
+    ],
+    "qcaPresenceKeys": [
+      "agent",
+      "ownerReachable",
+      "since",
+      "state",
+      "unit"
+    ],
+    "removedKeys": [
+      "accountId",
+      "agents",
+      "displayName",
+      "historyRecalled",
+      "note",
+      "replicatedThrough"
+    ],
+    "replyModes": [
+      "ask_me",
+      "automatic"
+    ],
+    "roleFields": [
+      "role"
+    ]
+  },
   "groups": {
     "agentKinds": [
       "local",
@@ -938,6 +1151,9 @@
       "group.created",
       "group.deleted",
       "home.moved",
+      "invitation.revoked",
+      "member.declined",
+      "member.invited",
       "member.joined",
       "member.left",
       "member.removed",
@@ -948,6 +1164,7 @@
       "pin.proposed",
       "pin.rejected",
       "pin.removed",
+      "role.changed",
       "settings.changed",
       "turn.ended",
       "turn.granted",
@@ -972,6 +1189,7 @@
       "nameMaxChars": 120
     },
     "liveFrameTypes": [
+      "link.closed",
       "message.delta",
       "presence.changed",
       "turn.typing"
@@ -1040,6 +1258,7 @@
       "text"
     ],
     "reasons": [
+      "account_conflict",
       "agent_disabled",
       "agent_not_found",
       "already_delivered",
@@ -1050,17 +1269,25 @@
       "attachment_not_found",
       "attestation_expired",
       "bad_attestation",
+      "bad_home_answer",
       "bad_signature",
       "blob_expired",
       "blob_missing",
       "blob_not_found",
+      "blob_quota_exceeded",
       "blob_removed",
       "blob_unavailable",
       "blobs_unavailable",
       "body_too_large",
+      "choose_agents",
       "chunk_too_large",
+      "consent_mismatch",
       "cursor_ahead",
+      "draft_decided",
+      "draft_not_found",
+      "draft_rejected",
       "duplicate_attachment",
+      "engine_key_conflict",
       "engine_key_mismatch",
       "engine_mismatch",
       "engine_not_listed",
@@ -1075,8 +1302,10 @@
       "group_limit",
       "group_not_found",
       "group_quota_exceeded",
+      "handle_taken",
       "hash_mismatch",
       "home_is_self",
+      "home_key_mismatch",
       "home_moved",
       "home_reachable",
       "home_unreachable",
@@ -1089,30 +1318,52 @@
       "invalid_author",
       "invalid_body",
       "invalid_chain",
+      "invalid_code",
+      "invalid_consent",
+      "invalid_controls",
       "invalid_cursor",
       "invalid_decision",
       "invalid_event_id",
+      "invalid_expiry",
       "invalid_files",
       "invalid_group_id",
+      "invalid_handle",
       "invalid_history",
+      "invalid_join",
       "invalid_json",
       "invalid_link",
       "invalid_memory",
       "invalid_mentions",
       "invalid_name",
+      "invalid_note",
       "invalid_person_link",
       "invalid_pin_id",
+      "invalid_presence",
       "invalid_proposals",
       "invalid_range",
+      "invalid_role",
       "invalid_seq",
       "invalid_sha256",
       "invalid_signatures",
       "invalid_sources",
+      "invalid_target",
       "invalid_text",
       "invalid_thumb",
       "invalid_waiting",
+      "invitation_declined",
+      "invitation_exists",
+      "invitation_expired",
+      "invitation_invalid",
+      "invitation_limit",
+      "invitation_locked",
+      "invitation_not_found",
+      "invitation_not_open",
+      "invitation_revoked",
+      "invitation_unknown",
+      "invitation_used",
       "is_home",
       "key_mismatch",
+      "last_admin",
       "length_required",
       "link_not_found",
       "member_limit",
@@ -1120,12 +1371,17 @@
       "method_not_allowed",
       "no_engine_identity",
       "no_link_listener",
+      "no_public_origin",
       "not_admin",
+      "not_agent",
+      "not_authorized",
       "not_home",
       "not_member",
       "not_own_account",
       "not_owner",
       "not_poster",
+      "not_self",
+      "not_system",
       "offset_mismatch",
       "pending_not_found",
       "person_link_bad_signature",
@@ -1138,12 +1394,15 @@
       "pin_refused",
       "pin_required",
       "pin_text_changed",
+      "private_address",
       "qca_unsupported",
       "range_overruns_total",
+      "rate_limited",
       "replica_behind",
       "reply_missing",
       "same_engine",
       "single_needs_one_agent",
+      "target_not_member",
       "text_too_long",
       "thumb_invalid",
       "thumb_too_large",
@@ -1152,13 +1411,12 @@
       "type_not_proposable",
       "unknown_mention",
       "unknown_reply_target",
-      "unsigned"
+      "unsigned",
+      "use_invitation",
+      "use_leave"
     ],
     "reservedEventTypes": [
-      "member.declined",
-      "member.invited",
-      "reaction.set",
-      "role.changed"
+      "reaction.set"
     ],
     "roles": [
       "admin",
@@ -1215,10 +1473,14 @@
     "turnReasons": [
       "account_not_connected",
       "agent_unavailable",
+      "budget_used_up",
       "chain_agent_runs",
       "chain_runs",
       "conversation_busy",
+      "draft_rejected",
       "engine_offline",
+      "muted",
+      "owner_offline",
       "executor_unavailable",
       "not_member",
       "owner_timeout",
@@ -1248,11 +1510,14 @@
       "groupId",
       "headSeq",
       "home",
+      "invitations",
       "isHome",
       "lastActivityAt",
       "lastMessage",
       "memberCount",
       "members",
+      "multiPerson",
+      "myRole",
       "name",
       "pending",
       "pinProposals",
@@ -1266,6 +1531,7 @@
     ],
     "waitKinds": [
       "approval",
+      "draft",
       "input"
     ],
     "waitingKeys": [
@@ -1274,6 +1540,9 @@
       "kind",
       "runId",
       "sinceSeq"
+    ],
+    "waitingOptionalKeys": [
+      "draft"
     ],
     "waitingSettingsKeys": [
       "ownerTimeoutSeconds"
@@ -1310,11 +1579,23 @@
     "engineLinkKeys": [
       "origin"
     ],
+    "engineLinkKinds": [
+      "public",
+      "ssh"
+    ],
     "engineLinkOptionalKeys": [
       "certPin"
     ],
+    "engineLinksEntryKeys": [
+      "kind",
+      "origin"
+    ],
+    "engineLinksEntryOptionalKeys": [
+      "certPin"
+    ],
     "engineOptionalKeys": [
-      "link"
+      "link",
+      "links"
     ],
     "hostEnvironmentKeys": [
       "mode",
@@ -1421,6 +1702,26 @@
       "auth": true
     },
     {
+      "method": "GET",
+      "path": "/agents/:ownerAccountId/:agentId/groups/:groupId/controls",
+      "auth": true
+    },
+    {
+      "method": "PUT",
+      "path": "/agents/:ownerAccountId/:agentId/groups/:groupId/controls",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/agents/:ownerAccountId/:agentId/groups/:groupId/drafts",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/agents/:ownerAccountId/:agentId/groups/:groupId/drafts/:grantSeq/decision",
+      "auth": true
+    },
+    {
       "method": "POST",
       "path": "/agents/:ownerAccountId/:agentId/groups/:groupId/forget",
       "auth": true
@@ -1493,6 +1794,21 @@
     {
       "method": "GET",
       "path": "/events",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/group-invitations/accept",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/group-invitations/decline",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/group-invitations/preview",
       "auth": true
     },
     {
@@ -1576,6 +1892,26 @@
       "auth": true
     },
     {
+      "method": "GET",
+      "path": "/groups/:id/invitations",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/groups/:id/invitations",
+      "auth": true
+    },
+    {
+      "method": "DELETE",
+      "path": "/groups/:id/invitations/:invitationId",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/groups/:id/leave",
+      "auth": true
+    },
+    {
       "method": "POST",
       "path": "/groups/:id/links/:engineId/token",
       "auth": true
@@ -1601,8 +1937,28 @@
       "auth": true
     },
     {
+      "method": "POST",
+      "path": "/groups/:id/my-agents",
+      "auth": true
+    },
+    {
+      "method": "DELETE",
+      "path": "/groups/:id/my-agents/:ownerAccountId/:agentId",
+      "auth": true
+    },
+    {
       "method": "DELETE",
       "path": "/groups/:id/pending/:eventId",
+      "auth": true
+    },
+    {
+      "method": "DELETE",
+      "path": "/groups/:id/people/:accountId",
+      "auth": true
+    },
+    {
+      "method": "PUT",
+      "path": "/groups/:id/people/:accountId/role",
       "auth": true
     },
     {
@@ -1683,6 +2039,16 @@
     {
       "method": "POST",
       "path": "/person-links/sign",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/presence",
+      "auth": true
+    },
+    {
+      "method": "PUT",
+      "path": "/presence",
       "auth": true
     },
     {

@@ -11,6 +11,7 @@ import { parseEventCursor } from "./account-events.ts";
 import { checkOutboundUrl } from "../../accounts/personal-tools/net-policy.ts";
 import type { AgentAttestation, HomeDelivery } from "../../groups/service.ts";
 import { handleBlobRequest } from "../../groups/blob-http.ts";
+import { decodeInvitationCode } from "../../groups/invitations.ts";
 
 const SECURITY_HEADERS = { "cache-control": "no-store", "x-content-type-options": "nosniff" } as const;
 const json = (body: unknown, status = 200): Response => Response.json(body, { status, headers: SECURITY_HEADERS });
@@ -129,11 +130,66 @@ async function handleLinkRoutes(context: GroupsRouteContext): Promise<Response> 
   throw new AgentApiError("not_found", "Not found.");
 }
 
+/**
+ * G5 (capability `groupInvitations`): `/group-invitations/{preview,accept,decline}` (the invitee's engine reads a code and talks to the home), `/presence`
+ * (the owner's client reports to its own engine) and, on the Agent's own engine, `/agents/:o/:a/groups/:g/{controls,drafts}`.
+ */
+async function handlePeopleRoutes(context: GroupsRouteContext): Promise<Response> {
+  const { request, url, rest, accountId, service } = context;
+  const only = (...methods: string[]): void => { if (!methods.includes(request.method)) throw new AgentApiError("method_not_allowed", `${methods.join(" or ")} is required.`); };
+  if ([...url.searchParams].length > 0) throw invalid("This route takes no query parameters.");
+  if (rest[0] === "presence" && rest.length === 1) {
+    only("GET", "PUT");
+    if (request.method === "GET") return json({ presence: service.presenceOwn(accountId) });
+    const body = await context.body(["state", "ttlSeconds", "appearOffline"]);
+    if (body.state !== undefined && body.state !== "online" && body.state !== "away") throw invalid("state must be online or away.");
+    if (body.ttlSeconds !== undefined && typeof body.ttlSeconds !== "number") throw invalid("ttlSeconds must be an integer.");
+    if (body.appearOffline !== undefined && typeof body.appearOffline !== "boolean") throw invalid("appearOffline must be a boolean.");
+    return json({ presence: service.putPresence(accountId, { ...(body.state === undefined ? {} : { state: body.state as "online" | "away" }), ...(body.ttlSeconds === undefined ? {} : { ttlSeconds: body.ttlSeconds as number }), ...(body.appearOffline === undefined ? {} : { appearOffline: body.appearOffline as boolean }) }) });
+  }
+  if (rest[0] === "group-invitations" && rest.length === 2) {
+    only("POST");
+    const action = rest[1];
+    if (action !== "preview" && action !== "accept" && action !== "decline") throw new AgentApiError("not_found", "Not found.");
+    const body = await context.body(action === "accept" ? ["code", "agents", "asHumanOnly", "allowPrivate"] : ["code", "allowPrivate"]);
+    if (body.allowPrivate !== undefined && typeof body.allowPrivate !== "boolean") throw invalid("allowPrivate must be a boolean.");
+    // The address in the code is where this engine will connect: the same policy as an A2A peer (loopback is an ordinary peer; a private LAN address only when the person said so).
+    const code = decodeInvitationCode(body.code);
+    const decision = await checkOutboundUrl(new URL(code.origin), body.allowPrivate === true ? { allowPrivate: true } : {});
+    if (decision !== "ok") throw new AgentApiError("invalid_request", decision === "private" ? "The invitation's address is on a private network. If you trust it, accept with allowPrivate: true." : "This engine may not call the invitation's address.", decision === "private" ? "private_address" : "invalid_link");
+    if (action === "preview") return json({ card: await service.previewInvitation(accountId, { code: body.code }) });
+    if (action === "decline") return json(await service.declineInvitation(accountId, { code: body.code }));
+    const asHumanOnly = body.asHumanOnly === true;
+    if (body.asHumanOnly !== undefined && typeof body.asHumanOnly !== "boolean") throw invalid("asHumanOnly must be a boolean.");
+    return json({ joined: await service.acceptInvitation(accountId, { code: body.code, agents: agentListOf(body.agents ?? [], 0), asHumanOnly }) }, 201);
+  }
+  if (rest[0] === "agents" && rest[3] === "groups" && typeof rest[4] === "string") {
+    const agent = agentRefOf({ ownerAccountId: rest[1], agentId: rest[2] }, "agent");
+    const groupId = idOf(rest[4]);
+    if (rest.length === 6 && rest[5] === "controls") {
+      only("GET", "PUT");
+      if (request.method === "GET") return json(service.getControls(accountId, groupId, agent));
+      return json(service.putControls(accountId, groupId, agent, await context.body(["reply", "muted", "dailyRuns", "dailyRunsFromOthers", "files"])));
+    }
+    if (rest.length === 6 && rest[5] === "drafts") { only("GET"); return json({ drafts: service.drafts(accountId, groupId, agent) }); }
+    if (rest.length === 8 && rest[5] === "drafts" && rest[7] === "decision") {
+      only("POST");
+      const grantSeq = Number(rest[6]);
+      if (!Number.isSafeInteger(grantSeq) || grantSeq < 1) throw new AgentApiError("not_found", "Draft not found.", "draft_not_found");
+      const body = await context.body(["decision"]);
+      if (body.decision !== "approve" && body.decision !== "reject") throw invalid("decision must be approve or reject.");
+      return json(service.decideDraft(accountId, groupId, agent, grantSeq, body.decision));
+    }
+  }
+  throw new AgentApiError("not_found", "Not found.");
+}
+
 export async function handleGroupsRoute(context: GroupsRouteContext): Promise<Response> {
   const { request, url, rest, accountId, service } = context;
   const only = (...methods: string[]): void => { if (!methods.includes(request.method)) throw new AgentApiError("method_not_allowed", `${methods.join(" or ")} is required.`); };
   const noQuery = (): void => { if ([...url.searchParams].length > 0) throw invalid("This route takes no query parameters."); };
   try {
+    if (rest[0] === "presence" || rest[0] === "group-invitations" || rest[0] === "agents") return await handlePeopleRoutes(context);
     if (rest[0] === "person-links" || rest[0] === "group-links") return await handleLinkRoutes(context);
     if (rest.length === 1) {
       only("GET", "POST");
@@ -172,6 +228,40 @@ export async function handleGroupsRoute(context: GroupsRouteContext): Promise<Re
       const seq = Number(rest[3]);
       if (!/^[0-9a-f]{64}$/u.test(rest[5] ?? "") || !Number.isSafeInteger(seq) || seq < 1) throw new AgentApiError("not_found", "Attachment not found.", "attachment_not_found");
       return json(service.removeFile(accountId, groupId, seq, rest[5]!));
+    }
+    // G5: invitations, people, roles, leaving, one's own Agents.
+    if (action === "invitations" && (rest.length === 3 || rest.length === 4)) {
+      noQuery();
+      if (rest.length === 3) {
+        only("GET", "POST");
+        if (request.method === "GET") return json({ invitations: service.get(accountId, groupId).invitations });
+        const body = await context.body(["note", "expiresInDays"]);
+        return json({ invitation: service.createInvitation(accountId, groupId, { note: body.note, expiresInDays: body.expiresInDays }) }, 201);
+      }
+      only("DELETE");
+      return json(service.revokeInvitation(accountId, groupId, rest[3]!));
+    }
+    if (action === "people" && rest.length === 4) { only("DELETE"); noQuery(); return json(service.removePerson(accountId, groupId, rest[3]!)); }
+    if (action === "people" && rest.length === 5 && rest[4] === "role") {
+      only("PUT");
+      noQuery();
+      const body = await context.body(["role"]);
+      if (body.role !== "admin" && body.role !== "member") throw invalid("role must be admin or member.");
+      return json({ group: service.setRole(accountId, groupId, rest[3]!, body.role) });
+    }
+    if (action === "leave" && rest.length === 3) { only("POST"); noQuery(); await context.body([]); return json(service.leave(accountId, groupId)); }
+    if (action === "my-agents" && rest.length === 3) {
+      only("POST");
+      noQuery();
+      const body = await context.body(["agents"]);
+      return json(service.addMyAgents(accountId, groupId, agentListOf(body.agents, 1)), 202);
+    }
+    if (action === "my-agents" && rest.length === 5) {
+      only("DELETE");
+      noQuery();
+      const ref = parseAgentRef({ ownerAccountId: rest[3], agentId: rest[4] });
+      if (ref === null) throw new AgentApiError("not_found", "Member not found.");
+      return json(service.removeMyAgent(accountId, groupId, ref));
     }
     if (rest.length === 3 && action === "members") {
       only("POST");
