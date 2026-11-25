@@ -1320,6 +1320,25 @@ export class GroupService implements BlobService {
 
   /** The member engine a live bearer token of this group belongs to. */
   linkAuth(raw: string, groupId: string): string | null { return this.#store.resolveLinkToken(raw, groupId, this.#now)?.engineId ?? null; }
+  /**
+   * G6: why a token this home once minted no longer works, when the reason is that its engine's people are no longer in the group (`left` / `removed`):
+   * the engine is told so, instead of a bare refusal it could only report as `token_refused`. Null for a token this home never minted, or one that is
+   * merely expired or rotated.
+   */
+  linkAuthRefusal(raw: string, groupId: string): LinkClosedReason | null {
+    const engineId = this.#store.tokenEngineOf(raw, groupId);
+    const state = this.#store.state(groupId);
+    return engineId === null || state === null ? null : this.#closureOf(state, engineId);
+  }
+  /** `left` or `removed` when no member of `engineId` remains and the log says how the last one went; null while the engine still has a member. */
+  #closureOf(state: GroupState, engineId: string): LinkClosedReason | null {
+    if (state.members.some(member => member.ref.engineId === engineId)) return null;
+    for (const event of [...this.#store.events(state.groupId)].reverse()) {
+      if (event.type === "member.removed" && (event.body.member.engineId === engineId || event.body.cascade.some(ref => ref.engineId === engineId))) return "removed";
+      if (event.type === "member.left" && event.body.member.engineId === engineId) return "left";
+    }
+    return null;
+  }
 
   #homeGroup(groupId: string): GroupState {
     const state = this.#store.state(groupId);
@@ -2458,6 +2477,7 @@ export class GroupService implements BlobService {
     const link = this.#store.link(groupId);
     if (link === null) return;
     for (const item of this.#store.outbox(groupId)) this.#store.removeOutbox(groupId, item.eventId);
+    this.#store.closeLink(groupId, reason);
     this.#manager?.refuse(groupId, reason);
     this.#replicaPresence.delete(groupId);
     this.#live(groupId, { type: "link.closed", groupId, reason });

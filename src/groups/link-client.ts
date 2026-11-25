@@ -53,7 +53,13 @@ export class GroupLinkManager {
   #now(): number { return (this.#options.now ?? Date.now)(); }
 
   /** Starts the link of every replicated group (after a restart). */
-  startAll(): void { for (const link of this.#options.store.links()) this.start(link.groupId); }
+  startAll(): void {
+    for (const link of this.#options.store.links()) {
+      // G6: a link the home closed for good stays closed across a restart: the copy reports why instead of trying again.
+      if (link.closedReason !== undefined) this.refuse(link.groupId, link.closedReason);
+      else this.start(link.groupId);
+    }
+  }
 
   start(groupId: string): void {
     if (this.#closed) return;
@@ -150,6 +156,11 @@ export class GroupLinkManager {
       method, headers: { authorization: `Bearer ${token}`, ...(body === undefined ? {} : { "content-type": "application/json" }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: signal ?? runner.controller.signal,
     });
     if (response.status === 401) { await response.body?.cancel().catch(() => undefined); throw new Refused("token_refused"); }
+    if (response.status === 403) {
+      // The home says this engine's people are gone (G6): report that, not a refused token.
+      const reason = ((await response.clone().json().catch(() => null)) as { details?: { reason?: string } } | null)?.details?.reason;
+      if (reason === "left" || reason === "removed" || reason === "group_deleted") { await response.body?.cancel().catch(() => undefined); throw new Refused(reason); }
+    }
     return response;
   }
 

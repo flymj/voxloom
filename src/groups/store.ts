@@ -59,7 +59,7 @@ export interface NewEvent { eventId: string; author: EventAuthor; at: number; ev
 /** Signs an event this engine authors; undefined when the event's author is on another engine (it must arrive signed). */
 export type EventSigner = (event: { groupId: string; eventId: string; type: string; body: unknown; author: EventAuthor }) => string | undefined;
 
-export interface ReplicaLink { groupId: string; localAccountId: string; homeEngineId: string; homePublicKey: string; homeOrigin: string; homeCertPin: string | null; createdAt: number }
+export interface ReplicaLink { groupId: string; localAccountId: string; homeEngineId: string; homePublicKey: string; homeOrigin: string; homeCertPin: string | null; createdAt: number; /** G6: the home closed this link for good (the person left, was removed, or the group ended). */ closedReason?: "left" | "removed" | "group_deleted" }
 export interface OutboxItem { n: number; groupId: string; eventId: string; type: string; author: EventAuthor; body: unknown; sig: string; at: number; inFlight: boolean }
 /** The replica does not hold the event the home sent next: a hole is a refusal, never a guess. */
 export class ReplicaHoleError extends Error { constructor(readonly groupId: string, readonly expected: number, readonly got: number) { super(`group ${groupId}: expected seq ${expected}, got ${got}`); this.name = "ReplicaHoleError"; } }
@@ -80,6 +80,8 @@ export class GroupStore {
     this.#signer = options.signer;
     db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
     db.exec(SCHEMA);
+    // G6: why the home ended this copy's link for good (left, removed, group_deleted), kept so a restart reports it instead of a refused token.
+    try { db.exec("ALTER TABLE group_links ADD COLUMN closed_reason TEXT"); } catch { /* the column exists */ }
     this.#blobs = options.blobRoot === undefined ? null : new GroupBlobs({ root: options.blobRoot, db, ...(options.now === undefined ? {} : { now: options.now }) });
   }
 
@@ -213,16 +215,19 @@ export class GroupStore {
   // ---- replica links (G2) -----------------------------------------------------------------------------------------------------
 
   putLink(link: ReplicaLink): void {
-    this.#db.query("INSERT INTO group_links(group_id, local_account_id, home_engine_id, home_public_key, home_origin, home_cert_pin, created_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(group_id) DO UPDATE SET local_account_id=excluded.local_account_id, home_engine_id=excluded.home_engine_id, home_public_key=excluded.home_public_key, home_origin=excluded.home_origin, home_cert_pin=excluded.home_cert_pin")
+    this.#db.query("INSERT INTO group_links(group_id, local_account_id, home_engine_id, home_public_key, home_origin, home_cert_pin, created_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(group_id) DO UPDATE SET local_account_id=excluded.local_account_id, home_engine_id=excluded.home_engine_id, home_public_key=excluded.home_public_key, home_origin=excluded.home_origin, home_cert_pin=excluded.home_cert_pin, closed_reason=NULL")
       .run(link.groupId, link.localAccountId, link.homeEngineId, link.homePublicKey, link.homeOrigin, link.homeCertPin, link.createdAt);
   }
   link(groupId: string): ReplicaLink | null {
-    const row = this.#db.query("SELECT * FROM group_links WHERE group_id=?").get(groupId) as { group_id: string; local_account_id: string; home_engine_id: string; home_public_key: string; home_origin: string; home_cert_pin: string | null; created_at: number } | null;
-    return row === null ? null : { groupId: row.group_id, localAccountId: row.local_account_id, homeEngineId: row.home_engine_id, homePublicKey: row.home_public_key, homeOrigin: row.home_origin, homeCertPin: row.home_cert_pin, createdAt: row.created_at };
+    const row = this.#db.query("SELECT * FROM group_links WHERE group_id=?").get(groupId) as { group_id: string; local_account_id: string; home_engine_id: string; home_public_key: string; home_origin: string; home_cert_pin: string | null; created_at: number; closed_reason: string | null } | null;
+    return row === null ? null : { groupId: row.group_id, localAccountId: row.local_account_id, homeEngineId: row.home_engine_id, homePublicKey: row.home_public_key, homeOrigin: row.home_origin, homeCertPin: row.home_cert_pin, createdAt: row.created_at,
+      ...(row.closed_reason === "left" || row.closed_reason === "removed" || row.closed_reason === "group_deleted" ? { closedReason: row.closed_reason } : {}) };
   }
   links(): ReplicaLink[] {
     return (this.#db.query("SELECT group_id FROM group_links ORDER BY created_at, group_id").all() as { group_id: string }[]).map(row => this.link(row.group_id)!);
   }
+  /** G6: the home closed this link for good; a restart reads it back (the link row stays, the copy stays readable). */
+  closeLink(groupId: string, reason: "left" | "removed" | "group_deleted"): void { this.#db.query("UPDATE group_links SET closed_reason=? WHERE group_id=?").run(reason, groupId); }
   deleteLink(groupId: string): void { this.#db.query("DELETE FROM group_links WHERE group_id=?").run(groupId); }
 
   // ---- the home's tokens (G2) -------------------------------------------------------------------------------------------------
@@ -242,6 +247,11 @@ export class GroupStore {
     if (!/^vlg_[A-Za-z0-9_-]{43}$/u.test(raw)) return null;
     const row = this.#db.query("SELECT engine_id FROM group_link_tokens WHERE token_digest=? AND group_id=? AND revoked_at IS NULL AND expires_at>?").get(sha256(raw), groupId, now) as { engine_id: string } | null;
     return row === null ? null : { engineId: row.engine_id };
+  }
+  /** The engine a token of `groupId` was minted for, live or not (null: this home never minted it). */
+  tokenEngineOf(raw: string, groupId: string): string | null {
+    if (!/^vlg_[A-Za-z0-9_-]{43}$/u.test(raw)) return null;
+    return (this.#db.query("SELECT engine_id FROM group_link_tokens WHERE token_digest=? AND group_id=?").get(sha256(raw), groupId) as { engine_id: string } | null)?.engine_id ?? null;
   }
   /** Engines that hold a live token of the group. */
   tokenEngines(groupId: string, now: number): string[] {

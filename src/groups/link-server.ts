@@ -63,7 +63,12 @@ export function createGroupLinkHandler(service: GroupService): (request: Request
       }
       const raw = /^Bearer ([^\s]+)$/u.exec(request.headers.get("authorization") ?? "")?.[1];
       const engineId = raw === undefined ? null : service.linkAuth(raw, groupId);
-      if (engineId === null) return failure(401, "unauthorized", "A live group link token for this group is required.", "token_refused");
+      if (engineId === null) {
+        // G6: a token of an engine whose people are gone says so (`left` / `removed`), so a restarted engine reports the true reason.
+        const closed = raw === undefined ? null : service.linkAuthRefusal(raw, groupId);
+        if (closed !== null) return failure(403, "not_granted", "This engine's people are no longer in the group.", closed);
+        return failure(401, "unauthorized", "A live group link token for this group is required.", "token_refused");
+      }
       if (action === "blobs") {
         const sha256 = parts[3]!;
         if (!/^[0-9a-f]{64}$/u.test(sha256)) return failure(400, "invalid_request", "The blob name must be a SHA-256.", "invalid_sha256");

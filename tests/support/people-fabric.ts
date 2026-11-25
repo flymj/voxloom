@@ -21,12 +21,14 @@ export interface PeopleEngine {
   /** While set, this engine's runs do not finish (a turn in flight). */ hold: { value: boolean }; /** The state its directory reports for its Qoder Cloud Agents. */ qca: { value: "online" | "offline" | "unknown" };
   /** What an Agent of this engine answers (by agent id, input); `null`: "<name> here". */
   script: { fn: ((agent: string, input: string) => string | null) | null };
+  /** The engine process restarts: a new service over the same store and credentials (the link manager starts again from the database). */
+  restart: () => void;
 }
 export interface Fabric { engines: Map<string, PeopleEngine>; closers: Array<() => void> }
 export const newFabric = (): Fabric => ({ engines: new Map(), closers: [] });
 export const closeFabric = (fabric: Fabric): void => { for (const close of fabric.closers.splice(0).reverse()) close(); fabric.engines.clear(); };
 
-export function peopleEngine(fabric: Fabric, name: string, accountId: string, agents: Record<string, AgentSpec>, options: { public?: boolean; label?: string; qca?: boolean; postsPerMinute?: number | undefined; blobDailyBytes?: number | undefined; vision?: boolean | undefined } = {}): PeopleEngine {
+export function peopleEngine(fabric: Fabric, name: string, accountId: string, agents: Record<string, AgentSpec>, options: { public?: boolean; label?: string; qca?: boolean; postsPerMinute?: number | undefined; blobDailyBytes?: number | undefined; vision?: boolean | undefined; ownerTimeoutMs?: number | undefined } = {}): PeopleEngine {
   const origin = `https://${name.toLowerCase()}.example:4430`;
   const identity = createEngineIdentity();
   const store = new GroupStore(new Database(":memory:"), { signer: eventSignerOf(identity), blobRoot: makeTempDir(`vox-people-${name}-`) });
@@ -55,8 +57,8 @@ export function peopleEngine(fabric: Fabric, name: string, accountId: string, ag
     async poll(_a, runId, cursor): Promise<TurnPoll> { if (hold.value) return { state: "running", cursor, deltas: [] }; return { state: "done", cursor: cursor + 1, deltas: [], status: "completed", text: runs.get(runId) ?? null }; },
     async cancel() { /* nothing runs */ },
   };
-  const service = new GroupService({
-    store, directory, turns, pollMs: 5, turnTimeoutMs: 3_000, link: TIMING, now: () => clock.t,
+  const build = (): GroupService => new GroupService({
+    store, directory, turns, pollMs: 5, ...(options.ownerTimeoutMs === undefined ? {} : { ownerTimeoutMs: options.ownerTimeoutMs }), turnTimeoutMs: 3_000, link: TIMING, now: () => clock.t,
     ...(options.postsPerMinute === undefined ? {} : { postsPerMinute: options.postsPerMinute }), ...(options.blobDailyBytes === undefined ? {} : { blobDailyBytes: options.blobDailyBytes }),
     engine: { identity, ...(options.public === false ? {} : { publicLink: { origin, certPin: PIN } }) },
     secrets: { get: id => secrets.get(id) ?? null, put: (id, token) => { secrets.set(id, token); }, delete: id => { secrets.delete(id); } },
@@ -68,10 +70,16 @@ export function peopleEngine(fabric: Fabric, name: string, accountId: string, ag
       return response ?? new Response("no", { status: 404 });
     }) as typeof fetch,
   });
+  const service = build();
   const handler = createGroupLinkHandler(service);
-  const engine: PeopleEngine = { name, accountId, origin, identity, store, service, handler, started, secrets, clock, down, script, hold, qca };
+  const engine: PeopleEngine = { name, accountId, origin, identity, store, service, handler, started, secrets, clock, down, script, hold, qca, restart: () => {
+    engine.service.close();
+    engine.service = build();
+    engine.handler = createGroupLinkHandler(engine.service);
+    engine.service.resume();
+  } };
   fabric.engines.set(origin, engine);
-  fabric.closers.push(() => { service.close(); store.close(); });
+  fabric.closers.push(() => { engine.service.close(); store.close(); });
   service.resume();
   return engine;
 }
@@ -86,9 +94,9 @@ export const caught = async (task: () => unknown | Promise<unknown>): Promise<{ 
 };
 
 /** Alice's group on engine A with her Agent, and Bob accepted (with his Agent) from engine B. Everyone reports presence `online`. */
-export async function aliceAndBob(fabric: Fabric, options: { history?: "all" | "from_join"; bobAgents?: string[]; postsPerMinute?: number; blobDailyBytes?: number; vision?: boolean } = {}) {
+export async function aliceAndBob(fabric: Fabric, options: { history?: "all" | "from_join"; bobAgents?: string[]; postsPerMinute?: number; blobDailyBytes?: number; vision?: boolean; bobOwnerTimeoutMs?: number } = {}) {
   const a = peopleEngine(fabric, "A", "acct-alice", { builder: { name: "Builder" } }, { ...(options.postsPerMinute === undefined ? {} : { postsPerMinute: options.postsPerMinute }), ...(options.blobDailyBytes === undefined ? {} : { blobDailyBytes: options.blobDailyBytes }), ...(options.vision === undefined ? {} : { vision: options.vision }) });
-  const b = peopleEngine(fabric, "B", "acct-bob", { scribe: { name: "Scribe" }, helper: { name: "Helper" }, remote: { name: "Remote", kind: "a2a" } }, { ...(options.vision === undefined ? {} : { vision: options.vision }) });
+  const b = peopleEngine(fabric, "B", "acct-bob", { scribe: { name: "Scribe" }, helper: { name: "Helper" }, remote: { name: "Remote", kind: "a2a" } }, { ...(options.vision === undefined ? {} : { vision: options.vision }), ...(options.bobOwnerTimeoutMs === undefined ? {} : { ownerTimeoutMs: options.bobOwnerTimeoutMs }) });
   const group = a.service.create(a.accountId, { name: "Crew", agents: [ref(a.accountId, "builder")] });
   if (options.history !== undefined) a.service.patch(a.accountId, group.groupId, { settings: { history: options.history } });
   const invitation = a.service.createInvitation(a.accountId, group.groupId, { note: "welcome" });
