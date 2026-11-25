@@ -267,6 +267,8 @@ export interface LoggedRunEvent { readSeq: number; at: number; event: RunEvent }
 
 export interface RunContextItem { kind: "selection" | "file" | "note"; label: string; text: string }
 export interface RunFile { name: string; mediaType: string; contentBase64: string }
+/** An image for a run (SDK 1.4.21, `capabilities.runImages`): png, jpeg, webp or gif; at most 8 of 8 MiB each (20 MiB in all). The Agent's model must take images (`invalid_request`, `details.toolCode: model_no_vision`). */
+export interface RunImage { name: string; mediaType: string; contentBase64: string }
 
 export interface StartRunInput {
   agent: AgentRef;
@@ -275,6 +277,8 @@ export interface StartRunInput {
   idempotencyKey?: string;
   context?: RunContextItem[];
   files?: RunFile[];
+  /** SDK 1.4.21 (`capabilities.runImages`): images the run's model sees. */
+  images?: RunImage[];
   /** Continue (or start) the named conversation: runs of one conversation share the Agent's session. One turn at a time (conversation_busy). */
   conversation?: string;
 
@@ -392,7 +396,21 @@ export interface GroupSettings {
   history: "all" | "from_join";
   /** SDK 1.4.20: whether a member Agent may carry what it learnt here into its long-term memory (through its Dream and its owner's decision). Absent: `may_be_learnt`. */
   memory?: "may_be_learnt" | "stays_here";
+  /** SDK 1.4.21: file limits that differ from the defaults (see `GroupView.files` for the effective ones). */
+  files?: Partial<GroupFileSettings>;
 }
+/** SDK 1.4.21 (`capabilities.groupFiles`): what a group allows to be attached. */
+export interface GroupFileSettings { maxFileBytes: number; quotaBytes: number; retention: "forever" | "90d" | "30d" }
+/** A file or image of a message. `mediaType`, `size`, `kind`, `width` and `height` are the engine's reading of the bytes, never the client's. */
+export interface GroupAttachment { sha256: string; name: string; mediaType: string; size: number; kind: "image" | "file"; width?: number; height?: number; /** Base64 WebP, at most 48 KiB, made by the client. */ thumb?: string; /** The poster asked that no note resting on this message reach an Agent's long-term memory. */ private?: boolean }
+/** What a client names in a post: a blob it uploaded to this engine. */
+export interface GroupAttachmentInput { sha256: string; name: string; thumb?: string; private?: boolean }
+export type GroupBlobState = "held" | "remote" | "partial" | "removed" | "expired";
+export interface GroupBlobMeta { sha256: string; state: GroupBlobState; size?: number; mediaType?: string; kind?: "image" | "file"; width?: number; height?: number; /** For a partial upload: bytes the engine has. */ received?: number }
+/** The answer of a `HEAD` on a blob: `held` (200), `partial` (202, `received`), `removed` / `expired` (410) or `absent` (404). */
+export interface GroupBlobHead { state: GroupBlobState | "absent"; size?: number; mediaType?: string; received?: number }
+export interface GroupBlobUploadResult { sha256: string; state: "complete" | "partial"; size: number; received?: number; mediaType?: string; kind?: "image" | "file"; width?: number; height?: number; replayed?: boolean }
+export interface GroupBlobDownload { status: 200 | 206; bytes: Uint8Array; mediaType: string; /** The whole blob's size. */ size: number; range?: { start: number; end: number } }
 /** A group member. `engineId` is reserved (a later phase: members of other engines); absent in this version. */
 export type GroupMemberRef = { kind: "human"; accountId: string; engineId?: string } | { kind: "agent"; ownerAccountId: string; agentId: string; engineId?: string };
 export type GroupAuthor = GroupMemberRef | { kind: "system" };
@@ -452,6 +470,10 @@ export interface GroupView extends GroupSummary {
   pins?: GroupPin[];
   /** SDK 1.4.20: Agents' pin proposals that wait for a person (at most 20): decide with `decideGroupPin`. */
   pinProposals?: GroupPinProposal[];
+  /** SDK 1.4.21 (`capabilities.groupFiles`): the effective file limits. */
+  files?: GroupFileSettings;
+  /** SDK 1.4.21: what this engine holds of the group's files. */
+  fileUsage?: { usedBytes: number; blobs: number };
 }
 export interface GroupPin { pinId: string; text: string; addedSeq: number; confirmedBy: GroupMemberRef & { kind: "human" } }
 export interface GroupPinProposal { pinId: string; text: string; proposer: GroupMemberRef & { kind: "agent" }; sources: number[]; proposedSeq: number }
@@ -478,8 +500,8 @@ export interface GroupHomeAddress { engineId: string; publicKey: string; origin:
 export interface GroupLinkGrant { engineId: string; token: string; expiresAt: number; home: GroupHomeAddress }
 export interface GroupLinkInfo { groupId: string; home: GroupHomeInfo; headSeq: number; pending: number }
 export interface CreateGroupInput { name: string; agents: AgentRef[]; /** Default: `single` with one Agent, else `mention_only`. */ routing?: GroupRouting; /** Reserved: omit or null in this version. */ home?: string | null }
-export interface UpdateGroupInput { name?: string; routing?: GroupRouting; settings?: { chain?: Partial<GroupChainSettings>; waiting?: Partial<GroupWaitingSettings>; history?: "all" | "from_join"; home?: null; memory?: "may_be_learnt" | "stays_here" } }
-export interface PostGroupMessageInput { eventId: string; text: string; /** Agents to address besides the `@name`s in the text (they must be members). */ mentions?: AgentRef[]; /** The `eventId` of a message of the group. */ replyTo?: string }
+export interface UpdateGroupInput { name?: string; routing?: GroupRouting; settings?: { chain?: Partial<GroupChainSettings>; waiting?: Partial<GroupWaitingSettings>; history?: "all" | "from_join"; home?: null; memory?: "may_be_learnt" | "stays_here"; /** SDK 1.4.21: file limits (bounded: see the contract's `groupFiles.settings`). */ files?: Partial<GroupFileSettings> } }
+export interface PostGroupMessageInput { eventId: string; text: string; /** Agents to address besides the `@name`s in the text (they must be members). */ mentions?: AgentRef[]; /** The `eventId` of a message of the group. */ replyTo?: string; /** SDK 1.4.21 (`capabilities.groupFiles`): blobs uploaded to this engine first (`uploadGroupBlob`); the text may then be empty. */ attachments?: GroupAttachmentInput[] }
 /** A post accepted by an engine that is not the home and not yet logged has `event.seq === 0` and `pending` set (HTTP 202). */
 export interface PostGroupMessageResult { event: GroupEvent; replayed: boolean; pending?: GroupPendingPost }
 export type GroupTurnOutcome = "replied" | "silent" | "failed" | "unavailable" | "cancelled";
@@ -501,7 +523,9 @@ export type GroupEvent = GroupEventBase & (
   | { type: "home.moved"; body: { from: string; to: { id: string; publicKey: string }; lastSeq: number; forced?: boolean } }
   | { type: "member.left"; body: { member: GroupMemberRef; reason: "left" | "owner_follows_agent" } }
   | { type: "member.removed"; body: { member: GroupMemberRef; by: GroupMemberRef; cascade: GroupMemberRef[] } }
-  | { type: "message.posted"; body: { text: string; mentions: AgentRef[]; replyTo?: string; /** Reserved (a later phase). */ attachments?: unknown[] } }
+  | { type: "message.posted"; body: { text: string; mentions: AgentRef[]; replyTo?: string; /** Reserved (a later phase). */ attachments?: GroupAttachment[] } }
+  /** SDK 1.4.21: an attachment was removed from message `messageSeq`; every replica deletes its blob. The message keeps its place (show a placeholder). */
+  | { type: "file.removed"; body: { sha256: string; messageSeq: number } }
   | { type: "message.edited"; body: { target: string; text: string } }
   | { type: "message.deleted"; body: { target: string } }
   | { type: "turn.granted"; body: { agent: AgentRef; upToSeq: number; chainId: string; triggerSeq: number; reason: "mention" | "relay" | "routing.single" | "routing.facilitator" } }
@@ -746,6 +770,17 @@ export interface AgentBackend {
    */
   decideGroupPin?(groupId: string, pinId: string, decision: "confirm" | "reject"): Promise<{ pinId: string; state: GroupPinState; pin?: GroupPin }>;
   removeGroupPin?(groupId: string, pinId: string): Promise<{ pinId: string; state: GroupPinState }>;
+  /**
+   * Group files (`capabilities.groupFiles`, SDK 1.4.21; see docs/group-files-client-wiring.md). `uploadGroupBlob` hashes, asks the engine how far an earlier upload got (`HEAD`), and sends the rest in
+   * ranges of `chunkBytes` (default 4 MiB; at most 8 MiB); the engine accepts the blob only when its SHA-256 is the hash. `putGroupBlob` sends one range. `getGroupBlob` reads the whole blob or one
+   * range (a replica fetches from the group's home first). `removeGroupFile` logs `file.removed` (`pending` on a member engine until the home logs it).
+   */
+  uploadGroupBlob?(groupId: string, bytes: Uint8Array, options?: { chunkBytes?: number; signal?: AbortSignal }): Promise<GroupBlobUploadResult>;
+  putGroupBlob?(groupId: string, sha256: string, range: { bytes: Uint8Array; start: number; total: number }, options?: { signal?: AbortSignal }): Promise<GroupBlobUploadResult>;
+  headGroupBlob?(groupId: string, sha256: string): Promise<GroupBlobHead>;
+  groupBlobMeta?(groupId: string, sha256: string): Promise<GroupBlobMeta>;
+  getGroupBlob?(groupId: string, sha256: string, range?: { start: number; end?: number }, options?: { signal?: AbortSignal }): Promise<GroupBlobDownload>;
+  removeGroupFile?(groupId: string, messageSeq: number, sha256: string): Promise<{ eventId: string; state: "removed" | "pending"; replayed: boolean }>;
   /** The Agent's Dream report; `groups` holds what it learnt in groups and would like to remember (see `DreamReportGroups`). */
   dreamReport?(agent: AgentRef): Promise<DreamReport>;
   /** Approves or rejects candidates of a Dream report (`groupPolicy: "never"` also stops proposals from the group(s) concerned). */

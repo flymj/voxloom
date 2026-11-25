@@ -4,7 +4,7 @@
  */
 export const AGENT_API_PATH = "/api/agent/v1";
 export const AGENT_API_VERSION = { major: 1, revision: 4 } as const;
-export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, changeFields: true, activity: true, models: true, providers: true, schedules: true, chatTimeline: true, steer: true, deliverySteer: true, a2aImport: true, a2aInvites: true, mcpOAuth: true, accountEvents: true, modelExecutorState: true, groups: true, groupMemory: true, agentPlacement: true, managedCloudParents: true, qcaOutbound: true } as const;
+export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, changeFields: true, activity: true, models: true, providers: true, schedules: true, chatTimeline: true, steer: true, deliverySteer: true, a2aImport: true, a2aInvites: true, mcpOAuth: true, accountEvents: true, modelExecutorState: true, groups: true, groupMemory: true, groupFiles: true, runImages: true, agentPlacement: true, managedCloudParents: true, qcaOutbound: true } as const;
 
 export const AGENT_API_ROUTES = [
   { method: "GET", path: "/meta", auth: false },
@@ -20,6 +20,11 @@ export const AGENT_API_ROUTES = [
   { method: "POST", path: "/groups/:id/messages", auth: true },
   { method: "GET", path: "/groups/:id/events", auth: true },
   { method: "POST", path: "/groups/:id/read", auth: true },
+  { method: "HEAD", path: "/groups/:id/blobs/:sha256", auth: true },
+  { method: "GET", path: "/groups/:id/blobs/:sha256", auth: true },
+  { method: "PUT", path: "/groups/:id/blobs/:sha256", auth: true },
+  { method: "GET", path: "/groups/:id/blobs/:sha256/meta", auth: true },
+  { method: "DELETE", path: "/groups/:id/messages/:messageSeq/attachments/:sha256", auth: true },
   { method: "POST", path: "/groups/:id/pins/:pinId/decision", auth: true },
   { method: "DELETE", path: "/groups/:id/pins/:pinId", auth: true },
   { method: "POST", path: "/groups/:id/links/:engineId/token", auth: true },
@@ -120,6 +125,8 @@ export class AgentApiError extends Error {
 export const AGENT_API_ERROR_BODY = { keys: ["code", "message"], optionalKeys: ["details"], detailsKeys: ["toolCode"] } as const;
 export const AGENT_API_CONTEXT_KINDS = ["selection", "file", "note"] as const;
 export const AGENT_API_LIMITS = {
+  /** `POST /runs` `images` (capability `runImages`): `[{name, mediaType, contentBase64}]`, the Runtime's own limits; the Agent's model must take images. */
+  images: { max: 8, maxBytesEach: 8_388_608, maxBytesTotal: 20_971_520, mediaTypes: ["image/gif", "image/jpeg", "image/png", "image/webp"] },
   input: { maxChars: 64_000 },
   idempotencyKey: { maxChars: 200 },
   reply: { maxChars: 4_000 },
@@ -262,9 +269,9 @@ export const AGENT_API_ACCOUNT_EVENTS = {
  */
 export const AGENT_API_GROUPS = {
   path: "/groups",
-  eventTypes: ["group.created", "group.deleted", "home.moved", "member.joined", "member.left", "member.removed", "message.deleted", "message.edited", "message.posted", "pin.added", "pin.proposed", "pin.rejected", "pin.removed", "settings.changed", "turn.ended", "turn.granted", "turn.waiting"],
+  eventTypes: ["file.removed", "group.created", "group.deleted", "home.moved", "member.joined", "member.left", "member.removed", "message.deleted", "message.edited", "message.posted", "pin.added", "pin.proposed", "pin.rejected", "pin.removed", "settings.changed", "turn.ended", "turn.granted", "turn.waiting"],
   /** Named by the design, not produced by this version. */
-  reservedEventTypes: ["file.removed", "member.declined", "member.invited", "reaction.set", "role.changed"],
+  reservedEventTypes: ["member.declined", "member.invited", "reaction.set", "role.changed"],
   liveFrameTypes: ["message.delta", "presence.changed", "turn.typing"],
   controlFrameTypes: ["ready"],
   eventKeys: ["at", "author", "body", "eventId", "groupId", "seq", "type"],
@@ -277,7 +284,7 @@ export const AGENT_API_GROUPS = {
   grantReasons: ["mention", "relay", "routing.facilitator", "routing.single"],
   roles: ["admin", "member"],
   memberKinds: ["agent", "human"],
-  settingsKeys: ["chain", "history", "home", "memory", "waiting"],
+  settingsKeys: ["chain", "files", "history", "home", "memory", "waiting"],
   /** `settings.waiting`: how long a turn that needs its Agent's owner waits (seconds) before it ends `failed` / `owner_timeout`. */
   waitingSettingsKeys: ["ownerTimeoutSeconds"],
   ownerTimeoutSeconds: { min: 60, max: 86_400, default: 1_800 },
@@ -285,9 +292,9 @@ export const AGENT_API_GROUPS = {
   waitingKeys: ["agent", "grantSeq", "kind", "runId", "sinceSeq"],
   createFields: ["agents", "home", "name", "routing"],
   patchFields: ["name", "routing", "settings"],
-  postFields: ["eventId", "mentions", "replyTo", "text"],
+  postFields: ["attachments", "eventId", "mentions", "replyTo", "text"],
   summaryKeys: ["agentCount", "createdAt", "groupId", "headSeq", "isHome", "lastActivityAt", "lastMessage", "memberCount", "name", "readSeq", "routing", "unread"],
-  viewKeys: ["activeTurns", "agentCount", "createdAt", "creator", "groupId", "headSeq", "home", "isHome", "lastActivityAt", "lastMessage", "memberCount", "members", "name", "pending", "pinProposals", "pins", "presence", "readSeq", "routing", "settings", "unread", "waiting"],
+  viewKeys: ["activeTurns", "agentCount", "createdAt", "creator", "fileUsage", "files", "groupId", "headSeq", "home", "isHome", "lastActivityAt", "lastMessage", "memberCount", "members", "name", "pending", "pinProposals", "pins", "presence", "readSeq", "routing", "settings", "unread", "waiting"],
   /**
    * Pins (G3, capability `groupMemory`): the room's agreed facts. An Agent proposes one in a group run (`pin.proposed {pinId, text, proposer, sources}`; `pinId` is the proposal's eventId);
    * nothing is pinned until a human member decides through `POST /groups/:id/pins/:pinId/decision {decision: "confirm" | "reject"}`, which logs `pin.added {pinId, text, confirmedBy}` or
@@ -309,7 +316,7 @@ export const AGENT_API_GROUPS = {
   turnEndedOptionalKeys: ["detail", "messageSeq", "reason"],
   turnDetailMaxChars: 300,
   /** The `details.toolCode` values a group route can carry. */
-  reasons: ["agent_disabled","agent_not_found","already_delivered","already_home","already_member","attestation_expired","bad_attestation","bad_signature","body_too_large","cursor_ahead","engine_key_mismatch","engine_mismatch","engine_not_listed","engine_not_member","engine_offline","event_id_reused","facilitator_not_member","facilitator_required","facilitator_unexpected","grant_closed","group_limit","group_not_found","home_is_self","home_moved","home_reachable","home_unreachable","home_unsupported","in_flight","invalid_agents","invalid_attestation","invalid_author","invalid_body","invalid_chain","invalid_cursor","invalid_decision","invalid_event_id","invalid_group_id","invalid_history","invalid_json","invalid_link","invalid_memory","invalid_mentions","invalid_name","invalid_person_link","invalid_pin_id","invalid_proposals","invalid_seq","invalid_signatures","invalid_sources","invalid_text","invalid_waiting","is_home","key_mismatch","link_not_found","member_limit","member_not_found","method_not_allowed","no_engine_identity","no_link_listener","not_admin","not_home","not_member","not_own_account","not_owner","pending_not_found","person_link_bad_signature","person_link_malformed","person_link_unsigned_engine","pin_exists","pin_limit","pin_not_found","pin_proposals_limit","pin_refused","pin_required","pin_text_changed","qca_unsupported","replica_behind","reply_missing","same_engine","single_needs_one_agent","text_too_long","token_refused","type_not_proposable","unknown_mention","unknown_reply_target","unsigned"],
+  reasons: ["agent_disabled","agent_not_found","already_delivered","already_home","already_member","already_removed","attachment_mismatch","attachment_not_found","attestation_expired","bad_attestation","bad_signature","blob_expired","blob_missing","blob_not_found","blob_removed","blob_unavailable","blobs_unavailable","body_too_large","chunk_too_large","cursor_ahead","duplicate_attachment","engine_key_mismatch","engine_mismatch","engine_not_listed","engine_not_member","engine_offline","event_id_reused","facilitator_not_member","facilitator_required","facilitator_unexpected","file_too_large","grant_closed","group_limit","group_not_found","group_quota_exceeded","hash_mismatch","home_is_self","home_moved","home_reachable","home_unreachable","home_unsupported","in_flight","invalid_agents","invalid_attachment_name","invalid_attachments","invalid_attestation","invalid_author","invalid_body","invalid_chain","invalid_cursor","invalid_decision","invalid_event_id","invalid_files","invalid_group_id","invalid_history","invalid_json","invalid_link","invalid_memory","invalid_mentions","invalid_name","invalid_person_link","invalid_pin_id","invalid_proposals","invalid_range","invalid_seq","invalid_sha256","invalid_signatures","invalid_sources","invalid_text","invalid_thumb","invalid_waiting","is_home","key_mismatch","length_required","link_not_found","member_limit","member_not_found","method_not_allowed","no_engine_identity","no_link_listener","not_admin","not_home","not_member","not_own_account","not_owner","not_poster","offset_mismatch","pending_not_found","person_link_bad_signature","person_link_malformed","person_link_unsigned_engine","pin_exists","pin_limit","pin_not_found","pin_proposals_limit","pin_refused","pin_required","pin_text_changed","qca_unsupported","range_overruns_total","replica_behind","reply_missing","same_engine","single_needs_one_agent","text_too_long","thumb_invalid","thumb_too_large","token_refused","too_many_attachments","type_not_proposable","unknown_mention","unknown_reply_target","unsigned"],
   /** Reasons a `turn.ended` carries (`unavailable` and `failed` outcomes). `waiting_for_approval` and `waiting_for_input` were given by engines before SDK 1.4.18 (the turn was cancelled); this engine parks the turn instead (`turn.waiting`) and never gives them. */
   turnReasons: ["account_not_connected", "agent_unavailable", "chain_agent_runs", "chain_runs", "conversation_busy", "engine_offline", "executor_unavailable", "not_member", "owner_timeout", "poll_failed", "qca_egress_denied", "qca_failed", "qca_needs_input", "qca_offline", "qca_start_failed", "qca_timeout", "qca_unknown_outcome", "removed", "replica_behind", "run_failed", "start_failed", "timeout", "waiting_for_approval", "waiting_for_input"],
   limits: { nameMaxChars: 120, messageMaxChars: 16_000, membersMax: 32, agentsPerRequestMax: 16, mentionsMax: 16, groupsPerAccountMax: 200, eventIdPattern: "^[A-Za-z0-9._-]{8,64}$", chainRunsMax: 12, chainRunsPerAgentMax: 3 },
@@ -319,6 +326,65 @@ export const AGENT_API_GROUPS = {
   backlogMax: 256,
   subscribersMax: 16,
 } as const;
+/**
+ * Files and images in a group (`capabilities.groupFiles`, G4 of design 2026-11-25-group-chat.md). A message may carry up to `perMessageMax` attachments, part of the signed
+ * `message.posted` body: `{sha256, name, mediaType, size, kind, width?, height?, thumb?, private?}`. `mediaType`, `size`, `kind`, `width` and `height` are the ENGINE's reading of
+ * the uploaded bytes (magic numbers, the image header, text detection): never the name's, never the client's; SVG and HTML are `text/plain`, never images. `name` is sanitised (no
+ * path separators, control or bidirectional-override characters, at most `nameMaxChars`). `thumb` is an optional client-made WebP (base64, at most `thumbMaxBytes` decoded, at most
+ * `thumbMaxSide` pixels a side) carried inline; the engine makes none. `private: true` keeps every note that rests on the message out of an Agent's long-term memory.
+ *
+ * Sequence (the client's): hash the file; `PUT /groups/:id/blobs/:sha256` to the engine the person is on (whole, or in ranges with `Content-Range: bytes <start>-<end>/<total>`, at most
+ * `chunkMaxBytes` a request; `HEAD` answers 202 with `X-Blob-Received` for a partial upload, 200 for a held blob, 404 for none, 410 for a removed or expired one; a wrong start is 409
+ * `offset_mismatch` with `details.received`; the blob exists only when its SHA-256 is its name); `POST /groups/:id/messages {eventId, text, attachments: [{sha256, name, thumb?, private?}]}`
+ * (text may be empty when there are attachments; `blob_missing` when this engine does not hold one). A member engine uploads the blobs to the group's home itself before the home logs
+ * the post. A replica holds metadata and thumbnails from the event and fetches the bytes from the home on the first `GET` through its own Agent API, then keeps them. `GET` serves one
+ * range (`206`, `416`) as the sniffed type with `Content-Disposition: attachment` and `nosniff`. `DELETE /groups/:id/messages/:messageSeq/attachments/:sha256` logs `file.removed
+ * {sha256, messageSeq}` (the poster, the owner of the Agent that posted it, or an admin); every replica deletes the blob when it folds the event; the message keeps its place.
+ * Limits are group settings (`settings.files`, bounded): a file over `maxFileBytes` is 413 `file_too_large`, a group over `quotaBytes` is 413 `group_quota_exceeded`, both with the numbers in
+ * `details` and the message; retention (`forever | 90d | 30d`) expires blobs (410 `blob_expired`). `GET /groups/:id` shows `files` (the limits) and `fileUsage {usedBytes, blobs}`.
+ * A blob is never served or accepted for a group the caller is not a member of (`group_not_found`). An Agent's turn is given the window's images as vision input when its model
+ * takes images, the other files in its inbound files, and a line per attachment; see `docs/group-files-client-wiring.md`.
+ */
+export const AGENT_API_GROUP_FILES = {
+  capability: "groupFiles",
+  attachmentKeys: ["kind", "mediaType", "name", "sha256", "size"],
+  attachmentOptionalKeys: ["height", "private", "thumb", "width"],
+  postAttachmentKeys: ["name", "sha256"],
+  postAttachmentOptionalKeys: ["private", "thumb"],
+  perMessageMax: 10,
+  nameMaxChars: 255,
+  thumbMaxBytes: 49_152,
+  thumbMaxSide: 1_024,
+  kinds: ["file", "image"],
+  imageTypes: ["image/gif", "image/jpeg", "image/png", "image/webp"],
+  mediaTypes: ["application/octet-stream", "application/pdf", "application/zip", "image/gif", "image/jpeg", "image/png", "image/webp", "text/plain"],
+  /** `GET .../blobs/:sha256/meta` `state`: `held` (served now), `remote` (only the event is known here; the first GET fetches it), `partial` (an upload in progress; `received`), `removed`, `expired`. */
+  blobStates: ["expired", "held", "partial", "remote", "removed"],
+  metaKeys: ["sha256", "state"],
+  metaOptionalKeys: ["height", "kind", "mediaType", "received", "size", "width"],
+  chunkMaxBytes: 8_388_608,
+  uploadHeaders: { range: "Content-Range", received: "X-Blob-Received", state: "X-Blob-State" },
+  settings: { maxFileBytes: { min: 65_536, max: 104_857_600, default: 26_214_400 }, quotaBytes: { min: 1_048_576, max: 10_737_418_240, default: 1_073_741_824 }, retentions: ["30d", "90d", "forever"], defaultRetention: "forever" },
+  settingsKeys: ["maxFileBytes", "quotaBytes", "retention"],
+  fileUsageKeys: ["blobs", "usedBytes"],
+  removedEvent: { type: "file.removed", keys: ["messageSeq", "sha256"], eventId: "rmfile-<messageSeq>-<first 16 hex of sha256>" },
+  removeResultKeys: ["eventId", "replayed", "state"],
+  removeStates: ["pending", "removed"],
+  /** What a run is given of the attachments in its transcript window, and its limits (taken newest first; what is left out is said in the transcript). */
+  run: { images: 8, imageBytes: 8_388_608, imagesTotalBytes: 20_971_520, files: 8, fileBytes: 524_288, filesTotalBytes: 2_097_152, fetchWaitMs: 20_000 },
+  /**
+   * An Agent shares a file of its own with `agent_self.group_share {path | artifact_id, name?, idempotency_key}` (group runs only). `path` must be inside the Agent's own working
+   * directories (links that lead out are refused); the group's per-file limit and quota apply. The bytes are held aside, then the Agent's OWNER is asked through the run's ordinary
+   * approval (`mcpApprovals`: `serverId` `voxloom-group`, `tool` `share_file`, `level` `high`; standing approvals never apply): the turn is `waiting` (`kind: "approval"`) until the
+   * decision. Approved: the file is attached to the Agent's reply message of that turn; declined or expired: nothing of it reaches the room. The tool answers `shared`, `declined`
+   * or `expired`, or one of the refusals in `agentShare.refusals`.
+   */
+  agentShare: { tool: "agent_self.group_share", approval: { serverId: "voxloom-group", tool: "share_file", level: "high", reason: "external_send" }, answers: ["declined", "duplicate", "expired", "shared"],
+    refusals: ["self_share_not_found", "self_share_not_group", "self_share_source_denied", "self_share_too_large", "self_share_unavailable"] },
+  retentionSweepEveryMs: 3_600_000,
+  orphanGraceMs: 86_400_000,
+} as const;
+
 /**
  * Group memory (`capabilities.groupMemory`, G3 of design 2026-11-25-group-chat.md): what an Agent learns in a group stays in that group (its notebook, L1)
  * and reaches the Agent's long-term memory only through the nightly Dream and the owner's decision. Owner door, management preset, the caller's own Agents.
@@ -395,8 +461,11 @@ export const AGENT_API_GROUP_LINKS = {
     { method: "POST", path: "/groups/:id/proposals" },
     { method: "POST", path: "/groups/:id/heartbeat" },
     { method: "POST", path: "/groups/:id/live" },
+    { method: "HEAD", path: "/groups/:id/blobs/:sha256" },
+    { method: "GET", path: "/groups/:id/blobs/:sha256" },
+    { method: "PUT", path: "/groups/:id/blobs/:sha256" },
   ],
-  proposalTypes: ["message.posted", "pin.added", "pin.proposed", "pin.rejected", "pin.removed", "turn.ended", "turn.waiting"],
+  proposalTypes: ["file.removed", "message.posted", "pin.added", "pin.proposed", "pin.rejected", "pin.removed", "turn.ended", "turn.waiting"],
   proposalStatuses: ["logged", "rejected", "replayed"],
   heartbeatMs: 20_000,
   offlineAfterMs: 60_000,

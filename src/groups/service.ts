@@ -18,14 +18,17 @@ import { verifyLoggedEvent } from "./verify.ts";
 import { CHAIN_RUNS } from "../chat/chain-limits.ts";
 import {
   admitTurn, agentRefs, cascadeOfRemoving, checkRouting, clampChain, defaultRouting, foldGroup, grantsOfChain, handleBase, handlesOf, hasAgent, hasHuman, mentionsInText,
-  clampWaiting, openGrants, pinRejection, planAddAgents, renderTurnInput, reserveHandle, routeMessage, routingAfterMembership, groupConversationId, waitsOfGrant,
+  clampWaiting, openGrants, pinRejection, planAddAgents, renderTurnInput, renderTurnWindow, reserveHandle, routeMessage, routingAfterMembership, groupConversationId, waitsOfGrant,
 } from "./rules.ts";
 import { GroupStore, ReplicaHoleError, type EventSigner, type NewEvent, type ReplicaLink } from "./store.ts";
 import {
-  agentKey, agentMember, DEFAULT_SETTINGS, GROUP_LIMITS, GROUP_MEMORY_SETTINGS, PIN_EVENT_TYPES, PIN_LIMITS, groupMemoryOf, GroupError, OWNER_TIMEOUT_SECONDS, sameAgent, ROUTING_POLICIES, TURN_DETAIL_MAX_CHARS,
-  type GroupPin, type PinProposal, type WaitKind, type AgentRef, type EngineKey, type EventAuthor, type GroupEvent, type GroupPresence, type GroupRouting, type GroupSettings, type GroupState, type HumanRef, type LiveFrame, type MemberRef, type Mention, type PresenceState, type TurnOutcome,
+  agentKey, agentMember, DEFAULT_SETTINGS, filesOf, RETENTION_MS, GROUP_LIMITS, GROUP_MEMORY_SETTINGS, PIN_EVENT_TYPES, PIN_LIMITS, groupMemoryOf, GroupError, OWNER_TIMEOUT_SECONDS, sameAgent, ROUTING_POLICIES, TURN_DETAIL_MAX_CHARS,
+  type Attachment, type GroupFileSettings, type GroupPin, type PinProposal, type WaitKind, type AgentRef, type EngineKey, type EventAuthor, type GroupEvent, type GroupPresence, type GroupRouting, type GroupSettings, type GroupState, type HumanRef, type LiveFrame, type MemberRef, type Mention, type PresenceState, type TurnOutcome,
 } from "./model.ts";
 import { humanHolder } from "./rules.ts";
+import { attachmentOf, attachmentRejection, checkFileSettings, describeAttachment, sanitizeName, fileRemovalRejection, parsePostedAttachments, planTurnAttachments, windowAttachments, type AttachmentInput, type BlobFacts, type WindowAttachment } from "./attachments.ts";
+import { BLOB_CHUNK_MAX_BYTES, ORPHAN_GRACE_MS, type ReceiveResult } from "./blobs.ts";
+import type { BlobService, BlobStatus, BlobWho } from "./blob-http.ts";
 
 /** The signer a store of an engine uses: events authored on this engine (or by the group itself) are signed with its key; other engines' events must arrive signed. */
 export const eventSignerOf = (identity: EngineIdentity): EventSigner => event =>
@@ -86,7 +89,11 @@ export type TurnPoll =
 /** Runs a granted turn as the Agent owner's Agent API turn. Implemented over the personal task service in `ports.ts`; faked in unit tests. */
 export interface GroupTurnPort {
   /** Starts the turn, or finds the one the same `idempotencyKey` started. Throws {@link TurnRefused} when the Agent cannot run now. */
-  start(input: { accountId: string; agent: AgentRef; input: string; idempotencyKey: string; conversation: string; groupId: string; /** The `turn.granted` this runs. */ grantSeq: number }): Promise<{ runId: string }>;
+  start(input: { accountId: string; agent: AgentRef; input: string; idempotencyKey: string; conversation: string; groupId: string; /** The `turn.granted` this runs. */ grantSeq: number;
+    /** G4: images of the window the run sees as vision input (only given when the Agent's model supports images). */ images?: Array<{ mime: string; filename: string; dataBase64: string }>;
+    /** G4: files of the window, placed in the run's inbound files. */ files?: Array<{ filename: string; mime: string; bytes: Uint8Array }> }): Promise<{ runId: string }>;
+  /** G4: whether the Agent's model takes images (absent: no). */
+  supportsImages?(accountId: string, agent: AgentRef): Promise<boolean> | boolean;
   poll(accountId: string, runId: string, cursor: number): Promise<TurnPoll>;
   cancel(accountId: string, runId: string): Promise<void>;
 }
@@ -128,7 +135,9 @@ export interface GroupView extends GroupSummary { settings: GroupSettings; creat
   /** G2: this engine's members' posts the home has not logged yet, oldest first (always empty on the home). */ pending: PendingPostView[];
   /** G2: live presence of the member engines (never logged). */ presence: GroupPresence;
   /** G3: the pins the room agreed on, oldest first (at most 100): shown to every member and injected into every Agent's group run. */ pins: GroupPin[];
-  /** G3: pin proposals of the Agents that wait for a human member (at most 20): confirm or reject through `POST /groups/:id/pins/:pinId/decision`. */ pinProposals: PinProposal[] }
+  /** G3: pin proposals of the Agents that wait for a human member (at most 20): confirm or reject through `POST /groups/:id/pins/:pinId/decision`. */ pinProposals: PinProposal[];
+  /** G4: the group's file limits with the defaults filled in. */ files: GroupFileSettings;
+  /** G4: what this engine's blob store holds for the group. */ fileUsage: { usedBytes: number; blobs: number } }
 
 const ULID_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /** A 26-character, time-ordered identifier (ULID layout). */
@@ -144,7 +153,7 @@ const EVENT_ID = new RegExp(GROUP_LIMITS.eventIdPattern, "u");
 const GROUP_ID = new RegExp(GROUP_LIMITS.groupIdPattern, "u");
 export const GROUP_TURN_TIMEOUT_MS = 10 * 60_000;
 
-export class GroupService {
+export class GroupService implements BlobService {
   readonly #store: GroupStore;
   readonly #options: GroupServiceOptions;
   readonly #listeners = new Map<string, Set<(item: GroupEvent | LiveFrame) => void>>();
@@ -161,6 +170,7 @@ export class GroupService {
   readonly #replicaPresence = new Map<string, GroupPresence>();
   #manager: GroupLinkManager | null = null;
   #ticker: ReturnType<typeof setInterval> | null = null;
+  #sweeper: ReturnType<typeof setInterval> | null = null;
   #closed = false;
 
   constructor(options: GroupServiceOptions) {
@@ -179,6 +189,7 @@ export class GroupService {
     this.#closed = true;
     this.#listeners.clear();
     if (this.#ticker !== null) clearInterval(this.#ticker);
+    if (this.#sweeper !== null) clearInterval(this.#sweeper);
     this.#manager?.close();
   }
 
@@ -214,9 +225,28 @@ export class GroupService {
 
   #own(accountId: string, groupId: string): GroupState {
     if (!GROUP_ID.test(groupId)) throw new GroupError("not_found", "group_not_found", "Group not found.");
-    const state = this.#store.creatorOf(groupId) === accountId ? this.#store.state(groupId) : null;
+    let state = this.#store.creatorOf(groupId) === accountId ? this.#store.state(groupId) : null;
     if (state === null || state.deleted) throw new GroupError("not_found", "group_not_found", "Group not found.");
+    state = this.#migrateHome(state);
     return state;
+  }
+
+  /**
+   * A group written before G2 has no home engine (its events carry no `engineId`, `settings.home` is null) and so cannot take members of other engines.
+   * On first load on an engine that has an identity, the engine logs `settings.changed { homeEngine, settings: { home }, reason: "home_set" }` itself,
+   * signed like any event it authors: from then on it is an ordinary G2 group homed here (the older events stay unsigned; replicas take them on the home's word).
+   * Not done for a copy that follows another home.
+   */
+  #migrateHome(state: GroupState): GroupState {
+    const identity = this.#options.engine?.identity;
+    if (identity === undefined || state.originEngineId !== null || state.settings.home !== null || state.deleted || this.#store.link(state.groupId) !== null) return state;
+    try {
+      const written = this.#store.append(state.groupId, current => current === null || current.originEngineId !== null || current.deleted ? []
+        : [{ eventId: `home-set-${state.groupId}`.slice(0, 64), author: { kind: "system" }, at: this.#now, event: { type: "settings.changed", body: { homeEngine: { id: identity.id, publicKey: identity.publicKey }, settings: { home: identity.id }, reason: "home_set" } } }]);
+      const creator = this.#store.creatorOf(state.groupId);
+      if (written.length > 0 && creator !== null) this.#emit(creator, written);
+    } catch { /* inside another write, or a closed store: the next load tries again */ }
+    return this.#store.state(state.groupId) ?? state;
   }
 
   #summary(accountId: string, state: GroupState): GroupSummary {
@@ -246,6 +276,8 @@ export class GroupService {
       home: this.homeView(state), pending: this.pendingOf(groupId), presence: this.presenceOf(state),
       pins: state.pins.map(({ pinId, text, addedSeq, confirmedBy }) => ({ pinId, text, addedSeq, confirmedBy })),
       pinProposals: state.pinProposals.map(({ pinId, text, proposer, sources, proposedSeq }) => ({ pinId, text, proposer, sources, proposedSeq })),
+      files: filesOf(state.settings),
+      fileUsage: { usedBytes: this.#store.blobs()?.usedBytes(groupId) ?? 0, blobs: this.#store.blobs()?.held(groupId).length ?? 0 },
     };
   }
 
@@ -339,7 +371,7 @@ export class GroupService {
     return this.get(accountId, groupId);
   }
 
-  patch(accountId: string, groupId: string, input: { name?: string; routing?: GroupRouting; settings?: { chain?: Partial<GroupSettings["chain"]>; waiting?: Partial<GroupSettings["waiting"]>; home?: string | null; history?: GroupSettings["history"]; memory?: GroupSettings["memory"] } }): GroupView {
+  patch(accountId: string, groupId: string, input: { name?: string; routing?: GroupRouting; settings?: { chain?: Partial<GroupSettings["chain"]>; waiting?: Partial<GroupSettings["waiting"]>; home?: string | null; history?: GroupSettings["history"]; memory?: GroupSettings["memory"]; files?: unknown } }): GroupView {
     const written = this.#store.append(groupId, state => {
       const current = this.#own(accountId, groupId);
       if (state === null) throw new GroupError("not_found", "group_not_found", "Group not found.");
@@ -357,6 +389,11 @@ export class GroupService {
         if (input.settings.memory !== undefined && input.settings.memory !== groupMemoryOf(current.settings)) {
           if (!(GROUP_MEMORY_SETTINGS as readonly string[]).includes(input.settings.memory)) throw new GroupError("invalid_request", "invalid_memory", "settings.memory must be may_be_learnt or stays_here.");
           next.memory = input.settings.memory;
+        }
+        if (input.settings.files !== undefined) {
+          const changes = checkFileSettings(input.settings.files);
+          const merged = { ...filesOf(current.settings), ...changes };
+          if (JSON.stringify(merged) !== JSON.stringify(filesOf(current.settings))) next.files = merged;
         }
         if (input.settings.waiting !== undefined) {
           const given = input.settings.waiting.ownerTimeoutSeconds;
@@ -444,10 +481,11 @@ export class GroupService {
   #tokenEngines(groupId: string): string[] { return this.#store.tokenEngines(groupId, this.#now); }
 
   /** Posts the person's message. Idempotent on `eventId`: the same submission again answers the event already logged (`replayed`); a different one under that id is a conflict. */
-  post(accountId: string, groupId: string, input: { eventId: string; text: string; mentions?: Mention[]; replyTo?: string }): { event: Extract<GroupEvent, { type: "message.posted" }>; replayed: boolean; /** G2: set when this engine is not the home and the home has not logged the post yet; `event.seq` is then 0. */ pending?: PendingPostView } {
+  post(accountId: string, groupId: string, input: { eventId: string; text: string; mentions?: Mention[]; replyTo?: string; /** G4: files the person uploaded to this engine: `{sha256, name, thumb?, private?}` each (see {@link parsePostedAttachments}; anything else is refused). */ attachments?: unknown }): { event: Extract<GroupEvent, { type: "message.posted" }>; replayed: boolean; /** G2: set when this engine is not the home and the home has not logged the post yet; `event.seq` is then 0. */ pending?: PendingPostView } {
     if (typeof input.eventId !== "string" || !EVENT_ID.test(input.eventId)) throw new GroupError("invalid_request", "invalid_event_id", "eventId must be 8-64 characters from A-Z a-z 0-9 . _ -.");
     const text = input.text;
-    if (typeof text !== "string" || text.trim() === "" || !text.isWellFormed() || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(text)) throw new GroupError("invalid_request", "invalid_text", "text must be a non-empty string without control characters.");
+    const attachmentInputs = parsePostedAttachments(input.attachments);
+    if (typeof text !== "string" || (text.trim() === "" && attachmentInputs.length === 0) || !text.isWellFormed() || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(text)) throw new GroupError("invalid_request", "invalid_text", "text must be a non-empty string without control characters.");
     if (text.length > GROUP_LIMITS.messageMaxChars) throw new GroupError("payload_too_large", "text_too_long", `A message has at most ${GROUP_LIMITS.messageMaxChars} characters.`);
     const explicit = input.mentions ?? [];
     if (explicit.length > GROUP_LIMITS.mentionsMax) throw new GroupError("invalid_request", "invalid_mentions", `At most ${GROUP_LIMITS.mentionsMax} mentions.`);
@@ -455,13 +493,13 @@ export class GroupService {
     const existing = this.#store.byEventId(groupId, input.eventId);
     if (existing !== null) {
       if (existing.type === "message.posted" && existing.author.kind === "human" && existing.author.accountId === accountId && existing.body.text === text && existing.body.replyTo === input.replyTo
-        && explicit.every(mention => existing.body.mentions.some(stored => sameAgent(stored, mention)))) return { event: existing, replayed: true };
+        && sameShas(existing.body.attachments, attachmentInputs) && explicit.every(mention => existing.body.mentions.some(stored => sameAgent(stored, mention)))) return { event: existing, replayed: true };
       throw new GroupError("idempotency_conflict", "event_id_reused", "This eventId was already used for a different event.");
     }
     const queued = this.#store.outbox(groupId).find(item => item.eventId === input.eventId);
     if (queued !== undefined) {
       const body = queued.body as { text: string; replyTo?: string; mentions: Mention[] };
-      if (queued.type === "message.posted" && body.text === text && body.replyTo === input.replyTo && explicit.every(mention => body.mentions.some(stored => sameAgent(stored, mention)))) return { event: this.#pendingEvent(groupId, queued), replayed: true, pending: { eventId: queued.eventId, text, at: queued.at } };
+      if (queued.type === "message.posted" && body.text === text && body.replyTo === input.replyTo && sameShas((queued.body as { attachments?: Attachment[] }).attachments, attachmentInputs) && explicit.every(mention => body.mentions.some(stored => sameAgent(stored, mention)))) return { event: this.#pendingEvent(groupId, queued), replayed: true, pending: { eventId: queued.eventId, text, at: queued.at } };
       throw new GroupError("idempotency_conflict", "event_id_reused", "This eventId was already used for a different event.");
     }
     if (!hasHuman(state, accountId)) throw new GroupError("not_granted", "not_member", "You are not a member of this group.");
@@ -471,11 +509,12 @@ export class GroupService {
       if (target === null || target.type !== "message.posted") throw new GroupError("invalid_request", "unknown_reply_target", "replyTo must be the eventId of a message in this group.");
     }
     const author: MemberRef = this.#human(accountId);
-    if (!this.isHome(state)) return this.#postFromReplica(accountId, groupId, state, author, { eventId: input.eventId, text, explicit, ...(input.replyTo === undefined ? {} : { replyTo: input.replyTo }) });
+    const attached = this.#resolveAttachments(groupId, attachmentInputs);
+    if (!this.isHome(state)) return this.#postFromReplica(accountId, groupId, state, author, { eventId: input.eventId, text, explicit, attachments: attached, ...(input.replyTo === undefined ? {} : { replyTo: input.replyTo }) });
     const written = this.#store.append(groupId, (current, head) => {
       const live = current ?? state;
       const merged = dedupeAgents([...mentionsInText(live, text), ...explicit]).map(ref => ({ ownerAccountId: ref.ownerAccountId, agentId: ref.agentId }));
-      const posted: NewEvent = { eventId: input.eventId, author, at: this.#now, event: { type: "message.posted", body: { text, mentions: merged, ...(input.replyTo === undefined ? {} : { replyTo: input.replyTo }) } } };
+      const posted: NewEvent = { eventId: input.eventId, author, at: this.#now, event: { type: "message.posted", body: { text, mentions: merged, ...(input.replyTo === undefined ? {} : { replyTo: input.replyTo }), ...(attached.length === 0 ? {} : { attachments: attached }) } } };
       return [posted, ...this.#planTurns(live, groupId, head + 1, input.eventId, author, merged, input.eventId, head + 1)];
     });
     this.#emit(accountId, written);
@@ -487,11 +526,11 @@ export class GroupService {
    * A post of a person on an engine that is not the home: signed by this engine, kept in the outbox, shown as pending and sent to the home in
    * order. The logged event comes back on the replica stream and replaces it (same eventId).
    */
-  #postFromReplica(accountId: string, groupId: string, state: GroupState, author: MemberRef, input: { eventId: string; text: string; explicit: Mention[]; replyTo?: string }): { event: Extract<GroupEvent, { type: "message.posted" }>; replayed: boolean; pending: PendingPostView } {
+  #postFromReplica(accountId: string, groupId: string, state: GroupState, author: MemberRef, input: { eventId: string; text: string; explicit: Mention[]; replyTo?: string; attachments: Attachment[] }): { event: Extract<GroupEvent, { type: "message.posted" }>; replayed: boolean; pending: PendingPostView } {
     const identity = this.#options.engine?.identity;
     if (identity === undefined) throw new GroupError("unavailable", "no_engine_identity", "This engine has no identity to sign with.");
     const mentions = dedupeAgents([...mentionsInText(state, input.text), ...input.explicit]).map(ref => ({ ownerAccountId: ref.ownerAccountId, agentId: ref.agentId }));
-    const body = { text: input.text, mentions, ...(input.replyTo === undefined ? {} : { replyTo: input.replyTo }) };
+    const body = { text: input.text, mentions, ...(input.replyTo === undefined ? {} : { replyTo: input.replyTo }), ...(input.attachments.length === 0 ? {} : { attachments: input.attachments }) };
     const at = this.#now;
     const item = { groupId, eventId: input.eventId, type: "message.posted", author, body, at, sig: signEvent(identity, { groupId, eventId: input.eventId, type: "message.posted", body, author }) };
     this.#store.enqueue(item);
@@ -640,6 +679,15 @@ export class GroupService {
 
   /** Resumes the turns a restart interrupted (grants without an end). Call once after the ports are wired. */
   resume(): void {
+    // G2 migration of groups written before the engine had an identity.
+    for (const groupId of this.#store.allOpenGroupIds()) { const state = this.#store.state(groupId); if (state !== null) this.#migrateHome(state); }
+    // G4: the retention sweeper runs now and then hourly.
+    if (this.#store.blobs() !== null && this.#sweeper === null) {
+      const sweep = (): void => { try { this.sweepFiles(); } catch { /* tried again next hour */ } };
+      sweep();
+      this.#sweeper = setInterval(sweep, 3_600_000);
+      (this.#sweeper as { unref?: () => void }).unref?.();
+    }
     for (const groupId of this.#store.allOpenGroupIds()) {
       const accountId = this.#store.creatorOf(groupId);
       if (accountId === null) continue;
@@ -703,11 +751,13 @@ export class GroupService {
     if (this.#closed) return;
     if (this.#store.head(groupId) < grant.body.upToSeq) { end("unavailable", "replica_behind"); return; }
     const events = this.#store.events(groupId).filter(event => event.seq <= grant.body.upToSeq);
-    const input = renderTurnInput({ state, events, agent, triggerSeq, upToSeq: grant.body.upToSeq });
     this.#liveOwn(groupId, { type: "turn.typing", groupId, agent, chainId, grantSeq: grant.seq });
+    const prepared = await this.#prepareTurn(accountId, groupId, state, events, agent, triggerSeq, grant.body.upToSeq);
+    if (this.#closed) return;
     let runId: string;
     try {
-      ({ runId } = await this.#options.turns.start({ accountId, agent, input, idempotencyKey: `group:${groupId}:${grant.seq}`, conversation: groupConversationId(groupId, agent), groupId, grantSeq: grant.seq }));
+      ({ runId } = await this.#options.turns.start({ accountId, agent, input: prepared.input, idempotencyKey: `group:${groupId}:${grant.seq}`, conversation: groupConversationId(groupId, agent), groupId, grantSeq: grant.seq,
+        ...(prepared.images.length === 0 ? {} : { images: prepared.images }), ...(prepared.files.length === 0 ? {} : { files: prepared.files }) }));
     } catch (error) {
       if (error instanceof TurnRefused) end(error.outcome, error.reason, error.detail);
       else end("failed", "start_failed");
@@ -759,6 +809,65 @@ export class GroupService {
         await Bun.sleep(this.#options.pollMs ?? 100);
       }
     } finally { this.#waits.delete(waitKey); }
+  }
+
+  /** How long a turn waits for the files of its window to reach this engine before it goes on without them. */
+  static readonly TURN_FILES_WAIT_MS = 20_000;
+
+  /**
+   * The turn input and what the run is given besides text (G4): images as vision input when the Agent's model can see, other files for the run's
+   * inbound files, the rest as lines in the transcript ("image: name, WxH", "too large to view", "not available"). The blobs are fetched from the
+   * home first when this engine is a replica, within a bounded wait; a file that cannot be had becomes a line saying it is not available.
+   */
+  async #prepareTurn(accountId: string, groupId: string, state: GroupState, events: readonly GroupEvent[], agent: AgentRef, triggerSeq: number, upToSeq: number): Promise<{ input: string; images: Array<{ mime: string; filename: string; dataBase64: string }>; files: Array<{ filename: string; mime: string; bytes: Uint8Array }> }> {
+    const base = { state, events, agent, triggerSeq, upToSeq };
+    if (!events.some(event => event.type === "message.posted" && (event.body.attachments?.length ?? 0) > 0)) return { input: renderTurnInput(base), images: [], files: [] };
+    let vision = false;
+    try { vision = (await this.#options.turns.supportsImages?.(accountId, agent)) === true; } catch { vision = false; }
+    const lines = (shown: ReadonlySet<number>, unavailable: ReadonlySet<string>, plan: ReturnType<typeof planTurnAttachments>, window: WindowAttachment[]): Map<number, string[]> => {
+      const out = new Map<number, string[]>();
+      for (const item of window) {
+        const key = `${item.seq}:${item.attachment.sha256}`;
+        const list = out.get(item.seq) ?? [];
+        list.push(describeAttachment(item, plan.fates.get(key), unavailable.has(key)));
+        out.set(item.seq, list);
+      }
+      void shown;
+      return out;
+    };
+    // First pass: which messages the transcript shows. Second: what they carry, planned under the run's limits, fetched, described.
+    let shown = new Set(renderTurnWindow(base).shown);
+    let window = windowAttachments(events, upToSeq, shown);
+    let plan = planTurnAttachments(window, { vision });
+    const unavailable = new Set<string>();
+    const have = new Map<string, Uint8Array>();
+    const need = async (): Promise<void> => {
+      const deadline = Date.now() + GroupService.TURN_FILES_WAIT_MS;
+      for (const item of [...plan.images, ...plan.files]) {
+        const key = `${item.seq}:${item.attachment.sha256}`;
+        if (have.has(item.attachment.sha256)) continue;
+        if (!await this.ensureBlob(groupId, item.attachment, Math.max(500, deadline - Date.now()))) { unavailable.add(key); continue; }
+        try { have.set(item.attachment.sha256, await this.#blobStore().readAll(groupId, item.attachment.sha256)); } catch { unavailable.add(key); }
+      }
+    };
+    await need();
+    let rendered = renderTurnWindow({ ...base, attachmentLines: lines(shown, unavailable, plan, window) });
+    if (rendered.shown.length !== shown.size || rendered.shown.some(seq => !shown.has(seq))) {
+      shown = new Set(rendered.shown);
+      window = windowAttachments(events, upToSeq, shown);
+      plan = planTurnAttachments(window, { vision });
+      await need();
+      rendered = renderTurnWindow({ ...base, attachmentLines: lines(shown, unavailable, plan, window) });
+    }
+    const images = plan.images.filter(item => !unavailable.has(`${item.seq}:${item.attachment.sha256}`)).map(item => ({ mime: item.attachment.mediaType, filename: runFileName(item.attachment.name, 1), dataBase64: Buffer.from(have.get(item.attachment.sha256)!).toString("base64") }));
+    const used = new Set<string>();
+    const files = plan.files.filter(item => !unavailable.has(`${item.seq}:${item.attachment.sha256}`)).map(item => {
+      let name = runFileName(item.attachment.name, 0); let n = 1;
+      while (used.has(name)) { n += 1; name = runFileName(`${n}-${item.attachment.name}`, 0); }
+      used.add(name);
+      return { filename: name, mime: item.attachment.mediaType, bytes: have.get(item.attachment.sha256)! };
+    });
+    return { input: rendered.text, images, files };
   }
 
   #commitWaiting(accountId: string, grant: Extract<GroupEvent, { type: "turn.granted" }>, kind: WaitKind): void {
@@ -817,10 +926,13 @@ export class GroupService {
   #commitResult(accountId: string, grant: Extract<GroupEvent, { type: "turn.granted" }>, done: Extract<TurnPoll, { state: "done" }>): void {
     const { groupId } = grant;
     const { agent, chainId, triggerSeq } = grant.body;
-    const text = done.text?.trim() ?? "";
+    // G4: files the owner approved this Agent to share ride with its reply (a turn that said nothing but shared a file still posts).
+    const shares = done.status === "completed" ? this.#store.shares(groupId, grant.seq) : [];
+    const said = done.text?.trim() ?? "";
+    const text = shares.length > 0 && (said === "" || said === "NO_REPLY") ? "" : said;
     if (done.status === "cancelled") { this.#commitEnd(accountId, grant, "cancelled", done.reason, done.detail); return; }
     if (done.status === "failed") { this.#commitEnd(accountId, grant, "failed", done.reason ?? "run_failed", done.detail); return; }
-    if (text === "" || text === "NO_REPLY") { this.#commitEnd(accountId, grant, "silent"); return; }
+    if ((text === "" && shares.length === 0) || text === "NO_REPLY") { this.#commitEnd(accountId, grant, "silent"); return; }
     if (this.#closed) return;
     const group = this.#store.state(groupId);
     if (group !== null && !this.isHome(group)) {
@@ -830,10 +942,11 @@ export class GroupService {
       const mentions = mentionsInText(group, clipped).filter(mention => !sameAgent(mention, agent));
       const trigger = this.#store.event(groupId, triggerSeq);
       this.#propose(groupId, [
-        { eventId: `reply-${grant.seq}`, type: "message.posted", body: { text: clipped, mentions, ...(trigger?.type === "message.posted" ? { replyTo: trigger.eventId } : {}), grantSeq: grant.seq } },
+        { eventId: `reply-${grant.seq}`, type: "message.posted", body: { text: clipped, mentions, ...(trigger?.type === "message.posted" ? { replyTo: trigger.eventId } : {}), ...(shares.length === 0 ? {} : { attachments: shares }), grantSeq: grant.seq } },
         { eventId: `end-${grant.seq}`, type: "turn.ended", body: { agent, outcome: "replied", chainId, grantSeq: grant.seq, triggerSeq, messageEventId: `reply-${grant.seq}` } },
       ], agent);
       this.#store.finishTurn(groupId, chainId, agentKey(agent), grant.body.upToSeq);
+      this.#store.clearShares(groupId, grant.seq);
       return;
     }
     try {
@@ -844,14 +957,48 @@ export class GroupService {
         const author = agentMember(agent, this.engineId);
         const mentions = mentionsInText(state, clipped).filter(mention => !sameAgent(mention, agent));
         const trigger = this.#store.event(groupId, triggerSeq);
-        const posted: NewEvent = { eventId: `reply-${grant.seq}`, author, at: this.#now, event: { type: "message.posted", body: { text: clipped, mentions, ...(trigger?.type === "message.posted" ? { replyTo: trigger.eventId } : {}) } } };
+        const posted: NewEvent = { eventId: `reply-${grant.seq}`, author, at: this.#now, event: { type: "message.posted", body: { text: clipped, mentions, ...(trigger?.type === "message.posted" ? { replyTo: trigger.eventId } : {}), ...(shares.length === 0 ? {} : { attachments: shares }) } } };
         const ended: NewEvent = { eventId: `end-${grant.seq}`, author, at: this.#now, event: { type: "turn.ended", body: { agent, outcome: "replied", chainId, grantSeq: grant.seq, triggerSeq, messageSeq: head + 1 } } };
         return [posted, ended, ...this.#planTurns(state, groupId, head + 1, `reply-${grant.seq}`, author, mentions, chainId, head + 1)];
       });
       this.#emit(accountId, written);
       this.#startGrants(accountId, written);
     } catch { /* a repeated commit (the reply's eventId is unique): the first record stands */ }
-    try { this.#store.finishTurn(groupId, chainId, agentKey(agent), grant.body.upToSeq); } catch { /* a closed store */ }
+    try { this.#store.finishTurn(groupId, chainId, agentKey(agent), grant.body.upToSeq); this.#store.clearShares(groupId, grant.seq); } catch { /* a closed store */ }
+  }
+
+  // ---- an Agent sharing a file (G4) ---------------------------------------------------------------------------------------------
+
+  /** What an Agent of this engine may share in `groupId`: the group's per-file limit and name; null when it is not a member here (or the group is gone). */
+  shareLimits(groupId: string, agent: AgentRef): { maxFileBytes: number; groupName: string } | null {
+    const state = this.#store.state(groupId);
+    if (state === null || state.deleted || !hasAgent(state, agent) || !this.hostsAgent(state, agent)) return null;
+    return { maxFileBytes: filesOf(state.settings).maxFileBytes, groupName: state.name };
+  }
+  /** Stores the bytes an Agent wants to share in the group's blob store (the group's size and quota limits apply) and returns the attachment as it will be posted. Nothing is shown to the room yet. */
+  async stageShare(groupId: string, agent: AgentRef, input: { name: string; bytes: Uint8Array }): Promise<Attachment> {
+    const state = this.#store.state(groupId);
+    if (state === null || state.deleted || !hasAgent(state, agent) || !this.hostsAgent(state, agent)) throw new GroupError("not_found", "group_not_found", "Group not found.");
+    const blobs = this.#blobStore();
+    const sha256 = new Bun.CryptoHasher("sha256").update(input.bytes).digest("hex");
+    const files = filesOf(state.settings);
+    for (let start = 0; start < input.bytes.byteLength; start += BLOB_CHUNK_MAX_BYTES) {
+      const result = await blobs.receive(groupId, sha256, { start, total: input.bytes.byteLength, body: input.bytes.subarray(start, start + BLOB_CHUNK_MAX_BYTES), limits: { maxFileBytes: files.maxFileBytes, quotaBytes: files.quotaBytes } });
+      if (result.state === "complete") break;
+    }
+    const facts = blobs.facts(groupId, sha256);
+    if (facts === null) throw new GroupError("unavailable", "blob_unavailable", "The file could not be stored.");
+    return attachmentOf({ sha256, name: sanitizeName(input.name) }, facts);
+  }
+  /** The owner approved: the attachment goes with the Agent's reply of this grant. False when the turn is no longer open. */
+  attachShare(groupId: string, grantSeq: number, agent: AgentRef, attachment: Attachment): boolean {
+    if (this.#openGrantOf(groupId, agent, grantSeq) === null) return false;
+    this.#store.addShare(groupId, grantSeq, attachment, this.#now);
+    return true;
+  }
+  /** The owner said no (or never decided): the staged bytes go unless a message carries them. */
+  discardShare(groupId: string, sha256: string): void {
+    try { if (this.#store.messagesWithBlob(groupId, sha256).length === 0) this.#store.blobs()?.forget(groupId, sha256); } catch { /* the sweeper takes it later */ }
   }
 
   // ---- engines: presence, turns of Agents on other engines (G2) --------------------------------------------------------------
@@ -1024,12 +1171,12 @@ export class GroupService {
     const state = this.#homeGroup(groupId);
     const proposal = raw as { eventId?: unknown; type?: unknown; body?: unknown; author?: unknown; sig?: unknown; at?: unknown };
     if (typeof proposal?.eventId !== "string" || !/^[\x21-\x7e]{1,128}$/u.test(proposal.eventId)) return reject("invalid_event_id");
-    if (typeof proposal.type !== "string" || !["message.posted", "turn.waiting", "turn.ended", ...PIN_EVENT_TYPES].includes(proposal.type)) return reject("type_not_proposable");
+    if (typeof proposal.type !== "string" || !["message.posted", "file.removed", "turn.waiting", "turn.ended", ...PIN_EVENT_TYPES].includes(proposal.type)) return reject("type_not_proposable");
     if (typeof proposal.body !== "object" || proposal.body === null || Array.isArray(proposal.body)) return reject("invalid_body");
     if (typeof proposal.author !== "object" || proposal.author === null || typeof proposal.sig !== "string") return reject("unsigned");
     const author = proposal.author as MemberRef;
     const body = proposal.body as Record<string, unknown>;
-    const type = proposal.type as "message.posted" | "turn.waiting" | "turn.ended" | typeof PIN_EVENT_TYPES[number];
+    const type = proposal.type as "message.posted" | "file.removed" | "turn.waiting" | "turn.ended" | typeof PIN_EVENT_TYPES[number];
     const identity = this.#options.engine!.identity;
     void identity;
     // Who may speak through this engine: its own members only, and the signature must be this engine's.
@@ -1064,9 +1211,21 @@ export class GroupService {
       this.#emit(accountId, written);
       return { eventId: proposal.eventId, status: "logged", seq: written[0]!.seq };
     }
+    if (type === "file.removed") {
+      if (author.kind !== "human" || typeof body.sha256 !== "string" || typeof body.messageSeq !== "number" || proposal.eventId !== removalEventId(body.messageSeq, body.sha256)) return reject("invalid_body");
+      const refusal = fileRemovalRejection(state, this.#store.event(groupId, body.messageSeq), false, { author, body });
+      if (refusal !== null) return reject(refusal);
+      const written = this.#store.append(groupId, current => current === null || current.deleted ? [] : [{ eventId: proposal.eventId as string, author, at, sig: proposal.sig as string, event: { type: "file.removed", body: { sha256: body.sha256 as string, messageSeq: body.messageSeq as number } } }]);
+      if (written.length === 0) return reject("not_member");
+      this.#emit(accountId, written);
+      return { eventId: proposal.eventId, status: "logged", seq: written[0]!.seq };
+    }
     if (type === "message.posted") {
       const text = body.text;
-      if (typeof text !== "string" || text.trim() === "" || !text.isWellFormed() || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(text) || text.length > GROUP_LIMITS.messageMaxChars) return reject("invalid_text");
+      const blobRefusal = attachmentRejection(body.attachments, sha => this.#store.blobs()?.facts(groupId, sha) ?? null);
+      if (blobRefusal !== null) return reject(blobRefusal);
+      const hasAttachments = Array.isArray(body.attachments) && body.attachments.length > 0;
+      if (typeof text !== "string" || (text.trim() === "" && !hasAttachments) || !text.isWellFormed() || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(text) || text.length > GROUP_LIMITS.messageMaxChars) return reject("invalid_text");
       const mentionsIn = Array.isArray(body.mentions) ? (body.mentions as Mention[]) : [];
       if (mentionsIn.length > GROUP_LIMITS.mentionsMax || mentionsIn.some(mention => typeof mention?.ownerAccountId !== "string" || typeof mention?.agentId !== "string" || !hasAgent(state, mention))) return reject("unknown_mention");
       if (body.replyTo !== undefined && (typeof body.replyTo !== "string" || this.#store.byEventId(groupId, body.replyTo)?.type !== "message.posted")) return reject("unknown_reply_target");
@@ -1432,11 +1591,189 @@ export class GroupService {
     if (humanHolder(state.members, accountId)?.role !== "admin") throw new GroupError("not_granted", "not_admin", "Only an admin of the group can do this.");
   }
 
+  // ---- files (G4) -------------------------------------------------------------------------------------------------------------
+
+  #blobStore(): import("./blobs.ts").GroupBlobs {
+    const blobs = this.#store.blobs();
+    if (blobs === null) throw new GroupError("unavailable", "blobs_unavailable", "This engine has no place to keep group files.");
+    return blobs;
+  }
+
+  /** The group a blob request is about, when the caller may see it: a human member (account door) or a member engine holding the group's link token (engine door). Anyone else gets `not_found`. */
+  #blobGroup(who: BlobWho, groupId: string): GroupState {
+    if (who.kind === "account") {
+      const state = this.#own(who.accountId, groupId);
+      if (!hasHuman(state, who.accountId)) throw new GroupError("not_found", "group_not_found", "Group not found.");
+      return state;
+    }
+    const state = GROUP_ID.test(groupId) ? this.#store.state(groupId) : null;
+    if (state === null || state.deleted) throw new GroupError("not_found", "group_not_found", "Group not found.");
+    return state;
+  }
+
+  /** What the log says of a blob: the attachment as a message carries it, whether every message that carried it had it removed, and the newest `at` of a live message. */
+  #reference(groupId: string, sha256: string): { facts: BlobFacts; removed: boolean; latestAt: number } | null {
+    const messages = this.#store.messagesWithBlob(groupId, sha256);
+    const last = messages[messages.length - 1];
+    if (last === undefined) return null;
+    const attachment = last.body.attachments!.find(item => item.sha256 === sha256)!;
+    const live = messages.filter(message => this.#store.byEventId(groupId, removalEventId(message.seq, sha256)) === null);
+    return { facts: { sha256, size: attachment.size, mediaType: attachment.mediaType, kind: attachment.kind, ...(attachment.width === undefined ? {} : { width: attachment.width }), ...(attachment.height === undefined ? {} : { height: attachment.height }) },
+      removed: live.length === 0, latestAt: Math.max(...(live.length === 0 ? messages : live).map(message => message.at)) };
+  }
+
+  blobStatus(who: BlobWho, groupId: string, sha256: string): BlobStatus {
+    this.#blobGroup(who, groupId);
+    const blobs = this.#blobStore();
+    const facts = blobs.facts(groupId, sha256);
+    if (facts !== null) return { sha256, state: "held", facts };
+    const row = blobs.row(groupId, sha256);
+    if (row !== null && row.state !== "held") return { sha256, state: row.state };
+    const received = blobs.partial(groupId, sha256);
+    if (received > 0) return { sha256, state: "partial", received };
+    const known = this.#reference(groupId, sha256);
+    if (known === null) return { sha256, state: "absent" };
+    return known.removed ? { sha256, state: "removed" } : { sha256, state: "remote", facts: known.facts };
+  }
+
+  /** One range of an upload (see blob-http.ts). Size, quota, offset and hash refusals are {@link GroupError}s with their own reasons. */
+  async blobReceive(who: BlobWho, groupId: string, sha256: string, input: { start: number; total: number; body: ReadableStream<Uint8Array> | null }): Promise<ReceiveResult> {
+    const state = this.#blobGroup(who, groupId);
+    const files = filesOf(state.settings);
+    return await this.#blobStore().receive(groupId, sha256, { ...input, limits: { maxFileBytes: files.maxFileBytes, quotaBytes: files.quotaBytes } });
+  }
+
+  /** The held blob, fetched from the home first when this engine only knows its metadata (a replica caches on first read). */
+  async blobFile(who: BlobWho, groupId: string, sha256: string): Promise<{ facts: BlobFacts; path: string }> {
+    const state = this.#blobGroup(who, groupId);
+    const blobs = this.#blobStore();
+    const held = blobs.facts(groupId, sha256);
+    if (held !== null) return { facts: held, path: blobs.path(groupId, sha256) };
+    const row = blobs.row(groupId, sha256);
+    if (row !== null && row.state === "removed") throw new GroupError("not_found", "blob_removed", "This file was removed.");
+    if (row !== null && row.state === "expired") throw new GroupError("not_found", "blob_expired", "This file expired under the group's retention setting.");
+    const known = this.#reference(groupId, sha256);
+    if (known === null) throw new GroupError("not_found", "blob_not_found", "No such blob in this group.");
+    if (known.removed) throw new GroupError("not_found", "blob_removed", "This file was removed.");
+    // A replica fetches from the home on first read; an engine asked by another engine, or a home that lost it, has nothing to fetch from.
+    if (who.kind === "engine" || this.isHome(state) || this.#manager === null) throw new GroupError("not_found", "blob_unavailable", "This engine does not hold the file and cannot get it.");
+    await this.#fetchFromHome(groupId, sha256, known.facts.size);
+    const fetched = blobs.facts(groupId, sha256);
+    if (fetched === null) throw new GroupError("unavailable", "blob_unavailable", "The file could not be fetched from the group's home right now; try again when it is reachable.");
+    return { facts: fetched, path: blobs.path(groupId, sha256) };
+  }
+
+  readonly #fetching = new Map<string, Promise<void>>();
+  async #fetchFromHome(groupId: string, sha256: string, size: number): Promise<void> {
+    const key = `${groupId}/${sha256}`;
+    let task = this.#fetching.get(key);
+    if (task === undefined) {
+      task = (async () => {
+        try { await this.#manager!.fetchBlob(groupId, sha256, size); }
+        catch (error) { throw error instanceof GroupError ? error : new GroupError("unavailable", "blob_unavailable", "The file could not be fetched from the group's home right now; try again when it is reachable."); }
+      })().finally(() => { this.#fetching.delete(key); });
+      this.#fetching.set(key, task);
+    }
+    await task;
+  }
+
+  /** Makes sure this engine holds the blob of an attachment, waiting at most `waitMs` for a replica's fetch. False when it does not (the caller says the file is not available). */
+  async ensureBlob(groupId: string, attachment: Attachment, waitMs: number): Promise<boolean> {
+    const blobs = this.#store.blobs();
+    if (blobs === null) return false;
+    if (blobs.facts(groupId, attachment.sha256) !== null) return true;
+    const state = this.#store.state(groupId);
+    if (state === null || this.isHome(state) || this.#manager === null) return false;
+    try {
+      await Promise.race([this.#fetchFromHome(groupId, attachment.sha256, attachment.size), new Promise<never>((_, reject) => { const timer = setTimeout(() => reject(new Error("timeout")), waitMs); (timer as { unref?: () => void }).unref?.(); })]);
+    } catch { return false; }
+    return blobs.facts(groupId, attachment.sha256) !== null;
+  }
+
+  /** The blobs a post names, read from this engine's store (the engine's own sniffing is what the event records). */
+  #resolveAttachments(groupId: string, inputs: readonly AttachmentInput[]): Attachment[] {
+    if (inputs.length === 0) return [];
+    const blobs = this.#blobStore();
+    return inputs.map(input => {
+      const facts = blobs.facts(groupId, input.sha256);
+      if (facts === null) throw new GroupError("invalid_request", "blob_missing", `Upload the file to this engine first: PUT /groups/${groupId}/blobs/${input.sha256}.`);
+      return attachmentOf(input, facts);
+    });
+  }
+
+  /** Parses the `attachments` of a post request body. */
+  static parseAttachments(value: unknown): AttachmentInput[] { return parsePostedAttachments(value); }
+
+  /** Whether any message that is not removed still carries the blob. */
+  #stillCarried(groupId: string, sha256: string): boolean {
+    const known = this.#reference(groupId, sha256);
+    return known !== null && !known.removed;
+  }
+  #onFileRemoved(event: Extract<GroupEvent, { type: "file.removed" }>): void {
+    try { if (!this.#stillCarried(event.groupId, event.body.sha256)) this.#store.blobs()?.remove(event.groupId, event.body.sha256, "removed"); } catch { /* best effort across engines */ }
+  }
+
+  /**
+   * Removes an attachment from a message (`file.removed`): by its poster (for an Agent's message, the Agent's owner) or an admin. The home logs it
+   * and every replica deletes the blob when it folds the event. On a member engine the removal is a signed proposal to the home (`pending`).
+   */
+  removeFile(accountId: string, groupId: string, messageSeq: number, sha256: string): { eventId: string; state: "removed" | "pending"; replayed: boolean } {
+    const state = this.#own(accountId, groupId);
+    if (!Number.isSafeInteger(messageSeq) || messageSeq < 1 || !/^[0-9a-f]{64}$/u.test(sha256)) throw new GroupError("invalid_request", "invalid_body", "messageSeq and sha256 name the attachment to remove.");
+    const eventId = removalEventId(messageSeq, sha256);
+    if (this.#store.byEventId(groupId, eventId) !== null) return { eventId, state: "removed", replayed: true };
+    if (this.#store.outbox(groupId).some(item => item.eventId === eventId)) return { eventId, state: "pending", replayed: true };
+    const author = this.#human(accountId);
+    const body = { sha256, messageSeq };
+    const refusal = fileRemovalRejection(state, this.#store.event(groupId, messageSeq), false, { author, body });
+    if (refusal !== null) {
+      throw new GroupError(refusal === "not_member" || refusal === "not_poster" ? "not_granted" : refusal === "attachment_not_found" ? "not_found" : "invalid_request", refusal,
+        refusal === "not_poster" ? "Only the person who posted the file, its Agent's owner, or an admin can remove it." : refusal === "attachment_not_found" ? "That message has no such attachment." : refusal === "not_member" ? "You are not a member of this group." : "The removal was refused.");
+    }
+    if (!this.isHome(state)) {
+      const identity = this.#options.engine?.identity;
+      if (identity === undefined) throw new GroupError("unavailable", "no_engine_identity", "This engine has no identity to sign with.");
+      this.#store.enqueue({ groupId, eventId, type: "file.removed", author, body, at: this.#now, sig: signEvent(identity, { groupId, eventId, type: "file.removed", body, author }) });
+      this.#options.activity?.(accountId, { type: "group.changed", groupId });
+      this.#manager?.kick(groupId);
+      return { eventId, state: "pending", replayed: false };
+    }
+    const written = this.#store.append(groupId, current => current === null || current.deleted ? [] : [{ eventId, author, at: this.#now, event: { type: "file.removed", body } }]);
+    this.#emit(accountId, written);
+    return { eventId, state: "removed", replayed: false };
+  }
+
+  /**
+   * The retention sweeper. A blob expires (its bytes go, a tombstone stays) when the newest message that still carries it is older than the group's
+   * retention; an upload no message ever referenced goes after a day; partial uploads nobody continued go after a day.
+   */
+  sweepFiles(now: number = this.#now): { expired: number; orphans: number; partials: number } {
+    const blobs = this.#store.blobs();
+    const out = { expired: 0, orphans: 0, partials: 0 };
+    if (blobs === null) return out;
+    for (const groupId of this.#store.allOpenGroupIds()) {
+      const state = this.#store.state(groupId);
+      if (state === null || state.deleted) continue;
+      const retention = RETENTION_MS[filesOf(state.settings).retention];
+      for (const blob of blobs.held(groupId)) {
+        const known = this.#reference(groupId, blob.sha256);
+        if (known === null) { if (now - blob.storedAt > ORPHAN_GRACE_MS) { blobs.forget(groupId, blob.sha256); out.orphans += 1; } continue; }
+        if (known.removed) { blobs.remove(groupId, blob.sha256, "removed"); continue; }
+        if (retention !== null && now - known.latestAt > retention) { blobs.remove(groupId, blob.sha256, "expired"); out.expired += 1; }
+      }
+      out.partials += blobs.sweepPartials(groupId, ORPHAN_GRACE_MS);
+    }
+    return out;
+  }
+
   // ---- fan-out --------------------------------------------------------------------------------------------------------------
 
   #emit(accountId: string, events: readonly GroupEvent[]): void {
     const changed = new Set<string>();
     for (const event of events) {
+      // G4: a removed file leaves every replica when the removal is folded; a deleted group takes its blobs with it.
+      if (event.type === "file.removed") this.#onFileRemoved(event);
+      if (event.type === "group.deleted") { try { this.#store.blobs()?.removeGroup(event.groupId); } catch { /* best effort */ } }
       for (const listener of [...(this.#listeners.get(event.groupId) ?? [])]) { try { listener(event); } catch { /* one reader never blocks the writer */ } }
       this.#options.activity?.(accountId, { type: "group.activity", groupId: event.groupId, groupSeq: event.seq });
       if (event.type === "pin.proposed" || event.type === "pin.added" || event.type === "pin.rejected" || event.type === "pin.removed") this.#options.activity?.(accountId, { type: "pin.changed", groupId: event.groupId });
@@ -1445,6 +1782,16 @@ export class GroupService {
     for (const groupId of changed) this.#options.activity?.(accountId, { type: "group.changed", groupId });
   }
 }
+
+/** A name a run's inbound files accept: at most 255 UTF-8 bytes, no separators or control characters. */
+function runFileName(name: string, _kind: number): string {
+  let clean = name.replace(/[\\/\u0000-\u001f\u007f]/gu, "_");
+  while (Buffer.byteLength(clean, "utf8") > 200) clean = Array.from(clean).slice(0, -1).join("");
+  return clean === "" ? "file" : clean;
+}
+/** The eventId of the removal of one attachment (deterministic, so a repeated removal is the same event). */
+export const removalEventId = (messageSeq: number, sha256: string): string => `rmfile-${messageSeq}-${sha256.slice(0, 16)}`;
+const sameShas = (stored: readonly Attachment[] | undefined, given: readonly AttachmentInput[]): boolean => JSON.stringify((stored ?? []).map(item => item.sha256)) === JSON.stringify(given.map(item => item.sha256));
 
 function cleanName(value: unknown): string {
   if (typeof value !== "string") throw new GroupError("invalid_request", "invalid_name", "name must be a string.");

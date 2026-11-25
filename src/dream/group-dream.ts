@@ -36,9 +36,14 @@ export interface GroupInfo {
   lastActiveAt: number;
   /** Display handle of a member, for "X said ..." and the report. */
   labelOf?: (ref: MemberRef) => string;
+  /** G4: whether a message the note rests on carries an attachment its poster marked private (the confidentiality gate then holds the note). */
+  attachmentPrivate?: (provenance: GroupProvenance) => boolean;
 }
 /** One model call on the Agent's memory model; null when it failed. Bound to the Agent by the Dream that runs the stage. */
-export type GroupDreamAsk = (input: { system: string; user: string; key: string }) => Promise<string | null>;
+export type GroupDreamAsk = ((input: { system: string; user: string; key: string }) => Promise<string | null>) & {
+  /** Why the last call returned null because the model could not be reached (a failure, not an answer that was no good); null when it did not fail. */
+  lastFailure?: () => string | null;
+};
 export interface GroupDreamPorts {
   /** The group as this Agent sees it; `gone` when the group ended or the Agent is no longer in it. Null when this engine does not know the group. */
   info(groupId: string, agent: { ownerAccountId: string; agentId: string }): GroupInfo | null;
@@ -198,7 +203,7 @@ export class GroupDreamStage {
       const known = store.byL1Entry(info.groupId, entry.candidateId);
       const provenance = meta.get(entry.candidateId)?.provenance ?? null;
       if (known !== null && (known.state !== "held" || (provenance?.at ?? 0) <= known.createdAt)) { if (known.state === "held") { held += 1; byReason[known.holdReason ?? "held"] = (byReason[known.holdReason ?? "held"] ?? 0) + 1; } continue; }
-      const code = codeGates({ text: entry.content, provenance, ownerAccountId: scope.accountId, groupPolicy: info.policy, promote: settings.promote });
+      const code = codeGates({ text: entry.content, provenance, ownerAccountId: scope.accountId, groupPolicy: info.policy, promote: settings.promote, ...(info.attachmentPrivate === undefined ? {} : { attachmentPrivate: info.attachmentPrivate }) });
       const failed = code.find(g => !g.passed);
       if (failed !== undefined) { holdRow(entry, provenance, code, failed.reason ?? failed.gate, null); continue; }
       const cost = Array.from(entry.content).length + 80;
@@ -210,7 +215,14 @@ export class GroupDreamStage {
     let verdicts = new Map<string, GroupVerdict>();
     if (toJudge.length > 0) {
       const user = toJudge.map(item => `${item.id}: ${clip(item.entry.content, CANDIDATE_CLIP)}（出现于 ${new Set(item.provenance?.days ?? []).size} 天、${new Set(item.provenance?.chains ?? []).size} 个回合链；${(item.provenance?.authors ?? []).some(a => a.kind === "human" && a.accountId === scope.accountId) ? "有所有者本人的发言" : "只有别人的发言"}）`).join("\n");
-      verdicts = parseVerdicts(await ask({ system: GROUP_PROMOTION_INSTRUCTION, user, key: `promote:${info.groupId}` }));
+      const answer = await ask({ system: GROUP_PROMOTION_INSTRUCTION, user, key: `promote:${info.groupId}` });
+      const failure = answer === null ? ask.lastFailure?.() ?? null : null;
+      if (failure !== null) {
+        // No judge, no verdict: the notes stay in the notebook for the next pass (they are not held as if they had been judged) and the report says why.
+        skipped.push({ groupId: info.groupId, groupName: info.name, reason: "judge_unavailable", detail: failure });
+        return this.#sectionOf(l2, scope.accountId, info, reportId, held, byReason, consolidated);
+      }
+      verdicts = parseVerdicts(answer);
     }
     const labelsOf = (p: GroupProvenance | null): string[] => (p?.authors ?? []).filter(a => !(a.kind === "human" && a.accountId === scope.accountId)).map(a => info.labelOf?.(a) ?? (a.kind === "human" ? a.accountId : a.agentId));
     for (const item of toJudge) {
@@ -225,7 +237,7 @@ export class GroupDreamStage {
       // `promote: auto`: only the low-risk kinds go straight into probation; the rest wait in the report for the owner.
       if (autoApproves(settings.promote, evaluation.kind, evaluation.partition)) {
         const stored = store.byL1Entry(info.groupId, item.entry.candidateId)!;
-        const result = promoteCandidate(l2, stored, { ...scope, mode: "probation", groupPolicy: info.policy, promote: settings.promote, now, authorLabels: labelsOf(item.provenance) });
+        const result = promoteCandidate(l2, stored, { ...scope, mode: "probation", groupPolicy: info.policy, promote: settings.promote, now, ...(info.attachmentPrivate === undefined ? {} : { attachmentPrivate: info.attachmentPrivate }), authorLabels: labelsOf(item.provenance) });
         if (result.ok) { store.upsert({ ...stored, state: "probation", auto: true, l2EntryId: result.entryId }); store.setState(stored.candidateId, "probation", now, result.entryId); }
       }
     }

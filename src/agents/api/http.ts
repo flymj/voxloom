@@ -10,7 +10,7 @@ import { BUILD_INFO } from "../../build-info.ts";
 import { changeToolViews } from "../../control/discovery.ts";
 import { ownerFieldsProblem } from "../../control/owner-fields.ts";
 import { McpToolError, MCP_MAX_REQUEST_BYTES, optionalInteger, parseAgentRef, requireRevision, requireString, taskPayload, type McpPrincipal } from "../../control/catalog.ts";
-import { cancelTaskView, decideTaskApproval, isTerminalTask, listAgentPayloads, parseSubmitFiles, submitTask, type AgentListContext } from "../../control/task-ops.ts";
+import { cancelTaskView, decideTaskApproval, isTerminalTask, listAgentPayloads, parseRunImages, parseSubmitFiles, submitTask, type AgentListContext } from "../../control/task-ops.ts";
 import { readBoundedBody } from "../../mcp/inbound/http.ts";
 import type { ModelReasoningInfo } from "../../mcp/inbound/models.ts";
 import { apiThreadOf, API_CONVERSATION_ID } from "../../accounts/personal-tools/api-conversation.ts";
@@ -118,6 +118,13 @@ export interface AgentApiOptions {
 /** Requests of the bundle upload routes carry up to 72 MiB; the console's small body cap must not apply to them. */
 export const isAgentBundleUpload = (request: Request, pathname: string): boolean =>
   request.method === "POST" && (pathname === `${AGENT_API_PATH}/bundles/preview` || pathname === `${AGENT_API_PATH}/bundles/import`);
+
+/** `POST /runs` may carry images (`runImages`): 8 of 8 MiB, 20 MiB in all, as base64 in JSON. */
+export const RUN_REQUEST_MAX_BYTES = 32 * 1024 * 1024;
+
+/** G4: a range of a group blob is up to 8 MiB of raw bytes; it streams to the blob store and must not pass the console's small JSON cap. */
+export const isGroupBlobUpload = (request: Request, pathname: string): boolean =>
+  request.method === "PUT" && new RegExp(`^${AGENT_API_PATH}/groups/[A-Za-z0-9_-]{1,64}/blobs/[0-9a-f]{64}$`, "u").test(pathname);
 
 const SECURITY_HEADERS = { "cache-control": "no-store", "x-content-type-options": "nosniff" } as const;
 const json = (body: unknown, status = 200): Response => Response.json(body, { status, headers: SECURITY_HEADERS });
@@ -552,15 +559,15 @@ export class AgentApiHttp {
     return json({ items: activityItems(page.steps), nextAfter: page.nextAfter, hasMore: page.hasMore, agentCalls });
   }
 
-  private async body(request: Request, allowed: readonly string[]): Promise<Record<string, unknown>> {
+  private async body(request: Request, allowed: readonly string[], maxBytes: number = MCP_MAX_REQUEST_BYTES): Promise<Record<string, unknown>> {
     if (request.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json") {
       throw new AgentApiError("unsupported_media_type", "application/json is required.");
     }
     const declared = Number(request.headers.get("content-length") ?? "0");
-    if (Number.isFinite(declared) && declared > MCP_MAX_REQUEST_BYTES) throw new AgentApiError("payload_too_large", "Request body is too large.");
+    if (Number.isFinite(declared) && declared > maxBytes) throw new AgentApiError("payload_too_large", "Request body is too large.");
     let parsed: unknown;
     try {
-      const bytes = await readBoundedBody(request, MCP_MAX_REQUEST_BYTES);
+      const bytes = await readBoundedBody(request, maxBytes);
       if (bytes === null) throw new AgentApiError("payload_too_large", "Request body is too large.");
       parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
     } catch (error) {
@@ -677,7 +684,7 @@ export class AgentApiHttp {
   }
 
   private async create(request: Request, principal: McpPrincipal): Promise<Response> {
-    const body = await this.body(request, ["agent", "input", "idempotencyKey", "context", "files", "conversation"]);
+    const body = await this.body(request, ["agent", "input", "idempotencyKey", "context", "files", "images", "conversation"], RUN_REQUEST_MAX_BYTES);
     if (!isRecord(body.agent)) throw new AgentApiError("invalid_request", "agent must be {ownerAccountId, agentId}.");
     rejectUnknown(body.agent, ["ownerAccountId", "agentId"]);
     const ref = parseAgentRef(body.agent);
@@ -692,8 +699,13 @@ export class AgentApiHttp {
     // The Runtime refuses larger task input; say so as a size error rather than a generic invalid request.
     if (Buffer.byteLength(rendered, "utf8") > AGENT_API_LIMITS.renderedInputMaxBytes) throw new AgentApiError("payload_too_large", "Input and context exceed the task input limit.");
     const uploads = parseSubmitFiles(body.files);
+    const images = parseRunImages(body.images);
+    // An image reaches the model only if the model takes images; saying so now is better than a run that fails (or silently drops the picture).
+    if (images.length > 0 && !this.options.service.agentTakesImages(principal.userId, ref)) {
+      throw new AgentApiError("invalid_request", "This Agent's model does not take images. Choose a model that supports image input for the Agent, or describe the picture in text.", "model_no_vision");
+    }
     const context = this.options.context(principal);
-    const view = await submitTask(this.options.service, context.agents, principal, { ref, input: rendered, idempotencyKey, uploads, ...(conversation === undefined ? {} : { conversation }), ...(principal.preset === "management" ? { management: true as const } : {}) });
+    const view = await submitTask(this.options.service, context.agents, principal, { ref, input: rendered, idempotencyKey, uploads, ...(images.length === 0 ? {} : { images }), ...(conversation === undefined ? {} : { conversation }), ...(principal.preset === "management" ? { management: true as const } : {}) });
     return json({ run: this.run(view, principal.userId) }, 201);
   }
 

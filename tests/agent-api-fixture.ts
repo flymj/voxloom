@@ -34,6 +34,8 @@ interface FixtureOptions {
   sshA2aIngress?: FixtureOptions["a2aIngress"];
   port?: number;
   codingModels?: Array<Record<string, unknown>>;
+  /** The fixture's model declares image input (`image_input`), so a run may carry images. */
+  vision?: boolean;
 }
 
 export async function fixture(options: FixtureOptions = {}) {
@@ -81,7 +83,7 @@ export async function fixture(options: FixtureOptions = {}) {
     mkdirSync(join(leafPaths.root, "runtime"), { recursive: true });
     writeFileSync(join(leafPaths.root, "runtime", "runtime-models.json"), JSON.stringify({
       providers: { shared: { base_url: "http://127.0.0.1:9/p/shared", api_key: "secret-key" } },
-      catalog: { "shared:gpt-x": { provider: "shared", model: "gpt-x", label: "GPT X", capabilities: ["text_generation"] } },
+      catalog: { "shared:gpt-x": { provider: "shared", model: "gpt-x", label: "GPT X", capabilities: options.vision === true ? ["text_generation", "image_input"] : ["text_generation"] } },
     }));
     leaves.set(session.user.userId, { origin: leaf.origin, token: leaf.token, root: leafPaths.root, models });
   }
@@ -90,7 +92,7 @@ export async function fixture(options: FixtureOptions = {}) {
   mkdirSync(paths.runtimeDataDir, { recursive: true });
   writeFileSync(join(paths.runtimeDataDir, "runtime-models.json"), JSON.stringify({
     schema_version: "flyclaw.runtime.models.v1", providers: { shared: { label: "Shared" } },
-    catalog: { "shared:gpt-x": { id: "shared:gpt-x", provider: "shared", label: "Shared", capabilities: ["text_generation"] } },
+    catalog: { "shared:gpt-x": { id: "shared:gpt-x", provider: "shared", label: "Shared", capabilities: options.vision === true ? ["text_generation", "image_input"] : ["text_generation"] } },
   }));
   const gateway: llmGateway.ModelGateway = {
     async *astream(request) {
