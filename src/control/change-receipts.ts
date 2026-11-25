@@ -21,7 +21,7 @@ export interface AppliedReceipt {
 
 const SUMMARY: Record<string, string> = {
   create_agent: "创建 Agent", update_agent: "修改 Agent 配置", publish_agent: "发布 Agent", export_agent_to_operator: "把 Agent 导出给 operator",
-  add_mcp_server: "添加 MCP 服务", add_mcp_server_with_headers: "添加含密钥请求头 MCP 服务", add_stdio_mcp_server: "添加本地 stdio MCP 服务", add_oauth_mcp_server: "添加 OAuth MCP 服务", start_mcp_oauth: "发起 MCP OAuth 登录", update_mcp_server: "修改 MCP 服务配置", connect_account: "处理账号连接", control_loop: "控制持续任务", open_conversation: "打开会话",
+  add_mcp_server: "添加 MCP 服务", add_mcp_server_with_headers: "添加含密钥请求头 MCP 服务", add_stdio_mcp_server: "添加本地 stdio MCP 服务", rotate_mcp_server_credentials: "更换 MCP 服务凭据", add_oauth_mcp_server: "添加 OAuth MCP 服务", start_mcp_oauth: "发起 MCP OAuth 登录", update_mcp_server: "修改 MCP 服务配置", connect_account: "处理账号连接", control_loop: "控制持续任务", open_conversation: "打开会话",
   import_a2a_agent: "导入外部 A2A Agent", import_a2a_agent_with_key: "导入外部 A2A Agent（带密钥）",
   refresh_a2a_agent: "刷新外部 A2A Agent 信息", revoke_a2a_invite: "吊销 A2A 邀请",
   attach_agent_skills: "为 Agent 启用技能", detach_agent_skills: "从 Agent 卸载技能", install_library_skill: "将技能安装到技能库", update_library_skill: "更新技能库技能", remove_library_skill: "从技能库删除技能",

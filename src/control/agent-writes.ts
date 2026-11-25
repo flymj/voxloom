@@ -54,6 +54,8 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
   if (principal.anonymous === true || principal.userId === "") return toolError("auth_required", "An authenticated principal is required.");
   if (principal.userId !== deps.ownerAccountId) return toolError("forbidden", "The principal does not match this account.");
   if (name === "create_agent") {
+    // `placement` belongs to an owner-approved proposal; a direct create has nowhere to put it and must not silently ignore it.
+    if (args.placement !== undefined) throw new McpToolError("invalid_arguments", "placement applies only to a proposed Agent that the owner approves.");
     const displayName = requireString(args.name, "name", 1, 120);
     const model = optionalString(args.model, "model", 1, 200);
     const instructions = optionalString(args.instructions, "instructions", 1, 64_000);

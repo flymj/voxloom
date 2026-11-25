@@ -24,7 +24,7 @@ test("the contract lists the closed error set and the owner-door routes", () => 
   const contract = buildAgentApiContract();
   expect(contract.errors.map(item => item.code)).toEqual([
     "confirmation_mismatch", "confirmation_required", "conversation_busy", "events_expired", "idempotency_conflict", "internal_error", "invalid_request", "method_not_allowed", "not_found",
-    "not_granted", "payload_too_large", "revision_conflict", "scope_required", "unauthorized", "unavailable", "unsupported_media_type",
+    "not_granted", "payload_too_large", "placement_elsewhere", "revision_conflict", "scope_required", "unauthorized", "unavailable", "unsupported_media_type",
   ]);
   expect(contract.routes.filter(route => !route.auth).map(route => route.path)).toEqual(["/meta"]);
   expect(contract.runViewKeys).toContain("taskId");

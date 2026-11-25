@@ -3,7 +3,7 @@ export type { ErrorCode } from "./constants.ts";
 export { AgentApiError } from "./errors.ts";
 export { createAgentClient, MAX_STREAM_FAILURES } from "./client.ts";
 export type { AgentClientOptions } from "./client.ts";
-export { checkCompatible, conversation, run, subscribeAccountEvents, supportsA2aImport, supportsAccountEvents, supportsA2aInvites, supportsActivity, supportsBundles, supportsChangeFields, supportsChanges, supportsConversations, supportsGroups, supportsHostApprovals, supportsLibrarySkills, supportsManagement, supportsMcpOAuth, supportsModels, supportsProviders, supportsSchedules } from "./run.ts";
+export { checkCompatible, conversation, run, subscribeAccountEvents, supportsA2aImport, supportsAccountEvents, supportsA2aInvites, supportsActivity, supportsBundles, supportsChangeFields, supportsChanges, supportsConversations, supportsGroups, supportsHostApprovals, supportsLibrarySkills, supportsManagement, supportsMcpOAuth, supportsModels, supportsPlacement, supportsProviders, supportsSchedules } from "./run.ts";
 export type { Conversation, RunHandle } from "./run.ts";
 export { createSseParser, readSse } from "./sse.ts";
 export type { SseMessage } from "./sse.ts";

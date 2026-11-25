@@ -50,6 +50,8 @@ export interface SelfApprovalItemView {
   after: string;
 }
 export interface SelfApprovalView {
+  /** Opaque machine name the proposer named for a new Agent; the engine never interprets it. Approving here without `placement: "here"` is refused (`placement_elsewhere`). */
+  placement?: string;
   approvalId: string;
   requestId: string;
   kind: SelfApprovalKind;
@@ -78,7 +80,7 @@ export interface FrozenControlCall {
   fields?: ChangeField[];
 }
 /** One input the owner supplies when approving a Change. The value is never part of any record or view. */
-export interface ChangeField { name: string; label: string; secret: true }
+export interface ChangeField { name: string; label: string; secret: true; kind?: "file" }
 export interface FrozenSelfChange {
   kind: SelfApprovalKind;
   /** Present exactly for kind `control_tool`; such a change needs no classifier items. */
@@ -88,6 +90,8 @@ export interface FrozenSelfChange {
   items: AgentChangeItem[];
   /** True when this change also installed a skill package in the same call (wording of the DingTalk confirmation only). */
   installed?: boolean;
+  /** `agent_create` only: opaque machine name from the proposer. */
+  placement?: string;
 }
 /** What a channel shows the requester for a pending approval. Owner-private: carries the reply code, never part of a view. */
 export interface SelfApprovalConfirmation { approvalId: string; kind: SelfApprovalKind; summary: string; code: string; revision: number; expiresAt: number;
@@ -134,6 +138,8 @@ export interface ChangeView {
   /** The Agent this change targets, when there is one; absent for platform tools. */
   agent?: { ownerAccountId: string; agentId: string };
   fields: ChangeField[];
+  /** Present when the proposal names a machine: a client that owns other machines acts on it; this engine refuses to create the Agent unless decided with `placement: "here"`. */
+  placement?: string;
   tier: "direct" | "confirm";
   state: SelfApprovalState;
   digest: string;
@@ -156,14 +162,14 @@ export interface SelfApprovalApply {
   control?: FrozenControlCall;
 }
 /** `fields_required`: a Change with fields is decided only where the owner can supply them. `invalid_fields`: the supplied values do not fit what it asks for. `standing_not_eligible`: `approve_always` on a change whose class may never be standing-approvable. */
-export type SelfApprovalErrorCode = "not_found" | "conflict" | "fields_required" | "invalid_fields" | "standing_not_eligible";
+export type SelfApprovalErrorCode = "not_found" | "conflict" | "fields_required" | "invalid_fields" | "standing_not_eligible" | "placement_elsewhere";
 export class SelfApprovalError extends Error {
   constructor(readonly code: SelfApprovalErrorCode) { super(code); this.name = "SelfApprovalError"; }
 }
 
 const LABELS: Record<string, string> = {
   displayName: "显示名称", serviceProfile: "服务简介", instructions: "指令", modelId: "模型", memoryModelId: "记忆模型", backupModelId: "备用模型",
-  thinkingEffort: "思考强度", knowloomKbs: "知识库", skills: "技能", mcpServers: "MCP 服务", limits: "额度", pzoneAccess: "P-Zone 访问",
+  placement: "放置位置", thinkingEffort: "思考强度", knowloomKbs: "知识库", skills: "技能", mcpServers: "MCP 服务", limits: "额度", pzoneAccess: "P-Zone 访问",
 };
 /** The outcome of an applied model-origin Change decided after its run ended: the write is done, the run was not told. */
 const APPLIED_RUN_ENDED = "你已批准，操作已执行；提议它的运行已结束，没有收到通知。";
@@ -240,7 +246,7 @@ function confirmationOf(record: Record_): SelfApprovalConfirmation {
     const index = record.items.findIndex(item => item.key === SHARED_INSTRUCTIONS_FIELD);
     if (index >= 0) summary += `\n\n${record.texts[index] ?? record.items[index]!.after}\n\n`;
   }
-  return { approvalId: record.approvalId, kind: record.kind, summary, code: record.code, revision: record.revision, expiresAt: record.expiresAt, needsFields: record.fields.length > 0 };
+  return { approvalId: record.approvalId, kind: record.kind, summary, code: record.code, revision: record.revision, expiresAt: record.expiresAt, needsFields: record.fields.length > 0 || record.placement !== undefined };
 }
 
 function canonical(value: unknown): string {
@@ -320,12 +326,12 @@ export class SelfApprovals {
     const origin = input.origin ?? "model";
     const time = this.#now();
     this.#sweep(time);
-    const fields: ChangeField[] = (control?.fields ?? []).slice(0, OWNER_FIELDS_MAX).map(field => ({ name: field.name, label: field.label.replace(CONTROL, " ").slice(0, 80), secret: true as const }));
+    const fields: ChangeField[] = (control?.fields ?? []).slice(0, OWNER_FIELDS_MAX).map(field => ({ name: field.name, label: field.label.replace(CONTROL, " ").slice(0, 80), secret: true as const, ...(field.kind === "file" ? { kind: "file" as const } : {}) }));
     const patchJson = JSON.stringify(input.change.patch);
     for (const record of this.#records.values()) {
       if (record.userId === input.userId && record.requestId === input.requestId && record.state === "pending" && time < record.expiresAt
         && record.agentId === input.agentId && record.agentRevision === input.change.expectedRevision && JSON.stringify(record.patch) === patchJson
-        && JSON.stringify(record.control ?? null) === JSON.stringify(control ?? null)) return this.#view(record);
+        && JSON.stringify(record.control ?? null) === JSON.stringify(control ?? null) && (record.placement ?? null) === (input.change.placement ?? null)) return this.#view(record);
     }
     // At a cap the oldest ENDED record goes first: a Change still waiting for the owner is only dropped when nothing else can be.
     if (origin === "app") {
@@ -341,8 +347,10 @@ export class SelfApprovals {
     }
     let code = newMcpConfirmationCode();
     while ([...this.#records.values()].some(record => record.requestId === input.requestId && record.state === "pending" && record.code === code)) code = newMcpConfirmationCode();
-    const items = control !== undefined ? renderControlItems(control) : renderChangeItems(input.change.items);
-    const texts = control !== undefined ? fullControlTexts(control, items) : fullChangeTexts(input.change.items, items);
+    const placement = input.change.kind === "agent_create" && typeof input.change.placement === "string" && input.change.placement !== "" ? input.change.placement.replace(CONTROL, " ").trim().slice(0, 80) : undefined;
+    const classified = placement === undefined ? input.change.items : [...input.change.items, { key: "placement", field: "placement", tier: "confirm" as const, before: null, after: placement }];
+    const items = control !== undefined ? renderControlItems(control) : renderChangeItems(classified);
+    const texts = control !== undefined ? fullControlTexts(control, items) : fullChangeTexts(classified, items);
     const summary = summarize(input.change, items);
     const tool = input.tool ?? (input.change.kind === "control_tool" ? control!.tool : "update_agent");
     const record: Record_ = {
@@ -351,9 +359,10 @@ export class SelfApprovals {
       agentRevision: input.change.expectedRevision, items, createdAt: time, expiresAt: time + SELF_APPROVAL_TTL_MS, outcome: null,
       userId: input.userId, ownerAccountId: input.ownerAccountId, agentId: input.agentId, patch: structuredClone(input.change.patch), confirmKeys,
       ...(control === undefined ? {} : { control: structuredClone(control) }),
+      ...(placement === undefined ? {} : { placement }),
       fields, origin, tool, tier: "confirm", texts, undoStale: false, undoneAt: null, endedAt: null,
       // The digest covers the frozen arguments and the field declarations; the values are not known yet and never will be stored.
-      digest: changeDigest({ kind: input.change.kind, tool, summary, agentId: input.agentId, expectedRevision: input.change.expectedRevision, items, texts, patch: input.change.patch, args: control?.args ?? null, ...(fields.length === 0 ? {} : { fields }) }),
+      digest: changeDigest({ kind: input.change.kind, tool, summary, agentId: input.agentId, expectedRevision: input.change.expectedRevision, items, texts, patch: input.change.patch, args: control?.args ?? null, ...(fields.length === 0 ? {} : { fields }), ...(placement === undefined ? {} : { placement }) }),
     };
     this.#records.set(record.approvalId, record);
     // A pending Change that cannot be stored would vanish at the next restart: refuse it now instead.
@@ -514,11 +523,14 @@ export class SelfApprovals {
    * The owner's decision. Throws `conflict` unless the record is pending, unexpired and `expectedRevision` is its current CAS
    * revision. Approve returns what to write (the record is then `approved` until {@link finish}); reject ends it.
    */
-  decide(userId: string, requestId: string, approvalId: string, expectedRevision: number, decision: "approve" | "reject" | "approve_always", supplied?: Record<string, string>): SelfApprovalApply | null {
+  decide(userId: string, requestId: string, approvalId: string, expectedRevision: number, decision: "approve" | "reject" | "approve_always", supplied?: Record<string, string>, placement?: "here"): SelfApprovalApply | null {
     const record = this.#records.get(approvalId);
     if (record === undefined || record.userId !== userId || record.requestId !== requestId) throw new SelfApprovalError("not_found");
     this.#expire(record, this.#now());
     if (record.state !== "pending" || record.revision !== expectedRevision) throw new SelfApprovalError("conflict");
+    // A proposal placed on another machine is never created here by a plain approval: the client that owns the other machines rejects it
+    // here and creates it there, or decides again with the explicit override.
+    if (record.placement !== undefined && decision !== "reject" && placement !== "here") throw new SelfApprovalError("placement_elsewhere");
     // "approve_always" is only offered for low-risk, Agent-scoped classes; anything else keeps its one-off card.
     if (decision === "approve_always" && !this.#standingEligible(record)) throw new SelfApprovalError("standing_not_eligible");
     // The values are checked here and dropped: the record keeps only what the owner was asked for. A Change with fields cannot be approved
@@ -604,7 +616,7 @@ export class SelfApprovals {
       changeId: record.approvalId, origin: record.origin, ...(record.origin === "model" ? { runId: record.requestId } : {}), tool: record.tool, summary: record.summary,
       ...(record.agentId === "" ? {} : { agent: { ownerAccountId: record.ownerAccountId, agentId: record.agentId } }),
       items: record.items.map((item, index) => ({ key: item.key, field: item.field, label: item.label, action: item.action, before: item.before, after: item.after, ...(record.texts[index] === undefined ? {} : { text: record.texts[index]! }) })),
-      fields: record.fields.map(field => ({ ...field })), tier: record.tier, state: record.state, digest: record.digest, createdAt: record.createdAt, expiresAt: record.expiresAt,
+      fields: record.fields.map(field => ({ ...field })), ...(record.placement === undefined ? {} : { placement: record.placement }), tier: record.tier, state: record.state, digest: record.digest, createdAt: record.createdAt, expiresAt: record.expiresAt,
       undoable: record.undo !== undefined && record.state === "applied" && !record.undoStale && record.undoneAt === null,
       undoneAt: record.undoneAt, outcome: record.outcome, ...(record.failureCode === undefined ? {} : { failure: { code: record.failureCode } }),
       standingEligible: this.#standingEligible(record),
@@ -619,6 +631,7 @@ export class SelfApprovals {
   }
   #view(record: Record_): SelfApprovalView {
     return { approvalId: record.approvalId, requestId: record.requestId, kind: record.kind, state: record.state, revision: record.revision,
+      ...(record.placement === undefined ? {} : { placement: record.placement }),
       agentRevision: record.agentRevision, items: record.items.map((item, index) => ({ ...item,
         ...(record.control?.tool === SET_SHARED_INSTRUCTIONS && item.key === SHARED_INSTRUCTIONS_FIELD && record.texts[index] !== undefined ? { after: record.texts[index]! } : {}),
       })), createdAt: record.createdAt, expiresAt: record.expiresAt, outcome: record.outcome,

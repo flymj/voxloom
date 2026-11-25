@@ -225,3 +225,19 @@ test("items carry stable key and field, a change names its Agent, and a refusal 
   expect(contract.errorBody).toEqual({ keys: ["code", "message"], optionalKeys: ["details"], detailsKeys: ["toolCode"] });
   expect(contract.changes.itemKeys).toEqual(["action", "after", "before", "field", "key", "label"]);
 });
+
+test("a decision's placement must be exactly \"here\"; a rejection must not carry one; a change with no placement ignores \"here\"", async () => {
+  const f = await operator();
+  const made = (await f.api(f.token, "POST", "/changes", { tool: "add_model_provider", args })).body.change;
+  expect(made.placement).toBeUndefined();
+  const decide = (body: Record<string, unknown>) => f.api(f.token, "POST", `/changes/${made.changeId}`, { digest: made.digest, ...body });
+  for (const bad of [{ decision: "approve", placement: "lab", fields: { apiKey: CANARY } }, { decision: "approve", placement: 1, fields: { apiKey: CANARY } }, { decision: "reject", placement: "here" }]) {
+    const out = await decide(bad);
+    expect([out.status, out.body.code]).toEqual([400, "invalid_request"]);
+  }
+  expect((await decide({ decision: "approve", placement: "here", fields: { apiKey: CANARY } })).body.change.state).toBe("applied");
+  const contract = JSON.parse(readFileSync(join(import.meta.dir, "..", "docs/contracts/voxloom-agent-api.v1.json"), "utf8"));
+  expect(contract.changes.decideFields).toContain("placement");
+  expect(contract.errors.map((item: { code: string }) => item.code)).toContain("placement_elsewhere");
+  expect(contract.capabilities.agentPlacement).toBe(true);
+});

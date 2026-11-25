@@ -8,6 +8,7 @@ import { AGENT_API_CHANGES } from "../agents/api/contract.ts";
 import { readAccountIntegrationSettings } from "../config/account-integrations.ts";
 import { secretRules } from "../knowledge/memory-lifecycle.ts";
 import { CONTROL_TOOLS, toolError, type ControlToolSpec, type OwnerField, type ToolOutcome } from "./catalog.ts";
+import { rotateMcpProposal } from "./mcp-rotate-tool.ts";
 import { checkModelProviderArgs, modelProviderProposal, rotateProviderKeyProposal } from "./model-provider-tool.ts";
 import { checkMcpTokenArgs, mcpTokenProposal } from "./mcp-token-tool.ts";
 import { checkImportA2aArgs, importA2aProposal } from "./a2a-tools.ts";
@@ -21,6 +22,8 @@ import { tOneProposal } from "./t-one-model-provider.ts";
 import type { ControlContext, ControlProposal } from "./execute.ts";
 
 export const OWNER_FIELD_VALUE_MAX_CHARS: number = AGENT_API_CHANGES.fieldValueMaxChars;
+/** A `kind: "file"` field holds the content of a credential file: at most this many bytes. */
+export const OWNER_FILE_VALUE_MAX_BYTES: number = AGENT_API_CHANGES.fileValueMaxBytes;
 export const OWNER_FIELDS_MAX: number = AGENT_API_CHANGES.fieldsMax;
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -38,11 +41,11 @@ export const fieldsForToolArgs = (
   args: Record<string, unknown>,
 ): OwnerField[] => {
   const source = spec.fields !== undefined && spec.fields.length > 0 ? spec.fields : (spec.dynamicFields?.(args) ?? []);
-  return source.map(field => ({ name: field.name, label: field.label, secret: true as const }));
+  return source.map(field => ({ name: field.name, label: field.label, secret: true as const, ...(field.kind === "file" ? { kind: "file" as const } : {}) }));
 };
 
 /** The declarations the host freezes with a Change: copied from the catalog, never from a caller. */
-export const declaredFields = (spec: Pick<ControlToolSpec, "fields">): OwnerField[] => (spec.fields ?? []).map(field => ({ name: field.name, label: field.label, secret: true as const }));
+export const declaredFields = (spec: Pick<ControlToolSpec, "fields">): OwnerField[] => (spec.fields ?? []).map(field => ({ name: field.name, label: field.label, secret: true as const, ...(field.kind === "file" ? { kind: "file" as const } : {}) }));
 
 /**
  * Whether a model's or an app's arguments try to carry the secret: a property named like a declared field (any case, any `_`/`-`), or,
@@ -62,6 +65,8 @@ export function secretInArguments(
     declared.add("bearertoken");
   }
   if (spec.name === "add_stdio_mcp_server") {
+    declared.add("secretfilecontent");
+    declared.add("secretfilecontents");
     declared.add("secretenv");
     declared.add("secretenvs");
     declared.add("bearertoken");
@@ -105,7 +110,7 @@ export const fieldsToolNames = (): string[] => CONTROL_TOOLS.filter(tool => (too
 export const SECRET_ARGUMENT_MESSAGE = "A secret such as an API key is never an argument and must not appear in a message. Call again without it: the owner types it into the approval form in the app.";
 
 /** Why a set of supplied values is not exactly what the Change asks for (names only, never a value); null when it fits. */
-export function ownerFieldsProblem(declared: readonly { name: string }[], supplied: unknown): string | null {
+export function ownerFieldsProblem(declared: readonly { name: string; kind?: "file" | undefined }[], supplied: unknown): string | null {
   if (!isRecord(supplied)) return "fields must be an object of name to value.";
   const names = Object.keys(supplied);
   const unknown = names.find(name => !declared.some(field => field.name === name));
@@ -114,6 +119,11 @@ export function ownerFieldsProblem(declared: readonly { name: string }[], suppli
     const value = supplied[field.name];
     if (value === undefined) return `${field.name} is required.`;
     if (typeof value !== "string") return `${field.name} must be a string.`;
+    if (field.kind === "file") {
+      // A file's content is multi-line text up to its own, larger bound (bytes), and is never trimmed or reflowed.
+      if (value.trim() === "" || value.includes("\0") || Buffer.byteLength(value, "utf8") > OWNER_FILE_VALUE_MAX_BYTES) return `${field.name} must be 1-${OWNER_FILE_VALUE_MAX_BYTES} bytes of text.`;
+      continue;
+    }
     if (value.trim() === "" || Array.from(value).length > OWNER_FIELD_VALUE_MAX_CHARS) return `${field.name} must be 1-${OWNER_FIELD_VALUE_MAX_CHARS} characters.`;
   }
   return null;
@@ -156,6 +166,7 @@ const PREPARE: Record<string, (args: Record<string, unknown>, context: ControlCo
     const checked = checkAddStdioMcpArgs(args);
     return checked.ok ? mcpStdioProposal(checked.value) : checked.error;
   },
+  rotate_mcp_server_credentials: (args, context) => rotateMcpProposal(args, context),
   import_a2a_agent_with_key: (args) => {
     const checked = checkImportA2aArgs(args);
     return checked.ok ? importA2aProposal(checked.value, true) : checked.error;
@@ -202,6 +213,19 @@ const PREPARE: Record<string, (args: Record<string, unknown>, context: ControlCo
   },
 };
 
+/** Rotation: the fields are the server's own secret slots, which only the host can read, so the proposal is built before the fields are known. */
+function gateRotateMcp(spec: ControlToolSpec, args: Record<string, unknown>, context: ControlContext): ToolOutcome | null {
+  if (context.ownerConfirmed === true && context.ownerFields !== undefined) return null;
+  const channel = context.principal.channel;
+  if (channel !== "chat" && channel !== "app") return toolError("fields_required", "This operation needs a value only the owner can supply; finish it in the app.");
+  if (secretInArguments(spec, args, channel === "chat") !== null) return toolError("secret_detected", SECRET_ARGUMENT_MESSAGE);
+  const prepared = rotateMcpProposal(args, context);
+  if (!("tool" in prepared)) return prepared;
+  const fields = fieldsForToolArgs(spec, prepared.args);
+  if (fields.length === 0) return toolError("internal_error", "The operation could not be completed.");
+  return toolError("confirmation_required", "This change needs the owner's approval and a value only they can supply. It is applied after they finish it in the app; do not repeat the call.", { proposal: { ...prepared, fields } });
+}
+
 /**
  * The door rule for a tool with owner fields. From a chat or an app, without the owner's values: refuse a call that carries the secret,
  * otherwise hold it as `confirmation_required` with a proposal that lists the fields. With the owner's approval and values: go on.
@@ -210,6 +234,7 @@ const PREPARE: Record<string, (args: Record<string, unknown>, context: ControlCo
 export function gateOwnerFields(name: string, args: Record<string, unknown>, context: ControlContext): ToolOutcome | null {
   const spec = fieldsToolSpec(name);
   if (spec === null) return null;
+  if (name === "rotate_mcp_server_credentials") return gateRotateMcp(spec, args, context);
   const resolvedFields = fieldsForToolArgs(spec, args);
   if (resolvedFields.length === 0) {
     // Dynamic-field tools with no secret fields requested (e.g., add_stdio_mcp_server without secretEnvNames)

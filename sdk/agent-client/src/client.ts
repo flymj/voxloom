@@ -269,7 +269,7 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
       return (await json<{ changes: ChangeInfo[] }>(`/changes${text === "" ? "" : `?${text}`}`)).changes;
     },
     getChange: async (id) => (await json<{ change: ChangeInfo }>(`/changes/${encodeURIComponent(id)}`)).change,
-    decideChange: async (id, input) => (await json<{ change: ChangeInfo }>(`/changes/${encodeURIComponent(id)}`, { method: "POST", body: { decision: input.decision, digest: input.digest, ...(input.fields === undefined ? {} : { fields: input.fields }) } })).change,
+    decideChange: async (id, input) => (await json<{ change: ChangeInfo }>(`/changes/${encodeURIComponent(id)}`, { method: "POST", body: { decision: input.decision, digest: input.digest, ...(input.fields === undefined ? {} : { fields: input.fields }), ...(input.placement === undefined ? {} : { placement: input.placement }) } })).change,
     listChangeTools: async () => (await json<{ tools: ChangeTool[] }>("/changes/tools")).tools,
     undoChange: async (id) => await json<{ change: ChangeInfo; agentRevision: number | null }>(`/changes/${encodeURIComponent(id)}/undo`, { method: "POST" }),
     listLibrarySkills: async () => (await json<{ skills: LibrarySkill[] }>("/skills")).skills,

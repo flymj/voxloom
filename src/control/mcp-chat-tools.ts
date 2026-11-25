@@ -1,5 +1,6 @@
 import {
   FORBIDDEN_MCP_HEADERS,
+  MCP_SECRET_FILE_NAME_PATTERN,
   MCP_SERVER_ID_PATTERN,
   MCP_TOOL_LEVELS,
   isReservedMcpEnvName,
@@ -192,11 +193,13 @@ export interface McpStdioArgs {
   cwd?: string;
   env?: Record<string, string>;
   secretEnvNames: string[];
+  /** Credential files: the model names each (`name`) and the variable that points to it (`env`); never a path or content. */
+  secretFiles: Array<{ name: string; env: string }>;
   readOnly: boolean;
   timeoutMs?: number;
 }
 
-const STDIO_ALLOWED = new Set(["serverId", "label", "command", "args", "cwd", "env", "secretEnvNames", "readOnly", "timeoutMs"]);
+const STDIO_ALLOWED = new Set(["serverId", "label", "command", "args", "cwd", "env", "secretEnvNames", "secretFiles", "readOnly", "timeoutMs"]);
 
 export const envFieldName = (envName: string): string => `env:${envName}`;
 
@@ -216,10 +219,12 @@ export function dynamicEnvFields(args: Record<string, unknown>): readonly OwnerF
   return out;
 }
 
+export const fileFieldName = (name: string): string => `file:${name}`;
+
 export function checkAddStdioMcpArgs(args: Record<string, unknown>): { ok: true; value: McpStdioArgs } | { ok: false; error: ToolOutcome } {
   const unknown = Object.keys(args).find((k) => !STDIO_ALLOWED.has(k));
   if (unknown !== undefined) return bad(`${clip(unknown, 40)} is not an argument of add_stdio_mcp_server.`);
-  const { serverId, label, command, args: cmdArgs, cwd, env, secretEnvNames, readOnly, timeoutMs } = args;
+  const { serverId, label, command, args: cmdArgs, cwd, env, secretEnvNames, secretFiles, readOnly, timeoutMs } = args;
   if (typeof serverId !== "string" || !MCP_SERVER_ID_PATTERN.test(serverId)) return bad("serverId must be a short id (letters, digits, - and _).");
   if (typeof label !== "string" || label.trim() === "" || label.length > 200) return bad("label must be 1-200 characters.");
   if (typeof command !== "string" || command.trim() === "" || command.length > 1024 || /[\0\r\n]/u.test(command)) {
@@ -250,6 +255,24 @@ export function checkAddStdioMcpArgs(args: Record<string, unknown>): { ok: true;
       parsedSecretEnv.push(name);
     }
   }
+  const parsedFiles: Array<{ name: string; env: string }> = [];
+  if (secretFiles !== undefined) {
+    if (!Array.isArray(secretFiles) || secretFiles.length > MAX_FIELDS) return bad(`secretFiles may list at most ${MAX_FIELDS} files.`);
+    const names = new Set<string>();
+    for (const item of secretFiles) {
+      if (!isRecord(item) || Object.keys(item).some((key) => key !== "name" && key !== "env")) return bad("Each secretFiles entry must be { name, env }.");
+      const { name, env: envName } = item;
+      if (typeof name !== "string" || !MCP_SECRET_FILE_NAME_PATTERN.test(name) || /^\.+$/u.test(name)) return bad("A secret file name must be 1-64 characters from A-Z a-z 0-9 . _ - (not only dots).");
+      if (typeof envName !== "string" || !ENV_NAME_PATTERN.test(envName.trim())) return bad(`Invalid env variable name for secret file ${clip(name, 40)}.`);
+      const envTrim = envName.trim();
+      if (isReservedMcpEnvName(envTrim)) return bad(`Env variable ${envTrim} is reserved.`);
+      if (names.has(name)) return bad(`Duplicate secret file ${name}.`);
+      if (seenSecret.has(envTrim) || parsedFiles.some((file) => file.env === envTrim)) return bad(`Env variable ${envTrim} is used twice.`);
+      names.add(name);
+      parsedFiles.push({ name, env: envTrim });
+    }
+    if (parsedFiles.length + parsedSecretEnv.length > MAX_FIELDS) return bad(`secretEnvNames and secretFiles together may list at most ${MAX_FIELDS} secrets.`);
+  }
   let parsedEnv: Record<string, string> | undefined;
   if (env !== undefined) {
     if (!isRecord(env) || Object.keys(env).length > 32) return bad("env must be an object with at most 32 entries.");
@@ -258,7 +281,7 @@ export function checkAddStdioMcpArgs(args: Record<string, unknown>): { ok: true;
       if (!ENV_NAME_PATTERN.test(k) || isReservedMcpEnvName(k) || typeof v !== "string" || v.length > 4096 || v.includes("\0")) {
         return bad(`Invalid static env variable ${clip(k, 40)}.`);
       }
-      if (seenSecret.has(k)) return bad(`Env variable ${k} cannot appear in both env and secretEnvNames.`);
+      if (seenSecret.has(k) || parsedFiles.some((file) => file.env === k)) return bad(`Env variable ${k} cannot appear in both env and secretEnvNames / secretFiles.`);
       parsedEnv[k] = v;
     }
   }
@@ -276,6 +299,7 @@ export function checkAddStdioMcpArgs(args: Record<string, unknown>): { ok: true;
       ...(cwd === undefined ? {} : { cwd: cwd.trim() }),
       ...(parsedEnv === undefined || Object.keys(parsedEnv).length === 0 ? {} : { env: parsedEnv }),
       secretEnvNames: parsedSecretEnv,
+      secretFiles: parsedFiles,
       readOnly: readOnly !== false,
       ...(timeoutMs === undefined ? {} : { timeoutMs: timeoutMs as number }),
     },
@@ -290,15 +314,17 @@ export function mcpStdioProposal(value: McpStdioArgs): ControlProposal {
     ...(value.cwd === undefined ? [] : [{ key: "cwd", label: "工作目录", before: "默认", after: clip(value.cwd, 200) }]),
     ...(value.env === undefined ? [] : [{ key: "env", label: "环境变量", before: "无", after: Object.keys(value.env).join("、") }]),
     ...(value.secretEnvNames.length === 0 ? [] : [{ key: "secretEnv", label: "密钥环境变量", before: "—", after: `${value.secretEnvNames.join("、")}（由你在确认时填写）` }]),
+    ...(value.secretFiles.length === 0 ? [] : [{ key: "secretFiles", label: "密钥文件", before: "—", after: `${value.secretFiles.map((file) => `${file.name}（→ ${file.env}）`).join("、")}（由你在确认时粘贴内容；由应用保存，路径不对外显示）` }]),
     { key: "readOnly", label: "权限", before: "—", after: value.readOnly ? "只读" : "可写（写操作调用前仍逐次确认）" },
   ];
-  return { tool: "add_stdio_mcp_server", args: { ...value }, summary: `添加本地 stdio MCP 服务 ${clip(value.label, 60)}（${clip(value.command, 60)}）`, items };
+  const { secretFiles, ...rest } = value;
+  return { tool: "add_stdio_mcp_server", args: { ...rest, ...(secretFiles.length === 0 ? {} : { secretFiles }) }, summary: `添加本地 stdio MCP 服务 ${clip(value.label, 60)}（${clip(value.command, 60)}）`, items };
 }
 
 export function executeAddStdioMcpServer(
   args: Record<string, unknown>,
   ownerFields: Readonly<Record<string, string>> | undefined,
-  addStdio: (input: McpStdioArgs & { secretEnv?: Record<string, string> }) => void,
+  addStdio: (input: McpStdioArgs & { secretEnv?: Record<string, string>; secretFileContents?: Record<string, string> }) => void,
 ): ToolOutcome {
   const checked = checkAddStdioMcpArgs(args);
   if (!checked.ok) return checked.error;
@@ -311,8 +337,19 @@ export function executeAddStdioMcpServer(
     secretEnv[name] = raw;
     secrets.push(raw);
   }
+  const secretFileContents: Record<string, string> = {};
+  for (const file of value.secretFiles) {
+    const raw = ownerFields?.[fileFieldName(file.name)];
+    if (typeof raw !== "string" || raw === "") return toolError("fields_required", `${fileFieldName(file.name)} is required.`);
+    secretFileContents[file.name] = raw;
+    secrets.push(raw);
+  }
   try {
-    addStdio({ ...value, ...(Object.keys(secretEnv).length === 0 ? {} : { secretEnv }) });
+    addStdio({
+      ...value,
+      ...(Object.keys(secretEnv).length === 0 ? {} : { secretEnv }),
+      ...(value.secretFiles.length === 0 ? {} : { secretFileContents }),
+    });
   } catch (error) {
     const message = error instanceof Error ? error.message : "";
     return toolError("invalid_arguments", scrubAll(message || "The stdio MCP server could not be added.", secrets).slice(0, 300));

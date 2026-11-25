@@ -15,6 +15,9 @@ import type { CredentialStore, McpCredential, McpCredentialInput } from "../secr
 import { mcpCredentialComplete, mcpCredentialView, mcpSecretEnvOf, mcpSecretHeadersOf, type McpCredentialView } from "./credential-view.ts";
 import { McpClient, McpError, type McpFetch, type McpTool, type McpTransportClient, type TokenProvider } from "./client.ts";
 import { StdioMcpClient } from "./stdio-client.ts";
+import { McpSecretFileError, mcpSecretFileEnv, mcpSecretFileExists, removeMcpSecretDir, writeMcpSecretFile } from "./secret-files.ts";
+import { mkdirSync, rmSync } from "node:fs";
+import { isAbsolute, join, resolve } from "node:path";
 import { checkMcpEndpoint, mcpHostClass } from "./endpoint-policy.ts";
 import {
   buildAuthorizationUrl,
@@ -44,6 +47,8 @@ export interface McpListedServer {
   cwd?: string;
   envNames?: string[];
   secretEnvNames?: string[];
+  /** Credential files the host holds for this server: names and the env variable that points to each, never a path or content. */
+  secretFiles?: Array<{ name: string; env: string; configured: boolean }>;
   auth: {
     kind: "none" | "bearer" | "headers" | "oauth";
     headless: boolean;
@@ -121,6 +126,9 @@ function describe(config: McpServerConfig, store: CredentialStore): McpListedSer
       ...(config.cwd === undefined ? {} : { cwd: config.cwd }),
       envNames: Object.keys(config.env ?? {}),
       secretEnvNames: [...(config.secretEnvNames ?? [])],
+      ...((config.secretFiles?.length ?? 0) === 0 ? {} : {
+        secretFiles: (config.secretFiles ?? []).map((file) => ({ name: file.name, env: file.env, configured: mcpSecretFileExists(store.directory(), config.serverId, file.name) })),
+      }),
       auth: { kind: "none", headless: false },
       headerNames: [],
       secretHeaderNames: [],
@@ -271,6 +279,9 @@ export interface AddMcpStdioServerInput {
   env?: Record<string, string> | undefined;
   secretEnvNames?: string[] | undefined;
   secretEnv?: Record<string, string> | undefined;
+  /** Credential files: `secretFiles` declares them, `secretFileContents` (by `name`) is what the owner typed; the host stores each. */
+  secretFiles?: Array<{ name: string; env: string }> | undefined;
+  secretFileContents?: Record<string, string> | undefined;
   timeoutMs?: number | undefined;
   readOnly?: boolean | undefined;
   tools?: McpServerInput["tools"] | undefined;
@@ -299,12 +310,27 @@ export function addStdioMcpServer(paths: VoxLoomPaths, store: CredentialStore, i
     ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
     ...(input.env === undefined || Object.keys(input.env).length === 0 ? {} : { env: input.env }),
     ...(secretNames.length === 0 ? {} : { secretEnvNames: secretNames }),
+    ...((input.secretFiles?.length ?? 0) === 0 ? {} : { secretFiles: input.secretFiles!.map((file) => ({ name: file.name, env: file.env })) }),
     ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
     ...(input.readOnly === undefined ? {} : { readOnly: input.readOnly }),
     ...(input.tools === undefined ? {} : { tools: input.tools }),
     createdAt: new Date().toISOString(),
   };
   const hasSecretEnv = input.secretEnv !== undefined && Object.keys(input.secretEnv).length > 0;
+  const files = input.secretFiles ?? [];
+  if (files.length > 0) {
+    const root = store.directory();
+    try {
+      for (const file of files) {
+        const content = input.secretFileContents?.[file.name];
+        if (typeof content !== "string") throw new McpSecretFileError(`Secret file ${file.name} has no content.`);
+        writeMcpSecretFile(root, input.serverId, file.name, content);
+      }
+    } catch (error) {
+      try { removeMcpSecretDir(root, input.serverId); } catch { /* best effort */ }
+      throw new McpServerError("invalid_request", (error as Error).message);
+    }
+  }
   if (hasSecretEnv) {
     try {
       store.putMcpCredential(input.serverId, { kind: "env", env: input.secretEnv! });
@@ -316,6 +342,7 @@ export function addStdioMcpServer(paths: VoxLoomPaths, store: CredentialStore, i
     writeSettings(paths, { mcpServers: [...servers, candidate] });
   } catch (error) {
     if (hasSecretEnv) store.deleteMcpCredential(input.serverId);
+    if (files.length > 0) { try { removeMcpSecretDir(store.directory(), input.serverId); } catch { /* best effort */ } }
     throw error;
   }
   return describe(find(paths, input.serverId), store);
@@ -486,6 +513,69 @@ export function removeMcpServer(paths: VoxLoomPaths, store: CredentialStore, ser
     if (previous !== null) store.putMcpCredential(serverId, previous);
     throw error;
   }
+  // The server is gone: so are the credential files the host held for it (and its host-chosen working directory).
+  try { removeMcpSecretDir(store.directory(), serverId); } catch { /* best effort */ }
+  try { rmSync(join(store.directory(), MCP_WORK_DIRNAME, serverId), { recursive: true, force: true }); } catch { /* best effort */ }
+}
+
+export const MCP_WORK_DIRNAME = "mcp-work";
+
+/** The working directory a stdio server runs in: the host's per-server directory, a relative `cwd` resolved against it, an absolute one as given. */
+export function mcpWorkingDirectory(root: string, config: Pick<McpServerConfig, "serverId"> & { cwd?: string | undefined }): string {
+  const home = join(root, MCP_WORK_DIRNAME, config.serverId);
+  return config.cwd === undefined ? home : isAbsolute(config.cwd) ? config.cwd : resolve(home, config.cwd);
+}
+
+/** One owner-typed input that rotating a server's credentials asks for. `file` marks content the host stores as a file. */
+export interface McpRotationField { name: string; label: string; kind?: "file" }
+
+/** What `rotate_mcp_server_credentials` asks the owner for, from the server's own configuration (field names as in the add tools). */
+export function mcpRotationFields(config: McpServerConfig): McpRotationField[] {
+  if (config.transport === "stdio") {
+    return [
+      ...(config.secretEnvNames ?? []).map((name) => ({ name: `env:${name}`, label: `环境变量 ${name}` })),
+      ...(config.secretFiles ?? []).map((file) => ({ name: `file:${file.name}`, label: `密钥文件 ${file.name}`, kind: "file" as const })),
+    ];
+  }
+  return [
+    ...(config.auth.kind === "bearer" ? [{ name: "bearerToken", label: "访问令牌（Bearer）" }] : []),
+    ...(config.secretHeaderNames ?? []).map((name) => ({ name: `header:${name}`, label: `请求头 ${name}` })),
+  ];
+}
+
+/** Replaces every secret of a server at once: `values` holds each field of {@link mcpRotationFields} by name. Restores the credential if a file cannot be stored. */
+export function rotateMcpServerCredentials(paths: VoxLoomPaths, store: CredentialStore, serverId: string, values: Readonly<Record<string, string>>): McpListedServer {
+  const config = find(paths, serverId);
+  if (config.transport === "streamable-http" && config.auth.kind === "oauth") throw new McpServerError("unsupported", "An OAuth server is re-authorized with start_mcp_oauth, not rotated.");
+  const fields = mcpRotationFields(config);
+  if (fields.length === 0) throw new McpServerError("invalid_request", "This MCP server has no secret to rotate.");
+  for (const field of fields) if (typeof values[field.name] !== "string" || values[field.name]!.trim() === "") throw new McpServerError("invalid_request", `${field.name} is required.`);
+  const previous = store.getMcpCredential(serverId);
+  const value = (name: string): string => values[name]!;
+  try {
+    if (config.transport === "stdio") {
+      const env = { ...(previous?.kind === "env" ? previous.env : {}) };
+      for (const name of config.secretEnvNames ?? []) env[name] = value(`env:${name}`);
+      if (Object.keys(env).length > 0) store.putMcpCredential(serverId, { kind: "env", env });
+    } else {
+      const headers: Record<string, string> = { ...(previous === null || previous.kind === "env" ? {} : previous.headers ?? {}) };
+      for (const name of config.secretHeaderNames ?? []) headers[name] = value(`header:${name}`);
+      const hasHeaders = Object.keys(headers).length > 0;
+      if (config.auth.kind === "bearer") store.putMcpCredential(serverId, { kind: "bearer", accessToken: value("bearerToken"), ...(hasHeaders ? { headers } : {}) });
+      else if (hasHeaders) store.putMcpCredential(serverId, { kind: "headers", headers });
+    }
+  } catch (error) {
+    throw new McpServerError("invalid_request", (error as Error).message);
+  }
+  if (config.transport === "stdio") {
+    try {
+      for (const file of config.secretFiles ?? []) writeMcpSecretFile(store.directory(), serverId, file.name, value(`file:${file.name}`));
+    } catch (error) {
+      try { if (previous === null) store.deleteMcpCredential(serverId); else store.putMcpCredential(serverId, previous); } catch { /* best effort */ }
+      throw new McpServerError("invalid_request", (error as Error).message);
+    }
+  }
+  return describe(config, store);
 }
 
 /** Store a credential for a configured server; its kind must match the server's `auth.kind`. */
@@ -746,13 +836,28 @@ export function createMcpClient(
     if (options.allowStdio !== true) {
       throw new McpServerError("unsupported", "stdio MCP servers are only available in personal host-env mode.");
     }
+    // Credential files: the env variable is set to the host-held path at spawn (a missing file is refused, naming only the secret name).
+    // The path rides in `secretEnv`, so the client's scrub removes it from anything it reports.
+    const root = typeof store.directory === "function" ? store.directory() : null;
+    let fileEnv: Record<string, string> = {};
+    if ((config.secretFiles?.length ?? 0) > 0) {
+      if (root === null) throw new McpServerError("unsupported", "This credential store cannot hold secret files.");
+      try { fileEnv = mcpSecretFileEnv(root, config.serverId, config.secretFiles!); }
+      catch (error) { throw new McpError("unauthorized", error instanceof Error ? error.message : "A secret file is missing."); }
+    }
+    let cwd = config.cwd;
+    if (root !== null) {
+      cwd = mcpWorkingDirectory(root, config);
+      // Only a directory the host chose (the default, or a relative path under it) is created; an absolute `cwd` is the owner's and must exist.
+      if (config.cwd === undefined || !isAbsolute(config.cwd)) { try { mkdirSync(cwd, { recursive: true, mode: 0o700 }); } catch { /* the spawn reports an unusable directory */ } }
+    }
     return new StdioMcpClient({
       serverId: config.serverId,
       command: config.command,
       args: config.args,
-      cwd: config.cwd,
+      cwd,
       env: config.env,
-      secretEnv: mcpSecretEnvOf(config, store.getMcpCredential(config.serverId)),
+      secretEnv: { ...mcpSecretEnvOf(config, store.getMcpCredential(config.serverId)), ...fileEnv },
       timeoutMs: config.timeoutMs,
     });
   }

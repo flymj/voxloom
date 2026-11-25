@@ -234,6 +234,11 @@ const mcpStreamableHttpServerSchema = z
   })
   .strict();
 
+/** A credential FILE of a stdio MCP server: the host stores its content under the tenant root and sets `env` to that path at spawn. */
+export const MCP_SECRET_FILE_NAME_PATTERN = /^[A-Za-z0-9._-]{1,64}$/u;
+export const mcpSecretFileNameSchema = z.string().refine((name) => MCP_SECRET_FILE_NAME_PATTERN.test(name) && !/^\.+$/u.test(name), "invalid secret file name");
+export const mcpSecretFileSchema = z.object({ name: mcpSecretFileNameSchema, env: mcpEnvNameSchema }).strict();
+
 const mcpStdioServerSchema = z
   .object({
     ...mcpServerCommonShape,
@@ -243,6 +248,7 @@ const mcpStdioServerSchema = z
     cwd: z.string().trim().min(1).max(2_048).refine((v) => !/[\0\r\n]/u.test(v), "cwd must not contain control characters").optional(),
     env: z.record(mcpEnvNameSchema, z.string().max(4_096).refine((v) => !v.includes("\0"))).refine((obj) => Object.keys(obj).length <= 32, "too many MCP static env vars").optional(),
     secretEnvNames: z.array(mcpEnvNameSchema).max(8).refine((names) => new Set(names).size === names.length, "duplicate MCP secret env var").optional(),
+    secretFiles: z.array(mcpSecretFileSchema).max(8).refine((files) => new Set(files.map((file) => file.name)).size === files.length && new Set(files.map((file) => file.env)).size === files.length, "duplicate MCP secret file").optional(),
     auth: z.object({ kind: z.literal("none") }).strict().default({ kind: "none" }),
   })
   .strict();
@@ -259,6 +265,9 @@ const mcpServerSchema = z
       const secrets = new Set(server.secretEnvNames ?? []);
       for (const name of Object.keys(server.env ?? {})) {
         if (secrets.has(name)) context.addIssue({ code: "custom", message: `MCP env ${name} is both plain and secret` });
+      }
+      for (const file of server.secretFiles ?? []) {
+        if (secrets.has(file.env) || (server.env ?? {})[file.env] !== undefined) context.addIssue({ code: "custom", message: `MCP env ${file.env} is both a file path and a plain or secret value` });
       }
       return;
     }

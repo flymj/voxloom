@@ -63,6 +63,8 @@ export const proposeCreateAgentArgsSchema = z.object({
     maxToolCallsPerTask: z.number().int().min(10).max(2000),
   }).partial().optional(),
   workspaceRoot: z.string().min(1).max(400).optional(),
+  /** Opaque: a machine name the application listed. The engine stores and shows it, never interprets it. */
+  placement: z.string().trim().min(1).max(80).refine(value => !/[\u0000-\u001f\u007f-\u009f]/u.test(value)).optional(),
 }).strict();
 export const proposeDeleteAgentArgsSchema = z.object({
   ref: z.string().min(3).max(200),

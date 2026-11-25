@@ -25,6 +25,8 @@ const ERRORS = {
   /** The named team (or the team lookup itself) cannot be used now; never downgraded to an ordinary task. */
   team_unavailable: { status: 409, message: "The team is unavailable." },
   /** A Change with owner-supplied fields (an API key) is decided only through the app, never by a run approval, a chat reply or a task card. */
+  /** An Agent proposed for another machine is never created on this engine unless the decision says `placement: "here"`. */
+  placement_elsewhere: { status: 409, message: "This Agent was proposed for another machine; it was not created here." },
   fields_required: { status: 409, message: "This change needs values only you can supply; finish it in the app." },
   /** Agent API conversations: one turn at a time, and one Agent per conversation. */
   conversation_busy: { status: 409, message: "A run of this conversation is still in progress." },
