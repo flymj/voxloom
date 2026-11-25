@@ -45,6 +45,8 @@ CREATE TABLE IF NOT EXISTS group_drafts(group_id TEXT NOT NULL, grant_seq INTEGE
 -- G5. Blobs a member engine of another person fetched today (each blob counted once per day) and their bytes.
 CREATE TABLE IF NOT EXISTS group_blob_quota(day INTEGER NOT NULL, group_id TEXT NOT NULL, engine_id TEXT NOT NULL, sha256 TEXT NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY(day, group_id, engine_id, sha256));
 -- G5. Engine-wide facts of the owner's presence (appear offline survives a restart).
+-- G6. Events of an earlier term this copy rolled back (an old home's tail): kept aside, offered to the new home, deleted once it answered.
+CREATE TABLE IF NOT EXISTS group_aside(group_id TEXT NOT NULL, event_id TEXT NOT NULL, seq INTEGER NOT NULL, event_json TEXT NOT NULL, rolled_back_at INTEGER NOT NULL, PRIMARY KEY(group_id, event_id));
 CREATE TABLE IF NOT EXISTS engine_flags(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 `;
 
@@ -210,6 +212,27 @@ export class GroupStore {
     this.#db.query("DELETE FROM group_events WHERE group_id=? AND seq>?").run(groupId, seq);
     this.#states.delete(groupId);
     return removed;
+  }
+
+  // ---- the tail of an earlier term (G6) ----------------------------------------------------------------------------------------
+
+  /** Keeps events a rollback removed (never the group's own: those are not anyone's to re-sequence). */
+  putAside(groupId: string, events: readonly GroupEvent[], now: number): void {
+    for (const event of events) {
+      if (event.author.kind === "system") continue;
+      this.#db.query("INSERT OR IGNORE INTO group_aside(group_id, event_id, seq, event_json, rolled_back_at) VALUES(?,?,?,?,?)").run(event.groupId, event.eventId, event.seq, JSON.stringify(event), now);
+    }
+  }
+  /** The events held aside, oldest position first. */
+  aside(groupId: string, limit = 64): GroupEvent[] {
+    return (this.#db.query("SELECT event_json FROM group_aside WHERE group_id=? ORDER BY seq, event_id LIMIT ?").all(groupId, limit) as Array<{ event_json: string }>).map(row => JSON.parse(row.event_json) as GroupEvent);
+  }
+  asideCount(groupId: string): number { return (this.#db.query("SELECT COUNT(*) AS n FROM group_aside WHERE group_id=?").get(groupId) as { n: number }).n; }
+  dropAside(groupId: string, eventIds: readonly string[]): void { for (const id of eventIds) this.#db.query("DELETE FROM group_aside WHERE group_id=? AND event_id=?").run(groupId, id); }
+  /** The newest event that set the home (`home.term` or `home.moved`), the proof of the current term. */
+  homeClaimEvent(groupId: string): GroupEvent | null {
+    const row = this.#db.query("SELECT * FROM group_events WHERE group_id=? AND type IN ('home.term','home.moved') ORDER BY seq DESC LIMIT 1").get(groupId) as EventRow | null;
+    return row === null ? null : toEvent(row);
   }
 
   // ---- replica links (G2) -----------------------------------------------------------------------------------------------------

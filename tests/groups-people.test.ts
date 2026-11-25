@@ -40,7 +40,7 @@ test("invite, preview, accept: the card shows the facts, nothing is joined by re
   expect(joined).toMatchObject({ groupId: group.groupId, history: "from_join", home: { engineId: a.identity.id } });
   await until(() => sameLog(a, b, group.groupId) && a.store.head(group.groupId) > 0);
   const events = a.store.events(group.groupId);
-  const types = events.map(event => event.type);
+  const types = events.map(event => event.type).filter(type => type !== "engine.advertised"); // G6: engines say where they can be reached once linked
   expect(types.slice(-3)).toEqual(["member.joined", "member.joined", "settings.changed"]); // Bob, Scribe, routing single -> mention_only
   expect(types).toContain("member.invited");
   const view = a.service.get(a.accountId, group.groupId);

@@ -140,7 +140,7 @@ export class GroupLinkManager {
         runner.attempt = 0;
       } catch (error) {
         if (runner.stopped) return;
-        if (error instanceof Refused) { this.#set(runner, "refused", error.reason); this.#service.acceptPresence(runner.groupId, null); runner.stopped = true; return; }
+        if (error instanceof Refused) { if (error.reason === "home_moved") void this.#service.homeMovedAway(runner.groupId); this.#set(runner, "refused", error.reason); this.#service.acceptPresence(runner.groupId, null); runner.stopped = true; return; }
         this.#set(runner, runner.status.state === "linked" || runner.status.state === "connecting" ? "unreachable" : runner.status.state, error instanceof Error ? error.message.slice(0, 120) : "unreachable");
       }
       this.#service.acceptPresence(runner.groupId, null);
@@ -177,6 +177,36 @@ export class GroupLinkManager {
     return response;
   }
 
+  /**
+   * A call to another member engine (G6: to ask for its term, or to give it a claim), signed with this engine's identity. Null when it cannot be reached
+   * or does not answer 2xx. Never throws.
+   */
+  async peerCall(groupId: string, peer: { engineId: string; origin: string; certPin: string | undefined }, method: "GET" | "POST", path: string, body?: unknown): Promise<unknown | null> {
+    const identity = this.#options.engine?.identity;
+    if (identity === undefined) return null;
+    try {
+      const pseudo: ReplicaLink = { groupId, localAccountId: "", homeEngineId: peer.engineId, homePublicKey: "", homeOrigin: peer.origin, homeCertPin: peer.certPin ?? null, createdAt: 0 };
+      const fetcher = this.#fetchFor(pseudo);
+      const url = `${peer.origin}${GROUP_LINK_PATH}/groups/${encodeURIComponent(groupId)}${path}`;
+      const response = await fetcher(url, { method, headers: { authorization: this.#auth(pseudo, method, url, null), ...(body === undefined ? {} : { "content-type": "application/json" }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(5_000) });
+      if (!response.ok) { await response.body?.cancel().catch(() => undefined); return null; }
+      return await response.json().catch(() => ({}));
+    } catch { return null; }
+  }
+
+  /** Offers the events a rollback set aside to the home this copy now follows (G6); what the home answered is dropped here. */
+  async #offerAside(runner: Runner, link: ReplicaLink, fetcher: typeof fetch, token: string | null): Promise<void> {
+    for (let rounds = 0; rounds < 16; rounds += 1) {
+      const events = this.#service.asideOf(runner.groupId);
+      if (events.length === 0) return;
+      const response = await this.#call(runner, link, fetcher, token, "POST", "/tail", { events: events.map(event => ({ seq: event.seq, eventId: event.eventId, type: event.type, author: event.author, body: event.body, sig: event.sig, at: event.at })) });
+      const answered = await response.json().catch(() => null) as { results?: Array<{ eventId: string; status: string }> } | null;
+      if (!response.ok || answered?.results === undefined) throw new Error(`tail: http_${response.status}`);
+      this.#service.asideAnswered(runner.groupId, answered.results.length > 0 ? answered.results.filter(result => result.eventId !== "") : []);
+      if (answered.results.length === 0) return;
+    }
+  }
+
   async #connect(runner: Runner, link: ReplicaLink): Promise<void> {
     const identity = this.#options.engine!.identity;
     const token = this.#options.secrets?.get(runner.groupId) ?? null;
@@ -185,7 +215,7 @@ export class GroupLinkManager {
     const fetcher = this.#fetchFor(link);
     const store = this.#options.store;
     this.#set(runner, "connecting");
-    const join = await this.#call(runner, link, fetcher, token, "POST", "/join", { engineId: identity.id, publicKey: identity.publicKey, tail: this.#service.tailOf(runner.groupId) });
+    const join = await this.#call(runner, link, fetcher, token, "POST", "/join", { engineId: identity.id, publicKey: identity.publicKey, tail: this.#service.tailOf(runner.groupId), ...this.#service.claimToPresent(runner.groupId) });
     const joined = await join.json().catch(() => null) as { home?: { engineId?: string; publicKey?: string }; commonSeq?: number | null; code?: string; details?: { reason?: string } } | null;
     if (!join.ok) {
       const reason = joined?.details?.reason ?? joined?.code ?? `http_${join.status}`;
@@ -200,6 +230,9 @@ export class GroupLinkManager {
       if (joined?.commonSeq === null || joined?.commonSeq === undefined) throw new Refused("diverged_far");
       if (joined.commonSeq < own) this.#service.dropDivergentTail(runner.groupId, joined.commonSeq + 1);
     }
+    this.#service.linked(runner.groupId);
+    // G6: what an earlier term's tail left on this copy goes to the home that now has the group (kept when it cannot be sent yet).
+    await this.#offerAside(runner, link, fetcher, token).catch(() => undefined);
     // Anything the previous connection had in flight is sent again: the home answers a repeated eventId with the event it already has.
     store.setInFlight(runner.groupId, store.outbox(runner.groupId).map(item => item.eventId), false);
     const connection = new AbortController();
@@ -233,7 +266,11 @@ export class GroupLinkManager {
             runner.poke?.();
           } else if (frame.type === "presence.changed") this.#service.acceptPresence(runner.groupId, (frame as { presence: GroupPresence }).presence);
           else if (frame.type === "turn.typing" || frame.type === "message.delta") this.#service.acceptLive(runner.groupId, frame as LiveFrame);
-          else if (frame.type === "link.closed") {
+          else if (frame.type === "term.changed") {
+            // This home stepped down (G6): the claim is checked and followed; the stream ends.
+            const verdict = this.#service.considerClaim(runner.groupId, (frame as { claim: GroupEvent }).claim);
+            if (verdict.outcome === "followed" || verdict.outcome === "stepped_down") return;
+          } else if (frame.type === "link.closed") {
             // The home ends this link for good (left, removed, group deleted): said once; the copy stays and stops updating.
             const reason = (frame as { reason?: unknown }).reason;
             this.#service.linkClosedByHome(runner.groupId, reason === "left" || reason === "group_deleted" ? reason : "removed");
@@ -346,6 +383,7 @@ export class GroupLinkManager {
       const response = await this.#call(runner, link, fetcher, token, "POST", "/heartbeat", this.#service.heartbeatBody(runner.groupId), connection.signal);
       if (!response.ok) throw new Error(`heartbeat: http_${response.status}`);
       this.#service.acceptPresence(runner.groupId, ((await response.json().catch(() => null)) as { presence?: GroupPresence } | null)?.presence ?? null);
+      this.#service.homeHeard(runner.groupId);
     };
     let poked = false;
     runner.poke = () => { poked = true; };

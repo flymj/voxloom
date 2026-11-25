@@ -5,6 +5,9 @@
  *   POST /groups/:id/join        {engineId, publicKey}      the member engine presents its token and its key
  *   GET  /groups/:id/events      ?after=<seq>  SSE          the log from a position, then live; resumable; ids are seqs
  *   POST /groups/:id/proposals   {proposals: [...]}         events the member's people and Agents authored, signed by that engine
+ *   GET  /groups/:id/term                                  G6: the term this engine follows and the claim that made it (any engine holding the group)
+ *   POST /groups/:id/claim-notice {claim}                  G6: a member engine presents a higher claim; a home steps down, a replica follows
+ *   POST /groups/:id/tail        {events: [...]}           G6: events of an earlier term, re-sequenced or dropped with a reason
  *   POST /groups/:id/heartbeat   {headSeq}                  presence; the home calls an engine offline 60 s after its last one
  *   POST /groups/:id/live        {frames: [...]}            typing and deltas of the engine's running Agents, relayed, never logged
  *   POST /groups/:id/invitation/{preview|join|decline}  {invitationId, secret, ...}  G5, no bearer: an invitee proves it holds an invitation's one-time secret
@@ -88,6 +91,8 @@ export function createGroupLinkHandler(service: GroupService): (request: Request
         return await handleBlobRequest(request, service, { kind: "engine", engineId }, groupId, sha256, false);
       }
       if (parts.length !== 3) return failure(404, "not_found", "Not found.");
+      if (action === "term" && request.method === "GET") return json(service.linkTerm(groupId));
+      if (action === "claim-notice" && request.method === "POST") return json(service.linkClaimNotice(groupId, await readJson(request)));
       const only = (method: string): void => { if (request.method !== method) throw new GroupError("invalid_request", "method_not_allowed", `${method} is required.`); };
       if (action === "join") {
         only("POST");
@@ -100,6 +105,12 @@ export function createGroupLinkHandler(service: GroupService): (request: Request
         const body = await readJson(request);
         if (!Array.isArray(body.proposals)) throw new GroupError("invalid_request", "invalid_proposals", "proposals must be a list.");
         return json({ results: service.linkPropose(groupId, engineId, body.proposals) });
+      }
+      if (action === "tail") {
+        only("POST");
+        const body = await readJson(request);
+        if (!Array.isArray(body.events)) throw new GroupError("invalid_request", "invalid_proposals", "events must be a list.");
+        return json({ results: service.linkTail(groupId, engineId, body.events) });
       }
       if (action === "heartbeat") {
         only("POST");

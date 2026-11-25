@@ -214,8 +214,9 @@ test("an event altered on the wire is dropped and reported; a validly signed eve
   a.service.post(people.a, groupId, { eventId: "evt-tamper-0001", text: "tamper-me please" });
   await until(() => b.service.get(people.b, groupId).home.state === "refused");
   const view = b.service.get(people.b, groupId);
-  expect(view.home).toMatchObject({ state: "refused", reachable: false, reason: "bad_signature", problems: [{ reason: "bad_signature", seq: head + 2 }] });
-  expect(b.store.head(groupId)).toBe(head + 1);
+  const tamperSeq = a.store.byEventId(groupId, "evt-tamper-0001")!.seq;
+  expect(view.home).toMatchObject({ state: "refused", reachable: false, reason: "bad_signature", problems: [{ reason: "bad_signature", seq: tamperSeq }] });
+  expect(b.store.head(groupId)).toBe(tamperSeq - 1);
   expect(b.store.byEventId(groupId, "evt-tamper-0001")).toBeNull();
   expect(view.presence.engines.every(item => item.state === "unknown")).toBe(true);
 });
