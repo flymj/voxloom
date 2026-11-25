@@ -46,7 +46,10 @@ export type AgentMemberRef = Extract<MemberRef, { kind: "agent" }>;
 export type EventAuthor = MemberRef | { kind: "system" };
 
 /** An engine as a log records it: its id and Ed25519 public key (base64url). The key is what a replica verifies that engine's events against. */
-export interface EngineKey { id: string; publicKey: string }
+export interface EngineKey { id: string; publicKey: string; /** G6: where the other engines reach it (a claim of the home carries its own). */ links?: EngineLink[] }
+/** G6: an address of an engine's group-link listener. `public`: every member engine can dial it; `person`: only that person's other engines (the desktop for its ssh-linked servers). */
+export interface EngineLink { scope: "public" | "person"; origin: string; certPin?: string }
+export const ENGINE_LINK_SCOPES = ["public", "person"] as const;
 
 export interface GroupRouting { policy: RoutingPolicy; /** The Agent that answers unaddressed messages; present exactly when `policy` is `facilitator`. */ facilitator?: AgentRef }
 export interface ChainSettings {
@@ -58,6 +61,16 @@ export interface ChainSettings {
 /** How long a turn that needs its Agent's owner (an approval, a question) waits before it is given up. */
 export const OWNER_TIMEOUT_SECONDS = { min: 60, max: 86_400, default: 1_800 } as const;
 export interface WaitingSettings { ownerTimeoutSeconds: number }
+/** G6: whether a member engine may take the group over by itself when the home has been silent for a lease. Absent in a log written before it existed: `manual`. */
+export const TAKEOVER_MODES = ["manual", "automatic"] as const;
+export type TakeoverMode = typeof TAKEOVER_MODES[number];
+export const LEASE_SECONDS = { min: 60, max: 86_400, default: 300 } as const;
+export interface TakeoverSettings { mode: TakeoverMode; leaseSeconds: number; /** Engine ids that may claim, in priority order; absent: every member engine that can serve the others. */ eligible?: string[] }
+export const takeoverOf = (settings: { takeover?: Partial<TakeoverSettings> }): TakeoverSettings => ({
+  mode: settings.takeover?.mode === "automatic" ? "automatic" : "manual",
+  leaseSeconds: Math.min(LEASE_SECONDS.max, Math.max(LEASE_SECONDS.min, Math.trunc(settings.takeover?.leaseSeconds ?? LEASE_SECONDS.default))),
+  ...(settings.takeover?.eligible === undefined || settings.takeover.eligible.length === 0 ? {} : { eligible: [...settings.takeover.eligible] }),
+});
 export interface GroupSettings {
   chain: ChainSettings;
   /** The wait for the owner of an Agent whose turn needs them (design section 3, Approvals). Absent in a log written before it existed: read as the default. */
@@ -73,7 +86,12 @@ export interface GroupSettings {
   memory?: GroupMemorySetting;
   /** G4: file limits and retention (see {@link filesOf}). */
   files?: Partial<GroupFileSettings>;
+  /** G6: automatic takeover (see {@link takeoverOf}). */
+  takeover?: Partial<TakeoverSettings>;
+  /** G6: how long message bodies are kept (admin only). Older ones are tombstoned on every replica by `message.expired`. Absent: `forever`. */
+  retention?: FileRetention;
 }
+export const messageRetentionOf = (settings: { retention?: FileRetention }): FileRetention => settings.retention ?? "forever";
 /** G4: what a group allows to be attached. Absent in a log that never set it: read as the defaults. */
 export const FILE_RETENTIONS = ["forever", "90d", "30d"] as const;
 export type FileRetention = typeof FILE_RETENTIONS[number];
@@ -196,7 +214,18 @@ export type GroupEventBody =
   | { type: "turn.waiting"; body: { agent: AgentRef; chainId: string; grantSeq: number; kind: WaitKind } }
   | { type: "turn.ended"; body: { agent: AgentRef; outcome: TurnOutcome; chainId: string; /** The `turn.granted` this ends; null when the turn was refused before a grant (chain limits, unavailable Agent). */ grantSeq: number | null; triggerSeq: number; reason?: string; /** The reason in words for a person (a QCA Agent's turn only), at most {@link TURN_DETAIL_MAX_CHARS} characters. */ detail?: string; /** The `message.posted` that holds the reply, when `outcome` is `replied`. */ messageSeq?: number; /** G2: the reply this turn ended with (its eventId); `messageSeq` is filled in by the home. */ messageEventId?: string } }
   /** G2: the home moves to another member engine. `lastSeq` is the seq of this event (the new home starts at `lastSeq + 1`). `forced`: the old home was unreachable and the new home's own replica head is the truth. */
-  | { type: "home.moved"; body: { from: string; to: EngineKey; lastSeq: number; forced?: boolean } }
+  | { type: "home.moved"; body: { from: string; to: EngineKey; lastSeq: number; forced?: boolean; /** G6: the term this move starts (the previous + 1); absent in a log written before it. */ term?: number } }
+  /**
+   * G6: a member engine claims the home because the lease ran out. Authored by the group, signed by the claimant (`home`). Valid only as the
+   * very next event after `basedOn`, for the next term, in a group whose takeover mode is automatic (see `eventRejection`).
+   */
+  | { type: "home.term"; body: { term: number; home: EngineKey; previous: string; basedOn: { seq: number; eventId: string }; lease: { seconds: number }; reason: "lease_expired" } }
+  /** G6: an engine says where it can be reached (its links). Authored by a human member on that engine, or by the group for the home itself. */
+  | { type: "engine.advertised"; body: { engine: EngineKey } }
+  /** G6: the home tombstones message bodies up to `upToSeq` (older than the group's retention at `cutoff`): bodies and inline thumbs are dropped on every replica, hashes stay so the signatures and the chain still verify. */
+  | { type: "message.expired"; body: { upToSeq: number; cutoff: number; retention: FileRetention } }
+  /** G6: what the home did with events of an earlier term that it was offered (the tail of an old home): how many it sequenced again, and which it dropped and why. */
+  | { type: "tail.resolved"; body: { term: number; from: string; resequenced: number; dropped: Array<{ eventId: string; reason: string }>; droppedCount: number } }
   /** G3: an Agent of the group proposes a fact for the room's pinboard (L1s). Nothing is pinned until a human member confirms (`pin.added`). `pinId` is the proposal's eventId. */
   | { type: "pin.proposed"; body: { pinId: string; text: string; proposer: AgentMemberRef; /** The transcript positions the proposal rests on. */ sources: number[] } }
   /** G3: a human member confirmed the proposal `pinId` as it was written (`text` repeats it, so the signed event says what was pinned). The pin is injected into every member Agent's group run. */
@@ -208,7 +237,7 @@ export type GroupEventBody =
 
 export type GroupEvent = EventBase & GroupEventBody;
 export type GroupEventType = GroupEvent["type"];
-export const EVENT_TYPES: readonly GroupEventType[] = ["group.created", "group.deleted", "settings.changed", "member.joined", "member.left", "member.removed", "member.invited", "member.declined", "invitation.revoked", "role.changed", "message.posted", "message.edited", "message.deleted", "file.removed", "turn.granted", "turn.waiting", "turn.ended", "home.moved", "pin.proposed", "pin.added", "pin.rejected", "pin.removed"];
+export const EVENT_TYPES: readonly GroupEventType[] = ["group.created", "group.deleted", "settings.changed", "member.joined", "member.left", "member.removed", "member.invited", "member.declined", "invitation.revoked", "role.changed", "message.posted", "message.edited", "message.deleted", "file.removed", "turn.granted", "turn.waiting", "turn.ended", "home.moved", "home.term", "engine.advertised", "tail.resolved", "message.expired", "pin.proposed", "pin.added", "pin.rejected", "pin.removed"];
 /** Named by the design, not produced in G1; a client must ignore a type it does not know. */
 export const RESERVED_EVENT_TYPES = ["reaction.set"] as const;
 
@@ -219,8 +248,10 @@ export type LiveFrame =
   /** G2: the engines' presence changed (live state, never logged). */
   | { type: "presence.changed"; groupId: string; presence: GroupPresence }
   /** G5: the home closed this engine's link for good (its person left or was removed, the group ended): said once, then the copy stops updating. */
-  | { type: "link.closed"; groupId: string; reason: LinkClosedReason };
-export const LIVE_FRAME_TYPES = ["turn.typing", "message.delta", "presence.changed", "link.closed"] as const;
+  | { type: "link.closed"; groupId: string; reason: LinkClosedReason }
+  /** G6: this home stepped down: a claim of a higher term is the new truth. The stream ends after it; the copy follows the claimant. */
+  | { type: "term.changed"; groupId: string; claim: GroupEvent };
+export const LIVE_FRAME_TYPES = ["turn.typing", "message.delta", "presence.changed", "link.closed", "term.changed"] as const;
 export const LINK_CLOSED_REASONS = ["left", "removed", "group_deleted"] as const;
 export type LinkClosedReason = typeof LINK_CLOSED_REASONS[number];
 
@@ -282,6 +313,19 @@ export interface GroupState {
   engines: Record<string, string>;
   /** G5: the invitations the log shows, oldest first. */
   invitations: GroupInvitation[];
+  /** G6: the term of the current home (1 at creation). */
+  term: number;
+  /** G6: when the current home took the term (unix ms), and the `basedOn.seq` of the claim that did (`headSeq - 1` of that event; 0 at creation). */
+  homeSince: number;
+  termBasedOnSeq: number;
+  /** G6: the eventId of the newest event (`basedOn.eventId` of a claim that would follow). */
+  headEventId: string;
+  /** G6: the links each engine advertised, by engine id. */
+  engineLinks: Record<string, EngineLink[]>;
+  /** G6: the newest `message.expired` checkpoint (0 when none). */
+  expiredUpTo: number;
+  /** G6: the last change of home. */
+  lastChange?: { at: number; from: string; to: string; term: number; reason: "handoff" | "forced" | "lease_expired"; resequenced: number; dropped: number };
 }
 
 export const memberKey = (ref: MemberRef | AgentRef): string =>
