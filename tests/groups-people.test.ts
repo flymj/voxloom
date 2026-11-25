@@ -387,3 +387,14 @@ test("presence units: a person, and a Qoder Cloud Agent with its own state, reac
   await until(() => qca()?.ownerReachable === false);
   expect(qca()).toMatchObject({ state: "online", ownerReachable: false });
 });
+
+test("deleting the group ends every member's link: each engine is told once (group_deleted), its token is dead and its copy stops", async () => {
+  const { a, b, groupId } = await aliceAndBob(fabric);
+  const frames: string[] = [];
+  b.service.subscribe(b.accountId, groupId, item => { frames.push("eventId" in item ? item.type : `${item.type}:${(item as { reason?: string }).reason ?? ""}`); });
+  a.service.remove(a.accountId, groupId);
+  await until(() => frames.includes("link.closed:group_deleted"));
+  expect(frames.indexOf("group.deleted")).toBeLessThan(frames.indexOf("link.closed:group_deleted")); // the end of the group arrives first
+  expect(a.store.hasLinkToken(groupId, b.identity.id, Date.now())).toBe(false);
+  expect(b.store.events(groupId).at(-1)!.type).toBe("group.deleted");
+});
