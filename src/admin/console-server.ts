@@ -198,6 +198,9 @@ import type { AccountWorkerPool } from "../accounts/worker-manager.ts";
 import { applyAgentModelDefault } from "./agent-model-defaults.ts";
 import { AgentApiHttp, isAgentBundleUpload } from "../agents/api/http.ts";
 import { AccountEventHub } from "../agents/api/account-events.ts";
+import { GroupService } from "../groups/service.ts";
+import { GroupStore } from "../groups/store.ts";
+import { createGroupDirectory, createGroupTurnPort } from "../groups/ports.ts";
 import { discoverProviderModels } from "./provider-discover.ts";
 import { ThinkingEffortUnsupportedError } from "../runtime/thinking-profile.ts";
 import { resolveEffectiveProviderPatch } from "../control/model-provider-tool.ts";
@@ -2226,8 +2229,19 @@ export async function startAdminConsole(options: {
       });
       // Model catalog: a provisions write, then the tenant catalog reconcile; the watcher publishes only once `GET /models` shows the new list.
       stopAgentEvents.push(onProvisionsWritten(nudgeAgentEvents));
+      // Group chat (G1): one durable log store beside the registry; Agents answer through the same personal task path as `POST /runs`.
+      const groupAgents = { list: (id: string) => agentResolver!.list(id), get: (id: string, ref: AgentRef) => agentResolver!.get(id, ref) };
+      const groups = new GroupService({
+        store: GroupStore.open(join(options.paths.root, "groups", "groups.db")),
+        directory: createGroupDirectory({ agents: groupAgents, accountLabel: id => registry.accounts().getUser(id)?.username ?? null, accountEnabled: id => registry.accounts().getUser(id)?.enabled === true }),
+        turns: createGroupTurnPort({ service, agents: groupAgents }),
+        activity: (accountId, body) => agentEvents.publish(accountId, body),
+      });
+      stopAgentEvents.push(() => { groups.close(); groups.store().close(); });
+      groups.resume();
       accountContext.agentApi = new AgentApiHttp({
         events: agentEvents,
+        groups,
         authenticate: request => mcpBearerPrincipal(request.headers.get("authorization")),
         service,
         context: principal => baseContextFor(principal),

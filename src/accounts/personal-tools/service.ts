@@ -392,6 +392,8 @@ const traceUserId = (ids: TraceIds): string => "authority" in ids ? principalAcc
 /** The group installation a DingTalk task came from, as admission recorded it in `source_json` (R6-3); null for any other task. */
 function isGroupSourced(source: PersonalRequestSource, installation: { conversationKind?: string } | null | undefined): boolean {
   if (source.provider === "digital_twin") return true;
+  // A turn the Agent API group chat granted (source.groupChat, written only by createTask below): other members' text, a shared answer.
+  if (source.provider === "mcp" && source.groupChat !== undefined) return true;
   if (source.provider !== "dingtalk" && !(source.provider === "routine" && source.schedule)) return false;
   const kind = installation?.conversationKind ?? source.installation?.conversationKind;
   // Fail closed: a channel task with an installation but no recorded kind (written before the kind was stored) counts as group.
@@ -2254,7 +2256,7 @@ export class PersonalToolsService implements PersonalHttpService {
    * (same Agent, no other run in progress) and the admission run in one synchronous step, so two concurrent submits
    * cannot both pass it; the executor's one-live-run-per-session rule stays the backstop.
    */
-  async createTask(userId: string, input: PersonalTaskCreateInput, provider: "web" | "mcp" = "web", options?: { conversation?: string; agentApi?: { management: true } }): Promise<PersonalTaskView> {
+  async createTask(userId: string, input: PersonalTaskCreateInput, provider: "web" | "mcp" = "web", options?: { conversation?: string; agentApi?: { management: true }; groupChat?: { groupId: string } }): Promise<PersonalTaskView> {
     const { files: rawFiles, ...rest } = input;
     const files = rawFiles?.length ? taskFiles(rawFiles) : [];
     if (files.length > 0 && provider !== "mcp") fail("INVALID_INPUT");
@@ -2262,6 +2264,9 @@ export class PersonalToolsService implements PersonalHttpService {
     // Recorded only by the Agent API door (task-ops submitTask); only a plain "mcp" admission can carry it.
     const agentApi = options?.agentApi;
     if (agentApi !== undefined && (provider !== "mcp" || this.#rehearsal)) fail("INVALID_INPUT");
+    // Recorded only by the group chat (src/groups): a group turn is never a management run and needs its own conversation.
+    const groupChat = options?.groupChat;
+    if (groupChat !== undefined && (provider !== "mcp" || this.#rehearsal || agentApi !== undefined || conversation === undefined)) fail("INVALID_INPUT");
     let session: { key: string } | undefined;
     if (conversation !== undefined) {
       const agent = rest.agent as { ownerAccountId?: unknown; agentId?: unknown } | undefined;
@@ -2276,7 +2281,7 @@ export class PersonalToolsService implements PersonalHttpService {
       // The rehearsal prefix is part of the immutable admission: the durable mark of a rehearsal task.
       return { policy, source: { provider, connectionScope: (this.#rehearsal ? REHEARSAL_SCOPE_PREFIX : "") + (provider === "mcp" ? `mcp:${userId}` : `web:${userId}`),
         conversationId: conversation !== undefined ? apiConversationSourceId(conversation) : provider === "mcp" ? `mcp:${userId}` : userId, messageId,
-        ...(agentApi === undefined ? {} : { agentApi }) } };
+        ...(agentApi === undefined ? {} : { agentApi }), ...(groupChat === undefined ? {} : { groupChat }) } };
     }, session, undefined, undefined, files.length > 0 ? { files } : undefined);
   }
 
