@@ -8,6 +8,7 @@ import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { foldGroup } from "./rules.ts";
+import { bodyHash } from "./identity.ts";
 import { GroupBlobs } from "./blobs.ts";
 import type { Attachment, GroupEvent, GroupEventBody, GroupState, EventAuthor } from "./model.ts";
 import type { LinkedAccount, PersonLink, PersonLinkSignature, SignedPersonLink } from "./identity.ts";
@@ -229,6 +230,33 @@ export class GroupStore {
   }
   asideCount(groupId: string): number { return (this.#db.query("SELECT COUNT(*) AS n FROM group_aside WHERE group_id=?").get(groupId) as { n: number }).n; }
   dropAside(groupId: string, eventIds: readonly string[]): void { for (const id of eventIds) this.#db.query("DELETE FROM group_aside WHERE group_id=? AND event_id=?").run(groupId, id); }
+  /** The highest seq of a message posted before `at` (0 when none). */
+  maxMessageSeqBefore(groupId: string, at: number): number {
+    return (this.#db.query("SELECT COALESCE(MAX(seq),0) AS n FROM group_events WHERE group_id=? AND type='message.posted' AND at<?").get(groupId, at) as { n: number }).n;
+  }
+  /**
+   * G6: tombstones message bodies up to `upToSeq`: text, mentions, attachments (and inline thumbs) are dropped from the stored event, which keeps only the hash its
+   * author signed (`redacted.bodyHash`), so a copy still verifies the chain. Edits of those messages go the same way. Returns the blobs the dropped messages named
+   * and how many bodies were stripped.
+   */
+  expireMessages(groupId: string, upToSeq: number): { blobs: string[]; stripped: number } {
+    const rows = this.#db.query("SELECT * FROM group_events WHERE group_id=? AND seq<=? AND type IN ('message.posted','message.edited')").all(groupId, upToSeq) as EventRow[];
+    const seqOf = new Map<string, number>(rows.filter(row => row.type === "message.posted").map(row => [row.event_id, row.seq]));
+    const blobs: string[] = []; let stripped = 0;
+    this.#db.transaction(() => {
+      for (const row of rows) {
+        const body = JSON.parse(row.body_json) as { text?: string; redacted?: unknown; attachments?: Attachment[]; target?: string };
+        if (body.redacted !== undefined) continue;
+        if (row.type === "message.edited" && !(typeof body.target === "string" && (seqOf.get(body.target) ?? Infinity) <= upToSeq)) continue;
+        for (const attachment of body.attachments ?? []) blobs.push(attachment.sha256);
+        const tomb = row.type === "message.posted" ? { text: "", mentions: [], redacted: { bodyHash: bodyHash(row.type, body) } } : { target: body.target, text: "", redacted: { bodyHash: bodyHash(row.type, body) } };
+        this.#db.query("UPDATE group_events SET body_json=? WHERE group_id=? AND seq=?").run(JSON.stringify(tomb), groupId, row.seq);
+        stripped += 1;
+      }
+    }).immediate();
+    this.#states.delete(groupId);
+    return { blobs: [...new Set(blobs)], stripped };
+  }
   /** The newest event that set the home (`home.term` or `home.moved`), the proof of the current term. */
   homeClaimEvent(groupId: string): GroupEvent | null {
     const row = this.#db.query("SELECT * FROM group_events WHERE group_id=? AND type IN ('home.term','home.moved') ORDER BY seq DESC LIMIT 1").get(groupId) as EventRow | null;

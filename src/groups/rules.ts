@@ -25,7 +25,7 @@ export function reduceGroup(state: GroupState | null, event: GroupEvent): GroupS
     const engine = event.body.engine;
     return { groupId: event.groupId, name: event.body.name, routing: event.body.routing, settings: withDefaults(event.body.settings), creator: event.body.creator, members: [], headSeq: event.seq, createdAt: event.at, deleted: false,
       originEngineId: engine?.id ?? null, engines: engine === undefined ? {} : { [engine.id]: engine.publicKey }, pins: [], pinProposals: [], invitations: [],
-      term: 1, homeSince: event.at, termBasedOnSeq: 0, headEventId: event.eventId, engineLinks: engine?.links === undefined ? {} : { [engine.id]: engine.links.map(link => ({ ...link })) } };
+      expiredUpTo: 0, term: 1, homeSince: event.at, termBasedOnSeq: 0, headEventId: event.eventId, engineLinks: engine?.links === undefined ? {} : { [engine.id]: engine.links.map(link => ({ ...link })) } };
   }
   if (state === null) throw new Error(`${event.type} before group.created`);
   if (event.seq !== state.headSeq + 1) throw new Error(`group ${event.groupId}: seq ${event.seq} after ${state.headSeq}`);
@@ -62,6 +62,7 @@ export function reduceGroup(state: GroupState | null, event: GroupEvent): GroupS
       break;
     }
     case "engine.advertised": next.engineLinks[event.body.engine.id] = (event.body.engine.links ?? []).map(link => ({ ...link })); break;
+    case "message.expired": next.expiredUpTo = Math.max(state.expiredUpTo ?? 0, event.body.upToSeq); break;
     case "tail.resolved": if (state.lastChange !== undefined && event.body.term === state.term) next.lastChange = { ...state.lastChange, resequenced: state.lastChange.resequenced + event.body.resequenced, dropped: state.lastChange.dropped + event.body.droppedCount }; break;
     case "member.joined": {
       const { member, role, handle, displayName, ownerOf, engine, sameAs, consent } = event.body;
@@ -193,6 +194,11 @@ export function eventRejection(state: GroupState, event: Pick<GroupEvent, "type"
     }
     case "home.term": return author.kind === "system" ? termClaimRejection(state, body as unknown as Extract<GroupEvent, { type: "home.term" }>["body"]) : "not_system";
     case "tail.resolved": return author.kind === "system" ? null : "not_system";
+    case "message.expired": {
+      if (author.kind !== "system") return "not_system";
+      if (!Number.isSafeInteger(body.upToSeq) || (body.upToSeq as number) < 1 || (body.upToSeq as number) > state.headSeq) return "invalid_range";
+      return (state.settings.retention ?? "forever") === "forever" ? "retention_off" : null;
+    }
     case "engine.advertised": {
       const engine = body.engine as EngineKey | undefined;
       if (engine === undefined || typeof engine.id !== "string" || state.engines[engine.id] !== engine.publicKey || !validEngineLinks(engine.links)) return "invalid_engine";

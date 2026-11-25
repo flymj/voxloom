@@ -24,7 +24,7 @@ import {
 } from "./rules.ts";
 import { GroupStore, ReplicaHoleError, type EventSigner, type NewEvent, type ReplicaLink } from "./store.ts";
 import {
-  agentKey, agentMember, takeoverOf, TAKEOVER_MODES, LEASE_SECONDS, type TakeoverMode, type TakeoverSettings, type EngineLink, DEFAULT_SETTINGS, filesOf, INVITATION_LIMITS, RETENTION_MS, GROUP_LIMITS, GROUP_MEMORY_SETTINGS, PIN_EVENT_TYPES, PIN_LIMITS, groupMemoryOf, GroupError, OWNER_TIMEOUT_SECONDS, sameAgent, ROUTING_POLICIES, TURN_DETAIL_MAX_CHARS,
+  agentKey, agentMember, messageRetentionOf, FILE_RETENTIONS, type FileRetention, takeoverOf, TAKEOVER_MODES, LEASE_SECONDS, type TakeoverMode, type TakeoverSettings, type EngineLink, DEFAULT_SETTINGS, filesOf, INVITATION_LIMITS, RETENTION_MS, GROUP_LIMITS, GROUP_MEMORY_SETTINGS, PIN_EVENT_TYPES, PIN_LIMITS, groupMemoryOf, GroupError, OWNER_TIMEOUT_SECONDS, sameAgent, ROUTING_POLICIES, TURN_DETAIL_MAX_CHARS,
   type GroupInvitation, type JoinConsent, type MemberState, type LinkClosedReason, type OwnerPresence, type OwnerState, type Attachment, type GroupFileSettings, type GroupPin, type PinProposal, type WaitKind, type AgentRef, type EngineKey, type EventAuthor, type GroupEvent, type GroupPresence, type GroupRouting, type GroupSettings, type GroupState, type HumanRef, type LiveFrame, type MemberRef, type Mention, type PresenceState, type TurnOutcome,
 } from "./model.ts";
 import { LINK_AUTH_WINDOW_MS, parseLinkAuth, verifyEvent, verifyLinkAuth } from "./identity.ts";
@@ -516,7 +516,7 @@ export class GroupService implements BlobService {
     return this.get(accountId, groupId);
   }
 
-  patch(accountId: string, groupId: string, input: { name?: string; routing?: GroupRouting; settings?: { chain?: Partial<GroupSettings["chain"]>; waiting?: Partial<GroupSettings["waiting"]>; home?: string | null; history?: GroupSettings["history"]; memory?: GroupSettings["memory"]; files?: unknown; /** G6 */ takeover?: unknown } }): GroupView {
+  patch(accountId: string, groupId: string, input: { name?: string; routing?: GroupRouting; settings?: { chain?: Partial<GroupSettings["chain"]>; waiting?: Partial<GroupSettings["waiting"]>; home?: string | null; history?: GroupSettings["history"]; memory?: GroupSettings["memory"]; files?: unknown; /** G6 */ takeover?: unknown; retention?: unknown } }): GroupView {
     let viaHome: Extract<GroupEvent, { type: "settings.changed" }>["body"] | null = null;
     const written = this.#store.append(groupId, state => {
       const current = this.#own(accountId, groupId);
@@ -540,6 +540,10 @@ export class GroupService implements BlobService {
         if (input.settings.takeover !== undefined) {
           const merged = this.#checkTakeover(current, input.settings.takeover);
           if (JSON.stringify(merged) !== JSON.stringify(takeoverOf(current.settings))) next.takeover = merged;
+        }
+        if (input.settings.retention !== undefined && input.settings.retention !== messageRetentionOf(current.settings)) {
+          if (!(FILE_RETENTIONS as readonly unknown[]).includes(input.settings.retention)) throw new GroupError("invalid_request", "invalid_retention", "settings.retention must be forever, 90d or 30d.");
+          next.retention = input.settings.retention as FileRetention;
         }
         if (input.settings.files !== undefined) {
           const changes = checkFileSettings(input.settings.files);
@@ -881,7 +885,7 @@ export class GroupService implements BlobService {
     for (const groupId of this.#store.allOpenGroupIds()) { const state = this.#store.state(groupId); if (state !== null) this.#migrateHome(state); }
     // G4: the retention sweeper runs now and then hourly.
     if (this.#store.blobs() !== null && this.#sweeper === null) {
-      const sweep = (): void => { try { this.sweepFiles(); } catch { /* tried again next hour */ } };
+      const sweep = (): void => { try { this.sweepMessages(); this.sweepFiles(); } catch { /* tried again next hour */ } };
       sweep();
       this.#sweeper = setInterval(sweep, 3_600_000);
       (this.#sweeper as { unref?: () => void }).unref?.();
@@ -1598,7 +1602,7 @@ export class GroupService implements BlobService {
         if (Object.keys(body).some(key => !["name", "routing", "settings"].includes(key))) return reject("invalid_body");
         if (typeof body.settings === "object" && body.settings !== null) {
           const given = body.settings as Record<string, unknown>;
-          if (Object.keys(given).some(key => !["chain", "waiting", "history", "memory", "files", "takeover"].includes(key))) return reject("invalid_body");
+          if (Object.keys(given).some(key => !["chain", "waiting", "history", "memory", "files", "takeover", "retention"].includes(key))) return reject("invalid_body");
           if (given.takeover !== undefined) { try { this.#checkTakeover(state, given.takeover); } catch (error) { if (error instanceof GroupError) return reject(error.reason); throw error; } }
           if (given.files !== undefined) { try { checkFileSettings(given.files); } catch (error) { if (error instanceof GroupError) return reject(error.reason); throw error; } }
         }
@@ -2505,6 +2509,35 @@ export class GroupService implements BlobService {
   /** Parses the `attachments` of a post request body. */
   static parseAttachments(value: unknown): AttachmentInput[] { return parsePostedAttachments(value); }
 
+  /** G6: a `message.expired` checkpoint folded here (home or replica): the bodies are tombstoned in this engine's log and the blobs only they named are deleted. */
+  #onExpired(event: Extract<GroupEvent, { type: "message.expired" }>): void {
+    const group = this.#store.state(event.groupId);
+    if (group === null || eventRejection({ ...group, headSeq: event.seq - 1, settings: group.settings }, event) !== null) return;
+    const { blobs } = this.#store.expireMessages(event.groupId, event.body.upToSeq);
+    for (const sha of blobs) { try { if (!this.#stillCarried(event.groupId, sha)) this.#store.blobs()?.remove(event.groupId, sha, "expired"); } catch { /* best effort */ } }
+  }
+
+  /**
+   * G6: the home checkpoints message retention: every message older than the group's retention is tombstoned on every replica with ONE signed
+   * `message.expired { upToSeq }` (bodies and inline thumbs gone, hashes kept). A file's retention is the stricter of the file setting and this one (`sweepFiles`).
+   */
+  sweepMessages(now: number = this.#now): { checkpoints: number } {
+    let checkpoints = 0;
+    for (const groupId of this.#store.allOpenGroupIds()) {
+      const state = this.#store.state(groupId);
+      if (state === null || state.deleted || !this.isHome(state)) continue;
+      const retention = messageRetentionOf(state.settings);
+      const ms = RETENTION_MS[retention];
+      if (ms === null) continue;
+      const upToSeq = this.#store.maxMessageSeqBefore(groupId, now - ms);
+      if (upToSeq <= state.expiredUpTo) continue;
+      const written = this.#store.append(groupId, current => current === null || current.deleted || upToSeq <= current.expiredUpTo ? [] : [{ eventId: `exp-${newGroupId(this.#now)}`, author: { kind: "system" }, at: this.#now, event: { type: "message.expired", body: { upToSeq, cutoff: now - ms, retention } } }]);
+      const creator = this.#store.creatorOf(groupId);
+      if (written.length > 0 && creator !== null) { this.#emit(creator, written); checkpoints += 1; }
+    }
+    return { checkpoints };
+  }
+
   /** Whether any message that is not removed still carries the blob. */
   #stillCarried(groupId: string, sha256: string): boolean {
     const known = this.#reference(groupId, sha256);
@@ -2558,7 +2591,9 @@ export class GroupService implements BlobService {
     for (const groupId of this.#store.allOpenGroupIds()) {
       const state = this.#store.state(groupId);
       if (state === null || state.deleted) continue;
-      const retention = RETENTION_MS[filesOf(state.settings).retention];
+      // A file lives no longer than the stricter of the file retention and the message retention.
+      const limits = [RETENTION_MS[filesOf(state.settings).retention], RETENTION_MS[messageRetentionOf(state.settings)]].filter((ms): ms is number => ms !== null);
+      const retention = limits.length === 0 ? null : Math.min(...limits);
       for (const blob of blobs.held(groupId)) {
         const known = this.#reference(groupId, blob.sha256);
         if (known === null) { if (now - blob.storedAt > ORPHAN_GRACE_MS) { blobs.forget(groupId, blob.sha256); out.orphans += 1; } continue; }
@@ -2955,6 +2990,7 @@ export class GroupService implements BlobService {
     for (const event of events) {
       // G4: a removed file leaves every replica when the removal is folded; a deleted group takes its blobs with it.
       if (event.type === "file.removed") this.#onFileRemoved(event);
+      if (event.type === "message.expired") this.#onExpired(event);
       if (event.type === "group.deleted") { try { this.#store.blobs()?.removeGroup(event.groupId); } catch { /* best effort */ } }
       for (const listener of [...(this.#listeners.get(event.groupId) ?? [])]) { try { listener(event); } catch { /* one reader never blocks the writer */ } }
       this.#options.activity?.(accountId, { type: "group.activity", groupId: event.groupId, groupSeq: event.seq });

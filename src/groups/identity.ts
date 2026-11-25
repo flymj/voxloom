@@ -93,7 +93,7 @@ export const UNSIGNED_BODY_KEYS: Readonly<Record<string, readonly string[]>> = {
 
 export function bodyHash(type: string, body: unknown): string {
   // G5: a message the home sent without its content (history `from_join`) carries the hash its author signed.
-  if (type === "message.posted" && body !== null && typeof body === "object") {
+  if ((type === "message.posted" || type === "message.edited") && body !== null && typeof body === "object") {
     const redacted = (body as { redacted?: { bodyHash?: unknown } }).redacted;
     if (typeof redacted?.bodyHash === "string" && /^[0-9a-f]{64}$/u.test(redacted.bodyHash)) return redacted.bodyHash;
   }
