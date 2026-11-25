@@ -5,6 +5,8 @@ import { DEFAULT_FACT_CONFIDENCE, KIND_OF_FACT_TYPE } from "../knowledge/atomic-
 import { classifyAutoSediment } from "../knowledge/memory-policy.ts";
 import { MEMORY_EXCERPT_CHARS, PersonalMemoryError, type MemoryScope, type MemoryService } from "./memory-service.ts";
 import { modelVisible } from "./memory-visibility.ts";
+import type { GroupProvenance } from "./group-meta.ts";
+import type { WorkspaceStore } from "../workspaces/workspace-store.ts";
 import { MEMORY_GET_MAX_CHARS, MEMORY_NOTE_MAX_CHARS, MEMORY_SEARCH_MAX_LIMIT } from "../accounts/personal-tools/self-protocol.ts";
 
 /**
@@ -21,13 +23,15 @@ import { MEMORY_GET_MAX_CHARS, MEMORY_NOTE_MAX_CHARS, MEMORY_SEARCH_MAX_LIMIT } 
 export const AGENT_MEMORY_BUDGET = { search: 8, get: 8, note: 5 } as const;
 
 export interface AgentMemoryScope { accountId: string; agentId: string }
-export type MemoryLayerName = "agent" | "person";
+export type MemoryLayerName = "agent" | "person" | "group" | "pins";
 
 export interface AgentMemorySearchHit { id: string; short_code: string; kind: string; excerpt: string; layer: MemoryLayerName; updated_at: string }
 export interface AgentMemorySearchResult { results: AgentMemorySearchHit[]; truncated?: boolean }
 export interface AgentMemoryGetResult { id: string; short_code: string; kind: string; layer: MemoryLayerName; content: string; truncated: boolean; updated_at: string }
 export type AgentMemoryNoteResult =
   | { status: "noted" | "duplicate"; id: string; short_code: string }
+  /** Group run only: the text was proposed to the room as a pin; `id` is the pin proposal's id (a person confirms it). */
+  | { status: "proposed"; id: string }
   | { status: "duplicate" }
   | { status: "rejected"; reason: AgentMemoryNoteReason };
 /** Stable codes; never carry the rejected text. */
@@ -86,18 +90,40 @@ export function agentMemoryGet(service: MemoryService, scope: AgentMemoryScope, 
  * a second row); `forgetEpoch` is the epoch the run was admitted under, so a note cannot outlive an owner's "forget everything".
  */
 export function agentMemoryNote(service: MemoryService, scope: AgentMemoryScope, input: { text: string; runId: string; idempotencyKey: string; forgetEpoch: number }, now: number): AgentMemoryNoteResult {
-  const body = input.text.normalize("NFKC").trim();
+  const pre = checkNoteText(input.text);
+  if (pre.rejected !== undefined) return pre.rejected;
+  let store;
+  try { store = service.open({ kind: "personal", accountId: scope.accountId, agentId: scope.agentId }); }
+  catch { return { status: "rejected", reason: "unavailable" }; }
+  return noteIntoStore(store, scope.agentId, input, now);
+}
+
+/** The gates every note passes before a store is touched: shape, secrets, permission statements. */
+export function checkNoteText(text: string): { body: string; rejected?: undefined } | { body: string; rejected: AgentMemoryNoteResult } {
+  const body = text.normalize("NFKC").trim();
   if (body === "" || Array.from(body).length > MEMORY_NOTE_MAX_CHARS) throw new PersonalMemoryError("invalid_arguments", "text is invalid.");
-  if (secretRules(body, body).length > 0) return { status: "rejected", reason: "secret_detected" };
+  if (secretRules(body, body).length > 0) return { body, rejected: { status: "rejected", reason: "secret_detected" } };
   // Permission, rule and obligation statements are not memory (the same gate as extracted facts).
-  if (!classifyAutoSediment(body, { installationKind: "direct", governance: "personal" }).eligible) return { status: "rejected", reason: "permission_or_rule" };
+  if (!classifyAutoSediment(body, { installationKind: "direct", governance: "personal" }).eligible) return { body, rejected: { status: "rejected", reason: "permission_or_rule" } };
+  return { body };
+}
+
+/**
+ * Writes one note into an already opened personal-governance store: the Agent's L2 store (the owner's own run) or an L1 group notebook
+ * (a group run; `provenance` is then the host-resolved origin, merged into an existing duplicate and kept on a new entry).
+ */
+export function noteIntoStore(store: WorkspaceStore, agentId: string, input: { text: string; runId: string; idempotencyKey: string; forgetEpoch: number }, now: number, provenance?: GroupProvenance): AgentMemoryNoteResult {
+  const pre = checkNoteText(input.text);
+  if (pre.rejected !== undefined) return pre.rejected;
+  const body = pre.body;
   let memory;
-  try { memory = service.open({ kind: "personal", accountId: scope.accountId, agentId: scope.agentId }).memory(); }
+  try { memory = store.memory(); }
   catch { return { status: "rejected", reason: "unavailable" }; }
   const digest = statementDigest(body);
   const known = memory.findByStatementDigest(digest);
   if (known !== null) {
     memory.renewObservations([known.candidateId], now);
+    if (provenance !== undefined) { try { store.groupMeta().addProvenance(known.candidateId, provenance, now); } catch { /* provenance is best effort on a duplicate */ } }
     return { status: "duplicate", id: known.candidateId, short_code: known.shortCode };
   }
   const result = memory.create({
@@ -105,10 +131,13 @@ export function agentMemoryNote(service: MemoryService, scope: AgentMemoryScope,
     sourceRuntimeRunId: `${input.runId}#note:${createHash("sha256").update(input.idempotencyKey).digest("hex").slice(0, 24)}`,
     kind: KIND_OF_FACT_TYPE.fact, installationKind: "direct",
     title: clip(body.replace(/\s+/gu, " "), 120), content: body, factType: "fact", subject: null, confidence: DEFAULT_FACT_CONFIDENCE, statementDigest: digest,
-    createdByAgentId: scope.agentId, learning: { sourceForgetEpoch: input.forgetEpoch }, activate: { tier: "observation" },
+    createdByAgentId: agentId, learning: { sourceForgetEpoch: input.forgetEpoch }, activate: { tier: "observation" },
     autoSediment: "agent_note", createdAt: now,
   });
-  if (result.outcome === "created") return { status: "noted", id: result.entry.candidateId, short_code: result.entry.shortCode };
+  if (result.outcome === "created") {
+    if (provenance !== undefined) store.groupMeta().setProvenance(result.entry.candidateId, provenance, now, { kind: "note" });
+    return { status: "noted", id: result.entry.candidateId, short_code: result.entry.shortCode };
+  }
   if (result.outcome === "existing") return { status: "duplicate", id: result.entry.candidateId, short_code: result.entry.shortCode };
   if (result.outcome === "needs_restore") return { status: "rejected", reason: "tombstone" };
   switch (result.reason) {

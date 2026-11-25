@@ -204,7 +204,9 @@ import { GroupStore } from "../groups/store.ts";
 import { loadEngineIdentity } from "../groups/identity.ts";
 import { eventSignerOf } from "../groups/service.ts";
 import { createGroupLinkHandler } from "../groups/link-server.ts";
-import { createGroupDirectory, createGroupTurnPort } from "../groups/ports.ts";
+import { createGroupDirectory, createGroupMemoryDirectory, createGroupMemoryPort, createGroupTurnPort } from "../groups/ports.ts";
+import type { GroupDreamPorts } from "../dream/group-dream.ts";
+import type { GroupGoneProbe } from "../memory/group-way-down.ts";
 import { discoverProviderModels } from "./provider-discover.ts";
 import { ThinkingEffortUnsupportedError } from "../runtime/thinking-profile.ts";
 import { resolveEffectiveProviderPatch } from "../control/model-provider-tool.ts";
@@ -831,6 +833,9 @@ export async function startAdminConsole(options: {
   };
   // Concurrent callers (config dispatch, personal tasks) must share one start: the host is a singleton.
   let manualDream: DreamService | null = null;
+  /** Group chat G3: what the Dream stage and the way-down sweeper need from the group service (set once it exists). */
+  let groupDreamPorts: Omit<GroupDreamPorts, "now"> | null = null;
+  let groupGoneProbe: GroupGoneProbe | null = null;
   const ensureRuntime = (): Promise<RuntimeHost> => runtimeStart ??= startRuntime().catch((error) => { runtimeStart = null; throw error; });
   const factExtractorPort: FactExtractorPort = {
     complete: async input => await (await ensureRuntime()).completePrompt({
@@ -840,6 +845,12 @@ export async function startAdminConsole(options: {
       systemPrompt: input.system, message: input.user, signal: input.signal,
     }),
   };
+  /** The group Dream stage asks for plain text: a completion on the Agent's memory model, no coding session. */
+  const groupDreamComplete = async (input: { system: string; user: string; modelId: string; key: string }): Promise<string> =>
+    await (await ensureRuntime()).completePrompt({
+      requestId: `dream-group:${crypto.randomUUID()}`, telemetry: { source: "unknown", correlationId: "dream-group" },
+      modelId: input.modelId, systemPrompt: input.system, message: input.user, signal: AbortSignal.timeout(120_000),
+    });
   const closeRuntime = async (): Promise<void> => {
     await runtimeStart?.catch(() => undefined);
     if (opsWorker !== null) await opsWorker.stop();
@@ -1293,6 +1304,7 @@ export async function startAdminConsole(options: {
             manualDream ??= new DreamService({
               registry, workspaces, runtime: { run: async input => await (await ensureRuntime()).run(input) },
               resolveModelId: (dreamAgent, modelId) => resolveAgentRuntimeModel(options.paths, dreamAgent, modelId),
+              ...(groupDreamPorts === null || personalMemoryManager === null ? {} : { groupMemory: { manager: personalMemoryManager, ports: { ...groupDreamPorts, requestFacts: (accountId, id) => personalService?.requestFacts(accountId, id) ?? null }, complete: groupDreamComplete } }),
             });
             return manualDream.startManualPersonal(store, agent);
           },
@@ -2262,6 +2274,15 @@ export async function startAdminConsole(options: {
         turns: createGroupTurnPort({ service, agents: groupAgents }),
         activity: (accountId, body) => agentEvents.publish(accountId, body),
       });
+      service.setGroupMemory(createGroupMemoryPort(groups));
+      const groupDirectory = createGroupMemoryDirectory(groups);
+      service.setGroupDirectory({ info: groupDirectory.info });
+      groupGoneProbe = { gone: groupDirectory.gone };
+      groupDreamPorts = {
+        info: groupDirectory.info,
+        emit: (scope, reportId) => agentEvents.publish(scope.accountId, { type: "dream.report", reportId, ownerAccountId: scope.accountId, agentId: scope.agentId }),
+        requestFacts: (accountId, id) => service.requestFacts(accountId, id),
+      };
       stopAgentEvents.push(() => { groups.close(); groups.store().close(); });
       groups.resume();
       groupLinkHandler = createGroupLinkHandler(groups);
@@ -2468,6 +2489,7 @@ export async function startAdminConsole(options: {
       const seams: MemoryUpkeepSeams = options.memoryUpkeep === true ? {} : options.memoryUpkeep;
       memoryUpkeep = new PersonalMemoryUpkeep({
         registry, workspaces, paths: options.paths, personalMemory: personalMemoryManager,
+        ...(groupDreamPorts === null ? {} : { groupMemory: { ports: groupDreamPorts, ...(groupGoneProbe === null ? {} : { probe: groupGoneProbe }), complete: groupDreamComplete } }),
         runtime: seams.runtime ?? { run: async input => await (await ensureRuntime()).run(input) },
         ...(seams.pollMs === undefined ? {} : { pollMs: seams.pollMs }),
         ...(seams.maintenanceMs === undefined ? {} : { maintenanceMs: seams.maintenanceMs }),

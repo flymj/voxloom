@@ -359,7 +359,11 @@ export type AccountEvent =
   | { type: "group.changed"; seq: number; at: number; groupId: string }
   | { type: "group.activity"; seq: number; at: number; groupId: string; /** The group's own sequence of the logged event (`seq` is the account cursor). */ groupSeq: number }
   | { type: "change.pending"; seq: number; at: number; changeId: string }
-  | { type: "change.settled"; seq: number; at: number; changeId: string; state: Exclude<ChangeState, "pending"> };
+  | { type: "change.settled"; seq: number; at: number; changeId: string; state: Exclude<ChangeState, "pending"> }
+  /** SDK 1.4.20: the Agent's Dream wrote a report with group sections; read it with `dreamReport(agent)`. */
+  | { type: "dream.report"; seq: number; at: number; ownerAccountId: string; agentId: string; reportId: string }
+  /** SDK 1.4.20: a pin or a pin proposal of the group changed; re-read `getGroup(groupId)`. */
+  | { type: "pin.changed"; seq: number; at: number; groupId: string };
 /**
  * `ready`: the stream is open and `seq` is the newest cursor (list after this to miss nothing). `reset`: the resume cursor was too old
  * (or from another server run), events may have been missed: re-read everything; the stream continues from `seq`.
@@ -386,6 +390,8 @@ export interface GroupSettings {
   home: string | null;
   /** Reserved (a later phase): what a member who joins later may read. */
   history: "all" | "from_join";
+  /** SDK 1.4.20: whether a member Agent may carry what it learnt here into its long-term memory (through its Dream and its owner's decision). Absent: `may_be_learnt`. */
+  memory?: "may_be_learnt" | "stays_here";
 }
 /** A group member. `engineId` is reserved (a later phase: members of other engines); absent in this version. */
 export type GroupMemberRef = { kind: "human"; accountId: string; engineId?: string } | { kind: "agent"; ownerAccountId: string; agentId: string; engineId?: string };
@@ -442,7 +448,14 @@ export interface GroupView extends GroupSummary {
   pending?: GroupPendingPost[];
   /** Live presence of the member engines (never logged). */
   presence?: GroupPresence;
+  /** SDK 1.4.20 (`capabilities.groupMemory`): the pins the room agreed on, oldest first (at most 100). Absent from an engine older than 1.4.20. */
+  pins?: GroupPin[];
+  /** SDK 1.4.20: Agents' pin proposals that wait for a person (at most 20): decide with `decideGroupPin`. */
+  pinProposals?: GroupPinProposal[];
 }
+export interface GroupPin { pinId: string; text: string; addedSeq: number; confirmedBy: GroupMemberRef & { kind: "human" } }
+export interface GroupPinProposal { pinId: string; text: string; proposer: GroupMemberRef & { kind: "agent" }; sources: number[]; proposedSeq: number }
+export type GroupPinState = "added" | "pending" | "rejected" | "removed";
 export type GroupLinkState = "self" | "connecting" | "linked" | "unreachable" | "refused" | "not_linked";
 /**
  * Where the group's home is, from this engine. `reachable: false` (with `since`): the copy is readable, posts wait in `pending` and go in order when
@@ -465,7 +478,7 @@ export interface GroupHomeAddress { engineId: string; publicKey: string; origin:
 export interface GroupLinkGrant { engineId: string; token: string; expiresAt: number; home: GroupHomeAddress }
 export interface GroupLinkInfo { groupId: string; home: GroupHomeInfo; headSeq: number; pending: number }
 export interface CreateGroupInput { name: string; agents: AgentRef[]; /** Default: `single` with one Agent, else `mention_only`. */ routing?: GroupRouting; /** Reserved: omit or null in this version. */ home?: string | null }
-export interface UpdateGroupInput { name?: string; routing?: GroupRouting; settings?: { chain?: Partial<GroupChainSettings>; waiting?: Partial<GroupWaitingSettings>; history?: "all" | "from_join"; home?: null } }
+export interface UpdateGroupInput { name?: string; routing?: GroupRouting; settings?: { chain?: Partial<GroupChainSettings>; waiting?: Partial<GroupWaitingSettings>; history?: "all" | "from_join"; home?: null; memory?: "may_be_learnt" | "stays_here" } }
 export interface PostGroupMessageInput { eventId: string; text: string; /** Agents to address besides the `@name`s in the text (they must be members). */ mentions?: AgentRef[]; /** The `eventId` of a message of the group. */ replyTo?: string }
 /** A post accepted by an engine that is not the home and not yet logged has `event.seq === 0` and `pending` set (HTTP 202). */
 export interface PostGroupMessageResult { event: GroupEvent; replayed: boolean; pending?: GroupPendingPost }
@@ -494,6 +507,11 @@ export type GroupEvent = GroupEventBase & (
   | { type: "turn.granted"; body: { agent: AgentRef; upToSeq: number; chainId: string; triggerSeq: number; reason: "mention" | "relay" | "routing.single" | "routing.facilitator" } }
   /** The turn is parked until the Agent's owner decides (it stays active; `turn.ended` follows). No run id here: the owner's `GroupView.waiting` has it. After the decision the log shows nothing until `turn.ended`; the live `turn.typing` frame marks the resume. */
   | { type: "turn.waiting"; body: { agent: AgentRef; chainId: string; grantSeq: number; kind: GroupWaitKind } }
+  /** SDK 1.4.20: an Agent proposes a fact for the room's pinboard; nothing is pinned until a person confirms (`pin.added`). `pinId` is the event's own id. */
+  | { type: "pin.proposed"; body: { pinId: string; text: string; proposer: GroupMemberRef & { kind: "agent" }; sources: number[] } }
+  | { type: "pin.added"; body: { pinId: string; text: string; confirmedBy: GroupMemberRef & { kind: "human" } } }
+  | { type: "pin.rejected"; body: { pinId: string; rejectedBy: GroupMemberRef & { kind: "human" } } }
+  | { type: "pin.removed"; body: { pinId: string; removedBy: GroupMemberRef & { kind: "human" } } }
   | { type: "turn.ended"; body: { agent: AgentRef; outcome: GroupTurnOutcome; chainId: string; grantSeq: number | null; triggerSeq: number; reason?: string; /** The reason in words for a person (a Qoder Cloud Agent's turn), at most 300 characters. */ detail?: string; messageSeq?: number; messageEventId?: string } }
 );
 /** Wire-only frames: no id, never replayed or logged. */
@@ -723,6 +741,22 @@ export interface AgentBackend {
   postGroupMessage?(groupId: string, input: PostGroupMessageInput): Promise<PostGroupMessageResult>;
   readGroup?(groupId: string, seq: number): Promise<{ readSeq: number; unread: number }>;
   /**
+   * Group memory (`capabilities.groupMemory`; see supportsGroupMemory), SDK 1.4.20. Owner door, management scope. A person confirms or declines an
+   * Agent's pin proposal (`pinProposals` of the group view); `pending` means this engine is not the group's home and has not heard back yet.
+   */
+  decideGroupPin?(groupId: string, pinId: string, decision: "confirm" | "reject"): Promise<{ pinId: string; state: GroupPinState; pin?: GroupPin }>;
+  removeGroupPin?(groupId: string, pinId: string): Promise<{ pinId: string; state: GroupPinState }>;
+  /** The Agent's Dream report; `groups` holds what it learnt in groups and would like to remember (see `DreamReportGroups`). */
+  dreamReport?(agent: AgentRef): Promise<DreamReport>;
+  /** Approves or rejects candidates of a Dream report (`groupPolicy: "never"` also stops proposals from the group(s) concerned). */
+  decideDream?(agent: AgentRef, input: DreamDecisionInput): Promise<DreamDecisionResult>;
+  groupMemorySettings?(agent: AgentRef, groupId: string): Promise<GroupMemorySettings>;
+  setGroupMemorySettings?(agent: AgentRef, groupId: string, patch: Partial<Pick<GroupMemorySettings, "promote" | "onLeave">>): Promise<GroupMemorySettings>;
+  /** Erases what the Agent learnt in the group (its notebook and proposals; with `alsoPromoted`, also the entries whose origin is exactly that group). Irreversible. */
+  forgetGroupMemory?(agent: AgentRef, groupId: string, alsoPromoted: boolean): Promise<{ notebook: boolean; candidates: number; promoted: number }>;
+  /** Says which groups' runs may read one entry of the Agent's own memory: `null`, `"groups"` or `"group:<groupId>"`. */
+  setMemoryShareable?(agent: AgentRef, candidateId: string, shareable: string | null): Promise<{ candidateId: string; shareable: string | null }>;
+  /**
    * One group's log as an endless stream: `ready` first, then logged events in `seq` order after `after` (default: from the start), then live
    * (new events and live-only `turn.typing` / `message.delta`). Reconnects with the last `seq` by itself and never repeats or reorders logged
    * events; ends after `group.deleted`, by `signal`, or on a final server verdict (an unknown group, a cursor ahead of the log).
@@ -829,3 +863,45 @@ export interface McpOAuthStatus {
   expiresAt?: number;
   error?: string;
 }
+
+/** The group part of an Agent's Dream report (SDK 1.4.20). */
+export type GroupCandidateState = "proposed" | "probation" | "confirmed" | "rejected" | "held";
+export interface DreamCandidate {
+  candidateId: string; text: string;
+  kind: "skill" | "owner_preference" | "world_fact" | "project_fact" | "person_at_work" | "room_logistics";
+  /** `people`: the "people I work with" partition (never an instruction). */
+  partition: "people" | null;
+  state: GroupCandidateState;
+  /** Put into probation by `promote: auto` rather than waiting for the owner. */
+  auto: boolean;
+  /** The Agent's memory entry the promotion wrote (probation or confirmed). */
+  entryId: string | null;
+  provenance: { seqs: number; days: number; chains: number; ownerConfirmed: boolean; authors: Array<{ kind: "human" | "agent"; accountId?: string; ownerAccountId?: string; agentId?: string; isOwner: boolean }> };
+  /** The gates it passed, in order: policy, confidentiality, source_trust, corroboration (code), generality, other_people (model, which can only restrict). */
+  gates: Array<{ gate: string; by: "code" | "model"; passed: boolean }>;
+}
+export interface DreamGroupSection {
+  groupId: string; groupName: string; groupMemory: "may_be_learnt" | "stays_here"; promote: "ask" | "auto" | "never";
+  candidates: DreamCandidate[];
+  /** What was examined and kept in the notebook, by reason: counts only. */
+  held: { count: number; byReason: Record<string, number> };
+  consolidated: number;
+}
+export interface DreamReportGroups {
+  reportId: string; day: string; createdAt: number; sections: DreamGroupSection[];
+  skipped: Array<{ groupId: string; groupName: string | null; reason: "no_new_notes" | "group_cap" | "group_gone" | "budget" | string; detail?: string }>;
+}
+export interface DreamReport {
+  night: { day: string; ranAt: number; status: "ok" | "failed" | "skipped" | "running"; reason: string } | null;
+  /** Null when no night looked at a group. */
+  groups: DreamReportGroups | null;
+  /** The rest of the report (learned, merged, review, trend ...): see the server's `dream_report`. */
+  [key: string]: unknown;
+}
+export interface DreamDecisionInput { reportId: string; decisions: Array<{ candidateId: string; decision: "approve" | "reject" }>; groupPolicy?: "never"; groupId?: string }
+export interface DreamDecisionResult {
+  reportId: string;
+  results: Array<{ candidateId: string; decision: "approve" | "reject"; ok: boolean; state?: GroupCandidateState; entryId?: string | null; error?: string }>;
+  groups: Array<{ groupId: string; promote: "ask" | "auto" | "never" }>;
+}
+export interface GroupMemorySettings { groupId: string; promote: "ask" | "auto" | "never"; onLeave: "purge" | "archive_30d"; lastPassAt: number }

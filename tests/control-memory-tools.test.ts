@@ -27,9 +27,9 @@ function context(over: Partial<ControlContext> & { principal?: ControlContext["p
 }
 const run = (name: string, args: Record<string, unknown>, ctx: ControlContext) => executeControlTool(name, args, ctx);
 
-test("the fifteen memory tools live in voxloom_knowledge: 25 of 32 operations, still one namespace per domain", () => {
+test("the memory tools (the fifteen and the four group-memory ones) live in voxloom_knowledge: 29 of 32 operations, still one namespace per domain", () => {
   const knowledge = chatControlNamespaces().find(group => group.namespace === "voxloom_knowledge")!;
-  expect(knowledge.tools.length).toBe(25);
+  expect(knowledge.tools.length).toBe(29);
   expect(knowledge.tools.length).toBeLessThanOrEqual(CHAT_NAMESPACE_MAX_OPERATIONS);
   expect(chatControlNamespaces()).toHaveLength(3);
   for (const name of MEMORY_TOOLS) {
@@ -42,7 +42,7 @@ test("the fifteen memory tools live in voxloom_knowledge: 25 of 32 operations, s
     expect(spec.inputSchema.required ?? []).not.toContain("agentId");
   }
   expect(CONTROL_TOOLS.filter(t => MEMORY_TOOLS.has(t.name)).map(t => [t.name, t.effect]).sort()).toEqual([
-    ["dismiss_skill_candidate", "write"], ["dream_now", "write"], ["dream_report", "read"], ["forget_memory", "write"], ["get_memory", "read"], ["list_memories", "read"], ["list_skill_candidates", "read"], ["memory_metrics", "read"], ["promote_skill_candidate", "write"], ["propose_skill_revision", "write"], ["recall_memory", "read"], ["remember", "write"], ["restore_memory", "write"], ["retire_memory", "write"], ["revert_skill_revision", "write"],
+    ["dismiss_skill_candidate", "write"], ["dream_decide", "write"], ["dream_now", "write"], ["dream_report", "read"], ["forget_group", "write"], ["forget_memory", "write"], ["get_memory", "read"], ["list_memories", "read"], ["list_skill_candidates", "read"], ["memory_metrics", "read"], ["promote_skill_candidate", "write"], ["propose_skill_revision", "write"], ["recall_memory", "read"], ["remember", "write"], ["restore_memory", "write"], ["retire_memory", "write"], ["revert_skill_revision", "write"], ["set_group_memory", "write"], ["set_memory_shareable", "write"],
   ]);
   expect(CONTROL_TOOLS.find(t => t.name === "forget_memory")!.description).toMatch(/IRREVERSIBLE/);
   for (const name of ["remember", "retire_memory", "restore_memory", "forget_memory", "promote_skill_candidate", "dismiss_skill_candidate", "propose_skill_revision", "revert_skill_revision", "dream_now"]) expect(MANAGEMENT_MCP_TOOLS.has(name)).toBe(true);
@@ -125,7 +125,7 @@ test("scope person addresses the cross-Agent layer without an agentId; a secret 
   const stranger: ControlContext = { ...ctx, principal: { userId: "bob", displayName: "Bob", preset: "management" } };
   expect(((await run("list_memories", { scope: "person" }, stranger)).payload as { entries: unknown[] }).entries).toEqual([]);
   expect((await run("forget_memory", { scope: "person", candidateId: id, expectedRevision: 1 }, ctx)).payload).toMatchObject({ forgotten: 1 });
-  for (const name of [...MEMORY_TOOLS].filter(n => !n.endsWith("_skill_candidate") && !n.endsWith("_skill_candidates") && !n.endsWith("_skill_revision") && !n.startsWith("dream_"))) expect(CONTROL_TOOLS.find(t => t.name === name)!.inputSchema.properties).toHaveProperty("scope");
+  for (const name of [...MEMORY_TOOLS].filter(n => !n.endsWith("_skill_candidate") && !n.endsWith("_skill_candidates") && !n.endsWith("_skill_revision") && !n.startsWith("dream_") && !["forget_group", "set_group_memory", "set_memory_shareable"].includes(n))) expect(CONTROL_TOOLS.find(t => t.name === name)!.inputSchema.properties).toHaveProperty("scope");
 });
 
 test("list_skill_candidates / promote_skill_candidate: read lists the drafts, promote installs into the library and needs a visible Agent", async () => {
@@ -219,4 +219,25 @@ test("dream_report reads the night through the executor; dream_now starts throug
   // A host without a Dream runner (no model access) says so instead of pretending.
   const noPort = context({ personalMemory: createPersonalMemoryService({ manager }) });
   expect(await run("dream_now", { agentId: "helper" }, noPort)).toMatchObject({ isError: true, payload: { code: "unavailable" } });
+});
+
+test("G3 group-memory tools: set_group_memory reads and sets, set_memory_shareable validates, forget_group needs alsoPromoted, dream_decide refuses a missing report; a person scope is refused", async () => {
+  const ctx = context();
+  const G = "G1xxxxxxxxxxxxxxxxxxxxxxxx";
+  expect((await run("set_group_memory", { agentId: "helper", groupId: G }, ctx)).payload).toMatchObject({ groupId: G, promote: "ask", onLeave: "archive_30d" });
+  expect((await run("set_group_memory", { agentId: "helper", groupId: G, promote: "auto", onLeave: "purge" }, ctx)).payload).toMatchObject({ promote: "auto", onLeave: "purge" });
+  expect((await run("set_group_memory", { agentId: "helper", groupId: G, promote: "sometimes" }, ctx)).payload).toMatchObject({ code: "invalid_arguments" });
+  const remembered = (await run("remember", { agentId: "helper", text: "项目事实：构建用 bun 不用 npm", idempotencyKey: "k1" }, ctx)).payload as { candidateId: string };
+  expect((await run("set_memory_shareable", { agentId: "helper", candidateId: remembered.candidateId, shareable: `group:${G}` }, ctx)).payload).toEqual({ candidateId: remembered.candidateId, shareable: `group:${G}` });
+  expect((await run("set_memory_shareable", { agentId: "helper", candidateId: remembered.candidateId, shareable: null }, ctx)).payload).toMatchObject({ shareable: null });
+  expect((await run("set_memory_shareable", { agentId: "helper", candidateId: remembered.candidateId, shareable: "everyone" }, ctx)).payload).toMatchObject({ code: "invalid_arguments" });
+  expect((await run("set_memory_shareable", { agentId: "helper", candidateId: remembered.candidateId }, ctx)).isError).toBe(true);
+  expect((await run("forget_group", { agentId: "helper", groupId: G }, ctx)).payload).toMatchObject({ code: "invalid_arguments" });
+  expect((await run("forget_group", { agentId: "helper", groupId: G, alsoPromoted: true }, ctx)).payload).toMatchObject({ notebook: false, candidates: 0, promoted: 0 });
+  expect((await run("dream_decide", { agentId: "helper", reportId: "gdr_none", decisions: [] }, ctx)).payload).toMatchObject({ code: "not_found" });
+  expect((await run("dream_decide", { agentId: "helper", reportId: "r", decisions: [{ candidateId: "c", decision: "maybe" }] }, ctx)).payload).toMatchObject({ code: "invalid_arguments" });
+  // The scope is the caller's own account: another account's call touches only its own (empty) store.
+  const stranger: ControlContext = { ...ctx, principal: { userId: "bob", displayName: "Bob", preset: "management" } };
+  expect((await run("forget_group", { agentId: "helper", groupId: G, alsoPromoted: true }, stranger)).payload).toMatchObject({ notebook: false, candidates: 0, promoted: 0 });
+  expect((await run("set_group_memory", { agentId: "helper", groupId: G }, stranger)).payload).toMatchObject({ promote: "ask" });
 });

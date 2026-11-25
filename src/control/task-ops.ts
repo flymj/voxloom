@@ -60,7 +60,7 @@ export interface SubmitTaskInput {
    */
   management?: boolean;
   /** Set only by the group chat (src/groups): the turn is group-sourced. Requires `conversation`; never together with `management`. */
-  groupChat?: { groupId: string };
+  groupChat?: { groupId: string; grantSeq?: number };
   uploads: Array<{ filename: string; mime: string; bytes: Uint8Array }>;
 }
 

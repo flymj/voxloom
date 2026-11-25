@@ -165,10 +165,12 @@ export function validateAdmission(value: unknown, options: { allowEmptyPolicy?: 
   }
   let groupChat: PersonalRequestSource["groupChat"];
   if (hasGroupChat) {
-    const marker = fields(src.groupChat, ["groupId"]);
+    const marker = fields(src.groupChat, ["groupId", ...(typeof (src.groupChat as { grantSeq?: unknown } | null)?.grantSeq === "number" ? ["grantSeq"] : [])]);
     const groupId = text(marker.groupId, 64);
+    const grantSeq = marker.grantSeq;
+    if (grantSeq !== undefined && !(typeof grantSeq === "number" && Number.isSafeInteger(grantSeq) && grantSeq >= 1)) fail("INVALID_INPUT");
     if (src.provider !== "mcp" || hasEntry || hasAgentApi || !/^[A-Za-z0-9_-]{1,64}$/u.test(groupId) || !text(src.conversationId).startsWith(`api:group.${groupId}.`)) fail("INVALID_INPUT");
-    groupChat = { groupId };
+    groupChat = { groupId, ...(typeof grantSeq === "number" ? { grantSeq } : {}) };
   }
   const source: PersonalRequestSource = { provider: src.provider, connectionScope: text(src.connectionScope, 512),
     conversationId: text(src.conversationId), messageId: text(src.messageId), ...(mcpEntry === undefined ? {} : { mcpEntry }), ...(agentApi === undefined ? {} : { agentApi }), ...(groupChat === undefined ? {} : { groupChat }) };

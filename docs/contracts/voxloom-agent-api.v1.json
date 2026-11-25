@@ -8,9 +8,11 @@
       "agent.changed",
       "change.pending",
       "change.settled",
+      "dream.report",
       "group.activity",
       "group.changed",
-      "models.changed"
+      "models.changed",
+      "pin.changed"
     ],
     "frameKeys": [
       "at",
@@ -31,6 +33,11 @@
         "changeId",
         "state"
       ],
+      "dream.report": [
+        "agentId",
+        "ownerAccountId",
+        "reportId"
+      ],
       "group.activity": [
         "groupId",
         "groupSeq"
@@ -38,14 +45,19 @@
       "group.changed": [
         "groupId"
       ],
-      "models.changed": []
+      "models.changed": [],
+      "pin.changed": [
+        "groupId"
+      ]
     },
     "managementOnly": [
       "change.pending",
       "change.settled",
+      "dream.report",
       "group.activity",
       "group.changed",
-      "models.changed"
+      "models.changed",
+      "pin.changed"
     ],
     "path": "/events",
     "resume": [
@@ -222,6 +234,7 @@
     "deliverySteer": true,
     "events": "sse",
     "files": true,
+    "groupMemory": true,
     "groups": true,
     "hostApprovals": true,
     "librarySkills": true,
@@ -605,6 +618,10 @@
     ],
     "proposalTypes": [
       "message.posted",
+      "pin.added",
+      "pin.proposed",
+      "pin.rejected",
+      "pin.removed",
       "turn.ended",
       "turn.waiting"
     ],
@@ -615,6 +632,112 @@
     "signedPersonLinkKeys": [
       "link",
       "signatures"
+    ]
+  },
+  "groupMemory": {
+    "candidateKeys": [
+      "auto",
+      "candidateId",
+      "entryId",
+      "gates",
+      "kind",
+      "partition",
+      "provenance",
+      "state",
+      "text"
+    ],
+    "candidateKinds": [
+      "owner_preference",
+      "person_at_work",
+      "project_fact",
+      "room_logistics",
+      "skill",
+      "world_fact"
+    ],
+    "candidateStates": [
+      "confirmed",
+      "held",
+      "probation",
+      "proposed",
+      "rejected"
+    ],
+    "capability": "groupMemory",
+    "caps": {
+      "archiveDays": 30,
+      "maxCandidates": 20,
+      "maxGroups": 5,
+      "maxInputChars": 12000,
+      "probationReads": 2
+    },
+    "decideFields": [
+      "decisions",
+      "groupId",
+      "groupPolicy",
+      "reportId"
+    ],
+    "decisionResultKeys": [
+      "candidateId",
+      "decision",
+      "ok"
+    ],
+    "decisionResultOptionalKeys": [
+      "entryId",
+      "error",
+      "state"
+    ],
+    "decisions": [
+      "approve",
+      "reject"
+    ],
+    "entryOrigin": "group:<groupId>",
+    "gates": [
+      "confidentiality",
+      "corroboration",
+      "generality",
+      "other_people",
+      "policy",
+      "source_trust"
+    ],
+    "groupMemorySettings": [
+      "may_be_learnt",
+      "stays_here"
+    ],
+    "onLeaveSettings": [
+      "archive_30d",
+      "purge"
+    ],
+    "originPrefix": "group:",
+    "promoteSettings": [
+      "ask",
+      "auto",
+      "never"
+    ],
+    "reportGroupKeys": [
+      "createdAt",
+      "day",
+      "reportId",
+      "sections",
+      "skipped"
+    ],
+    "sectionKeys": [
+      "candidates",
+      "consolidated",
+      "groupId",
+      "groupMemory",
+      "groupName",
+      "held",
+      "promote"
+    ],
+    "shareableValues": [
+      "group:<groupId>",
+      "groups",
+      null
+    ],
+    "skippedReasons": [
+      "budget",
+      "group_cap",
+      "group_gone",
+      "no_new_notes"
     ]
   },
   "groups": {
@@ -655,6 +778,10 @@
       "message.deleted",
       "message.edited",
       "message.posted",
+      "pin.added",
+      "pin.proposed",
+      "pin.rejected",
+      "pin.removed",
       "settings.changed",
       "turn.ended",
       "turn.granted",
@@ -710,6 +837,35 @@
       "settings"
     ],
     "path": "/groups",
+    "pinDecisions": [
+      "confirm",
+      "reject"
+    ],
+    "pinKeys": [
+      "addedSeq",
+      "confirmedBy",
+      "pinId",
+      "text"
+    ],
+    "pinLimits": {
+      "pinsMax": 100,
+      "proposalsMax": 20,
+      "sourcesMax": 20,
+      "textMaxChars": 1000
+    },
+    "pinProposalKeys": [
+      "pinId",
+      "proposedSeq",
+      "proposer",
+      "sources",
+      "text"
+    ],
+    "pinStates": [
+      "added",
+      "pending",
+      "rejected",
+      "removed"
+    ],
     "postFields": [
       "eventId",
       "mentions",
@@ -751,17 +907,21 @@
       "invalid_body",
       "invalid_chain",
       "invalid_cursor",
+      "invalid_decision",
       "invalid_event_id",
       "invalid_group_id",
       "invalid_history",
       "invalid_json",
       "invalid_link",
+      "invalid_memory",
       "invalid_mentions",
       "invalid_name",
       "invalid_person_link",
+      "invalid_pin_id",
       "invalid_proposals",
       "invalid_seq",
       "invalid_signatures",
+      "invalid_sources",
       "invalid_text",
       "invalid_waiting",
       "is_home",
@@ -781,7 +941,13 @@
       "person_link_bad_signature",
       "person_link_malformed",
       "person_link_unsigned_engine",
+      "pin_exists",
+      "pin_limit",
+      "pin_not_found",
+      "pin_proposals_limit",
+      "pin_refused",
       "pin_required",
+      "pin_text_changed",
       "qca_unsupported",
       "replica_behind",
       "reply_missing",
@@ -798,8 +964,6 @@
       "file.removed",
       "member.declined",
       "member.invited",
-      "pin.added",
-      "pin.removed",
       "reaction.set",
       "role.changed"
     ],
@@ -816,6 +980,7 @@
       "chain",
       "history",
       "home",
+      "memory",
       "waiting"
     ],
     "subscribersMax": 16,
@@ -894,6 +1059,8 @@
       "members",
       "name",
       "pending",
+      "pinProposals",
+      "pins",
       "presence",
       "readSeq",
       "routing",
@@ -1044,7 +1211,37 @@
     },
     {
       "method": "GET",
+      "path": "/agents/:ownerAccountId/:agentId/dream-report",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/agents/:ownerAccountId/:agentId/dream-report/decisions",
+      "auth": true
+    },
+    {
+      "method": "GET",
       "path": "/agents/:ownerAccountId/:agentId/exchanges",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/agents/:ownerAccountId/:agentId/groups/:groupId/forget",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/agents/:ownerAccountId/:agentId/groups/:groupId/memory",
+      "auth": true
+    },
+    {
+      "method": "PUT",
+      "path": "/agents/:ownerAccountId/:agentId/groups/:groupId/memory",
+      "auth": true
+    },
+    {
+      "method": "PUT",
+      "path": "/agents/:ownerAccountId/:agentId/memories/:candidateId/shareable",
       "auth": true
     },
     {
@@ -1185,6 +1382,16 @@
     {
       "method": "DELETE",
       "path": "/groups/:id/pending/:eventId",
+      "auth": true
+    },
+    {
+      "method": "DELETE",
+      "path": "/groups/:id/pins/:pinId",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/groups/:id/pins/:pinId/decision",
       "auth": true
     },
     {

@@ -17,7 +17,7 @@ export type ErrorCode = typeof ERROR_CODES[number];
 export const RUN_EVENT_KINDS = ["status", "stage", "body.start", "body.delta", "body.reset", "body.commit", "question", "terminal", "user.steer"] as const;
 export const SSE_EVENT_NAMES = { run: "run", error: "error" } as const;
 /** Account event stream (`GET /events`, `capabilities.accountEvents`): frame types, as the server's contract lists them. */
-export const ACCOUNT_EVENT_TYPES = ["agent.changed", "change.pending", "change.settled", "group.activity", "group.changed", "models.changed"] as const;
+export const ACCOUNT_EVENT_TYPES = ["agent.changed", "change.pending", "change.settled", "dream.report", "group.activity", "group.changed", "models.changed", "pin.changed"] as const;
 export const ACCOUNT_EVENT_CONTROL_TYPES = ["ready", "reset"] as const;
 /** Conversation ids: the server refuses anything else with invalid_request. */
 export const CONVERSATION_ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/u;
@@ -34,9 +34,14 @@ export const BUNDLE_KNOWLEDGE_MODES = ["none", "describe"] as const;
  */
 export const CLIENT_ERROR_CODES = ["unsupported"] as const;
 /** Group chat (`capabilities.groups`): what the server's contract lists. A client ignores a type it does not know. */
-export const GROUP_EVENT_TYPES = ["group.created", "group.deleted", "home.moved", "member.joined", "member.left", "member.removed", "message.deleted", "message.edited", "message.posted", "settings.changed", "turn.ended", "turn.granted", "turn.waiting"] as const;
+export const GROUP_EVENT_TYPES = ["group.created", "group.deleted", "home.moved", "member.joined", "member.left", "member.removed", "message.deleted", "message.edited", "message.posted", "pin.added", "pin.proposed", "pin.rejected", "pin.removed", "settings.changed", "turn.ended", "turn.granted", "turn.waiting"] as const;
 /** Named by the design, not produced by this version. */
-export const GROUP_RESERVED_EVENT_TYPES = ["file.removed", "member.declined", "member.invited", "pin.added", "pin.removed", "reaction.set", "role.changed"] as const;
+export const GROUP_RESERVED_EVENT_TYPES = ["file.removed", "member.declined", "member.invited", "reaction.set", "role.changed"] as const;
+/** Group memory (`capabilities.groupMemory`, SDK 1.4.20): the values the server's contract lists. */
+export const GROUP_MEMORY_SETTINGS = ["may_be_learnt", "stays_here"] as const;
+export const GROUP_PROMOTE_SETTINGS = ["ask", "auto", "never"] as const;
+export const GROUP_ON_LEAVE_SETTINGS = ["archive_30d", "purge"] as const;
+export const GROUP_CANDIDATE_STATES = ["confirmed", "held", "probation", "proposed", "rejected"] as const;
 /** Frames that exist only on the wire (no id, never replayed). */
 export const GROUP_LIVE_FRAME_TYPES = ["message.delta", "presence.changed", "turn.typing"] as const;
 export const GROUP_ROUTING_POLICIES = ["facilitator", "mention_only", "single"] as const;

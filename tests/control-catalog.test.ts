@@ -54,9 +54,9 @@ test("voxloom_admin carries Agents, models, MCP servers and loops; voxloom_knowl
   expect(admin!.tools.map(tool => tool.name).sort()).toEqual(["add_mcp_server", "attach_agent_skills", "connect_account", "control_loop", "create_agent", "delete_agent", "export_agent_to_operator", "get_agent", "get_attention_policy", "install_library_skill", "invoke",
     "list_agent_entries", "list_agent_exports", "list_agents", "list_conversations", "list_library_skills", "list_loops", "list_mcp_servers", "list_models", "open_conversation", "publish_agent", "remove_library_skill", "remove_mcp_server", "search",
     "set_attention_policy", "set_conversation_mode", "set_conversation_state", "test_mcp_server", "unpublish_agent", "update_agent", "withdraw_agent_export"]);
-  expect(knowledge!.tools.map(tool => tool.name).sort()).toEqual(["cancel_knowledge_job", "create_knowledge_base", "dismiss_skill_candidate", "dream_now", "dream_report", "forget_memory", "get_knowledge_job",
+  expect(knowledge!.tools.map(tool => tool.name).sort()).toEqual(["cancel_knowledge_job", "create_knowledge_base", "dismiss_skill_candidate", "dream_decide", "dream_now", "dream_report", "forget_group", "forget_memory", "get_knowledge_job",
     "get_memory", "list_knowledge_bases", "list_knowledge_jobs", "list_knowledge_shares", "list_memories", "list_skill_candidates", "memory_metrics", "preview_dingtalk_knowledge", "promote_skill_candidate", "propose_skill_revision", "query_knowledge",
-    "recall_memory", "remember", "restore_memory", "retire_memory", "retry_knowledge_job", "revert_skill_revision", "withdraw_knowledge_share"]);
+    "recall_memory", "remember", "restore_memory", "retire_memory", "retry_knowledge_job", "revert_skill_revision", "set_group_memory", "set_memory_shareable", "withdraw_knowledge_share"]);
 });
 
 test("tenant tools are the Agent writes plus the four conversation tools, and the writes are management-only", () => {

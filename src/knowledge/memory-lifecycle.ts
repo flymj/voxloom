@@ -71,6 +71,13 @@ export const HOST_OUTCOME_ACTOR: MemoryActor = { actorId: null, role: "host", vi
 export const HOST_OUTCOME_ORIGIN = "host_outcome";
 /** P1-1: facts extracted by the cheap model after a personal run; written only into personal stores, activated without human source rows. */
 export const EXTRACTOR_ORIGIN = "extractor";
+/**
+ * Group chat G3: the origin of an L2 entry the Dream promoted from a group (`group:<groupId>`). Like an extracted fact it is written by the
+ * host, not by a human source row, so it may start as an observation; it lives only in personal stores.
+ */
+export const GROUP_ORIGIN_PREFIX = "group:";
+export const groupOrigin = (groupId: string): string => `${GROUP_ORIGIN_PREFIX}${groupId}`;
+export const isGroupOrigin = (origin: string): boolean => origin.startsWith(GROUP_ORIGIN_PREFIX);
 
 export type FactType = "fact" | "preference" | "procedure" | "episode" | "decision";
 
@@ -1103,7 +1110,7 @@ export class MemoryLifecycleService {
       // An automatic observation must carry human inbound provenance unless it
       // is a Dream entry (validated against host handles) or an operator write.
       const wantsActivation = input.activate;
-      const activate = wantsActivation?.tier === "observation" && input.origin !== "dream" && input.origin !== HOST_OUTCOME_ORIGIN && input.origin !== EXTRACTOR_ORIGIN && humanActors.length === 0
+      const activate = wantsActivation?.tier === "observation" && input.origin !== "dream" && input.origin !== HOST_OUTCOME_ORIGIN && input.origin !== EXTRACTOR_ORIGIN && !(isGroupOrigin(input.origin) && this.#personal()) && humanActors.length === 0
         ? undefined : wantsActivation;
       const claimedBy = humanActors[0] ?? null;
       const verified = humanActors.length >= 2 ? "multi_source" : null;
@@ -1549,6 +1556,7 @@ export class MemoryLifecycleService {
     this.#db.query("DELETE FROM memory_disclosures WHERE candidate_id=?").run(target.candidate_id);
     // B2: usage signals are about this entry only; none survives its erasure.
     this.#db.query("DELETE FROM memory_usage_signals WHERE candidate_id=?").run(target.candidate_id);
+    this.#db.query("DELETE FROM memory_group_meta WHERE candidate_id=?").run(target.candidate_id);
     // Registry copies of those prompts (outbound body, finalized card) are
     // redacted through mode A: the command carries inbox IDs only.
     if (promptInboxes.size > 0) {

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
 import {
@@ -42,6 +42,25 @@ export function personMemoryIdentity(accountId: string): PersonalMemoryIdentity 
   return {
     workspaceId: uuidV5(`person-memory:${accountId}`, PERSONAL_MEMORY_NAMESPACE),
     installationId: uuidV5(`person-memory-installation:${accountId}`, PERSONAL_MEMORY_NAMESPACE),
+  };
+}
+
+/** Directory (under the account) of the L1 group notebooks, and of the archived ones. Neither is a valid Agent id segment. */
+export const GROUP_STORE_DIR = "_groups";
+export const GROUP_ARCHIVE_DIR = "_groups_archive";
+/** How long an archived notebook is kept before the sweeper removes it. */
+export const GROUP_ARCHIVE_MS = 30 * 24 * 3_600_000;
+
+export interface GroupMemoryKey extends PersonalMemoryKey { groupId: string }
+
+/** Deterministic store identity of the L1 notebook of one (account, Agent, group). */
+export function groupMemoryIdentity(key: GroupMemoryKey): PersonalMemoryIdentity {
+  requireSegment(key.accountId, "account id");
+  requireSegment(key.agentId, "agent id");
+  requireSegment(key.groupId, "group id");
+  return {
+    workspaceId: uuidV5(`group-memory:${key.accountId}:${key.agentId}:${key.groupId}`, PERSONAL_MEMORY_NAMESPACE),
+    installationId: uuidV5(`group-memory-installation:${key.accountId}:${key.agentId}:${key.groupId}`, PERSONAL_MEMORY_NAMESPACE),
   };
 }
 
@@ -149,6 +168,131 @@ export class PersonalMemoryManager {
     }
     this.#stores.set(cacheKey, store);
     return store;
+  }
+
+  /**
+   * Group chat G3, L1: the notebook of one Agent in one group, `<root>/<account>/_groups/<agent>/<group>/`. It is a personal-governance
+   * store (observation TTL, secret scan, tombstones, forget epoch) whose marker names the Agent and the group, so it can never be
+   * opened as the Agent's own store or another group's. Created on first use.
+   */
+  openGroup(key: GroupMemoryKey): WorkspaceStore {
+    const id = groupMemoryIdentity(key);
+    const cacheKey = `${key.accountId}\u0000${GROUP_STORE_DIR}\u0000${key.agentId}\u0000${key.groupId}`;
+    const existing = this.#stores.get(cacheKey);
+    if (existing !== undefined) return existing;
+    const store = WorkspaceStore.open({
+      workspacesDir: join(this.#root, key.accountId, GROUP_STORE_DIR, key.agentId, key.groupId),
+      workspaceId: id.workspaceId, installationId: id.installationId, now: this.#now,
+    });
+    try {
+      if (store.identity().installationId !== id.installationId) throw new WorkspaceIdentityMismatchError("group memory store belongs to another installation");
+      const marker = readPersonalMarker(store.paths.root);
+      if (marker === null) writePersonalMarker(store.paths.root, { accountId: key.accountId, agentId: key.agentId, createdAt: this.#now(), scope: "group", groupId: key.groupId });
+      else if (marker.scope !== "group" || marker.accountId !== key.accountId || marker.agentId !== key.agentId || marker.groupId !== key.groupId) {
+        throw new WorkspaceIdentityMismatchError("group memory store belongs to another Agent or group");
+      }
+    } catch (error) { store.close(); throw error; }
+    this.#stores.set(cacheKey, store);
+    return store;
+  }
+
+  /** Whether the (account, Agent) personal store exists on disk (asking creates nothing). */
+  hasAgent(key: PersonalMemoryKey): boolean {
+    try { return existsSync(join(this.#root, key.accountId, key.agentId, personalMemoryIdentity(key.accountId, key.agentId).workspaceId)); } catch { return false; }
+  }
+
+  /** Whether the Agent has an L1 notebook for the group on disk (asking creates nothing). */
+  hasGroup(key: GroupMemoryKey): boolean {
+    try { return existsSync(join(this.#root, key.accountId, GROUP_STORE_DIR, key.agentId, key.groupId, groupMemoryIdentity(key).workspaceId)); } catch { return false; }
+  }
+
+  /** The groups this Agent has an L1 notebook for. */
+  groupsOf(accountId: string, agentId: string): string[] {
+    try { requireSegment(accountId, "account id"); requireSegment(agentId, "agent id"); } catch { return []; }
+    const dir = join(this.#root, accountId, GROUP_STORE_DIR, agentId);
+    if (!existsSync(dir)) return [];
+    const found: string[] = [];
+    for (const groupId of readdirSync(dir)) { if (this.hasGroup({ accountId, agentId, groupId })) found.push(groupId); }
+    return found;
+  }
+
+  /** Every (Agent, group) pair of the account that has a notebook (for the group deletion that reaches all Agents of the owner). */
+  groupNotebooksOf(accountId: string): Array<{ agentId: string; groupId: string }> {
+    const dir = join(this.#root, accountId, GROUP_STORE_DIR);
+    if (!existsSync(dir)) return [];
+    const found: Array<{ agentId: string; groupId: string }> = [];
+    for (const agentId of readdirSync(dir)) for (const groupId of this.groupsOf(accountId, agentId)) found.push({ agentId, groupId });
+    return found;
+  }
+
+  #evictGroup(key: GroupMemoryKey): void {
+    const cacheKey = `${key.accountId}\u0000${GROUP_STORE_DIR}\u0000${key.agentId}\u0000${key.groupId}`;
+    const open = this.#stores.get(cacheKey);
+    if (open !== undefined) { try { open.close(); } catch { /* already closed */ } this.#stores.delete(cacheKey); }
+  }
+
+  /** Removes the notebook, and any archived copy of it, and everything in them (the way down: leaving or deleting a group, or `forget_group`). True when one existed. */
+  purgeGroup(key: GroupMemoryKey): boolean {
+    this.#evictGroup(key);
+    const dir = join(this.#root, key.accountId, GROUP_STORE_DIR, key.agentId, key.groupId);
+    let existed = existsSync(dir);
+    rmSync(dir, { recursive: true, force: true });
+    const archive = join(this.#root, key.accountId, GROUP_ARCHIVE_DIR, key.agentId);
+    if (existsSync(archive)) {
+      for (const name of readdirSync(archive)) {
+        if (name.startsWith(`${key.groupId}.`) && /^\d{10,16}$/u.test(name.slice(key.groupId.length + 1))) { rmSync(join(archive, name), { recursive: true, force: true }); existed = true; }
+      }
+    }
+    return existed;
+  }
+
+  /** Accounts that have at least one notebook. */
+  notebookAccounts(): string[] {
+    if (!existsSync(this.#root)) return [];
+    return readdirSync(this.#root).filter(account => existsSync(join(this.#root, account, GROUP_STORE_DIR)));
+  }
+
+  /** Agents of the account that have a notebook but no store of their own yet: their Dream still has a report to write. */
+  groupOnlyStores(): Array<PersonalMemoryKey & { installationIds: string[] }> {
+    const found: Array<PersonalMemoryKey & { installationIds: string[] }> = [];
+    if (!existsSync(this.#root)) return found;
+    for (const account of readdirSync(this.#root)) {
+      const groups = join(this.#root, account, GROUP_STORE_DIR);
+      if (!existsSync(groups)) continue;
+      for (const agentId of readdirSync(groups)) {
+        try { if (!this.hasAgent({ accountId: account, agentId }) && this.groupsOf(account, agentId).length > 0) found.push({ accountId: account, agentId, installationIds: [] }); } catch { /* not a notebook layout */ }
+      }
+    }
+    return found;
+  }
+
+  /** Moves the notebook out of reach for 30 days (`onLeave: archive_30d`); {@link sweepGroupArchives} deletes it then. True when one existed. */
+  archiveGroup(key: GroupMemoryKey, now: number = this.#now()): boolean {
+    this.#evictGroup(key);
+    const from = join(this.#root, key.accountId, GROUP_STORE_DIR, key.agentId, key.groupId);
+    if (!existsSync(from)) return false;
+    const toParent = join(this.#root, key.accountId, GROUP_ARCHIVE_DIR, key.agentId);
+    mkdirSync(toParent, { recursive: true, mode: 0o700 });
+    renameSync(from, join(toParent, `${key.groupId}.${now}`));
+    return true;
+  }
+
+  /** Deletes archived notebooks older than {@link GROUP_ARCHIVE_MS}; returns how many. Never touches a live notebook. */
+  sweepGroupArchives(now: number = this.#now()): number {
+    let removed = 0;
+    if (!existsSync(this.#root)) return 0;
+    for (const account of readdirSync(this.#root)) {
+      const base = join(this.#root, account, GROUP_ARCHIVE_DIR);
+      if (!existsSync(base)) continue;
+      for (const agent of readdirSync(base)) {
+        const agentDir = join(base, agent);
+        for (const name of readdirSync(agentDir)) {
+          const at = Number(/\.(\d{10,16})$/u.exec(name)?.[1]);
+          if (Number.isFinite(at) && now - at >= GROUP_ARCHIVE_MS) { rmSync(join(agentDir, name), { recursive: true, force: true }); removed += 1; }
+        }
+      }
+    }
+    return removed;
   }
 
   /** Whether the account already has a person store on disk (no store is created by asking). */
