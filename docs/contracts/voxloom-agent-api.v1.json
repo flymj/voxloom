@@ -680,7 +680,8 @@
     ],
     "homeOptionalKeys": [
       "problems",
-      "reason"
+      "reason",
+      "termSince"
     ],
     "linkGrantKeys": [
       "engineId",
@@ -792,6 +793,9 @@
     ],
     "putLinkFields": [
       "home",
+      "token"
+    ],
+    "putLinkOptionalFields": [
       "token"
     ],
     "signedPersonLinkKeys": [
@@ -1118,6 +1122,100 @@
       "role"
     ]
   },
+  "groupTakeover": {
+    "capability": "groupTakeover",
+    "claimOutcomes": [
+      "followed",
+      "refused",
+      "stale",
+      "stepped_down"
+    ],
+    "defaultMode": "manual",
+    "engineLinkScopes": [
+      "person",
+      "public"
+    ],
+    "homeTermBodyKeys": [
+      "basedOn",
+      "home",
+      "lease",
+      "previous",
+      "reason",
+      "term"
+    ],
+    "lastChangeKeys": [
+      "at",
+      "dropped",
+      "from",
+      "reason",
+      "resequenced",
+      "term",
+      "to"
+    ],
+    "lastChangeReasons": [
+      "forced",
+      "handoff",
+      "lease_expired"
+    ],
+    "lease": {
+      "default": 300,
+      "max": 86400,
+      "min": 60
+    },
+    "linkAuth": {
+      "scheme": "VoxEngine",
+      "version": "v1",
+      "windowMs": 300000
+    },
+    "linkRoutes": [
+      "GET /groups/:id/term",
+      "POST /groups/:id/claim-notice",
+      "POST /groups/:id/tail"
+    ],
+    "messageExpiredBodyKeys": [
+      "cutoff",
+      "retention",
+      "upToSeq"
+    ],
+    "modes": [
+      "automatic",
+      "manual"
+    ],
+    "retentions": [
+      "30d",
+      "90d",
+      "forever"
+    ],
+    "settingsTakeoverKeys": [
+      "eligible",
+      "leaseSeconds",
+      "mode"
+    ],
+    "tailDropReasons": [
+      "blob_missing",
+      "grant_closed",
+      "invalid_text",
+      "not_member",
+      "type_not_proposable"
+    ],
+    "tailResolvedBodyKeys": [
+      "dropped",
+      "droppedCount",
+      "from",
+      "resequenced",
+      "term"
+    ],
+    "takeoverViewKeys": [
+      "eligible",
+      "lastChange",
+      "leaseSeconds",
+      "mode"
+    ],
+    "viewKeys": [
+      "takeover",
+      "term"
+    ]
+  },
   "groups": {
     "agentKinds": [
       "local",
@@ -1147,10 +1245,12 @@
       "sig"
     ],
     "eventTypes": [
+      "engine.advertised",
       "file.removed",
       "group.created",
       "group.deleted",
       "home.moved",
+      "home.term",
       "invitation.revoked",
       "member.declined",
       "member.invited",
@@ -1159,6 +1259,7 @@
       "member.removed",
       "message.deleted",
       "message.edited",
+      "message.expired",
       "message.posted",
       "pin.added",
       "pin.proposed",
@@ -1166,6 +1267,7 @@
       "pin.removed",
       "role.changed",
       "settings.changed",
+      "tail.resolved",
       "turn.ended",
       "turn.granted",
       "turn.waiting"
@@ -1192,6 +1294,7 @@
       "link.closed",
       "message.delta",
       "presence.changed",
+      "term.changed",
       "turn.typing"
     ],
     "memberKeys": [
@@ -1279,10 +1382,12 @@
       "blob_unavailable",
       "blobs_unavailable",
       "body_too_large",
+      "cannot_serve_all",
       "choose_agents",
       "chunk_too_large",
       "consent_mismatch",
       "cursor_ahead",
+      "diverged",
       "draft_decided",
       "draft_not_found",
       "draft_rejected",
@@ -1323,6 +1428,7 @@
       "invalid_controls",
       "invalid_cursor",
       "invalid_decision",
+      "invalid_engine",
       "invalid_event_id",
       "invalid_expiry",
       "invalid_files",
@@ -1331,6 +1437,7 @@
       "invalid_history",
       "invalid_join",
       "invalid_json",
+      "invalid_lease",
       "invalid_link",
       "invalid_memory",
       "invalid_mentions",
@@ -1339,14 +1446,17 @@
       "invalid_person_link",
       "invalid_pin_id",
       "invalid_presence",
+      "invalid_previous",
       "invalid_proposals",
       "invalid_range",
+      "invalid_retention",
       "invalid_role",
       "invalid_seq",
-      "invalid_sha256",
       "invalid_signatures",
       "invalid_sources",
+      "invalid_takeover",
       "invalid_target",
+      "invalid_term",
       "invalid_text",
       "invalid_thumb",
       "invalid_waiting",
@@ -1364,21 +1474,29 @@
       "is_home",
       "key_mismatch",
       "last_admin",
+      "lease_live",
       "length_required",
       "link_not_found",
       "member_limit",
       "member_not_found",
       "method_not_allowed",
       "no_engine_identity",
+      "no_link",
       "no_link_listener",
+      "no_origin",
       "no_public_origin",
+      "not_a_claim",
       "not_admin",
       "not_agent",
       "not_authorized",
+      "not_eligible",
       "not_home",
+      "not_log_head",
       "not_member",
+      "not_member_engine",
       "not_own_account",
       "not_owner",
+      "not_permitted",
       "not_poster",
       "not_self",
       "not_system",
@@ -1398,10 +1516,17 @@
       "qca_unsupported",
       "range_overruns_total",
       "rate_limited",
+      "repeated_request",
       "replica_behind",
       "reply_missing",
+      "retention_off",
       "same_engine",
       "single_needs_one_agent",
+      "stale_request",
+      "takeover_manual",
+      "takeover_needs_two_engines",
+      "takeover_no_candidate",
+      "takeover_unadvertised",
       "target_not_member",
       "text_too_long",
       "thumb_invalid",
@@ -1409,6 +1534,7 @@
       "token_refused",
       "too_many_attachments",
       "type_not_proposable",
+      "unknown_engine",
       "unknown_mention",
       "unknown_reply_target",
       "unsigned",
@@ -1433,6 +1559,8 @@
       "history",
       "home",
       "memory",
+      "retention",
+      "takeover",
       "waiting"
     ],
     "subscribersMax": 16,
@@ -1526,6 +1654,8 @@
       "readSeq",
       "routing",
       "settings",
+      "takeover",
+      "term",
       "unread",
       "waiting"
     ],
