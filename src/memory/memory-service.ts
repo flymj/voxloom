@@ -391,11 +391,13 @@ export class MemoryService {
     return this.#group(() => forgetGroup({ purgeGroup: key => this.#manager.purgeGroup!(key) }, store, { ...scope, groupId }, { alsoPromoted, forget: id => { this.forget({ kind: "personal", ...scope }, id); } }));
   }
   #group<T>(work: () => T): T {
-    try { return this.#guard(work); }
-    catch (error) {
-      if (error instanceof GroupMemoryError) throw new PersonalMemoryError(error.code === "invalid_state" ? "invalid_state" : error.code, error.message);
-      throw error;
-    }
+    return this.#guard(() => {
+      try { return work(); }
+      catch (error) {
+        if (error instanceof GroupMemoryError) throw new PersonalMemoryError(error.code, error.message);
+        throw error;
+      }
+    });
   }
 
   /** B4: the owner asks for a Dream of this store now (limited per day; the answer says whether it started, is already running or hit the limit). */

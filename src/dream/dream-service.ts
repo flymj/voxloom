@@ -239,7 +239,14 @@ export interface DreamServiceOptions {
   resolveModelId?: (agent: AgentDefinition, configuredModelId: string) => string;
   now?: () => number;
   /** Group chat G3: the stage "group -> Agent" of the personal Dream. Absent: the Dream does not look at group notebooks. */
-  groupMemory?: { manager: Pick<PersonalMemoryManager, "groupsOf" | "openGroup">; ports: Omit<GroupDreamPorts, "now"> };
+  groupMemory?: {
+    manager: Pick<PersonalMemoryManager, "groupsOf" | "openGroup">; ports: Omit<GroupDreamPorts, "now">;
+    /**
+     * A plain model completion (no session, no tools), as memory extraction uses. The group stage only asks for text, so it prefers this over a
+     * Runtime coding session; absent, it runs on `runtime.run` like the rest of the Dream.
+     */
+    complete?: (input: { system: string; user: string; modelId: string; key: string }) => Promise<string>;
+  };
 }
 
 export class DreamService {
@@ -249,6 +256,7 @@ export class DreamService {
   readonly #now: () => number;
   readonly #resolveModelId: NonNullable<DreamServiceOptions["resolveModelId"]>;
   readonly #groupStage: GroupDreamStage | null;
+  readonly #groupComplete: ((input: { system: string; user: string; modelId: string; key: string }) => Promise<string>) | null;
 
   constructor(options: DreamServiceOptions) {
     this.#resolveModelId = options.resolveModelId ?? ((_agent, id) => {
@@ -260,6 +268,7 @@ export class DreamService {
     this.#runtime = options.runtime;
     this.#now = options.now ?? Date.now;
     this.#groupStage = options.groupMemory === undefined ? null : new GroupDreamStage(options.groupMemory.manager, { ...options.groupMemory.ports, now: () => this.#now() });
+    this.#groupComplete = options.groupMemory?.complete ?? null;
   }
 
   async runNow(installationId: string): Promise<DreamJournalRecord> {
@@ -462,6 +471,10 @@ export class DreamService {
         if (marker !== null && marker.scope === undefined) {
           try {
             await this.#groupStage.run(store, { accountId: marker.accountId, agentId: marker.agentId }, day, async input => {
+              if (this.#groupComplete !== null) {
+                try { return await this.#groupComplete({ system: input.system, user: input.user, key: input.key, modelId: this.#resolveModelId(agent, agent.memoryModelId ?? agent.modelId) }); }
+                catch { return null; }
+              }
               try {
                 const result = await this.#runtime.run({
                   correlationId: `dream-group:${scopeInstallationId}:${day}:${input.key}`,

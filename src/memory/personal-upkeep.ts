@@ -67,7 +67,7 @@ export interface PersonalMemoryUpkeepOptions {
    * Group chat G3: the stage "group -> Agent" of the nightly Dream (`ports`), how the hourly sweep learns a group ended for an Agent
    * (`probe`), and what a past request was (probation read evidence). Absent: the Dream does not look at group notebooks.
    */
-  groupMemory?: { ports: Omit<GroupDreamPorts, "now">; probe?: GroupGoneProbe };
+  groupMemory?: { ports: Omit<GroupDreamPorts, "now">; probe?: GroupGoneProbe; complete?: (input: { system: string; user: string; modelId: string; key: string }) => Promise<string> };
   /** The model runtime a Dream runs on. Lazy by contract: it is only called when a Dream is actually due, so a host may start its Runtime here. */
   runtime: DreamRuntimePort;
   /** Dream scheduler poll period; default 30 s. */
@@ -102,7 +102,7 @@ export class PersonalMemoryUpkeep {
       ...(now === undefined ? {} : { now }),
       service: new DreamService({
         registry: options.registry, workspaces: options.workspaces, runtime: options.runtime, ...(now === undefined ? {} : { now }),
-        ...(options.groupMemory === undefined ? {} : { groupMemory: { manager: personalMemory, ports: options.groupMemory.ports } }),
+        ...(options.groupMemory === undefined ? {} : { groupMemory: { manager: personalMemory, ports: options.groupMemory.ports, ...(options.groupMemory.complete === undefined ? {} : { complete: options.groupMemory.complete }) } }),
         resolveModelId: (agent, modelId) => resolveAgentRuntimeModel(options.paths, agent, modelId),
       }),
       // Personal mode has no DM installations: every store is its own subject under the live owner check, whatever an earlier `serve` recorded.

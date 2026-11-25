@@ -220,3 +220,24 @@ test("dream_report reads the night through the executor; dream_now starts throug
   const noPort = context({ personalMemory: createPersonalMemoryService({ manager }) });
   expect(await run("dream_now", { agentId: "helper" }, noPort)).toMatchObject({ isError: true, payload: { code: "unavailable" } });
 });
+
+test("G3 group-memory tools: set_group_memory reads and sets, set_memory_shareable validates, forget_group needs alsoPromoted, dream_decide refuses a missing report; a person scope is refused", async () => {
+  const ctx = context();
+  const G = "G1xxxxxxxxxxxxxxxxxxxxxxxx";
+  expect((await run("set_group_memory", { agentId: "helper", groupId: G }, ctx)).payload).toMatchObject({ groupId: G, promote: "ask", onLeave: "archive_30d" });
+  expect((await run("set_group_memory", { agentId: "helper", groupId: G, promote: "auto", onLeave: "purge" }, ctx)).payload).toMatchObject({ promote: "auto", onLeave: "purge" });
+  expect((await run("set_group_memory", { agentId: "helper", groupId: G, promote: "sometimes" }, ctx)).payload).toMatchObject({ code: "invalid_arguments" });
+  const remembered = (await run("remember", { agentId: "helper", text: "项目事实：构建用 bun 不用 npm", idempotencyKey: "k1" }, ctx)).payload as { candidateId: string };
+  expect((await run("set_memory_shareable", { agentId: "helper", candidateId: remembered.candidateId, shareable: `group:${G}` }, ctx)).payload).toEqual({ candidateId: remembered.candidateId, shareable: `group:${G}` });
+  expect((await run("set_memory_shareable", { agentId: "helper", candidateId: remembered.candidateId, shareable: null }, ctx)).payload).toMatchObject({ shareable: null });
+  expect((await run("set_memory_shareable", { agentId: "helper", candidateId: remembered.candidateId, shareable: "everyone" }, ctx)).payload).toMatchObject({ code: "invalid_arguments" });
+  expect((await run("set_memory_shareable", { agentId: "helper", candidateId: remembered.candidateId }, ctx)).isError).toBe(true);
+  expect((await run("forget_group", { agentId: "helper", groupId: G }, ctx)).payload).toMatchObject({ code: "invalid_arguments" });
+  expect((await run("forget_group", { agentId: "helper", groupId: G, alsoPromoted: true }, ctx)).payload).toMatchObject({ notebook: false, candidates: 0, promoted: 0 });
+  expect((await run("dream_decide", { agentId: "helper", reportId: "gdr_none", decisions: [] }, ctx)).payload).toMatchObject({ code: "not_found" });
+  expect((await run("dream_decide", { agentId: "helper", reportId: "r", decisions: [{ candidateId: "c", decision: "maybe" }] }, ctx)).payload).toMatchObject({ code: "invalid_arguments" });
+  // The scope is the caller's own account: another account's call touches only its own (empty) store.
+  const stranger: ControlContext = { ...ctx, principal: { userId: "bob", displayName: "Bob", preset: "management" } };
+  expect((await run("forget_group", { agentId: "helper", groupId: G, alsoPromoted: true }, stranger)).payload).toMatchObject({ notebook: false, candidates: 0, promoted: 0 });
+  expect((await run("set_group_memory", { agentId: "helper", groupId: G }, stranger)).payload).toMatchObject({ promote: "ask" });
+});

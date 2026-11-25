@@ -845,6 +845,12 @@ export async function startAdminConsole(options: {
       systemPrompt: input.system, message: input.user, signal: input.signal,
     }),
   };
+  /** The group Dream stage asks for plain text: a completion on the Agent's memory model, no coding session. */
+  const groupDreamComplete = async (input: { system: string; user: string; modelId: string; key: string }): Promise<string> =>
+    await (await ensureRuntime()).completePrompt({
+      requestId: `dream-group:${crypto.randomUUID()}`, telemetry: { source: "unknown", correlationId: "dream-group" },
+      modelId: input.modelId, systemPrompt: input.system, message: input.user, signal: AbortSignal.timeout(120_000),
+    });
   const closeRuntime = async (): Promise<void> => {
     await runtimeStart?.catch(() => undefined);
     if (opsWorker !== null) await opsWorker.stop();
@@ -1298,7 +1304,7 @@ export async function startAdminConsole(options: {
             manualDream ??= new DreamService({
               registry, workspaces, runtime: { run: async input => await (await ensureRuntime()).run(input) },
               resolveModelId: (dreamAgent, modelId) => resolveAgentRuntimeModel(options.paths, dreamAgent, modelId),
-              ...(groupDreamPorts === null || personalMemoryManager === null ? {} : { groupMemory: { manager: personalMemoryManager, ports: { ...groupDreamPorts, requestFacts: (accountId, id) => personalService?.requestFacts(accountId, id) ?? null } } }),
+              ...(groupDreamPorts === null || personalMemoryManager === null ? {} : { groupMemory: { manager: personalMemoryManager, ports: { ...groupDreamPorts, requestFacts: (accountId, id) => personalService?.requestFacts(accountId, id) ?? null }, complete: groupDreamComplete } }),
             });
             return manualDream.startManualPersonal(store, agent);
           },
@@ -2483,7 +2489,7 @@ export async function startAdminConsole(options: {
       const seams: MemoryUpkeepSeams = options.memoryUpkeep === true ? {} : options.memoryUpkeep;
       memoryUpkeep = new PersonalMemoryUpkeep({
         registry, workspaces, paths: options.paths, personalMemory: personalMemoryManager,
-        ...(groupDreamPorts === null ? {} : { groupMemory: { ports: groupDreamPorts, ...(groupGoneProbe === null ? {} : { probe: groupGoneProbe }) } }),
+        ...(groupDreamPorts === null ? {} : { groupMemory: { ports: groupDreamPorts, ...(groupGoneProbe === null ? {} : { probe: groupGoneProbe }), complete: groupDreamComplete } }),
         runtime: seams.runtime ?? { run: async input => await (await ensureRuntime()).run(input) },
         ...(seams.pollMs === undefined ? {} : { pollMs: seams.pollMs }),
         ...(seams.maintenanceMs === undefined ? {} : { maintenanceMs: seams.maintenanceMs }),
