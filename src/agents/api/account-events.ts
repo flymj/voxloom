@@ -32,6 +32,8 @@ export type AccountChangeState = "pending" | "approved" | "applied" | "rejected"
 export type AccountEventBody =
   | { type: "agent.changed"; ownerAccountId: string; agentId: string; /** The Agent's new revision; null when it is gone from the caller's Agent list (deleted, disabled or no longer granted). */ revision: number | null }
   | { type: "models.changed" }
+  | { type: "group.changed"; groupId: string }
+  | { type: "group.activity"; groupId: string; /** The group's own sequence of the logged event (the frame's `seq` is the account cursor). */ groupSeq: number }
   | { type: "change.pending"; changeId: string }
   | { type: "change.settled"; changeId: string; state: Exclude<AccountChangeState, "pending"> };
 

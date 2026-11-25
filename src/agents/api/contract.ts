@@ -4,12 +4,22 @@
  */
 export const AGENT_API_PATH = "/api/agent/v1";
 export const AGENT_API_VERSION = { major: 1, revision: 4 } as const;
-export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, changeFields: true, activity: true, models: true, providers: true, schedules: true, chatTimeline: true, steer: true, deliverySteer: true, a2aImport: true, a2aInvites: true, mcpOAuth: true, accountEvents: true, managedCloudParents: true, qcaOutbound: true } as const;
+export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, changeFields: true, activity: true, models: true, providers: true, schedules: true, chatTimeline: true, steer: true, deliverySteer: true, a2aImport: true, a2aInvites: true, mcpOAuth: true, accountEvents: true, groups: true, managedCloudParents: true, qcaOutbound: true } as const;
 
 export const AGENT_API_ROUTES = [
   { method: "GET", path: "/meta", auth: false },
   { method: "GET", path: "/agents", auth: true },
   { method: "GET", path: "/events", auth: true },
+  { method: "GET", path: "/groups", auth: true },
+  { method: "POST", path: "/groups", auth: true },
+  { method: "GET", path: "/groups/:id", auth: true },
+  { method: "PATCH", path: "/groups/:id", auth: true },
+  { method: "DELETE", path: "/groups/:id", auth: true },
+  { method: "POST", path: "/groups/:id/members", auth: true },
+  { method: "DELETE", path: "/groups/:id/members/:ownerAccountId/:agentId", auth: true },
+  { method: "POST", path: "/groups/:id/messages", auth: true },
+  { method: "GET", path: "/groups/:id/events", auth: true },
+  { method: "POST", path: "/groups/:id/read", auth: true },
   { method: "POST", path: "/managed-cloud/admit", auth: true },
   { method: "POST", path: "/managed-cloud/invoke", auth: true },
   { method: "POST", path: "/managed-cloud/review", auth: true },
@@ -187,17 +197,18 @@ export const AGENT_API_ACTIVITY = {
  * Account events (`capabilities.accountEvents`): `GET /events?after=` (or `Last-Event-ID`) is one SSE stream of what changed for the caller's
  * account, so an app re-reads a list when told to instead of on a timer. Events carry ids and revisions, never content. Frames:
  * `ready {seq}` first on every stream; `agent.changed {ownerAccountId, agentId, revision|null}`, `models.changed {}`, `change.pending {changeId}`,
- * `change.settled {changeId, state}`, each with `seq` (the SSE id) and `at`. Resume replays what the per-account ring still holds (newest
+ * `change.settled {changeId, state}`, `group.changed {groupId}` (a group was created, renamed, re-routed, its members changed or it ended: re-read it) and
+ * `group.activity {groupId, groupSeq}` (an event was logged in a group; `groupSeq` is the group's own sequence, `seq` stays the account cursor), each with `seq` (the SSE id) and `at`. Resume replays what the per-account ring still holds (newest
  * `ringMax` events within `ringMs`); an older, future or previous-process cursor gets one `reset {seq}`: re-read everything, continue from `seq`.
  * Any key may open it; `agent.changed` mirrors `GET /agents` (any key), the other types mirror management-only endpoints and are not sent to a
  * usage key. `: keepalive` comments every `keepaliveMs`. A reader that falls behind is closed and resumes by cursor.
  */
 export const AGENT_API_ACCOUNT_EVENTS = {
   path: "/events",
-  eventTypes: ["agent.changed", "change.pending", "change.settled", "models.changed"],
+  eventTypes: ["agent.changed", "change.pending", "change.settled", "group.activity", "group.changed", "models.changed"],
   controlTypes: ["ready", "reset"],
-  managementOnly: ["change.pending", "change.settled", "models.changed"],
-  keys: { "agent.changed": ["agentId", "ownerAccountId", "revision"], "change.pending": ["changeId"], "change.settled": ["changeId", "state"], "models.changed": [] },
+  managementOnly: ["change.pending", "change.settled", "group.activity", "group.changed", "models.changed"],
+  keys: { "agent.changed": ["agentId", "ownerAccountId", "revision"], "change.pending": ["changeId"], "change.settled": ["changeId", "state"], "group.activity": ["groupId", "groupSeq"], "group.changed": ["groupId"], "models.changed": [] },
   frameKeys: ["at", "seq", "type"],
   settledStates: ["applied", "approved", "expired", "failed", "rejected", "stale"],
   resume: ["Last-Event-ID", "after"],
@@ -205,6 +216,48 @@ export const AGENT_API_ACCOUNT_EVENTS = {
   ringMs: 600_000,
   keepaliveMs: 20_000,
   subscribersMax: 32,
+} as const;
+/**
+ * Group chat (`capabilities.groups`, G1 of design 2026-11-25-group-chat.md: one engine, one person; members are that owner and their Agents).
+ * Owner door, management-preset credential only. A group is a totally ordered log of events (`seq` per group, 1, 2, 3 ...); a group view is a
+ * fold of it. `GET /groups/:id/events?after=` (or `Last-Event-ID`; omitted: from the start) is SSE: `ready {groupId, seq}` (no id), then every logged
+ * event after the cursor (`id:` = seq, `event:` = type, data = the event), then live; live-only frames (`liveFrameTypes`) have no id and are never
+ * replayed. A cursor ahead of the log is refused (`not_found`, `details.toolCode: cursor_ahead`). Posting is idempotent on the client-chosen `eventId`.
+ * Refusals use the closed error set; the group's own reason is `details.toolCode` (`reasons`). Only an Agent's owner may add it
+ * (`not_owner`); an imported A2A Agent is refused the same way. Types and fields marked reserved belong to later phases: ignore what you do not know.
+ */
+export const AGENT_API_GROUPS = {
+  path: "/groups",
+  eventTypes: ["group.created", "group.deleted", "member.joined", "member.left", "member.removed", "message.deleted", "message.edited", "message.posted", "settings.changed", "turn.ended", "turn.granted"],
+  /** Named by the design, not produced by this version. */
+  reservedEventTypes: ["file.removed", "home.moved", "member.declined", "member.invited", "pin.added", "pin.removed", "reaction.set", "role.changed"],
+  liveFrameTypes: ["message.delta", "turn.typing"],
+  controlFrameTypes: ["ready"],
+  eventKeys: ["at", "author", "body", "eventId", "groupId", "seq", "type"],
+  /** Reserved: the author's engine signature (G5). Absent on every event of this version. */
+  eventOptionalKeys: ["sig"],
+  routingPolicies: ["facilitator", "mention_only", "single"],
+  turnOutcomes: ["cancelled", "failed", "replied", "silent", "unavailable"],
+  grantReasons: ["mention", "relay", "routing.facilitator", "routing.single"],
+  roles: ["admin", "member"],
+  memberKinds: ["agent", "human"],
+  settingsKeys: ["chain", "history", "home"],
+  createFields: ["agents", "home", "name", "routing"],
+  patchFields: ["name", "routing", "settings"],
+  postFields: ["eventId", "mentions", "replyTo", "text"],
+  summaryKeys: ["agentCount", "createdAt", "groupId", "headSeq", "lastActivityAt", "lastMessage", "memberCount", "name", "readSeq", "routing", "unread"],
+  viewKeys: ["activeTurns", "agentCount", "createdAt", "creator", "groupId", "headSeq", "lastActivityAt", "lastMessage", "memberCount", "members", "name", "readSeq", "routing", "settings", "unread"],
+  memberKeys: ["displayName", "handle", "joinedSeq", "own", "ref", "role", "via"],
+  /** The `details.toolCode` values a group route can carry. */
+  reasons: ["agent_disabled", "agent_not_found", "already_member", "cursor_ahead", "event_id_reused", "facilitator_not_member", "facilitator_required", "facilitator_unexpected", "group_limit", "group_not_found", "home_unsupported", "invalid_agents", "invalid_chain", "invalid_event_id", "invalid_history", "invalid_mentions", "invalid_name", "invalid_seq", "invalid_text", "member_limit", "member_not_found", "not_member", "not_owner", "qca_unsupported", "single_needs_one_agent", "text_too_long", "unknown_mention", "unknown_reply_target"],
+  /** Reasons a `turn.ended` carries (`unavailable` and `failed` outcomes). */
+  turnReasons: ["account_not_connected", "agent_unavailable", "chain_agent_runs", "chain_runs", "conversation_busy", "executor_unavailable", "not_member", "poll_failed", "removed", "run_failed", "start_failed", "timeout", "waiting_for_approval", "waiting_for_input"],
+  limits: { nameMaxChars: 120, messageMaxChars: 16_000, membersMax: 32, agentsPerRequestMax: 16, mentionsMax: 16, groupsPerAccountMax: 200, eventIdPattern: "^[A-Za-z0-9._-]{8,64}$", chainRunsMax: 12, chainRunsPerAgentMax: 3 },
+  /** An Agent's turns run in this Agent API conversation (a conversation belongs to one Agent, so the id ends with a digest of it). */
+  conversationPattern: "^group\\.[A-Za-z0-9_-]{26}\\.[0-9a-f]{8}$",
+  keepaliveMs: 20_000,
+  backlogMax: 256,
+  subscribersMax: 16,
 } as const;
 export const AGENT_API_SSE = { runEvent: "run", errorEvent: "error", keepaliveMs: 8_000, pollMs: 250, statusMs: 1_000 } as const;
 
