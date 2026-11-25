@@ -7,17 +7,20 @@ import { CHAIN_RUNS, CHAIN_RUNS_PER_AGENT } from "../chat/chain-limits.ts";
 import { agentActorId, type ChatActor } from "../chat/model.ts";
 import { mentionedAgents } from "../chat/mentions.ts";
 import {
-  agentKey, GROUP_LIMITS, GroupError, memberKey, sameAgent,
-  type AgentRef, type ChainSettings, type GrantReason, type GroupEvent, type GroupRouting, type GroupSettings, type GroupState, type HumanRef, type Mention, type MemberRef, type MemberState,
+  agentKey, DEFAULT_SETTINGS, GROUP_LIMITS, GroupError, OWNER_TIMEOUT_SECONDS, memberKey, sameAgent,
+  type AgentRef, type ChainSettings, type WaitingSettings, type GrantReason, type GroupEvent, type GroupRouting, type GroupSettings, type GroupState, type HumanRef, type Mention, type MemberRef, type MemberState,
 } from "./model.ts";
 
 // ---- the reducer -------------------------------------------------------------------------------------------------------------
+
+/** Settings from a log written before a setting existed read as that setting's default. */
+const withDefaults = (settings: GroupSettings): GroupSettings => ({ ...DEFAULT_SETTINGS(), ...settings, waiting: { ...DEFAULT_SETTINGS().waiting, ...(settings.waiting ?? {}) } });
 
 /** One event applied to the group so far (`null` before `group.created`). Never throws on a well-formed log; an event out of order is a bug of the writer and is refused. */
 export function reduceGroup(state: GroupState | null, event: GroupEvent): GroupState {
   if (event.type === "group.created") {
     if (state !== null) throw new Error("group.created twice");
-    return { groupId: event.groupId, name: event.body.name, routing: event.body.routing, settings: event.body.settings, creator: event.body.creator, members: [], headSeq: event.seq, createdAt: event.at, deleted: false };
+    return { groupId: event.groupId, name: event.body.name, routing: event.body.routing, settings: withDefaults(event.body.settings), creator: event.body.creator, members: [], headSeq: event.seq, createdAt: event.at, deleted: false };
   }
   if (state === null) throw new Error(`${event.type} before group.created`);
   if (event.seq !== state.headSeq + 1) throw new Error(`group ${event.groupId}: seq ${event.seq} after ${state.headSeq}`);
@@ -28,7 +31,7 @@ export function reduceGroup(state: GroupState | null, event: GroupEvent): GroupS
       const { name, routing, settings } = event.body;
       if (name !== undefined) next.name = name;
       if (routing !== undefined) next.routing = routing;
-      if (settings !== undefined) next.settings = { ...next.settings, ...settings, chain: { ...next.settings.chain, ...(settings.chain ?? {}) } };
+      if (settings !== undefined) next.settings = { ...next.settings, ...settings, chain: { ...next.settings.chain, ...(settings.chain ?? {}) }, waiting: { ...next.settings.waiting, ...(settings.waiting ?? {}) } };
       break;
     }
     case "member.joined": {
@@ -39,7 +42,7 @@ export function reduceGroup(state: GroupState | null, event: GroupEvent): GroupS
         if (member.kind === "human" && event.body.own === true) existing.own = true;
         break;
       }
-      next.members.push({ ref: member, handle, displayName, role, via: [], own: member.kind === "human" && event.body.own !== false && ownerOf === undefined, joinedSeq: event.seq });
+      next.members.push({ ref: member, handle, displayName, role, via: [], own: member.kind === "human" && event.body.own !== false && ownerOf === undefined, ...(member.kind === "agent" && event.body.agentKind === "qca" ? { agentKind: "qca" as const } : {}), joinedSeq: event.seq });
       if (member.kind === "agent" && ownerOf !== undefined) {
         const owner = next.members.find(item => memberKey(item.ref) === memberKey(ownerOf));
         if (owner === undefined) {
@@ -106,13 +109,13 @@ export function handlesOf(events: readonly GroupEvent[]): Map<string, string> {
   return out;
 }
 
-export interface AddAgentPlan { member: AgentRef; ownerOf: HumanRef; handle: string; displayName: string; ownerHandle?: string; ownerDisplayName?: string }
+export interface AddAgentPlan { member: AgentRef; agentKind?: "qca"; ownerOf: HumanRef; handle: string; displayName: string; ownerHandle?: string; ownerDisplayName?: string }
 
 /**
  * Adding Agents (design section 1, "Owner follows Agent"): each Agent joins together with its owner as a human `via` it. Refused here
  * for what the log alone decides: a duplicate, a full group. Who may add an Agent (only its owner) is the service's check against the catalog.
  */
-export function planAddAgents(state: GroupState, taken: ReadonlySet<string>, agents: ReadonlyArray<{ ref: AgentRef; name: string; ownerLabel: string }>): AddAgentPlan[] {
+export function planAddAgents(state: GroupState, taken: ReadonlySet<string>, agents: ReadonlyArray<{ ref: AgentRef; name: string; ownerLabel: string; kind?: string }>): AddAgentPlan[] {
   const reserved = new Set(taken);
   const seen = new Set<string>();
   const humans = new Set(state.members.filter(member => member.ref.kind === "human").map(member => memberKey(member.ref)));
@@ -131,7 +134,7 @@ export function planAddAgents(state: GroupState, taken: ReadonlySet<string>, age
     reserved.add(handle);
     let ownerHandle: string | undefined;
     if (ownerNew) { ownerHandle = reserveHandle(reserved, handleBase(agent.ownerLabel, "Member")); reserved.add(ownerHandle); humans.add(memberKey(owner)); }
-    plans.push({ member: agent.ref, ownerOf: owner, handle, displayName: agent.name, ...(ownerHandle === undefined ? {} : { ownerHandle, ownerDisplayName: agent.ownerLabel }) });
+    plans.push({ member: agent.ref, ...(agent.kind === "qca" ? { agentKind: "qca" as const } : {}), ownerOf: owner, handle, displayName: agent.name, ...(ownerHandle === undefined ? {} : { ownerHandle, ownerDisplayName: agent.ownerLabel }) });
   }
   return plans;
 }
@@ -206,6 +209,10 @@ export function admitTurn(settings: GroupSettings, chainGrants: readonly AgentRe
   return "ok";
 }
 
+export const clampWaiting = (waiting: Partial<WaitingSettings> | undefined): WaitingSettings => ({
+  ownerTimeoutSeconds: Math.min(OWNER_TIMEOUT_SECONDS.max, Math.max(OWNER_TIMEOUT_SECONDS.min, Math.trunc(waiting?.ownerTimeoutSeconds ?? OWNER_TIMEOUT_SECONDS.default))),
+});
+
 export const grantsOfChain = (events: readonly GroupEvent[], chainId: string): AgentRef[] =>
   events.flatMap(event => event.type === "turn.granted" && event.body.chainId === chainId ? [event.body.agent] : []);
 
@@ -214,6 +221,10 @@ export function openGrants(events: readonly GroupEvent[]): Array<Extract<GroupEv
   const ended = new Set(events.flatMap(event => event.type === "turn.ended" && event.body.grantSeq !== null ? [event.body.grantSeq] : []));
   return events.filter((event): event is Extract<GroupEvent, { type: "turn.granted" }> => event.type === "turn.granted" && !ended.has(event.seq));
 }
+
+/** The `turn.waiting` events of one grant, oldest first (a turn can wait more than once: an approval, then a question). */
+export const waitsOfGrant = (events: readonly GroupEvent[], grantSeq: number): Array<Extract<GroupEvent, { type: "turn.waiting" }>> =>
+  events.filter((event): event is Extract<GroupEvent, { type: "turn.waiting" }> => event.type === "turn.waiting" && event.body.grantSeq === grantSeq);
 
 // ---- the transcript an Agent is given -----------------------------------------------------------------------------------------
 

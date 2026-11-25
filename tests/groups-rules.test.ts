@@ -202,5 +202,5 @@ test("the contract's group lists equal the code: event types, live frames, polic
   const reasons = new Set([...source.matchAll(/new GroupError\("[a-z_]+", "([a-z_]+)"/gu)].map(match => match[1]!));
   for (const reason of reasons) expect(AGENT_API_GROUPS.reasons as readonly string[], reason).toContain(reason);
   // The reasons a turn can end with (ports.ts, service.ts): all are in the contract.
-  for (const reason of ["executor_unavailable", "agent_unavailable", "conversation_busy", "account_not_connected", "waiting_for_approval", "waiting_for_input", "start_failed", "poll_failed", "timeout", "removed", "not_member", "run_failed"]) expect(AGENT_API_GROUPS.turnReasons as readonly string[], reason).toContain(reason);
+  for (const reason of ["executor_unavailable", "agent_unavailable", "conversation_busy", "account_not_connected", "waiting_for_approval", "waiting_for_input", "owner_timeout", "qca_offline", "qca_failed", "qca_needs_input", "qca_egress_denied", "qca_timeout", "qca_start_failed", "qca_unknown_outcome", "start_failed", "poll_failed", "timeout", "removed", "not_member", "run_failed"]) expect(AGENT_API_GROUPS.turnReasons as readonly string[], reason).toContain(reason);
 });

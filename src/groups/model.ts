@@ -11,6 +11,8 @@
  *  - `attachments` on `message.posted` (G4), the event types in {@link RESERVED_EVENT_TYPES} (G3-G6), `presence` (G5).
  */
 
+/** The most characters of a `turn.ended` `detail`. */
+export const TURN_DETAIL_MAX_CHARS = 300;
 export const GROUP_LIMITS = {
   nameMaxChars: 120,
   messageMaxChars: 16_000,
@@ -48,18 +50,25 @@ export interface ChainSettings {
   /** Runs of one Agent per chain; at most {@link CHAIN_RUNS_PER_AGENT}. */
   maxRunsPerAgent: number;
 }
+/** How long a turn that needs its Agent's owner (an approval, a question) waits before it is given up. */
+export const OWNER_TIMEOUT_SECONDS = { min: 60, max: 86_400, default: 1_800 } as const;
+export interface WaitingSettings { ownerTimeoutSeconds: number }
 export interface GroupSettings {
   chain: ChainSettings;
+  /** The wait for the owner of an Agent whose turn needs them (design section 3, Approvals). Absent in a log written before it existed: read as the default. */
+  waiting: WaitingSettings;
   /** Reserved (G2/G6): the engine that sequences the group. G1 accepts only `null`: this engine. */
   home: string | null;
   /** Reserved (G2): what a member joining later may read. G1 groups show everything to their one person. */
   history: "all" | "from_join";
 }
 
-export const DEFAULT_SETTINGS = (): GroupSettings => ({ chain: { maxRuns: 12, maxRunsPerAgent: 3 }, home: null, history: "all" });
+export const DEFAULT_SETTINGS = (): GroupSettings => ({ chain: { maxRuns: 12, maxRunsPerAgent: 3 }, waiting: { ownerTimeoutSeconds: OWNER_TIMEOUT_SECONDS.default }, home: null, history: "all" });
 
 export interface Mention { ownerAccountId: string; agentId: string }
 
+/** What a waiting turn waits for: an approval of one of its actions, or the answer to a question it asked. Both belong to the Agent's owner. */
+export type WaitKind = "approval" | "input";
 export type TurnOutcome = "replied" | "silent" | "failed" | "unavailable" | "cancelled";
 /** Why a turn was granted. */
 export type GrantReason = "mention" | "relay" | "routing.single" | "routing.facilitator";
@@ -77,8 +86,12 @@ interface EventBase {
   sig?: string;
 }
 
+/** What kind of Agent a member is. Absent means `local`: an Agent of the owner's engine. `qca` is a Qoder Cloud Agent the owner connected (it runs in Qoder's cloud, called through the owner's Flybots). */
+export type GroupAgentKind = "local" | "qca";
 export interface MemberJoinedBody {
   member: MemberRef;
+  /** An Agent member of a kind other than `local` (only `qca` is written; absent is `local`). */
+  agentKind?: "qca";
   role: "admin" | "member";
   /** What mentions and the member list show; unique in the group. */
   handle: string;
@@ -103,11 +116,13 @@ export type GroupEventBody =
   | { type: "message.edited"; body: { target: string; text: string } }
   | { type: "message.deleted"; body: { target: string } }
   | { type: "turn.granted"; body: { agent: AgentRef; upToSeq: number; chainId: string; triggerSeq: number; reason: GrantReason } }
-  | { type: "turn.ended"; body: { agent: AgentRef; outcome: TurnOutcome; chainId: string; /** The `turn.granted` this ends; null when the turn was refused before a grant (chain limits, unavailable Agent). */ grantSeq: number | null; triggerSeq: number; reason?: string; /** The `message.posted` that holds the reply, when `outcome` is `replied`. */ messageSeq?: number } };
+  /** The turn is parked until the Agent's owner decides or answers. Carries no run id: that is shown to the owner only (`GroupView.waiting`). The turn stays open (no new grant, the caps count it once) until `turn.ended`. */
+  | { type: "turn.waiting"; body: { agent: AgentRef; chainId: string; grantSeq: number; kind: WaitKind } }
+  | { type: "turn.ended"; body: { agent: AgentRef; outcome: TurnOutcome; chainId: string; /** The `turn.granted` this ends; null when the turn was refused before a grant (chain limits, unavailable Agent). */ grantSeq: number | null; triggerSeq: number; reason?: string; /** The reason in words for a person (a QCA Agent's turn only), at most {@link TURN_DETAIL_MAX_CHARS} characters. */ detail?: string; /** The `message.posted` that holds the reply, when `outcome` is `replied`. */ messageSeq?: number } };
 
 export type GroupEvent = EventBase & GroupEventBody;
 export type GroupEventType = GroupEvent["type"];
-export const EVENT_TYPES: readonly GroupEventType[] = ["group.created", "group.deleted", "settings.changed", "member.joined", "member.left", "member.removed", "message.posted", "message.edited", "message.deleted", "turn.granted", "turn.ended"];
+export const EVENT_TYPES: readonly GroupEventType[] = ["group.created", "group.deleted", "settings.changed", "member.joined", "member.left", "member.removed", "message.posted", "message.edited", "message.deleted", "turn.granted", "turn.waiting", "turn.ended"];
 /** Named by the design, not produced in G1; a client must ignore a type it does not know. */
 export const RESERVED_EVENT_TYPES = ["member.invited", "member.declined", "role.changed", "reaction.set", "pin.added", "pin.removed", "file.removed", "home.moved"] as const;
 
@@ -126,6 +141,8 @@ export interface MemberState {
   via: AgentRef[];
   /** Humans: added in their own right. */
   own: boolean;
+  /** An Agent member that is not `local` (only `qca`); absent is `local`. */
+  agentKind?: "qca";
   joinedSeq: number;
 }
 

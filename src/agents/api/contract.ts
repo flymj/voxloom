@@ -238,11 +238,11 @@ export const AGENT_API_ACCOUNT_EVENTS = {
  * event after the cursor (`id:` = seq, `event:` = type, data = the event), then live; live-only frames (`liveFrameTypes`) have no id and are never
  * replayed. A cursor ahead of the log is refused (`not_found`, `details.toolCode: cursor_ahead`). Posting is idempotent on the client-chosen `eventId`.
  * Refusals use the closed error set; the group's own reason is `details.toolCode` (`reasons`). Only an Agent's owner may add it
- * (`not_owner`); an imported A2A Agent is refused the same way. Types and fields marked reserved belong to later phases: ignore what you do not know.
+ * (`not_owner`); an imported A2A Agent is refused the same way; a Qoder Cloud Agent (QCA) its owner connected may be added by that owner like a local one. Types and fields marked reserved belong to later phases: ignore what you do not know.
  */
 export const AGENT_API_GROUPS = {
   path: "/groups",
-  eventTypes: ["group.created", "group.deleted", "member.joined", "member.left", "member.removed", "message.deleted", "message.edited", "message.posted", "settings.changed", "turn.ended", "turn.granted"],
+  eventTypes: ["group.created", "group.deleted", "member.joined", "member.left", "member.removed", "message.deleted", "message.edited", "message.posted", "settings.changed", "turn.ended", "turn.granted", "turn.waiting"],
   /** Named by the design, not produced by this version. */
   reservedEventTypes: ["file.removed", "home.moved", "member.declined", "member.invited", "pin.added", "pin.removed", "reaction.set", "role.changed"],
   liveFrameTypes: ["message.delta", "turn.typing"],
@@ -251,21 +251,35 @@ export const AGENT_API_GROUPS = {
   /** Reserved: the author's engine signature (G5). Absent on every event of this version. */
   eventOptionalKeys: ["sig"],
   routingPolicies: ["facilitator", "mention_only", "single"],
+  /** `turn.waiting.body.kind`: what the Agent's owner is asked for. The decision goes through the ordinary run routes (`POST /runs/:id/approvals/:approvalId`, `POST /runs/:id/reply`), with the run id of `GET /groups/:id` `waiting[]`. */
+  waitKinds: ["approval", "input"],
   turnOutcomes: ["cancelled", "failed", "replied", "silent", "unavailable"],
   grantReasons: ["mention", "relay", "routing.facilitator", "routing.single"],
   roles: ["admin", "member"],
   memberKinds: ["agent", "human"],
-  settingsKeys: ["chain", "history", "home"],
+  settingsKeys: ["chain", "history", "home", "waiting"],
+  /** `settings.waiting`: how long a turn that needs its Agent's owner waits (seconds) before it ends `failed` / `owner_timeout`. */
+  waitingSettingsKeys: ["ownerTimeoutSeconds"],
+  ownerTimeoutSeconds: { min: 60, max: 86_400, default: 1_800 },
+  /** One entry of the view's `waiting`: a turn parked for its owner. Owner-scoped (never in the log): `runId` is the run to decide through the run routes. */
+  waitingKeys: ["agent", "grantSeq", "kind", "runId", "sinceSeq"],
   createFields: ["agents", "home", "name", "routing"],
   patchFields: ["name", "routing", "settings"],
   postFields: ["eventId", "mentions", "replyTo", "text"],
   summaryKeys: ["agentCount", "createdAt", "groupId", "headSeq", "lastActivityAt", "lastMessage", "memberCount", "name", "readSeq", "routing", "unread"],
-  viewKeys: ["activeTurns", "agentCount", "createdAt", "creator", "groupId", "headSeq", "lastActivityAt", "lastMessage", "memberCount", "members", "name", "readSeq", "routing", "settings", "unread"],
+  viewKeys: ["activeTurns", "agentCount", "createdAt", "creator", "groupId", "headSeq", "lastActivityAt", "lastMessage", "memberCount", "members", "name", "readSeq", "routing", "settings", "unread", "waiting"],
   memberKeys: ["displayName", "handle", "joinedSeq", "own", "ref", "role", "via"],
+  /** Present on a member only when it is not an ordinary Agent: `agentKind: "qca"` marks a Qoder Cloud Agent its owner connected (its turns run in Qoder's cloud, called through the owner's Flybots). Absent means a local Agent or a person. */
+  memberOptionalKeys: ["agentKind"],
+  agentKinds: ["local", "qca"],
+  /** `turn.ended.body` always carries these; `reason` (a machine code), `detail` (the reason in words for a person, a Qoder Cloud Agent's turn only, at most `turnDetailMaxChars`) and `messageSeq` only when they apply. */
+  turnEndedKeys: ["agent", "chainId", "grantSeq", "outcome", "triggerSeq"],
+  turnEndedOptionalKeys: ["detail", "messageSeq", "reason"],
+  turnDetailMaxChars: 300,
   /** The `details.toolCode` values a group route can carry. */
-  reasons: ["agent_disabled", "agent_not_found", "already_member", "cursor_ahead", "event_id_reused", "facilitator_not_member", "facilitator_required", "facilitator_unexpected", "group_limit", "group_not_found", "home_unsupported", "invalid_agents", "invalid_chain", "invalid_event_id", "invalid_history", "invalid_mentions", "invalid_name", "invalid_seq", "invalid_text", "member_limit", "member_not_found", "not_member", "not_owner", "qca_unsupported", "single_needs_one_agent", "text_too_long", "unknown_mention", "unknown_reply_target"],
-  /** Reasons a `turn.ended` carries (`unavailable` and `failed` outcomes). */
-  turnReasons: ["account_not_connected", "agent_unavailable", "chain_agent_runs", "chain_runs", "conversation_busy", "executor_unavailable", "not_member", "poll_failed", "removed", "run_failed", "start_failed", "timeout", "waiting_for_approval", "waiting_for_input"],
+  reasons: ["agent_disabled", "agent_not_found", "already_member", "cursor_ahead", "event_id_reused", "facilitator_not_member", "facilitator_required", "facilitator_unexpected", "group_limit", "group_not_found", "home_unsupported", "invalid_agents", "invalid_chain", "invalid_event_id", "invalid_history", "invalid_mentions", "invalid_name", "invalid_seq", "invalid_text", "invalid_waiting", "member_limit", "member_not_found", "not_member", "not_owner", "qca_unsupported", "single_needs_one_agent", "text_too_long", "unknown_mention", "unknown_reply_target"],
+  /** Reasons a `turn.ended` carries (`unavailable` and `failed` outcomes). `waiting_for_approval` and `waiting_for_input` were given by engines before SDK 1.4.18 (the turn was cancelled); this engine parks the turn instead (`turn.waiting`) and never gives them. */
+  turnReasons: ["account_not_connected", "agent_unavailable", "chain_agent_runs", "chain_runs", "conversation_busy", "executor_unavailable", "not_member", "owner_timeout", "poll_failed", "qca_egress_denied", "qca_failed", "qca_needs_input", "qca_offline", "qca_start_failed", "qca_timeout", "qca_unknown_outcome", "removed", "run_failed", "start_failed", "timeout", "waiting_for_approval", "waiting_for_input"],
   limits: { nameMaxChars: 120, messageMaxChars: 16_000, membersMax: 32, agentsPerRequestMax: 16, mentionsMax: 16, groupsPerAccountMax: 200, eventIdPattern: "^[A-Za-z0-9._-]{8,64}$", chainRunsMax: 12, chainRunsPerAgentMax: 3 },
   /** An Agent's turns run in this Agent API conversation (a conversation belongs to one Agent, so the id ends with a digest of it). */
   conversationPattern: "^group\\.[A-Za-z0-9_-]{26}\\.[0-9a-f]{8}$",

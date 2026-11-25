@@ -5,6 +5,7 @@ import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { GroupError, type AgentRef, type GroupEvent, type LiveFrame } from "../src/groups/model.ts";
 import { GroupService, TurnRefused, type GroupDirectory, type GroupTurnPort, type TurnPoll } from "../src/groups/service.ts";
+import { foldGroup } from "../src/groups/rules.ts";
 import { GroupStore } from "../src/groups/store.ts";
 
 const ALICE = "alice-account";
@@ -12,16 +13,17 @@ const BOB = "bob-account";
 const agent = (owner: string, id: string): AgentRef => ({ ownerAccountId: owner, agentId: id });
 const BUILDER = agent(ALICE, "builder"), REVIEWER = agent(ALICE, "reviewer"), TESTER = agent(ALICE, "tester");
 
-interface Script { (agentId: string, input: string, call: number): string | null | Error | "hold" }
-function harness(script: Script = () => null, kinds: Record<string, string> = {}) {
+interface Script { (agentId: string, input: string, call: number): string | null | Error | "hold" | "wait-approval" | "wait-input" }
+function harness(script: Script = () => null, kinds: Record<string, string> = {}, options: { ownerTimeoutMs?: number; names?: Record<string, string> } = {}) {
+  const { names: extraNames, ...serviceOptions } = options;
   const store = new GroupStore(new Database(":memory:"));
-  const names: Record<string, string> = { builder: "Builder", reviewer: "Reviewer", tester: "Tester", foreign: "Foreign", imported: "Imported", qca: "Cloud" };
+  const names: Record<string, string> = { builder: "Builder", reviewer: "Reviewer", tester: "Tester", foreign: "Foreign", imported: "Imported", qca: "Cloud", ...extraNames };
   const directory: GroupDirectory = {
     agent: (accountId, ref) => ref.agentId in names ? { ref, name: names[ref.agentId]!, kind: kinds[ref.agentId] ?? "local", enabled: true } : null,
     accountLabel: id => id === ALICE ? "alice" : id === BOB ? "bob" : id,
     accountEnabled: () => true,
   };
-  const runs = new Map<string, { agent: AgentRef; text: string | null | Error | "hold"; cancelled: boolean }>();
+  const runs = new Map<string, { agent: AgentRef; text: string | null | Error | "hold" | "wait-approval" | "wait-input" | "rejected"; cancelled: boolean }>();
   const started: Array<{ agent: string; input: string; key: string; conversation: string; groupId: string }> = [];
   const calls = new Map<string, number>();
   const turns: GroupTurnPort = {
@@ -41,17 +43,21 @@ function harness(script: Script = () => null, kinds: Record<string, string> = {}
       const run = runs.get(runId)!;
       if (run.cancelled) return { state: "done", cursor, deltas: [], status: "cancelled", text: null };
       if (run.text === "hold") return { state: "running", cursor, deltas: [] };
+      if (run.text === "wait-approval") return { state: "waiting", cursor, deltas: [], kind: "approval" };
+      if (run.text === "wait-input") return { state: "waiting", cursor, deltas: [], kind: "input" };
+      if (run.text === "rejected") return { state: "done", cursor, deltas: [], status: "failed", text: null, reason: "approval_rejected" };
       if (run.text instanceof Error) return { state: "done", cursor, deltas: [], status: "failed", text: null, reason: "boom" };
       return { state: "done", cursor: cursor + 1, deltas: run.text === null ? [] : [run.text.slice(0, 3)], status: "completed", text: run.text };
     },
     async cancel(_account, runId) { runs.get(runId)!.cancelled = true; },
   };
   const activity: Array<{ accountId: string; body: unknown }> = [];
-  const service = new GroupService({ store, directory, turns, activity: (accountId, body) => activity.push({ accountId, body }), pollMs: 5, turnTimeoutMs: 2_000 });
+  const service = new GroupService({ store, directory, turns, activity: (accountId, body) => activity.push({ accountId, body }), pollMs: 5, turnTimeoutMs: 2_000, ...options });
+  const open = (): GroupService => new GroupService({ store, directory, turns, pollMs: 5, turnTimeoutMs: 2_000, ...serviceOptions });
   const create = (agents: AgentRef[] = [BUILDER, REVIEWER], extra: { routing?: never } = {}) => service.create(ALICE, { name: "Crew", agents, ...extra });
   const log = (groupId: string): GroupEvent[] => store.events(groupId);
   const types = (groupId: string): string[] => log(groupId).map(event => event.type);
-  return { store, service, create, started, runs, activity, log, types };
+  return { store, service, create, open, started, runs, activity, log, types };
 }
 const say = (n: number): string => `message-${String(n).padStart(4, "0")}`;
 
@@ -68,13 +74,13 @@ test("creating a group logs the creator and each Agent with its owner; ids and d
   expect(h.service.list(ALICE).map(summary => summary.name).sort()).toEqual(["Crew", "Empty", "Solo"]);
 });
 
-test("only an Agent's owner adds it: another account's Agent, an imported A2A Agent and a QCA Agent are refused with their reasons", () => {
-  const h = harness(() => null, { imported: "a2a", qca: "qca" });
+test("only an Agent's owner adds it: another account's Agent and an imported A2A Agent are refused with their reasons; a kind that cannot be a member says so", () => {
+  const h = harness(() => null, { imported: "a2a", odd: "workflow" }, { names: { odd: "Odd" } });
   const refuse = (agents: AgentRef[]): GroupError => { try { h.service.create(ALICE, { name: "x", agents }); } catch (error) { return error as GroupError; } throw new Error("expected a refusal"); };
   expect(refuse([agent(BOB, "foreign")])).toMatchObject({ code: "not_granted", reason: "not_owner" });
   expect(refuse([agent(ALICE, "imported")])).toMatchObject({ code: "not_granted", reason: "not_owner" });
   expect(refuse([agent(ALICE, "imported")]).message).toMatch(/imported A2A Agent belongs to its provider/);
-  expect(refuse([agent(ALICE, "qca")])).toMatchObject({ code: "not_granted", reason: "qca_unsupported" });
+  expect(refuse([agent(ALICE, "odd")])).toMatchObject({ code: "not_granted", reason: "qca_unsupported" });
   expect(refuse([agent(ALICE, "missing")])).toMatchObject({ code: "not_found", reason: "agent_not_found" });
   expect(h.service.list(ALICE)).toEqual([]); // nothing was half-created
   const group = h.create([BUILDER]);
@@ -388,4 +394,199 @@ test("a long transcript still fits the turn input and several turns of one Agent
   expect(h.started.every(start => Buffer.byteLength(start.input) <= 40_300)).toBe(true);
   expect(h.started.every(start => start.conversation === h.started[0]!.conversation)).toBe(true);
   expect(h.log(groupId).filter(event => event.type === "turn.ended")).toHaveLength(5);
+});
+
+// ---- a turn that needs its Agent's owner waits (design section 3, Approvals) -----------------------------------------------------
+
+const until = async (check: () => boolean, ms = 3_000): Promise<void> => { const end = Date.now() + ms; while (!check() && Date.now() < end) await Bun.sleep(5); if (!check()) throw new Error("timed out"); };
+const waitingLog = (h: ReturnType<typeof harness>, groupId: string) => h.log(groupId).filter(event => event.type === "turn.waiting");
+
+test("a turn that needs its owner stays open: turn.waiting is logged once without a run id, the owner's view names the run, and the reply is committed when it resumes", async () => {
+  const h = harness(agentId => agentId === "builder" ? "wait-approval" : null);
+  const { groupId } = h.create();
+  const frames: LiveFrame[] = [];
+  h.service.subscribe(ALICE, groupId, item => { if (!("eventId" in item)) frames.push(item); });
+  h.service.post(ALICE, groupId, { eventId: "event-0001-aaaa", text: "@Builder deploy it" });
+  await until(() => h.service.get(ALICE, groupId).waiting.length === 1);
+  await Bun.sleep(60); // polls go on while it waits; the log must not grow
+  const [wait] = waitingLog(h, groupId) as Array<Extract<GroupEvent, { type: "turn.waiting" }>>;
+  expect(waitingLog(h, groupId)).toHaveLength(1);
+  expect(wait).toMatchObject({ seq: 7, author: { kind: "agent", ...BUILDER }, body: { agent: BUILDER, chainId: "event-0001-aaaa", grantSeq: 6, kind: "approval" } });
+  expect(JSON.stringify(wait)).not.toContain("run-1"); // the run id is owner-scoped, never in the log
+  expect(h.service.get(ALICE, groupId)).toMatchObject({ waiting: [{ agent: BUILDER, grantSeq: 6, runId: "run-1", kind: "approval", sinceSeq: 7 }], activeTurns: [{ agent: BUILDER, grantSeq: 6 }] });
+  expect(h.types(groupId).filter(type => type === "turn.ended")).toEqual([]);
+  expect(h.runs.get("run-1")!.cancelled).toBe(false); // parked, not cancelled
+  // The owner decides through the run door: the run works again and answers.
+  h.runs.get("run-1")!.text = "deployed";
+  await h.service.idle();
+  const after = h.log(groupId).filter(event => event.seq > 7);
+  expect(after.map(event => event.type)).toEqual(["message.posted", "turn.ended"]);
+  expect(after[0]).toMatchObject({ author: { kind: "agent", ...BUILDER }, body: { text: "deployed", replyTo: "event-0001-aaaa" } });
+  expect(after[1]).toMatchObject({ body: { outcome: "replied", grantSeq: 6, messageSeq: 8 } });
+  expect(h.service.get(ALICE, groupId).waiting).toEqual([]);
+  expect(h.service.get(ALICE, groupId).activeTurns).toEqual([]);
+  expect(frames.filter(frame => frame.type === "turn.typing")).toHaveLength(2); // at the grant and again when the owner's decision lets it go on
+});
+
+test("a waiting turn counts once against the chain caps: no second grant, and the cap still stops the relay after it", async () => {
+  const h = harness((agentId, _input, call) => agentId === "builder" ? (call === 1 ? "wait-input" : "@Reviewer take it") : agentId === "reviewer" ? "@Builder again" : null);
+  const { groupId } = h.create();
+  h.service.patch(ALICE, groupId, { settings: { chain: { maxRunsPerAgent: 1 } } });
+  h.service.post(ALICE, groupId, { eventId: "event-0001-aaaa", text: "@Builder go" });
+  await until(() => h.service.get(ALICE, groupId).waiting.length === 1);
+  expect(h.log(groupId).filter(event => event.type === "turn.granted")).toHaveLength(1);
+  h.runs.get("run-1")!.text = "@Reviewer take it";
+  await h.service.idle();
+  const grants = h.log(groupId).filter(event => event.type === "turn.granted");
+  expect(grants.map(event => (event as Extract<GroupEvent, { type: "turn.granted" }>).body.agent.agentId)).toEqual(["builder", "reviewer"]);
+  const refused = h.log(groupId).filter((event): event is Extract<GroupEvent, { type: "turn.ended" }> => event.type === "turn.ended" && event.body.grantSeq === null);
+  expect(refused.map(event => [event.body.agent.agentId, event.body.reason])).toEqual([["builder", "chain_agent_runs"]]); // Builder's one run was the one that waited
+});
+
+test("an approval and then a question are two waits of one turn; a rejected approval or a cancelled run ends it with the reason", async () => {
+  const h = harness(agentId => agentId === "builder" ? "wait-approval" : agentId === "reviewer" ? "wait-approval" : null);
+  const { groupId } = h.create();
+  h.service.post(ALICE, groupId, { eventId: "event-0001-aaaa", text: "@Builder @Reviewer go" });
+  await until(() => h.service.get(ALICE, groupId).waiting.length === 2);
+  expect(h.service.get(ALICE, groupId).waiting.map(wait => [wait.agent.agentId, wait.kind])).toEqual([["builder", "approval"], ["reviewer", "approval"]]);
+  h.runs.get("run-1")!.text = "wait-input"; // Builder, approved, now asks a question
+  await until(() => waitingLog(h, groupId).length === 3);
+  expect(waitingLog(h, groupId).map(event => (event as Extract<GroupEvent, { type: "turn.waiting" }>).body.kind)).toEqual(["approval", "approval", "input"]);
+  expect(new Set(h.log(groupId).map(event => event.eventId)).size).toBe(h.log(groupId).length);
+  h.runs.get("run-1")!.text = "rejected"; // the owner rejects the approval: the run fails
+  h.runs.get("run-2")!.cancelled = true; // the owner cancels the run
+  await h.service.idle();
+  const ends = h.log(groupId).filter((event): event is Extract<GroupEvent, { type: "turn.ended" }> => event.type === "turn.ended");
+  expect(ends.map(event => [event.body.agent.agentId, event.body.outcome, event.body.reason])).toEqual([["builder", "failed", "approval_rejected"], ["reviewer", "cancelled", undefined]]);
+  expect(h.service.get(ALICE, groupId).waiting).toEqual([]);
+  expect(h.types(groupId).filter(type => type === "message.posted")).toHaveLength(1); // only the person's: neither Agent said anything
+});
+
+test("the owner has a bounded time: a turn still waiting is cancelled and ended failed owner_timeout", async () => {
+  const h = harness(agentId => agentId === "builder" ? "wait-approval" : null, {}, { ownerTimeoutMs: 80 });
+  const { groupId } = h.create();
+  h.service.post(ALICE, groupId, { eventId: "event-0001-aaaa", text: "@Builder go" });
+  await h.service.idle();
+  const ended = h.log(groupId).filter(event => event.type === "turn.ended");
+  expect(ended).toHaveLength(1);
+  expect(ended[0]).toMatchObject({ body: { outcome: "failed", reason: "owner_timeout", grantSeq: 6 } });
+  expect(h.runs.get("run-1")!.cancelled).toBe(true);
+  expect(h.service.get(ALICE, groupId).waiting).toEqual([]);
+});
+
+test("the time the owner took is not the Agent's: the run's own limit starts counting again when it resumes", async () => {
+  const store = new GroupStore(new Database(":memory:"));
+  let phase: "wait" | "work" | "done" = "wait";
+  const directory: GroupDirectory = { agent: (_a, ref) => ({ ref, name: "Builder", kind: "local", enabled: true }), accountLabel: () => "alice", accountEnabled: () => true };
+  const turns: GroupTurnPort = {
+    async start() { return { runId: "r1" }; },
+    async poll(_a, _r, cursor): Promise<TurnPoll> {
+      if (phase === "wait") return { state: "waiting", cursor, deltas: [], kind: "approval" };
+      if (phase === "work") return { state: "running", cursor, deltas: [] };
+      return { state: "done", cursor, deltas: [], status: "completed", text: "ok" };
+    },
+    async cancel() {},
+  };
+  const service = new GroupService({ store, directory, turns, pollMs: 5, turnTimeoutMs: 150 });
+  const { groupId } = service.create(ALICE, { name: "Solo", agents: [BUILDER] });
+  service.post(ALICE, groupId, { eventId: "event-0001-aaaa", text: "go" });
+  await until(() => service.get(ALICE, groupId).waiting.length === 1);
+  await Bun.sleep(400); // far longer than the 150 ms run limit
+  phase = "work";
+  await Bun.sleep(60);
+  phase = "done";
+  await service.idle();
+  expect(store.events(groupId).filter(event => event.type === "turn.ended")).toMatchObject([{ body: { outcome: "replied" } }]);
+});
+
+test("deleting the group or removing the Agent while a turn waits cancels the run and clears the wait; the end is logged only while the log is open", async () => {
+  const h = harness(agentId => agentId === "builder" || agentId === "reviewer" ? "wait-approval" : null);
+  const { groupId } = h.create();
+  h.service.post(ALICE, groupId, { eventId: "event-0001-aaaa", text: "@Builder @Reviewer go" });
+  await until(() => h.service.get(ALICE, groupId).waiting.length === 2);
+  h.service.removeAgent(ALICE, groupId, BUILDER);
+  await until(() => h.log(groupId).some(event => event.type === "turn.ended"));
+  expect(h.log(groupId).filter(event => event.type === "turn.ended")).toMatchObject([{ body: { agent: BUILDER, outcome: "cancelled", reason: "removed" } }]);
+  expect(h.runs.get("run-1")!.cancelled).toBe(true);
+  expect(h.service.get(ALICE, groupId).waiting.map(wait => wait.agent.agentId)).toEqual(["reviewer"]);
+  h.service.remove(ALICE, groupId);
+  await h.service.idle();
+  expect(h.runs.get("run-2")!.cancelled).toBe(true);
+  expect(h.log(groupId).at(-1)!.type).toBe("group.deleted"); // the log is closed: no end follows the deletion
+  expect(h.log(groupId).filter(event => event.type === "turn.ended")).toHaveLength(1);
+});
+
+test("a restart re-attaches to the waiting run without logging the wait again, and the owner's view is back", async () => {
+  const h = harness(agentId => agentId === "builder" ? "wait-approval" : null);
+  const { groupId } = h.create();
+  h.service.post(ALICE, groupId, { eventId: "event-0001-aaaa", text: "@Builder go" });
+  await until(() => h.service.get(ALICE, groupId).waiting.length === 1);
+  h.service.close();
+  const again = h.open();
+  again.resume();
+  await until(() => again.get(ALICE, groupId).waiting.length === 1);
+  expect(again.get(ALICE, groupId).waiting[0]).toMatchObject({ runId: "run-1", kind: "approval", sinceSeq: 7 });
+  expect(waitingLog(h, groupId)).toHaveLength(1);
+  h.runs.get("run-1")!.text = "done";
+  await again.idle();
+  expect(h.log(groupId).at(-1)).toMatchObject({ type: "turn.ended", body: { outcome: "replied" } });
+  again.close();
+});
+
+test("settings.waiting: default 30 minutes, bounded 1 minute to 24 hours, changed by the group's person only", () => {
+  const h = harness();
+  const { groupId } = h.create();
+  expect(h.service.get(ALICE, groupId).settings.waiting).toEqual({ ownerTimeoutSeconds: 1_800 });
+  expect(h.service.patch(ALICE, groupId, { settings: { waiting: { ownerTimeoutSeconds: 60 } } }).settings.waiting).toEqual({ ownerTimeoutSeconds: 60 });
+  expect(h.service.patch(ALICE, groupId, { settings: { waiting: { ownerTimeoutSeconds: 86_400 } } }).settings.waiting).toEqual({ ownerTimeoutSeconds: 86_400 });
+  for (const bad of [59, 86_401, 1.5, -1, Number.NaN]) {
+    expect(() => h.service.patch(ALICE, groupId, { settings: { waiting: { ownerTimeoutSeconds: bad } } })).toThrow(expect.objectContaining({ code: "invalid_request", reason: "invalid_waiting" }));
+  }
+  expect(h.service.get(ALICE, groupId).settings.waiting).toEqual({ ownerTimeoutSeconds: 86_400 });
+  expect(() => h.service.patch(BOB, groupId, { settings: { waiting: { ownerTimeoutSeconds: 120 } } })).toThrow(expect.objectContaining({ reason: "group_not_found" }));
+  expect(() => h.service.get(BOB, groupId)).toThrow(expect.objectContaining({ reason: "group_not_found" })); // another account never sees the run ids
+});
+
+test("a log written before settings.waiting existed folds with the default", () => {
+  const h = harness();
+  const { groupId } = h.create();
+  const old = h.store.events(groupId)[0] as Extract<GroupEvent, { type: "group.created" }>;
+  const { waiting: _dropped, ...legacy } = old.body.settings;
+  expect(foldGroup([{ ...old, body: { ...old.body, settings: legacy as never } }])!.settings.waiting).toEqual({ ownerTimeoutSeconds: 1_800 });
+});
+
+// ---- QCA Agents as members (design section 1: owned by the account that connected it) -----------------------------------------------
+
+test("a QCA Agent is added by its owner like a local one: owner follows Agent with the same via, marked agentKind qca; another account's is not_owner, an imported A2A Agent still is", () => {
+  const h = harness(() => null, { qca: "qca", imported: "a2a" });
+  const group = h.create([BUILDER, agent(ALICE, "qca")]);
+  expect(group.members.map(member => [member.handle, member.agentKind])).toEqual([["alice", undefined], ["Builder", undefined], ["Cloud", "qca"]]);
+  expect(group.members[0]).toMatchObject({ own: true, via: [BUILDER, agent(ALICE, "qca")] });
+  const joined = h.log(group.groupId).filter((event): event is Extract<GroupEvent, { type: "member.joined" }> => event.type === "member.joined");
+  expect(joined.map(event => event.body.agentKind)).toEqual([undefined, undefined, "qca"]); // absent means local: nothing changes for a log without QCA members
+  // The person leaves the group only with their Agents; removing the QCA Agent keeps the local one and the person (own).
+  const removed = h.service.removeAgent(ALICE, group.groupId, agent(ALICE, "qca"));
+  expect(removed.members.map(member => member.handle)).toEqual(["alice", "Builder"]);
+  expect(() => h.service.addMembers(ALICE, group.groupId, [agent(BOB, "qca")])).toThrow(expect.objectContaining({ reason: "not_owner" }));
+  expect(() => h.service.addMembers(ALICE, group.groupId, [agent(ALICE, "imported")])).toThrow(expect.objectContaining({ reason: "not_owner" }));
+  const again = h.service.addMembers(ALICE, group.groupId, [agent(ALICE, "qca")]);
+  expect(again.members.at(-1)).toMatchObject({ displayName: "Cloud", agentKind: "qca" }); // the old handle stays reserved by the log, so it gets the owner suffix
+});
+
+test("a QCA turn that cannot run ends with its reason and the reason in words, bounded; the words never come from a model or another member", async () => {
+  const detail = "The Qoder connection of this Agent is gone. ".repeat(20);
+  const h = harness(agentId => agentId === "qca" ? new TurnRefused("unavailable", "qca_offline", "internal text that stays out of the log", detail) as never : null, { qca: "qca" });
+  const group = h.create([agent(ALICE, "qca")]);
+  h.service.post(ALICE, group.groupId, { eventId: "event-0001-aaaa", text: "@Cloud are you there?" });
+  await h.service.idle();
+  const end = h.log(group.groupId).find((event): event is Extract<GroupEvent, { type: "turn.ended" }> => event.type === "turn.ended")!;
+  expect(end.body).toMatchObject({ outcome: "unavailable", reason: "qca_offline" });
+  expect(end.body.detail!.length).toBe(300);
+  expect(JSON.stringify(end)).not.toContain("internal text");
+  // A turn that ended another way carries no detail key at all.
+  const ok = harness(() => "fine");
+  const plain = ok.create([BUILDER]);
+  ok.service.post(ALICE, plain.groupId, { eventId: "event-0001-bbbb", text: "@Builder hi" });
+  await ok.service.idle();
+  expect((ok.log(plain.groupId).at(-1) as Extract<GroupEvent, { type: "turn.ended" }>).body).not.toHaveProperty("detail");
 });

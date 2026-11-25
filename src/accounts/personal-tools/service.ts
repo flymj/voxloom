@@ -396,6 +396,8 @@ function twinExcerpt(value: string, maxBytes: number): string {
 type TraceIds = { userId: string; requestId: string } | Tracked;
 const approvalClassOf = (actionId: string): { approval_class?: string } => { try { return { approval_class: catalogAction(actionId).approvalClass }; } catch { return {}; } };
 const traceUserId = (ids: TraceIds): string => "authority" in ids ? principalAccountId(ids.authority) : ids.userId;
+/** The `agent_calls` parent of a group chat turn for a QCA Agent: host-written, never a request id (those are uuids). */
+export const GROUP_TURN_PARENT_PREFIX = "group-turn:";
 /** The group installation a DingTalk task came from, as admission recorded it in `source_json` (R6-3); null for any other task. */
 function isGroupSourced(source: PersonalRequestSource, installation: { conversationKind?: string } | null | undefined): boolean {
   if (source.provider === "digital_twin") return true;
@@ -2394,7 +2396,53 @@ export class PersonalToolsService implements PersonalHttpService {
     return this.#qcaOutbound;
   }
 
+  /** The QCA Agent (a Qoder Cloud Agent the account's desktop connected) `ref`, when `userId` owns it and it is registered here; `online` is the desktop's heartbeat. */
+  qcaGroupTarget(userId: string, ref: { ownerAccountId: string; agentId: string }): { name: string; online: boolean } | null {
+    if (ref.ownerAccountId !== userId) return null;
+    const target = this.#qcaOutbound?.availableTargets(userId).find(item => item.agentId === ref.agentId);
+    return target === undefined ? null : { name: target.name, online: target.online };
+  }
+
+  /**
+   * One group-chat turn for a QCA Agent of `userId`: a durable call through the desktop bridge (the delivery the desktop leases and reports on), keyed by
+   * `(group, grant)` so a restart finds the same call. The parent is the host-written marker {@link GROUP_TURN_PARENT_PREFIX}, never a request.
+   */
+  async startQcaGroupTurn(userId: string, input: { groupId: string; grantSeq: number; agent: { ownerAccountId: string; agentId: string }; message: string; deadlineAt: number }): Promise<{ callId: string }> {
+    const bridge = this.#qcaOutbound;
+    const collaboration = this.#store.collaboration();
+    // After a restart the turn's call is already there: it is read, never re-sent, and an offline desktop does not matter for an answer already in.
+    const prior = collaboration.listByParent(userId, `${GROUP_TURN_PARENT_PREFIX}${input.groupId}`).find(call => call.parentToolCallId === String(input.grantSeq));
+    if (prior !== undefined && (prior.state !== "submitted" || bridge?.owns(prior.callId) === true)) return { callId: prior.callId };
+    const target = bridge?.availableTargets(userId).find(item => item.agentId === input.agent.agentId && input.agent.ownerAccountId === userId);
+    if (bridge === null || target === undefined) fail("NOT_FOUND");
+    if (!target.online) fail("UNAVAILABLE");
+    const now = Date.now();
+    const { record, created } = collaboration.createCall({ userId, parentRequestId: `${GROUP_TURN_PARENT_PREFIX}${input.groupId}`, parentToolCallId: String(input.grantSeq),
+      callerOwnerAccountId: userId, callerAgentId: "group-chat", target: { ownerAccountId: target.ownerAccountId, agentId: target.agentId },
+      chainId: `${GROUP_TURN_PARENT_PREFIX}${input.groupId}:${input.grantSeq}`, depth: 1, path: [`${userId}/group-chat`, `${target.ownerAccountId}/${target.agentId}`], deadlineAt: input.deadlineAt, now, childKind: "a2a" });
+    // A call a restart interrupted between its creation and its hand-over to the bridge is handed over now; one the bridge has is left alone.
+    if (created || (record.state === "submitted" && !bridge.owns(record.callId))) {
+      if (record.remoteCardUrl === null) collaboration.recordRemoteTarget(record.callId, { cardUrl: target.cardUrl, auth: "bearer" }, now);
+      await bridge.start({ userId, callId: record.callId, deadlineAt: input.deadlineAt, target: { ownerAccountId: target.ownerAccountId, agentId: target.agentId, cardUrl: target.cardUrl, auth: "bearer" }, message: input.message });
+    }
+    return { callId: record.callId };
+  }
+
+  /** The state of a group turn's call as the group service reads it; null when it is not this account's. */
+  qcaGroupTurn(userId: string, callId: string): { state: string; text: string | null; question: string | null; reason: string | null } | null {
+    const call = this.#store.collaboration().get(userId, callId);
+    if (call === null || !call.parentRequestId.startsWith(GROUP_TURN_PARENT_PREFIX)) return null;
+    return { state: call.state, text: call.resultText, question: call.question, reason: call.reason };
+  }
+
+  async cancelQcaGroupTurn(userId: string, callId: string): Promise<void> {
+    if (this.qcaGroupTurn(userId, callId) === null) return;
+    await this.#qcaOutbound?.cancel(callId);
+  }
+
   #authorizeQcaDelivery(call: Parameters<QcaOutboundOptions["authorize"]>[0]["call"]): "pending" | "deny" {
+    // A group chat turn of the owner's own QCA Agent: the owner's one authorization of QCA collaboration covers it (the desktop reviews it like any delivery).
+    if (call.parentRequestId.startsWith(GROUP_TURN_PARENT_PREFIX)) return call.callerOwnerAccountId === call.userId && call.targetOwnerAccountId === call.userId ? "pending" : "deny";
     const parent = this.#tracked.get(call.parentRequestId);
     if (!parent || parent.final !== null || parent.retired || this.#revoked(parent)) return "deny";
     try {
@@ -7465,8 +7513,13 @@ export class PersonalToolsService implements PersonalHttpService {
    * the model gets is fixed host text: no approval id, no token, and no path from the model to approve. A standing approval the owner
    * granted for exactly this scope (D5) applies the frozen change directly instead — same receipt and undo as a manual approval, no card.
    */
+  /** A turn the Agent API group chat granted (`source.groupChat`); fails closed when the request cannot be read. */
+  #isGroupChatRun(tracked: Tracked): boolean {
+    try { return this.#store.readRequest(principalAccountId(tracked.authority), tracked.requestId).source.groupChat !== undefined; } catch { return true; }
+  }
   /** Whether {@link #proposeSelfChange} will auto-apply this change under a standing approval (same predicate, no side effect). */
   #standingWillApply(tracked: Tracked, ownerAccountId: string, agentId: string, operation: string, change: FrozenSelfChange): boolean {
+    if (this.#isGroupChatRun(tracked)) return false;
     const userId = this.#requesterUserId(tracked);
     const standingTool = change.kind === "control_tool" && change.control !== undefined ? change.control.tool : standingToolKey(operation);
     return userId === ownerAccountId && standingAutoAppliable(standingTool, agentId, change) && this.standingMatch(userId, ownerAccountId, agentId, standingTool) !== null;
@@ -7476,7 +7529,8 @@ export class PersonalToolsService implements PersonalHttpService {
     const userId = this.#requesterUserId(tracked);
     const standingTool = change.kind === "control_tool" && change.control !== undefined ? change.control.tool : standingToolKey(operation);
     // The decider must be the owner (a shared run never auto-applies), the scope concrete, and the shape low-risk; anything else parks.
-    if (userId === ownerAccountId && standingAutoAppliable(standingTool, agentId, change) && this.standingMatch(userId, ownerAccountId, agentId, standingTool) !== null) {
+    // A group chat turn never takes a standing approval: other members' text steers it, and no standing grant is scoped to a group yet.
+    if (!this.#isGroupChatRun(tracked) && userId === ownerAccountId && standingAutoAppliable(standingTool, agentId, change) && this.standingMatch(userId, ownerAccountId, agentId, standingTool) !== null) {
       const applied = await this.#applyStandingChange(tracked, operation, change, agentId, ownerAccountId);
       if (applied !== null) return applied;
     }

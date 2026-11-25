@@ -3,7 +3,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { ACCOUNT_EVENT_CONTROL_TYPES, ACCOUNT_EVENT_TYPES, API_BASE_PATH, API_MAJOR, API_REVISION, CONTEXT_KINDS, CONVERSATION_ID_PATTERN, ERROR_CODES, GROUP_EVENT_TYPES, GROUP_LIVE_FRAME_TYPES, GROUP_RESERVED_EVENT_TYPES, GROUP_ROUTING_POLICIES, GROUP_TURN_OUTCOMES, RUN_EVENT_KINDS, SSE_EVENT_NAMES } from "../sdk/agent-client/src/index.ts";
+import { ACCOUNT_EVENT_CONTROL_TYPES, ACCOUNT_EVENT_TYPES, API_BASE_PATH, API_MAJOR, API_REVISION, CONTEXT_KINDS, CONVERSATION_ID_PATTERN, ERROR_CODES, GROUP_EVENT_TYPES, GROUP_LIVE_FRAME_TYPES, GROUP_RESERVED_EVENT_TYPES, GROUP_ROUTING_POLICIES, GROUP_TURN_OUTCOMES, GROUP_WAIT_KINDS, RUN_EVENT_KINDS, SSE_EVENT_NAMES } from "../sdk/agent-client/src/index.ts";
 
 const root = resolve(import.meta.dir, "..");
 const contract = JSON.parse(readFileSync(join(root, "docs/contracts/voxloom-agent-api.v1.json"), "utf8"));
@@ -33,6 +33,7 @@ test("the group chat constants and routes equal the contract", () => {
   expect(sorted(GROUP_LIVE_FRAME_TYPES)).toEqual(contract.groups.liveFrameTypes);
   expect(sorted(GROUP_ROUTING_POLICIES)).toEqual(contract.groups.routingPolicies);
   expect(sorted(GROUP_TURN_OUTCOMES)).toEqual(contract.groups.turnOutcomes);
+  expect(sorted(GROUP_WAIT_KINDS)).toEqual(contract.groups.waitKinds);
   expect(contract.capabilities.groups).toBe(true);
   expect(contract.routes.filter((route: { path: string }) => route.path.startsWith("/groups")).map((route: { method: string; path: string }) => `${route.method} ${route.path}`)).toEqual([
     "GET /groups", "POST /groups", "DELETE /groups/:id", "GET /groups/:id", "PATCH /groups/:id", "GET /groups/:id/events", "POST /groups/:id/members",

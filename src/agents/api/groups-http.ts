@@ -46,9 +46,9 @@ function routingOf(value: unknown): GroupRouting {
   return { policy: value.policy as GroupRouting["policy"], ...(value.facilitator === undefined ? {} : { facilitator: agentRefOf(value.facilitator, "routing.facilitator") }) };
 }
 
-function settingsOf(value: unknown): { chain?: { maxRuns?: number; maxRunsPerAgent?: number }; home?: string | null; history?: "all" | "from_join" } {
+function settingsOf(value: unknown): { chain?: { maxRuns?: number; maxRunsPerAgent?: number }; waiting?: { ownerTimeoutSeconds?: number }; home?: string | null; history?: "all" | "from_join" } {
   if (!isRecord(value) || Object.keys(value).some(key => !AGENT_API_GROUPS.settingsKeys.includes(key as never))) throw invalid(`settings may carry ${AGENT_API_GROUPS.settingsKeys.join(", ")}.`);
-  const out: { chain?: { maxRuns?: number; maxRunsPerAgent?: number }; home?: string | null; history?: "all" | "from_join" } = {};
+  const out: ReturnType<typeof settingsOf> = {};
   if (value.chain !== undefined) {
     if (!isRecord(value.chain) || Object.keys(value.chain).some(key => key !== "maxRuns" && key !== "maxRunsPerAgent")) throw invalid("settings.chain must be {maxRuns?, maxRunsPerAgent?}.");
     out.chain = {};
@@ -56,6 +56,11 @@ function settingsOf(value: unknown): { chain?: { maxRuns?: number; maxRunsPerAge
       const given = value.chain[key];
       if (given !== undefined) { if (typeof given !== "number") throw invalid(`settings.chain.${key} must be an integer.`); out.chain[key] = given; }
     }
+  }
+  if (value.waiting !== undefined) {
+    if (!isRecord(value.waiting) || Object.keys(value.waiting).some(key => !AGENT_API_GROUPS.waitingSettingsKeys.includes(key as never))) throw invalid("settings.waiting must be {ownerTimeoutSeconds?}.");
+    if (value.waiting.ownerTimeoutSeconds !== undefined && typeof value.waiting.ownerTimeoutSeconds !== "number") throw invalid("settings.waiting.ownerTimeoutSeconds must be an integer.");
+    out.waiting = value.waiting.ownerTimeoutSeconds === undefined ? {} : { ownerTimeoutSeconds: value.waiting.ownerTimeoutSeconds };
   }
   if (value.home !== undefined) { if (value.home !== null && typeof value.home !== "string") throw invalid("settings.home must be a string or null."); out.home = value.home as string | null; }
   if (value.history !== undefined) { if (value.history !== "all" && value.history !== "from_join") throw invalid("settings.history must be all or from_join."); out.history = value.history; }
