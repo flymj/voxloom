@@ -20,8 +20,10 @@ const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) { try { await fn(); } catch { /* best effort */ } } });
 const tick = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 async function until(check: () => boolean, ms = 20_000): Promise<void> {
-  const end = Date.now() + ms;
-  while (!check()) { if (Date.now() > end) throw new Error("timeout"); await tick(10); }
+  // Monotonic clock: on a shared, paused or load-starved machine Date.now() can jump by minutes while the test itself ran seconds
+  // (observed: fixture start "timed out" after 60s inside a test that bun measured at 8.5s).
+  const end = performance.now() + ms;
+  while (!check()) { if (performance.now() > end) throw new Error("timeout"); await tick(10); }
 }
 const tmp = (prefix: string) => { const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix))); cleanup.push(() => rmSync(dir, { recursive: true, force: true })); return dir; };
 
@@ -515,7 +517,8 @@ describe("agent-executor private sessions", () => {
       expect(saved).toBeDefined();
       return { runtimeSessionId: saved!.runtimeSessionId, repositoryRootDigest: saved!.repositoryRootDigest, generation: saved!.generation };
     };
-    expect((await run(f, `MIGRATION-TEACH Remember this conversation token: ${token}`, KEY_A)).final.status).toBe("completed");
+    // Not "token: <value>": the model-egress redactor (agent-core 68e93c39) replaces a value after a `token:` assignment with a placeholder, so the canary would never reach the model.
+    expect((await run(f, `MIGRATION-TEACH Remember this conversation marker ${token}`, KEY_A)).final.status).toBe("completed");
     const legacy = sessionRecord();
     const adopted = await f.server.dispatchRun({ input: f.input({ message: "MIGRATION-RECALL Recall the token from our earlier conversation.", ...writeCaps }), personal: f.personal(), session: { key: KEY_A }, workspace });
     expect((await finalOf(f, adopted.runRef)).status).toBe("completed");
@@ -556,7 +559,7 @@ describe("agent-executor private sessions", () => {
       expect((await finalOf(f, started.runRef)).status).toBe("completed");
       return { sessionId: sessionId(), messages: lastRequestText(f) };
     };
-    const legacy = await dispatch(`READ-MIGRATION-TEACH Remember this conversation token: ${token}`, false);
+    const legacy = await dispatch(`READ-MIGRATION-TEACH Remember this conversation marker ${token}`, false);
     expect(legacy.messages).toContain(baseline);
     const adopted = await dispatch("READ-MIGRATION-RECALL Recall the earlier token and read the same relative baseline.txt.", true);
     await f.restart();
@@ -810,7 +813,7 @@ test("a delayed Runtime start retains its workspace lease after dispatch timeout
   await until(() => privateModels().length === 0);
   const next = await dispatch("AFTER-SETTLEMENT");
   expect((await finalOf(f, next.runRef)).status).toBe("completed");
-}, 90_000);
+}, 180_000); // the dispatch timeout it exercises is 30s in production; a loaded machine needs more than 90s for the rest
 
 test("a run the executor rejects (model not in its catalog) is closed by run.await and leaves the live-run count", async () => {
   const f = await fixture({ script: [] });

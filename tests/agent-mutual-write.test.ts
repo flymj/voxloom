@@ -62,12 +62,20 @@ function portFixture(ownerInteractive: boolean) {
 }
 
 test("owner-interactive update_agent writes directly with ownerConfirmed and never proposes", async () => {
+  // Instructions are the exception (D3, 13848007: an instructions change always waits for the owner); see the next test.
   const f = portFixture(true);
-  const out = await f.port.invoke("update_agent", { ref: "acc-1/a1", expectedRevision: 1, instructions: "new standing instructions", limits: { maxConcurrentTasks: 2 } }, { signal: new AbortController().signal, deadlineAt: null });
+  const out = await f.port.invoke("update_agent", { ref: "acc-1/a1", expectedRevision: 1, limits: { maxConcurrentTasks: 2 } }, { signal: new AbortController().signal, deadlineAt: null });
   expect(out.ok).toBe(true);
   expect(f.confirms).toEqual([]);
   expect(f.calls.length).toBeGreaterThan(0);
   expect(f.calls.every(c => c.principal.ownerConfirmed === true)).toBe(true);
+});
+
+test("owner-interactive update_agent still proposes an instructions change to the owner", async () => {
+  const f = portFixture(true);
+  const out = await f.port.invoke("update_agent", { ref: "acc-1/a1", expectedRevision: 1, instructions: "new standing instructions" }, { signal: new AbortController().signal, deadlineAt: null });
+  expect(out.ok).toBe(true);
+  expect(f.confirms).toEqual(["a1"]);
 });
 
 test("without owner-interactive an instructions change still becomes an owner proposal", async () => {

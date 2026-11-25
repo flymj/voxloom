@@ -59,6 +59,12 @@ bun test
 bun run typecheck
 ```
 
+`bun test` preloads `tests/support/preload.ts` (bunfig.toml): it creates `<tmpdir>/vxt-<pid>-<random>`, points `TMPDIR`
+at it (including `Bun.spawn` children that do not pass their own `env`) and a detached watcher removes it when the run's
+process is gone; roots of dead pids are swept at the next start. Tests that need a directory use `mkdtemp(join(tmpdir(), ...))`
+or `makeTempDir()` from `tests/support/temp.ts`, never a literal `/tmp`, and a child spawned with an explicit `env` must
+forward `TMPDIR` if it writes temp files.
+
 Run `bun run verify` (test + typecheck + compile + compiled smoke) when the
 change affects the shipped binary.
 

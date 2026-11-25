@@ -741,8 +741,14 @@ test("agent working directories are ensured before the write, exposed in the vie
   const applied = admin.updateAgentConfirmed({ agentId: created.agentId, expectedRevision: 1, patch: { workspaceDirectories: next }, acknowledged: [`workspaceDirectories+:${join(value.codeRoot, "second")}`] });
   expect(applied.agent.workspaceDirectories).toHaveLength(3);
   expect(existsSync(join(value.codeRoot, "second"))).toBe(true);
-  // An Agent cannot change its own working directories.
+  // Since 4bc97eac an Agent may change its own working directories through the same classified path as the owner: a narrowing
+  // lands without a key, an addition still needs the owner's acknowledgement.
   expect(() => admin.applyAgentAssistantPatch({
-    agentId: created.agentId, expectedRevision: 2, patch: { workspaceDirectories: [] }, acknowledged: [], source: "self",
-  })).toThrow("Agent 不能修改自己的工作目录");
+    agentId: created.agentId, expectedRevision: 2, patch: { workspaceDirectories: [...applied.agent.workspaceDirectories, { kind: "path", path: join(value.codeRoot, "third"), access: "read_write", isDefault: false }] } as never, acknowledged: [], source: "self",
+  })).toThrow();
+  const narrowed = admin.applyAgentAssistantPatch({
+    agentId: created.agentId, expectedRevision: 2, patch: { workspaceDirectories: [applied.agent.workspaceDirectories[0]!] } as never, acknowledged: [], source: "self",
+  });
+  expect(narrowed.agent.revision).toBe(3);
+  expect(narrowed.agent.workspaceDirectories).toHaveLength(1);
 });
