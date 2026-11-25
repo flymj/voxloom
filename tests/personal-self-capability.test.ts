@@ -8,7 +8,7 @@ import { createSelfCapabilityProvider, selfBindingForDispatch, SELF_PROVIDER_ID,
 const clientId = "voxloom:self-request";
 const binding: inProcess.HostCapabilityBinding = {
   schema_version: "flyclaw.runtime.host-capability-binding.v1", subject_id: `voxloom.personal:${clientId}`, subject_revision: 3,
-  grants: [{ provider_id: SELF_PROVIDER_ID, operations: ["send_owner_message", "twin_context", "describe", "update_config", ...SCHEDULE_OPERATIONS, ...MCP_OPERATIONS, ...DINGTALK_MESSAGE_OPERATIONS] }],
+  grants: [{ provider_id: SELF_PROVIDER_ID, operations: ["send_owner_message", "twin_context", "describe", "update_config", "propose_create_agent", "propose_delete_agent", ...SCHEDULE_OPERATIONS, ...MCP_OPERATIONS, ...DINGTALK_MESSAGE_OPERATIONS] }],
 };
 const context = (extra: Partial<inProcess.HostCapabilityInvocationContext> = {}): inProcess.HostCapabilityInvocationContext => ({
   provider_id: SELF_PROVIDER_ID, subject_id: binding.subject_id, subject_revision: 3,
@@ -36,7 +36,7 @@ test("describe round-trips through the admitted run and a Runtime continuation",
   expect(provider.namespace).toBe("agent_self");
   // Runtime registration cap (agent-core MAX_HOST_CAPABILITY_OPERATIONS): the provider must stay within it, with the memory operations in.
   expect(Object.keys(provider.operations).length).toBeLessThanOrEqual(32);
-  expect(Object.keys(provider.operations)).toEqual(["send_owner_message", "twin_context", ...MEMORY_OPERATIONS, ...DINGTALK_MESSAGE_OPERATIONS, "describe", "update_config", ...SCHEDULE_OPERATIONS, ...MCP_OPERATIONS]);
+  expect(Object.keys(provider.operations)).toEqual(["send_owner_message", "twin_context", ...MEMORY_OPERATIONS, ...DINGTALK_MESSAGE_OPERATIONS, "describe", "update_config", "propose_create_agent", "propose_delete_agent", ...SCHEDULE_OPERATIONS, ...MCP_OPERATIONS]);
   expect(await provider.invoke(context({ client_request_id: "runtime-successor" }), "describe", {})).toEqual(described);
   expect(calls).toEqual([{ runRef: "opaque-run-ref", operation: "describe", args: {} }]);
 });
