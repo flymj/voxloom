@@ -18,6 +18,11 @@ test("the contract names the group chat: no new error code, group reasons ride a
   expect(contract.accountEvents.managementOnly).toEqual(expect.arrayContaining(["group.changed", "group.activity"]));
   expect(contract.accountEvents.keys).toMatchObject({ "group.changed": ["groupId"], "group.activity": ["groupId", "groupSeq"] });
   expect(contract.groups.eventTypes).toContain("turn.waiting");
+  expect(contract.groups.agentKinds).toEqual(["local", "qca"]);
+  expect(contract.groups.memberOptionalKeys).toEqual(["agentKind"]);
+  expect(contract.groups.turnEndedOptionalKeys).toEqual(["detail", "messageSeq", "reason"]);
+  expect(contract.groups.turnDetailMaxChars).toBe(300);
+  expect(contract.groups.turnReasons).toEqual(expect.arrayContaining(["qca_offline", "qca_failed", "qca_needs_input"]));
   expect(contract.groups.waitKinds).toEqual(["approval", "input"]);
   expect(contract.groups.settingsKeys).toContain("waiting");
   expect(contract.groups.ownerTimeoutSeconds).toEqual({ min: 60, max: 86_400, default: 1_800 });

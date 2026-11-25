@@ -14,9 +14,10 @@ const agent = (owner: string, id: string): AgentRef => ({ ownerAccountId: owner,
 const BUILDER = agent(ALICE, "builder"), REVIEWER = agent(ALICE, "reviewer"), TESTER = agent(ALICE, "tester");
 
 interface Script { (agentId: string, input: string, call: number): string | null | Error | "hold" | "wait-approval" | "wait-input" }
-function harness(script: Script = () => null, kinds: Record<string, string> = {}, options: { ownerTimeoutMs?: number } = {}) {
+function harness(script: Script = () => null, kinds: Record<string, string> = {}, options: { ownerTimeoutMs?: number; names?: Record<string, string> } = {}) {
+  const { names: extraNames, ...serviceOptions } = options;
   const store = new GroupStore(new Database(":memory:"));
-  const names: Record<string, string> = { builder: "Builder", reviewer: "Reviewer", tester: "Tester", foreign: "Foreign", imported: "Imported", qca: "Cloud" };
+  const names: Record<string, string> = { builder: "Builder", reviewer: "Reviewer", tester: "Tester", foreign: "Foreign", imported: "Imported", qca: "Cloud", ...extraNames };
   const directory: GroupDirectory = {
     agent: (accountId, ref) => ref.agentId in names ? { ref, name: names[ref.agentId]!, kind: kinds[ref.agentId] ?? "local", enabled: true } : null,
     accountLabel: id => id === ALICE ? "alice" : id === BOB ? "bob" : id,
@@ -52,7 +53,7 @@ function harness(script: Script = () => null, kinds: Record<string, string> = {}
   };
   const activity: Array<{ accountId: string; body: unknown }> = [];
   const service = new GroupService({ store, directory, turns, activity: (accountId, body) => activity.push({ accountId, body }), pollMs: 5, turnTimeoutMs: 2_000, ...options });
-  const open = (): GroupService => new GroupService({ store, directory, turns, pollMs: 5, turnTimeoutMs: 2_000, ...options });
+  const open = (): GroupService => new GroupService({ store, directory, turns, pollMs: 5, turnTimeoutMs: 2_000, ...serviceOptions });
   const create = (agents: AgentRef[] = [BUILDER, REVIEWER], extra: { routing?: never } = {}) => service.create(ALICE, { name: "Crew", agents, ...extra });
   const log = (groupId: string): GroupEvent[] => store.events(groupId);
   const types = (groupId: string): string[] => log(groupId).map(event => event.type);
@@ -73,13 +74,13 @@ test("creating a group logs the creator and each Agent with its owner; ids and d
   expect(h.service.list(ALICE).map(summary => summary.name).sort()).toEqual(["Crew", "Empty", "Solo"]);
 });
 
-test("only an Agent's owner adds it: another account's Agent, an imported A2A Agent and a QCA Agent are refused with their reasons", () => {
-  const h = harness(() => null, { imported: "a2a", qca: "qca" });
+test("only an Agent's owner adds it: another account's Agent and an imported A2A Agent are refused with their reasons; a kind that cannot be a member says so", () => {
+  const h = harness(() => null, { imported: "a2a", odd: "workflow" }, { names: { odd: "Odd" } });
   const refuse = (agents: AgentRef[]): GroupError => { try { h.service.create(ALICE, { name: "x", agents }); } catch (error) { return error as GroupError; } throw new Error("expected a refusal"); };
   expect(refuse([agent(BOB, "foreign")])).toMatchObject({ code: "not_granted", reason: "not_owner" });
   expect(refuse([agent(ALICE, "imported")])).toMatchObject({ code: "not_granted", reason: "not_owner" });
   expect(refuse([agent(ALICE, "imported")]).message).toMatch(/imported A2A Agent belongs to its provider/);
-  expect(refuse([agent(ALICE, "qca")])).toMatchObject({ code: "not_granted", reason: "qca_unsupported" });
+  expect(refuse([agent(ALICE, "odd")])).toMatchObject({ code: "not_granted", reason: "qca_unsupported" });
   expect(refuse([agent(ALICE, "missing")])).toMatchObject({ code: "not_found", reason: "agent_not_found" });
   expect(h.service.list(ALICE)).toEqual([]); // nothing was half-created
   const group = h.create([BUILDER]);
@@ -552,4 +553,40 @@ test("a log written before settings.waiting existed folds with the default", () 
   const old = h.store.events(groupId)[0] as Extract<GroupEvent, { type: "group.created" }>;
   const { waiting: _dropped, ...legacy } = old.body.settings;
   expect(foldGroup([{ ...old, body: { ...old.body, settings: legacy as never } }])!.settings.waiting).toEqual({ ownerTimeoutSeconds: 1_800 });
+});
+
+// ---- QCA Agents as members (design section 1: owned by the account that connected it) -----------------------------------------------
+
+test("a QCA Agent is added by its owner like a local one: owner follows Agent with the same via, marked agentKind qca; another account's is not_owner, an imported A2A Agent still is", () => {
+  const h = harness(() => null, { qca: "qca", imported: "a2a" });
+  const group = h.create([BUILDER, agent(ALICE, "qca")]);
+  expect(group.members.map(member => [member.handle, member.agentKind])).toEqual([["alice", undefined], ["Builder", undefined], ["Cloud", "qca"]]);
+  expect(group.members[0]).toMatchObject({ own: true, via: [BUILDER, agent(ALICE, "qca")] });
+  const joined = h.log(group.groupId).filter((event): event is Extract<GroupEvent, { type: "member.joined" }> => event.type === "member.joined");
+  expect(joined.map(event => event.body.agentKind)).toEqual([undefined, undefined, "qca"]); // absent means local: nothing changes for a log without QCA members
+  // The person leaves the group only with their Agents; removing the QCA Agent keeps the local one and the person (own).
+  const removed = h.service.removeAgent(ALICE, group.groupId, agent(ALICE, "qca"));
+  expect(removed.members.map(member => member.handle)).toEqual(["alice", "Builder"]);
+  expect(() => h.service.addMembers(ALICE, group.groupId, [agent(BOB, "qca")])).toThrow(expect.objectContaining({ reason: "not_owner" }));
+  expect(() => h.service.addMembers(ALICE, group.groupId, [agent(ALICE, "imported")])).toThrow(expect.objectContaining({ reason: "not_owner" }));
+  const again = h.service.addMembers(ALICE, group.groupId, [agent(ALICE, "qca")]);
+  expect(again.members.at(-1)).toMatchObject({ displayName: "Cloud", agentKind: "qca" }); // the old handle stays reserved by the log, so it gets the owner suffix
+});
+
+test("a QCA turn that cannot run ends with its reason and the reason in words, bounded; the words never come from a model or another member", async () => {
+  const detail = "The Qoder connection of this Agent is gone. ".repeat(20);
+  const h = harness(agentId => agentId === "qca" ? new TurnRefused("unavailable", "qca_offline", "internal text that stays out of the log", detail) as never : null, { qca: "qca" });
+  const group = h.create([agent(ALICE, "qca")]);
+  h.service.post(ALICE, group.groupId, { eventId: "event-0001-aaaa", text: "@Cloud are you there?" });
+  await h.service.idle();
+  const end = h.log(group.groupId).find((event): event is Extract<GroupEvent, { type: "turn.ended" }> => event.type === "turn.ended")!;
+  expect(end.body).toMatchObject({ outcome: "unavailable", reason: "qca_offline" });
+  expect(end.body.detail!.length).toBe(300);
+  expect(JSON.stringify(end)).not.toContain("internal text");
+  // A turn that ended another way carries no detail key at all.
+  const ok = harness(() => "fine");
+  const plain = ok.create([BUILDER]);
+  ok.service.post(ALICE, plain.groupId, { eventId: "event-0001-bbbb", text: "@Builder hi" });
+  await ok.service.idle();
+  expect((ok.log(plain.groupId).at(-1) as Extract<GroupEvent, { type: "turn.ended" }>).body).not.toHaveProperty("detail");
 });

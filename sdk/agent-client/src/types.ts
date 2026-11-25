@@ -382,6 +382,8 @@ export type GroupMemberRef = { kind: "human"; accountId: string; engineId?: stri
 export type GroupAuthor = GroupMemberRef | { kind: "system" };
 export interface GroupMember {
   ref: GroupMemberRef;
+  /** `qca` on a Qoder Cloud Agent member (it runs in Qoder's cloud, called through its owner's Flybots; offline when that Flybots is). Absent on every other member (a local Agent, a person). */
+  agentKind?: "qca";
   /** What `@mention` matches; unique in the group. */
   handle: string;
   displayName: string;
@@ -441,7 +443,7 @@ export type GroupEvent = GroupEventBase & (
   | { type: "group.created"; body: { name: string; routing: GroupRouting; settings: GroupSettings; creator: { kind: "human"; accountId: string } } }
   | { type: "group.deleted"; body: { by: { kind: "human"; accountId: string } } }
   | { type: "settings.changed"; body: { name?: string; routing?: GroupRouting; settings?: Partial<GroupSettings>; reason?: "agent_added" | "facilitator_removed" } }
-  | { type: "member.joined"; body: { member: GroupMemberRef; role: "admin" | "member"; handle: string; displayName: string; ownerOf?: { kind: "human"; accountId: string }; own?: boolean; ownerHandle?: string; ownerDisplayName?: string } }
+  | { type: "member.joined"; body: { member: GroupMemberRef; role: "admin" | "member"; handle: string; displayName: string; ownerOf?: { kind: "human"; accountId: string }; own?: boolean; agentKind?: "qca"; ownerHandle?: string; ownerDisplayName?: string } }
   | { type: "member.left"; body: { member: GroupMemberRef; reason: "left" | "owner_follows_agent" } }
   | { type: "member.removed"; body: { member: GroupMemberRef; by: GroupMemberRef; cascade: GroupMemberRef[] } }
   | { type: "message.posted"; body: { text: string; mentions: AgentRef[]; replyTo?: string; /** Reserved (a later phase). */ attachments?: unknown[] } }
@@ -450,7 +452,7 @@ export type GroupEvent = GroupEventBase & (
   | { type: "turn.granted"; body: { agent: AgentRef; upToSeq: number; chainId: string; triggerSeq: number; reason: "mention" | "relay" | "routing.single" | "routing.facilitator" } }
   /** The turn is parked until the Agent's owner decides (it stays active; `turn.ended` follows). No run id here: the owner's `GroupView.waiting` has it. After the decision the log shows nothing until `turn.ended`; the live `turn.typing` frame marks the resume. */
   | { type: "turn.waiting"; body: { agent: AgentRef; chainId: string; grantSeq: number; kind: GroupWaitKind } }
-  | { type: "turn.ended"; body: { agent: AgentRef; outcome: GroupTurnOutcome; chainId: string; grantSeq: number | null; triggerSeq: number; reason?: string; messageSeq?: number } }
+  | { type: "turn.ended"; body: { agent: AgentRef; outcome: GroupTurnOutcome; chainId: string; grantSeq: number | null; triggerSeq: number; reason?: string; /** The reason in words for a person (a Qoder Cloud Agent's turn), at most 300 characters. */ detail?: string; messageSeq?: number } }
 );
 /** Wire-only frames: no id, never replayed or logged. */
 export type GroupLiveFrame =

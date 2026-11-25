@@ -42,7 +42,7 @@ export function reduceGroup(state: GroupState | null, event: GroupEvent): GroupS
         if (member.kind === "human" && event.body.own === true) existing.own = true;
         break;
       }
-      next.members.push({ ref: member, handle, displayName, role, via: [], own: member.kind === "human" && event.body.own !== false && ownerOf === undefined, joinedSeq: event.seq });
+      next.members.push({ ref: member, handle, displayName, role, via: [], own: member.kind === "human" && event.body.own !== false && ownerOf === undefined, ...(member.kind === "agent" && event.body.agentKind === "qca" ? { agentKind: "qca" as const } : {}), joinedSeq: event.seq });
       if (member.kind === "agent" && ownerOf !== undefined) {
         const owner = next.members.find(item => memberKey(item.ref) === memberKey(ownerOf));
         if (owner === undefined) {
@@ -109,13 +109,13 @@ export function handlesOf(events: readonly GroupEvent[]): Map<string, string> {
   return out;
 }
 
-export interface AddAgentPlan { member: AgentRef; ownerOf: HumanRef; handle: string; displayName: string; ownerHandle?: string; ownerDisplayName?: string }
+export interface AddAgentPlan { member: AgentRef; agentKind?: "qca"; ownerOf: HumanRef; handle: string; displayName: string; ownerHandle?: string; ownerDisplayName?: string }
 
 /**
  * Adding Agents (design section 1, "Owner follows Agent"): each Agent joins together with its owner as a human `via` it. Refused here
  * for what the log alone decides: a duplicate, a full group. Who may add an Agent (only its owner) is the service's check against the catalog.
  */
-export function planAddAgents(state: GroupState, taken: ReadonlySet<string>, agents: ReadonlyArray<{ ref: AgentRef; name: string; ownerLabel: string }>): AddAgentPlan[] {
+export function planAddAgents(state: GroupState, taken: ReadonlySet<string>, agents: ReadonlyArray<{ ref: AgentRef; name: string; ownerLabel: string; kind?: string }>): AddAgentPlan[] {
   const reserved = new Set(taken);
   const seen = new Set<string>();
   const humans = new Set(state.members.filter(member => member.ref.kind === "human").map(member => memberKey(member.ref)));
@@ -134,7 +134,7 @@ export function planAddAgents(state: GroupState, taken: ReadonlySet<string>, age
     reserved.add(handle);
     let ownerHandle: string | undefined;
     if (ownerNew) { ownerHandle = reserveHandle(reserved, handleBase(agent.ownerLabel, "Member")); reserved.add(ownerHandle); humans.add(memberKey(owner)); }
-    plans.push({ member: agent.ref, ownerOf: owner, handle, displayName: agent.name, ...(ownerHandle === undefined ? {} : { ownerHandle, ownerDisplayName: agent.ownerLabel }) });
+    plans.push({ member: agent.ref, ...(agent.kind === "qca" ? { agentKind: "qca" as const } : {}), ownerOf: owner, handle, displayName: agent.name, ...(ownerHandle === undefined ? {} : { ownerHandle, ownerDisplayName: agent.ownerLabel }) });
   }
   return plans;
 }

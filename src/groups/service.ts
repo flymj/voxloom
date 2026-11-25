@@ -18,11 +18,11 @@ import {
 } from "./rules.ts";
 import { GroupStore, type NewEvent } from "./store.ts";
 import {
-  agentKey, agentMember, DEFAULT_SETTINGS, GROUP_LIMITS, GroupError, OWNER_TIMEOUT_SECONDS, sameAgent, ROUTING_POLICIES,
+  agentKey, agentMember, DEFAULT_SETTINGS, GROUP_LIMITS, GroupError, OWNER_TIMEOUT_SECONDS, sameAgent, ROUTING_POLICIES, TURN_DETAIL_MAX_CHARS,
   type WaitKind, type AgentRef, type EventAuthor, type GroupEvent, type GroupRouting, type GroupSettings, type GroupState, type HumanRef, type LiveFrame, type MemberRef, type Mention, type TurnOutcome,
 } from "./model.ts";
 
-/** What the service needs to know about an Agent of an account. `kind` is the catalog's: only `local` Agents can be members. */
+/** What the service needs to know about an Agent of an account. `kind` is the catalog's: `local` Agents and `qca` Agents (a Qoder Cloud Agent its owner connected) can be members. */
 export interface GroupAgentInfo { ref: AgentRef; name: string; kind: string; enabled: boolean }
 export interface GroupDirectory {
   /** The Agent as the account may use it (owned or granted); null when it does not resolve. */
@@ -34,19 +34,20 @@ export interface GroupDirectory {
 
 export type TurnPoll =
   | { state: "running"; cursor: number; deltas: string[] }
-  | { state: "done"; cursor: number; deltas: string[]; status: "completed" | "failed" | "cancelled"; text: string | null; reason?: string }
+  | { state: "done"; cursor: number; deltas: string[]; status: "completed" | "failed" | "cancelled"; text: string | null; reason?: string; detail?: string }
   /** The run is parked for its owner: an approval of one of its actions, or a question only the owner can answer. */
   | { state: "waiting"; cursor: number; deltas: string[]; kind: WaitKind }
-  | { state: "refused"; cursor: number; deltas: string[]; outcome: "unavailable" | "failed"; reason: string };
+  | { state: "refused"; cursor: number; deltas: string[]; outcome: "unavailable" | "failed"; reason: string; detail?: string };
 /** Runs a granted turn as the Agent owner's Agent API turn. Implemented over the personal task service in `ports.ts`; faked in unit tests. */
 export interface GroupTurnPort {
   /** Starts the turn, or finds the one the same `idempotencyKey` started. Throws {@link TurnRefused} when the Agent cannot run now. */
-  start(input: { accountId: string; agent: AgentRef; input: string; idempotencyKey: string; conversation: string; groupId: string }): Promise<{ runId: string }>;
+  start(input: { accountId: string; agent: AgentRef; input: string; idempotencyKey: string; conversation: string; groupId: string; /** The `turn.granted` this runs. */ grantSeq: number }): Promise<{ runId: string }>;
   poll(accountId: string, runId: string, cursor: number): Promise<TurnPoll>;
   cancel(accountId: string, runId: string): Promise<void>;
 }
 export class TurnRefused extends Error {
-  constructor(readonly outcome: "unavailable" | "failed", readonly reason: string, message?: string) { super(message ?? reason); this.name = "TurnRefused"; }
+  /** `detail` is the reason in words for a person (logged on `turn.ended`); `message` stays out of the log. */
+  constructor(readonly outcome: "unavailable" | "failed", readonly reason: string, message?: string, readonly detail?: string) { super(message ?? reason); this.name = "TurnRefused"; }
 }
 
 export type GroupActivity = (accountId: string, body: { type: "group.changed"; groupId: string } | { type: "group.activity"; groupId: string; groupSeq: number }) => void;
@@ -66,7 +67,7 @@ export interface GroupServiceOptions {
   ownerTimeoutMs?: number;
 }
 
-export interface GroupMemberView { ref: MemberRef; handle: string; displayName: string; role: "admin" | "member"; via: AgentRef[]; own: boolean; joinedSeq: number }
+export interface GroupMemberView { ref: MemberRef; handle: string; displayName: string; role: "admin" | "member"; via: AgentRef[]; own: boolean; /** Present (`qca`) on a Qoder Cloud Agent member; absent on every other member. */ agentKind?: "qca"; joinedSeq: number }
 export interface ActiveTurnView { agent: AgentRef; grantSeq: number; chainId: string; triggerSeq: number }
 export interface GroupSummary { groupId: string; name: string; routing: GroupRouting; memberCount: number; agentCount: number; headSeq: number; createdAt: number; lastActivityAt: number; lastMessage: { seq: number; at: number; author: EventAuthor; text: string } | null; readSeq: number; unread: number }
 /** A turn parked for its Agent's owner. `runId` is the Agent API run to decide through the ordinary run routes; it is shown to the owner only and is never part of the log. */
@@ -139,7 +140,7 @@ export class GroupService {
     const events = this.#store.events(groupId);
     return {
       ...this.#summary(accountId, state), settings: state.settings, creator: state.creator,
-      members: state.members.map(member => ({ ref: member.ref, handle: member.handle, displayName: member.displayName, role: member.role, via: member.via, own: member.own, joinedSeq: member.joinedSeq })),
+      members: state.members.map(member => ({ ref: member.ref, handle: member.handle, displayName: member.displayName, role: member.role, via: member.via, own: member.own, ...(member.agentKind === undefined ? {} : { agentKind: member.agentKind }), joinedSeq: member.joinedSeq })),
       activeTurns: openGrants(events).map(grant => ({ agent: grant.body.agent, grantSeq: grant.seq, chainId: grant.body.chainId, triggerSeq: grant.body.triggerSeq })),
       waiting: [...this.#waits.values()].filter(wait => wait.groupId === groupId).sort((a, b) => a.sinceSeq - b.sinceSeq).map(({ groupId: _group, ...wait }) => wait),
     };
@@ -171,7 +172,7 @@ export class GroupService {
     const info = this.#options.directory.agent(accountId, ref);
     if (info === null) throw new GroupError("not_found", "agent_not_found", "That Agent does not exist or is not available to you.");
     if (info.kind === "a2a") throw new GroupError("not_granted", "not_owner", "An imported A2A Agent belongs to its provider, not to the person who imported it, so it cannot be added to a group. Its owner can add it from their own VoxLoom.");
-    if (info.kind !== "local") throw new GroupError("not_granted", "qca_unsupported", "This kind of Agent cannot be a group member in this version; only local Agents can.");
+    if (info.kind !== "local" && info.kind !== "qca") throw new GroupError("not_granted", "qca_unsupported", "This kind of Agent cannot be a group member in this version; only local Agents and Qoder Cloud Agents you connected can.");
     if (!info.enabled) throw new GroupError("invalid_request", "agent_disabled", "That Agent is disabled.");
     return info;
   }
@@ -193,11 +194,11 @@ export class GroupService {
       const empty = foldGroup([{ groupId, seq: 1, eventId: "-", author: creator, at, type: "group.created", body: { name, routing, settings: DEFAULT_SETTINGS(), creator } }])!;
       const creatorHandle = reserveHandle(new Set(), handleBase(label, "Me"));
       const plans = planAddAgents({ ...empty, members: [{ ref: creator, handle: creatorHandle, displayName: label, role: "admin", via: [], own: true, joinedSeq: 2 }] }, new Set([creatorHandle]),
-        infos.map(info => ({ ref: info.ref, name: info.name, ownerLabel: label })));
+        infos.map(info => ({ ref: info.ref, name: info.name, ownerLabel: label, kind: info.kind })));
       return [
         { eventId: `create-${groupId}`, author: creator, at, event: { type: "group.created", body: { name, routing, settings: DEFAULT_SETTINGS(), creator } } },
         { eventId: `join-${groupId}-creator`, author: creator, at, event: { type: "member.joined", body: { member: creator, role: "admin", handle: creatorHandle, displayName: label, own: true } } },
-        ...plans.map((plan, index): NewEvent => ({ eventId: `join-${groupId}-${index}`, author: creator, at, event: { type: "member.joined", body: { member: agentMember(plan.member), role: "member", handle: plan.handle, displayName: plan.displayName, ownerOf: plan.ownerOf } } })),
+        ...plans.map((plan, index): NewEvent => ({ eventId: `join-${groupId}-${index}`, author: creator, at, event: { type: "member.joined", body: { member: agentMember(plan.member), role: "member", handle: plan.handle, displayName: plan.displayName, ...(plan.agentKind === undefined ? {} : { agentKind: plan.agentKind }), ownerOf: plan.ownerOf } } })),
       ];
     }, accountId);
     this.#emit(accountId, written);
@@ -259,9 +260,9 @@ export class GroupService {
     const written = this.#store.append(groupId, () => {
       const current = this.#own(accountId, groupId);
       const taken = new Set(handlesOf(this.#store.events(groupId)).values());
-      const plans = planAddAgents(current, taken, infos.map(info => ({ ref: info.ref, name: info.name, ownerLabel: this.#options.directory.accountLabel(info.ref.ownerAccountId) })));
+      const plans = planAddAgents(current, taken, infos.map(info => ({ ref: info.ref, name: info.name, ownerLabel: this.#options.directory.accountLabel(info.ref.ownerAccountId), kind: info.kind })));
       const out: NewEvent[] = plans.map(plan => ({ eventId: `join-${newGroupId(this.#now)}`, author: current.creator as EventAuthor, at: this.#now, event: { type: "member.joined" as const,
-        body: { member: agentMember(plan.member), role: "member" as const, handle: plan.handle, displayName: plan.displayName, ownerOf: plan.ownerOf, ...(plan.ownerHandle === undefined ? {} : { ownerHandle: plan.ownerHandle, ownerDisplayName: plan.ownerDisplayName! }) } } }));
+        body: { member: agentMember(plan.member), role: "member" as const, handle: plan.handle, displayName: plan.displayName, ...(plan.agentKind === undefined ? {} : { agentKind: plan.agentKind }), ownerOf: plan.ownerOf, ...(plan.ownerHandle === undefined ? {} : { ownerHandle: plan.ownerHandle, ownerDisplayName: plan.ownerDisplayName! }) } } }));
       const after = [...agentRefs(current), ...plans.map(plan => plan.member)];
       const changed = routingAfterMembership(current.routing, after);
       if (changed !== null) out.push({ eventId: `set-${newGroupId(this.#now)}`, author: { kind: "system" }, at: this.#now, event: { type: "settings.changed", body: { routing: changed.routing, reason: changed.reason } } });
@@ -387,7 +388,7 @@ export class GroupService {
   async #runTurn(accountId: string, grant: Extract<GroupEvent, { type: "turn.granted" }>): Promise<void> {
     const { groupId } = grant;
     const { agent, chainId, triggerSeq } = grant.body;
-    const end = (outcome: TurnOutcome, reason?: string): void => { this.#commitEnd(accountId, grant, outcome, reason); };
+    const end = (outcome: TurnOutcome, reason?: string, detail?: string): void => { this.#commitEnd(accountId, grant, outcome, reason, detail); };
     if (this.#closed) return;
     if (this.#store.events(groupId, grant.seq).some(event => event.type === "turn.ended" && event.body.grantSeq === grant.seq)) return;
     let state = this.#store.state(groupId);
@@ -398,9 +399,9 @@ export class GroupService {
     this.#live(groupId, { type: "turn.typing", groupId, agent, chainId, grantSeq: grant.seq });
     let runId: string;
     try {
-      ({ runId } = await this.#options.turns.start({ accountId, agent, input, idempotencyKey: `group:${groupId}:${grant.seq}`, conversation: groupConversationId(groupId, agent), groupId }));
+      ({ runId } = await this.#options.turns.start({ accountId, agent, input, idempotencyKey: `group:${groupId}:${grant.seq}`, conversation: groupConversationId(groupId, agent), groupId, grantSeq: grant.seq }));
     } catch (error) {
-      if (error instanceof TurnRefused) end(error.outcome, error.reason);
+      if (error instanceof TurnRefused) end(error.outcome, error.reason, error.detail);
       else end("failed", "start_failed");
       return;
     }
@@ -444,7 +445,7 @@ export class GroupService {
           this.#waits.delete(waitKey);
           this.#live(groupId, { type: "turn.typing", groupId, agent, chainId, grantSeq: grant.seq });
         }
-        if (poll.state === "refused") { try { await this.#options.turns.cancel(accountId, runId); } catch { /* best effort */ } end(poll.outcome, poll.reason); return; }
+        if (poll.state === "refused") { try { await this.#options.turns.cancel(accountId, runId); } catch { /* best effort */ } end(poll.outcome, poll.reason, poll.detail); return; }
         if (poll.state === "done") { this.#commitResult(accountId, grant, poll); return; }
         if (Date.now() > deadline) { try { await this.#options.turns.cancel(accountId, runId); } catch { /* best effort */ } end("failed", "timeout"); return; }
         await Bun.sleep(this.#options.pollMs ?? 100);
@@ -464,12 +465,12 @@ export class GroupService {
     } catch { /* a repeated record (the eventId is unique) or a closed store */ }
   }
 
-  #commitEnd(accountId: string, grant: Extract<GroupEvent, { type: "turn.granted" }>, outcome: TurnOutcome, reason?: string): void {
+  #commitEnd(accountId: string, grant: Extract<GroupEvent, { type: "turn.granted" }>, outcome: TurnOutcome, reason?: string, detail?: string): void {
     if (this.#closed) return;
     try {
       const written = this.#store.append(grant.groupId, state => {
         if (state === null || state.deleted) return [];
-        return [{ eventId: `end-${grant.seq}`, author: agentMember(grant.body.agent), at: this.#now, event: { type: "turn.ended", body: { agent: grant.body.agent, outcome, chainId: grant.body.chainId, grantSeq: grant.seq, triggerSeq: grant.body.triggerSeq, ...(reason === undefined ? {} : { reason }) } } }];
+        return [{ eventId: `end-${grant.seq}`, author: agentMember(grant.body.agent), at: this.#now, event: { type: "turn.ended", body: { agent: grant.body.agent, outcome, chainId: grant.body.chainId, grantSeq: grant.seq, triggerSeq: grant.body.triggerSeq, ...(reason === undefined ? {} : { reason }), ...(detail === undefined || detail === "" ? {} : { detail: Array.from(detail).slice(0, TURN_DETAIL_MAX_CHARS).join("") }) } } }];
       });
       this.#emit(accountId, written);
     } catch { /* a repeated end (the eventId is unique) or a closed store: the first record stands */ }
@@ -479,8 +480,8 @@ export class GroupService {
     const { groupId } = grant;
     const { agent, chainId, triggerSeq } = grant.body;
     const text = done.text?.trim() ?? "";
-    if (done.status === "cancelled") { this.#commitEnd(accountId, grant, "cancelled", done.reason); return; }
-    if (done.status === "failed") { this.#commitEnd(accountId, grant, "failed", done.reason ?? "run_failed"); return; }
+    if (done.status === "cancelled") { this.#commitEnd(accountId, grant, "cancelled", done.reason, done.detail); return; }
+    if (done.status === "failed") { this.#commitEnd(accountId, grant, "failed", done.reason ?? "run_failed", done.detail); return; }
     if (text === "" || text === "NO_REPLY") { this.#commitEnd(accountId, grant, "silent"); return; }
     if (this.#closed) return;
     try {

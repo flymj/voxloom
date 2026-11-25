@@ -472,6 +472,10 @@
     "maxTotalBytes": 2097152
   },
   "groups": {
+    "agentKinds": [
+      "local",
+      "qca"
+    ],
     "backlogMax": 256,
     "controlFrameTypes": [
       "ready"
@@ -543,6 +547,9 @@
     "memberKinds": [
       "agent",
       "human"
+    ],
+    "memberOptionalKeys": [
+      "agentKind"
     ],
     "ownerTimeoutSeconds": {
       "default": 1800,
@@ -631,6 +638,19 @@
       "routing",
       "unread"
     ],
+    "turnDetailMaxChars": 300,
+    "turnEndedKeys": [
+      "agent",
+      "chainId",
+      "grantSeq",
+      "outcome",
+      "triggerSeq"
+    ],
+    "turnEndedOptionalKeys": [
+      "detail",
+      "messageSeq",
+      "reason"
+    ],
     "turnOutcomes": [
       "cancelled",
       "failed",
@@ -648,6 +668,13 @@
       "not_member",
       "owner_timeout",
       "poll_failed",
+      "qca_egress_denied",
+      "qca_failed",
+      "qca_needs_input",
+      "qca_offline",
+      "qca_start_failed",
+      "qca_timeout",
+      "qca_unknown_outcome",
       "removed",
       "run_failed",
       "start_failed",
