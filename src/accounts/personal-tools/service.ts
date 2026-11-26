@@ -7794,8 +7794,12 @@ export class PersonalToolsService implements PersonalHttpService {
           const raw: Record<string, unknown> = { ...apply.patch };
           const workspaceRoot = typeof raw.workspaceRoot === "string" ? raw.workspaceRoot : undefined;
           delete raw.workspaceRoot;
-          const configuration: Record<string, unknown> = {};
-          for (const key of ["limits", "serviceProfile", "thinkingEffort", "knowloomKbs", "continuousTask"]) if (raw[key] !== undefined) configuration[key] = raw[key];
+          const legacyConfig = typeof raw.configuration === "object" && raw.configuration !== null && !Array.isArray(raw.configuration)
+            ? raw.configuration as Record<string, unknown> : {};
+          const configuration: Record<string, unknown> = { ...legacyConfig };
+          for (const key of ["limits", "serviceProfile", "thinkingEffort", "knowloomKbs", "mcpServers", "workspaceDirectories", "continuousTask", "discloseKnowledgeSources", "discloseCodePaths"]) {
+            if (raw[key] !== undefined) configuration[key] = raw[key];
+          }
           if (workspaceRoot !== undefined) {
             configuration.workspaceDirectories = [
               { kind: "path", path: workspaceRoot, access: "read_write", isDefault: true },
@@ -7805,6 +7809,7 @@ export class PersonalToolsService implements PersonalHttpService {
           const result = await wiring.tenant.invoke(principal, "create_agent", {
             name: raw.name, ...(raw.model === undefined ? {} : { model: raw.model }),
             ...(raw.instructions === undefined ? {} : { instructions: raw.instructions }),
+            ...(typeof raw.a2aPublished === "boolean" ? { a2aPublished: raw.a2aPublished } : {}),
             configuration, idempotencyKey: apply.approvalId,
           });
           const payload = typeof result.payload === "object" && result.payload !== null ? result.payload as Record<string, unknown> : {};

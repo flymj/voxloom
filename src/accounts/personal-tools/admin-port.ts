@@ -142,8 +142,18 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
       if (typeof args.name !== "string" || args.name.trim() === "") return fail("invalid_arguments", "create_agent needs a name.");
       const placement = args.placement === undefined ? undefined : typeof args.placement === "string" ? args.placement.trim() : null;
       if (placement === null || (placement !== undefined && (placement === "" || placement.length > 80 || /[\u0000-\u001f\u007f-\u009f]/u.test(placement)))) return fail("invalid_arguments", "placement must be 1-80 characters without control characters.");
+      const createConfig: Record<string, unknown> = isRecord(args.configuration) ? { ...args.configuration } : {};
+      for (const key of ["serviceProfile", "limits", "workspaceDirectories", "thinkingEffort", "knowloomKbs", "mcpServers", "continuousTask", "discloseKnowledgeSources", "discloseCodePaths"] as const) {
+        if (args[key] !== undefined) createConfig[key] = args[key];
+      }
       const change: FrozenSelfChange = { kind: "agent_create", expectedRevision: 0, ...(placement === undefined ? {} : { placement }),
-        patch: { name: args.name, ...(typeof args.model === "string" ? { model: args.model } : {}), ...(typeof args.instructions === "string" ? { instructions: args.instructions } : {}), ...(isRecord(args.configuration) ? { configuration: args.configuration } : {}) },
+        patch: {
+          name: args.name,
+          ...(typeof args.model === "string" ? { model: args.model } : {}),
+          ...(typeof args.instructions === "string" ? { instructions: args.instructions } : {}),
+          ...(typeof args.a2aPublished === "boolean" ? { a2aPublished: args.a2aPublished } : {}),
+          ...createConfig,
+        },
         items: [{ key: "displayName", field: "displayName", tier: "confirm", before: null, after: args.name }] };
       deps.confirm("", change);
       deps.receipt({ tool: name, outcome: "awaiting_approval" });
