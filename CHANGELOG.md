@@ -8,6 +8,10 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+## 0.1.7 - 2026-11-27
+
+- Update the FlyClaw Runtime release pin to `077e99fa`.
+
 ### Thinking control per model
 
 - `GET /models` `reasoning` now also covers a thinking switch (`moonshot_thinking_toggle`): `levels: ["none", "medium"]` (`none` = off,
