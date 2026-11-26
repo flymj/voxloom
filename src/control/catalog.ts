@@ -639,8 +639,9 @@ const DISCOVERY_SPECS: McpToolSpec[] = [
     query: { type: "string", maxLength: 200, description: "Words about the goal, such as `add a model provider`." },
     area: { type: "string", enum: ["agents", "skills", "models", "knowledge", "memory", "mcp", "schedules", "conversations", "account", "users", "groups", "channels", "installations", "platform", "exports"] },
   }, additionalProperties: false } },
-  { name: "invoke", description: "Run one control-plane tool found with `search` (or any other catalog tool) by name. `args` are that tool's arguments exactly as `search` reported them; the call goes through the same checks as calling the tool directly, including the owner's approval for changes that need it. Secrets are never arguments.", inputSchema: { type: "object", properties: {
-    tool: { type: "string", minLength: 1, maxLength: 64 }, args: { type: "object" },
+  { name: "invoke", description: "Run one control-plane tool found with `search` (or any other catalog tool) by name. `args` are that tool's arguments exactly as `search` reported them (either an object or a JSON object string); the call goes through the same checks as calling the tool directly, including the owner's approval for changes that need it. Secrets are never arguments.", inputSchema: { type: "object", properties: {
+    tool: { type: "string", minLength: 1, maxLength: 64 },
+    args: { anyOf: [{ type: "object" }, { type: "string" }], description: "Target tool arguments as an object, or as a JSON object string (recommended under strict tool schemas)." },
   }, required: ["tool"], additionalProperties: false } },
 ];
 TOOL_SPECS.push(...DISCOVERY_SPECS);

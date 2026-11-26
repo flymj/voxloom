@@ -256,3 +256,45 @@ test("E: a secret quote handed straight to recordExtractedFacts is suppressed", 
   const fact: ExtractedFact = { type: "fact", statement: "用户在杭州工作", confidence: 0.6, evidence: { source: "user_message", quote: "token=sk-abcdefghijklmnopqrstuvwxyz0123456789ABCD" } };
   expect(recordExtractedFacts(s.memory(), [fact], ctx("r1", 1_000, s.memory().forgetEpoch()))).toMatchObject({ created: 0, suppressed: 1 });
 });
+
+test("alreadyNoted appends <already_noted> only when non-empty and recordExtractedFacts deduplicates against same-run memory_note", async () => {
+  const seen: Array<{ system: string; user: string }> = [];
+  const p = port(async input => { seen.push({ system: input.system, user: input.user }); return '{"facts":[]}'; });
+  await extractFacts({ ...base, port: p });
+  await extractFacts({ ...base, port: p, alreadyNoted: [] });
+  expect(seen[1]).toEqual(seen[0]!);
+  await extractFacts({ ...base, port: p, alreadyNoted: ["用户习惯用 bun 管理依赖"] });
+  expect(seen[2]!.system).toContain("本轮已记录的记忆");
+  expect(seen[2]!.user).toContain("<already_noted>\n1. 用户习惯用 bun 管理依赖\n</already_noted>");
+
+  // Even if the extractor still emits an overlapping fact, recordExtractedFacts renews the same-run note instead of dual-writing.
+  const dir = mkdtempSync(join(tmpdir(), "fact-dedup-")); dirs.push(dir);
+  const manager = new PersonalMemoryManager(dir, { now: () => 2_000 }); closers.push(() => manager.close());
+  const agentStore = manager.open({ accountId: "acc-1", agentId: "agent-1" });
+  agentStore.memory().create({
+    origin: "extractor",
+    sourceRuntimeRunId: "req-1#note:abc123",
+    kind: "convention",
+    installationKind: "direct",
+    title: "风格偏好",
+    content: "用户希望我自称 flyclaw，并在后续对话中保持简洁、有信息量、有层次。",
+    factType: "preference",
+    confidence: 0.7,
+    learning: { sourceForgetEpoch: agentStore.memory().forgetEpoch() },
+    activate: { tier: "observation" },
+    createdAt: 2_000,
+  });
+  const facts: ExtractedFact[] = [{
+    type: "preference",
+    statement: "用户希望后续对话保持简洁、有信息量、有层次。",
+    confidence: 0.8,
+    evidence: { source: "user_message", quote: "保持简洁、有信息量、有层次" },
+  }];
+  const recorded = recordExtractedFacts(agentStore.memory(), facts, {
+    ...ctx("run-1", 2_001, agentStore.memory().forgetEpoch()),
+    sameRunNotePrefix: "req-1#note:",
+    openPerson: () => manager.openPerson("acc-1").memory(),
+  });
+  expect(recorded).toMatchObject({ created: 0, renewed: 1, person: 0 });
+  expect(manager.hasPerson("acc-1")).toBe(false);
+});

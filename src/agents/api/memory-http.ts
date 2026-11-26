@@ -1,5 +1,5 @@
 /**
- * Group-memory routes of the Agent API (capability `groupMemory`, G3 of design 2026-11-25-group-chat.md). Owner door, management preset only,
+ * Memory routes of the Agent API (capabilities `groupMemory` & `personalMemory`). Owner door, management preset only,
  * and only for an Agent the caller owns:
  *
  *   GET  /agents/:owner/:agent/dream-report                       the Dream report with per-group sections (candidates, gates, decision state)
@@ -7,6 +7,11 @@
  *   GET|PUT /agents/:owner/:agent/groups/:groupId/memory          the owner's per-group settings {promote, onLeave}
  *   POST /agents/:owner/:agent/groups/:groupId/forget             {alsoPromoted}: forget what the Agent learnt in the group
  *   PUT  /agents/:owner/:agent/memories/:candidateId/shareable    {shareable}: null | "groups" | "group:<id>"
+ *   GET  /agents/:owner/:agent/memories                           list Agent + cross-Agent person personal memory entries with content
+ *   POST /agents/:owner/:agent/memories                           {text, scope?: "agent" | "person", idempotencyKey?}: remember one entry
+ *   PUT  /agents/:owner/:agent/memories/:candidateId              {content, expectedRevision?}: edit an active or pending entry
+ *   POST /agents/:owner/:agent/memories/:candidateId/confirm      {use?: "profile" | "retrieval", expectedRevision?}: confirm / promote an entry
+ *   DELETE /agents/:owner/:agent/memories/:candidateId            (?expectedRevision=): irreversibly forget one entry
  *
  * The rules live in `src/memory`; this file is parsing, framing and the mapping of {@link PersonalMemoryError} onto the closed error set.
  */
@@ -39,15 +44,24 @@ export interface MemoryRouteContext {
   body(allowed: readonly string[]): Promise<Record<string, unknown>>;
 }
 
-/** Whether the path is one of the group-memory routes (so the caller dispatches here rather than to another `agents/...` route). */
+/** Whether the path is one of the memory routes (so the caller dispatches here rather than to another `agents/...` route). */
 export function isMemoryRoute(rest: string[]): boolean {
   const [head, , , a, b, c] = rest;
   if (head !== "agents") return false;
-  if (rest.length === 4 && a === "dream-report") return true;
+  if (rest.length === 4 && (a === "dream-report" || a === "memories")) return true;
   if (rest.length === 5 && a === "dream-report" && b === "decisions") return true;
+  if (rest.length === 5 && a === "memories" && b !== undefined && b !== "") return true;
   if (rest.length === 6 && a === "groups" && c === "memory") return true;
   if (rest.length === 6 && a === "groups" && c === "forget") return true;
-  return rest.length === 6 && a === "memories" && c === "shareable";
+  return rest.length === 6 && a === "memories" && (c === "shareable" || c === "confirm");
+}
+
+function optionalRevision(value: unknown, field = "expectedRevision"): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
+    throw new AgentApiError("invalid_request", `${field} must be a positive integer.`);
+  }
+  return value;
 }
 
 export async function handleMemoryRoute(ctx: MemoryRouteContext): Promise<Response> {
@@ -90,6 +104,64 @@ export async function handleMemoryRoute(ctx: MemoryRouteContext): Promise<Respon
       const body = await ctx.body(["alsoPromoted"]);
       if (typeof body.alsoPromoted !== "boolean") throw new AgentApiError("invalid_request", "alsoPromoted must be true or false.");
       return json({ forgotten: ctx.memory.forgetGroup(scope, second!, body.alsoPromoted) });
+    }
+    if (area === "memories" && rest.length === 4) {
+      allow("GET", "POST");
+      if (method === "GET") {
+        const url = new URL(request.url);
+        for (const key of url.searchParams.keys()) {
+          if (key !== "status" && key !== "limit") throw new AgentApiError("invalid_request", `unknown query parameter ${key}.`);
+        }
+        const statusRaw = url.searchParams.get("status") ?? "active";
+        if (statusRaw !== "active" && statusRaw !== "pending" && statusRaw !== "all") throw new AgentApiError("invalid_request", "status must be active, pending or all.");
+        const limitRaw = url.searchParams.get("limit");
+        let limit = 100;
+        if (limitRaw !== null) {
+          if (!/^\d+$/u.test(limitRaw)) throw new AgentApiError("invalid_request", "limit must be an integer between 1 and 200.");
+          limit = Number(limitRaw);
+          if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) throw new AgentApiError("invalid_request", "limit must be an integer between 1 and 200.");
+        }
+        const agent = ctx.memory.listDetails(scope, { status: statusRaw, limit });
+        const person = ctx.memory.listDetails({ ...scope, layer: "person" }, { status: statusRaw, limit });
+        return json({ agent: agent.entries, person: person.entries, forgetEpoch: agent.forgetEpoch, personForgetEpoch: person.forgetEpoch });
+      }
+      const body = await ctx.body(["text", "scope", "idempotencyKey"]);
+      if (typeof body.text !== "string" || body.text.trim() === "") throw new AgentApiError("invalid_request", "text is required.");
+      if (body.scope !== undefined && body.scope !== "agent" && body.scope !== "person") throw new AgentApiError("invalid_request", "scope must be agent or person.");
+      if (body.idempotencyKey !== undefined && (typeof body.idempotencyKey !== "string" || body.idempotencyKey === "")) throw new AgentApiError("invalid_request", "idempotencyKey must be a non-empty string.");
+      const remembered = ctx.memory.remember(scope, {
+        text: body.text,
+        ...(body.scope === undefined ? {} : { scope: body.scope }),
+        ...(body.idempotencyKey === undefined ? {} : { idempotencyKey: body.idempotencyKey }),
+      });
+      return json({ remembered }, 201);
+    }
+    if (area === "memories" && rest.length === 5) {
+      allow("PUT", "DELETE");
+      if (method === "PUT") {
+        const body = await ctx.body(["content", "expectedRevision"]);
+        if (typeof body.content !== "string" || body.content.trim() === "") throw new AgentApiError("invalid_request", "content is required.");
+        const expectedRevision = optionalRevision(body.expectedRevision);
+        return json({ memory: ctx.memory.edit(scope, second!, { content: body.content, ...(expectedRevision === undefined ? {} : { expectedRevision }) }) });
+      }
+      const url = new URL(request.url);
+      for (const key of url.searchParams.keys()) {
+        if (key !== "expectedRevision") throw new AgentApiError("invalid_request", `unknown query parameter ${key}.`);
+      }
+      const revRaw = url.searchParams.get("expectedRevision");
+      let expectedRevision: number | undefined;
+      if (revRaw !== null) {
+        if (!/^\d+$/u.test(revRaw)) throw new AgentApiError("invalid_request", "expectedRevision must be a positive integer.");
+        expectedRevision = optionalRevision(Number(revRaw));
+      }
+      return json({ forgotten: ctx.memory.forget(scope, second!, expectedRevision) });
+    }
+    if (area === "memories" && third === "confirm") {
+      allow("POST");
+      const body = request.body === null ? {} : await ctx.body(["use", "expectedRevision"]);
+      if (body.use !== undefined && body.use !== "profile" && body.use !== "retrieval") throw new AgentApiError("invalid_request", "use must be profile or retrieval.");
+      const expectedRevision = optionalRevision(body.expectedRevision);
+      return json({ memory: ctx.memory.confirm(scope, second!, { ...(body.use === undefined ? {} : { use: body.use }), ...(expectedRevision === undefined ? {} : { expectedRevision }) }) });
     }
     if (area === "memories" && third === "shareable") {
       allow("PUT");

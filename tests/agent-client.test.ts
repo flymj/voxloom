@@ -3,7 +3,7 @@
 // are pinned with the fake fetch below.
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import {
-  AgentApiError, API_BASE_PATH, checkCompatible, conversation, createAgentClient, supportsConversations, createSseParser, ERROR_CODES, isKind, MAX_STREAM_FAILURES, readSse, run,
+  AgentApiError, API_BASE_PATH, checkCompatible, conversation, createAgentClient, supportsConversations, supportsPersonalMemory, createSseParser, ERROR_CODES, isKind, MAX_STREAM_FAILURES, readSse, run,
   type AgentBackend, type LoggedRunEvent,
 } from "../sdk/agent-client/src/index.ts";
 import { runFixtureCleanups, setup } from "./agent-api-fixture.ts";
@@ -242,4 +242,32 @@ test("checkCompatible requires the same major and tolerates any revision", () =>
   expect(checkCompatible(meta(1, 0))).toEqual({ ok: true });
   expect(checkCompatible(meta(2))).toMatchObject({ ok: false });
   expect(checkCompatible({} as never)).toMatchObject({ ok: false });
+});
+
+test("personal memory SDK methods hit the documented routes, methods and bodies", async () => {
+  const agent = { ownerAccountId: "o/1", agentId: "a/2" };
+  const { backend, calls } = fakeClient(({ url, init }) => {
+    const method = init.method ?? "GET";
+    const path = new URL(url).pathname;
+    if (method === "GET" && path.endsWith("/memories")) return Response.json({ agent: [], person: [], forgetEpoch: 1, personForgetEpoch: 0 });
+    if (method === "POST" && path.endsWith("/memories")) return Response.json({ remembered: { kind: "entry", title: "t", candidateId: "c1", shortCode: "ABC123", revision: 1, status: "active", use: "profile", forgetEpoch: 1 } }, { status: 201 });
+    if (method === "PUT" && path.endsWith("/memories/c1")) return Response.json({ memory: { candidateId: "c1", shortCode: "ABC123", revision: 2, status: "active", use: "profile", forgetEpoch: 1 } });
+    if (method === "POST" && path.endsWith("/memories/c1/confirm")) return Response.json({ memory: { candidateId: "c1", shortCode: "ABC123", revision: 3, status: "active", use: "profile", forgetEpoch: 1 } });
+    if (method === "DELETE" && path.endsWith("/memories/c1")) return Response.json({ forgotten: { candidateId: "c1", forgetEpoch: 2, forgotten: 1 } });
+    return Response.json({ code: "not_found", message: "missing" }, { status: 404 });
+  });
+  expect(supportsPersonalMemory({ product: "voxloom", version: "x", api: { agent: { major: 1, revision: 4 } }, capabilities: { personalMemory: true } })).toBe(true);
+  expect(supportsPersonalMemory({ product: "voxloom", version: "x", api: { agent: { major: 1, revision: 4 } }, capabilities: {} })).toBe(false);
+  expect(await backend.listPersonalMemories!(agent, { status: "active", limit: 50 })).toEqual({ agent: [], person: [], forgetEpoch: 1, personForgetEpoch: 0 });
+  expect(await backend.rememberPersonalMemory!(agent, { text: "请叫我小罗", scope: "person" })).toMatchObject({ candidateId: "c1" });
+  expect(await backend.editPersonalMemory!(agent, "c1", { content: "请叫我老罗", expectedRevision: 1 })).toMatchObject({ revision: 2 });
+  expect(await backend.confirmPersonalMemory!(agent, "c1", { use: "profile", expectedRevision: 2 })).toMatchObject({ revision: 3 });
+  expect(await backend.forgetPersonalMemory!(agent, "c1", { expectedRevision: 3 })).toEqual({ candidateId: "c1", forgetEpoch: 2, forgotten: 1 });
+  expect(calls.map(c => { const u = new URL(c.url); return [c.init.method ?? "GET", u.pathname + u.search]; })).toEqual([
+    ["GET", `${API_BASE_PATH}/agents/o%2F1/a%2F2/memories?status=active&limit=50`],
+    ["POST", `${API_BASE_PATH}/agents/o%2F1/a%2F2/memories`],
+    ["PUT", `${API_BASE_PATH}/agents/o%2F1/a%2F2/memories/c1`],
+    ["POST", `${API_BASE_PATH}/agents/o%2F1/a%2F2/memories/c1/confirm`],
+    ["DELETE", `${API_BASE_PATH}/agents/o%2F1/a%2F2/memories/c1?expectedRevision=3`],
+  ]);
 });

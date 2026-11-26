@@ -174,6 +174,20 @@ describe("memory_note", () => {
     expect(agentMemorySearch(service, scope(), { query: "omega 备注" }, T0).results).toEqual([]);
   });
 
+  test("memory_note supports explicit kind and deduplicates against existing person-layer statements without creating the person store", () => {
+    const { manager, service } = setup();
+    const pref = agentMemoryNote(service, scope(), { text: "用户希望发布前先跑 typecheck", kind: "preference", runId: "req-k", idempotencyKey: "k-pref", forgetEpoch: 0 }, T0);
+    expect(pref).toMatchObject({ status: "noted" });
+    const entry = manager.open({ accountId: "alice", agentId: "helper" }).memory().get((pref as { id: string }).id)!;
+    expect(entry).toMatchObject({ factType: "preference", kind: "preference" });
+    expect(manager.hasPerson("alice")).toBe(false);
+    // When the person store already holds the exact statement, memory_note returns duplicate instead of writing a second copy.
+    seed(manager, "alice", "helper", [fact("preference", "用户习惯用 pnpm 管依赖")]);
+    const dup = noteIn(service, "用户习惯用 pnpm 管依赖", { key: "k-dup-person" });
+    expect(dup).toMatchObject({ status: "duplicate" });
+    expect(manager.open({ accountId: "alice", agentId: "helper" }).memory().list().filter(e => e.content === "用户习惯用 pnpm 管依赖")).toHaveLength(0);
+  });
+
   test("a sensitive note is stored for the owner but never shown back to the model", () => {
     const { manager, service } = setup();
     const out = noteIn(service, "团队 salary 调整在年底");

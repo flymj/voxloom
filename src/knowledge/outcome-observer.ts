@@ -71,6 +71,8 @@ export function outcomeTargetKey(target: { kind: string; id: string }): string {
 const SKIP_CODES = new Set([
   "cancelled", "run_cancelled", "tool_cancelled_during_execution", "invalid_arguments", "tool_not_granted",
   "tool_call_identity_mismatch", "mcp_prepared_operation_invalid", "mcp_catalog_stale", "tool_result_missing",
+  "unknown_tool", "tool_not_found", "self_invalid_input", "admin_invalid_arguments", "admin_unknown_tool",
+  "host_capability_failed", "revision_conflict", "self_stale_revision",
 ]);
 const SKIP_TEXT = /invalid (?:argument|param)|参数/iu;
 const PERMISSION = /(?<!\d)40[13](?!\d)|forbidden|unauthori[sz]ed|not_granted|scope_required|auth_required|login_required|permission|权限|未授权|需要登录/iu;
@@ -92,7 +94,8 @@ export function classifyFailure(errorCode: string, summary: string, body = ""): 
 // ---- target resolution ----
 
 const KNOWLEDGE_TOOLS = new Set(["list_kbs", "search", "query", "get_document", "list_documents"]);
-const CAPABILITY_PREFIXES = ["agent_self.", "voxloom_admin.", "voxloom_knowledge.", "voxloom_operator.", "robot_push.", "group_memory.", "host_skills."];
+const INTERNAL_CAPABILITY_PREFIXES = ["agent_self.", "voxloom_admin.", "voxloom_knowledge.", "voxloom_operator.", "host_skills."];
+const CAPABILITY_PREFIXES = [...INTERNAL_CAPABILITY_PREFIXES, "robot_push.", "group_memory."];
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -228,6 +231,8 @@ export class RunOutcomeCollector {
     const body = outputText(data.output);
     const code = classifyFailure(errorCode, summary, body);
     if (code === null) return;
+    // Internal management capabilities should not pollute 14-day outcome memory with opaque/generic `other_failure` noise.
+    if (code === "other_failure" && INTERNAL_CAPABILITY_PREFIXES.some(prefix => name.startsWith(prefix))) return;
     this.#set({ target, outcome: "failed", code, excerpt: excerptOf(summary, body, errorCode) });
   }
 }

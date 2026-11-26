@@ -2,8 +2,8 @@ import { expect, test } from "bun:test";
 import { inProcess } from "@aerie/agent-core";
 import { chatControlNamespaces, chatControlTools, chatOperatorTools } from "../src/control/catalog.ts";
 import { LinkError } from "../src/executor/link-protocol.ts";
-import type { AdminOutcome } from "../src/accounts/personal-tools/admin-protocol.ts";
-import { ADMIN_INSTRUCTION, ADMIN_PROVIDER_ID, adminBindingForDispatch, createAdminCapabilityProviders, type AdminCapabilityRun } from "../src/executor/admin-capability.ts";
+import { CHAT_UPDATE_AGENT_KEYS, type AdminOutcome } from "../src/accounts/personal-tools/admin-protocol.ts";
+import { ADMIN_INSTRUCTION, ADMIN_PROVIDER_ID, adminBindingForDispatch, createAdminCapabilityProviders, safeAdminCapabilityErrorCode, type AdminCapabilityRun } from "../src/executor/admin-capability.ts";
 
 const clientId = "voxloom:admin-request";
 const binding = adminBindingForDispatch({ enabled: true, operator: false, personal: {}, clientRequestId: clientId, instructionRevision: 3 })!;
@@ -28,7 +28,18 @@ test("one provider per chat namespace; operations, grants and binding derive fro
   expect(ADMIN_PROVIDER_ID).toBe("voxloom.admin");
   all.forEach((p, i) => {
     expect(Object.keys(p.operations)).toEqual(groups[i]!.tools.map(t => t.name));
-    for (const tool of groups[i]!.tools) expect(p.operations[tool.name]).toEqual({ description: tool.description, parameters: tool.inputSchema });
+    for (const tool of groups[i]!.tools) {
+      if (tool.name === "update_agent") {
+        const params = p.operations[tool.name]!.parameters as { properties: Record<string, unknown> };
+        expect(Object.keys(params.properties).sort()).toEqual([...CHAT_UPDATE_AGENT_KEYS].sort());
+        expect(params.properties).not.toHaveProperty("skills");
+        expect(params.properties).not.toHaveProperty("access");
+        expect(params.properties).not.toHaveProperty("memoryModelId");
+        expect(p.operations[tool.name]!.description).toBe(tool.description);
+      } else {
+        expect(p.operations[tool.name]).toEqual({ description: tool.description, parameters: tool.inputSchema });
+      }
+    }
   });
   // Sizes follow the catalog; the Runtime cap (32 per provider) is what must hold.
   for (const provider of all) expect(Object.keys(provider.operations).length).toBeLessThanOrEqual(32);
@@ -113,6 +124,13 @@ test("an {ok:false} outcome becomes a HostCapabilityError carrying the code, mes
   expect((big as Error).message.length).toBeLessThanOrEqual(1 + 1 + 400 + 1);
   const plain = await provider(async () => ({ ok: false, code: "not_found", message: "gone" })).invoke(context(), "get_agent", {}).catch((e: unknown) => e);
   expect((plain as Error).message).toBe("gone");
+  // Runtime-reserved codes (such as invalid_arguments / unknown_tool / permission_denied / internal_error) are prefixed
+  // with `admin_` so the Runtime does not replace them and their messages with generic `host_capability_failed`.
+  const reserved = await provider(async () => ({ ok: false, code: "invalid_arguments", message: "bad field" })).invoke(context(), "update_agent", {}).catch((e: unknown) => e);
+  expect(reserved).toMatchObject({ code: "admin_invalid_arguments", message: "bad field" });
+  expect(safeAdminCapabilityErrorCode("unknown_tool")).toBe("admin_unknown_tool");
+  expect(safeAdminCapabilityErrorCode("host_foo")).toBe("admin_host_foo");
+  expect(safeAdminCapabilityErrorCode("revision_conflict")).toBe("revision_conflict");
 });
 
 test("link failures map to cancelled, timed out or unavailable; oversize or malformed outcomes are refused", async () => {

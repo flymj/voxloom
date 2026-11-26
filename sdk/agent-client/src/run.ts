@@ -151,6 +151,11 @@ export function supportsGroupMemory(meta: Meta): boolean {
   return meta?.capabilities?.groupMemory === true;
 }
 
+/** True when the server exposes owner-door personal memory inspection and management routes (`personalMemory`, SDK 1.4.24). */
+export function supportsPersonalMemory(meta: Meta): boolean {
+  return meta?.capabilities?.personalMemory === true;
+}
+
 /** True when the server offers group chat (the `groups` capability). */
 export function supportsGroups(meta: Meta): boolean {
   return meta?.capabilities?.groups === true;
