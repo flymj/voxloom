@@ -1,5 +1,6 @@
 // Owner-interactive runs (ownerConfirmed) pre-acknowledge confirm-tier config writes, except instructions (D3).
 import { expect, test } from "bun:test";
+import { tmpdir } from "node:os";
 import { classifyAgentChange, confirmationKeys } from "../src/admin/agent-change.ts";
 import { agentCreateObjectSchema } from "../src/domain.ts";
 import { AdminConfirmationRequiredError } from "../src/admin/admin-service.ts";
@@ -64,4 +65,67 @@ test("every granted agent_self operation has a link params schema (no link_param
   for (const op of ops) expect(literals).toContain(op);
   expect(linkSchemas.selfParams.safeParse({ runRef: "r", operation: "propose_create_agent", args: { name: "x" } }).success).toBe(true);
   expect(linkSchemas.selfParams.safeParse({ runRef: "r", operation: "propose_delete_agent", args: { ref: "o/a", reason: "x" } }).success).toBe(true);
+  expect(linkSchemas.selfResult.safeParse({ state: "pending", expiresAt: Date.now() + 60_000 }).success).toBe(true);
+});
+
+test("update_agent accepts strict-mode null placeholders on enabled toggles but rejects real mixed config edits", async () => {
+  const f = fixture();
+  const disabled = await executeTenantAgentTool("update_agent", {
+    ref: `${A}/a1`,
+    expectedRevision: 1,
+    enabled: false,
+    thinkingEffort: null,
+    backupModelId: null,
+    memoryModelId: null,
+  }, f.principal(true), f.deps);
+  expect(disabled.isError).toBe(false);
+  expect((disabled.payload as { enabled: boolean }).enabled).toBe(false);
+
+  const mixed = await executeTenantAgentTool("update_agent", {
+    ref: `${A}/a1`,
+    expectedRevision: 1,
+    enabled: false,
+    thinkingEffort: "high",
+  }, f.principal(true), f.deps);
+  expect(mixed.isError).toBe(true);
+  expect((mixed.payload as { code: string }).code).toBe("invalid_arguments");
+});
+
+test("create_agent honors nested configuration from approved agent_create proposals", async () => {
+  let captured: Record<string, unknown> | null = null;
+  const admin = {
+    modelConfig: async () => ({ providers: [], models: [{ id: "fixture:model", providerId: "p", upstreamModel: "m", label: "M", format: "openai", capabilities: [], shared: true }], defaultModelId: "fixture:model" }),
+    assertThinkingEffortOffered: async () => {},
+    createAgent: (fields: Record<string, unknown>) => {
+      captured = fields;
+      return {
+        ...agentCreateObjectSchema.parse({ displayName: String(fields.displayName), modelId: String(fields.modelId) }),
+        ...fields,
+        agentId: "created-1",
+        revision: 1,
+      };
+    },
+  };
+  const accounts = {
+    mcpIdempotencyRecord: () => null,
+    mcpIdempotencyTransaction: <T,>(fn: () => T) => fn(),
+    claimMcpIdempotency: () => true,
+    completeMcpIdempotency: () => {},
+  };
+  const deps = { admin, accounts, ownerAccountId: A, provisionsRoot: tmpdir() } as unknown as TenantAgentWriteDeps;
+  const out = await executeTenantAgentTool("create_agent", {
+    name: "X News",
+    model: "fixture:model",
+    idempotencyKey: "approval-1",
+    configuration: {
+      limits: { maxConcurrentTasks: 4 },
+      serviceProfile: { portrait: "research", specialty: "X News", tagline: "Monitor X", intro: "Watches X", example: "Check latest releases" },
+    },
+  }, { userId: A, preset: "management", channel: "chat", ownerConfirmed: true } as never, deps);
+  expect(out.isError).toBe(false);
+  expect(captured).toMatchObject({
+    displayName: "X News",
+    limits: { maxConcurrentTasks: 4 },
+    serviceProfile: { portrait: "research", specialty: "X News" },
+  });
 });

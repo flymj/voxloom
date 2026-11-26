@@ -44,9 +44,17 @@ const AGENT_CONFIGURATION_KEYS = [
   "discloseKnowledgeSources", "discloseCodePaths", "thinkingEffort", "memoryModelId", "backupModelId",
 ] as const;
 function agentConfiguration(args: Record<string, unknown>, includeSkills: boolean): Record<string, unknown> {
+  const nested = typeof args.configuration === "object" && args.configuration !== null && !Array.isArray(args.configuration)
+    ? args.configuration as Record<string, unknown> : null;
   const patch: Record<string, unknown> = {};
-  for (const key of AGENT_CONFIGURATION_KEYS) if (args[key] !== undefined) patch[key] = args[key];
-  if (includeSkills && args.skills !== undefined) patch.skills = args.skills;
+  for (const key of AGENT_CONFIGURATION_KEYS) {
+    if (args[key] !== undefined) patch[key] = args[key];
+    else if (nested !== null && nested[key] !== undefined) patch[key] = nested[key];
+  }
+  if (includeSkills) {
+    if (args.skills !== undefined) patch.skills = args.skills;
+    else if (nested !== null && nested.skills !== undefined) patch.skills = nested.skills;
+  }
   return patch;
 }
 
@@ -142,17 +150,21 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
     const a2aPublished = optionalBoolean(args.a2aPublished, "a2aPublished");
     const enabled = optionalBoolean(args.enabled, "enabled");
     const configuration = agentConfiguration(args, true);
-    const hasConfiguration = Object.keys(configuration).length > 0;
+    // Under OpenAI strict tool schemas, nullable optional fields (thinkingEffort, backupModelId, memoryModelId)
+    // are always emitted as null when untouched. Treat null-only placeholders as omitted on pure enabled toggles.
+    const hasEffectiveConfiguration = enabled !== undefined
+      ? Object.values(configuration).some(value => value !== null)
+      : Object.keys(configuration).length > 0;
     const dryRun = optionalBoolean(args.dryRun, "dryRun") ?? false;
     // A model may propose a widening change but never confirm it on the owner's behalf: there is no caller-supplied
     // acknowledgement on this channel. The owner confirms in an interactive CLI/Console session.
     if (args.acknowledged !== undefined) {
       throw new McpToolError("confirmation_required", "Capability-widening changes cannot be acknowledged over MCP. Ask the owner to confirm in the app or an interactive terminal.");
     }
-    if (displayName === undefined && model === undefined && instructions === undefined && access === undefined && a2aPublished === undefined && !hasConfiguration && enabled === undefined) {
+    if (displayName === undefined && model === undefined && instructions === undefined && access === undefined && a2aPublished === undefined && !hasEffectiveConfiguration && enabled === undefined) {
       throw new McpToolError("invalid_arguments", "At least one Agent field or enabled is required.");
     }
-    if (enabled !== undefined && (displayName !== undefined || model !== undefined || instructions !== undefined || access !== undefined || a2aPublished !== undefined || hasConfiguration)) {
+    if (enabled !== undefined && (displayName !== undefined || model !== undefined || instructions !== undefined || access !== undefined || a2aPublished !== undefined || hasEffectiveConfiguration)) {
       throw new McpToolError("invalid_arguments", "enabled is a separate state change; send it alone.");
     }
     try {

@@ -268,7 +268,7 @@ export const scheduleResultSchemas = {
   schedule_resume: scheduleStateResultSchema, schedule_delete: scheduleStateResultSchema, schedule_history: scheduleHistoryResultSchema,
   run_in_background: runInBackgroundResultSchema,
 } as const;
-export const selfResultSchema = z.union([ownerMessageResultSchema, selfDescribeResultSchema, selfUpdateConfigResultSchema, mcpListResultSchema, mcpToolsResultSchema, scheduleCreateResultSchema, scheduleListResultSchema, scheduleGetResultSchema, scheduleStateResultSchema, scheduleHistoryResultSchema, runInBackgroundResultSchema, dingTalkMessageResultSchema, twinContextResultSchema, memorySearchResultSchema, memoryGetResultSchema, memoryNoteResultSchema, groupShareResultSchema]);
+export const selfResultSchema = z.union([ownerMessageResultSchema, selfDescribeResultSchema, selfUpdateConfigResultSchema, lifecycleProposalResultSchema, mcpListResultSchema, mcpToolsResultSchema, scheduleCreateResultSchema, scheduleListResultSchema, scheduleGetResultSchema, scheduleStateResultSchema, scheduleHistoryResultSchema, runInBackgroundResultSchema, dingTalkMessageResultSchema, twinContextResultSchema, memorySearchResultSchema, memoryGetResultSchema, memoryNoteResultSchema, groupShareResultSchema]);
 export type SelfUpdateConfigResult = z.output<typeof selfUpdateConfigAppliedSchema>;
 export type SelfAwaitingApproval = z.output<typeof selfAwaitingApprovalSchema>;
 export type SelfDescribeResult = z.output<typeof selfDescribeResultSchema>;
