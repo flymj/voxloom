@@ -141,6 +141,41 @@ const readLimitParameter = (maximum: number) => ({
   anyOf: [{ type: "integer", minimum: 1, maximum }, { type: "string", pattern: '^"?[0-9]{1,9}"?$' }],
 });
 
+/** Explicit schema for Agent service profiles so OpenAI strict tool projection never closes an open object to `{}`. */
+const SERVICE_PROFILE_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["portrait", "specialty", "tagline", "intro", "example"],
+  properties: {
+    portrait: { type: "string", enum: ["engineering", "project", "research", "panda", "fox", "cat", "robot"] },
+    specialty: { type: "string", maxLength: 60 },
+    tagline: { type: "string", maxLength: 100 },
+    intro: { type: "string", maxLength: 600 },
+    example: { type: "string", maxLength: 250 },
+    strengths: { type: "array", maxItems: 8, items: { type: "string", minLength: 1, maxLength: 40 } },
+    whenToCall: { type: "string", maxLength: 300 },
+    notFor: { type: "string", maxLength: 300 },
+    examples: { type: "array", maxItems: 3, items: { type: "string", maxLength: 250 } },
+    cardFacts: { type: "string", enum: ["full", "profile"] },
+  },
+};
+
+/** Explicit schema for personal schedules so OpenAI strict tool projection preserves every schedule field. */
+const SCHEDULE_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["kind"],
+  properties: {
+    kind: { type: "string", enum: ["once", "interval", "daily", "weekly"] },
+    at: { type: "string", minLength: 1, maxLength: 64 },
+    everySeconds: { type: "integer", minimum: 60, maximum: 365 * 86_400 },
+    startAt: { type: "string", minLength: 1, maxLength: 64 },
+    time: { type: "string", pattern: "^(?:[01]\\d|2[0-3]):[0-5]\\d$" },
+    daysOfWeek: { type: "array", minItems: 1, maxItems: 7, items: { type: "integer", minimum: 0, maximum: 6 } },
+    timezone: { type: "string", minLength: 1, maxLength: 128 },
+  },
+};
+
 export interface SelfCapabilityRun {
   runRef: string;
   personal: unknown | null;
@@ -192,8 +227,8 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
         parameters: { type: "object", additionalProperties: false, required: ["id"], properties: { id: { type: "string", minLength: 1, maxLength: 128 } } },
       },
       memory_note: {
-        description: "把一条以后还会有用的事实记到你自己的长期记忆（偏好、决定及原因、约定、有效的做法；一条一件事，1–1000 字）。记下的是待确认的记忆，不会直接成为所有者确认过的记忆；所有者可以查看、确认或忘记。不要记任务进度、临时状态、猜测或任何凭据——含凭据的内容会被拒绝。同一条消息重试保持同一 idempotency_key。status：noted 已记下，duplicate 已有相同记忆，rejected 未记下（reason 是固定代码，不会回显原文；permission_or_rule 表示这是规则、权限或硬性要求类的话，不能自动记下，请如实告诉用户需要由所有者自己明确确认，不要换个说法重试）。每次运行最多 5 条。",
-        parameters: { type: "object", additionalProperties: false, required: ["text", "idempotency_key"], properties: { text: { type: "string", minLength: 1, maxLength: 1000 }, idempotency_key: { type: "string", pattern: "^[A-Za-z0-9_-]{1,64}$" }, seqs: { type: "array", maxItems: 20, items: { type: "integer", minimum: 1 }, description: "群聊运行专用：这条笔记依据的转写编号（#12 里的 12）。" }, pin: { type: "boolean", description: "群聊运行专用：true 表示不是给自己记，而是向本群提议一条置顶事实（status 为 proposed，须由群里的人确认后才生效）。" } } },
+        description: "把一条以后还会有用的事实记到本 Agent 的长期记忆（偏好、决定及原因、约定、有效的做法；一条一件事，1–1000 字）。记下的是未确认观察，会直接生效并在后续轮次可用，所有者随时可以查看、确认、编辑或忘记。修改 Agent 名称、助手名片（serviceProfile）或指令请用 update_config，不要记成 memory_note。不要记任务进度、临时状态、猜测或任何凭据——含凭据的内容会被拒绝。同一条消息重试保持同一 idempotency_key。status：noted 已记下，duplicate 已有相同记忆，rejected 未记下（reason 是固定代码，不会回显原文；permission_or_rule 表示这是规则、权限或硬性要求类的话，不能自动记下，请如实告诉用户需要由所有者自己明确确认，不要换个说法重试）。每次运行最多 5 条。",
+        parameters: { type: "object", additionalProperties: false, required: ["text", "idempotency_key"], properties: { text: { type: "string", minLength: 1, maxLength: 1000 }, idempotency_key: { type: "string", pattern: "^[A-Za-z0-9_-]{1,64}$" }, kind: { type: "string", enum: ["fact", "preference", "decision", "procedure"], description: "记忆类型：fact（事实，默认）、preference（偏好）、decision（决定）、procedure（有效做法）。" }, seqs: { type: "array", maxItems: 20, items: { type: "integer", minimum: 1 }, description: "群聊运行专用：这条笔记依据的转写编号（#12 里的 12）。" }, pin: { type: "boolean", description: "群聊运行专用：true 表示不是给自己记，而是向本群提议一条置顶事实（status 为 proposed，须由群里的人确认后才生效）。" } } },
       },
       send_dingtalk_message: {
         description: '用户要求用钉钉通道机器人给指定 userId 主动发单聊消息时使用。使用本次钉钉任务所属通道的机器人身份，绝不使用发起人的 DWS 个人账号；收件人无需先建立会话。user_id 必须是该组织内已核实的员工 userId，不能使用 openDingTalkId 或猜测姓名。text 为要发的正文，支持多行；只发送用户明确要求的内容。同一消息固定使用一个 idempotency_key，重试不得换键。queued/sending 仅表示投递中，必须用 dingtalk_message_status 查询到 sent 才能说已发送；failed 时如实报告，未知状态不要换键重发。',
@@ -219,7 +254,7 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
               type: "object", additionalProperties: false, minProperties: 1,
               properties: {
                 displayName: { type: "string", minLength: 1, maxLength: 120 },
-                serviceProfile: { type: "object" },
+                serviceProfile: SERVICE_PROFILE_SCHEMA,
                 instructions: { type: "string", minLength: 1, maxLength: 64_000 },
                 modelId: { type: "string", minLength: 1, maxLength: 200 },
                 thinkingEffort: { enum: ["auto", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", null] },
@@ -235,7 +270,7 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
         parameters: { type: "object", additionalProperties: false, required: ["name"], properties: {
           placement: { type: "string", minLength: 1, maxLength: 80, description: "placement: only a machine name the application listed for you; omit to create on this engine" },
           name: { type: "string", minLength: 1, maxLength: 80 }, instructions: { type: "string", maxLength: 64000 },
-          serviceProfile: { type: "object" }, modelId: { type: "string", minLength: 1, maxLength: 200 },
+          serviceProfile: SERVICE_PROFILE_SCHEMA, modelId: { type: "string", minLength: 1, maxLength: 200 },
           limits: { type: "object", additionalProperties: false, properties: {
             maxConcurrentTasks: { type: "integer", minimum: 1, maximum: 8 }, maxChildAgentsPerTask: { type: "integer", minimum: 0, maximum: 8 },
             maxTaskRuntimeSeconds: { type: "integer", minimum: 60, maximum: 7200 }, maxChildRuntimeSeconds: { type: "integer", minimum: 60, maximum: 7200 },
@@ -250,7 +285,7 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
       schedule_create: {
         description: `为当前这个 Agent 创建一个定时任务：之后按计划自动以普通个人任务的方式运行 message（由系统按创建者当时有效的权限执行）。schedule 为 {kind:'once',at}、{kind:'interval',everySeconds(>=900),startAt?}、{kind:'daily',time:'HH:mm'} 或 {kind:'weekly',time:'HH:mm',daysOfWeek:[0-6]}，均可带 timezone（IANA，默认 Asia/Shanghai）；at/startAt 接受本地 ISO 时间 YYYY-MM-DDTHH:mm 或 YYYY-MM-DDTHH:mm:ss（按 timezone 解释），也接受带 Z 或 ±HH:mm 偏移的 ISO 时间，例如 2026-10-20T15:00:00+08:00；用户给的时间有歧义时先问清时区。创建前先把计划摘要向用户确认。destination 的含义：${SCHEDULE_DESTINATION_DESCRIPTION}返回 schedule_id、next_run_at、summary，原样转述给用户。每人最多 20 个。`,
         parameters: { type: "object", additionalProperties: false, required: ["message", "schedule"], properties: {
-          message: { type: "string", minLength: 1, maxLength: 8_192 }, schedule: { type: "object" }, destination: { enum: ["task_page", "conversation", "initiator", "agent_thread"] } } },
+          message: { type: "string", minLength: 1, maxLength: 8_192 }, schedule: SCHEDULE_SCHEMA, destination: { enum: ["task_page", "conversation", "initiator", "agent_thread"] } } },
       },
       schedule_list: { description: "列出你的定时任务及其 revision、状态和下次运行时间（用于获取 expected_revision）。message 只是前 200 字摘要；用户询问完整要求时，必须按 schedule_id 调用 schedule_get，不要依靠历史对话猜测。", parameters: { type: "object", properties: {}, additionalProperties: false } },
       schedule_get: { description: "读取你的单个定时任务完整要求、时间规则、时区、投递位置和当前状态。schedule_id 来自 schedule_list；message 是保存的完整原文。schedule_history 仅用于运行记录，不能替代计划详情。", parameters: { type: "object", additionalProperties: false, required: ["schedule_id"], properties: { schedule_id: { type: "string" } } } },
@@ -258,7 +293,7 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
         description: `修改定时任务的 message、schedule 或 destination。expected_revision 来自 schedule_list；时间按 schedule 中的时区解释。destination 的含义：${SCHEDULE_DESTINATION_DESCRIPTION}返回新的 revision 与 next_run_at。`,
         parameters: { type: "object", additionalProperties: false, required: ["schedule_id", "expected_revision", "patch"], properties: {
           schedule_id: { type: "string" }, expected_revision: { type: "integer", minimum: 1 },
-          patch: { type: "object", additionalProperties: false, minProperties: 1, properties: { message: { type: "string" }, schedule: { type: "object" }, destination: { enum: ["task_page", "conversation", "initiator", "agent_thread"] } } } } },
+          patch: { type: "object", additionalProperties: false, minProperties: 1, properties: { message: { type: "string" }, schedule: SCHEDULE_SCHEMA, destination: { enum: ["task_page", "conversation", "initiator", "agent_thread"] } } } } },
       },
       schedule_pause: { description: "暂停定时任务。expected_revision 来自 schedule_list。", parameters: { type: "object", additionalProperties: false, required: ["schedule_id", "expected_revision"], properties: { schedule_id: { type: "string" }, expected_revision: { type: "integer", minimum: 1 } } } },
       schedule_resume: { description: "恢复已暂停的定时任务，并重新计算下次运行时间。expected_revision 来自 schedule_list。", parameters: { type: "object", additionalProperties: false, required: ["schedule_id", "expected_revision"], properties: { schedule_id: { type: "string" }, expected_revision: { type: "integer", minimum: 1 } } } },

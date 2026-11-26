@@ -132,7 +132,9 @@ export const memorySearchArgsSchema = z.object({ query: z.string().min(1).max(2_
 export const memoryGetArgsSchema = z.object({ id: z.string().min(1).max(128) }).strict();
 /** `pin`: in a group run, propose the text to the room as a pin instead of noting it (a person must confirm); refused elsewhere. `seqs`: in a group run, the transcript positions (`#12`) the note rests on; the host checks them against the window the run was given. Ignored elsewhere. */
 export const MEMORY_NOTE_SEQS_MAX = 20;
-export const memoryNoteArgsSchema = z.object({ text: z.string().min(1).max(MEMORY_NOTE_MAX_CHARS), idempotency_key: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/), seqs: z.array(z.number().int().min(1).max(Number.MAX_SAFE_INTEGER)).max(MEMORY_NOTE_SEQS_MAX).optional(), pin: z.boolean().optional() }).strict();
+export const MEMORY_NOTE_KINDS = ["fact", "preference", "decision", "procedure"] as const;
+export type MemoryNoteKind = (typeof MEMORY_NOTE_KINDS)[number];
+export const memoryNoteArgsSchema = z.object({ text: z.string().min(1).max(MEMORY_NOTE_MAX_CHARS), idempotency_key: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/), kind: z.enum(MEMORY_NOTE_KINDS).optional(), seqs: z.array(z.number().int().min(1).max(Number.MAX_SAFE_INTEGER)).max(MEMORY_NOTE_SEQS_MAX).optional(), pin: z.boolean().optional() }).strict();
 /**
  * `group_share` (group runs only): put a file of this Agent into the room, attached to its reply of this turn. Exactly one of `path` (a file in the Agent's
  * working directories) or `artifact_id` (a revision this run published with agent_artifacts). The owner of the Agent must approve it (it can move files out

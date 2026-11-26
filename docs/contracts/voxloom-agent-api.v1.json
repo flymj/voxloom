@@ -244,6 +244,7 @@
     "mcpOAuth": true,
     "modelExecutorState": true,
     "models": true,
+    "personalMemory": true,
     "providers": true,
     "qcaOutbound": true,
     "runImages": true,
@@ -1864,6 +1865,31 @@
     {
       "method": "PUT",
       "path": "/agents/:ownerAccountId/:agentId/groups/:groupId/memory",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/agents/:ownerAccountId/:agentId/memories",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/agents/:ownerAccountId/:agentId/memories",
+      "auth": true
+    },
+    {
+      "method": "DELETE",
+      "path": "/agents/:ownerAccountId/:agentId/memories/:candidateId",
+      "auth": true
+    },
+    {
+      "method": "PUT",
+      "path": "/agents/:ownerAccountId/:agentId/memories/:candidateId",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/agents/:ownerAccountId/:agentId/memories/:candidateId/confirm",
       "auth": true
     },
     {

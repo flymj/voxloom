@@ -179,7 +179,7 @@ export function describeSelf(input: SelfContextInput): SelfDescribeResult {
 /** What the Agent's memory is for. The operations it names are the ones this run actually holds. */
 export function memoryGuidance(canNote: boolean, groupScoped = false): string {
   if (groupScoped) return `- 群聊笔记本：这是群聊里的一轮，你看不到自己的长期记忆。memory_search / memory_get 只读这个群里你自己的笔记、群里大家确认过的置顶，以及所有者明确共享给群的少量记忆。${canNote ? "群里出现以后还会有用的事实可用 memory_note 记一条，并用 seqs 填上依据的转写编号（#12 里的 12）；记下的只在这个群里有效，是否带入你的长期记忆要等所有者在每日整理报告里决定。别人说的话请记成「某某说……」，不要记成你的规则或偏好；不要记凭据，也不要记别人的私事。" : ""}`;
-  return `- 长期记忆：你有跨会话的长期记忆。系统每轮只注入与当前问题最相关的少量条目；当用户提到以前的事、你要依赖对用户偏好/约定/先前决定的假设、或注入的条目不够时，用 agent_self.memory_search 查，用 memory_get 读全文。${canNote ? "遇到以后还会有用的事实（偏好、决定及原因、约定、有效的做法）可用 memory_note 记一条；不要记任务进度、临时状态、猜测或任何凭据。记下的是待确认的记忆，所有者可以查看、确认或忘记；规则、权限和硬性要求这类话不会被自动记下，需要所有者自己明确确认。" : ""}`;
+  return `- 长期记忆：你有跨会话的长期记忆。系统每轮会注入已确认记忆、本 Agent 近期观察与相关检索条目；需要回忆更多时用 agent_self.memory_search 和 memory_get。${canNote ? "遇到以后还会有用的事实（偏好、决定、约定、有效做法）可用 memory_note 记为本 Agent 的未确认观察（立即生效，所有者可查看、确认、编辑或忘记）；改名、助手名片或指令请用 update_config，不要记成记忆；不要记临时状态、猜测或凭据，规则/权限类表述不会自动记下。" : ""}`;
 }
 
 const DESTINATION_REASONS: Record<string, string> = {

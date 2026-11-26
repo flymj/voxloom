@@ -887,6 +887,12 @@ export interface AgentBackend {
   forgetGroupMemory?(agent: AgentRef, groupId: string, alsoPromoted: boolean): Promise<{ notebook: boolean; candidates: number; promoted: number }>;
   /** Says which groups' runs may read one entry of the Agent's own memory: `null`, `"groups"` or `"group:<groupId>"`. */
   setMemoryShareable?(agent: AgentRef, candidateId: string, shareable: string | null): Promise<{ candidateId: string; shareable: string | null }>;
+  /** Personal memory (`capabilities.personalMemory`, SDK 1.4.24): list, remember, edit, confirm and forget entries for an owned Agent and the owner's cross-Agent person layer. */
+  listPersonalMemories?(agent: AgentRef, options?: { status?: "active" | "pending" | "all"; limit?: number }): Promise<PersonalMemoryList>;
+  rememberPersonalMemory?(agent: AgentRef, input: { text: string; scope?: "agent" | "person"; idempotencyKey?: string }): Promise<PersonalMemoryRemembered>;
+  editPersonalMemory?(agent: AgentRef, candidateId: string, input: { content: string; expectedRevision?: number }): Promise<PersonalMemoryReceipt>;
+  confirmPersonalMemory?(agent: AgentRef, candidateId: string, input?: { use?: "profile" | "retrieval"; expectedRevision?: number }): Promise<PersonalMemoryReceipt>;
+  forgetPersonalMemory?(agent: AgentRef, candidateId: string, options?: { expectedRevision?: number }): Promise<PersonalMemoryForgetResult>;
   /**
    * One group's log as an endless stream: `ready` first, then logged events in `seq` order after `after` (default: from the start), then live
    * (new events and live-only `turn.typing` / `message.delta`). Reconnects with the last `seq` by itself and never repeats or reorders logged
@@ -1036,3 +1042,45 @@ export interface DreamDecisionResult {
   groups: Array<{ groupId: string; promote: "ask" | "auto" | "never" }>;
 }
 export interface GroupMemorySettings { groupId: string; promote: "ask" | "auto" | "never"; onLeave: "purge" | "archive_30d"; lastPassAt: number }
+
+/** Personal memory entry returned by `GET /agents/:owner/:agent/memories` (`capabilities.personalMemory`, SDK 1.4.24). */
+export interface PersonalMemoryEntry {
+  candidateId: string;
+  shortCode: string;
+  title: string;
+  excerpt: string;
+  content: string;
+  kind: string;
+  tier: string | null;
+  use: "profile" | "retrieval";
+  status: string;
+  origin: string;
+  createdAt: number;
+  expiresAt: number | null;
+  revision: number;
+  validUntil: number | null;
+  usage: { confirmed: number; used: number; corrected: number; ignored: number };
+  expired: boolean;
+}
+export interface PersonalMemoryList {
+  agent: PersonalMemoryEntry[];
+  person: PersonalMemoryEntry[];
+  forgetEpoch: number;
+  personForgetEpoch: number;
+}
+export interface PersonalMemoryReceipt {
+  candidateId: string;
+  shortCode: string;
+  revision: number;
+  status: string;
+  use: "profile" | "retrieval";
+  forgetEpoch: number;
+}
+export type PersonalMemoryRemembered =
+  | ({ kind: "entry"; title: string } & PersonalMemoryReceipt)
+  | { kind: "setting"; key: "reply_language"; value: "zh" | "en" };
+export interface PersonalMemoryForgetResult {
+  candidateId: string;
+  forgetEpoch: number;
+  forgotten: number;
+}

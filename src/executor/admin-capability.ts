@@ -1,6 +1,41 @@
 import { inProcess } from "@aerie/agent-core";
 import { chatControlNamespaces } from "../control/catalog.ts";
-import { ADMIN_LINK_CODES, adminOutcomeSchema, type AdminOutcome } from "../accounts/personal-tools/admin-protocol.ts";
+import { ADMIN_LINK_CODES, adminOutcomeSchema, CHAT_UPDATE_AGENT_KEYS, type AdminOutcome } from "../accounts/personal-tools/admin-protocol.ts";
+
+/**
+ * Runtime-reserved error codes (mirrors flyclaw-runtime host-capabilities.ts RUNTIME_ERROR_CODES).
+ * Throwing a HostCapabilityError with one of these codes (or a `host_*` prefix) causes the Runtime
+ * to replace both code and message with a generic `host_capability_failed`. Prefixing them with
+ * `admin_` preserves the exact actionable error reason for the model without weakening the Runtime check.
+ */
+const RUNTIME_RESERVED_ERROR_CODES: ReadonlySet<string> = new Set([
+  "invalid_arguments", "workspace_binding_required", "control_request_invalid", "host_control_replay_conflict",
+  "host_capability_binding_invalid", "approval_required", "permission_denied", "denied", "cancelled",
+  "tool_not_found", "unknown_tool", "internal_error",
+]);
+const VALID_CAPABILITY_ERROR_CODE = /^[a-z][a-z0-9_]{0,63}$/u;
+
+export function safeAdminCapabilityErrorCode(code: string): string {
+  const normalized = code.trim();
+  if (RUNTIME_RESERVED_ERROR_CODES.has(normalized) || normalized.startsWith("host_")) {
+    const prefixed = `admin_${normalized}`;
+    return VALID_CAPABILITY_ERROR_CODE.test(prefixed) ? prefixed : "admin_error";
+  }
+  return VALID_CAPABILITY_ERROR_CODE.test(normalized) ? normalized : "admin_error";
+}
+
+function chatToolParameters(spec: ReturnType<typeof chatControlNamespaces>[number]["tools"][number]): Record<string, unknown> {
+  if (spec.name !== "update_agent") return spec.inputSchema;
+  const properties = Object.fromEntries(
+    Object.entries(spec.inputSchema.properties).filter(([key]) => CHAT_UPDATE_AGENT_KEYS.has(key)),
+  );
+  const required = spec.inputSchema.required?.filter(key => CHAT_UPDATE_AGENT_KEYS.has(key));
+  return {
+    ...spec.inputSchema,
+    properties,
+    ...(required === undefined ? {} : { required }),
+  };
+}
 
 export const ADMIN_PROVIDER_ID: string = chatControlNamespaces()[0]!.providerId;
 export const ADMIN_INSTRUCTION = "voxloom_admin.*（Agent、模型、MCP 服务、持续任务）与 voxloom_knowledge.*（知识库与建库任务）以你的使用者本人账号执行，工具名与参数同 VoxLoom MCP；先读「关于你自己」里的账号管理一行确认可用范围。voxloom_operator.*（平台账号、账号组、渠道、平台会话与默认模型）只有平台 operator 账号的运行才有，同样先读「关于你自己」里的平台管理一行。不在列表里的管理工具（例如添加模型提供方）先用 voxloom_admin.search 查找，再用 voxloom_admin.invoke 调用。密钥（API key 等）永远不是参数，也不要让用户在对话里发送，由用户在应用或 Console 的确认表单里填写。写操作前先向用户确认意图。需要本人确认的变更（awaiting_user_approval 或 confirmation_required）不要声称已生效，也不要重复提交。";
@@ -50,7 +85,7 @@ function createNamespaceProvider(options: AdminCapabilityOptions, group: ReturnT
   const providerId = group.providerId;
   return {
     provider_id: providerId, revision: "1", namespace: group.namespace,
-    operations: Object.fromEntries(group.tools.map(spec => [spec.name, { description: spec.description, parameters: spec.inputSchema }])),
+    operations: Object.fromEntries(group.tools.map(spec => [spec.name, { description: spec.description, parameters: chatToolParameters(spec) }])),
     async invoke(context, operation, args) {
       if (context.signal.aborted) throw refusal("admin_cancelled");
       const current = options.runForClientRequestId(context.client_request_id);
@@ -65,7 +100,7 @@ function createNamespaceProvider(options: AdminCapabilityOptions, group: ReturnT
       if (record.cancelled) throw refusal("admin_cancelled");
       if (record.deadlineAt !== null && record.deadlineAt <= Date.now()) throw refusal("admin_timed_out");
       if (!record.adminBinding.grants.some(grant => grant.provider_id === providerId && grant.operations.includes(operation))) throw refusal("admin_unavailable");
-      if (typeof args !== "object" || args === null || Array.isArray(args)) throw new inProcess.HostCapabilityError("invalid_arguments", "参数必须是对象。");
+      if (typeof args !== "object" || args === null || Array.isArray(args)) throw new inProcess.HostCapabilityError("admin_invalid_arguments", "参数必须是对象。");
       try {
         const result = await options.invoke(record.runRef, operation, args as Record<string, unknown>, { signal: context.signal, deadlineAt: record.deadlineAt });
         if (context.signal.aborted || record.cancelled) throw refusal("admin_cancelled");
@@ -73,7 +108,7 @@ function createNamespaceProvider(options: AdminCapabilityOptions, group: ReturnT
         if (!safe.success) throw refusal("admin_unavailable");
         if (safe.data.ok) return safe.data.payload;
         const details = safe.data.details === undefined ? "" : ` ${JSON.stringify(safe.data.details).slice(0, 400)}`;
-        throw new inProcess.HostCapabilityError(safe.data.code, `${safe.data.message}${details}`);
+        throw new inProcess.HostCapabilityError(safeAdminCapabilityErrorCode(safe.data.code), `${safe.data.message}${details}`);
       } catch (error) {
         if (error instanceof inProcess.HostCapabilityError) throw error;
         if (context.signal.aborted || record.cancelled) throw refusal("admin_cancelled");

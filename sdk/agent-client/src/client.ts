@@ -2,7 +2,7 @@ import { API_BASE_PATH, BUNDLE_MEDIA_TYPE, SSE_EVENT_NAMES } from "./constants.t
 import { AgentApiError, errorFromResponse } from "./errors.ts";
 import { readSse } from "./sse.ts";
 import { abortError, sleep } from "./util.ts";
-import type { GroupAgentControls, GroupControlsView, GroupDraft, GroupInvitationCard, GroupInvitationCreated, GroupInvitationView, GroupJoined, GroupPeopleRemoved, OwnPresence, GroupBlobDownload, GroupBlobHead, GroupBlobMeta, GroupBlobUploadResult, DreamDecisionResult, DreamReport, GroupMemorySettings, GroupPin, GroupPinState, AgentAttestation, GroupHomeInfo, GroupHomeAddress, GroupLinkGrant, GroupLinkInfo, PersonLink, PersonLinkSignature, PostGroupMessageResult, SignedPersonLink, AgentRef, CreateGroupInput, GroupEvent, GroupEventsOptions, GroupStreamMessage, GroupSummary, GroupView, PostGroupMessageInput, UpdateGroupInput, AccountEventMessage, AccountEventsOptions, A2aInvite, A2aInviteInfo, A2aPreviewResult, AgentBackend, AgentExchange, AgentInfo, ChangeInfo, ChangeTool, LibrarySkill, ChangeState, McpOAuthStartResult, McpOAuthStatus, ModelChoice, ProviderDiscoverResult, ProviderListResult, QcaOutboundDelivery, QcaOutboundReview, ScheduleInfo, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunActivity, RunView, StartRunInput } from "./types.ts";
+import type { GroupAgentControls, GroupControlsView, GroupDraft, GroupInvitationCard, GroupInvitationCreated, GroupInvitationView, GroupJoined, GroupPeopleRemoved, OwnPresence, GroupBlobDownload, GroupBlobHead, GroupBlobMeta, GroupBlobUploadResult, DreamDecisionResult, DreamReport, GroupMemorySettings, GroupPin, GroupPinState, PersonalMemoryForgetResult, PersonalMemoryList, PersonalMemoryReceipt, PersonalMemoryRemembered, AgentAttestation, GroupHomeInfo, GroupHomeAddress, GroupLinkGrant, GroupLinkInfo, PersonLink, PersonLinkSignature, PostGroupMessageResult, SignedPersonLink, AgentRef, CreateGroupInput, GroupEvent, GroupEventsOptions, GroupStreamMessage, GroupSummary, GroupView, PostGroupMessageInput, UpdateGroupInput, AccountEventMessage, AccountEventsOptions, A2aInvite, A2aInviteInfo, A2aPreviewResult, AgentBackend, AgentExchange, AgentInfo, ChangeInfo, ChangeTool, LibrarySkill, ChangeState, McpOAuthStartResult, McpOAuthStatus, ModelChoice, ProviderDiscoverResult, ProviderListResult, QcaOutboundDelivery, QcaOutboundReview, ScheduleInfo, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunActivity, RunView, StartRunInput } from "./types.ts";
 
 export interface AgentClientOptions {
   /** Server origin such as `http://127.0.0.1:47821`. */
@@ -391,6 +391,33 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
     setGroupMemorySettings: async (agent, groupId, patch) => (await json<{ settings: GroupMemorySettings }>(`${agentPath(agent)}/groups/${encodeURIComponent(groupId)}/memory`, { method: "PUT", body: patch })).settings,
     forgetGroupMemory: async (agent, groupId, alsoPromoted) => (await json<{ forgotten: { notebook: boolean; candidates: number; promoted: number } }>(`${agentPath(agent)}/groups/${encodeURIComponent(groupId)}/forget`, { method: "POST", body: { alsoPromoted } })).forgotten,
     setMemoryShareable: async (agent, candidateId, shareable) => await json<{ candidateId: string; shareable: string | null }>(`${agentPath(agent)}/memories/${encodeURIComponent(candidateId)}/shareable`, { method: "PUT", body: { shareable } }),
+    listPersonalMemories: async (agent, opts) => {
+      const query = new URLSearchParams();
+      if (opts?.status !== undefined) query.set("status", opts.status);
+      if (opts?.limit !== undefined) query.set("limit", String(opts.limit));
+      const text = query.toString();
+      return await json<PersonalMemoryList>(`${agentPath(agent)}/memories${text === "" ? "" : `?${text}`}`);
+    },
+    rememberPersonalMemory: async (agent, input) => (await json<{ remembered: PersonalMemoryRemembered }>(`${agentPath(agent)}/memories`, {
+      method: "POST",
+      body: {
+        text: input.text,
+        ...(input.scope === undefined ? {} : { scope: input.scope }),
+        ...(input.idempotencyKey === undefined ? {} : { idempotencyKey: input.idempotencyKey }),
+      },
+    })).remembered,
+    editPersonalMemory: async (agent, candidateId, input) => (await json<{ memory: PersonalMemoryReceipt }>(`${agentPath(agent)}/memories/${encodeURIComponent(candidateId)}`, {
+      method: "PUT",
+      body: { content: input.content, ...(input.expectedRevision === undefined ? {} : { expectedRevision: input.expectedRevision }) },
+    })).memory,
+    confirmPersonalMemory: async (agent, candidateId, input = {}) => (await json<{ memory: PersonalMemoryReceipt }>(`${agentPath(agent)}/memories/${encodeURIComponent(candidateId)}/confirm`, {
+      method: "POST",
+      body: { ...(input.use === undefined ? {} : { use: input.use }), ...(input.expectedRevision === undefined ? {} : { expectedRevision: input.expectedRevision }) },
+    })).memory,
+    forgetPersonalMemory: async (agent, candidateId, opts) => {
+      const query = opts?.expectedRevision === undefined ? "" : `?expectedRevision=${encodeURIComponent(String(opts.expectedRevision))}`;
+      return (await json<{ forgotten: PersonalMemoryForgetResult }>(`${agentPath(agent)}/memories/${encodeURIComponent(candidateId)}${query}`, { method: "DELETE" })).forgotten;
+    },
     readGroup: async (id, seq) => await json<{ readSeq: number; unread: number }>(`${groupPath(id)}/read`, { method: "POST", body: { seq } }),
     groupEvents,
     cancel: async (id) => (await json<{ run: RunView }>(`${runPath(id)}/cancel`, { method: "POST" })).run,

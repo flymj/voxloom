@@ -500,8 +500,8 @@ interface Tracked {
    * memory. It is the only memory store such a run writes; `personal` stays unset, so nothing is injected from or learned into L2/L3.
    */
   groupMemory?: GroupRunMemory;
-  /** Agent-called memory operations of this run: per-run call counts and the receipts of notes by idempotency key (counts only; never content). */
-  agentMemory?: { search: number; get: number; note: number; notes: Map<string, AgentMemoryNoteResult> };
+  /** Agent-called memory operations of this run: per-run call counts, receipts by idempotency key, and noted statements for extractor dedup. */
+  agentMemory?: { search: number; get: number; note: number; notes: Map<string, AgentMemoryNoteResult>; notedTexts: string[] };
   /** Executor mode: the executor chosen at start (dispatch, resume, status, cancel, await, release all use it). Null in-process. */
   target: ExecTarget | null;
   knowledge?: PersonalKnowledgeLease;
@@ -4204,10 +4204,13 @@ export class PersonalToolsService implements PersonalHttpService {
     try {
       const store = this.#personalMemory.open({ accountId: userId, agentId: request.agent.agentId });
       const now = Date.now();
+      // Strip app-injected context blocks (`[note] ...`, `[file] ...`, `[selection] ...`) so conversation retention,
+      // retrieval queries and post-run fact extraction operate strictly on what the user actually wrote.
+      const userMessage = stripRenderedContext(message).trim() || message;
       // The epoch the task is admitted under; completion compares against it and never re-labels the result with a newer one (M2).
       const sourceForgetEpoch = store.memory().forgetEpoch();
       try {
-        store.retainInboundMessage({ inboxId: request.requestId, messageType: "text", actorId: userId, actorDisplayName: userId, text: message,
+        store.retainInboundMessage({ inboxId: request.requestId, messageType: "text", actorId: userId, actorDisplayName: userId, text: userMessage,
           occurredAt: now, recordedAt: now, actorKind: "human" });
       } catch { /* a replayed start already retained it */ }
       // P1-3: a personal run always retrieves; a knowledge question widens the budget from the small every-turn one.
@@ -4216,14 +4219,14 @@ export class PersonalToolsService implements PersonalHttpService {
       const memoryService = this.personalMemoryService()!.memory;
       const planned = memoryService.plan({
         scopes: [{ kind: "personal", accountId: userId, agentId: request.agent.agentId }, { kind: "person", accountId: userId }],
-        query: message, mode: isKnowledgeQuestion(message) ? "large" : "small", allowSensitive: true, senderId: userId, now,
+        query: userMessage, mode: isKnowledgeQuestion(userMessage) ? "large" : "small", allowSensitive: true, senderId: userId, now,
         inboxId: request.requestId, outcomes: featureEnabled("outcome-memory"),
       });
       const plan = planned.plan;
       const port = planned.port();
       const seq = port.freeze({ inboxId: request.requestId, runtimeSessionId: `personal:${request.requestId}`, sourceForgetEpoch });
       const rechecked = port.recheck(request.requestId, seq);
-      tracked.personal = { store, accountId: userId, agentOwnerId: request.agent.ownerAccountId, agentId: request.agent.agentId, question: message, seq, candidateIds: rechecked.candidateIds, learned: false, sourceForgetEpoch };
+      tracked.personal = { store, accountId: userId, agentOwnerId: request.agent.ownerAccountId, agentId: request.agent.agentId, question: userMessage, seq, candidateIds: rechecked.candidateIds, learned: false, sourceForgetEpoch };
       this.#note(ids, "memory.personal.injected", "个人记忆已注入", {
         profile: plan.selection.filter(item => item.channel === "profile").length,
         retrieval: plan.selection.filter(item => item.channel === "retrieval").length,
@@ -4349,7 +4352,7 @@ export class PersonalToolsService implements PersonalHttpService {
       || this.#mcpEntries.isGuest(accountId) || !(await this.#selfUsable(tracked))) return unavailable();
     if (operation === "memory_note" && MEMORY_NOTE_REFUSED_PROVIDERS.includes(request.source.provider)) throw new SelfExecutionError("self_delegated_run");
     const scope = { accountId, agentId: request.agent.agentId };
-    const budget = tracked.agentMemory ??= { search: 0, get: 0, note: 0, notes: new Map() };
+    const budget = tracked.agentMemory ??= { search: 0, get: 0, note: 0, notes: new Map(), notedTexts: [] };
     const fail = (error: unknown): never => { throw error instanceof SelfExecutionError ? error : new SelfExecutionError(error instanceof PersonalMemoryError && error.code === "invalid_arguments" ? "self_invalid_input" : "self_failed"); };
     const now = Date.now();
     try {
@@ -4378,8 +4381,9 @@ export class PersonalToolsService implements PersonalHttpService {
       if (replay !== undefined) return replay as unknown as Record<string, unknown>;
       if (budget.note >= AGENT_MEMORY_BUDGET.note) throw new SelfExecutionError("self_memory_budget");
       budget.note += 1;
-      const result = agentMemoryNote(service.memory, scope, { text: parsed.data.text, runId: tracked.requestId, idempotencyKey: parsed.data.idempotency_key, forgetEpoch: personal.sourceForgetEpoch }, now);
+      const result = agentMemoryNote(service.memory, scope, { text: parsed.data.text, ...(parsed.data.kind === undefined ? {} : { kind: parsed.data.kind }), runId: tracked.requestId, idempotencyKey: parsed.data.idempotency_key, forgetEpoch: personal.sourceForgetEpoch }, now);
       budget.notes.set(parsed.data.idempotency_key, result);
+      if (result.status === "noted" || result.status === "duplicate") budget.notedTexts.push(parsed.data.text);
       this.#note(tracked, "memory.agent.note", "Agent 记录了一条个人记忆", { status: result.status, ...("reason" in result ? { reason: result.reason } : {}) }, result.status === "rejected" ? "warn" : "info");
       return result as unknown as Record<string, unknown>;
     } catch (error) { return fail(error); }
@@ -4393,7 +4397,7 @@ export class PersonalToolsService implements PersonalHttpService {
     try { accountId = principalAccountId(tracked.authority); } catch { return unavailable(); }
     if (this.#rehearsal || tracked.dryRun === true || ctx.accountId !== accountId || ctx.agentId !== request.agent.agentId || request.source.groupChat?.groupId !== ctx.groupId
       || this.#mcpEntries.isGuest(accountId) || !(await this.#selfUsable(tracked))) return unavailable();
-    const budget = tracked.agentMemory ??= { search: 0, get: 0, note: 0, notes: new Map() };
+    const budget = tracked.agentMemory ??= { search: 0, get: 0, note: 0, notes: new Map(), notedTexts: [] };
     const fail = (error: unknown): never => { throw error instanceof SelfExecutionError ? error : new SelfExecutionError(error instanceof PersonalMemoryError && error.code === "invalid_arguments" ? "self_invalid_input" : "self_failed"); };
     const now = Date.now();
     try {
@@ -4555,11 +4559,14 @@ export class PersonalToolsService implements PersonalHttpService {
     try {
       const modelId = this.#memoryModelFor?.(personal.agentOwnerId, personal.agentId) ?? null;
       const outline = this.#procedureOutline(tracked);
+      const alreadyNoted = tracked.agentMemory?.notedTexts ?? [];
       const facts = await extractFacts({ question: personal.question, answer: text, port: this.#factExtractor!, modelId, ownerAccountId: personal.agentOwnerId, injected,
-        ...(outline === null ? {} : { outline }) });
+        ...(outline === null ? {} : { outline }),
+        ...(alreadyNoted.length === 0 ? {} : { alreadyNoted }) });
       const now = Date.now();
       const recorded = recordExtractedFacts(personal.store.memory(), facts, {
         sourceRuntimeRunId: runId, sourceForgetEpoch: epoch, createdByAgentId: personal.agentId, now,
+        sameRunNotePrefix: `${tracked.requestId}#note:`,
         onFactStored: correctionRecorder(personal.store.memory(), { runtimeRunId: runId, injected, now }),
         ...(this.#personalMemory?.openPerson === undefined ? {} : { openPerson: () => this.#personalMemory!.openPerson!(personal.accountId).memory() }),
       });

@@ -39,6 +39,8 @@ export function createPersonalMemoryService(options: PersonalMemoryServiceOption
 
     list: (scope: PersonalMemoryScope, input: { status?: "active" | "pending" | "all"; limit?: number } = {}): { entries: PersonalMemoryEntryView[]; forgetEpoch: number } =>
       memory.list(scopeOf(scope), input),
+    listDetails: (scope: PersonalMemoryScope, input: { status?: "active" | "pending" | "all"; limit?: number } = {}): { entries: PersonalMemoryDetail[]; forgetEpoch: number } =>
+      memory.listDetails(scopeOf(scope), input),
     metrics: (scope: PersonalMemoryScope): MemoryMetrics => memory.metrics(scopeOf(scope)),
     /** B4: last night's Dream of one Agent's memory; the cross-Agent layer has no Dream of its own. */
     dreamReport: (scope: PersonalMemoryScope): DreamReport => {
@@ -77,6 +79,8 @@ export function createPersonalMemoryService(options: PersonalMemoryServiceOption
 
     recall: (scope: PersonalMemoryScope, input: { query: string; limit?: number }): { hits: Array<PersonalMemoryEntryView & { score: number }> } =>
       memory.recall(scopeOf(scope), input),
+    edit: (scope: PersonalMemoryScope, candidateId: string, input: { content: string; expectedRevision?: number }): PersonalMemoryReceipt =>
+      memory.edit(scopeOf(scope), candidateId, input),
     retire: (scope: PersonalMemoryScope, candidateId: string, expectedRevision?: number): PersonalMemoryReceipt => memory.retire(scopeOf(scope), candidateId, expectedRevision),
     restore: (scope: PersonalMemoryScope, candidateId: string): PersonalMemoryReceipt => memory.restore(scopeOf(scope), candidateId),
     confirm: (scope: PersonalMemoryScope, candidateId: string, input: { use?: MemoryUse; expectedRevision?: number } = {}): PersonalMemoryReceipt =>

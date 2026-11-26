@@ -40,6 +40,7 @@ describe("admission lexicon", () => {
     ["Please call me Luo", "preference"], ["User is based in UTC+8", "fact"],
     // Steer: any non-sensitive owner preference crosses Agents, no identity lexicon needed.
     ["用户习惯用 pnpm", "preference"], ["用户喜欢用 pnpm 管依赖", "preference"],
+    ["用户偏好助手的回答简洁、有信息量且有层次。", "preference"],
   ])("qualifies: %s", (statement, type) => {
     expect(qualifiesForPerson({ factType: type, statement })).toBe(true);
   });
@@ -49,6 +50,12 @@ describe("admission lexicon", () => {
     ["fact", "用户的项目用 Rust 写"], ["fact", "用户习惯用 pnpm"], ["preference", "小王喜欢用 pnpm"], ["fact", "小王的时区是东八区"],
     ["preference", "用户希望被称呼为小罗，家庭住址在西湖区"], ["fact", "用户的邮箱是 a@b.com，团队是平台部"],
     ["fact", "用户的 token 是 sk-abcdefghijklmnopqrstuvwx1234，团队是平台部"],
+    // Assistant naming / persona / service profile belongs strictly to one specific Agent, never the cross-Agent person store.
+    ["preference", "用户希望助手自称 flyclaw。"],
+    ["preference", "用户希望你以后叫 flyclaw"],
+    ["preference", "用户想把当前助手改名为 flyclaw 并更新助手名片"],
+    ["preference", "The user wants you to call yourself flyclaw"],
+    ["fact", "用户的助手的名字叫 flyclaw"],
   ])("does not qualify: %s / %s", (type, statement) => {
     expect(qualifiesForPerson({ factType: type, statement })).toBe(false);
   });

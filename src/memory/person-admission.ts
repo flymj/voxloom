@@ -26,6 +26,13 @@ const IDENTITY_ATTRIBUTE = new RegExp([
 /** The statement is about the owner (the extractor writes "用户…"; an owner's own text says 我 / 请 / 以后…). */
 const OWNER_SUBJECT = /^(?:用户|我(?!们)|请|以后|之后|今后|默认|回复|回答|叫我|称呼我|(?:the )?user(?![A-Za-z])|i(?:['’]m| am| prefer| speak| work| use|\s)|my\s|please|call me|reply|respond|answer)/iu;
 
+/** Assistant self-naming, persona or service-card statements belong to one specific Agent, never the cross-Agent person store. */
+const ASSISTANT_IDENTITY = new RegExp([
+  "(?:助手|机器人|agent|bot|你|它|自己)\\s*(?:以后)?(?:自称|叫(?!我)|叫作|叫做|改名|改称|改叫|命名为|称自己|称呼自己|的名字|的名称|的名片|的服务简介|的简介|的人设|的角色设定)",
+  "(?:自称(?:为|叫)?|把(?:你|助手|agent|bot|这个助手|当前助手)(?:改名|改叫|叫做|叫作|命名为)|给(?:你|助手|agent|bot)起名|助手名片|服务简介)",
+  "(?<![A-Za-z])(?:call yourself|your name is|rename yourself|assistant(?:['’]s)? name|agent(?:['’]s)? name|service profile)(?![A-Za-z])",
+].join("|"), "iu");
+
 const PREFERENCE_WORDS = /偏好|喜欢|希望|倾向|习惯|更愿意|想要|请(?:用|叫|称呼|以)|以后(?:用|请|都)|(?<![A-Za-z])(?:prefers?|likes?|please|wants?|would like)(?![A-Za-z])/iu;
 
 export type PersonFactType = "preference" | "fact";
@@ -45,6 +52,7 @@ export function qualifiesForPerson(candidate: PersonCandidate): boolean {
   const text = candidate.statement.normalize("NFKC").trim();
   if (text === "" || text.length > 400) return false;
   if (!OWNER_SUBJECT.test(text)) return false;
+  if (ASSISTANT_IDENTITY.test(text)) return false;
   if (isSensitiveContent(text) || secretRules(text, text).length > 0) return false;
   // Steer: any non-sensitive owner preference crosses Agents ("用户习惯用 pnpm"); a `fact` must state an identity attribute.
   if (candidate.factType === "preference") return true;

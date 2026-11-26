@@ -7,7 +7,7 @@ import { MEMORY_EXCERPT_CHARS, PersonalMemoryError, type MemoryScope, type Memor
 import { modelVisible } from "./memory-visibility.ts";
 import type { GroupProvenance } from "./group-meta.ts";
 import type { WorkspaceStore } from "../workspaces/workspace-store.ts";
-import { MEMORY_GET_MAX_CHARS, MEMORY_NOTE_MAX_CHARS, MEMORY_SEARCH_MAX_LIMIT } from "../accounts/personal-tools/self-protocol.ts";
+import { MEMORY_GET_MAX_CHARS, MEMORY_NOTE_MAX_CHARS, MEMORY_SEARCH_MAX_LIMIT, type MemoryNoteKind } from "../accounts/personal-tools/self-protocol.ts";
 
 /**
  * The Agent's own deliberate use of its personal memory (the `agent_self` memory_search / memory_get / memory_note operations).
@@ -88,10 +88,21 @@ export function agentMemoryGet(service: MemoryService, scope: AgentMemoryScope, 
 /**
  * One note into the Agent layer. `runId` and `idempotencyKey` identify the write (a replay of the same pair is a duplicate, never
  * a second row); `forgetEpoch` is the epoch the run was admitted under, so a note cannot outlive an owner's "forget everything".
+ * If the account's person store already holds the exact same statement, renews it and returns duplicate rather than duplicating across layers.
  */
-export function agentMemoryNote(service: MemoryService, scope: AgentMemoryScope, input: { text: string; runId: string; idempotencyKey: string; forgetEpoch: number }, now: number): AgentMemoryNoteResult {
+export function agentMemoryNote(service: MemoryService, scope: AgentMemoryScope, input: { text: string; kind?: MemoryNoteKind | undefined; runId: string; idempotencyKey: string; forgetEpoch: number }, now: number): AgentMemoryNoteResult {
   const pre = checkNoteText(input.text);
   if (pre.rejected !== undefined) return pre.rejected;
+  // Deduplicate against an existing person-layer entry without ever creating the person store.
+  const digest = statementDigest(pre.body);
+  try {
+    const personScope: MemoryScope = { kind: "person", accountId: scope.accountId };
+    const existing = service.activeEntries(personScope).find(entry => entry.statementDigest === digest);
+    if (existing !== undefined) {
+      try { service.open(personScope).memory().renewObservations([existing.candidateId], now); } catch { /* best effort */ }
+      return { status: "duplicate", id: existing.candidateId, short_code: existing.shortCode };
+    }
+  } catch { /* person store absent or unavailable */ }
   let store;
   try { store = service.open({ kind: "personal", accountId: scope.accountId, agentId: scope.agentId }); }
   catch { return { status: "rejected", reason: "unavailable" }; }
@@ -112,10 +123,11 @@ export function checkNoteText(text: string): { body: string; rejected?: undefine
  * Writes one note into an already opened personal-governance store: the Agent's L2 store (the owner's own run) or an L1 group notebook
  * (a group run; `provenance` is then the host-resolved origin, merged into an existing duplicate and kept on a new entry).
  */
-export function noteIntoStore(store: WorkspaceStore, agentId: string, input: { text: string; runId: string; idempotencyKey: string; forgetEpoch: number }, now: number, provenance?: GroupProvenance): AgentMemoryNoteResult {
+export function noteIntoStore(store: WorkspaceStore, agentId: string, input: { text: string; kind?: MemoryNoteKind | undefined; runId: string; idempotencyKey: string; forgetEpoch: number }, now: number, provenance?: GroupProvenance): AgentMemoryNoteResult {
   const pre = checkNoteText(input.text);
   if (pre.rejected !== undefined) return pre.rejected;
   const body = pre.body;
+  const factType: MemoryNoteKind = input.kind ?? "fact";
   let memory;
   try { memory = store.memory(); }
   catch { return { status: "rejected", reason: "unavailable" }; }
@@ -129,8 +141,8 @@ export function noteIntoStore(store: WorkspaceStore, agentId: string, input: { t
   const result = memory.create({
     origin: EXTRACTOR_ORIGIN,
     sourceRuntimeRunId: `${input.runId}#note:${createHash("sha256").update(input.idempotencyKey).digest("hex").slice(0, 24)}`,
-    kind: KIND_OF_FACT_TYPE.fact, installationKind: "direct",
-    title: clip(body.replace(/\s+/gu, " "), 120), content: body, factType: "fact", subject: null, confidence: DEFAULT_FACT_CONFIDENCE, statementDigest: digest,
+    kind: KIND_OF_FACT_TYPE[factType], installationKind: "direct",
+    title: clip(body.replace(/\s+/gu, " "), 120), content: body, factType, subject: null, confidence: DEFAULT_FACT_CONFIDENCE, statementDigest: digest,
     createdByAgentId: agentId, learning: { sourceForgetEpoch: input.forgetEpoch }, activate: { tier: "observation" },
     autoSediment: "agent_note", createdAt: now,
   });

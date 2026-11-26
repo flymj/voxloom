@@ -43,6 +43,11 @@ test("classification table: every code has at least two samples", () => {
 test("cancelled, invalid-argument and untargeted failures are skipped", () => {
   expect(observe("docs__search", "cancelled", "")).toBeNull();
   expect(observe("docs__search", "invalid_arguments", "bad")).toBeNull();
+  expect(observe("voxloom_admin.update_agent", "admin_invalid_arguments", "bad")).toBeNull();
+  expect(observe("voxloom_admin.invoke", "host_capability_failed", "Host capability operation failed")).toBeNull();
+  expect(observe("voxloom_admin.invoke", "x", "boom")).toBeNull();
+  expect(observe("agent_self.update_config", "self_invalid_input", "bad")).toBeNull();
+  expect(observe("agent_self.update_config", "self_stale_revision", "stale")).toBeNull();
   expect(observe("docs__search", "mcp_tool_failed", "invalid argument: question")).toBeNull();
   expect(observe("docs__search", "mcp_tool_failed", "缺少必填参数 question")).toBeNull();
   expect(observe("write_file", "process_execution_failed", "ENOENT 404 not found")).toBeNull();
@@ -63,7 +68,7 @@ test("target resolution: mcp, web host, knowledge, machine, capability", () => {
   expect(observe("knowloom__query", "mcp_tool_failed", "404", { arguments: { kb_id: "kb-1" } })?.target).toMatchObject({ kind: "knowledge", id: "kb-1" });
   expect(observe("list_kbs", "x", "timeout")?.target).toMatchObject({ kind: "knowledge", id: "knowloom" });
   expect(observe("machines.exec", "x", "timeout", { arguments: { machineId: "m1" } })?.target).toMatchObject({ kind: "machine", id: "m1" });
-  expect(observe("voxloom_admin.list_users", "x", "boom")?.target).toMatchObject({ kind: "capability", id: "voxloom_admin.list_users" });
+  expect(observe("voxloom_admin.list_users", "x", "503")?.target).toMatchObject({ kind: "capability", id: "voxloom_admin.list_users" });
 });
 
 test("arguments come from model.tool.request.completed by call id, and secrets are masked in the excerpt", () => {

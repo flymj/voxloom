@@ -311,6 +311,7 @@ export class MemoryService {
       entries: store.memory().listVisible(now, ["active"]), retrieval,
       outcomes: input.outcomes === true ? new OutcomeMemory(store).activeFailures(now) : [],
       senderId: input.senderId, now, allowSensitive: input.allowSensitive, retrievalMode: input.mode,
+      includeRecentObservations: first.kind === "personal",
       ...(personStore === null ? {} : { personEntries: personStore.memory().listVisible(now, ["active"]) }),
     });
     return { plan, store, personStore, port: () => new ForegroundMemoryInjection(store.memoryInjections(), plan, personStore, () => this.#now()) };
@@ -331,6 +332,28 @@ export class MemoryService {
         .sort((a, b) => b.updatedAt - a.updatedAt || a.candidateId.localeCompare(b.candidateId)).slice(0, limit);
       const usage = memory.usageCounts(entries.map(entry => entry.candidateId));
       return { entries: entries.map(entry => entryView(entry, at, usage.get(entry.candidateId))), forgetEpoch: memory.forgetEpoch() };
+    });
+  }
+
+  /** Same ordering and filtering as {@link list}, with full (bounded) content for owner-facing inspection and inline editing. */
+  listDetails(scope: MemoryScope, input: { status?: "active" | "pending" | "all"; limit?: number } = {}): { entries: PersonalMemoryDetail[]; forgetEpoch: number } {
+    const status = input.status ?? "active";
+    if (!["active", "pending", "all"].includes(status)) throw new PersonalMemoryError("invalid_arguments", "status must be active, pending or all.");
+    const limit = input.limit ?? LIST_DEFAULT;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > LIST_MAX) throw new PersonalMemoryError("invalid_arguments", `limit must be 1-${LIST_MAX}.`);
+    if (this.#personAbsent(scope)) return { entries: [], forgetEpoch: 0 };
+    const store = this.open(scope);
+    return this.#guard(() => {
+      const memory = store.memory();
+      const at = this.#now();
+      const statuses: MemoryStatus[] = status === "all" ? ["active", "pending", "retired"] : [status];
+      const entries = memory.list().filter(entry => statuses.includes(entry.status) && (entry.expiresAt === null || entry.expiresAt > at))
+        .sort((a, b) => b.updatedAt - a.updatedAt || a.candidateId.localeCompare(b.candidateId)).slice(0, limit);
+      const usage = memory.usageCounts(entries.map(entry => entry.candidateId));
+      return {
+        entries: entries.map(entry => ({ ...entryView(entry, at, usage.get(entry.candidateId)), content: entry.content.slice(0, 8_000) })),
+        forgetEpoch: memory.forgetEpoch(),
+      };
     });
   }
 
@@ -492,6 +515,34 @@ export class MemoryService {
         if (entry !== null && entry.status === "active") hits.push({ ...entryView(entry, this.#now(), store.memory().usageCounts([entry.candidateId]).get(entry.candidateId)), score: hit.score });
       }
       return { hits };
+    });
+  }
+
+  /** Edits an active or pending personal memory entry's text with secret, permission, person-scope and CAS revision checks. */
+  edit(scope: MemoryScope, candidateId: string, input: { content: string; expectedRevision?: number }): PersonalMemoryReceipt {
+    const body = typeof input.content === "string" ? input.content.normalize("NFKC").trim() : "";
+    if (body === "" || body.length > REMEMBER_MAX) throw new PersonalMemoryError("invalid_arguments", `content must be 1-${REMEMBER_MAX} characters.`);
+    if (secretRules(body, body).length > 0) throw new PersonalMemoryError("secret_detected", "内容像是密钥或令牌，未保存。");
+    const decision = decideActivation({
+      source: "explicit_remember", scope: "group", proposerRole: "steward", governance: "personal", isOwner: true, body,
+    });
+    if (decision.outcome === "reject") {
+      throw new PersonalMemoryError("permission_statement", "授权、权限或凭证类的内容不会被记住，授权需要在当下明确给出。");
+    }
+    const resolved = this.locate(scope, candidateId);
+    if (resolved.kind === "person" && classifyPersonText(body) === null) {
+      throw new PersonalMemoryError("person_scope_refused", "跨 Agent 个人资料只保留关于你本人的非敏感偏好或身份信息；如需修改为仅当前 Agent 的记忆，请删除后在本 Agent 记忆中重新添加。");
+    }
+    const { store, accountId } = this.#owned(resolved);
+    return this.#guard(() => {
+      const entry = this.#fetch(store, candidateId);
+      this.#checkRevision(entry, input.expectedRevision);
+      const title = Array.from(body.replace(/\s+/gu, " ")).slice(0, 60).join("");
+      const actor = this.#actor(accountId);
+      const now = this.#now();
+      if (entry.status === "pending") return this.#receipt(store, store.memory().editPending(candidateId, entry.revision, title, body, actor, now));
+      if (entry.status === "active") return this.#receipt(store, store.memory().editActive(candidateId, entry.revision, title, body, actor, now));
+      throw new PersonalMemoryError("invalid_state", "这条记忆当前的状态不能编辑。");
     });
   }
 

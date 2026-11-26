@@ -281,9 +281,21 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
     if (extra !== undefined) return fail("invalid_arguments", "invoke takes tool and args only.");
     const { tool, args } = rawArgs;
     if (typeof tool !== "string" || tool === "" || tool.length > 64) return fail("invalid_arguments", "tool must be a tool name from search.");
-    if (args !== undefined && !isRecord(args)) return fail("invalid_arguments", "args must be an object.");
+    let parsedArgs: Record<string, unknown> = {};
+    if (typeof args === "string") {
+      const trimmed = args.trim();
+      if (trimmed !== "") {
+        let decoded: unknown;
+        try { decoded = JSON.parse(trimmed); } catch { return fail("invalid_arguments", "args string must be valid JSON."); }
+        if (!isRecord(decoded)) return fail("invalid_arguments", "args must be a JSON object.");
+        parsedArgs = decoded;
+      }
+    } else if (args !== undefined) {
+      if (!isRecord(args)) return fail("invalid_arguments", "args must be an object.");
+      parsedArgs = args;
+    }
     if (DISCOVERY_TOOLS.has(tool) || !specs.has(tool)) return fail("unknown_tool", "未知的账号管理工具；先用 search 查找。");
-    return await run(tool, args ?? {}, signal, true);
+    return await run(tool, parsedArgs, signal, true);
   };
 
   return {

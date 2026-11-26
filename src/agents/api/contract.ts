@@ -4,7 +4,7 @@
  */
 export const AGENT_API_PATH = "/api/agent/v1";
 export const AGENT_API_VERSION = { major: 1, revision: 4 } as const;
-export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, changeFields: true, activity: true, models: true, providers: true, schedules: true, chatTimeline: true, steer: true, deliverySteer: true, a2aImport: true, a2aInvites: true, mcpOAuth: true, accountEvents: true, modelExecutorState: true, groups: true, groupMemory: true, groupFiles: true, runImages: true, agentPlacement: true, managedCloudParents: true, qcaOutbound: true } as const;
+export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, changeFields: true, activity: true, models: true, providers: true, schedules: true, chatTimeline: true, steer: true, deliverySteer: true, a2aImport: true, a2aInvites: true, mcpOAuth: true, accountEvents: true, modelExecutorState: true, groups: true, groupMemory: true, personalMemory: true, groupFiles: true, runImages: true, agentPlacement: true, managedCloudParents: true, qcaOutbound: true } as const;
 
 export const AGENT_API_ROUTES = [
   { method: "GET", path: "/meta", auth: false },
@@ -86,6 +86,11 @@ export const AGENT_API_ROUTES = [
   { method: "GET", path: "/agents/:ownerAccountId/:agentId/groups/:groupId/memory", auth: true },
   { method: "PUT", path: "/agents/:ownerAccountId/:agentId/groups/:groupId/memory", auth: true },
   { method: "POST", path: "/agents/:ownerAccountId/:agentId/groups/:groupId/forget", auth: true },
+  { method: "GET", path: "/agents/:ownerAccountId/:agentId/memories", auth: true },
+  { method: "POST", path: "/agents/:ownerAccountId/:agentId/memories", auth: true },
+  { method: "PUT", path: "/agents/:ownerAccountId/:agentId/memories/:candidateId", auth: true },
+  { method: "DELETE", path: "/agents/:ownerAccountId/:agentId/memories/:candidateId", auth: true },
+  { method: "POST", path: "/agents/:ownerAccountId/:agentId/memories/:candidateId/confirm", auth: true },
   { method: "PUT", path: "/agents/:ownerAccountId/:agentId/memories/:candidateId/shareable", auth: true },
   { method: "POST", path: "/a2a/preview", auth: true },
   { method: "GET", path: "/a2a-invites", auth: true },

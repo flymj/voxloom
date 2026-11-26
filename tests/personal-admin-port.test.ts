@@ -340,3 +340,12 @@ test("an owner-interactive chat door turns create/delete into lifecycle proposal
   // The answering Agent still cannot delete itself.
   expect(await port.invoke("delete_agent", { ref: "alice/current", expectedRevision: 2 }, signal())).toMatchObject({ ok: false, code: "agent_in_use" });
 });
+
+test("invoke accepts args either as an object or as a JSON object string (for OpenAI strict schemas)", async () => {
+  const { port, log } = harness();
+  const res = await port.invoke("invoke", { tool: "update_agent", args: JSON.stringify({ ref: "alice/a1", expectedRevision: 1, name: "flyclaw", dryRun: true }) }, signal());
+  expect(res).toMatchObject({ ok: true });
+  expect(log.tenant).toEqual(["update_agent"]);
+  expect(await port.invoke("invoke", { tool: "update_agent", args: "{not-json" }, signal())).toMatchObject({ ok: false, code: "invalid_arguments" });
+  expect(await port.invoke("invoke", { tool: "update_agent", args: "[1,2]" }, signal())).toMatchObject({ ok: false, code: "invalid_arguments" });
+});

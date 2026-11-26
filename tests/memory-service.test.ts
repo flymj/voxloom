@@ -67,14 +67,28 @@ describe("delegation per scope", () => {
     const done = service.remember(personal(), { text: "我们用 pnpm 而不是 npm", idempotencyKey: "k" });
     const id = idOf(done);
     expect(service.list(personal()).entries.map(e => e.candidateId)).toEqual([id]);
+    expect(service.listDetails(personal()).entries[0]?.content).toBe("我们用 pnpm 而不是 npm");
     expect(service.get(personal(), id).content).toBe("我们用 pnpm 而不是 npm");
-    expect(service.recall(personal(), { query: "pnpm" }).hits.map(h => h.candidateId)).toEqual([id]);
-    const retired = service.retire(personal(), id, 1);
+    const edited = service.edit(personal(), id, { content: "我们统一使用 bun 管理依赖", expectedRevision: 1 });
+    expect(edited.revision).toBe(2);
+    expect(service.get(personal(), id).content).toBe("我们统一使用 bun 管理依赖");
+    expect(code(() => service.edit(personal(), id, { content: "conflict", expectedRevision: 1 }))).toBe("revision_conflict");
+    expect(service.recall(personal(), { query: "bun" }).hits.map(h => h.candidateId)).toEqual([id]);
+    const retired = service.retire(personal(), id, 2);
     expect(retired.status).toBe("retired");
     expect(service.restore(personal(), id).status).toBe("active");
     expect(service.forget(personal(), id).forgotten).toBe(1);
     expect(code(() => service.get(personal(), id))).toBe("not_found");
     expect(service.metrics(personal()).profile).toBeDefined();
+  });
+
+  test("edit on person scope enforces person admission and rejects assistant-naming or secrets", () => {
+    const { service } = setup();
+    const id = idOf(service.remember(person(), { text: "请叫我小罗" }));
+    expect(code(() => service.edit(personal(), id, { content: "用户希望助手自称 flyclaw" }))).toBe("person_scope_refused");
+    expect(code(() => service.edit(personal(), id, { content: "我的密钥 sk-abcdefghijklmnopqrstuvwx1234" }))).toBe("secret_detected");
+    expect(service.edit(personal(), id, { content: "请叫我老罗", expectedRevision: 1 }).revision).toBe(2);
+    expect(service.get(person(), id).content).toBe("请叫我老罗");
   });
 
   test("a person scope remember writes the cross-Agent store, typed and owner-subject, not the Agent store", () => {
@@ -208,5 +222,32 @@ describe("plan", () => {
     service.forget(person(), id);
     expect(own.memory().forgetEpoch()).toBe(before[0]! + 1);
     expect(bobs.memory().forgetEpoch()).toBe(before[1]!);
+  });
+
+  test("personal plans inject recent active Agent observations every turn and deduplicate retrieval against profile", () => {
+    const { service } = setup();
+    const store = service.open(personal());
+    const created = store.memory().create({
+      origin: "extractor",
+      sourceRuntimeRunId: "req-note#note:1",
+      kind: "convention",
+      installationKind: "direct",
+      title: "代号",
+      content: "本 Agent 对外代号是 flyclaw。",
+      factType: "preference",
+      learning: { sourceForgetEpoch: store.memory().forgetEpoch() },
+      activate: { tier: "observation" },
+      createdAt: clock,
+    });
+    expect(created.outcome).toBe("created");
+    // Unrelated query (no FTS keyword match): observation is still injected into MEMORY_PROFILE.
+    const unrelated = run(service, [personal(), person()], { query: "今天天气怎么样" });
+    expect(unrelated.rechecked.sections.join("\n")).toContain("本 Agent 对外代号是 flyclaw。");
+    expect(unrelated.rechecked.sections.join("\n")).toContain("（未经确认的观察）");
+    // Matching query: appears once in MEMORY_PROFILE, not duplicated in MEMORY_RETRIEVAL.
+    const matching = run(service, [personal(), person()], { query: "flyclaw 代号是什么" });
+    const joined = matching.rechecked.sections.join("\n");
+    expect(joined.split("本 Agent 对外代号是 flyclaw。").length - 1).toBe(1);
+    expect(matching.rechecked.sections.some(s => s.startsWith("MEMORY_RETRIEVAL"))).toBe(false);
   });
 });
