@@ -311,7 +311,7 @@ async function deployGate(options: {
   return {
     status: result.status,
     output: result.stdout + result.stderr,
-    pushed: log.includes("git push alibaba HEAD:master"),
+    pushed: log.includes("git push origin HEAD:main"),
     remoteBuilds: log.split("\n").filter((line) => line.startsWith("ssh ") && line.includes("bash -s")).length,
   };
 }
