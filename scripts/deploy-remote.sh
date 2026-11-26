@@ -14,7 +14,7 @@ REMOTE_TMPDIR="${VOXLOOM_REMOTE_TMPDIR:-/home/flymj/tmp}"
 BUN_VERSION="${VOXLOOM_BUILD_BUN_VERSION:-1.3.14}"
 # Use an independent clean checkout through VOXLOOM_REMOTE_AERIE_DIR when the
 # operator checkout has untracked work. Never clean/reset that checkout.
-PIN_AERIE="${VOXLOOM_DEPLOY_AERIE_REVISION:-0e189f77aa2e4c3a6ef8b88541a5d7a9d12cfea6}"
+PIN_AERIE="${VOXLOOM_DEPLOY_AERIE_REVISION:-dd6fbbf46f69f1259a25f4190c267e91229df8d2}"
 REQUIRED_RUNTIME="${VOXLOOM_DEPLOY_RUNTIME_REVISION:-077e99fa5857ab161d312d822ed4ad2a579a28b2}"
 SSH_OPTS="-o ConnectTimeout=15 -o ControlPath=none -o ServerAliveInterval=10"
 
@@ -63,8 +63,8 @@ chmod +x "${REMOTE_TMPDIR}/knowloom-contract-probe.sh"
 "${REMOTE_TMPDIR}/knowloom-contract-probe.sh" "${REMOTE_DATA_DIR}"
 EOF
 
-info "step 3/7 — push to alibaba"
-git push alibaba HEAD:master
+info "step 3/7 — push to origin"
+git push origin HEAD:main
 
 # A parallel session can push between the local verify and the remote pull. The
 # target checkouts used to absorb that silently, so the deployed triple was
