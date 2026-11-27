@@ -16,6 +16,12 @@ function clipPreview(text: string, max = 120): string {
   return chars.length > max ? `${chars.slice(0, max).join("")}…` : chars.join("");
 }
 
+/** Short single-line title derived from the first non-empty line of a routine's message. */
+export function scheduleTitle(message: string, max = 80): string {
+  const firstLine = message.split(/\r?\n/u).map(line => line.replace(/^\s*(?:#+\s*|[-*•]\s*)/u, "").trim()).find(line => line !== "") ?? "";
+  return clipPreview(firstLine, max);
+}
+
 function checkedScheduleMessage(raw: unknown): string {
   const message = requireString(raw, "message", 1, SCHEDULE_MESSAGE_MAX);
   if (message.trim() === "" || !message.isWellFormed() || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(message)) {
@@ -54,6 +60,7 @@ export function schedulePayload(record: ScheduleRecord, store: PersonalScheduleS
     ref: `${record.ownerAccountId}/${record.agentId}`,
     ownerAccountId: record.ownerAccountId,
     agentId: record.agentId,
+    title: scheduleTitle(record.message),
     summary: describeSchedule(record),
     message: record.message,
     schedule: record.schedule,

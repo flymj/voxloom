@@ -3,7 +3,7 @@ import { normalizeRoutineSchedule, routineScheduleDefinitionSchema } from "../..
 import { personalScheduleMessageSchema } from "../../accounts/personal-tools/http-contract.ts";
 import { fallbackAgentThreadId } from "../../accounts/personal-tools/api-conversation.ts";
 import { PersonalScheduleError, SCHEDULE_MIN_INTERVAL_SECONDS } from "../../accounts/personal-tools/schedule-store.ts";
-import { schedulePayload } from "../../control/schedule-tools.ts";
+import { schedulePayload, scheduleTitle } from "../../control/schedule-tools.ts";
 import { QcaOutboundError } from "../../accounts/personal-tools/qca-outbound.ts";
 import { agentCallInvocationSchema, AgentCallError } from "../../accounts/personal-tools/agent-call-protocol.ts";
 import type { PersonalToolsService } from "../../accounts/personal-tools/service.ts";
@@ -59,6 +59,7 @@ export interface AgentApiScheduleRow {
   scheduleId: string;
   ownerAccountId: string;
   agentId: string;
+  title?: string;
   summary: string;
   enabled: boolean;
   revision: number;
@@ -526,6 +527,7 @@ export class AgentApiHttp {
           scheduleId: row.scheduleId,
           ownerAccountId: row.ownerAccountId,
           agentId: row.agentId,
+          title: scheduleTitle(row.message),
           summary: describeSchedule(row),
           enabled: row.enabled,
           revision: row.revision,

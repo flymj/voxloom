@@ -2426,6 +2426,9 @@
       "conversation",
       "task_page"
     ],
+    "optionalRowKeys": [
+      "title"
+    ],
     "patchFields": [
       "enabled",
       "expectedRevision",

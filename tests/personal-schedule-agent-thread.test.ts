@@ -242,6 +242,7 @@ test("agent_thread routine runs write to conversation runs, enforce attention_po
     scheduleId: sched.scheduleId,
     ownerAccountId: agent.ownerAccountId,
     agentId: agent.agentId,
+    title: "periodic check",
     summary: expect.any(String),
     enabled: true,
     revision: 1,

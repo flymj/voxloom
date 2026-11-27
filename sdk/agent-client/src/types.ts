@@ -995,6 +995,8 @@ export interface ScheduleInfo {
   scheduleId: string;
   ownerAccountId: string;
   agentId: string;
+  /** Short single-line title from the routine's message; absent on older servers. */
+  title?: string;
   summary: string;
   enabled: boolean;
   revision: number;

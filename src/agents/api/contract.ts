@@ -233,6 +233,7 @@ export const AGENT_API_SCHEDULES = {
   patchFields: ["enabled", "expectedRevision", "message", "schedule"],
   deleteQuery: ["agentId", "expectedRevision"],
   rowKeys: ["agentId", "destination", "enabled", "lastDeliveryOutcome", "nextRunAt", "ownerAccountId", "revision", "scheduleId", "summary"],
+  optionalRowKeys: ["title"],
   destinationKinds: ["agent_thread", "conversation", "task_page"],
 } as const;
 export const AGENT_API_LIBRARY_SKILLS = { rowKeys: ["description", "level", "name"], levels: ["read", "write", "high"] } as const;
