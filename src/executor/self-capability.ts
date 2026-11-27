@@ -1,6 +1,7 @@
 import { GROUP_FILE_OPERATIONS, MEMORY_OPERATIONS, groupShareResultSchema, memoryGetResultSchema, memoryNoteResultSchema, memorySearchResultSchema, ownerMessageResultSchema, twinContextResultSchema } from "../accounts/personal-tools/self-protocol.ts";
 import { inProcess } from "@aerie/agent-core";
 import type { ZodError } from "zod";
+import { SCHEDULE_MIN_INTERVAL_SECONDS } from "../accounts/personal-tools/schedule-store.ts";
 import { DINGTALK_MESSAGE_OPERATIONS, dingTalkMessageResultSchema } from '../accounts/personal-tools/dingtalk-message-protocol.ts';
 import {
   MCP_OPERATIONS, SCHEDULE_OPERATIONS, SELF_ERROR_CODES, lifecycleProposalResultSchema, mcpListResultSchema, mcpToolsResultSchema, scheduleResultSchemas, selfDescribeResultSchema, selfInvocationSchema, selfUpdateConfigResultSchema,
@@ -168,7 +169,7 @@ const SCHEDULE_SCHEMA = {
   properties: {
     kind: { type: "string", enum: ["once", "interval", "daily", "weekly"] },
     at: { type: "string", minLength: 1, maxLength: 64 },
-    everySeconds: { type: "integer", minimum: 60, maximum: 365 * 86_400 },
+    everySeconds: { type: "integer", minimum: SCHEDULE_MIN_INTERVAL_SECONDS, maximum: 365 * 86_400 },
     startAt: { type: "string", minLength: 1, maxLength: 64 },
     time: { type: "string", pattern: "^(?:[01]\\d|2[0-3]):[0-5]\\d$" },
     daysOfWeek: { type: "array", minItems: 1, maxItems: 7, items: { type: "integer", minimum: 0, maximum: 6 } },

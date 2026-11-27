@@ -28,6 +28,15 @@ test('personal default is persistent but never overlaps a group or unknown chann
   expect(scope({installation:null})).not.toEqual(personal);
 });
 
+test('Agent peer runs keep their own writable workspace apart from the foreground conversation', () => {
+  const foreground = { provider: 'mcp' as const, connectionScope: 'mcp:desktop', conversationId: 'api:agent', messageId: 'person' };
+  const peer = { provider: 'agent' as const, connectionScope: 'agent:lead', conversationId: 'lead', messageId: 'call-1' };
+  const peerScope = scope({ source: peer, installation: null });
+  expect(peerScope).not.toEqual(scope({ source: foreground, installation: null }));
+  expect(peerScope).toEqual(scope({ source: { ...peer, messageId: 'call-2' }, installation: null }));
+  expect(peerScope).not.toEqual(scope({ source: { ...peer, connectionScope: 'agent:other', conversationId: 'other' }, installation: null }));
+});
+
 test('an unresolved routine uses its stable schedule source, not the global personal root', () => {
   const routine = {provider:'routine' as const,connectionScope:'routine:schedule',conversationId:'account',messageId:'first'};
   expect(scope({source:routine,installation:null})).toEqual(scope({source:{...routine,messageId:'second'},installation:null}));

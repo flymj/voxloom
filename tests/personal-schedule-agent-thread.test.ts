@@ -234,7 +234,7 @@ test("agent_thread routine runs write to conversation runs, enforce attention_po
     return { status: res.status, body: (await res.json().catch(() => null)) as Record<string, any> | null };
   };
   expect((await api(USAGE_TOKEN, "GET", "/schedules")).body?.code).toBe("scope_required");
-  expect((await api(MGMT_TOKEN, "POST", "/schedules")).status).toBe(405);
+  expect((await api(USAGE_TOKEN, "POST", "/schedules")).body?.code).toBe("scope_required");
   expect((await api(MGMT_TOKEN, "GET", "/schedules?bad=1")).status).toBe(400);
 
   const listedSchedules = await sdk.schedules!();
@@ -319,7 +319,7 @@ test("agent_thread routine runs write to conversation runs, enforce attention_po
   expect(holdDone.status).toBe("cancelled");
   expect(service.schedules().occurrence(sched.scheduleId, t5)?.deliveryOutcome).toBe("fallback:run_cancelled");
 
-  // 7. GET /conversations/:id/runs returns both interactive & routine runs cleanly.
+  // 7. GET /conversations/:id/runs returns interactive & routine runs, omitting raw routine prompt text from turn.input.
   const history = await sdk.conversationRuns!(convId);
   expect(history.runs.map(turn => turn.run.taskId)).toEqual(expect.arrayContaining([
     initialView.taskId,
@@ -329,4 +329,34 @@ test("agent_thread routine runs write to conversation runs, enforce attention_po
     run4.request.requestId,
     userTurnDuringRoutine.taskId,
   ]));
+  const byId = new Map(history.runs.map(turn => [turn.run.taskId, turn]));
+  expect(byId.get(initialView.taskId)).toMatchObject({ input: "hello thread" });
+  expect(byId.get(initialView.taskId)?.origin).toBeUndefined();
+  expect(byId.get(userTurnDuringRoutine.taskId)).toMatchObject({ input: "user message while routine runs" });
+  expect(byId.get(userTurnDuringRoutine.taskId)?.origin).toBeUndefined();
+  for (const routineRunId of [run1.request.requestId, run2.request.requestId, run3.request.requestId, run4.request.requestId]) {
+    expect(byId.get(routineRunId)).toMatchObject({ input: "", origin: "routine" });
+  }
+
+  // 8. A thread started solely by a routine must not leak the raw routine prompt into GET /conversations title.
+  const routineOnlyConvId = "thread-routine-only";
+  const routineOnlySched = service.schedules().create({
+    userId: USER_A,
+    ownerAccountId: agent.ownerAccountId,
+    agentId: agent.agentId,
+    message: "SECRET_ROUTINE_PROMPT_TEXT",
+    schedule: { kind: "once", at: new Date(Date.now() + 60_000).toISOString(), timezone: "UTC" },
+    destination: { kind: "agent_thread", conversationId: routineOnlyConvId },
+    createdFromRequestId: initialView.taskId,
+    now: Date.now(),
+  });
+  const dueOnly = service.schedules().get(USER_A, routineOnlySched.scheduleId)!.nextRunAt!;
+  service.schedules().materializeDue(dueOnly);
+  const routineOnlyRun = await service.admitScheduledTask(USER_A, { scheduleId: routineOnlySched.scheduleId, scheduledFor: dueOnly, agent, input: "SECRET_ROUTINE_PROMPT_TEXT" });
+  await waitRunTerminal(sdk, routineOnlyRun.request.requestId);
+  const routineOnlyRow = (await sdk.conversations!()).find(item => item.id === routineOnlyConvId);
+  expect(routineOnlyRow?.title).toBe("");
+  const routineOnlyHistory = await sdk.conversationRuns!(routineOnlyConvId);
+  expect(routineOnlyHistory.runs).toHaveLength(1);
+  expect(routineOnlyHistory.runs[0]).toMatchObject({ input: "", origin: "routine" });
 });

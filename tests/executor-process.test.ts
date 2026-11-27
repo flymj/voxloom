@@ -737,6 +737,25 @@ test("a live writer fences the stable workspace across different Runtime session
   const next = await dispatch("b".repeat(64)); expect((await finalOf(f, next.runRef)).status).toBe("completed");
 }, 240_000);
 
+test("foreground chat can dispatch while an Agent exchange is still running", async () => {
+  const { personalWorkspaceScope } = await import("../src/accounts/personal-tools/workspace-scope.ts");
+  const slow = { hold: true };
+  const f = await fixture({ script: [], slow });
+  const scope = { accountId: "owner", agent: { ownerAccountId: "owner", agentId: "agent", revision: 1 }, installation: null };
+  const dispatch = (provider: "agent" | "mcp", key: string) => f.server.dispatchRun({
+    input: f.input({ requestedCapabilities: ["read", "write"] }), personal: f.personal(), session: { key },
+    workspace: personalWorkspaceScope({ ...scope, source: { provider, connectionScope: `${provider}:fixture`, conversationId: provider, messageId: key } }),
+  });
+  try {
+    const background = await dispatch("agent", "a".repeat(64));
+    await until(() => f.llm.log.requests > 0);
+    const foreground = await dispatch("mcp", "b".repeat(64));
+    slow.hold = false;
+    expect((await finalOf(f, foreground.runRef)).status).toBe("completed");
+    expect((await finalOf(f, background.runRef)).status).toBe("completed");
+  } finally { slow.hold = false; }
+}, 120_000);
+
 test("a parked question releases its workspace lease and resume reacquires it", async () => {
   const slow = { hold: false };
   const f = await fixture({ script: [], slow, bySession: {
