@@ -15,7 +15,7 @@ BUN_VERSION="${VOXLOOM_BUILD_BUN_VERSION:-1.3.14}"
 # Use an independent clean checkout through VOXLOOM_REMOTE_AERIE_DIR when the
 # operator checkout has untracked work. Never clean/reset that checkout.
 PIN_AERIE="${VOXLOOM_DEPLOY_AERIE_REVISION:-dd6fbbf46f69f1259a25f4190c267e91229df8d2}"
-REQUIRED_RUNTIME="${VOXLOOM_DEPLOY_RUNTIME_REVISION:-077e99fa5857ab161d312d822ed4ad2a579a28b2}"
+REQUIRED_RUNTIME="${VOXLOOM_DEPLOY_RUNTIME_REVISION:-0578f861a6c4b0d65fa5d61776f1b3ea397d5833}"
 SSH_OPTS="-o ConnectTimeout=15 -o ControlPath=none -o ServerAliveInterval=10"
 
 info() { printf '\033[1;34m[deploy]\033[0m %s\n' "$*"; }

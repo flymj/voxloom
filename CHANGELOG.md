@@ -8,6 +8,8 @@ when `--notes` is omitted.
 
 ## Unreleased
 
+- Update the FlyClaw Runtime release pin to `0578f861`.
+
 ## 0.1.7 - 2026-11-27
 
 - Update the FlyClaw Runtime release pin to `077e99fa`.
