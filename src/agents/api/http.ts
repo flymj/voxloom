@@ -1,4 +1,9 @@
 import { createHash } from "node:crypto";
+import { normalizeRoutineSchedule, routineScheduleDefinitionSchema } from "../../automation/schedule.ts";
+import { personalScheduleMessageSchema } from "../../accounts/personal-tools/http-contract.ts";
+import { fallbackAgentThreadId } from "../../accounts/personal-tools/api-conversation.ts";
+import { PersonalScheduleError, SCHEDULE_MIN_INTERVAL_SECONDS } from "../../accounts/personal-tools/schedule-store.ts";
+import { schedulePayload } from "../../control/schedule-tools.ts";
 import { QcaOutboundError } from "../../accounts/personal-tools/qca-outbound.ts";
 import { agentCallInvocationSchema, AgentCallError } from "../../accounts/personal-tools/agent-call-protocol.ts";
 import type { PersonalToolsService } from "../../accounts/personal-tools/service.ts";
@@ -429,15 +434,93 @@ export class AgentApiHttp {
           return json(result);
         }
       }
-      if (head === "schedules" && rest.length === 1) {
-        allow("GET");
+      if (head === "schedules" && rest.length <= 2) {
+        const method = request.method;
         if (principal.preset !== "management") throw new AgentApiError("scope_required", "This operation requires a management-preset credential.");
+        const store = this.options.service.schedules();
+        if (method !== "GET" || id !== undefined) {
+          try {
+            const now = Date.now();
+            const timing = (raw: unknown) => {
+              const parsed = routineScheduleDefinitionSchema.safeParse(raw);
+              if (!parsed.success) throw new AgentApiError("invalid_request", `Invalid schedule.${parsed.error.issues[0]?.path.join(".") || "kind"}.`);
+              if (parsed.data.kind === "interval" && parsed.data.everySeconds < SCHEDULE_MIN_INTERVAL_SECONDS) {
+                throw new AgentApiError("invalid_request", `schedule.everySeconds must be at least ${SCHEDULE_MIN_INTERVAL_SECONDS}.`);
+              }
+              try { return normalizeRoutineSchedule(parsed.data, now); }
+              catch { throw new AgentApiError("invalid_request", "Check the scheduled time and timezone."); }
+            };
+            const message = (raw: unknown) => {
+              const parsed = personalScheduleMessageSchema.safeParse(raw);
+              if (!parsed.success) throw new AgentApiError("invalid_request", "message must be non-empty text within the schedule limit.");
+              return parsed.data;
+            };
+            if (id === undefined) {
+              allow("POST");
+              queryOf(url, []);
+              const body = await this.body(request, ["agent", "message", "schedule", "idempotencyKey"]);
+              const ref = body.agent as { ownerAccountId?: unknown; agentId?: unknown } | undefined;
+              if (ref?.ownerAccountId !== principal.userId) throw new AgentApiError("not_found", "Agent not found.");
+              const agentId = requireString(ref.agentId, "agent.agentId", 1, 128);
+              const key = requireString(body.idempotencyKey, "idempotencyKey", 36, 36);
+              if (!/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/iu.test(key)) throw new AgentApiError("invalid_request", "idempotencyKey must be a UUID.");
+              const prompt = message(body.message);
+              const prefix = `desktop:${key}:`;
+              const command = prefix + createHash("sha256").update(JSON.stringify([agentId, prompt, body.schedule])).digest("hex");
+              const existing = store.findCreation(principal.userId, prefix);
+              if (existing !== null) {
+                if (existing.deleted || existing.schedule.createdFromRequestId !== command) throw new AgentApiError("idempotency_conflict", "This creation key has already been used.");
+                return json(schedulePayload(existing.schedule, store), 201);
+              }
+              const schedule = timing(body.schedule);
+              const agent = this.options.context(principal).agents.get(principal.userId, { ownerAccountId: principal.userId, agentId });
+              if (agent === null) throw new AgentApiError("not_found", "Agent not found.");
+              this.options.service.assertScheduleCreate(principal.userId, { ownerAccountId: principal.userId, agentId, revision: agent.revision });
+              const created = store.create({ userId: principal.userId, ownerAccountId: principal.userId, agentId, message: prompt, schedule,
+                destination: { kind: "agent_thread", conversationId: fallbackAgentThreadId(agentId) }, executionSource: { kind: "personal" }, createdFromRequestId: command, now });
+              return json(schedulePayload(created, store), 201);
+            }
+            if (method !== "GET" && method !== "PATCH" && method !== "DELETE") throw new AgentApiError("method_not_allowed", "GET, PATCH or DELETE is required.");
+            const existing = store.get(principal.userId, id);
+            if (existing === null) throw new AgentApiError("not_found", "Schedule not found.");
+            const params = queryOf(url, method === "DELETE" ? ["agentId", "expectedRevision"] : ["agentId"]).values;
+            if (params.has("agentId") && params.get("agentId") !== existing.agentId) throw new AgentApiError("not_found", "Schedule not found.");
+            if (method === "GET") return json(schedulePayload(existing, store));
+            if (method === "DELETE") {
+              this.options.service.assertScheduleGroupOwner(existing, principal.userId);
+              const revision = params.get("expectedRevision") ?? "";
+              store.remove(principal.userId, id, requireRevision(/^\d+$/u.test(revision) ? Number(revision) : null, "expectedRevision"), now);
+              return json(null);
+            }
+            const body = await this.body(request, ["expectedRevision", "message", "schedule", "enabled"]);
+            const current = store.get(principal.userId, id);
+            if (current === null) throw new AgentApiError("not_found", "Schedule not found.");
+            const rev = requireRevision(body.expectedRevision, "expectedRevision");
+            if (body.enabled !== undefined) {
+              if (typeof body.enabled !== "boolean" || body.message !== undefined || body.schedule !== undefined) throw new AgentApiError("invalid_request", "enabled must be a standalone boolean change.");
+              if (body.enabled) this.options.service.assertScheduleGroupOwner(current, principal.userId);
+              return json(schedulePayload(store.setEnabled(principal.userId, id, rev, body.enabled, now), store));
+            }
+            if (body.message === undefined && body.schedule === undefined) throw new AgentApiError("invalid_request", "message or schedule is required.");
+            this.options.service.assertScheduleGroupOwner(current, principal.userId);
+            const schedule = body.schedule === undefined ? undefined : timing(body.schedule);
+            return json(schedulePayload(store.update(principal.userId, id, rev, { ...(body.message === undefined ? {} : { message: message(body.message) }),
+              ...(schedule === undefined ? {} : { schedule }) }, now), store));
+          } catch (error) {
+            if (error instanceof PersonalScheduleError) {
+              if (error.code === "not_found") throw new AgentApiError("not_found", "Schedule not found.");
+              if (error.code === "stale") throw new AgentApiError("revision_conflict", "Schedule changed. Reload before editing.");
+              if (error.code === "schedule_limit") throw new AgentApiError("invalid_request", "The account has reached its schedule limit.");
+              throw new AgentApiError("invalid_request", "The schedule or requested change is invalid.");
+            }
+            throw error;
+          }
+        }
         const query = queryOf(url, ["agentId"]).values;
         const agentId = query.get("agentId");
         if (agentId !== undefined && (agentId === "" || agentId.length > 128 || agentId.includes("\u0000"))) {
           throw new AgentApiError("invalid_request", "agentId must be a non-empty identifier.");
         }
-        const store = this.options.service.schedules();
         const rows = store.list(principal.userId).filter(row => agentId === undefined || row.agentId === agentId);
         const schedules: AgentApiScheduleRow[] = rows.map(row => ({
           scheduleId: row.scheduleId,
@@ -890,11 +973,12 @@ export class AgentApiHttp {
       if (conversations.length >= limit) break;
       const newest = runs[0]!, oldest = runs[runs.length - 1]!;
       const latestInteractive = runs.find(run => run.source.provider !== "routine");
-      const first = await service.task(principal.userId, oldest.requestId);
-      const busyView = latestInteractive === undefined ? null : (latestInteractive === oldest ? first : await service.task(principal.userId, latestInteractive.requestId));
+      const firstInteractive = runs.findLast(run => run.source.provider !== "routine");
+      const first = firstInteractive === undefined ? null : await service.task(principal.userId, firstInteractive.requestId);
+      const busyView = latestInteractive === undefined ? null : (latestInteractive === firstInteractive ? first : await service.task(principal.userId, latestInteractive.requestId));
       conversations.push({
         id, agent: { ownerAccountId: oldest.agent.ownerAccountId, agentId: oldest.agent.agentId },
-        title: [...stripRenderedContext(first.input)].slice(0, AGENT_API_LIMITS.conversationTitleMaxChars).join(""),
+        title: first === null ? "" : [...stripRenderedContext(first.input)].slice(0, AGENT_API_LIMITS.conversationTitleMaxChars).join(""),
         runCount: runs.length, createdAt: oldest.createdAt, lastActivityAt: newest.createdAt,
         busy: busyView !== null && !isTerminalTask(busyView.status),
       });
@@ -908,12 +992,19 @@ export class AgentApiHttp {
     const limit = pageLimit(url);
     const requests = service.apiConversationRequests(principal.userId, AGENT_API_LIMITS.conversationScanRuns, id, { includeRoutine: true });
     if (requests.length === 0) throw new AgentApiError("not_found", "Conversation not found.");
-    const runs: Array<{ input: string; run: Record<string, unknown>; progress?: ReturnType<PersonalToolsService["chatProgress"]>; steers?: ReturnType<PersonalToolsService["chatSteers"]> }> = [];
+    const runs: Array<{ input: string; run: Record<string, unknown>; origin?: "routine"; progress?: ReturnType<PersonalToolsService["chatProgress"]>; steers?: ReturnType<PersonalToolsService["chatSteers"]> }> = [];
     for (const request of requests.slice(0, limit).reverse()) {
       const view = await service.task(principal.userId, request.requestId);
       const progress = service.chatProgress(principal.userId, request.requestId);
       const steers = service.chatSteers(principal.userId, request.requestId);
-      runs.push({ input: stripRenderedContext(view.input), run: this.run(view, principal.userId), ...(progress.length === 0 ? {} : { progress }), ...(steers.length === 0 ? {} : { steers }) });
+      const routine = request.source.provider === "routine";
+      runs.push({
+        input: routine ? "" : stripRenderedContext(view.input),
+        run: this.run(view, principal.userId),
+        ...(routine ? { origin: "routine" as const } : {}),
+        ...(progress.length === 0 ? {} : { progress }),
+        ...(steers.length === 0 ? {} : { steers }),
+      });
     }
     const agent = requests[requests.length - 1]!.agent;
     return json({ conversation: { id, agent: { ownerAccountId: agent.ownerAccountId, agentId: agent.agentId } }, runs });

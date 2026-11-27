@@ -90,15 +90,23 @@ export const selfUpdateConfigArgsSchema = z.object({
 export type SelfConfigPatch = z.output<typeof selfConfigPatchSchema>;
 const scheduleId = z.string().uuid();
 const expectedRevision = z.number().int().positive();
+const scheduleTiming = z.preprocess((raw) => {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return raw;
+  // Strict tool transports encode omitted optional properties as null.
+  return Object.fromEntries(Object.entries(raw).filter(([, value]) => value !== null));
+}, routineScheduleDefinitionSchema.refine(
+  (value) => value.kind !== "interval" || value.everySeconds >= SCHEDULE_MIN_INTERVAL_SECONDS,
+  { path: ["everySeconds"], message: `at least ${SCHEDULE_MIN_INTERVAL_SECONDS} seconds` },
+));
 export const scheduleCreateArgsSchema = z.object({
   message: z.string().min(1).max(8_192),
-  schedule: z.record(z.string(), z.unknown()),
+  schedule: scheduleTiming,
   destination: z.enum(["task_page", "conversation", "initiator", "agent_thread"]).optional(),
 }).strict();
 export const scheduleUpdateArgsSchema = z.object({
   schedule_id: scheduleId, expected_revision: expectedRevision,
   patch: z.object({
-    message: z.string().min(1).max(8_192).optional(), schedule: z.record(z.string(), z.unknown()).optional(),
+    message: z.string().min(1).max(8_192).optional(), schedule: scheduleTiming.optional(),
     destination: z.enum(["task_page", "conversation", "initiator", "agent_thread"]).optional(),
   }).strict().refine(value => Object.values(value).some(entry => entry !== undefined), "empty_patch"),
 }).strict();
@@ -276,6 +284,8 @@ export type SelfDescribeResult = z.output<typeof selfDescribeResultSchema>;
 export type SkillsOperation = "info" | "list" | "install" | "enable";
 export const SKILLS_OPERATIONS = ["info", "list", "install", "enable"] as const;
 /** The Runtime's own host_skills.* tools, forwarded by the parent to the owner's worker. */
+import { routineScheduleDefinitionSchema } from "../../automation/schedule.ts";
+import { SCHEDULE_MIN_INTERVAL_SECONDS } from "./schedule-store.ts";
 export interface SkillsExecutionPort {
   invoke(operation: SkillsOperation, args: Record<string, unknown>, context: {
     signal: AbortSignal; deadlineAt: number | null; runId: string; callId: string;

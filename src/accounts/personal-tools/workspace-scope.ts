@@ -29,8 +29,10 @@ export function personalWorkspaceScope(input: {
       installation?.hostAccountId ?? null, installation?.installationId ?? null, input.partition ?? null]
     : source.provider === 'routine'
       ? ['routine', source.connectionScope, source.conversationId]
-      : source.provider === 'agent' && source.ingressContext !== undefined
-        ? ['inherited', source.ingressContext.installation, source.ingressContext.bindingEpoch]
+      : source.provider === 'agent'
+        ? source.ingressContext === undefined
+          ? ['agent', source.connectionScope, source.conversationId]
+          : ['inherited', source.ingressContext.installation, source.ingressContext.bindingEpoch]
         : ['personal'];
   return { version: 1, accountId: input.accountId, agentOwnerId: input.agent.ownerAccountId, agentId: input.agent.agentId,
     contextKey: createHash('sha256').update(JSON.stringify(input.scheduleId === undefined ? context : [...context, "schedule", input.scheduleId])).digest('hex') };

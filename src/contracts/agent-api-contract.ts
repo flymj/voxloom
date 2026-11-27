@@ -57,7 +57,7 @@ export function buildAgentApiContract() {
     activity: Object.fromEntries(Object.entries(AGENT_API_ACTIVITY).map(([key, value]) => [key, Array.isArray(value) ? [...value] : value])),
     models: { rowKeys: [...AGENT_API_MODELS.rowKeys], optionalRowKeys: [...AGENT_API_MODELS.optionalRowKeys], responseKeys: [...AGENT_API_MODELS.responseKeys], optionalResponseKeys: [...AGENT_API_MODELS.optionalResponseKeys], max: AGENT_API_MODELS.max },
     providers: { responseKeys: [...AGENT_API_PROVIDERS.responseKeys], rowKeys: [...AGENT_API_PROVIDERS.rowKeys], discoverStatuses: [...AGENT_API_PROVIDERS.discoverStatuses] },
-    schedules: { query: [...AGENT_API_SCHEDULES.query], rowKeys: [...AGENT_API_SCHEDULES.rowKeys], destinationKinds: [...AGENT_API_SCHEDULES.destinationKinds] },
+    schedules: AGENT_API_SCHEDULES,
     librarySkills: { rowKeys: [...AGENT_API_LIBRARY_SKILLS.rowKeys], levels: [...AGENT_API_LIBRARY_SKILLS.levels] },
     agentRowKeys: agentRowKeys(),
     agentRowOptionalKeys: ["a2aSummary", "entry", "mcpServers", "modelId", "modelSource", "ownerLabel", "publicProfile", "skills", "thinkingEffort", "workspaceCount"],

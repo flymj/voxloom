@@ -4,7 +4,7 @@
  */
 export const AGENT_API_PATH = "/api/agent/v1";
 export const AGENT_API_VERSION = { major: 1, revision: 4 } as const;
-export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, changeFields: true, activity: true, models: true, providers: true, schedules: true, chatTimeline: true, steer: true, deliverySteer: true, a2aImport: true, a2aInvites: true, mcpOAuth: true, accountEvents: true, modelExecutorState: true, groups: true, groupMemory: true, personalMemory: true, groupFiles: true, runImages: true, agentPlacement: true, managedCloudParents: true, qcaOutbound: true } as const;
+export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, changeFields: true, activity: true, models: true, providers: true, schedules: true, scheduleManagement: true, chatTimeline: true, steer: true, deliverySteer: true, a2aImport: true, a2aInvites: true, mcpOAuth: true, accountEvents: true, modelExecutorState: true, groups: true, groupMemory: true, personalMemory: true, groupFiles: true, runImages: true, agentPlacement: true, managedCloudParents: true, qcaOutbound: true } as const;
 
 export const AGENT_API_ROUTES = [
   { method: "GET", path: "/meta", auth: false },
@@ -108,6 +108,10 @@ export const AGENT_API_ROUTES = [
   { method: "GET", path: "/providers", auth: true },
   { method: "POST", path: "/providers/:providerId/discover", auth: true },
   { method: "GET", path: "/schedules", auth: true },
+  { method: "POST", path: "/schedules", auth: true },
+  { method: "GET", path: "/schedules/:id", auth: true },
+  { method: "PATCH", path: "/schedules/:id", auth: true },
+  { method: "DELETE", path: "/schedules/:id", auth: true },
   { method: "POST", path: "/mcp/:serverId/oauth/start", auth: true },
   { method: "GET", path: "/mcp/:serverId/oauth/status", auth: true },
 ] as const;
@@ -225,6 +229,9 @@ export const AGENT_API_PROVIDERS = {
 } as const;
 export const AGENT_API_SCHEDULES = {
   query: ["agentId"],
+  createFields: ["agent", "idempotencyKey", "message", "schedule"],
+  patchFields: ["enabled", "expectedRevision", "message", "schedule"],
+  deleteQuery: ["agentId", "expectedRevision"],
   rowKeys: ["agentId", "destination", "enabled", "lastDeliveryOutcome", "nextRunAt", "ownerAccountId", "revision", "scheduleId", "summary"],
   destinationKinds: ["agent_thread", "conversation", "task_page"],
 } as const;

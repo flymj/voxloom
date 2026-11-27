@@ -253,11 +253,11 @@ export class AutomationScheduler {
         }),
         instructions: writeScope === null ? [
           agent.instructions,
-          "This is a scheduled background routine. Complete one bounded read-only run and return a concise final result. Do not create schedules, change Agent configuration, request interactive approval, or send messages yourself; the host delivers the saved result to the approved destination.",
+          "This is a scheduled background routine. Complete one bounded read-only run and return a concise final result. Do not repeat or quote the scheduled task prompt in your response. Do not create schedules, change Agent configuration, request interactive approval, or send messages yourself; the host delivers the saved result to the approved destination.",
           ...(writeNote === null ? [] : [`定时任务的工作目录写入未生效：${writeNote}`]),
         ] : [
           agent.instructions,
-          "This is a scheduled background routine. Complete one bounded run and return a concise final result. You may read and modify files only inside the Agent working directories listed below; do not create schedules, change Agent configuration, request interactive approval, or send messages yourself; the host delivers the saved result to the approved destination.",
+          "This is a scheduled background routine. Complete one bounded run and return a concise final result. Do not repeat or quote the scheduled task prompt in your response. You may read and modify files only inside the Agent working directories listed below; do not create schedules, change Agent configuration, request interactive approval, or send messages yourself; the host delivers the saved result to the approved destination.",
           agentWorkspaceInstruction(writeScope, { gitHosts: effectiveGitHosts(this.#paths), taskId: job.jobId }),
           AUTHORIZED_CODING_AUTONOMY,
         ],

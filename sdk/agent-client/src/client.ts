@@ -287,6 +287,22 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
       const text = query.toString();
       return (await json<{ schedules: ScheduleInfo[] }>(`/schedules${text === "" ? "" : `?${text}`}`)).schedules;
     },
+    schedule: async (command) => {
+      const { agentId } = command;
+      if (command.operation === "create") {
+        const { ownerAccountId, message, schedule, idempotencyKey } = command;
+        return json("/schedules", { method: "POST", body: { agent: { ownerAccountId, agentId }, message, schedule, idempotencyKey } });
+      }
+      const query = new URLSearchParams({ agentId });
+      const path = `/schedules/${encodeURIComponent(command.scheduleId)}`;
+      if (command.operation === "get") return json(`${path}?${query}`);
+      if (command.operation === "delete") {
+        query.set("expectedRevision", String(command.revision));
+        return json(`${path}?${query}`, { method: "DELETE" });
+      }
+      return json(`${path}?${query}`, { method: "PATCH", body: { expectedRevision: command.revision,
+        ...(command.operation === "set_enabled" ? { enabled: command.enabled } : { message: command.message, schedule: command.schedule }) } });
+    },
     startMcpOAuth: async (serverId) => await json<McpOAuthStartResult>(`/mcp/${encodeURIComponent(serverId)}/oauth/start`, { method: "POST" }),
     mcpOAuthStatus: async (serverId) => await json<McpOAuthStatus>(`/mcp/${encodeURIComponent(serverId)}/oauth/status`),
     runActivity: async (id, opts = {}) => {

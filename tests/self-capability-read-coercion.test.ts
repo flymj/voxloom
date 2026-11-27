@@ -43,6 +43,15 @@ async function refusal(p: inProcess.HostCapabilityProvider, operation: string, a
   throw new Error("expected refusal");
 }
 
+test("schedule creation and updates report the failing interval field before dispatch", async () => {
+  const calls: Array<{ operation: string; args: Record<string, unknown> }> = [];
+  const p = provider(calls);
+  const schedule = { kind: "interval", everySeconds: 899 };
+  expect(issuesOf(await refusal(p, "schedule_create", { message: "inspect", schedule }))).toContainEqual(expect.objectContaining({ field: "schedule.everySeconds" }));
+  expect(issuesOf(await refusal(p, "schedule_update", { schedule_id: scheduleId, expected_revision: 1, patch: { schedule } }))).toContainEqual(expect.objectContaining({ field: "patch.schedule.everySeconds" }));
+  expect(calls).toEqual([]);
+});
+
 test("twin_context coerces the three production mangled shapes before validation", async () => {
   const calls: Array<{ operation: string; args: Record<string, unknown> }> = [];
   const p = provider(calls);

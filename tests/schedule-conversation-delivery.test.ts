@@ -287,7 +287,7 @@ test.each(['web', 'workbench', 'routine'] as const)('%s cannot choose conversati
 test('legacy conversation and scheduled conversation have separate unsupported reasons', async () => {
   const f = fixture();
   const legacy = { ...f.request, source: { ...f.request.source, installation: { installationId: 'installation', hostAccountId: A } } };
-  await expect(runScheduleOperation({ store: f.store, conversations: f.conversations, request: legacy, userId: A, requestId: 'legacy', operation: 'schedule_create', args: { message: 'm', schedule: {}, destination: 'conversation' }, now: NOW })).rejects.toMatchObject({
+  await expect(runScheduleOperation({ store: f.store, conversations: f.conversations, request: legacy, userId: A, requestId: 'legacy', operation: 'schedule_create', args: { message: 'm', schedule: { kind: 'interval', everySeconds: 900 }, destination: 'conversation' }, now: NOW })).rejects.toMatchObject({
     code: 'self_destination_unsupported', details: { reason: 'legacy_source', supported: ['task_page'] },
   });
   const scheduled = { ...f.request, source: { ...f.request.source, schedule: { scheduleId: randomUUID(), scheduledFor: NOW, userId: A } } };

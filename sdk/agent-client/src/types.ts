@@ -297,9 +297,9 @@ export interface ConversationInfo {
   busy: boolean;
 }
 
-/** One turn of a conversation: what the user typed and the run that answered. */
+/** One turn of a conversation: what the user typed (empty for a scheduled routine run) and the run that answered. */
 export interface ChatProgressNote { id: string; at: number; text: string }
-export interface ConversationTurn { input: string; run: RunView; progress?: ChatProgressNote[]; steers?: ChatProgressNote[] }
+export interface ConversationTurn { input: string; run: RunView; origin?: "user" | "routine"; progress?: ChatProgressNote[]; steers?: ChatProgressNote[] }
 
 /** Owner-visible delivery metadata for Agent API chat, without a message body or any tool data. */
 export interface AgentExchange {
@@ -783,6 +783,7 @@ export interface AgentBackend {
   discoverProvider?(providerId: string): Promise<ProviderDiscoverResult>;
   /** Active schedules for the caller (`capabilities.schedules`; see supportsSchedules). Management-preset key. */
   schedules?(options?: { agentId?: string }): Promise<ScheduleInfo[]>;
+  schedule?(command: ScheduleCommand): Promise<ScheduleDetail | null>;
   /** Starts a localhost PKCE OAuth browser authorization flow for an already-added OAuth MCP server (`capabilities.mcpOAuth`). Management-preset key. */
   startMcpOAuth?(serverId: string): Promise<McpOAuthStartResult>;
   /** Polls OAuth flow and credential status for an MCP server (`capabilities.mcpOAuth`). Management-preset key. */
@@ -971,6 +972,24 @@ export type ScheduleDestinationInfo =
   | { kind: "task_page" }
   | { kind: "agent_thread"; conversationId: string }
   | { kind: "conversation"; provider: "dingtalk"; conversationKind: "direct" | "group"; deliveryTarget?: "initiator"; conversationId: string; consentAt: number };
+
+export type ScheduleTiming =
+  | { kind: "once"; at: string; timezone: string }
+  | { kind: "interval"; everySeconds: number; startAt?: string; timezone: string }
+  | { kind: "daily"; time: string; timezone: string }
+  | { kind: "weekly"; time: string; daysOfWeek: number[]; timezone: string };
+
+export type ScheduleCommand = { agentId: string } & (
+  | { operation: "get"; scheduleId: string }
+  | { operation: "create"; ownerAccountId: string; idempotencyKey: string; message: string; schedule: ScheduleTiming }
+  | { operation: "update"; scheduleId: string; revision: number; message: string; schedule?: ScheduleTiming }
+  | { operation: "set_enabled"; scheduleId: string; revision: number; enabled: boolean }
+  | { operation: "delete"; scheduleId: string; revision: number });
+
+export interface ScheduleDetail extends ScheduleInfo {
+  message: string;
+  schedule: ScheduleTiming;
+}
 
 export interface ScheduleInfo {
   scheduleId: string;

@@ -51,6 +51,25 @@ test("agents lists what the key holder can run, in the MCP row shape; usage pres
   expect(created.status).toBe(201);
 });
 
+test("management clients can create, edit, pause, resume and delete Agent schedules", async () => {
+  const f = await setup();
+  const { token } = await (await f.cookieCall(f.alice, "/api/auth/v1/tokens", "POST", { scope: "mcp", preset: "management" })).json() as { token: string };
+  const create = { agent: f.agent, message: "Inspect the queue", schedule: { kind: "interval", everySeconds: 900, timezone: "Asia/Shanghai" }, idempotencyKey: randomUUID() };
+  expect((await f.api(token, "POST", "/schedules", { ...create, schedule: { ...create.schedule, everySeconds: 15 } })).body.code).toBe("invalid_request");
+  const created = await f.api(token, "POST", "/schedules", create);
+  expect(created.status).toBe(201);
+  expect(created.body).toMatchObject({ enabled: true, revision: 1, message: create.message, nextRunAt: expect.any(String) });
+  expect((await f.api(token, "POST", "/schedules", create)).body.scheduleId).toBe(created.body.scheduleId);
+  const path = `/schedules/${created.body.scheduleId}`;
+  expect((await f.api(token, "GET", path)).body.message).toBe(create.message);
+  expect((await f.api(token, "PATCH", path, { expectedRevision: 1, message: "Updated" })).body).toMatchObject({ revision: 2, message: "Updated" });
+  expect((await f.api(token, "PATCH", path, { expectedRevision: 1, enabled: false })).status).toBe(409);
+  expect((await f.api(token, "PATCH", path, { expectedRevision: 2, enabled: false })).body.enabled).toBe(false);
+  expect((await f.api(token, "PATCH", path, { expectedRevision: 3, enabled: true })).body.enabled).toBe(true);
+  expect((await f.api(token, "DELETE", `${path}?expectedRevision=4`)).status).toBe(200);
+  expect((await f.api(token, "GET", path)).status).toBe(404);
+});
+
 test("creating a run returns the MCP task view; replay is idempotent and a different body conflicts", async () => {
   const f = await setup();
   const key = randomUUID();

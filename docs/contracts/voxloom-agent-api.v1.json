@@ -249,6 +249,7 @@
     "qcaOutbound": true,
     "runImages": true,
     "runs": true,
+    "scheduleManagement": true,
     "schedules": true,
     "steer": true,
     "tokenStreaming": true
@@ -2298,6 +2299,26 @@
       "auth": true
     },
     {
+      "method": "POST",
+      "path": "/schedules",
+      "auth": true
+    },
+    {
+      "method": "DELETE",
+      "path": "/schedules/:id",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/schedules/:id",
+      "auth": true
+    },
+    {
+      "method": "PATCH",
+      "path": "/schedules/:id",
+      "auth": true
+    },
+    {
       "method": "GET",
       "path": "/skills",
       "auth": true
@@ -2390,10 +2411,26 @@
     "changes"
   ],
   "schedules": {
+    "createFields": [
+      "agent",
+      "idempotencyKey",
+      "message",
+      "schedule"
+    ],
+    "deleteQuery": [
+      "agentId",
+      "expectedRevision"
+    ],
     "destinationKinds": [
       "agent_thread",
       "conversation",
       "task_page"
+    ],
+    "patchFields": [
+      "enabled",
+      "expectedRevision",
+      "message",
+      "schedule"
     ],
     "query": [
       "agentId"
