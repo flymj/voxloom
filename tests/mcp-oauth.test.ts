@@ -194,3 +194,30 @@ test("token provider refreshes ahead of expiry and persists the rotated credenti
   expect(await fixed.onUnauthorized?.()).toBe(false);
   expect(await credentialTokenProvider(credentials, "missing").header()).toBeNull();
 });
+
+test("OAuth HTTP requests send gzip, deflate Accept-Encoding without zstd", async () => {
+  const seen: Array<string | null> = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(req) {
+      const encoding = req.headers.get("accept-encoding");
+      seen.push(encoding);
+      if (encoding !== null && /\bzstd\b/iu.test(encoding)) return new Response("zstd unsupported", { status: 502 });
+      const url = new URL(req.url);
+      if (url.pathname.startsWith("/.well-known/oauth-protected-resource")) {
+        return Response.json({ resource: `${url.origin}/mcp`, authorization_servers: [url.origin] });
+      }
+      return Response.json({
+        issuer: url.origin,
+        authorization_endpoint: `${url.origin}/authorize`,
+        token_endpoint: `${url.origin}/token`,
+      });
+    },
+  });
+  cleanup.push(() => server.stop(true));
+  const endpoints = await discoverOAuthEndpoints(`${server.url}mcp`, {});
+  expect(endpoints.tokenEndpoint).toBe(`${server.url}token`);
+  expect(seen.length).toBeGreaterThanOrEqual(2);
+  for (const encoding of seen) expect(encoding).toBe("gzip, deflate");
+});

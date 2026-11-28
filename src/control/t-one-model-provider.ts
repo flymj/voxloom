@@ -30,7 +30,7 @@ export async function connectTOne(args: Record<string, unknown>, fields: Readonl
   let models: string[];
   try {
     const response = await fetch(`${provider.baseUrl}/models`, {
-      headers: { Accept: "application/json", "User-Agent": "Flyclaw-Runtime/0.1", Authorization: `Bearer ${apiKey}` },
+      headers: { Accept: "application/json", "Accept-Encoding": "gzip, deflate", "User-Agent": "Flyclaw-Runtime/0.1", Authorization: `Bearer ${apiKey}` },
       redirect: "error", signal: AbortSignal.timeout(8_000),
     });
     if (!response.ok || response.body === null) {

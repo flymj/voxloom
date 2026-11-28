@@ -474,7 +474,7 @@ export function createMcpHttpHandler(ctx: McpHttpContext): (request: Request) =>
         }
         if (listed.ok) return accountJson(200, { server: listed.server, tools: listed.tools });
         const status = { unknown_server: 404, not_authenticated: 409, unauthorized: 409, unreachable: 502, failed: 502 }[listed.reason];
-        return fail(status, listed.reason, "The MCP server's tools could not be listed.");
+        return fail(status, listed.reason, listed.detail ? `The MCP server's tools could not be listed (${listed.detail}).` : "The MCP server's tools could not be listed.");
       }
       if (method !== "POST") return notAllowed();
       if (action === "test") {

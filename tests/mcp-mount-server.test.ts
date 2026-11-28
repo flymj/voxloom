@@ -583,3 +583,39 @@ test("a delegated share's read ceiling refuses write, high-risk and unclassified
   expect(revoked.result.content[0].text).toBe("shared access revoked");
   expect(upstream.rpcCalls("tools/call").map((call) => call.tool)).toEqual(["read_declared"]);
 });
+
+test("upstream HTTP 5xx errors preserve the HTTP status code instead of collapsing to generic unreachable", async () => {
+  const upstream = startMockMcpServer();
+  cleanup.push(() => upstream.stop());
+  const dir = mkdtempSync(join(tmpdir(), "voxloom-mcp-502-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const store = CredentialStore.open(resolvePaths(dir).credentialsFile);
+  store.putMcpCredential("quotes", { kind: "bearer", accessToken: upstream.accessToken });
+  let failNext = false;
+  const cfg = config(upstream, { readOnly: false });
+  const mount = await startMcpMountServer({
+    resolveServer: (id) => (id === "quotes" ? cfg : null),
+    createClient: (c) => createMcpClient(store, c, {
+      fetchImpl: async (url, init) => {
+        if (failNext) return new Response("gateway 502", { status: 502 });
+        return fetch(url, init);
+      },
+    }),
+    confirmation: { request: async () => "approved" },
+  });
+  cleanup.push(() => mount.close());
+  const grant = mount.issueGrant({ runRef: "r-502", serverIds: ["quotes"] });
+  const rpc = async (method: string, params: unknown = {}) => {
+    const response = await fetch(mount.url, {
+      method: "POST",
+      headers: { authorization: `Bearer ${grant.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+    return (await response.json()) as any;
+  };
+  expect((await rpc("tools/list")).result.tools.length).toBeGreaterThan(0);
+  failNext = true;
+  const failed = await rpc("tools/call", { name: "quotes__get_quote", arguments: { symbol: "AAPL" } });
+  expect(failed.result.isError).toBe(true);
+  expect(failed.result.content[0].text).toBe("upstream server error (HTTP 502)");
+});

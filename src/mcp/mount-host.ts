@@ -72,7 +72,7 @@ export interface McpScopeTool {
 
 export type McpScopeToolsResult =
   | { ok: true; server: Pick<McpScopeServer, "serverId" | "label" | "readOnly">; tools: McpScopeTool[] }
-  | { ok: false; reason: "unknown_server" | "not_authenticated" | "unauthorized" | "unreachable" | "failed" };
+  | { ok: false; reason: "unknown_server" | "not_authenticated" | "unauthorized" | "unreachable" | "failed"; status?: number; detail?: string };
 
 const TOOL_CACHE_MS = 60_000;
 const TOOL_CACHE_MAX = 128;
@@ -301,7 +301,11 @@ export function createMcpMountHost(options: {
           }),
         };
       } catch (error) {
-        return { ok: false, reason: error instanceof McpError && error.code === "unauthorized" ? "unauthorized" : error instanceof McpError && error.code === "unreachable" ? "unreachable" : "failed" };
+        if (error instanceof McpError) {
+          const reason = error.code === "unauthorized" ? "unauthorized" : error.code === "unreachable" ? "unreachable" : "failed";
+          return { ok: false, reason, ...(error.status === undefined ? {} : { status: error.status }), detail: error.message };
+        }
+        return { ok: false, reason: "failed" };
       }
     },
     async prepare({ runRef, correlationId, principalAccountId, requesterSubjectId, serverIds, confirmation, ownerAccountId, restrict, readCeiling, dryRun, guard, identity, layers, onRoute }) {

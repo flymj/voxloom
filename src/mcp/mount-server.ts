@@ -536,7 +536,12 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
       switch (error.code) {
         case "tool_error": return `upstream tool error: ${error.message}`;
         case "unauthorized": return "upstream rejected the credential; reauthenticate with `voxloom mcp auth`";
-        case "unreachable": return error.message.includes("timed out") ? "upstream request timed out" : "upstream server is unreachable";
+        case "unreachable":
+          return error.message.includes("timed out")
+            ? "upstream request timed out"
+            : error.status !== undefined
+              ? `upstream server error (HTTP ${error.status})`
+              : "upstream server is unreachable";
         default: return "upstream returned an unusable response";
       }
     }
