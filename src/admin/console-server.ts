@@ -184,20 +184,25 @@ import {
   PROVISIONS_STATE_FILE,
   mutateProvisionsRoot,
   onProvisionsWritten,
+  presentImagegenProvisions,
   presentProvisions,
   readProvisionsRoot,
   readProvisionsStateRoot,
   readSharedProvisionsRoot,
   withChannelProvision,
+  withDefaultImagegen,
   withDefaultModel,
+  withImagegenProviderProvision,
   withProviderProvision,
+  withoutImagegenProviderProvision,
   withoutProviderProvision,
   addSharedProviderRoot,
   withoutChannelProvision,
 } from "../config/provisions.ts";
 import type { AccountWorkerPool } from "../accounts/worker-manager.ts";
 import { applyAgentModelDefault } from "./agent-model-defaults.ts";
-import { AgentApiHttp, isAgentBundleUpload, isGroupBlobUpload, isRunImagesCandidate, RUN_REQUEST_MAX_BYTES } from "../agents/api/http.ts";
+import { AgentApiHttp, isAgentBundleUpload, isGroupBlobUpload, isRunFileUpload, isRunImagesCandidate, RUN_REQUEST_MAX_BYTES } from "../agents/api/http.ts";
+import { RunUploadStore } from "../accounts/personal-tools/upload-store.ts";
 import { BLOB_CHUNK_MAX_BYTES } from "../groups/blobs.ts";
 import { AccountEventHub } from "../agents/api/account-events.ts";
 import { GroupService } from "../groups/service.ts";
@@ -1665,7 +1670,7 @@ export async function startAdminConsole(options: {
       fetch: async (request, bunServer) => {
         // Informational only (login-link used_ip); test doubles may not implement requestIP.
         const peer = typeof bunServer?.requestIP === "function" ? bunServer.requestIP(request)?.address : undefined;
-        if (!isSkillLibraryUploadRequest(request) && !isKbCreatePath(new URL(request.url).pathname) && !isAgentBundleUpload(request, new URL(request.url).pathname) && !isGroupBlobUpload(request, new URL(request.url).pathname) && request.body !== null) {
+        if (!isSkillLibraryUploadRequest(request) && !isKbCreatePath(new URL(request.url).pathname) && !isAgentBundleUpload(request, new URL(request.url).pathname) && !isGroupBlobUpload(request, new URL(request.url).pathname) && !isRunFileUpload(request, new URL(request.url).pathname) && request.body !== null) {
           // The inbound MCP endpoint carries base64 task attachments (submit_task.files) and keeps its own, larger bound.
           const bodyPath = new URL(request.url).pathname;
           // host_skills.install may carry a small Skill package an executor read from the run's workspace (executor/skill-upload.ts).
@@ -2141,6 +2146,7 @@ export async function startAdminConsole(options: {
               models: resolved.models,
               sharedModels: resolved.sharedModels,
               ...(resolved.reasoning === undefined ? {} : { reasoning: resolved.reasoning }),
+              ...(resolved.modelCapabilities === undefined ? {} : { modelCapabilities: resolved.modelCapabilities }),
             });
             if (current.defaultModel === null && resolved.sharedModels.length > 0) {
               payload = withDefaultModel(payload, { providerId: input.providerId, model: resolved.sharedModels[0]! });
@@ -2167,6 +2173,7 @@ export async function startAdminConsole(options: {
             provider: {
               providerId: updated.providerId, label: updated.label, baseUrl: updated.baseUrl, apiFormat: updated.apiFormat,
               apiKeyConfigured: updated.apiKey !== "", models: [...updated.models], sharedModels: [...updated.sharedModels],
+              ...(updated.modelCapabilities && Object.keys(updated.modelCapabilities).length > 0 ? { modelCapabilities: structuredClone(updated.modelCapabilities) } : {}),
             },
             defaultModel: result.payload.defaultModel === null ? null : { providerId: result.payload.defaultModel.providerId, model: result.payload.defaultModel.model },
             defaultModelSet,
@@ -2240,6 +2247,159 @@ export async function startAdminConsole(options: {
           return { ok: false, code: typeof failure.code === "string" ? failure.code : "invalid_default_model",
             message: typeof failure.message === "string" ? failure.message : "The default model could not be changed." };
         },
+        defaultImagegen: () => {
+          const dflt = readProvisionsRoot(options.paths.root).defaultImagegen;
+          return dflt === null ? null : { providerId: dflt.providerId, model: dflt.model };
+        },
+        setDefaultImagegen: async (selection) => {
+          const result = await mutateProvisionsRoot(options.paths.root, (current) => {
+            try { return { status: 200 as const, payload: withDefaultImagegen(current, selection) }; } catch (error) {
+              return { status: 400 as const, failure: { code: "invalid_default_imagegen", message: error instanceof Error ? error.message : "The default imagegen setting is invalid." } };
+            }
+          });
+          if ("payload" in result) return { ok: true };
+          const failure = result.failure as { code?: unknown; message?: unknown };
+          return {
+            ok: false,
+            code: typeof failure.code === "string" ? failure.code : "invalid_default_imagegen",
+            message: typeof failure.message === "string" ? failure.message : "The default imagegen setting could not be changed.",
+          };
+        },
+        imagegenProviderDetail: (providerId) => {
+          const root = readProvisionsRoot(options.paths.root);
+          const found = root.imagegenProviders.find(item => item.providerId === providerId);
+          return found === undefined ? null : {
+            providerId: found.providerId,
+            label: found.label,
+            adapter: found.adapter,
+            baseUrl: found.baseUrl,
+            apiKeyConfigured: found.apiKey !== "",
+            models: [...found.models],
+            defaultModel: found.defaultModel,
+            defaults: {
+              size: found.defaults.size,
+              quality: found.defaults.quality,
+              ...(found.defaults.watermark === undefined ? {} : { watermark: found.defaults.watermark }),
+            },
+            revision: root.revision,
+          };
+        },
+        addImagegenProvider: async (input) => {
+          let created = false;
+          let defaultImagegenSet = false;
+          const result = await mutateProvisionsRoot(options.paths.root, (current) => {
+            try {
+              const applied = withImagegenProviderProvision(current, input, input.setDefault === undefined ? {} : { setDefault: input.setDefault });
+              created = applied.created;
+              defaultImagegenSet = applied.defaultImagegenSet;
+              return { status: 200 as const, payload: applied.payload };
+            } catch (error) {
+              return { status: 400 as const, failure: { code: "invalid_arguments", message: error instanceof Error ? error.message : "Invalid imagegen provider." } };
+            }
+          });
+          if (!("payload" in result)) {
+            const failure = result.failure as { code?: string; message?: string };
+            return { ok: false as const, code: failure.code ?? "invalid_arguments", message: failure.message ?? "Unable to save imagegen provider." };
+          }
+          return {
+            ok: true as const,
+            created,
+            revision: result.payload.revision,
+            defaultImagegen: result.payload.defaultImagegen === null ? null : { ...result.payload.defaultImagegen },
+            defaultImagegenSet,
+          };
+        },
+        updateImagegenProvider: async (input) => {
+          let created = false;
+          const result = await mutateProvisionsRoot(options.paths.root, (current) => {
+            if (input.revision !== undefined && current.revision !== input.revision) {
+              return { status: 409 as const, failure: { code: "revision_conflict", message: "生图提供方配置已变化，请重新读取后再试。" } };
+            }
+            const existing = current.imagegenProviders.find(item => item.providerId === input.providerId);
+            created = existing === undefined;
+            if (existing === undefined && (input.label === undefined || input.adapter === undefined || input.baseUrl === undefined || input.models === undefined)) {
+              return { status: 404 as const, failure: { code: "not_found", message: `Imagegen provider ${input.providerId} not found.` } };
+            }
+            try {
+              const applied = withImagegenProviderProvision(
+                current,
+                {
+                  providerId: input.providerId,
+                  label: input.label ?? existing!.label,
+                  adapter: input.adapter ?? existing!.adapter,
+                  baseUrl: input.baseUrl ?? existing!.baseUrl,
+                  apiKey: existing?.apiKey ?? "",
+                  models: input.models ?? existing!.models,
+                  defaultModel: input.defaultModel ?? existing?.defaultModel,
+                  defaults: {
+                    size: input.defaults?.size ?? existing?.defaults.size,
+                    quality: input.defaults?.quality ?? existing?.defaults.quality,
+                    watermark: input.defaults?.watermark !== undefined ? input.defaults.watermark : existing?.defaults.watermark,
+                  },
+                },
+                input.setDefault === undefined ? {} : { setDefault: input.setDefault },
+              );
+              return { status: 200 as const, payload: applied.payload };
+            } catch (error) {
+              return { status: 400 as const, failure: { code: "invalid_arguments", message: error instanceof Error ? error.message : "Invalid imagegen provider update." } };
+            }
+          });
+          if (!("payload" in result)) {
+            const failure = result.failure as { code?: string; message?: string };
+            return { ok: false as const, code: failure.code ?? "invalid_arguments", message: failure.message ?? "Unable to update imagegen provider." };
+          }
+          const updated = presentImagegenProvisions(result.payload).providers.find(item => item.providerId === input.providerId)!;
+          return {
+            ok: true as const,
+            created,
+            revision: result.payload.revision,
+            provider: updated,
+            defaultImagegen: result.payload.defaultImagegen === null ? null : { ...result.payload.defaultImagegen },
+          };
+        },
+        rotateImagegenProviderKey: async (input) => {
+          let label = input.providerId;
+          const result = await mutateProvisionsRoot(options.paths.root, (current) => {
+            if (input.revision !== undefined && current.revision !== input.revision) {
+              return { status: 409 as const, failure: { code: "revision_conflict", message: "生图提供方配置已变化，请重新读取后再试。" } };
+            }
+            const existing = current.imagegenProviders.find(item => item.providerId === input.providerId);
+            if (existing === undefined) {
+              return { status: 404 as const, failure: { code: "not_found", message: `Imagegen provider ${input.providerId} not found.` } };
+            }
+            label = existing.label;
+            return { status: 200 as const, payload: withImagegenProviderProvision(current, { ...existing, apiKey: input.apiKey }).payload };
+          });
+          if (!("payload" in result)) {
+            const failure = result.failure as { code?: string; message?: string };
+            return { ok: false as const, code: failure.code ?? "unavailable", message: failure.message ?? "Unable to rotate imagegen API key." };
+          }
+          return { ok: true as const, label, revision: result.payload.revision };
+        },
+        removeImagegenProvider: async (input) => {
+          let label = input.providerId;
+          const result = await mutateProvisionsRoot(options.paths.root, (current) => {
+            if (input.revision !== undefined && current.revision !== input.revision) {
+              return { status: 409 as const, failure: { code: "revision_conflict", message: "生图提供方配置已变化，请重新读取后再试。" } };
+            }
+            const existing = current.imagegenProviders.find(item => item.providerId === input.providerId);
+            if (existing === undefined) {
+              return { status: 404 as const, failure: { code: "not_found", message: `Imagegen provider ${input.providerId} not found.` } };
+            }
+            label = existing.label;
+            return { status: 200 as const, payload: withoutImagegenProviderProvision(current, input.providerId).payload };
+          });
+          if (!("payload" in result)) {
+            const failure = result.failure as { code?: string; message?: string };
+            return { ok: false as const, code: failure.code ?? "unavailable", message: failure.message ?? "Unable to remove imagegen provider." };
+          }
+          return {
+            ok: true as const,
+            label,
+            revision: result.payload.revision,
+            defaultImagegen: result.payload.defaultImagegen === null ? null : { ...result.payload.defaultImagegen },
+          };
+        },
       });
       const controlContextFor = (caller: McpPrincipal): ControlContext => {
         const { operator: _claimed, ...rest } = caller;
@@ -2302,6 +2462,7 @@ export async function startAdminConsole(options: {
       accountContext.agentApi = new AgentApiHttp({
         events: agentEvents,
         groups,
+        uploads: new RunUploadStore(join(options.paths.root, "uploads")),
         engine: { info: { id: engineIdentity.id, publicKey: engineIdentity.publicKey, fingerprint: engineIdentity.fingerprint }, ...(engineLink === undefined ? {} : { link: engineLink }), ...(enginePublicLink === undefined ? {} : { publicLink: enginePublicLink }) },
         authenticate: request => mcpBearerPrincipal(request.headers.get("authorization")),
         service,
@@ -2342,6 +2503,7 @@ export async function startAdminConsole(options: {
                 apiKeyConfigured: provider.apiKey !== "",
                 models: [...provider.models],
                 sharedModels: [...provider.sharedModels],
+                ...(provider.modelCapabilities && Object.keys(provider.modelCapabilities).length > 0 ? { modelCapabilities: structuredClone(provider.modelCapabilities) } : {}),
               })),
             };
           },
@@ -2349,6 +2511,9 @@ export async function startAdminConsole(options: {
             const found = readProvisionsRoot(options.paths.root).providers.find(item => item.providerId === providerId);
             return found === undefined ? null : await discoverProviderModels(found);
           },
+        },
+        imagegenProviders: {
+          list: ({ includeBaseUrl }) => presentImagegenProvisions(readProvisionsRoot(options.paths.root), { includeBaseUrl }),
         },
         ...(stopA2aIngress === null ? {} : { a2aInvite: async (principal: McpPrincipal, agentId: string, revision: number, authorized: () => boolean, ssh?: boolean) => {
           const sharing = ssh ? options.sshA2aIngress : options.a2aIngress;

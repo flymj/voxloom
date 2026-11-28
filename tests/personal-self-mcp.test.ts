@@ -274,7 +274,7 @@ describe("through the personal service", () => {
     const item = task.selfApprovals![0]!.items.find(entry => entry.key === "mcpServers+:quotes")!;
     expect(item).toMatchObject({ field: "mcpServers", tier: "confirm", action: "add", label: "MCP 服务：quotes" });
     expect(item.after).toContain("Quotes");
-    expect(item.after).toContain("写操作工具仍需每次调用时在钉钉确认");
+    expect(item.after).toContain("写操作工具仍需每次调用时由用户确认");
     // Only the owner's approval writes it, with the frozen key; the model never acknowledges.
     const approval = task.selfApprovals![0]!;
     await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "approve");

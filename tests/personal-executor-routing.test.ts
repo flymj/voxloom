@@ -2076,7 +2076,7 @@ describe("cancelled executor execution closure",()=>{
       const seen = f.upstream.log.lastMessages;
       expect(seen).toContain("quotes__get_quote");
       expect(seen).toContain("只读：quotes__broken、quotes__get_quote");
-      expect(seen).not.toContain("写操作（需钉钉确认）：");
+      expect(seen).not.toContain("写操作（需用户确认）：");
       expect(seen).not.toContain("quotes__submit_order");
       expect(seen).toContain("不要尝试调用未列出的工具");
       expect(grant.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/u);
@@ -2128,6 +2128,11 @@ describe("cancelled executor execution closure",()=>{
       const task = await f.service.createTask(A, f.input("MARK-MCP-W"));
       const id = task.request.requestId;
       await f.until(id, v => v.status === "waiting_for_approval" && (v.mcpApprovals?.length ?? 0) === 1);
+      // Agent API / Flybots clients follow the run event stream (no DingTalk channel coordinator polling the task):
+      // holding a write-tier MCP call must emit `status: waiting_approval` directly to the run event log.
+      const beforeEvents = f.service.taskEventsPage(A, id, 0, 200).events.map(e => e.event);
+      expect(beforeEvents).toContainEqual({ kind: "status", code: "waiting_approval" });
+      const waitingSeq = f.service.taskEventsPage(A, id, 0, 200).events.findLast(e => e.event.kind === "status" && e.event.code === "waiting_approval")!.readSeq;
       const context = { principal: { userId: A, displayName: "Owner" }, service: f.service, agents: { list: () => [], get: () => null } };
       const inspected = await executeInboundTool("get_task", { taskId: id }, context);
       expect(inspected.isError).toBe(false);
@@ -2145,9 +2150,12 @@ describe("cancelled executor execution closure",()=>{
       expect((await f.service.task(A, id)).mcpApprovals![0]!.state).toBe("pending");
       const decided = await f.service.decideApproval(A, id, approval.approvalId, approval.revision, "approve");
       expect(decided.mcpApprovals![0]!.state).toBe("approved");
-      expect(f.upstream.log.lastMessages).toContain("写操作（需钉钉确认）：quotes__submit_order");
+      expect(f.upstream.log.lastMessages).toContain("写操作（需用户确认）：quotes__submit_order");
       const done = await f.until(id, v => ["completed", "failed"].includes(v.status));
       expect(done.status).toBe("completed");
+      // Settling the MCP approval must emit `status: running` after `waiting_approval` so SSE clients exit the waiting state.
+      const afterEvents = f.service.taskEventsPage(A, id, waitingSeq, 200).events.map(e => e.event);
+      expect(afterEvents).toContainEqual({ kind: "status", code: "running" });
       expect(m.mock.calls.filter(call => call.tool === "submit_order")).toHaveLength(1);
       expect(f.upstream.log.toolResults.join(" ")).toContain("order accepted AAPL");
     }, 180_000);

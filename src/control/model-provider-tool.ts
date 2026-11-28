@@ -8,12 +8,13 @@ import { ok, toolError, type ToolOutcome } from "./catalog.ts";
 import type { ControlProposal } from "./execute.ts";
 import type { PlatformPort } from "./operator-tools.ts";
 import { checkReasoningDeclaration, declaredFormatMismatch, type DeclaredReasoning } from "../config/reasoning-declaration.ts";
+import { checkModelCapabilitiesDeclaration, type DeclaredModelCapabilities } from "../config/capability-declaration.ts";
 
 export const MODEL_PROVIDER_FORMATS = ["openai", "openai-responses", "anthropic"] as const;
-export interface ModelProviderArgs { providerId: string; label: string; baseUrl: string; apiFormat: (typeof MODEL_PROVIDER_FORMATS)[number]; models: string[]; reasoning?: DeclaredReasoning }
+export interface ModelProviderArgs { providerId: string; label: string; baseUrl: string; apiFormat: (typeof MODEL_PROVIDER_FORMATS)[number]; models: string[]; reasoning?: DeclaredReasoning; modelCapabilities?: DeclaredModelCapabilities }
 
-const ALLOWED = ["providerId", "label", "baseUrl", "apiFormat", "models", "reasoning"];
-const UPDATE_ALLOWED = ["providerId", "label", "baseUrl", "apiFormat", "models", "sharedModels", "reasoning", "revision"];
+const ALLOWED = ["providerId", "label", "baseUrl", "apiFormat", "models", "reasoning", "modelCapabilities"];
+const UPDATE_ALLOWED = ["providerId", "label", "baseUrl", "apiFormat", "models", "sharedModels", "reasoning", "modelCapabilities", "revision"];
 const TARGET_ALLOWED = ["providerId", "revision"];
 const PROVIDER_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
 const SECRET_ARG_KEY = /^(?:api[_-]?key|secret|token|bearer[_-]?token|password)$/iu;
@@ -68,6 +69,29 @@ function parseReasoning(value: unknown, apiFormat: string | undefined, models: r
   return { ok: true, value: checked.value };
 }
 
+function parseModelCapabilities(
+  value: unknown,
+  models: readonly string[] | undefined,
+): { ok: true; value: DeclaredModelCapabilities | undefined } | { ok: false; error: ToolOutcome } {
+  if (value === undefined) return { ok: true, value: undefined };
+  const checked = checkModelCapabilitiesDeclaration(value);
+  if (!checked.ok) return bad(checked.message);
+  if (models !== undefined) {
+    const unknown = Object.keys(checked.value).find(model => !models.includes(model));
+    if (unknown !== undefined) return bad(`modelCapabilities names ${clip(unknown, 60)}, which is not one of the provider's models.`);
+  }
+  return { ok: true, value: checked.value };
+}
+
+function describeCapabilities(caps: DeclaredModelCapabilities): string {
+  return Object.entries(caps).map(([model, item]) => {
+    const parts: string[] = [];
+    if (item.imageInput !== undefined) parts.push(`看图=${item.imageInput ? "开" : "关"}`);
+    if (item.pdfInput !== undefined) parts.push(`PDF=${item.pdfInput ? "开" : "关"}`);
+    return `${clip(model, 60)}: ${parts.join(", ")}`;
+  }).join("；");
+}
+
 function parseRevision(value: unknown): { ok: true; value: number | undefined } | { ok: false; error: ToolOutcome } {
   if (value === undefined) return { ok: true, value: undefined };
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) return bad("revision must be a positive integer.");
@@ -109,7 +133,9 @@ export function checkModelProviderArgs(args: Record<string, unknown>): { ok: tru
   if (!checkedModels.ok) return checkedModels;
   const checkedReasoning = parseReasoning(args.reasoning, format as string, checkedModels.value);
   if (!checkedReasoning.ok) return checkedReasoning;
-  return { ok: true, value: { providerId, label: label.trim(), baseUrl: checkedUrl.value, apiFormat: format as ModelProviderArgs["apiFormat"], models: checkedModels.value, ...(checkedReasoning.value === undefined ? {} : { reasoning: checkedReasoning.value }) } };
+  const checkedCapabilities = parseModelCapabilities(args.modelCapabilities, checkedModels.value);
+  if (!checkedCapabilities.ok) return checkedCapabilities;
+  return { ok: true, value: { providerId, label: label.trim(), baseUrl: checkedUrl.value, apiFormat: format as ModelProviderArgs["apiFormat"], models: checkedModels.value, ...(checkedReasoning.value === undefined ? {} : { reasoning: checkedReasoning.value }), ...(checkedCapabilities.value === undefined ? {} : { modelCapabilities: checkedCapabilities.value }) } };
 }
 
 function describeProfile(profile: DeclaredReasoning[string]): string {
@@ -136,6 +162,7 @@ export function modelProviderProposal(value: ModelProviderArgs, platform: Platfo
     { key: "apiKey", label: "API 密钥", before: "—", after: "由你在确认时填写（不会显示，也不会保存在这条记录里）" },
   ];
   if (value.reasoning !== undefined && Object.keys(value.reasoning).length > 0) items.push({ key: "reasoning", label: "思考等级声明", before: "无", after: describeReasoning(value.reasoning) });
+  if (value.modelCapabilities !== undefined && Object.keys(value.modelCapabilities).length > 0) items.push({ key: "modelCapabilities", label: "多模态能力声明", before: "自动", after: describeCapabilities(value.modelCapabilities) });
   if (defaultModel === null) items.push({ key: "defaultModel", label: "平台默认模型", before: "未设置", after: `${value.providerId}/${value.models[0]}` });
   return { tool: "add_model_provider", args: { ...value }, summary: `${existing === null ? "添加" : "更新"}模型提供方 ${clip(value.label, 60)}`, items };
 }
@@ -172,6 +199,8 @@ export interface UpdateModelProviderArgs {
   sharedModels?: string[];
   /** Replaces the provider's declarations (`{}` clears them); omitted keeps the existing ones. */
   reasoning?: DeclaredReasoning;
+  /** Replaces the provider's multimodal capability declarations (`{}` clears them); omitted keeps the existing ones. */
+  modelCapabilities?: DeclaredModelCapabilities;
   revision?: number;
 }
 
@@ -182,7 +211,7 @@ export function checkUpdateModelProviderArgs(args: Record<string, unknown>): { o
   }
   const unknown = Object.keys(args).find(key => !UPDATE_ALLOWED.includes(key));
   if (unknown !== undefined) return bad(`${clip(unknown, 40)} is not an argument of update_model_provider.`);
-  const { providerId, label, baseUrl, apiFormat, models, sharedModels, reasoning, revision } = args;
+  const { providerId, label, baseUrl, apiFormat, models, sharedModels, reasoning, modelCapabilities, revision } = args;
   if (typeof providerId !== "string" || !PROVIDER_ID.test(providerId)) return bad("providerId must be 1-128 characters from A-Z a-z 0-9 . _ -, starting with a letter or digit.");
   let cleanLabel: string | undefined;
   if (label !== undefined) {
@@ -215,10 +244,12 @@ export function checkUpdateModelProviderArgs(args: Record<string, unknown>): { o
   // Which models and format the declaration is checked against is settled in resolveEffectiveProviderPatch (the stored values may apply).
   const checkedReasoning = parseReasoning(reasoning, cleanFormat, cleanModels);
   if (!checkedReasoning.ok) return checkedReasoning;
+  const checkedCapabilities = parseModelCapabilities(modelCapabilities, cleanModels);
+  if (!checkedCapabilities.ok) return checkedCapabilities;
   const checkedRevision = parseRevision(revision);
   if (!checkedRevision.ok) return checkedRevision;
-  if (cleanLabel === undefined && cleanBaseUrl === undefined && cleanFormat === undefined && cleanModels === undefined && cleanShared === undefined && checkedReasoning.value === undefined) {
-    return bad("Pass at least one field to update (label, baseUrl, apiFormat, models, sharedModels or reasoning).");
+  if (cleanLabel === undefined && cleanBaseUrl === undefined && cleanFormat === undefined && cleanModels === undefined && cleanShared === undefined && checkedReasoning.value === undefined && checkedCapabilities.value === undefined) {
+    return bad("Pass at least one field to update (label, baseUrl, apiFormat, models, sharedModels, reasoning or modelCapabilities).");
   }
   return {
     ok: true,
@@ -230,6 +261,7 @@ export function checkUpdateModelProviderArgs(args: Record<string, unknown>): { o
       ...(cleanModels === undefined ? {} : { models: cleanModels }),
       ...(cleanShared === undefined ? {} : { sharedModels: cleanShared }),
       ...(checkedReasoning.value === undefined ? {} : { reasoning: checkedReasoning.value }),
+      ...(checkedCapabilities.value === undefined ? {} : { modelCapabilities: checkedCapabilities.value }),
       ...(checkedRevision.value === undefined ? {} : { revision: checkedRevision.value }),
     },
   };
@@ -247,21 +279,29 @@ export function resolveEffectiveProviderPatch(
   sharedModels: string[];
   /** What to store: the call's declarations, `{}` when a move off the openai format drops the stored ones, absent to keep them. */
   reasoning?: DeclaredReasoning;
+  modelCapabilities?: DeclaredModelCapabilities;
 } | { ok: false; error: ToolOutcome } {
   const resolved = resolveProviderFields(value, existing);
   if (!resolved.ok) return resolved;
   const format = resolved.apiFormat;
+  let capabilitiesOut: DeclaredModelCapabilities | undefined;
+  if (value.modelCapabilities !== undefined) {
+    const unknown = Object.keys(value.modelCapabilities).find(model => !resolved.models.includes(model));
+    if (unknown !== undefined) return bad(`modelCapabilities names ${clip(unknown, 60)}, which is not one of the provider's models.`);
+    capabilitiesOut = value.modelCapabilities;
+  }
+  const withCaps = capabilitiesOut === undefined ? resolved : { ...resolved, modelCapabilities: capabilitiesOut };
   if (value.reasoning !== undefined) {
     const declaredFor = Object.keys(value.reasoning);
     const mismatch = reasoningFormatMismatch(value.reasoning, format);
     if (mismatch !== null) return bad(mismatch);
     const unknown = declaredFor.find(model => !resolved.models.includes(model));
     if (unknown !== undefined) return bad(`reasoning names ${clip(unknown, 60)}, which is not one of the provider's models.`);
-    return { ...resolved, reasoning: value.reasoning };
+    return { ...withCaps, reasoning: value.reasoning };
   }
   // Stored declarations stop applying when the provider leaves the format that can carry them.
-  if (existing !== null && (existing.apiFormat === "openai" || existing.apiFormat === "anthropic") && format !== existing.apiFormat) return { ...resolved, reasoning: {} };
-  return resolved;
+  if (existing !== null && (existing.apiFormat === "openai" || existing.apiFormat === "anthropic") && format !== existing.apiFormat) return { ...withCaps, reasoning: {} };
+  return withCaps;
 }
 
 function resolveProviderFields(
@@ -327,6 +367,7 @@ export function updateModelProviderProposal(
       { key: "sharedModels", label: "共享模型", before: "无", after: resolved.sharedModels.join("、") || "无" },
     );
     if (resolved.reasoning !== undefined && Object.keys(resolved.reasoning).length > 0) items.push({ key: "reasoning", label: "思考等级声明", before: "无", after: describeReasoning(resolved.reasoning) });
+    if (resolved.modelCapabilities !== undefined && Object.keys(resolved.modelCapabilities).length > 0) items.push({ key: "modelCapabilities", label: "多模态能力声明", before: "自动", after: describeCapabilities(resolved.modelCapabilities) });
   } else {
     if (resolved.label !== existing.label) items.push({ key: "label", label: "名称", before: clip(existing.label, 60), after: clip(resolved.label, 60) });
     if (resolved.baseUrl !== existing.baseUrl) items.push({ key: "baseUrl", label: "接口地址", before: clip(existing.baseUrl, 200), after: clip(resolved.baseUrl, 200) });
@@ -339,6 +380,9 @@ export function updateModelProviderProposal(
     }
     if (resolved.reasoning !== undefined) {
       items.push({ key: "reasoning", label: "思考等级声明", before: "当前声明", after: Object.keys(resolved.reasoning).length === 0 ? "清除" : describeReasoning(resolved.reasoning) });
+    }
+    if (resolved.modelCapabilities !== undefined) {
+      items.push({ key: "modelCapabilities", label: "多模态能力声明", before: "当前声明", after: Object.keys(resolved.modelCapabilities).length === 0 ? "恢复自动" : describeCapabilities(resolved.modelCapabilities) });
     }
     if (items.length === 0) {
       items.push({ key: "provider", label: "模型提供方", before: clip(existing.label, 60), after: `${clip(resolved.label, 60)}（保持现有设置）` });

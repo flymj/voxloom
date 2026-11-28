@@ -442,6 +442,9 @@ function build(
           (row.model ?? row.upstream_model)
       )
         continue;
+      const providerProvision = payload.providers.find((p) => p.providerId === row.provider);
+      const upstream = String(row.model ?? row.upstream_model ?? "");
+      const declaredCaps = providerProvision?.modelCapabilities?.[upstream];
       for (const key of [
         "api_format",
         "api_format_source",
@@ -449,11 +452,30 @@ function build(
         "capability_checks",
         "coding_ready",
         "supports_vision",
+        "supports_pdf",
         "compatibility",
         "compatibility_sources",
       ]) {
+        if (key === "supports_vision" && declaredCaps?.imageInput !== undefined) continue;
+        if (key === "supports_pdf" && declaredCaps?.pdfInput !== undefined) continue;
+        if (key === "capabilities" && declaredCaps !== undefined) continue;
         if (Object.hasOwn(current, key))
           row[key] = structuredClone(current[key]);
+      }
+      if (declaredCaps !== undefined) {
+        const currentCaps = Array.isArray(current.capabilities)
+          ? current.capabilities.filter((item: unknown): item is string => typeof item === "string")
+          : (Array.isArray(row.capabilities) ? row.capabilities.filter((item: unknown): item is string => typeof item === "string") : ["text_generation", "streaming", "tool_use"]);
+        const nextCaps = currentCaps.filter((cap: string) => {
+          if (declaredCaps.imageInput === false && (cap === "image_input" || cap === "vision")) return false;
+          if (declaredCaps.pdfInput === false && (cap === "pdf_input" || cap === "pdf")) return false;
+          return true;
+        });
+        if (declaredCaps.imageInput === true && !nextCaps.includes("image_input")) nextCaps.push("image_input");
+        if (declaredCaps.pdfInput === true && !nextCaps.includes("pdf_input")) nextCaps.push("pdf_input");
+        row.capabilities = nextCaps;
+        if (declaredCaps.imageInput !== undefined) row.supports_vision = declaredCaps.imageInput;
+        if (declaredCaps.pdfInput !== undefined) row.supports_pdf = declaredCaps.pdfInput;
       }
     }
   } catch {

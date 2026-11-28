@@ -2,7 +2,7 @@ import { API_BASE_PATH, BUNDLE_MEDIA_TYPE, SSE_EVENT_NAMES } from "./constants.t
 import { AgentApiError, errorFromResponse } from "./errors.ts";
 import { readSse } from "./sse.ts";
 import { abortError, sleep } from "./util.ts";
-import type { GroupAgentControls, GroupControlsView, GroupDraft, GroupInvitationCard, GroupInvitationCreated, GroupInvitationView, GroupJoined, GroupPeopleRemoved, OwnPresence, GroupBlobDownload, GroupBlobHead, GroupBlobMeta, GroupBlobUploadResult, DreamDecisionResult, DreamReport, GroupMemorySettings, GroupPin, GroupPinState, PersonalMemoryForgetResult, PersonalMemoryList, PersonalMemoryReceipt, PersonalMemoryRemembered, AgentAttestation, GroupHomeInfo, GroupHomeAddress, GroupLinkGrant, GroupLinkInfo, PersonLink, PersonLinkSignature, PostGroupMessageResult, SignedPersonLink, AgentRef, CreateGroupInput, GroupEvent, GroupEventsOptions, GroupStreamMessage, GroupSummary, GroupView, PostGroupMessageInput, UpdateGroupInput, AccountEventMessage, AccountEventsOptions, A2aInvite, A2aInviteInfo, A2aPreviewResult, AgentBackend, AgentExchange, AgentInfo, ChangeInfo, ChangeTool, LibrarySkill, ChangeState, McpOAuthStartResult, McpOAuthStatus, ModelChoice, ProviderDiscoverResult, ProviderListResult, QcaOutboundDelivery, QcaOutboundReview, ScheduleInfo, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunActivity, RunView, StartRunInput } from "./types.ts";
+import type { GroupAgentControls, GroupControlsView, GroupDraft, GroupInvitationCard, GroupInvitationCreated, GroupInvitationView, GroupJoined, GroupPeopleRemoved, OwnPresence, GroupBlobDownload, GroupBlobHead, GroupBlobMeta, GroupBlobUploadResult, DreamDecisionResult, DreamReport, GroupMemorySettings, GroupPin, GroupPinState, PersonalMemoryForgetResult, PersonalMemoryList, PersonalMemoryReceipt, PersonalMemoryRemembered, AgentAttestation, GroupHomeInfo, GroupHomeAddress, GroupLinkGrant, GroupLinkInfo, PersonLink, PersonLinkSignature, PostGroupMessageResult, SignedPersonLink, AgentRef, CreateGroupInput, GroupEvent, GroupEventsOptions, GroupStreamMessage, GroupSummary, GroupView, PostGroupMessageInput, UpdateGroupInput, AccountEventMessage, AccountEventsOptions, A2aInvite, A2aInviteInfo, A2aPreviewResult, AgentBackend, AgentExchange, AgentInfo, ChangeInfo, ChangeTool, LibrarySkill, ChangeState, ImagegenProviderListResult, McpOAuthStartResult, McpOAuthStatus, ModelChoice, ProviderDiscoverResult, ProviderListResult, QcaOutboundDelivery, QcaOutboundReview, ScheduleInfo, BundleImportOptions, BundleImportResult, BundlePlan, ConversationHistory, ConversationInfo, EventsOptions, LoggedRunEvent, Meta, RunActivity, RunView, StartRunInput, UploadedFileRef } from "./types.ts";
 
 export interface AgentClientOptions {
   /** Server origin such as `http://127.0.0.1:47821`. */
@@ -220,14 +220,25 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
     finishManagedCloudParent: async (input) => { await json("/managed-cloud/finish", { method: "POST", body: input }); },
     agents: async () => (await json<{ agents: AgentInfo[] }>("/agents")).agents,
     agentExchanges: async (agent) => (await json<{ exchanges: AgentExchange[] }>(`/agents/${encodeURIComponent(agent.ownerAccountId)}/${encodeURIComponent(agent.agentId)}/exchanges`)).exchanges,
+    uploadFile: async (input) => (await json<{ upload: UploadedFileRef }>("/uploads", {
+      method: "POST",
+      bytes: input.bytes,
+      contentType: input.mediaType || "application/octet-stream",
+      headers: { "x-filename": encodeURIComponent(input.name) },
+    })).upload,
     startRun: async (input: StartRunInput) => (await json<{ run: RunView }>("/runs", {
       method: "POST",
       body: { agent: input.agent, input: input.input, idempotencyKey: input.idempotencyKey ?? crypto.randomUUID(),
-        ...(input.context === undefined ? {} : { context: input.context }), ...(input.files === undefined ? {} : { files: input.files }), ...(input.images === undefined ? {} : { images: input.images }),
+        ...(input.context === undefined ? {} : { context: input.context }), ...(input.files === undefined ? {} : { files: input.files }), ...(input.fileRefs === undefined ? {} : { fileRefs: input.fileRefs }), ...(input.images === undefined ? {} : { images: input.images }),
         ...(input.conversation === undefined ? {} : { conversation: input.conversation }),
         },
     })).run,
     getRun: async (id) => (await json<{ run: RunView }>(runPath(id))).run,
+    getRunArtifactContent: async (runId, revisionId) => {
+      const response = await send(`${runPath(runId)}/artifacts/${encodeURIComponent(revisionId)}/content`, {});
+      const mediaType = response.headers.get("content-type")?.split(";")[0]?.trim() || "application/octet-stream";
+      return { bytes: new Uint8Array(await response.arrayBuffer()), mediaType };
+    },
     events,
     reply: async (id, input) => (await json<{ run: RunView }>(`${runPath(id)}/reply`, { method: "POST", body: { expectedRevision: input.expectedRevision, message: input.message } })).run,
     steerDelivery: (id, input) => json(`${runPath(id)}/steer`, { method: "POST", body: { ...input, continueDelivery: true } }),
@@ -281,6 +292,7 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
     },
     providers: async () => await json<ProviderListResult>("/providers"),
     discoverProvider: async (providerId) => await json<ProviderDiscoverResult>(`/providers/${encodeURIComponent(providerId)}/discover`, { method: "POST" }),
+    imagegenProviders: async () => await json<ImagegenProviderListResult>("/imagegen/providers"),
     schedules: async (opts) => {
       const query = new URLSearchParams();
       if (opts?.agentId !== undefined) query.set("agentId", opts.agentId);

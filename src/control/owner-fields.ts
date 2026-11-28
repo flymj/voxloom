@@ -10,6 +10,7 @@ import { secretRules } from "../knowledge/memory-lifecycle.ts";
 import { CONTROL_TOOLS, toolError, type ControlToolSpec, type OwnerField, type ToolOutcome } from "./catalog.ts";
 import { rotateMcpProposal } from "./mcp-rotate-tool.ts";
 import { checkModelProviderArgs, modelProviderProposal, rotateProviderKeyProposal } from "./model-provider-tool.ts";
+import { addImagegenProviderProposal, checkAddImagegenProviderArgs, rotateImagegenProviderKeyProposal } from "./imagegen-provider-tool.ts";
 import { checkMcpTokenArgs, mcpTokenProposal } from "./mcp-token-tool.ts";
 import { checkImportA2aArgs, importA2aProposal } from "./a2a-tools.ts";
 import {
@@ -151,6 +152,11 @@ const PREPARE: Record<string, (args: Record<string, unknown>, context: ControlCo
     return checked.ok ? modelProviderProposal(checked.value, context.platform) : checked.error;
   },
   rotate_model_provider_key: (args, context) => rotateProviderKeyProposal(args, context.platform),
+  add_imagegen_provider: (args, context) => {
+    const checked = checkAddImagegenProviderArgs(args);
+    return checked.ok ? addImagegenProviderProposal(checked.value, context.platform) : checked.error;
+  },
+  rotate_imagegen_provider_key: (args, context) => rotateImagegenProviderKeyProposal(args, context.platform),
   add_mcp_server_with_token: (args) => {
     const checked = checkMcpTokenArgs(args);
     return checked.ok ? mcpTokenProposal(checked.value) : checked.error;

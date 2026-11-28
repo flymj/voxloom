@@ -101,6 +101,11 @@ export function supportsProviders(meta: Meta): boolean {
   return meta?.capabilities?.providers === true;
 }
 
+/** True when the server supports image generation provider management (`capabilities.imagegen`). */
+export function supportsImagegen(meta: Meta): boolean {
+  return meta?.capabilities?.imagegen === true;
+}
+
 /** True when the server lists active personal schedules (`capabilities.schedules`). */
 export function supportsSchedules(meta: Meta): boolean {
   return meta?.capabilities?.schedules === true;
@@ -144,6 +149,16 @@ export function supportsGroupFiles(meta: Meta): boolean {
 /** True when `POST /runs` takes `images` (`runImages`, SDK 1.4.21). */
 export function supportsRunImages(meta: Meta): boolean {
   return meta?.capabilities?.runImages === true;
+}
+
+/** True when `POST /uploads` and `POST /runs` `fileRefs` are supported (`runUploads`). */
+export function supportsRunUploads(meta: Meta): boolean {
+  return meta?.capabilities?.runUploads === true;
+}
+
+/** True when runs expose published artifacts and `GET /runs/:id/artifacts/:revisionId/content` (`runArtifacts`). */
+export function supportsRunArtifacts(meta: Meta): boolean {
+  return meta?.capabilities?.runArtifacts === true;
 }
 
 /** True when the server keeps group learning apart from the Agent's memory and offers pins and the Dream report's group sections (`groupMemory`, SDK 1.4.20). */

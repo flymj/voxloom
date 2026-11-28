@@ -9,7 +9,7 @@ import { preflightPluginSkillScope } from "../skills/plugin-skill-projection.ts"
 import type { PreparedPluginRunResources } from "../executor/plugin-resources.ts";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 
 import {
@@ -1279,10 +1279,40 @@ export class RuntimeHost implements CodingRuntimePort {
     const model = (catalog as Record<string, unknown>)[modelId];
     if (typeof model !== "object" || model === null || Array.isArray(model)) return false;
     const row = model as Record<string, unknown>;
-    if (typeof row.supports_vision === "boolean") return row.supports_vision;
-    return Array.isArray(row.capabilities) && row.capabilities.some((capability) =>
-      typeof capability === "string" && ["image_input", "vision"].includes(capability.toLowerCase())
-    );
+    const name = typeof row.model === "string" ? row.model
+      : typeof row.upstream_model === "string" ? row.upstream_model : modelId;
+    const capabilities = Array.isArray(row.capabilities)
+      ? row.capabilities.filter((capability): capability is string => typeof capability === "string")
+      : [];
+    const supportsVision = typeof row.supports_vision === "boolean" ? row.supports_vision : undefined;
+    return llmGateway.resolveModelCapabilities({
+      name,
+      capabilities,
+      ...(supportsVision === undefined ? {} : { supportsVision }),
+    }).imageInput;
+  }
+
+  async supportsPdfInput(modelId: string): Promise<boolean> {
+    if (this.#closed) throw new Error("VoxLoom RuntimeHost is closed");
+    const result = await this.#dispatchResult("runtime.config.get", {});
+    const config = result.config;
+    if (typeof config !== "object" || config === null || Array.isArray(config)) return false;
+    const catalog = (config as Record<string, unknown>).catalog;
+    if (typeof catalog !== "object" || catalog === null || Array.isArray(catalog)) return false;
+    const model = (catalog as Record<string, unknown>)[modelId];
+    if (typeof model !== "object" || model === null || Array.isArray(model)) return false;
+    const row = model as Record<string, unknown>;
+    const name = typeof row.model === "string" ? row.model
+      : typeof row.upstream_model === "string" ? row.upstream_model : modelId;
+    const capabilities = Array.isArray(row.capabilities)
+      ? row.capabilities.filter((capability): capability is string => typeof capability === "string")
+      : [];
+    const supportsPdf = typeof row.supports_pdf === "boolean" ? row.supports_pdf : undefined;
+    return llmGateway.resolveModelCapabilities({
+      name,
+      capabilities,
+      ...(supportsPdf === undefined ? {} : { supportsPdf }),
+    }).pdfInput;
   }
 
   async #assertImageInputSupported(modelId: string, attachments: ReadonlyArray<RuntimeImageAttachment> | undefined): Promise<void> {
@@ -3027,13 +3057,38 @@ export class RuntimeHost implements CodingRuntimePort {
         conversation_collapse: textGuards.conversationCollapse === true,
       };
     }
-    if ((input.attachments ?? []).length > 0) {
-      submitParams.attachments = (input.attachments ?? []).map((item) => ({
+    const runtimeAttachments: Array<{ kind: "image" | "document"; mime: string; filename: string; data: string }> =
+      (input.attachments ?? []).map((item) => ({
         kind: "image",
         mime: item.mime,
         filename: item.filename,
         data: item.dataBase64,
       }));
+    const pdfCandidates = (input.files ?? []).filter(
+      (file) => file.path !== "" && file.mime.toLowerCase() === "application/pdf" && file.sizeBytes > 0 && file.sizeBytes <= 8 * 1024 * 1024,
+    );
+    if (pdfCandidates.length > 0 && runtimeAttachments.length < 8 && await this.supportsPdfInput(input.modelId)) {
+      let totalAttachmentBytes = (input.attachments ?? []).reduce((sum, item) => sum + Buffer.from(item.dataBase64, "base64").byteLength, 0);
+      for (const file of pdfCandidates) {
+        if (runtimeAttachments.length >= 8) break;
+        if (totalAttachmentBytes + file.sizeBytes > 20 * 1024 * 1024) continue;
+        try {
+          const bytes = readFileSync(file.path);
+          if (bytes.byteLength === 0 || bytes.byteLength > 8 * 1024 * 1024 || totalAttachmentBytes + bytes.byteLength > 20 * 1024 * 1024) continue;
+          totalAttachmentBytes += bytes.byteLength;
+          runtimeAttachments.push({
+            kind: "document",
+            mime: "application/pdf",
+            filename: file.filename,
+            data: bytes.toString("base64"),
+          });
+        } catch {
+          /* disk snapshot path remains available in inboundFileInstructions */
+        }
+      }
+    }
+    if (runtimeAttachments.length > 0) {
+      submitParams.attachments = runtimeAttachments;
     }
     let manifestAccepted: ((runtimeRunId: string) => void) | undefined;
     try { manifestAccepted = observeManifest?.(input, finalBlocks, submitParams); } catch { /* observation never fails a run */ }

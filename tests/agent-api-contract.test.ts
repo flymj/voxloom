@@ -50,7 +50,7 @@ test("the contract lists the closed error set and the owner-door routes", () => 
     "GET /changes", "POST /changes", "GET /changes/:id", "POST /changes/:id", "POST /changes/:id/undo", "GET /changes/tools",
   ]);
   expect(contract.changes.decideFields).toContain("digest");
-  expect(contract.runViewOptionalKeys).toEqual(["changes"]);
+  expect(contract.runViewOptionalKeys).toEqual(["artifacts", "changes"]);
   expect(contract.runRequest.fields).toContain("management");
   expect(contract.routes.map(route => route.path)).toEqual(expect.arrayContaining(["/conversations", "/conversations/:id/runs", "/agents/:ownerAccountId/:agentId/bundle", "/bundles/preview", "/bundles/import"]));
 });

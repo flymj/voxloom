@@ -1,6 +1,8 @@
 import { isSystemdLinkCredential } from "./systemd-credential.ts";
 import { inProcess } from "@aerie/agent-core";
 import { createTaskConnectorCapabilityProvider, taskConnectorBindingForDispatch, type TaskConnectorCapabilityRun } from "./task-connector-capability.ts";
+import { createImagegenCapabilityProvider, imagegenBindingForDispatch, type ImagegenCapabilityRun } from "./imagegen-capability.ts";
+import { IMAGEGEN_INSTRUCTION } from "../accounts/personal-tools/imagegen-protocol.ts";
 import { agentLoopBindingForDispatch, createAgentLoopCapabilityProvider, type AgentLoopCapabilityRun } from "./agent-loop-capability.ts";
 import { ExecutorWorkspaceBindings, type ExecutorWorkspaceScope } from "./workspace-bindings.ts";
 import { seedWorkspaceFiles } from "./workspace-seed.ts";
@@ -268,7 +270,7 @@ export function checkStartup(args: Record<(typeof OPTIONS)[number], string>): st
 
 type Settled = { ok: true; result: RuntimeRunResult; legacyParent: boolean; eventDelivery?: RunEventDeliveryLoss; failureCode?: "park_scope_revoked" } | { ok: false };
 type PrivateModelWire = NonNullable<z.infer<typeof linkSchemas.dispatchParams>["privateModel"]>;
-interface RunRecord extends MachineCapabilityRun, Omit<AgentLoopCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<TaskConnectorCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<SelfCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<AdminCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<AgentCallCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<AgentArtifactCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled"> {
+interface RunRecord extends MachineCapabilityRun, Omit<AgentLoopCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<TaskConnectorCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<ImagegenCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<SelfCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<AdminCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<AgentCallCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled">, Omit<AgentArtifactCapabilityRun, "runRef" | "personal" | "deadlineAt" | "final" | "cancelled"> {
   /** The run's workspace directory once computed (the only place agent_artifacts reads or writes files); null before. */
   workspaceDir: string | null;
   workspaceWrite: boolean;
@@ -598,6 +600,16 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       },
     });
 
+    const imagegenProvider = createImagegenCapabilityProvider({
+      runForClientRequestId: id => byClient.get(id),
+      invoke: async (runRef, operation, args, context) => {
+        if (channel === null || channel.isClosed) throw new LinkError("link_closed");
+        return await channel.call(PARENT_METHODS.imagegenInvoke, { runRef, toolCallId: context.toolCallId, operation, args }, {
+          result: linkSchemas.imagegenResult, signal: context.signal, deadlineAt: context.deadlineAt,
+        }) as Record<string, unknown>;
+      },
+    });
+
     const skillsPort = createHostSkillForwardingPort({
       runForRuntimeRunId: runId => [...runs.values()].find(record => !record.final && record.runtimeRunId === runId),
       invoke: async (runRef, context, operation, args, deadlineAt) => {
@@ -766,11 +778,12 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
       });
       record.loopBinding ??= agentLoopBindingForDispatch({ enabled: record.loopEnabled, personal: record.personal, clientRequestId: stampClientId, instructionRevision: stampRevision });
       record.taskConnectorBinding ??= taskConnectorBindingForDispatch({ enabled: record.taskConnectorEnabled, personal: record.personal, clientRequestId: stampClientId, instructionRevision: stampRevision });
+      record.imagegenBinding ??= imagegenBindingForDispatch({ enabled: record.imagegenEnabled, personal: record.personal, clientRequestId: stampClientId, instructionRevision: stampRevision });
       // The skill-management identity is the run's own Agent; set here after the raw input was stripped, never accepted from it.
       const skillBinding = hostSkillBindingForDispatch({ enabled: record.skillsEnabled, personal: record.personal, agentId: input.agentId, instructionRevision: record.continuation?.instructionRevision ?? input.instructionRevision });
       if (skillBinding !== null) input.hostSkillBinding = skillBinding;
       // Both providers share one subject, so their grants merge into the single binding the Runtime accepts.
-      const bindings = [record.machineBinding, record.selfBinding, record.adminBinding, record.agentsBinding, record.artifactsBinding, record.loopBinding, record.taskConnectorBinding].filter(binding => binding !== null);
+      const bindings = [record.machineBinding, record.selfBinding, record.adminBinding, record.agentsBinding, record.artifactsBinding, record.loopBinding, record.taskConnectorBinding, record.imagegenBinding].filter(binding => binding !== null);
       if (bindings.length > 0) {
         input.hostCapabilityBinding = { ...bindings[0]!, grants: bindings.flatMap(binding => binding.grants) };
         if (!Array.isArray(input.instructions)) throw new Error("run_failed");
@@ -780,6 +793,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         if (record.adminBinding !== null) appendInstruction(carrier, "voxloom_admin", ADMIN_INSTRUCTION);
         if (record.agentsBinding !== null) appendInstruction(carrier, "agent_call", AGENT_CALL_INSTRUCTION);
         if (record.artifactsBinding !== null) appendInstruction(carrier, "agent_artifacts", AGENT_ARTIFACT_INSTRUCTION);
+        if (record.imagegenBinding !== null) appendInstruction(carrier, "imagegen", IMAGEGEN_INSTRUCTION);
       }
       // The parent gates this on real bridge availability; without it the native CLIs are simply not advertised.
       if (record.nativeCliGuidance !== null) {
@@ -1154,7 +1168,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
             privateModel: p.privateModel ?? null, backupPrivateModel: p.backupPrivateModel ?? null, sessionKey, workspace: p.workspace ?? null, knowledge, mcp, skillScope: p.personal === null ? null : p.skillScope ?? null, skillRoots: null, final: false, tracer,
             nativeCliGuidance: typeof p.nativeCliGuidance === "string" ? p.nativeCliGuidance : null,
             machinesEnabled: p.machines === true && p.personal !== null, machineBinding: null, cancelled: false,
-            selfEnabled: p.self === true && p.personal !== null, selfMemoryEnabled: p.self === true && p.selfMemory === true && p.personal !== null, selfBinding: null, adminEnabled: p.admin === true && p.personal !== null, adminOperatorEnabled: p.admin === true && p.adminOperator === true && p.personal !== null, adminBinding: null, agentsEnabled: p.agents === true && p.personal !== null, agentsBinding: null, artifactsEnabled: p.artifacts === true && p.personal !== null, artifactsBinding: null, workspaceDir: null, workspaceWrite: false, workspaceActive: false, skillsEnabled: p.skills === true && p.personal !== null, loopEnabled: p.loop === true && p.personal !== null, loopBinding: null, taskConnectorEnabled: p.taskConnector === true && p.personal !== null, taskConnectorBinding: null,
+            selfEnabled: p.self === true && p.personal !== null, selfMemoryEnabled: p.self === true && p.selfMemory === true && p.personal !== null, selfBinding: null, adminEnabled: p.admin === true && p.personal !== null, adminOperatorEnabled: p.admin === true && p.adminOperator === true && p.personal !== null, adminBinding: null, agentsEnabled: p.agents === true && p.personal !== null, agentsBinding: null, artifactsEnabled: p.artifacts === true && p.personal !== null, artifactsBinding: null, workspaceDir: null, workspaceWrite: false, workspaceActive: false, skillsEnabled: p.skills === true && p.personal !== null, loopEnabled: p.loop === true && p.personal !== null, loopBinding: null, taskConnectorEnabled: p.taskConnector === true && p.personal !== null, taskConnectorBinding: null, imagegenEnabled: p.imagegen === true && p.personal !== null, imagegenBinding: null,
           };
           record.continuation = continuation;
           if(pluginSnapshot!==null) {
@@ -1356,7 +1370,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
         gitCredentialPolicy: !hostEnv,
         hostEnv,
         paths, sessionStore, personalExecution: portProxy, generalPersonalTools: hook,
-        hostCapabilities: [machineProvider, selfProvider, ...adminProviders, agentCallProvider, agentArtifactProvider, loopProvider, taskConnectorProvider], hostRunControl: {control: loopRunControl, terminalTools: ["agent_loop.wait", "agent_loop.complete"]}, hostSkillManagement: skillsPort, hostProcessPath,
+        hostCapabilities: [machineProvider, selfProvider, ...adminProviders, agentCallProvider, agentArtifactProvider, loopProvider, taskConnectorProvider, imagegenProvider], hostRunControl: {control: loopRunControl, terminalTools: ["agent_loop.wait", "agent_loop.complete"]}, hostSkillManagement: skillsPort, hostProcessPath,
       }));
     } catch (error) { hostReady.reject(error); throw error; }
     hostReady.resolve(host);

@@ -2,6 +2,7 @@
 // credentials and file paths never do. Shared providers come from the tenant's distributed provisions.
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { llmGateway } from "@aerie/agent-core";
 import { prepareAccountTenant } from "../../accounts/tenant-layout.ts";
 import type { VoxLoomPaths } from "../../config/paths.ts";
 import { PROVISIONS_STATE_FILE, readProvisionsStateRoot, readSharedProvisionsRoot, resolveDefaultModel, resolveProvisionedModelId } from "../../config/provisions.ts";
@@ -48,6 +49,8 @@ export function listTenantModels(platformPaths: VoxLoomPaths, userId: string): A
           : typeof row.upstream_model === "string" ? row.upstream_model : null,
         capabilities: Array.isArray(row.capabilities)
           ? row.capabilities.filter((item): item is string => typeof item === "string").slice(0, 32) : [],
+        supportsVision: typeof row.supports_vision === "boolean" ? row.supports_vision : undefined,
+        supportsPdf: typeof row.supports_pdf === "boolean" ? row.supports_pdf : undefined,
         shared: shared.has(modelId),
       }];
     });
@@ -59,7 +62,18 @@ export function listTenantModels(platformPaths: VoxLoomPaths, userId: string): A
  * marked with the default an Agent created without `model` follows now. The default is resolved exactly as `create_agent` resolves it,
  * from the account's own provisions and catalog; when it cannot be resolved no row is marked.
  */
-export function listTenantModelChoices(platformPaths: VoxLoomPaths, userId: string): Array<{ modelId: string; label: string; default: boolean }> {
+export interface ModelCapabilitiesView {
+  imageInput: boolean;
+  pdfInput: boolean;
+  source: "user" | "probed" | "inferred";
+}
+
+export function listTenantModelChoices(platformPaths: VoxLoomPaths, userId: string): Array<{
+  modelId: string;
+  label: string;
+  default: boolean;
+  capabilities: ModelCapabilitiesView;
+}> {
   // No catalog yet means no model was added yet (a fresh install): an empty list, which is what an app shows as "add a model first".
   // A catalog that exists but cannot be read is still `unavailable`.
   if (!existsSync(join(prepareAccountTenant(platformPaths, userId).paths.root, "runtime", "runtime-models.json"))) return [];
@@ -70,7 +84,24 @@ export function listTenantModelChoices(platformPaths: VoxLoomPaths, userId: stri
     const config = JSON.parse(readFileSync(join(tenant.root, "runtime", "runtime-models.json"), "utf8")) as { catalog?: unknown };
     if (typeof config.catalog === "object" && config.catalog !== null && !Array.isArray(config.catalog)) defaultModelId = resolveDefaultModel(tenant.root, config.catalog as Record<string, unknown>)?.modelId ?? null;
   } catch { defaultModelId = null; }
-  return rows.map(row => ({ modelId: String(row.modelId), label: String(row.label), default: row.modelId === defaultModelId }));
+  return rows.map(row => {
+    const resolved = llmGateway.resolveModelCapabilities({
+      name: typeof row.upstreamModel === "string" ? row.upstreamModel : String(row.modelId),
+      capabilities: Array.isArray(row.capabilities) ? (row.capabilities as string[]) : [],
+      ...(typeof row.supportsVision === "boolean" ? { supportsVision: row.supportsVision } : {}),
+      ...(typeof row.supportsPdf === "boolean" ? { supportsPdf: row.supportsPdf } : {}),
+    });
+    return {
+      modelId: String(row.modelId),
+      label: String(row.label),
+      default: row.modelId === defaultModelId,
+      capabilities: {
+        imageInput: resolved.imageInput,
+        pdfInput: resolved.pdfInput,
+        source: resolved.source,
+      },
+    };
+  });
 }
 
 /** The effort control an app may offer for one model: its levels, the model's own default, and whether "off" is allowed at all. */

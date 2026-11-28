@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
+import { llmGateway } from "@aerie/agent-core";
 
 import { AerieExecutionLease } from "../aerie/execution-lease.ts";
 import { isPlatformProxyBinding } from "./provision-connection.ts";
@@ -455,18 +456,34 @@ async function syncProvisionModels(
     const profileCurrent = declaredProfile === undefined
       ? !userReasoningProfile(currentModel.reasoning_profile)
       : sameReasoningProfile(currentModel.reasoning_profile, declaredProfile);
-    if (retainedModel && currentModel.api_format === provision.apiFormat && profileCurrent) {
+    const declaredCaps = provision.modelCapabilities?.[modelId];
+    const currentVision = typeof currentModel.supports_vision === "boolean" ? currentModel.supports_vision : undefined;
+    const currentPdf = typeof currentModel.supports_pdf === "boolean" ? currentModel.supports_pdf : undefined;
+    const capsCurrent = declaredCaps?.imageInput === currentVision && declaredCaps?.pdfInput === currentPdf;
+    if (retainedModel && currentModel.api_format === provision.apiFormat && profileCurrent && capsCurrent) {
       models.add(modelId);
       modelIds[modelId] = runtimeId;
       continue;
     }
+    const baseCapabilities = retainedModel && Array.isArray(currentModel.capabilities)
+      ? currentModel.capabilities.filter((item): item is string => typeof item === "string")
+      : ["text_generation", "streaming", "tool_use"];
+    const resolvedCaps = llmGateway.resolveModelCapabilities({
+      name: modelId,
+      capabilities: baseCapabilities,
+      ...(declaredCaps === undefined ? {} : { declared: declaredCaps }),
+    });
     try {
       await options.runtimeConfig("runtime.config.upsert_model", {
         model_id: runtimeId,
         provider_id: runtimeProviderId,
         upstream_model: modelId,
         label: retainedModel && typeof currentModel.label === "string" ? currentModel.label : `${provision.label} ${modelId}`,
-        capabilities: retainedModel && Array.isArray(currentModel.capabilities) ? currentModel.capabilities : ["text_generation", "streaming", "tool_use"],
+        capabilities: resolvedCaps.capabilities,
+        ...(declaredCaps?.imageInput !== undefined ? { supports_vision: declaredCaps.imageInput }
+          : currentVision !== undefined ? { supports_vision: null } : {}),
+        ...(declaredCaps?.pdfInput !== undefined ? { supports_pdf: declaredCaps.pdfInput }
+          : currentPdf !== undefined ? { supports_pdf: null } : {}),
         ...(retainedModel && Array.isArray(currentModel.purpose) ? { purpose: currentModel.purpose } : {}),
         api_format: provision.apiFormat,
         // `{}` clears a profile this provisioning declared earlier; nothing declared and nothing stored sends nothing.
@@ -481,6 +498,9 @@ async function syncProvisionModels(
         provider: runtimeProviderId,
         model: modelId,
         api_format: provision.apiFormat,
+        capabilities: resolvedCaps.capabilities,
+        ...(declaredCaps?.imageInput !== undefined ? { supports_vision: declaredCaps.imageInput } : {}),
+        ...(declaredCaps?.pdfInput !== undefined ? { supports_pdf: declaredCaps.pdfInput } : {}),
       };
     } catch (error) {
       errors.push(`model ${runtimeId}: ${message(error)}`);

@@ -227,6 +227,9 @@ import { SkillLibrary } from "../../skills/skill-library.ts";
 import { authorityDetail, authorityForAccount, describeAuthority, principalAccountId, requesterAccountId, requesterDetail, type RunAuthority, type RunRequester } from "../run-authority.ts";
 import { memberOf, parseTeamContext, roleOf, serializeTeamContext, teamSummary, taskDelegationSchema, type TaskDelegation, type TeamContextEnvelope, type TeamRole, type TeamSnapshot } from "./team-snapshot.ts";
 import { AgentArtifactService } from "./agent-artifacts.ts";
+import { HostImagegenService } from "./imagegen-service.ts";
+import { IMAGEGEN_INSTRUCTION } from "./imagegen-protocol.ts";
+import { createImagegenCapabilityProvider, imagegenBindingForDispatch, type ImagegenCapabilityRun } from "../../executor/imagegen-capability.ts";
 import type { ArtifactStore } from "./artifact-store.ts";
 import { AgentArtifactError } from "./agent-artifact-protocol.ts";
 import { AGENT_ARTIFACT_INSTRUCTION } from "./agent-artifact-protocol.ts";
@@ -1093,6 +1096,7 @@ export class PersonalToolsService implements PersonalHttpService {
   readonly #a2aDirectRunner: A2aDirectRunner | null = null;
   readonly #artifacts: ArtifactStore | null = null;
   readonly #artifactService: AgentArtifactService | null = null;
+  readonly #imagegenService: HostImagegenService | null = null;
   /** Host locations that never appear in a trace step. */
   readonly #traceMasks: TraceMasks;
   constructor(options: PersonalToolsServiceOptions) {
@@ -1227,12 +1231,19 @@ export class PersonalToolsService implements PersonalHttpService {
         ...(this.#rehearsal ? { rehearsal: true } : {}),
         onHold: ({ requestId, kind }) => {
           const tracked = this.#tracked.get(requestId);
-          if (tracked) this.#note(tracked, kind === "waiting_for_approval" ? "task.waiting_for_approval" : "task.waiting_for_account",
-            kind === "waiting_for_approval" ? "等待你确认一项操作" : "等待连接工作账号", undefined, "warn");
+          if (tracked) {
+            this.#note(tracked, kind === "waiting_for_approval" ? "task.waiting_for_approval" : "task.waiting_for_account",
+              kind === "waiting_for_approval" ? "等待你确认一项操作" : "等待连接工作账号", undefined, "warn");
+            void this.#emitRunStatus(tracked, kind === "waiting_for_approval" ? "waiting_approval" : "waiting_account");
+          }
           // A child of an agent_call tells its calling model (auth_required); ignored for tasks that are not children.
           try { this.#agentCalls?.onChildHold(requestId, kind); } catch { /* observation only */ }
         },
-        onHoldEnd: ({ requestId }) => { try { this.#agentCalls?.onChildResumed(requestId); } catch { /* observation only */ } } });
+        onHoldEnd: ({ requestId }) => {
+          const tracked = this.#tracked.get(requestId);
+          if (tracked && !this.#hasPendingWait(tracked)) void this.#emitRunStatus(tracked, "running");
+          try { this.#agentCalls?.onChildResumed(requestId); } catch { /* observation only */ }
+        } });
       this.#delegated = new DelegatedActionBroker({ store: this.#store, port: parent.port, runs: parent.runs });
       const port = this.#tracedPort(this.#delegatingPort(parent.port));
       this.#runs = parent.runs; this.#waiters = parent.waiters; this.#parentPort = port;
@@ -1282,6 +1293,7 @@ export class PersonalToolsService implements PersonalHttpService {
         // Live = the task is still tracked and not final; anything else (finished, forgotten after a restart) may be retired by retention.
         this.#artifacts = this.#store.artifacts({ root, isRequestLive: id => { const t = this.#tracked.get(id); return t !== undefined ? t.final === null && !t.retired : this.#parkOf(id) !== null; } });
         this.#artifactService = new AgentArtifactService({ store: this.#artifacts });
+        this.#imagegenService = new HostImagegenService({ provisionsRoot: options.platformRoot, artifacts: this.#artifacts });
       }
       const adapter = a2a === undefined ? undefined : new A2aCallAdapter({ store: this.#store.collaboration(), token: a2a.token, artifacts: this.#artifacts,
         skipReconcile: callId => this.#qcaOutbound?.owns(callId) === true,
@@ -1363,7 +1375,15 @@ export class PersonalToolsService implements PersonalHttpService {
             return this.#artifactPort(tracked).invoke(operation, args, context);
           },
         });
-        this.#hostOptions = { ...this.#hostOptions, hostCapabilities: [provider, artifactProvider, ...this.#hostCapabilityExtensions.map(extension => extension.provider)] };
+        const imagegenProvider = createImagegenCapabilityProvider({
+          runForClientRequestId: id => this.#imagegenRun(this.#byClient.get(id)),
+          invoke: (runRef, operation, args, context) => {
+            const tracked = this.#tracked.get(runRef);
+            if (tracked === undefined) throw new PersonalControlError("NOT_FOUND");
+            return this.#imagegenPort(tracked).invoke(operation, args, context);
+          },
+        });
+        this.#hostOptions = { ...this.#hostOptions, hostCapabilities: [provider, artifactProvider, imagegenProvider, ...this.#hostCapabilityExtensions.map(extension => extension.provider)] };
       }
     }
   }
@@ -4703,6 +4723,7 @@ export class PersonalToolsService implements PersonalHttpService {
         parked = true;
         const kind = tracked.authorityPark.kind;
         this.#note(tracked, kind === "approval" ? "task.waiting_for_approval" : "task.waiting_for_account", kind === "approval" ? "等待你确认一项操作" : "等待连接工作账号", undefined, "warn");
+        await this.#emitRunStatus(tracked, kind === "approval" ? "waiting_approval" : "waiting_account");
         try { this.#agentCalls?.onChildHold(tracked.requestId, kind === "approval" ? "waiting_for_approval" : "waiting_for_account"); } catch { /* observation only */ }
         // A resume that the host port refused (revoked, grant withdrawn, approval rejected or expired meanwhile) leaves the call parked in the
         // Runtime with nothing executed: end it as denied now so the run moves on, instead of waiting for a decision that cannot come.
@@ -5555,6 +5576,7 @@ export class PersonalToolsService implements PersonalHttpService {
         // agent_call: identity, permission, limits and the child task are the parent's; the executor only relays.
         ...(!this.#agentCallsFor(tracked) ? {} : { agents: this.#agentCallPort(tracked, request) }),
         ...(tracked.managedCloudChild === true || this.#artifactService === null || request.source.provider === "digital_twin" || consult?.artifacts === false ? {} : { artifacts: this.#artifactPort(tracked) }),
+        ...(tracked.managedCloudChild === true || this.#imagegenService === null || this.#rehearsal || request.source.provider === "digital_twin" || consult?.artifacts === false ? {} : { imagegen: this.#imagegenPort(tracked) }),
         // The Runtime's own host_skills.* tools, forwarded to the owner's worker. Identity comes from the tracked run only.
         skills: { invoke: async (operation, args, context) => {
           if (tracked.managedCloudChild === true || request.source.provider === "digital_twin") throw new SelfExecutionError("self_unavailable");
@@ -8195,13 +8217,34 @@ export class PersonalToolsService implements PersonalHttpService {
     if (input.signal.aborted) onAbort();
     else input.signal.addEventListener("abort", onAbort, { once: true });
     this.#note(tracked, "task.waiting_for_approval", view.level === "high" ? "等待你确认一项高风险操作（MCP 工具）" : "等待你确认一项写操作（MCP 工具）", { approval: view.approvalId, server_id: view.serverId, tool: view.tool, level: view.level, expires_at: view.expiresAt, requester: requesterDetail(tracked.authority.requester) }, "warn");
+    // Agent API clients (Flybots, CLI) have no channel coordinator polling the task view: emit the run status event directly
+    // so the open SSE stream wakes them immediately to fetch `mcpApprovals` and show the in-app approval card.
+    if (!input.signal.aborted) await this.#emitRunStatus(tracked, "waiting_approval");
     try { this.#agentCalls?.onChildHold(tracked.requestId, "waiting_for_approval"); } catch { /* observation only */ }
     try {
       return await settled;
     } finally {
       input.signal.removeEventListener("abort", onAbort);
       try { this.#agentCalls?.onChildResumed(tracked.requestId); } catch { /* observation only */ }
+      if (!this.#hasPendingWait(tracked)) void this.#emitRunStatus(tracked, "running");
     }
+  }
+
+  #hasPendingWait(tracked: Tracked): boolean {
+    if (tracked.waitingForInput) return true;
+    if (tracked.authorityPark !== undefined && tracked.roundClosed) return true;
+    if (this.#waiters?.pending(tracked.requestId) != null) return true;
+    if (this.#mcpApprovals.hasPending(tracked.requestId)) return true;
+    return false;
+  }
+
+  async #emitRunStatus(tracked: Tracked, code: "running" | "waiting_approval" | "waiting_account"): Promise<void> {
+    if (tracked.final !== null || tracked.retired || this.#revoked(tracked)) return;
+    const sink = tracked.sink ?? this.taskEventSink(tracked.requestId, principalAccountId(tracked.authority));
+    if (sink === null) return;
+    try {
+      await sink.writeParentEvent({ kind: "status", code }, { taskId: tracked.requestId, runRound: tracked.runRound, sourceSeq: 0 });
+    } catch { /* status notification is best effort */ }
   }
 
   #decideMcpApproval(userId: string, taskId: string, approvalId: string, expectedRevision: number, decision: "approve" | "reject"): PersonalTaskView {
@@ -8852,17 +8895,43 @@ export class PersonalToolsService implements PersonalHttpService {
   #artifactBinding(tracked: Tracked, input: GenericRunInput) {
     return agentArtifactBindingForDispatch({ enabled: this.#artifactService !== null, personal: {}, clientRequestId: tracked.clientRequestId, instructionRevision: input.instructionRevision });
   }
+  #imagegenPort(tracked: Tracked) {
+    return this.#imagegenService!.port({
+      userId: principalAccountId(tracked.authority),
+      requestId: tracked.requestId,
+      isLive: () => tracked.final === null && !tracked.retired && !this.#revoked(tracked),
+      onUnconfigured: () => {
+        this.#note(tracked, "task.imagegen.unconfigured", "尚未配置生图模型，请前往「模型 → 图像生成」配置 OpenAI、百炼或 Gemini。", { code: "imagegen_unconfigured" }, "warn");
+      },
+    });
+  }
+  #imagegenBinding(tracked: Tracked, input: GenericRunInput) {
+    return imagegenBindingForDispatch({ enabled: this.#imagegenService !== null && !this.#rehearsal, personal: {}, clientRequestId: tracked.clientRequestId, instructionRevision: input.instructionRevision });
+  }
   #withAgentCalls(tracked: Tracked, input: GenericRunInput): GenericRunInput {
     // A consulted Agent never dispatches and never publishes.
     if (this.#consulted(tracked)) return input;
-    const calls = this.#agentCallBinding(tracked, input), artifacts = this.#artifactBinding(tracked, input);
+    const calls = this.#agentCallBinding(tracked, input), artifacts = this.#artifactBinding(tracked, input), imagegen = this.#imagegenBinding(tracked, input);
     if (calls === null) return input;
     // One binding per run: same subject, grants concatenated.
     // A delegated run gets the dispatch capability alone; artifacts and host extensions stay with ordinary runs.
     if (this.#workbenchDelegation(tracked) !== null) return { ...input, hostCapabilityBinding: calls, instructions: [...input.instructions, AGENT_CALL_INSTRUCTION] };
     const extensionGrants = this.#hostCapabilityExtensions.map(extension => ({ provider_id: extension.provider.provider_id, operations: [...extension.operations] }));
-    const binding = artifacts === null && extensionGrants.length === 0 ? calls : { ...calls, grants: [...calls.grants, ...(artifacts?.grants ?? []), ...extensionGrants] };
-    return { ...input, hostCapabilityBinding: binding, instructions: [...input.instructions, AGENT_CALL_INSTRUCTION, ...(artifacts === null ? [] : [AGENT_ARTIFACT_INSTRUCTION])] };
+    const binding = artifacts === null && imagegen === null && extensionGrants.length === 0 ? calls : { ...calls, grants: [...calls.grants, ...(artifacts?.grants ?? []), ...(imagegen?.grants ?? []), ...extensionGrants] };
+    return { ...input, hostCapabilityBinding: binding, instructions: [...input.instructions, AGENT_CALL_INSTRUCTION, ...(artifacts === null ? [] : [AGENT_ARTIFACT_INSTRUCTION]), ...(imagegen === null ? [] : [IMAGEGEN_INSTRUCTION])] };
+  }
+  readonly #imagegenRuns = new WeakMap<Tracked, ImagegenCapabilityRun>();
+  #imagegenRun(tracked: Tracked | undefined): ImagegenCapabilityRun | undefined {
+    if (tracked === undefined || tracked.input === null || tracked.managedCloudChild === true || this.#imagegenService === null || this.#rehearsal) return undefined;
+    let run = this.#imagegenRuns.get(tracked);
+    if (run === undefined) {
+      const binding = this.#imagegenBinding(tracked, tracked.input);
+      const self = this;
+      run = { runRef: tracked.requestId, personal: {}, imagegenEnabled: true, imagegenBinding: binding,
+        get deadlineAt() { return tracked.deadlineAt; }, get final() { return tracked.final !== null; }, get cancelled() { return self.#revoked(tracked); } };
+      this.#imagegenRuns.set(tracked, run);
+    }
+    return run;
   }
   readonly #artifactRuns = new WeakMap<Tracked, AgentArtifactCapabilityRun>();
   #artifactRun(tracked: Tracked | undefined): AgentArtifactCapabilityRun | undefined {

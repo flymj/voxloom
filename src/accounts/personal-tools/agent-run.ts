@@ -8,6 +8,7 @@ import { publicConversationInstruction } from "./channel-public-context.ts";
  */
 import { mkdirSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { llmGateway } from "@aerie/agent-core";
 import { tenantRegistryFile } from "../../chat/directory.ts";
 import type { VoxLoomPaths } from "../../config/paths.ts";
 import { PLATFORM_DEFAULT_MODEL_ID } from "../../config/managed-model-selection.ts";
@@ -361,8 +362,36 @@ export function buildPersonalAgentRun(options: {
 const entryTakesImages = (entry: unknown): boolean => {
   if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return false;
   const row = entry as Record<string, unknown>;
-  if (typeof row.supports_vision === "boolean") return row.supports_vision;
-  return Array.isArray(row.capabilities) && row.capabilities.some(capability => typeof capability === "string" && ["image_input", "vision"].includes(capability.toLowerCase()));
+  const name = typeof row.model === "string" ? row.model
+    : typeof row.upstream_model === "string" ? row.upstream_model
+      : typeof row.id === "string" ? row.id : "";
+  const capabilities = Array.isArray(row.capabilities)
+    ? row.capabilities.filter((capability): capability is string => typeof capability === "string")
+    : [];
+  const supportsVision = typeof row.supports_vision === "boolean" ? row.supports_vision : undefined;
+  return llmGateway.resolveModelCapabilities({
+    name,
+    capabilities,
+    ...(supportsVision === undefined ? {} : { supportsVision }),
+  }).imageInput;
+};
+
+/** Whether a model catalog entry accepts native `application/pdf` document attachments. */
+export const entryTakesPdf = (entry: unknown): boolean => {
+  if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return false;
+  const row = entry as Record<string, unknown>;
+  const name = typeof row.model === "string" ? row.model
+    : typeof row.upstream_model === "string" ? row.upstream_model
+      : typeof row.id === "string" ? row.id : "";
+  const capabilities = Array.isArray(row.capabilities)
+    ? row.capabilities.filter((capability): capability is string => typeof capability === "string")
+    : [];
+  const supportsPdf = typeof row.supports_pdf === "boolean" ? row.supports_pdf : undefined;
+  return llmGateway.resolveModelCapabilities({
+    name,
+    capabilities,
+    ...(supportsPdf === undefined ? {} : { supportsPdf }),
+  }).pdfInput;
 };
 
 /**
