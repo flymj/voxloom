@@ -140,12 +140,23 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
         return { ok: true, payload: { status: "awaiting_user_approval", effective: "after_user_approval", message: AWAITING_APPROVAL_MESSAGE, needsApproval: ["delete"] } };
       }
       if (typeof args.name !== "string" || args.name.trim() === "") return fail("invalid_arguments", "create_agent needs a name.");
+      if (args.access !== undefined && args.access !== "off") {
+        return fail("invalid_arguments", "access must be off when creating an Agent in conversation; widen access in the app or CLI after creation.");
+      }
       const placement = args.placement === undefined ? undefined : typeof args.placement === "string" ? args.placement.trim() : null;
       if (placement === null || (placement !== undefined && (placement === "" || placement.length > 80 || /[\u0000-\u001f\u007f-\u009f]/u.test(placement)))) return fail("invalid_arguments", "placement must be 1-80 characters without control characters.");
       const createConfig: Record<string, unknown> = isRecord(args.configuration) ? { ...args.configuration } : {};
-      for (const key of ["serviceProfile", "limits", "workspaceDirectories", "thinkingEffort", "knowloomKbs", "mcpServers", "continuousTask", "discloseKnowledgeSources", "discloseCodePaths"] as const) {
+      for (const key of ["serviceProfile", "limits", "workspaceDirectories", "thinkingEffort", "knowloomKbs", "mcpServers", "continuousTask", "discloseKnowledgeSources", "discloseCodePaths", "memoryModelId", "backupModelId"] as const) {
         if (args[key] !== undefined) createConfig[key] = args[key];
       }
+      const createItems: FrozenSelfChange["items"] = [{ key: "displayName", field: "displayName", tier: "confirm", before: null, after: args.name }];
+      if (typeof args.model === "string") createItems.push({ key: "modelId", field: "modelId", tier: "confirm", before: null, after: args.model });
+      if (typeof createConfig.thinkingEffort === "string") createItems.push({ key: "thinkingEffort", field: "thinkingEffort", tier: "confirm", before: null, after: createConfig.thinkingEffort });
+      if (Array.isArray(createConfig.knowloomKbs) && createConfig.knowloomKbs.length > 0) createItems.push({ key: "knowloomKbs", field: "knowloomKbs", tier: "confirm", before: [], after: createConfig.knowloomKbs });
+      if (Array.isArray(createConfig.mcpServers) && createConfig.mcpServers.length > 0) createItems.push({ key: "mcpServers", field: "mcpServers", tier: "confirm", before: [], after: createConfig.mcpServers });
+      if (Array.isArray(createConfig.workspaceDirectories) && createConfig.workspaceDirectories.length > 0) createItems.push({ key: "workspaceDirectories", field: "workspaceDirectories", tier: "confirm", before: [], after: createConfig.workspaceDirectories });
+      if (typeof createConfig.memoryModelId === "string") createItems.push({ key: "memoryModelId", field: "memoryModelId", tier: "confirm", before: null, after: createConfig.memoryModelId });
+      if (typeof createConfig.backupModelId === "string") createItems.push({ key: "backupModelId", field: "backupModelId", tier: "confirm", before: null, after: createConfig.backupModelId });
       const change: FrozenSelfChange = { kind: "agent_create", expectedRevision: 0, ...(placement === undefined ? {} : { placement }),
         patch: {
           name: args.name,
@@ -154,10 +165,30 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
           ...(typeof args.a2aPublished === "boolean" ? { a2aPublished: args.a2aPublished } : {}),
           ...createConfig,
         },
-        items: [{ key: "displayName", field: "displayName", tier: "confirm", before: null, after: args.name }] };
+        items: createItems };
+      // Check the request the way the create will, before the owner is asked: a field that would be refused comes back to the Agent
+      // now, with the reason and the next step, instead of failing after the owner approved it. An Agent created elsewhere (placement)
+      // is checked by that engine. `dryRun` asks for the check alone.
+      if (placement === undefined && deps.tenant !== null) {
+        const { placement: _placement, ...frozen } = change.patch;
+        const checked = await deps.tenant.invoke(deps.principal, "create_agent", {
+          name: frozen.name, ...(frozen.model === undefined ? {} : { model: frozen.model }), ...(frozen.instructions === undefined ? {} : { instructions: frozen.instructions }),
+          ...(frozen.a2aPublished === undefined ? {} : { a2aPublished: frozen.a2aPublished }),
+          ...(args.skills === undefined ? {} : { skills: args.skills }),
+          configuration: createConfig, idempotencyKey: "dry-run", dryRun: true,
+        });
+        const body = isRecord(checked.payload) ? checked.payload : {};
+        if (checked.isError) {
+          const code = typeof body.code === "string" ? body.code : "invalid_arguments";
+          if (args.dryRun !== true) deps.receipt({ tool: name, outcome: "refused", code });
+          return fail(code, `${typeof body.message === "string" ? body.message : "The Agent cannot be created as requested."}\nNothing was proposed to the owner.`, isRecord(body.details) ? body.details : undefined);
+        }
+        if (args.dryRun === true) return { ok: true, payload: { dryRun: true, valid: true } };
+      }
+      if (args.dryRun === true) return fail("unavailable", "The request cannot be checked here; propose it without dryRun.");
       deps.confirm("", change);
       deps.receipt({ tool: name, outcome: "awaiting_approval" });
-      return { ok: true, payload: { status: "awaiting_user_approval", effective: "after_user_approval", message: AWAITING_APPROVAL_MESSAGE, needsApproval: ["displayName"] } };
+      return { ok: true, payload: { status: "awaiting_user_approval", effective: "after_user_approval", message: AWAITING_APPROVAL_MESSAGE, needsApproval: createItems.map(item => item.field) } };
     }
     // A change to an Agent's instructions that a model proposes is the owner's call on every chat door (D3): standing instructions
     // that injected text rewrote would keep working until someone noticed. Other items keep the classifier's own tier.

@@ -93,6 +93,7 @@ const TOOL_SPECS: McpToolSpec[] = [
     instructions: { type: "string", minLength: 1, maxLength: 64000 }, idempotencyKey: { type: "string", minLength: 1, maxLength: 200 },
     access: { type: "string", enum: ["off", "registered", "public"] }, a2aPublished: { type: "boolean" },
     placement: { type: "string", minLength: 1, maxLength: 80, description: "placement: only a machine name the application listed for you; omit to create on this engine. Used by the owner's conversation proposal only." },
+    dryRun: { type: "boolean", description: "Check every field without creating anything: the answer lists each field that would be refused, why, and what to do instead." },
     ...agentConfigurationProperties,
   }, required: ["name", "idempotencyKey"], additionalProperties: false } },
   { name: "update_agent", description: "Update an owned Agent's name/model/instructions/resources/workspaceDirectories/limits/continuousTask/a2aPublished with an expected revision. Preview with dryRun. Capability-widening keys wait for the owner's confirmation (or an interactive `voxloom my agent configure` CLI session). In a conversation, a change to instructions is proposed too and applied only after the owner approves the full text. Never retries a conflict.", inputSchema: { type: "object", properties: {

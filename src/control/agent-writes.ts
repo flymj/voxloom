@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
+import { z } from "zod";
 import type { AdminService } from "../admin/admin-service.ts";
-import { AdminAgentDeleteError, AdminConfirmationRequiredError, AdminKnowledgeSourceError, AdminMcpServerError, AdminRevisionConflictError } from "../admin/admin-service.ts";
+import { AdminAgentDeleteError, AdminAssistantFieldError, AdminConfirmationRequiredError, AdminFeatureDisabledError, AdminKnowledgeSourceError, AdminMcpServerError, AdminRevisionConflictError } from "../admin/admin-service.ts";
 import { classifyAgentChange, confirmationKeys, patchFromDefinition } from "../admin/agent-change.ts";
 import { ThinkingEffortUnsupportedError } from "../runtime/thinking-profile.ts";
 import { applyAgentModelDefault } from "../admin/agent-model-defaults.ts";
@@ -9,6 +10,7 @@ import type { AgentCreateInput } from "../domain.ts";
 import { SkillLibraryError } from "../skills/skill-library.ts";
 import { LibraryChangedError } from "../skills/library-chat.ts";
 import { hostSkillsFailure } from "../admin/host-skills-route.ts";
+import { AgentWorkspaceError } from "../workspaces/agent-workspace-directories.ts";
 import { meetsConfirmTier } from "./confirm-tier.ts";
 import type { ControlProposal } from "./execute.ts";
 import { executeTenantTeamTool } from "./team-tools.ts";
@@ -58,6 +60,67 @@ function agentConfiguration(args: Record<string, unknown>, includeSkills: boolea
   return patch;
 }
 
+/** What to do about a refused field, for the caller that has to fix its request. Host text, addressed to an Agent. */
+const CREATE_FIELD_NEXT: Record<string, string> = {
+  modelId: "Choose a model from list_models, or omit model to follow the platform default.",
+  thinkingEffort: "Omit thinkingEffort (or use \"auto\") to use the model's default; set it later with update_agent if the model supports it.",
+  knowloomKbs: "Omit this knowledge base for now; check list_knowledge_bases or create it first, then attach it later with update_agent.",
+  mcpServers: "Omit this MCP server for now; check list_mcp_servers or add it first, then mount it later with update_agent.",
+  workspaceDirectories: "Use an allowed absolute path or omit workspaceDirectories to use the default Agent home; add directories later with update_agent.",
+  serviceProfile: "Fix the invalid serviceProfile field(s) (plain text within length limits) or omit serviceProfile and set it later with update_agent.",
+  limits: "Use positive integers (or null) for limits, or omit limits to use defaults.",
+  continuousTask: "Pass { enabled: true | false } or omit continuousTask.",
+  backupModelId: "Choose a different model from list_models, or omit backupModelId.",
+  memoryModelId: "Choose a model from list_models, or omit memoryModelId.",
+  skills: "Create the Agent first, then attach skills with attach_agent_skills or update_agent.",
+  features: "Omit fields of features disabled on this engine.",
+};
+
+const clipProblemMessage = (text: string, max = 180): string => {
+  const clean = text.replace(/[\u0000-\u001f\u007f-\u009f]/gu, " ").replace(/\s+/gu, " ").trim();
+  const chars = Array.from(clean);
+  return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : clean;
+};
+
+/** Bounded so the complete refusal + next steps survive Runtime's 1000-char capability message cap. */
+function formatCreateProblems(problems: Array<{ field: string; code: string; message: string; next?: string }>): string {
+  const header = `Cannot create Agent (${problems.length} field${problems.length === 1 ? "" : "s"} refused):`;
+  const footer = "Fix or omit the refused field(s) and call create_agent again; omitted optional settings can be added later with update_agent.";
+  const budget = 860 - header.length - footer.length - 4;
+  const lines: string[] = [];
+  let used = 0;
+  for (let i = 0; i < problems.length; i++) {
+    const problem = problems[i]!;
+    const next = problem.next === undefined ? "" : ` Next: ${problem.next}`;
+    const line = `- ${problem.field}: ${clipProblemMessage(problem.message)}${next}`;
+    if (lines.length > 0 && used + line.length + 1 > budget) {
+      lines.push(`- (+${problems.length - i} more field(s))`);
+      break;
+    }
+    lines.push(line);
+    used += line.length + 1;
+  }
+  return `${header}\n${lines.join("\n")}\n${footer}`;
+}
+
+/** A create_agent dry run: one problem per refused field, each with the refusal and the next step; `valid: true` when nothing is refused. */
+async function createDryRun(fields: Record<string, unknown>, modelResolved: boolean, deps: TenantAgentWriteDeps): Promise<ToolOutcome> {
+  const problems: Array<{ field: string; code: string; message: string }> = [];
+  if (!modelResolved) problems.push({ field: "modelId", code: "default_model_unavailable", message: "No shared default model is available; pass an explicit model." });
+  else problems.push(...deps.admin.agentCreateProblems(fields as AgentCreateInput));
+  const effortFailed = problems.some(problem => problem.field === "thinkingEffort" || problem.field === "modelId");
+  if (typeof fields.thinkingEffort === "string" && typeof fields.modelId === "string" && !effortFailed) {
+    try { await deps.admin.assertThinkingEffortOffered(fields.modelId, fields.thinkingEffort, deps.provisionsRoot); } catch (error) {
+      if (!(error instanceof ThinkingEffortUnsupportedError)) throw error;
+      problems.push({ field: "thinkingEffort", code: error.code, message: error.message });
+    }
+  }
+  if (problems.length === 0) return ok({ dryRun: true, valid: true });
+  const detailed = problems.map(problem => ({ ...problem, ...(CREATE_FIELD_NEXT[problem.field] === undefined ? {} : { next: CREATE_FIELD_NEXT[problem.field] }) }));
+  const code = detailed.every(problem => problem.code === "unavailable") ? "unavailable" : "invalid_arguments";
+  return toolError(code, formatCreateProblems(detailed), { problems: detailed });
+}
+
 async function executeTenantAgentToolInner(name: string, args: Record<string, unknown>, principal: McpPrincipal, deps: TenantAgentWriteDeps): Promise<ToolOutcome> {
   if (principal.anonymous === true || principal.userId === "") return toolError("auth_required", "An authenticated principal is required.");
   if (principal.userId !== deps.ownerAccountId) return toolError("forbidden", "The principal does not match this account.");
@@ -81,8 +144,9 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
       configuration: agentConfiguration(args, false),
     })).digest("hex");
     const reconciliation = () => toolError("idempotency_reconciliation_required", "The prior outcome or request is unknown; reconcile this key before creating another Agent.");
+    const dryRun = optionalBoolean(args.dryRun, "dryRun") === true;
     // Skills cannot be set at creation at all, so the same key must not replay an older success for a skills-bearing request.
-    if (Array.isArray(args.skills) && args.skills.length > 0) {
+    if (!dryRun && Array.isArray(args.skills) && args.skills.length > 0) {
       return toolError("invalid_arguments", "Install the Agent first, then select skills with update_agent.");
     }
     const replay = (): ToolOutcome | null => {
@@ -96,7 +160,8 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
       return ok(prior.response);
     };
     // A durable replay must work even if the default model has changed or the catalog is now unavailable.
-    const prior = replay();
+    // A dry run never replays (nor claims) a key: it only reports what the create would refuse.
+    const prior = dryRun ? null : replay();
     if (prior !== null) return prior;
     const fields: Record<string, unknown> = {
       displayName,
@@ -104,9 +169,12 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
       ...(instructions === undefined ? {} : { instructions }),
       ...(access === undefined ? {} : { pzoneAccess: access }),
       ...(a2aPublished === undefined ? {} : { a2aPublished }),
-      ...agentConfiguration(args, false),
+      ...agentConfiguration(args, dryRun),
     };
     const resolved = await applyAgentModelDefault(fields, { provisionsRoot: deps.provisionsRoot, loadCatalog: async () => await deps.admin.modelConfig() });
+    // dryRun: every check the create would run, each field on its own, nothing claimed or written. The answer says which fields would be
+    // refused, why, and what to do instead, so a caller (an Agent proposing the create) can fix the request before anyone approves it.
+    if (dryRun) return await createDryRun(fields, resolved.ok, deps);
     // An effort the model does not offer is refused before any idempotency claim exists (a later retry with a valid effort is a new request).
     if (resolved.ok && typeof fields.thinkingEffort === "string" && typeof fields.modelId === "string") {
       await deps.admin.assertThinkingEffortOffered(fields.modelId, fields.thinkingEffort, deps.provisionsRoot);
@@ -578,12 +646,22 @@ function tenantError(error: unknown): ToolOutcome {
       : toolError("agent_referenced", "The Agent is still referenced by an installation, team, group grant or schedule.");
   }
   if (error instanceof ThinkingEffortUnsupportedError) return toolError("invalid_arguments", error.message);
-  if (error instanceof AdminKnowledgeSourceError || error instanceof AdminMcpServerError) {
+  if (error instanceof AdminKnowledgeSourceError || error instanceof AdminMcpServerError || error instanceof AgentWorkspaceError || error instanceof AdminAssistantFieldError) {
     return toolError("invalid_arguments", error.message);
+  }
+  if (error instanceof AdminFeatureDisabledError) return toolError("feature_disabled", error.message);
+  if (error instanceof z.ZodError) {
+    const parts = error.issues.slice(0, 4).map(issue => {
+      const path = issue.path.join(".");
+      return path === "" ? issue.message : `${path}: ${issue.message}`;
+    });
+    const extra = error.issues.length > 4 ? ` (+${error.issues.length - 4} more)` : "";
+    return toolError("invalid_arguments", `Invalid Agent fields: ${parts.join("; ")}${extra}`);
   }
   if (error instanceof Error && /not found/iu.test(error.message)) return toolError("not_found", "Agent not found.");
   // A model the account cannot use (no longer shared, or not provisioned): say so, so the caller can choose another one (list_models).
   if (error instanceof Error && error.message === "platform_model_unavailable") return toolError("invalid_arguments", "That model is not available to this account; choose one that list_models lists.");
+  if (error instanceof Error && error.message === "platform_default_backup_collision") return toolError("invalid_arguments", "Backup model resolves to the same model as the platform default; choose another model or omit backupModelId.");
   if (error instanceof Error && error.message === "platform_models_pending") return toolError("unavailable", "The model catalog is being updated; try again in a moment.");
   return toolError("internal_error", "The Agent operation could not be completed.");
 }

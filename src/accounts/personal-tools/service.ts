@@ -959,6 +959,18 @@ const PROCEDURE_OUTLINE_TRACE_STEPS = 400;
 
 /** Launch runtime of a command plugin: what the native CLI host hands a plugin command host. */
 export type ConnectorPluginRuntimes = (pluginId: string) => { host: DwsProviderRuntime["host"]; dirs: DwsProviderRuntime["dirs"]; policy: () => "unsandboxed" | "seatbelt" } | undefined;
+/** What an approved Change came to; `failureMessage` is the refusing tool's own reason (host text), shown with the failed outcome. */
+interface ApprovedOutcome { outcome: "applied" | "stale" | "failed"; revision?: number; failureCode?: string; failureMessage?: string }
+/** What `SelfApprovals.finish` records from an approved Change's outcome: the revision, the failure code and the refusing tool's reason. */
+function finishDetail(done: ApprovedOutcome, extra: { runEnded?: boolean } = {}): Parameters<SelfApprovals["finish"]>[2] {
+  return {
+    ...(done.revision === undefined ? {} : { revision: done.revision }),
+    ...(done.failureCode === undefined ? {} : { failureCode: done.failureCode }),
+    ...(done.failureMessage === undefined ? {} : { failureMessage: done.failureMessage }),
+    ...extra,
+  };
+}
+
 export class PersonalToolsService implements PersonalHttpService {
   readonly #store: PersonalControlStore;
   readonly #mcpEntries: McpEntryStore;
@@ -7720,7 +7732,7 @@ export class PersonalToolsService implements PersonalHttpService {
     } catch { return null; }
     if (apply === null) return null;
     const done = await this.#runApproved(userId, apply);
-    this.#selfApprovals.finish(apply.approvalId, done.outcome, { ...(done.revision === undefined ? {} : { revision: done.revision }), ...(done.failureCode === undefined ? {} : { failureCode: done.failureCode }) });
+    this.#selfApprovals.finish(apply.approvalId, done.outcome, finishDetail(done));
     if (done.outcome !== "applied") return null;
     if (done.revision !== undefined && (tracked.latestRevision === null || done.revision > tracked.latestRevision)) tracked.latestRevision = done.revision;
     this.#note(tracked, "task.self_management", "你已允许此类变更自动执行，本次已直接写入并留下可撤销的记录", { operation, outcome: "applied", standing: true, ...(done.revision === undefined ? {} : { agent_revision: done.revision }) });
@@ -7756,22 +7768,28 @@ export class PersonalToolsService implements PersonalHttpService {
     }
     const done = await this.#runApproved(userId, apply, fields);
     const { outcome, revision } = done;
-    this.#selfApprovals.finish(apply.approvalId, outcome, { ...(revision === undefined ? {} : { revision }), ...(done.failureCode === undefined ? {} : { failureCode: done.failureCode }), ...(runLive ? {} : { runEnded: true }) });
+    this.#selfApprovals.finish(apply.approvalId, outcome, finishDetail(done, runLive ? {} : { runEnded: true }));
     if (!runLive) return guarded(() => this.#view(userId, taskId));
     if (apply.control !== undefined) {
       this.#note(ids, "task.self_management", outcome === "applied" ? "你批准了 Agent 提议的操作，已执行" : `Agent 提议的操作未执行：${outcome}`,
-        { operation: "approval", tool: apply.control.tool, outcome }, outcome === "applied" ? "info" : "warn");
+        { operation: "approval", tool: apply.control.tool, outcome,
+          ...(done.failureCode === undefined ? {} : { failure_code: done.failureCode }),
+          ...(done.failureMessage === undefined ? {} : { failure_message: done.failureMessage.slice(0, 200) }) },
+        outcome === "applied" ? "info" : "warn");
       return guarded(() => this.#view(userId, taskId));
     }
     const tracked = this.#tracked.get(taskId);
     if (revision !== undefined && tracked && (tracked.latestRevision === null || revision > tracked.latestRevision)) tracked.latestRevision = revision;
     this.#note(ids, "task.self_management", outcome === "applied" ? "你批准了 Agent 提议的变更，已写入，对之后的运行生效" : `Agent 提议的变更未写入：${outcome}`,
-      { operation: "approval", outcome, ...(revision === undefined ? {} : { agent_revision: revision }) }, outcome === "applied" ? "info" : "warn");
+      { operation: "approval", outcome, ...(revision === undefined ? {} : { agent_revision: revision }),
+        ...(done.failureCode === undefined ? {} : { failure_code: done.failureCode }),
+        ...(done.failureMessage === undefined ? {} : { failure_message: done.failureMessage.slice(0, 200) }) },
+      outcome === "applied" ? "info" : "warn");
     return guarded(() => this.#view(userId, taskId));
   }
 
   /** Performs what an owner approved: re-runs a frozen control call as the owner, or writes the frozen Agent patch with its confirm keys. Never throws. */
-  async #runApproved(userId: string, apply: NonNullable<ReturnType<SelfApprovals["decide"]>>, fields?: Record<string, string>): Promise<{ outcome: "applied" | "stale" | "failed"; revision?: number; failureCode?: string }> {
+  async #runApproved(userId: string, apply: NonNullable<ReturnType<SelfApprovals["decide"]>>, fields?: Record<string, string>): Promise<ApprovedOutcome> {
     if (apply.kind === "agent_create" || apply.kind === "agent_delete") {
       const wiring = this.#admin;
       if (wiring === null || wiring.tenant === null) return { outcome: "failed", failureCode: "admin_unavailable" };
@@ -7784,7 +7802,7 @@ export class PersonalToolsService implements PersonalHttpService {
           const legacyConfig = typeof raw.configuration === "object" && raw.configuration !== null && !Array.isArray(raw.configuration)
             ? raw.configuration as Record<string, unknown> : {};
           const configuration: Record<string, unknown> = { ...legacyConfig };
-          for (const key of ["limits", "serviceProfile", "thinkingEffort", "knowloomKbs", "mcpServers", "workspaceDirectories", "continuousTask", "discloseKnowledgeSources", "discloseCodePaths"]) {
+          for (const key of ["limits", "serviceProfile", "thinkingEffort", "knowloomKbs", "mcpServers", "workspaceDirectories", "continuousTask", "discloseKnowledgeSources", "discloseCodePaths", "memoryModelId", "backupModelId"]) {
             if (raw[key] !== undefined) configuration[key] = raw[key];
           }
           if (workspaceRoot !== undefined) {
@@ -7802,13 +7820,13 @@ export class PersonalToolsService implements PersonalHttpService {
           const payload = typeof result.payload === "object" && result.payload !== null ? result.payload as Record<string, unknown> : {};
           if (!result.isError) return { outcome: "applied", ...(Number.isSafeInteger(payload.revision) ? { revision: payload.revision as number } : {}) };
           const code = typeof payload.code === "string" ? payload.code : "self_failed";
-          return code === "revision_conflict" ? { outcome: "stale" } : { outcome: "failed", failureCode: code };
+          return code === "revision_conflict" ? { outcome: "stale" } : { outcome: "failed", failureCode: code, ...(typeof payload.message === "string" ? { failureMessage: payload.message } : {}) };
         }
         const result = await wiring.tenant.invoke(principal, "delete_agent", { ref: apply.patch.ref, expectedRevision: apply.expectedRevision });
         const payload = typeof result.payload === "object" && result.payload !== null ? result.payload as Record<string, unknown> : {};
         if (!result.isError) return { outcome: "applied" };
         const code = typeof payload.code === "string" ? payload.code : "self_failed";
-        return code === "revision_conflict" ? { outcome: "stale" } : { outcome: "failed", failureCode: code };
+        return code === "revision_conflict" ? { outcome: "stale" } : { outcome: "failed", failureCode: code, ...(typeof payload.message === "string" ? { failureMessage: payload.message } : {}) };
       } catch { return { outcome: "failed", failureCode: "self_failed" }; }
     }
     if (apply.control !== undefined) {
@@ -7830,7 +7848,7 @@ export class PersonalToolsService implements PersonalHttpService {
         const payload = typeof result.payload === "object" && result.payload !== null ? result.payload as Record<string, unknown> : {};
         const code = result.isError ? payload.code : undefined;
         if (!result.isError) return { outcome: "applied", ...(Number.isSafeInteger(payload.revision) ? { revision: payload.revision as number } : {}) };
-        return code === "revision_conflict" || code === "skill_changed" ? { outcome: "stale" } : { outcome: "failed", ...(typeof code === "string" ? { failureCode: code } : {}) };
+        return code === "revision_conflict" || code === "skill_changed" ? { outcome: "stale" } : { outcome: "failed", ...(typeof code === "string" ? { failureCode: code } : {}), ...(typeof payload.message === "string" ? { failureMessage: payload.message } : {}) };
       } catch { return { outcome: "failed" }; }
     }
     try {
@@ -7840,7 +7858,7 @@ export class PersonalToolsService implements PersonalHttpService {
       const body = typeof response.body === "object" && response.body !== null ? response.body as Record<string, unknown> : {};
       if (response.status === 200 && Number.isSafeInteger(body.revision) && (body.revision as number) >= 1) return { outcome: "applied", revision: body.revision as number };
       if (response.status === 409 && body.code === "revision_conflict") return { outcome: "stale" };
-      return { outcome: "failed", ...(typeof body.code === "string" ? { failureCode: body.code } : {}) };
+      return { outcome: "failed", ...(typeof body.code === "string" ? { failureCode: body.code } : {}), ...(typeof body.message === "string" ? { failureMessage: body.message } : {}) };
     } catch { return { outcome: "failed" }; }
   }
 
@@ -8531,7 +8549,7 @@ export class PersonalToolsService implements PersonalHttpService {
       }
       if (apply !== null) {
         const done = await this.#runApproved(userId, apply, fields);
-        this.#selfApprovals.finish(apply.approvalId, done.outcome, { ...(done.revision === undefined ? {} : { revision: done.revision }), ...(done.failureCode === undefined ? {} : { failureCode: done.failureCode }) });
+        this.#selfApprovals.finish(apply.approvalId, done.outcome, finishDetail(done));
       }
     }
     return this.#changeOf(userId, changeId) ?? fail("NOT_FOUND");

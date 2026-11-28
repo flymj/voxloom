@@ -9,6 +9,7 @@ import { FEATURE_DISABLED_MESSAGE, featureEnabled, type Feature } from "../confi
 import { mcpCredentialComplete } from "../mcp/credential-view.ts";
 import { z } from "zod";
 import {
+  agentCreateSchema,
   agentTeamCreateSchema,
   type AgentTeamCreate,
   agentWorkspaceDirectoriesSchema,
@@ -78,6 +79,7 @@ import {
 import { assertAccountResourcePath, prepareAccountTenant } from "../accounts/tenant-layout.ts";
 import {
   agentWorkspaceStatus,
+  assertAgentWorkspacePathAllowed,
   ensureAgentWorkspacePathEntries,
   ensureAgentWorkspaces,
   type AgentWorkspaceStatus,
@@ -831,6 +833,69 @@ export class AdminService {
 
   agent(agentId: string): AgentDefinition {
     return this.#registry.getAgent(agentId) ?? notFound("Agent");
+  }
+
+  /**
+   * Every synchronous check {@link createAgent} and `Registry.createAgent` run before their write, run without touching SQLite or the
+   * filesystem: one entry per field that would be refused, with the refusal's own code and a readable message. Empty when the create
+   * would pass these checks. (Thinking effort is checked separately with {@link assertThinkingEffortOffered} because it queries Runtime.)
+   */
+  agentCreateProblems(input: AgentCreateInput): Array<{ field: string; code: string; message: string }> {
+    const problems: Array<{ field: string; code: string; message: string }> = [];
+    const seen = new Set<string>();
+    const add = (field: string, code: string, message: string): void => {
+      const normalizedCode = /^[a-z0-9_]{1,64}$/u.test(code) ? code : "invalid_arguments";
+      const key = `${field}\u0000${message}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      problems.push({ field, code: normalizedCode, message });
+    };
+    const check = (field: string, run: () => void): void => {
+      try { run(); } catch (error) {
+        const code = typeof (error as { code?: unknown }).code === "string" ? (error as { code: string }).code : error instanceof Error ? error.message : "invalid_arguments";
+        add(field, code, error instanceof Error ? error.message : String(error));
+      }
+    };
+    const hasSkills = Array.isArray(input.skills) && input.skills.length > 0;
+    const parsed = agentCreateSchema.safeParse(hasSkills ? { ...input, skills: [] } : input);
+    if (!parsed.success) {
+      for (const issue of parsed.error.issues) {
+        const field = issue.path.length > 0 ? String(issue.path[0]) : "configuration";
+        const path = issue.path.join(".");
+        add(field, "invalid_arguments", path === "" ? issue.message : `${path}: ${issue.message}`);
+      }
+    }
+    check("features", () => assertAgentFeatures(input, null));
+    check("modelId", () => assertQcaSentinel(input.kind, input.modelId));
+    const checkModel = (field: "modelId" | "memoryModelId" | "backupModelId", id: string | null | undefined, selection: { kind?: string; modelId?: string | null; memoryModelId?: string | null; backupModelId?: string | null }): void => {
+      if (typeof id !== "string" || id === "") return;
+      try { this.#registry.assertModelSelection(selection); } catch (error) {
+        const raw = error instanceof Error ? error.message : String(error);
+        if (raw === "platform_models_pending") add("modelId", "unavailable", "The model catalog is being updated; try again in a moment.");
+        else if (raw === "platform_default_backup_collision") add("backupModelId", "invalid_arguments", "Backup model resolves to the same model as the platform default.");
+        else if (raw === "platform_model_unavailable") add(field, "platform_model_unavailable", `Model ${id} is not available to this account.`);
+        else add(field, "invalid_arguments", raw);
+      }
+    };
+    const kindOpt = input.kind === undefined ? {} : { kind: input.kind };
+    checkModel("modelId", input.modelId, { ...kindOpt, modelId: input.modelId, memoryModelId: null, backupModelId: null });
+    checkModel("memoryModelId", input.memoryModelId, { ...kindOpt, modelId: null, memoryModelId: input.memoryModelId ?? null, backupModelId: null });
+    checkModel("backupModelId", input.backupModelId, { ...kindOpt, modelId: input.modelId, memoryModelId: null, backupModelId: input.backupModelId ?? null });
+    if (!problems.some(problem => problem.field === "backupModelId")) {
+      check("backupModelId", () => this.#assertBackupModelSelection({ agentId: "new", modelId: input.modelId, backupModelId: input.backupModelId ?? null }));
+    }
+    if (hasSkills) add("skills", "invalid_arguments", "Skills cannot be selected when an Agent is created.");
+    if (Array.isArray(input.knowloomKbs)) check("knowloomKbs", () => this.#assertKnowledgeSources(input.knowloomKbs as string[], []));
+    if (Array.isArray(input.mcpServers)) check("mcpServers", () => this.#assertMcpServers(input.mcpServers as string[], []));
+    if (this.#paths !== null && input.workspaceDirectories !== undefined) {
+      const dirs = agentWorkspaceDirectoriesSchema.safeParse(input.workspaceDirectories);
+      if (dirs.success) {
+        for (const entry of dirs.data) {
+          if (entry.kind === "path") check("workspaceDirectories", () => assertAgentWorkspacePathAllowed(this.#paths!, entry.path));
+        }
+      }
+    }
+    return problems;
   }
 
   createAgent(input: AgentCreateInput): AgentDefinition {

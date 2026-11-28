@@ -328,17 +328,43 @@ test("create_knowledge_base from attachments is rewritten from the run's own fil
 });
 
 test("an owner-interactive chat door turns create/delete into lifecycle proposals, never direct writes", async () => {
-  const { port, log } = harness({ ownerInteractive: true });
+  const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
+  const tenant: TenantToolClient = {
+    async invoke(_p, name, args) { calls.push({ name, args }); return ok({ dryRun: true, valid: true }); },
+  };
+  const { port, log } = harness({ ownerInteractive: true, tenant });
   const del = await port.invoke("delete_agent", { ref: "alice/other", expectedRevision: 2 }, signal());
   expect(del).toMatchObject({ ok: true, payload: { status: "awaiting_user_approval" } });
-  expect(log.tenant).toEqual([]);
+  expect(calls).toEqual([]);
   expect(log.confirms.map((c) => c.change.kind)).toEqual(["agent_delete"]);
-  const cre = await port.invoke("create_agent", { name: "Fresh", idempotencyKey: "k" }, signal());
-  expect(cre).toMatchObject({ ok: true, payload: { status: "awaiting_user_approval" } });
-  expect(log.tenant).toEqual([]);
+  const cre = await port.invoke("create_agent", { name: "Fresh", model: "m", thinkingEffort: "auto", idempotencyKey: "k" }, signal());
+  expect(cre).toMatchObject({ ok: true, payload: { status: "awaiting_user_approval", needsApproval: ["displayName", "modelId", "thinkingEffort"] } });
+  // create_agent validates via a read-only dryRun against the tenant before proposing; it never writes directly.
+  expect(calls).toHaveLength(1);
+  expect(calls[0]!.name).toBe("create_agent");
+  expect(calls[0]!.args).toMatchObject({ name: "Fresh", model: "m", dryRun: true });
   expect(log.confirms.map((c) => c.change.kind)).toEqual(["agent_delete", "agent_create"]);
   // The answering Agent still cannot delete itself.
   expect(await port.invoke("delete_agent", { ref: "alice/current", expectedRevision: 2 }, signal())).toMatchObject({ ok: false, code: "agent_in_use" });
+});
+
+test("create_agent refuses invalid fields upfront before proposing to the owner, with the tenant's reason and next steps", async () => {
+  const tenant: TenantToolClient = {
+    async invoke(_p, name, args) {
+      expect(name).toBe("create_agent");
+      expect(args.dryRun).toBe(true);
+      return toolError("invalid_arguments", "Cannot create Agent (1 field refused):\n- thinkingEffort: Model magpie:sol offers no thinking-effort control. Next: Omit thinkingEffort.", {
+        problems: [{ field: "thinkingEffort", code: "thinking_effort_unsupported" }],
+      });
+    },
+  };
+  const { port, log } = harness({ ownerInteractive: true, tenant });
+  const res = await port.invoke("create_agent", { name: "Debug大屎", model: "magpie:sol", thinkingEffort: "high", idempotencyKey: "k" }, signal());
+  expect(res).toMatchObject({ ok: false, code: "invalid_arguments", details: { problems: [{ field: "thinkingEffort", code: "thinking_effort_unsupported" }] } });
+  expect((res as { message: string }).message).toContain("thinkingEffort");
+  expect((res as { message: string }).message).toContain("Nothing was proposed to the owner.");
+  expect(log.confirms).toEqual([]);
+  expect(log.receipts).toEqual([{ tool: "create_agent", outcome: "refused", code: "invalid_arguments" }]);
 });
 
 test("invoke accepts args either as an object or as a JSON object string (for OpenAI strict schemas)", async () => {
