@@ -35,6 +35,7 @@ import { A2A_ARTIFACT_V13_SCHEMA, A2A_INBOUND_SCHEMA, A2aArtifactLinkStore, A2aI
 import { A2A_OUTBOUND_V14_SCHEMA, HANDOFF_V16_SCHEMA, MESSAGE_PARTS_V15_SCHEMA, PERSONAL_ARTIFACT_V12_SCHEMA, PERSONAL_COLLABORATION_SCHEMA, PersonalCollaborationStore } from "./collaboration-store.ts";
 import { ArtifactStore, type ArtifactStoreOptions } from "./artifact-store.ts";
 import { PERSONAL_SCHEDULE_SCHEMA, SCHEDULE_DELIVERY_SCHEMA, PersonalScheduleStore } from "./schedule-store.ts";
+import { PersonalWatchStore } from "./watch-store.ts";
 import { SCHEDULE_EXECUTION_SOURCE_SCHEMA } from "./schedule-source.ts";
 import { isRehearsalSource, PERSONAL_ACTION_CATALOG_REVISION, type PersonalAccountPin, type PersonalAccountView, type PersonalAuthSessionRecord, type PersonalAuthSessionStatus,
   type PersonalActionId, type PersonalAdmissionInput, type PersonalApprovalClass, type PersonalApprovalView,
@@ -834,6 +835,7 @@ export class PersonalControlStore {
   readonly #rehearsal: boolean;
   readonly #db: Database;
   #schedules: PersonalScheduleStore | null = null;
+  #watches: PersonalWatchStore | null = null;
   #loops: LoopStore | null = null;
   #parks: TaskParkStore | null = null;
   #changes: ChangeStore | null = null;
@@ -1178,6 +1180,13 @@ export class PersonalControlStore {
     return guarded(() => {
       if (this.#closed || this.#readOnly) fail("UNAVAILABLE");
       return this.#schedules ??= new PersonalScheduleStore(this.#db);
+    });
+  }
+  /** Generic async task monitors (`personal_watches`) share this database; every method is scoped by user id. */
+  watches(): PersonalWatchStore {
+    return guarded(() => {
+      if (this.#closed || this.#readOnly) fail("UNAVAILABLE");
+      return this.#watches ??= new PersonalWatchStore(this.#db);
     });
   }
   /** Agent collaboration state shares this database. */
@@ -2418,7 +2427,7 @@ export class PersonalControlStore {
    * Immutable source+Agent and caller idempotency identity; replay never reauthorizes mutable pins. `teamContext` is the serialized
    * team envelope of a NEW row (a function is evaluated only on insert, never on a replay); a replay keeps the original envelope.
    */
-  admitRequest(userId: string, input: PersonalAdmissionInput, now?: number, options?: { publicConversation?: PublicConversation; schedule?: import("./schedule-conversation.ts").ScheduleOrigin; requestId?: string; teamContext?: string | null | (() => string | null); pluginIds?: readonly string[]; allowEmptyPolicy?: boolean; correlationId?: string; requester?: Record<string, unknown>; installation?: { installationId: string; hostAccountId: string }; digitalTwin?: NonNullable<PersonalRequestSource["digitalTwin"]>; twinInstanceClaim?:{token:string;agentRevision:(owner:string,agentId:string)=>number|null} }): PersonalAdmittedRequest {
+  admitRequest(userId: string, input: PersonalAdmissionInput, now?: number, options?: { publicConversation?: PublicConversation; schedule?: import("./schedule-conversation.ts").ScheduleOrigin; watch?: NonNullable<PersonalRequestSource["watch"]>; requestId?: string; teamContext?: string | null | (() => string | null); pluginIds?: readonly string[]; allowEmptyPolicy?: boolean; correlationId?: string; requester?: Record<string, unknown>; installation?: { installationId: string; hostAccountId: string }; digitalTwin?: NonNullable<PersonalRequestSource["digitalTwin"]>; twinInstanceClaim?:{token:string;agentRevision:(owner:string,agentId:string)=>number|null} }): PersonalAdmittedRequest {
     return this.#decision(userId, now, (time) => {
       // `pluginIds` marks a delegated-call scope (R6-3: the sharer's side of a member's shared-plugin calls): its policy may legitimately be empty and its plugin snapshot is filtered.
       const value = validateAdmission(input, { allowEmptyPolicy: options?.pluginIds !== undefined || options?.allowEmptyPolicy === true });
@@ -2443,7 +2452,7 @@ export class PersonalControlStore {
       if (this.#db.query("SELECT 1 FROM personal_requests WHERE request_id=?").get(requestId) !== null) fail("CONFLICT");
       this.#db.query(`INSERT INTO personal_requests(request_id,user_id,source_key,idempotency_key,admission_json,
         source_json,agent_json,input,input_digest,policy_json,catalog_revision,created_at,team_context_json,plugin_capture_eligible,requester_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1,?)`)
-        .run(requestId, userId, value.sourceKey, value.idempotencyKey, value.admission, JSON.stringify({ ...value.source, ...(options?.digitalTwin === undefined ? {} : { digitalTwin: options.digitalTwin }), ...(options?.publicConversation === undefined ? {} : { publicConversation: publicConversationSchema.parse(options.publicConversation) }), ...(options?.schedule === undefined ? {} : { schedule: options.schedule }), ...(options?.correlationId === undefined ? {} : { correlationId: options.correlationId }), ...(options?.installation === undefined ? {} : { installation: options.installation }) }),
+        .run(requestId, userId, value.sourceKey, value.idempotencyKey, value.admission, JSON.stringify({ ...value.source, ...(options?.digitalTwin === undefined ? {} : { digitalTwin: options.digitalTwin }), ...(options?.publicConversation === undefined ? {} : { publicConversation: publicConversationSchema.parse(options.publicConversation) }), ...(options?.schedule === undefined ? {} : { schedule: options.schedule }), ...(options?.watch === undefined ? {} : { watch: options.watch }), ...(options?.correlationId === undefined ? {} : { correlationId: options.correlationId }), ...(options?.installation === undefined ? {} : { installation: options.installation }) }),
           JSON.stringify(value.agent), value.input, value.digest, JSON.stringify(value.policy), value.policy.catalogRevision, time, teamContext, options?.requester === undefined ? null : JSON.stringify(options.requester));
       if (twin !== undefined) this.#registerTwinAdmission(userId, value, twin, options?.requester, requestId, time,options?.twinInstanceClaim);
       for (const account of accounts) {

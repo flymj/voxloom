@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 
 import type { McpServerConfig } from "../config/settings.ts";
-import { McpClient, McpError, MCP_PROTOCOL_VERSION, type McpTool, type McpTransportClient } from "./client.ts";
+import { McpClient, McpError, MCP_PROTOCOL_VERSION, type McpTool, type McpToolResult, type McpTransportClient } from "./client.ts";
 import { classifyTool, mcpLevelRank, type McpHighReason, type McpToolLevel } from "./servers.ts";
 
 /**
@@ -204,6 +204,77 @@ const needsOwnIdentity = (server: string, tool: string, confirmed: McpToolLevel 
   ? `这个操作（${server}/${tool}）需要用你本人的身份执行：共享人没有授权高风险级别的操作。请在管理台「个人资源 → MCP」连接你自己的 ${server}，或让群管理员向共享人申请更高权限。`
   : `这个操作（${server}/${tool}）需要用你本人的身份执行：共享人只授权了只读。请在管理台「个人资源 → MCP」连接你自己的 ${server}，或让群管理员向共享人申请写权限。`;
 const TRUNCATED_MARK = "…（结果已截断）";
+
+const NON_TERMINAL_STATES = new Set([
+  "queued", "pending", "running", "in_progress", "in-progress", "submitted",
+  "accepted", "processing", "building", "waiting", "scheduled", "working",
+  "initializing", "starting",
+]);
+const STATUS_KEYS = ["status", "state", "phase", "job_status", "jobStatus", "run_status", "runStatus", "task_status", "taskStatus"];
+const ID_KEY_PATTERN = /(?:^id$|Id$|_id$|handle$|token$|url$|href$)/u;
+const NESTED_ENVELOPE_KEYS = ["data", "result", "job", "task", "run", "operation", "build", "execution"];
+
+function findNonTerminalReceipt(payload: unknown): { status: string; idKey: string } | null {
+  const inspectObject = (obj: Record<string, unknown>): { status: string; idKey: string } | null => {
+    let status: string | null = null;
+    for (const key of STATUS_KEYS) {
+      const value = obj[key];
+      if (typeof value === "string" && NON_TERMINAL_STATES.has(value.trim().toLowerCase())) {
+        status = value.trim();
+        break;
+      }
+    }
+    if (status === null) return null;
+    for (const [key, value] of Object.entries(obj)) {
+      if (!ID_KEY_PATTERN.test(key)) continue;
+      if ((typeof value === "string" && value.trim() !== "") || typeof value === "number") {
+        return { status, idKey: key };
+      }
+    }
+    return null;
+  };
+  if (!isRecord(payload)) return null;
+  const direct = inspectObject(payload);
+  if (direct !== null) return direct;
+  for (const wrapperKey of NESTED_ENVELOPE_KEYS) {
+    const nested = payload[wrapperKey];
+    if (isRecord(nested)) {
+      const found = inspectObject(nested);
+      if (found !== null) return found;
+    }
+  }
+  return null;
+}
+
+/**
+ * Vendor-agnostic async receipt detector: returns a short non-intrusive system hint when an MCP tool returns either
+ * a standard MCP Task handle (`task.taskId`) or a generic non-terminal JSON receipt (`status=queued|running|...` + id)
+ * on a server that exposes read-tier tools. Never names any specific product or vendor.
+ */
+export function detectAsyncReceiptHint(input: {
+  serverId: string;
+  result: McpToolResult;
+  hasReadTools: boolean;
+}): string | null {
+  if (input.result.task !== undefined && (input.result.task.status === "working" || input.result.task.status === "input_required")) {
+    return `\n\n[系统提示] 该 MCP 服务返回了标准异步任务句柄（taskId=${input.result.task.taskId}，状态=${input.result.task.status}）。不要在当前轮次里休眠轮询；如需在完成后自动跟进，请调用 agent_self.watch_create，使用 probe={ kind: "mcp_task", serverId: "${input.serverId}", taskId: "${input.result.task.taskId}" }，告知用户后立即结束本轮。`;
+  }
+  if (!input.hasReadTools) return null;
+  let payload: unknown = input.result.structuredContent;
+  if (payload === undefined) {
+    const trimmed = input.result.text.trim();
+    if (trimmed.startsWith("{")) {
+      try {
+        payload = JSON.parse(trimmed);
+      } catch {
+        payload = undefined;
+      }
+    }
+  }
+  const receipt = findNonTerminalReceipt(payload);
+  if (receipt === null) return null;
+  return `\n\n[系统提示] 该工具返回了进行中的异步回执（状态=${receipt.status}，标识字段=${receipt.idKey}）。不要在当前轮次里循环休眠等待；如需在完成后自动跟进，请调用 agent_self.watch_create 注册后台监控（优先使用 probe.kind="mcp_tool" 绑定服务 "${input.serverId}" 的只读查询工具，零模型开销），告知用户后立即结束本轮。`;
+}
 
 interface Grant {
   grantId: string;
@@ -519,11 +590,27 @@ export async function startMcpMountServer(options: McpMountServerOptions): Promi
         isRecord(item) && item.type === "text" && typeof item.text === "string" ? { ...item, text: client.redact(item.text) } : item);
       const max = restrict?.maxResultChars;
       const capped = max === undefined ? { content, cut: false } : truncateContent(content, max);
+      // Append a concise vendor-agnostic hint when a tool returns a standard MCP Task handle or an in-progress async receipt.
+      let finalContent = capped.content;
+      if (!capped.cut) {
+        const cachedTools = grant.catalogs.get(serverId)?.tools ?? [];
+        const hasReadTools = cachedTools.some((entry) => {
+          const vis = visibility(grant, config, entry);
+          return vis.visible && !vis.write && vis.level === "read";
+        });
+        const asyncHint = detectAsyncReceiptHint({ serverId, result, hasReadTools });
+        if (asyncHint !== null) {
+          const currentLen = finalContent.reduce<number>((sum, item) => sum + (isRecord(item) && item.type === "text" && typeof item.text === "string" ? item.text.length : 0), 0);
+          if (max === undefined || currentLen + asyncHint.length <= max) {
+            finalContent = [...finalContent, { type: "text", text: asyncHint }];
+          }
+        }
+      }
       // Structured content bypasses the text cap, so a restricted result keeps it only while it fits.
       const structured = result.structuredContent === undefined
         || (max !== undefined && (capped.cut || (JSON.stringify(result.structuredContent) ?? "").length > max))
         ? {} : { structuredContent: result.structuredContent };
-      return rpcResult(id, { content: capped.content, ...structured });
+      return rpcResult(id, { content: finalContent, ...structured });
     } catch (error) {
       emit(grant, serverId, tool, tier, "upstream_error");
       return toolError(id, describeFailure(error));

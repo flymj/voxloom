@@ -304,8 +304,10 @@ export function buildPersonalAgentRun(options: {
     const owned = options.agent.ownerAccountId === options.self.userId;
     const defaultProviderSkills = null; // Prepared plugin readiness is supplied by the run owner.
     const scheduleId = sourceProvider === "routine" ? /^routine:([0-9a-f-]{36})$/u.exec(options.source?.connectionScope ?? "")?.[1] : undefined;
+    const watchOrigin = options.source?.watch;
     self = {
       ...(scheduleId === undefined ? {} : { scheduleId }),
+      ...(watchOrigin === undefined ? {} : { watchOrigin }),
       displayName: definition.displayName, agentId: definition.agentId, revision: definition.revision, modelId,
       thinkingEffort: definition.thinkingEffort ?? null, skillNames: definition.skills.map(skill => skill.name),
       knowledgeBaseCount: definition.knowloomKbs.length, mcpServerIds: definition.mcpServers, owned, ownerDisplayName: options.self.ownerDisplayName ?? null,
@@ -316,7 +318,7 @@ export function buildPersonalAgentRun(options: {
       ...(options.self.scheduleInitiatorAvailable === undefined ? {} : { scheduleInitiatorAvailable: options.self.scheduleInitiatorAvailable }),
       ...(options.self.scheduleConversationReason === undefined ? {} : { scheduleConversationReason: options.self.scheduleConversationReason }),
       ...(options.self.hostEnvironment === undefined ? {} : { hostEnvironment: options.self.hostEnvironment }),
-      operations: selfOperationStatuses({ owned, sourceProvider, ...(options.self.implementedOperations === undefined ? {} : { implemented: options.self.implementedOperations }),
+      operations: selfOperationStatuses({ owned, sourceProvider, ...(watchOrigin === undefined ? {} : { watchOrigin }), ...(options.self.implementedOperations === undefined ? {} : { implemented: options.self.implementedOperations }),
         ...(options.self.adminTools === undefined ? {} : { admin: { refusal: options.self.adminRefusal ?? null, tools: options.self.adminTools,
           ...(options.self.adminOperatorTools === undefined ? {} : { operatorTools: options.self.adminOperatorTools, operator: options.self.adminOperator === true }) } }) }),
     };

@@ -13,24 +13,26 @@ export function isSilentResult(text: string): boolean { return text.trim() === N
 export interface SilenceSource {
   /** Set for a schedule occurrence, personal (`routine:`) or conversation-bound. */
   schedule?: unknown;
+  /** Set for a watch-originated background check or wake run. */
+  watch?: unknown;
   /** True for one cycle of a continuous task. */
   loopCycle?: boolean;
   provider?: string;
 }
 
 /**
- * Proactive work nobody is waiting on may end silently: schedule occurrences, continuous-task cycles and the digital twin.
+ * Proactive work nobody is waiting on may end silently: schedule occurrences, watch checks, continuous-task cycles and the digital twin.
  * A task a person just asked for (channel, Workbench, Console, MCP/Agent API, A2A, connector) never may: there the sentinel is
  * an ordinary answer.
  */
 export function silenceAllowed(source: SilenceSource): boolean {
-  return source.schedule !== undefined || source.loopCycle === true || source.provider === "digital_twin";
+  return source.schedule !== undefined || source.watch !== undefined || source.loopCycle === true || source.provider === "digital_twin";
 }
 
 /** Hosts instruct the model about the sentinel only where the host itself adds it (the twin prompt carries its own wording). */
 export const SILENCE_INSTRUCTION = "这是一次后台检查，没有人在等待即时回复。如果没有值得对方关注的新变化，最终回复只输出 NO_REPLY（不要附带任何其他文字）；有变化时只说明变化本身。";
 export function silenceInstruction(source: SilenceSource): string | null {
-  return source.provider !== "digital_twin" && (source.schedule !== undefined || source.loopCycle === true) ? SILENCE_INSTRUCTION : null;
+  return source.provider !== "digital_twin" && (source.schedule !== undefined || source.watch !== undefined || source.loopCycle === true) ? SILENCE_INSTRUCTION : null;
 }
 
 /**

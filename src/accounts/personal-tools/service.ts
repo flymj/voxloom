@@ -172,9 +172,12 @@ import { StandingApprovals, standingAutoAppliable, standingConfigAutoAppliable, 
 import { StandingStore } from "./standing-store.ts";
 import { SHARED_INSTRUCTIONS_TOOLS } from "./shared-instructions.ts";
 import { runScheduleOperation } from "./self-schedule.ts";
+import { runWatchOperation } from "./self-watch.ts";
 import type { PersonalScheduleStore } from "./schedule-store.ts";
+import type { PersonalWatchStore } from "./watch-store.ts";
+import type { WatchHostEvent, WatchWakeAdmission } from "./watch-host.ts";
 import { twinContextArgsSchema, memoryGetArgsSchema, memoryNoteArgsSchema, memorySearchArgsSchema, MEMORY_NOTE_REFUSED_PROVIDERS, MEMORY_OPERATIONS, type MemoryOperation } from "./self-protocol.ts";
-import { MCP_OPERATIONS, SCHEDULE_OPERATIONS, type McpOperation } from "./self-protocol.ts";
+import { MCP_OPERATIONS, SCHEDULE_OPERATIONS, WATCH_OPERATIONS, type McpOperation, type WatchOperation } from "./self-protocol.ts";
 import { DINGTALK_MESSAGE_OPERATIONS, dingTalkMessageArgsSchema, dingTalkMessageStatusArgsSchema, type DingTalkMessageArgs, type DingTalkMessageResult } from './dingtalk-message-protocol.ts';
 import { invokeAgentSkills, type InvokeAgentSkills } from "./self-skills.ts";
 import { AWAITING_APPROVAL_MESSAGE, SELF_CONFIG_KEYS, type SelfAwaitingApproval, type SelfUpdateConfigResult } from "./self-protocol.ts";
@@ -1468,7 +1471,7 @@ export class PersonalToolsService implements PersonalHttpService {
   /** Operations this deployment can actually perform; the rest are reported as self_unavailable. */
   #implementedSelfOperations(tracked?: Tracked, ownerId?: string): ReadonlySet<string> {
     if (tracked?.managedCloudChild === true) return new Set(["describe"]);
-    const ops = new Set<string>(["describe", "twin_context", ...SCHEDULE_OPERATIONS]);
+    const ops = new Set<string>(["describe", "twin_context", ...SCHEDULE_OPERATIONS, ...(this.#rehearsal ? [] : WATCH_OPERATIONS)]);
     if (!this.#rehearsal && (tracked !== undefined || ownerId !== undefined) && this.#ownerMessages?.available(tracked ? principalAccountId(tracked.authority) : ownerId!)) ops.add("send_owner_message");
     if (this.#channelPublisher?.sendDingTalkMessage && this.#channelPublisher?.dingTalkMessageStatus && !this.#rehearsal) for (const op of DINGTALK_MESSAGE_OPERATIONS) ops.add(op);
     if (this.#updateAgent !== undefined) ops.add("update_config");
@@ -1483,6 +1486,7 @@ export class PersonalToolsService implements PersonalHttpService {
     if (tracked?.sharedPlugins != null) {
       ops.delete("update_config");
       for (const op of MCP_OPERATIONS) ops.delete(op);
+      for (const op of WATCH_OPERATIONS) ops.delete(op);
     }
     return ops;
   }
@@ -3451,7 +3455,51 @@ export class PersonalToolsService implements PersonalHttpService {
     return row?.status === "running" && row.generation === origin.generation && row.requestId === origin.requestId;
   }
   /** The durable schedules of this service's control store (every method is scoped by user id). */
+  #watchObserver: ((userId: string, event: WatchHostEvent) => void) | null = null;
   schedules(): PersonalScheduleStore { return this.#store.schedules(); }
+  watches(): PersonalWatchStore { return this.#store.watches(); }
+  setWatchObserver(observer: ((userId: string, event: WatchHostEvent) => void) | null): void {
+    this.#watchObserver = observer;
+  }
+
+  /** Admits a background Watch wake or agent_check run onto the originating thread/destination. */
+  async admitWatchTask(userId: string, input: WatchWakeAdmission): Promise<PersonalTaskView> {
+    if (this.#rehearsal || !this.#isUserEnabled(userId)) fail("UNAVAILABLE");
+    const prePolicy = this.#resolveAgent(userId, input.agent);
+    if (prePolicy === null) fail("UNAVAILABLE");
+    return await this.#admitAndStart(
+      userId,
+      { agent: input.agent, input: input.input, idempotencyKey: input.occurrenceKey },
+      (data) => {
+        const policy = this.#resolveAgent(userId, data.agent);
+        if (policy === null) fail("UNAVAILABLE");
+        const conversationId = input.destination.kind === "agent_thread"
+          ? apiConversationSourceId(input.destination.conversationId)
+          : userId;
+        return {
+          policy,
+          source: {
+            provider: "routine",
+            connectionScope: `watch:${input.watchId}`,
+            conversationId,
+            messageId: input.occurrenceKey,
+          },
+        };
+      },
+      undefined,
+      undefined,
+      undefined,
+      {
+        requester: { kind: "schedule", scheduleId: `watch:${input.watchId}` },
+        watch: {
+          watchId: input.watchId,
+          mode: input.mode,
+          ...(input.checkNumber === undefined ? {} : { checkNumber: input.checkNumber }),
+        },
+        ...(prePolicy.actionIds.length === 0 ? { allowEmptyPolicy: true } : {}),
+      },
+    );
+  }
   /** Console creation uses the same current Agent authorization as an ordinary personal task. */
   assertScheduleCreate(userId: string, agent: PersonalRequestAgent): void {
     if (this.#rehearsal || !this.#isUserEnabled(userId)) fail("UNAVAILABLE");
@@ -3770,7 +3818,7 @@ export class PersonalToolsService implements PersonalHttpService {
 
   /** Shared admission + start of createTask and admitChannelTask. `choose` supplies the policy and the immutable source. */
   async #admitAndStart(userId: string, input: PersonalTaskCreateInput,
-    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { files?: readonly RuntimeFileAttachment[]; publicConversation?: PublicConversation; delegation?: TaskDelegation; schedule?: ScheduleOrigin; deadlineCapAt?: number | null; requestId?: string; teamContext?: string; ingressContext?: InstallationRunContext; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" }; correlationId?: string; digitalTwin?: NonNullable<PersonalRequestSource["digitalTwin"]>; twinInstanceClaim?:{token:string;agentRevision:(owner:string,agentId:string)=>number|null}; allowEmptyPolicy?: boolean; dryRun?: boolean }): Promise<PersonalTaskView> {
+    choose: (data: PersonalTaskCreateInput) => { policy: PersonalTaskPolicy; source: PersonalRequestSource }, session?: { key: string }, resultDelivery?: ResultDeliveryHint, images?: readonly RuntimeImageAttachment[], options?: { files?: readonly RuntimeFileAttachment[]; publicConversation?: PublicConversation; delegation?: TaskDelegation; schedule?: ScheduleOrigin; watch?: NonNullable<PersonalRequestSource["watch"]>; deadlineCapAt?: number | null; requestId?: string; teamContext?: string; ingressContext?: InstallationRunContext; requester?: RunRequester; installation?: { installationId: string; hostAccountId: string; conversationKind?: "direct" | "group" }; correlationId?: string; digitalTwin?: NonNullable<PersonalRequestSource["digitalTwin"]>; twinInstanceClaim?:{token:string;agentRevision:(owner:string,agentId:string)=>number|null}; allowEmptyPolicy?: boolean; dryRun?: boolean }): Promise<PersonalTaskView> {
     // Resolved before the synchronous admit-reserve-submit step so a concurrent replay still sees the tracker.
     const target = this.#target(userId);
     const gate = await this.#gate(target);
@@ -3804,6 +3852,7 @@ export class PersonalToolsService implements PersonalHttpService {
           teamContext: options?.teamContext ?? (options?.delegation === undefined ? this.#teamContextFor(userId, data) : serializeTeamContext(null, options.delegation)),
           ...(pluginIds === undefined ? {} : { pluginIds }),
           ...(options?.schedule === undefined ? {} : { schedule: options.schedule }),
+          ...(options?.watch === undefined ? {} : { watch: options.watch }),
           // R6-3: the group installation rides in source_json, so a task resumed after a restart rebuilds its shared layers from the row.
           ...(options?.installation === undefined || (admission.source.provider !== "dingtalk" && !options?.schedule) ? {} : { installation: options.installation }),
           // Recorded on the new row only; a replay keeps the original correlation and requester.
@@ -4020,7 +4069,7 @@ export class PersonalToolsService implements PersonalHttpService {
         webAccess = { effective: false, source: "binding_inactive" };
       }
       if (ingressWeb === "off" || inheritedIngress?.webAccessEnabled === false) input = { ...input, instructions: [...input.instructions, INGRESS_WEB_OFF_INSTRUCTION] };
-      input = { ...input, instructions: [...input.instructions, ...silentRunInstructions({ schedule: request.source.schedule, requestId: request.requestId, loops: this.#store.loops(), schedules: this.schedules(), completedText: id => this.#completedText(id) })] };
+      input = { ...input, instructions: [...input.instructions, ...silentRunInstructions({ schedule: request.source.schedule, watch: request.source.watch, requestId: request.requestId, loops: this.#store.loops(), schedules: this.schedules(), completedText: id => this.#completedText(id) })] };
       if (installationRef !== null && (ingressActive || inheritedIngress !== null)) {
         const frozen = this.#store.freezeIngressContext(userId, request.requestId, inheritedIngress ?? {
           policy: ingressPolicy, webAccessEnabled: webAccess.effective, installation: { installationId: installationRef.installationId, hostAccountId: installationRef.hostAccountId }, bindingEpoch: ingressEpoch,
@@ -4146,7 +4195,7 @@ export class PersonalToolsService implements PersonalHttpService {
   }
   #refreshSelfOperations(tracked: Tracked, request: PersonalAdmittedRequest): void {
     if (tracked.self === null) return;
-    tracked.self.operations = selfOperationStatuses({ owned: tracked.self.owned, sourceProvider: tracked.self.sourceProvider, implemented: this.#implementedSelfOperations(tracked), admin: this.#adminStatusInput(tracked, request.source, this.#workbenchDelegation(tracked) !== null) });
+    tracked.self.operations = selfOperationStatuses({ owned: tracked.self.owned, sourceProvider: tracked.self.sourceProvider, ...(request.source.watch === undefined ? {} : { watchOrigin: request.source.watch }), implemented: this.#implementedSelfOperations(tracked), admin: this.#adminStatusInput(tracked, request.source, this.#workbenchDelegation(tracked) !== null) });
   }
 
   /**
@@ -5479,6 +5528,28 @@ export class PersonalToolsService implements PersonalHttpService {
               throw error instanceof SelfExecutionError ? error : new SelfExecutionError("self_failed");
             }
           }
+          if ((WATCH_OPERATIONS as readonly string[]).includes(operation)) {
+            if (tracked.sharedPlugins !== null || this.#rehearsal) throw new SelfExecutionError("self_unavailable");
+            if (!(await usable()) || tracked.self === null) throw new SelfExecutionError("self_unavailable");
+            try {
+              return await runWatchOperation({
+                store: this.#store.watches(),
+                mcpHost: execution?.mcp,
+                mountedMcpIds: tracked.self.mcpServerIds,
+                ...(this.#scheduleConversations ? { conversations: this.#scheduleConversations } : {}),
+                ...(this.#watchObserver === null ? {} : { onEvent: this.#watchObserver }),
+                request: live(),
+                userId: principalAccountId(tracked.authority),
+                requestId: tracked.requestId,
+                operation: operation as WatchOperation,
+                args,
+                signal: context.signal,
+                now: Date.now(),
+              });
+            } catch (error) {
+              throw error instanceof SelfExecutionError ? error : new SelfExecutionError("self_failed");
+            }
+          }
           if ((MCP_OPERATIONS as readonly string[]).includes(operation)) {
             if (tracked.sharedPlugins !== null) throw new SelfExecutionError("self_unavailable");
             if (!(await usable()) || tracked.self === null) throw new SelfExecutionError("self_unavailable");
@@ -5506,7 +5577,7 @@ export class PersonalToolsService implements PersonalHttpService {
             ...(describeHostEnv === undefined ? {} : { hostEnvironment: describeHostEnv }),
             ownerDisplayName: owned ? null : tracked.self.ownerDisplayName,
             ...(tracked.latestRevision === null ? {} : { latestRevision: tracked.latestRevision }),
-            operations: selfOperationStatuses({ owned, sourceProvider, implemented: delegation !== null ? new Set(["describe"]) : this.#implementedSelfOperations(tracked), admin: this.#adminStatusInput(tracked, currentRequest.source, delegation !== null) }),
+            operations: selfOperationStatuses({ owned, sourceProvider, ...(currentRequest.source.watch === undefined ? {} : { watchOrigin: currentRequest.source.watch }), implemented: delegation !== null ? new Set(["describe"]) : this.#implementedSelfOperations(tracked), admin: this.#adminStatusInput(tracked, currentRequest.source, delegation !== null) }),
           });
         } } satisfies SelfExecutionPort,
         // The run holds a bound personal memory store: the executor also grants agent_self.memory_* (decided here, never by the child).
@@ -5975,7 +6046,7 @@ export class PersonalToolsService implements PersonalHttpService {
     // A twin task's result may be held as a draft for the owner, or deliberately not sent (the twin store is the authority).
     let twin = { held: false, silent: false, failed: false, uncertain: false };
     if (status === "completed" && source.provider === "digital_twin") { try { twin = twinOutcomeHint(this.#store.digitalTwins(), taskId); } catch { /* an unreadable store leaves the ordinary outcome */ } }
-    const decided = decideOutcomeKind({ status, text, silenceAllowed: silenceAllowed({ schedule: source.schedule, loopCycle, provider: source.provider }), held: twin.held,
+    const decided = decideOutcomeKind({ status, text, silenceAllowed: silenceAllowed({ schedule: source.schedule, watch: source.watch, loopCycle, provider: source.provider }), held: twin.held,
       unproven: status === "completed" && this.#operations.list(taskId).some(operation => operation.outcome === "unknown"),
       interrupted: status === "failed" && isInterruptedReason(this.#terminalReason(taskId)) });
     const kind = refineTwinOutcome(decided, twin);

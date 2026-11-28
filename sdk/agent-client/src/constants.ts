@@ -17,7 +17,7 @@ export type ErrorCode = typeof ERROR_CODES[number];
 export const RUN_EVENT_KINDS = ["status", "stage", "body.start", "body.delta", "body.reset", "body.commit", "question", "terminal", "user.steer"] as const;
 export const SSE_EVENT_NAMES = { run: "run", error: "error" } as const;
 /** Account event stream (`GET /events`, `capabilities.accountEvents`): frame types, as the server's contract lists them. */
-export const ACCOUNT_EVENT_TYPES = ["agent.changed", "change.pending", "change.settled", "dream.report", "group.activity", "group.changed", "models.changed", "pin.changed"] as const;
+export const ACCOUNT_EVENT_TYPES = ["agent.changed", "change.pending", "change.settled", "dream.report", "group.activity", "group.changed", "models.changed", "pin.changed", "watch.changed", "watch.triggered"] as const;
 export const ACCOUNT_EVENT_CONTROL_TYPES = ["ready", "reset"] as const;
 /** Conversation ids: the server refuses anything else with invalid_request. */
 export const CONVERSATION_ID_PATTERN = /^[A-Za-z0-9._-]{1,64}$/u;

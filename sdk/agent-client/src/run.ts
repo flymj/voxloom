@@ -111,6 +111,11 @@ export function supportsSchedules(meta: Meta): boolean {
   return meta?.capabilities?.schedules === true;
 }
 
+/** True when the server supports generic background Watches (`capabilities.watches`). */
+export function supportsWatches(meta: Meta): boolean {
+  return meta?.capabilities?.watches === true;
+}
+
 /** True when the server supports A2A card preview & import (`capabilities.a2aImport`). */
 export function supportsA2aImport(meta: Meta): boolean {
   return meta?.capabilities?.a2aImport === true;

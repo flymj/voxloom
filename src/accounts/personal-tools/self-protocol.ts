@@ -1,4 +1,13 @@
 import { scheduleDestinationViewSchema } from "./schedule-store.ts";
+import {
+  WATCH_MODES,
+  WATCH_STATUSES,
+  WATCH_TITLE_MAX,
+  watchCadenceSchema,
+  watchConditionSchema,
+  watchOnWakeSchema,
+  watchProbeSchema,
+} from "./watch-store.ts";
 import { pluginAwarenessSchema } from "../../skills/plugin-skills.ts";
 import { z } from "zod";
 import { agentCreateObjectSchema } from "../../domain.ts";
@@ -8,6 +17,8 @@ import { dingTalkMessageArgsSchema, dingTalkMessageStatusArgsSchema, dingTalkMes
 
 export const SCHEDULE_OPERATIONS = ["schedule_create", "schedule_list", "schedule_get", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history", "run_in_background"] as const;
 export type ScheduleOperation = (typeof SCHEDULE_OPERATIONS)[number];
+export const WATCH_OPERATIONS = ["watch_create", "watch_list", "watch_get", "watch_cancel", "watch_resolve"] as const;
+export type WatchOperation = (typeof WATCH_OPERATIONS)[number];
 export const MCP_OPERATIONS = ["mcp_list", "mcp_tools"] as const;
 export type McpOperation = (typeof MCP_OPERATIONS)[number];
 export const TWIN_CONTEXT_OPERATION = "twin_context" as const;
@@ -18,7 +29,7 @@ export const GROUP_FILE_OPERATIONS = ["group_share"] as const;
 export type MemoryOperation = (typeof MEMORY_OPERATIONS)[number];
 /** A remote or delegated caller (another Agent, an A2A peer, a digital-twin group run) may read memory but must not plant it on purpose. */
 export const MEMORY_NOTE_REFUSED_PROVIDERS: readonly string[] = ["agent", "a2a", "digital_twin"];
-export type SelfOperation = "describe" | "send_owner_message" | typeof TWIN_CONTEXT_OPERATION | MemoryOperation | typeof GROUP_FILE_OPERATIONS[number] | "update_config" | "propose_create_agent" | "propose_delete_agent" | ScheduleOperation | McpOperation | DingTalkMessageOperation;
+export type SelfOperation = "describe" | "send_owner_message" | typeof TWIN_CONTEXT_OPERATION | MemoryOperation | typeof GROUP_FILE_OPERATIONS[number] | "update_config" | "propose_create_agent" | "propose_delete_agent" | ScheduleOperation | WatchOperation | McpOperation | DingTalkMessageOperation;
 export interface SelfExecutionPort {
   invoke(operation: SelfOperation, args: Record<string, unknown>, context: {
     signal: AbortSignal; deadlineAt: number | null;
@@ -32,7 +43,9 @@ export const SELF_ERROR_CODES = [
   "self_memory_unavailable", "self_memory_budget", "self_memory_not_found",
   // group_share (group runs only): not a group run, a path outside the Agent's working directories, a file that is not there, one the group would not take, the owner said no.
   "self_share_not_group", "self_share_source_denied", "self_share_not_found", "self_share_too_large", "self_share_unavailable",
-  "self_destination_unsupported", "self_schedule_forbidden", "self_schedule_not_found", "self_unavailable", "self_schedule_limit", "self_mcp_server_unknown", "self_mcp_not_authenticated", "self_mcp_upstream_unavailable", "self_cancelled", "self_timed_out", "self_failed",
+  "self_destination_unsupported", "self_schedule_forbidden", "self_schedule_not_found", "self_unavailable", "self_schedule_limit",
+  "self_watch_not_found", "self_watch_limit", "self_watch_not_active", "self_watch_probe_forbidden",
+  "self_mcp_server_unknown", "self_mcp_not_authenticated", "self_mcp_upstream_unavailable", "self_cancelled", "self_timed_out", "self_failed",
   // host_skills.install refusals with a reason the model can act on (fixed codes; never the cause text, a path or a URL).
   "self_skill_source_denied", "self_skill_source_unreachable", "self_skill_ref_not_found", "self_skill_invalid", "self_skill_exists", "self_skill_path_not_found", "self_skill_too_large",
   // voxloom_admin eligibility refusals (admin-protocol.ts `adminRefusal`), surfaced in describe / the 关于你自己 section.
@@ -117,6 +130,27 @@ export const runInBackgroundArgsSchema = z.object({
   mission: z.string().min(1).max(8_192),
   report_to: z.enum(["conversation", "initiator", "task_page", "agent_thread"]).optional(),
 }).strict();
+const watchId = z.string().uuid();
+export const watchCreateArgsSchema = z.object({
+  title: z.string().trim().min(1).max(WATCH_TITLE_MAX),
+  probe: watchProbeSchema,
+  condition: watchConditionSchema.optional(),
+  cadence: watchCadenceSchema.partial().optional(),
+  on_wake: watchOnWakeSchema,
+  destination: z.enum(["task_page", "conversation", "initiator", "agent_thread"]).optional(),
+  enable_wake_webhook: z.boolean().optional(),
+}).strict();
+export const watchListArgsSchema = z.object({
+  status: z.enum(["active", "all"]).optional(),
+}).strict();
+export const watchGetArgsSchema = z.object({ watch_id: watchId }).strict();
+export const watchCancelArgsSchema = z.object({ watch_id: watchId }).strict();
+export const watchResolveArgsSchema = z.object({
+  watch_id: watchId,
+  outcome: z.enum(["done", "continue"]),
+  next_delay_seconds: z.number().int().min(10).max(3_600).optional(),
+  summary: z.string().max(400).optional(),
+}).strict();
 export const twinContextArgsSchema = z.object({
   twin_id: z.string().uuid().optional(), group_id: z.string().uuid().optional(),
   since: z.string().min(20).max(40).optional(), limit: z.number().int().min(1).max(100).optional(),
@@ -189,6 +223,11 @@ export const selfInvocationSchema = z.discriminatedUnion("operation", [
   z.object({ operation: z.literal("schedule_delete"), args: scheduleRevisionArgsSchema }).strict(),
   z.object({ operation: z.literal("schedule_history"), args: scheduleHistoryArgsSchema }).strict(),
   z.object({ operation: z.literal("run_in_background"), args: runInBackgroundArgsSchema }).strict(),
+  z.object({ operation: z.literal("watch_create"), args: watchCreateArgsSchema }).strict(),
+  z.object({ operation: z.literal("watch_list"), args: watchListArgsSchema }).strict(),
+  z.object({ operation: z.literal("watch_get"), args: watchGetArgsSchema }).strict(),
+  z.object({ operation: z.literal("watch_cancel"), args: watchCancelArgsSchema }).strict(),
+  z.object({ operation: z.literal("watch_resolve"), args: watchResolveArgsSchema }).strict(),
   z.object({ operation: z.literal("mcp_list"), args: selfDescribeArgsSchema }).strict(),
   z.object({ operation: z.literal("mcp_tools"), args: mcpToolsArgsSchema }).strict(),
   z.object({ operation: z.literal("describe"), args: selfDescribeArgsSchema }).strict(),
@@ -276,7 +315,53 @@ export const scheduleResultSchemas = {
   schedule_resume: scheduleStateResultSchema, schedule_delete: scheduleStateResultSchema, schedule_history: scheduleHistoryResultSchema,
   run_in_background: runInBackgroundResultSchema,
 } as const;
-export const selfResultSchema = z.union([ownerMessageResultSchema, selfDescribeResultSchema, selfUpdateConfigResultSchema, lifecycleProposalResultSchema, mcpListResultSchema, mcpToolsResultSchema, scheduleCreateResultSchema, scheduleListResultSchema, scheduleGetResultSchema, scheduleStateResultSchema, scheduleHistoryResultSchema, runInBackgroundResultSchema, dingTalkMessageResultSchema, twinContextResultSchema, memorySearchResultSchema, memoryGetResultSchema, memoryNoteResultSchema, groupShareResultSchema]);
+const watchSummaryRowSchema = z.object({
+  watch_id: watchId,
+  title: z.string().max(WATCH_TITLE_MAX),
+  mode: z.enum(WATCH_MODES),
+  status: z.enum(WATCH_STATUSES),
+  checks_run: z.number().int().min(0),
+  max_checks: z.number().int().min(1),
+  last_probe_at: iso.nullable(),
+  last_probe_summary: z.string().max(400).nullable(),
+  last_error: z.string().max(300).nullable(),
+  next_check_at: iso.nullable(),
+  expires_at: iso,
+  destination: scheduleDestinationViewSchema,
+}).strict();
+export const watchCreateResultSchema = z.object({
+  watch_id: watchId,
+  title: z.string().max(WATCH_TITLE_MAX),
+  mode: z.enum(WATCH_MODES),
+  status: z.enum(WATCH_STATUSES),
+  next_check_at: iso.nullable(),
+  expires_at: iso,
+  destination: scheduleDestinationViewSchema,
+  wake_path: z.string().max(256).optional(),
+  note: z.string().max(400),
+}).strict();
+export const watchListResultSchema = z.object({ watches: z.array(watchSummaryRowSchema).max(20) }).strict();
+export const watchGetResultSchema = watchSummaryRowSchema.extend({
+  on_wake_message: z.string().max(8_192),
+  created_at: iso,
+}).strict();
+export const watchCancelResultSchema = z.object({
+  watch_id: watchId,
+  status: z.enum(WATCH_STATUSES),
+}).strict();
+export const watchResolveResultSchema = z.object({
+  watch_id: watchId,
+  status: z.enum(WATCH_STATUSES),
+  next_check_at: iso.nullable(),
+}).strict();
+export const watchResultSchemas = {
+  watch_create: watchCreateResultSchema,
+  watch_list: watchListResultSchema,
+  watch_get: watchGetResultSchema,
+  watch_cancel: watchCancelResultSchema,
+  watch_resolve: watchResolveResultSchema,
+} as const;
+export const selfResultSchema = z.union([ownerMessageResultSchema, selfDescribeResultSchema, selfUpdateConfigResultSchema, lifecycleProposalResultSchema, mcpListResultSchema, mcpToolsResultSchema, scheduleCreateResultSchema, scheduleListResultSchema, scheduleGetResultSchema, scheduleStateResultSchema, scheduleHistoryResultSchema, runInBackgroundResultSchema, watchCreateResultSchema, watchListResultSchema, watchGetResultSchema, watchCancelResultSchema, watchResolveResultSchema, dingTalkMessageResultSchema, twinContextResultSchema, memorySearchResultSchema, memoryGetResultSchema, memoryNoteResultSchema, groupShareResultSchema]);
 export type SelfUpdateConfigResult = z.output<typeof selfUpdateConfigAppliedSchema>;
 export type SelfAwaitingApproval = z.output<typeof selfAwaitingApprovalSchema>;
 export type SelfDescribeResult = z.output<typeof selfDescribeResultSchema>;

@@ -103,6 +103,8 @@ export interface PersonalRequestSource {
   publicConversation?: import("./channel-public-context.ts").PublicConversation;
   /** Host-only immutable scheduled occurrence; never accepted from model input. */
   schedule?: import("./schedule-conversation.ts").ScheduleOrigin;
+  /** Host-only immutable async watch wake/check origin; never accepted from model input. */
+  watch?: { watchId: string; mode: "mcp_tool" | "agent_check" | "mcp_task" | "event"; checkNumber?: number };
   /** Host-only frozen ingress settings; never part of caller task input or public task source. */
   ingressContext?: InstallationRunContext;
   /** Captured by the host; never accepted as browser or model authority. */

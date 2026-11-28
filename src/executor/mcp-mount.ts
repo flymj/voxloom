@@ -106,6 +106,7 @@ export function mcpMountInstruction(grant: McpRunGrant): string {
       "共享的那一份拒绝了写操作，就如实告诉用户：需要在管理台「个人资源 → MCP」连接他自己的服务，或请群管理员向共享人申请写权限。",
     ] : []),
     "被拒绝或被隐藏的工具无法调用；不要尝试调用未列出的工具。",
+    "异步长耗时操作：若任何外部工具返回进行中的回执（如 queued/pending/running/in_progress + 任务 ID，或标准 MCP Task 句柄）且需要等它完成后再汇报或继续，切勿在当前轮次里循环 sleep 等待；请调用 agent_self.watch_create 注册后台监控（优先使用 mcp_tool 绑定同服务的只读查询工具或 mcp_task 跟踪标准任务，零模型开销；仅在需要多步判断时用 agent_check），告知用户后立即结束本轮。",
     "只使用这些工具访问对应服务，不要自行调用其网络接口或用凭据直连。",
   ].join("\n");
 }
