@@ -170,6 +170,7 @@ export class SelfApprovalError extends Error {
 const LABELS: Record<string, string> = {
   displayName: "显示名称", serviceProfile: "服务简介", instructions: "指令", modelId: "模型", memoryModelId: "记忆模型", backupModelId: "备用模型",
   placement: "放置位置", thinkingEffort: "思考强度", knowloomKbs: "知识库", skills: "技能", mcpServers: "MCP 服务", limits: "额度", pzoneAccess: "P-Zone 访问",
+  workspaceDirectories: "工作目录", continuousTask: "持续任务", a2aPublished: "A2A 发布",
 };
 /** The outcome of an applied model-origin Change decided after its run ended: the write is done, the run was not told. */
 const APPLIED_RUN_ENDED = "你已批准，操作已执行；提议它的运行已结束，没有收到通知。";
@@ -183,6 +184,8 @@ const OUTCOMES: Record<Exclude<SelfApprovalState, "pending" | "approved">, strin
 };
 const CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/gu;
 const VALUE_MAX = 300;
+/** A refusing tool's reason as shown in an outcome: control characters removed, bounded. */
+const clipReason = (text: string): string => Array.from(text.replace(CONTROL, " ").replace(/\s+/gu, " ").trim()).slice(0, 200).join("");
 
 /** Host rendering of one classifier value. Bounded, control characters removed, never JSON of a secret-shaped object. */
 export function renderChangeValue(field: string, value: unknown, max: number = VALUE_MAX): string {
@@ -560,14 +563,18 @@ export class SelfApprovals {
     return record.agentId !== "" && StandingApprovals.eligible(standingToolKey(record.tool));
   }
 
-  /** `runEnded`: the run that proposed this Change was gone when it was decided, so the outcome says it was not told. */
-  finish(approvalId: string, state: "applied" | "stale" | "failed", detail: { revision?: number; failureCode?: string; runEnded?: boolean } = {}): void {
+  /**
+   * `runEnded`: the run that proposed this Change was gone when it was decided, so the outcome says it was not told.
+   * `failureMessage`: the refusing tool's own reason (host text), shown with the failed outcome instead of a bare code.
+   */
+  finish(approvalId: string, state: "applied" | "stale" | "failed", detail: { revision?: number; failureCode?: string; failureMessage?: string; runEnded?: boolean } = {}): void {
     const record = this.#records.get(approvalId);
     if (record === undefined || record.state !== "approved") return;
     this.#end(record, state);
     if (state === "stale" && record.control?.tool === SET_SHARED_INSTRUCTIONS) record.outcome = "账户共享指令已更新，请读取当前版本后重新提出变更。";
     if (state === "applied" && detail.runEnded === true) record.outcome = APPLIED_RUN_ENDED;
     if (state === "failed" && detail.failureCode !== undefined && /^[a-z0-9_]{1,64}$/u.test(detail.failureCode)) record.failureCode = detail.failureCode;
+    if (state === "failed" && detail.failureMessage !== undefined && clipReason(detail.failureMessage) !== "") record.outcome = `${OUTCOMES.failed}原因：${clipReason(detail.failureMessage)}`;
     // Only an Agent definition write has an inverse: the revision before is the one the approval was frozen at.
     // An approved control call that edits the Agent definition (attaching skills) is undone the same way.
     const revisionTool = record.kind === "control_tool" && record.control !== undefined && AGENT_REVISION_TOOLS.has(record.control.tool);

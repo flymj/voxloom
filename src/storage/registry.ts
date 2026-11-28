@@ -2136,6 +2136,11 @@ function assertInstallationAgent(agent: AgentDefinition, provider: Provider): vo
 
 export class Registry {
   private constructor(private readonly db: Database,private readonly filePath:string) {}
+
+  /** The managed-model check createAgent and updateAgent run inside their write, without writing: throws `platform_model_unavailable` / `platform_models_pending`. */
+  assertModelSelection(selection: { kind?: string; modelId?: string | null; memoryModelId?: string | null; backupModelId?: string | null }): void {
+    assertManagedModelSelection(dirname(this.filePath), selection);
+  }
   /** Test seam: runs inside the v48 → v49 migration transaction (M4 crash case (a)). */
   static onMigrationV49: ((db: Database) => void) | undefined;
   /** Test seam: runs inside invalidatePreM4Sessions' transaction (M4 crash case (c)). */
