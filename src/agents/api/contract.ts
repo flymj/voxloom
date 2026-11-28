@@ -4,7 +4,7 @@
  */
 export const AGENT_API_PATH = "/api/agent/v1";
 export const AGENT_API_VERSION = { major: 1, revision: 4 } as const;
-export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, changeFields: true, activity: true, models: true, providers: true, imagegen: true, schedules: true, scheduleManagement: true, chatTimeline: true, steer: true, deliverySteer: true, a2aImport: true, a2aInvites: true, mcpOAuth: true, accountEvents: true, modelExecutorState: true, groups: true, groupMemory: true, personalMemory: true, groupFiles: true, runImages: true, runUploads: true, runArtifacts: true, agentPlacement: true, managedCloudParents: true, qcaOutbound: true } as const;
+export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, changeFields: true, activity: true, models: true, providers: true, imagegen: true, schedules: true, scheduleManagement: true, watches: true, chatTimeline: true, steer: true, deliverySteer: true, a2aImport: true, a2aInvites: true, mcpOAuth: true, accountEvents: true, modelExecutorState: true, groups: true, groupMemory: true, personalMemory: true, groupFiles: true, runImages: true, runUploads: true, runArtifacts: true, agentPlacement: true, managedCloudParents: true, qcaOutbound: true } as const;
 
 export const AGENT_API_ROUTES = [
   { method: "GET", path: "/meta", auth: false },
@@ -115,6 +115,10 @@ export const AGENT_API_ROUTES = [
   { method: "GET", path: "/schedules/:id", auth: true },
   { method: "PATCH", path: "/schedules/:id", auth: true },
   { method: "DELETE", path: "/schedules/:id", auth: true },
+  { method: "GET", path: "/watches", auth: true },
+  { method: "POST", path: "/watches/:id/check", auth: true },
+  { method: "DELETE", path: "/watches/:id", auth: true },
+  { method: "POST", path: "/watches/wake/:token", auth: true },
   { method: "POST", path: "/mcp/:serverId/oauth/start", auth: true },
   { method: "GET", path: "/mcp/:serverId/oauth/status", auth: true },
 ] as const;
@@ -239,6 +243,12 @@ export const AGENT_API_SCHEDULES = {
   optionalRowKeys: ["title"],
   destinationKinds: ["agent_thread", "conversation", "task_page"],
 } as const;
+export const AGENT_API_WATCHES = {
+  query: ["agentId", "status"],
+  modes: ["agent_check", "event", "mcp_task", "mcp_tool"],
+  statuses: ["active", "cancelled", "completed", "expired", "failed", "triggered"],
+  rowKeys: ["agentId", "checksRun", "conversationId", "createdAt", "destination", "expiresAt", "lastError", "lastProbeAt", "lastProbeSummary", "maxChecks", "mode", "nextCheckAt", "ownerAccountId", "status", "title", "triggeredRequestId", "updatedAt", "watchId"],
+} as const;
 export const AGENT_API_LIBRARY_SKILLS = { rowKeys: ["description", "level", "name"], levels: ["read", "write", "high"] } as const;
 /**
  * Run activity (`capabilities.activity`): `GET /runs/:id/activity?after=&limit=` answers what the run did, for the person who owns it:
@@ -279,10 +289,10 @@ export const AGENT_API_ACTIVITY = {
  */
 export const AGENT_API_ACCOUNT_EVENTS = {
   path: "/events",
-  eventTypes: ["agent.changed", "change.pending", "change.settled", "dream.report", "group.activity", "group.changed", "models.changed", "pin.changed"],
+  eventTypes: ["agent.changed", "change.pending", "change.settled", "dream.report", "group.activity", "group.changed", "models.changed", "pin.changed", "watch.changed", "watch.triggered"],
   controlTypes: ["ready", "reset"],
-  managementOnly: ["change.pending", "change.settled", "dream.report", "group.activity", "group.changed", "models.changed", "pin.changed"],
-  keys: { "agent.changed": ["agentId", "ownerAccountId", "revision"], "change.pending": ["changeId"], "change.settled": ["changeId", "state"], "dream.report": ["agentId", "ownerAccountId", "reportId"], "group.activity": ["groupId", "groupSeq"], "group.changed": ["groupId"], "models.changed": [], "pin.changed": ["groupId"] },
+  managementOnly: ["change.pending", "change.settled", "dream.report", "group.activity", "group.changed", "models.changed", "pin.changed", "watch.changed", "watch.triggered"],
+  keys: { "agent.changed": ["agentId", "ownerAccountId", "revision"], "change.pending": ["changeId"], "change.settled": ["changeId", "state"], "dream.report": ["agentId", "ownerAccountId", "reportId"], "group.activity": ["groupId", "groupSeq"], "group.changed": ["groupId"], "models.changed": [], "pin.changed": ["groupId"], "watch.changed": ["status", "watchId"], "watch.triggered": ["agentId", "conversationId", "ownerAccountId", "status", "title", "watchId"] },
   frameKeys: ["at", "seq", "type"],
   settledStates: ["applied", "approved", "expired", "failed", "rejected", "stale"],
   resume: ["Last-Event-ID", "after"],

@@ -109,6 +109,7 @@ import { collectPlatformHealth, type PersonalHealthPort } from "./platform-healt
 import { logDroppedRepositoryBindings } from "./repository-bindings-notice.ts";
 import { createSchedulesPort } from "../accounts/personal-tools/schedule-views.ts";
 import { PersonalScheduleHost } from "../accounts/personal-tools/schedule-host.ts";
+import { PersonalWatchHost } from "../accounts/personal-tools/watch-host.ts";
 import { readTaskConnectorConfig } from "../task-connector/config.ts";
 import { TaskConnectorRuntime } from "../task-connector/runtime.ts";
 import { createPersonalRunPort } from "../task-connector/personal-run-port.ts";
@@ -1080,6 +1081,7 @@ export async function startAdminConsole(options: {
   let questionActionQueue: QuestionCardActionQueue | null = null;
   let questionActionConsumer: ReturnType<typeof createQuestionCardActionConsumer> | null = null;
   let scheduleHost: PersonalScheduleHost | null = null;
+  let watchHost: PersonalWatchHost | null = null;
   let taskConnector: TaskConnectorRuntime | null = null;
   const closeChannelTasks = async (): Promise<void> => {
     await workbenchLoopConsumer?.stop();
@@ -1505,6 +1507,17 @@ export async function startAdminConsole(options: {
           resolveModel: (ownerAccountId, modelId) => { resolveDispatchModel(options.paths, ownerAccountId, modelId); },
         });
         scheduleHost.start();
+        service.setWatchObserver((userId, event) => agentEvents.publish(userId, event));
+        watchHost = new PersonalWatchHost({
+          store: service.watches(),
+          mcpHost: mcpMount,
+          admit: async (userId, input) => ({ requestId: (await service.admitWatchTask(userId, input)).request.requestId }),
+          isUserEnabled: userId => registry.accounts().getUser(userId)?.enabled === true,
+          loadAgent: ref => loadTenantAgentDefinition(options.paths, { ...ref, revision: 0 }),
+          resolveModel: (ownerAccountId, modelId) => { resolveDispatchModel(options.paths, ownerAccountId, modelId); },
+          onEvent: (userId, event) => agentEvents.publish(userId, event),
+        });
+        watchHost.start();
         // Root only, default off: the external-task connector (instances in <data root>/task-connector.json).
         if (options.accountWorker !== true && featureEnabled("task-connector")) {
           const access = service.connectorPluginAccess();
@@ -2463,6 +2476,12 @@ export async function startAdminConsole(options: {
         events: agentEvents,
         groups,
         uploads: new RunUploadStore(join(options.paths.root, "uploads")),
+        ...(watchHost === null ? {} : {
+          watches: {
+            checkNow: (userId, watchId) => watchHost!.checkNow(userId, watchId),
+            wakeByToken: (token, payload) => watchHost!.wakeByToken(token, payload),
+          },
+        }),
         engine: { info: { id: engineIdentity.id, publicKey: engineIdentity.publicKey, fingerprint: engineIdentity.fingerprint }, ...(engineLink === undefined ? {} : { link: engineLink }), ...(enginePublicLink === undefined ? {} : { publicLink: enginePublicLink }) },
         authenticate: request => mcpBearerPrincipal(request.headers.get("authorization")),
         service,
@@ -2704,6 +2723,7 @@ export async function startAdminConsole(options: {
         // The link goes first: its session end fails the in-flight personal runs through the (still open) service.
         await closeChannelTasks();
         await scheduleHost?.stop();
+        await watchHost?.stop();
         await taskConnector?.stop();
         executorLink?.stop();
         stopDedicatedLinks();
@@ -2739,6 +2759,7 @@ export async function startAdminConsole(options: {
     try { await twinHost?.stop(); } catch { /* Preserve the startup error while completing shutdown. */ }
     await closeChannelTasks();
     await scheduleHost?.stop();
+    await watchHost?.stop();
     await taskConnector?.stop();
     executorLink?.stop();
     stopDedicatedLinks();

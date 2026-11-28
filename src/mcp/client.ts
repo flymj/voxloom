@@ -81,7 +81,32 @@ export interface McpClientOptions {
   verbatimToolErrors?: boolean | undefined;
   /** Keep the scrubbed transport failure text (for example `connection refused`) in `McpError.details.detail`. */
   networkDetail?: boolean | undefined;
+  /** Optional listener for `notifications/progress` frames delivered over SSE. */
+  onProgress?: ((event: McpProgressNotification) => void) | undefined;
+  /** Optional listener for `notifications/tasks/status` frames delivered over SSE. */
+  onTaskStatus?: ((event: McpTaskStatusNotification) => void) | undefined;
 }
+
+export type McpTaskStatus = "working" | "input_required" | "completed" | "failed" | "cancelled";
+
+export interface McpTaskInfo {
+  taskId: string;
+  status: McpTaskStatus;
+  statusMessage?: string | undefined;
+  pollInterval?: number | undefined;
+  createdAt?: string | undefined;
+  lastUpdatedAt?: string | undefined;
+  ttl?: number | null | undefined;
+}
+
+export interface McpProgressNotification {
+  progressToken: string | number;
+  progress: number;
+  total?: number | undefined;
+  message?: string | undefined;
+}
+
+export type McpTaskStatusNotification = McpTaskInfo;
 
 export interface McpServerInfo {
   protocolVersion: string;
@@ -103,12 +128,16 @@ export interface McpToolResult {
   text: string;
   content: unknown[];
   structuredContent?: Record<string, unknown>;
+  /** Standard MCP Tasks handle returned when a server executes the tool asynchronously. */
+  task?: McpTaskInfo;
 }
 
 export interface McpTransportClient {
   initialize(signal?: AbortSignal): Promise<McpServerInfo | null>;
   listTools(options?: { signal?: AbortSignal }): Promise<McpTool[]>;
-  callTool(name: string, args?: Record<string, unknown>, options?: { signal?: AbortSignal }): Promise<McpToolResult>;
+  callTool(name: string, args?: Record<string, unknown>, options?: { signal?: AbortSignal; task?: { ttl?: number } }): Promise<McpToolResult>;
+  getTask?(taskId: string, options?: { signal?: AbortSignal }): Promise<McpTaskInfo>;
+  getTaskResult?(taskId: string, options?: { signal?: AbortSignal }): Promise<McpToolResult>;
   ping(options?: { signal?: AbortSignal }): Promise<void>;
   redact(text: string): string;
   close(): Promise<void>;
@@ -169,16 +198,43 @@ function isResponseFor(value: unknown, id: RequestId): value is Record<string, u
 }
 
 /** A JSON-RPC notification: a method without an id. */
-function isNotification(value: unknown): boolean {
+function isNotification(value: unknown): value is { jsonrpc: "2.0"; method: string; params?: unknown } {
   return isRecord(value) && value.jsonrpc === "2.0" && !("id" in value) && typeof value.method === "string"
     && !("result" in value) && !("error" in value);
 }
 
+const VALID_MCP_TASK_STATUSES = new Set<McpTaskStatus>(["working", "input_required", "completed", "failed", "cancelled"]);
+
+export function parseMcpTaskInfo(raw: unknown): McpTaskInfo | null {
+  if (!isRecord(raw)) return null;
+  const taskId = typeof raw.taskId === "string" && raw.taskId.trim() !== "" ? raw.taskId.trim() : null;
+  const status = typeof raw.status === "string" && VALID_MCP_TASK_STATUSES.has(raw.status as McpTaskStatus)
+    ? (raw.status as McpTaskStatus)
+    : null;
+  if (taskId === null || status === null) return null;
+  return {
+    taskId,
+    status,
+    ...(typeof raw.statusMessage === "string" ? { statusMessage: raw.statusMessage } : {}),
+    ...(typeof raw.pollInterval === "number" && Number.isFinite(raw.pollInterval) && raw.pollInterval > 0 ? { pollInterval: raw.pollInterval } : {}),
+    ...(typeof raw.createdAt === "string" ? { createdAt: raw.createdAt } : {}),
+    ...(typeof raw.lastUpdatedAt === "string" ? { lastUpdatedAt: raw.lastUpdatedAt } : {}),
+    ...(typeof raw.ttl === "number" || raw.ttl === null ? { ttl: raw.ttl } : {}),
+  };
+}
+
 /**
  * Strict SSE read: events are separated by blank lines, `data:` lines are joined; the first JSON-RPC response with
- * the expected id wins. Notifications and server requests are skipped; malformed event data is invalid_response.
+ * the expected id wins. Notifications are optionally forwarded (`notifications/progress`, `notifications/tasks/status`)
+ * and server requests are skipped; malformed event data is invalid_response.
  */
-async function readSseResponse(response: Response, id: RequestId, maximum: number, strict: boolean): Promise<Record<string, unknown>> {
+async function readSseResponse(
+  response: Response,
+  id: RequestId,
+  maximum: number,
+  strict: boolean,
+  onNotification?: (method: string, params: unknown) => void,
+): Promise<Record<string, unknown>> {
   const declared = Number(response.headers.get("content-length") ?? "");
   if (Number.isFinite(declared) && declared > maximum) throw new BodyTooLarge();
   if (response.body === null) throw new McpError("invalid_response", "MCP server returned an empty event stream");
@@ -199,7 +255,15 @@ async function readSseResponse(response: Response, id: RequestId, maximum: numbe
       throw new McpError("invalid_response", "MCP server sent a malformed event");
     }
     if (isResponseFor(value, id)) return value;
-    if (strict && !isNotification(value)) throw new McpError("invalid_response", "MCP server sent an unexpected message");
+    if (isNotification(value)) {
+      try {
+        onNotification?.(value.method, value.params);
+      } catch {
+        // notification observers must never abort the RPC stream
+      }
+      return null;
+    }
+    if (strict) throw new McpError("invalid_response", "MCP server sent an unexpected message");
     return null;
   };
   try {
@@ -261,6 +325,8 @@ export class McpClient {
   readonly #strict: boolean;
   readonly #verbatimErrors: boolean;
   readonly #networkDetail: boolean;
+  readonly #onProgress: ((event: McpProgressNotification) => void) | undefined;
+  readonly #onTaskStatus: ((event: McpTaskStatusNotification) => void) | undefined;
   #id = 0;
   #sessionId: string | null = null;
   #info: McpServerInfo | null = null;
@@ -298,11 +364,18 @@ export class McpClient {
     this.#strict = options.strictResponses ?? false;
     this.#verbatimErrors = options.verbatimToolErrors ?? false;
     this.#networkDetail = options.networkDetail ?? false;
+    this.#onProgress = options.onProgress;
+    this.#onTaskStatus = options.onTaskStatus;
   }
 
   /** Server details after the handshake; null before it (or in `handshake: "none"` mode). */
   get serverInfo(): McpServerInfo | null {
     return this.#info;
+  }
+
+  /** True when the server advertised standard MCP Tasks support (`capabilities.tasks`) during initialize. */
+  get supportsTasks(): boolean {
+    return this.#info !== null && isRecord(this.#info.capabilities.tasks);
   }
 
   get sessionId(): string | null {
@@ -351,11 +424,46 @@ export class McpClient {
     return await this.#request(method, params, options.signal, options.id);
   }
 
-  /** Call a tool. `isError` results throw `tool_error` with the joined text. */
-  async callTool(name: string, args: Record<string, unknown> = {}, options: { signal?: AbortSignal } = {}): Promise<McpToolResult> {
-    const result = await this.#request("tools/call", { name, arguments: args }, options.signal);
-    if (!isRecord(result) || !Array.isArray(result.content)) {
-      throw new McpError("invalid_response", "MCP tools/call returned an unexpected shape");
+  /** Call a tool. Supports standard MCP Task handle responses (`result.task`) as well as immediate content responses. */
+  async callTool(
+    name: string,
+    args: Record<string, unknown> = {},
+    options: { signal?: AbortSignal; task?: { ttl?: number } } = {},
+  ): Promise<McpToolResult> {
+    const params: Record<string, unknown> = { name, arguments: args };
+    if (options.task !== undefined) params.task = options.task;
+    const result = await this.#request("tools/call", params, options.signal);
+    return this.#parseToolResult(result, "MCP tools/call returned an unexpected shape");
+  }
+
+  /** Standard MCP Tasks: poll task status (`tasks/get`). */
+  async getTask(taskId: string, options: { signal?: AbortSignal } = {}): Promise<McpTaskInfo> {
+    const result = await this.#request("tasks/get", { taskId }, options.signal);
+    const parsed = parseMcpTaskInfo(isRecord(result) && isRecord(result.task) ? result.task : result);
+    if (parsed === null) throw new McpError("invalid_response", "MCP tasks/get returned an unexpected shape");
+    return parsed;
+  }
+
+  /** Standard MCP Tasks: fetch completed task payload (`tasks/result`). */
+  async getTaskResult(taskId: string, options: { signal?: AbortSignal } = {}): Promise<McpToolResult> {
+    const result = await this.#request("tasks/result", { taskId }, options.signal);
+    return this.#parseToolResult(result, "MCP tasks/result returned an unexpected shape");
+  }
+
+  #parseToolResult(result: unknown, invalidMsg: string): McpToolResult {
+    if (!isRecord(result)) throw new McpError("invalid_response", invalidMsg);
+    const task = parseMcpTaskInfo(result.task);
+    if (task !== null && !Array.isArray(result.content)) {
+      const jsonText = JSON.stringify(result);
+      return {
+        text: jsonText,
+        content: [{ type: "text", text: jsonText }],
+        structuredContent: result,
+        task,
+      };
+    }
+    if (!Array.isArray(result.content)) {
+      throw new McpError("invalid_response", invalidMsg);
     }
     const text = result.content
       .filter((item): item is Record<string, unknown> => isRecord(item) && item.type === "text" && typeof item.text === "string")
@@ -369,7 +477,34 @@ export class McpClient {
       text,
       content: result.content,
       ...(isRecord(result.structuredContent) ? { structuredContent: result.structuredContent } : {}),
+      ...(task !== null ? { task } : {}),
     };
+  }
+
+  #handleNotification(method: string, params: unknown): void {
+    if (!isRecord(params)) return;
+    if (method === "notifications/progress" && this.#onProgress !== undefined) {
+      const progressToken = params.progressToken;
+      const progress = params.progress;
+      if ((typeof progressToken === "string" || typeof progressToken === "number") && typeof progress === "number" && Number.isFinite(progress)) {
+        this.#onProgress({
+          progressToken,
+          progress,
+          ...(typeof params.total === "number" && Number.isFinite(params.total) ? { total: params.total } : {}),
+          ...(typeof params.message === "string" ? { message: this.#scrub(params.message) } : {}),
+        });
+      }
+      return;
+    }
+    if (method === "notifications/tasks/status" && this.#onTaskStatus !== undefined) {
+      const parsed = parseMcpTaskInfo(params);
+      if (parsed !== null) {
+        this.#onTaskStatus({
+          ...parsed,
+          ...(parsed.statusMessage !== undefined ? { statusMessage: this.#scrub(parsed.statusMessage) } : {}),
+        });
+      }
+    }
   }
 
   async ping(options: { signal?: AbortSignal } = {}): Promise<void> {
@@ -614,7 +749,9 @@ export class McpClient {
       const type = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
       const id = payload.id as RequestId;
       try {
-        if (type === "text/event-stream") return await readSseResponse(response, id, this.#maxBytes, this.#strict);
+        if (type === "text/event-stream") {
+          return await readSseResponse(response, id, this.#maxBytes, this.#strict, (method, params) => this.#handleNotification(method, params));
+        }
         if (type !== "application/json") {
           void response.body?.cancel().catch(() => {});
           throw new McpError("invalid_response", "MCP server returned an unsupported content type");

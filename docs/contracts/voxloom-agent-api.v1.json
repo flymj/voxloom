@@ -12,7 +12,9 @@
       "group.activity",
       "group.changed",
       "models.changed",
-      "pin.changed"
+      "pin.changed",
+      "watch.changed",
+      "watch.triggered"
     ],
     "frameKeys": [
       "at",
@@ -48,6 +50,18 @@
       "models.changed": [],
       "pin.changed": [
         "groupId"
+      ],
+      "watch.changed": [
+        "status",
+        "watchId"
+      ],
+      "watch.triggered": [
+        "agentId",
+        "conversationId",
+        "ownerAccountId",
+        "status",
+        "title",
+        "watchId"
       ]
     },
     "managementOnly": [
@@ -57,7 +71,9 @@
       "group.activity",
       "group.changed",
       "models.changed",
-      "pin.changed"
+      "pin.changed",
+      "watch.changed",
+      "watch.triggered"
     ],
     "path": "/events",
     "resume": [
@@ -255,7 +271,8 @@
     "scheduleManagement": true,
     "schedules": true,
     "steer": true,
-    "tokenStreaming": true
+    "tokenStreaming": true,
+    "watches": true
   },
   "changes": {
     "createFields": [
@@ -2341,6 +2358,26 @@
       "method": "POST",
       "path": "/uploads",
       "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/watches",
+      "auth": true
+    },
+    {
+      "method": "DELETE",
+      "path": "/watches/:id",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/watches/:id/check",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/watches/wake/:token",
+      "auth": true
     }
   ],
   "runEvents": {
@@ -2482,5 +2519,45 @@
       "after"
     ]
   },
-  "version": 1
+  "version": 1,
+  "watches": {
+    "modes": [
+      "agent_check",
+      "event",
+      "mcp_task",
+      "mcp_tool"
+    ],
+    "query": [
+      "agentId",
+      "status"
+    ],
+    "rowKeys": [
+      "agentId",
+      "checksRun",
+      "conversationId",
+      "createdAt",
+      "destination",
+      "expiresAt",
+      "lastError",
+      "lastProbeAt",
+      "lastProbeSummary",
+      "maxChecks",
+      "mode",
+      "nextCheckAt",
+      "ownerAccountId",
+      "status",
+      "title",
+      "triggeredRequestId",
+      "updatedAt",
+      "watchId"
+    ],
+    "statuses": [
+      "active",
+      "cancelled",
+      "completed",
+      "expired",
+      "failed",
+      "triggered"
+    ]
+  }
 }

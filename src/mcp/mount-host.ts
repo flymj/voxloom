@@ -18,7 +18,7 @@ import {
 import { accountIntegrationEnvironment } from "../config/account-integrations.ts";
 import { WEB_ACCESS_SERVER_NAME, resolveWebAccessConfig } from "../web/access-config.ts";
 import { startWebAccessServer, type WebAccessServerHandle } from "../web/access-server.ts";
-import { McpClient, McpError, type McpTool, type McpTransportClient } from "./client.ts";
+import { McpClient, McpError, type McpTaskInfo, type McpTool, type McpToolResult, type McpTransportClient } from "./client.ts";
 import {
   classifyTool, createMcpClient, declaredToolLevel, mcpLevelRank, mcpToolTier,
   type McpHighReason, type McpLevelSource, type McpServiceOptions, type McpToolLevel, type McpToolTier,
@@ -74,6 +74,24 @@ export type McpScopeToolsResult =
   | { ok: true; server: Pick<McpScopeServer, "serverId" | "label" | "readOnly">; tools: McpScopeTool[] }
   | { ok: false; reason: "unknown_server" | "not_authenticated" | "unauthorized" | "unreachable" | "failed"; status?: number; detail?: string };
 
+export type McpReadToolCallResult =
+  | { ok: true; result: McpToolResult }
+  | {
+    ok: false;
+    reason: "unknown_server" | "not_authenticated" | "unauthorized" | "unreachable" | "unknown_tool" | "refused_not_read" | "tool_error" | "failed";
+    status?: number;
+    detail?: string;
+  };
+
+export type McpTaskPollResult =
+  | { ok: true; task: McpTaskInfo; result?: McpToolResult }
+  | {
+    ok: false;
+    reason: "unknown_server" | "not_authenticated" | "unauthorized" | "unreachable" | "not_found" | "unsupported" | "failed";
+    status?: number;
+    detail?: string;
+  };
+
 const TOOL_CACHE_MS = 60_000;
 const TOOL_CACHE_MAX = 128;
 /** A slow upstream must not hold a run's start: its server is then listed without tools. */
@@ -88,6 +106,26 @@ export interface McpMountHost {
   list(ownerAccountId: string): McpScopeServer[];
   /** `tools/list` of one server in the owner's scope with run-time tiers; failures map to fixed reasons. */
   tools(ownerAccountId: string, serverId: string, signal?: AbortSignal, options?: { fresh?: boolean }): Promise<McpScopeToolsResult>;
+  /**
+   * Direct host-side invocation of a single READ-tier MCP tool (used by zero-LLM Watch probes).
+   * Strictly re-verifies that the tool is allowed and classified as `read`-tier on every call; never invokes write/high/denied tools.
+   */
+  callReadTool?(
+    ownerAccountId: string,
+    serverId: string,
+    toolName: string,
+    args: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<McpReadToolCallResult>;
+  /**
+   * Direct host-side poll of a standard MCP Task (`tasks/get`, and `tasks/result` once completed).
+   */
+  pollTask?(
+    ownerAccountId: string,
+    serverId: string,
+    taskId: string,
+    signal?: AbortSignal,
+  ): Promise<McpTaskPollResult>;
   /** Null when none of `serverIds` is a configured server any more. */
   prepare(input: {
     runRef: string;
@@ -306,6 +344,103 @@ export function createMcpMountHost(options: {
           return { ok: false, reason, ...(error.status === undefined ? {} : { status: error.status }), detail: error.message };
         }
         return { ok: false, reason: "failed" };
+      }
+    },
+    async callReadTool(ownerAccountId, serverId, toolName, args, signal) {
+      const scope = scopeOf(ownerAccountId);
+      const config = readSettings(scope.paths).mcpServers.find((item) => item.serverId === serverId && mountable(item));
+      if (config === undefined) return { ok: false, reason: "unknown_server" };
+      if (!mcpCredentialComplete(config, scope.credentials.getMcpCredential(serverId))) return { ok: false, reason: "not_authenticated" };
+      const effectiveSignal = AbortSignal.any([...(signal === undefined ? [] : [signal]), AbortSignal.timeout(config.timeoutMs)]);
+      let rawTools: McpTool[];
+      try {
+        rawTools = await fetchTools(ownerAccountId, scope, config, effectiveSignal, false);
+      } catch (error) {
+        if (error instanceof McpError) {
+          const reason = error.code === "unauthorized" ? "unauthorized" : error.code === "unreachable" ? "unreachable" : "failed";
+          return { ok: false, reason, ...(error.status === undefined ? {} : { status: error.status }), detail: error.message };
+        }
+        return { ok: false, reason: "failed" };
+      }
+      const definition = rawTools.find((item) => item.name === toolName);
+      if (definition === undefined) return { ok: false, reason: "unknown_tool", detail: `tool "${toolName}" not found on server "${serverId}"` };
+      const verdict = classifyTool(config, definition);
+      // Hard invariant: background watch probes may ONLY execute read-tier tools.
+      if (!verdict.allowed || verdict.level !== "read" || verdict.confirm) {
+        return { ok: false, reason: "refused_not_read", detail: `tool "${toolName}" is not read-tier (level=${verdict.level})` };
+      }
+      const client = clientFor(ownerAccountId, scope, config);
+      try {
+        const raw = await client.callTool(toolName, args, { signal: effectiveSignal });
+        const redactedContent = raw.content.map((item: unknown) =>
+          typeof item === "object" && item !== null && !Array.isArray(item) && (item as { type?: unknown }).type === "text" && typeof (item as { text?: unknown }).text === "string"
+            ? { ...(item as Record<string, unknown>), text: client.redact((item as { text: string }).text) }
+            : item,
+        );
+        return {
+          ok: true,
+          result: {
+            text: client.redact(raw.text),
+            content: redactedContent,
+            ...(raw.structuredContent === undefined ? {} : { structuredContent: raw.structuredContent }),
+            ...(raw.task === undefined ? {} : { task: raw.task }),
+          },
+        };
+      } catch (error) {
+        if (error instanceof McpError) {
+          const reason = error.code === "unauthorized"
+            ? "unauthorized"
+            : error.code === "unreachable"
+              ? "unreachable"
+              : error.code === "tool_error"
+                ? "tool_error"
+                : "failed";
+          return { ok: false, reason, ...(error.status === undefined ? {} : { status: error.status }), detail: error.message };
+        }
+        return { ok: false, reason: "failed" };
+      } finally {
+        await client.close().catch(() => {});
+      }
+    },
+    async pollTask(ownerAccountId, serverId, taskId, signal) {
+      const scope = scopeOf(ownerAccountId);
+      const config = readSettings(scope.paths).mcpServers.find((item) => item.serverId === serverId && mountable(item));
+      if (config === undefined) return { ok: false, reason: "unknown_server" };
+      if (!mcpCredentialComplete(config, scope.credentials.getMcpCredential(serverId))) return { ok: false, reason: "not_authenticated" };
+      const effectiveSignal = AbortSignal.any([...(signal === undefined ? [] : [signal]), AbortSignal.timeout(config.timeoutMs)]);
+      const client = clientFor(ownerAccountId, scope, config);
+      if (client.getTask === undefined) {
+        await client.close().catch(() => {});
+        return { ok: false, reason: "unsupported", detail: "MCP transport does not support tasks/get" };
+      }
+      try {
+        const task = await client.getTask(taskId, { signal: effectiveSignal });
+        let result: McpToolResult | undefined;
+        if (task.status === "completed" && client.getTaskResult !== undefined) {
+          const raw = await client.getTaskResult(taskId, { signal: effectiveSignal });
+          result = {
+            text: client.redact(raw.text),
+            content: raw.content,
+            ...(raw.structuredContent === undefined ? {} : { structuredContent: raw.structuredContent }),
+          };
+        }
+        return { ok: true, task, ...(result === undefined ? {} : { result }) };
+      } catch (error) {
+        if (error instanceof McpError) {
+          const reason = error.code === "unauthorized"
+            ? "unauthorized"
+            : error.code === "unreachable"
+              ? "unreachable"
+              : error.details.rpcCode === -32601
+                ? "unsupported"
+                : error.details.rpcCode === -32602 || error.message.toLowerCase().includes("not found")
+                  ? "not_found"
+                  : "failed";
+          return { ok: false, reason, ...(error.status === undefined ? {} : { status: error.status }), detail: error.message };
+        }
+        return { ok: false, reason: "failed" };
+      } finally {
+        await client.close().catch(() => {});
       }
     },
     async prepare({ runRef, correlationId, principalAccountId, requesterSubjectId, serverIds, confirmation, ownerAccountId, restrict, readCeiling, dryRun, guard, identity, layers, onRoute }) {

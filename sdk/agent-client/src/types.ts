@@ -389,7 +389,11 @@ export type AccountEvent =
   /** SDK 1.4.20: the Agent's Dream wrote a report with group sections; read it with `dreamReport(agent)`. */
   | { type: "dream.report"; seq: number; at: number; ownerAccountId: string; agentId: string; reportId: string }
   /** SDK 1.4.20: a pin or a pin proposal of the group changed; re-read `getGroup(groupId)`. */
-  | { type: "pin.changed"; seq: number; at: number; groupId: string };
+  | { type: "pin.changed"; seq: number; at: number; groupId: string }
+  /** Generic background Watch state changed (`capabilities.watches`); re-read `listWatches()`. */
+  | { type: "watch.changed"; seq: number; at: number; watchId: string; status: WatchStatus }
+  /** A background Watch triggered, expired or failed (`capabilities.watches`). */
+  | { type: "watch.triggered"; seq: number; at: number; watchId: string; status: WatchStatus; title: string; ownerAccountId: string; agentId: string; conversationId: string | null };
 /**
  * `ready`: the stream is open and `seq` is the newest cursor (list after this to miss nothing). `reset`: the resume cursor was too old
  * (or from another server run), events may have been missed: re-read everything; the stream continues from `seq`.
@@ -920,6 +924,10 @@ export interface AgentBackend {
   editPersonalMemory?(agent: AgentRef, candidateId: string, input: { content: string; expectedRevision?: number }): Promise<PersonalMemoryReceipt>;
   confirmPersonalMemory?(agent: AgentRef, candidateId: string, input?: { use?: "profile" | "retrieval"; expectedRevision?: number }): Promise<PersonalMemoryReceipt>;
   forgetPersonalMemory?(agent: AgentRef, candidateId: string, options?: { expectedRevision?: number }): Promise<PersonalMemoryForgetResult>;
+  /** Generic background async monitors (`capabilities.watches`). */
+  listWatches?(options?: { agentId?: string; status?: "active" | "all" }): Promise<WatchInfo[]>;
+  checkWatch?(watchId: string): Promise<WatchInfo>;
+  cancelWatch?(watchId: string): Promise<WatchInfo>;
   /**
    * One group's log as an endless stream: `ready` first, then logged events in `seq` order after `after` (default: from the start), then live
    * (new events and live-only `turn.typing` / `message.delta`). Reconnects with the last `seq` by itself and never repeats or reorders logged
@@ -1058,6 +1066,30 @@ export interface ScheduleInfo {
   nextRunAt: string | null;
   destination: ScheduleDestinationInfo;
   lastDeliveryOutcome: string;
+}
+
+export type WatchMode = "mcp_tool" | "agent_check" | "mcp_task" | "event";
+export type WatchStatus = "active" | "triggered" | "completed" | "expired" | "cancelled" | "failed";
+
+export interface WatchInfo {
+  watchId: string;
+  ownerAccountId: string;
+  agentId: string;
+  conversationId: string | null;
+  title: string;
+  mode: WatchMode;
+  status: WatchStatus;
+  checksRun: number;
+  maxChecks: number;
+  lastProbeAt: number | null;
+  lastProbeSummary: string | null;
+  lastError: string | null;
+  nextCheckAt: number | null;
+  expiresAt: number;
+  triggeredRequestId: string | null;
+  destination: ScheduleDestinationInfo;
+  createdAt: number;
+  updatedAt: number;
 }
 
 export type McpOAuthState = "none" | "pending" | "completed" | "expired" | "failed";

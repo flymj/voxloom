@@ -8,6 +8,7 @@ const LOOKBACK = 5;
 
 export interface SilentRunPorts {
   schedule: ScheduleOrigin | undefined;
+  watch?: unknown;
   requestId: string;
   loops: Pick<LoopStore, "byCycleRequest">;
   schedules: Pick<PersonalScheduleStore, "occurrence" | "get" | "deliveredBefore">;
@@ -19,8 +20,8 @@ export interface SilentRunPorts {
 export function silentRunInstructions(ports: SilentRunPorts): string[] {
   const out: string[] = [];
   let loopCycle = false;
-  try { loopCycle = ports.schedule === undefined && ports.loops.byCycleRequest(ports.requestId) !== null; } catch { /* not a loop cycle */ }
-  const rule = silenceInstruction({ schedule: ports.schedule, loopCycle });
+  try { loopCycle = ports.schedule === undefined && ports.watch === undefined && ports.loops.byCycleRequest(ports.requestId) !== null; } catch { /* not a loop cycle */ }
+  const rule = silenceInstruction({ schedule: ports.schedule, watch: ports.watch, loopCycle });
   if (rule !== null) out.push(rule);
   if (ports.schedule !== undefined) {
     try {

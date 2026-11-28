@@ -4,7 +4,7 @@ import type { ZodError } from "zod";
 import { SCHEDULE_MIN_INTERVAL_SECONDS } from "../accounts/personal-tools/schedule-store.ts";
 import { DINGTALK_MESSAGE_OPERATIONS, dingTalkMessageResultSchema } from '../accounts/personal-tools/dingtalk-message-protocol.ts';
 import {
-  MCP_OPERATIONS, SCHEDULE_OPERATIONS, SELF_ERROR_CODES, lifecycleProposalResultSchema, mcpListResultSchema, mcpToolsResultSchema, scheduleResultSchemas, selfDescribeResultSchema, selfInvocationSchema, selfUpdateConfigResultSchema,
+  MCP_OPERATIONS, SCHEDULE_OPERATIONS, SELF_ERROR_CODES, WATCH_OPERATIONS, lifecycleProposalResultSchema, mcpListResultSchema, mcpToolsResultSchema, scheduleResultSchemas, selfDescribeResultSchema, selfInvocationSchema, selfUpdateConfigResultSchema, watchResultSchemas,
   type SelfErrorCode, type SelfOperation,
 } from "../accounts/personal-tools/self-protocol.ts";
 
@@ -36,6 +36,10 @@ const messages: Record<SelfErrorCode, string> = {
   self_schedule_forbidden: "只有本群当前共享身份的所有者才能创建、修改或恢复向本群投递的定时任务；暂停、删除或改回任务页始终可以。",
   self_schedule_not_found: "未找到你的定时任务，可能已删除。",
   self_schedule_limit: "定时任务数量已达上限（20 个），请先删除不用的。",
+  self_watch_not_found: "未找到该后台监控（可能不存在、不属于你或已无权操作）。",
+  self_watch_limit: "活跃的后台监控数量已达上限（20 个），请先取消不再需要的监控。",
+  self_watch_not_active: "该后台监控已经结束（触发、完成、超时或已取消），无需再操作。",
+  self_watch_probe_forbidden: "后台监控的 mcp_tool 探测只允许绑定已挂载服务上的只读（read）工具；写操作、高风险或被禁用的工具不能用于自动轮询。",
   self_mcp_server_unknown: "该 MCP 服务不在所有者的范围内。",
   self_mcp_not_authenticated: "该 MCP 服务尚未配置凭据，请所有者先在 Console 中完成认证。",
   self_mcp_upstream_unavailable: "该 MCP 服务暂时无法访问，稍后再试。",
@@ -203,7 +207,7 @@ export function selfBindingForDispatch(input: {
   return {
     schema_version: "flyclaw.runtime.host-capability-binding.v1",
     subject_id: `voxloom.personal:${input.clientRequestId}`, subject_revision: input.instructionRevision,
-    grants: [{ provider_id: SELF_PROVIDER_ID, operations: ["send_owner_message", "twin_context", "describe", "update_config", "propose_create_agent", "propose_delete_agent", ...SCHEDULE_OPERATIONS, ...MCP_OPERATIONS, ...DINGTALK_MESSAGE_OPERATIONS, ...(input.memory === true ? [...MEMORY_OPERATIONS, ...GROUP_FILE_OPERATIONS] : [])] }],
+    grants: [{ provider_id: SELF_PROVIDER_ID, operations: ["send_owner_message", "twin_context", "describe", "update_config", "propose_create_agent", "propose_delete_agent", ...SCHEDULE_OPERATIONS, ...WATCH_OPERATIONS, ...MCP_OPERATIONS, ...DINGTALK_MESSAGE_OPERATIONS, ...(input.memory === true ? [...MEMORY_OPERATIONS, ...GROUP_FILE_OPERATIONS] : [])] }],
   };
 }
 
@@ -305,6 +309,68 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
         parameters: { type: "object", additionalProperties: false, required: ["mission"], properties: {
           mission: { type: "string", minLength: 1, maxLength: 8_192 }, report_to: { enum: ["conversation", "initiator", "task_page", "agent_thread"] } } },
       },
+      watch_create: {
+        description: `创建一个通用的持久化后台异步任务监控（Watch），用于跟踪任何长时间异步操作（如外部 MCP 任务、构建、导出、审批或长程查询），完成后自动唤醒本 Agent 并把结果回到原对话。不要在当前轮次里 sleep 轮询！支持四种 probe：1) {kind:"mcp_tool", serverId, tool, arguments}（优先推荐，零模型开销：宿主按指数退避自动调用该已挂载 MCP 服务的只读工具并判断 condition.until，满足即自动撤防并唤醒）；2) {kind:"mcp_task", serverId, taskId}（零模型开销：跟踪标准 MCP Task 句柄直至 completed/failed）；3) {kind:"event", description?, fallbackProbe?}（事件/回调推送唤醒，创建时一次性返回 wake_path）；4) {kind:"agent_check", instruction}（仅在需要多步推理或非 MCP 工具判断时使用，每次巡检需调用 watch_resolve，未完成输出 NO_REPLY）。condition.until 支持 {path, equals|notEquals|in|notIn|exists|regex} 及 {any:[...]} / {all:[...]}；可选 condition.notifyOn 用于中途状态提醒（不撤防）。destination 含义：${SCHEDULE_DESTINATION_DESCRIPTION}创建成功后用一句话告知用户并立即结束本轮。每人最多 20 个活跃监控。`,
+        parameters: {
+          type: "object",
+          additionalProperties: false,
+          required: ["title", "probe", "on_wake"],
+          properties: {
+            title: { type: "string", minLength: 1, maxLength: 160 },
+            probe: { type: "object", additionalProperties: true },
+            condition: { type: "object", additionalProperties: true },
+            cadence: {
+              type: "object",
+              additionalProperties: false,
+              properties: {
+                initialDelaySeconds: { type: "integer", minimum: 0, maximum: 3600 },
+                intervalSeconds: { type: "integer", minimum: 10, maximum: 3600 },
+                backoff: { type: "string", enum: ["fixed", "exponential"] },
+                maxIntervalSeconds: { type: "integer", minimum: 10, maximum: 3600 },
+                maxDurationSeconds: { type: "integer", minimum: 60, maximum: 86400 },
+                maxChecks: { type: "integer", minimum: 1, maximum: 500 },
+              },
+            },
+            on_wake: {
+              type: "object",
+              additionalProperties: false,
+              required: ["message"],
+              properties: {
+                message: { type: "string", minLength: 1, maxLength: 8192 },
+                includePayload: { type: "boolean" },
+              },
+            },
+            destination: { enum: ["task_page", "conversation", "initiator", "agent_thread"] },
+            enable_wake_webhook: { type: "boolean" },
+          },
+        },
+      },
+      watch_list: {
+        description: "列出你当前的后台监控任务（默认只列活跃 active，传 status='all' 查看全部含近期已结束），包含 watch_id、标题、模式、状态、检查次数、最近摘要与下次检查时间。",
+        parameters: { type: "object", additionalProperties: false, properties: { status: { type: "string", enum: ["active", "all"] } } },
+      },
+      watch_get: {
+        description: "查看单个后台监控任务的完整状态与唤醒说明。",
+        parameters: { type: "object", additionalProperties: false, required: ["watch_id"], properties: { watch_id: { type: "string" } } },
+      },
+      watch_cancel: {
+        description: "立即取消一个活跃的后台监控，不再继续轮询或唤醒。",
+        parameters: { type: "object", additionalProperties: false, required: ["watch_id"], properties: { watch_id: { type: "string" } } },
+      },
+      watch_resolve: {
+        description: "在 agent_check 后台巡检轮次中汇报本次检查结论：outcome='done' 表示目标已完成/失败/结束，宿主立即撤防该监控，随后向用户汇报最终结果；outcome='continue' 表示仍在等待中（可指定 next_delay_seconds 与简短 summary），若无重要变化请最终回复仅输出 NO_REPLY。",
+        parameters: {
+          type: "object",
+          additionalProperties: false,
+          required: ["watch_id", "outcome"],
+          properties: {
+            watch_id: { type: "string" },
+            outcome: { type: "string", enum: ["done", "continue"] },
+            next_delay_seconds: { type: "integer", minimum: 10, maximum: 3600 },
+            summary: { type: "string", maxLength: 400 },
+          },
+        },
+      },
       mcp_list: {
         description: "列出所有者范围内可用的 MCP 服务：id、名称、是否只读（read_only）、是否已配置凭据（credential_configured）、是否已挂载在你身上（mounted）。不接受任何参数，不返回凭据或地址。挂载到你身上的服务才能在运行中使用；要新增挂载，用 update_config 的 mcpServers 提议，由所有者批准。",
         parameters: { type: "object", properties: {}, additionalProperties: false },
@@ -354,7 +420,9 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
           : invocation.data.operation === "propose_create_agent" || invocation.data.operation === "propose_delete_agent" ? lifecycleProposalResultSchema
           : invocation.data.operation === "mcp_list" ? mcpListResultSchema
           : invocation.data.operation === "mcp_tools" ? mcpToolsResultSchema
-          : invocation.data.operation === 'send_dingtalk_message' || invocation.data.operation === 'dingtalk_message_status' ? dingTalkMessageResultSchema : scheduleResultSchemas[invocation.data.operation];
+          : invocation.data.operation === 'send_dingtalk_message' || invocation.data.operation === 'dingtalk_message_status' ? dingTalkMessageResultSchema
+          : invocation.data.operation in watchResultSchemas ? watchResultSchemas[invocation.data.operation as keyof typeof watchResultSchemas]
+          : scheduleResultSchemas[invocation.data.operation as keyof typeof scheduleResultSchemas];
         const safe = resultSchema.safeParse(result);
         if (!safe.success) throw refusal("self_failed");
         return safe.data;

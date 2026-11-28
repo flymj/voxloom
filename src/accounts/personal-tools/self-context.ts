@@ -3,7 +3,7 @@ import type { PluginAwareness } from "../../skills/plugin-skills.ts";
  * Host-generated self-knowledge of a personal run: the `关于你自己` instruction section and the `describe` projection.
  * Pure. Never includes account ids, connection scopes, message ids or filesystem paths.
  */
-import { GROUP_FILE_OPERATIONS, MEMORY_NOTE_REFUSED_PROVIDERS, MEMORY_OPERATIONS, type SelfDescribeResult, type SelfErrorCode } from "./self-protocol.ts";
+import { GROUP_FILE_OPERATIONS, MEMORY_NOTE_REFUSED_PROVIDERS, MEMORY_OPERATIONS, WATCH_OPERATIONS, type SelfDescribeResult, type SelfErrorCode } from "./self-protocol.ts";
 import type { ConnectedAccountAwareness } from "./account-awareness.ts";
 import { CHAT_NAMESPACES, chatNamespaceOf } from "../../control/catalog.ts";
 import { adminRefusalCode, type AdminRefusal } from "./admin-protocol.ts";
@@ -17,9 +17,10 @@ export const ALL_SELF_OPERATIONS = [
   "send_owner_message", "twin_context", ...MEMORY_OPERATIONS, ...GROUP_FILE_OPERATIONS, ...DINGTALK_MESSAGE_OPERATIONS,
   "describe", "update_config", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable",
   "schedule_create", "schedule_list", "schedule_get", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history", "run_in_background",
+  ...WATCH_OPERATIONS,
   "mcp_list", "mcp_tools",
 ] as const;
-export const IMPLEMENTED_SELF_OPERATIONS: ReadonlySet<string> = new Set(["describe", "update_config", "twin_context", ...MEMORY_OPERATIONS, "schedule_create", "schedule_list", "schedule_get", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history", "run_in_background", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable", "mcp_list", "mcp_tools"]);
+export const IMPLEMENTED_SELF_OPERATIONS: ReadonlySet<string> = new Set(["describe", "update_config", "twin_context", ...MEMORY_OPERATIONS, "schedule_create", "schedule_list", "schedule_get", "schedule_update", "schedule_pause", "schedule_resume", "schedule_delete", "schedule_history", "run_in_background", ...WATCH_OPERATIONS, "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable", "mcp_list", "mcp_tools"]);
 /** Never available to a run another Agent (agent_call) or an external A2A caller started. */
 const CONFIG_WRITES = new Set(["update_config", "host_skills.install", "host_skills.enable"]);
 const OWNER_ONLY = new Set(["update_config", "mcp_list", "mcp_tools", "host_skills.info", "host_skills.list", "host_skills.install", "host_skills.enable"]);
@@ -31,6 +32,8 @@ export const isChatAdminOperation = (op: string): boolean => CHAT_NAMESPACES.som
 
 export function selfOperationStatuses(input: {
   owned: boolean; sourceProvider: SelfSourceProvider; implemented?: ReadonlySet<string>;
+  /** Present when this run was triggered by a background Watch (allows watch_resolve / watch_get / watch_list / watch_cancel). */
+  watchOrigin?: { watchId: string; mode: string } | undefined;
   /** voxloom_admin rows: one per tool, available iff the run is eligible (refusal null) and the deployment implements it. */
   admin?: { refusal: AdminRefusal | null; tools: readonly string[]; operatorTools?: readonly string[]; operator?: boolean };
 }): SelfOperationStatus[] {
@@ -58,7 +61,15 @@ export function selfOperationStatuses(input: {
       return { op, available: !noteRefused && implemented.has(op), code: noteRefused ? "self_delegated_run" : implemented.has(op) ? null : "self_memory_unavailable" };
     }
     if (input.sourceProvider === "digital_twin") return { op, available: false, code: "self_delegated_run" };
-    if (input.sourceProvider === "routine") return { op, available: false, code: "self_scheduled_run" };
+    if (input.sourceProvider === "routine") {
+      if (input.watchOrigin !== undefined && (WATCH_OPERATIONS as readonly string[]).includes(op)) {
+        if (op === "watch_create" && input.watchOrigin.mode === "agent_check") {
+          return { op, available: false, code: "self_scheduled_run" };
+        }
+        return implemented.has(op) ? { op, available: true, code: null } : { op, available: false, code: "self_unavailable" };
+      }
+      return { op, available: false, code: "self_scheduled_run" };
+    }
     // Sharing a file into a room exists only in a group run (the deployment says so through `implemented`).
     if (op === "group_share") return { op, available: implemented.has(op), code: implemented.has(op) ? null : "self_share_not_group" };
     if ((DINGTALK_MESSAGE_OPERATIONS as readonly string[]).includes(op) && input.sourceProvider !== 'dingtalk') return { op, available: false, code: 'self_channel_unavailable' };
@@ -108,6 +119,8 @@ export interface SelfContextInput {
   hostEnvironment?: { mode: "host" | "isolated"; detectedTools: ReadonlyArray<{ id: string; cli: string }> };
   /** The schedule that produced a routine-origin run (not secret). */
   scheduleId?: string;
+  /** The watch that produced a watch-origin run (not secret). */
+  watchOrigin?: { watchId: string; mode: string } | undefined;
   /** Set once this run applied an update_config; the run itself keeps `revision`. */
   latestRevision?: number;
   operations: readonly SelfOperationStatus[];
@@ -224,6 +237,7 @@ export function selfContextSection(input: SelfContextInput): string {
         ...(available.includes("run_in_background") ? ["- 长任务：需要较长时间（多步工具调用、构建、调研等）或用户明确要求后台处理时，调用 agent_self.run_in_background 把自包含的任务说明交给后台；它约 1 秒后作为独立任务开始，结果以 AI 卡片发回本会话（或你指定且可用的 initiator / task_page）。调用后立刻用一句话告知用户并结束本轮，不要等待。后台任务没有当前对话上下文，mission 必须写全需要的信息。"] : []),
       ]),
     ...(input.sourceProvider === "dingtalk" && input.scheduleInitiatorAvailable === true ? ["- initiator（当前消息发起人的钉钉私聊）：仅在用户明确要求私发时选择 destination=initiator；宿主已核实收件人，无需询问或填写 userId。结果只由当前通道机器人私发，不回群、不切换个人帐号；默认仍是原会话。"] : []),
+    ...(available.includes("watch_create") ? ["- 异步任务监控（Watch）：当调用任意外部 MCP 工具或启动长耗时异步操作并返回进行中的回执（如 queued/running/in_progress + 任务 ID 或标准 MCP Task 句柄）时，切勿在当前轮次里循环等待；调用 agent_self.watch_create 注册通用后台监控（优先用 mcp_tool 绑定只读查询工具或 mcp_task 跟踪标准任务，零模型开销；仅在需多步推理判断时用 agent_check），告知用户后立即结束本轮。达到条件或超时时系统会自动唤醒你并把结果发回原对话。"] : []),
     ...(available.includes("memory_search") ? [memoryGuidance(available.includes("memory_note"), input.groupMemory === true)] : []),
     ...(available.includes("twin_context") ? ["- 数字分身观察：agent_self.twin_context 可读取你的数字分身在所选群里保留的最近消息（每群最多 500 条），可按 twin_id / group_id / since 过滤；配合 send_owner_message 或定时任务可以做群聊总结。系统不会自动创建总结计划。"] : []),
     `- 可用的自我管理操作：${available.join("、") || "无"}。不可用：${unavailable.join("；") || "无"}。`,

@@ -39,7 +39,9 @@ export type AccountEventBody =
   | { type: "group.changed"; groupId: string }
   | { type: "group.activity"; groupId: string; /** The group's own sequence of the logged event (the frame's `seq` is the account cursor). */ groupSeq: number }
   | { type: "change.pending"; changeId: string }
-  | { type: "change.settled"; changeId: string; state: Exclude<AccountChangeState, "pending"> };
+  | { type: "change.settled"; changeId: string; state: Exclude<AccountChangeState, "pending"> }
+  | { type: "watch.changed"; watchId: string; status: string }
+  | { type: "watch.triggered"; watchId: string; status: string; title: string; ownerAccountId: string; agentId: string; conversationId: string | null };
 
 export type AccountEvent = AccountEventBody & { seq: number; at: number };
 /** `ready`: first frame of every stream, carrying the account's newest cursor. `reset`: the cursor is unusable; re-read everything, then continue from `seq`. */

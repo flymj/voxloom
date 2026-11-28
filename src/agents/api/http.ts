@@ -3,6 +3,7 @@ import { normalizeRoutineSchedule, routineScheduleDefinitionSchema } from "../..
 import { personalScheduleMessageSchema } from "../../accounts/personal-tools/http-contract.ts";
 import { fallbackAgentThreadId } from "../../accounts/personal-tools/api-conversation.ts";
 import { PersonalScheduleError, SCHEDULE_MIN_INTERVAL_SECONDS } from "../../accounts/personal-tools/schedule-store.ts";
+import { PersonalWatchError, toWatchView, type WatchRecord, type WatchStatus } from "../../accounts/personal-tools/watch-store.ts";
 import { schedulePayload, scheduleTitle } from "../../control/schedule-tools.ts";
 import { QcaOutboundError } from "../../accounts/personal-tools/qca-outbound.ts";
 import { agentCallInvocationSchema, AgentCallError } from "../../accounts/personal-tools/agent-call-protocol.ts";
@@ -148,6 +149,11 @@ export interface AgentApiOptions {
   };
   /** Binary upload staging store for `POST /uploads` (`capabilities.runUploads`, up to 25 MiB per file). */
   uploads?: RunUploadStore;
+  /** Generic async watch ticker & push wake host (`capabilities.watches`). */
+  watches?: {
+    checkNow(userId: string, watchId: string): Promise<WatchRecord>;
+    wakeByToken(token: string, payload: unknown): Promise<{ ok: true; watchId: string; status: WatchStatus; alreadySettled?: true } | { ok: false; reason: "not_found" }>;
+  };
 }
 
 /** Requests of the bundle upload routes carry up to 72 MiB; the console's small body cap must not apply to them. */
@@ -360,6 +366,31 @@ export class AgentApiHttp {
             ] }) } }),
           ...(hostEnvironment === undefined ? {} : { hostEnvironment }) });
       }
+      // Token-scoped push wake endpoint (`POST /watches/wake/:token`): authenticated by the 256-bit random token in the path.
+      if (rest.length === 3 && rest[0] === "watches" && rest[1] === "wake") {
+        if (request.method !== "POST") throw new AgentApiError("method_not_allowed", "POST is required.");
+        queryOf(url, []);
+        const token = rest[2] ?? "";
+        if (token.length < 16 || token.length > 256 || !/^[A-Za-z0-9_-]+$/u.test(token)) {
+          throw new AgentApiError("not_found", "Watch not found.");
+        }
+        if (this.options.watches === undefined) throw new AgentApiError("unavailable", "Watch wake is unavailable.");
+        let payload: unknown = {};
+        const declared = Number(request.headers.get("content-length") ?? "0");
+        if (Number.isFinite(declared) && declared > 32 * 1024) {
+          throw new AgentApiError("payload_too_large", "Wake payload exceeds 32 KiB.");
+        }
+        const rawBytes = await readBoundedBytes(request, 32 * 1024);
+        if (rawBytes.byteLength > 0) {
+          const text = new TextDecoder("utf-8", { fatal: true }).decode(rawBytes).trim();
+          if (text !== "") {
+            try { payload = JSON.parse(text); } catch { payload = { text }; }
+          }
+        }
+        const woken = await this.options.watches.wakeByToken(token, payload);
+        if (!woken.ok) throw new AgentApiError("not_found", "Watch not found.");
+        return json(woken);
+      }
       const principal = this.options.authenticate(request);
       if (principal === null) throw new AgentApiError("unauthorized", "A personal mcp-scoped access token is required.");
       const [head, id, action, approvalId] = rest;
@@ -550,6 +581,49 @@ export class AgentApiHttp {
         const canManage = principal.operator === true;
         const listed = this.options.imagegenProviders.list({ includeBaseUrl: canManage });
         return json({ ...listed, canManage });
+      }
+      if (head === "watches") {
+        if (principal.preset !== "management") throw new AgentApiError("scope_required", "This operation requires a management-preset credential.");
+        const store = this.options.service.watches();
+        try {
+          if (rest.length === 1) {
+            allow("GET");
+            const params = queryOf(url, ["agentId", "status"]).values;
+            const statusParam = params.get("status");
+            if (statusParam !== undefined && statusParam !== "active" && statusParam !== "all") {
+              throw new AgentApiError("invalid_request", "status must be active or all.");
+            }
+            const agentId = params.get("agentId");
+            const rows = store.list(principal.userId, {
+              status: statusParam === "all" ? "all" : "active",
+              ...(agentId === undefined || agentId === "" ? {} : { agentId }),
+            });
+            return json({ watches: rows.map(toWatchView) });
+          }
+          if (rest.length === 2 && id !== undefined && id !== "" && id.length <= 128 && !id.includes("\u0000")) {
+            allow("DELETE");
+            queryOf(url, []);
+            const cancelled = store.cancel(principal.userId, id);
+            this.options.events?.publish(principal.userId, { type: "watch.changed", watchId: cancelled.watchId, status: cancelled.status });
+            return json({ watch: toWatchView(cancelled) });
+          }
+          if (rest.length === 3 && action === "check" && id !== undefined && id !== "" && id.length <= 128 && !id.includes("\u0000")) {
+            allow("POST");
+            queryOf(url, []);
+            const checked = this.options.watches !== undefined
+              ? await this.options.watches.checkNow(principal.userId, id)
+              : store.requestImmediateCheck(principal.userId, id);
+            return json({ watch: toWatchView(checked) });
+          }
+          throw new AgentApiError("not_found", "Watch route not found.");
+        } catch (error) {
+          if (error instanceof PersonalWatchError) {
+            if (error.code === "not_found") throw new AgentApiError("not_found", "Watch not found.");
+            if (error.code === "not_active") throw new AgentApiError("revision_conflict", "Watch is no longer active.");
+            throw new AgentApiError("invalid_request", error.message);
+          }
+          throw error;
+        }
       }
       if (head === "schedules" && rest.length <= 2) {
         const method = request.method;
