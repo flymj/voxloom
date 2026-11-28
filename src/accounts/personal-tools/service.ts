@@ -6416,19 +6416,6 @@ export class PersonalToolsService implements PersonalHttpService {
       await this.#endParked(tracked, "failed", "question_expired");
     } catch { /* the next sweep tries again */ }
   }
-  /**
-   * Tasks durably parked on a question whose Runtime run lives in the shared executor process (a dedicated executor's parks are not
-   * counted). A restart of that executor makes each of them non-continuable, so `voxloom up` waits for this to reach 0 before replacing it.
-   * null when the record store cannot be read: the caller must treat that as "unknown", never as idle.
-   */
-  parkedTasksOnSharedExecutor(): number | null {
-    let records: ParkRecord[];
-    try { records = this.#store.parks().list(1_000); } catch { return null; }
-    const ids = new Set(records.filter(park => !park.executorDedicated).map(park => park.requestId));
-    // A round closed in memory whose record is not written yet (the release precedes the record) is parked already.
-    for (const tracked of this.#tracked.values()) if (tracked.roundClosed && tracked.final === null && !tracked.retired && tracked.target?.dedicated !== true) ids.add(tracked.requestId);
-    return ids.size;
-  }
   // ---- Step 3: approval / account parks (a Runtime `waiting_personal_authority` call; the run waits, nothing holds) ----------------
 
   /**

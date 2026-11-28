@@ -77,14 +77,14 @@ function parseRevision(value: unknown): { ok: true; value: number | undefined } 
 function executorRefreshInfo(result: {
   restartRequired: boolean;
   executorRefresh?: "immediate" | "deferred" | "restart_required";
-  executorBusy?: { liveRuns: number; parkedTasks: number };
+  executorBusy?: { liveRuns: number };
 }) {
   const refresh = result.executorRefresh ?? (result.restartRequired ? "restart_required" : "immediate");
   const busy = result.executorBusy;
   const executorNote = refresh === "immediate"
     ? "Nothing is running, so the executor is replaced within a few seconds and the updated model configuration takes effect then. A task started meanwhile waits for the replacement (up to 20 seconds) instead of reaching the old executor; GET /models reports executorCurrent: true, and the event stream models.changed, once it has the models."
     : refresh === "deferred"
-      ? `The provider configuration is saved, but the running executor has not picked it up: it is replaced only when no task is running and none is waiting on a question, so no work is ended${busy === undefined ? "" : ` (now: ${busy.liveRuns} running, ${busy.parkedTasks} waiting on a question)`}. The changes take effect after those tasks finish, are answered, or are cancelled; a task waiting for an answer expires after 72 hours.`
+      ? `The provider configuration is saved, but the running executor has not picked it up: it is replaced only when no task is running, so no work is ended${busy === undefined ? "" : ` (now: ${busy.liveRuns} running)`}. The changes take effect once those tasks finish or are cancelled. Tasks waiting on a question, an approval or an account do not delay it and continue after the replacement.`
       : "The provider configuration is saved, but the executor reads models only when it starts: the operator must restart it before the changes take effect.";
   return {
     restartRequired: result.restartRequired,

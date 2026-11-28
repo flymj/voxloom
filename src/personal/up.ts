@@ -89,9 +89,12 @@ export interface ModelRefreshOptions {
 
 /**
  * Replace-when-idle for the supervised executor. A changed model digest sets a pending replacement that survives until it is carried out;
- * each tick carries it out only when the executor holds no run and has no task parked on it (`work()`, whose `unknown` counts as busy).
- * A busy executor is never replaced: the replacement waits, however long that is, so no work is silently lost (a parked question expires on
- * its own after PARK_TTL_HOURS, which bounds the wait for parks; runs end by their own limits).
+ * each tick carries it out only when the executor holds no run (`work().liveRuns`). A busy executor is never replaced: the replacement
+ * waits until its runs end by their own limits, so no running work is lost.
+ *
+ * A task parked on a question, an approval or an account does not hold the executor: its round was closed only after the executor released
+ * the Runtime run and recorded it in `executor-parks.json` (with its session), and that record survives a replacement, so the answer
+ * continues the same Runtime run on the new executor. A park that could not be released stays a held run and is counted as one.
  */
 export function createModelRefresh(options: ModelRefreshOptions): { tick(): void; readonly pending: boolean } {
   let seen = options.initial;
@@ -104,7 +107,7 @@ export function createModelRefresh(options: ModelRefreshOptions): { tick(): void
       if (now !== null && now !== seen) { seen = now; pending = true; announced = false; }
       if (!pending) return;
       const work = options.work();
-      if (work.unknown || work.liveRuns > 0 || work.parkedTasks > 0) {
+      if (work.liveRuns > 0) {
         if (!announced) { announced = true; try { options.onDeferred?.(work); } catch { /* diagnostics only */ } }
         return;
       }
@@ -212,16 +215,17 @@ export async function runUp(options: UpOptions): Promise<UpResult> {
       supervisor = new ExecutorSupervisor({ command: executorCommand(layout), env: executorEnvironment(resolvedEnv, { hostEnv }), isLive: () => host!.executorLive() });
       // The executor reads its model configuration (providers and models) once, when it starts. A provider added while we run (the
       // add_model_provider Change, the Console, the CLI) would otherwise stay invisible to it until up is restarted: replace the child, but
-      // only when it is idle. Replacing it ends its runs (`executor_disconnected`) and makes every parked task non-continuable.
+      // only when no run is held. Replacing it would end its runs (`executor_disconnected`); tasks parked on a question keep their
+      // released Runtime run in the executor's park file and continue on the replacement.
       const refresh = createModelRefresh({
         digest: () => modelConfigDigest(paths.root), initial: modelConfigDigest(paths.root), work: () => host!.executorWork(),
         restart: async () => { await options.beforeModelRestart?.(); await supervisor?.restart(); },
-        onDeferred: (work) => err(`voxloom up: the model configuration changed; the executor is replaced once its ${work.unknown ? "work can be read and finishes" : `${work.liveRuns} running and ${work.parkedTasks} parked task(s) finish`}\n`),
+        onDeferred: (work) => err(`voxloom up: the model configuration changed; the executor is replaced once its ${work.liveRuns} running task(s) finish\n`),
         onReplaced: () => err("voxloom up: the model configuration changed; replacing the executor (nothing is running)\n"),
       });
       modelSync.supervise({
         digest: () => modelConfigDigest(paths.root),
-        busy: () => { const work = host!.executorWork(); return work.unknown || work.liveRuns > 0 || work.parkedTasks > 0; },
+        busy: () => host!.executorWork().liveRuns > 0,
         check: () => refresh.tick(),
       });
       supervisor.start();
