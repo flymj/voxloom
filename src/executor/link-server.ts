@@ -1,8 +1,10 @@
 import { executorModelConfigDigest, type ServedModels } from "./model-sync.ts";
+import { llmGateway } from "@aerie/agent-core";
 import { ownerMessageArgsSchema } from "../accounts/personal-tools/self-protocol.ts";
 import { conversationFollowupSchema, followupRouteSchema, followupReceiptSchema, type ConversationFollowup, type FollowupReceipt, type FollowupRoute } from "../runtime/conversation-followups.ts";
 import { ADMIN_LINK_CODES, ADMIN_RESULT_MAX_BYTES, adminOutcomeSchema, type AdminExecutionPort } from "../accounts/personal-tools/admin-protocol.ts";
 import { TASK_CONNECTOR_ERROR_CODES, TASK_CONNECTOR_OPERATIONS, TaskConnectorToolError, taskConnectorArgsSchemas, taskConnectorResultSchema, type TaskConnectorToolPort } from "../task-connector/tool-protocol.ts";
+import { IMAGEGEN_ERROR_CODES, IMAGEGEN_OPERATIONS, ImagegenCapabilityError, imagegenArgsSchemas, imagegenResultSchema, type ImagegenExecutionPort } from "../accounts/personal-tools/imagegen-protocol.ts";
 import { AGENT_LOOP_OPERATIONS, LOOP_ERROR_CODES, LoopExecutionError, loopArgsSchemas, loopResultSchema, type LoopExecutionPort } from "../loops/protocol.ts";
 import { executorWorkspaceScopeSchema, type ExecutorWorkspaceScope } from "./workspace-bindings.ts";
 import { nativeCliStdinSchema } from "./native-cli-stdin.ts";
@@ -92,6 +94,7 @@ export const PARENT_METHODS = Object.freeze({
   artifactsInvoke: "artifacts.invoke",
   loopsInvoke: "loops.invoke",
   taskConnectorInvoke: "task_connector.invoke",
+  imagegenInvoke: "imagegen.invoke",
   skillsInvoke: "skills.invoke",
   skillsFetch: "skills.fetch",
 } as const);
@@ -128,7 +131,7 @@ export class ExecutorLinkError extends Error {
 const runRef = z.string().regex(/^[A-Za-z0-9_-]{1,128}$/);
 const providerId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/);
 const apiFormat = z.enum(["openai", "openai-responses", "anthropic"]);
-const MODEL_CAPABILITIES = ["text_generation", "streaming", "tool_use", "image_input", "vision"] as const;
+const MODEL_CAPABILITIES = ["text_generation", "streaming", "tool_use", "image_input", "vision", "pdf_input"] as const;
 /** Inert: the Runtime talks to the executor's model relay; this only has to look like a platform proxy binding. */
 const PLACEHOLDER_BASE_URL = /^http:\/\/127\.0\.0\.1\/p\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 function boundedRecord<T extends z.ZodTypeAny>(max: number, value: T) {
@@ -174,6 +177,7 @@ export const linkSchemas = {
     skills: z.boolean().optional(),
     loop: z.boolean().optional(),
     taskConnector: z.boolean().optional(),
+    imagegen: z.boolean().optional(),
     personal: z.object({ policyInput: jsonObject, deadlineAt: z.number().finite().nullable() }).strict().nullable(),
     privateModel: z.object({
       grantId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
@@ -269,6 +273,8 @@ export const linkSchemas = {
   loopsResult: loopResultSchema,
   taskConnectorParams: z.object({ runRef, toolCallId: callId, operation: z.enum(TASK_CONNECTOR_OPERATIONS), args: jsonObject }).strict(),
   taskConnectorResult: taskConnectorResultSchema,
+  imagegenParams: z.object({ runRef, toolCallId: callId, operation: z.enum(IMAGEGEN_OPERATIONS), args: jsonObject }).strict(),
+  imagegenResult: imagegenResultSchema,
   skillsParams: z.object({
     runRef,
     context: z.object({ subject_id: z.string().min(1).max(512), subject_revision: z.number().int().nonnegative(), session_id: z.string().min(1).max(512),
@@ -352,7 +358,7 @@ export const linkSchemas = {
       }).strict()),
       catalog: boundedRecord(512, z.object({
         id: z.string().min(1).max(128), provider: providerId, model: z.string().min(1).max(200), api_format: apiFormat,
-        label: z.string().min(1).max(420), capabilities: z.array(z.enum(MODEL_CAPABILITIES)).max(8), supports_vision: z.boolean().optional(),
+        label: z.string().min(1).max(420), capabilities: z.array(z.enum(MODEL_CAPABILITIES)).max(8), supports_vision: z.boolean().optional(), supports_pdf: z.boolean().optional(),
       }).strict()),
     }).strict(),
     provisions: z.object({
@@ -423,18 +429,46 @@ export function buildExecutorModelConfig(platformRoot: string): ExecutorModelCon
       modelIds[model] = id;
       const entry = modelCatalog[id] ?? modelCatalog[`${provider.providerId}:${model}`];
       const metadata = typeof entry === "object" && entry !== null && !Array.isArray(entry) ? entry as Record<string, unknown> : {};
-      const capabilities = Array.isArray(metadata.capabilities)
-        ? metadata.capabilities.filter((c): c is typeof MODEL_CAPABILITIES[number] => MODEL_CAPABILITIES.includes(c)).slice(0, 8)
-        : ["text_generation", "streaming", "tool_use"] as const;
-      catalog[id] = { id, provider: provider.providerId, model, api_format: provider.apiFormat, label: `${provider.label} ${model}`,
-        capabilities: [...capabilities], ...(typeof metadata.supports_vision === "boolean" ? { supports_vision: metadata.supports_vision } : {}) };
+      const baseCapabilities = Array.isArray(metadata.capabilities)
+        ? metadata.capabilities.filter((c): c is string => typeof c === "string")
+        : ["text_generation", "streaming", "tool_use"];
+      const declaredCaps = provider.modelCapabilities?.[model];
+      const resolvedCaps = llmGateway.resolveModelCapabilities({
+        name: model,
+        capabilities: baseCapabilities,
+        ...(typeof metadata.supports_vision === "boolean" && declaredCaps?.imageInput === undefined ? { supportsVision: metadata.supports_vision } : {}),
+        ...(typeof metadata.supports_pdf === "boolean" && declaredCaps?.pdfInput === undefined ? { supportsPdf: metadata.supports_pdf } : {}),
+        ...(declaredCaps === undefined ? {} : { declared: declaredCaps }),
+      });
+      const capabilities = resolvedCaps.capabilities
+        .filter((c): c is typeof MODEL_CAPABILITIES[number] => (MODEL_CAPABILITIES as readonly string[]).includes(c))
+        .slice(0, 8);
+      const supportsVision = declaredCaps?.imageInput !== undefined
+        ? declaredCaps.imageInput
+        : (typeof metadata.supports_vision === "boolean" ? metadata.supports_vision : undefined);
+      const supportsPdf = declaredCaps?.pdfInput !== undefined
+        ? declaredCaps.pdfInput
+        : (typeof metadata.supports_pdf === "boolean" ? metadata.supports_pdf : undefined);
+      catalog[id] = {
+        id, provider: provider.providerId, model, api_format: provider.apiFormat, label: `${provider.label} ${model}`,
+        capabilities: [...capabilities],
+        ...(supportsVision === undefined ? {} : { supports_vision: supportsVision }),
+        ...(supportsPdf === undefined ? {} : { supports_pdf: supportsPdf }),
+      };
     }
     stateProviders[provider.providerId] = { digest: entryDigest(provider), models: [...provider.models], runtimeProviderId: provider.providerId, modelIds };
   }
+  const wireProviders = shared.providers.map((provider) => ({
+    providerId: provider.providerId,
+    label: provider.label,
+    apiFormat: provider.apiFormat,
+    models: [...provider.models],
+    ...(provider.requestProfile === undefined ? {} : { requestProfile: provider.requestProfile }),
+  }));
   const config = linkSchemas.modelConfig.parse({
     runtimeModels: { schema_version: "flyclaw.runtime.models.v1", providers: runtimeProviders, catalog },
     // The executor wire schema is strict and carries no knowledge section.
-    provisions: { schemaVersion: shared.schemaVersion, revision: shared.revision, providers: shared.providers, channels: shared.channels },
+    provisions: { schemaVersion: shared.schemaVersion, revision: shared.revision, providers: wireProviders, channels: shared.channels },
     provisionsState: { digest: provisionsDigest(shared), appliedAt: new Date().toISOString(), errors: [], providers: stateProviders, channels: {} },
   });
   if (JSON.stringify(config).length > MAX_MODEL_CONFIG_BYTES) throw new Error("model_config_too_large");
@@ -568,6 +602,8 @@ export interface ExecutorLinkServer {
     loop?: LoopExecutionPort;
     /** Host-only task_connector port bound to the tracked task. Never serialized to the executor. */
     taskConnector?: TaskConnectorToolPort;
+    /** Host-only imagegen port bound to the tracked task. Never serialized to the executor. */
+    imagegen?: ImagegenExecutionPort;
     /**
      * Continue a run released at its park (see {@link ExecutorLinkServer.releaseParkedRun}); needs {@link ExecutorLinkServer.parkSupport}.
      * `runRef` (parent side only, never sent: the wire carries it as the dispatch's own runRef) asks for exactly the reference of the
@@ -666,6 +702,7 @@ interface RunEntry {
   skills: SkillsExecutionPort | null;
   loop: LoopExecutionPort | null;
   taskConnector: TaskConnectorToolPort | null;
+  imagegen: ImagegenExecutionPort | null;
   /** `<digest>/<name>` -> snapshot directory the executor may fetch for this run; absent entries are refused. */
   skillSources: ReadonlyMap<string, string>;
   machineAbort: AbortController;
@@ -939,6 +976,27 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
           if (expiry.signal.aborted || (entry.deadlineAt !== null && entry.deadlineAt <= Date.now())) throw new TaskConnectorToolError("task_connector_timed_out");
           return taskConnectorResultSchema.parse(result);
         } catch (error) { if (error instanceof TaskConnectorToolError) throw error; throw new TaskConnectorToolError("task_connector_failed"); }
+        finally { if (timer !== null) clearTimeout(timer); }
+      },
+    });
+    channel.register(PARENT_METHODS.imagegenInvoke, {
+      params: linkSchemas.imagegenParams, result: linkSchemas.imagegenResult, codes: [...IMAGEGEN_ERROR_CODES],
+      async handler(p, ctx) {
+        const entry = lookup(session, p.runRef);
+        if (!entry || entry.refused || entry.bound === null || entry.imagegen === null || entry.machineAbort.signal.aborted) throw new ImagegenCapabilityError("imagegen_unavailable");
+        if (entry.deadlineAt !== null && entry.deadlineAt <= Date.now()) throw new ImagegenCapabilityError("imagegen_timed_out");
+        const parsed = imagegenArgsSchemas[p.operation].safeParse(p.args);
+        if (!parsed.success) throw new ImagegenCapabilityError("imagegen_invalid_input");
+        const expiry = new AbortController();
+        const timer = entry.deadlineAt === null ? null : setTimeout(() => expiry.abort(), Math.min(entry.deadlineAt - Date.now(), 2_147_483_647));
+        timer?.unref?.();
+        const signal = AbortSignal.any([ctx.signal, entry.machineAbort.signal, expiry.signal]);
+        try {
+          const result = await entry.imagegen.invoke(p.operation, parsed.data, { toolCallId: p.toolCallId, signal, deadlineAt: entry.deadlineAt });
+          if (lookup(session, p.runRef) !== entry || entry.machineAbort.signal.aborted || ctx.signal.aborted) throw new ImagegenCapabilityError("imagegen_cancelled");
+          if (expiry.signal.aborted || (entry.deadlineAt !== null && entry.deadlineAt <= Date.now())) throw new ImagegenCapabilityError("imagegen_timed_out");
+          return imagegenResultSchema.parse(result);
+        } catch (error) { if (error instanceof ImagegenCapabilityError) throw error; throw new ImagegenCapabilityError("imagegen_failed"); }
         finally { if (timer !== null) clearTimeout(timer); }
       },
     });
@@ -1422,8 +1480,8 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
     async dispatchRun(args) {
       let dispatchSent = false;
       try {
-      const { plugins, input, nativeCliGuidance, personal, privateModel, backupPrivateModel, trace, events, machines, self, selfMemory, admin, adminOperator, agents, artifacts, skills, loop, taskConnector, workspace, session: privateSession, knowledge, mcp, skillPackages, continuation }=args;
-      if ((machines !== undefined || self !== undefined || admin !== undefined || agents !== undefined || artifacts !== undefined || skills !== undefined || loop !== undefined || taskConnector !== undefined) && personal === null) throw new ExecutorLinkError("executor_call_failed");
+      const { plugins, input, nativeCliGuidance, personal, privateModel, backupPrivateModel, trace, events, machines, self, selfMemory, admin, adminOperator, agents, artifacts, skills, loop, taskConnector, imagegen, workspace, session: privateSession, knowledge, mcp, skillPackages, continuation }=args;
+      if ((machines !== undefined || self !== undefined || admin !== undefined || agents !== undefined || artifacts !== undefined || skills !== undefined || loop !== undefined || taskConnector !== undefined || imagegen !== undefined) && personal === null) throw new ExecutorLinkError("executor_call_failed");
       const parsedKnowledge = knowledge == null ? null : personalKnowledgeGrantSchema.safeParse(knowledge);
       if (parsedKnowledge !== null && (personal === null || !parsedKnowledge.success)) throw new ExecutorLinkError("executor_call_failed");
       const parsedMcp = mcp == null ? null : mcpRunGrantSchema.safeParse(mcp);
@@ -1458,7 +1516,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
           backupGrantId = options.grantPrivateModel({ principal: "agent-executor", route: backupPrivateModel.route });
         }
       } catch (error) { if (grantId !== null) options.revokePrivateModel?.(grantId); throw error; }
-      const entry: RunEntry = { plugins: null, bind: personal?.bind ?? null, binding: null, bound: null, refused: false, deadlineAt: personal?.deadlineAt ?? null, grantId, backupGrantId, trace: trace ?? null, events: events ?? null, machines: machines ?? null, self: self ?? null, admin: admin ?? null, agents: agents ?? null, artifacts: artifacts ?? null, skills: skills ?? null, loop: loop ?? null, taskConnector: taskConnector ?? null, skillSources, machineAbort: new AbortController() };
+      const entry: RunEntry = { plugins: null, bind: personal?.bind ?? null, binding: null, bound: null, refused: false, deadlineAt: personal?.deadlineAt ?? null, grantId, backupGrantId, trace: trace ?? null, events: events ?? null, machines: machines ?? null, self: self ?? null, admin: admin ?? null, agents: agents ?? null, artifacts: artifacts ?? null, skills: skills ?? null, loop: loop ?? null, taskConnector: taskConnector ?? null, imagegen: imagegen ?? null, skillSources, machineAbort: new AbortController() };
       session.runs.set(ref, entry);
       followupBindings.set(entry, { inputs: new Map(), ...(args.followupRouted ? { routed: args.followupRouted } : {}) });
       try {
@@ -1494,6 +1552,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
           ...(loop === undefined ? {} : { loop: true }),
           ...(wireContinuation === undefined ? {} : { continuation: wireContinuation }),
           ...(taskConnector === undefined ? {} : { taskConnector: true }),
+          ...(imagegen === undefined ? {} : { imagegen: true }),
           personal: personal === null ? null : { policyInput: personal.policyInput, deadlineAt: personal.deadlineAt },
           ...(privateSession === undefined || privateSession === null ? {} : { session: { key: privateSession.key } }),
           ...(parsedKnowledge?.success === true ? { knowledge: parsedKnowledge.data } : {}),

@@ -238,6 +238,7 @@
     "groupMemory": true,
     "groups": true,
     "hostApprovals": true,
+    "imagegen": true,
     "librarySkills": true,
     "managedCloudParents": true,
     "management": true,
@@ -247,7 +248,9 @@
     "personalMemory": true,
     "providers": true,
     "qcaOutbound": true,
+    "runArtifacts": true,
     "runImages": true,
+    "runUploads": true,
     "runs": true,
     "scheduleManagement": true,
     "schedules": true,
@@ -1754,6 +1757,7 @@
       "executorCurrent"
     ],
     "optionalRowKeys": [
+      "capabilities",
       "reasoning"
     ],
     "responseKeys": [
@@ -2134,6 +2138,11 @@
       "auth": true
     },
     {
+      "method": "GET",
+      "path": "/imagegen/providers",
+      "auth": true
+    },
+    {
       "method": "POST",
       "path": "/managed-cloud/accept",
       "auth": true
@@ -2274,6 +2283,11 @@
       "auth": true
     },
     {
+      "method": "GET",
+      "path": "/runs/:id/artifacts/:revisionId/content",
+      "auth": true
+    },
+    {
       "method": "POST",
       "path": "/runs/:id/cancel",
       "auth": true
@@ -2321,6 +2335,11 @@
     {
       "method": "GET",
       "path": "/skills",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/uploads",
       "auth": true
     }
   ],
@@ -2374,6 +2393,7 @@
       "agent",
       "context",
       "conversation",
+      "fileRefs",
       "files",
       "idempotencyKey",
       "images",
@@ -2408,6 +2428,7 @@
     "title"
   ],
   "runViewOptionalKeys": [
+    "artifacts",
     "changes"
   ],
   "schedules": {

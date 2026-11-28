@@ -41,10 +41,10 @@ export function buildAgentApiContract() {
     },
     // POST /runs body. `management` (revision 4): management-preset credential only (else `scope_required`); an owned or
     // granted Agent only; the run may then use the in-conversation control plane (voxloom_admin) if every other rule holds.
-    runRequest: { fields: ["agent", "context", "conversation", "files", "idempotencyKey", "images", "input", "management"], management: { type: "boolean", requiresPreset: "management", refusalCode: "scope_required" } },
+    runRequest: { fields: ["agent", "context", "conversation", "fileRefs", "files", "idempotencyKey", "images", "input", "management"], management: { type: "boolean", requiresPreset: "management", refusalCode: "scope_required" } },
     runViewKeys: sorted([...taskPayloadKeys(), "conversation"]),
-    // Present only when the run's model proposed a Change (additive; `selfApprovals` stays as it was).
-    runViewOptionalKeys: ["changes"],
+    // Present only when the run's model proposed a Change or produced artifacts (additive; `selfApprovals` stays as it was).
+    runViewOptionalKeys: ["artifacts", "changes"],
     changes: Object.fromEntries(Object.entries(AGENT_API_CHANGES).map(([key, value]) => [key, Array.isArray(value) ? [...value] : value])),
     accountEvents: JSON.parse(JSON.stringify(AGENT_API_ACCOUNT_EVENTS)),
     groups: JSON.parse(JSON.stringify(AGENT_API_GROUPS)),

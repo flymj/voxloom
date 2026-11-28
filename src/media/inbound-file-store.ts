@@ -23,8 +23,8 @@ import { join, resolve } from "node:path";
 import type { RuntimeFileAttachment } from "../intake/intake-model.ts";
 
 const MAX_FILES = 8;
-const MAX_FILE_BYTES = 20 * 1024 * 1024;
-const MAX_TOTAL_BYTES = 60 * 1024 * 1024;
+const MAX_FILE_BYTES = 25 * 1024 * 1024;
+const MAX_TOTAL_BYTES = 64 * 1024 * 1024;
 const MAX_MANIFEST_BYTES = 64 * 1024;
 
 export interface InboundFileBytes {

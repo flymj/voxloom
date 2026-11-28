@@ -17,9 +17,23 @@ import {
 } from "./catalog.ts";
 import type { ControlProposal } from "./execute.ts";
 import { executeAddModelProvider, executeRemoveModelProvider, executeRotateModelProviderKey, executeUpdateModelProvider } from "./model-provider-tool.ts";
+import {
+  executeAddImagegenProvider,
+  executeRemoveImagegenProvider,
+  executeRotateImagegenProviderKey,
+  executeSetDefaultImagegen,
+  executeUpdateImagegenProvider,
+} from "./imagegen-provider-tool.ts";
+import type {
+  DefaultImagegenProvision,
+  ImagegenAdapterKind,
+  ImagegenProviderProvisionDTO,
+  ImagegenQuality,
+} from "../config/imagegen-provisions.ts";
 import { connectTOne } from "./t-one-model-provider.ts";
 import { mapAgentExportError } from "./agent-export-tools.ts";
 import type { DeclaredReasoning } from "../config/reasoning-declaration.ts";
+import type { DeclaredModelCapabilities } from "../config/capability-declaration.ts";
 import type { AgentExportState } from "../agents/agent-export-store.ts";
 import type { AgentExportView, AgentImportResult } from "../agents/agent-export.ts";
 
@@ -60,13 +74,13 @@ export interface PlatformPort {
    * default: the provisions core the CLI and Console use, under the provisions lock. `apiKey` is the owner's; it is written to the
    * provisions store like any other provider key and returned nowhere.
    */
-  addModelProvider(input: { providerId: string; label: string; baseUrl: string; apiFormat: "openai" | "openai-responses" | "anthropic"; models: string[]; reasoning?: DeclaredReasoning; apiKey: string }, options?: { initialOnly: true }): Promise<
+  addModelProvider(input: { providerId: string; label: string; baseUrl: string; apiFormat: "openai" | "openai-responses" | "anthropic"; models: string[]; reasoning?: DeclaredReasoning; modelCapabilities?: DeclaredModelCapabilities; apiKey: string }, options?: { initialOnly: true }): Promise<
     { ok: true; created: boolean; defaultModel: DefaultModelSelection | null; defaultModelSet: boolean; restartRequired: boolean;
       /** When the executor starts using the provider: "immediate" (replaced within seconds, nothing is running), "deferred" (replaced once running tasks finish: `executorBusy` counts them; tasks parked on a question do not delay it), "restart_required" (the operator restarts it). Absent: unknown, treated as `restartRequired`. */
       executorRefresh?: "immediate" | "deferred" | "restart_required"; executorBusy?: { liveRuns: number } } | { ok: false; code: string; message: string }>;
-  updateModelProvider?(input: { providerId: string; label?: string; baseUrl?: string; apiFormat?: "openai" | "openai-responses" | "anthropic"; models?: string[]; sharedModels?: string[]; reasoning?: DeclaredReasoning; revision?: number }): Promise<
+  updateModelProvider?(input: { providerId: string; label?: string; baseUrl?: string; apiFormat?: "openai" | "openai-responses" | "anthropic"; models?: string[]; sharedModels?: string[]; reasoning?: DeclaredReasoning; modelCapabilities?: DeclaredModelCapabilities; revision?: number }): Promise<
     { ok: true; created: boolean; revision: number;
-      provider: { providerId: string; label: string; baseUrl: string; apiFormat: "openai" | "openai-responses" | "anthropic"; apiKeyConfigured: boolean; models: string[]; sharedModels: string[] };
+      provider: { providerId: string; label: string; baseUrl: string; apiFormat: "openai" | "openai-responses" | "anthropic"; apiKeyConfigured: boolean; models: string[]; sharedModels: string[]; modelCapabilities?: DeclaredModelCapabilities };
       defaultModel: DefaultModelSelection | null; defaultModelSet: boolean; restartRequired: boolean;
       executorRefresh?: "immediate" | "deferred" | "restart_required"; executorBusy?: { liveRuns: number } }
     | { ok: false; code: string; message: string }>;
@@ -78,6 +92,55 @@ export interface PlatformPort {
     { ok: true; label: string; revision: number; removedModels: string[]; defaultModelCleared: boolean; restartRequired: boolean;
       executorRefresh?: "immediate" | "deferred" | "restart_required"; executorBusy?: { liveRuns: number } }
     | { ok: false; code: string; message: string }>;
+  defaultImagegen?(): DefaultImagegenProvision | null;
+  setDefaultImagegen?(selection: DefaultImagegenProvision | null): Promise<DefaultModelResult>;
+  imagegenProviderDetail?(providerId: string): {
+    providerId: string;
+    label: string;
+    adapter: ImagegenAdapterKind;
+    baseUrl: string;
+    apiKeyConfigured: boolean;
+    models: string[];
+    defaultModel: string;
+    defaults: { size: string; quality: ImagegenQuality; watermark?: boolean };
+    revision: number;
+  } | null;
+  addImagegenProvider?(input: {
+    providerId: string;
+    label: string;
+    adapter: ImagegenAdapterKind;
+    baseUrl: string;
+    apiKey: string;
+    models: string[];
+    defaultModel?: string;
+    defaults?: { size?: string; quality?: ImagegenQuality; watermark?: boolean };
+    setDefault?: boolean;
+  }): Promise<
+    { ok: true; created: boolean; revision: number; defaultImagegen: DefaultImagegenProvision | null; defaultImagegenSet: boolean }
+    | { ok: false; code: string; message: string }
+  >;
+  updateImagegenProvider?(input: {
+    providerId: string;
+    label?: string;
+    adapter?: ImagegenAdapterKind;
+    baseUrl?: string;
+    models?: string[];
+    defaultModel?: string;
+    defaults?: { size?: string; quality?: ImagegenQuality; watermark?: boolean };
+    setDefault?: boolean;
+    revision?: number;
+  }): Promise<
+    { ok: true; created: boolean; revision: number; provider: ImagegenProviderProvisionDTO; defaultImagegen: DefaultImagegenProvision | null }
+    | { ok: false; code: string; message: string }
+  >;
+  rotateImagegenProviderKey?(input: { providerId: string; apiKey: string; revision?: number }): Promise<
+    { ok: true; label: string; revision: number }
+    | { ok: false; code: string; message: string }
+  >;
+  removeImagegenProvider?(input: { providerId: string; revision?: number }): Promise<
+    { ok: true; label: string; revision: number; defaultImagegen: DefaultImagegenProvision | null }
+    | { ok: false; code: string; message: string }
+  >;
   /** Agent exports accounts handed to the platform (E1). Absent where the deployment has no export service. */
   agentExports?: {
     list(state?: AgentExportState): AgentExportView[];
@@ -372,6 +435,20 @@ export async function executeOperatorTool(
       }
       case "remove_model_provider":
         return await executeRemoveModelProvider(args, confirmed, platform);
+      case "add_imagegen_provider": {
+        if (!confirmed || context.ownerFields === undefined) return toolError("fields_required", "This operation needs a value only the owner can supply; finish it in the app.");
+        return await executeAddImagegenProvider(args, context.ownerFields, platform);
+      }
+      case "update_imagegen_provider":
+        return await executeUpdateImagegenProvider(args, confirmed, platform);
+      case "rotate_imagegen_provider_key": {
+        if (!confirmed || context.ownerFields === undefined) return toolError("fields_required", "This operation needs a value only the owner can supply; finish it in the app.");
+        return await executeRotateImagegenProviderKey(args, context.ownerFields, platform);
+      }
+      case "remove_imagegen_provider":
+        return await executeRemoveImagegenProvider(args, confirmed, platform);
+      case "set_default_imagegen":
+        return await executeSetDefaultImagegen(args, confirmed, platform);
       case "connect_t_one":
         if (!confirmed || context.ownerFields === undefined) return toolError("fields_required", "Enter a T-One API key in the desktop setup screen.");
         return await connectTOne(args, context.ownerFields, platform);

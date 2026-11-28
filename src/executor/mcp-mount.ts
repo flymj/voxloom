@@ -87,8 +87,8 @@ export function mcpMountInstruction(grant: McpRunGrant): string {
       head,
       `  只读：${grouped.read.length === 0 ? "（无）" : grouped.read.join("、")}${rest("read")}`,
       ...(server.readOnly ? [] : [
-        `  写操作（需钉钉确认）：${grouped.write.length === 0 ? "（无）" : grouped.write.join("、")}${rest("write")}`,
-        `  高风险（需钉钉逐次确认，原因）：${grouped.high.length === 0 ? "（无）" : grouped.high.join("、")}${rest("high")}`,
+        `  写操作（需用户确认）：${grouped.write.length === 0 ? "（无）" : grouped.write.join("、")}${rest("write")}`,
+        `  高风险（需用户逐次确认，原因）：${grouped.high.length === 0 ? "（无）" : grouped.high.join("、")}${rest("high")}`,
       ]),
     ];
   });
@@ -99,7 +99,7 @@ export function mcpMountInstruction(grant: McpRunGrant): string {
     ...lines,
     ...(grant.servers.some(server => server.serverId === WEB_ACCESS_SERVER_NAME)
       ? ["基础网页访问：请使用当前工具清单中包含 voxloom-web__web_search 和 voxloom-web__web_fetch 的完整工具名，不调用没有该服务标记的同名 Runtime 内置工具。"] : []),
-    "写操作工具（下单、修改、撤销等）在执行前会暂停，等用户在钉钉回复「确认 <码>」；用户可能拒绝，也可能超时未确认，此时调用会失败，不要重试或换用其它途径绕过确认。",
+    "写操作工具（下单、修改、撤销等）在执行前会暂停，等用户批准（在当前应用中直接审批，或在钉钉回复「确认 <码>」）；用户可能拒绝，也可能超时未确认，此时调用会失败，不要重试或换用其它途径绕过确认。",
     "高风险工具（破坏性或对外发送）同样会暂停，且每次调用都要单独确认，没有「本次都同意」。",
     ...(grant.servers.some(server => server.identity === "shared") ? [
       "标「共享自 …」的服务是群共享人授权的，用共享人的身份访问，只限共享人已确认的工具；标「你本人」的服务用你本人的身份。同一服务既有共享的又有你本人的时，写操作只用「你本人」的那一份；",

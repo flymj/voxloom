@@ -4,7 +4,7 @@
  */
 export const AGENT_API_PATH = "/api/agent/v1";
 export const AGENT_API_VERSION = { major: 1, revision: 4 } as const;
-export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, changeFields: true, activity: true, models: true, providers: true, schedules: true, scheduleManagement: true, chatTimeline: true, steer: true, deliverySteer: true, a2aImport: true, a2aInvites: true, mcpOAuth: true, accountEvents: true, modelExecutorState: true, groups: true, groupMemory: true, personalMemory: true, groupFiles: true, runImages: true, agentPlacement: true, managedCloudParents: true, qcaOutbound: true } as const;
+export const AGENT_API_CAPABILITIES = { runs: true, events: "sse", tokenStreaming: true, context: true, files: true, approvals: true, conversations: true, bundles: true, management: true, changes: true, hostApprovals: true, librarySkills: true, changeFields: true, activity: true, models: true, providers: true, imagegen: true, schedules: true, scheduleManagement: true, chatTimeline: true, steer: true, deliverySteer: true, a2aImport: true, a2aInvites: true, mcpOAuth: true, accountEvents: true, modelExecutorState: true, groups: true, groupMemory: true, personalMemory: true, groupFiles: true, runImages: true, runUploads: true, runArtifacts: true, agentPlacement: true, managedCloudParents: true, qcaOutbound: true } as const;
 
 export const AGENT_API_ROUTES = [
   { method: "GET", path: "/meta", auth: false },
@@ -68,10 +68,12 @@ export const AGENT_API_ROUTES = [
   { method: "POST", path: "/qca-outbound/deny", auth: true },
   { method: "POST", path: "/qca-outbound/report", auth: true },
   { method: "POST", path: "/qca-outbound/renew", auth: true },
+  { method: "POST", path: "/uploads", auth: true },
   { method: "POST", path: "/runs", auth: true },
   { method: "GET", path: "/runs/:id", auth: true },
   { method: "GET", path: "/runs/:id/events", auth: true },
   { method: "GET", path: "/runs/:id/activity", auth: true },
+  { method: "GET", path: "/runs/:id/artifacts/:revisionId/content", auth: true },
   { method: "POST", path: "/runs/:id/reply", auth: true },
   { method: "POST", path: "/runs/:id/steer", auth: true },
   { method: "POST", path: "/runs/:id/approvals/:approvalId", auth: true },
@@ -107,6 +109,7 @@ export const AGENT_API_ROUTES = [
   { method: "GET", path: "/models", auth: true },
   { method: "GET", path: "/providers", auth: true },
   { method: "POST", path: "/providers/:providerId/discover", auth: true },
+  { method: "GET", path: "/imagegen/providers", auth: true },
   { method: "GET", path: "/schedules", auth: true },
   { method: "POST", path: "/schedules", auth: true },
   { method: "GET", path: "/schedules/:id", auth: true },
@@ -221,7 +224,7 @@ export const AGENT_API_CHANGES = {
  * runs hold the executor, is refused with the retryable reason `executor_model_pending`. The field is left out where the host does not
  * supervise the executor. `models.changed` is published again when the value flips, so a client can wait on it instead of polling.
  */
-export const AGENT_API_MODELS = { rowKeys: ["default", "label", "modelId"], optionalRowKeys: ["reasoning"], responseKeys: ["models"], optionalResponseKeys: ["executorCurrent"], max: 128 } as const;
+export const AGENT_API_MODELS = { rowKeys: ["default", "label", "modelId"], optionalRowKeys: ["capabilities", "reasoning"], responseKeys: ["models"], optionalResponseKeys: ["executorCurrent"], max: 128 } as const;
 export const AGENT_API_PROVIDERS = {
   responseKeys: ["defaultModel", "providers", "revision"],
   rowKeys: ["apiFormat", "apiKeyConfigured", "baseUrl", "label", "models", "providerId", "sharedModels"],

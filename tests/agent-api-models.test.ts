@@ -24,8 +24,10 @@ test("GET /models: ids, labels and the default only; the default is what an Agen
   expect(Object.keys(listed.body)).toEqual(["models"]);
   const rows = listed.body.models as ModelChoice[];
   expect(rows.length).toBeGreaterThan(0);
+  const allowed = new Set<string>([...AGENT_API_MODELS.rowKeys, ...AGENT_API_MODELS.optionalRowKeys]);
   for (const row of rows) {
-    expect(Object.keys(row).sort()).toEqual([...AGENT_API_MODELS.rowKeys]);
+    for (const key of AGENT_API_MODELS.rowKeys) expect(row).toHaveProperty(key);
+    for (const key of Object.keys(row)) expect(allowed.has(key)).toBe(true);
     expect(typeof row.modelId).toBe("string");
     expect(typeof row.label).toBe("string");
   }

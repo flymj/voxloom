@@ -269,9 +269,9 @@ export function fileRemovalRejection(state: GroupState, message: GroupEvent | nu
 
 // ---- what a run is given ----------------------------------------------------------------------------------------------------
 
-/** The limits of one run's inbound files and images (the Runtime's own: see `SUBMIT_FILE_MAX_BYTES`, `taskImagesSchema`). */
+/** The limits of one run's inbound files and images (disk snapshots up to 25 MiB each, 64 MiB total; vision images up to 8 MiB each, 20 MiB total). */
 export interface RunAttachmentLimits { files: number; fileBytes: number; filesTotalBytes: number; images: number; imageBytes: number; imagesTotalBytes: number }
-export const RUN_ATTACHMENT_LIMITS: RunAttachmentLimits = { files: 8, fileBytes: 512 * 1024, filesTotalBytes: 2 * 1024 * 1024, images: 8, imageBytes: 8 * 1024 * 1024, imagesTotalBytes: 20 * 1024 * 1024 };
+export const RUN_ATTACHMENT_LIMITS: RunAttachmentLimits = { files: 8, fileBytes: 25 * 1024 * 1024, filesTotalBytes: 64 * 1024 * 1024, images: 8, imageBytes: 8 * 1024 * 1024, imagesTotalBytes: 20 * 1024 * 1024 };
 
 export interface WindowAttachment { seq: number; attachment: Attachment; removed: boolean; /** G5: the Agent owner's `files` control keeps this attachment of another person from the run. */ withheld?: boolean }
 export type AttachmentFate =

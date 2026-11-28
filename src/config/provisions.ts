@@ -13,7 +13,36 @@ import { dirname, join } from "node:path";
 
 import { z } from "zod";
 import { declaredFormatMismatch, declaredReasoningSchema, type DeclaredReasoning } from "./reasoning-declaration.ts";
+import {
+  declaredModelCapabilitiesSchema,
+  normalizeDeclaredModelCapabilities,
+  type DeclaredModelCapabilities,
+} from "./capability-declaration.ts";
+import {
+  imagegenProviderProvisionSchema,
+  normalizeImagegenProviderInput,
+  presentImagegenProvider,
+  type DefaultImagegenProvision,
+  type ImagegenAdapterKind,
+  type ImagegenProviderProvision,
+  type ImagegenProviderProvisionDTO,
+  type ImagegenProviderProvisionInput,
+  type ImagegenProvisionsDTO,
+  type ImagegenQuality,
+} from "./imagegen-provisions.ts";
 import { llmGateway } from "@aerie/agent-core";
+
+export {
+  IMAGEGEN_ADAPTERS,
+  IMAGEGEN_QUALITIES,
+  type DefaultImagegenProvision,
+  type ImagegenAdapterKind,
+  type ImagegenProviderProvision,
+  type ImagegenProviderProvisionDTO,
+  type ImagegenProviderProvisionInput,
+  type ImagegenProvisionsDTO,
+  type ImagegenQuality,
+} from "./imagegen-provisions.ts";
 
 import type { VoxLoomPaths } from "./paths.ts";
 import {
@@ -71,6 +100,8 @@ const providerProvisionSchema = z
     sharedModels: z.array(modelIdSchema).max(128).default([]),
     /** Operator-declared thinking control per upstream model name (see reasoning-declaration.ts); keys are registered models. */
     reasoning: declaredReasoningSchema.optional(),
+    /** Operator-declared multimodal capabilities per upstream model name (see capability-declaration.ts). */
+    modelCapabilities: declaredModelCapabilitiesSchema.optional(),
   })
   .strict()
   .superRefine(refineDeclaredFormats);
@@ -85,6 +116,7 @@ const sharedProviderProvisionSchema = z
     requestProfile: z.enum(["standard", "opencode-zen", "opencode-go"]).optional(),
     models: z.array(modelIdSchema).max(128).default([]),
     reasoning: declaredReasoningSchema.optional(),
+    modelCapabilities: declaredModelCapabilitiesSchema.optional(),
   })
   .strict()
   .superRefine(refineDeclaredFormats);
@@ -147,6 +179,8 @@ const provisionsSchema = z
     channels: z.array(channelProvisionSchema).max(64).default([]),
     knowledge: z.array(knowledgeProvisionSchema).max(64).default([]),
     defaultModel: defaultModelSchema.nullable().default(null),
+    imagegenProviders: z.array(imagegenProviderProvisionSchema).max(32).default([]),
+    defaultImagegen: defaultModelSchema.nullable().default(null),
   })
   .strict();
 
@@ -181,6 +215,8 @@ export interface ProviderProvisionInput {
   sharedModels?: readonly string[];
   /** Replaces the declarations when given (`{}` clears them); omitted keeps the existing ones of models that remain. */
   reasoning?: DeclaredReasoning | undefined;
+  /** Replaces operator-declared multimodal capabilities when given (`{}` clears them); omitted keeps existing ones of models that remain. */
+  modelCapabilities?: DeclaredModelCapabilities | undefined;
 }
 export type KnowledgeProvision = z.output<typeof knowledgeProvisionSchema>;
 export type KnowledgeProvisionInput = Omit<KnowledgeProvision, "source"> & {
@@ -217,6 +253,7 @@ export interface ProviderProvisionDTO {
   apiKeyConfigured: boolean;
   models: string[];
   sharedModels: string[];
+  modelCapabilities?: DeclaredModelCapabilities;
 }
 
 export interface ChannelProvisionDTO {
@@ -316,9 +353,11 @@ export function readSharedProvisionsRoot(root: string): SharedVoxLoomProvisions 
 }
 
 /** Existing internal fixtures may use the old source; persisted output is always canonical. */
-export type ProvisionsWriteInput = Omit<VoxLoomProvisions, "knowledge" | "defaultModel"> & {
+export type ProvisionsWriteInput = Omit<VoxLoomProvisions, "knowledge" | "defaultModel" | "imagegenProviders" | "defaultImagegen"> & {
   knowledge?: KnowledgeProvisionInput[];
   defaultModel?: DefaultModelProvision | null;
+  imagegenProviders?: ImagegenProviderProvision[];
+  defaultImagegen?: DefaultImagegenProvision | null;
 };
 export type SharedProvisionsWriteInput = Omit<WithOptionalKnowledge<SharedVoxLoomProvisions>, "defaultModel"> & {
   defaultModel?: DefaultModelProvision | null;
@@ -484,6 +523,9 @@ export function sharedProviderView(
   provider: ProviderProvision | SharedProviderProvision,
 ): SharedProviderProvision {
   const shared = "sharedModels" in provider ? provider.sharedModels : null;
+  const visibleModels = shared === null
+    ? [...provider.models]
+    : provider.models.filter((model) => shared.includes(model));
   return {
     providerId: provider.providerId,
     label: provider.label,
@@ -491,16 +533,23 @@ export function sharedProviderView(
     requestProfile: "baseUrl" in provider
       ? llmGateway.resolveProviderRequestProfile({ base_url: provider.baseUrl, request_profile: provider.requestProfile })
       : llmGateway.resolveProviderRequestProfile({ request_profile: provider.requestProfile }),
-    models: shared === null
-      ? [...provider.models]
-      : provider.models.filter((model) => shared.includes(model)),
-    ...sharedReasoning(provider.reasoning, shared === null ? provider.models : provider.models.filter((model) => shared.includes(model))),
+    models: visibleModels,
+    ...sharedReasoning(provider.reasoning, visibleModels),
+    ...sharedCapabilities(provider.modelCapabilities, visibleModels),
   };
 }
 
 function sharedReasoning(reasoning: DeclaredReasoning | undefined, models: readonly string[]): { reasoning?: DeclaredReasoning } {
   const kept = Object.fromEntries(Object.entries(reasoning ?? {}).filter(([model]) => models.includes(model)));
   return Object.keys(kept).length === 0 ? {} : { reasoning: kept };
+}
+
+function sharedCapabilities(
+  capabilities: DeclaredModelCapabilities | undefined,
+  models: readonly string[],
+): { modelCapabilities?: DeclaredModelCapabilities } {
+  const kept = normalizeDeclaredModelCapabilities(capabilities, models);
+  return Object.keys(kept).length === 0 ? {} : { modelCapabilities: kept };
 }
 
 export interface DistributeProvisionsOptions {
@@ -696,6 +745,9 @@ export function presentProvisions(
       apiKeyConfigured: provider.apiKey !== "",
       models: [...provider.models],
       sharedModels: [...provider.sharedModels],
+      ...(provider.modelCapabilities && Object.keys(provider.modelCapabilities).length > 0
+        ? { modelCapabilities: structuredClone(provider.modelCapabilities) }
+        : {}),
     })),
     channels: payload.channels.map((channel) => ({
       key: channel.key,
@@ -743,20 +795,27 @@ export function withProviderProvision(
       throw new Error(`Shared model ${model} is not registered on provider ${provider.providerId}`);
     }
   }
-  const retainedProfile = payload.providers.find(p => p.providerId === provider.providerId)?.requestProfile;
-  const reasoning = provider.reasoning ?? payload.providers.find(p => p.providerId === provider.providerId)?.reasoning;
+  const existingProvider = payload.providers.find(p => p.providerId === provider.providerId);
+  const retainedProfile = existingProvider?.requestProfile;
+  const reasoning = provider.reasoning ?? existingProvider?.reasoning;
   const declared = Object.fromEntries(Object.entries(reasoning ?? {}).filter(([model]) => models.includes(model)));
   if (provider.reasoning !== undefined && Object.keys(provider.reasoning).some(model => !models.includes(model))) {
     throw new Error(`Reasoning is declared for a model not registered on provider ${provider.providerId}`);
   }
+  const rawCapabilities = provider.modelCapabilities ?? existingProvider?.modelCapabilities;
+  if (provider.modelCapabilities !== undefined && Object.keys(provider.modelCapabilities).some(model => !models.includes(model))) {
+    throw new Error(`Capabilities are declared for a model not registered on provider ${provider.providerId}`);
+  }
+  const declaredCaps = normalizeDeclaredModelCapabilities(rawCapabilities, models);
   const validated = providerProvisionSchema.parse({
-    ...(payload.providers.find(p=>p.providerId===provider.providerId)?.runtimeSettings ? {runtimeSettings:payload.providers.find(p=>p.providerId===provider.providerId)!.runtimeSettings}:{}),
-    ...(retainedProfile ? {requestProfile:retainedProfile} : {}),
+    ...(existingProvider?.runtimeSettings ? { runtimeSettings: existingProvider.runtimeSettings } : {}),
+    ...(retainedProfile ? { requestProfile: retainedProfile } : {}),
     ...provider,
     models,
     sharedModels,
   });
   if (Object.keys(declared).length === 0) delete (validated as { reasoning?: unknown }).reasoning; else validated.reasoning = declared;
+  if (Object.keys(declaredCaps).length === 0) delete (validated as { modelCapabilities?: unknown }).modelCapabilities; else validated.modelCapabilities = declaredCaps;
   const providers = payload.providers.filter((item) => item.providerId !== validated.providerId);
   const defaultModel = payload.defaultModel !== null && payload.defaultModel.providerId === validated.providerId
     && !validated.sharedModels.includes(payload.defaultModel.model)
@@ -908,5 +967,88 @@ export function withoutKnowledgeProvision(
     ...payload,
     revision: bumped(payload),
     knowledge: payload.knowledge.filter((item) => item.knowledgeId !== id),
+  });
+}
+
+export function presentImagegenProvisions(
+  payload: VoxLoomProvisions,
+  options: { includeBaseUrl?: boolean } = {},
+): ImagegenProvisionsDTO {
+  return {
+    revision: payload.revision,
+    defaultImagegen: payload.defaultImagegen === null ? null : { ...payload.defaultImagegen },
+    providers: payload.imagegenProviders.map((provider) => presentImagegenProvider(provider, options)),
+  };
+}
+
+export function withImagegenProviderProvision(
+  payload: VoxLoomProvisions,
+  input: ImagegenProviderProvisionInput,
+  options: { setDefault?: boolean } = {},
+): { payload: VoxLoomProvisions; created: boolean; defaultImagegenSet: boolean } {
+  const existing = payload.imagegenProviders.find((item) => item.providerId === input.providerId.trim());
+  const validated = normalizeImagegenProviderInput(input, existing);
+  const others = payload.imagegenProviders.filter((item) => item.providerId !== validated.providerId);
+  let nextDefault = payload.defaultImagegen;
+  if (nextDefault !== null && nextDefault.providerId === validated.providerId && !validated.models.includes(nextDefault.model)) {
+    nextDefault = { providerId: validated.providerId, model: validated.defaultModel };
+  }
+  let defaultImagegenSet = false;
+  if (options.setDefault === true || nextDefault === null) {
+    nextDefault = { providerId: validated.providerId, model: validated.defaultModel };
+    defaultImagegenSet = true;
+  }
+  const next = provisionsSchema.parse({
+    ...payload,
+    revision: bumped(payload),
+    imagegenProviders: [...others, validated],
+    defaultImagegen: nextDefault,
+  });
+  return { payload: next, created: existing === undefined, defaultImagegenSet };
+}
+
+export function withoutImagegenProviderProvision(
+  payload: VoxLoomProvisions,
+  providerId: string,
+): { payload: VoxLoomProvisions; removed: ImagegenProviderProvision; defaultImagegenChanged: boolean } {
+  const id = providerId.trim();
+  const removed = payload.imagegenProviders.find((item) => item.providerId === id);
+  if (removed === undefined) {
+    throw new Error(`Imagegen provider provision ${id} not found`);
+  }
+  const remaining = payload.imagegenProviders.filter((item) => item.providerId !== id);
+  let nextDefault = payload.defaultImagegen;
+  let defaultImagegenChanged = false;
+  if (nextDefault?.providerId === id) {
+    nextDefault = remaining.length > 0 ? { providerId: remaining[0]!.providerId, model: remaining[0]!.defaultModel } : null;
+    defaultImagegenChanged = true;
+  }
+  const next = provisionsSchema.parse({
+    ...payload,
+    revision: bumped(payload),
+    imagegenProviders: remaining,
+    defaultImagegen: nextDefault,
+  });
+  return { payload: next, removed, defaultImagegenChanged };
+}
+
+export function withDefaultImagegen(
+  payload: VoxLoomProvisions,
+  selection: DefaultImagegenProvision | null,
+): VoxLoomProvisions {
+  let resolved: DefaultImagegenProvision | null = null;
+  if (selection !== null) {
+    const provider = payload.imagegenProviders.find((item) => item.providerId === selection.providerId);
+    if (provider === undefined) throw new Error(`Imagegen provider ${selection.providerId} not found`);
+    const model = selection.model.trim() || provider.defaultModel;
+    if (!provider.models.includes(model)) {
+      throw new Error(`Model ${model} is not registered on imagegen provider ${selection.providerId}`);
+    }
+    resolved = { providerId: provider.providerId, model };
+  }
+  return provisionsSchema.parse({
+    ...payload,
+    revision: bumped(payload),
+    defaultImagegen: resolved,
   });
 }

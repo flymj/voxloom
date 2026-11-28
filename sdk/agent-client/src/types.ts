@@ -242,7 +242,22 @@ export interface RunView {
    */
   delivery?: { state: "queued" | "accepted" | "uncertain" | "failed" | "suppressed"; resentAfterUnknown: boolean };
   files?: Array<{ name: string; mediaType: string; sizeBytes: number }>;
+  /** Published file artifacts produced by this run (`capabilities.runArtifacts`). */
+  artifacts?: RunArtifact[];
   [key: string]: unknown;
+}
+
+export interface RunArtifact {
+  artifactId: string;
+  revisionId: string;
+  name: string;
+  description?: string;
+  mediaType: string;
+  sizeBytes: number;
+  sha256: string;
+  kind: "file" | "text" | "json";
+  createdAt: number;
+  source?: Record<string, unknown>;
 }
 
 export type KnownRunEvent =
@@ -267,6 +282,9 @@ export interface LoggedRunEvent { readSeq: number; at: number; event: RunEvent }
 
 export interface RunContextItem { kind: "selection" | "file" | "note"; label: string; text: string }
 export interface RunFile { name: string; mediaType: string; contentBase64: string }
+/** Reference to a binary file previously uploaded via `POST /uploads` (`capabilities.runUploads`, up to 25 MiB each). */
+export interface RunFileRef { uploadId: string }
+export interface UploadedFileRef { uploadId: string; name: string; mediaType: string; sizeBytes: number; sha256: string; createdAt: number }
 /** An image for a run (SDK 1.4.21, `capabilities.runImages`): png, jpeg, webp or gif; at most 8 of 8 MiB each (20 MiB in all). The Agent's model must take images (`invalid_request`, `details.toolCode: model_no_vision`). */
 export interface RunImage { name: string; mediaType: string; contentBase64: string }
 
@@ -277,6 +295,8 @@ export interface StartRunInput {
   idempotencyKey?: string;
   context?: RunContextItem[];
   files?: RunFile[];
+  /** Uploaded binary files (`capabilities.runUploads`), materialized as read-only snapshots for the run. */
+  fileRefs?: RunFileRef[];
   /** SDK 1.4.21 (`capabilities.runImages`): images the run's model sees. */
   images?: RunImage[];
   /** Continue (or start) the named conversation: runs of one conversation share the Agent's session. One turn at a time (conversation_busy). */
@@ -727,8 +747,12 @@ export interface AgentBackend {
   finishManagedCloudParent?(input: ManagedCloudBinding & { state: "completed" | "cancelled" | "failed" }): Promise<void>;
   meta(): Promise<Meta>;
   agents(): Promise<AgentInfo[]>;
+  /** Stages a binary file (up to 25 MiB) for attachment to a subsequent `startRun` via `fileRefs` (`capabilities.runUploads`). */
+  uploadFile?(input: { name: string; mediaType: string; bytes: Uint8Array }): Promise<UploadedFileRef>;
   startRun(input: StartRunInput): Promise<RunView>;
   getRun(id: string): Promise<RunView>;
+  /** Downloads the raw bytes of one file artifact produced by a run (`capabilities.runArtifacts`). */
+  getRunArtifactContent?(runId: string, revisionId: string): Promise<{ bytes: Uint8Array; mediaType: string }>;
   /** Yields logged events in order, without duplicates, and ends after the terminal event. */
   events(id: string, options?: EventsOptions): AsyncIterable<LoggedRunEvent>;
   reply(id: string, input: { expectedRevision: number; message: string }): Promise<RunView>;
@@ -781,6 +805,8 @@ export interface AgentBackend {
   providers?(): Promise<ProviderListResult>;
   /** Probes a configured provider's `/models` endpoint server-side (`capabilities.providers`). Operator management-preset key. */
   discoverProvider?(providerId: string): Promise<ProviderDiscoverResult>;
+  /** Configured image generation providers (`capabilities.imagegen`; see supportsImagegen). Management-preset key; never returns API keys. */
+  imagegenProviders?(): Promise<ImagegenProviderListResult>;
   /** Active schedules for the caller (`capabilities.schedules`; see supportsSchedules). Management-preset key. */
   schedules?(options?: { agentId?: string }): Promise<ScheduleInfo[]>;
   schedule?(command: ScheduleCommand): Promise<ScheduleDetail | null>;
@@ -945,7 +971,10 @@ export interface LibrarySkill { name: string; description: string; level: "read"
  */
 /** The thinking-depth control one model offers: its supported effort levels, the model's own default, and whether thinking may be turned off at all. Absent when the model exposes no effort control (or the server is older than this field). */
 export interface ModelReasoning { levels: string[]; default?: string; offAllowed?: boolean }
-export interface ModelChoice { modelId: string; label: string; default: boolean; reasoning?: ModelReasoning }
+export interface ModelCapabilities { imageInput: boolean; pdfInput: boolean; source: "user" | "probed" | "inferred" }
+export interface ModelChoice { modelId: string; label: string; default: boolean; reasoning?: ModelReasoning; capabilities?: ModelCapabilities }
+
+export type DeclaredModelCapabilities = Record<string, { imageInput?: boolean; pdfInput?: boolean }>;
 
 export interface ProviderSummary {
   providerId: string;
@@ -955,12 +984,38 @@ export interface ProviderSummary {
   apiKeyConfigured: boolean;
   models: string[];
   sharedModels: string[];
+  modelCapabilities?: DeclaredModelCapabilities;
 }
 
 export interface ProviderListResult {
   revision: number;
   defaultModel: { providerId: string; model: string } | null;
   providers: ProviderSummary[];
+}
+
+export type ImagegenAdapterKind = "openai" | "bailian" | "gemini" | "qwen-image-chat";
+export type ImagegenQuality = "auto" | "fast" | "standard" | "high";
+
+export interface ImagegenProviderSummary {
+  providerId: string;
+  label: string;
+  adapter: ImagegenAdapterKind;
+  baseUrl?: string;
+  apiKeyConfigured: boolean;
+  models: string[];
+  defaultModel: string;
+  defaults: {
+    size: string;
+    quality: ImagegenQuality;
+    watermark?: boolean;
+  };
+}
+
+export interface ImagegenProviderListResult {
+  revision: number;
+  defaultImagegen: { providerId: string; model: string } | null;
+  providers: ImagegenProviderSummary[];
+  canManage?: boolean;
 }
 
 export type ProviderDiscoverResult =

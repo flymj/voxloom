@@ -40,6 +40,15 @@ import { McpServerError } from "../../mcp/servers.ts";
 import type { A2aInviteMetadata } from "../../accounts/store.ts";
 import { A2aPreviewError, type A2aPreviewResult } from "../../accounts/personal-tools/a2a-client.ts";
 
+import type { DeclaredModelCapabilities } from "../../config/capability-declaration.ts";
+import {
+  RUN_UPLOAD_MAX_BYTES,
+  RUN_UPLOADS_MAX_PER_RUN,
+  RUN_UPLOADS_MAX_TOTAL,
+  RunUploadError,
+  type RunUploadStore,
+} from "../../accounts/personal-tools/upload-store.ts";
+
 export interface AgentApiProviderSummary {
   providerId: string;
   label: string;
@@ -48,6 +57,7 @@ export interface AgentApiProviderSummary {
   apiKeyConfigured: boolean;
   models: string[];
   sharedModels: string[];
+  modelCapabilities?: DeclaredModelCapabilities;
 }
 
 export type AgentApiProviderDiscoverResult =
@@ -95,6 +105,23 @@ export interface AgentApiOptions {
     list(): { revision: number; defaultModel: { providerId: string; model: string } | null; providers: AgentApiProviderSummary[] };
     discover(providerId: string): Promise<AgentApiProviderDiscoverResult | null>;
   };
+  /** Configured image generation providers (`GET /imagegen/providers`). Never exposes API keys. */
+  imagegenProviders?: {
+    list(options: { includeBaseUrl: boolean }): {
+      revision: number;
+      defaultImagegen: { providerId: string; model: string } | null;
+      providers: Array<{
+        providerId: string;
+        label: string;
+        adapter: "openai" | "bailian" | "gemini" | "qwen-image-chat";
+        baseUrl?: string;
+        apiKeyConfigured: boolean;
+        models: string[];
+        defaultModel: string;
+        defaults: { size: string; quality: "auto" | "fast" | "standard" | "high"; watermark?: boolean };
+      }>;
+    };
+  };
   a2aInvite?(principal: McpPrincipal, agentId: string, revision: number, authorized: () => boolean, ssh?: boolean): Promise<{ address: string; key: string; expiresAt: number; tokenId?: string; certPin?: string }>;
   /** Preview an external A2A Agent Card URL and optionally verify an access key without creating any remote task. */
   a2aPreview?(input: { cardUrl: string; token?: string; certPin?: string; allowPrivate?: boolean }): Promise<A2aPreviewResult>;
@@ -119,6 +146,8 @@ export interface AgentApiOptions {
     start(principal: McpPrincipal, serverId: string): Promise<{ serverId: string; authorizationUrl: string; state: string; expiresAt: number }>;
     status(principal: McpPrincipal, serverId: string): { serverId: string; status: string; configured: boolean; expiresAt?: number; error?: string };
   };
+  /** Binary upload staging store for `POST /uploads` (`capabilities.runUploads`, up to 25 MiB per file). */
+  uploads?: RunUploadStore;
 }
 
 /** Requests of the bundle upload routes carry up to 72 MiB; the console's small body cap must not apply to them. */
@@ -139,10 +168,36 @@ export const isRunImagesCandidate = (request: Request, pathname: string): boolea
 export const isGroupBlobUpload = (request: Request, pathname: string): boolean =>
   request.method === "PUT" && new RegExp(`^${AGENT_API_PATH}/groups/[A-Za-z0-9_-]{1,64}/blobs/[0-9a-f]{64}$`, "u").test(pathname);
 
+/** Binary upload for 1v1 run attachments (`POST /uploads`, up to 25 MiB raw bytes). */
+export const isRunFileUpload = (request: Request, pathname: string): boolean =>
+  request.method === "POST" && pathname === `${AGENT_API_PATH}/uploads` && /^Bearer\s+\S/iu.test(request.headers.get("authorization") ?? "");
+
 const SECURITY_HEADERS = { "cache-control": "no-store", "x-content-type-options": "nosniff" } as const;
 const json = (body: unknown, status = 200): Response => Response.json(body, { status, headers: SECURITY_HEADERS });
 const failure = (error: AgentApiError): Response => json({ code: error.code, message: error.message, ...(error.toolCode === undefined ? {} : { details: { toolCode: error.toolCode } }) }, error.status);
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+
+async function readBoundedBytes(request: Request, maxBytes: number): Promise<Uint8Array> {
+  if (request.body === null) return new Uint8Array(0);
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) break;
+      total += next.value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new AgentApiError("payload_too_large", `Uploaded file exceeds the ${Math.round(maxBytes / (1024 * 1024))} MiB limit.`);
+      }
+      chunks.push(next.value);
+    }
+    return new Uint8Array(Buffer.concat(chunks, total));
+  } finally {
+    reader.releaseLock();
+  }
+}
 
 /** Maps core and MCP-tool failures onto the closed code set; internal messages never reach the wire. */
 export function toAgentApiError(error: unknown): AgentApiError {
@@ -154,6 +209,9 @@ export function toAgentApiError(error: unknown): AgentApiError {
   }
   if (error instanceof BundleError) {
     return new AgentApiError(error.code === "bundle_too_large" ? "payload_too_large" : "invalid_request", `${error.code}: ${error.message}`);
+  }
+  if (error instanceof RunUploadError) {
+    return new AgentApiError(error.code, error.message);
   }
   if (error instanceof BundleServiceError) return new AgentApiError(error.code, error.message);
   if (error instanceof McpToolError) {
@@ -231,11 +289,31 @@ export class AgentApiHttp {
     this.#watcher = options.events === undefined ? null : new AccountEventWatcher(options.events);
   }
 
-  /** The run view, plus the Changes the run's model proposed when there are any (additive; `selfApprovals` is unchanged). */
+  /** The run view, plus the Changes the run's model proposed and published file artifacts when there are any (additive; `selfApprovals` is unchanged). */
   private run(view: PersonalTaskView, userId: string): Record<string, unknown> {
-    // Optional call: services stubbed without Changes (older embedders, tests) simply report none.
+    // Optional calls: services stubbed without Changes or Artifacts (older embedders, tests) simply report none.
     const changes = this.options.service.changesOfRun?.(userId, view.request.requestId) ?? [];
-    return { ...runView(view, userId), ...(changes.length === 0 ? {} : { changes }), ...this.delivery(view) };
+    const artifacts = (this.options.service.artifactsFor?.(view.request.requestId) ?? [])
+      .filter((record) => record.userId === userId && record.state === "available" && record.kind === "file")
+      .slice(0, 64)
+      .map((record) => ({
+        artifactId: record.artifactId,
+        revisionId: record.revisionId,
+        name: record.name,
+        ...(record.description === "" ? {} : { description: record.description }),
+        mediaType: record.mediaType,
+        sizeBytes: record.sizeBytes,
+        sha256: record.sha256,
+        kind: record.kind,
+        createdAt: record.createdAt,
+        ...(record.source === null ? {} : { source: record.source }),
+      }));
+    return {
+      ...runView(view, userId),
+      ...(changes.length === 0 ? {} : { changes }),
+      ...(artifacts.length === 0 ? {} : { artifacts }),
+      ...this.delivery(view),
+    };
   }
 
   /** `delivery` of a run that is final or waiting: what the channel can prove (queued, accepted, uncertain, failed, suppressed). */
@@ -343,12 +421,41 @@ export class AgentApiHttp {
           return { ...call, peerRef, peerName: names.get(peerRef)?.slice(0, 128) ?? null };
         }) });
       }
+      if (head === "uploads" && rest.length === 1) {
+        allow("POST");
+        queryOf(url, []);
+        return await this.uploadFile(request, principal);
+      }
       if (head === "runs") {
         if (rest.length === 1) { allow("POST"); return await this.create(request, principal); }
         if (id === undefined || id === "" || id.length > 128 || id.includes("\u0000")) throw new AgentApiError("not_found", "Run not found.");
         if (rest.length === 2) { allow("GET"); return json({ run: this.run(await this.options.service.task(principal.userId, id), principal.userId) }); }
         if (rest.length === 3 && action === "events") { allow("GET"); return await this.events(request, principal, id, url); }
         if (rest.length === 3 && action === "activity") { allow("GET"); return await this.activity(principal, id, url); }
+        if (rest.length === 5 && action === "artifacts" && rest[4] === "content" && approvalId !== undefined && approvalId !== "" && approvalId.length <= 128) {
+          allow("GET");
+          queryOf(url, []);
+          await this.options.service.task(principal.userId, id);
+          const store = this.options.service.artifactStore?.() ?? null;
+          if (store === null) throw new AgentApiError("not_found", "Artifact not found.");
+          let loaded: { record: { userId: string; mediaType: string; state: string }; bytes: Uint8Array };
+          try {
+            loaded = store.readBytes(id, approvalId);
+          } catch {
+            throw new AgentApiError("not_found", "Artifact not found.");
+          }
+          if (loaded.record.userId !== principal.userId || loaded.record.state !== "available") {
+            throw new AgentApiError("not_found", "Artifact not found.");
+          }
+          return new Response(loaded.bytes as unknown as ArrayBuffer, {
+            status: 200,
+            headers: {
+              ...SECURITY_HEADERS,
+              "content-type": loaded.record.mediaType,
+              "content-length": String(loaded.bytes.byteLength),
+            },
+          });
+        }
         if (rest.length === 3 && action === "steer") {
           allow("POST");
           const body = await this.body(request, ["inputId", "message", "continueDelivery"]);
@@ -434,6 +541,15 @@ export class AgentApiHttp {
           if (result === null) throw new AgentApiError("not_found", "Provider not found.");
           return json(result);
         }
+      }
+      if (head === "imagegen" && rest.length === 2 && rest[1] === "providers") {
+        allow("GET");
+        queryOf(url, []);
+        if (principal.preset !== "management") throw new AgentApiError("scope_required", "This operation requires a management-preset credential.");
+        if (this.options.imagegenProviders === undefined) throw new AgentApiError("unavailable", "Image generation management is unavailable.");
+        const canManage = principal.operator === true;
+        const listed = this.options.imagegenProviders.list({ includeBaseUrl: canManage });
+        return json({ ...listed, canManage });
       }
       if (head === "schedules" && rest.length <= 2) {
         const method = request.method;
@@ -785,8 +901,26 @@ export class AgentApiHttp {
     }
   }
 
+  private async uploadFile(request: Request, principal: McpPrincipal): Promise<Response> {
+    if (this.options.uploads === undefined) throw new AgentApiError("unavailable", "File uploads are unavailable on this VoxLoom.");
+    const rawName = request.headers.get("x-filename");
+    if (rawName === null || rawName.trim() === "") throw new AgentApiError("invalid_request", "X-Filename header is required.");
+    let name: string;
+    try { name = decodeURIComponent(rawName); } catch { throw new AgentApiError("invalid_request", "X-Filename must be valid percent-encoded UTF-8."); }
+    const declared = request.headers.get("content-length");
+    if (declared !== null) {
+      const len = Number(declared);
+      if (!Number.isSafeInteger(len) || len < 0 || len > RUN_UPLOAD_MAX_BYTES) {
+        throw new AgentApiError("payload_too_large", `Uploaded file exceeds the ${Math.round(RUN_UPLOAD_MAX_BYTES / (1024 * 1024))} MiB limit.`);
+      }
+    }
+    const bytes = await readBoundedBytes(request, RUN_UPLOAD_MAX_BYTES);
+    const upload = this.options.uploads.stage(principal.userId, { name, mediaType: request.headers.get("content-type"), bytes });
+    return json({ upload }, 201);
+  }
+
   private async create(request: Request, principal: McpPrincipal): Promise<Response> {
-    const body = await this.body(request, ["agent", "input", "idempotencyKey", "context", "files", "images", "conversation"], MCP_MAX_REQUEST_BYTES, { key: "images", maxBytes: RUN_REQUEST_MAX_BYTES });
+    const body = await this.body(request, ["agent", "input", "idempotencyKey", "context", "files", "fileRefs", "images", "conversation"], MCP_MAX_REQUEST_BYTES, { key: "images", maxBytes: RUN_REQUEST_MAX_BYTES });
     if (!isRecord(body.agent)) throw new AgentApiError("invalid_request", "agent must be {ownerAccountId, agentId}.");
     rejectUnknown(body.agent, ["ownerAccountId", "agentId"]);
     const ref = parseAgentRef(body.agent);
@@ -801,6 +935,28 @@ export class AgentApiHttp {
     // The Runtime refuses larger task input; say so as a size error rather than a generic invalid request.
     if (Buffer.byteLength(rendered, "utf8") > AGENT_API_LIMITS.renderedInputMaxBytes) throw new AgentApiError("payload_too_large", "Input and context exceed the task input limit.");
     const uploads = parseSubmitFiles(body.files);
+    if (body.fileRefs !== undefined) {
+      if (this.options.uploads === undefined) throw new AgentApiError("unavailable", "File uploads are unavailable on this VoxLoom.");
+      if (!Array.isArray(body.fileRefs) || body.fileRefs.length + uploads.length > RUN_UPLOADS_MAX_PER_RUN) {
+        throw new AgentApiError("invalid_request", `At most ${RUN_UPLOADS_MAX_PER_RUN} files can be attached to one run.`);
+      }
+      let totalBytes = uploads.reduce((sum, item) => sum + item.bytes.byteLength, 0);
+      const seenIds = new Set<string>();
+      for (const [index, entry] of body.fileRefs.entries()) {
+        if (!isRecord(entry) || Object.keys(entry).some((key) => key !== "uploadId")) {
+          throw new AgentApiError("invalid_request", `fileRefs[${index}] must be {uploadId}.`);
+        }
+        const uploadId = requireString(entry.uploadId, `fileRefs[${index}].uploadId`, 1, 128);
+        if (seenIds.has(uploadId)) continue;
+        seenIds.add(uploadId);
+        const staged = this.options.uploads.read(principal.userId, uploadId);
+        totalBytes += staged.bytes.byteLength;
+        if (totalBytes > RUN_UPLOADS_MAX_TOTAL) {
+          throw new AgentApiError("payload_too_large", `Attached files exceed the ${Math.round(RUN_UPLOADS_MAX_TOTAL / (1024 * 1024))} MiB total limit.`);
+        }
+        uploads.push({ filename: staged.meta.name, mime: staged.meta.mediaType, bytes: staged.bytes });
+      }
+    }
     const images = parseRunImages(body.images);
     // An image reaches the model only if the model takes images; saying so now is better than a run that fails (or silently drops the picture).
     if (images.length > 0 && !this.options.service.agentTakesImages(principal.userId, ref)) {

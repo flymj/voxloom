@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
+import { llmGateway } from "@aerie/agent-core";
 import { canonicalDigest } from "../coding/canonical-digest.ts";
 import type { VoxLoomProvisions } from "./provisions.ts";
 import { runtimeReasoningProfile, type DeclaredReasoning } from "./reasoning-declaration.ts";
+import type { DeclaredModelCapabilities } from "./capability-declaration.ts";
 
 export interface ModelReference {
   modelId: string;
@@ -56,6 +58,7 @@ const metadataKeys = new Set([
   "tool_policy",
   "vision",
   "supports_vision",
+  "supports_pdf",
   "coding_ready",
 ]);
 const record = (v: unknown): Record<string, unknown> =>
@@ -111,6 +114,32 @@ function declaredProfile(
   // A declaration that was dropped must not live on in the carried-over row: the Runtime stamps declared profiles `source: "user"`,
   // so a user-owned profile with no declaration behind it is cleared (null). Discovered profiles and rows without a source stay.
   return record(carried?.reasoning_profile).source === "user" ? { reasoning_profile: null } : {};
+}
+function declaredCapabilitiesPatch(
+  entries: ReadonlyArray<{ providerId: string; modelCapabilities?: DeclaredModelCapabilities | undefined }>,
+  providerId: string,
+  upstreamModel: string,
+  carried?: Record<string, unknown>,
+): Record<string, unknown> {
+  const declared = entries.find((p) => p.providerId === providerId)?.modelCapabilities?.[upstreamModel];
+  const baseCaps = Array.isArray(carried?.capabilities)
+    ? carried.capabilities.filter((item): item is string => typeof item === "string")
+    : ["text_generation", "streaming", "tool_use"];
+  const resolved = llmGateway.resolveModelCapabilities({
+    name: upstreamModel,
+    capabilities: baseCaps,
+    ...(typeof carried?.supports_vision === "boolean" && declared?.imageInput === undefined
+      ? { supportsVision: carried.supports_vision }
+      : {}),
+    ...(typeof carried?.supports_pdf === "boolean" && declared?.pdfInput === undefined
+      ? { supportsPdf: carried.supports_pdf }
+      : {}),
+    ...(declared === undefined ? {} : { declared }),
+  });
+  const patch: Record<string, unknown> = { capabilities: resolved.capabilities };
+  if (declared?.imageInput !== undefined) patch.supports_vision = declared.imageInput;
+  if (declared?.pdfInput !== undefined) patch.supports_pdf = declared.pdfInput;
+  return patch;
 }
 export function planPlatformModels(input: {
   snapshot: Record<string, unknown>;
@@ -178,6 +207,7 @@ export function planPlatformModels(input: {
       entry: {
         ...safeMetadata(m),
         ...(!text(m.model) ? { model: upstreamModel } : {}),
+        ...declaredCapabilitiesPatch(entries, providerId, upstreamModel, m),
         ...declaredProfile(entries, providerId, upstreamModel, m),
       },
     });
@@ -207,6 +237,7 @@ export function planPlatformModels(input: {
           label: upstreamModel,
           capabilities: ["text_generation", "streaming", "tool_use"],
           capability_source: "configured",
+          ...declaredCapabilitiesPatch(entries, p.providerId, upstreamModel),
           ...declaredProfile(entries, p.providerId, upstreamModel),
         },
       });

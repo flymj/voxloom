@@ -42,6 +42,7 @@ export const EXECUTOR_CONFIRMED_TOOLS: ReadonlySet<string> = new Set([
   "set_shared_instructions",
   "delete_group", "bind_installation", "set_default_model", "set_operator_accounts", "import_agent_export", "attach_agent_skills",
   "install_library_skill", "update_library_skill", "remove_library_skill", "update_model_provider", "remove_model_provider",
+  "update_imagegen_provider", "remove_imagegen_provider", "set_default_imagegen",
   "restore_agent_revision", "delete_team", "set_integration_key", "set_git_hosts", "set_workspace_write_without_sandbox",
   "add_mcp_server_with_headers", "rotate_mcp_server_credentials",
 ]);

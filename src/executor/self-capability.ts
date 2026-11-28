@@ -310,7 +310,7 @@ export function createSelfCapabilityProvider(options: SelfCapabilityOptions): in
         parameters: { type: "object", properties: {}, additionalProperties: false },
       },
       mcp_tools: {
-        description: "查看一个 MCP 服务（server_id 取自 mcp_list）的工具及分级：read（直接调用）、write（调用前暂停，等用户在钉钉回复「确认 CODE」，可能被拒绝或超时）、denied（被隐藏，无法调用）。只含名称、分级和简短说明。上游不可用时返回固定错误码。",
+        description: "查看一个 MCP 服务（server_id 取自 mcp_list）的工具及分级：read（直接调用）、write（调用前暂停，等用户在当前应用直接审批或在钉钉回复「确认 CODE」，可能被拒绝或超时）、denied（被隐藏，无法调用）。只含名称、分级和简短说明。上游不可用时返回固定错误码。",
         parameters: { type: "object", additionalProperties: false, required: ["server_id"], properties: { server_id: { type: "string", minLength: 1, maxLength: 64 } } },
       },
       group_share: {

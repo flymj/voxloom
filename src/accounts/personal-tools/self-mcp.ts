@@ -8,7 +8,7 @@ import type { McpMountHost } from "../../mcp/mount-host.ts";
 import type { PersonalTaskRequest } from "./model.ts";
 import { MCP_TOOLS_RESULT_MAX, SelfExecutionError, mcpToolsArgsSchema, selfDescribeArgsSchema, type McpOperation } from "./self-protocol.ts";
 
-export const MCP_APPROVAL_NOTE = "挂载后，写操作工具仍需每次调用时在钉钉确认";
+export const MCP_APPROVAL_NOTE = "挂载后，写操作工具仍需每次调用时由用户确认";
 
 export async function runMcpOperation(input: {
   host: McpMountHost | undefined;
