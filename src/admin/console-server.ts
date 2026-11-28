@@ -644,7 +644,7 @@ function stripUndefined<T extends Record<string, unknown>>(value: T): { [K in ke
   return Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined)) as { [K in keyof T]: Exclude<T[K], undefined> };
 }
 
-export interface ExecutorWork { liveRuns: number; parkedTasks: number; unknown: boolean }
+export interface ExecutorWork { liveRuns: number }
 
 export interface AdminConsoleHost {
   origin: string;
@@ -653,8 +653,8 @@ export interface AdminConsoleHost {
   /** Whether the shared executor link currently has a live executor connected (false when none is configured). */
   executorLive(): boolean;
   /**
-   * What the shared executor process is doing for this host right now: runs it holds and tasks parked on a question (both end or become
-   * non-continuable if the process is replaced). `unknown` when either count cannot be read: callers treat that as busy, never idle.
+   * What the shared executor process is doing for this host right now: the runs it holds (they end if the process is replaced). A task
+   * parked on a question is not counted: the executor released its Runtime run into its park file, which survives a replacement.
    */
   executorWork(): ExecutorWork;
   /** Whether this host runs the personal-memory upkeep (nightly Dream, hourly hygiene): `voxloom up` with feature `personal-memory` only. */
@@ -1097,12 +1097,9 @@ export async function startAdminConsole(options: {
   };
   // Personal tasks run only in the agent executor behind this link; null (not configured / refused) means `unavailable`.
   let executorLink: ExecutorLinkServer | null = null;
-  // The single authoritative reading of "is the shared executor busy": the link's held runs (every dispatch, whoever made it) and the
-  // personal service's parked tasks. `unknown` (a count cannot be read) is reported as such so a caller never mistakes it for idle.
-  const currentExecutorWork = (): ExecutorWork => {
-    const parked = personalService === null ? 0 : personalService.parkedTasksOnSharedExecutor();
-    return { liveRuns: executorLink?.activeRunCount() ?? 0, parkedTasks: parked ?? 0, unknown: parked === null };
-  };
+  // The single authoritative reading of "is the shared executor busy": the link's held runs (every dispatch, whoever made it, including a
+  // park that could not be released). Released parks are not work: they live in the executor's park file and survive a replacement.
+  const currentExecutorWork = (): ExecutorWork => ({ liveRuns: executorLink?.activeRunCount() ?? 0 });
   // Per-user dedicated executors (design §6A.3). A pool that is present but unreadable/invalid is empty AND closes the
   // shared executor (fail closed): nothing half-loaded, and no silent fall back to the one shared account.
   const executorPool = readExecutorPool(options.paths.root);
@@ -2066,14 +2063,14 @@ export async function startAdminConsole(options: {
       const executorRefreshSummary = () => {
         const supervised = options.executor?.mode === "local";
         const work = currentExecutorWork();
-        const busy = work.unknown || work.liveRuns > 0 || work.parkedTasks > 0;
+        const busy = work.liveRuns > 0;
         // The write is done by the time its outcome is summarised: replace an idle executor now rather than at the next watcher tick, so a run
         // started right after "model added" does not meet the old executor. (Deferred after the summary was computed from the same reading.)
         if (supervised) setTimeout(() => options.executor?.modelSync?.nudge(), 0);
         return {
           restartRequired: !supervised,
           executorRefresh: !supervised ? "restart_required" as const : busy ? "deferred" as const : "immediate" as const,
-          ...(supervised && busy ? { executorBusy: { liveRuns: work.liveRuns, parkedTasks: work.parkedTasks } } : {}),
+          ...(supervised && busy ? { executorBusy: { liveRuns: work.liveRuns } } : {}),
         };
       };
       const platformPort = (): PlatformPort => ({

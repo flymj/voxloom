@@ -60,7 +60,7 @@ export class ExecutorModelSync implements ExecutorModelGate {
   admits(): boolean {
     if (this.current()) return true;
     this.nudge();
-    // A replacement that cannot happen now (runs or parked questions hold the executor) must not stall every new run: those run on the
+    // A replacement that cannot happen now (held runs keep the executor) must not stall every new run: those run on the
     // executor that is there, and one that needs a model it does not have is refused by `serves` with a retryable reason.
     return this.#busy() && this.#served() !== null;
   }

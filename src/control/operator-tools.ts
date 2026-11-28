@@ -62,21 +62,21 @@ export interface PlatformPort {
    */
   addModelProvider(input: { providerId: string; label: string; baseUrl: string; apiFormat: "openai" | "openai-responses" | "anthropic"; models: string[]; reasoning?: DeclaredReasoning; apiKey: string }, options?: { initialOnly: true }): Promise<
     { ok: true; created: boolean; defaultModel: DefaultModelSelection | null; defaultModelSet: boolean; restartRequired: boolean;
-      /** When the executor starts using the provider: "immediate" (replaced within seconds, nothing is running), "deferred" (replaced once running and parked tasks finish: `executorBusy` counts them), "restart_required" (the operator restarts it). Absent: unknown, treated as `restartRequired`. */
-      executorRefresh?: "immediate" | "deferred" | "restart_required"; executorBusy?: { liveRuns: number; parkedTasks: number } } | { ok: false; code: string; message: string }>;
+      /** When the executor starts using the provider: "immediate" (replaced within seconds, nothing is running), "deferred" (replaced once running tasks finish: `executorBusy` counts them; tasks parked on a question do not delay it), "restart_required" (the operator restarts it). Absent: unknown, treated as `restartRequired`. */
+      executorRefresh?: "immediate" | "deferred" | "restart_required"; executorBusy?: { liveRuns: number } } | { ok: false; code: string; message: string }>;
   updateModelProvider?(input: { providerId: string; label?: string; baseUrl?: string; apiFormat?: "openai" | "openai-responses" | "anthropic"; models?: string[]; sharedModels?: string[]; reasoning?: DeclaredReasoning; revision?: number }): Promise<
     { ok: true; created: boolean; revision: number;
       provider: { providerId: string; label: string; baseUrl: string; apiFormat: "openai" | "openai-responses" | "anthropic"; apiKeyConfigured: boolean; models: string[]; sharedModels: string[] };
       defaultModel: DefaultModelSelection | null; defaultModelSet: boolean; restartRequired: boolean;
-      executorRefresh?: "immediate" | "deferred" | "restart_required"; executorBusy?: { liveRuns: number; parkedTasks: number } }
+      executorRefresh?: "immediate" | "deferred" | "restart_required"; executorBusy?: { liveRuns: number } }
     | { ok: false; code: string; message: string }>;
   rotateModelProviderKey?(input: { providerId: string; apiKey: string; revision?: number }): Promise<
     { ok: true; label: string; revision: number; restartRequired: boolean;
-      executorRefresh?: "immediate" | "deferred" | "restart_required"; executorBusy?: { liveRuns: number; parkedTasks: number } }
+      executorRefresh?: "immediate" | "deferred" | "restart_required"; executorBusy?: { liveRuns: number } }
     | { ok: false; code: string; message: string }>;
   removeModelProvider?(input: { providerId: string; revision?: number }): Promise<
     { ok: true; label: string; revision: number; removedModels: string[]; defaultModelCleared: boolean; restartRequired: boolean;
-      executorRefresh?: "immediate" | "deferred" | "restart_required"; executorBusy?: { liveRuns: number; parkedTasks: number } }
+      executorRefresh?: "immediate" | "deferred" | "restart_required"; executorBusy?: { liveRuns: number } }
     | { ok: false; code: string; message: string }>;
   /** Agent exports accounts handed to the platform (E1). Absent where the deployment has no export service. */
   agentExports?: {
