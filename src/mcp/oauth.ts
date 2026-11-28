@@ -3,7 +3,7 @@ import { fetchDirectLoopback, isLoopbackHttpUrl } from "@aerie/agent-core";
 
 import { normalizeMcpServerUrl } from "../config/settings.ts";
 import { parseMcpCredential, type CredentialStore, type McpCredential } from "../secrets/credential-store.ts";
-import { McpClient, McpError, MCP_MAX_RESPONSE_BYTES, type McpFetch, type TokenProvider } from "./client.ts";
+import { MCP_DEFAULT_ACCEPT_ENCODING, McpClient, McpError, MCP_MAX_RESPONSE_BYTES, type McpFetch, type TokenProvider } from "./client.ts";
 
 const REFRESH_SKEW_MS = 60_000;
 const DEFAULT_OAUTH_TIMEOUT_MS = 15_000;
@@ -43,9 +43,11 @@ async function oauthJson(
     await options.beforeRequest?.(url);
     let response: Response;
     try {
+      const headers: Record<string, string> = { "accept-encoding": MCP_DEFAULT_ACCEPT_ENCODING, accept: "application/json" };
+      for (const [name, value] of Object.entries(init.headers ?? {})) headers[name.toLowerCase()] = value;
       response = await fetchImpl(url, {
         method: init.method,
-        headers: { accept: "application/json", ...(init.headers ?? {}) },
+        headers,
         ...(init.body === undefined ? {} : { body: init.body }),
         signal: controller.signal,
         redirect: "error",

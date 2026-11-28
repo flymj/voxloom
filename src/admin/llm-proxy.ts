@@ -125,6 +125,7 @@ const FORWARDED_RESPONSE_HEADERS = new Set([
 
 function forwardHeaders(headers: Headers, upstreamKey: string, upstreamValue: string | null, profile: llmGateway.ProviderRequestProfile): Headers {
   const result = new Headers();
+  result.set("accept-encoding", "gzip, deflate");
   for (const [name, value] of headers.entries()) {
     const anthropicHeader = upstreamKey === "x-api-key" && ANTHROPIC_REQUEST_HEADERS.has(name);
     if (!FORWARDED_REQUEST_HEADERS.has(name) && !anthropicHeader && !((profile === "opencode-zen" || profile === "opencode-go") && ZEN_REQUEST_HEADERS.has(name))) continue;

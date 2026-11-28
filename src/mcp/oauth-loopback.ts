@@ -3,7 +3,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import { readSettings } from "../config/settings.ts";
 import type { CredentialStore } from "../secrets/credential-store.ts";
-import { McpError } from "./client.ts";
+import { MCP_DEFAULT_ACCEPT_ENCODING, McpError } from "./client.ts";
 import {
   buildAuthorizationUrl,
   discoverOAuthEndpoints,
@@ -77,7 +77,7 @@ async function registerDynamicClient(
   const fetcher = options.fetchImpl ?? fetch;
   const response = await fetcher(registrationEndpoint, {
     method: "POST",
-    headers: { "content-type": "application/json", accept: "application/json" },
+    headers: { "accept-encoding": MCP_DEFAULT_ACCEPT_ENCODING, "content-type": "application/json", accept: "application/json" },
     body: JSON.stringify({
       client_name: "VoxLoom",
       redirect_uris: [redirectUri],

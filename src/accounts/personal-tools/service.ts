@@ -2226,7 +2226,7 @@ export class PersonalToolsService implements PersonalHttpService {
     let listed: Awaited<ReturnType<NonNullable<PersonalExecutionWiring["mcp"]>["tools"]>>;
     try { listed = await host.tools(userId, serverId, undefined, { fresh: true }); }
     catch { throw new PersonalControlError("UNAVAILABLE", "MCP server readiness could not be verified."); }
-    if (!listed.ok) throw new PersonalControlError("UNAVAILABLE", `MCP server is unavailable (${listed.reason}).`);
+    if (!listed.ok) throw new PersonalControlError("UNAVAILABLE", listed.detail ? `MCP server is unavailable (${listed.reason}: ${listed.detail}).` : `MCP server is unavailable (${listed.reason}).`);
     return {
       serverId, label: listed.server.label, readOnly: listed.server.readOnly,
       tools: listed.tools.map(tool => ({ name: tool.name, level: tool.level, levelSource: tool.levelSource, description: tool.description })),

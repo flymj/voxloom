@@ -1,6 +1,12 @@
 import { fetchDirectLoopback, isLoopbackHttpUrl } from "@aerie/agent-core";
 
 export const MCP_PROTOCOL_VERSION = "2025-06-18";
+/**
+ * Default Accept-Encoding for outbound MCP HTTP requests. Bun's fetch defaults to
+ * `gzip, deflate, br, zstd`, which causes HTTP content-inspection gateways that
+ * cannot inspect zstd-compressed responses to reject requests with HTTP 502.
+ */
+export const MCP_DEFAULT_ACCEPT_ENCODING = "gzip, deflate";
 export const MCP_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 export const MCP_DEFAULT_TIMEOUT_MS = 30_000;
 /** Message of the `invalid_response` raised when a response exceeds `maxResponseBytes`. */
@@ -381,7 +387,12 @@ export class McpClient {
     try {
       const response = await this.#fetch(this.url, {
         method: "DELETE",
-        headers: { "mcp-session-id": session, "mcp-protocol-version": MCP_PROTOCOL_VERSION, ...this.#staticHeaders() },
+        headers: {
+          "accept-encoding": MCP_DEFAULT_ACCEPT_ENCODING,
+          ...this.#staticHeaders(),
+          "mcp-session-id": session,
+          "mcp-protocol-version": MCP_PROTOCOL_VERSION,
+        },
         signal: controller.signal,
         redirect: "error",
       });
@@ -534,6 +545,7 @@ export class McpClient {
     expectResponse: boolean,
   ): Promise<Record<string, unknown> | null> {
     const headers: Record<string, string> = {
+      "accept-encoding": MCP_DEFAULT_ACCEPT_ENCODING,
       ...this.#staticHeaders(),
       "content-type": "application/json",
       accept: "application/json, text/event-stream",

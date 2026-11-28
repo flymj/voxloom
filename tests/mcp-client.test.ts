@@ -3,9 +3,10 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { gzipSync } from "node:zlib";
 
 import { resolvePaths } from "../src/config/paths.ts";
-import { McpClient, McpError, parseResourceMetadataUrl, type TokenProvider } from "../src/mcp/client.ts";
+import { MCP_DEFAULT_ACCEPT_ENCODING, McpClient, McpError, parseResourceMetadataUrl, type TokenProvider } from "../src/mcp/client.ts";
 import { createMcpClient } from "../src/mcp/servers.ts";
 import { parseMcpServerConfig } from "../src/config/settings.ts";
 import { credentialTokenProvider } from "../src/mcp/oauth.ts";
@@ -337,4 +338,47 @@ test("redirect policy defaults to error and can be relaxed; rpc failures name th
   expect(failure.details.method).toBe("tools/call");
   await failureOf(new McpClient({ ...base, redirect: "follow" }).callTool("t"));
   expect(double.inits.map((init) => init.redirect)).toEqual(["error", "follow"]);
+});
+
+test("MCP HTTP requests omit zstd from default Accept-Encoding, decode gzip, and allow explicit override", async () => {
+  const seenEncodings: Array<{ method: string; encoding: string | null }> = [];
+  const gateway = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const encoding = req.headers.get("accept-encoding");
+      seenEncodings.push({ method: req.method, encoding });
+      // Reproduce gateways that reject zstd content negotiation with HTTP 502.
+      if (encoding !== null && /\bzstd\b/iu.test(encoding)) {
+        return new Response("cannot inspect zstd upstream response", { status: 502 });
+      }
+      if (req.method === "DELETE") return new Response(null, { status: 204 });
+      const body = (await req.json()) as { id?: number; method: string };
+      if (body.id === undefined) return new Response(null, { status: 202 });
+      const result = body.method === "initialize"
+        ? { protocolVersion: "2025-06-18", serverInfo: { name: "gw-mcp", version: "1.0" }, capabilities: {} }
+        : { tools: [{ name: "ping_gw", description: "ok", inputSchema: { type: "object", properties: {} } }] };
+      const payload = gzipSync(Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: body.id, result })));
+      return new Response(payload, {
+        headers: { "content-type": "application/json", "content-encoding": "gzip", "mcp-session-id": "sess-gw" },
+      });
+    },
+  });
+  cleanup.push(() => gateway.stop(true));
+
+  const client = new McpClient({ url: `${gateway.url}mcp` });
+  const tools = await client.listTools();
+  expect(tools.map((tool) => tool.name)).toEqual(["ping_gw"]);
+  await client.close();
+  expect(seenEncodings.length).toBeGreaterThanOrEqual(4); // initialize, notifications/initialized, tools/list, DELETE
+  for (const entry of seenEncodings) {
+    expect(entry.encoding).toBe(MCP_DEFAULT_ACCEPT_ENCODING);
+    expect(entry.encoding).not.toContain("zstd");
+  }
+
+  // Explicit static Accept-Encoding overrides the default without duplicating the header.
+  const custom = new McpClient({ url: `${gateway.url}mcp`, handshake: "none", headers: { "Accept-Encoding": "identity" } });
+  const before = seenEncodings.length;
+  await custom.listTools();
+  expect(seenEncodings[before]?.encoding).toBe("identity");
 });
