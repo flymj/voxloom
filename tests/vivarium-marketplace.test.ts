@@ -141,8 +141,10 @@ test("management-key SDK routes operate on the owner Agent and preserve other ac
     git("-c", "commit.gpgsign=false", "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-m", "standalone");
     const ref = `alice/${agent.agentId}`;
     const origin = "http://voxloom.test";
-    const transport = (async (input: string | Request | URL, init?: RequestInit) =>
-      (await api.handle(new Request(input, init))) ?? new Response(null, { status: 404 })) as typeof fetch;
+    const transport = (async (input: string | Request | URL, init?: RequestInit) => {
+      const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+      return (await api.handle(request)) ?? new Response(null, { status: 404 });
+    }) as typeof fetch;
     const client = createAgentClient({ origin, token: "owner", fetch: transport });
     expect(supportsMarketplaceSkills(await client.meta())).toBe(true);
     const inventory = await client.searchMarketplaceSkills!({ ref, query: skill });
