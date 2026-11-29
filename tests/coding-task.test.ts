@@ -38,6 +38,7 @@ import { Registry } from "../src/storage/registry.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
 import { ACTIVATION_RESEND_REQUIRED } from "../src/runtime/coding-task-runtime.ts";
 import { DINGTALK_BUILTIN_CODING_CARD_TEMPLATE_ID } from "../src/domain.ts";
+import { initialAttemptId, permissionSnapshotId, taskSpecId } from "../src/coding/task-attempt-model.ts";
 import { createWaitingPromptAnchor } from "../src/coding/task-lineage.ts";
 import { CodingTaskOutboxReconciler } from "../src/coding/task-outbox-reconciler.ts";
 import { CodingCommandService } from "../src/coding/coding-command-service.ts";
@@ -2107,6 +2108,79 @@ test("repairs a missing global index after local task admission commits", () => 
   expect(
     value.registry.getCodingTaskMessageSchedule(taskId, "acceptance"),
   ).toMatchObject({ status: "pending" });
+});
+
+test.each([
+  ["V2", "coding_delivery_schedule_outbox"],
+  ["V3", "projection_checkpoints"],
+] as const)("rolls back a partial local %s admission and admits the same inbox on retry", (version, failTable) => {
+  const value = fixture("group-atomic-admission");
+  const service = new CodingTaskService(value.registry, value.workspaces);
+  let store = value.workspaces.open(value.installation);
+  const db = new Database(store.paths.database);
+  const eventSourced = version === "V3";
+  const taskId = codingTaskIdForInbox(value.inbox.inboxId);
+  const attemptId = initialAttemptId(taskId);
+  const snapshotId = permissionSnapshotId(attemptId);
+  const input = {
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    acknowledgement: "收到，任务已进入后台。",
+    eventSourced,
+    sourceForgetEpoch: 3,
+    requiresWrite: false,
+    admittedAt: 20,
+  };
+
+  try {
+    db.exec(`CREATE TRIGGER fail_admission BEFORE INSERT ON ${failTable}
+      BEGIN SELECT RAISE(ABORT, 'injected workspace admission failure'); END`);
+    expect(() => service.admit(input)).toThrow("injected workspace admission failure");
+    expect(store.getCodingTask(taskId)).toBeNull();
+    expect(store.listCodingTaskEvents(taskId)).toEqual([]);
+    expect(store.getCodingTaskMessageEffect(taskId, "acceptance")).toBeNull();
+    expect(store.getLogicalCodingTask(taskId)).toBeNull();
+    expect(store.getCodingTaskAttempt(attemptId)).toBeNull();
+    expect(store.getCodingPermissionSnapshot(snapshotId)).toBeNull();
+    expect(store.getCodingTaskSpec(taskSpecId(attemptId))).toBeNull();
+    expect(store.listCodingTaskDeliveries(attemptId)).toEqual([]);
+    expect(store.domainEvents().readAfter(0, 30)).toEqual([]);
+    expect(db.query("SELECT command_id FROM domain_commands").all()).toEqual([]);
+    expect(db.query("SELECT 1 FROM projection_checkpoints").all()).toEqual([]);
+    expect(store.listPendingCodingScheduleIntents()).toEqual([]);
+    expect(store.listPendingCodingDeliveryScheduleIntents()).toEqual([]);
+    expect(value.registry.getCodingTaskSchedule(taskId)).toBeNull();
+    expect(value.registry.getCodingAttemptSchedule(attemptId)).toBeNull();
+
+    db.exec("DROP TRIGGER fail_admission");
+    value.workspaces.close();
+    store = value.workspaces.open(value.installation);
+    expect(store.getCodingTask(taskId)).toBeNull();
+    expect(store.getLogicalCodingTask(taskId)).toBeNull();
+    const retry = service.admit(input);
+    expect(retry.taskId).toBe(taskId);
+    expect(store.getCodingTaskSourceForgetEpoch(taskId)).toBe(3);
+    expect(store.getCodingTaskBindingEpoch(taskId)).toBe(value.installation.bindingEpoch);
+    expect(store.getLogicalCodingTask(taskId)?.latestAttemptId).toBe(attemptId);
+    const permission = store.getCodingPermissionSnapshot(snapshotId);
+    expect(permission).toMatchObject({ attemptId, accessMode: "read_only", authorizedAt: 20 });
+    expect(store.getCodingTaskSpec(taskSpecId(attemptId))?.permissionSnapshot ?? null).toEqual(permission);
+    expect(store.listCodingTaskDeliveries(attemptId)).toHaveLength(1);
+    const events = store.domainEvents().readAfter(0, 30);
+    expect(events).toHaveLength(eventSourced ? 4 : 0);
+    expect(store.listCodingTaskEvents(taskId)).toMatchObject([{ eventType: "admitted", createdAt: 20 }]);
+    expect(store.getCodingTaskMessageEffect(taskId, "acceptance")?.content)
+      .toBe(eventSourced ? undefined : input.acknowledgement);
+    expect(value.registry.getCodingAttemptSchedule(attemptId)).toMatchObject({ status: "queued", availableAt: 20 });
+    expect(service.admit({ ...input, sourceForgetEpoch: 4, requiresWrite: true, admittedAt: 30 })).toEqual(retry);
+    expect(store.getCodingTaskSourceForgetEpoch(taskId)).toBe(3);
+    expect(store.getCodingPermissionSnapshot(snapshotId)).toEqual(permission);
+    expect(store.domainEvents().readAfter(0, 30)).toEqual(events);
+  } finally {
+    db.close();
+  }
 });
 
 test.each([

@@ -527,43 +527,47 @@ export class CodingTaskService {
           revision: 1,
           updatedAt: admittedAt,
         };
-    const record = store.createCodingTask(pending, acceptanceEffect, { sourceForgetEpoch: input.sourceForgetEpoch ?? null,
-      bindingEpoch: installation.bindingEpoch });
-    const attemptAdmission = this.#buildInitialAttemptAdmission({
-      store,
-      record,
-      codingWorkspace,
-      ...(explicitRepositoryScope
-        ? {
-            selectedRepositories,
-            defaultRepositoryId:
-              input.defaultRepositoryId ?? codingWorkspace.codingWorkspaceId,
-          }
-        : {}),
-      publicPolicy,
-      acknowledgement: input.acknowledgement ?? DEFAULT_ACKNOWLEDGEMENT,
-      referenceResultIds: input.referenceResultIds ?? [],
-      admittedAt,
-    });
-    if (input.eventSourced === true) {
-      this.#admitEventSourcedAttempt({
+    const record = store.createCodingTask(pending, acceptanceEffect, {
+      sourceForgetEpoch: input.sourceForgetEpoch ?? null,
+      bindingEpoch: installation.bindingEpoch,
+    }, (admitted) => {
+      const attemptAdmission = this.#buildInitialAttemptAdmission({
         store,
-        inbox,
-        admission: attemptAdmission,
-        admittedAt,
+        record: admitted,
+        codingWorkspace,
+        ...(explicitRepositoryScope
+          ? {
+              selectedRepositories,
+              defaultRepositoryId:
+                input.defaultRepositoryId ?? codingWorkspace.codingWorkspaceId,
+            }
+          : {}),
+        publicPolicy,
+        acknowledgement: input.acknowledgement ?? DEFAULT_ACKNOWLEDGEMENT,
+        referenceResultIds: input.referenceResultIds ?? [],
+        admittedAt: admitted.admittedAt,
       });
-    } else {
-      store.admitCodingTaskAttempt({
-        ...attemptAdmission,
-        scheduleAvailableAt: admittedAt,
-      });
-    }
+      if (input.eventSourced === true) {
+        this.#admitEventSourcedAttempt({
+          store,
+          inbox,
+          admission: attemptAdmission,
+          admittedAt: admitted.admittedAt,
+        });
+      } else {
+        store.admitCodingTaskAttempt({
+          ...attemptAdmission,
+          scheduleAvailableAt: admitted.admittedAt,
+        });
+      }
+      return undefined;
+    });
     this.#reconcileAttemptOutbox(installation, admittedAt);
-    retainCodingTaskContext(store, record, "accepted", admittedAt);
+    retainCodingTaskContext(store, record, "accepted", record.admittedAt);
     this.#admitSchedule(
       taskId,
       installation.installationId,
-      admittedAt,
+      record.admittedAt,
       input.scheduleClaim,
     );
     if (
@@ -571,7 +575,7 @@ export class CodingTaskService {
       input.acknowledgement !== undefined &&
       input.eventSourced !== true
     ) {
-      this.#ensureAcceptance(store, record, input.acknowledgement, admittedAt);
+      this.#ensureAcceptance(store, record, input.acknowledgement, record.admittedAt);
     }
     return record;
   }
@@ -751,38 +755,38 @@ export class CodingTaskService {
           revision: 1,
           updatedAt: admittedAt,
         };
-    const record = store.createCodingTask(pending, acceptanceEffect, { sourceForgetEpoch: input.sourceForgetEpoch,
-      bindingEpoch: input.installation.bindingEpoch });
-    // A delegated task has no local coding workspace: the work runs on the
-    // remote agent and no repository is materialized here, so the one field
-    // the admission builder reads from this — the workspace display name it
-    // carries into the spec — is genuinely empty rather than missing.
-    const attemptAdmission = this.#buildInitialAttemptAdmission({
-      store,
-      record,
-      codingWorkspace: { displayName: "" },
-      publicPolicy,
-      acknowledgement: input.acknowledgement ?? DEFAULT_ACKNOWLEDGEMENT,
-      referenceResultIds: [],
-      admittedAt,
-    });
-    store.admitCodingTaskAttempt({
-      ...attemptAdmission,
-      scheduleAvailableAt: admittedAt,
+    const record = store.createCodingTask(pending, acceptanceEffect, {
+      sourceForgetEpoch: input.sourceForgetEpoch,
+      bindingEpoch: installation.bindingEpoch,
+    }, (admitted) => {
+      store.admitCodingTaskAttempt({
+        ...this.#buildInitialAttemptAdmission({
+          store,
+          record: admitted,
+          // The remote agent has no local coding workspace or repository.
+          codingWorkspace: { displayName: "" },
+          publicPolicy,
+          acknowledgement: input.acknowledgement ?? DEFAULT_ACKNOWLEDGEMENT,
+          referenceResultIds: [],
+          admittedAt: admitted.admittedAt,
+        }),
+        scheduleAvailableAt: admitted.admittedAt,
+      });
+      return undefined;
     });
     this.#reconcileAttemptOutbox(installation, admittedAt);
-    retainCodingTaskContext(store, record, "accepted", admittedAt);
+    retainCodingTaskContext(store, record, "accepted", record.admittedAt);
     this.#admitSchedule(
       taskId,
       installation.installationId,
-      admittedAt,
+      record.admittedAt,
       input.scheduleClaim,
     );
     if (
       record.messageProtocolVersion === 2 &&
       input.acknowledgement !== undefined
     ) {
-      this.#ensureAcceptance(store, record, input.acknowledgement, admittedAt);
+      this.#ensureAcceptance(store, record, input.acknowledgement, record.admittedAt);
     }
     return record;
   }
