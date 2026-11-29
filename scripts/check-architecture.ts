@@ -17,7 +17,77 @@ function compilerOptions(root: string, filename: string): ts.CompilerOptions {
   return options;
 }
 
-/** Production TypeScript source edges. Computed specifiers, generated assets and external packages are outside this graph. */
+function importsNodeModule(node: ts.Node): node is ts.ImportDeclaration {
+  return ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)
+    && (node.moduleSpecifier.text === "node:module" || node.moduleSpecifier.text === "module");
+}
+
+function containsRequire(node: ts.Node): boolean {
+  return (ts.isIdentifier(node) && node.text === "require") || (ts.forEachChild(node, containsRequire) ?? false);
+}
+
+function requireMatcher(source: ts.SourceFile): (expression: ts.Expression) => boolean {
+  const hasFactoryImport = source.statements.some(importsNodeModule);
+  if (!hasFactoryImport && !containsRequire(source)) return () => false;
+  let checker: ts.TypeChecker | undefined;
+  const symbol = (identifier: ts.Identifier): ts.Symbol | undefined => {
+    if (checker === undefined) {
+      // Isolate lexical binding from other files and skip loading libraries or package types.
+      const options = { noResolve: true, noLib: true, types: [] };
+      const host = ts.createCompilerHost(options);
+      host.getSourceFile = file => file === source.fileName ? source : undefined;
+      checker = ts.createProgram([source.fileName], options, host).getTypeChecker();
+    }
+    return checker.getSymbolAtLocation(identifier);
+  };
+
+  function isFactory(expression: ts.Expression): boolean {
+    if (ts.isIdentifier(expression)) {
+      return symbol(expression)?.declarations?.some(declaration => ts.isImportSpecifier(declaration)
+        && !declaration.isTypeOnly && !declaration.parent.parent.isTypeOnly
+        && (declaration.propertyName ?? declaration.name).text === "createRequire"
+        && importsNodeModule(declaration.parent.parent.parent)) ?? false;
+    }
+    if (!ts.isPropertyAccessExpression(expression) || expression.name.text !== "createRequire"
+      || !ts.isIdentifier(expression.expression)) return false;
+    return symbol(expression.expression)?.declarations?.some(declaration =>
+      (ts.isNamespaceImport(declaration) && !declaration.parent.isTypeOnly && importsNodeModule(declaration.parent.parent))
+      || (ts.isImportClause(declaration) && !declaration.isTypeOnly && importsNodeModule(declaration.parent))) ?? false;
+  }
+
+  function isLocalAnchor(expression: ts.Expression | undefined): boolean {
+    if (expression === undefined) return false;
+    if (ts.isParenthesizedExpression(expression)) return isLocalAnchor(expression.expression);
+    if (ts.isIdentifier(expression)) return expression.text === "__filename" && symbol(expression) === undefined;
+    return ts.isPropertyAccessExpression(expression) && expression.name.text === "url"
+      && ts.isMetaProperty(expression.expression) && expression.expression.keywordToken === ts.SyntaxKind.ImportKeyword;
+  }
+
+  function isRequire(expression: ts.Expression, seen: Set<ts.Declaration>): boolean {
+    if (ts.isParenthesizedExpression(expression)) return isRequire(expression.expression, seen);
+    if (ts.isCallExpression(expression)) {
+      return hasFactoryImport && isLocalAnchor(expression.arguments[0]) && isFactory(expression.expression);
+    }
+    if (!ts.isIdentifier(expression)) return false;
+
+    const binding = symbol(expression);
+    if (binding === undefined) return expression.text === "require";
+    const declaration = binding.valueDeclaration;
+    if (declaration === undefined || !ts.isVariableDeclaration(declaration) || declaration.initializer === undefined
+      || !ts.isVariableDeclarationList(declaration.parent) || !(declaration.parent.flags & ts.NodeFlags.Const)
+      || seen.has(declaration)) return false;
+    seen.add(declaration);
+    return isRequire(declaration.initializer, seen);
+  }
+
+  return expression => isRequire(expression, new Set());
+}
+
+/**
+ * Production TypeScript source edges. Recognized createRequire anchors are import.meta.url and
+ * unshadowed __filename. Computed/nonlocal anchors, computed specifiers, generated assets and
+ * external packages are outside this graph.
+ */
 export function readDependencyGraph(root: string): Graph {
   const options = compilerOptions(root, "tsconfig.json");
   const workbench = { ...options, ...compilerOptions(root, "tsconfig.workbench-client.json") };
@@ -34,6 +104,7 @@ export function readDependencyGraph(root: string): Graph {
     const settings = from.startsWith("src/channels/workbench/client/") ? workbench
       : from.startsWith("src/channels/workbench/ime/client/") ? ime : options;
     const source = ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest, false);
+    const isRequire = requireMatcher(source);
     const edges: Edge[] = [];
     const add = (specifier: ts.Node | undefined, kind: EdgeKind) => {
       if (specifier === undefined || !ts.isStringLiteralLike(specifier)) return;
@@ -62,7 +133,7 @@ export function readDependencyGraph(root: string): Graph {
       } else if (ts.isCallExpression(node)) {
         const expression = node.expression;
         if (expression.kind === ts.SyntaxKind.ImportKeyword) add(node.arguments[0], "dynamic");
-        else if (ts.isIdentifier(expression) && expression.text === "require") {
+        else if (node.arguments[0] !== undefined && ts.isStringLiteralLike(node.arguments[0]) && isRequire(expression)) {
           add(node.arguments[0], insideFunction ? "dynamic" : "static");
         }
       }
