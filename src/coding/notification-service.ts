@@ -505,7 +505,7 @@ export class CodingNotificationScheduler {
     if (store === null) { this.#registry.completeCodingNotification(schedule.taskId, "failed", now); return true; }
     const task = store.getCodingTask(schedule.taskId);
     let notification = store.getCodingTaskNotification(schedule.taskId);
-    if (task === null || notification === null || !isReportable(task)) {
+    if (task === null || notification === null || !isReportable(task) || store.hasIncompleteScopedCodingAdmission(task.taskId)) {
       this.#registry.completeCodingNotification(schedule.taskId, "failed", now);
       return true;
     }
@@ -643,7 +643,7 @@ async function deliverClaimedCodingTaskMessage(options: {
     "coding_task",
     schedule.taskId,
   ).some((event) => event.eventType === "CodingTaskAdmitted");
-  if (eventSourced) {
+  if (eventSourced || store.hasIncompleteScopedCodingAdmission(schedule.taskId)) {
     registry.completeCodingTaskMessageSchedule(
       schedule.taskId,
       schedule.kind,
@@ -804,6 +804,7 @@ async function deliverClaimedCodingTaskDelivery(options: {
     delivery.attemptId !== schedule.attemptId ||
     logicalTask.installationId !== installation.installationId ||
     legacyTask.messageProtocolVersion !== 2 ||
+    store.hasIncompleteScopedCodingAdmission(legacyTask.taskId) ||
     delivery.contentDigest !== sha256Text(delivery.content) ||
     (delivery.resultId !== null &&
       (result === null || result.attemptId !== attempt.attemptId))

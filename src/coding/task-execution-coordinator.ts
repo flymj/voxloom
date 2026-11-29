@@ -67,6 +67,10 @@ export class CodingTaskExecutionCoordinator {
     ) {
       return;
     }
+    if (store.hasIncompleteScopedCodingAdmission(input.task.taskId)) {
+      registry.completeCodingTaskSchedule(input.task.taskId, "failed", owned.updatedAt);
+      return;
+    }
     const wallStartedAt = Date.now();
     const now = this.options.now ??
       (() => owned.updatedAt + Math.max(0, Date.now() - wallStartedAt));

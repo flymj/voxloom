@@ -200,6 +200,7 @@ export class CodingTaskOutboxReconciler {
       if (task === null || task.installationId !== identity.installationId) {
         throw new Error("coding attempt schedule intent has no owned logical task");
       }
+      if (store.hasIncompleteScopedCodingAdmission(task.taskId)) continue;
       const scheduled = this.#registry.getCodingAttemptSchedule?.(intent.attemptId);
       if (
         scheduled?.status === "waiting_user" &&
@@ -237,6 +238,7 @@ export class CodingTaskOutboxReconciler {
       if (task === null || task.installationId !== identity.installationId) {
         throw new Error("coding delivery schedule intent has no owned logical task");
       }
+      if (store.hasIncompleteScopedCodingAdmission(task.taskId)) continue;
       this.#registry.ensureCodingDeliverySchedule({
         deliveryId: intent.deliveryId,
         attemptId: intent.attemptId,

@@ -561,6 +561,17 @@ function ensureColumn(
   }
 }
 
+/** An explicit repository decision always requires a per-repository permission snapshot. */
+export function hasScopedCodingIntakeDecision(database: Database, inboxId: string): boolean {
+  return database.query(
+    `SELECT 1 FROM domain_events
+     WHERE aggregate_type='intake' AND aggregate_id=?
+       AND event_type='IntakeDecisionRecorded'
+       AND json_extract(payload_json,'$.decision.schemaVersion')='voxloom.intake-decision.v3'
+       AND json_extract(payload_json,'$.decision.route')='coding_task'`,
+  ).get(`intake:${inboxId}`) !== null;
+}
+
 function backfillLegacyCodingTasks(
   database: Database,
   installationId: string,
@@ -571,7 +582,12 @@ function backfillLegacyCodingTasks(
      WHERE task_id NOT IN (SELECT task_id FROM coding_tasks_v2)
      ORDER BY admitted_at,task_id`,
   ).all() as LegacyCodingTaskRow[];
-  for (const row of rows) backfillLegacyCodingTask(database, row, installationId, now);
+  for (const row of rows) {
+    // An interrupted scoped admission cannot be reconstructed from the
+    // compatibility row's default workspace and task-wide write bit.
+    if (hasScopedCodingIntakeDecision(database, row.source_inbox_id)) continue;
+    backfillLegacyCodingTask(database, row, installationId, now);
+  }
 }
 
 function backfillLegacyCodingTask(

@@ -58,7 +58,7 @@ import {
 import { ProjectionRunner } from "../events/projection-runner.ts";
 import type { DomainEventEnvelope, EventProjector } from "../events/domain-event.ts";
 import { ensureIntakeProjectionSchema } from "../intake/intake-events.ts";
-import { ensureCodingTaskV2Schema } from "./coding-task-v2-schema.ts";
+import { ensureCodingTaskV2Schema, hasScopedCodingIntakeDecision } from "./coding-task-v2-schema.ts";
 
 const CANDIDATE_CODE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 
@@ -2921,6 +2921,19 @@ export class WorkspaceStore {
       "SELECT * FROM coding_tasks_v2 WHERE task_id=?",
     ).get(taskId) as Record<string, unknown> | null;
     return row === null ? null : logicalCodingTaskFromRow(row);
+  }
+
+  hasIncompleteScopedCodingAdmission(taskId: string): boolean {
+    const task = this.getCodingTask(taskId);
+    if (task === null || !hasScopedCodingIntakeDecision(this.#database, task.sourceInboxId)) {
+      return false;
+    }
+    const logical = this.getLogicalCodingTask(taskId);
+    const attempt = logical === null ? null : this.getCodingTaskAttempt(logical.latestAttemptId);
+    const permission = attempt === null
+      ? null
+      : this.getCodingPermissionSnapshot(attempt.permissionSnapshotId);
+    return permission?.repositoryScope === undefined;
   }
 
   listLogicalCodingTasks(): LogicalCodingTask[] {
