@@ -21,6 +21,8 @@ the installation that produced it. Delivered group conversation windows can
 produce typed, pending solution/decision/suggestion/issue candidates; only an
 explicit confirmation activates them.
 
+See the [architecture index](docs/architecture/progress.md) for production entry points, state ownership, and repository checks.
+
 ## Build, install, and release
 
 Use Bun **1.3.14** from `package.json` for dependency installation, verification,
@@ -87,10 +89,9 @@ bun run smoke:compiled
 
 ## Optional features (build-time switches)
 
-The default binary is the two main lines (DingTalk and Workbench) plus personal
-memory (`personal-memory`). The subsystems below keep their code but are
-switched off unless the build (or, when running from source, the environment)
-enables them:
+DingTalk and Workbench are always available. The default binary also enables
+the features marked **default on** in the table. An explicit build or source
+configuration selects the features to enable.
 
 | feature | what it turns on |
 |---|---|
@@ -102,18 +103,19 @@ enables them:
 | `routines` | 会话推送计划 (Console page, API, `routine`, `tick`, scheduler; `job`, `lease`, `node` and `workspace-pool` also need `coding-pipeline`) |
 | `ops` | 执行机器 and 任务看板 (Console pages, `/api/admin/v1/ops`, board task worker, robot progress pump) |
 | `coding-pipeline` | the coding task pipeline: coding task service / scheduler / runner / execution coordinator and notifications, the Aerie coding runtime, the QCA task executor, and the node / workspace-pool / job / lease groups (`/api/admin/v1/{coding,nodes,workspace-pools,jobs,leases}`, `coding`, `node`, `workspace-pool`, `job`, `lease`); without it every request is a general Agent run and write ability comes from the Agent's workspace directories |
+| `personal-memory` (default on) | personal DM and Workbench memory stores, their migration, and the personal Dream scheduler |
+| `outcome-memory` (default on) | captures host-observed tool and resource failures and recoveries per target and injects them into runs as `MEMORY_OUTCOMES` |
 | `group-memory-basic` (default on) | minimal group memory: the installation 群档案 (`MEMORY_PROFILE`, no retrieval and no observations) injected into every run, the 记住 / 查看群记忆 / 撤销记忆 / 恢复记忆 commands (steward and operator rules unchanged), the hourly lifecycle upkeep, the read-only Console 群档案 view on the session detail (list, retire) and `knowledge candidate list\|forget\|forget-report` for the operator. No observer, Dream, `group_memory` tool, 👍/👎 learning, candidate review or digests |
 | `group-memory` | opt-in full group memory (implies `group-memory-basic`): group knowledge and Dream: the conversation observer, memory lifecycle (candidates, expiry, tombstones, outbox), digests, the `group_memory` tool and Dream scheduler, the Console 群知识 / 自省日志 folds, `knowledge candidate\|forget\|forget-report\|digest\|action\|member-setting` and `conversation memory-steward\|memory-prompts` (admin routes under `/api/admin/v1/installations/:id/{knowledge/candidates,dream-journal}`); `dreamTime`, `dreamTimeOverride` and `memoryModelId` stay in the schema but are ignored. KnowLoom retrieval (`knowloomKbs`, personal knowledge) is not part of it |
+| `memory-observation-retrieval` | includes automatically recorded observations in `MEMORY_RETRIEVAL` |
 | `task-connector` | opt-in external-task connector: polls the instances in `<data root>/task-connector.json`, claims tasks, runs them as personal Agent tasks and writes results back; read APIs `/api/auth/v1/connector-{tasks,instances}`. See `docs/operators/task-connector.md` |
 
-`personal-memory` is not in this list because it is part of the default build:
-the personal DM/workbench memory stores, their migration and the personal Dream
-scheduler run unless `VOXLOOM_FEATURES` leaves the feature out.
-
-The account worker's internal chat transport is not a feature and stays on. The Console ships the enabled list to the client in the `features`
-field of `GET /api/admin/v1/session`; `voxloom version` and `voxloom doctor`
-print it, and the operator 需要处理 page shows a one-line notice when storage
-still holds connections, sessions or Agents of a disabled feature.
+The account worker's internal chat transport stays on. The Console exposes the
+effective features in the `features` field of `GET /api/admin/v1/session`.
+`voxloom version` shows the configured selection and its source, while
+`voxloom version --json` and `voxloom doctor` report effective features. The
+operator 需要处理 page shows a notice when storage still holds connections,
+sessions or Agents of a disabled feature.
 
 Enable features when you compile (the list is then fixed in the binary):
 
@@ -142,11 +144,15 @@ Start the non-technical workbench from the same executable:
 
 Open the complete local URL printed at startup. It includes a token in the URL
 fragment; do not share it. The token is stored in the data directory and reused
-across restarts. The console listens on loopback only and can run alongside
-`voxloom serve` against the same data directory. The browser remembers the
-token in local storage, so later visits reopen the console without pasting it;
-if no token is stored, a sign-in screen asks for it once. Stop it with
-`Ctrl-C`.
+across restarts. The console defaults to `127.0.0.1:47821` and can run
+alongside `voxloom serve` against the same data directory. The browser
+remembers the token in local storage. The sign-in screen asks for it when none
+is stored. Stop the console with `Ctrl-C`.
+
+For deployments with a non-loopback listener, set `--host ADDR`. For account
+sign-in, set `--public-origin ORIGIN` to the exact HTTP(S) origin users open in
+their browser, including any non-default port. For example, a deployment behind
+an HTTPS reverse proxy would use that proxy's public HTTPS origin.
 
 Start the workbench as a local application from the same executable:
 

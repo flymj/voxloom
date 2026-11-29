@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 
 import {
   ALL,
@@ -22,16 +23,20 @@ afterEach(() => {
 });
 
 describe("feature registry", () => {
-  test("lists the sixteen optional features and the personal-memory main line", () => {
-    expect(FEATURES).toHaveLength(17);
-    expect(FEATURES).toContain("coding-pipeline");
-    expect(FEATURES).toContain("group-memory");
-    expect(FEATURES).toContain("personal-memory");
-    expect(FEATURES).toContain("outcome-memory");
-    expect(FEATURES).toContain("task-connector");
-    expect(FEATURES).toContain("group-memory-basic");
-    expect(MAIN_LINE).toEqual(["personal-memory", "outcome-memory", "group-memory-basic"]);
-    expect([...ALL].sort()).toEqual([...FEATURES].sort());
+  test("the README feature table covers the registry and identifies the default features", () => {
+    const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
+    const section = readme.split(/^## Optional features\b.*$/m)[1]?.split(/^## /m)[0] ?? "";
+    const documented: string[] = [];
+    const defaultOn: string[] = [];
+    for (const line of section.split("\n")) {
+      const featureCell = /^\| (.+?) \|/.exec(line)?.[1];
+      if (featureCell === undefined) continue;
+      const names = [...featureCell.matchAll(/`([^`]+)`/g)].map(match => match[1]!);
+      documented.push(...names);
+      if (featureCell.includes("(default on)")) defaultOn.push(...names);
+    }
+    expect(documented.sort()).toEqual([...FEATURES].sort());
+    expect(defaultOn.sort()).toEqual([...MAIN_LINE].sort());
   });
 
   test("parses all, empty, lists and rejects unknown names", () => {
