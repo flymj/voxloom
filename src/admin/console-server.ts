@@ -28,7 +28,7 @@ import {
   realpathSync,
   writeFileSync,
 } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { z } from "zod";
 import { handleOpsAdminRequest, isOpsAdminPath } from "./ops-admin-api.ts";
 import MarkdownIt from "markdown-it";
@@ -164,6 +164,7 @@ import { installationKnowledgeRefs, pendingShareItems } from "../share-source.ts
 import { createGrantAdminHandler, GrantAccountHttp, GrantAdminService, skillGrantLevelsAt } from "../grants/http.ts";
 import { GrantStore } from "../grants/store.ts";
 import { GrantResolver } from "../grants/resolver.ts";
+import { DEFAULT_VIVARIUM_SOURCE, VivariumMarketplace } from "../skills/vivarium-marketplace.ts";
 import { AgentSkillStore, type AgentSkillPackage } from "../skills/agent-skill-store.ts";
 import { SkillLibraryError } from "../skills/skill-library.ts";
 import { SkillAccessConfirmationRequired } from "../skills/skill-access.ts";
@@ -2473,7 +2474,32 @@ export async function startAdminConsole(options: {
       stopAgentEvents.push(() => { groups.close(); groups.store().close(); });
       groups.resume();
       groupLinkHandler = createGroupLinkHandler(groups);
+      const marketplaceSource = process.env.VOXLOOM_VIVARIUM_SOURCE?.trim() ?? DEFAULT_VIVARIUM_SOURCE;
+      const marketplace = marketplaceSource ? new VivariumMarketplace(marketplaceSource, join(options.paths.root, "vivarium-marketplace")) : undefined;
       accountContext.agentApi = new AgentApiHttp({
+        ...(marketplace === undefined ? {} : {
+          marketplace: {
+            service: marketplace,
+            withTarget: (principal, agentId, authorized) => use => {
+              if (!authorized()) throw new AgentApiError("unauthorized", "Sign in again to manage marketplace skills.");
+              if (!agentResolver?.ownsAgent(principal.userId, agentId)) throw new AgentApiError("not_found", "Agent not found.");
+              const registryFile = tenantRegistryFile(options.paths, principal.userId);
+              if (registryFile === null) throw new AgentApiError("not_found", "Agent not found.");
+              const tenantRegistry = Registry.open(registryFile);
+              try {
+                const agent = tenantRegistry.getAgent(agentId);
+                if (agent === null || agent.kind !== "local") throw new AgentApiError("not_found", "Local Agent not found.");
+                return use({
+                  agent,
+                  store: new AgentSkillStore(dirname(registryFile), { toolLevelOf: platformToolLevelOf }),
+                  bind: skills => tenantRegistry.updateAgent(agentId, agent.revision, { skills }),
+                });
+              } finally {
+                tenantRegistry.close();
+              }
+            },
+          },
+        }),
         events: agentEvents,
         groups,
         uploads: new RunUploadStore(join(options.paths.root, "uploads")),

@@ -56,6 +56,32 @@ limited to 16,384 filesystem entries and 1 GiB across all packages. Account cons
 resource root or an operator-approved shared discovery directory. Credentials belong in account-managed configuration, not in a
 Skill package.
 
+## Vivarium marketplace
+
+VoxLoom reads the Vivarium catalog from
+`git@code.alibaba-inc.com:luoti.mj/vivarium.git` when Skills first opens.
+Set `VOXLOOM_VIVARIUM_SOURCE` to use a trusted mirror that publishes
+`catalog.json`, or set it to an empty value to turn off the marketplace.
+Use an absolute local Git repository path, an HTTPS URL, or an SSH Git URL.
+Git uses the server process's credentials and reads the repository's
+default branch. Restart the server after changing the source.
+
+In Flybots, select the Bot, VoxLoom backend and Agent before opening its
+Skills market. Search shows the candidate version, installed version on
+that Agent, and whether that Agent has enabled the installed skills.
+Refreshing the market updates the catalog independently of installed
+versions. An install or update downloads from the Git revision shown in
+the catalog and validates each skill before publishing the package. An
+update carries forward the Agent's existing selection. To select every
+skill in the package, use the enable action.
+
+The Agent API advertises `marketplaceSkills` when configured. Search and
+installation require a management-preset key for the account that owns
+the selected local Agent. The SDK provides `searchMarketplaceSkills` and
+`installMarketplaceSkill`. If installation succeeds and selection fails,
+the install response records the installed version and the binding error.
+The owner can retry selection against that package.
+
 ## Storage and execution
 
 Under the active account/service data directory:
