@@ -1,5 +1,5 @@
-import { searchWeb, WebSearchError, type WebSearchErrorCode, type WebSearchResult } from "./brave-search.ts";
-import { searchWebExa } from "./exa-search.ts";
+import { WebSearchError, type WebSearchErrorCode, type WebSearchResult } from "./search-contract.ts";
+import { searchWeb, searchWebExa } from "./paid-search.ts";
 import { searchWebKeyless } from "./keyless-search.ts";
 import type { WebAccessConfig } from "./access-config.ts";
 
@@ -20,7 +20,7 @@ export interface WebSearchChainResult {
 export const DEFAULT_PROVIDER_TIMEOUT_MS = 15_000;
 
 /** Keyless public search first, then configured Exa and Brave as paid fallbacks. */
-export function webSearchProviderChain(config: Pick<WebAccessConfig, "exaApiKey" | "braveApiKey">): WebSearchProvider[] {
+function webSearchProviderChain(config: Pick<WebAccessConfig, "exaApiKey" | "braveApiKey">): WebSearchProvider[] {
   return [
     "keyless" as const,
     ...(config.exaApiKey ? ["exa" as const] : []),

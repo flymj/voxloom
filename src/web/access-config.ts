@@ -1,12 +1,7 @@
-export type WebAccessMode = "exa" | "brave" | "keyless";
-
 export interface WebAccessConfig {
   enabled: boolean;
-  /** The first provider of the search chain (keyless → Exa → Brave). */
-  mode: WebAccessMode;
   exaApiKey: string | null;
   braveApiKey: string | null;
-  reason?: "disabled";
 }
 
 export const WEB_ACCESS_SERVER_NAME = "voxloom-web";
@@ -20,17 +15,14 @@ export function resolveWebAccessConfig(input: {
   if (!input.enabled) {
     return {
       enabled: false,
-      mode: "keyless",
       exaApiKey: null,
       braveApiKey: null,
-      reason: "disabled",
     };
   }
   const exaApiKey = input.exaApiKey?.trim() ?? "";
   const braveApiKey = input.braveApiKey?.trim() ?? "";
   return {
     enabled: true,
-    mode: "keyless",
     exaApiKey: exaApiKey === "" ? null : exaApiKey,
     braveApiKey: braveApiKey === "" ? null : braveApiKey,
   };
@@ -53,7 +45,7 @@ export function webAccessMcpServerConfig(
   };
 }
 
-export function webAccessToolInstruction(_mode: WebAccessMode): string {
+function webAccessToolInstruction(): string {
   const provider = "keyless Exa public search with Bing HTML fallback, then configured Exa Search and Brave Search if keyless search fails or returns no results";
   return [
     "WEB ACCESS",
@@ -74,15 +66,5 @@ export function appendWebAccessInstruction(
   config: WebAccessConfig | null,
 ): string[] {
   if (config === null || !config.enabled) return [...instructions];
-  return [...instructions, webAccessToolInstruction(config.mode)];
-}
-
-/** Ordered search providers this config will try, for status reporting. */
-export function webAccessProviderChain(config: WebAccessConfig): WebAccessMode[] {
-  if (!config.enabled) return [];
-  return [
-    "keyless" as const,
-    ...(config.exaApiKey ? ["exa" as const] : []),
-    ...(config.braveApiKey ? ["brave" as const] : []),
-  ];
+  return [...instructions, webAccessToolInstruction()];
 }

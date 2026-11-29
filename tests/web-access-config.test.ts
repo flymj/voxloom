@@ -13,8 +13,6 @@ import {
   appendWebAccessInstruction,
   resolveWebAccessConfig,
   webAccessMcpServerConfig,
-  webAccessToolInstruction,
-  webAccessProviderChain,
 } from "../src/web/access-config.ts";
 
 test("readInjectedBraveApiKey reads only the VoxLoom env var", () => {
@@ -31,15 +29,13 @@ test("readInjectedExaApiKey reads only the VoxLoom env var", () => {
   expect(readInjectedExaApiKey({})).toBeNull();
 });
 
-test("resolveWebAccessConfig starts keyless and retains configured fallback keys", () => {
+test("resolveWebAccessConfig retains normalized fallback keys only when enabled", () => {
   expect(
     resolveWebAccessConfig({ enabled: false, exaApiKey: "k", braveApiKey: "b" }),
-  ).toMatchObject({
+  ).toEqual({
     enabled: false,
     exaApiKey: null,
     braveApiKey: null,
-    mode: "keyless",
-    reason: "disabled",
   });
   expect(
     resolveWebAccessConfig({ enabled: true, exaApiKey: null, braveApiKey: null }),
@@ -47,7 +43,6 @@ test("resolveWebAccessConfig starts keyless and retains configured fallback keys
     enabled: true,
     exaApiKey: null,
     braveApiKey: null,
-    mode: "keyless",
   });
   expect(
     resolveWebAccessConfig({ enabled: true, exaApiKey: " k ", braveApiKey: null }),
@@ -55,7 +50,6 @@ test("resolveWebAccessConfig starts keyless and retains configured fallback keys
     enabled: true,
     exaApiKey: "k",
     braveApiKey: null,
-    mode: "keyless",
   });
   expect(
     resolveWebAccessConfig({ enabled: true, exaApiKey: null, braveApiKey: " b " }),
@@ -63,7 +57,6 @@ test("resolveWebAccessConfig starts keyless and retains configured fallback keys
     enabled: true,
     exaApiKey: null,
     braveApiKey: "b",
-    mode: "keyless",
   });
 });
 
@@ -85,7 +78,10 @@ test("web access instruction is appended only when enabled", () => {
     exaApiKey: "k",
     braveApiKey: null,
   });
-  const instruction = webAccessToolInstruction(config.mode);
+  const instructions = appendWebAccessInstruction(["Be concise."], config);
+  expect(instructions).toHaveLength(2);
+  expect(instructions[0]).toBe("Be concise.");
+  const instruction = instructions[1];
   expect(instruction).toContain("WEB ACCESS");
   expect(instruction).toContain("web_search");
   expect(instruction).toContain("web_fetch");
@@ -96,10 +92,6 @@ test("web access instruction is appended only when enabled", () => {
   expect(
     appendWebAccessInstruction(["Be concise."], { ...config, enabled: false }),
   ).toEqual(["Be concise."]);
-  expect(appendWebAccessInstruction(["Be concise."], config)).toEqual([
-    "Be concise.",
-    instruction,
-  ]);
 });
 
 test("settings carry a webAccessEnabled flag that defaults to on", () => {
@@ -116,10 +108,4 @@ test("settings carry a webAccessEnabled flag that defaults to on", () => {
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
-});
-
-test("web access status lists keyless first and no providers when disabled", () => {
-  const config = resolveWebAccessConfig({ enabled: true, exaApiKey: "e", braveApiKey: "b" });
-  expect(webAccessProviderChain(config)).toEqual(["keyless", "exa", "brave"]);
-  expect(webAccessProviderChain({ ...config, enabled: false })).toEqual([]);
 });

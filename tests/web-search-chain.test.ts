@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { describeSearchChain, searchWebWithFallback, webSearchProviderChain } from "../src/web/search-chain.ts";
+import { describeSearchChain, searchWebWithFallback } from "../src/web/search-chain.ts";
 
 const BING = '<li class="b_algo"><h2><a href="https://example.com/bing">Bing hit</a></h2><p>bing snippet</p></li>';
 const exaOk = { results: [{ title: "Exa hit", url: "https://example.com/exa", text: "exa snippet" }] };
@@ -23,10 +23,16 @@ function fetchFor(behaviors: Partial<Record<"exa" | "brave" | "public" | "bing",
 }
 const both = { exaApiKey: "exa-key", braveApiKey: "brave-key" };
 
-test("chain starts keyless and skips unconfigured paid providers", () => {
-  expect(webSearchProviderChain(both)).toEqual(["keyless", "exa", "brave"]);
-  expect(webSearchProviderChain({ exaApiKey: null, braveApiKey: "b" })).toEqual(["keyless", "brave"]);
-  expect(webSearchProviderChain({ exaApiKey: null, braveApiKey: null })).toEqual(["keyless"]);
+test("the search chain skips unconfigured paid providers", async () => {
+  for (const [config, expected] of [
+    [{ exaApiKey: null, braveApiKey: "b" }, ["public", "bing", "brave"]],
+    [{ exaApiKey: "e", braveApiKey: null }, ["public", "bing", "exa"]],
+    [{ exaApiKey: null, braveApiKey: null }, ["public", "bing"]],
+  ] as const) {
+    const seen: string[] = [];
+    await searchWebWithFallback({ query: "q", config, fetchImpl: fetchFor({}, seen) });
+    expect(seen).toEqual([...expected]);
+  }
 });
 
 test("public Exa succeeds with paid keys configured without calling keyed endpoints", async () => {
@@ -66,6 +72,7 @@ for (const [label, behavior, reason] of [
   ["auth", new Response("no", { status: 401 }), "auth"],
   ["rate limit", new Response("slow", { status: 429 }), "rate_limited"],
   ["5xx", new Response("boom", { status: 503 }), "upstream"],
+  ["invalid JSON", new Response("<html></html>"), "upstream"],
   ["network", "throw", "network"],
   ["empty results", Response.json({ results: [] }), "empty"],
 ] as const) {
