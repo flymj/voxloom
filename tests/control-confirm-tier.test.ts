@@ -1,6 +1,7 @@
 // V3 part A: every catalog write offered in chat or as a Change declares an inverse, the confirm tier or the create exception.
 import { describe, expect, test } from "bun:test";
-import { CONTROL_TOOLS, chatControlTools, chatOperatorTools, inverseOf, reversalViolations, type ControlToolSpec } from "../src/control/catalog.ts";
+import { CONTROL_TOOLS, chatControlTools, chatOperatorTools, inverseOf, reversalViolations, ok, type ControlPrincipal, type ControlToolSpec } from "../src/control/catalog.ts";
+import { dispatchChangeTool } from "../src/control/change-tools.ts";
 import { describeApplied, inverseCall } from "../src/control/change-receipts.ts";
 import { EXECUTOR_CONFIRMED_TOOLS, GATED_TOOLS, gateConfirmTier } from "../src/control/confirm-tier.ts";
 import type { ControlContext } from "../src/control/execute.ts";
@@ -145,4 +146,48 @@ describe("the confirm tier gate", () => {
     const broken = context("chat", { ownedAgents: () => { throw new Error("boom"); } });
     expect(gateConfirmTier("delete_agent", sample.delete_agent!, broken)).toMatchObject({ isError: true, payload: { code: "confirmation_required" } });
   });
+});
+
+test("Change dispatch gates an unconfirmed tenant write and sends approved calls through the tenant principal", async () => {
+  const principal: ControlPrincipal = { userId: "u1", displayName: "User", preset: "management", channel: "app" };
+  const args = { ref: "u1/agent", expectedRevision: 1 };
+  const calls: unknown[] = [];
+  const ports: NonNullable<Parameters<typeof dispatchChangeTool>[0]> = {
+    context: owner => ({ principal: owner, service: {} }) as ControlContext,
+    tenant: {
+      async invoke(...call) {
+        calls.push(call);
+        return ok({ deleted: true });
+      },
+    },
+  };
+  expect(await dispatchChangeTool(ports, principal, "delete_agent", args))
+    .toMatchObject({ isError: true, payload: { code: "confirmation_required" } });
+  expect(calls).toEqual([]);
+  expect(await dispatchChangeTool(ports, principal, "delete_agent", args, { fields: { fixture: "owner-value" } }))
+    .toEqual(ok({ deleted: true }));
+  expect(calls).toEqual([[{ ...principal, ownerConfirmed: true }, "delete_agent", args]]);
+  expect(await dispatchChangeTool({ ...ports, tenant: null }, principal, "delete_agent", args, {})).toBeNull();
+});
+
+test("Change dispatch gives owner fields only to the local confirmed executor", async () => {
+  const principal: ControlPrincipal = { userId: "u1", displayName: "User", preset: "management", channel: "app" };
+  const calls: unknown[] = [];
+  const ports = {
+    context: (owner: ControlPrincipal) => ({
+      principal: owner,
+      service: { addMcpServer: (...call: unknown[]) => calls.push(call) },
+    }) as unknown as ControlContext,
+    tenant: null,
+  };
+  const args = { serverId: "docs", label: "Docs", url: "https://mcp.example.test" };
+  expect(await dispatchChangeTool(ports, principal, "add_mcp_server_with_token", args))
+    .toMatchObject({ isError: true, payload: { code: "confirmation_required" } });
+  expect(calls).toEqual([]);
+  expect(await dispatchChangeTool(ports, principal, "add_mcp_server_with_token", args, { fields: { bearerToken: "owner-value" } }))
+    .toMatchObject({ isError: false, payload: { serverId: "docs", auth: "bearer" } });
+  expect(calls).toEqual([[principal.userId, {
+    ...args, auth: "bearer", bearerToken: "owner-value", readOnly: true, allowPrivate: false, ack: [],
+  }]]);
+  expect(await dispatchChangeTool({ ...ports, context: () => null }, principal, "add_mcp_server_with_token", args, {})).toBeNull();
 });

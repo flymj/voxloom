@@ -156,11 +156,10 @@ import { chatOperationName, describeSelf, selfContextSection, selfOperationStatu
 import { adminRefusal, type AdminRefusal } from "./admin-protocol.ts";
 import { createAdminPort, proposalOf, type AdminAppliedFacts } from "./admin-port.ts";
 import { CHAT_UPDATE_AGENT_REFUSAL, CHAT_UPDATE_TO_AGENT_FIELD } from "./admin-protocol.ts";
-import { chatControlTools, chatOperatorTools, invocableTools, McpToolError, parseAgentRef, TENANT_AGENT_TOOLS, type ControlPrincipal } from "../../control/catalog.ts";
+import { chatControlTools, chatOperatorTools, invocableTools, McpToolError, parseAgentRef, type ControlPrincipal } from "../../control/catalog.ts";
 import { agentConfiguration } from "../../control/agent-configuration.ts";
-import { changeTool, CHANGE_UPDATE_AGENT_KEYS } from "../../control/change-tools.ts";
+import { changeTool, CHANGE_UPDATE_AGENT_KEYS, dispatchChangeTool } from "../../control/change-tools.ts";
 import { describeApplied, inverseCall } from "../../control/change-receipts.ts";
-import { gateConfirmTier, GATED_TOOLS } from "../../control/confirm-tier.ts";
 import { SecretCallRedactor } from "./secret-trace-redactor.ts";
 import { PRIOR_STATE_TOOLS, PRIOR_UNREADABLE_MESSAGE, readPriorState, undoGuardHolds, type PriorState } from "../../control/prior-state.ts";
 import { executeControlTool, type ControlContext } from "../../control/execute.ts";
@@ -7924,16 +7923,8 @@ export class PersonalToolsService implements PersonalHttpService {
       try {
         const wiring = this.#admin;
         const principal: ControlPrincipal = { userId, displayName: this.#ownerDisplayName?.(userId) ?? userId, preset: "management", channel: "chat", ...(this.#isOperatorAccount(userId) ? { operator: true as const } : {}) };
-        let result: { isError: boolean; payload: unknown };
-        if (TENANT_AGENT_TOOLS.has(apply.control.tool)) {
-          if (wiring === null || wiring.tenant === null) throw new Error("admin_unavailable");
-          result = await wiring.tenant.invoke({ ...principal, ownerConfirmed: true }, apply.control.tool, apply.control.args);
-        } else {
-          const base = wiring?.context(principal) ?? null;
-          if (base === null) throw new Error("admin_unavailable");
-          // The owner's values ride only in this call's context: used once by the executor, never stored on the record, never in a note.
-          result = await executeControlTool(apply.control.tool, apply.control.args, { ...base, ownerConfirmed: true, ...(fields === undefined ? {} : { ownerFields: fields }) });
-        }
+        const result = await dispatchChangeTool(wiring, principal, apply.control.tool, apply.control.args, { fields });
+        if (result === null) return { outcome: "failed" };
         const payload = typeof result.payload === "object" && result.payload !== null ? result.payload as Record<string, unknown> : {};
         const code = result.isError ? payload.code : undefined;
         if (!result.isError) return { outcome: "applied", ...(Number.isSafeInteger(payload.revision) ? { revision: payload.revision as number } : {}) };
@@ -8415,20 +8406,8 @@ export class PersonalToolsService implements PersonalHttpService {
     const userId = caller.userId;
     // The app door: the confirm tier applies (the owner's own click is the approval), the Agent-definition path stays direct.
     const principal: ControlPrincipal = { userId, displayName: caller.displayName, preset: "management", channel: "app", ...(this.#isOperatorAccount(userId) ? { operator: true as const } : {}) };
-    const run = async (name: string, toolArgs: Record<string, unknown>, confirmed = false) => {
-      if (TENANT_AGENT_TOOLS.has(name)) {
-        if (wiring.tenant === null) return null;
-        if (GATED_TOOLS.has(name) && !confirmed) {
-          const gateContext = wiring.context(principal);
-          if (gateContext === null) return null;
-          const held = gateConfirmTier(name, toolArgs, gateContext);
-          if (held !== null) return held;
-        }
-        return await wiring.tenant.invoke(confirmed ? { ...principal, ownerConfirmed: true } : principal, name, toolArgs);
-      }
-      const base = wiring.context(principal);
-      return base === null ? null : await executeControlTool(name, toolArgs, confirmed ? { ...base, ownerConfirmed: true } : base);
-    };
+    const run = (name: string, toolArgs: Record<string, unknown>, confirmed = false) =>
+      dispatchChangeTool(wiring, principal, name, toolArgs, confirmed ? {} : undefined);
     const codeOf = (outcome: { isError: boolean; payload: unknown }): string | undefined =>
       outcome.isError && typeof outcome.payload === "object" && outcome.payload !== null && typeof (outcome.payload as { code?: unknown }).code === "string" ? (outcome.payload as { code: string }).code : undefined;
     const messageOf = (outcome: { payload: unknown }): string =>
@@ -8710,11 +8689,7 @@ export class PersonalToolsService implements PersonalHttpService {
       if (!holds) { this.#selfApprovals.markUndoStale(changeId); return fail("CONFLICT"); }
     }
     try {
-      if (TENANT_AGENT_TOOLS.has(undo.tool)) outcome = wiring!.tenant === null ? null : await wiring!.tenant.invoke({ ...principal, ownerConfirmed: true }, undo.tool, undo.args);
-      else {
-        const base = wiring!.context(principal);
-        outcome = base === null ? null : await executeControlTool(undo.tool, undo.args, { ...base, ownerConfirmed: true });
-      }
+      outcome = await dispatchChangeTool(wiring, principal, undo.tool, undo.args, {});
     } catch { return fail("UNAVAILABLE"); }
     if (outcome === null) return fail("UNAVAILABLE");
     if (!outcome.isError) {
