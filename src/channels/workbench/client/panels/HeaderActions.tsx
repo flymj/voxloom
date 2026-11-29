@@ -134,7 +134,7 @@ export function HeaderActions({ loops, loopsOpen, onToggleLoops, activity, activ
         )}
       </div>
       {dialog === "share" && agent && <ShareDialogHost agentId={agent.agentId} name={agent.displayName} onClose={close} />}
-      {dialog === "consent" && consultable && <ConsentDialogHost sharedRef={agent.agentId} name={agent.displayName} owner={agent.ownerDisplayName} onSaved={consent.set} onClose={close} />}
+      {dialog === "consent" && consultable && <ConsentDialogHost sharedRef={agent.agentId} name={agent.displayName} owner={agent.ownerDisplayName} load={consent.load} onSaved={consent.refresh} onClose={close} />}
       {dialog === "room" && agent?.isRoom && <RoomDialogHost room={agent} onClose={close} />}
     </>
   );

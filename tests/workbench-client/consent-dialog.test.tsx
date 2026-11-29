@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { act } from "react";
 
-import { directAgent, callOf } from "../helpers/workbench-client-fixtures.ts";
+import { ALICE, directAgent, callOf, sessionOf } from "../helpers/workbench-client-fixtures.ts";
 import { openPanels, submitTwice, type Panels, type Route } from "../helpers/workbench-client-panels.tsx";
 import { useClientDom } from "../helpers/workbench-client-app.tsx";
 
@@ -9,9 +9,9 @@ const app = useClientDom();
 const REF = "shared:owner-1:lead";
 const shared = { ...directAgent(REF, "共享助手"), shared: true, ownerDisplayName: "Olive", sourceAgentId: "lead", ownerAccountId: "owner-1", capabilityPacks: [] } as never;
 const CONFIG = { agents: [{ agentId: "m1", name: "写作助手", specialty: "写作", allowed: true }, { agentId: "m2", name: "数据助手", allowed: false }], revision: 3 };
-const consent = (over: { get?: () => Response; put?: (body: unknown) => Response | Promise<Response> } = {}): Route => (call) => {
+const consent = (over: { get?: (call: Parameters<Route>[0]) => Response | Promise<Response>; put?: (body: unknown) => Response | Promise<Response> } = {}): Route => (call) => {
   if (!call.path.endsWith(`/shares/consent/${encodeURIComponent(REF)}`)) return undefined;
-  return call.method === "PUT" ? (over.put ?? (() => Response.json(CONFIG)))(call.body) : (over.get ?? (() => Response.json(CONFIG)))();
+  return call.method === "PUT" ? (over.put ?? (() => Response.json(CONFIG)))(call.body) : (over.get ?? (() => Response.json(CONFIG)))(call);
 };
 const action = (o: Panels) => o.$('[data-action-key="consent"]');
 const dialog = (o: Panels) => o.$('[role="dialog"]');
@@ -49,7 +49,8 @@ describe("the dialog", () => {
   test("saving PUTs exactly the ticked Agents, closes, and the header shows the new count", async () => {
     const bodies: unknown[] = [];
     const saved = { agents: CONFIG.agents.map((agent) => ({ ...agent, allowed: true })), revision: 4 };
-    const o = await open([consent({ put: (body) => { bodies.push(body); return Response.json(saved); } })]);
+    let current = CONFIG;
+    const o = await open([consent({ get: () => Response.json(current), put: (body) => { bodies.push(body); current = saved; return Response.json(saved); } })]);
     await o.click(action(o));
     await o.click(rows(o)[1]!);
     await submitTwice(app, o.$('form[role="dialog"]')!);
@@ -58,11 +59,12 @@ describe("the dialog", () => {
     expect(action(o)!.textContent).toBe("我的 Agent · 2");
   });
 
-  test("save receipts update the header by revision and leave a newer editor open", async () => {
+  test("saving refreshes the header and leaves a newer editor open", async () => {
     const first = Promise.withResolvers<Response>();
     const second = Promise.withResolvers<Response>();
     let writes = 0;
-    const o = await open([consent({ put: () => ++writes === 1 ? first.promise : second.promise })]);
+    let current = CONFIG;
+    const o = await open([consent({ get: () => Response.json(current), put: () => ++writes === 1 ? first.promise : second.promise })]);
     await o.click(action(o));
     await o.click(o.byText('[role="dialog"] button', "保存"));
     await o.click(o.byText('[role="dialog"] button', "取消"));
@@ -71,9 +73,8 @@ describe("the dialog", () => {
     await o.click(o.byText('[role="dialog"] button', "取消"));
     await o.click(action(o));
 
-    await act(async () => {
-      second.resolve(Response.json({ agents: CONFIG.agents.map((agent) => ({ ...agent, allowed: true })), revision: 5 }));
-    });
+    current = { agents: CONFIG.agents.map((agent) => ({ ...agent, allowed: true })), revision: 5 };
+    await act(async () => { second.resolve(Response.json(current)); });
     expect(action(o)!.textContent).toBe("我的 Agent · 2");
     expect(dialog(o)).not.toBeNull();
     await act(async () => { first.resolve(Response.json({ ...CONFIG, revision: 4 })); });
@@ -81,9 +82,132 @@ describe("the dialog", () => {
     expect(dialog(o)).not.toBeNull();
   });
 
+  test("a zero-revision save refreshes the count and supersedes an older GET", async () => {
+    const initial = Promise.withResolvers<Response>();
+    const receipt = Promise.withResolvers<Response>();
+    const invalidated = { agents: CONFIG.agents.map((agent) => ({ ...agent, allowed: false })), revision: 0 };
+    let reads = 0;
+    let current = CONFIG;
+    const o = await open([consent({
+      get: () => ++reads === 1 ? initial.promise : Response.json(current),
+      put: () => receipt.promise,
+    })]);
+    await o.click(action(o));
+    expect(action(o)!.textContent).toBe("我的 Agent · 1");
+    await o.click(o.byText('[role="dialog"] button', "保存"));
+    current = invalidated;
+    await act(async () => { receipt.resolve(Response.json(invalidated)); });
+    expect(dialog(o)).toBeNull();
+    expect(action(o)!.textContent).toBe("我的 Agent · 0");
+
+    await act(async () => { initial.resolve(Response.json(CONFIG)); });
+    expect(action(o)!.textContent).toBe("我的 Agent · 0");
+  });
+
+  test("a late pre-invalidation save receipt cannot restore consent", async () => {
+    const first = Promise.withResolvers<Response>();
+    const second = Promise.withResolvers<Response>();
+    const invalidated = { agents: CONFIG.agents.map((agent) => ({ ...agent, allowed: false })), revision: 0 };
+    let current = CONFIG;
+    let writes = 0;
+    const o = await open([consent({
+      get: () => Response.json(current),
+      put: () => ++writes === 1 ? first.promise : second.promise,
+    })]);
+    await o.click(action(o));
+    await o.click(o.byText('[role="dialog"] button', "保存"));
+    await o.click(o.byText('[role="dialog"] button', "取消"));
+    await o.click(action(o));
+    await o.click(o.byText('[role="dialog"] button', "保存"));
+    current = invalidated;
+    await act(async () => { second.resolve(Response.json(invalidated)); });
+    expect(action(o)!.textContent).toBe("我的 Agent · 0");
+
+    await act(async () => { first.resolve(Response.json({ ...CONFIG, revision: 4 })); });
+    expect(action(o)!.textContent).toBe("我的 Agent · 0");
+  });
+
+  test("switching accounts on the same shared Agent drops earlier reads and saves", async () => {
+    const oldRead = Promise.withResolvers<Response>();
+    const oldReceipt = Promise.withResolvers<Response>();
+    const newRead = Promise.withResolvers<Response>();
+    const invalidated = { agents: CONFIG.agents.map((agent) => ({ ...agent, allowed: false })), revision: 0 };
+    let reads = 0;
+    const o = await open([consent({
+      get: (call) => {
+        reads++;
+        if (call.headers["x-voxloom-account-id"] === "bob") return newRead.promise;
+        return reads === 1 ? oldRead.promise : Response.json(CONFIG);
+      },
+      put: () => oldReceipt.promise,
+    })]);
+    await o.click(action(o));
+    expect(action(o)!.textContent).toBe("我的 Agent · 1");
+    await o.click(o.byText('[role="dialog"] button', "保存"));
+    await o.click(o.byText('[role="dialog"] button', "取消"));
+    await act(async () => {
+      o.context.dispatch({ type: "session/loaded", session: sessionOf([shared], { user: { ...ALICE, userId: "bob" } }) });
+    });
+    expect(action(o)!.textContent).toBe("我的 Agent");
+    expect(o.to(`/shares/consent/${encodeURIComponent(REF)}`, "GET").at(-1)?.headers["x-voxloom-account-id"]).toBe("bob");
+
+    await act(async () => { newRead.resolve(Response.json(invalidated)); });
+    expect(action(o)!.textContent).toBe("我的 Agent · 0");
+    const beforeStaleResponses = reads;
+    await act(async () => {
+      oldRead.resolve(Response.json(CONFIG));
+      oldReceipt.resolve(Response.json({ code: "account_changed" }, { status: 409 }));
+    });
+    expect(reads).toBe(beforeStaleResponses);
+    expect(action(o)!.textContent).toBe("我的 Agent · 0");
+  });
+
+  test("a failed read after saving clears the obsolete count and opening the editor retries", async () => {
+    const invalidated = { agents: CONFIG.agents.map((agent) => ({ ...agent, allowed: false })), revision: 0 };
+    let state: "configured" | "unavailable" | "invalidated" = "configured";
+    const o = await open([consent({
+      get: () => state === "unavailable" ? Response.json({}, { status: 503 }) : Response.json(state === "configured" ? CONFIG : invalidated),
+      put: () => {
+        state = "unavailable";
+        return Response.json(invalidated);
+      },
+    })]);
+    await o.click(action(o));
+    await o.click(o.byText('[role="dialog"] button', "保存"));
+    expect(dialog(o)).toBeNull();
+    expect(action(o)!.textContent).toBe("我的 Agent");
+
+    state = "invalidated";
+    await o.click(action(o));
+    expect(action(o)!.textContent).toBe("我的 Agent · 0");
+    expect(rows(o).map((row) => row.getAttribute("aria-checked"))).toEqual(["false", "false"]);
+  });
+
+  for (const status of [401, 409]) test(`a superseded header GET with ${status} preserves the current session`, async () => {
+    const stale = Promise.withResolvers<Response>();
+    let reads = 0;
+    const o = await open([consent({
+      get: () => ++reads === 1 ? stale.promise : Response.json(CONFIG),
+    })]);
+    await o.click(action(o));
+    expect(dialog(o)).not.toBeNull();
+    await act(async () => { stale.resolve(Response.json({ code: "account_changed" }, { status })); });
+    expect(o.context.getState().auth.phase).toBe("signed-in");
+    expect(action(o)!.textContent).toBe("我的 Agent · 1");
+    expect(dialog(o)).not.toBeNull();
+  });
+
   test("turning every Agent off is saved as an empty choice", async () => {
     const bodies: unknown[] = [];
-    const o = await open([consent({ put: (body) => { bodies.push(body); return Response.json({ agents: CONFIG.agents.map((agent) => ({ ...agent, allowed: false })), revision: 4 }); } })]);
+    let current = CONFIG;
+    const o = await open([consent({
+      get: () => Response.json(current),
+      put: (body) => {
+        bodies.push(body);
+        current = { agents: CONFIG.agents.map((agent) => ({ ...agent, allowed: false })), revision: 4 };
+        return Response.json(current);
+      },
+    })]);
     await o.click(action(o));
     await o.click(rows(o)[0]!);
     await o.click(o.byText('[role="dialog"] button', "保存"));

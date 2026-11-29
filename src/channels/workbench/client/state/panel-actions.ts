@@ -15,15 +15,17 @@ export async function saveShare(context: ActionContext, agentId: string, choice:
 const consentPath = (sharedRef: string) => `/shares/consent/${encodeURIComponent(sharedRef)}`;
 
 /** Which of the signed-in account's own Agents the shared Agent `sharedRef` may consult. */
-export function loadConsent(context: ActionContext, sharedRef: string): Promise<ConsentConfig> {
-  return context.api.request<ConsentConfig>(consentPath(sharedRef));
+export function loadConsent(context: ActionContext, sharedRef: string, isCurrent: () => boolean): Promise<ConsentConfig> {
+  return context.api.request<ConsentConfig>(consentPath(sharedRef), { isCurrent });
 }
 
-export async function saveConsent(context: ActionContext, sharedRef: string, agentIds: string[]): Promise<ConsentConfig> {
-  const generation = context.getState().generation;
-  const saved = await context.api.request<ConsentConfig>(consentPath(sharedRef), { method: "PUT", body: { agentIds } });
-  guard(context, generation);
-  return saved;
+export async function saveConsent(context: ActionContext, sharedRef: string, agentIds: string[]): Promise<void> {
+  const accountId = context.getState().auth.user?.userId;
+  await context.api.request(consentPath(sharedRef), {
+    method: "PUT",
+    body: { agentIds },
+    isCurrent: () => context.getState().auth.user?.userId === accountId,
+  });
 }
 
 /** The room as the roster editor needs it. */
