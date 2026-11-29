@@ -11,7 +11,9 @@ REMOTE_AERIE_BIN="${VOXLOOM_REMOTE_AERIE_BIN:-/home/flymj/bin/aerie}"
 REMOTE_DATA_DIR="${VOXLOOM_REMOTE_DATA_DIR:-/home/flymj/.voxloom/data}"
 REMOTE_BACKUP_ROOT="${VOXLOOM_REMOTE_BACKUP_ROOT:-${REMOTE_DATA_DIR}/backups}"
 REMOTE_TMPDIR="${VOXLOOM_REMOTE_TMPDIR:-/home/flymj/tmp}"
-BUN_VERSION="${VOXLOOM_BUILD_BUN_VERSION:-1.3.14}"
+manifest_path="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/package.json"
+default_bun_version="$(bun -e 'const pin = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).packageManager; if (typeof pin !== "string" || !/^bun@[0-9]+\.[0-9]+\.[0-9]+$/.test(pin)) throw new Error("VoxLoom packageManager must pin an exact Bun version"); process.stdout.write(pin.slice(4));' "$manifest_path")"
+BUN_VERSION="${VOXLOOM_BUILD_BUN_VERSION:-$default_bun_version}"
 # Use an independent clean checkout through VOXLOOM_REMOTE_AERIE_DIR when the
 # operator checkout has untracked work. Never clean/reset that checkout.
 PIN_AERIE="${VOXLOOM_DEPLOY_AERIE_REVISION:-dd6fbbf46f69f1259a25f4190c267e91229df8d2}"
@@ -23,6 +25,11 @@ info() { printf '\033[1;34m[deploy]\033[0m %s\n' "$*"; }
 info "target: ${REMOTE_USER}@${REMOTE_HOST}:${REMOTE_DIR}"
 
 info "step 1/7 — local verify"
+local_bun_version="$(bun --version)"
+if test "$local_bun_version" != "$BUN_VERSION"; then
+  printf 'Deployment requires Bun %s on PATH for local verification (found %s).\n' "$BUN_VERSION" "$local_bun_version" >&2
+  exit 1
+fi
 # The candidate embeds the Runtime revision it was built from, so the revisions
 # in place while verify runs are the only ones this deploy may ship.
 if test -n "${VOXLOOM_RUNTIME_SOURCE_ROOT:-}"; then

@@ -2,6 +2,7 @@
   "name": "voxloom",
   "version": "0.1.7",
   "private": true,
+  "packageManager": "bun@1.3.14",
   "type": "module",
   "bin": {
     "voxloom": "src/main.ts"

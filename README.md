@@ -23,7 +23,13 @@ explicit confirmation activates them.
 
 ## Build, install, and release
 
-Compile one self-contained binary (Bun is not required on the target machine):
+Use Bun **1.3.14** from `package.json` for dependency installation, verification,
+and release builds. Remote deployment uses the same pin by default. If
+`VOXLOOM_BUILD_BUN_VERSION` is set for deployment, put the matching Bun on
+`PATH` for local verification.
+
+The build produces a self-contained binary. The target machine can run it
+without installing Bun.
 
 ```bash
 bun install --frozen-lockfile
@@ -32,6 +38,11 @@ bun run typecheck
 bun run compile                 # writes dist/voxloom for this host
 VOXLOOM_BUILD_TARGET=bun-linux-x64 bun run compile   # dist/voxloom-linux-x64
 ```
+
+After changing browser assets, run `bun run console:build`,
+`bun run workbench-ime:build`, or `bun run workbench-client:build` as applicable
+with the pinned Bun. Compilation rebuilds and checks all three bundles
+byte-for-byte against the committed assets.
 
 Executor env: a personal-tool approval or account wait parks the run (no held executor slot) whenever the Runtime advertises `personal_authority_resume`; set `VOXLOOM_PERSONAL_AUTHORITY_PARK=0` on the executor to force the older hold path.
 
