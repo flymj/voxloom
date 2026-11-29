@@ -13,16 +13,17 @@ import {
   type ImagegenQuality,
 } from "../config/imagegen-provisions.ts";
 import { ok, toolError, type ToolOutcome } from "./catalog.ts";
+import {
+  checkTargetProviderArgs, clipProviderText as clip, invalidProviderArgument as bad, isProviderId,
+  parseProviderRevision, PROVIDER_ID_ERROR, PROVIDER_SECRET_ARG_KEY, validateProviderBaseUrl,
+} from "./provider-arguments.ts";
 import type { ControlProposal } from "./execute.ts";
 import type { PlatformPort } from "./operator-tools.ts";
 
-const PROVIDER_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
 const SIZE_RE = /^(?:auto|1k|2k|4k|1:1|16:9|9:16|4:3|3:4|\d{3,4}[x*]\d{3,4})$/iu;
-const SECRET_ARG_KEY = /^(?:api[_-]?key|secret|token|bearer[_-]?token|password)$/iu;
 
 const ADD_ALLOWED = ["providerId", "label", "adapter", "baseUrl", "models", "defaultModel", "size", "quality", "watermark", "setDefault"];
 const UPDATE_ALLOWED = ["providerId", "label", "adapter", "baseUrl", "models", "defaultModel", "size", "quality", "watermark", "setDefault", "revision"];
-const TARGET_ALLOWED = ["providerId", "revision"];
 const DEFAULT_ALLOWED = ["providerId", "model"];
 
 const ADAPTER_LABELS: Record<ImagegenAdapterKind, string> = {
@@ -31,26 +32,6 @@ const ADAPTER_LABELS: Record<ImagegenAdapterKind, string> = {
   gemini: "Google Gemini / Imagen",
   "qwen-image-chat": "Qwen Image Chat",
 };
-
-const clip = (value: string, max: number): string => {
-  const chars = Array.from(value.replace(/[\u0000-\u001f\u007f-\u009f]/gu, " ").trim());
-  return chars.length > max ? `${chars.slice(0, max).join("")}…` : chars.join("");
-};
-const bad = (message: string): { ok: false; error: ToolOutcome } => ({ ok: false, error: toolError("invalid_arguments", message) });
-
-function validateBaseUrl(raw: unknown): { ok: true; value: string } | { ok: false; error: ToolOutcome } {
-  if (typeof raw !== "string" || raw.trim() === "" || raw.length > 2000) return bad("baseUrl must be 1-2000 characters.");
-  let url: URL;
-  try {
-    url = new URL(raw.trim());
-  } catch {
-    return bad("baseUrl must be an http or https URL.");
-  }
-  if (url.protocol !== "http:" && url.protocol !== "https:") return bad("baseUrl must be an http or https URL.");
-  if (url.username !== "" || url.password !== "") return bad("baseUrl must not contain credentials; the API key is entered when you approve.");
-  if (url.hash !== "") return bad("baseUrl must not contain a fragment.");
-  return { ok: true, value: raw.trim() };
-}
 
 function parseModels(raw: unknown): { ok: true; value: string[] } | { ok: false; error: ToolOutcome } {
   if (!Array.isArray(raw) || raw.length < 1 || raw.length > 64) {
@@ -83,12 +64,6 @@ function parseQuality(raw: unknown): { ok: true; value: ImagegenQuality | undefi
   return { ok: true, value: raw as ImagegenQuality };
 }
 
-function parseRevision(raw: unknown): { ok: true; value: number | undefined } | { ok: false; error: ToolOutcome } {
-  if (raw === undefined) return { ok: true, value: undefined };
-  if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 1) return bad("revision must be a positive integer.");
-  return { ok: true, value: raw };
-}
-
 export interface AddImagegenProviderArgs {
   providerId: string;
   label: string;
@@ -108,14 +83,14 @@ export function checkAddImagegenProviderArgs(
   const unknown = Object.keys(args).find((key) => !ADD_ALLOWED.includes(key));
   if (unknown !== undefined) return bad(`${clip(unknown, 40)} is not an argument of add_imagegen_provider.`);
   const { providerId, label, adapter, baseUrl, models, defaultModel, size, quality, watermark, setDefault } = args;
-  if (typeof providerId !== "string" || !PROVIDER_ID.test(providerId)) {
-    return bad("providerId must be 1-128 characters from A-Z a-z 0-9 . _ -, starting with a letter or digit.");
+  if (!isProviderId(providerId)) {
+    return bad(PROVIDER_ID_ERROR);
   }
   if (typeof label !== "string" || label.trim() === "" || label.length > 200) return bad("label must be 1-200 characters.");
   if (!(IMAGEGEN_ADAPTERS as readonly unknown[]).includes(adapter)) {
     return bad(`adapter must be one of ${IMAGEGEN_ADAPTERS.join(", ")}.`);
   }
-  const checkedUrl = validateBaseUrl(baseUrl);
+  const checkedUrl = validateProviderBaseUrl(baseUrl);
   if (!checkedUrl.ok) return checkedUrl;
   const checkedModels = parseModels(models);
   if (!checkedModels.ok) return checkedModels;
@@ -245,7 +220,7 @@ export interface UpdateImagegenProviderArgs {
 export function checkUpdateImagegenProviderArgs(
   args: Record<string, unknown>,
 ): { ok: true; value: UpdateImagegenProviderArgs } | { ok: false; error: ToolOutcome } {
-  const secretKey = Object.keys(args).find((key) => SECRET_ARG_KEY.test(key));
+  const secretKey = Object.keys(args).find((key) => PROVIDER_SECRET_ARG_KEY.test(key));
   if (secretKey !== undefined) {
     return {
       ok: false,
@@ -255,8 +230,8 @@ export function checkUpdateImagegenProviderArgs(
   const unknown = Object.keys(args).find((key) => !UPDATE_ALLOWED.includes(key));
   if (unknown !== undefined) return bad(`${clip(unknown, 40)} is not an argument of update_imagegen_provider.`);
   const { providerId, label, adapter, baseUrl, models, defaultModel, size, quality, watermark, setDefault, revision } = args;
-  if (typeof providerId !== "string" || !PROVIDER_ID.test(providerId)) {
-    return bad("providerId must be 1-128 characters from A-Z a-z 0-9 . _ -, starting with a letter or digit.");
+  if (!isProviderId(providerId)) {
+    return bad(PROVIDER_ID_ERROR);
   }
   let cleanLabel: string | undefined;
   if (label !== undefined) {
@@ -270,7 +245,7 @@ export function checkUpdateImagegenProviderArgs(
   }
   let cleanUrl: string | undefined;
   if (baseUrl !== undefined) {
-    const checkedUrl = validateBaseUrl(baseUrl);
+    const checkedUrl = validateProviderBaseUrl(baseUrl);
     if (!checkedUrl.ok) return checkedUrl;
     cleanUrl = checkedUrl.value;
   }
@@ -293,7 +268,7 @@ export function checkUpdateImagegenProviderArgs(
   if (!checkedQuality.ok) return checkedQuality;
   if (watermark !== undefined && typeof watermark !== "boolean") return bad("watermark must be a boolean.");
   if (setDefault !== undefined && typeof setDefault !== "boolean") return bad("setDefault must be a boolean.");
-  const checkedRevision = parseRevision(revision);
+  const checkedRevision = parseProviderRevision(revision);
   if (!checkedRevision.ok) return checkedRevision;
 
   if (
@@ -421,23 +396,11 @@ export async function executeUpdateImagegenProvider(
   });
 }
 
-function checkTargetArgs(args: Record<string, unknown>, toolName: string): { ok: true; value: { providerId: string; revision?: number } } | { ok: false; error: ToolOutcome } {
-  const unknown = Object.keys(args).find((key) => !TARGET_ALLOWED.includes(key));
-  if (unknown !== undefined) return bad(`${clip(unknown, 40)} is not an argument of ${toolName}.`);
-  const { providerId, revision } = args;
-  if (typeof providerId !== "string" || !PROVIDER_ID.test(providerId)) {
-    return bad("providerId must be 1-128 characters from A-Z a-z 0-9 . _ -, starting with a letter or digit.");
-  }
-  const checkedRevision = parseRevision(revision);
-  if (!checkedRevision.ok) return checkedRevision;
-  return { ok: true, value: { providerId, ...(checkedRevision.value === undefined ? {} : { revision: checkedRevision.value }) } };
-}
-
 export function rotateImagegenProviderKeyProposal(
   args: Record<string, unknown>,
   platform: PlatformPort | undefined,
 ): ToolOutcome | ControlProposal {
-  const checked = checkTargetArgs(args, "rotate_imagegen_provider_key");
+  const checked = checkTargetProviderArgs(args, "rotate_imagegen_provider_key");
   if (!checked.ok) return checked.error;
   const existing = platform?.imagegenProviderDetail?.(checked.value.providerId) ?? null;
   if (existing === null) return toolError("not_found", `Imagegen provider ${checked.value.providerId} not found.`);
@@ -461,7 +424,7 @@ export async function executeRotateImagegenProviderKey(
   platform: PlatformPort,
 ): Promise<ToolOutcome> {
   if (!platform.rotateImagegenProviderKey) return toolError("unavailable", "Image generation management is unavailable.");
-  const checked = checkTargetArgs(args, "rotate_imagegen_provider_key");
+  const checked = checkTargetProviderArgs(args, "rotate_imagegen_provider_key");
   if (!checked.ok) return checked.error;
   const apiKey = ownerFields.apiKey;
   if (typeof apiKey !== "string" || apiKey.trim() === "") return toolError("fields_required", "apiKey is required.");
@@ -487,7 +450,7 @@ export async function executeRemoveImagegenProvider(
   platform: PlatformPort,
 ): Promise<ToolOutcome> {
   if (!platform.removeImagegenProvider) return toolError("unavailable", "Image generation management is unavailable.");
-  const checked = checkTargetArgs(args, "remove_imagegen_provider");
+  const checked = checkTargetProviderArgs(args, "remove_imagegen_provider");
   if (!checked.ok) return checked.error;
   const existing = platform.imagegenProviderDetail?.(checked.value.providerId) ?? null;
   if (existing === null) return toolError("not_found", `Imagegen provider ${checked.value.providerId} not found.`);
@@ -538,7 +501,7 @@ export async function executeSetDefaultImagegen(
   }
   let resolvedModel = model;
   if (providerId !== undefined) {
-    if (!PROVIDER_ID.test(providerId)) return toolError("invalid_arguments", "Invalid providerId.");
+    if (!isProviderId(providerId)) return toolError("invalid_arguments", "Invalid providerId.");
     const existing = platform.imagegenProviderDetail?.(providerId) ?? null;
     if (existing === null) return toolError("not_found", `Imagegen provider ${providerId} not found.`);
     resolvedModel = model ?? existing.defaultModel;

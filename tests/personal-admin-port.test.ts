@@ -348,6 +348,31 @@ test("an owner-interactive chat door turns create/delete into lifecycle proposal
   expect(await port.invoke("delete_agent", { ref: "alice/current", expectedRevision: 2 }, signal())).toMatchObject({ ok: false, code: "agent_in_use" });
 });
 
+test("create_agent preflight and frozen proposal share flat-over-nested configuration precedence", async () => {
+  const previews: unknown[] = [];
+  const { port, log } = harness({
+    ownerInteractive: true,
+    tenant: {
+      async invoke(_principal, _name, args) {
+        previews.push(args.configuration);
+        return ok({ dryRun: true, valid: true });
+      },
+    },
+  });
+  const configuration = {
+    thinkingEffort: "low", backupModelId: "old-backup",
+    limits: { maxConcurrentTasks: 2 }, discloseCodePaths: true,
+  };
+  const expected = { ...configuration, thinkingEffort: "auto", backupModelId: null, discloseCodePaths: false };
+  const result = await port.invoke("create_agent", {
+    name: "Fresh", idempotencyKey: "create", configuration,
+    thinkingEffort: "auto", backupModelId: null, discloseCodePaths: false,
+  }, signal());
+  expect(result).toMatchObject({ ok: true, payload: { status: "awaiting_user_approval" } });
+  expect(previews).toEqual([expected]);
+  expect(log.confirms[0]?.change.patch).toEqual({ name: "Fresh", ...expected });
+});
+
 test("create_agent refuses invalid fields upfront before proposing to the owner, with the tenant's reason and next steps", async () => {
   const tenant: TenantToolClient = {
     async invoke(_p, name, args) {

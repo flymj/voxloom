@@ -1,3 +1,4 @@
+import { agentConfiguration } from "./agent-configuration.ts";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { AdminService } from "../admin/admin-service.ts";
@@ -39,25 +40,6 @@ export async function executeTenantAgentTool(name: string, args: Record<string, 
   } catch (error) {
     return tenantError(error);
   }
-}
-
-const AGENT_CONFIGURATION_KEYS = [
-  "serviceProfile", "knowloomKbs", "mcpServers", "workspaceDirectories", "limits", "continuousTask",
-  "discloseKnowledgeSources", "discloseCodePaths", "thinkingEffort", "memoryModelId", "backupModelId",
-] as const;
-function agentConfiguration(args: Record<string, unknown>, includeSkills: boolean): Record<string, unknown> {
-  const nested = typeof args.configuration === "object" && args.configuration !== null && !Array.isArray(args.configuration)
-    ? args.configuration as Record<string, unknown> : null;
-  const patch: Record<string, unknown> = {};
-  for (const key of AGENT_CONFIGURATION_KEYS) {
-    if (args[key] !== undefined) patch[key] = args[key];
-    else if (nested !== null && nested[key] !== undefined) patch[key] = nested[key];
-  }
-  if (includeSkills) {
-    if (args.skills !== undefined) patch.skills = args.skills;
-    else if (nested !== null && nested.skills !== undefined) patch.skills = nested.skills;
-  }
-  return patch;
 }
 
 /** What to do about a refused field, for the caller that has to fix its request. Host text, addressed to an Agent. */
@@ -141,7 +123,7 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
       version: 1, name: displayName, model: model ?? null, instructions: instructions ?? null,
       access: access ?? null, a2aPublished: a2aPublished ?? null,
       // Configuration is part of the request: reusing a key with different settings is a conflict, never a silent replay.
-      configuration: agentConfiguration(args, false),
+      configuration: agentConfiguration(args),
     })).digest("hex");
     const reconciliation = () => toolError("idempotency_reconciliation_required", "The prior outcome or request is unknown; reconcile this key before creating another Agent.");
     const dryRun = optionalBoolean(args.dryRun, "dryRun") === true;
@@ -169,7 +151,7 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
       ...(instructions === undefined ? {} : { instructions }),
       ...(access === undefined ? {} : { pzoneAccess: access }),
       ...(a2aPublished === undefined ? {} : { a2aPublished }),
-      ...agentConfiguration(args, dryRun),
+      ...agentConfiguration(args, { includeSkills: dryRun }),
     };
     const resolved = await applyAgentModelDefault(fields, { provisionsRoot: deps.provisionsRoot, loadCatalog: async () => await deps.admin.modelConfig() });
     // dryRun: every check the create would run, each field on its own, nothing claimed or written. The answer says which fields would be
@@ -217,7 +199,7 @@ async function executeTenantAgentToolInner(name: string, args: Record<string, un
     }
     const a2aPublished = optionalBoolean(args.a2aPublished, "a2aPublished");
     const enabled = optionalBoolean(args.enabled, "enabled");
-    const configuration = agentConfiguration(args, true);
+    const configuration = agentConfiguration(args, { includeSkills: true });
     // Under OpenAI strict tool schemas, nullable optional fields (thinkingEffort, backupModelId, memoryModelId)
     // are always emitted as null when untouched. Treat null-only placeholders as omitted on pure enabled toggles.
     const hasEffectiveConfiguration = enabled !== undefined
