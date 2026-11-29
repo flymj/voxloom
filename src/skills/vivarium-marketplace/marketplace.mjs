@@ -27,6 +27,14 @@ function relativePath(value) {
   return cleaned;
 }
 
+function validateSearchFields(record) {
+  for (const field of ["aliases", "taskWords"]) {
+    if (record[field] !== undefined && (!Array.isArray(record[field]) || record[field].some(v => typeof v !== "string"))) {
+      throw new Error("Invalid marketplace search metadata");
+    }
+  }
+}
+
 function parseCatalog(bytes) {
   const catalog = JSON.parse(bytes.toString("utf8"));
   if (catalog?.schemaVersion !== 1 || !Array.isArray(catalog.packages)) throw new Error("Unsupported Vivarium catalog");
@@ -37,6 +45,17 @@ function parseCatalog(bytes) {
       throw new Error("Invalid or duplicate marketplace package");
     }
     relativePath(pkg.path);
+    validateSearchFields(pkg);
+    const entries = new Set();
+    for (const entry of pkg.entries) {
+      if (entries.has(entry.entryId)) throw new Error("Duplicate marketplace entry");
+      entries.add(entry.entryId);
+      validateSearchFields(entry);
+      if (entry.installPath !== undefined) relativePath(entry.installPath);
+    }
+    if (pkg.components !== undefined && (!Array.isArray(pkg.components) || pkg.components.some(c => typeof c !== "string"))) {
+      throw new Error("Invalid marketplace components");
+    }
     seen.add(pkg.packageId);
   }
   return catalog;
@@ -52,16 +71,22 @@ async function readCatalog(source, cacheDir, refresh) {
     const catalog = parseCatalog(await git(store, ["show", revision + ":catalog.json"]));
     return { source, cacheDir, revision, catalog };
   };
-  if (!refresh) {
-    try { return await read(head); } catch { /* first use or missing cache */ }
-  }
+  const previous = await git(store, ["rev-parse", "--verify", head]).then(buf => buf.toString().trim(), () => "");
+  if (!refresh && previous) return read(previous);
   // Fetch into a unique ref so concurrent requests consume the revision they fetched.
   const ref = "refs/vivarium/fetch/" + randomUUID();
   try {
     await git(store, ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", source, "HEAD:" + ref]);
     const result = await read(ref);
-    await git(store, ["update-ref", head, result.revision]);
-    return result;
+    try {
+      await git(store, ["update-ref", head, result.revision, previous]);
+      return result;
+    } catch (error) {
+      // Another process may have published while this fetch was in flight.
+      const current = await read(head);
+      if (current.revision === previous) throw error;
+      return current;
+    }
   } finally {
     await git(store, ["update-ref", "-d", ref]).catch(() => {});
   }
