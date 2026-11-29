@@ -600,6 +600,16 @@ interface CodingTaskMessageEffectRow {
   updated_at: number;
 }
 
+interface CodingAttemptAdmission {
+  attempt: CodingTaskAttempt;
+  permission: CodingPermissionSnapshot;
+  spec: CodingTaskSpec;
+  references: CodingTaskReference[];
+  initialInput: CodingAttemptInput;
+  acceptanceDelivery: Extract<CodingTaskDelivery, { kind: "acceptance" }>;
+  scheduleAvailableAt: number;
+}
+
 export interface CodingAttemptScheduleIntentRecord {
   attemptId: string;
   installationId: string;
@@ -2782,15 +2792,8 @@ export class WorkspaceStore {
     return this.#bundleFromRow(row);
   }
 
-  admitCodingTaskAttempt(input: {
+  admitCodingTaskAttempt(input: CodingAttemptAdmission & {
     task: LogicalCodingTask;
-    attempt: CodingTaskAttempt;
-    permission: CodingPermissionSnapshot;
-    spec: CodingTaskSpec;
-    references: CodingTaskReference[];
-    initialInput: CodingAttemptInput;
-    acceptanceDelivery: Extract<CodingTaskDelivery, { kind: "acceptance" }>;
-    scheduleAvailableAt: number;
   }): { task: LogicalCodingTask; attempt: CodingTaskAttempt } {
     this.#assertOpen();
     assertCodingPermissionSnapshot(input.permission);
@@ -2831,16 +2834,7 @@ export class WorkspaceStore {
     ) {
       throw new Error("coding task attempt admission identity mismatch");
     }
-    for (const reference of input.references) {
-      const result = this.getCodingTaskResult(reference.resultId);
-      if (
-        result === null ||
-        result.resultDigest !== reference.resultDigest ||
-        reference.taskId !== this.getCodingTaskAttempt(result.attemptId)?.taskId
-      ) {
-        throw new Error("coding task reference does not match an immutable result");
-      }
-    }
+    this.#assertCodingAttemptReferences(input.references);
     const existingTask = this.getLogicalCodingTask(input.task.taskId);
     if (existingTask !== null) {
       const existingAttempt = this.getCodingTaskAttempt(input.attempt.attemptId);
@@ -2857,66 +2851,7 @@ export class WorkspaceStore {
     }
     return this.#database.transaction(() => {
       this.#insertLogicalCodingTask(input.task);
-      this.#insertCodingTaskAttempt(input.attempt);
-      this.#database.query(
-        `INSERT INTO coding_permission_snapshots(
-           permission_snapshot_id,attempt_id,snapshot_json,snapshot_digest
-         ) VALUES(?,?,?,?)`,
-      ).run(
-        input.permission.permissionSnapshotId,
-        input.permission.attemptId,
-        JSON.stringify(input.permission),
-        input.permission.snapshotDigest,
-      );
-      this.#database.query(
-        `INSERT INTO coding_task_specs(task_spec_id,attempt_id,spec_json,spec_digest)
-         VALUES(?,?,?,?)`,
-      ).run(
-        input.spec.taskSpecId,
-        input.spec.attemptId,
-        JSON.stringify(input.spec),
-        input.spec.specDigest,
-      );
-      for (const [index, reference] of input.references.entries()) {
-        this.#database.query(
-          `INSERT INTO coding_task_references(
-             attempt_id,ordinal,task_id,result_id,result_digest,projection_json
-           ) VALUES(?,?,?,?,?,?)`,
-        ).run(
-          input.attempt.attemptId,
-          index + 1,
-          reference.taskId,
-          reference.resultId,
-          reference.resultDigest,
-          JSON.stringify(reference),
-        );
-      }
-      this.#insertCodingAttemptInput(input.initialInput);
-      this.#insertCodingTaskDelivery(input.acceptanceDelivery);
-      this.#database.query(
-        `INSERT INTO coding_attempt_schedule_outbox(
-           attempt_id,installation_id,available_at,state,created_at,updated_at
-         ) VALUES(?,?,?,'pending',?,?)`,
-      ).run(
-        input.attempt.attemptId,
-        input.task.installationId,
-        input.scheduleAvailableAt,
-        input.task.createdAt,
-        input.task.createdAt,
-      );
-      this.#database.query(
-        `INSERT INTO coding_delivery_schedule_outbox(
-           delivery_id,attempt_id,installation_id,available_at,state,
-           created_at,updated_at
-         ) VALUES(?,?,?,?,'pending',?,?)`,
-      ).run(
-        input.acceptanceDelivery.deliveryId,
-        input.attempt.attemptId,
-        input.task.installationId,
-        input.acceptanceDelivery.updatedAt,
-        input.acceptanceDelivery.createdAt,
-        input.acceptanceDelivery.updatedAt,
-      );
+      this.#insertCodingAttemptAdmissionRows(input, input.task);
       return {
         task: this.getLogicalCodingTask(input.task.taskId)!,
         attempt: this.getCodingTaskAttempt(input.attempt.attemptId)!,
@@ -2924,17 +2859,10 @@ export class WorkspaceStore {
     }).immediate();
   }
 
-  admitCodingTaskContinuation(input: {
+  admitCodingTaskContinuation(input: CodingAttemptAdmission & {
     taskId: string;
     predecessorAttemptId: string;
     expectedPredecessorRevision: number;
-    attempt: CodingTaskAttempt;
-    permission: CodingPermissionSnapshot;
-    spec: CodingTaskSpec;
-    references: CodingTaskReference[];
-    initialInput: CodingAttemptInput;
-    acceptanceDelivery: Extract<CodingTaskDelivery, { kind: "acceptance" }>;
-    scheduleAvailableAt: number;
   }): { task: LogicalCodingTask; attempt: CodingTaskAttempt } {
     this.#assertOpen();
     this.#assertAttemptAdmissionContent(input);
@@ -2970,17 +2898,7 @@ export class WorkspaceStore {
         }
         return { task: this.getLogicalCodingTask(task.taskId)!, attempt: existing };
       }
-      for (const reference of input.references) {
-        const result = this.getCodingTaskResult(reference.resultId);
-        if (
-          result === null ||
-          result.resultDigest !== reference.resultDigest ||
-          reference.taskId !== this.getCodingTaskAttempt(result.attemptId)?.taskId
-        ) {
-          throw new Error("coding task reference does not match an immutable result");
-        }
-      }
-      this.#insertCodingTaskAttempt(input.attempt);
+      this.#assertCodingAttemptReferences(input.references);
       this.#insertCodingAttemptAdmissionRows(input);
       const changed = this.#database.query(
         `UPDATE coding_tasks_v2
@@ -4340,15 +4258,21 @@ export class WorkspaceStore {
     }
   }
 
-  #insertCodingAttemptAdmissionRows(input: {
-    attempt: CodingTaskAttempt;
-    permission: CodingPermissionSnapshot;
-    spec: CodingTaskSpec;
-    references: CodingTaskReference[];
-    initialInput: CodingAttemptInput;
-    acceptanceDelivery: Extract<CodingTaskDelivery, { kind: "acceptance" }>;
-    scheduleAvailableAt: number;
-  }): void {
+  #assertCodingAttemptReferences(references: readonly CodingTaskReference[]): void {
+    for (const reference of references) {
+      const result = this.getCodingTaskResult(reference.resultId);
+      if (
+        result === null ||
+        result.resultDigest !== reference.resultDigest ||
+        reference.taskId !== this.getCodingTaskAttempt(result.attemptId)?.taskId
+      ) {
+        throw new Error("coding task reference does not match an immutable result");
+      }
+    }
+  }
+
+  #insertCodingAttemptAdmissionRows(input: CodingAttemptAdmission, firstTask?: LogicalCodingTask): void {
+    this.#insertCodingTaskAttempt(input.attempt);
     this.#database.query(
       `INSERT INTO coding_permission_snapshots(
          permission_snapshot_id,attempt_id,snapshot_json,snapshot_digest
@@ -4384,11 +4308,23 @@ export class WorkspaceStore {
     }
     this.#insertCodingAttemptInput(input.initialInput);
     this.#insertCodingTaskDelivery(input.acceptanceDelivery);
-    this.#queueCodingAttemptScheduleIntent(
-      input.attempt.attemptId,
-      this.#identity.installationId,
-      input.scheduleAvailableAt,
-    );
+    const installationId = firstTask?.installationId ?? this.#identity.installationId;
+    if (firstTask === undefined) {
+      this.#queueCodingAttemptScheduleIntent(input.attempt.attemptId, installationId, input.scheduleAvailableAt);
+    } else {
+      // The initial task schedule starts with the task's creation time, even when it is available later.
+      this.#database.query(
+        `INSERT INTO coding_attempt_schedule_outbox(
+           attempt_id,installation_id,available_at,state,created_at,updated_at
+         ) VALUES(?,?,?,'pending',?,?)`,
+      ).run(
+        input.attempt.attemptId,
+        installationId,
+        input.scheduleAvailableAt,
+        firstTask.createdAt,
+        firstTask.createdAt,
+      );
+    }
     this.#database.query(
       `INSERT INTO coding_delivery_schedule_outbox(
          delivery_id,attempt_id,installation_id,available_at,state,
@@ -4397,7 +4333,7 @@ export class WorkspaceStore {
     ).run(
       input.acceptanceDelivery.deliveryId,
       input.attempt.attemptId,
-      this.#identity.installationId,
+      installationId,
       input.acceptanceDelivery.updatedAt,
       input.acceptanceDelivery.createdAt,
       input.acceptanceDelivery.updatedAt,

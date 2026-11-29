@@ -6,6 +6,7 @@ import { join } from "node:path";
 
 import type { CodingTaskRecord } from "../src/coding/task-model.ts";
 import {
+  attemptId,
   createCodingTaskResult,
   initialAttemptId,
   permissionSnapshotId,
@@ -45,11 +46,12 @@ function openStore(now = 100) {
   };
 }
 
-function admission(identity: { installationId: string }, taskId = "task-1") {
-  const firstAttemptId = initialAttemptId(taskId);
+function admission(identity: { installationId: string }, taskId = "task-1", continuesAttemptId: string | null = null) {
+  const attemptNumber = continuesAttemptId === null ? 1 : 2;
+  const currentAttemptId = attemptId(taskId, attemptNumber);
   const permissionWithoutDigest: Omit<CodingPermissionSnapshot, "snapshotDigest"> = {
-    permissionSnapshotId: permissionSnapshotId(firstAttemptId),
-    attemptId: firstAttemptId,
+    permissionSnapshotId: permissionSnapshotId(currentAttemptId),
+    attemptId: currentAttemptId,
     accessMode: "read_only",
     capabilities: ["coding"],
     limits: {
@@ -87,17 +89,17 @@ function admission(identity: { installationId: string }, taskId = "task-1") {
     codingWorkspaceId: "workspace-code",
     executionMode: "background",
     status: "open",
-    latestAttemptId: firstAttemptId,
+    latestAttemptId: currentAttemptId,
     createdAt: 100,
     closedAt: null,
   };
   const attempt: CodingTaskAttempt = {
-    attemptId: firstAttemptId,
+    attemptId: currentAttemptId,
     taskId,
-    attemptNumber: 1,
-    continuesAttemptId: null,
+    attemptNumber,
+    continuesAttemptId,
     status: "queued",
-    taskSpecId: taskSpecId(firstAttemptId),
+    taskSpecId: taskSpecId(currentAttemptId),
     permissionSnapshotId: permission.permissionSnapshotId,
     executorKind: "aerie",
     executorIdentity: "aerie:test",
@@ -114,7 +116,7 @@ function admission(identity: { installationId: string }, taskId = "task-1") {
     schemaVersion: "voxloom.coding-task-spec.v1" as const,
     taskSpecId: attempt.taskSpecId,
     taskId,
-    attemptId: firstAttemptId,
+    attemptId: currentAttemptId,
     goal: "解释当前架构",
     constraints: ["只读"],
     acceptanceCriteria: ["给出源码证据"],
@@ -133,7 +135,7 @@ function admission(identity: { installationId: string }, taskId = "task-1") {
     specDigest: canonicalDigest(specWithoutDigest),
   };
   const initialInput: CodingAttemptInput = {
-    attemptId: firstAttemptId,
+    attemptId: currentAttemptId,
     ordinal: 1,
     kind: "initial",
     waitingPromptId: null,
@@ -143,8 +145,8 @@ function admission(identity: { installationId: string }, taskId = "task-1") {
     createdAt: 100,
   };
   const acceptanceDelivery: CodingAcceptanceDelivery = {
-    deliveryId: `${firstAttemptId}:delivery:acceptance`,
-    attemptId: firstAttemptId,
+    deliveryId: `${currentAttemptId}:delivery:acceptance`,
+    attemptId: currentAttemptId,
     kind: "acceptance",
     resultId: null,
     terminalStatus: null,
@@ -195,6 +197,48 @@ test("admits one immutable task attempt and schedule intent atomically", () => {
     updatedAt: 100,
   }]);
   value.store.close();
+});
+
+test("first and continuation admission preserve their schedule timestamps and acceptance rows", () => {
+  const { store, identity } = openStore();
+  const first = admission(identity);
+  const firstInput = { ...first, references: [], scheduleAvailableAt: 125 };
+  expect(store.admitCodingTaskAttempt(firstInput)).toEqual(store.admitCodingTaskAttempt(firstInput));
+  const cancelled = store.transitionCodingTaskAttempt({
+    attemptId: first.attempt.attemptId,
+    expectedRevision: first.attempt.revision,
+    expectedStatus: "queued",
+    nextStatus: "cancelled",
+    updatedAt: 150,
+  });
+  const next = admission(identity, first.task.taskId, first.attempt.attemptId);
+  const acceptanceDelivery = { ...next.acceptanceDelivery, createdAt: 160, updatedAt: 170 };
+  const continued = store.admitCodingTaskContinuation({
+    ...next,
+    acceptanceDelivery,
+    taskId: first.task.taskId,
+    predecessorAttemptId: cancelled.attemptId,
+    expectedPredecessorRevision: cancelled.revision,
+    references: [],
+    scheduleAvailableAt: 190,
+  });
+
+  expect(continued.task.latestAttemptId).toBe(next.attempt.attemptId);
+  expect(store.getCodingTaskSpec(next.spec.taskSpecId)).toEqual(next.spec);
+  expect(store.getCodingPermissionSnapshot(next.permission.permissionSnapshotId)).toEqual(next.permission);
+  expect(store.listCodingAttemptInputs(next.attempt.attemptId)).toEqual([next.initialInput]);
+  expect(store.getCodingTaskDelivery(acceptanceDelivery.deliveryId)).toEqual(acceptanceDelivery);
+  expect(store.listPendingCodingScheduleIntents()).toEqual([
+    { attemptId: first.attempt.attemptId, installationId: identity.installationId, availableAt: 125,
+      state: "pending", createdAt: 100, updatedAt: 100 },
+    { attemptId: next.attempt.attemptId, installationId: identity.installationId, availableAt: 190,
+      state: "pending", createdAt: 190, updatedAt: 190 },
+  ]);
+  expect(store.listPendingCodingDeliveryScheduleIntents().map(row => [row.attemptId, row.availableAt, row.createdAt, row.updatedAt])).toEqual([
+    [first.attempt.attemptId, 100, 100, 100],
+    [next.attempt.attemptId, 170, 160, 170],
+  ]);
+  store.close();
 });
 
 test("publishes a completed result once and never reopens the terminal attempt", () => {
