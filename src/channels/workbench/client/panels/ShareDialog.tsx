@@ -1,13 +1,13 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { CheckList, CheckRow } from "@/components/CheckRow";
 import { Dialog } from "@/components/Dialog";
 import { BUTTON, BUTTON_PRIMARY, Hint, Section } from "@/components/field";
 import { t } from "@/lib/i18n";
-import { isAbortError } from "../transport/api.ts";
 import type { ShareChoice, ShareConfig } from "../transport/types.ts";
-import { reportError } from "../state/actions.ts";
 import { loadShare, saveShare } from "../state/panel-actions.ts";
 import { useStore } from "../state/StoreProvider.tsx";
+import { useEditorData } from "./use-editor-data.ts";
+import { useEditorSubmit } from "./use-editor-submit.ts";
 
 function toggled(set: ReadonlySet<string>, id: string): Set<string> {
   const next = new Set(set);
@@ -38,32 +38,23 @@ export function ShareDialog({ name, config, onSave, onClose }: ShareDialogProps)
   const tools = config.capabilities?.tools ?? [];
   const [knowledge, setKnowledge] = useState(config.knowledge === true);
   const [readTools, setReadTools] = useState(config.readTools === true);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
-  const submit = async () => {
-    setSaving(true);
-    setError("");
-    try {
-      // Only what the dialog lists is sent: a group or account that is no longer offered drops out.
-      await onSave({
-        groupIds: config.groups.filter((group) => groups.has(group.groupId)).map((group) => group.groupId),
-        pluginIds: config.accounts.filter((account) => accounts.has(account.provider)).map((account) => account.provider),
-        // Nothing is shared that the Agent no longer has.
-        knowledge: knowledge && knowledgeNames.length > 0,
-        readTools: readTools && tools.length > 0,
-      });
-    } catch (cause) {
-      if (isAbortError(cause)) return;
-      setError(cause instanceof Error && cause.message ? cause.message : t("wb.share.saveFailed"));
-      setSaving(false);
-    }
-  };
+  const { saving, error, submit } = useEditorSubmit(t("wb.share.saveFailed"));
+  const save = () => submit(async () => {
+    // Only what the dialog lists is sent: a group or account that is no longer offered drops out.
+    await onSave({
+      groupIds: config.groups.filter((group) => groups.has(group.groupId)).map((group) => group.groupId),
+      pluginIds: config.accounts.filter((account) => accounts.has(account.provider)).map((account) => account.provider),
+      // Nothing is shared that the Agent no longer has.
+      knowledge: knowledge && knowledgeNames.length > 0,
+      readTools: readTools && tools.length > 0,
+    });
+  });
   return (
     <Dialog
       title={t("wb.share.title", { name })}
       closeLabel={t("wb.dialog.close")}
       onClose={onClose}
-      onSubmit={submit}
+      onSubmit={save}
       width="max-w-[480px]"
       footer={
         <>
@@ -109,19 +100,11 @@ export function ShareDialog({ name, config, onSave, onClose }: ShareDialogProps)
 /** Loads the Agent's share choice first and opens the dialog only when that worked; a failure is a toast. */
 export function ShareDialogHost({ agentId, name, onClose }: { agentId: string; name: string; onClose: () => void }) {
   const { context } = useStore();
-  const [config, setConfig] = useState<ShareConfig | null>(null);
-  useEffect(() => {
-    let live = true;
-    loadShare(context, agentId).then(
-      (loaded) => { if (live) setConfig(loaded); },
-      (error: unknown) => {
-        if (!live) return;
-        reportError(context, error);
-        onClose();
-      },
-    );
-    return () => { live = false; };
-  }, [context, agentId]);
-  if (config === null) return null;
-  return <ShareDialog name={name} config={config} onClose={onClose} onSave={async (choice) => { await saveShare(context, agentId, choice); onClose(); }} />;
+  const editor = useEditorData(context, loadShare, agentId, onClose);
+  if (editor === null) return null;
+  const save = async (choice: ShareChoice) => {
+    await saveShare(context, agentId, choice);
+    if (editor.isCurrent()) onClose();
+  };
+  return <ShareDialog name={name} config={editor.data} onClose={onClose} onSave={save} />;
 }

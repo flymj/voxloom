@@ -1,13 +1,13 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { CheckList, CheckRow } from "@/components/CheckRow";
 import { Dialog } from "@/components/Dialog";
 import { BUTTON, BUTTON_PRIMARY, Hint, Section } from "@/components/field";
 import { t } from "@/lib/i18n";
-import { isAbortError } from "../transport/api.ts";
 import type { ConsentConfig } from "../transport/types.ts";
-import { reportError } from "../state/actions.ts";
 import { loadConsent, saveConsent } from "../state/panel-actions.ts";
 import { useStore } from "../state/StoreProvider.tsx";
+import { useEditorData } from "./use-editor-data.ts";
+import { useEditorSubmit } from "./use-editor-submit.ts";
 
 export interface ConsentDialogProps {
   /** The shared Agent's name and the name of the person who owns it. */
@@ -21,30 +21,21 @@ export interface ConsentDialogProps {
 /** What the person lets a shared Agent do with their own Agents: ask them questions, read-only, answers going back to the shared Agent. */
 export function ConsentDialog({ name, owner, config, onSave, onClose }: ConsentDialogProps) {
   const [allowed, setAllowed] = useState<ReadonlySet<string>>(() => new Set(config.agents.filter((agent) => agent.allowed).map((agent) => agent.agentId)));
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
+  const { saving, error, submit } = useEditorSubmit(t("wb.consent.saveFailed"));
   const toggle = (id: string) => setAllowed((set) => {
     const next = new Set(set);
     if (!next.delete(id)) next.add(id);
     return next;
   });
-  const submit = async () => {
-    setSaving(true);
-    setError("");
-    try {
-      await onSave(config.agents.filter((agent) => allowed.has(agent.agentId)).map((agent) => agent.agentId));
-    } catch (cause) {
-      if (isAbortError(cause)) return;
-      setError(cause instanceof Error && cause.message ? cause.message : t("wb.consent.saveFailed"));
-      setSaving(false);
-    }
-  };
+  const save = () => submit(async () => {
+    await onSave(config.agents.filter((agent) => allowed.has(agent.agentId)).map((agent) => agent.agentId));
+  });
   return (
     <Dialog
       title={t("wb.consent.title")}
       closeLabel={t("wb.dialog.close")}
       onClose={onClose}
-      onSubmit={submit}
+      onSubmit={save}
       width="max-w-[480px]"
       footer={
         <>
@@ -70,23 +61,15 @@ export function ConsentDialog({ name, owner, config, onSave, onClose }: ConsentD
   );
 }
 
-/** Loads the choice first and opens the dialog only when that worked; a failure is a toast. `onSaved` receives how many Agents are now allowed. */
-export function ConsentDialogHost({ sharedRef, name, owner, onSaved, onClose }: { sharedRef: string; name: string; owner: string; onSaved: (count: number) => void; onClose: () => void }) {
+/** Loads the choice first and opens the dialog only when that worked; a failure is a toast. `onSaved` receives the latest consent state. */
+export function ConsentDialogHost({ sharedRef, name, owner, onSaved, onClose }: { sharedRef: string; name: string; owner: string; onSaved: (config: ConsentConfig) => void; onClose: () => void }) {
   const { context } = useStore();
-  const [config, setConfig] = useState<ConsentConfig | null>(null);
-  useEffect(() => {
-    let live = true;
-    loadConsent(context, sharedRef).then(
-      (loaded) => { if (live) setConfig(loaded); },
-      (error: unknown) => {
-        if (!live) return;
-        reportError(context, error);
-        onClose();
-      },
-    );
-    return () => { live = false; };
-  }, [context, sharedRef]);
-  if (config === null) return null;
-  return <ConsentDialog name={name} owner={owner} config={config} onClose={onClose}
-    onSave={async (agentIds) => { const saved = await saveConsent(context, sharedRef, agentIds); onSaved(saved.agents.filter((agent) => agent.allowed).length); onClose(); }} />;
+  const editor = useEditorData(context, loadConsent, sharedRef, onClose);
+  if (editor === null) return null;
+  const save = async (agentIds: string[]) => {
+    const saved = await saveConsent(context, sharedRef, agentIds);
+    onSaved(saved);
+    if (editor.isCurrent()) onClose();
+  };
+  return <ConsentDialog name={name} owner={owner} config={editor.data} onClose={onClose} onSave={save} />;
 }

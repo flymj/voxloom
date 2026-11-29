@@ -1,14 +1,15 @@
 import { describe, expect, test } from "bun:test";
+import { act } from "react";
 
 import { directAgent, callOf } from "../helpers/workbench-client-fixtures.ts";
-import { openPanels, type Panels, type Route } from "../helpers/workbench-client-panels.tsx";
+import { openPanels, submitTwice, type Panels, type Route } from "../helpers/workbench-client-panels.tsx";
 import { useClientDom } from "../helpers/workbench-client-app.tsx";
 
 const app = useClientDom();
 const REF = "shared:owner-1:lead";
 const shared = { ...directAgent(REF, "共享助手"), shared: true, ownerDisplayName: "Olive", sourceAgentId: "lead", ownerAccountId: "owner-1", capabilityPacks: [] } as never;
 const CONFIG = { agents: [{ agentId: "m1", name: "写作助手", specialty: "写作", allowed: true }, { agentId: "m2", name: "数据助手", allowed: false }], revision: 3 };
-const consent = (over: { get?: () => Response; put?: (body: unknown) => Response } = {}): Route => (call) => {
+const consent = (over: { get?: () => Response; put?: (body: unknown) => Response | Promise<Response> } = {}): Route => (call) => {
   if (!call.path.endsWith(`/shares/consent/${encodeURIComponent(REF)}`)) return undefined;
   return call.method === "PUT" ? (over.put ?? (() => Response.json(CONFIG)))(call.body) : (over.get ?? (() => Response.json(CONFIG)))();
 };
@@ -51,10 +52,33 @@ describe("the dialog", () => {
     const o = await open([consent({ put: (body) => { bodies.push(body); return Response.json(saved); } })]);
     await o.click(action(o));
     await o.click(rows(o)[1]!);
-    await o.click(o.byText('[role="dialog"] button', "保存"));
+    await submitTwice(app, o.$('form[role="dialog"]')!);
     expect(bodies).toEqual([{ agentIds: ["m1", "m2"] }]);
     expect(dialog(o)).toBeNull();
     expect(action(o)!.textContent).toBe("我的 Agent · 2");
+  });
+
+  test("save receipts update the header by revision and leave a newer editor open", async () => {
+    const first = Promise.withResolvers<Response>();
+    const second = Promise.withResolvers<Response>();
+    let writes = 0;
+    const o = await open([consent({ put: () => ++writes === 1 ? first.promise : second.promise })]);
+    await o.click(action(o));
+    await o.click(o.byText('[role="dialog"] button', "保存"));
+    await o.click(o.byText('[role="dialog"] button', "取消"));
+    await o.click(action(o));
+    await o.click(o.byText('[role="dialog"] button', "保存"));
+    await o.click(o.byText('[role="dialog"] button', "取消"));
+    await o.click(action(o));
+
+    await act(async () => {
+      second.resolve(Response.json({ agents: CONFIG.agents.map((agent) => ({ ...agent, allowed: true })), revision: 5 }));
+    });
+    expect(action(o)!.textContent).toBe("我的 Agent · 2");
+    expect(dialog(o)).not.toBeNull();
+    await act(async () => { first.resolve(Response.json({ ...CONFIG, revision: 4 })); });
+    expect(action(o)!.textContent).toBe("我的 Agent · 2");
+    expect(dialog(o)).not.toBeNull();
   });
 
   test("turning every Agent off is saved as an empty choice", async () => {

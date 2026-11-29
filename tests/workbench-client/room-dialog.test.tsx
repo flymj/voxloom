@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { act } from "react";
+import { openAgent } from "../../src/channels/workbench/client/state/actions.ts";
 
-import { directAgent, roomEntry } from "../helpers/workbench-client-fixtures.ts";
-import { fill, openPanels, type Panels, type Route, focused } from "../helpers/workbench-client-panels.tsx";
+import { directAgent, roomEntry, threadOf } from "../helpers/workbench-client-fixtures.ts";
+import { fill, openPanels, submitTwice, type Panels, type Route, focused } from "../helpers/workbench-client-panels.tsx";
 import { useClientDom, type HInput } from "../helpers/workbench-client-app.tsx";
 
 const app = useClientDom();
@@ -19,7 +20,7 @@ const OPTIONS = {
   ],
 };
 const ROOM = { agentId: "room:r1", roomId: "r1", displayName: "周会", groupId: "g1", memberIds: [ME, "bob"], agentRefs: [{ ownerAccountId: "bob", agentId: "helper" }], canManage: true };
-const route = (match: string, method: string, answer: (body: unknown) => Response): Route => (call) => (call.path.endsWith(match) && call.method === method ? answer(call.body) : undefined);
+const route = (match: string, method: string, answer: (body: unknown) => Response | Promise<Response>): Route => (call) => (call.path.endsWith(match) && call.method === method ? answer(call.body) : undefined);
 const options = (data: unknown = OPTIONS) => route("/rooms/options", "GET", () => Response.json(data));
 const rows = (o: Panels) => o.$$('[role="dialog"] [role="checkbox"]');
 const title = (o: Panels) => o.$('[role="dialog"] input') as unknown as HInput;
@@ -53,13 +54,142 @@ describe("creating", () => {
     await o.click(rows(o)[1]!);
     await o.click(rows(o)[2]!);
     const sessions = o.to("/session").length;
-    await o.click(save(o));
+    await submitTwice(app, o.$('form[role="dialog"]')!);
     expect(bodies).toEqual([{ groupId: "g1", title: "新群", memberIds: [ME, "bob"], agentRefs: [{ ownerAccountId: "bob", agentId: "helper" }] }]);
     expect(o.$('[role="dialog"] h2')).toBeNull();
     expect(o.store.getState().roomEditorOpen).toBe(false);
     expect(o.to("/session").length).toBe(sessions + 1);
     expect(o.calls.filter((call) => call.path.endsWith("/threads")).at(-1)!.body).toEqual({ agentId: "room:new" });
     expect(o.store.getState().activeAgentId).toBe("room:new");
+  });
+
+  test("a dismissed room save refreshes the rail without replacing the open share editor", async () => {
+    const pending = Promise.withResolvers<Response>();
+    const o = await withRoom([
+      options(),
+      route("/rooms", "POST", () => pending.promise),
+      route("/shares/a", "GET", () => Response.json({ groupIds: [], pluginIds: [], groups: [], accounts: [] })),
+    ]);
+    await o.click(create(o));
+    fill(app, title(o) as never, "新群");
+    await o.click(save(o));
+    await o.click(o.byText('[role="dialog"] button', "取消"));
+    await o.click(o.$('[data-action-key="share"]'));
+
+    const sessions = o.to("/session").length;
+    const threads = o.to("/threads", "POST").length;
+    o.setSession({ connectionId: "c1", user: { userId: ME, username: ME, displayName: "Alice", enabled: true }, operator: false, sharingAvailable: true, agents: [directAgent("a", "甲"), roomEntry("new", "新群", 2)], teams: [] });
+    await act(async () => {
+      pending.resolve(Response.json({ room: { ...ROOM, agentId: "room:new", roomId: "new" } }, { status: 201 }));
+    });
+    await app.settle();
+
+    expect(o.to("/session")).toHaveLength(sessions + 1);
+    expect(o.store.getState().session?.agents.some((agent) => agent.displayName === "新群")).toBe(true);
+    expect(o.to("/threads", "POST")).toHaveLength(threads);
+    expect(o.store.getState().activeAgentId).toBe("a");
+    expect(o.$('[role="dialog"] h2')!.textContent).toBe("共享 甲");
+  });
+
+  test("a committed save closes immediately while readback is pending and a newer editor keeps navigation", async () => {
+    const refresh = Promise.withResolvers<Response>();
+    let holdRefresh = false;
+    const o = await withRoom([
+      options(),
+      (call) => holdRefresh && call.path.endsWith("/session") ? refresh.promise : undefined,
+      route("/rooms", "POST", () => Response.json({ room: { ...ROOM, agentId: "room:new", roomId: "new" } }, { status: 201 })),
+    ]);
+    await o.click(create(o));
+    fill(app, title(o) as never, "第一份讨论");
+    holdRefresh = true;
+    const sessions = o.to("/session").length;
+    await o.click(save(o));
+    expect(o.$('[role="dialog"]')).toBeNull();
+    expect(o.to("/session")).toHaveLength(sessions + 1);
+
+    await o.click(create(o));
+    fill(app, title(o) as never, "第二份讨论");
+    await act(async () => {
+      refresh.resolve(Response.json({ connectionId: "c1", user: { userId: ME, username: ME, enabled: true }, operator: false, sharingAvailable: true, agents: [directAgent("a", "甲"), roomEntry("new", "新群", 2)], teams: [] }));
+    });
+    expect(o.store.getState().activeAgentId).toBe("a");
+    expect(o.to("/threads", "POST").some((call) => (call.body as { agentId: string }).agentId === "room:new")).toBe(false);
+    expect(title(o).value).toBe("第二份讨论");
+  });
+
+  for (const scenario of ["listed", "revoked", "changed account"]) test(`room readback preserves a pending selection only for the same account with access (${scenario})`, async () => {
+    const stillListed = scenario !== "revoked";
+    const userId = scenario === "changed account" ? "bob" : ME;
+    const refreshed = Promise.withResolvers<Response>();
+    const selected = Promise.withResolvers<Response>();
+    let holdRefresh = false;
+    const a = directAgent("a", "甲");
+    const b = directAgent("b", "乙");
+    const o = await openPanels(app, {
+      agents: [a, b],
+      session: sharedSession,
+      routes: [
+        options(),
+        route("/rooms", "POST", () => Response.json({ room: { ...ROOM, agentId: "room:new", roomId: "new" } }, { status: 201 })),
+        (call) => holdRefresh && call.path.endsWith("/session") ? refreshed.promise : undefined,
+        (call) => call.path.endsWith("/threads") && (call.body as { agentId: string }).agentId === "b" ? selected.promise : undefined,
+      ],
+    });
+    await o.click(create(o));
+    fill(app, title(o) as never, "周会");
+    holdRefresh = true;
+    await o.click(save(o));
+
+    let opening!: Promise<void>;
+    act(() => { opening = openAgent(o.context, "b", null); });
+    expect(o.store.getState().activeAgentId).toBeNull();
+    await act(async () => {
+      refreshed.resolve(Response.json({ connectionId: "c1", user: { userId, username: userId, enabled: true }, operator: false, sharingAvailable: true, agents: [a, ...(stillListed ? [b] : []), roomEntry("new", "新群", 2)], teams: [] }));
+    });
+    expect(o.store.getState().session?.agents.some((agent) => agent.displayName === "新群")).toBe(true);
+    await act(async () => {
+      selected.resolve(Response.json(threadOf("b")));
+      await opening;
+    });
+    expect(o.store.getState().activeAgentId).toBe(scenario === "listed" ? "b" : null);
+    expect(o.to("/threads", "POST").some((call) => (call.body as { agentId: string }).agentId === "room:new")).toBe(false);
+  });
+
+  for (const switchAgent of [false, true]) test(`room-open failure reports only to the current selection (switch=${switchAgent})`, async () => {
+    const opening = Promise.withResolvers<Response>();
+    const o = await withRoom([
+      options(),
+      route("/rooms", "POST", () => Response.json({ room: { ...ROOM, agentId: "room:new", roomId: "new" } }, { status: 201 })),
+      (call) => call.path.endsWith("/threads") && (call.body as { agentId: string }).agentId === "room:new" ? opening.promise : undefined,
+    ]);
+    await o.click(create(o));
+    fill(app, title(o) as never, "周会");
+    await o.click(save(o));
+    expect(o.to("/threads", "POST").at(-1)!.body).toEqual({ agentId: "room:new" });
+    if (switchAgent) {
+      await act(async () => { await openAgent(o.context, "a", null); });
+      expect(o.store.getState().activeAgentId).toBe("a");
+    }
+    await act(async () => { opening.resolve(Response.json({ message: "无法打开周会" }, { status: 500 })); });
+    expect(o.store.getState().toast?.text).toBe(switchAgent ? undefined : "无法打开周会");
+  });
+
+  test("a newer editor still owns the screen when the saved room opens late", async () => {
+    const opening = Promise.withResolvers<Response>();
+    const o = await withRoom([
+      options(),
+      route("/rooms", "POST", () => Response.json({ room: { ...ROOM, agentId: "room:new", roomId: "new" } }, { status: 201 })),
+      (call) => call.path.endsWith("/threads") && (call.body as { agentId: string }).agentId === "room:new" ? opening.promise : undefined,
+    ]);
+    await o.click(create(o));
+    fill(app, title(o) as never, "周会");
+    await o.click(save(o));
+    expect(o.to("/threads", "POST").at(-1)!.body).toEqual({ agentId: "room:new" });
+    await o.click(create(o));
+    fill(app, title(o) as never, "另一次讨论");
+    await act(async () => { opening.resolve(Response.json(threadOf("room:new"))); });
+    expect(o.store.getState().activeAgentId).toBeNull();
+    expect(title(o).value).toBe("另一次讨论");
   });
 
   test("an empty title sends nothing", async () => {

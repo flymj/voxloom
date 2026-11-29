@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { act } from "react";
 
-import { directAgent } from "../helpers/workbench-client-fixtures.ts";
-import { openPanels, type Route, focused } from "../helpers/workbench-client-panels.tsx";
+import { directAgent, threadOf } from "../helpers/workbench-client-fixtures.ts";
+import { openPanels, submitTwice, type Route, focused } from "../helpers/workbench-client-panels.tsx";
 import { useClientDom } from "../helpers/workbench-client-app.tsx";
 
 const app = useClientDom();
@@ -12,7 +12,7 @@ const CONFIG = {
   groups: [{ groupId: "g1", name: "产研组" }, { groupId: "g2", name: "设计组" }],
   accounts: [{ provider: "github", label: "GitHub" }, { provider: "jira", label: "Jira" }],
 };
-const shares = (over: { get?: () => Response; put?: (body: unknown) => Response } = {}): Route => (call) => {
+const shares = (over: { get?: () => Response; put?: (body: unknown) => Response | Promise<Response> } = {}): Route => (call) => {
   if (!call.path.endsWith("/shares/a")) return undefined;
   return call.method === "PUT" ? (over.put ?? (() => Response.json(CONFIG)))(call.body) : (over.get ?? (() => Response.json(CONFIG)))();
 };
@@ -57,6 +57,27 @@ describe("the dialog", () => {
     expect(dialog(o)!.textContent).toContain("未选账号时仅共享 Agent");
   });
 
+  test("changing the target hides the previous choices until the new share loads", async () => {
+    const next = Promise.withResolvers<Response>();
+    const o = await open({}, [
+      shares(),
+      (call) => call.path.endsWith("/shares/b") ? next.promise : undefined,
+    ]);
+    await o.click(share(o));
+    expect(dialog(o)!.textContent).toContain("产研组");
+
+    act(() => o.store.dispatch({ type: "thread/opened", agentId: "b", teamId: null, thread: threadOf("b") }));
+    expect(o.to("/shares/b", "GET")).toHaveLength(1);
+    expect(dialog(o)).toBeNull();
+
+    await act(async () => {
+      next.resolve(Response.json({ ...CONFIG, groups: [{ groupId: "new", name: "新团队" }], groupIds: [] }));
+    });
+    expect(dialog(o)!.textContent).toContain("共享 乙");
+    expect(rows(o)[0]!.textContent).toBe("新团队");
+    expect(rows(o)[0]!.getAttribute("aria-checked")).toBe("false");
+  });
+
   test("saving PUTs the ticked groups and accounts, closes, and does not reload the session", async () => {
     const bodies: unknown[] = [];
     const o = await open({}, [shares({ put: (body) => { bodies.push(body); return Response.json(CONFIG); } })]);
@@ -65,7 +86,7 @@ describe("the dialog", () => {
     await o.click(rows(o)[1]!);
     await o.click(rows(o)[2]!);
     await o.click(rows(o)[3]!);
-    await o.click(o.byText('[role="dialog"] button', "保存"));
+    await submitTwice(app, o.$('form[role="dialog"]')!);
     expect(bodies).toEqual([{ groupIds: ["g1", "g2"], pluginIds: ["jira"], knowledge: false, readTools: true }]);
     expect(dialog(o)).toBeNull();
     expect(o.to("/session").length).toBe(sessionCalls);
@@ -115,6 +136,23 @@ describe("the dialog", () => {
     expect(dialog(o)).not.toBeNull();
     expect(o.$('[role="dialog"] [role="status"]')!.textContent).toBe("Select a connected account.");
     expect((o.byText('[role="dialog"] button', "保存") as unknown as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  for (const completion of ["success", "failure"]) test(`a late save ${completion} leaves a reopened share editor alone`, async () => {
+    const pending = Promise.withResolvers<Response>();
+    const o = await open({}, [shares({ put: () => pending.promise })]);
+    await o.click(share(o));
+    await o.click(o.byText('[role="dialog"] button', "保存"));
+    await o.click(o.byText('[role="dialog"] button', "取消"));
+    await o.click(share(o));
+    await o.click(rows(o)[1]!);
+
+    await act(async () => {
+      pending.resolve(completion === "success" ? Response.json(CONFIG) : Response.json({ message: "Stale failure" }, { status: 400 }));
+    });
+    expect(o.to("/shares/a", "PUT")).toHaveLength(1);
+    expect(rows(o)[1]!.getAttribute("aria-checked")).toBe("true");
+    expect(dialog(o)!.textContent).not.toContain("Stale failure");
   });
 
   test("a failed read opens nothing and shows the error", async () => {
