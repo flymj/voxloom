@@ -7,6 +7,8 @@ import { join, resolve } from "node:path";
 setDefaultTimeout(60_000);
 
 const projectRoot = resolve(import.meta.dir, "..");
+const packageManager: string = JSON.parse(readFileSync(join(projectRoot, "package.json"), "utf8")).packageManager;
+const pinnedBunVersion = packageManager.slice("bun@".length);
 const script = readFileSync(
   join(import.meta.dir, "..", "scripts", "deploy-remote.sh"),
   "utf8",
@@ -61,7 +63,8 @@ test "$current_mask" = 1
 });
 
 test("deployment pins the build runtime and stages both unified binaries", () => {
-  expect(script).toContain("BUN_VERSION=\"${VOXLOOM_BUILD_BUN_VERSION:-1.3.14}\"");
+  expect(packageManager).toMatch(/^bun@[0-9]+\.[0-9]+\.[0-9]+$/);
+  expect(script).toContain('BUN_VERSION="${VOXLOOM_BUILD_BUN_VERSION:-$default_bun_version}"');
   expect(script).toContain("install-local.ts --bin \"${REMOTE_AERIE_BIN}.next\"");
   expect(script).toContain("mv -f \"${REMOTE_AERIE_BIN}.next\" \"${REMOTE_AERIE_BIN}\"");
   expect(script).toContain("Aerie Runtime revision mismatch");
@@ -218,7 +221,11 @@ const sshStub = [
 const bunStub = [
   "#!/usr/bin/env bash",
   'printf \'bun %s\\n\' "$*" >> "$CALLS"',
-  'if [[ "$1" == "-e" ]]; then printf \'%s\' "$RUNTIME_DIR/agent-core"; fi',
+  'case "$1:${3##*/}" in',
+  '  --version:*) printf \'%s\\n\' "$LOCAL_BUN_VERSION" ;;',
+  '  -e:package.json) printf \'%s\' "$PINNED_BUN_VERSION" ;;',
+  '  -e:*) printf \'%s\' "$RUNTIME_DIR/agent-core" ;;',
+  'esac',
   "exit 0",
   "",
 ].join("\n");
@@ -272,6 +279,8 @@ async function deployGate(options: {
   movedVoxloom?: string;
   movedRuntime?: string;
   allowDrift?: boolean;
+  localBun?: string;
+  buildBun?: string;
 }) {
   // Fixtures live under the project's ignored .qoder root so a freshly created
   // executable is never judged by the host endpoint agent in a temp directory.
@@ -295,6 +304,9 @@ async function deployGate(options: {
       ...process.env,
       PATH: `${bin}:${process.env.PATH}`,
       CALLS: calls, STATE: state,
+      PINNED_BUN_VERSION: pinnedBunVersion,
+      LOCAL_BUN_VERSION: options.localBun ?? pinnedBunVersion,
+      VOXLOOM_BUILD_BUN_VERSION: options.buildBun ?? "",
       RUNTIME_DIR: join(root, "runtime"),
       LOCAL_VOXLOOM, LOCAL_RUNTIME, REMOTE_AERIE: options.remoteAerie ?? REMOTE_AERIE,
       REMOTE_VOXLOOM: options.remoteVoxloom ?? LOCAL_VOXLOOM,
@@ -339,6 +351,16 @@ test("a matching target builds and reports the exact triple it deployed", async 
   expect(run.pushed).toBe(true);
   // steps 2, 4, 5 and 6 each run one remote script.
   expect(run.remoteBuilds).toBe(4);
+});
+
+test("local verification uses the selected deployment Bun version", async () => {
+  const otherBun = "0.0.1";
+  const rejected = await deployGate({ localBun: otherBun });
+  expect(rejected.output).toContain(`Deployment requires Bun ${pinnedBunVersion} on PATH for local verification (found ${otherBun})`);
+  expect(rejected.pushed).toBe(false);
+  expect(rejected.remoteBuilds).toBe(0);
+  const accepted = await deployGate({ localBun: otherBun, buildBun: otherBun });
+  expect(accepted.status).toBe(0);
 });
 
 test("an explicit drift override cannot bypass pinned revisions", async () => {
