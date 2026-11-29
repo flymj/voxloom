@@ -40,7 +40,8 @@
 
 | 事项 | 现有语义与关闭条件 |
 | --- | --- |
-| V2 outbox 与 V3 projection 的跨库崩溃和重放 | [Coding admission](../../src/coding/task-service.ts) 持久化 Workspace 内的任务、事件和调度意图；[outbox reconciler](../../src/coding/task-outbox-reconciler.ts) 逐事件写 Registry 调度索引，再更新 Workspace 内的 materialized 状态与 checkpoint。保留两库所有权及 V2/V3 各自的读写语义。关闭前测试 Workspace 已提交、Registry 写前/写后失败、checkpoint 写前失败、重复重放与已有调度行，核对采用同一幂等 ID，执行、投递和租约状态收敛到预期结果。 |
+| Coding 准入写入的更早崩溃窗口 | Workspace 的 V2 attempt/outbox 或 V3 事件事务已提交后的启动恢复、重复 checkpoint 和死信重放已在本轮覆盖，见[复审与恢复验证](progress.md)。下一项核对兼容任务行先提交、attempt 或事件事务还未提交时进程退出，按真实入站传输 ID 重试能否收敛为一个可领取任务。先保留旧行并关库重开，再核对 Workspace、Registry、用户回执和租约。 |
+| 升级前缺少因果信息的历史投递 | 在 v90 之前恢复已作用于 Registry、checkpoint 未提交，且 Workspace 没有对应的发送开始事件时，历史记录有可能无法区分首次恢复与较晚的再次死信。对修复工具或 Registry 单独恢复出的旧数据，需先取得可验证的事件记录，再决定是否重投。新写入的恢复序号用于保护此后的重放。 |
 | `create_agent` 旧版嵌套字段的兼容决策 | [配置解析](../../src/control/agent-configuration.ts) 收敛已知字段；生命周期审批保留旧嵌套对象的透传语义，直接写入口按字段选择。需明确未知属性保留、丢弃或拒绝的 API 兼容策略，以及已落盘审批和创建请求摘要的处理，再以旧客户端 payload、审批重放和冲突检查验证。 |
 | Runtime 部署 pin 与源码依赖 | [imagegen host](../../src/accounts/personal-tools/imagegen-service.ts) 直接导入 Runtime 的 `imagegen`。以仓库部署 pin 的 Runtime 运行类型检查时，缺少该导出及 `resolveModelCapabilities`。保留独立 Runtime release 流程。先解析两个发布线的实际 pin 和依赖来源，再对确认支持这些导出的目标版本分别执行 typecheck、编译、compiled smoke 和部署 pin 校验，记录两线对应的 Runtime 提交。 |
 
