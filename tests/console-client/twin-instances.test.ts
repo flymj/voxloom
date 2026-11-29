@@ -171,3 +171,53 @@ test.each([false,true])('twin Agent setup blocks conflict retry after the catalo
  h.button('保存配置').click();await flush();expect(writes).toHaveLength(1);
  h.dispose();
 });
+
+test('instance and two edited groups share one configuration write', async () => {
+  const second = 'cccccccc-3333-4333-8333-333333333333';
+  let config = instance();
+  let groups = [group(), group({ id: second, name: '运营群', revision: 5 })];
+  const h = await featureHarness('./features/personal-account/twin-instances.ts', 'createDigitalTwinsPage', async (path, options) => {
+    if (path === '/api/auth/v1/agents') return [{ ownerAccountId: 'user_test', kind: 'local', agentId: 'agent-a', name: 'Agent A' }];
+    if (path === '/api/auth/v1/plugins' || path.endsWith('/drafts')) return [];
+    if (path.endsWith('/config')) return config;
+    if (path.endsWith('/groups')) return groups;
+    if (path.endsWith('/status')) return { state: 'ready', reason: null, coverage: null, history: [], resourceIssues: [], transportScope: 'account' };
+    if (path === base + '/' + id + '/configuration' && options?.method === 'PUT') {
+      config = instance({ name: options.body.name, revision: 8 });
+      groups = [group({ revision: 4, replyMode: 'automatic' }), group({ id: second, name: '运营群', revision: 6, replyMode: 'automatic' })];
+      return { instance: config, groups };
+    }
+    throw Error(path);
+  }, false, [{ twinId: id }]);
+  try {
+    await h.page.refresh();
+    h.input('twin-instance-name', '研发分身');
+    h.input('twin-mode-' + other, 'automatic', 'change');
+    h.byId('twin-select-' + second).click();
+    h.input('twin-mode-' + second, 'automatic', 'change');
+    expect(h.page.isDirty()).toBe(true);
+    h.button('保存全部修改').click();
+    await flush();
+
+    const writes = h.calls.filter(call => call.options?.method);
+    expect(writes).toHaveLength(1);
+    expect(writes[0]).toMatchObject({
+      path: base + '/' + id + '/configuration',
+      options: {
+        method: 'PUT',
+        body: {
+          name: '研发分身',
+          expectedRevision: 7,
+          groups: [
+            { id: other, expectedRevision: 3, replyMode: 'automatic' },
+            { id: second, expectedRevision: 5, replyMode: 'automatic' },
+          ],
+        },
+      },
+    });
+    expect(h.page.isDirty()).toBe(false);
+    expect(h.page.node.textContent).toContain('已保存全部修改（共 3 项）。');
+  } finally {
+    h.dispose();
+  }
+});
