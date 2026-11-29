@@ -1,3 +1,4 @@
+import type { VivariumMarketplace } from "../../skills/vivarium-marketplace.ts";
 import { createHash } from "node:crypto";
 import { normalizeRoutineSchedule, routineScheduleDefinitionSchema } from "../../automation/schedule.ts";
 import { personalScheduleMessageSchema } from "../../accounts/personal-tools/http-contract.ts";
@@ -85,6 +86,7 @@ export interface AgentApiOptions {
   service: PersonalToolsService;
   /** Agent catalog and publication context for a principal (the same one `list_agents` / `submit_task` use). */
   context(principal: McpPrincipal): AgentListContext;
+  marketplace?: { service: VivariumMarketplace; withTarget: (principal: McpPrincipal, agentId: string, authorized: () => boolean) => Parameters<VivariumMarketplace["search"]>[2] };
   /** Portable Agent bundles (export, preview, import). Absent: those routes answer `unavailable`. */
   bundles?: AgentBundleService;
   /**
@@ -359,7 +361,7 @@ export class AgentApiHttp {
           ? this.options.hostEnvironment()
           : this.options.hostEnvironment;
         return json({ product: "voxloom", version: BUILD_INFO.version, api: { agent: AGENT_API_VERSION },
-          capabilities: { ...AGENT_API_CAPABILITIES, ...(this.options.a2aInvite === undefined ? {} : { a2aSharing: true }), ...(this.options.engine === undefined ? {} : { groupLinks: true, groupInvitations: true, groupTakeover: true }) },
+          capabilities: { ...AGENT_API_CAPABILITIES, ...(this.options.marketplace === undefined ? {} : { marketplaceSkills: true }), ...(this.options.a2aInvite === undefined ? {} : { a2aSharing: true }), ...(this.options.engine === undefined ? {} : { groupLinks: true, groupInvitations: true, groupTakeover: true }) },
           ...(this.options.engine === undefined ? {} : { engine: { ...this.options.engine.info, ...(this.options.engine.link === undefined ? {} : { link: this.options.engine.link }),
             ...(this.options.engine.link === undefined && this.options.engine.publicLink === undefined ? {} : { links: [
               ...(this.options.engine.link === undefined ? [] : [{ kind: "ssh", ...this.options.engine.link }]), ...(this.options.engine.publicLink === undefined ? [] : [{ kind: "public", ...this.options.engine.publicLink }]),
@@ -530,6 +532,35 @@ export class AgentApiHttp {
       }
       if (head === "changes") return await this.changes(request, principal, url, rest);
       if (head === "standing-approvals") return await this.standingApprovals(request, principal, url, rest);
+      if (head === "marketplace" && id === "skills" && rest.length === 2) {
+        if (principal.preset !== "management") throw new AgentApiError("scope_required", "This operation requires a management-preset credential.");
+        const marketplace = this.options.marketplace;
+        if (marketplace === undefined) throw new AgentApiError("unavailable", "This VoxLoom has no configured skill marketplace.");
+        const target = (value: unknown) => {
+          const ref = parseAgentRef(value);
+          if (ref?.ownerAccountId !== principal.userId) throw new AgentApiError("not_found", "Agent not found.");
+          return marketplace.withTarget(principal, ref.agentId, () => {
+            const current = this.options.authenticate(request);
+            return current?.userId === principal.userId && current.preset === "management";
+          });
+        };
+        if (request.method === "GET") {
+          const { values } = queryOf(url, ["ref", "query", "refresh"]);
+          const query = values.get("query") ?? "";
+          const refresh = values.get("refresh");
+          if (query.length > 300 || (refresh !== undefined && refresh !== "true")) throw new AgentApiError("invalid_request", "Invalid marketplace query or refresh selector.");
+          return json(await marketplace.service.search(query, refresh === "true", target(values.get("ref"))));
+        }
+        allow("POST");
+        queryOf(url, []);
+        const body = await this.body(request, ["ref", "packageId", "revision", "enable"]);
+        const packageId = requireString(body.packageId, "packageId", 1, 128);
+        const revision = requireString(body.revision, "revision", 40, 64);
+        if (!/^[a-z0-9][a-z0-9-]*$/u.test(packageId) || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(revision) ||
+            (body.enable !== undefined && typeof body.enable !== "boolean")) throw new AgentApiError("invalid_request", "Invalid marketplace package, revision, or enable flag.");
+        const ref = requireString(body.ref, "ref", 3, 257);
+        return json(await marketplace.service.install({ ref, packageId, revision, enable: body.enable === true }, target(ref)));
+      }
       if (head === "skills" && rest.length === 1) {
         allow("GET");
         // The owner's skill library, for attaching skills to an Agent through a Change: management preset only; never a path.

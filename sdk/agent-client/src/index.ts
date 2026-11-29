@@ -3,7 +3,7 @@ export type { ErrorCode } from "./constants.ts";
 export { AgentApiError } from "./errors.ts";
 export { createAgentClient, MAX_STREAM_FAILURES } from "./client.ts";
 export type { AgentClientOptions } from "./client.ts";
-export { checkCompatible, conversation, run, subscribeAccountEvents, supportsA2aImport, supportsAccountEvents, supportsA2aInvites, supportsActivity, supportsBundles, supportsChangeFields, supportsChanges, supportsConversations, supportsGroupFiles, supportsGroupInvitations, supportsGroupLinks, supportsGroupMemory, supportsGroupTakeover, supportsPersonalMemory, supportsRunArtifacts, supportsRunImages, supportsRunUploads, supportsGroups, supportsHostApprovals, supportsImagegen, supportsLibrarySkills, supportsManagement, supportsMcpOAuth, supportsModelExecutorState, supportsModels, supportsPlacement, supportsProviders, supportsSchedules, supportsWatches } from "./run.ts";
+export { checkCompatible, conversation, run, subscribeAccountEvents, supportsA2aImport, supportsAccountEvents, supportsA2aInvites, supportsActivity, supportsBundles, supportsChangeFields, supportsChanges, supportsConversations, supportsGroupFiles, supportsGroupInvitations, supportsGroupLinks, supportsGroupMemory, supportsGroupTakeover, supportsPersonalMemory, supportsRunArtifacts, supportsRunImages, supportsRunUploads, supportsGroups, supportsHostApprovals, supportsImagegen, supportsLibrarySkills, supportsMarketplaceSkills, supportsManagement, supportsMcpOAuth, supportsModelExecutorState, supportsModels, supportsPlacement, supportsProviders, supportsSchedules, supportsWatches } from "./run.ts";
 export type { Conversation, RunHandle } from "./run.ts";
 export { createSseParser, readSse } from "./sse.ts";
 export type { SseMessage } from "./sse.ts";
@@ -16,3 +16,4 @@ export type {
 } from "./types.ts";
 export { openForwardSession, resumeForwardSession } from "./forward-session.ts";
 export type { ScheduleCommand, ScheduleDetail, ScheduleTiming, WatchInfo, WatchMode, WatchStatus } from "./types.ts";
+export type { MarketplaceSkillInstallInput, MarketplaceSkillInstallResult, MarketplaceSkillPackage, MarketplaceSkillSearch, MarketplaceSkillSearchInput } from "./types.ts";

@@ -797,6 +797,9 @@ export interface AgentBackend {
   undoChange?(id: string): Promise<{ change: ChangeInfo; agentRevision: number | null }>;
   /** The skills in the owner's library an Agent can be given (revision 4, `capabilities.librarySkills`; see supportsLibrarySkills). Management-preset key. */
   listLibrarySkills?(): Promise<LibrarySkill[]>;
+  /** Server-configured marketplace, scoped to the selected owned Agent. Management-preset key. */
+  searchMarketplaceSkills?(input: MarketplaceSkillSearchInput): Promise<MarketplaceSkillSearch>;
+  installMarketplaceSkill?(input: MarketplaceSkillInstallInput): Promise<MarketplaceSkillInstallResult>;
   /** The models an Agent can be given, the default marked (`capabilities.models`; see supportsModels). Management-preset key. */
   listModels?(): Promise<ModelChoice[]>;
   /**
@@ -1191,4 +1194,44 @@ export interface PersonalMemoryForgetResult {
   candidateId: string;
   forgetEpoch: number;
   forgotten: number;
+}
+
+export interface MarketplaceSkillSearchInput {
+  ref: string;
+  query?: string;
+  refresh?: boolean;
+}
+
+export interface MarketplaceSkillPackage {
+  packageId: string;
+  kind: "plugin" | "standalone-skill" | "tui-plugin";
+  version: string;
+  description: string;
+  entries: { entryId: string; description: string }[];
+  installedVersion?: string;
+  enabled: boolean;
+  installable: boolean;
+  reason?: string;
+  updateAvailable?: boolean;
+}
+
+export interface MarketplaceSkillSearch {
+  source: string;
+  revision: string;
+  packages: MarketplaceSkillPackage[];
+  refreshedAt?: string;
+  stale?: boolean;
+}
+
+export interface MarketplaceSkillInstallInput {
+  ref: string;
+  packageId: string;
+  revision: string;
+  enable?: boolean;
+}
+
+export interface MarketplaceSkillInstallResult {
+  installedVersion: string;
+  enabled: boolean;
+  bindingError?: string;
 }
