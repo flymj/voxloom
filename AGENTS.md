@@ -68,6 +68,14 @@ forward `TMPDIR` if it writes temp files.
 Run `bun run verify` (test + typecheck + compile + compiled smoke) when the
 change affects the shipped binary.
 
+## Architecture references
+
+Use the [system map](docs/architecture/current-system.md) to locate production
+entry points and state ownership, the [governance inventory](docs/architecture/governance-inventory.md)
+to find known gaps and decisions, and the [progress index](docs/architecture/progress.md)
+to trace completed changes and verification. Run `bun run architecture:check --json`
+to inspect the current dependency graph.
+
 ## Repository hygiene
 
 Preserve unrelated dirty files. Stage only files that belong to the current task.
