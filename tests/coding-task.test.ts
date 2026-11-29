@@ -2109,6 +2109,98 @@ test("repairs a missing global index after local task admission commits", () => 
   ).toMatchObject({ status: "pending" });
 });
 
+test.each([
+  ["V2", "before Registry write"],
+  ["V2", "after Registry write"],
+  ["V3", "before Registry write"],
+  ["V3", "before checkpoint write"],
+] as const)("startup reconciliation restores %s admission interrupted %s", (version, boundary) => {
+  const value = fixture("group-startup-outbox");
+  const eventSourced = version === "V3";
+  const store = value.workspaces.open(value.installation);
+  const events = store.domainEvents();
+  const scheduleProjection = "coding-registry-schedule-v1";
+  const failure = new Error(`interrupted ${boundary}`);
+  if (boundary === "before checkpoint write") {
+    const saveCheckpoint = events.saveCheckpoint.bind(events);
+    events.saveCheckpoint = (checkpoint) => {
+      if (checkpoint.projectionName === scheduleProjection) throw failure;
+      saveCheckpoint(checkpoint);
+    };
+  } else {
+    const ensureAttempt = value.registry.ensureCodingAttemptSchedule.bind(value.registry);
+    value.registry.ensureCodingAttemptSchedule = (input) => {
+      if (boundary === "after Registry write") ensureAttempt(input);
+      throw failure;
+    };
+  }
+
+  expect(() => new CodingTaskService(value.registry, value.workspaces).admit({
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.agent,
+    codingWorkspace: value.codingWorkspace,
+    messageProtocolVersion: 2,
+    eventSourced,
+    admittedAt: 20,
+  })).toThrow(failure);
+
+  const taskId = codingTaskIdForInbox(value.inbox.inboxId);
+  const attemptId = store.getLogicalCodingTask(taskId)!.latestAttemptId;
+  const [delivery] = store.listCodingTaskDeliveries(attemptId);
+  const deliveryId = delivery!.deliveryId;
+  const existingAttempt = boundary === "before Registry write" ? null :
+    value.registry.claimCodingAttemptFor(attemptId, "existing-executor", 21, 100);
+  if (boundary !== "before Registry write") expect(existingAttempt).not.toBeNull();
+  const existingDelivery = boundary === "before checkpoint write" ?
+    value.registry.claimCodingDeliveryFor(deliveryId, "existing-sender", 21, 100) : null;
+  if (boundary === "before checkpoint write") expect(existingDelivery).not.toBeNull();
+
+  expect(events.loadCheckpoint(scheduleProjection)).toBeNull();
+  if (!eventSourced) {
+    expect(store.listPendingCodingScheduleIntents()).toHaveLength(1);
+    expect(store.listPendingCodingDeliveryScheduleIntents()).toHaveLength(1);
+  }
+  managers.pop()!.close();
+  registries.pop()!.close();
+
+  const registry = Registry.open(join(value.root, "registry.sqlite"));
+  const workspaces = new WorkspaceManager(join(value.root, "workspaces"));
+  registries.push(registry);
+  managers.push(workspaces);
+  const installation = registry.getInstallation(value.installation.installationId)!;
+  const service = new CodingTaskService(registry, workspaces);
+  const reopened = workspaces.open(installation);
+
+  service.reconcileInstallation(installation, 30);
+
+  const scheduledAttempt = registry.getCodingAttemptSchedule(attemptId);
+  const scheduledDelivery = registry.getCodingDeliverySchedule(deliveryId);
+  if (existingAttempt === null) {
+    expect(scheduledAttempt).toMatchObject({ status: "queued", availableAt: 20, attemptCount: 0 });
+  } else {
+    expect(scheduledAttempt).toEqual(existingAttempt);
+  }
+  if (existingDelivery === null) {
+    expect(scheduledDelivery).toMatchObject({ status: "pending", availableAt: 20, attemptCount: 0 });
+  } else {
+    expect(scheduledDelivery).toEqual(existingDelivery);
+  }
+  expect(reopened.listPendingCodingScheduleIntents()).toEqual([]);
+  expect(reopened.listPendingCodingDeliveryScheduleIntents()).toEqual([]);
+  const checkpoint = reopened.domainEvents().loadCheckpoint(scheduleProjection);
+  if (eventSourced) {
+    const last = reopened.domainEvents().readAfter(0, 200).at(-1);
+    expect(checkpoint?.globalPosition).toBe(last!.globalPosition);
+  }
+
+  service.reconcileInstallation(installation, 31);
+
+  expect(registry.getCodingAttemptSchedule(attemptId)).toEqual(scheduledAttempt);
+  expect(registry.getCodingDeliverySchedule(deliveryId)).toEqual(scheduledDelivery);
+  expect(reopened.domainEvents().loadCheckpoint(scheduleProjection)).toEqual(checkpoint);
+});
+
 test("reconciliation disables legacy sender schedules for event-sourced tasks", () => {
   const value = fixture("group-event-sourced-legacy-senders");
   const service = new CodingTaskService(value.registry, value.workspaces);

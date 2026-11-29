@@ -1547,6 +1547,7 @@ export class CodingTaskService {
         if (missing || before === null) repaired += 1;
       }
     }
+    this.#reconcileAttemptOutbox(installation, now);
     return repaired;
   }
 
