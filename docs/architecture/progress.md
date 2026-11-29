@@ -5,6 +5,7 @@
 - [系统地图与状态所有权](current-system.md)
 - [方案清单、已决事项与待确认项](governance-inventory.md)
 - [本轮架构决策](decisions.md)
+- [下一轮自循环开发目标](autopilot.md)
 
 ## 可复现的依赖图
 
