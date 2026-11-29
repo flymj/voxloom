@@ -2,13 +2,12 @@
  * Operator health across accounts (operator spec §4.4). Every tenant registry is opened read-only; a tenant that cannot be
  * read is listed under `unknown`, never counted as healthy. Nothing here writes, and nothing here is derived from request input.
  */
-import { featureEnabled, providerEnabled } from "../config/features.ts";
-import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { tenantRegistryFile } from "../chat/directory.ts";
+import { featureEnabled, providerEnabled } from "../config/features.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import type { AccountStore } from "../accounts/store.ts";
-import { Registry } from "../storage/registry.ts";
+import { openTenantRegistry } from "./tenant-registry.ts";
+import type { Registry } from "../storage/registry.ts";
 import { roomsOfTenant } from "./platform-rooms.ts";
 import { repositoryBindingsNotices } from "./repository-bindings-notice.ts";
 
@@ -31,18 +30,6 @@ export interface PersonalHealthPort {
 const LINKS: Record<ExceptionKind, string> = {
   connection_attention: "#health/diagnostics", delivery_failed: "#health/runs", routine_stopped: "#health/schedules", task_waiting_expired: "#health/runs", repository_bindings_dropped: "#agents",
 };
-
-export function openTenantRegistry(paths: VoxLoomPaths, accountId: string): { registry: Registry | null; reason: string | null } {
-  let file: string | null;
-  try { file = tenantRegistryFile(paths, accountId); } catch { return { registry: null, reason: "registry_unsafe" }; }
-  if (file === null) {
-    // No registry yet means nothing to report; a file that exists but cannot be used is unknown.
-    try { return existsSync(join(paths.root, "users", accountId, "registry.sqlite")) ? { registry: null, reason: "registry_unsafe" } : { registry: null, reason: null }; }
-    catch { return { registry: null, reason: "registry_unsafe" }; }
-  }
-  const registry = Registry.openReadOnly(file);
-  return registry === null ? { registry: null, reason: "registry_unreadable" } : { registry, reason: null };
-}
 
 export function collectPlatformHealth(input: { accounts: Pick<AccountStore, "listUsers">; paths: VoxLoomPaths; personal?: PersonalHealthPort; now?: number; host?: Registry }): PlatformHealth {
   const now = input.now ?? Date.now();

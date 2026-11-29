@@ -14,13 +14,12 @@ import type { InvokeAgentSkills } from "../src/accounts/personal-tools/self-skil
 import type { SelfUpdateAgent } from "../src/accounts/personal-tools/self-config.ts";
 import type { SkillsExecutionPort } from "../src/accounts/personal-tools/self-protocol.ts";
 import { PersonalToolsService, type PersonalExecutorLink } from "../src/accounts/personal-tools/service.ts";
-import { resolvePaths } from "../src/config/paths.ts";
+import { agentHomePath, resolvePaths } from "../src/config/paths.ts";
 import { prepareAccountTenant } from "../src/accounts/tenant-layout.ts";
 import { writeProvisionsRoot } from "../src/config/provisions.ts";
 import { AgentSkillManagerService } from "../src/skills/agent-skill-manager.ts";
 import { createAgentSkillSourceResolver } from "../src/skills/agent-skill-source.ts";
 import { Registry } from "../src/storage/registry.ts";
-import { agentHomePath } from "../src/workspaces/agent-workspaces.ts";
 import { removeAccountTestRoot } from "./helpers/plugin-account.ts";
 import { buildZip, SKILL_MD } from "./helpers/archive-builders.ts";
 

@@ -15,8 +15,7 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 
-import type { VoxLoomPaths } from "../config/paths.ts";
-import { agentHomePath } from "./agent-workspaces.ts";
+import { agentHomePath, type VoxLoomPaths } from "../config/paths.ts";
 
 export const GIT_POLICY_CONFIG_TEXT = [
   "# Managed by VoxLoom. Runs have no ambient git credentials: push and open MRs/PRs through the requester's own plugin CLI.",

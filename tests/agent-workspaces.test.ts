@@ -3,10 +3,10 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync } fro
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { resolvePaths } from "../src/config/paths.ts";
+import { agentHomePath, resolvePaths } from "../src/config/paths.ts";
 import { agentCreateSchema, DEFAULT_AGENT_WORKSPACE_DIRECTORIES, type AgentWorkspaceDirectory } from "../src/domain.ts";
 import {
-  AgentWorkspaceError, agentHomePath, agentWorkspaceInstruction, agentWorkspaceRunScope, agentWorkspaceStatus,
+  AgentWorkspaceError, agentWorkspaceInstruction, agentWorkspaceRunScope, agentWorkspaceStatus,
   assertAgentWorkspacePathAllowed, ensureAgentWorkspaces, normalizeAgentWorkspaceDirectories, resolveAgentWorkspaces,
 } from "../src/workspaces/agent-workspaces.ts";
 import type { WorkspaceWriteDecision } from "../src/workspaces/write-isolation.ts";

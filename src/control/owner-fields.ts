@@ -130,18 +130,6 @@ export function ownerFieldsProblem(declared: readonly { name: string; kind?: "fi
   return null;
 }
 
-/** Replaces every occurrence of each supplied value in `text` (executor errors can echo what they were given). */
-export function scrubOwnerFields(text: string, values: Readonly<Record<string, string>> | undefined): string {
-  let out = text;
-  for (const value of Object.values(values ?? {})) {
-    if (value.length === 0) continue;
-    out = out.split(value).join("[redacted]");
-    const trimmed = value.trim();
-    if (trimmed !== "" && trimmed !== value) out = out.split(trimmed).join("[redacted]");
-  }
-  return out;
-}
-
 /** Tools whose own executor reads `ownerFields`; each has a checker that refuses a bad call before the owner is asked, and a proposal. */
 const PREPARE: Record<string, (args: Record<string, unknown>, context: ControlContext) => ToolOutcome | ControlProposal> = {
   connect_t_one: (args, context) => context.principal.channel === "app"

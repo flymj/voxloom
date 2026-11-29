@@ -8,7 +8,7 @@ import { A2aPreviewError, type A2aPreviewResult, validateCardUrl } from "../acco
 import { normalizeCertPin } from "../accounts/personal-tools/a2a-tls.ts";
 import { ok, optionalBoolean, optionalString, parseAgentRef, requireString, toolError, type McpPrincipal, type ToolOutcome } from "./catalog.ts";
 import type { ControlProposal } from "./execute.ts";
-import { scrubOwnerFields } from "./owner-fields.ts";
+import { scrubOwnerFields } from "./owner-field-redaction.ts";
 
 export interface A2aAdminPort {
   preview(input: { cardUrl: string; token?: string; certPin?: string; allowPrivate?: boolean }): Promise<A2aPreviewResult>;

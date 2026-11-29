@@ -14,7 +14,7 @@ import { randomBytes } from "node:crypto";
 import { canonicalJson, fingerprintOf, isEngineId as isEngineIdValue, isPublicKey, signEvent, signPersonLink, verifyEvent as verifyEventSignature, verifySignature, parsePersonLink, verifyPersonLink, bodyHash, type EngineIdentity, type PersonLinkSignature, type SignedPersonLink } from "./identity.ts";
 import { decodeInvitationCode, type InvitationCodeBody, digestSecret, encodeInvitationCode, expiryOf, invitationRefusal, newInvitationId, newInvitationSecret, parseJoinStatement, secretMatches, signJoin, verifyJoin } from "./invitations.ts";
 import { budgetRefusal, bestOwnerState, controlsOf, dayOf, effectiveOwnerState, ownerGate, parseControls, PRESENCE_TTL_BOUNDS, PRESENCE_TTL_MS, RateWindow, type AgentControls } from "./controls.ts";
-import { GroupLinkManager } from "./link-client.ts";
+import { GroupLinkManager, LINK_DEFAULTS, type GroupLinkTimings } from "./link-client.ts";
 import { createPinnedTlsFetch, normalizeCertPin } from "../accounts/personal-tools/a2a-tls.ts";
 import { verifyLoggedEvent } from "./verify.ts";
 import { CHAIN_RUNS } from "../chat/chain-limits.ts";
@@ -49,19 +49,6 @@ export interface GroupEngine {
 export interface GroupLinkSecrets { get(groupId: string): string | null; put(groupId: string, token: string): void; delete(groupId: string): void }
 /** What the home answered for one proposal. */
 export interface ProposalResult { eventId: string; status: "logged" | "replayed" | "rejected"; seq?: number; reason?: string }
-export interface GroupLinkTimings {
-  /** Backoff between two attempts to reach the home. */
-  backoffMs?: number[];
-  heartbeatMs?: number;
-  /** The home calls a member engine offline after this long without a heartbeat. */
-  offlineAfterMs?: number;
-  tickMs?: number;
-  /** How long an Agent's engine waits for its replica to reach a grant's `upToSeq` before it ends the turn `replica_behind`. */
-  replicaWaitMs?: number;
-  /** How long the home waits for an engine that dropped mid-turn before it ends the turn `engine_offline`. */
-  turnGraceMs?: number;
-}
-export const LINK_DEFAULTS = { backoffMs: [250, 500, 1_000, 2_000, 5_000, 10_000, 30_000], heartbeatMs: 20_000, offlineAfterMs: 60_000, tickMs: 2_000, replicaWaitMs: 10_000, turnGraceMs: 60_000 } as const satisfies Required<GroupLinkTimings>;
 export type LinkState = "self" | "connecting" | "linked" | "unreachable" | "refused" | "not_linked";
 /** What an engine reports of its link to a group's home. */
 export interface HomeView { /** G6: unix ms the current home took its term (`since` is the time of the link's state). */ termSince?: number; engineId: string | null; isSelf: boolean; reachable: boolean; state: LinkState; since: number | null; /** Why the link is `refused` or `unreachable`. */ reason?: string; /** Events the home sent that failed their signature or order check, newest last (at most 20). */ problems?: Array<{ at: number; seq: number | null; reason: string }> }

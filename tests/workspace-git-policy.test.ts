@@ -4,9 +4,9 @@ import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { resolvePaths } from "../src/config/paths.ts";
+import { agentHomePath, resolvePaths } from "../src/config/paths.ts";
 import { DEFAULT_GIT_HOSTS, readSettings, writeSettings } from "../src/config/settings.ts";
-import { agentHomePath, agentWorkspaceInstruction, agentWorkspaceRunScope, ensureAgentWorkspaces, normalizeAgentWorkspaceDirectories } from "../src/workspaces/agent-workspaces.ts";
+import { agentWorkspaceInstruction, agentWorkspaceRunScope, ensureAgentWorkspaces, normalizeAgentWorkspaceDirectories } from "../src/workspaces/agent-workspaces.ts";
 import {
   GIT_POLICY_CONFIG_TEXT, applyGitCredentialPolicy, auditAgentRepos, ensureAgentGitConfig, gitCommandRemoteHosts, gitHostRefusal,
   gitHostViolation, gitPolicyConfigPath, gitRemoteHost, listRepoCheckouts, repositoryRulesInstruction, scopedGitCredentialPolicy,

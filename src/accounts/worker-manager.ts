@@ -17,7 +17,7 @@ import { readSettings } from "../config/settings.ts";
 import { inspectChannelSender } from "./channel-sender-context.ts";
 import type { AccountStore } from "./store.ts";
 import { createRootStreamPort, PrivateTaskParentLink, type PrivateTaskStreamSendPort, type PrivateTaskQuestionActionHandler } from "./private-task-channel.ts";
-import { parentLinkRunEventsSinkBound } from "../app.ts";
+import { parentLinkRunEventsSinkBound } from "./parent-link-run-events.ts";
 import type { ChannelTaskLedger } from "./personal-tools/channel-ledger.ts";
 import { log } from "../observability/logger.ts";
 import { WEB_ACCESS_DEFAULT_ENV, platformWebAccessSnapshot } from "../web/platform-web-access.ts";

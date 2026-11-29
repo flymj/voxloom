@@ -92,7 +92,7 @@ import {
   preparePersonalActionPolicy,
   type GeneralPersonalToolsRequest, type GeneralPersonalToolsRunRef, type PersonalAuthorityDecision, type PersonalExecutionPort,
 } from "@aerie/agent-core/general-personal-tools";
-import type { VoxLoomPaths } from "../../config/paths.ts";
+import { agentHomePath, type VoxLoomPaths } from "../../config/paths.ts";
 import { platformWebAccessEnabled } from "../../web/platform-web-access.ts";
 import { resolveWebAccess, type InstallationWebAccess, type WebAccessResolution } from "../../web/resolve-web-access.ts";
 import type { ExecutorLinkServer } from "../../executor/link-server.ts";
@@ -182,7 +182,7 @@ import { DINGTALK_MESSAGE_OPERATIONS, dingTalkMessageArgsSchema, dingTalkMessage
 import { invokeAgentSkills, type InvokeAgentSkills } from "./self-skills.ts";
 import { AWAITING_APPROVAL_MESSAGE, SELF_CONFIG_KEYS, type SelfAwaitingApproval, type SelfUpdateConfigResult } from "./self-protocol.ts";
 import { proposeCreateAgentArgsSchema, proposeDeleteAgentArgsSchema } from "./self-protocol.ts";
-import { agentHomePath, assertAgentWorkspacePathAllowed } from "../../workspaces/agent-workspaces.ts";
+import { assertAgentWorkspacePathAllowed } from "../../workspaces/agent-workspaces.ts";
 import { resolveShareSource } from "../../groups/share-path.ts";
 import { GroupError } from "../../groups/model.ts";
 import type { Attachment } from "../../groups/model.ts";

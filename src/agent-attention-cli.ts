@@ -2,7 +2,7 @@
 // control tools (src/control/attention-tools.ts). The control database is the machine's own; this is the operator door, not an account's.
 import { openScheduleDeliveryStore } from "./accounts/personal-tools/control-store.ts";
 import type { AdminService } from "./admin/admin-service.ts";
-import { openTenantRegistry } from "./admin/platform-health.ts";
+import { openTenantRegistry } from "./admin/tenant-registry.ts";
 import { AttentionToolError, ATTENTION_FIELDS, attentionView, describeAttentionField, parseAttentionChange, writeAttention, type AttentionChange, type AttentionField, type AttentionTarget, type AttentionView } from "./control/attention-tools.ts";
 import { parseOptions, success, type CliResult } from "./cli-support.ts";
 import type { VoxLoomPaths } from "./config/paths.ts";
