@@ -15,7 +15,6 @@ import { installProcessLogMirror } from "./observability/process-log.ts";
 import { resolvePaths, setActiveDataDir, type VoxLoomPaths } from "./config/paths.ts";
 import { DEFAULT_GIT_HOSTS, MCP_SERVER_ID_PATTERN } from "./config/settings.ts";
 import {
-  mutateProvisionsRoot,
   presentProvisions,
   readProvisionsRoot,
   withChannelProvision,
@@ -25,6 +24,7 @@ import {
   withoutProviderProvision,
   type VoxLoomProvisions,
 } from "./config/provisions.ts";
+import { mutateProvisionsRoot } from "./config/provision-mutations.ts";
 import type {
   AgentCreateInput,
   AgentLimits,

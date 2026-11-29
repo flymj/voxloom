@@ -185,7 +185,6 @@ import { DwsDingTalkCollector } from "../knowledge/kb-create/dingtalk.ts";
 import { handleTelemetryRequest, versionTelemetryErrorResponse } from "../telemetry/http.ts";
 import {
   PROVISIONS_STATE_FILE,
-  mutateProvisionsRoot,
   onProvisionsWritten,
   presentImagegenProvisions,
   presentProvisions,
@@ -199,9 +198,9 @@ import {
   withProviderProvision,
   withoutImagegenProviderProvision,
   withoutProviderProvision,
-  addSharedProviderRoot,
   withoutChannelProvision,
 } from "../config/provisions.ts";
+import { mutateProvisionsRoot, addSharedProviderRoot } from "../config/provision-mutations.ts";
 import type { AccountWorkerPool } from "../accounts/worker-manager.ts";
 import { applyAgentModelDefault } from "./agent-model-defaults.ts";
 import { AgentApiHttp, isAgentBundleUpload, isGroupBlobUpload, isRunFileUpload, isRunImagesCandidate, RUN_REQUEST_MAX_BYTES } from "../agents/api/http.ts";

@@ -6,13 +6,13 @@ import { z } from "zod";
 import type { Registry } from "../storage/registry.ts";
 import { resolvePaths } from "../config/paths.ts";
 import {
-  mutateProvisionsRoot,
   presentProvisions,
   readProvisionsRoot,
   withKnowledgeProvision,
   withoutKnowledgeProvision,
   type VoxLoomProvisions,
 } from "../config/provisions.ts";
+import { mutateProvisionsRoot } from "../config/provision-mutations.ts";
 import {
   normalizeKnowLoomMcpUrl,
   readTenantKnowLoomEndpoint,

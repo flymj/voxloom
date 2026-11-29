@@ -12,9 +12,9 @@ import {
   emptyProvisions,
   writeProvisionsRoot,
   withProviderProvision,
-  mutateProvisionsRoot,
   withoutProviderProvision,
 } from "../src/config/provisions.ts";
+import { mutateProvisionsRoot } from "../src/config/provision-mutations.ts";
 import {
   syncPlatformModels,
   enablePlatformModelProjection,
