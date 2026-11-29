@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { readProvisionProxyEndpoint } from "../src/accounts/provision-connection.ts";
 
 import {
   SHELL_SECRET_ENV_NAMES, sealShellSecrets, sealedSecret, shellSecretsSealed, unsealShellSecrets,
@@ -48,4 +49,17 @@ test("the explicit name list covers the host secrets", () => {
   for (const name of ["VOXLOOM_LLM_PROXY_TOKEN", "VOXLOOM_QCA_PAT", "VOXLOOM_BRAVE_API_KEY", "VOXLOOM_EXA_API_KEY", "GITHUB_TOKEN"]) {
     expect(SHELL_SECRET_ENV_NAMES).toContain(name);
   }
+});
+
+test("model proxy configuration requires both values and reads the sealed credential", () => {
+  const env: NodeJS.ProcessEnv = { VOXLOOM_LLM_PROXY_URL: " http://127.0.0.1:43111/ " };
+  expect(readProvisionProxyEndpoint(env)).toBeNull();
+  env.VOXLOOM_LLM_PROXY_TOKEN = " parent-token ";
+  sealShellSecrets(env);
+  expect(env.VOXLOOM_LLM_PROXY_TOKEN).toBeUndefined();
+  expect(readProvisionProxyEndpoint(env)).toEqual({ url: "http://127.0.0.1:43111/", token: "parent-token" });
+  env.VOXLOOM_LLM_PROXY_URL = "http://127.0.0.1:43222";
+  expect(readProvisionProxyEndpoint(env)).toEqual({ url: "http://127.0.0.1:43222", token: "parent-token" });
+  env.VOXLOOM_LLM_PROXY_URL = "  ";
+  expect(readProvisionProxyEndpoint(env)).toBeNull();
 });

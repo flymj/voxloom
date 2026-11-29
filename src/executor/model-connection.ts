@@ -12,7 +12,8 @@
  * those at the relay for the duration of `RuntimeHost.start`.
  */
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { forwardModelResponseBody, hostOnly, logUpstreamFetchFailure } from "../runtime/model-response-body.ts";
+import { LLM_PROXY_ENVIRONMENT, LOOPBACK_ORIGIN } from "../config/model-proxy-contract.ts";
+import { forwardModelResponse, hostOnly, logUpstreamFetchFailure } from "../runtime/model-response-body.ts";
 
 export interface ModelRelay {
   /** Loopback origin the Runtime should treat as the LLM proxy. */
@@ -32,11 +33,8 @@ export interface ModelRelayOptions {
   fetchImpl?: typeof fetch;
 }
 
-/** Same rule the parent applies before sending: http, loopback host, explicit port, no path. */
-export const LOOPBACK_ORIGIN = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):[1-9][0-9]{0,4}$/u;
 const ROUTE = /^\/(?:p|u)\/[A-Za-z0-9._-]{1,128}\/[A-Za-z0-9._\-/]*$/u;
 const FORWARDED_REQUEST_HEADERS = ["content-type", "accept", "anthropic-version", "anthropic-beta", "user-agent", "x-opencode-session"];
-const FORWARDED_RESPONSE_HEADERS = ["content-type", "retry-after", "x-request-id", "request-id"];
 
 const fail = (status: number, code: string): Response => Response.json({ error: { message: code, type: "relay_error" } }, { status });
 
@@ -92,9 +90,7 @@ export function startModelRelay(options: ModelRelayOptions): ModelRelay {
         try { response = await send(used); } catch (error) { logUpstreamFetchFailure({ hop: "executor-relay", baseUrlHost: hostOnly(used.url) }, error); return fail(502, "model_proxy_unreachable"); }
       }
       if (response.status >= 300 && response.status < 400) return fail(502, "model_proxy_redirected");
-      const out = new Headers();
-      for (const name of FORWARDED_RESPONSE_HEADERS) { const value = response.headers.get(name); if (value !== null) out.set(name, value); }
-      return new Response(forwardModelResponseBody(response, { hop: "executor-relay", baseUrlHost: hostOnly(used.url) }), { status: response.status, statusText: response.statusText, headers: out });
+      return forwardModelResponse(response, { hop: "executor-relay", baseUrlHost: hostOnly(used.url) });
     },
   });
   server.unref();
@@ -106,12 +102,12 @@ export function startModelRelay(options: ModelRelayOptions): ModelRelay {
  * so neither value is inherited by commands the Runtime later spawns.
  */
 export async function bindRuntimeProxyEnvironment<T>(relay: ModelRelay, start: () => Promise<T>): Promise<T> {
-  const previous = { url: process.env.VOXLOOM_LLM_PROXY_URL, token: process.env.VOXLOOM_LLM_PROXY_TOKEN };
-  process.env.VOXLOOM_LLM_PROXY_URL = relay.url;
-  process.env.VOXLOOM_LLM_PROXY_TOKEN = relay.secret;
+  const previous = { url: process.env[LLM_PROXY_ENVIRONMENT.url], token: process.env[LLM_PROXY_ENVIRONMENT.token] };
+  process.env[LLM_PROXY_ENVIRONMENT.url] = relay.url;
+  process.env[LLM_PROXY_ENVIRONMENT.token] = relay.secret;
   try { return await start(); }
   finally {
-    if (previous.url === undefined) delete process.env.VOXLOOM_LLM_PROXY_URL; else process.env.VOXLOOM_LLM_PROXY_URL = previous.url;
-    if (previous.token === undefined) delete process.env.VOXLOOM_LLM_PROXY_TOKEN; else process.env.VOXLOOM_LLM_PROXY_TOKEN = previous.token;
+    if (previous.url === undefined) delete process.env[LLM_PROXY_ENVIRONMENT.url]; else process.env[LLM_PROXY_ENVIRONMENT.url] = previous.url;
+    if (previous.token === undefined) delete process.env[LLM_PROXY_ENVIRONMENT.token]; else process.env[LLM_PROXY_ENVIRONMENT.token] = previous.token;
   }
 }

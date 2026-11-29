@@ -11,7 +11,8 @@ import {
   readProvisionsRoot,
   type SharedKnowledgeProvision,
 } from "../config/provisions.ts";
-import { ensureLlmProxy, LLM_PROXY_ENVIRONMENT } from "../admin/llm-proxy.ts";
+import { ensureLlmProxy } from "../admin/llm-proxy.ts";
+import { LLM_PROXY_ENVIRONMENT } from "../config/model-proxy-contract.ts";
 import { PLATFORM_CHAT_OWNER_ID } from "../chat/model.ts";
 import { readSettings } from "../config/settings.ts";
 import { inspectChannelSender } from "./channel-sender-context.ts";

@@ -44,9 +44,25 @@ export function logUpstreamFetchFailure(context: { hop: "llm-proxy" | "executor-
   });
 }
 
+const FORWARDED_RESPONSE_HEADERS = ["content-type", "retry-after", "x-request-id", "request-id"];
+
+/** Project only the response metadata and body consumed by the Runtime. */
+export function forwardModelResponse(response: Response, context?: ModelStreamContext): Response {
+  const headers = new Headers();
+  for (const name of FORWARDED_RESPONSE_HEADERS) {
+    const value = response.headers.get(name);
+    if (value !== null) headers.set(name, value);
+  }
+  return new Response(forwardModelResponseBody(response, context), {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
 // A generic reader bridge keeps Bun's request lifecycle correct on downstream
 // cancellation and preserves upstream SSE failures instead of a successful EOF.
-export function forwardModelResponseBody(response: Response, context?: ModelStreamContext): ReadableStream<Uint8Array> | null {
+function forwardModelResponseBody(response: Response, context?: ModelStreamContext): ReadableStream<Uint8Array> | null {
   if (response.body === null) return null;
   const reader = response.body.getReader();
   const eventStream = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() === "text/event-stream";

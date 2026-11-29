@@ -3,14 +3,9 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSy
 import { dirname, join } from "node:path";
 import { llmGateway } from "@aerie/agent-core";
 
-import { forwardModelResponseBody, hostOnly, logUpstreamFetchFailure } from "../runtime/model-response-body.ts";
+import { forwardModelResponse, hostOnly, logUpstreamFetchFailure } from "../runtime/model-response-body.ts";
 import { readProvisionsRoot, type ProviderProvision } from "../config/provisions.ts";
 import { PRIVATE_MODEL_ROUTES, resolvePrivateModelUpstream, type PrivateModelRoute } from "../accounts/private-model-route.ts";
-
-export const LLM_PROXY_ENVIRONMENT = Object.freeze({
-  url: "VOXLOOM_LLM_PROXY_URL",
-  token: "VOXLOOM_LLM_PROXY_TOKEN",
-} as const);
 
 /**
  * One run's access to its owner's private model route (`/u/<grantId>/...`). Only `principal`'s proxy token can use
@@ -119,10 +114,6 @@ const FORWARDED_REQUEST_HEADERS = new Set(["content-type", "accept"]);
 const ANTHROPIC_REQUEST_HEADERS = new Set(["anthropic-version", "anthropic-beta"]);
 const DEFAULT_ANTHROPIC_VERSION = "2023-06-01";
 const ZEN_REQUEST_HEADERS = new Set(["user-agent", "x-opencode-session"]);
-const FORWARDED_RESPONSE_HEADERS = new Set([
-  "content-type", "retry-after", "x-request-id", "request-id",
-]);
-
 function forwardHeaders(headers: Headers, upstreamKey: string, upstreamValue: string | null, profile: llmGateway.ProviderRequestProfile): Headers {
   const result = new Headers();
   result.set("accept-encoding", "gzip, deflate");
@@ -245,12 +236,7 @@ export function startLlmProxy(root: string, options: LlmProxyOptions = {}): LlmP
         if (response.status >= 300 && response.status < 400) {
           return jsonError(502, "Upstream private model redirected");
         }
-        const headersOut = new Headers();
-        for (const [name, value] of response.headers.entries()) {
-          if (!FORWARDED_RESPONSE_HEADERS.has(name)) continue;
-          headersOut.set(name, value);
-        }
-        return new Response(forwardModelResponseBody(response, { hop: "llm-proxy", providerId: "private", model: grant.route.model, baseUrlHost: hostOnly(upstreamUrl) }), { status: response.status, statusText: response.statusText, headers: headersOut });
+        return forwardModelResponse(response, { hop: "llm-proxy", providerId: "private", model: grant.route.model, baseUrlHost: hostOnly(upstreamUrl) });
       }
 
       const match = /^\/p\/([A-Za-z0-9._-]{1,128})(\/.*)?$/.exec(url.pathname);
@@ -332,12 +318,7 @@ export function startLlmProxy(root: string, options: LlmProxyOptions = {}): LlmP
       if (response.status >= 300 && response.status < 400) {
         return jsonError(502, `Upstream ${providerId} redirected`);
       }
-      const headersOut = new Headers();
-      for (const [name, value] of response.headers.entries()) {
-        if (!FORWARDED_RESPONSE_HEADERS.has(name)) continue;
-        headersOut.set(name, value);
-      }
-      return new Response(forwardModelResponseBody(response, { hop: "llm-proxy", providerId, model: requestedModel, baseUrlHost: hostOnly(upstream) }), { status: response.status, statusText: response.statusText, headers: headersOut });
+      return forwardModelResponse(response, { hop: "llm-proxy", providerId, model: requestedModel, baseUrlHost: hostOnly(upstream) });
     },
   });
 

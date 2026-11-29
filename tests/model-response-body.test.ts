@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { forwardModelResponseBody } from "../src/runtime/model-response-body.ts";
+import { forwardModelResponse } from "../src/runtime/model-response-body.ts";
 import { startModelRelay } from "../src/executor/model-connection.ts";
 
 for (const route of ["/p/fixture/chat/completions", "/u/grant/chat/completions"]) {
@@ -39,13 +39,37 @@ for (const route of ["/p/fixture/chat/completions", "/u/grant/chat/completions"]
 }
 
 
+test("model hops forward response status and only the allowed upstream headers", async () => {
+  const response = forwardModelResponse(new Response('{"error":"busy"}', {
+    status: 429,
+    statusText: "Slow Down",
+    headers: {
+      "content-type": "application/json",
+      "retry-after": "9",
+      "x-request-id": "edge-request",
+      "request-id": "provider-request",
+      "set-cookie": "provider-cookie=private",
+      "x-upstream-secret": "private",
+    },
+  }));
+  expect(response.status).toBe(429);
+  expect(response.statusText).toBe("Slow Down");
+  expect(Object.fromEntries(response.headers)).toEqual({
+    "content-type": "application/json",
+    "retry-after": "9",
+    "x-request-id": "edge-request",
+    "request-id": "provider-request",
+  });
+  expect(await response.json()).toEqual({ error: "busy" });
+});
+
 test("cancelling a pending model response read cancels its source and releases its lock without an error frame", async () => {
   const reasons: unknown[] = [];
   const source = new Response(new ReadableStream<Uint8Array>({
     start(controller) { controller.enqueue(new TextEncoder().encode("first")); },
     cancel(reason) { reasons.push(reason); },
   }), { headers: { "content-type": "text/event-stream" } });
-  const reader = forwardModelResponseBody(source)!.getReader();
+  const reader = forwardModelResponse(source).body!.getReader();
   expect(new TextDecoder().decode((await reader.read()).value)).toBe("first");
   const pending = reader.read();
   await reader.cancel("task cancelled");
@@ -60,7 +84,7 @@ test("non-SSE model response failures stay errors with a fixed message and relea
   const source = new Response(new ReadableStream<Uint8Array>({
     start(controller) { controller.error(new Error("private upstream URL and key")); },
   }), { headers: { "content-type": "application/json" } });
-  const reader = forwardModelResponseBody(source)!.getReader();
+  const reader = forwardModelResponse(source).body!.getReader();
   await expect(reader.read()).rejects.toThrow("Upstream model response failed");
   expect(source.body!.locked).toBe(false);
 });
@@ -73,7 +97,7 @@ test("the model response bridge applies backpressure before its consumer reads",
       if (reads <= 4) controller.enqueue(new Uint8Array([reads]));
     },
   }, { highWaterMark: 0 }));
-  const body = forwardModelResponseBody(source)!;
+  const body = forwardModelResponse(source).body!;
   await Bun.sleep(0);
   expect(reads).toBe(1);
   const reader = body.getReader();
