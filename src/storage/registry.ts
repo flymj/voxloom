@@ -1493,6 +1493,18 @@ interface CodingTaskMessageScheduleRow {
   updated_at: number;
 }
 
+const CODING_ATTEMPT_CLAIMABLE = `(
+  (status IN ('queued','retry') AND available_at<=? AND lease_until IS NULL)
+  OR (status='running' AND lease_until<?)
+  OR (status='cancel_requested' AND available_at<=?
+      AND (lease_until IS NULL OR lease_until<?))
+)`;
+
+const CLAIM_CODING_ATTEMPT = `UPDATE coding_attempt_schedule
+  SET status=CASE WHEN status='cancel_requested' THEN 'cancel_requested' ELSE 'running' END,
+      attempt_count=attempt_count+1,lease_owner=?,lease_until=?,updated_at=?
+  WHERE attempt_id=?`;
+
 interface CodingAttemptScheduleRow {
   attempt_id: string;
   installation_id: string;
@@ -7877,21 +7889,11 @@ export class Registry {
     return this.db.transaction(() => {
       const row = this.db.query(
         `SELECT attempt_id FROM coding_attempt_schedule
-         WHERE ((status IN ('queued','retry') AND available_at<=?
-                 AND lease_until IS NULL)
-            OR (status='running' AND lease_until<?)
-            OR (status='cancel_requested' AND available_at<=?
-                AND (lease_until IS NULL OR lease_until<?)))
+         WHERE ${CODING_ATTEMPT_CLAIMABLE}
          ORDER BY created_at,attempt_id LIMIT 1`,
       ).get(now, now, now, now) as { attempt_id: string } | null;
       if (row === null) return null;
-      this.db.query(
-        `UPDATE coding_attempt_schedule
-         SET status=CASE WHEN status='cancel_requested'
-                         THEN 'cancel_requested' ELSE 'running' END,
-             attempt_count=attempt_count+1,lease_owner=?,lease_until=?,updated_at=?
-         WHERE attempt_id=?`,
-      ).run(owner, now + leaseMs, now, row.attempt_id);
+      this.db.query(CLAIM_CODING_ATTEMPT).run(owner, now + leaseMs, now, row.attempt_id);
       return this.getCodingAttemptSchedule(row.attempt_id);
     }).immediate();
   }
@@ -7914,16 +7916,7 @@ export class Registry {
     }
     return this.db.transaction(() => {
       const changed = this.db.query(
-        `UPDATE coding_attempt_schedule
-         SET status=CASE WHEN status='cancel_requested'
-                         THEN 'cancel_requested' ELSE 'running' END,
-             attempt_count=attempt_count+1,lease_owner=?,lease_until=?,updated_at=?
-         WHERE attempt_id=?
-           AND ((status IN ('queued','retry') AND available_at<=?
-                 AND lease_until IS NULL)
-              OR (status='running' AND lease_until<?)
-              OR (status='cancel_requested' AND available_at<=?
-                  AND (lease_until IS NULL OR lease_until<?)))`,
+        `${CLAIM_CODING_ATTEMPT} AND ${CODING_ATTEMPT_CLAIMABLE}`,
       ).run(owner, now + leaseMs, now, attemptId, now, now, now, now);
       if (Number(changed.changes) !== 1) return null;
       return this.getCodingAttemptSchedule(attemptId);
