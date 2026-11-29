@@ -157,6 +157,7 @@ import { adminRefusal, type AdminRefusal } from "./admin-protocol.ts";
 import { createAdminPort, proposalOf, type AdminAppliedFacts } from "./admin-port.ts";
 import { CHAT_UPDATE_AGENT_REFUSAL, CHAT_UPDATE_TO_AGENT_FIELD } from "./admin-protocol.ts";
 import { chatControlTools, chatOperatorTools, invocableTools, McpToolError, parseAgentRef, TENANT_AGENT_TOOLS, type ControlPrincipal } from "../../control/catalog.ts";
+import { agentConfiguration } from "../../control/agent-configuration.ts";
 import { changeTool, CHANGE_UPDATE_AGENT_KEYS } from "../../control/change-tools.ts";
 import { describeApplied, inverseCall } from "../../control/change-receipts.ts";
 import { gateConfirmTier, GATED_TOOLS } from "../../control/confirm-tier.ts";
@@ -7892,12 +7893,7 @@ export class PersonalToolsService implements PersonalHttpService {
           const raw: Record<string, unknown> = { ...apply.patch };
           const workspaceRoot = typeof raw.workspaceRoot === "string" ? raw.workspaceRoot : undefined;
           delete raw.workspaceRoot;
-          const legacyConfig = typeof raw.configuration === "object" && raw.configuration !== null && !Array.isArray(raw.configuration)
-            ? raw.configuration as Record<string, unknown> : {};
-          const configuration: Record<string, unknown> = { ...legacyConfig };
-          for (const key of ["limits", "serviceProfile", "thinkingEffort", "knowloomKbs", "mcpServers", "workspaceDirectories", "continuousTask", "discloseKnowledgeSources", "discloseCodePaths", "memoryModelId", "backupModelId"]) {
-            if (raw[key] !== undefined) configuration[key] = raw[key];
-          }
+          const configuration = agentConfiguration(raw, { preserveNested: true });
           if (workspaceRoot !== undefined) {
             configuration.workspaceDirectories = [
               { kind: "path", path: workspaceRoot, access: "read_write", isDefault: true },

@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -102,6 +103,23 @@ test("same canonical content replays exactly one persisted Agent", async () => {
   const first = await f.call({ ...request, instructions: "Be precise.", access: "off", a2aPublished: false });
   const replay = await f.call({ a2aPublished: false, access: "off", instructions: "Be precise.", idempotencyKey: request.idempotencyKey, model: request.model, name: request.name });
   expect(replay).toEqual(first);
+  expectOneAgent(f, first);
+});
+
+test("legacy nested configuration replays the v1 digest of equivalent flat options", async () => {
+  const f = fixture();
+  const limits = { maxConcurrentTasks: 2 };
+  const first = await f.call({
+    ...request,
+    discloseCodePaths: false,
+    configuration: { discloseCodePaths: true, limits },
+  });
+  const digest = createHash("sha256").update(JSON.stringify({
+    version: 1, name: request.name, model: request.model, instructions: null, access: null, a2aPublished: null,
+    configuration: { limits, discloseCodePaths: false },
+  })).digest("hex");
+  expect(records(f.db)[0]!.request_digest).toBe(digest);
+  expect(await f.call({ ...request, discloseCodePaths: false, limits })).toEqual(first);
   expectOneAgent(f, first);
 });
 

@@ -5,6 +5,7 @@ import type { McpEntryView } from "../accounts/personal-tools/mcp-entry-store.ts
 import { GET_SHARED_INSTRUCTIONS, SET_SHARED_INSTRUCTIONS, SHARED_INSTRUCTIONS_MAX, SHARED_INSTRUCTIONS_SCOPE } from "../accounts/personal-tools/shared-instructions.ts";
 import { STANDING_TOOL_CLASSES } from "../accounts/personal-tools/standing-approvals.ts";
 import { PLATFORM_DEFAULT_MODEL_ID } from "../config/managed-model-selection.ts";
+import { agentConfigurationProperties } from "./agent-configuration.ts";
 import type { ControlPrincipal, McpPrincipal } from "./principal.ts";
 
 export type { ControlPrincipal, McpPrincipal };
@@ -39,36 +40,6 @@ export interface McpToolSpec {
 const refProperty = { type: "string", description: "Stable Agent reference `<ownerAccountId>/<agentId>`." };
 const taskIdProperty = { type: "string", minLength: 1, maxLength: 128 };
 const receiptProperty = { type: "string", minLength: 1, maxLength: 128, description: "Task-scoped receipt from an anonymous submit_task response; authorizes only that task." };
-/** Configuration fields shared by create/update; validation and confirmation stay in AdminService. */
-const agentConfigurationProperties = {
-  serviceProfile: { type: "object", properties: {
-    portrait: { type: "string", enum: ["engineering", "project", "research", "panda", "fox", "cat", "robot"] },
-    specialty: { type: "string", maxLength: 60 }, tagline: { type: "string", maxLength: 100 },
-    intro: { type: "string", maxLength: 600 }, example: { type: "string", maxLength: 250 },
-    strengths: { type: "array", maxItems: 8, items: { type: "string", minLength: 1, maxLength: 40 } },
-    whenToCall: { type: "string", maxLength: 300 }, notFor: { type: "string", maxLength: 300 },
-    examples: { type: "array", maxItems: 3, items: { type: "string", maxLength: 250 } },
-    cardFacts: { type: "string", enum: ["full", "profile"] },
-  }, required: ["portrait", "specialty", "tagline", "intro", "example"], additionalProperties: false },
-  knowloomKbs: { type: "array", maxItems: 16, items: { type: "string", minLength: 1, maxLength: 256 } },
-  mcpServers: { type: "array", maxItems: 16, items: { type: "string", minLength: 1, maxLength: 128 } },
-  workspaceDirectories: { type: "array", maxItems: 16, items: { type: "object", properties: {
-    kind: { type: "string", enum: ["home", "path"] }, path: { type: "string", maxLength: 1024 },
-    access: { type: "string", enum: ["read_only", "read_write"] }, isDefault: { type: "boolean" },
-  }, additionalProperties: false } },
-  limits: { type: "object", properties: {
-    maxConcurrentTasks: { type: ["integer", "null"], minimum: 1 },
-    maxChildAgentsPerTask: { type: ["integer", "null"], minimum: 1 },
-    maxTaskRuntimeSeconds: { type: ["integer", "null"], minimum: 1 },
-    maxChildRuntimeSeconds: { type: ["integer", "null"], minimum: 1 },
-    maxToolCallsPerTask: { type: ["integer", "null"], minimum: 1 },
-  }, additionalProperties: false },
-  continuousTask: { type: "object", properties: { enabled: { type: "boolean" } }, required: ["enabled"], additionalProperties: false },
-  discloseKnowledgeSources: { type: "boolean" }, discloseCodePaths: { type: "boolean" },
-  thinkingEffort: { type: ["string", "null"], enum: ["auto", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", null] },
-  memoryModelId: { type: ["string", "null"], maxLength: 200 },
-  backupModelId: { type: ["string", "null"], maxLength: 200 },
-};
 const skillsProperty = { type: "array", maxItems: 64, items: { type: "object", properties: {
   name: { type: "string", minLength: 1, maxLength: 128 }, digest: { type: "string", pattern: "^[0-9a-f]{64}$" },
 }, required: ["name", "digest"], additionalProperties: false } };

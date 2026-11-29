@@ -4,6 +4,7 @@
  * chat surface, routes Agent-definition tools to the tenant and the rest to the control executor, and turns a
  * capability-widening update into an owner approval. It never throws.
  */
+import { agentConfiguration } from "../../control/agent-configuration.ts";
 import { chatControlTools, chatOperatorTools, DISCOVERY_TOOLS, invocableTools, parseAgentRef, TENANT_AGENT_TOOLS, toolError, type ControlPrincipal, type ToolOutcome } from "../../control/catalog.ts";
 import { searchTools } from "../../control/discovery.ts";
 import { declaredFields, fieldsForToolArgs, SECRET_ARGUMENT_MESSAGE, secretInArguments } from "../../control/owner-fields.ts";
@@ -145,10 +146,7 @@ export function createAdminPort(deps: AdminPortDeps): AdminExecutionPort {
       }
       const placement = args.placement === undefined ? undefined : typeof args.placement === "string" ? args.placement.trim() : null;
       if (placement === null || (placement !== undefined && (placement === "" || placement.length > 80 || /[\u0000-\u001f\u007f-\u009f]/u.test(placement)))) return fail("invalid_arguments", "placement must be 1-80 characters without control characters.");
-      const createConfig: Record<string, unknown> = isRecord(args.configuration) ? { ...args.configuration } : {};
-      for (const key of ["serviceProfile", "limits", "workspaceDirectories", "thinkingEffort", "knowloomKbs", "mcpServers", "continuousTask", "discloseKnowledgeSources", "discloseCodePaths", "memoryModelId", "backupModelId"] as const) {
-        if (args[key] !== undefined) createConfig[key] = args[key];
-      }
+      const createConfig = agentConfiguration(args, { preserveNested: true });
       const createItems: FrozenSelfChange["items"] = [{ key: "displayName", field: "displayName", tier: "confirm", before: null, after: args.name }];
       if (typeof args.model === "string") createItems.push({ key: "modelId", field: "modelId", tier: "confirm", before: null, after: args.model });
       if (typeof createConfig.thinkingEffort === "string") createItems.push({ key: "thinkingEffort", field: "thinkingEffort", tier: "confirm", before: null, after: createConfig.thinkingEffort });

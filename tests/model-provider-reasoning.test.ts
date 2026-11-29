@@ -1,6 +1,7 @@
+import { checkUpdateImagegenProviderArgs, rotateImagegenProviderKeyProposal } from "../src/control/imagegen-provider-tool.ts";
 // add_model_provider / update_model_provider `reasoning`: strict argument checks, the proposal, and what is stored.
 import { expect, test } from "bun:test";
-import { checkModelProviderArgs, checkUpdateModelProviderArgs, modelProviderProposal, resolveEffectiveProviderPatch, updateModelProviderProposal } from "../src/control/model-provider-tool.ts";
+import { checkModelProviderArgs, checkUpdateModelProviderArgs, modelProviderProposal, resolveEffectiveProviderPatch, rotateProviderKeyProposal, updateModelProviderProposal } from "../src/control/model-provider-tool.ts";
 import { CONTROL_TOOLS } from "../src/control/catalog.ts";
 
 const base = { providerId: "local", label: "Local", baseUrl: "http://127.0.0.1:8000/v1", models: ["m1", "m2"] };
@@ -92,4 +93,23 @@ test("update_model_provider validates budget declarations against the provider's
   expect(resolveEffectiveProviderPatch({ providerId: "local", apiFormat: "openai" }, existing)).toMatchObject({ ok: true, reasoning: {} });
   const proposal = updateModelProviderProposal({ providerId: "local", reasoning: { m1: budgetDecl } }, { modelProviderDetail: () => existing } as never);
   expect(proposal.ok && proposal.proposal.items.find(item => item.key === "reasoning")?.after).toContain("anthropic_thinking 1024-64000 tokens low/high/none");
+});
+
+test("model and image generation tools report the same provider validation failures", () => {
+  for (const check of [checkUpdateModelProviderArgs, checkUpdateImagegenProviderArgs]) {
+    expect(check({ providerId: "my.Provider_1", baseUrl: "  https://example.test/v1?profile=one  " }))
+      .toMatchObject({ ok: true, value: { providerId: "my.Provider_1", baseUrl: "https://example.test/v1?profile=one" } });
+    expect(check({ providerId: "my-provider", baseUrl: "https://user:credential@example.test/v1" }))
+      .toEqual({ ok: false, error: { isError: true, payload: {
+        code: "invalid_arguments", message: "baseUrl must not contain credentials; the API key is entered when you approve.",
+      } } });
+    expect(check({ providerId: "my-provider", baseUrl: "https://example.test/v1#unsafe" }))
+      .toMatchObject({ ok: false, error: { payload: { message: "baseUrl must not contain a fragment." } } });
+    expect(check({ providerId: "my-provider", "Bearer-Token": "credential", extra: true }))
+      .toMatchObject({ ok: false, error: { payload: { code: "secret_detected" } } });
+  }
+  for (const rotate of [rotateProviderKeyProposal, rotateImagegenProviderKeyProposal]) {
+    expect(rotate({ providerId: "my-provider", revision: Number.MAX_SAFE_INTEGER + 1 }, undefined))
+      .toEqual({ isError: true, payload: { code: "invalid_arguments", message: "revision must be a positive integer." } });
+  }
 });

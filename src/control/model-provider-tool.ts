@@ -5,6 +5,10 @@
  * (`PlatformPort.addModelProvider`), never a second writer. The key reaches it only as `ownerFields.apiKey`.
  */
 import { ok, toolError, type ToolOutcome } from "./catalog.ts";
+import {
+  checkTargetProviderArgs, clipProviderText as clip, invalidProviderArgument as bad, isProviderId,
+  parseProviderRevision, PROVIDER_ID_ERROR, PROVIDER_SECRET_ARG_KEY, validateProviderBaseUrl,
+} from "./provider-arguments.ts";
 import type { ControlProposal } from "./execute.ts";
 import type { PlatformPort } from "./operator-tools.ts";
 import { checkReasoningDeclaration, declaredFormatMismatch, type DeclaredReasoning } from "../config/reasoning-declaration.ts";
@@ -15,22 +19,6 @@ export interface ModelProviderArgs { providerId: string; label: string; baseUrl:
 
 const ALLOWED = ["providerId", "label", "baseUrl", "apiFormat", "models", "reasoning", "modelCapabilities"];
 const UPDATE_ALLOWED = ["providerId", "label", "baseUrl", "apiFormat", "models", "sharedModels", "reasoning", "modelCapabilities", "revision"];
-const TARGET_ALLOWED = ["providerId", "revision"];
-const PROVIDER_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
-const SECRET_ARG_KEY = /^(?:api[_-]?key|secret|token|bearer[_-]?token|password)$/iu;
-const clip = (value: string, max: number): string => { const chars = Array.from(value.replace(/[\u0000-\u001f\u007f-\u009f]/gu, " ").trim()); return chars.length > max ? `${chars.slice(0, max).join("")}…` : chars.join(""); };
-const bad = (message: string): { ok: false; error: ToolOutcome } => ({ ok: false, error: toolError("invalid_arguments", message) });
-
-function validateBaseUrl(baseUrl: unknown): { ok: true; value: string } | { ok: false; error: ToolOutcome } {
-  if (typeof baseUrl !== "string" || baseUrl.trim() === "" || baseUrl.length > 2000) return bad("baseUrl must be 1-2000 characters.");
-  let url: URL;
-  try { url = new URL(baseUrl.trim()); } catch { return bad("baseUrl must be an http or https URL."); }
-  if (url.protocol !== "http:" && url.protocol !== "https:") return bad("baseUrl must be an http or https URL.");
-  if (url.username !== "" || url.password !== "") return bad("baseUrl must not contain credentials; the API key is entered when you approve.");
-  if (url.hash !== "") return bad("baseUrl must not contain a fragment.");
-  return { ok: true, value: baseUrl.trim() };
-}
-
 function parseModelIdList(value: unknown, field: string, minItems: number): { ok: true; value: string[] } | { ok: false; error: ToolOutcome } {
   if (!Array.isArray(value) || value.length < minItems || value.length > 32) {
     return bad(`${field} must list ${minItems}-32 model ids.`);
@@ -92,12 +80,6 @@ function describeCapabilities(caps: DeclaredModelCapabilities): string {
   }).join("；");
 }
 
-function parseRevision(value: unknown): { ok: true; value: number | undefined } | { ok: false; error: ToolOutcome } {
-  if (value === undefined) return { ok: true, value: undefined };
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) return bad("revision must be a positive integer.");
-  return { ok: true, value };
-}
-
 function executorRefreshInfo(result: {
   restartRequired: boolean;
   executorRefresh?: "immediate" | "deferred" | "restart_required";
@@ -123,9 +105,9 @@ export function checkModelProviderArgs(args: Record<string, unknown>): { ok: tru
   const unknown = Object.keys(args).find(key => !ALLOWED.includes(key));
   if (unknown !== undefined) return bad(`${clip(unknown, 40)} is not an argument of add_model_provider.`);
   const { providerId, label, baseUrl, apiFormat, models } = args;
-  if (typeof providerId !== "string" || !PROVIDER_ID.test(providerId)) return bad("providerId must be 1-128 characters from A-Z a-z 0-9 . _ -, starting with a letter or digit.");
+  if (!isProviderId(providerId)) return bad(PROVIDER_ID_ERROR);
   if (typeof label !== "string" || label.trim() === "" || label.length > 200) return bad("label must be 1-200 characters.");
-  const checkedUrl = validateBaseUrl(baseUrl);
+  const checkedUrl = validateProviderBaseUrl(baseUrl);
   if (!checkedUrl.ok) return checkedUrl;
   const format = apiFormat === undefined ? "openai" : apiFormat;
   if (!(MODEL_PROVIDER_FORMATS as readonly unknown[]).includes(format)) return bad(`apiFormat must be ${MODEL_PROVIDER_FORMATS.join(", ")}.`);
@@ -205,14 +187,14 @@ export interface UpdateModelProviderArgs {
 }
 
 export function checkUpdateModelProviderArgs(args: Record<string, unknown>): { ok: true; value: UpdateModelProviderArgs } | { ok: false; error: ToolOutcome } {
-  const secretKey = Object.keys(args).find(key => SECRET_ARG_KEY.test(key));
+  const secretKey = Object.keys(args).find(key => PROVIDER_SECRET_ARG_KEY.test(key));
   if (secretKey !== undefined) {
     return { ok: false, error: toolError("secret_detected", "Use rotate_model_provider_key to update an API key; secrets are never accepted as arguments.") };
   }
   const unknown = Object.keys(args).find(key => !UPDATE_ALLOWED.includes(key));
   if (unknown !== undefined) return bad(`${clip(unknown, 40)} is not an argument of update_model_provider.`);
   const { providerId, label, baseUrl, apiFormat, models, sharedModels, reasoning, modelCapabilities, revision } = args;
-  if (typeof providerId !== "string" || !PROVIDER_ID.test(providerId)) return bad("providerId must be 1-128 characters from A-Z a-z 0-9 . _ -, starting with a letter or digit.");
+  if (!isProviderId(providerId)) return bad(PROVIDER_ID_ERROR);
   let cleanLabel: string | undefined;
   if (label !== undefined) {
     if (typeof label !== "string" || label.trim() === "" || label.length > 200) return bad("label must be 1-200 characters.");
@@ -220,7 +202,7 @@ export function checkUpdateModelProviderArgs(args: Record<string, unknown>): { o
   }
   let cleanBaseUrl: string | undefined;
   if (baseUrl !== undefined) {
-    const checkedUrl = validateBaseUrl(baseUrl);
+    const checkedUrl = validateProviderBaseUrl(baseUrl);
     if (!checkedUrl.ok) return checkedUrl;
     cleanBaseUrl = checkedUrl.value;
   }
@@ -246,7 +228,7 @@ export function checkUpdateModelProviderArgs(args: Record<string, unknown>): { o
   if (!checkedReasoning.ok) return checkedReasoning;
   const checkedCapabilities = parseModelCapabilities(modelCapabilities, cleanModels);
   if (!checkedCapabilities.ok) return checkedCapabilities;
-  const checkedRevision = parseRevision(revision);
+  const checkedRevision = parseProviderRevision(revision);
   if (!checkedRevision.ok) return checkedRevision;
   if (cleanLabel === undefined && cleanBaseUrl === undefined && cleanFormat === undefined && cleanModels === undefined && cleanShared === undefined && checkedReasoning.value === undefined && checkedCapabilities.value === undefined) {
     return bad("Pass at least one field to update (label, baseUrl, apiFormat, models, sharedModels, reasoning or modelCapabilities).");
@@ -413,16 +395,6 @@ export async function executeUpdateModelProvider(
     defaultModelSet: result.defaultModelSet,
     ...executorRefreshInfo(result),
   });
-}
-
-export function checkTargetProviderArgs(args: Record<string, unknown>, toolName: string): { ok: true; value: { providerId: string; revision?: number } } | { ok: false; error: ToolOutcome } {
-  const unknown = Object.keys(args).find(key => !TARGET_ALLOWED.includes(key));
-  if (unknown !== undefined) return bad(`${clip(unknown, 40)} is not an argument of ${toolName}.`);
-  const { providerId, revision } = args;
-  if (typeof providerId !== "string" || !PROVIDER_ID.test(providerId)) return bad("providerId must be 1-128 characters from A-Z a-z 0-9 . _ -, starting with a letter or digit.");
-  const checkedRevision = parseRevision(revision);
-  if (!checkedRevision.ok) return checkedRevision;
-  return { ok: true, value: { providerId, ...(checkedRevision.value === undefined ? {} : { revision: checkedRevision.value }) } };
 }
 
 export function rotateProviderKeyProposal(
