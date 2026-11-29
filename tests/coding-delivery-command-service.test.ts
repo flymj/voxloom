@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,6 +16,7 @@ import { CodingNotificationScheduler } from "../src/coding/notification-service.
 import { CodingTaskScheduler } from "../src/coding/task-scheduler.ts";
 import { CodingDeliveryCommandService } from "../src/coding/delivery-command-service.ts";
 import { CodingTaskOutboxReconciler } from "../src/coding/task-outbox-reconciler.ts";
+import { requestCodingDeliveryRecovery } from "../src/coding/delivery-recovery.ts";
 import { CodingTaskService } from "../src/coding/task-service.ts";
 import { Registry } from "../src/storage/registry.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
@@ -111,7 +113,7 @@ function fixture(eventSourced = true) {
   const attempt = store.getCodingTaskAttempt(logical.latestAttemptId)!;
   new CodingTaskOutboxReconciler({ registry, workspaces })
     .reconcileInstallation(installation, 101);
-  return { registry, workspaces, installation, store, admitted, attempt };
+  return { root, registry, workspaces, installation, store, admitted, attempt };
 }
 
 function provider(capability?: Partial<ChannelCapabilities>) {
@@ -266,6 +268,103 @@ test("an unverified finalized card falls back to one readable text reply before 
     ? channel.sends[1].presentation.text
     : "").toContain("代码分析完成");
 });
+
+test.each([
+  ["completed", "with Registry receipt"],
+  ["dead_letter", "with Registry receipt"],
+  ["dead_letter", "from pre-receipt Registry"],
+] as const)(
+  "replaying recovery after the sender reaches %s %s preserves the newer delivery",
+  async (outcome, origin) => {
+    const value = fixture();
+    const channel = provider();
+    let failSend = true;
+    const sendFinalized = channel.port.sendFinalized;
+    channel.port.sendFinalized = async (input) => {
+      if (failSend) throw new ChannelSendError("permanent", "provider rejected");
+      return sendFinalized(input);
+    };
+    const delivery = new CodingDeliveryCommandService({
+      registry: value.registry,
+      workspaces: value.workspaces,
+      channels: channel.port,
+      workerId: "delivery-worker",
+      leaseMs: 1_000,
+      maxAttempts: 5,
+    });
+    const deliveryId = `${value.attempt.attemptId}:delivery:acceptance`;
+    const getSchedule = () => value.registry.getCodingDeliverySchedule(deliveryId);
+    const reconciler = new CodingTaskOutboxReconciler(value);
+    const requestRecovery = (now: number) =>
+      requestCodingDeliveryRecovery(value.store, {
+        taskId: value.admitted.taskId,
+        attemptId: value.attempt.attemptId,
+        stage: "acceptance",
+        expectedDeliveryRevision: value.store.getCodingTaskDelivery(deliveryId)!.revision,
+        actorId: "operator",
+        now,
+      });
+
+    expect(await delivery.deliverNow(deliveryId, 110)).toBe(true);
+    requestRecovery(120);
+    const events = value.store.domainEvents();
+    const projectionName = "coding-registry-schedule-v1";
+    const checkpoint = events.loadCheckpoint(projectionName);
+    const saveCheckpoint = events.saveCheckpoint.bind(events);
+    events.saveCheckpoint = (input) => {
+      if (input.projectionName === projectionName) throw new Error("checkpoint interrupted");
+      saveCheckpoint(input);
+    };
+    expect(() => reconciler.reconcileInstallation(value.installation, 121))
+      .toThrow("checkpoint interrupted");
+    expect(events.loadCheckpoint(projectionName)).toEqual(checkpoint);
+    expect(value.registry.getCodingDeliverySchedule(deliveryId))
+      .toMatchObject({ status: "pending", attemptCount: 1, availableAt: 120 });
+    events.saveCheckpoint = saveCheckpoint;
+
+    failSend = outcome === "dead_letter";
+    expect(await delivery.deliverNow(deliveryId, 122)).toBe(true);
+    const settled = value.registry.getCodingDeliverySchedule(deliveryId);
+    expect(settled).toMatchObject({ status: outcome, attemptCount: 2 });
+    if (origin === "from pre-receipt Registry") {
+      // The migration initializes this marker to zero for pre-existing rows.
+      const db = new Database(join(value.root, "registry.sqlite"), { readwrite: true });
+      try {
+        db.query("UPDATE coding_delivery_schedule SET last_recovery_sequence=0 WHERE delivery_id=?")
+          .run(deliveryId);
+      } finally {
+        db.close();
+      }
+    }
+    expect(() => reconciler.reconcileInstallation(value.installation, 123)).not.toThrow();
+    expect(getSchedule()).toEqual(settled);
+    expect(events.loadCheckpoint(projectionName)!.globalPosition)
+      .toBeGreaterThan(checkpoint!.globalPosition);
+    expect(await delivery.deliverNow(deliveryId, 124)).toBe(false);
+
+    if (outcome === "dead_letter") {
+      requestRecovery(130);
+      reconciler.reconcileInstallation(value.installation, 131);
+      expect(getSchedule()).toMatchObject({
+        status: "pending",
+        attemptCount: 2,
+        responseId: settled!.responseId,
+        availableAt: 130,
+      });
+      failSend = false;
+      expect(await delivery.deliverNow(deliveryId, 132)).toBe(true);
+      reconciler.reconcileInstallation(value.installation, 133);
+      expect(getSchedule()).toMatchObject({
+        status: "completed",
+        attemptCount: 3,
+        responseId: settled!.responseId,
+      });
+    }
+    reconciler.reconcileInstallation(value.installation, 134);
+    expect(await delivery.deliverNow(deliveryId, 135)).toBe(false);
+    expect(channel.sends).toHaveLength(1);
+  },
+);
 
 test("a transient provider failure retries the same idempotency key without reopening execution", async () => {
   const value = fixture();

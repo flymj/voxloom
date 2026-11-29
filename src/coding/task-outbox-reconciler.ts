@@ -7,6 +7,7 @@ import type {
   CodingAttemptQueuedV1,
   CodingDeliveryRecoveryRequestedV1,
   CodingDeliveryRequestedV1,
+  CodingDeliveryStartedV1,
 } from "./coding-events.ts";
 
 const REGISTRY_SCHEDULE_PROJECTION = "coding-registry-schedule-v1";
@@ -31,12 +32,15 @@ export interface CodingTaskOutboxRegistry {
     installationId: string;
     availableAt: number;
   }): unknown;
+  getCodingDeliverySchedule?(deliveryId: string): { attemptCount: number } | null;
   recoverDeadLetterCodingDeliverySchedule?(input: {
     deliveryId: string;
     attemptId: string;
     installationId: string;
     availableAt: number;
     recoveredAt: number;
+    expectedAttemptCount: number;
+    recoverySequence: number;
   }): unknown;
 }
 
@@ -133,15 +137,36 @@ export class CodingTaskOutboxReconciler {
           deliveriesMaterialized += 1;
         } else if (event.eventType === "CodingDeliveryRecoveryRequested") {
           const payload = event.payload as CodingDeliveryRecoveryRequestedV1;
-          if (this.#registry.recoverDeadLetterCodingDeliverySchedule === undefined) {
+          if (
+            this.#registry.getCodingDeliverySchedule === undefined ||
+            this.#registry.recoverDeadLetterCodingDeliverySchedule === undefined
+          ) {
             throw new Error("coding delivery recovery schedule support is unavailable");
           }
+          // Registry increments this counter before the sender appends its start
+          // event. Read it first to fence a claim concurrent with this replay,
+          // including old repair events that predate a recorded delivery start.
+          const scheduled = this.#registry.getCodingDeliverySchedule(payload.deliveryId);
+          if (scheduled === null) {
+            throw new Error(`coding delivery schedule ${payload.deliveryId} not found`);
+          }
+          const starts = eventStore.readAggregate("coding_delivery", payload.deliveryId)
+            .filter((item) => item.eventType === "CodingDeliveryStarted");
+          const priorStart = starts.findLast((item) => item.aggregateSequence < event.aggregateSequence);
+          const nextStart = starts.find((item) => item.aggregateSequence > event.aggregateSequence);
+          const expectedAttemptCount = priorStart !== undefined
+            ? (priorStart.payload as CodingDeliveryStartedV1).attemptNumber
+            : nextStart !== undefined
+            ? (nextStart.payload as CodingDeliveryStartedV1).attemptNumber - 1
+            : scheduled.attemptCount;
           this.#registry.recoverDeadLetterCodingDeliverySchedule({
             deliveryId: payload.deliveryId,
             attemptId: payload.attemptId,
             installationId: identity.installationId,
             availableAt: payload.availableAt,
             recoveredAt: payload.recoveredAt,
+            expectedAttemptCount,
+            recoverySequence: event.aggregateSequence,
           });
           store.markCodingDeliveryScheduleIntentMaterialized(
             payload.deliveryId,

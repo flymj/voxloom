@@ -91,7 +91,7 @@ function foregroundInstallationId(scope: string): string | null {
   return /^([^:]+):foreground(?::|$)/u.exec(scope)?.[1] ?? null;
 }
 
-export const REGISTRY_SCHEMA_VERSION = 89;
+export const REGISTRY_SCHEMA_VERSION = 90;
 const SCHEMA_VERSION = REGISTRY_SCHEMA_VERSION;
 const ROUTINE_CONTROL_SCHEMA = `
 CREATE TABLE IF NOT EXISTS routine_run_grants(
@@ -1524,6 +1524,7 @@ interface CodingDeliveryScheduleRow {
   response_id: string;
   status: CodingDeliveryScheduleRecord["status"];
   attempt_count: number;
+  last_recovery_sequence: number;
   lease_owner: string | null;
   lease_until: number | null;
   available_at: number;
@@ -3473,6 +3474,10 @@ export class Registry {
           addColumnIfMissing(db, "account_access_tokens", "last_used_at", "INTEGER CHECK (last_used_at IS NULL OR typeof(last_used_at) = 'integer')");
           addColumnIfMissing(db, "account_access_tokens", "revoked_at", "INTEGER CHECK (revoked_at IS NULL OR typeof(revoked_at) = 'integer')");
           current = 89;
+        }
+        if (current === 89) {
+          addColumnIfMissing(db, "coding_delivery_schedule", "last_recovery_sequence", "INTEGER NOT NULL DEFAULT 0");
+          current = 90;
         }
         if (current !== stored.version) {
           db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(current);
@@ -8196,6 +8201,8 @@ export class Registry {
     installationId: string;
     availableAt: number;
     recoveredAt: number;
+    expectedAttemptCount: number;
+    recoverySequence: number;
   }): CodingDeliveryScheduleRecord {
     if (
       input.deliveryId.trim() === "" ||
@@ -8204,39 +8211,47 @@ export class Registry {
       !Number.isSafeInteger(input.availableAt) ||
       input.availableAt < 0 ||
       !Number.isSafeInteger(input.recoveredAt) ||
-      input.recoveredAt < 0
+      input.recoveredAt < 0 ||
+      !Number.isSafeInteger(input.expectedAttemptCount) ||
+      input.expectedAttemptCount < 0 ||
+      !Number.isSafeInteger(input.recoverySequence) ||
+      input.recoverySequence < 1
     ) {
       throw new Error("coding delivery recovery schedule is invalid");
     }
     return this.db.transaction(() => {
-      const existing = this.getCodingDeliverySchedule(input.deliveryId);
-      if (existing === null) {
+      const row = this.db.query(
+        "SELECT * FROM coding_delivery_schedule WHERE delivery_id=?",
+      ).get(input.deliveryId) as CodingDeliveryScheduleRow | null;
+      if (row === null) {
         throw new Error(`coding delivery schedule ${input.deliveryId} not found`);
       }
+      const existing = codingDeliveryScheduleFromRow(row);
       if (
         existing.attemptId !== input.attemptId ||
         existing.installationId !== input.installationId
       ) {
         throw new PersistenceConflictError("coding delivery recovery ownership differs");
       }
-      if (existing.status !== "dead_letter") {
-        if (existing.status === "completed") {
-          throw new PersistenceConflictError("completed coding delivery cannot be recovered");
-        }
-        return existing;
-      }
+      if (
+        row.last_recovery_sequence >= input.recoverySequence ||
+        existing.status !== "dead_letter" ||
+        existing.attemptCount !== input.expectedAttemptCount
+      ) return existing;
       const changed = this.db.query(
         `UPDATE coding_delivery_schedule
          SET status='pending',lease_owner=NULL,lease_until=NULL,
-             available_at=?,updated_at=?
+             available_at=?,updated_at=?,last_recovery_sequence=?
          WHERE delivery_id=? AND attempt_id=? AND installation_id=?
-           AND status='dead_letter'`,
+           AND status='dead_letter' AND attempt_count=?`,
       ).run(
         input.availableAt,
         input.recoveredAt,
+        input.recoverySequence,
         input.deliveryId,
         input.attemptId,
         input.installationId,
+        input.expectedAttemptCount,
       );
       if (Number(changed.changes) !== 1) {
         throw new PersistenceConflictError("coding delivery recovery status changed");
