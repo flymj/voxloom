@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildPersonalAgentRun, PERSONAL_TASK_HOST_NOTE } from "../src/accounts/personal-tools/agent-run.ts";
 import { resolvePaths } from "../src/config/paths.ts";
-import { Registry } from "../src/storage/registry.ts";
+import { Registry, REGISTRY_SCHEMA_VERSION } from "../src/storage/registry.ts";
 import { seedDefaultProviderSkills } from "./provider-skills-fixture.ts";
 import { writeProvisionsRoot, writeSharedProvisionsRoot, writeProvisionsStateRoot } from "../src/config/provisions.ts";
 
@@ -189,27 +189,78 @@ test("a changed, missing, disabled or unsafe definition fails with a fixed code 
     agent: { ownerAccountId: other, agentId: f.agent.agentId, revision: f.agent.revision } })).toThrow("personal_agent_unavailable");
 });
 
-test("registry is read without writing: current schema loads, old schema or missing file gives no definition and no file change", () => {
+test("dormant v89 tenant definitions load without migrating the registry", () => {
   const f = fixture();
   const file = join(f.root, "users", OWNER, "registry.sqlite");
-  const handle = Registry.openReadOnly(file);
-  expect(handle).not.toBeNull();
-  handle!.close();
   expect(f.build().input.agentId).toBe(f.agent.agentId);
+
   Bun.gc(true);
-  const db = new Database(file); db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); db.exec("PRAGMA journal_mode=DELETE");
-  db.query("UPDATE schema_meta SET version=version-1 WHERE singleton=1").run(); db.close();
-  const snapshot = () => ({ bytes: readFileSync(file), names: readdirSync(join(f.root, "users", OWNER)).sort(), mtime: statSync(file).mtimeMs });
+  const db = new Database(file);
+  db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  db.exec("PRAGMA journal_mode=DELETE");
+  db.exec("ALTER TABLE coding_delivery_schedule DROP COLUMN last_recovery_sequence");
+  db.exec("UPDATE schema_meta SET version=89 WHERE singleton=1");
+  db.close();
+
+  const snapshot = () => ({
+    bytes: readFileSync(file),
+    names: readdirSync(join(f.root, "users", OWNER)).sort(),
+    mtime: statSync(file).mtimeMs,
+  });
   const before = snapshot();
-  expect(Registry.openReadOnly(file)).toBeNull();
-  expect(() => f.build(f.agent.revision, "req-old")).toThrow("personal_agent_unavailable");
-  const after = snapshot();
-  expect(after.bytes.equals(before.bytes)).toBe(true);
-  expect(after.names).toEqual(before.names);
-  expect(after.mtime).toBe(before.mtime);
-  expect(Registry.openReadOnly(join(f.root, "users", OWNER, "missing.sqlite"))).toBeNull();
-  expect(readdirSync(join(f.root, "users", OWNER)).sort()).toEqual(before.names);
+  expect(f.build(f.agent.revision, "req-dormant").input.agentId).toBe(f.agent.agentId);
+  expect(snapshot()).toEqual(before);
+
+  const upgraded = Registry.open(file);
+  try {
+    expect(upgraded.schemaVersion()).toBe(REGISTRY_SCHEMA_VERSION);
+    expect(upgraded.getAgent(f.agent.agentId)?.revision).toBe(f.agent.revision);
+  } finally {
+    upgraded.close();
+  }
+  const migrated = new Database(file, { readonly: true });
+  try {
+    expect(migrated.query(
+      "SELECT name FROM pragma_table_info('coding_delivery_schedule') WHERE name='last_recovery_sequence'",
+    ).get()).not.toBeNull();
+  } finally {
+    migrated.close();
+  }
 });
+
+test.each([88, REGISTRY_SCHEMA_VERSION + 1])(
+  "registry schema %s and missing files fail closed without changing the tenant directory",
+  (version) => {
+    const f = fixture();
+    const tenant = join(f.root, "users", OWNER);
+    const file = join(tenant, "registry.sqlite");
+    Bun.gc(true);
+    const db = new Database(file);
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    db.exec("PRAGMA journal_mode=DELETE");
+    if (version === 88) {
+      db.exec("ALTER TABLE coding_delivery_schedule DROP COLUMN last_recovery_sequence");
+      for (const table of ["agents", "agent_revisions"]) {
+        db.exec(`ALTER TABLE ${table} DROP COLUMN a2a_cert_pin`);
+        db.exec(`ALTER TABLE ${table} DROP COLUMN a2a_allow_private`);
+      }
+      db.exec("ALTER TABLE account_access_tokens DROP COLUMN last_used_at");
+      db.exec("ALTER TABLE account_access_tokens DROP COLUMN revoked_at");
+    }
+    db.query("UPDATE schema_meta SET version=? WHERE singleton=1").run(version);
+    db.close();
+    const snapshot = () => ({
+      bytes: readFileSync(file),
+      names: readdirSync(tenant).sort(),
+      mtime: statSync(file).mtimeMs,
+    });
+    const before = snapshot();
+    expect(Registry.openReadOnly(file)).toBeNull();
+    expect(() => f.build(f.agent.revision, "req-incompatible")).toThrow("personal_agent_unavailable");
+    expect(Registry.openReadOnly(join(tenant, "missing.sqlite"))).toBeNull();
+    expect(snapshot()).toEqual(before);
+  },
+);
 
 test("capabilities: read by default (in-process test mode); read+write only for an executor-verified dispatch", () => {
   const f = fixture();
