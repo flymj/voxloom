@@ -804,7 +804,7 @@ async function deliverClaimedCodingTaskDelivery(options: {
     delivery.attemptId !== schedule.attemptId ||
     logicalTask.installationId !== installation.installationId ||
     legacyTask.messageProtocolVersion !== 2 ||
-    store.hasIncompleteScopedCodingAdmission(legacyTask.taskId) ||
+    store.hasIncompleteScopedCodingAdmission(legacyTask.taskId, attempt.attemptId) ||
     delivery.contentDigest !== sha256Text(delivery.content) ||
     (delivery.resultId !== null &&
       (result === null || result.attemptId !== attempt.attemptId))
