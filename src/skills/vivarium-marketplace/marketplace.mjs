@@ -103,46 +103,58 @@ export async function loadCatalog(source, { cacheDir, refresh = false }) {
   return pending.get(key);
 }
 
-function searchScore(words, ids, metadata) {
-  const names = ids.map(id => id.toLowerCase());
-  const terms = metadata.flatMap(item => [
-    item.displayName, item.description, ...(item.aliases ?? []), ...(item.taskWords ?? []),
-  ]).filter(value => typeof value === "string").map(value => value.toLowerCase());
-  let score = 0;
-  for (const word of words) {
-    if (names.includes(word)) score += 8;
-    else if (names.some(id => id.startsWith(word))) score += 4;
-    else if (terms.includes(word)) score += 2;
-    else if ([...names, ...terms].some(field => field.includes(word))) score += 1;
-    else return -1;
-  }
-  return score;
+function normalizeSearch(value) {
+  return value.toLowerCase().trim().replace(/\s+/gu, " ");
+}
+
+function searchRank(query, pkg, entry) {
+  if (!query) return 7;
+  const entryId = entry?.entryId ?? "";
+  const qualified = entry ? pkg.packageId + "/" + entryId : "";
+  const packageNames = [pkg.packageId, pkg.displayName ?? ""];
+  const terms = [
+    ...(entry?.aliases ?? []), ...(entry?.taskWords ?? []),
+    ...(pkg.aliases ?? []), ...(pkg.taskWords ?? []),
+  ];
+  const descriptions = [entry?.description ?? "", pkg.description ?? ""];
+  const names = [qualified, entryId, ...packageNames];
+  const groups = [
+    [qualified], [entryId], packageNames, terms, names.concat(terms), descriptions,
+  ];
+  const rank = groups.findIndex((fields, index) => fields
+    .map(normalizeSearch)
+    .some(field => index < 4 ? field === query : field.includes(query)));
+  if (rank >= 0) return rank;
+  const fields = [...names, ...terms, ...descriptions].map(normalizeSearch);
+  return query.split(" ").every(word => fields.some(field => field.includes(word))) ? 6 : -1;
+}
+
+function compareIds(left, right) {
+  return left < right ? -1 : left > right ? 1 : 0;
 }
 
 export function searchCatalogEntries(catalog, query = "") {
-  const words = query.toLowerCase().trim().split(/\s+/u).filter(Boolean);
+  query = normalizeSearch(query);
   const matches = [];
   for (const pkg of catalog.packages) {
     for (const entry of pkg.entries) {
-      const score = searchScore(words, [pkg.packageId, entry.entryId], [pkg, entry]);
-      if (score >= 0) matches.push({ pkg, entry, score });
+      const rank = searchRank(query, pkg, entry);
+      if (rank >= 0) matches.push({ pkg, entry, rank });
     }
   }
-  return matches.sort((a, b) => b.score - a.score || a.pkg.packageId.localeCompare(b.pkg.packageId) ||
-    a.entry.entryId.localeCompare(b.entry.entryId)).map(({ pkg, entry }) => ({ pkg, entry }));
+  return matches.sort((a, b) => a.rank - b.rank || compareIds(a.pkg.packageId, b.pkg.packageId) ||
+    compareIds(a.entry.entryId, b.entry.entryId)).map(({ pkg, entry }) => ({ pkg, entry }));
 }
 
 export function searchCatalog(catalog, query = "") {
-  const words = query.toLowerCase().trim().split(/\s+/u).filter(Boolean);
+  query = normalizeSearch(query);
   const matches = [];
   for (const pkg of catalog.packages) {
-    let score = searchScore(words, [pkg.packageId], [pkg]);
-    for (const entry of pkg.entries) {
-      score = Math.max(score, searchScore(words, [pkg.packageId, entry.entryId], [pkg, entry]));
-    }
-    if (score >= 0) matches.push({ pkg, score });
+    const ranks = [searchRank(query, pkg), ...pkg.entries.map(entry => searchRank(query, pkg, entry))];
+    const rank = Math.min(...ranks.filter(rank => rank >= 0));
+    if (Number.isFinite(rank)) matches.push({ pkg, rank });
   }
-  return matches.sort((a,b) => b.score - a.score || a.pkg.packageId.localeCompare(b.pkg.packageId)).map(m => m.pkg);
+  return matches.sort((a, b) => a.rank - b.rank || compareIds(a.pkg.packageId, b.pkg.packageId)).map(({ pkg }) => pkg);
 }
 
 export async function materializePackage(snapshot, packageId, destination) {
