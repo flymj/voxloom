@@ -34,6 +34,7 @@ import { handleOpsAdminRequest, isOpsAdminPath } from "./ops-admin-api.ts";
 import MarkdownIt from "markdown-it";
 import { reportSigningKey, verifyArtifactSignature, verifyReportSignature } from "./report-link.ts";
 import { publishConsoleOrigin, removeConsoleOrigin } from "./console-origin.ts";
+import { originAllowed } from "../web/request-origin.ts";
 import { connectableOrigin, removeEndpointFile, writeEndpointFile } from "./endpoint-file.ts";
 import { RunLogStore } from "../runtime/run-log-store.ts";
 import { OpsRuntimeServices } from "../ops/runtime-services.ts";
@@ -3441,30 +3442,6 @@ function opsKnownSecretValues(registry: Registry, credentials: CredentialStore):
   }
   return values;
 }
-
-// Mutations must arrive from the console's own page. Loopback listeners
-// know their exact origin up front; a non-loopback listener (for example
-// 0.0.0.0) cannot name one, so it falls back to a same-origin check
-// against the request Host header. Token authorization still gates every
-// API call before this check runs.
-function originAllowed(
-  request: Request,
-  origin: string,
-  loopback: boolean,
-): boolean {
-  const requestOrigin = request.headers.get("origin");
-  if (requestOrigin === null) return false;
-  if (requestOrigin === origin) return true;
-  if (loopback) return false;
-  const host = request.headers.get("host");
-  if (host === null || host === "") return false;
-  try {
-    return new URL(requestOrigin).host === host;
-  } catch {
-    return false;
-  }
-}
-
 
 /** Admin API surface of features this build does not include: answered 404 feature_disabled before any handler runs. */
 export function disabledRouteFeature(path: string): Feature | null {

@@ -1,4 +1,5 @@
 import type { PrivateTaskQuestionActionHandler } from "../../accounts/private-task-channel.ts";
+import { originAllowed } from "../../web/request-origin.ts";
 import { ChatPluginDocuments } from "../../chat/plugin-documents.ts";
 import { CHAT_PLUGIN_ENVELOPE_BYTES } from "../chat/run-context.ts";
 import type { ChatAdapter } from "../chat/adapter.ts";
@@ -199,20 +200,6 @@ function validatePublicOrigin(value: string): string {
     throw invalid();
   }
   return url.origin;
-}
-
-function originAllowed(request: Request, origin: string, loopback: boolean): boolean {
-  const requestOrigin = request.headers.get("origin");
-  if (requestOrigin === null) return false;
-  if (requestOrigin === origin) return true;
-  if (loopback) return false;
-  const host = request.headers.get("host");
-  if (host === null || host === "") return false;
-  try {
-    return new URL(requestOrigin).host === host;
-  } catch {
-    return false;
-  }
 }
 
 function textResponse(body: string, contentType: string): Response {
