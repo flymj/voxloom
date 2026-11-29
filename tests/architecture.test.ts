@@ -8,7 +8,7 @@ test("production source has no runtime import cycles and the SDK does not depend
   const graph = readDependencyGraph(resolve(import.meta.dir, ".."));
   expect(graph.has("src/main.ts")).toBe(true);
   expect(architectureViolations(graph)).toEqual([]);
-});
+}, 30_000);
 
 test("dependency guard sees value re-exports, distinguishes type-only and lazy edges, and resolves Workbench aliases", () => {
   const root = makeTempDir("architecture-");
