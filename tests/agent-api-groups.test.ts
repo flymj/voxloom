@@ -2,6 +2,7 @@
 // model scripted. Create a group of two Agents, post with a mention, read granted -> posted -> ended in order on the stream, relay and its
 // caps, unaddressed messages under each policy, idempotent posts, resume, account isolation, scope and refusals, and the account stream.
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
+import { AGENT_API_VERSION } from "../src/agents/api/contract.ts";
 import { randomUUID } from "node:crypto";
 import { createAgentClient, createSseParser, supportsGroups, type AccountEventMessage, type AgentBackend, type GroupEvent, type GroupStreamMessage, type GroupView, type Meta } from "../sdk/agent-client/src/index.ts";
 import { resolvePaths } from "../src/config/paths.ts";
@@ -73,11 +74,11 @@ function watch(client: AgentBackend, groupId: string, after?: number) {
 const ended = (count: number) => (frames: GroupStreamMessage[]) => frames.filter(frame => frame.type === "turn.ended").length >= count;
 const typesOf = (events: readonly { type: string }[]) => events.map(event => event.type);
 
-test("meta advertises groups, the routes are in the contract, and the SDK reads the capability", async () => {
+test("meta advertises groups and the SDK reads the capability", async () => {
   const f = await newSetup();
   const meta = await f.api(null, "GET", "/meta");
   expect(meta.body.capabilities.groups).toBe(true);
-  expect(meta.body.api.agent.revision).toBe(4);
+  expect(meta.body.api.agent).toEqual(AGENT_API_VERSION);
   expect(supportsGroups(meta.body as Meta)).toBe(true);
 });
 

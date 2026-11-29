@@ -2,6 +2,7 @@
 // fixture: applied / pending / approved / rejected / expired / stale, the digest, preset and ownership refusals, the catalog
 // scope, and undo of an Agent definition change.
 import { afterEach, expect, setDefaultTimeout, setSystemTime, test } from "bun:test";
+import { AGENT_API_VERSION } from "../src/agents/api/contract.ts";
 import { gatewayTexts, runFixtureCleanups, setup } from "./agent-api-fixture.ts";
 import { PARK_TTL_MS } from "../src/accounts/personal-tools/park-store.ts";
 
@@ -16,10 +17,10 @@ const update = async (f: Setup, patch: Record<string, unknown>) => change(f, "up
 const decide = (f: Setup, id: string, digest: string, decision: unknown = "approve", token = f.token) => f.api(token, "POST", `/changes/${id}`, { decision, digest });
 const mcp = (serverId: string, extra: Record<string, unknown> = {}) => ({ serverId, label: serverId, url: "https://example.com/mcp", readOnly: false, ...extra });
 
-test("meta advertises changes and hostApprovals on revision 4", async () => {
+test("meta advertises Changes and host approvals", async () => {
   const f = await setup();
   const meta = await f.api(null, "GET", "/meta");
-  expect(meta.body.api.agent.revision).toBe(4);
+  expect(meta.body.api.agent).toEqual(AGENT_API_VERSION);
   expect(meta.body.capabilities).toMatchObject({ changes: true, hostApprovals: true });
 });
 

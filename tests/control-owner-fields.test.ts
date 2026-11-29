@@ -96,11 +96,28 @@ describe("search and the change tool list", () => {
     expect(all.payload.tools).toHaveLength(SEARCH_MAX_RESULTS);
     expect(all.payload.truncated).toBe(true);
     expect(JSON.stringify(all.payload).length).toBeLessThan(65_536);
-    expect((searchTools({ area: "memory" }, false) as unknown as { payload: { tools: Array<{ name: string }> } }).payload.tools.every(t => t.name.includes("memor") || ["remember", "dream_report", "dream_now"].includes(t.name))).toBe(true);
     expect((searchTools({ query: "zzzzqqq" }, true) as unknown as { payload: { total: number } }).payload.total).toBe(0);
     expect(searchTools({ area: "nope" }, true)).toMatchObject({ ok: false });
     expect(searchTools({ query: "x".repeat(201) }, true)).toMatchObject({ ok: false });
     expect(searchTools({ other: 1 }, true)).toMatchObject({ ok: false });
+  });
+  test("memory search exposes account memory operations and respects area and host exclusions", () => {
+    const memoryTools = (exclude?: ReadonlySet<string>) => {
+      const result = searchTools({ area: "memory" }, false, exclude);
+      if (!result.ok) throw new Error(result.message);
+      return result.payload.tools as Array<{ name: string; area: string; scope: string }>;
+    };
+    const memory = memoryTools();
+    expect(memory).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: "list_memories", area: "memory", scope: "account" }),
+      expect.objectContaining({ name: "dream_decide", area: "memory", scope: "account" }),
+      expect.objectContaining({ name: "forget_group", area: "memory", scope: "account" }),
+    ]));
+    expect(memory.every(tool => tool.area === "memory" && tool.scope === "account")).toBe(true);
+    expect(memory.map(tool => tool.name)).not.toContain("list_models");
+    const allowed = memoryTools(new Set(["forget_group"])).map(tool => tool.name);
+    expect(allowed).not.toContain("forget_group");
+    expect(allowed).toContain("list_memories");
   });
   test("the change tool list is the writes only, with fields and the app's update_agent keys", () => {
     const views = changeToolViews(true);
