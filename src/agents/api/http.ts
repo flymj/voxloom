@@ -35,7 +35,7 @@ import type { GroupService } from "../../groups/service.ts";
 import { ACCOUNT_EVENTS, AccountEventWatcher, isManagementOnly, openAccountEventStream, parseEventCursor, type AccountEventHub } from "./account-events.ts";
 import { parseContext, renderRunInput, stripRenderedContext } from "./context.ts";
 import {
-  AGENT_API_ACTIVITY, AGENT_API_BUNDLE, AGENT_API_CAPABILITIES, AGENT_API_CHANGES, AGENT_API_ERRORS, AGENT_API_LIMITS, AGENT_API_MODELS, AGENT_API_PATH, AGENT_API_SSE, AGENT_API_VERSION, AgentApiError, type AgentApiErrorCode,
+  AGENT_API_ACTIVITY, AGENT_API_BUNDLE, AGENT_API_CAPABILITIES, AGENT_API_CHANGES, AGENT_API_ERRORS, AGENT_API_LIMITS, AGENT_API_MARKETPLACE, AGENT_API_MODELS, AGENT_API_PATH, AGENT_API_SSE, AGENT_API_VERSION, AgentApiError, type AgentApiErrorCode,
 } from "./contract.ts";
 import type { HostEnvironmentInfo } from "../../personal/host-tools-probe.ts";
 import { McpServerError } from "../../mcp/servers.ts";
@@ -361,7 +361,7 @@ export class AgentApiHttp {
           ? this.options.hostEnvironment()
           : this.options.hostEnvironment;
         return json({ product: "voxloom", version: BUILD_INFO.version, api: { agent: AGENT_API_VERSION },
-          capabilities: { ...AGENT_API_CAPABILITIES, ...(this.options.marketplace === undefined ? {} : { marketplaceSkills: true }), ...(this.options.a2aInvite === undefined ? {} : { a2aSharing: true }), ...(this.options.engine === undefined ? {} : { groupLinks: true, groupInvitations: true, groupTakeover: true }) },
+          capabilities: { ...AGENT_API_CAPABILITIES, ...(this.options.marketplace === undefined ? {} : { [AGENT_API_MARKETPLACE.capability]: true }), ...(this.options.a2aInvite === undefined ? {} : { a2aSharing: true }), ...(this.options.engine === undefined ? {} : { groupLinks: true, groupInvitations: true, groupTakeover: true }) },
           ...(this.options.engine === undefined ? {} : { engine: { ...this.options.engine.info, ...(this.options.engine.link === undefined ? {} : { link: this.options.engine.link }),
             ...(this.options.engine.link === undefined && this.options.engine.publicLink === undefined ? {} : { links: [
               ...(this.options.engine.link === undefined ? [] : [{ kind: "ssh", ...this.options.engine.link }]), ...(this.options.engine.publicLink === undefined ? [] : [{ kind: "public", ...this.options.engine.publicLink }]),
@@ -545,15 +545,15 @@ export class AgentApiHttp {
           });
         };
         if (request.method === "GET") {
-          const { values } = queryOf(url, ["ref", "query", "refresh"]);
+          const { values } = queryOf(url, AGENT_API_MARKETPLACE.query);
           const query = values.get("query") ?? "";
           const refresh = values.get("refresh");
-          if (query.length > 300 || (refresh !== undefined && refresh !== "true")) throw new AgentApiError("invalid_request", "Invalid marketplace query or refresh selector.");
+          if (query.length > AGENT_API_MARKETPLACE.maxQueryChars || (refresh !== undefined && refresh !== "true")) throw new AgentApiError("invalid_request", "Invalid marketplace query or refresh selector.");
           return json(await marketplace.service.search(query, refresh === "true", target(values.get("ref"))));
         }
         allow("POST");
         queryOf(url, []);
-        const body = await this.body(request, ["ref", "packageId", "revision", "enable"]);
+        const body = await this.body(request, AGENT_API_MARKETPLACE.installBodyKeys);
         const packageId = requireString(body.packageId, "packageId", 1, 128);
         const revision = requireString(body.revision, "revision", 40, 64);
         if (!/^[a-z0-9][a-z0-9-]*$/u.test(packageId) || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(revision) ||
