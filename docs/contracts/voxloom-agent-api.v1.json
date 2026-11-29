@@ -1717,6 +1717,39 @@
     "input": 64000,
     "reply": 4000
   },
+  "marketplaceSkills": {
+    "capability": "marketplaceSkills",
+    "installBodyKeys": [
+      "ref",
+      "packageId",
+      "revision",
+      "enable"
+    ],
+    "installResponseKeys": [
+      "installedVersion",
+      "enabled"
+    ],
+    "installResponseOptionalKeys": [
+      "bindingError"
+    ],
+    "maxPackages": 250,
+    "maxQueryChars": 300,
+    "query": [
+      "ref",
+      "query",
+      "refresh"
+    ],
+    "requiresPreset": "management",
+    "searchResponseKeys": [
+      "source",
+      "revision",
+      "packages",
+      "stale"
+    ],
+    "searchResponseOptionalKeys": [
+      "refreshedAt"
+    ]
+  },
   "meta": {
     "detectedToolKeys": [
       "id",
@@ -2182,6 +2215,16 @@
     {
       "method": "POST",
       "path": "/managed-cloud/review",
+      "auth": true
+    },
+    {
+      "method": "GET",
+      "path": "/marketplace/skills",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/marketplace/skills",
       "auth": true
     },
     {

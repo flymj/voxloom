@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { AgentApiError } from "../agents/api/contract.ts";
+import { AGENT_API_MARKETPLACE, AgentApiError } from "../agents/api/contract.ts";
 import { agentSkillsSchema, type AgentDefinition, type AgentSkillRef } from "../domain.ts";
 import type { MarketplaceSkillInstallInput, MarketplaceSkillInstallResult, MarketplaceSkillPackage, MarketplaceSkillSearch } from "../../sdk/agent-client/src/types.ts";
 import { loadCatalog, materializePackage, searchCatalog } from "./vivarium-marketplace/marketplace.mjs";
@@ -92,7 +92,7 @@ export class VivariumMarketplace {
     }
     const packages = withTarget(({ store, agent }) => {
       const installed = store.list(agent.agentId);
-      return searchCatalog(snapshot.catalog, query).slice(0, 250).map((pkg): MarketplaceSkillPackage => {
+      return searchCatalog(snapshot.catalog, query).slice(0, AGENT_API_MARKETPLACE.maxPackages).map((pkg): MarketplaceSkillPackage => {
         const status = this.#installed(pkg, installed, agent);
         const reason = unsupported(pkg) ?? (status.conflict ? `Skill "${status.conflict.name}" is already installed from a different source.` : undefined);
         return {

@@ -106,6 +106,8 @@ export const AGENT_API_ROUTES = [
   { method: "POST", path: "/changes/:id", auth: true },
   { method: "POST", path: "/changes/:id/undo", auth: true },
   { method: "GET", path: "/skills", auth: true },
+  { method: "GET", path: "/marketplace/skills", auth: true },
+  { method: "POST", path: "/marketplace/skills", auth: true },
   { method: "GET", path: "/models", auth: true },
   { method: "GET", path: "/providers", auth: true },
   { method: "POST", path: "/providers/:providerId/discover", auth: true },
@@ -211,6 +213,20 @@ export const AGENT_API_CHANGES = {
   retentionMs: 24 * 60 * 60_000,
   page: { default: 50, max: 200 },
 } as const;
+/** Optional capability, advertised when the server enables a Vivarium source. */
+export const AGENT_API_MARKETPLACE = {
+  capability: "marketplaceSkills",
+  requiresPreset: "management",
+  query: ["ref", "query", "refresh"],
+  maxQueryChars: 300,
+  maxPackages: 250,
+  searchResponseKeys: ["source", "revision", "packages", "stale"],
+  searchResponseOptionalKeys: ["refreshedAt"],
+  installBodyKeys: ["ref", "packageId", "revision", "enable"],
+  installResponseKeys: ["installedVersion", "enabled"],
+  installResponseOptionalKeys: ["bindingError"],
+} as const;
+
 /**
  * The owner's skill library (revision 4, `capabilities.librarySkills`): `GET /skills` lists what an Agent can be given. Attaching is a
  * Change (`attach_agent_skills`, confirm tier). Management-preset credential only; a row never carries a path.
