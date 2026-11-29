@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -148,6 +149,65 @@ test("replays an event-sourced delivery recovery into a dead-letter registry sch
     attemptsMaterialized: 0,
     deliveriesMaterialized: 0,
   });
+});
+
+test("Registry upgrades old schedules and keeps recovery ordering across reopen", () => {
+  const root = mkdtempSync(join(tmpdir(), "voxloom-coding-recovery-upgrade-"));
+  roots.push(root);
+  const path = join(root, "registry.sqlite");
+  let registry = Registry.open(path);
+  registries.push(registry);
+  const delivery = { deliveryId: "delivery", attemptId: "attempt", installationId: "installation" };
+  const original = registry.ensureCodingDeliverySchedule({ ...delivery, availableAt: 100 });
+  expect(registry.claimCodingDeliveryFor(delivery.deliveryId, "sender-1", 100, 50))
+    .toMatchObject({ attemptCount: 1 });
+  registry.completeCodingDeliverySchedule(delivery.deliveryId, "dead_letter", 110);
+  registries.pop()!.close();
+
+  const oldDb = new Database(path, { readwrite: true });
+  try {
+    oldDb.exec("ALTER TABLE coding_delivery_schedule DROP COLUMN last_recovery_sequence");
+    oldDb.exec("UPDATE schema_meta SET version=89 WHERE singleton=1");
+  } finally {
+    oldDb.close();
+  }
+  registry = Registry.open(path);
+  registries.push(registry);
+  const recover = (sequence: number, count: number, now: number) =>
+    registry.recoverDeadLetterCodingDeliverySchedule({
+      ...delivery,
+      availableAt: now,
+      recoveredAt: now,
+      expectedAttemptCount: count,
+      recoverySequence: sequence,
+    });
+  expect(recover(4, 1, 120)).toMatchObject({
+    status: "pending",
+    attemptCount: 1,
+    responseId: original.responseId,
+  });
+  const claimed = registry.claimCodingDeliveryFor(delivery.deliveryId, "sender-2", 121, 50);
+  if (claimed === null) throw new Error("expected second sender to claim recovery");
+  expect(recover(4, 2, 122)).toEqual(claimed);
+  const deadLetter = registry.completeCodingDeliverySchedule(delivery.deliveryId, "dead_letter", 123);
+  registries.pop()!.close();
+
+  registry = Registry.open(path);
+  registries.push(registry);
+  // A projection-only repair without start events may use the current counter.
+  // Even then its old sequence cannot reopen a newer dead letter.
+  expect(recover(4, 2, 124)).toEqual(deadLetter);
+  expect(recover(7, 1, 125)).toEqual(deadLetter);
+  expect(recover(7, 2, 126)).toMatchObject({
+    status: "pending",
+    responseId: original.responseId,
+    availableAt: 126,
+  });
+  registry.claimCodingDeliveryFor(delivery.deliveryId, "sender-3", 127, 50);
+  const thirdDeadLetter = registry.completeCodingDeliverySchedule(
+    delivery.deliveryId, "dead_letter", 128,
+  );
+  expect(recover(4, 3, 129)).toEqual(thirdDeadLetter);
 });
 
 function admission(installationId: string) {

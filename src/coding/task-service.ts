@@ -8,6 +8,7 @@ import type {
 } from "../domain.ts";
 import type {
   CodingAttemptScheduleRecord,
+  CodingDeliveryScheduleRecord,
   CodingTaskScheduleAdmission,
   CodingTaskScheduleRecord,
   InboxRecord,
@@ -155,12 +156,15 @@ export interface CodingTaskSchedulePort {
     installationId: string;
     availableAt: number;
   }): unknown;
+  getCodingDeliverySchedule?(deliveryId: string): CodingDeliveryScheduleRecord | null;
   recoverDeadLetterCodingDeliverySchedule?(input: {
     deliveryId: string;
     attemptId: string;
     installationId: string;
     availableAt: number;
     recoveredAt: number;
+    expectedAttemptCount: number;
+    recoverySequence: number;
   }): unknown;
 }
 
@@ -1253,16 +1257,16 @@ export class CodingTaskService {
             }),
         ensureCodingDeliverySchedule: (input) =>
           ensureDelivery.call(this.schedule, input),
+        ...(this.schedule.getCodingDeliverySchedule === undefined
+          ? {}
+          : {
+              getCodingDeliverySchedule: (deliveryId: string) =>
+                this.schedule.getCodingDeliverySchedule!(deliveryId),
+            }),
         ...(this.schedule.recoverDeadLetterCodingDeliverySchedule === undefined
           ? {}
           : {
-              recoverDeadLetterCodingDeliverySchedule: (input: {
-                deliveryId: string;
-                attemptId: string;
-                installationId: string;
-                availableAt: number;
-                recoveredAt: number;
-              }) =>
+              recoverDeadLetterCodingDeliverySchedule: (input) =>
                 this.schedule.recoverDeadLetterCodingDeliverySchedule!(input),
             }),
       },
