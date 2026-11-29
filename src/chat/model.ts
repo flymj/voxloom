@@ -60,6 +60,19 @@ export interface ChatRoomContext {
   members: ChatActor[];
   messages: (ChatMessage & { author: ChatActor })[];
 }
+export const CHAT_RUN_ACTIVE_STATUSES = ["queued", "running"] as const;
+export const CHAT_RUN_CANCELLED_OR_FAILED_STATUSES = ["cancelled", "failed"] as const;
+export const CHAT_RUN_TERMINAL_STATUSES = ["completed", ...CHAT_RUN_CANCELLED_OR_FAILED_STATUSES] as const;
+export const CHAT_RUN_STATUSES = [...CHAT_RUN_ACTIVE_STATUSES, ...CHAT_RUN_TERMINAL_STATUSES] as const;
+
+export function isChatRunActive(status: ChatRun["status"]): boolean {
+  return CHAT_RUN_ACTIVE_STATUSES.some(active => active === status);
+}
+
+export function isChatRunCancelledOrFailed(status: ChatRun["status"]): boolean {
+  return CHAT_RUN_CANCELLED_OR_FAILED_STATUSES.some(closed => closed === status);
+}
+
 export interface ChatRun extends AgentRef {
   runId: string;
   roomId: string;
@@ -68,7 +81,7 @@ export interface ChatRun extends AgentRef {
   agentRevision: number;
   body: string;
   createdAt: number;
-  status: "queued" | "running" | "completed" | "cancelled" | "failed";
+  status: (typeof CHAT_RUN_STATUSES)[number];
   cursor: number;
   /** Optional only for pre-group worker requests and existing integrations. */
   chainId?: string;

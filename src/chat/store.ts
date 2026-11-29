@@ -3,9 +3,14 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type { AccountUser } from "../accounts/store.ts";
 import {
   agentActorId,
+  CHAT_RUN_ACTIVE_STATUSES,
+  CHAT_RUN_CANCELLED_OR_FAILED_STATUSES,
+  CHAT_RUN_TERMINAL_STATUSES,
   ChatError,
   humanActor,
   isGuestUserId,
+  isChatRunActive,
+  isChatRunCancelledOrFailed,
   type AgentRef,
   type ChatActor,
   type ChatEvent,
@@ -17,9 +22,12 @@ import {
   type PublishedAgent,
   type WorkerChatOutput,
 } from "./model.ts";
-import type { ChatPluginDocuments } from "./plugin-documents.ts";
 import type { PushIntentEnvelope } from "./push-intent.ts";
 import { CHAIN_RUNS, CHAIN_RUNS_PER_AGENT } from "./chain-limits.ts";
+
+const ACTIVE_STATUS_PARAMS = CHAT_RUN_ACTIVE_STATUSES.map(() => "?").join(",");
+const CANCELLED_OR_FAILED_STATUS_PARAMS = CHAT_RUN_CANCELLED_OR_FAILED_STATUSES.map(() => "?").join(",");
+const TERMINAL_STATUS_PARAMS = CHAT_RUN_TERMINAL_STATUSES.map(() => "?").join(",");
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS chat_actors(id TEXT PRIMARY KEY, payload TEXT NOT NULL);
@@ -116,7 +124,7 @@ function run(row: RunRow): ChatRun {
 }
 
 export class ChatStore {
-  constructor(readonly db: Database, readonly pluginDocuments?: ChatPluginDocuments) {
+  constructor(readonly db: Database, readonly pluginDocuments?: { capture(run: ChatRun): void }) {
     db.exec(SCHEMA);
     this.#migrate();
   }
@@ -342,7 +350,7 @@ export class ChatStore {
           AND run_id IS NULL AND state='published'`).get(messageId, roomId, userId, `human:${userId}`);
       if (trigger === null) throw new ChatError(404, "not_found");
       const active = this.db.query(`SELECT id FROM chat_runs
-        WHERE room_id=? AND message_id=? AND status IN ('queued','running')`).all(roomId, messageId) as { id: string }[];
+        WHERE room_id=? AND message_id=? AND status IN (${ACTIVE_STATUS_PARAMS})`).all(roomId, messageId, ...CHAT_RUN_ACTIVE_STATUSES) as { id: string }[];
       for (const run of active) this.cancel(run.id);
       return active.length;
     }).immediate();
@@ -404,8 +412,8 @@ export class ChatStore {
       if (isGuestUserId(user.userId) && agents.length > 0) {
         const active = this.db.query(`SELECT COUNT(*) AS total,
           COALESCE(SUM(CASE WHEN initiator_user_id=? THEN 1 ELSE 0 END),0) AS own
-          FROM chat_runs WHERE status IN ('queued','running') AND initiator_user_id GLOB 'guest_*'`)
-          .get(user.userId) as { total: number; own: number };
+          FROM chat_runs WHERE status IN (${ACTIVE_STATUS_PARAMS}) AND initiator_user_id GLOB 'guest_*'`)
+          .get(user.userId, ...CHAT_RUN_ACTIVE_STATUSES) as { total: number; own: number };
         if (active.own >= 2 || active.total >= 32) throw new ChatError(429, "guest_busy");
       }
       const author = humanActor(user), id = crypto.randomUUID(), now = Date.now();
@@ -428,7 +436,7 @@ export class ChatStore {
   }
   runAllowed(input: ChatRun): boolean {
     const current = this.getRun(input.runId);
-    if (current === null || current.status === "cancelled" || current.status === "failed") return false;
+    if (current === null || isChatRunCancelledOrFailed(current.status)) return false;
     const userId = current.initiatorUserId ?? (current.author.kind === "human" ? current.author.id.slice(6) : "");
     if (!userId || !this.isMember(userId, current.roomId) || !this.isActorMember(agentActorId(current), current.roomId) || !this.isActorMember(current.author.id, current.roomId)) return false;
     if (current.chainId !== undefined) {
@@ -456,7 +464,7 @@ export class ChatStore {
       const row = this.db.query("SELECT * FROM chat_messages WHERE id=? AND state='published' AND relay_routed=0 AND run_id IS NOT NULL").get(messageId) as (MessageRow & { run_id: string }) | null;
       if (row === null) return [];
       const sourceRun = this.getRun(row.run_id), source = message(row);
-      if (sourceRun !== null && (sourceRun.status === "queued" || sourceRun.status === "running")) return [];
+      if (sourceRun !== null && isChatRunActive(sourceRun.status)) return [];
       this.db.query("UPDATE chat_messages SET relay_routed=1 WHERE id=?").run(messageId);
       if (sourceRun?.roomKind !== "group" || sourceRun.chainId === undefined || sourceRun.initiatorUserId === undefined || !this.runAllowed(sourceRun)) return [];
       const agents = [...new Map(targets.map(agent => [agent.id, agent])).values()].filter(agent =>
@@ -622,30 +630,39 @@ export class ChatStore {
       .get(id) as RunRow | null;
     return row === null ? null : run(row);
   }
+  static isRunActive(db: Database, id: string): boolean {
+    return db.query(`SELECT 1 FROM chat_runs WHERE id=? AND status IN (${ACTIVE_STATUS_PARAMS})`)
+      .get(id, ...CHAT_RUN_ACTIVE_STATUSES) !== null;
+  }
+  /** Terminal state and a persisted closure acknowledgment are both required. */
+  static isRunClosureAcknowledged(db: Database, id: string): boolean {
+    return db.query(`SELECT 1 FROM chat_runs WHERE id=? AND status IN (${TERMINAL_STATUS_PARAMS}) AND cancel_delivered=1`)
+      .get(id, ...CHAT_RUN_TERMINAL_STATUSES) !== null;
+  }
   activeRuns(): ChatRun[] {
     return (
       this.db
         .query(
-          "SELECT * FROM chat_runs WHERE status IN ('queued','running') ORDER BY created_at,id",
+          `SELECT * FROM chat_runs WHERE status IN (${ACTIVE_STATUS_PARAMS}) ORDER BY created_at,id`,
         )
-        .all() as RunRow[]
+        .all(...CHAT_RUN_ACTIVE_STATUSES) as RunRow[]
     ).map(run);
   }
   pendingCancellations(): ChatRun[] {
     return (
       this.db
         .query(
-          "SELECT * FROM chat_runs WHERE status IN ('cancelled','failed') AND cancel_delivered=0 ORDER BY created_at",
+          `SELECT * FROM chat_runs WHERE status IN (${CANCELLED_OR_FAILED_STATUS_PARAMS}) AND cancel_delivered=0 ORDER BY created_at`,
         )
-        .all() as RunRow[]
+        .all(...CHAT_RUN_CANCELLED_OR_FAILED_STATUSES) as RunRow[]
     ).map(run);
   }
   acknowledgeCancellation(id: string): void {
     this.db
       .query(
-        "UPDATE chat_runs SET cancel_delivered=1 WHERE id=? AND status IN ('cancelled','failed')",
+        `UPDATE chat_runs SET cancel_delivered=1 WHERE id=? AND status IN (${CANCELLED_OR_FAILED_STATUS_PARAMS})`,
       )
-      .run(id);
+      .run(id, ...CHAT_RUN_CANCELLED_OR_FAILED_STATUSES);
   }
   markRunning(id: string): void {
     this.db
@@ -658,7 +675,7 @@ export class ChatStore {
     this.db
       .transaction(() => {
         const current = this.getRun(id);
-        if (current === null || !["queued", "running"].includes(current.status))
+        if (current === null || !isChatRunActive(current.status))
           return;
         const pending = this.db
           .query(
@@ -688,7 +705,7 @@ export class ChatStore {
     this.db
       .transaction(() => {
         const current = this.getRun(id);
-        if (current === null || !["queued", "running"].includes(current.status))
+        if (current === null || !isChatRunActive(current.status))
           return;
         this.output(id, current.cursor + 1, {
           messageKey: "platform-failure",
@@ -708,7 +725,7 @@ export class ChatStore {
     this.db
       .transaction(() => {
         const current = this.getRun(id);
-        if (current === null || !["queued", "running"].includes(current.status))
+        if (current === null || !isChatRunActive(current.status))
           return;
         this.db
           .query("UPDATE chat_runs SET status='cancelled' WHERE id=?")
@@ -746,7 +763,7 @@ export class ChatStore {
         const current = this.getRun(runId);
         if (
           current === null ||
-          !["queued", "running"].includes(current.status) ||
+          !isChatRunActive(current.status) ||
           sequence <= current.cursor
         )
           return;

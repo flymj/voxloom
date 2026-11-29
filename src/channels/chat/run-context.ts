@@ -3,7 +3,7 @@ import { PLUGIN_MAX_PACKAGES, pluginRunSnapshotSchema, pluginResourceTransferSch
 import { preparePluginResources, validatePluginResourceTransfers, type PreparedPluginRunResources } from "../../executor/plugin-resources.ts";
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { agentActorId, isGuestUserId, type ChatRun } from "../../chat/model.ts";
+import { agentActorId, CHAT_RUN_STATUSES, isGuestUserId, type ChatRun } from "../../chat/model.ts";
 import { pushIntentEnvelopeSchema } from "../../chat/push-intent.ts";
 import { serializeUntrustedConversationData } from "../../dispatch/conversation-identity.ts";
 import type { Registry } from "../../storage/registry.ts";
@@ -34,7 +34,7 @@ export const chatRunSchema = z.object({
   runId: identifier, roomId: identifier, messageId: identifier, ownerAccountId: identifier, agentId: identifier,
   agentRevision: z.number().int().positive().max(Number.MAX_SAFE_INTEGER), author: actorSchema,
   body: z.string().min(1).max(64_000).refine(body => body.trim() !== ""), createdAt: timestamp,
-  status: z.enum(["queued", "running", "completed", "cancelled", "failed"]).optional(),
+  status: z.enum(CHAT_RUN_STATUSES).optional(),
   cursor: timestamp.optional(), chainId: identifier.optional(), initiatorUserId: identifier.optional(),
   roomKind: z.enum(["direct", "group"]).optional(), context: contextSchema.optional(),
   pushIntent: pushIntentEnvelopeSchema.optional(),

@@ -5,6 +5,7 @@ import { buildPluginResourceTransfers, validatePluginPreparationReceipts } from 
 import type { PluginPackageRef, PluginSkillId } from "../plugins/model.ts";
 import { CHAT_PLUGIN_ENVELOPE_BYTES, chatPluginDocumentsSchema, type ChatPluginDocumentEnvelope } from "../channels/chat/run-context.ts";
 import { ChatError, isGuestUserId, type ChatRun } from "./model.ts";
+import { ChatStore } from "./store.ts";
 
 type Capture = { captureId: string; runId: string; initiatorUserId: string | null; ownerAccountId: string; agentId: string;
   entries: Array<{ ref: PluginPackageRef; generation: number; skillIds: PluginSkillId[] }> };
@@ -79,8 +80,7 @@ export class ChatPluginDocuments {
       return empty("plugin_documents_unavailable");
     }
     // A cancelled run may have changed while package verification awaited.
-    const current = this.db.query<{status:string},[string]>("SELECT status FROM chat_runs WHERE id=?").get(run.runId);
-    if (!current || !["queued","running"].includes(current.status)) throw new ChatError(409,"chat_plugin_run_closed");
+    if (!ChatStore.isRunActive(this.db, run.runId)) throw new ChatError(409,"chat_plugin_run_closed");
     const update = this.db.query("UPDATE chat_plugin_documents SET state='sending',envelope_json=? WHERE run_id=? AND state='captured'").run(JSON.stringify(envelope), run.runId);
     if (update.changes !== 1) throw new ChatError(409,"chat_plugin_delivery_conflict");
     return envelope;
@@ -109,8 +109,8 @@ export class ChatPluginDocuments {
       for (const owner of owners) {
         const runId = owner.slice(5), row = this.#row(runId);
         if (!row) { this.#host.references.releasePluginRefs({kind:"run",id:owner}); continue; }
-        const terminal = this.db.query("SELECT 1 FROM chat_runs WHERE id=? AND status IN ('completed','failed','cancelled') AND cancel_delivered=1").get(runId);
-        if (row.state === "released" || terminal) {
+        const closureAcknowledged = ChatStore.isRunClosureAcknowledged(this.db, runId);
+        if (row.state === "released" || closureAcknowledged) {
           if (row.state !== "released") this.db.query("UPDATE chat_plugin_documents SET state='released' WHERE run_id=?").run(runId);
           releases.push(runId);
         }

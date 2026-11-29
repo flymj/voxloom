@@ -145,6 +145,42 @@ test("terminal recovery finishes a crash between worker closure acknowledgment a
  f.store.finish(run.runId);expect(f.retained(run.runId)).toBe(true);
  f.documents.recover();expect(f.retained(run.runId)).toBe(false);expect(f.state(run.runId).state).toBe("released");
 });
+test("document dispatch and recovery use the persisted run and its closure acknowledgment", async () => {
+  const f = await fixture();
+  const queued = f.admit();
+  const running = f.admit();
+  const completed = f.admit();
+  const cancelled = f.admit();
+  const failed = f.admit();
+
+  f.store.markRunning(running.runId);
+  f.store.finish(completed.runId);
+  f.store.cancel(cancelled.runId);
+  f.store.fail(failed.runId);
+
+  expect((await f.documents.dispatch(queued))?.packages[0]?.ref).toEqual(f.pkg.ref);
+  expect((await f.documents.dispatch(running))?.packages[0]?.ref).toEqual(f.pkg.ref);
+  for (const run of [completed, cancelled, failed]) {
+    await expect(f.documents.dispatch(run)).rejects.toThrow("chat_plugin_run_closed");
+  }
+
+  f.documents.recover();
+  expect(f.retained(completed.runId)).toBe(false);
+  expect(f.state(completed.runId).state).toBe("released");
+  for (const run of [queued, running, cancelled, failed]) {
+    expect(f.retained(run.runId)).toBe(true);
+  }
+
+  for (const run of [cancelled, failed]) f.store.acknowledgeCancellation(run.runId);
+  f.documents.recover();
+  for (const run of [cancelled, failed]) {
+    expect(f.retained(run.runId)).toBe(false);
+    expect(f.state(run.runId).state).toBe("released");
+  }
+  expect(f.retained(queued.runId)).toBe(true);
+  expect(f.retained(running.runId)).toBe(true);
+});
+
 test("parent preserves cleanup-pending refs on uncertain transport and releases only after acknowledged closure",async()=>{
  const f=await fixture(),run=f.admit();const token="private-worker-token";
  const server=Bun.serve({hostname:"127.0.0.1",port:0,fetch:request=>request.headers.get("authorization")===`Bearer ${token}`?f.adapter.handle(request).then(r=>r??new Response(null,{status:404})):new Response(null,{status:401})});cleanups.push(()=>server.stop(true));
