@@ -8,6 +8,12 @@ import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { classifyAgentChange } from "../src/admin/agent-change.ts";
+import { AdminService } from "../src/admin/admin-service.ts";
+import { createAdminPort } from "../src/accounts/personal-tools/admin-port.ts";
+import { PersonalControlStore } from "../src/accounts/personal-tools/control-store.ts";
+import { executeTenantAgentTool } from "../src/control/agent-writes.ts";
+import { CredentialStore } from "../src/secrets/credential-store.ts";
+import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
 import { ChangeStore } from "../src/accounts/personal-tools/change-store.ts";
 import { APP_CHANGE_REQUEST, CHANGE_RETENTION_MS, MODEL_CHANGE_RETENTION_MS, SELF_APPROVAL_TTL_MS, SelfApprovals } from "../src/accounts/personal-tools/self-approvals.ts";
 import { PARK_TTL_MS } from "../src/accounts/personal-tools/park-store.ts";
@@ -34,7 +40,7 @@ const widen = { expected_revision: 1, patch: { thinkingEffort: "high", displayNa
 const providerArgs = { providerId: "openai", label: "OpenAI", baseUrl: "https://api.example.test/v1", models: ["gpt-4o"] };
 
 /** One data root; `boot()` builds a Console process on it, `restart()` drops the running one and builds the next (the worker and the registry are "elsewhere" and persist). */
-function fixture() {
+function fixture({ realTenant = false } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "personal-change-durability-"))); cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const paths = resolvePaths(root);
   writeProvisionsRoot(root, { schemaVersion: 1, revision: 1, channels: [], providers: [
@@ -66,6 +72,17 @@ function fixture() {
       return added.ok ? { ok: true as const, created: added.created, defaultModel: added.defaultModel, defaultModelSet: added.defaultModelSet, restartRequired: false } : added;
     },
   };
+  const admin = realTenant ? new AdminService({
+    paths, registry, ownerAccountId: A, credentials: CredentialStore.open(paths.credentialsFile),
+    workspaces: new WorkspaceManager(paths.workspacesDir),
+    runtimeConfig: async () => ({
+      config: { catalog: { "fixture.model": { id: "fixture.model", provider: "fixture", model: "model", api_format: "openai", label: "Fixture" } } },
+    }) as never,
+  }) : null;
+  const tenant = {
+    invoke: async (principal: ControlPrincipal, tool: string, args: Record<string, unknown>) => admin === null ? ok({})
+      : executeTenantAgentTool(tool, args, principal, { admin, accounts: registry.accounts(), ownerAccountId: A, provisionsRoot: root }),
+  };
   let current: PersonalToolsService | null = null;
   const held = { self: null as SelfExecutionPort | null, admin: null as AdminExecutionPort | null, await: Promise.withResolvers<{ status: string }>() };
   function boot(): PersonalToolsService {
@@ -84,7 +101,7 @@ function fixture() {
     cleanups.push(() => { try { service.close(); } catch { /* already closed */ } });
     service.executorCallbacks();
     service.setAdmin({
-      tenant: { async invoke() { return ok({}); } }, isOperator: () => true,
+      tenant, isOperator: () => true,
       context: principal => ({ principal, service, models: () => [{ id: "m" }], agents: { list: () => [], get: () => ({ revision: state.def.revision }) }, ownedAgents: () => [],
         ...(principal.operator === true ? { platform: platform as unknown as PlatformPort } : {}) }) as never,
     });
@@ -92,15 +109,19 @@ function fixture() {
     return service;
   }
   const restart = (): PersonalToolsService => { current?.close(); return boot(); };
-  const start = async (service: PersonalToolsService) => {
-    const id = (await service.createTask(A, { agent: { ownerAccountId: A, agentId: agent.agentId, revision: agent.revision }, input: "Task", idempotencyKey: randomUUID() })).request.requestId;
+  const start = async (service: PersonalToolsService, { management = false } = {}) => {
+    const task = { agent: { ownerAccountId: A, agentId: agent.agentId, revision: agent.revision }, input: "Task", idempotencyKey: randomUUID() };
+    const view = management
+      ? await service.createTask(A, task, "mcp", { agentApi: { management: true }, conversation: randomUUID() })
+      : await service.createTask(A, task);
+    const id = view.request.requestId;
     await until(() => held.self !== null && held.admin !== null);
     return { id, self: held.self!, admin: held.admin! };
   };
   const http = (service: PersonalToolsService) => new AgentApiHttp({ authenticate: () => ({ userId: A, displayName: "a", preset: "management" }), service, context: () => ({ service, agents: { list: () => [], get: () => null } }) as never });
   const route = (service: PersonalToolsService, method: string, path: string, body?: unknown) => (http(service).handle(new Request(`http://x/api/agent/v1${path}`, {
     method, headers: { "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) })) as Promise<Response>);
-  return { root, state, agent, boot, restart, start, held, route };
+  return { root, state, agent, registry, tenant, boot, restart, start, held, route };
 }
 
 /** Every regular file under the data root, with the bytes of each (sqlite files and their WAL included). */
@@ -116,6 +137,70 @@ function filesUnder(dir: string): Array<{ path: string; bytes: Buffer }> {
 }
 
 describe("restart: model-origin Changes", () => {
+  test("retrying a persisted pre-upgrade create reuses its approval and the Agent API applies it once", async () => {
+    const f = fixture({ realTenant: true });
+    const first = f.boot();
+    const run = await f.start(first, { management: true });
+    const args = {
+      name: "New Agent", model: "fixture.model", idempotencyKey: "create-key",
+      limits: { maxConcurrentTasks: 2 },
+      workspaceDirectories: [{ kind: "home", path: "", access: "read_only", isDefault: true }],
+      serviceProfile: { portrait: "research", specialty: "Research", tagline: "Review", intro: "Investigate", example: "Review docs", strengths: ["Search", "Review"] },
+    };
+    expect(await run.admin.invoke("invoke", { tool: "create_agent", args }, ctx())).toMatchObject({ ok: true, payload: { status: "awaiting_user_approval" } });
+    const [original] = first.changesOfRun(A, run.id);
+    expect(original).toMatchObject({ tool: "voxloom_admin.create_agent", state: "pending" });
+    first.close();
+
+    // Version 1 stores the frozen patch as JSON. The pre-upgrade AdminPort inserted limits before workspaceDirectories.
+    const legacyDb = PersonalControlStore.open(f.root, { isUserEnabled: () => true });
+    try {
+      const store = legacyDb.changes();
+      const [row] = store.load();
+      const record = JSON.parse(row!.recordJson);
+      const { workspaceDirectories, limits, ...prefix } = record.patch;
+      expect(Object.keys(record.patch).slice(-2)).toEqual(["workspaceDirectories", "limits"]);
+      store.put({ ...row!, recordJson: JSON.stringify({ ...record, patch: { ...prefix, limits, workspaceDirectories } }) });
+    } finally {
+      legacyDb.close();
+    }
+
+    const retryDb = PersonalControlStore.open(f.root, { isUserEnabled: () => true });
+    try {
+      const approvals = new SelfApprovals(Date.now, retryDb.changes());
+      let approvalId: string | undefined;
+      const port = createAdminPort({
+        principal: { userId: A, displayName: "Owner", preset: "management", channel: "chat" },
+        ownerInteractive: true, currentAgent: { ownerAccountId: A, agentId: f.agent.agentId },
+        tenant: f.tenant, usable: async () => true, context: () => null, receipt: () => {},
+        confirm: (agentId, change) => {
+          approvalId = approvals.create({ userId: A, requestId: run.id, ownerAccountId: A, agentId, tool: "voxloom_admin.create_agent", change }).approvalId;
+          return {};
+        },
+      });
+      const retry = async (input: Record<string, unknown>) => {
+        expect(await port.invoke("invoke", { tool: "create_agent", args: input }, ctx())).toMatchObject({ ok: true, payload: { status: "awaiting_user_approval" } });
+        return approvalId;
+      };
+      expect(await retry(args)).toBe(original!.changeId);
+      expect(approvals.changes(A)).toEqual([original!]);
+      expect(await retry({ ...args, limits: { maxConcurrentTasks: 3 } })).not.toBe(original!.changeId);
+      expect(await retry({ ...args, serviceProfile: { ...args.serviceProfile, strengths: ["Review", "Search"] } })).not.toBe(original!.changeId);
+      expect(approvals.changes(A)).toHaveLength(3);
+    } finally {
+      retryDb.close();
+    }
+
+    const second = f.boot();
+    const path = `/changes/${original!.changeId}`;
+    const decision = { decision: "approve", digest: original!.digest };
+    expect((await f.route(second, "POST", path, decision)).status).toBe(200);
+    expect(second.change(A, original!.changeId)).toMatchObject({ state: "applied", digest: original!.digest });
+    expect((await f.route(second, "POST", path, decision)).status).toBe(409);
+    expect(f.registry.listAgents().filter(agent => agent.displayName === args.name)).toHaveLength(1);
+    expect(f.registry.accounts().mcpIdempotencyRecord(A, "create_agent", original!.changeId)).not.toBeNull();
+  });
+
   test("a pending Change survives, is decided without its run, applies with every safeguard and is told to nobody", async () => {
     const f = fixture();
     const first = f.boot();

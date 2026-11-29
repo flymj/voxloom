@@ -330,10 +330,13 @@ export class SelfApprovals {
     const time = this.#now();
     this.#sweep(time);
     const fields: ChangeField[] = (control?.fields ?? []).slice(0, OWNER_FIELDS_MAX).map(field => ({ name: field.name, label: field.label.replace(CONTROL, " ").slice(0, 80), secret: true as const, ...(field.kind === "file" ? { kind: "file" as const } : {}) }));
-    const patchJson = JSON.stringify(input.change.patch);
+    // Persisted create proposals may order object fields differently across releases. Compare the frozen
+    // JSON content, keeping array order and the stored approval (including its digest) intact.
+    const encodePatch = input.change.kind === "agent_create" ? canonical : JSON.stringify;
+    const patchJson = encodePatch(input.change.patch);
     for (const record of this.#records.values()) {
       if (record.userId === input.userId && record.requestId === input.requestId && record.state === "pending" && time < record.expiresAt
-        && record.agentId === input.agentId && record.agentRevision === input.change.expectedRevision && JSON.stringify(record.patch) === patchJson
+        && record.agentId === input.agentId && record.agentRevision === input.change.expectedRevision && encodePatch(record.patch) === patchJson
         && JSON.stringify(record.control ?? null) === JSON.stringify(control ?? null) && (record.placement ?? null) === (input.change.placement ?? null)) return this.#view(record);
     }
     // At a cap the oldest ENDED record goes first: a Change still waiting for the owner is only dropped when nothing else can be.
