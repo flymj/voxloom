@@ -7,22 +7,35 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { llmGateway } from "@aerie/agent-core";
-import { startAdminConsole } from "../src/admin/console-server.ts";
+import { startAdminConsole, type AdminConsoleHost } from "../src/admin/console-server.ts";
 import type { PersonalHostOptions, PersonalRuntimePort } from "../src/accounts/personal-tools/service.ts";
 import { writeProvisionsStateRoot, writeSharedProvisionsRoot } from "../src/config/provisions.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { RuntimeHost } from "../src/runtime/runtime-host.ts";
 import { Registry } from "../src/storage/registry.ts";
 
-export const cleanups: Array<() => void | Promise<void>> = [];
+type Cleanup = () => void | Promise<void>;
+const fixtureCleanups: Cleanup[] = [];
 export const gatewayTexts: string[] = [];
+
+async function runCleanups(cleanups: Cleanup[]): Promise<void> {
+  const errors: unknown[] = [];
+  for (const stop of cleanups.splice(0).reverse()) {
+    try { await stop(); } catch (error) { errors.push(error); }
+  }
+  if (errors.length > 0) throw new AggregateError(errors, "Agent API fixture cleanup failed");
+}
+
 /** Call from each test file's `afterEach`. */
-export async function runFixtureCleanups(): Promise<void> { for (const stop of cleanups.splice(0).reverse()) await stop(); }
+export async function runFixtureCleanups(): Promise<void> { await runCleanups(fixtureCleanups); }
 
 interface McpReply { status: number; body: any; sessionId?: string }
 interface ToolReply { isError: boolean; payload: any }
 
+type WorkerConsole = Pick<AdminConsoleHost, "origin" | "token" | "stop">;
+
 interface FixtureOptions {
+  startWorker?: (options: Parameters<typeof startAdminConsole>[0]) => Promise<WorkerConsole>;
   beforeModel?: (text: string) => Promise<void>;
   modelStream?: (request: llmGateway.ModelRequest) => AsyncIterable<llmGateway.ModelStreamEvent> | undefined;
   onRuntimeEvent?: (event: Record<string, unknown>) => void;
@@ -39,6 +52,19 @@ interface FixtureOptions {
 }
 
 export async function fixture(options: FixtureOptions = {}) {
+  const cleanups: Cleanup[] = [];
+  try {
+    const started = await startFixture(options, cleanups);
+    fixtureCleanups.push(() => runCleanups(cleanups));
+    return started;
+  } catch (error) {
+    try { await runCleanups(cleanups); }
+    catch (cleanupError) { throw new AggregateError([error, cleanupError], "Agent API fixture startup and cleanup failed"); }
+    throw error;
+  }
+}
+
+async function startFixture(options: FixtureOptions, cleanups: Cleanup[]) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "voxloom-agent-api-")));
   cleanups.push(() => removeAccountTestRoot(root));
   const paths = resolvePaths(join(root, "platform"));
@@ -61,15 +87,20 @@ export async function fixture(options: FixtureOptions = {}) {
       catalog: { "shared:gpt-x": { provider: "shared", model: "gpt-x" } } as Record<string, unknown>,
     };
     const previousAccount = process.env.VOXLOOM_ACCOUNT_ID;
-    process.env.VOXLOOM_ACCOUNT_ID = session.user.userId;
-    const leaf = await startAdminConsole({
-      paths: leafPaths, port: 0, accountWorker: true, token: `private-${username}-console-token`,
-      qcaReadiness: async () => ({ kind: "qca", status: "unused", endpointConfigured: false, tokenConfigured: false, agents: [], environments: [], issues: [] }),
-      runtimeConfig: async (method) => method === "runtime.config.get" ? { config: models }
-        : method === "runtime.config.coding_models" && options.codingModels !== undefined ? { models: options.codingModels }
-        : { ok: true },
-    });
-    if (previousAccount === undefined) delete process.env.VOXLOOM_ACCOUNT_ID; else process.env.VOXLOOM_ACCOUNT_ID = previousAccount;
+    let leaf: WorkerConsole;
+    try {
+      process.env.VOXLOOM_ACCOUNT_ID = session.user.userId;
+      leaf = await (options.startWorker ?? startAdminConsole)({
+        paths: leafPaths, port: 0, accountWorker: true, token: `private-${username}-console-token`,
+        qcaReadiness: async () => ({ kind: "qca", status: "unused", endpointConfigured: false, tokenConfigured: false, agents: [], environments: [], issues: [] }),
+        runtimeConfig: async (method) => method === "runtime.config.get" ? { config: models }
+          : method === "runtime.config.coding_models" && options.codingModels !== undefined ? { models: options.codingModels }
+          : { ok: true },
+      });
+    } finally {
+      if (previousAccount === undefined) delete process.env.VOXLOOM_ACCOUNT_ID;
+      else process.env.VOXLOOM_ACCOUNT_ID = previousAccount;
+    }
     cleanups.push(() => leaf.stop());
     writeSharedProvisionsRoot(leafPaths.root, {
       schemaVersion: 1, revision: 2, channels: [], knowledge: [], defaultModel: { providerId: "shared", model: "gpt-x" },
