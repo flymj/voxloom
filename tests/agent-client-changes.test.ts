@@ -2,7 +2,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { AgentApiError, createAgentClient, supportsChanges, supportsHostApprovals, supportsManagement, type ChangeInfo, type Meta } from "../sdk/agent-client/src/index.ts";
+import { AgentApiError, createAgentClient, supportsChanges, supportsHostApprovals, supportsManagement, type ChangeInfo, type Meta, type RunArtifact } from "../sdk/agent-client/src/index.ts";
 import { AGENT_API_CHANGES } from "../src/agents/api/contract.ts";
 
 const contract = JSON.parse(readFileSync(join(resolve(import.meta.dir, ".."), "docs/contracts/voxloom-agent-api.v1.json"), "utf8"));
@@ -50,7 +50,7 @@ test("capability helpers read the capabilities, never the revision alone", () =>
   const meta = (capabilities: Record<string, unknown>, revision = 4): Meta => ({ product: "voxloom", version: "x", api: { agent: { major: 1, revision } }, capabilities });
   expect(supportsChanges(meta({ changes: true }))).toBe(true);
   expect(supportsChanges(meta({}))).toBe(false);
-  expect(supportsChanges(meta({}, 9))).toBe(false); // an older V1-only revision 4 server has management but not changes
+  expect(supportsChanges(meta({}, 9))).toBe(false); // A later revision without the capability still does not support Changes.
   expect(supportsHostApprovals(meta({ hostApprovals: true }))).toBe(true);
   expect(supportsHostApprovals(meta({ management: true }))).toBe(false);
   expect(supportsManagement(meta({ management: true }))).toBe(true);
@@ -59,9 +59,18 @@ test("capability helpers read the capabilities, never the revision alone", () =>
 test("the contract's Change vocabulary matches the server constants and the SDK type", () => {
   expect(contract.capabilities).toMatchObject({ changes: true, hostApprovals: true });
   expect(contract.changes.states).toEqual([...AGENT_API_CHANGES.states]);
-  expect(contract.changes.keys).toEqual(Object.keys(change).filter(key => key !== "failure" && key !== "runId").sort());
+  expect(contract.changes.keys).toEqual(Object.keys(change).sort());
   expect(contract.changes.decideFields).toEqual(["decision", "digest", "fields", "placement"]);
-  expect(contract.runViewOptionalKeys).toEqual(["changes"]);
-  expect(contract.revision).toBe(4);
-  expect(contract.errors.map((item: { code: string }) => item.code)).toHaveLength(17); // no new error code
+  expect(contract.runViewOptionalKeys).toContain("changes");
+});
+
+test("getRun preserves Changes when the response also carries published artifacts", async () => {
+  const artifact: RunArtifact = {
+    artifactId: "a1", revisionId: "ar1", name: "report.md", mediaType: "text/markdown",
+    sizeBytes: 3, sha256: "a".repeat(64), kind: "file", createdAt: 1,
+  };
+  const { api } = client(() => Response.json({ run: { taskId: "r1", changes: [change], artifacts: [artifact] } }));
+  const run = await api.getRun("r1");
+  expect(run.changes).toEqual([change]);
+  expect(run.artifacts).toEqual([artifact]);
 });

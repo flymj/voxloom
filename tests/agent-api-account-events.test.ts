@@ -3,6 +3,7 @@
 // account isolation and the usage-key filter. Writes the parent process cannot see (a worker-side registry write) are caught by the
 // watcher's safety-net pass. The server-free parts are in account-events.test.ts.
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
+import { AGENT_API_VERSION } from "../src/agents/api/contract.ts";
 import { randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -48,10 +49,10 @@ async function open(f: Setup, token: string, query = "", headers: Record<string,
 }
 const kinds = (frames: readonly AccountEventMessage[]) => frames.map(frame => frame.type);
 
-test("meta advertises accountEvents on revision 4 and the route is in the contract", async () => {
+test("meta advertises account events and the SDK reads the capability", async () => {
   const f = await setup();
   const meta = await f.api(null, "GET", "/meta");
-  expect(meta.body.api.agent.revision).toBe(4);
+  expect(meta.body.api.agent).toEqual(AGENT_API_VERSION);
   expect(meta.body.capabilities.accountEvents).toBe(true);
   expect(supportsAccountEvents(meta.body as Meta)).toBe(true);
   expect(meta.body.capabilities.events).toBe("sse"); // the per-run stream's flag is untouched

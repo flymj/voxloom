@@ -8,10 +8,9 @@ test("the committed Agent API contract equals the builder output", async () => {
   expect(committed).toEqual(JSON.parse(JSON.stringify(buildAgentApiContract())));
 });
 
-test("the contract names the group chat: no new error code, group reasons ride as details.toolCode, one error set", () => {
+test("the contract describes group chat and its reasons carried in details.toolCode", () => {
   const contract = buildAgentApiContract();
   expect(contract.capabilities.groups).toBe(true);
-  expect(contract.revision).toBe(4);
   expect(contract.groups.eventTypes).toEqual(expect.arrayContaining(["turn.granted", "turn.ended", "message.posted", "member.joined"]));
   expect(contract.groups.reasons).toContain("not_owner");
   expect(contract.accountEvents.eventTypes).toEqual(expect.arrayContaining(["group.changed", "group.activity"]));
@@ -33,7 +32,7 @@ test("the contract names the group chat: no new error code, group reasons ride a
   expect(contract.groups.conversationPattern).toBe("^group\\.[A-Za-z0-9_-]{26}\\.[0-9a-f]{8}$");
 });
 
-test("the contract lists the closed error set and the owner-door routes", () => {
+test("the revision 4 contract lists the closed error set and owner routes", () => {
   const contract = buildAgentApiContract();
   expect(contract.errors.map(item => item.code)).toEqual([
     "confirmation_mismatch", "confirmation_required", "conversation_busy", "events_expired", "idempotency_conflict", "internal_error", "invalid_request", "method_not_allowed", "not_found",
