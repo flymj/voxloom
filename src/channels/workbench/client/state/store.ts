@@ -80,7 +80,7 @@ export type Action =
   | { type: "auth/attempt"; mode: AuthMode; token: string; restoring: boolean }
   | { type: "auth/failed"; error?: string }
   | { type: "auth/settled" }
-  | { type: "session/loaded"; session: SessionResponse }
+  | { type: "session/loaded"; session: SessionResponse; preservePendingThread?: true }
   | { type: "conversation/closed" }
   | { type: "thread/opened"; agentId: string; teamId: string | null; thread: OpenedThread }
   | { type: "conversation/event"; conversationId: string; event: WorkbenchPushEvent; now: number }
@@ -211,6 +211,10 @@ export function reducer(state: WorkbenchState, action: Action): WorkbenchState {
       const operator = Boolean(session.operator);
       const agents = session.agents || [];
       const active = state.activeAgentId !== null && agents.some((agent) => agent.agentId === state.activeAgentId);
+      const preservePending = action.preservePendingThread === true && state.activeAgentId === null
+        && state.auth.mode === (operator ? "operator" : "account")
+        && state.session?.connectionId === session.connectionId
+        && (operator || session.user?.enabled === true && state.auth.user?.userId === session.user.userId);
       const { error: _discarded, ...auth } = state.auth;
       return {
         ...state,
@@ -222,7 +226,7 @@ export function reducer(state: WorkbenchState, action: Action): WorkbenchState {
           teams: session.teams || [],
           sharingAvailable: Boolean(session.sharingAvailable),
         },
-        ...(active ? {} : { activeAgentId: null, activeTeamId: null, conversations: {}, selection: state.selection + 1 }),
+        ...(active || preservePending ? {} : { activeAgentId: null, activeTeamId: null, conversations: {}, selection: state.selection + 1 }),
       };
     }
     case "conversation/closed":

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { CheckList, CheckRow } from "@/components/CheckRow";
 import { Dialog } from "@/components/Dialog";
 import { BUTTON, BUTTON_PRIMARY, FIELD, Field, Hint, Section } from "@/components/field";
@@ -6,10 +6,11 @@ import { t } from "@/lib/i18n";
 import { enterIsComposing } from "../composer/ime-guard.ts";
 import { isAbortError } from "../transport/api.ts";
 import type { RoomOptions, SessionRoom } from "../transport/types.ts";
-import { reportError } from "../state/actions.ts";
 import { cardCaption, roomAgents } from "../state/cards.ts";
 import { loadRoomEditor, saveDefaultAgent, saveRoom, showRoom, type EditableRoom, type NewRoom } from "../state/panel-actions.ts";
 import { useStore } from "../state/StoreProvider.tsx";
+import { useEditorData } from "./use-editor-data.ts";
+import { useEditorSubmit } from "./use-editor-submit.ts";
 
 export const ROOM_TITLE_MAX = 120;
 export const ROOM_MEMBERS_MAX = 64;
@@ -36,10 +37,9 @@ export function RoomDialog({ options, room, me, onSave, onDefault, onClose }: Ro
   const [groupId, setGroupId] = useState(room?.groupId ?? options.groups[0]?.groupId ?? "");
   const [members, setMembers] = useState<ReadonlySet<string>>(() => new Set(room?.memberIds ?? []));
   const [agents, setAgents] = useState<ReadonlySet<string>>(() => new Set((room?.agentRefs ?? []).map(agentKey)));
-  const [saving, setSaving] = useState(false);
   const [answerer, setAnswerer] = useState(room?.defaultAgentRef ?? null);
   const [answererBusy, setAnswererBusy] = useState(false);
-  const [error, setError] = useState(options.groups.length ? "" : t("wb.room.noGroups"));
+  const { saving, error, setError, submit } = useEditorSubmit(t("wb.room.saveFailed"), options.groups.length ? "" : t("wb.room.noGroups"));
   const group = options.groups.find((item) => item.groupId === groupId);
   const withMe = new Set(members).add(me);
   const pick = (set: ReadonlySet<string>, id: string): Set<string> => {
@@ -47,22 +47,14 @@ export function RoomDialog({ options, room, me, onSave, onDefault, onClose }: Ro
     if (!next.delete(id)) next.add(id);
     return next;
   };
-  const submit = async () => {
+  const save = () => {
     if (!editable || !group || (room === null && !title.trim())) return;
-    setSaving(true);
-    setError("");
-    try {
-      await onSave({
-        groupId: group.groupId,
-        title: title.trim(),
-        memberIds: group.members.filter((member) => withMe.has(member.userId)).map((member) => member.userId),
-        agentRefs: group.agents.filter((agent) => agents.has(agentKey(agent))).map((agent) => ({ ownerAccountId: agent.ownerAccountId, agentId: agent.agentId })),
-      });
-    } catch (cause) {
-      if (isAbortError(cause)) return;
-      setError(cause instanceof Error && cause.message ? cause.message : t("wb.room.saveFailed"));
-      setSaving(false);
-    }
+    return submit(() => onSave({
+      groupId: group.groupId,
+      title: title.trim(),
+      memberIds: group.members.filter((member) => withMe.has(member.userId)).map((member) => member.userId),
+      agentRefs: group.agents.filter((agent) => agents.has(agentKey(agent))).map((agent) => ({ ownerAccountId: agent.ownerAccountId, agentId: agent.agentId })),
+    }));
   };
   const candidates = room === null ? [] : roomAgents({ members: room.members ?? [] });
   const chosen = candidates.find((member) => answerer !== null && member.ownerAccountId === answerer.ownerAccountId && member.agentId === answerer.agentId);
@@ -87,7 +79,7 @@ export function RoomDialog({ options, room, me, onSave, onDefault, onClose }: Ro
       title={room ? t("wb.room.membersTitle", { name: room.displayName }) : t("wb.room.createTitle")}
       closeLabel={t("wb.dialog.close")}
       onClose={onClose}
-      onSubmit={submit}
+      onSubmit={save}
       width="max-w-[520px]"
       footer={
         <>
@@ -186,25 +178,15 @@ export function RoomDialog({ options, room, me, onSave, onDefault, onClose }: Ro
  */
 export function RoomDialogHost({ room, onClose }: { room: { roomId: string } | null; onClose: () => void }) {
   const { state, context } = useStore();
-  const [loaded, setLoaded] = useState<{ options: RoomOptions; room: EditableRoom | null } | null>(null);
   const roomId = room?.roomId ?? null;
-  useEffect(() => {
-    let live = true;
-    loadRoomEditor(context, roomId).then(
-      (result) => { if (live) setLoaded(result); },
-      (error: unknown) => {
-        if (!live) return;
-        reportError(context, error);
-        onClose();
-      },
-    );
-    return () => { live = false; };
-  }, [context, roomId]);
-  if (loaded === null || state.auth.user === null) return null;
+  const editor = useEditorData(context, loadRoomEditor, roomId, onClose);
+  if (editor === null || state.auth.user === null) return null;
+  const loaded = editor.data;
   const save = async (input: NewRoom) => {
     const agentId = await saveRoom(context, loaded.room, input);
-    onClose();
-    showRoom(context, agentId).catch((error: unknown) => reportError(context, error));
+    const closedAfterSave = editor.isCurrent();
+    if (closedAfterSave) onClose();
+    await showRoom(context, agentId, () => closedAfterSave && editor.ownsNavigation());
   };
   const setDefault = (agentRef: { ownerAccountId: string; agentId: string } | null) => saveDefaultAgent(context, loaded.room!.roomId, agentRef);
   return <RoomDialog options={loaded.options} room={loaded.room} me={state.auth.user.userId} onSave={save} {...(loaded.room === null ? {} : { onDefault: setDefault })} onClose={onClose} />;

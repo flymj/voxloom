@@ -1,5 +1,5 @@
 import type { ConsentConfig, RoomOptions, RoomRoster, SessionRoom, ShareChoice, ShareConfig, WorkbenchCardFull } from "../transport/types.ts";
-import { guard, openAgent, refreshSession, type ActionContext } from "./actions.ts";
+import { guard, openAgent, refreshSession, reportError, type ActionContext } from "./actions.ts";
 
 /** The share choices of one of the signed-in account's own Agents, and what can be chosen. */
 export function loadShare(context: ActionContext, agentId: string): Promise<ShareConfig> {
@@ -55,12 +55,35 @@ export async function saveRoom(context: ActionContext, current: EditableRoom | n
   return result.room.agentId;
 }
 
-/** After a room was saved: reloads the session list, then opens the room. */
-export async function showRoom(context: ActionContext, agentId: string): Promise<void> {
-  const generation = context.getState().generation;
-  await refreshSession(context);
-  guard(context, generation);
-  await openAgent(context, agentId, null);
+/** Refresh after a committed room save, and open it if that save still owns navigation. */
+export async function showRoom(context: ActionContext, agentId: string, ownsNavigation: () => boolean): Promise<void> {
+  const { generation, selection } = context.getState();
+  let roomSelection = selection;
+  let superseded = false;
+  const isCurrent = () => !superseded && ownsNavigation() && context.getState().generation === generation && context.getState().selection === roomSelection;
+  try {
+    await refreshSession({
+      ...context,
+      dispatch(action) {
+        // The refresh itself can clear a missing conversation. Distinguish
+        // that from the user selecting another conversation during the read.
+        superseded = !isCurrent();
+        const current = context.getState();
+        if (action.type === "session/loaded" && current.selection !== roomSelection && current.activeAgentId === null) {
+          context.dispatch({ ...action, preservePendingThread: true });
+        } else {
+          context.dispatch(action);
+        }
+        roomSelection = context.getState().selection;
+      },
+    });
+    if (!isCurrent()) return;
+    const opening = openAgent(context, agentId, null, ownsNavigation);
+    roomSelection = context.getState().selection;
+    await opening;
+  } catch (error) {
+    if (isCurrent()) reportError(context, error);
+  }
 }
 
 /** The full card of an Agent the person can see; `ref` is the one path segment the card route names. */

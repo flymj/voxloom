@@ -101,3 +101,13 @@ export function fill(app: App, field: HElement, value: string): void {
 export function focused(app: App): unknown {
   return app.dom().document.activeElement;
 }
+
+/** Two form submissions in one act, before React commits any button changes. */
+export async function submitTwice(app: App, form: HElement): Promise<void> {
+  act(() => {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      form.dispatchEvent(new (app.dom().window.Event)("submit", { bubbles: true, cancelable: true }));
+    }
+  });
+  await app.settle();
+}

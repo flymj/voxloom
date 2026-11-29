@@ -48,14 +48,18 @@ export async function boot(context: ActionContext, autoOpen = true): Promise<voi
   if (autoOpen && agents.length === 1 && only) await openAgent(context, only.agentId, null);
 }
 
-export async function openAgent(context: ActionContext, agentId: string, teamId: string | null): Promise<void> {
+export async function openAgent(context: ActionContext, agentId: string, teamId: string | null, shouldOpen?: () => boolean): Promise<void> {
   const { dispatch, getState, api } = context;
   const generation = getState().generation;
   dispatch({ type: "conversation/closed" });
-  const selection = getState().selection;
+  const { selection, session } = getState();
   const thread = await api.request<OpenedThread>("/threads", { method: "POST", body: { agentId } });
   guard(context, generation);
-  if (selection !== getState().selection) return;
+  const current = getState();
+  if (selection !== current.selection || shouldOpen?.() === false) return;
+  // A room-save refresh can preserve the pending selection while replacing
+  // the access list. Do not apply a thread for an Agent removed by that read.
+  if (session !== current.session && !current.session?.agents.some((agent) => agent.agentId === agentId)) return;
   dispatch({ type: "thread/opened", agentId, teamId, thread });
   const agent = activeAgent(getState());
   context.live?.start(context, thread.conversationId, agent?.shared ? "poll" : "events", () => {
