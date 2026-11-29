@@ -47,6 +47,8 @@ export interface SessionSnapshot {
 export interface WorkbenchState {
   /** Bumped when the session is cleared; late responses of an older generation are dropped. */
   generation: number;
+  /** The latest session read started in this generation. */
+  sessionRead: number;
   /** Bumped when the open conversation changes; late `/threads` answers of an older one are dropped. */
   selection: number;
   auth: {
@@ -80,6 +82,7 @@ export type Action =
   | { type: "auth/attempt"; mode: AuthMode; token: string; restoring: boolean }
   | { type: "auth/failed"; error?: string }
   | { type: "auth/settled" }
+  | { type: "session/reading" }
   | { type: "session/loaded"; session: SessionResponse; preservePendingThread?: true }
   | { type: "conversation/closed" }
   | { type: "thread/opened"; agentId: string; teamId: string | null; thread: OpenedThread }
@@ -105,6 +108,7 @@ export type Action =
 export function initialState(): WorkbenchState {
   return {
     generation: 0,
+    sessionRead: 0,
     selection: 0,
     auth: { phase: "restoring", mode: "account", token: "", user: null, screen: "login", busy: false, formEpoch: 0, draftToken: "" },
     session: null,
@@ -206,6 +210,8 @@ export function reducer(state: WorkbenchState, action: Action): WorkbenchState {
     }
     case "auth/settled":
       return { ...state, auth: { ...state.auth, busy: false, formEpoch: state.auth.formEpoch + 1 } };
+    case "session/reading":
+      return { ...state, sessionRead: state.sessionRead + 1 };
     case "session/loaded": {
       const { session } = action;
       const operator = Boolean(session.operator);

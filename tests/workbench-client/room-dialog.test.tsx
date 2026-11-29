@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { act } from "react";
-import { openAgent } from "../../src/channels/workbench/client/state/actions.ts";
+import { openAgent, refreshSession } from "../../src/channels/workbench/client/state/actions.ts";
 
-import { directAgent, roomEntry, threadOf } from "../helpers/workbench-client-fixtures.ts";
+import { directAgent, roomEntry, sessionOf, threadOf } from "../helpers/workbench-client-fixtures.ts";
 import { fill, openPanels, submitTwice, type Panels, type Route, focused } from "../helpers/workbench-client-panels.tsx";
 import { useClientDom, type HInput } from "../helpers/workbench-client-app.tsx";
 
@@ -115,6 +115,52 @@ describe("creating", () => {
     expect(o.store.getState().activeAgentId).toBe("a");
     expect(o.to("/threads", "POST").some((call) => (call.body as { agentId: string }).agentId === "room:new")).toBe(false);
     expect(title(o).value).toBe("第二份讨论");
+  });
+
+  for (const lateStatus of [200, 401, 409, 500]) test(`reverse room readbacks retain both rooms and the newer selection (late status=${lateStatus})`, async () => {
+    const first = Promise.withResolvers<Response>();
+    const second = Promise.withResolvers<Response>();
+    const followedBy = [first.promise, second.promise];
+    const a = directAgent("a", "甲");
+    const savedRooms = [roomEntry("room:first", "第一份讨论", 1), roomEntry("room:second", "第二份讨论", 2)];
+    let saved = 0;
+    const o = await openPanels(app, {
+      agents: [a],
+      session: sharedSession,
+      routes: [
+        options(),
+        route("/rooms", "POST", () => Response.json({ room: savedRooms[saved++] }, { status: 201 })),
+        (call) => saved > 0 && call.path.endsWith("/session") ? followedBy.shift() : undefined,
+      ],
+    });
+    const sessions = o.to("/session").length;
+    for (const room of savedRooms) {
+      await o.click(create(o));
+      fill(app, title(o) as never, room.displayName);
+      await o.click(save(o));
+      expect(o.$('[role="dialog"]')).toBeNull();
+    }
+    expect(o.to("/rooms", "POST")).toHaveLength(2);
+    expect(o.to("/session")).toHaveLength(sessions + 2);
+
+    await act(async () => { second.resolve(Response.json(sessionOf([a, ...savedRooms], sharedSession))); });
+    expect(o.store.getState().activeAgentId).toBe("room:second");
+
+    await act(async () => {
+      first.resolve(lateStatus === 200
+        ? Response.json(sessionOf([a, savedRooms[0]!], sharedSession))
+        : Response.json({ code: "account_changed" }, { status: lateStatus }));
+    });
+    expect(o.store.getState().session?.agents.map((agent) => agent.agentId)).toEqual(["a", "room:first", "room:second"]);
+    expect(o.store.getState().activeAgentId).toBe("room:second");
+    expect(o.$('[data-agent="room:first"]')).not.toBeNull();
+    expect(o.$('[data-agent="room:second"][aria-current="true"]')).not.toBeNull();
+    expect(o.store.getState().toast).toBeNull();
+
+    o.setSession(sessionOf([a, savedRooms[0]!], sharedSession));
+    await act(async () => { await refreshSession(o.context); });
+    expect(o.store.getState().activeAgentId).toBeNull();
+    expect(o.$('[data-agent="room:second"]')).toBeNull();
   });
 
   for (const scenario of ["listed", "revoked", "changed account"]) test(`room readback preserves a pending selection only for the same account with access (${scenario})`, async () => {
