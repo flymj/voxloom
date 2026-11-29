@@ -10,7 +10,21 @@ import { createPinnedTlsFetch } from "../accounts/personal-tools/a2a-tls.ts";
 import { readSse } from "../../sdk/agent-client/src/sse.ts";
 import { GROUP_LINK_PATH } from "./link-server.ts";
 import { signLinkAuth } from "./identity.ts";
-import { LINK_DEFAULTS, type GroupLinkTimings, type GroupService, type GroupServiceOptions, type LinkState } from "./service.ts";
+import type { GroupService, GroupServiceOptions, LinkState } from "./service.ts";
+
+export interface GroupLinkTimings {
+  /** Backoff between two attempts to reach the home. */
+  backoffMs?: number[];
+  heartbeatMs?: number;
+  /** The home calls a member engine offline after this long without a heartbeat. */
+  offlineAfterMs?: number;
+  tickMs?: number;
+  /** How long an Agent's engine waits for its replica to reach a grant's `upToSeq` before it ends the turn `replica_behind`. */
+  replicaWaitMs?: number;
+  /** How long the home waits for an engine that dropped mid-turn before it ends the turn `engine_offline`. */
+  turnGraceMs?: number;
+}
+export const LINK_DEFAULTS = { backoffMs: [250, 500, 1_000, 2_000, 5_000, 10_000, 30_000], heartbeatMs: 20_000, offlineAfterMs: 60_000, tickMs: 2_000, replicaWaitMs: 10_000, turnGraceMs: 60_000 } as const satisfies Required<GroupLinkTimings>;
 import { GroupError, type Attachment, type GroupEvent, type GroupPresence, type LiveFrame } from "./model.ts";
 import type { ReplicaLink } from "./store.ts";
 

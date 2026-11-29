@@ -3,9 +3,8 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { commonAgentAwareness } from "../src/runtime/agent-awareness.ts";
-import { resolvePaths } from "../src/config/paths.ts";
+import { agentHomePath, resolvePaths } from "../src/config/paths.ts";
 import { assertAgentSkillSourcePath } from "../src/skills/agent-skill-source-path.ts";
-import { agentHomePath } from "../src/workspaces/agent-workspaces.ts";
 import {
   GROUP_SKILL_INSTALL_RULE, handPlacedSkillNote, hostSkillsInfoInstructions, skillInstallRoutes, skillInstallRuleLines, skillScopeRule,
   skillSelfManagementDocBlock, skillSourceRule, SKILL_DOC_BEGIN, SKILL_DOC_END, UNLOADED_SKILL_FOLDERS,

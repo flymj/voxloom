@@ -6,6 +6,10 @@ export function personalMemoryDir(paths: Pick<VoxLoomPaths, "resourceWorkspacesD
   return join(paths.resourceWorkspacesDir, "personal-memory");
 }
 
+export function agentHomePath(paths: Pick<VoxLoomPaths, "agentHomesDir">, agentId: string): string {
+  return join(paths.agentHomesDir, agentId);
+}
+
 export interface VoxLoomPaths {
   root: string;
   registryDb: string;

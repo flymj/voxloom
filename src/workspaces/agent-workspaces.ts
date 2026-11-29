@@ -4,7 +4,7 @@ import { basename, dirname, join } from "node:path";
 
 import type { AgentDefinition, AgentWorkspaceAccess, AgentWorkspaceDirectory } from "../domain.ts";
 import { AgentWorkspaceError, normalizeAgentWorkspaceDirectories, normalizeConfiguredPath } from "./agent-workspace-directories.ts";
-import type { VoxLoomPaths } from "../config/paths.ts";
+import { agentHomePath, type VoxLoomPaths } from "../config/paths.ts";
 import type { WorkspaceWriteDecision } from "./write-isolation.ts";
 import { repositoryRulesInstruction, type RepoRulesOptions } from "./git-policy.ts";
 
@@ -17,10 +17,6 @@ const HOME_ID = "agent-home";
 const HOME_LABEL = "默认工作目录";
 
 export { AgentWorkspaceError, normalizeAgentWorkspaceDirectories, type AgentWorkspaceErrorCode } from "./agent-workspace-directories.ts";
-
-export function agentHomePath(paths: VoxLoomPaths, agentId: string): string {
-  return join(paths.agentHomesDir, agentId);
-}
 
 const ALLOWED_ROOT_CHILDREN = ["projects", "agent-homes", "workspaces", "resource-workspaces"];
 

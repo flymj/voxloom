@@ -3,7 +3,8 @@ import { describe, expect, test } from "bun:test";
 import { CONTROL_AREAS, CONTROL_TOOLS, chatControlTools, chatControlNamespaces, chatNamespaceOf, chatOperatorTools, invocableTools, reversalViolations, type ControlToolSpec } from "../src/control/catalog.ts";
 import { changeToolViews, searchTools, SEARCH_MAX_RESULTS } from "../src/control/discovery.ts";
 import { checkModelProviderArgs } from "../src/control/model-provider-tool.ts";
-import { gateOwnerFields, ownerFieldsProblem, scrubOwnerFields, secretInArguments, fieldsToolSpec } from "../src/control/owner-fields.ts";
+import { gateOwnerFields, ownerFieldsProblem, secretInArguments, fieldsToolSpec } from "../src/control/owner-fields.ts";
+import { scrubOwnerFields } from "../src/control/owner-field-redaction.ts";
 import { validateAgainstSchema } from "../src/control/schema-validate.ts";
 import type { ControlContext } from "../src/control/execute.ts";
 

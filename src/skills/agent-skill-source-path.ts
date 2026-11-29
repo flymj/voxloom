@@ -1,8 +1,7 @@
 import { realpathSync } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
-import type { VoxLoomPaths } from "../config/paths.ts";
+import { agentHomePath, type VoxLoomPaths } from "../config/paths.ts";
 import { idSchema } from "../domain.ts";
-import { agentHomePath } from "../workspaces/agent-workspaces.ts";
 
 const realOrSelf = (path: string): string => {
   try { return realpathSync(path); } catch { return path; }

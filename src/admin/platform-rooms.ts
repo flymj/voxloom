@@ -7,7 +7,7 @@ import { join } from "node:path";
 import type { AccountStore } from "../accounts/store.ts";
 import type { VoxLoomPaths } from "../config/paths.ts";
 import { readProvisionsStateRoot } from "../config/provisions.ts";
-import { openTenantRegistry } from "./platform-health.ts";
+import { openTenantRegistry } from "./tenant-registry.ts";
 import type { Registry } from "../storage/registry.ts";
 
 export const ROOMS_CAP = 500;

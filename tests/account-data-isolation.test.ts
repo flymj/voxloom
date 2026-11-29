@@ -11,9 +11,8 @@ import type { ChannelEvent } from "../src/domain.ts";
 import * as runtimeHost from "../src/runtime/runtime-host.ts";
 import { REGISTRY_SCHEMA_VERSION, Registry } from "../src/storage/registry.ts";
 import { WorkspaceManager } from "../src/workspaces/workspace-manager.ts";
-import { resolvePaths } from "../src/config/paths.ts";
+import { agentHomePath, resolvePaths } from "../src/config/paths.ts";
 import { writeSettings } from "../src/config/settings.ts";
-import { agentHomePath } from "../src/workspaces/agent-workspaces.ts";
 import { FakeChannel, FakeRuntime } from "./helpers/dispatch-fixture.ts";
 
 const cleanups: Array<() => void> = [];
