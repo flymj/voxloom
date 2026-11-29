@@ -1765,6 +1765,51 @@ describe("registry", () => {
     );
   });
 
+  test("coding attempt claims share queue, lease, and cancellation boundaries across connections", () => {
+    const queue = createRegistry();
+    const targeted = Registry.open(join(roots.at(-1)!, "registry.sqlite"));
+    registries.push(targeted);
+    for (const attemptId of ["attempt-b", "attempt-a"]) {
+      queue.ensureCodingAttemptSchedule({ attemptId, installationId: "installation-a", availableAt: 10 });
+    }
+
+    expect(queue.claimCodingAttempt("queue-worker", 9, 10)).toBeNull();
+    expect(targeted.claimCodingAttemptFor("attempt-b", "target-worker", 9, 10)).toBeNull();
+    expect(targeted.claimCodingAttemptFor("attempt-b", "target-worker", 10, 10)).toMatchObject({
+      attemptId: "attempt-b", leaseOwner: "target-worker", leaseUntil: 20, attemptCount: 1,
+    });
+    expect(queue.claimCodingAttempt("queue-worker", 10, 10)).toMatchObject({
+      attemptId: "attempt-a", leaseOwner: "queue-worker", leaseUntil: 20, attemptCount: 1,
+    });
+    expect(queue.claimCodingAttempt("queue-worker", 20, 10)).toBeNull();
+    expect(targeted.claimCodingAttemptFor("attempt-a", "target-worker", 20, 10)).toBeNull();
+
+    expect(queue.requestCodingAttemptCancellation("attempt-a", 20)).toMatchObject({
+      status: "cancel_requested", leaseOwner: "queue-worker", leaseUntil: 20,
+    });
+    expect(queue.claimCodingAttempt("queue-worker", 20, 10)).toBeNull();
+    expect(targeted.claimCodingAttemptFor("attempt-a", "target-worker", 20, 10)).toBeNull();
+    expect(targeted.claimCodingAttemptFor("attempt-a", "target-worker", 21, 10)).toMatchObject({
+      status: "cancel_requested", leaseOwner: "target-worker", leaseUntil: 31, attemptCount: 2,
+    });
+    expect(queue.claimCodingAttempt("queue-worker", 21, 10)).toMatchObject({
+      attemptId: "attempt-b", status: "running", leaseOwner: "queue-worker", attemptCount: 2,
+    });
+
+    queue.retryCodingAttemptSchedule("attempt-b", 35);
+    expect(queue.claimCodingAttempt("queue-worker", 31, 10)).toBeNull();
+    expect(queue.claimCodingAttempt("queue-worker", 32, 10)).toMatchObject({
+      attemptId: "attempt-a", status: "cancel_requested", leaseOwner: "queue-worker", attemptCount: 3,
+    });
+    queue.completeCodingAttemptSchedule("attempt-a", "cancelled", 33);
+    expect(targeted.claimCodingAttemptFor("attempt-a", "target-worker", 35, 10)).toBeNull();
+    expect(queue.claimCodingAttempt("queue-worker", 34, 10)).toBeNull();
+    expect(targeted.claimCodingAttemptFor("attempt-b", "target-worker", 34, 10)).toBeNull();
+    expect(targeted.claimCodingAttemptFor("attempt-b", "target-worker", 35, 10)).toMatchObject({
+      status: "running", leaseOwner: "target-worker", leaseUntil: 45, attemptCount: 3,
+    });
+  });
+
   test("persists one Runtime session per durable scope across instruction revisions", () => {
     const registry = createRegistry();
     const record = {
