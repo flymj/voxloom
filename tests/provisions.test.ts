@@ -7,7 +7,6 @@ import { applyTenantProvisions, type ProvisionRuntimeConfig } from "../src/accou
 import {
   distributeProvisions,
   effectiveDefaultModel,
-  mutateProvisionsRoot,
   presentProvisions,
   provisionsDigest,
   readProvisionsRoot,
@@ -25,6 +24,7 @@ import {
   type ProviderProvisionInput,
   type VoxLoomProvisions,
 } from "../src/config/provisions.ts";
+import { mutateProvisionsRoot } from "../src/config/provision-mutations.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { CredentialStore } from "../src/secrets/credential-store.ts";
 import { Registry } from "../src/storage/registry.ts";

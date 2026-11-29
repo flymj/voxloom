@@ -11,6 +11,7 @@
     "postinstall": "bun scripts/link-runtime-fixtures.ts",
     "start": "bun src/main.ts",
     "test": "bun test",
+    "architecture:check": "bun scripts/check-architecture.ts",
     "sanity": "bun run typecheck:server && bun test tests/cli-login-mcp.test.ts tests/login-shared.test.ts tests/account-store.test.ts tests/a2a-handrolled-peer.test.ts tests/agent-awareness.test.ts",
     "console:build": "bun scripts/build-console.ts --write",
     "console:check": "bun scripts/build-console.ts --check",

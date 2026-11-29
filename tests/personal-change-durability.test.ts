@@ -19,7 +19,8 @@ import { AgentApiHttp } from "../src/agents/api/http.ts";
 import { ok, type ControlPrincipal } from "../src/control/catalog.ts";
 import type { PlatformPort } from "../src/control/operator-tools.ts";
 import { resolvePaths } from "../src/config/paths.ts";
-import { addSharedProviderRoot, readProvisionsRoot, writeProvisionsRoot } from "../src/config/provisions.ts";
+import { readProvisionsRoot, writeProvisionsRoot } from "../src/config/provisions.ts";
+import { addSharedProviderRoot } from "../src/config/provision-mutations.ts";
 import { Registry } from "../src/storage/registry.ts";
 
 const A = "11111111-1111-4111-8111-111111111111";
