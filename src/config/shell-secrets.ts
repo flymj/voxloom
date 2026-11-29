@@ -1,4 +1,5 @@
 import { NATIVE_CLI_FALLTHROUGH_ENV_DENY } from "../executor/native-cli-contract.ts";
+import { LLM_PROXY_ENVIRONMENT } from "./model-proxy-contract.ts";
 
 /**
  * The embedded Runtime's managed processes inherit this process's environment.
@@ -7,7 +8,7 @@ import { NATIVE_CLI_FALLTHROUGH_ENV_DENY } from "../executor/native-cli-contract
  * {@link sealedSecret}.
  */
 export const SHELL_SECRET_ENV_NAMES: readonly string[] = Object.freeze([
-  "VOXLOOM_LLM_PROXY_TOKEN",
+  LLM_PROXY_ENVIRONMENT.token,
   "VOXLOOM_QCA_PAT",
   "VOXLOOM_BRAVE_API_KEY",
   "VOXLOOM_EXA_API_KEY",

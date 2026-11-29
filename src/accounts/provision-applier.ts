@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { llmGateway } from "@aerie/agent-core";
 
 import { AerieExecutionLease } from "../aerie/execution-lease.ts";
-import { isPlatformProxyBinding } from "./provision-connection.ts";
+import { isPlatformProxyBinding, readProvisionProxyEndpoint, type ProvisionProxyEndpoint } from "./provision-connection.ts";
 import {
   entryDigest,
   provisionsDigest,
@@ -15,13 +15,7 @@ import {
 } from "../config/provisions.ts";
 import type { CredentialStore } from "../secrets/credential-store.ts";
 import type { Registry } from "../storage/registry.ts";
-import { sealedSecret } from "../config/shell-secrets.ts";
 import { runtimeReasoningProfile } from "../config/reasoning-declaration.ts";
-
-export interface ProvisionProxyEndpoint {
-  url: string;
-  token: string;
-}
 
 export type ProvisionRuntimeConfig = (
   method: string,
@@ -71,7 +65,7 @@ async function applyTenantProvisionsLocked(options: ProvisionApplyOptions): Prom
   } catch (error) {
     return { digest: "", applied: [], errors: [message(error)] };
   }
-  const proxy = options.proxy === undefined ? proxyFromEnvironment() : options.proxy;
+  const proxy = options.proxy === undefined ? readProvisionProxyEndpoint() : options.proxy;
   const digest = provisionsDigest(payload);
   const state = readProvisionsStateRoot(options.root) ?? emptyState("");
   const applied: string[] = [];
@@ -530,13 +524,6 @@ function selfOwnedProvisionModels(
     const entry = snapshot.catalog[sharedModelId(runtimeProviderId, modelId)];
     return modelProviderId(entry) === runtimeProviderId;
   });
-}
-
-function proxyFromEnvironment(): ProvisionProxyEndpoint | null {
-  const url = process.env.VOXLOOM_LLM_PROXY_URL?.trim() ?? "";
-  const token = sealedSecret("VOXLOOM_LLM_PROXY_TOKEN")?.trim() ?? "";
-  if (url === "" || token === "") return null;
-  return { url, token };
 }
 
 function createProvisionedConnection(

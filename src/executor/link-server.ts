@@ -54,6 +54,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import type { PersonalAuthorityDecision, PersonalExecutionPort } from "@aerie/agent-core/general-personal-tools";
 import { entryDigest, isSharedProvider, provisionsDigest, readProvisionsRoot, sharedProviderView, type ProvisionsState, type SharedVoxLoomProvisions } from "../config/provisions.ts";
+import { LOOPBACK_ORIGIN } from "../config/model-proxy-contract.ts";
 import type { PrivateModelGrant } from "../admin/llm-proxy.ts";
 import { resolvePrivateModelUpstream, type PrivateModelApiFormat, type PrivateModelRoute } from "../accounts/private-model-route.ts";
 import { log } from "../observability/logger.ts";
@@ -347,7 +348,7 @@ export const linkSchemas = {
   /** `url` is the console LLM proxy's current origin: loopback http only (checked on both ends). */
   modelToken: z.object({
     token: z.string().min(1).max(4096),
-    url: z.string().max(64).regex(/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):[1-9][0-9]{0,4}$/u),
+    url: z.string().max(64).regex(LOOPBACK_ORIGIN),
   }).strict(),
   modelConfig: z.object({
     runtimeModels: z.object({

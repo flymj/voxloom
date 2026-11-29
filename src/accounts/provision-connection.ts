@@ -7,6 +7,7 @@ import {
   type ProvisionsState,
   type SharedProviderProvision,
 } from "../config/provisions.ts";
+import { LLM_PROXY_ENVIRONMENT } from "../config/model-proxy-contract.ts";
 import { sealedSecret } from "../config/shell-secrets.ts";
 
 export interface ManagedProviderProvision {
@@ -84,19 +85,32 @@ export function isPrivateProxyBinding(baseUrl: string): string | null {
   }
 }
 
+export interface ProvisionProxyEndpoint {
+  url: string;
+  token: string;
+}
+
+export function readProvisionProxyEndpoint(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): ProvisionProxyEndpoint | null {
+  const url = env[LLM_PROXY_ENVIRONMENT.url]?.trim() ?? "";
+  const token = sealedSecret(LLM_PROXY_ENVIRONMENT.token, env)?.trim() ?? "";
+  return url === "" || token === "" ? null : { url, token };
+}
+
 export function provisionModelProviderConnection(root: string) {
   // Capture this parent's connection once. Other parents can rewrite the shared
   // Runtime config, but cannot redirect this Runtime to their listener/token.
-  const url = process.env.VOXLOOM_LLM_PROXY_URL?.trim().replace(/\/+$/u, "") ?? "";
-  const token = sealedSecret("VOXLOOM_LLM_PROXY_TOKEN")?.trim() ?? "";
+  const endpoint = readProvisionProxyEndpoint();
+  const url = endpoint?.url.replace(/\/+$/u, "") ?? "";
   return (providerId: string): { baseUrl: string; apiKey: string } | undefined => {
-    if (url === "" || token === "") return undefined;
+    if (url === "" || endpoint === null) return undefined;
     // Runtime starts before provisions are applied, so membership is resolved
     // late and revoked providers stop receiving the platform connection.
     const managed = readManagedProviderProvisions(root).find(item =>
       (item.state.runtimeProviderId ?? item.provision.providerId) === providerId);
     if (managed !== undefined) {
-      return { baseUrl: `${url}/p/${managed.provision.providerId}`, apiKey: token };
+      return { baseUrl: `${url}/p/${managed.provision.providerId}`, apiKey: endpoint.token };
     }
     // User-owned private models connect through the owner's private proxy route.
     try {
@@ -106,7 +120,7 @@ export function provisionModelProviderConnection(root: string) {
       const baseUrl = typeof provider?.base_url === "string" ? provider.base_url : "";
       const grantId = isPrivateProxyBinding(baseUrl);
       if (grantId !== null) {
-        return { baseUrl: `${url}/u/${grantId}`, apiKey: token };
+        return { baseUrl: `${url}/u/${grantId}`, apiKey: endpoint.token };
       }
     } catch {
       // Private provider without proxy binding stays unchanged.

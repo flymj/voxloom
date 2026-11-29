@@ -34,7 +34,6 @@ import { ensureLlmProxy } from "../src/admin/llm-proxy.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { writeProvisionsRoot } from "../src/config/provisions.ts";
 import { buildExecutorModelConfig, linkSchemas, type ExecutorLinkServer } from "../src/executor/link-server.ts";
-import { LOOPBACK_ORIGIN } from "../src/executor/model-connection.ts";
 import { awaitExecutorExecution } from "../src/executor/executor-main.ts";
 import { RuntimeHost, type RuntimeRunResult } from "../src/runtime/runtime-host.ts";
 import { Registry } from "../src/storage/registry.ts";
@@ -1574,16 +1573,14 @@ describe("personal tasks over the executor link (real executor child)", () => {
   }, 180_000);
 });
 
-describe("model.token origin validation (parent schema and executor relay use the same rule)", () => {
+describe("model.token origin validation", () => {
   test("only loopback http origins with an explicit port and no path/userinfo are accepted", () => {
     for (const ok of ["http://127.0.0.1:41234", "http://localhost:8080", "http://[::1]:9"]) {
       expect(linkSchemas.modelToken.safeParse({ token: "t", url: ok }).success).toBe(true);
-      expect(LOOPBACK_ORIGIN.test(ok)).toBe(true);
     }
     for (const bad of ["https://127.0.0.1:1", "http://10.0.0.5:80", "http://evil.example.com:80", "http://127.0.0.1", "http://127.0.0.1:1/", "http://127.0.0.1:1/p/x",
       "http://user@127.0.0.1:1", "http://127.0.0.1.evil.com:1", "http://127.0.0.1:0", "file:///etc/passwd", ""]) {
       expect(linkSchemas.modelToken.safeParse({ token: "t", url: bad }).success).toBe(false);
-      expect(LOOPBACK_ORIGIN.test(bad)).toBe(false);
     }
   });
 });
