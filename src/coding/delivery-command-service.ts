@@ -6,6 +6,7 @@ import type {
   SendReceipt,
 } from "../channels/contracts.ts";
 import { ChannelSendError } from "../channels/contracts.ts";
+import { deliveryRetryDelayMs } from "../channels/delivery-retry.ts";
 import type { Registry } from "../storage/registry.ts";
 import type { WorkspaceManager } from "../workspaces/workspace-manager.ts";
 import type { WorkspaceStore } from "../workspaces/workspace-store.ts";
@@ -199,7 +200,7 @@ export class CodingDeliveryCommandService {
         ? error.classification
         : "transient";
       const retry = classification === "transient" && attemptNumber < this.#maxAttempts;
-      const retryAt = retry ? now + retryDelay(attemptNumber) : null;
+      const retryAt = retry ? now + deliveryRetryDelayMs(attemptNumber) : null;
       this.#append(store, {
         commandId: `${request.deliveryId}:delivery-failure:${attemptNumber}`,
         correlationId: task.taskId,
@@ -272,8 +273,4 @@ function deliveryRequest(
     );
   const payload = requested?.payload as { delivery?: CodingDeliveryRequestV1 } | undefined;
   return payload?.delivery ?? null;
-}
-
-function retryDelay(attemptNumber: number): number {
-  return Math.min(60_000, 1_000 * 2 ** Math.max(0, attemptNumber - 1));
 }

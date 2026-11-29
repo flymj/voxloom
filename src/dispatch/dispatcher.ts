@@ -20,6 +20,7 @@ import { toolRouteStep } from "../mcp/mount-server.ts";
 import { currentSharedEntries, prepareSharedMcpRun, sharedMcpPrincipal, staleSharedServerIds, type SharedMcpDependency, type SharedMcpRun } from "./shared-mcp-run.ts";
 import { mcpMountServerName } from "../executor/mcp-mount.ts";
 import { ChannelSendError, type ChannelAdapter } from "../channels/contracts.ts";
+import { deliveryRetryDelayMs } from "../channels/delivery-retry.ts";
 import { chatRoomPrompt, withChatPluginResources } from "../channels/chat/run-context.ts";
 import {
   effectiveCodingCardTemplateId,
@@ -346,10 +347,6 @@ function privateTaskSubmitRefused(error: unknown): boolean {
   return error instanceof Error && [
     "intake_invalid", "intake_account_mismatch", "intake_connection_invalid", "intake_installation_invalid",
   ].includes(error.message);
-}
-
-function retryDelay(attemptCount: number): number {
-  return Math.min(60_000, 1_000 * 2 ** Math.max(0, attemptCount - 1));
 }
 
 function retryableInboxError(error: unknown): boolean {
@@ -846,7 +843,7 @@ export class Dispatcher {
       if (outbound.attemptCount >= this.#maxAttempts) {
         if (!this.#registry.deadLetterOutbound(outbound.outboundId, lease, errorText(error), unknown)) warnStale("dead-letter");
       } else if (
-        !this.#registry.retryOutbound(outbound.outboundId, lease, errorText(error), now + retryDelay(outbound.attemptCount), unknown)
+        !this.#registry.retryOutbound(outbound.outboundId, lease, errorText(error), now + deliveryRetryDelayMs(outbound.attemptCount), unknown)
       ) {
         warnStale("retry");
       }
@@ -2111,7 +2108,7 @@ export class Dispatcher {
       ) {
         this.#retryInbox(inbox,
           errorText(error),
-          now + retryDelay(inbox.attemptCount),
+          now + deliveryRetryDelayMs(inbox.attemptCount),
         );
         return;
       }
@@ -2150,7 +2147,7 @@ export class Dispatcher {
             ) {
               this.#retryInbox(inbox,
                 errorText(recoveryError),
-                now + retryDelay(inbox.attemptCount),
+                now + deliveryRetryDelayMs(inbox.attemptCount),
               );
               return;
             }
@@ -2171,7 +2168,7 @@ export class Dispatcher {
       } else {
         this.#retryInbox(inbox,
           errorText(error),
-          now + retryDelay(inbox.attemptCount),
+          now + deliveryRetryDelayMs(inbox.attemptCount),
         );
       }
     }
@@ -2739,7 +2736,7 @@ export class Dispatcher {
       trace.flush(true);
     }
     if (retryHandoff !== null) {
-      this.#retryInbox(inbox, retryHandoff, now + retryDelay(inbox.attemptCount));
+      this.#retryInbox(inbox, retryHandoff, now + deliveryRetryDelayMs(inbox.attemptCount));
       return;
     }
     this.#completeInbox(inbox);
