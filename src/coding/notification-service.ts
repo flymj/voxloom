@@ -12,6 +12,7 @@ import {
   type StreamStart,
   type StreamUpdate,
 } from "../channels/contracts.ts";
+import { deliveryRetryDelayMs } from "../channels/delivery-retry.ts";
 import type { OutboundMessage } from "../domain.ts";
 import { effectiveCodingCardTemplateId } from "../domain.ts";
 import type {
@@ -602,7 +603,7 @@ export class CodingNotificationScheduler {
       if (retry) {
         this.#registry.retryCodingNotification(
           task.taskId,
-          now + retryDelay(schedule.attemptCount),
+          now + deliveryRetryDelayMs(schedule.attemptCount),
         );
       } else {
         this.#registry.completeCodingNotification(task.taskId, "failed", now);
@@ -743,7 +744,7 @@ async function deliverClaimedCodingTaskMessage(options: {
       registry.retryCodingTaskMessageSchedule(
         task.taskId,
         effect.kind,
-        now + retryDelay(schedule.attemptCount),
+        now + deliveryRetryDelayMs(schedule.attemptCount),
       );
     } else {
       registry.completeCodingTaskMessageSchedule(
@@ -916,7 +917,7 @@ async function deliverClaimedCodingTaskDelivery(options: {
     if (retry) {
       registry.retryCodingDeliverySchedule(
         delivery.deliveryId,
-        now + retryDelay(schedule.attemptCount),
+        now + deliveryRetryDelayMs(schedule.attemptCount),
       );
     } else {
       registry.completeCodingDeliverySchedule(delivery.deliveryId, "dead_letter", now);
@@ -1602,10 +1603,6 @@ function legacyNotificationMessage(
     format: "text",
     text: "你发起的编程任务没有顺利完成，需要留意；群内对话仍可继续使用。",
   };
-}
-
-function retryDelay(attemptCount: number): number {
-  return Math.min(60_000, 1_000 * 2 ** Math.max(0, attemptCount - 1));
 }
 
 function safeError(value: string): string {
