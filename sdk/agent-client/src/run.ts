@@ -227,3 +227,8 @@ export function conversation(backend: AgentBackend, agent: AgentRef, id: string 
     },
   };
 }
+
+/** True when the server configured a Vivarium skill marketplace. */
+export function supportsMarketplaceSkills(meta: Meta): boolean {
+  return meta?.capabilities?.marketplaceSkills === true;
+}
