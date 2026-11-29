@@ -4,7 +4,8 @@ import { Dialog } from "@/components/Dialog";
 import { BUTTON, BUTTON_PRIMARY, Hint, Section } from "@/components/field";
 import { t } from "@/lib/i18n";
 import type { ConsentConfig } from "../transport/types.ts";
-import { loadConsent, saveConsent } from "../state/panel-actions.ts";
+import type { ActionContext } from "../state/actions.ts";
+import { saveConsent } from "../state/panel-actions.ts";
 import { useStore } from "../state/StoreProvider.tsx";
 import { useEditorData } from "./use-editor-data.ts";
 import { useEditorSubmit } from "./use-editor-submit.ts";
@@ -61,14 +62,15 @@ export function ConsentDialog({ name, owner, config, onSave, onClose }: ConsentD
   );
 }
 
-/** Loads the choice first and opens the dialog only when that worked; a failure is a toast. `onSaved` receives the latest consent state. */
-export function ConsentDialogHost({ sharedRef, name, owner, onSaved, onClose }: { sharedRef: string; name: string; owner: string; onSaved: (config: ConsentConfig) => void; onClose: () => void }) {
+/** Loads the choice before opening the dialog. A read failure is a toast. */
+export function ConsentDialogHost({ sharedRef, name, owner, load, onSaved, onClose }: { sharedRef: string; name: string; owner: string; load: (context: ActionContext, ref: string) => Promise<ConsentConfig>; onSaved: () => void; onClose: () => void }) {
   const { context } = useStore();
-  const editor = useEditorData(context, loadConsent, sharedRef, onClose);
+  const editor = useEditorData(context, load, sharedRef, onClose);
   if (editor === null) return null;
   const save = async (agentIds: string[]) => {
-    const saved = await saveConsent(context, sharedRef, agentIds);
-    onSaved(saved);
+    await saveConsent(context, sharedRef, agentIds);
+    // The effective revision can reset, and overlapping saves can return out of order.
+    onSaved();
     if (editor.isCurrent()) onClose();
   };
   return <ConsentDialog name={name} owner={owner} config={editor.data} onClose={onClose} onSave={save} />;
