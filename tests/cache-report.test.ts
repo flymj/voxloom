@@ -34,6 +34,23 @@ test("subset and separate semantics, unknown semantics and unavailable cache sta
   expect(total.normalizedInputTokens).toBe(100 + 20 + 100);
 });
 
+test("cache hit numerators and denominators use the same requests in each group and in total", () => {
+  const { total, groups } = aggregateCache([
+    row(),
+    row({ input_tokens: null, cache_read_tokens: 90 }),
+    row({ cache_semantics: "unknown", cache_read_tokens: 95 }),
+    row({ cache_status: "unavailable" }),
+    row({ input_tokens: 200, cache_read_tokens: 60 }, { agentId: "b" }),
+  ]);
+
+  expect(groups).toMatchObject([
+    { agentId: "a", cacheReadTokens: 255, ratioRequests: 1, ratioInputTokens: 100, hitRatio: 0.7 },
+    { agentId: "b", cacheReadTokens: 60, ratioRequests: 1, ratioInputTokens: 200, hitRatio: 0.3 },
+  ]);
+  expect(total).toMatchObject({ cacheReadTokens: 315, ratioRequests: 2, ratioInputTokens: 300 });
+  expect(total.hitRatio).toBeCloseTo(130 / 300, 10);
+});
+
 test("zero denominators produce null ratios and null share, never NaN", () => {
   expect(aggregateCache([]).total).toMatchObject({ requests: 0, unavailableShare: null, hitRatio: null });
   const { total } = aggregateCache([row({ cache_semantics: "unknown" }), row({ input_tokens: 0, cache_read_tokens: 0 })]);

@@ -37,13 +37,18 @@ export interface CacheGroup {
   unknownSemanticsRequests: number;
 }
 
-const emptyGroup = (key: Pick<CacheGroup, "agentId" | "providerId" | "apiFormat" | "modelBinding" | "upstreamModel" | "purpose">): CacheGroup => ({
-  ...key, requests: 0, cacheObserved: 0, cacheUnavailable: 0, unavailableShare: null, normalizedInputTokens: 0, cacheReadTokens: 0,
-  cacheWriteTokens: 0, ratioRequests: 0, ratioInputTokens: 0, hitRatio: null, unknownSemanticsRequests: 0,
+type CacheAccumulator = { group: CacheGroup; ratioRead: number };
+
+const emptyAccumulator = (key: Pick<CacheGroup, "agentId" | "providerId" | "apiFormat" | "modelBinding" | "upstreamModel" | "purpose">): CacheAccumulator => ({
+  group: {
+    ...key, requests: 0, cacheObserved: 0, cacheUnavailable: 0, unavailableShare: null, normalizedInputTokens: 0, cacheReadTokens: 0,
+    cacheWriteTokens: 0, ratioRequests: 0, ratioInputTokens: 0, hitRatio: null, unknownSemanticsRequests: 0,
+  },
+  ratioRead: 0,
 });
 
-function add(group: CacheGroup, row: CacheUsageRow): void {
-  const usage = row.usage;
+function add(accumulator: CacheAccumulator, usage: CacheUsageRow["usage"]): void {
+  const { group } = accumulator;
   group.requests++;
   if (usage.normalizedInputTokens !== null) group.normalizedInputTokens += usage.normalizedInputTokens;
   if (usage.cacheStatus !== "observed") { group.cacheUnavailable++; return; }
@@ -54,32 +59,33 @@ function add(group: CacheGroup, row: CacheUsageRow): void {
   if (usage.normalizedInputTokens === null) return;
   group.ratioRequests++;
   group.ratioInputTokens += usage.normalizedInputTokens;
+  accumulator.ratioRead += usage.cacheReadTokens ?? 0;
 }
-function finish(group: CacheGroup, readInRatio: number): CacheGroup {
+function finish({ group, ratioRead }: CacheAccumulator): CacheGroup {
   group.unavailableShare = group.requests === 0 ? null : group.cacheUnavailable / group.requests;
-  group.hitRatio = group.ratioInputTokens > 0 ? readInRatio / group.ratioInputTokens : null;
+  group.hitRatio = group.ratioInputTokens > 0 ? ratioRead / group.ratioInputTokens : null;
   return group;
 }
 
 /** Pure aggregation, grouped by (agent, provider, api format, model binding, upstream model, purpose). */
 export function aggregateCache(rows: readonly CacheUsageRow[]): { total: CacheGroup; groups: CacheGroup[] } {
-  const groups = new Map<string, { group: CacheGroup; ratioRead: number }>();
-  const total = { group: emptyGroup({ agentId: "*", providerId: "*", apiFormat: "*", modelBinding: "*", upstreamModel: "*", purpose: "*" }), ratioRead: 0 };
+  const groups = new Map<string, CacheAccumulator>();
+  const total = emptyAccumulator({ agentId: "*", providerId: "*", apiFormat: "*", modelBinding: "*", upstreamModel: "*", purpose: "*" });
   for (const row of rows) {
     const key = { agentId: row.agentId ?? UNKNOWN, providerId: row.providerId ?? UNKNOWN, apiFormat: row.apiFormat ?? UNKNOWN,
       modelBinding: row.modelBinding ?? UNKNOWN, upstreamModel: row.upstreamModel ?? UNKNOWN, purpose: row.purpose ?? UNKNOWN };
     const id = JSON.stringify(Object.values(key));
     let entry = groups.get(id);
-    if (entry === undefined) { entry = { group: emptyGroup(key), ratioRead: 0 }; groups.set(id, entry); }
-    const eligible = row.usage.cacheStatus === "observed" && row.usage.cacheSemantics !== "unknown" && row.usage.normalizedInputTokens !== null;
-    for (const target of [entry, total]) {
-      add(target.group, row);
-      if (eligible) target.ratioRead += row.usage.cacheReadTokens ?? 0;
+    if (entry === undefined) {
+      entry = emptyAccumulator(key);
+      groups.set(id, entry);
     }
+    add(entry, row.usage);
+    add(total, row.usage);
   }
   return {
-    total: finish(total.group, total.ratioRead),
-    groups: [...groups.values()].map(entry => finish(entry.group, entry.ratioRead))
+    total: finish(total),
+    groups: [...groups.values()].map(finish)
       .sort((a, b) => b.requests - a.requests || a.agentId.localeCompare(b.agentId) || a.modelBinding.localeCompare(b.modelBinding)),
   };
 }

@@ -1,6 +1,7 @@
 import {
   CHAT_RUN_TIMEOUT_MS,
   ChatError,
+  isChatRunCancelledOrFailed,
   type ChatDirectory,
   type ChatRun,
   type WorkerChatOutput,
@@ -143,7 +144,7 @@ export class ChatCoordinator {
           while (!this.#closed) {
             const run = queue.shift();
             if (run === undefined) return;
-            if (run.status === "cancelled" || run.status === "failed")
+            if (isChatRunCancelledOrFailed(run.status))
               await this.#cancel(run);
             else await this.#advance(run);
           }
