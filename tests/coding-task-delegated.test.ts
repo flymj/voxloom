@@ -1,11 +1,13 @@
 // Delegated (qca) admission: no coding workspace, a frozen delegate, read-only
 // authority — the shape QcaTaskExecutor expects to find in the store.
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { CodingTaskService } from "../src/coding/task-service.ts";
+import { initialAttemptId, permissionSnapshotId } from "../src/coding/task-attempt-model.ts";
+import { CodingTaskService, codingTaskIdForInbox } from "../src/coding/task-service.ts";
 import { codingTaskGenerationMeta } from "../src/coding/notification-service.ts";
 import type { AgentDefinition, ConversationInstallation } from "../src/domain.ts";
 import type { CodingTaskDelegate, CodingTaskRecord } from "../src/coding/task-model.ts";
@@ -157,6 +159,58 @@ test("admits a delegated task with no workspace and a frozen delegate", () => {
   });
   expect(replay.taskId).toBe(record.taskId);
   expect(replay.admittedAt).toBe(100);
+});
+
+test("rolls back a partial delegated admission and admits the same inbox on retry", () => {
+  const value = fixture("group-atomic-delegation");
+  const service = new CodingTaskService(value.registry, value.workspaces);
+  let store = value.workspaces.open(value.installation);
+  const db = new Database(store.paths.database);
+  const taskId = codingTaskIdForInbox(value.inbox.inboxId);
+  const attemptId = initialAttemptId(taskId);
+  const snapshotId = permissionSnapshotId(attemptId);
+  const input = {
+    installation: value.installation,
+    inbox: value.inbox,
+    agent: value.facade,
+    delegate: value.delegate,
+    sourceForgetEpoch: 3,
+    acknowledgement: "已转交远端专家。",
+    admittedAt: 20,
+  };
+
+  try {
+    db.exec(`CREATE TRIGGER fail_admission BEFORE INSERT ON coding_delivery_schedule_outbox
+      BEGIN SELECT RAISE(ABORT, 'injected workspace admission failure'); END`);
+    expect(() => service.admitDelegated(input)).toThrow("injected workspace admission failure");
+    expect(store.getCodingTask(taskId)).toBeNull();
+    expect(store.listCodingTaskEvents(taskId)).toEqual([]);
+    expect(store.getCodingTaskMessageEffect(taskId, "acceptance")).toBeNull();
+    expect(store.getLogicalCodingTask(taskId)).toBeNull();
+    expect(store.getCodingTaskAttempt(attemptId)).toBeNull();
+    expect(store.getCodingPermissionSnapshot(snapshotId)).toBeNull();
+    expect(store.listPendingCodingScheduleIntents()).toEqual([]);
+    expect(value.registry.getCodingTaskSchedule(taskId)).toBeNull();
+    expect(value.registry.getCodingAttemptSchedule(attemptId)).toBeNull();
+
+    db.exec("DROP TRIGGER fail_admission");
+    value.workspaces.close();
+    store = value.workspaces.open(value.installation);
+    expect(store.getCodingTask(taskId)).toBeNull();
+    expect(store.getLogicalCodingTask(taskId)).toBeNull();
+    const retry = service.admitDelegated(input);
+    expect(retry).toMatchObject({ taskId, delegate: value.delegate, admittedAt: 20 });
+    const permission = store.getCodingPermissionSnapshot(snapshotId);
+    expect(permission).toMatchObject({ attemptId, accessMode: "read_only", authorizedAt: 20 });
+    expect(store.getLogicalCodingTask(taskId)?.latestAttemptId).toBe(attemptId);
+    expect(value.registry.getCodingAttemptSchedule(attemptId)).toMatchObject({ status: "queued", availableAt: 20 });
+    expect(service.admitDelegated({ ...input, sourceForgetEpoch: 4, admittedAt: 30 })).toEqual(retry);
+    expect(store.getCodingTaskSourceForgetEpoch(taskId)).toBe(3);
+    expect(store.getCodingTaskBindingEpoch(taskId)).toBe(value.installation.bindingEpoch);
+    expect(store.getCodingPermissionSnapshot(snapshotId)).toEqual(permission);
+  } finally {
+    db.close();
+  }
 });
 
 test("records the pinned remote authority in the delegated tool catalog digest", () => {

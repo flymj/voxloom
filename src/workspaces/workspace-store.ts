@@ -3579,36 +3579,14 @@ export class WorkspaceStore {
      * uses it, never the epoch current at grant time.
      */
     lineage: { sourceForgetEpoch: number | null; bindingEpoch?: number | null } = { sourceForgetEpoch: null },
+    /** The first attempt's workspace writes run in this transaction, only on a fresh admission. */
+    persistInitialAttempt?: (admitted: CodingTaskRecord) => undefined,
   ): CodingTaskRecord {
     this.#assertOpen();
     if (record.installationId !== this.#identity.installationId) {
       throw new WorkspaceIdentityMismatchError(
         "coding task belongs to another installation",
       );
-    }
-    const existingByTask = this.getCodingTask(record.taskId);
-    const existingByInbox = this.#database
-      .query("SELECT * FROM coding_tasks WHERE source_inbox_id=?")
-      .get(record.sourceInboxId) as CodingTaskRow | null;
-    const existing = existingByTask ??
-      (existingByInbox === null ? null : this.#codingTaskFromRow(existingByInbox));
-    if (existing !== null) {
-      if (
-        existing.taskId !== record.taskId ||
-        existing.sourceInboxId !== record.sourceInboxId ||
-        existing.requestDigest !== record.requestDigest ||
-        existing.agentSnapshotDigest !== record.agentSnapshotDigest ||
-        existing.codingWorkspaceRootDigest !== record.codingWorkspaceRootDigest ||
-        existing.executorKind !== record.executorKind ||
-        existing.executorIdentity !== record.executorIdentity ||
-        JSON.stringify(existing.delegate) !== JSON.stringify(record.delegate)
-      ) {
-        throw new Error("coding task replay differs from its durable admission");
-      }
-      if (initialMessageEffect !== undefined) {
-        this.createCodingTaskMessageEffect(initialMessageEffect);
-      }
-      return existing;
     }
     const values = [
       record.taskId,
@@ -3658,6 +3636,30 @@ export class WorkspaceStore {
       lineage.bindingEpoch ?? null,
     ];
     return this.#database.transaction(() => {
+      const existingByTask = this.getCodingTask(record.taskId);
+      const existingByInbox = this.#database
+        .query("SELECT * FROM coding_tasks WHERE source_inbox_id=?")
+        .get(record.sourceInboxId) as CodingTaskRow | null;
+      const existing = existingByTask ??
+        (existingByInbox === null ? null : this.#codingTaskFromRow(existingByInbox));
+      if (existing !== null) {
+        if (
+          existing.taskId !== record.taskId ||
+          existing.sourceInboxId !== record.sourceInboxId ||
+          existing.requestDigest !== record.requestDigest ||
+          existing.agentSnapshotDigest !== record.agentSnapshotDigest ||
+          existing.codingWorkspaceRootDigest !== record.codingWorkspaceRootDigest ||
+          existing.executorKind !== record.executorKind ||
+          existing.executorIdentity !== record.executorIdentity ||
+          JSON.stringify(existing.delegate) !== JSON.stringify(record.delegate)
+        ) {
+          throw new Error("coding task replay differs from its durable admission");
+        }
+        if (initialMessageEffect !== undefined) {
+          this.createCodingTaskMessageEffect(initialMessageEffect);
+        }
+        return existing;
+      }
       assertManagedModelSelection(dirname(dirname(this.paths.root)),{modelId:record.agentSnapshot.modelId, ...(record.agentSnapshot.backupModelId === undefined ? {} : { backupModelId: record.agentSnapshot.backupModelId })});
       const placeholders = values.map(() => "?").join(",");
       this.#database
@@ -3688,7 +3690,9 @@ export class WorkspaceStore {
       if (initialMessageEffect !== undefined) {
         this.createCodingTaskMessageEffect(initialMessageEffect);
       }
-      return this.getCodingTask(record.taskId)!;
+      const admitted = this.getCodingTask(record.taskId)!;
+      persistInitialAttempt?.(admitted);
+      return admitted;
     }).immediate();
   }
 
