@@ -375,6 +375,9 @@ export class CodingTaskService {
     const store = this.workspaces.open(installation);
     const existing = store.getCodingTask(taskId);
     if (existing !== null) {
+      if (store.hasIncompleteScopedCodingAdmission(taskId)) {
+        throw new Error("coding task's scoped repository permission was not persisted");
+      }
       this.#admitSchedule(
         taskId,
         installation.installationId,
@@ -1311,17 +1314,28 @@ export class CodingTaskService {
   existingForInbox(
     installation: ConversationInstallation,
     inboxId: string,
-  ): CodingTaskRecord | null {
+  ): { task: CodingTaskRecord; sourceForgetEpoch: number | null; incompleteScopedAdmission: boolean } | null {
     const identities = this.schedule.listInstallationWorkspaces?.(installation.installationId) ?? [installation];
-    const task = identities.map(identity => this.workspaces.open(identity).getCodingTask(codingTaskIdForInbox(inboxId)))
-      .find(candidate => candidate !== null) ?? null;
-    if (task === null) return null;
-    this.schedule.ensureCodingTaskSchedule({
-      taskId: task.taskId,
-      installationId: task.installationId,
-      availableAt: task.admittedAt,
-    });
-    return task;
+    const taskId = codingTaskIdForInbox(inboxId);
+    for (const identity of identities) {
+      const store = this.workspaces.open(identity);
+      const task = store.getCodingTask(taskId);
+      if (task === null) continue;
+      const incompleteScopedAdmission = store.hasIncompleteScopedCodingAdmission(taskId);
+      if (!incompleteScopedAdmission) {
+        this.schedule.ensureCodingTaskSchedule({
+          taskId,
+          installationId: task.installationId,
+          availableAt: task.admittedAt,
+        });
+      }
+      return {
+        task,
+        sourceForgetEpoch: store.getCodingTaskSourceForgetEpoch(taskId),
+        incompleteScopedAdmission,
+      };
+    }
+    return null;
   }
 
   reconcileInstallation(
@@ -1347,6 +1361,7 @@ export class CodingTaskService {
       }
     }
     for (const persisted of store.listCodingTasks()) {
+      if (store.hasIncompleteScopedCodingAdmission(persisted.taskId)) continue;
       let task = persisted;
       if (task.messageProtocolVersion !== 2) continue;
       let taskSchedule = this.schedule.getCodingTaskSchedule?.(task.taskId);
@@ -1464,6 +1479,7 @@ export class CodingTaskService {
       }
     }
     for (const task of store.listRecoverableCodingTasks()) {
+      if (store.hasIncompleteScopedCodingAdmission(task.taskId)) continue;
       const scheduled = this.schedule.getCodingTaskSchedule?.(task.taskId);
       if (scheduled?.status === "cancelled") {
         const cancelledProjection = {
@@ -1531,7 +1547,7 @@ export class CodingTaskService {
     const ensureNotification = this.schedule.ensureCodingNotificationSchedule;
     if (ensureNotification !== undefined) {
       for (const task of store.listCodingTasks()) {
-        if (task.messageProtocolVersion !== 1) continue;
+        if (task.messageProtocolVersion !== 1 || store.hasIncompleteScopedCodingAdmission(task.taskId)) continue;
         if (
           task.status !== "completed" &&
           task.status !== "failed" &&
@@ -1988,6 +2004,9 @@ export class CodingTaskService {
     const store = this.workspaces.open(input.installation);
     const current = store.getCodingTask(input.taskId);
     if (current === null) throw new Error(`coding task ${input.taskId} not found`);
+    if (store.hasIncompleteScopedCodingAdmission(input.taskId)) {
+      throw new Error("coding task's scoped repository permission was not persisted");
+    }
     if (current.revision !== input.expectedRevision) {
       throw new Error(`coding task ${input.taskId} revision conflict`);
     }

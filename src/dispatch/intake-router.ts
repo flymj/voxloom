@@ -232,10 +232,11 @@ export class IntakeRouter {
     const commands = new IntakeDecisionCommandService(workspace, { now: () => now });
     // R11: with the coding-pipeline feature off no request ever becomes a coding route.
     const coding = featureEnabled("coding-pipeline");
-    const existing = coding
+    const existingAdmission = coding
       ? this.codingTasks.existingForInbox(installation, inbox.inboxId)
       : null;
-    if (existing !== null) {
+    if (existingAdmission !== null) {
+      const { task: existing, sourceForgetEpoch, incompleteScopedAdmission } = existingAdmission;
       if (
         inbox.attemptCount > 1 &&
         commands.resolveRecorded(inbox.inboxId) !== null
@@ -246,6 +247,13 @@ export class IntakeRouter {
           agentId: agent.agentId,
           inboxAttemptNumber: inbox.attemptCount,
         });
+      }
+      if (incompleteScopedAdmission) {
+        return {
+          kind: "refusal",
+          message: "这次编程任务的仓库权限未完整保存，任务未继续。请确认仓库范围后重新提交。",
+          sourceForgetEpoch,
+        };
       }
       const schedule = this.registry.getCodingTaskSchedule(existing.taskId);
       if (schedule === null) {
@@ -273,7 +281,7 @@ export class IntakeRouter {
         task: existing,
         schedule,
         ownership,
-        sourceForgetEpoch: workspace.getCodingTaskSourceForgetEpoch(existing.taskId),
+        sourceForgetEpoch,
         message: ownership === "foreground_owned"
           ? renderCodingTaskForegroundPreamble(existing.taskBrief)
           : ownership === "foreground_deferred"
