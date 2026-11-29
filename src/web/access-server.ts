@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 
 import { validateHttpProxy } from "../config/http-proxy.ts";
-import { WebSearchError } from "./brave-search.ts";
+import { WebSearchError } from "./search-contract.ts";
 import { describeSearchChain, searchWebWithFallback } from "./search-chain.ts";
 import { fetchPage, PageFetchError } from "./page-fetch.ts";
 

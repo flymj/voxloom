@@ -1,4 +1,4 @@
-import { clampSearchCount, WebSearchError, type WebSearchResult } from "./brave-search.ts";
+import { clampSearchCount, WebSearchError, type WebSearchResult } from "./search-contract.ts";
 import { searchWebExaPublic } from "./exa-public-search.ts";
 
 export const KEYLESS_SEARCH_ENDPOINT = "https://cn.bing.com/search";

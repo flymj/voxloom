@@ -1,5 +1,5 @@
 import { McpClient } from "../mcp/client.ts";
-import { clampSearchCount, type WebSearchResult } from "./brave-search.ts";
+import { clampSearchCount, type WebSearchResult } from "./search-contract.ts";
 
 /** Public read-only endpoint also used by agent-reach; no local CLI or API key required. */
 export async function searchWebExaPublic(input: {

@@ -1,11 +1,11 @@
 import { expect, test } from "bun:test";
+import { searchWeb, searchWebExa } from "../src/web/paid-search.ts";
 
 import {
-  searchWeb,
   WebSearchError,
   type WebSearchErrorCode,
   type WebSearchResult,
-} from "../src/web/brave-search.ts";
+} from "../src/web/search-contract.ts";
 
 function stubFetch(payload: unknown, status = 200): {
   calls: Array<{ url: string; headers: Record<string, string> }>;
@@ -114,4 +114,29 @@ test("searchWeb refuses to call upstream without an api key", async () => {
   );
   expect((error as WebSearchError).code).toBe("missing_key");
   expect(calls).toEqual([]);
+});
+
+test("searchWebExa sends the paid request and retains description precedence", async () => {
+  const calls: Array<{ url: string; init?: RequestInit }> = [];
+  const fetchImpl = (async (url: string, init?: RequestInit) => {
+    calls.push({ url, ...(init === undefined ? {} : { init }) });
+    return Response.json({ results: [
+      { title: "Summary", url: "https://example.com/1", summary: "summary", highlights: ["ignored"] },
+      { title: "Highlights", url: "https://example.com/2", highlights: ["first", 0, "second"], text: "ignored" },
+      { title: "Text", url: "https://example.com/3", text: "x".repeat(500) },
+    ] });
+  }) as unknown as typeof fetch;
+
+  const results = await searchWebExa({ query: "q", count: 99, apiKey: " exa-key ", fetchImpl });
+  expect(calls).toHaveLength(1);
+  const { url, init } = calls[0]!;
+  expect(url).toBe("https://api.exa.ai/search");
+  expect(init?.method).toBe("POST");
+  expect(new Headers(init?.headers).get("x-api-key")).toBe("exa-key");
+  expect(JSON.parse(String(init?.body))).toEqual({
+    query: "q",
+    numResults: 10,
+    contents: { text: { maxCharacters: 800 } },
+  });
+  expect(results.map(result => result.description)).toEqual(["summary", "first second", "x".repeat(400)]);
 });
