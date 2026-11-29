@@ -34,6 +34,8 @@ export interface RequestOptions {
   method?: string;
   body?: unknown;
   signal?: AbortSignal;
+  /** Whether this response may still affect the owning session. */
+  isCurrent?: () => boolean;
   /** Account to bind the request to when the store no longer shows one (logout after clearing). */
   accountId?: string;
 }
@@ -72,12 +74,11 @@ function failureMessage(payload: ErrorPayload): string {
 
 export function createWorkbenchApi(host: ApiHost, options: ApiOptions = {}): WorkbenchApi {
   const base = options.baseUrl ?? "";
-  const guard = (generation: number): void => {
-    if (generation !== host.generation()) throw staleSessionError();
-  };
-
   async function send(path: string, init: RequestOptions, wantStream: boolean): Promise<Response | unknown> {
     const generation = host.generation();
+    const guard = (): void => {
+      if (generation !== host.generation() || init.isCurrent?.() === false) throw staleSessionError();
+    };
     const operator = host.mode() === "operator";
     const headers: Record<string, string> = {};
     const expectedAccount = init.accountId || host.accountId();
@@ -96,10 +97,10 @@ export function createWorkbenchApi(host: ApiHost, options: ApiOptions = {}): Wor
         ...(init.signal === undefined ? {} : { signal: init.signal }),
       });
     } catch (error) {
-      guard(generation);
+      guard();
       throw error;
     }
-    guard(generation);
+    guard();
     if (response.status === 401) {
       const mode = host.mode();
       const message = mode === "operator" ? t("wb.err.tokenInvalid") : t("wb.err.sessionExpired");
@@ -108,7 +109,7 @@ export function createWorkbenchApi(host: ApiHost, options: ApiOptions = {}): Wor
     }
     if (wantStream && response.ok) return response;
     const payload = (await response.json().catch(() => ({}))) as ErrorPayload & Record<string, unknown>;
-    guard(generation);
+    guard();
     if (response.status === 409 && payload.code === "account_changed") {
       const message = t("wb.err.accountChanged");
       host.accountChanged(message);

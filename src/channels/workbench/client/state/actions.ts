@@ -35,9 +35,14 @@ export function captureTokenFromUrl(): string {
 
 export async function boot(context: ActionContext, autoOpen = true): Promise<void> {
   const { dispatch, getState, api } = context;
-  const generation = getState().generation;
-  const session = await api.request<SessionResponse>("/session");
-  guard(context, generation);
+  dispatch({ type: "session/reading" });
+  const { generation, sessionRead } = getState();
+  const isCurrent = () => {
+    const current = getState();
+    return current.generation === generation && current.sessionRead === sessionRead;
+  };
+  const session = await api.request<SessionResponse>("/session", { isCurrent });
+  if (!isCurrent()) throw staleSessionError();
   dispatch({ type: "session/loaded", session });
   // The IME bundle reads the stored token for its own requests, so it must be there before the bundle starts.
   const { mode, token } = getState().auth;
