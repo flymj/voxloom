@@ -2161,14 +2161,18 @@ export class Registry {
 
   /**
    * Read-only handle for cross-tenant reads. No migration, no PRAGMA writes, no file creation.
-   * Returns null unless the stored schema is exactly the current version.
+   * Returns null for schemas outside the current read compatibility window.
    */
   static openReadOnly(path: string): Registry | null {
     let db: Database | undefined;
     try {
       db = new Database(path, { readonly: true, create: false });
       const row = db.query("SELECT version FROM schema_meta WHERE singleton=1").get() as { version: number } | null;
-      if (row?.version === SCHEMA_VERSION) return new Registry(db,path);
+      // v90 only adds a marker used by delivery recovery writes. Dormant v89
+      // tenant databases can still serve queries before their next writable open.
+      if (row?.version === SCHEMA_VERSION || (SCHEMA_VERSION === 90 && row?.version === 89)) {
+        return new Registry(db, path);
+      }
     } catch { /* absent, locked or unreadable: no handle */ }
     db?.close();
     return null;
