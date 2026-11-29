@@ -8,6 +8,8 @@ import type { MarketplaceSkillInstallInput, MarketplaceSkillInstallResult, Marke
 import { loadCatalog, materializePackage, searchCatalog } from "./vivarium-marketplace/marketplace.mjs";
 import type { AgentSkillPackage, AgentSkillStore } from "./agent-skill-store.ts";
 
+export const DEFAULT_VIVARIUM_SOURCE = "git@code.alibaba-inc.com:luoti.mj/vivarium.git";
+
 type Snapshot = Awaited<ReturnType<typeof loadCatalog>>;
 type Package = Snapshot["catalog"]["packages"][number];
 interface Target {
@@ -39,7 +41,10 @@ function unsupported(pkg: Package): string | undefined {
   if (pkg.kind !== "plugin" && pkg.kind !== "standalone-skill") return "This package requires a different host.";
   if (pkg.entries.length === 0 || pkg.entries.length > 64 || pkg.entries.some(entry => entryDirectory(entry) === undefined) ||
       new Set(pkg.entries.map(entry => entry.entryId)).size !== pkg.entries.length) return "VoxLoom cannot install this package's skill layout.";
+  const unsupportedHost = pkg.hosts?.voxloom;
+  if (unsupportedHost?.status === "unsupported") return unsupportedHost.reason;
   if (pkg.components?.some(component => component !== "skills")) return "This package includes components that VoxLoom cannot install.";
+  if (pkg.entries.some(entry => (entry.dependencies?.length ?? 0) > 0)) return "This package declares dependencies outside individual skills.";
   if (pkg.version === null || !/^\d+\.\d+\.\d+$/u.test(pkg.version)) return "This package uses an unsupported version format.";
 }
 

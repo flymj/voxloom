@@ -58,12 +58,13 @@ Skill package.
 
 ## Vivarium marketplace
 
-Set `VOXLOOM_VIVARIUM_SOURCE` on the VoxLoom server to a trusted Git source
-that publishes `catalog.json`. Use an absolute local Git repository path,
-an HTTPS URL, or an SSH Git URL. Git uses the server process's credentials
-and reads the repository's default branch. Restart the server after changing
-the source. Provision this variable on each remote VoxLoom instance that
-should expose the marketplace in Flybots.
+VoxLoom reads the Vivarium catalog from
+`git@code.alibaba-inc.com:luoti.mj/vivarium.git` when Skills first opens.
+Set `VOXLOOM_VIVARIUM_SOURCE` to use a trusted mirror that publishes
+`catalog.json`, or set it to an empty value to turn off the marketplace.
+Use an absolute local Git repository path, an HTTPS URL, or an SSH Git URL.
+Git uses the server process's credentials and reads the repository's
+default branch. Restart the server after changing the source.
 
 In Flybots, select the Bot, VoxLoom backend and Agent before opening its
 Skills market. Search shows the candidate version, installed version on

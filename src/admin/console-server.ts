@@ -164,7 +164,7 @@ import { installationKnowledgeRefs, pendingShareItems } from "../share-source.ts
 import { createGrantAdminHandler, GrantAccountHttp, GrantAdminService, skillGrantLevelsAt } from "../grants/http.ts";
 import { GrantStore } from "../grants/store.ts";
 import { GrantResolver } from "../grants/resolver.ts";
-import { VivariumMarketplace } from "../skills/vivarium-marketplace.ts";
+import { DEFAULT_VIVARIUM_SOURCE, VivariumMarketplace } from "../skills/vivarium-marketplace.ts";
 import { AgentSkillStore, type AgentSkillPackage } from "../skills/agent-skill-store.ts";
 import { SkillLibraryError } from "../skills/skill-library.ts";
 import { SkillAccessConfirmationRequired } from "../skills/skill-access.ts";
@@ -2474,7 +2474,7 @@ export async function startAdminConsole(options: {
       stopAgentEvents.push(() => { groups.close(); groups.store().close(); });
       groups.resume();
       groupLinkHandler = createGroupLinkHandler(groups);
-      const marketplaceSource = process.env.VOXLOOM_VIVARIUM_SOURCE?.trim();
+      const marketplaceSource = process.env.VOXLOOM_VIVARIUM_SOURCE?.trim() ?? DEFAULT_VIVARIUM_SOURCE;
       const marketplace = marketplaceSource ? new VivariumMarketplace(marketplaceSource, join(options.paths.root, "vivarium-marketplace")) : undefined;
       accountContext.agentApi = new AgentApiHttp({
         ...(marketplace === undefined ? {} : {

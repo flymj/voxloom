@@ -102,9 +102,9 @@ test("management-key SDK routes operate on the owner Agent and preserve other ac
     context: () => { throw new Error("Unexpected catalog access"); },
     authenticate: request => {
       switch (request.headers.get("authorization")) {
-        case "Bearer owner": return { userId: "alice", preset: "management" };
-        case "Bearer other": return { userId: "bob", preset: "management" };
-        case "Bearer usage": return { userId: "alice", preset: "usage" };
+        case "Bearer owner": return { userId: "alice", displayName: "Alice", preset: "management" };
+        case "Bearer other": return { userId: "bob", displayName: "Bob", preset: "management" };
+        case "Bearer usage": return { userId: "alice", displayName: "Alice", preset: "usage" };
         default: return null;
       }
     },
@@ -123,11 +123,16 @@ test("management-key SDK routes operate on the owner Agent and preserve other ac
     const skill = "market-standalone";
     const packaged = `packages/${skill}`;
     const exported = `skills/${skill}/SKILL.md`;
-    mkdirSync(join(source, packaged, "skills", skill), { recursive: true });
-    writeFileSync(join(source, packaged, exported), `---\nname: ${skill}\ndescription: Standalone example\n---\nMarketplace instructions\n`);
+    const skillDir = join(source, packaged, "skills", skill);
+    mkdirSync(join(skillDir, "references"), { recursive: true });
+    writeFileSync(join(skillDir, "references", "guide.md"), "Trace reference\n");
+    writeFileSync(join(source, packaged, exported), `---\nname: ${skill}\ndescription: Standalone example\n---\nMarketplace instructions. Read [the trace guide](references/guide.md).\n`);
     writeFileSync(join(source, "catalog.json"), JSON.stringify({
       schemaVersion: 1, packages: [{
         packageId: skill, kind: "standalone-skill", version: "1.0.0", path: packaged, description: "Standalone example", components: ["skills"],
+        entries: [{ entryId: skill, kind: "skill", installPath: exported, path: `${packaged}/${exported}`, description: "Standalone example" }],
+      }, {
+        packageId: "market-shared", kind: "plugin", version: "1.0.0", path: packaged, description: "Requires package resources", components: ["skills", "shared-resources"],
         entries: [{ entryId: skill, kind: "skill", installPath: exported, path: `${packaged}/${exported}`, description: "Standalone example" }],
       }],
     }));
@@ -136,18 +141,25 @@ test("management-key SDK routes operate on the owner Agent and preserve other ac
     git("-c", "commit.gpgsign=false", "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-m", "standalone");
     const ref = `alice/${agent.agentId}`;
     const origin = "http://voxloom.test";
-    const transport = (async (input: RequestInfo | URL, init?: RequestInit) =>
+    const transport = (async (input: string | Request | URL, init?: RequestInit) =>
       (await api.handle(new Request(input, init))) ?? new Response(null, { status: 404 })) as typeof fetch;
     const client = createAgentClient({ origin, token: "owner", fetch: transport });
     expect(supportsMarketplaceSkills(await client.meta())).toBe(true);
     const inventory = await client.searchMarketplaceSkills!({ ref, query: skill });
-    expect(inventory.packages).toMatchObject([{ packageId: skill, enabled: false, installable: true }]);
+    expect(inventory.packages).toMatchObject([
+      { packageId: "market-shared", installable: false, reason: expect.any(String) },
+      { packageId: skill, enabled: false, installable: true },
+    ]);
     expect(inventory.packages[0]?.installedVersion).toBeUndefined();
     const url = `${origin}/api/agent/v1/marketplace/skills?ref=${encodeURIComponent(ref)}`;
     expect((await transport(url, { headers: { authorization: "Bearer other" } })).status).toBe(404);
     expect((await transport(url, { headers: { authorization: "Bearer usage" } })).status).toBe(403);
     expect(await client.installMarketplaceSkill!({ ref, packageId: skill, revision: inventory.revision, enable: true })).toEqual({ installedVersion: "1.0.0", enabled: true });
-    expect((await client.searchMarketplaceSkills!({ ref })).packages[0]).toMatchObject({ installedVersion: "1.0.0", enabled: true });
+    expect((await client.searchMarketplaceSkills!({ ref })).packages.find(item => item.packageId === skill))
+      .toMatchObject({ installedVersion: "1.0.0", enabled: true });
+    const installed = store.list(agent.agentId)[0]!;
+    expect(readFileSync(join(installed.path, "references", "guide.md"), "utf8")).toBe("Trace reference\n");
+    await expect(client.installMarketplaceSkill!({ ref, packageId: "market-shared", revision: inventory.revision })).rejects.toThrow("includes components");
   } finally {
     api.close();
     registry.close();
