@@ -1,8 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { canonicalDigest, sha256Text } from "../src/coding/canonical-digest.ts";
 import { CodingTaskService, codingTaskIdForInbox } from "../src/coding/task-service.ts";
 import { CodingTaskScheduler } from "../src/coding/task-scheduler.ts";
 import { CodingNotificationScheduler } from "../src/coding/notification-service.ts";
@@ -105,10 +106,11 @@ function fixture(
 }
 
 test.each([
-  ["compatibility-only", false],
-  ["previously backfilled", true],
-  ["fully committed", null],
-] as const)("scoped admission replay preserves the authority boundary for %s tasks", async (_, backfilled) => {
+  ["compatibility-only", false, false],
+  ["previously backfilled", true, false],
+  ["backfilled with later scope", true, true],
+  ["fully committed", null, false],
+] as const)("scoped admission replay preserves the authority boundary for %s tasks", async (_, backfilled, laterScopedAttempt) => {
   await withFeatures(["coding-pipeline"], async () => {
     const f = fixture("compatibility-gap");
     const sideRoot = mkdtempSync(join(tmpdir(), "voxloom-compatibility-side-"));
@@ -176,6 +178,29 @@ test.each([
         installation: f.installation, agent: f.agent, workspace: store, inbox, now: 22, sourceForgetEpoch: 4,
       });
       expect(replay).toMatchObject({ kind: "coding", ownership: "background_queued", sourceForgetEpoch: 3 });
+      expect(store.hasIncompleteScopedCodingAdmission(taskId, attemptId)).toBe(false);
+      expect(store.hasIncompleteScopedCodingAdmission(taskId, "unknown-attempt")).toBe(true);
+      const db = new Database(store.paths.database);
+      try {
+        const update = db.query(
+          "UPDATE coding_permission_snapshots SET snapshot_json=? WHERE permission_snapshot_id=?",
+        );
+        const permissionId = permissionSnapshotId(attemptId);
+        for (const broken of [
+          "{",
+          JSON.stringify({ ...permission, repositoryScope: null }),
+          JSON.stringify({
+            ...permission,
+            repositoryScope: { ...permission!.repositoryScope!, defaultRepositoryId: "not-selected" },
+          }),
+        ]) {
+          update.run(broken, permissionId);
+          expect(store.hasIncompleteScopedCodingAdmission(taskId, attemptId)).toBe(true);
+        }
+        update.run(JSON.stringify(permission), permissionId);
+      } finally {
+        db.close();
+      }
       expect(decisions).toBe(1);
       return;
     }
@@ -249,6 +274,57 @@ test.each([
     } else {
       expect(permission).toBeNull();
       expect(reopened.getCodingTaskSpec(taskSpecId(attemptId))).toBeNull();
+    }
+    if (laterScopedAttempt) {
+      const nextAttemptId = `${taskId}:attempt:2`;
+      const latestPermissionId = permissionSnapshotId(nextAttemptId);
+      const { snapshotDigest: _, ...firstPermission } = permission!;
+      const scopedPermission = {
+        ...firstPermission,
+        schemaVersion: "voxloom.coding-permission-snapshot.v2",
+        permissionSnapshotId: latestPermissionId,
+        attemptId: nextAttemptId,
+        repositoryScope: {
+          defaultRepositoryId: decision.defaultRepositoryId,
+          repositories: decision.repositories.map(({ codingWorkspaceId, accessMode }) => {
+            const workspace = codingWorkspaceId === side.codingWorkspaceId ? side : f.codingWorkspace;
+            return {
+              bindingId: `workspace:${codingWorkspaceId}`,
+              bindingRevision: workspace.revision,
+              codingWorkspaceId,
+              codingWorkspaceRevision: workspace.revision,
+              rootDigest: codingWorkspaceId === side.codingWorkspaceId
+                ? sha256Text(realpathSync(sideRoot))
+                : firstPermission.codingWorkspaceRootDigest,
+              accessMode,
+              displayName: workspace.displayName,
+            };
+          }),
+        },
+      };
+      const db = new Database(reopened.paths.database);
+      try {
+        db.transaction(() => {
+          db.query(
+            `INSERT INTO coding_task_attempts(attempt_id,task_id,attempt_number,continues_attempt_id,
+               status,task_spec_id,permission_snapshot_id,executor_kind,executor_identity,
+               revision,queued_at,updated_at)
+             SELECT ?,task_id,2,attempt_id,'queued',?,?,executor_kind,executor_identity,1,30,30
+             FROM coding_task_attempts WHERE attempt_id=?`,
+          ).run(nextAttemptId, taskSpecId(nextAttemptId), latestPermissionId, attemptId);
+          const snapshotDigest = canonicalDigest(scopedPermission);
+          db.query(
+            `INSERT INTO coding_permission_snapshots VALUES(?,?,?,?)`,
+          ).run(latestPermissionId, nextAttemptId, JSON.stringify({ ...scopedPermission, snapshotDigest }), snapshotDigest);
+          db.query("UPDATE coding_tasks_v2 SET latest_attempt_id=? WHERE task_id=?")
+            .run(nextAttemptId, taskId);
+        }).immediate();
+      } finally {
+        db.close();
+      }
+      expect(reopened.getLogicalCodingTask(taskId)?.latestAttemptId).toBe(nextAttemptId);
+      expect(reopened.getCodingPermissionSnapshot(latestPermissionId)?.repositoryScope)
+        .toMatchObject({ repositories: decision.repositories });
     }
     expect(reopened.domainEvents().readAggregate("coding_task", taskId)).toEqual([]);
     new CodingTaskService(registry, workspaces).reconcileInstallation(installation, 75);

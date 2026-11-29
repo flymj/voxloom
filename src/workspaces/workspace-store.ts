@@ -2923,17 +2923,40 @@ export class WorkspaceStore {
     return row === null ? null : logicalCodingTaskFromRow(row);
   }
 
-  hasIncompleteScopedCodingAdmission(taskId: string): boolean {
-    const task = this.getCodingTask(taskId);
-    if (task === null || !hasScopedCodingIntakeDecision(this.#database, task.sourceInboxId)) {
+  hasIncompleteScopedCodingAdmission(taskId: string, attemptId?: string): boolean {
+    this.#assertOpen();
+    const source = this.#database.query(
+      "SELECT source_inbox_id FROM coding_tasks WHERE task_id=?",
+    ).get(taskId) as { source_inbox_id: string } | null;
+    if (source === null || !hasScopedCodingIntakeDecision(this.#database, source.source_inbox_id)) {
       return false;
     }
-    const logical = this.getLogicalCodingTask(taskId);
-    const attempt = logical === null ? null : this.getCodingTaskAttempt(logical.latestAttemptId);
-    const permission = attempt === null
-      ? null
-      : this.getCodingPermissionSnapshot(attempt.permissionSnapshotId);
-    return permission?.repositoryScope === undefined;
+    // A later attempt cannot supply missing original authority. The selected
+    // attempt must also carry scoped authority before it can be scheduled.
+    const snapshots = this.#database.query(
+      `WITH required_attempts AS (
+         SELECT attempt_id,permission_snapshot_id FROM coding_task_attempts
+         WHERE task_id=?1 AND attempt_number=1
+         UNION ALL
+         SELECT a.attempt_id,a.permission_snapshot_id
+         FROM coding_tasks_v2 t JOIN coding_task_attempts a
+           ON a.attempt_id=coalesce(?2,t.latest_attempt_id) AND a.task_id=t.task_id
+         WHERE t.task_id=?1
+       )
+       SELECT p.snapshot_json FROM required_attempts a JOIN coding_permission_snapshots p
+         ON p.permission_snapshot_id=a.permission_snapshot_id AND p.attempt_id=a.attempt_id`,
+    ).all(taskId, attemptId ?? null) as Array<{ snapshot_json: string }>;
+    if (snapshots.length !== 2) return true;
+    for (const json of new Set(snapshots.map(({ snapshot_json }) => snapshot_json))) {
+      try {
+        const permission = JSON.parse(json) as CodingPermissionSnapshot;
+        if (permission.repositoryScope == null) return true;
+        assertCodingPermissionSnapshot(permission);
+      } catch {
+        return true;
+      }
+    }
+    return false;
   }
 
   listLogicalCodingTasks(): LogicalCodingTask[] {
