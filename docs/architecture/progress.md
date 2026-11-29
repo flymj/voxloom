@@ -64,3 +64,11 @@ bun run architecture:check --json > /tmp/voxloom-dependencies.json
 Registry 从 v89 写入升级为 v90，已存在的投递行以恢复序号 0 开始。在 v90 运行时，未启动过的 v89 租户仍可供目录、房间及个人 Agent 只读查询。测试核对了旧数据库内容、时间戳和文件目录均未被读取操作改动，v88 和未来版本仍被拒绝。回滚到旧程序时，已写迁移的 Registry 需要配套的升级前备份。
 
 集成复验使用两条历史各自的提交、Bun 1.3.14 和开发 Runtime `3f08cc95`。两项 Workbench 修复均在本提交内重新生成了浏览器产物。两条远端常规推送均受 DNS 限制。生产 Runtime 选择和允许 loopback 与进程采样的验证环境仍待发布方解决。
+
+### Coding 准入在首次 attempt 落盘前中断
+
+真实入站路由的关库重开用例复现了更早的窗口。兼容任务行先写入，首个 attempt 的冻结权限随后才写。在两者之间退出时，旧回填按任务整体的写标记生成权限，可能将应当只读的默认仓库恢复为可写。补上启动调度后，这种合成记录也可能进入 Registry 队列。故障注入使用临时数据库，未执行任何仓库任务。
+
+- 新任务将兼容行与完整本地 V2、本地 V3 或委派 V2 准入放进同一个 Workspace 事务。成功提交后才写 Registry。SQLite 写入中途失败时，关库重开后不留下半个任务。相同入站 ID 重试仍得到一个任务。见 `tests/coding-task.test.ts` 和 `tests/coding-task-delegated.test.ts`。
+- 已落盘 V3 决策明确选择了仓库，而原始冻结权限缺失时，启动恢复、已排队 worker 和待发回执均停止处理。原请求重投会得到重新确认仓库范围的提示。已完整准入的多仓任务和历史委派保留原行为。见 `tests/coding-scoped-admission-recovery.test.ts`。
+- V1/V2 时代可能存在根据配置隐式选择仓库的任务。其兼容行不包含足以区分它与普通旧任务的证据。这些记录以及 v90 前 Registry 单侧留下的投递历史各有独立的恢复前提，见[任务池](governance-inventory.md)。
