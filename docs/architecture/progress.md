@@ -48,3 +48,19 @@ bun run architecture:check --json > /tmp/voxloom-dependencies.json
 **全量失败的对照**　监听受限时，Bun 的 `serve` 报 `EADDRINUSE`，原生 loopback bind 返回 `EPERM`。其他已复现类别包括嵌套 OS sandbox 拒绝、Runtime 知识范围初始化、用例间残留的 Runtime host 以及部分既有模型能力断言。测试曾共享符号链接安装时，固定运行器的真实路径检查也按设计拒绝了启动。用独立安装目录重跑这组用例，10 项全部通过。两边共同执行了 1,089 个测试文件，本批改动的 43 个测试文件全部进入最终分片。仅在候选失败列表出现的三个变更测试名来自重命名，独立复测均定位到和基线相同的监听失败。对照运行的并发数与超时不同，不能直接用总通过率推断回归。新加入的实仓依赖扫描在并发负载下曾耗时 6.35 秒，最终只为该测试设定 30 秒，保留全部边界断言。
 
 **验收条件**　架构守卫已经进入 `bun test` 及部署使用的 `verify` 路径，远端托管 CI 的执行状态尚待验证。发布验收仍需在允许 loopback 和进程采样的环境中使用两侧各自批准的 Runtime pin 运行完整验证。跨库恢复、历史嵌套配置语义、权限与产品决策的边界及验收条件见[治理清单](governance-inventory.md)。
+
+## 复审修复与下一轮可靠性验证
+
+2026-11-29。复审基线为 GitLab `66603d27` 和公开线 `5e1db5cf`。
+
+| 用户操作 | 回归用例与已验证行为 |
+| --- | --- |
+| 在旧审批待处理时升级，重试创建 Agent | 旧字段顺序写入 SQLite，关库重开后走当前管理端口，仍返回同一个审批 ID 和摘要。通过 Agent API 批准后只创建一个 Agent。改变配置值或数组顺序仍可产生不同的提案。见 `tests/personal-change-durability.test.ts`。 |
+| 保存共享授权，同时打开或切换 Agent | 当前有效授权可返回 revision 0。保存后重新读取当前权限，先后颠倒的回读、旧账号应答都不能改写当前显示。读回失败时清除旧数，再次打开可恢复。见 `tests/workbench-client/consent-dialog.test.tsx`。 |
+| 连续保存两个房间 | 会话读取绑定登录代次和当前读取序号。先完成的新读取保持房间列表和选中项，后到的旧 200、401、409、500 不影响新会话。当前读取撤销权限时仍关闭房间。见 `tests/workbench-client/room-dialog.test.tsx`。 |
+| 检查 SDK 引用 | 守卫区分局部同名函数、全局 require 和 Node createRequire 的当前文件加载器。字面量依赖跟随常量别名。计算出的模块名和非当前文件的解析起点仍在静态扫描范围外。见 `tests/architecture.test.ts`。 |
+| Coding 任务提交后中途退出并重启 | 启动时在调度器领取工作前重放 Workspace outbox。故障注入覆盖 Registry 写入前、写入后和 checkpoint 保存前，关闭并重新打开两个数据库。重复恢复保留既有租约、已完成投递和之后新产生的死信，后续显式恢复仍生效。见 `tests/coding-task.test.ts`、`tests/coding-task-outbox.test.ts` 和 `tests/coding-delivery-command-service.test.ts`。 |
+
+Registry 从 v89 写入升级为 v90，已存在的投递行以恢复序号 0 开始。在 v90 运行时，未启动过的 v89 租户仍可供目录、房间及个人 Agent 只读查询。测试核对了旧数据库内容、时间戳和文件目录均未被读取操作改动，v88 和未来版本仍被拒绝。回滚到旧程序时，已写迁移的 Registry 需要配套的升级前备份。
+
+集成复验使用两条历史各自的提交、Bun 1.3.14 和开发 Runtime `3f08cc95`。两项 Workbench 修复均在本提交内重新生成了浏览器产物。两条远端常规推送均受 DNS 限制。生产 Runtime 选择和允许 loopback 与进程采样的验证环境仍待发布方解决。
