@@ -1336,6 +1336,7 @@ function messageEffectTarget(
       conversationId: task.conversationId,
       conversationKind: "group",
       senderId: task.actorId,
+      senderDisplayName: task.actorDisplayName,
       inboundTransportEventId: task.sourceInboxId,
       addressing: "conversation",
     };
@@ -1355,6 +1356,7 @@ function messageEffectTarget(
     conversationId: task.conversationId,
     conversationKind: task.conversationKind,
     senderId: task.actorId,
+    senderDisplayName: task.actorDisplayName,
     inboundTransportEventId: task.sourceInboxId,
     addressing: "conversation",
   };
@@ -1565,6 +1567,7 @@ function legacyNotificationTarget(
     conversationId: task.conversationId,
     conversationKind: targetKind,
     senderId: task.actorId,
+    senderDisplayName: task.actorDisplayName,
     inboundTransportEventId: task.sourceInboxId,
   };
 }

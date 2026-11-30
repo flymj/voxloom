@@ -19,6 +19,8 @@ export interface SendTarget {
 export interface MessageTarget extends SendTarget {
   conversationKind: "group" | "direct";
   senderId: string;
+  /** Asking user's display name; DingTalk group card delivery turns it into a real @ mention. */
+  senderDisplayName?: string;
   addressing?: "conversation" | "originator";
   // null denotes a proactive send: inboundTransportEventId may be a local
   // delivery identity rather than a provider message that can be replied to.

@@ -118,6 +118,18 @@ function cardTitle(question: string): string {
   return clipped === normalized ? clipped : `${clipped}…`;
 }
 
+/** The asker's question led back at the top of a group reply as a Markdown
+ * blockquote, so interleaved conversations keep their context: "> name: question".
+ * Empty when nothing was asked. */
+export function questionQuoteLine(senderDisplayName: string | undefined, question: string): string {
+  const normalized = question.replace(/\s+/g, " ").trim();
+  if (normalized === "") return "";
+  const clipped = [...normalized].slice(0, 200).join("");
+  const text = clipped === normalized ? clipped : `${clipped}…`;
+  const name = senderDisplayName?.trim() ?? "";
+  return `> ${name === "" ? text : `${name}: ${text}`}`;
+}
+
 export class StreamDelivery {
   readonly #registry: Registry;
   readonly #channels: ChannelAdapter;
@@ -141,6 +153,7 @@ export class StreamDelivery {
   #tail: Promise<void> = Promise.resolve();
   #backgroundError: unknown = null;
   #initialContent = "";
+  #questionQuote = "";
   #outputStartedAt: number | null = null;
 
   constructor(options: StreamDeliveryOptions) {
@@ -155,6 +168,7 @@ export class StreamDelivery {
       conversationKind:
         options.inbox.event.conversationKind === "direct" ? "direct" : "group",
       senderId: options.inbox.event.senderId,
+      senderDisplayName: options.inbox.event.senderDisplayName,
       inboundTransportEventId: options.inbox.event.transportEventId,
     };
     this.#templateId = options.templateId;
@@ -171,6 +185,9 @@ export class StreamDelivery {
     this.#pathPolicy = options.pathPolicy ?? replyPathPolicy();
     this.#titlePathPolicy = options.titlePathPolicy ?? this.#pathPolicy;
     this.#projector = new PublicStreamProjector(this.#pathPolicy);
+    this.#questionQuote = options.inbox.event.provider === "dingtalk" && options.inbox.event.conversationKind === "group"
+      ? this.#pathPolicy.sanitize(questionQuoteLine(options.inbox.event.senderDisplayName, options.inbox.event.text))
+      : "";
     if (!Number.isSafeInteger(this.#flushMs) || this.#flushMs < 1) {
       throw new Error("flushMs must be a positive integer");
     }
@@ -398,7 +415,7 @@ export class StreamDelivery {
   }
 
   async #ensureCard(content: string): Promise<void> {
-    content = this.#pathPolicy.sanitize(content);
+    content = this.#withQuote(this.#pathPolicy.sanitize(content));
     const current = this.#registry.ensureMessageEffect(this.#inbox.inboxId);
     if (isCardVisible(current.cardState)) return;
     this.#registry.recordCardState(this.#inbox.inboxId, { status: "creating" });
@@ -472,7 +489,7 @@ export class StreamDelivery {
     generationMeta = "",
     terminalStatus?: "failed",
   ): Promise<void> {
-    content = this.#pathPolicy.sanitize(content);
+    content = this.#withQuote(this.#pathPolicy.sanitize(content));
     const current = this.#registry.ensureMessageEffect(this.#inbox.inboxId);
     const providerSequence = current.providerSequence + 1;
     try {
@@ -500,6 +517,12 @@ export class StreamDelivery {
       });
       throw cause;
     }
+  }
+
+  /** Registry content may already carry the quote from an earlier send; never double it. */
+  #withQuote(content: string): string {
+    if (this.#questionQuote === "" || content.startsWith(this.#questionQuote)) return content;
+    return `${this.#questionQuote}\n\n${content}`;
   }
 
   #scheduleFlush(): void {

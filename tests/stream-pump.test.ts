@@ -142,7 +142,8 @@ test("tainted recheck blocks fallback body: finalized message carries fixed copy
   led.publishTerminal(3);
   led.advance(5000);
   await new Promise(resolve => setTimeout(resolve, 0));
-  const finalCall = port.calls.at(-1);
+  // The abandoned-card settle is also a "final" call; the fallback message itself has no streamId.
+  const finalCall = port.calls.filter(c => c.op === "final" && c.streamId === undefined).at(-1);
   expect(finalCall?.op).toBe("final");
   expect(finalCall?.content).toContain(PROGRESS_UNAVAILABLE_TEXT);
   expect(finalCall?.content).not.toContain("secret-body");
@@ -214,7 +215,7 @@ test("stale-timeout fallback survives a throwing visibility recheck and still se
   led.advance(5000);
   await new Promise(resolve => setTimeout(resolve, 0));
   process.off("unhandledRejection", onRejection);
-  const finalCall = port.calls.at(-1);
+  const finalCall = port.calls.filter(c => c.op === "final" && c.streamId === undefined).at(-1);
   expect(finalCall?.op).toBe("final");
   expect(finalCall?.content).toContain(PROGRESS_UNAVAILABLE_TEXT);
   expect(finalCall?.content).not.toContain("public-body");
@@ -244,7 +245,7 @@ test("delivery-failure fallback survives a throwing visibility recheck and still
   led.advance(1000);
   await new Promise(resolve => setTimeout(resolve, 0));
   process.off("unhandledRejection", onRejection);
-  const finalCall = port.calls.at(-1);
+  const finalCall = port.calls.filter(c => c.op === "final" && c.streamId === undefined).at(-1);
   expect(finalCall?.op).toBe("final");
   expect(finalCall?.content).toContain(PROGRESS_UNAVAILABLE_TEXT);
   expect(finalCall?.content).not.toContain("public-body");
@@ -318,7 +319,7 @@ for (const tainted of [false, true]) {
     led.advance(5000);
     await new Promise(resolve => setTimeout(resolve, 0));
     expect(port.finalizedCount).toBe(1);
-    const final = port.calls.at(-1)!;
+    const final = port.calls.filter(c => c.op === "final" && c.streamId === undefined).at(-1)!;
     expect(final.content).not.toContain("HIDDENINTERIM");
     expect(final.content).toContain("查看完整执行过程");
     if (tainted) expect(final.content).not.toContain("PUBLICFINALBODY");

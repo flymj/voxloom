@@ -123,7 +123,7 @@ class RecordingChannel implements ChannelAdapter {
   }
 }
 
-function setup(pathPolicy?: PublicPathPolicy, question = "你好") {
+function setup(pathPolicy?: PublicPathPolicy, question = "你好", kind: "direct" | "group" = "direct") {
   const root = mkdtempSync(join(tmpdir(), "voxloom-stream-delivery-"));
   const registry = Registry.open(join(root, "registry.sqlite"));
   fixtures.push({ root, registry });
@@ -140,7 +140,7 @@ function setup(pathPolicy?: PublicPathPolicy, question = "你好") {
     connectionId: "c1",
     transportEventId: "msg-1",
     conversationId: "conversation-1",
-    conversationKind: "direct",
+    conversationKind: kind,
     conversationTitle: "",
     senderId: "staff-1",
     senderDisplayName: "Fly",
@@ -188,6 +188,20 @@ test("sanitizes the source message used as the stream card title", async () => {
   await fixture.delivery().start();
 
   expect(fixture.channel.starts[0]?.title).toBe("检查 本地文件");
+});
+
+test("group cards lead with the asker's question quote; direct cards do not", async () => {
+  const group = setup(undefined, "当前目录有什么文件", "group");
+  const delivery = group.delivery();
+  await delivery.start();
+  expect(group.channel.starts[0]?.content).toBe(`> Fly: 当前目录有什么文件\n\n${PROCESSING_CONTENT}`);
+  await delivery.finish(group.run("completed", "答案正文"));
+  expect(group.channel.updates.at(-1)?.content).toBe("> Fly: 当前目录有什么文件\n\n答案正文");
+
+  const direct = setup(undefined, "当前目录有什么文件");
+  const directDelivery = direct.delivery();
+  await directDelivery.start();
+  expect(direct.channel.starts[0]?.content).toBe(PROCESSING_CONTENT);
 });
 
 test("adds generation metadata only when a streamed answer completes", async () => {

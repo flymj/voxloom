@@ -360,7 +360,7 @@ test("an open sender in a group gets the read-only shared answer with the DM sen
   const dispatcher = new Dispatcher(f.dependencies(port));
   await dispatcher.tick();
   expect(f.claim()).toHaveLength(0);
-  expect(f.fixture.channel.updates.at(-1)).toMatchObject({ content: f.fixture.runtime.runResultText, final: true, error: false });
+  expect(f.fixture.channel.updates.at(-1)).toMatchObject({ content: `> Ann: 请审查我的项目里这个修改\n\n${f.fixture.runtime.runResultText}`, final: true, error: false });
   expect(f.fixture.runtime.calls).toHaveLength(1);
   expect(f.fixture.runtime.calls[0]!.requestedCapabilities).toEqual(["read"]);
   expect(f.fixture.runtime.calls[0]!.instructions.join("\n")).toContain("请私聊我（点我的头像），我会在私聊里引导你注册并继续。");

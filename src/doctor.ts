@@ -32,6 +32,7 @@ import type {
 } from "./channels/contracts.ts";
 import { resolvePaths, type VoxLoomPaths } from "./config/paths.ts";
 import { Dispatcher, conversationSessionScopeId } from "./dispatch/dispatcher.ts";
+import { questionQuoteLine } from "./dispatch/stream-delivery.ts";
 import {
   channelConnectionIdentity,
   effectiveStreamingCardTemplateId,
@@ -1212,7 +1213,7 @@ async function deepCodingChecks(input: {
   const foregroundCompleted =
     registry.getInbox(foregroundAccepted.inboxId)?.status === "completed" &&
     foregroundChannel.updates.some(
-      (update) => update.final && update.content === "doctor foreground answer",
+      (update) => update.final && update.content === `${questionQuoteLine("Doctor chat user", "后台任务运行时还能回答吗")}\n\ndoctor foreground answer`,
     ) &&
     taskAScheduler.activeCount === 1;
   releaseTaskA();
@@ -1799,8 +1800,8 @@ async function deepVerticalLoop(paths: VoxLoomPaths): Promise<DeepVerticalLoopRe
       .filter((item) => item.final)
       .map((item) => item.content);
     const expectedReplies = [
-      "doctor-answer-a",
-      "doctor-answer-b",
+      `${questionQuoteLine("Doctor", "doctor question 0")}\n\ndoctor-answer-a`,
+      `${questionQuoteLine("Doctor", "doctor question 1")}\n\ndoctor-answer-b`,
       ...directEvents.map((item) => item.answer),
     ];
     const directInstallations = directEvents.map((item) =>

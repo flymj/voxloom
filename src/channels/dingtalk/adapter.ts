@@ -936,6 +936,7 @@ export class DingTalkAdapter implements ChannelAdapter {
           conversationId: input.target.conversationId,
           conversationKind: input.target.conversationKind,
           senderId: input.target.senderId,
+          ...(input.target.senderDisplayName === undefined ? {} : { senderDisplayName: input.target.senderDisplayName }),
           streamId: input.streamId,
           templateId: input.templateId,
           contentKey: input.contentKey,
@@ -1080,6 +1081,7 @@ export class DingTalkAdapter implements ChannelAdapter {
         accessToken,
         streamId: input.streamId,
         userId: input.target.senderId,
+        ...(input.target.senderDisplayName === undefined ? {} : { senderDisplayName: input.target.senderDisplayName }),
         robotCode: state.connection.robotCode,
         ...(input.target.conversationKind === "group" ? { groupConversationId: input.target.conversationId } : {}),
       });
@@ -1260,6 +1262,7 @@ export class DingTalkAdapter implements ChannelAdapter {
         conversationId: input.target.conversationId,
         conversationKind: input.target.conversationKind,
         senderId: input.target.senderId,
+        ...(input.target.senderDisplayName === undefined ? {} : { senderDisplayName: input.target.senderDisplayName }),
         responseId: input.idempotencyKey,
         templateId,
         contentKey: state.connection.streamingCardContentKey,
