@@ -4,7 +4,7 @@
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import { AGENT_API_VERSION } from "../src/agents/api/contract.ts";
 import { randomUUID } from "node:crypto";
-import { createAgentClient, createSseParser, supportsGroups, type AccountEventMessage, type AgentBackend, type GroupEvent, type GroupStreamMessage, type GroupView, type Meta } from "../sdk/agent-client/src/index.ts";
+import { createAgentClient, createSseParser, supportsGroups, supportsGroupOpenRouting, GROUP_EVERYONE_TOKENS, type AccountEventMessage, type AgentBackend, type GroupEvent, type GroupStreamMessage, type GroupView, type Meta } from "../sdk/agent-client/src/index.ts";
 import { resolvePaths } from "../src/config/paths.ts";
 import { Registry } from "../src/storage/registry.ts";
 import { gatewayTexts, runFixtureCleanups, setup } from "./agent-api-fixture.ts";
@@ -23,7 +23,7 @@ const modelStream = (request: { messages?: unknown; purpose?: string }) => {
     try { const task = JSON.parse(contents.find(content => content.includes("checked_task_answer")) ?? "{}") as { objective?: string; checked_task_answer?: string }; if (task.objective?.includes("a member of the group chat")) reply = task.checked_task_answer; } catch { /* not ours */ }
   } else {
     const name = /You are "([^"]+)", a member of the group chat/u.exec(joined)?.[1];
-    const seq = /Answer message #(\d+) as one message/u.exec(joined)?.[1];
+    const seq = /Answer message #(\d+) as one message/u.exec(joined)?.[1] ?? /message #(\d+) is the latest/u.exec(joined)?.[1];
     if (name !== undefined && seq !== undefined) reply = script(name, new RegExp(`^#${seq} [^:\\n]+: ([^\\n]*)`, "mu").exec(joined)?.[1] ?? "", joined);
   }
   if (reply === undefined) return undefined;
@@ -393,5 +393,55 @@ test("read markers over the API; a failed or silent Agent still ends its turn", 
   const read = await f.api(f.token, "POST", `/groups/${id}/read`, { seq: view.headSeq });
   expect(read.body).toEqual({ readSeq: view.headSeq, unread: 0 });
   expect((await f.api(f.token, "POST", `/groups/${id}/read`, { seq: "x" })).body.code).toBe("invalid_request");
+  await stream.close();
+});
+
+test("free conversation over the API: meta capability, create and update with open and unbounded, refusals, one Agent at a time, @all, Stop and the floor", async () => {
+  script = (agent, _trigger, transcript) => agent === "Builder" && !transcript.includes("Builder says") ? "Builder says hello" : "NO_REPLY";
+  const f = await newSetup();
+  const meta = await f.api(null, "GET", "/meta");
+  expect(meta.body.capabilities.groupOpenRouting).toBe(true);
+  expect(supportsGroupOpenRouting(meta.body as Meta)).toBe(true);
+  expect(GROUP_EVERYONE_TOKENS).toEqual(["all", "everyone", "所有人", "全体成员"]);
+  const { agents, id } = await makeGroup(f, ["Builder", "Reviewer"], { routing: { policy: "open" } });
+  expect((await f.api(f.token, "GET", `/groups/${id}`)).body.group).toMatchObject({ routing: { policy: "open" }, floor: "quiet" });
+  // refusals
+  expect((await f.api(f.token, "PATCH", `/groups/${id}`, { routing: { policy: "mention_only", unbounded: true } })).body).toMatchObject({ code: "invalid_request", details: { toolCode: "unbounded_needs_open" } });
+  expect((await f.api(f.token, "PATCH", `/groups/${id}`, { routing: { policy: "open", unbounded: false } })).body.code).toBe("invalid_request");
+  expect((await f.api(f.token, "PATCH", `/groups/${id}`, { routing: { policy: "open", facilitator: agents[0] } })).body).toMatchObject({ code: "invalid_request", details: { toolCode: "facilitator_unexpected" } });
+  expect((await f.api(f.token, "POST", "/groups", { name: "Nobody", agents: [], routing: { policy: "open" } })).body).toMatchObject({ code: "invalid_request", details: { toolCode: "open_needs_agent" } });
+  const unbounded = await f.api(f.token, "PATCH", `/groups/${id}`, { routing: { policy: "open", unbounded: true } });
+  expect(unbounded.body.group.routing).toEqual({ policy: "open", unbounded: true });
+  expect((await f.api(f.token, "PATCH", `/groups/${id}`, { routing: { policy: "open" } })).body.group.routing).toEqual({ policy: "open" });
+  // an unaddressed message: one turn at a time, routing.open, Reviewer passes after reading Builder's reply
+  const stream = watch(clientOf(f), id);
+  await f.api(f.token, "POST", `/groups/${id}/messages`, { eventId: eventId(), text: "what is for lunch?" });
+  await stream.until(ended(2));
+  await Bun.sleep(300);
+  const granted = stream.logged().filter((event): event is Extract<GroupEvent, { type: "turn.granted" }> => event.type === "turn.granted");
+  expect(granted.length).toBeGreaterThanOrEqual(2);
+  expect(granted.every(event => event.body.reason === "routing.open")).toBe(true);
+  let open = 0;
+  for (const event of stream.logged()) { if (event.type === "turn.granted") { open += 1; expect(open).toBe(1); } if (event.type === "turn.ended") open -= 1; }
+  expect(stream.logged().some(event => event.type === "turn.ended" && event.body.outcome === "silent")).toBe(true);
+  expect((await f.api(f.token, "GET", `/groups/${id}`)).body.group.floor).toBe("quiet");
+  // @all: both Agents get a mention turn, whatever the policy
+  const before = granted.length;
+  await f.api(f.token, "POST", `/groups/${id}/messages`, { eventId: eventId(), text: "@all roll call" });
+  await stream.until(frames => frames.filter(frame => frame.type === "turn.granted" && (frame as Extract<GroupEvent, { type: "turn.granted" }>).body.reason === "mention").length >= 2);
+  const mention = stream.logged().filter(event => event.type === "turn.granted" && event.body.reason === "mention");
+  expect(mention.map(event => (event as Extract<GroupEvent, { type: "turn.granted" }>).body.agent.agentId).sort()).toEqual(agents.map(agent => agent.agentId).sort());
+  await stream.until(ended(before + 2));
+  // Stop: a quiet room answers stopped:false and writes nothing; the SDK method and the route agree
+  await Bun.sleep(500);
+  const stopped = await f.api(f.token, "POST", `/groups/${id}/stop`, {});
+  expect(stopped.status).toBe(200);
+  expect(stopped.body).toEqual({ stopped: false, seq: null, floor: "quiet" });
+  expect(await clientOf(f).stopGroup!(id)).toEqual({ stopped: false, seq: null, floor: "quiet" });
+  expect(stream.logged().some(event => event.type === "floor.stopped")).toBe(false);
+  expect((await f.api(f.token, "POST", `/groups/${id}/stop`, { extra: 1 })).body.code).toBe("invalid_request");
+  expect((await f.api(f.token, "GET", `/groups/${id}/stop`)).body.code).toBe("method_not_allowed");
+  expect((await f.api(null, "POST", `/groups/${id}/stop`, {})).body.code).toBe("unauthorized");
+  expect((await f.api(f.token, "POST", `/groups/nope/stop`, {})).body.code).toBe("not_found");
   await stream.close();
 });

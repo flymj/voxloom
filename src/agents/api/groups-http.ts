@@ -45,9 +45,10 @@ function agentListOf(value: unknown, min: number): AgentRef[] {
 }
 
 function routingOf(value: unknown): GroupRouting {
-  if (!isRecord(value) || Object.keys(value).some(key => key !== "policy" && key !== "facilitator")) throw invalid("routing must be {policy, facilitator?}.");
+  if (!isRecord(value) || Object.keys(value).some(key => key !== "policy" && key !== "facilitator" && key !== "unbounded")) throw invalid("routing must be {policy, facilitator?, unbounded?}.");
   if (!(ROUTING_POLICIES as readonly unknown[]).includes(value.policy)) throw invalid(`routing.policy must be ${ROUTING_POLICIES.join(", ")}.`);
-  return { policy: value.policy as GroupRouting["policy"], ...(value.facilitator === undefined ? {} : { facilitator: agentRefOf(value.facilitator, "routing.facilitator") }) };
+  if (value.unbounded !== undefined && value.unbounded !== true) throw invalid("routing.unbounded must be true (omit it for a bounded room).");
+  return { policy: value.policy as GroupRouting["policy"], ...(value.facilitator === undefined ? {} : { facilitator: agentRefOf(value.facilitator, "routing.facilitator") }), ...(value.unbounded === true ? { unbounded: true as const } : {}) };
 }
 
 function settingsOf(value: unknown): { chain?: { maxRuns?: number; maxRunsPerAgent?: number }; waiting?: { ownerTimeoutSeconds?: number }; home?: string | null; history?: "all" | "from_join"; memory?: "may_be_learnt" | "stays_here"; files?: unknown; takeover?: unknown; retention?: unknown } {
@@ -251,6 +252,7 @@ export async function handleGroupsRoute(context: GroupsRouteContext): Promise<Re
       if (body.role !== "admin" && body.role !== "member") throw invalid("role must be admin or member.");
       return json({ group: service.setRole(accountId, groupId, rest[3]!, body.role) });
     }
+    if (action === "stop" && rest.length === 3) { only("POST"); noQuery(); await context.body([]); return json(service.stop(accountId, groupId)); }
     if (action === "leave" && rest.length === 3) { only("POST"); noQuery(); await context.body([]); return json(service.leave(accountId, groupId)); }
     if (action === "my-agents" && rest.length === 3) {
       only("POST");

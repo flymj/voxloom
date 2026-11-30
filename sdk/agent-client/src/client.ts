@@ -360,6 +360,7 @@ export function createAgentClient(options: AgentClientOptions): AgentBackend {
     declineGroupInvitation: async (code, opts) => { await json("/group-invitations/decline", { method: "POST", body: { code, ...(opts?.allowPrivate === undefined ? {} : { allowPrivate: opts.allowPrivate }) } }); },
     setGroupRole: async (id, accountId, role) => (await json<{ group: GroupView }>(`${groupPath(id)}/people/${encodeURIComponent(accountId)}/role`, { method: "PUT", body: { role } })).group,
     removeGroupPerson: async (id, accountId) => await json<{ group: GroupView; removed: GroupPeopleRemoved }>(`${groupPath(id)}/people/${encodeURIComponent(accountId)}`, { method: "DELETE" }),
+    stopGroup: async id => await json<{ stopped: boolean; seq: number | null; floor: "running" | "quiet"; pending?: true }>(`${groupPath(id)}/stop`, { method: "POST", body: {} }),
     leaveGroup: async id => await json<{ state: "left" | "pending"; eventId: string }>(`${groupPath(id)}/leave`, { method: "POST", body: {} }),
     addMyGroupAgents: async (id, agents) => await json<{ state: "added" | "pending"; group: GroupView }>(`${groupPath(id)}/my-agents`, { method: "POST", body: { agents } }),
     removeMyGroupAgent: async (id, agent) => await json<{ state: "removed" | "pending"; group: GroupView }>(`${groupPath(id)}/my-agents/${encodeURIComponent(agent.ownerAccountId)}/${encodeURIComponent(agent.agentId)}`, { method: "DELETE" }),

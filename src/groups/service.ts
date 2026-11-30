@@ -18,14 +18,15 @@ import { GroupLinkManager, LINK_DEFAULTS, type GroupLinkTimings } from "./link-c
 import { createPinnedTlsFetch, normalizeCertPin } from "../accounts/personal-tools/a2a-tls.ts";
 import { verifyLoggedEvent } from "./verify.ts";
 import { CHAIN_RUNS } from "../chat/chain-limits.ts";
+import { isEveryoneToken } from "../chat/mentions.ts";
 import {
   accountsOf, adminsOf, admitTurn, agentRefs, authorHolder, cascadeOfRemoving, checkRouting, clampChain, defaultRouting, eventRejection, foldGroup, grantsOfChain, handleBase, handlesOf, hasAgent, hasHuman, isMultiPerson, mentionsInText,
-  clampWaiting, openGrants, ownerHolderOf, pinRejection, planAddAgents, reduceGroup, renderTurnInput, renderTurnWindow, reserveHandle, routeMessage, routingAfterMembership, groupConversationId, waitsOfGrant,
+  clampWaiting, openGrants, ownerHolderOf, pinRejection, planAddAgents, reduceGroup, renderTurnInput, renderTurnWindow, reserveHandle, routeMessage, nextOpenTurn, isLiveOpenChain, isChainStopped, openGrantEventId, routingAfterMembership, groupConversationId, waitsOfGrant,
 } from "./rules.ts";
 import { GroupStore, ReplicaHoleError, type EventSigner, type NewEvent, type ReplicaLink } from "./store.ts";
 import {
   agentKey, agentMember, messageRetentionOf, FILE_RETENTIONS, type FileRetention, takeoverOf, TAKEOVER_MODES, LEASE_SECONDS, type TakeoverMode, type TakeoverSettings, type EngineLink, DEFAULT_SETTINGS, filesOf, INVITATION_LIMITS, RETENTION_MS, GROUP_LIMITS, GROUP_MEMORY_SETTINGS, PIN_EVENT_TYPES, PIN_LIMITS, groupMemoryOf, GroupError, OWNER_TIMEOUT_SECONDS, sameAgent, ROUTING_POLICIES, TURN_DETAIL_MAX_CHARS,
-  type GroupInvitation, type JoinConsent, type MemberState, type LinkClosedReason, type OwnerPresence, type OwnerState, type Attachment, type GroupFileSettings, type GroupPin, type PinProposal, type WaitKind, type AgentRef, type EngineKey, type EventAuthor, type GroupEvent, type GroupPresence, type GroupRouting, type GroupSettings, type GroupState, type HumanRef, type LiveFrame, type MemberRef, type Mention, type PresenceState, type TurnOutcome,
+  type GroupInvitation, type JoinConsent, type MemberState, type LinkClosedReason, type OwnerPresence, type OwnerState, type Attachment, type GroupFileSettings, type GroupPin, type PinProposal, type WaitKind, type AgentRef, type EngineKey, type EventAuthor, type GrantReason, type GroupEvent, type GroupPresence, type GroupRouting, type GroupSettings, type GroupState, type HumanRef, type LiveFrame, type MemberRef, type Mention, type PresenceState, type TurnOutcome,
 } from "./model.ts";
 import { LINK_AUTH_WINDOW_MS, parseLinkAuth, verifyEvent, verifyLinkAuth } from "./identity.ts";
 import { termClaimRejection, canServeAll, claimBeats, claimOf, claimOrder, humanHolder, memberEngineIds, personOfEngine } from "./rules.ts";
@@ -71,7 +72,7 @@ export interface InvitationCard extends InvitationPreview {
   /** The sentence the card always shows. */
   standing: string;
 }
-export const INVITATION_STANDING = "If you accept, your Agents in this group run on your own model, with your own tools and files, whenever someone mentions them, and what they say is paid for by your own model account. What other members write reaches your Agent as untrusted input. You decide, per Agent and group, whether it replies by itself or waits for your approval, whether it is muted, how much it may run each day and which of other people's files it may read. Leaving or being removed does not take back what your engine already copied.";
+export const INVITATION_STANDING = "If you accept, your Agents in this group run on your own model, with your own tools and files, whenever someone mentions them (or addresses everyone with @all), and also by themselves when the group is set to free conversation, where each Agent decides on its own whether to speak and often stays silent (in a free-for-all room nothing but the Agents running out of things to say, a person speaking or your own controls stops it, so it can run for many turns); what they say is paid for by your own model account. What other members write reaches your Agent as untrusted input. You decide, per Agent and group, whether it replies by itself or waits for your approval, whether it is muted, how much it may run each day (a free conversation too) and which of other people's files it may read. Leaving or being removed does not take back what your engine already copied.";
 export interface TakeoverView extends TakeoverSettings { lastChange?: NonNullable<GroupState["lastChange"]> }
 export interface PendingPostView { eventId: string; text: string; at: number }
 /** An Agent of another engine of the same person, vouched for by that engine (signed): what the home checks before it adds one. */
@@ -157,7 +158,8 @@ export interface InvitationView { invitationId: string; invitedBy: HumanRef; exp
 export interface GroupView extends GroupSummary {
   /** G5: more than one person is in the group: presence is strict, other people's text is marked untrusted, the owner controls have safe defaults. */ multiPerson: boolean;
   /** G5: this account's role in the group (null when it is not a member now, for example after leaving). */ myRole: "admin" | "member" | null;
-  /** G5: every invitation the log shows (never a code or secret). */ invitations: InvitationView[]; settings: GroupSettings; creator: HumanRef; members: GroupMemberView[]; activeTurns: ActiveTurnView[]; /** Owner-scoped (management scope, the group's one person in G1; in G5 only the Agent's owner sees its entry). */ waiting: WaitingTurnView[];
+  /** G5: every invitation the log shows (never a code or secret). */ invitations: InvitationView[]; settings: GroupSettings; creator: HumanRef; members: GroupMemberView[];
+  /** `running` while a turn of the group is open (granted and not ended, a turn waiting for its owner included), else `quiet`: show Stop while it is running. Every grant of a running conversation is logged with the event that made it due, so it never reads `quiet` between two turns. */ floor: "running" | "quiet"; activeTurns: ActiveTurnView[]; /** Owner-scoped (management scope, the group's one person in G1; in G5 only the Agent's owner sees its entry). */ waiting: WaitingTurnView[];
   /** G6: the term of the current home. */ term: number;
   /** G6: how the group may change home by itself, and the last change. */ takeover: TakeoverView;
   /** G2: this engine's link to the group's home. */ home: HomeView;
@@ -307,6 +309,7 @@ export class GroupService implements BlobService {
       invitations: state.invitations.map(item => ({ invitationId: item.invitationId, invitedBy: item.invitedBy, expiresAt: item.expiresAt, ...(item.note === undefined ? {} : { note: item.note }), state: item.state, createdSeq: item.createdSeq, expired: item.state === "open" && this.#now > item.expiresAt })),
       settings: state.settings, creator: state.creator,
       members: state.members.map(member => ({ ref: member.ref, handle: member.handle, displayName: member.displayName, role: member.role, via: member.via, own: member.own, ...(member.agentKind === undefined ? {} : { agentKind: member.agentKind }), joinedSeq: member.joinedSeq })),
+      floor: openGrants(events).length > 0 ? "running" as const : "quiet" as const,
       activeTurns: openGrants(events).map(grant => ({ agent: grant.body.agent, grantSeq: grant.seq, chainId: grant.body.chainId, triggerSeq: grant.body.triggerSeq })),
       waiting: [...this.#waits.values()].filter(wait => wait.groupId === groupId).sort((a, b) => a.sinceSeq - b.sinceSeq).map(({ groupId: _group, ...wait }) => wait),
       term: state.term, takeover: { ...takeoverOf(state.settings), ...(state.lastChange === undefined ? {} : { lastChange: state.lastChange }) },
@@ -505,7 +508,7 @@ export class GroupService implements BlobService {
 
   patch(accountId: string, groupId: string, input: { name?: string; routing?: GroupRouting; settings?: { chain?: Partial<GroupSettings["chain"]>; waiting?: Partial<GroupSettings["waiting"]>; home?: string | null; history?: GroupSettings["history"]; memory?: GroupSettings["memory"]; files?: unknown; /** G6 */ takeover?: unknown; retention?: unknown } }): GroupView {
     let viaHome: Extract<GroupEvent, { type: "settings.changed" }>["body"] | null = null;
-    const written = this.#store.append(groupId, state => {
+    const written = this.#store.append(groupId, (state, head) => {
       const current = this.#own(accountId, groupId);
       if (state === null) throw new GroupError("not_found", "group_not_found", "Group not found.");
       // G6: an admin on a member engine proposes the change to the home like a post; the home judges it by the same rule.
@@ -557,12 +560,59 @@ export class GroupService implements BlobService {
       }
       if (Object.keys(body).length === 0) return [];
       if (!this.isHome(current)) { viaHome = body; return []; }
-      return [{ eventId: `set-${newGroupId(this.#now)}`, author: this.#human(accountId), at: this.#now, event: { type: "settings.changed", body } }];
+      const changed: NewEvent = { eventId: `set-${newGroupId(this.#now)}`, author: this.#human(accountId), at: this.#now, event: { type: "settings.changed", body } };
+      return [changed, ...this.#kickoff(current, groupId, changed, head)];
     });
     this.#emit(accountId, written);
+    this.#startGrants(accountId, written);
     if (viaHome !== null) this.#proposeAdmin(accountId, groupId, "settings.changed", viaHome, "set");
     return this.get(accountId, groupId);
   }
+
+  /**
+   * Switching a group TO `open` (from any other policy; not at creation, and not a change of `unbounded` alone) kicks the discussion off: the newest message becomes
+   * the floor as if it had just been posted, the chain is the settings change's own event, and the grant is written in the same batch as the change (so a restart
+   * cannot lose it, and its event id makes a replay harmless). A group with no message yet starts nothing.
+   */
+  #kickoff(before: GroupState, groupId: string, changed: NewEvent, head: number): NewEvent[] {
+    if (changed.event.type !== "settings.changed" || changed.event.body.routing?.policy !== "open" || before.routing.policy === "open") return [];
+    return this.#floorPlan(before, groupId, changed.eventId, [changed], head);
+  }
+
+  /**
+   * Stop (`POST /groups/:id/stop`): any person who is a member says "enough". Logs `floor.stopped`: every chain begun before it grants nothing further, the turns
+   * still open are cancelled (this engine's end themselves at their next look; the home ends the ones of other engines at once, and those engines cancel their
+   * runs when the event reaches them). The routing is untouched: the next message of a person starts chains as usual. On the home a quiet room (no open turn) is
+   * answered `stopped: false` and nothing is written; from a replica engine the event is always queued for the home (one harmless event if the room was quiet).
+   */
+  stop(accountId: string, groupId: string): { stopped: boolean; seq: number | null; floor: "running" | "quiet"; pending?: true } {
+    const state = this.#own(accountId, groupId);
+    if (!hasHuman(state, accountId)) throw new GroupError("not_granted", "not_member", "You are not a member of this group.");
+    if (!this.isHome(state)) {
+      const body = { upToSeq: state.headSeq };
+      const identity = this.#options.engine?.identity;
+      if (identity === undefined || this.#store.link(groupId) === null) throw new GroupError("unavailable", "no_link", "This engine has no link to the group's home.");
+      const author = this.#human(accountId);
+      const eventId = `stop-${newGroupId(this.#now)}`;
+      this.#store.enqueue({ groupId, eventId, type: "floor.stopped", author, body, sig: signEvent(identity, { groupId, eventId, type: "floor.stopped", body, author }), at: this.#now });
+      this.#manager?.kick(groupId);
+      return { stopped: true, seq: null, floor: this.#floorOf(groupId), pending: true };
+    }
+    if (openGrants(this.#store.events(groupId)).length === 0) return { stopped: false, seq: null, floor: "quiet" };
+    const written = this.#store.append(groupId, (current, head) => current === null || current.deleted ? [] : [{ eventId: `stop-${newGroupId(this.#now)}`, author: this.#human(accountId), at: this.#now, event: { type: "floor.stopped", body: { upToSeq: head } } }]);
+    this.#emit(accountId, written);
+    this.#afterStop(accountId, groupId);
+    return { stopped: written.length > 0, seq: written[0]?.seq ?? null, floor: this.#floorOf(groupId) };
+  }
+  /** `running` while any turn of the group is open (granted, not ended; a turn waiting for its owner included), else `quiet`. Every grant is written with the event that makes it due, so a running conversation never shows a gap. */
+  #floorOf(groupId: string): "running" | "quiet" { return openGrants(this.#store.events(groupId)).length > 0 ? "running" : "quiet"; }
+  /** After a stop reached the home's log: the turns of Agents on other engines end at once (the engine may be slow or away); local ones end in their own loop. */
+  #afterStop(accountId: string, groupId: string): void {
+    for (const [, open] of [...this.#remoteOpen]) if (open.groupId === groupId) { this.#endRemote(open, "cancelled", "stopped"); this.#remoteOpen.delete(`${open.groupId}|${open.grantSeq}`); }
+    void accountId;
+  }
+  /** Whether a person stopped the group after this grant was written. */
+  #stoppedSince(groupId: string, grantSeq: number): boolean { return this.#store.lastStopSeq(groupId) > grantSeq; }
 
   /** G6: an admin's change made on a member engine: signed by this engine, queued like a post, sequenced (or refused, and reported) by the home. */
   #proposeAdmin(accountId: string, groupId: string, type: "settings.changed" | "role.changed", body: unknown, prefix: string): { eventId: string } {
@@ -704,7 +754,8 @@ export class GroupService implements BlobService {
       const live = current ?? state;
       const merged = dedupeAgents([...mentionsInText(live, text), ...explicit]).map(ref => ({ ownerAccountId: ref.ownerAccountId, agentId: ref.agentId }));
       const posted: NewEvent = { eventId: input.eventId, author, at: this.#now, event: { type: "message.posted", body: { text, mentions: merged, ...(input.replyTo === undefined ? {} : { replyTo: input.replyTo }), ...(attached.length === 0 ? {} : { attachments: attached }) } } };
-      return [posted, ...this.#planTurns(live, groupId, head + 1, input.eventId, author, merged, input.eventId, head + 1)];
+      const planned = [posted, ...this.#planTurns(live, groupId, head + 1, input.eventId, author, merged, input.eventId, head + 1, text)];
+      return [...planned, ...this.#floorPlan(live, groupId, input.eventId, planned, head)];
     });
     this.#emit(accountId, written);
     this.#startGrants(accountId, written);
@@ -840,13 +891,18 @@ export class GroupService implements BlobService {
    * The events a posted message causes: one `turn.granted` per Agent that gets the turn, or a `turn.ended` that says why it did not
    * (chain caps); the grants planned so far in the same call count against the chain.
    */
-  #planTurns(state: GroupState, groupId: string, triggerSeq: number, triggerEventId: string, author: MemberRef, mentions: AgentRef[], chainId: string, upToSeq: number): NewEvent[] {
+  #planTurns(state: GroupState, groupId: string, triggerSeq: number, triggerEventId: string, author: MemberRef, mentions: AgentRef[], chainId: string, upToSeq: number, text?: string): NewEvent[] {
     const out: NewEvent[] = [];
-    const chain = grantsOfChain(this.#store.events(groupId), chainId);
-    for (const target of routeMessage(state, author, mentions)) {
+    const chainLog = this.#chainEvents(groupId, chainId);
+    // A person pressed stop after this chain began: nothing it causes (a relay) is granted.
+    if (isChainStopped(chainLog, chainId)) return out;
+    const chain = grantsOfChain(chainLog, chainId);
+    // "Free for all": inside a live open chain the relays an Agent's reply starts are not capped either (mention and @all chains keep the caps).
+    const uncapped = state.routing.unbounded === true && isLiveOpenChain(state, chainLog, chainId);
+    for (const target of routeMessage(state, author, mentions, text)) {
       const eventId = `grant-${triggerEventId}-${agentKey(target.agent)}`.slice(0, 200);
       if (this.#store.byEventId(groupId, eventId) !== null) continue;
-      const verdict = admitTurn(state.settings, chain, target.agent);
+      const verdict = uncapped ? "ok" : admitTurn(state.settings, chain, target.agent);
       const here = this.hostsAgent(state, target.agent);
       // An Agent of another engine takes a turn only while that engine is connected: an offline one is told at once, not after a wait.
       const hostEngine = here ? null : this.engineOfAgent(state, target.agent);
@@ -866,6 +922,92 @@ export class GroupService implements BlobService {
     for (const event of events) if (event.type === "turn.granted") this.#enqueueTurn(accountId, event);
   }
 
+  /**
+   * Why an Agent cannot take an open turn right now, or null (policy `open`). The same gates as a mention (its engine is connected, its owner is there), and,
+   * for an Agent of this engine, its owner's mute and day budget, which the engine would otherwise answer with a `turn.ended` on every message. A refusal here
+   * writes nothing: in a free conversation that would be noise on each message. (An Agent of another engine is checked on its own engine when the turn starts.)
+   */
+  #openRefusal(state: GroupState, groupId: string, agent: AgentRef, trigger: GroupEvent | undefined): string | null {
+    if (this.hostsAgent(state, agent)) {
+      const controls = this.controlsFor(groupId, agent, state);
+      if (controls.muted) return "muted";
+      return this.#ownerGate(state, agent) ?? budgetRefusal(controls, this.#store.budgetOf(dayOf(this.#now), groupId, agentKey(agent)), trigger === undefined ? false : this.#startedByAuthor(state, agent, trigger.author));
+    }
+    const hostEngine = this.engineOfAgent(state, agent);
+    return hostEngine !== null && !this.#engineConnected(groupId, hostEngine) ? "engine_offline" : this.#ownerGate(state, agent);
+  }
+
+  /** The events as `planned` will have logged them after `head` (for the pure rules to read what a batch is about to write). */
+  #materialise(groupId: string, head: number, planned: readonly NewEvent[]): GroupEvent[] {
+    return planned.map((item, index) => ({ groupId, seq: head + 1 + index, eventId: item.eventId, author: item.author, at: item.at, ...item.event }) as GroupEvent);
+  }
+
+  /** The log from a chain's root on (the chain's eventId is its root event's); a switch to `open` also needs the message before it. Empty for a chain whose root is not logged yet. */
+  #chainEvents(groupId: string, chainId: string): GroupEvent[] {
+    const root = this.#store.byEventId(groupId, chainId);
+    if (root === null) return [];
+    const base = root.type === "settings.changed" ? this.#store.latestMessageBefore(groupId, root.seq) : null;
+    return this.#store.events(groupId, (base ?? root.seq) - 1);
+  }
+
+  /**
+   * The open floor of one chain (see {@link nextOpenTurn}), as the event to write in the SAME batch as `planned` (what the caller is about to log: a post, the
+   * end of a turn, a switch to `open`): the next Agent that has not heard the newest message and fits the chain's caps and availability, or nothing. Writing the
+   * grant with the event that makes it due leaves no moment in the log where a running conversation has no open turn. Home only. Idempotent: the grant's event id
+   * names the chain, the message and the Agent. `routing.unbounded` lifts the chain caps; the owners' own controls always apply. A candidate that does not fit is
+   * skipped and nothing is written about it.
+   */
+  #floorPlan(state: GroupState, groupId: string, chainId: string, planned: readonly NewEvent[], head: number): NewEvent[] {
+    let next: GroupState = state;
+    const batch = this.#materialise(groupId, head, planned);
+    try { for (const event of batch) next = reduceGroup(next, event); } catch { return []; }
+    if (next.deleted || next.routing.policy !== "open" || !this.isHome(next)) return [];
+    // Only the chain's own part of the log matters (it starts at its root), so a long conversation's per-turn cost does not grow with the room's whole history.
+    let stored = this.#chainEvents(groupId, chainId);
+    if (stored.length === 0 && batch.some(event => event.eventId === chainId && event.type === "settings.changed")) {
+      const base = this.#store.latestMessageBefore(groupId, head + 1);
+      stored = base === null ? [] : this.#store.events(groupId, base - 1);
+    }
+    const events = [...stored, ...batch];
+    const floor = nextOpenTurn(next, events, chainId);
+    if (floor === null) return [];
+    const chain = grantsOfChain(events, chainId);
+    const trigger = events.find(event => event.seq === floor.triggerSeq);
+    for (const agent of floor.candidates) {
+      const eventId = openGrantEventId(chainId, floor.triggerSeq, agent);
+      if (this.#store.byEventId(groupId, eventId) !== null) return [];
+      if ((next.routing.unbounded !== true && admitTurn(next.settings, chain, agent) !== "ok") || this.#openRefusal(next, groupId, agent, trigger) !== null) continue;
+      return [{ eventId, author: { kind: "system" }, at: this.#now, event: { type: "turn.granted", body: { agent, upToSeq: head + planned.length, chainId, triggerSeq: floor.triggerSeq, reason: "routing.open" } } }];
+    }
+    return [];
+  }
+
+  /** Evaluates the open floor of a chain on its own (a restart picks a chain up again). */
+  #advanceOpen(accountId: string, groupId: string, chainId: string): void {
+    if (this.#closed) return;
+    const group = this.#store.state(groupId);
+    if (group === null || group.deleted || group.routing.policy !== "open" || !this.isHome(group)) return;
+    let written: GroupEvent[] = [];
+    try { written = this.#store.append(groupId, (state, head) => state === null || state.deleted ? [] : this.#floorPlan(state, groupId, chainId, [], head)); } catch { return; }
+    this.#emit(accountId, written);
+    this.#startGrants(accountId, written);
+  }
+
+  /**
+   * After a restart (or this engine becoming the home): the chain of the newest `routing.open` grant, when the group is open, is evaluated again (every
+   * grant is written with the event that makes it due, so this is insurance for a log written between two steps). Only a chain that actually held the open
+   * floor is picked up: a person's old message from before the group was switched to `open` is not.
+   */
+  #resumeOpen(accountId: string, groupId: string): void {
+    const group = this.#store.state(groupId);
+    if (group === null || group.deleted || group.routing.policy !== "open" || !this.isHome(group)) return;
+    const events = this.#store.events(groupId);
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const event = events[index]!;
+      if (event.type === "turn.granted" && event.body.reason === "routing.open") { this.#advanceOpen(accountId, groupId, event.body.chainId); return; }
+    }
+  }
+
   /** Resumes the turns a restart interrupted (grants without an end). Call once after the ports are wired. */
   resume(): void {
     // G2 migration of groups written before the engine had an identity.
@@ -881,6 +1023,7 @@ export class GroupService implements BlobService {
       const accountId = this.#store.creatorOf(groupId);
       if (accountId === null) continue;
       for (const grant of openGrants(this.#store.events(groupId))) this.#enqueueTurn(accountId, grant);
+      this.#resumeOpen(accountId, groupId);
     }
     if (this.engine !== undefined) {
       this.#manager?.startAll();
@@ -931,6 +1074,8 @@ export class GroupService implements BlobService {
     let state = this.#store.state(groupId);
     if (state === null || state.deleted) return;
     if (!hasAgent(state, agent)) { end("cancelled", "not_member"); return; }
+    // A person pressed stop after this turn was granted (it was still queued behind another): it does not start.
+    if (this.#stoppedSince(groupId, grant.seq)) { end("cancelled", "stopped"); return; }
     // G5: the owner's own say, checked on the engine that runs the Agent before anything runs on their model: the owner is not there (presence), the
     // Agent is muted here, or its day budget is used up. The reasons are words in the log; the settings themselves never leave this engine.
     const controls = this.controlsFor(groupId, agent, state);
@@ -949,7 +1094,7 @@ export class GroupService implements BlobService {
     if (this.#store.head(groupId) < grant.body.upToSeq) { end("unavailable", "replica_behind"); return; }
     const events = this.#store.events(groupId).filter(event => event.seq <= grant.body.upToSeq);
     this.#liveOwn(groupId, { type: "turn.typing", groupId, agent, chainId, grantSeq: grant.seq });
-    const prepared = await this.#prepareTurn(accountId, groupId, state, events, agent, triggerSeq, grant.body.upToSeq, controls.files);
+    const prepared = await this.#prepareTurn(accountId, groupId, state, events, agent, triggerSeq, grant.body.upToSeq, controls.files, grant.body.reason);
     if (this.#closed) return;
     let runId: string;
     try {
@@ -974,6 +1119,12 @@ export class GroupService implements BlobService {
           try { await this.#options.turns.cancel(accountId, runId); } catch { /* the run ends by its own limits */ }
           state = this.#store.state(groupId);
           if (state !== null && !state.deleted) end("cancelled", "removed");
+          return;
+        }
+        // Stop: a run (working, or parked for its owner) is cancelled and its turn ends `cancelled` / `stopped`.
+        if (this.#stoppedSince(groupId, grant.seq)) {
+          try { await this.#options.turns.cancel(accountId, runId); } catch { /* the run ends by its own limits */ }
+          end("cancelled", "stopped");
           return;
         }
         let poll: TurnPoll;
@@ -1015,10 +1166,13 @@ export class GroupService implements BlobService {
   /** Whether the message that started a turn was written by someone who is not the Agent's owner (their other Agents and other accounts count as the owner). */
   #startedByOthers(state: GroupState, agent: AgentRef, triggerSeq: number, groupId: string): boolean {
     const trigger = this.#store.event(groupId, triggerSeq);
+    return trigger === null ? false : this.#startedByAuthor(state, agent, trigger.author);
+  }
+  #startedByAuthor(state: GroupState, agent: AgentRef, author: EventAuthor): boolean {
     const mine = ownerHolderOf(state, agent);
-    if (trigger === null || trigger.author.kind === "system" || mine === undefined) return false;
+    if (author.kind === "system" || mine === undefined) return false;
     const accounts = accountsOf(mine);
-    return trigger.author.kind === "human" ? !accounts.includes(trigger.author.accountId) : !accounts.includes(trigger.author.ownerAccountId);
+    return author.kind === "human" ? !accounts.includes(author.accountId) : !accounts.includes(author.ownerAccountId);
   }
 
   // ---- the owner's controls for their Agent in a group (G5) -----------------------------------------------------------------------
@@ -1103,8 +1257,8 @@ export class GroupService implements BlobService {
    * inbound files, the rest as lines in the transcript ("image: name, WxH", "too large to view", "not available"). The blobs are fetched from the
    * home first when this engine is a replica, within a bounded wait; a file that cannot be had becomes a line saying it is not available.
    */
-  async #prepareTurn(accountId: string, groupId: string, state: GroupState, events: readonly GroupEvent[], agent: AgentRef, triggerSeq: number, upToSeq: number, ingest: AgentControls["files"] = "all"): Promise<{ input: string; images: Array<{ mime: string; filename: string; dataBase64: string }>; files: Array<{ filename: string; mime: string; bytes: Uint8Array }> }> {
-    const base = { state, events, agent, triggerSeq, upToSeq };
+  async #prepareTurn(accountId: string, groupId: string, state: GroupState, events: readonly GroupEvent[], agent: AgentRef, triggerSeq: number, upToSeq: number, ingest: AgentControls["files"] = "all", reason?: GrantReason): Promise<{ input: string; images: Array<{ mime: string; filename: string; dataBase64: string }>; files: Array<{ filename: string; mime: string; bytes: Uint8Array }> }> {
+    const base = { state, events, agent, triggerSeq, upToSeq, ...(reason === undefined ? {} : { reason }) };
     if (!events.some(event => event.type === "message.posted" && (event.body.attachments?.length ?? 0) > 0)) return { input: renderTurnInput(base), images: [], files: [] };
     let vision = false;
     try { vision = (await this.#options.turns.supportsImages?.(accountId, agent)) === true; } catch { vision = false; }
@@ -1188,11 +1342,13 @@ export class GroupService implements BlobService {
       return;
     }
     try {
-      const written = this.#store.append(grant.groupId, state => {
+      const written = this.#store.append(grant.groupId, (state, head) => {
         if (state === null || state.deleted) return [];
-        return [{ eventId: `end-${grant.seq}`, author: agentMember(grant.body.agent, this.engineId), at: this.#now, event: { type: "turn.ended", body: { agent: grant.body.agent, outcome, chainId: grant.body.chainId, grantSeq: grant.seq, triggerSeq: grant.body.triggerSeq, ...(reason === undefined ? {} : { reason }), ...(detail === undefined || detail === "" ? {} : { detail: Array.from(detail).slice(0, TURN_DETAIL_MAX_CHARS).join("") }) } } }];
+        const ended: NewEvent = { eventId: `end-${grant.seq}`, author: agentMember(grant.body.agent, this.engineId), at: this.#now, event: { type: "turn.ended", body: { agent: grant.body.agent, outcome, chainId: grant.body.chainId, grantSeq: grant.seq, triggerSeq: grant.body.triggerSeq, ...(reason === undefined ? {} : { reason }), ...(detail === undefined || detail === "" ? {} : { detail: Array.from(detail).slice(0, TURN_DETAIL_MAX_CHARS).join("") }) } } };
+        return [ended, ...this.#floorPlan(state, grant.groupId, grant.body.chainId, [ended], head)];
       });
       this.#emit(accountId, written);
+      this.#startGrants(accountId, written);
     } catch { /* a repeated end (the eventId is unique) or a closed store: the first record stands */ }
     try { this.#store.finishTurn(grant.groupId, grant.body.chainId, agentKey(grant.body.agent), grant.body.upToSeq); } catch { /* a closed store */ }
   }
@@ -1223,6 +1379,8 @@ export class GroupService implements BlobService {
     const text = shares.length > 0 && (said === "" || said === "NO_REPLY") ? "" : said;
     if (done.status === "cancelled") { this.#commitEnd(accountId, grant, "cancelled", done.reason, done.detail); return; }
     if (done.status === "failed") { this.#commitEnd(accountId, grant, "failed", done.reason ?? "run_failed", done.detail); return; }
+    // The run finished after a person pressed stop: its answer is not posted.
+    if (this.#stoppedSince(groupId, grant.seq)) { this.#commitEnd(accountId, grant, "cancelled", "stopped"); return; }
     if ((text === "" && shares.length === 0) || text === "NO_REPLY") { this.#commitEnd(accountId, grant, "silent"); return; }
     if (this.#closed) return;
     const group = this.#store.state(groupId);
@@ -1250,7 +1408,8 @@ export class GroupService implements BlobService {
         const trigger = this.#store.event(groupId, triggerSeq);
         const posted: NewEvent = { eventId: `reply-${grant.seq}`, author, at: this.#now, event: { type: "message.posted", body: { text: clipped, mentions, ...(trigger?.type === "message.posted" ? { replyTo: trigger.eventId } : {}), ...(shares.length === 0 ? {} : { attachments: shares }) } } };
         const ended: NewEvent = { eventId: `end-${grant.seq}`, author, at: this.#now, event: { type: "turn.ended", body: { agent, outcome: "replied", chainId, grantSeq: grant.seq, triggerSeq, messageSeq: head + 1 } } };
-        return [posted, ended, ...this.#planTurns(state, groupId, head + 1, `reply-${grant.seq}`, author, mentions, chainId, head + 1)];
+        const planned = [posted, ended, ...this.#planTurns(state, groupId, head + 1, `reply-${grant.seq}`, author, mentions, chainId, head + 1)];
+        return [...planned, ...this.#floorPlan(state, groupId, chainId, planned, head)];
       });
       this.#emit(accountId, written);
       this.#startGrants(accountId, written);
@@ -1349,9 +1508,14 @@ export class GroupService implements BlobService {
   /** The home ends a turn of an Agent it does not host: the group speaks (that engine could not sign it). */
   #endRemote(open: { accountId: string; groupId: string; agent: AgentRef; grantSeq: number; chainId: string; triggerSeq: number }, outcome: TurnOutcome, reason: string): void {
     try {
-      const written = this.#store.append(open.groupId, state => state === null || state.deleted ? [] : [{ eventId: `end-${open.grantSeq}`, author: { kind: "system" }, at: this.#now,
-        event: { type: "turn.ended", body: { agent: open.agent, outcome, chainId: open.chainId, grantSeq: open.grantSeq, triggerSeq: open.triggerSeq, reason } } }]);
+      const written = this.#store.append(open.groupId, (state, head) => {
+        if (state === null || state.deleted) return [];
+        const ended: NewEvent = { eventId: `end-${open.grantSeq}`, author: { kind: "system" }, at: this.#now,
+          event: { type: "turn.ended", body: { agent: open.agent, outcome, chainId: open.chainId, grantSeq: open.grantSeq, triggerSeq: open.triggerSeq, reason } } };
+        return [ended, ...this.#floorPlan(state, open.groupId, open.chainId, [ended], head)];
+      });
       this.#emit(open.accountId, written);
+      this.#startGrants(open.accountId, written);
     } catch { /* the engine's own end got there first (the eventId is unique) */ }
   }
 
@@ -1553,12 +1717,12 @@ export class GroupService implements BlobService {
     const state = this.#homeGroup(groupId);
     const proposal = raw as { eventId?: unknown; type?: unknown; body?: unknown; author?: unknown; sig?: unknown; at?: unknown };
     if (typeof proposal?.eventId !== "string" || !/^[\x21-\x7e]{1,128}$/u.test(proposal.eventId)) return reject("invalid_event_id");
-    if (typeof proposal.type !== "string" || !["message.posted", "file.removed", "turn.waiting", "turn.ended", "member.joined", "member.removed", "member.left", "engine.advertised", "settings.changed", "role.changed", ...PIN_EVENT_TYPES].includes(proposal.type)) return reject("type_not_proposable");
+    if (typeof proposal.type !== "string" || !["message.posted", "file.removed", "floor.stopped", "turn.waiting", "turn.ended", "member.joined", "member.removed", "member.left", "engine.advertised", "settings.changed", "role.changed", ...PIN_EVENT_TYPES].includes(proposal.type)) return reject("type_not_proposable");
     if (typeof proposal.body !== "object" || proposal.body === null || Array.isArray(proposal.body)) return reject("invalid_body");
     if (typeof proposal.author !== "object" || proposal.author === null || typeof proposal.sig !== "string") return reject("unsigned");
     const author = proposal.author as MemberRef;
     const body = proposal.body as Record<string, unknown>;
-    const type = proposal.type as "message.posted" | "file.removed" | "turn.waiting" | "turn.ended" | "member.joined" | "member.removed" | "member.left" | typeof PIN_EVENT_TYPES[number];
+    const type = proposal.type as "message.posted" | "file.removed" | "floor.stopped" | "turn.waiting" | "turn.ended" | "member.joined" | "member.removed" | "member.left" | typeof PIN_EVENT_TYPES[number];
     const identity = this.#options.engine!.identity;
     void identity;
     // Who may speak through this engine: its own members only, and the signature must be this engine's.
@@ -1598,9 +1762,14 @@ export class GroupService implements BlobService {
       }
       const refusal = eventRejection(state, { type: kind, body, author } as never);
       if (refusal !== null) return reject(refusal);
-      const written = this.#store.append(groupId, current => current === null || current.deleted || eventRejection(current, { type: kind, body, author } as never) !== null ? [] : [{ eventId: proposal.eventId as string, author, at, sig: proposal.sig as string, event: { type: kind, body: body as never } }]);
+      const written = this.#store.append(groupId, (current, head) => {
+        if (current === null || current.deleted || eventRejection(current, { type: kind, body, author } as never) !== null) return [];
+        const logged: NewEvent = { eventId: proposal.eventId as string, author, at, sig: proposal.sig as string, event: { type: kind, body: body as never } };
+        return [logged, ...this.#kickoff(current, groupId, logged, head)];
+      });
       if (written.length === 0) return reject("not_permitted");
       this.#emit(accountId, written);
+      this.#startGrants(accountId, written);
       return { eventId: proposal.eventId, status: "logged", seq: written[0]!.seq };
     }
     if ((type as string) === "engine.advertised") {
@@ -1611,6 +1780,17 @@ export class GroupService implements BlobService {
       const written = this.#store.append(groupId, current => current === null || current.deleted ? [] : [{ eventId: proposal.eventId as string, author, at, sig: proposal.sig as string, event: { type: "engine.advertised", body: { engine } } }]);
       if (written.length === 0) return reject("not_member");
       this.#emit(accountId, written);
+      return { eventId: proposal.eventId, status: "logged", seq: written[0]!.seq };
+    }
+    if ((type as string) === "floor.stopped") {
+      // A person of a member engine pressed stop: logged as it was signed (the home adds nothing), then the turns still open on other engines end at once.
+      if (author.kind !== "human" || !Number.isSafeInteger(body.upToSeq) || Object.keys(body).some(key => key !== "upToSeq")) return reject("invalid_body");
+      const refusal = eventRejection(state, { type: "floor.stopped", body, author } as never);
+      if (refusal !== null) return reject(refusal);
+      const written = this.#store.append(groupId, current => current === null || current.deleted ? [] : [{ eventId: proposal.eventId as string, author, at, sig: proposal.sig as string, event: { type: "floor.stopped", body: { upToSeq: body.upToSeq as number } } }]);
+      if (written.length === 0) return reject("not_member");
+      this.#emit(accountId, written);
+      this.#afterStop(accountId, groupId);
       return { eventId: proposal.eventId, status: "logged", seq: written[0]!.seq };
     }
     if (type === "member.joined" || type === "member.removed" || type === "member.left") return this.#proposeMembership(groupId, engineId, state, { eventId: proposal.eventId, sig: proposal.sig }, author, body, type, accountId);
@@ -1656,7 +1836,8 @@ export class GroupService implements BlobService {
           const merged = !fresh ? [] : dedupeAgents([...mentionsInText(live, text), ...mentionsIn]).map(ref => ({ ownerAccountId: ref.ownerAccountId, agentId: ref.agentId }));
           // The signed body is kept exactly as the author made it; the home's own reading of the mentions decides who gets a turn.
           const posted: NewEvent = { eventId: proposal.eventId as string, author, at, sig: proposal.sig as string, event: { type: "message.posted", body: body as never } };
-          return [posted, ...this.#planTurns(live, groupId, head + 1, proposal.eventId as string, author, merged, proposal.eventId as string, head + 1)];
+          const planned = [posted, ...this.#planTurns(live, groupId, head + 1, proposal.eventId as string, author, merged, proposal.eventId as string, head + 1, fresh ? text : undefined)];
+          return fresh ? [...planned, ...this.#floorPlan(live, groupId, proposal.eventId as string, planned, head)] : planned;
         });
         this.#emit(accountId, written);
         this.#startGrants(accountId, written);
@@ -1702,8 +1883,12 @@ export class GroupService implements BlobService {
     }
     const detail = typeof body.detail === "string" ? Array.from(body.detail).slice(0, TURN_DETAIL_MAX_CHARS).join("") : undefined;
     void detail;
-    const written = this.#store.append(groupId, () => [{ eventId: proposal.eventId as string, author, at, sig: proposal.sig as string, event: { type: "turn.ended", body: { ...(body as never as Extract<GroupEvent, { type: "turn.ended" }>["body"]), ...(messageSeq === undefined ? {} : { messageSeq }) } } }]);
+    const written = this.#store.append(groupId, (current, head) => {
+      const ended: NewEvent = { eventId: proposal.eventId as string, author, at, sig: proposal.sig as string, event: { type: "turn.ended", body: { ...(body as never as Extract<GroupEvent, { type: "turn.ended" }>["body"]), ...(messageSeq === undefined ? {} : { messageSeq }) } } };
+      return current === null ? [ended] : [ended, ...this.#floorPlan(current, groupId, grant.body.chainId, [ended], head)];
+    });
     this.#emit(accountId, written);
+    this.#startGrants(accountId, written);
     this.#remoteOpen.delete(`${groupId}|${grant.seq}`);
     return { eventId: proposal.eventId, status: "logged", seq: written[0]!.seq };
   }
@@ -1728,7 +1913,7 @@ export class GroupService implements BlobService {
       if (body.agentKind !== undefined && body.agentKind !== "qca") return reject("invalid_body");
       if (handle !== handleBase(handle, "") || handle === "" || displayName.trim() === "" || displayName.length > 120) return reject("invalid_handle");
       if (hasAgent(state, member)) return reject("already_member");
-      if (new Set(handlesOf(this.#store.events(groupId)).values()).has(handle)) return reject("handle_taken", "That name is already used in the group; choose another.");
+      if (new Set(handlesOf(this.#store.events(groupId)).values()).has(handle) || isEveryoneToken(handle)) return reject("handle_taken", "That name is already used in the group; choose another.");
       if (state.members.length + 1 > GROUP_LIMITS.membersMax) return reject("member_limit");
       refuse({ type, body });
       out.push({ eventId: proposal.eventId, author, at, sig: proposal.sig, event: { type: "member.joined", body: body as never } });
@@ -1848,6 +2033,7 @@ export class GroupService implements BlobService {
       for (const result of results) if (result.eventId !== "") this.#store.removeOutbox(groupId, result.eventId);
     }
     for (const grant of openGrants(this.#store.events(groupId))) this.#enqueueTurn(accountId, grant);
+    this.#resumeOpen(accountId, groupId);
     this.#options.activity?.(accountId, { type: "group.changed", groupId });
   }
 

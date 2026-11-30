@@ -141,6 +141,14 @@ export function supportsGroupTakeover(meta: Meta): boolean {
   return meta?.capabilities?.groupTakeover === true && typeof meta.engine?.id === "string";
 }
 
+/**
+ * True when the server offers the `open` routing policy (with its `unbounded` variant) and `@all` (`groupOpenRouting`, SDK 1.4.25). Older engines reject
+ * the policy on create/update and ignore `@all` in text; see docs/group-open-routing-client-wiring.md.
+ */
+export function supportsGroupOpenRouting(meta: Meta): boolean {
+  return meta?.capabilities?.groupOpenRouting === true;
+}
+
 /** True when the server lets other people join groups (`groupInvitations`, SDK 1.4.22): invitations, roles, leaving, the owner's controls, presence. */
 export function supportsGroupInvitations(meta: Meta): boolean {
   return meta?.capabilities?.groupInvitations === true && typeof meta.engine?.id === "string";

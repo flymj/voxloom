@@ -407,8 +407,17 @@ export interface AccountEventsOptions {
   signal?: AbortSignal;
 }
 
-export type GroupRoutingPolicy = "mention_only" | "facilitator" | "single";
-export interface GroupRouting { policy: GroupRoutingPolicy; /** Exactly with the `facilitator` policy: the member Agent that answers unaddressed messages. */ facilitator?: AgentRef }
+/** `open` (SDK 1.4.25, `capabilities.groupOpenRouting`, see supportsGroupOpenRouting): a free conversation; every Agent hears a person's unaddressed message, one at a time, and decides by itself whether to speak. */
+export type GroupRoutingPolicy = "mention_only" | "facilitator" | "single" | "open";
+export interface GroupRouting {
+  policy: GroupRoutingPolicy;
+  /** Exactly with the `facilitator` policy: the member Agent that answers unaddressed messages. */
+  facilitator?: AgentRef;
+  /** SDK 1.4.25: only with `open` ("free for all"): the chain caps do not apply, the conversation runs until the Agents pass or a person posts. Each owner's own controls (mute, day budget) still apply. Absent: bounded. */
+  unbounded?: true;
+}
+/** Why a turn was granted. */
+export type GroupGrantReason = "mention" | "relay" | "routing.single" | "routing.facilitator" | "routing.open";
 export interface GroupChainSettings { /** Runs per chain (at most 12). */ maxRuns: number; /** Runs of one Agent per chain (at most 3). */ maxRunsPerAgent: number }
 /** How long a turn that needs its Agent's owner (an approval, a question) waits before it ends `failed` / `owner_timeout`. */
 export interface GroupWaitingSettings { /** 60 to 86400; default 1800. */ ownerTimeoutSeconds: number }
@@ -490,6 +499,8 @@ export interface GroupView extends GroupSummary {
   settings: GroupSettings;
   creator: { kind: "human"; accountId: string };
   members: GroupMember[];
+  /** SDK 1.4.25: `running` while a turn of the group is open (granted, not ended; a turn waiting for its owner included), else `quiet`. Show Stop while it is `running`. Absent from an older engine. */
+  floor?: "running" | "quiet";
   /** Turns granted and not yet ended ("Builder is thinking"). */
   activeTurns: GroupTurnInfo[];
   /** The active turns that wait for their owner right now, with the run to decide. Absent from an engine older than SDK 1.4.18. */
@@ -613,9 +624,11 @@ export type GroupEvent = GroupEventBase & (
   | { type: "message.posted"; body: { text: string; mentions: AgentRef[]; replyTo?: string; /** Reserved (a later phase). */ attachments?: GroupAttachment[]; /** SDK 1.4.22: sent without its content to a member who joined later (history `from_join`); `text` is then empty. Show a placeholder. */ redacted?: { bodyHash: string } } }
   /** SDK 1.4.21: an attachment was removed from message `messageSeq`; every replica deletes its blob. The message keeps its place (show a placeholder). */
   | { type: "file.removed"; body: { sha256: string; messageSeq: number } }
+  /** SDK 1.4.25 (`capabilities.groupOpenRouting`): a person pressed Stop (author: that person). Every chain begun before it grants nothing further and the open turns are cancelled (`turn.ended`, outcome `cancelled`, reason `stopped`). Routing is unchanged. */
+  | { type: "floor.stopped"; body: { upToSeq: number } }
   | { type: "message.edited"; body: { target: string; text: string } }
   | { type: "message.deleted"; body: { target: string } }
-  | { type: "turn.granted"; body: { agent: AgentRef; upToSeq: number; chainId: string; triggerSeq: number; reason: "mention" | "relay" | "routing.single" | "routing.facilitator" } }
+  | { type: "turn.granted"; body: { agent: AgentRef; upToSeq: number; chainId: string; triggerSeq: number; reason: GroupGrantReason } }
   /** The turn is parked until the Agent's owner decides (it stays active; `turn.ended` follows). No run id here: the owner's `GroupView.waiting` has it. After the decision the log shows nothing until `turn.ended`; the live `turn.typing` frame marks the resume. */
   | { type: "turn.waiting"; body: { agent: AgentRef; chainId: string; grantSeq: number; kind: GroupWaitKind } }
   /** SDK 1.4.20: an Agent proposes a fact for the room's pinboard; nothing is pinned until a person confirms (`pin.added`). `pinId` is the event's own id. */
@@ -879,6 +892,12 @@ export interface AgentBackend {
   removeGroupPerson?(groupId: string, accountId: string): Promise<{ group: GroupView; removed: GroupPeopleRemoved }>;
   /** The caller leaves with their Agents. On a member engine it is `pending` until the home logs it; then `link.closed` ends the link and the copy stays. */
   leaveGroup?(groupId: string): Promise<{ state: "left" | "pending"; eventId: string }>;
+  /**
+   * SDK 1.4.25 (`capabilities.groupOpenRouting`, see supportsGroupOpenRouting): any person who is a member says "enough". Nothing is granted any more for the chains
+   * begun before it, and the turns still open are cancelled. The routing is not changed. `stopped: false` and nothing written when the room was already quiet (on the
+   * group's home); from an engine that is not the home the stop is queued (`pending: true`, `seq: null`).
+   */
+  stopGroup?(groupId: string): Promise<{ stopped: boolean; seq: number | null; floor: "running" | "quiet"; pending?: true }>;
   /** The caller's own Agents, added or removed from any engine of the group (a member engine proposes to the home, attested by itself). */
   addMyGroupAgents?(groupId: string, agents: AgentRef[]): Promise<{ state: "added" | "pending"; group: GroupView }>;
   removeMyGroupAgent?(groupId: string, agent: AgentRef): Promise<{ state: "removed" | "pending"; group: GroupView }>;
