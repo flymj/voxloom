@@ -58,7 +58,7 @@ import { LOOPBACK_ORIGIN } from "../config/model-proxy-contract.ts";
 import type { PrivateModelGrant } from "../admin/llm-proxy.ts";
 import { resolvePrivateModelUpstream, type PrivateModelApiFormat, type PrivateModelRoute } from "../accounts/private-model-route.ts";
 import { log } from "../observability/logger.ts";
-import { LinkChannel, bunLinkSocketHandlers, type MethodContext } from "./link-channel.ts";
+import { DEFAULT_HEARTBEAT_TIMEOUT_MS, LinkChannel, bunLinkSocketHandlers, type MethodContext } from "./link-channel.ts";
 import { LinkError, MAX_FRAME_BYTES, type LinkErrorCode } from "./link-protocol.ts";
 import { personalKnowledgeGrantSchema, type PersonalKnowledgeGrant } from "./knowledge.ts";
 import { mcpRunGrantSchema, type McpRunGrant } from "./mcp-mount.ts";
@@ -750,7 +750,7 @@ export async function startExecutorLinkServer(options: ExecutorLinkServerOptions
 
   let current: Session | null = null;
   const tombstones = new Map<string, "executor_disconnected">();
-  const heartbeat = options.heartbeat ?? { intervalMs: 5000, missLimit: 3 };
+  const heartbeat = options.heartbeat ?? { intervalMs: 5_000, missLimit: DEFAULT_HEARTBEAT_TIMEOUT_MS / 5_000 };
   const followupProbes = new WeakMap<Session, Promise<boolean>>();
   const followupBindings = new WeakMap<RunEntry, { inputs: Map<string, string>; routed?: (route: FollowupRoute) => Promise<void> }>();
   const port = options.parentPort;

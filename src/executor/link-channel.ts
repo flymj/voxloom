@@ -118,6 +118,7 @@ interface Outgoing {
 }
 
 const MAX_TIMER_MS = 2 ** 31 - 1;
+export const DEFAULT_HEARTBEAT_TIMEOUT_MS = 30_000;
 
 function armDeadline(deadlineAt: number, fire: () => void): () => void {
   let handle: ReturnType<typeof setTimeout> | undefined;
@@ -433,8 +434,8 @@ export class LinkChannel {
 
   // ---------------------------------------------------------- heartbeat
 
-  /** Sends ping every intervalMs; closes with link_heartbeat_lost after missLimit unanswered pings. */
-  startHeartbeat(intervalMs: number, missLimit: number): () => void {
+  /** Retries each probe every intervalMs; closes after missLimit consecutive intervals without a pong. */
+  startHeartbeat(intervalMs: number, missLimit = Math.ceil(DEFAULT_HEARTBEAT_TIMEOUT_MS / intervalMs)): () => void {
     if (this.isClosedFlag) throw new LinkError("link_closed");
     if (!this.isReady) throw new LinkError("link_not_ready");
     this.stopHeartbeatFn?.();
@@ -454,9 +455,10 @@ export class LinkChannel {
           this.shutdown("link_heartbeat_lost", true);
           return;
         }
-        return;
+      } else {
+        n += 1;
       }
-      n += 1;
+      // Keep the nonce across retries so a delayed pong can still settle this probe.
       if (this.trySend({ type: "ping", n })) awaiting = true;
     }, intervalMs);
     const stop = () => {

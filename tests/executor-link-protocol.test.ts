@@ -135,6 +135,7 @@ function makePair(
   options: {
     chunk?: number;
     pongDelayMs?: number;
+    dropFirstPong?: boolean;
     clientSecret?: string;
     server?: Partial<LinkChannelOptions>;
     client?: Partial<LinkChannelOptions>;
@@ -142,17 +143,31 @@ function makePair(
 ): Pair {
   const wire: Uint8Array[] = [];
   let muted = false;
+  let dropFirstPong = options.dropFirstPong;
   const serverClosed: string[] = [];
   const clientClosed: string[] = [];
   const holder: { server?: LinkChannel; client?: LinkChannel } = {};
   const deliver = (target: "server" | "client", bytes: Uint8Array) => {
     wire.push(bytes.slice());
     if (muted) return;
+    let isPong = false;
+    if (target === "server" && (dropFirstPong || options.pongDelayMs !== undefined)) {
+      const decoder = new FrameDecoder();
+      decoder.push(bytes);
+      isPong = decoder.next()?.type === "pong";
+    }
+    if (isPong && dropFirstPong) {
+      dropFirstPong = false;
+      return;
+    }
     const step = options.chunk ?? bytes.length;
     for (let i = 0; i < bytes.length; i += step) {
       const piece = bytes.slice(i, i + step);
-      const isPong=target==='server' && options.pongDelayMs!==undefined && (()=>{try{return JSON.parse(Buffer.from(bytes).subarray(4).toString()).type==='pong';}catch{return false;}})();
-      if(isPong)setTimeout(()=>holder[target]?.receive(piece),options.pongDelayMs);else queueMicrotask(() => holder[target]?.receive(piece));
+      if (isPong && options.pongDelayMs !== undefined) {
+        setTimeout(() => holder[target]?.receive(piece), options.pongDelayMs);
+      } else {
+        queueMicrotask(() => holder[target]?.receive(piece));
+      }
     }
   };
   const transport = (target: "server" | "client"): LinkTransport => ({
@@ -821,6 +836,13 @@ test("heartbeat: a responsive peer keeps the link open", async () => {
 test('heartbeat accepts a valid pong delayed beyond one interval',async()=>{
  const pair=await pairOf({pongDelayMs:15});pair.server.startHeartbeat(10,3);await tick(120);expect(pair.server.isClosed).toBe(false);
 });
+test("heartbeat retries a dropped pong without closing the link", async () => {
+  const pair = await pairOf({ dropFirstPong: true });
+  pair.server.startHeartbeat(10, 5);
+  await tick(120);
+  expect(pair.server.isClosed).toBe(false);
+});
+
 test('heartbeat ignores unrelated pong nonces',async()=>{
  const pair=await pairOf();pair.mute();pair.server.startHeartbeat(10,3);const timer=setInterval(()=>pair.server.receive(encodeMessage({type:'pong',n:999})),5);try{await tick(70);expect(pair.server.closeCode).toBe('link_heartbeat_lost');}finally{clearInterval(timer);}
 });
