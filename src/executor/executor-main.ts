@@ -1355,7 +1355,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
     if (connected === null || channel === null) return fatal("executor_link_unavailable", EXECUTOR_EXIT.linkUnavailable);
     const live: LinkChannel = channel;
     try { await live.ready; } catch { return fatal("executor_link_unavailable", EXECUTOR_EXIT.linkUnavailable); }
-    live.startHeartbeat(2_000, 3);
+    live.startHeartbeat(2_000);
     // Fetched on every start (and on every reconnect), before the Runtime reads its model config.
     try {
       writeModelConfig(paths, linkSchemas.modelConfig.parse(await live.call(PARENT_METHODS.modelConfig, {}, { result: linkSchemas.modelConfig })));
@@ -1422,7 +1422,7 @@ export async function runAgentExecutor(argv: readonly string[]): Promise<number>
           if (handshake === "signal") { try { attempt.close(); } catch { /* gone */ } return { kind: "signal" }; }
           if (handshake === "ready") {
             try {
-              attempt.startHeartbeat(2_000, 3);
+              attempt.startHeartbeat(2_000);
               // Adopt before the config fetch: the parent may dispatch as soon as the handshake is done.
               channel = attempt;
               try { writeModelConfig(paths, linkSchemas.modelConfig.parse(await attempt.call(PARENT_METHODS.modelConfig, {}, { result: linkSchemas.modelConfig }))); }

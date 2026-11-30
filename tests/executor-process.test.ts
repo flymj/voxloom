@@ -255,17 +255,22 @@ describe("agent-executor process", () => {
     await expect(parent.recoverFollowup!(started.runtimeRunId, { id: "absent", text: "New task" })).rejects.toThrow();
   }, 120_000);
 
-  test("an ordinary scheduling pause does not disconnect a healthy executor", async () => {
-    const f = await fixture({ script: [] });
+  test("an in-flight run survives an executor scheduling pause beyond the old heartbeat window", async () => {
+    const slow = { hold: true };
+    const f = await fixture({ script: [], slow });
+    const started = await f.server.dispatchRun({ input: f.input(), personal: null });
+    await until(() => f.llm.log.requests > 0);
     process.kill(f.proc!.pid, "SIGSTOP");
-    const pending = f.server.dispatchRun({ input: f.input(), personal: null }).then(
-      (started) => ({ started }),
-      (error: unknown) => ({ error }),
-    );
-    try { await tick(900); } finally { process.kill(f.proc!.pid, "SIGCONT"); }
-    const result = await pending;
-    if ("error" in result) throw result.error;
-    expect((await finalOf(f, result.started.runRef)).status).toBe("completed");
+    try {
+      // Allow for the phase of the old 5 s parent heartbeat plus its 15 s timeout.
+      await tick(21_000);
+    } finally {
+      process.kill(f.proc!.pid, "SIGCONT");
+      slow.hold = false;
+    }
+    expect(f.server.isLive()).toBe(true);
+    expect((await finalOf(f, started.runRef)).status).toBe("completed");
+    expect(f.stderr.text).not.toContain("executor_link_lost; reconnecting");
   }, 120_000);
 
   test("step trace: the executor reports its own and the Runtime's steps for the run, all before the result, with no root path or token", async () => {
