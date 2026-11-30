@@ -2,7 +2,7 @@
 // `ready`, live frames passed on without moving the cursor, the end after `group.deleted`, final and retried errors). A scripted fetch
 // stands in for the server; no VoxLoom code is involved.
 import { expect, test } from "bun:test";
-import { AgentApiError, createAgentClient, supportsGroups, type GroupEvent, type GroupStreamMessage, type GroupSummary, type GroupView, type Meta } from "../sdk/agent-client/src/index.ts";
+import { AgentApiError, createAgentClient, GROUP_EVENT_TYPES, GROUP_EVERYONE_TOKENS, GROUP_GRANT_REASONS, GROUP_ROUTING_POLICIES, supportsGroupOpenRouting, supportsGroups, type GroupEvent, type GroupRouting, type GroupStreamMessage, type GroupSummary, type GroupView, type Meta } from "../sdk/agent-client/src/index.ts";
 
 const G = "01HZZZZZZZZZZZZZZZZZZZZZZZ";
 const logged = (seq: number, type: string, body: Record<string, unknown> = {}): string =>
@@ -133,4 +133,20 @@ test("abort stops the stream with the abort error", async () => {
   const reading = (async () => { for await (const message of client.groupEvents!(G, { signal: controller.signal })) { seen.push(message.type); controller.abort(); } })();
   await expect(reading).rejects.toBeDefined();
   expect(seen).toEqual(["ready"]);
+});
+
+test("open routing (SDK 1.4.25): the capability, the values, the routing shape, and Stop's request", async () => {
+  expect(supportsGroupOpenRouting({ capabilities: { groupOpenRouting: true } } as unknown as Meta)).toBe(true);
+  expect(supportsGroupOpenRouting({ capabilities: { groups: true } } as unknown as Meta)).toBe(false);
+  expect(supportsGroupOpenRouting(null as unknown as Meta)).toBe(false);
+  expect([...GROUP_ROUTING_POLICIES]).toContain("open");
+  expect([...GROUP_GRANT_REASONS]).toEqual(["mention", "relay", "routing.facilitator", "routing.open", "routing.single"]);
+  expect([...GROUP_EVENT_TYPES]).toContain("floor.stopped");
+  expect([...GROUP_EVERYONE_TOKENS]).toEqual(["all", "everyone", "所有人", "全体成员"]);
+  const routing: GroupRouting = { policy: "open", unbounded: true };
+  const { client, requests } = scripted([{ body: JSON.stringify({ group: { groupId: G } }) }, { body: JSON.stringify({ stopped: true, seq: 9, floor: "running" }) }]);
+  await client.updateGroup!(G, { routing });
+  expect(requests[0]).toMatchObject({ method: "PATCH", body: { routing: { policy: "open", unbounded: true } } });
+  expect(await client.stopGroup!(G)).toEqual({ stopped: true, seq: 9, floor: "running" });
+  expect(requests[1]).toMatchObject({ method: "POST", url: `http://127.0.0.1:1/api/agent/v1/groups/${G}/stop`, body: {} });
 });

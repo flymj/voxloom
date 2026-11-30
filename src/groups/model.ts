@@ -32,7 +32,11 @@ export const GROUP_LIMITS = {
   groupsPerAccountMax: 200,
 } as const;
 
-export const ROUTING_POLICIES = ["mention_only", "facilitator", "single"] as const;
+/**
+ * `open` ("free conversation", `capabilities.groupOpenRouting`): a person's message that mentions nobody is heard by every Agent, one at a time, and each
+ * decides by itself whether to answer (NO_REPLY is normal). See `nextOpenTurn` in rules.ts.
+ */
+export const ROUTING_POLICIES = ["mention_only", "facilitator", "single", "open"] as const;
 export type RoutingPolicy = typeof ROUTING_POLICIES[number];
 
 export interface AgentRef { ownerAccountId: string; agentId: string }
@@ -51,7 +55,16 @@ export interface EngineKey { id: string; publicKey: string; /** G6: where the ot
 export interface EngineLink { scope: "public" | "person"; origin: string; certPin?: string }
 export const ENGINE_LINK_SCOPES = ["public", "person"] as const;
 
-export interface GroupRouting { policy: RoutingPolicy; /** The Agent that answers unaddressed messages; present exactly when `policy` is `facilitator`. */ facilitator?: AgentRef }
+export interface GroupRouting {
+  policy: RoutingPolicy;
+  /** The Agent that answers unaddressed messages; present exactly when `policy` is `facilitator`. */
+  facilitator?: AgentRef;
+  /**
+   * Only with `policy: "open"` ("free for all", `capabilities.groupOpenRouting`): the chain caps (`settings.chain`) do not apply to the turns of an open chain,
+   * so the conversation runs until the Agents have nothing more to say or a person posts. Each owner's own controls (mute, day budget) still apply. Absent: bounded.
+   */
+  unbounded?: true;
+}
 export interface ChainSettings {
   /** Runs per chain; at most {@link CHAIN_RUNS} (the shared cap), default that. */
   maxRuns: number;
@@ -135,7 +148,7 @@ export interface Mention { ownerAccountId: string; agentId: string }
 export type WaitKind = "approval" | "input" | "draft";
 export type TurnOutcome = "replied" | "silent" | "failed" | "unavailable" | "cancelled";
 /** Why a turn was granted. */
-export type GrantReason = "mention" | "relay" | "routing.single" | "routing.facilitator";
+export type GrantReason = "mention" | "relay" | "routing.single" | "routing.facilitator" | "routing.open";
 
 interface EventBase {
   groupId: string;
@@ -209,6 +222,12 @@ export type GroupEventBody =
   /** G4: the poster (or, for an Agent's message, its owner) or an admin removes an attachment of message `messageSeq`; every replica deletes the blob it holds. The message keeps a placeholder. */
   | { type: "file.removed"; body: { sha256: string; messageSeq: number } }
   | { type: "message.deleted"; body: { target: string } }
+  /**
+   * A person stopped the conversation (`POST /groups/:id/stop`, `capabilities.groupOpenRouting`): every chain whose root is older than this event grants nothing
+   * further (no open turn, no relay), and the turns still open are cancelled. Authored by a human member; routing is not changed. `upToSeq` is the head the
+   * person saw (informational: the event's own position decides). An engine that does not know the type folds it as a no-op.
+   */
+  | { type: "floor.stopped"; body: { upToSeq: number } }
   | { type: "turn.granted"; body: { agent: AgentRef; upToSeq: number; chainId: string; triggerSeq: number; reason: GrantReason } }
   /** The turn is parked until the Agent's owner decides or answers. Carries no run id: that is shown to the owner only (`GroupView.waiting`). The turn stays open (no new grant, the caps count it once) until `turn.ended`. */
   | { type: "turn.waiting"; body: { agent: AgentRef; chainId: string; grantSeq: number; kind: WaitKind } }
@@ -237,7 +256,7 @@ export type GroupEventBody =
 
 export type GroupEvent = EventBase & GroupEventBody;
 export type GroupEventType = GroupEvent["type"];
-export const EVENT_TYPES: readonly GroupEventType[] = ["group.created", "group.deleted", "settings.changed", "member.joined", "member.left", "member.removed", "member.invited", "member.declined", "invitation.revoked", "role.changed", "message.posted", "message.edited", "message.deleted", "file.removed", "turn.granted", "turn.waiting", "turn.ended", "home.moved", "home.term", "engine.advertised", "tail.resolved", "message.expired", "pin.proposed", "pin.added", "pin.rejected", "pin.removed"];
+export const EVENT_TYPES: readonly GroupEventType[] = ["group.created", "group.deleted", "settings.changed", "member.joined", "member.left", "member.removed", "member.invited", "member.declined", "invitation.revoked", "role.changed", "message.posted", "message.edited", "message.deleted", "file.removed", "floor.stopped", "turn.granted", "turn.waiting", "turn.ended", "home.moved", "home.term", "engine.advertised", "tail.resolved", "message.expired", "pin.proposed", "pin.added", "pin.rejected", "pin.removed"];
 /** Named by the design, not produced in G1; a client must ignore a type it does not know. */
 export const RESERVED_EVENT_TYPES = ["reaction.set"] as const;
 

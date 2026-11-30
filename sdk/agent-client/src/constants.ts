@@ -34,7 +34,7 @@ export const BUNDLE_KNOWLEDGE_MODES = ["none", "describe"] as const;
  */
 export const CLIENT_ERROR_CODES = ["unsupported"] as const;
 /** Group chat (`capabilities.groups`): what the server's contract lists. A client ignores a type it does not know. */
-export const GROUP_EVENT_TYPES = ["engine.advertised", "file.removed", "group.created", "group.deleted", "home.moved", "home.term", "invitation.revoked", "member.declined", "member.invited", "member.joined", "member.left", "member.removed", "message.deleted", "message.edited", "message.expired", "message.posted", "pin.added", "pin.proposed", "pin.rejected", "pin.removed", "role.changed", "settings.changed", "tail.resolved", "turn.ended", "turn.granted", "turn.waiting"] as const;
+export const GROUP_EVENT_TYPES = ["engine.advertised", "file.removed", "floor.stopped", "group.created", "group.deleted", "home.moved", "home.term", "invitation.revoked", "member.declined", "member.invited", "member.joined", "member.left", "member.removed", "message.deleted", "message.edited", "message.expired", "message.posted", "pin.added", "pin.proposed", "pin.rejected", "pin.removed", "role.changed", "settings.changed", "tail.resolved", "turn.ended", "turn.granted", "turn.waiting"] as const;
 /** Named by the design, not produced by this version. */
 export const GROUP_RESERVED_EVENT_TYPES = ["reaction.set"] as const;
 /** Group files (`capabilities.groupFiles`, SDK 1.4.21): the values the server's contract lists. */
@@ -59,7 +59,14 @@ export const GROUP_HISTORIES = ["all", "from_join"] as const;
 export const GROUP_PRESENCE_TTL_SECONDS = { default: 60, min: 5, max: 300 } as const;
 /** Frames that exist only on the wire (no id, never replayed). */
 export const GROUP_LIVE_FRAME_TYPES = ["link.closed", "message.delta", "presence.changed", "term.changed", "turn.typing"] as const;
-export const GROUP_ROUTING_POLICIES = ["facilitator", "mention_only", "single"] as const;
+export const GROUP_ROUTING_POLICIES = ["facilitator", "mention_only", "open", "single"] as const;
+/** Why a turn was granted (`turn.granted.body.reason`). `routing.open` (SDK 1.4.25, `capabilities.groupOpenRouting`): a free conversation, one Agent at a time. */
+export const GROUP_GRANT_REASONS = ["mention", "relay", "routing.facilitator", "routing.open", "routing.single"] as const;
+/**
+ * `@all` (SDK 1.4.25, `capabilities.groupOpenRouting`): in a PERSON's message these words (the ASCII ones in any case) address every member Agent; in an Agent's
+ * message they do nothing. Offer exactly these in the composer. A member whose handle is one of them keeps it (the word then means only that member).
+ */
+export const GROUP_EVERYONE_TOKENS = ["all", "everyone", "所有人", "全体成员"] as const;
 /** What a waiting turn waits its Agent's owner for (`turn.waiting.body.kind`, `GroupView.waiting[].kind`). */
 export const GROUP_WAIT_KINDS = ["approval", "draft", "input"] as const;
 export const GROUP_TURN_OUTCOMES = ["cancelled", "failed", "replied", "silent", "unavailable"] as const;

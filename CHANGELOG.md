@@ -10,6 +10,21 @@ when `--notes` is omitted.
 
 - Update the FlyClaw Runtime release pin to `0578f861`.
 
+### Group chat: free conversation, free for all, `@all`, Stop (`capabilities.groupOpenRouting`, SDK 1.4.25)
+
+- New routing policy `open` ("free conversation"): a person's message that mentions nobody is heard by every Agent, one at a time (deterministic rotating
+  order, each turn has read the earlier replies); each Agent decides by itself whether to speak (`NO_REPLY` is normal) and a skipped Agent writes nothing.
+  Turns carry the new grant reason `routing.open`. Chain caps apply (silent turns count). `routing.unbounded: true` ("free for all", only with `open`) lifts the
+  caps for the open chain and its relays; each owner's own controls (mute, daily budget, `ask_me`, offline) still apply.
+- Switching a group TO `open` kicks the discussion off from the newest message (written with the settings change); switching away ends it.
+- `@all`, `@everyone`, `@所有人`, `@全体成员` in a person's message address every member Agent (reason `mention`, normal caps, every policy). An Agent's `@all` does
+  nothing. These words are reserved as handles for new members (a member that already has one keeps it and the word means only that member).
+- `POST /groups/:id/stop` (`stopGroup`): any person member ends the running conversation. New event `floor.stopped`; open turns end `cancelled` / `stopped`;
+  routing is unchanged. `GroupView.floor` (`running` | `quiet`).
+- A person's message that addresses Agents (mention or `@all`) is not an open chain root and ends the older open chain: "@all that's enough" stops a free-for-all.
+- SDK 1.4.25: `GroupRoutingPolicy` + `open`, `GroupRouting.unbounded`, `GroupGrantReason`, `floor.stopped`, `GroupView.floor`, `GROUP_EVERYONE_TOKENS`,
+  `GROUP_GRANT_REASONS`, `stopGroup`, `supportsGroupOpenRouting`. Wiring: `docs/group-open-routing-client-wiring.md`.
+
 ## 0.1.7 - 2026-11-27
 
 - Update the FlyClaw Runtime release pin to `077e99fa`.

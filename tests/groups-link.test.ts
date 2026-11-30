@@ -441,3 +441,59 @@ test("pins replicate: an Agent of the other engine proposes (signed by that engi
   // The home refuses what the rules refuse: a proposal for a board that has a pin of that id, or an author that is not a member of the engine.
   expect(b.service.proposePin(groupId, BUILDER, { text: "builder lives on A", sources: [], grantSeq: 6 })).toEqual({ status: "rejected", reason: "not_member" });
 });
+
+test("open routing across engines: an Agent on the member engine takes an open turn on its own copy, its reply and end come back signed, and the home grants the next Agent after them", async () => {
+  const { a, b, groupId } = await pair((agent, input) => agent === "scribe" && !input.includes("Scribe has a thought") ? "Scribe has a thought" : "NO_REPLY");
+  await until(() => b.store.head(groupId) === a.store.head(groupId));
+  a.service.patch(people.a, groupId, { routing: { policy: "open" } });
+  a.service.post(people.a, groupId, { eventId: "evt-open-0001", text: "what do you all think about lunch?" });
+  await until(() => a.store.events(groupId).filter(event => event.type === "turn.granted").length >= 2 && a.store.events(groupId).some(event => event.type === "message.posted" && event.author.kind === "agent") && !a.service.get(people.a, groupId).activeTurns.length);
+  await until(() => same(a, b, groupId));
+  const events = a.store.events(groupId);
+  const grants = events.filter((event): event is Extract<GroupEvent, { type: "turn.granted" }> => event.type === "turn.granted");
+  expect(grants.every(grant => grant.body.reason === "routing.open" && grant.body.chainId === "evt-open-0001")).toBe(true);
+  expect(new Set(grants.map(grant => grant.body.agent.agentId))).toEqual(new Set(["builder", "scribe"])); // both Agents heard it (the order is the hash's)
+  // Scribe (on B) ran on B's copy with the free-conversation wording, and its reply is signed by B
+  const scribeRun = b.started.find(item => item.agent === "scribe")!;
+  expect(scribeRun.input).toContain("This room is a free conversation");
+  const reply = events.find(event => event.type === "message.posted" && event.author.kind === "agent" && event.author.agentId === "scribe")!;
+  expect(reply).toMatchObject({ author: { engineId: b.identity.id }, body: { text: "Scribe has a thought" } });
+  // after the replica's end, the home granted the Agent that had not heard the reply (the other engine's Builder, or Scribe's own start of the chain)
+  const end = events.find(event => event.type === "turn.ended" && event.body.agent.agentId === "scribe" && event.body.outcome === "replied")!;
+  const next = events.find(event => event.type === "turn.granted" && event.seq > end.seq);
+  expect(next).toBeDefined();
+  expect(next!.seq).toBe(end.seq + 1); // written in the same batch as the end the home sequenced
+  expect(a.service.get(people.a, groupId).floor).toBe("quiet");
+  for (const event of events) expect(verifyLoggedEvent(foldGroup(events.filter(item => item.seq < event.seq)), event)).toEqual({ ok: true });
+});
+
+test("a stop pressed on the member engine is a signed proposal: the home logs it, both copies fold the same, and the next message starts normally", async () => {
+  const { a, b, groupId } = await pair((agent) => agent === "builder" ? "NO_REPLY" : "NO_REPLY");
+  await until(() => b.store.head(groupId) === a.store.head(groupId));
+  const answer = b.service.stop(people.b, groupId);
+  expect(answer).toMatchObject({ stopped: true, seq: null, pending: true });
+  await until(() => a.store.events(groupId).some(event => event.type === "floor.stopped"));
+  await until(() => same(a, b, groupId));
+  const stop = a.store.events(groupId).find(event => event.type === "floor.stopped")!;
+  expect(stop).toMatchObject({ author: { kind: "human", accountId: people.b, engineId: b.identity.id } });
+  expect(verifyLoggedEvent(foldGroup(a.store.events(groupId).filter(item => item.seq < stop.seq)), stop)).toEqual({ ok: true });
+  // routing is untouched and a later mention works
+  a.service.post(people.a, groupId, { eventId: "evt-after-stop-0001", text: "@Scribe hello again" });
+  await until(() => a.store.events(groupId).some(event => event.type === "turn.ended"));
+  expect(a.store.events(groupId).filter(event => event.type === "turn.granted")).toHaveLength(1);
+});
+
+test("an admin on the member engine switches the group to open: the home logs the change and the kick-off grant in one batch", async () => {
+  const { a, b, groupId } = await pair(() => "NO_REPLY");
+  await until(() => b.store.head(groupId) === a.store.head(groupId));
+  a.service.post(people.a, groupId, { eventId: "evt-before-open-01", text: "hello everybody" });
+  await until(() => same(a, b, groupId));
+  b.service.patch(people.b, groupId, { routing: { policy: "open" } });
+  await until(() => a.store.events(groupId).filter(event => event.type === "turn.granted").length >= 2 && !a.service.get(people.a, groupId).activeTurns.length);
+  const events = a.store.events(groupId);
+  const change = events.find(event => event.type === "settings.changed" && event.body.routing?.policy === "open")!;
+  const first = events.find(event => event.type === "turn.granted")!;
+  expect(first.seq).toBe(change.seq + 1);
+  expect(first).toMatchObject({ body: { reason: "routing.open", chainId: change.eventId } });
+  await until(() => same(a, b, groupId));
+});

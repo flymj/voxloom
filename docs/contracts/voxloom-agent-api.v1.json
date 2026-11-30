@@ -252,6 +252,7 @@
     "files": true,
     "groupFiles": true,
     "groupMemory": true,
+    "groupOpenRouting": true,
     "groups": true,
     "hostApprovals": true,
     "imagegen": true,
@@ -1269,6 +1270,7 @@
     "eventTypes": [
       "engine.advertised",
       "file.removed",
+      "floor.stopped",
       "group.created",
       "group.deleted",
       "home.moved",
@@ -1294,10 +1296,17 @@
       "turn.granted",
       "turn.waiting"
     ],
+    "everyoneTokens": [
+      "all",
+      "everyone",
+      "所有人",
+      "全体成员"
+    ],
     "grantReasons": [
       "mention",
       "relay",
       "routing.facilitator",
+      "routing.open",
       "routing.single"
     ],
     "keepaliveMs": 20000,
@@ -1523,6 +1532,7 @@
       "not_self",
       "not_system",
       "offset_mismatch",
+      "open_needs_agent",
       "pending_not_found",
       "person_link_bad_signature",
       "person_link_malformed",
@@ -1556,6 +1566,7 @@
       "token_refused",
       "too_many_attachments",
       "type_not_proposable",
+      "unbounded_needs_open",
       "unknown_engine",
       "unknown_mention",
       "unknown_reply_target",
@@ -1570,9 +1581,14 @@
       "admin",
       "member"
     ],
+    "routingOptionalKeys": [
+      "facilitator",
+      "unbounded"
+    ],
     "routingPolicies": [
       "facilitator",
       "mention_only",
+      "open",
       "single"
     ],
     "settingsKeys": [
@@ -1648,7 +1664,8 @@
       "start_failed",
       "timeout",
       "waiting_for_approval",
-      "waiting_for_input"
+      "waiting_for_input",
+      "stopped"
     ],
     "viewKeys": [
       "activeTurns",
@@ -1657,6 +1674,7 @@
       "creator",
       "fileUsage",
       "files",
+      "floor",
       "groupId",
       "headSeq",
       "home",
@@ -2185,6 +2203,11 @@
     {
       "method": "POST",
       "path": "/groups/:id/read",
+      "auth": true
+    },
+    {
+      "method": "POST",
+      "path": "/groups/:id/stop",
       "auth": true
     },
     {

@@ -141,6 +141,14 @@ export class GroupStore {
     const row = this.#db.query("SELECT * FROM group_events WHERE group_id=? AND seq=?").get(groupId, seq) as EventRow | null;
     return row === null ? null : toEvent(row);
   }
+  /** The seq of the newest message before `seq` (null when there is none): the floor a switch to `open` hands to the Agents. */
+  latestMessageBefore(groupId: string, seq: number): number | null {
+    return (this.#db.query("SELECT MAX(seq) AS seq FROM group_events WHERE group_id=? AND type='message.posted' AND seq<?").get(groupId, seq) as { seq: number | null }).seq;
+  }
+  /** The seq of the newest `floor.stopped` (0 when nobody ever stopped the group). */
+  lastStopSeq(groupId: string): number {
+    return (this.#db.query("SELECT MAX(seq) AS seq FROM group_events WHERE group_id=? AND type='floor.stopped'").get(groupId) as { seq: number | null }).seq ?? 0;
+  }
   byEventId(groupId: string, eventId: string): GroupEvent | null {
     const row = this.#db.query("SELECT * FROM group_events WHERE group_id=? AND event_id=?").get(groupId, eventId) as EventRow | null;
     return row === null ? null : toEvent(row);
