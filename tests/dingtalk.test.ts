@@ -768,6 +768,51 @@ test("creates one non-streaming finalized card with a stable provider identity",
   });
 });
 
+test("group card delivery mentions the asking user only when a display name is known", async () => {
+  const server = fakeTransport({
+    "/v1.0/card/instances": { payload: { success: true } },
+    "/v1.0/card/instances/deliver": {
+      payload: { success: true, result: [{ success: true }] },
+    },
+    "/v1.0/card/streaming": { payload: { success: true, result: true } },
+  });
+  const api = new DingTalkOpenApi(server.transport);
+  const base = {
+    accessToken: "access-token",
+    robotCode: "robot-1",
+    templateId: "template-1",
+    contentKey: "content",
+    content: "第一段",
+    title: "群回答",
+    feedbackEnabled: true,
+  };
+  await api.createStream({ ...base, conversationId: "cid-group-1", conversationKind: "group", senderId: "staff-1", senderDisplayName: "张三", streamId: "stream-at-1" });
+  await api.createStream({ ...base, conversationId: "cid-direct-1", conversationKind: "direct", senderId: "staff-1", senderDisplayName: "张三", streamId: "stream-at-2" });
+  await api.createStream({ ...base, conversationId: "cid-group-1", conversationKind: "group", senderId: "staff-1", streamId: "stream-at-3" });
+  await api.deliverTaskCard!({ accessToken: "access-token", streamId: "stream-at-4", userId: "staff-1", senderDisplayName: "张三", robotCode: "robot-1", groupConversationId: "cid-group-1" });
+  await api.sendFinalizedCard({
+    accessToken: "access-token",
+    robotCode: "robot-1",
+    conversationId: "cid-group-1",
+    conversationKind: "group",
+    senderId: "staff-1",
+    senderDisplayName: "张三",
+    responseId: "delivery-at-1",
+    templateId: "template-1",
+    contentKey: "content",
+    presentation: { kind: "text", text: "结论", format: "markdown" },
+  });
+  const delivers = server.requests
+    .filter((request) => request.url === "https://api.dingtalk.com/v1.0/card/instances/deliver")
+    .map((request) => request.body as Record<string, any>);
+  expect(delivers).toHaveLength(5);
+  expect(delivers[0]!.imGroupOpenDeliverModel.atUserIds).toEqual({ "staff-1": "张三" });
+  expect(delivers[1]!.imRobotOpenDeliverModel).not.toHaveProperty("atUserIds");
+  expect(delivers[2]!.imGroupOpenDeliverModel).not.toHaveProperty("atUserIds");
+  expect(delivers[3]!.imGroupOpenDeliverModel.atUserIds).toEqual({ "staff-1": "张三" });
+  expect(delivers[4]!.imGroupOpenDeliverModel.atUserIds).toEqual({ "staff-1": "张三" });
+});
+
 test("preserves permanent card-send classification without sampleText fallback", async () => {
   const client = new FakeStreamClient();
   let sampleCalls = 0;

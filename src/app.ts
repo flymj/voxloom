@@ -194,6 +194,7 @@ export function createAppStreamDeliveryPump(options: Omit<StreamDeliveryPumpPort
     "channel.stream_timeout": { title: "任务卡片投递超时", code: "send_timeout" },
     "channel.stream_fallback_visibility_failed": { title: "流式回退可见性复核失败", code: "stream_visibility_failed" },
     "channel.stream_fallback_failed": { title: "流式通道回退成品消息失败", code: "send_rejected" },
+    "channel.stream_abandoned_finalize_failed": { title: "遗弃卡片终结更新失败", code: "send_rejected" },
   };
   const safeCodes = new Set<string>([...CHANNEL_DELIVERY_CODES, "send_rejected", "send_timeout"]);
   // Serve writes only fixed delivery diagnostics into the same task trace the owner's Console reads.

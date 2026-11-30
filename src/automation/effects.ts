@@ -89,6 +89,7 @@ export class RoutineEffects {
         await this.#channels.send({
           ...target,
           senderId: request.senderId,
+          senderDisplayName: request.senderDisplayName,
           inboundTransportEventId: `routine-confirm:${request.requestId}`,
           replyToMessageId: null,
         }, { format: "markdown", text });

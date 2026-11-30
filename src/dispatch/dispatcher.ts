@@ -831,6 +831,7 @@ export class Dispatcher {
           conversationId: outbound.conversationId,
           conversationKind: inbox.event.conversationKind,
           senderId: inbox.event.senderId,
+          senderDisplayName: inbox.event.senderDisplayName,
           inboundTransportEventId: outbound.inboundTransportEventId,
         },
         outbound.body,

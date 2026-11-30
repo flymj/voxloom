@@ -178,7 +178,7 @@ test("background foreground lanes let another installation answer while one is s
   expect(fastCompleted).toBe(true);
   expect(
     fixture.channel.updates.some(
-      (update) => update.final && update.content === "answer:fast question",
+      (update) => update.final && update.content === "> User: fast question\n\nanswer:fast question",
     ),
   ).toBe(true);
 });
@@ -2439,7 +2439,7 @@ test("turns the final Runtime failure into one safe persisted reply", async () =
   expect(fixture.channel.sent).toHaveLength(0);
   expect(fixture.channel.starts).toHaveLength(1);
   expect(fixture.channel.updates.at(-1)).toMatchObject({
-    content: SERVICE_FAILURE_CONTENT,
+    content: `> User: question\n\n${SERVICE_FAILURE_CONTENT}`,
     final: true,
     // The failure text must render as normal card content: DingTalk shows
     // an empty bubble when a final update carries the error flag.
@@ -2461,7 +2461,7 @@ test("a partial Runtime result is delivered as a degraded final answer", async (
   expect(fixture.registry.getInbox(inboxId)?.status).toBe("completed");
   expect(fixture.channel.sent).toHaveLength(0);
   expect(fixture.channel.updates.at(-1)).toMatchObject({
-    content: "answer:question",
+    content: "> User: question\n\nanswer:question",
     final: true,
     error: false,
   });

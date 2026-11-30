@@ -3,7 +3,7 @@ import { planResult } from "../accounts/personal-tools/delivery-port.ts";
 import type { ReplyWindow } from "./personal-reply-reaction.ts";
 import { cardPage, cardStartSeq } from "../accounts/personal-tools/run-events/card-segment.ts";
 import { failureText } from "../accounts/personal-tools/channel-messages.ts";
-import { stableOperationId } from "./stream-delivery.ts";
+import { stableOperationId, questionQuoteLine } from "./stream-delivery.ts";
 import type {
   SettleStreamSendInput,
   StreamClaimView,
@@ -97,6 +97,9 @@ export interface StreamLedgerPort {
   settleStreamSend(owner: string, streamId: string, version: number, result: SettleStreamSendInput): void;
   markStreamTerminal(streamId: string, version: number): void;
   streamRecord(streamId: string): StreamRecordView | null;
+  /** Intake sender identity, read only to name the group @ mention; absent on ledgers that cannot read intakes. */
+  getIntake?(intakeId: string): { provider: string; sender: { subjectId: string; displayName: string } } | null;
+  intakeBody?(intakeId: string): string | null;
   loopStreamState?(streamId: string): {loopId:string;status:string;summary:string;nextWakeAt:number|null} | null;
   setStreamDegraded(streamId: string, degraded: boolean): void;
   requireStreamFallback?(streamId: string): void;
@@ -160,9 +163,11 @@ export function buildCardPayload(input: {
   stageText: string;
   statusText?: string;
   question?: string | null;
+  quote?: string | null;
   separateParagraphs?: boolean;
 }): string {
   const lines: string[] = [];
+  if (input.quote !== undefined && input.quote !== null && input.quote.trim() !== "") lines.push(input.quote);
   if (input.statusText !== undefined && input.statusText !== "") lines.push(input.statusText);
   if (input.stageText !== "") lines.push(input.stageText);
   if (input.question !== undefined && input.question !== null && input.question.trim() !== "") lines.push(input.question);
@@ -849,7 +854,8 @@ export class StreamDeliveryPump {
     const fallbackBody = body === null || body.trim() === ""
       ? record.conversationKind === "group" && record.terminalVersion !== null ? "请在 Console 查看执行轨迹。" : PROGRESS_UNAVAILABLE_TEXT
       : body;
-    const clean = replyPathPolicy().sanitize(completed ? fallbackBody : `${this.#terminalText(record)}\n${fallbackBody}`) + (record.conversationKind === "group" && record.terminalVersion !== null ? this.#historyLink(record) : "");
+    const quote = this.#questionQuote(record);
+    const clean = replyPathPolicy().sanitize(`${quote === "" ? "" : `${quote}\n\n`}${completed ? fallbackBody : `${this.#terminalText(record)}\n${fallbackBody}`}`) + (record.conversationKind === "group" && record.terminalVersion !== null ? this.#historyLink(record) : "");
     const text = clean;
     const publicReply = record.conversationKind === "group" && bodyAllowed && finalBody?.trim() && page.events.some(e => e.event.kind === "terminal" && e.event.code === "completed") ? { publicReply: clean } : {};
     // The card already exists and can no longer be updated. A finalized card
@@ -868,6 +874,7 @@ export class StreamDeliveryPump {
             const receipt = await this.#send.sendPlain(streamId, this.#target(record), prefix + chunks[index]!);
             if (index === 0 && typeof receipt === "object" && receipt !== null) providerMessageId = receipt.providerMessageId;
           }
+          void this.#settleAbandonedCard(record);
           return { status: "sent", receipt: { providerMessageId, mode: "proactive", ...publicReply } };
         }
         // Chunks the channel already accepted stay accepted: a retry continues after them instead of sending them again.
@@ -909,6 +916,7 @@ export class StreamDeliveryPump {
         if (finalTail !== null && finalTail.failed > 0) {
           return { status: "failed", errorCode: "tail_failed" };
         }
+        void this.#settleAbandonedCard(record);
         return { status: "sent", receipt: { providerMessageId: finalTail?.firstReceipt ?? `${streamId}:plain`, mode: "proactive", ...publicReply } };
       } catch (error) {
         const errorCode = channelDeliveryCode(error) ?? "unknown";
@@ -932,6 +940,7 @@ export class StreamDeliveryPump {
         replyToMessageId: record.intakeId,
         presentation: { kind: "text", text, format: "markdown", title: "" },
       });
+      if (cardExists) void this.#settleAbandonedCard(record);
       return { status: "sent", receipt: { ...receipt, ...publicReply } };
     } catch (error) {
       const errorCode = channelDeliveryCode(error) ?? "unknown";
@@ -946,6 +955,29 @@ export class StreamDeliveryPump {
       return retryable
         ? { status: "retry", errorCode, ...(outcomeUnknown ? { outcomeUnknown: true } : {}) }
         : { status: "failed", errorCode };
+    }
+  }
+
+  /** The quarantined card keeps its spinning placeholder while the answer arrives as messages.
+   * One best-effort short finalize stops the spinner; the send that failed may have failed on
+   * length or a single timeout, so a small terminal body can still land. Callers must not await
+   * it: updates are exactly what quarantine saw fail or hang, and the fallback's acknowledgement
+   * cannot wait on one. Failure only traces. */
+  async #settleAbandonedCard(record: StreamRecordView): Promise<void> {
+    try {
+      const quote = this.#questionQuote(record);
+      await this.#send.updateStream({
+        connectionId: record.connectionId,
+        streamId: record.streamId,
+        operationId: `${stableOperationId(record.streamId, record.terminalVersion ?? record.targetVersion)}:abandoned`,
+        contentKey: "content",
+        content: replyPathPolicy().sanitize(`${quote === "" ? "" : `${quote}\n\n`}${this.#terminalText(record)}\n\n本轮回复已改为消息送达。`),
+        full: true,
+        final: true,
+        error: this.#terminalError(record),
+      });
+    } catch (error) {
+      this.#trace({ kind: "channel.stream_abandoned_finalize_failed", title: "遗弃卡片终结更新失败", detail: { stream_id: record.streamId, error_code: channelDeliveryCode(error) ?? "send_rejected" }, level: "warn" });
     }
   }
 
@@ -983,14 +1015,26 @@ export class StreamDeliveryPump {
   }
 
   #target(record: StreamRecordView): MessageTarget {
+    const senderId = record.recipient?.subjectId ?? record.hostAccountId;
+    // Name the mention only when the addressed user is the intake's own sender;
+    // a retargeted recipient must not inherit someone else's display name.
+    const intake = record.conversationKind === "group" ? this.#ledger.getIntake?.(record.intakeId) : null;
     return {
       connectionId: record.connectionId,
       conversationId: record.conversationId,
       inboundTransportEventId: record.intakeId,
       conversationKind: record.conversationKind,
-      senderId: record.recipient?.subjectId ?? record.hostAccountId,
+      senderId,
+      ...(intake && intake.sender.subjectId === senderId ? { senderDisplayName: intake.sender.displayName } : {}),
       replyToMessageId: null,
     };
+  }
+
+  #questionQuote(record: StreamRecordView): string {
+    if (record.conversationKind !== "group") return "";
+    const intake = this.#ledger.getIntake?.(record.intakeId);
+    if (intake?.provider !== "dingtalk") return "";
+    return questionQuoteLine(intake.sender.displayName, this.#ledger.intakeBody?.(record.intakeId) ?? "");
   }
 
   #tailPage(taskId: string): ReadPage {
@@ -1134,7 +1178,8 @@ export class StreamDeliveryPump {
       const wake = loop.status === "waiting" && wakeDate !== null && Number.isFinite(wakeDate.getTime()) ? `\n下次检查：${wakeDate.toISOString()}` : "";
       const allowed = !blocked && eventAudience({kind:"body.delta",outputId:"loop",delta:""},facts) !== null;
       const summary = allowed && loop.summary.trim() ? `\n${loop.summary}` : "";
-      return {text:replyPathPolicy().sanitize(`${labels[loop.status]}${wake}${summary}`) + (claim.terminal && record.conversationKind === "group" ? this.#historyLink(record) : ""),hasReply:true,waitingForInput:false,...(record.conversationKind === "group" && this.#send.capabilities(record.connectionId).structuredProgress === true ? {progress:[]} : {})};
+      const quote = this.#questionQuote(record);
+      return {text:replyPathPolicy().sanitize(`${quote === "" ? "" : `${quote}\n\n`}${labels[loop.status]}${wake}${summary}`) + (claim.terminal && record.conversationKind === "group" ? this.#historyLink(record) : ""),hasReply:true,waitingForInput:false,...(record.conversationKind === "group" && this.#send.capabilities(record.connectionId).structuredProgress === true ? {progress:[]} : {})};
     }
     const page = this.#cardPage(record);
     const logMissing = page.expired || page.events.length === 0;
@@ -1262,6 +1307,7 @@ export class StreamDeliveryPump {
       candidate: allowsCandidate ? candidate : null,
       degraded,
       stageText: activityText,
+      quote: this.#questionQuote(record),
       statusText,
       question: allowsQuestion ? question : null,
     });

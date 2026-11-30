@@ -16,25 +16,27 @@ const cleanup: Array<() => void> = [];
 afterEach(() => { for (const fn of cleanup.splice(0).reverse()) fn(); });
 
 /** A group card whose final answer overflows the card: head on the card, tail durable and sent as plain messages. */
-function fixture(answerChars = 19_000) {
+function fixture(answerChars = 19_000, recipient: { subjectKind: "staff"; subjectId: string } | null = null) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-pump-tail-")));
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
   const ledger = ChannelTaskLedger.open(root); cleanup.push(() => ledger.close());
   const log = new RunEventLog(root), user = randomUUID();
   const { intakeId: id } = ledger.submitIntake({ provider: "dingtalk", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn", installationId: "inst", conversationId: "cv", conversationKind: "group", messageId: "m", sender: { clientId: "app", corpId: "corp", subjectKind: "staff", subjectId: "staff", displayName: "T" }, agentOwnerId: user, agentId: "agent", agentRevision: 1, text: "Synthetic" });
-  ledger.ensureStreamRecord({ streamId: id, intakeId: id, targetKind: "conversation", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn", conversationId: "cv", conversationKind: "group", recipient: null, mode: "streaming" });
+  ledger.ensureStreamRecord({ streamId: id, intakeId: id, targetKind: "conversation", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn", conversationId: "cv", conversationKind: "group", recipient, mode: "streaming" });
   let time = 0, seq = 0;
   const listeners = new Set<() => void>();
   const now = Object.assign(() => time, { subscribe: (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn); }; } });
   const state = {
     plain: [] as string[], cards: [] as string[], traces: [] as StreamTraceStep[], visible: true,
+    startTargets: [] as Array<{ senderId: string; senderDisplayName?: string }>,
     plainHook: (_call: number, _text: string): Promise<void> | void => {},
     cardHook: (_final: boolean): void => {},
+    updateHook: (_final: boolean): Promise<void> | void => {},
   };
   const send: StreamSendPort = {
     capabilities: () => ({ reaction: false, streamingMessage: true, directSend: true, nativeReply: false, finalizedResultCard: true, feedbackActions: false, templateRevision: null, templateDigest: null, isolatesStaleUpdates: false, structuredProgress: false }),
-    startStream: async p => { state.cards.push(p.content); return { providerMessageId: "card", mode: "proactive" }; },
-    updateStream: async p => { state.cardHook(p.final === true); state.cards.push(p.content); return { providerMessageId: "card", mode: "proactive" }; },
+    startStream: async p => { state.startTargets.push(p.target); state.cards.push(p.content); return { providerMessageId: "card", mode: "proactive" }; },
+    updateStream: async p => { state.cardHook(p.final === true); await state.updateHook(p.final === true); state.cards.push(p.content); return { providerMessageId: "card", mode: "proactive" }; },
     sendFinalized: async () => ({ providerMessageId: "finalized", mode: "proactive" }),
     sendPlain: async (_s, _t, text) => { const call = state.plain.length; state.plain.push(text); await state.plainHook(call, text); return { providerMessageId: `plain-${call}`, mode: "proactive" }; },
   };
@@ -459,4 +461,45 @@ test("a v23 ledger migrates to v24 and allows settling a required fallback to fa
   expect(after.streamRecord(intakeId)).toMatchObject({ fallbackState: "failed" });
   expect(after.pendingStreamIds()).toEqual([]);
   after.close();
+});
+
+test("a quarantined card gets a best-effort finalize after the plain fallback", async () => {
+  const f = fixture(200);
+  let rejected = false;
+  f.state.updateHook = final => {
+    if (final && !rejected) { rejected = true; throw new PrivateTaskSendRejected("card update rejected", "robot_content_rejected"); }
+  };
+  f.pump(); await finish(f);
+  expect(f.state.plain.some(text => text.startsWith("（完整回答）"))).toBe(true);
+  expect(f.state.cards.at(-1)).toContain("本轮回复已改为消息送达");
+  expect(f.state.traces.some(s => s.kind === "channel.stream_abandoned_finalize_failed")).toBe(false);
+  expect(f.ledger.streamRecord(f.id)).toMatchObject({ fallbackState: "sent" });
+});
+
+test("a failed abandoned-card finalize only traces; the fallback stays accepted", async () => {
+  const f = fixture(200);
+  f.state.updateHook = final => { if (final) throw new PrivateTaskSendRejected("card gone", "robot_content_rejected"); };
+  f.pump(); await finish(f);
+  expect(f.state.plain.some(text => text.startsWith("（完整回答）"))).toBe(true);
+  expect(f.state.traces.some(s => s.kind === "channel.stream_abandoned_finalize_failed")).toBe(true);
+  expect(f.ledger.streamRecord(f.id)).toMatchObject({ fallbackState: "sent" });
+});
+
+test("the group card target names the intake sender for the @ mention", async () => {
+  const f = fixture(200, { subjectKind: "staff", subjectId: "staff" });
+  f.pump(); await finish(f);
+  expect(f.state.startTargets[0]).toMatchObject({ senderId: "staff", senderDisplayName: "T" });
+});
+
+test("a retargeted recipient does not inherit the intake sender's display name", async () => {
+  const f = fixture(200);
+  f.pump(); await finish(f);
+  expect(f.state.startTargets[0]?.senderDisplayName).toBeUndefined();
+});
+
+test("the group reply leads with the asker's question quote", async () => {
+  const f = fixture(200);
+  f.pump(); await finish(f);
+  expect(f.state.cards[0]?.startsWith("> T: Synthetic\n\n")).toBe(true);
+  expect(f.state.cards.at(-1)?.startsWith("> T: Synthetic\n\n")).toBe(true);
 });
