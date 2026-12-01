@@ -197,6 +197,9 @@ export class StreamDelivery {
       senderId: options.inbox.event.senderId,
       senderDisplayName: options.inbox.event.senderDisplayName,
       inboundTransportEventId: options.inbox.event.transportEventId,
+      ...(options.inbox.event.openRepliedMsgId === undefined
+        ? {}
+        : { openRepliedMsgId: options.inbox.event.openRepliedMsgId }),
     };
     this.#templateId = options.templateId;
     this.#contentKey = options.contentKey;

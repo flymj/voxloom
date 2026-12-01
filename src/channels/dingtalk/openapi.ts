@@ -61,6 +61,7 @@ export interface DingTalkStreamCreate {
   conversationKind: "group" | "direct";
   senderId: string;
   senderDisplayName?: string;
+  openRepliedMsgId?: string;
   streamId: string;
   templateId: string;
   contentKey: string;
@@ -547,6 +548,7 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
                 robotCode: input.robotCode,
                 extension: { dynamicSummary: "true" },
                 ...groupAtUserIds(input.senderId, input.senderDisplayName),
+                ...(input.openRepliedMsgId === undefined ? {} : { openRepliedMsgId: input.openRepliedMsgId }),
               },
             }
           : {

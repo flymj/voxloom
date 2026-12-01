@@ -489,6 +489,9 @@ export const channelEventSchema = z
     receivedAt: z.number().int().nonnegative(),
     // Accepted so stored inbox rows that carry it still parse; nothing reads it.
     replyToConversationId: z.string().min(1).max(512).optional(),
+    // DingTalk topic-group thread mount id, normalized from openRepliedMsgId /
+    // originalMsgId / parentMsgId. Optional so older inbox rows still parse.
+    openRepliedMsgId: z.string().min(1).max(512).optional(),
     // Chat only: a push-intent envelope the platform verified at ingest
     // (design 2026-09-28-aerie-robot-push-via-chat). Set by ChatAdapter alone;
     // every other adapter omits it.
