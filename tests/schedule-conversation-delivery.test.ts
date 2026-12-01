@@ -632,4 +632,24 @@ describe('pacing policy: proactive results earn attention', () => {
     f.pump(); await f.send(); await f.send();
     expect(f.starts).toHaveLength(1);
   });
+
+  test('disallowed terminal scheduled streams settle and leave pendingStreamIds even with pacing enabled', async () => {
+    const f = fixture('direct', true), s = await f.create();
+    const intake = (await f.occur(s))!;
+    // Simulate a closed occurrence whose delivery already fell back (e.g. after a send_timeout) while stream_record still has unacked target_version.
+    expect(f.store.beginSend(s.scheduleId, s.nextRunAt!, 'timed-out-send')).toBe(true);
+    f.store.recordDelivery(s.scheduleId, s.nextRunAt!, 'fallback:send_rejected:send_timeout');
+    expect(f.ledger.pendingStreamIds()).toContain(intake.intakeId);
+
+    const p = f.pump();
+    await f.send();
+    expect(f.starts).toEqual([]);
+    expect(f.plain).toEqual([]);
+    expect(f.ledger.pendingStreamIds()).toEqual([]);
+
+    // Stays out of pendingStreamIds after restart.
+    p.stop();
+    f.restart();
+    expect(f.ledger.pendingStreamIds()).toEqual([]);
+  });
 });

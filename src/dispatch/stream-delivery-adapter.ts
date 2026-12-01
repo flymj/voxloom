@@ -23,6 +23,7 @@
  * | terminal acked, tail has a failed chunk or fallback tail failed                     | failed     | `reason = tail_failed`; `uncertain` (`tail_send_unknown`) when a failed chunk carries `resent_after_unknown` |
  * | terminal acked and `create_state = created`, tail done or none                      | accepted   | `providerReceipt` = the card's provider receipt |
  * | `fallback_state = sent`                                                             | accepted   | the plain message was accepted |
+ * | `fallback_state = failed`                                                           | failed     | permanent rejection or retries exhausted (`uncertain` if an unknown send preceded it) |
  * `resentAfterUnknown` on an accepted receipt is true when `unknown_sends > 0` or any tail chunk carries the marker: the channel
  * may hold a duplicate. A card update has no other "possibly done" state (the stream version makes a repeat harmless); only the
  * terminal version and the plain chunks are not idempotent, and those are exactly what is recorded. Nothing here can tell a
@@ -49,6 +50,10 @@ export function streamDeliveryState(record: StreamRecordView, tail: TailState, f
     return (fallbackTail?.openResent ?? 0) > 0 ? make("uncertain", "tail_send_unknown") : make("queued", "fallback_pending");
   }
   if (record.fallbackState === "sent") return fallbackTail !== null && fallbackTail.failed > 0 ? ((fallbackTail.failedResent ?? 0) > 0 ? make("uncertain", "tail_send_unknown") : make("failed", "tail_failed")) : make("accepted");
+  if (record.fallbackState === "failed") {
+    if (fallbackTail !== null && fallbackTail.failed > 0) return (fallbackTail.failedResent ?? 0) > 0 ? make("uncertain", "tail_send_unknown") : make("failed", "tail_failed");
+    return cardUnknown ? make("uncertain", "card_send_unknown") : make("failed", "fallback_failed");
+  }
   if (record.createState !== "created") return cardUnknown ? make("uncertain", "card_send_unknown") : make("failed", "card_not_created");
   if (tail !== null && tail.failed > 0) return (tail.failedResent ?? 0) > 0 ? make("uncertain", "tail_send_unknown") : make("failed", "tail_failed");
   if (tail !== null && tail.open > 0) return (tail.openResent ?? 0) > 0 ? make("uncertain", "tail_send_unknown") : make("queued", "tail_open");

@@ -675,3 +675,50 @@ test("recap is absent from a failed task", async () => {
   n.f.ledger.publishStreamVersion(n.f.id, 1, "done"); n.f.ledger.markStreamTerminal(n.f.id, 1); await n.f.tick();
   expect(n.f.calls.at(-1)!.content).not.toContain("用时");
 });
+
+test("default create timeout (15s) survives a slow card creation while update timeout remains 5s", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-pump-create-timeout-")));
+  cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+  const ledger = ChannelTaskLedger.open(root); cleanup.push(() => ledger.close());
+  const log = new RunEventLog(root), user = randomUUID();
+  const { intakeId: id } = ledger.submitIntake({ provider: "dingtalk", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn", installationId: "inst", conversationId: "cv", conversationKind: "group", messageId: "m-timeout", sender: { clientId: "app", corpId: "corp", subjectKind: "staff", subjectId: "staff", displayName: "T" }, agentOwnerId: user, agentId: "agent", agentRevision: 1, text: "Synthetic" });
+  ledger.ensureStreamRecord({ streamId: id, intakeId: id, targetKind: "conversation", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn", conversationId: "cv", conversationKind: "group", recipient: null, mode: "streaming" });
+  let time = 0, seq = 0;
+  const listeners = new Set<() => void>();
+  const now = Object.assign(() => time, { subscribe: (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn); }; } });
+  const createGate = Promise.withResolvers<void>();
+  const traces: StreamTraceStep[] = [];
+  const send: StreamSendPort = {
+    capabilities: () => ({ reaction: false, streamingMessage: true, directSend: true, nativeReply: false, finalizedResultCard: true, feedbackActions: false, templateRevision: null, templateDigest: null, isolatesStaleUpdates: false }),
+    startStream: async () => { await createGate.promise; return { providerMessageId: "card-1", mode: "proactive" }; },
+    updateStream: async () => new Promise(() => {}),
+    sendFinalized: async () => ({ providerMessageId: "final-1", mode: "proactive" }),
+  };
+  // Deliberately omit updateTimeoutMs and createTimeoutMs to verify production defaults.
+  const pump = new StreamDeliveryPump({ ledger, log, send, now, throttleMs: 1000, trace: step => traces.push(step), visibility: () => ({ conversationKind: "group", publicGroupResult: true, tainted: false, epoch: 1, approvalActive: true, recipientAddressable: false }) });
+  cleanup.push(() => pump.stop());
+  pump.start();
+  const tick = async (ms: number) => { time += ms; for (const fn of listeners) fn(); await Bun.sleep(5); };
+  const publish = (version: number, text: string) => {
+    log.appendBatch(id, user, false, [{ source: { taskId: id, runRound: 1, sourceSeq: ++seq }, event: { kind: "body.commit", outputId: `o${version}`, text } }]);
+    ledger.publishStreamVersion(id, version, `d${version}`);
+  };
+
+  publish(1, "creating");
+  await tick(1_000);
+  // 8s exceeds the 5s update timeout, but is within the 15s create timeout.
+  await tick(8_000);
+  expect(traces.some(step => step.kind === "channel.stream_timeout")).toBe(false);
+  expect(ledger.streamRecord(id)?.fallbackState).toBe("none");
+
+  createGate.resolve();
+  await Bun.sleep(5);
+  expect(ledger.streamRecord(id)).toMatchObject({ createState: "created", ackedVersion: 1 });
+
+  // Once created, a hung update times out after 5s.
+  publish(2, "updating");
+  await tick(1_000);
+  await tick(6_000);
+  expect(traces.some(step => step.kind === "channel.stream_timeout")).toBe(true);
+  expect(ledger.streamRecord(id)?.fallbackState).toBe("required");
+});

@@ -326,3 +326,137 @@ test("a ledger at the previous schema version gains the unknown-outcome columns,
   expect(after.streamTailState(intakeId, "tail")).toMatchObject({ ...tail!, resent: 0 });
   after.close();
 });
+
+test("permanent plain-message fallback rejection stops after one attempt, clears chunks, and leaves pendingStreamIds empty", async () => {
+  const f = fixture(7_000);
+  const adapter = createStreamDeliveryAdapter({ ledger: f.ledger, now: () => f.time() });
+  const handle = { adapter: "task_card" as const, ref: f.id, key: f.id };
+  f.state.cardHook = final => { if (final) throw new PrivateTaskSendRejected("card rejected", "robot_content_rejected"); };
+  f.state.plainHook = () => { throw new ChannelSendError("permanent", "oto not allowed", "dingtalk_oto_not_allowed"); };
+  const first = f.pump();
+  await finish(f);
+  for (let i = 0; i < 4; i += 1) await f.tick(130_000);
+  expect(f.state.plain).toHaveLength(1);
+  expect(f.ledger.streamRecord(f.id)).toMatchObject({ fallbackState: "failed" });
+  expect(f.ledger.pendingStreamIds()).toEqual([]);
+  const raw = new Database(join(f.root, "control", "channel-tasks.sqlite"));
+  const fallbackRows = raw.query("SELECT state,attempts,length(text) AS len,reason FROM stream_tail WHERE kind='fallback' ORDER BY idx").all() as Array<{ state: string; attempts: number; len: number; reason: string | null }>;
+  raw.close();
+  expect(fallbackRows.length).toBeGreaterThan(1);
+  expect(fallbackRows.every(r => r.state === "failed" && r.len === 0 && r.reason === "dingtalk_oto_not_allowed")).toBe(true);
+  expect(f.state.traces.some(s => s.kind === "channel.stream_fallback_failed" && s.detail?.abandoned === true)).toBe(true);
+  expect(adapter.receipt(handle)).toMatchObject({ state: "failed", reason: "tail_failed" });
+  // Restarting the pump never retries the permanently failed fallback.
+  first.stop();
+  f.pump();
+  await f.tick(130_000);
+  expect(f.state.plain).toHaveLength(1);
+  expect(f.ledger.pendingStreamIds()).toEqual([]);
+});
+
+test("permanent sendFinalized fallback rejection stops after one attempt and leaves pendingStreamIds empty", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-pump-finalized-perm-")));
+  cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+  const ledger = ChannelTaskLedger.open(root); cleanup.push(() => ledger.close());
+  const log = new RunEventLog(root), user = randomUUID();
+  const { intakeId: id } = ledger.submitIntake({ provider: "dingtalk", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn", installationId: "inst", conversationId: "cv", conversationKind: "direct", messageId: "m", sender: { clientId: "app", corpId: "corp", subjectKind: "staff", subjectId: "staff", displayName: "T" }, agentOwnerId: user, agentId: "agent", agentRevision: 1, text: "Synthetic" });
+  ledger.ensureStreamRecord({ streamId: id, intakeId: id, targetKind: "direct", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn", conversationId: "cv", conversationKind: "direct", recipient: { subjectKind: "staff", subjectId: "staff" }, mode: "streaming" });
+  log.appendBatch(id, user, false, [{ source: { taskId: id, runRound: 1, sourceSeq: 1 }, event: { kind: "body.commit", outputId: "o1", text: "final answer" } }]);
+  log.appendBatch(id, user, true, [{ source: { taskId: id, runRound: 1, sourceSeq: 2 }, event: { kind: "terminal", code: "completed", resultOutputId: "o1" } }]);
+  ledger.publishStreamVersion(id, 1, "d1");
+  ledger.markStreamTerminal(id, 1);
+
+  let time = 0, finalizedCalls = 0;
+  const listeners = new Set<() => void>();
+  const now = Object.assign(() => time, { subscribe: (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn); }; } });
+  const send: StreamSendPort = {
+    capabilities: () => ({ reaction: false, streamingMessage: true, directSend: true, nativeReply: false, finalizedResultCard: true, feedbackActions: false, templateRevision: null, templateDigest: null, isolatesStaleUpdates: false, structuredProgress: false }),
+    startStream: async () => { throw new PrivateTaskSendRejected("card rejected", "robot_content_rejected"); },
+    updateStream: async () => { throw new Error("unexpected update"); },
+    sendFinalized: async () => { finalizedCalls += 1; throw new ChannelSendError("permanent", "oto not allowed", "dingtalk_oto_not_allowed"); },
+  };
+  const makePump = () => {
+    const p = new StreamDeliveryPump({ ledger, log, send, now, throttleMs: 1000, updateTimeoutMs: 500, visibility: () => ({ conversationKind: "direct", tainted: false, epoch: 1, approvalActive: true, recipientAddressable: true }) });
+    cleanup.push(() => p.stop()); p.start(); return p;
+  };
+  const tick = async (ms = 1000) => { time += ms; for (const fn of listeners) fn(); await Bun.sleep(5); };
+  const first = makePump();
+  await tick(); await tick(130_000); await tick(130_000);
+  expect(finalizedCalls).toBe(1);
+  expect(ledger.streamRecord(id)).toMatchObject({ fallbackState: "failed" });
+  expect(ledger.pendingStreamIds()).toEqual([]);
+  const adapter = createStreamDeliveryAdapter({ ledger, now: () => time });
+  expect(adapter.receipt({ adapter: "task_card", ref: id, key: id })).toMatchObject({ state: "failed", reason: "fallback_failed" });
+  first.stop();
+  makePump();
+  await tick(130_000);
+  expect(finalizedCalls).toBe(1);
+});
+
+test("retryable plain-message fallback backs off, preserves chunk attempts, and gives up after five attempts", async () => {
+  const f = fixture(2_000);
+  f.state.cardHook = final => { if (final) throw new PrivateTaskSendRejected("card rejected", "robot_content_rejected"); };
+  let firstFailAt = -1;
+  f.state.plainHook = call => { if (call === 0) firstFailAt = f.time(); throw new Error("temporary provider error"); };
+  f.pump();
+  await finish(f);
+  expect(f.state.plain).toHaveLength(1);
+  const readFallback = () => {
+    const raw = new Database(join(f.root, "control", "channel-tasks.sqlite"));
+    try { return raw.query("SELECT state,attempts,next_attempt_at AS next,length(text) AS len FROM stream_tail WHERE kind='fallback' ORDER BY idx").all() as Array<{ state: string; attempts: number; next: number; len: number }>; }
+    finally { raw.close(); }
+  };
+  expect(readFallback()[0]).toMatchObject({ state: "pending", attempts: 1, next: firstFailAt + 2_000 });
+  // Inside the first 2s backoff window, no retry happens (finish already ticked once past firstFailAt).
+  while (f.time() < firstFailAt + 1_999) await f.tick(Math.min(500, firstFailAt + 1_999 - f.time()));
+  expect(f.state.plain).toHaveLength(1);
+  // Advance past the remaining backoff steps until exhaustion (5 total attempts).
+  for (let i = 0; i < 6; i += 1) await f.tick(130_000);
+  expect(f.state.plain).toHaveLength(5);
+  expect(readFallback().every(r => r.state === "failed" && r.len === 0 && r.attempts === 5)).toBe(true);
+  expect(f.ledger.streamRecord(f.id)).toMatchObject({ fallbackState: "failed" });
+  expect(f.ledger.pendingStreamIds()).toEqual([]);
+  // syncStreamTail never resurrects failed chunks.
+  f.ledger.syncStreamTail(f.id, "fallback", ["new text"]);
+  expect(readFallback().every(r => r.state === "failed" && r.len === 0)).toBe(true);
+});
+
+test("a v23 ledger migrates to v24 and allows settling a required fallback to failed", () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "vox-v24-migrate-")));
+  cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+  const user = randomUUID();
+  const before = ChannelTaskLedger.open(root);
+  const { intakeId } = before.submitIntake({ provider: "dingtalk", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn", installationId: "inst", conversationId: "cv", conversationKind: "direct", messageId: "m", sender: { clientId: "app", corpId: "corp", subjectKind: "staff", subjectId: "staff", displayName: "T" }, agentOwnerId: user, agentId: "agent", agentRevision: 1, text: "x" });
+  before.ensureStreamRecord({ streamId: intakeId, intakeId, targetKind: "direct", hostAccountId: PLATFORM_OWNER_ACCOUNT_ID, connectionId: "conn", conversationId: "cv", conversationKind: "direct", recipient: { subjectKind: "staff", subjectId: "staff" }, mode: "streaming" });
+  before.publishStreamVersion(intakeId, 1, "d");
+  before.markStreamTerminal(intakeId, 1);
+  before.requireStreamFallback(intakeId);
+  before.close();
+
+  // Recreate the v23 stream_record table with the narrow fallback_state CHECK constraint.
+  const file = join(root, "control", "channel-tasks.sqlite");
+  const old = new Database(file);
+  const streamSql = old.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE type='table' AND name='stream_record'").get()!.sql;
+  const v23Sql = streamSql.replace("('none','required','sent','failed')", "('none','required','sent')");
+  expect(v23Sql).not.toContain("'failed'");
+  old.exec("PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE;");
+  old.exec("DROP INDEX IF EXISTS stream_record_intake; PRAGMA legacy_alter_table=ON; ALTER TABLE stream_record RENAME TO stream_record_cur;");
+  old.exec(v23Sql);
+  old.exec("CREATE INDEX stream_record_intake ON stream_record(intake_id);");
+  old.exec("INSERT INTO stream_record SELECT * FROM stream_record_cur; DROP TABLE stream_record_cur; PRAGMA legacy_alter_table=OFF;");
+  old.exec("PRAGMA user_version=23; COMMIT; PRAGMA foreign_keys=ON;");
+  old.close();
+
+  const after = ChannelTaskLedger.open(root);
+  const check = new Database(file);
+  expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: CHANNEL_LEDGER_SCHEMA_VERSION });
+  expect(CHANNEL_LEDGER_SCHEMA_VERSION).toBeGreaterThanOrEqual(24);
+  expect(check.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  check.close();
+  expect(after.streamRecord(intakeId)).toMatchObject({ fallbackState: "required", terminalVersion: 1 });
+  const claim = after.claimStreamSend("pump", intakeId)!;
+  after.settleStreamSend("pump", intakeId, claim.version, { status: "failed", errorCode: "dingtalk_oto_not_allowed" });
+  expect(after.streamRecord(intakeId)).toMatchObject({ fallbackState: "failed" });
+  expect(after.pendingStreamIds()).toEqual([]);
+  after.close();
+});

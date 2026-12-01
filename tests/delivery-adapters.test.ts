@@ -292,6 +292,28 @@ describe("task card (stream record) adapter", () => {
     f.ledger.settleStreamSend("pump", id, again.version, { status: "finalized", receipt: "plain-1" });
     expect(f.adapter.receipt(handle)).toMatchObject({ state: "accepted", providerReceipt: "plain-1" });
   });
+  test("a permanently failed fallback projects as failed, or uncertain when an unknown send preceded it", () => {
+    const f = fixture();
+    const clean = f.stream("s-fb-fail");
+    f.adapter.deliver(f.intent(clean));
+    const c1 = f.ledger.claimStreamSend("pump", clean)!;
+    f.ledger.settleStreamSend("pump", clean, c1.version, { status: "failed", errorCode: "send_rejected" });
+    f.ledger.requireStreamFallback(clean);
+    const c2 = f.ledger.claimStreamSend("pump", clean)!;
+    f.ledger.settleStreamSend("pump", clean, c2.version, { status: "failed", errorCode: "dingtalk_oto_not_allowed" });
+    expect(f.ledger.streamRecord(clean)?.fallbackState).toBe("failed");
+    expect(f.adapter.receipt({ adapter: "task_card", ref: clean, key: clean })).toMatchObject({ state: "failed", reason: "fallback_failed" });
+
+    const uncertain = f.stream("s-fb-uncertain");
+    f.adapter.deliver(f.intent(uncertain));
+    const u1 = f.ledger.claimStreamSend("pump", uncertain)!;
+    f.ledger.settleStreamSend("pump", uncertain, u1.version, { status: "failed", errorCode: "send_rejected", sendUnknown: true });
+    f.ledger.requireStreamFallback(uncertain);
+    const u2 = f.ledger.claimStreamSend("pump", uncertain)!;
+    f.ledger.settleStreamSend("pump", uncertain, u2.version, { status: "failed", errorCode: "send_rejected" });
+    expect(f.ledger.streamRecord(uncertain)?.fallbackState).toBe("failed");
+    expect(f.adapter.receipt({ adapter: "task_card", ref: uncertain, key: uncertain })).toMatchObject({ state: "uncertain", reason: "card_send_unknown", resentAfterUnknown: true });
+  });
   test("a legacy stream is not this adapter's, a decision request publishes without closing the card, and a notice is not taken", () => {
     const f = fixture();
     const legacy = f.stream("legacy", "legacy", f.submit());

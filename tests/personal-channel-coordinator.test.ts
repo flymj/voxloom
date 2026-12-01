@@ -1657,7 +1657,7 @@ describe("R2 DingTalk identity as account (provisioning port)", () => {
     expect(out.find(d => d.kind === "result")).toMatchObject({ targetKind: "conversation", audience: "conversation" });
     expect(f.bodyOf(id, "result")).toContain("GROUP RESULT");
     expect(out.filter(d => d.targetKind === "direct")).toHaveLength(shared ? 0 : 1);
-    expect(out.some(d => d.dedupeKey === "onboarding:binding-receipt")).toBe(!shared);
+    expect(out.some(d => d.dedupeKey === "onboarding:binding-receipt")).toBe(false);
     expect(issued).toEqual(shared ? [] : ["link_existing"]);
   });
 

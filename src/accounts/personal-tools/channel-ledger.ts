@@ -31,7 +31,7 @@ export class ChannelLedgerError extends Error {
 function fail(code: ChannelLedgerErrorCode): never { throw new ChannelLedgerError(code); }
 
 export const PLATFORM_OWNER_ACCOUNT_ID = "00000000-0000-4000-8000-000000000000";
-export const CHANNEL_LEDGER_SCHEMA_VERSION = 23;
+export const CHANNEL_LEDGER_SCHEMA_VERSION = 24;
 /** Largest card a delivery may carry (host-rendered approval items); the text body has its own bound. */
 export const CHANNEL_CARD_MAX_BYTES = 64 * 1024;
 /** Parked (unbound-sender) intake rows kept per exact identity; older ones expire at once. */
@@ -231,7 +231,7 @@ export interface StreamRecordView {
   inflightOwner: string | null;
   terminalVersion: number | null;
   degraded: boolean;
-  fallbackState?: "none" | "required" | "sent";
+  fallbackState?: "none" | "required" | "sent" | "failed";
   /** A terminal-version send of this card ended without a definite answer and no later send of that version has been acknowledged. */
   sendUncertain?: boolean;
   /** How many terminal-version sends of this card ended without a definite answer (never reset). */
@@ -244,7 +244,7 @@ const TAIL_KINDS = ["tail", "fallback"] as const;
 /** Progress of one chunk set. `resent` counts chunks handed back after an unknown outcome (a crash or an unanswered send); `openResent` and `failedResent` say how many of the still-open or failed chunks carry that mark. */
 export interface StreamTailState { total: number; sent: number; failed: number; open: number; firstReceipt: string | null; resent?: number; openResent?: number; failedResent?: number }
 export type StreamTailClaim = { status: "done" } | { status: "wait" } | { status: "chunk"; idx: number; total: number; text: string; attempts: number };
-interface StreamTailRow { stream_id: string; kind: string; idx: number; total: number; text: string; state: string; attempts: number; next_attempt_at: number; owner: string | null; receipt: string | null; resent_after_unknown?: number }
+interface StreamTailRow { stream_id: string; kind: string; idx: number; total: number; text: string; state: string; attempts: number; next_attempt_at: number; owner: string | null; receipt: string | null; reason: string | null; resent_after_unknown?: number }
 function tailChunks(value: unknown): string[] {
   if (!Array.isArray(value) || value.length > 2000) fail("INVALID_INPUT");
   return value.map(chunk => text(chunk, undefined, 100_000));
@@ -428,7 +428,7 @@ CREATE TABLE stream_record (
   inflight_owner TEXT,
   terminal_version INTEGER,
   degraded INTEGER NOT NULL DEFAULT 0,
-  fallback_state TEXT NOT NULL DEFAULT 'none' CHECK (fallback_state IN ('none','required','sent')),
+  fallback_state TEXT NOT NULL DEFAULT 'none' CHECK (fallback_state IN ('none','required','sent','failed')),
   send_uncertain INTEGER NOT NULL DEFAULT 0,
   unknown_sends INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL
@@ -540,7 +540,7 @@ CREATE TABLE IF NOT EXISTS stream_record (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS stream_record_intake ON stream_record(intake_id);
 `;
-const STREAM_FALLBACK_MIGRATION = "ALTER TABLE stream_record ADD COLUMN fallback_state TEXT NOT NULL DEFAULT 'none' CHECK (fallback_state IN ('none','required','sent'));";
+const STREAM_FALLBACK_MIGRATION = "ALTER TABLE stream_record ADD COLUMN fallback_state TEXT NOT NULL DEFAULT 'none' CHECK (fallback_state IN ('none','required','sent','failed'));";
 /** Origin v4 / GitLab v7: whether the ingress process had local execution disabled at its start (the multi-user gate evidence). */
 const INGRESS_ISOLATED_MIGRATION = `
 ALTER TABLE intake ADD COLUMN ingress_isolated INTEGER NOT NULL DEFAULT 0;
@@ -603,6 +603,48 @@ function migrateLegacySchema(db: Database): void {
   if (!db.query<{ name: string }, []>("PRAGMA table_info(stream_tail)").all().some(column => column.name === "resent_after_unknown")) {
     db.exec("ALTER TABLE stream_tail ADD COLUMN resent_after_unknown INTEGER NOT NULL DEFAULT 0;");
   }
+  // v24: widen stream_record.fallback_state CHECK constraint to allow permanent `'failed'` terminal state.
+  rebuildStreamRecordForFallbackFailed(db);
+}
+/**
+ * v24: widen stream_record.fallback_state CHECK to include `'failed'` so permanently rejected or exhausted fallbacks leave
+ * `pendingStreamIds()` permanently instead of spinning. Runs with foreign_keys=OFF inside the migration transaction.
+ */
+function rebuildStreamRecordForFallbackFailed(db: Database): void {
+  const sql = db.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE type='table' AND name='stream_record'").get()?.sql ?? "";
+  if (sql.includes("'failed'")) return;
+  db.exec("DROP INDEX IF EXISTS stream_record_intake;");
+  db.exec("PRAGMA legacy_alter_table=ON;");
+  db.exec("ALTER TABLE stream_record RENAME TO stream_record_v23;");
+  db.exec(`CREATE TABLE stream_record (
+  stream_id TEXT PRIMARY KEY NOT NULL,
+  intake_id TEXT NOT NULL REFERENCES intake(intake_id),
+  target_kind TEXT NOT NULL CHECK (target_kind IN ('conversation','direct','robot')),
+  host_account_id TEXT NOT NULL,
+  connection_id TEXT NOT NULL,
+  conversation_id TEXT NOT NULL,
+  conversation_kind TEXT NOT NULL CHECK (conversation_kind IN ('direct','group')),
+  recipient_subject_kind TEXT CHECK (recipient_subject_kind IS NULL OR recipient_subject_kind IN ('staff','open','account')),
+  recipient_subject_id TEXT,
+  mode TEXT NOT NULL CHECK (mode IN ('legacy','streaming')),
+  create_state TEXT NOT NULL CHECK (create_state IN ('none','creating','created')),
+  provider_receipt TEXT,
+  target_version INTEGER NOT NULL DEFAULT 0,
+  acked_version INTEGER NOT NULL DEFAULT 0,
+  inflight_owner TEXT,
+  terminal_version INTEGER,
+  degraded INTEGER NOT NULL DEFAULT 0,
+  fallback_state TEXT NOT NULL DEFAULT 'none' CHECK (fallback_state IN ('none','required','sent','failed')),
+  send_uncertain INTEGER NOT NULL DEFAULT 0,
+  unknown_sends INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX stream_record_intake ON stream_record(intake_id);`);
+  const columns = db.query<{ name: string }, []>("PRAGMA table_info(stream_record_v23)").all().map(row => row.name).join(",");
+  db.exec(`INSERT INTO stream_record (${columns}) SELECT ${columns} FROM stream_record_v23;`);
+  db.exec("DROP TABLE stream_record_v23;");
+  db.exec("PRAGMA legacy_alter_table=OFF;");
+  if (db.query("PRAGMA foreign_key_check").get()) fail("UNAVAILABLE");
 }
 /**
  * v9: `workbench` provider and `account` subject kind widen CHECK constraints, which SQLite cannot alter in place. Rebuild
@@ -676,7 +718,7 @@ interface StreamRecordRow {
   conversation_id: string; conversation_kind: ConversationKind; recipient_subject_kind: SubjectKind | null;
   recipient_subject_id: string | null; mode: "legacy" | "streaming"; create_state: "none" | "creating" | "created";
   provider_receipt: string | null; target_version: number; acked_version: number; inflight_owner: string | null;
-  terminal_version: number | null; degraded: number; fallback_state: "none" | "required" | "sent"; send_uncertain?: number; unknown_sends?: number; updated_at: number;
+  terminal_version: number | null; degraded: number; fallback_state: "none" | "required" | "sent" | "failed"; send_uncertain?: number; unknown_sends?: number; updated_at: number;
 }
 function intakeView(r: IntakeRow): IntakeView {
   return {
@@ -1410,7 +1452,9 @@ export class ChannelTaskLedger {
         this.#db.query("UPDATE stream_record SET inflight_owner=NULL,updated_at=? WHERE stream_id=?").run(now, id);
       } else {
         // `failed` raises the ack without a send being accepted; an unknown outcome stays visible instead of reading as a clean failure.
-        this.#db.query("UPDATE stream_record SET acked_version=MAX(acked_version,?),inflight_owner=NULL,updated_at=? WHERE stream_id=?").run(v, now, id);
+        // Settling a required terminal fallback as failed permanently closes `fallback_state` to `'failed'`.
+        const closeFallback = row.fallback_state === "required" && row.terminal_version !== null && v >= row.terminal_version;
+        this.#db.query("UPDATE stream_record SET acked_version=MAX(acked_version,?),inflight_owner=NULL,fallback_state=CASE WHEN ? THEN 'failed' ELSE fallback_state END,updated_at=? WHERE stream_id=?").run(v, closeFallback ? 1 : 0, now, id);
       }
       if (sendUnknown && row.terminal_version === v) {
         this.#db.query("UPDATE stream_record SET send_uncertain=1,unknown_sends=unknown_sends+1 WHERE stream_id=?").run(id);
@@ -1423,21 +1467,31 @@ export class ChannelTaskLedger {
     chunks.forEach((chunk, idx) => insert.run(streamId, kind, idx, chunks.length, chunk, now));
   }
 
-  /** Make the unsent part of a chunk set equal to `chunks`; chunks already accepted by the channel are kept. Used by the plain-message fallback, whose text is recomputed on every attempt. */
+  /** Make the unsent part of a chunk set equal to `chunks`; chunks already accepted by the channel are kept. Preserves retry progress on unchanged chunks and never resurrects failed chunks. */
   syncStreamTail(streamId: string, kind: TailKind, chunks: readonly string[]): void {
     const id = ident(streamId);
     const k = oneOf(kind, TAIL_KINDS);
     const list = tailChunks(chunks);
     this.#tx((now) => {
       if (!this.#db.query("SELECT 1 FROM stream_record WHERE stream_id=?").get(id)) fail("NOT_FOUND");
-      const sent = this.#db.query<{ n: number }, [string, string]>("SELECT COUNT(*) AS n FROM stream_tail WHERE stream_id=? AND kind=? AND state='sent'").get(id, k)?.n ?? 0;
-      // The text is recomputed, but the doubt about an earlier send of the same chunk is a fact about the channel and must survive it.
-      const marks = new Map(this.#db.query<{ idx: number; resent_after_unknown: number }, [string, string]>("SELECT idx,resent_after_unknown FROM stream_tail WHERE stream_id=? AND kind=? AND state<>'sent' AND resent_after_unknown>0").all(id, k).map(row => [row.idx, row.resent_after_unknown] as const));
-      this.#db.query("DELETE FROM stream_tail WHERE stream_id=? AND kind=? AND state<>'sent'").run(id, k);
+      const existing = this.#db.query<StreamTailRow, [string, string]>("SELECT * FROM stream_tail WHERE stream_id=? AND kind=? ORDER BY idx").all(id, k);
+      if (existing.some(row => row.state === "failed")) return;
+      const sent = existing.filter(row => row.state === "sent").length;
       const total = Math.max(list.length, sent);
+      const unsent = existing.filter(row => row.state !== "sent");
+      if (unsent.length === Math.max(0, list.length - sent)
+        && unsent.every((row, i) => row.idx === sent + i && row.total === total && row.text === list[sent + i])) {
+        return;
+      }
+      // The text changed or was not yet recorded: preserve per-idx retry and unknown-outcome facts across the rewrite.
+      const prev = new Map(unsent.map(row => [row.idx, row] as const));
+      this.#db.query("DELETE FROM stream_tail WHERE stream_id=? AND kind=? AND state<>'sent'").run(id, k);
       this.#db.query("UPDATE stream_tail SET total=?,updated_at=? WHERE stream_id=? AND kind=?").run(total, now, id, k);
-      const insert = this.#db.query("INSERT INTO stream_tail(stream_id,kind,idx,total,text,state,resent_after_unknown,updated_at) VALUES(?,?,?,?,?,'pending',?,?)");
-      for (let idx = sent; idx < list.length; idx += 1) insert.run(id, k, idx, total, list[idx]!, marks.get(idx) ?? 0, now);
+      const insert = this.#db.query("INSERT INTO stream_tail(stream_id,kind,idx,total,text,state,attempts,next_attempt_at,reason,resent_after_unknown,updated_at) VALUES(?,?,?,?,?,'pending',?,?,?,?,?)");
+      for (let idx = sent; idx < list.length; idx += 1) {
+        const old = prev.get(idx);
+        insert.run(id, k, idx, total, list[idx]!, old?.attempts ?? 0, old?.next_attempt_at ?? 0, old?.reason ?? null, old?.resent_after_unknown ?? 0, now);
+      }
     });
   }
 
@@ -1536,7 +1590,7 @@ export class ChannelTaskLedger {
   requireStreamFallback(streamId: string): void {
     const id = ident(streamId);
     this.#tx(now => {
-      if (this.#db.query("UPDATE stream_record SET fallback_state=CASE WHEN fallback_state='sent' THEN 'sent' ELSE 'required' END,updated_at=? WHERE stream_id=?").run(now, id).changes === 0) fail("NOT_FOUND");
+      if (this.#db.query("UPDATE stream_record SET fallback_state=CASE WHEN fallback_state IN ('sent','failed') THEN fallback_state ELSE 'required' END,updated_at=? WHERE stream_id=?").run(now, id).changes === 0) fail("NOT_FOUND");
     });
   }
 

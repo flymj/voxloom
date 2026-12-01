@@ -1078,7 +1078,7 @@ export class ChannelTaskCoordinator {
     return result;
   }
 
-  /** First contact proactively supplies a private binding link; group tasks keep their original result audience. */
+  /** First contact proactively supplies a private binding link via DM without posting a group notice; group tasks keep their original result audience. */
   #welcome(intake: IntakeView, userId: string, explicitLoginCommand: boolean): void {
     // Shared group tasks need only the host's sender record, not personal onboarding.
     // Use the same authoritative share lookup that partitions their task sessions.
@@ -1103,9 +1103,6 @@ export class ChannelTaskCoordinator {
       this.#p.ledger.enqueueDelivery({ intakeId: intake.intakeId, dedupeKey: "onboarding:welcome", kind: "notice", audience: "initiator", targetKind: "direct", text: onboardingWelcomeText(name, bindingUrl) });
       if (bindingUrl !== undefined) {
         this.#onboardingEvent(intake, "onboarding.link_issued", "已在首次欢迎中提供帐号绑定入口", { purpose: "link_existing" });
-        if (intake.conversationKind === "group") this.#p.ledger.enqueueDelivery({ intakeId: intake.intakeId,
-          dedupeKey: "onboarding:binding-receipt", kind: "notice", audience: "conversation", targetKind: "conversation",
-          text: "帐号绑定入口会通过机器人私聊发给你；本群任务继续在这里处理。" });
       }
     } catch { /* the welcome is best effort; the task itself must still run */ }
   }

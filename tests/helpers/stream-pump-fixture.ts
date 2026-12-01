@@ -15,7 +15,7 @@ interface StreamState {
   inflight: { owner: string; version: number } | null;
   terminal: number | null;
   degraded: boolean;
-  fallbackState: "none" | "required" | "sent";
+  fallbackState: "none" | "required" | "sent" | "failed";
   quarantined: boolean;
   created: boolean;
   receipt: string | null;
@@ -136,6 +136,7 @@ export function fakeStreamLedger(): FakeStreamLedger {
       } else if (result.status === "failed") {
         current.quarantined = true;
         current.acked = Math.max(current.acked, version);
+        if (current.fallbackState === "required" && current.terminal !== null && version >= current.terminal) current.fallbackState = "failed";
       }
     },
     settleInflight(streamId, status) {
@@ -145,7 +146,11 @@ export function fakeStreamLedger(): FakeStreamLedger {
     },
     markStreamTerminal(streamId, version) { state(streamId).terminal = version; },
     setStreamDegraded(streamId, degraded) { state(streamId).degraded = degraded; },
-    requireStreamFallback(streamId) { state(streamId).fallbackState = "required"; state(streamId).quarantined = true; },
+    requireStreamFallback(streamId) {
+      const current = state(streamId);
+      if (current.fallbackState !== "sent" && current.fallbackState !== "failed") current.fallbackState = "required";
+      current.quarantined = true;
+    },
     streamRecord(streamId) {
       const current = streams.get(streamId);
       if (current === undefined) return null;
