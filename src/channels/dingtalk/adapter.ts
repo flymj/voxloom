@@ -760,7 +760,11 @@ export class DingTalkAdapter implements ChannelAdapter {
             updatedAt: this.#now(),
           };
         }
-        if (live?.registered === false) {
+        // DingTalk may accept the connection (gateway ticket + transport pongs,
+        // callbacks routed) without ever pushing a REGISTERED confirmation frame,
+        // leaving the SDK flag false forever. A received pong proves the server
+        // holds this registered connection, so gate replies on it instead.
+        if (live?.registered === false && live.lastHeartbeatAt == null) {
           return { state: "connecting", detail: "registering", updatedAt: this.#now() };
         }
         return { state: "ready", detail: "", updatedAt: this.#now() };
