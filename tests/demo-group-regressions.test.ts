@@ -30,7 +30,7 @@ test("C1 concurrent knowledge questions: a failed Runtime turn is recoverable an
 
   await new Dispatcher(fixture.dependencies).tick(1_000);
 
-  expect(fixture.channel.updates.at(-1)?.content).toBe(`> User: 关于Nvidia最新的芯片，你有什么振奋人心的硬件特性要分享给我们吗？\n\n${SERVICE_FAILURE_CONTENT}`);
+  expect(fixture.channel.updates.at(-1)?.content).toBe(`> User: 关于Nvidia最新的芯片，你有什么振奋人心的硬件特性要分享给我们吗？\n\n<a atId="user">User</a> ${SERVICE_FAILURE_CONTENT}`);
   expect(fixture.channel.updates.at(-1)?.content).not.toBe("这次没有顺利完成，请稍后再试。");
 
   fixture.runtime.runStatus = "completed";
@@ -169,6 +169,6 @@ test("a failed foreground run whose model connection died says why in the final 
   await new Dispatcher(fixture.dependencies).tick(1_000);
 
   const content = fixture.channel.updates.at(-1)?.content ?? "";
-  expect(content).toBe(`> User: 总结一下\n\n${SERVICE_FAILURE_CONTENT}\n模型流中断：本地代理 ECONNRESET @12.0s，0 token（已重试 1 次）`);
+  expect(content).toBe(`> User: 总结一下\n\n<a atId="user">User</a> ${SERVICE_FAILURE_CONTENT}\n模型流中断：本地代理 ECONNRESET @12.0s，0 token（已重试 1 次）`);
   expect(content).not.toContain("sk-ant");
 });

@@ -250,6 +250,14 @@ function groupAtUserIds(userId: string, displayName: string | undefined): { atUs
   return name === "" ? {} : { atUserIds: { [userId]: name } };
 }
 
+// The deliver-model atUserIds map only fires the @ notification; rendering the
+// @ chip inside the card body additionally needs the create-side cardAtUserIds
+// list (userIdType 1) paired with an <a atId="…"> anchor in the markdown body.
+function cardMentionFields(userId: string, displayName: string | undefined): { cardAtUserIds?: string[]; userIdType?: number } {
+  const name = displayName?.trim() ?? "";
+  return name === "" ? {} : { cardAtUserIds: [userId], userIdType: 1 };
+}
+
 function describeFailure(
   label: string,
   response: { status: number; payload: Record<string, unknown> },
@@ -517,6 +525,7 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
           ...loopArrayParam(input.attachments),
         },
       },
+      ...(group ? cardMentionFields(input.senderId, input.senderDisplayName) : {}),
       imGroupOpenSpaceModel: { supportForward: true },
       imRobotOpenSpaceModel: { supportForward: true },
     });
