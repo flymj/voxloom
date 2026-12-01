@@ -704,7 +704,7 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
       cardData: {
         cardParamMap: {
           [input.contentKey]: body,
-          title,
+          title: title.trim() === "" ? "回复" : title,
           feedbackEnabled: feedbackEnabled ? "true" : "false",
           generationMeta,
           questionChoices: "[]",
@@ -764,7 +764,7 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
       "/v1.0/card/streaming",
       input.accessToken,
       {
-        content: `## ${title}\n\n${body}`,
+        content: title.trim() === "" ? body : `## ${title}\n\n${body}`,
         guid: crypto.randomUUID(),
         isError: false,
         isFinalize: true,

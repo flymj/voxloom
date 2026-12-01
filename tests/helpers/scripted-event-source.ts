@@ -832,16 +832,19 @@ export function createHarness(options: HarnessOptions = {}): AcceptanceHarness {
     }
     const logMissing = page.expired || events.length === 0;
     const lastTerminal = events.findLast(entry => entry.event.kind === "terminal")?.event;
+    const completedTerminal = terminal && lastTerminal?.kind === "terminal" && lastTerminal.code === "completed";
     const terminalText = lastTerminal?.kind === "terminal" ? ({
-      completed: "本轮运行已结束", failed: "任务失败", cancelled: "任务已取消", stream_lost: "进度记录已中断",
+      completed: "已完成", failed: "任务失败", cancelled: "任务已取消", stream_lost: "进度记录已中断",
       partial: "任务未完成", not_started: "任务未开始",
     }[lastTerminal.code] ?? "任务已结束") : "任务已结束";
+    const degraded = (record?.degraded ?? false) || (logMissing && !terminal);
+    const hasAnswer = committed.some(text => text.trim() !== "") || (candidate !== null && candidate.trim() !== "");
     const payload = buildCardPayload({
       committed,
       candidate,
-      degraded: (record?.degraded ?? false) || (logMissing && !terminal),
+      degraded,
       stageText: "",
-      statusText: terminal ? terminalText : "",
+      statusText: completedTerminal && (hasAnswer || degraded) ? "" : terminal ? terminalText : "",
     });
     const clean = DEFAULT_PUBLIC_PATH_POLICY.sanitize(payload);
     return clean;

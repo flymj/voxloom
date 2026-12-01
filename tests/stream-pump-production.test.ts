@@ -62,6 +62,7 @@ test("interim timeout waits for actual terminal; fallback survives pump restart 
   f.publish(3, "FULL AUTHORITATIVE FINAL", true); await f.tick();
   expect(f.calls.filter(c => c.op === "fallback")).toHaveLength(1);
   expect(f.calls.find(c => c.op === "fallback")?.content).toContain("FULL AUTHORITATIVE FINAL");
+  expect(f.calls.find(c => c.op === "fallback")?.content).not.toContain("本轮运行已结束");
   expect(f.ledger.pendingStreamIds()).toEqual([]);
   resumed.stop(); f.pump(); await f.tick();
   expect(f.calls.filter(c => c.op === "fallback")).toHaveLength(1);
@@ -124,7 +125,14 @@ test("eight unknown terminal send failures release the claim for finalized fallb
   expect(f.ledger.streamRecord(f.id)?.fallbackState).toBe("sent");
 });
 
-for (const [code, label, error] of [["completed", "本轮运行已结束", false], ["failed", "任务失败", true], ["cancelled", "任务已取消", false]] as const) {
+test("terminal completed delivers the answer cleanly without a status banner", async () => {
+  const f = fixture(); f.publish(1, "Partial or final text", true, "completed"); f.pump(); await f.tick();
+  expect(f.calls.at(-1)?.content).toBe("Partial or final text");
+  expect(f.calls.at(-1)?.content).not.toContain("本轮运行已结束");
+  expect(f.calls.at(-1)?.error).toBe(false);
+});
+
+for (const [code, label, error] of [["failed", "任务失败", true], ["cancelled", "任务已取消", false]] as const) {
   test(`terminal ${code} has a clear final card state`, async () => {
     const f = fixture(); f.publish(1, "Partial or final text", true, code); f.pump(); await f.tick();
     expect(f.calls.at(-1)?.content).toContain(label);

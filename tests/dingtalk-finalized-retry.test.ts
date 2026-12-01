@@ -50,6 +50,19 @@ test("finalized card retries a duplicate stable create after delivery failure ac
   expect(bodies.at(-1)?.content).not.toContain("任务已受理");
 });
 
+test("a finalized reply with an empty title renders body directly without a heading banner", async () => {
+  const bodies: Record<string, any>[] = [];
+  const api = new DingTalkOpenApi(async (_url, init) => {
+    bodies.push(JSON.parse(String(init?.body)));
+    return new Response(JSON.stringify({ success: true, result: String(_url).endsWith("/streaming") ? true : [{ success: true }] }), { status: 200 });
+  });
+  await api.sendFinalizedCard({ accessToken: "fixture", robotCode: "robot", conversationId: "direct", conversationKind: "direct",
+    senderId: "staff", responseId: "result-card-clean", templateId: "template", contentKey: "content",
+    presentation: { kind: "text", format: "text", text: "Natural reply", title: "" } });
+  expect(bodies[0]?.cardData.cardParamMap.title).toBe("回复");
+  expect(bodies.at(-1)?.content).toBe("Natural reply");
+});
+
 test.each([
   { content: "本轮运行已结束\nAnswer", error: false, title: "本轮运行已结束" },
   { content: "任务已取消", error: false, title: "任务已取消" },
