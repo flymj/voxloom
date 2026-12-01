@@ -277,7 +277,7 @@ export interface WindowAttachment { seq: number; attachment: Attachment; removed
 export type AttachmentFate =
   | { how: "image"; reason?: undefined }
   | { how: "file"; reason?: undefined }
-  | { how: "text"; reason: "removed" | "withheld" | "no_vision" | "image_too_large" | "image_limit" | "file_too_large" | "file_limit" | "not_text_readable" };
+  | { how: "text"; reason: "removed" | "withheld" | "no_vision" | "image_too_large" | "image_limit" | "file_too_large" | "file_limit" | "not_text_readable" | "not_sent" };
 export interface TurnAttachmentPlan {
   /** Attachments to hand to the run, oldest first within their group. */
   images: WindowAttachment[];
@@ -292,7 +292,7 @@ export interface TurnAttachmentPlan {
  * run's inbound directory under the file count, size and total limits. When the limits bind, the most recent attachments are kept and the
  * older ones are left out, each stated by its fate. Removed attachments are never given.
  */
-export function planTurnAttachments(window: readonly WindowAttachment[], options: { vision: boolean; limits?: RunAttachmentLimits }): TurnAttachmentPlan {
+export function planTurnAttachments(window: readonly WindowAttachment[], options: { vision: boolean; limits?: RunAttachmentLimits; /** An external A2A Agent: it is given words only; files stay in the room and are listed by name. */ external?: boolean }): TurnAttachmentPlan {
   const limits = options.limits ?? RUN_ATTACHMENT_LIMITS;
   const fates = new Map<string, AttachmentFate>();
   const key = (item: WindowAttachment): string => `${item.seq}:${item.attachment.sha256}`;
@@ -310,6 +310,7 @@ export function planTurnAttachments(window: readonly WindowAttachment[], options
       imageCount += 1; imageTotal += attachment.size; images.unshift(item); fates.set(key(item), { how: "image" });
       continue;
     }
+    if (options.external === true) { fates.set(key(item), { how: "text", reason: "not_sent" }); continue; }
     if (attachment.size > limits.fileBytes) { fates.set(key(item), { how: "text", reason: "file_too_large" }); continue; }
     if (fileCount >= limits.files || fileTotal + attachment.size > limits.filesTotalBytes) { fates.set(key(item), { how: "text", reason: "file_limit" }); continue; }
     fileCount += 1; fileTotal += attachment.size; files.unshift(item); fates.set(key(item), { how: "file" });
@@ -331,6 +332,7 @@ export function describeAttachment(item: WindowAttachment, fate: AttachmentFate 
     if (fate?.reason === "image_limit") return `[image: ${a.name}, ${dims ?? "?"}; not shown, this run takes at most ${RUN_ATTACHMENT_LIMITS.images} images and newer ones were kept]`;
     return `[image: ${a.name}, ${dims ?? "?"}]`;
   }
+  if (fate?.reason === "not_sent") return `[file: ${a.name}, ${a.mediaType}, ${size}; not sent to you: files of this room are not passed to an external Agent]`;
   if (fate?.how === "file") return `[file: ${a.name}, ${a.mediaType}, ${size}; placed in this run's inbound files]`;
   if (fate?.reason === "file_too_large") return `[file: ${a.name}, ${a.mediaType}, ${size}; not given to this run, files over ${fmtBytes(RUN_ATTACHMENT_LIMITS.fileBytes)} cannot be]`;
   return `[file: ${a.name}, ${a.mediaType}, ${size}; not given to this run, it takes at most ${RUN_ATTACHMENT_LIMITS.files} files (${fmtBytes(RUN_ATTACHMENT_LIMITS.filesTotalBytes)} in all) and newer ones were kept]`;

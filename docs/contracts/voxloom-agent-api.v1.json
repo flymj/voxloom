@@ -250,6 +250,7 @@
     "deliverySteer": true,
     "events": "sse",
     "files": true,
+    "groupA2aMembers": true,
     "groupFiles": true,
     "groupMemory": true,
     "groupOpenRouting": true,
@@ -681,7 +682,8 @@
     ],
     "attestationKinds": [
       "local",
-      "qca"
+      "qca",
+      "a2a"
     ],
     "attestationTtlMs": 600000,
     "capability": "groupLinks",
@@ -1242,7 +1244,8 @@
   "groups": {
     "agentKinds": [
       "local",
-      "qca"
+      "qca",
+      "a2a"
     ],
     "backlogMax": 256,
     "controlFrameTypes": [
@@ -1392,6 +1395,8 @@
       "text"
     ],
     "reasons": [
+      "a2a_card_missing",
+      "a2a_unsupported",
       "account_conflict",
       "agent_disabled",
       "agent_not_found",

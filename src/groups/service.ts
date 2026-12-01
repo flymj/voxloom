@@ -2,8 +2,10 @@
  * The group chat service (G1): the operations behind the Agent API `groups` capability, and the turn engine that makes Agents answer.
  *
  * Authority. A group belongs to the account that created it; every operation takes that account's id and nothing else grants access
- * (another account sees `not_found`). Who may add an Agent is its owner (design section 1): an Agent of another account, an imported
- * `kind: "a2a"` Agent and a QCA Agent are refused with reason `not_owner` / `qca_unsupported`.
+ * (another account sees `not_found`). Who may add an Agent is its owner (design section 1): an Agent of another account is refused with
+ * reason `not_owner`. An Agent the account IMPORTED over A2A (`kind: "a2a"`) is its importer's to add since `capabilities.groupA2aMembers`: it takes turns
+ * like any member, called by the importer's own engine with the importer's key (a turn spends the importer's key and quota). The room's transcript
+ * window goes to the Agent's provider on every turn it takes. Group memory, pins proposed by the Agent and file sharing do not apply to it.
  *
  * Turns. A message that addresses Agents (or follows the routing policy) is committed together with its `turn.granted` events, in
  * one transaction. Each grant runs as an Agent API turn of the Agent's owner in the conversation `group.<groupId>.<agent digest>`,
@@ -58,7 +60,7 @@ export interface InvitationPreview {
   group: { groupId: string; name: string; routing: GroupRouting; memory: ReturnType<typeof groupMemoryOf>; history: GroupSettings["history"]; files: GroupFileSettings; chain: GroupSettings["chain"]; peopleCount: number; agentCount: number };
   invitedBy: { displayName: string; handle: string; engineId: string; engineFingerprint: string };
   home: { engineId: string; publicKey: string; engineFingerprint: string };
-  people: Array<{ displayName: string; handle: string; role: "admin" | "member"; engineFingerprint: string | null; agents: Array<{ name: string; handle: string; kind: "local" | "qca" }> }>;
+  people: Array<{ displayName: string; handle: string; role: "admin" | "member"; engineFingerprint: string | null; agents: Array<{ name: string; handle: string; kind: "local" | "qca" | "a2a" }> }>;
   expiresAt: number;
   note?: string;
 }
@@ -76,7 +78,7 @@ export const INVITATION_STANDING = "If you accept, your Agents in this group run
 export interface TakeoverView extends TakeoverSettings { lastChange?: NonNullable<GroupState["lastChange"]> }
 export interface PendingPostView { eventId: string; text: string; at: number }
 /** An Agent of another engine of the same person, vouched for by that engine (signed): what the home checks before it adds one. */
-export interface AgentAttestationBody { engineId: string; ownerAccountId: string; agentId: string; name: string; kind: "local" | "qca"; issuedAt: number; expiresAt: number }
+export interface AgentAttestationBody { engineId: string; ownerAccountId: string; agentId: string; name: string; kind: "local" | "qca" | "a2a"; issuedAt: number; expiresAt: number }
 export interface AgentAttestation { body: AgentAttestationBody; publicKey: string; signature: string }
 export const ATTESTATION_TTL_MS = 10 * 60_000;
 export const attestationPayload = (body: AgentAttestationBody): string => `voxloom.agent-attestation.v1\n${canonicalJson(body)}`;
@@ -84,8 +86,11 @@ export const attestationPayload = (body: AgentAttestationBody): string => `voxlo
 export interface HomeDelivery { engineId: string; publicKey: string; origin: string; certPin?: string }
 export interface MemberLinkGrant { engineId: string; token: string; expiresAt: number; home: HomeDelivery }
 
-/** What the service needs to know about an Agent of an account. `kind` is the catalog's: `local` Agents and `qca` Agents (a Qoder Cloud Agent its owner connected) can be members. */
-export interface GroupAgentInfo { ref: AgentRef; name: string; kind: string; enabled: boolean }
+/**
+ * What the service needs to know about an Agent of an account. `kind` is the catalog's: `local` Agents, `qca` Agents (a Qoder Cloud Agent its owner connected)
+ * and `a2a` Agents (an external Agent the owner imported; needs `hasCard`) can be members.
+ */
+export interface GroupAgentInfo { ref: AgentRef; name: string; kind: string; enabled: boolean; /** An `a2a` Agent: whether its import still has a card URL to call (never the URL itself). Absent: not an `a2a` Agent. */ hasCard?: boolean }
 export interface GroupDirectory {
   /** The Agent as the account may use it (owned or granted); null when it does not resolve. */
   agent(accountId: string, ref: AgentRef): GroupAgentInfo | null;
@@ -106,6 +111,7 @@ export type TurnPoll =
 export interface GroupTurnPort {
   /** Starts the turn, or finds the one the same `idempotencyKey` started. Throws {@link TurnRefused} when the Agent cannot run now. */
   start(input: { accountId: string; agent: AgentRef; input: string; idempotencyKey: string; conversation: string; groupId: string; /** The `turn.granted` this runs. */ grantSeq: number;
+    /** The member's kind when it is not a local Agent (`a2a`: an imported external Agent, called by the owner's engine; `qca`). Absent: local. */ agentKind?: "qca" | "a2a";
     /** G4: images of the window the run sees as vision input (only given when the Agent's model supports images). */ images?: Array<{ mime: string; filename: string; dataBase64: string }>;
     /** G4: files of the window, placed in the run's inbound files. */ files?: Array<{ filename: string; mime: string; bytes: Uint8Array }> }): Promise<{ runId: string }>;
   /** G4: whether the Agent's model takes images (absent: no). */
@@ -147,9 +153,14 @@ export interface GroupServiceOptions {
   authNow?: () => number;
   /** G5: bytes a member engine of another person may fetch per day (default 256 MiB, never below the group's per-file limit). */
   blobDailyBytes?: number;
+  /**
+   * `capabilities.groupA2aMembers`: this engine admits an imported A2A Agent as a member (default true). False behaves as an engine without the capability
+   * (what an older engine does): an `a2a` Agent, attestation or proposed member is refused with reason `a2a_unsupported`. A test seam.
+   */
+  a2aMembers?: boolean;
 }
 
-export interface GroupMemberView { ref: MemberRef; handle: string; displayName: string; role: "admin" | "member"; via: AgentRef[]; own: boolean; /** Present (`qca`) on a Qoder Cloud Agent member; absent on every other member. */ agentKind?: "qca"; joinedSeq: number }
+export interface GroupMemberView { ref: MemberRef; handle: string; displayName: string; role: "admin" | "member"; via: AgentRef[]; own: boolean; /** Present (`qca`, or `a2a` for an imported external Agent) on a member that is not a local Agent; absent on every other member. */ agentKind?: "qca" | "a2a"; joinedSeq: number }
 export interface ActiveTurnView { agent: AgentRef; grantSeq: number; chainId: string; triggerSeq: number }
 export interface GroupSummary { groupId: string; /** G2: this engine sequences the group (always true for a group of one engine). */ isHome: boolean; name: string; routing: GroupRouting; memberCount: number; agentCount: number; headSeq: number; createdAt: number; lastActivityAt: number; lastMessage: { seq: number; at: number; author: EventAuthor; text: string } | null; readSeq: number; unread: number }
 /** A turn parked for its Agent's owner. `runId` is the Agent API run to decide through the ordinary run routes; it is shown to the owner only and is never part of the log. */
@@ -467,9 +478,10 @@ export class GroupService implements BlobService {
     if (ref.ownerAccountId !== accountId) throw new GroupError("not_granted", "not_owner", "Only an Agent's owner can add it to a group. Ask its owner to add it from their own account.");
     const info = this.#options.directory.agent(accountId, ref);
     if (info === null) throw new GroupError("not_found", "agent_not_found", "That Agent does not exist or is not available to you.");
-    if (info.kind === "a2a") throw new GroupError("not_granted", "not_owner", "An imported A2A Agent belongs to its provider, not to the person who imported it, so it cannot be added to a group. Its owner can add it from their own VoxLoom.");
-    if (info.kind !== "local" && info.kind !== "qca") throw new GroupError("not_granted", "qca_unsupported", "This kind of Agent cannot be a group member in this version; only local Agents and Qoder Cloud Agents you connected can.");
+    if (info.kind === "a2a" && this.#options.a2aMembers === false) throw new GroupError("not_granted", "a2a_unsupported", "This engine cannot take an imported A2A Agent into a group; update it, or add the Agent from an engine that can.");
+    if (info.kind !== "local" && info.kind !== "qca" && info.kind !== "a2a") throw new GroupError("not_granted", "qca_unsupported", "This kind of Agent cannot be a group member in this version; only local Agents, Qoder Cloud Agents and A2A Agents you imported can.");
     if (!info.enabled) throw new GroupError("invalid_request", "agent_disabled", "That Agent is disabled.");
+    if (info.kind === "a2a" && info.hasCard !== true) throw new GroupError("invalid_request", "a2a_card_missing", "That imported A2A Agent has no card address to call. Import it again.");
     return info;
   }
 
@@ -806,6 +818,8 @@ export class GroupService implements BlobService {
   proposePin(groupId: string, agent: AgentRef, input: { text: string; sources: readonly number[]; grantSeq: number | null }): { status: "proposed"; pinId: string } | { status: "rejected"; reason: string } {
     const state = this.#store.state(groupId);
     if (state === null || state.deleted || !hasAgent(state, agent) || !this.hostsAgent(state, agent)) return { status: "rejected", reason: "not_member" };
+    // An imported A2A Agent has no group memory: it cannot propose to the pinboard.
+    if (this.#isA2aMember(state, agent)) return { status: "rejected", reason: "a2a_no_memory" };
     const text = input.text.normalize("NFKC").trim();
     const sources = [...new Set(input.sources.filter(seq => Number.isSafeInteger(seq) && seq >= 1 && seq <= state.headSeq))].slice(0, PIN_LIMITS.sourcesMax).sort((a, b) => a - b);
     const pinId = `pinp-${input.grantSeq ?? 0}-${new Bun.CryptoHasher("sha256").update(`${agentKey(agent)}\n${text}`).digest("hex").slice(0, 12)}`;
@@ -1060,6 +1074,11 @@ export class GroupService implements BlobService {
     if (state !== null && !this.isHome(state)) this.#manager?.sendLive(groupId, frame);
   }
 
+  /** Whether `agent` is a member that is an imported external A2A Agent (no group memory, no file sharing, no tool approvals). */
+  #isA2aMember(state: GroupState, agent: AgentRef): boolean {
+    return state.members.some(member => member.ref.kind === "agent" && sameAgent(member.ref, agent) && member.agentKind === "a2a");
+  }
+
   #gone(groupId: string, agent: AgentRef): boolean {
     const state = this.#store.state(groupId);
     return this.#closed || state === null || state.deleted || !hasAgent(state, agent);
@@ -1094,11 +1113,13 @@ export class GroupService implements BlobService {
     if (this.#store.head(groupId) < grant.body.upToSeq) { end("unavailable", "replica_behind"); return; }
     const events = this.#store.events(groupId).filter(event => event.seq <= grant.body.upToSeq);
     this.#liveOwn(groupId, { type: "turn.typing", groupId, agent, chainId, grantSeq: grant.seq });
+    const agentKind = state.members.find(member => member.ref.kind === "agent" && sameAgent(member.ref, agent))?.agentKind;
     const prepared = await this.#prepareTurn(accountId, groupId, state, events, agent, triggerSeq, grant.body.upToSeq, controls.files, grant.body.reason);
     if (this.#closed) return;
     let runId: string;
     try {
       ({ runId } = await this.#options.turns.start({ accountId, agent, input: prepared.input, idempotencyKey: `group:${groupId}:${grant.seq}`, conversation: groupConversationId(groupId, agent), groupId, grantSeq: grant.seq,
+        ...(agentKind === undefined ? {} : { agentKind }),
         ...(prepared.images.length === 0 ? {} : { images: prepared.images }), ...(prepared.files.length === 0 ? {} : { files: prepared.files }) }));
     } catch (error) {
       if (error instanceof TurnRefused) end(error.outcome, error.reason, error.detail);
@@ -1259,9 +1280,11 @@ export class GroupService implements BlobService {
    */
   async #prepareTurn(accountId: string, groupId: string, state: GroupState, events: readonly GroupEvent[], agent: AgentRef, triggerSeq: number, upToSeq: number, ingest: AgentControls["files"] = "all", reason?: GrantReason): Promise<{ input: string; images: Array<{ mime: string; filename: string; dataBase64: string }>; files: Array<{ filename: string; mime: string; bytes: Uint8Array }> }> {
     const base = { state, events, agent, triggerSeq, upToSeq, ...(reason === undefined ? {} : { reason }) };
+    // An external A2A Agent is given words only: images become their text line, files are listed by name and never sent (the room's files stay in the room).
+    const external = state.members.some(member => member.ref.kind === "agent" && sameAgent(member.ref, agent) && member.agentKind === "a2a");
     if (!events.some(event => event.type === "message.posted" && (event.body.attachments?.length ?? 0) > 0)) return { input: renderTurnInput(base), images: [], files: [] };
     let vision = false;
-    try { vision = (await this.#options.turns.supportsImages?.(accountId, agent)) === true; } catch { vision = false; }
+    if (!external) { try { vision = (await this.#options.turns.supportsImages?.(accountId, agent)) === true; } catch { vision = false; } }
     const lines = (shown: ReadonlySet<number>, unavailable: ReadonlySet<string>, plan: ReturnType<typeof planTurnAttachments>, window: WindowAttachment[]): Map<number, string[]> => {
       const out = new Map<number, string[]>();
       for (const item of window) {
@@ -1283,7 +1306,7 @@ export class GroupService implements BlobService {
       return own || (ingest === "images_only" && item.attachment.kind === "image") ? item : { ...item, withheld: true };
     });
     let window = mark(windowAttachments(events, upToSeq, shown));
-    let plan = planTurnAttachments(window, { vision });
+    let plan = planTurnAttachments(window, { vision, external });
     const unavailable = new Set<string>();
     const have = new Map<string, Uint8Array>();
     const need = async (): Promise<void> => {
@@ -1300,7 +1323,7 @@ export class GroupService implements BlobService {
     if (rendered.shown.length !== shown.size || rendered.shown.some(seq => !shown.has(seq))) {
       shown = new Set(rendered.shown);
       window = mark(windowAttachments(events, upToSeq, shown));
-      plan = planTurnAttachments(window, { vision });
+      plan = planTurnAttachments(window, { vision, external });
       await need();
       rendered = renderTurnWindow({ ...base, attachmentLines: lines(shown, unavailable, plan, window) });
     }
@@ -1422,13 +1445,13 @@ export class GroupService implements BlobService {
   /** What an Agent of this engine may share in `groupId`: the group's per-file limit and name; null when it is not a member here (or the group is gone). */
   shareLimits(groupId: string, agent: AgentRef): { maxFileBytes: number; groupName: string } | null {
     const state = this.#store.state(groupId);
-    if (state === null || state.deleted || !hasAgent(state, agent) || !this.hostsAgent(state, agent)) return null;
+    if (state === null || state.deleted || !hasAgent(state, agent) || !this.hostsAgent(state, agent) || this.#isA2aMember(state, agent)) return null;
     return { maxFileBytes: filesOf(state.settings).maxFileBytes, groupName: state.name };
   }
   /** Stores the bytes an Agent wants to share in the group's blob store (the group's size and quota limits apply) and returns the attachment as it will be posted. Nothing is shown to the room yet. */
   async stageShare(groupId: string, agent: AgentRef, input: { name: string; bytes: Uint8Array }): Promise<Attachment> {
     const state = this.#store.state(groupId);
-    if (state === null || state.deleted || !hasAgent(state, agent) || !this.hostsAgent(state, agent)) throw new GroupError("not_found", "group_not_found", "Group not found.");
+    if (state === null || state.deleted || !hasAgent(state, agent) || !this.hostsAgent(state, agent) || this.#isA2aMember(state, agent)) throw new GroupError("not_found", "group_not_found", "Group not found.");
     const blobs = this.#blobStore();
     const sha256 = new Bun.CryptoHasher("sha256").update(input.bytes).digest("hex");
     const files = filesOf(state.settings);
@@ -1442,6 +1465,8 @@ export class GroupService implements BlobService {
   }
   /** The owner approved: the attachment goes with the Agent's reply of this grant. False when the turn is no longer open. */
   attachShare(groupId: string, grantSeq: number, agent: AgentRef, attachment: Attachment): boolean {
+    const state = this.#store.state(groupId);
+    if (state === null || this.#isA2aMember(state, agent)) return false;
     if (this.#openGrantOf(groupId, agent, grantSeq) === null) return false;
     this.#store.addShare(groupId, grantSeq, attachment, this.#now);
     return true;
@@ -1910,7 +1935,8 @@ export class GroupService implements BlobService {
       const handle = body.handle; const displayName = body.displayName; const ownerOf = body.ownerOf as HumanRef | undefined; const engine = body.engine as EngineKey | undefined;
       if (member.kind !== "agent" || member.engineId !== engineId || typeof handle !== "string" || typeof displayName !== "string" || ownerOf === undefined || ownerOf.kind !== "human" || ownerOf.engineId !== engineId || body.role !== "member") return reject("invalid_body");
       if (engine === undefined || engine.id !== engineId || state.engines[engineId] !== engine.publicKey || body.consent !== undefined || body.sameAs !== undefined || body.personLink !== undefined) return reject("invalid_body");
-      if (body.agentKind !== undefined && body.agentKind !== "qca") return reject("invalid_body");
+      if (body.agentKind !== undefined && body.agentKind !== "qca" && body.agentKind !== "a2a") return reject("invalid_body");
+      if (body.agentKind === "a2a" && this.#options.a2aMembers === false) return reject("a2a_unsupported", "This group's home cannot take an imported A2A Agent as a member.");
       if (handle !== handleBase(handle, "") || handle === "" || displayName.trim() === "" || displayName.length > 120) return reject("invalid_handle");
       if (hasAgent(state, member)) return reject("already_member");
       if (new Set(handlesOf(this.#store.events(groupId)).values()).has(handle) || isEveryoneToken(handle)) return reject("handle_taken", "That name is already used in the group; choose another.");
@@ -2100,7 +2126,7 @@ export class GroupService implements BlobService {
     const identity = this.#options.engine?.identity;
     if (identity === undefined) throw new GroupError("unavailable", "no_engine_identity", "This engine has no identity.");
     const info = this.#checkAddable(accountId, ref);
-    const body: AgentAttestationBody = { engineId: identity.id, ownerAccountId: ref.ownerAccountId, agentId: ref.agentId, name: info.name, kind: info.kind === "qca" ? "qca" : "local", issuedAt: this.#now, expiresAt: this.#now + ATTESTATION_TTL_MS };
+    const body: AgentAttestationBody = { engineId: identity.id, ownerAccountId: ref.ownerAccountId, agentId: ref.agentId, name: info.name, kind: info.kind === "qca" || info.kind === "a2a" ? info.kind : "local", issuedAt: this.#now, expiresAt: this.#now + ATTESTATION_TTL_MS };
     return { body, publicKey: identity.publicKey, signature: identity.sign(attestationPayload(body)) };
   }
 
@@ -2164,7 +2190,8 @@ export class GroupService implements BlobService {
     const body = attestation?.body;
     const bad = (reason: string, message: string, code: "invalid_request" | "not_granted" = "invalid_request"): never => { throw new GroupError(code, reason, message); };
     if (typeof body !== "object" || body === null || typeof attestation.signature !== "string" || typeof attestation.publicKey !== "string") return bad("invalid_attestation", "remote entries must be signed Agent attestations from the Agent's own engine.");
-    if (!isEngineIdValue(body.engineId) || typeof body.ownerAccountId !== "string" || typeof body.agentId !== "string" || typeof body.name !== "string" || (body.kind !== "local" && body.kind !== "qca") || !Number.isFinite(body.issuedAt) || !Number.isFinite(body.expiresAt)) return bad("invalid_attestation", "The attestation is malformed.");
+    if (!isEngineIdValue(body.engineId) || typeof body.ownerAccountId !== "string" || typeof body.agentId !== "string" || typeof body.name !== "string" || (body.kind !== "local" && body.kind !== "qca" && body.kind !== "a2a") || !Number.isFinite(body.issuedAt) || !Number.isFinite(body.expiresAt)) return bad("invalid_attestation", "The attestation is malformed.");
+    if (body.kind === "a2a" && this.#options.a2aMembers === false) return bad("a2a_unsupported", "This engine cannot take an imported A2A Agent into a group; update it, or add the Agent from an engine that can.", "not_granted");
     if (body.engineId === identity.id) return bad("same_engine", "That Agent lives on this engine: add it as a local Agent.");
     if (this.#now > body.expiresAt || this.#now < body.issuedAt - 60_000) return bad("attestation_expired", "The attestation has expired; ask the Agent's engine for a new one.");
     const link = this.#store.linkBetween({ engineId: identity.id, accountId }, { engineId: body.engineId, accountId: body.ownerAccountId });
@@ -2862,7 +2889,7 @@ export class GroupService implements BlobService {
     const inviter = humanHolder(state.members, invitation.invitedBy.accountId);
     const people = state.members.filter(member => member.ref.kind === "human").map(member => ({
       displayName: member.displayName, handle: member.handle, role: member.role, engineFingerprint: fingerprintOfEngine(member.ref.engineId ?? state.originEngineId),
-      agents: state.members.filter(other => other.ref.kind === "agent" && accountsOf(member).includes(other.ref.ownerAccountId)).map(other => ({ name: other.displayName, handle: other.handle, kind: other.agentKind === "qca" ? "qca" as const : "local" as const })),
+      agents: state.members.filter(other => other.ref.kind === "agent" && accountsOf(member).includes(other.ref.ownerAccountId)).map(other => ({ name: other.displayName, handle: other.handle, kind: other.agentKind ?? "local" as const })),
     }));
     return {
       group: { groupId: state.groupId, name: state.name, routing: state.routing, memory: groupMemoryOf(state.settings), history: state.settings.history, files: filesOf(state.settings), chain: clampChain(state.settings.chain), peopleCount: people.length, agentCount: agentRefs(state).length },
@@ -2908,8 +2935,9 @@ export class GroupService implements BlobService {
     const verified = attestations.map((attestation, index) => {
       const body = attestation?.body;
       if (typeof body !== "object" || body === null || typeof attestation.signature !== "string" || attestation.publicKey !== engine.publicKey || !isEngineIdValue(body.engineId) || body.engineId !== engine.id) return refuse("invalid_attestation", "Each Agent must be attested by the engine that joins.");
-      if (body.ownerAccountId !== statement.accountId) return refuse("not_owner", "Only a person's own Agents can join with them: an Agent of another account (an imported A2A Agent is never the importer's) is not theirs to add.", "not_granted");
-      if (body.kind !== "local" && body.kind !== "qca") return refuse("not_owner", "Only a local Agent or a Qoder Cloud Agent of the person can be a member.", "not_granted");
+      if (body.ownerAccountId !== statement.accountId) return refuse("not_owner", "Only a person's own Agents can join with them: an Agent of another account is not theirs to add.", "not_granted");
+      if (body.kind !== "local" && body.kind !== "qca" && body.kind !== "a2a") return refuse("not_owner", "Only a local Agent, a Qoder Cloud Agent or an imported A2A Agent of the person can be a member.", "not_granted");
+      if (body.kind === "a2a" && this.#options.a2aMembers === false) return refuse("a2a_unsupported", "This group's home cannot take an imported A2A Agent as a member; ask its admin to update the engine.", "not_granted");
       if (!Number.isFinite(body.issuedAt) || !Number.isFinite(body.expiresAt) || this.#now > body.expiresAt || this.#now < body.issuedAt - 60_000) return refuse("attestation_expired", "An attestation has expired; accept again.");
       if (!verifySignature(engine.publicKey as string, attestationPayload(body), attestation.signature)) return refuse("bad_attestation", "An attestation is not signed by the joining engine.", "not_granted");
       if (!statement.agents.some(agent => sameAgent(agent, { ownerAccountId: body.ownerAccountId, agentId: body.agentId })) || typeof body.name !== "string" || typeof body.agentId !== "string") return refuse("invalid_attestation", `Agent ${index + 1} is not in the consent.`);
@@ -2984,8 +3012,8 @@ export class GroupService implements BlobService {
   }
 
   /**
-   * `POST /group-invitations/accept`: this person joins. The Agents named must be this account's own local (or QCA) Agents; an imported A2A Agent is
-   * `not_owner`. The home answers with this engine's link (address, token); the engine stores it and starts replicating.
+   * `POST /group-invitations/accept`: this person joins. The Agents named must be this account's own local, QCA or imported A2A Agents (another account's is
+   * `not_owner`; an `a2a` one needs a home with `groupA2aMembers`, else `a2a_unsupported`). The home answers with this engine's link (address, token); the engine stores it and starts replicating.
    */
   async acceptInvitation(accountId: string, input: { code: unknown; agents: AgentRef[]; asHumanOnly?: boolean }): Promise<{ groupId: string; joinSeq: number; history: GroupSettings["history"]; home: HomeView }> {
     const identity = this.#options.engine?.identity;

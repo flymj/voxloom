@@ -10,6 +10,18 @@ when `--notes` is omitted.
 
 - Update the FlyClaw Runtime release pin to `0578f861`.
 
+### Group chat: imported A2A Agents as members (`capabilities.groupA2aMembers`, SDK 1.4.26)
+
+- An Agent a person imported over A2A (catalog `kind: "a2a"`) can be added to a group by the account that imported it (create, add members, `remote` attestations,
+  invitations); this reverses the former `not_owner` rule. Someone else's Agent is still `not_owner`; a disabled import is `agent_not_found`/`agent_disabled`, one without a
+  card `a2a_card_missing`; an engine without the capability refuses an `a2a` Agent or attestation with `a2a_unsupported`.
+- The member carries `agentKind: "a2a"` in `member.joined`, views and attestations (`kind: "a2a"`). Its turns run on its owner's engine through the direct A2A run
+  (conversation `group.<groupId>.<digest>`, one remote context per group and Agent) with the key of the importer; the prompt explains `NO_REPLY`, images are text
+  lines and files are listed by name (nothing is sent). Mute, daily budget, `ask_me`, presence and chain caps apply as for any member; group memory, pins and file sharing do not.
+- Turn endings: `a2a_gone`, `a2a_unavailable`, `a2a_key_missing`, `a2a_auth_refused`, `a2a_unreachable`, `a2a_certificate` (`unavailable`), `a2a_needs_input`, `a2a_rejected`,
+  `a2a_cancelled_by_provider`, `a2a_failed`, `a2a_unknown_outcome` (`failed`), each with a `detail`.
+- SDK 1.4.26: `supportsGroupA2aMembers`, `GroupAgentKind`, `GroupMemberAgentKind`, `GROUP_MEMBER_AGENT_KINDS`, `GROUP_A2A_TURN_REASONS`. Wiring: `docs/group-a2a-members-client-wiring.md`.
+
 ### Group chat: free conversation, free for all, `@all`, Stop (`capabilities.groupOpenRouting`, SDK 1.4.25)
 
 - New routing policy `open` ("free conversation"): a person's message that mentions nobody is heard by every Agent, one at a time (deterministic rotating

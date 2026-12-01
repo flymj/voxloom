@@ -67,6 +67,14 @@ export const GROUP_GRANT_REASONS = ["mention", "relay", "routing.facilitator", "
  * message they do nothing. Offer exactly these in the composer. A member whose handle is one of them keeps it (the word then means only that member).
  */
 export const GROUP_EVERYONE_TOKENS = ["all", "everyone", "所有人", "全体成员"] as const;
+/** `GroupMember.agentKind` values (SDK 1.4.26 adds `a2a`, `capabilities.groupA2aMembers`); a local Agent and a person carry no `agentKind`. */
+export const GROUP_MEMBER_AGENT_KINDS = ["qca", "a2a"] as const;
+/**
+ * `turn.ended.body.reason` of a turn of an imported A2A member (SDK 1.4.26, `capabilities.groupA2aMembers`); `detail` says in words what the owner can do. `unavailable`:
+ * `a2a_gone`, `a2a_unavailable`, `a2a_key_missing`, `a2a_auth_refused`, `a2a_unreachable`, `a2a_certificate`; `failed`: `a2a_needs_input`, `a2a_rejected`,
+ * `a2a_cancelled_by_provider`, `a2a_failed`, `a2a_unknown_outcome`. Stop and removal end it `cancelled` with the room's own reasons. See docs/group-a2a-members-client-wiring.md.
+ */
+export const GROUP_A2A_TURN_REASONS = ["a2a_auth_refused", "a2a_cancelled_by_provider", "a2a_certificate", "a2a_failed", "a2a_gone", "a2a_key_missing", "a2a_needs_input", "a2a_rejected", "a2a_unavailable", "a2a_unknown_outcome", "a2a_unreachable"] as const;
 /** What a waiting turn waits its Agent's owner for (`turn.waiting.body.kind`, `GroupView.waiting[].kind`). */
 export const GROUP_WAIT_KINDS = ["approval", "draft", "input"] as const;
 export const GROUP_TURN_OUTCOMES = ["cancelled", "failed", "replied", "silent", "unavailable"] as const;

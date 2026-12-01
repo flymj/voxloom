@@ -56,7 +56,7 @@ test("the owner adds the QCA Agent their desktop connected: it joins like a loca
   expect(joined).toHaveLength(1);
 });
 
-test("only its owner adds it: another account, an unregistered id and a revoked-by-nothing foreign ref are refused; an imported A2A rule is unchanged", async () => {
+test("only its owner adds it: another account, an unregistered id and a revoked-by-nothing foreign ref are refused", async () => {
   const f = await setup();
   expect((await register(f)).status).toBe(200);
   const bobToken = await f.mcpToken(f.bob);

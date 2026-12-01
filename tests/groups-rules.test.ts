@@ -204,3 +204,16 @@ test("the contract's group lists equal the code: event types, live frames, polic
   // The reasons a turn can end with (ports.ts, service.ts): all are in the contract.
   for (const reason of ["executor_unavailable", "agent_unavailable", "conversation_busy", "account_not_connected", "waiting_for_approval", "waiting_for_input", "owner_timeout", "qca_offline", "qca_failed", "qca_needs_input", "qca_egress_denied", "qca_timeout", "qca_start_failed", "qca_unknown_outcome", "start_failed", "poll_failed", "timeout", "removed", "not_member", "run_failed"]) expect(AGENT_API_GROUPS.turnReasons as readonly string[], reason).toContain(reason);
 });
+
+test("the transcript of an imported A2A member carries the conventions an external Agent does not know; a local Agent's does not", () => {
+  const state = stateOf(created(), aliceJoined, agentJoined(A, "builder", ALICE, { agentKind: "a2a" }), agentJoined(B, "reviewer"), { type: "message.posted", body: { text: "@builder status?", mentions: [A] } } as GroupEventBody);
+  const events = log(created(), aliceJoined, agentJoined(A, "builder", ALICE, { agentKind: "a2a" }), agentJoined(B, "reviewer"), { type: "message.posted", body: { text: "@builder status?", mentions: [A] } } as GroupEventBody);
+  const external = renderTurnInput({ state, events, agent: A, triggerSeq: 5, upToSeq: 5 });
+  expect(external).toContain("You are an external Agent");
+  expect(external).toContain("exactly NO_REPLY");
+  expect(external).toContain("posted into the room as one plain-text message");
+  const open = renderTurnInput({ state, events, agent: A, triggerSeq: 5, upToSeq: 5, reason: "routing.open" });
+  expect(open).toContain("You are an external Agent");
+  expect(open).toContain("free conversation");
+  expect(renderTurnInput({ state, events, agent: B, triggerSeq: 5, upToSeq: 5 })).not.toContain("external Agent");
+});
