@@ -478,7 +478,7 @@ export class StreamDeliveryPump {
         if (this.#generation.get(streamId) !== gen) return receipt;
         return await this.#scheduledSend(record, `${claim.version}:final`, true, () => this.#send.updateStream({ connectionId: record.connectionId, streamId,
           operationId: stableOperationId(streamId, claim.version), contentKey: "content", content: text, ...(card?.progress === undefined ? {} : { progress: card.progress }), full: true, final: true, ...(card?.waitingForInput ? { waitingForInput: true } : {}),
-          ...(card?.questionInteraction ? { questionInteraction: card.questionInteraction } : {}), error: !preview && this.#terminalError(record) })) ?? receipt;
+          ...(card?.questionInteraction ? { questionInteraction: card.questionInteraction } : {}), ...(card?.generationMeta === undefined ? {} : { generationMeta: card.generationMeta }), error: !preview && this.#terminalError(record) })) ?? receipt;
       }) : create;
       void this.#deliver(streamId, claim, gen, finalizedCreate, "created", hasReply, record, card?.publicReply, card?.tail);
     } else {
@@ -494,6 +494,7 @@ export class StreamDeliveryPump {
         final: claim.terminal,
         ...(card?.waitingForInput ? { waitingForInput: true } : {}),
         ...(card?.questionInteraction ? { questionInteraction: card.questionInteraction } : {}),
+        ...(card?.generationMeta === undefined ? {} : { generationMeta: card.generationMeta }),
         error: !preview && claim.terminal && this.#terminalError(record),
       })), "updated", hasReply, record, card?.publicReply, card?.tail);
     }
@@ -1125,7 +1126,7 @@ export class StreamDeliveryPump {
     return eventAudience({ kind: "body.commit", outputId: "o", text: "" }, facts) !== null;
   }
 
-  #cardContent(record: StreamRecordView, claim: StreamClaimView, facts: VisibilityFacts, blocked: boolean, maxChars?: number, summary?: string | null): { text: string; hasReply: boolean; publicReply?: string; tail?: string[]; waitingForInput: boolean; questionInteraction?: StreamStart["questionInteraction"]; progress?: readonly string[] } {
+  #cardContent(record: StreamRecordView, claim: StreamClaimView, facts: VisibilityFacts, blocked: boolean, maxChars?: number, summary?: string | null): { text: string; hasReply: boolean; publicReply?: string; tail?: string[]; waitingForInput: boolean; questionInteraction?: StreamStart["questionInteraction"]; progress?: readonly string[]; generationMeta?: string } {
     const loop = this.#ledger.loopStreamState?.(record.streamId);
     if (loop && ((!claim.terminal && ["waiting", "paused", "pausing", "stopping", "blocked"].includes(loop.status)) || (claim.terminal && loop.status === "stopped"))) {
       const labels: Record<string,string> = {waiting:"等待下次检查",paused:"持续任务已暂停",pausing:"正在暂停",stopping:"正在停止",stopped:"持续任务已停止",blocked:"持续任务需要处理，请查看 Console"};
@@ -1267,20 +1268,22 @@ export class StreamDeliveryPump {
     const history = record.conversationKind === "group" && (claim.terminal || (suspended && !allowsQuestion)) ? this.#historyLink(record) : "";
     const body = replyPathPolicy().sanitize(payload);
     let clean = body + history;
-    // Display-only recap for a completed plain answer; never part of publicReply or any stored answer text.
+    // Display-only recap for a completed plain answer: emitted in the card's dedicated generationMeta footer so the answer body and copy button stay clean, never part of publicReply or any stored answer text.
     const terminalEvent = page.events.find(e => e.event.kind === "terminal" && e.event.code === "completed");
     const recap = claim.terminal && fullAnswerShown && allowsCommitted && !degraded && terminalEvent !== undefined && page.events[0] !== undefined
       ? narrationRecap(view, terminalEvent.at - page.events[0].at) : "";
+    let generationMeta: string | undefined = recap === "" ? undefined : replyPathPolicy().sanitize(recap);
     const publicClean = clean;
-    const withRecap = recap === "" ? clean : replyPathPolicy().sanitize(`${body}\n\n（${recap}）`) + history;
-    if (!(record.conversationKind === "direct" && record.targetKind !== "robot" && maxChars !== undefined && Number.isSafeInteger(maxChars) && maxChars > 0 && withRecap.length > maxChars)) clean = withRecap;
     // Private task pages enforce the owner's access. Keep the full durable answer there,
     // and update this same card with its entry point instead of exceeding a verified limit.
     // Group answers retain their existing audience/delivery behavior.
     if (record.conversationKind === "direct" && record.targetKind !== "robot" && maxChars !== undefined && Number.isSafeInteger(maxChars) && maxChars > 0 && clean.length > maxChars) {
       const head = claim.terminal ? (completedTerminal ? "" : `${this.#terminalText(record)}\n\n`) : "任务正在执行\n\n";
       const entry = `${head}内容超过卡片显示长度，请在任务页查看全文。${this.#historyLink(record)}`;
-      if (entry.length <= maxChars) clean = entry;
+      if (entry.length <= maxChars) {
+        clean = entry;
+        generationMeta = undefined;
+      }
     }
     // The progress window is bounded above; the answer is never a lossy tail preview.
     // Provider rejection must enter the existing delivery fallback/retry path.
@@ -1294,6 +1297,6 @@ export class StreamDeliveryPump {
     }
     if (questionInteraction?.token !== activeToken) questionInteraction = undefined;
     const waitingForInput = (allowsQuestion || suspended) && !page.events.some(e => e.event.kind === "terminal");
-    return { text: clean, hasReply, waitingForInput, ...(tailChunks.length > 0 ? { tail: tailChunks } : {}), ...(claim.terminal && groupReply && !degraded && page.events.some(e => e.event.kind === "terminal" && e.event.code === "completed") ? { publicReply: publicClean } : {}), ...(progress === undefined ? {} : { progress }), ...(allowsQuestion && waitingForInput && questionInteraction ? { questionInteraction } : {}) };
+    return { text: clean, hasReply, waitingForInput, ...(tailChunks.length > 0 ? { tail: tailChunks } : {}), ...(claim.terminal && groupReply && !degraded && page.events.some(e => e.event.kind === "terminal" && e.event.code === "completed") ? { publicReply: publicClean } : {}), ...(progress === undefined ? {} : { progress }), ...(generationMeta === undefined ? {} : { generationMeta }), ...(allowsQuestion && waitingForInput && questionInteraction ? { questionInteraction } : {}) };
   }
 }
