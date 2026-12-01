@@ -106,6 +106,9 @@ export interface DingTalkTaskCardCreate {
   feedbackEnabled: boolean;
   waitingForInput?: boolean;
   questionInteraction?: { token: string; choices: readonly string[] };
+  conversationKind?: "group" | "direct";
+  senderId?: string;
+  senderDisplayName?: string;
 }
 
 export interface DingTalkTaskCardDeliver {
@@ -590,6 +593,7 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
   }
 
   async createTaskCard(input: DingTalkTaskCardCreate): Promise<{ outTrackId: string; created: boolean }> {
+    const group = input.conversationKind === "group";
     const created = await this.#post("/v1.0/card/instances", input.accessToken, {
       cardTemplateId: input.templateId,
       outTrackId: input.streamId,
@@ -605,6 +609,7 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
           ...aiCardLayoutParams(input.contentKey),
         },
       },
+      ...(group && input.senderId !== undefined ? cardMentionFields(input.senderId, input.senderDisplayName) : {}),
       imRobotOpenSpaceModel: { supportForward: true },
       imGroupOpenSpaceModel: { supportForward: true },
     });
@@ -740,6 +745,7 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
           ...loopArrayParam(input.attachments),
         },
       },
+      ...(group ? cardMentionFields(input.senderId, input.senderDisplayName) : {}),
       imGroupOpenSpaceModel: { supportForward: true },
       imRobotOpenSpaceModel: { supportForward: true },
     });

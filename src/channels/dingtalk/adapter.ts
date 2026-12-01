@@ -1079,6 +1079,9 @@ export class DingTalkAdapter implements ChannelAdapter {
         feedbackEnabled: input.feedbackEnabled,
         ...(input.waitingForInput ? { waitingForInput: true } : {}),
         ...(input.questionInteraction ? { questionInteraction: input.questionInteraction } : {}),
+        conversationKind: input.target.conversationKind,
+        senderId: input.target.senderId,
+        ...(input.target.senderDisplayName === undefined ? {} : { senderDisplayName: input.target.senderDisplayName }),
       });
       this.#assertSameConnection(input.target.connectionId, state);
       this.#assertStreamDelivery(input.streamId);

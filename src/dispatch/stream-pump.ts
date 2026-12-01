@@ -3,7 +3,7 @@ import { planResult } from "../accounts/personal-tools/delivery-port.ts";
 import type { ReplyWindow } from "./personal-reply-reaction.ts";
 import { cardPage, cardStartSeq } from "../accounts/personal-tools/run-events/card-segment.ts";
 import { failureText } from "../accounts/personal-tools/channel-messages.ts";
-import { stableOperationId, questionQuoteLine } from "./stream-delivery.ts";
+import { stableOperationId, questionQuoteLine, mentionAnchorLine, stripLeadingMentionAddress } from "./stream-delivery.ts";
 import type {
   SettleStreamSendInput,
   StreamClaimView,
@@ -156,6 +156,8 @@ export interface StreamDeliveryPumpPorts {
   replyStarted?: (record: StreamRecordView, window: ReplyWindow) => Promise<void>;
   /** DingTalk topic-group thread mount id for a group intake; null when absent. Resolved from the inbox event. */
   topicMountId?(intakeId: string): string | null;
+  /** The original question text for a group intake, read from the durable inbox event. The intake body is cleared after claim, so this is the only source left at terminal render. */
+  inboxQuestion?(intakeId: string): string | null;
 }
 
 export function buildCardPayload(input: {
@@ -166,22 +168,32 @@ export function buildCardPayload(input: {
   statusText?: string;
   question?: string | null;
   quote?: string | null;
+  mention?: string | null;
+  mentionName?: string | null;
   separateParagraphs?: boolean;
 }): string {
-  const lines: string[] = [];
-  if (input.quote !== undefined && input.quote !== null && input.quote.trim() !== "") lines.push(input.quote);
-  if (input.statusText !== undefined && input.statusText !== "") lines.push(input.statusText);
-  if (input.stageText !== "") lines.push(input.stageText);
-  if (input.question !== undefined && input.question !== null && input.question.trim() !== "") lines.push(input.question);
+  const sep = input.separateParagraphs ? "\n\n" : "\n";
+  const body: string[] = [];
+  if (input.statusText !== undefined && input.statusText !== "") body.push(input.statusText);
+  if (input.stageText !== "") body.push(input.stageText);
+  if (input.question !== undefined && input.question !== null && input.question.trim() !== "") body.push(input.question);
   if (input.degraded) {
-    lines.push(PROGRESS_UNAVAILABLE_TEXT);
-    return lines.join(input.separateParagraphs ? "\n\n" : "\n");
+    body.push(PROGRESS_UNAVAILABLE_TEXT);
+  } else {
+    for (const paragraph of input.committed) {
+      if (paragraph.trim() !== "") body.push(paragraph);
+    }
+    if (input.candidate !== null && input.candidate.trim() !== "") body.push(input.candidate);
   }
-  for (const paragraph of input.committed) {
-    if (paragraph.trim() !== "") lines.push(paragraph);
+  const mention = input.mention === undefined || input.mention === null ? "" : input.mention.trim();
+  let bodyText = body.join(sep);
+  if (mention !== "") {
+    const addressed = stripLeadingMentionAddress(bodyText, input.mentionName ?? undefined);
+    bodyText = addressed === "" ? mention : `${mention} ${addressed}`;
   }
-  if (input.candidate !== null && input.candidate.trim() !== "") lines.push(input.candidate);
-  return lines.join(input.separateParagraphs ? "\n\n" : "\n");
+  const quote = input.quote !== undefined && input.quote !== null && input.quote.trim() !== "" ? input.quote : "";
+  if (quote === "") return bodyText;
+  return bodyText === "" ? quote : `${quote}${sep}${bodyText}`;
 }
 
 interface InflightSend {
@@ -218,6 +230,7 @@ export class StreamDeliveryPump {
   readonly #previewThrottleMs: number;
   readonly #replyStarted: StreamDeliveryPumpPorts["replyStarted"];
   readonly #topicMountId: StreamDeliveryPumpPorts["topicMountId"];
+  readonly #inboxQuestion: StreamDeliveryPumpPorts["inboxQuestion"];
   readonly #lastPreview = new Map<string, string>();
   readonly #inflight = new Map<string, InflightSend>();
   readonly #lastUpdateAt = new Map<string, number>();
@@ -265,6 +278,7 @@ export class StreamDeliveryPump {
     this.#preview = ports.preview;
     this.#replyStarted = ports.replyStarted;
     this.#topicMountId = ports.topicMountId;
+    this.#inboxQuestion = ports.inboxQuestion;
     this.#previewThrottleMs = ports.previewThrottleMs ?? PREVIEW_THROTTLE_MS;
   }
 
@@ -858,8 +872,15 @@ export class StreamDeliveryPump {
       ? record.conversationKind === "group" && record.terminalVersion !== null ? "请在 Console 查看执行轨迹。" : PROGRESS_UNAVAILABLE_TEXT
       : body;
     const quote = this.#questionQuote(record);
-    const clean = replyPathPolicy().sanitize(`${quote === "" ? "" : `${quote}\n\n`}${completed ? fallbackBody : `${this.#terminalText(record)}\n${fallbackBody}`}`) + (record.conversationKind === "group" && record.terminalVersion !== null ? this.#historyLink(record) : "");
+    const history = record.conversationKind === "group" && record.terminalVersion !== null ? this.#historyLink(record) : "";
+    const inner = completed ? fallbackBody : `${this.#terminalText(record)}\n${fallbackBody}`;
+    const clean = replyPathPolicy().sanitize(`${quote === "" ? "" : `${quote}\n\n`}${inner}`) + history;
     const text = clean;
+    // The finalized card carries the in-card @ chip after the quote; the plain-message
+    // fallback and publicReply stay quote-only (the sample-message API cannot render a chip).
+    const mention = this.#mention(record);
+    const finalizedText = mention.lead === "" ? clean
+      : replyPathPolicy().sanitize(`${quote === "" ? "" : `${quote}\n\n`}${mention.lead} ${stripLeadingMentionAddress(inner, mention.name)}`) + history;
     const publicReply = record.conversationKind === "group" && bodyAllowed && finalBody?.trim() && page.events.some(e => e.event.kind === "terminal" && e.event.code === "completed") ? { publicReply: clean } : {};
     // The card already exists and can no longer be updated. A finalized card
     // here would be a second card for the same task; deliver plain messages
@@ -941,7 +962,7 @@ export class StreamDeliveryPump {
         target: this.#target(record),
         idempotencyKey: `${streamId}:finalized`,
         replyToMessageId: record.intakeId,
-        presentation: { kind: "text", text, format: "markdown", title: "" },
+        presentation: { kind: "text", text: finalizedText, format: "markdown", title: "" },
       });
       if (cardExists) void this.#settleAbandonedCard(record);
       return { status: "sent", receipt: { ...receipt, ...publicReply } };
@@ -1018,10 +1039,12 @@ export class StreamDeliveryPump {
   }
 
   #target(record: StreamRecordView): MessageTarget {
-    const senderId = record.recipient?.subjectId ?? record.hostAccountId;
-    // Name the mention only when the addressed user is the intake's own sender;
-    // a retargeted recipient must not inherit someone else's display name.
     const intake = record.conversationKind === "group" ? this.#ledger.getIntake?.(record.intakeId) : null;
+    // A group card addresses the intake's own sender (the asker): the group record carries no
+    // recipient and its host account is the task host, not the asker. A direct card keeps the
+    // retarget gate so a redirected recipient never inherits someone else's display name.
+    const groupSender = intake?.provider === "dingtalk" ? intake.sender : null;
+    const senderId = groupSender?.subjectId ?? record.recipient?.subjectId ?? record.hostAccountId;
     const mount = record.conversationKind === "group" ? this.#topicMountId?.(record.intakeId) : null;
     return {
       connectionId: record.connectionId,
@@ -1029,7 +1052,7 @@ export class StreamDeliveryPump {
       inboundTransportEventId: record.intakeId,
       conversationKind: record.conversationKind,
       senderId,
-      ...(intake && intake.sender.subjectId === senderId ? { senderDisplayName: intake.sender.displayName } : {}),
+      ...(groupSender ? { senderDisplayName: groupSender.displayName } : intake && intake.sender.subjectId === senderId ? { senderDisplayName: intake.sender.displayName } : {}),
       ...(mount == null ? {} : { openRepliedMsgId: mount }),
       replyToMessageId: null,
     };
@@ -1039,7 +1062,17 @@ export class StreamDeliveryPump {
     if (record.conversationKind !== "group") return "";
     const intake = this.#ledger.getIntake?.(record.intakeId);
     if (intake?.provider !== "dingtalk") return "";
-    return questionQuoteLine(intake.sender.displayName, this.#ledger.intakeBody?.(record.intakeId) ?? "");
+    // The intake body is cleared once claimed; the durable inbox event is the question's source at terminal render.
+    const question = this.#inboxQuestion?.(record.intakeId) ?? this.#ledger.intakeBody?.(record.intakeId) ?? "";
+    return questionQuoteLine(intake.sender.displayName, question);
+  }
+
+  // The in-card @ chip names the intake's own sender (the asker), mirroring #target.
+  #mention(record: StreamRecordView): { lead: string; name: string } {
+    if (record.conversationKind !== "group") return { lead: "", name: "" };
+    const intake = this.#ledger.getIntake?.(record.intakeId);
+    if (intake?.provider !== "dingtalk") return { lead: "", name: "" };
+    return { lead: mentionAnchorLine(intake.sender.subjectId, intake.sender.displayName), name: intake.sender.displayName };
   }
 
   #tailPage(taskId: string): ReadPage {
@@ -1184,7 +1217,10 @@ export class StreamDeliveryPump {
       const allowed = !blocked && eventAudience({kind:"body.delta",outputId:"loop",delta:""},facts) !== null;
       const summary = allowed && loop.summary.trim() ? `\n${loop.summary}` : "";
       const quote = this.#questionQuote(record);
-      return {text:replyPathPolicy().sanitize(`${quote === "" ? "" : `${quote}\n\n`}${labels[loop.status]}${wake}${summary}`) + (claim.terminal && record.conversationKind === "group" ? this.#historyLink(record) : ""),hasReply:true,waitingForInput:false,...(record.conversationKind === "group" && this.#send.capabilities(record.connectionId).structuredProgress === true ? {progress:[]} : {})};
+      const mention = this.#mention(record);
+      const loopBody = `${labels[loop.status]}${wake}${summary}`;
+      const loopHead = mention.lead === "" ? loopBody : `${mention.lead} ${stripLeadingMentionAddress(loopBody, mention.name)}`;
+      return {text:replyPathPolicy().sanitize(`${quote === "" ? "" : `${quote}\n\n`}${loopHead}`) + (claim.terminal && record.conversationKind === "group" ? this.#historyLink(record) : ""),hasReply:true,waitingForInput:false,...(record.conversationKind === "group" && this.#send.capabilities(record.connectionId).structuredProgress === true ? {progress:[]} : {})};
     }
     const page = this.#cardPage(record);
     const logMissing = page.expired || page.events.length === 0;
@@ -1306,7 +1342,8 @@ export class StreamDeliveryPump {
         : claim.terminal
           ? `${this.#terminalText(record)}${record.conversationKind === "group" && !allowsCommitted && committed.length > 0 ? "\n结果仅向发起人提供，请查看私聊或控制台。" : ""}`
           : status === null ? "" : `${STATUS_TEXT[status]}${record.conversationKind === "group" && (status === "waiting_approval" || status === "waiting_account" || (status === "waiting_input" && !allowsQuestion)) ? "\n请发起人查看私聊或控制台处理。" : ""}`;
-    const payload = buildCardPayload({
+    const mention = this.#mention(record);
+    const payloadInput = {
       separateParagraphs: record.conversationKind === "group",
       committed: allowsCommitted ? [...(progressText ? [progressText] : []), ...committed] : [],
       candidate: allowsCandidate ? candidate : null,
@@ -1315,7 +1352,8 @@ export class StreamDeliveryPump {
       quote: this.#questionQuote(record),
       statusText,
       question: allowsQuestion ? question : null,
-    });
+    };
+    const payload = buildCardPayload({ ...payloadInput, mention: mention.lead, mentionName: mention.name });
     const history = record.conversationKind === "group" && (claim.terminal || (suspended && !allowsQuestion)) ? this.#historyLink(record) : "";
     const body = replyPathPolicy().sanitize(payload);
     let clean = body + history;
@@ -1323,7 +1361,8 @@ export class StreamDeliveryPump {
     const terminalEvent = page.events.find(e => e.event.kind === "terminal" && e.event.code === "completed");
     const recap = claim.terminal && fullAnswerShown && allowsCommitted && !degraded && terminalEvent !== undefined && page.events[0] !== undefined
       ? narrationRecap(view, terminalEvent.at - page.events[0].at) : "";
-    const publicClean = clean;
+    // The public reply keeps the question quote but never the card-only @ chip markup.
+    const publicClean = mention.lead === "" ? clean : replyPathPolicy().sanitize(buildCardPayload(payloadInput)) + history;
     const withRecap = recap === "" ? clean : replyPathPolicy().sanitize(`${body}\n\n（${recap}）`) + history;
     if (!(record.conversationKind === "direct" && record.targetKind !== "robot" && maxChars !== undefined && Number.isSafeInteger(maxChars) && maxChars > 0 && withRecap.length > maxChars)) clean = withRecap;
     // Private task pages enforce the owner's access. Keep the full durable answer there,

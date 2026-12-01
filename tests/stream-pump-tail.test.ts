@@ -29,6 +29,7 @@ function fixture(answerChars = 19_000, recipient: { subjectKind: "staff"; subjec
   const state = {
     plain: [] as string[], cards: [] as string[], traces: [] as StreamTraceStep[], visible: true,
     startTargets: [] as Array<{ senderId: string; senderDisplayName?: string }>,
+    finalized: [] as string[],
     plainHook: (_call: number, _text: string): Promise<void> | void => {},
     cardHook: (_final: boolean): void => {},
     updateHook: (_final: boolean): Promise<void> | void => {},
@@ -37,7 +38,7 @@ function fixture(answerChars = 19_000, recipient: { subjectKind: "staff"; subjec
     capabilities: () => ({ reaction: false, streamingMessage: true, directSend: true, nativeReply: false, finalizedResultCard: true, feedbackActions: false, templateRevision: null, templateDigest: null, isolatesStaleUpdates: false, structuredProgress: false }),
     startStream: async p => { state.startTargets.push(p.target); state.cards.push(p.content); return { providerMessageId: "card", mode: "proactive" }; },
     updateStream: async p => { state.cardHook(p.final === true); await state.updateHook(p.final === true); state.cards.push(p.content); return { providerMessageId: "card", mode: "proactive" }; },
-    sendFinalized: async () => ({ providerMessageId: "finalized", mode: "proactive" }),
+    sendFinalized: async p => { state.finalized.push(p.presentation.kind === "text" ? p.presentation.text : ""); return { providerMessageId: "finalized", mode: "proactive" }; },
     sendPlain: async (_s, _t, text) => { const call = state.plain.length; state.plain.push(text); await state.plainHook(call, text); return { providerMessageId: `plain-${call}`, mode: "proactive" }; },
   };
   const pump = (opts: { plain?: boolean; visibility?: () => VisibilityFacts } = {}) => {
@@ -491,10 +492,10 @@ test("the group card target names the intake sender for the @ mention", async ()
   expect(f.state.startTargets[0]).toMatchObject({ senderId: "staff", senderDisplayName: "T" });
 });
 
-test("a retargeted recipient does not inherit the intake sender's display name", async () => {
-  const f = fixture(200);
+test("a group card names the asker even when the record carries a different recipient", async () => {
+  const f = fixture(200, { subjectKind: "staff", subjectId: "other" });
   f.pump(); await finish(f);
-  expect(f.state.startTargets[0]?.senderDisplayName).toBeUndefined();
+  expect(f.state.startTargets[0]).toMatchObject({ senderId: "staff", senderDisplayName: "T" });
 });
 
 test("the group reply leads with the asker's question quote", async () => {
@@ -502,4 +503,23 @@ test("the group reply leads with the asker's question quote", async () => {
   f.pump(); await finish(f);
   expect(f.state.cards[0]?.startsWith("> T: Synthetic\n\n")).toBe(true);
   expect(f.state.cards.at(-1)?.startsWith("> T: Synthetic\n\n")).toBe(true);
+});
+
+test("the group task card opens the answer with an @ chip after the question quote", async () => {
+  const f = fixture(200, { subjectKind: "staff", subjectId: "staff" });
+  f.pump(); await finish(f);
+  expect(f.state.cards.at(-1)?.startsWith("> T: Synthetic\n\n<a atId=\"staff\">T</a> ")).toBe(true);
+});
+
+test("a group card renders the asker @ chip even with a different recipient", async () => {
+  const f = fixture(200, { subjectKind: "staff", subjectId: "other" });
+  f.pump(); await finish(f);
+  expect(f.state.cards.at(-1)?.startsWith("> T: Synthetic\n\n<a atId=\"staff\">T</a> ")).toBe(true);
+});
+
+test("the finalized fallback card carries the quote and @ chip, plain messages do not", async () => {
+  const f = fixture(200, { subjectKind: "staff", subjectId: "staff" });
+  f.state.cardHook = final => { if (final) throw new PrivateTaskSendRejected("card rejected", "robot_content_rejected"); };
+  f.pump({ plain: false }); await finish(f);
+  expect(f.state.finalized[0]?.startsWith("> T: Synthetic\n\n<a atId=\"staff\">T</a> ")).toBe(true);
 });

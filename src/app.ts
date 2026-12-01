@@ -1390,6 +1390,11 @@ export class AppHost {
             if (!inboxId) return null;
             return registry.getInbox(inboxId)?.event.openRepliedMsgId ?? null;
           },
+          inboxQuestion: (intakeId) => {
+            const inboxId = ledger.getIntake(intakeId)?.inboxId;
+            if (!inboxId) return null;
+            return registry.getInbox(inboxId)?.event.text ?? null;
+          },
           visibility: createAppStreamVisibility(ledger, userId => registry.accounts().getUser(userId)?.enabled === true, requestId => personalRequestRevoked(paths.root, requestId) === true),
         });
         streamPump.start();
