@@ -844,7 +844,11 @@ export class StreamDeliveryPump {
     const safeFinalBody = record.conversationKind === "group" && finalBody !== null ? cardSafeMarkdown(finalBody) : finalBody;
     const summaryLead = this.#fallbackSummaryLead(record, finalBody, bodyAllowed);
     const body = [bodyAllowed ? (safeFinalBody === null ? null : summaryLead + safeFinalBody) : record.conversationKind === "group" && finalBody?.trim() ? "结果仅向发起人提供，请查看私聊或控制台。" : null, questionAllowed && question?.kind === "question" ? question.text : null].filter(Boolean).join("\n");
-    const clean = replyPathPolicy().sanitize(`${this.#terminalText(record)}\n${body === null || body.trim() === "" ? record.conversationKind === "group" && record.terminalVersion !== null ? "请在 Console 查看执行轨迹。" : PROGRESS_UNAVAILABLE_TEXT : body}`) + (record.conversationKind === "group" && record.terminalVersion !== null ? this.#historyLink(record) : "");
+    const completed = this.#terminalCode(record) === "completed";
+    const fallbackBody = body === null || body.trim() === ""
+      ? record.conversationKind === "group" && record.terminalVersion !== null ? "请在 Console 查看执行轨迹。" : PROGRESS_UNAVAILABLE_TEXT
+      : body;
+    const clean = replyPathPolicy().sanitize(completed ? fallbackBody : `${this.#terminalText(record)}\n${fallbackBody}`) + (record.conversationKind === "group" && record.terminalVersion !== null ? this.#historyLink(record) : "");
     const text = clean;
     const publicReply = record.conversationKind === "group" && bodyAllowed && finalBody?.trim() && page.events.some(e => e.event.kind === "terminal" && e.event.code === "completed") ? { publicReply: clean } : {};
     // The card already exists and can no longer be updated. A finalized card
@@ -925,7 +929,7 @@ export class StreamDeliveryPump {
         target: this.#target(record),
         idempotencyKey: `${streamId}:finalized`,
         replyToMessageId: record.intakeId,
-        presentation: { kind: "text", text, format: "markdown" },
+        presentation: { kind: "text", text, format: "markdown", title: "" },
       });
       return { status: "sent", receipt: { ...receipt, ...publicReply } };
     } catch (error) {
@@ -1084,7 +1088,7 @@ export class StreamDeliveryPump {
     const code = this.#terminalCode(record);
     if (event === undefined && this.#cardPage(record).events.some(e => e.event.kind === "question")) return STATUS_TEXT.waiting_input;
     if (event?.kind === "terminal" && event.reasonCode && code !== "completed") return failureText(event.reasonCode, (this.#taskId?.(record.streamId) ?? record.intakeId).slice(0, 8)) + (event.modelFailureLine ? `\n${event.modelFailureLine}` : "");
-    return code === null ? "任务已结束" : code === "completed" ? "本轮运行已结束" : code === "cancelled" ? "任务已取消" : code === "not_started" ? "任务未开始"
+    return code === null ? "任务已结束" : code === "completed" ? "已完成" : code === "cancelled" ? "任务已取消" : code === "not_started" ? "任务未开始"
       : code === "stream_lost" ? "进度记录已中断" : code === "partial" ? "任务未完成" : "任务失败";
   }
 
@@ -1243,13 +1247,21 @@ export class StreamDeliveryPump {
     // The one current sentence, rewritten in place. Native rows already carry it as their last row.
     const activityText = !structuredProgress && narrated && !claim.terminal && allowsCommitted && !answerVisible && !degraded ? clipProgressItem(view.headline) : "";
     const suspended = status === "waiting_input" || status === "waiting_approval" || status === "waiting_account";
+    const completedTerminal = claim.terminal && page.events.some(e => e.event.kind === "terminal" && e.event.code === "completed");
+    const statusText = completedTerminal
+      ? (answerVisible || degraded || allowsQuestion ? "" : record.conversationKind === "group" && !allowsCommitted && committed.length > 0 ? "结果仅向发起人提供，请查看私聊或控制台。" : this.#terminalText(record))
+      : groupReply && !claim.terminal
+        ? ""
+        : claim.terminal
+          ? `${this.#terminalText(record)}${record.conversationKind === "group" && !allowsCommitted && committed.length > 0 ? "\n结果仅向发起人提供，请查看私聊或控制台。" : ""}`
+          : status === null ? "" : `${STATUS_TEXT[status]}${record.conversationKind === "group" && (status === "waiting_approval" || status === "waiting_account" || (status === "waiting_input" && !allowsQuestion)) ? "\n请发起人查看私聊或控制台处理。" : ""}`;
     const payload = buildCardPayload({
       separateParagraphs: record.conversationKind === "group",
       committed: allowsCommitted ? [...(progressText ? [progressText] : []), ...committed] : [],
       candidate: allowsCandidate ? candidate : null,
       degraded,
       stageText: activityText,
-      statusText: groupReply && (!claim.terminal || page.events.some(e=>e.event.kind === "terminal" && e.event.code === "completed")) ? "" : claim.terminal ? `${this.#terminalText(record)}${record.conversationKind === "group" && !allowsCommitted && committed.length > 0 ? "\n结果仅向发起人提供，请查看私聊或控制台。" : ""}` : status === null ? "" : `${STATUS_TEXT[status]}${record.conversationKind === "group" && (status === "waiting_approval" || status === "waiting_account" || (status === "waiting_input" && !allowsQuestion)) ? "\n请发起人查看私聊或控制台处理。" : ""}`,
+      statusText,
       question: allowsQuestion ? question : null,
     });
     const history = record.conversationKind === "group" && (claim.terminal || (suspended && !allowsQuestion)) ? this.#historyLink(record) : "";
@@ -1266,7 +1278,8 @@ export class StreamDeliveryPump {
     // and update this same card with its entry point instead of exceeding a verified limit.
     // Group answers retain their existing audience/delivery behavior.
     if (record.conversationKind === "direct" && record.targetKind !== "robot" && maxChars !== undefined && Number.isSafeInteger(maxChars) && maxChars > 0 && clean.length > maxChars) {
-      const entry = `${claim.terminal ? this.#terminalText(record) : "任务正在执行"}\n\n内容超过卡片显示长度，请在任务页查看全文。${this.#historyLink(record)}`;
+      const head = claim.terminal ? (completedTerminal ? "" : `${this.#terminalText(record)}\n\n`) : "任务正在执行\n\n";
+      const entry = `${head}内容超过卡片显示长度，请在任务页查看全文。${this.#historyLink(record)}`;
       if (entry.length <= maxChars) clean = entry;
     }
     // The progress window is bounded above; the answer is never a lossy tail preview.
