@@ -811,6 +811,13 @@ test("group card delivery mentions the asking user only when a display name is k
   expect(delivers[2]!.imGroupOpenDeliverModel).not.toHaveProperty("atUserIds");
   expect(delivers[3]!.imGroupOpenDeliverModel.atUserIds).toEqual({ "staff-1": "张三" });
   expect(delivers[4]!.imGroupOpenDeliverModel.atUserIds).toEqual({ "staff-1": "张三" });
+  const creates = server.requests
+    .filter((request) => request.url === "https://api.dingtalk.com/v1.0/card/instances")
+    .map((request) => request.body as Record<string, any>);
+  expect(creates[0]!.cardAtUserIds).toEqual(["staff-1"]);
+  expect(creates[0]!.userIdType).toBe(1);
+  expect(creates[1]!).not.toHaveProperty("cardAtUserIds");
+  expect(creates[2]!).not.toHaveProperty("cardAtUserIds");
 });
 
 test("preserves permanent card-send classification without sampleText fallback", async () => {

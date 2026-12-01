@@ -361,7 +361,7 @@ test("a streamed group answer stays shared and intact for an open sender", async
   expect(h.f.runtime.calls[0]!.instructions.some((text: string) => text.includes("请私聊我（点我的头像）"))).toBe(true);
   expect(h.personalSubmissions()).toBe(0);
   expect(h.f.channel.updates.some(update => !update.final && update.content.includes("已用群共享能力"))).toBe(true);
-  expect(h.f.channel.updates.at(-1)).toMatchObject({ content: `> 小王: 用群共享工具分析订单\n\n${h.f.runtime.runResultText}`, final: true, error: false });
+  expect(h.f.channel.updates.at(-1)).toMatchObject({ content: `> 小王: 用群共享工具分析订单\n\n<a atId="staff-1">小王</a> ${h.f.runtime.runResultText}`, final: true, error: false });
 });
 
 test("hourly caps are per level: write 20, high 5; the count is asked for the call's level", async () => {
