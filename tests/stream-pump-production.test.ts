@@ -23,12 +23,12 @@ function fixture(kind: "direct" | "group" = "direct", structuredProgress = false
   const createGate = Promise.withResolvers<void>(); let holdCreate = false;
   const listeners = new Set<() => void>();
   const now = Object.assign(() => time, { subscribe: (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn); }; } });
-  const calls: Array<{ op: string; content: string; final?: boolean; error?: boolean; progress?: readonly string[] }> = [], traces: StreamTraceStep[] = [];
+  const calls: Array<{ op: string; content: string; final?: boolean; error?: boolean; progress?: readonly string[]; generationMeta?: string }> = [], traces: StreamTraceStep[] = [];
   const fallback = Promise.withResolvers<void>(); let holdFallback = false;
   const send: StreamSendPort = {
     capabilities: () => ({ reaction: false, streamingMessage: true, directSend: true, nativeReply: false, finalizedResultCard: true, feedbackActions: false, templateRevision: null, templateDigest: null, isolatesStaleUpdates: false, structuredProgress }),
     startStream: async p => { calls.push({ op: "start", content: p.content, ...(p.progress === undefined ? {} : {progress:p.progress}) }); if (holdCreate) await createGate.promise; return { providerMessageId: "one", mode: "proactive" }; },
-    updateStream: async p => { calls.push({ op: "update", content: p.content, final: p.final, error: p.error, ...(p.progress === undefined ? {} : {progress:p.progress}) }); if (updatesHang) await new Promise(() => {}); return { providerMessageId: "one", mode: "proactive" }; },
+    updateStream: async p => { calls.push({ op: "update", content: p.content, final: p.final, error: p.error, ...(p.progress === undefined ? {} : {progress:p.progress}), ...(p.generationMeta === undefined ? {} : { generationMeta: p.generationMeta }) }); if (updatesHang) await new Promise(() => {}); return { providerMessageId: "one", mode: "proactive" }; },
     sendFinalized: async p => { calls.push({ op: "fallback", content: p.presentation.kind === "text" ? p.presentation.text : "" }); if (holdFallback) await fallback.promise; return { providerMessageId: "finalized", mode: "proactive" }; },
   };
   const replies: Array<{ streamId: string; questionReadSeq: number }> = [];
@@ -629,7 +629,7 @@ test("narration never changes what degraded, blocked or private-tainted cards sh
 });
 
 for (const kind of ["direct", "group"] as const) {
-  test(`${kind} completed plain answer gets a display-only recap that is not the public reply`, async () => {
+  test(`${kind} completed plain answer puts its display-only recap in generationMeta without polluting content or publicReply`, async () => {
     const { f, clock, append, note, turn } = narrationFixture(kind);
     f.pump(kind, true);
     append({ kind: "status", code: "running" });
@@ -639,11 +639,11 @@ for (const kind of ["direct", "group"] as const) {
     clock.at += 20_000;
     f.log.appendBatch(f.id, f.user, true, [{ source: { taskId: f.id, runRound: 1, sourceSeq: 101 }, event: { kind: "terminal", code: "completed", resultOutputId: "answer" } }]);
     f.ledger.publishStreamVersion(f.id, 2, "done"); f.ledger.markStreamTerminal(f.id, 2); await f.tick();
-    const card = f.calls.at(-1)!.content;
-    expect(card).toContain("最终答复正文");
-    expect(card).toMatch(/（.*用时 \d+ 秒）/);
+    const last = f.calls.at(-1)!;
+    expect(last.content).toContain("最终答复正文");
+    expect(last.content).not.toContain("用时");
+    expect(last.generationMeta).toMatch(/用时 \d+ 秒/);
     if (kind === "group") {
-      expect(card.indexOf("（")).toBeLessThan(card.indexOf("查看完整执行过程"));
       const reply = f.ledger.publicReply(f.id)?.body;
       expect(reply).toContain("最终答复正文");
       expect(reply).not.toContain("用时");
@@ -665,12 +665,14 @@ async function finishedRun(kind: "direct" | "group", answer: string, setup?: (f:
   return n.f;
 }
 
-test("recap is present on a plain completed answer and absent when the answer is split", async () => {
+test("recap is present in generationMeta on a plain completed answer and absent when the answer is split", async () => {
   const plain = await finishedRun("group", "短答案");
-  expect(plain.calls.at(-1)!.content).toContain("（使用 1 次工具，用时 20 秒）");
+  expect(plain.calls.at(-1)!.content).not.toContain("用时");
+  expect(plain.calls.at(-1)!.generationMeta).toBe("使用 1 次工具，用时 20 秒");
   const long = await finishedRun("group", "开头\n\n" + "核对完整正文。\n".repeat(1600) + "\n结尾");
   expect(long.calls.at(-1)!.content).toContain("后续内容见下方消息");
   expect(long.calls.at(-1)!.content).not.toContain("用时");
+  expect(long.calls.at(-1)!.generationMeta).toBeUndefined();
 });
 
 test("recap is absent from a failed task", async () => {
@@ -682,6 +684,7 @@ test("recap is absent from a failed task", async () => {
   n.f.log.appendBatch(n.f.id, n.f.user, true, [{ source: { taskId: n.f.id, runRound: 1, sourceSeq: 101 }, event: { kind: "terminal", code: "failed", resultOutputId: "answer" } }]);
   n.f.ledger.publishStreamVersion(n.f.id, 1, "done"); n.f.ledger.markStreamTerminal(n.f.id, 1); await n.f.tick();
   expect(n.f.calls.at(-1)!.content).not.toContain("用时");
+  expect(n.f.calls.at(-1)!.generationMeta).toBeUndefined();
 });
 
 test("default create timeout (15s) survives a slow card creation while update timeout remains 5s", async () => {
