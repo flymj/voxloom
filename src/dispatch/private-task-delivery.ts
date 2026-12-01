@@ -206,7 +206,7 @@ export function privateTaskSendTarget(delivery: ClaimedDelivery, intake: IntakeV
     if (delivery.targetKind === "robot") throw new PrivateTaskSendRejected("no direct recipient");
     return { ...base, conversationKind: "direct", senderId: intake.sender.subjectId };
   }
-  if (delivery.targetKind === "conversation" && delivery.conversationKind === "group") return { ...base, conversationKind: "group", senderId: intake.sender.subjectId };
+  if (delivery.targetKind === "conversation" && delivery.conversationKind === "group") return { ...base, conversationKind: "group", senderId: intake.sender.subjectId, senderDisplayName: intake.sender.displayName };
   const to = delivery.targetKind === "direct" ? delivery.recipient : { subjectKind: intake.sender.subjectKind, subjectId: intake.sender.subjectId };
   if (to === null || delivery.targetKind === "robot") throw new PrivateTaskSendRejected("no direct recipient");
   if (to.subjectKind !== "staff") throw new PrivateTaskSendRejected("recipient cannot be addressed");

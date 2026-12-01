@@ -1745,6 +1745,14 @@ export class ChannelTaskLedger {
       return row ? intakeView(row) : null;
     });
   }
+  /** Host-only question text for quoting the asker in a group reply; views stay body-free. */
+  intakeBody(intakeId: string): string | null {
+    const id = uuid(intakeId);
+    return this.#read(() => {
+      const row = this.#db.query<{ body: string | null }, [string]>("SELECT body FROM intake WHERE intake_id=?").get(id);
+      return row?.body ?? null;
+    });
+  }
   /** Host-only lookup also covers preparation before the coordinator settles admission. */
   findScheduleIntake(scheduleId: string, scheduledFor: number): IntakeView | null {
     const row = this.#db.query<IntakeRow, [string, number]>(`SELECT ${INTAKE_COLS} FROM intake WHERE json_extract(schedule_origin_json,'$.scheduleId')=? AND json_extract(schedule_origin_json,'$.scheduledFor')=? LIMIT 1`).get(scheduleId, scheduledFor);

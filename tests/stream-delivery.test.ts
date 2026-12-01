@@ -19,6 +19,8 @@ import {
   SAFE_FAILURE_CONTENT,
   SERVICE_FAILURE_CONTENT,
   StreamDelivery,
+  mentionAnchorLine,
+  stripLeadingMentionAddress,
   publicReplyText,
   type DeliveryScheduler,
 } from "../src/dispatch/stream-delivery.ts";
@@ -123,7 +125,7 @@ class RecordingChannel implements ChannelAdapter {
   }
 }
 
-function setup(pathPolicy?: PublicPathPolicy, question = "你好") {
+function setup(pathPolicy?: PublicPathPolicy, question = "你好", kind: "direct" | "group" = "direct", openRepliedMsgId?: string) {
   const root = mkdtempSync(join(tmpdir(), "voxloom-stream-delivery-"));
   const registry = Registry.open(join(root, "registry.sqlite"));
   fixtures.push({ root, registry });
@@ -140,7 +142,7 @@ function setup(pathPolicy?: PublicPathPolicy, question = "你好") {
     connectionId: "c1",
     transportEventId: "msg-1",
     conversationId: "conversation-1",
-    conversationKind: "direct",
+    conversationKind: kind,
     conversationTitle: "",
     senderId: "staff-1",
     senderDisplayName: "Fly",
@@ -149,6 +151,7 @@ function setup(pathPolicy?: PublicPathPolicy, question = "你好") {
     text: question,
     occurredAt: 1,
     receivedAt: 1,
+    ...(openRepliedMsgId === undefined ? {} : { openRepliedMsgId }),
   }).inboxId;
   const inbox = registry.getInbox(inboxId)!;
   const channel = new RecordingChannel();
@@ -188,6 +191,55 @@ test("sanitizes the source message used as the stream card title", async () => {
   await fixture.delivery().start();
 
   expect(fixture.channel.starts[0]?.title).toBe("检查 本地文件");
+});
+
+test("group cards lead with the asker's question quote then an @ anchor opening the answer; direct cards do not", async () => {
+  const group = setup(undefined, "当前目录有什么文件", "group");
+  const delivery = group.delivery();
+  await delivery.start();
+  expect(group.channel.starts[0]?.content).toBe(`> Fly: 当前目录有什么文件\n\n<a atId="staff-1">Fly</a> ${PROCESSING_CONTENT}`);
+  await delivery.finish(group.run("completed", "答案正文"));
+  expect(group.channel.updates.at(-1)?.content).toBe("> Fly: 当前目录有什么文件\n\n<a atId=\"staff-1\">Fly</a> 答案正文");
+
+  const direct = setup(undefined, "当前目录有什么文件");
+  const directDelivery = direct.delivery();
+  await directDelivery.start();
+  expect(direct.channel.starts[0]?.content).toBe(PROCESSING_CONTENT);
+});
+
+test("a group answer that opens by naming the asker does not repeat the name after the @ chip", async () => {
+  const group = setup(undefined, "当前目录有什么文件", "group");
+  const delivery = group.delivery();
+  await delivery.start();
+  await delivery.finish(group.run("completed", "Fly，这是答案"));
+  expect(group.channel.updates.at(-1)?.content).toBe("> Fly: 当前目录有什么文件\n\n<a atId=\"staff-1\">Fly</a> 这是答案");
+});
+
+test("a group inbox topic reply id is threaded into the stream card target", async () => {
+  const group = setup(undefined, "当前目录有什么文件", "group", "topic-1");
+  await group.delivery().start();
+  expect(group.channel.starts[0]?.target.openRepliedMsgId).toBe("topic-1");
+
+  const plain = setup(undefined, "当前目录有什么文件", "group");
+  await plain.delivery().start();
+  expect(plain.channel.starts[0]?.target.openRepliedMsgId).toBeUndefined();
+});
+
+test("mentionAnchorLine renders a DingTalk @ anchor only with a name and id", () => {
+  expect(mentionAnchorLine("staff-1", "Fly")).toBe('<a atId="staff-1">Fly</a>');
+  expect(mentionAnchorLine("staff-1", undefined)).toBe("");
+  expect(mentionAnchorLine("staff-1", "  ")).toBe("");
+  expect(mentionAnchorLine("", "Fly")).toBe("");
+  expect(mentionAnchorLine("staff-1", 'A<&">B')).toBe('<a atId="staff-1">A&lt;&amp;&quot;&gt;B</a>');
+});
+
+test("stripLeadingMentionAddress drops a leading name used to address the asker, not a name used as subject", () => {
+  expect(stripLeadingMentionAddress("周楠树，HGGC 的内存管理", "周楠树")).toBe("HGGC 的内存管理");
+  expect(stripLeadingMentionAddress("周楠树: 你好", "周楠树")).toBe("你好");
+  expect(stripLeadingMentionAddress("周楠树 你好", "周楠树")).toBe("你好");
+  expect(stripLeadingMentionAddress("周楠树是工程师", "周楠树")).toBe("周楠树是工程师");
+  expect(stripLeadingMentionAddress("答案正文", "周楠树")).toBe("答案正文");
+  expect(stripLeadingMentionAddress("周楠树，你好", undefined)).toBe("周楠树，你好");
 });
 
 test("adds generation metadata only when a streamed answer completes", async () => {

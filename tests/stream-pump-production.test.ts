@@ -413,7 +413,7 @@ test.each(["direct", "group"] as const)("%s tool-only activity keeps a live card
     { type: "tool.completed", data: { tool_id: "unknown", output: { stdout: "PRIVATE" } } },
   ]) for (const event of projectRunEnvelope(envelope)) append(event);
   f.ledger.publishStreamVersion(f.id, 1, "tool-only"); f.pump(kind, true); await f.tick();
-  expect(f.calls.at(-1)?.content).toBe("思考中");
+  expect(f.calls.at(-1)?.content).toBe(kind === "group" ? "> Test: Synthetic\n\n思考中" : "思考中");
   expect(f.calls.at(-1)?.final).not.toBe(true);
 });
 

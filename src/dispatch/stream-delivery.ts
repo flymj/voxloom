@@ -118,6 +118,43 @@ function cardTitle(question: string): string {
   return clipped === normalized ? clipped : `${clipped}…`;
 }
 
+/** The asker's question led back at the top of a group reply as a Markdown
+ * blockquote, so interleaved conversations keep their context: "> name: question".
+ * Empty when nothing was asked. */
+export function questionQuoteLine(senderDisplayName: string | undefined, question: string): string {
+  const normalized = question.replace(/\s+/g, " ").trim();
+  if (normalized === "") return "";
+  const clipped = [...normalized].slice(0, 200).join("");
+  const text = clipped === normalized ? clipped : `${clipped}…`;
+  const name = senderDisplayName?.trim() ?? "";
+  return `> ${name === "" ? text : `${name}: ${text}`}`;
+}
+
+function escapeAnchorText(value: string): string {
+  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+/** A DingTalk @ chip rendered inside the card body: the markdown anchor pairs
+ * with the create-side cardAtUserIds list so the mention shows as clickable text
+ * (the deliver-model atUserIds map only fires the notification). Empty without a name. */
+export function mentionAnchorLine(senderId: string, senderDisplayName: string | undefined): string {
+  const name = senderDisplayName?.trim() ?? "";
+  const id = senderId.trim();
+  if (name === "" || id === "") return "";
+  return `<a atId="${escapeAnchorText(id)}">${escapeAnchorText(name)}</a>`;
+}
+
+/** The @ chip already addresses the asker, so a model answer that opens by naming
+ * them ("周楠树，…") would show the name twice. Drop a leading "<name>" only when a
+ * separator (addressing punctuation or whitespace) follows, leaving a name used as
+ * the answer's subject ("周楠树是…") intact. */
+export function stripLeadingMentionAddress(content: string, senderDisplayName: string | undefined): string {
+  const name = senderDisplayName?.trim() ?? "";
+  if (name === "") return content;
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+  return content.replace(new RegExp(`^${escaped}(?:[，,：:、]\\s*|\\s+)`, "u"), "");
+}
+
 export class StreamDelivery {
   readonly #registry: Registry;
   readonly #channels: ChannelAdapter;
@@ -141,6 +178,9 @@ export class StreamDelivery {
   #tail: Promise<void> = Promise.resolve();
   #backgroundError: unknown = null;
   #initialContent = "";
+  #questionQuote = "";
+  #mentionLead = "";
+  #senderName = "";
   #outputStartedAt: number | null = null;
 
   constructor(options: StreamDeliveryOptions) {
@@ -155,7 +195,11 @@ export class StreamDelivery {
       conversationKind:
         options.inbox.event.conversationKind === "direct" ? "direct" : "group",
       senderId: options.inbox.event.senderId,
+      senderDisplayName: options.inbox.event.senderDisplayName,
       inboundTransportEventId: options.inbox.event.transportEventId,
+      ...(options.inbox.event.openRepliedMsgId === undefined
+        ? {}
+        : { openRepliedMsgId: options.inbox.event.openRepliedMsgId }),
     };
     this.#templateId = options.templateId;
     this.#contentKey = options.contentKey;
@@ -171,6 +215,13 @@ export class StreamDelivery {
     this.#pathPolicy = options.pathPolicy ?? replyPathPolicy();
     this.#titlePathPolicy = options.titlePathPolicy ?? this.#pathPolicy;
     this.#projector = new PublicStreamProjector(this.#pathPolicy);
+    this.#questionQuote = options.inbox.event.provider === "dingtalk" && options.inbox.event.conversationKind === "group"
+      ? this.#pathPolicy.sanitize(questionQuoteLine(options.inbox.event.senderDisplayName, options.inbox.event.text))
+      : "";
+    this.#mentionLead = options.inbox.event.provider === "dingtalk" && options.inbox.event.conversationKind === "group"
+      ? mentionAnchorLine(options.inbox.event.senderId, options.inbox.event.senderDisplayName)
+      : "";
+    this.#senderName = options.inbox.event.senderDisplayName?.trim() ?? "";
     if (!Number.isSafeInteger(this.#flushMs) || this.#flushMs < 1) {
       throw new Error("flushMs must be a positive integer");
     }
@@ -398,7 +449,7 @@ export class StreamDelivery {
   }
 
   async #ensureCard(content: string): Promise<void> {
-    content = this.#pathPolicy.sanitize(content);
+    content = this.#withQuote(this.#pathPolicy.sanitize(content));
     const current = this.#registry.ensureMessageEffect(this.#inbox.inboxId);
     if (isCardVisible(current.cardState)) return;
     this.#registry.recordCardState(this.#inbox.inboxId, { status: "creating" });
@@ -472,7 +523,7 @@ export class StreamDelivery {
     generationMeta = "",
     terminalStatus?: "failed",
   ): Promise<void> {
-    content = this.#pathPolicy.sanitize(content);
+    content = this.#withQuote(this.#pathPolicy.sanitize(content));
     const current = this.#registry.ensureMessageEffect(this.#inbox.inboxId);
     const providerSequence = current.providerSequence + 1;
     try {
@@ -500,6 +551,16 @@ export class StreamDelivery {
       });
       throw cause;
     }
+  }
+
+  /** Group replies lead with the asker's question quote, then the @ chip opens the
+   * answer body inline. Registry content may already carry this head; never double it. */
+  #withQuote(content: string): string {
+    const lead = this.#mentionLead === "" ? "" : `${this.#mentionLead} `;
+    const head = this.#questionQuote === "" ? lead : `${this.#questionQuote}\n\n${lead}`;
+    if (head === "" || content.startsWith(head)) return content;
+    const body = this.#mentionLead === "" ? content : stripLeadingMentionAddress(content, this.#senderName);
+    return `${head}${body}`;
   }
 
   #scheduleFlush(): void {

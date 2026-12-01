@@ -19,10 +19,14 @@ export interface SendTarget {
 export interface MessageTarget extends SendTarget {
   conversationKind: "group" | "direct";
   senderId: string;
+  /** Asking user's display name; DingTalk group card delivery turns it into a real @ mention. */
+  senderDisplayName?: string;
   addressing?: "conversation" | "originator";
   // null denotes a proactive send: inboundTransportEventId may be a local
   // delivery identity rather than a provider message that can be replied to.
   replyToMessageId?: string | null;
+  /** DingTalk topic-group thread mount id; distinct from replyToMessageId (path selection). */
+  openRepliedMsgId?: string;
   /** Host-frozen onboarding receiver; adapters must compare the actual bot used for the send. */
   expectedDingTalkBot?: { clientId: string; robotCode: string };
 }

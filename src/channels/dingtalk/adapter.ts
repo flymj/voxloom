@@ -760,7 +760,11 @@ export class DingTalkAdapter implements ChannelAdapter {
             updatedAt: this.#now(),
           };
         }
-        if (live?.registered === false) {
+        // DingTalk may accept the connection (gateway ticket + transport pongs,
+        // callbacks routed) without ever pushing a REGISTERED confirmation frame,
+        // leaving the SDK flag false forever. A received pong proves the server
+        // holds this registered connection, so gate replies on it instead.
+        if (live?.registered === false && live.lastHeartbeatAt == null) {
           return { state: "connecting", detail: "registering", updatedAt: this.#now() };
         }
         return { state: "ready", detail: "", updatedAt: this.#now() };
@@ -936,6 +940,8 @@ export class DingTalkAdapter implements ChannelAdapter {
           conversationId: input.target.conversationId,
           conversationKind: input.target.conversationKind,
           senderId: input.target.senderId,
+          ...(input.target.senderDisplayName === undefined ? {} : { senderDisplayName: input.target.senderDisplayName }),
+          ...(input.target.openRepliedMsgId === undefined ? {} : { openRepliedMsgId: input.target.openRepliedMsgId }),
           streamId: input.streamId,
           templateId: input.templateId,
           contentKey: input.contentKey,
@@ -1080,6 +1086,7 @@ export class DingTalkAdapter implements ChannelAdapter {
         accessToken,
         streamId: input.streamId,
         userId: input.target.senderId,
+        ...(input.target.senderDisplayName === undefined ? {} : { senderDisplayName: input.target.senderDisplayName }),
         robotCode: state.connection.robotCode,
         ...(input.target.conversationKind === "group" ? { groupConversationId: input.target.conversationId } : {}),
       });
@@ -1260,6 +1267,7 @@ export class DingTalkAdapter implements ChannelAdapter {
         conversationId: input.target.conversationId,
         conversationKind: input.target.conversationKind,
         senderId: input.target.senderId,
+        ...(input.target.senderDisplayName === undefined ? {} : { senderDisplayName: input.target.senderDisplayName }),
         responseId: input.idempotencyKey,
         templateId,
         contentKey: state.connection.streamingCardContentKey,

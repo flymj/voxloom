@@ -60,6 +60,8 @@ export interface DingTalkStreamCreate {
   conversationId: string;
   conversationKind: "group" | "direct";
   senderId: string;
+  senderDisplayName?: string;
+  openRepliedMsgId?: string;
   streamId: string;
   templateId: string;
   contentKey: string;
@@ -111,6 +113,7 @@ export interface DingTalkTaskCardDeliver {
   accessToken: string;
   streamId: string;
   userId: string;
+  senderDisplayName?: string;
   robotCode: string;
 }
 
@@ -120,6 +123,7 @@ export interface DingTalkFinalizedCardSend {
   conversationId: string;
   conversationKind: "group" | "direct";
   senderId: string;
+  senderDisplayName?: string;
   responseId: string;
   templateId: string;
   contentKey: string;
@@ -237,6 +241,22 @@ function messageBody(message: OutboundMessage): {
 
 function stringList(value: unknown): string[] {
   return Array.isArray(value) ? value.map((item) => String(item)) : [];
+}
+
+// A real @ in a group rides on the deliver model's atUserIds map (userId →
+// display name); the sample-message API has no at field. Without a name there
+// is nothing to render, so the mention is omitted rather than guessed.
+function groupAtUserIds(userId: string, displayName: string | undefined): { atUserIds?: Record<string, string> } {
+  const name = displayName?.trim() ?? "";
+  return name === "" ? {} : { atUserIds: { [userId]: name } };
+}
+
+// The deliver-model atUserIds map only fires the @ notification; rendering the
+// @ chip inside the card body additionally needs the create-side cardAtUserIds
+// list (userIdType 1) paired with an <a atId="…"> anchor in the markdown body.
+function cardMentionFields(userId: string, displayName: string | undefined): { cardAtUserIds?: string[]; userIdType?: number } {
+  const name = displayName?.trim() ?? "";
+  return name === "" ? {} : { cardAtUserIds: [userId], userIdType: 1 };
 }
 
 function describeFailure(
@@ -506,6 +526,7 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
           ...loopArrayParam(input.attachments),
         },
       },
+      ...(group ? cardMentionFields(input.senderId, input.senderDisplayName) : {}),
       imGroupOpenSpaceModel: { supportForward: true },
       imRobotOpenSpaceModel: { supportForward: true },
     });
@@ -526,6 +547,8 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
               imGroupOpenDeliverModel: {
                 robotCode: input.robotCode,
                 extension: { dynamicSummary: "true" },
+                ...groupAtUserIds(input.senderId, input.senderDisplayName),
+                ...(input.openRepliedMsgId === undefined ? {} : { openRepliedMsgId: input.openRepliedMsgId }),
               },
             }
           : {
@@ -602,7 +625,7 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
       ...(input.groupConversationId === undefined ? {
         imRobotOpenDeliverModel: { spaceType: "IM_ROBOT", robotCode: input.robotCode, extension: { dynamicSummary: "true" } },
       } : {
-        imGroupOpenDeliverModel: { robotCode: input.robotCode, extension: { dynamicSummary: "true" } },
+        imGroupOpenDeliverModel: { robotCode: input.robotCode, extension: { dynamicSummary: "true" }, ...groupAtUserIds(input.userId, input.senderDisplayName) },
       }),
     });
     const result = delivered.payload.result;
@@ -733,7 +756,7 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
           ? `dtv1.card//IM_GROUP.${input.conversationId}`
           : `dtv1.card//IM_ROBOT.${input.senderId}`,
         ...(group
-          ? { imGroupOpenDeliverModel: { robotCode: input.robotCode } }
+          ? { imGroupOpenDeliverModel: { robotCode: input.robotCode, ...groupAtUserIds(input.senderId, input.senderDisplayName) } }
           : {
               imRobotOpenDeliverModel: {
                 spaceType: "IM_ROBOT",
