@@ -149,6 +149,14 @@ export function supportsGroupOpenRouting(meta: Meta): boolean {
   return meta?.capabilities?.groupOpenRouting === true;
 }
 
+/**
+ * True when the server takes an Agent the person imported over A2A as a group member (`groupA2aMembers`, SDK 1.4.26): `agentKind: "a2a"` on the member, in
+ * views, events and attestations. Older engines refuse such an Agent (`not_owner`, or `invalid_attestation` from an older home); see docs/group-a2a-members-client-wiring.md.
+ */
+export function supportsGroupA2aMembers(meta: Meta): boolean {
+  return meta?.capabilities?.groupA2aMembers === true;
+}
+
 /** True when the server lets other people join groups (`groupInvitations`, SDK 1.4.22): invitations, roles, leaving, the owner's controls, presence. */
 export function supportsGroupInvitations(meta: Meta): boolean {
   return meta?.capabilities?.groupInvitations === true && typeof meta.engine?.id === "string";

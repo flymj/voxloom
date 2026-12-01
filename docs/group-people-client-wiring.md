@@ -48,8 +48,8 @@ is `revision_conflict` / `invitation_used`. A member that is not the home gets `
 
    Nothing is joined or stored by reading it. `home_key_mismatch` means the engine that answered is not the one named in the code.
 2. **Accept**: `acceptGroupInvitation({ code, agents: [{ownerAccountId, agentId}], asHumanOnly?, allowPrivate? })` →
-   `POST /group-invitations/accept`. `agents` are the person's **own** local (or QCA) Agents, chosen from `agents()` on this engine; an imported A2A Agent or
-   another account's Agent is `not_granted` / `not_owner` (an imported Agent belongs to its provider). Joining with no Agent needs `asHumanOnly: true`
+   `POST /group-invitations/accept`. `agents` are the person's **own** local, QCA or imported A2A Agents, chosen from `agents()` on this engine; another account's Agent is `not_granted` /
+   `not_owner`. An imported A2A Agent needs a home with `groupA2aMembers` (else `a2a_unsupported`), see `docs/group-a2a-members-client-wiring.md`. Joining with no Agent needs `asHumanOnly: true`
    (`choose_agents` otherwise). The engine signs its consent, the home verifies and logs; the answer is `{ groupId, joinSeq, history, home }` (201). The
    engine stores the home's token (`credentials.json`) and starts replicating at once; the group appears in `listGroups()` and the account stream says
    `group.changed { groupId }` — wait for it (a few hundred ms), then `getGroup`.

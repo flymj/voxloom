@@ -453,10 +453,19 @@ export interface GroupBlobDownload { status: 200 | 206; bytes: Uint8Array; media
 /** A group member. `engineId` is reserved (a later phase: members of other engines); absent in this version. */
 export type GroupMemberRef = { kind: "human"; accountId: string; engineId?: string } | { kind: "agent"; ownerAccountId: string; agentId: string; engineId?: string };
 export type GroupAuthor = GroupMemberRef | { kind: "system" };
+/** What kind of Agent a group member is (`local` is the absence of `GroupMember.agentKind`). SDK 1.4.26 adds `a2a`. */
+export type GroupAgentKind = "local" | "qca" | "a2a";
+/** The values `GroupMember.agentKind` can take. */
+export type GroupMemberAgentKind = Exclude<GroupAgentKind, "local">;
 export interface GroupMember {
   ref: GroupMemberRef;
-  /** `qca` on a Qoder Cloud Agent member (it runs in Qoder's cloud, called through its owner's Flybots; offline when that Flybots is). Absent on every other member (a local Agent, a person). */
-  agentKind?: "qca";
+  /**
+   * `qca` on a Qoder Cloud Agent member (it runs in Qoder's cloud, called through its owner's Flybots; offline when that Flybots is). `a2a` (SDK 1.4.26,
+   * `capabilities.groupA2aMembers`) on an external Agent its owner imported over A2A: its owner's engine calls it with the owner's own key, and the room's
+   * transcript window goes to its provider on every turn it takes. Absent on every other member (a local Agent, a person). Show who added it from `ref.ownerAccountId`
+   * and the member that follows it (`via`).
+   */
+  agentKind?: GroupMemberAgentKind;
   /** What `@mention` matches; unique in the group. */
   handle: string;
   displayName: string;
@@ -552,7 +561,7 @@ export interface PersonLink { personId: string; accounts: PersonLinkAccount[] }
 export interface PersonLinkSignature { engineId: string; publicKey: string; signature: string }
 export interface SignedPersonLink { link: PersonLink; signatures: PersonLinkSignature[] }
 /** An engine's signed statement that an Agent of its account exists, is enabled and is a kind that can be a member; valid 10 minutes. */
-export interface AgentAttestation { body: { engineId: string; ownerAccountId: string; agentId: string; name: string; kind: "local" | "qca"; issuedAt: number; expiresAt: number }; publicKey: string; signature: string }
+export interface AgentAttestation { body: { engineId: string; ownerAccountId: string; agentId: string; name: string; kind: GroupAgentKind; issuedAt: number; expiresAt: number }; publicKey: string; signature: string }
 /** Where a member engine finds the home, and the bearer token the home minted for it (returned once). */
 export interface GroupHomeAddress { engineId: string; publicKey: string; origin: string; certPin?: string }
 export interface GroupLinkGrant { engineId: string; token: string; expiresAt: number; home: GroupHomeAddress }
@@ -566,7 +575,7 @@ export interface GroupInvitationCard {
   group: { groupId: string; name: string; routing: GroupRouting; memory: "may_be_learnt" | "stays_here"; history: "all" | "from_join"; files: GroupFileSettings; chain: GroupChainSettings; peopleCount: number; agentCount: number };
   invitedBy: { displayName: string; handle: string; engineId: string; engineFingerprint: string };
   home: { engineId: string; publicKey: string; engineFingerprint: string };
-  people: Array<{ displayName: string; handle: string; role: "admin" | "member"; engineFingerprint: string | null; agents: Array<{ name: string; handle: string; kind: "local" | "qca" }> }>;
+  people: Array<{ displayName: string; handle: string; role: "admin" | "member"; engineFingerprint: string | null; agents: Array<{ name: string; handle: string; kind: GroupAgentKind }> }>;
   expiresAt: number;
   note?: string;
   invitation: { invitationId: string; groupId: string };
@@ -604,7 +613,7 @@ export type GroupEvent = GroupEventBase & (
   | { type: "group.created"; body: { name: string; routing: GroupRouting; settings: GroupSettings; creator: { kind: "human"; accountId: string } } }
   | { type: "group.deleted"; body: { by: { kind: "human"; accountId: string } } }
   | { type: "settings.changed"; body: { name?: string; routing?: GroupRouting; settings?: Partial<GroupSettings>; reason?: "agent_added" | "facilitator_removed" } }
-  | { type: "member.joined"; body: { member: GroupMemberRef; role: "admin" | "member"; handle: string; displayName: string; ownerOf?: GroupMemberRef & { kind: "human" }; own?: boolean; agentKind?: "qca"; ownerHandle?: string; ownerDisplayName?: string; /** A member of another engine: that engine and its key. */ engine?: { id: string; publicKey: string }; /** This owner is the same person as an existing member (person link). */ sameAs?: GroupMemberRef & { kind: "human" }; personLink?: SignedPersonLink } }
+  | { type: "member.joined"; body: { member: GroupMemberRef; role: "admin" | "member"; handle: string; displayName: string; ownerOf?: GroupMemberRef & { kind: "human" }; own?: boolean; agentKind?: GroupMemberAgentKind; ownerHandle?: string; ownerDisplayName?: string; /** A member of another engine: that engine and its key. */ engine?: { id: string; publicKey: string }; /** This owner is the same person as an existing member (person link). */ sameAs?: GroupMemberRef & { kind: "human" }; personLink?: SignedPersonLink } }
   /** SDK 1.4.23: a member engine claimed the home after the lease; signed by the claimant. */
   | { type: "home.term"; body: { term: number; home: { id: string; publicKey: string; links?: Array<{ scope: "public" | "person"; origin: string; certPin?: string }> }; previous: string; basedOn: { seq: number; eventId: string }; lease: { seconds: number }; reason: "lease_expired" } }
   /** SDK 1.4.23: where an engine can be reached. */

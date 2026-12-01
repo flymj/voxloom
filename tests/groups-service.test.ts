@@ -14,21 +14,21 @@ const agent = (owner: string, id: string): AgentRef => ({ ownerAccountId: owner,
 const BUILDER = agent(ALICE, "builder"), REVIEWER = agent(ALICE, "reviewer"), TESTER = agent(ALICE, "tester");
 
 interface Script { (agentId: string, input: string, call: number): string | null | Error | "hold" | "wait-approval" | "wait-input" }
-function harness(script: Script = () => null, kinds: Record<string, string> = {}, options: { ownerTimeoutMs?: number; names?: Record<string, string> } = {}) {
+function harness(script: Script = () => null, kinds: Record<string, string> = {}, options: { ownerTimeoutMs?: number; names?: Record<string, string>; a2aMembers?: boolean } = {}) {
   const { names: extraNames, ...serviceOptions } = options;
   const store = new GroupStore(new Database(":memory:"));
-  const names: Record<string, string> = { builder: "Builder", reviewer: "Reviewer", tester: "Tester", foreign: "Foreign", imported: "Imported", qca: "Cloud", ...extraNames };
+  const names: Record<string, string> = { builder: "Builder", reviewer: "Reviewer", tester: "Tester", foreign: "Foreign", imported: "Imported", qca: "Cloud", cardless: "Cardless", off: "Off", ...extraNames };
   const directory: GroupDirectory = {
-    agent: (accountId, ref) => ref.agentId in names ? { ref, name: names[ref.agentId]!, kind: kinds[ref.agentId] ?? "local", enabled: true } : null,
+    agent: (accountId, ref) => ref.agentId in names ? { ref, name: names[ref.agentId]!, kind: kinds[ref.agentId] ?? "local", enabled: ref.agentId !== "off", ...((kinds[ref.agentId] ?? "local") === "a2a" ? { hasCard: ref.agentId !== "cardless" } : {}) } : null,
     accountLabel: id => id === ALICE ? "alice" : id === BOB ? "bob" : id,
     accountEnabled: () => true,
   };
   const runs = new Map<string, { agent: AgentRef; text: string | null | Error | "hold" | "wait-approval" | "wait-input" | "rejected"; cancelled: boolean }>();
-  const started: Array<{ agent: string; input: string; key: string; conversation: string; groupId: string }> = [];
+  const started: Array<{ agent: string; input: string; key: string; conversation: string; groupId: string; agentKind?: string; images: number; files: number }> = [];
   const calls = new Map<string, number>();
   const turns: GroupTurnPort = {
     async start(input) {
-      started.push({ agent: input.agent.agentId, input: input.input, key: input.idempotencyKey, conversation: input.conversation, groupId: input.groupId });
+      started.push({ agent: input.agent.agentId, input: input.input, key: input.idempotencyKey, conversation: input.conversation, groupId: input.groupId, images: input.images?.length ?? 0, files: input.files?.length ?? 0, ...(input.agentKind === undefined ? {} : { agentKind: input.agentKind }) });
       const existing = [...runs.entries()].find(([, run]) => (run as { key?: string }).key === input.idempotencyKey);
       if (existing !== undefined) return { runId: existing[0] };
       const n = (calls.get(input.agent.agentId) ?? 0) + 1;
@@ -74,18 +74,16 @@ test("creating a group logs the creator and each Agent with its owner; ids and d
   expect(h.service.list(ALICE).map(summary => summary.name).sort()).toEqual(["Crew", "Empty", "Solo"]);
 });
 
-test("only an Agent's owner adds it: another account's Agent and an imported A2A Agent are refused with their reasons; a kind that cannot be a member says so", () => {
+test("only an Agent's owner adds it: another account's Agent is refused with its reason; a kind that cannot be a member says so", () => {
   const h = harness(() => null, { imported: "a2a", odd: "workflow" }, { names: { odd: "Odd" } });
   const refuse = (agents: AgentRef[]): GroupError => { try { h.service.create(ALICE, { name: "x", agents }); } catch (error) { return error as GroupError; } throw new Error("expected a refusal"); };
   expect(refuse([agent(BOB, "foreign")])).toMatchObject({ code: "not_granted", reason: "not_owner" });
-  expect(refuse([agent(ALICE, "imported")])).toMatchObject({ code: "not_granted", reason: "not_owner" });
-  expect(refuse([agent(ALICE, "imported")]).message).toMatch(/imported A2A Agent belongs to its provider/);
+  expect(refuse([agent(BOB, "imported")])).toMatchObject({ code: "not_granted", reason: "not_owner" }); // an imported Agent of someone else is not the adder's either
   expect(refuse([agent(ALICE, "odd")])).toMatchObject({ code: "not_granted", reason: "qca_unsupported" });
   expect(refuse([agent(ALICE, "missing")])).toMatchObject({ code: "not_found", reason: "agent_not_found" });
   expect(h.service.list(ALICE)).toEqual([]); // nothing was half-created
   const group = h.create([BUILDER]);
   expect(() => h.service.addMembers(ALICE, group.groupId, [agent(BOB, "foreign")])).toThrow(/Only an Agent's owner/);
-  expect(() => h.service.addMembers(ALICE, group.groupId, [agent(ALICE, "imported")])).toThrow(/imported A2A/);
   expect(() => h.service.addMembers(ALICE, group.groupId, [BUILDER])).toThrow(/already in the group/);
 });
 
@@ -557,7 +555,7 @@ test("a log written before settings.waiting existed folds with the default", () 
 
 // ---- QCA Agents as members (design section 1: owned by the account that connected it) -----------------------------------------------
 
-test("a QCA Agent is added by its owner like a local one: owner follows Agent with the same via, marked agentKind qca; another account's is not_owner, an imported A2A Agent still is", () => {
+test("a QCA Agent is added by its owner like a local one: owner follows Agent with the same via, marked agentKind qca; another account's is not_owner", () => {
   const h = harness(() => null, { qca: "qca", imported: "a2a" });
   const group = h.create([BUILDER, agent(ALICE, "qca")]);
   expect(group.members.map(member => [member.handle, member.agentKind])).toEqual([["alice", undefined], ["Builder", undefined], ["Cloud", "qca"]]);
@@ -568,7 +566,6 @@ test("a QCA Agent is added by its owner like a local one: owner follows Agent wi
   const removed = h.service.removeAgent(ALICE, group.groupId, agent(ALICE, "qca"));
   expect(removed.members.map(member => member.handle)).toEqual(["alice", "Builder"]);
   expect(() => h.service.addMembers(ALICE, group.groupId, [agent(BOB, "qca")])).toThrow(expect.objectContaining({ reason: "not_owner" }));
-  expect(() => h.service.addMembers(ALICE, group.groupId, [agent(ALICE, "imported")])).toThrow(expect.objectContaining({ reason: "not_owner" }));
   const again = h.service.addMembers(ALICE, group.groupId, [agent(ALICE, "qca")]);
   expect(again.members.at(-1)).toMatchObject({ displayName: "Cloud", agentKind: "qca" }); // the old handle stays reserved by the log, so it gets the owner suffix
 });
@@ -687,4 +684,130 @@ test("pins: the rules are one function for the writer, the home and the reducer:
   expect(after.headSeq).toBe(bogus.seq);
   expect(renderPins([])).toBe("");
   expect(renderPins([{ pinId: "p", text: "a\n b" }])).toContain("- a b");
+});
+
+// ---- imported A2A Agents as members (`capabilities.groupA2aMembers`) -----------------------------------------------------------------
+
+const ended = (h: ReturnType<typeof harness>, groupId: string): Array<Extract<GroupEvent, { type: "turn.ended" }>> => h.log(groupId).filter((event): event is Extract<GroupEvent, { type: "turn.ended" }> => event.type === "turn.ended");
+
+test("an imported A2A Agent is added by the account that imported it, like a local one, and carries agentKind a2a in the log, the view and the attestation; the owner follows it", () => {
+  const h = harness(() => null, { imported: "a2a" });
+  const imported = agent(ALICE, "imported");
+  const group = h.create([BUILDER, imported]);
+  expect(group.members.map(member => [member.handle, member.agentKind])).toEqual([["alice", undefined], ["Builder", undefined], ["Imported", "a2a"]]);
+  expect(group.members[0]).toMatchObject({ own: true, via: [BUILDER, imported] });
+  const joined = h.log(group.groupId).filter((event): event is Extract<GroupEvent, { type: "member.joined" }> => event.type === "member.joined");
+  expect(joined.map(event => event.body.agentKind)).toEqual([undefined, undefined, "a2a"]);
+  // Removing it keeps the others; adding it again through the members route works the same.
+  expect(h.service.removeAgent(ALICE, group.groupId, imported).members.map(member => member.handle)).toEqual(["alice", "Builder"]);
+  expect(h.service.addMembers(ALICE, group.groupId, [imported]).members.at(-1)).toMatchObject({ displayName: "Imported", agentKind: "a2a" });
+  expect(h.service.get(ALICE, group.groupId).members.at(-1)).toMatchObject({ agentKind: "a2a" });
+});
+
+test("an imported A2A Agent is admitted only when it is the adder's, enabled and has a card; an engine without the capability says a2a_unsupported", () => {
+  const h = harness(() => null, { imported: "a2a", cardless: "a2a", off: "a2a" });
+  const refuse = (agents: AgentRef[], service = h.service): GroupError => { try { service.create(ALICE, { name: "x", agents }); } catch (error) { return error as GroupError; } throw new Error("expected a refusal"); };
+  expect(refuse([agent(BOB, "imported")])).toMatchObject({ code: "not_granted", reason: "not_owner" });
+  expect(refuse([agent(ALICE, "cardless")])).toMatchObject({ code: "invalid_request", reason: "a2a_card_missing" });
+  expect(refuse([agent(ALICE, "off")])).toMatchObject({ code: "invalid_request", reason: "agent_disabled" });
+  expect(refuse([agent(ALICE, "imported")], harness(() => null, { imported: "a2a" }, { a2aMembers: false }).service)).toMatchObject({ code: "not_granted", reason: "a2a_unsupported" });
+  expect(h.service.list(ALICE)).toEqual([]); // nothing was half-created
+  const group = h.create([BUILDER]);
+  expect(() => h.service.addMembers(ALICE, group.groupId, [agent(BOB, "imported")])).toThrow(expect.objectContaining({ reason: "not_owner" }));
+  expect(() => h.service.addMembers(ALICE, group.groupId, [agent(ALICE, "cardless")])).toThrow(expect.objectContaining({ reason: "a2a_card_missing" }));
+});
+
+test("the turn of an A2A member is handed to the port as an a2a turn with words only; the prompt carries the conventions an external Agent does not know; its reply is posted", async () => {
+  const h = harness(() => "The build is green.", { imported: "a2a" });
+  const group = h.create([agent(ALICE, "imported")]);
+  h.service.post(ALICE, group.groupId, { eventId: "event-0001-aaaa", text: "@Imported what is the build status?" });
+  await h.service.idle();
+  expect(h.started).toHaveLength(1);
+  const turn = h.started[0]!;
+  expect(turn).toMatchObject({ agent: "imported", agentKind: "a2a", images: 0, files: 0, conversation: expect.stringMatching(new RegExp(`^group\\.${group.groupId}\\.[0-9a-f]{8}$`, "u")) });
+  expect(turn.input).toContain("external Agent");
+  expect(turn.input).toContain("exactly NO_REPLY");
+  expect(turn.input).toContain("what is the build status?");
+  const events = h.log(group.groupId);
+  expect(events.filter(event => event.type === "message.posted").at(-1)).toMatchObject({ body: { text: "The build is green." }, author: { kind: "agent", agentId: "imported" } });
+  expect(ended(h, group.groupId)[0]!.body).toMatchObject({ outcome: "replied" });
+  // A local Agent's turn does not carry the a2a kind or the external-Agent paragraph.
+  const local = harness(() => "ok");
+  const plain = local.create([BUILDER]);
+  local.service.post(ALICE, plain.groupId, { eventId: "event-0001-bbbb", text: "@Builder hi" });
+  await local.service.idle();
+  expect(local.started[0]).not.toHaveProperty("agentKind");
+  expect(local.started[0]!.input).not.toContain("external Agent");
+});
+
+test("an A2A member that has nothing to say answers NO_REPLY and the turn ends silent in a free conversation", async () => {
+  const h = harness(() => "NO_REPLY", { imported: "a2a" });
+  const group = h.create([agent(ALICE, "imported")], { routing: { policy: "open" } as never });
+  h.service.post(ALICE, group.groupId, { eventId: "event-0001-aaaa", text: "anyone have thoughts?" });
+  await h.service.idle();
+  expect(h.started[0]!.input).toContain("free conversation");
+  expect(h.started[0]!.input).toContain("NO_REPLY");
+  expect(ended(h, group.groupId)[0]!.body).toMatchObject({ outcome: "silent" });
+  expect(h.log(group.groupId).filter(event => event.type === "message.posted")).toHaveLength(1); // only the person's
+});
+
+test("an A2A member that cannot be reached ends the turn unavailable with its reason and the words for its owner, and no key, token or address", async () => {
+  const detail = "The A2A Agent did not answer: its provider refused the key. Re-import it with a valid key.";
+  const h = harness(agentId => agentId === "imported" ? new TurnRefused("unavailable", "a2a_auth_refused", "internal https://secret.example/card key=sk-123", detail) as never : null, { imported: "a2a" });
+  const group = h.create([agent(ALICE, "imported")]);
+  h.service.post(ALICE, group.groupId, { eventId: "event-0001-aaaa", text: "@Imported hello" });
+  await h.service.idle();
+  const end = ended(h, group.groupId)[0]!;
+  expect(end.body).toMatchObject({ outcome: "unavailable", reason: "a2a_auth_refused", detail });
+  expect(JSON.stringify(h.log(group.groupId))).not.toMatch(/secret\.example|sk-123/u);
+});
+
+test("the owner's controls apply to an A2A member as to any other: mute and the day budget refuse before anything is called, ask_me holds the reply", async () => {
+  const h = harness(() => "an answer", { imported: "a2a" });
+  const imported = agent(ALICE, "imported");
+  const group = h.create([imported]);
+  const controls = h.service.getControls(ALICE, group.groupId, imported).controls;
+  h.service.putControls(ALICE, group.groupId, imported, { ...controls, muted: true });
+  h.service.post(ALICE, group.groupId, { eventId: "event-0001-aaaa", text: "@Imported one" });
+  await h.service.idle();
+  expect(ended(h, group.groupId)[0]!.body).toMatchObject({ outcome: "unavailable", reason: "muted" });
+  expect(h.started).toHaveLength(0);
+  h.service.putControls(ALICE, group.groupId, imported, { ...controls, dailyRuns: 1 });
+  h.service.post(ALICE, group.groupId, { eventId: "event-0002-bbbb", text: "@Imported two" });
+  await h.service.idle();
+  h.service.post(ALICE, group.groupId, { eventId: "event-0003-cccc", text: "@Imported three" });
+  await h.service.idle();
+  expect(ended(h, group.groupId).map(end => end.body.outcome === "replied" ? "replied" : end.body.reason)).toEqual(["muted", "replied", "budget_used_up"]);
+  expect(h.started).toHaveLength(1);
+  // ask_me: the finished reply waits for its owner.
+  h.service.putControls(ALICE, group.groupId, imported, { ...controls, reply: "ask_me" });
+  h.service.post(ALICE, group.groupId, { eventId: "event-0004-dddd", text: "@Imported four" });
+  await until(() => h.service.drafts(ALICE, group.groupId, imported).length === 1);
+  const draft = h.service.drafts(ALICE, group.groupId, imported)[0]!;
+  expect(draft.text).toBe("an answer");
+  h.service.decideDraft(ALICE, group.groupId, imported, draft.grantSeq, "approve");
+  await h.service.idle();
+  expect(ended(h, group.groupId).at(-1)!.body).toMatchObject({ outcome: "replied" });
+});
+
+test("Stop cancels the turn of an A2A member that is running", async () => {
+  const h = harness(() => "hold", { imported: "a2a" });
+  const group = h.create([agent(ALICE, "imported")]);
+  h.service.post(ALICE, group.groupId, { eventId: "event-0001-aaaa", text: "@Imported take your time" });
+  await until(() => h.started.length === 1);
+  h.service.stop(ALICE, group.groupId);
+  await h.service.idle();
+  expect(ended(h, group.groupId)[0]!.body).toMatchObject({ outcome: "cancelled", reason: "stopped" });
+  expect([...h.runs.values()][0]!.cancelled).toBe(true);
+});
+
+test("an A2A member has no group memory: it cannot propose a pin or stage a file", async () => {
+  const h = harness(() => "ok", { imported: "a2a" });
+  const imported = agent(ALICE, "imported");
+  const group = h.create([BUILDER, imported]);
+  expect(h.service.proposePin(group.groupId, imported, { text: "a fact the room should keep", sources: [], grantSeq: 1 })).toEqual({ status: "rejected", reason: "a2a_no_memory" });
+  expect(h.service.proposePin(group.groupId, BUILDER, { text: "a fact the room should keep", sources: [], grantSeq: 1 }).status).toBe("proposed");
+  expect(h.service.shareLimits(group.groupId, imported)).toBeNull();
+  expect(h.service.shareLimits(group.groupId, BUILDER)).not.toBeNull();
+  await expect(h.service.stageShare(group.groupId, imported, { name: "a.txt", bytes: new Uint8Array([1]) })).rejects.toMatchObject({ code: "not_found" });
 });
