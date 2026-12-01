@@ -125,7 +125,7 @@ class RecordingChannel implements ChannelAdapter {
   }
 }
 
-function setup(pathPolicy?: PublicPathPolicy, question = "你好", kind: "direct" | "group" = "direct") {
+function setup(pathPolicy?: PublicPathPolicy, question = "你好", kind: "direct" | "group" = "direct", openRepliedMsgId?: string) {
   const root = mkdtempSync(join(tmpdir(), "voxloom-stream-delivery-"));
   const registry = Registry.open(join(root, "registry.sqlite"));
   fixtures.push({ root, registry });
@@ -151,6 +151,7 @@ function setup(pathPolicy?: PublicPathPolicy, question = "你好", kind: "direct
     text: question,
     occurredAt: 1,
     receivedAt: 1,
+    ...(openRepliedMsgId === undefined ? {} : { openRepliedMsgId }),
   }).inboxId;
   const inbox = registry.getInbox(inboxId)!;
   const channel = new RecordingChannel();
@@ -212,6 +213,16 @@ test("a group answer that opens by naming the asker does not repeat the name aft
   await delivery.start();
   await delivery.finish(group.run("completed", "Fly，这是答案"));
   expect(group.channel.updates.at(-1)?.content).toBe("> Fly: 当前目录有什么文件\n\n<a atId=\"staff-1\">Fly</a> 这是答案");
+});
+
+test("a group inbox topic reply id is threaded into the stream card target", async () => {
+  const group = setup(undefined, "当前目录有什么文件", "group", "topic-1");
+  await group.delivery().start();
+  expect(group.channel.starts[0]?.target.openRepliedMsgId).toBe("topic-1");
+
+  const plain = setup(undefined, "当前目录有什么文件", "group");
+  await plain.delivery().start();
+  expect(plain.channel.starts[0]?.target.openRepliedMsgId).toBeUndefined();
 });
 
 test("mentionAnchorLine renders a DingTalk @ anchor only with a name and id", () => {

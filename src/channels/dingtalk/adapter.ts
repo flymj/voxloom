@@ -937,6 +937,7 @@ export class DingTalkAdapter implements ChannelAdapter {
           conversationKind: input.target.conversationKind,
           senderId: input.target.senderId,
           ...(input.target.senderDisplayName === undefined ? {} : { senderDisplayName: input.target.senderDisplayName }),
+          ...(input.target.openRepliedMsgId === undefined ? {} : { openRepliedMsgId: input.target.openRepliedMsgId }),
           streamId: input.streamId,
           templateId: input.templateId,
           contentKey: input.contentKey,

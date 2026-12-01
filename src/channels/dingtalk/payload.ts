@@ -225,6 +225,9 @@ export function normalizeDingTalkCallback(
     "conversationType",
     20,
   );
+  const repliedMsgId = optionalString(
+    payload.openRepliedMsgId ?? payload.originalMsgId ?? payload.parentMsgId,
+  );
   const event = channelEventSchema.parse({
     provider: "dingtalk",
     connectionId,
@@ -253,6 +256,7 @@ export function normalizeDingTalkCallback(
     attachments: message.attachments,
     occurredAt: nonnegativeTimestamp(payload.createAt, receivedAt),
     receivedAt,
+    ...(repliedMsgId === "" ? {} : { openRepliedMsgId: repliedMsgId }),
   });
   const callbackRobotCode = typeof payload.robotCode === "string" ? payload.robotCode.trim() : "";
   const mediaDiagnostic: DingTalkMediaDiagnostic | undefined = identity !== undefined && images !== undefined && images.length > 0
