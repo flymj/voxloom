@@ -9,6 +9,7 @@ export interface CreatedTaskCard {
   userId: string;
   templateId: string;
   space: string;
+  openRepliedMsgId?: string;
 }
 
 export interface TaskCardUpdate {
@@ -100,6 +101,8 @@ function createTransport(api: TaskCardApi, cards: Map<string, string>, delivered
       if (created !== undefined && !delivered.has(outTrackId)) {
         created.userId = userId;
         created.space = space;
+        const group = body.imGroupOpenDeliverModel as { openRepliedMsgId?: string } | undefined;
+        if (group?.openRepliedMsgId !== undefined) created.openRepliedMsgId = group.openRepliedMsgId;
         delivered.add(outTrackId);
       }
       return json(200, { success: true, result: [{ success: true }] });

@@ -154,6 +154,8 @@ export interface StreamDeliveryPumpPorts {
   preview?: (record: StreamRecordView) => boolean;
   previewThrottleMs?: number;
   replyStarted?: (record: StreamRecordView, window: ReplyWindow) => Promise<void>;
+  /** DingTalk topic-group thread mount id for a group intake; null when absent. Resolved from the inbox event. */
+  topicMountId?(intakeId: string): string | null;
 }
 
 export function buildCardPayload(input: {
@@ -215,6 +217,7 @@ export class StreamDeliveryPump {
   readonly #preview: ((record: StreamRecordView) => boolean) | undefined;
   readonly #previewThrottleMs: number;
   readonly #replyStarted: StreamDeliveryPumpPorts["replyStarted"];
+  readonly #topicMountId: StreamDeliveryPumpPorts["topicMountId"];
   readonly #lastPreview = new Map<string, string>();
   readonly #inflight = new Map<string, InflightSend>();
   readonly #lastUpdateAt = new Map<string, number>();
@@ -261,6 +264,7 @@ export class StreamDeliveryPump {
     this.#tracePort = ports.trace;
     this.#preview = ports.preview;
     this.#replyStarted = ports.replyStarted;
+    this.#topicMountId = ports.topicMountId;
     this.#previewThrottleMs = ports.previewThrottleMs ?? PREVIEW_THROTTLE_MS;
   }
 
@@ -1018,6 +1022,7 @@ export class StreamDeliveryPump {
     // Name the mention only when the addressed user is the intake's own sender;
     // a retargeted recipient must not inherit someone else's display name.
     const intake = record.conversationKind === "group" ? this.#ledger.getIntake?.(record.intakeId) : null;
+    const mount = record.conversationKind === "group" ? this.#topicMountId?.(record.intakeId) : null;
     return {
       connectionId: record.connectionId,
       conversationId: record.conversationId,
@@ -1025,6 +1030,7 @@ export class StreamDeliveryPump {
       conversationKind: record.conversationKind,
       senderId,
       ...(intake && intake.sender.subjectId === senderId ? { senderDisplayName: intake.sender.displayName } : {}),
+      ...(mount == null ? {} : { openRepliedMsgId: mount }),
       replyToMessageId: null,
     };
   }

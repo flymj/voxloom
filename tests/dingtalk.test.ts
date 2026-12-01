@@ -858,6 +858,43 @@ test("group card delivery mounts the topic thread only when a replied msg id is 
   expect(delivers[2]!.imRobotOpenDeliverModel).not.toHaveProperty("openRepliedMsgId");
 });
 
+test("task card and finalized card mount the topic thread only when a replied msg id is present", async () => {
+  const server = fakeTransport({
+    "/v1.0/card/instances": { payload: { success: true } },
+    "/v1.0/card/instances/deliver": {
+      payload: { success: true, result: [{ success: true }] },
+    },
+    "/v1.0/card/streaming": { payload: { success: true, result: true } },
+  });
+  const api = new DingTalkOpenApi(server.transport);
+  const task = { accessToken: "access-token", userId: "staff-1", senderDisplayName: "张三", robotCode: "robot-1" };
+  await api.deliverTaskCard!({ ...task, streamId: "task-topic-1", groupConversationId: "cid-group-1", openRepliedMsgId: "topic-1" });
+  await api.deliverTaskCard!({ ...task, streamId: "task-topic-2", groupConversationId: "cid-group-1" });
+  await api.deliverTaskCard!({ ...task, streamId: "task-topic-3", openRepliedMsgId: "topic-1" });
+  const finalized = {
+    accessToken: "access-token",
+    robotCode: "robot-1",
+    senderId: "staff-1",
+    senderDisplayName: "张三",
+    templateId: "template-1",
+    contentKey: "content",
+    presentation: { kind: "text", text: "结论", format: "markdown" } as const,
+  };
+  await api.sendFinalizedCard({ ...finalized, conversationId: "cid-group-1", conversationKind: "group", responseId: "fin-topic-1", openRepliedMsgId: "topic-1" });
+  await api.sendFinalizedCard({ ...finalized, conversationId: "cid-group-1", conversationKind: "group", responseId: "fin-topic-2" });
+  await api.sendFinalizedCard({ ...finalized, conversationId: "cid-direct-1", conversationKind: "direct", responseId: "fin-topic-3", openRepliedMsgId: "topic-1" });
+  const delivers = server.requests
+    .filter((request) => request.url === "https://api.dingtalk.com/v1.0/card/instances/deliver")
+    .map((request) => request.body as Record<string, any>);
+  expect(delivers).toHaveLength(6);
+  expect(delivers[0]!.imGroupOpenDeliverModel.openRepliedMsgId).toBe("topic-1");
+  expect(delivers[1]!.imGroupOpenDeliverModel).not.toHaveProperty("openRepliedMsgId");
+  expect(delivers[2]!.imRobotOpenDeliverModel).not.toHaveProperty("openRepliedMsgId");
+  expect(delivers[3]!.imGroupOpenDeliverModel.openRepliedMsgId).toBe("topic-1");
+  expect(delivers[4]!.imGroupOpenDeliverModel).not.toHaveProperty("openRepliedMsgId");
+  expect(delivers[5]!.imRobotOpenDeliverModel).not.toHaveProperty("openRepliedMsgId");
+});
+
 test("preserves permanent card-send classification without sampleText fallback", async () => {
   const client = new FakeStreamClient();
   let sampleCalls = 0;
@@ -1134,6 +1171,7 @@ test("sends finalized results without opening or updating a stream", async () =>
       conversationKind: "group",
       senderId: "staff-1",
       inboundTransportEventId: "source-message-1",
+      openRepliedMsgId: "topic-1",
     },
     idempotencyKey: "delivery-1",
     replyToMessageId: "source-message-1",
@@ -1147,7 +1185,7 @@ test("sends finalized results without opening or updating a stream", async () =>
   });
   expect(receipt).toEqual({ providerMessageId: "delivery-1", mode: "proactive" });
   expect(finalized).toHaveLength(1);
-  expect(finalized[0]).toMatchObject({ templateId: "coding-template-1" });
+  expect(finalized[0]).toMatchObject({ templateId: "coding-template-1", openRepliedMsgId: "topic-1" });
   expect(streamCalls).toBe(0);
 });
 

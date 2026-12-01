@@ -115,6 +115,8 @@ export interface DingTalkTaskCardDeliver {
   userId: string;
   senderDisplayName?: string;
   robotCode: string;
+  /** DingTalk topic-group thread mount id; group delivery only. */
+  openRepliedMsgId?: string;
 }
 
 export interface DingTalkFinalizedCardSend {
@@ -124,6 +126,8 @@ export interface DingTalkFinalizedCardSend {
   conversationKind: "group" | "direct";
   senderId: string;
   senderDisplayName?: string;
+  /** DingTalk topic-group thread mount id; group delivery only. */
+  openRepliedMsgId?: string;
   responseId: string;
   templateId: string;
   contentKey: string;
@@ -625,7 +629,7 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
       ...(input.groupConversationId === undefined ? {
         imRobotOpenDeliverModel: { spaceType: "IM_ROBOT", robotCode: input.robotCode, extension: { dynamicSummary: "true" } },
       } : {
-        imGroupOpenDeliverModel: { robotCode: input.robotCode, extension: { dynamicSummary: "true" }, ...groupAtUserIds(input.userId, input.senderDisplayName) },
+        imGroupOpenDeliverModel: { robotCode: input.robotCode, extension: { dynamicSummary: "true" }, ...groupAtUserIds(input.userId, input.senderDisplayName), ...(input.openRepliedMsgId === undefined ? {} : { openRepliedMsgId: input.openRepliedMsgId }) },
       }),
     });
     const result = delivered.payload.result;
@@ -756,7 +760,7 @@ export class DingTalkOpenApi implements DingTalkOpenApiPort {
           ? `dtv1.card//IM_GROUP.${input.conversationId}`
           : `dtv1.card//IM_ROBOT.${input.senderId}`,
         ...(group
-          ? { imGroupOpenDeliverModel: { robotCode: input.robotCode, ...groupAtUserIds(input.senderId, input.senderDisplayName) } }
+          ? { imGroupOpenDeliverModel: { robotCode: input.robotCode, ...groupAtUserIds(input.senderId, input.senderDisplayName), ...(input.openRepliedMsgId === undefined ? {} : { openRepliedMsgId: input.openRepliedMsgId }) } }
           : {
               imRobotOpenDeliverModel: {
                 spaceType: "IM_ROBOT",
